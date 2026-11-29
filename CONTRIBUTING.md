@@ -129,6 +129,100 @@ git push origin <branch>
 5. 将本地 `main` 同步到 `origin/main` 后再开始下一分支。Squash 后不要从旧工作分支
    开始新任务。
 
+## 交付后清理
+
+仅在最终交付清理已获授权时执行。先保护所有相关 worktree 的未提交改动（包括未跟踪
+文件），不要覆盖或丢弃其他人的工作。用以下命令确定主 worktree：`--porcelain` 的第一条
+`worktree` 记录是主 worktree；确认该条记录没有 `bare` 标记，是普通 checkout。不要在
+其他 worktree 代替它同步 `main`。
+
+```bash
+git worktree list --porcelain
+git status --short --branch
+git branch -avv
+git ls-remote --heads origin
+```
+
+在主 worktree 和每个涉及的 worktree 分别检查 `git status --short --branch`，核对
+`git worktree list --porcelain`、本地分支、远端跟踪分支及实时远端 heads。只选本任务
+拥有、已过期且获授权删除的目标；其他分支和 worktree 保留，不要求仓库只剩 `main`。
+若主 worktree 无法安全切换、`main` 已在别处检出，或本地 `main` 有未处置的独有提交，
+先解决这些问题。网络或核对失败时停止清理。
+
+任何可能替换或修剪远端跟踪 ref 的 fetch 之前，先记录并保存相关本地 ref 和远端跟踪
+ref 的完整名称及 tip，包括将要更新的 `refs/remotes/origin/main` 和适用清理目标；也记录
+实时远端的 `main` 和适用目标。若实时远端 tip 与已保存的本地 tip 不同，也须保存该远端
+tip。可先将它 fetch 到一个事先确认不存在的临时本地 ref，再与记录的实时 tip 比较；
+不同则停止、重新盘点并保存。此 fetch 不得覆盖已有 ref，且清理过程中不要使用 `--prune`。
+例如，针对每个不同的实时远端 tip，将占位符替换为实际完整 ref 和唯一临时 ref：
+
+```bash
+remote_ref='refs/heads/<branch>'
+snapshot_ref='refs/cleanup-snapshots/<unique-name>'
+remote_tip='<observed-remote-tip>'
+git show-ref --verify --quiet "$snapshot_ref" && { echo 'snapshot ref exists' >&2; exit 1; }
+git fetch --no-prune --no-tags --no-write-fetch-head --refmap= origin "$remote_ref:$snapshot_ref" &&
+  test "$(git rev-parse "$snapshot_ref")" = "$remote_tip"
+```
+
+保存所有需保留的 tip，包括 squash 后未成为 `main` 祖先的原提交；每个 ref 的 bundle
+及其预先记录的预期 tip 均放在待删除 worktree 外。以下示例适用于本地、远端跟踪或上述
+临时 ref；`saved_tip` 必须取自盘点时记录的该 ref 的 tip，而不是恢复后重新读取当前 ref：
+
+```bash
+source_ref='refs/heads/<task-branch>'
+saved_tip='<previously-recorded-tip>'
+bundle='/absolute/path/to/task-history.bundle'
+verify_repo='/absolute/path/to/new-empty-verification.git'
+test "$(git rev-parse "$source_ref")" = "$saved_tip" &&
+  git bundle create "$bundle" "$source_ref" &&
+  git init --bare "$verify_repo" &&
+  git -C "$verify_repo" fetch "$bundle" "$source_ref:refs/restore/source" &&
+  test "$(git -C "$verify_repo" rev-parse refs/restore/source)" = "$saved_tip"
+```
+
+每个适用 ref 均须成功恢复并匹配其已保存的预期 tip；失败或 ref 变化时保留原 ref 和
+worktree，重新盘点。CI 原件归档及清理前重放仍按[可恢复 CI 取证](docs/maintainers/automation.md#可恢复-ci-取证)
+执行，bundle 不替代该证据。
+
+完成盘点和保全后，在主 worktree 执行下列命令；任一步失败立即停止，不继续清理：
+
+```bash
+git switch main &&
+  git fetch --no-prune origin refs/heads/main:refs/remotes/origin/main &&
+  git merge --ff-only refs/remotes/origin/main
+```
+
+同步后用 `git rev-parse refs/heads/main refs/remotes/origin/main` 比较两个提交 ID，
+并再次核对状态及适用的实时远端 heads。若远端或目标 tip
+变化，重新盘点并保全后再决定如何继续。删除 worktree 前重新检查其状态和 HEAD，确认无须
+保留的改动且 HEAD 仍是已验证保存的 tip，再使用 `git worktree remove <path>`。删除本地
+分支前立即比较当前 tip 与已验证保存的 tip，确认分支未在任何 worktree 检出，再使用
+`git branch -d <branch>`；squash 后 Git 无法判定已合并时，仅在独有历史已验证归档且删除
+获授权后使用 `git branch -D <branch>`。
+例如：
+
+```bash
+branch='<task-branch>'
+saved_tip='<previously-recorded-and-verified-tip>'
+test "$(git rev-parse "refs/heads/$branch")" = "$saved_tip" && git branch -d "$branch"
+```
+
+适用远端分支获授权删除时，使用盘点并已验证保存的实时远端 tip 作为完整 ref 的 lease，
+由远端原子地拒绝发生变化的目标；失败或不匹配时停止并重新检查，不得改用无 lease 删除：
+
+```bash
+remote_ref='refs/heads/<task-branch>'
+saved_tip='<observed-and-verified-remote-tip>'
+git push --force-with-lease="$remote_ref:$saved_tip" origin ":$remote_ref"
+```
+
+临时快照 ref 在对应 bundle 已验证、且不再需要时，可用期望旧 tip 原子删除，避免删除已
+变化的 ref：`git update-ref -d "$snapshot_ref" "$remote_tip"`；失败则停止并重新检查。
+
+完成后再次检查状态、本地和远端跟踪分支、worktree 及适用实时远端 heads，并用上述
+完整 ref 比较确认 `main` 与 `origin/main` 一致。
+
 ## 文档同步
 
 维护正文统一简体中文，标识符、代码和必要英文术语保持原样；历史 CHANGELOG 与生成物
