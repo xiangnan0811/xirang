@@ -17227,7 +17227,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "立即手动触发任务执行，返回新创建的 run_id",
+                "description": "立即手动触发任务执行，返回新创建的 run_id。mode=backup 尝试普通备份；需要保护的任务返回 STEP_UP_REQUIRED，客户端应通过默认模式完成二次验证和授权后重试。",
                 "produces": [
                     "application/json"
                 ],
@@ -17242,6 +17242,12 @@ const docTemplate = `{
                         "name": "id",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "使用 backup 尝试普通备份；省略或其他值使用受保护的触发流程",
+                        "name": "mode",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -17259,6 +17265,12 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "权限拒绝，或 data.error_code=STEP_UP_REQUIRED 的条件验证挑战",
                         "schema": {
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }

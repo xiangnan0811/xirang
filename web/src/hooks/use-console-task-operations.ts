@@ -2,8 +2,9 @@ import { useCallback, useLayoutEffect, useRef, type Dispatch, type SetStateActio
 import { useAuth } from "@/context/auth-context.hooks";
 import i18n from "@/i18n";
 import { assertSensitiveStepUpReady } from "@/lib/sensitive-step-up";
+import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import { apiClient } from "@/lib/api/client";
-import { formatTime, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
+import { formatTime, getAuthSessionGeneration, isAuthTransitionActive, isStepUpRequiredError } from "@/lib/api/core";
 import { useApiAction } from "@/hooks/use-api-action";
 import { useStepUpAction } from "@/hooks/use-step-up-action";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
@@ -20,6 +21,8 @@ import type {
 function attemptIsCurrent(isCurrent?: () => boolean) {
   return isCurrent?.() !== false;
 }
+
+const ONE_SHOT_STEP_UP = { persist: false, reuseCached: false } as const;
 
 function latestActivityMs(...values: Array<number | undefined>): number | undefined {
   let best = 0;
@@ -94,17 +97,14 @@ export function useTaskOperations({
   ensureDemoWriteAllowed,
   handleWriteApiError
 }: UseTaskOperationsParams) {
-  const { totpEnabled } = useAuth();
+  const { totpEnabled, ensureStepUpProof, clearStepUpProof } = useAuth();
   const exec = useApiAction({ token, ensureDemoWriteAllowed, handleWriteApiError });
   // Latest rendered rows; read only after an await, never during render.
   const tasksRef = useRef(tasks);
   useLayoutEffect(() => {
     tasksRef.current = tasks;
   }, [tasks]);
-  const withStepUp = useStepUpAction(
-    STEP_UP_ACTIONS.taskManualTrigger,
-    { persist: false, reuseCached: false },
-  );
+  const withStepUp = useStepUpAction(STEP_UP_ACTIONS.taskManualTrigger, ONE_SHOT_STEP_UP);
 
   const createTask = useCallback(async (input: NewTaskInput): Promise<number> => {
     const result = await exec(i18n.t("tasks.actions.createTask"), (t) => apiClient.createTask(t, input));
@@ -262,39 +262,68 @@ export function useTaskOperations({
     setAlerts((prev) => prev.filter((alert) => alert.taskId !== taskID));
   }, [exec, markTasksMutated, setAlerts, setTasks]);
 
-  const triggerTask = useCallback(async (taskID: number, isCurrent?: () => boolean) => {
+  // One manual-trigger workflow. Retry (failed task, alert) is protected first: the Task-ID grant,
+  // then the default-mode trigger. The Tasks-page Trigger is an ordinary backup with the session
+  // alone; only a real protected challenge continues, once, with a fresh unpersisted proof, the
+  // Task-ID grant and the default-mode trigger.
+  const runTrigger = useCallback(async (taskID: number, isCurrent: (() => boolean) | undefined, protectedFirst: boolean) => {
     if (!attemptIsCurrent(isCurrent)) return;
-    const sessionGeneration = token
+    const sessionGeneration = token && protectedFirst
       ? assertSensitiveStepUpReady({ token, totpEnabled })
       : getAuthSessionGeneration();
     const producerCurrent = () => attemptIsCurrent(isCurrent)
       && !isAuthTransitionActive()
       && getAuthSessionGeneration() === sessionGeneration;
+    let prerequisite = false;
     const result = await exec(i18n.t("tasks.actions.triggerTask"), async (t) => {
-      if (!producerCurrent()) return null;
-      await withStepUp(async (proof) => {
-        if (!producerCurrent()) return;
+      // A failure after the attempt went stale belongs to no current view.
+      const admitProtected = async (proof?: string) => {
         try {
           await apiClient.requestTaskManualTriggerCredentialGrant(t, {
             taskId: taskID,
             reason: i18n.t("tasks.manualTriggerGrantReason", { id: taskID }),
             requestedTtlSeconds: 600,
           }, proof);
-          if (!producerCurrent()) return;
-          await apiClient.triggerTask(t, taskID, proof);
+          if (producerCurrent()) await apiClient.triggerTask(t, taskID, proof);
         } catch (error) {
-          if (!producerCurrent()) return;
-          throw error;
+          if (producerCurrent()) throw error;
         }
-      });
+      };
+      if (!producerCurrent()) return null;
+      if (protectedFirst) {
+        await withStepUp(async (proof) => {
+          if (producerCurrent()) await admitProtected(proof);
+        });
+      } else {
+        try {
+          await apiClient.triggerTaskBackup(t, taskID);
+        } catch (error) {
+          if (!producerCurrent()) return null;
+          // Only a real HTTP 403 refusal sends this Trigger to the protected route;
+          // a 2xx failure envelope carrying the same code is an ordinary failure.
+          if (!isStepUpRequiredError(error) || error.httpStatus !== 403) throw error;
+          if (!totpEnabled) {
+            prerequisite = true;
+            return null;
+          }
+          try {
+            const proof = await ensureStepUpProof(STEP_UP_ACTIONS.taskManualTrigger, ONE_SHOT_STEP_UP);
+            if (!producerCurrent()) return null;
+            await admitProtected(proof);
+          } catch (protectedError) {
+            if (!producerCurrent()) return null;
+            if (isStepUpRequiredError(protectedError)) clearStepUpProof(STEP_UP_ACTIONS.taskManualTrigger);
+            throw protectedError;
+          }
+        }
+      }
       if (!producerCurrent()) return null;
       const latestTask = await apiClient.getTask(t, taskID).catch(() => null);
-      if (!producerCurrent()) return null;
-      return latestTask;
+      return producerCurrent() ? latestTask : null;
     });
-    if (!producerCurrent()) return;
-    if (result && !result.ok) return;
-
+    if (!producerCurrent() || (result && !result.ok)) return;
+    // Reported after the attempt settles, so no shared warning is written for a missing enrollment.
+    if (prerequisite) throw new StepUpPrerequisiteError();
     const latest = result?.ok ? result.data : null;
     markTasksMutated();
     setTasks((prev) =>
@@ -311,7 +340,12 @@ export function useTaskOperations({
           : task
       )
     );
-  }, [exec, markTasksMutated, setTasks, token, totpEnabled, withStepUp]);
+  }, [clearStepUpProof, ensureStepUpProof, exec, markTasksMutated, setTasks, token, totpEnabled, withStepUp]);
+
+  const triggerTask = useCallback(
+    (taskID: number, isCurrent?: () => boolean) => runTrigger(taskID, isCurrent, false),
+    [runTrigger],
+  );
 
   const cancelTask = useCallback(async (taskID: number) => {
     const result = await exec(i18n.t("tasks.actions.cancelTask"), async (t) => {
@@ -332,7 +366,7 @@ export function useTaskOperations({
   }, [exec, markTasksMutated, setTasks]);
 
   const retryTask = useCallback(async (taskID: number, isCurrent?: () => boolean) => {
-    await triggerTask(taskID, isCurrent);
+    await runTrigger(taskID, isCurrent, true);
     if (!token || !attemptIsCurrent(isCurrent)) {
       return;
     }
@@ -343,7 +377,7 @@ export function useTaskOperations({
     } catch {
       // Keep last known open/acked alerts. Retry must not invent resolved.
     }
-  }, [setAlerts, token, triggerTask]);
+  }, [runTrigger, setAlerts, token]);
 
   const pauseTask = useCallback(async (taskID: number, cancelRunning?: boolean) => {
     const result = await exec(i18n.t("tasks.actions.pauseTask"), async (t) => {

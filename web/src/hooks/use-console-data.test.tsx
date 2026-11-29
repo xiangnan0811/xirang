@@ -1,7 +1,6 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import type { AlertRecord, NewTaskInput, NodeRecord, OverviewTrafficSeries, TaskRecord } from "@/types/domain";
 import { beginAuthTransitionBarrier, bumpAuthSessionGeneration, clearAuthTransitionBarrier } from "@/lib/api/core";
 import { AuthProvider } from "@/context/auth-context";
@@ -12,7 +11,7 @@ function ConsoleAuth({ children }: { children: ReactNode }) {
   return <AuthProvider>{children}</AuthProvider>;
 }
 
-const { apiClientMock, useStepUpActionMock, oneShotStepUpOptions } = vi.hoisted(() => {
+const { apiClientMock, useStepUpActionMock } = vi.hoisted(() => {
   const stepUpHookMock = vi.fn((stepUpAction?: unknown, options?: unknown) => async <T,>(action: (proof?: string) => Promise<T>) => {
     stepUpHookMock.lastAction = stepUpAction;
     stepUpHookMock.lastOptions = options;
@@ -20,7 +19,6 @@ const { apiClientMock, useStepUpActionMock, oneShotStepUpOptions } = vi.hoisted(
   }) as ReturnType<typeof vi.fn> & { lastAction?: unknown; lastOptions?: unknown };
 
   return {
-    oneShotStepUpOptions: { persist: false, reuseCached: false },
     useStepUpActionMock: stepUpHookMock,
     apiClientMock: {
       getNodes: vi.fn(),
@@ -43,6 +41,7 @@ const { apiClientMock, useStepUpActionMock, oneShotStepUpOptions } = vi.hoisted(
       updateTask: vi.fn(),
       deleteTask: vi.fn(),
       triggerTask: vi.fn(),
+      triggerTaskBackup: vi.fn(),
       cancelTask: vi.fn(),
       retryTask: vi.fn(),
       getTask: vi.fn(),
@@ -343,8 +342,7 @@ describe("useConsoleData", () => {
     apiClientMock.getNodes.mockResolvedValue([]);
     apiClientMock.getTasks.mockReturnValueOnce(pendingTasks.promise);
     apiClientMock.createTask.mockResolvedValue(createdTask);
-    apiClientMock.triggerTask.mockResolvedValue(undefined);
-    apiClientMock.requestTaskManualTriggerCredentialGrant.mockResolvedValue({ id: 1, status: "active" });
+    apiClientMock.triggerTaskBackup.mockResolvedValue({ runId: 1 });
     apiClientMock.getTask.mockResolvedValue(createTask(202, "running", 12));
 
     const { result } = renderHook(() => useConsoleData("token-1"), { wrapper: ConsoleAuth });
@@ -356,14 +354,11 @@ describe("useConsoleData", () => {
       await result.current.triggerTask(202);
     });
 
-    expect(useStepUpActionMock.lastAction).toBe(STEP_UP_ACTIONS.taskManualTrigger);
-    expect(useStepUpActionMock.lastOptions).toEqual(oneShotStepUpOptions);
-    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).toHaveBeenCalledWith("token-1", {
-      taskId: 202,
-      reason: "手动触发任务 #202",
-      requestedTtlSeconds: 600,
-    }, undefined);
-    expect(apiClientMock.requestTaskManualTriggerCredentialGrant.mock.invocationCallOrder[0]).toBeLessThan(apiClientMock.triggerTask.mock.invocationCallOrder[0]);
+    // The ordinary backup attempt never enters the protected step-up wrapper.
+    expect(useStepUpActionMock.lastAction).toBeUndefined();
+    expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledWith("token-1", 202);
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
     expect(result.current.tasks[0]?.status).toBe("running");
 
     await act(async () => {

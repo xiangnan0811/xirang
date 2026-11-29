@@ -2836,6 +2836,16 @@
           ]
         },
         {
+          "name": "TestManualBackupOnlyMigrationPostgres",
+          "required_paths": [
+            "TestManualBackupOnlyMigrationPostgres/active",
+            "TestManualBackupOnlyMigrationPostgres/retrying",
+            "TestManualBackupOnlyMigrationPostgres/effect",
+            "TestManualBackupOnlyMigrationPostgres/historical",
+            "TestManualBackupOnlyMigrationPostgres/drift"
+          ]
+        },
+        {
           "name": "TestProcessingBackfillQuotaMigrationPostgres",
           "required_paths": [
             "TestProcessingBackfillQuotaMigrationPostgres",

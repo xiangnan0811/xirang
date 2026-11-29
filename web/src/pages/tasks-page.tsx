@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useNavigate } from "react-router-dom";
 import { useSharedContext } from "@/context/shared-context.hooks";
 import { useNodesContext } from "@/context/nodes-context.hooks";
 import { useTasksContext } from "@/context/tasks-context.hooks";
@@ -24,6 +25,7 @@ import { useStepUpAction } from "@/hooks/use-step-up-action";
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 import { useAuth } from "@/context/auth-context.hooks";
 import { sensitiveStepUpBlock } from "@/lib/sensitive-step-up";
+import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import type { AuthRole } from "@/context/auth-context.shared";
 import { apiClient } from "@/lib/api/client";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
@@ -57,6 +59,7 @@ function isTaskTriggerRole(role: AuthRole | null): boolean {
 
 export function TasksPage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const { globalSearch, setGlobalSearch } = useSharedContext();
   const { nodes, refreshNodes } = useNodesContext();
   const {
@@ -414,10 +417,10 @@ export function TasksPage() {
 
   const handleTrigger = async (taskId: number) => {
     if (!isTaskTriggerRole(roleRef.current)) return;
-    if (protectedTaskBlocked()) return;
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
     const isCurrent = () => triggerStillCurrent(generation, sessionGeneration);
+    if (!isCurrent()) return;
     try {
       setPendingAction({ id: taskId, action: "trigger" });
       await triggerTask(taskId, isCurrent);
@@ -425,6 +428,15 @@ export function TasksPage() {
       toast.success(t("tasks.triggerSuccess", { id: taskId }));
     } catch (error) {
       if (!isCurrent()) return;
+      if (error instanceof StepUpPrerequisiteError) {
+        toast.error(t("tasks.triggerProtectedTotpRequired", { id: taskId }), {
+          action: {
+            label: t("settings.tabs.account"),
+            onClick: () => navigate("/app/settings?tab=account", { state: { securityReturnTo: "/app/tasks" } }),
+          },
+        });
+        return;
+      }
       toast.error(getErrorMessage(error));
     } finally {
       if (isCurrent()) {
@@ -681,7 +693,7 @@ export function TasksPage() {
 
       <TaskRunStatistics tasks={tasks} />
 
-      {canTriggerTasks && totpEnabled === false ? <StepUpPrerequisiteNotice /> : null}
+      {canTriggerTasks && totpEnabled === false ? <StepUpPrerequisiteNotice message={t("tasks.triggerPrerequisiteNotice")} /> : null}
 
       <DataSurface>
         <DataSurfaceToolbar className="space-y-3">

@@ -809,16 +809,23 @@ func (h *TaskHandler) Delete(c *gin.Context) {
 	respondOK(c, result)
 }
 
+// IsManualBackupTrigger identifies the only mode eligible for backup admission.
+func IsManualBackupTrigger(c *gin.Context) bool {
+	return c.Query("mode") == "backup"
+}
+
 // Trigger godoc
 // @Summary      手动触发任务
-// @Description  立即手动触发任务执行，返回新创建的 run_id
+// @Description  立即手动触发任务执行，返回新创建的 run_id。mode=backup 尝试普通备份；需要保护的任务返回 STEP_UP_REQUIRED，客户端应通过默认模式完成二次验证和授权后重试。
 // @Tags         tasks
 // @Security     Bearer
 // @Produce      json
 // @Param        id   path      int  true  "任务 ID"
+// @Param        mode query string false "使用 backup 尝试普通备份；省略或其他值使用受保护的触发流程"
 // @Success      202  {object}  handlers.Response
 // @Failure      400  {object}  handlers.Response
 // @Failure      401  {object}  handlers.Response
+// @Failure      403  {object}  handlers.Response  "权限拒绝，或 data.error_code=STEP_UP_REQUIRED 的条件验证挑战"
 // @Router       /tasks/{id}/trigger [post]
 func (h *TaskHandler) Trigger(c *gin.Context) {
 	id, ok := parseID(c, "id")
@@ -830,18 +837,37 @@ func (h *TaskHandler) Trigger(c *gin.Context) {
 	auditMetadata := taskCredentialAuditMetadata("manual", auditTask, hasAuditTask)
 	nodeID := taskCredentialAuditNodeID(auditTask, hasAuditTask)
 
-	runID, err := h.service().TriggerTask(id)
+	var runID uint
+	var err error
+	if IsManualBackupTrigger(c) {
+		runID, err = h.service().TriggerManualBackup(c.Request.Context(), id, middleware.CurrentUserID(c), middleware.CurrentRole(c))
+	} else {
+		runID, err = h.service().TriggerTask(id)
+	}
 	if err != nil {
+		auditError := err.Error()
+		if errors.Is(err, task.ErrManualBackupAdmissionUnavailable) {
+			auditError = task.ErrManualBackupAdmissionUnavailable.Error()
+		}
 		writeCredentialAuditFromGin(c, h.db, credentialaudit.Event{
 			Action:       "task.manual_trigger",
 			Purpose:      auditPurpose,
 			NodeID:       nodeID,
 			TaskID:       credentialaudit.PtrUint(id),
 			Outcome:      credentialaudit.OutcomeFailure,
-			ErrorMessage: err.Error(),
+			ErrorMessage: auditError,
 			Metadata:     auditMetadata,
 		})
-		respondBadRequest(c, err.Error())
+		switch {
+		case errors.Is(err, task.ErrManualBackupAdmissionUnavailable):
+			respondInternalError(c, task.ErrManualBackupAdmissionUnavailable)
+		case errors.Is(err, task.ErrManualBackupStepUpRequired):
+			respondStepUpRequired(c, auth.StepUpActionTaskManualTrigger)
+		case errors.Is(err, task.ErrManualBackupForbidden):
+			respondForbidden(c, "无权触发任务")
+		default:
+			respondBadRequest(c, err.Error())
+		}
 		return
 	}
 	writeCredentialAuditFromGin(c, h.db, credentialaudit.Event{

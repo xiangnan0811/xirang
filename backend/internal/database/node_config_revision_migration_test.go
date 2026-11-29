@@ -38,7 +38,7 @@ func testNodeConfigRevisionMigration(t *testing.T, f migrationFixture) {
 			t.Fatal(err)
 		}
 		assertMigrationVersion(t, m, 101)
-		if err := VerifyCurrentSchema(f.recoveryWorkerGorm(t, db), f.engine); err != nil {
+		if err := validateMinimumRecoverySchema(db, f.engine, 101); err != nil {
 			t.Fatal(err)
 		}
 		first := nodeConfigRevision(t, db, 101)
@@ -76,7 +76,7 @@ func testNodeConfigRevisionMigration(t *testing.T, f migrationFixture) {
 		if got := probeTestGeneration(t, db, "nodes", 101); got != revisionMigrationProbeGeneration {
 			t.Fatal("reupgrade changed probe identity")
 		}
-		if err := VerifyCurrentSchema(f.recoveryWorkerGorm(t, db), f.engine); err != nil {
+		if err := validateMinimumRecoverySchema(db, f.engine, 101); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -149,7 +149,7 @@ func testNodeConfigRevisionMigration(t *testing.T, f migrationFixture) {
 					f.mustExec(t, db, `CREATE OR REPLACE FUNCTION nodes_config_revision_set() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$`)
 				}
 				for _, verify := range []func() error{
-					func() error { return VerifyCurrentSchema(f.recoveryWorkerGorm(t, db), f.engine) },
+					func() error { return validateMinimumRecoverySchema(db, f.engine, 101) },
 					func() error { return RunMigrations(f.recoveryWorkerGorm(t, db), f.engine) },
 				} {
 					if err := verify(); !errors.Is(err, ErrMigrationSchemaDrift) {
@@ -164,7 +164,7 @@ func testNodeConfigRevisionMigration(t *testing.T, f migrationFixture) {
 		m, db := f.openAt(t, 101)
 		f.mustExec(t, db, `ALTER TABLE node_probe_state DROP COLUMN applied_status`)
 		for _, verify := range []func() error{
-			func() error { return VerifyCurrentSchema(f.recoveryWorkerGorm(t, db), f.engine) },
+			func() error { return validateMinimumRecoverySchema(db, f.engine, 101) },
 			func() error { return RunMigrations(f.recoveryWorkerGorm(t, db), f.engine) },
 		} {
 			if err := verify(); !errors.Is(err, ErrMigrationSchemaDrift) {

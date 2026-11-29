@@ -803,6 +803,19 @@ func RequireTaskRestoreCredentialGrant(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+// RequireTaskManualTriggerCredentialGrantUnlessBackup preserves the protected
+// trigger grant except for the explicit, service-checked backup mode.
+func RequireTaskManualTriggerCredentialGrantUnlessBackup(db *gorm.DB) gin.HandlerFunc {
+	requireGrant := RequireTaskManualTriggerCredentialGrant(db)
+	return func(c *gin.Context) {
+		if IsManualBackupTrigger(c) {
+			c.Next()
+			return
+		}
+		requireGrant(c)
+	}
+}
+
 func RequireTaskManualTriggerCredentialGrant(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		taskID, ok := parseID(c, "id")

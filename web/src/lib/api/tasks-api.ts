@@ -1091,6 +1091,12 @@ function mapTaskFailureSummary(raw: unknown): TaskFailureSummary {
   return { failedTasks, windowHours: 24 };
 }
 
+// Run admissions (trigger, backup trigger, restore) share one POST and its run_id answer.
+async function requestTaskRun(path: string, token: string, stepUpProof?: string, body?: unknown): Promise<{ runId?: number }> {
+  const payload = await request<{ run_id?: number }>(path, { method: "POST", token, stepUpProof, body });
+  return { runId: payload.run_id };
+}
+
 export function createTasksApi() {
   return {
     async getTasks(token: string, options?: { signal?: AbortSignal; sort?: string }): Promise<TaskRecord[]> {
@@ -1395,13 +1401,14 @@ export function createTasksApi() {
       return rows.map((row) => mapTaskLog(row));
     },
 
-    async triggerTask(token: string, taskId: number, stepUpProof?: string): Promise<{ runId?: number }> {
-      const payload = await request<{ message?: string; run_id?: number }>(`/tasks/${taskId}/trigger`, {
-        method: "POST",
-        token,
-        stepUpProof
-      });
-      return { runId: payload.run_id };
+    triggerTask(token: string, taskId: number, stepUpProof?: string): Promise<{ runId?: number }> {
+      return requestTaskRun(`/tasks/${taskId}/trigger`, token, stepUpProof);
+    },
+
+    // Ordinary backup admission with the session alone. A saved task that needs protected
+    // triggering answers HTTP 403 STEP_UP_REQUIRED; resume through triggerTask with a proof.
+    triggerTaskBackup(token: string, taskId: number): Promise<{ runId?: number }> {
+      return requestTaskRun(`/tasks/${taskId}/trigger?mode=backup`, token);
     },
 
     async cancelTask(token: string, taskId: number): Promise<void> {
@@ -1411,14 +1418,8 @@ export function createTasksApi() {
       });
     },
 
-    async restoreTask(token: string, taskId: number, targetPath?: string, stepUpProof?: string): Promise<{ runId?: number }> {
-      const payload = await request<{ message?: string; run_id?: number }>(`/tasks/${taskId}/restore`, {
-        method: "POST",
-        token,
-        stepUpProof,
-        body: targetPath ? { target_path: targetPath } : {}
-      });
-      return { runId: payload.run_id };
+    restoreTask(token: string, taskId: number, targetPath?: string, stepUpProof?: string): Promise<{ runId?: number }> {
+      return requestTaskRun(`/tasks/${taskId}/restore`, token, stepUpProof, targetPath ? { target_path: targetPath } : {});
     },
 
     async batchTriggerTasks(token: string, taskIds: number[], stepUpProof?: string): Promise<{ total: number; successCount: number }> {

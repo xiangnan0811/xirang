@@ -180,7 +180,7 @@ func durableTaskContext(ctx context.Context) context.Context {
 // by the durable run identity: a runner must be able to close a row it was
 // handed even when the row's TaskID or immutable node snapshot is invalid,
 // while a live owner from another process remains fenced.
-func (m *Manager) failTaskRunBeforeExecutor(ctx context.Context, runID uint, message string) error {
+func (m *Manager) failTaskRunBeforeExecutor(ctx context.Context, runID uint, message string, stopRestrictedRetry ...bool) error {
 	if m == nil || m.db == nil || runID == 0 {
 		return errors.New("task run rejection persistence unavailable")
 	}
@@ -314,6 +314,9 @@ func (m *Manager) failTaskRunBeforeExecutor(ctx context.Context, runID uint, mes
 				deadline = nil
 			} else {
 				retrySchedule.separate = cursorMode == model.TaskRunCronCursorModeRegularV1
+			}
+			if run.ManualBackupOnly && len(stopRestrictedRetry) > 0 && stopRestrictedRetry[0] {
+				shouldRetry = false
 			}
 			if !shouldRetry {
 				nextStatus = StatusFailed
@@ -1331,7 +1334,7 @@ func buildTerminalEffects(
 		}
 	}
 
-	if ordinary {
+	if ordinary && !run.ManualBackupOnly {
 		var downstreams []model.Task
 		if err := tx.Where("depends_on_task_id = ?", taskEntity.ID).Order("id ASC").Find(&downstreams).Error; err != nil {
 			return nil, err
@@ -1918,6 +1921,28 @@ func (m *Manager) executeRetryTaskRunEffect(ctx context.Context, effect model.Ta
 		if activeCount > 0 {
 			return markTaskRunEffectSucceededTx(tx, currentEffect.ID, m.executionOwnerID)
 		}
+		if latestRun.ManualBackupOnly {
+			if err := loadTaskNodeForFingerprint(tx, &taskEntity); err != nil {
+				return err
+			}
+			fingerprint := model.TaskRunBackupConfigFingerprint(taskEntity)
+			if (taskEntity.DependsOnTaskID != nil && *taskEntity.DependsOnTaskID != 0) || fingerprint == "" || latestRun.BackupConfigFingerprint == "" ||
+				fingerprint != latestRun.BackupConfigFingerprint || latestRun.NodeIDSnapshot != taskEntity.NodeID ||
+				latestRun.ExecutorTypeSnapshot != strings.ToLower(strings.TrimSpace(taskEntity.ExecutorType)) {
+				updates := map[string]interface{}{"status": string(StatusFailed), "last_error": "备份配置已更改，重试已停止"}
+				if cursorMode == model.TaskRunCronCursorModeLegacy {
+					updates["next_run_at"] = cronutil.Next(taskEntity.CronSpec)
+				}
+				updated := tx.Model(&model.Task{}).Where("id = ? AND status = ?", taskEntity.ID, string(StatusRetrying)).Updates(updates)
+				if updated.Error != nil {
+					return updated.Error
+				}
+				if updated.RowsAffected != 1 {
+					return errTaskRunCASLost
+				}
+				return markTaskRunEffectSucceededTx(tx, currentEffect.ID, m.executionOwnerID)
+			}
+		}
 
 		chainRunID := payload.ChainRunID
 		if err := validateTaskTargetOwnershipTx(tx, &taskEntity); err != nil {
@@ -1945,6 +1970,10 @@ func (m *Manager) executeRetryTaskRunEffect(ctx context.Context, effect model.Ta
 			// retaining the payload's upstream identity avoids reusing it in
 			// the unique task/upstream index while preserving lineage.
 			UpstreamTaskRunID: nil,
+			ManualBackupOnly:  latestRun.ManualBackupOnly,
+		}
+		if latestRun.ManualBackupOnly {
+			retryRun.BackupConfigFingerprint = latestRun.BackupConfigFingerprint
 		}
 		if err := tx.Create(&retryRun).Error; err != nil {
 			return err

@@ -5,7 +5,7 @@ import { securityReturnPath } from "@/lib/step-up-prerequisite";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Button } from "@/components/ui/button";
 
-export function StepUpPrerequisiteNotice({ className }: { className?: string }) {
+export function StepUpPrerequisiteNotice({ className, message }: { className?: string; message?: string }) {
   const { token, totpEnabled, authTransitioning } = useAuth();
   const { pathname } = useLocation();
   const { t } = useTranslation();
@@ -16,7 +16,7 @@ export function StepUpPrerequisiteNotice({ className }: { className?: string }) 
   const returnTo = securityReturnPath(pathname);
   return (
     <InlineAlert tone="warning" className={className}>
-      <p>{t("stepUp.prerequisiteNotice")}</p>
+      <p>{message ?? t("stepUp.prerequisiteNotice")}</p>
       <Button asChild size="sm" variant="outline" className="mt-2">
         <Link to="/app/settings?tab=account" state={returnTo ? { securityReturnTo: returnTo } : undefined}>
           {t("stepUp.enableTOTP")}

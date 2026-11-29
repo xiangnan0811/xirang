@@ -7,6 +7,7 @@ import { MemoryRouter } from "react-router-dom";
 import i18n from "@/i18n";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import { toast } from "@/components/ui/toast-sonner";
+import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import { taskPreviewConnectEligibility } from "./tasks-page.utils";
 import { TasksPage } from "./tasks-page";
 
@@ -890,10 +891,13 @@ describe("TasksPage", () => {
     expect((triggerTaskMock.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
   });
 
-  it("does not trigger a task when two-factor authentication is disabled", async () => {
+  it("triggers an ordinary backup without two-factor authentication and scopes the enrollment notice", async () => {
     authRef.current.totpEnabled = false;
+    authRef.current.role = "operator";
     const triggerTaskMock = vi.fn().mockResolvedValue(undefined);
-    createContext({ triggerTask: triggerTaskMock });
+    const retryTaskMock = vi.fn().mockResolvedValue(undefined);
+    createContext({ triggerTask: triggerTaskMock, retryTask: retryTaskMock });
+    vi.mocked(toast.success).mockClear();
     const user = userEvent.setup();
 
     render(
@@ -904,11 +908,44 @@ describe("TasksPage", () => {
 
     await user.click(screen.getAllByRole("button", { name: "触发" })[0]);
 
-    expect(triggerTaskMock).not.toHaveBeenCalled();
+    expect(triggerTaskMock).toHaveBeenCalledWith(102, expect.any(Function));
+    expect((triggerTaskMock.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(i18n.t("tasks.triggerSuccess", { id: 102 })));
+    expect(screen.getByText(i18n.t("tasks.triggerPrerequisiteNotice"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("stepUp.prerequisiteNotice"))).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /stepUp.enableTOTP|启用两步验证|Enable two-factor/ })).toHaveAttribute(
       "href",
       "/app/settings?tab=account",
     );
+
+    const retry = screen.getAllByRole("button", { name: "重试任务" }).find((button) => !button.hasAttribute("disabled"));
+    await user.click(retry!);
+    expect(retryTaskMock).not.toHaveBeenCalled();
+  });
+
+  it("offers account security when a protected trigger needs two-factor enrollment", async () => {
+    authRef.current.totpEnabled = false;
+    const triggerTaskMock = vi.fn().mockRejectedValue(new StepUpPrerequisiteError());
+    createContext({ triggerTask: triggerTaskMock });
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(toast.error).mockClear();
+    const user = userEvent.setup();
+
+    render(
+      <MemoryRouter>
+        <TasksPage />
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getAllByRole("button", { name: "触发" })[0]);
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    const [message, options] = vi.mocked(toast.error).mock.calls[0] as unknown as [string, { action: { label: string; onClick: () => void } }];
+    expect(message).toBe(i18n.t("tasks.triggerProtectedTotpRequired", { id: 102 }));
+    expect(options.action.label).toBe(i18n.t("settings.tabs.account"));
+    options.action.onClick();
+    expect(navigateMock).toHaveBeenCalledWith("/app/settings?tab=account", { state: { securityReturnTo: "/app/tasks" } });
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   it("does not confirm a batch trigger when two-factor authentication is disabled", async () => {

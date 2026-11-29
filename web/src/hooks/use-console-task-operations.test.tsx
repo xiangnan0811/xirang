@@ -13,6 +13,7 @@ const { apiClientMock } = vi.hoisted(() => ({
   apiClientMock: {
     requestTaskManualTriggerCredentialGrant: vi.fn(),
     triggerTask: vi.fn(),
+    triggerTaskBackup: vi.fn(),
     getTask: vi.fn(),
     getAlerts: vi.fn(),
     getTaskLogs: vi.fn(),
@@ -32,13 +33,17 @@ function createDeferred<T>() {
   return { promise, resolve, reject };
 }
 
-function stepUpRequired() {
-  return new ApiError(403, "需要二次验证", {
+function stepUpRequired(httpStatus?: number) {
+  const error = new ApiError(403, "需要二次验证", {
     code: 403,
     message: "需要二次验证",
     data: { error_code: "STEP_UP_REQUIRED", proof_ttl_seconds: 300 },
   });
+  if (httpStatus !== undefined) error.httpStatus = httpStatus;
+  return error;
 }
+
+const oneShotStepUp = { persist: false, reuseCached: false };
 
 function createTask(id: number): TaskRecord {
   return {
@@ -125,12 +130,14 @@ describe("useTaskOperations trigger lifetime", () => {
     clearAuthTransitionBarrier();
     apiClientMock.requestTaskManualTriggerCredentialGrant.mockReset();
     apiClientMock.triggerTask.mockReset();
+    apiClientMock.triggerTaskBackup.mockReset();
     apiClientMock.getTask.mockReset();
     apiClientMock.getAlerts.mockReset();
     apiClientMock.getTaskLogs.mockReset();
     apiClientMock.getTaskLogs.mockResolvedValue([]);
     apiClientMock.requestTaskManualTriggerCredentialGrant.mockResolvedValue({ id: 1, status: "active" });
     apiClientMock.triggerTask.mockResolvedValue(undefined);
+    apiClientMock.triggerTaskBackup.mockResolvedValue({ runId: 9 });
     apiClientMock.getTask.mockResolvedValue({ ...createTask(7), status: "running", progress: 40 });
     apiClientMock.getAlerts.mockResolvedValue([]);
   });
@@ -139,24 +146,200 @@ describe("useTaskOperations trigger lifetime", () => {
     clearAuthTransitionBarrier();
   });
 
-  it("triggers and reads back while the captured predicate stays current", async () => {
+  it("triggers an ordinary backup and reads back while the captured predicate stays current", async () => {
     const { result, setTasks, tasks, markTasksMutated, ensureStepUpProof } = renderOperations();
     await act(async () => {
       await result.current.triggerTask(7, () => true);
     });
 
-    expect(apiClientMock.requestTaskManualTriggerCredentialGrant.mock.invocationCallOrder[0])
-      .toBeLessThan(apiClientMock.triggerTask.mock.invocationCallOrder[0]);
-    expect(apiClientMock.triggerTask.mock.invocationCallOrder[0])
+    expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledWith("token-1", 7);
+    expect(apiClientMock.triggerTaskBackup.mock.invocationCallOrder[0])
       .toBeLessThan(apiClientMock.getTask.mock.invocationCallOrder[0]);
-    expect(apiClientMock.triggerTask).toHaveBeenCalledWith("token-1", 7, undefined);
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
     expect(ensureStepUpProof).not.toHaveBeenCalled();
     expect(markTasksMutated).toHaveBeenCalledTimes(1);
     const updated = setTasks.mock.calls[0]?.[0](tasks);
     expect(updated[0]).toMatchObject({ id: 7, status: "running", progress: 40 });
   });
 
-  it("retries step-up for an operator when the grant is still current", async () => {
+  it("triggers an ordinary backup without two-factor authentication", async () => {
+    const { result, setTasks, ensureStepUpProof, handleWriteApiError } = renderOperations({ totpEnabled: false });
+    await act(async () => {
+      await result.current.triggerTask(7, () => true);
+    });
+
+    expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledWith("token-1", 7);
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
+    expect(ensureStepUpProof).not.toHaveBeenCalled();
+    expect(handleWriteApiError).not.toHaveBeenCalled();
+    expect(setTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back once to proof, Task-ID grant and default-mode trigger on a real HTTP 403 challenge", async () => {
+    apiClientMock.triggerTaskBackup.mockRejectedValueOnce(stepUpRequired(403));
+    const { result, ensureStepUpProof, setTasks } = renderOperations({ strict: true });
+    ensureStepUpProof.mockResolvedValue("proof-1");
+
+    await act(async () => {
+      await result.current.triggerTask(7, () => true);
+    });
+
+    expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledTimes(1);
+    expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
+    expect(ensureStepUpProof).toHaveBeenCalledWith(STEP_UP_ACTIONS.taskManualTrigger, oneShotStepUp);
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).toHaveBeenCalledWith("token-1", {
+      taskId: 7,
+      reason: "手动触发任务 #7",
+      requestedTtlSeconds: 600,
+    }, "proof-1");
+    expect(apiClientMock.triggerTask).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.triggerTask).toHaveBeenCalledWith("token-1", 7, "proof-1");
+    expect(apiClientMock.triggerTaskBackup.mock.invocationCallOrder[0])
+      .toBeLessThan(ensureStepUpProof.mock.invocationCallOrder[0]);
+    expect(ensureStepUpProof.mock.invocationCallOrder[0])
+      .toBeLessThan(apiClientMock.requestTaskManualTriggerCredentialGrant.mock.invocationCallOrder[0]);
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant.mock.invocationCallOrder[0])
+      .toBeLessThan(apiClientMock.triggerTask.mock.invocationCallOrder[0]);
+    expect(setTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry a protected trigger that is challenged again", async () => {
+    apiClientMock.triggerTaskBackup.mockRejectedValueOnce(stepUpRequired(403));
+    const second = stepUpRequired(403);
+    apiClientMock.triggerTask.mockRejectedValueOnce(second);
+    const { result, ensureStepUpProof, clearStepUpProof, setTasks } = renderOperations();
+    ensureStepUpProof.mockResolvedValue("proof-1");
+
+    await expect(act(async () => {
+      await result.current.triggerTask(7, () => true);
+    })).rejects.toBe(second);
+
+    expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.triggerTask).toHaveBeenCalledTimes(1);
+    expect(clearStepUpProof).toHaveBeenCalledWith(STEP_UP_ACTIONS.taskManualTrigger);
+    expect(setTasks).not.toHaveBeenCalled();
+  });
+
+  it("treats a 2xx STEP_UP_REQUIRED envelope as an ordinary failure", async () => {
+    const mimic = stepUpRequired(200);
+    apiClientMock.triggerTaskBackup.mockRejectedValueOnce(mimic);
+    const { result, ensureStepUpProof, setTasks } = renderOperations();
+
+    await expect(act(async () => {
+      await result.current.triggerTask(7, () => true);
+    })).rejects.toBe(mimic);
+
+    expect(ensureStepUpProof).not.toHaveBeenCalled();
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
+    expect(setTasks).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an ordinary HTTP 403", () => Object.assign(new ApiError(403, "forbidden"), { httpStatus: 403 })],
+    ["a network failure", () => new Error("network down")],
+  ])("stops on %s without proof or grant", async (_label, makeError) => {
+    const failure = makeError();
+    apiClientMock.triggerTaskBackup.mockRejectedValueOnce(failure);
+    const { result, ensureStepUpProof, setTasks } = renderOperations();
+
+    await expect(act(async () => {
+      await result.current.triggerTask(7, () => true);
+    })).rejects.toBe(failure);
+
+    expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledTimes(1);
+    expect(ensureStepUpProof).not.toHaveBeenCalled();
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
+    expect(setTasks).not.toHaveBeenCalled();
+  });
+
+  it("reports the enrollment prerequisite on a protected challenge without two-factor authentication", async () => {
+    apiClientMock.triggerTaskBackup.mockRejectedValueOnce(stepUpRequired(403));
+    const { result, ensureStepUpProof, setTasks, handleWriteApiError } = renderOperations({ totpEnabled: false });
+
+    await expect(act(async () => {
+      await result.current.triggerTask(7, () => true);
+    })).rejects.toBeInstanceOf(StepUpPrerequisiteError);
+
+    expect(ensureStepUpProof).not.toHaveBeenCalled();
+    expect(handleWriteApiError).not.toHaveBeenCalled();
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
+    expect(setTasks).not.toHaveBeenCalled();
+  });
+
+  it("ignores a protected challenge that lands after the identity went stale", async () => {
+    const backup = createDeferred<unknown>();
+    apiClientMock.triggerTaskBackup.mockReturnValueOnce(backup.promise);
+    let current = true;
+    const { result, ensureStepUpProof, clearStepUpProof, setTasks, handleWriteApiError } = renderOperations();
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.triggerTask(7, () => current);
+    });
+    await waitFor(() => expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledTimes(1));
+    current = false;
+    await act(async () => {
+      backup.reject(stepUpRequired(403));
+      await pending;
+    });
+
+    expect(ensureStepUpProof).not.toHaveBeenCalled();
+    expect(clearStepUpProof).not.toHaveBeenCalled();
+    expect(handleWriteApiError).not.toHaveBeenCalled();
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
+    expect(setTasks).not.toHaveBeenCalled();
+  });
+
+  it("does not grant with a proof that arrives after the session generation changed", async () => {
+    apiClientMock.triggerTaskBackup.mockRejectedValueOnce(stepUpRequired(403));
+    const { result, ensureStepUpProof, setTasks } = renderOperations();
+    ensureStepUpProof.mockImplementation(async () => {
+      bumpAuthSessionGeneration();
+      return "proof-1";
+    });
+
+    await act(async () => {
+      await result.current.triggerTask(7, () => true);
+    });
+
+    expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
+    expect(setTasks).not.toHaveBeenCalled();
+  });
+
+  it("does not send the backup trigger while authentication is transitioning", async () => {
+    beginAuthTransitionBarrier();
+    const { result, setTasks } = renderOperations({ totpEnabled: false });
+    await act(async () => {
+      await result.current.triggerTask(7, () => true);
+    });
+    expect(apiClientMock.triggerTaskBackup).not.toHaveBeenCalled();
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(setTasks).not.toHaveBeenCalled();
+  });
+
+  it("keeps failed-task retry on the protected grant path", async () => {
+    const { result, ensureStepUpProof } = renderOperations();
+    await act(async () => {
+      await result.current.retryTask(7, () => true);
+    });
+
+    expect(apiClientMock.triggerTaskBackup).not.toHaveBeenCalled();
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant.mock.invocationCallOrder[0])
+      .toBeLessThan(apiClientMock.triggerTask.mock.invocationCallOrder[0]);
+    expect(apiClientMock.triggerTask).toHaveBeenCalledWith("token-1", 7, undefined);
+    expect(ensureStepUpProof).not.toHaveBeenCalled();
+  });
+
+  it("retries step-up for an operator retry when the grant is still current", async () => {
     const { result, ensureStepUpProof, setTasks } = renderOperations({ strict: true });
     ensureStepUpProof.mockResolvedValue("proof-1");
     apiClientMock.requestTaskManualTriggerCredentialGrant
@@ -164,14 +347,11 @@ describe("useTaskOperations trigger lifetime", () => {
       .mockResolvedValueOnce({ id: 1, status: "active" });
 
     await act(async () => {
-      await result.current.triggerTask(7, () => true);
+      await result.current.retryTask(7, () => true);
     });
 
     expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
-    expect(ensureStepUpProof).toHaveBeenCalledWith(
-      STEP_UP_ACTIONS.taskManualTrigger,
-      { persist: false, reuseCached: false },
-    );
+    expect(ensureStepUpProof).toHaveBeenCalledWith(STEP_UP_ACTIONS.taskManualTrigger, oneShotStepUp);
     expect(apiClientMock.requestTaskManualTriggerCredentialGrant).toHaveBeenNthCalledWith(2, "token-1", {
       taskId: 7,
       reason: "手动触发任务 #7",
@@ -186,7 +366,9 @@ describe("useTaskOperations trigger lifetime", () => {
     const { result, ensureStepUpProof, setTasks, markTasksMutated } = renderOperations();
     await act(async () => {
       await result.current.triggerTask(7, () => false);
+      await result.current.retryTask(7, () => false);
     });
+    expect(apiClientMock.triggerTaskBackup).not.toHaveBeenCalled();
     expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
     expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
     expect(ensureStepUpProof).not.toHaveBeenCalled();
@@ -194,7 +376,7 @@ describe("useTaskOperations trigger lifetime", () => {
     expect(markTasksMutated).not.toHaveBeenCalled();
   });
 
-  it("stops after the grant and before trigger when the attempt goes stale", async () => {
+  it("stops a retry after the grant and before trigger when the attempt goes stale", async () => {
     let current = true;
     apiClientMock.requestTaskManualTriggerCredentialGrant.mockImplementation(async () => {
       current = false;
@@ -202,7 +384,7 @@ describe("useTaskOperations trigger lifetime", () => {
     });
     const { result, setTasks, ensureStepUpProof } = renderOperations();
     await act(async () => {
-      await result.current.triggerTask(7, () => current);
+      await result.current.retryTask(7, () => current);
     });
     expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
     expect(apiClientMock.getTask).not.toHaveBeenCalled();
@@ -210,14 +392,14 @@ describe("useTaskOperations trigger lifetime", () => {
     expect(ensureStepUpProof).not.toHaveBeenCalled();
   });
 
-  it("swallows a stale step-up rejection inside the grant callback", async () => {
+  it("swallows a stale retry step-up rejection inside the grant callback", async () => {
     const grant = createDeferred<unknown>();
     apiClientMock.requestTaskManualTriggerCredentialGrant.mockReturnValueOnce(grant.promise);
     let current = true;
     const { result, ensureStepUpProof, setTasks, clearStepUpProof } = renderOperations();
     let pending!: Promise<void>;
     act(() => {
-      pending = result.current.triggerTask(7, () => current);
+      pending = result.current.retryTask(7, () => current);
     });
     await waitFor(() => expect(apiClientMock.requestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1));
     current = false;
@@ -234,14 +416,15 @@ describe("useTaskOperations trigger lifetime", () => {
 
   it("skips readback and local state after the trigger when the attempt goes stale", async () => {
     let current = true;
-    apiClientMock.triggerTask.mockImplementation(async () => {
+    apiClientMock.triggerTaskBackup.mockImplementation(async () => {
       current = false;
+      return { runId: 9 };
     });
     const { result, setTasks, markTasksMutated } = renderOperations();
     await act(async () => {
       await result.current.triggerTask(7, () => current);
     });
-    expect(apiClientMock.triggerTask).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledTimes(1);
     expect(apiClientMock.getTask).not.toHaveBeenCalled();
     expect(setTasks).not.toHaveBeenCalled();
     expect(markTasksMutated).not.toHaveBeenCalled();
@@ -267,6 +450,7 @@ describe("useTaskOperations trigger lifetime", () => {
       await currentDemo.result.current.triggerTask(7);
     });
     expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTaskBackup).not.toHaveBeenCalled();
     expect(currentDemo.ensureDemoWriteAllowed).toHaveBeenCalled();
     expect(currentDemo.markTasksMutated).toHaveBeenCalledTimes(1);
     expect(currentDemo.setTasks).toHaveBeenCalledTimes(1);
@@ -314,28 +498,28 @@ describe("useTaskOperations trigger lifetime", () => {
     expect(setAlerts).not.toHaveBeenCalled();
   });
 
-  it("propagates a current non-step-up trigger failure", async () => {
+  it("propagates a current non-step-up retry failure", async () => {
     apiClientMock.requestTaskManualTriggerCredentialGrant.mockRejectedValue(new Error("grant down"));
     const { result, setTasks, ensureStepUpProof } = renderOperations();
     await expect(act(async () => {
-      await result.current.triggerTask(7, () => true);
+      await result.current.retryTask(7, () => true);
     })).rejects.toThrow("grant down");
     expect(ensureStepUpProof).not.toHaveBeenCalled();
     expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
     expect(setTasks).not.toHaveBeenCalled();
   });
 
-  it("does not grant or trigger when two-factor authentication is disabled", async () => {
+  it("does not grant or trigger a retry when two-factor authentication is disabled", async () => {
     const { result } = renderOperations({ totpEnabled: false });
-    await expect(result.current.triggerTask(7, () => true)).rejects.toBeInstanceOf(StepUpPrerequisiteError);
+    await expect(result.current.retryTask(7, () => true)).rejects.toBeInstanceOf(StepUpPrerequisiteError);
     expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
     expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
   });
 
-  it("does not grant while authentication is transitioning", async () => {
+  it("does not grant a retry while authentication is transitioning", async () => {
     beginAuthTransitionBarrier();
     const { result } = renderOperations();
-    await expect(result.current.triggerTask(7, () => true)).rejects.toBeInstanceOf(StepUpPausedError);
+    await expect(result.current.retryTask(7, () => true)).rejects.toBeInstanceOf(StepUpPausedError);
     expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
     expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
   });

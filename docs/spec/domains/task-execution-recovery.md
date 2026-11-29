@@ -240,6 +240,7 @@ admin/viewer 查看全部合格的现存历史，包含 `node_id_snapshot=0` 的
 执行租约、原子结束和 TaskRunEffect 持久化副作用保证重启可调和；批次幂等和派发回执避免重复边。历史重复 `(task_id, upstream_task_run_id)` 在标记 dirty 前拒绝迁移，须离线核实真实历史，不能猜测删除。使用过的 effect/批次回执禁止擦除降级。
 
 - `000082` 保存私有不可变 cron occurrence 与执行备份配置 fingerprint，历史 NULL/空值保持未知。普通备份恢复要求匹配节点和 policy 执行输入；预约与执行入口使用同一锁定策略快照。
+- 经主会话预约的单次普通备份在持久运行中保存其准入范围，公开触发来源仍为 `manual`。执行和自动重试沿用已核对的节点、执行器和备份配置绑定。配置漂移使本次运行或重试停止。该运行不会派发后加的任务链子任务。权限及页面挑战见[凭据与访问](credentials-access.md#临时凭据授权与终端)。
 - `000086` 在本地、节点、资源、策略准入前先持久化唯一 `(task_id, scheduled_at)` occurrence；不同到期时间不合并。遇满额/busy 保留 queued intent，重启仍通过相同安全准入排空；在线调和和重启保留已知过期 `next_run_at`，不猜整个系统停机历史。
 - 仅有持久身份、仍安全 pending 且旧 lease 已过期的 occurrence 可重新认领。running 或未知远端结果不能盲目重放。skip-next 只在 cron 执行入口事务消费，包括入队前/排队中设置；手动不消费，各 policy task 独立。相同 occurrence 重放不能在消费 skip 后再创建一次执行。
 - 新 retry effect 的投递时刻用 `TaskRunEffect.NextAttemptAt`，普通 Cron 游标保持 `Task.NextRunAt`；旧未标记 effect 保持兼容解释。retry 拒绝也执行完整次数递增/耗尽逻辑，配置变化和取消不覆盖标记 retry 的普通游标。

@@ -1454,7 +1454,7 @@ func (m *Manager) SetNodeWriteAdmission(admission NodeWriteAdmission) {
 	m.nodeWriteAdmission = admission
 }
 
-func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested model.TaskRun) (model.TaskRun, error) {
+func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested model.TaskRun, admissions ...manualBackupAdmission) (model.TaskRun, error) {
 	if !model.IsTaskRunNodeSnapshotAuthoritative(nodeID) {
 		return model.TaskRun{}, ErrNodeWriteStartLost
 	}
@@ -1506,6 +1506,12 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 			}
 			if locked.NodeID != nodeID {
 				return ErrNodeWriteStartLost
+			}
+			if len(admissions) != 0 {
+				if err := authorizeManualBackupTx(tx, locked, admissions[0]); err != nil {
+					return err
+				}
+				candidate.ManualBackupOnly = true
 			}
 			if isChain && requested.UpstreamTaskRunID != nil {
 				var existing model.TaskRun
@@ -1966,7 +1972,7 @@ func (m *Manager) enterTaskExecutionForReason(
 			}
 			if isBackupTaskRunTrigger(reason) {
 				var queuedRun model.TaskRun
-				runResult := tx.Select("backup_config_fingerprint").
+				runResult := tx.Select("backup_config_fingerprint", "manual_backup_only", "executor_type_snapshot").
 					Where("id = ? AND node_id_snapshot = ? AND status = ?", runID, nodeID, model.TaskRunStatusPending).
 					Limit(1).
 					Find(&queuedRun)
@@ -1978,6 +1984,11 @@ func (m *Manager) enterTaskExecutionForReason(
 				}
 				fingerprint := model.TaskRunBackupConfigFingerprint(lockedTask)
 				if fingerprint == "" {
+					return errTaskRunBackupBindingMismatch
+				}
+				if queuedRun.ManualBackupOnly && ((lockedTask.DependsOnTaskID != nil && *lockedTask.DependsOnTaskID != 0) ||
+					strings.TrimSpace(queuedRun.BackupConfigFingerprint) == "" ||
+					queuedRun.ExecutorTypeSnapshot != strings.ToLower(strings.TrimSpace(lockedTask.ExecutorType))) {
 					return errTaskRunBackupBindingMismatch
 				}
 				if strings.TrimSpace(queuedRun.BackupConfigFingerprint) == "" {
@@ -2769,6 +2780,17 @@ func (m *Manager) Archive(ctx context.Context, taskID uint) (ArchiveResult, erro
 
 func (m *Manager) TriggerManual(taskID uint) (uint, error) {
 	return m.triggerCore(taskID, "manual", generateChainRunID(), nil, nil)
+}
+
+// TriggerManualBackup admits a session-authorized ordinary backup only.
+func (m *Manager) TriggerManualBackup(ctx context.Context, taskID, userID uint, role string) (uint, error) {
+	if userID == 0 || (role != "admin" && role != "operator") {
+		return 0, ErrManualBackupForbidden
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return m.triggerCoreWithAdmission(ctx, taskID, "manual", generateChainRunID(), nil, nil, "", &manualBackupAdmission{userID: userID, role: role})
 }
 
 func (m *Manager) TriggerAutomation(taskID uint) (uint, error) {

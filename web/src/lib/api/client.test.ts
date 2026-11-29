@@ -542,6 +542,23 @@ describe("apiClient 任务请求约束", () => {
     });
   });
 
+  it("Tasks 页普通备份触发使用 mode=backup 且不附加 step-up proof", async () => {
+    fetchMock.mockResolvedValueOnce(
+      createMockResponse(
+        202,
+        JSON.stringify({ code: 0, message: "ok", data: { message: "triggered", run_id: 89 } })
+      )
+    );
+
+    await expect(apiClient.triggerTaskBackup("token-task", 101)).resolves.toEqual({ runId: 89 });
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/v1/tasks/101/trigger?mode=backup");
+    expect(init.method).toBe("POST");
+    expect(init.headers).toMatchObject({ Authorization: "Bearer token-task" });
+    expect(init.headers).not.toHaveProperty("X-Xirang-Step-Up");
+  });
+
   it("step-up proof 请求提交 TOTP code 和精确 action", async () => {
     fetchMock.mockResolvedValueOnce(
       createMockResponse(
