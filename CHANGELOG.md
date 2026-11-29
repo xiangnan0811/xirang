@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+
+## [0.74.6](https://github.com/xiangnan0811/xirang/compare/v0.74.5...v0.74.6) (2026-11-29)
+
+
+### 🐛 Bug Fixes
+
+* **tasks:** 普通备份手动触发沿用登录态 ([#752](https://github.com/xiangnan0811/xirang/issues/752)) ([bd8d727](https://github.com/xiangnan0811/xirang/commit/bd8d727a67c6cf0db421300c3c7539b4bd361c2d))
+
 ### 任务备份
 
 - 「任务」页可直接触发一条已配置的独立 Rsync、Restic 或 Rclone 备份。主会话、任务触发权限及节点归属仍在服务端校验。命令任务、带策略脚本或后继任务的备份，以及批量触发、重试、紧急备份和恢复继续使用各自的验证流程。
@@ -11,14 +19,6 @@
 
 - 升级前保全数据库、配置、匹配的加密密钥和备份副本，停止并排空使用同一数据库的旧 Core、调度器和执行进程。SQLite 与 PostgreSQL 均包含 `000102_manual_backup_only` 迁移。切换到新版 Core 和内置前端后，新请求按新的规则处理。
 - 回退前停止新版写入者并保全当前数据。仍有可执行的此类备份或待处理重试时，迁移拒绝降级并保留当前 schema。相关执行和重试全部结束后，可使用配对迁移和匹配的旧版 Core／前端回退。旧版会恢复手动触发的二次验证要求，已完成的备份仍然保留。
-
-
-## [0.74.6](https://github.com/xiangnan0811/xirang/compare/v0.74.5...v0.74.6) (2026-11-29)
-
-
-### 🐛 Bug Fixes
-
-* **tasks:** 普通备份手动触发沿用登录态 ([#752](https://github.com/xiangnan0811/xirang/issues/752)) ([bd8d727](https://github.com/xiangnan0811/xirang/commit/bd8d727a67c6cf0db421300c3c7539b4bd361c2d))
 
 ## [0.74.5](https://github.com/xiangnan0811/xirang/compare/v0.74.4...v0.74.5) (2026-11-28)
 
