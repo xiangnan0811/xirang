@@ -178,26 +178,84 @@ func (service *PublicationService) prepareEvidence(ctx context.Context, run publ
 		}
 		return nil, fmt.Errorf("load publication Task provider: %w", err)
 	}
+	manualRun, err := service.loadManualBackupPublicationRun(ctx, run.TaskRunID)
+	if err != nil {
+		_ = token.Close()
+		return nil, err
+	}
+	if err := service.validateManualBackupPublicationSnapshot(ctx, run, manualRun, &taskEntity); err != nil {
+		_ = token.Close()
+		return nil, err
+	}
 	switch bindingProviderForTask(taskEntity) {
 	case backupasset.ProviderRestic:
-		return service.prepareResticEvidence(ctx, run, token)
+		return service.prepareResticEvidence(ctx, run, manualRun, token)
 	case backupasset.ProviderRsync:
 		return service.prepareRsyncPublication(ctx, run, token)
 	case backupasset.ProviderRclone:
-		return service.prepareRclonePublication(ctx, run, token)
+		return service.prepareRclonePublication(ctx, run, manualRun, token)
 	default:
 		_ = token.Close()
 		return nil, fmt.Errorf("%w: managed publication provider is unsupported", backupasset.ErrCapabilityUnavailable)
 	}
 }
 
-func (service *PublicationService) prepareResticEvidence(ctx context.Context, run publication.Run, token publication.AdmissionToken) (publication.Execution, error) {
+func (service *PublicationService) loadManualBackupPublicationRun(ctx context.Context, runID uint) (*model.TaskRun, error) {
+	var taskRun model.TaskRun
+	result := service.db.WithContext(ctx).Limit(1).Find(&taskRun, runID)
+	if result.Error != nil {
+		return nil, fmt.Errorf("load publication TaskRun: %w", result.Error)
+	}
+	if result.RowsAffected == 0 || !taskRun.ManualBackupOnly {
+		return nil, nil
+	}
+	return &taskRun, nil
+}
+
+// validateManualBackupPublicationSnapshot fences the actual Task used for
+// provider selection or access construction against the restricted run's
+// admission snapshot. Unmarked runs retain their existing publication path.
+func (service *PublicationService) validateManualBackupPublicationSnapshot(ctx context.Context, run publication.Run, taskRun *model.TaskRun, taskEntity *model.Task) error {
+	if taskRun == nil {
+		return nil
+	}
+	if !authoritativeTaskRunForTask(*taskRun, *taskEntity) || !activeTaskRunStatus(taskRun.Status) ||
+		taskRun.NodeIDSnapshot != run.Task.NodeID || run.Task.Node.ID != run.Task.NodeID || taskRun.ExecutorTypeSnapshot == "" ||
+		!strings.EqualFold(strings.TrimSpace(taskRun.ExecutorTypeSnapshot), strings.TrimSpace(taskEntity.ExecutorType)) ||
+		!strings.EqualFold(strings.TrimSpace(taskRun.ExecutorTypeSnapshot), strings.TrimSpace(run.Task.ExecutorType)) {
+		return fmt.Errorf("%w: manual backup publication TaskRun binding changed", backupasset.ErrConflict)
+	}
+	if taskEntity.Node.ID != taskEntity.NodeID {
+		if err := service.db.WithContext(ctx).First(&taskEntity.Node, taskEntity.NodeID).Error; err != nil {
+			return fmt.Errorf("load manual backup publication Node: %w", err)
+		}
+	}
+	if taskEntity.PolicyID != nil {
+		var policy model.Policy
+		if err := service.db.WithContext(ctx).First(&policy, *taskEntity.PolicyID).Error; err != nil {
+			return fmt.Errorf("load manual backup publication Policy: %w", err)
+		}
+		taskEntity.Policy = &policy
+	}
+	fingerprint := taskRun.BackupConfigFingerprint
+	if strings.TrimSpace(fingerprint) == "" || fingerprint != model.TaskRunBackupConfigFingerprint(*taskEntity) ||
+		fingerprint != model.TaskRunBackupConfigFingerprint(run.Task) {
+		return fmt.Errorf("%w: manual backup publication configuration changed", backupasset.ErrConflict)
+	}
+	return nil
+}
+
+func (service *PublicationService) prepareResticEvidence(ctx context.Context, run publication.Run, manualRun *model.TaskRun, token publication.AdmissionToken) (publication.Execution, error) {
 	if _, err := service.registry.PublicationStrategy(backupasset.ProviderRestic); err != nil {
 		_ = token.Close()
 		return nil, err
 	}
 	runtime, link, err := service.loadExactPublicationRuntime(ctx, run.Task.ID, run.Audit)
 	if err != nil {
+		_ = token.Close()
+		return nil, err
+	}
+	if err := service.validateManualBackupPublicationSnapshot(ctx, run, manualRun, &runtime.task); err != nil {
 		_ = token.Close()
 		return nil, err
 	}

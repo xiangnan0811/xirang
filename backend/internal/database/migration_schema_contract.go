@@ -941,6 +941,11 @@ func validateMinimumRecoverySchema(db *sql.DB, dbType string, version int64) err
 			return migrationSchemaDriftError(version, err.Error())
 		}
 	}
+	if version >= 102 {
+		if err := validateManualBackupOnlySchema(db, dbType); err != nil {
+			return migrationSchemaDriftError(version, err.Error())
+		}
+	}
 
 	return nil
 }

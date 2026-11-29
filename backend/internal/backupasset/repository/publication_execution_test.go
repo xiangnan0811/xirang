@@ -158,6 +158,65 @@ func TestPrepareEnabledRequiresExactActiveResticBindingBeforeMutation(t *testing
 	}
 }
 
+func TestManualBackupResticPublicationFencesRuntimeBeforeProbe(t *testing.T) {
+	for _, drift := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drift_%t", drift), func(t *testing.T) {
+			fixture := newPublicationFixture(t, true, publication.AdmissionManaged)
+			fixture.connectExactResticBinding(t)
+			markManualBackupPublicationRun(t, fixture.db, fixture.taskRun.ID, fixture.task)
+			var changed *bool
+			if drift {
+				changed = changeTaskSourceAfterProviderSelection(t, fixture.db, fixture.task.ID)
+			}
+			execution, err := fixture.service.Prepare(context.Background(), fixture.run())
+			if drift {
+				if !*changed || execution != nil || !errors.Is(err, backupasset.ErrConflict) || fixture.prober.calls != 0 {
+					t.Fatalf("runtime drift: changed=%v execution=%v err=%v probes=%d", *changed, execution, err, fixture.prober.calls)
+				}
+				fixture.requirePublicationCounts(t, 0, 0)
+				return
+			}
+			if err != nil || execution == nil || fixture.prober.calls != 1 {
+				t.Fatalf("matching snapshot: execution=%v err=%v probes=%d", execution, err, fixture.prober.calls)
+			}
+			_ = execution.Abandon(backupasset.ErrPublicationSessionAbandoned)
+		})
+	}
+}
+
+func markManualBackupPublicationRun(t *testing.T, db *gorm.DB, runID uint, task model.Task) {
+	t.Helper()
+	fingerprint := model.TaskRunBackupConfigFingerprint(task)
+	if fingerprint == "" {
+		t.Fatal("missing fixture fingerprint")
+	}
+	if err := db.Model(&model.TaskRun{}).Where("id = ?", runID).Updates(map[string]any{
+		"manual_backup_only": true, "node_id_snapshot": task.NodeID,
+		"executor_type_snapshot": task.ExecutorType, "backup_config_fingerprint": fingerprint,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Change the row after provider selection reads it, before the provider's
+// runtime is loaded. This exercises the second snapshot at the real boundary.
+func changeTaskSourceAfterProviderSelection(t *testing.T, db *gorm.DB, taskID uint) *bool {
+	t.Helper()
+	changed := new(bool)
+	if err := db.Callback().Query().After("gorm:query").Register("test:manual-backup-source-drift", func(tx *gorm.DB) {
+		if *changed || tx.Statement.Table != "tasks" {
+			return
+		}
+		*changed = true
+		if err := db.Exec("UPDATE tasks SET rsync_source = ? WHERE id = ?", "/changed-after-selection", taskID).Error; err != nil {
+			t.Errorf("change task source: %v", err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return changed
+}
+
 func TestPrepareResticRejectsExpiredTerminalTaskRunWithoutPublication(t *testing.T) {
 	fixture := newPublicationFixture(t, true, publication.AdmissionManaged)
 	fixture.connectExactResticBinding(t)

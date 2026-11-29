@@ -5,6 +5,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { ApiError } from "@/lib/api/core";
+import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import { TasksPage } from "./tasks-page";
 
 const { apiClientMock, authRef, toastMock } = vi.hoisted(() => ({
@@ -172,6 +173,7 @@ function createContext(overrides?: Record<string, unknown>) {
     resumeTask: vi.fn().mockResolvedValue(undefined),
     skipNextTask: vi.fn().mockResolvedValue(undefined),
     ...(overrides?.deleteTask !== undefined ? { deleteTask: overrides.deleteTask } : {}),
+    ...(overrides?.triggerTask !== undefined ? { triggerTask: overrides.triggerTask } : {}),
     ...(overrides?.refreshTasks !== undefined ? { refreshTasks: overrides.refreshTasks } : {}),
   };
   policiesRef.current = {
@@ -197,6 +199,7 @@ describe("TasksPage confirm and batch lifetime", () => {
     });
     authRef.current.token = "test-token";
     authRef.current.role = "admin";
+    authRef.current.totpEnabled = true;
     authRef.current.ensureStepUpProof.mockReset();
     authRef.current.clearStepUpProof.mockReset();
     apiClientMock.requestTaskBatchTriggerCredentialGrant.mockReset();
@@ -293,6 +296,60 @@ describe("TasksPage confirm and batch lifetime", () => {
     ));
     expect(authRef.current.ensureStepUpProof).toHaveBeenCalledTimes(1);
     expect(toastMock.success).toHaveBeenCalled();
+    expect(toastMock.error).not.toHaveBeenCalled();
+  });
+
+  it("drops a Trigger settlement after a role A-B-A change", async () => {
+    authRef.current.totpEnabled = false;
+    const first = createDeferred<void>();
+    const second = createDeferred<void>();
+    const triggerTask = vi.fn()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    createContext({ triggerTask });
+    const user = userEvent.setup();
+    const view = render(pageTree(true));
+
+    await user.click(screen.getAllByRole("button", { name: "触发" })[0]);
+    expect(triggerTask).toHaveBeenCalledTimes(1);
+    const isCurrent = triggerTask.mock.calls[0]?.[1] as () => boolean;
+    expect(isCurrent()).toBe(true);
+
+    authRef.current.role = "viewer";
+    view.rerender(pageTree(true));
+    authRef.current.role = "admin";
+    view.rerender(pageTree(true));
+    expect(isCurrent()).toBe(false);
+
+    await act(async () => {
+      first.reject(new StepUpPrerequisiteError());
+    });
+    expect(toastMock.error).not.toHaveBeenCalled();
+    expect(toastMock.success).not.toHaveBeenCalled();
+
+    await user.click(screen.getAllByRole("button", { name: "触发" })[0]);
+    expect(triggerTask).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      second.resolve();
+    });
+    expect(toastMock.success).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a Trigger settlement after the page unmounts", async () => {
+    const pending = createDeferred<void>();
+    const triggerTask = vi.fn().mockReturnValueOnce(pending.promise);
+    createContext({ triggerTask });
+    const user = userEvent.setup();
+    const view = render(pageTree(false));
+
+    await user.click(screen.getAllByRole("button", { name: "触发" })[0]);
+    const isCurrent = triggerTask.mock.calls[0]?.[1] as () => boolean;
+    view.unmount();
+    expect(isCurrent()).toBe(false);
+    await act(async () => {
+      pending.resolve();
+    });
+    expect(toastMock.success).not.toHaveBeenCalled();
     expect(toastMock.error).not.toHaveBeenCalled();
   });
 

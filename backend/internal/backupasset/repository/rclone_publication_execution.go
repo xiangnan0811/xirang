@@ -140,7 +140,7 @@ type rclonePublicationExecution struct {
 	closeOnce      sync.Once
 }
 
-func (service *PublicationService) prepareRclonePublication(ctx context.Context, run publication.Run, token publication.AdmissionToken) (publication.Execution, error) {
+func (service *PublicationService) prepareRclonePublication(ctx context.Context, run publication.Run, manualRun *model.TaskRun, token publication.AdmissionToken) (publication.Execution, error) {
 	var links []model.TaskRepositoryLink
 	if err := service.db.WithContext(ctx).Where("task_id = ? AND unlinked_at IS NULL", run.Task.ID).Find(&links).Error; err != nil {
 		_ = token.Close()
@@ -155,7 +155,7 @@ func (service *PublicationService) prepareRclonePublication(ctx context.Context,
 	}
 	switch backupasset.TaskPublicationMode(links[0].PublicationMode) {
 	case backupasset.PublicationVersionedPrefix, backupasset.PublicationNativeObjectVersions:
-		return service.prepareManagedRcloneEvidence(ctx, run, token)
+		return service.prepareManagedRcloneEvidence(ctx, run, manualRun, token)
 	default:
 		_ = token.Close()
 		return nil, fmt.Errorf("%w: unsupported Rclone publication mode", backupasset.ErrConflict)
@@ -184,13 +184,17 @@ func (service *PublicationService) prepareRcloneCompatibility(ctx context.Contex
 	return newPublicationExecution(service, publication.ModeCompatibility, token, nil, nil, ctx), nil
 }
 
-func (service *PublicationService) prepareManagedRcloneEvidence(ctx context.Context, run publication.Run, token publication.AdmissionToken) (publication.Execution, error) {
+func (service *PublicationService) prepareManagedRcloneEvidence(ctx context.Context, run publication.Run, manualRun *model.TaskRun, token publication.AdmissionToken) (publication.Execution, error) {
 	if _, err := service.registry.PublicationStrategy(backupasset.ProviderRclone); err != nil {
 		_ = token.Close()
 		return nil, err
 	}
 	runtime, err := service.loadExactManagedRclonePublicationRuntime(ctx, run.Task.ID)
 	if err != nil {
+		_ = token.Close()
+		return nil, err
+	}
+	if err := service.validateManualBackupPublicationSnapshot(ctx, run, manualRun, &runtime.task); err != nil {
 		_ = token.Close()
 		return nil, err
 	}

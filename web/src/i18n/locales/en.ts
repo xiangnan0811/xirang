@@ -970,6 +970,8 @@ const en = {
     createSuccess: "Task #{{id}} created.",
     updateSuccess: "Task #{{id}} updated.",
     triggerSuccess: "Task #{{id}} triggered.",
+    triggerProtectedTotpRequired: "Task #{{id}} requires two-factor authentication.",
+    triggerPrerequisiteNotice: "Ordinary backups can be triggered with your current sign-in. Tasks that need additional verification, failed-task retries and batch triggers require two-factor authentication first.",
     cancelSuccess: "Task #{{id}} canceled.",
     retrySuccess: "Task #{{id}} retried.",
     deleteSuccess: "Task #{{id}} deleted.",
@@ -3777,7 +3779,7 @@ const en = {
 
   // ── setup wizard ──
   setupWizard: {
-    securityPreparation: "Enable two-factor authentication in account settings before running backups or other protected actions. Enabling it does not run those actions.",
+    securityPreparation: "Enable two-factor authentication in account settings to use protected actions such as emergency backup.",
     steps: {
       welcome: {
         title: "Welcome to Xirang",

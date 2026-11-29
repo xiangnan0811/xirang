@@ -262,32 +262,34 @@ type TaskRun struct {
 	// writers. It contains no credentials and remains stable across SSH key or
 	// password rotation; unresolved generation checks use ResourceKey across
 	// TaskIDs rather than the editable Task target.
-	ResourceKey             string     `gorm:"column:resource_key;size:64;not null;default:''" json:"-"`
-	ResourceProvider        string     `gorm:"column:resource_provider;size:32;not null;default:''" json:"-"`
-	ResourceNodeID          uint       `gorm:"column:resource_node_id;not null;default:0" json:"-"`
-	ResourceNamespace       string     `gorm:"column:resource_namespace;size:255;not null;default:''" json:"-"`
-	ResourceLocator         string     `gorm:"column:resource_locator;size:512;not null;default:''" json:"-"`
-	ResourceEvidence        string     `gorm:"column:resource_evidence;type:text;not null;default:''" json:"-"`
-	BackupConfigFingerprint string     `gorm:"column:backup_config_fingerprint;size:64" json:"-"`
-	BackupCaptureLayout     string     `gorm:"column:backup_capture_layout;size:32" json:"-"`
-	BackupCaptureRoot       string     `gorm:"column:backup_capture_root;size:512" json:"-"`
-	BackupCaptureManifest   string     `gorm:"column:backup_capture_manifest;type:text" json:"-"`
-	BackupGenerationState   string     `gorm:"column:backup_generation_state;size:16" json:"-"`
-	BackupSourceRunID       uint       `gorm:"column:backup_source_run_id" json:"-"`
-	TriggerType             string     `gorm:"size:32;not null;default:manual" json:"trigger_type"`
-	Status                  string     `gorm:"size:32;not null;default:pending;index;index:idx_task_runs_status_finished_at,priority:1;index:idx_task_runs_node_snapshot_status,priority:2" json:"status"`
-	ChainRunID              string     `gorm:"size:64;index" json:"chain_run_id,omitempty"`
-	UpstreamTaskRunID       *uint      `gorm:"index" json:"upstream_task_run_id,omitempty"`
-	SkipReason              string     `gorm:"type:text" json:"skip_reason,omitempty"`
-	StartedAt               *time.Time `gorm:"index:idx_task_runs_started_at" json:"started_at"`
-	FinishedAt              *time.Time `gorm:"index:idx_task_runs_status_finished_at,priority:2" json:"finished_at"`
-	DurationMs              int64      `gorm:"not null;default:0" json:"duration_ms"`
-	VerifyStatus            string     `gorm:"size:16;not null;default:none" json:"verify_status"`
-	ThroughputMbps          float64    `gorm:"not null;default:0" json:"throughput_mbps"`
-	Progress                int        `gorm:"not null;default:0" json:"progress"`
-	LastError               string     `gorm:"type:text" json:"last_error"`
-	CreatedAt               time.Time  `json:"created_at"`
-	UpdatedAt               time.Time  `json:"updated_at"`
+	ResourceKey             string `gorm:"column:resource_key;size:64;not null;default:''" json:"-"`
+	ResourceProvider        string `gorm:"column:resource_provider;size:32;not null;default:''" json:"-"`
+	ResourceNodeID          uint   `gorm:"column:resource_node_id;not null;default:0" json:"-"`
+	ResourceNamespace       string `gorm:"column:resource_namespace;size:255;not null;default:''" json:"-"`
+	ResourceLocator         string `gorm:"column:resource_locator;size:512;not null;default:''" json:"-"`
+	ResourceEvidence        string `gorm:"column:resource_evidence;type:text;not null;default:''" json:"-"`
+	BackupConfigFingerprint string `gorm:"column:backup_config_fingerprint;size:64" json:"-"`
+	// ManualBackupOnly records session-only backup admission across retries.
+	ManualBackupOnly      bool       `gorm:"column:manual_backup_only;not null;default:false" json:"-"`
+	BackupCaptureLayout   string     `gorm:"column:backup_capture_layout;size:32" json:"-"`
+	BackupCaptureRoot     string     `gorm:"column:backup_capture_root;size:512" json:"-"`
+	BackupCaptureManifest string     `gorm:"column:backup_capture_manifest;type:text" json:"-"`
+	BackupGenerationState string     `gorm:"column:backup_generation_state;size:16" json:"-"`
+	BackupSourceRunID     uint       `gorm:"column:backup_source_run_id" json:"-"`
+	TriggerType           string     `gorm:"size:32;not null;default:manual" json:"trigger_type"`
+	Status                string     `gorm:"size:32;not null;default:pending;index;index:idx_task_runs_status_finished_at,priority:1;index:idx_task_runs_node_snapshot_status,priority:2" json:"status"`
+	ChainRunID            string     `gorm:"size:64;index" json:"chain_run_id,omitempty"`
+	UpstreamTaskRunID     *uint      `gorm:"index" json:"upstream_task_run_id,omitempty"`
+	SkipReason            string     `gorm:"type:text" json:"skip_reason,omitempty"`
+	StartedAt             *time.Time `gorm:"index:idx_task_runs_started_at" json:"started_at"`
+	FinishedAt            *time.Time `gorm:"index:idx_task_runs_status_finished_at,priority:2" json:"finished_at"`
+	DurationMs            int64      `gorm:"not null;default:0" json:"duration_ms"`
+	VerifyStatus          string     `gorm:"size:16;not null;default:none" json:"verify_status"`
+	ThroughputMbps        float64    `gorm:"not null;default:0" json:"throughput_mbps"`
+	Progress              int        `gorm:"not null;default:0" json:"progress"`
+	LastError             string     `gorm:"type:text" json:"last_error"`
+	CreatedAt             time.Time  `json:"created_at"`
+	UpdatedAt             time.Time  `json:"updated_at"`
 	// BatchCommandEvidence is prepared for a v1 batch task run during
 	// BeforeCreate and persisted by AfterCreate in the same transaction. It is
 	// intentionally transient so ordinary TaskRun queries and JSON output do

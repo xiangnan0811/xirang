@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -63,6 +64,32 @@ func TestRclonePreparePersistsStablePointFreshAttemptAndKeepsTaskRunTruthSeparat
 	}
 	if taskRun.Status != "running" || taskRun.FinishedAt != nil || taskRun.LastError != "" {
 		t.Fatalf("publication prepare rewrote TaskRun truth: %+v", taskRun)
+	}
+}
+
+func TestManualBackupRcloneNativePublicationFencesRuntimeBeforeProviderAccess(t *testing.T) {
+	for _, drift := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drift_%t", drift), func(t *testing.T) {
+			fixture := newRclonePublicationFixture(t, backupasset.PublicationNativeObjectVersions)
+			markManualBackupPublicationRun(t, fixture.db, fixture.taskRun.ID, fixture.task)
+			var changed *bool
+			if drift {
+				changed = changeTaskSourceAfterProviderSelection(t, fixture.db, fixture.task.ID)
+			}
+			execution, err := fixture.service.Prepare(context.Background(), fixture.run())
+			if drift {
+				if !*changed || execution != nil || !errors.Is(err, backupasset.ErrConflict) ||
+					fixture.nativeFactory.assumeCalls != 0 || fixture.nativeFactory.listCalls != 0 || fixture.nativeFactory.probeCalls != 0 {
+					t.Fatalf("runtime drift: changed=%v execution=%v err=%v assume=%d list=%d probe=%d", *changed, execution, err,
+						fixture.nativeFactory.assumeCalls, fixture.nativeFactory.listCalls, fixture.nativeFactory.probeCalls)
+				}
+				return
+			}
+			if err != nil || execution == nil || fixture.nativeFactory.assumeCalls == 0 {
+				t.Fatalf("matching snapshot: execution=%v err=%v assume=%d", execution, err, fixture.nativeFactory.assumeCalls)
+			}
+			_ = execution.Abandon(backupasset.ErrPublicationSessionAbandoned)
+		})
 	}
 }
 

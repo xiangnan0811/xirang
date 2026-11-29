@@ -970,6 +970,8 @@ const zh = {
     createSuccess: "任务 #{{id}} 已创建。",
     updateSuccess: "任务 #{{id}} 已更新。",
     triggerSuccess: "已触发任务 #{{id}}。",
+    triggerProtectedTotpRequired: "任务 #{{id}} 需要两步验证。",
+    triggerPrerequisiteNotice: "普通备份可直接以当前登录身份触发。需要二次验证的任务、失败任务重试和批量触发需先启用两步验证。",
     cancelSuccess: "已取消任务 #{{id}}。",
     retrySuccess: "已重试任务 #{{id}}。",
     deleteSuccess: "任务 #{{id}} 已删除。",
@@ -3777,7 +3779,7 @@ const zh = {
 
   // ── setup wizard ──
   setupWizard: {
-    securityPreparation: "执行备份或其他受保护操作前，请先在账户设置中启用两步验证。启用本身不会执行这些操作。",
+    securityPreparation: "如需使用紧急备份等受保护操作，请在账户设置中启用两步验证。",
     steps: {
       welcome: {
         title: "欢迎使用息壤",

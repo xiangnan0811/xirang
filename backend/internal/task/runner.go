@@ -138,6 +138,10 @@ func (m *Manager) triggerCoreWithExpectedCronSpec(
 	scheduledAt *time.Time,
 	expectedCronSpec string,
 ) (uint, error) {
+	return m.triggerCoreWithAdmission(context.Background(), taskID, reason, chainRunID, upstreamRunID, scheduledAt, expectedCronSpec, nil)
+}
+
+func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID uint, reason, chainRunID string, upstreamRunID *uint, scheduledAt *time.Time, expectedCronSpec string, admission *manualBackupAdmission) (uint, error) {
 	var cronScheduledAt *time.Time
 	var cronOccurrenceID uint
 	cronOccurrenceClaimed := false
@@ -312,6 +316,8 @@ func (m *Manager) triggerCoreWithExpectedCronSpec(
 	// leaving a pending TaskRun whose goroutine has not registered yet.
 	runCtx, runCancel := m.newRunContext(launchCtx, computeExecTimeout(taskEntity))
 	ownership.addCancel(runCancel)
+	stopRequestCancellation := context.AfterFunc(requestCtx, runCancel)
+	defer stopRequestCancellation()
 	if err := launchCtx.Err(); err != nil {
 		return 0, err
 	}
@@ -355,7 +361,12 @@ func (m *Manager) triggerCoreWithExpectedCronSpec(
 		CronOccurrenceID:     cronOccurrenceID,
 		ExecutorTypeSnapshot: strings.ToLower(strings.TrimSpace(taskEntity.ExecutorType)),
 	}
-	run, err := m.reserveTaskRun(runCtx, taskEntity.NodeID, requestedRun)
+	var admissions []manualBackupAdmission
+	if admission != nil {
+		admissions = append(admissions, *admission)
+	}
+	run, err := m.reserveTaskRun(runCtx, taskEntity.NodeID, requestedRun, admissions...)
+	stopRequestCancellation()
 	nLock.Unlock()
 	if errors.Is(err, errTaskChainRunHandled) {
 		if run.ID != 0 {
@@ -650,7 +661,7 @@ func (m *Manager) runTaskWithContext(
 	if currentRun.TaskID != taskID || !model.IsTaskRunNodeSnapshotAuthoritative(currentRun.NodeIDSnapshot) || currentRun.NodeIDSnapshot != taskEntity.NodeID {
 		message := "执行记录节点快照不具备执行权限"
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", message+"，跳过执行", taskEntity.Status)
-		if err := m.failTaskRunBeforeExecutor(context.Background(), runID, message); err != nil {
+		if err := m.failTaskRunBeforeExecutor(context.Background(), runID, message, true); err != nil {
 			logger.Module("task").Warn().Uint("task_run_id", runID).Err(err).Msg("reject malformed TaskRun before executor")
 		} else {
 			runCompleted = true
@@ -799,7 +810,7 @@ func (m *Manager) runTaskWithContext(
 			return
 		}
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("TaskRun 执行入口拒绝: %v", err), taskEntity.Status)
-		if rejectErr := m.failTaskRunBeforeExecutor(context.Background(), runID, "任务执行入口拒绝"); rejectErr != nil {
+		if rejectErr := m.failTaskRunBeforeExecutor(context.Background(), runID, "任务执行入口拒绝", errors.Is(err, errTaskRunBackupBindingMismatch)); rejectErr != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(rejectErr).Msg("保存执行入口拒绝终态失败")
 		} else {
 			runCompleted = true

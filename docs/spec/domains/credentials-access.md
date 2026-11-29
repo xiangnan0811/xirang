@@ -234,7 +234,7 @@ batch-trigger 的 proof/grant 替代。`POST /credential-access-grants/batch-com
 不先提交 grant、执行、下载或 socket 请求。返回操作仅使用白名单 pathname 的 router
 state，显式返回只导航，不重开表单或重放提交。普通浏览、无秘密配置导出、静音及
 Web 自备份创建/列表不因此新增 TOTP 要求；整库备份下载另需专用 proof/grant。
-现存受管 SSH 密钥的编辑和轮换采用下述服务端条件挑战例外；前端提示不替代服务端授权。
+现存受管 SSH 密钥的编辑和轮换，以及任务页单次触发，采用各自的服务端条件挑战。前端提示不替代服务端授权。
 
 启用 TOTP 成功响应包含替换主令牌、安全用户信息及本次恢复码，并禁止缓存。
 替换令牌保留原会话 JTI 和到期时间，不授予 step-up；版本变更使旧令牌和旧 proof
@@ -587,11 +587,15 @@ Doctor 继续按需验证 SSH、权限、工具、目录和备份空间，不检
 | `system-backup-download` | `system.backup_download / system_backup_download` | admin 系统级，Node/Task/Policy ID 均 NULL；打开数据库备份内容前 |
 | `snapshot-restore` | `snapshot.restore / snapshot` | admin，当前 Task ID，远端恢复前；列表/浏览/搜索/diff 无此要求 |
 | `task-restore` | `task.restore_trigger / task_restore` | admin，当前 Task ID；创建仅验证存在性和当前恢复资格，不保存目标路径/payload |
-| `task-manual-trigger` | `task.manual_trigger / task_command` | 当前 Task ID，任务触发权限及 ownership |
+| `task-manual-trigger` | `task.manual_trigger / task_command` | 受保护的手动触发与紧急备份，按当前 Task ID、任务触发权限及归属校验 |
 | `task-batch-trigger` | `task.batch_trigger / task_command` | 每个去重后的 Task ID，任务写权限及 ownership |
 | `batch-command` | `batch_command.create / batch_command` | 每个去重后的 Node ID，任务写权限及 ownership |
 
 以上均叠加对应 action step-up 和主认证。管理员 grant 列表是只读筛选/查看入口，不提供批准、拒绝或撤销按钮。回归覆盖 TTL/reason/DTO、真实 RBAC 与 step-up、全部元组不匹配及到期边界、gate 早于秘密读取或执行、授权创建/使用/拒绝审计、终端撤销与关闭、grant-required dialog 重连和无浏览器持久化。
+
+任务页「触发」先向 `POST /api/v1/tasks/:id/trigger?mode=backup` 提交单任务请求。服务端在预约运行时核对已保存的任务、策略和节点归属。符合条件的独立 Rsync、Restic 或 Rclone 备份只要求当前主会话、`tasks:trigger` 权限和适用的节点归属。命令任务、带策略脚本或应用感知 hook 的备份、以及作为链头的备份走受保护的触发流程。存在前置任务时仍须从链头执行。
+
+只有首次请求收到真实 HTTP 403 和 `STEP_UP_REQUIRED` 时，任务页才申请该操作的 fresh TOTP proof 和 Task ID 临时授权，再向不带 `mode` 的端点提交一次。未启用 TOTP 时显示账户安全入口。普通权限拒绝、结果未知及失效会话不会触发续交。不带 `mode=backup` 的请求、任务页「重试」、告警重试、批量触发和节点紧急备份沿用各自的验证流程。预约和执行边界见[持久化执行与调度](task-execution-recovery.md#持久化执行与调度)。
 
 数据库备份下载的系统级授权允许该管理员在 TTL 内导出 Web、cron 两个受信任来源的
 受管数据库备份，不是单文件 ticket，也不能用配置导出的 proof/grant 替代。
@@ -630,7 +634,7 @@ page/pageSize/total，不表示系统有效授权总数。时间范围按创建�
 加载、成功空结果、403 与其他失败分别显示，错误提供显式只读重试且不冒充零结果。
 结果及迟到响应绑定当前 admin 身份、认证代次与查询，身份转换期间不挂载请求或旧详情。
 
-节点紧急备份 `POST /nodes/:id/emergency-backup` 保持 `tasks:trigger` 与节点 ownership，使用普通手动任务的 `task.manual_trigger / task_command` step-up；空任务集合也须通过二次验证。服务端按 ID 升序一次性选取该节点的 policy 来源 rsync/restic/rclone 任务，先核对整组逐 Task ID 的有效 grant，再开始触发，不能把 Node ID 当作 Task ID。任一授权缺失时整组不提交；授权后的业务触发仍可部分失败，`task_ids` 仅返回成功提交的 Task ID（不是 Run ID），`triggered` 为其数量，`errors` 经共享脱敏处理。整组准入沿用批量授权的时间点语义，不承诺提交期间撤销可原子取消全部任务。
+节点紧急备份 `POST /nodes/:id/emergency-backup` 保持 `tasks:trigger` 与节点 ownership，使用 `task.manual_trigger / task_command` step-up。空任务集合也须通过二次验证。服务端按 ID 升序一次性选取该节点的 policy 来源 rsync/restic/rclone 任务，先核对整组逐 Task ID 的有效 grant，再开始触发，不能把 Node ID 当作 Task ID。任一授权缺失时整组不提交。授权后的业务触发仍可部分失败，`task_ids` 仅返回成功提交的 Task ID（不是 Run ID），`triggered` 为其数量，`errors` 经共享脱敏处理。整组准入沿用批量授权的时间点语义，期间撤销不保证能原子取消全部任务。
 
 节点页确认紧急备份后重新读取完整任务库存，使用不持久化、不复用缓存的 proof，依次建立所需短期 manual-trigger grant 后仅提交一次；库存或 grant 失败不提交，部分业务失败明确显示错误。页面离开或认证会话变化后不继续旧操作，不自动重放网络结果不确定的提交；已创建 grant 按原 TTL 到期，不自动撤销。
 

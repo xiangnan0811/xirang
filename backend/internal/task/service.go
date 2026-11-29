@@ -530,6 +530,17 @@ func (s *TaskApiService) TriggerTask(id uint) (uint, error) {
 	return s.runner.TriggerManual(id)
 }
 
+// TriggerManualBackup admits only the restricted single-task backup lane.
+func (s *TaskApiService) TriggerManualBackup(ctx context.Context, taskID, userID uint, role string) (uint, error) {
+	runner, ok := s.runner.(interface {
+		TriggerManualBackup(context.Context, uint, uint, string) (uint, error)
+	})
+	if !ok {
+		return 0, fmt.Errorf("任务执行器不支持手动备份")
+	}
+	return runner.TriggerManualBackup(ctx, taskID, userID, role)
+}
+
 // ---------------------------------------------------------------------------
 // BulkTrigger
 // ---------------------------------------------------------------------------
