@@ -2,9 +2,11 @@ package task
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xirang/backend/internal/logger"
@@ -15,7 +17,25 @@ import (
 	"gorm.io/gorm"
 )
 
-const defaultProgressThrottleWindow = 3 * time.Second
+const (
+	defaultProgressThrottleWindow = 3 * time.Second
+	maxUnownedSampleFailures      = 64
+)
+
+type sampleRunKey struct {
+	taskID           uint
+	runStartedAtUnix int64
+}
+
+type activeSampleRunState struct {
+	firstErr    error
+	failedCount int
+}
+
+type sampleFlushRequest struct {
+	ctx   context.Context
+	reply chan error
+}
 
 // SampleWriter batches and persists task traffic samples and progress updates
 // asynchronously. It owns the sample queue, worker goroutine, throttle state,
@@ -24,10 +44,19 @@ type SampleWriter struct {
 	db                       *gorm.DB
 	settingsSvc              *settings.Service
 	queue                    chan queuedTaskSample
+	flushCh                  chan sampleFlushRequest
 	batchSize                int
 	flushInterval            time.Duration
+	lifecycleMu              sync.Mutex
 	cancel                   context.CancelFunc
 	done                     chan struct{}
+	started                  atomic.Bool
+	drainMu                  sync.Mutex
+	persistErrMu             sync.Mutex
+	activeRuns               map[sampleRunKey]*activeSampleRunState
+	unownedFailures          map[sampleRunKey]error
+	unownedOrder             []sampleRunKey
+	lastPersistErr           error
 	lastSampleBucketByTask   sync.Map
 	lastProgressBucketByTask sync.Map
 	sampleRetentionDays      int
@@ -43,6 +72,7 @@ func NewSampleWriter(db *gorm.DB, sampleRetentionDays int, settingsSvc *settings
 		db:                  db,
 		settingsSvc:         settingsSvc,
 		queue:               make(chan queuedTaskSample, defaultSampleQueueCapacity),
+		flushCh:             make(chan sampleFlushRequest),
 		batchSize:           defaultSampleBatchSize,
 		flushInterval:       defaultSampleFlushInterval,
 		done:                make(chan struct{}),
@@ -51,6 +81,10 @@ func NewSampleWriter(db *gorm.DB, sampleRetentionDays int, settingsSvc *settings
 }
 
 func resolveRetentionDays(svc *settings.Service, key string, fallback int) (int, error) {
+	return resolveRetentionDaysWithContext(nil, svc, key, fallback)
+}
+
+func resolveRetentionDaysWithContext(ctx context.Context, svc *settings.Service, key string, fallback int) (int, error) {
 	if svc == nil {
 		if fallback <= 0 {
 			return 0, nil
@@ -58,7 +92,7 @@ func resolveRetentionDays(svc *settings.Service, key string, fallback int) (int,
 		return fallback, nil
 	}
 
-	raw, err := svc.ResolveEffective(key)
+	raw, err := svc.ResolveEffectiveContext(ctx, key)
 	if err != nil {
 		return 0, err
 	}
@@ -87,14 +121,56 @@ func resolveRetentionDays(svc *settings.Service, key string, fallback int) (int,
 
 // Start begins the sample worker goroutine.
 func (sw *SampleWriter) Start(parentCtx context.Context) {
+	if sw == nil {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	sw.lifecycleMu.Lock()
+	if sw.started.Load() {
+		sw.lifecycleMu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	sw.cancel = cancel
+	sw.started.Store(true)
+	sw.lifecycleMu.Unlock()
 	go sw.run(ctx)
+}
+
+// BeginRun registers an active run's failure ledger and resets per-task sample
+// throttling so back-to-back runs are never suppressed by prior run state.
+func (sw *SampleWriter) BeginRun(taskID uint, runStartedAt time.Time) {
+	if sw == nil || taskID == 0 || runStartedAt.IsZero() {
+		return
+	}
+	key := sampleRunKey{taskID: taskID, runStartedAtUnix: runStartedAt.UTC().UnixNano()}
+	sw.persistErrMu.Lock()
+	if sw.activeRuns == nil {
+		sw.activeRuns = make(map[sampleRunKey]*activeSampleRunState)
+	}
+	sw.activeRuns[key] = &activeSampleRunState{}
+	sw.persistErrMu.Unlock()
+	sw.lastSampleBucketByTask.Delete(taskID)
+	sw.lastProgressBucketByTask.Delete(taskID)
+}
+
+// RetireRun removes a completed run's active failure ledger entry.
+func (sw *SampleWriter) RetireRun(taskID uint, runStartedAt time.Time) {
+	if sw == nil || taskID == 0 || runStartedAt.IsZero() {
+		return
+	}
+	key := sampleRunKey{taskID: taskID, runStartedAtUnix: runStartedAt.UTC().UnixNano()}
+	sw.persistErrMu.Lock()
+	delete(sw.activeRuns, key)
+	delete(sw.unownedFailures, key)
+	sw.persistErrMu.Unlock()
 }
 
 // Write enqueues a traffic sample for asynchronous persistence.
 func (sw *SampleWriter) Write(taskID uint, nodeID uint, runStartedAt time.Time, sample executor.ProgressSample) {
-	if sample.ThroughputMbps <= 0 {
+	if sw == nil || sample.ThroughputMbps <= 0 {
 		return
 	}
 	sampledAt := sample.ObservedAt.UTC()
@@ -118,7 +194,9 @@ func (sw *SampleWriter) Write(taskID uint, nodeID uint, runStartedAt time.Time, 
 	}
 
 	if sw.queue == nil {
-		sw.persistBatch([]queuedTaskSample{entry})
+		if err := sw.persistBatch([]queuedTaskSample{entry}); err != nil {
+			logger.Module("task").Warn().Uint("task_id", taskID).Err(err).Msg("直接写入任务吞吐采样失败")
+		}
 		return
 	}
 
@@ -130,7 +208,7 @@ func (sw *SampleWriter) Write(taskID uint, nodeID uint, runStartedAt time.Time, 
 }
 
 // WriteProgress throttles and persists a task progress update.
-func (sw *SampleWriter) WriteProgress(taskID uint, runID uint, percent int) {
+func (sw *SampleWriter) WriteProgress(ctx context.Context, taskID uint, runID uint, percent int) {
 	if percent <= 0 || percent > 100 {
 		return
 	}
@@ -142,7 +220,9 @@ func (sw *SampleWriter) WriteProgress(taskID uint, runID uint, percent int) {
 		}
 	}
 	sw.lastProgressBucketByTask.Store(taskID, bucket)
-	sw.db.Model(&model.TaskRun{}).Where("id = ?", runID).Update("progress", percent)
+	progressCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	sw.db.WithContext(progressCtx).Model(&model.TaskRun{}).Where("id = ? AND status = ?", runID, model.TaskRunStatusRunning).Update("progress", percent)
 }
 
 // ResetThrottle clears throttling state for a task (call when a new run starts).
@@ -151,18 +231,217 @@ func (sw *SampleWriter) ResetThrottle(taskID uint) {
 	sw.lastProgressBucketByTask.Delete(taskID)
 }
 
+func (sw *SampleWriter) recordPersistFailure(taskID uint, runStartedAt time.Time, err error) {
+	if sw == nil || err == nil {
+		return
+	}
+	key := sampleRunKey{taskID: taskID, runStartedAtUnix: runStartedAt.UTC().UnixNano()}
+	sw.persistErrMu.Lock()
+	defer sw.persistErrMu.Unlock()
+	if state, ok := sw.activeRuns[key]; ok {
+		if state.firstErr == nil {
+			state.firstErr = err
+		}
+		state.failedCount++
+	} else {
+		if sw.unownedFailures == nil {
+			sw.unownedFailures = make(map[sampleRunKey]error)
+		}
+		if _, exists := sw.unownedFailures[key]; !exists {
+			for len(sw.unownedFailures) >= maxUnownedSampleFailures && len(sw.unownedOrder) > 0 {
+				oldest := sw.unownedOrder[0]
+				sw.unownedOrder = sw.unownedOrder[1:]
+				delete(sw.unownedFailures, oldest)
+			}
+			sw.unownedOrder = append(sw.unownedOrder, key)
+			sw.unownedFailures[key] = err
+			if len(sw.unownedOrder) > maxUnownedSampleFailures*2 {
+				compacted := make([]sampleRunKey, 0, len(sw.unownedFailures))
+				for _, k := range sw.unownedOrder {
+					if _, live := sw.unownedFailures[k]; live {
+						compacted = append(compacted, k)
+					}
+				}
+				sw.unownedOrder = compacted
+			}
+		}
+	}
+	sw.lastPersistErr = err
+}
+
+func (sw *SampleWriter) takeRunFailure(taskID uint, runStartedAt time.Time) error {
+	if sw == nil {
+		return nil
+	}
+	key := sampleRunKey{taskID: taskID, runStartedAtUnix: runStartedAt.UTC().UnixNano()}
+	sw.persistErrMu.Lock()
+	defer sw.persistErrMu.Unlock()
+	if state, ok := sw.activeRuns[key]; ok {
+		err := state.firstErr
+		state.firstErr = nil
+		state.failedCount = 0
+		return err
+	}
+	err := sw.unownedFailures[key]
+	delete(sw.unownedFailures, key)
+	return err
+}
+
+func (sw *SampleWriter) takeLastPersistErr() error {
+	if sw == nil {
+		return nil
+	}
+	sw.persistErrMu.Lock()
+	defer sw.persistErrMu.Unlock()
+	err := sw.lastPersistErr
+	sw.lastPersistErr = nil
+	return err
+}
+
+func (sw *SampleWriter) clearFailureState() {
+	if sw == nil {
+		return
+	}
+	sw.persistErrMu.Lock()
+	clear(sw.activeRuns)
+	clear(sw.unownedFailures)
+	sw.unownedOrder = nil
+	sw.lastPersistErr = nil
+	sw.persistErrMu.Unlock()
+}
+
+func (sw *SampleWriter) flushQueue(ctx context.Context) (persistErr error, waitErr error) {
+	if sw == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !sw.started.Load() || sw.flushCh == nil {
+		return sw.drainQueueDirect(ctx), nil
+	}
+	errCh := make(chan error, 1)
+	select {
+	case sw.flushCh <- sampleFlushRequest{ctx: ctx, reply: errCh}:
+		select {
+		case err := <-errCh:
+			return err, nil
+		case <-sw.done:
+			return sw.drainQueueDirect(ctx), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	case <-sw.done:
+		return sw.drainQueueDirect(ctx), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Flush synchronously drains and persists any queued samples before returning.
+// It reports the latest persistence failure without clearing active-run ledgers.
+func (sw *SampleWriter) Flush(ctx context.Context) error {
+	if sw == nil {
+		return nil
+	}
+	persistErr, waitErr := sw.flushQueue(ctx)
+	if waitErr != nil {
+		return waitErr
+	}
+	if prev := sw.takeLastPersistErr(); prev != nil {
+		return prev
+	}
+	return persistErr
+}
+
+// FlushRun synchronously drains queued samples and reports any persistence error
+// observed for the specified task run, including prior background flushes.
+func (sw *SampleWriter) FlushRun(ctx context.Context, taskID uint, runStartedAt time.Time) error {
+	if sw == nil {
+		return nil
+	}
+	persistErr, waitErr := sw.flushQueue(ctx)
+	if waitErr != nil {
+		return waitErr
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(persistErr, context.DeadlineExceeded) || errors.Is(persistErr, context.Canceled) {
+		return persistErr
+	}
+	return sw.takeRunFailure(taskID, runStartedAt)
+}
+
+func (sw *SampleWriter) drainQueueDirect(ctx context.Context) error {
+	if sw == nil || sw.queue == nil {
+		return nil
+	}
+	for !sw.drainMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	defer sw.drainMu.Unlock()
+	batchSize := sw.batchSize
+	if batchSize <= 0 {
+		batchSize = defaultSampleBatchSize
+	}
+	batch := make([]queuedTaskSample, 0, batchSize)
+	var errs []error
+	for {
+		if err := ctx.Err(); err != nil {
+			for _, item := range batch {
+				sw.recordPersistFailure(item.taskID, item.runStartedAt, err)
+			}
+			return errors.Join(append(errs, err)...)
+		}
+		select {
+		case item := <-sw.queue:
+			batch = append(batch, item)
+			if len(batch) >= batchSize {
+				if err := sw.persistBatchWithContext(ctx, batch); err != nil {
+					errs = append(errs, err)
+				}
+				batch = batch[:0]
+			}
+		default:
+			if len(batch) > 0 {
+				if err := sw.persistBatchWithContext(ctx, batch); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			return errors.Join(errs...)
+		}
+	}
+}
+
 // Stop cancels the sample worker and waits for it to drain.
 func (sw *SampleWriter) Stop(ctx context.Context) error {
-	if sw.cancel != nil {
-		sw.cancel()
+	if sw == nil {
+		return nil
 	}
-	if sw.done != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sw.lifecycleMu.Lock()
+	cancel := sw.cancel
+	done := sw.done
+	started := sw.started.Load()
+	sw.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if started && done != nil {
 		select {
-		case <-sw.done:
+		case <-done:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
+	sw.clearFailureState()
 	return nil
 }
 
@@ -173,46 +452,83 @@ func (sw *SampleWriter) run(ctx context.Context) {
 	defer ticker.Stop()
 
 	batch := make([]queuedTaskSample, 0, sw.batchSize)
-	flush := func() {
+	flush := func(flushCtx context.Context) error {
 		if len(batch) == 0 {
-			return
+			return nil
 		}
-		sw.persistBatch(batch)
+		err := sw.persistBatchWithContext(flushCtx, batch)
 		batch = batch[:0]
+		return err
+	}
+	drain := func(flushCtx context.Context) error {
+		var errs []error
+		for {
+			if err := flushCtx.Err(); err != nil {
+				for _, item := range batch {
+					sw.recordPersistFailure(item.taskID, item.runStartedAt, err)
+				}
+				batch = batch[:0]
+				return errors.Join(append(errs, err)...)
+			}
+			select {
+			case item := <-sw.queue:
+				batch = append(batch, item)
+				if len(batch) >= sw.batchSize {
+					if err := flush(flushCtx); err != nil {
+						errs = append(errs, err)
+					}
+				}
+			default:
+				if err := flush(flushCtx); err != nil {
+					errs = append(errs, err)
+				}
+				return errors.Join(errs...)
+			}
+		}
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			for {
-				select {
-				case item := <-sw.queue:
-					batch = append(batch, item)
-					if len(batch) >= sw.batchSize {
-						flush()
-					}
-				default:
-					flush()
-					return
-				}
-			}
+			drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = drain(drainCtx)
+			cancel()
+			return
+		case req := <-sw.flushCh:
+			flushCtx, cancel := context.WithTimeout(req.ctx, 5*time.Second)
+			err := drain(flushCtx)
+			cancel()
+			req.reply <- err
 		case item := <-sw.queue:
 			batch = append(batch, item)
 			if len(batch) >= sw.batchSize {
-				flush()
+				flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = flush(flushCtx)
+				cancel()
 			}
 		case <-ticker.C:
-			sw.cleanupExpired()
-			flush()
+			cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 5*time.Second)
+			sw.cleanupExpiredWithContext(cleanupCtx)
+			cleanupCancel()
+			flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = flush(flushCtx)
+			cancel()
 		}
 	}
 }
 
-func (sw *SampleWriter) persistBatch(batch []queuedTaskSample) {
+func (sw *SampleWriter) persistBatch(batch []queuedTaskSample) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return sw.persistBatchWithContext(ctx, batch)
+}
+
+func (sw *SampleWriter) persistBatchWithContext(ctx context.Context, batch []queuedTaskSample) error {
 	if len(batch) == 0 || sw.db == nil {
-		return
+		return nil
 	}
-	sw.cleanupExpired()
+	// Cleanup is best effort and is driven by the worker; it must not extend
+	// a caller's synchronous flush budget.
 
 	records := make([]model.TaskTrafficSample, 0, len(batch))
 	for _, item := range batch {
@@ -225,17 +541,33 @@ func (sw *SampleWriter) persistBatch(batch []queuedTaskSample) {
 		})
 	}
 
-	if err := sw.db.CreateInBatches(&records, sw.batchSize).Error; err != nil {
+	if err := sw.db.WithContext(ctx).CreateInBatches(&records, sw.batchSize).Error; err != nil {
 		logger.Module("task").Warn().Err(err).Msg("批量写入吞吐采样失败，回退单条写入")
+		var errs []error
 		for i := range records {
-			if oneErr := sw.db.Create(&records[i]).Error; oneErr != nil {
+			if ctx.Err() != nil {
+				for j := i; j < len(records); j++ {
+					sw.recordPersistFailure(records[j].TaskID, records[j].RunStartedAt, ctx.Err())
+				}
+				errs = append(errs, ctx.Err())
+				break
+			}
+			if oneErr := sw.db.WithContext(ctx).Create(&records[i]).Error; oneErr != nil {
 				logger.Module("task").Error().Uint("task_id", records[i].TaskID).Int("batch_index", i).Err(oneErr).Msg("写入吞吐采样失败")
+				sw.recordPersistFailure(records[i].TaskID, records[i].RunStartedAt, oneErr)
+				errs = append(errs, oneErr)
 			}
 		}
+		return errors.Join(errs...)
 	}
+	return nil
 }
 
 func (sw *SampleWriter) cleanupExpired() {
+	sw.cleanupExpiredWithContext(context.Background())
+}
+
+func (sw *SampleWriter) cleanupExpiredWithContext(ctx context.Context) {
 	if sw == nil || sw.db == nil {
 		return
 	}
@@ -248,7 +580,7 @@ func (sw *SampleWriter) cleanupExpired() {
 		return
 	}
 
-	retentionDays, err := resolveRetentionDays(sw.settingsSvc, "retention.task_traffic_days", sw.sampleRetentionDays)
+	retentionDays, err := resolveRetentionDaysWithContext(ctx, sw.settingsSvc, "retention.task_traffic_days", sw.sampleRetentionDays)
 	if err != nil {
 		logger.Module("task").Warn().Str("setting", "retention.task_traffic_days").Msg("吞吐采样保留设置不可用，本轮跳过清理")
 		return
@@ -260,14 +592,14 @@ func (sw *SampleWriter) cleanupExpired() {
 	cutoff := now.AddDate(0, 0, -retentionDays)
 	for {
 		var ids []uint
-		if err := sw.db.Model(&model.TaskTrafficSample{}).Where("sampled_at < ?", cutoff).Order("id asc").Limit(defaultSampleCleanupBatchSize).Pluck("id", &ids).Error; err != nil {
+		if err := sw.db.WithContext(ctx).Model(&model.TaskTrafficSample{}).Where("sampled_at < ?", cutoff).Order("id asc").Limit(defaultSampleCleanupBatchSize).Pluck("id", &ids).Error; err != nil {
 			logger.Module("task").Warn().Err(err).Msg("查询过期吞吐采样失败")
 			return
 		}
 		if len(ids) == 0 {
 			break
 		}
-		if err := sw.db.Where("id IN ?", ids).Delete(&model.TaskTrafficSample{}).Error; err != nil {
+		if err := sw.db.WithContext(ctx).Where("id IN ?", ids).Delete(&model.TaskTrafficSample{}).Error; err != nil {
 			logger.Module("task").Warn().Err(err).Msg("清理过期吞吐采样失败")
 			return
 		}

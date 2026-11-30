@@ -13,6 +13,7 @@ import { StatCardsSection } from "@/components/ui/stat-cards-section";
 import { useAuth } from "@/context/auth-context.hooks";
 import { apiClient } from "@/lib/api/client";
 import type { TaskFailureSummary } from "@/lib/api/tasks-api";
+import { getTaskFailureSummary } from "@/lib/api/task-failure-summary-api";
 import { useNotificationContextOwner } from "@/hooks/use-notification-context-owner";
 import { parseNotificationAlertTarget, readNotificationConfigReturn, withoutNotificationConfigReturn } from "@/lib/notification-config-context";
 import { NotificationConfigLinks } from "@/components/notification-config-links";
@@ -173,8 +174,7 @@ export function NotificationsPage() {
     }
     const controller = new AbortController();
     let active = true;
-    apiClient
-      .getTaskFailureSummary(key.token, { signal: controller.signal })
+    getTaskFailureSummary(key.token, { signal: controller.signal })
       .then((data) => {
         if (!active || controller.signal.aborted) {
           return;

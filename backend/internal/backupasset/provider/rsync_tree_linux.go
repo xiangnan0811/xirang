@@ -913,8 +913,29 @@ func (tree *rsyncManagedTree) readRepositoryMarker() ([]byte, error) {
 	if err := tree.VerifyRootIdentity(); err != nil {
 		return nil, err
 	}
+	marker, err := tree.readRepositoryMarkerFromFD()
+	if err != nil {
+		return nil, err
+	}
+	if err := tree.VerifyRootIdentity(); err != nil {
+		return nil, err
+	}
+	return marker, nil
+}
+
+func (tree *rsyncManagedTree) readRepositoryMarkerFromFD() ([]byte, error) {
+	return tree.readRepositoryMarkerFromFDContext(context.Background())
+}
+
+func (tree *rsyncManagedTree) readRepositoryMarkerFromFDContext(ctx context.Context) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fd, err := unix.Openat2(tree.rootFD, "repository.json", &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC | unix.O_NOFOLLOW,
 		Resolve: rsyncManagedTreeResolve,
 	})
 	if err != nil {
@@ -932,8 +953,14 @@ func (tree *rsyncManagedTree) readRepositoryMarker() ([]byte, error) {
 	marker := make([]byte, 0, 1024)
 	buffer := make([]byte, 4096)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		count, err := unix.Read(fd, buffer)
 		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
 			return nil, rsyncManagedTreeSystemError(err)
 		}
 		if count == 0 {
@@ -946,9 +973,6 @@ func (tree *rsyncManagedTree) readRepositoryMarker() ([]byte, error) {
 	}
 	if len(bytes.TrimSpace(marker)) == 0 {
 		return nil, fmt.Errorf("%w: managed repository marker is empty", errRsyncManagedTreeUnsafe)
-	}
-	if err := tree.VerifyRootIdentity(); err != nil {
-		return nil, err
 	}
 	return marker, nil
 }

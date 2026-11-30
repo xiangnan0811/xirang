@@ -1,23 +1,350 @@
-import React from "react";
+import React, { useId } from "react";
 import { useTranslation } from "react-i18next";
-import { Cloud, FolderSearch, GitBranch, History, Loader2, Pause, Pencil, Play, RotateCcw, Square, Terminal, Trash2, Plus } from "lucide-react";
-import { Link } from "react-router-dom";
+import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
 import { getTaskStatusMeta } from "@/lib/status";
 import { cronTimezoneNoteKey, cronToNatural } from "@/lib/cron-utils";
 import { cn } from "@/lib/utils";
-import { canCancel, canTrigger, rclonePublicationStateTone, taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
+import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
 import { TaskLatestCompletion } from "@/pages/tasks-page.timing";
-
 import type { TasksViewProps } from "@/pages/tasks-page.utils";
+import {
+  buildChainParentMap,
+  isTaskActivelyRunning,
+  rclonePublicationStateTone,
+  taskExecutorLabelKey,
+} from "@/pages/tasks-page.utils";
+import type { TaskRecord } from "@/types/domain";
+
+type TaskCardProps = {
+  task: TaskRecord;
+  checked: boolean;
+  isParent: boolean;
+  isExpanded: boolean;
+  isIndentedChild: boolean;
+  pendingAction?: TasksViewProps["pendingByTaskId"][number];
+  canWriteTasks: boolean;
+  canTriggerTasks: boolean;
+  canConnectTaskPreview: boolean;
+  canManageRsyncVersioning: boolean;
+  canManageRcloneVersioning: boolean;
+  toggleTaskSelection: (id: number, checked: boolean) => void;
+  onToggleChain: (parentTaskId: number) => void;
+  onViewHistory: TasksViewProps["onViewHistory"];
+  handleTrigger: TasksViewProps["handleTrigger"];
+  handleCancel: TasksViewProps["handleCancel"];
+  handleRetry: TasksViewProps["handleRetry"];
+  handleResume: TasksViewProps["handleResume"];
+  onEdit: TasksViewProps["onEdit"];
+  handlePause: TasksViewProps["handlePause"];
+  onConnectTaskPreview: TasksViewProps["onConnectTaskPreview"];
+  onManageRsyncVersioning: TasksViewProps["onManageRsyncVersioning"];
+  onManageRcloneVersioning: TasksViewProps["onManageRcloneVersioning"];
+  handleDelete: TasksViewProps["handleDelete"];
+};
+
+const TaskCard = React.memo(function TaskCard({
+  task,
+  checked,
+  isParent,
+  isExpanded,
+  isIndentedChild,
+  pendingAction,
+  canWriteTasks,
+  canTriggerTasks,
+  canConnectTaskPreview,
+  canManageRsyncVersioning,
+  canManageRcloneVersioning,
+  toggleTaskSelection,
+  onToggleChain,
+  onViewHistory,
+  handleTrigger,
+  handleCancel,
+  handleRetry,
+  handleResume,
+  onEdit,
+  handlePause,
+  onConnectTaskPreview,
+  onManageRsyncVersioning,
+  onManageRcloneVersioning,
+  handleDelete,
+}: TaskCardProps) {
+  const { t } = useTranslation();
+  const headingId = useId();
+  const taskTitle = task.name || task.policyName;
+  const status = getTaskStatusMeta(task.status);
+  const primaryStatusLabel = task.status === "warning"
+    ? t("tasks.statusCompletedWithWarnings")
+    : status.label;
+  const showDistinctVerifyBadge = Boolean(
+    task.verifyStatus
+    && task.verifyStatus !== "none"
+    && !(task.status === "warning" && task.verifyStatus === "warning"),
+  );
+  const activelyRunning = isTaskActivelyRunning(task);
+  const startedDisplay = task.startedAt && task.startedAt !== "-" ? task.startedAt : "—";
+  const hasStarted = startedDisplay !== "—";
+
+  return (
+    <article
+      aria-labelledby={headingId}
+      className={cn(
+        "flex h-full flex-col gap-3 rounded-lg border border-border bg-card p-4 shadow-sm transition-colors hover:bg-accent/40",
+        task.status === "failed" && "border-destructive/35 bg-destructive/5",
+        activelyRunning && "border-info/35 bg-info/5",
+        task.status === "warning" && "border-warning/35 bg-warning/5",
+        checked && "border-primary/45 ring-1 ring-primary/40",
+        task.enabled === false && "border-dashed bg-muted/25",
+        isIndentedChild && "border-l-4 border-l-primary/40",
+      )}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex min-w-0 items-start gap-2">
+          {canWriteTasks ? (
+            <input
+              type="checkbox"
+              className="mt-1 size-4 shrink-0 accent-primary rounded-sm"
+              checked={checked}
+              onChange={(e) => toggleTaskSelection(task.id, e.target.checked)}
+              aria-label={t("tasks.selectTaskAriaLabel", { name: taskTitle })}
+            />
+          ) : null}
+          {activelyRunning ? (
+            <span
+              className="pulse-online mt-1.5 size-2 shrink-0 rounded-full"
+              aria-hidden="true"
+            />
+          ) : null}
+          {isParent ? (
+            <button
+              type="button"
+              className="mt-0.5 shrink-0 rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => onToggleChain(task.id)}
+              aria-expanded={isExpanded}
+              aria-label={isExpanded ? t("tasks.collapseChain") : t("tasks.expandChain")}
+            >
+              {isExpanded ? (
+                <ChevronDown className="size-3.5" aria-hidden />
+              ) : (
+                <ChevronRight className="size-3.5" aria-hidden />
+              )}
+            </button>
+          ) : null}
+          <div className="min-w-0">
+            <h2 id={headingId} className="text-sm font-medium leading-snug">
+              <button
+                type="button"
+                onClick={(event) => onViewHistory(task, event.currentTarget)}
+                className="rounded-sm text-left font-medium text-foreground hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {taskTitle}
+              </button>
+            </h2>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              <span className="tabular-nums">{t("tasks.taskIdShort", { id: task.id })}</span>
+              <span>·</span>
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
+                {t(taskExecutorLabelKey(task.executorType))}
+              </Badge>
+              {task.policyName && task.policyName !== taskTitle ? (
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate max-w-[160px]" title={task.policyName}>
+                    {task.policyName}
+                  </span>
+                </span>
+              ) : null}
+              {task.dependsOnTaskId ? (
+                <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
+                  {t("tasks.dependsOnBadge", { id: task.dependsOnTaskId })}
+                </Badge>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          <Badge tone={task.status === "warning" ? "warning" : status.variant} className="whitespace-nowrap shrink-0">
+            {primaryStatusLabel}
+          </Badge>
+          {showDistinctVerifyBadge ? (
+            <Badge
+              tone={task.verifyStatus === "passed" ? "success" : "warning"}
+              className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0"
+            >
+              {task.verifyStatus === "passed"
+                ? t("tasks.verifyPassed")
+                : task.verifyStatus === "warning"
+                  ? t("tasks.verifyWarning")
+                  : t("tasks.verifyFailed")}
+            </Badge>
+          ) : null}
+          {task.enabled === false ? (
+            <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
+              {t("tasks.paused")}
+            </Badge>
+          ) : null}
+          {task.skipNext ? (
+            <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
+              {t("tasks.skipNextBadge")}
+            </Badge>
+          ) : null}
+          {task.executorType === "rclone" && task.rclonePublication ? (
+            <Badge
+              tone={rclonePublicationStateTone(task.rclonePublication.state)}
+              className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0"
+              title={t(`rcloneVersioning.reason.${task.rclonePublication.reasonCode}`)}
+            >
+              {t(`rcloneVersioning.state.${task.rclonePublication.state}`)}
+            </Badge>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
+        <p className="truncate" title={task.nodeName}>
+          {t("tasks.nodeLabel", { name: task.nodeName })}
+        </p>
+        {task.cronSpec ? <p className="tabular-nums">
+          {task.enabled === false ? (
+            t("tasks.nextRunAtLabel", { time: t("tasks.paused") })
+          ) : task.nextRunAt ? (
+            <>
+              {t("tasks.nextRunPrefix")}
+              <time
+                dateTime={task.nextRunAtIso}
+                title={task.nextRunAtIso ?? task.nextRunAt}
+              >
+                {task.nextRunAt}
+              </time>
+            </>
+          ) : (
+            t("tasks.nextRunAtLabel", { time: "—" })
+          )}
+        </p> : null}
+        <p className="tabular-nums">
+          {hasStarted && task.lastRunAtIso ? (
+            <>
+              {t("tasks.startedAtLabel", { time: "" })}
+              <time dateTime={task.lastRunAtIso} title={task.lastRunAtIso}>
+                {startedDisplay}
+              </time>
+            </>
+          ) : (
+            t("tasks.startedAtLabel", { time: startedDisplay })
+          )}
+        </p>
+        <div className="col-span-2 space-y-0.5">
+          <TaskLatestCompletion
+            lastFinishedAt={task.lastFinishedAt}
+            lastFinishedAtIso={task.lastFinishedAtIso}
+            lastDurationMs={task.lastDurationMs}
+            startedAt={task.startedAt}
+            hasActiveRun={task.hasActiveRun}
+          />
+        </div>
+      </div>
+
+      {task.cronSpec ? (
+        <div className="space-y-0.5 rounded-md bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
+          <div className="flex items-center gap-1.5">
+            <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
+              {t("tasks.typeCron")}
+            </Badge>
+            <span className="break-all font-mono text-foreground/90">{task.cronSpec}</span>
+          </div>
+          <p className="break-words">{cronToNatural(task.cronSpec)}</p>
+          <p className="break-words">{t(cronTimezoneNoteKey(task.cronSpec))}</p>
+        </div>
+      ) : (
+        <div>
+          <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
+            {t("tasks.typeManual")}
+          </Badge>
+        </div>
+      )}
+
+      {task.hasActiveRun ? (
+        <div className="space-y-1">
+          {task.activeProgress !== undefined ? (
+            <>
+              <div className="flex items-center justify-between text-xs tabular-nums text-muted-foreground">
+                <span>{t("tasks.columnProgress")}</span>
+                <span>{task.activeProgress}%</span>
+              </div>
+              <div
+                className="h-2 overflow-hidden rounded-full bg-muted"
+                role="progressbar"
+                aria-valuenow={task.activeProgress}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label={t("tasks.progressAriaLabel", {
+                  name: taskTitle,
+                  progress: task.activeProgress,
+                })}
+              >
+                <div
+                  className={cn(
+                    "h-2 rounded-full transition-[width]",
+                    task.status === "retrying" ? "bg-warning" : "bg-info",
+                  )}
+                  style={{ width: `${task.activeProgress}%` }}
+                />
+              </div>
+            </>
+          ) : (
+            <div
+              className="h-2 overflow-hidden rounded-full bg-muted"
+              role="progressbar"
+              aria-label={t("tasks.progressIndeterminateAriaLabel", { name: taskTitle })}
+            >
+              <div className="h-2 w-1/2 animate-pulse rounded-full bg-info" />
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {task.lastError ? (
+        <p className="truncate text-xs text-destructive" title={task.lastError}>
+          {t("tasks.errorLabel", { error: task.lastError })}
+        </p>
+      ) : null}
+
+      <div className="mt-auto border-t border-border/50 pt-3">
+        <TaskActionsMenu
+          layout="card"
+          task={task}
+          pendingAction={pendingAction}
+          canWriteTasks={canWriteTasks}
+          canTriggerTasks={canTriggerTasks}
+          canConnectTaskPreview={canConnectTaskPreview}
+          canManageRsyncVersioning={canManageRsyncVersioning}
+          canManageRcloneVersioning={canManageRcloneVersioning}
+          onOpenHistory={onViewHistory}
+          onTrigger={handleTrigger}
+          onCancel={handleCancel}
+          onRetry={handleRetry}
+          onResume={handleResume}
+          onEdit={onEdit}
+          onPause={handlePause}
+          onConnectTaskPreview={onConnectTaskPreview}
+          onManageRsyncVersioning={onManageRsyncVersioning}
+          onManageRcloneVersioning={onManageRcloneVersioning}
+          onDelete={handleDelete}
+        />
+      </div>
+    </article>
+  );
+});
 
 export const TasksGrid = React.memo(function TasksGrid({
   loading,
   requestFailed,
-  filteredTasks,
-  pendingAction,
+  tasks,
+  visibleTasks,
+  chainTasks,
+  pendingByTaskId,
   resetFilters,
   setCreateDialogOpen,
   handleRetry,
@@ -37,309 +364,79 @@ export const TasksGrid = React.memo(function TasksGrid({
   canWriteTasks,
   canTriggerTasks,
   selectedTaskSet,
+  allVisibleSelected,
   toggleTaskSelection,
+  toggleSelectAllVisible,
+  collapsedChains,
+  onToggleChain,
 }: TasksViewProps) {
   const { t } = useTranslation();
+  const chainParentMap = buildChainParentMap(chainTasks ?? tasks);
+  const pageTaskIdSet = new Set(tasks.map((task) => task.id));
 
   return (
-    <div className="grid gap-3 md:grid-cols-2 2xl:grid-cols-3">
-      {filteredTasks.map((task) => {
-        const status = getTaskStatusMeta(task.status);
-        const isPendingAny = pendingAction?.id === task.id;
-        const isPendingRetry = pendingAction?.id === task.id && pendingAction.action === "retry";
-        const isPendingCancel = pendingAction?.id === task.id && pendingAction.action === "cancel";
-        const isPendingDelete = pendingAction?.id === task.id && pendingAction.action === "delete";
-        const isPendingTrigger = pendingAction?.id === task.id && pendingAction.action === "trigger";
-
-        const isRunning = task.status === "running" || task.status === "retrying";
-        const previewConnect = taskPreviewConnectEligibility(task, canConnectTaskPreview);
-        const previewTooltipId = `task-preview-connect-tooltip-grid-${task.id}`;
-        return (
-          <div
-            key={task.id}
-            className={cn(
-              "flex h-full flex-col gap-2 rounded-lg border border-border bg-card p-4 shadow-sm transition-colors hover:bg-accent",
-              task.status === "failed" && "border-destructive/35 bg-destructive/10",
-              task.status === "running" && "border-info/30 bg-info/5",
-              task.status === "warning" && "border-warning/35 bg-warning/10",
-              selectedTaskSet.has(task.id) && "ring-1 ring-primary/40",
-              task.enabled === false && "opacity-60 border-dashed"
-            )}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                {canWriteTasks ? (
-                  <input
-                    type="checkbox"
-                    className="size-4 accent-primary rounded-sm"
-                    checked={selectedTaskSet.has(task.id)}
-                    onChange={(e) => toggleTaskSelection(task.id, e.target.checked)}
-                    aria-label={t('tasks.selectTaskAriaLabel', { name: task.name || task.policyName })}
-                  />
-                ) : null}
-                <div className="flex items-center gap-1.5">
-                  {isRunning && (
-                    <span
-                      className="pulse-online size-2 shrink-0 rounded-full"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <div>
-                    <p className="font-medium">{task.name || task.policyName}</p>
-                    <p className="text-xs text-muted-foreground">{t('tasks.taskIdLabel', { id: task.id })}</p>
-                  </div>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {!task.cronSpec && (
-                  <Badge tone="neutral" className="text-micro px-1.5 py-0">{t('tasks.typeManual')}</Badge>
-                )}
-                {task.cronSpec && (
-                  <Badge tone="neutral" className="text-micro px-1.5 py-0">{t('tasks.typeCron')}</Badge>
-                )}
-                <Badge tone={status.variant}>{status.label}</Badge>
-                {task.verifyStatus && task.verifyStatus !== "none" && (
-                  <Badge
-                    tone={task.verifyStatus === "passed" ? "success" : "warning"}
-                    className="text-micro px-1.5 py-0"
-                  >
-                    {task.verifyStatus === "passed" ? t('tasks.verifyPassed') : task.verifyStatus === "warning" ? t('tasks.verifyWarning') : t('tasks.verifyFailed')}
-                  </Badge>
-                )}
-                {task.enabled === false && (
-                  <Badge tone="neutral" className="text-micro px-1.5 py-0">
-                    {t('tasks.paused')}
-                  </Badge>
-                )}
-                {task.skipNext && (
-                  <Badge tone="neutral" className="text-micro px-1.5 py-0">
-                    {t('tasks.skipNextBadge')}
-                  </Badge>
-                )}
-                {task.executorType === "rclone" && task.rclonePublication ? (
-                  <Badge
-                    tone={rclonePublicationStateTone(task.rclonePublication.state)}
-                    className="text-micro px-1.5 py-0"
-                    title={t(`rcloneVersioning.reason.${task.rclonePublication.reasonCode}`)}
-                  >
-                    {t(`rcloneVersioning.state.${task.rclonePublication.state}`)}
-                  </Badge>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="space-y-0.5 text-sm text-muted-foreground">
-              <p>{t('tasks.nodeLabel', { name: task.nodeName })}</p>
-              {task.cronSpec ? (
-                <div className="space-y-0.5 text-xs">
-                  <p className="break-all font-mono">{task.cronSpec}</p>
-                  <p className="break-words">{cronToNatural(task.cronSpec)}</p>
-                  <p className="break-words">{t(cronTimezoneNoteKey(task.cronSpec))}</p>
-                </div>
-              ) : null}
-              <p>{t('tasks.startedAtLabel', { time: task.startedAt })}</p>
-              {task.nextRunAt ? <p>{t('tasks.nextRunAtLabel', { time: task.nextRunAt })}</p> : null}
-              <TaskLatestCompletion lastFinishedAt={task.lastFinishedAt} lastDurationMs={task.lastDurationMs} />
-              {task.lastError ? (
-                <p className="break-all text-destructive">{t('tasks.errorLabel', { error: task.lastError })}</p>
-              ) : null}
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-xs text-muted-foreground">
-                <span>{t('tasks.columnProgress')}</span>
-                <span>{task.progress}%</span>
-              </div>
-              <div className="h-2 rounded-full bg-muted" role="progressbar" aria-valuenow={task.progress} aria-valuemin={0} aria-valuemax={100} aria-label={`${task.progress}%`}>
-                <div
-                  className={cn(
-                    "h-2 rounded-full transition-[width]",
-                    task.status === "success"
-                      ? "bg-success"
-                      : task.status === "failed"
-                        ? "bg-destructive"
-                        : task.status === "running" || task.status === "retrying"
-                          ? "bg-info"
-                          : task.status === "warning"
-                            ? "bg-warning"
-                            : "bg-muted-foreground"
-                  )}
-                  style={{ width: `${task.progress}%` }}
-                />
-              </div>
-            </div>
-
-            <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/40 pt-3">
-              <div className="flex flex-wrap items-center gap-1">
-                {canTriggerTasks ? (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    aria-label={t('tasks.retryAriaLabel')}
-                    disabled={task.status !== "failed" || isPendingAny}
-                    onClick={() => void handleRetry(task.id)}
-                  >
-                    {isPendingRetry ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
-                  </Button>
-                ) : null}
-                {canManageRsyncVersioning && task.executorType === "rsync" && task.rsyncPublication ? (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    aria-label={t("tasks.rsyncVersioningAriaLabel", { name: task.name || task.policyName })}
-                    disabled={isPendingAny}
-                    onClick={(event) => onManageRsyncVersioning(task, event.currentTarget)}
-                  >
-                    <GitBranch className="size-4" aria-hidden />
-                  </Button>
-                ) : null}
-                {previewConnect.visible ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="group relative h-8 gap-1.5 px-2 text-muted-foreground hover:bg-accent hover:text-foreground aria-disabled:opacity-50"
-                    aria-label={`${t("taskPreviewConnect.action")} ${t("tasks.previewConnectAriaLabel", { name: task.name || task.policyName })}`}
-                    aria-describedby={previewConnect.disabled ? previewTooltipId : undefined}
-                    aria-disabled={previewConnect.disabled || undefined}
-                    disabled={isPendingAny}
-                    onClick={(event) => {
-                      if (!previewConnect.disabled) onConnectTaskPreview(task, event.currentTarget);
-                    }}
-                  >
-                    <FolderSearch className="size-4" aria-hidden />
-                    <span>{t("taskPreviewConnect.action")}</span>
-                    {previewConnect.disabled ? (
-                      <span
-                        id={previewTooltipId}
-                        role="tooltip"
-                        className="pointer-events-none absolute bottom-full left-0 z-20 mb-2 w-52 whitespace-normal rounded-md border border-border bg-popover px-2.5 py-2 text-left text-xs font-normal text-popover-foreground opacity-0 shadow-md transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
-                      >
-                        {t("tasks.previewConnectDisabledActive")}
-                      </span>
-                    ) : null}
-                  </Button>
-                ) : null}
-                {canManageRcloneVersioning && task.executorType === "rclone" && task.rclonePublication ? (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    aria-label={t("tasks.rcloneVersioningAriaLabel", { name: task.name || task.policyName })}
-                    disabled={isPendingAny}
-                    onClick={() => onManageRcloneVersioning(task)}
-                  >
-                    <Cloud className="size-4" aria-hidden />
-                  </Button>
-                ) : null}
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 text-muted-foreground hover:bg-accent hover:text-foreground"
-                  aria-label={t('tasks.viewLogsAriaLabel', { id: task.id })}
-                  asChild
-                >
-                  <Link to={`/app/logs?task=${task.id}`}>
-                    <Terminal className="size-4" aria-hidden />
-                  </Link>
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 text-muted-foreground hover:bg-accent hover:text-foreground"
-                  aria-label={t('tasks.viewHistoryAriaLabel', { id: task.id })}
-                  onClick={(event) => onViewHistory(task, event.currentTarget)}
-                >
-                  <History className="size-4" />
-                </Button>
-                {canWriteTasks ? (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    aria-label={t('tasks.editAriaLabel')}
-                    disabled={isPendingAny}
-                    onClick={(event) => onEdit(task, event.currentTarget)}
-                  >
-                    <Pencil className="size-4" />
-                  </Button>
-                ) : null}
-                {canWriteTasks && task.enabled !== false ? (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    aria-label={t('tasks.pause')}
-                    disabled={isPendingAny}
-                    onClick={() => void handlePause(task.id)}
-                  >
-                    <Pause className="size-4" />
-                  </Button>
-                ) : null}
-                {canWriteTasks && task.enabled === false ? (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-success hover:bg-success/10"
-                    aria-label={t('tasks.resume')}
-                    disabled={isPendingAny}
-                    onClick={() => void handleResume(task.id)}
-                  >
-                    <Play className="size-4" />
-                  </Button>
-                ) : null}
-                {canWriteTasks ? (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    aria-label={t('tasks.cancelAriaLabel')}
-                    disabled={!canCancel(task.status) || isPendingAny}
-                    onClick={() => void handleCancel(task.id)}
-                  >
-                    {isPendingCancel ? <Loader2 className="size-4 animate-spin" /> : <Square className="size-4" />}
-                  </Button>
-                ) : null}
-                {canWriteTasks ? (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-destructive/80 hover:bg-destructive/10 hover:text-destructive"
-                    aria-label={t('tasks.deleteAriaLabel')}
-                    disabled={isPendingAny}
-                    onClick={() => void handleDelete(task.id)}
-                  >
-                    {isPendingDelete ? <Loader2 className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
-                  </Button>
-                ) : null}
-              </div>
-              {canTriggerTasks ? (
-              <Button
-                size="sm"
-                disabled={!canTrigger(task) || !!task.dependsOnTaskId || isPendingAny}
-                title={task.enabled === false ? t('tasks.pausedTooltip') : undefined}
-                onClick={() => void handleTrigger(task.id)}
-              >
-                {isPendingTrigger ? <Loader2 className="mr-1 size-4 animate-spin" /> : <Play className="mr-1 size-4" />}
-                {t('tasks.trigger')}
-              </Button>
-              ) : null}
-            </div>
-          </div>
-        );
-      })}
-      {!loading && !requestFailed && !filteredTasks.length ? (
-        <FilteredEmptyState
-          className="md:col-span-2 2xl:col-span-3"
-          title={t('tasks.emptyTitle')}
-          description={t('tasks.emptyDesc')}
-          onReset={resetFilters}
-          onCreate={canWriteTasks ? (event) => setCreateDialogOpen(true, event.currentTarget) : undefined}
-          createLabel={t('tasks.emptyCreateLabel')}
-          createIcon={Plus}
-        />
+    <div className="space-y-3">
+      {canWriteTasks && !loading && !requestFailed && visibleTasks.length > 0 ? (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-secondary/50 px-3 py-2 text-xs text-muted-foreground">
+          <label className="inline-flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              aria-label={t("tasks.selectAllVisible")}
+              className="size-4 accent-primary rounded-sm"
+              checked={allVisibleSelected}
+              disabled={!visibleTasks.length}
+              onChange={(event) => toggleSelectAllVisible(event.target.checked)}
+            />
+            <span>{t("tasks.selectAllVisible")}</span>
+          </label>
+          <span className="tabular-nums">
+            {t("tasks.visibleCountLabel", { count: visibleTasks.length })}
+          </span>
+        </div>
       ) : null}
+
+      <div className="grid gap-3 md:grid-cols-2 2xl:grid-cols-3">
+        {visibleTasks.map((task) => (
+          <TaskCard
+            key={task.id}
+            task={task}
+            checked={selectedTaskSet.has(task.id)}
+            isParent={chainParentMap.has(task.id)}
+            isExpanded={!collapsedChains.has(task.id)}
+            isIndentedChild={Boolean(task.dependsOnTaskId && pageTaskIdSet.has(task.dependsOnTaskId))}
+            pendingAction={pendingByTaskId[task.id]}
+            canWriteTasks={canWriteTasks}
+            canTriggerTasks={canTriggerTasks}
+            canConnectTaskPreview={canConnectTaskPreview}
+            canManageRsyncVersioning={canManageRsyncVersioning}
+            canManageRcloneVersioning={canManageRcloneVersioning}
+            toggleTaskSelection={toggleTaskSelection}
+            onToggleChain={onToggleChain}
+            onViewHistory={onViewHistory}
+            handleTrigger={handleTrigger}
+            handleCancel={handleCancel}
+            handleRetry={handleRetry}
+            handleResume={handleResume}
+            onEdit={onEdit}
+            handlePause={handlePause}
+            onConnectTaskPreview={onConnectTaskPreview}
+            onManageRsyncVersioning={onManageRsyncVersioning}
+            onManageRcloneVersioning={onManageRcloneVersioning}
+            handleDelete={handleDelete}
+          />
+        ))}
+        {!loading && !requestFailed && !visibleTasks.length ? (
+          <FilteredEmptyState
+            className="md:col-span-2 2xl:col-span-3"
+            title={t("tasks.emptyTitle")}
+            description={t("tasks.emptyDesc")}
+            onReset={resetFilters}
+            onCreate={canWriteTasks ? (event) => setCreateDialogOpen(true, event.currentTarget) : undefined}
+            createLabel={t("tasks.emptyCreateLabel")}
+            createIcon={Plus}
+          />
+        ) : null}
+      </div>
     </div>
   );
 });

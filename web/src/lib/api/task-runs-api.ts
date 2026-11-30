@@ -77,8 +77,10 @@ function mapRunStatus(raw: string): TaskStatus {
     case "pending":
     case "failed":
     case "success":
+    case "retrying":
     case "canceled":
     case "warning":
+    case "skipped":
       return raw;
     default:
       return "pending";
@@ -92,6 +94,7 @@ function mapTriggerType(raw: string): TaskRunRecord["triggerType"] {
     case "retry":
     case "restore":
     case "chain":
+    case "migration":
     case "drill":
       return raw;
     default:

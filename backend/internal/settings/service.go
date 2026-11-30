@@ -697,6 +697,12 @@ func (s *Service) GetEffective(key string) string {
 // failures are returned to fail-closed consumers instead of falling back to
 // environment or default values.
 func (s *Service) ResolveEffective(key string) (string, error) {
+	return s.ResolveEffectiveContext(nil, key)
+}
+
+// ResolveEffectiveContext resolves a registered setting with a bounded DB context.
+// A nil context preserves the service's existing database context.
+func (s *Service) ResolveEffectiveContext(ctx context.Context, key string) (string, error) {
 	if s == nil || s.db == nil {
 		return "", ErrInternalSettingUnavailable
 	}
@@ -706,17 +712,25 @@ func (s *Service) ResolveEffective(key string) (string, error) {
 	if _, ok := registryMap[key]; !ok {
 		return "", fmt.Errorf("未知的设置项: %s", key)
 	}
-	return s.resolveValue(key)
+	return s.resolveValueContext(ctx, key)
 }
 
 // resolveValue 按 DB → env → default 优先级解析值（无缓存）
 func (s *Service) resolveValue(key string) (string, error) {
+	return s.resolveValueContext(nil, key)
+}
+
+func (s *Service) resolveValueContext(ctx context.Context, key string) (string, error) {
 	if IsInternalSettingKey(key) {
 		return "", ErrInternalSettingUnavailable
 	}
 	// 使用 Limit(1).Find 代替 First，避免 GORM 对空结果打 "record not found" 错误日志
 	var dbSettings []model.SystemSetting
-	if err := s.db.Where("key = ?", key).Limit(1).Find(&dbSettings).Error; err != nil {
+	db := s.db
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
+	if err := db.Where("key = ?", key).Limit(1).Find(&dbSettings).Error; err != nil {
 		return "", err
 	}
 	if len(dbSettings) > 0 {

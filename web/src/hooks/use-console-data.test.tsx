@@ -235,6 +235,28 @@ describe("useConsoleData", () => {
     apiClientMock.getOverviewTraffic.mockResolvedValue(createTrafficSeries());
   });
 
+  it("starts a fresh ordered task inventory after a policy write while an older refresh is pending", async () => {
+    const oldList = createDeferred<TaskRecord[]>();
+    const newList = createDeferred<TaskRecord[]>();
+    const oldRow = createTask(1, "success", 100);
+    const newRow = createTask(2, "pending", 0);
+    apiClientMock.getNodes.mockResolvedValue([]);
+    apiClientMock.getTasks.mockReturnValueOnce(oldList.promise).mockReturnValueOnce(newList.promise);
+    apiClientMock.createPolicy.mockResolvedValue({ id: 5, name: "policy", cron: "0 2 * * *" });
+    const { result } = renderHook(() => useConsoleData("token-1"), { wrapper: ConsoleAuth });
+    let oldRefresh!: Promise<void>;
+    act(() => { oldRefresh = result.current.refreshTasks(); });
+    await act(async () => result.current.createPolicy({
+      name: "policy", sourcePath: "/src", cron: "0 2 * * *", criticalThreshold: 1,
+      enabled: true, nodeIds: [1], verifyEnabled: false, verifySampleRate: 0,
+    }));
+    expect(apiClientMock.getTasks).toHaveBeenCalledTimes(2);
+    expect(apiClientMock.getTasks.mock.calls[0][1]?.signal.aborted).toBe(true);
+    await act(async () => { newList.resolve([newRow]); await Promise.resolve(); });
+    await act(async () => { oldList.resolve([oldRow]); await oldRefresh; });
+    expect(result.current.tasks).toEqual([newRow]);
+  });
+
   it("不会让旧的节点加载结果覆盖刚新增的节点", async () => {
     const staleNodes = [createNode(1, "node-old")];
     const createdNode = createNode(2, "node-new");

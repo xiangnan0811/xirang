@@ -26,7 +26,7 @@ const (
 )
 
 // This signal is consumed only by Connect's bounded transaction retry loop.
-var errConnectResticRepositoryPrelockRetry = errors.New("restic repository prelock retry")
+var errConnectRepositoryPrelockRetry = errors.New("repository prelock retry")
 
 type ConnectRequest struct {
 	TaskID        uint
@@ -118,16 +118,11 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 		repository = model.BackupRepository{}
 		mutablePoint = nil
 		return service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			var prelockedRepository model.BackupRepository
-			resticRepositoryPrelocked := false
-			if observation.Provider == backupasset.ProviderRestic {
-				var err error
-				prelockedRepository, resticRepositoryPrelocked, err = lockResticConnectRepository(
-					tx, request, linkSnapshot, probeLineage, observation,
-				)
-				if err != nil {
-					return err
-				}
+			prelockedRepository, repositoryPrelocked, err := lockConnectRepository(
+				tx, request, linkSnapshot, probeLineage, observation,
+			)
+			if err != nil {
+				return err
 			}
 			currentTask, err := lockAndRevalidateConnectTask(tx, taskEntity)
 			if err != nil {
@@ -142,14 +137,10 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 				}
 			}
 			if probeLineage.binding != nil {
-				if observation.Provider == backupasset.ProviderRestic {
-					if !resticRepositoryPrelocked || prelockedRepository.ID != probeLineage.binding.RepositoryID {
-						return fmt.Errorf("%w: retained probe repository changed during Provider probe", backupasset.ErrConflict)
-					}
-					if err := revalidateRetainedProbeBinding(tx, *probeLineage.binding, observation, prelockedRepository); err != nil {
-						return err
-					}
-				} else if err := lockAndRevalidateRetainedProbeBinding(tx, *probeLineage.binding, observation); err != nil {
+				if !repositoryPrelocked || prelockedRepository.ID != probeLineage.binding.RepositoryID {
+					return fmt.Errorf("%w: retained probe repository changed during Provider probe", backupasset.ErrConflict)
+				}
+				if err := revalidateRetainedProbeBinding(tx, *probeLineage.binding, observation, prelockedRepository); err != nil {
 					return err
 				}
 			}
@@ -157,9 +148,9 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 			if err != nil {
 				return err
 			}
-			if observation.Provider == backupasset.ProviderRestic && !created {
-				if !resticRepositoryPrelocked || resolved.ID != prelockedRepository.ID {
-					return errConnectResticRepositoryPrelockRetry
+			if !created {
+				if !repositoryPrelocked || resolved.ID != prelockedRepository.ID {
+					return errConnectRepositoryPrelockRetry
 				}
 				resolved = prelockedRepository
 			}
@@ -226,7 +217,7 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 	constraintRetried := false
 	for attempts := 1; attempts < connectTransactionRetryLimit; {
 		switch {
-		case errors.Is(err, errConnectResticRepositoryPrelockRetry):
+		case errors.Is(err, errConnectRepositoryPrelockRetry):
 			attempts++
 			err = runTransaction()
 		case isConnectConstraintConflict(err) && !constraintRetried:
@@ -237,8 +228,8 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 			attempts = connectTransactionRetryLimit
 		}
 	}
-	if errors.Is(err, errConnectResticRepositoryPrelockRetry) {
-		err = fmt.Errorf("%w: Restic repository resolution did not stabilize", backupasset.ErrConflict)
+	if errors.Is(err, errConnectRepositoryPrelockRetry) {
+		err = fmt.Errorf("%w: repository resolution did not stabilize", backupasset.ErrConflict)
 	}
 	if err != nil {
 		service.writeAudit(ctx, requestContext, backupasset.AuditActionRepositoryConnect, backupasset.AuditOutcomeBlocked, "", &taskEntity.ID, "commit", err)
@@ -280,10 +271,10 @@ func (service *Service) connectTaskLinkSnapshot(ctx context.Context, taskID uint
 	return connectTaskLinkSnapshot{active: &link}, nil
 }
 
-// lockResticConnectRepository establishes the Repository-first order for
-// native Restic commits. A missing identity match is intentionally returned
-// unlocked; resolveRepositoryForConnect detects a concurrent winner later.
-func lockResticConnectRepository(
+// lockConnectRepository establishes the Repository-first order for Connect
+// commits across all providers. A missing identity match is intentionally
+// returned unlocked; resolveRepositoryForConnect detects a concurrent winner later.
+func lockConnectRepository(
 	tx *gorm.DB,
 	request ConnectRequest,
 	linkSnapshot connectTaskLinkSnapshot,
@@ -306,36 +297,37 @@ func lockResticConnectRepository(
 	}
 
 	var repository model.BackupRepository
-	locked := tx.Clauses(clause.Locking{Strength: "UPDATE"})
 	if repositoryID != "" {
-		err := locked.Where("id = ?", repositoryID).First(&repository).Error
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", repositoryID).First(&repository).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return model.BackupRepository{}, false, nil
 		}
 		if err != nil {
-			return model.BackupRepository{}, false, fmt.Errorf("lock Restic repository for connect: %w", err)
+			return model.BackupRepository{}, false, fmt.Errorf("lock repository for connect: %w", err)
 		}
 		return repository, true, nil
 	}
 
-	err := locked.Where("provider_kind = ? AND repository_identity = ?", observation.Provider, observation.RepositoryIdentity).
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("provider_kind = ? AND repository_identity = ?", observation.Provider, observation.RepositoryIdentity).
 		First(&repository).Error
 	if err == nil {
 		return repository, true, nil
 	}
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return model.BackupRepository{}, false, fmt.Errorf("lock Restic repository for connect: %w", err)
+		return model.BackupRepository{}, false, fmt.Errorf("lock repository for connect: %w", err)
 	}
 
 	placeholder := backupasset.FormatImportedRepositoryIdentity(backupasset.ImportedIdentityRef(observation.RepositoryIdentity))
 	repository = model.BackupRepository{}
-	err = locked.Where("provider_kind = ? AND repository_identity = ?", observation.Provider, placeholder).
+	err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("provider_kind = ? AND repository_identity = ?", observation.Provider, placeholder).
 		First(&repository).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return model.BackupRepository{}, false, nil
 	}
 	if err != nil {
-		return model.BackupRepository{}, false, fmt.Errorf("lock imported Restic repository for connect: %w", err)
+		return model.BackupRepository{}, false, fmt.Errorf("lock imported repository for connect: %w", err)
 	}
 	return repository, true, nil
 }
@@ -401,21 +393,6 @@ func sameConnectSSHCredentialLineage(snapshot, current model.SSHKey) bool {
 		return snapshot.ExpiresAt == nil && current.ExpiresAt == nil
 	}
 	return snapshot.ExpiresAt.Equal(*current.ExpiresAt)
-}
-
-func lockAndRevalidateRetainedProbeBinding(
-	tx *gorm.DB,
-	snapshot model.RepositoryAccessBinding,
-	observation provider.RepositoryObservation,
-) error {
-	var repository model.BackupRepository
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&repository, "id = ?", snapshot.RepositoryID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("%w: retained probe repository changed during Provider probe", backupasset.ErrConflict)
-		}
-		return fmt.Errorf("reload retained probe repository after Provider probe: %w", err)
-	}
-	return revalidateRetainedProbeBinding(tx, snapshot, observation, repository)
 }
 
 func revalidateRetainedProbeBinding(

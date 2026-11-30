@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -108,6 +110,10 @@ type rsyncTreeProcessRunner interface {
 	Run(context.Context, RsyncTreeCommand, int64) (rsyncTreeProcessResult, error)
 }
 
+type rsyncTreeProgressProcessRunner interface {
+	RunWithProgress(context.Context, RsyncTreeCommand, int64, func(RsyncBackupProgress)) (rsyncTreeProcessResult, error)
+}
+
 type localRsyncTreeProcessRunner struct {
 	environment func() []string
 }
@@ -120,6 +126,10 @@ func newLocalRsyncTreeProcessRunner(environment func() []string) (*localRsyncTre
 }
 
 func (runner *localRsyncTreeProcessRunner) Run(ctx context.Context, command RsyncTreeCommand, maxOutputBytes int64) (rsyncTreeProcessResult, error) {
+	return runner.RunWithProgress(ctx, command, maxOutputBytes, nil)
+}
+
+func (runner *localRsyncTreeProcessRunner) RunWithProgress(ctx context.Context, command RsyncTreeCommand, maxOutputBytes int64, onProgress func(RsyncBackupProgress)) (rsyncTreeProcessResult, error) {
 	unknown := rsyncTreeProcessResult{ExitCode: UnknownProviderExitCode}
 	if runner == nil || runner.environment == nil || strings.TrimSpace(command.Binary) == "" || maxOutputBytes <= 0 {
 		return unknown, fmt.Errorf("%w: invalid managed Rsync process request", backupasset.ErrInvalidState)
@@ -151,9 +161,28 @@ func (runner *localRsyncTreeProcessRunner) Run(ctx context.Context, command Rsyn
 	}
 	defer cleanup()
 	process.Env = SanitizeRsyncTreeEnvironment(runner.environment())
-	process.Stdout = limiter
+	var progressWriter *rsyncTreeProgressWriter
+	if onProgress != nil || slices.Contains(command.Args, "--info=progress2") {
+		progressWriter = &rsyncTreeProgressWriter{
+			limiter: limiter,
+			onLine: func(line string) {
+				if onProgress == nil {
+					return
+				}
+				if sample, ok := parseRsyncTreeProgressLine(line, time.Now); ok {
+					onProgress(sample)
+				}
+			},
+		}
+		process.Stdout = progressWriter
+	} else {
+		process.Stdout = limiter
+	}
 	process.Stderr = limiter
 	err = process.Run()
+	if progressWriter != nil {
+		progressWriter.Flush()
+	}
 	if limiter.Exceeded() {
 		return unknown, fmt.Errorf("%w: managed Rsync output limit exceeded", backupasset.ErrCapabilityUnavailable)
 	}
@@ -168,6 +197,153 @@ func (runner *localRsyncTreeProcessRunner) Run(ctx context.Context, command Rsyn
 		return rsyncTreeProcessResult{ExitCode: exitErr.ExitCode(), ExitCodeKnown: true}, nil
 	}
 	return unknown, err
+}
+
+var rsyncTreeProgressLinePattern = regexp.MustCompile(`(?i)^\s*[0-9][0-9,]*(?:\.[0-9]+)?(?:[kmgt]i?)?b?\s+([0-9]+)%\s+([0-9][0-9,]*(?:\.[0-9]+)?)([kmgt]?)(?:i?b)/s\s+(?:[0-9]+:[0-9]{2}:[0-9]{2}|\?\?:\?\?:\?\?)(?:\s+\(xfr#[0-9]+,\s*(?:ir|to)-chk=[0-9]+/[0-9]+\))?\s*$`)
+
+const maxRsyncTreeProgressLineBytes = 64 * 1024
+
+type rsyncTreeProgressWriter struct {
+	limiter         *rsyncTreeOutputLimiter
+	buf             []byte
+	overflow        bool
+	lastWasProgress bool
+	onLine          func(string)
+}
+
+func (writer *rsyncTreeProgressWriter) bufferLimit() int {
+	limit := maxRsyncTreeProgressLineBytes
+	if writer.limiter != nil && writer.limiter.maximum > 0 && writer.limiter.maximum < int64(limit) {
+		limit = int(writer.limiter.maximum)
+		if limit < 512 {
+			limit = 512
+		}
+	}
+	return limit
+}
+
+func (writer *rsyncTreeProgressWriter) Write(value []byte) (int, error) {
+	if writer.onLine == nil {
+		return writer.limiter.Write(value)
+	}
+	bufLimit := writer.bufferLimit()
+	for i, b := range value {
+		if b == '\r' || b == '\n' {
+			if writer.overflow {
+				writer.overflow = false
+				writer.lastWasProgress = false
+				if _, err := writer.limiter.Write([]byte{b}); err != nil {
+					return i, err
+				}
+				continue
+			}
+			if len(writer.buf) > 0 {
+				line := string(writer.buf)
+				if _, ok := parseRsyncTreeProgressLine(line, time.Now); ok {
+					writer.lastWasProgress = b == '\r'
+					writer.onLine(line)
+				} else {
+					writer.lastWasProgress = false
+					chunk := make([]byte, len(writer.buf)+1)
+					copy(chunk, writer.buf)
+					chunk[len(writer.buf)] = b
+					if _, err := writer.limiter.Write(chunk); err != nil {
+						writer.buf = writer.buf[:0]
+						return i, err
+					}
+					writer.onLine(line)
+				}
+				writer.buf = writer.buf[:0]
+				continue
+			}
+			if writer.lastWasProgress && b == '\n' {
+				writer.lastWasProgress = false
+				continue
+			}
+			writer.lastWasProgress = false
+			if _, err := writer.limiter.Write([]byte{b}); err != nil {
+				return i, err
+			}
+			continue
+		}
+		writer.lastWasProgress = false
+		if writer.overflow {
+			if _, err := writer.limiter.Write([]byte{b}); err != nil {
+				return i, err
+			}
+			continue
+		}
+		if len(writer.buf) < bufLimit {
+			writer.buf = append(writer.buf, b)
+			continue
+		}
+		writer.overflow = true
+		chunk := make([]byte, len(writer.buf)+1)
+		copy(chunk, writer.buf)
+		chunk[len(writer.buf)] = b
+		writer.buf = writer.buf[:0]
+		if _, err := writer.limiter.Write(chunk); err != nil {
+			return i, err
+		}
+	}
+	return len(value), nil
+}
+
+func (writer *rsyncTreeProgressWriter) Flush() {
+	if writer == nil {
+		return
+	}
+	writer.overflow = false
+	writer.lastWasProgress = false
+	if len(writer.buf) == 0 {
+		return
+	}
+	line := string(writer.buf)
+	if writer.onLine != nil {
+		if _, ok := parseRsyncTreeProgressLine(line, time.Now); ok {
+			writer.onLine(line)
+			writer.buf = writer.buf[:0]
+			return
+		}
+	}
+	if writer.limiter != nil {
+		_, _ = writer.limiter.Write(writer.buf)
+	}
+	if writer.onLine != nil {
+		writer.onLine(line)
+	}
+	writer.buf = writer.buf[:0]
+}
+
+func parseRsyncTreeProgressLine(line string, now func() time.Time) (RsyncBackupProgress, bool) {
+	matches := rsyncTreeProgressLinePattern.FindStringSubmatch(strings.TrimSpace(line))
+	if len(matches) != 4 {
+		return RsyncBackupProgress{}, false
+	}
+	percent, err := strconv.Atoi(matches[1])
+	if err != nil {
+		return RsyncBackupProgress{}, false
+	}
+	value, err := strconv.ParseFloat(strings.ReplaceAll(strings.TrimSpace(matches[2]), ",", ""), 64)
+	if err != nil {
+		return RsyncBackupProgress{}, false
+	}
+	multiplier := 1.0
+	switch strings.ToLower(strings.TrimSpace(matches[3])) {
+	case "k":
+		multiplier = 1_000
+	case "m":
+		multiplier = 1_000_000
+	case "g":
+		multiplier = 1_000_000_000
+	case "t":
+		multiplier = 1_000_000_000_000
+	}
+	return RsyncBackupProgress{
+		ObservedAt:     now().UTC(),
+		Percent:        percent,
+		ThroughputMbps: value * multiplier * 8 / 1_000_000,
+	}, true
 }
 
 type rsyncTreeOutputLimiter struct {
@@ -620,12 +796,17 @@ func repairRsyncHardlinkPublication(ctx context.Context, attempt RsyncTreeAttemp
 	return nil
 }
 
-func (strategy *rsyncTreePublicationStrategy) Execute(ctx context.Context, prepared PreparedPublication, _ PublicationProgress) (ProviderExecutionResult, error) {
+func (strategy *rsyncTreePublicationStrategy) Execute(ctx context.Context, prepared PreparedPublication, progress PublicationProgress) (ProviderExecutionResult, error) {
 	attempt, state, err := strategy.prepared(prepared)
 	if err != nil {
 		return ProviderExecutionResult{}, err
 	}
-	result, err := strategy.runner.Run(ctx, state.command, state.input.MaxCommandOutputBytes)
+	var result rsyncTreeProcessResult
+	if progressRunner, ok := strategy.runner.(rsyncTreeProgressProcessRunner); ok && progress.OnRsyncProgress != nil {
+		result, err = progressRunner.RunWithProgress(ctx, state.command, state.input.MaxCommandOutputBytes, progress.OnRsyncProgress)
+	} else {
+		result, err = strategy.runner.Run(ctx, state.command, state.input.MaxCommandOutputBytes)
+	}
 	if err != nil || !result.ExitCodeKnown {
 		return ProviderExecutionResult{ExitCode: UnknownProviderExitCode, Completion: backupasset.CompletionOutcomeUnknown}, err
 	}

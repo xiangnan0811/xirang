@@ -14,6 +14,7 @@ import (
 	"xirang/backend/internal/model"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type blockingRclonePreflighter struct {
@@ -395,5 +396,46 @@ func TestRclonePreflightMissingProviderIsTypedUnavailable(t *testing.T) {
 	var capability *provider.CapabilityError
 	if !errors.As(err, &capability) || capability.Reason.Code != backupasset.CapabilityProviderUnavailable {
 		t.Fatalf("missing provider error=%v", err)
+	}
+}
+
+func TestRcloneVersioningSummaryTxWithCandidateUsesZeroRowLocks(t *testing.T) {
+	fixture := newRclonePortableVersioningWorkflowFixture(t)
+	if _, err := fixture.service.CreateRcloneVersioningPreflight(context.Background(), backupasset.RcloneVersioningPreflightRequest{
+		TaskID: fixture.task.ID, ExpectedTaskRevision: fixture.revision, RequestedMode: backupasset.PublicationVersionedPrefix,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var lockClauses []string
+	const callbackName = "test:forbid_row_locks_in_readonly_summary"
+	if err := fixture.db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if c, ok := tx.Statement.Clauses["FOR"]; ok {
+			if locking, ok := c.Expression.(clause.Locking); ok {
+				lockClauses = append(lockClauses, locking.Strength)
+			} else {
+				lockClauses = append(lockClauses, "FOR")
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = fixture.db.Callback().Query().Remove(callbackName)
+	})
+
+	var summary backupasset.RclonePublicationSummary
+	if err := fixture.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		summary, err = fixture.service.RcloneVersioningSummaryTx(context.Background(), tx, fixture.task.ID)
+		return err
+	}); err != nil {
+		t.Fatalf("RcloneVersioningSummaryTx inside tx: %v", err)
+	}
+	if summary.State != backupasset.RcloneStateReady {
+		t.Fatalf("expected ready candidate summary, got %+v", summary)
+	}
+	if len(lockClauses) != 0 {
+		t.Fatalf("expected zero FOR UPDATE row locks inside RcloneVersioningSummaryTx, observed %v", lockClauses)
 	}
 }

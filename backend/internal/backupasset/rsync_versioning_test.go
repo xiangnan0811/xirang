@@ -40,4 +40,28 @@ func TestRsyncVersioningSummaryRejectsUnsafeProjectionValues(t *testing.T) {
 	if err := summary.Validate(); err == nil {
 		t.Fatal("unknown summary state accepted")
 	}
+
+	previewSummary := RsyncVersioningSummary{
+		Mode: PublicationLegacyMutable, State: RsyncVersioningLegacy,
+		ReasonCode: RsyncVersioningReasonLegacy, CapabilityRevision: 1, TaskRevision: "9007199254740993",
+		LocalVersioningSupported: true,
+		PreviewRecoveryPointID:   "0123456789abcdef0123456789abcdef",
+		PreviewBrowseState:       "browsable",
+	}
+	if err := previewSummary.Validate(); err != nil {
+		t.Fatalf("valid preview summary rejected: %v", err)
+	}
+	previewSummary.PreviewBrowseState = "indexing"
+	if err := previewSummary.Validate(); err != nil {
+		t.Fatalf("indexing preview summary rejected: %v", err)
+	}
+	previewSummary.PreviewBrowseState = "unavailable"
+	if err := previewSummary.Validate(); err == nil {
+		t.Fatal("unsupported preview_browse_state accepted")
+	}
+	previewSummary.PreviewBrowseState = "browsable"
+	previewSummary.PreviewRecoveryPointID = "/bad/path"
+	if err := previewSummary.Validate(); err == nil {
+		t.Fatal("non-opaque preview_recovery_point_id accepted")
+	}
 }

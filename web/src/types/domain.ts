@@ -422,6 +422,9 @@ export interface RsyncPublicationSummary {
   /** Exact decimal CAS token. It is intentionally not a JavaScript number. */
   taskRevision: string;
   seedFullCopyRequired: boolean;
+  localVersioningSupported?: boolean;
+  previewRecoveryPointId?: string;
+  previewBrowseState?: "browsable" | "indexing";
 }
 
 export interface RsyncVersioningPreflightResult {
@@ -591,15 +594,22 @@ export interface TaskRecord {
   nodeId: number;
   dependsOnTaskId?: number | null;
   createdAt?: string;
+  createdAtIso?: string;
   status: TaskStatus;
   progress: number;
+  activeProgress?: number;
   hasActiveRun?: boolean;
+  archived?: boolean;
+  isRemoteNode?: boolean;
   startedAt: string;
   lastRunAt?: string;
+  lastRunAtIso?: string;
   lastFinishedAt?: string;
+  lastFinishedAtIso?: string;
   lastDurationMs?: number;
   lastActivityMs?: number;
   nextRunAt?: string;
+  nextRunAtIso?: string;
   errorCode?: string;
   lastError?: string;
   retryCount?: number;
@@ -649,7 +659,7 @@ export interface UpdateTaskInput {
   executorSecrets?: UpdateTaskExecutorSecrets;
 }
 
-export type TaskRunTriggerType = "manual" | "cron" | "retry" | "restore" | "chain" | "drill";
+export type TaskRunTriggerType = "manual" | "cron" | "retry" | "restore" | "chain" | "migration" | "drill";
 
 export interface RestoreDrillEvidence {
   id: number;

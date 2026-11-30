@@ -869,8 +869,15 @@ func (value PublicationPrepareRequest) Validate() error {
 	return nil
 }
 
+type RsyncBackupProgress struct {
+	ObservedAt     time.Time
+	Percent        int
+	ThroughputMbps float64
+}
+
 type PublicationProgress struct {
 	OnResticProgress func(ResticBackupProgress)
+	OnRsyncProgress  func(RsyncBackupProgress)
 }
 
 type ProviderExecutionResult struct {

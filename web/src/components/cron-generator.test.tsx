@@ -105,7 +105,8 @@ describe("CronGenerator preview", () => {
 
   it("preserves preset editing and provides a correct monthly preview", () => {
     render(<Editor />);
-    fireEvent.click(screen.getByRole("button", { name: "1st of month at 2 AM" }));
+    expect(screen.getByText("UTC")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "1st of month 02:00 UTC" }));
     expect(screen.getByLabelText("Schedule")).toHaveValue("0 2 1 * *");
     expectEstimate("2026-11-01 02:00:00");
   });
@@ -117,12 +118,30 @@ describe("CronGenerator preview", () => {
     ["0 2 * * 1,3", "weekly", "2026-10-19 02:00:00"],
     ["0 2 31 * *", "monthly", "2026-10-31 02:00:00"],
     ["0 2 29 2 *", "custom", "2028-02-29 02:00:00"],
+    ["* * * * *", "custom", "2026-10-15 10:08:00"],
   ])("opening builder for %s does not rewrite the schedule", (initial, mode, expected) => {
-    render(<Editor initial={initial} />);
-    fireEvent.click(screen.getByRole("button", { name: "Visual builder" }));
+    const onChange = vi.fn();
+    render(<CronGenerator id="cron-test" consumer="task" value={initial} onChange={onChange} />);
+    const toggleBtn = screen.getByRole("button", { name: "Visual builder" });
+    expect(toggleBtn).toHaveClass("whitespace-nowrap");
+    fireEvent.click(toggleBtn);
     expect(screen.getByRole("combobox", { name: "Execution Frequency" })).toHaveValue(mode);
-    expect(screen.getByLabelText("Schedule")).toHaveValue(initial);
+    expect(onChange).not.toHaveBeenCalled();
     expectEstimate(expected);
+  });
+
+  it.each([
+    "0-10 * * * *",
+    "0,30 * * * *",
+    "0 2 * * 1-5",
+    "@daily",
+    "TZ=America/New_York 30 2 * * *",
+  ])("opening builder for non-builder expression %s enters custom without calling onChange", (initial) => {
+    const onChange = vi.fn();
+    render(<CronGenerator id="cron-test" consumer="task" value={initial} onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "Visual builder" }));
+    expect(screen.getByRole("combobox", { name: "Execution Frequency" })).toHaveValue("custom");
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it("uses only the report slot and raw expression, without a browser estimate", () => {
@@ -147,5 +166,186 @@ describe("CronGenerator preview", () => {
       vi.advanceTimersByTime(60000);
     });
     expect(screen.queryByText(/Browser-clock estimate/)).not.toBeInTheDocument();
+  });
+
+  it("prevents unchecking the last selected weekday in weekly mode", () => {
+    const onChange = vi.fn();
+    render(<CronGenerator id="cron-test" consumer="task" value="0 2 * * 1" onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "Visual builder" }));
+    const monButton = screen.getByRole("button", { name: "Mon" });
+    expect(monButton).toHaveAttribute("aria-pressed", "true");
+    expect(monButton).toBeDisabled();
+    fireEvent.click(monButton);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("resyncs open builder fields when external value changes without firing onChange", () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<CronGenerator id="cron-test" consumer="task" value="*/15 * * * *" onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "Visual builder" }));
+    expect(screen.getByRole("combobox", { name: "Execution Frequency" })).toHaveValue("minutes");
+
+    rerender(<CronGenerator id="cron-test" consumer="task" value="0 3 * * 1,3" onChange={onChange} />);
+    expect(screen.getByRole("combobox", { name: "Execution Frequency" })).toHaveValue("weekly");
+    expect(screen.getByRole("button", { name: "Mon" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Wed" })).toHaveAttribute("aria-pressed", "true");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("shows invalid builder alert for out-of-range input and clears it when clicking a preset", () => {
+    const onValidity = vi.fn();
+    function Wrapper() {
+      const [val, setVal] = useState("*/15 * * * *");
+      return (
+        <CronGenerator
+          id="cron-test"
+          consumer="task"
+          value={val}
+          onChange={setVal}
+          onBuilderValidityChange={onValidity}
+        />
+      );
+    }
+
+    render(<Wrapper />);
+    fireEvent.click(screen.getByRole("button", { name: "Visual builder" }));
+    const minuteInput = screen.getByLabelText("Minute interval");
+    fireEvent.change(minuteInput, { target: { value: "60" } });
+
+    expect(minuteInput).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Visual schedule builder settings are invalid. Please fix them before saving.",
+    );
+    expect(onValidity).toHaveBeenLastCalledWith(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Daily 02:00 UTC" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(onValidity).toHaveBeenLastCalledWith(true);
+  });
+
+  it("keeps unresolved invalid builder alert across collapse, suppresses stale estimate, and resolves on custom/manual/preset", () => {
+    const onValidity = vi.fn();
+    function Wrapper() {
+      const [val, setVal] = useState("*/15 * * * *");
+      return (
+        <>
+          <label htmlFor="cron-test">Schedule</label>
+          <CronGenerator
+            id="cron-test"
+            consumer="task"
+            value={val}
+            onChange={setVal}
+            onBuilderValidityChange={onValidity}
+          />
+        </>
+      );
+    }
+
+    render(<Wrapper />);
+    fireEvent.click(screen.getByRole("button", { name: "Visual builder" }));
+    fireEvent.change(screen.getByLabelText("Minute interval"), { target: { value: "60" } });
+
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.queryByText(/Browser-clock estimate/)).not.toBeInTheDocument();
+    expect(onValidity).toHaveBeenLastCalledWith(false);
+
+    // Collapse keeps error & estimate suppression, and reopen preserves invalid state.
+    fireEvent.click(screen.getByRole("button", { name: "Collapse builder" }));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.queryByText(/Browser-clock estimate/)).not.toBeInTheDocument();
+    expect(onValidity).toHaveBeenLastCalledWith(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Visual builder" }));
+    expect(screen.getByLabelText("Minute interval")).toHaveValue(60);
+
+    // Switching to custom resolves it cleanly.
+    fireEvent.change(screen.getByRole("combobox", { name: "Execution Frequency" }), { target: { value: "custom" } });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(onValidity).toHaveBeenLastCalledWith(true);
+    expectEstimate("2026-10-15 10:15:00");
+
+    // Trigger invalid again, collapse, then resolve via manual input edit.
+    fireEvent.change(screen.getByRole("combobox", { name: "Execution Frequency" }), { target: { value: "minutes" } });
+    fireEvent.change(screen.getByLabelText("Minute interval"), { target: { value: "60" } });
+    fireEvent.click(screen.getByRole("button", { name: "Collapse builder" }));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+
+    fireEvent.change(screen.getByLabelText("Schedule"), { target: { value: "0 4 * * *" } });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(onValidity).toHaveBeenLastCalledWith(true);
+    expectEstimate("2026-10-16 04:00:00");
+  });
+
+  it("keeps invalid builder alert and suppressed estimate while busy=true disables controls", () => {
+    const onValidity = vi.fn();
+    function Wrapper({ busy = false }: { busy?: boolean }) {
+      const [val, setVal] = useState("*/15 * * * *");
+      return (
+        <>
+          <label htmlFor="cron-test">Schedule</label>
+          <CronGenerator
+            id="cron-test"
+            consumer="task"
+            value={val}
+            onChange={setVal}
+            busy={busy}
+            onBuilderValidityChange={onValidity}
+          />
+        </>
+      );
+    }
+
+    const { rerender } = render(<Wrapper busy={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Visual builder" }));
+    fireEvent.change(screen.getByLabelText("Minute interval"), { target: { value: "60" } });
+
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.queryByText(/Browser-clock estimate/)).not.toBeInTheDocument();
+
+    rerender(<Wrapper busy />);
+    expect(screen.getByLabelText("Schedule")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Collapse builder" })).toBeDisabled();
+    expect(screen.getByLabelText("Minute interval")).toBeDisabled();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.queryByText(/Browser-clock estimate/)).not.toBeInTheDocument();
+    expect(onValidity).toHaveBeenLastCalledWith(false);
+  });
+
+  it("resets cleared daily builder time when disabled by upstream dependency and re-enabled", () => {
+    const onValidity = vi.fn();
+    function Wrapper({ disabled = false }: { disabled?: boolean }) {
+      const [val, setVal] = useState("");
+      return (
+        <>
+          <label htmlFor="cron-test">Schedule</label>
+          <CronGenerator
+            id="cron-test"
+            consumer="task"
+            value={val}
+            onChange={setVal}
+            disabled={disabled}
+            onBuilderValidityChange={onValidity}
+          />
+        </>
+      );
+    }
+
+    const { rerender } = render(<Wrapper disabled={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Visual builder" }));
+    const timeInput = screen.getByLabelText("Execution time");
+    expect(timeInput).toHaveValue("02:00");
+
+    fireEvent.change(timeInput, { target: { value: "" } });
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(onValidity).toHaveBeenLastCalledWith(false);
+
+    rerender(<Wrapper disabled />);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(onValidity).toHaveBeenLastCalledWith(true);
+
+    rerender(<Wrapper disabled={false} />);
+    expect(screen.getByLabelText("Execution time")).toHaveValue("02:00");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(onValidity).toHaveBeenLastCalledWith(true);
   });
 });

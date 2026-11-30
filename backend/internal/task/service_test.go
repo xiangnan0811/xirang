@@ -822,3 +822,49 @@ func TestTaskTemplatePolicyAttachment(t *testing.T) {
 		t.Fatalf("legacy task edit: task=%+v err=%v", updated, err)
 	}
 }
+
+func TestCreateTaskExplicitCronOverrideSemantics(t *testing.T) {
+	db := openManagerTestDB(t)
+	node := model.Node{Name: "cron-override-create-node", Host: "127.0.0.1", BackupDir: "cron-override-node"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	policy := model.Policy{Name: "cron-override-policy", SourcePath: "/data", TargetPath: "/backup", CronSpec: "0 2 * * *", Enabled: true}
+	if err := model.CreatePolicyWithExplicitValues(db, &policy, model.PolicyCreateExplicitColumns()...); err != nil {
+		t.Fatal(err)
+	}
+	api := NewTaskApiService(gormrepo.NewTaskRepository(db), gormrepo.NewNodeRepository(db), gormrepo.NewPolicyRepository(db), nil)
+
+	manual, err := api.CreateTask(context.Background(), CreateTaskInput{
+		Name: "explicit-manual", NodeID: node.ID, PolicyID: &policy.ID,
+		ExecutorType: "command", Command: "true", CronSpec: "", CronSpecSet: true,
+	})
+	if err != nil {
+		t.Fatalf("create explicit manual: %v", err)
+	}
+	if manual.CronSpec != "" || !manual.CronOverride {
+		t.Fatalf("explicit manual=%+v, want empty cron and CronOverride=true", manual)
+	}
+
+	custom, err := api.CreateTask(context.Background(), CreateTaskInput{
+		Name: "explicit-custom", NodeID: node.ID, PolicyID: &policy.ID,
+		ExecutorType: "command", Command: "true", CronSpec: "*/10 * * * *", CronSpecSet: true,
+	})
+	if err != nil {
+		t.Fatalf("create explicit custom: %v", err)
+	}
+	if custom.CronSpec != "*/10 * * * *" || !custom.CronOverride {
+		t.Fatalf("explicit custom=%+v, want custom cron and CronOverride=true", custom)
+	}
+
+	inherited, err := api.CreateTask(context.Background(), CreateTaskInput{
+		Name: "omitted-inherit", NodeID: node.ID, PolicyID: &policy.ID,
+		ExecutorType: "command", Command: "true",
+	})
+	if err != nil {
+		t.Fatalf("create inherited: %v", err)
+	}
+	if inherited.CronSpec != "0 2 * * *" || inherited.CronOverride {
+		t.Fatalf("inherited=%+v, want policy cron and CronOverride=false", inherited)
+	}
+}

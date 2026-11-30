@@ -336,3 +336,103 @@ func TestRsyncBackupCapturePrivateOwnerAndReadonlyCleanup(t *testing.T) {
 		t.Fatalf("readonly capture leaked: %v", err)
 	}
 }
+
+func TestPrepareRsyncBackupCaptureWithProgressReportsByteThroughput(t *testing.T) {
+	t.Setenv("RSYNC_ALLOWED_SOURCE_PREFIXES", "")
+	t.Setenv("RSYNC_ALLOWED_TARGET_PREFIXES", "")
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "payload.bin"), make([]byte, 64*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	task := model.Task{
+		ExecutorType: "rsync", RsyncSource: source + "/", RsyncTarget: target, RsyncBinary: backupCaptureBinary(t),
+	}
+	var samples []ProgressSample
+	capture, err := PrepareRsyncBackupCaptureWithProgress(context.Background(), task, nil, func(sample ProgressSample) {
+		samples = append(samples, sample)
+	})
+	if err != nil {
+		t.Fatalf("PrepareRsyncBackupCaptureWithProgress: %v", err)
+	}
+	t.Cleanup(func() { _ = capture.Close() })
+	if len(samples) == 0 || samples[0].ThroughputMbps <= 0 {
+		t.Fatalf("expected positive throughput sample from capture progress, got %+v", samples)
+	}
+	if capture.Manifest() == "" {
+		t.Fatal("capture manifest unexpectedly empty when progress enabled")
+	}
+}
+
+func TestPrepareRsyncBackupCaptureWithProgressSuppressesBasisSamples(t *testing.T) {
+	t.Setenv("RSYNC_ALLOWED_SOURCE_PREFIXES", "")
+	t.Setenv("RSYNC_ALLOWED_TARGET_PREFIXES", "")
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	target := filepath.Join(root, "target")
+	for _, dir := range []string{source, target} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload := make([]byte, 64*1024)
+	if err := os.WriteFile(filepath.Join(source, "payload.bin"), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate target so snapshotRsyncBackupCaptureBasis provides a local --copy-dest basis.
+	if err := os.WriteFile(filepath.Join(target, "payload.bin"), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	task := model.Task{
+		ExecutorType: "rsync", RsyncSource: source + "/", RsyncTarget: target, RsyncBinary: backupCaptureBinary(t),
+	}
+	var samples []ProgressSample
+	capture, err := PrepareRsyncBackupCaptureWithProgress(context.Background(), task, nil, func(sample ProgressSample) {
+		samples = append(samples, sample)
+	})
+	if err != nil {
+		t.Fatalf("PrepareRsyncBackupCaptureWithProgress with basis: %v", err)
+	}
+	t.Cleanup(func() { _ = capture.Close() })
+	if len(samples) != 0 {
+		t.Fatalf("expected 0 wire throughput samples when --copy-dest basis is active, got %+v", samples)
+	}
+}
+
+func TestRsyncBackupCaptureRunReportsPercentWithoutLocalCopyRate(t *testing.T) {
+	t.Setenv("RSYNC_ALLOWED_SOURCE_PREFIXES", "")
+	t.Setenv("RSYNC_ALLOWED_TARGET_PREFIXES", "")
+	source, target := t.TempDir(), t.TempDir()
+	backupCaptureWrite(t, filepath.Join(source, "payload"), strings.Repeat("payload", 4096))
+	task := model.Task{ExecutorType: "rsync", RsyncSource: source + "/", RsyncTarget: target, RsyncBinary: backupCaptureBinary(t)}
+	capture, err := PrepareRsyncBackupCapture(context.Background(), task, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = capture.Close() })
+	var samples []ProgressSample
+	code, err := capture.Run(context.Background(), task, nil, func(sample ProgressSample) { samples = append(samples, sample) })
+	if err != nil || code != 0 {
+		t.Fatalf("capture run code=%d err=%v", code, err)
+	}
+	if len(samples) == 0 {
+		t.Fatal("expected progress from local copy")
+	}
+	positivePercent := false
+	for _, sample := range samples {
+		if sample.ThroughputMbps != 0 || sample.Percent < 0 || sample.Percent > 100 {
+			t.Fatalf("invalid local-copy progress: %+v", sample)
+		}
+		positivePercent = positivePercent || sample.Percent > 0
+	}
+	if !positivePercent {
+		t.Fatalf("expected positive local-copy progress: %+v", samples)
+	}
+	if err := VerifyRsyncCaptureManifestTarget(context.Background(), task, capture.Manifest()); err != nil {
+		t.Fatal(err)
+	}
+}

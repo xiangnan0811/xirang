@@ -2361,6 +2361,16 @@
           ]
         },
         {
+          "name": "TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres",
+          "required_paths": [
+            "TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres",
+            "TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres/connect_first",
+            "TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres/preflight_first",
+            "TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres/cancel_preflight",
+            "TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres/cancel_connect"
+          ]
+        },
+        {
           "name": "TestRcloneIncompleteManifestReconciliationDoesNotPromotePostgres",
           "required_paths": [
             "TestRcloneIncompleteManifestReconciliationDoesNotPromotePostgres",
@@ -2408,6 +2418,12 @@
             "TestRcloneVersioningRenewalRetainedLifecycleLockOrderPostgres",
             "TestRcloneVersioningRenewalRetainedLifecycleLockOrderPostgres/renewal_first",
             "TestRcloneVersioningRenewalRetainedLifecycleLockOrderPostgres/lifecycle_first"
+          ]
+        },
+        {
+          "name": "TestRcloneSummaryPostgresUsesCallerConnection",
+          "required_paths": [
+            "TestRcloneSummaryPostgresUsesCallerConnection"
           ]
         },
         {
@@ -3603,6 +3619,15 @@
           "name": "TestCancellationOwnerFenceAndLeaseClearPostgres",
           "required_paths": [
             "TestCancellationOwnerFenceAndLeaseClearPostgres"
+          ]
+        },
+        {
+          "name": "TestCompletedTerminalPersistenceAfterDeadline",
+          "required_paths": [
+            "TestCompletedTerminalPersistenceAfterDeadline/postgres/ordinary/success",
+            "TestCompletedTerminalPersistenceAfterDeadline/postgres/ordinary/warning",
+            "TestCompletedTerminalPersistenceAfterDeadline/postgres/restore/success",
+            "TestCompletedTerminalPersistenceAfterDeadline/postgres/restore/warning"
           ]
         },
         {

@@ -702,7 +702,7 @@ async function openHistory(page: Page, scenario: SurfaceScenario, task: { id: nu
   }
   await expect(page.getByText(task.name, { exact: true }).filter({ visible: true }).first()).toBeVisible();
   const trigger = page.getByRole("button", {
-    name: copy(scenario, `查看任务 #${task.id} 执行历史`, `View execution history for task #${task.id}`),
+    name: copy(scenario, `查看 ${task.name} (#${task.id}) 执行历史`, `View execution history for ${task.name} (#${task.id})`),
     exact: true,
   }).filter({ visible: true }).first();
   await activate(page, trigger, keyboard);
@@ -767,11 +767,19 @@ async function historyStateTest(page: Page, testInfo: TestInfo, scenario: Surfac
       await expect(previous).toBeEnabled();
       await expect(next).toBeDisabled();
       await capture(page, draft, "page-2", dialog);
-      await dialog.getByRole("button").filter({ hasText: "#7112" }).click();
+      const runButton = dialog.getByRole("button").filter({ hasText: "#7112" });
+      await runButton.focus();
+      await expect(runButton).toBeFocused();
+      await page.keyboard.press("Enter");
       await expect(dialog.getByText(copy(scenario, "执行记录 #7112", "Run #7112"), { exact: true })).toBeVisible();
       await expect(dialog.getByText("surface run 7112 log", { exact: false })).toBeVisible();
+      await expect(dialog.getByRole("link", { name: copy(scenario, "查看本次完整日志", "View full run logs"), exact: true }))
+        .toHaveAttribute("href", `/app/logs?task=${TASK_A.id}&run=7112`);
       await capture(page, draft, "detail", dialog);
-      await dialog.getByRole("button", { name: copy(scenario, "返回执行历史", "Back to execution history"), exact: true }).click();
+      const back = dialog.getByRole("button", { name: copy(scenario, "返回执行历史", "Back to execution history"), exact: true });
+      await back.focus();
+      await expect(back).toBeFocused();
+      await page.keyboard.press("Enter");
       const afterBack = await session.current("runs");
       expectRunsQuery(afterBack, TASK_A.id, Number(afterBack.search.get("page")));
       observe(draft, "back.requestedPage", Number(afterBack.search.get("page")));

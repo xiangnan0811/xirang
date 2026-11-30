@@ -25,7 +25,7 @@ Catalog 是可浏览事实的数据库投影，Provider 观察由有界后台协
 ## 可变源刷新与首次预览
 
 - legacy Rsync 成功写入及 post-hook 后，runner 在报告 success/verification warning 前调用 `ObserveBackupSourceCompletion`。只刷新精确已链接 mutable 来源，即使原位子文件修改未改变根 fingerprint 也失效 Catalog；不等待预览失败或时间阈值。真实观察错误不把成功 copy 改成 failed，但 parent cancel 仍使 TaskRun canceled。
-- completion 按现有 Task/link/repository/point 锁序及 point write-admission 重验证，supersede active 和被完成事件淘汰的 building/failed/partial。保留失败证据并补缺失 finished time，不释放别人的 builder lease。completion replacement 立即 eligible；普通失败保留 backoff。关闭、未连接、managed/foreign、断连来源不自动连接。
+- completion 按仓库优先的 repository/Task/link/point 锁序及 point write-admission 重验证，supersede active 和被完成事件淘汰的 building/failed/partial。保留失败证据并补缺失 finished time，不释放别人的 builder lease。completion replacement 立即 eligible；普通失败保留 backoff。关闭、未连接、managed/foreign、断连来源不自动连接。
 - mutable Build 在 Catalog lease 和有界 context 下先观察精确 repository/point/producing Task/active binding/current link，再 reload point 冻结当前 fingerprint/capability revision。不能按节点或 selector 顺序选 Task，也不从浏览请求 reconnect。immutable/disconnected 不参与此刷新；build 内不重复 wake。
 - 时钟过期不是 source drift：active complete generation 的 fingerprint 与 point 相同，不能仅因 `observed_at` 老于 `2 × ReconcileInterval` 重建、标 stale 或改写 observation 时间。`StalenessStale + CapabilityMutableSourceChanged` 需要 fingerprint 差异或等价 durable source evidence。
 - refresh 后只有无匹配 active complete、最新 failed/partial 已到 retry 时间、或 fingerprint 改变才建立新 generation。无需重建时非失败结束，不插 generation/building、不制造失败、不 wake。completion/真实 preview drift 先 supersede，因此仍能强制替换；last-good 不能遮蔽更新的 failed/in-progress。
@@ -59,11 +59,11 @@ Catalog 是可浏览事实的数据库投影，Provider 观察由有界后台协
 - cursor 绑定 user/role/direction/sort/repository/point/generation/requested parent 和完整 canonical directory digest。tamper 400，合法 token scope/context 漂移 409；持久 ancestry/DTO 违约为通用 500，禁止原始 path/locator/cursor。Swagger 必填 directory 与 breadcrumb 的 `recovery_point_id/entry_id/name`。
 - 前端原子验证页面：缺成员、空/坏 ref、跨点、环、>256、parent/name/crumb 矛盾、跨目录 item 均拒整页。cursor append 仅完整 context 完全相等；否则清 rows/selection/context 并 failed。额外 raw path/locator/proof/ticket 字段丢弃。
 - `/app/backups` 到 `/app/backups/data`；overview/recovery 为显式同级，repositories 是 data 内视图。page 负责组合，共用 browser/source-selector/preview/split-pane 在 `features/backup-assets`。
-- 普通 Files 浏览在确认无可访问来源时显示接入指引。管理员可前往任务列表查找带文字标签的文件预览入口，或查看概览就绪状态。操作员看到联系管理员的说明。加载、读取失败、无权限、索引中、分页与已有导航上下文各自保留原状态。
+- 普通 Files 浏览在确认无可访问来源时显示接入指引。管理员可通过任务列表「更多」→「查看备份文件」打开预览接入对话框，再选择「开始扫描」；已有可浏览预览时该入口直接打开文件，「刷新备份存储关联…」提供重新连接。操作员看到联系管理员的说明。加载、读取失败、无权限、索引中、分页与已有导航上下文各自保留原状态。
 - recovery 未选择恢复点时提供概览优先的下一步，合法任务上下文的数据链接仅向 admin/operator 展示；viewer/未知角色及身份切换期间仅给概览入口。无可信能力信息时不探测数据或恢复接口、不宣称功能可用；已有 point/plan/job 流程不被空态替代。闭合 URL 与恢复授权边界见[任务执行与恢复](task-execution-recovery.md#恢复页空态与导航)。
 - list/grid 使用复合 `assetRefKey`。非 browsable lineage 保持可见但 disabled，精确 version browsable 前清 descendants。目录定位用有标签 nav，root crumb 常驻，祖先原生按钮，只有当前 `aria-current=page`。仅一个本地化 Up，root disabled，root child 依据 nullable opaque parent 回 root，不猜路径。
 - list/grid 指针/Enter/Space 一致，Up/crumb 在空目录仍可用且最小 44×44。导航同步 abort/detach content，再清 selected/bulk descendants 和 patch route；generation 阻 late response/StrictMode。恢复态仅内存 opaque ref/index/scroll；commit 后恢复有效 origin，否则焦点 current/root crumb 或 results，禁止 late request 偷焦点。
-- Task preview 仅 admin 且 canonical Rsync `legacy_mutable/legacy/legacy`；missing 历史 executor 可用 Rsync 默认，未知非空 executor 或 blocked summary 不可。暂停/停用可用，running/retrying/active run 禁用。connect response 只允许一致 Go `Repository/MutablePoint` 或规范 `repository/mutable_point`，重复/混 casing/坏 present point 拒绝；absent/null 可用于 reconcile/disconnect。mutable snapshot 不是完整 Catalog DTO。
+- Task preview 仅 admin 且 canonical Rsync `legacy_mutable/legacy/legacy`；missing 历史 executor 可用 Rsync 默认，未知非空 executor 或 blocked summary 不可。暂停/停用可用，running/retrying/active run 禁用。当摘要同时给出 `preview_recovery_point_id` 与 `preview_browse_state === "browsable"`（且任务未在运行）时，任务操作菜单直接渲染 `<Link>` 导航的 `查看备份文件` / `View backup files` 入口指向对应恢复点文件浏览器，同时保留次级 `刷新备份存储关联…` / `Refresh backup storage link…` 入口（调用 `POST /backup-repositories/connect` 刷新关联并等待目录索引就绪，而不是强制重建扫描）；尚未可浏览时点击 `查看备份文件` / `View backup files` 打开 `TaskPreviewConnectDialog`，以通俗只读扫描提示（连接存储→扫描文件目录→准备就绪）发起接入并轮询就绪后跳转。connect response 只允许一致 Go `Repository/MutablePoint` 或规范 `repository/mutable_point`，重复/混 casing/坏 present point 拒绝；absent/null 可用于 reconcile/disconnect。mutable snapshot 不是完整 Catalog DTO。
 - 客户端只 poll 返回的精确 point，ready=complete generation + complete coverage + available content + list permission，不要求 preview 或 entry_count>0。两分钟 wall-clock 上限也必须 abort 永不返回的请求；close/Task/token/unmount abort 静默并清 timer。失败显示闭合本地化指导，不 disconnect，不显示原始异常。
 
 ## 同备份集恢复点比较
@@ -78,9 +78,9 @@ Catalog 是可浏览事实的数据库投影，Provider 观察由有界后台协
 
 覆盖所有 retained/ownership/移动/孤儿/导入矩阵与 DB-only 静态边界；cursor 全绑定/tamper；候选查询数、claim 一次、公平性/多实例/backoff/取消 join；真实 Restic tags、Rclone manifest/commit、Rsync marker 的精确证据拒绝；真实 local Rsync runtime→worker→source resolver→Broker 首次 preview，无人工 Connect/Build/retry，含同节点第二 Task 隔离、post-hook warning/cancel、unchanged root child drift。
 
-覆盖 aged matching fingerprint 不 rebuild、不改 observed_at，而 mismatch/superseded/due failed 能恢复；所有回收保护及实际迁移 RESTRICT、posting 归零/分批/cancel 续跑；index heartbeat recovery 的双引擎真实 Catalog/Search rebuild。前端覆盖 root/deep/empty/late/键盘、390px/桌面/200% zoom/reduced motion 的焦点和滚动、axe、连接 empty-ready/hung timeout/tooltip 边界、严格 DTO；运行相关 repeat/race 和完整门禁。
+覆盖 aged matching fingerprint 不 rebuild、不改 observed_at，而 mismatch/superseded/due failed 能恢复；所有回收保护及实际迁移 RESTRICT、posting 归零/分批/cancel 续跑；index heartbeat recovery 的双引擎真实 Catalog/Search rebuild。前端覆盖 root/deep/empty/late/键盘、390px/桌面/200% zoom/reduced motion 的焦点和滚动、axe、连接 empty-ready/hung timeout/更多菜单禁用提示与视口边界、严格 DTO；运行相关 repeat/race 和完整门禁。
 
-独立断言 mutable refresh 后、activation 前的源漂移返回可重试 `catalog_source_changed` 并保留 backoff；completion 不改根 fingerprint 时仍构建新 active complete；无辜 aged matching Catalog 的 generation 和 observed_at 都不变。paused/disabled Task preview 与 running/retrying 禁用状态在表格/网格一致，zh/en 下首末行 tooltip 在水平 scrollport 内，键盘焦点/hover 均可读。目录 loading/stale/failed/empty 使用本地化 live status，空目录 Up/crumb 不消失，列表与网格的激活、选择和布局控件保持不同原生键盘目标。
+独立断言 mutable refresh 后、activation 前的源漂移返回可重试 `catalog_source_changed` 并保留 backoff；completion 不改根 fingerprint 时仍构建新 active complete；无辜 aged matching Catalog 的 generation 和 observed_at 都不变。paused/disabled Task preview 与活动运行禁用状态在表格/网格一致；浏览器回归先确认实际首末行，再覆盖中英文禁用说明、键盘操作、视口边界及水平溢出。目录 loading/stale/failed/empty 使用本地化 live status，空目录 Up/crumb 不消失，列表与网格的激活、选择和布局控件保持不同原生键盘目标。
 
 同备份集比较覆盖换仓、迁节点、共享仓库的不同任务、两点归属、离线元数据、空点、同名位置、内容证据、候选与结果续页、代次或权限变化以及取消。使用实际 SQLite 和 PostgreSQL 核对顺序、并发和查询预算；真实浏览器连接隔离后端验证文件工作区、桌面和移动端、键盘焦点和双语状态。
 

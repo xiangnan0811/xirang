@@ -435,6 +435,9 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	}
 	rcloneVersioningHandler := handlers.NewTaskRcloneVersioningHandler(rcloneVersioningService)
 	taskHandler.WithRcloneVersioningService(rcloneVersioningService)
+	if dep.BackupAssets != nil && dep.BackupAssets.CatalogService() != nil {
+		taskHandler.WithPreviewFeatureLive(dep.BackupAssets.FeatureLive)
+	}
 
 	v1 := router.Group("/api/v1")
 	// Captcha is unauthenticated; rate-limit to reduce store spam / memory pressure.

@@ -1,9 +1,9 @@
-import { useCallback, useRef, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useLayoutEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import i18n from "@/i18n";
 import { ApiError, apiClient } from "@/lib/api/client";
 import { isNodeRevisionConflictError } from "@/lib/api/nodes-api";
 import { toast } from "@/components/ui/toast-sonner";
-import { getAuthSessionGeneration } from "@/lib/api/core";
+import { getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import { preserveSSHPurposeScope, sshKeyIsBroadScope } from "@/lib/ssh-purpose-scope";
 import { runSSHKeyReplacement, type SSHKeyReplacementOptions } from "@/lib/ssh-key-replacement";
 import { parseTags } from "@/hooks/use-console-data.utils";
@@ -79,6 +79,14 @@ export function useNodeOperations({
 }: UseNodeOperationsParams) {
   const exec = useApiAction({ token, ensureDemoWriteAllowed, handleWriteApiError });
   const nodeFencesRef = useRef(new Map<number, number>());
+  const lifetimeRef = useRef(0);
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    const lifetimeState = lifetimeRef;
+    const lifetime = ++lifetimeState.current;
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; if (lifetimeState.current === lifetime) lifetimeState.current++; };
+  }, [token]);
 
   const createSSHKey = useCallback(async (input: NewSSHKeyInput, isCurrent?: () => boolean): Promise<string> => {
     const result = await exec<SSHKeyRecord | null>(i18n.t("nodes.actions.createSSHKey"), async (t) => {
@@ -368,21 +376,24 @@ export function useNodeOperations({
 
 
   const deleteNode = useCallback(async (nodeID: number, isCurrent?: () => boolean) => {
+    const lifetime = lifetimeRef.current;
+    const session = getAuthSessionGeneration();
+    const current = () => mountedRef.current && lifetimeRef.current === lifetime && !isAuthTransitionActive()
+      && getAuthSessionGeneration() === session && (!isCurrent || isCurrent());
+    if (!current()) return;
     advanceNodeFences(nodeFencesRef.current, [nodeID]);
-    await exec(i18n.t("nodes.actions.deleteNode"), async (t) => {
+    const result = await exec(i18n.t("nodes.actions.deleteNode"), async (t) => {
       try {
         await apiClient.deleteNode(t, nodeID);
       } catch (error) {
         // 身份已失效时在共享错误处理前结束；已提交的删除不回滚。
-        if (isCurrent && !isCurrent()) {
+        if (!current()) {
           return;
         }
         throw error;
       }
-    });
-    if (isCurrent && !isCurrent()) {
-      return;
-    }
+    }, current);
+    if (!current() || (result && !result.ok)) return;
     advanceNodeFences(nodeFencesRef.current, [nodeID]);
     markInventoryMutated();
     markTasksMutated();
@@ -392,6 +403,11 @@ export function useNodeOperations({
   }, [exec, markInventoryMutated, markTasksMutated, setAlerts, setNodes, setTasks]);
 
   const deleteNodes = useCallback(async (nodeIDs: number[], isCurrent?: () => boolean): Promise<{ deleted: number; notFoundIds: number[] }> => {
+    const lifetime = lifetimeRef.current;
+    const session = getAuthSessionGeneration();
+    const current = () => mountedRef.current && lifetimeRef.current === lifetime && !isAuthTransitionActive()
+      && getAuthSessionGeneration() === session && (!isCurrent || isCurrent());
+    if (!current()) return { deleted: 0, notFoundIds: [] };
     const normalized = Array.from(new Set(nodeIDs.filter((item) => Number.isFinite(item) && item > 0)));
     if (!normalized.length) {
       return { deleted: 0, notFoundIds: [] };
@@ -405,14 +421,15 @@ export function useNodeOperations({
           return await apiClient.deleteNodes(t, normalized);
         } catch (error) {
           // 身份已失效时在共享错误处理前结束；已提交的删除不回滚。
-          if (isCurrent && !isCurrent()) {
+          if (!current()) {
             return null;
           }
           throw error;
         }
-      }
+      },
+      current,
     );
-    if (isCurrent && !isCurrent()) {
+    if (!current()) {
       return { deleted: 0, notFoundIds: [] };
     }
     if (result) {

@@ -16,11 +16,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
+import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { apiClient } from "@/lib/api/client";
-import { getRcloneVersioningErrorCode, type RcloneVersioningErrorCode } from "@/lib/api/tasks-api";
+import { createTaskVersioningApi } from "@/lib/api/task-versioning-api";
+import { getRcloneVersioningErrorCode, type RcloneVersioningErrorCode } from "@/lib/api/task-response-mappers";
 import { formatTime } from "@/lib/date-utils";
 import type {
   RcloneBindingSetupResult,
@@ -34,12 +35,15 @@ import type {
   TaskRecord,
 } from "@/types/domain";
 
+const apiClient = createTaskVersioningApi();
+
 type TaskRcloneVersioningDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   task: TaskRecord | null;
   token: string | null;
   onUpdated: () => void | Promise<void>;
+  onCloseAutoFocus?: DialogCloseAutoFocus;
 };
 
 type BusyAction = "portable" | "native-setup" | "native" | "preflight" | "activate" | "rollback" | null;
@@ -222,6 +226,7 @@ function TaskRcloneVersioningDialogContent({
   task,
   token,
   onUpdated,
+  onCloseAutoFocus,
   summary,
   onSummary,
 }: TaskRcloneVersioningDialogContentProps) {
@@ -540,11 +545,11 @@ function TaskRcloneVersioningDialogContent({
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!isBusy) onOpenChange(next); }}>
-      <DialogContent size="lg">
+      <DialogContent size="lg" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader className="border-b border-border/60 pb-4">
           <DialogTitle className="flex items-center gap-2">
             <Cloud className="size-5 text-primary" aria-hidden />
-            {t("rcloneVersioning.dialogTitle", { name: task.name ?? task.policyName })}
+            {t("rcloneVersioning.dialogTitle", { name: task.name || task.policyName })}
           </DialogTitle>
           <DialogDescription>{t("rcloneVersioning.dialogDescription")}</DialogDescription>
           <DialogCloseButton />
@@ -726,7 +731,7 @@ function TaskRcloneVersioningDialogContent({
           ) : null}
         </DialogBody>
 
-        <DialogFooter className="flex-wrap justify-between">
+        <DialogFooter className="flex-wrap justify-between gap-2">
           <div>
             {summary.mode !== "legacy_mutable" && summary.rollbackCapability === "clean_available" ? (
               <Button type="button" variant="outline" disabled={isBusy} onClick={() => void rollback(true)}>
@@ -740,10 +745,15 @@ function TaskRcloneVersioningDialogContent({
               </Button>
             ) : null}
           </div>
-          <Button type="button" disabled={!canActivate} onClick={() => void activate()}>
-            {busy === "activate" ? <Loader2 className="mr-1.5 size-4 animate-spin" aria-hidden /> : <ShieldCheck className="mr-1.5 size-4" aria-hidden />}
-            {preflight?.purpose === "renewal" ? t("rcloneVersioning.confirmRenewal") : t("rcloneVersioning.activate")}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" disabled={isBusy} onClick={() => onOpenChange(false)}>
+              {t("common.close")}
+            </Button>
+            <Button type="button" disabled={!canActivate} onClick={() => void activate()}>
+              {busy === "activate" ? <Loader2 className="mr-1.5 size-4 animate-spin" aria-hidden /> : <ShieldCheck className="mr-1.5 size-4" aria-hidden />}
+              {preflight?.purpose === "renewal" ? t("rcloneVersioning.confirmRenewal") : t("rcloneVersioning.activate")}
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -501,7 +501,18 @@ var (
 	errTaskCancelConflict           = errors.New("任务状态已变化，请重试")
 	errTaskCancelUnavailable        = errors.New("取消任务失败，请稍后重试")
 	errTaskCancelUnsupported        = errors.New("仅支持取消待执行、重试中或运行中的任务")
+	// These sentinels indicate that pause committed but cancellation did not.
+	ErrPauseCancellationConflict    = errors.New("任务已暂停，但当前运行状态已变化，取消未完成")
+	ErrPauseCancellationUnavailable = errors.New("任务已暂停，但取消当前运行暂不可用")
 )
+
+type pauseCancellationError struct {
+	category error
+	cause    error
+}
+
+func (err *pauseCancellationError) Error() string   { return err.category.Error() }
+func (err *pauseCancellationError) Unwrap() []error { return []error{err.category, err.cause} }
 
 // NodeWriteAdmission serializes ordinary and Drill TaskRun lifecycles with
 // durable Recovery node leases. The caller owns the transaction, so reservation
@@ -571,6 +582,9 @@ type pendingRunOwnership struct {
 	// cross the provider boundary; this lets explicit cancellation own the
 	// pre-provider Task/TaskRun transition without racing executor admission.
 	providerCancelClaimed bool
+	// terminalClaimed serializes an accepted user cancellation against a
+	// successful terminal transaction without holding mu across database I/O.
+	terminalClaimed bool
 
 	// admissionActive is protected by Manager.admissionMu. It remains true
 	// between local ownership registration and the taskWG handoff so Shutdown
@@ -709,13 +723,16 @@ func (ownership *pendingRunOwnership) cancelForShutdown() {
 	ownership.requestCancel(pendingRunCancellationShutdown)
 }
 
-func (ownership *pendingRunOwnership) requestUserCancel() {
+func (ownership *pendingRunOwnership) requestUserCancel() bool {
 	ownership.mu.Lock()
-	if ownership.cancellation != pendingRunCancellationUser {
-		ownership.cancellation = pendingRunCancellationUser
+	if ownership.terminalClaimed {
+		ownership.mu.Unlock()
+		return false
 	}
+	ownership.cancellation = pendingRunCancellationUser
 	ownership.mu.Unlock()
 	ownership.requestCancel(pendingRunCancellationNone)
+	return true
 }
 
 func (ownership *pendingRunOwnership) requestCancel(kind pendingRunCancellationKind) {
@@ -3290,8 +3307,10 @@ func (m *Manager) Cancel(taskID uint) error {
 }
 
 func (m *Manager) cancelLiveOwnedTask(taskID uint, signalBeforeRead bool) error {
-	if signalBeforeRead && !m.cancelTaskRunOwner(taskID) {
-		return errTaskCancelInProgress
+	if signalBeforeRead {
+		if err := m.cancelTaskRunOwner(taskID); err != nil {
+			return err
+		}
 	}
 	var taskEntity model.Task
 	if err := m.db.First(&taskEntity, taskID).Error; err != nil {
@@ -3301,8 +3320,10 @@ func (m *Manager) cancelLiveOwnedTask(taskID uint, signalBeforeRead bool) error 
 	// then immediately use the locked running-owner terminal boundary. The
 	// boundary re-reads Task/TaskRun after this signal, so a retrying snapshot
 	// cannot overwrite an entry transaction that committed in the gap.
-	if !signalBeforeRead && !m.cancelTaskRunOwner(taskID) {
-		return errTaskCancelInProgress
+	if !signalBeforeRead {
+		if err := m.cancelTaskRunOwner(taskID); err != nil {
+			return err
+		}
 	}
 
 	// A runner that already crossed durable entry owns the only safe
@@ -3591,11 +3612,13 @@ func (m *Manager) reconcileOrphanTaskRuns(taskID uint) (string, error) {
 	return observedTaskStatus, err
 }
 
-func (m *Manager) cancelTaskRunOwner(taskID uint) bool {
+func (m *Manager) cancelTaskRunOwner(taskID uint) error {
 	owned := false
 	if value, ok := m.pendingRuns.Load(taskID); ok {
 		if ownership, ok := value.(*pendingRunOwnership); ok {
-			ownership.requestUserCancel()
+			if !ownership.requestUserCancel() {
+				return errTaskCancelConflict
+			}
 			owned = true
 		}
 	}
@@ -3603,7 +3626,10 @@ func (m *Manager) cancelTaskRunOwner(taskID uint) bool {
 		cancel()
 		owned = true
 	}
-	return owned
+	if !owned {
+		return errTaskCancelInProgress
+	}
+	return nil
 }
 
 func (m *Manager) cancelPendingTaskRuns(taskID uint, message string) (int64, error) {
@@ -3807,44 +3833,114 @@ func (m *Manager) cancelDrillTaskRuns(taskID uint, message string) (int64, error
 	return canceled, nil
 }
 
-// Pause 暂停任务：停止调度、阻止触发，保留任务配置和历史。
+func (m *Manager) hasCancelableActiveRun(taskEntity model.Task) (bool, error) {
+	if _, ok := m.pendingRuns.Load(taskEntity.ID); ok {
+		return true, nil
+	}
+	if _, ok := m.chainRunner.Load(taskEntity.ID); ok {
+		return true, nil
+	}
+	var activeRunCount int64
+	if err := m.db.Model(&model.TaskRun{}).Where("task_id = ? AND status IN ?", taskEntity.ID, model.TaskRunActiveStatuses()).Count(&activeRunCount).Error; err != nil {
+		return false, err
+	}
+	if activeRunCount > 0 || ParseStatus(taskEntity.Status) == StatusRunning || ParseStatus(taskEntity.Status) == StatusRetrying {
+		return true, nil
+	}
+	var retryEffects int64
+	if err := m.db.Model(&model.TaskRunEffect{}).Where(`effect_type = ? AND status <> ? AND task_run_id IN (SELECT id FROM task_runs WHERE task_id = ?)`, model.TaskRunEffectTypeRetry, model.TaskRunEffectStatusSucceeded, taskEntity.ID).Count(&retryEffects).Error; err != nil {
+		return false, err
+	}
+	return retryEffects > 0, nil
+}
+
+// Pause atomically disables scheduling and cancels queued occurrences.
 func (m *Manager) Pause(taskID uint, cancelRunning bool) error {
 	var taskEntity model.Task
-	if err := m.db.First(&taskEntity, taskID).Error; err != nil {
-		return fmt.Errorf("任务不存在")
-	}
-	if !taskEntity.Enabled {
-		return nil // 幂等
-	}
-
-	updates := map[string]interface{}{
-		"enabled":     false,
-		"skip_next":   false,
-		"next_run_at": nil,
-	}
-	if err := m.db.Model(&taskEntity).Updates(updates).Error; err != nil {
+	err := m.db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", taskID).Limit(1).Find(&taskEntity)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		updates := map[string]interface{}{"enabled": false, "skip_next": false, "next_run_at": nil}
+		// Old retrying aggregates may have no run or durable retry effect.
+		if ParseStatus(taskEntity.Status) == StatusRetrying {
+			var active int64
+			if err := tx.Model(&model.TaskRun{}).Where("task_id = ? AND status IN ?", taskID, model.TaskRunActiveStatuses()).Count(&active).Error; err != nil {
+				return err
+			}
+			if active == 0 {
+				var retryEffects int64
+				if err := tx.Model(&model.TaskRunEffect{}).Where(`effect_type = ? AND status <> ? AND task_run_id IN (SELECT id FROM task_runs WHERE task_id = ?)`, model.TaskRunEffectTypeRetry, model.TaskRunEffectStatusSucceeded, taskID).Count(&retryEffects).Error; err != nil {
+					return err
+				}
+				if retryEffects == 0 {
+					updates["status"] = string(StatusCanceled)
+					updates["last_error"] = "任务已暂停"
+					taskEntity.Status = string(StatusCanceled)
+				}
+			}
+		}
+		if err := tx.Model(&model.Task{}).Where("id = ?", taskID).Updates(updates).Error; err != nil {
+			return err
+		}
+		return cancelQueuedCronOccurrencesTx(tx, taskID, "任务已暂停，定时执行已取消")
+	})
+	if err != nil {
 		return err
 	}
-	taskEntity.Enabled = false
-	if err := m.cancelQueuedCronOccurrences(context.Background(), taskID, "任务已暂停，定时执行已取消"); err != nil {
-		return err
-	}
-
 	m.RemoveSchedule(taskID)
-
-	// 如果 retrying 状态，停止重试计时器并取消
-	if ParseStatus(taskEntity.Status) == StatusRetrying {
-		_ = m.updateStatus(&taskEntity, StatusCanceled, map[string]interface{}{
-			"last_error": "任务已暂停",
-		})
-		m.logDispatcher.Dispatch(taskID, nil, "warn", "任务已暂停，重试已取消", taskEntity.Status)
+	if cancelRunning {
+		// Read the paused aggregate and the exact active runs observed for this
+		// cancellation attempt. A pending aggregate can outlive its queued run.
+		if err := m.db.First(&taskEntity, taskID).Error; err != nil {
+			return &pauseCancellationError{category: ErrPauseCancellationUnavailable, cause: err}
+		}
+		var observed []model.TaskRun
+		if err := m.db.Select("id").Where("task_id = ? AND status IN ?", taskID, model.TaskRunActiveStatuses()).Find(&observed).Error; err != nil {
+			return &pauseCancellationError{category: ErrPauseCancellationUnavailable, cause: err}
+		}
+		active, activeErr := m.hasCancelableActiveRun(taskEntity)
+		if activeErr == nil && active {
+			activeErr = m.Cancel(taskID)
+		}
+		if activeErr != nil {
+			// A terminal winner can settle between preflight and Cancel.
+			if errors.Is(activeErr, errTaskCancelUnsupported) || errors.Is(activeErr, errTaskCancelConflict) {
+				var current model.Task
+				var activeCount, settledCount, retryEffects int64
+				barrier := &taskCancelTriggerBarrier{}
+				_, pending := m.pendingRuns.LoadOrStore(taskID, barrier)
+				if !pending {
+					defer m.pendingRuns.CompareAndDelete(taskID, barrier)
+				}
+				_, chain := m.chainRunner.Load(taskID)
+				ids := make([]uint, 0, len(observed))
+				for _, run := range observed {
+					ids = append(ids, run.ID)
+				}
+				if !pending && !chain && m.db.First(&current, taskID).Error == nil && !current.Enabled &&
+					m.db.Model(&model.TaskRun{}).Where("task_id = ? AND status IN ?", taskID, model.TaskRunActiveStatuses()).Count(&activeCount).Error == nil && activeCount == 0 &&
+					m.db.Model(&model.TaskRunEffect{}).Where(`effect_type = ? AND status <> ? AND task_run_id IN (SELECT id FROM task_runs WHERE task_id = ?)`, model.TaskRunEffectTypeRetry, model.TaskRunEffectStatusSucceeded, taskID).Count(&retryEffects).Error == nil && retryEffects == 0 {
+					if model.IsTerminalTaskRunStatus(current.Status) {
+						return nil
+					}
+					if ParseStatus(current.Status) == StatusPending && len(ids) > 0 &&
+						m.db.Model(&model.TaskRun{}).Where("task_id = ? AND id IN ? AND status IN ?", taskID, ids, []string{model.TaskRunStatusSuccess, model.TaskRunStatusFailed, model.TaskRunStatusCanceled, model.TaskRunStatusWarning, model.TaskRunStatusSkipped}).Count(&settledCount).Error == nil && settledCount == int64(len(ids)) {
+						return nil
+					}
+				}
+			}
+			m.logDispatcher.Dispatch(taskID, nil, "warn", "任务已暂停，但取消当前运行未完成", taskEntity.Status)
+			if errors.Is(activeErr, errTaskCancelConflict) || errors.Is(activeErr, errTaskCancelInProgress) || errors.Is(activeErr, errTaskRunNotOwner) {
+				return &pauseCancellationError{category: ErrPauseCancellationConflict, cause: activeErr}
+			}
+			return &pauseCancellationError{category: ErrPauseCancellationUnavailable, cause: activeErr}
+		}
 	}
-
-	// 如果要求取消当前运行
-	if cancelRunning && ParseStatus(taskEntity.Status) == StatusRunning {
-		_ = m.Cancel(taskID)
-	}
-
 	m.logDispatcher.Dispatch(taskID, nil, "info", "任务已暂停", taskEntity.Status)
 	return nil
 }

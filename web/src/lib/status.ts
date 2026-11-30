@@ -103,6 +103,8 @@ export function getTaskStatusMeta(status: TaskStatus) {
       return { label: i18n.t("status.task.failed"), variant: "destructive" as const };
     case "canceled":
       return { label: i18n.t("status.task.canceled"), variant: "neutral" as const };
+    case "skipped":
+      return { label: i18n.t("status.task.skipped"), variant: "neutral" as const };
     case "warning":
       return { label: i18n.t("status.task.verifyWarning"), variant: "warning" as const };
     default:

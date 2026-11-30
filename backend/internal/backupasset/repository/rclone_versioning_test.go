@@ -2068,3 +2068,100 @@ func TestRcloneVersioningSummaryProjectsReadyAndFailsClosedForStoredModeDrift(t 
 		t.Fatalf("drift summary=%+v", blocked)
 	}
 }
+
+func TestRcloneRollbackOperationsLockBackupRepositoriesBeforeTasks(t *testing.T) {
+	registerLockRecorder := func(t *testing.T, db *gorm.DB, name string) (func(), func() []string) {
+		t.Helper()
+		var mu sync.Mutex
+		var tables []string
+		if err := db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+			if _, ok := tx.Statement.Clauses["FOR"]; !ok {
+				return
+			}
+			table := tx.Statement.Table
+			if table == "" && tx.Statement.Schema != nil {
+				table = tx.Statement.Schema.Table
+			}
+			mu.Lock()
+			tables = append(tables, table)
+			mu.Unlock()
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = db.Callback().Query().Remove(name)
+		})
+		return func() {
+				mu.Lock()
+				tables = nil
+				mu.Unlock()
+			}, func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]string(nil), tables...)
+			}
+	}
+
+	assertOrder := func(t *testing.T, op string, got []string) {
+		t.Helper()
+		want := []string{"backup_repositories", "tasks", "task_repository_links", "repository_access_bindings"}
+		if len(got) != len(want) {
+			t.Fatalf("%s locked tables=%v, want %v", op, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s locked tables=%v, want %v", op, got, want)
+			}
+		}
+	}
+
+	// 1. CleanRollbackRcloneVersioning locks BackupRepository -> Task -> Link -> Binding.
+	cleanFx := newRclonePortableVersioningWorkflowFixture(t)
+	if _, err := cleanFx.service.ActivateRcloneVersioning(context.Background(), backupasset.RcloneVersioningActivationRequest{
+		TaskID: cleanFx.task.ID, ExpectedTaskRevision: cleanFx.revision, PreflightID: cleanFx.preflight.PreflightID,
+		MigrationChoice: backupasset.RcloneFirstNewPoint,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var cleanTask model.Task
+	if err := cleanFx.db.First(&cleanTask, cleanFx.task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	cleanRev, err := managedRsyncTaskRevision(cleanTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetClean, snapshotClean := registerLockRecorder(t, cleanFx.db, "test:rclone_clean_rollback_lock_order")
+	resetClean()
+	if _, err := cleanFx.service.CleanRollbackRcloneVersioning(context.Background(), backupasset.RcloneVersioningCleanRollbackRequest{
+		TaskID: cleanTask.ID, ExpectedTaskRevision: cleanRev, ExpectedBindingRevision: 1,
+	}); err != nil {
+		t.Fatalf("CleanRollbackRcloneVersioning: %v", err)
+	}
+	assertOrder(t, "CleanRollbackRcloneVersioning", snapshotClean())
+
+	// 2. PrepareRcloneVersioningRollback locks BackupRepository -> Task -> Link -> Binding.
+	prepFx := newRclonePortableVersioningWorkflowFixture(t)
+	if _, err := prepFx.service.ActivateRcloneVersioning(context.Background(), backupasset.RcloneVersioningActivationRequest{
+		TaskID: prepFx.task.ID, ExpectedTaskRevision: prepFx.revision, PreflightID: prepFx.preflight.PreflightID,
+		MigrationChoice: backupasset.RcloneFirstNewPoint,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var prepTask model.Task
+	if err := prepFx.db.First(&prepTask, prepFx.task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	prepRev, err := managedRsyncTaskRevision(prepTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetPrep, snapshotPrep := registerLockRecorder(t, prepFx.db, "test:rclone_prepare_rollback_lock_order")
+	resetPrep()
+	if _, err := prepFx.service.PrepareRcloneVersioningRollback(context.Background(), backupasset.RcloneVersioningRollbackPreparationRequest{
+		TaskID: prepTask.ID, ExpectedTaskRevision: prepRev, ExpectedBindingRevision: 1,
+	}); err != nil {
+		t.Fatalf("PrepareRcloneVersioningRollback: %v", err)
+	}
+	assertOrder(t, "PrepareRcloneVersioningRollback", snapshotPrep())
+}

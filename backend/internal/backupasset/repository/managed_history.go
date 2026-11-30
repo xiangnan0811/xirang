@@ -59,13 +59,14 @@ func (source *lifecycleManagedHistoryTombstones) HasRepositoryManagedHistory(ctx
 	if source == nil || source.db == nil || backupasset.ValidateOpaqueID(repositoryID) != nil {
 		return false, fmt.Errorf("%w: invalid managed history tombstone query", backupasset.ErrInvalidState)
 	}
-	if !source.db.Migrator().HasTable(&model.RecoveryPointLifecycleTombstone{}) &&
-		!source.db.Migrator().HasTable(&model.BackupAssetManagedHistoryLatch{}) {
+	db := source.db.WithContext(ctx)
+	if !db.Migrator().HasTable(&model.RecoveryPointLifecycleTombstone{}) &&
+		!db.Migrator().HasTable(&model.BackupAssetManagedHistoryLatch{}) {
 		return false, nil
 	}
 	var count int64
-	if source.db.Migrator().HasTable(&model.RecoveryPointLifecycleTombstone{}) {
-		if err := source.db.WithContext(ctx).Model(&model.RecoveryPointLifecycleTombstone{}).
+	if db.Migrator().HasTable(&model.RecoveryPointLifecycleTombstone{}) {
+		if err := db.Model(&model.RecoveryPointLifecycleTombstone{}).
 			Where("repository_id = ? AND managed_history = ?", repositoryID, true).
 			Count(&count).Error; err != nil {
 			return false, fmt.Errorf("query repository lifecycle tombstone: %w", err)
@@ -74,8 +75,8 @@ func (source *lifecycleManagedHistoryTombstones) HasRepositoryManagedHistory(ctx
 			return true, nil
 		}
 	}
-	if source.db.Migrator().HasTable(&model.BackupAssetManagedHistoryLatch{}) {
-		if err := source.db.WithContext(ctx).Model(&model.BackupAssetManagedHistoryLatch{}).
+	if db.Migrator().HasTable(&model.BackupAssetManagedHistoryLatch{}) {
+		if err := db.Model(&model.BackupAssetManagedHistoryLatch{}).
 			Where("scope = ? AND repository_id = ?", managedHistoryLatchScopeRepository, repositoryID).
 			Count(&count).Error; err != nil {
 			return false, fmt.Errorf("query repository managed history latch tombstone: %w", err)
@@ -205,11 +206,18 @@ func (resolver *ManagedHistoryResolver) HasActivePublicationLease(ctx context.Co
 // durable reservation, repository latch/tombstone, or repository-scoped
 // publication lease closes the clean window permanently for this workflow.
 func (resolver *ManagedHistoryResolver) rcloneCleanRollbackAvailable(ctx context.Context, repositoryID string) (bool, error) {
-	if resolver == nil || resolver.db == nil || backupasset.ValidateOpaqueID(repositoryID) != nil {
+	if resolver == nil {
+		return false, fmt.Errorf("%w: invalid Rclone clean rollback query", backupasset.ErrInvalidState)
+	}
+	return resolver.rcloneCleanRollbackAvailableTx(ctx, resolver.db, repositoryID)
+}
+
+func (resolver *ManagedHistoryResolver) rcloneCleanRollbackAvailableTx(ctx context.Context, db *gorm.DB, repositoryID string) (bool, error) {
+	if resolver == nil || db == nil || backupasset.ValidateOpaqueID(repositoryID) != nil {
 		return false, fmt.Errorf("%w: invalid Rclone clean rollback query", backupasset.ErrInvalidState)
 	}
 	var count int64
-	if err := resolver.db.WithContext(ctx).Model(&model.BackupAssetManagedHistoryLatch{}).
+	if err := db.WithContext(ctx).Model(&model.BackupAssetManagedHistoryLatch{}).
 		Where("scope = ? AND repository_id = ?", managedHistoryLatchScopeRepository, repositoryID).
 		Count(&count).Error; err != nil {
 		return false, fmt.Errorf("query Rclone rollback repository latch: %w", err)
@@ -217,7 +225,7 @@ func (resolver *ManagedHistoryResolver) rcloneCleanRollbackAvailable(ctx context
 	if count > 0 {
 		return false, nil
 	}
-	if err := resolver.db.WithContext(ctx).Model(&model.RecoveryPoint{}).
+	if err := db.WithContext(ctx).Model(&model.RecoveryPoint{}).
 		Where("repository_id = ? AND semantics IN ?", repositoryID, managedHistoryPointSemantics()).
 		Count(&count).Error; err != nil {
 		return false, fmt.Errorf("query Rclone rollback reservations: %w", err)
@@ -225,7 +233,7 @@ func (resolver *ManagedHistoryResolver) rcloneCleanRollbackAvailable(ctx context
 	if count > 0 {
 		return false, nil
 	}
-	if err := resolver.db.WithContext(ctx).Model(&model.RecoveryPointLease{}).
+	if err := db.WithContext(ctx).Model(&model.RecoveryPointLease{}).
 		Joins("JOIN recovery_points ON recovery_points.id = recovery_point_leases.recovery_point_id").
 		Where("recovery_points.repository_id = ? AND recovery_point_leases.holder_type IN ? AND recovery_point_leases.status = ?",
 			repositoryID, managedHistoryLeaseHolderTypes(), backupasset.LeaseActive).
@@ -235,7 +243,13 @@ func (resolver *ManagedHistoryResolver) rcloneCleanRollbackAvailable(ctx context
 	if count > 0 {
 		return false, nil
 	}
-	tombstone, err := resolver.repositoryTombstoneHistory(ctx, repositoryID)
+	var tombstone bool
+	var err error
+	if _, ok := resolver.tombstones.(*lifecycleManagedHistoryTombstones); ok {
+		tombstone, err = (&lifecycleManagedHistoryTombstones{db: db}).HasRepositoryManagedHistory(ctx, repositoryID)
+	} else {
+		tombstone, err = resolver.repositoryTombstoneHistory(ctx, repositoryID)
+	}
 	if err != nil {
 		return false, err
 	}

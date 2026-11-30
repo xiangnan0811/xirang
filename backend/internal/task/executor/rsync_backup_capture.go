@@ -59,6 +59,12 @@ func (f *factory) ResolveRsyncBackupCapture(c *RsyncBackupCapture) Executor { re
 // creates a fresh private tree. Operation records are not completion evidence:
 // only exit zero plus an exact tree check and hashes may produce a manifest.
 func PrepareRsyncBackupCapture(ctx context.Context, task model.Task, logf LogFunc) (_ *RsyncBackupCapture, err error) {
+	return PrepareRsyncBackupCaptureWithProgress(ctx, task, logf, nil)
+}
+
+// PrepareRsyncBackupCaptureWithProgress runs PrepareRsyncBackupCapture while
+// also reporting safe byte-rate progress samples derived from received tree bytes.
+func PrepareRsyncBackupCaptureWithProgress(ctx context.Context, task model.Task, logf LogFunc, progressf ProgressFunc) (_ *RsyncBackupCapture, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -132,9 +138,15 @@ func PrepareRsyncBackupCapture(ctx context.Context, task model.Task, logf LogFun
 	args = append(args, "--", operand, tree+string(filepath.Separator))
 	stdout := &rsyncCaptureOutputBuffer{limit: maxRsyncCaptureManifestLen}
 	stderr := &rsyncCaptureOutputBuffer{limit: maxRsyncCaptureCommandBytes}
-	stopHeartbeat := startRsyncCaptureHeartbeat(ctx, tree, logf, rsyncCaptureHeartbeatInterval)
+	// When --copy-dest=basis is active, tree size grows via local basis copies
+	// rather than remote wire bytes; suppress byte-rate traffic samples in that mode.
+	captureProgressf := progressf
+	if basis != "" {
+		captureProgressf = nil
+	}
+	stopHeartbeat := startRsyncCaptureHeartbeat(ctx, tree, logf, captureProgressf, rsyncCaptureHeartbeatInterval, rsyncCaptureProgressInterval)
 	copyErr := runRsyncCaptureCommand(ctx, task, args, localSource, tree, false, false, runtimePaths, basis, stdout, stderr)
-	stopHeartbeat()
+	lastSampledBytes, lastSampledAt := stopHeartbeat()
 	if basis != "" {
 		// Free the snapshot before hashing; Close still removes it on failure.
 		_ = os.RemoveAll(basis)
@@ -142,8 +154,19 @@ func PrepareRsyncBackupCapture(ctx context.Context, task model.Task, logf LogFun
 	if copyErr != nil {
 		return nil, newRsyncCaptureFailure("rsync capture evidence copy failed", copyErr, stderr, stdout)
 	}
+	totalBytes := rsyncCaptureTreeBytes(ctx, tree)
+	if captureProgressf != nil && totalBytes > lastSampledBytes {
+		elapsed := time.Since(lastSampledAt)
+		if elapsed < time.Millisecond {
+			elapsed = time.Millisecond
+		}
+		mbps := float64(totalBytes-lastSampledBytes) * 8 / elapsed.Seconds() / 1_000_000
+		if mbps > 0 {
+			captureProgressf(ProgressSample{ObservedAt: time.Now().UTC(), ThroughputMbps: mbps})
+		}
+	}
 	if logf != nil {
-		logf("info", fmt.Sprintf("Rsync 备份捕获副本传输完成（%s），正在校验捕获内容", formatRsyncCaptureBytes(rsyncCaptureTreeBytes(ctx, tree))))
+		logf("info", fmt.Sprintf("Rsync 备份捕获副本传输完成（%s），正在校验捕获内容", formatRsyncCaptureBytes(totalBytes)))
 	}
 	listed, err := parseRsyncCaptureEntries(stdout.buf.String())
 	if err != nil {
@@ -260,30 +283,53 @@ func snapshotRsyncBackupCaptureBasis(ctx context.Context, task model.Task, direc
 	return snapshot, nil
 }
 
-const rsyncCaptureHeartbeatInterval = time.Minute
+const (
+	rsyncCaptureHeartbeatInterval = time.Minute
+	rsyncCaptureProgressInterval  = 10 * time.Second
+)
 
 // The capture copy keeps stdout as the authoritative file list, so it cannot
 // stream rsync progress. Report the bytes already received into the private
-// tree instead, so a slow or stalled capture stays visible in the task log.
-// Before the first byte arrives rsync may still be building the file list or
-// comparing checksums, which is reported as info rather than a stall.
-func startRsyncCaptureHeartbeat(ctx context.Context, tree string, logf LogFunc, interval time.Duration) func() {
-	if logf == nil || interval <= 0 {
-		return func() {}
-	}
+// tree instead, so a slow or stalled capture stays visible in the task log and
+// traffic samples. Before the first byte arrives rsync may still be building
+// the file list or comparing checksums, which is reported as info rather than
+// a stall.
+func startRsyncCaptureHeartbeat(
+	ctx context.Context,
+	tree string,
+	logf LogFunc,
+	progressf ProgressFunc,
+	interval time.Duration,
+	progressInterval time.Duration,
+) func() (int64, time.Time) {
 	started := time.Now()
+	if (logf == nil || interval <= 0) && (progressf == nil || progressInterval <= 0) {
+		return func() (int64, time.Time) { return 0, started }
+	}
 	walkCtx, stop := context.WithCancel(ctx)
 	finished := make(chan struct{})
+	var lastSampledBytes int64
+	lastSampledAt := started
 	go func() {
 		defer close(finished)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		last := int64(0)
+		var heartbeatC <-chan time.Time
+		if logf != nil && interval > 0 {
+			heartbeatTicker := time.NewTicker(interval)
+			defer heartbeatTicker.Stop()
+			heartbeatC = heartbeatTicker.C
+		}
+		var progressC <-chan time.Time
+		if progressf != nil && progressInterval > 0 {
+			progressTicker := time.NewTicker(progressInterval)
+			defer progressTicker.Stop()
+			progressC = progressTicker.C
+		}
+		lastLogged := int64(0)
 		for {
 			select {
 			case <-walkCtx.Done():
 				return
-			case now := <-ticker.C:
+			case now := <-heartbeatC:
 				received := rsyncCaptureTreeBytes(walkCtx, tree)
 				if walkCtx.Err() != nil {
 					return
@@ -292,18 +338,34 @@ func startRsyncCaptureHeartbeat(ctx context.Context, tree string, logf LogFunc, 
 				switch received {
 				case 0:
 					logf("info", fmt.Sprintf("Rsync 备份捕获正在比对源文件清单，尚未写入数据（已用时 %s）", elapsed))
-				case last:
+				case lastLogged:
 					logf("warn", fmt.Sprintf("Rsync 备份捕获副本在最近 %s 内未接收到新数据（已接收 %s，已用时 %s）", interval, formatRsyncCaptureBytes(received), elapsed))
 				default:
 					logf("info", fmt.Sprintf("Rsync 备份捕获副本传输中：已接收 %s，已用时 %s", formatRsyncCaptureBytes(received), elapsed))
 				}
-				last = received
+				lastLogged = received
+			case now := <-progressC:
+				received := rsyncCaptureTreeBytes(walkCtx, tree)
+				if walkCtx.Err() != nil {
+					return
+				}
+				delta := received - lastSampledBytes
+				dt := now.Sub(lastSampledAt).Seconds()
+				if delta > 0 && dt > 0 {
+					mbps := float64(delta) * 8 / dt / 1_000_000
+					if mbps > 0 {
+						progressf(ProgressSample{ObservedAt: now.UTC(), ThroughputMbps: mbps})
+					}
+					lastSampledBytes = received
+					lastSampledAt = now
+				}
 			}
 		}
 	}()
-	return func() {
+	return func() (int64, time.Time) {
 		stop()
 		<-finished
+		return lastSampledBytes, lastSampledAt
 	}
 }
 
@@ -448,6 +510,15 @@ func (c *RsyncBackupCapture) Run(ctx context.Context, task model.Task, logf LogF
 	args = append(args, "--", c.source, task.RsyncTarget)
 	if logf != nil {
 		logf("info", "从本次 Rsync 捕获副本执行备份传输")
+	}
+	// The second stage only moves Core-local bytes. Keep its percentage while
+	// excluding its disk-copy rate from task traffic samples.
+	if progressf != nil {
+		report := progressf
+		progressf = func(sample ProgressSample) {
+			sample.ThroughputMbps = 0
+			report(sample)
+		}
 	}
 	return (&RsyncExecutor{binary: c.binary}).runRsyncCommandWithOptions(ctx, args, rsyncCommandOptions{
 		localSource: c.source, localTarget: task.RsyncTarget, trustedLocalSource: true,

@@ -2480,7 +2480,9 @@ func (m *Manager) startTaskRunHeartbeat(
 	if cancelRun == nil {
 		cancelRun = func() {}
 	}
-	heartbeatCtx, cancelHeartbeat := context.WithCancel(ctx)
+	// A canceled provider may still be draining. Keep its lease alive until
+	// the runner explicitly stops the heartbeat after that provider returns.
+	heartbeatCtx, cancelHeartbeat := context.WithCancel(context.WithoutCancel(ctx))
 	interval := m.taskRunLeaseDuration() / 3
 	if interval <= 0 {
 		interval = time.Millisecond

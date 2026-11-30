@@ -54,6 +54,7 @@ export interface ConsoleDataState {
   tasksLoading: boolean;
   tasksError: string | null;
   tasksLoaded: boolean;
+  tasksInventoryComplete?: boolean;
   alerts: AlertRecord[];
   integrations: IntegrationChannel[];
   sshKeys: SSHKeyRecord[];
@@ -85,7 +86,7 @@ export interface ConsoleDataState {
   deletePolicy: (policyId: number) => Promise<void>;
   createTask: (input: NewTaskInput) => Promise<number>;
   updateTask: (taskId: number, input: UpdateTaskInput) => Promise<void>;
-  deleteTask: (taskId: number) => Promise<void>;
+  deleteTask: (taskId: number) => Promise<boolean>;
   triggerTask: (taskId: number, isCurrent?: () => boolean) => Promise<void>;
   cancelTask: (taskId: number) => Promise<void>;
   retryTask: (taskId: number, isCurrent?: () => boolean) => Promise<void>;
@@ -93,6 +94,7 @@ export interface ConsoleDataState {
   resumeTask: (taskId: number) => Promise<void>;
   skipNextTask: (taskId: number) => Promise<void>;
   refreshTask: (taskId: number) => Promise<void>;
+  reloadTaskById: (taskId: number) => Promise<TaskRecord | null>;
   fetchTaskLogs: (taskId: number, options?: { beforeId?: number; limit?: number }) => Promise<LogEvent[]>;
   togglePolicy: (policyId: number) => Promise<void>;
   updatePolicySchedule: (policyId: number, cron: string, naturalLanguage: string) => Promise<void>;
@@ -181,24 +183,6 @@ export function useConsoleData(token: string | null): ConsoleDataState {
 
   // 逐域接线下沉到独立 domain hook：每个 hook 自持 refreshX 与 abort/版本戳逻辑，
   // 并将协调者的 state/setter/helper 透传给既有操作 hook（操作 hook 签名不变）。
-  const nodesDomain = useNodesDomain({
-    token,
-    demoModeEnabled,
-    nodes,
-    setNodes,
-    policies,
-    tasks,
-    setTasks,
-    setAlerts,
-    setSSHKeys,
-    setWarning,
-    inventoryVersionRef,
-    markInventoryMutated,
-    markTasksMutated,
-    ensureDemoWriteAllowed,
-    handleWriteApiError,
-  });
-
   const tasksDomain = useTasksDomain({
     token,
     demoModeEnabled,
@@ -213,13 +197,32 @@ export function useConsoleData(token: string | null): ConsoleDataState {
     handleWriteApiError,
   });
 
+  const nodesDomain = useNodesDomain({
+    token,
+    demoModeEnabled,
+    nodes,
+    setNodes,
+    policies,
+    tasks,
+    setTasks: tasksDomain.setTasksFromSibling,
+    setAlerts,
+    setSSHKeys,
+    setWarning,
+    inventoryVersionRef,
+    markInventoryMutated,
+    markTasksMutated,
+    ensureDemoWriteAllowed,
+    handleWriteApiError,
+  });
+
   const policiesDomain = usePoliciesDomain({
     token,
     policies,
     setPolicies,
-    setTasks,
+    setTasks: tasksDomain.setTasksFromSibling,
     setAlerts,
     markTasksMutated,
+    refreshTasks: tasksDomain.refreshTasks,
     ensureDemoWriteAllowed,
     handleWriteApiError,
   });
@@ -395,6 +398,7 @@ export function useConsoleData(token: string | null): ConsoleDataState {
     tasksLoading: tasksDomain.tasksLoading,
     tasksError: tasksDomain.tasksError,
     tasksLoaded: tasksDomain.tasksLoaded,
+    tasksInventoryComplete: tasksDomain.tasksInventoryComplete,
     alerts: alertsIntegrationsDomain.alerts,
     integrations: alertsIntegrationsDomain.integrations,
     sshKeys,
@@ -434,6 +438,7 @@ export function useConsoleData(token: string | null): ConsoleDataState {
     resumeTask: tasksDomain.resumeTask,
     skipNextTask: tasksDomain.skipNextTask,
     refreshTask: tasksDomain.refreshTask,
+    reloadTaskById: tasksDomain.reloadTaskById,
     fetchTaskLogs: tasksDomain.fetchTaskLogs,
     togglePolicy: policiesDomain.togglePolicy,
     updatePolicySchedule: policiesDomain.updatePolicySchedule,

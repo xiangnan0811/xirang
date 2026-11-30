@@ -196,7 +196,7 @@ func TestTaskHandlerProjectsOnlySafeRsyncVersioningSummary(t *testing.T) {
 		ReasonCode: backupasset.RsyncVersioningReasonUnsupported, CapabilityRevision: 3, TaskRevision: "9007199254740993",
 	}}
 	handler := NewTaskHandler(db, nil).WithRsyncVersioningService(service)
-	router := gin.New()
+	router := withAdminRole(gin.New())
 	router.GET("/tasks/:id", handler.Get)
 
 	response := httptest.NewRecorder()
@@ -258,4 +258,54 @@ func (service *taskRsyncVersioningServiceStub) PrepareRsyncVersioningRollbackFor
 func (service *taskRsyncVersioningServiceStub) RsyncVersioningSummary(_ context.Context, taskID uint) (backupasset.RsyncVersioningSummary, error) {
 	service.summaryTaskID = taskID
 	return service.summaryResult, service.summaryErr
+}
+
+func TestTaskHandlerProjectsRsyncPreviewAndHandlesMissingNodeWithoutPanic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTaskHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}); err != nil {
+		t.Fatal(err)
+	}
+	taskEntity := model.Task{Name: "missing-node-rsync", NodeID: 9999, ExecutorType: "rsync", RsyncSource: "/data/source", RsyncTarget: "/data/legacy", Status: "pending"}
+	if err := db.Create(&taskEntity).Error; err != nil {
+		t.Fatal(err)
+	}
+	service := &taskRsyncVersioningServiceStub{summaryResult: backupasset.RsyncVersioningSummary{
+		Mode: backupasset.PublicationLegacyMutable, State: backupasset.RsyncVersioningLegacy,
+		ReasonCode: backupasset.RsyncVersioningReasonLegacy, CapabilityRevision: 2, TaskRevision: "9007199254740995",
+		LocalVersioningSupported: false,
+		PreviewRecoveryPointID:   strings.Repeat("a", 32),
+		PreviewBrowseState:       "browsable",
+	}}
+	handler := NewTaskHandler(db, nil).WithRsyncVersioningService(service).WithPreviewFeatureLive(func() (bool, error) { return true, nil })
+	router := withAdminRole(gin.New())
+	router.GET("/tasks/:id", handler.Get)
+	router.GET("/tasks", handler.List)
+
+	for _, path := range []string{"/tasks/" + strconv.Itoa(int(taskEntity.ID)), "/tasks"} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("path=%s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+		if !strings.Contains(response.Body.String(), `"preview_browse_state":"browsable"`) ||
+			!strings.Contains(response.Body.String(), `"local_versioning_supported":false`) {
+			t.Fatalf("path=%s missing preview fields in body=%s", path, response.Body.String())
+		}
+	}
+}
+
+func TestTaskRsyncVersioningPreflightMapsConflictTo409(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service := &taskRsyncVersioningServiceStub{preflightErr: backupasset.ErrConflict}
+	handler := NewTaskRsyncVersioningHandler(service)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Params = gin.Params{{Key: "id", Value: "42"}}
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/v1/tasks/42/rsync-versioning/preflights", bytes.NewBufferString(`{"expected_task_revision":"9","requested_mode":"versioned_full_copy"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	handler.CreatePreflight(ctx)
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("preflight conflict status=%d body=%s, want 409", recorder.Code, recorder.Body.String())
+	}
 }

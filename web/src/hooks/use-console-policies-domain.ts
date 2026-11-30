@@ -17,6 +17,7 @@ export type UsePoliciesDomainParams = {
   setTasks: Dispatch<SetStateAction<TaskRecord[]>>;
   setAlerts: Dispatch<SetStateAction<AlertRecord[]>>;
   markTasksMutated: () => void;
+  refreshTasks?: (options?: { force?: boolean }) => Promise<void>;
   ensureDemoWriteAllowed: (action: string) => void;
   handleWriteApiError: (action: string, error: unknown) => void;
 };
@@ -34,6 +35,7 @@ export function usePoliciesDomain({
   setTasks,
   setAlerts,
   markTasksMutated,
+  refreshTasks,
   ensureDemoWriteAllowed,
   handleWriteApiError,
 }: UsePoliciesDomainParams) {
@@ -106,6 +108,7 @@ export function usePoliciesDomain({
     setTasks,
     setAlerts,
     markTasksMutated,
+    refreshTasks,
     ensureDemoWriteAllowed,
     handleWriteApiError,
   });

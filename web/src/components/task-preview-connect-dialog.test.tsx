@@ -2,10 +2,16 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { setLanguage } from "@/i18n";
 import { runAxe } from "@/test/a11y-helpers";
 import type { CatalogStatus, TaskRecord } from "@/types/domain";
 import { TaskPreviewConnectDialog } from "./task-preview-connect-dialog";
+
+function LocationDisplay() {
+  const location = useLocation();
+  return <div data-testid="router-location">{`${location.pathname}${location.search}`}</div>;
+}
 
 const { apiClientMock } = vi.hoisted(() => ({
   apiClientMock: {
@@ -88,20 +94,24 @@ describe("TaskPreviewConnectDialog", () => {
     vi.useRealTimers();
   });
 
-  it("explains the read-only boundary, connects task-only, and opens the exact empty ready point", async () => {
+  it("explains the read-only boundary, connects task-only, auto-navigates when ready, and keeps link fallback", async () => {
     apiClientMock.connectBackupRepository.mockResolvedValue(mutationResult());
     apiClientMock.getRecoveryPointCatalogStatus.mockResolvedValue(catalogStatus());
+    const onConnected = vi.fn();
     const user = userEvent.setup();
 
     render(
-      <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />,
+      <MemoryRouter initialEntries={["/app/tasks"]}>
+        <LocationDisplay />
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" onConnected={onConnected} />
+      </MemoryRouter>,
     );
 
-    expect(screen.getByText(/有界只读探测/)).toBeInTheDocument();
-    expect(screen.getByText(/不会启用多版本，也不会修改或删除备份文件/)).toBeInTheDocument();
-    expect(screen.getByText("确认后将开始只读探测。").closest("[role=status]"))
+    expect(screen.getByText(/1\. 连接存储 → 2\. 扫描文件目录 → 3\. 准备就绪/)).toBeInTheDocument();
+    expect(screen.getByText(/仅只读扫描，不会修改或删除任何备份文件/)).toBeInTheDocument();
+    expect(screen.getByText("点击「开始扫描」后将生成可浏览的文件列表。").closest("[role=status]"))
       .toHaveAttribute("aria-live", "polite");
-    await user.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+    await user.click(screen.getByRole("button", { name: "开始扫描" }));
 
     await waitFor(() => {
       expect(apiClientMock.connectBackupRepository).toHaveBeenCalledWith(
@@ -115,12 +125,26 @@ describe("TaskPreviewConnectDialog", () => {
         expect.any(AbortSignal),
       );
     });
-    expect(await screen.findByText("文件预览已就绪")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "打开文件预览" })).toHaveAttribute(
+    expect(await screen.findByText("文件列表已准备就绪")).toBeInTheDocument();
+    expect(onConnected).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByTestId("router-location")).toHaveTextContent(`/app/backups/data?taskId=7&recoveryPointId=${pointId}`));
+    expect(screen.getByRole("link", { name: "打开文件列表" })).toHaveAttribute(
       "href",
       `/app/backups/data?taskId=7&recoveryPointId=${pointId}`,
     );
     await expect(runAxe(document.body)).resolves.toHaveNoViolations();
+  });
+
+  it("rechecks the live task before connecting", async () => {
+    const user = userEvent.setup();
+    const view = render(<MemoryRouter><TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" /></MemoryRouter>);
+    expect(screen.getByRole("button", { name: "开始扫描" })).toBeEnabled();
+    view.rerender(<MemoryRouter><TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={{ ...task, hasActiveRun: true }} token="token" /></MemoryRouter>);
+    expect(screen.getByRole("button", { name: "开始扫描" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "开始扫描" }));
+    expect(apiClientMock.connectBackupRepository).not.toHaveBeenCalled();
+    view.rerender(<MemoryRouter><TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={{ ...task, archived: true }} token="token" /></MemoryRouter>);
+    expect(screen.getByRole("button", { name: "开始扫描" })).toBeDisabled();
   });
 
   it.each([
@@ -128,7 +152,11 @@ describe("TaskPreviewConnectDialog", () => {
     ["en", "Close"],
   ] as const)("localizes both dialog close controls in %s", async (language, accessibleName) => {
     await setLanguage(language);
-    render(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />);
+    render(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
+    );
 
     expect(screen.getAllByRole("button", { name: accessibleName })).toHaveLength(2);
     await setLanguage("zh");
@@ -137,31 +165,41 @@ describe("TaskPreviewConnectDialog", () => {
   it("fails closed for a blocked Connect result or a missing mutable point", async () => {
     const user = userEvent.setup();
     const { rerender } = render(
-      <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />,
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
     );
     apiClientMock.connectBackupRepository.mockResolvedValueOnce({
       status: "blocked",
       reason: { code: "unknown_internal_state", params: {} },
     });
-    await user.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
-    expect(await screen.findByText("无法安全接入文件预览，请稍后重试或检查任务配置。")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "开始扫描" }));
+    expect(await screen.findByText("暂时无法连接该任务的备份目录，请稍后重试或检查任务配置。")).toBeInTheDocument();
     expect(apiClientMock.getRecoveryPointCatalogStatus).not.toHaveBeenCalled();
 
-    rerender(<TaskPreviewConnectDialog open={false} onOpenChange={vi.fn()} task={task} token="token" />);
-    rerender(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />);
+    rerender(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open={false} onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
+    );
+    rerender(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
+    );
     apiClientMock.connectBackupRepository.mockResolvedValueOnce({
       ...mutationResult(),
       value: { ...mutationResult().value, mutablePoint: null },
     });
-    await user.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
-    expect(await screen.findByText("接入结果未返回可验证的恢复点，请刷新任务后重试。")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "开始扫描" }));
+    expect(await screen.findByText("未找到可浏览的备份内容，请刷新任务后重试。")).toBeInTheDocument();
     expect(apiClientMock.getRecoveryPointCatalogStatus).not.toHaveBeenCalled();
   });
 
   it.each([
-    ["failed", "目录索引失败，请稍后重试。"],
-    ["partial", "目录索引不完整，请稍后重试。"],
-    ["unavailable", "目录索引当前不可用，请稍后重试。"],
+    ["failed", "扫描文件目录失败，请稍后重试。"],
+    ["partial", "文件目录扫描未完整完成，请稍后重试。"],
+    ["unavailable", "文件目录当前暂不可用，请稍后重试。"],
   ] as const)("uses a stable message for %s catalog coverage", async (coverage, message) => {
     apiClientMock.connectBackupRepository.mockResolvedValue(mutationResult());
     apiClientMock.getRecoveryPointCatalogStatus.mockResolvedValue(catalogStatus({
@@ -174,8 +212,12 @@ describe("TaskPreviewConnectDialog", () => {
       contentAvailability: { available: false, reason: null },
     }));
 
-    render(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />);
-    await userEvent.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+    render(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "开始扫描" }));
 
     expect(await screen.findByText(message)).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/catalog_build_failed|provider|database/i);
@@ -184,10 +226,14 @@ describe("TaskPreviewConnectDialog", () => {
   it("uses a stable request failure notice without exposing backend details", async () => {
     apiClientMock.connectBackupRepository.mockRejectedValue(new Error("PRIVATE database connection failed"));
 
-    render(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />);
-    await userEvent.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+    render(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "开始扫描" }));
 
-    expect(await screen.findByText("接入文件预览失败，请稍后重试。")).toBeInTheDocument();
+    expect(await screen.findByText("扫描备份目录失败，请稍后重试。")).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/PRIVATE|database connection failed/i);
   });
 
@@ -200,14 +246,18 @@ describe("TaskPreviewConnectDialog", () => {
       contentAvailability: { available: false, reason: null },
     }));
 
-    render(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />);
-    fireEvent.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+    render(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "开始扫描" }));
     await vi.advanceTimersByTimeAsync(0);
     expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(118_000);
 
-    expect(screen.getByText("目录仍在后台构建，可稍后从任务再次打开。")).toBeInTheDocument();
-    expect(screen.queryByText("目录索引失败，请稍后重试。")).not.toBeInTheDocument();
+    expect(screen.getByText("目录仍在后台扫描，可稍后从任务再次打开。")).toBeInTheDocument();
+    expect(screen.queryByText("扫描文件目录失败，请稍后重试。")).not.toBeInTheDocument();
     expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(60);
     expect(apiClientMock).not.toHaveProperty("disconnectBackupRepository");
   });
@@ -221,19 +271,23 @@ describe("TaskPreviewConnectDialog", () => {
       return new Promise(() => undefined);
     });
 
-    render(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />);
-    fireEvent.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+    render(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "开始扫描" }));
     await vi.advanceTimersByTimeAsync(0);
     expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("接入成功，正在构建文件目录…")).toBeInTheDocument();
+    expect(screen.getByText("已连接存储，正在扫描文件目录…")).toBeInTheDocument();
 
     await vi.advanceTimersByTimeAsync(119_999);
-    expect(screen.getByText("接入成功，正在构建文件目录…")).toBeInTheDocument();
+    expect(screen.getByText("已连接存储，正在扫描文件目录…")).toBeInTheDocument();
     await vi.advanceTimersByTimeAsync(1);
 
     expect(catalogSignal?.aborted).toBe(true);
-    expect(screen.getByText("目录仍在后台构建，可稍后从任务再次打开。")).toBeInTheDocument();
-    expect(screen.queryByText("接入文件预览失败，请稍后重试。")).not.toBeInTheDocument();
+    expect(screen.getByText("目录仍在后台扫描，可稍后从任务再次打开。")).toBeInTheDocument();
+    expect(screen.queryByText("扫描备份目录失败，请稍后重试。")).not.toBeInTheDocument();
   });
 
   it.each(["task", "token"] as const)(
@@ -250,9 +304,11 @@ describe("TaskPreviewConnectDialog", () => {
         });
       });
       const view = render(
-        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token-a" />,
+        <MemoryRouter>
+          <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token-a" />
+        </MemoryRouter>,
       );
-      fireEvent.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+      fireEvent.click(screen.getByRole("button", { name: "开始扫描" }));
       await vi.advanceTimersByTimeAsync(0);
       expect(catalogSignal?.aborted).toBe(false);
       expect(vi.getTimerCount()).toBe(1);
@@ -262,7 +318,9 @@ describe("TaskPreviewConnectDialog", () => {
         : task;
       const nextToken = changedValue === "token" ? "token-b" : "token-a";
       view.rerender(
-        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={nextTask} token={nextToken} />,
+        <MemoryRouter>
+          <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={nextTask} token={nextToken} />
+        </MemoryRouter>,
       );
       await vi.advanceTimersByTimeAsync(0);
       expect(catalogSignal?.aborted).toBe(true);
@@ -270,8 +328,8 @@ describe("TaskPreviewConnectDialog", () => {
 
       resolveCatalog(catalogStatus());
       await vi.advanceTimersByTimeAsync(0);
-      expect(screen.queryByText("文件预览已就绪")).not.toBeInTheDocument();
-      expect(screen.getByText("确认后将开始只读探测。")).toBeInTheDocument();
+      expect(screen.queryByText("文件列表已准备就绪")).not.toBeInTheDocument();
+      expect(screen.getByText("点击「开始扫描」后将生成可浏览的文件列表。")).toBeInTheDocument();
     },
   );
 
@@ -282,8 +340,12 @@ describe("TaskPreviewConnectDialog", () => {
       return new Promise(() => undefined);
     });
     const user = userEvent.setup();
-    const view = render(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />);
-    await user.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+    const view = render(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
+    );
+    await user.click(screen.getByRole("button", { name: "开始扫描" }));
     expect(signal?.aborted).toBe(false);
 
     view.unmount();
@@ -298,19 +360,35 @@ describe("TaskPreviewConnectDialog", () => {
       return new Promise(() => undefined);
     });
     const user = userEvent.setup();
-    const view = render(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token-a" />);
-    await user.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+    const view = render(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token-a" />
+      </MemoryRouter>,
+    );
+    await user.click(screen.getByRole("button", { name: "开始扫描" }));
 
-    view.rerender(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token-b" />);
+    view.rerender(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token-b" />
+      </MemoryRouter>,
+    );
     expect(signals[0].aborted).toBe(true);
-    await user.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+    await user.click(screen.getByRole("button", { name: "开始扫描" }));
 
     const nextTask = { ...task, id: 8, name: "next-rsync", policyName: "next-rsync" };
-    view.rerender(<TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={nextTask} token="token-b" />);
+    view.rerender(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={nextTask} token="token-b" />
+      </MemoryRouter>,
+    );
     expect(signals[1].aborted).toBe(true);
-    await user.click(screen.getByRole("button", { name: "接入或刷新文件预览" }));
+    await user.click(screen.getByRole("button", { name: "开始扫描" }));
 
-    view.rerender(<TaskPreviewConnectDialog open={false} onOpenChange={vi.fn()} task={nextTask} token="token-b" />);
+    view.rerender(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open={false} onOpenChange={vi.fn()} task={nextTask} token="token-b" />
+      </MemoryRouter>,
+    );
     expect(signals[2].aborted).toBe(true);
   });
 });

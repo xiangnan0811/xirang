@@ -222,7 +222,7 @@ func markNoProcessStart(err error) error {
 	return &NoProcessStartError{Err: err}
 }
 
-var progressLinePattern = regexp.MustCompile(`(?i)^\s*[0-9][0-9,]*(?:\.[0-9]+)?\s+([0-9]+)%\s+([0-9][0-9,]*(?:\.[0-9]+)?)([kmgt]?)(?:i?b|b)/s\s+`)
+var progressLinePattern = regexp.MustCompile(`(?i)^\s*[0-9][0-9,]*(?:\.[0-9]+)?(?:[kmgt]i?)?b?\s+([0-9]+)%\s+([0-9][0-9,]*(?:\.[0-9]+)?)([kmgt]?)i?b/s\s+`)
 
 type RsyncExecutor struct {
 	binary string

@@ -8,12 +8,24 @@ type TaskAdvancedProps = {
   draft: TaskDraft;
   setDraft: React.Dispatch<React.SetStateAction<TaskDraft>>;
   isEditing: boolean;
+  saving?: boolean;
   /** Target persisted on the task being edited; the draft value can be changed while editing Rclone. */
   savedTarget?: string;
   managedRclone: boolean;
+  rsyncSourceOptional?: boolean;
+  errors?: { rsyncSource?: string | null };
 };
 
-export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedRclone }: TaskAdvancedProps) {
+export function TaskAdvanced({
+  draft,
+  setDraft,
+  isEditing,
+  saving = false,
+  savedTarget,
+  managedRclone,
+  rsyncSourceOptional = false,
+  errors,
+}: TaskAdvancedProps) {
   const { t } = useTranslation();
 
   return (
@@ -27,6 +39,7 @@ export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedR
             id="task-editor-command"
             placeholder={t("taskCreate.commandPlaceholder")}
             value={draft.command}
+            disabled={saving}
             onChange={(event) =>
               setDraft((prev) => ({ ...prev, command: event.target.value }))
             }
@@ -42,17 +55,25 @@ export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedR
           <div>
             <label htmlFor="task-editor-rsync-source" className="mb-1 block text-sm font-medium">
               {draft.executorType === "rsync"
-                ? t("taskCreate.rsyncSourcePath")
+                ? (rsyncSourceOptional ? t("taskCreate.rsyncSourcePath") : t("taskCreate.rsyncSourcePathRequired"))
                 : t("taskCreate.sourcePath")}
             </label>
             <Input
               id="task-editor-rsync-source"
               placeholder="/data/source"
               value={draft.rsyncSource}
+              disabled={saving}
               onChange={(event) =>
                 setDraft((prev) => ({ ...prev, rsyncSource: event.target.value }))
               }
+              aria-invalid={draft.executorType === "rsync" && errors?.rsyncSource ? true : undefined}
+              aria-describedby={draft.executorType === "rsync" && errors?.rsyncSource ? "task-editor-rsync-source-error" : undefined}
             />
+            {draft.executorType === "rsync" && errors?.rsyncSource ? (
+              <p id="task-editor-rsync-source-error" role="alert" className="mt-1 text-xs text-destructive">
+                {errors.rsyncSource}
+              </p>
+            ) : null}
           </div>
           <div className="glass-panel rounded-md px-3 py-2 text-sm">
             <span className="font-medium text-muted-foreground">
@@ -80,6 +101,7 @@ export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedR
                 id="task-editor-rclone-source"
                 placeholder="/data/source"
                 value={draft.rsyncSource}
+                disabled={saving}
                 onChange={(event) =>
                   setDraft((prev) => ({ ...prev, rsyncSource: event.target.value }))
                 }
@@ -94,6 +116,7 @@ export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedR
                   id="task-editor-rsync-target"
                   placeholder="s3:my-bucket/backups"
                   value={draft.rsyncTarget}
+                  disabled={saving}
                   onChange={(event) =>
                     setDraft((prev) => ({ ...prev, rsyncTarget: event.target.value }))
                   }
@@ -113,6 +136,7 @@ export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedR
                   id="task-editor-rclone-bwlimit"
                   placeholder={t("taskCreate.bwLimitPlaceholder")}
                   value={draft.rcloneBandwidthLimit}
+                  disabled={saving}
                   onChange={(event) =>
                     setDraft((prev) => ({ ...prev, rcloneBandwidthLimit: event.target.value }))
                   }
@@ -129,6 +153,7 @@ export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedR
                   max={32}
                   placeholder={t("taskCreate.concurrencyPlaceholder")}
                   value={draft.rcloneTransfers}
+                  disabled={saving}
                   onChange={(event) =>
                     setDraft((prev) => ({ ...prev, rcloneTransfers: event.target.value }))
                   }
@@ -153,6 +178,7 @@ export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedR
                 ? t("taskCreate.resticPasswordKeepPlaceholder")
                 : t("taskCreate.resticPassword")}
               value={draft.resticPassword}
+              disabled={saving}
               onChange={(event) =>
                 setDraft((prev) => ({ ...prev, resticPassword: event.target.value }))
               }
@@ -169,9 +195,10 @@ export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedR
             </label>
             <textarea
               id="task-editor-restic-excludes"
-              className="glass-panel w-full min-h-[72px] resize-none rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
+              className="glass-panel w-full min-h-[72px] resize-none rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
               placeholder={"*.log\n/tmp\n/proc"}
               value={draft.resticExcludePatterns}
+              disabled={saving}
               onChange={(event) =>
                 setDraft((prev) => ({ ...prev, resticExcludePatterns: event.target.value }))
               }
@@ -185,6 +212,7 @@ export function TaskAdvanced({ draft, setDraft, isEditing, savedTarget, managedR
               id="task-editor-restic-repository-version"
               containerClassName="w-full"
               value={draft.resticRepositoryVersion}
+              disabled={saving}
               onChange={(event) => {
                 const value = event.target.value;
                 if (value !== "" && value !== "1" && value !== "2") {

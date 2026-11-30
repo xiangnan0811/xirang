@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getLanguage, setLanguage, type SupportedLanguage } from "@/i18n";
-import { cronTimezoneNoteKey, cronToNatural, nextRunPreview } from "./cron-utils";
+import { buildCronExpression, cronTimezoneNoteKey, cronToNatural, nextRunPreview, parseCronBuilderState } from "./cron-utils";
 
 const fallback = (cron: string) => `By expression ${cron}`;
 
@@ -82,8 +82,38 @@ describe("cronToNatural", () => {
     await setLanguage("zh");
     expect(cronToNatural("0 2 * * *")).toBe("每天 02:00 执行");
     expect(cronToNatural("7 * * * *")).toBe("每小时第 7 分钟");
+    expect(cronToNatural("0 9 * * 5")).toBe("每周五 09:00 执行");
+    expect(cronToNatural("15 8 * * 1,3,5")).toBe("每周一、周三、周五 08:15 执行");
+    expect(cronToNatural("*/10 * * * 6,0")).toBe("每周六、周日 每 10 分钟执行一次");
     await setLanguage("en");
     expect(cronToNatural("0 2 * * *")).toBe("Daily at 02:00");
+  });
+});
+
+describe("parseCronBuilderState", () => {
+  it.each([
+    ["*/15 * * * *", { scheduleType: "minutes", minutesInterval: "15" }],
+    ["30 */5 * * *", { scheduleType: "hours", hoursInterval: "5", hoursMinute: "30" }],
+    ["0 2 * * *", { scheduleType: "daily", time: "02:00" }],
+    ["15 8 * * 1,3,5", { scheduleType: "weekly", weekdays: ["1", "3", "5"], time: "08:15" }],
+    ["0 2 15 * *", { scheduleType: "monthly", dayOfMonth: "15", time: "02:00" }],
+  ])("parses deterministic %s into builder tab", (cron, expected) => {
+    expect(parseCronBuilderState(cron)).toEqual(expected);
+  });
+
+  it.each([
+    "* * * * *",
+    "0-10 * * * *",
+    "0,30 * * * *",
+    "0 2 * * 1-5",
+    "0 2 * * MON",
+    "0 2 1-15 * *",
+    "@daily",
+    "TZ=UTC 0 2 * * *",
+    "CRON_TZ=Asia/Shanghai 0 2 * * *",
+    "0 0 2 * * *",
+  ])("falls back %s to custom without altering expression", (cron) => {
+    expect(parseCronBuilderState(cron)).toEqual({ scheduleType: "custom" });
   });
 });
 
@@ -275,5 +305,19 @@ describe("nextRunPreview", () => {
     );
     expect(nextRunPreview("0 */5 * * *", viaLocal)).toEqual(nextRunPreview("0 */5 * * *", new Date(instant)));
     expect(nextRunPreview("0 */5 * * *", viaLocal)).toEqual(estimated("2026-10-15T15:00:00Z"));
+  });
+
+  it("never widens weekly schedule with empty weekdays to wildcard *", () => {
+    expect(
+      buildCronExpression({
+        scheduleType: "weekly",
+        minutesInterval: "30",
+        hoursInterval: "2",
+        hoursMinute: "0",
+        time: "02:00",
+        weekdays: [],
+        dayOfMonth: "1",
+      }),
+    ).toBeNull();
   });
 });

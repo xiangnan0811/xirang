@@ -84,5 +84,5 @@ test("authenticates through the Vite proxy and renders the real task inventory",
   expect(tasksPayload).toMatchObject({ code: 200, data: [], total: 0 });
 
   await expect(page.locator("#main-content h1")).toHaveText("Tasks");
-  await expect(page.locator("#main-content")).toContainText("0 tasks");
+  await expect(page.locator("#main-content").getByText("Total 0", { exact: true })).toBeVisible();
 });

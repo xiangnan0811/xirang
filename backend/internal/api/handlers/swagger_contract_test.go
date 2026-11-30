@@ -25,10 +25,11 @@ type generatedSwaggerContractDocument struct {
 	Paths map[string]map[string]struct {
 		Description string `json:"description"`
 		Parameters  []struct {
-			Name     string `json:"name"`
-			In       string `json:"in"`
-			Type     string `json:"type"`
-			Required bool   `json:"required"`
+			Name     string                         `json:"name"`
+			In       string                         `json:"in"`
+			Type     string                         `json:"type"`
+			Required bool                           `json:"required"`
+			Schema   generatedSwaggerContractSchema `json:"schema"`
 		} `json:"parameters"`
 		Responses map[string]struct {
 			Schema generatedSwaggerContractSchema `json:"schema"`
@@ -248,4 +249,88 @@ func generatedSwaggerDataRef(schema generatedSwaggerContractSchema) string {
 		}
 	}
 	return ""
+}
+
+func TestGeneratedSwaggerIncludesSafeRsyncVersioningSummaryContract(t *testing.T) {
+	var document generatedSwaggerContractDocument
+	if err := json.Unmarshal([]byte(docs.SwaggerInfo.ReadDoc()), &document); err != nil {
+		t.Fatalf("decode generated Swagger: %v", err)
+	}
+	const summaryDefKey = "xirang_backend_internal_backupasset.RsyncVersioningSummary"
+	def, ok := document.Definitions[summaryDefKey]
+	if !ok {
+		t.Fatalf("missing swagger definition %q", summaryDefKey)
+	}
+	localProp, ok := def.Properties["local_versioning_supported"]
+	if !ok || localProp.Type != "boolean" {
+		t.Fatalf("%s.local_versioning_supported = %+v, want boolean", summaryDefKey, localProp)
+	}
+	if !slices.Contains(def.Required, "local_versioning_supported") {
+		t.Error("local_versioning_supported must always be present")
+	}
+	if got := def.Properties["preview_browse_state"].Enum; !slices.Equal(got, []string{"browsable", "indexing"}) {
+		t.Errorf("preview_browse_state enum=%v", got)
+	}
+	for _, field := range []string{"preview_recovery_point_id", "preview_browse_state"} {
+		prop, ok := def.Properties[field]
+		if !ok || prop.Type != "string" {
+			t.Fatalf("%s.%s = %+v, want string", summaryDefKey, field, prop)
+		}
+		if slices.Contains(def.Required, field) {
+			t.Errorf("%s.%s must remain optional", summaryDefKey, field)
+		}
+	}
+	for propName := range def.Properties {
+		lower := strings.ToLower(propName)
+		for _, forbidden := range []string{"path", "locator", "secret", "credential", "proof"} {
+			if strings.Contains(lower, forbidden) {
+				t.Errorf("%s exposes forbidden field %q", summaryDefKey, propName)
+			}
+		}
+	}
+}
+
+func TestGeneratedSwaggerTaskActivityRestoreAndPauseContracts(t *testing.T) {
+	var document generatedSwaggerContractDocument
+	if err := json.Unmarshal([]byte(docs.SwaggerInfo.ReadDoc()), &document); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"taskRequest", "TaskUpdateRequestSchema"} {
+		def := document.Definitions["internal_api_handlers."+name]
+		cron := def.Properties["cron_spec"]
+		if cron.Type != "string" || slices.Contains(def.Required, "cron_spec") || !strings.Contains(cron.Description, "empty") {
+			t.Errorf("%s cron_spec=%+v required=%v", name, cron, def.Required)
+		}
+	}
+	activity := document.Definitions["internal_api_handlers.taskResponse"].Properties["has_active_run"]
+	if activity.Type != "boolean" || !strings.Contains(activity.Description, "list") {
+		t.Errorf("has_active_run=%+v", activity)
+	}
+	for _, tc := range []struct{ path, definition string }{
+		{"/tasks/{id}/restore", "RestoreTaskRequest"},
+		{"/tasks/{id}/pause", "TaskPauseRequest"},
+	} {
+		operation := document.Paths[tc.path]["post"]
+		found := false
+		for _, parameter := range operation.Parameters {
+			if parameter.In == "body" {
+				found = true
+				if parameter.Required || parameter.Schema.Ref != "#/definitions/internal_api_handlers."+tc.definition {
+					t.Errorf("%s body parameter=%+v", tc.path, parameter)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s missing body schema", tc.path)
+		}
+	}
+	restore := document.Definitions["internal_api_handlers.RestoreTaskRequest"]
+	if restore.Properties["target_path"].Type != "string" || slices.Contains(restore.Required, "target_path") || !strings.Contains(document.Paths["/tasks/{id}/restore"]["post"].Description, "1 MiB") {
+		t.Errorf("restore schema=%+v", restore)
+	}
+	for _, status := range []string{"404", "409", "500", "503"} {
+		if _, ok := document.Paths["/tasks/{id}/pause"]["post"].Responses[status]; !ok {
+			t.Errorf("pause missing %s", status)
+		}
+	}
 }

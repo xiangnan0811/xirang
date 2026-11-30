@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, type RenderResult } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-import { mapRclonePreflightResult } from "@/lib/api/tasks-api";
+import { mapRclonePreflightResult } from "@/lib/api/task-response-mappers";
 import { runAxe } from "@/test/a11y-helpers";
 import { ApiError } from "@/lib/api/core";
 import { formatTime } from "@/lib/date-utils";
@@ -36,7 +36,7 @@ const { apiClientMock, authRef } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/lib/api/client", () => ({ apiClient: apiClientMock }));
+vi.mock("@/lib/api/task-versioning-api", () => ({ createTaskVersioningApi: () => apiClientMock }));
 vi.mock("@/context/auth-context.hooks", () => ({
   useAuth: () => authRef.current,
 }));
@@ -176,13 +176,13 @@ describe("TaskRcloneVersioningDialog", () => {
       <TaskRcloneVersioningDialog open onOpenChange={vi.fn()} task={task} token="token" onUpdated={onUpdated} />,
     );
 
-    expect(screen.getByRole("radio", { name: "可移植前缀" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "按目录保留历史版本" })).toBeChecked();
     await user.type(screen.getByLabelText("Remote 名称"), "archive");
     await user.type(screen.getByLabelText("受管根目录"), "archive:managed/v1");
-    fireEvent.change(screen.getByLabelText("Rclone 配置"), {
+    fireEvent.change(screen.getByLabelText("Rclone 配置内容"), {
       target: { value: "[archive]\ntype = s3\nsecret = FAKE_SECRET_FOR_TEST_ONLY" },
     });
-    await user.click(screen.getByRole("button", { name: "保存 Portable 绑定" }));
+    await user.click(screen.getByRole("button", { name: "保存配置" }));
 
     await waitFor(() => {
       expect(apiClientMock.setRclonePortableBinding).toHaveBeenCalledWith("token", 17, {
@@ -194,7 +194,7 @@ describe("TaskRcloneVersioningDialog", () => {
         boundConfig: "[archive]\ntype = s3\nsecret = FAKE_SECRET_FOR_TEST_ONLY",
       });
     });
-    expect(screen.getByLabelText("Rclone 配置")).toHaveValue("");
+    expect(screen.getByLabelText("Rclone 配置内容")).toHaveValue("");
 
     await user.click(screen.getByRole("button", { name: "运行预检" }));
     await waitFor(() => {
@@ -204,7 +204,7 @@ describe("TaskRcloneVersioningDialog", () => {
       });
     });
     expect(screen.getByRole("radio", { name: "从下一次成功运行开始" })).toBeChecked();
-    await user.click(screen.getByRole("radio", { name: "导入当前基线" }));
+    await user.click(screen.getByRole("radio", { name: "导入当前备份作为基线" }));
     await user.click(screen.getByRole("checkbox"));
     await user.click(screen.getByRole("radio", { name: "从下一次成功运行开始" }));
     expect(screen.getByRole("button", { name: "启用版本化" })).toBeEnabled();
@@ -261,19 +261,19 @@ describe("TaskRcloneVersioningDialog", () => {
     );
 
     await user.click(screen.getByRole("radio", { name: "AWS S3 原生版本" }));
-    await user.click(screen.getByRole("button", { name: "生成 External ID" }));
+    await user.click(screen.getByRole("button", { name: "生成外部校验 ID" }));
     expect(await screen.findByDisplayValue("xirang-dddddddddddddddddddddddddddddddd")).toHaveAttribute("readonly");
 
     await user.type(screen.getByLabelText("区域"), "us-east-1");
     await user.type(screen.getByLabelText("存储桶"), "private-bucket");
     await user.type(screen.getByLabelText("受管前缀"), "managed/v1/");
     await user.type(screen.getByLabelText("角色 ARN"), "arn:aws:iam::123456789012:role/xirang-rclone");
-    await user.selectOptions(screen.getByLabelText("凭据来源"), "static_sts_bootstrap");
+    await user.selectOptions(screen.getByLabelText("凭据获取方式"), "static_sts_bootstrap");
     await user.type(screen.getByLabelText("访问密钥 ID"), "FAKE_ACCESS_KEY_FOR_TEST_ONLY");
     await user.type(screen.getByLabelText("访问密钥 Secret"), "FAKE_SECRET_KEY_FOR_TEST_ONLY");
     await user.selectOptions(screen.getByLabelText("加密方式"), "sse_kms_cmk");
     await user.type(screen.getByLabelText("KMS 密钥 ARN"), "arn:aws:kms:us-east-1:123456789012:key/FAKE-KMS-FOR-TEST-ONLY");
-    await user.click(screen.getByRole("button", { name: "保存 Native 绑定" }));
+    await user.click(screen.getByRole("button", { name: "保存 AWS 配置" }));
 
     await waitFor(() => expect(apiClientMock.setRcloneNativeBinding).toHaveBeenCalledTimes(1));
     expect(screen.getByLabelText("访问密钥 ID")).toHaveValue("");
@@ -299,7 +299,7 @@ describe("TaskRcloneVersioningDialog", () => {
     render(
       <TaskRcloneVersioningDialog open onOpenChange={vi.fn()} task={managedTask} token="token" onUpdated={vi.fn()} />,
     );
-    await user.click(screen.getByRole("button", { name: "清理回退" }));
+    await user.click(screen.getByRole("button", { name: "直接回退" }));
     await waitFor(() => {
       expect(apiClientMock.cleanRollbackRcloneVersioning).toHaveBeenCalledWith("token", 17, {
         expectedTaskRevision: "9007199254740998",
@@ -319,7 +319,7 @@ describe("TaskRcloneVersioningDialog", () => {
       />,
     );
 
-    expect(screen.getByText("当前配置已被安全阻止")).toBeInTheDocument();
+    expect(screen.getByText("当前配置已被安全拦截")).toBeInTheDocument();
     await expect(runAxe(document.body)).resolves.toHaveNoViolations();
   });
 
@@ -342,7 +342,7 @@ describe("TaskRcloneVersioningDialog", () => {
     const { rerender } = render(
       <TaskRcloneVersioningDialog open onOpenChange={vi.fn()} task={task} token="token" onUpdated={vi.fn()} />,
     );
-    const portable = screen.getByRole("radio", { name: "可移植前缀" });
+    const portable = screen.getByRole("radio", { name: "按目录保留历史版本" });
     portable.focus();
     await user.keyboard("{ArrowRight}");
     expect(screen.getByRole("radio", { name: "AWS S3 原生版本" })).toHaveFocus();
@@ -351,13 +351,13 @@ describe("TaskRcloneVersioningDialog", () => {
       <TaskRcloneVersioningDialog open onOpenChange={vi.fn()} task={nativeTask} token="token" onUpdated={vi.fn()} />,
     );
     expect(screen.getByText("凭据有效期")).toBeInTheDocument();
-    expect(screen.getByText("KMS 状态")).toBeInTheDocument();
+    expect(screen.getByText("KMS 密钥状态")).toBeInTheDocument();
     expect(screen.getByText("历史读取密钥")).toBeInTheDocument();
     expect(screen.getByText("2 个")).toBeInTheDocument();
-    expect(screen.getByText("回退定位器")).toBeInTheDocument();
+    expect(screen.getByText("原路径记录")).toBeInTheDocument();
     expect(screen.getByText("已保留")).toBeInTheDocument();
-    expect(screen.getByText("安全原因")).toBeInTheDocument();
-    expect(screen.getByText("绑定、能力和验证条件已就绪。")).toBeInTheDocument();
+    expect(screen.getByText("状态说明")).toBeInTheDocument();
+    expect(screen.getByText("配置、权限与校验条件均已就绪。")).toBeInTheDocument();
   });
 
   function createDeferred<T>() {
@@ -382,8 +382,8 @@ describe("TaskRcloneVersioningDialog", () => {
     apiClientMock.createRclonePortableBindingSetup.mockReturnValueOnce(setup.promise);
     fireEvent.change(screen.getByLabelText("Remote 名称"), { target: { value: "archive" } });
     fireEvent.change(screen.getByLabelText("受管根目录"), { target: { value: "archive:managed/v1" } });
-    fireEvent.change(screen.getByLabelText("Rclone 配置"), { target: { value: "[archive]\ntype = s3\nsecret = late" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存 Portable 绑定" }));
+    fireEvent.change(screen.getByLabelText("Rclone 配置内容"), { target: { value: "[archive]\ntype = s3\nsecret = late" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     await waitFor(() => expect(apiClientMock.createRclonePortableBindingSetup).toHaveBeenCalledTimes(calls + 1));
     return setup;
   }
@@ -399,8 +399,8 @@ describe("TaskRcloneVersioningDialog", () => {
     render(<StrictMode>{dialogElement(true, "token", onUpdated)}</StrictMode>);
     fireEvent.change(screen.getByLabelText("Remote 名称"), { target: { value: "archive" } });
     fireEvent.change(screen.getByLabelText("受管根目录"), { target: { value: "archive:managed/v1" } });
-    fireEvent.change(screen.getByLabelText("Rclone 配置"), { target: { value: "[archive]\ntype = s3\n" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存 Portable 绑定" }));
+    fireEvent.change(screen.getByLabelText("Rclone 配置内容"), { target: { value: "[archive]\ntype = s3\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     await waitFor(() => expect(apiClientMock.setRclonePortableBinding).toHaveBeenCalledTimes(1));
     expect(onUpdated).toHaveBeenCalledTimes(1);
   });
@@ -410,8 +410,8 @@ describe("TaskRcloneVersioningDialog", () => {
     render(dialogElement(true, "token", vi.fn()));
     fireEvent.change(screen.getByLabelText("Remote 名称"), { target: { value: "archive" } });
     fireEvent.change(screen.getByLabelText("受管根目录"), { target: { value: "archive:managed/v1" } });
-    fireEvent.change(screen.getByLabelText("Rclone 配置"), { target: { value: "[archive]\ntype = s3\n" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存 Portable 绑定" }));
+    fireEvent.change(screen.getByLabelText("Rclone 配置内容"), { target: { value: "[archive]\ntype = s3\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     expect(apiClientMock.createRclonePortableBindingSetup).not.toHaveBeenCalled();
   });
 
@@ -430,7 +430,7 @@ describe("TaskRcloneVersioningDialog", () => {
 
     expect(apiClientMock.setRclonePortableBinding).not.toHaveBeenCalled();
     expect(onUpdated).not.toHaveBeenCalled();
-    expect(screen.queryByText("版本化操作未完成，请刷新后重试。")).not.toBeInTheDocument();
+    expect(screen.queryByText("版本化操作未能完成，请刷新后重试。")).not.toBeInTheDocument();
   });
 
   it("does not publish portable binding after close, reopen, or unmount", async () => {
@@ -493,7 +493,7 @@ describe("TaskRcloneVersioningDialog", () => {
 
   function expectNoMigrationChoices() {
     expect(screen.queryByRole("radio", { name: "从下一次成功运行开始" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("radio", { name: "导入当前基线" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "导入当前备份作为基线" })).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
   }
 
@@ -525,7 +525,7 @@ describe("TaskRcloneVersioningDialog", () => {
     const confirm = await screen.findByRole("button", { name: "确认续期" });
     expect(confirm).toBeEnabled();
     expect(screen.queryByRole("button", { name: "启用版本化" })).not.toBeInTheDocument();
-    expect(screen.getByText("待确认续期，当前授权尚未延长")).toBeInTheDocument();
+    expect(screen.getByText("等待确认续期，当前授权尚未延长")).toBeInTheDocument();
     expectNoMigrationChoices();
 
     await user.click(confirm);
@@ -539,7 +539,7 @@ describe("TaskRcloneVersioningDialog", () => {
     expect(apiClientMock.activateRcloneVersioning).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(onUpdated).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("button", { name: "确认续期" })).not.toBeInTheDocument();
-    expect(screen.queryByText("待确认续期，当前授权尚未延长")).not.toBeInTheDocument();
+    expect(screen.queryByText("等待确认续期，当前授权尚未延长")).not.toBeInTheDocument();
   });
 
   it("submits first_new_point for renewal even after an earlier activation ticket chose an imported baseline", async () => {
@@ -554,7 +554,7 @@ describe("TaskRcloneVersioningDialog", () => {
     render(renewalDialog({ onUpdated: vi.fn().mockResolvedValue(undefined) }));
 
     await user.click(screen.getByRole("button", { name: "运行预检" }));
-    await user.click(await screen.findByRole("radio", { name: "导入当前基线" }));
+    await user.click(await screen.findByRole("radio", { name: "导入当前备份作为基线" }));
     await user.click(screen.getByRole("checkbox"));
     await user.click(screen.getByRole("button", { name: "运行预检" }));
 
@@ -611,7 +611,7 @@ describe("TaskRcloneVersioningDialog", () => {
     await user.click(screen.getByRole("button", { name: "运行预检" }));
     await screen.findByRole("button", { name: "确认续期" });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    const reason = screen.getByText("安全原因").nextElementSibling?.textContent ?? "";
+    const reason = screen.getByText("状态说明").nextElementSibling?.textContent ?? "";
     expect(reason).not.toBe("");
     expect(screen.getAllByRole("status").some((element) => element.textContent?.includes(reason))).toBe(true);
 
@@ -686,7 +686,7 @@ describe("TaskRcloneVersioningDialog", () => {
     });
 
     expect(screen.queryByRole("button", { name: "确认续期" })).not.toBeInTheDocument();
-    expect(screen.queryByText("待确认续期，当前授权尚未延长")).not.toBeInTheDocument();
+    expect(screen.queryByText("等待确认续期，当前授权尚未延长")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "启用版本化" })).toBeDisabled();
     expect(apiClientMock.activateRcloneVersioning).not.toHaveBeenCalled();
     expect(onUpdated).not.toHaveBeenCalled();
@@ -712,7 +712,7 @@ describe("TaskRcloneVersioningDialog", () => {
 
     expect(onUpdated).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "确认续期" })).not.toBeInTheDocument();
-    expect(screen.queryByText("版本化操作未完成，请刷新后重试。")).not.toBeInTheDocument();
+    expect(screen.queryByText("版本化操作未能完成，请刷新后重试。")).not.toBeInTheDocument();
   });
 
   it("does not surface a late renewal confirmation failure after the token changes", async () => {
@@ -731,7 +731,7 @@ describe("TaskRcloneVersioningDialog", () => {
     });
 
     expect(onUpdated).not.toHaveBeenCalled();
-    expect(screen.queryByText("版本化操作未完成，请刷新后重试。")).not.toBeInTheDocument();
+    expect(screen.queryByText("版本化操作未能完成，请刷新后重试。")).not.toBeInTheDocument();
     expect(document.body).not.toHaveTextContent("late renewal failure");
   });
 
@@ -745,7 +745,7 @@ describe("TaskRcloneVersioningDialog", () => {
     await expect(runAxe(document.body)).resolves.toHaveNoViolations();
   });
 
-  const admissionBlockedText = "受管发布准入当前被安全阻止。";
+  const admissionBlockedText = "当前不满足安全条件，操作已被拦截。";
   const portableSetupId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const nativeSetupId = "cccccccccccccccccccccccccccccccc";
   const nativeExternalId = "xirang-dddddddddddddddddddddddddddddddd";
@@ -765,7 +765,7 @@ describe("TaskRcloneVersioningDialog", () => {
   function fillPortableFields() {
     fireEvent.change(screen.getByLabelText("Remote 名称"), { target: { value: "archive" } });
     fireEvent.change(screen.getByLabelText("受管根目录"), { target: { value: "archive:managed/v2" } });
-    fireEvent.change(screen.getByLabelText("Rclone 配置"), { target: { value: replacementConfig } });
+    fireEvent.change(screen.getByLabelText("Rclone 配置内容"), { target: { value: replacementConfig } });
   }
 
   function fillNativeFields() {
@@ -773,7 +773,7 @@ describe("TaskRcloneVersioningDialog", () => {
     fireEvent.change(screen.getByLabelText("存储桶"), { target: { value: "private-bucket" } });
     fireEvent.change(screen.getByLabelText("受管前缀"), { target: { value: "managed/v2/" } });
     fireEvent.change(screen.getByLabelText("角色 ARN"), { target: { value: "arn:aws:iam::123456789012:role/xirang-rclone" } });
-    fireEvent.change(screen.getByLabelText("凭据来源"), { target: { value: "static_sts_bootstrap" } });
+    fireEvent.change(screen.getByLabelText("凭据获取方式"), { target: { value: "static_sts_bootstrap" } });
     fireEvent.change(screen.getByLabelText("访问密钥 ID"), { target: { value: "FAKE_ACCESS_KEY_FOR_TEST_ONLY" } });
     fireEvent.change(screen.getByLabelText("访问密钥 Secret"), { target: { value: "FAKE_SECRET_KEY_FOR_TEST_ONLY" } });
   }
@@ -795,7 +795,7 @@ describe("TaskRcloneVersioningDialog", () => {
     render(candidateDialog(portableCandidateTask, onUpdated));
 
     fillPortableFields();
-    fireEvent.click(screen.getByRole("button", { name: "保存 Portable 绑定" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
 
     await waitFor(() => {
       expect(apiClientMock.setRclonePortableBinding).toHaveBeenCalledWith("token", 17, {
@@ -813,7 +813,7 @@ describe("TaskRcloneVersioningDialog", () => {
     await waitFor(() => expect(onUpdated).toHaveBeenCalledTimes(1));
     expect(apiClientMock.createRcloneVersioningPreflight).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.getByRole("button", { name: "运行预检" })).toBeEnabled());
-    expect(screen.getByLabelText("Rclone 配置")).toHaveValue("");
+    expect(screen.getByLabelText("Rclone 配置内容")).toHaveValue("");
   });
 
   it("replaces a native candidate with the stored setup task revision and base revision", async () => {
@@ -827,13 +827,13 @@ describe("TaskRcloneVersioningDialog", () => {
     apiClientMock.setRcloneNativeBinding.mockResolvedValue(nativeCandidateSummary);
     render(candidateDialog(nativeCandidateTask, onUpdated));
 
-    fireEvent.click(screen.getByRole("button", { name: "生成 External ID" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成外部校验 ID" }));
     expect(await screen.findByDisplayValue(nativeExternalId)).toHaveAttribute("readonly");
     expect(apiClientMock.createRcloneNativeBindingSetup).toHaveBeenCalledWith("token", 17, {
       expectedTaskRevision: "9007199254741020",
     });
     fillNativeFields();
-    fireEvent.click(screen.getByRole("button", { name: "保存 Native 绑定" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存 AWS 配置" }));
 
     await waitFor(() => {
       expect(apiClientMock.setRcloneNativeBinding).toHaveBeenCalledWith("token", 17, {
@@ -855,7 +855,7 @@ describe("TaskRcloneVersioningDialog", () => {
     });
     await waitFor(() => expect(onUpdated).toHaveBeenCalledTimes(1));
     expect(screen.queryByDisplayValue(nativeExternalId)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "保存 Native 绑定" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存 AWS 配置" })).toBeDisabled();
     expect(apiClientMock.createRcloneVersioningPreflight).not.toHaveBeenCalled();
   });
 
@@ -877,23 +877,23 @@ describe("TaskRcloneVersioningDialog", () => {
     render(candidateDialog(portableCandidateTask, onUpdated));
 
     fillPortableFields();
-    fireEvent.click(screen.getByRole("button", { name: "保存 Portable 绑定" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
 
     expect(await screen.findByText(admissionBlockedText)).toBeInTheDocument();
     expect(apiClientMock.setRclonePortableBinding).not.toHaveBeenCalled();
     expect(onUpdated).not.toHaveBeenCalled();
-    expect(screen.getByLabelText("Rclone 配置")).toHaveValue("");
+    expect(screen.getByLabelText("Rclone 配置内容")).toHaveValue("");
   });
 
   it.each(unusableSetups)("never offers native binding for %s", async (_label, setup) => {
     apiClientMock.createRcloneNativeBindingSetup.mockResolvedValue(setup());
     render(candidateDialog(nativeCandidateTask));
 
-    fireEvent.click(screen.getByRole("button", { name: "生成 External ID" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成外部校验 ID" }));
 
     expect(await screen.findByText(admissionBlockedText)).toBeInTheDocument();
     expect(screen.queryByDisplayValue(nativeExternalId)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "保存 Native 绑定" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存 AWS 配置" })).toBeDisabled();
     expect(apiClientMock.setRcloneNativeBinding).not.toHaveBeenCalled();
   });
 
@@ -909,16 +909,16 @@ describe("TaskRcloneVersioningDialog", () => {
     });
     render(candidateDialog(nativeCandidateTask));
 
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "生成 External ID" })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "生成外部校验 ID" })); });
     expect(screen.getByDisplayValue(nativeExternalId)).toBeInTheDocument();
     fillNativeFields();
     vi.setSystemTime(now.getTime() + 60_001);
-    fireEvent.click(screen.getByRole("button", { name: "保存 Native 绑定" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存 AWS 配置" }));
 
     expect(apiClientMock.setRcloneNativeBinding).not.toHaveBeenCalled();
     expect(screen.getByText(admissionBlockedText)).toBeInTheDocument();
     expect(screen.queryByDisplayValue(nativeExternalId)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "保存 Native 绑定" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存 AWS 配置" })).toBeDisabled();
   });
 
   it("rejects a native setup after the dialog's Task CAS moves on", async () => {
@@ -936,13 +936,13 @@ describe("TaskRcloneVersioningDialog", () => {
     });
     render(candidateDialog(nativeCandidateTask));
 
-    fireEvent.click(screen.getByRole("button", { name: "生成 External ID" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成外部校验 ID" }));
     await screen.findByDisplayValue(nativeExternalId);
     fireEvent.click(screen.getByRole("button", { name: "运行预检" }));
     await waitFor(() => expect(apiClientMock.createRcloneVersioningPreflight).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByRole("button", { name: "运行预检" })).toBeEnabled());
     fillNativeFields();
-    fireEvent.click(screen.getByRole("button", { name: "保存 Native 绑定" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存 AWS 配置" }));
 
     expect(await screen.findByText(admissionBlockedText)).toBeInTheDocument();
     expect(apiClientMock.setRcloneNativeBinding).not.toHaveBeenCalled();
@@ -958,7 +958,7 @@ describe("TaskRcloneVersioningDialog", () => {
     });
     const view = render(candidateDialog(nativeCandidateTask));
 
-    fireEvent.click(screen.getByRole("button", { name: "生成 External ID" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成外部校验 ID" }));
     await screen.findByDisplayValue(nativeExternalId);
     view.rerender(candidateDialog({
       ...nativeCandidateTask,
@@ -966,7 +966,7 @@ describe("TaskRcloneVersioningDialog", () => {
     }));
 
     expect(screen.queryByDisplayValue(nativeExternalId)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "保存 Native 绑定" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存 AWS 配置" })).toBeDisabled();
     expect(apiClientMock.setRcloneNativeBinding).not.toHaveBeenCalled();
   });
 
@@ -991,7 +991,7 @@ describe("TaskRcloneVersioningDialog", () => {
     apiClientMock.createRcloneNativeBindingSetup.mockReturnValueOnce(pending.promise);
     const view = render(renewalDialog({ onUpdated, taskRecord: nativeCandidateTask }));
 
-    fireEvent.click(screen.getByRole("button", { name: "生成 External ID" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成外部校验 ID" }));
     await waitFor(() => expect(apiClientMock.createRcloneNativeBindingSetup).toHaveBeenCalledTimes(1));
     changeIdentity(view, change, onUpdated, nativeCandidateTask);
     await act(async () => {
@@ -999,7 +999,7 @@ describe("TaskRcloneVersioningDialog", () => {
     });
 
     expect(screen.queryByDisplayValue(nativeExternalId)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "保存 Native 绑定" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存 AWS 配置" })).toBeDisabled();
     expect(apiClientMock.setRcloneNativeBinding).not.toHaveBeenCalled();
   });
 
@@ -1016,14 +1016,14 @@ describe("TaskRcloneVersioningDialog", () => {
     render(candidateDialog(portableCandidateTask, onUpdated));
 
     fillPortableFields();
-    fireEvent.click(screen.getByRole("button", { name: "保存 Portable 绑定" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("任务、绑定或预检已变化，请刷新后重试。");
+    expect(await screen.findByRole("alert")).toHaveTextContent("任务、配置或预检状态已变化，请刷新后重试。");
     expect(document.body).not.toHaveTextContent("private candidate conflict");
     expect(document.body).not.toHaveTextContent("FAKE_REPLACEMENT_SECRET_FOR_TEST_ONLY");
     expect(onUpdated).not.toHaveBeenCalled();
     expect(apiClientMock.createRcloneVersioningPreflight).not.toHaveBeenCalled();
-    expect(screen.getByLabelText("Rclone 配置")).toHaveValue("");
+    expect(screen.getByLabelText("Rclone 配置内容")).toHaveValue("");
   });
 
   it("keeps the first-new activation summary and CAS through a pending and stale parent refresh", async () => {
@@ -1070,13 +1070,13 @@ describe("TaskRcloneVersioningDialog", () => {
       migrationChoice: "first_new_point",
     });
 
-    expect(screen.getByRole("button", { name: "清理回退" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "直接回退" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: "准备回退" })).not.toBeInTheDocument();
     view.rerender(candidateDialog({ ...task, rclonePublication: staleIntermediate }, onUpdated));
-    expect(screen.getByRole("button", { name: "清理回退" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "直接回退" })).toBeInTheDocument();
 
     await act(async () => { refresh.resolve(); });
-    expect(screen.getByRole("button", { name: "清理回退" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "直接回退" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "运行预检" }));
     await waitFor(() => {
       expect(apiClientMock.createRcloneVersioningPreflight).toHaveBeenLastCalledWith("token", 17, {
@@ -1086,7 +1086,7 @@ describe("TaskRcloneVersioningDialog", () => {
     });
 
     view.rerender(candidateDialog({ ...task, rclonePublication: activated }, onUpdated));
-    await user.click(screen.getByRole("button", { name: "清理回退" }));
+    await user.click(screen.getByRole("button", { name: "直接回退" }));
     await waitFor(() => {
       expect(apiClientMock.cleanRollbackRcloneVersioning).toHaveBeenCalledWith("token", 17, {
         expectedTaskRevision: "9007199254741032",
@@ -1137,7 +1137,7 @@ describe("TaskRcloneVersioningDialog", () => {
     view.rerender(candidateDialog({ ...task, rclonePublication: staleParent }, onUpdated));
 
     expect(screen.getByLabelText("Remote 名称")).toHaveValue("draft-remote");
-    expect(screen.getByRole("button", { name: "清理回退" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "直接回退" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "准备回退" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "运行预检" }));
     await waitFor(() => {
@@ -1146,8 +1146,8 @@ describe("TaskRcloneVersioningDialog", () => {
         requestedMode: "versioned_prefix",
       });
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "清理回退" })).toBeEnabled());
-    await user.click(screen.getByRole("button", { name: "清理回退" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "直接回退" })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "直接回退" }));
     await waitFor(() => {
       expect(apiClientMock.cleanRollbackRcloneVersioning).toHaveBeenCalledWith("token", 17, {
         expectedTaskRevision: "9007199254741053",
@@ -1180,9 +1180,9 @@ describe("TaskRcloneVersioningDialog", () => {
     apiClientMock.prepareRcloneVersioningRollback.mockResolvedValue({ summary: imported });
     const view = render(candidateDialog({ ...task, rclonePublication: before }, onUpdated));
 
-    expect(screen.getByRole("button", { name: "清理回退" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "直接回退" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "运行预检" }));
-    await user.click(await screen.findByRole("radio", { name: "导入当前基线" }));
+    await user.click(await screen.findByRole("radio", { name: "导入当前备份作为基线" }));
     await user.click(screen.getByRole("checkbox"));
     await waitFor(() => expect(screen.getByRole("button", { name: "启用版本化" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "启用版本化" }));
@@ -1194,9 +1194,9 @@ describe("TaskRcloneVersioningDialog", () => {
     });
 
     view.rerender(candidateDialog({ ...task, rclonePublication: before }, onUpdated));
-    expect(screen.queryByRole("button", { name: "清理回退" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "直接回退" })).not.toBeInTheDocument();
     view.rerender(candidateDialog({ ...task, rclonePublication: imported }, onUpdated));
-    expect(screen.queryByRole("button", { name: "清理回退" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "直接回退" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "准备回退" }));
     await waitFor(() => {
       expect(apiClientMock.prepareRcloneVersioningRollback).toHaveBeenCalledWith("token", 17, {
@@ -1227,7 +1227,7 @@ describe("TaskRcloneVersioningDialog", () => {
     } satisfies RclonePublicationSummary;
     const preparationOnly = { ...expired, rollbackCapability: "preparation_only" } satisfies RclonePublicationSummary;
     const lower = portableSummary({ state: "ready", reasonCode: "ready", taskRevision: "9007199254741061", bindingRevision: "4" });
-    const reasonText = () => screen.getByText("安全原因").nextElementSibling?.textContent;
+    const reasonText = () => screen.getByText("状态说明").nextElementSibling?.textContent;
     apiClientMock.createRcloneVersioningPreflight.mockResolvedValue({
       purpose: "activation",
       preflightId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -1248,25 +1248,25 @@ describe("TaskRcloneVersioningDialog", () => {
 
     view.rerender(candidateDialog({ ...task, rclonePublication: { ...before } }, onUpdated));
     expect(screen.getByText("已就绪")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "清理回退" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "直接回退" })).toBeInTheDocument();
     view.rerender(candidateDialog({ ...task, rclonePublication: lower }, onUpdated));
     expect(screen.getByText(formatTime(activated.credentialExpiresAt))).toBeInTheDocument();
     await act(async () => { refresh.resolve(); });
-    expect(screen.getByRole("button", { name: "清理回退" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "直接回退" })).toBeEnabled();
     fireEvent.change(screen.getByLabelText("Remote 名称"), { target: { value: "draft-remote" } });
 
     view.rerender(candidateDialog({ ...task, rclonePublication: expired }, onUpdated));
-    expect(screen.getByText("需要预检")).toBeInTheDocument();
+    expect(screen.getByText("需要运行预检")).toBeInTheDocument();
     expect(reasonText()).toBe("预检已过期，请重新运行。");
     expect(screen.getByText(formatTime(expired.credentialExpiresAt))).toBeInTheDocument();
     expect(screen.queryByText(formatTime(activated.credentialExpiresAt))).not.toBeInTheDocument();
     expect(screen.getByLabelText("Remote 名称")).toHaveValue("draft-remote");
 
     view.rerender(candidateDialog({ ...task, rclonePublication: preparationOnly }, onUpdated));
-    expect(screen.queryByRole("button", { name: "清理回退" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "直接回退" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "准备回退" })).toBeEnabled();
     view.rerender(candidateDialog({ ...task, rclonePublication: lower }, onUpdated));
-    expect(screen.queryByRole("button", { name: "清理回退" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "直接回退" })).not.toBeInTheDocument();
     expect(reasonText()).toBe("预检已过期，请重新运行。");
     expect(screen.getByLabelText("Remote 名称")).toHaveValue("draft-remote");
 
@@ -1300,22 +1300,41 @@ describe("TaskRcloneVersioningDialog", () => {
     const view = render(candidateDialog(portableCandidateTask, onUpdated));
 
     fillPortableFields();
-    fireEvent.click(screen.getByRole("button", { name: "保存 Portable 绑定" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
     await waitFor(() => expect(onUpdated).toHaveBeenCalledTimes(1));
     const unchangedParent = portableSummary({ taskRevision: "9007199254741010", bindingRevision: "1" });
     view.rerender(candidateDialog({ ...portableCandidateTask, rclonePublication: unchangedParent }, onUpdated));
-    expect(screen.getByText("能力证据收敛中")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "清理回退" })).not.toBeInTheDocument();
+    expect(screen.getByText("等待能力稳定确认")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "直接回退" })).not.toBeInTheDocument();
     await act(async () => { refresh.resolve(); });
-    expect(screen.getByLabelText("Rclone 配置")).toHaveValue("");
+    expect(screen.getByLabelText("Rclone 配置内容")).toHaveValue("");
 
     view.rerender(candidateDialog({ ...portableCandidateTask, rclonePublication: settled }, onUpdated));
-    expect(screen.getByText("需要预检")).toBeInTheDocument();
-    expect(screen.getByText("安全原因").nextElementSibling?.textContent).toBe("需要新的预检才能启用受管发布。");
+    expect(screen.getByText("需要运行预检")).toBeInTheDocument();
+    expect(screen.getByText("状态说明").nextElementSibling?.textContent).toBe("需要先运行一次预检，确认通过后才能启用。");
     expect(screen.getByRole("button", { name: "准备回退" })).toBeEnabled();
-    expect(screen.getByLabelText("Rclone 配置")).toHaveValue("");
+    expect(screen.getByLabelText("Rclone 配置内容")).toHaveValue("");
     expect(apiClientMock.createRclonePortableBindingSetup).toHaveBeenCalledTimes(1);
     expect(apiClientMock.setRclonePortableBinding).toHaveBeenCalledTimes(1);
     expect(apiClientMock.createRcloneVersioningPreflight).not.toHaveBeenCalled();
+  });
+
+  it("falls back to policyName in the title and closes via the footer Close button", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    render(
+      <TaskRcloneVersioningDialog
+        open
+        onOpenChange={onOpenChange}
+        task={{ ...task, name: "", policyName: "fallback-policy" }}
+        token="token"
+        onUpdated={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("heading", { name: /fallback-policy/ })).toBeInTheDocument();
+    const footerCloseButtons = screen.getAllByRole("button", { name: "关闭" });
+    await user.click(footerCloseButtons[footerCloseButtons.length - 1]);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 });

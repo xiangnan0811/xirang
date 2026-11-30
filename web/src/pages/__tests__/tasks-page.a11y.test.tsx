@@ -1,12 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 
 import { runAxe } from "@/test/a11y-helpers";
-
-// Wave 4 PR-C：tasks 页 a11y smoke 测试。
-// PR-D: 改用 runAxe 共享辅助（默认关闭 color-contrast，详见 a11y-helpers.ts）。
 
 const confirmMock = vi.fn().mockResolvedValue(true);
 const cancelPending = vi.fn();
@@ -48,29 +46,22 @@ vi.mock("@/hooks/use-confirm", () => ({
   }),
 }));
 
-vi.mock("@/components/task-create-dialog", () => ({
-  TaskCreateDialog: () => null,
-  TaskEditorDialog: () => null,
-}));
-
 vi.mock("@/components/task-run-history", () => ({
-  TaskRunHistory: () => null,
+  TaskRunHistory: () => <div>暂无执行记录</div>,
 }));
 
 vi.mock("@/components/ui/toast-sonner", () => ({
   toast: {
     success: vi.fn(),
+    warning: vi.fn(),
     error: vi.fn(),
   },
 }));
 
 vi.mock("@/lib/api/client", () => ({
   apiClient: {
-    queryTaskStatistics: vi.fn().mockResolvedValue({
-      series: [],
-      stepSeconds: 900,
-      truncated: false,
-    }),
+    connectBackupRepository: vi.fn(),
+    getTask: vi.fn(),
   },
 }));
 
@@ -79,6 +70,7 @@ vi.mock("@/context/auth-context.hooks", () => ({
     token: "test-token",
     username: "admin",
     role: "admin",
+    totpEnabled: true,
     logout: vi.fn(),
   }),
 }));
@@ -91,6 +83,7 @@ function buildContext() {
     warning: null,
     lastSyncedAt: "",
     refreshVersion: 0,
+    overviewPollVersion: 0,
     refresh: vi.fn(),
     overview: {},
     fetchOverviewTraffic: vi.fn(),
@@ -123,34 +116,44 @@ function buildContext() {
         status: "success" as const,
         progress: 100,
         startedAt: "2026-02-24 10:00:00",
+        lastFinishedAt: "2026-02-24 10:02:00",
+        lastDurationMs: 120000,
         nextRunAt: "2026-02-24 22:00:00",
         cronSpec: "0 0 * * *",
-        executorType: "rclone",
-        rclonePublication: {
-          mode: "legacy_mutable",
-          state: "legacy",
-          reasonCode: "legacy",
+        executorType: "rsync",
+        enabled: true,
+        isRemoteNode: false,
+        rsyncPublication: {
+          mode: "legacy_mutable" as const,
+          state: "legacy" as const,
+          reasonCode: "legacy" as const,
+          capabilityRevision: 1,
           taskRevision: "1",
-          bindingRevision: "0",
-          capabilityRevision: "0",
-          consistencyClass: "not_evaluated",
-          hashFidelity: "not_evaluated",
-          estimatedReadBytes: "0",
-          apiCostClass: "not_evaluated",
-          storageCostClass: "not_evaluated",
-          egressCostClass: "not_evaluated",
-          encryptionProfile: "none",
-          kmsKeyStatus: "not_applicable",
-          kmsReadKeyCount: 0,
-          rollbackLocatorPresent: false,
-          rollbackCapability: "preparation_only",
+          seedFullCopyRequired: false,
+          localVersioningSupported: true,
         },
         speedMbps: 32,
+      },
+      {
+        id: 102,
+        name: "活动恢复任务",
+        policyId: 2,
+        policyName: "活动恢复任务",
+        nodeId: 2,
+        nodeName: "node-dr-2",
+        status: "running" as const,
+        progress: 45,
+        activeProgress: 45,
+        hasActiveRun: true,
+        startedAt: "2026-02-24 11:00:00",
+        executorType: "restic",
+        enabled: true,
+        speedMbps: 16,
       },
     ],
     createTask: vi.fn().mockResolvedValue(201),
     updateTask: vi.fn().mockResolvedValue(undefined),
-    deleteTask: vi.fn().mockResolvedValue(undefined),
+    deleteTask: vi.fn().mockResolvedValue(true),
     triggerTask: vi.fn().mockResolvedValue(undefined),
     cancelTask: vi.fn().mockResolvedValue(undefined),
     retryTask: vi.fn().mockResolvedValue(undefined),
@@ -182,26 +185,80 @@ import { TasksPage } from "../tasks-page";
 
 describe("TasksPage a11y smoke", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     confirmMock.mockClear();
     navigateMock.mockReset();
     buildContext();
   });
 
-  it("初始渲染无 axe violations（关 color-contrast）", async () => {
-    const { container } = render(
-      <MemoryRouter
-
->
-        <TasksPage />
+  it("初始视图无 axe violations（关 color-contrast）", async () => {
+    render(
+      <MemoryRouter>
+        <main>
+          <TasksPage />
+        </main>
       </MemoryRouter>
     );
 
-    expect(await screen.findAllByRole("heading", { name: "该窗口没有历史样本" })).toHaveLength(3);
-    expect(screen.getByRole("group", { name: "时间窗口" })).toBeInTheDocument();
-    expect(screen.getByLabelText("统计范围")).toHaveValue("all");
-    expect(screen.getByLabelText("运行时长分位")).toHaveValue("p95");
+    expect(screen.getByRole("heading", { name: "任务", level: 1 })).toBeInTheDocument();
+    expect(screen.getByText("每日备份任务")).toBeInTheDocument();
 
-    const results = await runAxe(container);
+    const results = await runAxe(document.body);
     expect(results).toHaveNoViolations();
+  });
+
+  it("打开更多菜单、执行历史、创建/编辑弹窗与文件预览扫描弹窗均无 axe violations", async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <main>
+          <TasksPage />
+        </main>
+      </MemoryRouter>
+    );
+
+    // 1. Open More menu
+    await user.click(screen.getByRole("button", { name: "任务 每日备份任务 更多操作" }));
+    const menu = await screen.findByRole("menu");
+    expect(await runAxe(menu)).toHaveNoViolations();
+
+    // 2. Open Preview Connect from More menu
+    await user.click(screen.getByRole("menuitem", { name: "查看备份文件" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(await runAxe(document.body)).toHaveNoViolations();
+    await user.keyboard("{Escape}");
+
+    // 3. Open History dialog
+    await user.click(screen.getByRole("button", { name: "查看 每日备份任务 (#101) 执行历史" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(await runAxe(document.body)).toHaveNoViolations();
+    await user.keyboard("{Escape}");
+
+    // 4. Open Create dialog
+    await user.click(screen.getByRole("button", { name: "新建任务" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(await runAxe(document.body)).toHaveNoViolations();
+    await user.keyboard("{Escape}");
+
+    // 5. Open Edit dialog from More menu
+    await user.click(screen.getByRole("button", { name: "任务 每日备份任务 更多操作" }));
+    await user.click(await screen.findByRole("menuitem", { name: "编辑任务" }));
+    const editDialog = await screen.findByRole("dialog");
+    expect(within(editDialog).getByRole("button", { name: "保存修改" })).toBeInTheDocument();
+    expect(await runAxe(document.body)).toHaveNoViolations();
+  });
+  it("keeps an unavailable preview keyboard reachable without activating it", async () => {
+    const tasks = tasksRef.current.tasks as Array<Record<string, unknown>>;
+    tasks[0] = { ...tasks[0], hasActiveRun: true };
+    const user = userEvent.setup();
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await user.click(screen.getByRole("button", { name: "任务 每日备份任务 更多操作" }));
+    const preview = screen.getByRole("menuitem", { name: /查看备份文件.*运行/ });
+    expect(preview).toHaveAttribute("aria-disabled", "true");
+    await user.keyboard("{Home}");
+    expect(preview).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });

@@ -148,23 +148,6 @@ func (service *Service) PrepareMutablePreviewSource(
 		return result, err
 	}
 	err = service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var taskEntity model.Task
-		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id = ?", target.taskID).First(&taskEntity).Error; err != nil {
-			return fmt.Errorf("%w: mutable preview Task changed", backupasset.ErrConflict)
-		}
-		if taskEntity.ArchivedAt != nil || bindingProviderForTask(taskEntity) != backupasset.ProviderRsync {
-			return fmt.Errorf("%w: mutable preview Task changed", backupasset.ErrConflict)
-		}
-
-		var link model.TaskRepositoryLink
-		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id = ? AND task_id = ? AND repository_id = ? AND publication_mode = ? AND unlinked_at IS NULL",
-				target.linkID, target.taskID, target.repositoryID, backupasset.PublicationLegacyMutable).
-			First(&link).Error; err != nil {
-			return fmt.Errorf("%w: mutable preview Task link changed", backupasset.ErrConflict)
-		}
-
 		var repository model.BackupRepository
 		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ?", target.repositoryID).First(&repository).Error; err != nil {
@@ -182,6 +165,23 @@ func (service *Service) PrepareMutablePreviewSource(
 			return capabilityError(backupasset.CapabilityRepositoryDisconnected, "")
 		default:
 			return fmt.Errorf("%w: mutable preview repository status changed", backupasset.ErrConflict)
+		}
+
+		var taskEntity model.Task
+		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", target.taskID).First(&taskEntity).Error; err != nil {
+			return fmt.Errorf("%w: mutable preview Task changed", backupasset.ErrConflict)
+		}
+		if taskEntity.ArchivedAt != nil || bindingProviderForTask(taskEntity) != backupasset.ProviderRsync {
+			return fmt.Errorf("%w: mutable preview Task changed", backupasset.ErrConflict)
+		}
+
+		var link model.TaskRepositoryLink
+		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND task_id = ? AND repository_id = ? AND publication_mode = ? AND unlinked_at IS NULL",
+				target.linkID, target.taskID, target.repositoryID, backupasset.PublicationLegacyMutable).
+			First(&link).Error; err != nil {
+			return fmt.Errorf("%w: mutable preview Task link changed", backupasset.ErrConflict)
 		}
 
 		var point model.RecoveryPoint
@@ -537,6 +537,11 @@ func (service *Service) invalidateBackupSourceCatalog(
 ) (bool, error) {
 	applicable := false
 	err := service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var repository model.BackupRepository
+		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", target.repositoryID).First(&repository).Error; err != nil {
+			return fmt.Errorf("revalidate backup source completion repository: %w", err)
+		}
 		var taskEntity model.Task
 		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ?", target.taskID).First(&taskEntity).Error; err != nil {
@@ -551,11 +556,6 @@ func (service *Service) invalidateBackupSourceCatalog(
 				target.linkID, target.taskID, target.repositoryID, backupasset.PublicationLegacyMutable).
 			First(&link).Error; err != nil {
 			return fmt.Errorf("%w: backup source completion Task link changed", backupasset.ErrConflict)
-		}
-		var repository model.BackupRepository
-		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id = ?", target.repositoryID).First(&repository).Error; err != nil {
-			return fmt.Errorf("revalidate backup source completion repository: %w", err)
 		}
 		if repository.ProviderKind != string(backupasset.ProviderRsync) ||
 			repository.VersionMode != string(backupasset.VersionMutableHead) {
@@ -841,28 +841,16 @@ func lockAndRevalidateReconcileAuthority(
 	runtime repositoryRuntime,
 	linkSnapshot connectTaskLinkSnapshot,
 ) (model.Task, model.BackupRepository, model.RepositoryAccessBinding, error) {
-	resticRepository := runtime.repository.ProviderKind == string(backupasset.ProviderRestic)
-	var repository model.BackupRepository
-	var err error
-	if resticRepository {
-		repository, err = lockAndRevalidateReconcileRepository(tx, runtime)
-		if err != nil {
-			return model.Task{}, model.BackupRepository{}, model.RepositoryAccessBinding{}, err
-		}
+	repository, err := lockAndRevalidateReconcileRepository(tx, runtime)
+	if err != nil {
+		return model.Task{}, model.BackupRepository{}, model.RepositoryAccessBinding{}, err
 	}
-
 	currentTask, err := lockAndRevalidateConnectTask(tx, runtime.task)
 	if err != nil {
 		return model.Task{}, model.BackupRepository{}, model.RepositoryAccessBinding{}, err
 	}
 	if err := lockAndRevalidateConnectTaskLink(tx, currentTask.ID, linkSnapshot); err != nil {
 		return model.Task{}, model.BackupRepository{}, model.RepositoryAccessBinding{}, err
-	}
-	if !resticRepository {
-		repository, err = lockAndRevalidateReconcileRepository(tx, runtime)
-		if err != nil {
-			return model.Task{}, model.BackupRepository{}, model.RepositoryAccessBinding{}, err
-		}
 	}
 	var binding model.RepositoryAccessBinding
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).

@@ -44,7 +44,7 @@ func (executor *RsyncPublicationExecutor) RunRestore(ctx context.Context, task m
 	return executor.legacy.RunRestore(ctx, task, logf, progressf)
 }
 
-func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context, request PublicationExecutionRequest, logf LogFunc, _ ProgressFunc) (PublicationExecutionResult, error) {
+func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context, request PublicationExecutionRequest, logf LogFunc, progressf ProgressFunc) (PublicationExecutionResult, error) {
 	attempt, err := request.Attempt.RsyncTreeAttempt()
 	if executor == nil || executor.strategy == nil || executor.strategy.Kind() != backupasset.ProviderRsync || executor.legacy == nil || err != nil ||
 		request.TaskRunID == 0 || request.Task.ID == 0 || request.RsyncTreeInput == nil || request.Task.ID != attempt.TaskID ||
@@ -68,7 +68,17 @@ func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context
 	if logf != nil {
 		logf("info", "开始受管 rsync 恢复点发布")
 	}
-	result, runErr := executor.strategy.Execute(ctx, prepared, provider.PublicationProgress{})
+	result, runErr := executor.strategy.Execute(ctx, prepared, provider.PublicationProgress{
+		OnRsyncProgress: func(progress provider.RsyncBackupProgress) {
+			if progressf != nil {
+				progressf(ProgressSample{
+					ObservedAt:     progress.ObservedAt,
+					Percent:        progress.Percent,
+					ThroughputMbps: progress.ThroughputMbps,
+				})
+			}
+		},
+	})
 	if logf != nil {
 		if runErr == nil && result.Completion == backupasset.CompletionKnownExitZero {
 			logf("info", "受管 rsync 传输已结束")

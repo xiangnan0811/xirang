@@ -1,0 +1,66 @@
+import "@testing-library/jest-dom/vitest";
+import { useState } from "react";
+import { describe, expect, it, vi } from "vitest";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { TaskRunRecord } from "@/types/domain";
+import { TaskRunHistory } from "./task-run-history";
+
+const { getTaskRuns } = vi.hoisted(() => ({ getTaskRuns: vi.fn() }));
+vi.mock("@/lib/api/client", () => ({ apiClient: { getTaskRuns } }));
+vi.mock("@/components/task-run-detail", () => ({
+  TaskRunDetail: ({ onBack }: { onBack: () => void }) => <button onClick={onBack}>back</button>,
+}));
+
+function run(id: number): TaskRunRecord {
+  return { id, taskId: 7, status: "success", triggerType: "manual", startedAt: "today", durationMs: 0, throughputMbps: 0, verifyStatus: "none" } as TaskRunRecord;
+}
+
+describe("task run history", () => {
+  it("keeps pagination focus while fetching and returns focus to the selected run", async () => {
+    let resolvePage!: (result: { items: TaskRunRecord[]; total: number }) => void;
+    getTaskRuns.mockReset();
+    getTaskRuns.mockResolvedValueOnce({ items: [run(1)], total: 11 });
+    getTaskRuns.mockReturnValueOnce(new Promise((resolve) => { resolvePage = resolve; }));
+    const user = userEvent.setup();
+    render(<TaskRunHistory taskId={7} token="token" />);
+    await screen.findByText("#1");
+    const next = screen.getByRole("button", { name: /下一页|Next page/i });
+    await user.click(next);
+    expect(next).toHaveFocus();
+    expect(screen.getByText("#1").closest("button")).toBeDisabled();
+    await act(async () => { resolvePage({ items: [run(2)], total: 11 }); });
+    const runButton = (await screen.findByText("#2")).closest("button")!;
+    expect(next).toHaveFocus();
+    await user.click(runButton);
+    await user.click(screen.getByRole("button", { name: "back" }));
+    await waitFor(() => expect(screen.getByText("#2").closest("button")).toHaveFocus());
+  });
+
+  it("clamps a controlled page after a shrinking result and fetches the valid page", async () => {
+    getTaskRuns.mockReset();
+    getTaskRuns.mockResolvedValueOnce({ items: [], total: 11 });
+    getTaskRuns.mockResolvedValueOnce({ items: [run(2)], total: 11 });
+    const onPageChange = vi.fn();
+    function ControlledHistory() {
+      const [page, setPage] = useState(3);
+      return <TaskRunHistory taskId={7} token="token" page={page} onPageChange={(next) => { onPageChange(next); setPage(next); }} />;
+    }
+    render(<ControlledHistory />);
+    expect(await screen.findByText("#2")).toBeInTheDocument();
+    expect(onPageChange).toHaveBeenCalledWith(2);
+    expect(getTaskRuns).toHaveBeenCalledWith("token", 7, expect.objectContaining({ page: 2 }));
+  });
+
+  it("ignores a late response from a previous token", async () => {
+    let resolveOld!: (result: { items: TaskRunRecord[]; total: number }) => void;
+    getTaskRuns.mockReset();
+    getTaskRuns.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }));
+    getTaskRuns.mockResolvedValueOnce({ items: [run(2)], total: 1 });
+    const view = render(<TaskRunHistory taskId={7} token="old-token" />);
+    view.rerender(<TaskRunHistory taskId={7} token="new-token" />);
+    expect(await screen.findByText("#2")).toBeInTheDocument();
+    await act(async () => { resolveOld({ items: [run(1)], total: 1 }); });
+    expect(screen.queryByText("#1")).not.toBeInTheDocument();
+  });
+});

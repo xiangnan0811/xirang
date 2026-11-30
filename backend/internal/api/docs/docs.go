@@ -15042,7 +15042,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "返回任务列表（分页），支持按状态、节点、策略、关键字过滤",
+                "description": "返回任务列表（分页），has_active_run 包含当前节点的 pending、running 和 retrying 执行；progress 仅在 running 时提供（包括 0）。",
                 "produces": [
                     "application/json"
                 ],
@@ -15385,7 +15385,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "返回单个任务的详细信息",
+                "description": "返回单个任务的详细信息；has_active_run 包含当前节点的 pending、running 和 retrying 执行，progress 仅在 running 时提供（包括 0）。",
                 "produces": [
                     "application/json"
                 ],
@@ -15804,7 +15804,7 @@ const docTemplate = `{
                         "name": "body",
                         "in": "body",
                         "schema": {
-                            "type": "object"
+                            "$ref": "#/definitions/internal_api_handlers.TaskPauseRequest"
                         }
                     }
                 ],
@@ -15823,6 +15823,30 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "已暂停，取消运行发生冲突",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "已暂停，取消运行暂不可用",
                         "schema": {
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
@@ -16422,7 +16446,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "将备份数据反向同步回源路径或指定的自定义路径",
+                "description": "将备份数据反向同步回源路径或指定的自定义路径；请求体为空或仅含 target_path 字符串，最大 1 MiB。",
                 "consumes": [
                     "application/json"
                 ],
@@ -16446,7 +16470,7 @@ const docTemplate = `{
                         "name": "body",
                         "in": "body",
                         "schema": {
-                            "type": "object"
+                            "$ref": "#/definitions/internal_api_handlers.RestoreTaskRequest"
                         }
                     }
                 ],
@@ -16465,6 +16489,12 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
@@ -18116,6 +18146,14 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_api_handlers.RestoreTaskRequest": {
+            "type": "object",
+            "properties": {
+                "target_path": {
+                    "type": "string"
+                }
+            }
+        },
         "internal_api_handlers.SystemBackupEntry": {
             "type": "object",
             "properties": {
@@ -18145,6 +18183,14 @@ const docTemplate = `{
                 },
                 "unavailable_reason": {
                     "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.TaskPauseRequest": {
+            "type": "object",
+            "properties": {
+                "cancel_running": {
+                    "type": "boolean"
                 }
             }
         },
@@ -18188,6 +18234,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "cron_spec": {
+                    "description": "An explicit empty string clears the schedule; omission preserves it.",
                     "type": "string"
                 },
                 "depends_on_task_id": {
@@ -21522,6 +21569,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "cron_spec": {
+                    "description": "Omitted inherits the policy schedule; an explicit empty string creates a manual task.",
                     "type": "string"
                 },
                 "depends_on_task_id": {
@@ -21581,6 +21629,10 @@ const docTemplate = `{
                 "executor_settings": {},
                 "executor_type": {
                     "type": "string"
+                },
+                "has_active_run": {
+                    "description": "Authoritative on list and detail reads; omitted from partial write responses.",
+                    "type": "boolean"
                 },
                 "id": {
                     "type": "integer"
@@ -22865,12 +22917,28 @@ const docTemplate = `{
         },
         "xirang_backend_internal_backupasset.RsyncVersioningSummary": {
             "type": "object",
+            "required": [
+                "local_versioning_supported"
+            ],
             "properties": {
                 "capability_revision": {
                     "type": "integer"
                 },
+                "local_versioning_supported": {
+                    "type": "boolean"
+                },
                 "mode": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset.TaskPublicationMode"
+                },
+                "preview_browse_state": {
+                    "type": "string",
+                    "enum": [
+                        "browsable",
+                        "indexing"
+                    ]
+                },
+                "preview_recovery_point_id": {
+                    "type": "string"
                 },
                 "reason_code": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset.RsyncVersioningReasonCode"
