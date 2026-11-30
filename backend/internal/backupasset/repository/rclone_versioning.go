@@ -487,8 +487,12 @@ type rcloneBindingWorkflowPlan struct {
 }
 
 func (service *Service) loadRcloneBindingWorkflowPlan(ctx context.Context, taskID uint, expectedTaskRevision uint64, kind rcloneBindingSetupKind) (rcloneBindingWorkflowPlan, error) {
+	return service.loadRcloneBindingWorkflowPlanTx(ctx, service.db, taskID, expectedTaskRevision, kind)
+}
+
+func (service *Service) loadRcloneBindingWorkflowPlanTx(ctx context.Context, db *gorm.DB, taskID uint, expectedTaskRevision uint64, kind rcloneBindingSetupKind) (rcloneBindingWorkflowPlan, error) {
 	var plan rcloneBindingWorkflowPlan
-	err := service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	run := func(tx *gorm.DB) error {
 		var taskEntity model.Task
 		if err := tx.Preload("Node.SSHKey").Where("id = ? AND archived_at IS NULL", taskID).First(&taskEntity).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -562,7 +566,13 @@ func (service *Service) loadRcloneBindingWorkflowPlan(ctx context.Context, taskI
 		}
 		plan.bindingCiphertext = bindingCiphertext
 		return nil
-	})
+	}
+	var err error
+	if db != nil && db != service.db {
+		err = run(db)
+	} else {
+		err = service.db.WithContext(ctx).Transaction(run)
+	}
 	if err != nil {
 		return rcloneBindingWorkflowPlan{}, err
 	}
@@ -1662,67 +1672,69 @@ func (service *Service) loadRcloneCleanRollbackPlan(ctx context.Context, request
 	return plan, nil
 }
 
+func lockRcloneRollbackAuthorityTx(
+	tx *gorm.DB,
+	taskID uint,
+	expectedTaskRevision uint64,
+	expectedBindingRevision uint64,
+	plan rcloneCleanRollbackPlan,
+	opName string,
+) (model.BackupRepository, model.Task, model.TaskRepositoryLink, model.RepositoryAccessBinding, managedRcloneBindingDocumentV3, error) {
+	var repository model.BackupRepository
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&repository, "id = ?", plan.repository.ID).Error; err != nil {
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, fmt.Errorf("lock Rclone %s repository: %w", opName, err)
+	}
+	var taskEntity model.Task
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND archived_at IS NULL", taskID).First(&taskEntity).Error; err != nil {
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, fmt.Errorf("lock Rclone %s Task: %w", opName, err)
+	}
+	revision, err := managedRsyncTaskRevision(taskEntity)
+	if err != nil {
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, err
+	}
+	if revision != expectedTaskRevision || taskEntity.Enabled || taskEntity.RsyncTarget != "" {
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, fmt.Errorf("%w: Rclone %s Task changed", backupasset.ErrConflict, opName)
+	}
+	activeRuns, err := countAuthoritativeActiveTaskRuns(tx, taskEntity)
+	if err != nil {
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, fmt.Errorf("count active Rclone %s TaskRuns: %w", opName, err)
+	}
+	if activeRuns != 0 {
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, fmt.Errorf("%w: Rclone %s has active work", backupasset.ErrConflict, opName)
+	}
+	var link model.TaskRepositoryLink
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND task_id = ? AND unlinked_at IS NULL", plan.link.ID, taskEntity.ID).First(&link).Error; err != nil {
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, fmt.Errorf("lock Rclone %s link: %w", opName, err)
+	}
+	var binding model.RepositoryAccessBinding
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("repository_id = ? AND status = ?", repository.ID, bindingStatusActive).First(&binding).Error; err != nil {
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, fmt.Errorf("lock Rclone %s binding: %w", opName, err)
+	}
+	stored, err := decodeStoredBindingDocument(binding.EncryptedConfig)
+	if err != nil || stored.ManagedRcloneV3 == nil || stored.ManagedRcloneV3.BindingRevision != expectedBindingRevision ||
+		link.PublicationMode != string(plan.document.PublicationMode) {
+		if err != nil {
+			return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, err
+		}
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, managedRcloneBindingDocumentV3{}, fmt.Errorf("%w: Rclone %s state changed", backupasset.ErrConflict, opName)
+	}
+	return repository, taskEntity, link, binding, *stored.ManagedRcloneV3, nil
+}
+
 func (service *Service) restoreRcloneLegacyState(ctx context.Context, request backupasset.RcloneVersioningCleanRollbackRequest, plan rcloneCleanRollbackPlan) error {
 	return service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var taskEntity model.Task
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND archived_at IS NULL", request.TaskID).First(&taskEntity).Error; err != nil {
-			return fmt.Errorf("lock Rclone clean rollback Task: %w", err)
-		}
-		revision, err := managedRsyncTaskRevision(taskEntity)
+		repository, taskEntity, link, binding, _, err := lockRcloneRollbackAuthorityTx(
+			tx, request.TaskID, request.ExpectedTaskRevision, request.ExpectedBindingRevision, plan, "clean rollback",
+		)
 		if err != nil {
 			return err
 		}
-		if revision != request.ExpectedTaskRevision || taskEntity.Enabled || taskEntity.RsyncTarget != "" {
-			return fmt.Errorf("%w: Rclone clean rollback Task changed", backupasset.ErrConflict)
-		}
-		activeRuns, err := countAuthoritativeActiveTaskRuns(tx, taskEntity)
+		available, err := service.history.rcloneCleanRollbackAvailableTx(ctx, tx, repository.ID)
 		if err != nil {
-			return fmt.Errorf("count active Rclone rollback TaskRuns: %w", err)
+			return err
 		}
-		if activeRuns != 0 {
-			return fmt.Errorf("%w: Rclone clean rollback has active work", backupasset.ErrConflict)
-		}
-		var link model.TaskRepositoryLink
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND task_id = ? AND unlinked_at IS NULL", plan.link.ID, taskEntity.ID).First(&link).Error; err != nil {
-			return fmt.Errorf("lock Rclone clean rollback link: %w", err)
-		}
-		var repository model.BackupRepository
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&repository, "id = ?", plan.repository.ID).Error; err != nil {
-			return fmt.Errorf("lock Rclone clean rollback repository: %w", err)
-		}
-		var binding model.RepositoryAccessBinding
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("repository_id = ? AND status = ?", repository.ID, bindingStatusActive).First(&binding).Error; err != nil {
-			return fmt.Errorf("lock Rclone clean rollback binding: %w", err)
-		}
-		stored, err := decodeStoredBindingDocument(binding.EncryptedConfig)
-		if err != nil || stored.ManagedRcloneV3 == nil || stored.ManagedRcloneV3.BindingRevision != request.ExpectedBindingRevision ||
-			link.PublicationMode != string(plan.document.PublicationMode) {
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("%w: Rclone clean rollback state changed", backupasset.ErrConflict)
-		}
-		var blockers int64
-		if err := tx.Model(&model.RecoveryPoint{}).Where("repository_id = ? AND semantics IN ?", repository.ID, managedHistoryPointSemantics()).Count(&blockers).Error; err != nil {
-			return fmt.Errorf("count Rclone clean rollback points: %w", err)
-		}
-		if blockers != 0 {
-			return fmt.Errorf("%w: Rclone clean rollback has a managed reservation", backupasset.ErrConflict)
-		}
-		if err := tx.Model(&model.BackupAssetManagedHistoryLatch{}).Where("scope = ? AND repository_id = ?", managedHistoryLatchScopeRepository, repository.ID).Count(&blockers).Error; err != nil {
-			return fmt.Errorf("count Rclone clean rollback latches: %w", err)
-		}
-		if blockers != 0 {
-			return fmt.Errorf("%w: Rclone clean rollback has managed history", backupasset.ErrConflict)
-		}
-		if err := tx.Model(&model.RecoveryPointLease{}).
-			Joins("JOIN recovery_points ON recovery_points.id = recovery_point_leases.recovery_point_id").
-			Where("recovery_points.repository_id = ? AND recovery_point_leases.holder_type IN ? AND recovery_point_leases.status = ?", repository.ID, managedHistoryLeaseHolderTypes(), backupasset.LeaseActive).
-			Count(&blockers).Error; err != nil {
-			return fmt.Errorf("count Rclone clean rollback leases: %w", err)
-		}
-		if blockers != 0 {
-			return fmt.Errorf("%w: Rclone clean rollback has active leases", backupasset.ErrConflict)
+		if !available {
+			return fmt.Errorf("%w: Rclone clean rollback window is closed", backupasset.ErrConflict)
 		}
 		salt, err := hexDecodeSalt(plan.legacy.IdentitySalt)
 		if err != nil {
@@ -1772,8 +1784,15 @@ func (service *Service) restoreRcloneLegacyState(ctx context.Context, request ba
 }
 
 func (service *Service) rcloneLegacySummary(ctx context.Context, taskID uint) (backupasset.RclonePublicationSummary, error) {
+	return service.rcloneLegacySummaryTx(ctx, service.db, taskID)
+}
+
+func (service *Service) rcloneLegacySummaryTx(ctx context.Context, db *gorm.DB, taskID uint) (backupasset.RclonePublicationSummary, error) {
+	if db == nil {
+		db = service.db
+	}
 	var taskEntity model.Task
-	if err := service.db.WithContext(ctx).First(&taskEntity, taskID).Error; err != nil {
+	if err := db.WithContext(ctx).First(&taskEntity, taskID).Error; err != nil {
 		return backupasset.RclonePublicationSummary{}, fmt.Errorf("load legacy Rclone Task summary: %w", err)
 	}
 	revision, err := managedRsyncTaskRevision(taskEntity)
@@ -1878,45 +1897,15 @@ func (service *Service) reconcileRcloneRollbackPoints(ctx context.Context, repos
 
 func (service *Service) prepareRcloneRollbackAfterDrain(ctx context.Context, request backupasset.RcloneVersioningRollbackPreparationRequest, plan rcloneCleanRollbackPlan) error {
 	return service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var taskEntity model.Task
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND archived_at IS NULL", request.TaskID).First(&taskEntity).Error; err != nil {
-			return fmt.Errorf("lock Rclone rollback preparation Task: %w", err)
-		}
-		revision, err := managedRsyncTaskRevision(taskEntity)
+		_, taskEntity, _, binding, document, err := lockRcloneRollbackAuthorityTx(
+			tx, request.TaskID, request.ExpectedTaskRevision, request.ExpectedBindingRevision, plan, "rollback preparation",
+		)
 		if err != nil {
 			return err
 		}
-		if revision != request.ExpectedTaskRevision || taskEntity.Enabled || taskEntity.RsyncTarget != "" {
-			return fmt.Errorf("%w: Rclone rollback preparation Task changed", backupasset.ErrConflict)
-		}
-		activeRuns, err := countAuthoritativeActiveTaskRuns(tx, taskEntity)
-		if err != nil {
-			return fmt.Errorf("count active Rclone rollback preparation runs: %w", err)
-		}
-		if activeRuns != 0 {
-			return fmt.Errorf("%w: Rclone rollback preparation has active work", backupasset.ErrConflict)
-		}
-		var link model.TaskRepositoryLink
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND task_id = ? AND unlinked_at IS NULL", plan.link.ID, taskEntity.ID).First(&link).Error; err != nil {
-			return fmt.Errorf("lock Rclone rollback preparation link: %w", err)
-		}
-		var repository model.BackupRepository
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&repository, "id = ?", plan.repository.ID).Error; err != nil {
-			return fmt.Errorf("lock Rclone rollback preparation repository: %w", err)
-		}
-		var binding model.RepositoryAccessBinding
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("repository_id = ? AND status = ?", repository.ID, bindingStatusActive).First(&binding).Error; err != nil {
-			return fmt.Errorf("lock Rclone rollback preparation binding: %w", err)
-		}
-		stored, err := decodeStoredBindingDocument(binding.EncryptedConfig)
-		if err != nil || stored.ManagedRcloneV3 == nil || stored.ManagedRcloneV3.BindingRevision != request.ExpectedBindingRevision ||
-			stored.ManagedRcloneV3.RollbackPrepared || link.PublicationMode != string(plan.document.PublicationMode) {
-			if err != nil {
-				return err
-			}
+		if document.RollbackPrepared {
 			return fmt.Errorf("%w: Rclone rollback preparation state changed", backupasset.ErrConflict)
 		}
-		document := *stored.ManagedRcloneV3
 		document.RollbackPrepared = true
 		encoded, err := encodeManagedRcloneBindingDocumentV3(document)
 		if err != nil {
@@ -2025,7 +2014,11 @@ func rclonePreflightSummary(candidate rcloneBindingCandidate, evidence RcloneVer
 // Managed rollback availability is a durable repository fact, independent of
 // whether a binding is expired or a renewal preflight is in progress.
 func (service *Service) rcloneManagedRollbackCapability(ctx context.Context, repositoryID string) (backupasset.RcloneRollbackCapability, error) {
-	available, err := service.history.rcloneCleanRollbackAvailable(ctx, repositoryID)
+	return service.rcloneManagedRollbackCapabilityTx(ctx, service.db, repositoryID)
+}
+
+func (service *Service) rcloneManagedRollbackCapabilityTx(ctx context.Context, db *gorm.DB, repositoryID string) (backupasset.RcloneRollbackCapability, error) {
+	available, err := service.history.rcloneCleanRollbackAvailableTx(ctx, db, repositoryID)
 	if err != nil {
 		return "", err
 	}
@@ -2038,14 +2031,26 @@ func (service *Service) rcloneManagedRollbackCapability(ctx context.Context, rep
 // RcloneVersioningSummary projects only closed, task-facing facts. Any stored
 // binding or mode drift becomes a deterministic blocked result.
 func (service *Service) RcloneVersioningSummary(ctx context.Context, taskID uint) (backupasset.RclonePublicationSummary, error) {
+	if service == nil {
+		return backupasset.RclonePublicationSummary{}, fmt.Errorf("%w: Rclone versioning summary dependencies are unavailable", backupasset.ErrInvalidState)
+	}
+	return service.RcloneVersioningSummaryTx(ctx, service.db, taskID)
+}
+
+// RcloneVersioningSummaryTx projects Rclone versioning summary using an existing
+// transaction handle so snapshot callers avoid nested SQLite read transactions.
+func (service *Service) RcloneVersioningSummaryTx(ctx context.Context, db *gorm.DB, taskID uint) (backupasset.RclonePublicationSummary, error) {
 	if service == nil || service.db == nil || taskID == 0 {
 		return backupasset.RclonePublicationSummary{}, fmt.Errorf("%w: Rclone versioning summary dependencies are unavailable", backupasset.ErrInvalidState)
+	}
+	if db == nil {
+		db = service.db
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var taskEntity model.Task
-	if err := service.db.WithContext(ctx).Where("id = ? AND archived_at IS NULL", taskID).First(&taskEntity).Error; err != nil {
+	if err := db.WithContext(ctx).Where("id = ? AND archived_at IS NULL", taskID).First(&taskEntity).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return backupasset.RclonePublicationSummary{}, fmt.Errorf("%w: Rclone versioning Task", backupasset.ErrNotFound)
 		}
@@ -2060,39 +2065,39 @@ func (service *Service) RcloneVersioningSummary(ctx context.Context, taskID uint
 	}
 
 	var link model.TaskRepositoryLink
-	result := service.db.WithContext(ctx).Where("task_id = ? AND unlinked_at IS NULL", taskID).Limit(1).Find(&link)
+	result := db.WithContext(ctx).Where("task_id = ? AND unlinked_at IS NULL", taskID).Limit(1).Find(&link)
 	if result.Error != nil {
 		return backupasset.RclonePublicationSummary{}, fmt.Errorf("load Rclone versioning summary link: %w", result.Error)
 	}
 	if result.RowsAffected == 0 {
-		return service.rcloneLegacySummary(ctx, taskID)
+		return service.rcloneLegacySummaryTx(ctx, db, taskID)
 	}
 	if backupasset.TaskPublicationMode(link.PublicationMode) == backupasset.PublicationLegacyMutable {
-		if _, err := service.loadRcloneBindingWorkflowPlan(ctx, taskID, taskRevision, rcloneBindingSetupPortable); err != nil {
+		if _, err := service.loadRcloneBindingWorkflowPlanTx(ctx, db, taskID, taskRevision, rcloneBindingSetupPortable); err != nil {
 			if errors.Is(err, backupasset.ErrConflict) || errors.Is(err, backupasset.ErrNotFound) {
 				return blockedRcloneVersioningSummary(taskRevision), nil
 			}
 			return backupasset.RclonePublicationSummary{}, err
 		}
-		summary, ok, err := service.rcloneCandidateProgress(ctx, taskID, taskRevision)
+		summary, ok, err := service.rcloneCandidateProgressTx(ctx, db, taskID, taskRevision)
 		if err != nil {
 			return backupasset.RclonePublicationSummary{}, err
 		}
 		if ok {
 			return summary, nil
 		}
-		return service.rcloneLegacySummary(ctx, taskID)
+		return service.rcloneLegacySummaryTx(ctx, db, taskID)
 	}
 	mode := backupasset.TaskPublicationMode(link.PublicationMode)
 	if mode != backupasset.PublicationVersionedPrefix && mode != backupasset.PublicationNativeObjectVersions {
 		return blockedRcloneVersioningSummary(taskRevision), nil
 	}
 	var repository model.BackupRepository
-	if err := service.db.WithContext(ctx).First(&repository, "id = ?", link.RepositoryID).Error; err != nil {
+	if err := db.WithContext(ctx).First(&repository, "id = ?", link.RepositoryID).Error; err != nil {
 		return backupasset.RclonePublicationSummary{}, fmt.Errorf("load Rclone versioning summary repository: %w", err)
 	}
 	var access model.RepositoryAccessBinding
-	if err := service.db.WithContext(ctx).Where("repository_id = ? AND status = ?", repository.ID, bindingStatusActive).First(&access).Error; err != nil {
+	if err := db.WithContext(ctx).Where("repository_id = ? AND status = ?", repository.ID, bindingStatusActive).First(&access).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return blockedRcloneVersioningSummary(taskRevision), nil
 		}
@@ -2115,11 +2120,11 @@ func (service *Service) RcloneVersioningSummary(ctx context.Context, taskID uint
 		summary.RollbackCapability = backupasset.RcloneRollbackPrepared
 		return backupasset.SafeRclonePublicationSummary(summary), nil
 	}
-	candidateSummary, candidateOK, err := service.rcloneCandidateProgress(ctx, taskID, taskRevision)
+	candidateSummary, candidateOK, err := service.rcloneCandidateProgressTx(ctx, db, taskID, taskRevision)
 	if err != nil {
 		return backupasset.RclonePublicationSummary{}, err
 	}
-	rollbackCapability, err := service.rcloneManagedRollbackCapability(ctx, repository.ID)
+	rollbackCapability, err := service.rcloneManagedRollbackCapabilityTx(ctx, db, repository.ID)
 	if err != nil {
 		return backupasset.RclonePublicationSummary{}, err
 	}
@@ -2138,7 +2143,7 @@ func (service *Service) RcloneVersioningSummary(ctx context.Context, taskID uint
 		return backupasset.SafeRclonePublicationSummary(summary), nil
 	}
 	var point model.RecoveryPoint
-	pointResult := service.db.WithContext(ctx).
+	pointResult := db.WithContext(ctx).
 		Where("repository_id = ? AND producing_task_id = ? AND semantics IN ?", repository.ID, taskID, []string{
 			string(backupasset.PointXirangManifest), string(backupasset.PointImportedBaseline),
 		}).Order("created_at DESC, id ASC").Limit(1).Find(&point)

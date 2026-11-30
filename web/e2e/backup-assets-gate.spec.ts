@@ -311,10 +311,10 @@ function tooltipTask(id: number, name: string, executorType = "rsync") {
 
 async function mockTasksTooltip(page: Page) {
   const tasks = [
-    tooltipTask(901, "tooltip-first"),
-    tooltipTask(902, "filler-one", "command"),
-    tooltipTask(903, "filler-two", "command"),
-    tooltipTask(904, "tooltip-last"),
+    tooltipTask(904, "tooltip-first"),
+    tooltipTask(903, "filler-one", "command"),
+    tooltipTask(902, "filler-two", "command"),
+    tooltipTask(901, "tooltip-last"),
   ];
 
   await page.route("**/api/v1/**", async (route) => {
@@ -339,8 +339,12 @@ async function mockTasksTooltip(page: Page) {
   });
 }
 
-async function mockEmptyFileSources(page: Page, role: "admin" | "operator") {
-  const tasks = [{ ...tooltipTask(905, "legacy-rsync"), status: "success" }];
+async function mockEmptyFileSources(
+  page: Page,
+  role: "admin" | "operator",
+  options?: { tasks?: unknown[] },
+) {
+  const tasks = options?.tasks ?? [{ ...tooltipTask(905, "legacy-rsync"), status: "success" }];
 
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
@@ -368,48 +372,6 @@ async function mockEmptyFileSources(page: Page, role: "admin" | "operator") {
   });
 }
 
-async function expectTooltipInsideScrollport(action: Locator, trigger: "focus" | "hover") {
-  const tooltip = action.locator('[role="tooltip"]');
-  if (trigger === "focus") {
-    await action.focus();
-    await expect(action).toBeFocused();
-  } else {
-    await action.evaluate((node) => (node as HTMLElement).blur());
-    await action.hover();
-  }
-  await expect(tooltip).toBeVisible();
-
-  const geometry = await tooltip.evaluate((node) => {
-    const scrollport = node.closest(".overflow-x-auto");
-    if (!(scrollport instanceof HTMLElement)) return null;
-    const rect = node.getBoundingClientRect();
-    const clip = scrollport.getBoundingClientRect();
-    return {
-      top: rect.top,
-      right: rect.right,
-      bottom: rect.bottom,
-      left: rect.left,
-      clipTop: clip.top,
-      clipRight: clip.right,
-      clipBottom: clip.bottom,
-      clipLeft: clip.left,
-      overflowX: window.getComputedStyle(scrollport).overflowX,
-      scrollWidth: scrollport.scrollWidth,
-      clientWidth: scrollport.clientWidth,
-      tooltipOverflows: node.scrollWidth > node.clientWidth,
-    };
-  });
-
-  expect(geometry).not.toBeNull();
-  expect(geometry!.overflowX).toBe("auto");
-  expect(geometry!.scrollWidth).toBeGreaterThan(geometry!.clientWidth);
-  expect(geometry!.tooltipOverflows).toBe(false);
-  expect(geometry!.top).toBeGreaterThanOrEqual(geometry!.clipTop - 1);
-  expect(geometry!.right).toBeLessThanOrEqual(geometry!.clipRight + 1);
-  expect(geometry!.bottom).toBeLessThanOrEqual(geometry!.clipBottom + 1);
-  expect(geometry!.left).toBeGreaterThanOrEqual(geometry!.clipLeft - 1);
-}
-
 test("closed FeatureLive does not open a searchable workspace", async ({ page }) => {
   await seedSession(page);
   await mockClosedFeature(page);
@@ -424,11 +386,16 @@ test("empty admin Files entry leads to the visible Tasks file preview action", a
     localStorage.setItem("xirang.tasks.view", JSON.stringify("list"));
   });
   await mockEmptyFileSources(page, "admin");
+  const sourcesResponse = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/v1/backup-file-sources/nodes" && response.request().method() === "GET",
+  );
   await page.goto("/app/backups/data");
+  expect(await (await sourcesResponse).json()).toMatchObject({ data: { items: [], next_cursor: null } });
 
   const heading = page.getByRole("heading", { name: "还没有可浏览的备份文件" });
   await expect(heading).toBeVisible();
   const onboarding = heading.locator("xpath=..");
+  await expect(onboarding).toContainText("「查看备份文件」");
   await expect(onboarding).toContainText("「文件预览」");
   await expect(page.getByRole("combobox", { name: "节点", exact: true })).toHaveCount(0);
   await expect(page.getByRole("searchbox")).toHaveCount(0);
@@ -437,16 +404,42 @@ test("empty admin Files entry leads to the visible Tasks file preview action", a
 
   await onboarding.getByRole("link", { name: "前往任务" }).click();
   await expect(page).toHaveURL(/\/app\/tasks$/);
-  const previewAction = page.getByRole("button", { name: "文件预览 接入或刷新任务 legacy-rsync 的文件预览", exact: true });
+  const moreTrigger = page.getByRole("button", { name: "任务 legacy-rsync 更多操作", exact: true });
+  await expect(moreTrigger).toBeVisible();
+  await moreTrigger.click();
+  const previewAction = page.getByRole("menuitem", { name: "查看备份文件", exact: true });
   await expect(previewAction).toBeVisible();
-  await expect(previewAction).toContainText("文件预览");
   await expect(previewAction).not.toHaveAttribute("aria-disabled", "true");
 });
 
 test("remote Rsync preflight opens a usable mobile preview dialog without connecting", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 720 });
   await seedSession(page, "en");
-  await mockEmptyFileSources(page, "admin");
+  const localLegacyBase = tooltipTask(905, "legacy-rsync");
+  const remoteLegacyBase = tooltipTask(906, "remote-rsync");
+  await mockEmptyFileSources(page, "admin", {
+    tasks: [
+      {
+        ...localLegacyBase,
+        status: "success",
+        enabled: false,
+        rsync_publication: {
+          ...localLegacyBase.rsync_publication,
+          local_versioning_supported: true,
+        },
+      },
+      {
+        ...remoteLegacyBase,
+        status: "success",
+        enabled: false,
+        node: { id: 18, name: "Remote node", host: "10.0.0.8" },
+        rsync_publication: {
+          ...remoteLegacyBase.rsync_publication,
+          local_versioning_supported: false,
+        },
+      },
+    ],
+  });
   await page.route("**/rsync-versioning/preflights", (route) =>
     route.fulfill(envelope({ reason: { code: "local_source_required", params: {} } }, 501)),
   );
@@ -457,16 +450,23 @@ test("remote Rsync preflight opens a usable mobile preview dialog without connec
   });
   await page.goto("/app/tasks");
 
-  const opener = page.getByRole("button", { name: "Manage Rsync versioned recovery points for legacy-rsync" });
-  await opener.press("Enter");
-  const versioning = page.getByRole("dialog", { name: /Rsync versioned recovery points/ });
-  await versioning.getByRole("button", { name: "Run preflight" }).press("Enter");
-  await expect(versioning.getByText(/This task reads from a remote source/)).toBeVisible();
-  await expect(versioning.getByRole("button", { name: "Enable versioning" })).toBeDisabled();
-  await versioning.getByRole("button", { name: "Open file preview setup" }).press("Enter");
+  const remoteOpener = page.getByRole("button", { name: "More actions for task remote-rsync", exact: true });
+  await remoteOpener.click();
+  await expect(page.getByRole("menuitem", { name: "Versioned recovery points…", exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
 
-  const preview = page.getByRole("dialog", { name: /Connect file preview/ });
-  const confirm = preview.getByRole("button", { name: "Connect or refresh file preview" });
+  const opener = page.getByRole("button", { name: "More actions for task legacy-rsync", exact: true });
+  await opener.focus();
+  await opener.press("Enter");
+  await page.getByRole("menuitem", { name: "Versioned recovery points…", exact: true }).click();
+  const versioning = page.getByRole("dialog", { name: /Rsync version history/ });
+  await versioning.getByRole("button", { name: "Run preflight" }).press("Enter");
+  await expect(versioning.getByText(/This task reads from a remote node/)).toBeVisible();
+  await expect(versioning.getByRole("button", { name: "Enable versioning" })).toBeDisabled();
+  await versioning.getByRole("button", { name: "Open file preview scan" }).press("Enter");
+
+  const preview = page.getByRole("dialog", { name: /Scan backup directory/ });
+  const confirm = preview.getByRole("button", { name: "Start scan" });
   await expect(confirm).toBeVisible();
   const close = confirm.locator("xpath=..").getByRole("button", { name: "Close" });
   const dialogBounds = (await preview.boundingBox())!;
@@ -568,34 +568,71 @@ test("directory Up navigation restores origin focus on mobile at 200% text zoom"
 for (const scenario of [
   {
     language: "zh" as const,
-    firstName: "文件预览 接入或刷新任务 tooltip-first 的文件预览",
-    lastName: "文件预览 接入或刷新任务 tooltip-last 的文件预览",
+    firstTrigger: "任务 tooltip-first 更多操作",
+    lastTrigger: "任务 tooltip-last 更多操作",
+    itemLabel: "查看备份文件",
+    disabledReason: "请等当前任务运行结束后再接入文件预览。",
   },
   {
     language: "en" as const,
-    firstName: "File preview Connect or refresh file preview for task tooltip-first",
-    lastName: "File preview Connect or refresh file preview for task tooltip-last",
+    firstTrigger: "More actions for task tooltip-first",
+    lastTrigger: "More actions for task tooltip-last",
+    itemLabel: "View backup files",
+    disabledReason: "Wait for the current run to finish to connect file preview.",
   },
 ]) {
-  test(`task table keeps first and last disabled tooltips inside the horizontal scrollport in ${scenario.language}`, async ({ page }) => {
+  test(`task table keeps first and last disabled preview menu items inside viewport without horizontal overflow in ${scenario.language}`, async ({ page }) => {
     await page.setViewportSize({ width: 900, height: 720 });
     await seedSession(page, scenario.language);
     await page.addInitScript(() => {
       localStorage.setItem("xirang.tasks.view", JSON.stringify("list"));
+      localStorage.setItem("xirang.tasks.sort", JSON.stringify("id_desc"));
     });
     await mockTasksTooltip(page);
     await page.goto("/app/tasks");
 
     const table = page.getByRole("table");
     await expect(table).toBeVisible();
-    const firstAction = page.getByRole("button", { name: scenario.firstName, exact: true });
-    const lastAction = page.getByRole("button", { name: scenario.lastName, exact: true });
+    const rows = table.locator("tbody tr");
+    await expect(rows).toHaveCount(4);
+    await expect(rows.first()).toContainText("tooltip-first");
+    await expect(rows.last()).toContainText("tooltip-last");
+    const firstTrigger = table.getByRole("button", { name: scenario.firstTrigger, exact: true });
+    const lastTrigger = table.getByRole("button", { name: scenario.lastTrigger, exact: true });
 
-    for (const action of [firstAction, lastAction]) {
-      await expect(action).toHaveAttribute("aria-disabled", "true");
-      await expect(action).toHaveAttribute("aria-describedby", /task-preview-connect-tooltip-table-/);
-      await expectTooltipInsideScrollport(action, "focus");
-      await expectTooltipInsideScrollport(action, "hover");
+    for (const trigger of [firstTrigger, lastTrigger]) {
+      await trigger.focus();
+      await trigger.press("Enter");
+      const menuItem = page.getByRole("menuitem", { name: new RegExp(scenario.itemLabel) });
+      await expect(menuItem).toBeVisible();
+      await expect(menuItem).toHaveAttribute("aria-disabled", "true");
+      await expect(menuItem).toContainText(scenario.disabledReason);
+      await page.keyboard.press("Home");
+      await expect(menuItem).toBeFocused();
+      const nextEnabledItem = page.getByRole("menu").locator('[role="menuitem"]:not([data-disabled]):not([aria-disabled="true"])').first();
+      await page.keyboard.press("ArrowDown");
+      await expect(nextEnabledItem).toBeFocused();
+      await page.keyboard.press("ArrowUp");
+      await expect(menuItem).toBeFocused();
+      await expect(menuItem).toHaveAccessibleName(new RegExp(scenario.disabledReason));
+      await page.keyboard.press("Enter");
+      await expect(menuItem).toBeVisible();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+
+      const box = (await menuItem.boundingBox())!;
+      expect(box).not.toBeNull();
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.y).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(900);
+      expect(box.y + box.height).toBeLessThanOrEqual(720);
+
+      const hasHorizontalOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(hasHorizontalOverflow).toBe(false);
+
+      await page.keyboard.press("Escape");
+      await expect(menuItem).toHaveCount(0);
     }
   });
 }

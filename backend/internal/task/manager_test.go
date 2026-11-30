@@ -4735,3 +4735,229 @@ func TestTaskArchiveSkipsScheduleReloadForArchivedTask(t *testing.T) {
 		t.Fatalf("archived resume mutated schedule: enabled=%v archived_at=%v next_run_at=%v", stillArchived.Enabled, stillArchived.ArchivedAt, stillArchived.NextRunAt)
 	}
 }
+
+func TestRunTaskFlushesThroughputOnSuccessAndWarning(t *testing.T) {
+	t.Run("success_flushes_immediately", func(t *testing.T) {
+		db := openManagerTestDB(t)
+		exec := &sampleExecutor{samples: []taskexec.ProgressSample{
+			{ThroughputMbps: 88.5, Percent: 100},
+		}}
+		m := NewManager(db, stubExecutorFactory{executor: exec}, nil, nil, nil, nil, 8, 90)
+		shutdownManagerOnCleanup(t, m)
+
+		node := model.Node{Name: "throughput-node", Host: "10.0.30.1", Username: "root", AuthType: "key", BackupDir: "tp-node"}
+		if err := db.Create(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		taskEntity := model.Task{
+			Name: "throughput-success", NodeID: node.ID, ExecutorType: "command",
+			Command: "true", Status: string(StatusPending), Enabled: true,
+		}
+		if err := db.Create(&taskEntity).Error; err != nil {
+			t.Fatal(err)
+		}
+		runID := createTestTaskRun(t, db, taskEntity.ID, "manual")
+		m.runTask(taskEntity.ID, runID, "manual", generateChainRunID())
+
+		var run model.TaskRun
+		if err := db.First(&run, runID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if run.Status != model.TaskRunStatusSuccess || run.ThroughputMbps != 88.5 {
+			t.Fatalf("success run status=%q throughput=%v, want success and 88.5", run.Status, run.ThroughputMbps)
+		}
+	})
+
+	t.Run("warning_persists_throughput", func(t *testing.T) {
+		db := openManagerTestDB(t)
+		exec := &sampleExecutor{samples: []taskexec.ProgressSample{
+			{ThroughputMbps: 64.25, Percent: 100},
+		}}
+		m := NewManager(db, stubExecutorFactory{executor: exec}, nil, nil, nil, nil, 8, 90)
+		shutdownManagerOnCleanup(t, m)
+
+		node := model.Node{Name: "throughput-warn-node", Host: "10.0.30.2", Username: "root", AuthType: "key", BackupDir: "tp-warn-node"}
+		if err := db.Create(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		policy := model.Policy{
+			Name: "warn-verify-policy", SourcePath: "/nonexistent/source", TargetPath: "/nonexistent/target",
+			VerifyEnabled: true, VerifySampleRate: 100, Enabled: true,
+		}
+		if err := model.CreatePolicyWithExplicitValues(db, &policy, model.PolicyCreateExplicitColumns()...); err != nil {
+			t.Fatal(err)
+		}
+		// Command task with verify_enabled=true & unsupported verify target produces warning status via verifier.
+		taskEntity := model.Task{
+			Name: "throughput-warning", NodeID: node.ID, PolicyID: &policy.ID,
+			ExecutorType: "restic", RsyncSource: "/nonexistent/src", RsyncTarget: "/nonexistent/target",
+			Status: string(StatusPending), Enabled: true,
+		}
+		if err := db.Create(&taskEntity).Error; err != nil {
+			t.Fatal(err)
+		}
+		runID := createTestTaskRun(t, db, taskEntity.ID, "manual")
+		m.runTask(taskEntity.ID, runID, "manual", generateChainRunID())
+
+		var run model.TaskRun
+		if err := db.First(&run, runID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if run.Status != model.TaskRunStatusWarning || run.ThroughputMbps != 64.25 {
+			t.Fatalf("warning run status=%q throughput=%v, want warning and 64.25", run.Status, run.ThroughputMbps)
+		}
+	})
+}
+
+func TestManagerPausePropagatesCancelErrorWhenCancelRunningTrue(t *testing.T) {
+	db := openManagerTestDB(t)
+	m := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
+	shutdownManagerOnCleanup(t, m)
+
+	node := model.Node{Name: "pause-cancel-err-node", Host: "10.0.31.1", Username: "root", AuthType: "key", BackupDir: "pause-cancel-err"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	taskEntity := model.Task{
+		Name: "pause-cancel-err-task", NodeID: node.ID, ExecutorType: "command",
+		Command: "true", Status: string(StatusRunning), Enabled: true,
+	}
+	if err := db.Create(&taskEntity).Error; err != nil {
+		t.Fatal(err)
+	}
+	futureLease := time.Now().UTC().Add(time.Hour)
+	run := model.TaskRun{
+		TaskID: taskEntity.ID, NodeIDSnapshot: node.ID, TriggerType: "manual",
+		Status: model.TaskRunStatusRunning, ExecutionOwnerID: "foreign-owner-id",
+		ExecutionLeaseUntil: &futureLease,
+	}
+	if err := db.Create(&run).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	err := m.Pause(taskEntity.ID, true)
+	if err == nil || !errors.Is(err, errTaskCancelConflict) {
+		t.Fatalf("Pause(cancelRunning=true) with foreign active lease error=%v, want errTaskCancelConflict", err)
+	}
+	var updated model.Task
+	if err := db.First(&updated, taskEntity.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if updated.Enabled {
+		t.Fatalf("task should still be disabled even when cancel fails: %+v", updated)
+	}
+}
+
+func TestManagerPauseCancelRunningCoversRestoreAndRetryingRuns(t *testing.T) {
+	t.Run("active restore TaskRun on success task is canceled and keeps task success", func(t *testing.T) {
+		db := openManagerTestDB(t)
+		m := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
+		shutdownManagerOnCleanup(t, m)
+
+		node := model.Node{Name: "pause-restore-node", Host: "10.0.31.2", Username: "root", AuthType: "key", BackupDir: "pause-restore"}
+		if err := db.Create(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		taskEntity := model.Task{
+			Name: "pause-restore-task", NodeID: node.ID, ExecutorType: "command",
+			Command: "true", Status: string(StatusSuccess), Enabled: true,
+		}
+		if err := db.Create(&taskEntity).Error; err != nil {
+			t.Fatal(err)
+		}
+		startedAt := time.Now().UTC().Add(-time.Second)
+		run := model.TaskRun{
+			TaskID: taskEntity.ID, NodeIDSnapshot: node.ID, TriggerType: "restore",
+			Status: model.TaskRunStatusRunning, StartedAt: &startedAt, ExecutionOwnerID: m.executionOwnerID,
+		}
+		if err := db.Create(&run).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		if err := m.Pause(taskEntity.ID, true); err != nil {
+			t.Fatalf("Pause(cancelRunning=true) on active restore run failed: %v", err)
+		}
+
+		var updatedTask model.Task
+		if err := db.First(&updatedTask, taskEntity.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if updatedTask.Enabled || updatedTask.Status != string(StatusSuccess) {
+			t.Fatalf("updatedTask = %+v, want enabled=false status=success", updatedTask)
+		}
+		var updatedRun model.TaskRun
+		if err := db.First(&updatedRun, run.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if updatedRun.Status != model.TaskRunStatusCanceled {
+			t.Fatalf("restore run status = %q, want canceled", updatedRun.Status)
+		}
+	})
+
+	t.Run("foreign-owned restore TaskRun on disabled task propagates cancel error", func(t *testing.T) {
+		db := openManagerTestDB(t)
+		m := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
+		shutdownManagerOnCleanup(t, m)
+
+		node := model.Node{Name: "pause-restore-foreign-node", Host: "10.0.31.3", Username: "root", AuthType: "key", BackupDir: "pause-restore-foreign"}
+		if err := db.Create(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		taskEntity := model.Task{
+			Name: "pause-restore-foreign-task", NodeID: node.ID, ExecutorType: "command",
+			Command: "true", Status: string(StatusSuccess), Enabled: false,
+		}
+		if err := db.Create(&taskEntity).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("enabled", false).Error; err != nil {
+			t.Fatal(err)
+		}
+		futureLease := time.Now().UTC().Add(time.Hour)
+		run := model.TaskRun{
+			TaskID: taskEntity.ID, NodeIDSnapshot: node.ID, TriggerType: "restore",
+			Status: model.TaskRunStatusRunning, ExecutionOwnerID: "foreign-restore-owner",
+			ExecutionLeaseUntil: &futureLease,
+		}
+		if err := db.Create(&run).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		err := m.Pause(taskEntity.ID, true)
+		if err == nil || !errors.Is(err, errTaskCancelConflict) {
+			t.Fatalf("Pause(cancelRunning=true) on foreign restore run error=%v, want errTaskCancelConflict", err)
+		}
+	})
+
+	t.Run("retrying task with active run and cancelRunning=true invokes Cancel before marking canceled", func(t *testing.T) {
+		db := openManagerTestDB(t)
+		m := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
+		shutdownManagerOnCleanup(t, m)
+
+		node := model.Node{Name: "pause-retrying-node", Host: "10.0.31.4", Username: "root", AuthType: "key", BackupDir: "pause-retrying"}
+		if err := db.Create(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		taskEntity := model.Task{
+			Name: "pause-retrying-task", NodeID: node.ID, ExecutorType: "command",
+			Command: "true", Status: string(StatusRetrying), Enabled: true,
+		}
+		if err := db.Create(&taskEntity).Error; err != nil {
+			t.Fatal(err)
+		}
+		futureLease := time.Now().UTC().Add(time.Hour)
+		run := model.TaskRun{
+			TaskID: taskEntity.ID, NodeIDSnapshot: node.ID, TriggerType: "retry",
+			Status: model.TaskRunStatusRetrying, ExecutionOwnerID: "foreign-retry-owner",
+			ExecutionLeaseUntil: &futureLease,
+		}
+		if err := db.Create(&run).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		err := m.Pause(taskEntity.ID, true)
+		if err == nil || !errors.Is(err, errTaskCancelConflict) {
+			t.Fatalf("Pause(cancelRunning=true) on foreign retrying run error=%v, want errTaskCancelConflict", err)
+		}
+	})
+}

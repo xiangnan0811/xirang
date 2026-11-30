@@ -5,47 +5,71 @@ import { useSharedContext } from "@/context/shared-context.hooks";
 import { useNodesContext } from "@/context/nodes-context.hooks";
 import { useTasksContext } from "@/context/tasks-context.hooks";
 import { usePoliciesContext } from "@/context/policies-context.hooks";
+import { Badge } from "@/components/ui/badge";
 import { DataSurface, DataSurfaceContent, DataSurfaceToolbar } from "@/components/ui/data-surface";
 import { LoadingState } from "@/components/ui/loading-state";
 import { Pagination } from "@/components/ui/pagination";
 import { StatCardsSection } from "@/components/ui/stat-cards-section";
 import { InventoryRetryAlert } from "@/components/ui/inventory-retry-alert";
 import { toast } from "@/components/ui/toast-sonner";
+import { BatchCommandDialog } from "@/components/batch-command-dialog";
+import { BatchResultDialog } from "@/components/batch-result-dialog";
 import {
   dialogOpenerFromTarget,
+  focusablePeerOf,
   restoreConnectedDialogOpener,
+  restoreDialogOpenerOrFallback,
 } from "@/components/ui/dialog-opener";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
-import { ViewModeToggle } from "@/components/ui/view-mode-toggle";
 import { useClientPagination } from "@/hooks/use-client-pagination";
 import { useConfirm } from "@/hooks/use-confirm";
 import { usePageFilters } from "@/hooks/use-page-filters";
 import { usePersistentState } from "@/hooks/use-persistent-state";
 import { useStepUpAction } from "@/hooks/use-step-up-action";
+import { useVisibilityPolling } from "@/hooks/use-visibility-polling";
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 import { useAuth } from "@/context/auth-context.hooks";
 import { sensitiveStepUpBlock } from "@/lib/sensitive-step-up";
 import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import type { AuthRole } from "@/context/auth-context.shared";
 import { apiClient } from "@/lib/api/client";
+import { createTaskBatchTriggerApi } from "@/lib/api/task-batch-trigger-api";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import { getErrorMessage } from "@/lib/utils";
 import { ApiError, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import type { NewTaskInput, TaskRecord, TaskRunRecord, UpdateTaskInput } from "@/types/domain";
 import { TasksGrid } from "@/pages/tasks-page.grid";
-import type { PendingActionType } from "@/pages/tasks-page.utils";
 import { TasksTable } from "@/pages/tasks-page.table";
-import { normalizeStatusFilter, taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
+import {
+  canManageTaskRcloneVersioning,
+  canManageTaskRsyncVersioning,
+} from "@/pages/tasks-page.actions-menu.utils";
+import {
+  computeTaskStats,
+  getVisibleChainTasks,
+  isSavedScheduleSyncUnavailableError,
+  isTaskActivelyRunning,
+  matchesTaskStatusFilter,
+  normalizeSortBy,
+  normalizeStatusFilter,
+  orderTasksWithDependencyChains,
+  sortTasks,
+  taskPreviewConnectEligibility,
+  type PendingByTaskId,
+  type TaskPendingAction,
+  type TaskSortBy,
+  type TaskStatusFilter,
+} from "@/pages/tasks-page.utils";
 import { TasksPageDialogs } from "@/pages/tasks-page.dialogs";
 import { TasksFilters } from "@/pages/tasks-page.filters";
 import { TasksHero } from "@/pages/tasks-page.hero";
-import { TasksBulkBar } from "@/pages/tasks-page.bulk-bar";
-import { TaskRunStatistics } from "@/pages/tasks-page.statistics-panel";
 
 const keywordStorageKey = "xirang.tasks.keyword";
 const statusStorageKey = "xirang.tasks.status";
 const nodeStorageKey = "xirang.tasks.node";
 const viewStorageKey = "xirang.tasks.view";
+const sortStorageKey = "xirang.tasks.sort";
+const taskBatchTriggerApi = createTaskBatchTriggerApi();
 
 type TasksViewMode = "cards" | "list";
 
@@ -60,13 +84,19 @@ function isTaskTriggerRole(role: AuthRole | null): boolean {
 export function TasksPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { globalSearch, setGlobalSearch } = useSharedContext();
+  const {
+    globalSearch,
+    setGlobalSearch,
+    refreshVersion = 0,
+    overviewPollVersion = 0,
+  } = useSharedContext();
   const { nodes, refreshNodes } = useNodesContext();
   const {
     tasks,
     tasksLoading,
     tasksError,
     tasksLoaded,
+    tasksInventoryComplete = true,
     createTask,
     updateTask,
     deleteTask,
@@ -77,38 +107,47 @@ export function TasksPage() {
     resumeTask,
     skipNextTask,
     refreshTasks,
+    reloadTaskById,
   } = useTasksContext();
   const { policies, refreshPolicies } = usePoliciesContext();
   const loading = (tasksLoading || !tasksLoaded) && tasks.length === 0 && !tasksError;
   const requestFailed = Boolean(tasksError) && tasks.length === 0;
+  const statsUnavailable = loading || requestFailed;
 
   useEffect(() => {
     void refreshTasks();
+  }, [refreshTasks, refreshVersion, overviewPollVersion]);
+
+  useEffect(() => {
     void refreshNodes();
     void refreshPolicies();
-  }, [refreshTasks, refreshNodes, refreshPolicies]);
+  }, [refreshNodes, refreshPolicies, refreshVersion]);
 
-  // 当有活跃任务（running/pending/retrying 或有活跃 run 如 restore）时，每 5 秒自动刷新
-  useEffect(() => {
-    const hasActiveTask = tasks.some(
-      (t) => t.status === "running" || t.status === "pending" || t.status === "retrying" || t.hasActiveRun
-    );
-    if (!hasActiveTask) return;
+  const hasActiveExecution = useMemo(
+    () => tasks.some((task) => isTaskActivelyRunning(task)),
+    [tasks],
+  );
 
-    const interval = setInterval(() => {
+  // Only poll actively executing tasks (running / retrying / active run) while tab is visible.
+  useVisibilityPolling(
+    () => {
       void refreshTasks();
-    }, 5_000);
-    return () => clearInterval(interval);
-  }, [tasks, refreshTasks]);
+    },
+    5_000,
+    { enabled: hasActiveExecution, immediate: false },
+  );
 
   const { confirm, dialog, cancelPending } = useConfirm();
 
   const {
-    keyword, setKeyword,
-    status: statusFilterRaw, setStatus: setStatusFilterRaw,
-    node: nodeFilter, setNode: setNodeFilter,
+    keyword,
+    setKeyword: setKeywordRaw,
+    status: statusFilterRaw,
+    setStatus: setStatusFilterRaw,
+    node: nodeFilter,
+    setNode: setNodeFilterRaw,
     deferredKeyword,
-    reset: resetFilters,
+    reset: resetPageFilters,
   } = usePageFilters({
     keyword: { key: keywordStorageKey, default: "" },
     status: { key: statusStorageKey, default: "all" },
@@ -116,38 +155,80 @@ export function TasksPage() {
   }, globalSearch, setGlobalSearch);
   const [viewModeRaw, setViewModeRaw] =
     usePersistentState<string>(viewStorageKey, "cards");
+  const [sortByRaw, setSortByRaw] =
+    usePersistentState<string>(sortStorageKey, "attention_recent");
 
   const statusFilter = normalizeStatusFilter(statusFilterRaw);
+  const sortBy = normalizeSortBy(sortByRaw);
   const viewMode: TasksViewMode = viewModeRaw === "list" ? "list" : "cards";
 
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const inventoryRef = useRef<HTMLDivElement | null>(null);
+  const taskActionsOpenerRef = useRef<HTMLElement | null>(null);
   const createTaskOpenerRef = useRef<HTMLElement | null>(null);
   const editTaskOpenerRef = useRef<HTMLElement | null>(null);
   const historyTaskOpenerRef = useRef<HTMLElement | null>(null);
+  const pauseOpenerRef = useRef<HTMLElement | null>(null);
+  const deleteOpenerRef = useRef<HTMLElement | null>(null);
   // Shared by the Rsync versioning and preview-connect dialogs: they never overlap, and a versioning
   // handoff to preview must still return focus to the control that opened versioning.
   const versioningPreviewOpenerRef = useRef<HTMLElement | null>(null);
+  const rcloneVersioningOpenerRef = useRef<HTMLElement | null>(null);
+  const inFlightTaskIdsRef = useRef<Set<number>>(new Set());
   const tokenRef = useRef<string | null>(null);
   const roleRef = useRef<AuthRole | null>(null);
   const mountedRef = useRef(false);
   const identityGenerationRef = useRef(0);
+
+  const rememberTaskActionsOpener = (event: { target: EventTarget | null }) => {
+    if (!(event.target instanceof Element)) return;
+    const trigger = event.target.closest<HTMLElement>("[data-task-actions-trigger]");
+    if (trigger) {
+      taskActionsOpenerRef.current = trigger;
+    }
+  };
+
+  const resolveMenuOpener = (opener?: EventTarget | null): HTMLElement | null =>
+    dialogOpenerFromTarget(opener) ?? taskActionsOpenerRef.current;
+
+  const restoreTaskDialogFocus = (
+    event: Parameters<DialogCloseAutoFocus>[0],
+    opener: HTMLElement | null,
+  ) => {
+    restoreDialogOpenerOrFallback(event, opener, (staleOpener) => {
+      const inventory = inventoryRef.current;
+      return focusablePeerOf(staleOpener, "data-task-actions-trigger", inventory) ?? inventory;
+    });
+  };
+
   const restoreCreateTaskOpener: DialogCloseAutoFocus = (event) => {
     restoreConnectedDialogOpener(event, createTaskOpenerRef.current);
   };
   const restoreEditTaskOpener: DialogCloseAutoFocus = (event) => {
-    restoreConnectedDialogOpener(event, editTaskOpenerRef.current);
+    restoreTaskDialogFocus(event, editTaskOpenerRef.current ?? taskActionsOpenerRef.current);
   };
   const restoreHistoryTaskOpener: DialogCloseAutoFocus = (event) => {
-    restoreConnectedDialogOpener(event, historyTaskOpenerRef.current);
+    restoreTaskDialogFocus(event, historyTaskOpenerRef.current);
   };
   const restoreVersioningPreviewOpener: DialogCloseAutoFocus = (event) => {
-    restoreConnectedDialogOpener(event, versioningPreviewOpenerRef.current);
+    restoreTaskDialogFocus(event, versioningPreviewOpenerRef.current ?? taskActionsOpenerRef.current);
   };
+  const restoreRcloneVersioningOpener: DialogCloseAutoFocus = (event) => {
+    restoreTaskDialogFocus(event, rcloneVersioningOpenerRef.current ?? taskActionsOpenerRef.current);
+  };
+  const restorePauseOpener: DialogCloseAutoFocus = (event) => {
+    restoreTaskDialogFocus(event, pauseOpenerRef.current ?? taskActionsOpenerRef.current);
+  };
+  const restoreDeleteOpener: DialogCloseAutoFocus = (event) => {
+    restoreTaskDialogFocus(event, deleteOpenerRef.current ?? taskActionsOpenerRef.current);
+  };
+
   const openTaskCreateFromInventory = (open: boolean, opener?: EventTarget | null) => {
     if (open && !isTaskWriteRole(roleRef.current)) return;
     if (open) createTaskOpenerRef.current = dialogOpenerFromTarget(opener);
     setCreateDialogOpen(open);
   };
+
   const { token: authToken, role, totpEnabled } = useAuth();
   const canWriteTasks = isTaskWriteRole(role);
   const canTriggerTasks = isTaskTriggerRole(role);
@@ -158,22 +239,23 @@ export function TasksPage() {
     STEP_UP_ACTIONS.taskBatchTrigger,
     { persist: false, reuseCached: false },
   );
+
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<TaskRecord | null>(null);
-  const [pendingAction, setPendingAction] = useState<PendingActionType>(null);
+  const [pendingByTaskId, setPendingByTaskId] = useState<PendingByTaskId>({});
   const [historyTask, setHistoryTask] = useState<TaskRecord | null>(null);
   const [selectedRun, setSelectedRun] = useState<TaskRunRecord | null>(null);
-  const [batchDialogOpen, setBatchDialogOpen] = useState(false);
-  const [batchDefaultNodeIds, setBatchDefaultNodeIds] = useState<number[] | undefined>(undefined);
-  const [batchResultId, setBatchResultId] = useState<string | null>(null);
-  const [batchRetain, setBatchRetain] = useState(false);
   const [rsyncVersioningTask, setRsyncVersioningTask] = useState<TaskRecord | null>(null);
   const [rcloneVersioningTask, setRcloneVersioningTask] = useState<TaskRecord | null>(null);
   const [previewConnectTask, setPreviewConnectTask] = useState<TaskRecord | null>(null);
+  const [batchDialogOpen, setBatchDialogOpen] = useState(false);
+  const [batchDefaultNodeIds, setBatchDefaultNodeIds] = useState<number[] | undefined>();
+  const [batchResult, setBatchResult] = useState<{ batchId: string; retain: boolean } | null>(null);
   const [selectedTaskIds, setSelectedTaskIds] = useState<number[]>([]);
   const [pauseConfirmTask, setPauseConfirmTask] = useState<TaskRecord | null>(null);
-  // Chain folding state: set of parent task ids whose children are expanded
-  const [expandedChains, setExpandedChains] = useState<Set<string>>(new Set());
+  const [deleteConfirmTask, setDeleteConfirmTask] = useState<TaskRecord | null>(null);
+  // Chains are expanded by default; collapsed parent task IDs are stored in this set.
+  const [collapsedChains, setCollapsedChains] = useState<Set<number>>(new Set());
   const [trackedIdentity, setTrackedIdentity] = useState<{ token: string | null; role: AuthRole | null }>({
     token: authToken,
     role,
@@ -188,9 +270,13 @@ export function TasksPage() {
     tokenRef.current = authToken;
     roleRef.current = role;
     mountedRef.current = true;
+    const inFlightTaskIds = inFlightTaskIdsRef.current;
     return () => {
       identityGenerationRef.current = generation + 1;
       mountedRef.current = false;
+      taskActionsOpenerRef.current = null;
+      rcloneVersioningOpenerRef.current = null;
+      inFlightTaskIds.clear();
       cancelPending();
     };
   }, [authToken, role, cancelPending]);
@@ -205,23 +291,23 @@ export function TasksPage() {
       if (batchDialogOpen) setBatchDialogOpen(false);
       if (batchDefaultNodeIds !== undefined) setBatchDefaultNodeIds(undefined);
       if (pauseConfirmTask) setPauseConfirmTask(null);
+      if (deleteConfirmTask) setDeleteConfirmTask(null);
       if (selectedTaskIds.length > 0) setSelectedTaskIds([]);
     }
-    if (pendingAction) setPendingAction(null);
+    if (Object.keys(pendingByTaskId).length > 0) setPendingByTaskId({});
     if (role !== "admin" || tokenChanged) {
       if (rsyncVersioningTask) setRsyncVersioningTask(null);
       if (rcloneVersioningTask) setRcloneVersioningTask(null);
       if (previewConnectTask) setPreviewConnectTask(null);
     }
-    if (tokenChanged && batchResultId !== null) {
-      setBatchResultId(null);
-    }
+    if (tokenChanged && batchResult) setBatchResult(null);
   }
 
   const writeStillCurrent = (generation: number, sessionGeneration: number) =>
     mountedRef.current
     && identityGenerationRef.current === generation
     && getAuthSessionGeneration() === sessionGeneration
+    && !isAuthTransitionActive()
     && isTaskWriteRole(roleRef.current);
 
   const triggerStillCurrent = (generation: number, sessionGeneration: number) =>
@@ -231,43 +317,80 @@ export function TasksPage() {
     && !isAuthTransitionActive()
     && isTaskTriggerRole(roleRef.current);
 
+  const setTaskPending = (taskId: number, action: TaskPendingAction) => {
+    setPendingByTaskId((prev) => ({ ...prev, [taskId]: action }));
+  };
+
+  const clearTaskPending = (taskId: number) => {
+    setPendingByTaskId((prev) => {
+      if (!(taskId in prev)) return prev;
+      const next = { ...prev };
+      delete next[taskId];
+      return next;
+    });
+  };
+
   const filteredTasks = useMemo(() => {
     const effectiveKeyword = deferredKeyword.trim().toLowerCase();
 
-    return [...tasks]
-      .filter((task) => {
-        if (statusFilter === "paused" && task.enabled !== false) {
-          return false;
-        }
-        if (statusFilter !== "all" && statusFilter !== "paused" && task.status !== statusFilter) {
-          return false;
-        }
-        if (nodeFilter !== "all" && String(task.nodeId) !== nodeFilter) {
-          return false;
-        }
-        if (!effectiveKeyword) {
-          return true;
-        }
+    const filtered = tasks.filter((task) => {
+      if (!matchesTaskStatusFilter(task, statusFilter)) {
+        return false;
+      }
+      if (nodeFilter !== "all" && String(task.nodeId) !== nodeFilter) {
+        return false;
+      }
+      if (!effectiveKeyword) {
+        return true;
+      }
 
-        const text =
-          `${task.id} ${task.name ?? ""} ${task.policyName} ${task.nodeName} ${task.status} ${task.errorCode ?? ""} ${task.lastError ?? ""}`
-            .toLowerCase()
-            .trim();
-        return text.includes(effectiveKeyword);
-      })
-      .sort((first, second) => second.id - first.id);
-  }, [deferredKeyword, nodeFilter, statusFilter, tasks]);
+      const text =
+        `${task.id} ${task.name ?? ""} ${task.policyName} ${task.nodeName} ${task.status} ${task.errorCode ?? ""} ${task.lastError ?? ""}`
+          .toLowerCase()
+          .trim();
+      return text.includes(effectiveKeyword);
+    });
 
-  const { pagedItems: pagedTasks, page, pageSize, total: filteredTotal, setPage, setPageSize } = useClientPagination(filteredTasks);
+    const sorted = sortTasks(filtered, sortBy);
+    return orderTasksWithDependencyChains(sorted);
+  }, [deferredKeyword, nodeFilter, sortBy, statusFilter, tasks]);
+
+  const visibleTasksBeforePagination = useMemo(
+    () => getVisibleChainTasks(filteredTasks, collapsedChains),
+    [collapsedChains, filteredTasks],
+  );
+
+  const { pagedItems: pagedTasks, page, pageSize, total: filteredTotal, setPage, setPageSize } = useClientPagination(visibleTasksBeforePagination);
+
+  const filterKey = `${keyword}\0${statusFilter}\0${nodeFilter}\0${sortBy}`;
+  const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
+  if (prevFilterKey !== filterKey) {
+    setPrevFilterKey(filterKey);
+    if (page !== 1) {
+      setPage(1);
+    }
+  }
+
+  const visiblePagedTasks = pagedTasks;
 
   const selectedTaskSet = useMemo(() => new Set(selectedTaskIds), [selectedTaskIds]);
-  const allVisibleSelected = pagedTasks.length > 0
-    && pagedTasks.every((t) => selectedTaskSet.has(t.id));
+  const visiblePagedIdSet = useMemo(
+    () => new Set(visiblePagedTasks.map((t) => t.id)),
+    [visiblePagedTasks],
+  );
+  const allVisibleSelected = visiblePagedTasks.length > 0
+    && visiblePagedTasks.every((t) => selectedTaskSet.has(t.id));
+  const hiddenSelectedCount = useMemo(
+    () => selectedTaskIds.filter((id) => !visiblePagedIdSet.has(id)).length,
+    [selectedTaskIds, visiblePagedIdSet],
+  );
 
   const toggleTaskSelection = useCallback((id: number, checked: boolean) => {
     if (!isTaskWriteRole(roleRef.current)) return;
     setSelectedTaskIds((prev) =>
-      checked ? [...prev, id] : prev.filter((x) => x !== id)
+      checked
+        ? (prev.includes(id) ? prev : [...prev, id])
+        : prev.filter((x) => x !== id)
     );
   }, []);
 
@@ -276,19 +399,23 @@ export function TasksPage() {
     setSelectedTaskIds((prev) => {
       if (checked) {
         const ids = new Set(prev);
-        for (const t of pagedTasks) ids.add(t.id);
+        for (const t of visiblePagedTasks) ids.add(t.id);
         return Array.from(ids);
       }
-      const visibleIds = new Set(pagedTasks.map((t) => t.id));
+      const visibleIds = new Set(visiblePagedTasks.map((t) => t.id));
       return prev.filter((id) => !visibleIds.has(id));
     });
-  }, [pagedTasks]);
+  }, [visiblePagedTasks]);
+
+  const keepVisibleSelection = useCallback(() => {
+    setSelectedTaskIds((prev) => prev.filter((id) => visiblePagedIdSet.has(id)));
+  }, [visiblePagedIdSet]);
 
   if (!canWriteTasks) {
     if (selectedTaskIds.length > 0) {
       setSelectedTaskIds([]);
     }
-  } else {
+  } else if (tasksInventoryComplete) {
     const taskIdSet = new Set(tasks.map((task) => task.id));
     const validSelectedTaskIds = selectedTaskIds.filter((id) => taskIdSet.has(id));
     if (validSelectedTaskIds.length !== selectedTaskIds.length) {
@@ -296,47 +423,57 @@ export function TasksPage() {
     }
   }
 
-  const handleToggleChain = useCallback((chainKey: string) => {
-    setExpandedChains((prev) => {
+  const handleToggleChain = useCallback((parentTaskId: number) => {
+    setCollapsedChains((prev) => {
       const next = new Set(prev);
-      if (next.has(chainKey)) {
-        next.delete(chainKey);
+      if (next.has(parentTaskId)) {
+        next.delete(parentTaskId);
       } else {
-        next.add(chainKey);
+        next.add(parentTaskId);
       }
       return next;
     });
   }, []);
 
-  const taskStats = useMemo(() => {
-    let pending = 0;
-    let running = 0;
-    let failed = 0;
-    let success = 0;
-    let paused = 0;
-    for (const task of tasks) {
-      if (!task.enabled) {
-        paused += 1;
-      }
-      if (task.status === "pending") {
-        pending += 1;
-      } else if (task.status === "running" || task.status === "retrying") {
-        running += 1;
-      } else if (task.status === "failed") {
-        failed += 1;
-      } else if (task.status === "success") {
-        success += 1;
-      }
-    }
-    return { pending, running, failed, success, paused };
-  }, [tasks]);
+  const taskStats = useMemo(() => computeTaskStats(tasks), [tasks]);
+
+  const setKeyword = (value: string) => {
+    setKeywordRaw(value);
+    setPage(1);
+  };
+  const setStatusFilter = (value: string) => {
+    setStatusFilterRaw(value);
+    setPage(1);
+  };
+  const setNodeFilter = (value: string) => {
+    setNodeFilterRaw(value);
+    setPage(1);
+  };
+  const setSortBy = (nextSort: TaskSortBy) => {
+    setSortByRaw(nextSort);
+    setPage(1);
+  };
+  const resetFilters = () => {
+    resetPageFilters();
+    setSortByRaw("attention_recent");
+    setPage(1);
+  };
+  const hasActiveFilters =
+    keyword.trim() !== ""
+    || statusFilter !== "all"
+    || nodeFilter !== "all"
+    || sortBy !== "attention_recent";
+
+  const toggleStatFilter = (target: TaskStatusFilter) => {
+    setStatusFilter(statusFilter === target ? "all" : target);
+  };
 
   const handleCreateTask = async (input: NewTaskInput) => {
-    if (!isTaskWriteRole(roleRef.current)) return;
-    // Dialog validates name/node before calling this handler; early-return silently if bypassed
-    if (!input.name.trim() || !input.nodeId) return;
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
+    if (!writeStillCurrent(generation, sessionGeneration)) return;
+    // Dialog validates name/node before calling this handler; early-return silently if bypassed
+    if (!input.name.trim() || !input.nodeId) return;
 
     try {
       const taskId = await createTask(input);
@@ -351,7 +488,7 @@ export function TasksPage() {
 
   const handleEdit = (task: TaskRecord, opener?: EventTarget | null) => {
     if (!isTaskWriteRole(roleRef.current)) return;
-    editTaskOpenerRef.current = dialogOpenerFromTarget(opener);
+    editTaskOpenerRef.current = resolveMenuOpener(opener);
     setEditingTask(task);
     setEditDialogOpen(true);
   };
@@ -366,30 +503,53 @@ export function TasksPage() {
     if (roleRef.current !== "admin") return;
     const eligibility = taskPreviewConnectEligibility(task, canConnectTaskPreview);
     if (!eligibility.visible || eligibility.disabled) return;
-    versioningPreviewOpenerRef.current = dialogOpenerFromTarget(opener);
+    versioningPreviewOpenerRef.current = resolveMenuOpener(opener);
     setPreviewConnectTask(task);
   };
 
   const handleManageRsyncVersioning = (task: TaskRecord, opener?: EventTarget | null) => {
-    if (roleRef.current !== "admin" || task.executorType !== "rsync" || !task.rsyncPublication) {
+    if (!canManageTaskRsyncVersioning(task, roleRef.current === "admin")) {
       return;
     }
-    versioningPreviewOpenerRef.current = dialogOpenerFromTarget(opener);
+    versioningPreviewOpenerRef.current = resolveMenuOpener(opener);
     setRsyncVersioningTask(task);
   };
 
-  const handleManageRcloneVersioning = (task: TaskRecord) => {
-    if (roleRef.current !== "admin" || task.executorType !== "rclone" || !task.rclonePublication) {
+  const handleManageRcloneVersioning = (task: TaskRecord, opener?: EventTarget | null) => {
+    if (!canManageTaskRcloneVersioning(task, roleRef.current === "admin")) {
       return;
     }
+    rcloneVersioningOpenerRef.current = resolveMenuOpener(opener);
     setRcloneVersioningTask(task);
   };
 
-  const handleUpdateTask = async (input: UpdateTaskInput) => {
-    if (!isTaskWriteRole(roleRef.current) || !editingTask) return;
-    const taskId = editingTask.id;
+  const handleReloadTask = async (taskId: number): Promise<TaskRecord | null> => {
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
+    if (!writeStillCurrent(generation, sessionGeneration)) return null;
+    if (!tokenRef.current) {
+      return tasks.find((task) => task.id === taskId) ?? null;
+    }
+    if (!reloadTaskById) {
+      return null;
+    }
+    try {
+      const reloaded = await reloadTaskById(taskId);
+      if (!writeStillCurrent(generation, sessionGeneration)) return null;
+      if (reloaded?.archived === true) {
+        setSelectedTaskIds((prev) => prev.filter((id) => id !== taskId));
+      }
+      return reloaded;
+    } catch {
+      return null;
+    }
+  };
+
+  const handleUpdateTask = async (input: UpdateTaskInput) => {
+    const generation = identityGenerationRef.current;
+    const sessionGeneration = getAuthSessionGeneration();
+    if (!writeStillCurrent(generation, sessionGeneration) || !editingTask) return;
+    const taskId = editingTask.id;
     try {
       await updateTask(taskId, input);
       if (!writeStillCurrent(generation, sessionGeneration)) return;
@@ -398,12 +558,10 @@ export function TasksPage() {
       toast.success(t("tasks.updateSuccess", { id: taskId }));
     } catch (error) {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
-      toast.error(error instanceof ApiError && error.status === 409
-        ? t("taskCreate.conflictStaleRevision")
-        : getErrorMessage(error));
-      if (error instanceof ApiError && error.status === 409) {
+      if ((error instanceof ApiError && error.status === 409) || isSavedScheduleSyncUnavailableError(error)) {
         throw error;
       }
+      toast.error(getErrorMessage(error));
     }
   };
 
@@ -416,13 +574,13 @@ export function TasksPage() {
   };
 
   const handleTrigger = async (taskId: number) => {
-    if (!isTaskTriggerRole(roleRef.current)) return;
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
     const isCurrent = () => triggerStillCurrent(generation, sessionGeneration);
-    if (!isCurrent()) return;
+    if (!isCurrent() || inFlightTaskIdsRef.current.has(taskId)) return;
+    inFlightTaskIdsRef.current.add(taskId);
+    setTaskPending(taskId, "trigger");
     try {
-      setPendingAction({ id: taskId, action: "trigger" });
       await triggerTask(taskId, isCurrent);
       if (!isCurrent()) return;
       toast.success(t("tasks.triggerSuccess", { id: taskId }));
@@ -439,39 +597,47 @@ export function TasksPage() {
       }
       toast.error(getErrorMessage(error));
     } finally {
+      if (identityGenerationRef.current === generation) {
+        inFlightTaskIdsRef.current.delete(taskId);
+      }
       if (isCurrent()) {
-        setPendingAction(null);
+        clearTaskPending(taskId);
       }
     }
   };
 
   const handleCancel = async (taskId: number) => {
-    if (!isTaskWriteRole(roleRef.current)) return;
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
+    if (!writeStillCurrent(generation, sessionGeneration) || inFlightTaskIdsRef.current.has(taskId)) return;
+    inFlightTaskIdsRef.current.add(taskId);
+    setTaskPending(taskId, "cancel");
     try {
-      setPendingAction({ id: taskId, action: "cancel" });
       await cancelTask(taskId);
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.success(t("tasks.cancelSuccess", { id: taskId }));
+      void refreshTasks();
     } catch (error) {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.error(getErrorMessage(error));
     } finally {
+      if (identityGenerationRef.current === generation) {
+        inFlightTaskIdsRef.current.delete(taskId);
+      }
       if (writeStillCurrent(generation, sessionGeneration)) {
-        setPendingAction(null);
+        clearTaskPending(taskId);
       }
     }
   };
 
   const handleRetry = async (taskId: number) => {
-    if (!isTaskTriggerRole(roleRef.current)) return;
-    if (protectedTaskBlocked()) return;
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
     const isCurrent = () => triggerStillCurrent(generation, sessionGeneration);
+    if (!isCurrent() || protectedTaskBlocked() || inFlightTaskIdsRef.current.has(taskId)) return;
+    inFlightTaskIdsRef.current.add(taskId);
+    setTaskPending(taskId, "retry");
     try {
-      setPendingAction({ id: taskId, action: "retry" });
       await retryTask(taskId, isCurrent);
       if (!isCurrent()) return;
       toast.success(t("tasks.retrySuccess", { id: taskId }));
@@ -479,18 +645,22 @@ export function TasksPage() {
       if (!isCurrent()) return;
       toast.error(getErrorMessage(error));
     } finally {
+      if (identityGenerationRef.current === generation) {
+        inFlightTaskIdsRef.current.delete(taskId);
+      }
       if (isCurrent()) {
-        setPendingAction(null);
+        clearTaskPending(taskId);
       }
     }
   };
 
   const handlePause = async (taskId: number, cancelRunning?: boolean) => {
-    if (!isTaskWriteRole(roleRef.current)) return;
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
+    if (!writeStillCurrent(generation, sessionGeneration) || inFlightTaskIdsRef.current.has(taskId)) return;
+    inFlightTaskIdsRef.current.add(taskId);
+    setTaskPending(taskId, "pause");
     try {
-      setPendingAction({ id: taskId, action: "pause" });
       await pauseTask(taskId, cancelRunning);
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.success(t("tasks.pauseSuccess", { id: taskId }));
@@ -498,18 +668,22 @@ export function TasksPage() {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.error(getErrorMessage(error));
     } finally {
+      if (identityGenerationRef.current === generation) {
+        inFlightTaskIdsRef.current.delete(taskId);
+      }
       if (writeStillCurrent(generation, sessionGeneration)) {
-        setPendingAction(null);
+        clearTaskPending(taskId);
       }
     }
   };
 
   const handleResume = async (taskId: number) => {
-    if (!isTaskWriteRole(roleRef.current)) return;
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
+    if (!writeStillCurrent(generation, sessionGeneration) || inFlightTaskIdsRef.current.has(taskId)) return;
+    inFlightTaskIdsRef.current.add(taskId);
+    setTaskPending(taskId, "resume");
     try {
-      setPendingAction({ id: taskId, action: "resume" });
       await resumeTask(taskId);
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.success(t("tasks.resumeSuccess", { id: taskId }));
@@ -517,18 +691,22 @@ export function TasksPage() {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.error(getErrorMessage(error));
     } finally {
+      if (identityGenerationRef.current === generation) {
+        inFlightTaskIdsRef.current.delete(taskId);
+      }
       if (writeStillCurrent(generation, sessionGeneration)) {
-        setPendingAction(null);
+        clearTaskPending(taskId);
       }
     }
   };
 
   const handleSkipNext = async (taskId: number) => {
-    if (!isTaskWriteRole(roleRef.current)) return;
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
+    if (!writeStillCurrent(generation, sessionGeneration) || inFlightTaskIdsRef.current.has(taskId)) return;
+    inFlightTaskIdsRef.current.add(taskId);
+    setTaskPending(taskId, "skip-next");
     try {
-      setPendingAction({ id: taskId, action: "skip-next" });
       await skipNextTask(taskId);
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.success(t("tasks.skipNextSuccess", { id: taskId }));
@@ -536,85 +714,128 @@ export function TasksPage() {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.error(getErrorMessage(error));
     } finally {
+      if (identityGenerationRef.current === generation) {
+        inFlightTaskIdsRef.current.delete(taskId);
+      }
       if (writeStillCurrent(generation, sessionGeneration)) {
-        setPendingAction(null);
+        clearTaskPending(taskId);
       }
     }
   };
 
-  const handlePauseWithConfirm = async (taskId: number) => {
-    if (!isTaskWriteRole(roleRef.current)) return;
+  const handlePauseWithConfirm = async (taskId: number, opener?: EventTarget | null) => {
+    if (!isTaskWriteRole(roleRef.current) || isAuthTransitionActive() || inFlightTaskIdsRef.current.has(taskId)) return;
     const task = tasks.find((t) => t.id === taskId);
     if (!task) return;
-    // 定时任务弹出选项对话框，让用户选择跳过下次/暂停全部
     if (task.cronSpec) {
+      pauseOpenerRef.current = resolveMenuOpener(opener);
       setPauseConfirmTask(task);
       return;
     }
-    // 手动任务直接暂停
     await handlePause(taskId);
   };
 
-  const handleDelete = async (taskId: number) => {
-    if (!isTaskWriteRole(roleRef.current)) return;
+  const handleRequestDelete = (task: TaskRecord, opener?: EventTarget | null) => {
+    if (!isTaskWriteRole(roleRef.current) || isAuthTransitionActive()) return;
+    deleteOpenerRef.current = resolveMenuOpener(opener);
+    setDeleteConfirmTask(task);
+  };
+
+  const handleConfirmDelete = async (taskId: number) => {
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
-    const ok = await confirm({
-      title: t("tasks.confirmAction"),
-      description: t("tasks.confirmDeleteDesc", { id: taskId }),
-    });
-    if (!ok || !writeStillCurrent(generation, sessionGeneration)) {
-      return;
-    }
+    if (!writeStillCurrent(generation, sessionGeneration) || inFlightTaskIdsRef.current.has(taskId)) return;
+    inFlightTaskIdsRef.current.add(taskId);
+    setDeleteConfirmTask(null);
+    setTaskPending(taskId, "delete");
     try {
-      setPendingAction({ id: taskId, action: "delete" });
-      await deleteTask(taskId);
-      if (!writeStillCurrent(generation, sessionGeneration)) return;
+      const deleted = await deleteTask(taskId);
+      if (deleted !== true || !writeStillCurrent(generation, sessionGeneration)) return;
+      setSelectedTaskIds((prev) => prev.filter((id) => id !== taskId));
       toast.success(t("tasks.deleteSuccess", { id: taskId }));
     } catch (error) {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.error(getErrorMessage(error));
     } finally {
+      if (identityGenerationRef.current === generation) {
+        inFlightTaskIdsRef.current.delete(taskId);
+      }
       if (writeStillCurrent(generation, sessionGeneration)) {
-        setPendingAction(null);
+        clearTaskPending(taskId);
       }
     }
   };
-
-  const handleBatchExecute = () => {
-    if (!isTaskWriteRole(roleRef.current)) return;
-    if (selectedTaskIds.length === 0) {
-      setBatchDialogOpen(true);
-      return;
+  const currentNodeIds = new Set(nodes.map((node) => node.id));
+  const resolvedSelectedTaskIds = new Set<number>();
+  const selectedNodeIds = new Set<number>();
+  for (const task of tasks) {
+    if (selectedTaskSet.has(task.id) && currentNodeIds.has(task.nodeId)) {
+      resolvedSelectedTaskIds.add(task.id);
+      selectedNodeIds.add(task.nodeId);
     }
-    const nodeIds = [...new Set(
-      tasks
-        .filter((t) => selectedTaskSet.has(t.id))
-        .map((t) => t.nodeId)
-    )];
+  }
+  const hasUnresolvedSelectedTasks = selectedTaskIds.some((id) => !resolvedSelectedTaskIds.has(id));
+  const handleBatchCommand = () => {
+    if (!isTaskWriteRole(roleRef.current) || hasUnresolvedSelectedTasks) return;
+    setBatchDefaultNodeIds(selectedTaskIds.length ? [...selectedNodeIds] : undefined);
     setBatchDialogOpen(true);
-    setBatchDefaultNodeIds(nodeIds);
   };
 
+
   const handleBatchTrigger = async () => {
-    if (!isTaskWriteRole(roleRef.current) || !isTaskTriggerRole(roleRef.current)) return;
+    const generation = identityGenerationRef.current;
+    const sessionGeneration = getAuthSessionGeneration();
+    const batchStillCurrent = () =>
+      writeStillCurrent(generation, sessionGeneration) && triggerStillCurrent(generation, sessionGeneration);
+    if (!batchStillCurrent()) return;
     if (selectedTaskIds.length === 0) {
       toast.error(t("tasks.selectAtLeastOne"));
       return;
     }
+    const candidateIds = selectedTaskIds.filter((id) => !inFlightTaskIdsRef.current.has(id));
+    if (candidateIds.length === 0) {
+      toast.error(t("tasks.batchTriggerAllInFlight"));
+      return;
+    }
     if (protectedTaskBlocked()) return;
-    const generation = identityGenerationRef.current;
-    const sessionGeneration = getAuthSessionGeneration();
-    const taskIds = [...selectedTaskIds];
     const capturedToken = tokenRef.current;
     if (!capturedToken) return;
-    const batchStillCurrent = () =>
-      writeStillCurrent(generation, sessionGeneration) && triggerStillCurrent(generation, sessionGeneration);
+
+    const taskById = new Map(tasks.map((task) => [task.id, task]));
+    const selectedNames = candidateIds.slice(0, 5).map((id) => {
+      const task = taskById.get(id);
+      return task ? `${task.name || task.policyName} (#${id})` : `#${id}`;
+    });
+    const namesSummary = selectedNames.join("、")
+      + (candidateIds.length > 5 ? t("tasks.batchTriggerMoreNames", { count: candidateIds.length - 5 }) : "");
+    const hiddenNote = hiddenSelectedCount > 0
+      ? t("tasks.batchTriggerHiddenWarning", { count: hiddenSelectedCount })
+      : "";
+
     const ok = await confirm({
       title: t("tasks.batchTriggerTitle"),
-      description: t("tasks.batchTriggerConfirmDesc", { count: taskIds.length }),
+      description: `${t("tasks.batchTriggerConfirmWithNames", { names: namesSummary })}${hiddenNote}`,
+      confirmText: t("tasks.triggerCount", { count: candidateIds.length }),
     });
     if (!ok || !batchStillCurrent()) return;
+
+    const taskIds = candidateIds.filter((id) => !inFlightTaskIdsRef.current.has(id));
+    if (taskIds.length === 0) {
+      toast.error(t("tasks.batchTriggerAllInFlight"));
+      return;
+    }
+
+    for (const id of taskIds) {
+      inFlightTaskIdsRef.current.add(id);
+    }
+    setPendingByTaskId((prev) => {
+      const next = { ...prev };
+      for (const id of taskIds) {
+        next[id] = "trigger";
+      }
+      return next;
+    });
+
     try {
       const result = await withStepUp(async (proof) => {
         if (!batchStillCurrent()) return null;
@@ -625,20 +846,93 @@ export function TasksPage() {
             requestedTtlSeconds: 600,
           }, proof);
           if (!batchStillCurrent()) return null;
-          return await apiClient.batchTriggerTasks(capturedToken, taskIds, proof);
+          return await taskBatchTriggerApi.batchTriggerTasks(capturedToken, taskIds, proof);
         } catch (error) {
           if (!batchStillCurrent()) return null;
           throw error;
         }
       });
       if (!batchStillCurrent() || result == null) return;
-      setSelectedTaskIds([]);
-      toast.success(t("tasks.batchTriggerSuccess", { success: result.successCount, total: result.total }));
+
+      const succeededTaskIds = Array.isArray(result.succeededTaskIds)
+        ? result.succeededTaskIds
+        : [];
+      const succeededIds = new Set(succeededTaskIds);
+      const total = Math.max(taskIds.length, result.total ?? taskIds.length);
+      const triggeredCount = succeededIds.size;
+      const failedCount = result.failed ?? 0;
+      const failureDetails = (result.results ?? [])
+        .filter((entry) => Boolean(entry.error))
+        .slice(0, 3)
+        .map((entry) => `#${entry.taskId}: ${entry.error}`)
+        .join("; ");
+      const unconfirmedCount = result.unconfirmed ?? Math.max(0, taskIds.length - triggeredCount - failedCount);
+      setSelectedTaskIds((prev) => prev.filter((id) => !succeededIds.has(id)));
+      if (failedCount === 0 && unconfirmedCount === 0 && triggeredCount === taskIds.length) {
+        toast.success(t("tasks.batchTriggerSuccess", { success: triggeredCount, total }));
+      } else {
+        const notify = triggeredCount === 0 && unconfirmedCount === 0 ? toast.error : (toast.warning ?? toast.error);
+        notify(`${t("tasks.batchTriggerReceipt", { success: triggeredCount, total, failed: failedCount, unconfirmed: unconfirmedCount })}${failureDetails ? ` ${failureDetails}` : ""}`);
+      }
       void refreshTasks();
     } catch (err) {
       if (!batchStillCurrent()) return;
       toast.error(t("tasks.batchTriggerFailed", { error: getErrorMessage(err) }));
+    } finally {
+      if (identityGenerationRef.current === generation) {
+        for (const id of taskIds) {
+          inFlightTaskIdsRef.current.delete(id);
+        }
+      }
+      if (batchStillCurrent()) {
+        setPendingByTaskId((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const id of taskIds) {
+            if (id in next) {
+              delete next[id];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
     }
+  };
+
+  const deletingTaskId = Object.entries(pendingByTaskId).find(([, action]) => action === "delete")?.[0];
+
+  const viewProps = {
+    loading,
+    requestFailed,
+    tasks: pagedTasks,
+    visibleTasks: visiblePagedTasks,
+    chainTasks: filteredTasks,
+    pendingByTaskId,
+    resetFilters,
+    setCreateDialogOpen: openTaskCreateFromInventory,
+    handleRetry,
+    handleCancel,
+    handleDelete: handleRequestDelete,
+    handleTrigger,
+    handlePause: handlePauseWithConfirm,
+    handleResume,
+    onEdit: handleEdit,
+    onViewHistory: handleViewHistory,
+    canConnectTaskPreview,
+    onConnectTaskPreview: handleConnectTaskPreview,
+    canManageRsyncVersioning,
+    onManageRsyncVersioning: handleManageRsyncVersioning,
+    canManageRcloneVersioning,
+    onManageRcloneVersioning: handleManageRcloneVersioning,
+    canWriteTasks,
+    canTriggerTasks,
+    selectedTaskSet,
+    allVisibleSelected,
+    toggleTaskSelection,
+    toggleSelectAllVisible,
+    collapsedChains,
+    onToggleChain: handleToggleChain,
   };
 
   return (
@@ -646,174 +940,170 @@ export function TasksPage() {
       <TasksHero
         totalCount={tasks.length}
         runningCount={taskStats.running}
+        pausedCount={taskStats.paused}
+        selectedCount={selectedTaskIds.length}
+        statsUnavailable={statsUnavailable}
         canWriteTasks={canWriteTasks}
-        onCreate={(event?: { currentTarget: EventTarget | null }) => {
+        onCreate={(event) => {
           if (!isTaskWriteRole(roleRef.current)) return;
-          createTaskOpenerRef.current = dialogOpenerFromTarget(event?.currentTarget);
+          createTaskOpenerRef.current = dialogOpenerFromTarget(event.currentTarget);
           setCreateDialogOpen(true);
         }}
       />
 
+      {canTriggerTasks && totpEnabled === false ? (
+        <StepUpPrerequisiteNotice message={t("tasks.triggerPrerequisiteNotice")} />
+      ) : null}
+
       <StatCardsSection
         compact
-        className="animate-slide-up [animation-delay:150ms]"
+        className="animate-slide-up [animation-delay:150ms] xl:grid-cols-5"
         items={[
           {
+            id: "pending",
             title: t("tasks.statPending"),
-            value: taskStats.pending,
+            value: statsUnavailable ? "—" : taskStats.pending,
             description: t("tasks.statPendingDesc"),
             tone: "info",
+            pressed: statusFilter === "pending",
+            valueClassName: statusFilter === "pending" ? "text-primary" : undefined,
+            icon: statusFilter === "pending" ? (
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+                {t("tasks.statFilterActive")}
+              </Badge>
+            ) : undefined,
+            onClick: statsUnavailable ? undefined : () => toggleStatFilter("pending"),
           },
           {
+            id: "running",
+            title: t("tasks.statRunning"),
+            value: statsUnavailable ? "—" : taskStats.running,
+            description: t("tasks.statRunningDesc"),
+            tone: "primary",
+            pressed: statusFilter === "active",
+            valueClassName: statusFilter === "active" ? "text-primary" : undefined,
+            icon: statusFilter === "active" ? (
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+                {t("tasks.statFilterActive")}
+              </Badge>
+            ) : undefined,
+            onClick: statsUnavailable ? undefined : () => toggleStatFilter("active"),
+          },
+          {
+            id: "success",
             title: t("tasks.statSuccess"),
-            value: taskStats.success,
+            value: statsUnavailable ? "—" : taskStats.success,
             description: t("tasks.statSuccessDesc"),
             tone: "success",
+            pressed: statusFilter === "success",
+            valueClassName: statusFilter === "success" ? "text-primary" : undefined,
+            icon: statusFilter === "success" ? (
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+                {t("tasks.statFilterActive")}
+              </Badge>
+            ) : undefined,
+            onClick: statsUnavailable ? undefined : () => toggleStatFilter("success"),
           },
           {
-            title: t("tasks.statRunning"),
-            value: taskStats.running,
-            description: t("tasks.statRunningDesc"),
-            tone: "warning",
-          },
-          {
-            title: t("tasks.statFailed"),
-            value: taskStats.failed,
-            description: t("tasks.statFailedDesc"),
+            id: "attention",
+            title: t("tasks.statAttention"),
+            value: statsUnavailable ? "—" : taskStats.attention,
+            description: t("tasks.statAttentionDesc"),
             tone: "destructive",
+            pressed: statusFilter === "attention",
+            valueClassName: statusFilter === "attention" ? "text-primary" : undefined,
+            icon: statusFilter === "attention" ? (
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+                {t("tasks.statFilterActive")}
+              </Badge>
+            ) : undefined,
+            onClick: statsUnavailable ? undefined : () => toggleStatFilter("attention"),
           },
           {
+            id: "paused",
             title: t("tasks.statPaused"),
-            value: taskStats.paused,
+            value: statsUnavailable ? "—" : taskStats.paused,
             description: t("tasks.statPausedDesc"),
-            tone: "primary",
+            tone: "warning",
+            pressed: statusFilter === "paused",
+            valueClassName: statusFilter === "paused" ? "text-primary" : undefined,
+            icon: statusFilter === "paused" ? (
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+                {t("tasks.statFilterActive")}
+              </Badge>
+            ) : undefined,
+            onClick: statsUnavailable ? undefined : () => toggleStatFilter("paused"),
           },
         ]}
       />
 
-      <TaskRunStatistics tasks={tasks} />
+      <div
+        ref={inventoryRef}
+        tabIndex={-1}
+        onPointerDownCapture={rememberTaskActionsOpener}
+        onKeyDownCapture={rememberTaskActionsOpener}
+      >
+        <DataSurface>
+          <DataSurfaceToolbar className="space-y-3">
+            <TasksFilters
+              viewMode={viewMode}
+              onViewModeChange={(mode) => setViewModeRaw(mode)}
+              keyword={keyword}
+              setKeyword={setKeyword}
+              statusFilter={statusFilter}
+              setStatusFilterRaw={setStatusFilter}
+              nodeFilter={nodeFilter}
+              setNodeFilter={setNodeFilter}
+              sortBy={sortBy}
+              setSortBy={setSortBy}
+              nodes={nodes}
+              filteredCount={filteredTasks.length}
+              totalCount={tasks.length}
+              hasActiveFilters={hasActiveFilters}
+              resetFilters={resetFilters}
+              canWriteTasks={canWriteTasks}
+              canTriggerTasks={canTriggerTasks}
+              selectedCount={selectedTaskIds.length}
+              hiddenSelectedCount={hiddenSelectedCount}
+              hasVisibleTasks={visiblePagedTasks.length > 0}
+              allVisibleSelected={allVisibleSelected}
+              onToggleSelectAllVisible={toggleSelectAllVisible}
+              onKeepVisibleSelection={keepVisibleSelection}
+              onClearSelection={() => setSelectedTaskIds([])}
+              onBatchTrigger={() => void handleBatchTrigger()}
+              selectedNodeCount={selectedNodeIds.size}
+              hasUnresolvedSelectedTasks={hasUnresolvedSelectedTasks}
+              onBatchCommand={handleBatchCommand}
+            />
+          </DataSurfaceToolbar>
 
-      {canTriggerTasks && totpEnabled === false ? <StepUpPrerequisiteNotice message={t("tasks.triggerPrerequisiteNotice")} /> : null}
-
-      <DataSurface>
-        <DataSurfaceToolbar className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-2">
-              <ViewModeToggle
-                value={viewMode}
-                onChange={(mode) => setViewModeRaw(mode)}
-                groupLabel={t("tasks.viewToggleGroup")}
-                cardsButtonLabel={t("tasks.viewCards")}
-                listButtonLabel={t("tasks.viewList")}
+          <DataSurfaceContent className="space-y-4">
+            {tasksError ? (
+              <InventoryRetryAlert error={tasksError} onRetry={() => { void refreshTasks(); }} />
+            ) : null}
+            {loading ? (
+              <LoadingState
+                title={t("tasks.loadingTitle")}
+                description={t("tasks.loadingDesc")}
+                rows={3}
               />
+            ) : null}
+
+            <div className={viewMode === "list" ? "md:hidden" : undefined}>
+              <TasksGrid {...viewProps} />
             </div>
-          </div>
+            {viewMode === "list" ? <TasksTable {...viewProps} /> : null}
 
-          <TasksBulkBar
-            canWriteTasks={canWriteTasks}
-            selectedCount={selectedTaskIds.length}
-            onBatchExecute={handleBatchExecute}
-            onBatchTrigger={() => void handleBatchTrigger()}
-            onClearSelection={() => setSelectedTaskIds([])}
-          />
-
-          <TasksFilters
-            keyword={keyword}
-            setKeyword={setKeyword}
-            statusFilter={statusFilter}
-            setStatusFilterRaw={setStatusFilterRaw}
-            nodeFilter={nodeFilter}
-            setNodeFilter={setNodeFilter}
-            nodes={nodes}
-            filteredCount={filteredTasks.length}
-            totalCount={tasks.length}
-            resetFilters={resetFilters}
-          />
-        </DataSurfaceToolbar>
-
-        <DataSurfaceContent className="space-y-4">
-          {tasksError ? (
-            <InventoryRetryAlert error={tasksError} onRetry={() => { void refreshTasks(); }} />
-          ) : null}
-          {loading ? (
-            <LoadingState
-              title={t("tasks.loadingTitle")}
-              description={t("tasks.loadingDesc")}
-              rows={3}
+            <Pagination
+              page={page}
+              pageSize={pageSize}
+              total={filteredTotal}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
             />
-          ) : null}
-
-          {viewMode === "cards" ? (
-            <TasksGrid
-              loading={loading}
-              requestFailed={requestFailed}
-              filteredTasks={pagedTasks}
-              pendingAction={pendingAction}
-              resetFilters={resetFilters}
-              setCreateDialogOpen={openTaskCreateFromInventory}
-              handleRetry={handleRetry}
-              handleCancel={handleCancel}
-              handleDelete={handleDelete}
-              handleTrigger={handleTrigger}
-              handlePause={handlePauseWithConfirm}
-              handleResume={handleResume}
-              onEdit={handleEdit}
-              onViewHistory={handleViewHistory}
-              canConnectTaskPreview={canConnectTaskPreview}
-              onConnectTaskPreview={handleConnectTaskPreview}
-              canManageRsyncVersioning={canManageRsyncVersioning}
-              onManageRsyncVersioning={handleManageRsyncVersioning}
-              canManageRcloneVersioning={canManageRcloneVersioning}
-              onManageRcloneVersioning={handleManageRcloneVersioning}
-              canWriteTasks={canWriteTasks}
-              canTriggerTasks={canTriggerTasks}
-              selectedTaskSet={selectedTaskSet}
-              allVisibleSelected={allVisibleSelected}
-              toggleTaskSelection={toggleTaskSelection}
-              toggleSelectAllVisible={toggleSelectAllVisible}
-            />
-          ) : (
-            <TasksTable
-              loading={loading}
-              requestFailed={requestFailed}
-              filteredTasks={pagedTasks}
-              pendingAction={pendingAction}
-              resetFilters={resetFilters}
-              setCreateDialogOpen={openTaskCreateFromInventory}
-              handleRetry={handleRetry}
-              handleCancel={handleCancel}
-              handleDelete={handleDelete}
-              handleTrigger={handleTrigger}
-              handlePause={handlePauseWithConfirm}
-              handleResume={handleResume}
-              onEdit={handleEdit}
-              onViewHistory={handleViewHistory}
-              canConnectTaskPreview={canConnectTaskPreview}
-              onConnectTaskPreview={handleConnectTaskPreview}
-              canManageRsyncVersioning={canManageRsyncVersioning}
-              onManageRsyncVersioning={handleManageRsyncVersioning}
-              canManageRcloneVersioning={canManageRcloneVersioning}
-              onManageRcloneVersioning={handleManageRcloneVersioning}
-              canWriteTasks={canWriteTasks}
-              canTriggerTasks={canTriggerTasks}
-              selectedTaskSet={selectedTaskSet}
-              allVisibleSelected={allVisibleSelected}
-              toggleTaskSelection={toggleTaskSelection}
-              toggleSelectAllVisible={toggleSelectAllVisible}
-              expandedChains={expandedChains}
-              onToggleChain={handleToggleChain}
-            />
-          )}
-
-          <Pagination
-            page={page}
-            pageSize={pageSize}
-            total={filteredTotal}
-            onPageChange={setPage}
-            onPageSizeChange={(size) => { setPageSize(size); }}
-          />
-        </DataSurfaceContent>
-      </DataSurface>
+          </DataSurfaceContent>
+        </DataSurface>
+      </div>
 
       <TasksPageDialogs
         createDialogOpen={createDialogOpen}
@@ -824,19 +1114,12 @@ export function TasksPage() {
         setEditDialogOpen={setEditDialogOpen}
         editingTask={editingTask}
         setEditingTask={setEditingTask}
+        onReloadTask={handleReloadTask}
         historyTask={historyTask}
         setHistoryTask={setHistoryTask}
         historyOnCloseAutoFocus={restoreHistoryTaskOpener}
         selectedRun={selectedRun}
         setSelectedRun={setSelectedRun}
-        batchDialogOpen={batchDialogOpen}
-        setBatchDialogOpen={setBatchDialogOpen}
-        batchDefaultNodeIds={batchDefaultNodeIds}
-        setBatchDefaultNodeIds={setBatchDefaultNodeIds}
-        batchResultId={batchResultId}
-        setBatchResultId={setBatchResultId}
-        batchRetain={batchRetain}
-        setBatchRetain={setBatchRetain}
         rsyncVersioningTask={rsyncVersioningTask}
         setRsyncVersioningTask={setRsyncVersioningTask}
         rsyncVersioningOnCloseAutoFocus={restoreVersioningPreviewOpener}
@@ -845,9 +1128,11 @@ export function TasksPage() {
         previewConnectTask={previewConnectTask}
         setPreviewConnectTask={setPreviewConnectTask}
         previewConnectOnCloseAutoFocus={restoreVersioningPreviewOpener}
+        onPreviewConnected={refreshTasks}
         canConnectTaskPreview={canConnectTaskPreview}
         rcloneVersioningTask={rcloneVersioningTask}
         setRcloneVersioningTask={setRcloneVersioningTask}
+        rcloneVersioningOnCloseAutoFocus={restoreRcloneVersioningOpener}
         canManageRcloneVersioning={canManageRcloneVersioning}
         onRcloneVersioningUpdated={refreshTasks}
         nodes={nodes}
@@ -859,9 +1144,26 @@ export function TasksPage() {
         handleUpdateTask={handleUpdateTask}
         pauseConfirmTask={pauseConfirmTask}
         setPauseConfirmTask={setPauseConfirmTask}
+        pauseOnCloseAutoFocus={restorePauseOpener}
         onConfirmPause={handlePause}
         onSkipNext={handleSkipNext}
+        deleteConfirmTask={deleteConfirmTask}
+        setDeleteConfirmTask={setDeleteConfirmTask}
+        deleteOnCloseAutoFocus={restoreDeleteOpener}
+        onConfirmDelete={handleConfirmDelete}
+        deletingTaskId={deletingTaskId ? Number(deletingTaskId) : null}
       />
+
+      {authToken && canWriteTasks && batchDialogOpen ? (
+        <BatchCommandDialog open={batchDialogOpen} onOpenChange={(open) => {
+          setBatchDialogOpen(open);
+          if (!open) setBatchDefaultNodeIds(undefined);
+        }} nodes={nodes} token={authToken} defaultNodeIds={batchDefaultNodeIds} onSuccess={setBatchResult} />
+      ) : null}
+      {authToken && batchResult ? (
+        <BatchResultDialog open onOpenChange={(open) => { if (!open) setBatchResult(null); }}
+          batchId={batchResult.batchId} retain={batchResult.retain} token={authToken} />
+      ) : null}
 
       {dialog}
     </div>

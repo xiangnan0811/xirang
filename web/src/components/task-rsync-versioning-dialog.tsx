@@ -17,9 +17,9 @@ import {
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Select } from "@/components/ui/select";
-import { apiClient } from "@/lib/api/client";
+import { createTaskVersioningApi } from "@/lib/api/task-versioning-api";
 import { formatTime } from "@/lib/date-utils";
-import { getRsyncVersioningErrorCode, type RsyncVersioningErrorCode } from "@/lib/api/tasks-api";
+import { getRsyncVersioningErrorCode, type RsyncVersioningErrorCode } from "@/lib/api/task-response-mappers";
 import type {
   RsyncPublicationReasonCode,
   RsyncPublicationMode,
@@ -30,6 +30,8 @@ import type {
   RsyncVersioningPreflightResult,
   TaskRecord,
 } from "@/types/domain";
+
+const apiClient = createTaskVersioningApi();
 
 type TaskRsyncVersioningDialogProps = {
   open: boolean;
@@ -87,7 +89,7 @@ function defaultRequestedMode(mode?: RsyncPublicationMode): RsyncVersionedPublic
     : "versioned_hardlink";
 }
 
-function useAdminDialogAttempt(open: boolean, token: string | null) {
+function useAdminDialogAttempt(open: boolean, token: string | null, revision: string) {
   const { role, token: authToken } = useAuth();
   const generationRef = useRef(0);
   const mountedRef = useRef(false);
@@ -108,7 +110,7 @@ function useAdminDialogAttempt(open: boolean, token: string | null) {
       generationRef.current = generation + 1;
       mountedRef.current = false;
     };
-  }, [open, token, authToken, role]);
+  }, [open, token, authToken, role, revision]);
 
   const beginAttempt = () => {
     const generation = generationRef.current;
@@ -129,9 +131,8 @@ function useAdminDialogAttempt(open: boolean, token: string | null) {
 
 export function TaskRsyncVersioningDialog(props: TaskRsyncVersioningDialogProps) {
   const { role, token: authToken } = useAuth();
-  const summary = props.task?.rsyncPublication;
   return <TaskRsyncVersioningDialogContent key={JSON.stringify([
-    props.open, props.task?.id, props.token, authToken, role, summary?.mode, summary?.taskRevision,
+    props.open, props.task?.id, props.token, authToken, role,
   ])} {...props} />;
 }
 
@@ -146,7 +147,9 @@ function TaskRsyncVersioningDialogContent({
   connectPreviewDisabled = false,
 }: TaskRsyncVersioningDialogProps) {
   const { t } = useTranslation();
-  const { beginAttempt, roleRef, openRef } = useAdminDialogAttempt(open, token);
+  const incomingSummary = task?.rsyncPublication;
+  const incomingRevision = JSON.stringify([incomingSummary?.mode, incomingSummary?.state, incomingSummary?.taskRevision]);
+  const { beginAttempt, roleRef, openRef } = useAdminDialogAttempt(open, token, incomingRevision);
   const [requestedMode, setRequestedMode] = useState<RsyncVersionedPublicationMode>(defaultRequestedMode(task?.rsyncPublication?.mode));
   const [preflight, setPreflight] = useState<RsyncVersioningPreflightResult | null>(null);
   const [migrationChoice, setMigrationChoice] = useState<RsyncVersioningMigrationChoice | null>(null);
@@ -157,9 +160,34 @@ function TaskRsyncVersioningDialogContent({
   const [preparingRollback, setPreparingRollback] = useState(false);
   // Set only by a successful activation in this dialog, so an already-committed task gets no next step.
   const [activatedChoice, setActivatedChoice] = useState<RsyncVersioningMigrationChoice | null>(null);
+  const [now, setNow] = useState(Date.now);
   const handingOffRef = useRef(false);
   const runPreflightRef = useRef<HTMLButtonElement | null>(null);
   const nextStepRef = useRef<HTMLDivElement | null>(null);
+  const [previousRevision, setPreviousRevision] = useState(incomingRevision);
+  if (previousRevision !== incomingRevision) {
+    setPreviousRevision(incomingRevision);
+    setRequestedMode(defaultRequestedMode(incomingSummary?.mode));
+    setPreflight(null);
+    setMigrationChoice(null);
+    setSummaryOverride(null);
+    setNotice(null);
+    setPreflighting(false);
+    setActivating(false);
+    setPreparingRollback(false);
+    if (!incomingSummary || incomingSummary.mode === "legacy_mutable"
+      || (activatedChoice === "first_new_point" && incomingSummary.state !== "ready")
+      || (activatedChoice === "imported_baseline" && incomingSummary.state !== "committed")
+      || (summaryOverride && incomingSummary.mode !== summaryOverride.mode)) {
+      setActivatedChoice(null);
+    }
+  }
+
+  useEffect(() => {
+    if (!open || !preflight) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [open, preflight]);
 
   const summary = summaryOverride ?? task?.rsyncPublication;
   const taskRevision = summary?.taskRevision ?? "";
@@ -177,6 +205,11 @@ function TaskRsyncVersioningDialogContent({
     if (nextStepKey) nextStepRef.current?.focus();
   }, [nextStepKey]);
 
+  const isPaused = Boolean(task && !task.enabled);
+  const isIdle = Boolean(task && !task.hasActiveRun && task.status !== "running" && task.status !== "retrying");
+  const prerequisitesMet = isPaused && isIdle;
+  const preflightExpired = Boolean(preflight && (!preflight.expiresAt || !(Date.parse(preflight.expiresAt) > now)));
+
   const canStartMigration = Boolean(
     task &&
       token &&
@@ -187,9 +220,11 @@ function TaskRsyncVersioningDialogContent({
   );
   const canActivate = Boolean(
     canStartMigration &&
+      prerequisitesMet &&
       preflight?.state === "ready" &&
       preflight.preflightId &&
       preflight.mode === requestedMode &&
+      !preflightExpired &&
       migrationChoice &&
       !activating,
   );
@@ -221,7 +256,7 @@ function TaskRsyncVersioningDialogContent({
 
   const runPreflight = async () => {
     if (roleRef.current !== "admin" || !openRef.current) return;
-    if (!canStartMigration || !token) {
+    if (!canStartMigration || !prerequisitesMet || !token) {
       setNotice("unsupported");
       return;
     }
@@ -241,6 +276,7 @@ function TaskRsyncVersioningDialogContent({
         setNotice(result.reasonCode);
         return;
       }
+      setNow(Date.now());
       setPreflight(result);
     } catch (error) {
       if (!isCurrent()) return;
@@ -254,6 +290,11 @@ function TaskRsyncVersioningDialogContent({
 
   const activate = async () => {
     if (roleRef.current !== "admin" || !openRef.current || !canActivate || !token || !preflight || !migrationChoice) {
+      return;
+    }
+    if (!preflight.expiresAt || !(Date.parse(preflight.expiresAt) > Date.now())) {
+      setNow(Date.now());
+      setNotice("preflight_expired");
       return;
     }
     const { isCurrent } = beginAttempt();
@@ -276,6 +317,7 @@ function TaskRsyncVersioningDialogContent({
     } catch (error) {
       if (!isCurrent()) return;
       setNotice(getRsyncVersioningErrorCode(error));
+      void Promise.resolve(onUpdated()).catch(() => undefined);
     } finally {
       if (isCurrent()) {
         setActivating(false);
@@ -349,7 +391,7 @@ function TaskRsyncVersioningDialogContent({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <GitBranch className="size-5 text-primary" aria-hidden />
-            {t("rsyncVersioning.dialogTitle", { name: task.name ?? task.policyName })}
+            {t("rsyncVersioning.dialogTitle", { name: task.name || task.policyName })}
           </DialogTitle>
           <DialogDescription>{t("rsyncVersioning.dialogDescription")}</DialogDescription>
           <DialogCloseButton aria-label={t("common.close")} />
@@ -421,6 +463,14 @@ function TaskRsyncVersioningDialogContent({
               <p className="rounded-md border border-dashed border-border/70 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
                 {t("rsyncVersioning.preflightPreparation")}
               </p>
+              {!prerequisitesMet ? (
+                <InlineAlert tone="warning" title={t("rsyncVersioning.prerequisitesTitle")}>
+                  <ul className="list-disc space-y-0.5 pl-4 text-xs">
+                    {!isPaused ? <li>{t("rsyncVersioning.prerequisitePauseRequired")}</li> : null}
+                    {!isIdle ? <li>{t("rsyncVersioning.prerequisiteIdleRequired")}</li> : null}
+                  </ul>
+                </InlineAlert>
+              ) : null}
               <div>
                 <label htmlFor={modeSelectID} className="mb-1 block text-sm font-medium">
                   {t("rsyncVersioning.modeLabel")}
@@ -443,7 +493,7 @@ function TaskRsyncVersioningDialogContent({
                 <p className="mt-1 text-xs text-muted-foreground">{t("rsyncVersioning.modeHint")}</p>
               </div>
 
-              <Button ref={runPreflightRef} type="button" variant="outline" onClick={() => void runPreflight()} disabled={busy}>
+              <Button ref={runPreflightRef} type="button" variant="outline" onClick={() => void runPreflight()} disabled={busy || !prerequisitesMet}>
                 {preflighting ? <Loader2 className="mr-1.5 size-4 animate-spin" aria-hidden /> : <ShieldCheck className="mr-1.5 size-4" aria-hidden />}
                 {preflighting ? t("rsyncVersioning.preflighting") : t("rsyncVersioning.runPreflight")}
               </Button>
@@ -457,6 +507,9 @@ function TaskRsyncVersioningDialogContent({
                 <p className="text-xs text-muted-foreground">
                   {t("rsyncVersioning.preflightExpires", { time: formatTime(preflight.expiresAt) })}
                 </p>
+                {preflightExpired ? (
+                  <InlineAlert tone="warning">{t("rsyncVersioning.reason.preflight_expired")}</InlineAlert>
+                ) : null}
                 <div className="flex flex-wrap gap-2 pt-1">
                   <Badge tone={preflight.capacityEstimate === "available" ? "success" : preflight.capacityEstimate === "constrained" ? "warning" : "neutral"}>
                     {t("rsyncVersioning.capacityEstimate", { value: t("rsyncVersioning.estimate." + preflight.capacityEstimate) })}
@@ -508,7 +561,7 @@ function TaskRsyncVersioningDialogContent({
           ) : null}
         </DialogBody>
 
-        <DialogFooter className="justify-between">
+        <DialogFooter className="flex-wrap justify-between gap-2">
           <div>
             {canPrepareRollback ? (
               <Button type="button" variant="outline" onClick={() => void prepareRollback()} disabled={busy}>
@@ -517,10 +570,15 @@ function TaskRsyncVersioningDialogContent({
               </Button>
             ) : null}
           </div>
-          <Button type="button" onClick={() => void activate()} disabled={!canActivate}>
-            {activating ? <Loader2 className="mr-1.5 size-4 animate-spin" aria-hidden /> : <ShieldCheck className="mr-1.5 size-4" aria-hidden />}
-            {activating ? t("rsyncVersioning.activating") : t("rsyncVersioning.activate")}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>
+              {t("common.close")}
+            </Button>
+            <Button type="button" onClick={() => void activate()} disabled={!canActivate}>
+              {activating ? <Loader2 className="mr-1.5 size-4 animate-spin" aria-hidden /> : <ShieldCheck className="mr-1.5 size-4" aria-hidden />}
+              {activating ? t("rsyncVersioning.activating") : t("rsyncVersioning.activate")}
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

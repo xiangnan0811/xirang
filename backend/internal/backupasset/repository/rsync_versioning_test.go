@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -15,11 +17,13 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/database"
 	"xirang/backend/internal/model"
 	gormrepo "xirang/backend/internal/repository/gorm"
 	taskservice "xirang/backend/internal/task"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func TestRsyncVersioningPreflightClassifiesTaskPrerequisites(t *testing.T) {
@@ -92,7 +96,10 @@ func TestCreateRsyncVersioningPreflightKeepsLegacyBindingAndRedactsFilesystemFac
 	if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("rsync_source", source).Error; err != nil {
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+		"rsync_source": source,
+		"enabled":      false,
+	}).Error; err != nil {
 		t.Fatal(err)
 	}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
@@ -183,7 +190,10 @@ func TestActivateRsyncVersioningFirstNewPointSwitchesOnlyAfterExactPreflight(t *
 	if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("rsync_source", source).Error; err != nil {
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+		"rsync_source": source,
+		"enabled":      false,
+	}).Error; err != nil {
 		t.Fatal(err)
 	}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
@@ -197,7 +207,7 @@ func TestActivateRsyncVersioningFirstNewPointSwitchesOnlyAfterExactPreflight(t *
 		if err := db.Where("task_id = ? AND unlinked_at IS NULL", taskEntity.ID).First(&linkBeforePersist).Error; err != nil {
 			return err
 		}
-		if !taskBeforePersist.Enabled || linkBeforePersist.PublicationMode != string(backupasset.PublicationLegacyMutable) {
+		if taskBeforePersist.Enabled || linkBeforePersist.PublicationMode != string(backupasset.PublicationLegacyMutable) {
 			return errors.New("Rsync versioning mutated state before admission drain")
 		}
 		return nil
@@ -324,7 +334,10 @@ func TestActivateRsyncVersioningHardlinkFirstNewPointRequiresFullCopySeed(t *tes
 	if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("rsync_source", source).Error; err != nil {
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+		"rsync_source": source,
+		"enabled":      false,
+	}).Error; err != nil {
 		t.Fatal(err)
 	}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
@@ -393,7 +406,10 @@ func TestActivateRsyncVersioningImportedBaselinePublishesFullCopyAndCommitsMigra
 	if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("rsync_source", source).Error; err != nil {
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+		"rsync_source": source,
+		"enabled":      false,
+	}).Error; err != nil {
 		t.Fatal(err)
 	}
 
@@ -563,7 +579,10 @@ func TestPrepareRsyncVersioningRollbackPausesSeparatedManagedTask(t *testing.T) 
 	if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("rsync_source", source).Error; err != nil {
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+		"rsync_source": source,
+		"enabled":      false,
+	}).Error; err != nil {
 		t.Fatal(err)
 	}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
@@ -656,7 +675,10 @@ func TestRsyncVersioningSummaryRedactsRootsAndFailsClosedForUnknownMode(t *testi
 	if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("rsync_source", source).Error; err != nil {
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+		"rsync_source": source,
+		"enabled":      false,
+	}).Error; err != nil {
 		t.Fatal(err)
 	}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
@@ -934,7 +956,7 @@ func TestRsyncVersioningPreflightCreatesManagedRootThenMovedRootOrMissingControl
 					nextRun := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 					if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
 						"rsync_source": source,
-						"enabled":      true,
+						"enabled":      false,
 						"skip_next":    true,
 						"next_run_at":  nextRun,
 					}).Error; err != nil {
@@ -1157,7 +1179,7 @@ func TestRsyncVersioningActivationRequiresTaskRevisionPreflightAndFence(t *testi
 	}
 	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
 		"rsync_source": source,
-		"enabled":      true,
+		"enabled":      false,
 		"skip_next":    true,
 	}).Error; err != nil {
 		t.Fatal(err)
@@ -1435,6 +1457,9 @@ func TestCreateRsyncVersioningPreflightValidatesPathSeparationBeforeBootstrapWit
 		if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: createdTask.ID}, RequestContext{}); err != nil {
 			t.Fatalf("Connect failed: %v", err)
 		}
+		if err := db.Model(&model.Task{}).Where("id = ?", createdTask.ID).Update("enabled", false).Error; err != nil {
+			t.Fatal(err)
+		}
 
 		var persistedTask model.Task
 		if err := db.First(&persistedTask, createdTask.ID).Error; err != nil {
@@ -1661,5 +1686,1179 @@ func TestCreateRsyncVersioningPreflightValidatesPathSeparationBeforeBootstrapWit
 			}
 			assertRsyncVersioningInvariantsUnchanged(t, db, service, before, legacyTarget)
 		})
+	}
+}
+
+func TestCreateRsyncVersioningPreflightRequiresPausedTaskAndNoActiveRun(t *testing.T) {
+	db := newRepositoryTestDB(t)
+	root := t.TempDir()
+	legacyTarget := filepath.Join(root, "legacy")
+	source := filepath.Join(root, "source")
+	for _, dir := range []string{legacyTarget, source} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	taskEntity := seedTask(t, db, "rsync", legacyTarget, "")
+	if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("rsync_source", source).Error; err != nil {
+		t.Fatal(err)
+	}
+	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+	service.keyring = backupasset.NewKeyring(db, nil)
+	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: taskEntity.ID}, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	managedRoot := legacyTarget + ".xirang-rsync-v1"
+
+	// 1. Enabled task must be rejected before creating managed root.
+	var current model.Task
+	if err := db.First(&current, taskEntity.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	rev, err := managedRsyncTaskRevision(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+		TaskID: current.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedFullCopy,
+	}); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("enabled task preflight error=%v, want conflict", err)
+	}
+	if _, statErr := os.Lstat(managedRoot); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("enabled task preflight created managed root: %v", statErr)
+	}
+
+	// 2. Paused task with active run (pending/running/retrying) must be rejected.
+	if err := db.Model(&model.Task{}).Where("id = ?", current.ID).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&current, current.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	rev, err = managedRsyncTaskRevision(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, activeStatus := range []string{model.TaskRunStatusPending, model.TaskRunStatusRunning, model.TaskRunStatusRetrying} {
+		run := model.TaskRun{
+			TaskID: current.ID, NodeIDSnapshot: current.NodeID, TriggerType: "manual", Status: activeStatus,
+		}
+		if err := db.Create(&run).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+			TaskID: current.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedFullCopy,
+		}); !errors.Is(err, backupasset.ErrConflict) {
+			t.Fatalf("active run (%s) preflight error=%v, want conflict", activeStatus, err)
+		}
+		if _, statErr := os.Lstat(managedRoot); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("active run (%s) preflight created managed root: %v", activeStatus, statErr)
+		}
+		if err := db.Model(&model.TaskRun{}).Where("id = ?", run.ID).Update("status", model.TaskRunStatusSuccess).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Paused task with only terminal runs succeeds.
+	preflight, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+		TaskID: current.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedFullCopy,
+	})
+	if err != nil || backupasset.ValidateOpaqueID(preflight.PreflightID) != nil {
+		t.Fatalf("paused task with terminal run preflight err=%v result=%+v", err, preflight)
+	}
+}
+
+func TestRsyncVersioningSummaryRemoteLegacyAndPreviewReadiness(t *testing.T) {
+	db := newRepositoryTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	root := t.TempDir()
+	legacyTarget := filepath.Join(root, "legacy")
+	source := filepath.Join(root, "source")
+	for _, dir := range []string{legacyTarget, source} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+	service.keyring = backupasset.NewKeyring(db, nil)
+
+	// 1. Remote legacy task keeps legacy_mutable/legacy/legacy with local_versioning_supported=false.
+	remoteTask := seedTask(t, db, "rsync", legacyTarget, "")
+	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: remoteTask.ID}, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	remoteSummary, err := service.RsyncVersioningSummary(context.Background(), remoteTask.ID)
+	if err != nil {
+		t.Fatalf("remote legacy summary err=%v", err)
+	}
+	if remoteSummary.Mode != backupasset.PublicationLegacyMutable ||
+		remoteSummary.State != backupasset.RsyncVersioningLegacy ||
+		remoteSummary.ReasonCode != backupasset.RsyncVersioningReasonLegacy ||
+		remoteSummary.LocalVersioningSupported {
+		t.Fatalf("remote legacy summary=%+v, want legacy/legacy with local_versioning_supported=false", remoteSummary)
+	}
+	var mutablePoint model.RecoveryPoint
+	if err := db.Where("producing_task_id = ? AND semantics = ?", remoteTask.ID, backupasset.PointMutableHead).First(&mutablePoint).Error; err != nil {
+		t.Fatal(err)
+	}
+	if remoteSummary.PreviewRecoveryPointID != mutablePoint.ID || remoteSummary.PreviewBrowseState != "indexing" {
+		t.Fatalf("remote legacy initial preview summary=%+v, want point=%s indexing", remoteSummary, mutablePoint.ID)
+	}
+	if err := db.Create(&model.CatalogGeneration{
+		ID: strings.Repeat("a", 32), RecoveryPointID: mutablePoint.ID, Generation: 1,
+		State: "complete", IsActive: true, StartedAt: now,
+		SourceFingerprint: mutablePoint.SourceFingerprint,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	remoteSummary, err = service.RsyncVersioningSummary(context.Background(), remoteTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if remoteSummary.PreviewRecoveryPointID != mutablePoint.ID || remoteSummary.PreviewBrowseState != "browsable" {
+		t.Fatalf("remote legacy browsable preview summary=%+v, want point=%s browsable", remoteSummary, mutablePoint.ID)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", remoteTask.ID).Update("rsync_target", legacyTarget+"-changed").Error; err != nil {
+		t.Fatal(err)
+	}
+	remoteSummary, err = service.RsyncVersioningSummary(context.Background(), remoteTask.ID)
+	if err != nil || remoteSummary.PreviewRecoveryPointID != "" {
+		t.Fatalf("drifted legacy binding preview=%+v err=%v", remoteSummary, err)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", remoteTask.ID).Update("rsync_target", legacyTarget).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Local unlinked task reports local_versioning_supported=true and no preview point.
+	localTask := seedTask(t, db, "rsync", filepath.Join(root, "local-target"), "")
+	if err := db.Model(&model.Node{}).Where("id = ?", localTask.NodeID).Update("host", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", localTask.ID).Update("rsync_source", source).Error; err != nil {
+		t.Fatal(err)
+	}
+	localSummary, err := service.RsyncVersioningSummary(context.Background(), localTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !localSummary.LocalVersioningSupported || localSummary.Mode != backupasset.PublicationLegacyMutable ||
+		localSummary.State != backupasset.RsyncVersioningLegacy || localSummary.PreviewRecoveryPointID != "" || localSummary.PreviewBrowseState != "" {
+		t.Fatalf("local unlinked summary=%+v", localSummary)
+	}
+
+	// 3. Missing Node row does not error or block legacy summary.
+	if err := db.Connection(func(connDB *gorm.DB) error {
+		if err := connDB.Exec("PRAGMA foreign_keys = OFF").Error; err != nil {
+			return err
+		}
+		defer func() { _ = connDB.Exec("PRAGMA foreign_keys = ON").Error }()
+		return connDB.Model(&model.Task{}).Where("id = ?", localTask.ID).Update("node_id", 999999).Error
+	}); err != nil {
+		t.Fatal(err)
+	}
+	missingNodeSummary, err := service.RsyncVersioningSummary(context.Background(), localTask.ID)
+	if err != nil {
+		t.Fatalf("missing node summary err=%v", err)
+	}
+	if missingNodeSummary.LocalVersioningSupported || missingNodeSummary.Mode != backupasset.PublicationLegacyMutable ||
+		missingNodeSummary.State != backupasset.RsyncVersioningLegacy {
+		t.Fatalf("missing node summary=%+v", missingNodeSummary)
+	}
+
+	// 4. Versioned task picks latest committed point (ignoring newer preparing point) and tracks catalog readiness.
+	versionedTask := seedTask(t, db, "rsync", filepath.Join(root, "versioned-legacy"), "")
+	if err := os.Mkdir(versionedTask.RsyncTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Node{}).Where("id = ?", versionedTask.NodeID).Update("host", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", versionedTask.ID).Updates(map[string]any{
+		"rsync_source": source, "enabled": false,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	service.admission = &rsyncVersioningTransitioner{}
+	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: versionedTask.ID}, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	var currentVersioned model.Task
+	if err := db.First(&currentVersioned, versionedTask.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	rev, err := managedRsyncTaskRevision(currentVersioned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preflight, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+		TaskID: currentVersioned.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedFullCopy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ActivateRsyncVersioning(context.Background(), backupasset.RsyncVersioningActivationRequest{
+		TaskID: currentVersioned.ID, ExpectedTaskRevision: rev, PreflightID: preflight.PreflightID,
+		MigrationChoice: backupasset.RsyncVersioningFirstNewPoint,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var link model.TaskRepositoryLink
+	if err := db.Where("task_id = ? AND unlinked_at IS NULL", currentVersioned.ID).First(&link).Error; err != nil {
+		t.Fatal(err)
+	}
+	var versionedRepository model.BackupRepository
+	if err := db.First(&versionedRepository, "id = ?", link.RepositoryID).Error; err != nil {
+		t.Fatal(err)
+	}
+	committedPoint := model.RecoveryPoint{
+		ID: strings.Repeat("b", 32), RepositoryID: link.RepositoryID, ProducingTaskID: &currentVersioned.ID,
+		ProducingNodeIDSnapshot: currentVersioned.NodeID, Semantics: string(backupasset.PointXirangManifest),
+		State: string(backupasset.RecoveryPointCommitted), PhysicalAvailability: string(backupasset.PhysicalOnline),
+		ImmutabilityLevel: string(backupasset.ImmutabilityXirangManaged), HoldState: string(backupasset.HoldNone),
+		UpdatedAt: now, CapturedAt: &now, CommittedAt: &now, CapabilityRevision: versionedRepository.CapabilityRevision,
+	}
+	preparingPoint := model.RecoveryPoint{
+		ID: strings.Repeat("c", 32), RepositoryID: link.RepositoryID, ProducingTaskID: &currentVersioned.ID,
+		ProducingNodeIDSnapshot: currentVersioned.NodeID, Semantics: string(backupasset.PointXirangManifest),
+		State: string(backupasset.RecoveryPointPreparing), PhysicalAvailability: string(backupasset.PhysicalUnknown),
+		ImmutabilityLevel: string(backupasset.ImmutabilityXirangManaged), HoldState: string(backupasset.HoldNone),
+		UpdatedAt: now.Add(time.Minute),
+	}
+	if err := db.Create(&committedPoint).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&preparingPoint).Error; err != nil {
+		t.Fatal(err)
+	}
+	versionedSummary, err := service.RsyncVersioningSummary(context.Background(), currentVersioned.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !versionedSummary.LocalVersioningSupported || versionedSummary.State != backupasset.RsyncVersioningPreparing ||
+		versionedSummary.PreviewRecoveryPointID != committedPoint.ID || versionedSummary.PreviewBrowseState != "indexing" {
+		t.Fatalf("versioned preparing+committed summary=%+v, want preview=%s indexing", versionedSummary, committedPoint.ID)
+	}
+	if err := db.Create(&model.CatalogGeneration{
+		ID: strings.Repeat("d", 32), RecoveryPointID: committedPoint.ID, Generation: 1,
+		State: "complete", IsActive: true, StartedAt: now,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	versionedSummary, err = service.RsyncVersioningSummary(context.Background(), currentVersioned.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if versionedSummary.PreviewRecoveryPointID != committedPoint.ID || versionedSummary.PreviewBrowseState != "browsable" {
+		t.Fatalf("versioned browsable summary=%+v, want preview=%s browsable", versionedSummary, committedPoint.ID)
+	}
+}
+
+func TestCreateRsyncVersioningPreflightConcurrentDriftFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	db := newRepositoryTestDB(t)
+	source := filepath.Join(root, "source")
+	legacyTarget := filepath.Join(root, "legacy-target")
+	for _, dir := range []string{source, legacyTarget} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	taskEntity := seedTask(t, db, "rsync", legacyTarget, "")
+	if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+		"rsync_source": source,
+		"enabled":      false,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+	service.keyring = backupasset.NewKeyring(db, nil)
+	service.admission = &rsyncVersioningTransitioner{}
+	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: taskEntity.ID}, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	var currentTask model.Task
+	if err := db.First(&currentTask, taskEntity.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	rev, err := managedRsyncTaskRevision(currentTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedRoot, err := deriveRsyncManagedRoot(legacyTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	service.beforePreflightCommit = func() {
+		// Simulate concurrent Resume enabling the task right before preflight commits its ticket.
+		_ = db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("enabled", true).Error
+	}
+	_, err = service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+		TaskID: taskEntity.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedHardlink,
+	})
+	if !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("concurrent enable drift error=%v, want ErrConflict", err)
+	}
+	if len(service.preflights.records) != 0 {
+		t.Fatalf("expected no preflight ticket emitted on drift, got count=%d", len(service.preflights.records))
+	}
+	if _, statErr := os.Stat(filepath.Join(managedRoot, "repository.json")); statErr != nil {
+		t.Fatalf("expected authenticated managed root on drift, statErr=%v", statErr)
+	}
+
+	// Pre-existing bootstrapped managedRoot must NOT be deleted when a subsequent preflight drifts.
+	service.beforePreflightCommit = nil
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&currentTask, taskEntity.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	rev, err = managedRsyncTaskRevision(currentTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstResult, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+		TaskID: taskEntity.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedHardlink,
+	})
+	if err != nil {
+		t.Fatalf("first preflight err=%v", err)
+	}
+	service.preflights.delete(firstResult.PreflightID)
+	service.beforePreflightCommit = func() {
+		_ = db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("enabled", true).Error
+	}
+	if _, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+		TaskID: taskEntity.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedHardlink,
+	}); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("second preflight drift error=%v, want ErrConflict", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(managedRoot, "repository.json")); statErr != nil {
+		t.Fatalf("expected pre-existing managedRoot marker to be preserved on drift, statErr=%v", statErr)
+	}
+
+	// Concurrent Disconnect, CapabilityRevision increment, and canceled ctx on fresh roots.
+	for _, scenario := range []string{"disconnect", "capability_revision", "canceled_ctx"} {
+		t.Run(scenario, func(t *testing.T) {
+			subRoot := t.TempDir()
+			subSource := filepath.Join(subRoot, "source")
+			subTarget := filepath.Join(subRoot, "legacy-target")
+			for _, dir := range []string{subSource, subTarget} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			subTask := seedTask(t, db, "rsync", subTarget, "")
+			if err := db.Model(&model.Node{}).Where("id = ?", subTask.NodeID).Update("host", "").Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Model(&model.Task{}).Where("id = ?", subTask.ID).Updates(map[string]any{
+				"rsync_source": subSource,
+				"enabled":      false,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			subService := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+			subService.keyring = service.keyring
+			subService.admission = &rsyncVersioningTransitioner{}
+			connectRes, err := subService.Connect(context.Background(), ConnectRequest{TaskID: subTask.ID}, RequestContext{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var loadedTask model.Task
+			if err := db.First(&loadedTask, subTask.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			subRev, err := managedRsyncTaskRevision(loadedTask)
+			if err != nil {
+				t.Fatal(err)
+			}
+			subManagedRoot, err := deriveRsyncManagedRoot(subTarget)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			reqCtx, cancelReq := context.WithCancel(context.Background())
+			defer cancelReq()
+			subService.beforePreflightCommit = func() {
+				switch scenario {
+				case "disconnect":
+					_, _ = subService.Disconnect(context.Background(), connectRes.Repository.ID, RequestContext{})
+				case "capability_revision":
+					_ = db.Model(&model.BackupRepository{}).Where("id = ?", connectRes.Repository.ID).
+						Update("capability_revision", gorm.Expr("capability_revision + 1")).Error
+				case "canceled_ctx":
+					cancelReq()
+				}
+			}
+
+			_, err = subService.CreateRsyncVersioningPreflight(reqCtx, backupasset.RsyncVersioningPreflightRequest{
+				TaskID: subTask.ID, ExpectedTaskRevision: subRev, RequestedMode: backupasset.PublicationVersionedHardlink,
+			})
+			wantErr := backupasset.ErrConflict
+			if scenario == "canceled_ctx" {
+				wantErr = context.Canceled
+			}
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("%s error=%v, want %v", scenario, err, wantErr)
+			}
+			if len(subService.preflights.records) != 0 {
+				t.Fatalf("%s emitted unexpected preflight ticket count=%d", scenario, len(subService.preflights.records))
+			}
+			if _, statErr := os.Stat(filepath.Join(subManagedRoot, "repository.json")); statErr != nil {
+				t.Fatalf("%s did not retain authenticated managed root: %v", scenario, statErr)
+			}
+		})
+	}
+}
+
+func TestRsyncVersioningSummaryCatalogFreshnessAndFaultIsolation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	root := t.TempDir()
+	db := newRepositoryTestDB(t)
+	source := filepath.Join(root, "source")
+	legacyTarget := filepath.Join(root, "legacy-target")
+	for _, dir := range []string{source, legacyTarget} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+	service.keyring = backupasset.NewKeyring(db, nil)
+	service.admission = &rsyncVersioningTransitioner{}
+
+	// 1. Mutable head with mismatched SourceFingerprint or nil ObservedAt must report "indexing".
+	legacyTask := seedTask(t, db, "rsync", legacyTarget, "")
+	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: legacyTask.ID}, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	var mutablePoint model.RecoveryPoint
+	if err := db.Where("producing_task_id = ? AND semantics = ?", legacyTask.ID, backupasset.PointMutableHead).First(&mutablePoint).Error; err != nil {
+		t.Fatal(err)
+	}
+	staleGen := model.CatalogGeneration{
+		ID: strings.Repeat("e", 32), RecoveryPointID: mutablePoint.ID, Generation: 1,
+		State: "complete", IsActive: true, StartedAt: now,
+		SourceFingerprint: "stale-fingerprint",
+	}
+	if err := db.Create(&staleGen).Error; err != nil {
+		t.Fatal(err)
+	}
+	summary, err := service.RsyncVersioningSummary(context.Background(), legacyTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.PreviewRecoveryPointID != mutablePoint.ID || summary.PreviewBrowseState != "indexing" {
+		t.Fatalf("stale mutable catalog summary=%+v, want indexing", summary)
+	}
+	// Matching fingerprint makes it browsable, unless ObservedAt is cleared.
+	if err := db.Model(&model.CatalogGeneration{}).Where("id = ?", staleGen.ID).Update("source_fingerprint", mutablePoint.SourceFingerprint).Error; err != nil {
+		t.Fatal(err)
+	}
+	summary, err = service.RsyncVersioningSummary(context.Background(), legacyTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.PreviewBrowseState != "browsable" {
+		t.Fatalf("fresh mutable catalog summary=%+v, want browsable", summary)
+	}
+	if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", mutablePoint.ID).Update("observed_at", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	summary, err = service.RsyncVersioningSummary(context.Background(), legacyTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.PreviewBrowseState != "indexing" {
+		t.Fatalf("nil ObservedAt mutable catalog summary=%+v, want indexing", summary)
+	}
+
+	// 2. Immutable committed point with mismatched ExpectedDigest/ExpectedEntryCount must report "indexing".
+	versionedTarget := filepath.Join(root, "versioned-legacy")
+	if err := os.MkdirAll(versionedTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	versionedTask := seedTask(t, db, "rsync", versionedTarget, "")
+	if err := db.Model(&model.Node{}).Where("id = ?", versionedTask.NodeID).Update("host", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", versionedTask.ID).Updates(map[string]any{
+		"rsync_source": source, "enabled": false,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: versionedTask.ID}, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	var currentVersioned model.Task
+	if err := db.First(&currentVersioned, versionedTask.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	rev, err := managedRsyncTaskRevision(currentVersioned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preflight, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+		TaskID: currentVersioned.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedFullCopy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ActivateRsyncVersioning(context.Background(), backupasset.RsyncVersioningActivationRequest{
+		TaskID: currentVersioned.ID, ExpectedTaskRevision: rev, PreflightID: preflight.PreflightID,
+		MigrationChoice: backupasset.RsyncVersioningFirstNewPoint,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var link model.TaskRepositoryLink
+	if err := db.Where("task_id = ? AND unlinked_at IS NULL", currentVersioned.ID).First(&link).Error; err != nil {
+		t.Fatal(err)
+	}
+	var versionedRepository model.BackupRepository
+	if err := db.First(&versionedRepository, "id = ?", link.RepositoryID).Error; err != nil {
+		t.Fatal(err)
+	}
+	committedPoint := model.RecoveryPoint{
+		ID: strings.Repeat("f", 32), RepositoryID: link.RepositoryID, ProducingTaskID: &currentVersioned.ID,
+		ProducingNodeIDSnapshot: currentVersioned.NodeID, Semantics: string(backupasset.PointXirangManifest),
+		State: string(backupasset.RecoveryPointCommitted), PhysicalAvailability: string(backupasset.PhysicalOnline),
+		ImmutabilityLevel: string(backupasset.ImmutabilityXirangManaged), HoldState: string(backupasset.HoldNone),
+		ManifestDigest: "digest-current", EntryCount: 12, UpdatedAt: now, CapturedAt: &now, CommittedAt: &now,
+		CapabilityRevision: versionedRepository.CapabilityRevision,
+	}
+	if err := db.Create(&committedPoint).Error; err != nil {
+		t.Fatal(err)
+	}
+	committedGen := model.CatalogGeneration{
+		ID: strings.Repeat("1", 32), RecoveryPointID: committedPoint.ID, Generation: 1,
+		State: "complete", IsActive: true, StartedAt: now,
+		ExpectedDigest: "digest-stale", ExpectedEntryCount: 12,
+	}
+	if err := db.Create(&committedGen).Error; err != nil {
+		t.Fatal(err)
+	}
+	vSummary, err := service.RsyncVersioningSummary(context.Background(), currentVersioned.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vSummary.State != backupasset.RsyncVersioningCommitted || vSummary.PreviewBrowseState != "indexing" {
+		t.Fatalf("stale immutable digest summary=%+v, want committed + indexing", vSummary)
+	}
+	if err := db.Model(&model.CatalogGeneration{}).Where("id = ?", committedGen.ID).Updates(map[string]any{
+		"expected_digest": "digest-current", "expected_entry_count": 12,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	vSummary, err = service.RsyncVersioningSummary(context.Background(), currentVersioned.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vSummary.PreviewBrowseState != "browsable" {
+		t.Fatalf("fresh immutable catalog summary=%+v, want browsable", vSummary)
+	}
+	older := committedPoint
+	older.ID = strings.Repeat("2", 32)
+	olderTime := now.Add(-time.Hour)
+	older.CapturedAt, older.CommittedAt, older.UpdatedAt = &olderTime, &olderTime, now.Add(time.Hour)
+	if err := db.Create(&older).Error; err != nil {
+		t.Fatal(err)
+	}
+	vSummary, err = service.RsyncVersioningSummary(context.Background(), currentVersioned.ID)
+	if err != nil || vSummary.PreviewRecoveryPointID != committedPoint.ID {
+		t.Fatalf("preview after old point update=%+v err=%v", vSummary, err)
+	}
+	if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", committedPoint.ID).Update("capability_revision", versionedRepository.CapabilityRevision+1).Error; err != nil {
+		t.Fatal(err)
+	}
+	vSummary, err = service.RsyncVersioningSummary(context.Background(), currentVersioned.ID)
+	if err != nil || vSummary.PreviewRecoveryPointID != "" {
+		t.Fatalf("stale capability preview=%+v err=%v", vSummary, err)
+	}
+	if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", committedPoint.ID).Update("capability_revision", versionedRepository.CapabilityRevision).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Fault isolation: catalog_generations query error degrades ONLY preview_* fields, keeping primary summary intact.
+	if err := db.Exec("DROP TABLE catalog_generations").Error; err != nil {
+		t.Fatal(err)
+	}
+	degradedLegacy, err := service.RsyncVersioningSummary(context.Background(), legacyTask.ID)
+	if err != nil {
+		t.Fatalf("legacy summary should degrade preview rather than error: %v", err)
+	}
+	if degradedLegacy.Mode != backupasset.PublicationLegacyMutable ||
+		degradedLegacy.State != backupasset.RsyncVersioningLegacy ||
+		degradedLegacy.ReasonCode != backupasset.RsyncVersioningReasonLegacy ||
+		degradedLegacy.PreviewRecoveryPointID != "" || degradedLegacy.PreviewBrowseState != "" {
+		t.Fatalf("degradedLegacy=%+v, want legacy/legacy with empty preview_*", degradedLegacy)
+	}
+	degradedVersioned, err := service.RsyncVersioningSummary(context.Background(), currentVersioned.ID)
+	if err != nil {
+		t.Fatalf("versioned summary should degrade preview rather than error: %v", err)
+	}
+	if degradedVersioned.Mode != backupasset.PublicationVersionedFullCopy ||
+		degradedVersioned.State != backupasset.RsyncVersioningCommitted ||
+		degradedVersioned.PreviewRecoveryPointID != "" || degradedVersioned.PreviewBrowseState != "" {
+		t.Fatalf("degradedVersioned=%+v, want committed with empty preview_*", degradedVersioned)
+	}
+
+	// 4. Outer transaction survives preview query failure via SAVEPOINT isolation and commits subsequent work.
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		txSummary, txErr := service.RsyncVersioningSummaryTx(context.Background(), tx, currentVersioned.ID)
+		if txErr != nil {
+			return fmt.Errorf("summary inside outer tx failed: %w", txErr)
+		}
+		if txSummary.State != backupasset.RsyncVersioningCommitted || txSummary.PreviewRecoveryPointID != "" {
+			return fmt.Errorf("unexpected summary inside outer tx: %+v", txSummary)
+		}
+		var taskCount int64
+		if countErr := tx.Model(&model.Task{}).Where("id = ?", currentVersioned.ID).Count(&taskCount).Error; countErr != nil {
+			return fmt.Errorf("subsequent query in outer tx failed: %w", countErr)
+		}
+		if taskCount != 1 {
+			return fmt.Errorf("unexpected task count=%d", taskCount)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("outer transaction should remain healthy after preview savepoint rollback: %v", err)
+	}
+
+	// 5. database.WithReadonlySnapshot (*sql.Conn) also isolates preview query failure via SAVEPOINT and commits cleanly.
+	if err := database.WithReadonlySnapshot(context.Background(), db, func(readDB *gorm.DB) error {
+		snapSummary, snapErr := service.RsyncVersioningSummaryTx(context.Background(), readDB, currentVersioned.ID)
+		if snapErr != nil {
+			return fmt.Errorf("summary inside readonly snapshot failed: %w", snapErr)
+		}
+		if snapSummary.State != backupasset.RsyncVersioningCommitted || snapSummary.PreviewRecoveryPointID != "" {
+			return fmt.Errorf("unexpected summary inside readonly snapshot: %+v", snapSummary)
+		}
+		var taskCount int64
+		if countErr := readDB.Model(&model.Task{}).Where("id = ?", currentVersioned.ID).Count(&taskCount).Error; countErr != nil {
+			return fmt.Errorf("subsequent query in readonly snapshot failed: %w", countErr)
+		}
+		if taskCount != 1 {
+			return fmt.Errorf("unexpected readonly snapshot task count=%d", taskCount)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("database.WithReadonlySnapshot should survive preview savepoint rollback: %v", err)
+	}
+}
+
+func TestRsyncAuthorityOperationsLockBackupRepositoriesBeforeTasks(t *testing.T) {
+	root := t.TempDir()
+	db := newRepositoryTestDB(t)
+	source := filepath.Join(root, "source")
+	legacyTarget := filepath.Join(root, "legacy-target")
+	for _, dir := range []string{source, legacyTarget} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	taskEntity := seedTask(t, db, "rsync", legacyTarget, "")
+	if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+		"rsync_source": source,
+		"enabled":      false,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+	service.keyring = backupasset.NewKeyring(db, nil)
+	service.admission = &rsyncVersioningTransitioner{}
+
+	var lockedMu sync.Mutex
+	var lockedTables []string
+	const callbackName = "test:rsync_authority_lock_order"
+	if err := db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Clauses["FOR"]; !ok {
+			return
+		}
+		table := tx.Statement.Table
+		if table == "" && tx.Statement.Schema != nil {
+			table = tx.Statement.Schema.Table
+		}
+		lockedMu.Lock()
+		lockedTables = append(lockedTables, table)
+		lockedMu.Unlock()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = db.Callback().Query().Remove(callbackName)
+	})
+
+	resetLocked := func() []string {
+		lockedMu.Lock()
+		defer lockedMu.Unlock()
+		prev := append([]string(nil), lockedTables...)
+		lockedTables = nil
+		return prev
+	}
+	assertRepoBeforeTask := func(op string, tables []string) {
+		t.Helper()
+		repoIdx, taskIdx := -1, -1
+		for i, table := range tables {
+			if table == "backup_repositories" && repoIdx == -1 {
+				repoIdx = i
+			}
+			if table == "tasks" && taskIdx == -1 {
+				taskIdx = i
+			}
+		}
+		if repoIdx == -1 || taskIdx == -1 || repoIdx >= taskIdx {
+			t.Fatalf("%s did not lock backup_repositories before tasks: lockedTables=%v", op, tables)
+		}
+	}
+
+	connectRes, err := service.Connect(context.Background(), ConnectRequest{TaskID: taskEntity.ID}, RequestContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Connect (ReplaceAccess refresh)
+	resetLocked()
+	if _, err := service.Connect(context.Background(), ConnectRequest{
+		TaskID: taskEntity.ID, RepositoryID: connectRes.Repository.ID, ReplaceAccess: true,
+	}, RequestContext{}); err != nil {
+		t.Fatalf("Connect ReplaceAccess: %v", err)
+	}
+	assertRepoBeforeTask("Connect(ReplaceAccess)", resetLocked())
+
+	var currentTask model.Task
+	if err := db.First(&currentTask, taskEntity.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	rev, err := managedRsyncTaskRevision(currentTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. CreateRsyncVersioningPreflight Phase 2
+	resetLocked()
+	preflight, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+		TaskID: taskEntity.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedFullCopy,
+	})
+	if err != nil {
+		t.Fatalf("CreateRsyncVersioningPreflight: %v", err)
+	}
+	assertRepoBeforeTask("CreateRsyncVersioningPreflight", resetLocked())
+
+	// 3. ActivateRsyncVersioning
+	resetLocked()
+	if _, err := service.ActivateRsyncVersioning(context.Background(), backupasset.RsyncVersioningActivationRequest{
+		TaskID: taskEntity.ID, ExpectedTaskRevision: rev, PreflightID: preflight.PreflightID,
+		MigrationChoice: backupasset.RsyncVersioningFirstNewPoint,
+	}); err != nil {
+		t.Fatalf("ActivateRsyncVersioning: %v", err)
+	}
+	assertRepoBeforeTask("ActivateRsyncVersioning", resetLocked())
+
+	// 4. PrepareRsyncVersioningRollback
+	if err := db.First(&currentTask, taskEntity.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	rev, err = managedRsyncTaskRevision(currentTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetLocked()
+	if _, err := service.PrepareRsyncVersioningRollback(context.Background(), backupasset.RsyncVersioningRollbackPreparationRequest{
+		TaskID: taskEntity.ID, ExpectedTaskRevision: rev,
+	}); err != nil {
+		t.Fatalf("PrepareRsyncVersioningRollback: %v", err)
+	}
+	assertRepoBeforeTask("PrepareRsyncVersioningRollback", resetLocked())
+}
+
+func TestRsyncVersioningActivationRejectsReplacedAccessBindingAndNodeHostDrift(t *testing.T) {
+	t.Run("Connect ReplaceAccess between preflight and activation fails with ErrConflict", func(t *testing.T) {
+		root := t.TempDir()
+		db := newRepositoryTestDB(t)
+		source := filepath.Join(root, "source")
+		legacyTarget := filepath.Join(root, "legacy-target")
+		for _, dir := range []string{source, legacyTarget} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		taskEntity := seedTask(t, db, "rsync", legacyTarget, "")
+		if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+			"rsync_source": source, "enabled": false,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+		service.keyring = backupasset.NewKeyring(db, nil)
+		service.admission = &rsyncVersioningTransitioner{}
+
+		connectRes, err := service.Connect(context.Background(), ConnectRequest{TaskID: taskEntity.ID}, RequestContext{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var currentTask model.Task
+		if err := db.First(&currentTask, taskEntity.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		rev, err := managedRsyncTaskRevision(currentTask)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preflight, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+			TaskID: taskEntity.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedHardlink,
+		})
+		if err != nil {
+			t.Fatalf("CreateRsyncVersioningPreflight: %v", err)
+		}
+
+		// ReplaceAccess creates a new active binding row with identical document/capabilities.
+		if _, err := service.Connect(context.Background(), ConnectRequest{
+			TaskID: taskEntity.ID, RepositoryID: connectRes.Repository.ID, ReplaceAccess: true,
+		}, RequestContext{}); err != nil {
+			t.Fatalf("Connect(ReplaceAccess): %v", err)
+		}
+		if _, err := service.ActivateRsyncVersioning(context.Background(), backupasset.RsyncVersioningActivationRequest{
+			TaskID: taskEntity.ID, ExpectedTaskRevision: rev, PreflightID: preflight.PreflightID,
+			MigrationChoice: backupasset.RsyncVersioningFirstNewPoint,
+		}); !errors.Is(err, backupasset.ErrConflict) {
+			t.Fatalf("expected ErrConflict after ReplaceAccess rotated binding row, got %v", err)
+		}
+	})
+
+	t.Run("Node.Host drift without Task.UpdatedAt change is rejected in Phase-2 preflight and activation", func(t *testing.T) {
+		root := t.TempDir()
+		db := newRepositoryTestDB(t)
+		source := filepath.Join(root, "source")
+		legacyTarget := filepath.Join(root, "legacy-target")
+		for _, dir := range []string{source, legacyTarget} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		taskEntity := seedTask(t, db, "rsync", legacyTarget, "")
+		if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]any{
+			"rsync_source": source, "enabled": false,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+		service.keyring = backupasset.NewKeyring(db, nil)
+		service.admission = &rsyncVersioningTransitioner{}
+		if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: taskEntity.ID}, RequestContext{}); err != nil {
+			t.Fatal(err)
+		}
+		var currentTask model.Task
+		if err := db.First(&currentTask, taskEntity.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		rev, err := managedRsyncTaskRevision(currentTask)
+		if err != nil {
+			t.Fatal(err)
+		}
+		managedRoot, err := deriveRsyncManagedRoot(legacyTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Phase-2 preflight commit rejects concurrent Node.Host updates.
+		service.beforePreflightCommit = func() {
+			_ = db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "10.0.0.9").Error
+		}
+		if _, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+			TaskID: taskEntity.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedHardlink,
+		}); !errors.Is(err, backupasset.ErrConflict) {
+			t.Fatalf("Phase-2 Node.Host drift err=%v, want ErrConflict", err)
+		}
+		if len(service.preflights.records) != 0 {
+			t.Fatalf("expected 0 tickets emitted on Node.Host drift, got %d", len(service.preflights.records))
+		}
+		if _, statErr := os.Stat(filepath.Join(managedRoot, "repository.json")); statErr != nil {
+			t.Fatalf("expected authenticated root on Node.Host drift, statErr=%v", statErr)
+		}
+
+		// Activation rejects Node.Host drift after valid preflight without touching Task.UpdatedAt.
+		service.beforePreflightCommit = nil
+		if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "").Error; err != nil {
+			t.Fatal(err)
+		}
+		preflight, err := service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+			TaskID: taskEntity.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedHardlink,
+		})
+		if err != nil {
+			t.Fatalf("CreateRsyncVersioningPreflight: %v", err)
+		}
+		planBeforeDrift, err := service.loadRsyncVersioningPreflightPlan(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+			TaskID: taskEntity.ID, ExpectedTaskRevision: rev, RequestedMode: backupasset.PublicationVersionedHardlink,
+		}, false)
+		if err != nil {
+			t.Fatalf("loadRsyncVersioningPreflightPlan: %v", err)
+		}
+		if err := db.Model(&model.Node{}).Where("id = ?", taskEntity.NodeID).Update("host", "10.0.0.9").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			_, _, _, _, lockErr := lockAndVerifyRsyncLegacyAuthorityTx(
+				context.Background(), tx, taskEntity.ID, rev, planBeforeDrift, preflight.CapabilityRevision,
+			)
+			return lockErr
+		}); !errors.Is(err, backupasset.ErrConflict) {
+			t.Fatalf("lockAndVerifyRsyncLegacyAuthorityTx Node.Host drift err=%v, want ErrConflict", err)
+		}
+		if _, err := service.ActivateRsyncVersioning(context.Background(), backupasset.RsyncVersioningActivationRequest{
+			TaskID: taskEntity.ID, ExpectedTaskRevision: rev, PreflightID: preflight.PreflightID,
+			MigrationChoice: backupasset.RsyncVersioningFirstNewPoint,
+		}); !errors.Is(err, backupasset.ErrConflict) && !errors.Is(err, backupasset.ErrCapabilityUnavailable) {
+			t.Fatalf("activation Node.Host drift err=%v, want ErrConflict or ErrCapabilityUnavailable", err)
+		}
+	})
+}
+
+func TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres(t *testing.T) {
+	type holderContextKey struct{}
+	for _, scenario := range []string{"connect_first", "preflight_first", "cancel_preflight", "cancel_connect"} {
+		t.Run(scenario, func(t *testing.T) {
+			db := openProducerRetentionIntegrationDB(t, "postgres")
+			root := t.TempDir()
+			source, target := filepath.Join(root, "source"), filepath.Join(root, "target")
+			for _, dir := range []string{source, target} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			task := seedTask(t, db, "rsync", target, "")
+			if err := db.Model(&model.Node{}).Where("id = ?", task.NodeID).Update("host", "").Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Model(&model.Task{}).Where("id = ?", task.ID).Updates(map[string]any{"rsync_source": source, "enabled": false}).Error; err != nil {
+				t.Fatal(err)
+			}
+			service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+			service.keyring = backupasset.NewKeyring(db, nil)
+			connected, err := service.Connect(context.Background(), ConnectRequest{TaskID: task.ID}, RequestContext{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.First(&task, task.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			revision, err := managedRsyncTaskRevision(task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var original model.RepositoryAccessBinding
+			if err := db.Where("repository_id = ? AND status = ?", connected.Repository.ID, bindingStatusActive).First(&original).Error; err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				ticket backupasset.RsyncVersioningPreflightResult
+				err    error
+			}
+			connect := func(ctx context.Context) result {
+				_, err := service.Connect(ctx, ConnectRequest{TaskID: task.ID, RepositoryID: connected.Repository.ID, ReplaceAccess: true}, RequestContext{})
+				return result{err: err}
+			}
+			preflight := func(ctx context.Context) result {
+				ticket, err := service.CreateRsyncVersioningPreflight(ctx, backupasset.RsyncVersioningPreflightRequest{TaskID: task.ID, ExpectedTaskRevision: revision, RequestedMode: backupasset.PublicationVersionedFullCopy})
+				return result{ticket: ticket, err: err}
+			}
+			first, second := connect, preflight
+			if scenario == "preflight_first" || scenario == "cancel_connect" {
+				first, second = preflight, connect
+			}
+			locked := make(chan int, 1)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			defer releaseOnce.Do(func() { close(release) })
+			const callback = "test:rsync_connect_preflight_row_lock"
+			if err := db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+				if tx.Error != nil || tx.Statement.Context.Value(holderContextKey{}) == nil ||
+					tx.Statement.Table != (model.BackupRepository{}).TableName() || !strings.Contains(tx.Statement.SQL.String(), "FOR UPDATE") {
+					return
+				}
+				var pid int
+				if err := tx.Statement.ConnPool.QueryRowContext(tx.Statement.Context, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+					_ = tx.AddError(err)
+					return
+				}
+				locked <- pid
+				select {
+				case <-release:
+				case <-tx.Statement.Context.Done():
+					_ = tx.AddError(tx.Statement.Context.Err())
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			firstDone, secondDone := make(chan result, 1), make(chan result, 1)
+			finished := make(chan struct{})
+			go func() { firstDone <- first(context.WithValue(ctx, holderContextKey{}, true)) }()
+			var holderPID int
+			select {
+			case holderPID = <-locked:
+			case got := <-firstDone:
+				t.Fatalf("holder completed early: %v", got.err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			waiterCtx, cancelWaiter := context.WithCancel(ctx)
+			defer cancelWaiter()
+			go func() { secondDone <- second(waiterCtx); close(finished) }()
+			waitRsyncConnectRepositoryRowLock(t, ctx, db, holderPID, finished)
+			probe := db.WithContext(ctx).Begin()
+			if probe.Error != nil {
+				t.Fatal(probe.Error)
+			}
+			for _, row := range []struct {
+				value any
+				query string
+				arg   any
+			}{
+				{&model.Task{}, "id = ?", task.ID},
+				{&model.Node{}, "id = ?", task.NodeID},
+				{&model.TaskRepositoryLink{}, "task_id = ? AND unlinked_at IS NULL", task.ID},
+				{&model.RepositoryAccessBinding{}, "id = ?", original.ID},
+			} {
+				if err := probe.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Where(row.query, row.arg).First(row.value).Error; err != nil {
+					_ = probe.Rollback().Error
+					t.Fatalf("non-repository row locked before repository row: %v", err)
+				}
+			}
+			if err := probe.Rollback().Error; err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "cancel_preflight" || scenario == "cancel_connect" {
+				cancelWaiter()
+			}
+			releaseOnce.Do(func() { close(release) })
+			firstResult, secondResult := <-firstDone, <-secondDone
+			if firstResult.err != nil {
+				t.Fatalf("holder: %v", firstResult.err)
+			}
+			if scenario == "cancel_preflight" || scenario == "cancel_connect" {
+				if !errors.Is(secondResult.err, context.Canceled) {
+					t.Fatalf("waiter cancellation: %v", secondResult.err)
+				}
+			} else if scenario == "connect_first" {
+				if !errors.Is(secondResult.err, backupasset.ErrConflict) {
+					t.Fatalf("preflight did not recheck replaced binding: %v", secondResult.err)
+				}
+			} else if secondResult.err != nil {
+				t.Fatalf("waiter: %v", secondResult.err)
+			}
+			var active model.RepositoryAccessBinding
+			if err := db.Where("repository_id = ? AND status = ?", connected.Repository.ID, bindingStatusActive).First(&active).Error; err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "cancel_connect" && active.ID != original.ID {
+				t.Fatal("canceled Connect replaced binding")
+			}
+			if scenario != "cancel_connect" && active.ID == original.ID {
+				t.Fatal("Connect did not replace binding")
+			}
+			if scenario == "preflight_first" || scenario == "cancel_connect" {
+				if _, ok := service.preflights.get(firstResult.ticket.PreflightID); !ok {
+					t.Fatal("holder ticket lost")
+				}
+			}
+			if _, err := os.Stat(filepath.Join(target+".xirang-rsync-v1", "repository.json")); err != nil {
+				t.Fatalf("authenticated root missing: %v", err)
+			}
+		})
+	}
+}
+
+// Connect and preflight both acquire the repository row first. Connect does
+// not acquire the advisory gate, so observe the actual PostgreSQL row wait.
+func waitRsyncConnectRepositoryRowLock(t *testing.T, ctx context.Context, db *gorm.DB, holderPID int, done <-chan struct{}) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiterPID int
+		err := db.WithContext(ctx).Raw(`SELECT COALESCE((
+			SELECT pid FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'
+				AND ? = ANY(pg_blocking_pids(pid))
+				AND query ILIKE '%backup_repositories%' AND query ILIKE '%FOR UPDATE%'
+			LIMIT 1), 0)`, holderPID).Scan(&waiterPID).Error
+		if err != nil {
+			t.Fatalf("inspect repository row wait: %v", err)
+		}
+		if waiterPID != 0 {
+			return
+		}
+		select {
+		case <-done:
+			t.Fatal("operation finished before waiting on repository row")
+		case <-ctx.Done():
+			t.Fatalf("waiting for repository row: %v", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestResticConnectLocksExistingImportedPlaceholderRepository(t *testing.T) {
+	db := newRepositoryTestDB(t)
+	taskEntity := seedTask(t, db, "restic", "/restic/placeholder-repo", `{"repository_password":"FAKE_RESTIC_PASSWORD_FOR_TEST_ONLY"}`)
+	probedIdentity := provider.NativeResticIdentityPrefix + strings.Repeat("a", 64)
+	prober := &scriptedProber{probe: func(provider.AccessBinding) (provider.RepositoryObservation, error) {
+		return testObservation(backupasset.ProviderRestic, probedIdentity), nil
+	}}
+	repoID, err := backupasset.NewOpaqueID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	placeholder := backupasset.FormatImportedRepositoryIdentity(backupasset.ImportedIdentityRef(probedIdentity))
+	now := time.Now().UTC()
+	placeholderRepo := model.BackupRepository{
+		ID:                 repoID,
+		DisplayName:        "imported-restic-placeholder",
+		ProviderKind:       string(backupasset.ProviderRestic),
+		VersionMode:        string(backupasset.VersionNativeSnapshot),
+		ImmutabilityLevel:  string(backupasset.ImmutabilityBackendVersioned),
+		Status:             string(backupasset.RepositoryOnline),
+		CapabilityRevision: 1,
+		RepositoryIdentity: &placeholder,
+		CapabilitiesJSON:   "{}",
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	if err := db.Create(&placeholderRepo).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, prober)
+	service.keyring = backupasset.NewKeyring(db, nil)
+
+	res, err := service.Connect(context.Background(), ConnectRequest{TaskID: taskEntity.ID}, RequestContext{})
+	if err != nil {
+		t.Fatalf("Connect with imported placeholder repository failed: %v", err)
+	}
+	if res.Repository.ID != repoID {
+		t.Fatalf("Connect bound repository %q, want imported placeholder %q", res.Repository.ID, repoID)
+	}
+	var updated model.BackupRepository
+	if err := db.First(&updated, "id = ?", repoID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if updated.RepositoryIdentity == nil || *updated.RepositoryIdentity != probedIdentity {
+		t.Fatalf("expected placeholder identity promoted to %q, got %v", probedIdentity, updated.RepositoryIdentity)
 	}
 }

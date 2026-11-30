@@ -64,6 +64,9 @@ type Service struct {
 	publication *PublicationService
 	preflights  *rsyncVersioningPreflightStore
 
+	rsyncPreflightMu        sync.Mutex
+	rsyncPreflightLocks     map[uint]*rsyncPreflightTaskLock
+	beforePreflightCommit   func()
 	rcloneWorkflowMu        sync.Mutex
 	rcloneActivations       map[uint]string
 	rcloneSetups            *rcloneVersioningSetupStore

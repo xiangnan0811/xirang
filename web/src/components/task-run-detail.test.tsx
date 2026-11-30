@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { TaskRunDetail } from "./task-run-detail";
 import type { TaskRunRecord } from "@/types/domain";
 
@@ -75,11 +76,19 @@ describe("TaskRunDetail", () => {
     };
     getTaskRunMock.mockResolvedValue(detailedRun);
 
-    render(<TaskRunDetail run={baseRun} token="token-task" onBack={vi.fn()} />);
+    render(
+      <MemoryRouter>
+        <TaskRunDetail run={baseRun} token="token-task" onBack={vi.fn()} />
+      </MemoryRouter>,
+    );
 
     expect(screen.getByRole("link", { name: /file workspace task context|文件工作区任务上下文/i })).toHaveAttribute(
       "href",
       "/app/backups/data?taskId=7"
+    );
+    expect(screen.getByRole("link", { name: "查看本次完整日志" })).toHaveAttribute(
+      "href",
+      "/app/logs?task=7&run=42",
     );
 
     await waitFor(() => {
@@ -98,11 +107,46 @@ describe("TaskRunDetail", () => {
     getTaskRunMock.mockReturnValueOnce(new Promise<TaskRunRecord>((resolve) => { resolveOld = resolve; }));
     const nextRun = { ...baseRun, id: 43, lastError: "current run failure" };
     getTaskRunMock.mockResolvedValueOnce(nextRun);
-    const { rerender } = render(<TaskRunDetail run={baseRun} token="token-task" onBack={vi.fn()} />);
-    rerender(<TaskRunDetail run={nextRun} token="token-task" onBack={vi.fn()} />);
+    const { rerender } = render(
+      <MemoryRouter>
+        <TaskRunDetail run={baseRun} token="token-task" onBack={vi.fn()} />
+      </MemoryRouter>,
+    );
+    rerender(
+      <MemoryRouter>
+        <TaskRunDetail run={nextRun} token="token-task" onBack={vi.fn()} />
+      </MemoryRouter>,
+    );
     expect(await screen.findByText("current run failure")).toBeInTheDocument();
     await act(async () => { resolveOld({ ...baseRun, lastError: "stale run failure" }); });
     expect(screen.queryByText("stale run failure")).not.toBeInTheDocument();
     expect(screen.getByText("current run failure")).toBeInTheDocument();
+  });
+
+  it("renders Mbps throughput, formatted duration, deduplicated warning badge, trigger labels, and detail error alert", async () => {
+    getTaskRunMock.mockRejectedValueOnce(new Error("详情服务暂时不可用"));
+    const warningRun: TaskRunRecord = {
+      ...baseRun,
+      id: 55,
+      triggerType: "chain",
+      status: "warning",
+      verifyStatus: "warning",
+      durationMs: 96_000,
+      throughputMbps: 12.5,
+    };
+
+    render(
+      <MemoryRouter>
+        <TaskRunDetail run={warningRun} token="token-task" onBack={vi.fn()} />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("依赖链触发")).toBeInTheDocument();
+    expect(screen.getByText("完成但有警告")).toBeInTheDocument();
+    expect(screen.queryByText("校验异常")).not.toBeInTheDocument();
+    expect(screen.getByText("1m 36s")).toBeInTheDocument();
+    expect(screen.getByText("12.50 Mbps")).toBeInTheDocument();
+    expect(screen.queryByText(/MB\/s/)).not.toBeInTheDocument();
+    expect(await screen.findByText("详情服务暂时不可用")).toBeInTheDocument();
   });
 });

@@ -54,12 +54,17 @@ export function TaskBasics({
   policies,
   tasks,
   editingTask,
+  saving,
   errors,
 }: TaskBasicsProps) {
   const { t } = useTranslation();
   const managedRclone = editingTask?.executorType === "rclone"
     && editingTask.rclonePublication?.mode !== undefined
     && editingTask.rclonePublication.mode !== "legacy_mutable";
+  const boundPolicyId = editingTask?.policyId ?? null;
+  const selectablePolicies = policies.filter(
+    (policy) => !policy.isTemplate || (editingTask != null && boundPolicyId === policy.id),
+  );
 
   return (
     <>
@@ -72,6 +77,7 @@ export function TaskBasics({
           name="task-name"
           placeholder={t("taskCreate.taskNamePlaceholder")}
           value={draft.name}
+          disabled={saving}
           onChange={(event) =>
             setDraft((prev) => ({ ...prev, name: event.target.value }))
           }
@@ -91,6 +97,7 @@ export function TaskBasics({
           id="task-editor-node"
           containerClassName="w-full"
           value={draft.nodeId}
+          disabled={saving}
           onChange={(event) =>
             setDraft((prev) => ({ ...prev, nodeId: event.target.value }))
           }
@@ -117,12 +124,13 @@ export function TaskBasics({
           id="task-editor-policy"
           containerClassName="w-full"
           value={draft.policyId}
+          disabled={saving}
           onChange={(event) =>
             setDraft((prev) => ({ ...prev, policyId: event.target.value }))
           }
         >
           <option value="">{t("taskCreate.noPolicyCustom")}</option>
-          {policies.map((policy) => (
+          {selectablePolicies.map((policy) => (
             <option key={policy.id} value={String(policy.id)}>
               {policy.name}
             </option>
@@ -138,7 +146,7 @@ export function TaskBasics({
           id="task-editor-executor-type"
           containerClassName="w-full"
           value={draft.executorType}
-          disabled={managedRclone}
+          disabled={saving || managedRclone}
           onChange={(event) =>
             setDraft((prev) => ({
               ...prev,
@@ -200,6 +208,7 @@ export function TaskBasics({
             id="task-editor-depends-on"
             containerClassName="w-full"
             value={draft.dependsOnTaskId}
+            disabled={saving}
             onChange={(event) =>
               setDraft((prev) => ({
                 ...prev,

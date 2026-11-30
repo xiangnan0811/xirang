@@ -645,7 +645,7 @@ func (m *Manager) runTaskWithContext(
 
 	var taskEntity model.Task
 	if err := m.db.Preload("Node").Preload("Node.SSHKey").Preload("Policy").First(&taskEntity, taskID).Error; err != nil {
-		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("加载任务失败: %v", err), "")
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "加载任务失败", "")
 		return
 	}
 
@@ -655,7 +655,7 @@ func (m *Manager) runTaskWithContext(
 		NodeIDSnapshot uint
 	}
 	if err := m.db.Model(&model.TaskRun{}).Select("task_id", "status", "node_id_snapshot").Where("id = ?", runID).Take(&currentRun).Error; err != nil {
-		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("加载执行记录失败: %v", err), taskEntity.Status)
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "加载执行记录失败", taskEntity.Status)
 		return
 	}
 	if currentRun.TaskID != taskID || !model.IsTaskRunNodeSnapshotAuthoritative(currentRun.NodeIDSnapshot) || currentRun.NodeIDSnapshot != taskEntity.NodeID {
@@ -753,7 +753,7 @@ func (m *Manager) runTaskWithContext(
 	conflicted, err := m.hasRunningConflict(taskEntity)
 	if err != nil {
 		nLock.Unlock()
-		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("校验互斥冲突失败: %v", err), taskEntity.Status)
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "校验互斥冲突失败", taskEntity.Status)
 		return
 	}
 	if conflicted {
@@ -809,7 +809,7 @@ func (m *Manager) runTaskWithContext(
 			}
 			return
 		}
-		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("TaskRun 执行入口拒绝: %v", err), taskEntity.Status)
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "TaskRun 执行入口拒绝", taskEntity.Status)
 		if rejectErr := m.failTaskRunBeforeExecutor(context.Background(), runID, "任务执行入口拒绝", errors.Is(err, errTaskRunBackupBindingMismatch)); rejectErr != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(rejectErr).Msg("保存执行入口拒绝终态失败")
 		} else {
@@ -919,6 +919,15 @@ func (m *Manager) runTaskWithContext(
 		}
 		return
 	}
+	runStartedAt := now
+	m.sampleWriter.BeginRun(taskID, runStartedAt)
+	defer m.sampleWriter.RetireRun(taskID, runStartedAt)
+	reportProgress := func(sample executor.ProgressSample) {
+		m.sampleWriter.Write(taskID, taskEntity.NodeID, runStartedAt, sample)
+		if sample.Percent > 0 {
+			m.sampleWriter.WriteProgress(execCtx, taskID, runID, sample.Percent)
+		}
+	}
 	var captureManifest string
 	var backupCapture *executor.RsyncBackupCapture
 	var captureLayout string
@@ -929,9 +938,9 @@ func (m *Manager) runTaskWithContext(
 	captureError := ""
 	if captureAttempted {
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "开始生成 Rsync 备份捕获副本", taskEntity.Status)
-		backupCapture, err = executor.PrepareRsyncBackupCapture(execCtx, taskEntity, func(level, message string) {
+		backupCapture, err = executor.PrepareRsyncBackupCaptureWithProgress(execCtx, taskEntity, func(level, message string) {
 			m.logDispatcher.Dispatch(taskID, runIDPtr, level, message, taskEntity.Status)
-		})
+		}, reportProgress)
 		if backupCapture != nil {
 			defer func() {
 				if cleanupErr := backupCapture.Close(); cleanupErr != nil {
@@ -1021,7 +1030,6 @@ func (m *Manager) runTaskWithContext(
 		}
 		return nil
 	}
-	runStartedAt := now
 	if ownership != nil && !ownership.beginProvider() {
 		if err := m.cancelTaskExecutionBeforeExecutor(
 			runID,
@@ -1041,12 +1049,7 @@ func (m *Manager) runTaskWithContext(
 	}
 	providerResult := m.executeProviderWithCapture(execCtx, taskEntity, runID, reason, chainRunID, armMutableGeneration, func(level, message string) {
 		m.logDispatcher.Dispatch(taskID, runIDPtr, level, message, string(StatusRunning))
-	}, func(sample executor.ProgressSample) {
-		m.sampleWriter.Write(taskID, taskEntity.NodeID, runStartedAt, sample)
-		if sample.Percent > 0 {
-			m.sampleWriter.WriteProgress(taskID, runID, sample.Percent)
-		}
-	}, backupCapture)
+	}, reportProgress, backupCapture)
 	exitCode, err := providerResult.ExitCode, providerResult.Err
 	suppressRetry := providerResult.SuppressRetry
 	var remoteUnknownErr *executor.RemoteExecutionUnknownError
@@ -1087,7 +1090,7 @@ func (m *Manager) runTaskWithContext(
 		if terminalErr := m.terminalizeTaskRun(runCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &canceledStatus,
 			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
 			StatusCanceled, map[string]interface{}{"finished_at": &finishedAt, "last_error": message}); terminalErr != nil {
-			m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("更新 canceled 失败: %v", terminalErr), taskEntity.Status)
+			m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "保存取消状态失败", taskEntity.Status)
 			return
 		}
 		taskEntity.Status = string(StatusCanceled)
@@ -1119,18 +1122,11 @@ func (m *Manager) runTaskWithContext(
 			}
 		}
 		if execCtx.Err() != nil || runCtx.Err() != nil {
-			message := "任务已取消"
-			m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", "备份源完成观察期间任务已取消", taskEntity.Status)
-			canceledStatus := StatusCanceled
-			finishedAt := time.Now().UTC()
-			if terminalErr := m.terminalizeTaskRun(runCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &canceledStatus,
-				map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
-				StatusCanceled, map[string]interface{}{"finished_at": &finishedAt, "last_error": message}); terminalErr != nil {
+			status := StatusSuccess
+			if _, terminalErr := m.terminalizeSuccessfulTaskRun(execCtx, ownership, taskEntity, taskID, runID, &status, nil, StatusSuccess, nil); terminalErr != nil {
 				logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("source completion cancellation terminal persistence failed")
 				return
 			}
-			taskEntity.Status = string(StatusCanceled)
-			taskEntity.LastError = message
 			runCompleted = true
 			return
 		}
@@ -1139,16 +1135,24 @@ func (m *Manager) runTaskWithContext(
 			warningStatus := StatusWarning
 			finishedAt := time.Now().UTC()
 			duration := finishedAt.Sub(now).Milliseconds()
-			if terminalErr := m.terminalizeTaskRun(execCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &warningStatus,
+			terminalCtx := terminalContextAfterWork(execCtx, runCtx)
+			avgThroughput := m.computeRunAverageThroughput(runCtx, taskID, runStartedAt, finishedAt)
+			settled, terminalErr := m.terminalizeSuccessfulTaskRun(terminalCtx, ownership, taskEntity, taskID, runID, &warningStatus,
 				map[string]interface{}{
 					"retry_count": 0, "next_run_at": cronutil.Next(taskEntity.CronSpec),
 					"last_error": captureError, "verify_status": "warning",
 				},
 				StatusWarning, map[string]interface{}{
 					"finished_at": &finishedAt, "duration_ms": duration,
-					"verify_status": "warning", "last_error": captureError, "progress": 100,
-				}); terminalErr != nil {
+					"verify_status": "warning", "throughput_mbps": avgThroughput,
+					"last_error": captureError, "progress": 100,
+				})
+			if terminalErr != nil {
 				logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("Rsync capture warning persistence failed")
+				return
+			}
+			if !settled {
+				runCompleted = true
 				return
 			}
 			taskEntity.Status = string(StatusWarning)
@@ -1165,16 +1169,24 @@ func (m *Manager) runTaskWithContext(
 				warningStatus := StatusWarning
 				finishedAt := time.Now().UTC()
 				duration := finishedAt.Sub(now).Milliseconds()
-				if terminalErr := m.terminalizeTaskRun(execCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &warningStatus,
+				terminalCtx := terminalContextAfterWork(execCtx, runCtx)
+				avgThroughput := m.computeRunAverageThroughput(runCtx, taskID, runStartedAt, finishedAt)
+				settled, terminalErr := m.terminalizeSuccessfulTaskRun(terminalCtx, ownership, taskEntity, taskID, runID, &warningStatus,
 					map[string]interface{}{
 						"retry_count": 0, "next_run_at": cronutil.Next(taskEntity.CronSpec),
 						"last_error": verifyMessage, "verify_status": "warning",
 					},
 					StatusWarning, map[string]interface{}{
 						"finished_at": &finishedAt, "duration_ms": duration,
-						"verify_status": "warning", "last_error": verifyMessage, "progress": 100,
-					}); terminalErr != nil {
+						"verify_status": "warning", "throughput_mbps": avgThroughput,
+						"last_error": verifyMessage, "progress": 100,
+					})
+				if terminalErr != nil {
 					logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("Rsync capture target verification persistence failed")
+					return
+				}
+				if !settled {
+					runCompleted = true
 					return
 				}
 				taskEntity.Status = string(StatusWarning)
@@ -1195,18 +1207,11 @@ func (m *Manager) runTaskWithContext(
 
 			// 校验期间可能被取消
 			if execCtx.Err() != nil {
-				m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", "校验期间任务已取消", taskEntity.Status)
-				message := "任务已取消"
-				canceledStatus := StatusCanceled
-				finishedAt := time.Now().UTC()
-				if terminalErr := m.terminalizeTaskRun(runCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &canceledStatus,
-					map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
-					StatusCanceled, map[string]interface{}{"finished_at": &finishedAt, "last_error": message}); terminalErr != nil {
+				status := StatusSuccess
+				if _, terminalErr := m.terminalizeSuccessfulTaskRun(execCtx, ownership, taskEntity, taskID, runID, &status, nil, StatusSuccess, nil); terminalErr != nil {
 					logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("verify cancellation terminal persistence failed")
 					return
 				}
-				taskEntity.Status = string(StatusCanceled)
-				taskEntity.LastError = message
 				runCompleted = true
 				return
 			}
@@ -1218,22 +1223,30 @@ func (m *Manager) runTaskWithContext(
 				warningStatus := StatusWarning
 				finishedAt := time.Now().UTC()
 				duration := finishedAt.Sub(now).Milliseconds()
+				terminalCtx := terminalContextAfterWork(execCtx, runCtx)
+				avgThroughput := m.computeRunAverageThroughput(runCtx, taskID, runStartedAt, finishedAt)
 				warningRunUpdates := map[string]interface{}{
 					"finished_at": &finishedAt, "duration_ms": duration,
-					"verify_status": result.Status, "last_error": verifyMessage, "progress": 100,
+					"verify_status": result.Status, "throughput_mbps": avgThroughput,
+					"last_error": verifyMessage, "progress": 100,
 				}
 				if isLegacyMutableRcloneTask(taskEntity) {
 					// The remote command completed, but verification did not:
 					// preserve a known-dirty hold rather than claiming success.
 					warningRunUpdates["backup_generation_state"] = model.TaskRunGenerationStateDirty
 				}
-				if terminalErr := m.terminalizeTaskRun(runCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &warningStatus,
+				settled, terminalErr := m.terminalizeSuccessfulTaskRun(terminalCtx, ownership, taskEntity, taskID, runID, &warningStatus,
 					map[string]interface{}{
 						"retry_count": 0, "next_run_at": cronutil.Next(taskEntity.CronSpec),
 						"last_error": verifyMessage, "verify_status": result.Status,
 					},
-					StatusWarning, warningRunUpdates); terminalErr != nil {
+					StatusWarning, warningRunUpdates)
+				if terminalErr != nil {
 					logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("verify warning terminal persistence failed")
+					return
+				}
+				if !settled {
+					runCompleted = true
 					return
 				}
 				taskEntity.Status = string(StatusWarning)
@@ -1247,10 +1260,8 @@ func (m *Manager) runTaskWithContext(
 		// 计算本次执行的平均吞吐量 before the short terminal transaction.
 		finishedAt := time.Now().UTC()
 		duration := finishedAt.Sub(now).Milliseconds()
-		var avgThroughput float64
-		m.db.Model(&model.TaskTrafficSample{}).
-			Where("task_id = ? AND sampled_at BETWEEN ? AND ?", taskID, runStartedAt, finishedAt).
-			Select("COALESCE(AVG(throughput_mbps), 0)").Scan(&avgThroughput)
+		terminalCtx := terminalContextAfterWork(execCtx, runCtx)
+		avgThroughput := m.computeRunAverageThroughput(runCtx, taskID, runStartedAt, finishedAt)
 
 		successStatus := StatusSuccess
 		successRunUpdates := map[string]interface{}{
@@ -1267,13 +1278,18 @@ func (m *Manager) runTaskWithContext(
 		if mutableWriterAttempted && !captureAttempted {
 			successRunUpdates["backup_generation_state"] = model.TaskRunGenerationStateVerified
 		}
-		if terminalErr := m.terminalizeTaskRun(runCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &successStatus,
+		settled, terminalErr := m.terminalizeSuccessfulTaskRun(terminalCtx, ownership, taskEntity, taskID, runID, &successStatus,
 			map[string]interface{}{
 				"retry_count": 0, "next_run_at": cronutil.Next(taskEntity.CronSpec),
 				"last_error": "", "verify_status": verifyStatus,
 			},
-			StatusSuccess, successRunUpdates, taskRunTerminalOptions{RecordLegacyFact: !providerResult.Managed}); terminalErr != nil {
-			m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("更新 success 失败: %v", terminalErr), taskEntity.Status)
+			StatusSuccess, successRunUpdates, taskRunTerminalOptions{RecordLegacyFact: !providerResult.Managed})
+		if terminalErr != nil {
+			m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "保存成功状态失败", taskEntity.Status)
+			return
+		}
+		if !settled {
+			runCompleted = true
 			return
 		}
 		taskEntity.Status = string(StatusSuccess)
@@ -1369,7 +1385,7 @@ func (m *Manager) runTaskWithContext(
 			"last_error": errorMsg,
 		},
 		StatusFailed, runUpdates, taskRunTerminalOptions{CommandOutcome: batchOutcome}); terminalErr != nil {
-		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("保存任务失败终态失败: %v", terminalErr), taskEntity.Status)
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "保存任务失败终态失败", taskEntity.Status)
 		return
 	}
 	taskEntity.Status = string(finalStatus)
@@ -1383,6 +1399,119 @@ func (m *Manager) runTaskWithContext(
 	}
 
 	m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("任务最终失败: %s", errorMsg), taskEntity.Status)
+}
+
+// terminalContextAfterWork keeps execution failures observed at the final
+// provider or verification boundary, while allowing metrics and persistence
+// to finish after the execution deadline. Ownership arbitrates cancellation.
+func terminalContextAfterWork(execCtx, parent context.Context) context.Context {
+	if execCtx.Err() != nil {
+		return execCtx
+	}
+	return context.WithoutCancel(parent)
+}
+
+// terminalizeSuccessfulTaskRun arbitrates cancellation before publishing any
+// success/warning effects. A terminal claim rejects a later user cancellation.
+func (m *Manager) terminalizeSuccessfulTaskRun(
+	ctx context.Context, ownership *pendingRunOwnership, taskEntity model.Task,
+	taskID, runID uint, status *TaskStatus, taskUpdates map[string]interface{},
+	runStatus TaskStatus, runUpdates map[string]interface{}, options ...taskRunTerminalOptions,
+) (bool, error) {
+	claimed := false
+	if ownership != nil {
+		ownership.mu.Lock()
+		if !ownership.canceled && ownership.cancellation == pendingRunCancellationNone && ctx.Err() == nil {
+			ownership.terminalClaimed = true
+			claimed = true
+		}
+		ownership.mu.Unlock()
+	} else {
+		claimed = ctx.Err() == nil
+	}
+	if claimed {
+		err := m.terminalizeTaskRun(context.WithoutCancel(ctx), taskID, runID, []string{model.TaskRunStatusRunning}, status, taskUpdates, runStatus, runUpdates, options...)
+		if err == nil {
+			return true, nil
+		}
+		if ownership != nil {
+			ownership.mu.Lock()
+			ownership.terminalClaimed = false
+			ownership.mu.Unlock()
+		}
+		if ctx.Err() == nil {
+			return false, err
+		}
+	}
+	statusAfterCancel := StatusCanceled
+	message := "任务已取消"
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) && (ownership == nil || ownership.cancellationKind() != pendingRunCancellationUser) {
+		statusAfterCancel = StatusFailed
+		message = "任务执行超时"
+	}
+	finishedAt := time.Now().UTC()
+	err := m.terminalizeTaskRun(context.Background(), taskID, runID, []string{model.TaskRunStatusRunning}, &statusAfterCancel,
+		map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
+		statusAfterCancel, map[string]interface{}{"finished_at": &finishedAt, "last_error": message})
+	return false, err
+}
+
+// terminalizeSuccessfulRestoreTaskRun preserves the restore's run-only write
+// while serializing terminal publication with an accepted user cancellation.
+func (m *Manager) terminalizeSuccessfulRestoreTaskRun(ctx context.Context, ownership *pendingRunOwnership, taskID, runID uint, status TaskStatus, updates map[string]interface{}) (bool, error) {
+	claimed := false
+	if ownership != nil {
+		ownership.mu.Lock()
+		if !ownership.canceled && ownership.cancellation == pendingRunCancellationNone && ctx.Err() == nil {
+			ownership.terminalClaimed = true
+			claimed = true
+		}
+		ownership.mu.Unlock()
+	} else {
+		claimed = ctx.Err() == nil
+	}
+	if claimed {
+		err := m.terminalizeTaskRun(context.WithoutCancel(ctx), taskID, runID, []string{model.TaskRunStatusRunning}, nil, nil, status, updates)
+		if err == nil {
+			return true, nil
+		}
+		if ownership != nil {
+			ownership.mu.Lock()
+			ownership.terminalClaimed = false
+			ownership.mu.Unlock()
+		}
+		return false, err
+	}
+	finishedAt := time.Now().UTC()
+	err := m.terminalizeRestoreTaskRun(context.Background(), taskID, runID, []string{model.TaskRunStatusRunning}, StatusCanceled,
+		map[string]interface{}{"finished_at": &finishedAt, "last_error": "恢复任务已取消"})
+	return false, err
+}
+
+func (m *Manager) computeRunAverageThroughput(ctx context.Context, taskID uint, runStartedAt, finishedAt time.Time) float64 {
+	if m == nil || m.db == nil {
+		return 0
+	}
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	metricCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+	defer cancel()
+	if m.sampleWriter != nil {
+		if err := m.sampleWriter.FlushRun(metricCtx, taskID, runStartedAt); err != nil {
+			logger.Module("task").Warn().Uint("task_id", taskID).Err(err).Msg("刷新任务吞吐采样队列失败")
+			return 0
+		}
+	}
+	var avgThroughput float64
+	if err := m.db.WithContext(metricCtx).Model(&model.TaskTrafficSample{}).
+		Where("task_id = ? AND sampled_at BETWEEN ? AND ?", taskID, runStartedAt, finishedAt).
+		Select("COALESCE(AVG(throughput_mbps), 0)").Scan(&avgThroughput).Error; err != nil {
+		logger.Module("task").Warn().Uint("task_id", taskID).Err(err).Msg("查询任务平均吞吐失败")
+		return 0
+	}
+	return avgThroughput
 }
 
 // runRestoreTask 执行恢复任务。与 runTask 不同，恢复不影响原始 Task 的状态，
@@ -1523,7 +1652,7 @@ func (m *Manager) runRestoreTaskWithContext(
 			runCompleted = true
 			return
 		}
-		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", fmt.Sprintf("恢复 TaskRun 执行入口拒绝: %v", err), "")
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "恢复 TaskRun 执行入口拒绝", "")
 		if rejectErr := m.failTaskRunBeforeExecutor(context.Background(), runID, "恢复任务执行入口拒绝"); rejectErr != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(rejectErr).Msg("保存恢复执行入口拒绝终态失败")
 		} else {
@@ -1540,7 +1669,28 @@ func (m *Manager) runRestoreTaskWithContext(
 		runCompleted = true
 		return
 	}
+	// Cancellation and the first side-effectful readiness/restore operation
+	// share this ownership boundary. Once crossed, only this runner settles it.
+	if ownership != nil && !ownership.beginProvider() {
+		ownership.waitCancellationPersistence()
+		if err := m.terminalizeRestoreTaskRun(context.Background(), taskID, runID, []string{model.TaskRunStatusRunning}, StatusCanceled,
+			map[string]interface{}{"started_at": nil, "duration_ms": int64(0), "last_error": "恢复任务已取消"}); err != nil {
+			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(err).Msg("取消恢复 provider 入口失败")
+			return
+		}
+		runCompleted = true
+		return
+	}
 
+	if execCtx.Err() != nil {
+		if err := m.terminalizeRestoreTaskRun(context.Background(), taskID, runID, []string{model.TaskRunStatusRunning}, StatusCanceled,
+			map[string]interface{}{"started_at": nil, "duration_ms": int64(0), "last_error": "恢复任务已取消"}); err != nil {
+			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(err).Msg("取消恢复预检前入口失败")
+			return
+		}
+		runCompleted = true
+		return
+	}
 	m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "开始恢复任务", "")
 
 	m.populateRsyncBinary(&restoreTask)
@@ -1604,12 +1754,14 @@ func (m *Manager) runRestoreTaskWithContext(
 		runCompleted = true
 		return
 	}
+	m.sampleWriter.BeginRun(taskID, now)
+	defer m.sampleWriter.RetireRun(taskID, now)
 	_, err := restoreExec.RunRestore(execCtx, restoreTask, func(level, message string) {
 		m.logDispatcher.Dispatch(taskID, runIDPtr, level, message, "running")
 	}, func(sample executor.ProgressSample) {
 		m.sampleWriter.Write(taskID, restoreTask.NodeID, now, sample)
 		if sample.Percent > 0 {
-			m.sampleWriter.WriteProgress(taskID, runID, sample.Percent)
+			m.sampleWriter.WriteProgress(execCtx, taskID, runID, sample.Percent)
 		}
 	})
 
@@ -1673,12 +1825,17 @@ func (m *Manager) runRestoreTaskWithContext(
 		verifyMessage := sanitizeTaskLastError(result.Message)
 		finishedAt := time.Now().UTC()
 		duration := finishedAt.Sub(now).Milliseconds()
-		if terminalErr := m.terminalizeRestoreTaskRun(execCtx, taskID, runID, []string{model.TaskRunStatusRunning}, StatusWarning,
+		settled, terminalErr := m.terminalizeSuccessfulRestoreTaskRun(context.WithoutCancel(execCtx), ownership, taskID, runID, StatusWarning,
 			map[string]interface{}{
 				"finished_at": &finishedAt, "duration_ms": duration,
 				"verify_status": verifyStatus, "last_error": verifyMessage, "progress": 100,
-			}); terminalErr != nil {
+			})
+		if terminalErr != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("恢复校验 warning 终态保存失败")
+			return
+		}
+		if !settled {
+			runCompleted = true
 			return
 		}
 		runCompleted = true
@@ -1690,12 +1847,17 @@ func (m *Manager) runRestoreTaskWithContext(
 
 	finishedAt := time.Now().UTC()
 	duration := finishedAt.Sub(now).Milliseconds()
-	if terminalErr := m.terminalizeRestoreTaskRun(execCtx, taskID, runID, []string{model.TaskRunStatusRunning}, StatusSuccess,
+	settled, terminalErr := m.terminalizeSuccessfulRestoreTaskRun(context.WithoutCancel(execCtx), ownership, taskID, runID, StatusSuccess,
 		map[string]interface{}{
 			"finished_at": &finishedAt, "duration_ms": duration,
 			"verify_status": verifyStatus, "last_error": "", "progress": 100,
-		}); terminalErr != nil {
+		})
+	if terminalErr != nil {
 		logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("恢复成功终态保存失败")
+		return
+	}
+	if !settled {
+		runCompleted = true
 		return
 	}
 	runCompleted = true

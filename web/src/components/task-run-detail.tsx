@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowLeft, Clock, Play, RotateCcw, ShieldCheck, Timer } from "lucide-react";
+import { Link, useInRouterContext } from "react-router-dom";
+import { ArrowLeft, ArrowRightLeft, Clock, ExternalLink, FileText, GitBranch, Play, RotateCcw, ShieldCheck, Timer } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/ui/empty-state";
+import { InlineAlert } from "@/components/ui/inline-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import { apiClient } from "@/lib/api/client";
+import { formatTaskDuration } from "@/lib/date-utils";
 import { getTaskStatusMeta } from "@/lib/status";
 import type { LogEvent, RestoreDrillStatus, TaskRunRecord } from "@/types/domain";
 import { BackupAssetsTaskContextLink } from "@/features/backup-assets/backup-assets-task-context-link";
@@ -17,6 +21,10 @@ function getTriggerIcon(type: TaskRunRecord["triggerType"]) {
       return <RotateCcw className="size-4" aria-hidden="true" />;
     case "restore":
       return <Timer className="size-4" aria-hidden="true" />;
+    case "chain":
+      return <GitBranch className="size-4" aria-hidden="true" />;
+    case "migration":
+      return <ArrowRightLeft className="size-4" aria-hidden="true" />;
     case "drill":
       return <ShieldCheck className="size-4" aria-hidden="true" />;
     default:
@@ -24,16 +32,18 @@ function getTriggerIcon(type: TaskRunRecord["triggerType"]) {
   }
 }
 
-function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  const seconds = Math.floor(ms / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remainSec = seconds % 60;
-  if (minutes < 60) return `${minutes}m${remainSec}s`;
-  const hours = Math.floor(minutes / 60);
-  const remainMin = minutes % 60;
-  return `${hours}h${remainMin}m`;
+function getTriggerDetailKey(type: TaskRunRecord["triggerType"]): string {
+  switch (type) {
+    case "cron":
+    case "retry":
+    case "restore":
+    case "chain":
+    case "migration":
+    case "drill":
+      return `tasks.triggerTypeDetail.${type}`;
+    default:
+      return "tasks.triggerTypeDetail.manual";
+  }
 }
 
 function drillStatusTone(status: RestoreDrillStatus): "success" | "destructive" | "warning" | "neutral" {
@@ -67,28 +77,41 @@ export function TaskRunDetail(props: Props) {
 
 function TaskRunDetailContent({ run, token, onBack }: Props) {
   const { t } = useTranslation();
+  const inRouter = useInRouterContext();
   const [detailRun, setDetailRun] = useState<TaskRunRecord>(run);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailRetryNonce, setDetailRetryNonce] = useState(0);
   const [logs, setLogs] = useState<LogEvent[]>([]);
   const [logsLoading, setLogsLoading] = useState(true);
   const [logsError, setLogsError] = useState<string | null>(null);
+  const [logsRetryNonce, setLogsRetryNonce] = useState(0);
 
   const [previousRun, setPreviousRun] = useState(run);
   if (previousRun !== run) {
     setPreviousRun(run);
     setDetailRun(run);
+    setDetailError(null);
   }
 
   const fetchDetail = useCallback((signal?: AbortSignal) => {
     return apiClient.getTaskRun(token, run.id, { signal }).then((result) => {
-      if (!signal?.aborted) setDetailRun(result);
-    }).catch(() => {
-      // 执行历史列表可作为降级数据；详情接口失败时仍展示基础记录与日志。
+      if (!signal?.aborted) {
+        setDetailRun(result);
+        setDetailError(null);
+      }
+    }).catch((err) => {
+      if (!signal?.aborted) {
+        setDetailError(err instanceof Error ? err.message : t('taskRunDetail.loadDetailFailed'));
+      }
     });
-  }, [token, run.id]);
+  }, [token, run.id, t]);
 
   const fetchLogs = useCallback((signal?: AbortSignal) => {
     return apiClient.getTaskRunLogs(token, run.id, { limit: 500, signal }).then((result) => {
-      if (!signal?.aborted) setLogs(result);
+      if (!signal?.aborted) {
+        setLogs(result);
+        setLogsError(null);
+      }
     }).catch((err) => {
       if (!signal?.aborted) setLogsError(err instanceof Error ? err.message : t('tasks.fetchLogsFailed'));
     }).finally(() => {
@@ -99,14 +122,21 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
   useEffect(() => {
     const controller = new AbortController();
     void fetchDetail(controller.signal);
+    return () => controller.abort();
+  }, [fetchDetail, detailRetryNonce]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     void fetchLogs(controller.signal);
     return () => controller.abort();
-  }, [fetchDetail, fetchLogs]);
+  }, [fetchLogs, logsRetryNonce]);
 
   const statusMeta = getTaskStatusMeta(detailRun.status);
-  const triggerKey = detailRun.triggerType === "cron" || detailRun.triggerType === "retry" || detailRun.triggerType === "restore" || detailRun.triggerType === "drill"
-    ? detailRun.triggerType
-    : "manual";
+  const statusLabel = detailRun.status === "warning"
+    ? t('taskRunHistory.statusCompletedWithWarnings')
+    : statusMeta.label;
+  const fullLogsHref = `/app/logs?task=${detailRun.taskId}&run=${detailRun.id}`;
+  const fullLogsLabel = t('taskRunDetail.viewFullRunLogs');
   const drillEvidence = detailRun.drillEvidence;
   const drillPhases = drillEvidence ? [
     {
@@ -141,21 +171,39 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2">
-        <Button variant="ghost" size="icon" className="size-7" onClick={onBack} aria-label={t('taskRunDetail.backAriaLabel')}>
+        <Button type="button" variant="ghost" size="icon" className="size-7" onClick={onBack} aria-label={t('taskRunDetail.backAriaLabel')}>
           <ArrowLeft className="size-4" aria-hidden="true" />
         </Button>
         <span className="text-sm font-medium">{t('taskRunDetail.recordTitle', { id: detailRun.id })}</span>
         <BackupAssetsTaskContextLink taskId={detailRun.taskId} className="ml-auto" />
       </div>
 
+      {detailError ? (
+        <InlineAlert tone="warning" title={t('taskRunDetail.loadDetailFailed')}>
+          <p>{detailError}</p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="mt-2"
+            onClick={() => {
+              setDetailError(null);
+              setDetailRetryNonce((n) => n + 1);
+            }}
+          >
+            {t('common.retry')}
+          </Button>
+        </InlineAlert>
+      ) : null}
+
       <div className="glass-panel p-5 space-y-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="flex items-center gap-1.5 text-sm">
             {getTriggerIcon(detailRun.triggerType)}
-            {t(`tasks.triggerTypeDetail.${triggerKey}`)}
+            {t(getTriggerDetailKey(detailRun.triggerType))}
           </span>
-          <Badge tone={statusMeta.variant}>{statusMeta.label}</Badge>
-          {detailRun.verifyStatus !== "none" && (
+          <Badge tone={statusMeta.variant}>{statusLabel}</Badge>
+          {detailRun.verifyStatus !== "none" && !(detailRun.status === "warning" && detailRun.verifyStatus === "warning") && (
             <Badge tone={detailRun.verifyStatus === "passed" ? "success" : "warning"}>
               {detailRun.verifyStatus === "passed" ? t('taskRunHistory.verifyPassed') : detailRun.verifyStatus === "warning" ? t('taskRunHistory.verifyWarning') : t('taskRunHistory.verifyFailed')}
             </Badge>
@@ -177,12 +225,12 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
           </div>
           <div>
             <span className="text-muted-foreground">{t('taskRunDetail.duration')}</span>
-            <p>{detailRun.durationMs > 0 ? formatDuration(detailRun.durationMs) : "-"}</p>
+            <p>{detailRun.durationMs > 0 || (detailRun.finishedAt && detailRun.finishedAt !== "-") ? formatTaskDuration(detailRun.durationMs) : "—"}</p>
           </div>
           {detailRun.throughputMbps > 0 && (
             <div>
               <span className="text-muted-foreground">{t('taskRunDetail.avgSpeed')}</span>
-              <p>{detailRun.throughputMbps.toFixed(2)} MB/s</p>
+              <p>{detailRun.throughputMbps.toFixed(2)} Mbps</p>
             </div>
           )}
         </div>
@@ -255,22 +303,43 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
       ) : null}
 
       <div>
-        <h4 className="mb-2 text-sm font-medium">{t('taskRunDetail.executionLogs')}</h4>
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <h4 className="text-sm font-medium">{t('taskRunDetail.executionLogs')}</h4>
+          <Button asChild variant="ghost" size="sm" className="h-7 px-2 text-xs">
+            {inRouter ? (
+              <Link to={fullLogsHref}>
+                <ExternalLink className="size-3.5" aria-hidden="true" />
+                {fullLogsLabel}
+              </Link>
+            ) : (
+              <a href={fullLogsHref}>
+                <ExternalLink className="size-3.5" aria-hidden="true" />
+                {fullLogsLabel}
+              </a>
+            )}
+          </Button>
+        </div>
         {logsLoading ? (
           <LoadingState title={t('taskRunDetail.loadingLogs')} description={t('taskRunDetail.loadingLogsDesc')} rows={3} />
         ) : logsError ? (
-          <div className="py-4 text-center text-sm text-muted-foreground">
+          <InlineAlert tone="critical" title={t('tasks.fetchLogsFailed')}>
             <p>{logsError}</p>
-            <Button variant="outline" size="sm" className="mt-2" onClick={() => {
-              setLogsLoading(true);
-              setLogsError(null);
-              void fetchLogs();
-            }}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mt-2"
+              onClick={() => {
+                setLogsLoading(true);
+                setLogsError(null);
+                setLogsRetryNonce((n) => n + 1);
+              }}
+            >
               {t('common.retry')}
             </Button>
-          </div>
+          </InlineAlert>
         ) : logs.length === 0 ? (
-          <div className="py-4 text-center text-sm text-muted-foreground">{t('taskRunDetail.noLogs')}</div>
+          <EmptyState icon={FileText} title={t('taskRunDetail.noLogs')} />
         ) : (
           <div className="max-h-80 overflow-y-auto rounded-lg border border-border/60 bg-card/30 p-3 thin-scrollbar">
             {logs.map((log) => (

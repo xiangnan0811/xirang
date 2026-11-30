@@ -328,4 +328,21 @@ describe("PolicyEditorDialog", () => {
       nodeIds: [],
     }));
   });
+  it("blocks an invalid visual schedule but accepts a raw server expression", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<PolicyEditorDialog open onOpenChange={vi.fn()} onSave={onSave} />);
+    await user.click(screen.getByRole("button", { name: "cron.toggleBuilder" }));
+    await user.selectOptions(screen.getByLabelText("cron.executionFrequency"), "minutes");
+    const interval = screen.getByLabelText("cron.minuteInterval");
+    await user.clear(interval);
+    await user.type(interval, "60");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).not.toHaveBeenCalled();
+    await user.clear(screen.getByLabelText("Cron Expression"));
+    await user.type(screen.getByLabelText("Cron Expression"), "@daily");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ cron: "@daily" }));
+  });
+
 });

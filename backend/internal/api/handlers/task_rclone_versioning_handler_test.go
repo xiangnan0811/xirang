@@ -272,7 +272,7 @@ func TestTaskHandlerProjectsOnlySafeRclonePublicationSummary(t *testing.T) {
 	}
 	service := &taskRcloneVersioningServiceStub{summaryResult: validRcloneHandlerSummary()}
 	handler := NewTaskHandler(db, nil).WithRcloneVersioningService(service)
-	router := gin.New()
+	router := withAdminRole(gin.New())
 	router.GET("/tasks/:id", handler.Get)
 
 	response := httptest.NewRecorder()

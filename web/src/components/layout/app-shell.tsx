@@ -121,6 +121,7 @@ function AppShellInner() {
     tasksLoading: consoleData.tasksLoading,
     tasksError: consoleData.tasksError,
     tasksLoaded: consoleData.tasksLoaded,
+    tasksInventoryComplete: consoleData.tasksInventoryComplete,
     refreshTasks: consoleData.refreshTasks,
     createTask: consoleData.createTask,
     updateTask: consoleData.updateTask,
@@ -132,8 +133,9 @@ function AppShellInner() {
     resumeTask: consoleData.resumeTask,
     skipNextTask: consoleData.skipNextTask,
     refreshTask: consoleData.refreshTask,
+    reloadTaskById: consoleData.reloadTaskById,
     fetchTaskLogs: consoleData.fetchTaskLogs,
-  }), [consoleData.tasks, consoleData.tasksLoading, consoleData.tasksError, consoleData.tasksLoaded, consoleData.refreshTasks, consoleData.createTask, consoleData.updateTask, consoleData.deleteTask, consoleData.triggerTask, consoleData.cancelTask, consoleData.retryTask, consoleData.pauseTask, consoleData.resumeTask, consoleData.skipNextTask, consoleData.refreshTask, consoleData.fetchTaskLogs]);
+  }), [consoleData.tasks, consoleData.tasksLoading, consoleData.tasksError, consoleData.tasksLoaded, consoleData.tasksInventoryComplete, consoleData.refreshTasks, consoleData.createTask, consoleData.updateTask, consoleData.deleteTask, consoleData.triggerTask, consoleData.cancelTask, consoleData.retryTask, consoleData.pauseTask, consoleData.resumeTask, consoleData.skipNextTask, consoleData.refreshTask, consoleData.reloadTaskById, consoleData.fetchTaskLogs]);
 
   const policiesContextValue = useMemo(() => ({
     policies: consoleData.policies,

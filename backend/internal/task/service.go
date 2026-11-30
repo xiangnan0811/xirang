@@ -94,6 +94,7 @@ type CreateTaskInput struct {
 	ExecutorType    string
 	ExecutorConfig  string
 	CronSpec        string
+	CronSpecSet     bool
 }
 
 // UpdateTaskInput is the presence-aware edit contract. A nil scalar is
@@ -218,6 +219,7 @@ func newValidationError(message string) error {
 
 // CreateTask creates a new task from the given input. It handles defaults
 func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) (model.Task, error) {
+	cronOverride := input.CronSpecSet || strings.TrimSpace(input.CronSpec) != ""
 	SanitizeCreateTaskInput(&input)
 
 	HydrateTaskDefaultsFromPolicy(ctx, s.policyRepo, s.nodeRepo, &input)
@@ -241,6 +243,7 @@ func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) 
 		ExecutorType:    input.ExecutorType,
 		ExecutorConfig:  input.ExecutorConfig,
 		CronSpec:        input.CronSpec,
+		CronOverride:    cronOverride,
 		Status:          string(StatusPending),
 	}
 	if err := validateTaskNodeAndPolicy(ctx, s.nodeRepo, s.policyRepo, input); err != nil {
@@ -630,7 +633,7 @@ func HydrateTaskDefaultsFromPolicy(ctx context.Context, policyRepo repository.Po
 	if strings.TrimSpace(req.RsyncTarget) == "" && req.NodeID != 0 {
 		req.RsyncTarget = policyPkg.PolicyNodeTargetPath(p.TargetPath, p.ID, req.NodeID)
 	}
-	if strings.TrimSpace(req.CronSpec) == "" {
+	if !req.CronSpecSet && req.DependsOnTaskID == nil && strings.TrimSpace(req.CronSpec) == "" {
 		req.CronSpec = p.CronSpec
 	}
 	_ = nodeRepo

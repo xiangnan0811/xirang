@@ -1,0 +1,346 @@
+import { useRef } from "react";
+import { useTranslation } from "react-i18next";
+import {
+  Cloud,
+  FolderOpen,
+  FolderSearch,
+  GitBranch,
+  History,
+  Loader2,
+  MoreHorizontal,
+  Pause,
+  Pencil,
+  Play,
+  RotateCcw,
+  Square,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+import { Link } from "react-router-dom";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { backupAssetsRecoveryPointHref } from "@/features/backup-assets/backup-assets-route-state";
+import { cn } from "@/lib/utils";
+import {
+  canManageTaskRcloneVersioning,
+  canManageTaskRsyncVersioning,
+  hasBrowsableRsyncPreview,
+  hasTaskOverflowActions,
+  resolveTaskPrimaryAction,
+} from "@/pages/tasks-page.actions-menu.utils";
+import { taskPreviewConnectEligibility, type TaskPendingAction } from "@/pages/tasks-page.utils";
+import type { TaskRecord } from "@/types/domain";
+
+export type TaskActionsMenuProps = {
+  task: TaskRecord;
+  pendingAction?: TaskPendingAction;
+  canWriteTasks: boolean;
+  canTriggerTasks: boolean;
+  canConnectTaskPreview: boolean;
+  canManageRsyncVersioning: boolean;
+  canManageRcloneVersioning: boolean;
+  onOpenHistory: (task: TaskRecord, opener?: EventTarget | null) => void;
+  onTrigger: (taskId: number) => Promise<void>;
+  onCancel: (taskId: number) => Promise<void>;
+  onRetry: (taskId: number) => Promise<void>;
+  onResume: (taskId: number) => Promise<void>;
+  onEdit: (task: TaskRecord, opener?: EventTarget | null) => void;
+  onPause: (taskId: number, opener?: EventTarget | null) => Promise<void>;
+  onConnectTaskPreview: (task: TaskRecord, opener?: EventTarget | null) => void;
+  onManageRsyncVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
+  onManageRcloneVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
+  onDelete: (task: TaskRecord, opener?: EventTarget | null) => void;
+  layout: "card" | "row";
+};
+
+export function TaskActionsMenu({
+  task,
+  pendingAction,
+  canWriteTasks,
+  canTriggerTasks,
+  canConnectTaskPreview,
+  canManageRsyncVersioning,
+  canManageRcloneVersioning,
+  onOpenHistory,
+  onTrigger,
+  onCancel,
+  onRetry,
+  onResume,
+  onEdit,
+  onPause,
+  onConnectTaskPreview,
+  onManageRsyncVersioning,
+  onManageRcloneVersioning,
+  onDelete,
+  layout,
+}: TaskActionsMenuProps) {
+  const { t } = useTranslation();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const taskName = task.name || task.policyName;
+  const isPending = Boolean(pendingAction);
+  const iconButtonClass = "size-8 text-muted-foreground hover:bg-accent hover:text-foreground";
+
+  const primaryAction = resolveTaskPrimaryAction(task);
+  const showPrimaryAction = canWriteTasks || canTriggerTasks;
+  const previewConnect = taskPreviewConnectEligibility(task, canConnectTaskPreview);
+  const browsablePreview = hasBrowsableRsyncPreview(task);
+  const showRsyncVersioning = canManageTaskRsyncVersioning(task, canManageRsyncVersioning);
+  const showRcloneVersioning = canManageTaskRcloneVersioning(task, canManageRcloneVersioning);
+  const showOverflow = hasTaskOverflowActions({
+    task,
+    canWriteTasks,
+    canConnectTaskPreview,
+    canManageRsyncVersioning,
+    canManageRcloneVersioning,
+  });
+
+  const renderPrimaryButton = () => {
+    if (!showPrimaryAction) return null;
+
+    switch (primaryAction) {
+      case "stop":
+        return (
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            disabled={!canWriteTasks || isPending}
+            onClick={() => void onCancel(task.id)}
+          >
+            {pendingAction === "cancel"
+              ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden />
+              : <Square className="mr-1 size-3.5" aria-hidden />}
+            {t("tasks.stop")}
+          </Button>
+        );
+      case "resume":
+        return (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={!canWriteTasks || isPending}
+            onClick={() => void onResume(task.id)}
+          >
+            {pendingAction === "resume"
+              ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden />
+              : <Play className="mr-1 size-3.5" aria-hidden />}
+            {t("tasks.resume")}
+          </Button>
+        );
+      case "retry":
+        return (
+          <Button
+            type="button"
+            size="sm"
+            disabled={!canTriggerTasks || isPending}
+            onClick={() => void onRetry(task.id)}
+          >
+            {pendingAction === "retry"
+              ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden />
+              : <RotateCcw className="mr-1 size-3.5" aria-hidden />}
+            {t("tasks.retry")}
+          </Button>
+        );
+      case "waiting_upstream":
+        return (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled
+            title={t("tasks.waitingUpstreamTooltip", { id: task.dependsOnTaskId })}
+          >
+            {t("tasks.waitingUpstream")}
+          </Button>
+        );
+      case "trigger":
+      default:
+        return (
+          <Button
+            type="button"
+            size="sm"
+            disabled={!canTriggerTasks || isPending}
+            onClick={() => void onTrigger(task.id)}
+          >
+            {pendingAction === "trigger"
+              ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden />
+              : <Play className="mr-1 size-3.5" aria-hidden />}
+            {t("tasks.trigger")}
+          </Button>
+        );
+    }
+  };
+
+  return (
+    <div
+      className={cn(
+        "flex items-center gap-1",
+        layout === "row" ? "flex-nowrap justify-end whitespace-nowrap" : "flex-wrap justify-between",
+      )}
+    >
+      <div className="flex items-center gap-1">
+        <Button
+          variant="ghost"
+          size="icon"
+          className={iconButtonClass}
+          aria-label={t("tasks.viewLogsAriaLabel", { id: task.id, name: taskName })}
+          title={t("tasks.viewLogsTitle")}
+          asChild
+        >
+          <Link to={`/app/logs?task=${task.id}`}>
+            <Terminal className="size-4" aria-hidden />
+          </Link>
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className={iconButtonClass}
+          aria-label={t("tasks.viewHistoryAriaLabel", { id: task.id, name: taskName })}
+          title={t("tasks.viewHistoryTitle")}
+          onClick={(event) => onOpenHistory(task, event.currentTarget)}
+        >
+          <History className="size-4" aria-hidden />
+        </Button>
+      </div>
+
+      <div className="flex items-center gap-1">
+        {renderPrimaryButton()}
+        {primaryAction === "retry" && canTriggerTasks ? (
+          <Button type="button" size="sm" variant="outline" disabled={isPending} onClick={() => void onTrigger(task.id)}>
+            {pendingAction === "trigger" ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden /> : <Play className="mr-1 size-3.5" aria-hidden />}
+            {t("tasks.trigger")}
+          </Button>
+        ) : null}
+        {showOverflow ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                ref={triggerRef}
+                type="button"
+                data-task-actions-trigger={task.id}
+                variant="ghost"
+                size="icon"
+                className={iconButtonClass}
+                aria-label={t("tasks.moreActionsAriaLabel", { name: taskName })}
+                title={t("common.more")}
+                disabled={isPending}
+              >
+                {pendingAction === "delete" || pendingAction === "pause" || pendingAction === "skip-next"
+                  ? <Loader2 className="size-4 animate-spin" aria-hidden />
+                  : <MoreHorizontal className="size-4" aria-hidden />}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56">
+              {previewConnect.visible ? (
+                browsablePreview && task.rsyncPublication?.previewRecoveryPointId ? (
+                  <>
+                    <DropdownMenuItem asChild>
+                      <Link
+                        to={backupAssetsRecoveryPointHref(
+                          task.id,
+                          task.rsyncPublication.previewRecoveryPointId,
+                        )}
+                      >
+                        <FolderOpen className="mr-2 size-4" aria-hidden />
+                        {t("tasks.viewBackupFiles")}
+                      </Link>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={isPending}
+                      onClick={() => onConnectTaskPreview(task, triggerRef.current)}
+                    >
+                      <FolderSearch className="mr-2 size-4" aria-hidden />
+                      {t("tasks.rescanBackupDirectory")}
+                    </DropdownMenuItem>
+                  </>
+                ) : (
+                  <DropdownMenuItem
+                    disabled={isPending}
+                    aria-disabled={previewConnect.disabled || undefined}
+                    className={previewConnect.disabled ? "flex-col items-start gap-0.5 opacity-50" : undefined}
+                    onSelect={(event) => {
+                      if (previewConnect.disabled) event.preventDefault();
+                      else onConnectTaskPreview(task, triggerRef.current);
+                    }}
+                  >
+                    <span className="inline-flex items-center">
+                      <FolderSearch className="mr-2 size-4" aria-hidden />
+                      {t("tasks.viewBackupFiles")}
+                    </span>
+                    {previewConnect.disabled ? (
+                      <span className="pl-6 text-[11px] text-muted-foreground">
+                        {t("tasks.previewConnectDisabledActive")}
+                      </span>
+                    ) : null}
+                  </DropdownMenuItem>
+                )
+              ) : null}
+
+              {canWriteTasks ? (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  onClick={() => onEdit(task, triggerRef.current)}
+                >
+                  <Pencil className="mr-2 size-4" aria-hidden />
+                  {t("tasks.editAriaLabel")}
+                </DropdownMenuItem>
+              ) : null}
+
+              {canWriteTasks && task.enabled !== false ? (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  onClick={() => void onPause(task.id, triggerRef.current)}
+                >
+                  <Pause className="mr-2 size-4" aria-hidden />
+                  {task.cronSpec ? t("tasks.pauseScheduleAction") : t("tasks.pauseTaskAction")}
+                </DropdownMenuItem>
+              ) : null}
+
+              {showRsyncVersioning ? (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  onClick={() => onManageRsyncVersioning(task, triggerRef.current)}
+                >
+                  <GitBranch className="mr-2 size-4" aria-hidden />
+                  {t("tasks.versioningMenuAction")}
+                </DropdownMenuItem>
+              ) : null}
+
+              {showRcloneVersioning ? (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  onClick={() => onManageRcloneVersioning(task, triggerRef.current)}
+                >
+                  <Cloud className="mr-2 size-4" aria-hidden />
+                  {t("tasks.versioningMenuAction")}
+                </DropdownMenuItem>
+              ) : null}
+
+              {canWriteTasks ? (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    disabled={isPending}
+                    className="text-destructive focus:text-destructive"
+                    onClick={() => onDelete(task, triggerRef.current)}
+                  >
+                    <Trash2 className="mr-2 size-4" aria-hidden />
+                    {t("tasks.deleteAriaLabel")}
+                  </DropdownMenuItem>
+                </>
+              ) : null}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
+      </div>
+    </div>
+  );
+}

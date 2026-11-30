@@ -7,7 +7,6 @@ import { createNodesApi } from "./nodes-api";
 import { createOverviewApi } from "./overview-api";
 import { createPoliciesApi } from "./policies-api";
 import { createSSHKeysApi } from "./ssh-keys-api";
-import { createTaskRunsApi } from "./task-runs-api";
 import { createTasksApi } from "./tasks-api";
 import { createTOTPApi } from "./totp-api";
 import { createUsersApi } from "./users-api";
@@ -16,9 +15,22 @@ import { createSystemApi } from "./system-api";
 import { createDockerApi } from "./docker-api";
 import { createStorageGuideApi } from "./storage-guide-api";
 import { createSilencesApi } from "./silences";
-import { createAnomalyApi } from "./anomaly";
 import { createAlertDeliveriesApi } from "./alert-deliveries";
 import { createAppCredentialsApi } from "./app-credentials";
+import type { AnomalyDetector, AnomalyEvent, AnomalyListResult, LogEvent, TaskRunRecord } from "@/types/domain";
+import type { AnomalyListQuery } from "./anomaly";
+import { AuthTransitionRejectedError, getAuthSessionGeneration, isAuthTransitionActive } from "./core";
+
+type TaskRunsApi = {
+  getTaskRuns(token: string, taskId: number, options?: { page?: number; pageSize?: number; status?: string; signal?: AbortSignal }): Promise<{ items: TaskRunRecord[]; total: number; page: number; pageSize: number }>;
+  getTaskRun(token: string, runId: number, options?: { signal?: AbortSignal }): Promise<TaskRunRecord>;
+  getTaskRunLogs(token: string, runId: number, options?: { beforeId?: number; limit?: number; level?: "info" | "warn" | "error"; signal?: AbortSignal }): Promise<LogEvent[]>;
+};
+
+type AnomalyApi = {
+  listAnomalyEvents(token: string, query?: AnomalyListQuery, options?: { signal?: AbortSignal }): Promise<AnomalyListResult>;
+  listNodeAnomalyEvents(token: string, nodeId: number, options?: { limit?: number; detector?: AnomalyDetector }, requestOptions?: { signal?: AbortSignal }): Promise<AnomalyEvent[]>;
+};
 
 type AuditApi = ReturnType<typeof import("./audit-api").createAuditApi>;
 type CredentialAuditApi = ReturnType<typeof import("./credential-audit-api").createCredentialAuditApi>;
@@ -58,6 +70,47 @@ let recoveryPointsApiPromise: Promise<RecoveryPointsApi> | undefined;
 let auditApiPromise: Promise<AuditApi> | undefined;
 let credentialAuditApiPromise: Promise<CredentialAuditApi> | undefined;
 let sloApiPromise: Promise<SLOApi> | undefined;
+let taskRunsApiPromise: Promise<TaskRunsApi> | undefined;
+let anomalyApiPromise: Promise<AnomalyApi> | undefined;
+
+async function withCurrentRead<T, R>(load: () => Promise<T>, signal: AbortSignal | undefined, read: (api: T) => Promise<R>): Promise<R> {
+  const generation = getAuthSessionGeneration();
+  const assertCurrent = () => {
+    if (isAuthTransitionActive()) throw new AuthTransitionRejectedError();
+    signal?.throwIfAborted();
+    if (generation !== getAuthSessionGeneration()) throw new DOMException("Aborted", "AbortError");
+  };
+  assertCurrent();
+  const api = await load();
+  assertCurrent();
+  return read(api);
+}
+
+function loadAnomalyApi(): Promise<AnomalyApi> {
+  // These page-only reads must not pull their codecs into the startup bundle.
+  anomalyApiPromise ??= import("./anomaly").then((module) => module.createAnomalyApi());
+  return anomalyApiPromise;
+}
+
+const lazyAnomalyApi: AnomalyApi = {
+  async listAnomalyEvents(...args) {
+    return withCurrentRead(loadAnomalyApi, args[2]?.signal, (api) => api.listAnomalyEvents(...args));
+  },
+  async listNodeAnomalyEvents(...args) {
+    return withCurrentRead(loadAnomalyApi, args[3]?.signal, (api) => api.listNodeAnomalyEvents(...args));
+  },
+};
+
+function loadTaskRunsApi(): Promise<TaskRunsApi> {
+  taskRunsApiPromise ??= import("./task-runs-api").then((module) => module.createTaskRunsApi());
+  return taskRunsApiPromise;
+}
+
+const lazyTaskRunsApi: TaskRunsApi = {
+  async getTaskRuns(...args) { return withCurrentRead(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRuns(...args)); },
+  async getTaskRun(...args) { return withCurrentRead(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRun(...args)); },
+  async getTaskRunLogs(...args) { return withCurrentRead(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRunLogs(...args)); },
+};
 
 function loadBackupAssetsApi(): Promise<BackupAssetsApi> {
   backupAssetsApiPromise ??= import("./backup-assets-api").then((module) =>
@@ -355,7 +408,7 @@ export const apiClient = {
   ...createOverviewApi(),
   ...createPoliciesApi(),
   ...createTasksApi(),
-  ...createTaskRunsApi(),
+  ...lazyTaskRunsApi,
   ...createBatchApi(),
   ...createSSHKeysApi(),
   ...createIntegrationsApi(),
@@ -371,7 +424,7 @@ export const apiClient = {
   ...createStorageGuideApi(),
   ...createSilencesApi(),
   ...lazySLOApi,
-  ...createAnomalyApi(),
+  ...lazyAnomalyApi,
   ...createAlertDeliveriesApi(),
   ...createAppCredentialsApi(),
   ...lazyRecoveryPointsApi,

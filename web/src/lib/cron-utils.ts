@@ -171,3 +171,116 @@ export function nextRunPreview(cron: string, now: Date): CronPreviewResult {
   }
   return { status: "no_match" };
 }
+
+export type CronBuilderScheduleType = "minutes" | "hours" | "daily" | "weekly" | "monthly" | "custom";
+
+export type CronBuilderState = {
+  scheduleType: CronBuilderScheduleType;
+  minutesInterval: string;
+  hoursInterval: string;
+  hoursMinute: string;
+  time: string;
+  weekdays: string[];
+  dayOfMonth: string;
+};
+
+/**
+ * Parses a raw cron expression into visual builder state without mutating the input.
+ * Only strict bounded decimal integers or step syntax enter builder tabs;
+ * `* * * * *`, ranges, lists (outside DOW), descriptors, TZ=/CRON_TZ=, or 6-field crons fall back to `custom`.
+ */
+export function parseCronBuilderState(rawCron: string): Partial<CronBuilderState> & { scheduleType: CronBuilderScheduleType } {
+  const trimmed = rawCron.trim();
+  if (!trimmed) {
+    return { scheduleType: "daily" };
+  }
+  const parts = trimmed.split(/\s+/);
+  if (parts.length !== 5) {
+    return { scheduleType: "custom" };
+  }
+  const [min, hr, dom, mon, dow] = parts;
+
+  if (hr === ANY && dom === ANY && mon === ANY && dow === ANY) {
+    const minStep = parseStep(min, 1, 59);
+    if (minStep !== null) {
+      return { scheduleType: "minutes", minutesInterval: String(minStep) };
+    }
+    return { scheduleType: "custom" };
+  }
+
+  if (dom === ANY && mon === ANY && dow === ANY) {
+    const hrStep = parseStep(hr, 1, 23);
+    const fixedMin = parseBoundedInt(min, 0, 59);
+    if (hrStep !== null && fixedMin !== null) {
+      return { scheduleType: "hours", hoursInterval: String(hrStep), hoursMinute: String(fixedMin) };
+    }
+    const fixedHr = parseBoundedInt(hr, 0, 23);
+    if (fixedHr !== null && fixedMin !== null) {
+      return { scheduleType: "daily", time: formatTime(fixedHr, fixedMin) };
+    }
+    return { scheduleType: "custom" };
+  }
+
+  if (dom === ANY && mon === ANY && dow !== ANY) {
+    const fixedMin = parseBoundedInt(min, 0, 59);
+    const fixedHr = parseBoundedInt(hr, 0, 23);
+    const weekdays = parseWeekdayList(dow);
+    if (fixedMin !== null && fixedHr !== null && weekdays !== null) {
+      return { scheduleType: "weekly", weekdays, time: formatTime(fixedHr, fixedMin) };
+    }
+    return { scheduleType: "custom" };
+  }
+
+  if (dom !== ANY && mon === ANY && dow === ANY) {
+    const fixedMin = parseBoundedInt(min, 0, 59);
+    const fixedHr = parseBoundedInt(hr, 0, 23);
+    const fixedDom = parseBoundedInt(dom, 1, 31);
+    if (fixedMin !== null && fixedHr !== null && fixedDom !== null) {
+      return { scheduleType: "monthly", dayOfMonth: String(fixedDom), time: formatTime(fixedHr, fixedMin) };
+    }
+    return { scheduleType: "custom" };
+  }
+
+  return { scheduleType: "custom" };
+}
+
+function parseTimeString(time: string): { hour: number; minute: number } | null {
+  const parts = time.split(":");
+  if (parts.length !== 2) return null;
+  const hour = parseBoundedInt(parts[0] ?? "", 0, 23);
+  const minute = parseBoundedInt(parts[1] ?? "", 0, 59);
+  if (hour === null || minute === null) return null;
+  return { hour, minute };
+}
+
+export function buildCronExpression(state: CronBuilderState): string | null {
+  switch (state.scheduleType) {
+    case "minutes": {
+      const interval = parseBoundedInt(state.minutesInterval.trim(), 1, 59);
+      return interval === null ? null : `*/${interval} * * * *`;
+    }
+    case "hours": {
+      const interval = parseBoundedInt(state.hoursInterval.trim(), 1, 23);
+      const minute = parseBoundedInt(state.hoursMinute.trim(), 0, 59);
+      return interval === null || minute === null ? null : `${minute} */${interval} * * *`;
+    }
+    case "daily": {
+      const parsed = parseTimeString(state.time);
+      return parsed === null ? null : `${parsed.minute} ${parsed.hour} * * *`;
+    }
+    case "weekly": {
+      const parsed = parseTimeString(state.time);
+      if (parsed === null) return null;
+      const validWeekdays = [...new Set(state.weekdays)].filter((d) => parseBoundedInt(d, 0, 6) !== null).sort();
+      if (validWeekdays.length === 0) return null;
+      return `${parsed.minute} ${parsed.hour} * * ${validWeekdays.join(",")}`;
+    }
+    case "monthly": {
+      const parsed = parseTimeString(state.time);
+      const dom = parseBoundedInt(state.dayOfMonth.trim(), 1, 31);
+      return parsed === null || dom === null ? null : `${parsed.minute} ${parsed.hour} ${dom} * *`;
+    }
+    case "custom":
+      return null;
+  }
+}

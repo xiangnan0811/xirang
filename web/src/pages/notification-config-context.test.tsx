@@ -91,6 +91,7 @@ vi.mock("@/lib/api/client", async () => {
   return { apiClient: api, ApiError: core.ApiError };
 });
 vi.mock("@/lib/api/escalation", () => ({ createEscalationApi: () => escalationApi }));
+vi.mock("@/lib/api/task-failure-summary-api", () => ({ getTaskFailureSummary: api.getTaskFailureSummary }));
 
 // Settings panels are stubbed: these tests prove routing and history, not panel behavior. The
 // config panels expose a local save that only re-renders, standing in for a completed save.

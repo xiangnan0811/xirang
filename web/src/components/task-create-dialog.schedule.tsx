@@ -6,9 +6,11 @@ type TaskScheduleProps = {
   draft: TaskDraft;
   setDraft: React.Dispatch<React.SetStateAction<TaskDraft>>;
   saving: boolean;
+  error?: string | null;
+  onBuilderValidityChange?: (isValid: boolean) => void;
 };
 
-export function TaskSchedule({ draft, setDraft, saving }: TaskScheduleProps) {
+export function TaskSchedule({ draft, setDraft, saving, error, onBuilderValidityChange }: TaskScheduleProps) {
   const { t } = useTranslation();
 
   return (
@@ -23,8 +25,13 @@ export function TaskSchedule({ draft, setDraft, saving }: TaskScheduleProps) {
         onChange={(val) =>
           setDraft((prev) => ({ ...prev, cronSpec: val }))
         }
-        disabled={saving || Boolean(draft.dependsOnTaskId)}
+        onBuilderValidityChange={onBuilderValidityChange}
+        disabled={Boolean(draft.dependsOnTaskId)}
+        busy={saving}
       />
+      {error && error !== t("cron.builderInvalidHint") ? (
+        <p role="alert" className="mt-1 text-xs text-destructive">{error}</p>
+      ) : null}
       <p className="mt-1 text-xs text-muted-foreground">
         {t("taskCreate.cronEmptyHint")}
       </p>

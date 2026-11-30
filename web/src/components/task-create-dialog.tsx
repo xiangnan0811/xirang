@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { Pencil, Plus } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { FormDialog, type DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { useDialogDraft } from "@/hooks/use-dialog-draft";
 import { ApiError } from "@/lib/api/core";
+import { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 import type {
   NewTaskInput,
   NodeRecord,
@@ -60,6 +62,45 @@ function parseExcludePatterns(raw: string): string[] {
 
 function sameStringList(left: string[], right: string[]): boolean {
   return left.length === right.length && left.every((item, index) => item === right[index]);
+}
+
+function mergeTaskDraftThreeWay(
+  currentDraft: TaskDraft,
+  previousBaseline: TaskDraft,
+  latestDraft: TaskDraft,
+): { mergedDraft: TaskDraft; scheduleConflict: boolean } {
+  const merged: TaskDraft = { ...latestDraft };
+  const copyIfEdited = <K extends keyof TaskDraft>(key: K) => {
+    if (key === "dependsOnTaskId" || key === "cronSpec") {
+      return;
+    }
+    if (currentDraft[key] !== previousBaseline[key]) {
+      merged[key] = currentDraft[key];
+    }
+  };
+  (Object.keys(latestDraft) as Array<keyof TaskDraft>).forEach(copyIfEdited);
+
+  const localEditedSchedule =
+    currentDraft.dependsOnTaskId !== previousBaseline.dependsOnTaskId
+    || currentDraft.cronSpec !== previousBaseline.cronSpec;
+  const remoteEditedSchedule =
+    latestDraft.dependsOnTaskId !== previousBaseline.dependsOnTaskId
+    || latestDraft.cronSpec !== previousBaseline.cronSpec;
+
+  if (localEditedSchedule) {
+    merged.dependsOnTaskId = currentDraft.dependsOnTaskId;
+    merged.cronSpec = currentDraft.dependsOnTaskId ? "" : currentDraft.cronSpec;
+  } else {
+    merged.dependsOnTaskId = latestDraft.dependsOnTaskId;
+    merged.cronSpec = latestDraft.dependsOnTaskId ? "" : latestDraft.cronSpec;
+  }
+
+  const scheduleConflict =
+    localEditedSchedule
+    && remoteEditedSchedule
+    && (merged.dependsOnTaskId !== latestDraft.dependsOnTaskId || merged.cronSpec !== latestDraft.cronSpec);
+
+  return { mergedDraft: merged, scheduleConflict };
 }
 
 function resticSettingsFromTask(task: TaskRecord): { excludePatterns: string; repositoryVersion: TaskDraft["resticRepositoryVersion"] } {
@@ -170,7 +211,7 @@ function buildCreateInput(draft: TaskDraft, nodeId: number, dependsOnTaskId: num
     rsyncSource: draft.executorType !== "command" ? draft.rsyncSource.trim() || undefined : undefined,
     rsyncTarget: draft.executorType === "rclone" && !managedRclone ? draft.rsyncTarget.trim() || undefined : undefined,
     executorConfig,
-    cronSpec: dependsOnTaskId ? undefined : draft.cronSpec.trim() || undefined,
+    cronSpec: dependsOnTaskId ? "" : draft.cronSpec.trim(),
   };
 }
 
@@ -210,9 +251,9 @@ function buildUpdateInput(task: TaskRecord, draft: TaskDraft, nodeId: number, de
     input.rsyncTarget = draft.rsyncTarget.trim();
   }
 
-  const cronSpec = draft.cronSpec.trim();
-  if (cronSpec !== baseline.cronSpec.trim() || (dependsOnTaskId !== null && dependsOnTaskId !== baselineDependsOn)) {
-    input.cronSpec = cronSpec;
+  const effectiveCronSpec = dependsOnTaskId !== null ? "" : draft.cronSpec.trim();
+  if (effectiveCronSpec !== baseline.cronSpec.trim() || (dependsOnTaskId !== null && dependsOnTaskId !== baselineDependsOn)) {
+    input.cronSpec = effectiveCronSpec;
   }
 
   if (draft.executorType === "restic") {
@@ -262,6 +303,7 @@ type TaskEditorDialogProps = {
   tasks?: TaskRecord[];
   onCreate?: (input: NewTaskInput) => Promise<void>;
   onUpdate?: (input: UpdateTaskInput) => Promise<void>;
+  onReloadTask?: (taskId: number) => Promise<TaskRecord | null>;
   editingTask?: TaskRecord | null;
   onCloseAutoFocus?: DialogCloseAutoFocus;
 };
@@ -274,58 +316,250 @@ export function TaskEditorDialog({
   tasks,
   onCreate,
   onUpdate,
+  onReloadTask,
   editingTask,
   onCloseAutoFocus,
 }: TaskEditorDialogProps) {
   const { t } = useTranslation();
-  const isEditing = Boolean(editingTask);
-  const managedRclone = isManagedRclone(editingTask);
+  const [reloadedTask, setReloadedTask] = useState<TaskRecord | null>(null);
+  const [previousOpen, setPreviousOpen] = useState(open);
+  const [previousEditingTask, setPreviousEditingTask] = useState(editingTask);
+  const [saving, setSaving] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const [reloadFailed, setReloadFailed] = useState(false);
+  const [needsReload, setNeedsReload] = useState(false);
+  const [archived, setArchived] = useState(false);
+  const savedBaselineRef = useRef<TaskDraft | null>(null);
+  const saveInFlightRef = useRef(false);
+  const [cronBuilderValid, setCronBuilderValid] = useState(true);
+  const [errors, setErrors] = useState<{
+    name?: string | null;
+    nodeId?: string | null;
+    rsyncSource?: string | null;
+    cronSpec?: string | null;
+  }>({});
+  const [conflict, setConflict] = useState(false);
+  const [scheduleConflictNotice, setScheduleConflictNotice] = useState(false);
+  const [scheduleSyncNotice, setScheduleSyncNotice] = useState(false);
+  const dialogSessionRef = useRef<{ open: boolean; taskId: number | null; seq: number }>({
+    open,
+    taskId: editingTask?.id ?? null,
+    seq: 0,
+  });
+
+  useLayoutEffect(() => {
+    dialogSessionRef.current = {
+      open,
+      taskId: editingTask?.id ?? null,
+      seq: dialogSessionRef.current.seq + 1,
+    };
+    savedBaselineRef.current = null;
+  }, [open, editingTask]);
+
+  if (previousOpen !== open || previousEditingTask !== editingTask) {
+    setPreviousOpen(open);
+    setPreviousEditingTask(editingTask);
+    setReloadedTask(null);
+    setSaving(false);
+    setReloading(false);
+    setConflict(false);
+    setScheduleConflictNotice(false);
+    setReloadFailed(false);
+    setNeedsReload(false);
+    setArchived(false);
+    setScheduleSyncNotice(false);
+    setCronBuilderValid(true);
+    setErrors({});
+  }
+
+  const effectiveEditingTask = reloadedTask ?? editingTask ?? null;
+  const isEditing = Boolean(effectiveEditingTask);
+  const managedRclone = isManagedRclone(effectiveEditingTask);
   const [draft, setDraft] = useDialogDraft<TaskDraft, TaskRecord>(
     open,
     defaultDraft,
-    editingTask,
+    editingTask ?? null,
     taskRecordToDraft,
   );
-  const [saving, setSaving] = useState(false);
-  const [errors, setErrors] = useState<{ name?: string | null; nodeId?: string | null }>({});
-  const [conflict, setConflict] = useState(false);
+  const draftRef = useRef(draft);
+  useLayoutEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  const updateDraft = useCallback<Dispatch<SetStateAction<TaskDraft>>>((action) => {
+    setDraft((prev) => {
+      const next = typeof action === "function" ? action(prev) : action;
+      draftRef.current = next;
+      return next;
+    });
+  }, [setDraft]);
+
+  const selectedPolicy = policies.find((policy) => String(policy.id) === draft.policyId);
+  const rsyncSourceOptional = !isEditing && Boolean(selectedPolicy?.sourcePath?.trim());
+
+  const handleBuilderValidityChange = useCallback((isValid: boolean) => {
+    setCronBuilderValid(isValid);
+    if (isValid) {
+      setErrors((prev) => (prev.cronSpec ? { ...prev, cronSpec: null } : prev));
+    }
+  }, []);
+
+  const isDialogSessionCurrent = (capturedSeq: number, targetTaskId: number) =>
+    dialogSessionRef.current.seq === capturedSeq
+    && dialogSessionRef.current.open
+    && dialogSessionRef.current.taskId === targetTaskId;
+
+  const handleReloadLatest = async () => {
+    if (!onReloadTask || !effectiveEditingTask || reloading || saving) return;
+    const targetTaskId = effectiveEditingTask.id;
+    const capturedSeq = dialogSessionRef.current.seq;
+    const previousBaseline = savedBaselineRef.current ?? taskRecordToDraft(effectiveEditingTask);
+    setReloading(true);
+    setReloadFailed(false);
+    try {
+      const latest = await onReloadTask(targetTaskId);
+      if (!isDialogSessionCurrent(capturedSeq, targetTaskId)) {
+        return;
+      }
+      if (!latest) {
+        setReloadFailed(true);
+        return;
+      }
+      if (latest.archived) {
+        setArchived(true);
+        onOpenChange(false);
+        return;
+      }
+      const latestDraft = taskRecordToDraft(latest);
+      const { mergedDraft, scheduleConflict } = mergeTaskDraftThreeWay(draftRef.current, previousBaseline, latestDraft);
+      updateDraft(mergedDraft);
+      setReloadedTask(latest);
+      savedBaselineRef.current = null;
+      setNeedsReload(false);
+      setConflict(false);
+      setScheduleConflictNotice(scheduleConflict);
+      setScheduleSyncNotice(false);
+      setErrors({});
+    } catch {
+      if (isDialogSessionCurrent(capturedSeq, targetTaskId)) {
+        setReloadFailed(true);
+      }
+    } finally {
+      if (isDialogSessionCurrent(capturedSeq, targetTaskId)) {
+        setReloading(false);
+      }
+    }
+  };
 
   const handleSave = async () => {
-    setErrors({});
-    const nodeId = toNumberOrNull(draft.nodeId);
+    if (saveInFlightRef.current || saving || reloading || needsReload || conflict || archived || effectiveEditingTask?.archived) return;
+    const currentDraft = draftRef.current;
+    const dependsOnTaskId = toNumberOrNull(currentDraft.dependsOnTaskId);
+    const nextErrors: {
+      name?: string | null;
+      nodeId?: string | null;
+      rsyncSource?: string | null;
+      cronSpec?: string | null;
+    } = {};
+    const nodeId = toNumberOrNull(currentDraft.nodeId);
     if (!nodeId) {
-      setErrors({ nodeId: t("taskCreate.errorNodeRequired") });
-      return;
+      nextErrors.nodeId = t("taskCreate.errorNodeRequired");
     }
-    if (!draft.name.trim()) {
-      setErrors({ name: t("taskCreate.errorNameRequired") });
+    if (!currentDraft.name.trim()) {
+      nextErrors.name = t("taskCreate.errorNameRequired");
+    }
+    if (currentDraft.executorType === "rsync" && !rsyncSourceOptional && !currentDraft.rsyncSource.trim()) {
+      nextErrors.rsyncSource = t("taskCreate.errorRsyncSourceRequired");
+    }
+    if (!dependsOnTaskId && !cronBuilderValid) {
+      nextErrors.cronSpec = t("cron.builderInvalidHint");
+    }
+    setErrors(nextErrors);
+    if (!nodeId || Object.keys(nextErrors).length > 0) {
       return;
     }
 
-    const dependsOnTaskId = toNumberOrNull(draft.dependsOnTaskId);
+    const targetTaskId = effectiveEditingTask?.id ?? null;
+    const submittedDraft = { ...currentDraft };
+    const capturedSeq = dialogSessionRef.current.seq;
+    saveInFlightRef.current = true;
     setSaving(true);
+    setScheduleSyncNotice(false);
+    setReloadFailed(false);
     try {
-      if (editingTask) {
-        const input = buildUpdateInput(editingTask, draft, nodeId, dependsOnTaskId, managedRclone);
+      if (effectiveEditingTask) {
+        const input = buildUpdateInput(effectiveEditingTask, currentDraft, nodeId, dependsOnTaskId, managedRclone);
         if (!input.expectedRevision) {
           setConflict(true);
           return;
         }
         await onUpdate?.(input);
       } else {
-        await onCreate?.(buildCreateInput(draft, nodeId, dependsOnTaskId, managedRclone));
+        await onCreate?.(buildCreateInput(currentDraft, nodeId, dependsOnTaskId, managedRclone));
       }
-      setConflict(false);
+      if (dialogSessionRef.current.seq === capturedSeq) {
+        setConflict(false);
+        setScheduleConflictNotice(false);
+      }
     } catch (error) {
+      if (dialogSessionRef.current.seq !== capturedSeq) {
+        return;
+      }
       if (error instanceof ApiError && error.status === 409) {
         setConflict(true);
         return;
       }
+      if (effectiveEditingTask && targetTaskId !== null && isSavedScheduleSyncUnavailableError(error)) {
+        const savedBaseline = { ...submittedDraft, resticPassword: "" };
+        savedBaselineRef.current = savedBaseline;
+        const current = draftRef.current;
+        const clearedDraft = {
+          ...current,
+          resticPassword: current.resticPassword === submittedDraft.resticPassword ? "" : current.resticPassword,
+        };
+        draftRef.current = clearedDraft;
+        updateDraft(clearedDraft);
+        setNeedsReload(true);
+        setConflict(false);
+        setScheduleSyncNotice(true);
+        setSaving(false);
+        setReloading(true);
+        if (onReloadTask) {
+          const latest = await onReloadTask(targetTaskId).catch(() => null);
+          if (!isDialogSessionCurrent(capturedSeq, targetTaskId)) return;
+          if (latest?.archived) {
+            setArchived(true);
+            setReloading(false);
+            onOpenChange(false);
+            return;
+          }
+          if (latest) {
+            const { mergedDraft, scheduleConflict } = mergeTaskDraftThreeWay(draftRef.current, savedBaseline, taskRecordToDraft(latest));
+            updateDraft(mergedDraft);
+            setScheduleConflictNotice(scheduleConflict);
+            setReloadedTask(latest);
+            savedBaselineRef.current = null;
+            setNeedsReload(false);
+            setConflict(false);
+          } else {
+            setReloadFailed(true);
+          }
+        }
+        setReloading(false);
+        return;
+      }
       throw error;
     } finally {
-      setSaving(false);
+      saveInFlightRef.current = false;
+      if (dialogSessionRef.current.seq === capturedSeq) {
+        setSaving(false);
+      }
     }
   };
+
+  const formBusy = saving || reloading;
+  const taskArchived = archived || Boolean(effectiveEditingTask?.archived);
+  const fieldsDisabled = formBusy || taskArchived;
 
   return (
     <FormDialog
@@ -333,6 +567,11 @@ export function TaskEditorDialog({
       onOpenChange={(nextOpen) => {
         if (!nextOpen) {
           setConflict(false);
+          setScheduleConflictNotice(false);
+          setReloadFailed(false);
+          setScheduleSyncNotice(false);
+          setCronBuilderValid(true);
+          setReloadedTask(null);
         }
         onOpenChange(nextOpen);
       }}
@@ -346,36 +585,75 @@ export function TaskEditorDialog({
       }
       title={isEditing ? t("taskCreate.titleEdit") : t("taskCreate.titleCreate")}
       description={isEditing ? t("taskCreate.descEdit") : t("taskCreate.descCreate")}
-      saving={saving}
+      saving={formBusy}
+      lockWhileSaving
+      submitDisabled={needsReload || conflict || taskArchived}
       onSubmit={handleSave}
       submitLabel={isEditing ? t("taskCreate.submitEdit") : t("taskCreate.submitCreate")}
       savingLabel={isEditing ? t("taskCreate.savingEdit") : t("taskCreate.savingCreate")}
     >
-      {conflict ? (
-        <InlineAlert tone="warning" title={t("taskCreate.conflictStaleRevisionTitle")}>
-          {t("taskCreate.conflictStaleRevision")}
+      {conflict || needsReload ? (
+        <InlineAlert tone="warning" title={t(needsReload ? "taskCreate.scheduleSyncUnavailableTitle" : "taskCreate.conflictStaleRevisionTitle")}>
+          <p>{needsReload ? t("taskCreate.scheduleSyncUnavailable") : onReloadTask ? t("taskCreate.conflictStaleRevisionReloadHint") : t("taskCreate.conflictStaleRevision")}</p>
+          {onReloadTask && effectiveEditingTask ? (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={formBusy}
+                onClick={() => void handleReloadLatest()}
+              >
+                {reloading ? t("taskCreate.reloadingLatest") : t("taskCreate.reloadLatest")}
+              </Button>
+              {reloadFailed ? (
+                <span className="text-xs text-destructive">{t("taskCreate.reloadLatestFailed")}</span>
+              ) : null}
+            </div>
+          ) : null}
+        </InlineAlert>
+      ) : null}
+
+      {scheduleSyncNotice && !needsReload ? (
+        <InlineAlert tone="info" title={t("taskCreate.scheduleSyncUnavailableTitle")}>
+          {t("taskCreate.scheduleSyncUnavailable")}
+        </InlineAlert>
+      ) : null}
+
+      {scheduleConflictNotice ? (
+        <InlineAlert tone="warning" title={t("taskCreate.scheduleConflictNoticeTitle")}>
+          {t("taskCreate.scheduleConflictNotice")}
         </InlineAlert>
       ) : null}
 
       <TaskBasics
         draft={draft}
-        setDraft={setDraft}
+        setDraft={updateDraft}
         nodes={nodes}
         policies={policies}
         tasks={tasks}
-        editingTask={editingTask}
-        saving={saving}
+        editingTask={effectiveEditingTask}
+        saving={fieldsDisabled}
         errors={errors}
       />
 
-      <TaskSchedule draft={draft} setDraft={setDraft} saving={saving} />
+      <TaskSchedule
+        draft={draft}
+        setDraft={updateDraft}
+        saving={fieldsDisabled}
+        error={errors.cronSpec}
+        onBuilderValidityChange={handleBuilderValidityChange}
+      />
 
       <TaskAdvanced
         draft={draft}
-        setDraft={setDraft}
+        setDraft={updateDraft}
         isEditing={isEditing}
-        savedTarget={editingTask?.rsyncTarget}
+        saving={fieldsDisabled}
+        savedTarget={effectiveEditingTask?.rsyncTarget}
         managedRclone={managedRclone}
+        rsyncSourceOptional={rsyncSourceOptional}
+        errors={errors}
       />
     </FormDialog>
   );

@@ -111,6 +111,7 @@ function ReportConfigSession({
   const [saving, setSaving] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [cronError, setCronError] = useState<string | null>(null);
+  const [cronBuilderValid, setCronBuilderValid] = useState(true);
   const isEditing = Boolean(editingConfig);
 
   // Integration channels state
@@ -153,6 +154,7 @@ function ReportConfigSession({
       setNameError(t("reportConfig.errorNameRequired"));
       return;
     }
+    if (!cronBuilderValid) return;
     if (!draft.cron.trim()) {
       setCronError(t("reportConfig.errorCronRequired"));
       return;
@@ -278,7 +280,8 @@ function ReportConfigSession({
               set({ cron: val });
               if (cronError) setCronError(null);
             }}
-            disabled={saving}
+            onBuilderValidityChange={setCronBuilderValid}
+            busy={saving}
           />
         </LabelRow>
 

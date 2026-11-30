@@ -129,6 +129,7 @@ export function PolicyEditorDialog({
   const { token } = useAuth();
   const [draft, setDraft] = useDialogDraft<PolicyDraft, PolicyRecord>(open, emptyDraft, editingPolicy, toDraft);
   const [saving, setSaving] = useState(false);
+  const [cronBuilderValid, setCronBuilderValid] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [retentionOpen, setRetentionOpen] = useState(false);
   const [drillOpen, setDrillOpen] = useState(false);
@@ -164,6 +165,7 @@ export function PolicyEditorDialog({
       : "policyEditor.targetGuidance.edit";
 
   const handleSave = async () => {
+    if (!cronBuilderValid) return;
     setSaving(true);
     try {
       await onSave(draft);
@@ -219,7 +221,8 @@ export function PolicyEditorDialog({
           id="policy-edit-cron"
           value={draft.cron}
           onChange={(val) => setDraft((prev) => ({ ...prev, cron: val }))}
-          disabled={saving}
+          onBuilderValidityChange={setCronBuilderValid}
+          busy={saving}
         />
       </div>
 

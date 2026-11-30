@@ -1,8 +1,6 @@
 import React, { Suspense, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RotateCcw, SearchCode } from "lucide-react";
-import { BatchCommandDialog } from "@/components/batch-command-dialog";
-import { BatchResultDialog } from "@/components/batch-result-dialog";
 import { TaskRcloneVersioningDialog } from "@/components/task-rclone-versioning-dialog";
 import { TaskRsyncVersioningDialog } from "@/components/task-rsync-versioning-dialog";
 import { TaskPreviewConnectDialog } from "@/components/task-preview-connect-dialog";
@@ -12,14 +10,25 @@ import {
   backupAssetsRestoreHref,
   backupAssetsSearchHref,
 } from "@/features/backup-assets/backup-assets-route-state";
-import { taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
+import { isTaskActivelyRunning, taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
 
 const TaskEditorDialog = React.lazy(() =>
-  import("@/components/task-create-dialog").then(m => ({ default: m.TaskEditorDialog }))
+  import("@/components/task-create-dialog").then((m) => ({ default: m.TaskEditorDialog }))
 );
 import { TaskRunDetail } from "@/components/task-run-detail";
 import { TaskRunHistory } from "@/components/task-run-history";
 import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button.variants";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/confirm-dialog";
 import {
   Dialog,
   DialogBody,
@@ -48,19 +57,12 @@ export interface TasksPageDialogsProps {
   setEditDialogOpen: (open: boolean) => void;
   editingTask: TaskRecord | null;
   setEditingTask: (task: TaskRecord | null) => void;
+  onReloadTask?: (taskId: number) => Promise<TaskRecord | null>;
   historyTask: TaskRecord | null;
   setHistoryTask: (task: TaskRecord | null) => void;
   historyOnCloseAutoFocus?: DialogCloseAutoFocus;
   selectedRun: TaskRunRecord | null;
   setSelectedRun: (run: TaskRunRecord | null) => void;
-  batchDialogOpen: boolean;
-  setBatchDialogOpen: (open: boolean) => void;
-  batchDefaultNodeIds: number[] | undefined;
-  setBatchDefaultNodeIds: (ids: number[] | undefined) => void;
-  batchResultId: string | null;
-  setBatchResultId: (id: string | null) => void;
-  batchRetain: boolean;
-  setBatchRetain: (retain: boolean) => void;
   rsyncVersioningTask: TaskRecord | null;
   setRsyncVersioningTask: (task: TaskRecord | null) => void;
   /** Restores focus to the control that opened versioning; a preview handoff skips it. */
@@ -71,9 +73,11 @@ export interface TasksPageDialogsProps {
   setPreviewConnectTask: (task: TaskRecord | null) => void;
   /** Restores focus to the preview opener, or to the versioning opener after a handoff. */
   previewConnectOnCloseAutoFocus?: DialogCloseAutoFocus;
+  onPreviewConnected?: () => void | Promise<void>;
   canConnectTaskPreview: boolean;
   rcloneVersioningTask: TaskRecord | null;
   setRcloneVersioningTask: (task: TaskRecord | null) => void;
+  rcloneVersioningOnCloseAutoFocus?: DialogCloseAutoFocus;
   canManageRcloneVersioning: boolean;
   onRcloneVersioningUpdated: () => void | Promise<void>;
   nodes: NodeRecord[];
@@ -85,8 +89,14 @@ export interface TasksPageDialogsProps {
   handleUpdateTask: (input: UpdateTaskInput) => Promise<void>;
   pauseConfirmTask: TaskRecord | null;
   setPauseConfirmTask: (task: TaskRecord | null) => void;
+  pauseOnCloseAutoFocus?: DialogCloseAutoFocus;
   onConfirmPause: (taskId: number, cancelRunning: boolean) => Promise<void>;
   onSkipNext: (taskId: number) => Promise<void>;
+  deleteConfirmTask: TaskRecord | null;
+  setDeleteConfirmTask: (task: TaskRecord | null) => void;
+  deleteOnCloseAutoFocus?: DialogCloseAutoFocus;
+  onConfirmDelete: (taskId: number) => Promise<void>;
+  deletingTaskId?: number | null;
 }
 
 export function TasksPageDialogs({
@@ -98,19 +108,12 @@ export function TasksPageDialogs({
   setEditDialogOpen,
   editingTask,
   setEditingTask,
+  onReloadTask,
   historyTask,
   setHistoryTask,
   historyOnCloseAutoFocus,
   selectedRun,
   setSelectedRun,
-  batchDialogOpen,
-  setBatchDialogOpen,
-  batchDefaultNodeIds,
-  setBatchDefaultNodeIds,
-  batchResultId,
-  setBatchResultId,
-  batchRetain,
-  setBatchRetain,
   rsyncVersioningTask,
   setRsyncVersioningTask,
   rsyncVersioningOnCloseAutoFocus,
@@ -119,9 +122,11 @@ export function TasksPageDialogs({
   previewConnectTask,
   setPreviewConnectTask,
   previewConnectOnCloseAutoFocus,
+  onPreviewConnected,
   canConnectTaskPreview,
   rcloneVersioningTask,
   setRcloneVersioningTask,
+  rcloneVersioningOnCloseAutoFocus,
   canManageRcloneVersioning,
   onRcloneVersioningUpdated,
   nodes,
@@ -133,15 +138,43 @@ export function TasksPageDialogs({
   handleUpdateTask,
   pauseConfirmTask,
   setPauseConfirmTask,
+  pauseOnCloseAutoFocus,
   onConfirmPause,
   onSkipNext,
+  deleteConfirmTask,
+  setDeleteConfirmTask,
+  deleteOnCloseAutoFocus,
+  onConfirmDelete,
+  deletingTaskId,
 }: TasksPageDialogsProps) {
   const { t } = useTranslation();
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyFocusRunId, setHistoryFocusRunId] = useState<number | null>(null);
+  const [prevHistoryTaskId, setPrevHistoryTaskId] = useState<number | null>(historyTask?.id ?? null);
 
-  // Resolve eligibility from the live task list, never the snapshot captured when the dialog opened.
+  const currentHistoryTaskId = historyTask?.id ?? null;
+  if (prevHistoryTaskId !== currentHistoryTaskId) {
+    setPrevHistoryTaskId(currentHistoryTaskId);
+    if (historyPage !== 1) {
+      setHistoryPage(1);
+    }
+    if (historyFocusRunId !== null) {
+      setHistoryFocusRunId(null);
+    }
+  }
+
+  // Resolve live task objects from the current inventory instead of relying on stale open-time snapshots.
   const currentRsyncVersioningTask = rsyncVersioningTask
     ? tasks.find((candidate) => candidate.id === rsyncVersioningTask.id) ?? null
     : null;
+  const liveRsyncVersioningTask = currentRsyncVersioningTask ?? rsyncVersioningTask;
+  const livePreviewConnectTask = previewConnectTask
+    ? tasks.find((candidate) => candidate.id === previewConnectTask.id) ?? null
+    : null;
+  const liveRcloneVersioningTask = rcloneVersioningTask
+    ? tasks.find((candidate) => candidate.id === rcloneVersioningTask.id) ?? rcloneVersioningTask
+    : null;
+
   const rsyncPreviewConnect = currentRsyncVersioningTask
     ? taskPreviewConnectEligibility(currentRsyncVersioningTask, canConnectTaskPreview)
     : { visible: false, disabled: false };
@@ -154,6 +187,11 @@ export function TasksPageDialogs({
     setPreviewConnectTask(currentRsyncVersioningTask);
     return true;
   };
+
+  const deleteTaskName = deleteConfirmTask
+    ? deleteConfirmTask.name || deleteConfirmTask.policyName
+    : "";
+  const isDeletingSelected = Boolean(deleteConfirmTask && deletingTaskId === deleteConfirmTask.id);
 
   return (
     <>
@@ -173,13 +211,13 @@ export function TasksPageDialogs({
 
       {canManageRsyncVersioning ? (
         <TaskRsyncVersioningDialog
-          open={rsyncVersioningTask !== null}
+          open={liveRsyncVersioningTask !== null}
           onOpenChange={(open) => {
             if (!open) {
               setRsyncVersioningTask(null);
             }
           }}
-          task={rsyncVersioningTask}
+          task={liveRsyncVersioningTask}
           token={authToken}
           onUpdated={onRsyncVersioningUpdated}
           onCloseAutoFocus={rsyncVersioningOnCloseAutoFocus}
@@ -190,27 +228,29 @@ export function TasksPageDialogs({
 
       {canConnectTaskPreview ? (
         <TaskPreviewConnectDialog
-          open={previewConnectTask !== null}
+          open={livePreviewConnectTask !== null}
           onOpenChange={(nextOpen) => {
             if (!nextOpen) setPreviewConnectTask(null);
           }}
-          task={previewConnectTask}
+          task={livePreviewConnectTask}
           token={authToken}
           onCloseAutoFocus={previewConnectOnCloseAutoFocus}
+          onConnected={onPreviewConnected}
         />
       ) : null}
 
       {canManageRcloneVersioning ? (
         <TaskRcloneVersioningDialog
-          open={rcloneVersioningTask !== null}
+          open={liveRcloneVersioningTask !== null}
           onOpenChange={(open) => {
             if (!open) {
               setRcloneVersioningTask(null);
             }
           }}
-          task={rcloneVersioningTask}
+          task={liveRcloneVersioningTask}
           token={authToken}
           onUpdated={onRcloneVersioningUpdated}
+          onCloseAutoFocus={rcloneVersioningOnCloseAutoFocus}
         />
       ) : null}
 
@@ -227,6 +267,7 @@ export function TasksPageDialogs({
             policies={policies}
             tasks={tasks}
             onUpdate={handleUpdateTask}
+            onReloadTask={onReloadTask}
             editingTask={editingTask}
           />
         </Suspense>
@@ -238,6 +279,8 @@ export function TasksPageDialogs({
           if (!open) {
             setHistoryTask(null);
             setSelectedRun(null);
+            setHistoryPage(1);
+            setHistoryFocusRunId(null);
           }
         }}
       >
@@ -293,7 +336,16 @@ export function TasksPageDialogs({
                   <TaskRunHistory
                     taskId={historyTask.id}
                     token={authToken}
-                    onSelectRun={setSelectedRun}
+                    page={historyPage}
+                    onPageChange={(nextPage) => {
+                      setHistoryFocusRunId(null);
+                      setHistoryPage(nextPage);
+                    }}
+                    returnFocusRunId={historyFocusRunId}
+                    onSelectRun={(run) => {
+                      setHistoryFocusRunId(run.id);
+                      setSelectedRun(run);
+                    }}
                   />
                 </ErrorBoundary>
               )
@@ -302,67 +354,81 @@ export function TasksPageDialogs({
         </DialogContent>
       </Dialog>
 
-      {authToken && canWriteTasks ? (
-        <ErrorBoundary>
-          <BatchCommandDialog
-            open={batchDialogOpen}
-            onOpenChange={(open) => {
-              setBatchDialogOpen(open);
-              if (!open) setBatchDefaultNodeIds(undefined);
-            }}
-            nodes={nodes}
-            token={authToken}
-            defaultNodeIds={batchDefaultNodeIds}
-            onSuccess={(result) => {
-              setBatchResultId(result.batchId);
-              setBatchRetain(result.retain);
-            }}
-          />
-        </ErrorBoundary>
-      ) : null}
-      {authToken ? (
-        <ErrorBoundary>
-          <BatchResultDialog
-            open={batchResultId !== null}
-            onOpenChange={(open) => { if (!open) setBatchResultId(null); }}
-            batchId={batchResultId}
-            retain={batchRetain}
-            token={authToken}
-          />
-        </ErrorBoundary>
+      {canWriteTasks ? (
+        <Dialog
+          open={!!pauseConfirmTask}
+          onOpenChange={(open) => { if (!open) setPauseConfirmTask(null); }}
+        >
+          <DialogContent size="sm" onCloseAutoFocus={pauseOnCloseAutoFocus}>
+            <DialogHeader>
+              <DialogTitle>{t("tasks.pauseCronTitle")}</DialogTitle>
+              <DialogDescription>
+                {t("tasks.pauseCronDesc", { name: pauseConfirmTask?.name || pauseConfirmTask?.policyName })}
+              </DialogDescription>
+              <DialogCloseButton />
+            </DialogHeader>
+            <DialogBody>
+              {pauseConfirmTask ? (
+                <CronPauseOptions
+                  task={pauseConfirmTask}
+                  onConfirmPause={async (cancelRunning) => {
+                    setPauseConfirmTask(null);
+                    await onConfirmPause(pauseConfirmTask.id, cancelRunning);
+                  }}
+                  onSkipNext={async () => {
+                    setPauseConfirmTask(null);
+                    await onSkipNext(pauseConfirmTask.id);
+                  }}
+                  onCancel={() => setPauseConfirmTask(null)}
+                />
+              ) : null}
+            </DialogBody>
+          </DialogContent>
+        </Dialog>
       ) : null}
 
       {canWriteTasks ? (
-      <Dialog
-        open={!!pauseConfirmTask}
-        onOpenChange={(open) => { if (!open) setPauseConfirmTask(null); }}
-      >
-        <DialogContent size="sm">
-          <DialogHeader>
-            <DialogTitle>{t("tasks.pauseCronTitle")}</DialogTitle>
-            <DialogDescription>
-              {t("tasks.pauseCronDesc", { name: pauseConfirmTask?.name || pauseConfirmTask?.policyName })}
-            </DialogDescription>
-            <DialogCloseButton />
-          </DialogHeader>
-          <DialogBody>
-            {pauseConfirmTask && (
-              <CronPauseOptions
-                task={pauseConfirmTask}
-                onConfirmPause={async (cancelRunning) => {
-                  setPauseConfirmTask(null);
-                  await onConfirmPause(pauseConfirmTask.id, cancelRunning);
+        <AlertDialog
+          open={deleteConfirmTask !== null}
+          onOpenChange={(open) => {
+            if (!open && !isDeletingSelected) {
+              setDeleteConfirmTask(null);
+            }
+          }}
+        >
+          <AlertDialogContent onCloseAutoFocus={deleteOnCloseAutoFocus}>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{t("tasks.deleteConfirmTitle")}</AlertDialogTitle>
+              <AlertDialogDescription>
+                {deleteConfirmTask
+                  ? t("tasks.confirmDeleteDesc", {
+                    name: deleteTaskName,
+                    id: deleteConfirmTask.id,
+                  })
+                  : ""}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel
+                disabled={isDeletingSelected}
+                onClick={() => setDeleteConfirmTask(null)}
+              >
+                {t("common.cancel")}
+              </AlertDialogCancel>
+              <AlertDialogAction
+                disabled={isDeletingSelected}
+                className={buttonVariants({ variant: "destructive" })}
+                onClick={(event) => {
+                  event.preventDefault();
+                  if (!deleteConfirmTask) return;
+                  void onConfirmDelete(deleteConfirmTask.id);
                 }}
-                onSkipNext={async () => {
-                  setPauseConfirmTask(null);
-                  await onSkipNext(pauseConfirmTask.id);
-                }}
-                onCancel={() => setPauseConfirmTask(null)}
-              />
-            )}
-          </DialogBody>
-        </DialogContent>
-      </Dialog>
+              >
+                {t("tasks.deleteAriaLabel")}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       ) : null}
     </>
   );
@@ -380,7 +446,7 @@ function CronPauseOptions({
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
-  const isRunning = task.status === "running" || task.status === "retrying";
+  const isRunning = isTaskActivelyRunning(task);
   const optionSkipNextId = `task-${task.id}-pause-skip-next`;
   const optionPauseAllId = `task-${task.id}-pause-all`;
   const optionPauseCancelId = `task-${task.id}-pause-cancel`;
@@ -394,44 +460,89 @@ function CronPauseOptions({
     else onConfirmPause(true);
   };
 
+  const confirmLabel = selected === "skip-next"
+    ? t("tasks.pauseConfirmSkipNext")
+    : selected === "pause-all"
+      ? t("tasks.pauseConfirmPauseAll")
+      : t("tasks.pauseConfirmPauseCancel");
+
+  const skipNextDescription = task.nextRunAt
+    ? t("tasks.pauseOptionSkipNextDescWithTime", { time: task.nextRunAt })
+    : t("tasks.pauseOptionSkipNextDesc");
+
   return (
     <div className="space-y-4">
       <div className="space-y-3" role="radiogroup" aria-label={t("tasks.pauseCronTitle")}>
-        {!task.skipNext && (
-          <label htmlFor={optionSkipNextId} className="flex items-start gap-2.5 cursor-pointer rounded-md border border-border/60 p-3 transition-colors hover:bg-muted/40 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5">
-            <input id={optionSkipNextId} type="radio" name="cron-pause" className="mt-0.5" checked={selected === "skip-next"} onChange={() => setSelected("skip-next")} />
+        {!task.skipNext ? (
+          <label
+            htmlFor={optionSkipNextId}
+            className="flex cursor-pointer items-start gap-2.5 rounded-md border border-border/60 p-3 transition-colors hover:bg-muted/40 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5"
+          >
+            <input
+              id={optionSkipNextId}
+              type="radio"
+              name="cron-pause"
+              className="mt-0.5"
+              checked={selected === "skip-next"}
+              onChange={() => setSelected("skip-next")}
+            />
             <span className="sr-only">{t("tasks.pauseOptionSkipNext")}</span>
             <div>
               <span aria-hidden="true" className="text-sm font-medium">{t("tasks.pauseOptionSkipNext")}</span>
-              <p className="text-xs text-muted-foreground mt-0.5">{t("tasks.pauseOptionSkipNextDesc")}</p>
+              <p className="mt-0.5 text-xs text-muted-foreground">{skipNextDescription}</p>
             </div>
           </label>
-        )}
-        <label htmlFor={optionPauseAllId} className="flex items-start gap-2.5 cursor-pointer rounded-md border border-border/60 p-3 transition-colors hover:bg-muted/40 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5">
-          <input id={optionPauseAllId} type="radio" name="cron-pause" className="mt-0.5" checked={selected === "pause-all"} onChange={() => setSelected("pause-all")} />
+        ) : null}
+        <label
+          htmlFor={optionPauseAllId}
+          className="flex cursor-pointer items-start gap-2.5 rounded-md border border-border/60 p-3 transition-colors hover:bg-muted/40 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5"
+        >
+          <input
+            id={optionPauseAllId}
+            type="radio"
+            name="cron-pause"
+            className="mt-0.5"
+            checked={selected === "pause-all"}
+            onChange={() => setSelected("pause-all")}
+          />
           <span className="sr-only">{t("tasks.pauseOptionPauseAll")}</span>
           <div>
             <span aria-hidden="true" className="text-sm font-medium">{t("tasks.pauseOptionPauseAll")}</span>
-            <p className="text-xs text-muted-foreground mt-0.5">{t("tasks.pauseOptionPauseAllDesc")}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">{t("tasks.pauseOptionPauseAllDesc")}</p>
           </div>
         </label>
-        {isRunning && (
-          <label htmlFor={optionPauseCancelId} className="flex items-start gap-2.5 cursor-pointer rounded-md border border-border/60 p-3 transition-colors hover:bg-muted/40 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5">
-            <input id={optionPauseCancelId} type="radio" name="cron-pause" className="mt-0.5" checked={selected === "pause-cancel"} onChange={() => setSelected("pause-cancel")} />
+        {isRunning ? (
+          <label
+            htmlFor={optionPauseCancelId}
+            className="flex cursor-pointer items-start gap-2.5 rounded-md border border-border/60 p-3 transition-colors hover:bg-muted/40 has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5"
+          >
+            <input
+              id={optionPauseCancelId}
+              type="radio"
+              name="cron-pause"
+              className="mt-0.5"
+              checked={selected === "pause-cancel"}
+              onChange={() => setSelected("pause-cancel")}
+            />
             <span className="sr-only">{t("tasks.pauseOptionPauseCancel")}</span>
             <div>
               <span aria-hidden="true" className="text-sm font-medium">{t("tasks.pauseOptionPauseCancel")}</span>
-              <p className="text-xs text-muted-foreground mt-0.5">{t("tasks.pauseOptionPauseCancelDesc")}</p>
+              <p className="mt-0.5 text-xs text-muted-foreground">{t("tasks.pauseOptionPauseCancelDesc")}</p>
             </div>
           </label>
-        )}
+        ) : null}
       </div>
       <div className="flex justify-end gap-2">
-        <Button variant="outline" size="sm" onClick={onCancel}>
+        <Button type="button" variant="outline" size="sm" onClick={onCancel}>
           {t("common.cancel")}
         </Button>
-        <Button size="sm" onClick={handleConfirm}>
-          {t("common.confirm")}
+        <Button
+          type="button"
+          size="sm"
+          variant={selected === "pause-cancel" ? "destructive" : "default"}
+          onClick={handleConfirm}
+        >
+          {confirmLabel}
         </Button>
       </div>
     </div>

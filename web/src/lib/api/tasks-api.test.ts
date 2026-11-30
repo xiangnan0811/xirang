@@ -1,6 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./core";
-import { createTasksApi, deriveTaskProgress, getRsyncVersioningErrorCode, mapRclonePreflightResult } from "./tasks-api";
+import {
+  createTasksApi,
+  deriveTaskProgress,
+  isMultiPageTaskSnapshot,
+  isSavedScheduleSyncUnavailableError,
+} from "./tasks-api";
+import { getRsyncVersioningErrorCode, mapRclonePreflightResult } from "./task-response-mappers";
+import { createTaskVersioningApi } from "./task-versioning-api";
+import { createTaskBatchTriggerApi } from "./task-batch-trigger-api";
+import { queryTaskStatistics } from "./task-statistics-api";
+import { getTaskFailureSummary } from "./task-failure-summary-api";
 
 function createMockResponse(status = 200, body = "") {
   return {
@@ -47,7 +57,7 @@ describe("deriveTaskProgress", () => {
 
 describe("Rsync versioning task API", () => {
   const fetchMock = vi.fn();
-  const api = createTasksApi();
+  const api = { ...createTasksApi(), ...createTaskVersioningApi() };
 
   beforeEach(() => {
     fetchMock.mockReset();
@@ -56,6 +66,26 @@ describe("Rsync versioning task API", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("dispatches versioning requests synchronously", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: {
+        preflight_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        mode: "versioned_full_copy",
+        state: "ready",
+        reason_code: "ready",
+      },
+    })));
+
+    const result = api.createRsyncVersioningPreflight("token", 71, {
+      expectedTaskRevision: "1",
+      requestedMode: "versioned_full_copy",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(result).resolves.toMatchObject({ preflightId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", state: "ready" });
   });
 
   it("maps the safe Rsync publication summary and drops provider fields", async () => {
@@ -256,7 +286,7 @@ describe("Rsync versioning task API", () => {
 
 describe("Rclone versioning task API", () => {
   const fetchMock = vi.fn();
-  const api = createTasksApi();
+  const api = { ...createTasksApi(), ...createTaskVersioningApi() };
 
   beforeEach(() => {
     fetchMock.mockReset();
@@ -909,7 +939,7 @@ describe("task edit contract", () => {
 
 describe("task statistics query", () => {
   const fetchMock = vi.fn();
-  const api = createTasksApi();
+  const api = { queryTaskStatistics };
 
   beforeEach(() => {
     fetchMock.mockReset();
@@ -997,7 +1027,7 @@ describe("task statistics query", () => {
 
 describe("task failure summary", () => {
   const fetchMock = vi.fn();
-  const api = createTasksApi();
+  const api = { getTaskFailureSummary };
 
   beforeEach(() => {
     fetchMock.mockReset();
@@ -1081,5 +1111,343 @@ describe("getRsyncVersioningErrorCode", () => {
 
   it("keeps capability codes independent of the preflight status pairing", () => {
     expect(getRsyncVersioningErrorCode(reasonError(503, "repository_offline"))).toBe("repository_offline");
+  });
+});
+
+describe("task mapping and batch trigger contract", () => {
+  const fetchMock = vi.fn();
+  const api = createTasksApi();
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("maps optional Rsync publication preview fields and degrades unknown browse_state", async () => {
+    fetchMock
+      .mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+        code: 0,
+        message: "ok",
+        data: {
+          id: 201,
+          name: "rsync-preview",
+          status: "success",
+          node_id: 1,
+          executor_type: "rsync",
+          rsync_publication: {
+            mode: "legacy_mutable",
+            state: "legacy",
+            reason_code: "legacy",
+            capability_revision: 3,
+            task_revision: "100",
+            seed_full_copy_required: false,
+            local_versioning_supported: true,
+            preview_recovery_point_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            preview_browse_state: "browsable",
+          },
+        },
+      })))
+      .mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+        code: 0,
+        message: "ok",
+        data: {
+          id: 202,
+          name: "rsync-unknown-browse",
+          status: "success",
+          node_id: 1,
+          executor_type: "rsync",
+          rsync_publication: {
+            mode: "legacy_mutable",
+            state: "legacy",
+            reason_code: "legacy",
+            capability_revision: 3,
+            task_revision: "101",
+            seed_full_copy_required: false,
+            local_versioning_supported: false,
+            preview_recovery_point_id: "not-a-valid-32-hex-id",
+            preview_browse_state: "browsable",
+          },
+        },
+      })))
+      .mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+        code: 0,
+        message: "ok",
+        data: {
+          id: 205,
+          name: "rsync-unknown-browse",
+          status: "success",
+          node_id: 1,
+          executor_type: "rsync",
+          rsync_publication: {
+            mode: "legacy_mutable",
+            state: "legacy",
+            reason_code: "legacy",
+            capability_revision: 3,
+            task_revision: "102",
+            seed_full_copy_required: false,
+            local_versioning_supported: true,
+            preview_recovery_point_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            preview_browse_state: "corrupted_unknown",
+          },
+        },
+      })));
+
+    const first = await api.getTask("token", 201);
+    expect(first.rsyncPublication).toEqual({
+      mode: "legacy_mutable",
+      state: "legacy",
+      reasonCode: "legacy",
+      capabilityRevision: 3,
+      taskRevision: "100",
+      seedFullCopyRequired: false,
+      localVersioningSupported: true,
+      previewRecoveryPointId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      previewBrowseState: "browsable",
+    });
+
+    const second = await api.getTask("token", 202);
+    expect(second.rsyncPublication?.localVersioningSupported).toBe(false);
+    expect(second.rsyncPublication?.previewRecoveryPointId).toBeUndefined();
+    expect(second.rsyncPublication?.previewBrowseState).toBeUndefined();
+
+    const third = await api.getTask("token", 205);
+    expect(third.rsyncPublication?.previewRecoveryPointId).toBeUndefined();
+    expect(third.rsyncPublication?.previewBrowseState).toBeUndefined();
+  });
+
+  it("does not fabricate startedAt/nextRunAt/activeProgress and validates ISO dates and remote node", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: {
+        id: 203,
+        name: "never-run",
+        status: "success",
+        node_id: 5,
+        node: { id: 5, name: "remote-1", host: "10.0.0.5" },
+        created_at: "2026-06-01T00:00:00Z",
+        last_run_at: "2026-02-30T00:00:00Z",
+        last_finished_at: "2026-06-01",
+        next_run_at: "0",
+      },
+    })));
+
+    const task = await api.getTask("token", 203);
+    expect(task.startedAt).toBe("—");
+    expect(task.nextRunAt).toBeUndefined();
+    expect(task.activeProgress).toBeUndefined();
+    expect(task.hasActiveRun).toBeUndefined();
+    expect(task.createdAtIso).toBe("2026-06-01T00:00:00Z");
+    expect(task.lastRunAtIso).toBeUndefined();
+    expect(task.lastFinishedAtIso).toBeUndefined();
+    expect(task.nextRunAtIso).toBeUndefined();
+    expect(task.isRemoteNode).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: {
+        id: 204,
+        name: "active-local",
+        status: "running",
+        has_active_run: true,
+        progress: 42,
+        node_id: 1,
+        node: { id: 1, name: "local", host: "  " },
+        last_run_at: "2026-06-02T01:00:00Z",
+        next_run_at: "2026-06-03T01:00:00Z",
+      },
+    })));
+
+    const active = await api.getTask("token", 204);
+    expect(active.activeProgress).toBe(42);
+    expect(active.hasActiveRun).toBe(true);
+    expect(active.isRemoteNode).toBe(false);
+    expect(active.lastRunAtIso).toBe("2026-06-02T01:00:00Z");
+    expect(active.nextRunAtIso).toBe("2026-06-03T01:00:00Z");
+    expect(active.startedAt).not.toBe("—");
+    expect(active.nextRunAt).toBeTruthy();
+  });
+
+  it("maps active admission independently from samples and preserves archive omission", async () => {
+    const rows = [
+      { id: 1, status: "pending", has_active_run: true },
+      { id: 2, status: "success", has_active_run: true, progress: 0, archived_at: null },
+      { id: 3, status: "running", has_active_run: false, progress: 35, archived_at: "2026-06-01T00:00:00Z" },
+      { id: 4, status: "pending" },
+    ];
+    for (const row of rows) {
+      fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({ code: 0, message: "ok", data: row })));
+    }
+    const pending = await api.getTask("token", 1);
+    const zero = await api.getTask("token", 2);
+    const inactive = await api.getTask("token", 3);
+    const omitted = await api.getTask("token", 4);
+    expect(pending.hasActiveRun).toBe(true);
+    expect(pending.activeProgress).toBeUndefined();
+    expect(zero).toMatchObject({ hasActiveRun: true, activeProgress: 0, archived: false });
+    expect(inactive).toMatchObject({ hasActiveRun: false, archived: true });
+    expect(inactive.activeProgress).toBeUndefined();
+    expect(omitted.hasActiveRun).toBeUndefined();
+    expect(omitted.archived).toBeUndefined();
+  });
+
+  it("only infers legacy activity from a progress sample on reads", async () => {
+    const row = { id: 8, name: "legacy", status: "running", node_id: 1, revision: "20", progress: 0 };
+    fetchMock.mockResolvedValue(createMockResponse(200, JSON.stringify({ code: 0, message: "ok", data: row })));
+    expect((await api.getTask("token", 8)).hasActiveRun).toBe(true);
+    expect((await api.updateTask("token", 8, { expectedRevision: "19", name: "legacy" })).hasActiveRun).toBeUndefined();
+  });
+
+  it("returns strict succeededTaskIds and keeps total when results omit items or coerce types", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 200,
+      message: "ok",
+      data: {
+        total: 4,
+        success_count: 4,
+        results: [
+          { task_id: 10, run_id: 501, error: "" },
+          { task_id: 11, error: "任务已暂停" },
+          { task_id: 12, run_id: 0, error: "" },
+          { task_id: 13, run_id: true, error: "" },
+          { task_id: 14, run_id: "505", error: "" },
+          { task_id: 999, run_id: 600, error: "" },
+          { task_id: true, run_id: 601, error: "" },
+        ],
+      },
+    })));
+
+    const res = await createTaskBatchTriggerApi().batchTriggerTasks("token", [10, 11, 12, 13, 14, 15], "proof-1");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/tasks/batch-trigger", expect.objectContaining({
+      method: "POST",
+      headers: expect.objectContaining({ Authorization: "Bearer token", "X-Xirang-Step-Up": "proof-1" }),
+      body: JSON.stringify({ task_ids: [10, 11, 12, 13, 14, 15] }),
+    }));
+    expect(res).toEqual({
+      total: 6,
+      successCount: 1,
+      triggered: 1,
+      failed: 1,
+      unconfirmed: 4,
+      succeededTaskIds: [10],
+      results: [
+        { taskId: 10, runId: 501 },
+        { taskId: 11, error: "任务已暂停" },
+        { taskId: 12 },
+        { taskId: 13 },
+        { taskId: 14 },
+      ],
+    });
+  });
+
+  it("classifies 503 saved-but-schedule-sync-unavailable errors and rejects negative saved phrasing", () => {
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "任务配置已保存，但定时调度暂不可用")),
+    ).toBe(true);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "Task saved, schedule sync unavailable")),
+    ).toBe(true);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "unavailable", { data: { saved: true } })),
+    ).toBe(true);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "unavailable", { data: { schedule_sync_unavailable: true } })),
+    ).toBe(true);
+
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "Task not saved")),
+    ).toBe(false);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "Task could not be saved")),
+    ).toBe(false);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "Task wasn't saved")),
+    ).toBe(false);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "Task couldn't be saved")),
+    ).toBe(false);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "Changes are unsaved")),
+    ).toBe(false);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "任务未保存，请重试")),
+    ).toBe(false);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "任务未能保存")),
+    ).toBe(false);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(503, "Task saved", { data: { saved: false } })),
+    ).toBe(false);
+    expect(
+      isSavedScheduleSyncUnavailableError(new ApiError(500, "Task saved")),
+    ).toBe(false);
+  });
+});
+
+describe("getTasks multi-page snapshot detection", () => {
+  const fetchMock = vi.fn();
+  const api = createTasksApi();
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function rawTask(id: number) {
+    return {
+      id,
+      name: `task-${id}`,
+      status: "success",
+      revision: "100",
+      node_id: 1,
+      policy_id: 1,
+    };
+  }
+
+  it("marks multi-page offset pagination results without marking single-page results", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: [rawTask(1), rawTask(2)],
+      total: 2,
+      page: 1,
+      page_size: 100,
+    })));
+
+    const singlePage = await api.getTasks("token");
+    expect(singlePage).toHaveLength(2);
+    expect(isMultiPageTaskSnapshot(singlePage)).toBe(false);
+
+    const page1Items = Array.from({ length: 100 }, (_, index) => rawTask(index + 1));
+    fetchMock
+      .mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+        code: 0,
+        message: "ok",
+        data: page1Items,
+        total: 101,
+        page: 1,
+        page_size: 100,
+      })))
+      .mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+        code: 0,
+        message: "ok",
+        data: [],
+        total: 100,
+        page: 2,
+        page_size: 100,
+      })));
+
+    const multiPage = await api.getTasks("token");
+    expect(multiPage).toHaveLength(100);
+    expect(isMultiPageTaskSnapshot(multiPage)).toBe(true);
   });
 });

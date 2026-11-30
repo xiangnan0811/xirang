@@ -170,6 +170,7 @@ vi.mock("@/lib/api/client", () => ({
     }
   },
 }));
+vi.mock("@/lib/api/task-failure-summary-api", () => ({ getTaskFailureSummary: mockGetTaskFailureSummary }));
 
 // Used by AlertEscalationTimeline rendered inside alert detail; default to
 // empty so nothing renders by default.

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
@@ -355,7 +356,7 @@ func TestTaskGetResponseUsesSafePolicyProjectionWithoutMutatingRows(t *testing.T
 		t.Fatalf("伪造错节点运行记录失败: %v", err)
 	}
 
-	router := gin.New()
+	router := withAdminRole(gin.New())
 	handler := NewTaskHandler(db, nil)
 	router.GET("/tasks/:id", handler.Get)
 
@@ -2257,5 +2258,489 @@ func TestTaskReadLatestOrdinaryRunCurrentNodeSQLitePostgres(t *testing.T) {
 				t.Fatalf("moved task metadata: %+v", moved.Data)
 			}
 		})
+	}
+}
+
+func TestTaskListExcludesArchivedWhileRetainingHistory(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTaskHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}, &model.TaskLog{}); err != nil {
+		t.Fatal(err)
+	}
+	node := model.Node{Name: "archive-list-node", Host: "10.0.20.1", Username: "root", AuthType: "key", BackupDir: "archive-list"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	archivedAt := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	liveTask := model.Task{Name: "live-task-alpha", NodeID: node.ID, ExecutorType: "command", Command: "true", Status: "pending"}
+	archivedTask := model.Task{Name: "archived-task-beta", NodeID: node.ID, ExecutorType: "command", Command: "true", Status: "success", ArchivedAt: &archivedAt}
+	if err := db.Create(&liveTask).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&archivedTask).Error; err != nil {
+		t.Fatal(err)
+	}
+	run := model.TaskRun{TaskID: archivedTask.ID, NodeIDSnapshot: node.ID, TriggerType: "manual", Status: "success"}
+	if err := db.Create(&run).Error; err != nil {
+		t.Fatal(err)
+	}
+	logEntry := model.TaskLog{TaskID: archivedTask.ID, TaskRunID: &run.ID, Level: "info", Message: "archived run log"}
+	if err := db.Create(&logEntry).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	taskHandler := NewTaskHandler(db, nil)
+	taskRunHandler := NewTaskRunHandler(db)
+	r := withAdminRole(gin.New())
+	r.GET("/tasks", taskHandler.List)
+	r.GET("/tasks/:id", taskHandler.Get)
+	r.GET("/tasks/:id/logs", taskHandler.Logs)
+	r.GET("/tasks/:id/runs", taskRunHandler.ListByTask)
+
+	// 1. Default list excludes archived tasks in both total and rows.
+	resp := httptest.NewRecorder()
+	r.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/tasks", nil))
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET /tasks status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	var listPayload struct {
+		Total int64        `json:"total"`
+		Data  []model.Task `json:"data"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &listPayload); err != nil {
+		t.Fatal(err)
+	}
+	if listPayload.Total != 1 || len(listPayload.Data) != 1 || listPayload.Data[0].ID != liveTask.ID {
+		t.Fatalf("GET /tasks returned archived task: total=%d data=%+v", listPayload.Total, listPayload.Data)
+	}
+
+	// 2. Keyword search (with OR conditions) must still exclude archived tasks.
+	kwResp := httptest.NewRecorder()
+	r.ServeHTTP(kwResp, httptest.NewRequest(http.MethodGet, "/tasks?keyword=archived-task-beta", nil))
+	if kwResp.Code != http.StatusOK {
+		t.Fatalf("GET /tasks keyword status=%d body=%s", kwResp.Code, kwResp.Body.String())
+	}
+	var kwPayload struct {
+		Total int64        `json:"total"`
+		Data  []model.Task `json:"data"`
+	}
+	if err := json.Unmarshal(kwResp.Body.Bytes(), &kwPayload); err != nil {
+		t.Fatal(err)
+	}
+	if kwPayload.Total != 0 || len(kwPayload.Data) != 0 {
+		t.Fatalf("GET /tasks keyword leaked archived task: total=%d data=%+v", kwPayload.Total, kwPayload.Data)
+	}
+
+	// 3. Get, Logs, and TaskRunHandler.ListByTask must still retain archived task history.
+	getResp := httptest.NewRecorder()
+	r.ServeHTTP(getResp, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks/%d", archivedTask.ID), nil))
+	if getResp.Code != http.StatusOK {
+		t.Fatalf("GET archived task status=%d body=%s", getResp.Code, getResp.Body.String())
+	}
+	logsResp := httptest.NewRecorder()
+	r.ServeHTTP(logsResp, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks/%d/logs", archivedTask.ID), nil))
+	if logsResp.Code != http.StatusOK || !strings.Contains(logsResp.Body.String(), "archived run log") {
+		t.Fatalf("GET archived task logs status=%d body=%s", logsResp.Code, logsResp.Body.String())
+	}
+	runsResp := httptest.NewRecorder()
+	r.ServeHTTP(runsResp, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks/%d/runs", archivedTask.ID), nil))
+	if runsResp.Code != http.StatusOK || !strings.Contains(runsResp.Body.String(), fmt.Sprintf(`"id":%d`, run.ID)) {
+		t.Fatalf("GET archived task runs status=%d body=%s", runsResp.Code, runsResp.Body.String())
+	}
+}
+
+func TestTaskCreateCronSpecSemantics(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTaskHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}); err != nil {
+		t.Fatal(err)
+	}
+	node := model.Node{Name: "cron-create-node", Host: "10.0.21.1", Username: "root", AuthType: "key", BackupDir: "cron-create"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	policy := model.Policy{Name: "cron-policy", SourcePath: "/data/src", TargetPath: "/backup", CronSpec: "0 * * * *", Enabled: true}
+	if err := model.CreatePolicyWithExplicitValues(db, &policy, model.PolicyCreateExplicitColumns()...); err != nil {
+		t.Fatal(err)
+	}
+	upstream := model.Task{Name: "upstream-task", NodeID: node.ID, ExecutorType: "command", Command: "true", Status: "pending"}
+	if err := db.Create(&upstream).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewTaskHandler(db, nil)
+	r := withAdminRole(gin.New())
+	r.POST("/tasks", handler.Create)
+
+	create := func(body string) (int, model.Task, string) {
+		req := httptest.NewRequest(http.MethodPost, "/tasks", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		r.ServeHTTP(resp, req)
+		var out struct {
+			Data model.Task `json:"data"`
+		}
+		_ = json.Unmarshal(resp.Body.Bytes(), &out)
+		var persisted model.Task
+		if out.Data.ID != 0 {
+			_ = db.First(&persisted, out.Data.ID).Error
+		}
+		return resp.Code, persisted, resp.Body.String()
+	}
+
+	// 1. Explicit empty cron_spec with policy -> manual task, CronOverride=true, does not hydrate policy cron.
+	code, manualTask, body := create(fmt.Sprintf(`{"name":"manual-under-policy","node_id":%d,"policy_id":%d,"executor_type":"command","command":"true","cron_spec":""}`, node.ID, policy.ID))
+	if code != http.StatusCreated || manualTask.CronSpec != "" || !manualTask.CronOverride {
+		t.Fatalf("explicit empty cron_spec code=%d task=%+v body=%s", code, manualTask, body)
+	}
+
+	// 2. Explicit non-empty cron_spec with policy -> custom cron, CronOverride=true.
+	code, customTask, body := create(fmt.Sprintf(`{"name":"custom-under-policy","node_id":%d,"policy_id":%d,"executor_type":"command","command":"true","cron_spec":"*/15 * * * *"}`, node.ID, policy.ID))
+	if code != http.StatusCreated || customTask.CronSpec != "*/15 * * * *" || !customTask.CronOverride {
+		t.Fatalf("explicit custom cron_spec code=%d task=%+v body=%s", code, customTask, body)
+	}
+
+	// 3. Omitted cron_spec with depends_on_task_id and policy -> does NOT inherit policy cron, succeeds.
+	code, childTask, body := create(fmt.Sprintf(`{"name":"chain-child-under-policy","node_id":%d,"policy_id":%d,"depends_on_task_id":%d,"executor_type":"command","command":"true"}`, node.ID, policy.ID, upstream.ID))
+	if code != http.StatusCreated || childTask.CronSpec != "" || childTask.CronOverride {
+		t.Fatalf("chain subtask omitted cron_spec code=%d task=%+v body=%s", code, childTask, body)
+	}
+
+	// 4. Omitted cron_spec without depends_on_task_id and with policy -> inherits policy cron, CronOverride=false.
+	code, inheritedTask, body := create(fmt.Sprintf(`{"name":"inherited-under-policy","node_id":%d,"policy_id":%d,"executor_type":"command","command":"true"}`, node.ID, policy.ID))
+	if code != http.StatusCreated || inheritedTask.CronSpec != "0 * * * *" || inheritedTask.CronOverride {
+		t.Fatalf("inherited cron_spec code=%d task=%+v body=%s", code, inheritedTask, body)
+	}
+}
+
+type pauseRestoreMockRunner struct {
+	mockTaskRunner
+	pauseErr      error
+	restoreCalls  int
+	restoreTarget string
+}
+
+func (m *pauseRestoreMockRunner) Pause(taskID uint, cancelRunning bool) error {
+	return m.pauseErr
+}
+
+func (m *pauseRestoreMockRunner) TriggerRestore(taskID uint, targetPath string) (uint, error) {
+	m.restoreCalls++
+	m.restoreTarget = targetPath
+	return 77, nil
+}
+
+func TestTaskPauseSurfacesErrorAndRestoreRejectsInvalidJSON(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTaskHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.CredentialAuditEvent{}); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &pauseRestoreMockRunner{pauseErr: fmt.Errorf("private details: %w", taskPkg.ErrPauseCancellationConflict)}
+	handler := NewTaskHandler(db, runner)
+	r := withAdminRole(gin.New())
+	r.POST("/tasks/:id/pause", handler.Pause)
+	r.POST("/tasks/:id/restore", handler.Restore)
+
+	pauseReq := httptest.NewRequest(http.MethodPost, "/tasks/1/pause", strings.NewReader(`{"cancel_running":true}`))
+	pauseReq.Header.Set("Content-Type", "application/json")
+	pauseResp := httptest.NewRecorder()
+	r.ServeHTTP(pauseResp, pauseReq)
+	if pauseResp.Code != http.StatusConflict || !strings.Contains(pauseResp.Body.String(), "任务已暂停") || strings.Contains(pauseResp.Body.String(), "private details") {
+		t.Fatalf("pause error status=%d body=%s", pauseResp.Code, pauseResp.Body.String())
+	}
+
+	// Restore: invalid JSON / unknown fields / trailing JSON / null / duplicate keys / case variants must return 400 and never invoke TriggerRestore.
+	for _, badBody := range []string{
+		`{invalid`,
+		`{"unknown_field":true}`,
+		`{"target_path":"/a"}{}`,
+		`null`,
+		`{"target_path":123}`,
+		`{"target_path":null}`,
+		`{"target_path":"/a","target_path":"/b"}`,
+		`{"Target_Path":"/a"}`,
+		"\u00a0{}\u00a0",
+		`[]`,
+		`{"target_path":"/\ud800"}`,
+		`{"target_path":"/\udc00"}`,
+		"{\"target_path\":\"/" + string([]byte{0xff}) + "\"}",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/tasks/1/restore", strings.NewReader(badBody))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		r.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("restore bad body %q status=%d body=%s, want 400", badBody, resp.Code, resp.Body.String())
+		}
+	}
+	if runner.restoreCalls != 0 {
+		t.Fatalf("TriggerRestore invoked %d times on invalid JSON", runner.restoreCalls)
+	}
+
+	// Restore: empty body succeeds with default empty target_path.
+	emptyResp := httptest.NewRecorder()
+	r.ServeHTTP(emptyResp, httptest.NewRequest(http.MethodPost, "/tasks/1/restore", nil))
+	if emptyResp.Code != http.StatusOK || runner.restoreCalls != 1 || runner.restoreTarget != "" {
+		t.Fatalf("restore empty body status=%d calls=%d target=%q body=%s", emptyResp.Code, runner.restoreCalls, runner.restoreTarget, emptyResp.Body.String())
+	}
+
+	// Restore: valid custom target_path succeeds.
+	customReq := httptest.NewRequest(http.MethodPost, "/tasks/1/restore", strings.NewReader(`{"target_path":"/restore/custom"}`))
+	customReq.Header.Set("Content-Type", "application/json")
+	customResp := httptest.NewRecorder()
+	r.ServeHTTP(customResp, customReq)
+	if customResp.Code != http.StatusOK || runner.restoreCalls != 2 || runner.restoreTarget != "/restore/custom" {
+		t.Fatalf("restore custom body status=%d calls=%d target=%q body=%s", customResp.Code, runner.restoreCalls, runner.restoreTarget, customResp.Body.String())
+	}
+	for _, tc := range []struct{ body, target string }{
+		{`{"target_path":"/�"}`, "/�"},
+		{`{"target_path":"/\ufffd"}`, "/�"},
+		{`{"target_path":"/\ud83d\ude00"}`, "/😀"},
+		{`{"target_path":"/\\ud800"}`, `/\ud800`},
+	} {
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/tasks/1/restore", strings.NewReader(tc.body)))
+		if response.Code != http.StatusOK || runner.restoreTarget != tc.target {
+			t.Errorf("body=%s status=%d target=%q", tc.body, response.Code, runner.restoreTarget)
+		}
+	}
+}
+
+type taskHandlerSnapshotTxStub struct {
+	TaskRsyncVersioningService
+	txCalls        int
+	nonTxCalls     int
+	forceWrongRev  bool
+	expectedTaskID uint
+}
+
+func (s *taskHandlerSnapshotTxStub) RsyncVersioningSummary(ctx context.Context, taskID uint) (backupasset.RsyncVersioningSummary, error) {
+	s.nonTxCalls++
+	return backupasset.RsyncVersioningSummary{
+		Mode:               backupasset.PublicationLegacyMutable,
+		State:              backupasset.RsyncVersioningLegacy,
+		ReasonCode:         backupasset.RsyncVersioningReasonLegacy,
+		CapabilityRevision: 1,
+	}, nil
+}
+
+func (s *taskHandlerSnapshotTxStub) RsyncVersioningSummaryTx(ctx context.Context, db *gorm.DB, taskID uint) (backupasset.RsyncVersioningSummary, error) {
+	s.txCalls++
+	if db == nil {
+		return backupasset.RsyncVersioningSummary{}, errors.New("expected non-nil snapshot tx")
+	}
+	var taskEntity model.Task
+	if err := db.WithContext(ctx).First(&taskEntity, taskID).Error; err != nil {
+		return backupasset.RsyncVersioningSummary{}, err
+	}
+	rev := taskPkg.TaskRevision(taskEntity)
+	if s.forceWrongRev {
+		rev = "999999999999999999"
+	}
+	return backupasset.RsyncVersioningSummary{
+		Mode:                     backupasset.PublicationLegacyMutable,
+		State:                    backupasset.RsyncVersioningLegacy,
+		ReasonCode:               backupasset.RsyncVersioningReasonLegacy,
+		TaskRevision:             rev,
+		CapabilityRevision:       1,
+		LocalVersioningSupported: true,
+	}, nil
+}
+
+func TestTaskHandlerListAndGetUseConsistentSnapshotTxForVersioningSummary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTaskHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}); err != nil {
+		t.Fatal(err)
+	}
+	node := model.Node{Name: "snap-node", Host: "", Username: "root", AuthType: "key", BackupDir: "/var/backups/snap"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	taskEntity := model.Task{
+		Name: "snap-rsync", NodeID: node.ID, ExecutorType: "rsync",
+		RsyncSource: "/src", RsyncTarget: "/dst", Status: string(taskPkg.StatusPending), Enabled: true,
+	}
+	if err := db.Create(&taskEntity).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	stub := &taskHandlerSnapshotTxStub{expectedTaskID: taskEntity.ID}
+	handler := NewTaskHandler(db, nil)
+	handler.rsyncVersioning = stub
+	r := withAdminRole(gin.New())
+	r.GET("/tasks", handler.List)
+	r.GET("/tasks/:id", handler.Get)
+
+	listResp := httptest.NewRecorder()
+	r.ServeHTTP(listResp, httptest.NewRequest(http.MethodGet, "/tasks", nil))
+	if listResp.Code != http.StatusOK {
+		t.Fatalf("GET /tasks status=%d body=%s", listResp.Code, listResp.Body.String())
+	}
+	var listEnvelope struct {
+		Data []taskResponse `json:"data"`
+	}
+	if err := json.Unmarshal(listResp.Body.Bytes(), &listEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	if len(listEnvelope.Data) != 1 || listEnvelope.Data[0].RsyncPublication == nil ||
+		listEnvelope.Data[0].RsyncPublication.State != backupasset.RsyncVersioningLegacy ||
+		listEnvelope.Data[0].RsyncPublication.TaskRevision != listEnvelope.Data[0].Revision {
+		t.Fatalf("unexpected list response=%+v", listEnvelope.Data)
+	}
+	if stub.txCalls != 1 || stub.nonTxCalls != 0 {
+		t.Fatalf("expected List to use RsyncVersioningSummaryTx once, got txCalls=%d nonTxCalls=%d", stub.txCalls, stub.nonTxCalls)
+	}
+
+	// Simulate mismatched TaskRevision between task query and versioning summary: must degrade to blocked with task's Revision.
+	stub.forceWrongRev = true
+	getResp := httptest.NewRecorder()
+	r.ServeHTTP(getResp, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks/%d", taskEntity.ID), nil))
+	if getResp.Code != http.StatusOK {
+		t.Fatalf("GET /tasks/:id status=%d body=%s", getResp.Code, getResp.Body.String())
+	}
+	var getEnvelope struct {
+		Data taskResponse `json:"data"`
+	}
+	if err := json.Unmarshal(getResp.Body.Bytes(), &getEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	if getEnvelope.Data.RsyncPublication == nil ||
+		getEnvelope.Data.RsyncPublication.State != backupasset.RsyncVersioningBlocked ||
+		getEnvelope.Data.RsyncPublication.TaskRevision != getEnvelope.Data.Revision {
+		t.Fatalf("expected revision mismatch to degrade to blocked with task revision, got %+v", getEnvelope.Data.RsyncPublication)
+	}
+	if stub.txCalls != 2 || stub.nonTxCalls != 0 {
+		t.Fatalf("expected Get to use RsyncVersioningSummaryTx, got txCalls=%d nonTxCalls=%d", stub.txCalls, stub.nonTxCalls)
+	}
+}
+
+func TestTaskHandlerGetEnforcesSnapshotOwnershipInsideTransaction(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTaskHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.Node{}, &model.NodeOwner{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}); err != nil {
+		t.Fatal(err)
+	}
+	ownedNode := model.Node{Name: "owned-node", Host: "", Username: "root", AuthType: "key", BackupDir: "/var/backups/owned"}
+	otherNode := model.Node{Name: "other-node", Host: "", Username: "root", AuthType: "key", BackupDir: "/var/backups/other"}
+	if err := db.Create(&ownedNode).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&otherNode).Error; err != nil {
+		t.Fatal(err)
+	}
+	const operatorUserID uint = 42
+	if err := db.Create(&model.NodeOwner{NodeID: ownedNode.ID, UserID: operatorUserID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	ownedTask := model.Task{Name: "owned-task", NodeID: ownedNode.ID, ExecutorType: "command", Command: "true", Status: "pending", Enabled: true}
+	otherTask := model.Task{Name: "other-task", NodeID: otherNode.ID, ExecutorType: "command", Command: "true", Status: "pending", Enabled: true}
+	if err := db.Create(&ownedTask).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&otherTask).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewTaskHandler(db, nil)
+
+	// 1. Unknown/empty role is denied fail-closed with 403.
+	noRoleRouter := gin.New()
+	noRoleRouter.GET("/tasks/:id", handler.Get)
+	noRoleResp := httptest.NewRecorder()
+	noRoleRouter.ServeHTTP(noRoleResp, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks/%d", ownedTask.ID), nil))
+	if noRoleResp.Code != http.StatusForbidden {
+		t.Fatalf("GET /tasks/:id without role status=%d, want 403", noRoleResp.Code)
+	}
+
+	// 2. Operator can fetch owned task, while task on unowned node is blocked from the same snapshot tx.
+	opRouter := gin.New()
+	opRouter.Use(func(c *gin.Context) {
+		c.Set(middleware.CtxRole, "operator")
+		c.Set(middleware.CtxUserID, operatorUserID)
+		c.Next()
+	})
+	opRouter.GET("/tasks/:id", handler.Get)
+
+	ownedResp := httptest.NewRecorder()
+	opRouter.ServeHTTP(ownedResp, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks/%d", ownedTask.ID), nil))
+	if ownedResp.Code != http.StatusOK {
+		t.Fatalf("operator owned GET status=%d body=%s", ownedResp.Code, ownedResp.Body.String())
+	}
+	otherResp := httptest.NewRecorder()
+	opRouter.ServeHTTP(otherResp, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks/%d", otherTask.ID), nil))
+	if otherResp.Code != http.StatusForbidden {
+		t.Fatalf("operator unowned GET status=%d body=%s, want 403", otherResp.Code, otherResp.Body.String())
+	}
+}
+
+func TestTaskHandlerListAndGetDoNotBlockOnSQLiteImmediateWriterLock(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dsn := t.TempDir() + "/wal-contention.db?_journal_mode=WAL&_busy_timeout=50&_txlock=immediate"
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(4)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	if err := db.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}); err != nil {
+		t.Fatal(err)
+	}
+	node := model.Node{Name: "wal-node", Host: "", Username: "root", AuthType: "key", BackupDir: "/var/backups/wal"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	taskEntity := model.Task{
+		Name: "wal-task", NodeID: node.ID, ExecutorType: "command",
+		Command: "true", Status: "pending", Enabled: true,
+	}
+	if err := db.Create(&taskEntity).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an active BEGIN IMMEDIATE writer transaction on a separate connection.
+	writerDB, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writerSQLDB, err := writerDB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writerSQLDB.Close() })
+	writerConn, err := writerSQLDB.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writerConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = writerConn.ExecContext(context.Background(), "ROLLBACK")
+		_ = writerConn.Close()
+	}()
+
+	handler := NewTaskHandler(db, nil)
+	r := withAdminRole(gin.New())
+	r.GET("/tasks", handler.List)
+	r.GET("/tasks/:id", handler.Get)
+
+	listResp := httptest.NewRecorder()
+	r.ServeHTTP(listResp, httptest.NewRequest(http.MethodGet, "/tasks", nil))
+	if listResp.Code != http.StatusOK {
+		t.Fatalf("GET /tasks blocked or failed under writer lock: status=%d body=%s", listResp.Code, listResp.Body.String())
+	}
+
+	getResp := httptest.NewRecorder()
+	r.ServeHTTP(getResp, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks/%d", taskEntity.ID), nil))
+	if getResp.Code != http.StatusOK {
+		t.Fatalf("GET /tasks/:id blocked or failed under writer lock: status=%d body=%s", getResp.Code, getResp.Body.String())
 	}
 }

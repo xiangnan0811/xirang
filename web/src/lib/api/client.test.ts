@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "./client";
 import { ApiError, AuthTransitionRejectedError, beginAuthTransitionBarrier, buildLoginRedirectPath, bumpAuthSessionGeneration, clearAuthTransitionBarrier, dismissTOTPActivationFailure, fetchWithFallback, isCredentialGrantRequiredError, isStepUpRequiredError, normalizeRedirectTarget, releaseAuthTransitionBarrier, request, requestStream } from "./core";
 import { saveStepUpProof, STEP_UP_ACTIONS } from "@/lib/step-up-storage";
+import type * as TaskRunsModule from "./task-runs-api";
 
 function createMockResponse(status = 200, body = "") {
   return {
@@ -50,6 +51,159 @@ describe("apiClient ID 解析", () => {
     await expect(apiClient.deleteIntegration("token-3", "int-abc")).rejects.toThrow(
       "无效的 int ID"
     );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("deferred anomaly reads", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["event list", () => apiClient.listAnomalyEvents("old-token")],
+    ["node list", () => apiClient.listNodeAnomalyEvents("old-token", 7)],
+  ] as const)("does not dispatch a stale %s after the session changes", async (_name, start) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = start();
+    bumpAuthSessionGeneration();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not dispatch an aborted anomaly read", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    const pending = apiClient.listAnomalyEvents("token", {}, { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("deferred task run reads", () => {
+  afterEach(() => {
+    vi.doUnmock("./task-runs-api");
+    vi.resetModules();
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
+  });
+
+  it.each(["session change", "same-token ABA", "transition", "abort"] as const)(
+    "does not dispatch any read after %s while the module is loading",
+    async (scenario) => {
+      vi.resetModules();
+      // Node 20 lacks Promise.withResolvers; hold the real dynamic import open explicitly.
+      let releaseModule!: () => void;
+      let moduleStarted!: () => void;
+      const moduleGate = new Promise<void>((resolve) => { releaseModule = resolve; });
+      const started = new Promise<void>((resolve) => { moduleStarted = resolve; });
+      vi.doMock("./task-runs-api", async (importOriginal) => {
+        moduleStarted();
+        await moduleGate;
+        return importOriginal<typeof TaskRunsModule>();
+      });
+      // Fresh imports are required to exercise the real proxy's lazy module boundary.
+      const { apiClient: client } = await import("./client");
+      const auth = await import("./core");
+      const fetchMock = vi.fn().mockResolvedValue(createMockResponse(401, '{"code":401,"message":"expired"}'));
+      vi.stubGlobal("fetch", fetchMock);
+      sessionStorage.setItem("xirang-auth-token", "token-a");
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      const reads = Promise.allSettled([
+        client.getTaskRuns("token-a", 7, options),
+        client.getTaskRun("token-a", 8, options),
+        client.getTaskRunLogs("token-a", 8, options),
+      ]);
+      await started;
+      if (scenario === "session change" || scenario === "same-token ABA") {
+        sessionStorage.setItem("xirang-auth-token", "token-b");
+        auth.bumpAuthSessionGeneration();
+        if (scenario === "same-token ABA") {
+          sessionStorage.setItem("xirang-auth-token", "token-a");
+          auth.bumpAuthSessionGeneration();
+        }
+      } else if (scenario === "transition") {
+        auth.beginAuthTransitionBarrier();
+      } else {
+        controller.abort();
+      }
+      releaseModule();
+      const results = await reads;
+      for (const result of results) {
+        expect(result.status).toBe("rejected");
+        if (result.status === "rejected") {
+          expect(result.reason).toMatchObject({ name: scenario === "transition" ? "AuthTransitionRejectedError" : "AbortError" });
+        }
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem("xirang-auth-token")).toBe(scenario === "session change" ? "token-b" : "token-a");
+      auth.clearAuthTransitionBarrier();
+    },
+  );
+
+  it("dispatches current reads through the shared lazy module with their options", async () => {
+    vi.resetModules();
+    const moduleFactory = vi.fn(async (importOriginal: () => Promise<typeof TaskRunsModule>) => importOriginal());
+    vi.doMock("./task-runs-api", moduleFactory);
+    // A fresh client is needed to observe its production lazy-load latch.
+    const { apiClient: client } = await import("./client");
+    const fetchMock = vi.fn(async (url: string) => {
+      const data = url.includes("/tasks/7/runs")
+        ? { code: 0, message: "ok", data: [], total: 0, page: 2, page_size: 10 }
+        : url.includes("/logs")
+          ? { code: 0, message: "ok", data: [] }
+          : { code: 0, message: "ok", data: { id: 8, task_id: 7, trigger_type: "manual", status: "pending" } };
+      return createMockResponse(200, JSON.stringify(data));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    const [runs, run, logs] = await Promise.all([
+      client.getTaskRuns("token-a", 7, { page: 2, pageSize: 10, status: "pending", signal: controller.signal }),
+      client.getTaskRun("token-a", 8, { signal: controller.signal }),
+      client.getTaskRunLogs("token-a", 8, { beforeId: 4, limit: 3, level: "warn", signal: controller.signal }),
+    ]);
+    expect(runs).toEqual({ items: [], total: 0, page: 2, pageSize: 10 });
+    expect(run).toMatchObject({ id: 8, taskId: 7 });
+    expect(logs).toEqual([]);
+    expect(moduleFactory).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/tasks/7/runs?page=2&page_size=10&status=pending",
+      "/api/v1/task-runs/8",
+      "/api/v1/task-runs/8/logs?before_id=4&limit=3&level=warn",
+    ]);
+    for (const [, init] of fetchMock.mock.calls as unknown as [string, RequestInit][]) {
+      expect(init.signal).toBe(controller.signal);
+      expect(init.headers).toMatchObject({ Authorization: "Bearer token-a" });
+    }
+  });
+
+  it("rejects an active transition and an already aborted signal before loading", async () => {
+    vi.resetModules();
+    const moduleFactory = vi.fn();
+    vi.doMock("./task-runs-api", moduleFactory);
+    // Fresh imports isolate the lazy module and its auth state for this boundary test.
+    const { apiClient: client } = await import("./client");
+    const auth = await import("./core");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    auth.beginAuthTransitionBarrier();
+    const transitionReads = await Promise.allSettled([
+      client.getTaskRuns("token", 7), client.getTaskRun("token", 8), client.getTaskRunLogs("token", 8),
+    ]);
+    expect(transitionReads.every((result) => result.status === "rejected" && result.reason.name === "AuthTransitionRejectedError")).toBe(true);
+    auth.clearAuthTransitionBarrier();
+    const controller = new AbortController();
+    controller.abort();
+    const options = { signal: controller.signal };
+    const abortedReads = await Promise.allSettled([
+      client.getTaskRuns("token", 7, options), client.getTaskRun("token", 8, options), client.getTaskRunLogs("token", 8, options),
+    ]);
+    expect(abortedReads.every((result) => result.status === "rejected" && result.reason.name === "AbortError")).toBe(true);
+    expect(moduleFactory).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

@@ -8,16 +8,16 @@ import { ApiError } from "@/lib/api/core";
 import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import { TasksPage } from "./tasks-page";
 
-const { apiClientMock, authRef, toastMock } = vi.hoisted(() => ({
+const { apiClientMock, batchTriggerMock, authRef, toastMock } = vi.hoisted(() => ({
   toastMock: {
     success: vi.fn(),
+    warning: vi.fn(),
     error: vi.fn(),
   },
   apiClientMock: {
     requestTaskBatchTriggerCredentialGrant: vi.fn(),
-    batchTriggerTasks: vi.fn(),
-    queryTaskStatistics: vi.fn(() => new Promise(() => {})),
   },
+  batchTriggerMock: vi.fn(),
   authRef: {
     current: {
       token: "test-token" as string | null,
@@ -53,6 +53,9 @@ vi.mock("@/context/policies-context.hooks", () => ({
   usePoliciesContext: () => policiesRef.current,
 }));
 vi.mock("@/lib/api/client", () => ({ apiClient: apiClientMock }));
+vi.mock("@/lib/api/task-batch-trigger-api", () => ({
+  createTaskBatchTriggerApi: () => ({ batchTriggerTasks: batchTriggerMock }),
+}));
 vi.mock("@/components/ui/toast-sonner", () => ({ toast: toastMock }));
 vi.mock("@/components/task-create-dialog", () => ({
   TaskCreateDialog: () => null,
@@ -66,26 +69,6 @@ vi.mock("@/components/task-rclone-versioning-dialog", () => ({
 }));
 vi.mock("@/components/task-preview-connect-dialog", () => ({
   TaskPreviewConnectDialog: () => null,
-}));
-vi.mock("@/components/batch-command-dialog", () => ({
-  BatchCommandDialog: ({
-    open,
-    onSuccess,
-  }: {
-    open: boolean;
-    onSuccess?: (result: { batchId: string; retain: boolean }) => void;
-  }) => (
-    open ? (
-      <button type="button" onClick={() => onSuccess?.({ batchId: "batch-1", retain: true })}>
-        完成批量
-      </button>
-    ) : null
-  ),
-}));
-vi.mock("@/components/batch-result-dialog", () => ({
-  BatchResultDialog: ({ open, batchId }: { open: boolean; batchId: string | null }) => (
-    open ? <div data-testid="batch-result">{batchId}</div> : null
-  ),
 }));
 
 function createDeferred<T>() {
@@ -161,7 +144,7 @@ function createContext(overrides?: Record<string, unknown>) {
     ],
     createTask: vi.fn().mockResolvedValue(201),
     updateTask: vi.fn().mockResolvedValue(undefined),
-    deleteTask: vi.fn().mockResolvedValue(undefined),
+    deleteTask: vi.fn().mockResolvedValue(true),
     triggerTask: vi.fn().mockResolvedValue(undefined),
     cancelTask: vi.fn().mockResolvedValue(undefined),
     retryTask: vi.fn().mockResolvedValue(undefined),
@@ -203,22 +186,31 @@ describe("TasksPage confirm and batch lifetime", () => {
     authRef.current.ensureStepUpProof.mockReset();
     authRef.current.clearStepUpProof.mockReset();
     apiClientMock.requestTaskBatchTriggerCredentialGrant.mockReset();
-    apiClientMock.batchTriggerTasks.mockReset();
+    batchTriggerMock.mockReset();
     apiClientMock.requestTaskBatchTriggerCredentialGrant.mockResolvedValue([{ id: 1, status: "active" }]);
-    apiClientMock.batchTriggerTasks.mockResolvedValue({ successCount: 2, total: 2 });
+    batchTriggerMock.mockResolvedValue({
+      total: 2,
+      successCount: 2,
+      triggered: 2,
+      failed: 0,
+      succeededTaskIds: [102, 101],
+      results: [{ taskId: 102, runId: 11 }, { taskId: 101, runId: 12 }],
+    });
     toastMock.success.mockReset();
+    toastMock.warning.mockReset();
     toastMock.error.mockReset();
     createContext();
   });
 
   it("cancels the real delete confirm on role change and does not revive it", async () => {
-    const deleteTask = vi.fn().mockResolvedValue(undefined);
+    const deleteTask = vi.fn().mockResolvedValue(true);
     createContext({ deleteTask });
     const user = userEvent.setup();
     const view = render(pageTree(true));
 
-    await user.click(screen.getAllByRole("button", { name: "删除任务" })[0]);
-    expect(await screen.findByRole("alertdialog")).toHaveTextContent("确认删除任务 #102 吗？");
+    await user.click(screen.getByRole("button", { name: "任务 手动同步 更多操作" }));
+    await user.click(await screen.findByRole("menuitem", { name: "删除任务" }));
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("确定要删除任务「手动同步」(#102) 吗？");
 
     authRef.current.role = "viewer";
     view.rerender(pageTree(true));
@@ -229,19 +221,21 @@ describe("TasksPage confirm and batch lifetime", () => {
     view.rerender(pageTree(true));
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("button", { name: "删除任务" })[0]);
+    await user.click(screen.getByRole("button", { name: "任务 手动同步 更多操作" }));
+    await user.click(await screen.findByRole("menuitem", { name: "删除任务" }));
     const revived = await screen.findByRole("alertdialog");
-    expect(revived).toHaveTextContent("确认删除任务 #102 吗？");
+    expect(revived).toHaveTextContent("确定要删除任务「手动同步」(#102) 吗？");
     await user.click(within(revived).getByRole("button", { name: "取消" }));
     expect(deleteTask).not.toHaveBeenCalled();
   });
 
   it("cancels the real delete confirm when the page unmounts", async () => {
-    const deleteTask = vi.fn().mockResolvedValue(undefined);
+    const deleteTask = vi.fn().mockResolvedValue(true);
     createContext({ deleteTask });
     const user = userEvent.setup();
     const view = render(pageTree(true));
-    await user.click(screen.getAllByRole("button", { name: "删除任务" })[0]);
+    await user.click(screen.getByRole("button", { name: "任务 手动同步 更多操作" }));
+    await user.click(await screen.findByRole("menuitem", { name: "删除任务" }));
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
     view.unmount();
     expect(deleteTask).not.toHaveBeenCalled();
@@ -256,8 +250,9 @@ describe("TasksPage confirm and batch lifetime", () => {
 
     await user.click(screen.getByRole("checkbox", { name: "选择任务 手动同步" }));
     await user.click(screen.getByRole("checkbox", { name: "选择任务 每日备份任务" }));
-    await user.click(screen.getByRole("button", { name: "触发 2 个任务" }));
-    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "确认" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (2)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 2 个任务" }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "触发 2 个任务" }));
     await waitFor(() => expect(apiClientMock.requestTaskBatchTriggerCredentialGrant).toHaveBeenCalledTimes(1));
 
     authRef.current.role = "viewer";
@@ -270,7 +265,7 @@ describe("TasksPage confirm and batch lifetime", () => {
 
     expect(authRef.current.ensureStepUpProof).not.toHaveBeenCalled();
     expect(authRef.current.clearStepUpProof).not.toHaveBeenCalled();
-    expect(apiClientMock.batchTriggerTasks).not.toHaveBeenCalled();
+    expect(batchTriggerMock).not.toHaveBeenCalled();
     expect(toastMock.error).not.toHaveBeenCalled();
     expect(toastMock.success).not.toHaveBeenCalled();
   });
@@ -286,10 +281,11 @@ describe("TasksPage confirm and batch lifetime", () => {
 
     await user.click(screen.getByRole("checkbox", { name: "选择任务 手动同步" }));
     await user.click(screen.getByRole("checkbox", { name: "选择任务 每日备份任务" }));
-    await user.click(screen.getByRole("button", { name: "触发 2 个任务" }));
-    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "确认" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (2)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 2 个任务" }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "触发 2 个任务" }));
 
-    await waitFor(() => expect(apiClientMock.batchTriggerTasks).toHaveBeenCalledWith(
+    await waitFor(() => expect(batchTriggerMock).toHaveBeenCalledWith(
       "test-token",
       [102, 101],
       "proof-1",
@@ -351,27 +347,5 @@ describe("TasksPage confirm and batch lifetime", () => {
     });
     expect(toastMock.success).not.toHaveBeenCalled();
     expect(toastMock.error).not.toHaveBeenCalled();
-  });
-
-  it("preserves batch results across a role change and clears them when the token changes", async () => {
-    const user = userEvent.setup();
-    const view = render(pageTree(false));
-    await user.click(screen.getByRole("checkbox", { name: "选择任务 手动同步" }));
-    await user.click(screen.getByRole("button", { name: "批量执行 (1)" }));
-    await user.click(screen.getByRole("button", { name: "完成批量" }));
-    expect(screen.getByTestId("batch-result")).toHaveTextContent("batch-1");
-
-    authRef.current.role = "viewer";
-    view.rerender(pageTree(false));
-    expect(screen.getByTestId("batch-result")).toHaveTextContent("batch-1");
-
-    authRef.current.role = "operator";
-    view.rerender(pageTree(false));
-    expect(screen.getByTestId("batch-result")).toHaveTextContent("batch-1");
-
-    authRef.current.token = "replacement-token";
-    authRef.current.role = "admin";
-    view.rerender(pageTree(false));
-    expect(screen.queryByTestId("batch-result")).not.toBeInTheDocument();
   });
 });

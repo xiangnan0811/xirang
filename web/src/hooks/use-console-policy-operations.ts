@@ -1,6 +1,7 @@
-import { useCallback, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useLayoutEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import i18n from "@/i18n";
 import { apiClient } from "@/lib/api/client";
+import { getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import { cronToNatural } from "@/lib/cron-utils";
 import { useApiAction } from "@/hooks/use-api-action";
 import type {
@@ -17,6 +18,7 @@ type UsePolicyOperationsParams = {
   setTasks: Dispatch<SetStateAction<TaskRecord[]>>;
   setAlerts: Dispatch<SetStateAction<AlertRecord[]>>;
   markTasksMutated: () => void;
+  refreshTasks?: (options?: { force?: boolean }) => Promise<void>;
   ensureDemoWriteAllowed: (action: string) => void;
   handleWriteApiError: (action: string, error: unknown) => void;
 };
@@ -28,24 +30,33 @@ export function usePolicyOperations({
   setTasks,
   setAlerts,
   markTasksMutated,
+  refreshTasks,
   ensureDemoWriteAllowed,
   handleWriteApiError
 }: UsePolicyOperationsParams) {
   const exec = useApiAction({ token, ensureDemoWriteAllowed, handleWriteApiError });
 
-  const refreshTasks = useCallback(async () => {
-    if (!token) return;
-    try {
-      const tasks = await apiClient.getTasks(token);
-      markTasksMutated();
-      setTasks(tasks);
-    } catch {
-      // 静默失败，下次全量刷新会补上
-    }
-  }, [token, markTasksMutated, setTasks]);
+  const lifetimeRef = useRef(0);
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    const lifetimeState = lifetimeRef;
+    const lifetime = ++lifetimeState.current;
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; if (lifetimeState.current === lifetime) lifetimeState.current++; };
+  }, [token]);
+
+  const refreshAfterWrite = useCallback(() => {
+    markTasksMutated();
+    void refreshTasks?.({ force: true });
+  }, [markTasksMutated, refreshTasks]);
 
   const createPolicy = useCallback(async (input: NewPolicyInput) => {
-    const result = await exec(i18n.t("policies.actions.createPolicy"), (t) => apiClient.createPolicy(t, input));
+    const lifetime = lifetimeRef.current;
+    const session = getAuthSessionGeneration();
+    const current = () => mountedRef.current && lifetimeRef.current === lifetime && !isAuthTransitionActive() && getAuthSessionGeneration() === session;
+    if (!current()) return;
+    const result = await exec(i18n.t("policies.actions.createPolicy"), (t) => apiClient.createPolicy(t, input), current);
+    if (!current()) return;
     if (result) {
       if (result.ok) {
         setPolicies((prev) => [{
@@ -55,18 +66,24 @@ export function usePolicyOperations({
         }, ...prev]);
         // 后端 SyncPolicyTasks 会自动创建关联任务，需刷新任务列表
         if (input.nodeIds.length > 0) {
-          void refreshTasks();
+          refreshAfterWrite();
         }
       }
       return;
     }
     // Demo builders must not enter the production startup chunk (same as mock.ts).
     const { buildDemoPolicy } = await import("@/hooks/use-console-data.demo");
+    if (!current()) return;
     setPolicies((prev) => [buildDemoPolicy(input, policies), ...prev]);
-  }, [exec, policies, refreshTasks, setPolicies]);
+  }, [exec, policies, refreshAfterWrite, setPolicies]);
 
   const updatePolicy = useCallback(async (policyID: number, input: NewPolicyInput) => {
-    const result = await exec(i18n.t("policies.actions.updatePolicy"), (t) => apiClient.updatePolicy(t, policyID, input));
+    const lifetime = lifetimeRef.current;
+    const session = getAuthSessionGeneration();
+    const current = () => mountedRef.current && lifetimeRef.current === lifetime && !isAuthTransitionActive() && getAuthSessionGeneration() === session;
+    if (!current()) return;
+    const result = await exec(i18n.t("policies.actions.updatePolicy"), (t) => apiClient.updatePolicy(t, policyID, input), current);
+    if (!current()) return;
     if (result) {
       if (result.ok) {
         setPolicies((prev) => prev.map((policy) => (policy.id === policyID ? {
@@ -75,7 +92,7 @@ export function usePolicyOperations({
           naturalLanguage: cronToNatural(result.data.cron)
         } : policy)));
         // 后端 SyncPolicyTasks 会同步更新关联任务，需刷新任务列表
-        void refreshTasks();
+        refreshAfterWrite();
       }
       return;
     }
@@ -98,7 +115,7 @@ export function usePolicyOperations({
           : policy
       )
     );
-  }, [exec, refreshTasks, setPolicies]);
+  }, [exec, refreshAfterWrite, setPolicies]);
 
   const buildPolicyUpdateInput = useCallback((policy: PolicyRecord, overrides: Partial<NewPolicyInput> = {}): NewPolicyInput => ({
     name: policy.name,
@@ -139,7 +156,12 @@ export function usePolicyOperations({
   }), []);
 
   const deletePolicy = useCallback(async (policyID: number) => {
-    await exec(i18n.t("policies.actions.deletePolicy"), (t) => apiClient.deletePolicy(t, policyID));
+    const lifetime = lifetimeRef.current;
+    const session = getAuthSessionGeneration();
+    const current = () => mountedRef.current && lifetimeRef.current === lifetime && !isAuthTransitionActive() && getAuthSessionGeneration() === session;
+    if (!current()) return;
+    const result = await exec(i18n.t("policies.actions.deletePolicy"), (t) => apiClient.deletePolicy(t, policyID), current);
+    if (!current() || (result && !result.ok)) return;
     const policyName = policies.find((policy) => policy.id === policyID)?.name;
     setPolicies((prev) => prev.filter((policy) => policy.id !== policyID));
     markTasksMutated();

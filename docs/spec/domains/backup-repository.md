@@ -40,7 +40,7 @@ Task executor 到 Provider 的映射只能在 `backupasset/repository/binding.go
 
 能力原因必须通过 `ValidateCapabilityReason`，禁止把任意 Provider 文本放入参数。未支持 Provider/端口或缺少 Task artifact 映射 501；关闭、离线、断连、超时、资源上限映射 503，并附安全 correlation ID。输入错误为 400，Operator 无权与不存在的仓库同为 404，身份/绑定/状态冲突为 409，其他 DB/crypto/SSH/protocol 错误为通用 500。
 
-`respondBackupCapabilityError` 只接受 501/503。内容 ticket 的更窄原因白名单见[内容交付](backup-content-delivery.md)。失败 probe 仅更新安全 offline/reason，保留最后成功身份、mutable observation、fingerprint 和时间。超预算不能返回部分成功；cursor 签名、范围、revision 或列表指纹漂移不得猜测续页。
+内容 ticket 的更窄原因白名单见[内容交付](backup-content-delivery.md)。失败 probe 仅更新安全 offline/reason，保留最后成功身份、mutable observation、fingerprint 和时间。超预算不能返回部分成功；cursor 签名、范围、revision 或列表指纹漂移不得猜测续页。
 
 ## Restic 精确发布
 
@@ -57,9 +57,10 @@ Task executor 到 Provider 的映射只能在 `backupasset/repository/binding.go
 
 ## Rsync 版本化
 
-legacy mutable 不自动升级；管理员暂停任务后显式选择 `versioned_hardlink` 或 `versioned_full_copy` 并运行预检。预检在创建或重验 `<target>.xirang-rsync-v1` 受管根（`repository.json`、`staging`、`points`）前，必须先只读校验旧目标与来源路径均存在且与候选受管根词法及 VFS 树分离；重叠或已移走的来源直接返回 409 且不得重建原路径或写入控制文件。合法分离后才创建或重验独立受管根，并验证挂载、硬链接、原子提交、容量、inode 和路径安全；硬链接不满足时不得自动降级。激活重验只读打开既有受管根与控制目录，受管根或控制目录缺失、移走或标记漂移均返回 409 且不得重建目录或修改持久状态。
+legacy mutable 不自动升级；管理员暂停任务后显式选择 `versioned_hardlink` 或 `versioned_full_copy` 并运行预检。仓库写路径遵循仓库优先锁序：`CreateRsyncVersioningPreflight`、`ActivateRsyncVersioning` 与 `PrepareRsyncVersioningRollback` 先取 `authoritylock.LockRepository`，再按 `BackupRepository` → `Task`（`lockAndVerifyRsyncLegacyAuthorityTx` 在此步后锁 `Node`）→ `TaskRepositoryLink` → `RepositoryAccessBinding` 加行锁；Rclone 写路径 `lockRcloneWorkflowPlanTx`、`restoreRcloneLegacyState` 与 `prepareRcloneRollbackAfterDrain`（共用 `lockRcloneRollbackAuthorityTx`）同样按仓库、任务、链接、绑定顺序加行锁。上述加锁查询显式使用 `tx.Clauses(clause.Locking{Strength: "UPDATE"})`。`Connect` 对所有 Provider 先通过 `lockConnectRepository` 加锁 `BackupRepository`（新收敛仓库触发 `errConnectRepositoryPrelockRetry` 重试）再锁 `Task` / `TaskRepositoryLink`；`Reconcile`（`lockAndRevalidateReconcileAuthority`、`PrepareMutablePreviewSource`、`invalidateBackupSourceCatalog`）同样先锁 `BackupRepository` 再锁 `Task` / `TaskRepositoryLink` / `RepositoryAccessBinding`。`CreateRsyncVersioningPreflight` 按任务加锁串行化，在创建任何受管目录或写入预检记录前校验任务暂停且无活动 `TaskRun`，阶段二提交事务内通过 `lockAndVerifyRsyncLegacyAuthorityTx` 重核 `CapabilityRevision`（含 `evidence.CapabilityRevision`）、`Node.Host`/本地路径及 `binding.ID` 与配置，再于同一锁内事务存入绑定 `rawBindingID` 的票据；`ActivateRsyncVersioning` 亦核验 `rawBindingID` 与锁定 `Task.Node.Host` 的本地前提。预检在创建或重验 `<target>.xirang-rsync-v1` 受管根（`repository.json`、`staging`、`points`）前，必须先只读校验旧目标与来源路径均存在且与候选受管根词法及 VFS 树分离；重叠或已移走的来源直接返回 409 且不得重建原路径或写入控制文件。合法分离后才创建或重验独立受管根，并验证挂载、硬链接、原子提交、容量、inode 和路径安全；硬链接不满足时不得自动降级。激活重验只读打开既有受管根与控制目录，受管根或控制目录缺失、移走或标记漂移均返回 409 且不得重建目录或修改持久状态。
 
 两种模式均要求源和目标在 Core 的本地文件系统。预检失败的可选 `data.reason.code` 按 HTTP 状态闭合。501 为 `local_source_required` 或 `local_target_required`，404 中的 `repository_connection_required` 表示任务存在但尚未关联旧仓库，409 可含 `hardlink_unavailable` 或 `filesystem_preflight_failed`。原因参数为空，不回显底层错误、路径、命令或凭据。仅明确的硬链接检查失败引导用户显式选择完整副本并重新预检。
+预检可能先建立受管仓库根，再因票据提交、取消或并发变化而失败。根目录只有在完整初始化并认证后才作为最终根发布；发布后的完整根即使本次票据失败也保留，供之后重试重新验证。采用已有根或并发发布胜出的根时，必须认证完整根并同步与该根身份对应的实际父目录，成功后才返回证据，不能依赖发布者的同步。预检只撤销本次拥有的票据，不删除最终根或其他并发操作的资源。遇到不完整、身份不匹配或无法认证的已有根应停止并调查，不能删除证据或自动接管。
 
 硬链接模式先传输保持源硬链接分组的完整 staging 树，再按内容、元数据和 inode 分组兼容性复用上一 committed 点，不能用 `--link-dest` 把旧链接关系带入新点。新建/断开硬链接关系必须准确保留；不兼容组用独立文件，前一点不能被修改。容量和流量按完整 staging 计算。
 
@@ -71,7 +72,7 @@ legacy mutable 不自动升级；管理员暂停任务后显式选择 `versioned
 
 committed 本地 strict tree 的范围读取具有真实非零 offset 支持；每次 operation/binding/path/range 及关闭时的 tree 验证保持。PostgreSQL 的持久 `captured_at` 与 Catalog mtime 只在数据库表示边界按微秒核对，原 commit 摘要和文件 manifest 仍认证完整纳秒时间。内部文件 open/close 重验保留原物理 mtime，向内容 grant 返回持久 Catalog 时间；同微秒内的物理漂移及持久时间变更仍拒绝。SQLite 继续精确纳秒比较，不推广到 mutable 或其他 Provider。
 
-`task_revision` 与 `expected_task_revision` 必须是非零规范无符号十进制字符串，不能转换为 JavaScript number。preflight、activate、rollback-preparations 均使用 CAS。激活/回退准备提交后重新加载并返回持久化 summary；同一对话框后续请求使用最近响应 token，reset effect 依赖初始 prop revision，不能抹掉新 token。坏 token 或未知 mode/state/reason 禁止操作；不从 executor config、日期或旧 prop 猜测。安全 summary 不含根路径、locator、marker/manifest/fence digest、命令、输出或凭据。
+`task_revision` 与 `expected_task_revision` 必须是非零规范无符号十进制字符串，不能转换为 JavaScript number。preflight、activate、rollback-preparations 均使用 CAS。激活/回退准备提交后重新加载并返回持久化 summary；同一对话框后续请求使用最近响应 token，reset effect 依赖初始 prop revision，不能抹掉新 token。坏 token 或未知 mode/state/reason 禁止操作；不从 executor config、日期或旧 prop 猜测。`RsyncVersioningSummary`（含 `RsyncVersioningSummaryTx`）始终序列化非可选布尔字段 `local_versioning_supported`（`json:"local_versioning_supported"`），并可选携带不透明 ID `preview_recovery_point_id` 与枚举 `preview_browse_state`（`"browsable"` 或 `"indexing"`），用于指示是否满足本地版本化条件及最新可浏览/索引中预览点；其中仅当存在唯一活动且 `state="complete"` 的 `CatalogGeneration` 并通过新鲜度校验时（`mutable_head` 要求 `observed_at` 非零且 `SourceFingerprint` 一致，不可变点要求 `ExpectedDigest` 与 `ExpectedEntryCount` 一致），`preview_browse_state` 才为 `"browsable"`，否则降为 `"indexing"`；在事务或原始连接（同时覆盖 `gorm.TxCommitter` 与 `database.WithReadonlySnapshot` 的 `*sql.Conn`）内执行预览投影时，通过 `rsyncVersioningPreviewProjectionIsolated` 以 `SAVEPOINT` 隔离查询错误（异常时回滚并释放保存点），确保外层只读快照事务保持健康且只记录告警并省略 `preview_*` 字段，绝不将主版本化 summary 降级为 `blocked`。该 summary 仍保持旧 Rsync 任务的 `legacy_mutable/legacy/legacy` 合同，绝不暴露根路径、locator、marker/manifest/fence digest、命令、输出或凭据，并使任务页对远端节点（`node.host != ""`）或远端路径隐藏仅支持本地的 Rsync 版本化入口。
 
 准备回退停止准入并排空，恢复保存的 legacy locator 后仍暂停，保留所有已提交点与保护记录；受管历史不能因此重新获得 mutable fallback。配对 `000064` 的 history、versioned link、active lease 阻止 used-down。
 
@@ -190,7 +191,7 @@ CAS 高水位与父摘要快照身份分别判断：未变化的操作前父快�
 
 续期只接受 `first_new_point`。事务从原V3文档复制，只延长 `PreflightExpiresAt` 并更新加密binding指纹/时间及 Task CAS；原proof、binding/config/credential/capability/KMS revisions、稳定能力观察时间、read-key ring、legacy policy和仓库身份不变。确定性能力漂移拒绝，随机canary不要求重复；expiry没有前进、票据过期/重放或提交失败均不得延长授权。旧point/attempt绝对deadline不延长，已过期attempt不复活，新publication受新expiry约束。
 
-摘要先验证持久关联和rollback状态，再显示当前未过期且快照匹配的候选进度；临时ready只是待确认票据，不表示原授权已延长。没有有效候选时，持久expiry已到必须显示 `preflight_required/preflight_expired`，优先于已有committed点。UI续期隐藏迁移选项、固定提交策略并明确待确认；持久授权已到期但新票据有效时允许确认，settling/票据过期/未知purpose禁止确认，不自动轮询15分钟窗口。
+摘要先验证持久关联和rollback状态（只读路径通过 `verifyRcloneWorkflowPlanReadOnlyTx` 在不加 `FOR UPDATE` 行锁的前提下复核持久关联、仓库、任务、节点与 SSH 密钥状态，以兼容 PostgreSQL 只读快照事务），再显示当前未过期且快照匹配的候选进度；临时ready只是待确认票据，不表示原授权已延长。没有有效候选时，持久expiry已到必须显示 `preflight_required/preflight_expired`，优先于已有committed点。UI续期隐藏迁移选项、固定提交策略并明确待确认；持久授权已到期但新票据有效时允许确认，settling/票据过期/未知purpose禁止确认，不自动轮询15分钟窗口。
 
 rollback capability 独立于临时 publication state 和 expiry 投影，GET 摘要与续期预检票据均复用持久 clean-window 权威。已有 managed point、reservation、history 等关闭窗口的事实不能因过期、Native settling、renewal ready 或续期完成重新变成 `clean_available`；已关闭窗口保持 `preparation_only`，已准备回退保持 prepared。尚未产生上述事实的 pristine `first_new_point` 仍可清理回退。
 

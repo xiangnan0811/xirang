@@ -5,6 +5,7 @@ import { assertSensitiveStepUpReady } from "@/lib/sensitive-step-up";
 import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import { apiClient } from "@/lib/api/client";
 import { formatTime, getAuthSessionGeneration, isAuthTransitionActive, isStepUpRequiredError } from "@/lib/api/core";
+import { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 import { useApiAction } from "@/hooks/use-api-action";
 import { useStepUpAction } from "@/hooks/use-step-up-action";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
@@ -20,6 +21,11 @@ import type {
 
 function attemptIsCurrent(isCurrent?: () => boolean) {
   return isCurrent?.() !== false;
+}
+
+function createSessionCurrentGuard() {
+  const sessionGeneration = getAuthSessionGeneration();
+  return () => !isAuthTransitionActive() && getAuthSessionGeneration() === sessionGeneration;
 }
 
 const ONE_SHOT_STEP_UP = { persist: false, reuseCached: false } as const;
@@ -38,18 +44,20 @@ function latestActivityMs(...values: Array<number | undefined>): number | undefi
 // pair for the same node until the next read; a node change starts from what the
 // server returned, and a returned pair always replaces the old one whole.
 function retainLoadedCompletion(previous: TaskRecord, updated: TaskRecord): TaskRecord {
-  if (
-    updated.nodeId !== previous.nodeId
-    || updated.lastFinishedAt !== undefined
-    || previous.lastFinishedAt === undefined
-  ) {
-    return updated;
-  }
+  if (updated.nodeId !== previous.nodeId) return updated;
+  const keepCompletion = updated.lastFinishedAt === undefined && previous.lastFinishedAt !== undefined;
+  const keepActive = updated.hasActiveRun === undefined
+    && (previous.hasActiveRun !== undefined || previous.activeProgress !== undefined);
+  if (!keepCompletion && !keepActive) return updated;
   return {
     ...updated,
-    lastFinishedAt: previous.lastFinishedAt,
-    lastDurationMs: previous.lastDurationMs,
-    lastActivityMs: latestActivityMs(previous.lastActivityMs, updated.lastActivityMs),
+    ...(keepCompletion ? {
+      lastFinishedAt: previous.lastFinishedAt,
+      lastFinishedAtIso: previous.lastFinishedAtIso,
+      lastDurationMs: previous.lastDurationMs,
+      lastActivityMs: latestActivityMs(previous.lastActivityMs, updated.lastActivityMs),
+    } : {}),
+    ...(keepActive ? { hasActiveRun: previous.hasActiveRun, activeProgress: previous.activeProgress } : {}),
   };
 }
 
@@ -57,19 +65,46 @@ function retainLoadedCompletion(previous: TaskRecord, updated: TaskRecord): Task
 // anything else is unknown and never orders two rows.
 const CANONICAL_TASK_REVISION = /^[1-9]\d*$/;
 
-function isStaleSave(candidate: string | undefined, loaded: string | undefined, expected: string): boolean {
-  // The successful compare-and-set supersedes its exact predecessor even if
-  // the server's wall clock moved backward when it stamped the new revision.
+function isOlderRevision(candidate: string | undefined, loaded: string | undefined): boolean {
   if (
     candidate === undefined
     || loaded === undefined
-    || loaded === expected
     || !CANONICAL_TASK_REVISION.test(candidate)
     || !CANONICAL_TASK_REVISION.test(loaded)
   ) {
     return false;
   }
   return BigInt(candidate) < BigInt(loaded);
+}
+
+
+function isStaleSave(candidate: string | undefined, loaded: string | undefined, expected: string): boolean {
+  // The successful compare-and-set supersedes its exact predecessor even if
+  // the server's wall clock moved backward when it stamped the new revision.
+  if (loaded === expected) {
+    return false;
+  }
+  return isOlderRevision(candidate, loaded);
+}
+
+export type TaskCausalOrderState = {
+  clock: number;
+  lastListReadStart: number;
+  appliedTaskPoint: Map<number, number>;
+  omittedTaskPoint: Map<number, number>;
+  lastConfirmedById: Map<number, TaskRecord>;
+  liveTasks: TaskRecord[];
+};
+
+export function createTaskCausalOrderState(initialTasks: TaskRecord[] = []): TaskCausalOrderState {
+  return {
+    clock: 0,
+    lastListReadStart: 0,
+    appliedTaskPoint: new Map(),
+    omittedTaskPoint: new Map(),
+    lastConfirmedById: new Map(initialTasks.map((task) => [task.id, task])),
+    liveTasks: initialTasks,
+  };
 }
 
 type UseTaskOperationsParams = {
@@ -83,6 +118,8 @@ type UseTaskOperationsParams = {
   markTasksMutated: () => void;
   ensureDemoWriteAllowed: (action: string) => void;
   handleWriteApiError: (action: string, error: unknown) => void;
+  refreshTasks?: (options?: { force?: boolean }) => Promise<void>;
+  causalOrderRef?: { current: TaskCausalOrderState };
 };
 
 export function useTaskOperations({
@@ -95,49 +132,167 @@ export function useTaskOperations({
   setAlerts,
   markTasksMutated,
   ensureDemoWriteAllowed,
-  handleWriteApiError
+  handleWriteApiError,
+  refreshTasks,
+  causalOrderRef,
 }: UseTaskOperationsParams) {
   const { totpEnabled, ensureStepUpProof, clearStepUpProof } = useAuth();
   const exec = useApiAction({ token, ensureDemoWriteAllowed, handleWriteApiError });
   // Latest rendered rows; read only after an await, never during render.
   const tasksRef = useRef(tasks);
+  const defaultCausalOrderRef = useRef<TaskCausalOrderState>(null!);
+  const lifetimeRef = useRef(0);
+  const mountedRef = useRef(false);
   useLayoutEffect(() => {
+    const lifetimeState = lifetimeRef;
+    const lifetime = ++lifetimeState.current;
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; if (lifetimeState.current === lifetime) lifetimeState.current++; };
+  }, [token]);
+  const sessionGuard = useCallback(() => {
+    const currentSession = createSessionCurrentGuard();
+    const lifetime = lifetimeRef.current;
+    return () => mountedRef.current && lifetimeRef.current === lifetime && currentSession();
+  }, []);
+  useLayoutEffect(() => {
+    if (!causalOrderRef && !defaultCausalOrderRef.current) {
+      defaultCausalOrderRef.current = createTaskCausalOrderState(tasks);
+    }
     tasksRef.current = tasks;
-  }, [tasks]);
+    const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+    state.liveTasks = tasks;
+  }, [causalOrderRef, tasks]);
   const withStepUp = useStepUpAction(STEP_UP_ACTIONS.taskManualTrigger, ONE_SHOT_STEP_UP);
 
+  const commitTasksUpdate = useCallback((
+    taskID: number,
+    updater: (prev: TaskRecord[]) => TaskRecord[],
+    recordPoint = true,
+    options?: { deleted?: boolean },
+  ) => {
+    const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+    if (recordPoint) {
+      const point = ++state.clock;
+      state.appliedTaskPoint.set(taskID, point);
+      if (options?.deleted) {
+        state.omittedTaskPoint.set(taskID, point);
+      } else {
+        state.omittedTaskPoint.delete(taskID);
+      }
+    }
+    const nextLive = updater(state.liveTasks);
+    state.liveTasks = nextLive;
+    if (options?.deleted) {
+      state.lastConfirmedById.delete(taskID);
+    } else {
+      const nextRow = nextLive.find((task) => task.id === taskID);
+      if (nextRow) {
+        state.lastConfirmedById.set(taskID, nextRow);
+      }
+    }
+    setTasks(updater);
+  }, [causalOrderRef, setTasks]);
+
+
+  const applyAuthoritativeTaskRead = useCallback((
+    taskID: number,
+    latest: TaskRecord,
+    detailReadStart: number,
+    options?: { markMutated?: boolean; preserveNewerRevision?: boolean },
+  ): TaskRecord | null => {
+    const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+    const confirmedRow = state.liveTasks.find((task) => task.id === taskID)
+      ?? state.lastConfirmedById.get(taskID);
+    const explicitOmitted = state.omittedTaskPoint.get(taskID) ?? 0;
+    const omittedAt = Math.max(explicitOmitted, confirmedRow !== undefined ? 0 : state.lastListReadStart);
+    const prevApplied = state.appliedTaskPoint.get(taskID) ?? 0;
+    const appliedPoint = Math.max(prevApplied, omittedAt);
+    if (detailReadStart < appliedPoint) {
+      return confirmedRow ?? null;
+    }
+    state.appliedTaskPoint.set(taskID, detailReadStart);
+    if (latest.archived === true) {
+      state.omittedTaskPoint.set(taskID, detailReadStart);
+      state.lastConfirmedById.delete(taskID);
+      state.liveTasks = state.liveTasks.filter((task) => task.id !== taskID);
+      setTasks((prev) => prev.filter((task) => task.id !== taskID));
+    } else {
+      state.omittedTaskPoint.delete(taskID);
+      const updater = (prev: TaskRecord[]) => prev.map((task) => (
+        task.id === taskID && !(options?.preserveNewerRevision && isOlderRevision(latest.revision, task.revision))
+          ? latest
+          : task
+      ));
+      state.liveTasks = updater(state.liveTasks);
+      const applied = state.liveTasks.find((task) => task.id === taskID)
+        ?? (options?.preserveNewerRevision && confirmedRow && isOlderRevision(latest.revision, confirmedRow.revision)
+          ? confirmedRow
+          : latest);
+      state.lastConfirmedById.set(taskID, applied);
+      setTasks(updater);
+    }
+    if (options?.markMutated) markTasksMutated();
+    return latest;
+  }, [causalOrderRef, markTasksMutated, setTasks]);
+
   const createTask = useCallback(async (input: NewTaskInput): Promise<number> => {
-    const result = await exec(i18n.t("tasks.actions.createTask"), (t) => apiClient.createTask(t, input));
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return -1;
+    const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+    const createStart = ++state.clock;
+    const result = await exec(i18n.t("tasks.actions.createTask"), (t) => apiClient.createTask(t, input), sessionCurrent);
+    if (!sessionCurrent()) return -1;
     if (result) {
       if (result.ok) {
-        markTasksMutated();
-        setTasks((prev) => [result.data, ...prev]);
+        if (!state.liveTasks.some((task) => task.id === result.data.id)
+          && (state.appliedTaskPoint.get(result.data.id) ?? 0) <= createStart
+          && (state.omittedTaskPoint.get(result.data.id) ?? 0) <= createStart) {
+          markTasksMutated();
+          commitTasksUpdate(result.data.id, (prev) => prev.some((task) => task.id === result.data.id)
+            ? prev
+            : [result.data, ...prev]);
+        }
         return result.data.id;
       }
       return -1;
     }
     // Demo builders must not enter the production startup chunk (same as mock.ts).
     const { buildDemoTask } = await import("@/hooks/use-console-data.demo");
+    if (!sessionCurrent()) return -1;
     const nextTask = buildDemoTask(input, nodes, policies, tasks);
     markTasksMutated();
-    setTasks((prev) => [nextTask, ...prev]);
+    commitTasksUpdate(nextTask.id, (prev) => [nextTask, ...prev]);
     return nextTask.id;
-  }, [exec, markTasksMutated, nodes, policies, setTasks, tasks]);
+  }, [causalOrderRef, commitTasksUpdate, exec, markTasksMutated, nodes, policies, sessionGuard, tasks]);
 
   const updateTask = useCallback(async (taskID: number, input: UpdateTaskInput): Promise<void> => {
-    const sessionGeneration = getAuthSessionGeneration();
-    const sessionCurrent = () => !isAuthTransitionActive() && getAuthSessionGeneration() === sessionGeneration;
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return;
     const result = await exec(
       i18n.t("tasks.actions.updateTask"),
-      (t) => apiClient.updateTask(t, taskID, input),
+      async (t) => {
+        try {
+          return { kind: "task" as const, task: await apiClient.updateTask(t, taskID, input) };
+        } catch (error) {
+          if (isSavedScheduleSyncUnavailableError(error)) return { kind: "savedError" as const, error };
+          throw error;
+        }
+      },
       sessionCurrent,
     );
+    if (!sessionCurrent()) return;
     if (result) {
       if (result.ok) {
+        if (result.data.kind === "savedError") {
+          markTasksMutated();
+          throw result.data.error;
+        }
         // A save that lands after its session retired belongs to no current view.
         if (!sessionCurrent()) return;
-        const updated = result.data;
-        const loaded = tasksRef.current.find((task) => task.id === taskID);
+        const updated = result.data.task;
+        const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+        const loaded = state.liveTasks.find((task) => task.id === taskID)
+          ?? tasksRef.current.find((task) => task.id === taskID);
         // The rendered row only decides whether to invalidate an in-flight list
         // read and whether to read completion; the row itself is resolved against
         // the live state by revision.
@@ -148,10 +303,18 @@ export function useTaskOperations({
         // A save response older than the row now loaded (a later save, refresh or
         // list read already landed) must not roll that row back, node and
         // completion included.
-        setTasks((prev) => prev.map((task) => {
-          if (task.id !== taskID) return task;
-          return isStaleSave(updated.revision, task.revision, input.expectedRevision) ? task : retainLoadedCompletion(task, updated);
-        }));
+        const savedRows = new WeakSet<TaskRecord>();
+        commitTasksUpdate(
+          taskID,
+          (prev) => prev.map((task) => {
+            if (task.id !== taskID) return task;
+            if (isStaleSave(updated.revision, task.revision, input.expectedRevision)) return task;
+            const saved = retainLoadedCompletion(task, updated);
+            savedRows.add(saved);
+            return saved;
+          }),
+          !loadedIsNewer,
+        );
         if (
           token
           && loaded
@@ -163,21 +326,34 @@ export function useTaskOperations({
           // finished, moved, or still awaiting an earlier save's read). Read the
           // task and hydrate only the row this save produced, so any later edit,
           // list load, refresh, delete or session change wins.
+          const savedPoint = state.appliedTaskPoint.get(taskID);
+          const detailReadStart = ++state.clock;
           void apiClient.getTask(token, taskID).then((latest) => {
-            if (
-              !sessionCurrent()
-              || latest.id !== taskID
-              || latest.nodeId !== updated.nodeId
-              || latest.lastFinishedAt === undefined
-            ) return;
-            setTasks((prev) => prev.map((task) => (task === updated
-              ? {
-                  ...updated,
-                  lastFinishedAt: latest.lastFinishedAt,
-                  lastDurationMs: latest.lastDurationMs,
-                  lastActivityMs: latestActivityMs(updated.lastActivityMs, latest.lastActivityMs),
-                }
-              : task)));
+            if (!sessionCurrent() || latest.id !== taskID) return;
+            if (latest.archived === true) {
+              applyAuthoritativeTaskRead(taskID, latest, detailReadStart);
+              return;
+            }
+            if (latest.nodeId !== updated.nodeId) return;
+            const eligible = state.appliedTaskPoint.get(taskID) === savedPoint;
+            if (eligible) state.appliedTaskPoint.set(taskID, detailReadStart);
+            commitTasksUpdate(
+              taskID,
+              (prev) => prev.map((task) => (savedRows.has(task) && eligible
+                ? {
+                    ...task,
+                    hasActiveRun: latest.hasActiveRun,
+                    activeProgress: latest.activeProgress,
+                    ...(latest.lastFinishedAt !== undefined ? {
+                      lastFinishedAt: latest.lastFinishedAt,
+                      lastFinishedAtIso: latest.lastFinishedAtIso,
+                      lastDurationMs: latest.lastDurationMs,
+                      lastActivityMs: latestActivityMs(task.lastActivityMs, latest.lastActivityMs),
+                    } : {}),
+                  }
+                : task)),
+              false,
+            );
           }, () => undefined);
         }
         return;
@@ -185,7 +361,7 @@ export function useTaskOperations({
       throw new Error(i18n.t("tasks.actions.updateTaskFailed"));
     }
     markTasksMutated();
-    setTasks((prev) =>
+    commitTasksUpdate(taskID, (prev) =>
       prev.map((task) => {
         if (task.id !== taskID) {
           return task;
@@ -253,14 +429,18 @@ export function useTaskOperations({
         return next;
       })
     );
-  }, [exec, markTasksMutated, nodes, policies, setTasks, token]);
+  }, [applyAuthoritativeTaskRead, causalOrderRef, commitTasksUpdate, exec, markTasksMutated, nodes, policies, sessionGuard, token]);
 
-  const deleteTask = useCallback(async (taskID: number) => {
-    await exec(i18n.t("tasks.actions.deleteTask"), (t) => apiClient.deleteTask(t, taskID));
+  const deleteTask = useCallback(async (taskID: number): Promise<boolean> => {
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return false;
+    const result = await exec(i18n.t("tasks.actions.deleteTask"), (t) => apiClient.deleteTask(t, taskID), sessionCurrent);
+    if (!sessionCurrent() || (result && !result.ok)) return false;
     markTasksMutated();
-    setTasks((prev) => prev.filter((task) => task.id !== taskID));
+    commitTasksUpdate(taskID, (prev) => prev.filter((task) => task.id !== taskID), true, { deleted: true });
     setAlerts((prev) => prev.filter((alert) => alert.taskId !== taskID));
-  }, [exec, markTasksMutated, setAlerts, setTasks]);
+    return true;
+  }, [commitTasksUpdate, exec, markTasksMutated, sessionGuard, setAlerts]);
 
   // One manual-trigger workflow. Retry (failed task, alert) is protected first: the Task-ID grant,
   // then the default-mode trigger. The Tasks-page Trigger is an ordinary backup with the session
@@ -268,11 +448,14 @@ export function useTaskOperations({
   // Task-ID grant and the default-mode trigger.
   const runTrigger = useCallback(async (taskID: number, isCurrent: (() => boolean) | undefined, protectedFirst: boolean) => {
     if (!attemptIsCurrent(isCurrent)) return;
+    if (!mountedRef.current) return;
     const sessionGeneration = token && protectedFirst
       ? assertSensitiveStepUpReady({ token, totpEnabled })
       : getAuthSessionGeneration();
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return;
     const producerCurrent = () => attemptIsCurrent(isCurrent)
-      && !isAuthTransitionActive()
+      && sessionCurrent()
       && getAuthSessionGeneration() === sessionGeneration;
     let prerequisite = false;
     const result = await exec(i18n.t("tasks.actions.triggerTask"), async (t) => {
@@ -318,18 +501,27 @@ export function useTaskOperations({
         }
       }
       if (!producerCurrent()) return null;
-      const latestTask = await apiClient.getTask(t, taskID).catch(() => null);
-      return producerCurrent() ? latestTask : null;
-    });
+      markTasksMutated();
+      const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+      const readStart = ++state.clock;
+      state.appliedTaskPoint.set(taskID, readStart);
+      const latest = await apiClient.getTask(t, taskID).catch(() => null);
+      return producerCurrent() ? { latest, readStart } : null;
+    }, producerCurrent);
     if (!producerCurrent() || (result && !result.ok)) return;
     // Reported after the attempt settles, so no shared warning is written for a missing enrollment.
     if (prerequisite) throw new StepUpPrerequisiteError();
-    const latest = result?.ok ? result.data : null;
-    markTasksMutated();
-    setTasks((prev) =>
+    const readback = result?.ok ? result.data : null;
+    if (readback?.latest) {
+      applyAuthoritativeTaskRead(taskID, readback.latest, readback.readStart);
+      return;
+    }
+    if (readback && (causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current).appliedTaskPoint.get(taskID) !== readback.readStart) return;
+    if (!readback) markTasksMutated();
+    commitTasksUpdate(taskID, (prev) =>
       prev.map((task) =>
         task.id === taskID
-          ? latest ?? {
+          ? {
               ...task,
               status: "running",
               progress: 12,
@@ -338,9 +530,10 @@ export function useTaskOperations({
               startedAt: formatTime(new Date().toISOString())
             }
           : task
-      )
+      ),
+      !readback,
     );
-  }, [clearStepUpProof, ensureStepUpProof, exec, markTasksMutated, setTasks, token, totpEnabled, withStepUp]);
+  }, [applyAuthoritativeTaskRead, causalOrderRef, clearStepUpProof, commitTasksUpdate, ensureStepUpProof, exec, markTasksMutated, sessionGuard, token, totpEnabled, withStepUp]);
 
   const triggerTask = useCallback(
     (taskID: number, isCurrent?: () => boolean) => runTrigger(taskID, isCurrent, false),
@@ -348,98 +541,196 @@ export function useTaskOperations({
   );
 
   const cancelTask = useCallback(async (taskID: number) => {
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return;
     const result = await exec(i18n.t("tasks.actions.cancelTask"), async (t) => {
       await apiClient.cancelTask(t, taskID);
-      return apiClient.getTask(t, taskID).catch(() => null);
-    });
-    if (result && !result.ok) return;
+      if (!sessionCurrent()) return null;
+      markTasksMutated();
+      const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+      const readStart = ++state.clock;
+      state.appliedTaskPoint.set(taskID, readStart);
+      return { latest: await apiClient.getTask(t, taskID).catch(() => null), readStart };
+    }, sessionCurrent);
+    if (!sessionCurrent() || (result && !result.ok)) return;
 
-    const latest = result?.ok ? result.data : null;
+    const readback = result?.ok ? result.data : null;
+    if (readback?.latest) {
+      applyAuthoritativeTaskRead(taskID, readback.latest, readback.readStart);
+      return;
+    }
+    if (readback) {
+      void refreshTasks?.({ force: true });
+      return;
+    }
     markTasksMutated();
-    setTasks((prev) =>
+    commitTasksUpdate(taskID, (prev) =>
       prev.map((task) =>
         task.id === taskID
-          ? latest ?? { ...task, status: "canceled", progress: 0, speedMbps: 0 }
+          ? { ...task, status: "canceled", progress: 0, speedMbps: 0 }
           : task
-      )
+      ),
+      !readback,
     );
-  }, [exec, markTasksMutated, setTasks]);
+  }, [applyAuthoritativeTaskRead, causalOrderRef, commitTasksUpdate, exec, markTasksMutated, refreshTasks, sessionGuard]);
 
   const retryTask = useCallback(async (taskID: number, isCurrent?: () => boolean) => {
+    const sessionCurrent = sessionGuard();
     await runTrigger(taskID, isCurrent, true);
-    if (!token || !attemptIsCurrent(isCurrent)) {
+    if (!sessionCurrent() || !token || !attemptIsCurrent(isCurrent)) {
       return;
     }
     try {
       const alerts = await apiClient.getAlerts(token);
-      if (!attemptIsCurrent(isCurrent)) return;
+      if (!sessionCurrent() || !attemptIsCurrent(isCurrent)) return;
       setAlerts(alerts);
     } catch {
       // Keep last known open/acked alerts. Retry must not invent resolved.
     }
-  }, [runTrigger, setAlerts, token]);
+  }, [runTrigger, sessionGuard, setAlerts, token]);
 
   const pauseTask = useCallback(async (taskID: number, cancelRunning?: boolean) => {
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return;
     const result = await exec(i18n.t("tasks.actions.pauseTask"), async (t) => {
-      await apiClient.pauseTask(t, taskID, cancelRunning);
-      return apiClient.getTask(t, taskID).catch(() => null);
-    });
-    if (result && !result.ok) return;
+      try {
+        await apiClient.pauseTask(t, taskID, cancelRunning);
+      } catch (error) {
+        if (sessionCurrent()) {
+          const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+          const detailReadStart = ++state.clock;
+          void apiClient.getTask(t, taskID)
+            .then((latest) => {
+              if (latest && sessionCurrent()) {
+                applyAuthoritativeTaskRead(taskID, latest, detailReadStart, { markMutated: true });
+              }
+            })
+            .catch(() => {});
+        }
+        throw error;
+      }
+      if (!sessionCurrent()) return null;
+      markTasksMutated();
+      const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+      const readStart = ++state.clock;
+      state.appliedTaskPoint.set(taskID, readStart);
+      return { latest: await apiClient.getTask(t, taskID).catch(() => null), readStart };
+    }, sessionCurrent);
+    if (!sessionCurrent() || (result && !result.ok)) return;
 
-    const latest = result?.ok ? result.data : null;
-    markTasksMutated();
-    setTasks((prev) =>
-      prev.map((task) =>
-        task.id === taskID
-          ? latest ?? { ...task, enabled: false, skipNext: false, nextRunAt: undefined }
-          : task
-      )
-    );
-  }, [exec, markTasksMutated, setTasks]);
+    const readback = result?.ok ? result.data : null;
+    if (readback?.latest) {
+      applyAuthoritativeTaskRead(taskID, readback.latest, readback.readStart);
+    } else {
+      if (readback && (causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current).appliedTaskPoint.get(taskID) !== readback.readStart) return;
+      if (!readback) markTasksMutated();
+      commitTasksUpdate(taskID, (prev) =>
+        prev.map((task) =>
+          task.id === taskID
+            ? { ...task, enabled: false, skipNext: false, nextRunAt: undefined }
+            : task
+        ),
+        !readback,
+      );
+    }
+  }, [applyAuthoritativeTaskRead, causalOrderRef, commitTasksUpdate, exec, markTasksMutated, sessionGuard]);
 
   const resumeTask = useCallback(async (taskID: number) => {
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return;
     const result = await exec(i18n.t("tasks.actions.resumeTask"), async (t) => {
       await apiClient.resumeTask(t, taskID);
-      return apiClient.getTask(t, taskID).catch(() => null);
-    });
-    if (result && !result.ok) return;
+      if (!sessionCurrent()) return null;
+      markTasksMutated();
+      const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+      const readStart = ++state.clock;
+      state.appliedTaskPoint.set(taskID, readStart);
+      return { latest: await apiClient.getTask(t, taskID).catch(() => null), readStart };
+    }, sessionCurrent);
+    if (!sessionCurrent() || (result && !result.ok)) return;
 
-    const latest = result?.ok ? result.data : null;
-    markTasksMutated();
-    setTasks((prev) =>
-      prev.map((task) =>
-        task.id === taskID
-          ? latest ?? { ...task, enabled: true }
-          : task
-      )
-    );
-  }, [exec, markTasksMutated, setTasks]);
+    const readback = result?.ok ? result.data : null;
+    if (readback?.latest) {
+      applyAuthoritativeTaskRead(taskID, readback.latest, readback.readStart);
+    } else {
+      if (readback && (causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current).appliedTaskPoint.get(taskID) !== readback.readStart) return;
+      if (!readback) markTasksMutated();
+      commitTasksUpdate(taskID, (prev) =>
+        prev.map((task) =>
+          task.id === taskID
+            ? { ...task, enabled: true }
+            : task
+        ),
+        !readback,
+      );
+    }
+  }, [applyAuthoritativeTaskRead, causalOrderRef, commitTasksUpdate, exec, markTasksMutated, sessionGuard]);
 
   const skipNextTask = useCallback(async (taskID: number) => {
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return;
     const result = await exec(i18n.t("tasks.actions.skipNextTask"), async (t) => {
       await apiClient.skipNextTask(t, taskID);
-      return apiClient.getTask(t, taskID).catch(() => null);
-    });
-    if (result && !result.ok) return;
+      if (!sessionCurrent()) return null;
+      markTasksMutated();
+      const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+      const readStart = ++state.clock;
+      state.appliedTaskPoint.set(taskID, readStart);
+      return { latest: await apiClient.getTask(t, taskID).catch(() => null), readStart };
+    }, sessionCurrent);
+    if (!sessionCurrent() || (result && !result.ok)) return;
 
-    const latest = result?.ok ? result.data : null;
-    markTasksMutated();
-    setTasks((prev) =>
-      prev.map((task) =>
-        task.id === taskID
-          ? latest ?? { ...task, skipNext: true }
-          : task
-      )
-    );
-  }, [exec, markTasksMutated, setTasks]);
+    const readback = result?.ok ? result.data : null;
+    if (readback?.latest) {
+      applyAuthoritativeTaskRead(taskID, readback.latest, readback.readStart);
+    } else {
+      if (readback && (causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current).appliedTaskPoint.get(taskID) !== readback.readStart) return;
+      if (!readback) markTasksMutated();
+      commitTasksUpdate(taskID, (prev) =>
+        prev.map((task) =>
+          task.id === taskID
+            ? { ...task, skipNext: true }
+            : task
+        ),
+        !readback,
+      );
+    }
+  }, [applyAuthoritativeTaskRead, causalOrderRef, commitTasksUpdate, exec, markTasksMutated, sessionGuard]);
 
   const refreshTask = useCallback(async (taskID: number) => {
-    const result = await exec(i18n.t("tasks.actions.refreshTask"), (t) => apiClient.getTask(t, taskID));
-    if (result?.ok) {
-      markTasksMutated();
-      setTasks((prev) => prev.map((task) => (task.id === taskID ? result.data : task)));
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return;
+    const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+    const detailReadStart = ++state.clock;
+    const result = await exec(i18n.t("tasks.actions.refreshTask"), (t) => apiClient.getTask(t, taskID), sessionCurrent);
+    if (sessionCurrent() && result?.ok) {
+      applyAuthoritativeTaskRead(taskID, result.data, detailReadStart, { preserveNewerRevision: true });
     }
-  }, [exec, markTasksMutated, setTasks]);
+  }, [applyAuthoritativeTaskRead, causalOrderRef, exec, sessionGuard]);
+
+  const reloadTaskById = useCallback(async (taskID: number): Promise<TaskRecord | null> => {
+    const sessionCurrent = sessionGuard();
+    if (!sessionCurrent()) return null;
+    const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+    if (!token) {
+      return state.liveTasks.find((task) => task.id === taskID)
+        ?? tasksRef.current.find((task) => task.id === taskID)
+        ?? null;
+    }
+    const detailReadStart = ++state.clock;
+    try {
+      let timeout = 0;
+      const latest = await Promise.race([
+        apiClient.getTask(token, taskID),
+        new Promise<null>((resolve) => { timeout = window.setTimeout(() => resolve(null), 10_000); }),
+      ]).finally(() => clearTimeout(timeout));
+      if (!latest) return null;
+      if (!sessionCurrent()) return null;
+      return applyAuthoritativeTaskRead(taskID, latest, detailReadStart, { markMutated: false });
+    } catch {
+      return null;
+    }
+  }, [applyAuthoritativeTaskRead, causalOrderRef, sessionGuard, token]);
 
   const fetchTaskLogs = useCallback(async (taskID: number, options?: { beforeId?: number; limit?: number }): Promise<LogEvent[]> => {
     if (token) {
@@ -466,6 +757,7 @@ export function useTaskOperations({
     resumeTask,
     skipNextTask,
     refreshTask,
+    reloadTaskById,
     fetchTaskLogs
   };
 }

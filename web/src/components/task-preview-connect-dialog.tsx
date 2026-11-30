@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Link, useInRouterContext, useNavigate } from "react-router-dom";
 import { FolderSearch, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,6 +18,7 @@ import { backupAssetsRecoveryPointHref } from "@/features/backup-assets/backup-a
 import { waitForRecoveryPointCatalogReady } from "@/lib/recovery-point-catalog-readiness";
 import { apiClient } from "@/lib/api/client";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
+import { taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
 import type { TaskRecord } from "@/types/domain";
 
 export interface TaskPreviewConnectDialogProps {
@@ -25,6 +27,7 @@ export interface TaskPreviewConnectDialogProps {
   task: TaskRecord | null;
   token: string | null;
   onCloseAutoFocus?: DialogCloseAutoFocus;
+  onConnected?: () => void | Promise<void>;
 }
 
 type TaskPreviewConnectDialogContentProps = Omit<TaskPreviewConnectDialogProps, "task"> & {
@@ -49,12 +52,25 @@ type SafeNotice =
   | "catalogUnavailable"
   | "requestFailed";
 
+function RouterNavigateBridge({ target }: { target: string | null }) {
+  const navigate = useNavigate();
+  const navigatedTargetRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (target && navigatedTargetRef.current !== target) {
+      navigatedTargetRef.current = target;
+      navigate(target);
+    }
+  }, [navigate, target]);
+  return null;
+}
+
 export function TaskPreviewConnectDialog({
   open,
   onOpenChange,
   task,
   token,
   onCloseAutoFocus,
+  onConnected,
 }: TaskPreviewConnectDialogProps) {
   if (!task) {
     return null;
@@ -67,6 +83,7 @@ export function TaskPreviewConnectDialog({
       task={task}
       token={token}
       onCloseAutoFocus={onCloseAutoFocus}
+      onConnected={onConnected}
     />
   );
 }
@@ -77,8 +94,10 @@ function TaskPreviewConnectDialogContent({
   task,
   token,
   onCloseAutoFocus,
+  onConnected,
 }: TaskPreviewConnectDialogContentProps) {
   const { t } = useTranslation();
+  const inRouter = useInRouterContext();
   const [phase, setPhase] = useState<PreviewPhase>("idle");
   const [notice, setNotice] = useState<SafeNotice | null>(null);
   const [pointId, setPointId] = useState<string | null>(null);
@@ -92,9 +111,11 @@ function TaskPreviewConnectDialogContent({
   }, []);
 
   const busy = phase === "connecting" || phase === "indexing";
+  const eligibility = taskPreviewConnectEligibility(task, true);
+  const canConnect = eligibility.visible && !eligibility.disabled && task.archived !== true;
 
   const connect = async () => {
-    if (!token || busy) {
+    if (!open || !token || busy || !canConnect) {
       return;
     }
     controllerRef.current?.abort();
@@ -132,6 +153,7 @@ function TaskPreviewConnectDialogContent({
       if (controller.signal.aborted || readiness.status === "aborted") return;
       if (readiness.status === "ready") {
         setPhase("ready");
+        void Promise.resolve(onConnected?.()).catch(() => undefined);
         return;
       }
       if (readiness.status === "blocked") {
@@ -152,6 +174,8 @@ function TaskPreviewConnectDialogContent({
     }
   };
 
+  const readyHref = phase === "ready" && pointId ? backupAssetsRecoveryPointHref(task.id, pointId) : null;
+
   const statusText = phase === "idle"
     ? t("taskPreviewConnect.status.idle")
     : phase === "connecting"
@@ -166,6 +190,7 @@ function TaskPreviewConnectDialogContent({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
+      {inRouter && readyHref ? <RouterNavigateBridge target={readyHref} /> : null}
       <DialogContent size="md" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -194,14 +219,20 @@ function TaskPreviewConnectDialogContent({
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
             {t("common.close")}
           </Button>
-          {phase === "ready" && pointId ? (
+          {readyHref ? (
             <Button asChild>
-              <a href={backupAssetsRecoveryPointHref(task.id, pointId)}>
-                {t("taskPreviewConnect.openPreview")}
-              </a>
+              {inRouter ? (
+                <Link to={readyHref}>
+                  {t("taskPreviewConnect.openPreview")}
+                </Link>
+              ) : (
+                <a href={readyHref}>
+                  {t("taskPreviewConnect.openPreview")}
+                </a>
+              )}
             </Button>
           ) : (
-            <Button type="button" className="h-auto min-h-9 max-w-full whitespace-normal" onClick={() => void connect()} disabled={busy || !token}>
+            <Button type="button" className="h-auto min-h-9 max-w-full whitespace-normal" onClick={() => void connect()} disabled={busy || !token || !canConnect}>
               {busy ? <Loader2 className="mr-1.5 size-4 animate-spin" aria-hidden /> : <FolderSearch className="mr-1.5 size-4" aria-hidden />}
               {busy ? t("taskPreviewConnect.working") : t("taskPreviewConnect.confirm")}
             </Button>

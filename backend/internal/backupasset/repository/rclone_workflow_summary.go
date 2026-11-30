@@ -10,7 +10,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func (service *Service) rcloneCandidateProgress(ctx context.Context, taskID uint, revision uint64) (backupasset.RclonePublicationSummary, bool, error) {
+func (service *Service) rcloneCandidateProgressTx(ctx context.Context, db *gorm.DB, taskID uint, revision uint64) (backupasset.RclonePublicationSummary, bool, error) {
 	service.rcloneWorkflowMu.Lock()
 	if service.rcloneCandidates == nil || service.rclonePreflights == nil || service.rcloneActivations[taskID] != "" {
 		service.rcloneWorkflowMu.Unlock()
@@ -26,18 +26,28 @@ func (service *Service) rcloneCandidateProgress(ctx context.Context, taskID uint
 	if !ok || candidate.expectedTaskRevision != revision {
 		return backupasset.RclonePublicationSummary{}, false, nil
 	}
-	if err := service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		return revalidateRcloneWorkflowPlanTx(ctx, tx, candidate.plan)
-	}); err != nil {
-		if errors.Is(err, backupasset.ErrConflict) {
+	var revalidateErr error
+	if db != nil && db != service.db {
+		revalidateErr = verifyRcloneWorkflowPlanReadOnlyTx(ctx, db, candidate.plan)
+	} else {
+		revalidateErr = service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			return verifyRcloneWorkflowPlanReadOnlyTx(ctx, tx, candidate.plan)
+		})
+	}
+	if revalidateErr != nil {
+		if errors.Is(revalidateErr, backupasset.ErrConflict) {
 			return backupasset.RclonePublicationSummary{}, false, nil
 		}
-		return backupasset.RclonePublicationSummary{}, false, err
+		return backupasset.RclonePublicationSummary{}, false, revalidateErr
 	}
 	var config backupasset.PublicationConfig
 	if candidate.settling != nil || ready {
 		var err error
-		config, err = service.foundation.PublicationConfig()
+		if db != nil && db != service.db {
+			config, err = service.foundation.PublicationConfigTx(ctx, db)
+		} else {
+			config, err = service.foundation.PublicationConfig()
+		}
 		if err != nil {
 			return backupasset.RclonePublicationSummary{}, false, err
 		}

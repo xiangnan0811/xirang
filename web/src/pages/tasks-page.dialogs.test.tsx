@@ -20,11 +20,10 @@ const { apiClientMock } = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/api/client", () => ({ apiClient: apiClientMock }));
+vi.mock("@/lib/api/task-versioning-api", () => ({ createTaskVersioningApi: () => apiClientMock }));
 vi.mock("@/context/auth-context.hooks", () => ({
   useAuth: () => ({ token: "token", role: "admin" }),
 }));
-vi.mock("@/components/batch-command-dialog", () => ({ BatchCommandDialog: () => null }));
-vi.mock("@/components/batch-result-dialog", () => ({ BatchResultDialog: () => null }));
 vi.mock("@/components/task-rclone-versioning-dialog", () => ({ TaskRcloneVersioningDialog: () => null }));
 vi.mock("@/components/task-run-history", () => ({ TaskRunHistory: () => null }));
 vi.mock("@/components/task-run-detail", () => ({ TaskRunDetail: () => null }));
@@ -40,7 +39,7 @@ const snapshot: TaskRecord = {
   progress: 0,
   startedAt: "-",
   speedMbps: 0,
-  enabled: true,
+  enabled: false,
   executorType: "rsync",
   rsyncPublication: {
     mode: "legacy_mutable",
@@ -72,14 +71,6 @@ function Harness({ tasks }: { tasks: TaskRecord[] }) {
     setHistoryTask: noop,
     selectedRun: null,
     setSelectedRun: noop,
-    batchDialogOpen: false,
-    setBatchDialogOpen: noop,
-    batchDefaultNodeIds: undefined,
-    setBatchDefaultNodeIds: noop,
-    batchResultId: null,
-    setBatchResultId: noop,
-    batchRetain: false,
-    setBatchRetain: noop,
     rsyncVersioningTask,
     setRsyncVersioningTask,
     rsyncVersioningOnCloseAutoFocus: restoreOpener,
@@ -104,6 +95,9 @@ function Harness({ tasks }: { tasks: TaskRecord[] }) {
     setPauseConfirmTask: noop,
     onConfirmPause: asyncNoop,
     onSkipNext: asyncNoop,
+    deleteConfirmTask: null,
+    setDeleteConfirmTask: noop,
+    onConfirmDelete: asyncNoop,
   };
   return (
     <>
@@ -177,9 +171,12 @@ describe("TasksPageDialogs rsync versioning preview handoff", () => {
 
   it("uses the live active-run state instead of the stale dialog snapshot", async () => {
     const user = userEvent.setup();
-    render(<Harness tasks={[{ ...snapshot, hasActiveRun: true }]} />);
+    const { rerender } = render(<Harness tasks={[snapshot]} />);
 
     const connect = await openVersioningWithSshSource(user);
+    expect(connect).not.toHaveAttribute("aria-disabled", "true");
+
+    rerender(<Harness tasks={[{ ...snapshot, hasActiveRun: true }]} />);
     expect(connect).toHaveAttribute("aria-disabled", "true");
     await user.click(connect);
 

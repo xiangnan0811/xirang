@@ -994,3 +994,167 @@ func rsyncTreeCommitForMarkerTest() RsyncTreeCommitV1 {
 		PointDeadlineAt: attempt.PointDeadlineAt, RenameVerified: true, DirectoryFsyncVerified: true,
 	}
 }
+
+func TestRsyncTreeProgressWriterParsesProgressAndPreservesLimit(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	var samples []RsyncBackupProgress
+	limiter := &rsyncTreeOutputLimiter{maximum: 512}
+	writer := &rsyncTreeProgressWriter{
+		limiter: limiter,
+		onLine: func(line string) {
+			if sample, ok := parseRsyncTreeProgressLine(line, func() time.Time { return now }); ok {
+				samples = append(samples, sample)
+			}
+		},
+	}
+	payload := "  1,258,291,200  64%   12.50MB/s    0:00:12 (xfr#3, to-chk=1/5)\r  2,000,000,000B 100%   25.00MB/s    0:00:15\n"
+	if _, err := writer.Write([]byte(payload)); err != nil {
+		t.Fatalf("writer.Write: %v", err)
+	}
+	writer.Flush()
+	if len(samples) != 2 || samples[0].Percent != 64 || samples[0].ThroughputMbps != 100 ||
+		samples[1].Percent != 100 || samples[1].ThroughputMbps != 200 {
+		t.Fatalf("parsed samples=%+v", samples)
+	}
+	if _, err := writer.Write(make([]byte, 513)); err == nil || !limiter.Exceeded() {
+		t.Fatalf("expected output limiter failure on overflow, err=%v exceeded=%v", err, limiter.Exceeded())
+	}
+}
+
+func TestRsyncTreeProgressWriterDoesNotChargeLimiterForProgressLines(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	var samples []RsyncBackupProgress
+	limiter := &rsyncTreeOutputLimiter{maximum: 512}
+	writer := &rsyncTreeProgressWriter{
+		limiter: limiter,
+		onLine: func(line string) {
+			if sample, ok := parseRsyncTreeProgressLine(line, func() time.Time { return now }); ok {
+				samples = append(samples, sample)
+			}
+		},
+	}
+
+	progressLine := "  1,258,291,200  64%   12.50MB/s    0:00:12 (xfr#3, to-chk=1/5)\r"
+	// Write far more than limiter.maximum (512 bytes) of pure progress2 lines.
+	repeated := bytes.Repeat([]byte(progressLine), 64)
+	if _, err := writer.Write(repeated); err != nil {
+		t.Fatalf("pure progress2 lines unexpectedly hit limiter: %v", err)
+	}
+	writer.Flush()
+	if limiter.Exceeded() || len(samples) != 64 {
+		t.Fatalf("exceeded=%v samples=%d, want false and 64", limiter.Exceeded(), len(samples))
+	}
+
+	// Non-progress output still consumes limiter budget and triggers Exceeded().
+	nonProgress := bytes.Repeat([]byte("unexpected error output line\n"), 25)
+	if _, err := writer.Write(nonProgress); err == nil || !limiter.Exceeded() {
+		t.Fatalf("expected non-progress output to trigger limiter.Exceeded(), err=%v exceeded=%v", err, limiter.Exceeded())
+	}
+}
+
+func TestRsyncTreeProgressWriterAcceptsUnknownRemainingTime(t *testing.T) {
+	limiter := &rsyncTreeOutputLimiter{maximum: 4}
+	var samples []RsyncBackupProgress
+	writer := &rsyncTreeProgressWriter{limiter: limiter, onLine: func(line string) {
+		if sample, ok := parseRsyncTreeProgressLine(line, time.Now); ok {
+			samples = append(samples, sample)
+		}
+	}}
+	line := "  100  64%   12.50MB/s    ??:??:?? (xfr#3, ir-chk=1/5)\r"
+	if _, err := writer.Write(bytes.Repeat([]byte(line), 32)); err != nil {
+		t.Fatalf("unknown remaining time exceeded output budget: %v", err)
+	}
+	if _, err := writer.Write([]byte("\n")); err != nil || limiter.written != 0 || len(samples) != 32 {
+		t.Fatalf("samples=%d written=%d err=%v", len(samples), limiter.written, err)
+	}
+	if samples[0].Percent != 64 || samples[0].ThroughputMbps != 100 {
+		t.Fatalf("sample=%+v", samples[0])
+	}
+	for _, invalid := range []string{
+		"100 64% 12.50MB/s ??:??:?? trailing",
+		"100 64% 12.50MB/s ??:00:??",
+		"100 64% 12.50MB/s ??:??:?? (xfr#3, ir-chk=1/5) extra",
+	} {
+		if _, ok := parseRsyncTreeProgressLine(invalid, time.Now); ok {
+			t.Fatalf("accepted invalid progress %q", invalid)
+		}
+	}
+	if _, err := writer.Write([]byte("\r\r\r\r\r")); err == nil || !limiter.Exceeded() {
+		t.Fatal("unpaired terminators did not exceed output budget")
+	}
+}
+
+func TestRsyncTreeProgressWriterChargesUnpairedTerminators(t *testing.T) {
+	progress := []byte("  100  64%   12.50MB/s    0:00:12\r")
+	limiter := &rsyncTreeOutputLimiter{maximum: 4}
+	writer := &rsyncTreeProgressWriter{limiter: limiter, onLine: func(string) {}}
+	if _, err := writer.Write(progress); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("\n")); err != nil || limiter.written != 0 {
+		t.Fatalf("paired LF was charged: written=%d err=%v", limiter.written, err)
+	}
+	if _, err := writer.Write([]byte("\r\r\r\r")); err != nil || limiter.written != 4 {
+		t.Fatalf("unpaired CRs were not charged: written=%d err=%v", limiter.written, err)
+	}
+	if _, err := writer.Write([]byte("\r")); err == nil || !limiter.Exceeded() {
+		t.Fatal("unpaired CR did not exceed the output limit")
+	}
+	directLimiter := &rsyncTreeOutputLimiter{maximum: 2}
+	directWriter := &rsyncTreeProgressWriter{limiter: directLimiter, onLine: func(string) {}}
+	if _, err := directWriter.Write(append(append([]byte(nil), progress...), '\r', '\r')); err != nil || directLimiter.written != 2 {
+		t.Fatalf("CRs following progress were not charged: written=%d err=%v", directLimiter.written, err)
+	}
+	if _, err := directWriter.Write([]byte("\r")); err == nil || !directLimiter.Exceeded() {
+		t.Fatal("repeated CRs after progress bypassed the limit")
+	}
+	newlineLimiter := &rsyncTreeOutputLimiter{maximum: 1}
+	newlineWriter := &rsyncTreeProgressWriter{limiter: newlineLimiter, onLine: func(string) {}}
+	if _, err := newlineWriter.Write([]byte("100 64% 12.50MB/s 0:00:12\n\n")); err != nil || newlineLimiter.written != 1 {
+		t.Fatalf("LF following LF should be charged: written=%d err=%v", newlineLimiter.written, err)
+	}
+}
+
+func TestRsyncTreeProgressPatternRejectsTrailingGarbageAndRunExemptsProgress2WithoutCallback(t *testing.T) {
+	if _, ok := parseRsyncTreeProgressLine("  1,258,291,200  64%   12.50MB/s    0:00:12 trailing non-progress text", time.Now); ok {
+		t.Fatal("expected trailing garbage after progress2 prefix to be rejected")
+	}
+
+	root := t.TempDir()
+	scriptPath := filepath.Join(root, "fake-rsync.sh")
+	script := `#!/bin/sh
+if [ "$1" = "progress-only" ]; then
+  i=0
+  while [ "$i" -lt 40 ]; do
+    printf "  1,258,291,200  64%%   12.50MB/s    0:00:12 (xfr#3, to-chk=1/5)\r"
+    i=$((i + 1))
+  done
+  exit 0
+fi
+printf "  1,258,291,200  64%%   12.50MB/s    0:00:12 unexpected trailing text exceeding limit\n"
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner, err := newLocalRsyncTreeProcessRunner(os.Environ)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Imported baseline style call (Run with nil progress callback) with --info=progress2 succeeds past small maxOutputBytes.
+	res, err := runner.Run(context.Background(), RsyncTreeCommand{
+		Binary: scriptPath,
+		Args:   []string{"progress-only", "--info=progress2"},
+	}, 256)
+	if err != nil || !res.ExitCodeKnown || res.ExitCode != 0 {
+		t.Fatalf("Run with pure progress2 failed: res=%+v err=%v", res, err)
+	}
+
+	// Fake progress2 prefix with trailing non-progress text must charge limiter and exceed 64 bytes.
+	if _, err := runner.Run(context.Background(), RsyncTreeCommand{
+		Binary: scriptPath,
+		Args:   []string{"bad-line", "--info=progress2"},
+	}, 64); err == nil {
+		t.Fatal("expected fake progress2 prefix with trailing text to exceed 64-byte limiter")
+	}
+}

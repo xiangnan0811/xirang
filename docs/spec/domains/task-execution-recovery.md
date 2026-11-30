@@ -4,10 +4,15 @@
 
 ## 配置更新与目标归属
 
-- Task 更新是部分更新，缺字段保留原值；必须提交当前字符串 `revision` 对应的 `expected_revision`。非法/缺失修订返回 400，并发变更 409，前端保留草稿并重新加载，不能自动重试覆盖。
+- Task 更新是部分更新，缺字段保留原值；必须提交当前字符串 `revision` 对应的 `expected_revision`。非法/缺失修订返回 400，并发变更 409，前端通过纯只读 `reloadTaskById` 重新加载最新任务，并在 `TaskEditorDialog` 中使用最新 `draftRef.current` 执行三向草稿合并（`mergeTaskDraftThreeWay`），重载与保存期间通过 `formBusy = saving || reloading` 冻结全部表单输入与提交按钮（`task-create-dialog.{basics,schedule,advanced}.tsx`）：保留用户已修改字段并刷新未编辑的并发变更字段，其中 `(dependsOnTaskId, cronSpec)` 作为耦合调度对实施互斥（设依赖时清空 `cronSpec`），双方对调度/依赖作出分歧修改时置 `scheduleConflict` 并显示警告横幅（`scheduleConflictNotice`）；`buildUpdateInput` 在设置 `dependsOnTaskId` 时按 `effectiveCronSpec = ""` 清空 Cron；保存返回已保存但调度同步不可用 503 时亦走同一合并重载路径（`tasks-api.ts`、`task-create-dialog.tsx`、`use-console-task-operations.ts`、`tasks-page.utils.ts` 共用规范 `isSavedScheduleSyncUnavailableError`，其 `NEGATIVE_SAVED_PHRASE` 拒绝 `not/never/cannot saved`、`*n't saved`、`could not be saved`、`wasn't saved`、`failed to save`、`unsaved`、`未保存`/`未能保存`/`没有保存` 等否定短语），不能自动重试覆盖。批量触发按 `succeededTaskIds` 仅移出已确认成功的任务，部分失败、响应省略或缺失 `runId` 的任务保持选中。
+- 任务列表与详情状态同步：`useTaskOperations` 与 `use-console-tasks-domain.ts` 共用 `TaskCausalOrderState` / `createTaskCausalOrderState`（`listReadStart`、`detailReadStart`、`lastListReadStart`、`appliedTaskPoint`、`omittedTaskPoint`、`lastConfirmedById` 与 `liveTasks`）协调列表、详情、轮询及服务端回拨修订。其中 `lastListReadStart` / `omittedTaskPoint` 列表遗漏围栏仅在单页原子库存快照 `!isMultiPageTaskSnapshot(result) && !_options?.limit && !_options?.offset`（`singlePageAuthoritative`）及显式 `deleteTask` 时生效，跨页快照不会把活动任务误判为 `null`；`lastConfirmedById` 仅在显式 `deleteTask` 或单页快照遗漏时清除，使单页确认后即使发生跨页偏移变动仍可返回已确认任务行；同时 `refreshTasks` 在合并缺失行时仅允许将原本已存在于活动 `liveTasks`（`liveById`）中的行重新保留进列表，仅在 `lastConfirmedById` 中缓存过的详情直读或已归档任务绝不会复活回活动任务库存，单页遗漏（`singlePageAuthoritative`）仍清除过期 `lastConfirmedById` 条目并围栏拦截较早的迟到重载（返回 `null`）。纯只读 `reloadTaskById` 与 `refreshTask`（含 `LogsPage` 刷新，使用 `preserveNewerRevision: true`）均经 `TaskCausalOrderState` 协调并传入 `markMutated: false`，不推进写入代次 `taskVersionRef`。
+- `POST /api/v1/tasks` 的 `cron_spec` 按字段是否显式出现区分语义：显式传入空字符串 `""`（或纯空白）创建手动任务，置 `cron_override=true` 且不从关联 policy 回填 `Policy.CronSpec`；显式传入非空 `cron_spec` 同样置 `cron_override=true`；省略 `cron_spec` 且 `depends_on_task_id != nil` 时不继承 `Policy.CronSpec`（保持手动，`cron_override=false`）；省略 `cron_spec` 且无 `depends_on_task_id` 时继承关联 `Policy.CronSpec`（`cron_override=false`）。
 - 显式空 `cron_spec` 表示手动任务，关联 policy 也不补回 Cron。任务持久化调度继承来源：显式 Cron（包括清空）建立 override，策略重命名、Cron 变化及停用/恢复都不抹掉 override。停用策略停止关联任务并清活动游标；恢复时手动仍手动，自定义用自己的 Cron，继承任务用当前策略 Cron。
 - 配对迁移 `000088_task_cron_override` 仅把与当时策略有效计划不同的历史 Cron 标记为 override；相同值不猜测曾经覆盖。配置导入导出保留来源；使用后禁止降级抹除。
 - Cron 在写入前验证；历史坏 Cron 只隔离该任务并留诊断，不阻断全部启动。配置已保存而即时同步调度失败时返回明确“已保存”的 503，不用旧全行回滚；周期调和恢复调度。
+- `GET /api/v1/tasks` 与 `GET /api/v1/tasks/:id` 在同一只读快照事务（`runTaskReadTx` -> `withReadonlySnapshot` / `database.WithReadonlySnapshot`：SQLite 使用延迟读 `BEGIN` 绕过 `_txlock=immediate` 写锁竞争，PostgreSQL 使用 `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`）内统一执行归属过滤、任务查询、运行中进度查询以及版本化/预览摘要读取：`List` 仅返回 `tasks.archived_at IS NULL` 的未归档任务（即排除已归档任务），`Get` 在快照内执行 operator `ownershipNodeFilter(c, tx)`；同时 `GET /api/v1/tasks/:id`、`GET /api/v1/tasks/:id/logs` 与 `GET /api/v1/tasks/:id/runs` 仍保留对有权限查看的已归档任务及其运行和日志历史的只读访问。
+- 列表和详情的 `has_active_run` 明确给出布尔值，包括无活动运行时的 `false`；只统计当前任务的正数当前节点快照且状态属于活动集合的运行。进度是独立的可选字段，`0` 是有效进度，不能用是否有进度推断活动状态。部分写入响应在无法确定时省略活动标记；客户端仅在旧服务端未提供标记时兼容以进度推断。详情可返回已归档任务，其 `archived_at` 映射为归档状态，不能将其当作活动列表中的任务。
+- `POST /api/v1/tasks/:id/pause` 在 `cancel_running=true` 时覆盖所有可取消的活动执行（包括 retrying、待执行/链式执行及任务状态已成功但恢复运行仍活动的情况）。暂停配置先持久化；若取消遇到并发冲突或执行服务不可用，分别返回安全的 409 或 503，并明确说明任务已暂停但取消未完成。调用者应检查运行状态，不得把失败响应当作暂停已回滚或取消已完成；原始错误仍可供内部识别。`POST /api/v1/tasks/:id/restore` 仅在请求体为空或仅含 ASCII JSON 空白字符（`" \t\r\n"`）时默认使用空 `target_path`；对非空请求体严格校验 JSON 对象，拒绝格式错误、`null`、非对象负载、重复键、未知键或大小写变体键、非字符串 `target_path`、尾随 token 及超限 body，均返回 `400 Bad Request`。
 - API 只公开白名单 `executor_settings`、`executor_secrets_configured`，不输出原始 `executor_config`。Restic 排除规则 `[]` 显式清空；密码空值保留，非空替换保留原始字节（包括空白）。仅重命名等更新保留 Rclone 带宽/并发配置。
 - 任务创建和更新均加密写入非空白 `executor_config`。Core 完成 Restic 兼容转换后、启动服务和调度前，将残留明文原样加密，包括已归档任务。存储加密只更新该列，保留 `updated_at`、任务修订和关联；已有密文沿用原格式。需要改写旧配置时必须显式配置持久 `DATA_ENCRYPTION_KEY`，开发模式的进程临时密钥也不用于改写。读写或加密失败时拒绝启动，重启会继续处理残留记录。升级操作和历史副本边界见[敏感字段保护](../../admin/security.md#敏感字段保护)。
 - policy、模板克隆和导入均保留显式 `enabled=false`；policy 还保留 `verify_enabled=false`、`max_retries=0`。模板克隆始终禁用；省略字段才使用默认，零重试不自动重跑；持久化仍执行加密 hook。
@@ -42,6 +47,7 @@
 不因此拒绝服务端可接受的配置。预估按 UTC 标注，中英切换即时更新；可见页面每秒
 采样分钟变化，恢复可见或聚焦时即使仍处于同一分钟也刷新，支持浏览器时钟前后跳；
 隐藏期间的父级重渲染不得导致返回后预估持续空白；不逐分钟自动播报。
+当 `CronGenerator` 处于非 `custom` 可视化构建模式且当前参数组合无效时，通过 `hasUnresolvedInvalidBuilder` 在面板折叠/重开间保持无效态（仅在有效编辑、切至 `custom`、点击预设、手动输入、外部非自身 `value` 变化或 `disabled` 转为 `true` 时清除，且在依赖 `disabled` 转为 `true` 或外部非自身 `value` 重置时通过 `syncBuilderFromCron` 将 `builderState` 复位为 `{ ...DEFAULT_BUILDER_STATE, ...parseCronBuilderState(value) }`，避免清空计划重新启用后残留旧无效构建器字段），`CronGenerator` 将表单重载/保存冻结属性 `busy`（`controlsDisabled = Boolean(disabled || busy)`）与依赖禁用 `disabled`（`Boolean(draft.dependsOnTaskId)`）分离，在 `busy` 冻结期间保留无效构建器状态与预估抑制，并作为 `cron.builderInvalidHint` 的唯一 `role="alert"` 宿主（即使构建器已折叠也仅展示一条可见告警，`TaskSchedule` 不再重复渲染同文案告警）；同时在无效期间抑制表达式解析与下次运行预估（`!builderInvalid && value.trim()`），并通过 `TaskSchedule` 的 `onBuilderValidityChange` 通知 `TaskEditorDialog`，在未选择上游依赖任务时阻断保存，直至修正参数、切回自定义/预设或清空。
 
 ## 历史任务统计
 
@@ -59,9 +65,8 @@ finished_at 非空运行，分子为 status=success，不按当前 Task 状态�
 `task.duration` 支持 p50/p95/p99，仅统计正 duration_ms，按既有 nearest-rank
 分位算法返回毫秒；不接受旧 `task.duration_p95` 别名。
 
-任务页提供固定三图，默认最近 24 小时，可选 7 天/30 天；时长默认 p95，可切换
-p50/p99。“全部可见任务/指定任务”与任务列表当前状态筛选独立。可配置看板、
-面板 CRUD、指标目录及旧 dashboard URL/API 已退役，不提供兼容转发。
+任务页已移除历史运行三图统计面板，不再在任务页渲染该统计面板；后端 `POST /api/v1/tasks/statistics/query` 接口及上述授权/窗口/聚合/截断合同保持不变。可配置看板、面板 CRUD、指标目录及旧 dashboard URL/API 已退役，不提供兼容转发。
+普通备份执行通过 `SampleWriter.BeginRun` / `RetireRun` 维护 `activeRuns` 显式运行级失败账本（配合有界 FIFO `unownedFailures` 与有界 `lastPersistErr`，`Stop` 支持 nil 安全退出）；在 `TaskRun` 终结写入 `success` 与各 `warning` 终态（含捕获警告、捕获目标校验警告与旧版校验警告）前，`computeRunAverageThroughput` 以脱离父级取消的有界 5 秒超时上下文（`context.WithoutCancel(ctx)`）调用 `SampleWriter.FlushRun(flushCtx, taskID, runStartedAt)` 同步排空队列并收集该次运行（含此前后台批量刷新）的持久化错误，再计算并记录 `throughput_mbps`；若刷新或平均吞吐查询失败，记录告警日志并安全降级为 `0`，不得阻断或失败化运行终结。
 任务日志仅属于任务领域：`GET /api/v1/tasks/:id/logs`、`GET /api/v1/task-runs/:id/logs` 和 `/api/v1/ws/logs` 提供任务/运行日志，并继续使用 `tasks:read` 授权；安全审计日志由独立审计领域保留，不能用任务日志替代。
 
 `GET /api/v1/tasks` 与 `GET /api/v1/tasks/:id` 从任务当前节点对应的普通终态 `TaskRun` 只读投影可选的 `last_finished_at`（UTC）与 `last_duration_ms`（毫秒）。运行必须有正数且匹配任务当前节点的 `node_id_snapshot`、非空 `finished_at`，并处于 `success`、`failed`、`canceled`、`warning` 或 `skipped`。排除恢复和演练后，按 `finished_at DESC, id DESC` 取首条。没有符合条件的运行时省略这两个字段。PostgreSQL 使用 `pg_catalog.to_regclass('task_runs')` 按 `search_path` 探测表，数据库或表探测错误返回 500。
@@ -140,6 +145,7 @@ Task/Run 对，以“查看动作目标运行日志”传入既有 trigger 目�
 批量结果弹窗允许 admin、operator、viewer 显式复制当前身份已读取的结果行与已加载日志，
 不新增写权限要求、执行事实或完整运行证明。复制保留当前任务与日志顺序，逐节点标注真实
 节点/任务 ID、执行或派发状态及已有错误；派发失败、尚未确认不能被解释为执行成功。
+批量触发只将具有已确认运行 ID 的结果计入成功；明确错误计入失败，响应遗漏或缺少运行 ID 的任务标为未确认。失败及未确认项保持选中，用户可核对后再处理，不能把未确认当作失败或成功。
 日志区分未加载、加载中、加载失败和成功加载的准确条数（含 0 条），失败提示不计入日志。
 每任务沿用最多 50 条的请求限制，即使不足上限也不代表完整日志；折叠的已加载日志仍可复制。
 复制不会展开任务、加载更多日志、分页、重试命令或改变任务执行、retain 与关闭清理语义。
@@ -291,8 +297,7 @@ Rsync 操作记录确定选择集合。记录本身不证明完成：仅在退�
 warning 合同保持不变。副本保证传输字节与本次证据一致，不代表活动数据库的事务一致性快照。
 捕获过程耗尽执行时限应记为 failed 并保留超时及底层诊断，不能记为用户取消；用户取消仍走
 原取消补偿。两者在正式传输尚未启动时均不得弄脏前代，未开始任何工作的入口补偿语义不变。
-准备副本期间按固定间隔记录已接收字节与耗时；尚未写入数据时记 info（比对文件清单/校验和），
-已有数据后间隔内无新数据记 warning，不能只留一条开始日志；停止心跳不得等待完整目录遍历。
+准备副本期间按固定间隔记录已接收字节与耗时；仅在无 `--copy-dest` 增量基准的全量捕获时以 10 秒间隔按树已接收字节增量及传输结束总字节增量上报安全吞吐采样（有基准时抑制该树字节采样，避免把本地复制基准字节误算为网络传输吞吐）；尚未写入数据时记 info（比对文件清单/校验和），已有数据后间隔内无新数据记 warning，不能只留一条开始日志；停止心跳不得等待完整目录遍历。该进度采样不改变 `--itemize-changes` 标准输出契约，也不改动 Linux Landlock 或 helper allowlist 边界；受管 Rsync 发布执行器（`RunWithPublication` / `PublicationProgress.OnRsyncProgress`）及 `RunWithProgress` 只要启用 `onProgress != nil` 或命令包含 `--info=progress2`（含无进度回调的导入基线等发布命令）即挂载 `rsyncTreeProgressWriter`，通过整行锚定的 `rsyncTreeProgressLinePattern` 严格识别完整 `--info=progress2` 进度行以触发进度回调并将该类进度行从诊断输出字节上限（`rsyncTreeOutputLimiter`）中剥离。
 Rsync SSH 传输须设置连接超时和 keepalive，静默断开的连接应在分钟级失败并保留诊断，不能挂到任务超时。
 
 ## 旧版 Rclone 可变代次

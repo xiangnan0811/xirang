@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"xirang/backend/internal/apperr"
 	"xirang/backend/internal/auth"
@@ -37,12 +38,13 @@ type TaskRunner interface {
 }
 
 type TaskHandler struct {
-	db               *gorm.DB
-	runner           TaskRunner
-	svc              *task.TaskApiService
-	jwtManager       *auth.JWTManager
-	rsyncVersioning  TaskRsyncVersioningService
-	rcloneVersioning TaskRcloneVersioningService
+	db                 *gorm.DB
+	runner             TaskRunner
+	svc                *task.TaskApiService
+	jwtManager         *auth.JWTManager
+	rsyncVersioning    TaskRsyncVersioningService
+	rcloneVersioning   TaskRcloneVersioningService
+	previewFeatureLive func() (bool, error)
 }
 
 func NewTaskHandler(db *gorm.DB, runner TaskRunner) *TaskHandler {
@@ -118,6 +120,27 @@ func (h *TaskHandler) WithRcloneVersioningService(service TaskRcloneVersioningSe
 	return h
 }
 
+// WithPreviewFeatureLive supplies a check called before opening a read snapshot.
+func (h *TaskHandler) WithPreviewFeatureLive(check func() (bool, error)) *TaskHandler {
+	h.previewFeatureLive = check
+	return h
+}
+
+func (h *TaskHandler) canExposePreview(c *gin.Context) bool {
+	if middleware.CurrentRole(c) != "admin" || h.previewFeatureLive == nil {
+		return false
+	}
+	live, err := h.previewFeatureLive()
+	return err == nil && live
+}
+
+func redactTaskPreview(response *taskResponse, allowed bool) {
+	if !allowed && response.RsyncPublication != nil {
+		response.RsyncPublication.PreviewRecoveryPointID = ""
+		response.RsyncPublication.PreviewBrowseState = ""
+	}
+}
+
 type taskRequest struct {
 	Name            string `json:"name" binding:"required"`
 	NodeID          uint   `json:"node_id" binding:"required"`
@@ -128,7 +151,8 @@ type taskRequest struct {
 	RsyncTarget     string `json:"rsync_target"`
 	ExecutorType    string `json:"executor_type"`
 	ExecutorConfig  string `json:"executor_config"`
-	CronSpec        string `json:"cron_spec"`
+	// Omitted inherits the policy schedule; an explicit empty string creates a manual task.
+	CronSpec *string `json:"cron_spec"`
 }
 
 // taskUpdateRequest keeps raw JSON members so omitted fields remain
@@ -169,15 +193,16 @@ type TaskUpdateExecutorSecretsSchema struct {
 // taskUpdateRequest above so omission, explicit empty values, and nullable
 // relationship clears remain distinguishable.
 type TaskUpdateRequestSchema struct {
-	ExpectedRevision string                            `json:"expected_revision" binding:"required" minLength:"1" maxLength:"20" example:"1789344404185193005"`
-	Name             string                            `json:"name"`
-	NodeID           uint                              `json:"node_id"`
-	PolicyID         *uint                             `json:"policy_id" extensions:"x-nullable"`
-	DependsOnTaskID  *uint                             `json:"depends_on_task_id" extensions:"x-nullable"`
-	Command          string                            `json:"command"`
-	RsyncSource      string                            `json:"rsync_source"`
-	RsyncTarget      string                            `json:"rsync_target"`
-	ExecutorType     string                            `json:"executor_type"`
+	ExpectedRevision string `json:"expected_revision" binding:"required" minLength:"1" maxLength:"20" example:"1789344404185193005"`
+	Name             string `json:"name"`
+	NodeID           uint   `json:"node_id"`
+	PolicyID         *uint  `json:"policy_id" extensions:"x-nullable"`
+	DependsOnTaskID  *uint  `json:"depends_on_task_id" extensions:"x-nullable"`
+	Command          string `json:"command"`
+	RsyncSource      string `json:"rsync_source"`
+	RsyncTarget      string `json:"rsync_target"`
+	ExecutorType     string `json:"executor_type"`
+	// An explicit empty string clears the schedule; omission preserves it.
 	CronSpec         string                            `json:"cron_spec"`
 	ExecutorSettings *TaskUpdateExecutorSettingsSchema `json:"executor_settings"`
 	ExecutorSecrets  *TaskUpdateExecutorSecretsSchema  `json:"executor_secrets"`
@@ -331,6 +356,8 @@ type taskLatestTerminalMeta struct {
 // encrypted executor_config.
 type taskResponse struct {
 	model.Task
+	// Authoritative on list and detail reads; omitted from partial write responses.
+	HasActiveRun              *bool                                 `json:"has_active_run,omitempty"`
 	Policy                    *taskPolicyResponse                   `json:"policy,omitempty"`
 	Revision                  string                                `json:"revision"`
 	ExecutorSettings          any                                   `json:"executor_settings"`
@@ -345,7 +372,23 @@ func (h *TaskHandler) taskResponse(ctx context.Context, taskEntity model.Task) t
 	return h.taskResponseWithMeta(ctx, taskEntity, nil)
 }
 
+type rsyncVersioningSummaryTxProvider interface {
+	RsyncVersioningSummaryTx(ctx context.Context, db *gorm.DB, taskID uint) (backupasset.RsyncVersioningSummary, error)
+}
+
+type rcloneVersioningSummaryTxProvider interface {
+	RcloneVersioningSummaryTx(ctx context.Context, db *gorm.DB, taskID uint) (backupasset.RclonePublicationSummary, error)
+}
+
+func (h *TaskHandler) runTaskReadTx(ctx context.Context, fn func(tx *gorm.DB) error) error {
+	return withReadonlySnapshot(ctx, h.db, fn)
+}
+
 func (h *TaskHandler) taskResponseWithMeta(ctx context.Context, taskEntity model.Task, meta *taskLatestTerminalMeta) taskResponse {
+	return h.taskResponseWithMetaTx(ctx, nil, taskEntity, meta)
+}
+
+func (h *TaskHandler) taskResponseWithMetaTx(ctx context.Context, tx *gorm.DB, taskEntity model.Task, meta *taskLatestTerminalMeta) taskResponse {
 	policy := taskPolicyResponseFor(taskEntity.Policy)
 	response := taskResponse{
 		Task:     sanitizeTaskForResponse(taskEntity),
@@ -368,19 +411,44 @@ func (h *TaskHandler) taskResponseWithMeta(ctx context.Context, taskEntity model
 	executorType := strings.ToLower(strings.TrimSpace(taskEntity.ExecutorType))
 
 	if executorType == "rsync" && h.rsyncVersioning != nil {
-		summary, err := h.rsyncVersioning.RsyncVersioningSummary(ctx, taskEntity.ID)
-		if err != nil || summary.Validate() != nil {
+		var summary backupasset.RsyncVersioningSummary
+		var err error
+		txUsed := false
+		if tx != nil {
+			if txProvider, ok := h.rsyncVersioning.(rsyncVersioningSummaryTxProvider); ok {
+				txUsed = true
+				summary, err = txProvider.RsyncVersioningSummaryTx(ctx, tx, taskEntity.ID)
+			} else {
+				summary, err = h.rsyncVersioning.RsyncVersioningSummary(ctx, taskEntity.ID)
+			}
+		} else {
+			summary, err = h.rsyncVersioning.RsyncVersioningSummary(ctx, taskEntity.ID)
+		}
+		if err != nil || summary.Validate() != nil || (txUsed && response.Revision != "" && summary.TaskRevision != response.Revision) {
 			summary = backupasset.RsyncVersioningSummary{
 				Mode: backupasset.PublicationLegacyMutable, State: backupasset.RsyncVersioningBlocked,
 				ReasonCode: backupasset.RsyncVersioningReasonUnsupported, CapabilityRevision: 1,
+				TaskRevision: response.Revision,
 			}
 		}
 		response.RsyncPublication = &summary
 	}
 	if executorType == "rclone" && h.rcloneVersioning != nil {
-		summary, err := h.rcloneVersioning.RcloneVersioningSummary(ctx, taskEntity.ID)
-		if err != nil {
-			summary = backupasset.RclonePublicationSummary{}
+		var summary backupasset.RclonePublicationSummary
+		var err error
+		txUsed := false
+		if tx != nil {
+			if txProvider, ok := h.rcloneVersioning.(rcloneVersioningSummaryTxProvider); ok {
+				txUsed = true
+				summary, err = txProvider.RcloneVersioningSummaryTx(ctx, tx, taskEntity.ID)
+			} else {
+				summary, err = h.rcloneVersioning.RcloneVersioningSummary(ctx, taskEntity.ID)
+			}
+		} else {
+			summary, err = h.rcloneVersioning.RcloneVersioningSummary(ctx, taskEntity.ID)
+		}
+		if err != nil || (txUsed && response.Revision != "" && summary.TaskRevision != response.Revision) {
+			summary = backupasset.RclonePublicationSummary{TaskRevision: response.Revision}
 		}
 		summary = backupasset.SafeRclonePublicationSummary(summary)
 		response.RclonePublication = &summary
@@ -392,6 +460,7 @@ type taskReadRow struct {
 	model.Task     `gorm:"embedded"`
 	LastFinishedAt *time.Time `gorm:"column:last_finished_at"`
 	LastDurationMs *int64     `gorm:"column:last_duration_ms"`
+	HasActiveRun   bool       `gorm:"-"`
 }
 
 func (row taskReadRow) latestTerminalMeta() *taskLatestTerminalMeta {
@@ -402,12 +471,54 @@ func (row taskReadRow) latestTerminalMeta() *taskLatestTerminalMeta {
 	return &taskLatestTerminalMeta{FinishedAt: &finishedUTC, DurationMs: row.LastDurationMs}
 }
 
-func (h *TaskHandler) taskResponses(ctx context.Context, tasks []taskReadRow) []taskResponse {
+func (h *TaskHandler) taskResponsesTx(ctx context.Context, tx *gorm.DB, tasks []taskReadRow) []taskResponse {
 	responses := make([]taskResponse, 0, len(tasks))
 	for _, row := range tasks {
-		responses = append(responses, h.taskResponseWithMeta(ctx, row.Task, row.latestTerminalMeta()))
+		response := h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
+		response.HasActiveRun = &row.HasActiveRun
+		responses = append(responses, response)
 	}
 	return responses
+}
+
+// projectTaskActivity reads at most one row per task in the task snapshot.
+// The latest running progress is independent of pending or retrying activity.
+func projectTaskActivity(ctx context.Context, tx *gorm.DB, tasks []taskReadRow, hasRuns bool) error {
+	ids := make([]uint, len(tasks))
+	for i := range tasks {
+		ids[i] = tasks[i].ID
+		tasks[i].Progress = nil
+	}
+	if !hasRuns || len(ids) == 0 {
+		return nil
+	}
+	var runs []struct {
+		TaskID   uint
+		Progress *int
+	}
+	if err := tx.WithContext(ctx).Raw(`
+		SELECT active.task_id, running.progress
+		FROM (
+		  SELECT candidate.task_id, MAX(CASE WHEN candidate.status = ? THEN candidate.id ELSE NULL END) AS running_id
+		  FROM task_runs AS candidate
+		  JOIN tasks AS task_entity ON task_entity.id = candidate.task_id
+		    AND task_entity.node_id = candidate.node_id_snapshot
+		  WHERE candidate.task_id IN ? AND candidate.node_id_snapshot > ? AND candidate.status IN ?
+		  GROUP BY candidate.task_id
+		) AS active LEFT JOIN task_runs AS running ON running.id = active.running_id`,
+		model.TaskRunStatusRunning, ids, model.TaskRunNodeIDLegacyUnknown, model.TaskRunActiveStatuses()).Scan(&runs).Error; err != nil {
+		return err
+	}
+	byID := make(map[uint]*taskReadRow, len(tasks))
+	for i := range tasks {
+		byID[tasks[i].ID] = &tasks[i]
+	}
+	for _, run := range runs {
+		row := byID[run.TaskID]
+		row.HasActiveRun = true
+		row.Progress = run.Progress
+	}
+	return nil
 }
 
 func hasTaskRunTable(ctx context.Context, db *gorm.DB) (bool, error) {
@@ -462,7 +573,7 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 
 // List godoc
 // @Summary      列出任务
-// @Description  返回任务列表（分页），支持按状态、节点、策略、关键字过滤
+// @Description  返回任务列表（分页），has_active_run 包含当前节点的 pending、running 和 retrying 执行；progress 仅在 running 时提供（包括 0）。
 // @Tags         tasks
 // @Security     Bearer
 // @Produce      json
@@ -480,112 +591,96 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 // @Router       /tasks [get]
 func (h *TaskHandler) List(c *gin.Context) {
 	ctx := c.Request.Context()
-	query := h.db.WithContext(ctx).Model(&model.Task{})
-
-	if nodeIDs, needFilter, err := ownershipNodeFilter(c, h.db); err != nil {
-		respondInternalError(c, err)
-		return
-	} else if needFilter {
-		query = query.Where("tasks.node_id IN ?", nodeIDs)
-	}
 
 	status := strings.TrimSpace(c.Query("status"))
-	if status != "" {
-		query = query.Where("tasks.status = ?", status)
-	}
+	var filterNodeID *uint
 	if rawNodeID := strings.TrimSpace(c.Query("node_id")); rawNodeID != "" {
-		nodeID, err := strconv.ParseUint(rawNodeID, 10, 64)
-		if err == nil {
-			query = query.Where("tasks.node_id = ?", uint(nodeID))
+		if parsed, parseErr := strconv.ParseUint(rawNodeID, 10, 64); parseErr == nil {
+			v := uint(parsed)
+			filterNodeID = &v
 		}
 	}
+	var filterPolicyID *uint
 	if rawPolicyID := strings.TrimSpace(c.Query("policy_id")); rawPolicyID != "" {
-		policyID, err := strconv.ParseUint(rawPolicyID, 10, 64)
-		if err == nil {
-			query = query.Where("tasks.policy_id = ?", uint(policyID))
+		if parsed, parseErr := strconv.ParseUint(rawPolicyID, 10, 64); parseErr == nil {
+			v := uint(parsed)
+			filterPolicyID = &v
 		}
 	}
-	if keyword := strings.TrimSpace(c.Query("keyword")); keyword != "" {
-		escaped := strings.NewReplacer("%", "\\%", "_", "\\_").Replace(keyword)
-		fuzzyKeyword := "%" + escaped + "%"
-		query = query.Where("tasks.name LIKE ? ESCAPE '\\' OR tasks.command LIKE ? ESCAPE '\\' OR tasks.rsync_source LIKE ? ESCAPE '\\' OR tasks.rsync_target LIKE ? ESCAPE '\\'", fuzzyKeyword, fuzzyKeyword, fuzzyKeyword, fuzzyKeyword)
-	}
+	keyword := strings.TrimSpace(c.Query("keyword"))
 
 	pg := parsePagination(c, 100, "created_at", map[string]bool{
 		"id": true, "created_at": true, "updated_at": true, "status": true, "name": true,
 		"node_id": true, "policy_id": true, "last_run_at": true, "next_run_at": true,
 		"last_finished_at": true, "recent_activity": true,
 	})
-	hasRuns, err := hasTaskRunTable(ctx, h.db)
+
+	var total int64
+	var responses []taskResponse
+	allowPreview := h.canExposePreview(c)
+	err := h.runTaskReadTx(ctx, func(tx *gorm.DB) error {
+		nodeIDs, needFilter, err := ownershipNodeFilter(c, tx)
+		if err != nil {
+			return err
+		}
+		hasRuns, err := hasTaskRunTable(ctx, tx)
+		if err != nil {
+			return err
+		}
+		orderClause := resolveTaskListSort(c, hasRuns, tx.Name() == "sqlite")
+
+		query := tx.WithContext(ctx).Model(&model.Task{}).Where("tasks.archived_at IS NULL")
+		if needFilter {
+			query = query.Where("tasks.node_id IN ?", nodeIDs)
+		}
+		if status != "" {
+			query = query.Where("tasks.status = ?", status)
+		}
+		if filterNodeID != nil {
+			query = query.Where("tasks.node_id = ?", *filterNodeID)
+		}
+		if filterPolicyID != nil {
+			query = query.Where("tasks.policy_id = ?", *filterPolicyID)
+		}
+		if keyword != "" {
+			escaped := strings.NewReplacer("%", "\\%", "_", "\\_").Replace(keyword)
+			fuzzyKeyword := "%" + escaped + "%"
+			query = query.Where("tasks.name LIKE ? ESCAPE '\\' OR tasks.command LIKE ? ESCAPE '\\' OR tasks.rsync_source LIKE ? ESCAPE '\\' OR tasks.rsync_target LIKE ? ESCAPE '\\'", fuzzyKeyword, fuzzyKeyword, fuzzyKeyword, fuzzyKeyword)
+		}
+
+		if err := query.Count(&total).Error; err != nil {
+			return err
+		}
+
+		var tasks []taskReadRow
+		offset := (pg.Page - 1) * pg.PageSize
+		findQuery := taskReadQuery(query, hasRuns)
+		if err := findQuery.Order(orderClause).Offset(offset).Limit(pg.PageSize).Find(&tasks).Error; err != nil {
+			return err
+		}
+
+		if err := projectTaskActivity(ctx, tx, tasks, hasRuns); err != nil {
+			return err
+		}
+		for i := range tasks {
+			tasks[i].Node = tasks[i].Node.Sanitized()
+		}
+		responses = h.taskResponsesTx(ctx, tx, tasks)
+		for i := range responses {
+			redactTaskPreview(&responses[i], allowPreview)
+		}
+		return nil
+	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	orderClause := resolveTaskListSort(c, hasRuns, h.db.Name() == "sqlite")
-
-	var total int64
-	if err := query.Count(&total).Error; err != nil {
-		respondInternalError(c, err)
-		return
-	}
-
-	offset := (pg.Page - 1) * pg.PageSize
-	var tasks []taskReadRow
-	findQuery := taskReadQuery(query, hasRuns)
-	if err := findQuery.Order(orderClause).Offset(offset).Limit(pg.PageSize).Find(&tasks).Error; err != nil {
-		respondInternalError(c, err)
-		return
-	}
-	for i := range tasks {
-		tasks[i].Node = tasks[i].Node.Sanitized()
-	}
-	// 为有 running TaskRun 的任务填充实时进度（覆盖备份和恢复场景）
-	taskIDs := make([]uint, len(tasks))
-	for i, t := range tasks {
-		taskIDs[i] = t.ID
-	}
-	if len(taskIDs) > 0 && hasRuns {
-		type taskProgress struct {
-			TaskID   uint
-			Progress int
-		}
-		var rows []taskProgress
-		if err := h.db.WithContext(ctx).Raw(`
-				SELECT current_run.task_id, current_run.progress
-				FROM task_runs AS current_run
-				WHERE current_run.id IN (
-					SELECT MAX(candidate.id)
-					FROM task_runs AS candidate
-					JOIN tasks AS task_entity
-					  ON task_entity.id = candidate.task_id
-					 AND task_entity.node_id = candidate.node_id_snapshot
-					WHERE candidate.task_id IN ?
-					  AND candidate.node_id_snapshot > ?
-					  AND candidate.status = ?
-					GROUP BY candidate.task_id
-				)`,
-			taskIDs, model.TaskRunNodeIDLegacyUnknown, model.TaskRunStatusRunning,
-		).Scan(&rows).Error; err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		pm := make(map[uint]int, len(rows))
-		for _, r := range rows {
-			pm[r.TaskID] = r.Progress
-		}
-		for i := range tasks {
-			if p, ok := pm[tasks[i].ID]; ok {
-				v := p
-				tasks[i].Progress = &v
-			}
-		}
-	}
-	respondPaginated(c, h.taskResponses(ctx, tasks), total, pg.Page, pg.PageSize)
+	respondPaginated(c, responses, total, pg.Page, pg.PageSize)
 }
 
 // Get godoc
 // @Summary      获取任务详情
-// @Description  返回单个任务的详细信息
+// @Description  返回单个任务的详细信息；has_active_run 包含当前节点的 pending、running 和 retrying 执行，progress 仅在 running 时提供（包括 0）。
 // @Tags         tasks
 // @Security     Bearer
 // @Produce      json
@@ -600,37 +695,69 @@ func (h *TaskHandler) Get(c *gin.Context) {
 	if !ok {
 		return
 	}
-	hasRuns, err := hasTaskRunTable(ctx, h.db)
+	allowPreview := h.canExposePreview(c)
+	var response taskResponse
+	notFound := false
+	forbidden := false
+	err := h.runTaskReadTx(ctx, func(tx *gorm.DB) error {
+		nodeIDs, needFilter, err := ownershipNodeFilter(c, tx)
+		if err != nil {
+			if errors.Is(err, errUnknownRole) {
+				forbidden = true
+				return nil
+			}
+			return err
+		}
+		hasRuns, err := hasTaskRunTable(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var row taskReadRow
+		readQuery := taskReadQuery(tx.WithContext(ctx), hasRuns).Where("tasks.id = ?", id)
+		if err := readQuery.First(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				notFound = true
+				return nil
+			}
+			return err
+		}
+		if needFilter {
+			owned := false
+			for _, nodeID := range nodeIDs {
+				if nodeID == row.NodeID {
+					owned = true
+					break
+				}
+			}
+			if !owned {
+				forbidden = true
+				return nil
+			}
+		}
+		rows := []taskReadRow{row}
+		if err := projectTaskActivity(ctx, tx, rows, hasRuns); err != nil {
+			return err
+		}
+		row = rows[0]
+		row.Node = row.Node.Sanitized()
+		response = h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
+		response.HasActiveRun = &row.HasActiveRun
+		redactTaskPreview(&response, allowPreview)
+		return nil
+	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	var row taskReadRow
-	if err := taskReadQuery(h.db.WithContext(ctx), hasRuns).Where("tasks.id = ?", id).First(&row).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			respondNotFound(c, "任务不存在")
-			return
-		}
-		respondInternalError(c, err)
+	if forbidden {
+		respondForbidden(c, "权限不足")
 		return
 	}
-	taskEntity := &row.Task
-	taskEntity.Node = taskEntity.Node.Sanitized()
-	// 查询最新 running TaskRun 的进度（覆盖备份和恢复场景）
-	if hasRuns {
-		var runProgress []int
-		if err := h.db.WithContext(ctx).Model(&model.TaskRun{}).
-			Where("task_id = ? AND node_id_snapshot = ? AND node_id_snapshot > ? AND status = ?",
-				taskEntity.ID, taskEntity.NodeID, model.TaskRunNodeIDLegacyUnknown, model.TaskRunStatusRunning).
-			Order("id DESC").Limit(1).
-			Pluck("progress", &runProgress).Error; err != nil {
-			respondInternalError(c, err)
-			return
-		} else if len(runProgress) > 0 {
-			taskEntity.Progress = &runProgress[0]
-		}
+	if notFound {
+		respondNotFound(c, "任务不存在")
+		return
 	}
-	respondOK(c, h.taskResponseWithMeta(ctx, *taskEntity, row.latestTerminalMeta()))
+	respondOK(c, response)
 }
 
 // Create godoc
@@ -661,6 +788,13 @@ func (h *TaskHandler) Create(c *gin.Context) {
 		return
 	}
 
+	var cronSpec string
+	var cronSpecSet bool
+	if req.CronSpec != nil {
+		cronSpec = *req.CronSpec
+		cronSpecSet = true
+	}
+
 	taskEntity, err := h.service().CreateTask(c.Request.Context(), task.CreateTaskInput{
 		Name:            req.Name,
 		NodeID:          req.NodeID,
@@ -671,7 +805,8 @@ func (h *TaskHandler) Create(c *gin.Context) {
 		RsyncTarget:     req.RsyncTarget,
 		ExecutorType:    req.ExecutorType,
 		ExecutorConfig:  req.ExecutorConfig,
-		CronSpec:        req.CronSpec,
+		CronSpec:        cronSpec,
+		CronSpecSet:     cronSpecSet,
 	})
 	if err != nil {
 		if task.IsTaskValidationError(err) {
@@ -681,7 +816,9 @@ func (h *TaskHandler) Create(c *gin.Context) {
 		}
 		return
 	}
-	respondCreated(c, h.taskResponse(c.Request.Context(), taskEntity))
+	response := h.taskResponse(c.Request.Context(), taskEntity)
+	redactTaskPreview(&response, h.canExposePreview(c))
+	respondCreated(c, response)
 }
 
 // Update godoc
@@ -772,7 +909,9 @@ func (h *TaskHandler) Update(c *gin.Context) {
 		}
 		return
 	}
-	respondOK(c, h.taskResponse(c.Request.Context(), taskEntity))
+	response := h.taskResponse(c.Request.Context(), taskEntity)
+	redactTaskPreview(&response, h.canExposePreview(c))
+	respondOK(c, response)
 }
 
 // Delete godoc
@@ -964,6 +1103,10 @@ func (h *TaskHandler) ReconcileLegacyRcloneWrite(c *gin.Context) {
 	respondMessage(c, "已确认远端停止；任务保持暂停，需完成新备份后才能恢复")
 }
 
+type TaskPauseRequest struct {
+	CancelRunning bool `json:"cancel_running"`
+}
+
 // Pause 暂停任务调度。
 // @Summary      暂停任务
 // @Description  暂停任务的定时调度，可选是否取消当前运行
@@ -972,22 +1115,33 @@ func (h *TaskHandler) ReconcileLegacyRcloneWrite(c *gin.Context) {
 // @Accept       json
 // @Produce      json
 // @Param        id    path      int  true  "任务 ID"
-// @Param        body  body      object  false  "可选：cancel_running=true 取消当前运行"
+// @Param        body  body      TaskPauseRequest  false  "可选：cancel_running=true 取消当前运行"
 // @Success      200   {object}  handlers.Response
 // @Failure      400   {object}  handlers.Response
 // @Failure      401   {object}  handlers.Response
+// @Failure      404   {object}  handlers.Response
+// @Failure      409   {object}  handlers.Response  "已暂停，取消运行发生冲突"
+// @Failure      500   {object}  handlers.Response
+// @Failure      503   {object}  handlers.Response  "已暂停，取消运行暂不可用"
 // @Router       /tasks/{id}/pause [post]
 func (h *TaskHandler) Pause(c *gin.Context) {
 	id, ok := parseID(c, "id")
 	if !ok {
 		return
 	}
-	var req struct {
-		CancelRunning bool `json:"cancel_running"`
-	}
+	var req TaskPauseRequest
 	_ = c.ShouldBindJSON(&req) // optional body
 	if err := h.runner.Pause(id, req.CancelRunning); err != nil {
-		respondBadRequest(c, err.Error())
+		switch {
+		case errors.Is(err, task.ErrPauseCancellationConflict):
+			respondConflict(c, "任务已暂停，但取消当前运行发生冲突")
+		case errors.Is(err, task.ErrPauseCancellationUnavailable):
+			respondServiceUnavailable(c, "任务已暂停，但取消当前运行暂不可用")
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			respondNotFound(c, "任务不存在")
+		default:
+			respondInternalError(c, err)
+		}
 		return
 	}
 	respondMessage(c, "paused")
@@ -1044,18 +1198,109 @@ func (h *TaskHandler) SkipNext(c *gin.Context) {
 	respondMessage(c, "skip_next set")
 }
 
+// RestoreTaskRequest is the optional restore body; an empty target selects the default.
+type RestoreTaskRequest struct {
+	TargetPath string `json:"target_path"`
+}
+
+// validJSONUnicode rejects invalid UTF-8 and unpaired JSON surrogate escapes,
+// which encoding/json would otherwise silently replace with U+FFFD.
+func validJSONUnicode(raw []byte) bool {
+	if !utf8.Valid(raw) {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			continue
+		}
+		i++
+		if raw[i] != 'u' || i+4 >= len(raw) {
+			continue
+		}
+		code, err := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		if err != nil {
+			return false
+		}
+		i += 4
+		if code >= 0xdc00 && code <= 0xdfff {
+			return false
+		}
+		if code >= 0xd800 && code <= 0xdbff {
+			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return false
+			}
+			low, err := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+			if err != nil || low < 0xdc00 || low > 0xdfff {
+				return false
+			}
+			i += 6
+		}
+	}
+	return true
+}
+
+func parseRestoreTargetPath(body []byte) (string, bool) {
+	if !validJSONUnicode(body) {
+		return "", false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	token, err := decoder.Token()
+	if err != nil {
+		return "", false
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '{' {
+		return "", false
+	}
+	targetPath := ""
+	seenTargetPath := false
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return "", false
+		}
+		key, ok := keyToken.(string)
+		if !ok || key != "target_path" || seenTargetPath {
+			return "", false
+		}
+		seenTargetPath = true
+		valToken, err := decoder.Token()
+		if err != nil {
+			return "", false
+		}
+		val, ok := valToken.(string)
+		if !ok {
+			return "", false
+		}
+		targetPath = val
+	}
+	endToken, err := decoder.Token()
+	if err != nil {
+		return "", false
+	}
+	if endDelim, ok := endToken.(json.Delim); !ok || endDelim != '}' {
+		return "", false
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return "", false
+	}
+	return targetPath, true
+}
+
 // Restore 触发备份恢复，将备份数据反向同步回源路径或指定的自定义路径。
 // @Summary      触发备份恢复
-// @Description  将备份数据反向同步回源路径或指定的自定义路径
+// @Description  将备份数据反向同步回源路径或指定的自定义路径；请求体为空或仅含 target_path 字符串，最大 1 MiB。
 // @Tags         tasks
 // @Security     Bearer
 // @Accept       json
 // @Produce      json
 // @Param        id    path      int     true   "任务 ID"
-// @Param        body  body      object  false  "可选：target_path 自定义恢复路径"
+// @Param        body  body      RestoreTaskRequest  false  "可选：target_path 自定义恢复路径"
 // @Success      200   {object}  handlers.Response
 // @Failure      400   {object}  handlers.Response
 // @Failure      401   {object}  handlers.Response
+// @Failure      409   {object}  handlers.Response
 // @Router       /tasks/{id}/restore [post]
 func (h *TaskHandler) Restore(c *gin.Context) {
 	id, ok := parseID(c, "id")
@@ -1063,13 +1308,27 @@ func (h *TaskHandler) Restore(c *gin.Context) {
 		return
 	}
 
-	var req struct {
-		TargetPath string `json:"target_path"`
+	targetPath := ""
+	// 允许空 body（使用默认恢复路径），但拒绝非法 JSON、非字符串字段值、重复键或大小写变体键
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		const maxRestoreBodyBytes = 1 << 20
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(c.Request.Body, maxRestoreBodyBytes+1))
+		if readErr != nil || len(bodyBytes) > maxRestoreBodyBytes {
+			respondBadRequest(c, "请求参数不合法")
+			return
+		}
+		trimmed := bytes.Trim(bodyBytes, " \t\r\n")
+		if len(trimmed) > 0 {
+			parsedTargetPath, valid := parseRestoreTargetPath(trimmed)
+			if !valid {
+				respondBadRequest(c, "请求参数不合法")
+				return
+			}
+			targetPath = parsedTargetPath
+		}
 	}
-	// 允许空 body（使用默认恢复路径）
-	_ = c.ShouldBindJSON(&req)
 
-	runID, err := h.runner.TriggerRestore(id, req.TargetPath)
+	runID, err := h.runner.TriggerRestore(id, targetPath)
 	if err != nil {
 		writeCredentialAuditFromGin(c, h.db, credentialaudit.Event{
 			Action:       "task.restore_trigger",
@@ -1078,7 +1337,7 @@ func (h *TaskHandler) Restore(c *gin.Context) {
 			Outcome:      credentialaudit.OutcomeFailure,
 			ErrorMessage: err.Error(),
 			Metadata: map[string]any{
-				"custom_target": strings.TrimSpace(req.TargetPath) != "",
+				"custom_target": strings.TrimSpace(targetPath) != "",
 			},
 		})
 		if errors.Is(err, task.ErrTaskArchived) {
@@ -1096,7 +1355,7 @@ func (h *TaskHandler) Restore(c *gin.Context) {
 		TaskRunID: credentialaudit.PtrUint(runID),
 		Outcome:   credentialaudit.OutcomeSuccess,
 		Metadata: map[string]any{
-			"custom_target": strings.TrimSpace(req.TargetPath) != "",
+			"custom_target": strings.TrimSpace(targetPath) != "",
 		},
 	})
 

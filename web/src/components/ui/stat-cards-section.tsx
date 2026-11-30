@@ -35,6 +35,8 @@ type StatCardItem = {
   href?: string;
   /** Optional click handler; turns the card into an interactive button with hover lift. */
   onClick?: () => void;
+  /** Current state for toggle buttons. */
+  pressed?: boolean;
 };
 
 type StatCardsSectionProps = {
@@ -162,7 +164,7 @@ export function StatCardsSection({
 
         if (isButton) {
           return (
-            <motion.button key={cardKey} type="button" onClick={item.onClick} {...sharedMotionProps}>
+            <motion.button key={cardKey} type="button" onClick={item.onClick} aria-pressed={item.pressed} {...sharedMotionProps}>
               {cardBody}
             </motion.button>
           );
