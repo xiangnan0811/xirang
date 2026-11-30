@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+
+## [0.74.7](https://github.com/xiangnan0811/xirang/compare/v0.74.6...v0.74.7) (2026-11-30)
+
+
+### 🐛 Bug Fixes
+
+* **tasks:** 完善任务页与执行结果处理 ([#754](https://github.com/xiangnan0811/xirang/issues/754)) ([c56e563](https://github.com/xiangnan0811/xirang/commit/c56e5634b4a35badf3d6c010f8c9b69559815462))
+
 ### 任务列表与执行
 
 - 「任务」页更新列表、卡片、状态筛选和批量操作。任务状态区分别显示活动运行、进度和最近完成记录，执行历史支持分页。启动备份、重试、暂停、停止和归档各自显示实际结果；批量触发保留失败或未确认的选择，批量命令等所有已选任务及其节点可用后才开放。
@@ -14,14 +22,6 @@
 - 调用恢复 API 时省略请求体、使用 `{}`，或传入只有字符串 `target_path` 的 JSON 对象。`null`、未知字段及其他非法请求体返回 400。以 `cancel_running=true` 暂停任务若返回 409 或 503，调度已暂停，取消结果仍需确认。自动化调用者应查询任务和活动运行后再处置。
 - 本次无需新增数据库迁移或配置。升级前保全数据库、配置、匹配的加密密钥和备份副本，暂停新任务准入并排空旧 Core 的任务、恢复和仓库操作。替换同版本 Core 和内置前端后，待浏览器加载新版资源再继续操作。需要版本化预检时，在新版 Core 上重新获取票据。
 - 回退前同样排空在途操作并保全当前数据，配套恢复旧版 Core 和前端。旧版会恢复此前的任务界面、取消和预检行为，以及更宽松的恢复请求解析。换版不会撤销已提交的任务、已发布的恢复点或已建立的仓库关联，既有迁移降级限制继续适用。
-
-
-## [0.74.7](https://github.com/xiangnan0811/xirang/compare/v0.74.6...v0.74.7) (2026-11-30)
-
-
-### 🐛 Bug Fixes
-
-* **tasks:** 完善任务页与执行结果处理 ([#754](https://github.com/xiangnan0811/xirang/issues/754)) ([c56e563](https://github.com/xiangnan0811/xirang/commit/c56e5634b4a35badf3d6c010f8c9b69559815462))
 
 ## [0.74.6](https://github.com/xiangnan0811/xirang/compare/v0.74.5...v0.74.6) (2026-11-29)
 
