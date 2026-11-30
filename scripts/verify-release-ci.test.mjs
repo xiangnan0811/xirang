@@ -63,21 +63,24 @@ test('a movable ref or malformed verification response never authorizes promotio
   await assert.rejects(verifyReleaseCI({ repository, sha, request: async () => ({}) }), /Invalid CI response/);
 });
 
-test('slow complete CI can succeed after the former 25-minute deadline', async () => {
+test('slow complete CI can succeed after 71 minutes', async () => {
   let clock = 0;
+  assert.equal(DEFAULT_CI_WAIT_SECONDS, 5400);
   const run = await verifyReleaseCI({ repository, sha, waitSeconds: DEFAULT_CI_WAIT_SECONDS,
-    request: async () => ({ workflow_runs: [{ ...success, status: clock < 35 * 60_000 ? 'in_progress' : 'completed' }] }),
+    request: async () => ({ workflow_runs: [{ ...success, status: clock < 71 * 60_000 ? 'in_progress' : 'completed' }] }),
     now: () => clock, sleep: async ms => { clock += ms; } });
   assert.equal(run.id, success.id);
-  assert.equal(clock, 35 * 60_000);
+  assert.equal(clock, 71 * 60_000);
 });
 
-test('extended wait still denies missing CI at its deadline', async () => {
-  let clock = 0;
-  await assert.rejects(verifyReleaseCI({ repository, sha, waitSeconds: DEFAULT_CI_WAIT_SECONDS,
-    request: async () => ({ workflow_runs: [] }), now: () => clock,
-    sleep: async ms => { clock += ms; } }), /missing or pending/);
-  assert.equal(clock, DEFAULT_CI_WAIT_SECONDS * 1000);
+test('extended wait denies missing or pending CI at 90 minutes', async () => {
+  for (const workflow_runs of [[], [{ ...success, status: 'in_progress', conclusion: null }]]) {
+    let clock = 0;
+    await assert.rejects(verifyReleaseCI({ repository, sha, waitSeconds: 5400,
+      request: async () => ({ workflow_runs }), now: () => clock,
+      sleep: async ms => { clock += ms; } }), /missing or pending/);
+    assert.equal(clock, 90 * 60_000);
+  }
 });
 
 test('failed CI aborts the extended wait immediately', async () => {
@@ -88,10 +91,12 @@ test('failed CI aborts the extended wait immediately', async () => {
   assert.equal(clock, 15_000);
 });
 
-test('promotion with zero wait still refuses pending CI without sleeping', async () => {
-  await assert.rejects(verifyReleaseCI({ repository, sha, waitSeconds: 0,
-    request: async () => ({ workflow_runs: [{ ...success, status: 'in_progress' }] }),
-    sleep: async () => { assert.fail('promotion must not wait'); } }), /missing or pending/);
+test('promotion and the helper default refuse pending CI without sleeping', async () => {
+  for (const waitSeconds of [0, undefined]) {
+    await assert.rejects(verifyReleaseCI({ repository, sha, waitSeconds,
+      request: async () => ({ workflow_runs: [{ ...success, status: 'in_progress' }] }),
+      sleep: async () => { assert.fail('verification must not wait'); } }), /missing or pending/);
+  }
 });
 
 test('invalid wait bounds are rejected before querying CI', async () => {

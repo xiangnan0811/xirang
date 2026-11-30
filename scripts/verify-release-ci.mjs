@@ -2,7 +2,7 @@ import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
-export const DEFAULT_CI_WAIT_SECONDS = 3600;
+export const DEFAULT_CI_WAIT_SECONDS = 5400;
 
 // Only a complete CI push run in this repository's main branch is release evidence.
 // A newer failed/pending attempt must never be hidden by an older successful run.
