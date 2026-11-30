@@ -64,6 +64,9 @@ npm run dev
 | 迁移 UTC 安全及回归 | `bash scripts/check-migration-utc-safety.sh`、`bash scripts/check-migration-utc-safety.test.sh` |
 | 推送前完整门禁 | `bash scripts/local-ci-parity.sh` |
 
+后端修改及所需生成物就绪后，在提交候选进行独立审查前运行 `make lint-backend`；
+相关测试检查可并行运行，正常 pre-push 门禁仍然适用。
+
 前端 `npm run check` 依次执行本地依赖补丁完整性校验、中英文语言资源 key 对齐检查、
 typecheck、lint、测试与构建。正常 pre-push 通过 `scripts/local-ci-parity.sh` 调用该入口，
 前端 CI 也调用同一入口；pre-push 还执行后端 lint、测试、构建、漏洞检查、前端完整
