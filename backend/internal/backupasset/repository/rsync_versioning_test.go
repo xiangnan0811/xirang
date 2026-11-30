@@ -2692,19 +2692,18 @@ func TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres(t *testi
 				}
 				var pid int
 				if err := tx.Statement.ConnPool.QueryRowContext(tx.Statement.Context, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-					tx.AddError(err)
+					_ = tx.AddError(err)
 					return
 				}
 				locked <- pid
 				select {
 				case <-release:
 				case <-tx.Statement.Context.Done():
-					tx.AddError(tx.Statement.Context.Err())
+					_ = tx.AddError(tx.Statement.Context.Err())
 				}
 			}); err != nil {
 				t.Fatal(err)
 			}
-			defer db.Callback().Query().Remove(callback)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			firstDone, secondDone := make(chan result, 1), make(chan result, 1)

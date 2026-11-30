@@ -411,7 +411,7 @@ metrics.remote_bearer_token
 
 | 变量 | 类型 | 默认值 | 必填 | 说明 |
 |------|------|--------|------|------|
-| `TASK_TRAFFIC_RETENTION_DAYS` | int | `8` | 否 | 任务流量数据保留天数；Settings 键 `retention.task_traffic_days`，DB 覆盖优先，每轮动态读取；读取超时或失败时跳过本轮清理；环境 `0` 停止清理，Settings API 允许范围为 `1..365` |
+| `TASK_TRAFFIC_RETENTION_DAYS` | int | `8` | 否 | 任务流量数据保留天数；Settings 键 `retention.task_traffic_days`，DB 覆盖优先。后台清理的 5 秒期限包括每轮动态读取设置；读取超时或失败时跳过本轮清理。环境 `0` 停止清理，Settings API 允许范围为 `1..365` |
 | `TASK_RUN_RETENTION_DAYS` | int | `90` | 否 | 普通任务执行历史保留天数；Settings 键 `retention.task_run_days`，DB 覆盖优先，每轮动态读取；环境 `0` 停止清理，Settings API 允许范围为 `1..3650`；当前非空备份代次（含 dirty）、恢复记录及活动演练引用的来源证据不按此期限删除 |
 | `RETENTION_CHECK_INTERVAL` | duration | `6h` | 否 | 备份保留策略检查间隔（最小 1m），定期清理过期备份并检查存储空间 |
 | `BACKUP_STORAGE_MIN_FREE_GB` | int | `10` | 否 | 本地备份存储最低剩余空间（GB），低于此值触发告警；Settings 键 `storage.min_free_gb`，DB 覆盖优先，更新后在下一次空间检查使用 |

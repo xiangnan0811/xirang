@@ -288,7 +288,6 @@ func TestMetricOperationsUseBoundedContexts(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	defer db.Callback().Update().Remove("test:progress-context")
 	writer.WriteProgress(context.Background(), taskEntity.ID, runID, 50)
 	if !progressDeadline {
 		t.Fatal("progress update had no deadline")
@@ -301,7 +300,6 @@ func TestMetricOperationsUseBoundedContexts(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	defer db.Callback().Row().Remove("test:avg-context")
 	m := &Manager{db: db, sampleWriter: writer}
 	_ = m.computeRunAverageThroughput(context.Background(), taskEntity.ID, time.Now().Add(-time.Minute), time.Now())
 	if !avgDeadline {
@@ -614,6 +612,7 @@ func TestCompletedTerminalPersistenceAfterDeadline(t *testing.T) {
 
 func testCompletedTerminalPersistenceAfterDeadline(t *testing.T, db *gorm.DB, postgres bool) {
 	t.Helper()
+	workerStuck := false
 	for _, restore := range []bool{false, true} {
 		for _, outcome := range []TaskStatus{StatusSuccess, StatusWarning} {
 			name := "ordinary/" + string(outcome)
@@ -682,7 +681,6 @@ func testCompletedTerminalPersistenceAfterDeadline(t *testing.T, db *gorm.DB, po
 				}); err != nil {
 					t.Fatal(err)
 				}
-				defer db.Callback().Query().Remove(callback)
 
 				providerCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 				defer cancel()
@@ -713,7 +711,12 @@ func testCompletedTerminalPersistenceAfterDeadline(t *testing.T, db *gorm.DB, po
 						case <-done:
 						case <-time.After(3 * time.Second):
 							t.Error("terminal writer did not stop during cleanup")
+							workerStuck = true
+							return
 						}
+					}
+					if err := db.Callback().Query().Remove(callback); err != nil {
+						t.Errorf("remove terminal context callback: %v", err)
 					}
 				}()
 
@@ -782,6 +785,9 @@ func testCompletedTerminalPersistenceAfterDeadline(t *testing.T, db *gorm.DB, po
 					}
 				}
 			})
+			if workerStuck {
+				return
+			}
 		}
 	}
 }

@@ -81,7 +81,14 @@ func NewSampleWriter(db *gorm.DB, sampleRetentionDays int, settingsSvc *settings
 }
 
 func resolveRetentionDays(svc *settings.Service, key string, fallback int) (int, error) {
-	return resolveRetentionDaysWithContext(nil, svc, key, fallback)
+	if svc == nil {
+		if fallback <= 0 {
+			return 0, nil
+		}
+		return fallback, nil
+	}
+	raw, err := svc.ResolveEffective(key)
+	return parseRetentionDays(key, raw, err)
 }
 
 func resolveRetentionDaysWithContext(ctx context.Context, svc *settings.Service, key string, fallback int) (int, error) {
@@ -93,6 +100,10 @@ func resolveRetentionDaysWithContext(ctx context.Context, svc *settings.Service,
 	}
 
 	raw, err := svc.ResolveEffectiveContext(ctx, key)
+	return parseRetentionDays(key, raw, err)
+}
+
+func parseRetentionDays(key, raw string, err error) (int, error) {
 	if err != nil {
 		return 0, err
 	}
