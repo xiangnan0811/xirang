@@ -16,6 +16,13 @@
 - 回退前同样排空在途操作并保全当前数据，配套恢复旧版 Core 和前端。旧版会恢复此前的任务界面、取消和预检行为，以及更宽松的恢复请求解析。换版不会撤销已提交的任务、已发布的恢复点或已建立的仓库关联，既有迁移降级限制继续适用。
 
 
+## [0.74.7](https://github.com/xiangnan0811/xirang/compare/v0.74.6...v0.74.7) (2026-11-30)
+
+
+### 🐛 Bug Fixes
+
+* **tasks:** 完善任务页与执行结果处理 ([#754](https://github.com/xiangnan0811/xirang/issues/754)) ([c56e563](https://github.com/xiangnan0811/xirang/commit/c56e5634b4a35badf3d6c010f8c9b69559815462))
+
 ## [0.74.6](https://github.com/xiangnan0811/xirang/compare/v0.74.5...v0.74.6) (2026-11-29)
 
 
