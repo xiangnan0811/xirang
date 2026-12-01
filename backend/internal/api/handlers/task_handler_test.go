@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
@@ -1763,6 +1764,47 @@ func TestTaskRestoreRejectsArchivedTask(t *testing.T) {
 	}
 	if runs != 0 {
 		t.Fatalf("archived restore launched %d run(s)", runs)
+	}
+}
+
+func TestTaskRestoreComposedAndMissingTaskPreserveRouteContract(t *testing.T) {
+	db := openTaskHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.Task{}, &model.TaskRun{}, &model.CredentialAuditEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	node := model.Node{Name: "composed-restore-node", Host: "127.0.0.1", BackupDir: "composed-restore"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	taskEntity := model.Task{Name: "composed-restore", NodeID: node.ID, ExecutorType: backupsource.ExecutorType, Status: "pending"}
+	if err := db.Create(&taskEntity).Error; err != nil {
+		t.Fatal(err)
+	}
+	manager := taskPkg.NewManager(db, nil, nil, nil, nil, nil, 8, 90)
+	t.Cleanup(func() { _ = manager.Shutdown(context.Background()) })
+	router := withAdminRole(gin.New())
+	router.POST("/tasks/:id/restore", NewTaskHandler(db, manager).Restore)
+	for _, tc := range []struct {
+		name, path, body, message string
+	}{
+		{"malformed composed request", fmt.Sprintf("/tasks/%d/restore", taskEntity.ID), `{invalid`, "请求参数不合法"},
+		{"composed request", fmt.Sprintf("/tasks/%d/restore", taskEntity.ID), `{}`, "组合备份仅支持受控恢复"},
+		{"missing task", "/tasks/999999/restore", `{}`, "任务不存在"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
+			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), tc.message) {
+				t.Fatalf("status=%d body=%s, want 400 and %q", response.Code, response.Body.String(), tc.message)
+			}
+		})
+	}
+	var runs int64
+	if err := db.Model(&model.TaskRun{}).Where("task_id = ?", taskEntity.ID).Count(&runs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if runs != 0 {
+		t.Fatalf("composed restore created %d runs", runs)
 	}
 }
 

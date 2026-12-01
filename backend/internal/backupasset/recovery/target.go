@@ -6248,8 +6248,8 @@ func (target *recoverySFTPTarget) CreateDirectory(
 	permit TargetWritePermit,
 	request CreateTargetDirectoryRequest,
 ) error {
-	_, err := target.CreateStructuralDirectory(ctx, permit, request)
-	return err
+	// Composed restores use CreateStructuralDirectory with a typed item permit.
+	return ErrRecoveryTargetUnavailable
 }
 
 func (target *recoverySFTPTarget) WriteAtomic(

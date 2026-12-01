@@ -1352,20 +1352,6 @@ func (h *TaskHandler) Restore(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var restoreTask struct{ ExecutorType string }
-	result := h.db.WithContext(c.Request.Context()).Model(&model.Task{}).Select("executor_type").Where("id = ?", id).Take(&restoreTask)
-	if result.Error != nil {
-		if errors.Is(result.Error, gorm.ErrRecordNotFound) {
-			respondNotFound(c, "任务不存在")
-		} else {
-			respondInternalError(c, result.Error)
-		}
-		return
-	}
-	if restoreTask.ExecutorType == backupsource.ExecutorType {
-		respondBadRequest(c, "组合备份仅支持受控恢复")
-		return
-	}
 
 	targetPath := ""
 	// 允许空 body（使用默认恢复路径），但拒绝非法 JSON、非字符串字段值、重复键或大小写变体键

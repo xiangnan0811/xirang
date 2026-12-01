@@ -321,7 +321,7 @@ workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要�
 需要当前采用或 PR 保护结论时另核 `live_eligibility` 和有效 required checks，分别
 记录观察时间与结果。部分或未完成的 case 如实报告，不能称为完整四阶段证明。
 
-PostgreSQL 取证以该次 checkout 的已认证必跑清单为准。离线复验按清单重放每组原始测试事件，核对所需用例和归档文件齐备。
+PostgreSQL 取证以该次 checkout 的已认证必跑清单为准。离线复验按清单重放每组原始测试事件，核对所需用例和归档文件齐备；当前清单下非必需子测试允许跳过，但摘要必须与原始事件精确一致，必需路径及其子树不得跳过。
 
 在已有权限移除证据工作区前，保留原 checkout 和规范 Git common-directory 身份，
 以及离线重放所需的工作区内容、工具与依赖（包括必要的未跟踪或忽略文件）；

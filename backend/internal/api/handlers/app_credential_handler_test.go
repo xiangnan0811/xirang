@@ -37,6 +37,16 @@ func setupCredentialTestDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(&model.AppCredential{}, &model.Policy{}); err != nil {
 		t.Fatalf("failed to migrate: %v", err)
 	}
+	// This reference table is created by the composed-sources SQL migration.
+	if err := db.Exec(`CREATE TABLE task_backup_source_credentials (
+		task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+		credential_id INTEGER NOT NULL REFERENCES app_credentials(id) ON DELETE RESTRICT,
+		PRIMARY KEY (task_id, credential_id))`).Error; err != nil {
+		t.Fatalf("create composed credential references: %v", err)
+	}
+	if err := db.Exec(`CREATE INDEX idx_task_backup_source_credentials_credential ON task_backup_source_credentials(credential_id)`).Error; err != nil {
+		t.Fatalf("create composed credential reference index: %v", err)
+	}
 	return db
 }
 
