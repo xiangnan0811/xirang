@@ -26,6 +26,15 @@ export function isRecoveryPointCatalogReady(status: CatalogStatus): boolean {
     status.permissions.list;
 }
 
+export function isRecoveryPointCatalogInitialPending(status: CatalogStatus): boolean {
+  return status.generation === null &&
+    status.latestBuild === null &&
+    status.coverage.status === "unavailable" &&
+    status.staleness.status === "unknown" &&
+    status.contentAvailability.available &&
+    status.permissions.list;
+}
+
 export function catalogReadinessTerminalNotice(status: CatalogStatus): CatalogReadinessNotice | null {
   if (status.generation?.state === "failed" || status.coverage.status === "failed") {
     return "catalogFailed";
@@ -52,8 +61,9 @@ export async function waitForRecoveryPointCatalogReady(input: {
   token: string;
   recoveryPointId: string;
   signal: AbortSignal;
+  waitForInitialGeneration?: boolean;
 }): Promise<CatalogReadinessResult> {
-  const { token, recoveryPointId, signal } = input;
+  const { token, recoveryPointId, signal, waitForInitialGeneration } = input;
   if (signal.aborted) return { status: "aborted" };
 
   const combined = new AbortController();
@@ -70,7 +80,9 @@ export async function waitForRecoveryPointCatalogReady(input: {
       if (signal.aborted) return { status: "aborted" };
       if (timedOut) return { status: "timeout" };
       const catalog = await awaitAbortable(
-        apiClient.getRecoveryPointCatalogStatus(token, recoveryPointId, combined.signal),
+        waitForInitialGeneration
+          ? apiClient.getRecoveryPointCatalogStatus(token, recoveryPointId, combined.signal, true)
+          : apiClient.getRecoveryPointCatalogStatus(token, recoveryPointId, combined.signal),
         combined.signal,
       );
       if (signal.aborted) return { status: "aborted" };
@@ -81,7 +93,9 @@ export async function waitForRecoveryPointCatalogReady(input: {
       if (isRecoveryPointCatalogReady(catalog.value)) {
         return { status: "ready", catalog: catalog.value };
       }
-      const notice = catalogReadinessTerminalNotice(catalog.value);
+      const notice = waitForInitialGeneration && isRecoveryPointCatalogInitialPending(catalog.value)
+        ? null
+        : catalogReadinessTerminalNotice(catalog.value);
       if (notice !== null) {
         return { status: "terminal", notice, catalog: catalog.value };
       }

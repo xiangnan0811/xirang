@@ -741,9 +741,18 @@ export function createRecoveryPointsApi() {
       token: string,
       recoveryPointId: string,
       signal?: AbortSignal,
+      requireExplicitInitialGeneration = false,
     ): Promise<CatalogProjection<CatalogStatus>> {
       const raw = await request<unknown>(`/recovery-points/${encodeURIComponent(recoveryPointId)}/catalog-status`, { token, signal });
-      return mapCatalogStatus(raw);
+      const mapped = mapCatalogStatus(raw);
+      if (requireExplicitInitialGeneration && mapped.status === "available" && isRawObject(raw) &&
+        (raw.generation !== null || raw.latest_build !== null) &&
+        mapped.value.generation === null && mapped.value.latestBuild === null &&
+        mapped.value.coverage.status === "unavailable" && mapped.value.staleness.status === "unknown" &&
+        mapped.value.contentAvailability.available && mapped.value.permissions.list) {
+        return blocked();
+      }
+      return mapped;
     },
 
     async getRecoveryPointEvidence(

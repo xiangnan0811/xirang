@@ -452,6 +452,26 @@ export function mapBackupRepositoryMutationResult(value: unknown): CatalogProjec
   };
 }
 
+export function mapBackupRepositoryConnectResult(value: unknown, allowSingleFile = false): CatalogProjection<BackupRepositoryMutationResult> {
+  if (!isRawObject(value)) return blocked();
+  if (Object.hasOwn(value, "unavailable_reason") || Object.hasOwn(value, "UnavailableReason")) {
+    const reason = value.unavailable_reason;
+    if (!allowSingleFile || Object.keys(value).length !== 1 || !Object.hasOwn(value, "unavailable_reason") ||
+      !isRawObject(reason) || Object.keys(reason).length !== 2 ||
+      !Object.hasOwn(reason, "code") || !Object.hasOwn(reason, "params") ||
+      reason.code !== "rsync_single_file_target_unsupported" ||
+      !isRawObject(reason.params) || Object.keys(reason.params).length !== 0) {
+      return blocked();
+    }
+    return { status: "blocked", reason: { code: "rsync_single_file_target_unsupported", params: {} } };
+  }
+  const pascal = Object.hasOwn(value, "Repository");
+  if (Object.keys(value).some((key) => pascal
+    ? key !== "Repository" && key !== "MutablePoint"
+    : key !== "repository" && key !== "mutable_point")) return blocked();
+  return mapBackupRepositoryMutationResult(value);
+}
+
 export function mapBackupRepository(value: unknown): CatalogProjection<BackupRepository> {
   if (!isRawObject(value)) {
     return blocked();
@@ -554,7 +574,7 @@ export function createBackupRepositoriesApi() {
           ...(input.replaceAccess ? { replace_access: true } : {}),
         },
       });
-      return mapBackupRepositoryMutationResult(raw);
+      return mapBackupRepositoryConnectResult(raw, !input.repositoryId);
     },
 
     async reconcileBackupRepository(

@@ -14,6 +14,7 @@ var (
 	ErrSymlinkDenied     = errors.New("symbolic link access denied")
 	ErrNotRegular        = errors.New("file is not regular")
 	ErrNotDirectory      = errors.New("file is not a directory")
+	ErrRegularRoot       = fmt.Errorf("%w: root is a regular file", ErrNotDirectory)
 	ErrResourceLimit     = errors.New("file access resource limit exceeded")
 	ErrSourceChanged     = errors.New("file source changed during operation")
 	ErrStrictUnavailable = errors.New("strict file access unavailable")

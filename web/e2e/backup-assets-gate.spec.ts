@@ -480,6 +480,114 @@ test("remote Rsync preflight opens a usable mobile preview dialog without connec
   expect(connectionRequests).toBe(0);
 });
 
+for (const language of ["zh", "en"] as const) {
+  const labels = language === "zh" ? {
+    more: "任务 legacy-rsync 更多操作",
+    preview: "查看备份文件",
+    start: "开始扫描",
+    close: "关闭",
+    pending: "已连接存储，目录扫描正在排队或进行中，可能需要一些时间。可关闭并稍后从任务重新打开。",
+    errors: ["当前备份暂不可浏览，请稍后重试。", "扫描文件目录失败，请稍后重试。", "文件目录扫描未完整完成，请稍后重试。", "文件目录当前暂不可用，请稍后重试。", "扫描备份目录失败，请稍后重试。"],
+    single: "该备份仅包含单个文件，此视图用于浏览目录，无法浏览该备份。",
+  } : {
+    more: "More actions for task legacy-rsync",
+    preview: "View backup files",
+    start: "Start scan",
+    close: "Close",
+    pending: "Connected. The directory scan is queued or in progress and may take time. You can close this dialog and revisit it from the task later.",
+    errors: ["This backup copy is not currently browsable. Try again later.", "Failed to scan the file directory. Try again later.", "The file directory scan did not finish completely. Try again later.", "The file directory is currently unavailable. Try again later.", "Failed to scan the backup directory. Try again later."],
+    single: "This backup contains a single file. This view lists directories, so it cannot browse this backup.",
+  };
+
+  for (const scenario of ["pending", "single"] as const) {
+    test(`task preview ${scenario} outcome in ${language}`, async ({ page }) => {
+      const narrow = language === "en" && scenario === "single";
+      const taskName = narrow ? `legacy-rsync-${"longtaskname".repeat(6)}` : "legacy-rsync";
+      if (narrow) await page.setViewportSize({ width: 320, height: 720 });
+      await seedSession(page, language);
+      await page.addInitScript(() => localStorage.setItem("xirang.tasks.view", JSON.stringify("list")));
+      await mockEmptyFileSources(page, "admin", { tasks: [{ ...tooltipTask(905, taskName), status: "success" }] });
+      let catalogRequests = 0;
+      const mutableCapabilities = { ...fixture.repositories[0].capabilities, diff: false, native_history: false };
+      const mutableRepository = {
+        ...fixture.repositories[0], provider_kind: "rsync", version_mode: "mutable_head",
+        immutability_level: "mutable", capabilities: mutableCapabilities,
+        lineages: [{ ...fixture.repositories[0].lineages[0], task_id: 905, task_name: taskName, publication_mode: "legacy_mutable" }],
+      };
+      const mutablePoint = {
+        ...fixture.recoveryPoints.online[0], lineage: { producing_task_id: 905 },
+        semantics: "mutable_head", state: "observed", immutability_level: "mutable",
+        manifest_digest: "", entry_count: 0, logical_bytes: 0,
+        captured_at: null, committed_at: null, capabilities: mutableCapabilities,
+        producing_task_name: taskName,
+      };
+      await page.route("**/backup-repositories/connect", async (route) => {
+        expect(route.request().postDataJSON()).toEqual({ task_id: 905 });
+        await route.fulfill(envelope(scenario === "single"
+          ? { unavailable_reason: { code: "rsync_single_file_target_unsupported", params: {} } }
+          : { repository: mutableRepository, mutable_point: mutablePoint }));
+      });
+      await page.route("**/recovery-points/*/catalog-status", async (route) => {
+        catalogRequests += 1;
+        const complete = fixture.recoveryPoints.online[0].catalog;
+        await route.fulfill(envelope(catalogRequests <= 2 ? {
+          ...complete,
+          generation: null,
+          latest_build: null,
+          coverage: { ...complete.coverage, status: "unavailable", indexed_entries: 0, expected_entries: null },
+          staleness: { status: "unknown", observed_at: null, reason: null },
+        } : complete));
+      });
+      await page.goto("/app/tasks");
+      const opener = page.getByRole("button", { name: labels.more.replace("legacy-rsync", taskName), exact: true });
+      await opener.click();
+      await page.getByRole("menuitem", { name: labels.preview, exact: true }).click();
+      const dialog = page.getByRole("dialog");
+      let observedCatalogRequests = 0;
+      const secondCatalogRequest = scenario === "pending"
+        ? page.waitForRequest((request) => request.url().includes("/catalog-status") && ++observedCatalogRequests === 2)
+        : null;
+      const firstCatalogResponse = scenario === "pending"
+        ? page.waitForResponse((response) => response.url().includes("/catalog-status"))
+        : null;
+      const start = dialog.getByRole("button", { name: labels.start, exact: true });
+      const close = dialog.getByRole("button", { name: labels.close, exact: true }).last();
+      if (narrow) {
+        const titleBounds = (await dialog.getByRole("heading").boundingBox())!;
+        const closeBounds = (await dialog.getByRole("button", { name: labels.close, exact: true }).first().boundingBox())!;
+        expect(titleBounds.x + titleBounds.width).toBeLessThanOrEqual(closeBounds.x);
+        expect(titleBounds.height).toBeGreaterThan(30);
+      }
+      await start.focus();
+      await start.press("Enter");
+      await expect(close).toBeFocused();
+
+      if (scenario === "single") {
+        await expect(dialog.getByText(labels.single, { exact: true })).toBeVisible();
+        await expect(dialog.getByRole("button", { name: labels.close, exact: true })).toHaveCount(2);
+        await expect(dialog.getByRole("button")).toHaveCount(2);
+        await expect(dialog.getByRole("button", { name: labels.start, exact: true })).toHaveCount(0);
+        await expect(dialog.getByRole("link")).toHaveCount(0);
+        expect(catalogRequests).toBe(0);
+        if (narrow) await page.keyboard.press("Escape");
+        else await close.click();
+        await expect(dialog).toBeHidden();
+        await expect(opener).toBeVisible();
+        await expect(opener).toBeFocused();
+      } else {
+        await firstCatalogResponse;
+        await secondCatalogRequest;
+        await expect(dialog.getByText(labels.pending, { exact: true })).toBeVisible();
+        await expect(close).toBeFocused();
+        expect(catalogRequests).toBeGreaterThanOrEqual(1);
+        for (const error of labels.errors) await expect(dialog.getByText(error, { exact: true })).toHaveCount(0);
+        await expect(page).toHaveURL(new RegExp(`/app/backups/data\\?taskId=905&recoveryPointId=${fixture.ids.onlineRecoveryPoint}`));
+        expect(catalogRequests).toBeGreaterThanOrEqual(2);
+      }
+    });
+  }
+}
+
 test("empty operator Files entry offers only the overview", async ({ page }) => {
   await seedSession(page, "zh", "operator");
   await mockEmptyFileSources(page, "operator");

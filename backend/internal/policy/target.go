@@ -75,8 +75,8 @@ func CanonicalTargetPath(raw string) (string, error) {
 	}
 }
 
-// ManualNodeTargetPath derives an isolated default for a standalone task that
-// has no policy identity. Policy tasks should always use PolicyNodeTargetPath.
+// ManualNodeTargetPath preserves the historical node-derived default used by
+// standalone Restic tasks. New standalone Rsync tasks use per-task targets.
 func ManualNodeTargetPath(basePath string, nodeID uint) string {
 	if nodeID == 0 {
 		return ""

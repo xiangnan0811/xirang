@@ -1137,6 +1137,7 @@ const en = {
 
   taskPreviewConnect: {
     title: "Scan backup directory — {{name}}",
+    singleFileTitle: "File preview unavailable — {{name}}",
     description: "To browse files for the first time, scan this task's backup directory to build a file list.",
     safetyProbe: "1. Connect storage → 2. Scan file directory → 3. Ready",
     safetyMutation: "Read-only scan. No backup files will be modified or deleted.",
@@ -1147,12 +1148,13 @@ const en = {
     status: {
       idle: "Click \"Start scan\" to prepare a browsable file list.",
       connecting: "Connecting to backup storage…",
-      indexing: "Connected. Scanning file directory…",
+      indexing: "Connected. The directory scan is queued or in progress and may take time. You can close this dialog and revisit it from the task later.",
       ready: "File list is ready",
-      timedOut: "The directory is still being scanned in the background. You can reopen it from the task later.",
+      timedOut: "Scanning may take time. You can close this dialog and reopen it from the task later.",
     },
     notice: {
       connectBlocked: "Could not connect to this task's backup directory. Try again later or check the task settings.",
+      singleFileUnsupported: "This backup contains a single file. This view lists directories, so it cannot browse this backup.",
       missingPoint: "No browsable backup copy was found. Refresh the task and try again.",
       catalogBlocked: "This backup copy is not currently browsable. Try again later.",
       catalogFailed: "Failed to scan the file directory. Try again later.",

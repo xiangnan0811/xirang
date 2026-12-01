@@ -4300,7 +4300,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "从现有 Task 派生只读访问并先探测后接入；不接受任意 Provider 路径或凭据",
+                "description": "从现有 Task 派生只读访问并先探测后接入；不接受任意 Provider 路径或凭据\n单文件 Rsync 本地目标的仅 Task 请求返回 data={\"unavailable_reason\":{\"code\":\"rsync_single_file_target_unsupported\",\"params\":{}}}；成功接入时仅返回 Repository 和 MutablePoint，后者可为 null。两种结果互斥。",
                 "consumes": [
                     "application/json"
                 ],
@@ -4334,7 +4334,7 @@ const docTemplate = `{
                                     "type": "object",
                                     "properties": {
                                         "data": {
-                                            "$ref": "#/definitions/xirang_backend_internal_backupasset_repository.ConnectResult"
+                                            "$ref": "#/definitions/internal_api_handlers.backupRepositoryConnectResponse"
                                         }
                                     }
                                 }
@@ -19465,6 +19465,25 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_api_handlers.backupRepositoryConnectResponse": {
+            "type": "object",
+            "properties": {
+                "MutablePoint": {
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/xirang_backend_internal_backupasset.RecoveryPointDTO"
+                        }
+                    ],
+                    "x-nullable": true
+                },
+                "Repository": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset.RepositoryDTO"
+                },
+                "unavailable_reason": {
+                    "$ref": "#/definitions/internal_api_handlers.backupRepositoryUnavailableReason"
+                }
+            }
+        },
         "internal_api_handlers.backupRepositoryImportReviewPayload": {
             "type": "object",
             "properties": {
@@ -19484,6 +19503,40 @@ const docTemplate = `{
                 },
                 "limit": {
                     "type": "integer"
+                }
+            }
+        },
+        "internal_api_handlers.backupRepositoryUnavailableCode": {
+            "type": "string",
+            "enum": [
+                "rsync_single_file_target_unsupported"
+            ],
+            "x-enum-varnames": [
+                "backupRepositoryRsyncSingleFileUnsupported"
+            ]
+        },
+        "internal_api_handlers.backupRepositoryUnavailableReason": {
+            "type": "object",
+            "required": [
+                "code",
+                "params"
+            ],
+            "properties": {
+                "code": {
+                    "enum": [
+                        "rsync_single_file_target_unsupported"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/internal_api_handlers.backupRepositoryUnavailableCode"
+                        }
+                    ]
+                },
+                "params": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
                 }
             }
         },

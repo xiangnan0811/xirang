@@ -8,6 +8,9 @@ import (
 	"xirang/backend/internal/backupasset/provider"
 )
 
+// ErrRsyncSingleFileTarget is returned only by task-only Connect when the local target is a regular file.
+var ErrRsyncSingleFileTarget = errors.New("rsync single-file target is unsupported")
+
 type CapabilityError struct {
 	Reason        backupasset.CapabilityReason
 	CorrelationID string

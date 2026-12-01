@@ -6,6 +6,7 @@ import {
   mapBackupImportDiscoveryResult,
   mapBackupRebuildResult,
   mapBackupRepository,
+  mapBackupRepositoryConnectResult,
   mapBackupRepositoryMutationResult,
 } from "./backup-repositories-api";
 
@@ -559,6 +560,66 @@ describe("backup repositories API boundary", () => {
       method: "POST",
       token: "token",
       signal,
+    });
+  });
+
+  describe("mapBackupRepositoryConnectResult", () => {
+    const code = "rsync_single_file_target_unsupported";
+    const reason = { code, params: {} };
+    const blocked = { status: "blocked", reason: { code: "unknown_internal_state", params: {} } };
+
+    it("accepts only the exact single-file outcome and preserves normal success", () => {
+      expect(mapBackupRepositoryConnectResult({ unavailable_reason: reason }, true))
+        .toEqual({ status: "blocked", reason });
+      for (const value of [
+        { repository: rawRepository() },
+        { repository: rawRepository(), mutable_point: null },
+        { repository: rawRepository(), mutable_point: rawMutablePoint() },
+        { Repository: rawRepository() },
+        { Repository: rawRepository(), MutablePoint: null },
+        { Repository: rawRepository(), MutablePoint: rawMutablePoint() },
+      ]) expect(mapBackupRepositoryConnectResult(value).status).toBe("available");
+    });
+
+    it.each([
+      { UnavailableReason: reason },
+      { unavailable_reason: reason, UnavailableReason: reason },
+      { unavailable_reason: reason, repository: rawRepository() },
+      { unavailable_reason: reason, MutablePoint: null },
+      { unavailable_reason: reason, extra: true },
+      { unavailable_reason: { code } },
+      { unavailable_reason: { params: {} } },
+      { unavailable_reason: { code, params: null } },
+      { unavailable_reason: { code, params: [] } },
+      { unavailable_reason: { code, params: { target: "file" } } },
+      { unavailable_reason: { code, params: {}, extra: true } },
+      { unavailable_reason: { code: "other", params: {} } },
+      { repository: rawRepository(), UnavailableReason: reason },
+      { repository: rawRepository(), unavailableReason: reason },
+      { Repository: rawRepository(), UNAVAILABLE_REASON: reason },
+      { repository: rawRepository(), mutablePoint: rawMutablePoint() },
+      { Repository: rawRepository(), MUTABLE_POINT: rawMutablePoint() },
+      { repository: rawRepository(), Repository: rawRepository() },
+      { repository: rawRepository(), MutablePoint: null },
+      { Repository: rawRepository(), mutable_point: null },
+      { repository: rawRepository(), extra: true },
+    ])("rejects malformed or mixed connect outcomes %#", (value) => {
+      expect(mapBackupRepositoryConnectResult(value, true)).toEqual(blocked);
+    });
+
+    it("maps the task-only API response", async () => {
+      requestMock.mockResolvedValueOnce({ unavailable_reason: reason });
+      await expect(createBackupRepositoriesApi().connectBackupRepository("token", { taskId: 42 }))
+        .resolves.toEqual({ status: "blocked", reason });
+    });
+
+    it.each(["existing-repository", undefined, ""])("accepts the reason only when repository ID is absent from the request (%s)", async (repositoryId) => {
+      requestMock.mockResolvedValueOnce({ unavailable_reason: reason });
+      const result = await createBackupRepositoriesApi().connectBackupRepository("token", { taskId: 42, repositoryId });
+      expect(result).toEqual(repositoryId ? blocked : { status: "blocked", reason });
+      expect(requestMock.mock.calls[0][1]?.body).toEqual(repositoryId
+        ? { task_id: 42, repository_id: repositoryId }
+        : { task_id: 42 });
     });
   });
 });

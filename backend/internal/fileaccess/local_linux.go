@@ -53,6 +53,10 @@ func openStrictRoot(path string) (*strictRootHandle, error) {
 		_ = unix.Close(fd)
 		return nil, ErrSymlinkDenied
 	}
+	if stat.Mode&unix.S_IFMT == unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, ErrRegularRoot
+	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
 		_ = unix.Close(fd)
 		return nil, ErrNotDirectory
