@@ -2,14 +2,24 @@
 
 ## Unreleased
 
+## [0.75.0](https://github.com/xiangnan0811/xirang/compare/v0.74.8...v0.75.0) (2026-12-01)
+
+
+### ✨ Features
+
+* **backup:** support composed backup sources ([#763](https://github.com/xiangnan0811/xirang/issues/763)) ([2eada5c](https://github.com/xiangnan0811/xirang/commit/2eada5ce7becaf9740a66bf6a1b43373afee2692))
+
 ### 多来源备份
 
-- 一条任务可组合多个文件或目录、SQLite 在线快照和 PostgreSQL 逻辑导出。Xirang 按配置采集并核对所有来源，再发布可浏览、可恢复的受管完整副本。用户可单次触发，也可定时运行。
-- 已发布恢复点保存当次的来源和目录映射。可按来源浏览文件，查看各自的采集时间与校验结果。修改任务配置后，仍可选择原恢复点并恢复到独立目录。
+- 一条任务可组合多个文件或目录、SQLite 在线快照和 PostgreSQL 逻辑导出。Xirang 按配置采集并核对所有来源，再发布可浏览的受管完整副本。用户可单次触发，也可定时运行。每项来源单独记录采集时点，跨来源统一事务时点需要应用协调。
+- 已发布恢复点保存当次的来源和目录映射。可从运行详情打开恢复点，按来源浏览文件并查看采集时间与清单校验结果。修改配置或归档任务后，仍可选择有权访问的历史恢复点。
+- 多来源恢复要求使用已登记并通过认证和隔离检查的目标。有文件或 SQLite 来源的恢复点须保留采集时的命名空间证明，且目标文件系统独立于采集来源、路径无重叠。缺少证明的点仍可浏览。通过 SSH 为文件或 SQLite 来源采集此证明时，须启用严格主机密钥校验。受 Rsync 路径白名单约束的文件还需要支持该证明的 helper。普通文件需要当前安全扫描结果。选择目录可恢复整棵子树，包括满足条件的相对符号链接和空目录。详见[备份与恢复指南](https://github.com/xiangnan0811/xirang/blob/v0.75.0/docs/admin/backup-recovery.md#从一条任务备份多个来源)。
 
 ### 升级与回退
 
-- 升级前保全数据库、匹配密钥和备份库，排空旧 Core 写入进程后配套升级前端。已经保存多来源配置或发布多来源恢复点的环境须保留新版本数据库与备份库，回退到旧版时用匹配的升级前备份恢复旧环境，并保全新版本的产物。
+- SQLite 与 PostgreSQL 均应用 `000103_composed_sources`。升级前停止并排空所有旧版写入者，保全数据库、配置、匹配密钥和备份库，再配套更新 Core 和内置前端。浏览器加载新版资源后，新的任务与浏览入口生效。
+- 新建或导入的多来源任务保持暂停，完成预检和独占仓库设置后再启用。导入其他安装的配置时须重新绑定本机 PostgreSQL 凭据。远端数据库采集依赖 Python 3 与 SQLite 模块，PostgreSQL 另需客户端工具或装有工具的可访问容器。配置 `RSYNC_ALLOWED_SOURCE_PREFIXES` 的安装会拒绝数据库来源。
+- 回退前停止并排空所有新版写入者。保存过多来源配置或发布过多来源恢复点后，迁移会阻止降级，后续归档或删除任务也不会解除。此时须保全新版数据库、匹配密钥和备份产物，再用匹配的升级前备份恢复旧环境。未使用多来源备份时，可按数据库合同执行相应引擎的配对降级迁移，仍须满足其他迁移的降级条件。
 
 ### 开发工具链安全更新
 
@@ -17,15 +27,7 @@
 
 ### CI 维护
 
-- 镜像发布准备阶段等待同 SHA 完整 CI 的默认及最大时长调整为 90 分钟，任务超时为 95 分钟；正式标签推送前仍立即复核最新 CI。此项仅涉及 CI，不单独制造版本或镜像。
-
-
-## [0.75.0](https://github.com/xiangnan0811/xirang/compare/v0.74.8...v0.75.0) (2026-12-01)
-
-
-### ✨ Features
-
-* **backup:** support composed backup sources ([#763](https://github.com/xiangnan0811/xirang/issues/763)) ([2eada5c](https://github.com/xiangnan0811/xirang/commit/2eada5ce7becaf9740a66bf6a1b43373afee2692))
+- 沿用 [#756](https://github.com/xiangnan0811/xirang/pull/756) 在 v0.74.8 前引入的发布门禁。镜像发布准备阶段等待同 SHA 完整 CI 的默认及最大时长为 90 分钟，任务超时为 95 分钟。正式标签推送前仍立即复核最新 CI。
 
 ## [0.74.8](https://github.com/xiangnan0811/xirang/compare/v0.74.7...v0.74.8) (2026-12-01)
 
