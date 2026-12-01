@@ -533,6 +533,45 @@
           "required_paths": []
         },
         {
+          "name": "TestConfigImportExistingStandaloneTargetOwnershipAtMaterializationPostgres",
+          "required_paths": [
+            "TestConfigImportExistingStandaloneTargetOwnershipAtMaterializationPostgres",
+            "TestConfigImportExistingStandaloneTargetOwnershipAtMaterializationPostgres/command",
+            "TestConfigImportExistingStandaloneTargetOwnershipAtMaterializationPostgres/rsync-empty",
+            "TestConfigImportExistingStandaloneTargetOwnershipAtMaterializationPostgres/rsync-retained"
+          ]
+        },
+        {
+          "name": "TestConfigImportExistingStandaloneTargetOwnershipAtMaterializationSQLite",
+          "required_paths": []
+        },
+        {
+          "name": "TestConfigImportExplicitOverwriteBlocksAllocatedTargetPostgres",
+          "required_paths": [
+            "TestConfigImportExplicitOverwriteBlocksAllocatedTargetPostgres",
+            "TestConfigImportExplicitOverwriteBlocksAllocatedTargetPostgres/overwrite-first",
+            "TestConfigImportExplicitOverwriteBlocksAllocatedTargetPostgres/default-first"
+          ]
+        },
+        {
+          "name": "TestConfigImportExplicitOverwriteBlocksAllocatedTargetSQLite",
+          "required_paths": []
+        },
+        {
+          "name": "TestConfigImportExplicitOverwriteExecutorScopePostgres",
+          "required_paths": [
+            "TestConfigImportExplicitOverwriteExecutorScopePostgres",
+            "TestConfigImportExplicitOverwriteExecutorScopePostgres/restic-default/overwrite-first",
+            "TestConfigImportExplicitOverwriteExecutorScopePostgres/restic-default/default-first",
+            "TestConfigImportExplicitOverwriteExecutorScopePostgres/restic-overwrite/overwrite-first",
+            "TestConfigImportExplicitOverwriteExecutorScopePostgres/restic-overwrite/default-first"
+          ]
+        },
+        {
+          "name": "TestConfigImportExplicitOverwriteExecutorScopeSQLite",
+          "required_paths": []
+        },
+        {
           "name": "TestConfigImportFailedBackupAssetTransitionDoesNotPersistSettings",
           "required_paths": []
         },
@@ -874,6 +913,26 @@
         },
         {
           "name": "TestConfigImportRetryCronCursorModesSQLite",
+          "required_paths": []
+        },
+        {
+          "name": "TestConfigImportStandaloneRsyncTargetsPostgres",
+          "required_paths": [
+            "TestConfigImportStandaloneRsyncTargetsPostgres"
+          ]
+        },
+        {
+          "name": "TestConfigImportStandaloneRsyncTargetsSQLite",
+          "required_paths": []
+        },
+        {
+          "name": "TestConfigImportStandaloneTargetOwnershipAtMaterializationPostgres",
+          "required_paths": [
+            "TestConfigImportStandaloneTargetOwnershipAtMaterializationPostgres"
+          ]
+        },
+        {
+          "name": "TestConfigImportStandaloneTargetOwnershipAtMaterializationSQLite",
           "required_paths": []
         },
         {
@@ -1641,6 +1700,7 @@
           "name": "TestCatalogBehaviorPostgres",
           "required_paths": [
             "TestCatalogBehaviorPostgres",
+            "TestCatalogBehaviorPostgres/status_snapshots_first_activation",
             "TestCatalogBehaviorPostgres/strong_fingerprint_upgrade_eligibility/none",
             "TestCatalogBehaviorPostgres/strong_fingerprint_upgrade_eligibility/weak",
             "TestCatalogBehaviorPostgres/strong_fingerprint_upgrade_eligibility/strong",
@@ -3970,6 +4030,12 @@
           "name": "TestShutdownSealsPendingAdmissionPostgres",
           "required_paths": [
             "TestShutdownSealsPendingAdmissionPostgres"
+          ]
+        },
+        {
+          "name": "TestStandaloneRsyncTargetOwnershipPostgres",
+          "required_paths": [
+            "TestStandaloneRsyncTargetOwnershipPostgres"
           ]
         },
         {
