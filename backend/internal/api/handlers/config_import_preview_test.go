@@ -380,6 +380,382 @@ func configImportPreviewHasWarning(decision configImportDecision, code string) b
 	return false
 }
 
+func TestConfigImportStandaloneRsyncTargetsSQLite(t *testing.T) {
+	runConfigImportStandaloneRsyncTargets(t, "sqlite")
+}
+
+func TestConfigImportStandaloneRsyncTargetsPostgres(t *testing.T) {
+	runConfigImportStandaloneRsyncTargets(t, "postgres")
+}
+
+func runConfigImportStandaloneRsyncTargets(t *testing.T, engine string) {
+	setConfigHandlerTestEncryption(t)
+	db, _ := openConfigHandlerTestDBPairForEngine(t, engine)
+	migrateP1ConfigImport(t, db)
+	node := model.Node{Name: "standalone-import-node", Host: "10.20.0.9", Port: 22, Username: "root", AuthType: "key", BackupDir: "standalone-import-node"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	legacy := model.Task{Name: "saved-import-task", NodeID: node.ID, ExecutorType: "rsync", RsyncSource: "/old", RsyncTarget: policyPkg.ManualNodeTargetPath(config.BackupRoot, node.ID), Status: "pending", Source: "manual"}
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatalf("create legacy task: %v", err)
+	}
+	body := map[string]any{"tasks": []any{
+		map[string]any{"name": legacy.Name, "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/first"},
+		map[string]any{"name": legacy.Name, "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/last", "rsync_target": "  "},
+		map[string]any{"name": "standalone-import-a", "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/source"},
+		map[string]any{"name": "standalone-import-b", "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/source", "rsync_target": " "},
+	}}
+	probe := &configImportPreviewSQLProbe{}
+	decision := previewConfigImportDecision(t, db, "overwrite", body, probe)
+	assertConfigImportPreviewItemAction(t, decision, configImportEntityTasks, 0, configImportActionSkip)
+	assertConfigImportPreviewItemAction(t, decision, configImportEntityTasks, 1, configImportActionUpdate)
+	if candidate := configImportPreviewTaskAt(decision, 1); candidate == nil || candidate.req.RsyncTarget != legacy.RsyncTarget {
+		t.Fatalf("duplicate overwrite lost saved target: %+v", candidate)
+	}
+	for _, index := range []int{2, 3} {
+		assertConfigImportPreviewItemPending(t, decision, configImportEntityTasks, index, configImportPendingAllocatedID)
+		if candidate := configImportPreviewTaskAt(decision, index); candidate == nil || candidate.req.RsyncTarget != "" {
+			t.Fatalf("preview allocated a target: %+v", candidate)
+		}
+	}
+	assertConfigImportPreviewReadOnly(t, probe)
+	repeated := previewConfigImportDecision(t, db, "overwrite", body, nil)
+	if !reflect.DeepEqual(decision.itemDecisions, repeated.itemDecisions) || !reflect.DeepEqual(decision.pendingChecks, repeated.pendingChecks) {
+		t.Fatal("identical previews produced different decisions")
+	}
+	response, result := serveP1ConfigImport(t, db, nil, "overwrite", body)
+	if response.Code != http.StatusOK || result.Created != 2 || result.Updated != 1 || result.Rejected != 0 {
+		t.Fatalf("import status=%d result=%+v body=%s", response.Code, result, response.Body.String())
+	}
+	var saved, first, second model.Task
+	for name, row := range map[string]*model.Task{legacy.Name: &saved, "standalone-import-a": &first, "standalone-import-b": &second} {
+		if err := db.Where("name = ?", name).First(row).Error; err != nil {
+			t.Fatalf("read task %s: %v", name, err)
+		}
+	}
+	root, err := policyPkg.CanonicalTargetPath(config.BackupRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(root, policyPkg.TargetNamespace, "manual", "tasks")
+	if saved.RsyncTarget != legacy.RsyncTarget || saved.RsyncSource != "/last" || first.RsyncTarget == second.RsyncTarget || filepath.Dir(first.RsyncTarget) != parent || filepath.Dir(second.RsyncTarget) != parent {
+		t.Fatalf("wrong imported targets: saved=%+v first=%+v second=%+v", saved, first, second)
+	}
+	conflict := map[string]any{"tasks": []any{map[string]any{"name": "standalone-import-overlap", "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/source", "rsync_target": filepath.Join(first.RsyncTarget, "child")}}}
+	if _, err := previewConfigImportDecisionWithError(context.Background(), t, db, "skip", conflict, nil); !errors.Is(err, errConfigImportTargetConflict) {
+		t.Fatalf("explicit overlap preview error=%v", err)
+	}
+	if response, _ := serveP1ConfigImport(t, db, nil, "skip", conflict); response.Code != http.StatusBadRequest {
+		t.Fatalf("explicit overlap apply status=%d body=%s", response.Code, response.Body.String())
+	}
+	newTarget := filepath.Join(t.TempDir(), "explicit-target")
+	duplicate := map[string]any{"tasks": []any{
+		map[string]any{"name": legacy.Name, "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/explicit", "rsync_target": newTarget},
+		map[string]any{"name": legacy.Name, "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/after-explicit"},
+	}}
+	decision = previewConfigImportDecision(t, db, "overwrite", duplicate, nil)
+	if candidate := configImportPreviewTaskAt(decision, 1); candidate == nil || candidate.req.RsyncTarget != newTarget {
+		t.Fatalf("blank duplicate did not retain preceding explicit target: %+v", candidate)
+	}
+	if response, _ := serveP1ConfigImport(t, db, nil, "overwrite", duplicate); response.Code != http.StatusOK {
+		t.Fatalf("explicit duplicate import status=%d body=%s", response.Code, response.Body.String())
+	}
+	if err := db.First(&saved, legacy.ID).Error; err != nil || saved.RsyncTarget != newTarget || saved.RsyncSource != "/after-explicit" {
+		t.Fatalf("explicit duplicate target was not persisted: task=%+v err=%v", saved, err)
+	}
+	intermediateCommand := map[string]any{"tasks": []any{
+		map[string]any{"name": legacy.Name, "node_name": node.Name, "executor_type": "command", "command": "echo intermediate"},
+		map[string]any{"name": legacy.Name, "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/after-command"},
+	}}
+	decision = previewConfigImportDecision(t, db, "overwrite", intermediateCommand, nil)
+	assertConfigImportPreviewItemAction(t, decision, configImportEntityTasks, 0, configImportActionSkip)
+	assertConfigImportPreviewItemAction(t, decision, configImportEntityTasks, 1, configImportActionUpdate)
+	if candidate := configImportPreviewTaskAt(decision, 1); candidate == nil || candidate.req.RsyncTarget != newTarget {
+		t.Fatalf("blank duplicate did not retain saved target after command: %+v", candidate)
+	}
+	if response, result := serveP1ConfigImport(t, db, nil, "overwrite", intermediateCommand); response.Code != http.StatusOK || result.Updated != 1 || result.Rejected != 0 {
+		t.Fatalf("command duplicate import status=%d result=%+v body=%s", response.Code, result, response.Body.String())
+	}
+	if err := db.First(&saved, legacy.ID).Error; err != nil || saved.RsyncTarget != newTarget || saved.RsyncSource != "/after-command" {
+		t.Fatalf("saved target after command was not persisted: task=%+v err=%v", saved, err)
+	}
+}
+
+func TestConfigImportStandaloneTargetOwnershipAtMaterializationSQLite(t *testing.T) {
+	runConfigImportStandaloneTargetOwnershipAtMaterialization(t, "sqlite")
+}
+
+func TestConfigImportStandaloneTargetOwnershipAtMaterializationPostgres(t *testing.T) {
+	runConfigImportStandaloneTargetOwnershipAtMaterialization(t, "postgres")
+}
+
+func runConfigImportStandaloneTargetOwnershipAtMaterialization(t *testing.T, engine string) {
+	setConfigHandlerTestEncryption(t)
+	db, _ := openConfigHandlerTestDBPairForEngine(t, engine)
+	migrateP1ConfigImport(t, db)
+	node := model.Node{Name: "standalone-blocked-node", Host: "10.20.0.10", Port: 22, Username: "root", AuthType: "key", BackupDir: "standalone-blocked-node"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	root, err := policyPkg.CanonicalTargetPath(config.BackupRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := model.Task{Name: "standalone-parent-owner", NodeID: node.ID, ExecutorType: "rsync", RsyncSource: "/source", RsyncTarget: filepath.Join(root, policyPkg.TargetNamespace, "manual", "tasks"), Status: "pending", Source: "manual"}
+	if err := db.Create(&owner).Error; err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"tasks": []any{map[string]any{"name": "standalone-blocked", "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/source"}}}
+	decision := previewConfigImportDecision(t, db, "skip", body, nil)
+	assertConfigImportPreviewItemPending(t, decision, configImportEntityTasks, 0, configImportPendingAllocatedID)
+	probe := &configImportPreviewSQLProbe{}
+	response, _ := serveP1ConfigImport(t, db.Session(&gorm.Session{Logger: probe}), nil, "skip", body)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("blocked import status=%d body=%s", response.Code, response.Body.String())
+	}
+	assertConfigImportPreviewTaskWrites(t, probe, 0)
+}
+
+func TestConfigImportExistingStandaloneTargetOwnershipAtMaterializationSQLite(t *testing.T) {
+	runConfigImportExistingStandaloneTargetOwnershipAtMaterialization(t, "sqlite")
+}
+
+func TestConfigImportExistingStandaloneTargetOwnershipAtMaterializationPostgres(t *testing.T) {
+	runConfigImportExistingStandaloneTargetOwnershipAtMaterialization(t, "postgres")
+}
+
+func runConfigImportExistingStandaloneTargetOwnershipAtMaterialization(t *testing.T, engine string) {
+	setConfigHandlerTestEncryption(t)
+	for _, scenario := range []string{"command", "rsync-empty", "rsync-retained"} {
+		t.Run(scenario, func(t *testing.T) {
+			db, _ := openConfigHandlerTestDBPairForEngine(t, engine)
+			migrateP1ConfigImport(t, db)
+			node := model.Node{Name: "existing-standalone-node", Host: "10.20.0.11", Port: 22, Username: "root", AuthType: "key", BackupDir: "existing-standalone-node"}
+			if err := db.Create(&node).Error; err != nil {
+				t.Fatal(err)
+			}
+			root, err := policyPkg.CanonicalTargetPath(config.BackupRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent := filepath.Join(root, policyPkg.TargetNamespace, "manual", "tasks")
+			owner := model.Task{Name: "existing-standalone-parent", NodeID: node.ID, ExecutorType: "rsync", RsyncSource: "/source", RsyncTarget: parent, Status: "pending", Source: "manual"}
+			existing := model.Task{Name: "existing-standalone-task", NodeID: node.ID, ExecutorType: "rsync", RsyncSource: "/old", Status: "pending", Source: "manual"}
+			switch scenario {
+			case "command":
+				existing.ExecutorType = "command"
+				existing.Command = "echo old"
+			case "rsync-retained":
+				existing.RsyncTarget = filepath.Join(parent, "historical")
+			}
+			if err := db.Create(&owner).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Create(&existing).Error; err != nil {
+				t.Fatal(err)
+			}
+			body := map[string]any{"tasks": []any{map[string]any{"name": existing.Name, "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/new"}}}
+			probe := &configImportPreviewSQLProbe{}
+			decision := previewConfigImportDecision(t, db, "overwrite", body, probe)
+			assertConfigImportPreviewReadOnly(t, probe)
+			if scenario == "rsync-retained" {
+				assertConfigImportPreviewItemAction(t, decision, configImportEntityTasks, 0, configImportActionUpdate)
+				candidate := configImportPreviewTaskAt(decision, 0)
+				if candidate == nil || candidate.req.RsyncTarget != existing.RsyncTarget {
+					t.Fatalf("historical target was not retained: %+v", candidate)
+				}
+				response, result := serveP1ConfigImport(t, db, nil, "overwrite", body)
+				if response.Code != http.StatusOK || result.Updated != 1 || result.Rejected != 0 {
+					t.Fatalf("retained target import status=%d result=%+v body=%s", response.Code, result, response.Body.String())
+				}
+				var saved model.Task
+				if err := db.First(&saved, existing.ID).Error; err != nil || saved.RsyncTarget != existing.RsyncTarget || saved.RsyncSource != "/new" {
+					t.Fatalf("historical target was not persisted: task=%+v err=%v", saved, err)
+				}
+			} else {
+				assertConfigImportPreviewItemPending(t, decision, configImportEntityTasks, 0, configImportPendingAllocatedID)
+				before := readConfigImportPreviewRawRow(t, db, "tasks", existing.ID)
+				applyProbe := &configImportPreviewSQLProbe{}
+				response, _ := serveP1ConfigImport(t, db.Session(&gorm.Session{Logger: applyProbe}), nil, "overwrite", body)
+				if response.Code != http.StatusBadRequest {
+					t.Fatalf("allocated target import status=%d body=%s", response.Code, response.Body.String())
+				}
+				assertConfigImportPreviewTaskWrites(t, applyProbe, 0)
+				if after := readConfigImportPreviewRawRow(t, db, "tasks", existing.ID); !reflect.DeepEqual(before, after) {
+					t.Fatalf("rejected import changed existing task: before=%v after=%v", before, after)
+				}
+			}
+		})
+	}
+}
+
+func TestConfigImportExplicitOverwriteBlocksAllocatedTargetSQLite(t *testing.T) {
+	runConfigImportExplicitOverwriteBlocksAllocatedTarget(t, "sqlite")
+}
+
+func TestConfigImportExplicitOverwriteBlocksAllocatedTargetPostgres(t *testing.T) {
+	runConfigImportExplicitOverwriteBlocksAllocatedTarget(t, "postgres")
+}
+
+func runConfigImportExplicitOverwriteBlocksAllocatedTarget(t *testing.T, engine string) {
+	setConfigHandlerTestEncryption(t)
+	for _, order := range []string{"overwrite-first", "default-first"} {
+		t.Run(order, func(t *testing.T) {
+			db, _ := openConfigHandlerTestDBPairForEngine(t, engine)
+			migrateP1ConfigImport(t, db)
+			node := model.Node{Name: "overwrite-owner-node", Host: "10.20.0.12", Port: 22, Username: "root", AuthType: "key", BackupDir: "overwrite-owner-node"}
+			if err := db.Create(&node).Error; err != nil {
+				t.Fatal(err)
+			}
+			owner := model.Task{Name: "overwrite-owner", NodeID: node.ID, ExecutorType: "rsync", RsyncSource: "/old", RsyncTarget: filepath.Join(t.TempDir(), "old-target"), Status: "pending", Source: "manual"}
+			if err := db.Create(&owner).Error; err != nil {
+				t.Fatal(err)
+			}
+			root, err := policyPkg.CanonicalTargetPath(config.BackupRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			overwrite := map[string]any{"name": owner.Name, "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/new", "rsync_target": filepath.Join(root, policyPkg.TargetNamespace, "manual", "tasks")}
+			allocated := map[string]any{"name": "overwrite-blocked-default", "node_name": node.Name, "executor_type": "rsync", "rsync_source": "/source"}
+			tasks := []any{overwrite, allocated}
+			overwriteIndex, allocatedIndex := 0, 1
+			if order == "default-first" {
+				tasks = []any{allocated, overwrite}
+				overwriteIndex, allocatedIndex = 1, 0
+			}
+			newNodeName := "overwrite-rollback-node"
+			body := map[string]any{
+				"nodes": []any{map[string]any{"name": newNodeName, "host": "10.20.0.13", "port": 22, "username": "root", "auth_type": "key"}},
+				"tasks": tasks,
+			}
+			decision := previewConfigImportDecision(t, db, "overwrite", body, nil)
+			assertConfigImportPreviewItemAction(t, decision, configImportEntityTasks, overwriteIndex, configImportActionUpdate)
+			assertConfigImportPreviewItemPending(t, decision, configImportEntityTasks, allocatedIndex, configImportPendingAllocatedID)
+			before := readConfigImportPreviewRawRow(t, db, "tasks", owner.ID)
+			probe := &configImportPreviewSQLProbe{}
+			response, _ := serveP1ConfigImport(t, db.Session(&gorm.Session{Logger: probe}), nil, "overwrite", body)
+			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "导入任务的备份目标存在重叠或归属不明") {
+				t.Fatalf("target conflict status=%d body=%s", response.Code, response.Body.String())
+			}
+			assertConfigImportPreviewTaskWrites(t, probe, 0)
+			if after := readConfigImportPreviewRawRow(t, db, "tasks", owner.ID); !reflect.DeepEqual(before, after) {
+				t.Fatalf("target conflict changed existing task: before=%v after=%v", before, after)
+			}
+			if got := countConfigImportPreviewRows(t, db, &model.Task{}, "name = ?", allocated["name"]); got != 0 {
+				t.Fatalf("target conflict retained new task: %d", got)
+			}
+			if got := countConfigImportPreviewRows(t, db, &model.Node{}, "name = ?", newNodeName); got != 0 {
+				t.Fatalf("target conflict retained new node: %d", got)
+			}
+			foundNodeWrite := false
+			for _, statement := range probe.writeStatements() {
+				normalized := strings.ToLower(strings.Join(strings.Fields(statement), " "))
+				normalized = strings.ReplaceAll(normalized, `"`, "")
+				normalized = strings.ReplaceAll(normalized, "`", "")
+				if strings.HasPrefix(normalized, "insert into nodes ") {
+					foundNodeWrite = true
+					break
+				}
+			}
+			if !foundNodeWrite {
+				t.Fatalf("target conflict did not reach node persistence: %v", probe.writeStatements())
+			}
+		})
+	}
+}
+
+func TestConfigImportExplicitOverwriteExecutorScopeSQLite(t *testing.T) {
+	runConfigImportExplicitOverwriteExecutorScope(t, "sqlite")
+}
+
+func TestConfigImportExplicitOverwriteExecutorScopePostgres(t *testing.T) {
+	runConfigImportExplicitOverwriteExecutorScope(t, "postgres")
+}
+
+func runConfigImportExplicitOverwriteExecutorScope(t *testing.T, engine string) {
+	setConfigHandlerTestEncryption(t)
+	for _, scenario := range []struct {
+		name, ownerExecutor, defaultExecutor, targetNamespace string
+	}{
+		{"restic-default", "rsync", "restic", "nodes"},
+		{"restic-overwrite", "restic", "rsync", "tasks"},
+	} {
+		for _, order := range []string{"overwrite-first", "default-first"} {
+			t.Run(scenario.name+"/"+order, func(t *testing.T) {
+				db, _ := openConfigHandlerTestDBPairForEngine(t, engine)
+				migrateP1ConfigImport(t, db)
+				if err := db.AutoMigrate(&model.BackupRepository{}, &model.TaskRepositoryLink{}); err != nil {
+					t.Fatalf("migrate repository and link tables: %v", err)
+				}
+				node := model.Node{Name: "executor-scope-node", Host: "10.20.0.14", Port: 22, Username: "root", AuthType: "key", BackupDir: "executor-scope-node"}
+				if err := db.Create(&node).Error; err != nil {
+					t.Fatalf("create node: %v", err)
+				}
+				owner := model.Task{Name: "executor-scope-owner", NodeID: node.ID, ExecutorType: scenario.ownerExecutor, RsyncSource: "/old", RsyncTarget: filepath.Join(t.TempDir(), "old-target"), Status: "pending", Source: "manual"}
+				if err := db.Create(&owner).Error; err != nil {
+					t.Fatalf("create owner: %v", err)
+				}
+				root, err := policyPkg.CanonicalTargetPath(config.BackupRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				overwriteTarget := filepath.Join(root, policyPkg.TargetNamespace, "manual", scenario.targetNamespace)
+				overwrite := map[string]any{"name": owner.Name, "node_name": node.Name, "executor_type": scenario.ownerExecutor, "rsync_source": "/new", "rsync_target": overwriteTarget}
+				allocated := map[string]any{"name": "executor-scope-default", "node_name": node.Name, "executor_type": scenario.defaultExecutor, "rsync_source": "/source"}
+				tasks := []any{overwrite, allocated}
+				overwriteIndex, defaultIndex := 0, 1
+				if order == "default-first" {
+					tasks = []any{allocated, overwrite}
+					overwriteIndex, defaultIndex = 1, 0
+				}
+				body := map[string]any{"tasks": tasks}
+				probe := &configImportPreviewSQLProbe{}
+				decision := previewConfigImportDecision(t, db, "overwrite", body, probe)
+				assertConfigImportPreviewItemAction(t, decision, configImportEntityTasks, overwriteIndex, configImportActionUpdate)
+				if scenario.defaultExecutor == "restic" {
+					assertConfigImportPreviewItemAction(t, decision, configImportEntityTasks, defaultIndex, configImportActionCreate)
+					candidate := configImportPreviewTaskAt(decision, defaultIndex)
+					if candidate == nil || candidate.req.RsyncTarget != policyPkg.ManualNodeTargetPath(config.BackupRoot, node.ID) {
+						t.Fatalf("wrong Restic preview default: %+v", candidate)
+					}
+				} else {
+					assertConfigImportPreviewItemPending(t, decision, configImportEntityTasks, defaultIndex, configImportPendingAllocatedID)
+				}
+				assertConfigImportPreviewReadOnly(t, probe)
+				preview := serveConfigImportPreviewHTTP(t, db, nil, "overwrite", mustMarshalConfigImportPreviewBody(t, body), nil)
+				if preview.Code != http.StatusOK {
+					t.Fatalf("preview status=%d body=%s", preview.Code, preview.Body.String())
+				}
+				response, result := serveP1ConfigImport(t, db, nil, "overwrite", body)
+				if response.Code != http.StatusOK || result.Created != 1 || result.Updated != 1 || result.Rejected != 0 {
+					t.Fatalf("apply status=%d result=%+v body=%s", response.Code, result, response.Body.String())
+				}
+				var saved, imported model.Task
+				if err := db.First(&saved, owner.ID).Error; err != nil {
+					t.Fatalf("read overwritten owner: %v", err)
+				}
+				if err := db.Where("name = ?", allocated["name"]).First(&imported).Error; err != nil {
+					t.Fatalf("read default task: %v", err)
+				}
+				if saved.ExecutorType != scenario.ownerExecutor || saved.RsyncTarget != overwriteTarget || saved.RsyncSource != "/new" {
+					t.Fatalf("wrong overwritten owner: %+v", saved)
+				}
+				if imported.ExecutorType != scenario.defaultExecutor || imported.PolicyID != nil {
+					t.Fatalf("wrong imported executor or policy: %+v", imported)
+				}
+				if scenario.defaultExecutor == "restic" {
+					if want := policyPkg.ManualNodeTargetPath(config.BackupRoot, node.ID); imported.RsyncTarget != want {
+						t.Fatalf("Restic target=%q want=%q", imported.RsyncTarget, want)
+					}
+				} else if filepath.Dir(imported.RsyncTarget) != overwriteTarget {
+					t.Fatalf("Rsync target=%q is not allocated under %q", imported.RsyncTarget, overwriteTarget)
+				}
+			})
+		}
+	}
+}
+
 func TestConfigImportPreviewNewNodeDefaultTaskTargetPendingSQLite(t *testing.T) {
 	runConfigImportPreviewNewNodeDefaultTaskTarget(t, "sqlite")
 }
@@ -439,12 +815,12 @@ func runConfigImportPreviewNewNodeDefaultTaskTarget(t *testing.T, engine string)
 	if err := db.Where("name = ?", "preview-new-target-task").First(&importedTask).Error; err != nil {
 		t.Fatalf("read new target task: %v", err)
 	}
-	if importedTask.NodeID != importedNode.ID || importedTask.RsyncTarget == "" ||
-		!strings.HasSuffix(importedTask.RsyncTarget, "/nodes/"+fmt.Sprint(importedNode.ID)) {
-		t.Fatalf("new-node task target did not use persisted node identity: node=%+v task=%+v", importedNode, importedTask)
+	root, err := policyPkg.CanonicalTargetPath(config.BackupRoot)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if strings.HasSuffix(importedTask.RsyncTarget, "/nodes/"+fmt.Sprint(taskCandidate.req.NodeID)) {
-		t.Fatalf("new-node task target retained provisional node identity: node=%+v task=%+v preview=%+v", importedNode, importedTask, taskCandidate)
+	if importedTask.NodeID != importedNode.ID || filepath.Dir(importedTask.RsyncTarget) != filepath.Join(root, policyPkg.TargetNamespace, "manual", "tasks") {
+		t.Fatalf("new-node task target was not allocated in the standalone namespace: node=%+v task=%+v", importedNode, importedTask)
 	}
 }
 
@@ -822,19 +1198,14 @@ func runConfigImportPreviewRetainedValidKeyReferencesAndDefaultTargets(t *testin
 	if err := db.Where("name = ?", "preview-retained-policy-task").First(&policyTask).Error; err != nil {
 		t.Fatalf("read retained policy task: %v", err)
 	}
+	root, err := policyPkg.CanonicalTargetPath(config.BackupRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if manualTask.NodeID != importedNode.ID || policyTask.NodeID != importedNode.ID ||
-		manualTask.RsyncTarget == "" || policyTask.RsyncTarget == "" ||
-		!strings.HasSuffix(manualTask.RsyncTarget, "/manual/nodes/"+fmt.Sprint(importedNode.ID)) ||
+		filepath.Dir(manualTask.RsyncTarget) != filepath.Join(root, policyPkg.TargetNamespace, "manual", "tasks") ||
 		!strings.HasSuffix(policyTask.RsyncTarget, "/policies/"+fmt.Sprint(policy.ID)+"/nodes/"+fmt.Sprint(importedNode.ID)) {
 		t.Fatalf("retained default tasks did not use persisted identities: node=%+v manual=%+v policy=%+v", importedNode, manualTask, policyTask)
-	}
-	for _, candidate := range decision.taskCandidates {
-		if candidate != nil && candidate.provisional != 0 {
-			if strings.Contains(manualTask.RsyncTarget, fmt.Sprint(candidate.provisional)) ||
-				strings.Contains(policyTask.RsyncTarget, fmt.Sprint(candidate.provisional)) {
-				t.Fatalf("retained default task target used provisional identity: candidate=%+v manual=%+v policy=%+v", candidate, manualTask, policyTask)
-			}
-		}
 	}
 	assertConfigImportPreviewNoProvisionalSQL(t, applyProbe, decision)
 }

@@ -3,11 +3,14 @@ package task
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -226,7 +229,9 @@ func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) 
 	InferTaskExecutor(&input, "")
 	TrimTaskInput(&input)
 	EnsureNodeTargetPrefix(ctx, s.nodeRepo, &input)
-	AutoGenerateTarget(ctx, s.nodeRepo, &input)
+	if err := AutoGenerateTarget(ctx, s.nodeRepo, &input); err != nil {
+		return model.Task{}, err
+	}
 
 	if err := ValidateTaskInput(input); err != nil {
 		return model.Task{}, err
@@ -644,14 +649,33 @@ func HydrateTaskDefaultsFromPolicy(ctx context.Context, policyRepo repository.Po
 // is historical data and callers must opt into a migration to move it.
 func EnsureNodeTargetPrefix(_ context.Context, _ repository.NodeRepository, _ *CreateTaskInput) {}
 
-// AutoGenerateTarget generates an isolated target for tasks without a policy.
-func AutoGenerateTarget(_ context.Context, _ repository.NodeRepository, req *CreateTaskInput) {
-	if (req.ExecutorType != "rsync" && req.ExecutorType != "restic") || strings.TrimSpace(req.RsyncTarget) != "" {
-		return
+// AutoGenerateTarget assigns a default only when a standalone target is absent.
+// Restic retains its historical node-derived default; Rsync gets a fresh owner.
+func AutoGenerateTarget(_ context.Context, _ repository.NodeRepository, req *CreateTaskInput) error {
+	if req.PolicyID != nil || strings.TrimSpace(req.RsyncTarget) != "" {
+		return nil
 	}
-	if req.PolicyID == nil {
+	switch req.ExecutorType {
+	case "restic":
 		req.RsyncTarget = policyPkg.ManualNodeTargetPath(config.BackupRoot, req.NodeID)
+	case "rsync":
+		if req.NodeID == 0 {
+			return nil
+		}
+		base, err := policyPkg.CanonicalTargetPath(config.BackupRoot)
+		if err != nil {
+			return fmt.Errorf("无法安全生成备份目标路径: %w", err)
+		}
+		if base == string(os.PathSeparator) {
+			return fmt.Errorf("无法安全生成备份目标路径: 根目录不可用")
+		}
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return fmt.Errorf("生成备份目标身份失败: %w", err)
+		}
+		req.RsyncTarget = filepath.Join(base, policyPkg.TargetNamespace, "manual", "tasks", hex.EncodeToString(id[:]))
 	}
+	return nil
 }
 
 func (s *TaskApiService) validateTargetOwnership(ctx context.Context, taskRepo repository.TaskRepository, req CreateTaskInput, taskID uint) error {

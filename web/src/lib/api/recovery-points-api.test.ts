@@ -360,6 +360,24 @@ describe("recovery points API boundary", () => {
     expect(JSON.stringify(requestMock.mock.calls)).not.toMatch(/path|locator|native_id/i);
   });
 
+  it.each(["generation", "latest_build"] as const)("requires an explicit null %s for the preview initial-pending response", async (missing) => {
+    const pending = {
+      ...rawCatalogStatus(null), generation: null, latest_build: null,
+      coverage: { ...rawCatalogStatus(null).coverage, status: "unavailable" },
+      staleness: { status: "unknown", observed_at: null, reason: null },
+      content_availability: { available: true, reason: null },
+    };
+    const absent = Object.fromEntries(Object.entries(pending).filter(([key]) => key !== missing));
+    const api = createRecoveryPointsApi();
+    requestMock.mockResolvedValueOnce(absent).mockResolvedValueOnce(absent).mockResolvedValueOnce(pending);
+    const defaultResult = await api.getRecoveryPointCatalogStatus("token", recoveryPointId);
+    expect(defaultResult.status).toBe("available");
+    expect(defaultResult).toEqual(mapCatalogStatus(absent));
+    expect(await api.getRecoveryPointCatalogStatus("token", recoveryPointId, undefined, true))
+      .toEqual({ status: "blocked", reason: { code: "unknown_internal_state", params: {} } });
+    expect((await api.getRecoveryPointCatalogStatus("token", recoveryPointId, undefined, true)).status).toBe("available");
+  });
+
   it("posts preview-source for the exact entry and reuses CatalogStatus decoding", async () => {
     const signal = new AbortController().signal;
     const entryId = "e".repeat(64);

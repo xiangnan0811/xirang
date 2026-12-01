@@ -10,6 +10,8 @@ import (
 var (
 	ErrInvalidCursor = errors.New("invalid provider cursor")
 	ErrStaleCursor   = errors.New("stale provider cursor")
+	// ErrRsyncRegularRoot identifies a proven regular-file root during an Rsync probe.
+	ErrRsyncRegularRoot = errors.New("rsync root is a regular file")
 )
 
 type CapabilityError struct {

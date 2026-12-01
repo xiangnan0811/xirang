@@ -1177,6 +1177,17 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 		}
 		managedRsync := importedRsyncConfigRequiresDisconnect(req.ExecutorType, req.ExecutorConfig)
 		managedRclone := importedRcloneConfigRequiresDisconnect(req.ExecutorType, req.ExecutorConfig)
+		if !managedRsync && !managedRclone && req.ExecutorType == "rsync" && req.PolicyID == nil && strings.TrimSpace(req.RsyncTarget) == "" {
+			previousCompatible := previous != nil && previous.task.PolicyID == nil &&
+				strings.EqualFold(strings.TrimSpace(previous.task.ExecutorType), "rsync") && strings.TrimSpace(previous.task.RsyncTarget) != ""
+			savedCompatible := existingFound && existingTask.PolicyID == nil &&
+				strings.EqualFold(strings.TrimSpace(existingTask.ExecutorType), "rsync") && strings.TrimSpace(existingTask.RsyncTarget) != ""
+			if previousCompatible {
+				req.RsyncTarget = previous.task.RsyncTarget
+			} else if savedCompatible {
+				req.RsyncTarget = existingTask.RsyncTarget
+			}
+		}
 		if managedRsync {
 			req.RsyncSource, req.RsyncTarget = "", ""
 			req.ExecutorConfig = canonicalLegacyRsyncImportConfig()
@@ -1195,12 +1206,14 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 						req.RsyncTarget = policyPkg.PolicyNodeTargetPath(policy.TargetPath, *req.PolicyID, req.NodeID)
 					}
 				}
-			} else if configImportIdentityProvisional(req.NodeID, decision.nodeCandidates) {
+			} else if req.ExecutorType == "rsync" || configImportIdentityProvisional(req.NodeID, decision.nodeCandidates) {
 				targetSource = configImportTargetManualDefault
 				pendingCode = configImportPendingAllocatedID
 			} else {
 				targetSource = configImportTargetManualDefault
-				taskPkg.AutoGenerateTarget(ctx, nil, &req)
+				if err := taskPkg.AutoGenerateTarget(ctx, nil, &req); err != nil {
+					return err
+				}
 			}
 		}
 		if hasDependency && strings.TrimSpace(explicitCronSpec) == "" {
@@ -1513,15 +1526,54 @@ func validateConfigImportTaskGraph(ctx context.Context, decision *configImportDe
 		return err
 	}
 	claims := append([]policyPkg.TargetOwner(nil), decision.snapshot.targetClaims...)
+	// Existing explicit overwrites retain their historical admission rules, but
+	// Core-local Rsync targets must be visible to allocated Rsync defaults.
+	var proposedExplicitClaims []policyPkg.TargetOwner
 	for _, candidate := range decision.taskCandidates {
 		if err := configImportContextErr(ctx); err != nil {
 			return err
 		}
-		if candidate == nil || candidate.rejected || candidate.pendingCode != "" || candidate.existing {
+		if candidate == nil || candidate.rejected || !candidate.existing || candidate.targetSource != configImportTargetExplicit {
 			continue
 		}
-		if err := validateConfigImportNewTaskTarget(candidate, &claims); err != nil {
+		target := strings.TrimSpace(candidate.req.RsyncTarget)
+		if !policyPkg.IsCoreLocalTarget(candidate.req.ExecutorType, target) {
+			continue
+		}
+		owner := policyPkg.TargetOwner{NodeID: candidate.req.NodeID, TaskID: candidate.task.ID, Target: target}
+		if candidate.req.PolicyID != nil {
+			owner.PolicyID = *candidate.req.PolicyID
+		}
+		proposedExplicitClaims = append(proposedExplicitClaims, owner)
+	}
+	for _, candidate := range decision.taskCandidates {
+		if err := configImportContextErr(ctx); err != nil {
 			return err
+		}
+		if candidate == nil || candidate.rejected || candidate.pendingCode != "" {
+			continue
+		}
+		targetClaims := &claims
+		var defaultClaims []policyPkg.TargetOwner
+		var defaultClaimsCount int
+		standaloneRsyncDefault := candidate.targetSource == configImportTargetManualDefault && candidate.req.ExecutorType == "rsync" && candidate.req.PolicyID == nil
+		if standaloneRsyncDefault && len(proposedExplicitClaims) > 0 {
+			defaultClaims = append(append([]policyPkg.TargetOwner(nil), claims...), proposedExplicitClaims...)
+			defaultClaimsCount = len(defaultClaims)
+			targetClaims = &defaultClaims
+		}
+		if candidate.existing {
+			if !standaloneRsyncDefault {
+				continue
+			}
+			if err := validateConfigImportTarget(candidate.req, candidate.task.ID, targetClaims); err != nil {
+				return err
+			}
+		} else if err := validateConfigImportNewTaskTarget(candidate, targetClaims); err != nil {
+			return err
+		}
+		if targetClaims == &defaultClaims {
+			claims = append(claims, defaultClaims[defaultClaimsCount:]...)
 		}
 	}
 	return nil
@@ -2049,7 +2101,9 @@ func materializeConfigImportTaskTarget(ctx context.Context, candidate *configImp
 				candidate.req.RsyncTarget = policyPkg.PolicyNodeTargetPath(policy.TargetPath, *candidate.req.PolicyID, candidate.req.NodeID)
 			}
 		} else {
-			taskPkg.AutoGenerateTarget(ctx, nil, &candidate.req)
+			if err := taskPkg.AutoGenerateTarget(ctx, nil, &candidate.req); err != nil {
+				return err
+			}
 		}
 	}
 	return validateConfigImportTaskCandidateRequest(candidate)

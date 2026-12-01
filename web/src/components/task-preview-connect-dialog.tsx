@@ -41,7 +41,8 @@ type PreviewPhase =
   | "ready"
   | "blocked"
   | "failed"
-  | "timed_out_background";
+  | "timed_out_background"
+  | "single_file";
 
 type SafeNotice =
   | "connectBlocked"
@@ -50,7 +51,8 @@ type SafeNotice =
   | "catalogFailed"
   | "catalogPartial"
   | "catalogUnavailable"
-  | "requestFailed";
+  | "requestFailed"
+  | "singleFileUnsupported";
 
 function RouterNavigateBridge({ target }: { target: string | null }) {
   const navigate = useNavigate();
@@ -102,6 +104,8 @@ function TaskPreviewConnectDialogContent({
   const [notice, setNotice] = useState<SafeNotice | null>(null);
   const [pointId, setPointId] = useState<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const scanRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     return () => {
@@ -119,6 +123,7 @@ function TaskPreviewConnectDialogContent({
       return;
     }
     controllerRef.current?.abort();
+    if (document.activeElement === scanRef.current) closeRef.current?.focus({ preventScroll: true });
     const controller = new AbortController();
     controllerRef.current = controller;
     setPhase("connecting");
@@ -132,6 +137,11 @@ function TaskPreviewConnectDialogContent({
       );
       if (controller.signal.aborted) return;
       if (result.status !== "available") {
+        if (result.reason.code === "rsync_single_file_target_unsupported") {
+          setNotice("singleFileUnsupported");
+          setPhase("single_file");
+          return;
+        }
         setNotice("connectBlocked");
         setPhase("blocked");
         return;
@@ -149,6 +159,7 @@ function TaskPreviewConnectDialogContent({
         token,
         recoveryPointId: mutablePoint.id,
         signal: controller.signal,
+        waitForInitialGeneration: true,
       });
       if (controller.signal.aborted || readiness.status === "aborted") return;
       if (readiness.status === "ready") {
@@ -186,37 +197,48 @@ function TaskPreviewConnectDialogContent({
           ? t("taskPreviewConnect.status.ready")
           : phase === "timed_out_background"
             ? t("taskPreviewConnect.status.timedOut")
-            : notice ? t(`taskPreviewConnect.notice.${notice}`) : t("taskPreviewConnect.notice.requestFailed");
+            : phase === "single_file"
+              ? t("taskPreviewConnect.notice.singleFileUnsupported")
+              : notice ? t(`taskPreviewConnect.notice.${notice}`) : t("taskPreviewConnect.notice.requestFailed");
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {inRouter && readyHref ? <RouterNavigateBridge target={readyHref} /> : null}
       <DialogContent size="md" onCloseAutoFocus={onCloseAutoFocus}>
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <FolderSearch className="size-5 text-primary" aria-hidden />
-            {t("taskPreviewConnect.title", { name: task.name || task.policyName })}
+        <DialogHeader className="max-h-[30dvh] shrink-0 overflow-y-auto thin-scrollbar pr-10">
+          <DialogTitle className="flex min-w-0 items-center gap-2 [overflow-wrap:anywhere]">
+            <FolderSearch className="size-5 shrink-0 text-primary" aria-hidden />
+            {t(phase === "single_file" ? "taskPreviewConnect.singleFileTitle" : "taskPreviewConnect.title", { name: task.name || task.policyName })}
           </DialogTitle>
-          <DialogDescription>{t("taskPreviewConnect.description")}</DialogDescription>
+          {phase !== "single_file" ? (
+            <DialogDescription className="[overflow-wrap:anywhere]">
+              {t("taskPreviewConnect.description")}
+            </DialogDescription>
+          ) : null}
           <DialogCloseButton aria-label={t("common.close")} />
         </DialogHeader>
 
         <DialogBody className="space-y-4">
-          <InlineAlert tone="info">
-            <p>{t("taskPreviewConnect.safetyProbe")}</p>
-            <p className="mt-1">{t("taskPreviewConnect.safetyMutation")}</p>
-          </InlineAlert>
+          {phase !== "single_file" ? (
+            <InlineAlert tone="info" live={false}>
+              <p>{t("taskPreviewConnect.safetyProbe")}</p>
+              <p className="mt-1">{t("taskPreviewConnect.safetyMutation")}</p>
+            </InlineAlert>
+          ) : null}
 
           <div className="rounded-lg border border-border/70 bg-muted/30 p-3" role="status" aria-live="polite" aria-atomic="true">
             <div className="flex items-center gap-2">
               {busy ? <Loader2 className="size-4 animate-spin text-primary" aria-hidden /> : null}
-              <p className="font-medium">{statusText}</p>
+              {phase === "single_file" ? (
+                <DialogDescription className="text-sm font-medium text-foreground/90 [overflow-wrap:anywhere]">{statusText}</DialogDescription>
+              ) : (
+                <p className="font-medium">{statusText}</p>
+              )}
             </div>
           </div>
         </DialogBody>
-
         <DialogFooter className="flex-wrap">
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+          <Button ref={closeRef} type="button" variant="outline" onClick={() => onOpenChange(false)}>
             {t("common.close")}
           </Button>
           {readyHref ? (
@@ -231,8 +253,8 @@ function TaskPreviewConnectDialogContent({
                 </a>
               )}
             </Button>
-          ) : (
-            <Button type="button" className="h-auto min-h-9 max-w-full whitespace-normal" onClick={() => void connect()} disabled={busy || !token || !canConnect}>
+          ) : phase === "single_file" ? null : (
+            <Button ref={scanRef} type="button" className="h-auto min-h-9 max-w-full whitespace-normal" onClick={() => void connect()} disabled={busy || !token || !canConnect}>
               {busy ? <Loader2 className="mr-1.5 size-4 animate-spin" aria-hidden /> : <FolderSearch className="mr-1.5 size-4" aria-hidden />}
               {busy ? t("taskPreviewConnect.working") : t("taskPreviewConnect.confirm")}
             </Button>

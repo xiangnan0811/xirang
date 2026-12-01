@@ -1360,6 +1360,7 @@ export type CatalogCapabilityCode =
   | "download_unavailable"
   | "restore_unavailable"
   | "diff_unavailable"
+  | "rsync_single_file_target_unsupported"
   | "unknown_internal_state";
 
 export interface CatalogCapabilityReason {

@@ -1137,6 +1137,7 @@ const zh = {
 
   taskPreviewConnect: {
     title: "扫描备份目录 — {{name}}",
+    singleFileTitle: "无法预览备份文件 — {{name}}",
     description: "首次查看需要先扫描该任务的备份目录以生成文件列表。",
     safetyProbe: "1. 连接存储 → 2. 扫描文件目录 → 3. 准备就绪",
     safetyMutation: "仅只读扫描，不会修改或删除任何备份文件。",
@@ -1147,12 +1148,13 @@ const zh = {
     status: {
       idle: "点击「开始扫描」后将生成可浏览的文件列表。",
       connecting: "正在连接备份存储…",
-      indexing: "已连接存储，正在扫描文件目录…",
+      indexing: "已连接存储，目录扫描正在排队或进行中，可能需要一些时间。可关闭并稍后从任务重新打开。",
       ready: "文件列表已准备就绪",
-      timedOut: "目录仍在后台扫描，可稍后从任务再次打开。",
+      timedOut: "扫描可能需要一些时间，可关闭并在稍后从任务重新打开。",
     },
     notice: {
       connectBlocked: "暂时无法连接该任务的备份目录，请稍后重试或检查任务配置。",
+      singleFileUnsupported: "该备份仅包含单个文件，此视图用于浏览目录，无法浏览该备份。",
       missingPoint: "未找到可浏览的备份内容，请刷新任务后重试。",
       catalogBlocked: "当前备份暂不可浏览，请稍后重试。",
       catalogFailed: "扫描文件目录失败，请稍后重试。",

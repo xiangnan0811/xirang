@@ -575,21 +575,23 @@ func (service *Service) loadPointAndRepository(ctx context.Context, pointID stri
 }
 
 func (service *Service) projectStatus(ctx context.Context, point model.RecoveryPoint, repository model.BackupRepository) (StatusDTO, error) {
-	var active *model.CatalogGeneration
-	var latest *model.CatalogGeneration
-	var activeRow model.CatalogGeneration
-	if err := service.db.WithContext(ctx).Where("recovery_point_id = ? AND is_active = ?", point.ID, true).
-		Take(&activeRow).Error; err == nil {
-		active = &activeRow
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return StatusDTO{}, fmt.Errorf("load active Catalog generation: %w", err)
+	// Read both generations from the same statement snapshot. Activation can
+	// otherwise occur between the active and latest reads.
+	var rows []model.CatalogGeneration
+	if err := service.db.WithContext(ctx).
+		Where("recovery_point_id = ? AND (is_active = ? OR id = (SELECT id FROM catalog_generations WHERE recovery_point_id = ? ORDER BY generation DESC, id DESC LIMIT 1))", point.ID, true, point.ID).
+		Order("generation DESC, id DESC").Find(&rows).Error; err != nil {
+		return StatusDTO{}, fmt.Errorf("load Catalog generations: %w", err)
 	}
-	var latestRow model.CatalogGeneration
-	if err := service.db.WithContext(ctx).Where("recovery_point_id = ?", point.ID).
-		Order("generation DESC, id DESC").Take(&latestRow).Error; err == nil {
-		latest = &latestRow
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return StatusDTO{}, fmt.Errorf("load latest Catalog generation: %w", err)
+	var active, latest *model.CatalogGeneration
+	if len(rows) > 0 {
+		latest = &rows[0]
+	}
+	for index := range rows {
+		if rows[index].IsActive {
+			active = &rows[index]
+			break
+		}
 	}
 	status := StatusDTO{
 		Coverage:            CoverageDTO{Status: CoverageUnavailable},

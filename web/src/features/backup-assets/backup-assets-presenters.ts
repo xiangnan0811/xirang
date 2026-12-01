@@ -82,6 +82,7 @@ const capabilityCodeMap: Record<CatalogCapabilityCode, BackupAssetsCodePresentat
   download_unavailable: { translationKey: "backupAssets.codes.capability.downloadUnavailable", tone: "warning" },
   restore_unavailable: { translationKey: "backupAssets.codes.capability.restoreUnavailable", tone: "warning" },
   diff_unavailable: { translationKey: "backupAssets.codes.capability.diffUnavailable", tone: "warning" },
+  rsync_single_file_target_unsupported: { translationKey: "backupAssets.codes.capability.unknownInternalState", tone: "critical" },
   unknown_internal_state: {
     translationKey: "backupAssets.codes.capability.unknownInternalState",
     tone: "critical",

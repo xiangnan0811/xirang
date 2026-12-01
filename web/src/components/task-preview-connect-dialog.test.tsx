@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { setLanguage } from "@/i18n";
@@ -111,6 +111,7 @@ describe("TaskPreviewConnectDialog", () => {
     expect(screen.getByText(/仅只读扫描，不会修改或删除任何备份文件/)).toBeInTheDocument();
     expect(screen.getByText("点击「开始扫描」后将生成可浏览的文件列表。").closest("[role=status]"))
       .toHaveAttribute("aria-live", "polite");
+    expect(screen.getAllByRole("status")).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: "开始扫描" }));
 
     await waitFor(() => {
@@ -123,6 +124,7 @@ describe("TaskPreviewConnectDialog", () => {
         "token",
         pointId,
         expect.any(AbortSignal),
+        true,
       );
     });
     expect(await screen.findByText("文件列表已准备就绪")).toBeInTheDocument();
@@ -256,7 +258,7 @@ describe("TaskPreviewConnectDialog", () => {
     expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(118_000);
 
-    expect(screen.getByText("目录仍在后台扫描，可稍后从任务再次打开。")).toBeInTheDocument();
+    expect(screen.getByText("扫描可能需要一些时间，可关闭并在稍后从任务重新打开。")).toBeInTheDocument();
     expect(screen.queryByText("扫描文件目录失败，请稍后重试。")).not.toBeInTheDocument();
     expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(60);
     expect(apiClientMock).not.toHaveProperty("disconnectBackupRepository");
@@ -279,14 +281,14 @@ describe("TaskPreviewConnectDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "开始扫描" }));
     await vi.advanceTimersByTimeAsync(0);
     expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("已连接存储，正在扫描文件目录…")).toBeInTheDocument();
+    expect(screen.getByText("已连接存储，目录扫描正在排队或进行中，可能需要一些时间。可关闭并稍后从任务重新打开。")).toBeInTheDocument();
 
     await vi.advanceTimersByTimeAsync(119_999);
-    expect(screen.getByText("已连接存储，正在扫描文件目录…")).toBeInTheDocument();
+    expect(screen.getByText("已连接存储，目录扫描正在排队或进行中，可能需要一些时间。可关闭并稍后从任务重新打开。")).toBeInTheDocument();
     await vi.advanceTimersByTimeAsync(1);
 
     expect(catalogSignal?.aborted).toBe(true);
-    expect(screen.getByText("目录仍在后台扫描，可稍后从任务再次打开。")).toBeInTheDocument();
+    expect(screen.getByText("扫描可能需要一些时间，可关闭并在稍后从任务重新打开。")).toBeInTheDocument();
     expect(screen.queryByText("扫描备份目录失败，请稍后重试。")).not.toBeInTheDocument();
   });
 
@@ -391,4 +393,92 @@ describe("TaskPreviewConnectDialog", () => {
     );
     expect(signals[2].aborted).toBe(true);
   });
+
+  it("polls from initial pending to ready and navigates when ready", async () => {
+    vi.useFakeTimers();
+    apiClientMock.connectBackupRepository.mockResolvedValue(mutationResult());
+    apiClientMock.getRecoveryPointCatalogStatus
+      .mockResolvedValueOnce(catalogStatus({
+        generation: null,
+        latestBuild: null,
+        coverage: { ...catalogStatus().value.coverage, status: "unavailable" },
+        staleness: { status: "unknown", observedAt: null, reason: null },
+        contentAvailability: { available: true, reason: null },
+        permissions: { list: true, preview: false, download: false },
+      }))
+      .mockResolvedValueOnce(catalogStatus());
+
+    render(
+      <MemoryRouter initialEntries={["/app/tasks"]}>
+        <LocationDisplay />
+        <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={task} token="token" />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "开始扫描" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("已连接存储，目录扫描正在排队或进行中，可能需要一些时间。可关闭并稍后从任务重新打开。")).toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+
+    expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("文件列表已准备就绪")).toBeInTheDocument();
+    expect(screen.getByTestId("router-location")).toHaveTextContent(
+      `/app/backups/data?taskId=7&recoveryPointId=${pointId}`,
+    );
+  });
+
+  it("handles the exact single-file target outcome with close only and no retry or download", async () => {
+    const user = userEvent.setup();
+    const singleFileResult = {
+      status: "blocked" as const,
+      reason: {
+        code: "rsync_single_file_target_unsupported",
+        params: {},
+      },
+    };
+    let resolveConnect!: (value: typeof singleFileResult) => void;
+    // The configured ES2022 library does not include Promise.withResolvers.
+    apiClientMock.connectBackupRepository.mockImplementation(() => new Promise((resolve) => {
+      resolveConnect = resolve;
+    }));
+
+    const onOpenChange = vi.fn();
+    render(
+      <MemoryRouter>
+        <TaskPreviewConnectDialog open onOpenChange={onOpenChange} task={task} token="token" />
+      </MemoryRouter>,
+    );
+
+    const status = screen.getByRole("status");
+    expect(status).toHaveAttribute("aria-live", "polite");
+    expect(status).toHaveAttribute("aria-atomic", "true");
+    await user.click(screen.getByRole("button", { name: "开始扫描" }));
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status).toHaveTextContent("正在连接备份存储…");
+
+    await act(async () => resolveConnect(singleFileResult));
+
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status).toHaveTextContent("该备份仅包含单个文件，此视图用于浏览目录，无法浏览该备份。");
+    const dialog = screen.getByRole("dialog", { name: "无法预览备份文件 — nightly-rsync" });
+    expect(dialog).toHaveAccessibleDescription("该备份仅包含单个文件，此视图用于浏览目录，无法浏览该备份。");
+    expect(screen.queryByText(/1\. 连接存储/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/首次查看需要先扫描/)).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "关闭" })[1]).toHaveFocus();
+    expect(apiClientMock.getRecoveryPointCatalogStatus).not.toHaveBeenCalled();
+
+    expect(screen.getAllByRole("button", { name: "关闭" })).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "开始扫描" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /下载|download/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("button", { name: "关闭" })[1]);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    await expect(runAxe(document.body)).resolves.toHaveNoViolations();
+  });
+
 });

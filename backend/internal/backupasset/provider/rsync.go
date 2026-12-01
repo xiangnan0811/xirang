@@ -239,6 +239,9 @@ func (adapter *RsyncAdapter) Probe(ctx context.Context, binding AccessBinding, l
 	}
 	rootEntry, err := runtimeAccess.Tree.Lstat(ctx, runtimeAccess.Root, fileaccess.RootLocator(), fileaccess.ProviderPolicy)
 	if err != nil {
+		if (ctx == nil || ctx.Err() == nil) && errors.Is(err, fileaccess.ErrRegularRoot) {
+			return RepositoryObservation{}, fmt.Errorf("%w: %w", newCapabilityError(backupasset.CapabilityRepositoryOffline), ErrRsyncRegularRoot)
+		}
 		return RepositoryObservation{}, mapTreeError(ctx, err)
 	}
 	if rootEntry.Type != fileaccess.EntryDirectory || rootEntry.SourceRevision == "" {

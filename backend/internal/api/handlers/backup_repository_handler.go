@@ -51,15 +51,33 @@ type backupRepositoryConnectRequest struct {
 	ReplaceAccess bool   `json:"replace_access,omitempty"`
 }
 
+type backupRepositoryUnavailableCode string
+
+const backupRepositoryRsyncSingleFileUnsupported backupRepositoryUnavailableCode = "rsync_single_file_target_unsupported"
+
+type backupRepositoryUnavailableReason struct {
+	Code   backupRepositoryUnavailableCode `json:"code" binding:"required" enums:"rsync_single_file_target_unsupported"`
+	Params map[string]string               `json:"params" binding:"required"`
+}
+
+// backupRepositoryConnectResponse describes the two Connect outcomes. Swagger
+// 2.0 cannot express their mutual exclusion, so all three properties are optional.
+type backupRepositoryConnectResponse struct {
+	Repository        *backupasset.RepositoryDTO         `json:"Repository,omitempty"`
+	MutablePoint      *backupasset.RecoveryPointDTO      `json:"MutablePoint,omitempty" extensions:"x-nullable"`
+	UnavailableReason *backupRepositoryUnavailableReason `json:"unavailable_reason,omitempty"`
+}
+
 // Connect godoc
 // @Summary      接入现有备份仓库
 // @Description  从现有 Task 派生只读访问并先探测后接入；不接受任意 Provider 路径或凭据
+// @Description  单文件 Rsync 本地目标的仅 Task 请求返回 data={"unavailable_reason":{"code":"rsync_single_file_target_unsupported","params":{}}}；成功接入时仅返回 Repository 和 MutablePoint，后者可为 null。两种结果互斥。
 // @Tags         backup-repositories
 // @Security     Bearer
 // @Accept       json
 // @Produce      json
 // @Param        body  body      backupRepositoryConnectRequest  true  "Task 派生接入请求"
-// @Success      200   {object}  handlers.Response{data=backuprepository.ConnectResult}
+// @Success      200   {object}  handlers.Response{data=backupRepositoryConnectResponse}
 // @Failure      400   {object}  handlers.Response
 // @Failure      401   {object}  handlers.Response
 // @Failure      403   {object}  handlers.Response
@@ -85,6 +103,12 @@ func (handler *BackupRepositoryHandler) Connect(c *gin.Context) {
 		Description: strings.TrimSpace(request.Description), ReplaceAccess: request.ReplaceAccess,
 	}, requestContext)
 	if err != nil {
+		if request.RepositoryID == "" && errors.Is(err, backuprepository.ErrRsyncSingleFileTarget) {
+			respondOK(c, backupRepositoryConnectResponse{UnavailableReason: &backupRepositoryUnavailableReason{
+				Code: backupRepositoryRsyncSingleFileUnsupported, Params: map[string]string{},
+			}})
+			return
+		}
 		respondBackupRepositoryError(c, err, requestContext.CorrelationID)
 		return
 	}

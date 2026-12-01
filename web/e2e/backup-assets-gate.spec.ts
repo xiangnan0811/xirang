@@ -386,6 +386,35 @@ test("empty admin Files entry leads to the visible Tasks file preview action", a
     localStorage.setItem("xirang.tasks.view", JSON.stringify("list"));
   });
   await mockEmptyFileSources(page, "admin");
+  let catalogRequests = 0;
+  const mutableCapabilities = { ...fixture.repositories[0].capabilities, diff: false, native_history: false };
+  const mutableRepository = {
+    ...fixture.repositories[0], provider_kind: "rsync", version_mode: "mutable_head",
+    immutability_level: "mutable", capabilities: mutableCapabilities,
+    lineages: [{ ...fixture.repositories[0].lineages[0], task_id: 905, task_name: "legacy-rsync", publication_mode: "legacy_mutable" }],
+  };
+  const mutablePoint = {
+    ...fixture.recoveryPoints.online[0], lineage: { producing_task_id: 905 },
+    semantics: "mutable_head", state: "observed", immutability_level: "mutable",
+    manifest_digest: "", entry_count: 0, logical_bytes: 0,
+    captured_at: null, committed_at: null, capabilities: mutableCapabilities,
+    producing_task_name: "legacy-rsync",
+  };
+  await page.route("**/backup-repositories/connect", async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ task_id: 905 });
+    await route.fulfill(envelope({ repository: mutableRepository, mutable_point: mutablePoint }));
+  });
+  await page.route("**/recovery-points/*/catalog-status", async (route) => {
+    catalogRequests += 1;
+    const complete = fixture.recoveryPoints.online[0].catalog;
+    await route.fulfill(envelope(catalogRequests <= 2 ? {
+      ...complete,
+      generation: null,
+      latest_build: null,
+      coverage: { ...complete.coverage, status: "unavailable", indexed_entries: 0, expected_entries: null },
+      staleness: { status: "unknown", observed_at: null, reason: null },
+    } : complete));
+  });
   const sourcesResponse = page.waitForResponse((response) =>
     new URL(response.url()).pathname === "/api/v1/backup-file-sources/nodes" && response.request().method() === "GET",
   );
@@ -410,11 +439,35 @@ test("empty admin Files entry leads to the visible Tasks file preview action", a
   const previewAction = page.getByRole("menuitem", { name: "查看备份文件", exact: true });
   await expect(previewAction).toBeVisible();
   await expect(previewAction).not.toHaveAttribute("aria-disabled", "true");
+  await previewAction.click();
+  const dialog = page.getByRole("dialog");
+  let observedCatalogRequests = 0;
+  const secondCatalogRequest = page.waitForRequest((request) =>
+    request.url().includes("/catalog-status") && ++observedCatalogRequests === 2,
+  );
+  const firstCatalogResponse = page.waitForResponse((response) => response.url().includes("/catalog-status"));
+  const start = dialog.getByRole("button", { name: "开始扫描", exact: true });
+  const close = dialog.getByRole("button", { name: "关闭", exact: true }).last();
+  await start.focus();
+  await start.press("Enter");
+  await expect(close).toBeFocused();
+  await firstCatalogResponse;
+  await secondCatalogRequest;
+  await expect(dialog.getByText("已连接存储，目录扫描正在排队或进行中，可能需要一些时间。可关闭并稍后从任务重新打开。", { exact: true })).toBeVisible();
+  await expect(close).toBeFocused();
+  expect(catalogRequests).toBeGreaterThanOrEqual(1);
+  for (const error of ["当前备份暂不可浏览，请稍后重试。", "扫描文件目录失败，请稍后重试。", "文件目录扫描未完整完成，请稍后重试。", "文件目录当前暂不可用，请稍后重试。", "扫描备份目录失败，请稍后重试。"]) {
+    await expect(dialog.getByText(error, { exact: true })).toHaveCount(0);
+  }
+  await expect(page).toHaveURL(new RegExp(`/app/backups/data\\?taskId=905&recoveryPointId=${fixture.ids.onlineRecoveryPoint}`));
+  expect(catalogRequests).toBeGreaterThanOrEqual(2);
 });
 
 test("remote Rsync preflight opens a usable mobile preview dialog without connecting", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 720 });
   await seedSession(page, "en");
+  await page.addInitScript(() => localStorage.setItem("xirang.tasks.view", JSON.stringify("list")));
+  const longTaskName = `legacy-rsync-${"longtaskname".repeat(6)}`;
   const localLegacyBase = tooltipTask(905, "legacy-rsync");
   const remoteLegacyBase = tooltipTask(906, "remote-rsync");
   await mockEmptyFileSources(page, "admin", {
@@ -438,15 +491,22 @@ test("remote Rsync preflight opens a usable mobile preview dialog without connec
           local_versioning_supported: false,
         },
       },
+      { ...tooltipTask(907, longTaskName), status: "success" },
     ],
   });
   await page.route("**/rsync-versioning/preflights", (route) =>
     route.fulfill(envelope({ reason: { code: "local_source_required", params: {} } }, 501)),
   );
   let connectionRequests = 0;
+  let catalogRequests = 0;
   await page.route("**/backup-repositories/connect", (route) => {
     connectionRequests += 1;
-    return route.fulfill(envelope({}));
+    expect(route.request().postDataJSON()).toEqual({ task_id: 907 });
+    return route.fulfill(envelope({ unavailable_reason: { code: "rsync_single_file_target_unsupported", params: {} } }));
+  });
+  await page.route("**/recovery-points/*/catalog-status", (route) => {
+    catalogRequests += 1;
+    return route.fulfill(envelope(fixture.recoveryPoints.online[0].catalog));
   });
   await page.goto("/app/tasks");
 
@@ -478,7 +538,32 @@ test("remote Rsync preflight opens a usable mobile preview dialog without connec
   await page.keyboard.press("Escape");
   await expect(opener).toBeFocused();
   expect(connectionRequests).toBe(0);
+
+  const singleOpener = page.getByRole("button", { name: `More actions for task ${longTaskName}`, exact: true });
+  await singleOpener.click();
+  await page.getByRole("menuitem", { name: "View backup files", exact: true }).click();
+  const singleDialog = page.getByRole("dialog");
+  const singleStart = singleDialog.getByRole("button", { name: "Start scan", exact: true });
+  const singleClose = singleDialog.getByRole("button", { name: "Close", exact: true }).last();
+  const titleBounds = (await singleDialog.getByRole("heading").boundingBox())!;
+  const closeBounds = (await singleDialog.getByRole("button", { name: "Close", exact: true }).first().boundingBox())!;
+  expect(titleBounds.x + titleBounds.width).toBeLessThanOrEqual(closeBounds.x);
+  expect(titleBounds.height).toBeGreaterThan(30);
+  await singleStart.focus();
+  await singleStart.press("Enter");
+  await expect(singleClose).toBeFocused();
+  await expect(singleDialog.getByText("This backup contains a single file. This view lists directories, so it cannot browse this backup.", { exact: true })).toBeVisible();
+  await expect(singleDialog.getByRole("button", { name: "Close", exact: true })).toHaveCount(2);
+  await expect(singleDialog.getByRole("button")).toHaveCount(2);
+  await expect(singleDialog.getByRole("button", { name: "Start scan", exact: true })).toHaveCount(0);
+  await expect(singleDialog.getByRole("link")).toHaveCount(0);
+  expect(catalogRequests).toBe(0);
+  await page.keyboard.press("Escape");
+  await expect(singleDialog).toBeHidden();
+  await expect(singleOpener).toBeVisible();
+  await expect(singleOpener).toBeFocused();
 });
+
 
 test("empty operator Files entry offers only the overview", async ({ page }) => {
   await seedSession(page, "zh", "operator");

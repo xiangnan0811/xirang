@@ -87,6 +87,9 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 	}
 	observation, err := prober.Probe(ctx, access, limits)
 	if err != nil {
+		if request.RepositoryID == "" && access.Provider == backupasset.ProviderRsync && errors.Is(err, provider.ErrRsyncRegularRoot) && ctx.Err() == nil {
+			return ConnectResult{}, ErrRsyncSingleFileTarget
+		}
 		service.writeAudit(ctx, requestContext, backupasset.AuditActionRepositoryConnect, backupasset.AuditOutcomeFailure, "", &taskEntity.ID, "probe", err)
 		return ConnectResult{}, err
 	}

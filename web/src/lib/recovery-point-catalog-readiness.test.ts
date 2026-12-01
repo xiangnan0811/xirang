@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CatalogGeneration, CatalogStatus } from "@/types/domain";
+import { request } from "@/lib/api/core";
+import { createRecoveryPointsApi } from "@/lib/api/recovery-points-api";
 import {
   catalogReadinessTerminalNotice,
+  isRecoveryPointCatalogInitialPending,
   isRecoveryPointCatalogReady,
   waitForRecoveryPointCatalogReady,
 } from "./recovery-point-catalog-readiness";
@@ -14,6 +17,11 @@ const { getRecoveryPointCatalogStatus } = vi.hoisted(() => ({
 vi.mock("@/lib/api/client", () => ({
   apiClient: { getRecoveryPointCatalogStatus },
 }));
+
+vi.mock("@/lib/api/core", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/api/core")>("@/lib/api/core");
+  return { ...actual, request: vi.fn() };
+});
 
 const pointId = "2".repeat(32);
 
@@ -233,6 +241,128 @@ describe("waitForRecoveryPointCatalogReady", () => {
 
     resolveCatalog(available());
     await vi.advanceTimersByTimeAsync(0);
+  });
+
+  describe("waitForInitialGeneration opt-in", () => {
+    function initialPendingStatus(): CatalogStatus {
+      return catalogStatus({
+        generation: null,
+        latestBuild: null,
+        coverage: {
+          status: "unavailable",
+          indexedEntries: 0,
+          expectedEntries: null,
+          manifestDigest: "",
+          observedAt: "2026-08-29T00:00:00.000Z",
+        },
+        staleness: { status: "unknown", observedAt: null, reason: null },
+        contentAvailability: { available: true, reason: null },
+        permissions: { list: true, preview: false, download: false },
+      });
+    }
+
+    it("accurately detects the exact initial pending state", () => {
+      const valid = initialPendingStatus();
+      expect(isRecoveryPointCatalogInitialPending(valid)).toBe(true);
+      expect(isRecoveryPointCatalogInitialPending(catalogStatus())).toBe(false);
+      expect(isRecoveryPointCatalogInitialPending({ ...valid, generation: catalogGeneration("building", 1) })).toBe(false);
+      expect(isRecoveryPointCatalogInitialPending({ ...valid, latestBuild: catalogGeneration("building", 1) })).toBe(false);
+      expect(isRecoveryPointCatalogInitialPending({ ...valid, coverage: { ...valid.coverage, status: "complete" } })).toBe(false);
+      expect(isRecoveryPointCatalogInitialPending({ ...valid, staleness: { ...valid.staleness, status: "fresh" } })).toBe(false);
+      expect(isRecoveryPointCatalogInitialPending({ ...valid, contentAvailability: { available: false, reason: null } })).toBe(false);
+      expect(isRecoveryPointCatalogInitialPending({ ...valid, permissions: { ...valid.permissions, list: false } })).toBe(false);
+    });
+
+    it("polls an initial pending catalog until ready when opt-in is enabled", async () => {
+      vi.useFakeTimers();
+      getRecoveryPointCatalogStatus
+        .mockResolvedValueOnce(available(initialPendingStatus()))
+        .mockResolvedValueOnce(available());
+
+      const pending = waitForRecoveryPointCatalogReady({
+        token: "token",
+        recoveryPointId: pointId,
+        signal: new AbortController().signal,
+        waitForInitialGeneration: true,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(pending).resolves.toEqual({ status: "ready", catalog: catalogStatus() });
+      expect(getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["generation", "latest_build"] as const)("does not poll a wire response missing %s", async (missing) => {
+      const raw = {
+        generation: null,
+        latest_build: null,
+        coverage: { status: "unavailable", indexed_entries: 0, expected_entries: null, manifest_digest: "", observed_at: "2026-08-29T00:00:00Z" },
+        staleness: { status: "unknown", observed_at: null, reason: null },
+        content_availability: { available: true, reason: null },
+        permissions: { list: true, preview: false, download: false },
+      };
+      vi.mocked(request).mockReset().mockResolvedValue(Object.fromEntries(Object.entries(raw).filter(([key]) => key !== missing)));
+      getRecoveryPointCatalogStatus.mockImplementation(createRecoveryPointsApi().getRecoveryPointCatalogStatus);
+      await expect(waitForRecoveryPointCatalogReady({
+        token: "token", recoveryPointId: pointId, signal: new AbortController().signal, waitForInitialGeneration: true,
+      })).resolves.toEqual({ status: "blocked" });
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it("retains terminal failure when polling from initial pending to failed", async () => {
+      vi.useFakeTimers();
+      getRecoveryPointCatalogStatus
+        .mockResolvedValueOnce(available(initialPendingStatus()))
+        .mockResolvedValueOnce(available(catalogStatus({
+          generation: { ...catalogStatus().generation!, state: "failed", errorCode: "catalog_build_failed" },
+          coverage: { ...catalogStatus().coverage, status: "failed" },
+        })));
+
+      const pending = waitForRecoveryPointCatalogReady({
+        token: "token",
+        recoveryPointId: pointId,
+        signal: new AbortController().signal,
+        waitForInitialGeneration: true,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(pending).resolves.toMatchObject({ status: "terminal", notice: "catalogFailed" });
+      expect(getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(2);
+    });
+
+    it("times out after bounded initial pending polls", async () => {
+      vi.useFakeTimers();
+      getRecoveryPointCatalogStatus.mockResolvedValue(available(initialPendingStatus()));
+
+      const pending = waitForRecoveryPointCatalogReady({
+        token: "token",
+        recoveryPointId: pointId,
+        signal: new AbortController().signal,
+        waitForInitialGeneration: true,
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(118_000);
+      await expect(pending).resolves.toEqual({ status: "timeout" });
+      expect(getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(60);
+    });
+
+    it("retains existing caller logic returning terminal unavailable when opt-in is false", async () => {
+      getRecoveryPointCatalogStatus.mockResolvedValue(available(initialPendingStatus()));
+
+      await expect(waitForRecoveryPointCatalogReady({
+        token: "token",
+        recoveryPointId: pointId,
+        signal: new AbortController().signal,
+      })).resolves.toMatchObject({ status: "terminal", notice: "catalogUnavailable" });
+      expect(getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
+    });
+
   });
 });
 

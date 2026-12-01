@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
+	"xirang/backend/internal/api/docs"
 	"xirang/backend/internal/backupasset"
 	backuprepository "xirang/backend/internal/backupasset/repository"
 	"xirang/backend/internal/middleware"
@@ -118,6 +120,88 @@ func TestBackupRepositoryConnectStrictlyAcceptsOnlyTaskDerivedInput(t *testing.T
 	response = performBackupRepositoryHandlerRequest(t, router, http.MethodPost, "/backup-repositories/connect", oversized)
 	if response.Code != http.StatusBadRequest || service.calls != 0 {
 		t.Fatalf("oversized request status=%d calls=%d", response.Code, service.calls)
+	}
+}
+
+func TestBackupRepositoryConnectSingleFileOutcome(t *testing.T) {
+	service := &fakeBackupRepositoryService{err: backuprepository.ErrRsyncSingleFileTarget}
+	router := newBackupRepositoryHandlerTestRouter(service)
+	response := performBackupRepositoryHandlerRequest(t, router, http.MethodPost, "/backup-repositories/connect", `{"task_id":42}`)
+	if response.Code != http.StatusOK || response.Body.String() != `{"code":200,"message":"ok","data":{"unavailable_reason":{"code":"rsync_single_file_target_unsupported","params":{}}}}` {
+		t.Fatalf("single-file response status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = performBackupRepositoryHandlerRequest(t, router, http.MethodPost, "/backup-repositories/connect", `{"task_id":42,"repository_id":"`+strings.Repeat("a", 32)+`"}`)
+	if response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), `"unavailable_reason"`) {
+		t.Fatalf("repository-specific single-file response status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	service.err = &backuprepository.CapabilityError{Reason: backupasset.CapabilityReason{Code: backupasset.CapabilityRepositoryOffline}}
+	response = performBackupRepositoryHandlerRequest(t, router, http.MethodPost, "/backup-repositories/connect", `{"task_id":42}`)
+	if response.Code == http.StatusOK {
+		t.Fatalf("offline response unexpectedly succeeded: %s", response.Body.String())
+	}
+
+	service.err = nil
+	response = performBackupRepositoryHandlerRequest(t, router, http.MethodPost, "/backup-repositories/connect", `{"task_id":42}`)
+	var envelope struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || len(envelope.Data) != 2 || envelope.Data["Repository"] == nil || string(envelope.Data["MutablePoint"]) != "null" {
+		t.Fatalf("normal response status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestBackupRepositoryConnectSwaggerOutcomes(t *testing.T) {
+	var document generatedSwaggerContractDocument
+	if err := json.Unmarshal([]byte(docs.SwaggerInfo.ReadDoc()), &document); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "internal_api_handlers."
+	response := document.Paths["/backup-repositories/connect"]["post"].Responses["200"].Schema
+	var dataRef string
+	for _, part := range response.AllOf {
+		if data, ok := part.Properties["data"]; ok {
+			dataRef = data.Ref
+		}
+	}
+	if dataRef != "#/definitions/"+prefix+"backupRepositoryConnectResponse" {
+		t.Fatalf("Connect response data ref=%q", dataRef)
+	}
+	schema, ok := document.Definitions[prefix+"backupRepositoryConnectResponse"]
+	if !ok || len(schema.Required) != 0 || len(schema.Properties) != 3 {
+		t.Fatalf("Connect outcome definition=%+v", schema)
+	}
+	for _, name := range []string{"Repository", "MutablePoint", "unavailable_reason"} {
+		if _, ok := schema.Properties[name]; !ok {
+			t.Errorf("Connect outcome missing property %q: %+v", name, schema.Properties)
+		}
+	}
+	if schema.Properties["Repository"].Ref != "#/definitions/xirang_backend_internal_backupasset.RepositoryDTO" ||
+		schema.Properties["unavailable_reason"].Ref != "#/definitions/"+prefix+"backupRepositoryUnavailableReason" {
+		t.Fatalf("Connect outcome property references=%+v", schema.Properties)
+	}
+	point := schema.Properties["MutablePoint"]
+	if len(point.AllOf) != 1 || point.AllOf[0].Ref != "#/definitions/xirang_backend_internal_backupasset.RecoveryPointDTO" {
+		t.Fatalf("MutablePoint schema=%+v", point)
+	}
+	if !schema.Properties["MutablePoint"].Nullable {
+		t.Error("MutablePoint must permit explicit null")
+	}
+	reason := document.Definitions[prefix+"backupRepositoryUnavailableReason"]
+	if len(reason.Properties) != 2 || len(reason.Required) != 2 || reason.Properties["params"].Type != "object" {
+		t.Fatalf("unavailable reason definition=%+v", reason)
+	}
+	for _, name := range []string{"code", "params"} {
+		if !slices.Contains(reason.Required, name) {
+			t.Errorf("unavailable reason missing required %q: %v", name, reason.Required)
+		}
+	}
+	code := reason.Properties["code"]
+	if len(code.Enum) != 1 || code.Enum[0] != string(backupRepositoryRsyncSingleFileUnsupported) {
+		t.Errorf("unavailable reason code enum=%v", code.Enum)
 	}
 }
 

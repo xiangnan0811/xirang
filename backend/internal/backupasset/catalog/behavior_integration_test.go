@@ -63,6 +63,44 @@ func runCatalogGenerationBehavior(t *testing.T, primary, observer *gorm.DB) {
 	t.Helper()
 	now := time.Date(2026, 7, 17, 11, 0, 0, 0, time.UTC)
 
+	t.Run("status snapshots first activation", func(t *testing.T) {
+		fixture := seedCatalogBehaviorFixture(t, primary, now, 900, backupasset.ProviderRsync)
+		generation := model.CatalogGeneration{
+			ID: fmt.Sprintf("%032x", 9004), RecoveryPointID: fixture.point.ID,
+			Generation: 1, State: string(GenerationBuilding), StartedAt: now, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := primary.Create(&generation).Error; err != nil {
+			t.Fatal(err)
+		}
+		var queryCount int
+		var activationErr error
+		const callback = "test:activate_after_status_query"
+		if err := primary.Callback().Query().After("gorm:query").Register(callback, func(*gorm.DB) {
+			queryCount++
+			if queryCount == 1 {
+				activationErr = observer.Model(&model.CatalogGeneration{}).Where("id = ?", generation.ID).
+					Updates(map[string]any{"state": string(GenerationComplete), "is_active": true, "finished_at": now}).Error
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = primary.Callback().Query().Remove(callback) })
+		service := &Service{db: primary, now: func() time.Time { return now }}
+		status, err := service.projectStatus(context.Background(), fixture.point, model.BackupRepository{Status: string(backupasset.RepositoryOnline)})
+		if activationErr != nil || err != nil {
+			t.Fatalf("activate=%v, project status=%v", activationErr, err)
+		}
+		if queryCount != 1 || status.Generation != nil || status.LatestBuild == nil ||
+			status.LatestBuild.ID != generation.ID || status.LatestBuild.State != GenerationBuilding || status.Coverage.Status != CoverageBuilding {
+			t.Fatalf("before activation status=%+v, queries=%d", status, queryCount)
+		}
+		status, err = service.projectStatus(context.Background(), fixture.point, model.BackupRepository{Status: string(backupasset.RepositoryOnline)})
+		if err != nil || queryCount != 2 || status.Generation == nil || status.Generation.ID != generation.ID ||
+			status.LatestBuild != nil || status.Coverage.Status != CoverageComplete {
+			t.Fatalf("after activation status=%+v, queries=%d, err=%v", status, queryCount, err)
+		}
+	})
+
 	t.Run("activation statement failures preserve old active", func(t *testing.T) {
 		cases := []struct {
 			name         string
