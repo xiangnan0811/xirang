@@ -82,6 +82,9 @@ CI frontend 和本地 parity 直接执行 `env -u NODE_ENV npm audit --audit-lev
 
 构建链中的 `brace-expansion` 必须同时核对 ESLint/minimatch 的旧主版本分支与 TypeScript ESLint 的新分支，不能只更新顶层解析结果。针对括号展开拒绝服务公告，分别在父依赖允许的 semver 范围内更新锁定补丁版本，保持 `package.json`、平台选择元数据和审计阈值不变；使用 CI Node 主版本干净安装后执行完整审计与前端门禁。
 
+ESLint 的开发依赖 `cross-spawn` 在既有 `^7.0.6` 范围内从 7.0.6 锁定到 7.1.0，
+修复 [CVE-2026-137199](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)。重新安装开发依赖后生效，回退旧锁文件将恢复旧工具链版本。
+
 `source-map-js` 的锁定补丁从 1.2.1 更新为 1.2.2；按上述规则保留父依赖范围与
 平台元数据，并使用包含开发依赖的完整审计及前端门禁验证。正式交付仍须重新构建镜像，
 回退旧镜像会恢复旧依赖，不能仅凭应用回归结果判断安全性。
