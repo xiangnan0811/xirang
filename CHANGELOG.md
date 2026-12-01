@@ -20,6 +20,13 @@
 - 镜像发布准备阶段等待同 SHA 完整 CI 的默认及最大时长调整为 90 分钟，任务超时为 95 分钟；正式标签推送前仍立即复核最新 CI。此项仅涉及 CI，不单独制造版本或镜像。
 
 
+## [0.75.0](https://github.com/xiangnan0811/xirang/compare/v0.74.8...v0.75.0) (2026-12-01)
+
+
+### ✨ Features
+
+* **backup:** support composed backup sources ([#763](https://github.com/xiangnan0811/xirang/issues/763)) ([2eada5c](https://github.com/xiangnan0811/xirang/commit/2eada5ce7becaf9740a66bf6a1b43373afee2692))
+
 ## [0.74.8](https://github.com/xiangnan0811/xirang/compare/v0.74.7...v0.74.8) (2026-12-01)
 
 
