@@ -326,6 +326,8 @@ workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要�
 
 PostgreSQL 取证以该次 checkout 的已认证必跑清单为准。离线复验按清单重放每组原始测试事件，核对所需用例和归档文件齐备；当前清单下非必需子测试允许跳过，但摘要必须与原始事件精确一致，必需路径及其子树不得跳过。
 
+必跑清单步骤通过步骤环境变量 `TEST_COMPOSED_POSTGRES_CONTAINER` 使用 GitHub Actions 当前作业的 PostgreSQL 服务容器。`job.services.postgres.id` 在步骤执行时可用，不能放在作业级 `env`。
+
 在已有权限移除证据工作区前，保留原 checkout 和规范 Git common-directory 身份，
 以及离线重放所需的工作区内容、工具与依赖（包括必要的未跟踪或忽略文件）；
 对私有归档计算校验和，读回并核对归档及内容，再以保留的实际 verifier 验证可重放性。
