@@ -85,9 +85,11 @@ type RecoveryPoint struct {
 	ProducingNodeNameSnapshot string     `gorm:"size:255;not null;default:''" json:"producing_node_name_snapshot"`
 	LineageJSON               string     `gorm:"type:text;not null;default:'{}'" json:"-"`
 	EncryptedProviderLocator  string     `gorm:"type:text;not null;default:''" json:"-"`
+	EncryptedSourceNamespace  string     `gorm:"type:text;not null;default:''" json:"-"`
 	EncryptedRollbackLocator  string     `gorm:"type:text;not null;default:''" json:"-"`
 	Semantics                 string     `gorm:"size:32;not null" json:"semantics"`
 	State                     string     `gorm:"size:32;not null" json:"state"`
+	ComposedSource            bool       `gorm:"not null;default:false" json:"composed_source"`
 	CapturedAt                *time.Time `json:"captured_at,omitempty"`
 	CommittedAt               *time.Time `json:"committed_at,omitempty"`
 	ObservedAt                *time.Time `json:"observed_at,omitempty"`

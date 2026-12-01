@@ -288,7 +288,8 @@ func testBatchCommandRetryMigration(t *testing.T, fixture migrationFixture) {
 					BatchID:      batch.ID,
 					Enabled:      true,
 				}
-				if err := db.Create(&task).Error; err != nil {
+				// Schema 93 predates composed backup sources; retain the real Task hooks.
+				if err := db.Omit("BackupSourcesJSON").Create(&task).Error; err != nil {
 					t.Fatalf("create root task on %s: %v", fixture.engine, err)
 				}
 				originalFingerprint := model.BatchCommandTaskFingerprint(task)

@@ -1,4 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -7,6 +8,7 @@ import type {
   RecoveryJob,
   RecoveryPlan,
   RecoveryPreflight,
+  RecoveryPlanReceipt,
   RecoveryProduct,
 } from "@/lib/api/backup-recovery-api";
 import { ApiError, bumpAuthSessionGeneration } from "@/lib/api/core";
@@ -674,6 +676,57 @@ describe("useBackupRecovery", () => {
     expect(createPlan.mock.calls[1]?.[1].idempotencyKey).toBe(createPlan.mock.calls[0]?.[1].idempotencyKey);
     expect(hookOptions.newIdempotencyKey).toHaveBeenCalledTimes(1);
     expect(result.current.state.plan?.id).toBe(planId);
+  });
+
+  it("applies create retry and execute results after a StrictMode effect replay", async () => {
+    const create = deferred<RecoveryProduct<RecoveryPlanReceipt>>();
+    const createPlan = vi.fn()
+      .mockRejectedValueOnce(new ApiError(503, "scans queued"))
+      .mockReturnValueOnce(create.promise);
+    const api = mockApi({
+      createPlan,
+      getPlan: vi.fn().mockResolvedValue(available(plan({ state: "draft", revision: "1" }))),
+      preflight: vi.fn().mockResolvedValue(available(preflight())),
+      authorizeWrite: vi.fn().mockResolvedValue(available(authorization())),
+      execute: vi.fn().mockResolvedValue(available(authorization({
+        grant: { id: grantId, category: "write", expiresAt: "2026-08-16T01:10:00.000Z", status: "consumed" },
+        jobId,
+        operation: "execute",
+        category: "execute",
+        planRevision: "10",
+      }))),
+      getJob: vi.fn().mockResolvedValue(available(job())),
+    });
+    const hookOptions = options(api);
+    const { result } = renderHook(() => useBackupRecovery(hookOptions), { wrapper: StrictMode });
+    act(() => result.current.open([ref], {
+      repositoryId: plan().repositoryId,
+      catalogGenerationId: "b".repeat(32),
+    }));
+    act(() => result.current.setTarget({
+      targetMode: "in_place", targetNodeId: 4, targetRootId: "root-1", conflictPolicy: "exact_mirror",
+    }));
+
+    await act(async () => result.current.createPlan());
+    expect(result.current.state).toMatchObject({ phase: "target", error: "unavailable", plan: null });
+
+    let retry!: Promise<void>;
+    act(() => { retry = result.current.createPlan(); });
+    expect(result.current.state.phase).toBe("creating");
+    await act(async () => {
+      create.resolve(available({ planId, state: "draft", replay: true }));
+      await retry;
+    });
+    expect(result.current.state).toMatchObject({ phase: "target", error: null, plan: { id: planId } });
+    expect(createPlan.mock.calls[1]?.[1].idempotencyKey).toBe(createPlan.mock.calls[0]?.[1].idempotencyKey);
+
+    await act(async () => result.current.runPreflight());
+    await act(async () => result.current.authorizeWrite("approved write"));
+    await act(async () => result.current.execute());
+
+    expect(api.execute).toHaveBeenCalledTimes(1);
+    expect(hookOptions.onRouteChange).toHaveBeenLastCalledWith({ planId, jobId }, { replace: false });
+    expect(result.current.state.job?.id).toBe(jobId);
   });
 
   it("replays ambiguous execute with the exact key, proof and secret and routes the durable job before reconciliation", async () => {

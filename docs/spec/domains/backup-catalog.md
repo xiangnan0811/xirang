@@ -40,6 +40,7 @@ Catalog 是可浏览事实的数据库投影，Provider 观察由有界后台协
 - 已认证 committed Rsync 的普通文件（含空文件）使用同一次完整 manifest 的 SHA-256 作为 strong fingerprint。Catalog 页逐项核对规范路径、locator、类型、文件大小与纳秒 mtime，Finalize 继续重验 commit/tree 和完整 projection；缺项、坏 digest 或漂移失败，不退回 none。目录与 symlink 不发布文件内容摘要，可变 Rsync 和其他 Provider 不由此获得新证明。
 - `xirang_manifest`／`imported_baseline` Rsync 点的 active complete 代次若含 none/weak 文件，后台候选扫描触发新 generation；查询精确约束 point 与 generation。较新 building、失败退避和不可重试失败仍能阻止构建，不能绕过现有重试门槛。已全 strong、空树和仅非文件的树不为此重复重建。
 - 新代次由现有 Build／lease fence／成功事务原子激活，失败保留旧 active。旧代次和被引用的行继续保留，Processing job、grant 与 Recovery 绑定不搬运、不改写身份。历史 none 读取兼容不代表通过 Recovery 的 strong 门禁；后台重建与新 pipeline 处理完成后才具备新的准入证据。
+- 多来源点的来源清单通过 `POST /recovery-points/:id/composed-sources` 读取。请求仅接受 `schema_version`（值为 `1`）和 `catalog_generation_id`（当前完整代次）。沿用列表及预览权限、传输和限流门禁，并在 Provider 读取前后校验原会话及当前角色。仅从已授权的在线已提交点读取其认证清单，按精确代次核对每项相对输出、类型及 opaque Catalog 引用。清单或代次不一致时拒绝返回结果。响应不包含原始源路径、存储 locator 或凭据。任务归档后的读取继续按保留点的所有权规则执行。
 
 
 ## 索引 owner 与代次回收
@@ -58,6 +59,7 @@ Catalog 是可浏览事实的数据库投影，Provider 观察由有界后台协
 - 成功页（含 root、empty、cursor）必须有自身 `directory.current/parent/breadcrumb`。root 严格 `null/null/[]`；非 root 来自精确 active point generation 的目录项，1..256 个唯一祖先，末项为 current，前一项给 parent。
 - cursor 绑定 user/role/direction/sort/repository/point/generation/requested parent 和完整 canonical directory digest。tamper 400，合法 token scope/context 漂移 409；持久 ancestry/DTO 违约为通用 500，禁止原始 path/locator/cursor。Swagger 必填 directory 与 breadcrumb 的 `recovery_point_id/entry_id/name`。
 - 前端原子验证页面：缺成员、空/坏 ref、跨点、环、>256、parent/name/crumb 矛盾、跨目录 item 均拒整页。cursor append 仅完整 context 完全相等；否则清 rows/selection/context 并 failed。额外 raw path/locator/proof/ticket 字段丢弃。
+- 多来源点按来源选择时，目录输出使用该目录的常规分页，单文件输出按精确 `only_entry_id` 和 `catalog_generation_id` 读取所属目录中的单行。筛选只投影当前点的输出，不能扩大 Catalog 或恢复权限。切换来源或恢复点须清除旧选择；恢复始终提交精确条目引用，选中目录仍表示完整子树。
 - `/app/backups` 到 `/app/backups/data`；overview/recovery 为显式同级，repositories 是 data 内视图。page 负责组合，共用 browser/source-selector/preview/split-pane 在 `features/backup-assets`。
 - 普通 Files 浏览在确认无可访问来源时显示接入指引。管理员可通过任务列表「更多」→「查看备份文件」打开预览接入对话框，再选择「开始扫描」；已有可浏览预览时该入口直接打开文件，「刷新备份存储关联…」提供重新连接。操作员看到联系管理员的说明。加载、读取失败、无权限、索引中、分页与已有导航上下文各自保留原状态。
 - recovery 未选择恢复点时提供概览优先的下一步，合法任务上下文的数据链接仅向 admin/operator 展示；viewer/未知角色及身份切换期间仅给概览入口。无可信能力信息时不探测数据或恢复接口、不宣称功能可用；已有 point/plan/job 流程不被空态替代。闭合 URL 与恢复授权边界见[任务执行与恢复](task-execution-recovery.md#恢复页空态与导航)。
@@ -65,6 +67,7 @@ Catalog 是可浏览事实的数据库投影，Provider 观察由有界后台协
 - list/grid 指针/Enter/Space 一致，Up/crumb 在空目录仍可用且最小 44×44。导航同步 abort/detach content，再清 selected/bulk descendants 和 patch route；generation 阻 late response/StrictMode。恢复态仅内存 opaque ref/index/scroll；commit 后恢复有效 origin，否则焦点 current/root crumb 或 results，禁止 late request 偷焦点。
 - Task preview 仅 admin 且 canonical Rsync `legacy_mutable/legacy/legacy`；missing 历史 executor 可用 Rsync 默认，未知非空 executor 或 blocked summary 不可。暂停/停用可用，running/retrying/active run 禁用。当摘要同时给出 `preview_recovery_point_id` 与 `preview_browse_state === "browsable"`（且任务未在运行）时，任务操作菜单直接渲染 `<Link>` 导航的 `查看备份文件` / `View backup files` 入口指向对应恢复点文件浏览器，同时保留次级 `刷新备份存储关联…` / `Refresh backup storage link…` 入口（调用 `POST /backup-repositories/connect` 刷新关联并等待目录索引就绪，而不是强制重建扫描）；尚未可浏览时点击 `查看备份文件` / `View backup files` 打开 `TaskPreviewConnectDialog`，以通俗只读扫描提示（连接存储→扫描文件目录→准备就绪）发起接入并轮询就绪后跳转。connect response 只允许一致 Go `Repository/MutablePoint` 或规范 `repository/mutable_point`，重复/混 casing/坏 present point 拒绝；absent/null 可用于 reconcile/disconnect。mutable snapshot 不是完整 Catalog DTO。
 - 客户端只 poll 返回的精确 point，ready=complete generation + complete coverage + available content + list permission，不要求 preview 或 entry_count>0。两分钟 wall-clock 上限也必须 abort 永不返回的请求；close/Task/token/unmount abort 静默并清 timer。失败显示闭合本地化指导，不 disconnect，不显示原始异常。
+- 多来源任务的执行详情可直接打开当次运行已提交且 Catalog 就绪的恢复点。服务按精确任务及运行血缘查找，沿用 Catalog 所有权及列表权限。结果缺失、不可用、不唯一或查询失败时仍返回执行详情并保留任务历史入口。
 - Task preview connect 的 task-only 请求（无有效 repository ID）对单文件 Rsync 目标返回 HTTP 200，data 严格为 `{ "unavailable_reason": { "code": "rsync_single_file_target_unsupported", "params": {} } }`；外层及 reason 均不得有额外键，params 必须为空对象，混合成功字段、其他 casing 或不完整响应均失败关闭。带 repository ID 的接入不接受该结果。Connect 成功外层只允许一致的 `Repository/MutablePoint` 或 `repository/mutable_point`，point 可缺省或为 null，其他键一律拒绝；其他 mutation 解码保持原契约。预览替换扫描说明并解释此视图用于浏览目录、单文件无法浏览，仅提供关闭，不轮询、重试或下载。
 - 仅 Task preview 接入后对首次 generation 缺失启用 pending：wire 中 generation 和 latest_build 必须显式为 null，coverage 为 unavailable，staleness 为 unknown，content available 且允许 list 时继续轮询；缺字段不得视为 pending，其他调用保留原解码和 unavailable 分类。排队或扫描期间提示可能耗时并可关闭后从任务重访，超时同样提供重访指引；失败、partial、权限或内容不可用仍按现有规则处理。
 

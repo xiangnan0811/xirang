@@ -11,6 +11,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"xirang/backend/internal/apperr"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/policy"
 	"xirang/backend/internal/repository"
@@ -63,7 +64,38 @@ func (r *TaskRepository) List(ctx context.Context) ([]model.Task, error) {
 
 // Create inserts a new task.
 func (r *TaskRepository) Create(ctx context.Context, task *model.Task) error {
-	return apperr.WrapDBError(r.db.WithContext(ctx).Create(task).Error)
+	db := r.db.WithContext(ctx)
+	if err := db.Create(task).Error; err != nil {
+		return apperr.WrapDBError(err)
+	}
+	if task.ExecutorType == backupsource.ExecutorType {
+		if err := db.Model(&model.Task{}).Where("id = ?", task.ID).UpdateColumn("enabled", false).Error; err != nil {
+			return apperr.WrapDBError(err)
+		}
+		task.Enabled = false
+	}
+	return nil
+}
+
+// SetTaskEnabled persists an explicit create-time enabled value in the transaction.
+func (r *TaskRepository) SetTaskEnabled(ctx context.Context, id uint, enabled bool) error {
+	return r.db.WithContext(ctx).Model(&model.Task{}).Where("id = ?", id).UpdateColumn("enabled", enabled).Error
+}
+
+// SyncBackupSourceCredentials runs on the transaction-scoped repository.
+func (r *TaskRepository) SyncBackupSourceCredentials(ctx context.Context, taskID uint, config backupsource.Config) error {
+	return backupsource.SyncCredentials(r.db.WithContext(ctx), taskID, config)
+}
+
+// HasTaskRepositoryHistory checks all links, including unlinked history.
+// Call only within a transaction holding the Task row lock.
+func (r *TaskRepository) HasTaskRepositoryHistory(ctx context.Context, taskID uint) (bool, error) {
+	var link model.TaskRepositoryLink
+	result := r.db.WithContext(ctx).Select("id").Where("task_id = ?", taskID).Limit(1).Find(&link)
+	if result.Error != nil {
+		return false, apperr.WrapDBError(result.Error)
+	}
+	return result.RowsAffected != 0, nil
 }
 
 // Update saves changes to an existing unarchived task. A stale Save must not

@@ -13,6 +13,7 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/fileaccess"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/sshutil"
@@ -58,11 +59,14 @@ type managedRsyncBindingDocumentV2 struct {
 	RootMarkerDigest          string                          `json:"root_marker_digest"`
 	ManagedRootIdentityDigest string                          `json:"managed_root_identity_digest"`
 	PublicationMode           backupasset.TaskPublicationMode `json:"publication_mode"`
+	SourceKind                string                          `json:"source_kind,omitempty"`
 	PreflightID               string                          `json:"preflight_id"`
 	PreflightDigest           string                          `json:"preflight_digest"`
 	SeedFullCopyRequired      bool                            `json:"seed_full_copy_required"`
 	RollbackPrepared          bool                            `json:"rollback_prepared"`
 	IdentitySalt              string                          `json:"identity_salt"`
+
+	RootIdentityScheme provider.RsyncRootIdentityScheme `json:"root_identity_scheme,omitempty"`
 }
 
 // managedRsyncBindingAssociation is deliberately internal. Activation and
@@ -94,6 +98,9 @@ func generateBindingSalt() ([]byte, error) {
 func bindingFromTask(taskEntity model.Task, node model.Node, salt []byte) (bindingDocument, provider.AccessBinding, error) {
 	if taskEntity.ID == 0 || node.ID == 0 || taskEntity.NodeID != node.ID || len(salt) != provider.IdentitySaltBytes {
 		return bindingDocument{}, provider.AccessBinding{}, fmt.Errorf("%w: invalid Task binding input", backupasset.ErrInvalidState)
+	}
+	if isComposedTask(taskEntity) {
+		return bindingDocument{}, provider.AccessBinding{}, fmt.Errorf("%w: composed Tasks require managed setup", backupasset.ErrCapabilityUnavailable)
 	}
 	kind := bindingProviderForTask(taskEntity)
 	switch kind {
@@ -159,7 +166,15 @@ func bindingFromTask(taskEntity model.Task, node model.Node, salt []byte) (bindi
 }
 
 func bindingProviderForTask(taskEntity model.Task) backupasset.ProviderKind {
-	return backupasset.ProviderKind(strings.ToLower(strings.TrimSpace(taskEntity.ExecutorType)))
+	kind := strings.ToLower(strings.TrimSpace(taskEntity.ExecutorType))
+	if kind == backupsource.ExecutorType {
+		return backupasset.ProviderRsync
+	}
+	return backupasset.ProviderKind(kind)
+}
+
+func isComposedTask(taskEntity model.Task) bool {
+	return strings.EqualFold(strings.TrimSpace(taskEntity.ExecutorType), backupsource.ExecutorType)
 }
 
 func encodeBindingDocument(document bindingDocument) (string, error) {
@@ -341,6 +356,15 @@ func validateManagedRsyncBindingDocumentV2(document managedRsyncBindingDocumentV
 	if _, err := hexDecodeSalt(document.IdentitySalt); err != nil {
 		return err
 	}
+	if document.SourceKind != "" && document.SourceKind != backupsource.ExecutorType {
+		return fmt.Errorf("%w: invalid managed Rsync source kind", backupasset.ErrInvalidState)
+	}
+	if document.SourceKind == backupsource.ExecutorType && document.PublicationMode != backupasset.PublicationVersionedFullCopy {
+		return fmt.Errorf("%w: composed source requires full-copy publication", backupasset.ErrInvalidState)
+	}
+	if !document.RootIdentityScheme.Valid() || (document.RootIdentityScheme != "" && (document.SourceKind != backupsource.ExecutorType || document.PublicationMode != backupasset.PublicationVersionedFullCopy)) {
+		return fmt.Errorf("%w: invalid managed Rsync root identity scheme", backupasset.ErrInvalidState)
+	}
 	switch document.PublicationMode {
 	case backupasset.PublicationVersionedHardlink:
 		return nil
@@ -384,9 +408,14 @@ func validateManagedRsyncBindingAssociation(document managedRsyncBindingDocument
 		association.RootMarkerDigest != document.RootMarkerDigest || !isLowerHex64(association.RootMarkerDigest) {
 		return fmt.Errorf("%w: managed Rsync binding identity drift", backupasset.ErrConflict)
 	}
-	if strings.TrimSpace(association.Task.RsyncTarget) != "" &&
-		filepath.Clean(association.Task.RsyncTarget) == filepath.Clean(document.ManagedRootLocator) {
-		return fmt.Errorf("%w: managed Rsync root must not use Task legacy target", backupasset.ErrConflict)
+	if isComposedTask(association.Task) {
+		if document.SourceKind != backupsource.ExecutorType || document.PublicationMode != backupasset.PublicationVersionedFullCopy || association.Link.EncryptedLegacyLocator != "" ||
+			filepath.Clean(association.Task.RsyncTarget) != filepath.Clean(document.ManagedRootLocator) {
+			return fmt.Errorf("%w: composed managed Rsync binding drift", backupasset.ErrConflict)
+		}
+	} else if document.SourceKind != "" || (strings.TrimSpace(association.Task.RsyncTarget) != "" &&
+		filepath.Clean(association.Task.RsyncTarget) == filepath.Clean(document.ManagedRootLocator)) {
+		return fmt.Errorf("%w: managed Rsync source or root identity drift", backupasset.ErrConflict)
 	}
 	return nil
 }

@@ -172,6 +172,9 @@ func TestProductionApplicationMaterializerBuildsAllTargetModesFromFrozenEvidence
 				t.Fatalf("materialized request = %+v; calls selection/security/target=%d/%d/%d", request,
 					selectionAuthority.calls, securityAuthority.calls, targetAuthority.calls)
 			}
+			if !securityAuthority.request.RequestMissingScans {
+				t.Fatal("plan creation did not request missing scans")
+			}
 			if got := targetAuthority.request; got.TargetMode != testCase.mode || got.ConflictPolicy != testCase.policy ||
 				got.TargetNodeID != intent.TargetNodeID || got.TargetRootID != intent.TargetRootID ||
 				got.SelectionDigest != selection.SelectionDigest || len(got.Items) != 1 {
@@ -350,6 +353,9 @@ func TestProductionApplicationMaterializerReconstructsOwnedPreflightFromSameSeal
 		private.Input.ProbeRequest.Object.PrivateRelativeLocator != item.TargetRelativeLocator {
 		t.Fatalf("private preflight=%#v calls plan/security/target=%d/%d/%d", private,
 			planAuthority.calls, securityAuthority.calls, targetAuthority.calls)
+	}
+	if securityAuthority.request.RequestMissingScans {
+		t.Fatal("preflight requested missing scans")
 	}
 
 	targetAuthority.result.Operations.OperationSetDigest = strings.Repeat("0", 64)

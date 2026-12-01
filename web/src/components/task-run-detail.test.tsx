@@ -102,6 +102,20 @@ describe("TaskRunDetail", () => {
     expect(screen.getByText("post verify token=***")).toBeInTheDocument();
   });
 
+  it("opens the recovery point produced by the selected run", async () => {
+    const pointId = "a".repeat(32);
+    getTaskRunMock.mockResolvedValue({ ...baseRun, composedRecoveryPointId: pointId });
+
+    render(
+      <MemoryRouter>
+        <TaskRunDetail run={baseRun} token="token-task" onBack={vi.fn()} />
+      </MemoryRouter>,
+    );
+
+    const link = await screen.findByRole("link", { name: /View backup files|查看备份文件/i });
+    expect(link).toHaveAttribute("href", `/app/backups/data?taskId=7&recoveryPointId=${pointId}`);
+  });
+
   it("ignores detail completion for a previous run after changing the selection", async () => {
     let resolveOld!: (run: TaskRunRecord) => void;
     getTaskRunMock.mockReturnValueOnce(new Promise<TaskRunRecord>((resolve) => { resolveOld = resolve; }));

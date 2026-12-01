@@ -418,6 +418,7 @@ AST候选校验、默认及覆盖timeout、14个required环境开关和逐测试
 混合依赖环及HTTP静态场景，以及SSH替换/轮换的真实节点库存、锁后材料重分类、撤销、
 proof到期、并发导入与结果未知清理。每个必需PG子路径均须实际run/pass，不能以SQLite、
 父测试通过或空选择器掩盖缺失分支；新增PG声明与场景必须同步库存并通过独立census。
+多来源任务的库存覆盖双引擎迁移、凭据绑定、任务激活竞争，以及文件和 PostgreSQL 的混合发布与归档验证。CI 把该 job 的 PostgreSQL 服务容器 ID 传给 `TEST_COMPOSED_POSTGRES_CONTAINER`。本地复验也须指向本次专用的 PostgreSQL 容器，测试在其中创建和清理自己的数据库。
 
 修改 required PostgreSQL 库存或 CI 取证验证策略时，运行
 `bash scripts/run-required-postgres-tests.sh --list-only`，校验库存与 census。源码取证复验使用候选 checkout 的已认证清单核对归档及每个测试结果。验证逻辑更新保留既有采集与认证回执的身份，变更后的验证与完成阶段重新计算。按[取证回归](../spec/guides/testing.md#取证恢复与故障边界)构建真实 Go verifier，并运行证据回归。

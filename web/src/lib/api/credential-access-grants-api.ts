@@ -156,13 +156,33 @@ export function mapCredentialAccessGrant(raw: CredentialAccessGrantResponse | nu
   };
 }
 
-export function createCredentialAccessGrantsApi() {
+type GrantRequest = { reason: string; requestedTtlSeconds?: number };
+type TaskGrantRequest = GrantRequest & { taskId: number };
+type BatchCommandGrantRequest = GrantRequest & { nodeIds: number[] };
+type GrantPage = { items: CredentialAccessGrant[]; total: number; page: number; pageSize: number };
+
+export interface CredentialAccessGrantsApi {
+  listCredentialAccessGrants(token: string, options?: CredentialAccessGrantListOptions, requestOptions?: { signal?: AbortSignal }): Promise<GrantPage>;
+  requestTerminalCredentialGrant(token: string, input: GrantRequest & { nodeId: number }, stepUpProof?: string): Promise<CredentialAccessGrant>;
+  requestConfigImportCredentialGrant(token: string, input: GrantRequest, stepUpProof?: string): Promise<CredentialAccessGrant>;
+  requestConfigExportCredentialGrant(token: string, input: GrantRequest, stepUpProof?: string): Promise<CredentialAccessGrant>;
+  requestSystemBackupDownloadCredentialGrant(
+    token: string,
+    input: GrantRequest,
+    stepUpProof: string,
+    options: { signal: AbortSignal; isCurrent: () => boolean },
+  ): Promise<CredentialAccessGrant>;
+  requestSnapshotRestoreCredentialGrant(token: string, input: TaskGrantRequest, stepUpProof?: string): Promise<CredentialAccessGrant>;
+  requestTaskRestoreCredentialGrant(token: string, input: TaskGrantRequest, stepUpProof?: string): Promise<CredentialAccessGrant>;
+  requestTaskManualTriggerCredentialGrant(token: string, input: TaskGrantRequest, stepUpProof?: string): Promise<CredentialAccessGrant>;
+  requestTaskBatchTriggerCredentialGrant(token: string, input: GrantRequest & { taskIds: number[] }, stepUpProof?: string): Promise<CredentialAccessGrant[]>;
+  requestBatchCommandCredentialGrant(token: string, input: BatchCommandGrantRequest, stepUpProof?: string): Promise<CredentialAccessGrant[]>;
+  requestBatchCommandRetryCredentialGrant(token: string, input: BatchCommandGrantRequest, stepUpProof?: string): Promise<CredentialAccessGrant[]>;
+}
+
+export function createCredentialAccessGrantsApi(): CredentialAccessGrantsApi {
   return {
-    async listCredentialAccessGrants(
-      token: string,
-      options?: CredentialAccessGrantListOptions,
-      requestOptions?: { signal?: AbortSignal },
-    ): Promise<{ items: CredentialAccessGrant[]; total: number; page: number; pageSize: number }> {
+    async listCredentialAccessGrants(token, options, requestOptions) {
       const query = buildCredentialAccessGrantQuery(options);
       const suffix = query.toString() ? `?${query.toString()}` : "";
       const payload = await request<PaginatedEnvelope<CredentialAccessGrantResponse[]>>(
@@ -178,11 +198,7 @@ export function createCredentialAccessGrantsApi() {
       };
     },
 
-    async requestTerminalCredentialGrant(
-      token: string,
-      input: { nodeId: number; reason: string; requestedTtlSeconds?: number },
-      stepUpProof?: string,
-    ): Promise<CredentialAccessGrant> {
+    async requestTerminalCredentialGrant(token, input, stepUpProof) {
       const raw = await request<CredentialAccessGrantResponse>("/credential-access-grants/terminal", {
         method: "POST",
         token,
@@ -196,11 +212,7 @@ export function createCredentialAccessGrantsApi() {
       return mapCredentialAccessGrant(raw);
     },
 
-    async requestConfigImportCredentialGrant(
-      token: string,
-      input: { reason: string; requestedTtlSeconds?: number },
-      stepUpProof?: string,
-    ): Promise<CredentialAccessGrant> {
+    async requestConfigImportCredentialGrant(token, input, stepUpProof) {
       const raw = await request<CredentialAccessGrantResponse>("/credential-access-grants/config-import", {
         method: "POST",
         token,
@@ -213,11 +225,7 @@ export function createCredentialAccessGrantsApi() {
       return mapCredentialAccessGrant(raw);
     },
 
-    async requestConfigExportCredentialGrant(
-      token: string,
-      input: { reason: string; requestedTtlSeconds?: number },
-      stepUpProof?: string,
-    ): Promise<CredentialAccessGrant> {
+    async requestConfigExportCredentialGrant(token, input, stepUpProof) {
       const raw = await request<CredentialAccessGrantResponse>("/credential-access-grants/config-export", {
         method: "POST",
         token,
@@ -230,12 +238,7 @@ export function createCredentialAccessGrantsApi() {
       return mapCredentialAccessGrant(raw);
     },
 
-    async requestSystemBackupDownloadCredentialGrant(
-      token: string,
-      input: { reason: string; requestedTtlSeconds?: number },
-      stepUpProof: string,
-      options: { signal: AbortSignal; isCurrent: () => boolean },
-    ): Promise<CredentialAccessGrant> {
+    async requestSystemBackupDownloadCredentialGrant(token, input, stepUpProof, options) {
       assertCurrentOwner(options);
       const raw = await request<CredentialAccessGrantResponse>("/credential-access-grants/system-backup-download", {
         method: "POST",
@@ -251,11 +254,7 @@ export function createCredentialAccessGrantsApi() {
       return mapCredentialAccessGrant(raw);
     },
 
-    async requestSnapshotRestoreCredentialGrant(
-      token: string,
-      input: { taskId: number; reason: string; requestedTtlSeconds?: number },
-      stepUpProof?: string,
-    ): Promise<CredentialAccessGrant> {
+    async requestSnapshotRestoreCredentialGrant(token, input, stepUpProof) {
       const raw = await request<CredentialAccessGrantResponse>("/credential-access-grants/snapshot-restore", {
         method: "POST",
         token,
@@ -269,11 +268,7 @@ export function createCredentialAccessGrantsApi() {
       return mapCredentialAccessGrant(raw);
     },
 
-    async requestTaskRestoreCredentialGrant(
-      token: string,
-      input: { taskId: number; reason: string; requestedTtlSeconds?: number },
-      stepUpProof?: string,
-    ): Promise<CredentialAccessGrant> {
+    async requestTaskRestoreCredentialGrant(token, input, stepUpProof) {
       const raw = await request<CredentialAccessGrantResponse>("/credential-access-grants/task-restore", {
         method: "POST",
         token,
@@ -287,11 +282,7 @@ export function createCredentialAccessGrantsApi() {
       return mapCredentialAccessGrant(raw);
     },
 
-    async requestTaskManualTriggerCredentialGrant(
-      token: string,
-      input: { taskId: number; reason: string; requestedTtlSeconds?: number },
-      stepUpProof?: string,
-    ): Promise<CredentialAccessGrant> {
+    async requestTaskManualTriggerCredentialGrant(token, input, stepUpProof) {
       const raw = await request<CredentialAccessGrantResponse>("/credential-access-grants/task-manual-trigger", {
         method: "POST",
         token,
@@ -305,11 +296,7 @@ export function createCredentialAccessGrantsApi() {
       return mapCredentialAccessGrant(raw);
     },
 
-    async requestTaskBatchTriggerCredentialGrant(
-      token: string,
-      input: { taskIds: number[]; reason: string; requestedTtlSeconds?: number },
-      stepUpProof?: string,
-    ): Promise<CredentialAccessGrant[]> {
+    async requestTaskBatchTriggerCredentialGrant(token, input, stepUpProof) {
       const raw = await request<CredentialAccessGrantResponse[]>("/credential-access-grants/task-batch-trigger", {
         method: "POST",
         token,
@@ -323,11 +310,7 @@ export function createCredentialAccessGrantsApi() {
       return (raw ?? []).map((row) => mapCredentialAccessGrant(row));
     },
 
-    async requestBatchCommandCredentialGrant(
-      token: string,
-      input: { nodeIds: number[]; reason: string; requestedTtlSeconds?: number },
-      stepUpProof?: string,
-    ): Promise<CredentialAccessGrant[]> {
+    async requestBatchCommandCredentialGrant(token, input, stepUpProof) {
       const raw = await request<CredentialAccessGrantResponse[]>("/credential-access-grants/batch-command", {
         method: "POST",
         token,
@@ -341,11 +324,7 @@ export function createCredentialAccessGrantsApi() {
       return (raw ?? []).map((row) => mapCredentialAccessGrant(row));
     },
 
-    async requestBatchCommandRetryCredentialGrant(
-      token: string,
-      input: { nodeIds: number[]; reason: string; requestedTtlSeconds?: number },
-      stepUpProof?: string,
-    ): Promise<CredentialAccessGrant[]> {
+    async requestBatchCommandRetryCredentialGrant(token, input, stepUpProof) {
       const raw = await request<CredentialAccessGrantResponse[]>("/credential-access-grants/batch-command-retry", {
         method: "POST",
         token,

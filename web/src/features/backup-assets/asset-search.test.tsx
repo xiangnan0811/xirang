@@ -126,6 +126,23 @@ describe("AssetSearch", () => {
     expect(onSearch).toHaveBeenCalledWith("term", "all_retained");
   });
 
+  it("keeps the submit control focused while the result request is pending", async () => {
+    const user = userEvent.setup();
+    const onSearch = vi.fn();
+    const props = { draft: "term", scope: "all_retained" as const, onDraftChange: vi.fn(), onSearch };
+    const { rerender } = render(<AssetSearch {...props} disabled={false} />);
+    const submit = screen.getByRole("button", { name: /Search$|搜索$/ });
+    submit.focus();
+    rerender(<AssetSearch {...props} disabled />);
+    expect(submit).toHaveFocus();
+    expect(submit).toHaveAttribute("aria-disabled", "true");
+    await user.keyboard("{Enter}");
+    expect(onSearch).not.toHaveBeenCalled();
+    rerender(<AssetSearch {...props} disabled={false} />);
+    await user.keyboard("{Enter}");
+    expect(onSearch).toHaveBeenCalledWith("term", "all_retained");
+  });
+
   it("shows Clear on an active search route and keeps it usable while saved mode is locked", async () => {
     const user = userEvent.setup();
     const onSearch = vi.fn();

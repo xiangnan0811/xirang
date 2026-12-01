@@ -190,6 +190,7 @@ jobs:
           --health-retries 10
     env:
       TEST_POSTGRES_DSN: postgres://postgres:FAKE_POSTGRES_PASSWORD_FOR_TEST_ONLY@127.0.0.1:5432/xirang_test?sslmode=disable
+      TEST_COMPOSED_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
       REQUIRE_POSTGRES_MIGRATION_TEST: "1"
       REQUIRE_POSTGRES_RECOVERY_TEST: "1"
       REQUIRE_POSTGRES_CATALOG_TEST: "1"

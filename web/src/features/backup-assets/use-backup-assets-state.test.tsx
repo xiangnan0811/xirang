@@ -48,6 +48,7 @@ const {
   diffRecoveryPointsMock,
   getRecoveryPointMock,
   listBackupAssetsMock,
+  listComposedSourcesMock,
   listBackupRepositoriesMock,
   listFavoritesMock,
   listRecentMock,
@@ -75,6 +76,7 @@ const {
   diffRecoveryPointsMock: vi.fn(),
   getRecoveryPointMock: vi.fn(),
   listBackupAssetsMock: vi.fn(),
+  listComposedSourcesMock: vi.fn(),
   listBackupRepositoriesMock: vi.fn(),
   listFavoritesMock: vi.fn(),
   listRecentMock: vi.fn(),
@@ -110,6 +112,7 @@ vi.mock("@/lib/api/client", () => ({
     issueTicket: issueTicketMock,
     preparePreviewSource: preparePreviewSourceMock,
     listBackupAssets: listBackupAssetsMock,
+    listComposedSources: listComposedSourcesMock,
     listBackupRepositories: listBackupRepositoriesMock,
     listFavorites: listFavoritesMock,
     listRecent: listRecentMock,
@@ -479,6 +482,7 @@ describe("useBackupAssetsState", () => {
     getRecoveryPointCatalogStatusMock.mockReset();
     getRecoveryPointCatalogStatusMock.mockResolvedValue(readyCatalogStatus());
     listBackupAssetsMock.mockReset();
+    listComposedSourcesMock.mockReset();
     listBackupRepositoriesMock.mockReset();
     listFavoritesMock.mockReset();
     listRecentMock.mockReset();
@@ -565,6 +569,47 @@ describe("useBackupAssetsState", () => {
       recoveryPoint.id,
       expect.objectContaining({ sort: "name_desc", signal: expect.any(AbortSignal) })
     );
+  });
+
+  it("filters a root file by its exact generation and clears the previous selection", async () => {
+    const catalog = readyCatalogStatus();
+    const generationId = catalog.value.generation.id;
+    const point = { ...recoveryPoint, composedSource: true as const, catalog };
+    const second = { ...asset, name: "unrelated.yaml", ref: { ...asset.ref, entryId: "d".repeat(64) } };
+    getRecoveryPointMock.mockResolvedValue({ status: "available", value: point });
+    listBackupRepositoriesMock.mockResolvedValue({ items: [{ status: "available", value: repository }], nextCursor: null });
+    listRecoveryPointsMock.mockResolvedValue({ items: [{ status: "available", value: point }], nextCursor: null });
+    listComposedSourcesMock.mockResolvedValue({
+      status: "available",
+      value: { recoveryPointId: point.id, catalogGenerationId: generationId, sources: [{
+        id: "single-file",
+        kind: "files",
+        output: asset.name,
+        capturedAt: point.createdAt,
+        verified: true,
+        outputRef: asset.ref,
+        outputType: "file",
+        parentRef: null,
+      }] },
+    });
+    listBackupAssetsMock.mockImplementation(async (_token, _pointId, options) => ({
+      items: (options.onlyEntryId ? [asset] : [asset, second]).map((value) => ({ status: "available", value })),
+      nextCursor: null,
+      directory: rootDirectoryContext(),
+    }));
+    const route = { ...defaultBackupAssetsRouteState("data"), repositoryId: repository.id, recoveryPointId: point.id };
+    const { result } = renderHook(() => useBackupAssetsState({ token: "test-token", route, onSourceNavigate: vi.fn() }));
+    await waitFor(() => expect(result.current.composedSources.status).toBe("ready"));
+    await waitFor(() => expect(result.current.state.result.rows).toHaveLength(2));
+
+    act(() => result.current.actions.toggleSelection(second.ref));
+    expect(result.current.state.selection.size).toBe(1);
+    act(() => result.current.composedSources.select("single-file"));
+    await waitFor(() => expect(result.current.state.result.rows.map((row) => row.ref)).toEqual([asset.ref]));
+    expect(result.current.state.selection.size).toBe(0);
+    expect(listBackupAssetsMock).toHaveBeenLastCalledWith("test-token", point.id, expect.objectContaining({
+      catalogGenerationId: generationId, onlyEntryId: asset.ref.entryId,
+    }));
   });
 
   it("loads the exact opaque directory context again after a deep-link reload", async () => {

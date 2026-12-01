@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -253,14 +254,30 @@ func (service *Service) openRsyncCatalogRead(
 			_ = token.Close()
 		}
 	}()
-	runtime, err := loadExactManagedRsyncPublicationRuntime(ctx, service.db, *point.ProducingTaskID)
-	if err != nil {
-		return nil, err
+	var runtime managedRsyncPublicationRuntime
+	var readRequest provider.RsyncCommittedPointReadRequest
+	var access provider.AccessBinding
+	if point.ComposedSource {
+		err = service.withRepositorySourceSnapshot(ctx, func(tx *gorm.DB, mode repositorySourceReadMode) error {
+			var current model.RecoveryPoint
+			if result := mode.query(ctx, tx).Where("id = ? AND repository_id = ?", point.ID, repository.ID).Limit(1).Find(&current); result.Error != nil || result.RowsAffected != 1 || !reflect.DeepEqual(current, point) {
+				return invalidRsyncRestoreSourceRef()
+			}
+			runtime, err = loadManagedRsyncPointRuntimeForSource(ctx, tx, current, mode)
+			if err == nil {
+				readRequest, access, err = service.managedRsyncCommittedPointReadRequest(ctx, tx, runtime, current)
+			}
+			return err
+		})
+	} else {
+		runtime, err = loadExactManagedRsyncPublicationRuntime(ctx, service.db, *point.ProducingTaskID)
+		if err == nil {
+			readRequest, access, err = service.managedRsyncCommittedPointReadRequest(ctx, nil, runtime, point)
+		}
 	}
-	if runtime.repository.ID != repository.ID {
+	if err == nil && runtime.repository.ID != repository.ID {
 		return nil, fmt.Errorf("%w: immutable Rsync Catalog binding changed", backupasset.ErrConflict)
 	}
-	readRequest, access, err := service.managedRsyncCommittedPointReadRequest(ctx, nil, runtime, point)
 	if err != nil {
 		return nil, err
 	}

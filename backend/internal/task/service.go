@@ -17,6 +17,7 @@ import (
 
 	"xirang/backend/internal/apperr"
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/cronutil"
 	"xirang/backend/internal/model"
@@ -87,17 +88,19 @@ func (s *TaskApiService) ArchiveTask(ctx context.Context, taskID uint) (ArchiveR
 // keeps the historical raw executor_config boundary because imports and
 // policy hydration still construct complete configurations.
 type CreateTaskInput struct {
-	Name            string
-	NodeID          uint
-	PolicyID        *uint
-	DependsOnTaskID *uint
-	Command         string
-	RsyncSource     string
-	RsyncTarget     string
-	ExecutorType    string
-	ExecutorConfig  string
-	CronSpec        string
-	CronSpecSet     bool
+	Name              string
+	NodeID            uint
+	PolicyID          *uint
+	DependsOnTaskID   *uint
+	Command           string
+	RsyncSource       string
+	RsyncTarget       string
+	ExecutorType      string
+	ExecutorConfig    string
+	BackupSourcesJSON string
+	Enabled           *bool
+	CronSpec          string
+	CronSpecSet       bool
 }
 
 // UpdateTaskInput is the presence-aware edit contract. A nil scalar is
@@ -120,6 +123,7 @@ type UpdateTaskInput struct {
 	RsyncTarget        *string
 	ExecutorType       *string
 	CronSpec           *string
+	BackupSourcesJSON  *string
 
 	ExecutorSettings *ExecutorSettingsPatch
 	ExecutorSecrets  *ExecutorSecretsPatch
@@ -224,6 +228,19 @@ func newValidationError(message string) error {
 func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) (model.Task, error) {
 	cronOverride := input.CronSpecSet || strings.TrimSpace(input.CronSpec) != ""
 	SanitizeCreateTaskInput(&input)
+	if input.ExecutorType == backupsource.ExecutorType {
+		if input.Enabled != nil && *input.Enabled || strings.TrimSpace(input.ExecutorConfig) != "" {
+			return model.Task{}, newValidationError("组合备份必须以禁用状态创建并通过受管设置启用")
+		}
+		cfg, err := backupsource.Decode(input.BackupSourcesJSON)
+		if err != nil {
+			return model.Task{}, newValidationError("无效的备份来源")
+		}
+		input.BackupSourcesJSON, err = backupsource.Encode(cfg)
+		if err != nil {
+			return model.Task{}, newValidationError("无效的备份来源")
+		}
+	}
 
 	HydrateTaskDefaultsFromPolicy(ctx, s.policyRepo, s.nodeRepo, &input)
 	InferTaskExecutor(&input, "")
@@ -238,18 +255,19 @@ func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) 
 	}
 
 	taskEntity := model.Task{
-		Name:            input.Name,
-		NodeID:          input.NodeID,
-		PolicyID:        input.PolicyID,
-		DependsOnTaskID: input.DependsOnTaskID,
-		Command:         input.Command,
-		RsyncSource:     input.RsyncSource,
-		RsyncTarget:     input.RsyncTarget,
-		ExecutorType:    input.ExecutorType,
-		ExecutorConfig:  input.ExecutorConfig,
-		CronSpec:        input.CronSpec,
-		CronOverride:    cronOverride,
-		Status:          string(StatusPending),
+		Name:              input.Name,
+		NodeID:            input.NodeID,
+		PolicyID:          input.PolicyID,
+		DependsOnTaskID:   input.DependsOnTaskID,
+		Command:           input.Command,
+		RsyncSource:       input.RsyncSource,
+		RsyncTarget:       input.RsyncTarget,
+		ExecutorType:      input.ExecutorType,
+		ExecutorConfig:    input.ExecutorConfig,
+		BackupSourcesJSON: input.BackupSourcesJSON,
+		CronSpec:          input.CronSpec,
+		CronOverride:      cronOverride,
+		Status:            string(StatusPending),
 	}
 	if err := validateTaskNodeAndPolicy(ctx, s.nodeRepo, s.policyRepo, input); err != nil {
 		return model.Task{}, err
@@ -279,7 +297,25 @@ func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) 
 			}
 			return fmt.Errorf("校验节点失败: %w", err)
 		}
-		return repo.Create(ctx, &taskEntity)
+		if err := repo.Create(ctx, &taskEntity); err != nil {
+			return err
+		}
+		if input.Enabled != nil && input.ExecutorType != backupsource.ExecutorType {
+			writer, ok := repo.(interface {
+				SetTaskEnabled(context.Context, uint, bool) error
+			})
+			if !ok {
+				return fmt.Errorf("task enabled state storage unavailable")
+			}
+			if err := writer.SetTaskEnabled(ctx, taskEntity.ID, *input.Enabled); err != nil {
+				return err
+			}
+			taskEntity.Enabled = *input.Enabled
+		}
+		if input.ExecutorType == backupsource.ExecutorType {
+			return syncSourceRefs(ctx, repo, taskEntity.ID, input.BackupSourcesJSON)
+		}
+		return nil
 	}
 	if err := s.taskRepo.RunInTransaction(ctx, persist); err != nil {
 		return model.Task{}, err
@@ -404,6 +440,9 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 		if input.ExecutorType != nil {
 			candidate.ExecutorType = *input.ExecutorType
 		}
+		if input.BackupSourcesJSON != nil {
+			candidate.BackupSourcesJSON = *input.BackupSourcesJSON
+		}
 		if input.CronSpec != nil {
 			candidate.CronSpec = *input.CronSpec
 			// Presence is the provenance boundary: an explicit task edit,
@@ -412,6 +451,27 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 		}
 
 		nextExecutorType := strings.TrimSpace(strings.ToLower(candidate.ExecutorType))
+		if previousExecutorType != nextExecutorType && (previousExecutorType == backupsource.ExecutorType || nextExecutorType == backupsource.ExecutorType) {
+			return newValidationError("组合备份任务不能更改执行器类型")
+		}
+		if nextExecutorType == backupsource.ExecutorType && (input.ExecutorSettings != nil || input.ExecutorSecrets != nil) {
+			return newValidationError("组合备份设置须通过受管设置流程修改")
+		}
+		if nextExecutorType == backupsource.ExecutorType && (candidate.NodeID != fresh.NodeID || candidate.RsyncTarget != fresh.RsyncTarget) {
+			if err := validateComposedIdentityChange(ctx, txRepo, id); err != nil {
+				return err
+			}
+		}
+		if nextExecutorType == backupsource.ExecutorType && input.BackupSourcesJSON != nil {
+			cfg, err := backupsource.Decode(candidate.BackupSourcesJSON)
+			if err != nil {
+				return newValidationError("无效的备份来源")
+			}
+			candidate.BackupSourcesJSON, err = backupsource.Encode(cfg)
+			if err != nil {
+				return newValidationError("无效的备份来源")
+			}
+		}
 		if input.ExecutorType != nil && previousExecutorType != nextExecutorType &&
 			input.ExecutorSettings == nil && input.ExecutorSecrets == nil {
 			// A type transition without an explicit configuration must not
@@ -433,7 +493,8 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 			DependsOnTaskID: candidate.DependsOnTaskID, Command: candidate.Command,
 			RsyncSource: candidate.RsyncSource, RsyncTarget: candidate.RsyncTarget,
 			ExecutorType: candidate.ExecutorType, ExecutorConfig: candidate.ExecutorConfig,
-			CronSpec: candidate.CronSpec,
+			BackupSourcesJSON: candidate.BackupSourcesJSON,
+			CronSpec:          candidate.CronSpec,
 		}
 		if err := ValidateTaskInput(candidateInput); err != nil {
 			return err
@@ -487,6 +548,11 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 				return ErrTaskRevisionConflict
 			}
 			return apperr.WrapDBError(err)
+		}
+		if nextExecutorType == backupsource.ExecutorType && input.BackupSourcesJSON != nil {
+			if err := syncSourceRefs(ctx, txRepo, id, candidate.BackupSourcesJSON); err != nil {
+				return err
+			}
 		}
 		persisted, err := txRepo.FindByID(ctx, id)
 		if err != nil {
@@ -658,7 +724,7 @@ func AutoGenerateTarget(_ context.Context, _ repository.NodeRepository, req *Cre
 	switch req.ExecutorType {
 	case "restic":
 		req.RsyncTarget = policyPkg.ManualNodeTargetPath(config.BackupRoot, req.NodeID)
-	case "rsync":
+	case "rsync", backupsource.ExecutorType:
 		if req.NodeID == 0 {
 			return nil
 		}
@@ -1043,6 +1109,12 @@ func validateTaskInput(req CreateTaskInput, requireTarget bool) error {
 	if err := validateTaskIdentityAndSchedule(req); err != nil {
 		return err
 	}
+	if req.ExecutorType == backupsource.ExecutorType {
+		return validateComposedTaskInput(req, requireTarget)
+	}
+	if req.BackupSourcesJSON != "" {
+		return newValidationError("backup_sources 仅支持组合备份")
+	}
 
 	if req.ExecutorType == "command" {
 		command := strings.TrimSpace(req.Command)
@@ -1126,9 +1198,9 @@ func validateTaskIdentityAndSchedule(req CreateTaskInput) error {
 		return newValidationError("请选择目标节点")
 	}
 	switch req.ExecutorType {
-	case "rsync", "command", "restic", "rclone":
+	case "rsync", "command", "restic", "rclone", backupsource.ExecutorType:
 	default:
-		return newValidationError("不支持的执行器类型，仅允许 rsync / command / restic / rclone")
+		return newValidationError("不支持的执行器类型")
 	}
 	if req.CronSpec != "" {
 		if err := validateCronSpec(req.CronSpec); err != nil {

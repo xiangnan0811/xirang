@@ -450,6 +450,16 @@ type TaggedPublicationAttempt struct {
 	Rclone    *RcloneAttemptV1
 }
 
+// RsyncRootIdentityScheme selects the persisted managed-root identity formula.
+// The empty value retains the original mount-bound identity.
+type RsyncRootIdentityScheme string
+
+const RsyncRootIdentityDurableV1 RsyncRootIdentityScheme = "durable_v1"
+
+func (scheme RsyncRootIdentityScheme) Valid() bool {
+	return scheme == "" || scheme == RsyncRootIdentityDurableV1
+}
+
 // RsyncTreeAttemptV1 freezes the provider-visible identity for a future
 // managed Rsync tree publication. It contains only opaque IDs, keyed digests,
 // and relative component names; roots, locators, SSH arguments, and command
@@ -468,6 +478,7 @@ type RsyncTreeAttemptV1 struct {
 	ExpectedTaskRevision      uint64                          `json:"expected_task_revision"`
 	RepositoryMarkerDigest    string                          `json:"repository_marker_digest"`
 	ManagedRootIdentityDigest string                          `json:"managed_root_identity_digest"`
+	RootIdentityScheme        RsyncRootIdentityScheme         `json:"root_identity_scheme,omitempty"`
 	ParentRecoveryPointID     string                          `json:"parent_recovery_point_id,omitempty"`
 	ParentCommitDigest        string                          `json:"parent_commit_digest,omitempty"`
 	ParentManifestDigest      string                          `json:"parent_manifest_digest,omitempty"`
@@ -588,6 +599,9 @@ func (value RsyncTreeAttemptV1) Validate() error {
 		!validManagedTreeComponent(value.StagingComponent) || !validManagedTreeComponent(value.FinalComponent) ||
 		value.StagingComponent != value.RecoveryPointID+"."+value.AttemptID || value.FinalComponent != value.RecoveryPointID {
 		return fmt.Errorf("%w: invalid Rsync tree publication attempt", backupasset.ErrInvalidState)
+	}
+	if !value.RootIdentityScheme.Valid() || (value.RootIdentityScheme != "" && value.PublicationMode != backupasset.PublicationVersionedFullCopy) {
+		return fmt.Errorf("%w: invalid Rsync root identity scheme", backupasset.ErrInvalidState)
 	}
 	switch value.PublicationMode {
 	case backupasset.PublicationVersionedHardlink:

@@ -54,6 +54,7 @@ type RsyncTreePreflightEvidence struct {
 	Mode                      backupasset.TaskPublicationMode `json:"mode"`
 	RepositoryMarkerDigest    string                          `json:"-"`
 	ManagedRootIdentityDigest string                          `json:"-"`
+	DurableRootIdentityDigest string                          `json:"-"`
 	SourceIdentityDigest      string                          `json:"-"`
 	CapabilityRevision        uint64                          `json:"-"`
 	ExpiresAt                 time.Time                       `json:"expires_at"`
@@ -168,6 +169,7 @@ func (preflighter *RsyncTreePreflighter) Preflight(ctx context.Context, tree *rs
 		Mode:                      request.Mode,
 		RepositoryMarkerDigest:    markerDigest,
 		ManagedRootIdentityDigest: rootIdentityDigest,
+		DurableRootIdentityDigest: tree.durableIdentityDigest(markerDigest),
 		SourceIdentityDigest:      sourceIdentityDigest,
 		CapabilityRevision:        request.CapabilityRevision,
 		ExpiresAt:                 now.Add(preflighter.ttl),
@@ -216,6 +218,15 @@ func (tree *rsyncManagedTree) identityDigest(markerDigest string) string {
 		strconv.FormatUint(tree.rootDevice, 10),
 		strconv.FormatUint(tree.rootInode, 10),
 		strconv.FormatUint(tree.rootMountID, 10),
+	}, "\n")))
+}
+
+func (tree *rsyncManagedTree) durableIdentityDigest(markerDigest string) string {
+	return rsyncTreeDigest([]byte(strings.Join([]string{
+		"rsync-managed-root-durable-v1",
+		markerDigest,
+		strconv.FormatUint(tree.rootDevice, 10),
+		strconv.FormatUint(tree.rootInode, 10),
 	}, "\n")))
 }
 

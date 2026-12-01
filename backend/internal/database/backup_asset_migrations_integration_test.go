@@ -57,7 +57,7 @@ const (
 	backupAssetPlainTextContentVersion          = 73
 	drillDurableRecoveryVersion                 = 74
 	rcloneNativeVersionEvidenceMigrationVersion = 75
-	latestMigrationVersion                      = 102
+	latestMigrationVersion                      = 103
 	recoveryEmptyDeleteSetDigest                = "3f5a5d5213612b170da6ce2f2f90775a31d4e40269bb785042589af64011b7cf"
 	recoveryClaimSchedulerRowID                 = "0000000000000000000000000000006a"
 	recoveryTakeoverSchedulerRowID              = "0000000000000000000000000000006b"
@@ -5746,7 +5746,7 @@ func assertBackupAssetLifecyclePointRevision(t *testing.T, fixture migrationFixt
 	if !containsString(gormColumnNames(t, model.RecoveryPoint{}), "point_revision") {
 		t.Fatal("RecoveryPoint model lacks point_revision")
 	}
-	wantColumns := gormColumnNames(t, model.RecoveryPoint{})
+	wantColumns := filterStrings(gormColumnNames(t, model.RecoveryPoint{}), "composed_source", "encrypted_source_namespace")
 	sort.Strings(columns)
 	sort.Strings(wantColumns)
 	if !reflect.DeepEqual(columns, wantColumns) {
@@ -8241,7 +8241,7 @@ func (fixture migrationFixture) test069WorkerFirstWrite(t *testing.T) {
 	secure.ResetForTesting()
 	t.Cleanup(secure.ResetForTesting)
 
-	_, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
+	migrator, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
 	db := fixture.recoveryWorkerGorm(t, sqlDB)
 	now := time.Now().UTC().Truncate(time.Second)
 	aggregate := fixture.seedRecoveryMigrationAggregateWithOptions(
@@ -8250,7 +8250,7 @@ func (fixture migrationFixture) test069WorkerFirstWrite(t *testing.T) {
 		"e",
 		174,
 		now,
-		recoveryMigrationSeedOptions{claimableAttempt: true, firstWrite: true},
+		recoveryMigrationSeedOptions{claimableAttempt: true, firstWrite: true, migrateBeforeFirstWrite: migrator},
 	)
 	sourceLeaseID := recoveryMigrationOpaqueID(899001)
 	fixture.mustExec(t, sqlDB, `INSERT INTO recovery_point_leases
@@ -8711,11 +8711,11 @@ func (fixture migrationFixture) test069WorkerPreWriteSourceDrift(t *testing.T) {
 	secure.ResetForTesting()
 	t.Cleanup(secure.ResetForTesting)
 
-	_, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
+	migrator, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
 	db := fixture.recoveryWorkerGorm(t, sqlDB)
 	now := time.Now().UTC().Truncate(time.Second)
 	aggregate := fixture.seedRecoveryMigrationAggregateWithOptions(
-		t, sqlDB, "h", 177, now, recoveryMigrationSeedOptions{claimableAttempt: true, firstWrite: true},
+		t, sqlDB, "h", 177, now, recoveryMigrationSeedOptions{claimableAttempt: true, firstWrite: true, migrateBeforeFirstWrite: migrator},
 	)
 	sourceLeaseID := recoveryMigrationOpaqueID(899301)
 	fixture.mustExec(t, sqlDB, `INSERT INTO recovery_point_leases
@@ -8832,11 +8832,11 @@ func (fixture migrationFixture) test069WorkerPreWriteAuthorityDrift(t *testing.T
 	secure.ResetForTesting()
 	t.Cleanup(secure.ResetForTesting)
 
-	_, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
+	migrator, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
 	db := fixture.recoveryWorkerGorm(t, sqlDB)
 	now := time.Now().UTC().Truncate(time.Second)
 	aggregate := fixture.seedRecoveryMigrationAggregateWithOptions(
-		t, sqlDB, "8", 198, now, recoveryMigrationSeedOptions{claimableAttempt: true, firstWrite: true},
+		t, sqlDB, "8", 198, now, recoveryMigrationSeedOptions{claimableAttempt: true, firstWrite: true, migrateBeforeFirstWrite: migrator},
 	)
 	sourceLeaseID := recoveryMigrationOpaqueID(899601)
 	fixture.mustExec(t, sqlDB, `INSERT INTO recovery_point_leases
@@ -11590,6 +11590,7 @@ type recoveryMigrationSeedOptions struct {
 	initialOperationHistory bool
 	purgeablePlan           bool
 	firstWrite              bool
+	migrateBeforeFirstWrite *migrate.Migrate
 	decryptableWorkspace    bool
 	workspacePhase          string
 }
@@ -11697,6 +11698,10 @@ func (fixture migrationFixture) seedRecoveryMigrationAggregateWithOptions(
 		"/var/lib/xirang/recovery-"+marker, now, now)
 	firstWriteSeed := recoveryMigrationFirstWriteSeed{}
 	if options.firstWrite {
+		// Seed the source and its provenance at v69, then use the real forward
+		// migrations before invoking the current recovery service.
+		migrateToBackupAssetVersion(t, options.migrateBeforeFirstWrite, latestMigrationVersion)
+		assertMigrationVersion(t, options.migrateBeforeFirstWrite, latestMigrationVersion)
 		firstWriteSeed = fixture.prepareRecoveryMigrationFirstWriteSeed(t, db, aggregate, marker, base, now)
 	}
 
@@ -15777,7 +15782,7 @@ func assertFoundationModelParity(t *testing.T, db *sql.DB, engine string) {
 	for table, persistentModel := range foundationModels() {
 		want := gormColumnNames(t, persistentModel)
 		if table == "recovery_points" {
-			want = filterStrings(want, "point_revision")
+			want = filterStrings(want, "point_revision", "composed_source", "encrypted_source_namespace")
 		}
 		var got []string
 		if engine == "sqlite" {
@@ -15793,10 +15798,10 @@ func assertFoundationModelParity(t *testing.T, db *sql.DB, engine string) {
 	}
 }
 
-func filterStrings(values []string, excluded string) []string {
+func filterStrings(values []string, excluded ...string) []string {
 	result := make([]string, 0, len(values))
 	for _, value := range values {
-		if value != excluded {
+		if !containsString(excluded, value) {
 			result = append(result, value)
 		}
 	}

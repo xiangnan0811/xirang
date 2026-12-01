@@ -112,6 +112,16 @@ function controller(overrides: Partial<BackupAssetsController> = {}): BackupAsse
       recent: { status: "idle", items: [], nextCursor: null },
     },
     semanticIssue: null,
+    composedSources: {
+      applicable: false,
+      status: "unavailable",
+      sources: [],
+      selectedSource: null,
+      scope: { kind: "none", epoch: 0 },
+      scopeKey: "default",
+      select: vi.fn(),
+      leaveIfOutside: vi.fn(() => false),
+    },
     filterIssue: null,
     canRetryPreview: false,
     actions: {

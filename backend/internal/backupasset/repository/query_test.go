@@ -398,6 +398,25 @@ func runRsyncCatalogStrongFingerprintUpgrade(t *testing.T, engine string) {
 		if err := db.Create(&entry).Error; err != nil {
 			t.Fatal(err)
 		}
+		if err := service.withRepositorySourceSnapshot(context.Background(), func(tx *gorm.DB, mode repositorySourceReadMode) error {
+			rows, err := loadComposedSourceCatalogEntries(context.Background(), tx, mode, old.ID, fixture.point.ID, []string{entry.EntryID})
+			if err != nil {
+				return err
+			}
+			if len(rows) != 1 || rows[0].EntryID != entry.EntryID || rows[0].NormalizedPath != entry.NormalizedPath {
+				t.Fatalf("source lookup=%+v", rows)
+			}
+			rows, err = loadComposedSourceCatalogEntries(context.Background(), tx, mode, old.ID, strings.Repeat("f", 32), []string{entry.EntryID})
+			if err != nil {
+				return err
+			}
+			if len(rows) != 0 {
+				t.Fatal("source lookup crossed recovery point")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		job := model.BackupAssetProcessingJob{
 			ID: strings.Repeat("5", 32), WorkKey: strings.Repeat("6", 64), DescriptorSchemaVersion: 1, DescriptorCanonical: []byte(`{}`),
 			RecoveryPointID: fixture.point.ID, CatalogGenerationID: old.ID, EntryID: entry.EntryID,
@@ -1379,6 +1398,7 @@ func TestRecoveryRsyncSourceAuthorityTransfersOwnershipThenRevalidates(t *testin
 	phases := make([]string, 0, 4)
 	snapshot := recoveryRsyncAuthoritySnapshot{
 		producingTaskID:           42,
+		composedSource:            true,
 		repositoryBindingRevision: strings.Repeat("9", 64),
 		provenanceRevision:        strings.Repeat("a", 64),
 	}
@@ -1401,7 +1421,8 @@ func TestRecoveryRsyncSourceAuthorityTransfersOwnershipThenRevalidates(t *testin
 					t.Fatalf("pinned revalidate calls before namespace transfer=%d, want 1", pinned.revalidateCalls.Load())
 				}
 				if transferred != pinned || request.SourceRef != ref || request.ProducingTaskID != snapshot.producingTaskID ||
-					request.RepositoryBindingRevision != snapshot.repositoryBindingRevision || request.ProvenanceRevision != snapshot.provenanceRevision {
+					request.ComposedSource != snapshot.composedSource || request.RepositoryBindingRevision != snapshot.repositoryBindingRevision ||
+					request.ProvenanceRevision != snapshot.provenanceRevision {
 					t.Fatalf("observer request=%+v transferred=%T", request, transferred)
 				}
 				return closed, nil

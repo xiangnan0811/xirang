@@ -49,6 +49,9 @@ type CommandRequest struct {
 	// widening the source or target boundary.
 	RuntimeReadPaths []string
 
+	// NamespaceProofNonce requests optional evidence from the confined local reader.
+	NamespaceProofNonce string
+
 	// TrustedLocalSource identifies a server-created staging source. It is
 	// still pinned and granted only through the source descriptor, but is not
 	// required to lie below the user-configured source roots.
@@ -258,6 +261,18 @@ var confinedLongOptions = map[string]bool{
 // --rsync-path. Every value is independently shell quoted and the helper
 // accepts no arbitrary options. role must be "read" or "write".
 func BuildRemoteRsyncPath(role, helper, binary string, roots []string, path string, useSudo bool) (string, error) {
+	return buildRemoteRsyncPath(role, helper, binary, roots, path, useSudo, "")
+}
+
+// BuildRemoteRsyncPathWithProof adds only a negotiated nonce to the read helper.
+func BuildRemoteRsyncPathWithProof(helper, binary string, roots []string, path string, useSudo bool, nonce string) (string, error) {
+	if !validProofNonce(nonce) {
+		return "", fmt.Errorf("%w: invalid namespace proof nonce", ErrInvalidRequest)
+	}
+	return buildRemoteRsyncPath("read", helper, binary, roots, path, useSudo, nonce)
+}
+
+func buildRemoteRsyncPath(role, helper, binary string, roots []string, path string, useSudo bool, nonce string) (string, error) {
 	if role != "read" && role != "write" {
 		return "", fmt.Errorf("%w: unknown remote role", ErrInvalidRequest)
 	}
@@ -313,6 +328,9 @@ func BuildRemoteRsyncPath(role, helper, binary string, roots []string, path stri
 		parts = append(parts, "sudo", "--")
 	}
 	parts = append(parts, helper, "--protocol="+strconv.Itoa(HelperProtocolVersion), "--binary="+binary, "--mount-"+role+"="+cleanPath)
+	if nonce != "" {
+		parts = append(parts, "--namespace-proof-nonce="+nonce)
+	}
 	if role == "read" {
 		parts = append(parts, "--preserve-directory-root=1")
 	}

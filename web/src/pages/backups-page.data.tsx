@@ -105,6 +105,7 @@ function BackupsDataWorkspace({
     totpEnabled,
     authTransitioning,
     onRouteRepair: handleRouteRepair,
+    onSourceNavigate: handleRoutePatch,
   });
   const sourceWorkspaceUnavailable =
     fileSources.status === "blocked" || fileSources.status === "permission_denied" ||

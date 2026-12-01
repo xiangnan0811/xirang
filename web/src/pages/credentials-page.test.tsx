@@ -204,6 +204,21 @@ describe("CredentialsPage", () => {
     expect(screen.getByRole("dialog")).toHaveTextContent("Prod MySQL");
   });
 
+  it("shows composed task use separately from the policy reference count", async () => {
+    listMock.mockResolvedValue([
+      { ...credentials[0], type: "postgres", referenceCount: 0, composedReferenceCount: 3 },
+      credentials[1],
+    ]);
+
+    render(<CredentialsPage />);
+
+    expect(await screen.findByText("credentials.composedReferences:3")).toBeInTheDocument();
+    expect(screen.getByText("credentials.composedReferencesMeta:1")).toBeInTheDocument();
+    expect(screen.getByText("credentials.references 0")).toBeInTheDocument();
+    expect(screen.getByText("common.neverUsed 1")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "credentials.referencesOpen:Prod MySQL:0" })).toHaveTextContent("0");
+  });
+
   it("confirms and deletes a credential from the inventory", async () => {
     const user = userEvent.setup();
     listMock.mockResolvedValue(credentials);

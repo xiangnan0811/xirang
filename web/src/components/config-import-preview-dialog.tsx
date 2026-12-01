@@ -33,6 +33,8 @@ const PREVIEW_ENTITY_LABEL: Record<ConfigImportEntity, "nodes" | "sshKeys" | "po
 
 export type ConfigImportPreviewPhase =
   | { status: "loading" }
+  /** The file references foreign credentials; preview waits for explicit local choices. */
+  | { status: "awaiting_bindings" }
   | { status: "error"; message: string; blocked: boolean }
   | { status: "ready"; preview: ConfigImportPreview };
 
@@ -43,6 +45,8 @@ type ConfigImportPreviewDialogProps = {
   phase: ConfigImportPreviewPhase;
   canContinue: boolean;
   totpUnavailable: boolean;
+  /** Credential-binding step shown between file parse and preview, when the file needs one. */
+  bindings?: ReactNode;
   onConflictChange: (conflict: ConfigImportConflict) => void;
   onRetry: () => void;
   onCancel: () => void;
@@ -243,6 +247,7 @@ export function ConfigImportPreviewDialog({
   phase,
   canContinue,
   totpUnavailable,
+  bindings,
   onConflictChange,
   onRetry,
   onCancel,
@@ -287,6 +292,8 @@ export function ConfigImportPreviewDialog({
               <StepUpPrerequisiteNotice />
             </div>
           ) : null}
+
+          {bindings}
 
           {phase.status === "loading" ? (
             <div className="flex items-start gap-2 rounded-md border border-border/70 px-3 py-2" role="status" aria-live="polite">

@@ -67,6 +67,9 @@ func BuildInvocation(profile capabilityspec.Profile, parameters ToolParameters) 
 			invocation.OutputSpec = ClosedOutputSpec{MaximumFiles: 1, AllowedNames: []string{"input.pdf"}}
 		}
 	case capabilityspec.CapabilityMalwareScan:
+		if parameters.MediaType == "" {
+			parameters.MediaType = "application/octet-stream"
+		}
 		if profile.ValidateMedia(parameters.MediaType, parameters.MediaType) != nil {
 			return ToolInvocation{}, ErrInvalidInvocation
 		}

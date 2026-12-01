@@ -1064,9 +1064,18 @@ func (m *Manager) runTaskWithContext(
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(clearErr).Msg("mutable writer no-start generation latch clear failed")
 		}
 	}
-	wasTimeout := !suppressRetry && (errors.Is(err, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded))
+	// An unconfirmed composed capture may still have been interrupted by the
+	// task's own cancellation or deadline. Keep that terminal status while
+	// suppressing retries for the uncertain remote cleanup.
+	composedUnknown := taskEntity.ExecutorType == "composed" && remoteExecutionUnknown
+	interruptionAllowed := !suppressRetry || (composedUnknown &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || context.Cause(execCtx) != nil))
+	wasTimeout := interruptionAllowed && (errors.Is(err, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded))
 	if wasTimeout {
 		errorMsg := fmt.Sprintf("任务执行超时（>%s），已强制中止", execTimeout)
+		if taskEntity.ExecutorType == "composed" && remoteExecutionUnknown {
+			errorMsg = fmt.Sprintf("任务执行超时（>%s），远端数据库进程及暂存清理未确认", execTimeout)
+		}
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", errorMsg, taskEntity.Status)
 		failedAt := time.Now().UTC()
 		failedStatus := StatusFailed
@@ -1082,9 +1091,14 @@ func (m *Manager) runTaskWithContext(
 		return
 	}
 
-	wasCanceled := !suppressRetry && (errors.Is(err, context.Canceled) || errors.Is(execCtx.Err(), context.Canceled) || m.isCanceled(taskID))
+	wasCanceled := interruptionAllowed && (errors.Is(err, context.Canceled) || errors.Is(execCtx.Err(), context.Canceled) || m.isCanceled(taskID))
 	if wasCanceled {
 		message := "任务已取消"
+		logMessage := "任务执行已取消，进程已中断"
+		if taskEntity.ExecutorType == "composed" && remoteExecutionUnknown {
+			message = "任务已取消，远端数据库进程及暂存清理未确认"
+			logMessage = message
+		}
 		canceledStatus := StatusCanceled
 		finishedAt := time.Now().UTC()
 		if terminalErr := m.terminalizeTaskRun(runCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &canceledStatus,
@@ -1096,7 +1110,7 @@ func (m *Manager) runTaskWithContext(
 		taskEntity.Status = string(StatusCanceled)
 		taskEntity.LastError = message
 		runCompleted = true
-		m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", "任务执行已取消，进程已中断", taskEntity.Status)
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", logMessage, taskEntity.Status)
 		return
 	}
 	if err == nil && exitCode == 0 {
@@ -1349,6 +1363,9 @@ func (m *Manager) runTaskWithContext(
 	}
 	if suppressRetry {
 		shouldRetry = false
+		if composedUnknown {
+			retryCount = taskEntity.RetryCount
+		}
 	}
 
 	// 当前 TaskRun 始终标记为 failed（即使 Task 进入 retrying）。 The

@@ -247,8 +247,8 @@ func TestRecoveryJobItemPersistsPrivateOperationAndLocatorBinding(t *testing.T) 
 		gormParts []string
 	}{
 		{field: "ExpectedPostIdentityDigest", kind: reflect.String, gormParts: []string{"size:64", "not null", "default:''"}},
-		{field: "ExpectedPostBytes", kind: reflect.Int64, gormParts: []string{"not null", "default:-1"}},
-		{field: "ExpectedPriorBytes", kind: reflect.Int64, gormParts: []string{"not null", "default:-1"}},
+		{field: "ExpectedPostBytes", kind: reflect.Int64, gormParts: []string{"not null"}},
+		{field: "ExpectedPriorBytes", kind: reflect.Int64, gormParts: []string{"not null"}},
 		{field: "EncryptedTargetRelativeLocator", kind: reflect.String, gormParts: []string{"type:text", "not null"}},
 		{field: "TargetLocatorKeyVersion", kind: reflect.Int, gormParts: []string{"not null", "default:0"}},
 		{field: "TargetLocatorCipherVersion", kind: reflect.Int, gormParts: []string{"not null", "default:0"}},

@@ -41,6 +41,17 @@ describe("credentials mappers", () => {
     });
   });
 
+  it("maps the composed task reference count only when the server reports a valid count", () => {
+    expect(mapAppCredential({ id: 1, reference_count: 0, composed_reference_count: 2 })).toMatchObject({
+      referenceCount: 0,
+      composedReferenceCount: 2,
+    });
+    expect(mapAppCredential({ id: 1, composed_reference_count: 0 }).composedReferenceCount).toBe(0);
+    for (const composed_reference_count of [undefined, "2", -1, 1.5, null]) {
+      expect(mapAppCredential({ id: 1, composed_reference_count })).not.toHaveProperty("composedReferenceCount");
+    }
+  });
+
   it("maps ProfileSchema wire fields to camelCase", () => {
     expect(
       mapProfileSchema({

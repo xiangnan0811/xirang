@@ -1,6 +1,6 @@
 import React, { Suspense, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { RotateCcw, SearchCode } from "lucide-react";
+import { Info, RotateCcw, SearchCode } from "lucide-react";
 import { TaskRcloneVersioningDialog } from "@/components/task-rclone-versioning-dialog";
 import { TaskRsyncVersioningDialog } from "@/components/task-rsync-versioning-dialog";
 import { TaskPreviewConnectDialog } from "@/components/task-preview-connect-dialog";
@@ -14,6 +14,9 @@ import { isTaskActivelyRunning, taskPreviewConnectEligibility } from "@/pages/ta
 
 const TaskEditorDialog = React.lazy(() =>
   import("@/components/task-create-dialog").then((m) => ({ default: m.TaskEditorDialog }))
+);
+const TaskComposedSetupDialog = React.lazy(() =>
+  import("@/components/task-composed-setup-dialog").then((m) => ({ default: m.TaskComposedSetupDialog }))
 );
 import { TaskRunDetail } from "@/components/task-run-detail";
 import { TaskRunHistory } from "@/components/task-run-history";
@@ -97,6 +100,13 @@ export interface TasksPageDialogsProps {
   deleteOnCloseAutoFocus?: DialogCloseAutoFocus;
   onConfirmDelete: (taskId: number) => Promise<void>;
   deletingTaskId?: number | null;
+  composedSetup?: { taskId: number; justCreated: boolean } | null;
+  setComposedSetup?: (value: { taskId: number; justCreated: boolean } | null) => void;
+  composedSetupOnCloseAutoFocus?: DialogCloseAutoFocus;
+  canManageComposedSetup?: boolean;
+  onComposedActivated?: () => void | Promise<void>;
+  /** Existing resume action, offered after activation on the user's explicit choice. */
+  onResumeTask?: (taskId: number) => Promise<void>;
 }
 
 export function TasksPageDialogs({
@@ -146,6 +156,12 @@ export function TasksPageDialogs({
   deleteOnCloseAutoFocus,
   onConfirmDelete,
   deletingTaskId,
+  composedSetup = null,
+  setComposedSetup,
+  composedSetupOnCloseAutoFocus,
+  canManageComposedSetup = false,
+  onComposedActivated,
+  onResumeTask,
 }: TasksPageDialogsProps) {
   const { t } = useTranslation();
   const [historyPage, setHistoryPage] = useState(1);
@@ -173,6 +189,9 @@ export function TasksPageDialogs({
     : null;
   const liveRcloneVersioningTask = rcloneVersioningTask
     ? tasks.find((candidate) => candidate.id === rcloneVersioningTask.id) ?? rcloneVersioningTask
+    : null;
+  const liveComposedSetupTask = composedSetup
+    ? tasks.find((candidate) => candidate.id === composedSetup.taskId) ?? null
     : null;
 
   const rsyncPreviewConnect = currentRsyncVersioningTask
@@ -205,6 +224,8 @@ export function TasksPageDialogs({
             policies={policies}
             tasks={tasks}
             onCreate={handleCreateTask}
+            authToken={authToken}
+            canEditComposedSources={canManageComposedSetup}
           />
         </Suspense>
       ) : null}
@@ -254,6 +275,23 @@ export function TasksPageDialogs({
         />
       ) : null}
 
+      {canManageComposedSetup && setComposedSetup ? (
+        <Suspense fallback={null}>
+          <TaskComposedSetupDialog
+            open={liveComposedSetupTask !== null}
+            onOpenChange={(open) => {
+              if (!open) setComposedSetup(null);
+            }}
+            task={liveComposedSetupTask}
+            token={authToken}
+            justCreated={composedSetup?.justCreated === true}
+            onActivated={onComposedActivated ?? (() => undefined)}
+            onResume={onResumeTask}
+            onCloseAutoFocus={composedSetupOnCloseAutoFocus}
+          />
+        </Suspense>
+      ) : null}
+
       {canWriteTasks ? (
         <Suspense fallback={null}>
           <TaskEditorDialog
@@ -269,6 +307,8 @@ export function TasksPageDialogs({
             onUpdate={handleUpdateTask}
             onReloadTask={onReloadTask}
             editingTask={editingTask}
+            authToken={authToken}
+            canEditComposedSources={canManageComposedSetup}
           />
         </Suspense>
       ) : null}
@@ -318,7 +358,24 @@ export function TasksPageDialogs({
                   </a>
                 </Button>
               )}
+              {historyTask?.executorType === "composed" && (
+                <>
+                  <BackupAssetsTaskContextLink taskId={historyTask.id} />
+                  <Button size="sm" variant="outline" asChild>
+                    <a href={backupAssetsRestoreHref(historyTask.id)}>
+                      <RotateCcw className="mr-1 size-3.5" aria-hidden="true" />
+                      {t("tasks.restoreFromBackup")}
+                    </a>
+                  </Button>
+                </>
+              )}
             </div>
+            {historyTask?.executorType === "composed" ? (
+              <p className="mr-8 flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground">
+                <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                {t("composedSources.inventoryNote", { inventory: ".xirang-sources.json" })}
+              </p>
+            ) : null}
             <DialogCloseButton />
           </DialogHeader>
           <DialogBody>

@@ -2,6 +2,7 @@ package database
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -67,21 +68,29 @@ func testManualBackupOnlyMigration(t *testing.T, f migrationFixture) {
 		})
 	}
 	t.Run("drift", func(t *testing.T) {
-		m, db := f.openAt(t, 102)
-		if f.engine == "sqlite" {
-			f.mustExec(t, db, `DROP TRIGGER trg_manual_backup_only_downgrade_insert`)
-			f.mustExec(t, db, `CREATE TRIGGER trg_manual_backup_only_downgrade_insert BEFORE INSERT ON schema_migrations BEGIN SELECT 1; END`)
-		} else {
-			f.mustExec(t, db, `ALTER TABLE schema_migrations DISABLE TRIGGER trg_manual_backup_only_downgrade_admission`)
+		for _, version := range []uint{102, latestMigrationVersion} {
+			t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+				m, db := f.openAt(t, version)
+				if f.engine == "sqlite" {
+					f.mustExec(t, db, `DROP TRIGGER trg_manual_backup_only_downgrade_insert`)
+					f.mustExec(t, db, `CREATE TRIGGER trg_manual_backup_only_downgrade_insert BEFORE INSERT ON schema_migrations BEGIN SELECT 1; END`)
+				} else {
+					f.mustExec(t, db, `ALTER TABLE schema_migrations DISABLE TRIGGER trg_manual_backup_only_downgrade_admission`)
+				}
+				verifiers := []func() error{
+					func() error { return validateMinimumRecoverySchema(db, f.engine, int64(version)) },
+					func() error { return RunMigrations(f.recoveryWorkerGorm(t, db), f.engine) },
+				}
+				if version == latestMigrationVersion {
+					verifiers = append(verifiers, func() error { return VerifyCurrentSchema(f.recoveryWorkerGorm(t, db), f.engine) })
+				}
+				for _, verify := range verifiers {
+					if err := verify(); !errors.Is(err, ErrMigrationSchemaDrift) {
+						t.Fatalf("expected schema drift, got %v", err)
+					}
+				}
+				assertMigrationVersion(t, m, version)
+			})
 		}
-		for _, verify := range []func() error{
-			func() error { return VerifyCurrentSchema(f.recoveryWorkerGorm(t, db), f.engine) },
-			func() error { return RunMigrations(f.recoveryWorkerGorm(t, db), f.engine) },
-		} {
-			if err := verify(); !errors.Is(err, ErrMigrationSchemaDrift) {
-				t.Fatalf("expected schema drift, got %v", err)
-			}
-		}
-		assertMigrationVersion(t, m, 102)
 	})
 }

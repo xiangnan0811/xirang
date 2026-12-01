@@ -27,7 +27,7 @@ type TargetOwner struct {
 // field but are interpreted on the node/provider side, so their absolute paths
 // must not participate in Core target ownership checks.
 func IsCoreLocalTarget(executorType, target string) bool {
-	return strings.EqualFold(strings.TrimSpace(executorType), "rsync") &&
+	return (strings.EqualFold(strings.TrimSpace(executorType), "rsync") || strings.EqualFold(strings.TrimSpace(executorType), "composed")) &&
 		filepath.IsAbs(strings.TrimSpace(target)) &&
 		!strings.Contains(strings.TrimSpace(target), ":")
 }

@@ -169,6 +169,13 @@ func TestRecoveryPreflightAPIProjectionExposesOnlyPublicSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["reasons"]) != "[]" {
+		t.Fatalf("reasons must serialize as an empty array: %s", encoded)
+	}
 	for _, private := range []string{
 		"FAKE_PRIVATE_NODE_REVISION_FOR_TEST_ONLY", "FAKE_PRIVATE_CREDENTIAL_REVISION_FOR_TEST_ONLY",
 		"FAKE_PRIVATE_TARGET_PATH_DIGEST_FOR_TEST_ONLY", "FAKE_PRIVATE_POLICY_REVISION_FOR_TEST_ONLY",
@@ -177,6 +184,39 @@ func TestRecoveryPreflightAPIProjectionExposesOnlyPublicSummary(t *testing.T) {
 		if strings.Contains(string(encoded), private) {
 			t.Fatalf("safe preflight view leaked %q: %s", private, encoded)
 		}
+	}
+	for _, testCase := range []struct {
+		name    string
+		reasons []TargetPreflightReason
+		want    string
+	}{
+		{name: "nil reasons", reasons: nil, want: `[]`},
+		{name: "nonempty reasons", reasons: []TargetPreflightReason{TargetPreflightNodeOffline}, want: `["node_offline"]`},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			input := result
+			input.Evaluation.Reasons = testCase.reasons
+			projected, err := ProjectPreflightResult(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(projected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(encoded, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if string(fields["reasons"]) != testCase.want {
+				t.Fatalf("reasons = %s, want %s", fields["reasons"], testCase.want)
+			}
+		})
+	}
+	invalid := result
+	invalid.Evaluation.Reasons = []TargetPreflightReason{"invalid"}
+	if _, err := ProjectPreflightResult(invalid); !errors.Is(err, ErrInvalidTargetPreflight) {
+		t.Fatalf("invalid reason error = %v, want %v", err, ErrInvalidTargetPreflight)
 	}
 }
 

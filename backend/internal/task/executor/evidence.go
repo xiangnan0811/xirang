@@ -18,11 +18,12 @@ const (
 // publication attempt into a provider executor. Repository access and secrets
 // are intentionally absent: they belong to the validated Provider binding.
 type PublicationExecutionRequest struct {
-	Task           model.Task
-	TaskRunID      uint
-	Attempt        provider.TaggedPublicationAttempt
-	RsyncTreeInput *provider.RsyncTreePublicationInput
-	RcloneInput    *provider.RclonePublicationInput
+	Task            model.Task
+	TaskRunID       uint
+	Attempt         provider.TaggedPublicationAttempt
+	RsyncTreeInput  *provider.RsyncTreePublicationInput
+	RcloneInput     *provider.RclonePublicationInput
+	ComposedCapture *ComposedBackupCapture
 }
 
 // PublicationExecutionResult deliberately preserves the transfer outcome

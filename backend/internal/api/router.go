@@ -210,7 +210,8 @@ func recoveryCodesNoStore() gin.HandlerFunc {
 		path := strings.TrimRight(c.Request.URL.Path, "/")
 		if path == recoveryCodesPath || path == regenerateRecoveryCodesPath ||
 			path == "/api/v1/auth/login" || path == "/api/v1/auth/2fa/login" ||
-			path == "/api/v1/auth/recovery/enrollment/verify" {
+			path == "/api/v1/auth/recovery/enrollment/verify" ||
+			strings.HasPrefix(path, "/api/v1/recovery-points/") && strings.HasSuffix(path, "/composed-sources") {
 			c.Header("Cache-Control", "private, no-store")
 		}
 		c.Next()
@@ -293,6 +294,7 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	).WithSchemePolicy(backupContentSchemePolicy)
 	if dep.BackupAssets != nil {
 		backupContentHandler.WithPreviewSourcePreparer(dep.BackupAssets)
+		backupContentHandler.WithComposedSourcesReader(dep.BackupAssets)
 	}
 	var recoveryAuthorization handlers.RecoveryAuthorizationHandlerService
 	var recoveryTargetRoots handlers.RecoveryTargetRootHandlerService
@@ -356,6 +358,7 @@ func NewRouter(dep Dependencies) *gin.Engine {
 			catalogService := dep.BackupAssets.CatalogService()
 			backupAssetCatalogService = catalogService
 			backupFileSourceService = catalogService
+			taskRunHandler.SetComposedPointLookup(catalogService)
 			backupAssetAuditSink = dep.BackupAssets.CatalogAuditSink()
 		}
 		if dep.BackupAssets.SearchService() != nil {
@@ -429,6 +432,13 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	}
 	rsyncVersioningHandler := handlers.NewTaskRsyncVersioningHandler(rsyncVersioningService)
 	taskHandler.WithRsyncVersioningService(rsyncVersioningService)
+	var composedActivator handlers.ComposedBackupActivator
+	var composedFeatureLive func() (bool, error)
+	if dep.BackupAssets != nil {
+		composedActivator = dep.BackupAssets.RepositoryService()
+		composedFeatureLive = dep.BackupAssets.FeatureLive
+	}
+	composedBackupHandler := handlers.NewComposedBackupHandler(taskHandler, composedActivator, composedFeatureLive)
 	var rcloneVersioningService handlers.TaskRcloneVersioningService = featureDisabledRcloneVersioningService{}
 	if dep.BackupAssets != nil {
 		rcloneVersioningService = dep.BackupAssets.RepositoryService()
@@ -518,6 +528,7 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	secured.GET("/recovery-points/:id/entries", middleware.RBAC(backupasset.PermissionBackupAssetsList), backupAssetHandler.ListEntries)
 	secured.GET("/recovery-points/:id/entries/:entryId", middleware.RBAC(backupasset.PermissionBackupAssetsList), backupAssetHandler.GetEntry)
 	secured.GET("/recovery-points/:id/entries/:entryId/versions", middleware.RBAC(backupasset.PermissionBackupAssetsList), backupAssetHandler.ListEntryVersions)
+	secured.POST("/recovery-points/:id/composed-sources", middleware.RBAC(backupasset.PermissionBackupAssetsList), middleware.RBAC(backupasset.PermissionBackupAssetsPreview), middleware.APIRateLimit(30, time.Minute), middleware.MaxBodySize(4<<10), backupContentHandler.ComposedSources)
 	secured.POST("/recovery-points/:id/entries/:entryId/preview-source", middleware.RBAC(backupasset.PermissionBackupAssetsList), middleware.RBAC(backupasset.PermissionBackupAssetsPreview), middleware.APIRateLimit(30, time.Minute), backupContentHandler.PreparePreviewSource)
 	secured.POST("/recovery-points/:id/entries/:entryId/delivery-tickets", middleware.RBAC(backupasset.PermissionBackupAssetsPreview), backupContentHandler.Issue)
 	recoveryRouteHandlers := []gin.HandlerFunc{
@@ -780,6 +791,8 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	secured.POST("/tasks/:id/skip-next", middleware.RBAC("tasks:write"), middleware.OwnershipTaskCheck(dep.DB), taskHandler.SkipNext)
 	secured.POST("/tasks/:id/restore", middleware.RequireRole("admin"), handlers.RequireStepUp(dep.DB, dep.JWTManager, auth.StepUpActionTaskRestoreTrigger, sshutil.PurposeTaskRestore, "task_restore"), handlers.RequireTaskRestoreCredentialGrant(dep.DB), taskHandler.Restore)
 	secured.GET("/tasks/:id/backup-files", middleware.RequireRole("admin"), fileHandler.ListTaskBackupFiles)
+	secured.POST("/tasks/composed/preflight", middleware.RequireRole("admin"), composedBackupHandler.Preflight)
+	secured.POST("/tasks/:id/composed/activate", middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), composedBackupHandler.Activate)
 	secured.POST("/tasks/:id/rsync-versioning/preflights", middleware.RBAC("tasks:write"), middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), rsyncVersioningHandler.CreatePreflight)
 	secured.POST("/tasks/:id/rsync-versioning/activate", middleware.RBAC("tasks:write"), middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), rsyncVersioningHandler.Activate)
 	secured.POST("/tasks/:id/rsync-versioning/rollback-preparations", middleware.RBAC("tasks:write"), middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), rsyncVersioningHandler.PrepareRollback)

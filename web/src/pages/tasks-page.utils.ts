@@ -335,6 +335,8 @@ export function taskExecutorLabelKey(executorType?: TaskExecutorType): string {
       return "tasks.executor.command";
     case "rsync":
       return "tasks.executor.rsync";
+    case "composed":
+      return "tasks.executor.composed";
     default:
       return "tasks.executor.unknown";
   }
@@ -359,10 +361,13 @@ export type TasksViewProps = {
   onViewHistory: (task: TaskRecord, opener?: EventTarget | null) => void;
   canConnectTaskPreview: boolean;
   onConnectTaskPreview: (task: TaskRecord, opener?: EventTarget | null) => void;
+  canBrowseBackupData: boolean;
   canManageRsyncVersioning: boolean;
   onManageRsyncVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
   canManageRcloneVersioning: boolean;
   onManageRcloneVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
+  canManageComposedSetup?: boolean;
+  onSetupComposedSources?: (task: TaskRecord, opener?: EventTarget | null) => void;
   canWriteTasks: boolean;
   canTriggerTasks: boolean;
   selectedTaskSet: Set<number>;

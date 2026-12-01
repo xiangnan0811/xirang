@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -14,7 +15,9 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/secure"
 	"xirang/backend/internal/sshutil"
 	"xirang/backend/internal/util"
 
@@ -108,6 +111,7 @@ const recoverySourceNamespacePurposePreflight recoverySourceNamespacePurpose = "
 type recoverySourceNamespaceRequest struct {
 	sourceRef                 provider.RsyncRestoreSourceRef
 	producingTaskID           uint
+	composedSource            bool
 	repositoryBindingRevision string
 	provenanceRevision        string
 }
@@ -123,6 +127,11 @@ func (recoverySourceNamespaceRequest) GoString() string {
 type recoverySourceNamespaceSnapshot struct {
 	sourceRef                 provider.RsyncRestoreSourceRef
 	producingTaskID           uint
+	composedSource            bool
+	pointRevision             int64
+	producingTaskRunID        uint
+	namespaceEnvelope         string
+	namespaceDigest           string
 	taskRevision              string
 	sourcePath                string
 	nodeID                    uint
@@ -191,6 +200,42 @@ func (durable *recoverySourceNamespaceGORMDurable) loadRecoverySourceNamespaceTx
 	authorityNow := durable.now().UTC()
 	if authorityNow.IsZero() {
 		return recoverySourceNamespaceSnapshot{}, fmt.Errorf("%w: source namespace authority unavailable", backupasset.ErrCapabilityUnavailable)
+	}
+	if request.composedSource {
+		var point model.RecoveryPoint
+		loaded := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where("id = ? AND repository_id = ?", request.sourceRef.RecoveryPointID, request.sourceRef.RepositoryID).
+			Limit(1).Find(&point)
+		if loaded.Error != nil || loaded.RowsAffected != 1 || !point.ComposedSource || point.State != "committed" ||
+			point.ProducingTaskID == nil || *point.ProducingTaskID != request.producingTaskID ||
+			point.ProducingTaskRunID == nil || *point.ProducingTaskRunID == 0 || point.PointRevision <= 0 ||
+			!secure.IsEncrypted(point.EncryptedSourceNamespace) || len(point.EncryptedSourceNamespace) > 2*backupsource.MaxNamespaceEnvelopeBytes {
+			return recoverySourceNamespaceSnapshot{}, fmt.Errorf("%w: source namespace authority unavailable", backupasset.ErrCapabilityUnavailable)
+		}
+		plaintext, decryptErr := secure.DecryptString(point.EncryptedSourceNamespace)
+		envelope, decodeErr := backupsource.DecodeNamespaceEnvelope(plaintext)
+		var locator struct {
+			TaggedAttempt    string `json:"tagged_attempt"`
+			ChildFenceDigest string `json:"child_fence_digest"`
+		}
+		locatorErr := json.Unmarshal([]byte(point.EncryptedProviderLocator), &locator)
+		if decryptErr != nil || decodeErr != nil || locatorErr != nil || envelope.RepositoryID != point.RepositoryID ||
+			envelope.RecoveryPointID != point.ID || envelope.TaskID != *point.ProducingTaskID || envelope.TaskRunID != *point.ProducingTaskRunID ||
+			envelope.TaggedAttempt != locator.TaggedAttempt || envelope.FenceDigest != locator.ChildFenceDigest {
+			return recoverySourceNamespaceSnapshot{}, fmt.Errorf("%w: source namespace authority unavailable", backupasset.ErrCapabilityUnavailable)
+		}
+		tagged, attemptErr := provider.DecodePublicationAttempt(envelope.TaggedAttempt)
+		attempt, rsyncErr := tagged.RsyncTreeAttempt()
+		if attemptErr != nil || rsyncErr != nil || attempt.RepositoryID != point.RepositoryID || attempt.RecoveryPointID != point.ID ||
+			attempt.TaskID != *point.ProducingTaskID || attempt.TaskRunID != *point.ProducingTaskRunID {
+			return recoverySourceNamespaceSnapshot{}, fmt.Errorf("%w: source namespace authority unavailable", backupasset.ErrCapabilityUnavailable)
+		}
+		return recoverySourceNamespaceSnapshot{
+			sourceRef: request.sourceRef, producingTaskID: request.producingTaskID, composedSource: true,
+			pointRevision: point.PointRevision, producingTaskRunID: *point.ProducingTaskRunID,
+			namespaceEnvelope: plaintext, namespaceDigest: framedDigest("xirang/recovery/source-namespace/v1", point.EncryptedSourceNamespace),
+			repositoryBindingRevision: request.repositoryBindingRevision, provenanceRevision: request.provenanceRevision,
+		}, nil
 	}
 	type taskRow struct {
 		ID           uint
@@ -682,6 +727,7 @@ type recoverySourceNamespaceAuthorityDependencies struct {
 type RecoverySourceNamespaceRequest struct {
 	SourceRef                 provider.RsyncRestoreSourceRef `json:"-"`
 	ProducingTaskID           uint                           `json:"-"`
+	ComposedSource            bool                           `json:"-"`
 	RepositoryBindingRevision string                         `json:"-"`
 	ProvenanceRevision        string                         `json:"-"`
 }
@@ -740,6 +786,15 @@ func (observation *RecoverySourceNamespaceObservation) MaterializeDeclaredEntrie
 	return observation.observation.MaterializeDeclaredEntries(ctx, entries)
 }
 
+func (observation *RecoverySourceNamespaceObservation) MaterializeComposedEntries(
+	ctx context.Context, entries []provider.RestoreEntry,
+) ([]provider.RsyncComposedEntry, error) {
+	if observation == nil || observation.observation == nil {
+		return nil, provider.ErrRsyncRestoreUnavailable
+	}
+	return observation.observation.MaterializeComposedEntries(ctx, entries)
+}
+
 func (observation *RecoverySourceNamespaceObservation) Revalidate(ctx context.Context) error {
 	if observation == nil || observation.observation == nil {
 		return provider.ErrRsyncRestoreUnavailable
@@ -777,6 +832,7 @@ func (authority *recoverySourceNamespaceAuthority) ObserveRecoverySourceNamespac
 ) (*RecoverySourceNamespaceObservation, error) {
 	observation, err := authority.observe(ctx, recoverySourceNamespaceRequest{
 		sourceRef: request.SourceRef, producingTaskID: request.ProducingTaskID,
+		composedSource:            request.ComposedSource,
 		repositoryBindingRevision: request.RepositoryBindingRevision,
 		provenanceRevision:        request.ProvenanceRevision,
 	}, pinned)
@@ -798,6 +854,10 @@ type recoverySourceNamespaceProof struct {
 	nodeRevision              string
 	credentialRevision        string
 	taskRevision              string
+	composedSource            bool
+	pointRevision             int64
+	producingTaskRunID        uint
+	namespaceDigest           string
 	producingTaskID           uint
 	repositoryBindingRevision string
 	provenanceRevision        string
@@ -864,6 +924,19 @@ func (observation *recoverySourceNamespaceObservation) MaterializeDeclaredEntrie
 		return nil, provider.ErrRsyncRestoreUnavailable
 	}
 	return observation.pinned.MaterializeDeclaredEntries(ctx, entries)
+}
+
+func (observation *recoverySourceNamespaceObservation) MaterializeComposedEntries(
+	ctx context.Context, entries []provider.RestoreEntry,
+) ([]provider.RsyncComposedEntry, error) {
+	if observation == nil || observation.pinned == nil || observation.proof == nil {
+		return nil, provider.ErrRsyncRestoreUnavailable
+	}
+	source, ok := observation.pinned.(provider.RsyncComposedRestoreSource)
+	if !ok {
+		return nil, provider.ErrRsyncRestoreUnavailable
+	}
+	return source.MaterializeComposedEntries(ctx, entries)
 }
 
 func (observation *recoverySourceNamespaceObservation) Revalidate(ctx context.Context) error {
@@ -972,6 +1045,41 @@ func (authority *recoverySourceNamespaceAuthority) observe(
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if isComposedRecoverySource(captured) {
+		var revalidated recoverySourceNamespaceSnapshot
+		err = authority.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var revalidateErr error
+			revalidated, revalidateErr = authority.durable.RevalidateRecoverySourceNamespaceTx(ctx, tx, request, captured)
+			return revalidateErr
+		})
+		if err != nil {
+			return nil, sourceNamespaceObservationError(ctx, err)
+		}
+		if !sameRecoverySourceNamespaceSnapshot(captured, revalidated) {
+			return nil, fmt.Errorf("%w: source namespace binding changed", backupasset.ErrConflict)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		revision, revisionErr := authority.newRevision()
+		if revisionErr != nil || strings.TrimSpace(revision) == "" {
+			return nil, sourceNamespaceObservationError(ctx, revisionErr)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ownedPinned = false
+		return &recoverySourceNamespaceObservation{
+			proof: &recoverySourceNamespaceProof{
+				composedSource: true, pointRevision: captured.pointRevision, producingTaskRunID: captured.producingTaskRunID,
+				producingTaskID: captured.producingTaskID, repositoryBindingRevision: captured.repositoryBindingRevision,
+				provenanceRevision: captured.provenanceRevision, sourceRef: captured.sourceRef,
+				namespaceDigest:     captured.namespaceDigest,
+				observationRevision: revision, observedAt: authority.now().UTC(),
+			},
+			pinned: pinned, durable: authority.durable, request: request, captured: captured,
+		}, nil
 	}
 
 	session, openErr := authority.sessions.OpenRecoverySourceNamespace(ctx, recoverySourceNamespaceSessionRequest{
@@ -1129,17 +1237,26 @@ func sameRecoverySourceNamespacePathObservation(left, right recoverySourceNamesp
 	return true
 }
 
+func isComposedRecoverySource(snapshot recoverySourceNamespaceSnapshot) bool {
+	return snapshot.composedSource
+}
+
 func validRecoverySourceNamespaceSnapshot(request recoverySourceNamespaceRequest, snapshot recoverySourceNamespaceSnapshot) bool {
-	return snapshot.sourceRef == request.sourceRef && snapshot.producingTaskID == request.producingTaskID &&
-		snapshot.repositoryBindingRevision == request.repositoryBindingRevision && snapshot.provenanceRevision == request.provenanceRevision &&
-		snapshot.taskRevision != "" && snapshot.sourcePath != "" && snapshot.nodeID != 0 && snapshot.nodeRevision != "" && snapshot.credentialRevision != ""
+	if snapshot.sourceRef != request.sourceRef || snapshot.producingTaskID != request.producingTaskID ||
+		snapshot.repositoryBindingRevision != request.repositoryBindingRevision || snapshot.provenanceRevision != request.provenanceRevision ||
+		snapshot.composedSource != request.composedSource {
+		return false
+	}
+	if isComposedRecoverySource(snapshot) {
+		return snapshot.pointRevision > 0 && snapshot.producingTaskRunID > 0 && snapshot.namespaceEnvelope != "" && snapshot.namespaceDigest != "" && snapshot.taskRevision == "" &&
+			snapshot.sourcePath == "" && snapshot.nodeID == 0 && snapshot.nodeRevision == "" && snapshot.credentialRevision == ""
+	}
+	return snapshot.pointRevision == 0 && snapshot.producingTaskRunID == 0 && snapshot.taskRevision != "" &&
+		snapshot.sourcePath != "" && snapshot.nodeID != 0 && snapshot.nodeRevision != "" && snapshot.credentialRevision != ""
 }
 
 func sameRecoverySourceNamespaceSnapshot(left, right recoverySourceNamespaceSnapshot) bool {
-	return left.sourceRef == right.sourceRef && left.producingTaskID == right.producingTaskID && left.taskRevision == right.taskRevision &&
-		left.sourcePath == right.sourcePath && left.nodeID == right.nodeID && left.nodeRevision == right.nodeRevision &&
-		left.credentialRevision == right.credentialRevision && left.repositoryBindingRevision == right.repositoryBindingRevision &&
-		left.provenanceRevision == right.provenanceRevision
+	return left == right
 }
 
 func sourceNamespaceObservationError(ctx context.Context, err error) error {

@@ -275,7 +275,7 @@ func ProjectPreflightResult(result PreflightPersistenceResult) (RecoveryPrefligh
 		result.Evaluation.Security.FindingCount < 0 {
 		return RecoveryPreflightView{}, ErrInvalidTargetPreflight
 	}
-	reasons := append([]TargetPreflightReason(nil), result.Evaluation.Reasons...)
+	reasons := append([]TargetPreflightReason{}, result.Evaluation.Reasons...)
 	for _, reason := range reasons {
 		if !validRecoveryAPIPreflightReason(reason) {
 			return RecoveryPreflightView{}, ErrInvalidTargetPreflight

@@ -1,6 +1,6 @@
 import { createAlertsApi } from "./alerts-api";
 import { createAuthApi } from "./auth-api";
-import { createCredentialAccessGrantsApi } from "./credential-access-grants-api";
+import type { CredentialAccessGrantsApi } from "./credential-access-grants-api";
 import { createBatchApi } from "./batch-api";
 import { createIntegrationsApi } from "./integrations-api";
 import { createNodesApi } from "./nodes-api";
@@ -72,8 +72,9 @@ let credentialAuditApiPromise: Promise<CredentialAuditApi> | undefined;
 let sloApiPromise: Promise<SLOApi> | undefined;
 let taskRunsApiPromise: Promise<TaskRunsApi> | undefined;
 let anomalyApiPromise: Promise<AnomalyApi> | undefined;
+let credentialAccessGrantsApiPromise: Promise<CredentialAccessGrantsApi> | undefined;
 
-async function withCurrentRead<T, R>(load: () => Promise<T>, signal: AbortSignal | undefined, read: (api: T) => Promise<R>): Promise<R> {
+async function withCurrentRequest<T, R>(load: () => Promise<T>, signal: AbortSignal | undefined, perform: (api: T) => Promise<R>): Promise<R> {
   const generation = getAuthSessionGeneration();
   const assertCurrent = () => {
     if (isAuthTransitionActive()) throw new AuthTransitionRejectedError();
@@ -83,8 +84,28 @@ async function withCurrentRead<T, R>(load: () => Promise<T>, signal: AbortSignal
   assertCurrent();
   const api = await load();
   assertCurrent();
-  return read(api);
+  return perform(api);
 }
+
+function loadCredentialAccessGrantsApi(): Promise<CredentialAccessGrantsApi> {
+  // A static import would load the grant codecs on every route, before any grant request.
+  credentialAccessGrantsApiPromise ??= import("./credential-access-grants-api").then(({ createCredentialAccessGrantsApi }) => createCredentialAccessGrantsApi());
+  return credentialAccessGrantsApiPromise;
+}
+
+const lazyCredentialAccessGrantsApi: CredentialAccessGrantsApi = {
+  listCredentialAccessGrants(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, args[2]?.signal, (api) => api.listCredentialAccessGrants(...args)); },
+  requestTerminalCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, undefined, (api) => api.requestTerminalCredentialGrant(...args)); },
+  requestConfigImportCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, undefined, (api) => api.requestConfigImportCredentialGrant(...args)); },
+  requestConfigExportCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, undefined, (api) => api.requestConfigExportCredentialGrant(...args)); },
+  requestSystemBackupDownloadCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, args[3].signal, (api) => api.requestSystemBackupDownloadCredentialGrant(...args)); },
+  requestSnapshotRestoreCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, undefined, (api) => api.requestSnapshotRestoreCredentialGrant(...args)); },
+  requestTaskRestoreCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, undefined, (api) => api.requestTaskRestoreCredentialGrant(...args)); },
+  requestTaskManualTriggerCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, undefined, (api) => api.requestTaskManualTriggerCredentialGrant(...args)); },
+  requestTaskBatchTriggerCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, undefined, (api) => api.requestTaskBatchTriggerCredentialGrant(...args)); },
+  requestBatchCommandCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, undefined, (api) => api.requestBatchCommandCredentialGrant(...args)); },
+  requestBatchCommandRetryCredentialGrant(...args) { return withCurrentRequest(loadCredentialAccessGrantsApi, undefined, (api) => api.requestBatchCommandRetryCredentialGrant(...args)); },
+};
 
 function loadAnomalyApi(): Promise<AnomalyApi> {
   // These page-only reads must not pull their codecs into the startup bundle.
@@ -94,10 +115,10 @@ function loadAnomalyApi(): Promise<AnomalyApi> {
 
 const lazyAnomalyApi: AnomalyApi = {
   async listAnomalyEvents(...args) {
-    return withCurrentRead(loadAnomalyApi, args[2]?.signal, (api) => api.listAnomalyEvents(...args));
+    return withCurrentRequest(loadAnomalyApi, args[2]?.signal, (api) => api.listAnomalyEvents(...args));
   },
   async listNodeAnomalyEvents(...args) {
-    return withCurrentRead(loadAnomalyApi, args[3]?.signal, (api) => api.listNodeAnomalyEvents(...args));
+    return withCurrentRequest(loadAnomalyApi, args[3]?.signal, (api) => api.listNodeAnomalyEvents(...args));
   },
 };
 
@@ -107,9 +128,9 @@ function loadTaskRunsApi(): Promise<TaskRunsApi> {
 }
 
 const lazyTaskRunsApi: TaskRunsApi = {
-  async getTaskRuns(...args) { return withCurrentRead(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRuns(...args)); },
-  async getTaskRun(...args) { return withCurrentRead(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRun(...args)); },
-  async getTaskRunLogs(...args) { return withCurrentRead(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRunLogs(...args)); },
+  async getTaskRuns(...args) { return withCurrentRequest(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRuns(...args)); },
+  async getTaskRun(...args) { return withCurrentRequest(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRun(...args)); },
+  async getTaskRunLogs(...args) { return withCurrentRequest(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRunLogs(...args)); },
 };
 
 function loadBackupAssetsApi(): Promise<BackupAssetsApi> {
@@ -234,6 +255,9 @@ const lazyBackupAssetsApi: BackupAssetsApi = {
   },
   async diffRecoveryPoints(...args) {
     return (await loadBackupAssetsApi()).diffRecoveryPoints(...args);
+  },
+  async listComposedSources(...args) {
+    return (await loadBackupAssetsApi()).listComposedSources(...args);
   },
 };
 
@@ -415,7 +439,7 @@ export const apiClient = {
   ...createAlertsApi(),
   ...lazyAuditApi,
   ...lazyCredentialAuditApi,
-  ...createCredentialAccessGrantsApi(),
+  ...lazyCredentialAccessGrantsApi,
   ...createUsersApi(),
   ...createTOTPApi(),
   ...createConfigApi(),

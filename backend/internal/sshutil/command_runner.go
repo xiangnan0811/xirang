@@ -42,6 +42,11 @@ var safeBinaryPattern = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
 type SecretStdin struct {
 	Value         []byte `json:"-"`
 	AppendNewline bool   `json:"-"`
+	// HoldOpen keeps stdin as a lease until cancellation or remote exit.
+	// It is supported only by the owned execution streams.
+	HoldOpen bool `json:"-"`
+	// LeaseInterval writes a newline heartbeat while the owned lease is open.
+	LeaseInterval time.Duration `json:"-"`
 }
 
 type CommandSpec struct {
@@ -171,6 +176,16 @@ func NewSSHCommandRunnerWithJoinedTransportClose(client *ssh.Client, maxConcurre
 func NewSSHCommandRunnerWithGracefulJoinedTransportClose(client *ssh.Client, maxConcurrency int) *CommandRunner {
 	runner := NewSSHCommandRunnerWithJoinedTransportClose(client, maxConcurrency)
 	runner.gracefulJoinedTransport = true
+	return runner
+}
+
+// NewSSHCommandRunnerWithGracefulLease owns the client and allows a leased
+// command enough time to stop its remote workers before transport closure.
+func NewSSHCommandRunnerWithGracefulLease(client *ssh.Client, maxConcurrency int, grace time.Duration) *CommandRunner {
+	runner := NewSSHCommandRunnerWithGracefulJoinedTransportClose(client, maxConcurrency)
+	if grace > 0 {
+		runner.terminationGrace = grace
+	}
 	return runner
 }
 
@@ -744,6 +759,7 @@ type commandExecution struct {
 	stdoutReadErr      error
 	stderrReadErr      error
 	stdinWriteErr      error
+	stdinHeartbeatEOF  bool
 	stdinCloseErr      error
 	stdoutCloseErr     error
 	stderrCloseErr     error
@@ -1117,12 +1133,74 @@ func (stream *commandExecution) writeStdin() {
 	if stream.stdin == nil {
 		return
 	}
-	writeErr, closeErr := writeExecutionSecretStdin(stream.stdin, stream.secretStdin)
+	var writeErr, closeErr error
+	heartbeatEOF := false
+	if stream.secretStdin.HoldOpen {
+		value := append([]byte(nil), stream.secretStdin.Value...)
+		if stream.secretStdin.AppendNewline {
+			value = append(value, '\n')
+		}
+		var written int
+		written, writeErr = stream.stdin.Write(value)
+		if writeErr == nil && written != len(value) {
+			writeErr = io.ErrShortWrite
+		}
+		for index := range value {
+			value[index] = 0
+		}
+		remoteFinished := false
+		if writeErr == nil && stream.secretStdin.LeaseInterval > 0 {
+			ticker := time.NewTicker(stream.secretStdin.LeaseInterval)
+			defer ticker.Stop()
+		lease:
+			for {
+				select {
+				case <-stream.runContext.Done():
+					break lease
+				case <-stream.waitDone:
+					remoteFinished = true
+					break lease
+				case <-ticker.C:
+					var n int
+					n, writeErr = stream.stdin.Write([]byte{'\n'})
+					if writeErr == nil && n != 1 {
+						writeErr = io.ErrShortWrite
+					}
+					if writeErr == io.EOF {
+						// The remote channel may have closed just before Wait reports
+						// its exit. Join must reconcile this optional write with Wait.
+						heartbeatEOF = true
+						writeErr = nil
+						break lease
+					}
+					if writeErr != nil {
+						break lease
+					}
+				}
+			}
+		} else if writeErr == nil {
+			select {
+			case <-stream.runContext.Done():
+			case <-stream.waitDone:
+				remoteFinished = true
+			}
+		}
+		closeErr = stream.stdin.Close()
+		if remoteFinished {
+			// The remote channel is already closed; closing its lease is
+			// only local cleanup and cannot invalidate the observed exit.
+			closeErr = nil
+		}
+	} else {
+		writeErr, closeErr = writeExecutionSecretStdin(stream.stdin, stream.secretStdin)
+	}
 	stream.mu.Lock()
 	stream.stdinWriteErr = writeErr
+	stream.stdinHeartbeatEOF = heartbeatEOF
 	stream.stdinCloseErr = closeErr
 	stream.mu.Unlock()
-	if writeErr != nil || closeErr != nil {
+	leaseCloseEOF := heartbeatEOF && closeErr == io.EOF
+	if writeErr != nil || (closeErr != nil && !leaseCloseEOF) {
 		stream.requestTermination()
 	}
 }
@@ -1228,6 +1306,22 @@ func (stream *commandExecution) advanceStdout(count int, value []byte) bool {
 
 func (stream *commandExecution) classifyLocked() (CommandCompletion, error) {
 	completion := CommandCompletion{RemoteExited: stream.remoteExitedLocked()}
+	if stream.secretStdin != nil && stream.secretStdin.HoldOpen && stream.waitCompleted {
+		if stream.waitErr == nil {
+			completion.ExitCodeKnown = true
+		} else {
+			var status interface{ ExitStatus() int }
+			if errors.As(stream.waitErr, &status) && status.ExitStatus() >= 0 {
+				completion.ExitCode, completion.ExitCodeKnown = status.ExitStatus(), true
+			}
+		}
+	}
+	// A lease heartbeat can race a normal remote channel close. Only a
+	// confirmed zero exit reconciles that EOF; initial writes remain fatal.
+	knownSuccessfulExit := completion.RemoteExited && completion.ExitCodeKnown && completion.ExitCode == 0
+	heartbeatFailed := stream.stdinHeartbeatEOF && !knownSuccessfulExit
+	leaseCloseEOF := knownSuccessfulExit && stream.stdinHeartbeatEOF && stream.stdinCloseErr == io.EOF
+	stdinCloseFailed := stream.stdinCloseErr != nil && !leaseCloseEOF
 	switch {
 	case stream.parentContext.Err() != nil:
 		return completion, fmt.Errorf("command canceled: %w", stream.parentContext.Err())
@@ -1236,7 +1330,7 @@ func (stream *commandExecution) classifyLocked() (CommandCompletion, error) {
 	case stream.remainingLimit != nil:
 		return completion, ErrCommandOutputLimit
 	case stream.cleanupErr != nil || stream.stdoutReadErr != nil || stream.stderrReadErr != nil ||
-		stream.stdinWriteErr != nil || stream.stdinCloseErr != nil || stream.stdoutCloseErr != nil ||
+		stream.stdinWriteErr != nil || heartbeatFailed || stdinCloseFailed || stream.stdoutCloseErr != nil ||
 		stream.stderrCloseErr != nil || stream.connectionErr != nil || stream.signalErr != nil:
 		return completion, ErrCommandFailed
 	}

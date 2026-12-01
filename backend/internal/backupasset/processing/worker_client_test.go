@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1202,7 +1203,7 @@ func TestProductionPDFPreflightBlocksClosedUnsupportedSurfacesBeforePoppler(t *t
 	}
 }
 
-func TestProductionMalwarePositiveIsSuccessfulSanitizedFinding(t *testing.T) {
+func TestProductionMalwareWithoutMediaTypeReportsSanitizedFinding(t *testing.T) {
 	toolRunner := &productionToolRunnerFake{result: workerCapabilities.ToolResult{
 		ExitCode: 1,
 		Stdout:   "input.bin: Test.Signature.Name FOUND\n",
@@ -1228,15 +1229,20 @@ func TestProductionMalwarePositiveIsSuccessfulSanitizedFinding(t *testing.T) {
 		t.Fatal("malware.scan implementation missing")
 	}
 	source := []byte("harmless test marker")
+	digest := sha256.Sum256(source)
 	artifacts, err := capability.Execute(context.Background(), WorkerCapabilityJob{
-		Parameters: validWorkDescriptor().Parameters,
+		Parameters:       validWorkDescriptor().Parameters,
+		EntryFingerprint: hex.EncodeToString(digest[:]),
 		Input: &workerCapabilityMemoryInput{
 			content: source,
-			info:    WorkerInputSourceInfo{Size: int64(len(source)), MediaType: "application/octet-stream", Sequential: true, Range: true, MaxBytesPerRequest: 16 << 20},
+			info:    WorkerInputSourceInfo{Size: int64(len(source)), FingerprintStrong: true, Sequential: true, Range: true, MaxBytesPerRequest: 16 << 20},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(toolRunner.inputs) != 1 || !bytes.Equal(toolRunner.inputs[0], source) {
+		t.Fatalf("scanner did not receive the authenticated input: %q", toolRunner.inputs)
 	}
 	if len(artifacts) != 1 || artifacts[0].Declaration.Role != ArtifactRoleMetadata {
 		t.Fatalf("unexpected malware artifacts: %+v", artifacts)

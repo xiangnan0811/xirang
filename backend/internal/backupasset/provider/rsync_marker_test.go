@@ -878,6 +878,11 @@ type rsyncTreeReconcileFixture struct {
 
 func newPublishedRsyncTreeReconcileFixture(t *testing.T) rsyncTreeReconcileFixture {
 	t.Helper()
+	return newPublishedRsyncTreeFixtureWithScheme(t, "")
+}
+
+func newPublishedRsyncTreeFixtureWithScheme(t *testing.T, scheme RsyncRootIdentityScheme) rsyncTreeReconcileFixture {
+	t.Helper()
 	root := t.TempDir()
 	marker := []byte(`{"layout_version":1,"repository":"opaque"}`)
 	if err := os.WriteFile(filepath.Join(root, "repository.json"), marker, 0o600); err != nil {
@@ -890,6 +895,9 @@ func newPublishedRsyncTreeReconcileFixture(t *testing.T) rsyncTreeReconcileFixtu
 		t.Fatal(err)
 	}
 	rootIdentity := tree.identityDigest(markerDigest)
+	if scheme == RsyncRootIdentityDurableV1 {
+		rootIdentity = tree.durableIdentityDigest(markerDigest)
+	}
 	if err := tree.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -910,6 +918,7 @@ func newPublishedRsyncTreeReconcileFixture(t *testing.T) rsyncTreeReconcileFixtu
 	attempt := rsyncTreeAttemptForMarkerTest()
 	attempt.RepositoryMarkerDigest = markerDigest
 	attempt.ManagedRootIdentityDigest = rootIdentity
+	attempt.RootIdentityScheme = scheme
 	input := RsyncTreePublicationInput{
 		ManagedRoot: root, Source: RsyncTreeCommandSource{LocalPath: source}, MarkerKey: []byte("FAKE_RSYNC_TREE_MARKER_KEY_32_BYTES"),
 		SourceFingerprint: strings.Repeat("3", 64), ChildFenceDigest: strings.Repeat("4", 64),

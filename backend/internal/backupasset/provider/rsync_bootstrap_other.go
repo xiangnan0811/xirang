@@ -16,6 +16,10 @@ func validateRsyncManagedRootBootstrapSeparation(context.Context, string, string
 	return errRsyncManagedTreeUnsupported
 }
 
+func validateRsyncManagedRootBootstrapSourceSeparation(context.Context, string, string) error {
+	return errRsyncManagedTreeUnsupported
+}
+
 func validateRsyncManagedRootSeparation(context.Context, string, string) error {
 	return errRsyncManagedTreeUnsupported
 }

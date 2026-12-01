@@ -60,6 +60,7 @@ type RecoveryPointView struct {
 	ProducingNodeID   uint      `json:"producing_node_id"`
 	ProducingNodeName string    `json:"producing_node_name"`
 	Catalog           StatusDTO `json:"catalog"`
+	ComposedSource    bool      `json:"composed_source,omitempty"`
 }
 
 type RepositorySummaryDTO struct {
@@ -71,10 +72,12 @@ type RepositorySummaryDTO struct {
 }
 
 type EntryListRequest struct {
-	ParentEntryID string
-	Limit         int
-	Cursor        string
-	Sort          EntrySort
+	ParentEntryID       string
+	CatalogGenerationID string
+	OnlyEntryID         string
+	Limit               int
+	Cursor              string
+	Sort                EntrySort
 }
 
 type EntryPage struct {
@@ -315,7 +318,17 @@ func (service *Service) ListEntries(
 ) (EntryPage, error) {
 	point, repository, generation, err := service.authorizedActivePoint(ctx, pointID, scope)
 	if err != nil {
+		if request.CatalogGenerationID != "" && errors.Is(err, ErrCatalogUnavailable) {
+			return EntryPage{}, fmt.Errorf("%w: Catalog generation changed", ErrCatalogSourceChanged)
+		}
 		return EntryPage{}, err
+	}
+	if request.CatalogGenerationID != "" && backupasset.ValidateOpaqueID(request.CatalogGenerationID) != nil ||
+		request.OnlyEntryID != "" && (request.CatalogGenerationID == "" || request.Cursor != "" || backupasset.ValidateAssetRef(backupasset.AssetRef{RecoveryPointID: pointID, EntryID: request.OnlyEntryID}) != nil) {
+		return EntryPage{}, fmt.Errorf("%w: entry filter", ErrInvalidCatalogContract)
+	}
+	if request.CatalogGenerationID != "" && request.CatalogGenerationID != generation.ID {
+		return EntryPage{}, fmt.Errorf("%w: Catalog generation changed", ErrCatalogSourceChanged)
 	}
 	limit, err := normalizeCatalogPageLimit(request.Limit)
 	if err != nil {
@@ -379,6 +392,9 @@ func (service *Service) ListEntries(
 	} else {
 		query = query.Where("parent_entry_id = ?", request.ParentEntryID)
 	}
+	if request.OnlyEntryID != "" {
+		query = query.Where("entry_id = ? AND entry_type = ?", request.OnlyEntryID, backupasset.CatalogEntryFile)
+	}
 	query = service.applyEntrySort(query, request.Sort, anchor)
 	var rows []model.CatalogEntry
 	if err := query.Limit(limit + 1).Find(&rows).Error; err != nil {
@@ -402,6 +418,18 @@ func (service *Service) ListEntries(
 		if err != nil {
 			return EntryPage{}, err
 		}
+	}
+	if request.CatalogGenerationID != "" {
+		_, _, current, checkErr := service.authorizedActivePoint(ctx, pointID, scope)
+		if errors.Is(checkErr, ErrCatalogUnavailable) || checkErr == nil && current.ID != request.CatalogGenerationID {
+			return EntryPage{}, fmt.Errorf("%w: Catalog generation changed", ErrCatalogSourceChanged)
+		}
+		if checkErr != nil {
+			return EntryPage{}, checkErr
+		}
+	}
+	if request.OnlyEntryID != "" && len(rows) != 1 {
+		return EntryPage{}, fmt.Errorf("%w: Catalog entry", backupasset.ErrNotFound)
 	}
 	return page, nil
 }
@@ -556,7 +584,7 @@ func (service *Service) loadAuthorizedRecoveryPoint(ctx context.Context, pointID
 	return RecoveryPointView{
 		RecoveryPointDTO: dto, ProducingTaskName: point.ProducingTaskNameSnapshot,
 		ProducingNodeID: point.ProducingNodeIDSnapshot, ProducingNodeName: point.ProducingNodeNameSnapshot,
-		Catalog: status,
+		Catalog: status, ComposedSource: point.ComposedSource,
 	}, nil
 }
 

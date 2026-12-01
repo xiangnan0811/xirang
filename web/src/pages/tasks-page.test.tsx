@@ -247,6 +247,18 @@ vi.mock("@/components/task-create-dialog", () => ({
         >
           创建
         </button>
+        <button
+          type="button"
+          data-testid="create-composed-btn"
+          onClick={() => void onCreate?.({
+            name: "组合任务",
+            nodeId: 1,
+            executorType: "composed",
+            backupSources: { version: 1, sources: [{ id: "files-1", kind: "files", path: "/srv", output: "files", excludes: [] }] },
+          })}
+        >
+          创建组合
+        </button>
         <button type="button" data-testid="create-close-btn" onClick={() => onOpenChange?.(false)}>
           关闭
         </button>
@@ -2827,5 +2839,178 @@ describe("TasksPage", () => {
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByRole("checkbox", { name: /node-prod-1/ })).not.toBeChecked();
     expect(within(dialog).getByRole("checkbox", { name: /node-dr-2/ })).not.toBeChecked();
+  });
+
+  describe("composed tasks", () => {
+    // The backend projects an unbound composed task with the legacy default summary.
+    const unboundSummary = {
+      mode: "legacy_mutable" as const,
+      state: "legacy" as const,
+      reasonCode: "legacy" as const,
+      capabilityRevision: 1,
+      taskRevision: "3",
+      seedFullCopyRequired: false,
+    };
+    const activatedSummary = (overrides: Record<string, unknown> = {}) => ({
+      mode: "versioned_full_copy" as const,
+      state: "ready" as const,
+      reasonCode: "ready" as const,
+      capabilityRevision: 1,
+      taskRevision: "4",
+      seedFullCopyRequired: false,
+      ...overrides,
+    });
+    const composedTask = (overrides: Record<string, unknown> = {}) => ({
+      id: 301,
+      name: "组合任务",
+      policyName: "组合任务",
+      nodeId: 1,
+      nodeName: "node-prod-1",
+      status: "pending" as const,
+      progress: 0,
+      startedAt: "—",
+      speedMbps: 0,
+      enabled: false,
+      revision: "3",
+      executorType: "composed" as const,
+      backupSources: { version: 1, sources: [{ id: "files-1", kind: "files", path: "/srv", output: "files", excludes: [] }] },
+      rsyncPublication: unboundSummary,
+      ...overrides,
+    });
+
+    it("continues a composed create into source setup for the new paused task", async () => {
+      const user = userEvent.setup();
+      createContext({ tasks: [composedTask()], createTask: vi.fn().mockResolvedValue(301) });
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+
+      await user.click(screen.getByRole("button", { name: "新建任务" }));
+      await user.click(screen.getByTestId("create-composed-btn"));
+
+      const dialog = await screen.findByRole("dialog", { name: "设置来源：组合任务" });
+      expect(within(dialog).getByText("任务 #301 已创建，当前为暂停状态。")).toBeInTheDocument();
+      expect(within(dialog).getByRole("button", { name: "激活" })).toBeDisabled();
+    });
+
+    it("guides an unbound task to setup instead of resume or trigger, for admins only", async () => {
+      const user = userEvent.setup();
+      createContext({ tasks: [composedTask()] });
+      const { unmount } = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+
+      expect(screen.getByText("待设置")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "触发" })).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "为任务 组合任务 设置来源" }));
+      expect(await screen.findByRole("dialog", { name: "设置来源：组合任务" })).toBeInTheDocument();
+      unmount();
+
+      authRef.current = { ...authRef.current, role: "operator" };
+      createContext({ tasks: [composedTask()] });
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      expect(screen.getByText("待设置")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "为任务 组合任务 设置来源" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "触发" })).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["a missing summary", { rsyncPublication: undefined }],
+      ["preflight_required", { rsyncPublication: { ...unboundSummary, state: "preflight_required", reasonCode: "preflight_required" } }],
+      ["an enabled imported task", { enabled: true }],
+    ])("keeps setup reachable for %s", (_label, overrides) => {
+      createContext({ tasks: [composedTask(overrides)] });
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      expect(screen.getByText("待设置")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "为任务 组合任务 设置来源" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "触发" })).not.toBeInTheDocument();
+    });
+
+    it("keeps Resume for an activated paused task and drops setup", () => {
+      createContext({ tasks: [composedTask({ revision: "4", rsyncPublication: activatedSummary() })] });
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      expect(screen.queryByText("待设置")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "为任务 组合任务 设置来源" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "恢复" })).toBeInTheDocument();
+    });
+
+    it("browses the latest committed point with the composed task context", async () => {
+      const user = userEvent.setup();
+      const pointId = "0123456789abcdef0123456789abcdef";
+      createContext({
+        tasks: [composedTask({
+          enabled: true,
+          revision: "4",
+          rsyncPublication: activatedSummary({
+            state: "committed",
+            previewRecoveryPointId: pointId,
+            previewBrowseState: "browsable",
+          }),
+        })],
+      });
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+
+      await openTaskMoreMenu(user, "组合任务");
+      const browse = await screen.findByRole("menuitem", { name: "查看备份文件" });
+      expect(browse).toHaveAttribute("href", `/app/backups/data?taskId=301&recoveryPointId=${pointId}`);
+      expect(screen.queryByRole("menuitem", { name: "刷新备份存储关联…" })).not.toBeInTheDocument();
+    });
+
+    it("offers composed browse only to roles that can open backup data", async () => {
+      const user = userEvent.setup();
+      const pointId = "0123456789abcdef0123456789abcdef";
+      const browsableTask = () => composedTask({
+        enabled: true,
+        revision: "4",
+        rsyncPublication: activatedSummary({
+          state: "committed",
+          previewRecoveryPointId: pointId,
+          previewBrowseState: "browsable",
+        }),
+      });
+
+      authRef.current = { ...authRef.current, role: "operator" };
+      createContext({ tasks: [browsableTask()] });
+      const { unmount } = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      await openTaskMoreMenu(user, "组合任务");
+      expect(await screen.findByRole("menuitem", { name: "查看备份文件" }))
+        .toHaveAttribute("href", `/app/backups/data?taskId=301&recoveryPointId=${pointId}`);
+      unmount();
+
+      authRef.current = { ...authRef.current, role: "viewer" };
+      createContext({ tasks: [browsableTask()] });
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      expect(screen.getByRole("button", { name: "查看 组合任务 (#301) 执行历史" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "任务 组合任务 更多操作" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "查看备份文件" })).not.toBeInTheDocument();
+    });
+
+    it("offers no browse before a committed point is browsable", async () => {
+      const user = userEvent.setup();
+      createContext({
+        tasks: [composedTask({
+          enabled: true,
+          revision: "4",
+          rsyncPublication: activatedSummary({ previewRecoveryPointId: "0123456789abcdef0123456789abcdef", previewBrowseState: "indexing" }),
+        })],
+      });
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+
+      await openTaskMoreMenu(user, "组合任务");
+      expect(screen.queryByRole("menuitem", { name: "查看备份文件" })).not.toBeInTheDocument();
+    });
+
+    it("routes composed history to Files and isolated recovery with the source inventory note", async () => {
+      const user = userEvent.setup();
+      createContext({ tasks: [composedTask({ enabled: true })] });
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+
+      await user.click(screen.getByRole("button", { name: "查看 组合任务 (#301) 执行历史" }));
+
+      expect(screen.getByRole("link", { name: /文件工作区任务上下文|file workspace task context/i }))
+        .toHaveAttribute("href", "/app/backups/data?taskId=301");
+      expect(screen.getByRole("link", { name: "从此备份恢复" }))
+        .toHaveAttribute("href", "/app/backups/recovery?taskId=301");
+      expect(screen.getByText(/\.xirang-sources\.json/)).toBeInTheDocument();
+      expect(screen.getByTestId("task-run-history")).toBeInTheDocument();
+    });
   });
 });

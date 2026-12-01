@@ -404,6 +404,35 @@ func TestBackupAssetEntryPageHandlerAlwaysSerializesRootDirectoryContext(t *test
 	}
 }
 
+func TestBackupAssetEntryFilterHTTP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	point, generation, entry := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 64)
+	for _, tc := range []struct {
+		query string
+		want  int
+		calls int
+	}{
+		{"catalog_generation_id=" + generation + "&only_entry_id=" + entry, 200, 1},
+		{"catalog_generation_id=" + generation, 200, 1},
+		{"only_entry_id=" + entry, 400, 0},
+		{"catalog_generation_id=" + generation + "&only_entry_id=" + entry + "&cursor=", 400, 0},
+		{"catalog_generation_id=&only_entry_id=" + entry, 400, 0},
+		{"catalog_generation_id=" + generation + "&only_entry_id=", 400, 0},
+	} {
+		spy := &backupAssetServiceSpy{}
+		router := backupAssetHandlerTestRouterWithRole("operator")
+		router.GET("/recovery-points/:id/entries", NewBackupAssetHandler(spy, nil).ListEntries)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/recovery-points/"+point+"/entries?"+tc.query, nil))
+		if response.Code != tc.want || spy.calls != tc.calls {
+			t.Fatalf("query=%s status=%d calls=%d body=%s", tc.query, response.Code, spy.calls, response.Body.String())
+		}
+		if tc.calls == 1 && spy.entryRequest.CatalogGenerationID != generation {
+			t.Fatalf("generation lost: %+v", spy.entryRequest)
+		}
+	}
+}
+
 func TestBackupAssetHandlerCatalogStatusAndEvidenceRealServiceProjections(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared&_loc=UTC", strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()))

@@ -11,6 +11,7 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/fileaccess"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/settings"
@@ -68,6 +69,7 @@ type RecoveryEligibilitySecurityObservation struct {
 	Disposition      SecurityFindingDisposition `json:"-"`
 	Complete         bool                       `json:"-"`
 	ObservedAt       time.Time                  `json:"-"`
+	PrivateEvidence  any                        `json:"-"`
 }
 
 func (RecoveryEligibilitySecurityObservation) String() string {
@@ -177,6 +179,7 @@ type RecoveryEligibilityTargetObservation struct {
 	Complete                  bool      `json:"-"`
 	ObservedAt                time.Time `json:"-"`
 	ExpiresAt                 time.Time `json:"-"`
+	targetFilesystemID        uint64
 	targetContentVerified     bool
 	verifiedTargetDigest      string
 	verifiedTargetBytes       int64
@@ -372,7 +375,16 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 
 	sourceProof := sourceNamespace.observation.proof
 	overlapsSourceRoot := false
-	if sourceProof.authenticatedNodeIdentity == targetObservation.AuthenticatedNodeIdentity {
+	if isComposedRecoverySource(sourceNamespace.observation.captured) {
+		envelope, decodeErr := backupsource.DecodeNamespaceEnvelope(sourceNamespace.observation.captured.namespaceEnvelope)
+		if decodeErr != nil || targetObservation.targetFilesystemID == 0 {
+			return RecoveryAuthorityObservation{}, ErrRecoveryTargetUnavailable
+		}
+		overlapsSourceRoot = composedNamespaceOverlaps(envelope.Evidence, targetObservation.CanonicalRoot, targetObservation.targetFilesystemID)
+		if overlapsSourceRoot {
+			return RecoveryAuthorityObservation{}, ErrRecoveryTargetChanged
+		}
+	} else if sourceProof.authenticatedNodeIdentity == targetObservation.AuthenticatedNodeIdentity {
 		overlapsSourceRoot = fileaccess.Contains(sourceProof.canonicalPath, targetObservation.CanonicalRoot) ||
 			fileaccess.Contains(targetObservation.CanonicalRoot, sourceProof.canonicalPath)
 	}
@@ -440,6 +452,23 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 	}, nil
 }
 
+func composedNamespaceOverlaps(evidence backupsource.NamespaceEvidence, targetRoot string, targetFilesystemID uint64) bool {
+	if !evidence.Valid() || targetFilesystemID == 0 || !filepath.IsAbs(targetRoot) || filepath.Clean(targetRoot) != targetRoot {
+		return true
+	}
+	for _, operand := range evidence.Operands {
+		if fileaccess.Contains(operand.Path, targetRoot) || fileaccess.Contains(targetRoot, operand.Path) {
+			return true
+		}
+		for _, id := range operand.FilesystemIDs {
+			if id == targetFilesystemID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (authority *RecoveryEligibilityAuthority) RevalidateRecoveryAuthorityTx(
 	ctx context.Context,
 	tx *gorm.DB,
@@ -468,8 +497,8 @@ func (authority *RecoveryEligibilityAuthority) RevalidateRecoveryAuthorityTx(
 	}
 	now := authority.now().UTC()
 	if now.IsZero() || now.Before(observation.observedAt.UTC()) || !now.Before(observation.expiresAt.UTC()) ||
-		!observation.binding.sourceAccessible || observation.binding.reservedBytes <= 0 ||
-		observation.binding.reservedInodes <= 0 || observation.binding.overlapsXirangRoot ||
+		!observation.binding.sourceAccessible || observation.binding.reservedBytes < 0 ||
+		observation.binding.reservedInodes < 0 || observation.binding.overlapsXirangRoot ||
 		observation.binding.overlapsSourceRoot || !observation.binding.findingDisposition.valid() ||
 		!recoveryEligibilityCapacityAvailable(
 			observation.binding.target.FreeBytes, binding.RequiredBytes, observation.binding.reservedBytes,
@@ -583,13 +612,20 @@ func validRecoveryEligibilitySource(
 		return false
 	}
 	proof := source.observation.proof
-	return proof.authenticatedNodeIdentity != "" && proof.nodeID > 0 && proof.nodeRevision != "" &&
-		proof.credentialRevision != "" && proof.taskRevision != "" && proof.producingTaskID > 0 &&
-		proof.repositoryBindingRevision == observation.RepositoryBindingRevision &&
-		proof.provenanceRevision == observation.ProvenanceRevision && proof.sourceRef == binding.SourceRef &&
-		filepath.IsAbs(proof.canonicalPath) && filepath.Clean(proof.canonicalPath) == proof.canonicalPath &&
-		proof.observationRevision != "" && !proof.observedAt.IsZero() &&
-		!proof.observedAt.UTC().After(now)
+	if proof.repositoryBindingRevision != observation.RepositoryBindingRevision ||
+		proof.provenanceRevision != observation.ProvenanceRevision || proof.sourceRef != binding.SourceRef ||
+		proof.producingTaskID == 0 || proof.observationRevision == "" || proof.observedAt.IsZero() || proof.observedAt.UTC().After(now) {
+		return false
+	}
+	if isComposedRecoverySource(source.observation.captured) {
+		return binding.TargetMode == TargetModeIsolated && proof.composedSource && proof.pointRevision > 0 &&
+			proof.producingTaskRunID > 0 && proof.authenticatedNodeIdentity == "" && proof.nodeID == 0 &&
+			proof.nodeRevision == "" && proof.credentialRevision == "" && proof.taskRevision == "" && proof.canonicalPath == ""
+	}
+	return !proof.composedSource && proof.pointRevision == 0 && proof.producingTaskRunID == 0 &&
+		proof.authenticatedNodeIdentity != "" && proof.nodeID > 0 && proof.nodeRevision != "" &&
+		proof.credentialRevision != "" && proof.taskRevision != "" &&
+		filepath.IsAbs(proof.canonicalPath) && filepath.Clean(proof.canonicalPath) == proof.canonicalPath
 }
 
 func validRecoveryEligibilitySourceNamespaceBinding(binding recoveryEligibilityBinding) bool {
@@ -601,15 +637,22 @@ func validRecoveryEligibilitySourceNamespaceBinding(binding recoveryEligibilityB
 	}
 	proof := namespace.observation.proof
 	captured := namespace.observation.captured
-	return proof.sourceRef == binding.authority.SourceRef && captured.sourceRef == binding.authority.SourceRef &&
-		proof.producingTaskID == captured.producingTaskID && proof.taskRevision == captured.taskRevision &&
+	if proof.sourceRef != binding.authority.SourceRef || captured.sourceRef != binding.authority.SourceRef ||
+		proof.producingTaskID != captured.producingTaskID || proof.repositoryBindingRevision != binding.source.RepositoryBindingRevision ||
+		proof.provenanceRevision != binding.source.ProvenanceRevision || captured.repositoryBindingRevision != binding.source.RepositoryBindingRevision ||
+		captured.provenanceRevision != binding.source.ProvenanceRevision || strings.TrimSpace(proof.observationRevision) == "" || proof.observedAt.IsZero() ||
+		proof.composedSource != captured.composedSource {
+		return false
+	}
+	if isComposedRecoverySource(captured) {
+		return binding.authority.TargetMode == TargetModeIsolated && proof.pointRevision == captured.pointRevision &&
+			proof.producingTaskRunID == captured.producingTaskRunID && proof.namespaceDigest == captured.namespaceDigest && proof.namespaceDigest != "" && proof.authenticatedNodeIdentity == "" &&
+			proof.canonicalPath == "" && proof.nodeID == 0 && proof.nodeRevision == "" &&
+			proof.credentialRevision == "" && proof.taskRevision == ""
+	}
+	return proof.pointRevision == 0 && proof.producingTaskRunID == 0 && proof.taskRevision == captured.taskRevision &&
 		proof.canonicalPath == captured.sourcePath && proof.nodeID == captured.nodeID &&
-		proof.nodeRevision == captured.nodeRevision && proof.credentialRevision == captured.credentialRevision &&
-		proof.repositoryBindingRevision == binding.source.RepositoryBindingRevision &&
-		proof.provenanceRevision == binding.source.ProvenanceRevision &&
-		captured.repositoryBindingRevision == binding.source.RepositoryBindingRevision &&
-		captured.provenanceRevision == binding.source.ProvenanceRevision &&
-		strings.TrimSpace(proof.observationRevision) != "" && !proof.observedAt.IsZero()
+		proof.nodeRevision == captured.nodeRevision && proof.credentialRevision == captured.credentialRevision
 }
 
 func validRecoveryEligibilitySecurity(
@@ -631,7 +674,7 @@ func validRecoveryEligibilityTargetRoot(
 		filepath.IsAbs(snapshot.Locator) && filepath.Clean(snapshot.Locator) == snapshot.Locator &&
 		snapshot.LocatorDigest == binding.RootLocatorDigest &&
 		snapshot.AuthorityRevision != "" && snapshot.RootObservationRevision != "" &&
-		snapshot.Policy.ReserveBytes > 0 && snapshot.Policy.ReserveInodes > 0 &&
+		snapshot.Policy.ReserveBytes >= 0 && snapshot.Policy.ReserveInodes >= 0 &&
 		snapshot.Policy.OverlapPolicyBinding != "" && snapshot.NodeRevision == binding.PreflightNodeRevision &&
 		snapshot.CredentialRevision == binding.CredentialScopeRevision
 }
@@ -667,7 +710,7 @@ func validRecoveryEligibilityTargetContent(binding RecoveryAuthorityBinding, obs
 }
 
 func recoveryEligibilityCapacityAvailable(available, required, reserved int64) bool {
-	return available >= 0 && required >= 0 && reserved > 0 && reserved <= available && required <= available-reserved
+	return available >= 0 && required >= 0 && reserved >= 0 && reserved <= available && required <= available-reserved
 }
 
 func recoveryEligibilityBindingDigest(binding recoveryEligibilityBinding) string {
@@ -697,6 +740,9 @@ func recoveryEligibilityBindingDigest(binding recoveryEligibilityBinding) string
 		strconv.Itoa(binding.source.RepositoryCapabilityRevision), strconv.Itoa(binding.source.CapabilityRevision),
 		binding.source.SourceAccessIdentity, binding.source.SourceFingerprint, binding.source.ManagedRootIdentity,
 		binding.source.RepositoryBindingRevision, binding.source.ProvenanceRevision,
+		strconv.FormatBool(proof.composedSource), strconv.FormatInt(proof.pointRevision, 10),
+		proof.namespaceDigest,
+		strconv.FormatUint(uint64(proof.producingTaskRunID), 10),
 		proof.authenticatedNodeIdentity, strconv.FormatUint(uint64(proof.nodeID), 10),
 		proof.nodeRevision, proof.credentialRevision, proof.taskRevision,
 		strconv.FormatUint(uint64(proof.producingTaskID), 10), proof.repositoryBindingRevision,
@@ -710,6 +756,7 @@ func recoveryEligibilityBindingDigest(binding recoveryEligibilityBinding) string
 		strconv.FormatInt(binding.targetRoot.Policy.ReserveInodes, 10), binding.targetRoot.Policy.OverlapPolicyBinding,
 		binding.targetRoot.NodeRevision, binding.targetRoot.CredentialRevision,
 		binding.target.AuthenticatedNodeIdentity, binding.target.NodeRevision, binding.target.CredentialRevision,
+		strconv.FormatUint(binding.target.targetFilesystemID, 10),
 		binding.target.RootRevision, binding.target.RootObservationRevision, binding.target.FilesystemRevision,
 		binding.target.TargetRevision, strconv.FormatInt(binding.target.FreeBytes, 10),
 		strconv.FormatInt(binding.target.FreeInodes, 10), binding.target.ObservedAt.UTC().Format(time.RFC3339Nano),

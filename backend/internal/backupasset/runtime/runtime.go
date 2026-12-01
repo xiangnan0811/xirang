@@ -208,6 +208,7 @@ type Runtime struct {
 	searchReady                   *atomic.Bool
 	contentBroker                 *content.Broker
 	contentAuthorizer             *runtimeContentAuthorizer
+	contentSession                content.DeliverySessionValidator
 	contentService                *contentDeliveryMux
 	exportDelivery                *managedExportDeliveryFacade
 	contentBudget                 *content.BudgetService
@@ -269,6 +270,7 @@ func (adapter *managedRecoverySourceNamespaceAdapter) ObserveRecoverySourceNames
 	return adapter.authority.ObserveRecoverySourceNamespace(ctx, recovery.RecoverySourceNamespaceRequest{
 		SourceRef:                 request.SourceRef,
 		ProducingTaskID:           request.ProducingTaskID,
+		ComposedSource:            request.ComposedSource,
 		RepositoryBindingRevision: request.RepositoryBindingRevision,
 		ProvenanceRevision:        request.ProvenanceRevision,
 	}, pinned)
@@ -1070,6 +1072,8 @@ func New(dependencies Dependencies) (*Runtime, error) {
 			if eligibilityErr != nil {
 				return nil, fmt.Errorf("build Recovery security eligibility authority: %w", eligibilityErr)
 			}
+			securityEligibility.composed = repositoryService
+			securityEligibility.ownership = catalogOwnership
 			targetRootEligibility, eligibilityErr := recovery.NewRecoveryEligibilityTargetRootAuthority(
 				recovery.RecoveryEligibilityTargetRootAuthorityDependencies{
 					Registry: dependencies.Settings, Revisions: nodeRevisions,
@@ -1306,7 +1310,8 @@ func New(dependencies Dependencies) (*Runtime, error) {
 		keyring: keyring, searchService: searchService, searchIndexer: searchIndexer, searchIngest: searchIngest,
 		searchWorker: searchWorker, overlayService: overlayService, searchReady: searchReady,
 		contentBroker: contentBroker, contentAuthorizer: contentAuthorizer, contentService: contentService, exportDelivery: exportDeliveryFacade,
-		contentBudget: contentBudget, contentAudit: contentAudit,
+		contentSession: contentSession,
+		contentBudget:  contentBudget, contentAudit: contentAudit,
 		contentReconciler: contentReconciler, contentReady: contentReady, contentManager: contentManager,
 		exportManager: exportManager, recoveryManager: recoveryManager,
 		recoverySourceNamespace: recoverySourceNamespace,

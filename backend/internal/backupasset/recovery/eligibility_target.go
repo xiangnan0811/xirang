@@ -214,7 +214,7 @@ func recoveryEligibilityTargetRootSnapshotValid(snapshot RecoveryEligibilityTarg
 	return err == nil && digest == snapshot.LocatorDigest &&
 		validOpaqueRevision(snapshot.AuthorityRevision) &&
 		validOpaqueRevision(snapshot.RootObservationRevision) &&
-		snapshot.Policy.ReserveBytes > 0 && snapshot.Policy.ReserveInodes > 0 &&
+		snapshot.Policy.ReserveBytes >= 0 && snapshot.Policy.ReserveInodes >= 0 &&
 		validOpaqueRevision(snapshot.Policy.OverlapPolicyBinding) &&
 		validOpaqueRevision(snapshot.NodeRevision) && validOpaqueRevision(snapshot.CredentialRevision)
 }
@@ -509,7 +509,8 @@ func (observer *recoveryEligibilityTargetObserver) ObserveRecoveryEligibilityTar
 	}
 	return RecoveryEligibilityTargetObservation{
 		AuthenticatedNodeIdentity: expectedIdentity, CanonicalRoot: second.canonicalRoot,
-		NodeRevision: request.TargetRoot.NodeRevision, CredentialRevision: request.TargetRoot.CredentialRevision,
+		targetFilesystemID: second.filesystemID,
+		NodeRevision:       request.TargetRoot.NodeRevision, CredentialRevision: request.TargetRoot.CredentialRevision,
 		RootRevision: second.rootRevision, RootObservationRevision: second.rootRevision,
 		FilesystemRevision: second.filesystemRevision, TargetRevision: second.targetRevision,
 		FreeBytes: second.freeBytes, FreeInodes: second.freeInodes,
@@ -1001,6 +1002,7 @@ type recoveryEligibilityTargetState struct {
 	canonicalRoot      string
 	rootRevision       string
 	filesystemRevision string
+	filesystemID       uint64
 	targetRevision     string
 	targetPathIdentity string
 	freeBytes          int64
@@ -1010,7 +1012,7 @@ type recoveryEligibilityTargetState struct {
 
 func (state recoveryEligibilityTargetState) sameStableIdentity(other recoveryEligibilityTargetState) bool {
 	return state.canonicalRoot == other.canonicalRoot && state.rootRevision == other.rootRevision &&
-		state.filesystemRevision == other.filesystemRevision && state.targetRevision == other.targetRevision &&
+		state.filesystemRevision == other.filesystemRevision && state.filesystemID == other.filesystemID && state.targetRevision == other.targetRevision &&
 		state.targetPathIdentity == other.targetPathIdentity && state.overlapsXirangRoot == other.overlapsXirangRoot
 }
 
@@ -1088,6 +1090,7 @@ func observeRecoveryEligibilityTargetState(
 	}
 	return recoveryEligibilityTargetState{
 		canonicalRoot: canonicalRoot, rootRevision: rootRevision,
+		filesystemID:       rootVFS.Fsid,
 		filesystemRevision: filesystemRevision, targetRevision: targetRevision, targetPathIdentity: targetPathIdentity,
 		freeBytes: freeBytes, freeInodes: int64(rootVFS.Favail), overlapsXirangRoot: overlaps,
 	}, nil

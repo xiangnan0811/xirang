@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/rsyncconfinement"
 
 	"golang.org/x/sys/unix"
@@ -29,8 +30,29 @@ const rsyncTreeCommandProfileVersion = 1
 // profile supports a local source; remote transport construction is added with
 // the task-execution boundary, not as a free-form source string here.
 type RsyncTreeCommandSource struct {
-	LocalPath string                 `json:"-"`
-	Remote    *RsyncTreeRemoteSource `json:"-"`
+	LocalPath     string                 `json:"-"`
+	Remote        *RsyncTreeRemoteSource `json:"-"`
+	preparedLocal bool
+}
+
+// NewRsyncPreparedLocalSource accepts only an executor-owned completed tree.
+// The command runner pins exactly this directory as a read-only operand.
+func NewRsyncPreparedLocalSource(path string) (RsyncTreeCommandSource, error) {
+	clean, err := normalizedRsyncTreeDirectory(path, false)
+	if err != nil || clean != path {
+		return RsyncTreeCommandSource{}, fmt.Errorf("%w: invalid prepared Rsync source", backupasset.ErrInvalidState)
+	}
+	root, err := backupsource.WorkspaceRoot()
+	if err != nil {
+		return RsyncTreeCommandSource{}, fmt.Errorf("%w: prepared Rsync workspace unavailable", backupasset.ErrInvalidState)
+	}
+	runRoot := filepath.Dir(clean)
+	canonical, err := filepath.EvalSymlinks(clean)
+	if err != nil || canonical != clean || filepath.Dir(runRoot) != root || filepath.Base(clean) != "tree" ||
+		!backupsource.IsWorkspaceName(filepath.Base(runRoot)) {
+		return RsyncTreeCommandSource{}, fmt.Errorf("%w: prepared Rsync source is outside its workspace", backupasset.ErrInvalidState)
+	}
+	return RsyncTreeCommandSource{LocalPath: clean, preparedLocal: true}, nil
 }
 
 type RsyncTreeHostKeyMode string
@@ -76,6 +98,7 @@ type RsyncTreeCommand struct {
 	localSource      string
 	localTarget      string
 	runtimeReadPaths []string
+	trustedSource    bool
 	trustedTarget    bool
 }
 
@@ -154,6 +177,7 @@ func (runner *localRsyncTreeProcessRunner) RunWithProgress(ctx context.Context, 
 		LocalSource:        command.localSource,
 		LocalTarget:        command.localTarget,
 		RuntimeReadPaths:   append([]string(nil), command.runtimeReadPaths...),
+		TrustedLocalSource: command.trustedSource,
 		TrustedLocalTarget: command.trustedTarget,
 	})
 	if err != nil {
@@ -494,6 +518,7 @@ func BuildRsyncTreeCommand(input RsyncTreeCommandInput) (RsyncTreeCommand, error
 		localSource:      localSource,
 		localTarget:      stagingTree,
 		runtimeReadPaths: uniqueRsyncTreePaths(runtimeReadPaths),
+		trustedSource:    input.Source.preparedLocal,
 		trustedTarget:    true,
 	}, nil
 }
@@ -689,7 +714,7 @@ func (strategy *rsyncTreePublicationStrategy) Prepare(ctx context.Context, reque
 	if err != nil {
 		return PreparedPublication{}, err
 	}
-	tree, err := openRsyncManagedTree(input.ManagedRoot)
+	tree, err := openRsyncManagedTreeForAttempt(input.ManagedRoot, attempt)
 	if err != nil {
 		return PreparedPublication{}, err
 	}
@@ -770,7 +795,7 @@ func repairRsyncHardlinkPublication(ctx context.Context, attempt RsyncTreeAttemp
 	if state == nil || state.parentBefore == nil {
 		return fmt.Errorf("%w: managed Rsync hardlink parent evidence missing", errRsyncManagedTreeUnsafe)
 	}
-	tree, err := openRsyncManagedTree(state.input.ManagedRoot)
+	tree, err := openRsyncManagedTreeForAttempt(state.input.ManagedRoot, attempt)
 	if err != nil {
 		return err
 	}
@@ -864,7 +889,7 @@ func (strategy *rsyncTreePublicationStrategy) VerifyOrBuildManifest(ctx context.
 	if !validRsyncTreeManifestLimits(limits) {
 		return ManifestResult{}, fmt.Errorf("%w: invalid managed Rsync verification limits", backupasset.ErrInvalidState)
 	}
-	tree, err := openRsyncManagedTree(state.input.ManagedRoot)
+	tree, err := openRsyncManagedTreeForAttempt(state.input.ManagedRoot, attempt)
 	if err != nil {
 		return ManifestResult{}, err
 	}
@@ -922,7 +947,7 @@ func (strategy *rsyncTreePublicationStrategy) Reconcile(ctx context.Context, req
 	if err != nil {
 		return PublicationReconcileResult{}, err
 	}
-	tree, err := openRsyncManagedTree(input.ManagedRoot)
+	tree, err := openRsyncManagedTreeForAttempt(input.ManagedRoot, attempt)
 	if err != nil {
 		return PublicationReconcileResult{}, err
 	}
@@ -1102,7 +1127,7 @@ func (strategy *rsyncTreePublicationStrategy) commit(ctx context.Context, attemp
 	if now.IsZero() || !now.Before(attempt.PointDeadlineAt) {
 		return RsyncTreeCommitV1{}, fmt.Errorf("%w: managed Rsync point deadline elapsed", backupasset.ErrInvalidState)
 	}
-	tree, err := openRsyncManagedTree(state.input.ManagedRoot)
+	tree, err := openRsyncManagedTreeForAttempt(state.input.ManagedRoot, attempt)
 	if err != nil {
 		return RsyncTreeCommitV1{}, err
 	}
@@ -1208,6 +1233,13 @@ func equalRsyncTreePublicationInput(left, right RsyncTreePublicationInput) bool 
 	return *left.Source.Remote == *right.Source.Remote
 }
 
+func openRsyncManagedTreeForAttempt(root string, attempt RsyncTreeAttemptV1) (*rsyncManagedTree, error) {
+	if attempt.RootIdentityScheme != "" {
+		return openRsyncManagedTreeReadOnly(root)
+	}
+	return openRsyncManagedTree(root)
+}
+
 func validateRsyncTreeManagedRoot(tree *rsyncManagedTree, attempt RsyncTreeAttemptV1) error {
 	if err := tree.VerifyRootIdentity(); err != nil {
 		return err
@@ -1216,7 +1248,16 @@ func validateRsyncTreeManagedRoot(tree *rsyncManagedTree, attempt RsyncTreeAttem
 	if err != nil {
 		return err
 	}
-	if markerDigest := rsyncTreeDigest(marker); markerDigest != attempt.RepositoryMarkerDigest || tree.identityDigest(markerDigest) != attempt.ManagedRootIdentityDigest {
+	markerDigest := rsyncTreeDigest(marker)
+	identity := tree.identityDigest(markerDigest)
+	switch attempt.RootIdentityScheme {
+	case "":
+	case RsyncRootIdentityDurableV1:
+		identity = tree.durableIdentityDigest(markerDigest)
+	default:
+		return fmt.Errorf("%w: unsupported managed Rsync root identity scheme", backupasset.ErrInvalidState)
+	}
+	if markerDigest != attempt.RepositoryMarkerDigest || identity != attempt.ManagedRootIdentityDigest {
 		return fmt.Errorf("%w: managed Rsync root identity changed", backupasset.ErrConflict)
 	}
 	return nil

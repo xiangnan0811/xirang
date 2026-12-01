@@ -227,6 +227,24 @@ describe("config api", () => {
     expect(encoded).not.toContain("SELECT secret");
   });
 
+  it("recognizes composed task warning codes", () => {
+    const result = mapConfigImportResult({
+      rejected: 2,
+      warnings: [
+        { entity: "tasks", index: 0, name: "nightly-db", code: "composed_credential_unavailable", detail: "RAW_CREDENTIAL" },
+        { entity: "tasks", index: 1, code: "composed_rebind_required" },
+        { entity: "tasks", index: 2, code: "composed_existing_binding" },
+      ],
+    });
+
+    expect(result.warnings).toEqual([
+      { entity: "tasks", index: 0, name: "nightly-db", code: "composed_credential_unavailable" },
+      { entity: "tasks", index: 1, code: "composed_rebind_required" },
+      { entity: "tasks", index: 2, code: "composed_existing_binding" },
+    ]);
+    expect(JSON.stringify(result)).not.toContain("RAW_CREDENTIAL");
+  });
+
   it("caps mapped warnings and ignores unsafe count types", () => {
     const warnings = Array.from({ length: 101 }, (_, index) => ({
       entity: "tasks",

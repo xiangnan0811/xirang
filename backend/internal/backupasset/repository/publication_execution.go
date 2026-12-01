@@ -14,6 +14,7 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/sshutil"
 
@@ -147,6 +148,10 @@ func (service *PublicationService) Prepare(ctx context.Context, run publication.
 }
 
 func (service *PublicationService) prepareDisabled(ctx context.Context, run publication.Run, token publication.AdmissionToken) (publication.Execution, error) {
+	if run.Task.ExecutorType == backupsource.ExecutorType {
+		_ = token.Close()
+		return nil, fmt.Errorf("%w: composed backup requires managed publication", backupasset.ErrCapabilityUnavailable)
+	}
 	legacyAllowed, err := service.history.legacyFallbackAllowed(ctx, run.Task)
 	if err != nil {
 		_ = token.Close()

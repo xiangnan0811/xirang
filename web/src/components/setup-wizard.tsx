@@ -122,12 +122,18 @@ export function SetupWizard() {
   const [completing, setCompleting] = useState(false);
   const dialogContentRef = useRef<HTMLDivElement | null>(null);
 
-  // 首次登录延迟弹出
+  // 首次登录延迟弹出；用户已打开其他对话框时不叠加在其上，等它关闭后再弹出。
   useEffect(() => {
-    if (!wizardState.completed && !wizardState.dismissed) {
-      const timer = setTimeout(() => setShowDialog(true), 600);
-      return () => clearTimeout(timer);
-    }
+    if (wizardState.completed || wizardState.dismissed) return;
+    const openWhenUnobstructed = () => {
+      if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) {
+        timer = setTimeout(openWhenUnobstructed, 1000);
+        return;
+      }
+      setShowDialog(true);
+    };
+    let timer = setTimeout(openWhenUnobstructed, 600);
+    return () => clearTimeout(timer);
   }, [wizardState.completed, wizardState.dismissed]);
 
   /* ---- 派生状态 ---- */

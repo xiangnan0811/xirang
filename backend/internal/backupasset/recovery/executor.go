@@ -530,6 +530,33 @@ func (coordinator *WorkerCoordinator) executeOrdinaryOperation(
 		if !execution.hasEntry {
 			return result, ErrRecoveryWorkerFenceLost
 		}
+		if execution.structural.Kind != "" {
+			structuralTarget, ok := coordinator.target.(TargetStructuralPort)
+			if !ok || !execution.handoff.composed {
+				return result, ErrRecoveryWorkerFenceLost
+			}
+			var writeResult TargetWriteResult
+			var writeErr error
+			switch execution.structural.Kind {
+			case TargetEntryDirectory:
+				writeResult, writeErr = structuralTarget.CreateStructuralDirectory(ctx, writePermit, CreateTargetDirectoryRequest{Object: execution.handoff.object, Mode: 0o700})
+			case TargetEntrySymlink:
+				writeResult, writeErr = structuralTarget.CreateSymlink(ctx, writePermit, CreateTargetSymlinkRequest{Object: execution.handoff.object, LinkTarget: execution.structural.LinkTarget})
+			default:
+				return result, ErrRecoveryWorkerFenceLost
+			}
+			if writeErr != nil {
+				result.writeCallFailed = true
+				result.unresolvedCategory = UnresolvedOperationWriteResultInvalid
+				return result, errOrdinaryRemoteOutcomeUnresolved
+			}
+			result.writeResult, result.writeResultReturned = writeResult, true
+			if writeResult.BytesWritten != 0 || writeResult.IdentityDigest != execution.entry.ExpectedDigest || !validOpaqueRevision(writeResult.TargetRevision) {
+				result.unresolvedCategory = UnresolvedOperationWriteResultInvalid
+				return result, errOrdinaryRemoteOutcomeUnresolved
+			}
+			break
+		}
 		stream, err := source.OpenDeclaredRegular(ctx, execution.entry)
 		if err != nil {
 			result.sourceOpenErr = err
@@ -686,9 +713,17 @@ func (coordinator *WorkerCoordinator) executeOrdinaryOperation(
 	if err != nil {
 		return result, ErrRecoveryWorkerFenceLost
 	}
-	observation, err := coordinator.target.Verify(
-		ctx, verifyPermit, execution.handoff.object, cloneTargetVerifyExpectation(execution.handoff.expectation),
-	)
+	var observation TargetVerifyObservation
+	if execution.structural.Kind != "" {
+		structuralTarget, ok := coordinator.target.(TargetStructuralPort)
+		if !ok {
+			return result, ErrRecoveryWorkerFenceLost
+		}
+		verifyPermit = issueTargetStructuralVerifyPermit(verifyPermit, execution.structural)
+		observation, err = structuralTarget.VerifyStructural(ctx, verifyPermit, execution.handoff.object, execution.structural)
+	} else {
+		observation, err = coordinator.target.Verify(ctx, verifyPermit, execution.handoff.object, cloneTargetVerifyExpectation(execution.handoff.expectation))
+	}
 	if err != nil {
 		if execution.handoff.operation.Kind == RecoveryOperationDelete &&
 			deleteAuthorityConsumed {
@@ -814,15 +849,18 @@ func (coordinator *WorkerCoordinator) tryProjectCompletedOperationSourceFailure(
 }
 
 type ordinaryOperationExecution struct {
-	handoff  interruptedOperationHandoff
-	entry    provider.RestoreEntry
-	hasEntry bool
+	handoff    interruptedOperationHandoff
+	entry      provider.RestoreEntry
+	structural TargetStructuralExpectation
+	hasEntry   bool
 }
 
 func validateOrdinaryOperationExecutionHandoff(handoff interruptedOperationHandoff) error {
 	switch handoff.operation.Kind {
 	case RecoveryOperationCreate, RecoveryOperationOverwrite, RecoveryOperationSkip:
-		if handoff.operation.DisplayClass != RecoveryDisplayClassRegular ||
+		structural := handoff.operation.DisplayClass == RecoveryDisplayClassDirectory || handoff.operation.DisplayClass == RecoveryDisplayClassLink
+		structuralCreate := handoff.composed && structural && TargetMode(handoff.job.TargetMode) == TargetModeIsolated && handoff.operation.Kind == RecoveryOperationCreate
+		if (handoff.operation.DisplayClass != RecoveryDisplayClassRegular && !structuralCreate) ||
 			handoff.operation.Source.AssetRef == nil || handoff.item.PlanItemID == nil {
 			return ErrRecoveryWorkerFenceLost
 		}
@@ -846,6 +884,8 @@ type ordinarySourceDeclaration struct {
 	jobItemID                  string
 	operationKind              RecoveryOperationKind
 	targetPathDigest           string
+	targetRelativeLocator      string
+	displayClass               RecoveryDisplayClass
 	expectedPostIdentityDigest string
 	expectedPostBytes          int64
 	expectedPriorBytes         int64
@@ -862,11 +902,13 @@ type ordinarySourceDeclarationSnapshot struct {
 	pendingJobItemIDs    []string
 	operationItemDigests []string
 	pristine             bool
+	composed             bool
 }
 
 type ordinarySourceMaterializedEntry struct {
 	declaration ordinarySourceDeclaration
 	entry       provider.RestoreEntry
+	structural  TargetStructuralExpectation
 }
 
 type ordinarySourceMaterialization struct {
@@ -902,6 +944,9 @@ func (coordinator *WorkerCoordinator) materializeOrdinarySourceDeclarations(
 	requested := make([]provider.RestoreEntry, len(snapshot.declarations))
 	for index := range snapshot.declarations {
 		requested[index] = snapshot.declarations[index].entry
+	}
+	if snapshot.composed {
+		return materializeComposedSourceDeclarations(ctx, source, snapshot, requested)
 	}
 	materializedEntries, err := source.MaterializeDeclaredEntries(ctx, requested)
 	if err != nil {
@@ -1211,6 +1256,15 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 		if err != nil {
 			return ErrRecoveryWorkerFenceLost
 		}
+		var point struct {
+			ComposedSource bool `gorm:"column:composed_source"`
+		}
+		loaded = tx.WithContext(ctx).Table("recovery_points").Select("composed_source").
+			Where("id = ? AND repository_id = ?", plan.RecoveryPointID, plan.RepositoryID).Limit(1).Find(&point)
+		if loaded.Error != nil || loaded.RowsAffected != 1 {
+			return ErrRecoverySourceChanged
+		}
+		composed := point.ComposedSource && TargetMode(plan.TargetMode) == TargetModeIsolated
 		var planItems []model.BackupAssetRecoveryPlanItem
 		loaded = tx.WithContext(ctx).Clauses(lock).
 			Where("plan_id = ?", plan.ID).Order("ordinal ASC, id ASC").Find(&planItems)
@@ -1234,7 +1288,7 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			if !validOpaqueID(planItem.ID) || planItem.PlanID != plan.ID || planItem.Ordinal != ordinal ||
 				planItem.RecoveryPointID != plan.RecoveryPointID ||
 				planItem.CatalogGenerationID != plan.CatalogGenerationID ||
-				planItem.EntryType != string(backupasset.CatalogEntryFile) ||
+				(!composed && planItem.EntryType != string(backupasset.CatalogEntryFile)) ||
 				backupasset.ValidateAssetRef(ref) != nil || !validDigest(planItem.RelativePathDigest) {
 				return ErrRecoveryWorkerFenceLost
 			}
@@ -1261,7 +1315,7 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 		catalogEntryByID := make(map[string]model.CatalogEntry, len(catalogEntries))
 		for _, entry := range catalogEntries {
 			if entry.GenerationID != plan.CatalogGenerationID || entry.RecoveryPointID != plan.RecoveryPointID ||
-				entry.EntryType != string(backupasset.CatalogEntryFile) || entry.Size < 0 {
+				(!composed && entry.EntryType != string(backupasset.CatalogEntryFile)) || entry.Size < 0 {
 				return ErrRecoverySourceChanged
 			}
 			if _, duplicate := catalogEntryByID[entry.EntryID]; duplicate {
@@ -1291,14 +1345,14 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 				operationRow.sourceEntryID != planItem.EntryID ||
 				*operationRow.operation.Source.AssetRef != (backupasset.AssetRef{
 					RecoveryPointID: planItem.RecoveryPointID, EntryID: planItem.EntryID,
-				}) || operationRow.operation.DisplayClass != RecoveryDisplayClassRegular {
+				}) || (!composed && operationRow.operation.DisplayClass != RecoveryDisplayClassRegular) {
 				return ErrRecoveryWorkerFenceLost
 			}
 			catalogEntry, found := catalogEntryByID[planItem.EntryID]
 			if !found || catalogEntry.EntryType != planItem.EntryType {
 				return ErrRecoverySourceChanged
 			}
-			if item.Outcome == "" && item.FailureCategory == "" &&
+			if item.Outcome == "" && item.FailureCategory == "" && (!composed || planItem.EntryType == string(backupasset.CatalogEntryFile)) &&
 				!ordinarySourceCatalogSizeMatchesFrozenOperation(
 					operationRow.operation.Kind, catalogEntry.Size, item.ExpectedPostBytes, item.EstimatedBytes,
 				) {
@@ -1309,9 +1363,12 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 					RecoveryPointID: planItem.RecoveryPointID,
 					EntryID:         planItem.EntryID,
 				},
-				Type:               backupasset.CatalogEntryFile,
+				Type:               backupasset.CatalogEntryType(planItem.EntryType),
 				ExpectedSize:       catalogEntry.Size,
 				TargetObjectDigest: planItem.RelativePathDigest,
+			}
+			if composed && entry.Type != backupasset.CatalogEntryFile {
+				entry.ExpectedSize = 0
 			}
 			if _, duplicate := declarationByPlanItem[planItem.ID]; duplicate {
 				return ErrRecoveryWorkerFenceLost
@@ -1319,6 +1376,8 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			declarationByPlanItem[planItem.ID] = ordinarySourceDeclaration{
 				entry: entry, planItemID: planItem.ID, jobItemID: item.ID,
 				operationKind: operationRow.operation.Kind, targetPathDigest: operationRow.operation.TargetPathDigest,
+				targetRelativeLocator:      operationRow.operation.TargetRelativeLocator,
+				displayClass:               operationRow.operation.DisplayClass,
 				expectedPostIdentityDigest: item.ExpectedPostIdentityDigest,
 				expectedPostBytes:          item.ExpectedPostBytes,
 				expectedPriorBytes:         item.ExpectedPriorBytes,
@@ -1336,6 +1395,12 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 		if TargetMode(job.TargetMode) == TargetModeInPlace {
 			if err := forEachInPlaceExecutionOrdinal(operationRows, appendPending); err != nil {
 				return err
+			}
+		} else if composed {
+			for _, index := range composedExecutionOrdinals(operationRows) {
+				if err := appendPending(index); err != nil {
+					return err
+				}
 			}
 		} else {
 			for index := range jobItems {
@@ -1378,6 +1443,7 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			targetChainRevision: job.TargetChainRevision,
 			declarations:        declarations, pendingJobItemIDs: pendingJobItemIDs,
 			operationItemDigests: operationItemDigests,
+			composed:             composed,
 			pristine:             !attempt.MutationArmed && len(pendingJobItemIDs) == len(jobItems),
 		}
 		return nil
@@ -1462,7 +1528,7 @@ func validateOrdinarySourceDeclarationSnapshot(
 	current ordinarySourceDeclarationSnapshot,
 ) error {
 	if frozen.jobID != current.jobID || frozen.planID != current.planID ||
-		frozen.recoveryPointID != current.recoveryPointID ||
+		frozen.recoveryPointID != current.recoveryPointID || frozen.composed != current.composed ||
 		frozen.targetChainRevision != current.targetChainRevision ||
 		len(frozen.operationItemDigests) != len(current.operationItemDigests) ||
 		len(frozen.pendingJobItemIDs) != len(current.pendingJobItemIDs) ||
@@ -1483,7 +1549,7 @@ func validateOrdinarySourceDeclarationSnapshot(
 		before := frozen.declarations[index]
 		after := current.declarations[index]
 		if before.planItemID != after.planItemID || before.jobItemID != after.jobItemID ||
-			before.operationKind != after.operationKind || before.targetPathDigest != after.targetPathDigest ||
+			before.operationKind != after.operationKind || before.targetPathDigest != after.targetPathDigest || before.targetRelativeLocator != after.targetRelativeLocator || before.displayClass != after.displayClass ||
 			before.expectedPostIdentityDigest != after.expectedPostIdentityDigest ||
 			before.expectedPostBytes != after.expectedPostBytes || before.expectedPriorBytes != after.expectedPriorBytes ||
 			before.estimatedBytes != after.estimatedBytes || before.jobItemDigest != after.jobItemDigest {
@@ -1551,6 +1617,8 @@ func attachOrdinarySourceMaterialization(
 			}
 			attached[planItemID] = struct{}{}
 			execution.entry = cached.entry
+			execution.structural = cached.structural
+			execution.handoff.structural = cached.structural
 			execution.hasEntry = true
 		case RecoveryOperationDelete:
 			if execution.handoff.item.PlanItemID != nil {
@@ -1630,7 +1698,7 @@ func (coordinator *WorkerCoordinator) ordinaryItemWritePermit(
 	}
 	if operation.Kind == RecoveryOperationCreate || operation.Kind == RecoveryOperationOverwrite {
 		if operation.Source.Kind != RecoveryOperationSourceAssetRef ||
-			operation.Source.AssetRef == nil || operation.DisplayClass != RecoveryDisplayClassRegular ||
+			operation.Source.AssetRef == nil || (operation.DisplayClass != RecoveryDisplayClassRegular && !handoff.composed) ||
 			!operation.ExpectedPrior.valid() || !operation.validExpectedPostFacts() {
 			return TargetWritePermit{}, ErrRecoveryWorkerFenceLost
 		}
@@ -1653,7 +1721,9 @@ func (coordinator *WorkerCoordinator) ordinaryItemWritePermit(
 			expectedPriorBytes: operation.ExpectedPriorBytes,
 			expectedDigest:     operation.ExpectedPostIdentityDigest,
 			expectedBytes:      operation.ExpectedPostBytes,
-			artifacts:          handoff.overwriteArtifacts,
+			structuralKind:     handoff.structural.Kind, structuralLinkTarget: handoff.structural.LinkTarget,
+			composed:  handoff.structural.Kind != "" && handoff.composed,
+			artifacts: handoff.overwriteArtifacts,
 		})
 		if permit.itemProof == nil {
 			return TargetWritePermit{}, ErrRecoveryWorkerFenceLost

@@ -2048,6 +2048,59 @@ func TestRecoveryAuthorizationRetryTakesFreshAuthorityObservationBeforeEveryMuta
 	}
 }
 
+func TestRecoveryJobItemPersistsZeroAndSentinelBytesWithProductionSchema(t *testing.T) {
+	fixture := newAuthorizationReceiptSQLiteMigrationServiceFixture(t, AuthorizationReceiptExecute, false, true)
+	result, err := fixture.service.Authorize(context.Background(), fixture.request)
+	if err != nil {
+		t.Fatalf("execute recovery: %v", err)
+	}
+	var original model.BackupAssetRecoveryJobItem
+	if err := fixture.db.Where("job_id = ?", result.JobID).Take(&original).Error; err != nil {
+		t.Fatalf("load job item: %v", err)
+	}
+
+	for _, testCase := range []struct {
+		name       string
+		kind       string
+		postBytes  int64
+		priorBytes int64
+	}{
+		{name: "create empty", kind: "create", postBytes: 0, priorBytes: -1},
+		{name: "overwrite empty", kind: "overwrite", postBytes: 0, priorBytes: 0},
+		{name: "skip empty", kind: "skip", postBytes: -1, priorBytes: 0},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			tx := fixture.db.Begin()
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			defer tx.Rollback()
+			if err := tx.Delete(&original).Error; err != nil {
+				t.Fatalf("remove fixture item: %v", err)
+			}
+			item := original
+			item.OperationKind = testCase.kind
+			item.ExpectedPostBytes = testCase.postBytes
+			item.ExpectedPriorBytes = testCase.priorBytes
+			if testCase.kind != "create" {
+				item.ExpectedPriorKind = "present"
+				item.ExpectedPriorDigest = item.ExpectedPostIdentityDigest
+			}
+			if err := tx.Create(&item).Error; err != nil {
+				t.Fatalf("persist job item: %v", err)
+			}
+			var persisted model.BackupAssetRecoveryJobItem
+			if err := tx.Where("id = ?", item.ID).Take(&persisted).Error; err != nil {
+				t.Fatalf("reload job item: %v", err)
+			}
+			if persisted.ExpectedPostBytes != testCase.postBytes || persisted.ExpectedPriorBytes != testCase.priorBytes {
+				t.Fatalf("persisted bytes = (%d, %d), want (%d, %d)",
+					persisted.ExpectedPostBytes, persisted.ExpectedPriorBytes, testCase.postBytes, testCase.priorBytes)
+			}
+		})
+	}
+}
+
 func TestRecoveryAuthorizationReceiptExecutePersistsExactOperationRows(t *testing.T) {
 	fixture := newAuthorizationReceiptServiceFixture(t, AuthorizationReceiptDeleteAuthorize)
 

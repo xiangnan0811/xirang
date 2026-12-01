@@ -48,7 +48,7 @@ import type {
   RecoveryPointEvidence,
   SavedAssetSearch,
 } from "@/types/domain";
-import type { BackupAssetSort } from "@/lib/api/backup-assets-api";
+import type { BackupAssetSort, ListBackupAssetsOptions } from "@/lib/api/backup-assets-api";
 import type {
   BackupContentExactPreviewTicketInput,
   BackupContentSafePreviewTicketInput,
@@ -68,6 +68,13 @@ import {
   type BackupAssetsScope,
 } from "./backup-assets-route-state";
 import { selectBackupAssetExactPreviewProduct } from "./asset-preview-model";
+import {
+  composedScopeRequestKey,
+  projectComposedSourceRows,
+  useComposedSourceFilter,
+  type ComposedSourceFilter,
+  type ComposedSourceLocation,
+} from "./use-composed-source-filter";
 
 export const BACKUP_ASSETS_REQUEST_CHANNELS = [
   "repositories",
@@ -227,6 +234,8 @@ export interface BackupAssetsController {
     recent: BackupAssetsCollectionResource<BackupAssetRecentAccess>;
   };
   semanticIssue: BackupAssetsSemanticIssue | null;
+  /** Source inventory and filter of a composed recovery point; inert for other points. */
+  composedSources: ComposedSourceFilter;
   filterIssue: BackupAssetsFilterIssue | null;
   overlayError?: BackupAssetsUIError;
   canRetryPreview: boolean;
@@ -271,6 +280,8 @@ export interface UseBackupAssetsStateOptions {
   totpEnabled?: boolean;
   authTransitioning?: boolean;
   onRouteRepair?: (repair: BackupAssetsSemanticIssue) => void;
+  /** Moves the route to a selected or re-resolved composed source output. */
+  onSourceNavigate?: (location: ComposedSourceLocation, options: { replace: boolean }) => void;
 }
 
 export interface BackupAssetsSemanticIssue {
@@ -348,6 +359,7 @@ export function useBackupAssetsState({
   totpEnabled,
   authTransitioning = false,
   onRouteRepair,
+  onSourceNavigate,
 }: UseBackupAssetsStateOptions): BackupAssetsController {
   const [state, dispatch] = useReducer(backupAssetsReducer, route, createInitialBackupAssetsState);
   const [repositories, setRepositories] = useState<
@@ -418,8 +430,10 @@ export function useBackupAssetsState({
   const routeRepairRef = useRef(onRouteRepair);
   const shared = useContext(SharedContext);
   const refreshGeneration = refreshVersion ?? shared?.refreshVersion ?? 0;
+  const [pointReloadNonce, setPointReloadNonce] = useState(0);
+  const driftReloadedGenerationRef = useRef<string | null>(null);
   const expectedRecoveryPointLoadKey = token && route.recoveryPointId
-    ? `${refreshGeneration}:${route.recoveryPointId}`
+    ? `${refreshGeneration}:${pointReloadNonce}:${route.recoveryPointId}`
     : null;
   const recoveryPointMatchesRefresh = recoveryPointLoadKey === expectedRecoveryPointLoadKey;
   const selectedRecoveryPoint =
@@ -433,6 +447,27 @@ export function useBackupAssetsState({
       : recoveryPointMatchesRefresh
         ? recoveryPointContext.status
         : "loading";
+  // A 409 on a generation-bound read reloads the exact point once per drifted generation.
+  const handleGenerationDrift = useCallback((generationId: string) => {
+    if (driftReloadedGenerationRef.current === generationId) return;
+    driftReloadedGenerationRef.current = generationId;
+    setPointReloadNonce((nonce) => nonce + 1);
+  }, []);
+  const composedSources = useComposedSourceFilter({
+    token,
+    authTransitioning,
+    view: route.view,
+    routeRecoveryPointId: route.recoveryPointId,
+    routeParentEntryId: route.parentEntryId,
+    point: selectedRecoveryPoint,
+    pointLoading: derivedRecoveryPointStatus === "loading",
+    onNavigate: onSourceNavigate,
+    onGenerationDrift: handleGenerationDrift,
+  });
+  const sourceScopeRef = useRef(composedSources.scope);
+  sourceScopeRef.current = composedSources.scope;
+  const sourceScopeKey = composedScopeRequestKey(composedSources.scope);
+  const leaveComposedScope = composedSources.leaveIfOutside;
   const submittedQueryRef = useRef(state.submittedSearchQuery);
   const searchDraftRef = useRef(state.searchDraft);
   selectionGenerationRef.current = state.selectionGeneration;
@@ -521,7 +556,7 @@ export function useBackupAssetsState({
 
   useEffect(() => {
     const recoveryPointId = route.recoveryPointId;
-    const loadKey = token && recoveryPointId ? `${refreshGeneration}:${recoveryPointId}` : null;
+    const loadKey = token && recoveryPointId ? `${refreshGeneration}:${pointReloadNonce}:${recoveryPointId}` : null;
     if (!token || !recoveryPointId) {
       abort("recoveryPoint");
       setRecoveryPointContext(emptyValueResource());
@@ -610,7 +645,7 @@ export function useBackupAssetsState({
         }
       }
     );
-  }, [abort, refreshGeneration, route.recoveryPointId, route.repositoryId, route.taskId, runLatest, token]);
+  }, [abort, pointReloadNonce, refreshGeneration, route.recoveryPointId, route.repositoryId, route.taskId, runLatest, token]);
 
   const filterIssue = backupAssetsFilterIssue(route);
 
@@ -663,7 +698,7 @@ export function useBackupAssetsState({
   const refreshResults = useCallback(() => {
     if (!token || authTransitioning) return;
     const currentRoute = routeRef.current.value;
-    const requestKey = `results:${refreshGeneration}:${resultRouteKey}`;
+    const requestKey = `results:${refreshGeneration}:${resultRouteKey}:${sourceScopeKey}`;
     if (backupAssetsFilterIssue(currentRoute) !== null) {
       abort("directory");
       abort("search");
@@ -673,7 +708,9 @@ export function useBackupAssetsState({
     if (currentRoute.view === "browse" && currentRoute.recoveryPointId) {
       const recoveryPointId = currentRoute.recoveryPointId;
       const coveragePoint = selectedRecoveryPoint;
-      if (derivedRecoveryPointStatus === "idle" || derivedRecoveryPointStatus === "loading") {
+      const sourceScope = sourceScopeRef.current;
+      if (derivedRecoveryPointStatus === "idle" || derivedRecoveryPointStatus === "loading" || sourceScope.kind === "pending") {
+        abort("directory");
         dispatch({ type: "results_loading", requestKey, replace: true });
         return;
       }
@@ -684,38 +721,50 @@ export function useBackupAssetsState({
       const parent: AssetRef | undefined = currentRoute.parentEntryId
         ? { recoveryPointId, entryId: currentRoute.parentEntryId }
         : undefined;
+      const listOptions: ListBackupAssetsOptions = sourceScope.kind === "file"
+        ? {
+            parent,
+            catalogGenerationId: sourceScope.generationId,
+            onlyEntryId: sourceScope.source.outputRef.entryId,
+          }
+        : {
+            parent,
+            limit: 200,
+            sort: browseSort(currentRoute.sort, currentRoute.direction),
+            ...(sourceScope.kind === "directory" ? { catalogGenerationId: sourceScope.generationId } : {}),
+          };
       dispatch({ type: "results_loading", requestKey, replace: true });
       void runLatest(
         "directory",
         requestKey,
-        (signal) =>
-          apiClient.listBackupAssets(token, recoveryPointId, {
-            parent,
-            limit: 200,
-            sort: browseSort(currentRoute.sort, currentRoute.direction),
-            signal,
-          }),
+        (signal) => apiClient.listBackupAssets(token, recoveryPointId, { ...listOptions, signal }),
         (page) => {
           const coverage =
             coveragePoint.catalog.status === "available"
               ? coveragePoint.catalog.value.coverage.status
               : "unavailable";
+          const rows = availableAssets(page.items);
+          const visibleRows = leaveComposedScope(sourceScope, page.directory)
+            ? rows
+            : projectComposedSourceRows(sourceScope, rows);
           dispatch({
             type: "results_replaced",
             requestKey,
-            rows: availableAssets(page.items),
+            rows: visibleRows,
             nextCursor: page.nextCursor,
             coverage,
-            authoritativeEmpty: coverage === "complete" && page.items.length === 0,
+            authoritativeEmpty: coverage === "complete" && visibleRows.length === 0 &&
+              (page.items.length === 0 || page.nextCursor === null),
             directory: page.directory,
           });
         },
-        (error) =>
-          dispatch({
-            type: "results_failed",
-            requestKey,
-            error: mapBackupAssetsError(error, "directory"),
-          })
+        (error) => {
+          const mapped = mapBackupAssetsError(error, "directory");
+          if (mapped.code === "conflict" && (sourceScope.kind === "file" || sourceScope.kind === "directory")) {
+            handleGenerationDrift(sourceScope.generationId);
+          }
+          dispatch({ type: "results_failed", requestKey, error: mapped });
+        }
       );
       return;
     }
@@ -746,7 +795,7 @@ export function useBackupAssetsState({
       if (text === null) return;
       executeSearch(text);
     }
-  }, [abort, authTransitioning, clearStepUpProof, derivedRecoveryPointStatus, executeSearch, refreshGeneration, resultRouteKey, runLatest, selectedRecoveryPoint, token, visibleSemanticIssue]);
+  }, [abort, authTransitioning, clearStepUpProof, derivedRecoveryPointStatus, executeSearch, handleGenerationDrift, leaveComposedScope, refreshGeneration, resultRouteKey, runLatest, selectedRecoveryPoint, sourceScopeKey, token, visibleSemanticIssue]);
 
   useEffect(() => {
     const currentRoute = routeRef.current.value;
@@ -799,6 +848,8 @@ export function useBackupAssetsState({
       const parent: AssetRef | undefined = currentRoute.parentEntryId
         ? { recoveryPointId, entryId: currentRoute.parentEntryId }
         : undefined;
+      // The cursor already binds the generation; only the row projection follows the source.
+      const sourceScope = sourceScopeRef.current;
       void runLatest(
         "directory",
         requestKey,
@@ -807,6 +858,7 @@ export function useBackupAssetsState({
             parent,
             limit: 200,
             cursor,
+            ...(sourceScope.kind === "directory" ? { catalogGenerationId: sourceScope.generationId } : {}),
             sort: browseSort(currentRoute.sort, currentRoute.direction),
             signal,
           }),
@@ -814,12 +866,15 @@ export function useBackupAssetsState({
           dispatch({
             type: "results_appended",
             requestKey,
-            rows: availableAssets(page.items),
+            rows: projectComposedSourceRows(sourceScope, availableAssets(page.items)),
             nextCursor: page.nextCursor,
             directory: page.directory,
           }),
         (error) => {
           const mapped = mapBackupAssetsError(error, "cursor");
+          if (mapped.code === "stale_cursor" && sourceScope.kind === "directory") {
+            handleGenerationDrift(sourceScope.generationId);
+          }
           if (mapped.code === "stale_cursor") {
             dispatch({ type: "cursor_stale", requestKey });
             refreshResults();
@@ -878,7 +933,7 @@ export function useBackupAssetsState({
         }
       );
     }
-  }, [authTransitioning, clearStepUpProof, refreshResults, runLatest, state.result.nextCursor, state.result.requestKey, token]);
+  }, [authTransitioning, clearStepUpProof, handleGenerationDrift, refreshResults, runLatest, state.result.nextCursor, state.result.requestKey, token]);
 
   const loadSavedSearches = useCallback(() => {
     if (!token) {
@@ -1755,6 +1810,7 @@ export function useBackupAssetsState({
     content: visibleContent,
     overlays: { savedSearches, favorites, tags, recent },
     semanticIssue: visibleSemanticIssue,
+    composedSources,
     filterIssue,
     overlayError,
     canRetryPreview,

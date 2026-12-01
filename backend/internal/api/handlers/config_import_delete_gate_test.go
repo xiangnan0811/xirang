@@ -37,6 +37,24 @@ func TestConfigImportRestoredReferencesAgainstDeletion(t *testing.T) {
 				if err := holderDB.AutoMigrate(&model.AppCredential{}, &model.Alert{}); err != nil {
 					t.Fatal(err)
 				}
+				if kind == "credential" {
+					idType := "INTEGER"
+					if engine == "postgres" {
+						idType = "BIGINT"
+					}
+					// AutoMigrate creates the classic tables, but the composed source
+					// reference table is owned by the SQL migration.
+					ddl := fmt.Sprintf(`CREATE TABLE task_backup_source_credentials (
+						task_id %s NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+						credential_id %s NOT NULL REFERENCES app_credentials(id) ON DELETE RESTRICT,
+						PRIMARY KEY (task_id, credential_id))`, idType, idType)
+					if err := holderDB.Exec(ddl).Error; err != nil {
+						t.Fatal(err)
+					}
+					if err := holderDB.Exec("CREATE INDEX idx_task_backup_source_credentials_credential ON task_backup_source_credentials(credential_id)").Error; err != nil {
+						t.Fatal(err)
+					}
+				}
 				key := model.SSHKey{Name: "restore-delete-key", Username: "root", KeyType: "ed25519", PrivateKey: p1ImportPrivateKey(t)}
 				if err := holderDB.Create(&key).Error; err != nil {
 					t.Fatal(err)

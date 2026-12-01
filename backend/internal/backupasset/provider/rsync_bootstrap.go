@@ -116,6 +116,30 @@ func ValidateRsyncManagedRootBootstrapSeparation(ctx context.Context, managedRoo
 	return validateRsyncManagedRootBootstrapSeparation(ctx, managedRoot, otherRoot)
 }
 
+// ValidateRsyncManagedRootBootstrapSourceSeparation checks a local source that
+// may be either a directory or a regular file before creating a managed root.
+// Directory sources retain the directory-only bootstrap separation rules.
+func ValidateRsyncManagedRootBootstrapSourceSeparation(ctx context.Context, managedRoot, source string) error {
+	if ctx == nil || ctx.Err() != nil {
+		if ctx != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: managed Rsync root separation context is required", backupasset.ErrInvalidState)
+	}
+	managedRoot, err := normalizeRsyncManagedRoot(managedRoot)
+	if err != nil {
+		return fmt.Errorf("%w: invalid managed Rsync root separation request", backupasset.ErrInvalidState)
+	}
+	source, err = normalizeRsyncManagedRoot(source)
+	if err != nil {
+		return fmt.Errorf("%w: invalid managed Rsync root separation request", backupasset.ErrInvalidState)
+	}
+	if rsyncManagedRootsLexicallyOverlap(managedRoot, source) {
+		return fmt.Errorf("%w: source and managed root overlap", errRsyncManagedTreeUnsafe)
+	}
+	return validateRsyncManagedRootBootstrapSourceSeparation(ctx, managedRoot, source)
+}
+
 // ValidateRsyncManagedRootSeparation proves that another local directory does
 // not overlap a managed root. Both inputs are process-local and are never
 // returned or serialized by this package.

@@ -423,6 +423,17 @@ func (service *ResultLifecycleService) publishRecoveryResults(
 		if err != nil {
 			return err
 		}
+		if len(items) == 0 && requested == nil {
+			var counts struct{ Total, Structural int64 }
+			loaded := tx.WithContext(ctx).Table("backup_asset_recovery_job_items AS items").
+				Select("count(*) AS total, sum(case when items.operation_kind = ? AND items.display_class IN ? then 1 else 0 end) AS structural", RecoveryOperationCreate, []string{string(RecoveryDisplayClassDirectory), string(RecoveryDisplayClassLink)}).
+				Where("items.job_id = ?", job.ID).Scan(&counts)
+			if loaded.Error != nil || counts.Total == 0 || counts.Structural != counts.Total {
+				return ErrInvalidResultPublication
+			}
+			// A verified structural-only workspace stays sealed until expiry.
+			return nil
+		}
 		if len(items) == 0 || (requested != nil && len(requested) != len(items)) {
 			return ErrInvalidResultPublication
 		}
@@ -650,6 +661,7 @@ func (service *ResultLifecycleService) loadRecoveryPublicationItemsTx(
 	result := make([]recoveryPublicationItem, 0, len(items))
 	markerAuthenticated := false
 	markerClaim := RecoveryWorkerClaim{WorkerID: job.WorkspaceOwner, AttemptFence: job.WorkspaceFence}
+	composedChecked, composedPoint := false, false
 	for index, item := range items {
 		if item.UpdatedAt.After(job.UpdatedAt) {
 			return nil, ErrInvalidResultPublication
@@ -681,11 +693,30 @@ func (service *ResultLifecycleService) loadRecoveryPublicationItemsTx(
 		case RecoveryOperationCreate, RecoveryOperationOverwrite:
 			if item.Outcome != "succeeded" || item.FailureCategory != "" ||
 				item.VerifiedSize != item.ExpectedPostBytes || item.BytesWritten != item.ExpectedPostBytes ||
-				item.VerifiedDigest != item.ExpectedPostIdentityDigest || !validDigest(item.VerifiedDigest) ||
-				item.DisplayClass != string(RecoveryDisplayClassRegular) {
+				item.VerifiedDigest != item.ExpectedPostIdentityDigest || !validDigest(item.VerifiedDigest) {
 				return nil, ErrInvalidResultPublication
 			}
-			result = append(result, recoveryPublicationItem{item: item, locator: locator})
+			switch RecoveryDisplayClass(item.DisplayClass) {
+			case RecoveryDisplayClassRegular:
+				result = append(result, recoveryPublicationItem{item: item, locator: locator})
+			case RecoveryDisplayClassDirectory, RecoveryDisplayClassLink:
+				if !composedChecked {
+					var point struct {
+						ComposedSource bool `gorm:"column:composed_source"`
+					}
+					loaded := recoveryPublicationQuery(tx.WithContext(ctx), lock).Table("recovery_points").
+						Select("composed_source").Where("id = ? AND repository_id = ?", plan.RecoveryPointID, plan.RepositoryID).Limit(1).Find(&point)
+					if loaded.Error != nil || loaded.RowsAffected != 1 {
+						return nil, ErrInvalidResultPublication
+					}
+					composedChecked, composedPoint = true, point.ComposedSource
+				}
+				if !composedPoint || RecoveryOperationKind(item.OperationKind) != RecoveryOperationCreate || item.VerifiedSize != 0 {
+					return nil, ErrInvalidResultPublication
+				}
+			default:
+				return nil, ErrInvalidResultPublication
+			}
 		case RecoveryOperationSkip:
 			if item.Outcome != "skipped" || item.FailureCategory != "" || item.BytesWritten != 0 ||
 				item.VerifiedSize != item.ExpectedPriorBytes || item.VerifiedDigest != item.ExpectedPriorDigest {

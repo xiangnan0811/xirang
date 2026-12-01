@@ -96,13 +96,17 @@ type configAssetHoldExport struct {
 }
 
 type configImportEnvelope struct {
-	Version    string
-	DocumentID string
-	Classic    configImportData
-	Graph      configAssetGraph
+	Version                  string
+	DocumentID               string
+	Classic                  configImportData
+	Graph                    configAssetGraph
+	SourceCredentialBindings map[uint]uint
 }
 
 func decodeConfigImportEnvelope(body []byte) (configImportEnvelope, error) {
+	if err := rejectDuplicateConfigFields(body, map[string]bool{"data": true, "version": true, "document_id": true, "backup_source_credential_bindings": true}); err != nil {
+		return configImportEnvelope{}, err
+	}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
 		return configImportEnvelope{}, err
@@ -112,15 +116,26 @@ func decodeConfigImportEnvelope(body []byte) (configImportEnvelope, error) {
 		if err := json.Unmarshal(raw, &envelope.Version); err != nil {
 			return configImportEnvelope{}, err
 		}
+		envelope.Version = strings.TrimSpace(envelope.Version)
 	}
 	if raw, ok := top["document_id"]; ok {
 		if err := json.Unmarshal(raw, &envelope.DocumentID); err != nil {
 			return configImportEnvelope{}, err
 		}
 	}
+	if raw, ok := top["backup_source_credential_bindings"]; ok {
+		bindings, err := parseConfigSourceCredentialBindings(raw)
+		if err != nil {
+			return configImportEnvelope{}, err
+		}
+		envelope.SourceCredentialBindings = bindings
+	}
 	payload := body
 	if raw, ok := top["data"]; ok {
 		payload = raw
+	}
+	if err := validateConfigComposedRaw(payload); err != nil {
+		return configImportEnvelope{}, err
 	}
 	var combined struct {
 		configImportData
@@ -129,16 +144,32 @@ func decodeConfigImportEnvelope(body []byte) (configImportEnvelope, error) {
 	if err := json.Unmarshal(payload, &combined); err != nil {
 		return configImportEnvelope{}, err
 	}
+	// Keep source configuration in its original JSON form: decoding through
+	// interface{} would round large credential IDs through float64.
+	var rawData struct {
+		Tasks []map[string]json.RawMessage `json:"tasks"`
+	}
+	if err := json.Unmarshal(payload, &rawData); err != nil {
+		return configImportEnvelope{}, err
+	}
+	for index, task := range rawData.Tasks {
+		if raw, ok := task["backup_sources"]; ok {
+			combined.Tasks[index]["backup_sources"] = raw
+		}
+	}
 	envelope.Classic = combined.configImportData
 	envelope.Graph = combined.configAssetGraph
 	return envelope, nil
 }
 
 func validateConfigImportEnvelope(envelope configImportEnvelope) error {
+	if err := validateConfigComposedEnvelope(envelope); err != nil {
+		return err
+	}
 	switch strings.TrimSpace(envelope.Version) {
 	case "", configExportVersion1:
 		return nil
-	case configExportVersion2:
+	case configExportVersion2, configExportVersion3:
 		if err := backupasset.ValidateOpaqueID(envelope.DocumentID); err != nil {
 			return fmt.Errorf("%w: document_id is required", errConfigAssetGraphInvalid)
 		}
@@ -298,7 +329,7 @@ func (h *ConfigHandler) buildConfigAssetExportGraph(tx *gorm.DB, includeSecrets 
 	if tx.Migrator().HasTable(&model.TaskRepositoryLink{}) {
 		query := tx.Where("unlinked_at IS NULL")
 		if tx.Migrator().HasTable(&model.Task{}) {
-			query = query.Where("task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE archived_at IS NOT NULL)")
+			query = query.Where("task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE archived_at IS NOT NULL OR executor_type = ?)", "composed")
 		}
 		if err := query.Order("id").Find(&links).Error; err != nil {
 			return configAssetGraph{}, configAssetExportCounts{}, err
@@ -511,6 +542,9 @@ func (h *ConfigHandler) importConfigAssetLink(tx *gorm.DB, documentID string, li
 			}
 			if mappedTask.ArchivedAt != nil {
 				return "", fmt.Errorf("%w: mapped link task is archived", errConfigAssetGraphInvalid)
+			}
+			if strings.EqualFold(strings.TrimSpace(mappedTask.ExecutorType), "composed") {
+				return "", fmt.Errorf("%w: composed task requires local repository binding", errConfigAssetGraphInvalid)
 			}
 		}
 		return local.ID, nil
@@ -727,6 +761,9 @@ func resolveConfigAssetLinkTask(tx *gorm.DB, link configAssetLinkExport) (string
 		return "", "", nil, 0, taskResult.Error
 	}
 	if taskResult.RowsAffected > 0 {
+		if strings.EqualFold(strings.TrimSpace(task.ExecutorType), "composed") {
+			return "", "", nil, 0, fmt.Errorf("%w: composed task requires local repository binding", errConfigAssetGraphInvalid)
+		}
 		taskID = &task.ID
 	}
 	return taskName, nodeName, taskID, nodeID, nil

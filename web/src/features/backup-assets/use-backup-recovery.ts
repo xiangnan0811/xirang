@@ -1149,6 +1149,9 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
   }, [clearWork, options.authTransitioning, options.jobId, reconcileJob, routeContextBinding]);
 
   useEffect(() => {
+    // StrictMode runs cleanup then setup again on the same instance; setup must restore the flag
+    // or every later result guard (`current`, `currentPage`, authority proofs) stays closed.
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       operationRef.current += 1;

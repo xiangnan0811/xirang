@@ -1,4 +1,5 @@
 import type { LogEvent, RestoreDrillEvidence, RestoreDrillStatus, TaskRunRecord, TaskStatus } from "@/types/domain";
+import { mapOpaqueBackupAssetId } from "./backup-assets-boundary";
 import { extractErrorCode, formatTime, request, type PaginatedEnvelope, unwrapPaginated } from "./core";
 import { finiteNumber, nullableFiniteNumber } from "./number-utils";
 
@@ -60,6 +61,7 @@ type TaskRunResponse = {
     executor_type?: string;
   };
   drill_evidence?: RestoreDrillEvidenceResponse | null;
+  composed_recovery_point_id?: unknown;
 };
 
 type TaskRunLogResponse = {
@@ -171,6 +173,7 @@ function mapLogLevel(raw?: string): LogEvent["level"] {
 }
 
 function mapTaskRun(row: TaskRunResponse): TaskRunRecord {
+  const composedRecoveryPointId = mapOpaqueBackupAssetId(row.composed_recovery_point_id);
   return {
     id: finiteNumber(row.id),
     taskId: finiteNumber(row.task_id),
@@ -185,6 +188,7 @@ function mapTaskRun(row: TaskRunResponse): TaskRunRecord {
     lastError: row.last_error ?? undefined,
     createdAt: formatTime(row.created_at),
     drillEvidence: mapDrillEvidence(row.drill_evidence),
+    ...(composedRecoveryPointId === null ? {} : { composedRecoveryPointId }),
   };
 }
 

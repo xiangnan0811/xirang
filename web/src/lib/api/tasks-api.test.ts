@@ -1273,6 +1273,57 @@ describe("task mapping and batch trigger contract", () => {
     expect(active.nextRunAt).toBeTruthy();
   });
 
+  it("keeps the authoritative node_id when a write returns an unloaded zero node relation", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(201, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: {
+        id: 901,
+        name: "app-composed",
+        status: "pending",
+        executor_type: "composed",
+        revision: "1",
+        enabled: false,
+        node_id: 1,
+        node: { id: 0, name: "", host: "" },
+        rsync_publication: {
+          mode: "legacy_mutable",
+          state: "legacy",
+          reason_code: "legacy",
+          capability_revision: 1,
+          task_revision: "1",
+          seed_full_copy_required: false,
+        },
+      },
+    })));
+
+    const created = await api.createTask("token", { name: "app-composed", nodeId: 1, executorType: "composed" });
+    expect(created.nodeId).toBe(1);
+    expect(created.nodeName).toBe("节点-1");
+    expect(created.isRemoteNode).toBe(false);
+    expect(created.rsyncPublication).toMatchObject({ mode: "legacy_mutable", state: "legacy" });
+
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: { id: 902, name: "mismatch", status: "pending", node_id: 4, node: { id: 9, name: "other", host: "10.0.0.9" } },
+    })));
+    const mismatched = await api.getTask("token", 902);
+    expect(mismatched.nodeId).toBe(4);
+    expect(mismatched.nodeName).toBe("节点-4");
+    expect(mismatched.isRemoteNode).toBe(false);
+
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: { id: 903, name: "nested-only", status: "pending", node: { id: 6, name: " db-6 ", host: "10.0.0.6" } },
+    })));
+    const nestedOnly = await api.getTask("token", 903);
+    expect(nestedOnly.nodeId).toBe(6);
+    expect(nestedOnly.nodeName).toBe("db-6");
+    expect(nestedOnly.isRemoteNode).toBe(true);
+  });
+
   it("maps active admission independently from samples and preserves archive omission", async () => {
     const rows = [
       { id: 1, status: "pending", has_active_run: true },

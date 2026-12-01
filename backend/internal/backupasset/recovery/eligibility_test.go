@@ -248,6 +248,46 @@ func TestRecoveryEligibilityAuthorityIssuesCompleteManagedRsyncObservation(t *te
 	}
 }
 
+func TestRecoveryEligibilityAuthorityZeroReservesStillRequireCapacity(t *testing.T) {
+	for _, test := range []struct {
+		name                        string
+		reserveBytes, reserveInodes int64
+		freeBytes, freeInodes       int64
+		wantErr                     bool
+	}{
+		{name: "both zero at capacity", reserveBytes: 0, reserveInodes: 0, freeBytes: 100, freeInodes: 10},
+		{name: "zero bytes", reserveBytes: 0, reserveInodes: 5, freeBytes: 100, freeInodes: 15},
+		{name: "zero inodes", reserveBytes: 50, reserveInodes: 0, freeBytes: 150, freeInodes: 10},
+		{name: "insufficient bytes", reserveBytes: 0, reserveInodes: 0, freeBytes: 99, freeInodes: 10, wantErr: true},
+		{name: "insufficient inodes", reserveBytes: 0, reserveInodes: 0, freeBytes: 100, freeInodes: 9, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			harness := newRecoveryEligibilityHarness(t)
+			harness.root.current.Policy.ReserveBytes = test.reserveBytes
+			harness.root.current.Policy.ReserveInodes = test.reserveInodes
+			harness.target.current.FreeBytes = test.freeBytes
+			harness.target.current.FreeInodes = test.freeInodes
+			observation, err := harness.authority.ObserveRecoveryAuthority(context.Background(), harness.binding)
+			if err != nil {
+				t.Fatalf("observe authority: %v", err)
+			}
+			if observation.binding.reservedBytes != test.reserveBytes || observation.binding.reservedInodes != test.reserveInodes {
+				t.Fatalf("reserves = %d bytes, %d inodes", observation.binding.reservedBytes, observation.binding.reservedInodes)
+			}
+			err = harness.authority.db.Transaction(func(tx *gorm.DB) error {
+				return harness.authority.RevalidateRecoveryAuthorityTx(context.Background(), tx, harness.binding, observation)
+			})
+			if test.wantErr {
+				if !errors.Is(err, ErrRecoveryTargetChanged) {
+					t.Fatalf("insufficient capacity error=%v, want ErrRecoveryTargetChanged", err)
+				}
+			} else if err != nil {
+				t.Fatalf("revalidate authority: %v", err)
+			}
+		})
+	}
+}
+
 func TestRecoveryEligibilityAuthorityRejectsDurableDriftAfterObservation(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -470,8 +510,8 @@ func TestRecoveryEligibilityAuthorityRejectsPartialAndSubstitutedEvidence(t *tes
 		{name: "target locator substitution", mutate: func(h *recoveryEligibilityHarness) { h.target.current.CanonicalRoot = "/srv/other" }},
 		{name: "target not read only", mutate: func(h *recoveryEligibilityHarness) { h.target.current.ReadOnly = false }},
 		{name: "target incomplete", mutate: func(h *recoveryEligibilityHarness) { h.target.current.Complete = false }},
-		{name: "zero reserve bytes", mutate: func(h *recoveryEligibilityHarness) { h.root.current.Policy.ReserveBytes = 0 }},
-		{name: "zero reserve inodes", mutate: func(h *recoveryEligibilityHarness) { h.root.current.Policy.ReserveInodes = 0 }},
+		{name: "negative reserve bytes", mutate: func(h *recoveryEligibilityHarness) { h.root.current.Policy.ReserveBytes = -1 }},
+		{name: "negative reserve inodes", mutate: func(h *recoveryEligibilityHarness) { h.root.current.Policy.ReserveInodes = -1 }},
 	}
 
 	for _, testCase := range tests {
@@ -940,6 +980,18 @@ func (source *statefulRecoveryEligibilitySource) ObserveRecoveryEligibilitySourc
 		canonicalPath: source.canonicalPath, observationRevision: "source-observation-v1",
 		observedAt: time.Date(2026, 8, 15, 8, 0, 0, 0, time.UTC),
 	}
+	if isComposedRecoverySource(source.namespaceCaptured) {
+		proof = &recoverySourceNamespaceProof{
+			composedSource: true, pointRevision: source.namespaceCaptured.pointRevision,
+			producingTaskRunID:        source.namespaceCaptured.producingTaskRunID,
+			namespaceDigest:           source.namespaceCaptured.namespaceDigest,
+			producingTaskID:           source.namespaceCaptured.producingTaskID,
+			repositoryBindingRevision: observed.RepositoryBindingRevision,
+			provenanceRevision:        observed.ProvenanceRevision, sourceRef: ref,
+			observationRevision: "source-observation-v1",
+			observedAt:          time.Date(2026, 8, 15, 8, 0, 0, 0, time.UTC),
+		}
+	}
 	if source.omitProof {
 		proof = nil
 	}
@@ -947,6 +999,7 @@ func (source *statefulRecoveryEligibilitySource) ObserveRecoveryEligibilitySourc
 		proof: proof, pinned: closeSpy, durable: source.namespaceDurable,
 		request: recoverySourceNamespaceRequest{
 			sourceRef: ref, producingTaskID: source.namespaceCaptured.producingTaskID,
+			composedSource:            source.namespaceCaptured.composedSource,
 			repositoryBindingRevision: observed.RepositoryBindingRevision,
 			provenanceRevision:        observed.ProvenanceRevision,
 		},

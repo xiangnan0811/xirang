@@ -16,6 +16,7 @@ import (
 	"xirang/backend/internal/automation"
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/cronutil"
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
@@ -3953,6 +3954,11 @@ func (m *Manager) Resume(taskID uint) error {
 	}
 	if taskEntity.ArchivedAt != nil {
 		return ErrTaskArchived
+	}
+	if taskEntity.ExecutorType == backupsource.ExecutorType {
+		if err := m.requireComposedActivation(taskEntity); err != nil {
+			return err
+		}
 	}
 	if taskEntity.Enabled {
 		return nil // 幂等

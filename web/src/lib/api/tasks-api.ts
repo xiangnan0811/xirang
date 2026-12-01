@@ -28,8 +28,9 @@ import { ApiError, extractErrorCode, formatTime, request, type PaginatedEnvelope
 import { nullableFiniteNumber } from "./number-utils";
 import type * as TaskResponseMappers from "./task-response-mappers";
 import type { TaskLogResponse } from "./task-response-mappers";
+import { mapBackupSourcesConfig, wireBackupSourcesConfig } from "./backup-sources";
 
-type TaskResponse = {
+export type TaskResponse = {
   id: number;
   name: string;
   status: string;
@@ -40,6 +41,7 @@ type TaskResponse = {
   revision?: string;
   executor_settings?: unknown;
   executor_secrets_configured?: unknown;
+  backup_sources?: unknown;
   cron_spec?: string;
   policy_id?: number | null;
   depends_on_task_id?: number | null;
@@ -144,6 +146,7 @@ function mapTaskExecutor(raw?: string): TaskRecord["executorType"] {
     case "command": return "command";
     case "restic":  return "restic";
     case "rclone":  return "rclone";
+    case "composed": return "composed";
     default:        return undefined;
   }
 }
@@ -288,6 +291,9 @@ function wireTaskUpdateBody(input: UpdateTaskInput): Record<string, unknown> {
       secrets.repository_password = input.executorSecrets.repositoryPassword;
     }
     body.executor_secrets = secrets;
+  }
+  if (input.backupSources !== undefined) {
+    body.backup_sources = wireBackupSourcesConfig(input.backupSources);
   }
   return body;
 }
@@ -656,20 +662,40 @@ function deriveLastActivityMs(lastFinishedAt?: string | null, lastRunAt?: string
   return best > 0 ? best : undefined;
 }
 
+/**
+ * Task writes can return an authoritative top-level `node_id` beside an
+ * unloaded zero-value relation (`node: {id: 0, name: ""}`). The top-level ID
+ * wins; nested name and host are used only when the relation is the same node.
+ */
+function mapTaskNode(row: TaskResponse): Pick<TaskRecord, "nodeId" | "nodeName" | "isRemoteNode"> {
+  const isPositiveId = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  const rawNestedId = row.node?.id;
+  const nestedId = isPositiveId(rawNestedId) ? rawNestedId : undefined;
+  const nodeId = isPositiveId(row.node_id) ? row.node_id : nestedId ?? 0;
+  const matched = nestedId !== undefined && nestedId === nodeId ? row.node : undefined;
+  const nestedName = typeof matched?.name === "string" ? matched.name.trim() : "";
+  return {
+    nodeId,
+    nodeName: nestedName !== "" ? nestedName : i18n.t("common.nodeDefault", { id: nodeId }),
+    isRemoteNode: typeof matched?.host === "string" && matched.host.trim() !== "",
+  };
+}
+
 function mapTask(row: TaskResponse, index: number, readProjection = false): TaskRecord {
   const status = mapTaskStatus(row.status);
   const retryCount = row.retry_count ?? 0;
   const errorCode = status === "failed" ? extractErrorCode(row.last_error) : undefined;
   const executorType = mapTaskExecutor(row.executor_type);
   const activeProgress = row.has_active_run === false ? undefined : deriveActiveProgress(row.progress);
-
+  const node = mapTaskNode(row);
   return {
     id: row.id,
     name: row.name,
     policyName: row.policy?.name ?? row.name,
     policyId: row.policy?.id ?? row.policy_id ?? null,
-    nodeName: row.node?.name ?? i18n.t("common.nodeDefault", { id: row.node_id ?? 0 }),
-    nodeId: row.node?.id ?? row.node_id ?? 0,
+    nodeName: node.nodeName,
+    nodeId: node.nodeId,
     dependsOnTaskId: row.depends_on_task_id ?? null,
     createdAt: formatTime(row.created_at),
     createdAtIso: optionalIsoTime(row.created_at),
@@ -680,7 +706,7 @@ function mapTask(row: TaskResponse, index: number, readProjection = false): Task
       ? row.has_active_run
       : readProjection && activeProgress !== undefined ? true : undefined,
     archived: row.archived_at === null ? false : typeof row.archived_at === "string" ? row.archived_at.trim() !== "" : undefined,
-    isRemoteNode: typeof row.node?.host === "string" && row.node.host.trim() !== "",
+    isRemoteNode: node.isRemoteNode,
     startedAt: optionalFormattedTime(row.last_run_at) ?? "—",
     lastRunAt: optionalFormattedTime(row.last_run_at),
     lastRunAtIso: optionalIsoTime(row.last_run_at),
@@ -700,6 +726,7 @@ function mapTask(row: TaskResponse, index: number, readProjection = false): Task
     revision: safeTaskRevision(row.revision),
     executorSettings: mapTaskExecutorSettings(executorType, row.executor_settings),
     executorSecretsConfigured: mapExecutorSecretsConfigured(row.executor_secrets_configured),
+    backupSources: executorType === "composed" ? mapBackupSourcesConfig(row.backup_sources) : undefined,
     cronSpec: row.cron_spec ?? undefined,
     updatedAt: formatTime(row.updated_at),
     speedMbps: 0,
@@ -707,13 +734,20 @@ function mapTask(row: TaskResponse, index: number, readProjection = false): Task
     verifyStatus: mapVerifyStatus(row.verify_status),
     rsyncPublication: executorType === "rsync"
       ? mapRsyncPublicationSummary(row.rsync_publication, true)
-      : undefined,
+      : executorType === "composed" && row.rsync_publication !== undefined
+        ? mapRsyncPublicationSummary(row.rsync_publication)
+        : undefined,
     rclonePublication: executorType === "rclone"
       ? mapRclonePublicationSummary(row.rclone_publication, true)
       : undefined,
     enabled: row.enabled !== false,
     skipNext: row.skip_next === true,
   };
+}
+
+/** Maps a single task returned by task-scoped write endpoints (for example composed activation). */
+export function mapTaskResponse(row: TaskResponse): TaskRecord {
+  return mapTask(row, 0);
 }
 
 
@@ -880,6 +914,7 @@ export function createTasksApi() {
           rsync_target: input.rsyncTarget,
           executor_type: input.executorType,
           executor_config: input.executorConfig,
+          ...(input.backupSources !== undefined ? { backup_sources: wireBackupSourcesConfig(input.backupSources) } : {}),
           cron_spec: input.cronSpec
         }
       });

@@ -433,6 +433,23 @@ func TestCatalogServiceEntryPageCarriesValidatedDirectoryContextAcrossEmptyAndCu
 	if root.Directory.Current != nil || root.Directory.Parent != nil || len(root.Directory.Breadcrumb) != 0 {
 		t.Fatalf("root directory context=%+v", root.Directory)
 	}
+	file := seedCatalogServiceEntry(t, db, generation, strings.Repeat("f", 64), nil, "single.txt", "single.txt", backupasset.CatalogEntryFile, 1, now)
+	single, err := service.ListEntries(context.Background(), fixture.ownedPointID, scope, EntryListRequest{CatalogGenerationID: generation.ID, OnlyEntryID: file.EntryID})
+	if err != nil || len(single.Items) != 1 || single.Items[0].EntryID != file.EntryID || single.NextCursor != "" || single.Directory.Current != nil {
+		t.Fatalf("root singleton=%+v err=%v", single, err)
+	}
+	if _, err := service.ListEntries(context.Background(), fixture.ownedPointID, scope, EntryListRequest{CatalogGenerationID: strings.Repeat("f", 32), OnlyEntryID: file.EntryID}); !errors.Is(err, ErrCatalogSourceChanged) {
+		t.Fatalf("generation drift: %v", err)
+	}
+	if _, err := service.ListEntries(context.Background(), fixture.ownedPointID, scope, EntryListRequest{CatalogGenerationID: generation.ID, OnlyEntryID: current.EntryID}); !errors.Is(err, backupasset.ErrNotFound) {
+		t.Fatalf("directory singleton: %v", err)
+	}
+	if _, err := service.ListEntries(context.Background(), fixture.ownedPointID, scope, EntryListRequest{CatalogGenerationID: generation.ID, ParentEntryID: current.EntryID, OnlyEntryID: file.EntryID}); !errors.Is(err, backupasset.ErrNotFound) {
+		t.Fatalf("wrong parent singleton: %v", err)
+	}
+	if _, err := service.ListEntries(context.Background(), fixture.ownedPointID, scope, EntryListRequest{OnlyEntryID: file.EntryID}); err == nil {
+		t.Fatal("singleton without generation accepted")
+	}
 
 	first, err := service.ListEntries(context.Background(), fixture.ownedPointID, scope, EntryListRequest{
 		ParentEntryID: current.EntryID, Limit: 1, Sort: EntrySortNameAsc,

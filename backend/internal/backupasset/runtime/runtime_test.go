@@ -711,7 +711,7 @@ func TestManagedRecoverySourceNamespaceAdapterTranslatesRepositoryHandoffExactly
 			CatalogGenerationID: strings.Repeat("5", 32), SelectionDigest: strings.Repeat("6", 64),
 			SourceRevisionDigest: strings.Repeat("7", 64), ManifestDigest: strings.Repeat("8", 64),
 		},
-		ProducingTaskID: 41, RepositoryBindingRevision: "binding-revision-1",
+		ProducingTaskID: 41, ComposedSource: true, RepositoryBindingRevision: "binding-revision-1",
 		ProvenanceRevision: "provenance-revision-1",
 	}
 
@@ -724,6 +724,7 @@ func TestManagedRecoverySourceNamespaceAdapterTranslatesRepositoryHandoffExactly
 	}
 	want := recovery.RecoverySourceNamespaceRequest{
 		SourceRef: request.SourceRef, ProducingTaskID: request.ProducingTaskID,
+		ComposedSource:            request.ComposedSource,
 		RepositoryBindingRevision: request.RepositoryBindingRevision,
 		ProvenanceRevision:        request.ProvenanceRevision,
 	}

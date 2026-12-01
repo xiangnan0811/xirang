@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -841,6 +842,26 @@ func (service *Service) openManagedRsyncContentSession(
 			current, loadErr := service.loadExactContentRecord(validateCtx, request)
 			if loadErr != nil || current.point.State != string(backupasset.RecoveryPointCommitted) && current.point.State != string(backupasset.RecoveryPointDegraded) {
 				return fmt.Errorf("%w: immutable Rsync content source changed", backupasset.ErrConflict)
+			}
+			if record.point.ComposedSource && !reflect.DeepEqual(current.point, record.point) {
+				return fmt.Errorf("%w: immutable Rsync content point changed", backupasset.ErrConflict)
+			}
+			if current.point.ComposedSource {
+				validateErr := service.withRepositorySourceSnapshot(validateCtx, func(tx *gorm.DB, mode repositorySourceReadMode) error {
+					var point model.RecoveryPoint
+					if result := mode.query(validateCtx, tx).Where("id = ? AND repository_id = ?", current.point.ID, current.point.RepositoryID).Limit(1).Find(&point); result.Error != nil || result.RowsAffected != 1 || !reflect.DeepEqual(point, current.point) {
+						return invalidRsyncRestoreSourceRef()
+					}
+					runtime, err := loadManagedRsyncPointRuntimeForSource(validateCtx, tx, point, mode)
+					if err != nil {
+						return err
+					}
+					_, _, err = service.managedRsyncCommittedPointReadRequest(validateCtx, tx, runtime, point)
+					return err
+				})
+				if validateErr != nil {
+					return fmt.Errorf("%w: immutable Rsync content source changed", backupasset.ErrConflict)
+				}
 			}
 			if !sameContentPhysicalModTime(current.entry.ModifiedAt, record.entry.ModifiedAt) {
 				return contentSourceChangedError(false)
