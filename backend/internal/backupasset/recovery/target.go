@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/model"
@@ -654,6 +655,10 @@ func (client *recoverySFTPClient) Mkdir(value string) error {
 
 func (client *recoverySFTPClient) Chmod(value string, mode os.FileMode) error {
 	return client.client.Chmod(value, mode)
+}
+
+func (client *recoverySFTPClient) Symlink(target, name string) error {
+	return client.client.Symlink(target, name)
 }
 
 func (client *recoverySFTPClient) openBoundedDirectory(
@@ -1308,13 +1313,15 @@ type TargetObservationPermit struct {
 }
 
 type targetVerifyPermitProof struct {
-	sessionBinding recoveryTargetSessionBinding
-	jobID          string
-	targetMode     TargetMode
-	operation      RecoveryOperationKind
-	expectedPrior  ExpectedTargetIdentity
-	adoption       *targetAdoptionVerifyProof
-	bindingDigest  string
+	sessionBinding       recoveryTargetSessionBinding
+	jobID                string
+	targetMode           TargetMode
+	operation            RecoveryOperationKind
+	expectedPrior        ExpectedTargetIdentity
+	structuralKind       TargetEntryKind
+	structuralLinkTarget string
+	adoption             *targetAdoptionVerifyProof
+	bindingDigest        string
 }
 
 func (permit TargetObservationPermit) ValidateAt(now time.Time) error {
@@ -1376,6 +1383,7 @@ func targetVerifyPermitProofDigest(
 		permit.ExpiresAt.UTC().Format(time.RFC3339Nano), proof.jobID,
 		string(proof.targetMode), string(proof.operation), string(proof.expectedPrior.Kind),
 		proof.expectedPrior.Digest, proof.sessionBinding.bindingDigest,
+		string(proof.structuralKind), proof.structuralLinkTarget,
 		targetAdoptionVerifyProofDigest(proof.adoption),
 	)
 }
@@ -2694,19 +2702,22 @@ func validRecoveryOverwriteMarkerDocumentShape(
 }
 
 type targetItemWritePermitProof struct {
-	sessionBinding     recoveryTargetSessionBinding
-	jobID              string
-	jobItemID          string
-	operationDigest    string
-	targetMode         TargetMode
-	object             TargetObjectRef
-	operation          RecoveryOperationKind
-	expectedPrior      ExpectedTargetIdentity
-	expectedPriorBytes int64
-	expectedDigest     string
-	expectedBytes      int64
-	artifacts          recoveryOverwriteArtifactBinding
-	bindingDigest      string
+	sessionBinding       recoveryTargetSessionBinding
+	jobID                string
+	jobItemID            string
+	operationDigest      string
+	targetMode           TargetMode
+	object               TargetObjectRef
+	operation            RecoveryOperationKind
+	expectedPrior        ExpectedTargetIdentity
+	expectedPriorBytes   int64
+	expectedDigest       string
+	expectedBytes        int64
+	structuralKind       TargetEntryKind
+	structuralLinkTarget string
+	composed             bool
+	artifacts            recoveryOverwriteArtifactBinding
+	bindingDigest        string
 }
 
 type targetItemWriteAuthority struct {
@@ -2833,6 +2844,7 @@ func targetItemWritePermitProofDigest(
 		strconv.FormatInt(proof.expectedPriorBytes, 10),
 		proof.expectedDigest,
 		strconv.FormatInt(proof.expectedBytes, 10),
+		string(proof.structuralKind), proof.structuralLinkTarget, strconv.FormatBool(proof.composed),
 		strconv.Itoa(proof.artifacts.keyVersion),
 		proof.artifacts.bindingDigest,
 		proof.artifacts.token,
@@ -2864,6 +2876,16 @@ func targetItemWritePermitProofMatches(
 		!proof.expectedPrior.valid() || !validDigest(proof.expectedDigest) || proof.expectedBytes < 0 {
 		return false
 	}
+	if proof.structuralKind != "" {
+		if !proof.composed || proof.targetMode != TargetModeIsolated ||
+			proof.operation != RecoveryOperationCreate || proof.expectedBytes != 0 ||
+			proof.expectedDigest != recoveryStructuralIdentityDigest(proof.structuralKind, proof.structuralLinkTarget) ||
+			!validRecoveryStructuralInput(proof.object, proof.jobID, proof.structuralKind, proof.structuralLinkTarget) {
+			return false
+		}
+	} else if proof.composed || proof.structuralLinkTarget != "" {
+		return false
+	}
 	switch proof.operation {
 	case RecoveryOperationCreate:
 		return proof.expectedPrior.Kind == ExpectedTargetAbsent && proof.expectedPriorBytes == -1 &&
@@ -2888,6 +2910,7 @@ func (permit TargetWritePermit) validateItemWriteAt(
 ) (targetItemWriteAuthority, error) {
 	proof := permit.itemProof
 	if permit.ValidateObjectAt(now, request.Object) != nil || request.Content == nil ||
+		proof == nil || proof.structuralKind != "" ||
 		!targetItemWritePermitProofMatches(permit, proof) ||
 		proof.bindingDigest != targetItemWritePermitProofDigest(permit, proof) ||
 		request.Object != proof.object || request.ExpectedDigest != proof.expectedDigest ||
@@ -6220,11 +6243,12 @@ func (target *recoverySFTPTarget) Lstat(
 	return result, nil
 }
 
-func (*recoverySFTPTarget) CreateDirectory(
-	context.Context,
-	TargetWritePermit,
-	CreateTargetDirectoryRequest,
+func (target *recoverySFTPTarget) CreateDirectory(
+	ctx context.Context,
+	permit TargetWritePermit,
+	request CreateTargetDirectoryRequest,
 ) error {
+	// Composed restores use CreateStructuralDirectory with a typed item permit.
 	return ErrRecoveryTargetUnavailable
 }
 
@@ -7771,6 +7795,9 @@ func recoveryTargetVerifySessionAuthority(
 	expectation TargetVerifyExpectation,
 	now time.Time,
 ) (recoveryTargetSessionBinding, string, TargetMode, error) {
+	if permit.permit.proof != nil && permit.permit.proof.structuralKind != "" {
+		return recoveryTargetSessionBinding{}, "", "", ErrInvalidTargetPermit
+	}
 	if expectation.Validate() != nil ||
 		(permit.permit.proof != nil && permit.permit.proof.adoption != nil &&
 			!permit.permit.proof.adoption.matchesRequest(object, expectation)) {
@@ -10240,4 +10267,335 @@ type TargetReconciliationPort interface {
 
 type TargetObservationPort interface {
 	ProbeRoot(context.Context, TargetPreflightPermit, TargetProbeRequest) (TargetRootProbeFacts, error)
+}
+
+// TargetStructuralPort is the isolated composed-restore extension to TargetPort.
+// Its permits must be issued from the corresponding typed item checkpoint.
+type TargetStructuralPort interface {
+	CreateStructuralDirectory(context.Context, TargetWritePermit, CreateTargetDirectoryRequest) (TargetWriteResult, error)
+	CreateSymlink(context.Context, TargetWritePermit, CreateTargetSymlinkRequest) (TargetWriteResult, error)
+	VerifyStructural(context.Context, TargetVerifyPermit, TargetObjectRef, TargetStructuralExpectation) (TargetVerifyObservation, error)
+}
+
+type CreateTargetSymlinkRequest struct {
+	Object     TargetObjectRef
+	LinkTarget string `json:"-"`
+}
+
+func (CreateTargetSymlinkRequest) String() string {
+	return redactedRecoveryTargetProduct("CreateTargetSymlinkRequest")
+}
+
+func (request CreateTargetSymlinkRequest) GoString() string { return request.String() }
+
+type TargetStructuralExpectation struct {
+	Kind       TargetEntryKind
+	LinkTarget string `json:"-"`
+}
+
+func (TargetStructuralExpectation) String() string {
+	return redactedRecoveryTargetProduct("TargetStructuralExpectation")
+}
+
+func (expectation TargetStructuralExpectation) GoString() string { return expectation.String() }
+
+func recoveryStructuralIdentityDigest(kind TargetEntryKind, linkTarget string) string {
+	if kind != TargetEntryDirectory && kind != TargetEntrySymlink {
+		return ""
+	}
+	return framedDigest("xirang/recovery/structural-identity/v1", string(kind), linkTarget)
+}
+
+// The producer additionally validates the resolved referent and every link in
+// its chain against the authenticated configured source tree.
+func validRecoveryStructuralInput(object TargetObjectRef, jobID string, kind TargetEntryKind, linkTarget string) bool {
+	if !object.valid() || validateRecoveryVerifyNamespace(object.PrivateRelativeLocator, jobID, TargetModeIsolated) != nil {
+		return false
+	}
+	if kind == TargetEntryDirectory {
+		return linkTarget == ""
+	}
+	if kind != TargetEntrySymlink || linkTarget == "" || len(linkTarget) > 4096 ||
+		!utf8.ValidString(linkTarget) || strings.ContainsRune(linkTarget, '\x00') ||
+		strings.Contains(linkTarget, `\`) || path.IsAbs(linkTarget) || hasWindowsVolumePrefix(linkTarget) {
+		return false
+	}
+	resolved := path.Clean(path.Join(path.Dir(object.PrivateRelativeLocator), linkTarget))
+	return validateRecoveryVerifyNamespace(resolved, jobID, TargetModeIsolated) == nil
+}
+
+func issueTargetStructuralVerifyPermit(permit TargetVerifyPermit, expectation TargetStructuralExpectation) TargetVerifyPermit {
+	proof := permit.permit.proof
+	if proof == nil || proof.structuralKind != "" ||
+		proof.targetMode != TargetModeIsolated || proof.operation != RecoveryOperationCreate ||
+		proof.expectedPrior != (ExpectedTargetIdentity{Kind: ExpectedTargetAbsent}) ||
+		proof.bindingDigest != targetVerifyPermitProofDigest(permit.permit, proof) ||
+		(expectation.Kind != TargetEntryDirectory && expectation.Kind != TargetEntrySymlink) ||
+		(expectation.Kind == TargetEntryDirectory && expectation.LinkTarget != "") ||
+		(expectation.Kind == TargetEntrySymlink && expectation.LinkTarget == "") {
+		return TargetVerifyPermit{}
+	}
+	if !recoveryStructuralAdoptionMatches(permit.permit, proof, expectation) {
+		return TargetVerifyPermit{}
+	}
+	copyProof := *proof
+	copyProof.structuralKind = expectation.Kind
+	copyProof.structuralLinkTarget = expectation.LinkTarget
+	copyProof.bindingDigest = targetVerifyPermitProofDigest(permit.permit, &copyProof)
+	permit.permit.proof = &copyProof
+	return permit
+}
+
+func recoveryStructuralAdoptionMatches(permit TargetObservationPermit, proof *targetVerifyPermitProof, expectation TargetStructuralExpectation) bool {
+	if proof == nil {
+		return false
+	}
+	adoption := proof.adoption
+	if adoption == nil {
+		return true
+	}
+	return validTargetAdoptionVerifyProof(permit, proof) &&
+		adoption.expectationKind == TargetPresencePresent && adoption.expectedBytes == 0 &&
+		adoption.expectedDigest == recoveryStructuralIdentityDigest(expectation.Kind, expectation.LinkTarget) &&
+		validRecoveryStructuralInput(adoption.object, proof.jobID, expectation.Kind, expectation.LinkTarget)
+}
+
+func recoveryStructuralWriteAuthority(permit TargetWritePermit, object TargetObjectRef, expectation TargetStructuralExpectation, now time.Time) (targetItemWriteAuthority, error) {
+	proof := permit.itemProof
+	if permit.ValidateObjectAt(now, object) != nil || proof == nil ||
+		!targetItemWritePermitProofMatches(permit, proof) ||
+		proof.bindingDigest != targetItemWritePermitProofDigest(permit, proof) ||
+		proof.object != object || proof.structuralKind != expectation.Kind ||
+		proof.structuralLinkTarget != expectation.LinkTarget || !proof.composed ||
+		!validRecoveryStructuralInput(object, proof.jobID, expectation.Kind, expectation.LinkTarget) {
+		return targetItemWriteAuthority{}, ErrInvalidTargetPermit
+	}
+	return targetItemWriteAuthority{
+		sessionBinding: proof.sessionBinding, jobID: proof.jobID, jobItemID: proof.jobItemID,
+		operationDigest: proof.operationDigest, targetMode: proof.targetMode, operation: proof.operation,
+		expectedPrior: proof.expectedPrior, expectedPriorBytes: proof.expectedPriorBytes, artifacts: proof.artifacts,
+	}, nil
+}
+
+func (target *recoverySFTPTarget) CreateStructuralDirectory(ctx context.Context, permit TargetWritePermit, request CreateTargetDirectoryRequest) (TargetWriteResult, error) {
+	if request.Mode != 0o700 {
+		return TargetWriteResult{}, ErrInvalidTargetPermit
+	}
+	return target.createStructural(ctx, permit, request.Object, TargetStructuralExpectation{Kind: TargetEntryDirectory})
+}
+
+func (target *recoverySFTPTarget) CreateSymlink(ctx context.Context, permit TargetWritePermit, request CreateTargetSymlinkRequest) (TargetWriteResult, error) {
+	return target.createStructural(ctx, permit, request.Object, TargetStructuralExpectation{Kind: TargetEntrySymlink, LinkTarget: request.LinkTarget})
+}
+
+func (target *recoverySFTPTarget) createStructural(ctx context.Context, permit TargetWritePermit, object TargetObjectRef, expectation TargetStructuralExpectation) (TargetWriteResult, error) {
+	ctx = recoveryWorkspaceMarkerContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return TargetWriteResult{}, err
+	}
+	if target == nil || target.sessions == nil || target.marker == nil || target.now == nil {
+		return TargetWriteResult{}, ErrRecoveryTargetUnavailable
+	}
+	authority, err := recoveryStructuralWriteAuthority(permit, object, expectation, target.now().UTC())
+	if err != nil {
+		return TargetWriteResult{}, err
+	}
+	session, err := target.sessions.Open(ctx, authority.sessionBinding, TargetPurposeWrite, authority.jobID)
+	if err != nil {
+		return TargetWriteResult{}, err
+	}
+	client := session.client
+	validateLive := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := recoveryStructuralWriteAuthority(permit, object, expectation, target.now().UTC())
+		if err != nil {
+			return err
+		}
+		if current != authority {
+			return ErrInvalidTargetPermit
+		}
+		return nil
+	}
+	prepared, operationErr := prepareRecoveryCreateParents(client, authority.sessionBinding, authority, object, validateLive)
+	if operationErr == nil {
+		operationErr = revalidateRecoveryCreateParents(client, authority.sessionBinding, authority, object, prepared)
+	}
+	if operationErr == nil {
+		operationErr = validateLive()
+	}
+	if operationErr == nil {
+		operationErr = validateRecoveryFinalAbsent(client, prepared.finalPath)
+	}
+	if operationErr == nil {
+		switch expectation.Kind {
+		case TargetEntryDirectory:
+			if err := client.Mkdir(prepared.finalPath); err != nil {
+				operationErr = ErrRecoveryTargetUnavailable
+			} else if _, err := observeRecoveryCanonicalDirectory(client, prepared.finalPath, false); err != nil {
+				operationErr = err
+			} else if err := validateLive(); err != nil {
+				operationErr = err
+			} else if err := client.Chmod(prepared.finalPath, 0o700); err != nil {
+				operationErr = ErrRecoveryTargetUnavailable
+			}
+		case TargetEntrySymlink:
+			linker, ok := client.(interface{ Symlink(string, string) error })
+			if !ok || linker.Symlink(expectation.LinkTarget, prepared.finalPath) != nil {
+				operationErr = ErrRecoveryTargetUnavailable
+			}
+		default:
+			operationErr = ErrInvalidTargetPermit
+		}
+	}
+	var observation TargetVerifyObservation
+	if operationErr == nil {
+		observation, operationErr = observeRecoveryStructural(client, authority.sessionBinding, authority.jobID, object, expectation)
+	}
+	if operationErr == nil {
+		operationErr = revalidateRecoveryCreateParents(client, authority.sessionBinding, authority, object, prepared)
+	}
+	if operationErr == nil {
+		operationErr = validateLive()
+	}
+	closeErr := session.Close()
+	if err := ctx.Err(); err != nil {
+		return TargetWriteResult{}, err
+	}
+	if operationErr != nil {
+		return TargetWriteResult{}, recoveryTargetOperationError(ctx, operationErr)
+	}
+	if closeErr != nil {
+		return TargetWriteResult{}, ErrRecoveryTargetUnavailable
+	}
+	return TargetWriteResult{IdentityDigest: observation.Present.IdentityDigest, TargetRevision: observation.ObservedRevision}, nil
+}
+
+func validateRecoveryStructuralParents(client recoveryTargetSFTPClient, binding recoveryTargetSessionBinding, jobID string, object TargetObjectRef) (string, error) {
+	finalPath, err := validateRecoveryVerifyCanonicalParents(client, binding, jobID, TargetModeIsolated, object)
+	if err != nil {
+		return "", err
+	}
+	components := strings.Split(object.PrivateRelativeLocator, "/")
+	current := binding.RootLocator
+	for _, component := range components[:len(components)-1] {
+		current = path.Join(current, component)
+		if err := validateRecoveryCanonicalDirectory(client, current, true); err != nil {
+			return "", err
+		}
+	}
+	return finalPath, nil
+}
+
+func observeRecoveryStructural(client recoveryTargetSFTPClient, binding recoveryTargetSessionBinding, jobID string, object TargetObjectRef, expectation TargetStructuralExpectation) (TargetVerifyObservation, error) {
+	if client == nil || !validRecoveryStructuralInput(object, jobID, expectation.Kind, expectation.LinkTarget) {
+		return TargetVerifyObservation{}, ErrInvalidTargetPermit
+	}
+	finalPath, err := validateRecoveryStructuralParents(client, binding, jobID, object)
+	if err != nil {
+		return TargetVerifyObservation{}, err
+	}
+	var snapshot recoverySFTPFileSnapshot
+	for index := range 2 {
+		info, err := client.Lstat(finalPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return TargetVerifyObservation{}, ErrRecoveryTargetChanged
+			}
+			return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
+		}
+		if info == nil {
+			return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
+		}
+		if expectation.Kind == TargetEntryDirectory {
+			if _, err := validateRecoveryCanonicalDirectoryInfo(client, finalPath, info, true); err != nil {
+				return TargetVerifyObservation{}, err
+			}
+		} else {
+			if info.Mode()&os.ModeSymlink == 0 {
+				return TargetVerifyObservation{}, ErrRecoveryTargetChanged
+			}
+			link, err := client.ReadLink(finalPath)
+			if err != nil {
+				return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
+			}
+			if link != expectation.LinkTarget {
+				return TargetVerifyObservation{}, ErrRecoveryTargetChanged
+			}
+		}
+		current := recoverySFTPFileSnapshotOf(info)
+		if index != 0 && current != snapshot {
+			return TargetVerifyObservation{}, ErrRecoveryTargetChanged
+		}
+		snapshot = current
+		if _, err := validateRecoveryStructuralParents(client, binding, jobID, object); err != nil {
+			return TargetVerifyObservation{}, err
+		}
+	}
+	digest := recoveryStructuralIdentityDigest(expectation.Kind, expectation.LinkTarget)
+	revision, err := recoverySFTPOpaqueObservationRevision(
+		"sftp1:", "xirang/recovery/structural-observation/v1", strconv.FormatUint(uint64(binding.NodeID), 10),
+		binding.RootID, binding.RootLocatorDigest, binding.RootRevision, object.PrivateRelativeLocator,
+		string(expectation.Kind), digest,
+	)
+	if err != nil {
+		return TargetVerifyObservation{}, err
+	}
+	return TargetVerifyObservation{
+		Kind: TargetPresencePresent, Present: &PresentObservation{IdentityDigest: digest, Bytes: 0},
+		ObservedRevision: revision,
+	}, nil
+}
+
+func (target *recoverySFTPTarget) VerifyStructural(ctx context.Context, permit TargetVerifyPermit, object TargetObjectRef, expectation TargetStructuralExpectation) (TargetVerifyObservation, error) {
+	ctx = recoveryWorkspaceMarkerContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return TargetVerifyObservation{}, err
+	}
+	if target == nil || target.sessions == nil || target.marker == nil || target.now == nil {
+		return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
+	}
+	validate := func() (recoveryTargetSessionBinding, string, error) {
+		binding, jobID, mode, err := recoveryTargetVerifyObjectAuthority(permit, object, target.now().UTC())
+		proof := permit.permit.proof
+		if err != nil || proof == nil || mode != TargetModeIsolated ||
+			proof.operation != RecoveryOperationCreate || proof.expectedPrior != (ExpectedTargetIdentity{Kind: ExpectedTargetAbsent}) ||
+			proof.structuralKind != expectation.Kind || proof.structuralLinkTarget != expectation.LinkTarget ||
+			!validRecoveryStructuralInput(object, jobID, expectation.Kind, expectation.LinkTarget) ||
+			(proof.adoption != nil && proof.adoption.object != object) ||
+			!recoveryStructuralAdoptionMatches(permit.permit, proof, expectation) {
+			return recoveryTargetSessionBinding{}, "", ErrInvalidTargetPermit
+		}
+		return binding, jobID, nil
+	}
+	binding, jobID, err := validate()
+	if err != nil {
+		return TargetVerifyObservation{}, err
+	}
+	initialProofDigest := permit.permit.proof.bindingDigest
+	session, err := target.sessions.Open(ctx, binding, TargetPurposeVerify, jobID)
+	if err != nil {
+		return TargetVerifyObservation{}, err
+	}
+	observation, operationErr := observeRecoveryStructural(session.client, binding, jobID, object, expectation)
+	if operationErr == nil {
+		currentBinding, currentJobID, err := validate()
+		if err != nil {
+			operationErr = err
+		} else if currentBinding != binding || currentJobID != jobID || permit.permit.proof.bindingDigest != initialProofDigest {
+			operationErr = ErrInvalidTargetPermit
+		}
+	}
+	closeErr := session.Close()
+	if err := ctx.Err(); err != nil {
+		return TargetVerifyObservation{}, err
+	}
+	if operationErr != nil {
+		return TargetVerifyObservation{}, recoveryTargetOperationError(ctx, operationErr)
+	}
+	if closeErr != nil {
+		return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
+	}
+	return observation, nil
 }

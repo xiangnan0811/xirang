@@ -28,7 +28,7 @@ it("drops unsaved passwords on controlled reopen and loads a different credentia
   const password = await screen.findByLabelText("Test password");
   expect(password).toHaveAttribute("aria-describedby", "credential-password-impact-password");
   expect(document.getElementById("credential-password-impact-password")).toHaveTextContent(
-    "更改密码会影响引用此凭据的策略，留空将保留原密码。",
+    "更改密码会影响引用此凭据的策略，以及使用此凭据的组合任务数据库来源；留空将保留原密码。",
   );
   await user.type(password, "UNSAVED-TEST-PASSWORD");
   view.rerender(<CredentialEditorDialog open={false} {...props} />);
@@ -38,7 +38,7 @@ it("drops unsaved passwords on controlled reopen and loads a different credentia
   expect(await screen.findByDisplayValue("Second")).toBeInTheDocument();
   expect(await screen.findByLabelText("Test password")).toHaveValue("");
   expect(document.getElementById("credential-password-impact-password")).toHaveTextContent(
-    "更改密码会影响引用此凭据的策略，留空将保留原密码。",
+    "更改密码会影响引用此凭据的策略，以及使用此凭据的组合任务数据库来源；留空将保留原密码。",
   );
 });
 

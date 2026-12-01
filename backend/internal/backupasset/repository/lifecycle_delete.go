@@ -13,6 +13,7 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
 
 	"gorm.io/gorm"
@@ -106,9 +107,20 @@ func lifecycleLinkTaskIDMatches(link model.TaskRepositoryLink, taskID uint) bool
 	return link.TaskID == nil || *link.TaskID == taskID
 }
 
-// lifecycleFrozenSnapshotsMatch treats the point and link name snapshots as
-// required immutable deletion authority. Current Task/Node names are mutable
-// presentation fields and therefore must not gate retained-point deletion.
+// Composed points record names at publication, while their link records names
+// at activation. Their retained binding and exact lineage carry the authority.
+func lifecycleRsyncSnapshotsMatch(point model.RecoveryPoint, link model.TaskRepositoryLink, task model.Task, binding managedRsyncBindingDocumentV2) bool {
+	composed := point.ComposedSource || isComposedTask(task) || binding.SourceKind == backupsource.ExecutorType
+	if !composed {
+		return lifecycleFrozenSnapshotsMatch(point, link, task)
+	}
+	return point.ComposedSource && isComposedTask(task) && binding.SourceKind == backupsource.ExecutorType &&
+		task.ID != 0 && task.NodeID != 0 && link.NodeIDSnapshot == task.NodeID &&
+		point.ProducingNodeIDSnapshot == link.NodeIDSnapshot
+}
+
+// lifecycleFrozenSnapshotsMatch preserves the name-based deletion authority
+// for legacy points. Current Task/Node names are mutable presentation fields.
 func lifecycleFrozenSnapshotsMatch(point model.RecoveryPoint, link model.TaskRepositoryLink, task model.Task) bool {
 	return task.ID != 0 && task.NodeID != 0 &&
 		point.ProducingTaskNameSnapshot != "" &&
@@ -425,7 +437,7 @@ func (service *Service) rsyncLifecycleDeleteAccessTx(
 		link.PublicationMode != string(binding.PublicationMode) || link.PublicationMode != string(attempt.PublicationMode) ||
 		binding.TaskID != task.ID || binding.NodeID != task.NodeID ||
 		binding.RepositoryID != repository.ID || binding.TaskRepositoryLinkID != link.ID ||
-		!lifecycleFrozenSnapshotsMatch(point, link, task) {
+		!lifecycleRsyncSnapshotsMatch(point, link, task, binding) {
 		return provider.AccessBinding{}, lifecycleDeleteIdentityConflict("Rsync runtime lineage changed")
 	}
 	if point.ProducingTaskID == nil || *point.ProducingTaskID != attempt.TaskID ||

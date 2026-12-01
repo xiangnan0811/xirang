@@ -11,7 +11,7 @@ export type TaskStatus =
   | "warning"
   | "skipped";
 
-export type TaskExecutorType = "rsync" | "command" | "restic" | "rclone";
+export type TaskExecutorType = "rsync" | "command" | "restic" | "rclone" | "composed";
 export type ResticRepositoryVersion = 1 | 2;
 
 export interface ResticExecutorSettings {
@@ -39,6 +39,58 @@ export interface UpdateTaskExecutorSettings {
 
 export interface UpdateTaskExecutorSecrets {
   repositoryPassword?: string;
+}
+
+export type BackupSourceKind = "files" | "sqlite" | "postgres";
+
+/** File tree captured into `output`; `excludes` are rsync patterns relative to `path`. */
+export interface FilesBackupSource {
+  id: string;
+  kind: "files";
+  path: string;
+  output: string;
+  excludes: string[];
+}
+
+/** Consistent SQLite copy of the database file at `path`, written to `output`. */
+export interface SqliteBackupSource {
+  id: string;
+  kind: "sqlite";
+  path: string;
+  output: string;
+}
+
+/** Logical dump of `database` through a postgres/docker-postgres app credential. */
+export interface PostgresBackupSource {
+  id: string;
+  kind: "postgres";
+  credentialId: number;
+  database: string;
+  output: string;
+}
+
+export type BackupSource = FilesBackupSource | SqliteBackupSource | PostgresBackupSource;
+
+export interface BackupSourcesConfig {
+  version: 1;
+  sources: BackupSource[];
+}
+
+export type ComposedPreflightCode =
+  | "invalid_config"
+  | "source_unavailable"
+  | "credential_unavailable"
+  | "unsupported"
+  | "tool_unavailable"
+  | "unknown";
+
+export type ComposedPreflightSourceResult =
+  | { id: string; status: "ready" }
+  | { id: string; status: "blocked"; code: ComposedPreflightCode };
+
+export interface ComposedPreflightResult {
+  ready: boolean;
+  sources: ComposedPreflightSourceResult[];
 }
 
 export type AlertSeverity = "critical" | "warning" | "info";
@@ -620,6 +672,11 @@ export interface TaskRecord {
   revision?: string;
   executorSettings?: TaskExecutorSettings;
   executorSecretsConfigured?: TaskExecutorSecretsConfigured;
+  /**
+   * Composed tasks only. `null` means the saved configuration could not be read as a
+   * supported closed config; the UI must not rebuild or overwrite it from partial data.
+   */
+  backupSources?: BackupSourcesConfig | null;
   cronSpec?: string;
   updatedAt?: string;
   speedMbps: number;
@@ -641,6 +698,7 @@ export interface NewTaskInput {
   rsyncTarget?: string;
   executorType?: TaskExecutorType;
   executorConfig?: string;
+  backupSources?: BackupSourcesConfig;
   cronSpec?: string;
 }
 
@@ -657,6 +715,8 @@ export interface UpdateTaskInput {
   cronSpec?: string;
   executorSettings?: UpdateTaskExecutorSettings;
   executorSecrets?: UpdateTaskExecutorSecrets;
+  /** Full replacement of the composed source list; omitted keeps the saved list. */
+  backupSources?: BackupSourcesConfig;
 }
 
 export type TaskRunTriggerType = "manual" | "cron" | "retry" | "restore" | "chain" | "migration" | "drill";
@@ -713,6 +773,7 @@ export interface TaskRunRecord {
   lastError?: string;
   createdAt: string;
   drillEvidence?: RestoreDrillEvidence | null;
+  composedRecoveryPointId?: string;
 }
 
 export interface LogEvent {
@@ -1166,6 +1227,8 @@ export interface AppCredential {
   config: Record<string, string>;
   hasPassword: boolean;
   referenceCount: number;
+  /** Composed tasks whose PostgreSQL sources use this credential; absent when the server did not report it. */
+  composedReferenceCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -1836,6 +1899,30 @@ export interface BackupRecoveryPoint extends BackupRecoveryPointSnapshot {
   producingNodeId: number;
   producingNodeName: string;
   catalog: CatalogProjection<CatalogStatus>;
+  /** Identifies a committed point produced by a composed task. */
+  composedSource?: true;
+}
+
+export type ComposedRecoveryPointSourceKind = "files" | "sqlite" | "postgres";
+
+/** One verified source of a composed recovery point, resolved to its exact Catalog output. */
+export interface ComposedRecoveryPointSource {
+  id: string;
+  kind: ComposedRecoveryPointSourceKind;
+  /** Clean relative output path inside the recovery point. */
+  output: string;
+  capturedAt: string;
+  verified: true;
+  outputRef: AssetRef;
+  outputType: "file" | "directory";
+  /** Directory holding the output; `null` when the output sits at the point root. */
+  parentRef: AssetRef | null;
+}
+
+export interface ComposedRecoveryPointSources {
+  recoveryPointId: string;
+  catalogGenerationId: string;
+  sources: ComposedRecoveryPointSource[];
 }
 
 export interface RecoveryPointPage {
@@ -2499,7 +2586,10 @@ export type ConfigImportWarningCode =
   | "unresolved_ssh_key"
   | "duplicate_name"
   | "invalid_reference"
-  | "reference_conflict";
+  | "reference_conflict"
+  | "composed_credential_unavailable"
+  | "composed_rebind_required"
+  | "composed_existing_binding";
 
 export interface ConfigImportWarning {
   entity: ConfigImportEntity;

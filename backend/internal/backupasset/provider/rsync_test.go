@@ -425,10 +425,17 @@ func TestRsyncCommittedSourceRangeUsesPublishedTree(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			reporter, ok := handle.(ProviderByteReporter)
+			if !ok || reporter.ProviderBytes() != 0 {
+				t.Fatal("committed range did not expose an initially empty byte counter")
+			}
 			got, readErr := io.ReadAll(handle)
 			closeErr := handle.Close()
 			if readErr != nil || closeErr != nil || string(got) != test.want {
 				t.Fatalf("range bytes=%q read=%v close=%v, want %q", got, readErr, closeErr, test.want)
+			}
+			if got := reporter.ProviderBytes(); got != int64(len(test.want)) {
+				t.Fatalf("provider bytes after close=%d, want %d", got, len(test.want))
 			}
 		})
 	}

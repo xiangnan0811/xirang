@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/task/executor"
 
@@ -66,6 +67,14 @@ func authorizeManualBackupTx(tx *gorm.DB, task model.Task, admission manualBacku
 }
 
 func ordinaryManualBackupInputs(task model.Task) bool {
+	if task.ExecutorType == backupsource.ExecutorType {
+		config, err := ParseRsyncPublicationConfigV1(task.ExecutorConfig)
+		if err != nil || config.PublicationMode != backupasset.PublicationVersionedFullCopy || task.RsyncSource != "" || task.Policy != nil {
+			return false
+		}
+		_, err = backupsource.Decode(task.BackupSourcesJSON)
+		return err == nil && task.RsyncTarget != ""
+	}
 	source, target := strings.TrimSpace(task.RsyncSource), strings.TrimSpace(task.RsyncTarget)
 	if source == "" || strings.HasPrefix(source, "-") || strings.HasPrefix(target, "-") ||
 		strings.ContainsAny(source, "\x00\r\n") || strings.ContainsAny(target, "\x00\r\n") {

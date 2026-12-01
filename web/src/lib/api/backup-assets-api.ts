@@ -8,6 +8,8 @@ import type {
   CatalogEntryType,
   CatalogFingerprintStrength,
   CatalogProjection,
+  ComposedRecoveryPointSource,
+  ComposedRecoveryPointSources,
   RecoveryPointDiff,
   RecoveryPointDiffChangedField,
   RecoveryPointDiffContentEquality,
@@ -22,7 +24,10 @@ import {
   isRawBackupAssetObject,
   mapAssetRef,
   mapBackupAssetEntryId,
+  mapOpaqueBackupAssetId,
+  mapUTCInstant,
 } from "./backup-assets-boundary";
+import { BACKUP_SOURCE_ID_PATTERN } from "./backup-sources";
 import {
   mapCatalogCapabilityReason,
   normalizeNullableCatalogTime,
@@ -37,8 +42,20 @@ export interface ListBackupAssetsOptions {
   limit?: number;
   cursor?: string;
   sort?: BackupAssetSort;
+  /** Fails with 409 unless it is still the point's active Catalog generation. */
+  catalogGenerationId?: string;
+  /** Lists only this regular file directly under `parent`; requires a generation and no cursor. */
+  onlyEntryId?: string;
   signal?: AbortSignal;
 }
+
+export const MAX_COMPOSED_RECOVERY_POINT_SOURCES = 128;
+const COMPOSED_SOURCES_KEYS = ["schema_version", "recovery_point_id", "catalog_generation_id", "sources"];
+const COMPOSED_SOURCE_KEYS = [
+  "id", "kind", "output", "captured_at", "verified", "output_ref", "output_type", "parent_ref",
+];
+const ASSET_REF_KEYS = ["recovery_point_id", "entry_id"];
+const COMPOSED_INVENTORY_PATH = ".xirang-sources.json";
 
 export interface RecoveryPointDiffInput {
   baseRecoveryPointId: string;
@@ -419,16 +436,32 @@ export function createBackupAssetsApi() {
       options: ListBackupAssetsOptions = {},
     ): Promise<BackupAssetPage> {
       assertScopedParent(options.parent, recoveryPointId);
+      const onlyEntryId = options.onlyEntryId;
+      if ((options.catalogGenerationId !== undefined && mapOpaqueBackupAssetId(options.catalogGenerationId) === null) ||
+        (onlyEntryId !== undefined && (mapBackupAssetEntryId(onlyEntryId) === null ||
+          options.catalogGenerationId === undefined || options.cursor !== undefined || options.limit !== undefined))) {
+        throw new Error("invalid scoped backup asset request");
+      }
       const query = new URLSearchParams();
       if (options.parent) query.set("parent", options.parent.entryId);
       if (options.limit !== undefined) query.set("limit", String(options.limit));
       if (options.cursor) query.set("cursor", options.cursor);
       if (options.sort) query.set("sort", options.sort);
+      if (options.catalogGenerationId !== undefined) query.set("catalog_generation_id", options.catalogGenerationId);
+      if (onlyEntryId !== undefined) query.set("only_entry_id", onlyEntryId);
       const raw = await request<unknown>(
         appendQuery(`/recovery-points/${encodeURIComponent(recoveryPointId)}/entries`, query),
         { token, signal: options.signal },
       );
-      return mapBackupAssetPage(raw, recoveryPointId, options.parent?.entryId);
+      const page = mapBackupAssetPage(raw, recoveryPointId, options.parent?.entryId);
+      if (onlyEntryId !== undefined) {
+        const only = page.items.length === 1 ? page.items[0] : null;
+        if (only?.status !== "available" || only.value.ref.entryId !== onlyEntryId ||
+          only.value.entryType !== "file" || page.nextCursor !== null) {
+          invalidBackupAssetPage();
+        }
+      }
+      return page;
     },
 
     async listAssetVersions(
@@ -479,5 +512,108 @@ export function createBackupAssetsApi() {
       });
       return mapRecoveryPointDiff(raw);
     },
+
+    async listComposedSources(
+      token: string,
+      recoveryPointId: string,
+      catalogGenerationId: string,
+      signal?: AbortSignal,
+    ): Promise<CatalogProjection<ComposedRecoveryPointSources>> {
+      if (mapOpaqueBackupAssetId(recoveryPointId) === null || mapOpaqueBackupAssetId(catalogGenerationId) === null) {
+        throw new Error("invalid composed source request");
+      }
+      const raw = await request<unknown>(
+        `/recovery-points/${encodeURIComponent(recoveryPointId)}/composed-sources`,
+        {
+          method: "POST",
+          token,
+          signal,
+          body: { schema_version: 1, catalog_generation_id: catalogGenerationId },
+        },
+      );
+      const mapped = mapComposedRecoveryPointSources(raw, recoveryPointId, catalogGenerationId);
+      return mapped === null ? blocked() : { status: "available", value: mapped };
+    },
   };
+}
+
+function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(value);
+  return actual.length === keys.length && keys.every((key) => hasOwn(value, key));
+}
+
+function mapExactAssetRef(value: unknown, recoveryPointId: string): AssetRef | null {
+  if (!isRawBackupAssetObject(value) || !hasExactKeys(value, ASSET_REF_KEYS)) return null;
+  const ref = mapAssetRef(value);
+  return ref !== null && ref.recoveryPointId === recoveryPointId ? ref : null;
+}
+
+/** Mirrors the capture-time output rules: a clean, non-empty relative path outside the inventory file. */
+export function isComposedSourceOutput(value: unknown): value is string {
+  if (typeof value !== "string" || value === "" ||
+    value === COMPOSED_INVENTORY_PATH || value.startsWith(`${COMPOSED_INVENTORY_PATH}/`)) {
+    return false;
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000\r\n\\\uD800-\uDFFF]/u.test(value)) return false;
+  return value.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+}
+
+function mapComposedSource(value: unknown, recoveryPointId: string): ComposedRecoveryPointSource | null {
+  if (!isRawBackupAssetObject(value) || !hasExactKeys(value, COMPOSED_SOURCE_KEYS)) return null;
+  const kind = value.kind;
+  const outputType = value.output_type;
+  const capturedAt = mapUTCInstant(value.captured_at);
+  const outputRef = mapExactAssetRef(value.output_ref, recoveryPointId);
+  const parentRef = value.parent_ref === null ? null : mapExactAssetRef(value.parent_ref, recoveryPointId);
+  if (typeof value.id !== "string" || !BACKUP_SOURCE_ID_PATTERN.test(value.id) ||
+    (kind !== "files" && kind !== "sqlite" && kind !== "postgres") ||
+    (outputType !== "file" && outputType !== "directory") ||
+    (kind !== "files" && outputType !== "file") ||
+    !isComposedSourceOutput(value.output) || capturedAt === null || value.verified !== true ||
+    outputRef === null || (value.parent_ref !== null && parentRef === null) ||
+    (parentRef === null) !== !value.output.includes("/") ||
+    (parentRef !== null && parentRef.entryId === outputRef.entryId)) {
+    return null;
+  }
+  return {
+    id: value.id,
+    kind,
+    output: value.output,
+    capturedAt,
+    verified: true,
+    outputRef,
+    outputType,
+    parentRef,
+  };
+}
+
+/**
+ * Maps the authenticated inventory atomically for the requested point and generation. Any
+ * malformed, duplicate or foreign source makes the whole inventory unavailable.
+ */
+export function mapComposedRecoveryPointSources(
+  value: unknown,
+  recoveryPointId: string,
+  catalogGenerationId: string,
+): ComposedRecoveryPointSources | null {
+  if (!isRawBackupAssetObject(value) || !hasExactKeys(value, COMPOSED_SOURCES_KEYS) ||
+    value.schema_version !== 1 || value.recovery_point_id !== recoveryPointId ||
+    value.catalog_generation_id !== catalogGenerationId || !Array.isArray(value.sources) ||
+    value.sources.length === 0 || value.sources.length > MAX_COMPOSED_RECOVERY_POINT_SOURCES) {
+    return null;
+  }
+  const sources: ComposedRecoveryPointSource[] = [];
+  const ids = new Set<string>();
+  const paths = new Set<string>();
+  const outputRefs = new Set<string>();
+  for (const rawSource of value.sources) {
+    const source = mapComposedSource(rawSource, recoveryPointId);
+    if (source === null || ids.has(source.id) || paths.has(source.output) || outputRefs.has(source.outputRef.entryId)) return null;
+    ids.add(source.id);
+    paths.add(source.output);
+    outputRefs.add(source.outputRef.entryId);
+    sources.push(source);
+  }
+  return { recoveryPointId, catalogGenerationId, sources };
 }

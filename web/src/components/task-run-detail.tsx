@@ -175,7 +175,11 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
           <ArrowLeft className="size-4" aria-hidden="true" />
         </Button>
         <span className="text-sm font-medium">{t('taskRunDetail.recordTitle', { id: detailRun.id })}</span>
-        <BackupAssetsTaskContextLink taskId={detailRun.taskId} className="ml-auto" />
+        <BackupAssetsTaskContextLink
+          taskId={detailRun.taskId}
+          recoveryPointId={detailRun.composedRecoveryPointId}
+          className="ml-auto"
+        />
       </div>
 
       {detailError ? (

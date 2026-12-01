@@ -580,6 +580,10 @@ func (tree *rsyncManagedTree) WriteStagingMetadata(component, name string, paylo
 }
 
 func (tree *rsyncManagedTree) readFinalMetadata(component, name string) ([]byte, error) {
+	return tree.readFinalMetadataBounded(context.Background(), component, name, maxTaggedPublicationPayloadBytes)
+}
+
+func (tree *rsyncManagedTree) readFinalMetadataBounded(ctx context.Context, component, name string, maximum int64) ([]byte, error) {
 	if !validRsyncManagedTreeComponent(component) || !validRsyncManagedTreeComponent(name) {
 		return nil, fmt.Errorf("%w: invalid managed final metadata", errRsyncManagedTreeUnsafe)
 	}
@@ -596,7 +600,8 @@ func (tree *rsyncManagedTree) readFinalMetadata(component, name string) ([]byte,
 		return nil, err
 	}
 	defer func() { _ = unix.Close(pointFD) }()
-	fd, err := unix.Openat2(pointFD, name, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW, Resolve: rsyncManagedTreeResolve})
+	// Type-check the opened descriptor without blocking on a replaced FIFO.
+	fd, err := unix.Openat2(pointFD, name, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC | unix.O_NOFOLLOW, Resolve: rsyncManagedTreeResolve})
 	if err != nil {
 		return nil, rsyncManagedTreeSystemError(err)
 	}
@@ -605,11 +610,14 @@ func (tree *rsyncManagedTree) readFinalMetadata(component, name string) ([]byte,
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return nil, rsyncManagedTreeSystemError(err)
 	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Size < 0 || stat.Size > maxTaggedPublicationPayloadBytes {
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Size < 0 || maximum <= 0 || stat.Size > maximum {
 		return nil, fmt.Errorf("%w: invalid managed final metadata", errRsyncManagedTreeUnsafe)
 	}
 	payload := make([]byte, int(stat.Size))
 	for offset := 0; offset < len(payload); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		count, readErr := unix.Read(fd, payload[offset:])
 		if count > 0 {
 			offset += count
@@ -675,7 +683,8 @@ func (tree *rsyncManagedTree) readStagingMetadata(component, name string) ([]byt
 		return nil, err
 	}
 	defer func() { _ = unix.Close(attemptFD) }()
-	fd, err := unix.Openat2(attemptFD, name, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW, Resolve: rsyncManagedTreeResolve})
+	// Type-check the opened descriptor without blocking on a replaced FIFO.
+	fd, err := unix.Openat2(attemptFD, name, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC | unix.O_NOFOLLOW, Resolve: rsyncManagedTreeResolve})
 	if err != nil {
 		return nil, rsyncManagedTreeSystemError(err)
 	}

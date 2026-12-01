@@ -16,6 +16,7 @@ import (
 	"xirang/backend/internal/automation"
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/cronutil"
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
@@ -1517,6 +1518,9 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 			if locked.ArchivedAt != nil {
 				return ErrTaskArchived
 			}
+			if strings.EqualFold(strings.TrimSpace(requested.TriggerType), "restore") && locked.ExecutorType == backupsource.ExecutorType {
+				return errComposedLegacyRestore
+			}
 			if policySnapshot != nil && !policySnapshot.Enabled &&
 				(isCron || strings.EqualFold(strings.TrimSpace(requested.TriggerType), "auto")) {
 				return fmt.Errorf("策略已禁用，请先启用后再触发")
@@ -2116,6 +2120,7 @@ func (m *Manager) enterTaskExecutionForReason(
 var errTaskPaused = errors.New("task execution blocked because task is paused")
 var errCronTaskBlocked = errors.New("cron task execution blocked")
 var errBatchCommandBindingMismatch = errors.New("batch command execution binding mismatch")
+var errComposedLegacyRestore = errors.New("组合备份仅支持受控恢复")
 
 func validateBatchCommandExecutionBindingTx(tx *gorm.DB, taskEntity *model.Task, runID uint) error {
 	if tx == nil || taskEntity == nil || taskEntity.ID == 0 || runID == 0 ||
@@ -2973,6 +2978,9 @@ func (m *Manager) loadRestoreTaskWithProvenance(ctx context.Context, taskID uint
 		if taskEntity.ArchivedAt != nil {
 			return ErrTaskArchived
 		}
+		if taskEntity.ExecutorType == backupsource.ExecutorType {
+			return errComposedLegacyRestore
+		}
 		if !model.IsTaskRunNodeSnapshotAuthoritative(taskEntity.NodeID) {
 			return ErrNodeWriteStartLost
 		}
@@ -3107,6 +3115,9 @@ func (m *Manager) TriggerRestore(taskID uint, targetPath string) (uint, error) {
 	}
 	if taskEntity.ArchivedAt != nil {
 		return 0, ErrTaskArchived
+	}
+	if taskEntity.ExecutorType == backupsource.ExecutorType {
+		return 0, errComposedLegacyRestore
 	}
 	if !model.IsTaskRunNodeSnapshotAuthoritative(taskEntity.NodeID) {
 		return 0, ErrNodeWriteStartLost
@@ -3953,6 +3964,11 @@ func (m *Manager) Resume(taskID uint) error {
 	}
 	if taskEntity.ArchivedAt != nil {
 		return ErrTaskArchived
+	}
+	if taskEntity.ExecutorType == backupsource.ExecutorType {
+		if err := m.requireComposedActivation(taskEntity); err != nil {
+			return err
+		}
 	}
 	if taskEntity.Enabled {
 		return nil // 幂等

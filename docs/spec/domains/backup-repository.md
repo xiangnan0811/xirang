@@ -20,12 +20,14 @@ Task executor 到 Provider 的映射只能在 `backupasset/repository/binding.go
 
 持久化的 tagged publication attempt／provider commit 由现行共享 decoder 严格分派，拒绝未知／重复字段、尾随 JSON、不支持版本、未知 Provider、Provider／分支错配及混合分支。特定 Provider 的消费者还须通过类型化 accessor 拒绝合法的其他 Provider 证据。Restic 运行时构造／重建类型化 attempt 和 commit；Rsync 持久 locator 的 attempt 解码与其认证 commit marker 是不同入口，不能用 tagged commit 的便利包装代替 marker 的摘要、HMAC 与身份验证。
 
+多来源任务使用独立的受管 Rsync 完整副本绑定。管理员在暂停的新任务上完成目标、工作区和任务修订校验，为该任务建立独占仓库。发布接受本次运行拥有且已完成采集的 Core 本地目录。所有来源均成功后才调用写入端。功能关闭或受管绑定缺失时拒绝运行。恢复点的认证内容清单覆盖保留路径 `.xirang-sources.json`，其中记录各来源的稳定 ID、类型、当次相对输出映射与采集时间。新多来源绑定和发布尝试固定根身份方案，以认证仓库标记、设备号和 inode 绑定原目录，使原目录在同一主机上重新挂载后仍可验证。每次操作继续核对当前描述符的挂载身份和路径，删除及缺失回执同样要求认证根目录。
+
 ## 身份、密钥与读取边界
 
 - `entry_identity`、`recovery_cleanup_ownership`、`rclone_preflight_identity`、`search_token` 是安装稳定密钥域，`Keyring.Rotate` 必须拒绝。KEK 轮换只能重新包裹，不能改变密钥材料。丢失时不得静默生成替代；Entry ID 支撑深链接与用户引用，更换需要明确兼容方案。Rclone 预检身份独立于可重建的 Search 域，用于持久 binding/历史 attempt 的私有身份摘要，不允许 rebuildable 替换或 lost 转换。Runtime 无论 Search 是否启用，均先重新包裹再初始化该域；缺表、lost、历史无 active 或解包失败拒绝启动。完全删除某域全部历史无法与首次安装区分，恢复仍要求匹配数据库与 KEK。Search、Entry、Cursor、Audit、Derived、Export 和预检身份域不复用。
 - Provider locator 和 access binding 只在进程内部使用并保持 `json:"-"`。HTTP 只接受不透明 Xirang ID，不接受路径、remote、仓库字符串、shell 片段或凭据。
 - Restic 使用完整原生仓库/快照身份。可变 Rsync/Rclone 使用 Task 范围、带盐且域隔离的 HMAC 身份，不能跨 Task 自动合并。共享 Restic 仓库也不合并所有权。
-- 保留的 active binding 必须仍指向未归档 Task，当前 Provider/Node 血缘须匹配加密绑定。漂移在 probe 前拒绝，保留原 Repository/link/binding；替换必须指定精确 Repository 并显式 `replace_access=true`。
+- 保留的 active binding 通常要求指向未归档 Task，当前 Provider/Node 血缘须匹配加密绑定。漂移在 probe 前拒绝，保留原 Repository/link/binding。替换必须指定精确 Repository 并显式 `replace_access=true`。已提交的多来源点以其冻结的任务运行、保留链接和加密绑定授权精确历史读取，支持任务归档后的 Catalog、内容和受控恢复。写入仍要求当前活动 Task 和精确绑定。
 - 窄端口为 `RepositoryProber`、`PointLister`、`EntryLister`、`EntryStatter`、`SequentialReader`、可选 `RangeReader`。每次读取携带绑定 Repository、capability revision、source revision 和私有访问的 `ReadSnapshot`。分页有界并签名；顺序读取要求 `MaxBytes>0`，Range 要求非负 offset 和正 length。
 - 本地严格读取使用 `fileaccess.Tree.List/Lstat/OpenRegular/OpenRange` 的句柄相对约束，不跟随 symlink，不得先验路径后自行打开。SFTP 采用严格相对 locator，在打开前、打开时、结束后验证 containment/type/source；已验证 SSH/SFTP 服务端仍是基础设施信任边界。
 - 绝对路径、NUL、dot-dot、歧义 locator 在 I/O 前拒绝；特殊文件只可按类型列出，不能读取。源/根/对象在读取期间改变返回 `mutable_source_changed`，不能把部分内容作为成功。
@@ -230,6 +232,8 @@ job-bound 权威使用私有 current-target expectation，绑定当前 job、att
 isolated 的 preflight 和后续权威只观察真实 root 的 canonical 路径、祖先、权限、filesystem、容量及 overlap；保留 selected locator 的词法绑定，但不遍历根下无关同名文件或 parent。真正目的地仍是 `jobs/<jobID>`，owned workspace、authenticated marker、foreign collision、expected absence 和发布检查继续生效。旧 path-derived 计划／快照不重写或续期；新尝试创建新计划，既有明确授权的取消与 cleanup 仍遵守自身合同。
 
 限制性 mismatch/unresolved/post-pause 记录只使用当前 durable fence、原结果分类及 CAS，不要求已经失败的目标满足成功权威，不签发新许可或推进成功 chain。完成 item 的补充 verification evidence 只能精确匹配既有 bytes、digest 和 checkpoint，不修改 terminal item。中断 adoption 在真实目标 verification 后重验当前权威及同一 durable handoff；覆盖还须核对 authenticated artifact tuple，删除须绑定原 consumed checkpoint/grant 并证明 final 与 captured 均已缺失。captured 未发布、标记矛盾、错误身份或观察失败保持 unresolved；此入口不盲重放写入、不替代清理、不新增 Runtime 自动 adoption。
+
+多来源恢复只允许隔离目标。文件及 SQLite 来源使用采集时随点绑定的私有证据，验证其来源路径与文件系统身份。授权时核对目标的认证身份、规范路径和物理分离。缺少可比较证据时仍可按仓库读取条件浏览，禁止签发恢复写权限。选中目录会纳入空目录和其完整子树。常规文件逐项要求当前真实扫描结果。目录和相对符号链接以认证清单的类型、路径与链接文本验证。链接链至多 40 跳，每一项均须在同一来源输出内选中，最终指向普通文件或目录。路径的中间组件必须是恢复后存在的目录。目录按父级在前创建，再写文件，最后创建链接。结果下载只提供已验证的普通文件。
 
 in_place 的执行顺序从完整 canonical operation 集合派生：先按原相对次序执行非 delete，再按原相对次序执行 delete。canonical 排序、item ordinal、operation/delete-set digest、locator envelope 和 API item 顺序不变；checkpoint sequence 记录实际时间顺序。全体 item/operation 先核绑定，再按执行位置验证 completed prefix 与当前 pending anchor；required 必须位于首个 delete 前，consumed 紧随 required，所有写入先完成。旧 consumed authority 依不可变 checkpoint、原 grant/attempt 证明，不能把历史 node fence 强行与接管后的当前 node 行等同。
 

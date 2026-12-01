@@ -88,6 +88,7 @@ describe("taskRunsApi", () => {
           verify_status: "none",
           throughput_mbps: 0,
           created_at: "2026-06-01T00:00:00Z",
+          composed_recovery_point_id: "a".repeat(32),
         },
       })),
     );
@@ -95,5 +96,6 @@ describe("taskRunsApi", () => {
     const run = await api.getTaskRun("token", 9);
     expect(run.status).toBe("pending");
     expect(run.triggerType).toBe("manual");
+    expect(run.composedRecoveryPointId).toBe("a".repeat(32));
   });
 });

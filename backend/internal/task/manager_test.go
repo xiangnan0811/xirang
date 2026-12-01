@@ -16,6 +16,7 @@ import (
 	"xirang/backend/internal/anomaly"
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
@@ -3570,6 +3571,78 @@ func TestCancelPendingTaskRunsIgnoresNonAuthoritativeSnapshots(t *testing.T) {
 		if stored.Status != run.wantStatus {
 			t.Fatalf("TaskRun %d status=%q, want %q", run.id, stored.Status, run.wantStatus)
 		}
+	}
+}
+
+func TestTriggerRestoreRejectsComposedBeforeSideEffects(t *testing.T) {
+	for _, changeAfterLoad := range []bool{false, true} {
+		t.Run(fmt.Sprintf("change_after_load=%t", changeAfterLoad), func(t *testing.T) {
+			db := openManagerTestDB(t)
+			restoreExecutor := &trackingRestoreExecutor{}
+			manager := NewManager(db, stubExecutorFactory{executor: restoreExecutor}, nil, nil, nil, nil, 8, 90)
+			shutdownManagerOnCleanup(t, manager)
+			taskEntity := seedTaskForManagerTest(t, db)
+			setComposed := func() {
+				if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("executor_type", backupsource.ExecutorType).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if changeAfterLoad {
+				manager.afterTriggerRestoreLoad = setComposed
+			} else {
+				setComposed()
+			}
+			admission := &nodeWriteAdmissionFake{}
+			manager.SetNodeWriteAdmission(admission)
+			var precheckCalls atomic.Int32
+			manager.ensureRemoteTargetReadyFunc = func(context.Context, model.Node, string) error {
+				precheckCalls.Add(1)
+				return nil
+			}
+
+			runID, err := manager.TriggerRestore(taskEntity.ID, "/tmp/composed-restore")
+			if runID != 0 || !errors.Is(err, errComposedLegacyRestore) {
+				t.Fatalf("TriggerRestore run ID=%d error=%v, want composed restore rejection", runID, err)
+			}
+			calls, _, _ := admission.snapshot()
+			var restoreRuns int64
+			if err := db.Model(&model.TaskRun{}).Where("task_id = ? AND trigger_type = ?", taskEntity.ID, "restore").Count(&restoreRuns).Error; err != nil {
+				t.Fatal(err)
+			}
+			if calls != 0 || restoreRuns != 0 || precheckCalls.Load() != 0 || atomic.LoadInt32(&restoreExecutor.calls) != 0 {
+				t.Fatalf("rejected restore reached admission=%d runs=%d prechecks=%d executor=%d", calls, restoreRuns, precheckCalls.Load(), atomic.LoadInt32(&restoreExecutor.calls))
+			}
+			if _, ok := manager.pendingRuns.Load(taskEntity.ID); ok {
+				t.Fatal("rejected restore leaked pending run ownership")
+			}
+			if manager.isNodeRestoring(taskEntity.NodeID) {
+				t.Fatal("rejected restore leaked node restore marker")
+			}
+		})
+	}
+}
+
+func TestRestoreReservationRejectsComposedBeforeAdmission(t *testing.T) {
+	db := openManagerTestDB(t)
+	manager := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
+	shutdownManagerOnCleanup(t, manager)
+	taskEntity := seedTaskForManagerTest(t, db)
+	if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Update("executor_type", backupsource.ExecutorType).Error; err != nil {
+		t.Fatal(err)
+	}
+	admission := &nodeWriteAdmissionFake{}
+	manager.SetNodeWriteAdmission(admission)
+	run, err := manager.reserveTaskRun(context.Background(), taskEntity.NodeID, model.TaskRun{TaskID: taskEntity.ID, TriggerType: "restore"})
+	if run.ID != 0 || !errors.Is(err, errComposedLegacyRestore) {
+		t.Fatalf("reserveTaskRun ID=%d error=%v, want composed restore rejection", run.ID, err)
+	}
+	calls, _, _ := admission.snapshot()
+	var runs int64
+	if err := db.Model(&model.TaskRun{}).Count(&runs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || runs != 0 {
+		t.Fatalf("rejected reservation reached admission=%d runs=%d", calls, runs)
 	}
 }
 

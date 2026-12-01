@@ -246,7 +246,9 @@ func validRecoveryPlanTargetEnumerationRequest(request RecoveryPlanTargetEnumera
 	seenPaths := make(map[string]struct{}, len(request.Items))
 	for _, item := range request.Items {
 		if !validTargetRelativeLocator(item.TargetRelativeLocator) || !validDigest(item.ContentDigest) ||
-			item.Bytes < 0 || item.DisplayClass != RecoveryDisplayClassRegular ||
+			item.Bytes < 0 || (item.DisplayClass != RecoveryDisplayClassRegular &&
+			(request.TargetMode != TargetModeIsolated || item.Bytes != 0 ||
+				(item.DisplayClass != RecoveryDisplayClassDirectory && item.DisplayClass != RecoveryDisplayClassLink))) ||
 			item.AssetRef.RecoveryPointID == "" || item.AssetRef.EntryID == "" {
 			return false
 		}

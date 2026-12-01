@@ -13,6 +13,7 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/sshutil"
 	"xirang/backend/internal/task/executor"
@@ -101,7 +102,15 @@ func (m *Manager) executeProviderWithCapture(
 	if m == nil || m.executorFactory == nil {
 		return providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: task executor factory unavailable", backupasset.ErrInvalidState), ExecutorNotInvoked: true}
 	}
-	exec := m.executorFactory.Resolve(taskEntity.ExecutorType)
+	providerKind := strings.ToLower(strings.TrimSpace(taskEntity.ExecutorType))
+	composed := providerKind == backupsource.ExecutorType
+	if composed {
+		if m.publicationCoordinator == nil {
+			return providerRunResult{ExitCode: -1, Err: backupasset.ErrCapabilityUnavailable, Managed: true, ExecutorNotInvoked: true}
+		}
+		providerKind = string(backupasset.ProviderRsync)
+	}
+	exec := m.executorFactory.Resolve(providerKind)
 	if exec == nil {
 		return providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: task executor unavailable", backupasset.ErrInvalidState), ExecutorNotInvoked: true}
 	}
@@ -116,7 +125,6 @@ func (m *Manager) executeProviderWithCapture(
 			return providerRunResult{ExitCode: -1, Err: fmt.Errorf("captured Rsync executor unavailable"), ExecutorNotInvoked: true}
 		}
 	}
-	providerKind := strings.ToLower(strings.TrimSpace(taskEntity.ExecutorType))
 	if m.publicationCoordinator == nil || (providerKind != "restic" && providerKind != "rsync" && providerKind != "rclone") {
 		if beforeErr := invokeBeforeProvider(ctx, beforeExecutor); beforeErr != nil {
 			return providerRunResult{ExitCode: -1, Err: beforeErr, ExecutorNotInvoked: true}
@@ -174,6 +182,9 @@ func (m *Manager) executeProviderWithCapture(
 		return rejectPrecondition(providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: publication execution context unavailable", backupasset.ErrInvalidState), Managed: true})
 	}
 	if session.Mode() == publication.ModeCompatibility {
+		if composed {
+			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: backupasset.ErrCapabilityUnavailable, Managed: true})
+		}
 		if beforeErr := invokeBeforeProvider(commandCtx, beforeExecutor); beforeErr != nil {
 			cleanupCtx, cleanupCancel := newPublicationCleanupContext(ctx)
 			completeErr := session.CompleteCompatibility(cleanupCtx)
@@ -254,6 +265,31 @@ func (m *Manager) executeProviderWithCapture(
 		recoveryPointID = rcloneAttempt.RecoveryPointID
 	default:
 		return rejectPrecondition(providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: unsupported managed publication provider", backupasset.ErrInvalidState), Managed: true})
+	}
+	if composed {
+		prepared, err := executor.PrepareComposedBackup(commandCtx, taskEntity, m.loadComposedCredential, logf, progressf)
+		if err != nil {
+			result := providerResultFromExecutor(-1, err)
+			result.Managed = true
+			return rejectPrecondition(result)
+		}
+		defer func() {
+			if err := prepared.Close(); err != nil && logf != nil {
+				logf("warn", "多来源备份暂存目录清理失败")
+			}
+		}()
+		if evidence, available := prepared.NamespaceEvidence(); available {
+			recorder, ok := session.(interface {
+				RecordComposedSourceNamespace(context.Context, backupsource.NamespaceEvidence) error
+			})
+			if !ok {
+				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: backupasset.ErrCapabilityUnavailable, Managed: true})
+			}
+			if err := recorder.RecordComposedSourceNamespace(commandCtx, evidence); err != nil {
+				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: err, Managed: true})
+			}
+		}
+		request.ComposedCapture = prepared
 	}
 	if beforeErr := invokeBeforeProvider(commandCtx, beforeExecutor); beforeErr != nil {
 		return rejectPrecondition(providerRunResult{ExitCode: -1, Err: beforeErr, Managed: true})

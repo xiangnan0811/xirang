@@ -1,7 +1,10 @@
 package handlers
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"xirang/backend/internal/backupasset/catalog"
+	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
 
 	"github.com/gin-gonic/gin"
+	"github.com/rs/zerolog"
 )
 
 func assertTaskRunResponseDoesNotLeak(t *testing.T, body string, forbidden []string) {
@@ -581,4 +587,136 @@ func TestTaskRunHandlerDeniesViewerWhenRunTaskWasDeleted(t *testing.T) {
 			t.Fatalf("期望状态码 403，实际: %d，body=%s", resp.Code, resp.Body.String())
 		}
 	})
+}
+
+type taskRunComposedLookupSpy struct {
+	pointID string
+	err     error
+	calls   int
+	scope   catalog.AuthorizationScope
+	taskID  uint
+	runID   uint
+}
+
+func (spy *taskRunComposedLookupSpy) BrowsableComposedPointForRun(_ context.Context, scope catalog.AuthorizationScope, taskID, runID uint) (string, error) {
+	spy.calls++
+	spy.scope, spy.taskID, spy.runID = scope, taskID, runID
+	return spy.pointID, spy.err
+}
+
+func TestTaskRunHandlerComposedPointDetail(t *testing.T) {
+	db := openTaskHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}, &model.NodeOwner{}, &model.RestoreDrillEvidence{}); err != nil {
+		t.Fatal(err)
+	}
+	node := model.Node{Name: "composed-node", Host: "10.0.0.8", Username: "root", AuthType: "key", BackupDir: "composed-node"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	taskEntity := model.Task{Name: "composed-task", NodeID: node.ID, ExecutorType: "composed", Status: "success"}
+	if err := db.Create(&taskEntity).Error; err != nil {
+		t.Fatal(err)
+	}
+	run := model.TaskRun{TaskID: taskEntity.ID, Status: "success", TriggerType: "manual"}
+	if err := db.Create(&run).Error; err != nil {
+		t.Fatal(err)
+	}
+	ordinaryTask := model.Task{Name: "ordinary-task", NodeID: node.ID, ExecutorType: "rsync", Status: "success"}
+	if err := db.Create(&ordinaryTask).Error; err != nil {
+		t.Fatal(err)
+	}
+	ordinaryRun := model.TaskRun{TaskID: ordinaryTask.ID, Status: "success", TriggerType: "manual"}
+	if err := db.Create(&ordinaryRun).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.NodeOwner{NodeID: node.ID, UserID: 77}).Error; err != nil {
+		t.Fatal(err)
+	}
+	pointID := strings.Repeat("a", 32)
+	for _, tc := range []struct {
+		name       string
+		role       string
+		userID     uint
+		point      string
+		lookupErr  error
+		without    bool
+		list       bool
+		ordinary   bool
+		wantStatus int
+		wantCalls  int
+		wantPoint  string
+	}{
+		{name: "exact authorized detail", role: "operator", userID: 77, point: pointID, wantStatus: 200, wantCalls: 1, wantPoint: pointID},
+		{name: "no eligible point", role: "admin", userID: 77, wantStatus: 200, wantCalls: 1},
+		{name: "viewer retains detail", role: "viewer", userID: 77, point: pointID, wantStatus: 200},
+		{name: "missing catalog scope retains detail", role: "admin", point: pointID, wantStatus: 200},
+		{name: "lookup unavailable retains detail", role: "admin", userID: 77, without: true, wantStatus: 200},
+		{name: "list unchanged", role: "admin", userID: 77, point: pointID, list: true, wantStatus: 200},
+		{name: "ordinary task has no catalog dependency", role: "admin", userID: 77, point: pointID, lookupErr: errors.New("FAKE_LOOKUP_ERROR_FOR_TEST_ONLY"), ordinary: true, wantStatus: 200},
+		{name: "ownership checked first", role: "operator", userID: 78, point: pointID, wantStatus: 403},
+		{name: "lookup failure retains admin detail", role: "admin", userID: 77, point: pointID, lookupErr: errors.New("FAKE_LOOKUP_ERROR_FOR_TEST_ONLY"), wantStatus: 200, wantCalls: 1},
+		{name: "lookup failure retains operator detail", role: "operator", userID: 77, point: pointID, lookupErr: errors.New("FAKE_LOOKUP_ERROR_FOR_TEST_ONLY"), wantStatus: 200, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previousLogger := logger.Log
+			logger.Log = zerolog.New(&logs)
+			t.Cleanup(func() { logger.Log = previousLogger })
+			spy := &taskRunComposedLookupSpy{pointID: tc.point, err: tc.lookupErr}
+			handler := NewTaskRunHandler(db)
+			if !tc.without {
+				handler.SetComposedPointLookup(spy)
+			}
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set("role", tc.role)
+				c.Set("userID", tc.userID)
+				c.Next()
+			})
+			router.GET("/task-runs/:id", handler.Get)
+			router.GET("/tasks/:id/runs", handler.ListByTask)
+			selectedRun := run
+			if tc.ordinary {
+				selectedRun = ordinaryRun
+			}
+			path := fmt.Sprintf("/task-runs/%d", selectedRun.ID)
+			if tc.list {
+				path = fmt.Sprintf("/tasks/%d/runs", taskEntity.ID)
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+			if response.Code != tc.wantStatus || spy.calls != tc.wantCalls {
+				t.Fatalf("status=%d calls=%d body=%s", response.Code, spy.calls, response.Body.String())
+			}
+			if tc.wantCalls != 0 && (spy.scope != (catalog.AuthorizationScope{Role: tc.role, UserID: tc.userID}) || spy.taskID != taskEntity.ID || spy.runID != run.ID) {
+				t.Fatalf("lookup scope=%+v task=%d run=%d", spy.scope, spy.taskID, spy.runID)
+			}
+			if strings.Contains(response.Body.String(), "FAKE_LOOKUP_ERROR_FOR_TEST_ONLY") {
+				t.Fatalf("internal lookup error leaked: %s", response.Body.String())
+			}
+			if tc.lookupErr != nil && tc.wantCalls != 0 {
+				if !strings.Contains(logs.String(), `"module":"task_run_handler"`) || !strings.Contains(logs.String(), `"level":"warn"`) ||
+					!strings.Contains(logs.String(), fmt.Sprintf(`"task_run_id":%d`, run.ID)) || strings.Contains(logs.String(), "FAKE_LOOKUP_ERROR_FOR_TEST_ONLY") {
+					t.Fatalf("unexpected lookup failure log: %s", logs.String())
+				}
+			}
+			if tc.wantStatus != 200 || tc.list {
+				if strings.Contains(response.Body.String(), "composed_recovery_point_id") {
+					t.Fatalf("unexpected point field: %s", response.Body.String())
+				}
+				return
+			}
+			var envelope struct {
+				Code int            `json:"code"`
+				Data map[string]any `json:"data"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			value, present := envelope.Data["composed_recovery_point_id"]
+			if envelope.Code != 200 || envelope.Data["id"] != float64(selectedRun.ID) || (tc.wantPoint == "" && present) || (tc.wantPoint != "" && value != tc.wantPoint) {
+				t.Fatalf("unexpected detail response: %s", response.Body.String())
+			}
+		})
+	}
 }

@@ -529,7 +529,8 @@ export function mapRecoveryPoint(value: unknown): CatalogProjection<BackupRecove
     return blocked();
   }
   const catalog = mapCatalogStatus(value.catalog);
-  if (catalog.status !== "available") {
+  const composedSource = value.composed_source === undefined ? false : value.composed_source;
+  if (catalog.status !== "available" || typeof composedSource !== "boolean") {
     return blocked();
   }
   return available({
@@ -538,6 +539,7 @@ export function mapRecoveryPoint(value: unknown): CatalogProjection<BackupRecove
     producingNodeId: finiteInteger(value.producing_node_id) ?? 0,
     producingNodeName: stringValue(value.producing_node_name),
     catalog,
+    ...(composedSource ? { composedSource: true } : {}),
   });
 }
 

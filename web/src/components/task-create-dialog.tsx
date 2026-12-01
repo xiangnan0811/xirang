@@ -1,13 +1,16 @@
-import { useCallback, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { Pencil, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FormDialog, type DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { useDialogDraft } from "@/hooks/use-dialog-draft";
-import { ApiError } from "@/lib/api/core";
+import { ApiError, getAuthSessionGeneration } from "@/lib/api/core";
+import { apiClient } from "@/lib/api/client";
 import { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 import type {
+  AppCredential,
+  BackupSourcesConfig,
   NewTaskInput,
   NodeRecord,
   PolicyRecord,
@@ -19,6 +22,16 @@ import type {
 import { TaskBasics } from "@/components/task-create-dialog.basics";
 import { TaskSchedule } from "@/components/task-create-dialog.schedule";
 import { TaskAdvanced } from "@/components/task-create-dialog.advanced";
+import { TaskComposedSources, type ComposedCredentialsState } from "@/components/task-create-dialog.composed";
+import {
+  draftsToConfig,
+  hasComposedErrors,
+  sameComposedDrafts,
+  sourcesToDrafts,
+  validateComposedSources,
+  type ComposedSourceDraft,
+  type ComposedValidation,
+} from "@/components/task-create-dialog.composed.utils";
 
 export type TaskDraft = {
   name: string;
@@ -36,6 +49,7 @@ export type TaskDraft = {
   resticRepositoryVersion: "" | "1" | "2";
   rcloneBandwidthLimit: string;
   rcloneTransfers: string;
+  composedSources: ComposedSourceDraft[];
 };
 
 const defaultDraft: TaskDraft = {
@@ -54,6 +68,7 @@ const defaultDraft: TaskDraft = {
   resticRepositoryVersion: "",
   rcloneBandwidthLimit: "",
   rcloneTransfers: "",
+  composedSources: [],
 };
 
 function parseExcludePatterns(raw: string): string[] {
@@ -72,6 +87,12 @@ function mergeTaskDraftThreeWay(
   const merged: TaskDraft = { ...latestDraft };
   const copyIfEdited = <K extends keyof TaskDraft>(key: K) => {
     if (key === "dependsOnTaskId" || key === "cronSpec") {
+      return;
+    }
+    if (key === "composedSources") {
+      if (!sameComposedDrafts(currentDraft.composedSources, previousBaseline.composedSources)) {
+        merged.composedSources = currentDraft.composedSources;
+      }
       return;
     }
     if (currentDraft[key] !== previousBaseline[key]) {
@@ -145,6 +166,7 @@ function taskRecordToDraft(task: TaskRecord): TaskDraft {
     resticRepositoryVersion: restic.repositoryVersion,
     rcloneBandwidthLimit: rclone.bandwidthLimit,
     rcloneTransfers: rclone.transfers,
+    composedSources: task.executorType === "composed" ? sourcesToDrafts(task.backupSources) : [],
   };
 }
 
@@ -208,14 +230,22 @@ function buildCreateInput(draft: TaskDraft, nodeId: number, dependsOnTaskId: num
     dependsOnTaskId,
     executorType: draft.executorType,
     command: draft.executorType === "command" ? draft.command.trim() || undefined : undefined,
-    rsyncSource: draft.executorType !== "command" ? draft.rsyncSource.trim() || undefined : undefined,
+    rsyncSource: draft.executorType !== "command" && draft.executorType !== "composed" ? draft.rsyncSource.trim() || undefined : undefined,
     rsyncTarget: draft.executorType === "rclone" && !managedRclone ? draft.rsyncTarget.trim() || undefined : undefined,
     executorConfig,
+    backupSources: draft.executorType === "composed" ? draftsToConfig(draft.composedSources) : undefined,
     cronSpec: dependsOnTaskId ? "" : draft.cronSpec.trim(),
   };
 }
 
-function buildUpdateInput(task: TaskRecord, draft: TaskDraft, nodeId: number, dependsOnTaskId: number | null, managedRclone: boolean): UpdateTaskInput {
+function buildUpdateInput(
+  task: TaskRecord,
+  draft: TaskDraft,
+  nodeId: number,
+  dependsOnTaskId: number | null,
+  managedRclone: boolean,
+  composedSourcesEditable: boolean,
+): UpdateTaskInput {
   const baseline = taskRecordToDraft(task);
   const input: UpdateTaskInput = {
     expectedRevision: task.revision ?? "",
@@ -244,7 +274,7 @@ function buildUpdateInput(task: TaskRecord, draft: TaskDraft, nodeId: number, de
   if (draft.executorType === "command" && draft.command.trim() !== baseline.command.trim()) {
     input.command = draft.command.trim();
   }
-  if (draft.executorType !== "command" && draft.rsyncSource.trim() !== baseline.rsyncSource.trim()) {
+  if (draft.executorType !== "command" && draft.executorType !== "composed" && draft.rsyncSource.trim() !== baseline.rsyncSource.trim()) {
     input.rsyncSource = draft.rsyncSource.trim();
   }
   if (draft.executorType === "rclone" && !managedRclone && draft.rsyncTarget.trim() !== baseline.rsyncTarget.trim()) {
@@ -292,6 +322,14 @@ function buildUpdateInput(task: TaskRecord, draft: TaskDraft, nodeId: number, de
     }
   }
 
+  if (
+    draft.executorType === "composed"
+    && composedSourcesEditable
+    && (baseline.executorType !== "composed" || !sameComposedDrafts(draft.composedSources, baseline.composedSources))
+  ) {
+    input.backupSources = draftsToConfig(draft.composedSources);
+  }
+
   return input;
 }
 
@@ -306,6 +344,10 @@ type TaskEditorDialogProps = {
   onReloadTask?: (taskId: number) => Promise<TaskRecord | null>;
   editingTask?: TaskRecord | null;
   onCloseAutoFocus?: DialogCloseAutoFocus;
+  /** Session token for composed preflight and credential options. */
+  authToken?: string | null;
+  /** Composed sources are admin-written; other roles cannot create or change them. */
+  canEditComposedSources?: boolean;
 };
 
 export function TaskEditorDialog({
@@ -319,6 +361,8 @@ export function TaskEditorDialog({
   onReloadTask,
   editingTask,
   onCloseAutoFocus,
+  authToken = null,
+  canEditComposedSources = false,
 }: TaskEditorDialogProps) {
   const { t } = useTranslation();
   const [reloadedTask, setReloadedTask] = useState<TaskRecord | null>(null);
@@ -341,6 +385,9 @@ export function TaskEditorDialog({
   const [conflict, setConflict] = useState(false);
   const [scheduleConflictNotice, setScheduleConflictNotice] = useState(false);
   const [scheduleSyncNotice, setScheduleSyncNotice] = useState(false);
+  const [composedValidation, setComposedValidation] = useState<ComposedValidation | null>(null);
+  const [credentialReload, setCredentialReload] = useState(0);
+  const [credentialLoad, setCredentialLoad] = useState<{ key: string; list: AppCredential[] | null } | null>(null);
   const dialogSessionRef = useRef<{ open: boolean; taskId: number | null; seq: number }>({
     open,
     taskId: editingTask?.id ?? null,
@@ -370,11 +417,16 @@ export function TaskEditorDialog({
     setScheduleSyncNotice(false);
     setCronBuilderValid(true);
     setErrors({});
+    setComposedValidation(null);
   }
 
   const effectiveEditingTask = reloadedTask ?? editingTask ?? null;
   const isEditing = Boolean(effectiveEditingTask);
   const managedRclone = isManagedRclone(effectiveEditingTask);
+  const editingComposed = effectiveEditingTask?.executorType === "composed";
+  // An unreadable saved config is never rebuilt from partial rows; sources stay as saved.
+  const composedUnreadable = editingComposed && !effectiveEditingTask?.backupSources;
+  const composedSourcesEditable = canEditComposedSources && !composedUnreadable;
   const [draft, setDraft] = useDialogDraft<TaskDraft, TaskRecord>(
     open,
     defaultDraft,
@@ -396,6 +448,42 @@ export function TaskEditorDialog({
 
   const selectedPolicy = policies.find((policy) => String(policy.id) === draft.policyId);
   const rsyncSourceOptional = !isEditing && Boolean(selectedPolicy?.sourcePath?.trim());
+
+  // Load app credentials only while editable composed sources are shown (reading them needs
+  // app_credentials:read, which read-only roles lack); the request key also tracks retries.
+  const credentialKey = open && draft.executorType === "composed" && composedSourcesEditable && authToken
+    ? `${authToken}:${credentialReload}`
+    : null;
+  useEffect(() => {
+    if (!credentialKey || !authToken) return;
+    const controller = new AbortController();
+    const generation = getAuthSessionGeneration();
+    const isCurrent = () => !controller.signal.aborted && generation === getAuthSessionGeneration();
+    apiClient.getCredentials(authToken, controller.signal)
+      .then((list) => {
+        if (isCurrent()) setCredentialLoad({ key: credentialKey, list });
+      })
+      .catch(() => {
+        if (isCurrent()) setCredentialLoad({ key: credentialKey, list: null });
+      });
+    return () => controller.abort();
+  }, [credentialKey, authToken]);
+  const credentialsState: ComposedCredentialsState = credentialKey === null
+    ? "idle"
+    : credentialLoad?.key !== credentialKey
+      ? "loading"
+      : credentialLoad.list ? "ready" : "error";
+  const credentials = credentialsState === "ready" ? credentialLoad?.list ?? null : null;
+
+  const setComposedSources = useCallback((update: (prev: ComposedSourceDraft[]) => ComposedSourceDraft[]) => {
+    updateDraft((prev) => ({ ...prev, composedSources: update(prev.composedSources) }));
+  }, [updateDraft]);
+
+  const validateComposedDraft = (): BackupSourcesConfig | null => {
+    const validation = validateComposedSources(draftRef.current.composedSources, credentials);
+    setComposedValidation(validation);
+    return hasComposedErrors(validation) ? null : draftsToConfig(draftRef.current.composedSources);
+  };
 
   const handleBuilderValidityChange = useCallback((isValid: boolean) => {
     setCronBuilderValid(isValid);
@@ -440,6 +528,7 @@ export function TaskEditorDialog({
       setScheduleConflictNotice(scheduleConflict);
       setScheduleSyncNotice(false);
       setErrors({});
+      setComposedValidation(null);
     } catch {
       if (isDialogSessionCurrent(capturedSeq, targetTaskId)) {
         setReloadFailed(true);
@@ -474,8 +563,22 @@ export function TaskEditorDialog({
     if (!dependsOnTaskId && !cronBuilderValid) {
       nextErrors.cronSpec = t("cron.builderInvalidHint");
     }
+    let composedInvalid = false;
+    if (currentDraft.executorType === "composed") {
+      const sourcesChanged = !effectiveEditingTask
+        || effectiveEditingTask.executorType !== "composed"
+        || !sameComposedDrafts(currentDraft.composedSources, taskRecordToDraft(effectiveEditingTask).composedSources);
+      if (!sourcesChanged) {
+        setComposedValidation(null);
+      } else if (!composedSourcesEditable) {
+        composedInvalid = true;
+        setComposedValidation({ listError: "composedSources.errors.adminRequired", sourceErrors: {} });
+      } else {
+        composedInvalid = validateComposedDraft() === null;
+      }
+    }
     setErrors(nextErrors);
-    if (!nodeId || Object.keys(nextErrors).length > 0) {
+    if (!nodeId || Object.keys(nextErrors).length > 0 || composedInvalid) {
       return;
     }
 
@@ -488,7 +591,7 @@ export function TaskEditorDialog({
     setReloadFailed(false);
     try {
       if (effectiveEditingTask) {
-        const input = buildUpdateInput(effectiveEditingTask, currentDraft, nodeId, dependsOnTaskId, managedRclone);
+        const input = buildUpdateInput(effectiveEditingTask, currentDraft, nodeId, dependsOnTaskId, managedRclone, composedSourcesEditable);
         if (!input.expectedRevision) {
           setConflict(true);
           return;
@@ -633,6 +736,7 @@ export function TaskEditorDialog({
         policies={policies}
         tasks={tasks}
         editingTask={effectiveEditingTask}
+        allowComposedExecutor={isEditing ? editingComposed : canEditComposedSources}
         saving={fieldsDisabled}
         errors={errors}
       />
@@ -655,6 +759,23 @@ export function TaskEditorDialog({
         rsyncSourceOptional={rsyncSourceOptional}
         errors={errors}
       />
+
+      {draft.executorType === "composed" ? (
+        <TaskComposedSources
+          sources={draft.composedSources}
+          setSources={setComposedSources}
+          disabled={fieldsDisabled}
+          readOnly={!canEditComposedSources}
+          unreadable={composedUnreadable}
+          validation={composedValidation}
+          onValidate={validateComposedDraft}
+          nodeId={toNumberOrNull(draft.nodeId)}
+          token={authToken}
+          credentials={credentials}
+          credentialsState={credentialsState}
+          onRetryCredentials={() => setCredentialReload((value) => value + 1)}
+        />
+      ) : null}
     </FormDialog>
   );
 }

@@ -33,6 +33,7 @@ import { AssetOverlays } from "./asset-overlays";
 import type { BackupAssetsOverlaySection } from "./use-backup-assets-state";
 import { AssetPreview } from "./asset-preview";
 import { BackupFileSplitPane } from "./backup-file-split-pane";
+import { ComposedSourcePicker } from "./composed-source-picker";
 import {
   assetRefKey,
   createBackupAssetsRestorationRegistry,
@@ -106,13 +107,20 @@ export function BackupAssetsWorkspace({
   const lastRestorationContextRef = useRef<string | null>(null);
   const browseSearchAnchorRef = useRef<Partial<BackupAssetsRouteState> | null>(null);
   const [restorationAnchor, setRestorationAnchor] = useState<BackupAssetsRestorationAnchor | null>(null);
+  const composedSources = controller.composedSources;
+  const [reviewScope, setReviewScope] = useState(composedSources.scopeKey);
+  if (reviewScope !== composedSources.scopeKey) {
+    setReviewScope(composedSources.scopeKey);
+    setExportReviewSnapshot(null);
+    setRecoveryDialogOpen(false);
+  }
   const recovery = useBackupRecovery({
     token: processingRuntime?.token ?? null,
     role: processingRuntime?.role ?? null,
     sessionKey: processingRuntime?.userId === null || processingRuntime?.userId === undefined
       ? null
       : String(processingRuntime.userId),
-    contextKey: `${controller.state.route.repositoryId ?? ""}:${controller.state.route.recoveryPointId ?? ""}`,
+    contextKey: `${controller.state.route.repositoryId ?? ""}:${controller.state.route.recoveryPointId ?? ""}:${composedSources.scopeKey}`,
     ensureStepUpProof: processingRuntime?.ensureStepUpProof,
     onRouteChange: (handles, options) => {
       onRoutePatch({
@@ -560,6 +568,9 @@ export function BackupAssetsWorkspace({
     </section>
   );
 
+  // Let source details grow with the page while keeping room for file rows and actions.
+  const mobileWithSources = viewport === "mobile" && composedSources.applicable;
+
   return (
     <>
       <div
@@ -569,10 +580,9 @@ export function BackupAssetsWorkspace({
           ? "flex min-h-[20rem] flex-col overflow-hidden border-b border-border"
           : "flex min-h-[36rem] flex-col overflow-hidden border-b border-border"}
         style={{
-          height:
-            viewport === "mobile"
-              ? "calc(100dvh - 20.5rem)"
-              : "calc(100dvh - 14.25rem)",
+          height: mobileWithSources ? undefined : viewport === "mobile"
+            ? "calc(100dvh - 20.5rem)"
+            : "calc(100dvh - 14.25rem)",
         }}
       >
         <div className="flex min-h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-2">
@@ -603,21 +613,41 @@ export function BackupAssetsWorkspace({
             {controller.selectedRecoveryPoint?.producingNodeName ?? t("backupAssets.sources.title")}
           </span>
         </div>
-        <BackupFileSplitPane
-          browser={browser}
-          preview={
-            <aside
-              aria-label={t("backupAssets.regions.inspector")}
-              data-testid={viewport === "mobile" ? "backup-assets-mobile-inspector" : undefined}
-              className="flex h-full min-h-0 flex-col overflow-hidden"
-            >
-              {inspector ?? <WorkspacePendingState icon={PanelRight} text={t("backupAssets.states.selectAsset")} />}
-            </aside>
-          }
-          previewActive={inspector !== null}
-          onBack={closeInspector}
-          onSequentialChange={setSequentialLayout}
-        />
+        {composedSources.applicable ? (
+          <ComposedSourcePicker
+            filter={{
+              ...composedSources,
+              select: (sourceId) => {
+                controller.actions.detachContent();
+                controller.actions.clearSelection();
+                lastRestorationContextRef.current = null;
+                setRestorationAnchor(null);
+                composedSources.select(sourceId);
+              },
+            }}
+            canRecover={processingRuntime?.role === "admin" && controller.selectedRecoveryPoint?.capabilities.restore === true}
+          />
+        ) : null}
+        <div
+          className="flex min-h-0 flex-1 flex-col"
+          style={mobileWithSources ? { minHeight: "max(30rem, calc(100dvh - 20.5rem))" } : undefined}
+        >
+          <BackupFileSplitPane
+            browser={browser}
+            preview={
+              <aside
+                aria-label={t("backupAssets.regions.inspector")}
+                data-testid={viewport === "mobile" ? "backup-assets-mobile-inspector" : undefined}
+                className="flex h-full min-h-0 flex-col overflow-hidden"
+              >
+                {inspector ?? <WorkspacePendingState icon={PanelRight} text={t("backupAssets.states.selectAsset")} />}
+              </aside>
+            }
+            previewActive={inspector !== null}
+            onBack={closeInspector}
+            onSequentialChange={setSequentialLayout}
+          />
+        </div>
       </div>
       <AssetOverlays
         section={overlaySection}

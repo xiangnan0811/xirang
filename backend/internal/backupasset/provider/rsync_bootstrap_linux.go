@@ -317,6 +317,89 @@ func validateRsyncManagedRootBootstrapSeparation(ctx context.Context, managedRoo
 	return ctx.Err()
 }
 
+func validateRsyncManagedRootBootstrapSourceSeparation(ctx context.Context, managedRoot, source string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sourceParent := filepath.Dir(source)
+	var sourceParentFD int
+	var err error
+	if sourceParent == string(filepath.Separator) {
+		sourceParentFD, err = unix.Open(sourceParent, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return rsyncManagedTreeSystemError(err)
+		}
+	} else {
+		sourceParentFD, _, _, _, err = openTrustedRsyncManagedRoot(sourceParent)
+		if err != nil {
+			return err
+		}
+	}
+	defer func() { _ = unix.Close(sourceParentFD) }()
+
+	sourceFD, err := unix.Openat2(sourceParentFD, filepath.Base(source), &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return rsyncManagedTreeSystemError(err)
+	}
+	defer func() { _ = unix.Close(sourceFD) }()
+	var sourceStat unix.Stat_t
+	if err := unix.Fstat(sourceFD, &sourceStat); err != nil {
+		return rsyncManagedTreeSystemError(err)
+	}
+	switch sourceStat.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		return validateRsyncManagedRootBootstrapSeparation(ctx, managedRoot, source)
+	case unix.S_IFREG:
+		// A file-only bind mount has an unrelated parent, so directory ancestry
+		// cannot detect it. Reopen the file without crossing a mount boundary.
+		checkedFD, err := unix.Openat2(sourceParentFD, filepath.Base(source), &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+		})
+		if err != nil {
+			return rsyncManagedTreeSystemError(err)
+		}
+		defer func() { _ = unix.Close(checkedFD) }()
+		var checkedStat unix.Stat_t
+		if err := unix.Fstat(checkedFD, &checkedStat); err != nil {
+			return rsyncManagedTreeSystemError(err)
+		}
+		if checkedStat.Mode&unix.S_IFMT != unix.S_IFREG || checkedStat.Dev != sourceStat.Dev || checkedStat.Ino != sourceStat.Ino {
+			return fmt.Errorf("%w: source changed during separation check", errRsyncManagedTreeUnsafe)
+		}
+	default:
+		return fmt.Errorf("%w: source is not a regular file or directory", errRsyncManagedTreeUnsafe)
+	}
+
+	parentFD, _, _, _, err := openTrustedRsyncManagedRoot(filepath.Dir(managedRoot))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(parentFD) }()
+	managedFD, err := unix.Openat2(parentFD, filepath.Base(managedRoot), &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if errors.Is(err, unix.ENOENT) {
+		return ctx.Err()
+	}
+	if err != nil {
+		return rsyncManagedTreeSystemError(err)
+	}
+	defer func() { _ = unix.Close(managedFD) }()
+	managedIsSourceAncestor, err := rsyncManagedTreeDirectoryIsAncestor(managedFD, sourceParentFD)
+	if err != nil {
+		return err
+	}
+	if managedIsSourceAncestor {
+		return fmt.Errorf("%w: source and managed root overlap", errRsyncManagedTreeUnsafe)
+	}
+	return ctx.Err()
+}
+
 func validateRsyncManagedRootSeparation(ctx context.Context, managedRoot, otherRoot string) error {
 	if err := ctx.Err(); err != nil {
 		return err

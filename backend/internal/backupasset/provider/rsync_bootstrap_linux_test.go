@@ -297,3 +297,122 @@ func TestReadRepositoryMarkerRejectsFIFOWithoutBlocking(t *testing.T) {
 		t.Fatal("FIFO marker read blocked")
 	}
 }
+
+func TestBootstrapSourceSeparationRegularFilesAndDirectories(t *testing.T) {
+	base := t.TempDir()
+	parent := filepath.Join(base, "parent")
+	managed := filepath.Join(parent, "managed")
+	directory := filepath.Join(base, "directory")
+	for _, dir := range []string{parent, directory} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sibling := filepath.Join(parent, "sibling")
+	besideParent := filepath.Join(base, "beside-parent")
+	for _, file := range []string{sibling, besideParent} {
+		if err := os.WriteFile(file, []byte("source"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, source := range []string{sibling, besideParent, directory} {
+		if err := ValidateRsyncManagedRootBootstrapSourceSeparation(context.Background(), managed, source); err != nil {
+			t.Fatalf("separate source %q rejected before bootstrap: %v", source, err)
+		}
+	}
+	if err := ValidateRsyncManagedRootBootstrapSeparation(context.Background(), managed, sibling); err == nil {
+		t.Fatal("directory-only separation accepted a regular file")
+	}
+	if err := os.Mkdir(managed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(managed, "source")
+	if err := os.WriteFile(inside, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{sibling, besideParent, directory} {
+		if err := ValidateRsyncManagedRootBootstrapSourceSeparation(context.Background(), managed, source); err != nil {
+			t.Fatalf("separate source %q rejected after bootstrap: %v", source, err)
+		}
+	}
+	for _, source := range []string{inside, parent, managed, filepath.Join(base, "missing")} {
+		if err := ValidateRsyncManagedRootBootstrapSourceSeparation(context.Background(), managed, source); err == nil {
+			t.Fatalf("unsafe source %q accepted", source)
+		}
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(sibling, link); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(base, "fifo")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{link, fifo} {
+		if err := ValidateRsyncManagedRootBootstrapSourceSeparation(context.Background(), managed, source); err == nil {
+			t.Fatalf("nonregular source %q accepted", source)
+		}
+	}
+}
+
+func TestBootstrapSourceSeparationRejectsBindAliasedManagedAncestor(t *testing.T) {
+	base := t.TempDir()
+	managed := filepath.Join(base, "managed")
+	alias := filepath.Join(base, "alias")
+	for _, dir := range []string{managed, alias} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(managed, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managed, "nested", "source"), []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount(managed, alias, "", unix.MS_BIND, ""); err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) {
+			t.Skipf("bind mount unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Unmount(alias, 0); err != nil {
+			t.Errorf("unmount bind alias: %v", err)
+		}
+	})
+	for _, source := range []string{alias, filepath.Join(alias, "nested"), filepath.Join(alias, "nested", "source")} {
+		if err := ValidateRsyncManagedRootBootstrapSourceSeparation(context.Background(), managed, source); err == nil {
+			t.Fatalf("source %q under bind-aliased managed root accepted", source)
+		}
+	}
+}
+
+func TestBootstrapSourceSeparationRejectsFileOnlyBindAlias(t *testing.T) {
+	base := t.TempDir()
+	managed := filepath.Join(base, "managed")
+	if err := os.Mkdir(managed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(managed, "source")
+	alias := filepath.Join(base, "alias")
+	for _, path := range []string{inside, alias} {
+		if err := os.WriteFile(path, []byte("source"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unix.Mount(inside, alias, "", unix.MS_BIND, ""); err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) {
+			t.Skipf("bind mount unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Unmount(alias, 0); err != nil {
+			t.Errorf("unmount file bind alias: %v", err)
+		}
+	})
+	if err := ValidateRsyncManagedRootBootstrapSourceSeparation(context.Background(), managed, alias); err == nil {
+		t.Fatal("file-only bind alias of managed source accepted")
+	}
+}

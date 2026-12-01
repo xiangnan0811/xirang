@@ -2673,6 +2673,18 @@ type managedRecoveryPinnedSource struct {
 
 func (managedRecoveryPinnedSource) Close() error { return nil }
 
+func (source managedRecoveryPinnedSource) MaterializeComposedEntries(
+	ctx context.Context, entries []provider.RestoreEntry,
+) ([]provider.RsyncComposedEntry, error) {
+	composed, ok := source.RsyncRestoreSource.(provider.RsyncComposedRestoreSource)
+	if !ok || nilManagedRecoveryDependency(composed) {
+		return nil, provider.ErrRsyncRestoreUnavailable
+	}
+	return composed.MaterializeComposedEntries(ctx, entries)
+}
+
+var _ provider.RsyncComposedRestoreSource = managedRecoveryPinnedSource{}
+
 func (bridge *managedRecoveryClaimRestoreBridge) Execute(
 	ctx context.Context,
 	call provider.RsyncRestoreExecuteCall,

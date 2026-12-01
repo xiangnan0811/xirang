@@ -2,6 +2,7 @@ package rsyncconfinement
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,6 +33,8 @@ type helperRequest struct {
 	// for a no-trailing-slash source operand. It is emitted only by the
 	// confinement command builder/remote command builder after validation.
 	PreserveDirectoryRoot bool
+	// ProofNonce requests private evidence for the already pinned read operand.
+	ProofNonce string
 }
 type helperExitError struct {
 	code int
@@ -56,7 +59,26 @@ func (err *helperExitError) ExitCode() int {
 // requested one-shot Rsync process. It never starts a daemon.
 const helperCleanupCommand = "--cleanup-mounts"
 
+const NamespaceProofCapabilityCommand = "--namespace-proof-capability"
+const NamespaceProofCapabilityResponse = "xirang-namespace-proof-1"
+
+func validProofNonce(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func RunHelper(args []string) error {
+	if len(args) == 1 && args[0] == NamespaceProofCapabilityCommand {
+		_, err := fmt.Fprintln(os.Stdout, NamespaceProofCapabilityResponse)
+		return err
+	}
 	if len(args) > 0 && args[0] == helperCleanupCommand {
 		return runHelperCleanup(args[1:])
 	}
@@ -93,6 +115,11 @@ func parseHelperRequest(args []string) (helperRequest, error) {
 				return request, fmt.Errorf("%w: unsupported helper protocol", ErrInvalidRequest)
 			}
 			protocolSeen = true
+		case "--namespace-proof-nonce":
+			if request.ProofNonce != "" || !validProofNonce(value) {
+				return request, fmt.Errorf("%w: invalid namespace proof nonce", ErrInvalidRequest)
+			}
+			request.ProofNonce = value
 		case "--binary":
 			if request.Binary != "" {
 				return request, fmt.Errorf("%w: duplicate binary", ErrInvalidRequest)

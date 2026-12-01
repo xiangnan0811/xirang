@@ -45,6 +45,8 @@ type RecoveryPlanSecurityRequest struct {
 	Selection   ExactSelection `json:"-"`
 	MaxItems    int            `json:"-"`
 	MaxBytes    int64          `json:"-"`
+	// RequestMissingScans is set only during plan creation, after selection freezing.
+	RequestMissingScans bool `json:"-"`
 }
 
 func (RecoveryPlanSecurityRequest) String() string   { return "[recovery security request]" }
@@ -220,7 +222,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 	selection, err := materializer.selections.FreezeSelection(nonNilRecoveryAPIContext(ctx), SourceSelectionRequest{
 		RepositoryID: intent.RepositoryID, RecoveryPointID: intent.RecoveryPointID,
 		CatalogGenerationID: intent.CatalogGenerationID, AssetRefs: refs,
-		MaxItems: materializer.policy.MaxSelectionItems,
+		MaxItems: materializer.policy.MaxSelectionItems, TargetMode: intent.TargetMode,
 	})
 	if err != nil {
 		return CreatePlanRequest{}, err
@@ -236,6 +238,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 	security, err := materializer.security.ObserveRecoveryPlanSecurity(observeCtx, RecoveryPlanSecurityRequest{
 		RequesterID: intent.RequesterID, Selection: selection,
 		MaxItems: materializer.policy.MaxSelectionItems, MaxBytes: materializer.policy.MaxLogicalBytes,
+		RequestMissingScans: true,
 	})
 	if err != nil {
 		return CreatePlanRequest{}, err
@@ -369,7 +372,8 @@ func validateRecoveryPlanTargetEnumeration(
 		}
 		item, exists := wanted[*operation.Source.AssetRef]
 		if !exists || operation.TargetRelativeLocator != item.TargetRelativeLocator ||
-			operation.EstimatedBytes != item.Bytes {
+			operation.EstimatedBytes != item.Bytes || operation.DisplayClass != item.DisplayClass ||
+			(operation.Kind == RecoveryOperationCreate && operation.ExpectedPostIdentityDigest != item.ContentDigest) {
 			return RecoveryOperationProducts{}, ErrRecoveryTargetChanged
 		}
 		seen[*operation.Source.AssetRef] = struct{}{}

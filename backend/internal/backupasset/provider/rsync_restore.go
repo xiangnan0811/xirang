@@ -86,6 +86,57 @@ func NewRsyncRestoreIntent(request RestoreRequest, source RsyncRestoreSource, ta
 	if request.Provider != backupasset.ProviderRsync || request.ValidateIntent() != nil || request.Rsync == nil || source == nil || targetWriter == nil {
 		return RsyncRestoreIntent{}, invalidRestoreRequest("invalid Rsync restore intent")
 	}
+	return newRsyncRestoreIntent(request, source, targetWriter), nil
+}
+
+// NewRsyncComposedRestoreIntent hands an exact authenticated structural
+// declaration to the Recovery runner. The runner must materialize and bind
+// the private shape again before issuing any target write authority.
+func NewRsyncComposedRestoreIntent(ctx context.Context, request RestoreRequest, source RsyncRestoreSource, targetWriter RsyncTargetWriter) (RsyncRestoreIntent, error) {
+	if request.Provider != backupasset.ProviderRsync || request.ValidateRsyncResolutionIntent() != nil ||
+		request.Rsync == nil || source == nil || targetWriter == nil {
+		return RsyncRestoreIntent{}, invalidRestoreRequest("invalid composed Rsync restore intent")
+	}
+	typed, ok := source.(RsyncComposedRestoreSource)
+	if !ok {
+		return RsyncRestoreIntent{}, invalidRestoreRequest("composed Rsync source unavailable")
+	}
+	entries, err := typed.MaterializeComposedEntries(ctx, request.Entries)
+	if err != nil || len(entries) != len(request.Entries) {
+		return RsyncRestoreIntent{}, invalidRestoreRequest("composed Rsync declarations changed")
+	}
+	hasStructure := false
+	for i, entry := range entries {
+		declared := request.Entries[i]
+		if entry.AssetRef != declared.AssetRef || entry.Type != declared.Type || entry.Size != declared.ExpectedSize {
+			return RsyncRestoreIntent{}, invalidRestoreRequest("composed Rsync entry changed")
+		}
+		switch entry.Type {
+		case backupasset.CatalogEntryFile:
+			if !validRestoreDigest(entry.ContentDigest) || entry.LinkTarget != "" {
+				return RsyncRestoreIntent{}, invalidRestoreRequest("invalid composed file")
+			}
+		case backupasset.CatalogEntryDirectory:
+			if entry.Size != 0 || entry.ContentDigest != "" || entry.LinkTarget != "" {
+				return RsyncRestoreIntent{}, invalidRestoreRequest("invalid composed directory")
+			}
+			hasStructure = true
+		case backupasset.CatalogEntrySymlink:
+			if entry.Size != 0 || entry.ContentDigest != "" || entry.LinkTarget == "" {
+				return RsyncRestoreIntent{}, invalidRestoreRequest("invalid composed link")
+			}
+			hasStructure = true
+		default:
+			return RsyncRestoreIntent{}, invalidRestoreRequest("unsupported composed entry")
+		}
+	}
+	if !hasStructure {
+		return RsyncRestoreIntent{}, invalidRestoreRequest("composed structure required")
+	}
+	return newRsyncRestoreIntent(request, source, targetWriter), nil
+}
+
+func newRsyncRestoreIntent(request RestoreRequest, source RsyncRestoreSource, targetWriter RsyncTargetWriter) RsyncRestoreIntent {
 	return RsyncRestoreIntent{
 		Source:       source,
 		TargetWriter: targetWriter,
@@ -103,7 +154,7 @@ func NewRsyncRestoreIntent(request RestoreRequest, source RsyncRestoreSource, ta
 		ConflictPolicy: request.ConflictPolicy,
 		Fence:          request.Fence,
 		Checkpoint:     request.Checkpoint,
-	}, nil
+	}
 }
 
 func ValidateRsyncRestoreRunnerObservation(request RestoreRequest, evidence RsyncRestoreRunnerEvidence) error {

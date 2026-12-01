@@ -47,19 +47,37 @@ func (executor *RsyncPublicationExecutor) RunRestore(ctx context.Context, task m
 func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context, request PublicationExecutionRequest, logf LogFunc, progressf ProgressFunc) (PublicationExecutionResult, error) {
 	attempt, err := request.Attempt.RsyncTreeAttempt()
 	if executor == nil || executor.strategy == nil || executor.strategy.Kind() != backupasset.ProviderRsync || executor.legacy == nil || err != nil ||
-		request.TaskRunID == 0 || request.Task.ID == 0 || request.RsyncTreeInput == nil || request.Task.ID != attempt.TaskID ||
-		request.TaskRunID != attempt.TaskRunID || strings.ToLower(strings.TrimSpace(request.Task.ExecutorType)) != "rsync" {
+		request.TaskRunID == 0 || request.Task.ID == 0 || request.RsyncTreeInput == nil ||
+		request.Task.ID != attempt.TaskID || request.TaskRunID != attempt.TaskRunID {
 		return PublicationExecutionResult{}, fmt.Errorf("%w: managed Rsync publication executor unavailable", backupasset.ErrInvalidState)
 	}
 	input := cloneRsyncTreePublicationInput(*request.RsyncTreeInput)
 	if input.Source.LocalPath != "" || input.Source.Remote != nil {
 		return PublicationExecutionResult{}, fmt.Errorf("%w: managed Rsync source must be executor-derived", backupasset.ErrInvalidState)
 	}
-	source, cleanup, err := managedRsyncSourceForTask(ctx, request.Task)
-	if err != nil {
-		return PublicationExecutionResult{}, err
+	var source provider.RsyncTreeCommandSource
+	switch strings.ToLower(strings.TrimSpace(request.Task.ExecutorType)) {
+	case "rsync":
+		if request.ComposedCapture != nil {
+			return PublicationExecutionResult{}, fmt.Errorf("%w: unexpected composed capture", backupasset.ErrInvalidState)
+		}
+		resolved, cleanup, resolveErr := managedRsyncSourceForTask(ctx, request.Task)
+		if resolveErr != nil {
+			return PublicationExecutionResult{}, resolveErr
+		}
+		defer cleanup()
+		source = resolved
+	case "composed":
+		if request.ComposedCapture == nil || attempt.PublicationMode != backupasset.PublicationVersionedFullCopy {
+			return PublicationExecutionResult{}, fmt.Errorf("%w: composed backup requires its prepared full-copy source", backupasset.ErrInvalidState)
+		}
+		source, err = provider.NewRsyncPreparedLocalSource(request.ComposedCapture.Path())
+		if err != nil {
+			return PublicationExecutionResult{}, err
+		}
+	default:
+		return PublicationExecutionResult{}, fmt.Errorf("%w: unsupported managed Rsync task", backupasset.ErrInvalidState)
 	}
-	defer cleanup()
 	input.Source = source
 	prepared, err := executor.strategy.Prepare(ctx, provider.PublicationPrepareRequest{Attempt: request.Attempt, RsyncTreeInput: &input})
 	if err != nil {

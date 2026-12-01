@@ -306,6 +306,13 @@ func runCatalogGenerationBehavior(t *testing.T, primary, observer *gorm.DB) {
 		if err != nil || len(second.Items) != 1 || second.Items[0].Name != "alpha" {
 			t.Fatalf("engine second root page=%+v err=%v", second, err)
 		}
+		single, err := service.ListEntries(context.Background(), fixture.ownedPointID, scope, EntryListRequest{CatalogGenerationID: baseGeneration.ID, OnlyEntryID: fmt.Sprintf("%064x", 101)})
+		if err != nil || len(single.Items) != 1 || single.Items[0].Name != "alpha" || single.NextCursor != "" || single.Directory.Current != nil {
+			t.Fatalf("engine singleton=%+v err=%v", single, err)
+		}
+		if _, err := service.ListEntries(context.Background(), fixture.ownedPointID, scope, EntryListRequest{CatalogGenerationID: compareGeneration.ID, OnlyEntryID: fmt.Sprintf("%064x", 101)}); !errors.Is(err, ErrCatalogSourceChanged) {
+			t.Fatalf("engine generation drift=%v", err)
+		}
 		diff, err := service.Diff(context.Background(), scope, DiffRequest{
 			BaseRecoveryPointID: fixture.ownedPointID, CompareRecoveryPointID: fixture.unlinkedPointID,
 			Sort: DiffSortPathAsc, Limit: 10,

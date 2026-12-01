@@ -219,6 +219,10 @@ type BackupPreviewSourcePreparer interface {
 	PreparePreviewSource(context.Context, content.DeliveryActor, backupasset.AssetRef) (catalog.StatusDTO, error)
 }
 
+type BackupComposedSourcesReader interface {
+	ComposedSources(context.Context, content.DeliveryActor, content.DeliverySession, string, string) (backuprepository.ComposedSourcesResponse, error)
+}
+
 type BackupContentHandlerConfig struct {
 	TicketTimeout               time.Duration
 	AllowInsecureLoopback       bool
@@ -228,12 +232,13 @@ type BackupContentHandlerConfig struct {
 type BackupContentHandlerConfigSource func(context.Context) (BackupContentHandlerConfig, error)
 
 type BackupContentHandler struct {
-	service       BackupContentService
-	previewSource BackupPreviewSourcePreparer
-	db            *gorm.DB
-	jwtManager    *auth.JWTManager
-	configSource  BackupContentHandlerConfigSource
-	schemePolicy  BackupContentSchemePolicy
+	service         BackupContentService
+	previewSource   BackupPreviewSourcePreparer
+	composedSources BackupComposedSourcesReader
+	db              *gorm.DB
+	jwtManager      *auth.JWTManager
+	configSource    BackupContentHandlerConfigSource
+	schemePolicy    BackupContentSchemePolicy
 }
 
 type backupContentTicketPayload struct {
@@ -299,6 +304,13 @@ func (handler *BackupContentHandler) WithPreviewSourcePreparer(preparer BackupPr
 	return handler
 }
 
+func (handler *BackupContentHandler) WithComposedSourcesReader(reader BackupComposedSourcesReader) *BackupContentHandler {
+	if handler != nil {
+		handler.composedSources = reader
+	}
+	return handler
+}
+
 type featureDisabledBackupContentService struct{}
 
 func NewFeatureDisabledBackupContentService() BackupContentService {
@@ -325,6 +337,92 @@ func NewFeatureDisabledBackupContentHandlerConfigSource() BackupContentHandlerCo
 
 type backupPreviewSourcePayload struct {
 	SchemaVersion int `json:"schema_version" minimum:"1" maximum:"1" example:"1"`
+}
+
+type backupComposedSourcesPayload struct {
+	SchemaVersion       int    `json:"schema_version" binding:"required" minimum:"1" maximum:"1"`
+	CatalogGenerationID string `json:"catalog_generation_id" binding:"required"`
+}
+
+func (payload *backupComposedSourcesPayload) UnmarshalJSON(value []byte) error {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(value, &members); err != nil {
+		return err
+	}
+	if len(members) != 2 || members["schema_version"] == nil || members["catalog_generation_id"] == nil {
+		return io.ErrUnexpectedEOF
+	}
+	type wirePayload backupComposedSourcesPayload
+	var decoded wirePayload
+	if err := json.Unmarshal(value, &decoded); err != nil {
+		return err
+	}
+	*payload = backupComposedSourcesPayload(decoded)
+	return nil
+}
+
+// ComposedSources godoc
+// @Summary      查看恢复点捕获的来源
+// @Description  验证保留恢复点的来源清单并返回当前 Catalog generation 的精确引用
+// @Tags         backup-assets
+// @Security     Bearer
+// @Accept       json
+// @Produce      json
+// @Param        id path string true "恢复点 opaque ID"
+// @Param        body body backupComposedSourcesPayload true "闭合版本与 generation 请求"
+// @Success      200 {object} handlers.Response{data=backuprepository.ComposedSourcesResponse}
+// @Failure      400 {object} handlers.Response
+// @Failure      401 {object} handlers.Response
+// @Failure      403 {object} handlers.Response
+// @Failure      404 {object} handlers.Response
+// @Failure      409 {object} handlers.Response
+// @Failure      429 {object} handlers.Response
+// @Failure      503 {object} handlers.Response
+// @Router       /recovery-points/{id}/composed-sources [post]
+func (handler *BackupContentHandler) ComposedSources(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	if c.Request == nil || c.Request.URL == nil || c.Request.URL.RawQuery != "" {
+		respondBadRequest(c, "请求参数不合法")
+		return
+	}
+	config, ok := handler.loadConfig(c.Request.Context())
+	if !ok {
+		respondServiceUnavailable(c, "备份内容服务暂不可用")
+		return
+	}
+	var payload backupComposedSourcesPayload
+	pointID, validPoint := backupAssetOpaqueParam(c, "id")
+	if !validPoint || decodeStrictBackupContentJSON(c, &payload) != nil || payload.SchemaVersion != 1 || backupasset.ValidateOpaqueID(payload.CatalogGenerationID) != nil {
+		respondBadRequest(c, "请求参数不合法")
+		return
+	}
+	actor := content.DeliveryActor{UserID: middleware.CurrentUserID(c), Username: c.GetString(middleware.CtxUsername), Role: middleware.CurrentRole(c)}
+	session, exists := backupAssetExportSession(c, actor)
+	if !exists || actor.UserID == 0 {
+		respondUnauthorized(c, "会话无效")
+		return
+	}
+	if _, err := handler.schemePolicy.SecureCookie(c.Request, config.transportOptions()); err != nil {
+		respondBackupContentSecureTransportRequired(c)
+		return
+	}
+	if handler.composedSources == nil {
+		respondServiceUnavailable(c, "备份内容服务暂不可用")
+		return
+	}
+	readCtx, cancel := context.WithTimeout(c.Request.Context(), config.TicketTimeout)
+	defer cancel()
+	result, err := handler.composedSources.ComposedSources(readCtx, actor, session, pointID, payload.CatalogGenerationID)
+	if err != nil {
+		status, _ := backupAssetErrorStatus(err)
+		if status == http.StatusInternalServerError || status == http.StatusNotImplemented {
+			respondServiceUnavailable(c, "备份内容服务暂不可用")
+			return
+		}
+		respondBackupAssetError(c, err, status)
+		return
+	}
+	respondOK(c, result)
 }
 
 // PreparePreviewSource verifies exact source readiness before ticket issuance.

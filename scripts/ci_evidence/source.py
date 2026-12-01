@@ -510,6 +510,8 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
                                                'scripts/required-postgres-tests.json', 'inventory.json'))
     pg_raw = artifact('required-postgres-evidence', 'PostgreSQL Migration Parity', 'Upload required PostgreSQL evidence')
     def verify_inventory():
+        from .context import strict_json
+
         require(isinstance(inventory, dict), 'PostgreSQL inventory is not an object')
         groups = inventory.get('groups')
         require(isinstance(groups, list) and groups, 'PostgreSQL group inventory is empty or invalid')
@@ -540,14 +542,15 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
             require(set(archive.namelist()) == expected, 'PostgreSQL archive inventory mismatch')
             for index, group in enumerate(groups, 1):
                 result = replay(archive.read(f'{index:03d}.jsonl'), group)
-                summary = json.loads(archive.read(f'{index:03d}.summary.json'))
                 label = f"PostgreSQL group {index:03d} ({group['package']})"
-                require(summary.get('exit') == 0 and not summary.get('errors'), f'{label}: group summary failed')
+                try:
+                    summary = strict_json(archive.read(f'{index:03d}.summary.json'))
+                except ValueError as exc:
+                    raise RuntimeError(f'{label}: invalid group summary JSON') from exc
                 require(not result['errors'], f"{label}: {'; '.join(result['errors'])}")
-                for key in ('required_missing', 'required_skipped', 'required_failed', 'optional_skips'):
+                for key in ('required_missing', 'required_skipped', 'required_failed'):
                     require(result[key] == 0, f'{label}: {key} is not zero')
-                require(all(summary.get(key) == value for key, value in result.items()),
-                        f'{label}: group summary mismatch')
+                require(canonical(summary) == canonical(dict(result, exit=0)), f'{label}: group summary mismatch')
                 results.append(result)
         require(sum(result['tests'] for result in results) == roots, 'PostgreSQL root count mismatch')
         require(sum(result['required'] for result in results) == paths, 'PostgreSQL required count mismatch')

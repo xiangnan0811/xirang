@@ -114,30 +114,29 @@ def source_fixture(profile):
               'event_sha': head, 'checkout_sha': head, 'checkout_tree': tree, 'change_keys': None,
               'pull_request': None, 'mode': 'source', 'reason': 'source-event', 'source_run': None}
 
-    groups, pg_files, root_index = [], {}, 0
-    for index in range(1, 24):
-        package = f'./fixture/g{index:02d}'
-        tests, events = [], []
-        for local in range(24 if index < 23 else 27):
-            name = f'TestFixture{local:02d}'
-            paths = [name + '/one'] + ([name + '/two'] if root_index < 369 else [])
-            root_index += 1
-            tests.append({'name': name, 'required_paths': paths})
-            pkg = 'xirang/backend/' + package[2:]
+    inventory = (ROOT / 'scripts/required-postgres-tests.json').read_bytes()
+    groups, pg_files = json.loads(inventory)['groups'], {}
+    for index, group in enumerate(groups, 1):
+        pkg = 'xirang/backend/' + group['package'][2:]
+        events = []
+        for test in group['tests']:
+            name = test['name']
             events.append({'Package': pkg, 'Test': name, 'Action': 'run'})
-            for path in paths:
-                events.extend(({'Package': pkg, 'Test': path, 'Action': 'run'},
-                               {'Package': pkg, 'Test': path, 'Action': 'pass'}))
+            for path in test['required_paths']:
+                if path != name:
+                    events.extend(({'Package': pkg, 'Test': path, 'Action': 'run'},
+                                   {'Package': pkg, 'Test': path, 'Action': 'pass'}))
+            if name == 'TestComposedDatabaseNaturalPostgresFailure':
+                optional = name + '/docker-strict-ssh'
+                events.extend(({'Package': pkg, 'Test': optional, 'Action': 'run'},
+                               {'Package': pkg, 'Test': optional, 'Action': 'skip'}))
             events.append({'Package': pkg, 'Test': name, 'Action': 'pass'})
-        events.append({'Package': 'xirang/backend/' + package[2:], 'Action': 'pass'})
-        group = {'package': package, 'tests': tests}
+        events.append({'Package': pkg, 'Action': 'pass'})
         raw = b''.join(context.canonical(event) for event in events)
         summary = dict(source.replay(raw, group), exit=0)
-        groups.append(group)
         pg_files[f'{index:03d}.jsonl'] = raw
         pg_files[f'{index:03d}.stderr'] = b''
         pg_files[f'{index:03d}.summary.json'] = context.canonical(summary)
-    inventory = context.canonical({'groups': groups})
 
     def browser(config, count, nested):
         outcome = {'passed': count, 'failed': 0, 'timedOut': 0, 'skipped': 0, 'interrupted': 0, 'missing': 0}
@@ -246,6 +245,22 @@ class EvidenceTests(unittest.TestCase):
         profile = self.directory()
         signed_profile(profile, self.root)
         routes, request, blocked_path = source_fixture(profile)
+        inventory_route = '/repos/fixture/example/contents/scripts/required-postgres-tests.json'
+        inventory = json.loads(base64.b64decode(json.loads(routes[inventory_route])['content']))
+        groups = inventory['groups']
+        composed_index, composed_group = next((index, group) for index, group in enumerate(groups, 1)
+            if any(test['name'] == 'TestComposedDatabaseNaturalPostgresFailure' for test in group['tests']))
+        composed_test = next(test for test in composed_group['tests']
+                             if test['name'] == 'TestComposedDatabaseNaturalPostgresFailure')
+        optional = composed_test['name'] + '/docker-strict-ssh'
+        self.assertFalse(any(optional == path or optional.startswith(path + '/')
+                             for path in composed_test['required_paths']))
+        with zipfile.ZipFile(io.BytesIO(routes[blocked_path])) as archive:
+            replayed = source.replay(archive.read(f'{composed_index:03d}.jsonl'), composed_group)
+            summary = json.loads(archive.read(f'{composed_index:03d}.summary.json'))
+        self.assertEqual(replayed['optional_skips'], 1)
+        self.assertEqual(summary, dict(replayed, exit=0))
+        self.assertEqual(replayed['errors'], [])
         entered, release = threading.Event(), threading.Event()
         helper_ready, helper_release = threading.Event(), threading.Event()
         counts = collections.Counter()
@@ -776,7 +791,9 @@ raise SystemExit(cli.main(sys.argv[2:]))
             self.assertEqual(sorted(json.loads(path.read_bytes())['exit'] for path in
                                     (target / 'invocations').glob('*/command.json')), [0, 9])
             cases = ('origin', 'producer', 'window', 'attempt', 'bad-zip', 'record', 'workflow', 'pagination',
-                     'pg-missing', 'pg-summary', 'pg-member', 'pg-empty-inventory')
+                     'pg-missing', 'pg-summary', 'pg-member', 'pg-empty-inventory',
+                     'pg-required-descendant-skip', 'pg-forged-optional-summary',
+                     'pg-boolean-optional-summary', 'pg-float-optional-summary', 'pg-duplicate-optional-summary')
             for mutation in cases:
                 with self.subTest(invalid=mutation):
                     saved = dict(routes)
@@ -791,17 +808,46 @@ raise SystemExit(cli.main(sys.argv[2:]))
                         elif mutation == 'bad-zip':
                             routes[blocked_path] = b'not a zip'
                             listing['artifacts'][1]['digest'] = 'sha256:' + hashlib.sha256(routes[blocked_path]).hexdigest()
-                        elif mutation in ('pg-missing', 'pg-summary', 'pg-member'):
+                        elif mutation.startswith('pg-') and mutation != 'pg-empty-inventory':
                             with zipfile.ZipFile(io.BytesIO(routes[blocked_path])) as archive:
                                 pg_files = {name: archive.read(name) for name in archive.namelist()}
                             if mutation == 'pg-missing':
+                                missing = groups[0]['tests'][0]['required_paths'][0]
                                 pg_files['001.jsonl'] = b''.join(
                                     line for line in pg_files['001.jsonl'].splitlines(keepends=True)
-                                    if b'TestFixture00/one' not in line)
+                                    if json.loads(line).get('Test') != missing)
                             elif mutation == 'pg-summary':
                                 summary = json.loads(pg_files['001.summary.json'])
                                 summary['tests_pass'] = 0
                                 pg_files['001.summary.json'] = context.canonical(summary)
+                            elif mutation == 'pg-required-descendant-skip':
+                                filename = f'{composed_index:03d}.jsonl'
+                                events = [json.loads(line) for line in pg_files[filename].splitlines()]
+                                descendant = composed_test['required_paths'][0] + '/skipped-child'
+                                pkg = 'xirang/backend/' + composed_group['package'][2:]
+                                terminal = next(index for index, event in enumerate(events)
+                                                if event.get('Test') == composed_test['name'] and event['Action'] == 'pass')
+                                events[terminal:terminal] = [{'Package': pkg, 'Test': descendant, 'Action': action}
+                                                             for action in ('run', 'skip')]
+                                pg_files[filename] = b''.join(context.canonical(event) for event in events)
+                                replayed = source.replay(pg_files[filename], composed_group)
+                                self.assertEqual(replayed['required_skipped'], 1)
+                                pg_files[f'{composed_index:03d}.summary.json'] = context.canonical(
+                                    dict(replayed, exit=0, errors=[]))
+                            elif mutation.endswith('-optional-summary'):
+                                filename = f'{composed_index:03d}.summary.json'
+                                summary = json.loads(pg_files[filename])
+                                self.assertEqual(summary['optional_skips'], 1)
+                                if mutation == 'pg-duplicate-optional-summary':
+                                    pg_files[filename] = context.canonical(summary).replace(
+                                        b'"optional_skips":1', b'"optional_skips":0,"optional_skips":1')
+                                else:
+                                    summary['optional_skips'] = {
+                                        'pg-forged-optional-summary': 0,
+                                        'pg-boolean-optional-summary': True,
+                                        'pg-float-optional-summary': 1.0,
+                                    }[mutation]
+                                    pg_files[filename] = context.canonical(summary)
                             else:
                                 del pg_files['001.stderr']
                             routes[blocked_path] = zip_bytes(pg_files)

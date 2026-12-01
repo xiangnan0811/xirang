@@ -50,12 +50,16 @@ func (deleter *RsyncPointDeleter) DeletePoint(ctx context.Context, request Delet
 	if request.ExpectedSourceRevision != access.SourceFingerprint {
 		return DeletePointResult{}, ErrDeletePointIdentityConflict
 	}
-	tree, err := openRsyncManagedTree(access.ManagedRoot)
+	tree, err := openRsyncManagedTreeForAttempt(access.ManagedRoot, access.Attempt)
 	if err != nil {
 		return DeletePointResult{}, err
 	}
 	defer func() { _ = tree.Close() }()
-	if err := tree.VerifyRootIdentity(); err != nil {
+	if access.Attempt.RootIdentityScheme == RsyncRootIdentityDurableV1 {
+		if err := validateRsyncTreeManagedRoot(tree, access.Attempt); err != nil {
+			return DeletePointResult{}, fmt.Errorf("%w: managed Rsync root validation failed: %v", ErrDeletePointIdentityConflict, err)
+		}
+	} else if err := tree.VerifyRootIdentity(); err != nil {
 		return DeletePointResult{}, err
 	}
 	exists, err := tree.finalComponentExists(access.Attempt.FinalComponent)

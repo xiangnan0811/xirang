@@ -161,10 +161,17 @@ function CredentialsPageContent() {
   const referencedCredentials = credentials.filter(
     (cred) => cred.referenceCount > 0,
   ).length;
-  const unusedCredentials = totalCredentials - referencedCredentials;
+  // Policy references and composed-task sources are separate dependency kinds; a credential is unused only without both.
+  const composedCredentials = credentials.filter(
+    (cred) => (cred.composedReferenceCount ?? 0) > 0,
+  ).length;
+  const unusedCredentials = credentials.filter(
+    (cred) => cred.referenceCount === 0 && (cred.composedReferenceCount ?? 0) === 0,
+  ).length;
   const totalMeta = `${t("common.all")} ${totalCredentials}`;
   const passwordMeta = `${t("common.password")} ${passwordConfigured}`;
   const referencedMeta = `${t("credentials.references")} ${referencedCredentials}`;
+  const composedMeta = t("credentials.composedReferencesMeta", { count: composedCredentials });
   const unusedMeta = `${t("common.neverUsed")} ${unusedCredentials}`;
 
   return (
@@ -184,6 +191,9 @@ function CredentialsPageContent() {
               <Badge tone={referencedCredentials > 0 ? "info" : "neutral"}>
                 {referencedMeta}
               </Badge>
+              {composedCredentials > 0 ? (
+                <Badge tone="info">{composedMeta}</Badge>
+              ) : null}
               <Badge tone={unusedCredentials > 0 ? "warning" : "neutral"}>
                 {unusedMeta}
               </Badge>
@@ -301,6 +311,11 @@ function CredentialsPageContent() {
                             {cred.referenceCount}
                           </Badge>
                         </Button>
+                        {(cred.composedReferenceCount ?? 0) > 0 ? (
+                          <p className="mt-0.5 text-[11px] leading-tight text-muted-foreground">
+                            {t("credentials.composedReferences", { count: cred.composedReferenceCount })}
+                          </p>
+                        ) : null}
                       </td>
                       <td className="whitespace-nowrap px-2 py-2 text-right sm:px-4 sm:py-3">
                         <div className="inline-flex items-center gap-1">

@@ -132,6 +132,45 @@ describe("backup assets API boundary", () => {
     requestMock.mockReset();
   });
 
+  it("binds composed source metadata to the requested point and Catalog generation", async () => {
+    const generationId = "3".repeat(32);
+    const wire = {
+      schema_version: 1,
+      recovery_point_id: baseRecoveryPointId,
+      catalog_generation_id: generationId,
+      sources: [{
+        id: "db-1",
+        kind: "sqlite",
+        output: "app/cache\tcopy.db",
+        captured_at: "2026-07-19T08:00:00Z",
+        verified: true,
+        output_ref: { recovery_point_id: baseRecoveryPointId, entry_id: baseEntryId },
+        output_type: "file",
+        parent_ref: { recovery_point_id: baseRecoveryPointId, entry_id: parentEntryId },
+      }],
+    };
+    const api = createBackupAssetsApi();
+    requestMock.mockResolvedValueOnce(wire);
+    expect(await api.listComposedSources("token", baseRecoveryPointId, generationId)).toMatchObject({
+      status: "available",
+      value: { sources: [{ output: "app/cache\tcopy.db", parentRef: { entryId: parentEntryId } }] },
+    });
+    expect(requestMock).toHaveBeenLastCalledWith(`/recovery-points/${baseRecoveryPointId}/composed-sources`, expect.objectContaining({
+      method: "POST",
+      body: { schema_version: 1, catalog_generation_id: generationId },
+    }));
+
+    for (const rejected of [
+      { ...wire, catalog_generation_id: "4".repeat(32) },
+      { ...wire, sources: [{ ...wire.sources[0], parent_ref: { recovery_point_id: compareRecoveryPointId, entry_id: parentEntryId } }] },
+      { ...wire, sources: [{ ...wire.sources[0], output: ".xirang-sources.json/db" }] },
+      { ...wire, sources: [{ ...wire.sources[0], output: "app/cache\ncopy.db" }] },
+    ]) {
+      requestMock.mockResolvedValueOnce(rejected);
+      expect(await api.listComposedSources("token", baseRecoveryPointId, generationId)).toMatchObject({ status: "blocked" });
+    }
+  });
+
   it("maps entries and breadcrumbs to composite AssetRef values", () => {
     const mapped = mapBackupAsset(rawEntry());
 

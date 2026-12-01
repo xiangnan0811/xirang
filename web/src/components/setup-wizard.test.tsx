@@ -34,6 +34,24 @@ describe("SetupWizard", () => {
     window.localStorage.removeItem("xirang.setup-wizard");
   });
 
+  it("waits for an already open dialog to close instead of stacking over it", async () => {
+    const other = document.createElement("div");
+    other.setAttribute("role", "dialog");
+    other.setAttribute("data-state", "open");
+    document.body.appendChild(other);
+    try {
+      renderWizard();
+      // tsconfig lib is ES2022: no Promise.withResolvers.
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      expect(screen.queryByText(/Welcome to Xirang|欢迎使用息壤/)).not.toBeInTheDocument();
+
+      other.setAttribute("data-state", "closed");
+      expect(await screen.findByText(/Welcome to Xirang|欢迎使用息壤/, {}, { timeout: 2000 })).toBeInTheDocument();
+    } finally {
+      other.remove();
+    }
+  });
+
   it("does not call onboarded write API without a token", async () => {
     const user = userEvent.setup();
     renderWizard();

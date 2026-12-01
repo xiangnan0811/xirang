@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -426,6 +427,53 @@ func (entry RestoreEntry) validateShape(recoveryPointID string) error {
 	return nil
 }
 
+// RsyncComposedSelectionRequest identifies the exact frozen selection to be
+// authenticated before a recovery plan exists. The caller owns authorization
+// of the requester; Repository owns the point, Catalog and manifest checks.
+type RsyncComposedSelectionRequest struct {
+	RequesterID          uint                   `json:"-"`
+	RepositoryID         string                 `json:"-"`
+	RecoveryPointID      string                 `json:"-"`
+	CatalogGenerationID  string                 `json:"-"`
+	SelectionDigest      string                 `json:"-"`
+	SourceRevisionDigest string                 `json:"-"`
+	ManifestDigest       string                 `json:"-"`
+	AssetRefs            []backupasset.AssetRef `json:"-"`
+}
+
+func (RsyncComposedSelectionRequest) String() string {
+	return "RsyncComposedSelectionRequest{redacted}"
+}
+func (request RsyncComposedSelectionRequest) GoString() string { return request.String() }
+
+// RsyncComposedEntry is private manifest-authenticated evidence for one
+// selected entry. SourceRoot is the authenticated output mapping containing
+// RelativePath. LinkTarget is the exact stored link text, never a resolved path.
+type RsyncComposedEntry struct {
+	AssetRef      backupasset.AssetRef         `json:"-"`
+	RelativePath  string                       `json:"-"`
+	Type          backupasset.CatalogEntryType `json:"-"`
+	Size          int64                        `json:"-"`
+	ContentDigest string                       `json:"-"`
+	LinkTarget    string                       `json:"-"`
+	SourceRoot    string                       `json:"-"`
+}
+
+func (RsyncComposedEntry) String() string         { return "RsyncComposedEntry{redacted}" }
+func (entry RsyncComposedEntry) GoString() string { return entry.String() }
+
+// RsyncComposedSelectionResolver authenticates the complete requested set
+// against the committed point and its pinned manifest before plan creation.
+type RsyncComposedSelectionResolver interface {
+	ResolveRsyncComposedSelection(context.Context, RsyncComposedSelectionRequest) ([]RsyncComposedEntry, error)
+}
+
+// RsyncComposedRestoreSource is an optional extension of RsyncRestoreSource.
+// It returns the same authenticated shape for exact durable declarations.
+type RsyncComposedRestoreSource interface {
+	MaterializeComposedEntries(context.Context, []RestoreEntry) ([]RsyncComposedEntry, error)
+}
+
 type RestoreLimits struct {
 	MaxEntries    int   `json:"max_entries"`
 	MaxBytes      int64 `json:"max_bytes"`
@@ -626,7 +674,12 @@ func validateRestoreEntriesWithDigestMode(entries []RestoreEntry, recoveryPointI
 	totalBytes := int64(0)
 	seen := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
-		if entry.validateShape(recoveryPointID) != nil || entry.ExpectedSize > limits.MaxEntryBytes ||
+		shapeValid := entry.validateShape(recoveryPointID) == nil
+		if !requireDigest && entry.Type == backupasset.CatalogEntrySymlink {
+			shapeValid = backupasset.ValidateAssetRef(entry.AssetRef) == nil && entry.AssetRef.RecoveryPointID == recoveryPointID &&
+				entry.ExpectedSize >= 0 && validRestoreDigest(entry.TargetObjectDigest)
+		}
+		if !shapeValid || entry.ExpectedSize > limits.MaxEntryBytes ||
 			(requireDigest && !validRestoreDigest(entry.ExpectedDigest)) || (!requireDigest && entry.ExpectedDigest != "") {
 			return invalidRestoreRequest("invalid restore entry")
 		}

@@ -158,6 +158,48 @@ func TestRecoveryEligibilityTargetRootPortCapturesAndRevalidatesExactV2Authority
 		t.Fatalf("revalidate exact target root: %v", err)
 	}
 
+	for _, test := range []struct {
+		name          string
+		bytes, inodes int64
+		wantErr       bool
+	}{
+		{name: "both zero", bytes: 0, inodes: 0},
+		{name: "zero bytes", bytes: 0, inodes: 32},
+		{name: "zero inodes", bytes: 4096, inodes: 0},
+		{name: "negative bytes", bytes: -1, inodes: 0, wantErr: true},
+		{name: "negative inodes", bytes: 0, inodes: -1, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry.current.Policy.ReserveBytes = test.bytes
+			registry.current.Policy.ReserveInodes = test.inodes
+			var snapshot RecoveryEligibilityTargetRootSnapshot
+			err := db.Transaction(func(tx *gorm.DB) error {
+				var captureErr error
+				snapshot, captureErr = port.CaptureRecoveryEligibilityTargetRootTx(context.Background(), tx, binding)
+				return captureErr
+			})
+			if test.wantErr {
+				if !errors.Is(err, ErrRecoveryTargetUnavailable) {
+					t.Fatalf("negative reserve capture error=%v, want unavailable", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("capture target root: %v", err)
+			}
+			if snapshot.Policy.ReserveBytes != test.bytes || snapshot.Policy.ReserveInodes != test.inodes {
+				t.Fatalf("captured reserve policy=%+v", snapshot.Policy)
+			}
+			if err := db.Transaction(func(tx *gorm.DB) error {
+				return port.RevalidateRecoveryEligibilityTargetRootTx(context.Background(), tx, binding, snapshot)
+			}); err != nil {
+				t.Fatalf("revalidate target root: %v", err)
+			}
+		})
+	}
+	registry.current.Policy.ReserveBytes = captured.Policy.ReserveBytes
+	registry.current.Policy.ReserveInodes = captured.Policy.ReserveInodes
+
 	registry.current.AuthorityRevision = "authority-v2"
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		return port.RevalidateRecoveryEligibilityTargetRootTx(context.Background(), tx, binding, captured)

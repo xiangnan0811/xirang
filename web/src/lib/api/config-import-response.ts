@@ -38,6 +38,9 @@ const CONFIG_IMPORT_WARNING_CODES: Record<ConfigImportWarningCode, true> = {
   duplicate_name: true,
   invalid_reference: true,
   reference_conflict: true,
+  composed_credential_unavailable: true,
+  composed_rebind_required: true,
+  composed_existing_binding: true,
 };
 
 type ConfigImportWire = {

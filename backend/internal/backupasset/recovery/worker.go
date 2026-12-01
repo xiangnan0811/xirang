@@ -2652,6 +2652,8 @@ type interruptedOperationHandoff struct {
 	checkpointOperations    []ordinaryCheckpointOperation
 	object                  TargetObjectRef
 	expectation             TargetVerifyExpectation
+	composed                bool
+	structural              TargetStructuralExpectation
 	targetSessionBinding    recoveryTargetSessionBinding
 	operationDigest         string
 	durableDigest           string
@@ -2709,6 +2711,7 @@ type ordinaryCheckpointOperation struct {
 	digest    string
 	kind      RecoveryOperationKind
 	completed bool
+	ordered   bool
 }
 
 // AdoptInterruptedOperation derives every target fact from the locked durable
@@ -2734,14 +2737,32 @@ func (coordinator *WorkerCoordinator) AdoptInterruptedOperation(
 		return model.BackupAssetRecoveryCheckpoint{}, publicInterruptedOperationError(err)
 	}
 	sourceOutcome := coordinator.revalidateAdoptionSource(ctx, initial.plan)
+	if initial.composed && (initial.operation.DisplayClass == RecoveryDisplayClassDirectory || initial.operation.DisplayClass == RecoveryDisplayClassLink) {
+		if sourceOutcome != SourceRevalidationMatched {
+			return model.BackupAssetRecoveryCheckpoint{}, sourceRevalidationOutcomeError(sourceOutcome)
+		}
+		initial.structural, err = coordinator.composedAdoptionExpectation(ctx, claim, initial)
+		if err != nil {
+			return model.BackupAssetRecoveryCheckpoint{}, publicInterruptedOperationError(err)
+		}
+	}
 	now := coordinator.now().UTC()
 	permit, err := newRecoveryTargetAdoptionVerifyPermit(initial, claim.LeaseExpiresAt, now)
 	if err != nil {
 		return model.BackupAssetRecoveryCheckpoint{}, ErrRecoveryWorkerFenceLost
 	}
-	observed, verifyErr := coordinator.target.Verify(
-		ctx, permit, initial.object, cloneTargetVerifyExpectation(initial.expectation),
-	)
+	var observed TargetVerifyObservation
+	var verifyErr error
+	if initial.structural.Kind != "" {
+		structuralTarget, ok := coordinator.target.(TargetStructuralPort)
+		if !ok {
+			return model.BackupAssetRecoveryCheckpoint{}, ErrRecoveryWorkerFenceLost
+		}
+		permit = issueTargetStructuralVerifyPermit(permit, initial.structural)
+		observed, verifyErr = structuralTarget.VerifyStructural(ctx, permit, initial.object, initial.structural)
+	} else {
+		observed, verifyErr = coordinator.target.Verify(ctx, permit, initial.object, cloneTargetVerifyExpectation(initial.expectation))
+	}
 	result := ordinaryOperationResult{}
 	if initial.operation.Kind == RecoveryOperationCreate ||
 		initial.operation.Kind == RecoveryOperationOverwrite ||
@@ -2988,6 +3009,14 @@ func (coordinator *WorkerCoordinator) loadInterruptedOperationHandoffTx(
 	if err := coordinator.sourceValidator.RevalidatePlanTx(ctx, tx, plan); err != nil {
 		return interruptedOperationHandoff{}, err
 	}
+	var sourcePoint struct {
+		ComposedSource bool `gorm:"column:composed_source"`
+	}
+	loaded = tx.WithContext(ctx).Table("recovery_points").Select("composed_source").
+		Where("id = ? AND repository_id = ?", plan.RecoveryPointID, plan.RepositoryID).Limit(1).Find(&sourcePoint)
+	if loaded.Error != nil || loaded.RowsAffected != 1 {
+		return interruptedOperationHandoff{}, ErrRecoverySourceChanged
+	}
 	var source model.RecoveryPointLease
 	loaded = tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 		Where("id = ?", claim.SourceFence.LeaseID).Limit(1).Find(&source)
@@ -3197,6 +3226,7 @@ func (coordinator *WorkerCoordinator) loadInterruptedOperationHandoffTx(
 	return interruptedOperationHandoff{
 		plan: plan, preflight: preflight, job: job, item: selected, operation: selectedOperation, object: object,
 		checkpointOperations: checkpointOperations, expectation: expectation,
+		composed:             sourcePoint.ComposedSource && TargetMode(plan.TargetMode) == TargetModeIsolated,
 		targetSessionBinding: targetSessionBinding,
 		operationDigest:      operationDigest, durableDigest: durableDigest,
 		overwriteArtifacts: overwriteArtifacts, consumedDeleteArtifacts: consumedDeleteArtifacts,
@@ -3250,6 +3280,22 @@ func newIsolatedOrdinaryCheckpointOperations(
 		operations = append(operations, ordinaryCheckpointOperation{
 			itemID: item.ID, digest: digest, kind: kind, completed: completed,
 		})
+	}
+	hasStructural := false
+	for _, row := range operationRows {
+		if row.operation.DisplayClass == RecoveryDisplayClassDirectory || row.operation.DisplayClass == RecoveryDisplayClassLink {
+			hasStructural = true
+			break
+		}
+	}
+	if hasStructural {
+		ordered := make([]ordinaryCheckpointOperation, 0, len(operations))
+		for _, ordinal := range composedExecutionOrdinals(operationRows) {
+			operation := operations[ordinal]
+			operation.ordered = true
+			ordered = append(ordered, operation)
+		}
+		operations = ordered
 	}
 	return operations, nil
 }
@@ -3552,6 +3598,10 @@ func validateInterruptedOperationWorkspace(
 			) {
 			return "", ErrRecoveryWorkerFenceLost
 		}
+		if !ordinaryExecution && len(checkpointOperations) > 0 && checkpointOperations[0].ordered &&
+			(len(checkpoints)-1 >= len(checkpointOperations) || checkpointOperations[len(checkpoints)-1].itemID != selectedItemID) {
+			return "", ErrRecoveryWorkerFenceLost
+		}
 		return validateIsolatedInterruptedCheckpointHistory(
 			plan, job, claim, checkpoints, checkpointOperations, selectedItemID, now,
 		)
@@ -3655,6 +3705,9 @@ func validateIsolatedInterruptedCheckpointHistory(
 	checkpointedItems := make(map[string]struct{}, completedOperations)
 	for index := 1; index < len(checkpoints); index++ {
 		checkpoint := checkpoints[index]
+		if operations[0].ordered && (index-1 >= len(operations) || operations[index-1].itemID != checkpoint.JobItemID) {
+			return "", ErrRecoveryWorkerFenceLost
+		}
 		operation, found := operationsByItemID[checkpoint.JobItemID]
 		if !found || !operation.completed || checkpoint.JobItemID == selectedItemID {
 			return "", ErrRecoveryWorkerFenceLost

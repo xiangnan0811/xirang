@@ -7,6 +7,7 @@ import { getTaskStatusMeta } from "@/lib/status";
 import { cronTimezoneNoteKey, cronToNatural } from "@/lib/cron-utils";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
+import { needsComposedSetup } from "@/pages/tasks-page.actions-menu.utils";
 import { TaskLatestCompletion } from "@/pages/tasks-page.timing";
 import type { TasksViewProps } from "@/pages/tasks-page.utils";
 import {
@@ -34,11 +35,14 @@ export const TasksTable = React.memo(function TasksTable({
   onEdit,
   onViewHistory,
   canConnectTaskPreview,
+  canBrowseBackupData,
   onConnectTaskPreview,
   canManageRsyncVersioning,
   onManageRsyncVersioning,
   canManageRcloneVersioning,
   onManageRcloneVersioning,
+  canManageComposedSetup,
+  onSetupComposedSources,
   canWriteTasks,
   canTriggerTasks,
   selectedTaskSet,
@@ -223,6 +227,11 @@ export const TasksTable = React.memo(function TasksTable({
                           {t(`rcloneVersioning.state.${task.rclonePublication.state}`)}
                         </Badge>
                       ) : null}
+                      {needsComposedSetup(task) ? (
+                        <Badge tone="warning" className="text-micro whitespace-nowrap shrink-0">
+                          {t("composedSources.setup.requiredBadge")}
+                        </Badge>
+                      ) : null}
                     </div>
                     {task.lastError ? (
                       <p
@@ -339,8 +348,10 @@ export const TasksTable = React.memo(function TasksTable({
                       canWriteTasks={canWriteTasks}
                       canTriggerTasks={canTriggerTasks}
                       canConnectTaskPreview={canConnectTaskPreview}
+                      canBrowseBackupData={canBrowseBackupData}
                       canManageRsyncVersioning={canManageRsyncVersioning}
                       canManageRcloneVersioning={canManageRcloneVersioning}
+                      canManageComposedSetup={canManageComposedSetup}
                       onOpenHistory={onViewHistory}
                       onTrigger={handleTrigger}
                       onCancel={handleCancel}
@@ -351,6 +362,7 @@ export const TasksTable = React.memo(function TasksTable({
                       onConnectTaskPreview={onConnectTaskPreview}
                       onManageRsyncVersioning={onManageRsyncVersioning}
                       onManageRcloneVersioning={onManageRcloneVersioning}
+                      onSetupComposedSources={onSetupComposedSources}
                       onDelete={handleDelete}
                     />
                   </td>

@@ -34,6 +34,19 @@ import {
   ConfigImportPreviewDialog,
   type ConfigImportPreviewPhase,
 } from "@/components/config-import-preview-dialog";
+import {
+  ConfigImportCredentialBindings,
+  type ConfigImportLocalCredentials,
+} from "@/components/config-import-credential-bindings";
+import { isPostgresCredential } from "@/components/task-create-dialog.composed.utils";
+import {
+  bindingsMatchReferences,
+  completeCredentialBindings,
+  inspectComposedCredentialReferences,
+  withCredentialBindings,
+  type ComposedCredentialReference,
+  type ConfigImportCredentialBindings as CredentialBindingMap,
+} from "@/lib/config-import-bindings";
 
 const CONFIG_GRANT_MAX_REASON_LENGTH = 240;
 const CONFIG_GRANT_TTL_SECONDS = 600;
@@ -59,6 +72,9 @@ const IMPORT_WARNING_CODES: Record<ConfigImportWarningCode, true> = {
   duplicate_name: true,
   invalid_reference: true,
   reference_conflict: true,
+  composed_credential_unavailable: true,
+  composed_rebind_required: true,
+  composed_existing_binding: true,
 };
 const SCOPE_WARNING_CODES: Record<string, true> = {
   invalid_scope: true,
@@ -95,6 +111,16 @@ type PendingImport = {
   conflict: ConfigImportConflict;
   attempt: number;
   scope: AdminOperationScope;
+  /** Explicit foreign → local credential choices sent with preview and apply; null when none were made. */
+  bindings: CredentialBindingMap | null;
+};
+
+/** Binding step for one selected file; a different file always starts a fresh step. */
+type CredentialBindingStep = {
+  file: File;
+  references: ComposedCredentialReference[];
+  choices: Record<string, string>;
+  credentials: ConfigImportLocalCredentials;
 };
 
 type BoundSignal = {
@@ -459,12 +485,14 @@ function ConfigExportImportSession() {
   const [previewConflict, setPreviewConflict] = useState<ConfigImportConflict>("skip");
   const [previewPhase, setPreviewPhase] = useState<ConfigImportPreviewPhase>({ status: "loading" });
   const [previewCanContinue, setPreviewCanContinue] = useState(false);
+  const [bindingStep, setBindingStep] = useState<CredentialBindingStep | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pendingImportRef = useRef<PendingImport | null>(null);
   const capturedImportRef = useRef<PendingImport | null>(null);
   const applyingRef = useRef(false);
   const previewAttemptRef = useRef(0);
   const previewBindingRef = useRef<BoundSignal | null>(null);
+  const credentialLoadRef = useRef<BoundSignal | null>(null);
 
   const downloadConfigPayload = (data: unknown, suffix: string, scope: AdminOperationScope): boolean => {
     if (!current(scope)) return false;
@@ -529,8 +557,15 @@ function ConfigExportImportSession() {
     previewBindingRef.current = null;
   };
 
+  const resetBindingStep = () => {
+    credentialLoadRef.current?.abort();
+    credentialLoadRef.current = null;
+    setBindingStep(null);
+  };
+
   const clearPendingImport = () => {
     invalidatePreview();
+    resetBindingStep();
     pendingImportRef.current = null;
     capturedImportRef.current = null;
     setPreviewOpen(false);
@@ -539,6 +574,47 @@ function ConfigExportImportSession() {
     setPreviewPhase({ status: "loading" });
     setPreviewCanContinue(false);
     if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const loadBindingCredentials = async (file: File, scope: AdminOperationScope) => {
+    credentialLoadRef.current?.abort();
+    const binding = bindSignal();
+    credentialLoadRef.current = binding;
+    const stillLoading = () => current(scope) && !binding.signal.aborted && credentialLoadRef.current === binding;
+    setBindingStep((step) => step && step.file === file ? { ...step, credentials: { status: "loading" } } : step);
+    try {
+      const list = await apiClient.getCredentials(scope.token, binding.signal);
+      if (!stillLoading()) return;
+      // Offer identity only: the compatible type's name and ID, never connection config.
+      const compatible = list.filter(isPostgresCredential).map(({ id, name }) => ({ id, name }));
+      const compatibleIds = new Set(compatible.map(({ id }) => String(id)));
+      setBindingStep((step) => step && step.file === file
+        ? {
+          ...step,
+          credentials: { status: "ready", list: compatible },
+          choices: Object.fromEntries(Object.entries(step.choices).filter(([, value]) => compatibleIds.has(value))),
+        }
+        : step);
+    } catch (error) {
+      if (!stillLoading() || isPausedStepUp(error)) return;
+      const message = getErrorMessage(error, t("configImportBindings.loadFailed"));
+      setBindingStep((step) => step && step.file === file ? { ...step, credentials: { status: "error", message } } : step);
+    } finally {
+      if (credentialLoadRef.current === binding) credentialLoadRef.current = null;
+      binding.release();
+    }
+  };
+
+  /** Pauses before preview until every foreign credential ID has an explicit local choice. */
+  const awaitBindings = (pending: PendingImport, references: ComposedCredentialReference[]) => {
+    setPreviewPhase({ status: "awaiting_bindings" });
+    const sameStep = bindingStep !== null
+      && bindingStep.file === pending.file
+      && bindingStep.references.length === references.length
+      && bindingStep.references.every((reference, index) => reference.foreignId === references[index]?.foreignId);
+    if (sameStep) return;
+    setBindingStep({ file: pending.file, references, choices: {}, credentials: { status: "loading" } });
+    void loadBindingCredentials(pending.file, pending.scope);
   };
 
   const readImportFile = async (file: File, scope: AdminOperationScope): Promise<Record<string, unknown>> => {
@@ -589,7 +665,25 @@ function ConfigExportImportSession() {
     try {
       const data = await readImportFile(next.file, next.scope);
       if (!previewStillCurrent(next) || binding.signal.aborted) return;
-      const preview = await apiClient.previewConfig(next.scope.token, data, next.conflict, { signal: binding.signal });
+      const inspection = inspectComposedCredentialReferences(data);
+      if (inspection.status === "embedded_bindings") {
+        setPreviewPhase({ status: "error", message: t("configImportBindings.embedded"), blocked: true });
+        return;
+      }
+      if (!bindingsMatchReferences(next.bindings, inspection.references)) {
+        if (next.bindings === null) {
+          awaitBindings(next, inspection.references);
+        } else {
+          setPreviewPhase({ status: "error", message: t("configImportBindings.fileChanged"), blocked: true });
+        }
+        return;
+      }
+      const preview = await apiClient.previewConfig(
+        next.scope.token,
+        withCredentialBindings(data, next.bindings),
+        next.conflict,
+        { signal: binding.signal },
+      );
       if (!previewStillCurrent(next) || binding.signal.aborted) return;
       const previewReady = preview.conflict === next.conflict
         && preview.basis === "current_snapshot"
@@ -645,7 +739,8 @@ function ConfigExportImportSession() {
       return;
     }
     if (fileInputRef.current) fileInputRef.current.value = "";
-    void runPreview({ file, conflict: "skip", attempt: 0, scope });
+    resetBindingStep();
+    void runPreview({ file, conflict: "skip", attempt: 0, scope, bindings: null });
   };
 
   const handlePreviewConflictChange = (conflict: ConfigImportConflict) => {
@@ -660,6 +755,7 @@ function ConfigExportImportSession() {
       conflict,
       attempt: pending.attempt,
       scope: pending.scope,
+      bindings: pending.bindings,
     });
   };
 
@@ -671,6 +767,52 @@ function ConfigExportImportSession() {
       return;
     }
     void runPreview(pending);
+  };
+
+  const bindingStepBindings = bindingStep?.credentials.status === "ready"
+    ? completeCredentialBindings(
+      bindingStep.references,
+      bindingStep.choices,
+      new Set(bindingStep.credentials.list.map(({ id }) => id)),
+    )
+    : null;
+
+  const handleBindingChoice = (foreignId: number, value: string) => {
+    const pending = pendingImportRef.current;
+    if (!pending || !bindingStep || bindingStep.file !== pending.file || importing || applyingRef.current) return;
+    if (!current(pending.scope)) {
+      clearPendingImport();
+      return;
+    }
+    setBindingStep({ ...bindingStep, choices: { ...bindingStep.choices, [String(foreignId)]: value } });
+    if (previewPhase.status === "awaiting_bindings" && pending.bindings === null) return;
+    // Any preview built from earlier choices no longer describes what apply would send.
+    invalidatePreview();
+    capturedImportRef.current = null;
+    pendingImportRef.current = { ...pending, attempt: previewAttemptRef.current, bindings: null };
+    setPreviewPhase({ status: "awaiting_bindings" });
+    setPreviewCanContinue(false);
+  };
+
+  const handleBindingCredentialsRetry = () => {
+    const pending = pendingImportRef.current;
+    if (!pending || !bindingStep || bindingStep.file !== pending.file || bindingStep.credentials.status !== "error") return;
+    if (!current(pending.scope)) {
+      clearPendingImport();
+      return;
+    }
+    void loadBindingCredentials(pending.file, pending.scope);
+  };
+
+  const handleBindingsPreview = () => {
+    const pending = pendingImportRef.current;
+    if (!pending || !bindingStepBindings || importing || applyingRef.current) return;
+    if (bindingStep?.file !== pending.file || previewPhase.status !== "awaiting_bindings") return;
+    if (!current(pending.scope)) {
+      clearPendingImport();
+      return;
+    }
+    void runPreview({ ...pending, bindings: bindingStepBindings });
   };
 
   const handlePreviewContinue = () => {
@@ -686,6 +828,7 @@ function ConfigExportImportSession() {
       conflict: pending.conflict,
       attempt: pending.attempt,
       scope: pending.scope,
+      bindings: pending.bindings,
     };
     setPreviewOpen(false);
     setGrantMode("import");
@@ -737,6 +880,7 @@ function ConfigExportImportSession() {
       || captured.conflict !== pending.conflict
       || captured.attempt !== pending.attempt
       || captured.scope !== pending.scope
+      || captured.bindings !== pending.bindings
       || captured.attempt !== previewAttemptRef.current
       || captured.scope.attempt !== scope.attempt
       || captured.scope.generation !== scope.generation
@@ -757,9 +901,17 @@ function ConfigExportImportSession() {
       const importStillCaptured = () => pendingImportRef.current === pending
         && capturedImportRef.current === captured
         && captured.file === file
-        && captured.conflict === conflict;
+        && captured.conflict === conflict
+        && captured.bindings === pending.bindings;
+      // The file is re-read before apply; its credential references must still be exactly the ones chosen for.
+      const bindingsStillMatch = (document: Record<string, unknown>) => {
+        const inspection = inspectComposedCredentialReferences(document);
+        if (inspection.status !== "ok" || !bindingsMatchReferences(captured.bindings, inspection.references)) {
+          throw new Error(t("configImportBindings.fileChanged"));
+        }
+      };
       if (!current(scope) || !importStillCaptured()) return;
-      await readImportFile(file, scope);
+      bindingsStillMatch(await readImportFile(file, scope));
       if (!current(scope) || !importStillCaptured()) return;
       assertSensitiveStepUpReady({ token: scope.token, totpEnabled });
       if (!current(scope) || !importStillCaptured()) return;
@@ -772,8 +924,15 @@ function ConfigExportImportSession() {
       if (!current(scope) || !importStillCaptured()) return;
       const pendingImport = await readImportFile(file, scope);
       if (!current(scope) || !importStillCaptured()) return;
+      bindingsStillMatch(pendingImport);
       importDispatched = true;
-      const result = await apiClient.importConfig(scope.token, pendingImport, conflict, proof, { signal: binding.signal });
+      const result = await apiClient.importConfig(
+        scope.token,
+        withCredentialBindings(pendingImport, captured.bindings),
+        conflict,
+        proof,
+        { signal: binding.signal },
+      );
       if (disposed(scope)) return;
       if (!current(scope) || binding.signal.aborted) {
         publishUncertainImport(scope);
@@ -946,6 +1105,19 @@ function ConfigExportImportSession() {
         phase={previewPhase}
         canContinue={previewCanContinue}
         totpUnavailable={totpEnabled === false}
+        bindings={bindingStep ? (
+          <ConfigImportCredentialBindings
+            references={bindingStep.references}
+            choices={bindingStep.choices}
+            credentials={bindingStep.credentials}
+            canPreview={bindingStepBindings !== null && previewPhase.status === "awaiting_bindings"}
+            applied={previewPhase.status !== "awaiting_bindings"}
+            disabled={importing}
+            onChoiceChange={handleBindingChoice}
+            onRetryLoad={handleBindingCredentialsRetry}
+            onPreview={handleBindingsPreview}
+          />
+        ) : null}
         onConflictChange={handlePreviewConflictChange}
         onRetry={handlePreviewRetry}
         onCancel={clearPendingImport}

@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/cronutil"
 	"xirang/backend/internal/logger"
@@ -67,6 +68,7 @@ type configImportTaskCandidate struct {
 	importedCronOverride    bool
 	managedRsync            bool
 	managedRclone           bool
+	managedComposed         bool
 	hasExplicitEnabled      bool
 	requestedEnabled        bool
 	previousCronSpec        string
@@ -348,6 +350,7 @@ type configExportSnapshot struct {
 	exportSettings []gin.H
 	assetGraph     configAssetGraph
 	assetCounts    configAssetExportCounts
+	hasComposed    bool
 }
 
 func (h *ConfigHandler) buildConfigExportSnapshot(tx *gorm.DB, includeSecrets bool) (configExportSnapshot, error) {
@@ -494,7 +497,15 @@ func (h *ConfigHandler) buildConfigExportSnapshot(tx *gorm.DB, includeSecrets bo
 		if t.Policy != nil {
 			item["policy_name"] = t.Policy.Name
 		}
-		if includeSecrets && t.ExecutorConfig != "" {
+		if strings.EqualFold(strings.TrimSpace(t.ExecutorType), backupsource.ExecutorType) {
+			sources, err := backupsource.Decode(t.BackupSourcesJSON)
+			if err != nil {
+				return configExportSnapshot{}, fmt.Errorf("invalid composed task sources: %w", err)
+			}
+			item["backup_sources"] = sources
+			snapshot.hasComposed = true
+		}
+		if includeSecrets && t.ExecutorConfig != "" && !strings.EqualFold(strings.TrimSpace(t.ExecutorType), backupsource.ExecutorType) {
 			item["executor_config"] = t.ExecutorConfig
 		}
 		snapshot.exportTasks = append(snapshot.exportTasks, item)
@@ -529,7 +540,7 @@ func (h *ConfigHandler) buildConfigExportSnapshot(tx *gorm.DB, includeSecrets bo
 
 // Export godoc
 // @Summary      导出配置
-// @Description  导出节点、SSH 密钥、策略、任务配置为 JSON；默认不含敏感字段，include_secrets=true 且 admin 权限时可导出。节点保留 ssh_key_id 并附带 ssh_key_name，密钥保留 allowed_node_ids 并附带 allowed_node_names；名称字段缺失/空/null 语义与导入兼容，导出始终使用 v2 格式。
+// @Description  导出节点、SSH 密钥、策略及任务；组合来源使用 v3 格式，其他导出使用 v2 格式。
 // @Tags         config
 // @Security     Bearer
 // @Produce      json
@@ -612,10 +623,14 @@ func (h *ConfigHandler) Export(c *gin.Context) {
 			"hold_count":             snapshot.assetCounts.Holds,
 		},
 	})
+	version := configExportVersion2
+	if snapshot.hasComposed {
+		version = configExportVersion3
+	}
 
 	respondOK(c, gin.H{
 		"document_id": documentID,
-		"version":     configExportVersion2,
+		"version":     version,
 		"exported_at": time.Now().Format(time.RFC3339),
 		"data": gin.H{
 			"nodes":                     snapshot.exportNodes,

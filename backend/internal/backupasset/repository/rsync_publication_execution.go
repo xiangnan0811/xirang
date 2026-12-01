@@ -18,7 +18,9 @@ import (
 	"xirang/backend/internal/backupasset/internal/authoritylock"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/secure"
 	"xirang/backend/internal/sshutil"
 
 	"gorm.io/gorm"
@@ -300,6 +302,10 @@ func (service *PublicationService) prepareRsyncCompatibility(ctx context.Context
 		}
 		return nil, fmt.Errorf("load Rsync compatibility Task: %w", err)
 	}
+	if isComposedTask(taskEntity) {
+		_ = token.Close()
+		return nil, fmt.Errorf("%w: composed Tasks require managed publication", backupasset.ErrForbidden)
+	}
 	allowed, err := service.history.legacyFallbackAllowed(ctx, taskEntity)
 	if err != nil {
 		_ = token.Close()
@@ -485,6 +491,9 @@ func (service *PublicationService) prepareRsyncPoint(ctx context.Context, run pu
 			return err
 		}
 		if run.ImportedBaseline {
+			if isComposedTask(taskEntity) {
+				return fmt.Errorf("%w: composed Tasks have no legacy baseline", backupasset.ErrForbidden)
+			}
 			if runtime.binding.SeedFullCopyRequired {
 				return fmt.Errorf("%w: imported Rsync baseline cannot consume a pending hardlink seed", backupasset.ErrConflict)
 			}
@@ -554,7 +563,8 @@ func (service *PublicationService) prepareRsyncPoint(ctx context.Context, run pu
 		point := model.RecoveryPoint{
 			ID: pointID, RepositoryID: repository.ID, ProducingTaskID: &taskEntity.ID, ProducingTaskRunID: &taskRun.ID,
 			ProducingTaskNameSnapshot: taskEntity.Name, ProducingNodeIDSnapshot: taskEntity.NodeID, ProducingNodeNameSnapshot: taskEntity.Node.Name,
-			LineageJSON: encodedLineage, Semantics: string(semantics), State: string(initialState), ManifestDigestAlgorithm: "sha256",
+			ComposedSource: isComposedTask(taskEntity),
+			LineageJSON:    encodedLineage, Semantics: string(semantics), State: string(initialState), ManifestDigestAlgorithm: "sha256",
 			ConsistencyJSON: emptyConsistency, FidelityJSON: "{}", CapabilityRevision: repository.CapabilityRevision,
 			CapabilitiesJSON: repository.CapabilitiesJSON, ImmutabilityLevel: string(backupasset.ImmutabilityXirangManaged),
 			PhysicalAvailability: string(backupasset.PhysicalUnknown), HoldState: string(backupasset.HoldNone), CreatedAt: preparedAt, UpdatedAt: preparedAt,
@@ -565,7 +575,7 @@ func (service *PublicationService) prepareRsyncPoint(ctx context.Context, run pu
 			return fmt.Errorf("load deterministic managed Rsync point: %w", result.Error)
 		}
 		if result.RowsAffected == 1 {
-			if !samePreparedPublicationPoint(existing, point) {
+			if existing.ComposedSource != point.ComposedSource || !samePreparedPublicationPoint(existing, point) {
 				return fmt.Errorf("%w: deterministic managed Rsync point immutable fields differ", backupasset.ErrConflict)
 			}
 			return fmt.Errorf("%w: deterministic managed Rsync point already exists", backupasset.ErrPublicationInProgress)
@@ -598,6 +608,7 @@ func (service *PublicationService) prepareRsyncPoint(ctx context.Context, run pu
 			ImportedBaseline: run.ImportedBaseline,
 			PointDeadlineAt:  lineage.PointDeadlineAt, ExpectedTaskRevision: revision, RepositoryMarkerDigest: document.RootMarkerDigest,
 			ManagedRootIdentityDigest: document.ManagedRootIdentityDigest, StagingComponent: point.ID + "." + attemptID, FinalComponent: point.ID,
+			RootIdentityScheme:    document.RootIdentityScheme,
 			CommandProfileVersion: 1, PreflightID: document.PreflightID, PreflightDigest: document.PreflightDigest,
 		}
 		if attempt.PublicationMode == backupasset.PublicationVersionedHardlink {
@@ -733,6 +744,60 @@ func (execution *rsyncPublicationExecution) Context() context.Context {
 		return context.Background()
 	}
 	return execution.context
+}
+
+// RecordComposedSourceNamespace stores capture-time evidence before provider
+// effects, under the same child fence as the prepared publication attempt.
+func (execution *rsyncPublicationExecution) RecordComposedSourceNamespace(ctx context.Context, evidence backupsource.NamespaceEvidence) error {
+	if execution == nil || execution.service == nil || !evidence.Valid() {
+		return fmt.Errorf("%w: source namespace evidence unavailable", backupasset.ErrInvalidState)
+	}
+	tagged, err := provider.EncodePublicationAttempt(provider.NewRsyncTreePublicationAttempt(execution.attempt))
+	if err != nil {
+		return err
+	}
+	fenceDigest := rsyncChildFenceDigest(execution.markerKey, execution.childFence)
+	envelope, err := backupsource.EncodeNamespaceEnvelope(backupsource.NamespaceEnvelope{
+		Version: 1, RepositoryID: execution.attempt.RepositoryID, RecoveryPointID: execution.attempt.RecoveryPointID,
+		TaskID: execution.attempt.TaskID, TaskRunID: execution.attempt.TaskRunID,
+		TaggedAttempt: tagged, FenceDigest: fenceDigest, Evidence: evidence,
+	})
+	if err != nil {
+		return err
+	}
+	sealed, err := secure.EncryptString(envelope)
+	if err != nil {
+		return err
+	}
+	return execution.service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var point model.RecoveryPoint
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&point, "id = ?", execution.attempt.RecoveryPointID).Error; err != nil {
+			return err
+		}
+		if point.RepositoryID != execution.attempt.RepositoryID || !point.ComposedSource || point.State != string(backupasset.RecoveryPointPreparing) ||
+			point.ProducingTaskID == nil || *point.ProducingTaskID != execution.attempt.TaskID || point.ProducingTaskRunID == nil || *point.ProducingTaskRunID != execution.attempt.TaskRunID || point.EncryptedSourceNamespace != "" {
+			return fmt.Errorf("%w: source namespace point changed", backupasset.ErrConflict)
+		}
+		prepared, preparedFence, err := decodeManagedRsyncPreparedAttemptRecord(point.EncryptedProviderLocator)
+		if err != nil {
+			return err
+		}
+		preparedTagged, err := provider.EncodePublicationAttempt(provider.NewRsyncTreePublicationAttempt(prepared))
+		if err != nil || preparedTagged != tagged || preparedFence != fenceDigest {
+			return fmt.Errorf("%w: source namespace attempt changed", backupasset.ErrConflict)
+		}
+		if err := execution.validateFencesTx(ctx, tx); err != nil {
+			return err
+		}
+		result := tx.Model(&model.RecoveryPoint{}).Where("id = ? AND encrypted_source_namespace = ''", point.ID).UpdateColumn("encrypted_source_namespace", sealed)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return fmt.Errorf("%w: source namespace point changed", backupasset.ErrConflict)
+		}
+		return nil
+	})
 }
 
 // RsyncTreePublicationInput returns the repository-owned material required by
@@ -1218,7 +1283,7 @@ func (document managedRsyncBindingDocumentV2) validateForAttempt(attempt provide
 	if document.RepositoryID != attempt.RepositoryID || document.TaskRepositoryLinkID != attempt.TaskRepositoryLinkID ||
 		!modeMatches || document.SeedFullCopyRequired && (!attempt.SeedFullCopy || attempt.ImportedBaseline) ||
 		attempt.ImportedBaseline && document.SeedFullCopyRequired || document.RootMarkerDigest != attempt.RepositoryMarkerDigest ||
-		document.ManagedRootIdentityDigest != attempt.ManagedRootIdentityDigest || document.PreflightID != attempt.PreflightID ||
+		document.ManagedRootIdentityDigest != attempt.ManagedRootIdentityDigest || document.RootIdentityScheme != attempt.RootIdentityScheme || document.PreflightID != attempt.PreflightID ||
 		document.PreflightDigest != attempt.PreflightDigest {
 		return fmt.Errorf("%w: managed Rsync attempt binding mismatch", backupasset.ErrConflict)
 	}

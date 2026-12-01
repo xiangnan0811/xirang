@@ -46,15 +46,16 @@ type appCredentialRequest struct {
 }
 
 type appCredentialResponse struct {
-	ID             uint                   `json:"id"`
-	Name           string                 `json:"name"`
-	Type           string                 `json:"type"`
-	Description    string                 `json:"description"`
-	Config         map[string]interface{} `json:"config"`
-	HasPassword    bool                   `json:"has_password"`
-	ReferenceCount int64                  `json:"reference_count"`
-	CreatedAt      string                 `json:"created_at"`
-	UpdatedAt      string                 `json:"updated_at"`
+	ID                     uint                   `json:"id"`
+	Name                   string                 `json:"name"`
+	Type                   string                 `json:"type"`
+	Description            string                 `json:"description"`
+	Config                 map[string]interface{} `json:"config"`
+	HasPassword            bool                   `json:"has_password"`
+	ReferenceCount         int64                  `json:"reference_count"`
+	ComposedReferenceCount int64                  `json:"composed_reference_count"`
+	CreatedAt              string                 `json:"created_at"`
+	UpdatedAt              string                 `json:"updated_at"`
 }
 
 type appCredentialReferenceResponse struct {
@@ -66,7 +67,7 @@ type appCredentialIdentity struct {
 	ID uint `gorm:"column:id"`
 }
 
-func sanitizeAppCredential(item *model.AppCredential, refCount int64) appCredentialResponse {
+func sanitizeAppCredential(item *model.AppCredential, refCount int64, composedCounts ...int64) appCredentialResponse {
 	createdAt := ""
 	updatedAt := ""
 	if !item.CreatedAt.IsZero() {
@@ -75,16 +76,21 @@ func sanitizeAppCredential(item *model.AppCredential, refCount int64) appCredent
 	if !item.UpdatedAt.IsZero() {
 		updatedAt = item.UpdatedAt.Format("2006-01-02 15:04:05")
 	}
+	var composedCount int64
+	if len(composedCounts) > 0 {
+		composedCount = composedCounts[0]
+	}
 	return appCredentialResponse{
-		ID:             item.ID,
-		Name:           item.Name,
-		Type:           item.Type,
-		Description:    item.Description,
-		Config:         item.SanitizedConfig(),
-		HasPassword:    item.HasPassword,
-		ReferenceCount: refCount,
-		CreatedAt:      createdAt,
-		UpdatedAt:      updatedAt,
+		ID:                     item.ID,
+		Name:                   item.Name,
+		Type:                   item.Type,
+		Description:            item.Description,
+		Config:                 item.SanitizedConfig(),
+		HasPassword:            item.HasPassword,
+		ReferenceCount:         refCount,
+		ComposedReferenceCount: composedCount,
+		CreatedAt:              createdAt,
+		UpdatedAt:              updatedAt,
 	}
 }
 
@@ -135,6 +141,14 @@ func countCredentialReferences(db *gorm.DB, credentialID uint) (int64, error) {
 	return count, err
 }
 
+func countComposedCredentialReferences(db *gorm.DB, credentialID uint) (int64, error) {
+	var count int64
+	err := db.Table("task_backup_source_credentials").Where("credential_id = ?", credentialID).Count(&count).Error
+	return count, err
+}
+
+var errSourceCredentialTypeInUse = errors.New("credential type is used by a composed source")
+
 // List godoc
 // @Summary      列出凭据
 // @Description  返回所有应用凭据列表（password 已脱敏）
@@ -159,7 +173,12 @@ func (h *AppCredentialHandler) List(c *gin.Context) {
 			respondInternalError(c, err)
 			return
 		}
-		out = append(out, sanitizeAppCredential(&items[i], refCount))
+		composedCount, err := countComposedCredentialReferences(db, items[i].ID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		out = append(out, sanitizeAppCredential(&items[i], refCount, composedCount))
 	}
 	respondOK(c, out)
 }
@@ -196,7 +215,12 @@ func (h *AppCredentialHandler) Get(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	respondOK(c, sanitizeAppCredential(&item, refCount))
+	composedCount, err := countComposedCredentialReferences(db, id)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	respondOK(c, sanitizeAppCredential(&item, refCount, composedCount))
 }
 
 // References godoc
@@ -385,8 +409,19 @@ func (h *AppCredentialHandler) Update(c *gin.Context) {
 	item.Description = strings.TrimSpace(req.Description)
 	item.Config = newCfg
 
-	var refCount int64
-	err = db.Transaction(func(tx *gorm.DB) error {
+	var refCount, composedCount int64
+	err = referenceWriteTransaction(db, func(tx *gorm.DB) error {
+		var locked model.AppCredential
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&locked, id).Error; err != nil {
+			return err
+		}
+		composedCount, err = countComposedCredentialReferences(tx, id)
+		if err != nil {
+			return err
+		}
+		if composedCount > 0 && req.Type != "postgres" && req.Type != "docker-postgres" {
+			return errSourceCredentialTypeInUse
+		}
 		if err := tx.Save(&item).Error; err != nil {
 			return err
 		}
@@ -398,11 +433,15 @@ func (h *AppCredentialHandler) Update(c *gin.Context) {
 		return err
 	})
 	if err != nil {
+		if errors.Is(err, errSourceCredentialTypeInUse) {
+			respondConflict(c, "该凭据被组合备份引用，不能更改为此类型")
+			return
+		}
 		respondInternalError(c, err)
 		return
 	}
 	item.HasPassword = hadPassword || req.Password != ""
-	respondOK(c, sanitizeAppCredential(&item, refCount))
+	respondOK(c, sanitizeAppCredential(&item, refCount, composedCount))
 }
 
 // cascadePolicyHooks 查询所有引用 credentialID 的 Policy，对其中 app_profile 非空的，
@@ -481,6 +520,11 @@ func (h *AppCredentialHandler) Delete(c *gin.Context) {
 		}
 		var err error
 		refCount, err = countCredentialReferences(tx, id)
+		if err != nil {
+			return err
+		}
+		composedCount, err := countComposedCredentialReferences(tx, id)
+		refCount += composedCount
 		if err != nil || refCount > 0 {
 			return err
 		}
@@ -495,7 +539,7 @@ func (h *AppCredentialHandler) Delete(c *gin.Context) {
 		return
 	}
 	if refCount > 0 {
-		respondConflict(c, fmt.Sprintf("该凭据被 %d 个备份策略引用，无法删除", refCount))
+		respondConflict(c, fmt.Sprintf("该凭据被 %d 个备份策略或任务引用，无法删除", refCount))
 		return
 	}
 	respondMessage(c, "deleted")

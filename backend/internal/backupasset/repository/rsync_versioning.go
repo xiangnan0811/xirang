@@ -817,6 +817,9 @@ func (service *Service) prepareRsyncVersioningRollbackAfterDrain(ctx context.Con
 		if err != nil {
 			return err
 		}
+		if isComposedTask(taskEntity) {
+			return fmt.Errorf("%w: composed Tasks have no legacy rollback", backupasset.ErrCapabilityUnavailable)
+		}
 		if revision != request.ExpectedTaskRevision || bindingProviderForTask(taskEntity) != backupasset.ProviderRsync {
 			return fmt.Errorf("%w: Rsync versioning rollback Task revision changed", backupasset.ErrConflict)
 		}
@@ -1198,6 +1201,9 @@ func (service *Service) loadRsyncVersioningPreflightPlanTx(ctx context.Context, 
 			return plan, fmt.Errorf("%w: Rsync versioning Task", backupasset.ErrNotFound)
 		}
 		return plan, fmt.Errorf("load Rsync versioning Task: %w", err)
+	}
+	if isComposedTask(taskEntity) {
+		return plan, fmt.Errorf("%w: composed Tasks require managed setup", backupasset.ErrCapabilityUnavailable)
 	}
 	if bindingProviderForTask(taskEntity) != backupasset.ProviderRsync {
 		return plan, fmt.Errorf("%w: Rsync versioning preflight is unavailable", backupasset.ErrCapabilityUnavailable)

@@ -15,6 +15,7 @@ import (
 	"xirang/backend/internal/apperr"
 	"xirang/backend/internal/auth"
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
@@ -142,15 +143,17 @@ func redactTaskPreview(response *taskResponse, allowed bool) {
 }
 
 type taskRequest struct {
-	Name            string `json:"name" binding:"required"`
-	NodeID          uint   `json:"node_id" binding:"required"`
-	PolicyID        *uint  `json:"policy_id"`
-	DependsOnTaskID *uint  `json:"depends_on_task_id"`
-	Command         string `json:"command"`
-	RsyncSource     string `json:"rsync_source"`
-	RsyncTarget     string `json:"rsync_target"`
-	ExecutorType    string `json:"executor_type"`
-	ExecutorConfig  string `json:"executor_config"`
+	Name            string          `json:"name" binding:"required"`
+	NodeID          uint            `json:"node_id" binding:"required"`
+	PolicyID        *uint           `json:"policy_id"`
+	DependsOnTaskID *uint           `json:"depends_on_task_id"`
+	Command         string          `json:"command"`
+	RsyncSource     string          `json:"rsync_source"`
+	RsyncTarget     string          `json:"rsync_target"`
+	ExecutorType    string          `json:"executor_type"`
+	ExecutorConfig  string          `json:"executor_config"`
+	BackupSources   json.RawMessage `json:"backup_sources"`
+	Enabled         *bool           `json:"enabled"`
 	// Omitted inherits the policy schedule; an explicit empty string creates a manual task.
 	CronSpec *string `json:"cron_spec"`
 }
@@ -171,6 +174,7 @@ type taskUpdateRequest struct {
 	CronSpec         json.RawMessage `json:"cron_spec"`
 	ExecutorSettings json.RawMessage `json:"executor_settings"`
 	ExecutorSecrets  json.RawMessage `json:"executor_secrets"`
+	BackupSources    json.RawMessage `json:"backup_sources"`
 }
 
 // TaskUpdateExecutorSettingsSchema describes the optional executor settings
@@ -206,6 +210,7 @@ type TaskUpdateRequestSchema struct {
 	CronSpec         string                            `json:"cron_spec"`
 	ExecutorSettings *TaskUpdateExecutorSettingsSchema `json:"executor_settings"`
 	ExecutorSecrets  *TaskUpdateExecutorSecretsSchema  `json:"executor_secrets"`
+	BackupSources    *backupsource.Config              `json:"backup_sources"`
 }
 
 func parseTaskUpdateRequest(req taskUpdateRequest) (task.UpdateTaskInput, error) {
@@ -255,6 +260,17 @@ func parseTaskUpdateRequest(req taskUpdateRequest) (task.UpdateTaskInput, error)
 	result.CronSpec, err = parsePresentTaskString(req.CronSpec, "cron_spec")
 	if err != nil {
 		return result, err
+	}
+	if len(req.BackupSources) > 0 {
+		cfg, parseErr := backupsource.Decode(string(req.BackupSources))
+		if parseErr != nil {
+			return result, fmt.Errorf("invalid backup_sources")
+		}
+		raw, parseErr := backupsource.Encode(cfg)
+		if parseErr != nil {
+			return result, parseErr
+		}
+		result.BackupSourcesJSON = &raw
 	}
 	if len(req.ExecutorSettings) > 0 {
 		if isJSONNull(req.ExecutorSettings) {
@@ -361,6 +377,7 @@ type taskResponse struct {
 	Policy                    *taskPolicyResponse                   `json:"policy,omitempty"`
 	Revision                  string                                `json:"revision"`
 	ExecutorSettings          any                                   `json:"executor_settings"`
+	BackupSources             *backupsource.Config                  `json:"backup_sources,omitempty"`
 	ExecutorSecretsConfigured any                                   `json:"executor_secrets_configured"`
 	LastFinishedAt            *time.Time                            `json:"last_finished_at,omitempty"`
 	LastDurationMs            *int64                                `json:"last_duration_ms,omitempty"`
@@ -399,6 +416,11 @@ func (h *TaskHandler) taskResponseWithMetaTx(ctx context.Context, tx *gorm.DB, t
 		response.LastFinishedAt = meta.FinishedAt
 		response.LastDurationMs = meta.DurationMs
 	}
+	if taskEntity.ExecutorType == backupsource.ExecutorType {
+		if cfg, err := backupsource.Decode(taskEntity.BackupSourcesJSON); err == nil {
+			response.BackupSources = &cfg
+		}
+	}
 	if settings, err := task.ProjectExecutorSettings(taskEntity.ExecutorType, taskEntity.ExecutorConfig); err == nil {
 		response.ExecutorSettings = settings
 	}
@@ -410,7 +432,7 @@ func (h *TaskHandler) taskResponseWithMetaTx(ctx context.Context, tx *gorm.DB, t
 	}
 	executorType := strings.ToLower(strings.TrimSpace(taskEntity.ExecutorType))
 
-	if executorType == "rsync" && h.rsyncVersioning != nil {
+	if (executorType == "rsync" || executorType == backupsource.ExecutorType) && h.rsyncVersioning != nil {
 		var summary backupasset.RsyncVersioningSummary
 		var err error
 		txUsed := false
@@ -779,6 +801,23 @@ func (h *TaskHandler) Create(c *gin.Context) {
 		respondBadRequest(c, "请求参数不合法")
 		return
 	}
+	if (strings.EqualFold(strings.TrimSpace(req.ExecutorType), backupsource.ExecutorType) || len(req.BackupSources) > 0) && middleware.CurrentRole(c) != "admin" {
+		respondForbidden(c, "仅管理员可设置备份来源")
+		return
+	}
+	var sourceJSON string
+	if len(req.BackupSources) > 0 {
+		cfg, err := backupsource.Decode(string(req.BackupSources))
+		if err != nil {
+			respondBadRequest(c, "无效的备份来源")
+			return
+		}
+		sourceJSON, err = backupsource.Encode(cfg)
+		if err != nil {
+			respondBadRequest(c, "无效的备份来源")
+			return
+		}
+	}
 
 	if allowed, err := authorizeNodeOwnership(c, h.db, req.NodeID); err != nil {
 		respondInternalError(c, err)
@@ -796,17 +835,19 @@ func (h *TaskHandler) Create(c *gin.Context) {
 	}
 
 	taskEntity, err := h.service().CreateTask(c.Request.Context(), task.CreateTaskInput{
-		Name:            req.Name,
-		NodeID:          req.NodeID,
-		PolicyID:        req.PolicyID,
-		DependsOnTaskID: req.DependsOnTaskID,
-		Command:         req.Command,
-		RsyncSource:     req.RsyncSource,
-		RsyncTarget:     req.RsyncTarget,
-		ExecutorType:    req.ExecutorType,
-		ExecutorConfig:  req.ExecutorConfig,
-		CronSpec:        cronSpec,
-		CronSpecSet:     cronSpecSet,
+		Name:              req.Name,
+		NodeID:            req.NodeID,
+		PolicyID:          req.PolicyID,
+		DependsOnTaskID:   req.DependsOnTaskID,
+		Command:           req.Command,
+		RsyncSource:       req.RsyncSource,
+		RsyncTarget:       req.RsyncTarget,
+		ExecutorType:      req.ExecutorType,
+		ExecutorConfig:    req.ExecutorConfig,
+		BackupSourcesJSON: sourceJSON,
+		Enabled:           req.Enabled,
+		CronSpec:          cronSpec,
+		CronSpecSet:       cronSpecSet,
 	})
 	if err != nil {
 		if task.IsTaskValidationError(err) {
@@ -858,6 +899,10 @@ func (h *TaskHandler) Update(c *gin.Context) {
 	input, err := parseTaskUpdateRequest(req)
 	if err != nil {
 		respondBadRequest(c, err.Error())
+		return
+	}
+	if (input.BackupSourcesJSON != nil || input.ExecutorType != nil && strings.EqualFold(strings.TrimSpace(*input.ExecutorType), backupsource.ExecutorType)) && middleware.CurrentRole(c) != "admin" {
+		respondForbidden(c, "仅管理员可设置备份来源")
 		return
 	}
 
@@ -1568,7 +1613,7 @@ func taskCredentialAuditPurpose(task model.Task, ok bool) string {
 			return sshutil.PurposeBatchCommand
 		}
 		return sshutil.PurposeTaskCommand
-	case "rsync", "restic", "rclone":
+	case "rsync", "restic", "rclone", backupsource.ExecutorType:
 		return sshutil.PurposeTaskBackup
 	default:
 		return sshutil.PurposeTaskCommand

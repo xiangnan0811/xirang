@@ -123,8 +123,9 @@ func (tree *pinnedStrictTree) OpenDeclaredRegular(ctx context.Context, entry Ent
 	if err != nil || filepath.Base(locator.Path) != entry.Name {
 		return nil, ContentStat{}, ErrInvalidLocator
 	}
+	// Opening a replaced FIFO must not block before the descriptor type check.
 	fd, err := unix.Openat2(tree.treeFD, locator.Path, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_CLOEXEC,
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
 	})
 	if err != nil {
@@ -248,8 +249,9 @@ func strictKernelUnavailable(err error) bool {
 }
 
 func (root *strictRootHandle) OpenRegular(relative string) (*os.File, error) {
+	// The caller checks the opened descriptor's type before reading it.
 	fd, err := unix.Openat2(root.fd, relative, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_CLOEXEC,
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
 	})
 	if err != nil {

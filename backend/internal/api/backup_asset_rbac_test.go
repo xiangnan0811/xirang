@@ -17,10 +17,11 @@ import (
 )
 
 type backupAssetRBACTestFixture struct {
-	db     *gorm.DB
-	router *gin.Engine
-	tokens map[string]string
-	proofs map[backupAssetRBACProofKey]string
+	db      *gorm.DB
+	router  *gin.Engine
+	manager *auth.JWTManager
+	tokens  map[string]string
+	proofs  map[backupAssetRBACProofKey]string
 }
 
 type backupAssetRBACProofKey struct {
@@ -95,10 +96,11 @@ func setupBackupAssetRBACFixture(t *testing.T) backupAssetRBACTestFixture {
 	}
 
 	return backupAssetRBACTestFixture{
-		db:     db,
-		router: NewRouter(Dependencies{DB: db, JWTManager: jwtManager}),
-		tokens: tokens,
-		proofs: proofs,
+		db:      db,
+		manager: jwtManager,
+		router:  NewRouter(Dependencies{DB: db, JWTManager: jwtManager}),
+		tokens:  tokens,
+		proofs:  proofs,
 	}
 }
 
@@ -337,6 +339,65 @@ func TestBackupContentTicketRequiresPreviewPermissionBeforeFeatureGate(t *testin
 				t.Fatalf("status=%d want=%d body=%s", response.Code, want, response.Body.String())
 			}
 		})
+	}
+}
+
+func TestComposedSourcesRequiresPreviewAndNoStore(t *testing.T) {
+	fixture := setupBackupAssetRBACFixture(t)
+	path := "https://xirang.example/api/v1/recovery-points/" + strings.Repeat("1", 32) + "/composed-sources"
+	body := `{"schema_version":1,"catalog_generation_id":"` + strings.Repeat("a", 32) + `"}`
+	for _, role := range []string{"", "admin", "operator", "viewer", "unknown"} {
+		response := performBackupAssetRBACRequest(t, fixture, http.MethodPost, path, body, fixture.tokens[role])
+		want := http.StatusForbidden
+		if role == "" {
+			want = http.StatusUnauthorized
+		}
+		if role == "admin" || role == "operator" {
+			want = http.StatusServiceUnavailable
+		}
+		if response.Code != want || response.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("role=%q status=%d headers=%v body=%s", role, response.Code, response.Header(), response.Body.String())
+		}
+	}
+}
+
+func TestComposedSourcesProductionRouteRequiresCanonicalKeys(t *testing.T) {
+	fixture := setupBackupAssetRBACFixture(t)
+	path := "https://xirang.example/api/v1/recovery-points/" + strings.Repeat("1", 32) + "/composed-sources"
+	generation := strings.Repeat("a", 32)
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"canonical", `{"schema_version":1,"catalog_generation_id":"` + generation + `"}`, http.StatusServiceUnavailable},
+		{"uppercase schema", `{"SCHEMA_VERSION":1,"catalog_generation_id":"` + generation + `"}`, http.StatusBadRequest},
+		{"uppercase generation", `{"schema_version":1,"CATALOG_GENERATION_ID":"` + generation + `"}`, http.StatusBadRequest},
+		{"alias with canonical", `{"schema_version":1,"SCHEMA_VERSION":1,"catalog_generation_id":"` + generation + `"}`, http.StatusBadRequest},
+		{"duplicate", `{"schema_version":1,"schema_version":1,"catalog_generation_id":"` + generation + `"}`, http.StatusBadRequest},
+		{"unknown", `{"schema_version":1,"catalog_generation_id":"` + generation + `","path":"secret"}`, http.StatusBadRequest},
+		{"trailing", `{"schema_version":1,"catalog_generation_id":"` + generation + `"}{}`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := performBackupAssetRBACRequest(t, fixture, http.MethodPost, path, tc.body, fixture.tokens["operator"])
+			if response.Code != tc.want || response.Header().Get("Cache-Control") != "private, no-store" {
+				t.Fatalf("status=%d want=%d body=%s", response.Code, tc.want, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestComposedSourcesProductionRouteRejectsRevokedSession(t *testing.T) {
+	fixture := setupBackupAssetRBACFixture(t)
+	path := "https://xirang.example/api/v1/recovery-points/" + strings.Repeat("1", 32) + "/composed-sources"
+	body := `{"schema_version":1,"catalog_generation_id":"` + strings.Repeat("a", 32) + `"}`
+	token := fixture.tokens["operator"]
+	if err := fixture.manager.RevokeToken(token); err != nil {
+		t.Fatal(err)
+	}
+	response := performBackupAssetRBACRequest(t, fixture, http.MethodPost, path, body, token)
+	if response.Code != http.StatusUnauthorized || response.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("revoked session status=%d body=%s", response.Code, response.Body.String())
 	}
 }
 

@@ -208,6 +208,40 @@ describe("deferred task run reads", () => {
   });
 });
 
+describe("deferred credential grant requests", () => {
+  afterEach(() => {
+    vi.doUnmock("./credential-access-grants-api");
+    vi.resetModules();
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
+  });
+
+  it("keeps an old session's grant request from dispatching while loading the module", async () => {
+    vi.resetModules();
+    // CI still runs this suite on Node 20, which lacks Promise.withResolvers.
+    let releaseModule!: () => void;
+    let moduleStarted!: () => void;
+    const moduleGate = new Promise<void>((resolve) => { releaseModule = resolve; });
+    const started = new Promise<void>((resolve) => { moduleStarted = resolve; });
+    vi.doMock("./credential-access-grants-api", async (importOriginal) => {
+      moduleStarted();
+      await moduleGate;
+      return importOriginal();
+    });
+    const { apiClient: client } = await import("./client");
+    const auth = await import("./core");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = client.requestConfigImportCredentialGrant("old-session", { reason: "Import backup settings" }, "old-proof");
+    await started;
+    auth.bumpAuthSessionGeneration();
+    releaseModule();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("request envelope handling", () => {
   const fetchMock = vi.fn();
 

@@ -6,6 +6,7 @@ import {
   FolderSearch,
   GitBranch,
   History,
+  Layers,
   Loader2,
   MoreHorizontal,
   Pause,
@@ -29,7 +30,9 @@ import { backupAssetsRecoveryPointHref } from "@/features/backup-assets/backup-a
 import { cn } from "@/lib/utils";
 import {
   canManageTaskRcloneVersioning,
+  canSetupComposedSources,
   canManageTaskRsyncVersioning,
+  composedBrowseRecoveryPointId,
   hasBrowsableRsyncPreview,
   hasTaskOverflowActions,
   resolveTaskPrimaryAction,
@@ -43,8 +46,10 @@ export type TaskActionsMenuProps = {
   canWriteTasks: boolean;
   canTriggerTasks: boolean;
   canConnectTaskPreview: boolean;
+  canBrowseBackupData: boolean;
   canManageRsyncVersioning: boolean;
   canManageRcloneVersioning: boolean;
+  canManageComposedSetup?: boolean;
   onOpenHistory: (task: TaskRecord, opener?: EventTarget | null) => void;
   onTrigger: (taskId: number) => Promise<void>;
   onCancel: (taskId: number) => Promise<void>;
@@ -55,6 +60,7 @@ export type TaskActionsMenuProps = {
   onConnectTaskPreview: (task: TaskRecord, opener?: EventTarget | null) => void;
   onManageRsyncVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
   onManageRcloneVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
+  onSetupComposedSources?: (task: TaskRecord, opener?: EventTarget | null) => void;
   onDelete: (task: TaskRecord, opener?: EventTarget | null) => void;
   layout: "card" | "row";
 };
@@ -65,8 +71,10 @@ export function TaskActionsMenu({
   canWriteTasks,
   canTriggerTasks,
   canConnectTaskPreview,
+  canBrowseBackupData,
   canManageRsyncVersioning,
   canManageRcloneVersioning,
+  canManageComposedSetup = false,
   onOpenHistory,
   onTrigger,
   onCancel,
@@ -77,6 +85,7 @@ export function TaskActionsMenu({
   onConnectTaskPreview,
   onManageRsyncVersioning,
   onManageRcloneVersioning,
+  onSetupComposedSources,
   onDelete,
   layout,
 }: TaskActionsMenuProps) {
@@ -90,12 +99,15 @@ export function TaskActionsMenu({
   const showPrimaryAction = canWriteTasks || canTriggerTasks;
   const previewConnect = taskPreviewConnectEligibility(task, canConnectTaskPreview);
   const browsablePreview = hasBrowsableRsyncPreview(task);
+  const composedBrowsePointId = composedBrowseRecoveryPointId(task, canBrowseBackupData);
   const showRsyncVersioning = canManageTaskRsyncVersioning(task, canManageRsyncVersioning);
   const showRcloneVersioning = canManageTaskRcloneVersioning(task, canManageRcloneVersioning);
+  const showComposedSetup = Boolean(onSetupComposedSources) && canSetupComposedSources(task, canManageComposedSetup);
   const showOverflow = hasTaskOverflowActions({
     task,
     canWriteTasks,
     canConnectTaskPreview,
+    canBrowseBackupData,
     canManageRsyncVersioning,
     canManageRcloneVersioning,
   });
@@ -104,6 +116,21 @@ export function TaskActionsMenu({
     if (!showPrimaryAction) return null;
 
     switch (primaryAction) {
+      case "composed_setup":
+        // Only an administrator can set up sources; everyone else sees the "Setup required" badge.
+        if (!showComposedSetup) return null;
+        return (
+          <Button
+            type="button"
+            size="sm"
+            disabled={isPending}
+            aria-label={t("composedSources.setup.primaryAriaLabel", { name: taskName })}
+            onClick={(event) => onSetupComposedSources?.(task, event.currentTarget)}
+          >
+            <Layers className="mr-1 size-3.5" aria-hidden />
+            {t("composedSources.setup.primaryAction")}
+          </Button>
+        );
       case "stop":
         return (
           <Button
@@ -239,6 +266,15 @@ export function TaskActionsMenu({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-56">
+              {composedBrowsePointId ? (
+                <DropdownMenuItem asChild>
+                  <Link to={backupAssetsRecoveryPointHref(task.id, composedBrowsePointId)}>
+                    <FolderOpen className="mr-2 size-4" aria-hidden />
+                    {t("tasks.viewBackupFiles")}
+                  </Link>
+                </DropdownMenuItem>
+              ) : null}
+
               {previewConnect.visible ? (
                 browsablePreview && task.rsyncPublication?.previewRecoveryPointId ? (
                   <>

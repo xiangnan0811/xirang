@@ -32,6 +32,7 @@ import { useAuth } from "@/context/auth-context.hooks";
 import { sensitiveStepUpBlock } from "@/lib/sensitive-step-up";
 import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import type { AuthRole } from "@/context/auth-context.shared";
+import { canAccessBackupData } from "@/lib/backup-navigation";
 import { apiClient } from "@/lib/api/client";
 import { createTaskBatchTriggerApi } from "@/lib/api/task-batch-trigger-api";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
@@ -43,6 +44,7 @@ import { TasksTable } from "@/pages/tasks-page.table";
 import {
   canManageTaskRcloneVersioning,
   canManageTaskRsyncVersioning,
+  canSetupComposedSources,
 } from "@/pages/tasks-page.actions-menu.utils";
 import {
   computeTaskStats,
@@ -174,6 +176,7 @@ export function TasksPage() {
   // handoff to preview must still return focus to the control that opened versioning.
   const versioningPreviewOpenerRef = useRef<HTMLElement | null>(null);
   const rcloneVersioningOpenerRef = useRef<HTMLElement | null>(null);
+  const composedSetupOpenerRef = useRef<HTMLElement | null>(null);
   const inFlightTaskIdsRef = useRef<Set<number>>(new Set());
   const tokenRef = useRef<string | null>(null);
   const roleRef = useRef<AuthRole | null>(null);
@@ -213,6 +216,9 @@ export function TasksPage() {
   const restoreVersioningPreviewOpener: DialogCloseAutoFocus = (event) => {
     restoreTaskDialogFocus(event, versioningPreviewOpenerRef.current ?? taskActionsOpenerRef.current);
   };
+  const restoreComposedSetupOpener: DialogCloseAutoFocus = (event) => {
+    restoreTaskDialogFocus(event, composedSetupOpenerRef.current ?? taskActionsOpenerRef.current);
+  };
   const restoreRcloneVersioningOpener: DialogCloseAutoFocus = (event) => {
     restoreTaskDialogFocus(event, rcloneVersioningOpenerRef.current ?? taskActionsOpenerRef.current);
   };
@@ -234,7 +240,9 @@ export function TasksPage() {
   const canTriggerTasks = isTaskTriggerRole(role);
   const canManageRsyncVersioning = role === "admin";
   const canManageRcloneVersioning = role === "admin";
+  const canManageComposedSetup = role === "admin";
   const canConnectTaskPreview = role === "admin";
+  const canBrowseBackupData = canAccessBackupData(role);
   const withStepUp = useStepUpAction(
     STEP_UP_ACTIONS.taskBatchTrigger,
     { persist: false, reuseCached: false },
@@ -247,6 +255,7 @@ export function TasksPage() {
   const [selectedRun, setSelectedRun] = useState<TaskRunRecord | null>(null);
   const [rsyncVersioningTask, setRsyncVersioningTask] = useState<TaskRecord | null>(null);
   const [rcloneVersioningTask, setRcloneVersioningTask] = useState<TaskRecord | null>(null);
+  const [composedSetup, setComposedSetup] = useState<{ taskId: number; justCreated: boolean } | null>(null);
   const [previewConnectTask, setPreviewConnectTask] = useState<TaskRecord | null>(null);
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchDefaultNodeIds, setBatchDefaultNodeIds] = useState<number[] | undefined>();
@@ -276,6 +285,7 @@ export function TasksPage() {
       mountedRef.current = false;
       taskActionsOpenerRef.current = null;
       rcloneVersioningOpenerRef.current = null;
+      composedSetupOpenerRef.current = null;
       inFlightTaskIds.clear();
       cancelPending();
     };
@@ -298,6 +308,7 @@ export function TasksPage() {
     if (role !== "admin" || tokenChanged) {
       if (rsyncVersioningTask) setRsyncVersioningTask(null);
       if (rcloneVersioningTask) setRcloneVersioningTask(null);
+      if (composedSetup) setComposedSetup(null);
       if (previewConnectTask) setPreviewConnectTask(null);
     }
     if (tokenChanged && batchResult) setBatchResult(null);
@@ -480,6 +491,11 @@ export function TasksPage() {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       setCreateDialogOpen(false);
       toast.success(t("tasks.createSuccess", { id: taskId }));
+      // Composed tasks are saved paused; continue straight into source setup.
+      if (input.executorType === "composed" && taskId > 0 && roleRef.current === "admin") {
+        composedSetupOpenerRef.current = createTaskOpenerRef.current;
+        setComposedSetup({ taskId, justCreated: true });
+      }
     } catch (error) {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.error(getErrorMessage(error));
@@ -521,6 +537,12 @@ export function TasksPage() {
     }
     rcloneVersioningOpenerRef.current = resolveMenuOpener(opener);
     setRcloneVersioningTask(task);
+  };
+
+  const handleSetupComposedSources = (task: TaskRecord, opener?: EventTarget | null) => {
+    if (!canSetupComposedSources(task, roleRef.current === "admin")) return;
+    composedSetupOpenerRef.current = resolveMenuOpener(opener);
+    setComposedSetup({ taskId: task.id, justCreated: false });
   };
 
   const handleReloadTask = async (taskId: number): Promise<TaskRecord | null> => {
@@ -920,11 +942,14 @@ export function TasksPage() {
     onEdit: handleEdit,
     onViewHistory: handleViewHistory,
     canConnectTaskPreview,
+    canBrowseBackupData,
     onConnectTaskPreview: handleConnectTaskPreview,
     canManageRsyncVersioning,
     onManageRsyncVersioning: handleManageRsyncVersioning,
     canManageRcloneVersioning,
     onManageRcloneVersioning: handleManageRcloneVersioning,
+    canManageComposedSetup,
+    onSetupComposedSources: handleSetupComposedSources,
     canWriteTasks,
     canTriggerTasks,
     selectedTaskSet,
@@ -1135,6 +1160,12 @@ export function TasksPage() {
         rcloneVersioningOnCloseAutoFocus={restoreRcloneVersioningOpener}
         canManageRcloneVersioning={canManageRcloneVersioning}
         onRcloneVersioningUpdated={refreshTasks}
+        composedSetup={composedSetup}
+        setComposedSetup={setComposedSetup}
+        composedSetupOnCloseAutoFocus={restoreComposedSetupOpener}
+        canManageComposedSetup={canManageComposedSetup}
+        onComposedActivated={refreshTasks}
+        onResumeTask={handleResume}
         nodes={nodes}
         policies={policies}
         tasks={tasks}

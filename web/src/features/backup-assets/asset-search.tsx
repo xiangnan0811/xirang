@@ -37,21 +37,23 @@ export function AssetSearch({
     setDraftScope(scope);
   }
   const editingLocked = disabled || locked;
-  const canClear = draft.trim() !== "" || submittedQuery !== null || searchActive;
+  const query = draft.trim();
+  const canClear = query !== "" || submittedQuery !== null || searchActive;
   return (
     <form
       role="search"
       className="col-span-full flex min-w-0 flex-wrap items-center gap-2"
       onSubmit={(event) => {
         event.preventDefault();
-        if (editingLocked) return;
-        onSearch(draft.trim(), draftScope);
+        if (editingLocked || query === "") return;
+        onSearch(query, draftScope);
       }}
     >
       <SearchInput
         type="search"
         value={draft}
-        disabled={editingLocked}
+        disabled={locked}
+        readOnly={disabled}
         aria-label={t("backupAssets.search.label")}
         placeholder={t("backupAssets.search.placeholder")}
         maxLength={512}
@@ -88,7 +90,13 @@ export function AssetSearch({
           {t("backupAssets.search.clear")}
         </Button>
       ) : null}
-      <Button type="submit" size="sm" className="touch-target min-h-11 shrink-0 lg:min-h-8" disabled={editingLocked || draft.trim() === ""}>
+      <Button
+        type="submit"
+        size="sm"
+        className={`touch-target min-h-11 shrink-0 lg:min-h-8${disabled ? " opacity-50" : ""}`}
+        disabled={locked || query === ""}
+        aria-disabled={disabled || undefined}
+      >
         <Search className="size-4" aria-hidden />
         {t("backupAssets.actions.search")}
       </Button>

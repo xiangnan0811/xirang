@@ -188,6 +188,7 @@ type Task struct {
 	RsyncTarget        string     `gorm:"size:512" json:"rsync_target"`
 	ExecutorType       string     `gorm:"size:32;not null;default:local" json:"executor_type"`
 	ExecutorConfig     string     `gorm:"type:text" json:"-"`
+	BackupSourcesJSON  string     `gorm:"column:backup_sources_json;type:text" json:"-"`
 	CronSpec           string     `gorm:"size:128" json:"cron_spec"`
 	CronOverride       bool       `gorm:"not null;default:false" json:"-"`
 	Status             string     `gorm:"size:32;not null;index" json:"status"`
@@ -710,6 +711,7 @@ func TaskRunBackupConfigFingerprint(task Task) string {
 		RsyncSource          string `json:"rsync_source"`
 		RsyncTarget          string `json:"rsync_target"`
 		ExecutorConfigDigest string `json:"executor_config_digest"`
+		BackupSourcesDigest  string `json:"backup_sources_digest,omitempty"`
 
 		PolicyBound               bool   `json:"policy_bound"`
 		PolicyID                  uint   `json:"policy_id"`
@@ -796,6 +798,13 @@ func TaskRunBackupConfigFingerprint(task Task) string {
 		PolicyMaxExecutionSeconds: policyMaxExecutionSeconds,
 		PolicyAppProfile:          policyAppProfile,
 		PolicyAppCredentialID:     policyAppCredentialID,
+	}
+	if strings.EqualFold(strings.TrimSpace(task.ExecutorType), "composed") {
+		if strings.TrimSpace(task.BackupSourcesJSON) == "" {
+			return ""
+		}
+		sum := sha256.Sum256([]byte(task.BackupSourcesJSON))
+		payload.BackupSourcesDigest = hex.EncodeToString(sum[:])
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {

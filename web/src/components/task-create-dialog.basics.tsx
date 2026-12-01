@@ -12,6 +12,7 @@ import type {
   TaskRecord,
 } from "@/types/domain";
 import type { TaskDraft } from "@/components/task-create-dialog";
+import { composedSetupPhase } from "@/components/task-create-dialog.composed.utils";
 
 function publicationStateTone(state: RsyncPublicationState | RclonePublicationState): "success" | "warning" | "destructive" | "info" | "neutral" {
   switch (state) {
@@ -43,6 +44,8 @@ type TaskBasicsProps = {
   policies: PolicyRecord[];
   tasks?: TaskRecord[];
   editingTask?: TaskRecord | null;
+  /** Composed is offered to admins on create and kept (locked) on composed tasks. */
+  allowComposedExecutor?: boolean;
   saving: boolean;
   errors?: { name?: string | null; nodeId?: string | null };
 };
@@ -54,6 +57,7 @@ export function TaskBasics({
   policies,
   tasks,
   editingTask,
+  allowComposedExecutor = false,
   saving,
   errors,
 }: TaskBasicsProps) {
@@ -62,6 +66,12 @@ export function TaskBasics({
     && editingTask.rclonePublication?.mode !== undefined
     && editingTask.rclonePublication.mode !== "legacy_mutable";
   const boundPolicyId = editingTask?.policyId ?? null;
+  // An activated composed task's recovery points are bound to its node; the backend rejects a node change.
+  const composedActivated = editingTask != null && composedSetupPhase(editingTask) === "activated";
+  const nodeDescribedBy = [
+    errors?.nodeId ? "task-editor-node-error" : null,
+    composedActivated ? "task-editor-node-locked" : null,
+  ].filter(Boolean).join(" ") || undefined;
   const selectablePolicies = policies.filter(
     (policy) => !policy.isTemplate || (editingTask != null && boundPolicyId === policy.id),
   );
@@ -97,12 +107,12 @@ export function TaskBasics({
           id="task-editor-node"
           containerClassName="w-full"
           value={draft.nodeId}
-          disabled={saving}
+          disabled={saving || composedActivated}
           onChange={(event) =>
             setDraft((prev) => ({ ...prev, nodeId: event.target.value }))
           }
           aria-invalid={errors?.nodeId ? true : undefined}
-          aria-describedby={errors?.nodeId ? "task-editor-node-error" : undefined}
+          aria-describedby={nodeDescribedBy}
         >
           <option value="">{t("taskCreate.selectNode")}</option>
           {nodes.map((node) => (
@@ -111,6 +121,11 @@ export function TaskBasics({
             </option>
           ))}
         </Select>
+        {composedActivated ? (
+          <p id="task-editor-node-locked" className="mt-1 text-xs text-muted-foreground">
+            {t("composedSources.nodeLocked")}
+          </p>
+        ) : null}
         {errors?.nodeId ? (
           <p id="task-editor-node-error" role="alert" className="mt-1 text-xs text-destructive">{errors.nodeId}</p>
         ) : null}
@@ -146,7 +161,7 @@ export function TaskBasics({
           id="task-editor-executor-type"
           containerClassName="w-full"
           value={draft.executorType}
-          disabled={saving || managedRclone}
+          disabled={saving || managedRclone || editingTask?.executorType === "composed"}
           onChange={(event) =>
             setDraft((prev) => ({
               ...prev,
@@ -158,10 +173,14 @@ export function TaskBasics({
           <option value="command">{t("taskCreate.executorTypes.command")}</option>
           <option value="restic">{t("taskCreate.executorTypes.restic")}</option>
           <option value="rclone">{t("taskCreate.executorTypes.rclone")}</option>
+          {allowComposedExecutor ? (
+            <option value="composed">{t("taskCreate.executorTypes.composed")}</option>
+          ) : null}
         </Select>
       </div>
 
-      {draft.executorType === "rsync" && editingTask?.rsyncPublication ? (
+      {/* An unbound composed task reports the legacy default summary; its mode only means something once activated. */}
+      {(draft.executorType === "rsync" || composedActivated) && editingTask?.rsyncPublication ? (
         <div className="space-y-2 rounded-md border border-border bg-muted/30 px-3 py-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>

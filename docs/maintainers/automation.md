@@ -82,6 +82,9 @@ CI frontend 和本地 parity 直接执行 `env -u NODE_ENV npm audit --audit-lev
 
 构建链中的 `brace-expansion` 必须同时核对 ESLint/minimatch 的旧主版本分支与 TypeScript ESLint 的新分支，不能只更新顶层解析结果。针对括号展开拒绝服务公告，分别在父依赖允许的 semver 范围内更新锁定补丁版本，保持 `package.json`、平台选择元数据和审计阈值不变；使用 CI Node 主版本干净安装后执行完整审计与前端门禁。
 
+ESLint 的开发依赖 `cross-spawn` 在既有 `^7.0.6` 范围内从 7.0.6 锁定到 7.1.0，
+修复 [CVE-2026-137199](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)。重新安装开发依赖后生效，回退旧锁文件将恢复旧工具链版本。
+
 `source-map-js` 的锁定补丁从 1.2.1 更新为 1.2.2；按上述规则保留父依赖范围与
 平台元数据，并使用包含开发依赖的完整审计及前端门禁验证。正式交付仍须重新构建镜像，
 回退旧镜像会恢复旧依赖，不能仅凭应用回归结果判断安全性。
@@ -321,7 +324,9 @@ workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要�
 需要当前采用或 PR 保护结论时另核 `live_eligibility` 和有效 required checks，分别
 记录观察时间与结果。部分或未完成的 case 如实报告，不能称为完整四阶段证明。
 
-PostgreSQL 取证以该次 checkout 的已认证必跑清单为准。离线复验按清单重放每组原始测试事件，核对所需用例和归档文件齐备。
+PostgreSQL 取证以该次 checkout 的已认证必跑清单为准。离线复验按清单重放每组原始测试事件，核对所需用例和归档文件齐备；当前清单下非必需子测试允许跳过，但摘要必须与原始事件精确一致，必需路径及其子树不得跳过。
+
+必跑清单步骤通过步骤环境变量 `TEST_COMPOSED_POSTGRES_CONTAINER` 使用 GitHub Actions 当前作业的 PostgreSQL 服务容器。`job.services.postgres.id` 在步骤执行时可用，不能放在作业级 `env`。
 
 在已有权限移除证据工作区前，保留原 checkout 和规范 Git common-directory 身份，
 以及离线重放所需的工作区内容、工具与依赖（包括必要的未跟踪或忽略文件）；
@@ -418,6 +423,7 @@ AST候选校验、默认及覆盖timeout、14个required环境开关和逐测试
 混合依赖环及HTTP静态场景，以及SSH替换/轮换的真实节点库存、锁后材料重分类、撤销、
 proof到期、并发导入与结果未知清理。每个必需PG子路径均须实际run/pass，不能以SQLite、
 父测试通过或空选择器掩盖缺失分支；新增PG声明与场景必须同步库存并通过独立census。
+多来源任务的库存覆盖双引擎迁移、凭据绑定、任务激活竞争，以及文件和 PostgreSQL 的混合发布与归档验证。CI 把该 job 的 PostgreSQL 服务容器 ID 传给 `TEST_COMPOSED_POSTGRES_CONTAINER`。本地复验也须指向本次专用的 PostgreSQL 容器，测试在其中创建和清理自己的数据库。
 
 修改 required PostgreSQL 库存或 CI 取证验证策略时，运行
 `bash scripts/run-required-postgres-tests.sh --list-only`，校验库存与 census。源码取证复验使用候选 checkout 的已认证清单核对归档及每个测试结果。验证逻辑更新保留既有采集与认证回执的身份，变更后的验证与完成阶段重新计算。按[取证回归](../spec/guides/testing.md#取证恢复与故障边界)构建真实 Go verifier，并运行证据回归。

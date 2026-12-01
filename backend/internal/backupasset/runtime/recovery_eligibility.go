@@ -1,16 +1,21 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/catalog"
 	"xirang/backend/internal/backupasset/content"
 	"xirang/backend/internal/backupasset/processing"
 	"xirang/backend/internal/backupasset/processing/capabilityspec"
 	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupasset/publication"
 	"xirang/backend/internal/backupasset/recovery"
 	"xirang/backend/internal/backupasset/repository"
 	"xirang/backend/internal/model"
@@ -176,7 +181,9 @@ func managedRecoveryEligibilityDependencyError(ctx context.Context, err error) e
 }
 
 type managedRecoveryEligibilitySecurityAdapter struct {
-	runtime *managedProcessingRuntime
+	runtime   *managedProcessingRuntime
+	composed  provider.RsyncComposedSelectionResolver
+	ownership *catalog.Ownership
 }
 
 func newManagedRecoveryEligibilitySecurityAdapter(
@@ -232,7 +239,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 		return recovery.RecoveryPlanSecurityEvidence{}, err
 	}
 	if adapter == nil || adapter.runtime == nil || adapter.runtime.db == nil ||
-		adapter.runtime.authorize == nil || adapter.runtime.malwareEvidence == nil || adapter.runtime.now == nil ||
+		adapter.runtime.authorize == nil || adapter.runtime.now == nil ||
 		request.RequesterID == 0 || request.Selection.Validate() != nil || request.MaxItems <= 0 ||
 		request.MaxBytes < 0 || len(request.Selection.AssetRefs) == 0 || len(request.Selection.AssetRefs) > request.MaxItems {
 		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
@@ -245,6 +252,24 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
 	}
 	actor = content.DeliveryActor{UserID: user.ID, Username: user.Username, Role: user.Role}
+	composed, err := adapter.isComposedRecoveryPoint(ctx, actor, request.Selection.RepositoryID, request.Selection.RecoveryPointID)
+	if err != nil {
+		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	if composed {
+		if request.Selection.SourceRevision.Immutable == nil {
+			return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
+		}
+		return adapter.observeComposedPlanSecurity(ctx, actor, provider.RsyncComposedSelectionRequest{
+			RequesterID: request.RequesterID, RepositoryID: request.Selection.RepositoryID,
+			RecoveryPointID: request.Selection.RecoveryPointID, CatalogGenerationID: request.Selection.CatalogGenerationID,
+			SelectionDigest: request.Selection.SelectionDigest, SourceRevisionDigest: request.Selection.SourceRevisionDigest,
+			ManifestDigest: request.Selection.SourceRevision.Immutable.ManifestDigest, AssetRefs: request.Selection.AssetRefs,
+		}, nil, request.MaxBytes, request.RequestMissingScans)
+	}
+	if adapter.runtime.malwareEvidence == nil {
+		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
+	}
 
 	assets := make([]content.AuthorizedAsset, len(request.Selection.AssetRefs))
 	items := make([]model.BackupAssetRecoveryPlanItem, len(request.Selection.AssetRefs))
@@ -275,7 +300,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 
 	var rows []managedRecoveryEligibilitySecurityEvidenceRow
 	var bundleFingerprint string
-	err := adapter.runtime.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = adapter.runtime.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var loadErr error
 		rows, bundleFingerprint, loadErr = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, items, false)
 		return loadErr
@@ -394,7 +419,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryEligibi
 		return recovery.RecoveryEligibilitySecurityObservation{}, err
 	}
 	if adapter == nil || adapter.runtime == nil || adapter.runtime.db == nil ||
-		adapter.runtime.authorize == nil || adapter.runtime.malwareEvidence == nil || adapter.runtime.now == nil {
+		adapter.runtime.authorize == nil || adapter.runtime.now == nil {
 		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityUnavailable()
 	}
 	var snapshot managedRecoveryEligibilitySecurityPlanSnapshot
@@ -405,6 +430,16 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryEligibi
 	})
 	if err != nil {
 		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	composed, err := adapter.isComposedRecoveryPoint(ctx, snapshot.actor, binding.RepositoryID, binding.RecoveryPointID)
+	if err != nil {
+		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	if composed {
+		return adapter.observeComposedEligibilitySecurity(ctx, binding, snapshot)
+	}
+	if adapter.runtime.malwareEvidence == nil {
+		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityUnavailable()
 	}
 
 	states := make([]capabilityspec.ScanState, len(snapshot.items))
@@ -495,6 +530,9 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) RevalidateRecoveryElig
 	if err != nil {
 		return managedRecoveryEligibilityRevalidationError(ctx, err)
 	}
+	if private, ok := observation.PrivateEvidence.(*managedComposedSecurityEvidence); ok {
+		return adapter.revalidateComposedSecurityTx(ctx, tx, binding, snapshot, observation, private)
+	}
 	rows, bundleFingerprint, err := adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(
 		ctx, tx, snapshot.items, true,
 	)
@@ -554,7 +592,7 @@ func loadManagedRecoveryEligibilitySecurityPlanTx(
 	for ordinal, item := range items {
 		if item.PlanID != plan.ID || item.Ordinal != ordinal || item.RecoveryPointID != plan.RecoveryPointID ||
 			item.CatalogGenerationID != plan.CatalogGenerationID || item.EntryID == "" || item.ID == "" ||
-			item.EntryType != string(backupasset.CatalogEntryFile) || item.RelativePathDigest == "" {
+			(item.EntryType != string(backupasset.CatalogEntryFile) && item.EntryType != string(backupasset.CatalogEntryDirectory) && item.EntryType != string(backupasset.CatalogEntrySymlink)) || item.RelativePathDigest == "" {
 			return managedRecoveryEligibilitySecurityPlanSnapshot{}, fmt.Errorf("%w: invalid Recovery security plan item", backupasset.ErrConflict)
 		}
 	}
@@ -740,3 +778,424 @@ var _ recovery.RecoveryEligibilitySourcePort = (*managedRecoveryEligibilitySourc
 var _ recovery.RecoveryEligibilitySecurityPort = (*managedRecoveryEligibilitySecurityAdapter)(nil)
 var _ managedRecoveryEligibilityRepositoryObserver = (*repository.Service)(nil)
 var _ managedRecoveryEligibilitySourceDurable = (*repository.Service)(nil)
+
+// managedComposedSecurityEvidence carries only authenticated shape between
+// external observation and caller-owned transaction revalidation.
+type managedComposedSecurityEvidence struct {
+	request provider.RsyncComposedSelectionRequest
+	entries []provider.RsyncComposedEntry
+	items   []recovery.RecoveryPlanSourceItemEvidence
+}
+
+type managedComposedSecurityArtifactWriter struct{ bytes.Buffer }
+
+func (writer *managedComposedSecurityArtifactWriter) Write(p []byte) (int, error) {
+	if len(p) > malwareResultMaxBytes-writer.Len() {
+		return 0, managedRecoveryEligibilityUnavailable()
+	}
+	return writer.Buffer.Write(p)
+}
+
+func (adapter *managedRecoveryEligibilitySecurityAdapter) isComposedRecoveryPoint(
+	ctx context.Context, actor content.DeliveryActor, repositoryID, pointID string,
+) (bool, error) {
+	// A nil resolver is used by legacy unit authorities; the production graph
+	// always installs both the resolver and ownership authority.
+	if adapter.composed == nil && adapter.ownership == nil {
+		return false, nil
+	}
+	if adapter.composed == nil || adapter.ownership == nil {
+		return false, managedRecoveryEligibilityUnavailable()
+	}
+	ids, err := adapter.ownership.AuthorizedPointIDs(ctx, catalog.AuthorizationScope{Role: actor.Role, UserID: actor.UserID}, []string{pointID})
+	if err != nil || len(ids) != 1 || ids[0] != pointID {
+		return false, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	var point struct {
+		ID             string
+		RepositoryID   string
+		ComposedSource bool
+	}
+	result := adapter.runtime.db.WithContext(ctx).Table("recovery_points").Select("id, repository_id, composed_source").
+		Where("id = ? AND repository_id = ?", pointID, repositoryID).Limit(1).Scan(&point)
+	if result.Error != nil || result.RowsAffected != 1 || point.ID != pointID || point.RepositoryID != repositoryID {
+		return false, managedRecoveryEligibilityUnavailable()
+	}
+	return point.ComposedSource, nil
+}
+
+func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedPlanSecurity(
+	ctx context.Context, actor content.DeliveryActor, request provider.RsyncComposedSelectionRequest,
+	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool,
+) (recovery.RecoveryPlanSecurityEvidence, error) {
+	evidence, _, err := adapter.observeComposedSecurity(ctx, actor, request, planItems, maxBytes, requestMissingScans)
+	return evidence, err
+}
+
+func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedEligibilitySecurity(
+	ctx context.Context, binding recovery.RecoveryAuthorityBinding, snapshot managedRecoveryEligibilitySecurityPlanSnapshot,
+) (recovery.RecoveryEligibilitySecurityObservation, error) {
+	refs := make([]backupasset.AssetRef, len(snapshot.items))
+	for i, item := range snapshot.items {
+		refs[i] = backupasset.AssetRef{RecoveryPointID: item.RecoveryPointID, EntryID: item.EntryID}
+	}
+	request := provider.RsyncComposedSelectionRequest{
+		RequesterID: snapshot.plan.RequesterID, RepositoryID: binding.RepositoryID, RecoveryPointID: binding.RecoveryPointID,
+		CatalogGenerationID: binding.CatalogGenerationID, SelectionDigest: binding.SelectionDigest,
+		SourceRevisionDigest: binding.SourceRevisionDigest, ManifestDigest: binding.ManifestDigest, AssetRefs: refs,
+	}
+	evidence, private, err := adapter.observeComposedSecurity(ctx, snapshot.actor, request, snapshot.items, snapshot.plan.EstimatedBytes, false)
+	if err != nil || evidence.Security.Decision.FindingSetDigest != binding.SecurityFindingSetDigest ||
+		binding.SecurityPolicyRevision != processingSecurityPolicyRevision {
+		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	disposition := recovery.SecurityFindingDispositionClean
+	if evidence.Security.Decision.Kind == recovery.SecurityDecisionBlock {
+		disposition = recovery.SecurityFindingDispositionBlocked
+	}
+	if !managedRecoveryEligibilitySecurityDecisionMatches(binding.SecurityDecision, disposition) {
+		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityUnavailable()
+	}
+	return recovery.RecoveryEligibilitySecurityObservation{
+		PolicyRevision: binding.SecurityPolicyRevision, FindingSetDigest: binding.SecurityFindingSetDigest,
+		Disposition: disposition, Complete: true, ObservedAt: evidence.ObservedAt, PrivateEvidence: private,
+	}, nil
+}
+
+func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurity(
+	ctx context.Context, actor content.DeliveryActor, request provider.RsyncComposedSelectionRequest,
+	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool,
+) (recovery.RecoveryPlanSecurityEvidence, *managedComposedSecurityEvidence, error) {
+	entries, err := adapter.composed.ResolveRsyncComposedSelection(ctx, request)
+	if err != nil {
+		return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	items, err := recovery.ValidateComposedRecoveryEntries(entries, request.AssetRefs)
+	if err != nil {
+		return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	byRef := make(map[backupasset.AssetRef]provider.RsyncComposedEntry, len(entries))
+	for _, entry := range entries {
+		byRef[entry.AssetRef] = entry
+	}
+	ordered := make([]provider.RsyncComposedEntry, len(items))
+	scanItems := make([]model.BackupAssetRecoveryPlanItem, 0, len(items))
+	assets := make([]content.AuthorizedAsset, 0, len(items))
+	states := make([]capabilityspec.ScanState, 0, len(items))
+	var total int64
+	if planItems != nil && len(planItems) != len(items) {
+		return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityUnavailable()
+	}
+	for i, item := range items {
+		entry := byRef[item.AssetRef]
+		ordered[i] = entry
+		if item.Bytes > maxBytes-total {
+			return recovery.RecoveryPlanSecurityEvidence{}, nil, recovery.ErrExactSelectionLimit
+		}
+		total += item.Bytes
+		pathDigest := publication.RecoveryPlanItemPathDigest(request.RepositoryID, request.RecoveryPointID, request.CatalogGenerationID, item.AssetRef.EntryID, item.TargetRelativeLocator)
+		planItem := model.BackupAssetRecoveryPlanItem{Ordinal: i, RecoveryPointID: item.AssetRef.RecoveryPointID,
+			CatalogGenerationID: request.CatalogGenerationID, EntryID: item.AssetRef.EntryID,
+			EntryType: string(entry.Type), RelativePathDigest: pathDigest}
+		if planItems != nil {
+			planItem = planItems[i]
+			if planItem.Ordinal != i || planItem.RecoveryPointID != item.AssetRef.RecoveryPointID ||
+				planItem.CatalogGenerationID != request.CatalogGenerationID || planItem.EntryID != item.AssetRef.EntryID ||
+				planItem.EntryType != string(entry.Type) || planItem.RelativePathDigest != pathDigest {
+				return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityUnavailable()
+			}
+		}
+		if entry.Type != backupasset.CatalogEntryFile {
+			continue
+		}
+		asset, err := adapter.runtime.authorize.Authorize(ctx, actor, item.AssetRef, content.DeliveryPreview)
+		if err != nil || asset.Ref != item.AssetRef || asset.RepositoryID != request.RepositoryID ||
+			asset.CatalogGenerationID != request.CatalogGenerationID || asset.Provider != backupasset.ProviderRsync ||
+			asset.ProviderCapabilityRevision <= 0 || asset.SourceFingerprint == "" || asset.FingerprintStrength != "strong" ||
+			asset.Path != item.TargetRelativeLocator || asset.EntryFingerprint != item.ContentDigest || asset.Size != item.Bytes {
+			return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, err)
+		}
+		scanItems = append(scanItems, planItem)
+		assets = append(assets, asset)
+	}
+	// Resolve and authorize the entire bounded set before requesting any work.
+	// The existing continuation path checks the current scan and deduplicates
+	// requests; it never supplies security evidence for the Recovery decision.
+	if requestMissingScans && planItems == nil {
+		var continuationErr error
+		for _, asset := range assets {
+			_, err := adapter.runtime.malwareSafetyForAsset(ctx, asset)
+			if err != nil && continuationErr == nil {
+				continuationErr = err
+			}
+		}
+		if continuationErr != nil {
+			return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, continuationErr)
+		}
+	}
+	if len(assets) != 0 && adapter.runtime.malwareEvidence == nil {
+		return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityUnavailable()
+	}
+	private := &managedComposedSecurityEvidence{request: request, entries: ordered, items: items}
+	var beforeRows []managedRecoveryEligibilitySecurityEvidenceRow
+	var beforeBundle string
+	if len(scanItems) != 0 {
+		err = adapter.runtime.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var loadErr error
+			beforeRows, beforeBundle, loadErr = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, scanItems, false)
+			return loadErr
+		})
+		if err != nil || len(beforeRows) != len(assets) {
+			return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, err)
+		}
+		for i, row := range beforeRows {
+			asset := assets[i]
+			if row.SourceFingerprint != asset.SourceFingerprint || row.EntryFingerprint != asset.EntryFingerprint ||
+				row.ProviderCapabilityRevision != asset.ProviderCapabilityRevision {
+				return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityUnavailable()
+			}
+			var payload managedComposedSecurityArtifactWriter
+			if err := adapter.runtime.malwareEvidence.ReadAuthorized(ctx, processing.DerivedArtifactAuthorization{
+				ArtifactID: row.ArtifactID, RecoveryPointID: asset.Ref.RecoveryPointID,
+				CatalogGenerationID: asset.CatalogGenerationID, EntryID: asset.Ref.EntryID, SourceFingerprint: asset.SourceFingerprint,
+			}, &payload); err != nil {
+				return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, err)
+			}
+			sum := sha256.Sum256(payload.Bytes())
+			result, err := processing.DecodeCanonicalMalwareResult(payload.Bytes())
+			if err != nil || int64(payload.Len()) != row.ArtifactPlaintextSize || hex.EncodeToString(sum[:]) != row.ArtifactPlaintextDigest ||
+				result.Completeness != capabilityspec.CoverageComplete || result.ScannedBytes != asset.Size ||
+				result.SignatureBundleFingerprint != beforeBundle ||
+				(result.Result != capabilityspec.ScanNoFinding && result.Result != capabilityspec.ScanFinding) {
+				return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityUnavailable()
+			}
+			states = append(states, result.Result)
+		}
+	}
+	var digest, capability string
+	err = adapter.runtime.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var rows []managedRecoveryEligibilitySecurityEvidenceRow
+		var bundle string
+		if len(scanItems) != 0 {
+			var err error
+			rows, bundle, err = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, scanItems, false)
+			if err != nil || len(rows) != len(beforeRows) || bundle != beforeBundle {
+				return managedRecoveryEligibilityUnavailable()
+			}
+			for i := range rows {
+				if rows[i] != beforeRows[i] {
+					return managedRecoveryEligibilityUnavailable()
+				}
+			}
+		}
+		var err error
+		digest, capability, err = managedComposedSecurityDigestTx(ctx, tx, private, rows, bundle, false)
+		return err
+	})
+	if err != nil {
+		return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	findings := make([]recovery.SecurityFinding, 0, 1)
+	for _, state := range states {
+		if state == capabilityspec.ScanFinding {
+			findings = append(findings, recovery.SecurityFinding{Category: recovery.SecurityFindingMalware})
+			break
+		}
+	}
+	decision, err := recovery.NewPreflightSecurityDecision(recovery.PreflightSecurityDecisionInput{
+		FindingSetDigest: digest, PolicyRevision: processingSecurityPolicyRevision, Findings: findings,
+	})
+	observedAt := adapter.runtime.now().UTC()
+	if err != nil || observedAt.IsZero() {
+		return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityUnavailable()
+	}
+	return recovery.RecoveryPlanSecurityEvidence{SelectionDigest: request.SelectionDigest, Provider: backupasset.ProviderRsync,
+		CapabilityRevision: capability, Security: decision, Items: items, ObservedAt: observedAt}, private, nil
+}
+
+func (adapter *managedRecoveryEligibilitySecurityAdapter) revalidateComposedSecurityTx(
+	ctx context.Context, tx *gorm.DB, binding recovery.RecoveryAuthorityBinding, snapshot managedRecoveryEligibilitySecurityPlanSnapshot,
+	observation recovery.RecoveryEligibilitySecurityObservation, private *managedComposedSecurityEvidence,
+) error {
+	if private == nil || private.request.RequesterID != snapshot.plan.RequesterID || private.request.RepositoryID != binding.RepositoryID ||
+		private.request.RecoveryPointID != binding.RecoveryPointID || private.request.CatalogGenerationID != binding.CatalogGenerationID ||
+		private.request.SelectionDigest != binding.SelectionDigest || private.request.SourceRevisionDigest != binding.SourceRevisionDigest ||
+		private.request.ManifestDigest != binding.ManifestDigest || len(private.items) != len(snapshot.items) || len(private.entries) != len(snapshot.items) {
+		return managedRecoveryEligibilityRevalidationError(ctx, nil)
+	}
+	var scanItems []model.BackupAssetRecoveryPlanItem
+	for i, item := range snapshot.items {
+		shape := private.items[i]
+		if item.Ordinal != i || item.EntryID != shape.AssetRef.EntryID || item.RecoveryPointID != shape.AssetRef.RecoveryPointID ||
+			item.EntryType != string(private.entries[i].Type) || item.RelativePathDigest != publication.RecoveryPlanItemPathDigest(
+			binding.RepositoryID, binding.RecoveryPointID, binding.CatalogGenerationID, item.EntryID, shape.TargetRelativeLocator) {
+			return managedRecoveryEligibilityRevalidationError(ctx, nil)
+		}
+		if item.EntryType == string(backupasset.CatalogEntryFile) {
+			scanItems = append(scanItems, item)
+		}
+	}
+	var rows []managedRecoveryEligibilitySecurityEvidenceRow
+	var bundle string
+	var err error
+	if len(scanItems) != 0 {
+		rows, bundle, err = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, scanItems, true)
+		if err != nil || len(rows) != len(scanItems) {
+			return managedRecoveryEligibilityRevalidationError(ctx, err)
+		}
+	}
+	digest, _, err := managedComposedSecurityDigestTx(ctx, tx, private, rows, bundle, true)
+	if err != nil || digest != observation.FindingSetDigest {
+		return managedRecoveryEligibilityRevalidationError(ctx, err)
+	}
+	return nil
+}
+
+func managedComposedSecurityDigestTx(ctx context.Context, tx *gorm.DB, private *managedComposedSecurityEvidence,
+	rows []managedRecoveryEligibilitySecurityEvidenceRow, bundle string, lock bool,
+) (string, string, error) {
+	if tx == nil || private == nil || len(private.items) == 0 || len(private.entries) != len(private.items) {
+		return "", "", managedRecoveryEligibilityUnavailable()
+	}
+	items, err := recovery.ValidateComposedRecoveryEntries(private.entries, private.request.AssetRefs)
+	if err != nil || len(items) != len(private.items) {
+		return "", "", managedRecoveryEligibilityUnavailable()
+	}
+	query := func() *gorm.DB {
+		q := tx.WithContext(ctx)
+		if lock {
+			q = q.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate})
+		}
+		return q
+	}
+	var point struct {
+		ID, RepositoryID, SourceFingerprint, ManifestDigest string
+		ComposedSource                                      bool
+		PointRevision                                       int64
+		CapabilityRevision                                  int
+		EntryCount, LogicalBytes                            int64
+	}
+	r := query().Table("recovery_points").Select("id, repository_id, source_fingerprint, manifest_digest, composed_source, point_revision, capability_revision, entry_count, logical_bytes").
+		Where("id = ? AND repository_id = ?", private.request.RecoveryPointID, private.request.RepositoryID).Limit(1).Scan(&point)
+	if r.Error != nil || r.RowsAffected != 1 || !point.ComposedSource || point.ManifestDigest != private.request.ManifestDigest || point.SourceFingerprint == "" {
+		return "", "", managedRecoveryEligibilityUnavailable()
+	}
+	var generation model.CatalogGeneration
+	r = query().Where("id = ? AND recovery_point_id = ? AND state = ? AND is_active = ?", private.request.CatalogGenerationID, point.ID, catalog.GenerationComplete, true).Limit(1).Find(&generation)
+	if r.Error != nil || r.RowsAffected != 1 || generation.ManifestID == nil || generation.SourceFingerprint != point.SourceFingerprint ||
+		generation.ExpectedDigest != point.ManifestDigest || generation.WrittenDigest == "" ||
+		generation.ExpectedEntryCount != point.EntryCount || generation.WrittenEntryCount != point.EntryCount {
+		return "", "", managedRecoveryEligibilityUnavailable()
+	}
+	var manifest struct {
+		ID, RecoveryPointID, DigestAlgorithm, Digest, Completeness string
+		Revision                                                   int
+		EntryCount, LogicalBytes                                   int64
+		IsActive                                                   bool
+	}
+	r = query().Table("recovery_point_manifests").Select("id, recovery_point_id, digest_algorithm, digest, completeness, revision, entry_count, logical_bytes, is_active").
+		Where("id = ? AND recovery_point_id = ? AND is_active = ?", *generation.ManifestID, point.ID, true).Limit(1).Scan(&manifest)
+	if r.Error != nil || r.RowsAffected != 1 || manifest.Revision <= 0 || manifest.DigestAlgorithm != "sha256" ||
+		manifest.Digest != point.ManifestDigest || manifest.Completeness != string(backupasset.ManifestComplete) ||
+		manifest.EntryCount != point.EntryCount || manifest.LogicalBytes != point.LogicalBytes {
+		return "", "", managedRecoveryEligibilityUnavailable()
+	}
+	c := backupasset.NewCanonicalSHA256()
+	c.String("xirang/recovery/composed-security/v1")
+	c.String(processingSecurityPolicyRevision)
+	c.String(private.request.RepositoryID)
+	c.String(point.ID)
+	c.String(private.request.CatalogGenerationID)
+	c.String(private.request.SelectionDigest)
+	c.String(private.request.SourceRevisionDigest)
+	c.String(point.ManifestDigest)
+	c.String(point.SourceFingerprint)
+	c.Int64(point.PointRevision)
+	c.Int64(int64(point.CapabilityRevision))
+	c.String(generation.ID)
+	c.Int64(int64(generation.Generation))
+	c.String(generation.WrittenDigest)
+	c.String(manifest.ID)
+	c.Int64(int64(manifest.Revision))
+	c.Int64(point.EntryCount)
+	c.Int64(point.LogicalBytes)
+	c.String(bundle)
+	c.Uint64(uint64(len(items)))
+	for i, item := range items {
+		if item != private.items[i] || private.entries[i].AssetRef != item.AssetRef {
+			return "", "", managedRecoveryEligibilityUnavailable()
+		}
+		entry := private.entries[i]
+		var catalogEntry struct {
+			EntryID, RecoveryPointID, GenerationID, NormalizedPath, EntryType, Fingerprint, FingerprintStrength, SecurityState string
+			Size                                                                                                               int64
+		}
+		r = query().Table("catalog_entries").Select("entry_id, recovery_point_id, generation_id, normalized_path, entry_type, fingerprint, fingerprint_strength, security_state, size").
+			Where("generation_id = ? AND recovery_point_id = ? AND entry_id = ?", generation.ID, point.ID, item.AssetRef.EntryID).Limit(1).Scan(&catalogEntry)
+		if r.Error != nil || r.RowsAffected != 1 || catalogEntry.NormalizedPath != entry.RelativePath || catalogEntry.EntryType != string(entry.Type) ||
+			catalogEntry.Size < 0 || catalogEntry.SecurityState != "sealed" ||
+			(entry.Type == backupasset.CatalogEntryFile && (catalogEntry.Size != entry.Size || catalogEntry.Fingerprint != entry.ContentDigest || catalogEntry.FingerprintStrength != "strong")) {
+			return "", "", managedRecoveryEligibilityUnavailable()
+		}
+		c.Uint64(uint64(i))
+		c.String(item.AssetRef.EntryID)
+		c.String(string(entry.Type))
+		c.String(entry.RelativePath)
+		c.String(entry.SourceRoot)
+		c.String(item.ContentDigest)
+		c.Int64(entry.Size)
+		c.Int64(catalogEntry.Size)
+		c.String(catalogEntry.Fingerprint)
+		c.String(catalogEntry.FingerprintStrength)
+	}
+	fileCount := 0
+	for _, entry := range private.entries {
+		if entry.Type == backupasset.CatalogEntryFile {
+			fileCount++
+		}
+	}
+	if len(rows) != fileCount || (fileCount == 0 && bundle != "") || (fileCount != 0 && bundle == "") {
+		return "", "", managedRecoveryEligibilityUnavailable()
+	}
+	previousOrdinal := -1
+	c.Uint64(uint64(len(rows)))
+	for _, row := range rows {
+		if row.Ordinal <= previousOrdinal {
+			return "", "", managedRecoveryEligibilityUnavailable()
+		}
+		previousOrdinal = row.Ordinal
+		if row.Ordinal < 0 || row.Ordinal >= len(items) || private.entries[row.Ordinal].Type != backupasset.CatalogEntryFile ||
+			row.EntryID != items[row.Ordinal].AssetRef.EntryID || row.SourceFingerprint != point.SourceFingerprint ||
+			row.EntryFingerprint != items[row.Ordinal].ContentDigest || row.ProviderCapabilityRevision != int64(point.CapabilityRevision) {
+			return "", "", managedRecoveryEligibilityUnavailable()
+		}
+		c.Uint64(uint64(row.Ordinal))
+		c.String(row.RecoveryPointID)
+		c.String(row.CatalogGenerationID)
+		c.String(row.EntryID)
+		c.String(row.SourceFingerprint)
+		c.String(row.EntryFingerprint)
+		c.Int64(row.ProviderCapabilityRevision)
+		c.String(row.JobID)
+		c.Int64(row.JobTransitionRevision)
+		c.String(row.ArtifactSetID)
+		c.String(row.ArtifactSetManifestDigest)
+		c.String(row.ArtifactID)
+		c.String(row.PipelineFingerprint)
+		c.Int64(row.ArtifactPlaintextSize)
+		c.String(row.ArtifactPlaintextDigest)
+	}
+	digest, err := c.HexDigest()
+	if err != nil || digest == "" {
+		return "", "", managedRecoveryEligibilityUnavailable()
+	}
+	capability := backupasset.NewCanonicalSHA256()
+	capability.String("xirang/recovery/composed-capability/v1")
+	capability.String(digest)
+	capability.String(bundle)
+	revision, err := capability.HexDigest()
+	if err != nil || revision == "" {
+		return "", "", managedRecoveryEligibilityUnavailable()
+	}
+	return digest, revision, nil
+}

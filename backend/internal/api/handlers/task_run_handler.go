@@ -1,9 +1,13 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"strconv"
 
+	"xirang/backend/internal/backupasset/catalog"
+	"xirang/backend/internal/backupsource"
+	"xirang/backend/internal/logger"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/task"
@@ -13,12 +17,18 @@ import (
 )
 
 type TaskRunHandler struct {
-	db *gorm.DB
+	db                  *gorm.DB
+	composedPointLookup ComposedPointLookup
+}
+
+type ComposedPointLookup interface {
+	BrowsableComposedPointForRun(context.Context, catalog.AuthorizationScope, uint, uint) (string, error)
 }
 
 type taskRunDetailResponse struct {
 	model.TaskRun
-	DrillEvidence *model.RestoreDrillEvidence `json:"drill_evidence,omitempty"`
+	DrillEvidence           *model.RestoreDrillEvidence `json:"drill_evidence,omitempty"`
+	ComposedRecoveryPointID string                      `json:"composed_recovery_point_id,omitempty"`
 }
 
 func sanitizeTaskRunForResponse(run model.TaskRun) model.TaskRun {
@@ -63,6 +73,10 @@ func sanitizeRestoreDrillEvidenceForResponse(evidence model.RestoreDrillEvidence
 
 func NewTaskRunHandler(db *gorm.DB) *TaskRunHandler {
 	return &TaskRunHandler{db: db}
+}
+
+func (h *TaskRunHandler) SetComposedPointLookup(lookup ComposedPointLookup) {
+	h.composedPointLookup = lookup
 }
 
 func canReadOrphanedTaskRun(role string) bool {
@@ -118,12 +132,12 @@ func (h *TaskRunHandler) ListByTask(c *gin.Context) {
 
 // Get godoc
 // @Summary      获取执行记录详情
-// @Description  返回单次任务执行详情，含关联的 Task 基本信息
+// @Description  返回单次任务执行详情，含关联的 Task 基本信息；组合备份执行记录在恢复点可浏览时可包含 composed_recovery_point_id
 // @Tags         task-runs
 // @Security     Bearer
 // @Produce      json
 // @Param        id   path      int  true  "执行记录 ID"
-// @Success      200  {object}  handlers.Response{data=model.TaskRun}
+// @Success      200  {object}  handlers.Response{data=taskRunDetailResponse}
 // @Failure      401  {object}  handlers.Response
 // @Failure      403  {object}  handlers.Response
 // @Failure      404  {object}  handlers.Response
@@ -171,7 +185,19 @@ func (h *TaskRunHandler) Get(c *gin.Context) {
 		evidencePtr = &sanitizedEvidence
 	}
 
-	respondOK(c, taskRunDetailResponse{TaskRun: sanitizeTaskRunForResponse(run), DrillEvidence: evidencePtr})
+	response := taskRunDetailResponse{TaskRun: sanitizeTaskRunForResponse(run), DrillEvidence: evidencePtr}
+	if h.composedPointLookup != nil && run.Task.ID != 0 && run.Task.ExecutorType == backupsource.ExecutorType {
+		scope := backupAssetAuthorizationScope(c)
+		if catalog.ValidateAuthorizationScope(scope) == nil {
+			pointID, err := h.composedPointLookup.BrowsableComposedPointForRun(c.Request.Context(), scope, run.TaskID, run.ID)
+			if err != nil {
+				logger.Module("task_run_handler").Warn().Str("path", c.FullPath()).Uint("task_id", run.TaskID).Uint("task_run_id", run.ID).Msg("组合备份恢复点查询失败")
+			} else {
+				response.ComposedRecoveryPointID = pointID
+			}
+		}
+	}
+	respondOK(c, response)
 }
 
 // Logs godoc

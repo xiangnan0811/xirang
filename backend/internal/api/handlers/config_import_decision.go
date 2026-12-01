@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/cronutil"
 	"xirang/backend/internal/logger"
@@ -100,16 +101,17 @@ type configImportPolicyCandidate struct {
 // values. Apply reads any retained secret only after the credential inventory
 // lock is held, in persistConfigImportDecision.
 type configImportSnapshot struct {
-	credentials    *configImportCredentialInventory
-	policies       []model.Policy
-	policiesByID   map[uint]model.Policy
-	linkedPolicies map[uint]bool
-	policiesByName map[string][]model.Policy
-	tasks          []model.Task
-	tasksByID      map[uint]model.Task
-	tasksByKey     map[importTaskKey][]model.Task
-	settings       map[string]bool
-	targetClaims   []policyPkg.TargetOwner
+	credentials           *configImportCredentialInventory
+	policies              []model.Policy
+	policiesByID          map[uint]model.Policy
+	linkedPolicies        map[uint]bool
+	policiesByName        map[string][]model.Policy
+	tasks                 []model.Task
+	tasksByID             map[uint]model.Task
+	tasksByKey            map[importTaskKey][]model.Task
+	settings              map[string]bool
+	sourceCredentialTypes map[uint]string
+	targetClaims          []policyPkg.TargetOwner
 }
 
 type configImportDecision struct {
@@ -195,6 +197,9 @@ func prepareConfigImportInput(ctx context.Context, h *ConfigHandler, body []byte
 			return configImportInput{}, err
 		}
 		executorType := readStringField(taskData, "executor_type")
+		if strings.EqualFold(strings.TrimSpace(executorType), backupsource.ExecutorType) {
+			continue
+		}
 		executorConfig := readStringField(taskData, "executor_config")
 		if importedRsyncConfigRequiresDisconnect(executorType, executorConfig) {
 			continue
@@ -249,8 +254,25 @@ func loadConfigImportSnapshot(ctx context.Context, db *gorm.DB, input configImpo
 	if err := configImportContextErr(ctx); err != nil {
 		return snapshot, err
 	}
+	if err := validateLocalComposedGraphLinks(ctx, db, input.envelope); err != nil {
+		return snapshot, err
+	}
 	snapshot.credentials = inventory
 	snapshot.policiesByID = make(map[uint]model.Policy)
+	snapshot.sourceCredentialTypes = make(map[uint]string)
+	if len(input.envelope.SourceCredentialBindings) > 0 {
+		ids := make([]uint, 0, len(input.envelope.SourceCredentialBindings))
+		for _, id := range input.envelope.SourceCredentialBindings {
+			ids = append(ids, id)
+		}
+		var credentials []model.AppCredential
+		if err := db.WithContext(ctx).Session(&gorm.Session{SkipHooks: true}).Select("id", "type").Where("id IN ?", ids).Find(&credentials).Error; err != nil {
+			return snapshot, fmt.Errorf("读取来源凭据快照失败: %w", err)
+		}
+		for _, credential := range credentials {
+			snapshot.sourceCredentialTypes[credential.ID] = credential.Type
+		}
+	}
 	snapshot.policiesByName = make(map[string][]model.Policy)
 	snapshot.tasksByID = make(map[uint]model.Task)
 	snapshot.tasksByKey = make(map[importTaskKey][]model.Task)
@@ -398,16 +420,17 @@ func cloneConfigImportSnapshotContext(ctx context.Context, source configImportSn
 		return configImportSnapshot{}, err
 	}
 	clone := configImportSnapshot{
-		credentials:    credentials,
-		policies:       append([]model.Policy(nil), source.policies...),
-		linkedPolicies: source.linkedPolicies,
-		tasks:          append([]model.Task(nil), source.tasks...),
-		settings:       make(map[string]bool, len(source.settings)),
-		targetClaims:   append([]policyPkg.TargetOwner(nil), source.targetClaims...),
-		policiesByID:   make(map[uint]model.Policy, len(source.policiesByID)),
-		policiesByName: make(map[string][]model.Policy, len(source.policiesByName)),
-		tasksByID:      make(map[uint]model.Task, len(source.tasksByID)),
-		tasksByKey:     make(map[importTaskKey][]model.Task, len(source.tasksByKey)),
+		credentials:           credentials,
+		policies:              append([]model.Policy(nil), source.policies...),
+		linkedPolicies:        source.linkedPolicies,
+		tasks:                 append([]model.Task(nil), source.tasks...),
+		settings:              make(map[string]bool, len(source.settings)),
+		targetClaims:          append([]policyPkg.TargetOwner(nil), source.targetClaims...),
+		policiesByID:          make(map[uint]model.Policy, len(source.policiesByID)),
+		policiesByName:        make(map[string][]model.Policy, len(source.policiesByName)),
+		tasksByID:             make(map[uint]model.Task, len(source.tasksByID)),
+		tasksByKey:            make(map[importTaskKey][]model.Task, len(source.tasksByKey)),
+		sourceCredentialTypes: source.sourceCredentialTypes,
 	}
 	for key, value := range source.settings {
 		if err := configImportContextErr(ctx); err != nil {
@@ -1104,6 +1127,43 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 			setConfigImportItemDecision(decision, configImportEntityTasks, index, name, configImportActionSkip, "", false)
 			continue
 		}
+		composed := strings.EqualFold(strings.TrimSpace(readStringField(data, "executor_type")), backupsource.ExecutorType)
+		if (existingFound && (composed || strings.EqualFold(strings.TrimSpace(existingTask.ExecutorType), backupsource.ExecutorType))) ||
+			(previous != nil && (composed || previous.managedComposed)) {
+			accumulator.rejected(configImportEntityTasks, index, name, configImportWarningComposedExistingBinding)
+			continue
+		}
+		var composedJSON string
+		if composed {
+			sources, _, err := configImportedComposedSources(data)
+			if err != nil {
+				accumulator.rejected(configImportEntityTasks, index, name, configImportWarningInvalidInput)
+				continue
+			}
+			unavailable := false
+			for i := range sources.Sources {
+				foreignID := sources.Sources[i].CredentialID
+				if foreignID == 0 {
+					continue
+				}
+				localID, ok := input.envelope.SourceCredentialBindings[foreignID]
+				typ := decision.snapshot.sourceCredentialTypes[localID]
+				if !ok || (typ != "postgres" && typ != "docker-postgres") {
+					unavailable = true
+					break
+				}
+				sources.Sources[i].CredentialID = localID
+			}
+			if unavailable {
+				accumulator.rejected(configImportEntityTasks, index, name, configImportWarningComposedCredentialUnavailable)
+				continue
+			}
+			encoded, err := backupsource.Encode(sources)
+			if err != nil {
+				return fmt.Errorf("normalize bound composed sources: %w", err)
+			}
+			composedJSON = encoded
+		}
 		if input.preRejected[configImportEntityTasks][index] {
 			accumulator.rejected(configImportEntityTasks, index, name, configImportWarningInvalidInput)
 			continue
@@ -1125,6 +1185,10 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 		}
 		dependencyKey, hasDependency := resolveConfigImportDependencyKey(data, nodeByName, nodeID)
 		if importTaskFieldSpecified(data, "depends_on_task_name") && !hasDependency {
+			accumulator.rejected(configImportEntityTasks, index, name, configImportWarningInvalidInput)
+			continue
+		}
+		if composed && hasDependency {
 			accumulator.rejected(configImportEntityTasks, index, name, configImportWarningInvalidInput)
 			continue
 		}
@@ -1188,7 +1252,13 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 				req.RsyncTarget = existingTask.RsyncTarget
 			}
 		}
-		if managedRsync {
+		if composed {
+			req.ExecutorType = backupsource.ExecutorType
+			req.RsyncSource, req.RsyncTarget, req.ExecutorConfig, req.Command = "", "", "", ""
+			req.BackupSourcesJSON = composedJSON
+			targetSource = configImportTargetManualDefault
+			pendingCode = configImportPendingAllocatedID
+		} else if managedRsync {
 			req.RsyncSource, req.RsyncTarget = "", ""
 			req.ExecutorConfig = canonicalLegacyRsyncImportConfig()
 		} else if managedRclone {
@@ -1220,7 +1290,9 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 			req.CronSpec = ""
 		}
 		var validationErr error
-		if managedRsync {
+		if composed {
+			validationErr = validateDisconnectedComposedImport(req)
+		} else if managedRsync {
 			validationErr = taskPkg.ValidateDisconnectedImportedRsyncTask(req)
 		} else if managedRclone {
 			validationErr = taskPkg.ValidateDisconnectedImportedRcloneTask(req)
@@ -1254,7 +1326,7 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 				ID: provisional, Name: req.Name, NodeID: req.NodeID, PolicyID: req.PolicyID,
 				Command: req.Command, RsyncSource: req.RsyncSource, RsyncTarget: req.RsyncTarget,
 				ExecutorType: req.ExecutorType, ExecutorConfig: req.ExecutorConfig, CronSpec: req.CronSpec,
-				Status: "pending", Source: readStringField(data, "source"), Enabled: !managedRsync && !managedRclone,
+				Status: "pending", Source: readStringField(data, "source"), Enabled: !managedRsync && !managedRclone && !composed,
 			}
 			if candidateTask.Source == "" {
 				candidateTask.Source = "manual"
@@ -1265,29 +1337,33 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 			candidateTask.ExecutorType, candidateTask.ExecutorConfig, candidateTask.CronSpec = req.ExecutorType, req.ExecutorConfig, req.CronSpec
 			candidateTask.Source = readStringField(data, "source")
 		}
+		candidateTask.BackupSourcesJSON = composedJSON
 		candidateTask.PolicyID = req.PolicyID
 		if hasImportedCronOverride {
 			candidateTask.CronOverride = importedCronOverride
 		}
-		if managedRsync || managedRclone {
+		if managedRsync || managedRclone || composed {
 			candidateTask.Enabled = false
 		} else if enabled, ok := readImportedBoolField(data, "enabled"); ok {
 			candidateTask.Enabled = enabled
 		}
 		explicitEnabled, hasExplicitEnabled := readImportedBoolField(data, "enabled")
-		if !existing && hasExplicitEnabled && !managedRsync && !managedRclone {
+		if !existing && hasExplicitEnabled && !managedRsync && !managedRclone && !composed {
 			candidateTask.Enabled = explicitEnabled
 		}
 		candidate := &configImportTaskCandidate{
 			task: candidateTask, provisional: provisional, req: req, dependencyKey: dependencyKey, hasDependency: hasDependency,
 			taskIndex: index, name: name, existing: existing, action: configImportActionCreate,
 			pendingCode: pendingCode, targetSource: targetSource, hasImportedCronOverride: hasImportedCronOverride,
-			importedCronOverride: importedCronOverride, managedRsync: managedRsync, managedRclone: managedRclone,
+			importedCronOverride: importedCronOverride, managedRsync: managedRsync, managedRclone: managedRclone, managedComposed: composed,
 			hasExplicitEnabled: hasExplicitEnabled, requestedEnabled: candidateTask.Enabled,
 			previousCronSpec: strings.TrimSpace(baseTask.CronSpec),
 		}
 		if existing {
 			candidate.action = configImportActionUpdate
+		}
+		if composed {
+			accumulator.warning(configImportEntityTasks, index, name, configImportWarningComposedRebindRequired)
 		}
 		if pendingCode == "" && configImportNodePending(decision, req.NodeID) {
 			candidate.pendingCode = configImportPendingReference
@@ -2042,7 +2118,16 @@ func persistConfigImportTasks(ctx context.Context, tx *gorm.DB, decision *config
 		if err := tx.WithContext(ctx).Create(&row).Error; err != nil {
 			return fmt.Errorf("创建导入任务失败: %w", err)
 		}
-		if candidate.hasExplicitEnabled || candidate.managedRsync || candidate.managedRclone {
+		if candidate.managedComposed {
+			sources, err := backupsource.Decode(row.BackupSourcesJSON)
+			if err != nil {
+				return fmt.Errorf("invalid composed task sources: %w", err)
+			}
+			if err := taskPkg.SyncBackupSourceCredentials(tx.WithContext(ctx), row.ID, sources); err != nil {
+				return fmt.Errorf("persist composed source references: %w", err)
+			}
+		}
+		if candidate.hasExplicitEnabled || candidate.managedRsync || candidate.managedRclone || candidate.managedComposed {
 			if err := tx.WithContext(ctx).Model(&model.Task{}).Where("id = ?", row.ID).Update("enabled", requestedEnabled).Error; err != nil {
 				return fmt.Errorf("恢复导入任务启用状态失败: %w", err)
 			}
@@ -2079,6 +2164,12 @@ func materializeConfigImportTaskTarget(ctx context.Context, candidate *configImp
 	if candidate == nil {
 		return fmt.Errorf("config import task candidate is unavailable")
 	}
+	if candidate.managedComposed {
+		if err := generateComposedImportTarget(&candidate.req); err != nil {
+			return err
+		}
+		return validateConfigImportTaskCandidateRequest(candidate)
+	}
 	if candidate.managedRsync || candidate.managedRclone || candidate.req.ExecutorType == "command" {
 		if candidate.managedRsync {
 			candidate.req.RsyncSource, candidate.req.RsyncTarget = "", ""
@@ -2114,6 +2205,8 @@ func validateConfigImportTaskCandidateRequest(candidate *configImportTaskCandida
 		return fmt.Errorf("config import task candidate is unavailable")
 	}
 	switch {
+	case candidate.managedComposed:
+		return validateDisconnectedComposedImport(candidate.req)
 	case candidate.managedRsync:
 		return taskPkg.ValidateDisconnectedImportedRsyncTask(candidate.req)
 	case candidate.managedRclone:
@@ -2612,7 +2705,7 @@ func (h *ConfigHandler) Import(c *gin.Context) {
 			if err := persistConfigImportDecision(persistCtx, tx, &decision, accumulator); err != nil {
 				return err
 			}
-			if input.envelope.Version == configExportVersion2 {
+			if input.envelope.Version == configExportVersion2 || input.envelope.Version == configExportVersion3 {
 				if err := h.importBackupAssetGraph(tx, input.envelope, configImportActorID(c), &rollbackSnapshot.graph); err != nil {
 					return err
 				}

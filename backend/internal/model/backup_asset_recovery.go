@@ -246,8 +246,8 @@ type BackupAssetRecoveryJobItem struct {
 	ExpectedPriorKind              string    `gorm:"size:16;not null" json:"-"`
 	ExpectedPriorDigest            string    `gorm:"size:64;not null;default:''" json:"-"`
 	ExpectedPostIdentityDigest     string    `gorm:"size:64;not null;default:''" json:"-"`
-	ExpectedPostBytes              int64     `gorm:"not null;default:-1" json:"-"`
-	ExpectedPriorBytes             int64     `gorm:"not null;default:-1" json:"-"`
+	ExpectedPostBytes              int64     `gorm:"not null" json:"-"`
+	ExpectedPriorBytes             int64     `gorm:"not null" json:"-"`
 	EncryptedTargetRelativeLocator string    `gorm:"type:text;not null;default:''" json:"-"`
 	TargetLocatorKeyVersion        int       `gorm:"not null;default:0" json:"-"`
 	TargetLocatorCipherVersion     int       `gorm:"not null;default:0" json:"-"`

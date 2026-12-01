@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -81,11 +82,17 @@ type landlockRule struct {
 }
 
 func executeHelper(request helperRequest) error {
+	// Landlock applies to a thread; keep observation and child launch on it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := validateHelperCommand(request); err != nil {
 		return err
 	}
 	if err := validateHelperRsyncArgs(request.Args); err != nil {
 		return err
+	}
+	if request.ProofNonce != "" && !validProofReader(request) {
+		return fmt.Errorf("%w: namespace proof requires a single pinned source", ErrInvalidRequest)
 	}
 	binary, err := resolveHelperBinary(request.Binary)
 	if err != nil {
@@ -284,10 +291,24 @@ func executeHelper(request helperRequest) error {
 		}
 		_ = unix.Close(fd)
 	}
-	if len(aliases) == 0 {
+	var proofBefore confinedNamespaceObservation
+	proofFD := -1
+	if request.ProofNonce != "" {
+		proofFD, _ = unix.Dup(request.MountReadFD)
+		if proofFD >= 0 {
+			unix.CloseOnExec(proofFD)
+			defer func() { _ = unix.Close(proofFD) }()
+			proofBefore = observeConfinedNamespace(request.MountReadPath, proofFD)
+		}
+	}
+	if len(aliases) == 0 && request.ProofNonce == "" {
 		return unix.Exec(request.Binary, append([]string{request.Binary}, request.Args...), sanitizedEnvironment(os.Environ()))
 	}
-	return runConfinedChild(request, aliases)
+	childErr := runConfinedChild(request, aliases)
+	if childErr == nil && request.ProofNonce != "" {
+		emitConfinedNamespaceProof(request.ProofNonce, request.MountReadPath, proofFD, proofBefore)
+	}
+	return childErr
 }
 
 type operandAlias struct {

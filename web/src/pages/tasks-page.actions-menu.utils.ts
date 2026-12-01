@@ -1,10 +1,13 @@
 import type { TaskRecord } from "@/types/domain";
+import { composedSetupPhase } from "@/components/task-create-dialog.composed.utils";
 import { isTaskActivelyRunning, taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
 
-export type TaskPrimaryActionKind = "stop" | "resume" | "retry" | "waiting_upstream" | "trigger";
+export type TaskPrimaryActionKind = "stop" | "composed_setup" | "resume" | "retry" | "waiting_upstream" | "trigger";
 
 export function resolveTaskPrimaryAction(task: TaskRecord): TaskPrimaryActionKind {
   if (isTaskActivelyRunning(task)) return "stop";
+  // Before activation neither resume nor trigger can run a composed task; the next step is setup.
+  if (needsComposedSetup(task)) return "composed_setup";
   if (task.enabled === false) return "resume";
   if (task.dependsOnTaskId) return "waiting_upstream";
   if (task.status === "failed") return "retry";
@@ -31,6 +34,15 @@ export function canManageTaskRcloneVersioning(
   return canManageRcloneVersioning && task.executorType === "rclone" && Boolean(task.rclonePublication);
 }
 
+/** A composed task needs setup until it is bound to its managed repository, whether or not it is paused. */
+export function needsComposedSetup(task: TaskRecord): boolean {
+  return task.archived !== true && composedSetupPhase(task) === "pending";
+}
+
+export function canSetupComposedSources(task: TaskRecord, canManageComposedSetup: boolean): boolean {
+  return canManageComposedSetup && needsComposedSetup(task) && !isTaskActivelyRunning(task);
+}
+
 export function hasBrowsableRsyncPreview(task: TaskRecord): boolean {
   return Boolean(
     task.rsyncPublication?.previewRecoveryPointId
@@ -39,10 +51,23 @@ export function hasBrowsableRsyncPreview(task: TaskRecord): boolean {
   );
 }
 
+/**
+ * Latest committed managed point of an activated composed task. Browsing it is
+ * a read of Backup Assets, independent of the legacy Rsync preview connection,
+ * so it is offered only to roles that can open backup data.
+ */
+export function composedBrowseRecoveryPointId(task: TaskRecord, canBrowseBackupData: boolean): string | null {
+  if (!canBrowseBackupData || task.archived === true || composedSetupPhase(task) !== "activated") return null;
+  const summary = task.rsyncPublication;
+  if (summary?.previewBrowseState !== "browsable" || !summary.previewRecoveryPointId) return null;
+  return summary.previewRecoveryPointId;
+}
+
 export function hasTaskOverflowActions(params: {
   task: TaskRecord;
   canWriteTasks: boolean;
   canConnectTaskPreview: boolean;
+  canBrowseBackupData: boolean;
   canManageRsyncVersioning: boolean;
   canManageRcloneVersioning: boolean;
 }): boolean {
@@ -50,6 +75,7 @@ export function hasTaskOverflowActions(params: {
     task,
     canWriteTasks,
     canConnectTaskPreview,
+    canBrowseBackupData,
     canManageRsyncVersioning,
     canManageRcloneVersioning,
   } = params;
@@ -57,6 +83,7 @@ export function hasTaskOverflowActions(params: {
   return (
     canWriteTasks
     || preview.visible
+    || composedBrowseRecoveryPointId(task, canBrowseBackupData) !== null
     || canManageTaskRsyncVersioning(task, canManageRsyncVersioning)
     || canManageTaskRcloneVersioning(task, canManageRcloneVersioning)
   );

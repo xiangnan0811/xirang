@@ -1465,7 +1465,7 @@ func (service *PlanService) createPlanTx(
 		return CreatePlanResult{}, ErrRecoveryPlanUnavailable
 	}
 	plan := recoveryPlanRow(request, keyDigest, planID, source, targetRoot, now)
-	items, logicalBytes, err := recoveryPlanItemRows(ctx, tx, source, request.Selection, planID, now)
+	items, logicalBytes, err := recoveryPlanItemRows(ctx, tx, source, request.Selection, planID, now, request.Plan.Binding.Target.Mode)
 	if err != nil {
 		return CreatePlanResult{}, err
 	}
@@ -1761,6 +1761,7 @@ func recoveryPlanItemRows(
 	selection ExactSelection,
 	planID string,
 	now time.Time,
+	targetMode TargetMode,
 ) ([]model.BackupAssetRecoveryPlanItem, int64, error) {
 	entryIDs := make([]string, 0, len(selection.AssetRefs))
 	for _, ref := range selection.AssetRefs {
@@ -1779,7 +1780,7 @@ func recoveryPlanItemRows(
 	}
 	byEntryID := make(map[string]catalogEntrySourceRow, len(entries))
 	for _, entry := range entries {
-		if !validCatalogLeafForSource(entry, source) {
+		if !validRecoverySelectionEntry(entry, source, targetMode) {
 			return nil, 0, ErrRecoverySourceChanged
 		}
 		byEntryID[entry.EntryID] = entry
@@ -1795,10 +1796,14 @@ func recoveryPlanItemRows(
 		if !found {
 			return nil, 0, ErrRecoverySourceChanged
 		}
-		if entry.Size < 0 || entry.Size > recoveryPlanMaxLogicalBytes-logicalBytes {
+		size := entry.Size
+		if backupasset.CatalogEntryType(entry.EntryType) != backupasset.CatalogEntryFile && source.composedRsync() && targetMode == TargetModeIsolated {
+			size = 0
+		}
+		if size < 0 || size > recoveryPlanMaxLogicalBytes-logicalBytes {
 			return nil, 0, ErrExactSelectionLimit
 		}
-		logicalBytes += entry.Size
+		logicalBytes += size
 		itemID, err := backupasset.NewOpaqueID()
 		if err != nil {
 			return nil, 0, ErrRecoveryPlanUnavailable
@@ -1958,15 +1963,15 @@ func waitForPlanCreateRetry(ctx context.Context, attempt int) error {
 	}
 }
 
-// SourceSelectionRequest names the one source tuple that may be frozen for a
-// recovery. AssetRefs are explicit user-selected entries or directories; the
-// validator expands directories into their exact non-directory descendants.
+// SourceSelectionRequest names the source tuple and the target mode used when
+// freezing a selection. Composed isolated selections retain structural entries.
 type SourceSelectionRequest struct {
 	RepositoryID        string
 	RecoveryPointID     string
 	CatalogGenerationID string
 	AssetRefs           []backupasset.AssetRef
 	MaxItems            int
+	TargetMode          TargetMode
 }
 
 // NewRsyncRestoreSourceRef projects the durable Recovery plan into the only
@@ -2158,7 +2163,7 @@ func (validator *SourceValidator) RevalidatePlanTx(
 	if err != nil {
 		return err
 	}
-	return revalidateFrozenPlanItems(ctx, tx, source, plan.RepositoryID, items)
+	return revalidateFrozenPlanItems(ctx, tx, source, plan.RepositoryID, items, TargetMode(plan.TargetMode))
 }
 
 func recoveryPlanSourceRevision(plan model.BackupAssetRecoveryPlan) (SourceRevision, error) {
@@ -2260,6 +2265,7 @@ type recoveryPointSourceRow struct {
 	ManifestDigestAlgorithm  string     `gorm:"column:manifest_digest_algorithm"`
 	ManifestDigest           string     `gorm:"column:manifest_digest"`
 	PhysicalAvailability     string     `gorm:"column:physical_availability"`
+	ComposedSource           bool       `gorm:"column:composed_source"`
 }
 
 type catalogGenerationSourceRow struct {
@@ -2310,7 +2316,7 @@ func loadValidatedSource(ctx context.Context, tx *gorm.DB, repositoryID, recover
 
 	var point recoveryPointSourceRow
 	result = tx.WithContext(ctx).Table("recovery_points").Clauses(recoverySourceRowLock()).
-		Select("id, repository_id, encrypted_provider_locator, semantics, state, observed_at, source_fingerprint, manifest_digest_algorithm, manifest_digest, physical_availability").
+		Select("id, repository_id, encrypted_provider_locator, semantics, state, observed_at, source_fingerprint, manifest_digest_algorithm, manifest_digest, physical_availability, composed_source").
 		Where("id = ? AND repository_id = ?", recoveryPointID, repositoryID).Limit(1).Find(&point)
 	if result.Error != nil {
 		return validatedSource{}, fmt.Errorf("load recovery point source: %w", result.Error)
@@ -2492,6 +2498,7 @@ func expandExactAssetRefs(
 		}
 		byID[root.EntryID] = root
 	}
+	includeStructure := source.composedRsync() && request.TargetMode == TargetModeIsolated
 	selected := make(map[string]backupasset.AssetRef, len(requested))
 	directories := make([]catalogEntrySourceRow, 0, len(requested))
 	for _, ref := range requested {
@@ -2499,8 +2506,14 @@ func expandExactAssetRefs(
 		if !found {
 			return nil, ErrRecoverySourceChanged
 		}
+		if includeStructure && !validComposedCatalogEntry(root, source) {
+			return nil, ErrRecoverySourceChanged
+		}
 		if backupasset.CatalogEntryType(root.EntryType) == backupasset.CatalogEntryDirectory {
 			directories = append(directories, root)
+			if includeStructure {
+				selected[root.EntryID] = backupasset.AssetRef{RecoveryPointID: source.point.ID, EntryID: root.EntryID}
+			}
 			continue
 		}
 		if _, alreadySelected := selected[root.EntryID]; alreadySelected {
@@ -2510,12 +2523,12 @@ func expandExactAssetRefs(
 	}
 
 	if len(directories) > 0 {
-		leaves, err := directoryLeaves(ctx, tx, source, directories, request.MaxItems)
+		leaves, err := directoryLeaves(ctx, tx, source, directories, request.MaxItems, includeStructure)
 		if err != nil {
 			return nil, err
 		}
 		for _, leaf := range leaves {
-			if !validCatalogLeafForSource(leaf, source) {
+			if (includeStructure && !validComposedCatalogEntry(leaf, source)) || (!includeStructure && !validCatalogLeafForSource(leaf, source)) {
 				return nil, ErrRecoverySourceChanged
 			}
 			if _, alreadySelected := selected[leaf.EntryID]; alreadySelected {
@@ -2541,6 +2554,7 @@ func directoryLeaves(
 	source validatedSource,
 	directories []catalogEntrySourceRow,
 	maxItems int,
+	includeStructure bool,
 ) ([]catalogEntrySourceRow, error) {
 	if maxItems <= 0 {
 		return nil, ErrExactSelectionLimit
@@ -2624,6 +2638,12 @@ func directoryLeaves(
 					}
 					directoryProvenance[child.EntryID] = provenance
 					next = append(next, directoryTraversalNode{entry: child, provenance: provenance})
+					if includeStructure {
+						leaves = append(leaves, child)
+						if len(leaves)+len(directories) > maxItems {
+							return nil, ErrExactSelectionLimit
+						}
+					}
 					continue
 				}
 				if existing, alreadyExpanded := leafProvenance[child.EntryID]; alreadyExpanded {
@@ -2672,7 +2692,7 @@ func revalidateSelectedEntries(ctx context.Context, tx *gorm.DB, source validate
 		return ErrRecoverySourceChanged
 	}
 	for _, row := range rows {
-		if !validCatalogLeafForSource(row, source) {
+		if (source.composedRsync() && !validComposedCatalogEntry(row, source)) || (!source.composedRsync() && !validCatalogLeafForSource(row, source)) {
 			return ErrRecoverySourceChanged
 		}
 	}
@@ -2685,6 +2705,7 @@ func revalidateFrozenPlanItems(
 	source validatedSource,
 	repositoryID string,
 	items []model.BackupAssetRecoveryPlanItem,
+	targetMode TargetMode,
 ) error {
 	if !validOpaqueID(repositoryID) || len(items) == 0 || len(items) > exactSelectionMaxItems {
 		return ErrRecoverySourceChanged
@@ -2714,7 +2735,7 @@ func revalidateFrozenPlanItems(
 	}
 	for _, row := range rows {
 		item, found := itemsByEntryID[row.EntryID]
-		if !found || !validCatalogLeafForSource(row, source) || item.EntryType != row.EntryType ||
+		if !found || !validRecoverySelectionEntry(row, source, targetMode) || item.EntryType != row.EntryType ||
 			item.RelativePathDigest != publication.RecoveryPlanItemPathDigest(
 				repositoryID, source.point.ID, source.generation.ID, row.EntryID, row.NormalizedPath,
 			) {
@@ -2738,6 +2759,32 @@ func validCatalogEntryForSource(entry catalogEntrySourceRow, source validatedSou
 
 func validCatalogLeafForSource(entry catalogEntrySourceRow, source validatedSource) bool {
 	return validCatalogEntryForSource(entry, source) && backupasset.CatalogEntryType(entry.EntryType) != backupasset.CatalogEntryDirectory
+}
+
+func (source validatedSource) composedRsync() bool {
+	return source.point.ComposedSource && backupasset.ProviderKind(source.repository.ProviderKind) == backupasset.ProviderRsync
+}
+
+func validComposedCatalogEntry(entry catalogEntrySourceRow, source validatedSource) bool {
+	if !validCatalogEntryForSource(entry, source) {
+		return false
+	}
+	switch backupasset.CatalogEntryType(entry.EntryType) {
+	case backupasset.CatalogEntryFile, backupasset.CatalogEntryDirectory, backupasset.CatalogEntrySymlink:
+		return true
+	default:
+		return false
+	}
+}
+
+func validRecoverySelectionEntry(entry catalogEntrySourceRow, source validatedSource, mode TargetMode) bool {
+	if source.composedRsync() {
+		if !validComposedCatalogEntry(entry, source) {
+			return false
+		}
+		return backupasset.CatalogEntryType(entry.EntryType) == backupasset.CatalogEntryFile || mode == TargetModeIsolated
+	}
+	return validCatalogLeafForSource(entry, source)
 }
 
 func recoverySourceRowLock() clause.Locking {

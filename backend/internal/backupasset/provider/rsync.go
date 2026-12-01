@@ -166,43 +166,9 @@ func validateRsyncCommittedPointTree(ctx context.Context, request RsyncCommitted
 		return rsyncCommittedTreeProof{}, err
 	}
 	defer func() { _ = tree.Close() }()
-	if err := validateRsyncTreeManagedRoot(tree, request.Attempt); err != nil {
-		return rsyncCommittedTreeProof{}, err
-	}
-	storedAttempt, err := tree.readFinalMetadata(request.Attempt.FinalComponent, "attempt.json")
+	commit, input, err := validateRsyncCommittedPointMarkers(tree, request)
 	if err != nil {
 		return rsyncCommittedTreeProof{}, err
-	}
-	markerAttempt, err := decodeRsyncTreeAttemptMarkerV1(storedAttempt, request.MarkerKey)
-	if err != nil {
-		return rsyncCommittedTreeProof{}, err
-	}
-	if markerAttempt != request.Attempt {
-		return rsyncCommittedTreeProof{}, fmt.Errorf("%w: committed Rsync attempt marker mismatch", backupasset.ErrConflict)
-	}
-	storedCommit, err := tree.readFinalMetadata(request.Attempt.FinalComponent, "commit.json")
-	if err != nil {
-		return rsyncCommittedTreeProof{}, err
-	}
-	commit, err := decodeRsyncTreeCommitMarkerV1(storedCommit, request.MarkerKey)
-	if err != nil {
-		return rsyncCommittedTreeProof{}, err
-	}
-	input := RsyncTreeReconcileInput{
-		ManagedRoot: request.ManagedRoot, MarkerKey: request.MarkerKey, SourceFingerprint: request.SourceFingerprint,
-		ChildFenceDigest: request.ChildFenceDigest, ManifestLimits: request.ManifestLimits,
-	}
-	if err := validateRsyncTreeReconcileCommit(request.Attempt, input, commit); err != nil {
-		return rsyncCommittedTreeProof{}, err
-	}
-	committedAt := commit.ProviderCommittedAt.UTC()
-	if request.CapturedAtPrecision == time.Microsecond {
-		committedAt = committedAt.Truncate(time.Microsecond)
-	}
-	if commit.CommitMarkerDigest != request.CommitMarkerDigest || commit.ManifestDigest != request.ManifestDigest ||
-		commit.ManifestEntryCount != request.ManifestEntryCount || commit.LogicalBytes != request.LogicalBytes ||
-		!committedAt.Equal(request.CapturedAt.UTC()) {
-		return rsyncCommittedTreeProof{}, fmt.Errorf("%w: committed Rsync point evidence mismatch", backupasset.ErrConflict)
 	}
 	finalFD, err := tree.openFinalTree(request.Attempt.FinalComponent)
 	if err != nil {
@@ -227,6 +193,48 @@ func validateRsyncCommittedPointTree(ctx context.Context, request RsyncCommitted
 		return rsyncCommittedTreeProof{}, err
 	}
 	return rsyncCommittedTreeProof{root: root, entries: manifest.Entries}, nil
+}
+
+func validateRsyncCommittedPointMarkers(tree *rsyncManagedTree, request RsyncCommittedPointReadRequest) (RsyncTreeCommitV1, RsyncTreeReconcileInput, error) {
+	var empty RsyncTreeCommitV1
+	var input RsyncTreeReconcileInput
+	if err := validateRsyncCommittedPointReadRequest(request); err != nil {
+		return empty, input, err
+	}
+	if err := validateRsyncTreeManagedRoot(tree, request.Attempt); err != nil {
+		return empty, input, err
+	}
+	storedAttempt, err := tree.readFinalMetadata(request.Attempt.FinalComponent, "attempt.json")
+	if err != nil {
+		return empty, input, err
+	}
+	markerAttempt, err := decodeRsyncTreeAttemptMarkerV1(storedAttempt, request.MarkerKey)
+	if err != nil {
+		return empty, input, err
+	}
+	if markerAttempt != request.Attempt {
+		return empty, input, fmt.Errorf("%w: committed Rsync attempt marker mismatch", backupasset.ErrConflict)
+	}
+	storedCommit, err := tree.readFinalMetadata(request.Attempt.FinalComponent, "commit.json")
+	if err != nil {
+		return empty, input, err
+	}
+	commit, err := decodeRsyncTreeCommitMarkerV1(storedCommit, request.MarkerKey)
+	if err != nil {
+		return empty, input, err
+	}
+	input = RsyncTreeReconcileInput{ManagedRoot: request.ManagedRoot, MarkerKey: request.MarkerKey, SourceFingerprint: request.SourceFingerprint, ChildFenceDigest: request.ChildFenceDigest, ManifestLimits: request.ManifestLimits}
+	if err := validateRsyncTreeReconcileCommit(request.Attempt, input, commit); err != nil {
+		return empty, input, err
+	}
+	committedAt := commit.ProviderCommittedAt.UTC()
+	if request.CapturedAtPrecision == time.Microsecond {
+		committedAt = committedAt.Truncate(time.Microsecond)
+	}
+	if commit.CommitMarkerDigest != request.CommitMarkerDigest || commit.ManifestDigest != request.ManifestDigest || commit.ManifestEntryCount != request.ManifestEntryCount || commit.LogicalBytes != request.LogicalBytes || !committedAt.Equal(request.CapturedAt.UTC()) {
+		return empty, input, fmt.Errorf("%w: committed Rsync point evidence mismatch", backupasset.ErrConflict)
+	}
+	return commit, input, nil
 }
 
 func (adapter *RsyncAdapter) Probe(ctx context.Context, binding AccessBinding, limits OperationLimits) (RepositoryObservation, error) {
@@ -740,7 +748,7 @@ func (adapter *RsyncCommittedPointAdapter) OpenRange(ctx context.Context, snapsh
 		return nil, ContentStat{}, mapTreeError(ctx, err)
 	}
 	checked := &treeInvariantHandle{underlying: handle, verify: func() error { return adapter.verifyRuntime(context.Background(), runtimeAccess) }}
-	return checked, providerContentStat(stat), nil
+	return newBoundedReadHandle(checked, byteRange.Length), providerContentStat(stat), nil
 }
 
 func (adapter *RsyncCommittedPointAdapter) validateOperation(ctx context.Context, snapshot ReadSnapshot, point PointLocator) (RsyncCommittedPointRuntimeAccess, error) {

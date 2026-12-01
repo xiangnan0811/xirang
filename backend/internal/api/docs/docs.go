@@ -5968,12 +5968,7 @@ const docTemplate = `{
         },
         "/config/export": {
             "get": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "导出节点、SSH 密钥、策略、任务配置为 JSON；默认不含敏感字段，include_secrets=true 且 admin 权限时可导出。节点保留 ssh_key_id 并附带 ssh_key_name，密钥保留 allowed_node_ids 并附带 allowed_node_names；名称字段缺失/空/null 语义与导入兼容，导出始终使用 v2 格式。",
+                "description": "导出节点、SSH 密钥、策略及任务；组合来源使用 v3 格式，其他导出使用 v2 格式。",
                 "produces": [
                     "application/json"
                 ],
@@ -6008,7 +6003,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
                     }
-                }
+                },
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ]
             }
         },
         "/config/import": {
@@ -10877,13 +10877,108 @@ const docTemplate = `{
                 }
             }
         },
-        "/recovery-points/{id}/entries": {
-            "get": {
+        "/recovery-points/{id}/composed-sources": {
+            "post": {
+                "description": "验证保留恢复点的来源清单并返回当前 Catalog generation 的精确引用",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets"
+                ],
+                "summary": "查看恢复点捕获的来源",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "恢复点 opaque ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "闭合版本与 generation 请求",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.backupComposedSourcesPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/xirang_backend_internal_backupasset_repository.ComposedSourcesResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                },
                 "security": [
                     {
                         "Bearer": []
                     }
-                ],
+                ]
+            }
+        },
+        "/recovery-points/{id}/entries": {
+            "get": {
                 "description": "只接受 opaque parent entry ID，不接受 Provider 路径；每页（含空目录与游标页）都返回显式 current、parent、breadcrumb 目录上下文",
                 "produces": [
                     "application/json"
@@ -10922,6 +11017,18 @@ const docTemplate = `{
                         "type": "string",
                         "description": "name_asc、name_desc、size_desc 或 modified_desc",
                         "name": "sort",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "要求的活动 Catalog generation",
+                        "name": "catalog_generation_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "指定父目录下的精确普通文件",
+                        "name": "only_entry_id",
                         "in": "query"
                     }
                 ],
@@ -10986,7 +11093,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
                     }
-                }
+                },
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ]
             }
         },
         "/recovery-points/{id}/entries/{entryId}": {
@@ -14888,12 +15000,7 @@ const docTemplate = `{
         },
         "/task-runs/{id}": {
             "get": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "返回单次任务执行详情，含关联的 Task 基本信息",
+                "description": "返回单次任务执行详情，含关联的 Task 基本信息；组合备份执行记录在恢复点可浏览时可包含 composed_recovery_point_id",
                 "produces": [
                     "application/json"
                 ],
@@ -14922,7 +15029,7 @@ const docTemplate = `{
                                     "type": "object",
                                     "properties": {
                                         "data": {
-                                            "$ref": "#/definitions/xirang_backend_internal_model.TaskRun"
+                                            "$ref": "#/definitions/internal_api_handlers.taskRunDetailResponse"
                                         }
                                     }
                                 }
@@ -14947,7 +15054,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
                     }
-                }
+                },
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ]
             }
         },
         "/task-runs/{id}/logs": {
@@ -15253,6 +15365,56 @@ const docTemplate = `{
                         }
                     }
                 }
+            }
+        },
+        "/tasks/composed/preflight": {
+            "post": {
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "预检多来源备份",
+                "parameters": [
+                    {
+                        "description": "来源与所属节点",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.composedBackupPreflightRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.composedBackupPreflightResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ]
             }
         },
         "/tasks/failure-summary": {
@@ -15692,6 +15854,63 @@ const docTemplate = `{
                         }
                     }
                 }
+            }
+        },
+        "/tasks/{id}/composed/activate": {
+            "post": {
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "激活多来源备份任务的受管仓库",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "任务 ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "预期任务修订",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.composedBackupActivateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.taskResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ]
             }
         },
         "/tasks/{id}/logs": {
@@ -18230,6 +18449,9 @@ const docTemplate = `{
                 "expected_revision"
             ],
             "properties": {
+                "backup_sources": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupsource.Config"
+                },
                 "command": {
                     "type": "string"
                 },
@@ -18322,6 +18544,9 @@ const docTemplate = `{
         "internal_api_handlers.appCredentialResponse": {
             "type": "object",
             "properties": {
+                "composed_reference_count": {
+                    "type": "integer"
+                },
                 "config": {
                     "type": "object",
                     "additionalProperties": true
@@ -18630,6 +18855,23 @@ const docTemplate = `{
                 },
                 "saved_search_id": {
                     "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.backupComposedSourcesPayload": {
+            "type": "object",
+            "required": [
+                "catalog_generation_id",
+                "schema_version"
+            ],
+            "properties": {
+                "catalog_generation_id": {
+                    "type": "string"
+                },
+                "schema_version": {
+                    "type": "integer",
+                    "maximum": 1,
+                    "minimum": 1
                 }
             }
         },
@@ -19871,6 +20113,42 @@ const docTemplate = `{
                 },
                 "new_password": {
                     "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.composedBackupActivateRequest": {
+            "type": "object",
+            "properties": {
+                "expected_revision": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.composedBackupPreflightRequest": {
+            "type": "object",
+            "properties": {
+                "backup_sources": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "node_id": {
+                    "type": "integer"
+                }
+            }
+        },
+        "internal_api_handlers.composedBackupPreflightResponse": {
+            "type": "object",
+            "properties": {
+                "ready": {
+                    "type": "boolean"
+                },
+                "sources": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_task_executor.ComposedSourceProbe"
+                    }
                 }
             }
         },
@@ -21618,6 +21896,12 @@ const docTemplate = `{
                 "node_id"
             ],
             "properties": {
+                "backup_sources": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
                 "command": {
                     "type": "string"
                 },
@@ -21627,6 +21911,9 @@ const docTemplate = `{
                 },
                 "depends_on_task_id": {
                     "type": "integer"
+                },
+                "enabled": {
+                    "type": "boolean"
                 },
                 "executor_config": {
                     "type": "string"
@@ -21656,6 +21943,9 @@ const docTemplate = `{
             "properties": {
                 "archived_at": {
                     "type": "string"
+                },
+                "backup_sources": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupsource.Config"
                 },
                 "batch_id": {
                     "type": "string"
@@ -21787,6 +22077,65 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "expected_task_revision": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.taskRunDetailResponse": {
+            "type": "object",
+            "properties": {
+                "chain_run_id": {
+                    "type": "string"
+                },
+                "composed_recovery_point_id": {
+                    "type": "string"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "drill_evidence": {
+                    "$ref": "#/definitions/xirang_backend_internal_model.RestoreDrillEvidence"
+                },
+                "duration_ms": {
+                    "type": "integer"
+                },
+                "finished_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "last_error": {
+                    "type": "string"
+                },
+                "progress": {
+                    "type": "integer"
+                },
+                "skip_reason": {
+                    "type": "string"
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "integer"
+                },
+                "throughput_mbps": {
+                    "type": "number"
+                },
+                "trigger_type": {
+                    "type": "string"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "upstream_task_run_id": {
+                    "type": "integer"
+                },
+                "verify_status": {
                     "type": "string"
                 }
             }
@@ -24120,6 +24469,9 @@ const docTemplate = `{
                 "committed_at": {
                     "type": "string"
                 },
+                "composed_source": {
+                    "type": "boolean"
+                },
                 "created_at": {
                     "type": "string"
                 },
@@ -25907,6 +26259,55 @@ const docTemplate = `{
                 "TargetPreflightSecurityBlocked"
             ]
         },
+        "xirang_backend_internal_backupasset_repository.ComposedSourceView": {
+            "type": "object",
+            "properties": {
+                "captured_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "kind": {
+                    "type": "string"
+                },
+                "output": {
+                    "type": "string"
+                },
+                "output_ref": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset.AssetRef"
+                },
+                "output_type": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset.CatalogEntryType"
+                },
+                "parent_ref": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset.AssetRef"
+                },
+                "verified": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_repository.ComposedSourcesResponse": {
+            "type": "object",
+            "properties": {
+                "catalog_generation_id": {
+                    "type": "string"
+                },
+                "recovery_point_id": {
+                    "type": "string"
+                },
+                "schema_version": {
+                    "type": "integer"
+                },
+                "sources": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_repository.ComposedSourceView"
+                    }
+                }
+            }
+        },
         "xirang_backend_internal_backupasset_repository.ConnectResult": {
             "type": "object",
             "properties": {
@@ -26854,6 +27255,49 @@ const docTemplate = `{
                 }
             }
         },
+        "xirang_backend_internal_backupsource.Config": {
+            "type": "object",
+            "properties": {
+                "sources": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupsource.Source"
+                    }
+                },
+                "version": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_backupsource.Source": {
+            "type": "object",
+            "properties": {
+                "credential_id": {
+                    "type": "integer"
+                },
+                "database": {
+                    "type": "string"
+                },
+                "excludes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "id": {
+                    "type": "string"
+                },
+                "kind": {
+                    "type": "string"
+                },
+                "output": {
+                    "type": "string"
+                },
+                "path": {
+                    "type": "string"
+                }
+            }
+        },
         "xirang_backend_internal_cronbackup.AttemptObservation": {
             "type": "object",
             "properties": {
@@ -27488,6 +27932,107 @@ const docTemplate = `{
                 }
             }
         },
+        "xirang_backend_internal_model.RestoreDrillEvidence": {
+            "type": "object",
+            "properties": {
+                "cleanup_error": {
+                    "type": "string"
+                },
+                "cleanup_finished_at": {
+                    "type": "string"
+                },
+                "cleanup_started_at": {
+                    "type": "string"
+                },
+                "cleanup_status": {
+                    "type": "string"
+                },
+                "confidence_eligible": {
+                    "type": "boolean"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "duration_ms": {
+                    "type": "integer"
+                },
+                "failed_step": {
+                    "type": "string"
+                },
+                "finished_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "policy_id": {
+                    "type": "integer"
+                },
+                "post_verify_error": {
+                    "type": "string"
+                },
+                "post_verify_finished_at": {
+                    "type": "string"
+                },
+                "post_verify_status": {
+                    "type": "string"
+                },
+                "restore_error": {
+                    "type": "string"
+                },
+                "restore_finished_at": {
+                    "type": "string"
+                },
+                "restore_started_at": {
+                    "type": "string"
+                },
+                "restore_status": {
+                    "type": "string"
+                },
+                "sandbox_node_id": {
+                    "type": "integer"
+                },
+                "sandbox_node_name": {
+                    "type": "string"
+                },
+                "sandbox_path": {
+                    "type": "string"
+                },
+                "snapshot_ref": {
+                    "type": "string"
+                },
+                "source_task_run_id": {
+                    "type": "integer"
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "integer"
+                },
+                "task_run_id": {
+                    "type": "integer"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "verify_error": {
+                    "type": "string"
+                },
+                "verify_finished_at": {
+                    "type": "string"
+                },
+                "verify_started_at": {
+                    "type": "string"
+                },
+                "verify_status": {
+                    "type": "string"
+                }
+            }
+        },
         "xirang_backend_internal_model.SSHKey": {
             "type": "object",
             "properties": {
@@ -27698,6 +28243,20 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "safe_label": {
+                    "type": "string"
+                }
+            }
+        },
+        "xirang_backend_internal_task_executor.ComposedSourceProbe": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "status": {
                     "type": "string"
                 }
             }

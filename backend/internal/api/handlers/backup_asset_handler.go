@@ -246,6 +246,8 @@ func (handler *BackupAssetHandler) GetEvidence(c *gin.Context) {
 // @Param        limit   query     int     false  "每页数量（最大 200）"
 // @Param        cursor  query     string  false  "签名游标"
 // @Param        sort    query     string  false  "name_asc、name_desc、size_desc 或 modified_desc"
+// @Param        catalog_generation_id query string false "要求的活动 Catalog generation"
+// @Param        only_entry_id query string false "指定父目录下的精确普通文件"
 // @Success      200     {object}  handlers.Response{data=catalog.EntryPage}
 // @Failure      400     {object}  handlers.Response
 // @Failure      401     {object}  handlers.Response
@@ -263,7 +265,7 @@ func (handler *BackupAssetHandler) ListEntries(c *gin.Context) {
 		return
 	}
 	audit.RecoveryPointID = pointID
-	values, ok := backupAssetQuery(c, "parent", "limit", "cursor", "sort")
+	values, ok := backupAssetQuery(c, "parent", "limit", "cursor", "sort", "catalog_generation_id", "only_entry_id")
 	if !ok {
 		handler.reject(c, audit)
 		return
@@ -288,11 +290,21 @@ func (handler *BackupAssetHandler) ListEntries(c *gin.Context) {
 		handler.reject(c, audit)
 		return
 	}
+	generationID := values.Get("catalog_generation_id")
+	onlyEntryID, ok := backupAssetOptionalEntryID(values, pointID, "only_entry_id")
+	_, hasGeneration := values["catalog_generation_id"]
+	_, hasOnlyEntry := values["only_entry_id"]
+	_, hasCursor := values["cursor"]
+	if !ok || hasGeneration && backupasset.ValidateOpaqueID(generationID) != nil ||
+		hasOnlyEntry && (onlyEntryID == "" || !hasGeneration || hasCursor) {
+		handler.reject(c, audit)
+		return
+	}
 	if !handler.available(c, audit) {
 		return
 	}
 	result, err := handler.service.ListEntries(c.Request.Context(), pointID, backupAssetAuthorizationScope(c), catalog.EntryListRequest{
-		ParentEntryID: parentID, Limit: limit, Cursor: cursor, Sort: sort,
+		ParentEntryID: parentID, Limit: limit, Cursor: cursor, Sort: sort, CatalogGenerationID: generationID, OnlyEntryID: onlyEntryID,
 	})
 	audit.ItemCount = int64(len(result.Items))
 	handler.finish(c, audit, result, err)

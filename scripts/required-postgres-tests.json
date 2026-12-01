@@ -109,6 +109,22 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestConfigComposedCredentialUnavailablePreviewApplyBothEngines",
+          "required_paths": ["TestConfigComposedCredentialUnavailablePreviewApplyBothEngines/postgres"]
+        },
+        {
+          "name": "TestConfigComposedExplicitCredentialBindingBothEngines",
+          "required_paths": ["TestConfigComposedExplicitCredentialBindingBothEngines/postgres"]
+        },
+        {
+          "name": "TestConfigComposedExportPreviewApplyBothEngines",
+          "required_paths": ["TestConfigComposedExportPreviewApplyBothEngines/postgres"]
+        },
+        {
+          "name": "TestConfigComposedOverwriteRejectedBothEngines",
+          "required_paths": ["TestConfigComposedOverwriteRejectedBothEngines/postgres"]
+        },
+        {
           "name": "TestBatchRetryNodeLockWaitRechecksPostgres",
           "required_paths": [
             "TestBatchRetryNodeLockWaitRechecksPostgres/archived",
@@ -2331,6 +2347,10 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestComposedPostgresRotationAndCronPublication",
+          "required_paths": ["TestComposedPostgresRotationAndCronPublication"]
+        },
+        {
           "name": "TestImportConcurrentDiscoveryUniqueCollisionPostgres",
           "required_paths": [
             "TestImportConcurrentDiscoveryUniqueCollisionPostgres"
@@ -2920,6 +2940,18 @@
             "TestManualBackupOnlyMigrationPostgres/historical",
             "TestManualBackupOnlyMigrationPostgres/drift"
           ]
+        },
+        {
+          "name": "TestComposedSourcesMigrationPostgres",
+          "required_paths": [
+            "TestComposedSourcesMigrationPostgres/unused_downgrade",
+            "TestComposedSourcesMigrationPostgres/used_remains_blocked_after_deletion",
+            "TestComposedSourcesMigrationPostgres/guard_drift"
+          ]
+        },
+        {
+          "name": "TestComposedSourcesMigrationSQLite",
+          "required_paths": []
         },
         {
           "name": "TestProcessingBackfillQuotaMigrationPostgres",
@@ -3606,6 +3638,14 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestComposedTaskUpdateProtectsRepositoryIdentity",
+          "required_paths": ["TestComposedTaskUpdateProtectsRepositoryIdentity/postgres"]
+        },
+        {
+          "name": "TestComposedTaskUpdateWaitsForActivationHistoryPostgres",
+          "required_paths": ["TestComposedTaskUpdateWaitsForActivationHistoryPostgres"]
+        },
+        {
           "name": "TestBatchCommandRetryDirectCancellationCompletesUnknownEvidence",
           "required_paths": []
         },
@@ -4243,9 +4283,37 @@
           ]
         }
       ]
+    },
+    {
+      "package": "./internal/task/executor",
+      "timeout": "5m",
+      "tests": [
+        {
+          "name": "TestComposedCapturePostgres",
+          "required_paths": ["TestComposedCapturePostgres"]
+        },
+        {
+          "name": "TestComposedDatabaseNaturalPostgresFailure",
+          "required_paths": [
+            "TestComposedDatabaseNaturalPostgresFailure/docker-supervisor",
+            "TestComposedDatabaseNaturalPostgresFailure/docker-local",
+            "TestComposedDatabaseNaturalPostgresFailure/docker-missing-receipt"
+          ]
+        }
+      ]
     }
   ],
   "exclusions": [
+    {
+      "package": "./internal/backupsource",
+      "name": "TestRootAndPostgresShapes",
+      "reason": "Validates source configuration shapes without connecting to PostgreSQL."
+    },
+    {
+      "package": "./internal/task/executor",
+      "name": "TestComposedPostgresArchive",
+      "reason": "Optional direct-host client fixture. The required Docker PostgreSQL round trip verifies archive restore and mixed file capture in CI."
+    },
     {
       "package": "./internal/settings",
       "name": "TestTransitionCommitErrorClassification",

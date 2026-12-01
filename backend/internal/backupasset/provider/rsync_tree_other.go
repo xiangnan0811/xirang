@@ -40,6 +40,9 @@ func (*rsyncManagedTree) WriteStagingMetadata(string, string, []byte) error {
 func (*rsyncManagedTree) readFinalMetadata(string, string) ([]byte, error) {
 	return nil, errRsyncManagedTreeUnsupported
 }
+func (*rsyncManagedTree) readFinalMetadataBounded(context.Context, string, string, int64) ([]byte, error) {
+	return nil, errRsyncManagedTreeUnsupported
+}
 func (*rsyncManagedTree) finalComponentExists(string) (bool, error) {
 	return false, errRsyncManagedTreeUnsupported
 }

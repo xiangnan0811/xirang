@@ -7,6 +7,7 @@ import { getTaskStatusMeta } from "@/lib/status";
 import { cronTimezoneNoteKey, cronToNatural } from "@/lib/cron-utils";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
+import { needsComposedSetup } from "@/pages/tasks-page.actions-menu.utils";
 import { TaskLatestCompletion } from "@/pages/tasks-page.timing";
 import type { TasksViewProps } from "@/pages/tasks-page.utils";
 import {
@@ -27,8 +28,10 @@ type TaskCardProps = {
   canWriteTasks: boolean;
   canTriggerTasks: boolean;
   canConnectTaskPreview: boolean;
+  canBrowseBackupData: boolean;
   canManageRsyncVersioning: boolean;
   canManageRcloneVersioning: boolean;
+  canManageComposedSetup?: boolean;
   toggleTaskSelection: (id: number, checked: boolean) => void;
   onToggleChain: (parentTaskId: number) => void;
   onViewHistory: TasksViewProps["onViewHistory"];
@@ -41,6 +44,7 @@ type TaskCardProps = {
   onConnectTaskPreview: TasksViewProps["onConnectTaskPreview"];
   onManageRsyncVersioning: TasksViewProps["onManageRsyncVersioning"];
   onManageRcloneVersioning: TasksViewProps["onManageRcloneVersioning"];
+  onSetupComposedSources?: TasksViewProps["onSetupComposedSources"];
   handleDelete: TasksViewProps["handleDelete"];
 };
 
@@ -54,8 +58,10 @@ const TaskCard = React.memo(function TaskCard({
   canWriteTasks,
   canTriggerTasks,
   canConnectTaskPreview,
+  canBrowseBackupData,
   canManageRsyncVersioning,
   canManageRcloneVersioning,
+  canManageComposedSetup,
   toggleTaskSelection,
   onToggleChain,
   onViewHistory,
@@ -68,6 +74,7 @@ const TaskCard = React.memo(function TaskCard({
   onConnectTaskPreview,
   onManageRsyncVersioning,
   onManageRcloneVersioning,
+  onSetupComposedSources,
   handleDelete,
 }: TaskCardProps) {
   const { t } = useTranslation();
@@ -199,6 +206,11 @@ const TaskCard = React.memo(function TaskCard({
               {t(`rcloneVersioning.state.${task.rclonePublication.state}`)}
             </Badge>
           ) : null}
+          {needsComposedSetup(task) ? (
+            <Badge tone="warning" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
+              {t("composedSources.setup.requiredBadge")}
+            </Badge>
+          ) : null}
         </div>
       </div>
 
@@ -319,8 +331,10 @@ const TaskCard = React.memo(function TaskCard({
           canWriteTasks={canWriteTasks}
           canTriggerTasks={canTriggerTasks}
           canConnectTaskPreview={canConnectTaskPreview}
+          canBrowseBackupData={canBrowseBackupData}
           canManageRsyncVersioning={canManageRsyncVersioning}
           canManageRcloneVersioning={canManageRcloneVersioning}
+          canManageComposedSetup={canManageComposedSetup}
           onOpenHistory={onViewHistory}
           onTrigger={handleTrigger}
           onCancel={handleCancel}
@@ -331,6 +345,7 @@ const TaskCard = React.memo(function TaskCard({
           onConnectTaskPreview={onConnectTaskPreview}
           onManageRsyncVersioning={onManageRsyncVersioning}
           onManageRcloneVersioning={onManageRcloneVersioning}
+          onSetupComposedSources={onSetupComposedSources}
           onDelete={handleDelete}
         />
       </div>
@@ -356,11 +371,14 @@ export const TasksGrid = React.memo(function TasksGrid({
   onEdit,
   onViewHistory,
   canConnectTaskPreview,
+  canBrowseBackupData,
   onConnectTaskPreview,
   canManageRsyncVersioning,
   onManageRsyncVersioning,
   canManageRcloneVersioning,
   onManageRcloneVersioning,
+  canManageComposedSetup,
+  onSetupComposedSources,
   canWriteTasks,
   canTriggerTasks,
   selectedTaskSet,
@@ -408,8 +426,10 @@ export const TasksGrid = React.memo(function TasksGrid({
             canWriteTasks={canWriteTasks}
             canTriggerTasks={canTriggerTasks}
             canConnectTaskPreview={canConnectTaskPreview}
+            canBrowseBackupData={canBrowseBackupData}
             canManageRsyncVersioning={canManageRsyncVersioning}
             canManageRcloneVersioning={canManageRcloneVersioning}
+            canManageComposedSetup={canManageComposedSetup}
             toggleTaskSelection={toggleTaskSelection}
             onToggleChain={onToggleChain}
             onViewHistory={onViewHistory}
@@ -422,6 +442,7 @@ export const TasksGrid = React.memo(function TasksGrid({
             onConnectTaskPreview={onConnectTaskPreview}
             onManageRsyncVersioning={onManageRsyncVersioning}
             onManageRcloneVersioning={onManageRcloneVersioning}
+            onSetupComposedSources={onSetupComposedSources}
             handleDelete={handleDelete}
           />
         ))}

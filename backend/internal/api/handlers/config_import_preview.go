@@ -375,7 +375,10 @@ func validConfigImportPreviewWarning(warning configImportWarning) bool {
 		configImportWarningUnresolvedSSHKey,
 		configImportWarningDuplicateName,
 		configImportWarningInvalidReference,
-		configImportWarningReferenceConflict:
+		configImportWarningReferenceConflict,
+		configImportWarningComposedCredentialUnavailable,
+		configImportWarningComposedRebindRequired,
+		configImportWarningComposedExistingBinding:
 		return true
 	default:
 		return false
@@ -415,7 +418,7 @@ func projectConfigImportPreviewAssets(envelope configImportEnvelope) []configImp
 			assets[index].Status = "not_present"
 			continue
 		}
-		if strings.TrimSpace(envelope.Version) != configExportVersion2 {
+		if strings.TrimSpace(envelope.Version) != configExportVersion2 && strings.TrimSpace(envelope.Version) != configExportVersion3 {
 			assets[index].Status = "unsupported"
 			continue
 		}

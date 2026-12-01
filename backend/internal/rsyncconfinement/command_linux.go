@@ -96,6 +96,12 @@ func newConfinedCommand(ctx context.Context, helper, binary string, request Comm
 	}
 
 	args := []string{"--protocol=" + fmt.Sprint(HelperProtocolVersion), "--binary=" + binary}
+	if request.NamespaceProofNonce != "" {
+		if !validProofNonce(request.NamespaceProofNonce) || request.LocalSource == "" {
+			return nil, func() {}, fmt.Errorf("%w: invalid namespace proof request", ErrInvalidRequest)
+		}
+		args = append(args, "--namespace-proof-nonce="+request.NamespaceProofNonce)
+	}
 	if request.LocalSource != "" {
 		mountSourcePath, sourceFile, sourceFD, sourceErr := openPinned(request.LocalSource, false)
 		if sourceErr != nil {

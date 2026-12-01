@@ -32,6 +32,7 @@ type RawAppCredential = {
   config?: unknown;
   has_password?: unknown;
   reference_count?: unknown;
+  composed_reference_count?: unknown;
   created_at?: unknown;
   updated_at?: unknown;
 };
@@ -172,7 +173,8 @@ function toWireCredentialInput(input: AppCredentialInput): WireAppCredentialInpu
 
 export function mapAppCredential(raw: RawAppCredential | null | undefined): AppCredential {
   const row = raw ?? {};
-  return {
+  const composed = row.composed_reference_count;
+  const credential: AppCredential = {
     id: asID(row.id),
     name: asString(row.name),
     type: asString(row.type),
@@ -183,6 +185,11 @@ export function mapAppCredential(raw: RawAppCredential | null | undefined): AppC
     createdAt: asString(row.created_at),
     updatedAt: asString(row.updated_at),
   };
+  // Optional: only a reported non-negative safe integer; absence stays absent rather than a false zero.
+  if (typeof composed === "number" && Number.isSafeInteger(composed) && composed >= 0) {
+    credential.composedReferenceCount = composed;
+  }
+  return credential;
 }
 
 export function mapProfileSchema(raw: RawProfileSchema | null | undefined): ProfileSchema {
