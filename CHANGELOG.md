@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.75.2](https://github.com/xiangnan0811/xirang/compare/v0.75.1...v0.75.2) (2026-12-02)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复多来源备份文件预览超时 ([#770](https://github.com/xiangnan0811/xirang/issues/770)) ([72af97b](https://github.com/xiangnan0811/xirang/commit/72af97b1cef8177f74fe4623c7fc7ba4730313ae))
+
 ## [0.75.1](https://github.com/xiangnan0811/xirang/compare/v0.75.0...v0.75.1) (2026-12-02)
 
 
