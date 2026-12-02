@@ -924,11 +924,11 @@
     },
     {
       "arch": "aarch64",
-      "file": "libcrypto3-3.5.9-r1.apk",
+      "file": "libcrypto3-3.5.10-r0.apk",
       "name": "libcrypto3",
-      "sha256": "719af95f8e01494aa8dd0e06e3af6d0eaf96cb816d13c52c81628e2780c1adae",
-      "size": 2286951,
-      "version": "3.5.9-r1"
+      "sha256": "233e91c5384879545d29a74188591e6e8022936715703ca5bbb39035ef821650",
+      "size": 2288416,
+      "version": "3.5.10-r0"
     },
     {
       "arch": "aarch64",
@@ -1660,11 +1660,11 @@
     },
     {
       "arch": "aarch64",
-      "file": "libssl3-3.5.9-r1.apk",
+      "file": "libssl3-3.5.10-r0.apk",
       "name": "libssl3",
-      "sha256": "c6e06484ab80e8c575b4c3c0e0cea34b350d8cbd35406e59e186ee1a3e0ebedf",
-      "size": 373267,
-      "version": "3.5.9-r1"
+      "sha256": "ff7acc47c314b825b88f64b9dcbb79fa59d679bca04a27bb311412adb9b0863b",
+      "size": 374381,
+      "version": "3.5.10-r0"
     },
     {
       "arch": "aarch64",
@@ -3630,7 +3630,7 @@
     {
       "arch": "aarch64",
       "name": "libcrypto3",
-      "version": "3.5.9-r1"
+      "version": "3.5.10-r0"
     },
     {
       "arch": "aarch64",
@@ -4090,7 +4090,7 @@
     {
       "arch": "aarch64",
       "name": "libssl3",
-      "version": "3.5.9-r1"
+      "version": "3.5.10-r0"
     },
     {
       "arch": "aarch64",
@@ -4898,10 +4898,10 @@
     "font-noto-cjk=0_git20220127-r1",
     "font-noto=2026.11.01-r0",
     "gzip=1.14-r3",
-    "libcrypto3=3.5.9-r1",
+    "libcrypto3=3.5.10-r0",
     "libexpat=2.11.0-r0",
     "libreoffice=25.8.1.1-r5",
-    "libssl3=3.5.9-r1",
+    "libssl3=3.5.10-r0",
     "musl-utils=1.2.5-r24",
     "musl=1.2.5-r24",
     "poppler-utils=25.12.0-r0",

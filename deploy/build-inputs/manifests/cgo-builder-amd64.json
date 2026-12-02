@@ -52,6 +52,14 @@
     },
     {
       "arch": "x86_64",
+      "file": "libcrypto3-3.5.10-r0.apk",
+      "name": "libcrypto3",
+      "sha256": "4d83ddbbfb98473a7a203abcef0388a1ded210d9e08d9605cc3efb1f5904c817",
+      "size": 1981271,
+      "version": "3.5.10-r0"
+    },
+    {
+      "arch": "x86_64",
       "file": "libgcc-15.2.0-r5.apk",
       "name": "libgcc",
       "sha256": "393dcd32629f06d7d85409c272d142d0c082772d10b87ef55ee82f47de3be637",
@@ -73,6 +81,14 @@
       "sha256": "e7204aad00e31d544e0a34eac5a7eb7d3586d2b7b22afd6e5907189c4e0337cc",
       "size": 153729,
       "version": "15.2.0-r5"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libssl3-3.5.10-r0.apk",
+      "name": "libssl3",
+      "sha256": "f854b75592662f5cf4057386deda2af70b88cf24c688ab516c45bb08039534a4",
+      "size": 383411,
+      "version": "3.5.10-r0"
     },
     {
       "arch": "x86_64",
@@ -295,7 +311,7 @@
     {
       "arch": "x86_64",
       "name": "libcrypto3",
-      "version": "3.5.9-r0"
+      "version": "3.5.10-r0"
     },
     {
       "arch": "x86_64",
@@ -315,7 +331,7 @@
     {
       "arch": "x86_64",
       "name": "libssl3",
-      "version": "3.5.9-r0"
+      "version": "3.5.10-r0"
     },
     {
       "arch": "x86_64",
@@ -373,6 +389,8 @@
   "role": "cgo-builder",
   "roots": [
     "gcc=15.2.0-r5",
+    "libcrypto3=3.5.10-r0",
+    "libssl3=3.5.10-r0",
     "musl-dev=1.2.6-r3",
     "musl-utils=1.2.6-r3",
     "musl=1.2.6-r3",

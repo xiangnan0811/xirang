@@ -739,3 +739,14 @@ Core `rsync` 显式 root 从 `3.5.0-r0` 更新为 Alpine 3.23 的 `3.5.2-r1`，�
 [原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/46144546165) 在配方 `49525856a70c036a2f8f1adcff35c306d1873209` 上完成八个事务的签名验证、断网重放与安装后扫描。采用前验证 lock 的构建来源与该次工作流签名。Core 的显式根和 Worker 的传递项均安装 `libxml2=2.13.9-r2`，修复此前产品扫描阻断的 `2.13.9-r1`。两架构的基础镜像、安装器、可信密钥与安装前清单相同。
 
 软件源已下架的精确版本锁一并更新，两种运行时的 `libcrypto3` 和 `libssl3` 升至 `3.5.9-r1`，Expat 升至 `2.11.0-r0`，Worker 的 Zstd 升至 `1.6.0-r1`。实际重采还更新了两个 builder 和 Worker 的传递 `zstd-libs`、supercronic-builder 的传递 Expat，以及 Worker 的 `gnutls`、`libffi` 和 `mbedtls`。完整清单和 Worker 投影来自同一签名候选，Worker 工具链与 pipeline 身份随之更新。最终产品的双架构构建、扫描、闭包及签名包验证仍由产品 CI 执行。
+
+### Core 和 Worker 的 OpenSSL 安全更新
+
+[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/46802835795) 在提交
+`85de0c57a70341e956f462152fab61a47585e019` 上完成八个安装事务的签名验证、断网重放、扫描及锁签名。
+两架构的两个构建阶段用 `libcrypto3` 与 `libssl3` `3.5.10-r0` 替换基础镜像提供的 `3.5.9-r0`。
+Core 与 Worker 运行阶段将相同的两个库从 `3.5.9-r1` 升至 `3.5.10-r0`，修复
+[CVE-2026-107494](https://security.alpinelinux.org/vuln/CVE-2026-107494) 与
+[CVE-2026-124709](https://security.alpinelinux.org/vuln/CVE-2026-124709)。核对八份安装清单后确认，
+版本变化仅涉及这两个库，基础镜像、安装器和可信密钥均相同。Core 和启用的 Worker 须同源重建，
+配套更新各架构的最终闭包及授权签名制品。正式产品的镜像扫描和运行验证由产品 CI 执行。

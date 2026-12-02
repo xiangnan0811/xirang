@@ -1,7 +1,7 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:afa9bde5a6fbb4cde343cbec2d84b7b71849b4248fe188217e4395b1144117cf AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:5a5ae22ea8a348d9ada1b89fc05a75542e9e3eb79ed407fdd521c3754692dc5b AS supercronic-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:4ae3af9cf6ba17010668111e2e82a44aa8d27a944cbbfb292b28f040308ca8d8 AS core-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:94af02cbb9e3f6c55e2bd0aa5aa0579d7098da2bd30feade87ce3a46792b837b AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:1b5e887c65de84a7173c5776cb4f2b283112bf1f151fd3cbef9e133ac09c3de2 AS supercronic-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:2c60d9198580444abbdece3599ae88fecc71c4dd5f20fbdab4cf5eecf6c94d9b AS core-runtime-inputs
 
 FROM docker.io/linnea7171/xirang@sha256:3e4c9ad8b3fd601ce93e5a8f7a77a639efe8d7d36846846c5179f89175f89d86 AS web-builder
 
@@ -24,6 +24,8 @@ COPY backend/go.mod backend/go.sum ./
 RUN --network=none --mount=from=cgo-builder-inputs,source=/inputs,target=/build-inputs \
     sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- \
       gcc=15.2.0-r5 \
+      libcrypto3=3.5.10-r0 \
+      libssl3=3.5.10-r0 \
       musl-dev=1.2.6-r3 \
       musl-utils=1.2.6-r3 \
       musl=1.2.6-r3 \
@@ -50,6 +52,8 @@ ARG SUPERCRONIC_COMMIT=c14d35dd8bb0d34e984097d5613cef2eea4a675f
 RUN --network=none --mount=from=supercronic-builder-inputs,source=/inputs,target=/build-inputs \
     sh /build-inputs/install.sh supercronic-builder "$TARGETARCH" -- \
       git=2.54.1-r0 \
+      libcrypto3=3.5.10-r0 \
+      libssl3=3.5.10-r0 \
       musl-utils=1.2.6-r3 \
       musl=1.2.6-r3 \
       zlib=1.4-r0
@@ -74,9 +78,9 @@ RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/build
       brotli-libs=1.2.1-r0 \
       c-ares=1.34.9-r0 \
       curl=8.23.0-r0 \
-      libcrypto3=3.5.9-r1 \
+      libcrypto3=3.5.10-r0 \
       libexpat=2.11.0-r0 \
-      libssl3=3.5.9-r1 \
+      libssl3=3.5.10-r0 \
       libuuid=2.41.6-r1 \
       libxml2=2.13.9-r2 \
       libxslt=1.1.43-r4 \
