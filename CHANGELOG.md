@@ -2,14 +2,30 @@
 
 ## Unreleased
 
+## [0.75.1](https://github.com/xiangnan0811/xirang/compare/v0.75.0...v0.75.1) (2026-12-02)
+
+
+### 🐛 Bug Fixes
+
+* **backend:** 修复多来源预检的绑定 SSH 密钥加载 ([#769](https://github.com/xiangnan0811/xirang/issues/769)) ([a308caa](https://github.com/xiangnan0811/xirang/commit/a308caa495121acd73dc9293ce1812f809bdefd1))
+* **deps:** 更新 minimatch 和 OpenSSL 安全依赖 ([#766](https://github.com/xiangnan0811/xirang/issues/766)) ([bd835ea](https://github.com/xiangnan0811/xirang/commit/bd835ea450a63dddf93504ad36265151624440f6))
+
+### 多来源备份预检
+
+- 使用已有 SSH 密钥的节点现在可以用其绑定密钥执行多来源任务的「检查来源」。此前预检遗漏了绑定密钥，导致远端文件和数据库来源可能显示「不可访问或不可读」。检查仍遵守密钥使用范围及 SSH 主机指纹校验。
+
+### 升级与回退
+
+- 换版前等待在途预检结束，保全数据库、配置和匹配密钥。替换为新版 Core 后，保留现有节点及来源配置并重新发起检查。升级自 v0.75.0 无需数据库迁移。回退至 v0.75.0 会恢复原预检故障。
+
 ### 开发工具链安全更新
 
 - lint 工具链的 `minimatch` 由 11.0.1 升至 11.0.10，修复 [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw) 和 [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)。按新锁文件重新安装并重启相关工具进程后生效。此次无需数据库迁移，使用旧锁重新安装会恢复旧工具链风险。
 
 ### 镜像安全更新
 
-- `libcrypto3` 与 `libssl3` 更新至 `3.5.10-r0`，修复 [CVE-2026-107494](https://security.alpinelinux.org/vuln/CVE-2026-107494) 和 [CVE-2026-124709](https://security.alpinelinux.org/vuln/CVE-2026-124709)。两架构的 Core、Worker 及相关构建阶段使用同一补丁版本。
-- 升级前保全数据库、配置、匹配密钥和备份，等待旧进程中的任务结束，再替换 Core 镜像。启用了 Worker 的部署还须配套更新同源 Worker、匹配架构的闭包、授权签名 bundle 和 proof。此次无需数据库迁移。回退须恢复版本匹配的镜像及制品，旧镜像会恢复这些已知漏洞。
+- `libcrypto3` 与 `libssl3` 更新至 `3.5.10-r0`，修复 [CVE-2026-107494](https://security.alpinelinux.org/vuln/CVE-2026-107494) 和 [CVE-2026-124709](https://security.alpinelinux.org/vuln/CVE-2026-124709)。amd64 和 arm64 的 Alpine 3.23 Core／Worker 运行阶段与 Alpine 3.24 CGO／supercronic 构建阶段均使用该版本。
+- 升级前保全数据库、配置、匹配密钥和备份，等待旧进程中的任务结束，再替换 Core 镜像。Worker 为可选功能，默认关闭且尚未正式可用。已启用 Worker 的部署须从同一发行版本源码在本地重建 Worker，配套更新目标架构的最终运行时闭包、授权签名 bundle 和 proof。此次无需数据库迁移。回退须恢复版本匹配的镜像及制品，旧镜像会恢复这些已知漏洞。
 
 ## [0.75.0](https://github.com/xiangnan0811/xirang/compare/v0.74.8...v0.75.0) (2026-12-01)
 
