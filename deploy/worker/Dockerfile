@@ -1,6 +1,6 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:afa9bde5a6fbb4cde343cbec2d84b7b71849b4248fe188217e4395b1144117cf AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:cb232b0332e9e00794c7e4d4fb20214c9e390e2f9b8d57d520fa4c5543b93b34 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:94af02cbb9e3f6c55e2bd0aa5aa0579d7098da2bd30feade87ce3a46792b837b AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:e8471980417258603eeb0ec814911c711b36478c44712a434e4b65d2cacdc296 AS worker-runtime-inputs
 
 # Retained golang:1.27.4-alpine3.24 platform images; upstream identities are in the lock.
 FROM docker.io/linnea7171/xirang@sha256:adf296efebd945f153f77f6fe1b7806be3f50f09c7edbc4f815deb8cb1932da4 AS worker-builder
@@ -13,6 +13,8 @@ COPY backend/go.mod backend/go.sum ./
 RUN --network=none --mount=from=cgo-builder-inputs,source=/inputs,target=/build-inputs \
     sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- \
       gcc=15.2.0-r5 \
+      libcrypto3=3.5.10-r0 \
+      libssl3=3.5.10-r0 \
       musl-dev=1.2.6-r3 \
       musl-utils=1.2.6-r3 \
       musl=1.2.6-r3 \
@@ -44,10 +46,10 @@ RUN --network=none --mount=from=worker-runtime-inputs,source=/inputs,target=/bui
       font-noto-cjk=0_git20220127-r1 \
       font-noto=2026.11.01-r0 \
       gzip=1.14-r3 \
-      libcrypto3=3.5.9-r1 \
+      libcrypto3=3.5.10-r0 \
       libexpat=2.11.0-r0 \
       libreoffice=25.8.1.1-r5 \
-      libssl3=3.5.9-r1 \
+      libssl3=3.5.10-r0 \
       musl-utils=1.2.5-r24 \
       musl=1.2.5-r24 \
       poppler-utils=25.12.0-r0 \

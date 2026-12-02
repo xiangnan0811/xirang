@@ -30,17 +30,17 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 INPUT_DIR = ROOT / "web" / "dependency-patches"
 ADVISORY = "GHSA-g3hv-75wg-m249"
-REVISION = 1
+REVISION = 2
 PREFIX = "lint-dependency-patches: "
-BANNER = "/* Xirang local modification: minimatch 11.0.1 migration; see XIRANG-MODIFICATIONS.txt. */\n"
 NOTICE = "XIRANG-MODIFICATIONS.txt"
 
 MATCHER = {
     "name": "minimatch",
-    "version": "11.0.1",
-    "url": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.1.tgz",
-    "integrity": "sha512-t+Vn6DX4wPCxS23y03C0uhF7S1jpi1GfqPrnlEipCJaA2ykiNbMkVlDutZtmvLfRcUN6R8AYVlzTsQrT4RZoLQ==",
+    "version": "11.0.10",
+    "url": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.10.tgz",
+    "integrity": "sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==",
 }
+BANNER = f"/* Xirang local modification: minimatch {MATCHER['version']} migration; see XIRANG-MODIFICATIONS.txt. */\n"
 
 # A new upstream version or patch revision requires a fresh source and recipe review.
 PACKAGES = {
@@ -48,7 +48,7 @@ PACKAGES = {
         "version": "9.39.4",
         "url": "https://registry.npmjs.org/eslint/-/eslint-9.39.4.tgz",
         "integrity": "sha512-XoMjdBOwe/esVgEvLmNsD3IRHkm7fbKIUGvrleloJXUZgDHig2IPWNniv+GwjyJXzuNqVjlr5+4yVUZjycJwfQ==",
-        "artifact": "eslint-9.39.4-xirang-minimatch11-r1.tgz",
+        "artifact": "eslint-9.39.4-xirang-minimatch11-r2.tgz",
         "license": "MIT",
         "minimatch": "^3.1.5",
         "recipe": {},
@@ -57,7 +57,7 @@ PACKAGES = {
         "version": "0.21.2",
         "url": "https://registry.npmjs.org/@eslint/config-array/-/config-array-0.21.2.tgz",
         "integrity": "sha512-nJl2KGTlrf9GjLimgIru+V/mzgSK0ABCDQRvxw5BjURL7WfH5uoWmizbH7QB6MmnMBd8cIC9uceWnezL1VZWWw==",
-        "artifact": "eslint-config-array-0.21.2-xirang-minimatch11-r1.tgz",
+        "artifact": "eslint-config-array-0.21.2-xirang-minimatch11-r2.tgz",
         "license": "Apache-2.0",
         "minimatch": "^3.1.5",
         "recipe": {
@@ -71,7 +71,7 @@ PACKAGES = {
         "version": "3.3.7",
         "url": "https://registry.npmjs.org/@eslint/eslintrc/-/eslintrc-3.3.7.tgz",
         "integrity": "sha512-F42g89Qd5oAWtp0k0nnSrjziAKza7w8SVT4mStc18LZMaRb4J1HQAHLCalEtDCxrTuksx7NU9qsmeLwpOfPqWw==",
-        "artifact": "eslint-eslintrc-3.3.7-xirang-minimatch11-r1.tgz",
+        "artifact": "eslint-eslintrc-3.3.7-xirang-minimatch11-r2.tgz",
         "license": "MIT",
         "minimatch": "^3.1.5",
         "recipe": {"lib/config-array/override-tester.js": 1},
@@ -80,7 +80,7 @@ PACKAGES = {
         "version": "6.10.2",
         "url": "https://registry.npmjs.org/eslint-plugin-jsx-a11y/-/eslint-plugin-jsx-a11y-6.10.2.tgz",
         "integrity": "sha512-scB3nz4WmG75pV8+3eRUQOHZlNSUhFNq37xnpgRkCCELU3XMvXAxLk1eqWWyE22Ki4Q01Fnsw9BA3cJHDPgn2Q==",
-        "artifact": "eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r1.tgz",
+        "artifact": "eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r2.tgz",
         "license": "MIT",
         "minimatch": "^3.1.2",
         "recipe": {
@@ -92,7 +92,7 @@ PACKAGES = {
         "version": "8.72.2",
         "url": "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.72.2.tgz",
         "integrity": "sha512-pQEGqIK/cqEvKivVWaFLYpe7XYejFxfuAOi4mu1oAWFvIo36aRHI9esRFTUxcIy/z8N482RJyH+LpZB0ZIU7Ow==",
-        "artifact": "typescript-eslint-typescript-estree-8.72.2-xirang-minimatch11-r1.tgz",
+        "artifact": "typescript-eslint-typescript-estree-8.72.2-xirang-minimatch11-r2.tgz",
         "license": "MIT",
         "minimatch": "^10.2.2",
         "recipe": {},
@@ -140,7 +140,7 @@ def version_is_one(value):
 
 def validate_sources(value):
     object_fields(value, ("schemaVersion", "revision", "advisory", "matcher", "packages"), "sources")
-    require(version_is_one(value["schemaVersion"]) and version_is_one(value["revision"])
+    require(version_is_one(value["schemaVersion"]) and type(value["revision"]) is int and value["revision"] == REVISION
             and value["advisory"] == ADVISORY, "unsupported sources schema or revision")
     require(value["matcher"] == MATCHER, "unexpected minimatch source")
     require(isinstance(value["packages"], list), "sources packages must be an array")
@@ -436,8 +436,9 @@ def write_work_tree(work_fd, base, files, directories):
 
 def notice_for(source, changed_paths):
     lines = [
-        "Xirang local dependency modification, revision 1",
-        f"Advisory: {ADVISORY}",
+        f"Xirang local dependency modification, revision {REVISION}",
+        f"Migration advisory: {ADVISORY}",
+        "Matcher update advisories: GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4",
         f"Upstream package: {source['name']}@{source['version']}",
         f"Upstream URL: {source['url']}",
         f"Upstream integrity: {source['integrity']}",
@@ -448,8 +449,8 @@ def notice_for(source, changed_paths):
     lines.extend(f"  {path}" for path in sorted(changed_paths))
     lines.extend([
         "",
-        "The declared minimatch dependency is 11.0.1. Changed imports and types use",
-        "its public API and types; matching follows minimatch 11.0.1 semantics.",
+        f"The declared minimatch dependency is {MATCHER['version']}. Changed imports and types use",
+        f"its public API and types; matching follows minimatch {MATCHER['version']} semantics.",
         "Older minimatch APIs and matching behavior are not emulated. Compatibility",
         "is assessed against this repository's actual consumers and configurations.",
     ])
@@ -630,7 +631,7 @@ def build(work_path, out_path, replace):
                     source = MATCHER if name == MATCHER["name"] else sources[name]
                     data, files, directories, _ = inputs[name]
                     download_name = source["url"].rsplit("/", 1)[-1]
-                    identity = ("minimatch-11.0.1" if name == MATCHER["name"]
+                    identity = (f"{MATCHER['name']}-{MATCHER['version']}" if name == MATCHER["name"]
                                 else source["artifact"][:-4])
                     write_work_file(work_fd, "downloads/" + download_name, data)
                     write_work_tree(work_fd, "trees/" + identity + "/upstream/package", files, directories)

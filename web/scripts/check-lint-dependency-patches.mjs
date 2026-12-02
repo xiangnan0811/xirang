@@ -6,18 +6,19 @@ import { fileURLToPath } from "node:url";
 
 const PREFIX = "lint-dependency-patches: ";
 const ADVISORY = "GHSA-g3hv-75wg-m249";
+const REVISION = 2;
 const MATCHER = {
   name: "minimatch",
-  version: "11.0.1",
-  url: "https://registry.npmjs.org/minimatch/-/minimatch-11.0.1.tgz",
-  integrity: "sha512-t+Vn6DX4wPCxS23y03C0uhF7S1jpi1GfqPrnlEipCJaA2ykiNbMkVlDutZtmvLfRcUN6R8AYVlzTsQrT4RZoLQ==",
+  version: "11.0.10",
+  url: "https://registry.npmjs.org/minimatch/-/minimatch-11.0.10.tgz",
+  integrity: "sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==",
 };
 const PACKAGES = {
   eslint: {
     version: "9.39.4",
     url: "https://registry.npmjs.org/eslint/-/eslint-9.39.4.tgz",
     integrity: "sha512-XoMjdBOwe/esVgEvLmNsD3IRHkm7fbKIUGvrleloJXUZgDHig2IPWNniv+GwjyJXzuNqVjlr5+4yVUZjycJwfQ==",
-    artifact: "eslint-9.39.4-xirang-minimatch11-r1.tgz",
+    artifact: "eslint-9.39.4-xirang-minimatch11-r2.tgz",
     license: "MIT",
     recipe: {},
   },
@@ -25,7 +26,7 @@ const PACKAGES = {
     version: "0.21.2",
     url: "https://registry.npmjs.org/@eslint/config-array/-/config-array-0.21.2.tgz",
     integrity: "sha512-nJl2KGTlrf9GjLimgIru+V/mzgSK0ABCDQRvxw5BjURL7WfH5uoWmizbH7QB6MmnMBd8cIC9uceWnezL1VZWWw==",
-    artifact: "eslint-config-array-0.21.2-xirang-minimatch11-r1.tgz",
+    artifact: "eslint-config-array-0.21.2-xirang-minimatch11-r2.tgz",
     license: "Apache-2.0",
     recipe: {
       "dist/esm/index.js": 3,
@@ -38,7 +39,7 @@ const PACKAGES = {
     version: "3.3.7",
     url: "https://registry.npmjs.org/@eslint/eslintrc/-/eslintrc-3.3.7.tgz",
     integrity: "sha512-F42g89Qd5oAWtp0k0nnSrjziAKza7w8SVT4mStc18LZMaRb4J1HQAHLCalEtDCxrTuksx7NU9qsmeLwpOfPqWw==",
-    artifact: "eslint-eslintrc-3.3.7-xirang-minimatch11-r1.tgz",
+    artifact: "eslint-eslintrc-3.3.7-xirang-minimatch11-r2.tgz",
     license: "MIT",
     recipe: { "lib/config-array/override-tester.js": 1 },
   },
@@ -46,7 +47,7 @@ const PACKAGES = {
     version: "6.10.2",
     url: "https://registry.npmjs.org/eslint-plugin-jsx-a11y/-/eslint-plugin-jsx-a11y-6.10.2.tgz",
     integrity: "sha512-scB3nz4WmG75pV8+3eRUQOHZlNSUhFNq37xnpgRkCCELU3XMvXAxLk1eqWWyE22Ki4Q01Fnsw9BA3cJHDPgn2Q==",
-    artifact: "eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r1.tgz",
+    artifact: "eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r2.tgz",
     license: "MIT",
     recipe: {
       "lib/util/mayContainChildComponent.js": 3,
@@ -57,7 +58,7 @@ const PACKAGES = {
     version: "8.72.2",
     url: "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.72.2.tgz",
     integrity: "sha512-pQEGqIK/cqEvKivVWaFLYpe7XYejFxfuAOi4mu1oAWFvIo36aRHI9esRFTUxcIy/z8N482RJyH+LpZB0ZIU7Ow==",
-    artifact: "typescript-eslint-typescript-estree-8.72.2-xirang-minimatch11-r1.tgz",
+    artifact: "typescript-eslint-typescript-estree-8.72.2-xirang-minimatch11-r2.tgz",
     license: "MIT",
     recipe: {},
   },
@@ -232,7 +233,7 @@ function sameFields(actual, expected, label) {
 
 function validateSources(source) {
   fields(source, ["schemaVersion", "revision", "advisory", "matcher", "packages"], "sources");
-  requireCondition(source.schemaVersion === 1 && source.revision === 1 && source.advisory === ADVISORY,
+  requireCondition(source.schemaVersion === 1 && source.revision === REVISION && source.advisory === ADVISORY,
     "unsupported sources schema or revision");
   sameFields(source.matcher, MATCHER, "sources.matcher");
   requireCondition(Array.isArray(source.packages), "sources.packages must be an array");
@@ -312,7 +313,7 @@ function validateFileIndex(list, label) {
 
 function validateManifest(manifest, sources, sourceBytes, recipeBytes) {
   fields(manifest, ["schemaVersion", "revision", "advisory", "sourcesSha256", "recipesSha256", "buildToolchain", "matcher", "packages"], "manifest");
-  requireCondition(manifest.schemaVersion === 1 && manifest.revision === 1 && manifest.advisory === ADVISORY,
+  requireCondition(manifest.schemaVersion === 1 && manifest.revision === REVISION && manifest.advisory === ADVISORY,
     "unsupported manifest schema or revision");
   requireCondition(manifest.sourcesSha256 === hash(sourceBytes) && manifest.recipesSha256 === hash(recipeBytes),
     "sources or recipes hash differs from manifest");
@@ -357,7 +358,7 @@ function validatePatchedPackage(pkg, name, label) {
   const source = PACKAGES[name];
   requireCondition(isObject(pkg) && pkg.name === name && pkg.version === source.version &&
     isObject(pkg.dependencies) && pkg.dependencies.minimatch === MATCHER.version, `${label}: unexpected identity or minimatch dependency`);
-  sameFields(pkg["x-xirang-patch"], { revision: 1, advisory: ADVISORY, upstreamVersion: source.version }, `${label} patch marker`);
+  sameFields(pkg["x-xirang-patch"], { revision: REVISION, advisory: ADVISORY, upstreamVersion: source.version }, `${label} patch marker`);
 }
 
 function packageNameFromPath(relative) {

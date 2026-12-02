@@ -138,8 +138,10 @@ MSW 的测试使用 `msw/node`；其 CLI 的 Inquirer 传递链中，新版 `@in
 
 ### lint 依赖的本地可重复修补
 
-针对 [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249)，
-五个固定父包通过根 `devDependencies` 的本地 tarball 声明使用官方 minimatch 11.0.1：
+五个固定父包通过根 `devDependencies` 的本地 tarball 声明使用官方 minimatch 11.0.10。
+本地归档修订 `r2` 延续 [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249)
+的兼容修补，并修复 [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)
+与 [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)。受影响的父包如下。
 ESLint 9.39.4、config-array 0.21.2、eslintrc 3.3.7、jsx-a11y 6.10.2 和
 typescript-estree 8.72.2。三个 scoped 父包的 override 引用同名根声明；保留真实
 上游 name/version、许可证和其他包语义，不依赖安装后修改器或 matcher 兼容层。
@@ -173,7 +175,8 @@ config-array 的 matcher 类型采用 v11 公开接口；匹配语义也按 v11�
 必需清单、锁文件和归档，不是完整安装验收。完整门禁仍包含 Node20 干净安装、所有开发依赖
 moderate 审计、原 lint 文件集合、ESM/CJS、类型声明、可访问性及 project service 消费者回归。
 上游完整修复可用后，通过同样审计与消费者验收移除本地包和已无调用方的专用生成／校验逻辑。
-本修复不改变运行时配置或数据库；回退旧依赖图会恢复工具链漏洞风险。
+按新锁文件重新安装依赖并重启 lint 或构建进程后生效。此次无需运行时配置变更或数据库迁移，
+使用旧锁重新安装会恢复旧工具链的漏洞风险。
 
 ### Picomatch 的受限本地安全修补
 
@@ -736,3 +739,14 @@ Core `rsync` 显式 root 从 `3.5.0-r0` 更新为 Alpine 3.23 的 `3.5.2-r1`，�
 [原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/46144546165) 在配方 `49525856a70c036a2f8f1adcff35c306d1873209` 上完成八个事务的签名验证、断网重放与安装后扫描。采用前验证 lock 的构建来源与该次工作流签名。Core 的显式根和 Worker 的传递项均安装 `libxml2=2.13.9-r2`，修复此前产品扫描阻断的 `2.13.9-r1`。两架构的基础镜像、安装器、可信密钥与安装前清单相同。
 
 软件源已下架的精确版本锁一并更新，两种运行时的 `libcrypto3` 和 `libssl3` 升至 `3.5.9-r1`，Expat 升至 `2.11.0-r0`，Worker 的 Zstd 升至 `1.6.0-r1`。实际重采还更新了两个 builder 和 Worker 的传递 `zstd-libs`、supercronic-builder 的传递 Expat，以及 Worker 的 `gnutls`、`libffi` 和 `mbedtls`。完整清单和 Worker 投影来自同一签名候选，Worker 工具链与 pipeline 身份随之更新。最终产品的双架构构建、扫描、闭包及签名包验证仍由产品 CI 执行。
+
+### Core 和 Worker 的 OpenSSL 安全更新
+
+[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/46802835795) 在提交
+`85de0c57a70341e956f462152fab61a47585e019` 上完成八个安装事务的签名验证、断网重放、扫描及锁签名。
+两架构的两个构建阶段用 `libcrypto3` 与 `libssl3` `3.5.10-r0` 替换基础镜像提供的 `3.5.9-r0`。
+Core 与 Worker 运行阶段将相同的两个库从 `3.5.9-r1` 升至 `3.5.10-r0`，修复
+[CVE-2026-107494](https://security.alpinelinux.org/vuln/CVE-2026-107494) 与
+[CVE-2026-124709](https://security.alpinelinux.org/vuln/CVE-2026-124709)。核对八份安装清单后确认，
+版本变化仅涉及这两个库，基础镜像、安装器和可信密钥均相同。Core 和启用的 Worker 须同源重建，
+配套更新各架构的最终闭包及授权签名制品。正式产品的镜像扫描和运行验证由产品 CI 执行。

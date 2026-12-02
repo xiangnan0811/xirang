@@ -268,6 +268,12 @@ Worker 保持可选、本地构建且不发布公共镜像。启用能力与安�
 
 共享加密库补丁不改变 BuilderBase 或运行接口，但必须同步两个镜像与生产工具链 inventory；工具链和 pipeline 指纹按新 inventory 派生。两架构运行时闭包及签名运行包须按新源码重新生成，并保持 Core/Worker 一致，不能手改摘要或把旧闭包声明为新包版本。
 
+Alpine 3.24 的 CGO 和 supercronic 构建阶段、Alpine 3.23 的 Core 和 Worker 运行阶段均固定
+`libcrypto3=3.5.10-r0` 与 `libssl3=3.5.10-r0`，修复 CVE-2026-107494 和 CVE-2026-124709。
+换版前保全数据库、配置、匹配密钥和备份，排空旧进程在途工作。启用了 Worker 的环境须更新
+同源 Core／Worker、两架构最终闭包及授权签名 bundle 和 proof。此次无需新增配置或数据库迁移。
+回退须恢复版本匹配的镜像及制品，旧镜像会恢复上述漏洞。
+
 Core 的 `tzdata` 锁定更新仅影响 All-in-One 时区数据库；Worker 未安装独立
 tzdata 包，不因此改变工具链 inventory。更新后须重新构建 Core，并复核受规则
 变化地区的本地调度时间；既有 UTC 时刻不做数据迁移。

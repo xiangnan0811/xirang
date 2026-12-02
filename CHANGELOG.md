@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### 开发工具链安全更新
+
+- lint 工具链的 `minimatch` 由 11.0.1 升至 11.0.10，修复 [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw) 和 [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)。按新锁文件重新安装并重启相关工具进程后生效。此次无需数据库迁移，使用旧锁重新安装会恢复旧工具链风险。
+
+### 镜像安全更新
+
+- `libcrypto3` 与 `libssl3` 更新至 `3.5.10-r0`，修复 [CVE-2026-107494](https://security.alpinelinux.org/vuln/CVE-2026-107494) 和 [CVE-2026-124709](https://security.alpinelinux.org/vuln/CVE-2026-124709)。两架构的 Core、Worker 及相关构建阶段使用同一补丁版本。
+- 升级前保全数据库、配置、匹配密钥和备份，等待旧进程中的任务结束，再替换 Core 镜像。启用了 Worker 的部署还须配套更新同源 Worker、匹配架构的闭包、授权签名 bundle 和 proof。此次无需数据库迁移。回退须恢复版本匹配的镜像及制品，旧镜像会恢复这些已知漏洞。
+
 ## [0.75.0](https://github.com/xiangnan0811/xirang/compare/v0.74.8...v0.75.0) (2026-12-01)
 
 
