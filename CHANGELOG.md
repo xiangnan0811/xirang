@@ -11,6 +11,14 @@
 - `libcrypto3` 与 `libssl3` 更新至 `3.5.10-r0`，修复 [CVE-2026-107494](https://security.alpinelinux.org/vuln/CVE-2026-107494) 和 [CVE-2026-124709](https://security.alpinelinux.org/vuln/CVE-2026-124709)。两架构的 Core、Worker 及相关构建阶段使用同一补丁版本。
 - 升级前保全数据库、配置、匹配密钥和备份，等待旧进程中的任务结束，再替换 Core 镜像。启用了 Worker 的部署还须配套更新同源 Worker、匹配架构的闭包、授权签名 bundle 和 proof。此次无需数据库迁移。回退须恢复版本匹配的镜像及制品，旧镜像会恢复这些已知漏洞。
 
+## [0.75.1](https://github.com/xiangnan0811/xirang/compare/v0.75.0...v0.75.1) (2026-12-02)
+
+
+### 🐛 Bug Fixes
+
+* **backend:** 修复多来源预检的绑定 SSH 密钥加载 ([#769](https://github.com/xiangnan0811/xirang/issues/769)) ([a308caa](https://github.com/xiangnan0811/xirang/commit/a308caa495121acd73dc9293ce1812f809bdefd1))
+* **deps:** 更新 minimatch 和 OpenSSL 安全依赖 ([#766](https://github.com/xiangnan0811/xirang/issues/766)) ([bd835ea](https://github.com/xiangnan0811/xirang/commit/bd835ea450a63dddf93504ad36265151624440f6))
+
 ## [0.75.0](https://github.com/xiangnan0811/xirang/compare/v0.74.8...v0.75.0) (2026-12-01)
 
 
