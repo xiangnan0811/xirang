@@ -1,8 +1,9 @@
 --- package/XIRANG-MODIFICATIONS.txt
 +++ package/XIRANG-MODIFICATIONS.txt
-@@ -0,0 +1,19 @@
-+Xirang local dependency modification, revision 1
-+Advisory: GHSA-g3hv-75wg-m249
+@@ -0,0 +1,20 @@
++Xirang local dependency modification, revision 2
++Migration advisory: GHSA-g3hv-75wg-m249
++Matcher update advisories: GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4
 +Upstream package: @eslint/config-array@0.21.2
 +Upstream URL: https://registry.npmjs.org/@eslint/config-array/-/config-array-0.21.2.tgz
 +Upstream integrity: sha512-nJl2KGTlrf9GjLimgIru+V/mzgSK0ABCDQRvxw5BjURL7WfH5uoWmizbH7QB6MmnMBd8cIC9uceWnezL1VZWWw==
@@ -16,14 +17,14 @@
 +  dist/esm/index.js
 +  package.json
 +
-+The declared minimatch dependency is 11.0.1. Changed imports and types use
-+its public API and types; matching follows minimatch 11.0.1 semantics.
++The declared minimatch dependency is 11.0.10. Changed imports and types use
++its public API and types; matching follows minimatch 11.0.10 semantics.
 +Older minimatch APIs and matching behavior are not emulated. Compatibility
 +is assessed against this repository's actual consumers and configurations.
 --- package/dist/cjs/index.cjs
 +++ package/dist/cjs/index.cjs
 @@ -1,3 +1,4 @@
-+/* Xirang local modification: minimatch 11.0.1 migration; see XIRANG-MODIFICATIONS.txt. */
++/* Xirang local modification: minimatch 11.0.10 migration; see XIRANG-MODIFICATIONS.txt. */
  'use strict';
 
  var posixPath = require('./std__path/posix.cjs');
@@ -42,7 +43,7 @@
 --- package/dist/cjs/index.d.cts
 +++ package/dist/cjs/index.d.cts
 @@ -1,9 +1,10 @@
-+/* Xirang local modification: minimatch 11.0.1 migration; see XIRANG-MODIFICATIONS.txt. */
++/* Xirang local modification: minimatch 11.0.10 migration; see XIRANG-MODIFICATIONS.txt. */
  export { ObjectSchema } from "@eslint/object-schema";
  export type PropertyDefinition = $eslintobjectschema.PropertyDefinition;
  export type ObjectDefinition = $eslintobjectschema.ObjectDefinition;
@@ -63,7 +64,7 @@
 --- package/dist/esm/index.d.ts
 +++ package/dist/esm/index.d.ts
 @@ -1,9 +1,10 @@
-+/* Xirang local modification: minimatch 11.0.1 migration; see XIRANG-MODIFICATIONS.txt. */
++/* Xirang local modification: minimatch 11.0.10 migration; see XIRANG-MODIFICATIONS.txt. */
  export { ObjectSchema } from "@eslint/object-schema";
  export type PropertyDefinition = $eslintobjectschema.PropertyDefinition;
  export type ObjectDefinition = $eslintobjectschema.ObjectDefinition;
@@ -84,7 +85,7 @@
 --- package/dist/esm/index.js
 +++ package/dist/esm/index.js
 @@ -1,7 +1,8 @@
-+/* Xirang local modification: minimatch 11.0.1 migration; see XIRANG-MODIFICATIONS.txt. */
++/* Xirang local modification: minimatch 11.0.10 migration; see XIRANG-MODIFICATIONS.txt. */
  // @ts-self-types="./index.d.ts"
  import * as posixPath from './std__path/posix.js';
  import * as windowsPath from './std__path/windows.js';
@@ -120,7 +121,7 @@
      "@eslint/object-schema": "^2.1.7",
      "debug": "^4.3.1",
 -    "minimatch": "^3.1.5"
-+    "minimatch": "11.0.1"
++    "minimatch": "11.0.10"
    },
    "devDependencies": {
      "@jsr/std__path": "^1.0.4",
@@ -130,7 +131,7 @@
      "node": "^18.18.0 || ^20.9.0 || >=21.1.0"
 +  },
 +  "x-xirang-patch": {
-+    "revision": 1,
++    "revision": 2,
 +    "advisory": "GHSA-g3hv-75wg-m249",
 +    "upstreamVersion": "0.21.2"
    }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 开发工具链安全更新
+
+- lint 工具链的 `minimatch` 由 11.0.1 升至 11.0.10，修复 [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw) 和 [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)。按新锁文件重新安装并重启相关工具进程后生效。此次无需数据库迁移，使用旧锁重新安装会恢复旧工具链风险。
+
 ## [0.75.0](https://github.com/xiangnan0811/xirang/compare/v0.74.8...v0.75.0) (2026-12-01)
 
 

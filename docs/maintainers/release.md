@@ -245,6 +245,9 @@ hooks、同候选独审、完整 required CI、PR／合并后 main 各自源码�
 及适用 Release PR 各自的源码／签名证据和当前资格。工具链修复和 CI 签名 fixture
 不能代替正式镜像验收或生产部署证明。
 
+lint 工具链的 minimatch 11.0.1 升至 11.0.10 后，开发与构建环境须按新锁文件重新安装并重启相关进程。
+发行说明保留两项公告、旧锁回退风险以及无需数据库迁移的边界。此依赖仅用于开发与构建工具链。
+
 退役 snapshot 消费者与旧 indexer 的清理说明须区分代码删除和数据处置：兼容读取仍返回 410，live restore 门控、历史表及已发布迁移保留，旧 `SNAPSHOT_INDEX_MAX_SECONDS` 不再有消费者；不得把清理写成新增恢复能力、历史数据销毁或撤销既有迁移限制。纯 `refactor` 按现行提交语义处理，没有正式 release 时将说明留在 `Unreleased`，待实际发行再归入目标版本。
 
 保留策略与删除安全的入口回归迁移按 `test` 语义处理：真实 Coordinator、注册删除 adapter 与分页选择验收替换旧 helper 覆盖，不代表新增保留规则、删除权限或远端 Provider 能力。无 API、配置或 schema migration；保留既有版本的密钥、持久格式及降级限制。未生成正式 release 时，说明保留在 `Unreleased`，并核对同 SHA CI 与 Release Please；不要求为测试迁移单独生成镜像，也不将受控本地烟测记为 AWS live 或生产部署。

@@ -138,8 +138,10 @@ MSW 的测试使用 `msw/node`；其 CLI 的 Inquirer 传递链中，新版 `@in
 
 ### lint 依赖的本地可重复修补
 
-针对 [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249)，
-五个固定父包通过根 `devDependencies` 的本地 tarball 声明使用官方 minimatch 11.0.1：
+五个固定父包通过根 `devDependencies` 的本地 tarball 声明使用官方 minimatch 11.0.10。
+本地归档修订 `r2` 延续 [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249)
+的兼容修补，并修复 [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)
+与 [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)。受影响的父包如下。
 ESLint 9.39.4、config-array 0.21.2、eslintrc 3.3.7、jsx-a11y 6.10.2 和
 typescript-estree 8.72.2。三个 scoped 父包的 override 引用同名根声明；保留真实
 上游 name/version、许可证和其他包语义，不依赖安装后修改器或 matcher 兼容层。
@@ -173,7 +175,8 @@ config-array 的 matcher 类型采用 v11 公开接口；匹配语义也按 v11�
 必需清单、锁文件和归档，不是完整安装验收。完整门禁仍包含 Node20 干净安装、所有开发依赖
 moderate 审计、原 lint 文件集合、ESM/CJS、类型声明、可访问性及 project service 消费者回归。
 上游完整修复可用后，通过同样审计与消费者验收移除本地包和已无调用方的专用生成／校验逻辑。
-本修复不改变运行时配置或数据库；回退旧依赖图会恢复工具链漏洞风险。
+按新锁文件重新安装依赖并重启 lint 或构建进程后生效。此次无需运行时配置变更或数据库迁移，
+使用旧锁重新安装会恢复旧工具链的漏洞风险。
 
 ### Picomatch 的受限本地安全修补
 
