@@ -257,6 +257,8 @@ v0.75.1 的多来源预检、minimatch 与 OpenSSL 说明归档于 [CHANGELOG](.
 Core 换版后重新执行「检查来源」即可使用节点现有的绑定密钥。换版前排空在途预检，保留数据库、配置和匹配密钥。
 从 v0.75.0 升级无需迁移。回退至 v0.75.0 会恢复原预检故障。
 
+v0.75.2 的多来源备份文件预览修复和升级边界见 [CHANGELOG](../../CHANGELOG.md) 对应版本节。发行 PR 和公开 Release 须保留该节的预览行为、在途请求排空、已有恢复点的验收方式，以及无新增数据库迁移和回退后可能重现超时的说明。
+
 退役 snapshot 消费者与旧 indexer 的清理说明须区分代码删除和数据处置：兼容读取仍返回 410，live restore 门控、历史表及已发布迁移保留，旧 `SNAPSHOT_INDEX_MAX_SECONDS` 不再有消费者；不得把清理写成新增恢复能力、历史数据销毁或撤销既有迁移限制。纯 `refactor` 按现行提交语义处理，没有正式 release 时将说明留在 `Unreleased`，待实际发行再归入目标版本。
 
 保留策略与删除安全的入口回归迁移按 `test` 语义处理：真实 Coordinator、注册删除 adapter 与分页选择验收替换旧 helper 覆盖，不代表新增保留规则、删除权限或远端 Provider 能力。无 API、配置或 schema migration；保留既有版本的密钥、持久格式及降级限制。未生成正式 release 时，说明保留在 `Unreleased`，并核对同 SHA CI 与 Release Please；不要求为测试迁移单独生成镜像，也不将受控本地烟测记为 AWS live 或生产部署。

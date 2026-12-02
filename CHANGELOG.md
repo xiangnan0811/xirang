@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## [0.75.2](https://github.com/xiangnan0811/xirang/compare/v0.75.1...v0.75.2) (2026-12-02)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复多来源备份文件预览超时 ([#770](https://github.com/xiangnan0811/xirang/issues/770)) ([72af97b](https://github.com/xiangnan0811/xirang/commit/72af97b1cef8177f74fe4623c7fc7ba4730313ae))
+
+### 多来源备份文件预览
+
+- 修复恢复点已完成索引、预览小文件仍可能超时的问题。每次读取在同一棵固定树上只做打开与收尾两次全树校验，继续核对文件内容、Catalog 和仓库绑定。
+
+### 升级与回退
+
+- 升级前保全数据库、配置、匹配密钥和备份副本，等待旧 Core 的在途内容请求结束，再替换 Core 镜像。修复从新请求开始生效。已有恢复点可直接预览，无需重跑备份、重建索引或进行数据库迁移。
+- 回退至 v0.75.1 会恢复原来的重复扫描和预览超时风险。既有迁移降级限制继续适用。
+
 ## [0.75.1](https://github.com/xiangnan0811/xirang/compare/v0.75.0...v0.75.1) (2026-12-02)
 
 
