@@ -328,8 +328,12 @@ func (service *Service) activeCatalogManifest(
 	ctx context.Context,
 	point model.RecoveryPoint,
 ) (model.RecoveryPointManifest, provider.CatalogManifestProof, error) {
+	return activeCatalogManifestTx(ctx, service.db, point)
+}
+
+func activeCatalogManifestTx(ctx context.Context, db *gorm.DB, point model.RecoveryPoint) (model.RecoveryPointManifest, provider.CatalogManifestProof, error) {
 	var manifest model.RecoveryPointManifest
-	if err := service.db.WithContext(ctx).
+	if err := db.WithContext(ctx).
 		Where("recovery_point_id = ? AND is_active = ?", point.ID, true).First(&manifest).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 		return manifest, provider.CatalogManifestProof{}, fmt.Errorf("%w: active Catalog manifest", backupasset.ErrConflict)
 	} else if err != nil {

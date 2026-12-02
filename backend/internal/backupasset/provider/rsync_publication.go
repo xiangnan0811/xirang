@@ -1067,7 +1067,7 @@ func validateRsyncTreeReconcileCommit(attempt RsyncTreeAttemptV1, input RsyncTre
 func validateRsyncTreeReconcileFidelity(ctx context.Context, tree *rsyncManagedTree, attempt RsyncTreeAttemptV1, input RsyncTreeReconcileInput, manifest rsyncTreeManifest) error {
 	switch attempt.PublicationMode {
 	case backupasset.PublicationVersionedFullCopy:
-		return validateRsyncTreeFullCopyFidelity(manifest)
+		return validateRsyncTreeFullCopyFidelityContext(ctx, manifest)
 	case backupasset.PublicationVersionedHardlink:
 		parentMarker, err := tree.readFinalMetadata(attempt.ParentRecoveryPointID, "commit.json")
 		if err != nil {
@@ -1241,10 +1241,14 @@ func openRsyncManagedTreeForAttempt(root string, attempt RsyncTreeAttemptV1) (*r
 }
 
 func validateRsyncTreeManagedRoot(tree *rsyncManagedTree, attempt RsyncTreeAttemptV1) error {
+	return validateRsyncTreeManagedRootContext(context.Background(), tree, attempt)
+}
+
+func validateRsyncTreeManagedRootContext(ctx context.Context, tree *rsyncManagedTree, attempt RsyncTreeAttemptV1) error {
 	if err := tree.VerifyRootIdentity(); err != nil {
 		return err
 	}
-	marker, err := tree.readRepositoryMarker()
+	marker, err := tree.readRepositoryMarkerContext(ctx)
 	if err != nil {
 		return err
 	}

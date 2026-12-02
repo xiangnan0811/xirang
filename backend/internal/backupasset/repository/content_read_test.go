@@ -1476,141 +1476,69 @@ func seedResticContentCatalog(
 	}
 }
 
-type contentManagedRsyncAdapter struct {
-	stat    provider.Entry
-	body    string
-	handles []*contentReadHandleSpy
-}
-
-func (adapter *contentManagedRsyncAdapter) ListPoints(context.Context, provider.ReadSnapshot, provider.PageRequest) (provider.NativePointPage, error) {
-	return provider.NativePointPage{}, nil
-}
-
-func (adapter *contentManagedRsyncAdapter) ListEntries(context.Context, provider.ReadSnapshot, provider.PointLocator, provider.EntryLocator, provider.PageRequest) (provider.EntryPage, error) {
-	return provider.EntryPage{}, nil
-}
-
-func (adapter *contentManagedRsyncAdapter) StatEntry(context.Context, provider.ReadSnapshot, provider.PointLocator, provider.EntryLocator) (provider.Entry, error) {
-	return adapter.stat, nil
-}
-
-func (adapter *contentManagedRsyncAdapter) OpenSequential(ctx context.Context, _ provider.ReadSnapshot, _ provider.PointLocator, _ provider.EntryLocator, _ provider.ReadRequest) (provider.ReadHandle, provider.ContentStat, error) {
-	handle := &contentReadHandleSpy{ctx: ctx, reader: bytes.NewReader([]byte(adapter.body))}
-	adapter.handles = append(adapter.handles, handle)
-	return handle, provider.ContentStat{
-		Size: adapter.stat.Size, ModTime: adapter.stat.ModTime, SourceRevision: adapter.stat.SourceRevision, MediaType: "text/plain",
-	}, nil
-}
-
-func (adapter *contentManagedRsyncAdapter) OpenRange(ctx context.Context, _ provider.ReadSnapshot, _ provider.PointLocator, _ provider.EntryLocator, byteRange provider.ByteRange) (provider.ReadHandle, provider.ContentStat, error) {
-	end := byteRange.Offset + byteRange.Length
-	if byteRange.Validate() != nil || end > int64(len(adapter.body)) {
-		return nil, provider.ContentStat{}, fmt.Errorf("invalid fake managed Rsync range")
-	}
-	handle := &contentReadHandleSpy{ctx: ctx, reader: bytes.NewReader([]byte(adapter.body[byteRange.Offset:end]))}
-	adapter.handles = append(adapter.handles, handle)
-	return handle, provider.ContentStat{
-		Size: adapter.stat.Size, ModTime: adapter.stat.ModTime, SourceRevision: adapter.stat.SourceRevision, MediaType: "text/plain",
-	}, nil
-}
-
 func TestContentSourceUsesExactManagedRsyncSessionAndContentAdmission(t *testing.T) {
-	fixture := newRsyncPublicationFixture(t)
-	execution, err := fixture.service.Prepare(context.Background(), fixture.run())
-	if err != nil {
+	if runtime.GOOS != "linux" {
+		t.Skip("strict managed Rsync content reads are Linux-only")
+	}
+	fixture := newManagedRsyncCatalogFixture(t)
+	if _, err := fixture.keyring.Ensure(context.Background(), backupasset.KeyDomainEntryIdentity); err != nil {
 		t.Fatal(err)
 	}
-	state := execution.(*rsyncPublicationExecution)
-	commit := provider.RsyncTreeCommitV1{
-		LayoutVersion: 1, RepositoryID: state.attempt.RepositoryID, TaskRepositoryLinkID: state.attempt.TaskRepositoryLinkID,
-		RecoveryPointID: state.attempt.RecoveryPointID, AttemptID: state.attempt.AttemptID, PublicationMode: state.attempt.PublicationMode,
-		ManifestDigestAlgorithm: "sha256", ManifestDigest: strings.Repeat("1", 64), ManifestEntryCount: 1, LogicalBytes: 13,
-		FidelityDigest: strings.Repeat("2", 64), SourceFingerprint: managedRsyncSourceFingerprint(state.markerKey, fixture.binding, state.attempt.RecoveryPointID),
-		ProviderCommittedAt: fixture.now, CommitMarkerDigest: strings.Repeat("3", 64), ChildFenceDigest: rsyncChildFenceDigest(state.markerKey, state.childFence),
-		PointDeadlineAt: state.attempt.PointDeadlineAt, RenameVerified: true, DirectoryFsyncVerified: true,
-	}
-	if _, err := execution.RecordProviderCommit(context.Background(), provider.NewRsyncTreeProviderCommit(commit)); err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.db.Model(&model.RecoveryPoint{}).Where("id = ?", state.attempt.RecoveryPointID).Updates(map[string]any{
-		"state": string(backupasset.RecoveryPointCommitted), "committed_at": fixture.now,
-	}).Error; err != nil {
-		t.Fatal(err)
-	}
-	manifest := model.RecoveryPointManifest{
-		ID: strings.Repeat("8", 32), RecoveryPointID: state.attempt.RecoveryPointID, Revision: 1,
-		DigestAlgorithm: "sha256", Digest: commit.ManifestDigest, Generator: "xirang-rsync", GeneratorVersion: "1",
-		Completeness: string(backupasset.ManifestComplete), EntryCount: int64(commit.ManifestEntryCount), LogicalBytes: int64(commit.LogicalBytes),
-		FidelityJSON: "{}", EncryptedCommitEvidence: "{}", IsActive: true, CreatedAt: fixture.now, UpdatedAt: fixture.now,
-	}
-	if err := fixture.db.Create(&manifest).Error; err != nil {
-		t.Fatal(err)
-	}
-	generation := model.CatalogGeneration{
-		ID: strings.Repeat("c", 32), RecoveryPointID: state.attempt.RecoveryPointID, ManifestID: &manifest.ID,
-		Generation: 1, State: string(catalog.GenerationComplete), IsActive: true, SourceFingerprint: commit.SourceFingerprint,
-		ExpectedEntryCount: 1, WrittenEntryCount: 1, StartedAt: fixture.now, CreatedAt: fixture.now, UpdatedAt: fixture.now,
-	}
-	finished := fixture.now
-	generation.FinishedAt = &finished
-	if err := fixture.db.Create(&generation).Error; err != nil {
-		t.Fatal(err)
-	}
-	modified := fixture.now.Add(-time.Minute)
-	entry := model.CatalogEntry{
-		GenerationID: generation.ID, EntryID: strings.Repeat("b", 64), RecoveryPointID: state.attempt.RecoveryPointID,
-		NormalizedPath: "managed.txt", Name: "managed.txt", EntryType: string(backupasset.CatalogEntryFile),
-		Size: 13, ModifiedAt: &modified, MimeType: "text/plain", Fingerprint: strings.Repeat("e", 64),
-		FingerprintStrength: string(catalog.FingerprintStrong), EncryptedProviderLocator: `{"version":1,"native":"managed.txt"}`,
-		SecurityState: "sealed", CreatedAt: fixture.now,
-	}
-	if err := fixture.db.Create(&entry).Error; err != nil {
-		t.Fatal(err)
-	}
-	service, err := NewService(Dependencies{
-		DB: fixture.db, Foundation: fixture.service.foundation, Registry: fixture.service.registry, Keyring: fixture.service.keyring,
-		Now: func() time.Time { return fixture.now }, Admission: fixture.admission, Publication: fixture.service,
+	indexer, err := catalog.NewIndexer(catalog.IndexerDependencies{
+		DB: fixture.db, Factory: fixture.factory, Lease: fixture.lease, IdentityKeys: fixture.keyring,
+		Now:    func() time.Time { return fixture.now },
+		Config: catalog.IndexerConfig{BatchSize: 100, BuildTimeout: time.Minute, MaxEntries: 100, HeartbeatInterval: time.Second},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter := &contentManagedRsyncAdapter{
-		stat: provider.Entry{Type: backupasset.CatalogEntryFile, Size: entry.Size, ModTime: modified, SourceRevision: strings.Repeat("7", 64)},
-		body: "managed-rsync",
-	}
-	token := &publicationAdmissionToken{mode: publication.AdmissionManaged, generation: 13, operation: publication.OperationContentRead}
-	managedSession := &ManagedRsyncPointReadSession{
-		adapter: adapter,
-		snapshot: provider.ReadSnapshot{
-			RepositoryID: fixture.repository.ID, CapabilityRevision: 1, SourceRevision: commit.SourceFingerprint,
-		},
-		point: provider.PointLocator{Native: "FAKE_MANAGED_RSYNC_POINT_FOR_TEST_ONLY"}, token: token,
-	}
-	request := content.SourceRequest{
-		Ref: backupasset.AssetRef{RecoveryPointID: state.attempt.RecoveryPointID, EntryID: entry.EntryID}, CatalogGenerationID: generation.ID,
-		ExpectedSource: commit.SourceFingerprint, ExpectedEntry: entry.Fingerprint,
-		Mode: content.SourceModeSequential, MaxBytes: entry.Size,
-	}
-	record, err := service.loadExactContentRecord(context.Background(), request)
+	generation, err := indexer.Build(context.Background(), catalog.BuildRequest{RepositoryID: fixture.repository.ID, RecoveryPointID: fixture.point.ID})
 	if err != nil {
-		t.Fatalf("load exact managed Rsync content record: %v", err)
+		t.Fatal(err)
 	}
-	session, err := service.openManagedRsyncContentSession(context.Background(), request, record, managedSession)
+	var entry model.CatalogEntry
+	if err := fixture.db.Where("generation_id = ?", generation.ID).First(&entry).Error; err != nil {
+		t.Fatal(err)
+	}
+	baseService := fixture.factory.(*Service)
+	admission := &catalogAdmissionSpy{mode: publication.AdmissionManaged}
+	service, err := NewService(Dependencies{DB: fixture.db, Foundation: baseService.foundation, Registry: baseService.registry, Keyring: fixture.keyring,
+		Now: func() time.Time { return fixture.now }, Admission: admission, Publication: baseService.publication})
 	if err != nil {
-		t.Fatalf("open managed Rsync content: %v", err)
+		t.Fatal(err)
+	}
+	request := content.SourceRequest{Ref: backupasset.AssetRef{RecoveryPointID: fixture.point.ID, EntryID: entry.EntryID},
+		CatalogGenerationID: generation.ID, ExpectedSource: fixture.point.SourceFingerprint, ExpectedEntry: entry.Fingerprint,
+		Mode: content.SourceModeSequential, MaxBytes: entry.Size}
+	session, err := service.OpenContentSource(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
 	}
 	payload, err := io.ReadAll(session.Reader())
-	if err != nil || string(payload) != adapter.body {
-		t.Fatalf("managed Rsync payload=%q err=%v", payload, err)
+	if err != nil || string(payload) != "managed Catalog payload\n" {
+		t.Fatalf("managed payload=%q err=%v", payload, err)
+	}
+	if err := session.Reader().Close(); err != nil {
+		t.Fatal(err)
+	}
+	token := admission.latestToken()
+	if token == nil || token.Operation() != publication.OperationContentRead || token.closed.Load() != 0 {
+		t.Fatalf("admission released before session final verification")
+	}
+	if err := session.Revalidate(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	if capabilities := session.Capabilities(); !capabilities.Sequential || !capabilities.Range || capabilities.Provider != backupasset.ProviderRsync || capabilities.Reason != nil {
-		t.Fatalf("managed Rsync capabilities=%+v", capabilities)
+		t.Fatalf("managed capabilities=%+v", capabilities)
 	}
 	if err := session.Close(); err != nil {
-		t.Fatalf("close managed Rsync content: %v", err)
+		t.Fatal(err)
 	}
-	if token.closed.Load() != 1 || len(adapter.handles) != 1 || adapter.handles[0].closeCount() != 1 {
-		t.Fatalf("managed Rsync lifecycle token=%d handles=%d", token.closed.Load(), len(adapter.handles))
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if token.closed.Load() != 1 || admission.closeCount() != 1 {
+		t.Fatalf("managed admission close count=%d", admission.closeCount())
 	}
 }
 

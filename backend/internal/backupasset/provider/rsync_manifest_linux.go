@@ -221,6 +221,7 @@ func rsyncTreeManifestEntryFromStat(relativePath string, stat unix.Stat_t) (rsyn
 		UID:          stat.Uid,
 		GID:          stat.Gid,
 		ModTimeNS:    stat.Mtim.Sec*int64(timeSecondNanoseconds) + stat.Mtim.Nsec,
+		ChangeTimeNS: stat.Ctim.Sec*int64(timeSecondNanoseconds) + stat.Ctim.Nsec,
 		Size:         uint64(stat.Size),
 		Device:       uint64(stat.Dev),
 		Inode:        stat.Ino,
@@ -243,7 +244,7 @@ const timeSecondNanoseconds = 1_000_000_000
 
 func rsyncTreeRegularDigest(ctx context.Context, parentFD int, name string, expected unix.Stat_t) (string, error) {
 	fd, err := unix.Openat2(parentFD, name, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
 		Resolve: rsyncManagedTreeResolve,
 	})
 	if err != nil {

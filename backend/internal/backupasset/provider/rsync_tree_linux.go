@@ -919,10 +919,14 @@ func rsyncManagedTreeHardlinkUnavailable(err error) bool {
 }
 
 func (tree *rsyncManagedTree) readRepositoryMarker() ([]byte, error) {
+	return tree.readRepositoryMarkerContext(context.Background())
+}
+
+func (tree *rsyncManagedTree) readRepositoryMarkerContext(ctx context.Context) ([]byte, error) {
 	if err := tree.VerifyRootIdentity(); err != nil {
 		return nil, err
 	}
-	marker, err := tree.readRepositoryMarkerFromFD()
+	marker, err := tree.readRepositoryMarkerFromFDContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -930,10 +934,6 @@ func (tree *rsyncManagedTree) readRepositoryMarker() ([]byte, error) {
 		return nil, err
 	}
 	return marker, nil
-}
-
-func (tree *rsyncManagedTree) readRepositoryMarkerFromFD() ([]byte, error) {
-	return tree.readRepositoryMarkerFromFDContext(context.Background())
 }
 
 func (tree *rsyncManagedTree) readRepositoryMarkerFromFDContext(ctx context.Context) ([]byte, error) {

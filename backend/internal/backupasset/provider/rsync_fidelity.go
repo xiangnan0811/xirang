@@ -1,27 +1,46 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 
 	"xirang/backend/internal/backupasset"
 )
 
 func validateRsyncTreeFullCopyFidelity(manifest rsyncTreeManifest) error {
+	return validateRsyncTreeFullCopyFidelityContext(context.Background(), manifest)
+}
+
+func validateRsyncTreeFullCopyFidelityContext(ctx context.Context, manifest rsyncTreeManifest) error {
 	if manifest.DigestAlgorithm != "sha256" || !validRsyncTreeDigest(manifest.Digest) || manifest.EntryCount != uint64(len(manifest.Entries)) {
 		return fmt.Errorf("%w: invalid full-copy manifest evidence", backupasset.ErrInvalidState)
 	}
-	counts := make(map[rsyncTreeInode]uint64)
+	type inodeCount struct{ count, nlink uint64 }
+	counts := make(map[rsyncTreeInode]inodeCount)
 	for _, entry := range manifest.Entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if entry.Kind != rsyncTreeManifestRegular {
 			continue
 		}
 		if entry.Device == 0 || entry.Inode == 0 || entry.Nlink == 0 || !validRsyncTreeDigest(entry.ContentDigest) {
 			return fmt.Errorf("%w: incomplete full-copy inode evidence", errRsyncManagedTreeUnsafe)
 		}
-		counts[rsyncTreeInode{device: entry.Device, inode: entry.Inode}]++
+		inode := rsyncTreeInode{device: entry.Device, inode: entry.Inode}
+		count := counts[inode]
+		if count.count != 0 && count.nlink != entry.Nlink {
+			return fmt.Errorf("%w: inconsistent full-copy inode evidence", errRsyncManagedTreeUnsafe)
+		}
+		count.count++
+		count.nlink = entry.Nlink
+		counts[inode] = count
 	}
-	for inode, inTreeCount := range counts {
-		if expectedNlink := manifestNlinkForInode(manifest.Entries, inode); expectedNlink != inTreeCount {
+	for _, count := range counts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if count.nlink != count.count {
 			return fmt.Errorf("%w: full-copy tree shares an external inode", errRsyncManagedTreeUnsafe)
 		}
 	}
@@ -223,15 +242,6 @@ func rsyncTreeCompatibleParentGroup(
 		}
 	}
 	return parentInode, true
-}
-
-func manifestNlinkForInode(entries []rsyncTreeManifestEntry, target rsyncTreeInode) uint64 {
-	for _, entry := range entries {
-		if entry.Kind == rsyncTreeManifestRegular && entry.Device == target.device && entry.Inode == target.inode {
-			return entry.Nlink
-		}
-	}
-	return 0
 }
 
 func validateRsyncTreeManifestIdentity(manifest rsyncTreeManifest) error {

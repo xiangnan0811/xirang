@@ -33,7 +33,7 @@ func AuthenticatedComposedManifestMetadata(ctx context.Context, request RsyncCom
 		return nil, nil, err
 	}
 	defer func() { _ = tree.Close() }()
-	commit, _, err := validateRsyncCommittedPointMarkers(tree, request)
+	commit, _, err := validateRsyncCommittedPointMarkers(ctx, tree, request)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -119,7 +119,7 @@ func AuthenticatedComposedManifestMetadata(ctx context.Context, request RsyncCom
 	if readErr != nil || closeErr != nil || int64(len(body)) != inventory.Size || stat.Size != inventory.Size || hex.EncodeToString(inventoryDigest[:]) != inventory.ContentDigest {
 		return nil, nil, fmt.Errorf("%w: composed inventory changed", backupasset.ErrConflict)
 	}
-	if _, _, err := validateRsyncCommittedPointMarkers(tree, request); err != nil {
+	if _, _, err := validateRsyncCommittedPointMarkers(ctx, tree, request); err != nil {
 		return nil, nil, err
 	}
 	return entries, body, nil

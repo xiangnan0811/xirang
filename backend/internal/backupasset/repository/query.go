@@ -1186,6 +1186,10 @@ func loadExactManagedRsyncPublicationRuntimeForSource(
 // immutable lineage. Live writers and legacy readers retain their active-link
 // contract; archived composed links may have their TaskID cleared.
 func loadManagedRsyncPointRuntimeForSource(ctx context.Context, tx *gorm.DB, point model.RecoveryPoint, mode repositorySourceReadMode) (managedRsyncPublicationRuntime, error) {
+	return loadManagedRsyncPointRuntimeForSourceWithRepository(ctx, tx, point, mode, nil)
+}
+
+func loadManagedRsyncPointRuntimeForSourceWithRepository(ctx context.Context, tx *gorm.DB, point model.RecoveryPoint, mode repositorySourceReadMode, loadedRepository *model.BackupRepository) (managedRsyncPublicationRuntime, error) {
 	if !point.ComposedSource {
 		if point.ProducingTaskID == nil {
 			return managedRsyncPublicationRuntime{}, invalidRsyncRestoreSourceRef()
@@ -1204,15 +1208,22 @@ func loadManagedRsyncPointRuntimeForSource(ctx context.Context, tx *gorm.DB, poi
 		return managedRsyncPublicationRuntime{}, invalidRsyncRestoreSourceRef()
 	}
 	var repository model.BackupRepository
-	loaded := mode.query(ctx, tx).Where("id = ?", point.RepositoryID).Limit(1).Find(&repository)
-	if loaded.Error != nil || loaded.RowsAffected != 1 || repository.ID != point.RepositoryID ||
+	if loadedRepository != nil {
+		repository = *loadedRepository
+	} else {
+		loaded := mode.query(ctx, tx).Where("id = ?", point.RepositoryID).Limit(1).Find(&repository)
+		if loaded.Error != nil || loaded.RowsAffected != 1 {
+			return managedRsyncPublicationRuntime{}, invalidRsyncRestoreSourceRef()
+		}
+	}
+	if repository.ID != point.RepositoryID ||
 		repository.ProviderKind != string(backupasset.ProviderRsync) || repository.VersionMode != string(backupasset.VersionFullCopyTree) ||
 		repository.ImmutabilityLevel != string(backupasset.ImmutabilityXirangManaged) || repository.RepositoryIdentity == nil ||
 		repository.CapabilityRevision <= 0 || repository.CapabilityRevision != point.CapabilityRevision {
 		return managedRsyncPublicationRuntime{}, invalidRsyncRestoreSourceRef()
 	}
 	var task model.Task
-	loaded = mode.query(ctx, tx).Where("id = ?", lineage.TaskID).Limit(1).Find(&task)
+	loaded := mode.query(ctx, tx).Where("id = ?", lineage.TaskID).Limit(1).Find(&task)
 	if loaded.Error != nil || loaded.RowsAffected != 1 || task.ID != lineage.TaskID || point.ProducingNodeIDSnapshot == 0 {
 		return managedRsyncPublicationRuntime{}, invalidRsyncRestoreSourceRef()
 	}
@@ -1245,7 +1256,7 @@ func loadManagedRsyncPointRuntimeForSource(ctx context.Context, tx *gorm.DB, poi
 		*repository.RepositoryIdentity != identity {
 		return managedRsyncPublicationRuntime{}, invalidRsyncRestoreSourceRef()
 	}
-	return managedRsyncPublicationRuntime{repository: repository, task: task, link: link, binding: document}, nil
+	return managedRsyncPublicationRuntime{repository: repository, task: task, link: link, binding: document, bindingID: binding.ID}, nil
 }
 
 func (service *Service) revalidateRsyncRestoreSnapshot(
@@ -1991,53 +2002,7 @@ func (service *Service) beginManagedRsyncPointReadWithAdmission(
 	recoveryPointID string,
 	token publication.AdmissionToken,
 ) (*ManagedRsyncPointReadSession, error) {
-	if service == nil || service.db == nil || service.foundation == nil || service.keyring == nil ||
-		taskID == 0 || backupasset.ValidateOpaqueID(recoveryPointID) != nil || token == nil ||
-		(token.Operation() != publication.OperationManagedRsyncPointRead && token.Operation() != publication.OperationContentRead) {
-		return nil, fmt.Errorf("%w: managed Rsync admitted reader request is invalid", backupasset.ErrInvalidState)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if token.Mode() != publication.AdmissionManaged && token.Mode() != publication.AdmissionRollbackSafe {
-		return nil, fmt.Errorf("%w: managed Rsync point reader is not admitted", backupasset.ErrForbidden)
-	}
-
-	var point model.RecoveryPoint
-	if err := service.db.WithContext(ctx).Where("id = ?", recoveryPointID).First(&point).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("%w: managed Rsync recovery point", backupasset.ErrNotFound)
-		}
-		return nil, fmt.Errorf("load managed Rsync recovery point: %w", err)
-	}
-	if point.ProducingTaskID == nil || *point.ProducingTaskID != taskID {
-		return nil, fmt.Errorf("%w: managed Rsync point Task changed", backupasset.ErrConflict)
-	}
-	if backupasset.RecoveryPointState(point.State) != backupasset.RecoveryPointCommitted {
-		return nil, capabilityError(backupasset.CapabilityPointNotCommitted, "")
-	}
-	var runtime managedRsyncPublicationRuntime
-	var request provider.RsyncCommittedPointReadRequest
-	var access provider.AccessBinding
-	var err error
-	if point.ComposedSource {
-		err = service.withRepositorySourceSnapshot(ctx, func(tx *gorm.DB, mode repositorySourceReadMode) error {
-			var current model.RecoveryPoint
-			if result := mode.query(ctx, tx).Where("id = ? AND repository_id = ?", point.ID, point.RepositoryID).Limit(1).Find(&current); result.Error != nil || result.RowsAffected != 1 || !reflect.DeepEqual(current, point) {
-				return invalidRsyncRestoreSourceRef()
-			}
-			runtime, err = loadManagedRsyncPointRuntimeForSource(ctx, tx, current, mode)
-			if err == nil {
-				request, access, err = service.managedRsyncCommittedPointReadRequest(ctx, tx, runtime, current)
-			}
-			return err
-		})
-	} else {
-		runtime, err = loadExactManagedRsyncPublicationRuntime(ctx, service.db, taskID)
-		if err == nil {
-			request, access, err = service.managedRsyncCommittedPointReadRequest(ctx, nil, runtime, point)
-		}
-	}
+	request, runtime, access, point, err := service.loadAdmittedManagedRsyncPointReadRequest(ctx, taskID, recoveryPointID, token)
 	if err != nil {
 		return nil, err
 	}
@@ -2062,6 +2027,64 @@ func (service *Service) beginManagedRsyncPointReadWithAdmission(
 		return nil, fmt.Errorf("%w: committed Rsync point reader returned an invalid point set", backupasset.ErrInvalidState)
 	}
 	return &ManagedRsyncPointReadSession{adapter: adapter, snapshot: snapshot, point: points.Items[0].Locator, token: token}, nil
+}
+
+func (service *Service) loadAdmittedManagedRsyncPointReadRequest(ctx context.Context, taskID uint, recoveryPointID string, token publication.AdmissionToken) (provider.RsyncCommittedPointReadRequest, managedRsyncPublicationRuntime, provider.AccessBinding, model.RecoveryPoint, error) {
+	var empty provider.RsyncCommittedPointReadRequest
+	var emptyRuntime managedRsyncPublicationRuntime
+	var emptyAccess provider.AccessBinding
+	var emptyPoint model.RecoveryPoint
+	if service == nil || service.db == nil || service.foundation == nil || service.keyring == nil ||
+		taskID == 0 || backupasset.ValidateOpaqueID(recoveryPointID) != nil || token == nil ||
+		(token.Operation() != publication.OperationManagedRsyncPointRead && token.Operation() != publication.OperationContentRead) {
+		return empty, emptyRuntime, emptyAccess, emptyPoint, fmt.Errorf("%w: managed Rsync admitted reader request is invalid", backupasset.ErrInvalidState)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if token.Mode() != publication.AdmissionManaged && token.Mode() != publication.AdmissionRollbackSafe {
+		return empty, emptyRuntime, emptyAccess, emptyPoint, fmt.Errorf("%w: managed Rsync point reader is not admitted", backupasset.ErrForbidden)
+	}
+
+	var point model.RecoveryPoint
+	if err := service.db.WithContext(ctx).Where("id = ?", recoveryPointID).First(&point).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return empty, emptyRuntime, emptyAccess, emptyPoint, fmt.Errorf("%w: managed Rsync recovery point", backupasset.ErrNotFound)
+		}
+		return empty, emptyRuntime, emptyAccess, emptyPoint, fmt.Errorf("load managed Rsync recovery point: %w", err)
+	}
+	if point.ProducingTaskID == nil || *point.ProducingTaskID != taskID {
+		return empty, emptyRuntime, emptyAccess, emptyPoint, fmt.Errorf("%w: managed Rsync point Task changed", backupasset.ErrConflict)
+	}
+	if backupasset.RecoveryPointState(point.State) != backupasset.RecoveryPointCommitted {
+		return empty, emptyRuntime, emptyAccess, emptyPoint, capabilityError(backupasset.CapabilityPointNotCommitted, "")
+	}
+	var runtime managedRsyncPublicationRuntime
+	var request provider.RsyncCommittedPointReadRequest
+	var access provider.AccessBinding
+	var err error
+	if point.ComposedSource {
+		err = service.withRepositorySourceSnapshot(ctx, func(tx *gorm.DB, mode repositorySourceReadMode) error {
+			var current model.RecoveryPoint
+			if result := mode.query(ctx, tx).Where("id = ? AND repository_id = ?", point.ID, point.RepositoryID).Limit(1).Find(&current); result.Error != nil || result.RowsAffected != 1 || !sameManagedRsyncContentPoint(current, point) {
+				return invalidRsyncRestoreSourceRef()
+			}
+			runtime, err = loadManagedRsyncPointRuntimeForSource(ctx, tx, current, mode)
+			if err == nil {
+				request, access, err = service.managedRsyncCommittedPointReadRequest(ctx, tx, runtime, current)
+			}
+			return err
+		})
+	} else {
+		runtime, err = loadExactManagedRsyncPublicationRuntime(ctx, service.db, taskID)
+		if err == nil {
+			request, access, err = service.managedRsyncCommittedPointReadRequest(ctx, nil, runtime, point)
+		}
+	}
+	if err != nil {
+		return empty, emptyRuntime, emptyAccess, emptyPoint, err
+	}
+	return request, runtime, access, point, nil
 }
 
 func mapManagedRsyncCommittedPointReadOpenError(ctx context.Context, err error) error {

@@ -18,6 +18,7 @@ type rsyncTreeManifestEntry struct {
 	UID           uint32
 	GID           uint32
 	ModTimeNS     int64
+	ChangeTimeNS  int64
 	Size          uint64
 	ContentDigest string
 	LinkTarget    string

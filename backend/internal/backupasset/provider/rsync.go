@@ -166,7 +166,7 @@ func validateRsyncCommittedPointTree(ctx context.Context, request RsyncCommitted
 		return rsyncCommittedTreeProof{}, err
 	}
 	defer func() { _ = tree.Close() }()
-	commit, input, err := validateRsyncCommittedPointMarkers(tree, request)
+	commit, input, err := validateRsyncCommittedPointMarkers(ctx, tree, request)
 	if err != nil {
 		return rsyncCommittedTreeProof{}, err
 	}
@@ -195,16 +195,16 @@ func validateRsyncCommittedPointTree(ctx context.Context, request RsyncCommitted
 	return rsyncCommittedTreeProof{root: root, entries: manifest.Entries}, nil
 }
 
-func validateRsyncCommittedPointMarkers(tree *rsyncManagedTree, request RsyncCommittedPointReadRequest) (RsyncTreeCommitV1, RsyncTreeReconcileInput, error) {
+func validateRsyncCommittedPointMarkers(ctx context.Context, tree *rsyncManagedTree, request RsyncCommittedPointReadRequest) (RsyncTreeCommitV1, RsyncTreeReconcileInput, error) {
 	var empty RsyncTreeCommitV1
 	var input RsyncTreeReconcileInput
 	if err := validateRsyncCommittedPointReadRequest(request); err != nil {
 		return empty, input, err
 	}
-	if err := validateRsyncTreeManagedRoot(tree, request.Attempt); err != nil {
+	if err := validateRsyncTreeManagedRootContext(ctx, tree, request.Attempt); err != nil {
 		return empty, input, err
 	}
-	storedAttempt, err := tree.readFinalMetadata(request.Attempt.FinalComponent, "attempt.json")
+	storedAttempt, err := tree.readFinalMetadataBounded(ctx, request.Attempt.FinalComponent, "attempt.json", maxTaggedPublicationPayloadBytes)
 	if err != nil {
 		return empty, input, err
 	}
@@ -215,7 +215,7 @@ func validateRsyncCommittedPointMarkers(tree *rsyncManagedTree, request RsyncCom
 	if markerAttempt != request.Attempt {
 		return empty, input, fmt.Errorf("%w: committed Rsync attempt marker mismatch", backupasset.ErrConflict)
 	}
-	storedCommit, err := tree.readFinalMetadata(request.Attempt.FinalComponent, "commit.json")
+	storedCommit, err := tree.readFinalMetadataBounded(ctx, request.Attempt.FinalComponent, "commit.json", maxTaggedPublicationPayloadBytes)
 	if err != nil {
 		return empty, input, err
 	}

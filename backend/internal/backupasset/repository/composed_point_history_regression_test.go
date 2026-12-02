@@ -35,7 +35,7 @@ func TestComposedPointHistoryAfterArchive(t *testing.T) {
 	}
 	db, service, configured, sourceDir := composedSetupFixture(t)
 	prepareComposedPublicationTables(t, db)
-	if err := db.AutoMigrate(&model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryPlanItem{}); err != nil {
+	if err := db.AutoMigrate(&model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryPlanItem{}, &model.BackupAssetDeliveryGrant{}, &model.BackupAssetDeliveryRequest{}, &model.BackupAssetDeliveryUsage{}); err != nil {
 		t.Fatal(err)
 	}
 	_, sqliteErr := exec.LookPath("sqlite3")
@@ -72,6 +72,9 @@ func TestComposedPointHistoryAfterArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink("payload.txt", filepath.Join(sourceDir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceDir, "sibling.bin"), []byte(strings.Repeat("unrelated content\n", 65536)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	manager, publisher := composedPublicationManager(t, db, service, nil)
@@ -332,6 +335,7 @@ func TestComposedPointHistoryAfterArchive(t *testing.T) {
 		if err := db.Where("generation_id = ? AND normalized_path = ?", generation.ID, "files/payload.txt").First(&entry).Error; err != nil {
 			t.Fatal(err)
 		}
+		checkComposedContentDelivery(t, ctx, db, service, lease, item.point, generation, entry, owner.ID, item.want, pointRoot)
 		var directory, linkEntry model.CatalogEntry
 		if err := db.Where("generation_id = ? AND normalized_path = ?", generation.ID, "files/empty").First(&directory).Error; err != nil {
 			t.Fatal(err)
