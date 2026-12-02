@@ -57,6 +57,9 @@ func (*rsyncManagedTree) ProbeCommitPrimitives() (rsyncTreeCommitProbe, error) {
 func (*rsyncManagedTree) readRepositoryMarker() ([]byte, error) {
 	return nil, errRsyncManagedTreeUnsupported
 }
+func (*rsyncManagedTree) readRepositoryMarkerContext(context.Context) ([]byte, error) {
+	return nil, errRsyncManagedTreeUnsupported
+}
 func (*rsyncManagedTree) validateLocalSourceRoot(string) (string, error) {
 	return "", errRsyncManagedTreeUnsupported
 }

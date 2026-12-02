@@ -1,13 +1,13 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -147,8 +147,12 @@ func (service *Service) OpenContentSource(ctx context.Context, request content.S
 }
 
 func (service *Service) loadExactContentRecord(ctx context.Context, request content.SourceRequest) (exactContentRecord, error) {
+	return loadExactContentRecordTx(ctx, service.db, request)
+}
+
+func loadExactContentRecordTx(ctx context.Context, db *gorm.DB, request content.SourceRequest) (exactContentRecord, error) {
 	var generation model.CatalogGeneration
-	result := service.db.WithContext(ctx).
+	result := db.WithContext(ctx).
 		Where("id = ? AND recovery_point_id = ? AND state = ? AND is_active = ?",
 			request.CatalogGenerationID, request.Ref.RecoveryPointID, catalog.GenerationComplete, true).
 		Limit(1).Find(&generation)
@@ -159,7 +163,7 @@ func (service *Service) loadExactContentRecord(ctx context.Context, request cont
 		return exactContentRecord{}, fmt.Errorf("%w: active content generation", backupasset.ErrNotFound)
 	}
 	var entry model.CatalogEntry
-	result = service.db.WithContext(ctx).
+	result = db.WithContext(ctx).
 		Where("generation_id = ? AND entry_id = ? AND recovery_point_id = ?",
 			generation.ID, request.Ref.EntryID, request.Ref.RecoveryPointID).
 		Limit(1).Find(&entry)
@@ -170,14 +174,14 @@ func (service *Service) loadExactContentRecord(ctx context.Context, request cont
 		return exactContentRecord{}, fmt.Errorf("%w: active content entry", backupasset.ErrNotFound)
 	}
 	var point model.RecoveryPoint
-	if err := service.db.WithContext(ctx).First(&point, "id = ?", request.Ref.RecoveryPointID).Error; err != nil {
+	if err := db.WithContext(ctx).First(&point, "id = ?", request.Ref.RecoveryPointID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return exactContentRecord{}, fmt.Errorf("%w: content recovery point", backupasset.ErrNotFound)
 		}
 		return exactContentRecord{}, fmt.Errorf("load content recovery point: %w", err)
 	}
 	var repository model.BackupRepository
-	if err := service.db.WithContext(ctx).First(&repository, "id = ?", point.RepositoryID).Error; err != nil {
+	if err := db.WithContext(ctx).First(&repository, "id = ?", point.RepositoryID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return exactContentRecord{}, fmt.Errorf("%w: content repository", backupasset.ErrNotFound)
 		}
@@ -744,6 +748,9 @@ func (service *Service) openManagedRsyncContentSource(
 		(semantics != backupasset.PointXirangManifest && semantics != backupasset.PointImportedBaseline) {
 		return nil, fmt.Errorf("%w: immutable Rsync content dependencies unavailable", backupasset.ErrInvalidState)
 	}
+	if record.point.ComposedSource {
+		return service.openPinnedManagedRsyncContent(ctx, request, record, token)
+	}
 	manifest, _, err := service.activeCatalogManifest(ctx, record.point)
 	if err != nil {
 		return nil, err
@@ -832,36 +839,14 @@ func (service *Service) openManagedRsyncContentSession(
 		FingerprintStrong: record.entry.FingerprintStrength == string(catalog.FingerprintStrong),
 	}
 	result := &sealedContentSourceSession{
-		stat: stat,
-		capabilities: content.SourceCapabilities{
-			Provider: backupasset.ProviderRsync, Sequential: true, Range: true,
-		},
+		stat:          stat,
+		capabilities:  content.SourceCapabilities{Provider: backupasset.ProviderRsync, Sequential: true, Range: true},
 		reader:        newOnceReadCloser(reader, request.Mode == content.SourceModeSequential),
 		cleanupParent: ctx, cleanupTimeout: contentSourceCleanupTimeout,
 		revalidate: func(validateCtx context.Context) error {
 			current, loadErr := service.loadExactContentRecord(validateCtx, request)
 			if loadErr != nil || current.point.State != string(backupasset.RecoveryPointCommitted) && current.point.State != string(backupasset.RecoveryPointDegraded) {
 				return fmt.Errorf("%w: immutable Rsync content source changed", backupasset.ErrConflict)
-			}
-			if record.point.ComposedSource && !reflect.DeepEqual(current.point, record.point) {
-				return fmt.Errorf("%w: immutable Rsync content point changed", backupasset.ErrConflict)
-			}
-			if current.point.ComposedSource {
-				validateErr := service.withRepositorySourceSnapshot(validateCtx, func(tx *gorm.DB, mode repositorySourceReadMode) error {
-					var point model.RecoveryPoint
-					if result := mode.query(validateCtx, tx).Where("id = ? AND repository_id = ?", current.point.ID, current.point.RepositoryID).Limit(1).Find(&point); result.Error != nil || result.RowsAffected != 1 || !reflect.DeepEqual(point, current.point) {
-						return invalidRsyncRestoreSourceRef()
-					}
-					runtime, err := loadManagedRsyncPointRuntimeForSource(validateCtx, tx, point, mode)
-					if err != nil {
-						return err
-					}
-					_, _, err = service.managedRsyncCommittedPointReadRequest(validateCtx, tx, runtime, point)
-					return err
-				})
-				if validateErr != nil {
-					return fmt.Errorf("%w: immutable Rsync content source changed", backupasset.ErrConflict)
-				}
 			}
 			if !sameContentPhysicalModTime(current.entry.ModifiedAt, record.entry.ModifiedAt) {
 				return contentSourceChangedError(false)
@@ -881,6 +866,229 @@ func (service *Service) openManagedRsyncContentSession(
 	}
 	keepSession = true
 	return result, nil
+}
+
+func (service *Service) openPinnedManagedRsyncContent(ctx context.Context, request content.SourceRequest, record exactContentRecord, token publication.AdmissionToken) (_ content.SourceSession, resultErr error) {
+	initial, err := service.loadComposedRsyncContentSnapshot(ctx, request, token)
+	if err != nil {
+		return nil, err
+	}
+	if !sameComposedRsyncContentRecord(initial.record, record) {
+		return nil, contentSourceChangedError(false)
+	}
+	readRequest, runtime, point := initial.request, initial.runtime, initial.record.point
+	if record.entry.NormalizedPath != record.locator.Native {
+		return nil, contentSourceChangedError(false)
+	}
+	pinned, err := provider.OpenRsyncContentSession(ctx, readRequest, record.locator)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if resultErr != nil {
+			_ = pinned.Close()
+		}
+	}()
+	entryStat, _ := pinned.Entry()
+	if record.entry.ModifiedAt != nil {
+		persisted := record.entry.ModifiedAt.UTC()
+		projected := entryStat.ModTime.UTC()
+		if precision := rsyncPersistedTimePrecision(service.db); precision != 0 {
+			if !persisted.Equal(persisted.Truncate(precision)) {
+				return nil, contentSourceChangedError(false)
+			}
+			projected = projected.Truncate(precision)
+		}
+		if !projected.Equal(persisted) {
+			return nil, contentSourceChangedError(false)
+		}
+	}
+	physical := entryStat.ModTime.UTC()
+	record.physicalModTime = &physical
+	record.exactModTime = true
+	if err := validateContentEntryStat(record, entryStat, false); err != nil {
+		return nil, err
+	}
+	var reader provider.ReadHandle
+	contentStat := provider.ContentStat{Size: entryStat.Size, ModTime: entryStat.ModTime, SourceRevision: entryStat.SourceRevision}
+	switch request.Mode {
+	case content.SourceModeSequential:
+		reader, contentStat, err = pinned.Open(0, request.MaxBytes, true)
+	case content.SourceModeRange:
+		reader, contentStat, err = pinned.Open(request.Range.Offset, request.Range.Length, false)
+	case content.SourceModeStat:
+	default:
+		err = fmt.Errorf("%w: unsupported content source mode", backupasset.ErrInvalidState)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := validateContentOpenStat(record, entryStat, contentStat, false); err != nil {
+		if reader != nil {
+			_ = reader.Close()
+		}
+		return nil, err
+	}
+	var modifiedAt *time.Time
+	if record.entry.ModifiedAt != nil {
+		utc := record.entry.ModifiedAt.UTC()
+		modifiedAt = &utc
+	}
+	revalidateDurable := func(validateCtx context.Context) error {
+		current, err := service.loadComposedRsyncContentSnapshot(validateCtx, request, token)
+		if err != nil {
+			return immutableRsyncValidationError(validateCtx, err)
+		}
+		currentRequest, currentRuntime := current.request, current.runtime
+		if !sameComposedRsyncContentRecord(current.record, record) || !sameManagedRsyncContentPoint(current.record.point, point) ||
+			currentRuntime.bindingID != runtime.bindingID || currentRuntime.link.ID != runtime.link.ID ||
+			currentRequest.ManagedRoot != readRequest.ManagedRoot || !bytes.Equal(currentRequest.MarkerKey, readRequest.MarkerKey) ||
+			currentRequest.CommitMarkerDigest != readRequest.CommitMarkerDigest || currentRequest.ChildFenceDigest != readRequest.ChildFenceDigest ||
+			currentRequest.SourceFingerprint != readRequest.SourceFingerprint || currentRequest.ManifestDigest != readRequest.ManifestDigest ||
+			currentRequest.ManifestEntryCount != readRequest.ManifestEntryCount || currentRequest.LogicalBytes != readRequest.LogicalBytes ||
+			!currentRequest.CapturedAt.Equal(readRequest.CapturedAt) || currentRequest.CapturedAtPrecision != readRequest.CapturedAtPrecision ||
+			currentRequest.Semantics != readRequest.Semantics {
+			return contentSourceChangedError(false)
+		}
+		return nil
+	}
+	revalidate := func(validateCtx context.Context) error {
+		if err := revalidateDurable(validateCtx); err != nil {
+			return err
+		}
+		return immutableRsyncValidationError(validateCtx, pinned.Revalidate(validateCtx))
+	}
+	if err := revalidateDurable(ctx); err != nil {
+		if reader != nil {
+			_ = reader.Close()
+		}
+		return nil, err
+	}
+	explicitRevalidate := func(validateCtx context.Context) error {
+		if validateCtx == nil {
+			validateCtx = context.Background()
+		}
+		merged, cancelMerged := context.WithCancelCause(validateCtx)
+		defer cancelMerged(nil)
+		stop := context.AfterFunc(ctx, func() { cancelMerged(ctx.Err()) })
+		defer stop()
+		if err := ctx.Err(); err != nil {
+			cancelMerged(err)
+		}
+		bounded, cancel := context.WithTimeout(merged, readRequest.ManifestLimits.Timeout)
+		defer cancel()
+		if err := bounded.Err(); err != nil {
+			return context.Cause(bounded)
+		}
+		err := revalidate(bounded)
+		if bounded.Err() != nil {
+			return context.Cause(bounded)
+		}
+		if sourceErr := ctx.Err(); sourceErr != nil {
+			return sourceErr
+		}
+		return err
+	}
+	return &sealedContentSourceSession{
+		stat:         content.SourceStat{Size: record.entry.Size, ModifiedAt: modifiedAt, MediaType: record.entry.MimeType, SourceFingerprint: request.ExpectedSource, EntryFingerprint: request.ExpectedEntry, FingerprintStrong: record.entry.FingerprintStrength == string(catalog.FingerprintStrong)},
+		capabilities: content.SourceCapabilities{Provider: backupasset.ProviderRsync, Sequential: true, Range: true},
+		reader:       newOnceReadCloser(reader, request.Mode == content.SourceModeSequential), token: token,
+		cleanupParent: ctx, revalidate: explicitRevalidate,
+		finalVerify: func() error {
+			verifyCtx, cancel := context.WithTimeout(ctx, readRequest.ManifestLimits.Timeout)
+			defer cancel()
+			if err := revalidateDurable(verifyCtx); err != nil {
+				return err
+			}
+			return immutableRsyncValidationError(verifyCtx, pinned.Verify(verifyCtx))
+		},
+		release: pinned.Close,
+	}, nil
+}
+
+type composedRsyncContentSnapshot struct {
+	record  exactContentRecord
+	runtime managedRsyncPublicationRuntime
+	request provider.RsyncCommittedPointReadRequest
+}
+
+func (service *Service) loadComposedRsyncContentSnapshot(ctx context.Context, request content.SourceRequest, token publication.AdmissionToken) (composedRsyncContentSnapshot, error) {
+	var snapshot composedRsyncContentSnapshot
+	if service == nil || service.db == nil || service.foundation == nil || service.keyring == nil || token == nil ||
+		(token.Operation() != publication.OperationManagedRsyncPointRead && token.Operation() != publication.OperationContentRead) {
+		return snapshot, fmt.Errorf("%w: managed Rsync admitted reader request is invalid", backupasset.ErrInvalidState)
+	}
+	if token.Mode() != publication.AdmissionManaged && token.Mode() != publication.AdmissionRollbackSafe {
+		return snapshot, fmt.Errorf("%w: managed Rsync point reader is not admitted", backupasset.ErrForbidden)
+	}
+	err := service.withRepositorySourceSnapshot(ctx, func(tx *gorm.DB, mode repositorySourceReadMode) error {
+		var err error
+		snapshot.record, err = loadExactContentRecordTx(ctx, tx, request)
+		if err != nil {
+			return err
+		}
+		point := snapshot.record.point
+		if !point.ComposedSource || point.PhysicalAvailability != string(backupasset.PhysicalOnline) {
+			return contentSourceChangedError(false)
+		}
+		manifest, _, err := activeCatalogManifestTx(ctx, tx, point)
+		if err != nil {
+			return err
+		}
+		if snapshot.record.generation.ManifestID == nil || *snapshot.record.generation.ManifestID != manifest.ID {
+			return contentSourceChangedError(false)
+		}
+		snapshot.runtime, err = loadManagedRsyncPointRuntimeForSourceWithRepository(ctx, tx, point, mode, &snapshot.record.repository)
+		if err != nil {
+			return err
+		}
+		snapshot.request, _, err = service.managedRsyncCommittedPointReadRequest(ctx, tx, snapshot.runtime, point)
+		return err
+	})
+	return snapshot, err
+}
+
+func sameComposedRsyncContentRecord(current, record exactContentRecord) bool {
+	return sameManagedRsyncContentPoint(current.point, record.point) && current.point.PhysicalAvailability == string(backupasset.PhysicalOnline) &&
+		current.repository.ID == record.repository.ID && current.repository.ProviderKind == record.repository.ProviderKind &&
+		current.repository.CapabilityRevision == record.repository.CapabilityRevision && current.repository.CapabilitiesJSON == record.repository.CapabilitiesJSON && current.locator == record.locator &&
+		current.entry.NormalizedPath == record.entry.NormalizedPath && current.entry.Size == record.entry.Size &&
+		sameContentPhysicalModTime(current.entry.ModifiedAt, record.entry.ModifiedAt) &&
+		current.entry.FingerprintStrength == record.entry.FingerprintStrength && current.entry.MimeType == record.entry.MimeType &&
+		current.generation.ManifestID != nil && record.generation.ManifestID != nil && *current.generation.ManifestID == *record.generation.ManifestID
+}
+
+func sameManagedRsyncContentPoint(left, right model.RecoveryPoint) bool {
+	return left.ID == right.ID && left.RepositoryID == right.RepositoryID &&
+		left.ProducingTaskID != nil && right.ProducingTaskID != nil && *left.ProducingTaskID == *right.ProducingTaskID &&
+		left.ProducingTaskRunID != nil && right.ProducingTaskRunID != nil && *left.ProducingTaskRunID == *right.ProducingTaskRunID &&
+		left.ProducingNodeIDSnapshot == right.ProducingNodeIDSnapshot && left.ComposedSource == right.ComposedSource &&
+		left.State == right.State && left.PhysicalAvailability == right.PhysicalAvailability && left.Semantics == right.Semantics &&
+		left.CapabilityRevision == right.CapabilityRevision && left.CapabilitiesJSON == right.CapabilitiesJSON && left.SourceFingerprint == right.SourceFingerprint &&
+		left.ManifestDigestAlgorithm == right.ManifestDigestAlgorithm && left.ManifestDigest == right.ManifestDigest &&
+		left.EntryCount == right.EntryCount && left.LogicalBytes == right.LogicalBytes &&
+		sameContentPhysicalModTime(left.CapturedAt, right.CapturedAt) && left.LineageJSON == right.LineageJSON &&
+		left.ConsistencyJSON == right.ConsistencyJSON && left.EncryptedProviderLocator == right.EncryptedProviderLocator
+}
+
+func immutableRsyncValidationError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var capability *provider.CapabilityError
+	if errors.As(err, &capability) && capability.Reason.Code != backupasset.CapabilityMutableSourceChanged {
+		return err
+	}
+	if reason, _, ok := CapabilityFromError(err); ok && reason.Code != backupasset.CapabilityMutableSourceChanged {
+		return err
+	}
+	return contentSourceChangedError(false)
 }
 
 func (service *Service) resolveResticContentBinding(
@@ -1235,6 +1443,7 @@ type sealedContentSourceSession struct {
 	reader         *onceReadCloser
 	token          publication.AdmissionToken
 	revalidate     func(context.Context) error
+	finalVerify    func() error
 	release        func() error
 	cleanupParent  context.Context
 	cleanupTimeout time.Duration
@@ -1292,7 +1501,9 @@ func (session *sealedContentSourceSession) finish(prefix bool) error {
 			}
 		}
 		var revalidateErr error
-		if session.revalidate != nil {
+		if session.finalVerify != nil {
+			revalidateErr = session.finalVerify()
+		} else if session.revalidate != nil {
 			cleanupCtx, cleanupCancel := session.cleanupContext()
 			revalidateErr = session.revalidate(cleanupCtx)
 			cleanupCancel()

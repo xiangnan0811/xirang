@@ -40,6 +40,7 @@ type managedRsyncPublicationRuntime struct {
 	task       model.Task
 	link       model.TaskRepositoryLink
 	binding    managedRsyncBindingDocumentV2
+	bindingID  string
 }
 
 // managedRsyncPointLocatorV1 stays encrypted at rest. It binds a database

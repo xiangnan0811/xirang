@@ -882,6 +882,10 @@ func newPublishedRsyncTreeReconcileFixture(t *testing.T) rsyncTreeReconcileFixtu
 }
 
 func newPublishedRsyncTreeFixtureWithScheme(t *testing.T, scheme RsyncRootIdentityScheme) rsyncTreeReconcileFixture {
+	return newPublishedRsyncTreeFixtureWithSibling(t, scheme, false)
+}
+
+func newPublishedRsyncTreeFixtureWithSibling(t *testing.T, scheme RsyncRootIdentityScheme, sibling bool) rsyncTreeReconcileFixture {
 	t.Helper()
 	root := t.TempDir()
 	marker := []byte(`{"layout_version":1,"repository":"opaque"}`)
@@ -904,6 +908,11 @@ func newPublishedRsyncTreeFixtureWithScheme(t *testing.T, scheme RsyncRootIdenti
 	source := t.TempDir()
 	if err := os.WriteFile(filepath.Join(source, "file"), []byte("versioned payload"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if sibling {
+		if err := os.WriteFile(filepath.Join(source, "sibling"), []byte("unselected content"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	runner, err := newLocalRsyncTreeProcessRunner(os.Environ)
 	if err != nil {
