@@ -87,7 +87,7 @@ func (h *ComposedBackupHandler) Preflight(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 	var node model.Node
-	if err := h.tasks.db.WithContext(ctx).First(&node, request.NodeID).Error; err != nil {
+	if err := h.tasks.db.WithContext(ctx).Preload("SSHKey").First(&node, request.NodeID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			respondNotFound(c, "节点不存在")
 		} else {
