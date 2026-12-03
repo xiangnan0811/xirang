@@ -174,6 +174,28 @@ def event_snapshot(event, context):
         return None
 
 
+def source_event_snapshot(event, context):
+    try:
+        number = event.get('number')
+        pr = snapshot(event.get('pull_request'), number)
+        repo = (context['repository_id'], context['repository'])
+        require(repo_identity(event.get('repository')) == repo
+                and (pr['base_repo_id'], pr['base_repo']) == repo
+                and (pr['head_repo_id'], pr['head_repo']) == repo, "wrong repository")
+        require(not pr['merged'] and event['pull_request'].get('state') == 'open', "not an open PR")
+        require(context['event_ref'] == 'refs/pull/%d/merge' % number
+                and digest(context['event_sha']) and context['event_sha'] == context['checkout_sha'], "wrong checkout")
+        parents = context['checkout_parents']
+        require(isinstance(parents, list) and len(parents) == 2 and all(digest(p) for p in parents)
+                and parents[0] != parents[1] and parents[0] != pr['base_sha']
+                and parents[1] == pr['head_sha'], "unconfirmed merge parents")
+        pr['base_sha'] = parents[0]
+        pr['merge_sha'] = context['checkout_sha']
+        return pr
+    except EvidenceError:
+        return None
+
+
 def validate_record(record):
     fields = {'schema_version', 'repository', 'repository_id', 'workflow_path', 'workflow_sha', 'run_id',
               'run_attempt', 'event_name', 'action', 'event_ref', 'event_sha', 'checkout_sha', 'checkout_tree',
@@ -422,6 +444,8 @@ def execution_inputs(env):
 def event_record(event, context, result):
     change_keys = sorted(event['changes']) if context['event_name'] == 'pull_request' and isinstance(event.get('changes'), dict) else None
     pr = event_snapshot(event, context) if context['event_name'] == 'pull_request' else None
+    if pr is None and context['event_name'] == 'pull_request' and result['mode'] == 'source':
+        pr = source_event_snapshot(event, context)
     record = {'schema_version': 1, 'repository': context['repository'], 'repository_id': context['repository_id'],
               'workflow_path': WORKFLOW, 'workflow_sha': context['workflow_sha'], 'run_id': context['run_id'],
               'run_attempt': context['run_attempt'], 'event_name': context['event_name'],

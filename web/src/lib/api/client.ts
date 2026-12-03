@@ -1,7 +1,6 @@
 import { createAlertsApi } from "./alerts-api";
 import { createAuthApi } from "./auth-api";
 import type { CredentialAccessGrantsApi } from "./credential-access-grants-api";
-import { createBatchApi } from "./batch-api";
 import { createIntegrationsApi } from "./integrations-api";
 import { createNodesApi } from "./nodes-api";
 import { createOverviewApi } from "./overview-api";
@@ -10,11 +9,9 @@ import { createSSHKeysApi } from "./ssh-keys-api";
 import { createTasksApi } from "./tasks-api";
 import { createTOTPApi } from "./totp-api";
 import { createUsersApi } from "./users-api";
-import { createConfigApi } from "./config-api";
 import { createSystemApi } from "./system-api";
 import { createDockerApi } from "./docker-api";
 import { createStorageGuideApi } from "./storage-guide-api";
-import { createSilencesApi } from "./silences";
 import { createAlertDeliveriesApi } from "./alert-deliveries";
 import { createAppCredentialsApi } from "./app-credentials";
 import type { AnomalyDetector, AnomalyEvent, AnomalyListResult, LogEvent, TaskRunRecord } from "@/types/domain";
@@ -35,6 +32,9 @@ type AnomalyApi = {
 type AuditApi = ReturnType<typeof import("./audit-api").createAuditApi>;
 type CredentialAuditApi = ReturnType<typeof import("./credential-audit-api").createCredentialAuditApi>;
 type SLOApi = ReturnType<typeof import("./slo").createSLOApi>;
+type BatchApi = ReturnType<typeof import("./batch-api").createBatchApi>;
+type ConfigApi = ReturnType<typeof import("./config-api").createConfigApi>;
+type SilencesApi = ReturnType<typeof import("./silences").createSilencesApi>;
 
 export { ApiError } from "./core";
 
@@ -73,6 +73,9 @@ let sloApiPromise: Promise<SLOApi> | undefined;
 let taskRunsApiPromise: Promise<TaskRunsApi> | undefined;
 let anomalyApiPromise: Promise<AnomalyApi> | undefined;
 let credentialAccessGrantsApiPromise: Promise<CredentialAccessGrantsApi> | undefined;
+let batchApiPromise: Promise<BatchApi> | undefined;
+let configApiPromise: Promise<ConfigApi> | undefined;
+let silencesApiPromise: Promise<SilencesApi> | undefined;
 
 async function withCurrentRequest<T, R>(load: () => Promise<T>, signal: AbortSignal | undefined, perform: (api: T) => Promise<R>): Promise<R> {
   const generation = getAuthSessionGeneration();
@@ -131,6 +134,44 @@ const lazyTaskRunsApi: TaskRunsApi = {
   async getTaskRuns(...args) { return withCurrentRequest(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRuns(...args)); },
   async getTaskRun(...args) { return withCurrentRequest(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRun(...args)); },
   async getTaskRunLogs(...args) { return withCurrentRequest(loadTaskRunsApi, args[2]?.signal, (api) => api.getTaskRunLogs(...args)); },
+};
+
+// Batch commands, config export/import and silences are used only by lazy pages
+// and dialogs; keep them out of the startup bundle. The first call waits for the
+// chunk, so a write that can be that first call takes its caller's AbortSignal or
+// `isCurrent` check, which the API module re-checks immediately before dispatch.
+function loadBatchApi(): Promise<BatchApi> {
+  batchApiPromise ??= import("./batch-api").then((module) => module.createBatchApi());
+  return batchApiPromise;
+}
+
+const lazyBatchApi: BatchApi = {
+  createBatchCommand(...args) { return withCurrentRequest(loadBatchApi, undefined, (api) => api.createBatchCommand(...args)); },
+  getBatchStatus(...args) { return withCurrentRequest(loadBatchApi, undefined, (api) => api.getBatchStatus(...args)); },
+  deleteBatch(...args) { return withCurrentRequest(loadBatchApi, undefined, (api) => api.deleteBatch(...args)); },
+  retryBatchCommand(...args) { return withCurrentRequest(loadBatchApi, undefined, (api) => api.retryBatchCommand(...args)); },
+};
+
+function loadConfigApi(): Promise<ConfigApi> {
+  configApiPromise ??= import("./config-api").then((module) => module.createConfigApi());
+  return configApiPromise;
+}
+
+const lazyConfigApi: ConfigApi = {
+  exportConfig(...args) { return withCurrentRequest(loadConfigApi, args[3]?.signal, (api) => api.exportConfig(...args)); },
+  importConfig(...args) { return withCurrentRequest(loadConfigApi, args[4]?.signal, (api) => api.importConfig(...args)); },
+  previewConfig(...args) { return withCurrentRequest(loadConfigApi, args[3]?.signal, (api) => api.previewConfig(...args)); },
+};
+
+function loadSilencesApi(): Promise<SilencesApi> {
+  silencesApiPromise ??= import("./silences").then((module) => module.createSilencesApi());
+  return silencesApiPromise;
+}
+
+const lazySilencesApi: SilencesApi = {
+  listSilences(...args) { return withCurrentRequest(loadSilencesApi, args[2]?.signal, (api) => api.listSilences(...args)); },
+  createSilence(...args) { return withCurrentRequest(loadSilencesApi, undefined, (api) => api.createSilence(...args)); },
+  deleteSilence(...args) { return withCurrentRequest(loadSilencesApi, undefined, (api) => api.deleteSilence(...args)); },
 };
 
 function loadBackupAssetsApi(): Promise<BackupAssetsApi> {
@@ -433,7 +474,7 @@ export const apiClient = {
   ...createPoliciesApi(),
   ...createTasksApi(),
   ...lazyTaskRunsApi,
-  ...createBatchApi(),
+  ...lazyBatchApi,
   ...createSSHKeysApi(),
   ...createIntegrationsApi(),
   ...createAlertsApi(),
@@ -442,11 +483,11 @@ export const apiClient = {
   ...lazyCredentialAccessGrantsApi,
   ...createUsersApi(),
   ...createTOTPApi(),
-  ...createConfigApi(),
+  ...lazyConfigApi,
   ...createSystemApi(),
   ...createDockerApi(),
   ...createStorageGuideApi(),
-  ...createSilencesApi(),
+  ...lazySilencesApi,
   ...lazySLOApi,
   ...lazyAnomalyApi,
   ...createAlertDeliveriesApi(),

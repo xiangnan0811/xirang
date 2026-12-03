@@ -104,7 +104,9 @@ export function createSilencesApi() {
       return (Array.isArray(rows) ? rows : []).map(mapSilence);
     },
 
-    async createSilence(token: string, s: SilenceInput): Promise<Silence> {
+    /** `isCurrent` is the caller's lifetime check, re-run immediately before dispatch. */
+    async createSilence(token: string, s: SilenceInput, options?: { isCurrent?: () => boolean }): Promise<Silence> {
+      if (options?.isCurrent && !options.isCurrent()) throw new DOMException("Aborted", "AbortError");
       const row = await request<RawSilence>("/silences", {
         method: "POST",
         token,

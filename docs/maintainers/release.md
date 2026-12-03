@@ -184,6 +184,8 @@ case 和在项目 scratch 构建的 `verify-ci-profile`；中断后仅对相同 
 `--resume`，离线复验使用 `verify`。四个命令、current 和退出语义见
 [仓库自动化](automation.md#可恢复-ci-取证)。发布或合并准入还须重新观察实际候选
 及保护状态；历史 case 的 complete 或离线验签不替代当前远端资格。
+PR 源码记录以实际测试的合成 merge 提交按序的第一、第二父提交作为 base 和 head；
+认证的实时 PR 状态、当前 refs 与实际 merge 候选另行核验，防止候选漂移。
 
 本次 Go／libxslt 补丁的 Release PR 只补充版本材料和本手册，并须逐项核对执行消费者的
 blob 与已审阅的合并源码 `429b92aa1144d6d11e41717cfb7d17cc2f190b6f`（S）一致。
@@ -203,6 +205,7 @@ checkout v6.0.3 的同版 commit pin 修正及 Restic 重复接口断言测试�
 范围，保留生产类型断言和行为测试，不新增运行行为、依赖版本、API、配置或 schema migration。
 随 pin 维护调整的静态合同测试只校验完整 SHA 引用格式及既有 CI 门禁，实际 commit 对象
 仍须上游核验；该测试修正不改变同 SHA 源码 CI、签名 fixture 或正式发布的准入要求。
+发布与描述同步工作流的 checkout 升至 v6.1.0；固定提交与维护规则见[仓库自动化](automation.md#actions-与-ci)。
 
 双语 key 对齐检查接入前端统一门禁属于 `ci`／测试／文档变更：只验证 `zh.ts` 与 `en.ts`
 的叶子 key 集合，沿正常 pre-push、本地 parity 与前端 CI 传播失败，不代表代码引用、

@@ -10001,6 +10001,9 @@ func readRecoveryPresentRegularFile(
 	copied, err := io.CopyN(hasher, file, expectation.Bytes)
 	if err != nil || copied != expectation.Bytes {
 		_ = file.Close()
+		if errors.Is(err, sftp.ErrSSHFxConnectionLost) {
+			return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetUnavailable
+		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || copied != expectation.Bytes && err == nil {
 			return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
 		}
@@ -10008,6 +10011,10 @@ func readRecoveryPresentRegularFile(
 	}
 	var extra [1]byte
 	count, extraErr := file.Read(extra[:])
+	if errors.Is(extraErr, sftp.ErrSSHFxConnectionLost) {
+		_ = file.Close()
+		return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetUnavailable
+	}
 	if count != 0 || extraErr == nil {
 		_ = file.Close()
 		return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged

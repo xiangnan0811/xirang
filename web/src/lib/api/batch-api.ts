@@ -120,6 +120,7 @@ function loadBatchCommandResponse(): Promise<BatchCommandResponseModule> {
 
 export function createBatchApi() {
   return {
+    /** `isCurrent` is the caller's lifetime check, re-run immediately before dispatch. */
     async createBatchCommand(
       token: string,
       nodeIds: number[],
@@ -127,8 +128,10 @@ export function createBatchApi() {
       name?: string,
       retain?: boolean,
       stepUpProof?: string,
-      idempotencyKey: string = crypto.randomUUID()
+      idempotencyKey: string = crypto.randomUUID(),
+      options?: { isCurrent?: () => boolean },
     ): Promise<BatchResult> {
+      if (options?.isCurrent && !options.isCurrent()) throw new DOMException("Aborted", "AbortError");
       const payload = await request<BatchCreateResponse>("/batch-commands", {
         method: "POST",
         token,

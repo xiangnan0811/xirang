@@ -506,6 +506,21 @@ func TestMultiKeyHostWithChangedRecordedKeyStillMismatches(t *testing.T) {
 }
 
 func TestCertAuthorityBackedHostKeepsCertificateNegotiation(t *testing.T) {
+	for _, testCase := range []struct {
+		name       string
+		principals []string
+	}{
+		{name: "restricted", principals: []string{"127.0.0.1"}},
+		{name: "unrestricted"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			testCertAuthorityBackedHostKeepsCertificateNegotiation(t, testCase.principals)
+		})
+	}
+}
+
+func testCertAuthorityBackedHostKeepsCertificateNegotiation(t *testing.T, principals []string) {
+	t.Helper()
 	knownHostsPath := setupStrictKnownHosts(t)
 	newSigner := func() ssh.Signer {
 		_, privateKey, err := ed25519.GenerateKey(rand.Reader)
@@ -528,7 +543,7 @@ func TestCertAuthorityBackedHostKeepsCertificateNegotiation(t *testing.T) {
 	certificate := &ssh.Certificate{
 		Key:             hostSigner.PublicKey(),
 		CertType:        ssh.HostCert,
-		ValidPrincipals: []string{"127.0.0.1"},
+		ValidPrincipals: principals,
 		ValidBefore:     ssh.CertTimeInfinity,
 	}
 	if err := certificate.SignCert(rand.Reader, caSigner); err != nil {

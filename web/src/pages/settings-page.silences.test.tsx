@@ -472,7 +472,7 @@ describe("silence window validation", () => {
       name: "equal-window",
       startsAt: new Date(2024, 1, 29, 0, 0, 0, 0).toISOString(),
       endsAt: new Date(2024, 1, 29, 12, 0, 0, 0).toISOString(),
-    }))
+    }), { isCurrent: expect.any(Function) })
     expect(String(toastSuccessMock.mock.calls[0]?.[0])).toContain("silences.created|")
   })
 
@@ -517,7 +517,7 @@ describe("silence window capture", () => {
       name: "floor-check",
       startsAt: "2026-10-07T03:00:00.000Z",
       endsAt: "2026-10-07T04:00:00.000Z",
-    }))
+    }), { isCurrent: expect.any(Function) })
     if (known) {
       expect(toastSuccessMock).toHaveBeenCalledWith(`silences.created|${known.summary1h}`)
     }
@@ -547,7 +547,7 @@ describe("silence window capture", () => {
         name: `preset-${item.hours}`,
         startsAt: "2026-10-07T03:00:00.000Z",
         endsAt: item.endsAt,
-      }))
+      }), { isCurrent: expect.any(Function) })
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     }
   })
@@ -567,7 +567,7 @@ describe("silence window capture", () => {
       name: "keep-end",
       startsAt: new Date(2026, 9, 6, 12, 0, 0, 0).toISOString(),
       endsAt: "2026-10-07T04:00:00.000Z",
-    }))
+    }), { isCurrent: expect.any(Function) })
   })
 })
 
@@ -599,7 +599,7 @@ describe("silence window single capture", () => {
           name: `once-${preset.hours}`,
           startsAt: flooredIso(sampled),
           endsAt: flooredIso(sampled, preset.hours),
-        }))
+        }), { isCurrent: expect.any(Function) })
         await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
         if (preset.hours !== 24) {
           const beforeReopen = clock.captures.length
@@ -640,7 +640,7 @@ function describeControlledClock(zone: string, expected: ZoneExpectation) {
         name: "zone-1h",
         startsAt: "2026-10-07T03:00:00.000Z",
         endsAt: "2026-10-07T04:00:00.000Z",
-      }))
+      }), { isCurrent: expect.any(Function) })
       expect(toastSuccessMock).toHaveBeenCalledWith(`silences.created|${expected.summary1h}`)
     })
 
@@ -663,7 +663,7 @@ function describeControlledClock(zone: string, expected: ZoneExpectation) {
         name: "zone-24h",
         startsAt: "2026-10-07T03:00:00.000Z",
         endsAt: "2026-10-08T03:00:00.000Z",
-      }))
+      }), { isCurrent: expect.any(Function) })
     })
   })
 }
@@ -727,7 +727,7 @@ describe.skipIf(PROCESS_ZONE !== "America/New_York")("America/New_York daylight 
     expect(create).toHaveBeenLastCalledWith("test-token", expect.objectContaining({
       startsAt: "2026-03-08T06:30:00.000Z",
       endsAt: "2026-03-08T07:30:00.000Z",
-    }))
+    }), { isCurrent: expect.any(Function) })
     expect(toastSuccessMock).toHaveBeenCalledWith(
       `silences.created|${windowSummary("2026-03-08T01:30", "-05:00", "2026-03-08T03:30", "-04:00")}`,
     )
@@ -744,7 +744,7 @@ describe.skipIf(PROCESS_ZONE !== "America/New_York")("America/New_York daylight 
     expect(create).toHaveBeenLastCalledWith("test-token", expect.objectContaining({
       startsAt: "2026-03-08T06:30:00.000Z",
       endsAt: "2026-03-08T10:30:00.000Z",
-    }))
+    }), { isCurrent: expect.any(Function) })
   })
 
   it("keeps the second fall-back hour on a preset and shows both offsets", async () => {
@@ -761,7 +761,7 @@ describe.skipIf(PROCESS_ZONE !== "America/New_York")("America/New_York daylight 
     expect(create).toHaveBeenCalledWith("test-token", expect.objectContaining({
       startsAt: "2026-11-01T05:30:00.000Z",
       endsAt: "2026-11-01T06:30:00.000Z",
-    }))
+    }), { isCurrent: expect.any(Function) })
     expect(toastSuccessMock).toHaveBeenCalledWith(
       `silences.created|${windowSummary("2026-11-01T01:30", "-04:00", "2026-11-01T01:30", "-05:00")}`,
     )
@@ -781,7 +781,7 @@ describe.skipIf(PROCESS_ZONE !== "America/New_York")("America/New_York daylight 
     expect(create).toHaveBeenCalledWith("test-token", expect.objectContaining({
       startsAt: "2026-11-01T04:30:00.000Z",
       endsAt: "2026-11-01T06:30:00.000Z",
-    }))
+    }), { isCurrent: expect.any(Function) })
   })
 
   it("reparses an edited ambiguous minute with the JS local instant", async () => {
@@ -800,7 +800,7 @@ describe.skipIf(PROCESS_ZONE !== "America/New_York")("America/New_York daylight 
     expect(create).toHaveBeenCalledWith("test-token", expect.objectContaining({
       startsAt: "2026-11-01T04:30:00.000Z",
       endsAt: "2026-11-01T05:30:00.000Z",
-    }))
+    }), { isCurrent: expect.any(Function) })
     expect(toastSuccessMock).toHaveBeenCalledWith(
       `silences.created|${windowSummary("2026-11-01T00:30", "-04:00", "2026-11-01T01:30", "-04:00")}`,
     )
@@ -954,7 +954,7 @@ describe("quick silence range", () => {
       matchNodeId: 42,
       matchCategory: "XR-EXEC",
       matchTags: [],
-    }))
+    }), { isCurrent: expect.any(Function) })
   })
 
   it("shows a retry after a failed node check and still refuses a null node", async () => {
@@ -1009,7 +1009,7 @@ describe("quick silence range", () => {
       matchNodeId: 42,
       matchCategory: "XR-EXEC",
       matchTags: [],
-    }))
+    }), { isCurrent: expect.any(Function) })
   })
 })
 
@@ -1067,6 +1067,23 @@ describe("silence create lifetime", () => {
     expect(vi.mocked(apiClient.listSilences).mock.calls.length).toBe(lists)
     await userEvent.click(screen.getByRole("button", { name: /silences.new/ }))
     expect(screen.getByLabelText(/silences.name/)).toHaveValue("")
+  })
+
+  it("hands create a lifetime check that fails once the dialog closes before dispatch", async () => {
+    const pending = deferred<Silence>()
+    vi.mocked(apiClient.createSilence).mockReturnValue(pending.promise)
+    const view = renderQuick()
+    expect(await screen.findByText("node-42")).toBeInTheDocument()
+    await userEvent.type(screen.getByLabelText(/silences.name/), "quick-pending")
+    await userEvent.click(screen.getByRole("button", { name: "silences.create" }))
+    expect(apiClient.createSilence).toHaveBeenCalledTimes(1)
+    // The lazy silences API re-runs this check after its chunk loads, right before the POST.
+    const isCurrent = vi.mocked(apiClient.createSilence).mock.calls[0]?.[2]?.isCurrent
+    expect(isCurrent?.()).toBe(true)
+    view.rerender(
+      <CreateSilenceDialog open={false} onOpenChange={vi.fn()} onCreated={vi.fn()} token="test-token" initialMatch={QUICK_EXEC} />,
+    )
+    expect(isCurrent?.()).toBe(false)
   })
 
   it.each(["success", "error"] as const)("drops late create %s and finally after the auth generation changes", async (outcome) => {
