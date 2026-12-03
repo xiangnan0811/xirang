@@ -63,6 +63,10 @@ func TestComposedLifecycleDeleteAfterRenameAndArchive(t *testing.T) {
 			case <-ticker.C:
 			}
 		}
+		// A terminal TaskRun can be visible before its worker releases the run slot.
+		if err := manager.Shutdown(ctx); err != nil {
+			t.Fatalf("drain backup run %d: %v", runID, err)
+		}
 		var point model.RecoveryPoint
 		if err := db.Where("producing_task_run_id = ?", runID).First(&point).Error; err != nil {
 			t.Fatal(err)
@@ -82,6 +86,7 @@ func TestComposedLifecycleDeleteAfterRenameAndArchive(t *testing.T) {
 	if err := db.Model(&model.Node{}).Where("id = ?", configured.NodeID).Update("name", "renamed-composed-node").Error; err != nil {
 		t.Fatal(err)
 	}
+	manager, publisher = composedPublicationManager(t, db, setup, nil)
 	newer := publish("newer")
 	var link model.TaskRepositoryLink
 	if err := db.Where("repository_id = ?", older.RepositoryID).First(&link).Error; err != nil {
