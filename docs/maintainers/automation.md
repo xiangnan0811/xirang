@@ -160,6 +160,20 @@ MSW 的测试使用 `msw/node`；其 CLI 的 Inquirer 传递链中，新版 `@in
 后续重新解析依赖时须再次核对完整传递链的 engines。按锁文件重新安装并重启开发工具后生效；
 构建后的前端资源须重新部署，回退锁文件会恢复旧版本依赖。
 
+开发依赖分组（#768）按原 Dependabot 目标更新 25 项，不追到当前 latest：直接依赖为
+`@playwright/test` 1.65.1、`@testing-library/user-event` 14.6.13、`@types/node` 25.9.12、
+axe-core 4.14.1、`eslint-plugin-react-refresh` 0.5.8、PostCSS 8.5.34 和 TypeScript ESLint 8.74.0，
+其余为 Babel、浏览器数据、brace-expansion、cross-spawn、Rollup、ws 等传递锁定更新；以提交的锁文件为准，
+其中 Rollup 锁定为 4.68.9、brace-expansion 为 5.1.0，低于 PR 说明表所列版本，本次不追加更新。
+Inquirer 传递链更新至 `@inquirer/ansi` 2.1.1、`@inquirer/confirm` 6.4.1 及配套 core、figures、type；
+这些补丁版本的 engines 恢复 `^20.17.0`，整条链在现行 Node 20 合同下可解析，因此不再暂缓。
+PostCSS 8.5.32 起声明 `nanoid` `^3.3.20`，根 override 仍锁定已核的 3.3.18：PostCSS 只使用
+`nanoid/non-secure`，该入口在 3.3.18 与 3.3.20 间逐字节相同，3.3.19/3.3.20 也未对应已发布公告，
+所以保留原 override，不因范围提示改动该保护。typescript-estree 本地修补随 TypeScript ESLint
+迁移至 8.74.0（见下节）。锁文件经 npm 11 原生写入，只改 estree 及其四个同版本依赖并移除已无需的
+嵌套副本，其他锁定记录和平台元数据不变。按新锁文件重新安装并重启开发工具后生效；回退锁文件会
+恢复旧版本依赖，无 API、运行时配置或数据库迁移。
+
 
 ### lint 依赖的本地可重复修补
 
@@ -168,7 +182,7 @@ MSW 的测试使用 `msw/node`；其 CLI 的 Inquirer 传递链中，新版 `@in
 的兼容修补，并修复 [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)
 与 [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)。受影响的父包如下。
 ESLint 9.39.4、config-array 0.21.2、eslintrc 3.3.7、jsx-a11y 6.10.2 和
-typescript-estree 8.72.2。三个 scoped 父包的 override 引用同名根声明；保留真实
+typescript-estree 8.74.0。三个 scoped 父包的 override 引用同名根声明；保留真实
 上游 name/version、许可证和其他包语义，不依赖安装后修改器或 matcher 兼容层。
 
 可信输入及逐文件配方位于 [dependency-patches](../../web/dependency-patches/sources.json)
@@ -189,8 +203,12 @@ python3 scripts/build-lint-dependency-patches.py --work-dir "$PATCH_WORK/build" 
 `PATCH_WORK` 指向预先独占创建的项目 scratch 目录；已有不同产物默认拒绝覆盖，
 只有复核来源和配方后才使用 `--replace`。不运行 npm pack 或第三方生命周期代码。
 父包或其固定 requester 版本改变时必须重新核来源、配方及真实消费者，不能自动沿用旧补丁。
-typescript-estree 8.72.2 迁移时重新核对了其官方归档身份及 TypeScript ESLint 8.72.2
-的五条 ESLint peer requester 和四条 estree dependency requester；空文件配方仍只改包清单与附加说明。
+typescript-estree 8.74.0 迁移时重新核对了其官方归档身份及 TypeScript ESLint 8.74.0
+的五条 ESLint peer requester 和四条 estree dependency requester，以及 react-refresh 0.5.8
+的 ESLint peer；空文件配方仍只改包清单与附加说明。上游 8.74.0 已将声明改为 minimatch `^11.0.1`，
+该范围仍允许受上述公告影响的 11.0.1–11.0.7，也不受本校验约束，因此继续以本地归档精确声明 11.0.10。
+8.74.0 新增的 `@typescript/native` 是可选 peer，本项目未安装也未启用该后端。
+迁移时同时更新生成器与安装校验器的官方输入固定值，并让 `package.json` 和锁文件指向同一新归档。
 config-array 的 matcher 类型采用 v11 公开接口；匹配语义也按 v11，不模拟完整 v3 行为。
 
 `npm run check:dependency-patches` 只读核对来源、配方、产物、锁文件、已安装完整文件集、

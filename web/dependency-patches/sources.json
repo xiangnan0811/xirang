@@ -25,25 +25,25 @@
         },
         {
           "name": "@typescript-eslint/eslint-plugin",
-          "version": "8.72.2",
+          "version": "8.74.0",
           "dependencyType": "peerDependencies",
           "spec": "^8.57.0 || ^9.0.0 || ^10.0.0"
         },
         {
           "name": "@typescript-eslint/parser",
-          "version": "8.72.2",
+          "version": "8.74.0",
           "dependencyType": "peerDependencies",
           "spec": "^8.57.0 || ^9.0.0 || ^10.0.0"
         },
         {
           "name": "@typescript-eslint/type-utils",
-          "version": "8.72.2",
+          "version": "8.74.0",
           "dependencyType": "peerDependencies",
           "spec": "^8.57.0 || ^9.0.0 || ^10.0.0"
         },
         {
           "name": "@typescript-eslint/utils",
-          "version": "8.72.2",
+          "version": "8.74.0",
           "dependencyType": "peerDependencies",
           "spec": "^8.57.0 || ^9.0.0 || ^10.0.0"
         },
@@ -61,13 +61,13 @@
         },
         {
           "name": "eslint-plugin-react-refresh",
-          "version": "0.5.7",
+          "version": "0.5.8",
           "dependencyType": "peerDependencies",
           "spec": "^9 || ^10"
         },
         {
           "name": "typescript-eslint",
-          "version": "8.72.2",
+          "version": "8.74.0",
           "dependencyType": "peerDependencies",
           "spec": "^8.57.0 || ^9.0.0 || ^10.0.0"
         }
@@ -116,35 +116,35 @@
     },
     {
       "name": "@typescript-eslint/typescript-estree",
-      "version": "8.72.2",
-      "url": "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.72.2.tgz",
-      "integrity": "sha512-pQEGqIK/cqEvKivVWaFLYpe7XYejFxfuAOi4mu1oAWFvIo36aRHI9esRFTUxcIy/z8N482RJyH+LpZB0ZIU7Ow==",
-      "artifact": "typescript-eslint-typescript-estree-8.72.2-xirang-minimatch11-r2.tgz",
+      "version": "8.74.0",
+      "url": "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.74.0.tgz",
+      "integrity": "sha512-wL348k6l92DNG+kPP5rVpKwNBoz7a3xRZy3TPKc1uymQttd7u7gcMv3eENmcuh4CjC4mO3FTM0DYstFXMyDLuw==",
+      "artifact": "typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r2.tgz",
       "license": "MIT",
       "requesters": [
         {
           "name": "@typescript-eslint/parser",
-          "version": "8.72.2",
+          "version": "8.74.0",
           "dependencyType": "dependencies",
-          "spec": "8.72.2"
+          "spec": "8.74.0"
         },
         {
           "name": "@typescript-eslint/type-utils",
-          "version": "8.72.2",
+          "version": "8.74.0",
           "dependencyType": "dependencies",
-          "spec": "8.72.2"
+          "spec": "8.74.0"
         },
         {
           "name": "@typescript-eslint/utils",
-          "version": "8.72.2",
+          "version": "8.74.0",
           "dependencyType": "dependencies",
-          "spec": "8.72.2"
+          "spec": "8.74.0"
         },
         {
           "name": "typescript-eslint",
-          "version": "8.72.2",
+          "version": "8.74.0",
           "dependencyType": "dependencies",
-          "spec": "8.72.2"
+          "spec": "8.74.0"
         }
       ]
     }

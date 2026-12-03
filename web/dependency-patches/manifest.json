@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "revision": 2,
   "advisory": "GHSA-g3hv-75wg-m249",
-  "sourcesSha256": "6768f1ce1344e805ec324f4b4bf6d0d66922019201f2eafb131e451bccde890e",
+  "sourcesSha256": "af531a68814ba6f10ffcdf7ae9d05a185e80393fdb3d8b5ce82ce167caedc2b2",
   "recipesSha256": "595b4b70e125d00fcac9740d9f251557dbafd4887687861cfe63669315e109fe",
   "buildToolchain": {
     "python": "CPython 3.14.10",
@@ -522,16 +522,16 @@
     },
     {
       "name": "@typescript-eslint/typescript-estree",
-      "version": "8.72.2",
-      "artifact": "typescript-eslint-typescript-estree-8.72.2-xirang-minimatch11-r2.tgz",
+      "version": "8.74.0",
+      "artifact": "typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r2.tgz",
       "upstream": {
-        "url": "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.72.2.tgz",
-        "integrity": "sha512-pQEGqIK/cqEvKivVWaFLYpe7XYejFxfuAOi4mu1oAWFvIo36aRHI9esRFTUxcIy/z8N482RJyH+LpZB0ZIU7Ow=="
+        "url": "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.74.0.tgz",
+        "integrity": "sha512-wL348k6l92DNG+kPP5rVpKwNBoz7a3xRZy3TPKc1uymQttd7u7gcMv3eENmcuh4CjC4mO3FTM0DYstFXMyDLuw=="
       },
-      "integrity": "sha512-0wLm/q6oINWX2AzUoEqK5bdBFb42Plm2o8EXfINSbStlgQU3eU0j86qLjfCyecAghi2VFLr9i9lfrszKJBOSig==",
+      "integrity": "sha512-8JSxoKCtPy9xg+ilGEChCbAZF3dKHvuoWrg+V3341EAwfmfAoiG5UQSjmtBteOE7xYeMrEbST/T9aySJSHWLkQ==",
       "patch": {
-        "path": "patches/typescript-eslint-typescript-estree-8.72.2-xirang-minimatch11-r2.patch",
-        "sha256": "9f4f25e783ab3270b820707bc29f005cc6894cbb61c1dbe72027ba6bff7dcecb"
+        "path": "patches/typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r2.patch",
+        "sha256": "bcfbef83a44aca66adaf9a6be03452e4be6f37b8bba736645640c9629f93a2fe"
       },
       "files": [
         {
@@ -546,7 +546,7 @@
         },
         {
           "path": "XIRANG-MODIFICATIONS.txt",
-          "sha256": "76550c87dbd03304b978bddaba8b8d67a42307d0b3c470498d71335502c13e8d",
+          "sha256": "b7d77d333f51ba91e46b2214befaa3bea86ed3ef30c15e9b03eb7953a3f3833a",
           "mode": "0644"
         },
         {
@@ -576,7 +576,7 @@
         },
         {
           "path": "dist/check-syntax-errors.js",
-          "sha256": "b031423376c75f4c47a4a22e995768c9cad198b374cef12fe2ec82cf8289dafc",
+          "sha256": "1570856531df003259bf6062e987dce13e0f45e663f34bf20e2860848913f3bd",
           "mode": "0644"
         },
         {
@@ -586,7 +586,7 @@
         },
         {
           "path": "dist/clear-caches.js",
-          "sha256": "a0bc85a3d74c261992c4f7c519c1980c65d6cdc99c29b40aa3c730b759fb664c",
+          "sha256": "b145fbf4571a62be1e531af938ef5a00b9d2d9aa72f55662dde20527c713ea74",
           "mode": "0644"
         },
         {
@@ -606,7 +606,7 @@
         },
         {
           "path": "dist/convert.js",
-          "sha256": "b4fb5ecb49de128ea39681570b1cf3480581f5252f1849d0beb1e96dfb3ec694",
+          "sha256": "ab2de9f6d629bba89fffdf6a0dbe86e1a5eef07565cbb0d06905b56dce06a685",
           "mode": "0644"
         },
         {
@@ -770,6 +770,126 @@
           "mode": "0644"
         },
         {
+          "path": "dist/native/checkNativeVersion.d.ts",
+          "sha256": "8e609bb71c20b858c77f0e9f90bb1319db8477b13f9f965f1a1e18524bf50881",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/checkNativeVersion.js",
+          "sha256": "693be976ec84d84746652b56621f5779fd84ef13595b8fea8b1ca04b10461394",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/createNativeProjectService.d.ts",
+          "sha256": "27f7229bc018b8a9cd308ef14e358395ff857b419c56c8d99d3547b7bc07f427",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/createNativeProjectService.js",
+          "sha256": "eb1c79bc0e50f5496949c3af8f76d60f714b70b7e6a75f9ba857569965ac5c0c",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/index.d.ts",
+          "sha256": "9608d947151ee039d63006b445e0af9f479f8f1791b8b6c4b2ea7493b4d98319",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/index.js",
+          "sha256": "d937ef46b67d40a8ce03f4e2c39a23f026907ac1c8a3015712f595bf800d3789",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/nativeCheckerAdapter.d.ts",
+          "sha256": "40c8812997b935e1547589e9cc5b98594a85f1852f9d896db4f06cab29ac2ae2",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/nativeCheckerAdapter.js",
+          "sha256": "e45f301d2a2e14c7c05c0e6c856e3cd2aff094cce0b1a19e1e18c5731f1cf922",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/nativeNodeAdapter.d.ts",
+          "sha256": "03720f4a9e5eb563b66ac43499bf36e8b861a18079fbb3d82fa523d5990b9b4e",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/nativeNodeAdapter.js",
+          "sha256": "cfa1578a59f5451abd6d23496380be2a03269c689c00da75b5e2fc4e63d1ffb3",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/nativeProgramAdapter.d.ts",
+          "sha256": "f90d427c64b6cdeb3c39d990dc02763d50fe4f9d317ae4b21decc085661b9523",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/nativeProgramAdapter.js",
+          "sha256": "744108791463d810ea7a28f5b457cd6a492a7e0471c3a6e1ea7e2358a0d64ca2",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/nativeTypeAdapter.d.ts",
+          "sha256": "321b1481f0c41e3f16dd02dce89d30753c6a6bec1321773595263a077ee2a70e",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/nativeTypeAdapter.js",
+          "sha256": "ed3bcb1ad9c31cb115a58fa06fb54032808f440e10ba6d55a651d2307dc79e0c",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/parseAndGenerateNativeServices.d.ts",
+          "sha256": "1c49ea36919c34839470a03595252355a8efe11b1cd8e43eb4b8cd2e88414af5",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/parseAndGenerateNativeServices.js",
+          "sha256": "105203ac942e1eb1931bbe72fba1755ec37d23a3c4dff5bcf982d5236d06b559",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/throwOnUnsupportedMembers.d.ts",
+          "sha256": "d0fdf4f78d87f8dd4d005c2fd2dfbe4ce056de68ea3ad624f77931e60dbf7f25",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/throwOnUnsupportedMembers.js",
+          "sha256": "64e1eb7cd6ad27c2fdeb866bd3f80c6569c944ba93506440b3b430b44d45523d",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/translateFlags.d.ts",
+          "sha256": "449fa997e657b2783ab7d0654ca03da2c22a8c572d52cb23a1a92d13ab68dd10",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/translateFlags.js",
+          "sha256": "0d61939f111ced10426a0c1977e196f2a6ce8bea0df572383c6f7149bc762d66",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/types.d.ts",
+          "sha256": "9c2976a52ea50ca2a960fc0f4dd9d7d3086ad17fbecf1301a255575a37b44589",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/native/types.js",
+          "sha256": "b0d2bc4142d0c62d43f996aaeb64f22c4889ac853f8a3765758b505d972d0149",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/nativeParserRegistry.d.ts",
+          "sha256": "4cc823265309d938002fc95b7b0f25a753dc4cdd9a9725fe9cf31ab18d2345d6",
+          "mode": "0644"
+        },
+        {
+          "path": "dist/nativeParserRegistry.js",
+          "sha256": "349bd25618f5c5b79fb4be35458f63238ba82f069344ab40ff0aced837d9f9b0",
+          "mode": "0644"
+        },
+        {
           "path": "dist/node-utils.d.ts",
           "sha256": "2cb6713aff9ae0ff160ea7cf286806b6a4400f40aac4ae675fa3079b0e60a9c3",
           "mode": "0644"
@@ -801,12 +921,12 @@
         },
         {
           "path": "dist/parseSettings/createParseSettings.d.ts",
-          "sha256": "971cf52e11d6b5fd6f86f908c44c487c6bf17843e7175955e470b5ba644ee25a",
+          "sha256": "e4a9bf039e104d7fe509fd18fd6b6885c947389922302dfaa2eeae9ed4e7cfb6",
           "mode": "0644"
         },
         {
           "path": "dist/parseSettings/createParseSettings.js",
-          "sha256": "7c0bd435c35acfda449853dd49e4643e030a6466bbfb9d147cd52ec55c6c8f33",
+          "sha256": "4d34476cb47abe812de806c421e0c51a7bd195c751dac5e2e8a8c8901bac5bc8",
           "mode": "0644"
         },
         {
@@ -821,7 +941,7 @@
         },
         {
           "path": "dist/parseSettings/index.d.ts",
-          "sha256": "da633553c8248c6ee21fd93a667d71ba4dcefc64f33632e3dc20ded5cbdd317c",
+          "sha256": "4b2116b16e3d70e28035b608934cad7ed1368677e19787328d3e3c24cb08f343",
           "mode": "0644"
         },
         {
@@ -876,7 +996,7 @@
         },
         {
           "path": "dist/parser.js",
-          "sha256": "03f47bd5581ffb1af3d20af142dd8b4466a61735454b0d24b0a56171bde51b72",
+          "sha256": "9fed1b2f4f52649d1c5127cc53e6e896d0bac13f5fa47c5c3acf6f5d30c88f48",
           "mode": "0644"
         },
         {
@@ -961,12 +1081,12 @@
         },
         {
           "path": "dist/version-check.d.ts",
-          "sha256": "e6b92657c5108dd00f77e51cff0d522a10f93a900d75597440c50bb64d4278bd",
+          "sha256": "864640862634b0646b77fe90c14dc2fd40747e4dc6cc4a0065a29a97c81b65cd",
           "mode": "0644"
         },
         {
           "path": "dist/version-check.js",
-          "sha256": "eb121d2b4cc61afb1fc63117d518c285f5aae23dc85115dcc204e95fd69f3225",
+          "sha256": "56aa9871223d6fdd322952d462330fbb6d28058c0e338ae43325d3957f6541e5",
           "mode": "0644"
         },
         {
@@ -991,7 +1111,7 @@
         },
         {
           "path": "package.json",
-          "sha256": "dc59f16564f6e7ef05fd3261e9fa0a7f7e9a622175fc5ab2ba144c1ed23da72a",
+          "sha256": "3e49bcd11a23ddce2234ede43798a99abde0be2b7e2d29a5e9e0a53b4706e89d",
           "mode": "0644"
         }
       ],
@@ -999,12 +1119,12 @@
         {
           "path": "XIRANG-MODIFICATIONS.txt",
           "beforeSha256": null,
-          "afterSha256": "76550c87dbd03304b978bddaba8b8d67a42307d0b3c470498d71335502c13e8d"
+          "afterSha256": "b7d77d333f51ba91e46b2214befaa3bea86ed3ef30c15e9b03eb7953a3f3833a"
         },
         {
           "path": "package.json",
-          "beforeSha256": "e80c0a230f1d94751af1a91ce2431759781f40e206f8d9b67f0b7db90714c39c",
-          "afterSha256": "dc59f16564f6e7ef05fd3261e9fa0a7f7e9a622175fc5ab2ba144c1ed23da72a"
+          "beforeSha256": "1414e9cdb9d59e97523d03a06e644a3b369f8ce371fcc50be381e195b1ecb785",
+          "afterSha256": "3e49bcd11a23ddce2234ede43798a99abde0be2b7e2d29a5e9e0a53b4706e89d"
         }
       ]
     },
