@@ -12,6 +12,22 @@
     },
     {
       "arch": "aarch64",
+      "file": "busybox-1.37.0-r32.apk",
+      "name": "busybox",
+      "sha256": "eaeb4010d202044699cf0d58dcf4359bc05091d30cc32f1697daa984a7ec1d00",
+      "size": 521968,
+      "version": "1.37.0-r32"
+    },
+    {
+      "arch": "noarch",
+      "file": "busybox-binsh-1.37.0-r32.apk",
+      "name": "busybox-binsh",
+      "sha256": "532756e34e7416f67a49a95823a37930657edb122b59c43f4c30488558ad52c5",
+      "size": 1542,
+      "version": "1.37.0-r32"
+    },
+    {
+      "arch": "aarch64",
       "file": "gcc-15.2.0-r5.apk",
       "name": "gcc",
       "sha256": "ff3fecfc32c9a1bed4a47a32ccfee6f6f575708258f912c218dce8ed0d892221",
@@ -121,6 +137,14 @@
       "sha256": "45afe0a9f78de3402b6b5d11f5153ed955bf59d59b45344d9c3fed9f4bbf2f66",
       "size": 2540248,
       "version": "1.2.6-r3"
+    },
+    {
+      "arch": "aarch64",
+      "file": "ssl_client-1.37.0-r32.apk",
+      "name": "ssl_client",
+      "sha256": "35ae2327d35ec12592ee3e46718dbcb42cac665ec16a1b0b430c331cd4628a97",
+      "size": 5068,
+      "version": "1.37.0-r32"
     },
     {
       "arch": "aarch64",
@@ -261,12 +285,12 @@
     {
       "arch": "aarch64",
       "name": "busybox",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r32"
     },
     {
-      "arch": "aarch64",
+      "arch": "noarch",
       "name": "busybox-binsh",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r32"
     },
     {
       "arch": "aarch64",
@@ -371,7 +395,7 @@
     {
       "arch": "aarch64",
       "name": "ssl_client",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r32"
     },
     {
       "arch": "aarch64",
@@ -388,12 +412,15 @@
   "platform": "linux/arm64",
   "role": "cgo-builder",
   "roots": [
+    "busybox-binsh=1.37.0-r32",
+    "busybox=1.37.0-r32",
     "gcc=15.2.0-r5",
     "libcrypto3=3.5.10-r0",
     "libssl3=3.5.10-r0",
     "musl-dev=1.2.6-r3",
     "musl-utils=1.2.6-r3",
     "musl=1.2.6-r3",
+    "ssl_client=1.37.0-r32",
     "zlib=1.4-r0"
   ],
   "schema_version": 1,
