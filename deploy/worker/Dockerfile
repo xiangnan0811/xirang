@@ -1,6 +1,6 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:94af02cbb9e3f6c55e2bd0aa5aa0579d7098da2bd30feade87ce3a46792b837b AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:e8471980417258603eeb0ec814911c711b36478c44712a434e4b65d2cacdc296 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:c40662eedb613ab088ffbb79a2e5f19a53dc53345dc6b32f89bb368ad42b82ce AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:321791958e45be9aaf27a9bc55c6150a040630acb56ea2694cf0a452fcbb6d84 AS worker-runtime-inputs
 
 # Retained golang:1.27.4-alpine3.24 platform images; upstream identities are in the lock.
 FROM docker.io/linnea7171/xirang@sha256:adf296efebd945f153f77f6fe1b7806be3f50f09c7edbc4f815deb8cb1932da4 AS worker-builder
@@ -12,12 +12,15 @@ ARG TARGETARCH
 COPY backend/go.mod backend/go.sum ./
 RUN --network=none --mount=from=cgo-builder-inputs,source=/inputs,target=/build-inputs \
     sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- \
+      busybox-binsh=1.37.0-r32 \
+      busybox=1.37.0-r32 \
       gcc=15.2.0-r5 \
       libcrypto3=3.5.10-r0 \
       libssl3=3.5.10-r0 \
       musl-dev=1.2.6-r3 \
       musl-utils=1.2.6-r3 \
       musl=1.2.6-r3 \
+      ssl_client=1.37.0-r32 \
       zlib=1.4-r0
 RUN go mod download
 
@@ -41,6 +44,8 @@ ARG TARGETARCH
 RUN --network=none --mount=from=worker-runtime-inputs,source=/inputs,target=/build-inputs \
     sh /build-inputs/install.sh worker-runtime "$TARGETARCH" -- \
       bash=5.3.3-r1 \
+      busybox-binsh=1.37.0-r31 \
+      busybox=1.37.0-r31 \
       clamav=1.4.4-r0 \
       ffmpeg=8.0.1-r1 \
       font-noto-cjk=0_git20220127-r1 \
@@ -54,6 +59,7 @@ RUN --network=none --mount=from=worker-runtime-inputs,source=/inputs,target=/bui
       musl=1.2.5-r24 \
       poppler-utils=25.12.0-r0 \
       python3=3.12.16-r0 \
+      ssl_client=1.37.0-r31 \
       tesseract-ocr-data-chi_sim=5.5.1-r0 \
       tesseract-ocr-data-eng=5.5.1-r0 \
       tesseract-ocr=5.5.1-r0 \

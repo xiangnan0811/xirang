@@ -750,3 +750,7 @@ Core 与 Worker 运行阶段将相同的两个库从 `3.5.9-r1` 升至 `3.5.10-r
 [CVE-2026-124709](https://security.alpinelinux.org/vuln/CVE-2026-124709)。核对八份安装清单后确认，
 版本变化仅涉及这两个库，基础镜像、安装器和可信密钥均相同。Core 和启用的 Worker 须同源重建，
 配套更新各架构的最终闭包及授权签名制品。正式产品的镜像扫描和运行验证由产品 CI 执行。
+
+### Core 和 Worker 的 BusyBox 安全更新
+
+[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/47024669166/attempts/2) 在配方提交 `d7b6b594bc99906fcb7697cb343f51da7c65a067` 上完成签名验证、断网重放、扫描及锁签名。八份 APK 事务中，Alpine 3.23 的 Core 和 Worker 运行阶段由 `1.37.0-r30` 升至 `1.37.0-r31`，Alpine 3.24 的两个构建阶段由 `1.37.0-r31` 升至 `1.37.0-r32`。变更仅涉及 `busybox`、`busybox-binsh` 和 `ssl_client`，修复 [CVE-2026-140044](https://security.alpinelinux.org/vuln/CVE-2026-140044)。基础镜像、安装器与可信密钥保持一致。更新后的 Worker 投影与签名 lock 来源相同，最终镜像扫描和运行检查由产品 CI 执行。

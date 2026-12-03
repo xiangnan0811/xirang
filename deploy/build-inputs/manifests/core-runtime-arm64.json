@@ -28,6 +28,22 @@
     },
     {
       "arch": "aarch64",
+      "file": "busybox-1.37.0-r31.apk",
+      "name": "busybox",
+      "sha256": "9bb7137e44588e72c42c8e2d013b940b0a6148fad06f17d1b22c5069ec689db4",
+      "size": 521876,
+      "version": "1.37.0-r31"
+    },
+    {
+      "arch": "noarch",
+      "file": "busybox-binsh-1.37.0-r31.apk",
+      "name": "busybox-binsh",
+      "sha256": "c2397c728822433cea79c986f68486147740b21ea7136da541b3dfc68829b9ea",
+      "size": 1543,
+      "version": "1.37.0-r31"
+    },
+    {
+      "arch": "aarch64",
       "file": "c-ares-1.34.9-r0.apk",
       "name": "c-ares",
       "sha256": "2af302c4a232fff2abeb56ec9f16edabdb06f0e5f8d040d6e466e91f1c473d00",
@@ -289,6 +305,14 @@
       "sha256": "55c5f9d617818f75d0cdfafdc8054629988e5a39422f19357e6f7d82ae429502",
       "size": 1062415,
       "version": "3.53.4-r0"
+    },
+    {
+      "arch": "aarch64",
+      "file": "ssl_client-1.37.0-r31.apk",
+      "name": "ssl_client",
+      "sha256": "de5747b3f3193501d1ca7a52e7d1660543203da6cc107e76fac9c9cc7d85f0c4",
+      "size": 5077,
+      "version": "1.37.0-r31"
     },
     {
       "arch": "aarch64",
@@ -743,12 +767,12 @@
     {
       "arch": "aarch64",
       "name": "busybox",
-      "version": "1.37.0-r30"
+      "version": "1.37.0-r31"
     },
     {
-      "arch": "aarch64",
+      "arch": "noarch",
       "name": "busybox-binsh",
-      "version": "1.37.0-r30"
+      "version": "1.37.0-r31"
     },
     {
       "arch": "aarch64",
@@ -1133,7 +1157,7 @@
     {
       "arch": "aarch64",
       "name": "ssl_client",
-      "version": "1.37.0-r30"
+      "version": "1.37.0-r31"
     },
     {
       "arch": "aarch64",
@@ -1177,6 +1201,8 @@
   "roots": [
     "bash=5.3.3-r1",
     "brotli-libs=1.2.1-r0",
+    "busybox-binsh=1.37.0-r31",
+    "busybox=1.37.0-r31",
     "c-ares=1.34.9-r0",
     "curl=8.23.0-r0",
     "libcrypto3=3.5.10-r0",
@@ -1194,6 +1220,7 @@
     "postgresql18-client=18.7-r0",
     "rsync=3.5.2-r1",
     "sqlite=3.53.4-r0",
+    "ssl_client=1.37.0-r31",
     "tiff=4.7.2-r0",
     "tzdata=2026f-r0",
     "util-linux-misc=2.41.6-r1",

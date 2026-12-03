@@ -12,6 +12,22 @@
     },
     {
       "arch": "x86_64",
+      "file": "busybox-1.37.0-r32.apk",
+      "name": "busybox",
+      "sha256": "5aa726009dd00e4b0f07cc78b8ed7310c02dd628e2cc093cd8d2af577538b88b",
+      "size": 504768,
+      "version": "1.37.0-r32"
+    },
+    {
+      "arch": "noarch",
+      "file": "busybox-binsh-1.37.0-r32.apk",
+      "name": "busybox-binsh",
+      "sha256": "d07c503fd58968b3246c37a03084f053e58aaa81e7317a89983e603e93c30b8b",
+      "size": 1565,
+      "version": "1.37.0-r32"
+    },
+    {
+      "arch": "x86_64",
       "file": "gcc-15.2.0-r5.apk",
       "name": "gcc",
       "sha256": "d1d482472ed91240731c60dbae8176bc1e32e1dfb694856da6759f6d32716325",
@@ -121,6 +137,14 @@
       "sha256": "310b51cff12e1d5ce5f135c558a82e2550427da5465bbd16c9ff9b05e63ee3d9",
       "size": 3422063,
       "version": "1.2.6-r3"
+    },
+    {
+      "arch": "x86_64",
+      "file": "ssl_client-1.37.0-r32.apk",
+      "name": "ssl_client",
+      "sha256": "4e3079af6bfb7ff406283fca446100744543defdbae4baa61b1787028e4d7739",
+      "size": 4683,
+      "version": "1.37.0-r32"
     },
     {
       "arch": "x86_64",
@@ -261,12 +285,12 @@
     {
       "arch": "x86_64",
       "name": "busybox",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r32"
     },
     {
-      "arch": "x86_64",
+      "arch": "noarch",
       "name": "busybox-binsh",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r32"
     },
     {
       "arch": "x86_64",
@@ -371,7 +395,7 @@
     {
       "arch": "x86_64",
       "name": "ssl_client",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r32"
     },
     {
       "arch": "x86_64",
@@ -388,12 +412,15 @@
   "platform": "linux/amd64",
   "role": "cgo-builder",
   "roots": [
+    "busybox-binsh=1.37.0-r32",
+    "busybox=1.37.0-r32",
     "gcc=15.2.0-r5",
     "libcrypto3=3.5.10-r0",
     "libssl3=3.5.10-r0",
     "musl-dev=1.2.6-r3",
     "musl-utils=1.2.6-r3",
     "musl=1.2.6-r3",
+    "ssl_client=1.37.0-r32",
     "zlib=1.4-r0"
   ],
   "schema_version": 1,
