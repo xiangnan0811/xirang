@@ -394,6 +394,55 @@ class ClassificationTest(unittest.TestCase):
             api.event['changes'] = changes
             self.assertEqual(api.classify()['reason'], 'unknown-changes')
 
+    def test_stale_base_only_repairs_source_record(self):
+        api = FakeAPI()
+        api.event['pull_request']['base']['sha'] = D
+        result = api.classify()
+        self.assertEqual(result['mode'], 'source')
+        record = ci.event_record(api.event, api.ctx, result)
+        self.assertEqual(record, source_record(run_id=400) | {'action': 'edited', 'change_keys': ['title'],
+                                                              'reason': 'evidence-unavailable'})
+        metadata = {'mode': 'metadata', 'reason': 'unchanged-open-candidate',
+                    'source_run': {'run_id': 200, 'run_attempt': 1, 'artifact_id': 1200}}
+        self.assertIsNone(ci.event_record(api.event, api.ctx, metadata)['pull_request'])
+
+    def test_stale_base_rejects_unbound_checkout(self):
+        mutations = {
+            'wrong ref': lambda event, ctx: ctx.__setitem__('event_ref', 'refs/pull/8/merge'),
+            'wrong head': lambda event, ctx: event['pull_request']['head'].__setitem__('sha', C),
+            'wrong head repository': lambda event, ctx: event['pull_request']['head'].__setitem__('repo', {'id': 11, 'full_name': 'other/project'}),
+            'wrong base repository': lambda event, ctx: event['pull_request']['base'].__setitem__('repo', {'id': 11, 'full_name': 'other/project'}),
+            'wrong event repository': lambda event, ctx: event.__setitem__('repository', {'id': 11, 'full_name': 'other/project'}),
+            'closed': lambda event, ctx: event['pull_request'].__setitem__('state', 'closed'),
+            'missing parent': lambda event, ctx: ctx.__setitem__('checkout_parents', [A]),
+            'extra parent': lambda event, ctx: ctx.__setitem__('checkout_parents', [A, B, C]),
+            'invalid parent': lambda event, ctx: ctx.__setitem__('checkout_parents', ['invalid', B]),
+            'duplicate parents': lambda event, ctx: ctx.__setitem__('checkout_parents', [B, B]),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                event, ctx = copy.deepcopy(payload()), context()
+                event['pull_request']['base']['sha'] = D
+                mutate(event, ctx)
+                result = {'mode': 'source', 'reason': 'source-event', 'source_run': None}
+                self.assertIsNone(ci.event_record(event, ctx, result)['pull_request'])
+        event, ctx = copy.deepcopy(payload()), context()
+        event['pull_request']['base']['sha'] = D
+        event['pull_request']['merged'] = True
+        self.assertIsNone(ci.source_event_snapshot(event, ctx))
+        event, ctx = copy.deepcopy(payload()), context()
+        event['pull_request']['base']['sha'] = D
+        ctx['event_sha'] = D
+        self.assertIsNone(ci.source_event_snapshot(event, ctx))
+        with self.assertRaises(ci.EvidenceError):
+            ci.event_record(event, ctx, {'mode': 'source', 'reason': 'source-event', 'source_run': None})
+
+    def test_exact_and_merged_snapshots_are_unchanged(self):
+        result = {'mode': 'source', 'reason': 'source-event', 'source_run': None}
+        for merged in (False, True):
+            event, ctx = payload(merged), context(merged)
+            self.assertEqual(ci.event_record(event, ctx, result)['pull_request'], ci.event_snapshot(event, ctx))
+
     def test_candidate_differences_and_races_fail_closed(self):
         cases = [lambda a: a.pr['head'].__setitem__('sha', D),
                  lambda a: a.pr['base'].__setitem__('sha', D),
@@ -664,13 +713,16 @@ class CLITest(unittest.TestCase):
         event = payload()
         event['action'] = 'opened'
         event['pull_request']['head']['sha'] = head
-        event['pull_request']['base']['sha'] = base
+        event['pull_request']['base']['sha'] = A
         event['pull_request']['merge_commit_sha'] = None
         self.event.write_text(json.dumps(event))
         self.env.update(GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/7/merge', GITHUB_SHA=merge)
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(self.record.read_text())['pull_request']['merge_sha'], merge)
+        pr = json.loads(self.record.read_text())['pull_request']
+        self.assertEqual(pr['merge_sha'], merge)
+        self.assertEqual(pr['base_sha'], base)
+        self.assertEqual(pr['head_sha'], head)
         event['pull_request']['head']['sha'] = 'a' * 40
         self.event.write_text(json.dumps(event))
         result = self.invoke()

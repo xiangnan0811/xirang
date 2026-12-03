@@ -7,6 +7,11 @@
 - 更新 Core 和 Worker 运行阶段的 `busybox`、`busybox-binsh` 和 `ssl_client` 至 `1.37.0-r31`，Alpine 3.24 构建阶段更新至 `1.37.0-r32`，修复 [CVE-2026-140044](https://security.alpinelinux.org/vuln/CVE-2026-140044)。
 - 修复随新构建的镜像生效。换版前保全数据库、配置、匹配密钥和备份并排空在途任务。已启用 Worker 的部署须同源重建 Core 与 Worker，并配套更新目标架构运行时闭包、授权签名 bundle 和 proof。无需数据库迁移。回退旧版本时须使用匹配的镜像及制品，并会恢复旧包风险。
 
+### 持续集成
+
+- 所有 GitHub Actions 工作流统一升级至 `actions/checkout` v6.1.0。
+- 修复 PR 源码 CI 证明的 base 身份，使用实际测试的 merge 父提交并核对当前候选，避免过期 PR API base 导致证明失败。
+
 ## [0.75.2](https://github.com/xiangnan0811/xirang/compare/v0.75.1...v0.75.2) (2026-12-02)
 
 
