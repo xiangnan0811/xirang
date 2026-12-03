@@ -12,6 +12,16 @@
 - 所有 GitHub Actions 工作流统一升级至 `actions/checkout` v6.1.0。
 - 修复 PR 源码 CI 证明的 base 身份，使用实际测试的 merge 父提交并核对当前候选，避免过期 PR API base 导致证明失败。
 
+## [0.75.3](https://github.com/xiangnan0811/xirang/compare/v0.75.2...v0.75.3) (2026-12-03)
+
+
+### 🐛 Bug Fixes
+
+* **deps-dev:** 更新开发依赖和 TypeScript ESLint 补丁 ([#768](https://github.com/xiangnan0811/xirang/issues/768)) ([f848079](https://github.com/xiangnan0811/xirang/commit/f8480792e8662e1eebc175ce82fb0d1ccf5315e5))
+* **deps:** 更新 BusyBox 安全构建输入 ([#773](https://github.com/xiangnan0811/xirang/issues/773)) ([2ffb8c4](https://github.com/xiangnan0811/xirang/commit/2ffb8c4dbb5baf7065cf2308979dfed0b106266c))
+* **deps:** 更新 Go 依赖并修复 SFTP 断线判定 ([#760](https://github.com/xiangnan0811/xirang/issues/760)) ([564b366](https://github.com/xiangnan0811/xirang/commit/564b3668cddcf2c4ad03da1f8d3806bbbc7b4735))
+* **deps:** 更新前端生产依赖并保持入口预算 ([#758](https://github.com/xiangnan0811/xirang/issues/758)) ([406b3b9](https://github.com/xiangnan0811/xirang/commit/406b3b95d48129d1769a68ff058c6e8608b35012))
+
 ## [0.75.2](https://github.com/xiangnan0811/xirang/compare/v0.75.1...v0.75.2) (2026-12-02)
 
 
