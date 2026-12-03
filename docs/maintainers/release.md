@@ -203,6 +203,7 @@ checkout v6.0.3 的同版 commit pin 修正及 Restic 重复接口断言测试�
 范围，保留生产类型断言和行为测试，不新增运行行为、依赖版本、API、配置或 schema migration。
 随 pin 维护调整的静态合同测试只校验完整 SHA 引用格式及既有 CI 门禁，实际 commit 对象
 仍须上游核验；该测试修正不改变同 SHA 源码 CI、签名 fixture 或正式发布的准入要求。
+发布与描述同步工作流的 checkout 升至 v6.1.0；固定提交与维护规则见[仓库自动化](automation.md#actions-与-ci)。
 
 双语 key 对齐检查接入前端统一门禁属于 `ci`／测试／文档变更：只验证 `zh.ts` 与 `en.ts`
 的叶子 key 集合，沿正常 pre-push、本地 parity 与前端 CI 传播失败，不代表代码引用、

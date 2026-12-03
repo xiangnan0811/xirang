@@ -484,10 +484,9 @@ Core Compose 自测的 APK 绕过检查须完整消费经注释过滤的 Dockerf
 - 已归档或废弃的 action 应迁到受维护上游，再更新版本。Release Please 使用 `googleapis/release-please-action`。
 - 修改发布工作流时分别验证 amd64/arm64 构建和扫描的实际平台选择；multi-arch manifest 成功不能证明每个平台扫描正确。
 
-所有工作流的 `actions/checkout` 统一固定为 `v6.0.3` 的实际提交
-`df4cb1c069e1874edd31b4311f1884172cec0e10`，保留版本旁注和 Node 24 runtime。
-上游 `v6.0.3` 是附注 tag，`9f698171ed81b15d1823a05fc7211befd50c8ae0`
-是 tag 对象。固定 SHA 使用解析后的提交。
+所有工作流的 `actions/checkout` 统一固定为 `v6.1.0` 的实际提交
+`d23441a48e516b6c34aea4fa41551a30e30af803`，保留版本旁注和 Node 24 runtime。
+上游 `v6.1.0` tag 直接指向该提交。
 CI 静态合同测试检查 checkout 使用完整 40 位十六进制 SHA 引用，并保留事件 SHA、历史、
 metadata 分支及 required 检查的约束；不将某次 action 摘要写死为永久测试期望。
 SHA 的实际 commit 对象身份仍须按上述上游 tag 解析规则核验，格式检查不能替代对象核验。
