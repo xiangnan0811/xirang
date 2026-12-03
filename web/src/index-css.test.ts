@@ -74,7 +74,7 @@ function powerSaveTransitionShortenings(stylesheet: Root): Array<{
 
     for (const selector of powerSaveSelectors) {
       transitions.push({
-        important: declaration.important,
+        important: declaration.important === true,
         media: mediaAncestors(declaration),
         property: declaration.prop.toLowerCase(),
         selector,
@@ -98,7 +98,7 @@ function reducedMotionTransitionDurations(stylesheet: Root): Array<{
     rule.walkDecls("transition-duration", (declaration) => {
       transitions.push({
         durationMs: durationMilliseconds(declaration.value),
-        important: declaration.important,
+        important: declaration.important === true,
       });
     });
   });

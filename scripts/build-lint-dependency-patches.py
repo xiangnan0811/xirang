@@ -89,12 +89,12 @@ PACKAGES = {
         },
     },
     "@typescript-eslint/typescript-estree": {
-        "version": "8.72.2",
-        "url": "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.72.2.tgz",
-        "integrity": "sha512-pQEGqIK/cqEvKivVWaFLYpe7XYejFxfuAOi4mu1oAWFvIo36aRHI9esRFTUxcIy/z8N482RJyH+LpZB0ZIU7Ow==",
-        "artifact": "typescript-eslint-typescript-estree-8.72.2-xirang-minimatch11-r2.tgz",
+        "version": "8.74.0",
+        "url": "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.74.0.tgz",
+        "integrity": "sha512-wL348k6l92DNG+kPP5rVpKwNBoz7a3xRZy3TPKc1uymQttd7u7gcMv3eENmcuh4CjC4mO3FTM0DYstFXMyDLuw==",
+        "artifact": "typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r2.tgz",
         "license": "MIT",
-        "minimatch": "^10.2.2",
+        "minimatch": "^11.0.1",
         "recipe": {},
     },
 }
