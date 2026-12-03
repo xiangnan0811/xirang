@@ -197,7 +197,8 @@ function BatchCommandSession({
             name.trim() || undefined,
             retain,
             proof,
-            idempotencyKey
+            idempotencyKey,
+            { isCurrent: stillCurrent }
           );
           if (!stillCurrent()) return null;
           return created;

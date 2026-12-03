@@ -125,6 +125,20 @@ CI 的 npm 10.8.2 writer 会删除这些元数据，不采用其重写结果。�
 须重新构建并替换承载 `web/dist` 的 Core 镜像后生效；已打开的页面在新 Service Worker 接管后重载。
 无 API 或数据库迁移，回退旧镜像会恢复旧依赖版本。
 
+生产依赖 minor/patch 分组（#758）按原 Dependabot 锁文件目标更新：直接依赖
+`@tanstack/react-virtual` 3.14.28、react-router-dom 7.18.7、Recharts 3.11.2 和
+tailwind-merge 3.7.1；锁文件同步解析 virtual-core 3.19.13、react-router 7.18.7、
+`@babel/runtime` 7.29.16、csstype 3.2.4，以及 Recharts 传递链的 Redux Toolkit 2.15.0、
+immer 11.2.13 和 victory-vendor 38.1.1。以上版本以提交的锁记录为准（PR 描述中的
+Toolkit 2.16.0、immer 11.2.14 未实际解析）；`package.json` 与锁文件保持 Dependabot 原字节，
+保留 `libc` 平台元数据。tailwind-merge、react-router 增长，且新版 Recharts 不再依赖 clsx
+使其移入入口，入口 JS 从 498.75 KiB 增至 500.87 KiB；批量命令、配置导入导出与告警静默 API
+改由 `apiClient` 按需加载后为 498.55 KiB，JS 500 KiB 与 CSS 110 KiB 预算不变。首次写操作等待 chunk 期间关闭对话框
+或会话变化时不发请求（见[前端质量合同](../spec/frontend/quality-guidelines.md#语言资源)）。验证为
+Node 20.20.2／npm 10.8.2 干净安装、含开发依赖的 moderate 审计、bundle budget，
+以及受影响 API 的延迟加载回归与批量命令、配置导入导出、静默页面的定向测试。该更新只改变前端静态资源，
+须重新构建并替换承载 `web/dist` 的 Core 镜像后生效；无 API 或数据库迁移，回退旧镜像会恢复旧依赖版本。
+
 开发依赖分组（#721）按原目标完成 17 项：`@testing-library/user-event` 14.6.10、
 TypeScript ESLint 8.72.2、Vite 7.3.8，以及 Babel、regexpp、resolve-uri、覆盖率、
 浏览器数据、brace-expansion、enhanced-resolve、graceful-fs、Rollup 4.68.3 和 ws 的
