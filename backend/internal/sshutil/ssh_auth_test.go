@@ -97,6 +97,50 @@ func TestResolveSSHHostKeyCallbackAcceptsUnknownKeyOnceAndRejectsMismatch(t *tes
 	}
 }
 
+func TestLegacyDSAPinInMixedKnownHostsRejectsReplacement(t *testing.T) {
+	t.Setenv("SSH_STRICT_HOST_KEY_CHECKING", "true")
+	t.Setenv("SSH_AUTO_ACCEPT_NEW_HOSTS", "true")
+	path := filepath.Join(t.TempDir(), "known_hosts")
+	t.Setenv("SSH_KNOWN_HOSTS_PATH", path)
+	// A public-only test key; it is never used for signing or negotiation.
+	const legacyKey = "ssh-dss AAAAB3NzaC1kc3MAAACBAKOkE5Evi+hZaA8EaTgrkx/A3TSwinRXIdaLcX0f5OhTTpOinKRQFjnB6SGmcdamSz9u8OOzHjE52brSHKiGLtfVv8zzc34Kjpw4D89YvwNqq0Im4hEuFWSBts1FjA68ivQsQa02fMAimcbotBYlJFWV2BtWnxcFBrJtOkb9Uj+tAAAAFQCfI+Of5o935Enuz9WM7GCV8u1sxQAAAIB/Lmh9d4O5eyyy86hrvjWM0TF5/ril/fb1lN1NXUw0ovfacEumjrXiLikkZ9WEPMM54tj8h7h6hUvst7C4wv5qd8n6/8xOemoSkEb/ewj+EKK/nAeJ+5tPP+zAuIo0L1es8C3bi8WaDmwHKDJVSW6DZF/eWdNXUR3JSxb4Zneu6wAAAIAQk1tmFPmq/W7ueYVejfZWClIXkidqZMFtW/U+N2+pzqye+m98WqG1YffFfvnXEBz0wtzK3y530nhqPi9qUENGOaia50GDo4H9HsHtzJBRN5D/VltwdG96oDXGXkuY0P9C9Hb7ESjD712ezteMf+4zDRKW56BIvtHXecqGLnDRNQ=="
+	legacy, _, _, _, err := ssh.ParseAuthorizedKey([]byte(legacyKey))
+	if err != nil {
+		t.Fatalf("parse legacy public key: %v", err)
+	}
+	other := newTestPublicKey(t)
+	initial := []byte("legacy.example " + legacyKey + "\nother.example " + string(ssh.MarshalAuthorizedKey(other)))
+	if err := os.WriteFile(path, initial, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	callback, err := ResolveSSHHostKeyCallback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 22}
+	if err := callback("legacy.example:22", remote, legacy); err != nil {
+		t.Fatalf("recorded legacy pin rejected: %v", err)
+	}
+	for _, check := range []struct {
+		name string
+		run  func() error
+	}{
+		{"automatic", func() error { return callback("legacy.example:22", remote, other) }},
+		{"manual", func() error { _, err := recordNewKnownHost(path, "legacy.example:22", remote, other); return err }},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			var keyErr *HostKeyError
+			if err := check.run(); !errors.As(err, &keyErr) || keyErr.Kind != HostKeyMismatch {
+				t.Fatalf("replacement must be a mismatch, got %v", err)
+			}
+			actual, err := os.ReadFile(path)
+			if err != nil || string(actual) != string(initial) {
+				t.Fatalf("known_hosts changed after rejected replacement: %v", err)
+			}
+		})
+	}
+}
+
 func TestResolveSSHHostKeyCallbackFollowsDynamicAutoAcceptSource(t *testing.T) {
 	t.Setenv("SSH_STRICT_HOST_KEY_CHECKING", "true")
 	t.Setenv("SSH_AUTO_ACCEPT_NEW_HOSTS", "false")

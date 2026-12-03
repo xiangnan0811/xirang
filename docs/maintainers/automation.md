@@ -61,6 +61,17 @@ Go minor/patch 依赖组更新包含 `go-sqlite3 v1.14.53`。Export 围栏回归
 消费者验证；重新构建并替换二进制后生效，切换时按正常流程排空 WebSocket 连接并让客户端
 重新连接。回退旧二进制会恢复旧依赖风险；本更新无新增配置或 schema migration。
 
+Go minor/patch 分组（#760）更新 AWS SDK 及其传递模块、pgx、SFTP、Prometheus common、
+QUIC 和部分 `golang.org/x` 依赖；Go 1.27.4、SQLite 驱动与 `golang.org/x/sys`
+保持原版本。为保留既有 SSH 主机信任行为，暂缓 `x/crypto v0.59.0`：该版本移除
+DSA 解析并改变混合 `known_hosts` 文件及空 principal 列表的证书处理。`x/net v0.63.0`
+要求 `x/crypto v0.59.0`，`x/tools v0.53.0` 又要求 `x/net v0.63.0`，故分别保留
+`v0.62.0` 和 `v0.52.0`，不使用替换或额外配置。后续升级须验证旧主机记录、证书、
+密钥轮换及未知主机准入。`x/text v0.43.0` 与 `v0.44.0` 的 `unicode/norm` 和
+`cases` 实现及其表相同，Search 持久化 normalizer 版本保持不变；未来输出变化仍按
+搜索合同推进代次。模块完整性、受影响消费者和既有完整门禁仍须验证；更新后的后端
+依赖需要重新构建并部署相应二进制或镜像。
+
 ## 前端依赖审计
 
 更改锁文件、升级依赖或排查本地与 CI/Docker 差异时，使用与 [CI](../../.github/workflows/ci.yml)及 [Docker web-builder](../../deploy/allinone/Dockerfile)一致的 Node 主版本，当前两者均为 Node 20。不要把 Actions 自身的 JavaScript runtime 与项目 Node 版本混为一谈。
@@ -322,6 +333,15 @@ python3 -B scripts/ci-evidence.py status --case "$CASE" --refresh --observation 
 短期 artifact 保留期是额外期限，不能以尚未过期为由推迟这些操作；不得以另一次
 运行或较新的 checkout 补称原次证明。
 
+成功的 PR 源码运行以 GitHub 实际 checkout 的合成 merge 提交为准：source PR 记录的
+`base_sha` 和 `head_sha` 分别是该提交按序的第一、第二父提交，第二父提交还须匹配事件
+head。它们表示当次实际测试的历史 base／head，不把 PR API 可能滞后的 `base.sha`
+当作当前 base。认证的实时来源权威检查另行核对打开的 PR、当前 base／head refs 和
+实际 merge 候选，防止采集时身份漂移；记录格式不变。metadata 证明仍使用既有严格
+比较，证据不足或不匹配时由分类器回退完整源码检查，不扩大 metadata 信任范围。
+历史源码归档中原本为 `null` 的 PR 记录仍是无效来源，保留为部分证据，不补造记录。
+此修复不增加操作步骤、配置或 workflow 权限。
+
 适用的 metadata 快照须在对应源码和 metadata workflow 均尚未终结时采集
 `expected=pending`：PR Title 已成功，至少一个 metadata 验证者正在等待整个源码
 workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要求 metadata
@@ -498,10 +518,9 @@ Core Compose 自测的 APK 绕过检查须完整消费经注释过滤的 Dockerf
 - 已归档或废弃的 action 应迁到受维护上游，再更新版本。Release Please 使用 `googleapis/release-please-action`。
 - 修改发布工作流时分别验证 amd64/arm64 构建和扫描的实际平台选择；multi-arch manifest 成功不能证明每个平台扫描正确。
 
-所有工作流的 `actions/checkout` 统一固定为 `v6.0.3` 的实际提交
-`df4cb1c069e1874edd31b4311f1884172cec0e10`，保留版本旁注和 Node 24 runtime。
-上游 `v6.0.3` 是附注 tag，`9f698171ed81b15d1823a05fc7211befd50c8ae0`
-是 tag 对象。固定 SHA 使用解析后的提交。
+所有工作流的 `actions/checkout` 统一固定为 `v6.1.0` 的实际提交
+`d23441a48e516b6c34aea4fa41551a30e30af803`，保留版本旁注和 Node 24 runtime。
+上游 `v6.1.0` tag 直接指向该提交。
 CI 静态合同测试检查 checkout 使用完整 40 位十六进制 SHA 引用，并保留事件 SHA、历史、
 metadata 分支及 required 检查的约束；不将某次 action 摘要写死为永久测试期望。
 SHA 的实际 commit 对象身份仍须按上述上游 tag 解析规则核验，格式检查不能替代对象核验。
