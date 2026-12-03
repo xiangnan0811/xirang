@@ -61,6 +61,17 @@ Go minor/patch 依赖组更新包含 `go-sqlite3 v1.14.53`。Export 围栏回归
 消费者验证；重新构建并替换二进制后生效，切换时按正常流程排空 WebSocket 连接并让客户端
 重新连接。回退旧二进制会恢复旧依赖风险；本更新无新增配置或 schema migration。
 
+Go minor/patch 分组（#760）更新 AWS SDK 及其传递模块、pgx、SFTP、Prometheus common、
+QUIC 和部分 `golang.org/x` 依赖；Go 1.27.4、SQLite 驱动与 `golang.org/x/sys`
+保持原版本。为保留既有 SSH 主机信任行为，暂缓 `x/crypto v0.59.0`：该版本移除
+DSA 解析并改变混合 `known_hosts` 文件及空 principal 列表的证书处理。`x/net v0.63.0`
+要求 `x/crypto v0.59.0`，`x/tools v0.53.0` 又要求 `x/net v0.63.0`，故分别保留
+`v0.62.0` 和 `v0.52.0`，不使用替换或额外配置。后续升级须验证旧主机记录、证书、
+密钥轮换及未知主机准入。`x/text v0.43.0` 与 `v0.44.0` 的 `unicode/norm` 和
+`cases` 实现及其表相同，Search 持久化 normalizer 版本保持不变；未来输出变化仍按
+搜索合同推进代次。模块完整性、受影响消费者和既有完整门禁仍须验证；更新后的后端
+依赖需要重新构建并部署相应二进制或镜像。
+
 ## 前端依赖审计
 
 更改锁文件、升级依赖或排查本地与 CI/Docker 差异时，使用与 [CI](../../.github/workflows/ci.yml)及 [Docker web-builder](../../deploy/allinone/Dockerfile)一致的 Node 主版本，当前两者均为 Node 20。不要把 Actions 自身的 JavaScript runtime 与项目 Node 版本混为一谈。

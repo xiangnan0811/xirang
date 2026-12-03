@@ -10524,6 +10524,85 @@ func assertRecoveryDeleteIntentForTest(
 	}
 }
 
+func TestRecoverySFTPTargetDeleteRegularReadLossDisposition(t *testing.T) {
+	connectionLost := fmt.Errorf("read: %w", fmt.Errorf("%w: %w", sftp.ErrSSHFxConnectionLost, io.EOF))
+	for _, testCase := range []struct {
+		name        string
+		mode        string
+		want        error
+		disposition ordinaryDeleteDisposition
+	}{
+		{name: "connection lost before content", mode: "immediate", want: ErrRecoveryTargetUnavailable, disposition: ordinaryDeleteRetryable},
+		{name: "connection lost during content", mode: "partial", want: ErrRecoveryTargetUnavailable, disposition: ordinaryDeleteRetryable},
+		{name: "connection lost checking trailing byte", mode: "extra", want: ErrRecoveryTargetUnavailable, disposition: ordinaryDeleteRetryable},
+		{name: "connection lost checking empty file", mode: "extra-empty", want: ErrRecoveryTargetUnavailable, disposition: ordinaryDeleteRetryable},
+		{name: "short file EOF", mode: "short", want: ErrRecoveryTargetChanged, disposition: ordinaryDeleteContradictory},
+		{name: "short file unexpected EOF", mode: "unexpected", want: ErrRecoveryTargetChanged, disposition: ordinaryDeleteContradictory},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			payload := []byte("existing target content")
+			if testCase.mode == "extra-empty" {
+				payload = nil
+			}
+			value := newRecoverySFTPDeleteCaptureCaseForTest(t, payload)
+			readCalls := 0
+			value.client.open = func(name string) (recoveryTargetSFTPFile, error) {
+				file, err := value.base.Open(name)
+				if err != nil || name != value.finalPath {
+					return file, err
+				}
+				return &recoveryScriptedSFTPFile{base: file, read: func(buffer []byte) (int, error) {
+					readCalls++
+					if testCase.mode == "immediate" || testCase.mode == "extra-empty" {
+						return 0, connectionLost
+					}
+					if readCalls == 1 {
+						if testCase.mode != "extra" {
+							buffer = buffer[:len(buffer)/2]
+						}
+						return file.Read(buffer)
+					}
+					switch testCase.mode {
+					case "short":
+						return 0, io.EOF
+					case "unexpected":
+						return 0, io.ErrUnexpectedEOF
+					default:
+						return 0, connectionLost
+					}
+				}}, nil
+			}
+			result, err := value.delete()
+			if result != (TargetWriteResult{}) || err != testCase.want || classifyOrdinaryDeleteDisposition(err) != testCase.disposition {
+				t.Fatalf("delete result=%+v error=%v disposition=%v, want zero/%v/%v", result, err, classifyOrdinaryDeleteDisposition(err), testCase.want, testCase.disposition)
+			}
+			if readCalls == 0 || testCase.mode != "immediate" && testCase.mode != "extra-empty" && readCalls < 2 {
+				t.Fatalf("read calls=%d, injected scenario was not reached", readCalls)
+			}
+			if value.base.openFileCalls != 0 || value.base.renameCalls != 0 || value.base.removeCalls != 0 || value.base.removeDirectoryCalls != 0 {
+				t.Fatalf("unavailable or changed evidence mutated target: open=%d rename=%d remove=%d remove-directory=%d", value.base.openFileCalls, value.base.renameCalls, value.base.removeCalls, value.base.removeDirectoryCalls)
+			}
+			got, readErr := os.ReadFile(value.finalPath)
+			if readErr != nil || !bytes.Equal(got, value.priorPayload) {
+				t.Fatalf("original file=%q error=%v, want preserved", got, readErr)
+			}
+		})
+	}
+}
+
+func TestRecoveryReadPresentRegularFileAcceptsFileEOF(t *testing.T) {
+	for _, payload := range [][]byte{nil, []byte("complete target content")} {
+		t.Run(fmt.Sprintf("size-%d", len(payload)), func(t *testing.T) {
+			value := newRecoverySFTPDeleteCaptureCaseForTest(t, payload)
+			digest, size, _, err := readRecoveryPresentRegularFile(value.client, value.finalPath, PresentExpectation{Bytes: int64(len(payload))})
+			sum := sha256.Sum256(payload)
+			if err != nil || size != int64(len(payload)) || digest != hex.EncodeToString(sum[:]) {
+				t.Fatalf("read digest=%q size=%d error=%v, want complete file", digest, size, err)
+			}
+		})
+	}
+}
+
 func TestRecoverySFTPTargetDeleteCapturesMutationInstantObject(t *testing.T) {
 	t.Run("exact prior is captured after live revalidation", func(t *testing.T) {
 		testCase := newRecoverySFTPDeleteCaptureCaseForTest(t, []byte("exact delete prior payload"))
