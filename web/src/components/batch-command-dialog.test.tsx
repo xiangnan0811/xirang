@@ -248,6 +248,7 @@ describe("BatchCommandDialog", () => {
       false,
       "step-up-marker",
       expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i),
+      { isCurrent: expect.any(Function) },
     );
     expect(requestBatchCommandCredentialGrantMock.mock.invocationCallOrder[0]).toBeLessThan(createBatchCommandMock.mock.invocationCallOrder[0]);
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
@@ -290,6 +291,7 @@ describe("BatchCommandDialog", () => {
       false,
       "step-up-marker",
       expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i),
+      { isCurrent: expect.any(Function) },
     );
   });
 
@@ -398,6 +400,28 @@ describe("BatchCommandDialog", () => {
     expect(clearStepUpProofMock).not.toHaveBeenCalled();
     expect(onSuccessMock).not.toHaveBeenCalled();
     expect(onOpenChangeMock).toHaveBeenCalledTimes(openChangesAfterUnmount);
+  });
+
+  it("hands create a lifetime check that fails once the dialog closes before dispatch", async () => {
+    const user = userEvent.setup();
+    const pendingCreate = createDeferred<unknown>();
+    createBatchCommandMock.mockReturnValueOnce(pendingCreate.promise);
+    const view = render(commandElement());
+
+    await submitReviewedCommand(user);
+    await waitFor(() => expect(createBatchCommandMock).toHaveBeenCalledTimes(1));
+    // The lazy batch API re-runs this check after its chunk loads, right before the POST.
+    const { isCurrent } = createBatchCommandMock.mock.calls[0][7] as { isCurrent: () => boolean };
+    expect(isCurrent()).toBe(true);
+
+    view.rerender(
+      <BatchCommandDialog open={false} onOpenChange={onOpenChangeMock} nodes={nodes} token="auth-marker" defaultNodeIds={[1]} onSuccess={onSuccessMock} />,
+    );
+    expect(isCurrent()).toBe(false);
+    await act(async () => {
+      pendingCreate.reject(new DOMException("Aborted", "AbortError"));
+    });
+    expect(onSuccessMock).not.toHaveBeenCalled();
   });
 
   it("does not create after a pending grant resolves once the role is viewer", async () => {
@@ -517,6 +541,7 @@ describe("BatchCommandDialog", () => {
         true,
         undefined,
         nextKey,
+        { isCurrent: expect.any(Function) },
       );
       expect(nextKey).not.toBe(abandonedKey);
       expect(requestBatchCommandCredentialGrantMock).toHaveBeenLastCalledWith("next-token", {
@@ -589,6 +614,7 @@ describe("BatchCommandDialog", () => {
       false,
       "step-up-marker",
       expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i),
+      { isCurrent: expect.any(Function) },
     );
     expect(clearStepUpProofMock).not.toHaveBeenCalled();
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);

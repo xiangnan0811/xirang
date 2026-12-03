@@ -242,6 +242,114 @@ describe("deferred credential grant requests", () => {
   });
 });
 
+describe("deferred page-only writes", () => {
+  afterEach(() => {
+    vi.doUnmock("./batch-api");
+    vi.doUnmock("./config-api");
+    vi.doUnmock("./silences");
+    vi.resetModules();
+    vi.unstubAllGlobals();
+  });
+
+  async function holdModule(modulePath: "./batch-api" | "./config-api" | "./silences") {
+    vi.resetModules();
+    // CI still runs this suite on Node 20, which lacks Promise.withResolvers.
+    let releaseModule!: () => void;
+    let moduleStarted!: () => void;
+    const moduleGate = new Promise<void>((resolve) => { releaseModule = resolve; });
+    const started = new Promise<void>((resolve) => { moduleStarted = resolve; });
+    vi.doMock(modulePath, async (importOriginal) => {
+      moduleStarted();
+      await moduleGate;
+      return importOriginal();
+    });
+    // A fresh client is needed to exercise the real proxy's lazy module boundary.
+    const { apiClient: client } = await import("./client");
+    const auth = await import("./core");
+    return { client, auth, started, releaseModule };
+  }
+
+  const silenceInput = { name: "maint", matchNodeId: 1, matchCategory: "", matchTags: [], startsAt: "", endsAt: "" };
+
+  it.each([
+    ["./batch-api", (client: typeof apiClient) => client.createBatchCommand("old-session", [1], "uptime", undefined, false, "old-proof", "batch-idem-key-0001")],
+    ["./config-api", (client: typeof apiClient) => client.importConfig("old-session", {}, "skip", "old-proof")],
+    ["./silences", (client: typeof apiClient) => client.createSilence("old-session", silenceInput)],
+  ] as const)("does not dispatch an old session's %s write while loading the module", async (modulePath, start) => {
+    const { client, auth, started, releaseModule } = await holdModule(modulePath);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = start(client);
+    await started;
+    auth.bumpAuthSessionGeneration();
+    releaseModule();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["./batch-api", (client: typeof apiClient, isCurrent: () => boolean) => client.createBatchCommand("token-a", [1], "uptime", undefined, false, "proof-a", "batch-idem-key-0001", { isCurrent })],
+    ["./silences", (client: typeof apiClient, isCurrent: () => boolean) => client.createSilence("token-a", silenceInput, { isCurrent })],
+  ] as const)("does not dispatch a %s create dismissed while loading the module", async (modulePath, start) => {
+    const { client, started, releaseModule } = await holdModule(modulePath);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    let dialogOpen = true;
+
+    const pending = start(client, () => dialogOpen);
+    await started;
+    dialogOpen = false;
+    releaseModule();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not dispatch a config import aborted while loading the module", async () => {
+    const { client, started, releaseModule } = await holdModule("./config-api");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+
+    const pending = client.importConfig("token-a", {}, "skip", "proof-a", { signal: controller.signal });
+    await started;
+    controller.abort();
+    releaseModule();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sends current creates once after the module loads", async () => {
+    const batch = await holdModule("./batch-api");
+    const fetchMock = vi.fn(async (url: string) => createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: url.endsWith("/batch-commands")
+        ? { batch_id: "batch-1", task_ids: [3], run_ids: [4], retain: false }
+        : { id: 9, name: "maint", match_node_id: 1 },
+    })));
+    vi.stubGlobal("fetch", fetchMock);
+    const pendingBatch = batch.client.createBatchCommand("token-a", [1], "uptime", undefined, false, "proof-a", "batch-idem-key-0001", { isCurrent: () => true });
+    await batch.started;
+    batch.releaseModule();
+    await expect(pendingBatch).resolves.toEqual({ batchId: "batch-1", taskIds: [3], runIds: [4], retain: false });
+
+    const silences = await holdModule("./silences");
+    const pendingSilence = silences.client.createSilence("token-a", silenceInput, { isCurrent: () => true });
+    await silences.started;
+    silences.releaseModule();
+    await expect(pendingSilence).resolves.toMatchObject({ id: 9, name: "maint", matchNodeId: 1 });
+
+    const calls = fetchMock.mock.calls as unknown as [string, RequestInit][];
+    expect(calls.map(([url, init]) => [url, init.method])).toEqual([
+      ["/api/v1/batch-commands", "POST"],
+      ["/api/v1/silences", "POST"],
+    ]);
+    expect(calls[0][1].headers).toMatchObject({ Authorization: "Bearer token-a", "X-Xirang-Step-Up": "proof-a", "Idempotency-Key": "batch-idem-key-0001" });
+    expect(calls[1][1].headers).toMatchObject({ Authorization: "Bearer token-a" });
+  });
+});
+
 describe("request envelope handling", () => {
   const fetchMock = vi.fn();
 

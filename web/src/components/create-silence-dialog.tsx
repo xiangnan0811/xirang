@@ -510,7 +510,7 @@ export function CreateSilenceDialog({
     };
     const savedWindow = formatWindowSummary(startInstant, endInstant, t);
     try {
-      await apiClient.createSilence(owner.token, payload);
+      await apiClient.createSilence(owner.token, payload, { isCurrent: () => ownerCurrent(owner) });
       if (!ownerCurrent(owner)) return;
       toast.success(t("silences.created", { window: savedWindow }));
       if (!ownerCurrent(owner)) return;
