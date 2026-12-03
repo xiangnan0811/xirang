@@ -710,6 +710,8 @@ container_id=$("$DOCKER" create \
 	    }
 	    for package in \
       bash=5.3.3-r1 \
+      busybox=1.37.0-r31 \
+      busybox-binsh=1.37.0-r31 \
       clamav=1.4.4-r0 \
       ffmpeg=8.0.1-r1 \
       font-noto=2026.11.01-r0 \
@@ -722,6 +724,7 @@ container_id=$("$DOCKER" create \
       musl-utils=1.2.5-r24 \
       poppler-utils=25.12.0-r0 \
       python3=3.12.16-r0 \
+      ssl_client=1.37.0-r31 \
       tesseract-ocr=5.5.1-r0 \
       tesseract-ocr-data-chi_sim=5.5.1-r0 \
       tesseract-ocr-data-eng=5.5.1-r0 \

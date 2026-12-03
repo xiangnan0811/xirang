@@ -1,7 +1,7 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:94af02cbb9e3f6c55e2bd0aa5aa0579d7098da2bd30feade87ce3a46792b837b AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:1b5e887c65de84a7173c5776cb4f2b283112bf1f151fd3cbef9e133ac09c3de2 AS supercronic-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:2c60d9198580444abbdece3599ae88fecc71c4dd5f20fbdab4cf5eecf6c94d9b AS core-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:c40662eedb613ab088ffbb79a2e5f19a53dc53345dc6b32f89bb368ad42b82ce AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:d213a46c0e1090a25547102f9635e7ccfca0ce6b91250993c907eca72eed126b AS supercronic-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:de55203734309ac051248734aed6f6f245942446a10cd8df2f5a2d04ed3bacad AS core-runtime-inputs
 
 FROM docker.io/linnea7171/xirang@sha256:3e4c9ad8b3fd601ce93e5a8f7a77a639efe8d7d36846846c5179f89175f89d86 AS web-builder
 
@@ -23,12 +23,15 @@ ARG TARGETARCH
 COPY backend/go.mod backend/go.sum ./
 RUN --network=none --mount=from=cgo-builder-inputs,source=/inputs,target=/build-inputs \
     sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- \
+      busybox-binsh=1.37.0-r32 \
+      busybox=1.37.0-r32 \
       gcc=15.2.0-r5 \
       libcrypto3=3.5.10-r0 \
       libssl3=3.5.10-r0 \
       musl-dev=1.2.6-r3 \
       musl-utils=1.2.6-r3 \
       musl=1.2.6-r3 \
+      ssl_client=1.37.0-r32 \
       zlib=1.4-r0
 
 RUN go mod download
@@ -51,11 +54,14 @@ ARG TARGETARCH
 ARG SUPERCRONIC_COMMIT=c14d35dd8bb0d34e984097d5613cef2eea4a675f
 RUN --network=none --mount=from=supercronic-builder-inputs,source=/inputs,target=/build-inputs \
     sh /build-inputs/install.sh supercronic-builder "$TARGETARCH" -- \
+      busybox-binsh=1.37.0-r32 \
+      busybox=1.37.0-r32 \
       git=2.54.1-r0 \
       libcrypto3=3.5.10-r0 \
       libssl3=3.5.10-r0 \
       musl-utils=1.2.6-r3 \
       musl=1.2.6-r3 \
+      ssl_client=1.37.0-r32 \
       zlib=1.4-r0
 RUN set -eux; \
     git init /src; \
@@ -76,6 +82,8 @@ RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/build
     sh /build-inputs/install.sh core-runtime "$TARGETARCH" -- \
       bash=5.3.3-r1 \
       brotli-libs=1.2.1-r0 \
+      busybox-binsh=1.37.0-r31 \
+      busybox=1.37.0-r31 \
       c-ares=1.34.9-r0 \
       curl=8.23.0-r0 \
       libcrypto3=3.5.10-r0 \
@@ -93,6 +101,7 @@ RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/build
       postgresql18-client=18.7-r0 \
       rsync=3.5.2-r1 \
       sqlite=3.53.4-r0 \
+      ssl_client=1.37.0-r31 \
       tiff=4.7.2-r0 \
       tzdata=2026f-r0 \
       util-linux-misc=2.41.6-r1 \
