@@ -308,6 +308,15 @@ python3 -B scripts/ci-evidence.py status --case "$CASE" --refresh --observation 
 短期 artifact 保留期是额外期限，不能以尚未过期为由推迟这些操作；不得以另一次
 运行或较新的 checkout 补称原次证明。
 
+成功的 PR 源码运行以 GitHub 实际 checkout 的合成 merge 提交为准：source PR 记录的
+`base_sha` 和 `head_sha` 分别是该提交按序的第一、第二父提交，第二父提交还须匹配事件
+head。它们表示当次实际测试的历史 base／head，不把 PR API 可能滞后的 `base.sha`
+当作当前 base。认证的实时来源权威检查另行核对打开的 PR、当前 base／head refs 和
+实际 merge 候选，防止采集时身份漂移；记录格式不变。metadata 证明仍使用既有严格
+比较，证据不足或不匹配时由分类器回退完整源码检查，不扩大 metadata 信任范围。
+历史源码归档中原本为 `null` 的 PR 记录仍是无效来源，保留为部分证据，不补造记录。
+此修复不增加操作步骤、配置或 workflow 权限。
+
 适用的 metadata 快照须在对应源码和 metadata workflow 均尚未终结时采集
 `expected=pending`：PR Title 已成功，至少一个 metadata 验证者正在等待整个源码
 workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要求 metadata

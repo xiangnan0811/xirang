@@ -392,10 +392,16 @@ def load_refresh_baseline(obj, case, request, *, verifier):
                 elif key in ('head', 'base') and isinstance(item, dict):
                     repo = item.get('repo') or {}
                     item = (item.get('sha'), item.get('ref'), repo.get('id'), repo.get('full_name'))
+                elif key == 'base_ref_identity' and isinstance(value.get('base'), dict):
+                    item = value['base']
+                    repo = item.get('repo') or {}
+                    item = (item.get('ref'), repo.get('id'), repo.get('full_name'))
                 elif key in ('app', 'check_suite') and isinstance(item, dict):
                     item = item.get('id')
                 elif key == 'tree' and isinstance(item, dict):
                     item = item.get('sha')
+                elif key == 'parents' and isinstance(item, list):
+                    item = tuple(parent.get('sha') if isinstance(parent, dict) else None for parent in item)
                 result.append(item)
             return tuple(result)
 
@@ -468,15 +474,27 @@ def load_refresh_baseline(obj, case, request, *, verifier):
                   run.get('check_suite_id') == baseline_checks['PR Title']['check_suite']['id']]
         if len(relevant) != 2 or len(srcs) != 1 or len(titles) != 1:
             raise store.IntegrityError('ambiguous baseline runs')
-        pr = object_get(prefix + 'pulls/' + str(obj['pr']['number']), ('number', 'state', 'merged', 'head', 'base', 'merge_commit_sha'))
+        from urllib.parse import quote
+        base_path = prefix + 'git/ref/heads/' + quote(obj['pr']['base_ref'], safe='')
+        merge_path = prefix + 'git/ref/pull/' + str(obj['pr']['number']) + '/merge'
+        new_authority = bool(entries(base_path) or entries(merge_path))
+        pr_fields = ('number', 'state', 'merged', 'head',
+                     'base_ref_identity' if new_authority else 'base', 'merge_commit_sha')
+        pr = object_get(prefix + 'pulls/' + str(obj['pr']['number']), pr_fields)
         if (pr.get('number') != obj['pr']['number'] or pr.get('state') != 'open' or pr.get('merged') is not False or
                 pr['head']['sha'] != obj['pr']['head_sha'] or pr['head']['ref'] != obj['pr']['head_ref'] or
-                pr['base']['sha'] != obj['pr']['base_sha'] or pr['base']['ref'] != obj['pr']['base_ref'] or
-                pr.get('merge_commit_sha') != obj['pr']['merge_sha'] or
+                (not new_authority and pr['base']['sha'] != obj['pr']['base_sha']) or
+                pr['base']['ref'] != obj['pr']['base_ref'] or pr.get('merge_commit_sha') != obj['pr']['merge_sha'] or
                 any(pr[side]['repo']['id'] != obj['repository_id'] or pr[side]['repo']['full_name'] != obj['repository'] for side in ('head', 'base'))):
             raise store.IntegrityError('baseline pull request mismatch')
-        commit = object_get(prefix + 'git/commits/' + base_spec['checkout_sha'], ('sha', 'tree'))
-        if commit.get('sha') != base_spec['checkout_sha'] or commit.get('tree', {}).get('sha') != base_spec['checkout_tree']:
+        commit = object_get(prefix + 'git/commits/' + base_spec['checkout_sha'],
+                            ('sha', 'tree', 'parents') if new_authority else ('sha', 'tree'))
+        if new_authority:
+            base = object_get(base_path, ('ref', 'object'))
+            merge = object_get(merge_path, ('ref', 'object'))
+            validate_source_pr_authority_refs(obj, base, merge)
+            source.validate_checkout_commit(obj, commit)
+        elif commit.get('sha') != base_spec['checkout_sha'] or commit.get('tree', {}).get('sha') != base_spec['checkout_tree']:
             raise store.IntegrityError('baseline checkout mismatch')
         run_fields = ('id', 'run_attempt', 'check_suite_id', 'head_sha', 'head_branch', 'event', 'path', 'repository', 'head_repository', 'status', 'conclusion')
         authenticated = []
@@ -783,7 +801,8 @@ def refresh(obj, case, summary, *, client=None, observation=None):
                     raise context.StaleError('required source check changed')
             else:
                 _, current_record = record_for(current_run, current_jobs)
-                if (current_record['mode'] != 'metadata' or current_record['source_run'] !=
+                if (authority['pr']['base']['sha'] != obj['pr']['base_sha'] or
+                        current_record['mode'] != 'metadata' or current_record['source_run'] !=
                         {'run_id': source_run['id'], 'run_attempt': source_run['run_attempt'], 'artifact_id': source_id} or
                         current_record['checkout_sha'] != obj['source']['checkout_sha'] or
                         current_record['checkout_tree'] != obj['source']['checkout_tree'] or
@@ -874,7 +893,8 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
         artifact, provenance, record, workflow = record_for(ci_run, ci_jobs, details=True)
         artifact_identity = (artifact['id'], artifact['digest'], provenance['producer']['id'],
                              provenance['upload_step'], provenance['window_start'], provenance['window_end'])
-        if (record['mode'] != 'metadata' or record['reason'] != 'unchanged-open-candidate' or
+        if (authority['pr']['base']['sha'] != obj['pr']['base_sha'] or
+                record['mode'] != 'metadata' or record['reason'] != 'unchanged-open-candidate' or
                 record['action'] != 'edited' or record['change_keys'] not in (['body'], ['title'], ['body', 'title']) or
                 record['source_run'] != {'run_id': source_run['id'], 'run_attempt': source_run['run_attempt'], 'artifact_id': source_id} or
                 record['event_ref'] != 'refs/pull/' + str(obj['pr']['number']) + '/merge' or
@@ -947,7 +967,7 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
     first_runs = run_set()
     owner, repo = obj['repository'].split('/')
     pr_number = obj['pr']['number']
-    gql_base = 'headRefOid baseRefOid mergeable mergeStateStatus isDraft state merged mergeCommit { oid }'
+    gql_base = 'headRefOid baseRefOid baseRef { target { oid } } mergeable mergeStateStatus isDraft state merged mergeCommit { oid }'
     fields = ('pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { databaseId name status '
               'conclusion detailsUrl isRequired(pullRequestNumber: ' + str(pr_number) + ') '
               'checkSuite { databaseId app { databaseId slug } } } ... on StatusContext { context state targetUrl '
@@ -969,7 +989,8 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
             if response.get('errors'):
                 raise store.IntegrityError('GraphQL response failed')
             node = response['data']['repository']['pullRequest']
-            if (node['headRefOid'] != head or node['baseRefOid'] != obj['pr']['base_sha'] or
+            if (node['headRefOid'] != head or
+                    (node['baseRefOid'] if metadata else node['baseRef']['target']['oid']) != obj['pr']['base_sha'] or
                     node['mergeable'] != 'MERGEABLE' or node['mergeStateStatus'] != 'CLEAN' or
                     node['state'] != 'OPEN' or node['merged'] is not False or node['isDraft'] is not False):
                 raise store.IntegrityError('GraphQL pull request mismatch')
@@ -1016,6 +1037,7 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
     try:
         second_authority = observe_authority(client, obj, allow_nonterminal=True)
         if (second_authority['pr'].get('mergeable') is not True or second_authority['pr'].get('mergeable_state') != 'clean' or
+                (metadata and second_authority['pr']['base']['sha'] != obj['pr']['base_sha']) or
                 _run_projection(second_authority['runs'][0]) != _run_projection(source_run)):
             raise context.StaleError('authority changed during refresh')
         second_protection, _ = client.json('GET', prefix + 'branches/' + quote(obj['pr']['base_ref'], safe='') + '/protection')
@@ -1145,6 +1167,17 @@ def add_stage(case, obj, summary, case_id, stage, files, verifier, dependencies,
     return sha, receipt
 
 
+def validate_source_pr_authority_refs(obj, base, merge):
+    base_ref = 'refs/heads/' + obj['pr']['base_ref']
+    merge_ref = 'refs/pull/' + str(obj['pr']['number']) + '/merge'
+    source.require(base.get('ref') == base_ref and base.get('object', {}).get('type') == 'commit' and
+                   base['object'].get('sha') == obj['pr']['base_sha'] and
+                   merge.get('ref') == merge_ref and merge.get('object', {}).get('type') == 'commit' and
+                   merge['object'].get('sha') == obj['pr']['merge_sha'], 'pull request refs changed')
+
+
+
+
 def observe_authority(client, obj, *, allow_nonterminal=False):
     prefix = '/repos/' + obj['repository'] + '/'
     specs = [obj['source']]
@@ -1175,11 +1208,23 @@ def observe_authority(client, obj, *, allow_nonterminal=False):
     if obj['pr'] is not None:
         pr, _ = client.json('GET', prefix + 'pulls/' + str(obj['pr']['number']))
         if (pr.get('number') != obj['pr']['number'] or pr.get('state') != 'open' or pr.get('merged') is not False or
-                pr['head']['sha'] != obj['pr']['head_sha'] or pr['base']['sha'] != obj['pr']['base_sha'] or
+                pr['head']['sha'] != obj['pr']['head_sha'] or
                 pr.get('merge_commit_sha') != obj['pr']['merge_sha'] or
                 pr['head']['ref'] != obj['pr']['head_ref'] or pr['base']['ref'] != obj['pr']['base_ref'] or
                 any(pr[side]['repo']['id'] != obj['repository_id'] or
                     pr[side]['repo']['full_name'] != obj['repository'] for side in ('head', 'base'))):
+            raise context.StaleError('pull request identity changed')
+        if obj['kind'] == 'source':
+            from urllib.parse import quote
+            base, _ = client.json('GET', prefix + 'git/ref/heads/' + quote(obj['pr']['base_ref'], safe=''))
+            merge, _ = client.json('GET', prefix + 'git/ref/pull/' + str(obj['pr']['number']) + '/merge')
+            try:
+                validate_source_pr_authority_refs(obj, base, merge)
+                commit, _ = client.json('GET', prefix + 'git/commits/' + obj['pr']['merge_sha'])
+                source.validate_checkout_commit(obj, commit)
+            except (KeyError, TypeError, RuntimeError) as exc:
+                raise context.StaleError('pull request merge authority changed') from exc
+        elif pr['base']['sha'] != obj['pr']['base_sha']:
             raise context.StaleError('pull request identity changed')
     else:
         pr = None

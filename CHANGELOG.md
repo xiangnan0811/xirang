@@ -10,6 +10,7 @@
 ### 持续集成
 
 - 所有 GitHub Actions 工作流统一升级至 `actions/checkout` v6.1.0。
+- 修复 PR 源码 CI 证明的 base 身份，使用实际测试的 merge 父提交并核对当前候选，避免过期 PR API base 导致证明失败。
 
 ## [0.75.2](https://github.com/xiangnan0811/xirang/compare/v0.75.1...v0.75.2) (2026-12-02)
 
