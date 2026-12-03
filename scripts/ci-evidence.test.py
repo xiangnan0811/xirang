@@ -1109,6 +1109,13 @@ raise SystemExit(cli.main(sys.argv[2:]))
                       prefix + 'actions/workflows/pr-metadata.yml/runs': context.canonical(read('title-runs.json')[0]),
                       prefix + 'contents/.github/workflows/ci.yml': context.canonical({
                           'encoding': 'base64', 'content': base64.b64encode(workflow).decode(), 'sha': blob})}
+            routes[prefix + 'git/ref/heads/' + urllib.parse.quote(pr['base_ref'], safe='')] = context.canonical(
+                {'ref': 'refs/heads/' + pr['base_ref'], 'object': {'type': 'commit', 'sha': pr['base_sha']}})
+            routes[prefix + 'git/ref/pull/' + str(pr['number']) + '/merge'] = context.canonical(
+                {'ref': 'refs/pull/' + str(pr['number']) + '/merge', 'object': {'type': 'commit', 'sha': pr['merge_sha']}})
+            routes[prefix + 'git/commits/' + pr['merge_sha']] = context.canonical(
+                {'sha': pr['merge_sha'], 'tree': {'sha': src['checkout_tree']},
+                 'parents': [{'sha': pr['base_sha']}, {'sha': pr['head_sha']}]})
             routes[prefix + 'actions/runs'] = context.canonical({'total_count': len(runs), 'workflow_runs': runs})
             for run in runs:
                 rid, attempt = run['id'], run['run_attempt']
@@ -1836,6 +1843,12 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                 self.pr = pr
                 self.protection = protection
                 self.jobs = jobs
+                self.base_ref = {'ref': 'refs/heads/' + obj['pr']['base_ref'],
+                                 'object': {'type': 'commit', 'sha': obj['pr']['base_sha']}}
+                self.merge_ref = {'ref': 'refs/pull/' + str(obj['pr']['number']) + '/merge',
+                                  'object': {'type': 'commit', 'sha': obj['pr']['merge_sha']}}
+                self.commit = {'sha': source_spec['checkout_sha'], 'tree': {'sha': source_spec['checkout_tree']},
+                               'parents': [{'sha': obj['pr']['base_sha']}, {'sha': obj['pr']['head_sha']}]}
                 self.graphql_error = False
                 self.graphql_duplicate = False
                 self.graphql_duplicate_surface = None
@@ -1843,6 +1856,10 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                 self.graphql_broken_cursor = False
                 self.graphql_paginated = False
                 self.graphql_merge_state = 'CLEAN'
+                self.graphql_base_oid = obj['pr']['base_sha']
+                self.graphql_base_target = obj['pr']['base_sha']
+                self.pr_reads = 0
+                self.drift_second_pr_base = False
                 self.drift_second_checks = False
                 self.check_calls = 0
             def change_keys(self, keys):
@@ -1884,14 +1901,26 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                         page_nodes = nodes[4:] if self.graphql_paginated else nodes
                     rollup = {'contexts': {'nodes': page_nodes, 'pageInfo': page_info}}
                     merge_rollup = rollup if (self.graphql_merge_rollup or self.graphql_duplicate_surface == 'merge') else None
-                    node = {'headRefOid': source_spec['head_sha'], 'baseRefOid': obj['pr']['base_sha'],
+                    node = {'headRefOid': source_spec['head_sha'], 'baseRefOid': self.graphql_base_oid,
+                            'baseRef': {'target': {'oid': self.graphql_base_target}},
                             'mergeable': 'MERGEABLE', 'mergeStateStatus': self.graphql_merge_state, 'state': 'OPEN',
                             'merged': False, 'isDraft': False, 'statusCheckRollup': rollup,
                             'commits': {'nodes': [{'commit': {'oid': source_spec['head_sha'], 'statusCheckRollup': rollup}}]},
                             'potentialMergeCommit': {'oid': source_spec['checkout_sha'], 'statusCheckRollup': merge_rollup}}
                     return {'data': {'repository': {'pullRequest': node}}}, None
                 if path == prefix + 'pulls/' + str(pr['number']):
+                    self.pr_reads += 1
+                    if self.drift_second_pr_base and self.pr_reads > 1:
+                        changed = json.loads(json.dumps(self.pr))
+                        changed['base']['sha'] = 'f' * 40
+                        return changed, None
                     return self.pr, None
+                if path == prefix + 'git/ref/heads/' + urllib.parse.quote(obj['pr']['base_ref'], safe=''):
+                    return self.base_ref, None
+                if path == prefix + 'git/ref/pull/' + str(obj['pr']['number']) + '/merge':
+                    return self.merge_ref, None
+                if path == prefix + 'git/commits/' + obj['pr']['merge_sha']:
+                    return self.commit, None
                 if '/protection' in path:
                     return self.protection, None
                 if '/contents/.github/workflows/ci.yml?' in path:
@@ -1920,8 +1949,140 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                             'receipts': {stage: {'path': stage + '.json', 'sha256': '0' * 64} for stage in cli.STAGES}}
         return obj, case, complete_summary, {'request': request, 'baseline': baseline}, Client()
 
-    def frozen_refresh_baseline_fixture(self, *, fallback=False, current_identities=False):
+    def test_source_pr_authority_uses_current_refs_and_checkout_parents(self):
+        import copy
+
+        obj, case, summary, declared, api = self.refresh_observation_fixture(fallback=True)
+        api.pr['base']['sha'] = 'f' * 40
+        self.assertNotEqual(api.pr['base']['sha'], obj['pr']['base_sha'])
+        self.assertEqual(cli.observe_authority(api, obj)['pr'], api.pr)
+        self.assertEqual(cli.refresh(obj, case, summary, client=api, observation=declared),
+                         ('eligible_at_observation', False))
+
+        mutations = (
+            ('base tip', lambda a: a.base_ref['object'].update(sha='f' * 40)),
+            ('base ref name', lambda a: a.base_ref.update(ref='refs/heads/other')),
+            ('base ref type', lambda a: a.base_ref['object'].update(type='tag')),
+            ('merge tip', lambda a: a.merge_ref['object'].update(sha='f' * 40)),
+            ('merge ref name', lambda a: a.merge_ref.update(ref='refs/pull/1/merge')),
+            ('merge ref type', lambda a: a.merge_ref['object'].update(type='tag')),
+            ('head', lambda a: a.pr['head'].update(sha='f' * 40)),
+            ('head ref', lambda a: a.pr['head'].update(ref='other')),
+            ('base ref', lambda a: a.pr['base'].update(ref='other')),
+            ('merge sha', lambda a: a.pr.update(merge_commit_sha='f' * 40)),
+            ('commit sha', lambda a: a.commit.update(sha='f' * 40)),
+            ('tree', lambda a: a.commit['tree'].update(sha='f' * 40)),
+            ('first parent', lambda a: a.commit['parents'][0].update(sha='f' * 40)),
+            ('second parent', lambda a: a.commit['parents'][1].update(sha='f' * 40)),
+            ('parent order', lambda a: a.commit['parents'].reverse()),
+            ('extra parent', lambda a: a.commit['parents'].append({'sha': 'f' * 40})),
+            ('missing parent', lambda a: a.commit['parents'].pop()),
+        )
+        for label, mutate in mutations:
+            with self.subTest(drift=label):
+                candidate = copy.deepcopy(api)
+                mutate(candidate)
+                with self.assertRaises(context.StaleError):
+                    cli.observe_authority(candidate, obj)
+                self.assertEqual(cli.refresh(obj, case, summary, client=candidate, observation=declared),
+                                 ('blocked', True))
+
+        metadata_obj, metadata_case, metadata_summary, metadata_declared, metadata_api = self.refresh_observation_fixture()
+        metadata_api.pr['base']['sha'] = 'f' * 40
+        metadata_api.mutate_meta_record(pull_request=cli.classifier().snapshot(metadata_api.pr, metadata_obj['pr']['number']))
+        self.assertEqual(cli.refresh(metadata_obj, metadata_case, metadata_summary, client=metadata_api,
+                                     observation=metadata_declared), ('blocked', True))
+
+    def test_source_ref_drift_precedes_unavailable_commit(self):
+        for stale_ref in ('base_ref', 'merge_ref', None):
+            with self.subTest(stale_ref=stale_ref):
+                obj, case, summary, declared, api = self.refresh_observation_fixture(fallback=True)
+                if stale_ref:
+                    getattr(api, stale_ref)['object']['sha'] = 'f' * 40
+                original = api.json
+                calls = []
+
+                def unavailable_commit(method, path, payload=None):
+                    calls.append(path)
+                    if '/git/commits/' in path:
+                        raise capture.TransportError('commit unavailable')
+                    return original(method, path, payload)
+
+                api.json = unavailable_commit
+                expected = ('blocked', True) if stale_ref else ('unknown', False)
+                self.assertEqual(cli.refresh(obj, case, summary, client=api, observation=declared), expected)
+                self.assertEqual(any('/git/commits/' in path for path in calls), stale_ref is None)
+                calls.clear()
+                if stale_ref:
+                    with self.assertRaises(context.StaleError):
+                        cli.final_authority(api, obj, None, None)
+                    self.assertFalse(any('/git/commits/' in path for path in calls))
+
+    def test_source_pr_offline_checkout_and_original_record(self):
+        from unittest.mock import patch
+
+        obj, case, _, _, api = self.refresh_observation_fixture()
+        observation = case / 'raw/observation'
+        obj['workflow_head_sha'] = obj['source']['head_sha']
+        run = next(item for item in api.runs if item['id'] == obj['source']['run_id'])
+        for name in ('run.json', 'final-run.json'):
+            (observation / name).write_bytes(context.canonical(run))
+        prefix = '/repos/' + obj['repository'] + '/'
+        rid, attempt = obj['source']['run_id'], obj['source']['attempt']
+        links = [{'path': prefix + f'actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100', 'link': None},
+                 {'path': prefix + f'actions/runs/{rid}/artifacts?per_page=100', 'link': None}]
+        (observation / 'rest-pagination.json').write_bytes(context.canonical(links))
+        artifacts = json.loads((observation / 'artifacts.json').read_bytes())[0]['artifacts']
+        jobs = api.jobs[rid]
+        artifact, provenance = source.select_attempt_artifact(artifacts, jobs, run, attempt,
+            f'ci-event-{rid}-{attempt}', 'CI Event Classification', 'Upload CI event record',
+            repository_id=obj['repository_id'])
+        archive = case / 'artifacts' / (str(artifact['id']) + '.zip')
+        archive.with_suffix('.json').write_bytes(context.canonical({'artifact': artifact, 'provenance': provenance,
+                                                                    'zip_sha256': source.digest(archive.read_bytes())}))
+        record = json.loads((observation / 'record.json').read_bytes())
+        source.validate_source_record(obj, record, cli.classifier())
+        with self.assertRaises(RuntimeError):
+            source.validate_source_record(obj, dict(record, pull_request=None), cli.classifier())
+        commit_path = observation / 'checkout-commit.json'
+        with patch.object(capture, 'verify_saved_contents', side_effect=RuntimeError('workflow reached')):
+            commit_path.write_bytes(context.canonical(api.commit))
+            with self.assertRaisesRegex(RuntimeError, 'workflow reached'):
+                source.verify_source(obj, case, observation, '/unused')
+            for parents in ([api.commit['parents'][1], api.commit['parents'][0]], api.commit['parents'][:1],
+                            api.commit['parents'] + [{'sha': 'f' * 40}]):
+                commit_path.write_bytes(context.canonical(dict(api.commit, parents=parents)))
+                with self.assertRaisesRegex(RuntimeError, 'checkout parent mismatch'):
+                    source.verify_source(obj, case, observation, '/unused')
+
+        class CaptureClient:
+            def __init__(self, target, checkout):
+                self.observation = target
+                self.checkout = checkout
+
+            def rest(self, name, path, paginate=False):
+                if name == 'run.json':
+                    return run
+                if name == 'jobs.json':
+                    return [{'total_count': len(jobs), 'jobs': jobs}]
+                if name == 'artifacts.json':
+                    return [{'total_count': len(artifacts), 'artifacts': artifacts}]
+                if name == 'checkout-commit.json':
+                    return self.checkout
+                raise RuntimeError('workflow reached')
+
+        with patch.object(source, 'get_artifact', return_value=archive):
+            for checkout, expected in ((api.commit, 'workflow reached'),
+                                       (dict(api.commit, parents=api.commit['parents'][::-1]),
+                                        'checkout parent mismatch')):
+                target = self.directory()
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    source.collect_source(obj, case, CaptureClient(target, checkout), '/unused')
+
+    def frozen_refresh_baseline_fixture(self, *, fallback=False, current_identities=False, modern=False, stale=False):
         obj, case, _, declared, api = self.refresh_observation_fixture(fallback=fallback)
+        if stale:
+            api.pr['base']['sha'] = 'f' * 40
         obj['task_id'] = 'fixture'
         obj['workflow_head_sha'] = obj['source']['head_sha']
         obj['metadata'] = None
@@ -1972,8 +2133,15 @@ with store.open_case(root, case, request, resume=False, make_current=False):
             response(prefix + 'actions/runs?event=pull_request&head_sha=' + head + '&per_page=100',
                      {'total_count': len(base_runs), 'workflow_runs': base_runs})
             response(prefix + 'pulls/' + str(target_obj['pr']['number']), api.pr)
+            if modern:
+                second_pr = json.loads(json.dumps(api.pr))
+                second_pr['base']['sha'] = 'e' * 40
+                response(prefix + 'pulls/' + str(target_obj['pr']['number']), second_pr)
+                response(prefix + 'git/ref/heads/' + urllib.parse.quote(target_obj['pr']['base_ref'], safe=''), api.base_ref)
+                response(prefix + 'git/ref/pull/' + str(target_obj['pr']['number']) + '/merge', api.merge_ref)
             response(prefix + 'git/commits/' + target_obj['source']['checkout_sha'],
-                     {'sha': target_obj['source']['checkout_sha'], 'tree': {'sha': target_obj['source']['checkout_tree']}})
+                     api.commit if modern else {'sha': target_obj['source']['checkout_sha'],
+                                                'tree': {'sha': target_obj['source']['checkout_tree']}})
             for run in base_runs:
                 response(prefix + 'actions/runs/' + str(run['id']), run)
                 run_jobs = api.jobs[run['id']]
@@ -2039,6 +2207,18 @@ with store.open_case(root, case, request, resume=False, make_current=False):
         obj, case, summary, declared, client = self.refresh_observation_fixture()
         before = {path.relative_to(case): path.read_bytes() for path in case.rglob('*') if path.is_file()}
         self.assertEqual(cli.refresh(obj, case, summary, client=client, observation=declared), ('eligible_at_observation', False))
+        item, target, saved, explicit, api = self.refresh_observation_fixture()
+        api.graphql_base_oid = 'f' * 40
+        self.assertEqual(cli.refresh(item, target, saved, client=api, observation=explicit), ('blocked', False))
+        item, target, saved, explicit, api = self.refresh_observation_fixture()
+        api.drift_second_pr_base = True
+        self.assertEqual(cli.refresh(item, target, saved, client=api, observation=explicit), ('blocked', True))
+        item, target, saved, explicit, api = self.refresh_observation_fixture(fallback=True)
+        api.pr['base']['sha'] = 'f' * 40
+        api.graphql_base_oid = 'f' * 40
+        self.assertEqual(cli.refresh(item, target, saved, client=api, observation=explicit), ('eligible_at_observation', False))
+        api.graphql_base_target = 'e' * 40
+        self.assertEqual(cli.refresh(item, target, saved, client=api, observation=explicit), ('blocked', False))
         self.assertEqual(cli.refresh(obj, case, summary, client=client), ('blocked', False))
         client.required.reverse()
         client.runs.reverse()
@@ -2461,8 +2641,8 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
                 target.write_bytes(original)
 
         # Test baseline authority-requests.json corruptions: unbound response, missing page, duplicate ID, wrong total_count, conflicting repeated responses
-        def check_corrupted_baseline(mutate_fn):
-            b_obj, b_case, b_req, b_ver, b_auth_dir, _ = self.frozen_refresh_baseline_fixture()
+        def check_corrupted_baseline(mutate_fn, *, modern=False, stale=False):
+            b_obj, b_case, b_req, b_ver, b_auth_dir, _ = self.frozen_refresh_baseline_fixture(modern=modern, stale=stale)
             log_file = b_auth_dir / 'authority-requests.json'
             log_data = json.loads(log_file.read_bytes())
             rebind = mutate_fn(b_obj, b_case, b_auth_dir, log_data)
@@ -2565,6 +2745,51 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
                          ('conflicting_jobs', mutate_conflicting_jobs_response)):
             with self.subTest(corruption=name):
                 check_corrupted_baseline(fn)
+
+        modern_obj, modern_case, modern_req, modern_ver, _, _ = self.frozen_refresh_baseline_fixture(modern=True, stale=True)
+        self.assertEqual(cli.load_refresh_baseline(modern_obj, modern_case, modern_req, verifier=modern_ver)
+                         ['runs']['source']['id'], modern_obj['source']['run_id'])
+        check_corrupted_baseline(lambda *_: True, stale=True)
+
+        def change_modern(kind):
+            def mutate(obj, case, directory, log):
+                if kind == 'missing base':
+                    log[:] = [entry for entry in log if '/git/ref/heads/' not in entry['path']]
+                elif kind == 'missing merge':
+                    log[:] = [entry for entry in log if '/git/ref/pull/' not in entry['path']]
+                elif kind == 'missing commit':
+                    log[:] = [entry for entry in log if '/git/commits/' not in entry['path']]
+                elif kind == 'conflicting pr head':
+                    entries = [entry for entry in log if '/pulls/' in entry['path']]
+                    path = directory / entries[-1]['raw']
+                    value = json.loads(path.read_bytes())
+                    value['head']['sha'] = 'f' * 40
+                    path.write_bytes(context.canonical(value))
+                else:
+                    part = '/git/ref/heads/' if kind in ('base tip', 'base type') else '/git/ref/pull/' if kind == 'merge tip' else '/git/commits/'
+                    entry = next(entry for entry in log if part in entry['path'])
+                    path = directory / entry['raw']
+                    value = json.loads(path.read_bytes())
+                    if kind in ('base tip', 'merge tip'):
+                        value['object']['sha'] = 'f' * 40
+                    elif kind == 'base type':
+                        value['object']['type'] = 'tag'
+                    elif kind == 'malformed parent':
+                        value['parents'][0] = None
+                    elif kind == 'parent order':
+                        value['parents'].reverse()
+                    elif kind == 'extra parent':
+                        value['parents'].append({'sha': 'f' * 40})
+                    elif kind == 'tree':
+                        value['tree']['sha'] = 'f' * 40
+                    path.write_bytes(context.canonical(value))
+                return True
+            return mutate
+
+        for kind in ('missing base', 'missing merge', 'missing commit', 'base tip', 'base type', 'merge tip',
+                     'parent order', 'extra parent', 'malformed parent', 'tree', 'conflicting pr head'):
+            with self.subTest(modern_authority=kind):
+                check_corrupted_baseline(change_modern(kind), modern=True, stale=True)
     def test_strict_json_rejects_duplicates_and_nonfinite(self):
         for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"x":{"a":1,"a":2}}'):
             with self.subTest(raw=raw), self.assertRaises(context.InputError):

@@ -341,6 +341,15 @@ def validate_source_record(context, record, classifier):
                 'source pull request record mismatch')
     return record
 
+def validate_checkout_commit(context, commit):
+    source = context['source']
+    require(commit['sha'] == source['checkout_sha'] and commit['tree']['sha'] == source['checkout_tree'],
+            'checkout commit mismatch')
+    if context['pr'] is not None:
+        require([parent['sha'] for parent in commit['parents']] ==
+                [context['pr']['base_sha'], context['pr']['head_sha']], 'checkout parent mismatch')
+
+
 
 def verify_browser_artifact(name, archive_raw, checkout):
     _, members = ARTIFACTS[name]
@@ -398,8 +407,7 @@ def collect_source(context, case, client, profile_verifier):
     record = validate_source_record(context, classifier.archive_record(record_archive.read_bytes()), classifier)
     publish_bytes(observation / 'record.json', canonical(record))
     commit = api('checkout-commit.json', 'git/commits/' + source['checkout_sha'])
-    require(commit['sha'] == source['checkout_sha'] and commit['tree']['sha'] == source['checkout_tree'],
-            'checkout tree mismatch')
+    validate_checkout_commit(context, commit)
     require(contents('.github/workflows/ci.yml', context['workflow_head_sha'], 'workflow.yml') == context['workflow_blob'],
             'workflow input mismatch')
     require(contents('.github/workflows/ci.yml', record['workflow_sha'], 'record-workflow.yml') == context['workflow_blob'],
@@ -499,8 +507,7 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
     record = validate_source_record(context, classifier.archive_record(event_raw), classifier)
     require(record == read('record.json'), 'saved source record mismatch')
     commit = read('checkout-commit.json')
-    require(commit['sha'] == source['checkout_sha'] and commit['tree']['sha'] == source['checkout_tree'],
-            'checkout commit mismatch')
+    validate_checkout_commit(context, commit)
 
     verify_saved_contents(observation, repo, context['workflow_head_sha'], '.github/workflows/ci.yml',
                           'workflow.yml', expected_blob=context['workflow_blob'])
