@@ -5,8 +5,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import time
 
 from . import capture, context, snapshot, source, store
 
@@ -1199,11 +1201,8 @@ def observe_authority(client, obj, *, allow_nonterminal=False):
             raise context.StaleError('pending window closed')
         runs.append(run)
     if obj['kind'] == 'source' and not allow_nonterminal:
-        if runs[0].get('status') != 'completed':
-            raise IncompleteError('source run incomplete')
-        if runs[0].get('conclusion') != 'success':
-            raise RemoteFailure('source run failed')
-    elif obj['expected'] == 'pending' and any(run.get('status') == 'completed' for run in runs[:2]):
+        source.validate_live_run(obj, runs[0])
+    elif obj['kind'] == 'snapshot' and obj['expected'] == 'pending' and any(run.get('status') == 'completed' for run in runs[:2]):
         raise context.StaleError('pending window closed')
     if obj['pr'] is not None:
         pr, _ = client.json('GET', prefix + 'pulls/' + str(obj['pr']['number']))
@@ -1340,6 +1339,83 @@ def final_authority(client, obj, observation, verified):
 
 
 
+class ReadinessDeadline(Exception):
+    pass
+
+
+def wait_source_ready(client, obj, seconds):
+    """Poll the declared run and current PR authority under a wall-clock deadline."""
+    deadline = time.monotonic() + seconds
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    if previous_timer != (0.0, 0.0):
+        raise context.InputError('readiness timer already in use')
+    previous_handler = signal.getsignal(signal.SIGALRM)
+
+    def expired(signum, frame):
+        raise ReadinessDeadline()
+
+    try:
+        signal.signal(signal.SIGALRM, expired)
+    except ValueError as exc:
+        raise context.InputError('readiness timer unavailable') from exc
+    previous_recording = getattr(client, 'record_responses', True)
+    client.record_responses = False
+    client.deadline = deadline
+    state = 'request'
+    last_transport = None
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ReadinessDeadline()
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        while True:
+            try:
+                state = 'request'
+                authority = observe_authority(client, obj, allow_nonterminal=True)
+                source.validate_live_run(obj, authority['runs'][0])
+                return
+            except source.Pending:
+                state = 'pending'
+            except capture.TransportError as exc:
+                if not exc.transient:
+                    raise
+                state = 'transport'
+                last_transport = exc
+                if getattr(client, 'connection', None) is not None:
+                    client.connection.close()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ReadinessDeadline()
+            time.sleep(min(1, remaining))
+            if time.monotonic() >= deadline:
+                raise ReadinessDeadline()
+    except ReadinessDeadline as exc:
+        if state == 'pending':
+            raise source.Pending('source run pending') from exc
+        if state == 'transport' and last_transport is not None:
+            raise last_transport from exc
+        raise capture.TransportError('source readiness timed out', detail='source readiness: request timed out') from exc
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        client.record_responses = previous_recording
+        client.deadline = None
+        if hasattr(client, 'connection'):
+            client.connection.timeout = 30
+            if getattr(client.connection, 'sock', None) is not None:
+                client.connection.sock.settimeout(30)
+
+
+def wait_seconds(value):
+    try:
+        seconds = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('invalid wait') from exc
+    if not 0 <= seconds <= 60:
+        raise argparse.ArgumentTypeError('invalid wait')
+    return seconds
+
+
 def command_collect(args):
     obj = context.parse_context(args.context, project_root=ROOT, kind=args.command)
     verifier = None
@@ -1354,6 +1430,7 @@ def command_collect(args):
         case, invocation_id, started = opened
         invocation = case / 'invocations' / invocation_id
         exit_code = 0
+        phase = 'capture'
         try:
             summary = context.strict_json((case / 'summary.json').read_bytes())
             summary.setdefault('receipts', {})
@@ -1362,6 +1439,10 @@ def command_collect(args):
             client = capture.Client(case, obj, invocation_id)
             try:
                 capture_identity = (identity('capture', obj['kind'], verifier), policy('capture', obj['kind']))
+                if obj['kind'] == 'source' and getattr(args, 'wait_seconds', 0):
+                    phase = 'readiness'
+                    wait_source_ready(client, obj, args.wait_seconds)
+                    phase = 'capture'
                 observe_authority(client, obj)
                 previous = summary.get('observation')
                 reuse = False
@@ -1405,6 +1486,7 @@ def command_collect(args):
                 capture_identity = (capture_receipt['verifier_sha256'], capture_receipt['policy_sha256'])
                 files = capture_receipt['inputs']
                 dependencies = {'capture': summary['receipts']['capture']['sha256']}
+                phase = 'authenticate'
                 if 'authenticate' not in summary['receipts']:
                     auth_identity = (identity('authenticate', obj['kind'], verifier), policy('authenticate', obj['kind']))
                     files = authenticate_observation(case, obj, observation, files)
@@ -1416,6 +1498,7 @@ def command_collect(args):
                     auth_ref = summary['receipts']['authenticate']
                     auth_receipt = context.strict_json((case / 'receipts' / auth_ref['path']).read_bytes())
                 auth_identity = (auth_receipt['verifier_sha256'], auth_receipt['policy_sha256'])
+                phase = 'verify'
                 if 'verify' not in summary['receipts']:
                     verified, verify_identity, verified_adoption = verify_observation(
                         case, obj, summary, verifier,
@@ -1446,6 +1529,7 @@ def command_collect(args):
                         raise store.IntegrityError('verification output not bound to receipt')
                     verified = context.strict_json(verification_path.read_bytes())
                     dependencies['verify'] = verify_ref['sha256']
+                phase = 'finalize'
                 final_identity = (identity('finalize', obj['kind'], verifier), policy('finalize', obj['kind']))
                 authority, eligibility = final_authority(client, obj, observation, verified)
                 if obj['kind'] == 'source' or (obj['kind'] == 'snapshot' and obj['expected'] == 'success'):
@@ -1489,6 +1573,8 @@ def command_collect(args):
             finally:
                 client.close()
         except Exception as exc:
+            if isinstance(exc, (capture.TransportError, store.IntegrityError, source.Pending, source.RemoteFailure)):
+                exc.phase = phase
             exit_code, _ = error_details(exc)
             raise
         finally:
@@ -1507,17 +1593,21 @@ def error_details(exc):
     if isinstance(exc, context.InputError):
         return 2, 'invalid input'
     if isinstance(exc, capture.TransportError):
-        return 3, 'transport unavailable'
+        message = exc.detail or 'transport unavailable'
+        return 3, (exc.phase + ': ' if exc.phase else '') + message
     if isinstance(exc, store.IntegrityError):
-        return 4, 'evidence integrity failure'
+        message = getattr(exc, 'operation', 'evidence integrity failure')
+        return 4, (getattr(exc, 'phase', None) + ': ' if getattr(exc, 'phase', None) else '') + message
     if isinstance(exc, context.StaleError):
         return 6, 'observation identity changed'
     if isinstance(exc, store.BusyError):
         return 7, 'evidence writer busy'
-    if isinstance(exc, IncompleteError):
-        return 8, 'evidence incomplete'
-    if isinstance(exc, RemoteFailure):
-        return 9, 'remote source failed'
+    if isinstance(exc, (IncompleteError, source.Pending)):
+        message = exc.operation if isinstance(exc, source.Pending) else 'evidence incomplete'
+        return 8, (getattr(exc, 'phase', None) + ': ' if getattr(exc, 'phase', None) else '') + message
+    if isinstance(exc, (RemoteFailure, source.RemoteFailure)):
+        message = exc.operation if isinstance(exc, source.RemoteFailure) else 'remote source failed'
+        return 9, (getattr(exc, 'phase', None) + ': ' if getattr(exc, 'phase', None) else '') + message
     return 5, 'evidence verification failed'
 
 
@@ -1530,6 +1620,7 @@ def main(argv=None):
         command.add_argument('--case', required=True)
         if name == 'source':
             command.add_argument('--profile-verifier', required=True)
+            command.add_argument('--wait-seconds', type=wait_seconds, default=0)
         command.add_argument('--resume', action='store_true')
         command.add_argument('--make-current', action='store_true')
     verify = sub.add_parser('verify')

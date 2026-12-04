@@ -186,6 +186,8 @@ case 和在项目 scratch 构建的 `verify-ci-profile`；中断后仅对相同 
 及保护状态；历史 case 的 complete 或离线验签不替代当前远端资格。
 PR 源码记录以实际测试的合成 merge 提交按序的第一、第二父提交作为 base 和 head；
 认证的实时 PR 状态、当前 refs 与实际 merge 候选另行核验，防止候选漂移。
+取证失败时按[源码取证诊断](automation.md#可恢复-ci-取证)区分传输中断和上传步骤尚未
+确认的情况。若需要重跑，先保全发行候选该次运行的可得原件，再为新的 attempt 采集证据。
 
 本次 Go／libxslt 补丁的 Release PR 只补充版本材料和本手册，并须逐项核对执行消费者的
 blob 与已审阅的合并源码 `429b92aa1144d6d11e41717cfb7d17cc2f190b6f`（S）一致。

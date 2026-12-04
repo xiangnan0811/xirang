@@ -10,7 +10,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import time
 import zipfile
+import zlib
 from pathlib import Path
 
 from .context import canonical, strict_json
@@ -115,7 +117,55 @@ def publish_download(part, target):
 
 
 class TransportError(Exception):
-    pass
+    def __init__(self, message, *, detail=None, transient=False):
+        super().__init__(message)
+        self.detail = detail
+        self.transient = transient
+        self.phase = None
+
+
+def _read_response(response, size, operation, *, before_read=None):
+    try:
+        if before_read is None:
+            return response.read(size)
+        data = bytearray()
+        while len(data) < size:
+            before_read()
+            chunk = response.read1(min(64 * 1024, size - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        return bytes(data)
+    except (OSError, http.client.HTTPException) as exc:
+        raise TransportError('remote read interrupted', detail=operation + ': remote read interrupted',
+                             transient=True) from exc
+
+
+def _content_length(response):
+    value = response.getheader('Content-Length') if hasattr(response, 'getheader') else None
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+        raise IntegrityError('invalid response length')
+    return int(value)
+
+
+def transfer(response, destination, operation, *, hasher=None):
+    """Stream to an already-open staging file, isolating remote read failures."""
+    expected = _content_length(response)
+    received = 0
+    while True:
+        data = _read_response(response, 1024 * 1024, operation)
+        if not data:
+            break
+        received += len(data)
+        if hasher is not None:
+            hasher.update(data)
+        destination.write(data)
+    if expected is not None and received < expected:
+        raise TransportError('remote read ended early', detail=operation + ': remote read ended early')
+    destination.flush()
+    os.fsync(destination.fileno())
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -210,6 +260,17 @@ class Client:
             raise TransportError('invalid authentication')
         self.token = token
         self.connection = connection or http.client.HTTPSConnection('api.github.com', timeout=30)
+        self.deadline = None
+
+    def _set_timeout(self):
+        deadline = getattr(self, 'deadline', None)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TransportError('source readiness: request timed out')
+            self.connection.timeout = min(30, remaining)
+            if getattr(self.connection, 'sock', None) is not None:
+                self.connection.sock.settimeout(self.connection.timeout)
 
     def close(self):
         self.connection.close()
@@ -223,22 +284,31 @@ class Client:
             body = canonical(payload)
             headers['Content-Type'] = 'application/json'
         try:
+            self._set_timeout()
             self.connection.request(method, path, body=body, headers=headers)
             response = self.connection.getresponse()
-            raw = response.read(JSON_LIMIT + 1)
-            if response.status < 200 or response.status >= 300 or len(raw) > JSON_LIMIT:
-                raise TransportError('GitHub response unavailable')
-            if hasattr(self, 'observation'):
-                filename = 'response-' + uuid.uuid4().hex + '.json'
-                publish_bytes(self.observation / filename, raw)
-                self.requests.append({'method': method, 'path': path, 'raw': filename,
-                                      'link': response.getheader('Link')})
-            try:
-                return strict_json(raw), response.getheader('Link')
-            except ValueError as exc:
-                raise IntegrityError('invalid GitHub JSON') from exc
+            self._set_timeout()
         except (OSError, http.client.HTTPException) as exc:
-            raise TransportError('GitHub request failed') from exc
+            raise TransportError('GitHub request failed', detail='GitHub API request: connection failed',
+                                 transient=True) from exc
+        raw = _read_response(response, JSON_LIMIT + 1, 'GitHub API response',
+                             before_read=self._set_timeout if getattr(self, 'deadline', None) is not None else None)
+        length = _content_length(response)
+        if length is not None and len(raw) < length and len(raw) <= JSON_LIMIT:
+            raise TransportError('remote read ended early', detail='GitHub API response: remote read ended early',
+                                 transient=True)
+        if response.status < 200 or response.status >= 300 or len(raw) > JSON_LIMIT:
+            raise TransportError('GitHub API response unavailable',
+                                 transient=response.status in (408, 429, 500, 502, 503, 504))
+        if hasattr(self, 'observation') and getattr(self, 'record_responses', True):
+            filename = 'response-' + uuid.uuid4().hex + '.json'
+            publish_bytes(self.observation / filename, raw)
+            self.requests.append({'method': method, 'path': path, 'raw': filename,
+                                  'link': response.getheader('Link')})
+        try:
+            return strict_json(raw), response.getheader('Link')
+        except ValueError as exc:
+            raise IntegrityError('invalid GitHub JSON') from exc
 
     def rest(self, name, path, *, paginate=False):
         if not path.startswith('/'):
@@ -284,7 +354,7 @@ class Client:
                 response = urllib.request.build_opener(HTTPSRedirect()).open(
                     urllib.request.Request(location, headers={'User-Agent': 'xirang-ci-evidence'}), timeout=60)
             return response
-        except (OSError, urllib.error.URLError) as exc:
+        except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
             raise TransportError('artifact download failed') from exc
 
     def artifact_stream(self, artifact_id):
@@ -295,15 +365,19 @@ class Client:
         temporary = target.with_name(target.name + '.part.' + uuid.uuid4().hex)
         fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            with os.fdopen(fd, 'wb') as output, self.resource_stream(
-                    f'actions/runs/{run_id}/attempts/{attempt}/logs') as response:
-                for data in iter(lambda: response.read(1024 * 1024), b''):
-                    output.write(data)
-                output.flush()
-                os.fsync(output.fileno())
-            with zipfile.ZipFile(temporary) as archive:
-                if archive.testzip() is not None:
-                    raise IntegrityError('invalid attempt logs')
+            with os.fdopen(fd, 'wb') as output:
+                try:
+                    response = self.resource_stream(f'actions/runs/{run_id}/attempts/{attempt}/logs')
+                except TransportError as exc:
+                    raise TransportError('attempt logs request failed', detail='source attempt logs: request failed') from exc
+                with response:
+                    transfer(response, output, 'source attempt logs')
+            try:
+                with zipfile.ZipFile(temporary) as archive:
+                    if archive.testzip() is not None:
+                        raise IntegrityError('invalid attempt logs')
+            except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
+                raise IntegrityError('invalid attempt logs') from exc
             publish_download(temporary, target)
         finally:
             try:
@@ -324,7 +398,7 @@ def _check_archive(path, artifact):
                     raise IntegrityError('invalid closure archive')
             elif archive.testzip() is not None:
                 raise IntegrityError('invalid artifact archive')
-    except (OSError, zipfile.BadZipFile) as exc:
+    except (OSError, zipfile.BadZipFile, EOFError, zlib.error) as exc:
         raise IntegrityError('invalid artifact archive') from exc
 
 
@@ -358,12 +432,13 @@ def get_artifact(case, client, artifact, provenance):
         hasher = hashlib.sha256()
         try:
             fd = os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, 'wb') as dest, client.artifact_stream(artifact_id) as source:
-                for data in iter(lambda: source.read(1024 * 1024), b''):
-                    hasher.update(data)
-                    dest.write(data)
-                dest.flush()
-                os.fsync(dest.fileno())
+            with os.fdopen(fd, 'wb') as dest:
+                try:
+                    response = client.artifact_stream(artifact_id)
+                except TransportError as exc:
+                    raise TransportError('artifact request failed', detail=f'source artifact {artifact_id}: request failed') from exc
+                with response:
+                    transfer(response, dest, f'source artifact {artifact_id}', hasher=hasher)
             if 'sha256:' + hasher.hexdigest() != expected:
                 raise IntegrityError('artifact digest mismatch')
             _check_archive(part, artifact)

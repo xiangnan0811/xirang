@@ -470,7 +470,6 @@ func TestDurableReceiptUpdateFailureLeavesIntentForReclaim(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("register receipt update fault: %v", err)
 	}
-	defer func() { _ = db.Callback().Update().Remove(callbackName) }()
 
 	var sends int64
 	sendFn := func(model.Integration, model.Alert) error {
@@ -480,7 +479,6 @@ func TestDurableReceiptUpdateFailureLeavesIntentForReclaim(t *testing.T) {
 	if err := dispatcher.dispatchCreatedAlertWithSender(&alert, sendFn); err != nil {
 		t.Fatalf("dispatch with injected receipt fault: %v", err)
 	}
-	_ = db.Callback().Update().Remove(callbackName)
 	if !callbackFailed.Load() {
 		t.Fatal("receipt update fault callback did not run")
 	}

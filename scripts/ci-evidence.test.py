@@ -2964,6 +2964,378 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
             path.write_bytes(original)
 
 
+    def test_transfer_interruptions_resume_and_corruption(self):
+        import http.client
+        root = self.directory()
+        (root / 'artifacts').mkdir()
+        raw = zip_bytes({'evidence': b'complete'})
+        digest = 'sha256:' + hashlib.sha256(raw).hexdigest()
+        artifact = {'id': 7, 'digest': digest}
+        provenance = {'selected_id': 7, 'digest': digest, 'producer': {'id': 4}, 'upload_step': {}}
+
+        class Response(io.BytesIO):
+            def __init__(self, data, *, length=None, error=None):
+                super().__init__(data)
+                self.length, self.error = length, error
+
+            def getheader(self, name):
+                return str(self.length) if name == 'Content-Length' and self.length is not None else None
+
+            def read(self, size=-1):
+                data = super().read(size)
+                if not data and self.error:
+                    raise self.error
+                return data
+
+        class Client:
+            def __init__(self):
+                self.response = None
+                self.downloads = 0
+
+            def artifact_stream(self, artifact_id):
+                self.downloads += 1
+                return self.response
+
+        client = Client()
+        for response in (Response(raw[:5], length=len(raw)),
+                         Response(raw[:5], error=http.client.IncompleteRead(b'partial')),
+                         Response(raw[:5], error=TimeoutError('secret'))):
+            client.response = response
+            with self.assertRaises(capture.TransportError) as raised:
+                capture.get_artifact(root, client, artifact, provenance)
+            self.assertEqual(cli.error_details(raised.exception)[0], 3)
+            self.assertNotIn('secret', cli.error_details(raised.exception)[1])
+            self.assertFalse((root / 'artifacts/7.zip').exists())
+            self.assertFalse(list((root / 'artifacts').glob('*.part.*')))
+        client.response = Response(raw, length=len(raw))
+        path = capture.get_artifact(root, client, artifact, provenance)
+        self.assertEqual(path.read_bytes(), raw)
+        downloads = client.downloads
+        self.assertEqual(capture.get_artifact(root, client, artifact, provenance), path)
+        self.assertEqual(client.downloads, downloads)
+        other = dict(artifact, id=8)
+        other_provenance = dict(provenance, selected_id=8)
+        client.response = Response(raw[:-1], length=len(raw) - 1)
+        with self.assertRaises(store.IntegrityError):
+            capture.get_artifact(root, client, other, other_provenance)
+
+        logs_client = object.__new__(capture.Client)
+        logs_client.observation = root
+        logs_client.resource_stream = lambda path: Response(raw[:5], length=len(raw))
+        with self.assertRaises(capture.TransportError) as raised:
+            logs_client.download_logs(123, 1)
+        self.assertIn('source attempt logs', cli.error_details(raised.exception)[1])
+        self.assertFalse((root / 'original-logs.zip').exists())
+        self.assertFalse(list(root.glob('*.part.*')))
+        logs_client.resource_stream = lambda path: Response(raw, length=len(raw))
+        self.assertEqual(logs_client.download_logs(123, 1).read_bytes(), raw)
+        logs_client.resource_stream = lambda path: Response(b'not a zip', length=9)
+        with self.assertRaises(store.IntegrityError):
+            logs_client.download_logs(123, 1)
+
+        class DiskFailure:
+            def write(self, data):
+                raise OSError('local disk failure')
+
+        with self.assertRaises(OSError):
+            capture.transfer(Response(raw, length=len(raw)), DiskFailure(), 'source attempt logs')
+
+
+    def test_readiness_api_reads_are_not_recorded(self):
+        import time
+        root = self.directory()
+
+        class Response(io.BytesIO):
+            status = 200
+
+            def getheader(self, name):
+                return '11' if name == 'Content-Length' else None
+
+        class Connection:
+            sock = None
+            timeout = 30
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return Response(b'{"ok":true}')
+
+        client = object.__new__(capture.Client)
+        client.connection, client.token = Connection(), 'test-token'
+        client.observation, client.requests = root, []
+        client.deadline = time.monotonic() + 5
+        client.record_responses = False
+        self.assertEqual(client.json('GET', '/readiness')[0], {'ok': True})
+        self.assertEqual(client.requests, [])
+        self.assertEqual(list(root.iterdir()), [])
+        client.deadline = None
+        client.record_responses = True
+        self.assertEqual(client.json('GET', '/capture')[0], {'ok': True})
+        self.assertEqual(client.requests[0]['path'], '/capture')
+        self.assertEqual(len(list(root.iterdir())), 1)
+
+    def test_source_live_pending_provenance_and_wait_drift(self):
+        from unittest.mock import patch
+        head = 'a' * 40
+        obj = {'kind': 'source', 'expected': 'success', 'pr': None,
+               'repository': 'fixture/example', 'repository_id': 1234,
+               'source': {'run_id': 123, 'attempt': 1, 'event': 'push', 'head_sha': head, 'branch': 'main'}}
+        run = {'id': 123, 'run_attempt': 1, 'event': 'push', 'head_sha': head, 'head_branch': 'main',
+               'path': '.github/workflows/ci.yml', 'status': 'completed', 'conclusion': 'success',
+               'repository': {'id': 1234, 'full_name': 'fixture/example'},
+               'head_repository': {'id': 1234, 'full_name': 'fixture/example'}}
+        required = [('ci-event-123-1', 'CI Event Classification', 'Upload CI event record'),
+                    ('required-postgres-evidence', 'PostgreSQL Migration Parity', 'Upload required PostgreSQL evidence'),
+                    ('asset-worker-profile-signing-evidence-amd64', 'Asset Worker Build & Scan (amd64)',
+                     'Upload Worker profile signing evidence')]
+        required += [(name, producer, source.UPLOAD_STEPS[producer]) for name, (producer, _) in source.ARTIFACTS.items()]
+        jobs = [{'id': index, 'name': name, 'run_id': 123, 'run_attempt': 1, 'head_sha': head,
+                 'status': 'completed', 'conclusion': 'success', 'started_at': '2026-01-01T00:00:00Z',
+                 'completed_at': '2026-01-01T00:10:00Z', 'steps': []}
+                for index, name in enumerate(sorted(source.JOB_NAMES), 1)]
+        by_name = {job['name']: job for job in jobs}
+        artifacts = []
+        for index, (name, producer, step) in enumerate(required, 1):
+            if not any(item['name'] == step for item in by_name[producer]['steps']):
+                by_name[producer]['steps'].append({'name': step, 'status': 'completed', 'conclusion': 'success',
+                                                   'completed_at': '2026-01-01T00:01:00Z'})
+            artifacts.append({'id': index, 'name': name, 'expired': False, 'digest': 'sha256:' + 'b' * 64,
+                              'created_at': '2026-01-01T00:00:30Z',
+                              'workflow_run': {'id': 123, 'repository_id': 1234, 'head_repository_id': 1234,
+                                               'head_sha': head, 'head_branch': 'main'}})
+        pg = by_name['PostgreSQL Migration Parity']
+        step = next(item for item in pg['steps'] if item['name'] == 'Upload required PostgreSQL evidence')
+        step.update(status='in_progress', conclusion=None)
+        with self.assertRaises(source.Pending):
+            source.validate_live_jobs(obj, run, jobs, artifacts)
+        with self.assertRaises(ValueError):
+            source.select_attempt_artifact(artifacts, jobs, run, 1, 'required-postgres-evidence', pg['name'],
+                                           step['name'], repository_id=1234)
+        with self.assertRaises(store.IntegrityError):
+            source.validate_live_jobs(obj, run, jobs, artifacts + [dict(artifacts[1], id=999)])
+        pg.update(status='completed', conclusion='failure')
+        with self.assertRaises(source.RemoteFailure):
+            source.validate_live_jobs(obj, run, jobs, artifacts)
+        pg['conclusion'] = 'success'
+        step.update(status='completed', conclusion='success')
+        pg.update(status='in_progress', conclusion=None)
+        with self.assertRaises(source.Pending):
+            source.validate_live_jobs(obj, run, jobs, artifacts)
+        pg.update(status='completed', conclusion='success')
+        step.update(status='in_progress', conclusion=None)
+        class SourceClient:
+            observation = self.root
+
+            def rest(self, name, path, paginate=False):
+                if name == 'run.json':
+                    return run
+                if name == 'jobs.json':
+                    return [{'jobs': jobs, 'total_count': len(jobs)}]
+                if name == 'artifacts.json':
+                    return [{'artifacts': artifacts, 'total_count': len(artifacts)}]
+                raise AssertionError('pending source must not download artifacts')
+
+        with self.assertRaises(source.Pending):
+            source.collect_source(obj, self.root, SourceClient(), '/unused')
+        run.update(status='in_progress', conclusion=None)
+
+        class Client:
+            def __init__(self, drift=False):
+                self.paths, self.drift, self.runs = [], drift, 0
+
+            def json(self, method, path):
+                self.paths.append((method, path))
+                if path.endswith('/actions/runs/123'):
+                    self.runs += 1
+                    return (dict(run, run_attempt=2) if self.drift and self.runs == 2 else run), None
+                raise AssertionError('unexpected readiness request: ' + path)
+
+        clock = [0.0]
+        def sleep(duration):
+            clock[0] += duration
+        client = Client(drift=True)
+        with patch.object(cli.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(cli.time, 'sleep', side_effect=sleep):
+            with self.assertRaises(context.StaleError):
+                cli.wait_source_ready(client, obj, 3)
+        self.assertEqual(client.runs, 2)
+        self.assertTrue(all(method == 'GET' and path.startswith('/repos/fixture/example/') for method, path in client.paths))
+        self.assertEqual(client.paths[-1][1], '/repos/fixture/example/actions/runs/123')
+        clock[0] = 0
+        client = Client()
+        with patch.object(cli.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(cli.time, 'sleep', side_effect=sleep):
+            with self.assertRaises(source.Pending):
+                cli.wait_source_ready(client, obj, 2)
+        self.assertEqual(clock[0], 2)
+        clock[0] = 0
+        client = Client()
+        def finish(duration):
+            sleep(duration)
+            run.update(status='completed', conclusion='success')
+        with patch.object(cli.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(cli.time, 'sleep', side_effect=finish):
+            cli.wait_source_ready(client, obj, 3)
+        self.assertEqual(client.runs, 2)
+        self.assertIsNone(client.deadline)
+        client = Client()
+        original_json = client.json
+        class Connection:
+            timeout, sock, closes = 30, None, 0
+
+            def close(self):
+                self.closes += 1
+
+        client.connection = Connection()
+        def unavailable_once(method, path):
+            if not client.paths:
+                client.paths.append((method, path))
+                raise capture.TransportError('private response', transient=True)
+            return original_json(method, path)
+        client.json = unavailable_once
+        clock[0] = 0
+        with patch.object(cli.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(cli.time, 'sleep', side_effect=sleep):
+            cli.wait_source_ready(client, obj, 3)
+        self.assertEqual(len(client.paths), 2)
+        self.assertEqual(clock[0], 1)
+        self.assertEqual(client.connection.closes, 1)
+        client = Client()
+        def transient_then_drift(method, path):
+            client.paths.append((method, path))
+            if len(client.paths) == 1:
+                raise capture.TransportError('private response', transient=True)
+            return dict(run, run_attempt=2), None
+        client.json = transient_then_drift
+        clock[0] = 0
+        with patch.object(cli.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(cli.time, 'sleep', side_effect=sleep):
+            with self.assertRaises(context.StaleError):
+                cli.wait_source_ready(client, obj, 3)
+        self.assertEqual(len(client.paths), 2)
+        self.assertEqual(clock[0], 1)
+        client = Client()
+        def permanent_failure(method, path):
+            client.paths.append((method, path))
+            raise capture.TransportError('not transient')
+        client.json = permanent_failure
+        with self.assertRaises(capture.TransportError):
+            cli.wait_source_ready(client, obj, 3)
+        self.assertEqual(len(client.paths), 1)
+        client = Client()
+        run.update(status='completed', conclusion='failure')
+        with self.assertRaises(source.RemoteFailure):
+            cli.wait_source_ready(client, obj, 3)
+        self.assertEqual(len(client.paths), 1)
+        run['conclusion'] = 'success'
+        client = Client()
+        def transient_failure(method, path):
+            client.paths.append((method, path))
+            raise capture.TransportError('temporary', transient=True)
+        client.json = transient_failure
+        clock[0] = 0
+        with patch.object(cli.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(cli.time, 'sleep', side_effect=sleep):
+            with self.assertRaises(capture.TransportError):
+                cli.wait_source_ready(client, obj, 2)
+        self.assertEqual(len(client.paths), 2)
+        self.assertEqual(clock[0], 2)
+        self.assertEqual(cli.error_details(source.Pending('source producer pending')),
+                         (8, 'source producer pending'))
+        self.assertEqual(cli.error_details(source.RemoteFailure('source job failed')),
+                         (9, 'source job failed'))
+        self.assertEqual(cli.wait_seconds('60'), 60)
+        with self.assertRaises(argparse.ArgumentTypeError):
+            cli.wait_seconds('61')
+
+    def test_readiness_stops_on_pull_request_drift(self):
+        from unittest.mock import patch
+        obj, _, _, _, client = self.refresh_observation_fixture(fallback=True)
+        run = next(item for item in client.runs if item['id'] == obj['source']['run_id'])
+        run.update(status='in_progress', conclusion=None)
+        clock = [0.0]
+        def drift(seconds):
+            clock[0] += seconds
+            client.pr['merge_commit_sha'] = 'f' * 40
+        with patch.object(cli.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(cli.time, 'sleep', side_effect=drift):
+            with self.assertRaises(context.StaleError):
+                cli.wait_source_ready(client, obj, 5)
+        self.assertEqual(client.pr_reads, 2)
+        self.assertEqual(clock[0], 1)
+
+    def test_readiness_wall_clock_and_timer_restoration(self):
+        import http.client
+        import signal
+        import socketserver
+        import time
+        head = 'a' * 40
+        obj = {'kind': 'source', 'expected': 'success', 'pr': None,
+               'repository': 'fixture/example', 'repository_id': 1234,
+               'source': {'run_id': 123, 'attempt': 1, 'event': 'push', 'head_sha': head, 'branch': 'main'}}
+        original_handler = signal.getsignal(signal.SIGALRM)
+
+        class Slow(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(8192)
+                try:
+                    if self.server.slow_headers:
+                        chunks = [b'HTTP/1.1 200 OK\r\nX-Slow: '] + [b'x'] * 40
+                    else:
+                        chunks = [b'HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n'] + [b' '] * 40
+                    for chunk in chunks:
+                        self.request.sendall(chunk)
+                        time.sleep(0.2)
+                except OSError:
+                    pass
+
+        class Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        for slow_headers in (True, False):
+            with self.subTest(slow_headers=slow_headers):
+                server = Server(('127.0.0.1', 0), Slow)
+                server.slow_headers = slow_headers
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                client = object.__new__(capture.Client)
+                client.connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=30)
+                client.token = 'fixture-token'
+                try:
+                    started = time.monotonic()
+                    with self.assertRaises(capture.TransportError):
+                        cli.wait_source_ready(client, obj, 1)
+                    client.close()
+                    elapsed = time.monotonic() - started
+                    self.assertLess(elapsed, 1.35)
+                    self.assertGreater(elapsed, 0.8)
+                    self.assertIs(signal.getsignal(signal.SIGALRM), original_handler)
+                    self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+                finally:
+                    client.close()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
+        signal.setitimer(signal.ITIMER_REAL, 10)
+        try:
+            with self.assertRaises(context.InputError):
+                cli.wait_source_ready(object(), obj, 1)
+            self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 9)
+            self.assertIs(signal.getsignal(signal.SIGALRM), original_handler)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+    def test_archive_open_http_protocol_error_is_transport(self):
+        import http.client
+        from unittest.mock import patch
+        client = object.__new__(capture.Client)
+        client.context = {'repository': 'fixture/example'}
+        client.token = 'fixture-token'
+        class Opener:
+            def open(self, request, timeout=None):
+                raise http.client.BadStatusLine('private upstream response')
+        with patch.object(capture.urllib.request, 'build_opener', return_value=Opener()):
+            with self.assertRaises(capture.TransportError) as raised:
+                client.artifact_stream(7)
+        self.assertEqual(cli.error_details(raised.exception)[0], 3)
+        self.assertNotIn('private', cli.error_details(raised.exception)[1])
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--profile-verifier', required=True)

@@ -174,7 +174,7 @@ def event_snapshot(event, context):
         return None
 
 
-def source_event_snapshot(event, context):
+def open_checkout_snapshot(event, context):
     try:
         number = event.get('number')
         pr = snapshot(event.get('pull_request'), number)
@@ -187,13 +187,36 @@ def source_event_snapshot(event, context):
                 and digest(context['event_sha']) and context['event_sha'] == context['checkout_sha'], "wrong checkout")
         parents = context['checkout_parents']
         require(isinstance(parents, list) and len(parents) == 2 and all(digest(p) for p in parents)
-                and parents[0] != parents[1] and parents[0] != pr['base_sha']
-                and parents[1] == pr['head_sha'], "unconfirmed merge parents")
-        pr['base_sha'] = parents[0]
-        pr['merge_sha'] = context['checkout_sha']
+                and parents[0] != parents[1] and parents[1] == pr['head_sha'], "unconfirmed merge parents")
         return pr
     except EvidenceError:
         return None
+
+
+def source_event_snapshot(event, context):
+    pr = open_checkout_snapshot(event, context)
+    if pr is None or context['checkout_parents'][0] == pr['base_sha']:
+        return None
+    pr['base_sha'] = context['checkout_parents'][0]
+    pr['merge_sha'] = context['checkout_sha']
+    return pr
+
+
+def checkout_diagnostic(event, context):
+    if context['event_name'] != 'pull_request':
+        return
+    try:
+        pr = snapshot(event.get('pull_request'), event.get('number'))
+    except EvidenceError:
+        pr = None
+    confirmed = open_checkout_snapshot(event, context)
+    status = ('unconfirmed' if confirmed is None else
+              'confirmed' if confirmed['base_sha'] == context['checkout_parents'][0] else 'event-base-differs')
+    diagnostic = {'status': status, 'run_id': context['run_id'], 'run_attempt': context['run_attempt'],
+                  'pull_request': pr['number'] if pr else None, 'event_sha': context['event_sha'],
+                  'tested_checkout_sha': context['checkout_sha'], 'tested_checkout_tree': context['checkout_tree'],
+                  'event_base_sha': pr['base_sha'] if pr else None, 'checkout_parents': context['checkout_parents']}
+    print('CI checkout identity: ' + json.dumps(diagnostic, separators=(',', ':')), file=sys.stderr, flush=True)
 
 
 def validate_record(record):
@@ -585,6 +608,8 @@ def main():
     args = parser.parse_args()
     env = os.environ
     event, context = execution_inputs(env)
+    if args.record is not None:
+        checkout_diagnostic(event, context)
     api = GitHubAPI(env.get('GH_TOKEN', ''))
     api.prefix = '/repos/' + context['repository']
     if args.source_check:

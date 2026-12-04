@@ -152,6 +152,34 @@ git ls-remote --heads origin
 若主 worktree 无法安全切换、`main` 已在别处检出，或本地 `main` 有未处置的独有提交，
 先解决这些问题。网络或核对失败时停止清理。
 
+删除 worktree 前还须只读盘点该 checkout 的活动进程、监听端口和待清理缓存权限。
+以下为工具可用时的示例，将占位符替换为已核实的绝对路径；每个涉及的 worktree 分别
+检查。`lsof` 的路径结果和进程命令行仅供定位，结合 PID、父进程、打开的文件与监听端口
+确认归属；空结果不证明没有使用者。无需为盘点安装工具或取得额外权限：若目标是否在用
+无法确认，暂停清理该目标，其他已核实的独立目标不受影响。
+
+```bash
+worktree='/absolute/path/to/verified-worktree'
+ps -eo pid,ppid,pgid,args | grep -F -- "$worktree"
+lsof -nP +D "$worktree"
+ss -ltnp
+```
+
+仅对已确认为本任务夹具的进程使用其正常关闭方式，不按进程名或端口批量停止；
+其他会话及其夹具保持运行。对明确属于本任务、已确认独占且位于待清理 worktree 内的
+缓存目录，先检查当前用户拥有但不可写的目录（替换为实际路径）：
+
+```bash
+cache='/absolute/path/to/verified-worktree/task-owned-cache'
+find "$cache" -xdev -type d -user "$(id -u)" ! -writable -print
+```
+
+只处理已核实的独占缓存路径，不递归修改更宽范围的权限，不使用 `sudo` 或绕过检查；
+无法核实归属或安全处理时保留该目标。历史证据和其他工作须继续保全。
+对于本任务独占的 Go module 缓存，先完成所需证据保全，确认实际缓存绝对路径及其无活动
+使用者后，才可针对该路径执行 `GOMODCACHE="$cache" go clean -modcache`；其他缓存不因此
+获得修改权限的授权。
+
 任何可能替换或修剪远端跟踪 ref 的 fetch 之前，先记录并保存相关本地 ref 和远端跟踪
 ref 的完整名称及 tip，包括将要更新的 `refs/remotes/origin/main` 和适用清理目标；也记录
 实时远端的 `main` 和适用目标。若实时远端 tip 与已保存的本地 tip 不同，也须保存该远端

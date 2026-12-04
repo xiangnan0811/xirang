@@ -41,7 +41,9 @@ env -u NODE_ENV npm run e2e:evidence -- --config=playwright.real-backend.config.
 本机需有 Go、Chromium、`sshd`、`ssh`、`ssh-keygen`、`sqlite3` 和
 `python3`；CI 安装同样依赖，不以缺 SSH 配置跳过终端场景。生成的密钥、私有
 known_hosts、SQLite 与 cron 产物均位于本次唯一 `.tmp/agent/lifecycle-p1-e2e/runtime.*`
-目录，严格主机校验保持启用；退出时只清理该次夹具，不触碰真实 SSH 配置或数据库。
+目录，严格主机校验保持启用。支持 POSIX 信号的主机上，Playwright 先发送 `SIGTERM`，
+给后端夹具最多 15 秒关闭本次监听器和清理运行目录。退出时只清理该次夹具，不触碰真实
+SSH 配置或数据库。
 无需手工设置 SSH/数据库路径，已有占用目录必须拒绝而不是清空复用。
 
 可以用 `E2E_BACKEND_PORT`、`E2E_VITE_PORT` 调整本地端口；更改端口不允许复用其他
