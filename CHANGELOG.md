@@ -2,15 +2,6 @@
 
 ## Unreleased
 
-### 镜像安全更新
-
-- 更新 Core 和 Worker 运行阶段的 `busybox`、`busybox-binsh` 和 `ssl_client` 至 `1.37.0-r31`，Alpine 3.24 构建阶段更新至 `1.37.0-r32`，修复 [CVE-2026-140044](https://security.alpinelinux.org/vuln/CVE-2026-140044)。
-- 修复随新构建的镜像生效。换版前保全数据库、配置、匹配密钥和备份并排空在途任务。已启用 Worker 的部署须同源重建 Core 与 Worker，并配套更新目标架构运行时闭包、授权签名 bundle 和 proof。无需数据库迁移。回退旧版本时须使用匹配的镜像及制品，并会恢复旧包风险。
-
-### 持续集成
-
-- 所有 GitHub Actions 工作流统一升级至 `actions/checkout` v6.1.0。
-- 修复 PR 源码 CI 证明的 base 身份，使用实际测试的 merge 父提交并核对当前候选，避免过期 PR API base 导致证明失败。
 
 ## [0.75.3](https://github.com/xiangnan0811/xirang/compare/v0.75.2...v0.75.3) (2026-12-03)
 
@@ -21,6 +12,32 @@
 * **deps:** 更新 BusyBox 安全构建输入 ([#773](https://github.com/xiangnan0811/xirang/issues/773)) ([2ffb8c4](https://github.com/xiangnan0811/xirang/commit/2ffb8c4dbb5baf7065cf2308979dfed0b106266c))
 * **deps:** 更新 Go 依赖并修复 SFTP 断线判定 ([#760](https://github.com/xiangnan0811/xirang/issues/760)) ([564b366](https://github.com/xiangnan0811/xirang/commit/564b3668cddcf2c4ad03da1f8d3806bbbc7b4735))
 * **deps:** 更新前端生产依赖并保持入口预算 ([#758](https://github.com/xiangnan0811/xirang/issues/758)) ([406b3b9](https://github.com/xiangnan0811/xirang/commit/406b3b95d48129d1769a68ff058c6e8608b35012))
+
+### Go 依赖与 SFTP 断线判定
+
+- 更新 AWS SDK 及其传递模块、pgx、SFTP、Prometheus common、QUIC 和部分 `golang.org/x` 依赖。Go 1.27.4、SQLite 驱动和 `golang.org/x/sys` 保持原版本。为保持 SSH 主机信任兼容，继续使用 `golang.org/x/crypto v0.58.0`、`golang.org/x/net v0.62.0` 和 `golang.org/x/tools v0.52.0`；`x/text` 更新未改变 Unicode 规范化输出，Search normalizer 版本保持不变。
+- 受控恢复在删除目标文件前读取内容时，SFTP 报告连接丢失的读取现在判为目标不可用并可重试。真实短文件仍判为目标变化。修复随重新构建并替换的 Core 生效，旧进程已开始的操作继续按旧版本处理。
+
+### 前端生产与开发依赖
+
+- 更新前端生产依赖，包括 `@tanstack/react-virtual` 3.14.28、react-router-dom 7.18.7、Recharts 3.11.2 和 tailwind-merge 3.7.1。批量命令、配置导入导出和告警静默 API 按需加载；首次写操作等待资源期间，若对话框关闭或会话变化，不发送请求。入口 JS 和 CSS 预算保持不变。
+- 更新开发依赖，包括 Playwright 1.65.1、PostCSS 8.5.34 和 TypeScript ESLint 8.74.0，并将 `typescript-estree` 本地补丁迁移至 8.74.0。Inquirer 传递链的新补丁恢复 Node 20 兼容。开发环境按新锁文件重新安装并重启相关工具进程后生效。回退时从匹配的旧源码版本重新安装，使用该版本的依赖声明、锁文件、本地补丁归档和校验器，再重启相关工具。回退会恢复旧工具链及其风险。
+
+### 镜像安全更新
+
+- 更新 Core 和 Worker 运行阶段的 `busybox`、`busybox-binsh` 和 `ssl_client` 至 `1.37.0-r31`，Alpine 3.24 构建阶段更新至 `1.37.0-r32`，修复 [CVE-2026-140044](https://security.alpinelinux.org/vuln/CVE-2026-140044)。
+- 修复随新构建的镜像生效。换版前保全数据库、配置、匹配密钥和备份并排空在途任务。已启用 Worker 的部署须同源重建 Core 与 Worker，并配套更新目标架构运行时闭包、授权签名 bundle 和 proof。无需数据库迁移。回退旧版本时须使用匹配的镜像及制品，并会恢复旧包风险。
+
+### 升级与回退
+
+- 按上述常规保全和排空流程，重新构建并替换相应 Core／Worker 二进制或镜像；前端静态资源随 Core 镜像交付，浏览器取得新版资源后生效。旧进程已开始的操作不会因换版改写。本版无新增 API、运行时配置或数据库迁移，既有迁移降级限制继续适用。
+- 回退时配套恢复旧版二进制、镜像及制品，浏览器加载匹配的旧资源；旧 Core 会恢复原 SFTP 断线判定和旧 Go 依赖，旧前端恢复旧依赖及资源行为。回退不撤销已完成的操作。
+
+### 持续集成
+
+- 所有 GitHub Actions 工作流统一升级至 `actions/checkout` v6.1.0。
+- 修复 PR 源码 CI 证明的 base 身份，使用实际测试的 merge 父提交并核对当前候选，避免过期 PR API base 导致证明失败。
+- 签名构建输入采集、最终产品镜像 CI 和正式镜像发布分别验证；输入采集或 CI 证据不代表正式镜像已发布或生产已部署。
 
 ## [0.75.2](https://github.com/xiangnan0811/xirang/compare/v0.75.1...v0.75.2) (2026-12-02)
 
