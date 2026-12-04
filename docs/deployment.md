@@ -447,26 +447,94 @@ backup_file="$(find ./backups -maxdepth 1 -type f -name 'xirang-sqlite-*.db' -pr
 test -n "${backup_file}" && test -s "${backup_file}" && test -s "${backup_file}.sha256"
 ```
 
-SQLite 恢复**必须离线执行**。停止整个 Compose 栈（不要只覆盖正在运行的数据库文件），确认没有运行中的 Xirang 后，再使用显式维护窗口变量；脚本会校验 SHA-256、执行 `PRAGMA integrity_check`，将文件写入同目录临时文件后原子替换，并仅在该离线路径删除旧的 `-wal`/`-shm` sidecar：
+SQLite 恢复必须离线执行。以下命令在默认 Compose 部署目录运行，目标为 `./data/xirang.db`。先选定确切备份文件，cron 产物位于 `./backups/db`，上面的手动备份位于 `./backups`。同时保全原配置和当前及历史加密密钥，确保备份 schema、配置、密钥与将启动的容器镜像匹配，并完成隔离核对。
+
+仅复制了两个部署文件的安装需要在维护前准备匹配镜像版本的 `scripts/restore-db.sh`。可使用已知匹配的稳定版，或先以 `docker inspect --format '{{.Image}}' xirang` 取得实际容器的镜像 ID，再用 `docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' <image-id>` 取得发布镜像的源码 revision。将该 revision 或匹配的稳定版标签替换到官方原始脚本地址 `https://raw.githubusercontent.com/xiangnan0811/xirang/<ref>/scripts/restore-db.sh`，把脚本保存到部署目录的 `scripts/restore-db.sh`。
+
+使用能读取私有备份、管理 `./data` 权限及文件，并访问原 Docker 上下文的宿主机身份执行整段命令。默认 rootful Compose 由容器内 UID/GID `10000:10000` 持有数据和备份，通常需要在有权访问同一 Docker 上下文的宿主机 root 会话中执行。无需放宽备份权限，容器启动时会重新设置数据目录的属主。
+
+确认独立于 Compose 的所有 Xirang 进程及其他数据库写入者均已停止，恢复期间保持离线。若部署使用了 Compose project、文件或 profile 等选项，下面每条 `docker compose` 命令都须使用部署时相同的选项，以覆盖实际运行的整个栈。脚本会校验备份和恢复后数据库的完整性，保留恢复前副本，在同目录原子替换数据库并清理旧的 `-wal`/`-shm`。
+
+保留原 Compose 容器供恢复后启动，使用 `stop`，不要使用 `down`。在下面的 `backup_file` 中填写选定文件的确切路径后，执行完整命令块。
 
 ```bash
-backup_file="$(find ./backups -maxdepth 1 -type f -name 'xirang-sqlite-*.db' -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')"
-test -n "${backup_file}" && test -s "${backup_file}" && test -s "${backup_file}.sha256"
-docker compose stop
-if docker compose ps --status running --services | grep -q .; then
-  echo "仍有 Compose 服务运行，拒绝恢复" >&2
+bash <<'RESTORE'
+set -euo pipefail
+
+fail() {
+  echo "$*" >&2
   exit 1
+}
+
+backup_file=''
+[[ -n "${backup_file}" && -f "${backup_file}" && -r "${backup_file}" && -s "${backup_file}" ]] ||
+  fail '请选择可读取的非空 SQLite 备份文件'
+[[ -f "${backup_file}.sha256" && -r "${backup_file}.sha256" && -s "${backup_file}.sha256" ]] ||
+  fail "请提供可读取的同名非空校验文件：${backup_file}.sha256"
+[[ -f scripts/restore-db.sh && -r scripts/restore-db.sh && -s scripts/restore-db.sh ]] &&
+  bash -n scripts/restore-db.sh || fail '请先准备匹配镜像版本的有效 scripts/restore-db.sh'
+for tool in sqlite3 curl; do
+  command -v "${tool}" >/dev/null 2>&1 || fail "宿主机缺少 ${tool}，请在停机前准备"
+done
+[[ -d ./data && -w ./data && -x ./data ]] && [[ "${EUID}" == 0 || -O ./data ]] &&
+  [[ ! -e ./data/xirang.db || -r ./data/xirang.db ]] ||
+  fail '当前执行用户无法读取现有数据库或管理数据目录，请检查宿主机权限'
+
+if command -v sha256sum >/dev/null 2>&1; then
+  checksum_tool=sha256sum
+elif command -v shasum >/dev/null 2>&1; then
+  checksum_tool=shasum
+else
+  fail '请先安装 sha256sum 或 shasum'
 fi
+if IFS= read -r -d '' < "${backup_file}.sha256"; then
+  fail '校验文件包含无效的 NUL 字节'
+fi
+checksum_record='^([[:xdigit:]]{64}) [ *](.+)$'
+mapfile -t -n 2 records < "${backup_file}.sha256" || fail '无法读取校验文件'
+[[ "${#records[@]}" == 1 && "${records[0]}" =~ ${checksum_record} ]] || fail '校验文件应仅含一条有效的 SHA-256 记录'
+expected="${BASH_REMATCH[1]}"
+recorded_name="${BASH_REMATCH[2]}"
+[[ "${recorded_name##*/}" == "${backup_file##*/}" ]] || fail '校验文件记录的名称与所选备份不符'
+if [[ "${checksum_tool}" == sha256sum ]]; then
+  actual="$(sha256sum -- "${backup_file}" | awk '{print $1}')" || fail '无法计算备份摘要'
+else
+  actual="$(shasum -a 256 -- "${backup_file}" | awk '{print $1}')" || fail '无法计算备份摘要'
+fi
+[[ "${actual}" == "${expected}" ]] || fail '备份摘要不匹配，请检查所选备份及其校验文件'
+
+docker compose version >/dev/null 2>&1 || fail 'Docker Compose 不可用，请检查安装和访问权限'
+docker compose stop || fail '停止 Compose 栈失败，请检查服务状态后再恢复'
+states="$(docker compose ps --all --format '{{.Service}} {{.State}}')" ||
+  fail '无法查询 Compose 栈状态，请检查 Docker 服务和访问权限'
+core_stopped=0
+while read -r service state; do
+  [[ -z "${service}" ]] && continue
+  case "${state}" in
+    created|exited) if [[ "${service}" == xirang ]]; then core_stopped=1; fi ;;
+    dead) ;;
+    *) fail "Compose 栈仍有活动服务或未知状态（${service}: ${state}），请检查后再恢复" ;;
+  esac
+done <<<"${states}"
+[[ "${core_stopped}" == 1 ]] || fail '未找到可重新启动的 xirang 容器，拒绝恢复'
 
 XIRANG_RESTORE_OFFLINE=1 DB_TYPE=sqlite SQLITE_PATH=./data/xirang.db \
-  bash scripts/restore-db.sh "${backup_file}"
-test "$(sqlite3 ./data/xirang.db 'PRAGMA integrity_check;')" = ok
-
-docker compose start
-until curl -fsS http://127.0.0.1:10761/readyz >/dev/null; do sleep 1; done
-curl -fsS http://127.0.0.1:10761/healthz
+  bash scripts/restore-db.sh "${backup_file}" || fail '恢复失败，保持服务停止并检查脚本输出'
+docker compose start || fail '启动失败，请检查 Compose 服务状态和日志'
+ready=0
+for attempt in {1..60}; do
+  if curl -fsS --max-time 2 http://127.0.0.1:10761/readyz >/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+[[ "${ready}" == 1 ]] || fail '服务未在等待期限内就绪，请检查 Compose 状态和日志'
+curl -fsS --max-time 5 http://127.0.0.1:10761/healthz || fail '健康检查失败，请检查服务日志'
+RESTORE
 ```
-恢复后只启动与该备份 schema 匹配的二进制和原配置/密钥；若这是职责收敛迁移的灾难恢复，必须启动升级前旧版而不是当前新版。上面的 `docker compose start` 仅适用于镜像、schema 与备份匹配且已完成隔离核对的普通恢复。
+
+该启动步骤只适用于镜像、schema、配置与密钥均匹配且已完成隔离核对的普通恢复。职责收敛迁移的灾难恢复须按[回滚与灾难恢复](#回滚与灾难恢复)启动匹配的升级前版本。
 
 PostgreSQL 备份可使用在线 `pg_dump`，但升级前仍必须先停止并排空会写该库的旧 worker；恢复不是在线操作。先由 DBA/运维手动停止并 drain 全部 Core、scheduler、executor、collector、notification worker，核对 `pg_stat_activity` 等活动会话已无旧/新应用写入，再执行恢复；`docker compose stop` 不能替代 PostgreSQL 的连接排空：
 
