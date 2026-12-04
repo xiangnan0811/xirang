@@ -11,14 +11,51 @@ import stat
 import subprocess
 
 from .capture import get_artifact
-from .context import canonical
-from .store import _fsync_dir, publish_bytes
+from .context import StaleError, canonical
+from .store import IntegrityError, _fsync_dir, publish_bytes
+
+
+class Pending(Exception):
+    def __init__(self, operation):
+        super().__init__()
+        self.operation = operation if operation in ('source run pending', 'source producer pending') else 'source pending'
+
+
+class RemoteFailure(Exception):
+    def __init__(self, operation):
+        super().__init__()
+        self.operation = operation if operation in ('source run failed', 'source job failed', 'source upload failed') else 'source failed'
 
 
 def _time(value):
     if not isinstance(value, str) or not value.endswith('Z'):
         raise ValueError('missing or invalid UTC timestamp')
     return datetime.datetime.fromisoformat(value[:-1] + '+00:00')
+
+
+def _select_window_artifact(artifacts, run, name, repository_id, start, end):
+    if end is not None and end < start:
+        raise ValueError('invalid producer window')
+    selected, excluded = [], []
+    for artifact in artifacts:
+        if artifact['name'] != name or artifact['expired'] is not False:
+            continue
+        origin = artifact['workflow_run']
+        if (origin['id'] != run['id'] or origin['repository_id'] != repository_id or
+                origin['head_repository_id'] != repository_id or origin['head_sha'] != run['head_sha'] or
+                origin['head_branch'] != run['head_branch']):
+            raise ValueError('artifact origin mismatch')
+        created = _time(artifact['created_at'])
+        if start <= created and (end is None or created <= end):
+            selected.append(artifact)
+        else:
+            excluded.append(artifact['id'])
+    if len(selected) != 1:
+        raise ValueError('current attempt artifact missing or ambiguous')
+    artifact = selected[0]
+    if not isinstance(artifact.get('digest'), str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', artifact['digest']):
+        raise ValueError('artifact digest missing')
+    return artifact, excluded
 
 
 def select_attempt_artifact(artifacts, jobs, run, expected_attempt, name, producer, upload_step, *, repository_id):
@@ -38,27 +75,7 @@ def select_attempt_artifact(artifacts, jobs, run, expected_attempt, name, produc
         raise ValueError('upload step missing or unsuccessful')
     start = _time(job['started_at'])
     end = _time(job['completed_at'] if job['status'] == 'completed' else steps[0]['completed_at'])
-    if end < start:
-        raise ValueError('invalid producer window')
-    selected, excluded = [], []
-    for artifact in artifacts:
-        if artifact['name'] != name or artifact['expired'] is not False:
-            continue
-        origin = artifact['workflow_run']
-        if (origin['id'] != run['id'] or origin['repository_id'] != repository_id or
-                origin['head_repository_id'] != repository_id or origin['head_sha'] != run['head_sha'] or
-                origin['head_branch'] != run['head_branch']):
-            raise ValueError('artifact origin mismatch')
-        created = _time(artifact['created_at'])
-        if start <= created <= end:
-            selected.append(artifact)
-        else:
-            excluded.append(artifact['id'])
-    if len(selected) != 1:
-        raise ValueError('current attempt artifact missing or ambiguous')
-    artifact = selected[0]
-    if not isinstance(artifact.get('digest'), str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', artifact['digest']):
-        raise ValueError('artifact digest missing')
+    artifact, excluded = _select_window_artifact(artifacts, run, name, repository_id, start, end)
     return artifact, {'producer': job, 'upload_step': steps[0], 'window_start': start.isoformat(),
                       'window_end': end.isoformat(), 'selected_id': artifact['id'],
                       'excluded_ids': excluded, 'digest': artifact['digest']}
@@ -317,6 +334,87 @@ def validate_run_jobs(context, run, jobs):
     return {job['name']: job for job in jobs}
 
 
+def validate_live_run(context, run):
+    if not isinstance(run, dict):
+        raise IntegrityError('invalid source run')
+    spec = context['source']
+    if (run.get('id') != spec['run_id'] or run.get('run_attempt') != spec['attempt'] or
+            run.get('event') != spec['event'] or run.get('head_sha') != spec['head_sha'] or
+            run.get('head_branch') != spec['branch'] or run.get('path') != '.github/workflows/ci.yml' or
+            any(not isinstance(run.get(field), dict) or run[field].get('id') != context['repository_id'] or
+                run[field].get('full_name') != context['repository'] for field in ('repository', 'head_repository'))):
+        raise StaleError('source run identity changed')
+    status, conclusion = run.get('status'), run.get('conclusion')
+    if status == 'completed':
+        if not isinstance(conclusion, str) or not conclusion:
+            raise IntegrityError('invalid source run conclusion')
+        if conclusion != 'success':
+            raise RemoteFailure('source run failed')
+    elif status in ('queued', 'in_progress', 'waiting', 'pending', 'requested') and conclusion is None:
+        raise Pending('source run pending')
+    else:
+        raise IntegrityError('invalid source run status')
+
+
+def validate_live_jobs(context, run, jobs, artifacts):
+    """Classify live status without changing the strict offline selector."""
+    try:
+        require(len(jobs) == 15 and len({job['id'] for job in jobs}) == 15 and
+                len({job['name'] for job in jobs}) == 15 and {job['name'] for job in jobs} == JOB_NAMES,
+                'source job inventory mismatch')
+        by_name = {job['name']: job for job in jobs}
+        pending_jobs = set()
+        for job in jobs:
+            require(type(job['id']) is int and job['id'] > 0 and type(job['run_id']) is int and
+                    type(job['run_attempt']) is int and job['run_id'] == run['id'] and
+                    job['run_attempt'] == run['run_attempt'] and job['head_sha'] == run['head_sha'],
+                    'source job identity mismatch')
+            status, conclusion = job['status'], job['conclusion']
+            if status == 'completed':
+                require(isinstance(conclusion, str) and conclusion, 'invalid job conclusion')
+                if conclusion != 'success':
+                    raise RemoteFailure('source job failed')
+            else:
+                require(status in ('queued', 'in_progress', 'waiting', 'pending', 'requested') and
+                        conclusion is None, 'invalid job status')
+                pending_jobs.add(job['name'])
+        required = [(f"ci-event-{run['id']}-{run['run_attempt']}", 'CI Event Classification', 'Upload CI event record'),
+                    ('required-postgres-evidence', 'PostgreSQL Migration Parity', 'Upload required PostgreSQL evidence'),
+                    ('asset-worker-profile-signing-evidence-amd64', 'Asset Worker Build & Scan (amd64)',
+                     'Upload Worker profile signing evidence')]
+        required.extend((name, producer, UPLOAD_STEPS[producer]) for name, (producer, _) in ARTIFACTS.items())
+        pending = False
+        for name, producer, step_name in required:
+            job = by_name[producer]
+            steps = [step for step in job['steps'] if step['name'] == step_name]
+            require(len(steps) == 1, 'upload step missing or ambiguous')
+            step = steps[0]
+            if step['status'] == 'completed':
+                require(isinstance(step['conclusion'], str) and step['conclusion'], 'invalid upload conclusion')
+                if step['conclusion'] != 'success':
+                    raise RemoteFailure('source upload failed')
+                select_attempt_artifact(artifacts, jobs, run, run['run_attempt'], name, producer, step_name,
+                                        repository_id=context['repository_id'])
+            else:
+                require(step['status'] in ('queued', 'in_progress', 'waiting', 'pending', 'requested') and
+                        step['conclusion'] is None, 'invalid upload status')
+                start = _time(job['started_at'])
+                end = _time(job['completed_at']) if job['status'] == 'completed' else None
+                candidate, _ = _select_window_artifact(artifacts, run, name, context['repository_id'], start, end)
+                require(type(candidate['id']) is int and candidate['id'] > 0, 'invalid artifact id')
+                pending = True
+            if producer in pending_jobs:
+                pending = True
+                pending_jobs.remove(producer)
+        require(not pending_jobs, 'non-producer job pending')
+        if pending:
+            raise Pending('source producer pending')
+    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+        failure = IntegrityError('invalid live source provenance')
+        failure.operation = 'source provenance'
+        raise failure from exc
+
+
 def validate_source_record(context, record, classifier):
     record = classifier.validate_record(record)
     source = context['source']
@@ -383,13 +481,20 @@ def collect_source(context, case, client, profile_verifier):
         return blob
 
     run = api('run.json', f'actions/runs/{run_id}')
+    validate_live_run(context, run)
     job_pages = api('jobs.json', f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100', True)
     artifact_pages = api('artifacts.json', f'actions/runs/{run_id}/artifacts?per_page=100', True)
-    jobs = [job for page in job_pages for job in page['jobs']]
-    artifacts = [item for page in artifact_pages for item in page['artifacts']]
-    require(job_pages and all(page['total_count'] == len(jobs) for page in job_pages), 'incomplete job pages')
-    require(artifact_pages and all(page['total_count'] == len(artifacts) for page in artifact_pages) and
-            len({item['id'] for item in artifacts}) == len(artifacts), 'incomplete artifact pages')
+    try:
+        jobs = [job for page in job_pages for job in page['jobs']]
+        artifacts = [item for page in artifact_pages for item in page['artifacts']]
+        require(job_pages and all(page['total_count'] == len(jobs) for page in job_pages), 'incomplete job pages')
+        require(artifact_pages and all(page['total_count'] == len(artifacts) for page in artifact_pages) and
+                len({item['id'] for item in artifacts}) == len(artifacts), 'incomplete artifact pages')
+    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+        failure = IntegrityError('invalid source listing')
+        failure.operation = 'source provenance'
+        raise failure from exc
+    validate_live_jobs(context, run, jobs, artifacts)
     validate_run_jobs(context, run, jobs)
 
     from importlib.util import module_from_spec, spec_from_file_location
@@ -441,9 +546,9 @@ def collect_source(context, case, client, profile_verifier):
             publish_bytes(observation / ('native-' + arch + '.json'), closure)
     client.download_logs(run_id, attempt)
     final = api('final-run.json', f'actions/runs/{run_id}')
-    require(all(final[key] == run[key] for key in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event',
-                                                   'path', 'status', 'conclusion', 'repository', 'head_repository')),
-            'source run changed during capture')
+    if any(final.get(key) != run[key] for key in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event',
+                                                   'path', 'status', 'conclusion', 'repository', 'head_repository')):
+        raise StaleError('source run changed during capture')
     client.save_links()
     return observation
 

@@ -117,6 +117,8 @@ export default defineConfig({
       url: `${backendURL}/readyz`,
       reuseExistingServer: false,
       timeout: 120_000,
+      // Let the fixture's TERM trap stop its isolated sshd and remove its runtime.
+      gracefulShutdown: { signal: "SIGTERM", timeout: 15_000 },
       env: {
         E2E_RUNTIME_DIR: runtimeDir,
         E2E_RUNTIME_SAME_RUN: sameRunToken,

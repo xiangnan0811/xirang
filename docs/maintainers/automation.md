@@ -358,7 +358,10 @@ head。它们表示当次实际测试的历史 base／head，不把 PR API 可�
 实际 merge 候选，防止采集时身份漂移；记录格式不变。metadata 证明仍使用既有严格
 比较，证据不足或不匹配时由分类器回退完整源码检查，不扩大 metadata 信任范围。
 历史源码归档中原本为 `null` 的 PR 记录仍是无效来源，保留为部分证据，不补造记录。
-此修复不增加操作步骤、配置或 workflow 权限。
+分类步骤在向 GitHub 请求证据前输出 PR checkout 身份诊断。`event-base-differs` 表示
+事件 base 与实际第一父提交不同，已确认第二父提交匹配事件 head；`unconfirmed` 表示
+当前输入无法确认身份。诊断只描述当次 checkout。看到 `unconfirmed` 时，先核对事件、
+checkout ref 与合并提交的父提交，整轮成功后仍须完成原次取证和实时准入核验。
 
 适用的 metadata 快照须在对应源码和 metadata workflow 均尚未终结时采集
 `expected=pending`：PR Title 已成功，至少一个 metadata 验证者正在等待整个源码
@@ -396,6 +399,13 @@ pending、success 或 failure 观察。新 case 必须不存在；`--resume` 必
 只有 source／snapshot 的 `--make-current` 才切换 `/.agent-state/` 中唯一指针；
 未指定 case 的 status 读取该指针，不扫描目录或按时间选择结果。
 
+发现运行时，可按 workflow、事件和完整 head SHA 使用 `gh run list`；刚推送后若尚未登记
+运行，继续等待登记并确认准确 run 和 attempt。`gh run watch "$RUN"` 只用于观察进度。
+断线或观察结束后，先核对下述 `/attempts/$ATTEMPT` 返回的身份和状态，再从已确认的阶段
+继续。已合并时核对实际合并 SHA，并切换到该 SHA 的 `main` push 取证。
+`source --wait-seconds N` 可选，范围为 `0` 至 `60`，默认 `0`。它短时等待 request
+声明的运行完成；候选或尝试漂移即停止。已完成运行的上传记录未齐时，后续用原 case 续接。
+
 case 按 capture、authenticate、verify、finalize 四阶段保存不可变 receipt。
 resume 复验原件及依赖，复用完整身份一致的原 receipt 和观察时间；工具、输入、
 依赖或策略变化只使相关链失效。完整认证 ZIP 可在后续失败后复用；部分下载不能采用。
@@ -405,6 +415,30 @@ resume 复验原件及依赖，复用完整身份一致的原 receipt 和观察�
 各次调用保留独立命令退出记录，成功续接不改写旧失败。若中断发生在首份命令记录
 发布前，恢复只追加未知结果的中断记录，不补造退出码、原命令或结束时间。源码
 case 的离线 verify 仍须显式传入实际 Go verifier，不访问网络、不更新 summary 或 current。
+
+取证失败时看 stderr 的阶段和原因。`E_TRANSPORT` 表示远端传输不可用或中断；`E_INCOMPLETE`
+包括源码运行未终结，或成功作业的必需上传步骤尚无成功记录；`E_INTEGRITY` 表示完整性或
+来源证据冲突。传输恢复或记录齐备后，在同一 case 上用 `--resume`。需要重跑时，先保全本次
+可得的原始记录、ZIP 和日志，再触发重跑并为新 attempt 单独建立 case。
+
+如果 `source` 在下载前已退出，将可得原件放入独占的 `.tmp/agent/` 私有目录，和正式 case
+分开保留。下例使用已核实的 `REPO`（`owner/name`）、`RUN` 和 `ATTEMPT`，`PARTIAL`
+指向该目录：
+
+```bash
+run_api="repos/$REPO/actions/runs/$RUN"
+attempt_api="$run_api/attempts/$ATTEMPT"
+gh api "$attempt_api" > "$PARTIAL/run.json"
+gh api --paginate --slurp "$attempt_api/jobs?per_page=100" > "$PARTIAL/jobs.json"
+gh api --paginate --slurp "$run_api/artifacts?per_page=100" > "$PARTIAL/artifacts.json"
+gh api --allow-escape-sequences "$attempt_api/logs" > "$PARTIAL/original-logs.zip"
+```
+
+依据同次 jobs 的生产者窗口和制品列表的 run、仓库、head、名称、ID、摘要选择原 ZIP。
+对核实过的 `ARTIFACT_ID`，用 `gh api --allow-escape-sequences
+"repos/$REPO/actions/artifacts/$ARTIFACT_ID/zip"` 保存原件，并将实际 SHA-256 与 API
+摘要核对。下载失败时保留已验原件并记录缺口；上传状态始终缺失的观测仍是部分证据。
+不要将这些私有文件移入正式 case 充作取证回执。
 
 stdout 始终为一个 JSON 对象，分别报告 case 的 `state`、`verification` 和
 `live_eligibility`。complete 只表示该 context 的证明完成；failure snapshot 即使

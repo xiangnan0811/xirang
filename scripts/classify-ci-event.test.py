@@ -643,6 +643,98 @@ class ClassificationTest(unittest.TestCase):
             handler.redirect_request(calls[1], None, 302, 'redirect', {}, 'http://other.example/object')
 
 
+class CheckoutDiagnosticTest(unittest.TestCase):
+    def diagnostic(self, event, ctx):
+        stderr = io.StringIO()
+        with mock.patch('sys.stderr', stderr):
+            ci.checkout_diagnostic(event, ctx)
+        line = stderr.getvalue()
+        self.assertTrue(line.startswith('CI checkout identity: '))
+        self.assertEqual(len(line.splitlines()), 1)
+        return json.loads(line.removeprefix('CI checkout identity: '))
+
+    def test_confirmed_and_event_base_differences(self):
+        event, ctx = copy.deepcopy(payload()), context()
+        self.assertEqual(self.diagnostic(event, ctx), {
+            'status': 'confirmed', 'run_id': 400, 'run_attempt': 1, 'pull_request': 7,
+            'event_sha': C, 'tested_checkout_sha': C, 'tested_checkout_tree': E,
+            'event_base_sha': A, 'checkout_parents': [A, B],
+        })
+        event['pull_request']['base']['sha'] = D
+        diagnostic = self.diagnostic(event, ctx)
+        self.assertEqual(diagnostic['status'], 'event-base-differs')
+        self.assertEqual(diagnostic['event_base_sha'], D)
+        self.assertEqual(diagnostic['checkout_parents'], [A, B])
+
+    def test_unconfirmed_origin_and_checkout_mismatches(self):
+        mutations = {
+            'fork': lambda event, ctx: event['pull_request']['head'].__setitem__('repo', {'id': 11, 'full_name': 'other/project'}),
+            'wrong base repository': lambda event, ctx: event['pull_request']['base'].__setitem__('repo', {'id': 11, 'full_name': 'other/project'}),
+            'wrong event repository': lambda event, ctx: event.__setitem__('repository', {'id': 11, 'full_name': 'other/project'}),
+            'repository id mismatch': lambda event, ctx: ctx.__setitem__('repository_id', 11),
+            'wrong ref': lambda event, ctx: ctx.__setitem__('event_ref', 'refs/pull/8/merge'),
+            'wrong event sha': lambda event, ctx: ctx.__setitem__('event_sha', D),
+            'wrong head': lambda event, ctx: event['pull_request']['head'].__setitem__('sha', D),
+            'one parent': lambda event, ctx: ctx.__setitem__('checkout_parents', [A]),
+            'three parents': lambda event, ctx: ctx.__setitem__('checkout_parents', [A, B, C]),
+            'invalid parent': lambda event, ctx: ctx.__setitem__('checkout_parents', ['invalid', B]),
+            'duplicate parents': lambda event, ctx: ctx.__setitem__('checkout_parents', [B, B]),
+            'closed': lambda event, ctx: event['pull_request'].__setitem__('state', 'closed'),
+            'merged': lambda event, ctx: event['pull_request'].__setitem__('merged', True),
+            'wrong PR': lambda event, ctx: event['pull_request'].__setitem__('number', 8),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                event, ctx = copy.deepcopy(payload()), context()
+                event['pull_request']['base']['sha'] = D
+                mutate(event, ctx)
+                self.assertEqual(self.diagnostic(event, ctx)['status'], 'unconfirmed')
+
+    def test_diagnostic_never_includes_event_text(self):
+        event, ctx = copy.deepcopy(payload()), context()
+        event['changes']['title']['from'] = 'SECRET\nmisleading output'
+        event['pull_request']['head']['ref'] = 'SECRET\nhead'
+        stderr = io.StringIO()
+        with mock.patch('sys.stderr', stderr):
+            ci.checkout_diagnostic(event, ctx)
+        self.assertNotIn('SECRET', stderr.getvalue())
+        self.assertEqual(json.loads(stderr.getvalue().split(': ', 1)[1])['status'], 'confirmed')
+
+    def test_edited_diagnostic_is_flushed_before_network(self):
+        class FlushedOutput(io.StringIO):
+            flushed = False
+            def flush(self):
+                self.flushed = True
+                super().flush()
+
+        scratch = ROOT / '.tmp/agent'
+        scratch.mkdir(parents=True, exist_ok=True)
+        for fork, expected in ((False, 'confirmed'), (True, 'unconfirmed')):
+            with self.subTest(fork=fork), tempfile.TemporaryDirectory(dir=scratch) as directory:
+                event, ctx = copy.deepcopy(payload()), context()
+                if fork:
+                    event['pull_request']['head']['repo'] = {'id': 11, 'full_name': 'other/project'}
+                stderr = FlushedOutput()
+                api = FakeAPI()
+                def request(path):
+                    self.assertTrue(stderr.flushed)
+                    self.assertEqual(json.loads(stderr.getvalue().split(': ', 1)[1])['status'], expected)
+                    raise ci.EvidenceError('unavailable')
+                api.get_json = mock.Mock(side_effect=request)
+                record = Path(directory) / 'record.json'
+                output = Path(directory) / 'output'
+                env = {'GITHUB_OUTPUT': str(output)}
+                args = ['classifier', '--record', str(record)]
+                with mock.patch.object(sys, 'argv', args), mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(ci, 'execution_inputs', return_value=(event, ctx)), \
+                        mock.patch.object(ci, 'GitHubAPI', return_value=api), \
+                        mock.patch('sys.stdout', io.StringIO()), mock.patch('sys.stderr', stderr):
+                    self.assertEqual(ci.cli(), 0)
+                self.assertTrue(api.get_json.called)
+                self.assertEqual(json.loads(record.read_text())['reason'], 'evidence-unavailable')
+                self.assertIn('mode=source\n', output.read_text())
+
+
 class CLITest(unittest.TestCase):
     def setUp(self):
         scratch = ROOT / '.tmp/agent'
@@ -680,6 +772,7 @@ class CLITest(unittest.TestCase):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
         record = json.loads(self.record.read_text())
+        self.assertNotIn('CI checkout identity:', result.stderr)
         self.assertEqual(record['checkout_sha'], self.env['GITHUB_SHA'])
         self.assertEqual(record['mode'], 'source')
         outputs = dict(line.split('=', 1) for line in self.output.read_text().splitlines())
@@ -720,6 +813,10 @@ class CLITest(unittest.TestCase):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
         pr = json.loads(self.record.read_text())['pull_request']
+        diagnostic = json.loads(result.stderr.split(': ', 1)[1])
+        self.assertEqual(diagnostic['status'], 'event-base-differs')
+        self.assertEqual(diagnostic['event_base_sha'], A)
+        self.assertEqual(diagnostic['checkout_parents'], [base, head])
         self.assertEqual(pr['merge_sha'], merge)
         self.assertEqual(pr['base_sha'], base)
         self.assertEqual(pr['head_sha'], head)
@@ -728,6 +825,7 @@ class CLITest(unittest.TestCase):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIsNone(json.loads(self.record.read_text())['pull_request'])
+        self.assertEqual(json.loads(result.stderr.split(': ', 1)[1])['status'], 'unconfirmed')
 
     def test_verifier_cli_uses_real_checkout_and_stateful_api(self):
         branch = self.git('branch', '--show-current')

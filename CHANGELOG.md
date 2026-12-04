@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 持续集成
+
+- 在分类时提前核对 PR checkout 身份，区分取证传输、上传状态和完整性故障，支持短时等待指定源码运行后继续取证。
+- 修复告警收据测试的回调竞态，让 Playwright 的真实后端夹具在退出时关闭本次 SSH 监听器。
 
 ## [0.75.3](https://github.com/xiangnan0811/xirang/compare/v0.75.2...v0.75.3) (2026-12-03)
 
