@@ -394,6 +394,19 @@ class Client:
     def artifact_stream(self, artifact_id):
         return self.resource_stream('actions/artifacts/' + str(artifact_id) + '/zip')
 
+    def checkout_log_prefix(self, job_id, size):
+        """Read only the checkout prefix of an authenticated job log."""
+        try:
+            response = self.resource_stream('actions/jobs/' + str(job_id) + '/logs')
+        except TransportError as exc:
+            raise TransportError('checkout log request failed', detail='source checkout log: request failed') from exc
+        with response:
+            raw = _read_response(response, size, 'source checkout log')
+        if len(raw) != size:
+            raise TransportError('remote read ended early', detail='source checkout log: remote read ended early',
+                                 transient=True)
+        return raw
+
     def download_logs(self, run_id, attempt):
         target = self.observation / 'original-logs.zip'
         temporary = target.with_name(target.name + '.part.' + uuid.uuid4().hex)

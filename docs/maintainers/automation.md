@@ -434,8 +434,8 @@ gh api --paginate --slurp "$run_api/artifacts?per_page=100" > "$PARTIAL/artifact
 gh api --allow-escape-sequences "$attempt_api/logs" > "$PARTIAL/original-logs.zip"
 ```
 
-对 push 的 `source`，可选地将已下载的 attempt 日志 ZIP 导入尚无 capture receipt 的
-case；ZIP 必须是 `.tmp/agent/` 下、正式 case 之外的普通非 symlink 文件：
+对 push 或 `pull_request` 的 `source`，可选地将已下载的 attempt 日志 ZIP 导入尚无
+capture receipt 的 case；ZIP 必须是 `.tmp/agent/` 下、正式 case 之外的普通非 symlink 文件：
 
 ```bash
 python3 -B scripts/ci-evidence.py source --resume --context "$REQUEST" --case "$CASE" --profile-verifier "$BIN" --import-attempt-logs "$attempt_api/logs" "$PARTIAL/original-logs.zip"
@@ -444,10 +444,17 @@ python3 -B scripts/ci-evidence.py source --resume --context "$REQUEST" --case "$
 新建 case 时省略 `--resume`。endpoint 必须是与 request 完全一致、无前导斜杠的
 `repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/logs`。已有 capture receipt（包括
 已失效的 receipt）时不能使用该参数替换内容。续接时若需要重新采集，工具复用 case 内已绑定的 ZIP。
-endpoint 是操作者对 ZIP 来源的声明，工具计算并记录 ZIP 的 SHA-256，离线复验其绑定、
-完整性及所有已认证作业的 checkout 日志；这不等同于工具直接从 GitHub 下载或由 GitHub
-认证 ZIP 字节。run、artifact、check 和 finalize 仍按原规则远程读取；实时准入仍依据
-既有受保护检查，不认证导入的 ZIP 字节。导入来源在成功结果中显示为
+endpoint 是操作者对 ZIP 来源的声明，工具计算并记录 ZIP 的 SHA-256；这不等同于工具直接从
+GitHub 下载或由 GitHub 认证整个 ZIP。离线复验其绑定、完整性及所有已认证作业的 checkout 日志。
+
+对导入的 PR 日志，采集前工具自动使用已认证的成功 attempt 作业清单中每个实际 job ID，
+从 GitHub 获取该作业日志的 checkout 前缀，与 ZIP 中对应作业的组合日志从开头到 checkout
+SHA 行逐字节比对，并核对原有 checkout 解析结果与预期 merge SHA。认证范围仅覆盖这些前缀，
+不认证 ZIP 的其他字节。前缀与作业 ID 随原始观察保留，离线 verify 重放该比对而不访问网络；
+需要重新采集时，工具复用已绑定的 ZIP 并重新从 GitHub 确认各作业前缀。
+
+run、artifact、check 和 finalize 仍按原规则远程读取；实时准入和合并保护仍依据既有
+候选、受保护检查及权限规则。`source`、`status` 和 `verify` 在结果中报告导入来源
 `attempt_logs_origin=local_operator_import`。
 
 依据同次 jobs 的生产者窗口和制品列表的 run、仓库、head、名称、ID、摘要选择原 ZIP。

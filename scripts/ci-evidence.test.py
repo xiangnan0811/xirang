@@ -201,6 +201,69 @@ def source_fixture(profile):
     return routes, request, next(path for path in downloads if path.endswith('/2002/zip'))
 
 
+def pr_source_fixture(profile):
+    routes, request, _ = source_fixture(profile)
+    prefix = '/repos/fixture/example/'
+    head, base, merge = 'c' * 40, 'd' * 40, 'a' * 40
+    pr = {'number': 777, 'head_ref': 'feature', 'head_sha': head,
+          'base_ref': 'main', 'base_sha': base, 'merge_sha': merge}
+    request['workflow_head_sha'] = head
+    request['source'].update(event='pull_request', head_sha=head, branch='feature')
+    request['pr'] = pr
+    run_path = prefix + 'actions/runs/123'
+    run = json.loads(routes[run_path])
+    run.update(event='pull_request', head_sha=head, head_branch='feature')
+    routes[run_path] = context.canonical(run)
+    jobs_path = prefix + 'actions/runs/123/attempts/1/jobs'
+    jobs = json.loads(routes[jobs_path])
+    for job in jobs['jobs']:
+        job['head_sha'] = head
+    routes[jobs_path] = context.canonical(jobs)
+    artifact_path = prefix + 'actions/artifacts/2001/zip'
+    with zipfile.ZipFile(io.BytesIO(routes[artifact_path])) as archive:
+        record = json.loads(archive.read('record.json'))
+    sides = {side + '_repo_id': 1234 for side in ('head', 'base')}
+    sides.update({side + '_repo': 'fixture/example' for side in ('head', 'base')})
+    sides.update({side + '_' + field: pr[side + '_' + field]
+                  for side in ('head', 'base') for field in ('ref', 'sha')})
+    record.update(workflow_sha=head, event_name='pull_request', action='synchronize',
+                  event_ref='refs/pull/777/merge', change_keys=None,
+                  pull_request=dict(sides, number=777, merged=False, merge_sha=merge))
+    routes[artifact_path] = zip_bytes({'record.json': context.canonical(record)})
+    listing_path = prefix + 'actions/runs/123/artifacts'
+    listing = json.loads(routes[listing_path])
+    for artifact in listing['artifacts']:
+        artifact['workflow_run'].update(head_sha=head, head_branch='feature')
+        if artifact['id'] == 2001:
+            artifact['digest'] = 'sha256:' + hashlib.sha256(routes[artifact_path]).hexdigest()
+    routes[listing_path] = context.canonical(listing)
+    repo = {'id': 1234, 'full_name': 'fixture/example'}
+    routes[prefix + 'pulls/777'] = context.canonical({
+        'number': 777, 'state': 'open', 'merged': False, 'merge_commit_sha': merge,
+        'head': {'ref': 'feature', 'sha': head, 'repo': repo},
+        'base': {'ref': 'main', 'sha': base, 'repo': repo}})
+    routes[prefix + 'git/ref/heads/main'] = context.canonical(
+        {'ref': 'refs/heads/main', 'object': {'type': 'commit', 'sha': base}})
+    routes[prefix + 'git/ref/pull/777/merge'] = context.canonical(
+        {'ref': 'refs/pull/777/merge', 'object': {'type': 'commit', 'sha': merge}})
+    routes[prefix + 'git/commits/' + merge] = context.canonical({
+        'sha': merge, 'tree': {'sha': request['source']['checkout_tree']},
+        'parents': [{'sha': base}, {'sha': head}]})
+    members, prefixes = {}, {}
+    for index, job in enumerate(jobs['jobs'], 1):
+        name, job_id = job['name'], job['id']
+        checkout = ('2026-01-01T00:00:00.1234567Z [command]git log -1 --format=%H\n'
+                    '2026-01-01T00:00:01.1234567Z ' + merge + '\n').encode()
+        combined = f'2026-01-01T00:00:00Z job {job_id}\n'.encode() + checkout
+        prefixes[job_id] = combined
+        members[f'{index}_{name}.txt'] = combined + b'finished\n'
+        # GitHub's step and combined timestamps may differ while the SHA agrees.
+        members[f'{name}/1_Checkout.txt'] = checkout.replace(b'1234567Z', b'1234568Z')
+        routes[prefix + f'actions/jobs/{job_id}/logs'] = combined + b'x' * (512 * 1024)
+    routes[prefix + 'actions/runs/123/attempts/1/logs'] = zip_bytes(members)
+    return routes, request, members, prefixes
+
+
 class EvidenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -240,6 +303,230 @@ class EvidenceTests(unittest.TestCase):
                                   stderr=subprocess.PIPE, close_fds=True).stdout.split(b'\0')
         self.assertFalse(any(path.startswith(b'fixture-ignored/') for path in reported))
         return env
+
+    def test_source_pr_import_authenticates_job_prefixes_and_preserves_legacy_download(self):
+        profile = self.directory()
+        signed_profile(profile, self.root)
+        routes, request, members, prefixes = pr_source_fixture(profile)
+        prefix = '/repos/fixture/example/'
+        endpoint = 'repos/fixture/example/actions/runs/123/attempts/1/logs'
+        log_route = '/' + endpoint
+        counts = collections.Counter()
+        headers = []
+        allow_full_logs = [False]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path = urllib.parse.urlsplit(self.path).path
+                counts[path] += 1
+                headers.append((path, self.headers.get('Authorization')))
+                if path == log_route and not allow_full_logs[0]:
+                    self.send_error(503)
+                    return
+                data = routes.get(path)
+                if data is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        root = self.directory()
+        try:
+            prepare_checkout(root)
+            agent = root / '.tmp/agent'
+            (agent / 'cases').mkdir(parents=True)
+            (agent / 'bin').mkdir()
+            verifier = agent / 'bin/verify-ci-profile'
+            shutil.copy2(VERIFIER, verifier)
+            verifier.chmod(0o700)
+            gh = agent / 'bin/gh'
+            gh.write_text('#!/bin/sh\nprintf "fixture-token\\n"\n')
+            gh.chmod(0o700)
+            request_path = agent / 'request.json'
+            request_path.write_bytes(context.canonical(request))
+            import_path = agent / 'operator-logs.zip'
+            import_path.write_bytes(routes[log_route])
+            trace = agent / 'job-reads.jsonl'
+            wrapper = '''import http.client, json, os, sys, urllib.parse, urllib.request
+port = int(sys.argv[1])
+real_opener = urllib.request.build_opener
+class LocalConnection(http.client.HTTPConnection):
+    def __init__(self, host, timeout=None, **kwargs):
+        super().__init__("127.0.0.1", port, timeout=timeout)
+http.client.HTTPSConnection = LocalConnection
+class Opener:
+    def open(self, request, timeout=None):
+        parts = urllib.parse.urlsplit(request.full_url)
+        target = "http://127.0.0.1:" + str(port) + parts.path + (("?" + parts.query) if parts.query else "")
+        local = urllib.request.Request(target, headers=dict(request.header_items()))
+        return real_opener().open(local, timeout=timeout)
+urllib.request.build_opener = lambda *handlers: Opener()
+from ci_evidence import capture, cli
+original = capture.Client.resource_stream
+class TracedResponse:
+    def __init__(self, response, path):
+        self.response, self.path, self.reads = response, path, []
+    def __getattr__(self, name):
+        return getattr(self.response, name)
+    def read(self, size=-1):
+        data = self.response.read(size)
+        self.reads.append([size, len(data)])
+        return data
+    def close(self):
+        self.response.close()
+        with open(os.environ['EVIDENCE_JOB_TRACE'], 'a') as output:
+            output.write(json.dumps({'path': self.path, 'reads': self.reads}) + '\\n')
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        self.close()
+def resource(client, path):
+    response = original(client, path)
+    return TracedResponse(response, path) if path.startswith('actions/jobs/') else response
+capture.Client.resource_stream = resource
+if os.environ.get('EVIDENCE_TEST_CAPTURE_POLICY') == 'changed':
+    cli.POLICIES['capture'] = dict(cli.POLICIES['capture'], fixture_revision=2)
+raise SystemExit(cli.main(sys.argv[2:]))
+'''
+            env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+            env.update(PYTHONPATH=str(root / 'scripts'), PATH=str(agent / 'bin') + os.pathsep + os.environ['PATH'],
+                       GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, EVIDENCE_JOB_TRACE=str(trace))
+            env.pop('EVIDENCE_TEST_CAPTURE_POLICY', None)
+            common = [sys.executable, '-B', '-c', wrapper, str(server.server_port)]
+
+            def invoke(arguments, *, changed=False):
+                run_env = dict(env)
+                if changed:
+                    run_env['EVIDENCE_TEST_CAPTURE_POLICY'] = 'changed'
+                return subprocess.run(common + arguments, cwd=root, env=run_env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, timeout=120, close_fds=True)
+
+            case = agent / 'cases/pr-import'
+            command = ['source', '--context', str(request_path), '--case', str(case), '--profile-verifier', str(verifier)]
+            imported = invoke(command + ['--import-attempt-logs', endpoint, str(import_path)])
+            self.assertEqual(imported.returncode, 0, imported.stderr.decode(errors='replace'))
+            self.assertEqual(json.loads(imported.stdout)['attempt_logs_origin'], 'local_operator_import')
+            self.assertEqual(counts[log_route], 0)
+            observation = case / json.loads((case / 'summary.json').read_bytes())['observation']
+            provenance = json.loads((observation / 'attempt-logs-import.json').read_bytes())
+            self.assertEqual(provenance['pr_checkout_job_ids'], sorted(prefixes))
+            self.assertEqual(provenance['zip_sha256'], hashlib.sha256(routes[log_route]).hexdigest())
+            reads = [json.loads(line) for line in trace.read_text().splitlines()]
+            self.assertEqual(len(reads), len(prefixes))
+            for job_id, expected in prefixes.items():
+                path = f'actions/jobs/{job_id}/logs'
+                self.assertEqual([item['reads'] for item in reads if item['path'] == path],
+                                 [[[len(expected), len(expected)]]])
+                self.assertLess(len(expected), 256 * 1024)
+                self.assertEqual((observation / f'checkout-log-{job_id}.txt').read_bytes(), expected)
+                self.assertIn((prefix + path, 'Bearer fixture-token'), headers)
+
+            import_path.unlink()
+            before = dict(counts)
+            for args in (['verify', '--case', str(case), '--profile-verifier', str(verifier)],
+                         ['status', '--case', str(case)]):
+                checked = invoke(args)
+                self.assertEqual(checked.returncode, 0, checked.stderr.decode(errors='replace'))
+                self.assertEqual(json.loads(checked.stdout)['attempt_logs_origin'], 'local_operator_import')
+            self.assertEqual(dict(counts), before)
+            resumed = invoke(command + ['--resume'])
+            self.assertEqual(resumed.returncode, 0, resumed.stderr.decode(errors='replace'))
+            self.assertEqual(json.loads(resumed.stdout)['attempt_logs_origin'], 'local_operator_import')
+            self.assertEqual(sum(counts[prefix + f'actions/jobs/{job_id}/logs'] for job_id in prefixes), len(prefixes))
+
+            proof = observation / f'checkout-log-{min(prefixes)}.txt'
+            saved_proof = proof.read_bytes()
+            proof.write_bytes(saved_proof.replace(b'job 1001', b'job 9001'))
+            try:
+                rejected = invoke(['verify', '--case', str(case), '--profile-verifier', str(verifier)])
+                self.assertEqual(rejected.returncode, 4, rejected.stderr.decode(errors='replace'))
+            finally:
+                proof.write_bytes(saved_proof)
+            summary_path = case / 'summary.json'
+            saved_summary = summary_path.read_bytes()
+            redirected = json.loads(saved_summary)
+            redirected['observation'] = 'raw/unbound'
+            shutil.copytree(observation, case / 'raw/unbound')
+            (case / 'raw/unbound/attempt-logs-import.json').unlink()
+            summary_path.write_bytes(context.canonical(redirected))
+            try:
+                rejected = invoke(['status', '--case', str(case)])
+                self.assertEqual(rejected.returncode, 4, rejected.stderr.decode(errors='replace'))
+            finally:
+                summary_path.write_bytes(saved_summary)
+            recaptured = invoke(command + ['--resume'], changed=True)
+            self.assertEqual(recaptured.returncode, 0, recaptured.stderr.decode(errors='replace'))
+            self.assertEqual(json.loads(recaptured.stdout)['attempt_logs_origin'], 'local_operator_import')
+            self.assertEqual(sum(counts[prefix + f'actions/jobs/{job_id}/logs'] for job_id in prefixes), 2 * len(prefixes))
+            self.assertEqual(counts[log_route], 0)
+
+            # A valid archive from another attempt can have the same merge SHA.
+            changed = dict(members)
+            member = next(name for name in changed if name.startswith('1_'))
+            changed[member] = changed[member].replace(b'job 1001', b'job 9001')
+            import_path.write_bytes(zip_bytes(changed))
+            wrong_case = agent / 'cases/wrong-attempt'
+            wrong_command = ['source', '--context', str(request_path), '--case', str(wrong_case),
+                             '--profile-verifier', str(verifier)]
+            rejected = invoke(wrong_command + ['--import-attempt-logs', endpoint, str(import_path)])
+            self.assertEqual(rejected.returncode, 4, rejected.stderr.decode(errors='replace'))
+            self.assertNotIn('capture', json.loads((wrong_case / 'summary.json').read_bytes())['receipts'])
+            self.assertEqual(counts[log_route], 0)
+
+            import_path.write_bytes(routes[log_route])
+            short_route = prefix + f'actions/jobs/{min(prefixes)}/logs'
+            remote_log = routes[short_route]
+            routes[short_route] = remote_log[:10]
+            short_case = agent / 'cases/short-job-log'
+            short_command = ['source', '--context', str(request_path), '--case', str(short_case),
+                             '--profile-verifier', str(verifier)]
+            try:
+                interrupted = invoke(short_command + ['--import-attempt-logs', endpoint, str(import_path)])
+                self.assertEqual(interrupted.returncode, 3, interrupted.stderr.decode(errors='replace'))
+                self.assertNotIn('capture', json.loads((short_case / 'summary.json').read_bytes())['receipts'])
+            finally:
+                routes[short_route] = remote_log
+
+            ambiguous = dict(members)
+            ambiguous[member] += prefixes[min(prefixes)]
+            import_path.write_bytes(zip_bytes(ambiguous))
+            ambiguous_case = agent / 'cases/ambiguous-checkout'
+            ambiguous_command = ['source', '--context', str(request_path), '--case', str(ambiguous_case),
+                                 '--profile-verifier', str(verifier)]
+            rejected = invoke(ambiguous_command + ['--import-attempt-logs', endpoint, str(import_path)])
+            self.assertEqual(rejected.returncode, 4, rejected.stderr.decode(errors='replace'))
+            self.assertNotIn('capture', json.loads((ambiguous_case / 'summary.json').read_bytes())['receipts'])
+
+            # A PR captured through the original full-download path needs no import sidecar or job GETs.
+            allow_full_logs[0] = True
+            jobs_before = sum(counts[prefix + f'actions/jobs/{job_id}/logs'] for job_id in prefixes)
+            legacy_case = agent / 'cases/pr-download'
+            legacy_command = ['source', '--context', str(request_path), '--case', str(legacy_case),
+                              '--profile-verifier', str(verifier)]
+            legacy = invoke(legacy_command)
+            self.assertEqual(legacy.returncode, 0, legacy.stderr.decode(errors='replace'))
+            legacy_observation = legacy_case / json.loads((legacy_case / 'summary.json').read_bytes())['observation']
+            self.assertFalse((legacy_observation / 'attempt-logs-import.json').exists())
+            legacy_verify = invoke(['verify', '--case', str(legacy_case), '--profile-verifier', str(verifier)])
+            self.assertEqual(legacy_verify.returncode, 0, legacy_verify.stderr.decode(errors='replace'))
+            self.assertNotIn('attempt_logs_origin', json.loads(legacy_verify.stdout))
+            self.assertEqual(counts[log_route], 1)
+            self.assertEqual(sum(counts[prefix + f'actions/jobs/{job_id}/logs'] for job_id in prefixes), jobs_before)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
 
     def test_source_cli_download_kill_resume_and_offline_verify(self):
         profile = self.directory()

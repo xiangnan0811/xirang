@@ -158,7 +158,7 @@ def current_case():
 
 def imported_logs_origin(case, obj, summary, case_id, inputs):
     """Bind the active observation, including optional import provenance, to capture."""
-    if obj['kind'] != 'source' or obj['source']['event'] != 'push':
+    if obj['kind'] != 'source':
         return None
     name = summary.get('observation')
     if not isinstance(name, str):
@@ -170,6 +170,12 @@ def imported_logs_origin(case, obj, summary, case_id, inputs):
     sidecar = observation / 'attempt-logs-import.json'
     log_name = logs.relative_to(ROOT).as_posix()
     sidecar_name = sidecar.relative_to(ROOT).as_posix()
+    bound_sidecars = [path for path in inputs if Path(path).name == 'attempt-logs-import.json' and
+                      (ROOT / path).parent.parent == case / 'raw']
+    if obj['source']['event'] == 'pull_request' and not bound_sidecars and not (sidecar.exists() or sidecar.is_symlink()):
+        return None
+    if bound_sidecars and bound_sidecars != [sidecar_name]:
+        raise store.IntegrityError('attempt logs provenance bound to another observation')
     if log_name not in inputs:
         raise store.IntegrityError('observation logs not bound to capture')
     if sidecar_name not in inputs:
@@ -183,6 +189,28 @@ def imported_logs_origin(case, obj, summary, case_id, inputs):
     expected = {'schema_version': 1, 'origin': 'local_operator_import',
                 'endpoint': attempt_logs_endpoint(obj), 'context_sha256': case_id,
                 'zip_sha256': inputs[log_name]}
+    if obj['source']['event'] == 'pull_request':
+        try:
+            run_path = observation / 'run.json'
+            jobs_path = observation / 'jobs.json'
+            if any(path.relative_to(ROOT).as_posix() not in inputs for path in (run_path, jobs_path)):
+                raise store.IntegrityError('checkout proof inventory not bound to capture')
+            run = context.strict_json(run_path.read_bytes())
+            pages = context.strict_json(jobs_path.read_bytes())
+            jobs = [job for page in pages for job in page['jobs']]
+            by_name = source.validate_run_jobs(obj, run, jobs)
+            ids = sorted(job['id'] for job in by_name.values())
+            if (any(type(job_id) is not int or job_id <= 0 for job_id in ids) or
+                    not isinstance(record.get('pr_checkout_job_ids'), list) or
+                    any(type(job_id) is not int or job_id <= 0 for job_id in record['pr_checkout_job_ids'])):
+                raise store.IntegrityError('invalid checkout proof inventory')
+            proof_names = {(observation / ('checkout-log-' + str(job_id) + '.txt')).relative_to(ROOT).as_posix()
+                           for job_id in ids}
+            if not proof_names.issubset(inputs):
+                raise store.IntegrityError('checkout proofs not bound to capture')
+            expected['pr_checkout_job_ids'] = ids
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            raise store.IntegrityError('invalid checkout proof inventory') from exc
     if record != expected:
         raise store.IntegrityError('invalid attempt logs provenance')
     return record['origin']
@@ -1478,7 +1506,7 @@ def command_collect(args):
             raise context.InputError('profile verifier not executable')
     case_id = context.digest(context.canonical(obj))
     imported = getattr(args, 'import_attempt_logs', None)
-    if imported and (obj['kind'] != 'source' or obj['source']['event'] != 'push' or
+    if imported and (obj['kind'] != 'source' or obj['source']['event'] not in ('push', 'pull_request') or
                      imported[0] != attempt_logs_endpoint(obj)):
         raise context.InputError('invalid attempt logs import')
     if args.make_current:
