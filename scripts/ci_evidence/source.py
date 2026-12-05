@@ -594,6 +594,8 @@ def collect_source(context, case, client, profile_verifier, *, imported_logs=Non
                 if remote != checkout_prefix:
                     raise IntegrityError('authenticated checkout log mismatch')
             record['pr_checkout_job_ids'] = sorted(prefixes)
+            # The separate job-log requests can outlast the REST connection's idle lifetime.
+            client.close()
         publish_bytes(observation / 'attempt-logs-import.json', canonical(record))
     final = api('final-run.json', f'actions/runs/{run_id}')
     if any(final.get(key) != run[key] for key in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event',
