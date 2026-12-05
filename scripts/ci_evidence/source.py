@@ -290,6 +290,35 @@ def strict_checkout_logs(raw, jobs, checkout):
     return results
 
 
+def pr_checkout_prefixes(raw, jobs, checkout):
+    """Extract bounded combined-log prefixes ending at the unique checkout SHA line."""
+    pattern = re.compile(rb'\[command\][^\r\n]*git log -1 --format=%H\r?\n'
+                         rb'[^\r\n]*?[^\S\r\n]([0-9a-f]{40})[^\S\r\n]*\r?\n')
+    prefixes = {}
+    with archive_members(raw) as archive:
+        for name, job in jobs.items():
+            job_id = job['id']
+            require(type(job_id) is int and job_id > 0, name + ': invalid job ID')
+            combined = re.compile(r'[0-9]+_' + re.escape(name) + r'\.txt\Z')
+            member = unique([entry for entry in archive.namelist() if combined.fullmatch(entry)],
+                            name + ': exact combined log')
+            with archive.open(member) as log:
+                initial = log.read(256 * 1024)
+            matches = list(pattern.finditer(initial))
+            require(len(matches) == 1 and matches[0].group(1).decode('ascii') == checkout,
+                    name + ': combined checkout log mismatch')
+            prefixes[job_id] = initial[:matches[0].end()]
+    return prefixes
+
+
+def verify_pr_checkout_prefixes(raw, jobs, checkout, observation):
+    prefixes = pr_checkout_prefixes(raw, jobs, checkout)
+    for job_id, prefix in prefixes.items():
+        require((observation / ('checkout-log-' + str(job_id) + '.txt')).read_bytes() == prefix,
+                'authenticated checkout log mismatch')
+    return sorted(prefixes)
+
+
 # Frozen to preserve existing upstream capture and authentication receipt identities.
 def verify_postgres(inventory, archive_raw):
     groups = inventory['groups']
@@ -461,7 +490,7 @@ def verify_browser_artifact(name, archive_raw, checkout):
     return results
 
 
-def collect_source(context, case, client, profile_verifier):
+def collect_source(context, case, client, profile_verifier, *, imported_logs=None):
     """Preserve the declared successful source attempt and its authenticated inputs."""
     source = context['source']
     run_id, attempt = source['run_id'], source['attempt']
@@ -495,7 +524,7 @@ def collect_source(context, case, client, profile_verifier):
         failure.operation = 'source provenance'
         raise failure from exc
     validate_live_jobs(context, run, jobs, artifacts)
-    validate_run_jobs(context, run, jobs)
+    by_name = validate_run_jobs(context, run, jobs)
 
     from importlib.util import module_from_spec, spec_from_file_location
     classifier_path = __import__('pathlib').Path(__file__).resolve().parent.parent / 'classify-ci-event.py'
@@ -544,7 +573,30 @@ def collect_source(context, case, client, profile_verifier):
             closure = archive.read('runtime-closure.v1.json')
             client.closure_cache[arch] = closure
             publish_bytes(observation / ('native-' + arch + '.json'), closure)
-    client.download_logs(run_id, attempt)
+    if imported_logs is None:
+        client.download_logs(run_id, attempt)
+    else:
+        from .capture import import_logs
+        path, endpoint, context_sha = imported_logs
+        logs, zip_sha = import_logs(path, observation)
+        try:
+            raw = logs.read_bytes()
+            strict_checkout_logs(raw, by_name, source['checkout_sha'])
+            prefixes = pr_checkout_prefixes(raw, by_name, source['checkout_sha']) if source['event'] == 'pull_request' else None
+        except (RuntimeError, ValueError, KeyError, UnicodeError, zipfile.BadZipFile) as exc:
+            raise IntegrityError('invalid attempt logs') from exc
+        record = {'schema_version': 1, 'origin': 'local_operator_import', 'endpoint': endpoint,
+                  'context_sha256': context_sha, 'zip_sha256': zip_sha}
+        if prefixes is not None:
+            for job_id, checkout_prefix in prefixes.items():
+                remote = client.checkout_log_prefix(job_id, len(checkout_prefix))
+                publish_bytes(observation / ('checkout-log-' + str(job_id) + '.txt'), remote)
+                if remote != checkout_prefix:
+                    raise IntegrityError('authenticated checkout log mismatch')
+            record['pr_checkout_job_ids'] = sorted(prefixes)
+            # The separate job-log requests can outlast the REST connection's idle lifetime.
+            client.close()
+        publish_bytes(observation / 'attempt-logs-import.json', canonical(record))
     final = api('final-run.json', f'actions/runs/{run_id}')
     if any(final.get(key) != run[key] for key in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event',
                                                    'path', 'status', 'conclusion', 'repository', 'head_repository')):
@@ -669,7 +721,20 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
         return results
 
     pg = verify_inventory()
-    checkout_logs = strict_checkout_logs((observation / 'original-logs.zip').read_bytes(), by_name, source['checkout_sha'])
+    logs_raw = (observation / 'original-logs.zip').read_bytes()
+    sidecar = observation / 'attempt-logs-import.json'
+    if source['event'] == 'pull_request' and (sidecar.exists() or sidecar.is_symlink()):
+        from .context import strict_json
+        try:
+            checkout_logs = strict_checkout_logs(logs_raw, by_name, source['checkout_sha'])
+            provenance = strict_json(sidecar.read_bytes())
+            ids = verify_pr_checkout_prefixes(logs_raw, by_name, source['checkout_sha'], observation)
+            if provenance.get('pr_checkout_job_ids') != ids:
+                raise IntegrityError('checkout proof inventory mismatch')
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+            raise IntegrityError('invalid authenticated checkout logs') from exc
+    else:
+        checkout_logs = strict_checkout_logs(logs_raw, by_name, source['checkout_sha'])
     architecture = check_architecture(by_name)
     browsers = []
     closures = {}
