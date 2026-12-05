@@ -156,6 +156,49 @@ def current_case():
         raise store.IntegrityError('current pointer mismatch')
     return case, obj, summary, case_id
 
+def imported_logs_origin(case, obj, summary, case_id, inputs):
+    """Bind the active observation, including optional import provenance, to capture."""
+    if obj['kind'] != 'source' or obj['source']['event'] != 'push':
+        return None
+    name = summary.get('observation')
+    if not isinstance(name, str):
+        raise store.IntegrityError('invalid observation reference')
+    observation = case / name
+    if observation.parent != case / 'raw' or observation.is_symlink() or not observation.is_dir():
+        raise store.IntegrityError('invalid observation reference')
+    logs = observation / 'original-logs.zip'
+    sidecar = observation / 'attempt-logs-import.json'
+    log_name = logs.relative_to(ROOT).as_posix()
+    sidecar_name = sidecar.relative_to(ROOT).as_posix()
+    if log_name not in inputs:
+        raise store.IntegrityError('observation logs not bound to capture')
+    if sidecar_name not in inputs:
+        if sidecar.exists() or sidecar.is_symlink():
+            raise store.IntegrityError('unbound attempt logs provenance')
+        return None
+    try:
+        record = context.strict_json(sidecar.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise store.IntegrityError('invalid attempt logs provenance') from exc
+    expected = {'schema_version': 1, 'origin': 'local_operator_import',
+                'endpoint': attempt_logs_endpoint(obj), 'context_sha256': case_id,
+                'zip_sha256': inputs[log_name]}
+    if record != expected:
+        raise store.IntegrityError('invalid attempt logs provenance')
+    return record['origin']
+
+
+def attempt_logs_endpoint(obj):
+    source_run = obj['source']
+    return ('repos/' + obj['repository'] + '/actions/runs/' + str(source_run['run_id']) +
+            '/attempts/' + str(source_run['attempt']) + '/logs')
+
+
+def add_import_origin(output, origin):
+    if origin:
+        output['attempt_logs_origin'] = origin
+    return output
+
 
 def validate_receipts(case, obj, summary, case_id, verifier=None):
     references = summary.get('receipts')
@@ -180,6 +223,8 @@ def validate_receipts(case, obj, summary, case_id, verifier=None):
                                      rec['verifier_sha256'], rec['policy_sha256'])
         if expected is None or expected[1] != ref['sha256']:
             raise store.IntegrityError('receipt unavailable')
+        if stage == 'capture':
+            imported_logs_origin(case, obj, summary, case_id, rec['inputs'])
         try:
             actual = identity(stage, obj['kind'], verifier)
         except context.InputError:
@@ -280,14 +325,17 @@ def command_verify(args):
     case, obj, summary, case_id = read_case(args.case)
     verifier = verifier_for(obj, args.profile_verifier, {})
     deps, stale = validate_receipts(case, obj, summary, case_id, verifier)
+    capture_ref = summary['receipts'].get('capture')
+    origin = imported_logs_origin(case, obj, summary, case_id,
+        context.strict_json((case / 'receipts' / capture_ref['path']).read_bytes())['inputs']) if capture_ref else None
     if len(deps) != 4 or summary.get('state') != 'complete':
         raise IncompleteError('case incomplete')
     verify_observation(case, obj, summary, verifier, allow_stale_predecessor=True)
     if stale:
-        return result(obj['kind'], case_id, 'stale', 'passed', 'blocked', exit_code=6,
-                      observed_at=summary.get('observed_at'))
-    return result(obj['kind'], case_id, 'complete', 'passed', summary.get('live_eligibility', 'not_checked'),
-                  observed_at=summary.get('observed_at'))
+        return add_import_origin(result(obj['kind'], case_id, 'stale', 'passed', 'blocked', exit_code=6,
+                                        observed_at=summary.get('observed_at')), origin)
+    return add_import_origin(result(obj['kind'], case_id, 'complete', 'passed', summary.get('live_eligibility', 'not_checked'),
+                                    observed_at=summary.get('observed_at')), origin)
 
 
 def _run_projection(run):
@@ -583,8 +631,13 @@ def command_status(args):
             live = refreshed
         if drift:
             state, live = 'stale', 'blocked'
-    return result(obj['kind'], case_id, state, summary.get('verification', 'not_run'), live,
-                  missing=[name for name in STAGES if name not in deps], observed_at=observed_at)
+    origin = None
+    if 'capture' in deps:
+        ref = summary['receipts']['capture']
+        receipt = context.strict_json((case / 'receipts' / ref['path']).read_bytes())
+        origin = imported_logs_origin(case, obj, summary, case_id, receipt['inputs'])
+    return add_import_origin(result(obj['kind'], case_id, state, summary.get('verification', 'not_run'), live,
+                                    missing=[name for name in STAGES if name not in deps], observed_at=observed_at), origin)
 
 
 def refresh(obj, case, summary, *, client=None, observation=None):
@@ -1424,6 +1477,10 @@ def command_collect(args):
         if not os.access(verifier, os.X_OK):
             raise context.InputError('profile verifier not executable')
     case_id = context.digest(context.canonical(obj))
+    imported = getattr(args, 'import_attempt_logs', None)
+    if imported and (obj['kind'] != 'source' or obj['source']['event'] != 'push' or
+                     imported[0] != attempt_logs_endpoint(obj)):
+        raise context.InputError('invalid attempt logs import')
     if args.make_current:
         context.require_clean_adoption(ROOT)
     with store.open_case(ROOT, args.case, obj, resume=args.resume, make_current=args.make_current) as opened:
@@ -1434,6 +1491,15 @@ def command_collect(args):
         try:
             summary = context.strict_json((case / 'summary.json').read_bytes())
             summary.setdefault('receipts', {})
+            if imported and ('capture' in summary['receipts'] or
+                             any((case / 'receipts').glob('capture-*.json'))):
+                raise context.InputError('capture already exists')
+            imported_logs = None
+            if imported:
+                import_path = context.agent_path(ROOT, imported[1], leaf='file')
+                if import_path.is_relative_to(case):
+                    raise context.InputError('attempt logs inside case')
+                imported_logs = (import_path, imported[0], case_id)
             if verifier is not None:
                 summary['profile_verifier'] = verifier.relative_to(ROOT).as_posix()
             client = capture.Client(case, obj, invocation_id)
@@ -1448,6 +1514,10 @@ def command_collect(args):
                 reuse = False
                 if previous and 'capture' in summary['receipts']:
                     deps, _ = validate_receipts(case, obj, summary, case_id, verifier)
+                    old_capture = context.strict_json((case / 'receipts' / summary['receipts']['capture']['path']).read_bytes())
+                    origin = imported_logs_origin(case, obj, summary, case_id, old_capture['inputs'])
+                    if origin:
+                        imported_logs = (case / previous / 'original-logs.zip', attempt_logs_endpoint(obj), case_id)
                     reuse = 'capture' in deps
                     invalid = False
                     for stage in STAGES:
@@ -1459,9 +1529,10 @@ def command_collect(args):
                                 receipt['policy_sha256'] != policy(stage, obj['kind'])):
                             invalid = True
                         if invalid:
-                            del summary['receipts'][stage]
                             if stage == 'capture':
                                 reuse = False
+                            else:
+                                del summary['receipts'][stage]
                     if invalid:
                         summary['state'] = 'incomplete'
                         summary['verification'] = 'not_run'
@@ -1471,7 +1542,10 @@ def command_collect(args):
                     observation = case / previous
                 else:
                     if obj['kind'] == 'source':
-                        observation = source.collect_source(obj, case, client, verifier)
+                        if imported_logs is None:
+                            observation = source.collect_source(obj, case, client, verifier)
+                        else:
+                            observation = source.collect_source(obj, case, client, verifier, imported_logs=imported_logs)
                     else:
                         observation = snapshot.collect_snapshot(obj, case, client, classifier())
                     summary['observation'] = observation.relative_to(case).as_posix()
@@ -1569,7 +1643,8 @@ def command_collect(args):
                 summary['observed_at'] = final_receipt['observed_at']
                 summary['missing_stages'] = []
                 save_summary(case, summary)
-                return result(obj['kind'], case_id, 'complete', 'passed', summary['live_eligibility'], observed_at=summary['observed_at'])
+                origin = imported_logs_origin(case, obj, summary, case_id, files)
+                return add_import_origin(result(obj['kind'], case_id, 'complete', 'passed', summary['live_eligibility'], observed_at=summary['observed_at']), origin)
             finally:
                 client.close()
         except Exception as exc:
@@ -1621,6 +1696,7 @@ def main(argv=None):
         if name == 'source':
             command.add_argument('--profile-verifier', required=True)
             command.add_argument('--wait-seconds', type=wait_seconds, default=0)
+            command.add_argument('--import-attempt-logs', nargs=2, metavar=('ENDPOINT', 'ZIP'))
         command.add_argument('--resume', action='store_true')
         command.add_argument('--make-current', action='store_true')
     verify = sub.add_parser('verify')

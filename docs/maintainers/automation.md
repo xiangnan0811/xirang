@@ -377,7 +377,7 @@ workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要�
 变化，保留实际可得的部分证据并明确记录缺口，不能事后补造 pending 或以其他运行
 代替；失败终态也不能记为成功。
 
-私有 case 连同原始 request、各阶段 receipt、认证 ZIP、实际 Go verifier 和命令输出
+私有 case 连同原始 request、各阶段 receipt、原始 ZIP、实际 Go verifier 和命令输出
 一并保留。完成后执行离线 `verify`，确认 `state=complete`、`verification=passed`；
 需要当前采用或 PR 保护结论时另核 `live_eligibility` 和有效 required checks，分别
 记录观察时间与结果。部分或未完成的 case 如实报告，不能称为完整四阶段证明。
@@ -433,6 +433,22 @@ gh api --paginate --slurp "$attempt_api/jobs?per_page=100" > "$PARTIAL/jobs.json
 gh api --paginate --slurp "$run_api/artifacts?per_page=100" > "$PARTIAL/artifacts.json"
 gh api --allow-escape-sequences "$attempt_api/logs" > "$PARTIAL/original-logs.zip"
 ```
+
+对 push 的 `source`，可选地将已下载的 attempt 日志 ZIP 导入尚无 capture receipt 的
+case；ZIP 必须是 `.tmp/agent/` 下、正式 case 之外的普通非 symlink 文件：
+
+```bash
+python3 -B scripts/ci-evidence.py source --resume --context "$REQUEST" --case "$CASE" --profile-verifier "$BIN" --import-attempt-logs "$attempt_api/logs" "$PARTIAL/original-logs.zip"
+```
+
+新建 case 时省略 `--resume`。endpoint 必须是与 request 完全一致、无前导斜杠的
+`repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/logs`。已有 capture receipt（包括
+已失效的 receipt）时不能使用该参数替换内容。续接时若需要重新采集，工具复用 case 内已绑定的 ZIP。
+endpoint 是操作者对 ZIP 来源的声明，工具计算并记录 ZIP 的 SHA-256，离线复验其绑定、
+完整性及所有已认证作业的 checkout 日志；这不等同于工具直接从 GitHub 下载或由 GitHub
+认证 ZIP 字节。run、artifact、check 和 finalize 仍按原规则远程读取；实时准入仍依据
+既有受保护检查，不认证导入的 ZIP 字节。导入来源在成功结果中显示为
+`attempt_logs_origin=local_operator_import`。
 
 依据同次 jobs 的生产者窗口和制品列表的 run、仓库、head、名称、ID、摘要选择原 ZIP。
 对核实过的 `ARTIFACT_ID`，用 `gh api --allow-escape-sequences

@@ -333,6 +333,8 @@ urllib.request.build_opener = lambda *handlers: Opener()
 from ci_evidence import capture, cli, store
 if os.environ.get("EVIDENCE_TEST_POLICY") == "changed":
     cli.POLICIES["verify"] = dict(cli.POLICIES["verify"], fixture_revision=2)
+if os.environ.get("EVIDENCE_TEST_CAPTURE_POLICY") == "changed":
+    cli.POLICIES["capture"] = dict(cli.POLICIES["capture"], fixture_revision=2)
 mode = os.environ.get("EVIDENCE_TEST_KILL", "")
 def kill():
     os.kill(os.getpid(), signal.SIGKILL)
@@ -393,6 +395,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
             env.pop('EVIDENCE_TEST_KILL', None)
             env.pop('EVIDENCE_TEST_POLICY', None)
             env.pop('EVIDENCE_TEST_PUBLICATION_DRIFT', None)
+            env.pop('EVIDENCE_TEST_CAPTURE_POLICY', None)
             common = [sys.executable, '-B', '-c', wrapper, str(server.server_port)]
             command = ['source', '--context', str(request_path), '--case', str(case), '--profile-verifier', str(verifier)]
             process = subprocess.Popen(common + command + ['--make-current'], cwd=root, env=env,
@@ -443,6 +446,119 @@ raise SystemExit(cli.main(sys.argv[2:]))
             self.assertEqual(dict(counts), before)
             self.assertEqual({path.relative_to(case).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                               for path in case.rglob('*') if path.is_file()}, files_before)
+            # Import the same attempt through the public CLI, without using the log endpoint.
+            endpoint = 'repos/fixture/example/actions/runs/123/attempts/1/logs'
+            log_route = '/' + endpoint
+            imported_path = agent / 'attempt-logs.zip'
+            imported_path.write_bytes(routes[log_route])
+            imported_case = agent / 'cases/imported'
+            imported_command = ['source', '--context', str(request_path), '--case', str(imported_case),
+                                '--profile-verifier', str(verifier)]
+            import_args = ['--import-attempt-logs', endpoint, str(imported_path)]
+            before_logs = counts[log_route]
+            imported = subprocess.run(common + imported_command + import_args, cwd=root, env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, close_fds=True)
+            self.assertEqual(imported.returncode, 0, imported.stderr.decode(errors='replace'))
+            self.assertEqual(json.loads(imported.stdout)['attempt_logs_origin'], 'local_operator_import')
+            self.assertNotIn(str(imported_path), imported.stdout.decode())
+            self.assertEqual(counts[log_route], before_logs)
+            imported_summary = json.loads((imported_case / 'summary.json').read_bytes())
+            imported_observation = imported_case / imported_summary['observation']
+            provenance = json.loads((imported_observation / 'attempt-logs-import.json').read_bytes())
+            self.assertEqual(provenance, {'schema_version': 1, 'origin': 'local_operator_import',
+                'endpoint': endpoint, 'context_sha256': imported_summary['context_sha256'],
+                'zip_sha256': hashlib.sha256(routes[log_route]).hexdigest()})
+            # A stale or unreferenced published capture must survive an explicit replacement attempt.
+            summary_path = imported_case / 'summary.json'
+            original_summary = summary_path.read_bytes()
+            original_receipts = {path: path.read_bytes() for path in (imported_case / 'receipts').iterdir()}
+            original_logs = (imported_observation / 'original-logs.zip').read_bytes()
+            with zipfile.ZipFile(imported_path, 'a') as archive:
+                archive.writestr('alternate.txt', 'Valid alternate ZIP')
+            changed_env = dict(env, EVIDENCE_TEST_CAPTURE_POLICY='changed')
+            unreferenced = dict(imported_summary, receipts={}, state='incomplete')
+            try:
+                for summary_bytes in (original_summary, context.canonical(unreferenced)):
+                    summary_path.write_bytes(summary_bytes)
+                    refused = subprocess.run(common + imported_command + ['--resume'] + import_args,
+                                             cwd=root, env=changed_env, stdout=subprocess.PIPE,
+                                             stderr=subprocess.PIPE, timeout=60, close_fds=True)
+                    self.assertEqual(refused.returncode, 2, refused.stderr.decode(errors='replace'))
+                    self.assertEqual(summary_path.read_bytes(), summary_bytes)
+                    self.assertEqual({path: path.read_bytes() for path in (imported_case / 'receipts').iterdir()},
+                                     original_receipts)
+                    self.assertEqual((imported_observation / 'original-logs.zip').read_bytes(), original_logs)
+            finally:
+                summary_path.write_bytes(original_summary)
+            imported_path.unlink()
+            for operation in (['verify', '--case', str(imported_case), '--profile-verifier', str(verifier)],
+                              ['status', '--case', str(imported_case)], imported_command + ['--resume']):
+                checked = subprocess.run(common + operation, cwd=root, env=env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, timeout=120, close_fds=True)
+                self.assertEqual(checked.returncode, 0, checked.stderr.decode(errors='replace'))
+                self.assertEqual(json.loads(checked.stdout)['attempt_logs_origin'], 'local_operator_import')
+            self.assertEqual(counts[log_route], before_logs)
+            recaptured = subprocess.run(common + imported_command + ['--resume'], cwd=root, env=changed_env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, close_fds=True)
+            self.assertEqual(recaptured.returncode, 0, recaptured.stderr.decode(errors='replace'))
+            self.assertEqual(json.loads(recaptured.stdout)['attempt_logs_origin'], 'local_operator_import')
+            self.assertEqual(counts[log_route], before_logs)
+            # A summary cannot redirect verification to an unbound observation.
+            saved_summary = (imported_case / 'summary.json').read_bytes()
+            redirected = json.loads(saved_summary)
+            redirected['observation'] = 'raw/unbound'
+            shutil.copytree(imported_case / json.loads(saved_summary)['observation'], imported_case / 'raw/unbound')
+            (imported_case / 'summary.json').write_bytes(context.canonical(redirected))
+            try:
+                for operation in (['verify', '--case', str(imported_case), '--profile-verifier', str(verifier)],
+                                  ['status', '--case', str(imported_case)], imported_command + ['--resume']):
+                    checked = subprocess.run(common + operation, cwd=root, env=changed_env, stdout=subprocess.PIPE,
+                                             stderr=subprocess.PIPE, timeout=120, close_fds=True)
+                    self.assertEqual(checked.returncode, 4, checked.stderr.decode(errors='replace'))
+            finally:
+                (imported_case / 'summary.json').write_bytes(saved_summary)
+            # Validate every member's CRC, including members unrelated to checkout.
+            with zipfile.ZipFile(io.BytesIO(routes[log_route])) as archive:
+                members = {name: archive.read(name) for name in archive.namelist()}
+            members['unrelated.txt'] = b'unrelated log member'
+            corrupt = bytearray(zip_bytes(members))
+            corrupt[corrupt.index(b'unrelated log member')] ^= 1
+            imported_path.write_bytes(corrupt)
+            bad_case = agent / 'cases/bad-import'
+            bad_command = ['source', '--context', str(request_path), '--case', str(bad_case),
+                           '--profile-verifier', str(verifier)]
+            bad = subprocess.run(common + bad_command + import_args, cwd=root, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=120, close_fds=True)
+            self.assertEqual(bad.returncode, 4, bad.stderr.decode(errors='replace'))
+            self.assertNotIn('capture', json.loads((bad_case / 'summary.json').read_bytes())['receipts'])
+            imported_path.write_bytes(routes[log_route])
+            mismatch = subprocess.run(common + bad_command + ['--resume', '--import-attempt-logs',
+                                      '/' + endpoint, str(imported_path)], cwd=root, env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, close_fds=True)
+            self.assertEqual(mismatch.returncode, 2)
+            linked = agent / 'linked-attempt-logs.zip'
+            linked.symlink_to(imported_path)
+            owned = bad_case / 'operator-logs.zip'
+            owned.write_bytes(routes[log_route])
+            for rejected_path in (linked, owned):
+                rejected = subprocess.run(common + bad_command + ['--resume', '--import-attempt-logs',
+                                          endpoint, str(rejected_path)], cwd=root, env=env,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, close_fds=True)
+                self.assertEqual(rejected.returncode, 2)
+            member = next(iter(members))
+            members.pop('unrelated.txt')
+            members[member] = members[member].replace(b'a' * 40, b'b' * 40)
+            imported_path.write_bytes(zip_bytes(members))
+            wrong_checkout = subprocess.run(common + bad_command + ['--resume'] + import_args, cwd=root, env=env,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, close_fds=True)
+            self.assertEqual(wrong_checkout.returncode, 4, wrong_checkout.stderr.decode(errors='replace'))
+            self.assertNotIn('capture', json.loads((bad_case / 'summary.json').read_bytes())['receipts'])
+            imported_path.write_bytes(routes[log_route])
+            recovered = subprocess.run(common + bad_command + ['--resume'] + import_args, cwd=root, env=env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, close_fds=True)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr.decode(errors='replace'))
+            self.assertEqual(json.loads(recovered.stdout)['attempt_logs_origin'], 'local_operator_import')
+            self.assertEqual(counts[log_route], before_logs)
             module = root / 'scripts/ci_evidence/source.py'
             original_module = module.read_bytes()
             # Reconstruct the previous source verifier at the copied-tool boundary.

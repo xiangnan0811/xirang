@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import os
 import re
+import stat
 import subprocess
 import urllib.error
 import urllib.parse
@@ -114,6 +115,39 @@ def publish_download(part, target):
         if left.digest() != right.digest():
             raise IntegrityError('immutable object conflicts')
     _fsync_dir(target.parent)
+
+def import_logs(path, observation):
+    """Copy operator-supplied logs into the private observation atomically."""
+    target = observation / 'original-logs.zip'
+    temporary = target.with_name(target.name + '.part.' + uuid.uuid4().hex)
+    hasher = hashlib.sha256()
+    try:
+        source_fd = os.open(str(path), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            if not stat.S_ISREG(os.fstat(source_fd).st_mode):
+                raise IntegrityError('invalid attempt logs file')
+            fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(source_fd, 'rb', closefd=False) as source, os.fdopen(fd, 'wb') as output:
+                for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                    hasher.update(chunk)
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+        finally:
+            os.close(source_fd)
+        try:
+            with zipfile.ZipFile(temporary) as archive:
+                if archive.testzip() is not None:
+                    raise IntegrityError('invalid attempt logs')
+        except (zipfile.BadZipFile, EOFError, zlib.error, RuntimeError) as exc:
+            raise IntegrityError('invalid attempt logs') from exc
+        publish_download(temporary, target)
+        return target, hasher.hexdigest()
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
 
 
 class TransportError(Exception):

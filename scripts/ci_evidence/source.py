@@ -461,7 +461,7 @@ def verify_browser_artifact(name, archive_raw, checkout):
     return results
 
 
-def collect_source(context, case, client, profile_verifier):
+def collect_source(context, case, client, profile_verifier, *, imported_logs=None):
     """Preserve the declared successful source attempt and its authenticated inputs."""
     source = context['source']
     run_id, attempt = source['run_id'], source['attempt']
@@ -495,7 +495,7 @@ def collect_source(context, case, client, profile_verifier):
         failure.operation = 'source provenance'
         raise failure from exc
     validate_live_jobs(context, run, jobs, artifacts)
-    validate_run_jobs(context, run, jobs)
+    by_name = validate_run_jobs(context, run, jobs)
 
     from importlib.util import module_from_spec, spec_from_file_location
     classifier_path = __import__('pathlib').Path(__file__).resolve().parent.parent / 'classify-ci-event.py'
@@ -544,7 +544,19 @@ def collect_source(context, case, client, profile_verifier):
             closure = archive.read('runtime-closure.v1.json')
             client.closure_cache[arch] = closure
             publish_bytes(observation / ('native-' + arch + '.json'), closure)
-    client.download_logs(run_id, attempt)
+    if imported_logs is None:
+        client.download_logs(run_id, attempt)
+    else:
+        from .capture import import_logs
+        path, endpoint, context_sha = imported_logs
+        logs, zip_sha = import_logs(path, observation)
+        try:
+            strict_checkout_logs(logs.read_bytes(), by_name, source['checkout_sha'])
+        except (RuntimeError, ValueError, KeyError, UnicodeError, zipfile.BadZipFile) as exc:
+            raise IntegrityError('invalid attempt logs') from exc
+        publish_bytes(observation / 'attempt-logs-import.json', canonical({
+            'schema_version': 1, 'origin': 'local_operator_import', 'endpoint': endpoint,
+            'context_sha256': context_sha, 'zip_sha256': zip_sha}))
     final = api('final-run.json', f'actions/runs/{run_id}')
     if any(final.get(key) != run[key] for key in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event',
                                                    'path', 'status', 'conclusion', 'repository', 'head_repository')):
