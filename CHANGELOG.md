@@ -7,6 +7,13 @@
 - 在分类时提前核对 PR checkout 身份，区分取证传输、上传状态和完整性故障，支持短时等待指定源码运行后继续取证。
 - 修复告警收据测试的回调竞态，让 Playwright 的真实后端夹具在退出时关闭本次 SSH 监听器。
 
+## [0.76.0](https://github.com/xiangnan0811/xirang/compare/v0.75.3...v0.76.0) (2026-12-05)
+
+
+### ✨ Features
+
+* **ci:** 支持导入本地 Actions 日志取证 ([#777](https://github.com/xiangnan0811/xirang/issues/777)) ([ae6829a](https://github.com/xiangnan0811/xirang/commit/ae6829a8e58ec49891b2cd7c23a16ede3607166b))
+
 ## [0.75.3](https://github.com/xiangnan0811/xirang/compare/v0.75.2...v0.75.3) (2026-12-03)
 
 
