@@ -99,8 +99,7 @@ func TestComposedPostgresRotationAndCronPublication(t *testing.T) {
 	if err := db.Model(&configured).Update("policy_id", policy.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	cron := scheduler.NewCronScheduler()
-	manager, publisher := composedPublicationManager(t, db, setup, cron)
+	manager, publisher := composedPublicationManager(t, db, setup, nil)
 	if err := manager.Resume(configured.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +129,12 @@ func TestComposedPostgresRotationAndCronPublication(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return waitRun("manual", id)
+		run := waitRun("manual", id)
+		// A terminal TaskRun can be visible before its worker releases the run slot.
+		if err := manager.Shutdown(ctx); err != nil {
+			t.Fatalf("drain backup run %d: %v", id, err)
+		}
+		return run
 	}
 	commit := func(run model.TaskRun) string {
 		t.Helper()
@@ -156,6 +160,7 @@ func TestComposedPostgresRotationAndCronPublication(t *testing.T) {
 	}
 	older := commit(manual())
 	setCredentialUser("missing_" + suffix)
+	manager, publisher = composedPublicationManager(t, db, setup, nil)
 	failure := manual()
 	if failure.Status != model.TaskRunStatusFailed || !strings.Contains(failure.LastError, "database") {
 		t.Fatalf("invalid rotated credential should fail its source: %s (%s)", failure.Status, failure.LastError)
@@ -179,6 +184,8 @@ func TestComposedPostgresRotationAndCronPublication(t *testing.T) {
 	if err := db.Model(&configured).Update("cron_spec", "@every 2s").Error; err != nil {
 		t.Fatal(err)
 	}
+	cron := scheduler.NewCronScheduler()
+	manager, publisher = composedPublicationManager(t, db, setup, cron)
 	if err := manager.SyncSchedule(configured); err != nil {
 		t.Fatal(err)
 	}
