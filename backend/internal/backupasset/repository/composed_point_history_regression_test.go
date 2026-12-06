@@ -109,6 +109,10 @@ func TestComposedPointHistoryAfterArchive(t *testing.T) {
 			case <-ticker.C:
 			}
 		}
+		// Join the worker before point processing and subsequent Catalog writes.
+		if err := manager.Shutdown(ctx); err != nil {
+			t.Fatalf("drain backup run %d: %v", runID, err)
+		}
 		var point model.RecoveryPoint
 		if err := db.Where("producing_task_run_id = ?", runID).First(&point).Error; err != nil {
 			t.Fatal(err)
@@ -149,14 +153,10 @@ func TestComposedPointHistoryAfterArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	manager, publisher = composedPublicationManager(t, db, service, nil)
 	newer := publish("newer payload")
 	if old.ID == newer.ID {
 		t.Fatal("two runs shared a point")
-	}
-	// Drain asynchronous run logging and samples before Catalog starts its own
-	// write transactions against the shared in-memory SQLite fixture.
-	if err := manager.Shutdown(ctx); err != nil {
-		t.Fatal(err)
 	}
 	owner := model.User{Username: "composed-history-owner", PasswordHash: "FAKE_PASSWORD_HASH_FOR_TEST_ONLY", Role: "operator"}
 	if err := db.Create(&owner).Error; err != nil {

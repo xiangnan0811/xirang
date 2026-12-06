@@ -86,6 +86,10 @@ func TestComposedTaskPublishesSeparateHistoricalTrees(t *testing.T) {
 			case <-poll.C:
 			}
 		}
+		// A terminal TaskRun can be visible before its worker releases the run slot.
+		if err := manager.Shutdown(ctx); err != nil {
+			t.Fatalf("drain backup run %d: %v", runID, err)
+		}
 		var point model.RecoveryPoint
 		if err := db.Where("producing_task_run_id = ?", runID).First(&point).Error; err != nil {
 			t.Fatal(err)
@@ -130,6 +134,7 @@ func TestComposedTaskPublishesSeparateHistoricalTrees(t *testing.T) {
 	if err := os.Remove(filepath.Join(first, "content.txt")); err != nil {
 		t.Fatal(err)
 	}
+	manager, publisher = composedPublicationManager(t, db, setup, nil)
 	newer := run()
 	verifyContents := func(tree, relative, expected string) {
 		t.Helper()
