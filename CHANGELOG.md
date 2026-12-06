@@ -2,10 +2,6 @@
 
 ## Unreleased
 
-### 持续集成
-
-- 在分类时提前核对 PR checkout 身份，区分取证传输、上传状态和完整性故障，支持短时等待指定源码运行后继续取证。
-- 修复告警收据测试的回调竞态，让 Playwright 的真实后端夹具在退出时关闭本次 SSH 监听器。
 
 ## [0.76.0](https://github.com/xiangnan0811/xirang/compare/v0.75.3...v0.76.0) (2026-12-06)
 
@@ -13,6 +9,23 @@
 ### ✨ Features
 
 * **ci:** 支持导入本地 Actions 日志取证 ([#777](https://github.com/xiangnan0811/xirang/issues/777)) ([ae6829a](https://github.com/xiangnan0811/xirang/commit/ae6829a8e58ec49891b2cd7c23a16ede3607166b))
+
+### CI 取证与测试
+
+- 对 push 或 PR 的源码取证，可选导入本地已下载的 GitHub Actions attempt 日志 ZIP；采集后绑定来源和摘要并保留，不可替换已有 capture receipt。PR 取证逐个比对已认证作业的 checkout 日志前缀，认证范围不覆盖整个 ZIP；离线复验重放绑定、完整性和前缀检查。实时准入与合并保护仍按现有规则执行。
+- 在分类时提前核对 PR checkout 身份，区分取证传输、上传状态和完整性故障，支持短时等待指定源码运行后继续取证。
+- 修复告警收据测试的回调竞态，让 Playwright 的真实后端夹具在退出时关闭本次 SSH 监听器。
+- 备份测试在后续备份前显式等待前一个 worker 退出，仅调整测试同步，不改变产品行为。
+
+### SQLite 恢复文档
+
+- 明确从 `backups/db` 的定时备份或 `backups` 的手动备份中选定具体文件，并在停机前检查备份、校验文件和恢复所需条件。仅复制两个 Compose 部署文件的安装须准备与镜像版本匹配的恢复脚本。 [部署指南](https://github.com/xiangnan0811/xirang/blob/0687a35e8d66dcbb5961ce240e9b63be4cdca062/docs/deployment.md#手动备份与恢复)
+
+### 升级与回退
+
+- 本版无新增数据库迁移或生产配置，既有备份保全和迁移降级限制继续适用。
+- 回退维护用取证 CLI 会恢复旧版取证行为，不再支持本地导入 attempt 日志；已验证的证据继续保留，历史证据不替代当前发布准入。
+
 
 ## [0.75.3](https://github.com/xiangnan0811/xirang/compare/v0.75.2...v0.75.3) (2026-12-03)
 
