@@ -3,6 +3,13 @@
 ## Unreleased
 
 
+## [0.76.1](https://github.com/xiangnan0811/xirang/compare/v0.76.0...v0.76.1) (2026-12-06)
+
+
+### 🐛 Bug Fixes
+
+* **web:** 显示备份版本不可浏览的原因 ([#780](https://github.com/xiangnan0811/xirang/issues/780)) ([5b8ea0c](https://github.com/xiangnan0811/xirang/commit/5b8ea0c50ae79295a26e2f7003c8c2b3c1da5c1f))
+
 ## [0.76.0](https://github.com/xiangnan0811/xirang/compare/v0.75.3...v0.76.0) (2026-12-06)
 
 
