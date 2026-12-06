@@ -213,10 +213,10 @@ describe("Backups routes accessibility", () => {
         `&recoveryPointId=${backupAssetsFixtureIds.offlineRecoveryPoint}`
     );
 
-    expect(
-      await screen.findByText(/This backup source is currently unavailable|此备份来源当前不可用/, {}, { timeout: 3_000 })
-    ).toBeInTheDocument();
-    expect(screen.getAllByRole("option", { name: /Unavailable|不可用/ }).length).toBeGreaterThan(0);
+    const reason = /The backup storage is currently offline|备份存储当前离线/;
+    expect(await screen.findByText(reason, { selector: '[role="alert"] *' })).toBeVisible();
+    const versions = screen.getByRole("combobox", { name: /^(Version|版本)$/ });
+    expect(within(versions).getByRole("option", { name: reason })).toBeDisabled();
     expect(screen.queryByText(/No matching files|没有匹配的文件/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Open file context|打开文件上下文/ })).not.toBeInTheDocument();
     expect(await runAxe(page.container)).toHaveNoViolations();

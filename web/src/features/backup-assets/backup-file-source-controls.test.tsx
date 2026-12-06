@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -109,8 +109,100 @@ describe("BackupFileSourceControls", () => {
     />);
 
     expect(screen.getByRole("option", { name: /数据库节点.*索引|数据库节点.*index/i })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: /不可用|unavailable/i })).toBeDisabled();
+    expect(screen.getByRole("option", { name: /不可用 · 备份存储当前离线。/ })).toBeDisabled();
     expect(screen.queryByText(/Repository|Provider|仓库|提供商/i)).not.toBeInTheDocument();
+  });
+
+  it("explains each loaded non-browsable version outside the native picker and collapses on set change", async () => {
+    const unavailable = (id: string, code: "repository_offline" | "repository_disconnected" | "sequential_read_unavailable" | "provider_unavailable") => ({
+      ...version, recoveryPointId: id.repeat(32), browseState: "unavailable" as const, unavailableReason: { code, params: {} },
+    });
+    const versions = [
+      version,
+      unavailable("1", "repository_offline"),
+      unavailable("2", "repository_disconnected"),
+      unavailable("3", "sequential_read_unavailable"),
+      unavailable("4", "provider_unavailable"),
+      { ...version, recoveryPointId: "5".repeat(32), browseState: "indexing" as const },
+    ];
+    const props = {
+      nodes: [node], selectedNodeId: 7, selectedRecoveryPointId: undefined,
+      onSelectNode: vi.fn(), onSelectSet: vi.fn(), onSelectVersion: vi.fn(), ...pagingProps,
+    };
+    const { rerender } = render(<BackupFileSourceControls
+      {...props} status="ready" sets={[set]} versions={versions} selectedBackupSetId={set.backupSetId}
+    />);
+
+    expect(screen.getByRole("option", { name: /备份存储当前未连接。/ })).toBeDisabled();
+    expect(screen.getByRole("option", { name: /此备份存储无法读取文件以供浏览。/ })).toBeDisabled();
+    expect(screen.getByRole("option", { name: /当前无法访问此版本的备份文件。/ })).toBeDisabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    const summary = screen.getByText("5 个版本无法选择的原因");
+    const list = screen.getByRole("list", { hidden: true });
+    expect(list).not.toBeVisible();
+    await userEvent.click(summary);
+    expect(list).toBeVisible();
+    const rows = within(list).getAllByRole("listitem").map((row) => row.textContent);
+    expect(rows).toEqual([
+      expect.stringMatching(/ · 不可用 · 备份存储当前离线。$/),
+      expect.stringMatching(/ · 不可用 · 备份存储当前未连接。$/),
+      expect.stringMatching(/ · 不可用 · 此备份存储无法读取文件以供浏览。$/),
+      expect.stringMatching(/ · 不可用 · 当前无法访问此版本的备份文件。$/),
+      expect.stringMatching(/ · 索引中$/),
+    ]);
+    expect(list.querySelector("time")).toHaveAttribute("dateTime", version.capturedAt);
+
+    const otherSet = { ...set, backupSetId: "e".repeat(32), browseState: "unavailable" as const, unavailableReason: { code: "repository_offline" as const, params: {} } };
+    rerender(<BackupFileSourceControls
+      {...props} status="ready" sets={[otherSet]} versions={[unavailable("6", "repository_offline")]} selectedBackupSetId={otherSet.backupSetId}
+    />);
+    expect(screen.getByRole("alert")).toHaveTextContent("当前无法浏览此备份集。备份存储当前离线。");
+    const nextList = screen.getByRole("list", { hidden: true });
+    expect(nextList).not.toBeVisible();
+    expect(within(nextList).getAllByRole("listitem", { hidden: true })).toHaveLength(1);
+  });
+
+  it("uses a source-scope message for mixed causes and points to loaded version reasons", async () => {
+    await setLanguage("en");
+    const genericSet = { ...set, browseState: "unavailable" as const, unavailableReason: { code: "provider_unavailable" as const, params: {} } };
+    const props = {
+      status: "ready" as const, nodes: [node], sets: [genericSet], selectedNodeId: 7,
+      ...pagingProps,
+      onSelectNode: vi.fn(), onSelectSet: vi.fn(), onSelectVersion: vi.fn(),
+    };
+    const { rerender } = render(<BackupFileSourceControls {...props} versions={[]} />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/^Cannot browse this backup set right now\.$/);
+    expect(screen.queryByText(/versions? can't be selected/)).not.toBeInTheDocument();
+
+    const inaccessible = {
+      ...version, browseState: "unavailable" as const,
+      unavailableReason: { code: "provider_unavailable" as const, params: {} },
+    };
+    const offline = {
+      ...inaccessible, recoveryPointId: "d".repeat(32),
+      unavailableReason: { code: "repository_offline" as const, params: {} },
+    };
+    rerender(<BackupFileSourceControls {...props} versions={[inaccessible, offline]} />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Each version's reason is listed under Version.");
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/offline|inaccessible|try again/i);
+    expect(screen.getByRole("option", { name: /The files in this backup version are currently inaccessible/ })).toBeDisabled();
+  });
+
+  it("keeps unbrowsable version details hidden while sources are loading, blocked, or denied", () => {
+    const offlineVersion = { ...version, browseState: "unavailable" as const, unavailableReason: { code: "repository_offline" as const, params: {} } };
+    const props = {
+      nodes: [node], sets: [set], versions: [offlineVersion], selectedNodeId: 7, selectedBackupSetId: undefined,
+      selectedRecoveryPointId: undefined, onSelectNode: vi.fn(), onSelectSet: vi.fn(), onSelectVersion: vi.fn(), ...pagingProps,
+    };
+    const { rerender } = render(<BackupFileSourceControls {...props} status="partial" />);
+    expect(screen.getByText("1 个版本无法选择的原因")).toBeInTheDocument();
+    for (const status of ["loading", "blocked", "permission_denied"] as const) {
+      rerender(<BackupFileSourceControls {...props} status={status} />);
+      expect(screen.queryByText("1 个版本无法选择的原因")).not.toBeInTheDocument();
+    }
   });
 
   it("keeps every cursor chain reachable and does not infer a sole set from an incomplete page", async () => {

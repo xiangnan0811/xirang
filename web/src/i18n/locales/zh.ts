@@ -2807,7 +2807,14 @@ const zh = {
       blocked: "文件来源当前不可用。",
       paginationFailed: "未能加载更多文件来源，请再次点击加载更多。",
       indexing: "正在建立文件索引，完成后即可浏览。",
-      unavailable: "此备份来源当前不可用，请稍后重试。",
+      unavailable: "当前无法浏览此备份集。",
+      unavailableSeeVersions: "各版本的原因见「版本」下方的说明。",
+      reasons: {
+        filesInaccessible: "当前无法访问此版本的备份文件。",
+        sequentialRead: "此备份存储无法读取文件以供浏览。",
+      },
+      unbrowsableVersions_one: "{{count}} 个版本无法选择的原因",
+      unbrowsableVersions_other: "{{count}} 个版本无法选择的原因",
       states: {
         browsable: "可浏览",
         indexing: "索引中",
