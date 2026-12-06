@@ -2807,7 +2807,14 @@ const en = {
       blocked: "The file source is currently unavailable.",
       paginationFailed: "Could not load more file sources. Try Load more again.",
       indexing: "The file index is being built. Browsing will be available when it completes.",
-      unavailable: "This backup source is currently unavailable. Try again later.",
+      unavailable: "Cannot browse this backup set right now.",
+      unavailableSeeVersions: "Each version's reason is listed under Version.",
+      reasons: {
+        filesInaccessible: "The files in this backup version are currently inaccessible.",
+        sequentialRead: "This backup storage can't read files for browsing.",
+      },
+      unbrowsableVersions_one: "Why {{count}} version can't be selected",
+      unbrowsableVersions_other: "Why {{count}} versions can't be selected",
       states: {
         browsable: "Browsable",
         indexing: "Indexing",
