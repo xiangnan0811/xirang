@@ -161,7 +161,7 @@ export function BackupFileSourceControls({
                   "hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden",
                 )}
               >
-                <ChevronRight className="size-3.5 shrink-0 transition-transform group-open:rotate-90 motion-reduce:transition-none" aria-hidden />
+                <ChevronRight className="size-3.5 shrink-0 group-open:rotate-90 !transition-none" aria-hidden />
                 {t("backupAssets.sources.unbrowsableVersions", { count: unbrowsableVersions.length })}
               </summary>
               <ul className="mt-1 space-y-1 border-l border-border pl-2 text-xs">
