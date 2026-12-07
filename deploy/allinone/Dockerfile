@@ -144,6 +144,7 @@ ENV CRON_DB_BACKUP_STATE_DIR=/backup/.cron-db-state
 # known_hosts 默认存放在持久化卷，容器重启不丢失
 ENV SSH_KNOWN_HOSTS_PATH=/data/.ssh/known_hosts
 ENV LOG_FILE=/logs/xirang.log
+ENV LOG_FILE_ROTATION=auto
 # 默认时区：避免容器落入 UTC 导致备份/日志时间戳与运维偏差；运行时可通过 -e TZ= 覆盖
 ENV TZ=Asia/Shanghai
 
