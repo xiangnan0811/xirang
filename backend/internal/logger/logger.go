@@ -24,7 +24,7 @@ var logFile *os.File
 //     文件以追加模式打开，权限 0o644。文件打开失败不阻塞启动，回退到 stdout-only
 //     并在 logger 就绪后打一条 error 日志。
 //
-// 不内置文件轮转，依赖外部工具（logrotate、docker json-file driver 等）。
+// 镜像默认路径可通过 LOG_FILE_ROTATION=auto 启用受管轮转。
 func Init(level string) {
 	lvl, err := zerolog.ParseLevel(level)
 	// ParseLevel("") 返回 (NoLevel, nil) — NoLevel(6) 高于 FatalLevel(4)，
@@ -36,7 +36,13 @@ func Init(level string) {
 	var output io.Writer = os.Stdout
 	var fileOpenErr error
 	logFilePath := strings.TrimSpace(os.Getenv("LOG_FILE"))
-	if logFilePath != "" {
+	rotation := strings.TrimSpace(os.Getenv("LOG_FILE_ROTATION"))
+	switch {
+	case rotation != "" && rotation != "off" && rotation != "auto":
+		_, _ = io.WriteString(os.Stderr, "logger: invalid LOG_FILE_ROTATION; using stdout only\n")
+	case rotation == "auto" && logFilePath == "/logs/xirang.log":
+		output = newRotatingWriter(logFilePath, os.Stdout, os.Stderr, rotationLimit)
+	case logFilePath != "":
 		f, openErr := os.OpenFile(logFilePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if openErr != nil {
 			fileOpenErr = openErr

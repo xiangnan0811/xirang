@@ -543,10 +543,11 @@ Web SQLite 快照不支持 PostgreSQL 时，该观测仍独立可用。
 | 变量 | 类型 | 默认值 | 必填 | 说明 |
 |------|------|--------|------|------|
 | `TZ` | string | 未设置时使用系统默认（通常 UTC）；All-in-One 镜像默认 `Asia/Shanghai` | 否 | 容器与应用使用的 IANA 时区（例如 `Asia/Shanghai`、`UTC`）。生产建议显式设置，确保备份文件名、日志时间戳与运维一致。`deploy/allinone/Dockerfile` 已预装 `tzdata`，仅需通过环境变量切换。源码运行时不设置则使用宿主机系统时区 |
-| `LOG_FILE` | string | All-in-One 镜像默认 `/logs/xirang.log` | 否 | 设置后应用日志同时写入该文件（保留 stdout 输出供 docker logs/journald 收集）。源码运行留空时仅 stdout；文件打开失败也回退 stdout 并记录错误。应用不内置轮转，Docker 日志驱动轮转不会清理 `/logs/xirang.log` |
+| `LOG_FILE` | string | All-in-One 镜像默认 `/logs/xirang.log` | 否 | 设置后应用日志同时写入该文件和 stdout。源码运行留空时仅 stdout；文件打开失败时也回退到 stdout 并记录错误 |
+| `LOG_FILE_ROTATION` | `auto` / `off` | All-in-One 镜像为 `auto`；源码运行留空等同 `off` | 否 | `auto` 仅轮转 `/logs/xirang.log`。`off` 由宿主机管理文件轮转。自定义 `LOG_FILE` 沿用追加写入。无效值记录错误并回退到 stdout。大小、保留和升级说明见[轮转宿主机日志文件](deployment.md#轮转宿主机日志文件) |
 | `TASK_MAX_EXECUTION_SECONDS` | int | `86400` | 否 | 单次任务执行的全局最大秒数兜底，防 executor 卡死导致 goroutine 泄漏。Policy 级 `max_execution_seconds` >0 时优先于本变量。无效、0 或负数回退 86400；超时取消执行并记录失败 |
 
-**读取位置**：`TZ` → 容器初始化时被 musl 解析，应用层 `time.Now()` 自动遵循；`LOG_FILE` → `backend/internal/logger/logger.go`；`TASK_MAX_EXECUTION_SECONDS` → `backend/internal/task/runner.go`。
+**读取位置**：`TZ` → 容器初始化时被 musl 解析，应用层 `time.Now()` 自动遵循；`LOG_FILE` / `LOG_FILE_ROTATION` → `backend/internal/logger/logger.go`；`TASK_MAX_EXECUTION_SECONDS` → `backend/internal/task/runner.go`。
 
 All-in-One 的时区规则来自镜像内精确锁定的 `tzdata`，切换 `TZ` 不会更新规则数据。
 本次镜像将该包从 `2026e-r0` 更新到 `2026f-r0`；默认时区不变，规则更新随

@@ -66,7 +66,7 @@ root；采用同一次原生采集的完整八事务，其他包版本、固定�
 
 备份资产 named volume 的挂载者、权限、排他用途及 parser/updater 隔离见[处理与导出合同](../domains/backup-processing-export.md)，缓存根身份校验见[内容交付合同](../domains/backup-content-delivery.md)。不得以“只有三个 bind mount”为由删除 named volume 或丢失密文。
 
-镜像默认 `LOG_FILE=/logs/xirang.log`，Nginx 文件日志也写 `/logs`。Compose 的 Docker `json-file` 当前按 `max-size=10m`、`max-file=3` 轮转 stdout/stderr；该设置不会轮转 `/logs` 文件。镜像没有安装/调度 logrotate，应用也没有内置文件轮转。运维方必须单独控制文件日志增长；不能声称 Docker 日志选项已经保护挂载日志。文件轮转方式及打开句柄影响见[日志合同](logging-guidelines.md)。
+All-in-One 镜像默认写 `/logs/xirang.log` 并启用 Core 文件轮转。Compose 的 Docker `json-file` 按 `max-size=10m`、`max-file=3` 轮转 stdout/stderr；Nginx 文件日志仍由宿主机轮转。Core 文件上限、兼容开关和故障行为见[日志合同](logging-guidelines.md)及[部署指南](../../deployment.md#轮转宿主机日志文件)。
 
 ## 数据库快照与 cron 产物观测
 

@@ -315,6 +315,8 @@ DB_DSN=postgresql://user:pass@host:5432/xirang?sslmode=require
    与维护规则见[仓库自动化](maintainers/automation.md#actions-与-ci)。
 3. 修改 `.env`：
 
+   若宿主机已轮转默认的 `./logs/xirang.log`，在更新镜像前按[已有宿主机轮转](#轮转宿主机日志文件)处理 Core 的外部规则或设置 `LOG_FILE_ROTATION=off`。
+
 ```env
 IMAGE_TAG=vX.Y.Z
 ```
@@ -554,7 +556,7 @@ DB_TYPE=postgres DB_DSN='postgresql://user:pass@host:5432/xirang' \
 `/healthz` 仅表示后端能处理请求；`/readyz` 用 2 秒超时 Ping 数据库，不验证每个业务表、备份仓库、Worker 或第三方通道。入口脚本最多等待后端就绪约 30 秒再启动 Nginx，后端、定时任务进程或 Nginx 任一退出都会终止容器。容器显示 healthy 不能代替一次真实登录和所需业务路径验证。
 
 Compose 的 Docker `json-file` 按每文件 `10m`、最多 3 个文件轮转容器 stdout/stderr，可用 `docker compose logs` 查看。
-宿主机 `./logs` 挂载到容器 `/logs`，其中的 `xirang.log`、`nginx-access.log`、`nginx-error.log` 和 `nginx-asset-content.log` 由各进程直接写入，需要在宿主机单独安排轮转、保留期限和磁盘空间监控。
+宿主机 `./logs` 挂载到容器 `/logs`。默认 Core 日志 `xirang.log` 由 Core 轮转。`nginx-access.log`、`nginx-error.log`、`nginx-asset-content.log` 需要在宿主机安排轮转和保留期限。监控宿主机磁盘空间时，把这些文件和外部归档都计算在内。
 
 ```bash
 # 容器状态
@@ -590,10 +592,15 @@ docker exec -it xirang sh -lc \
 
 ### 轮转宿主机日志文件
 
-以下操作在包含 `docker-compose.yml` 和 `.env` 的部署目录执行。轮转文件时使用有权限操作 `./logs` 的宿主机账号，给归档使用不同于现有文件的名字。
+**默认 Core 日志。** Core 在下一条完整记录会使 `xirang.log` 超过 10 MiB 时归档当前文件，保留正在写的文件和最近两份 `xirang.log.core-rotation.*` 归档。正常轮转后的受管日志合计最多 30 MiB。升级时，已超限的当前文件会在下一次普通文件写入前原样归档，随轮转自然淘汰。此类旧归档和文件系统故障都可能使实际占用暂时高于 30 MiB。超限的单条记录及文件故障期间的记录仍可通过 `docker compose logs` 查看，受 Docker 自身的保留和写入条件约束。
+内置轮转要求每个日志文件由一个 Core 进程独占，Core 对当前文件有读写权限，且 `./logs` 所在文件系统支持硬链接。替换当前文件时保留原文件的访问权限，包括 Linux 上的 POSIX 访问 ACL。
+
+**已有宿主机轮转。** 如果已有规则会修改默认 `xirang.log`，升级前将 Core 文件从外部规则中移除，或在 `.env` 中设置 `LOG_FILE_ROTATION=off` 继续使用原规则。修改运行中容器的 `.env` 后，用 `docker compose up -d xirang` 重新创建服务使其生效。对同一 Core 文件使用一种轮转方式，自定义 `LOG_FILE` 路径仍由宿主机管理。
+
+以下手动操作在包含 `docker-compose.yml` 和 `.env` 的部署目录执行。使用有权限操作 `./logs` 的宿主机账号，并给归档使用尚未占用的文件名。
 
 - **Nginx 可在线轮转。** 将 `nginx-access.log`、`nginx-error.log` 和 `nginx-asset-content.log` 中要轮转的文件改名，在原路径创建同名空文件，保留原文件的属主和权限。然后运行 `docker compose exec -T xirang nginx -s reopen`，让 Nginx 重新打开日志。仅改名会使 Nginx 继续写旧文件。可用一次 `/readyz` 请求确认新的 `nginx-access.log` 收到记录；错误日志和内容访问日志在有对应事件时才会增加。确认写入已切换后，再压缩或清理旧文件。
-- **Core 在维护窗口轮转。** 等待在途任务结束，用 `docker compose stop xirang` 停止服务，改名 `./logs/xirang.log`，再用 `docker compose start xirang` 启动。Core 会打开原路径并在文件缺失时创建它。这期间单容器服务会中断，启动后检查 `/readyz` 并确认新 `xirang.log` 有记录。Core 在运行期间一直持有原文件句柄，`nginx -s reopen` 只影响 Nginx。Core 打开日志文件失败时会记录错误并回退到 stdout。
+- **手动轮转 Core 需要维护窗口。** 适用于关闭内置轮转或使用自定义日志路径的部署。等待在途任务结束，用 `docker compose stop xirang` 停止服务，改名 Core 日志，再用 `docker compose start xirang` 启动。Core 会打开配置的路径并在文件缺失时创建它。这期间单容器服务会中断，启动后检查 `/readyz` 并确认新的 Core 日志有记录。Core 在运行期间持有原文件句柄，`nginx -s reopen` 只影响 Nginx。
 - **`copytruncate` 会保留原文件句柄。** 宿主机工具先复制、再就地截断，进程通常可以继续写入；两步之间写入的记录可能同时从归档和当前文件中丢失。需要保留完整文件日志时，使用上面的重开或停机轮转方式。
 
 持续跟读当前文件名时使用 `tail -F`。写入进程尚未重开时，新记录仍在改名后的文件中；排查轮转期间的记录时，也要查看那份归档。
