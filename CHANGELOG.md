@@ -3,6 +3,13 @@
 ## Unreleased
 
 
+## [0.76.2](https://github.com/xiangnan0811/xirang/compare/v0.76.1...v0.76.2) (2026-12-07)
+
+
+### 🐛 Bug Fixes
+
+* **backend:** 默认轮转 Core 文件日志 ([#783](https://github.com/xiangnan0811/xirang/issues/783)) ([0770712](https://github.com/xiangnan0811/xirang/commit/07707126928d55d813380a7776acb714e7be0f92))
+
 ## [0.76.1](https://github.com/xiangnan0811/xirang/compare/v0.76.0...v0.76.1) (2026-12-06)
 
 
