@@ -553,7 +553,8 @@ DB_TYPE=postgres DB_DSN='postgresql://user:pass@host:5432/xirang' \
 
 `/healthz` 仅表示后端能处理请求；`/readyz` 用 2 秒超时 Ping 数据库，不验证每个业务表、备份仓库、Worker 或第三方通道。入口脚本最多等待后端就绪约 30 秒再启动 Nginx，后端、定时任务进程或 Nginx 任一退出都会终止容器。容器显示 healthy 不能代替一次真实登录和所需业务路径验证。
 
-Compose 的 Docker `json-file` 日志限制为每文件 `10m`、最多 3 个，只约束容器标准输出。`/logs/xirang.log` 和 Nginx 日志没有内置轮转；需在宿主机另行安排轮转和空间监控。后端长期持有日志文件句柄，不会自动重新打开被重命名的文件，轮转方案须适配这一行为。日志文件打开失败时后端回退为仅标准输出并记录错误，不会因此拒绝启动。
+Compose 的 Docker `json-file` 按每文件 `10m`、最多 3 个文件轮转容器 stdout/stderr，可用 `docker compose logs` 查看。
+宿主机 `./logs` 挂载到容器 `/logs`，其中的 `xirang.log`、`nginx-access.log`、`nginx-error.log` 和 `nginx-asset-content.log` 由各进程直接写入，需要在宿主机单独安排轮转、保留期限和磁盘空间监控。
 
 ```bash
 # 容器状态
@@ -567,7 +568,7 @@ docker compose logs --tail=200 xirang
 
 # 持久化日志文件（Nginx 访问日志请求行会省略查询字符串）
 ls -lah ./logs
-tail -f ./logs/xirang.log
+tail -F ./logs/xirang.log
 # 宿主机就绪检查（Compose healthcheck 使用此端点，会 Ping 数据库）
 curl -fsS http://127.0.0.1:10761/readyz
 # 宿主机进程存活检查（不访问数据库）
@@ -586,6 +587,16 @@ docker exec -it xirang bash
 docker exec -it xirang sh -lc \
   "sqlite3 /data/xirang.db 'SELECT count(*) FROM tasks;'"
 ```
+
+### 轮转宿主机日志文件
+
+以下操作在包含 `docker-compose.yml` 和 `.env` 的部署目录执行。轮转文件时使用有权限操作 `./logs` 的宿主机账号，给归档使用不同于现有文件的名字。
+
+- **Nginx 可在线轮转。** 将 `nginx-access.log`、`nginx-error.log` 和 `nginx-asset-content.log` 中要轮转的文件改名，在原路径创建同名空文件，保留原文件的属主和权限。然后运行 `docker compose exec -T xirang nginx -s reopen`，让 Nginx 重新打开日志。仅改名会使 Nginx 继续写旧文件。可用一次 `/readyz` 请求确认新的 `nginx-access.log` 收到记录；错误日志和内容访问日志在有对应事件时才会增加。确认写入已切换后，再压缩或清理旧文件。
+- **Core 在维护窗口轮转。** 等待在途任务结束，用 `docker compose stop xirang` 停止服务，改名 `./logs/xirang.log`，再用 `docker compose start xirang` 启动。Core 会打开原路径并在文件缺失时创建它。这期间单容器服务会中断，启动后检查 `/readyz` 并确认新 `xirang.log` 有记录。Core 在运行期间一直持有原文件句柄，`nginx -s reopen` 只影响 Nginx。Core 打开日志文件失败时会记录错误并回退到 stdout。
+- **`copytruncate` 会保留原文件句柄。** 宿主机工具先复制、再就地截断，进程通常可以继续写入；两步之间写入的记录可能同时从归档和当前文件中丢失。需要保留完整文件日志时，使用上面的重开或停机轮转方式。
+
+持续跟读当前文件名时使用 `tail -F`。写入进程尚未重开时，新记录仍在改名后的文件中；排查轮转期间的记录时，也要查看那份归档。
 
 ## Prometheus `/metrics`
 
