@@ -3,6 +3,22 @@
 ## Unreleased
 
 
+## [0.76.2](https://github.com/xiangnan0811/xirang/compare/v0.76.1...v0.76.2) (2026-12-07)
+
+
+### 🐛 Bug Fixes
+
+* **backend:** 默认轮转 Core 文件日志 ([#783](https://github.com/xiangnan0811/xirang/issues/783)) ([0770712](https://github.com/xiangnan0811/xirang/commit/07707126928d55d813380a7776acb714e7be0f92))
+
+### Core 文件日志
+
+- 默认 All-in-One 部署自动轮转 `./logs/xirang.log`。下一条完整记录会让当前文件超过 10 MiB 时先归档，保留当前文件和最近两份受管归档。已有超限文件原样归档后随轮转淘汰，期间总占用可能超过 30 MiB。文件故障时仍可通过容器输出查看保留窗口内的日志。
+
+### 升级与回退
+
+- 更换 Core 镜像后生效。升级前，已用宿主机工具轮转默认 Core 文件的部署可设置 `LOG_FILE_ROTATION=off` 沿用原规则，或从外部规则移除 Core 文件。内置轮转需要独占、可读写的文件及支持硬链接的日志挂载。自定义路径继续追加，Nginx 与 Docker 日志各自沿用现有轮转策略。
+- 本次无数据库迁移。回退到旧镜像会恢复默认 Core 文件的持续追加；已有受管归档仍保留，继续使用时需恢复原有宿主机管理方式。
+
 ## [0.76.1](https://github.com/xiangnan0811/xirang/compare/v0.76.0...v0.76.1) (2026-12-06)
 
 
