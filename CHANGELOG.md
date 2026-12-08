@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+
+## [0.77.0](https://github.com/xiangnan0811/xirang/compare/v0.76.2...v0.77.0) (2026-12-08)
+
+
+### ✨ Features
+
+* **backup:** 简化恢复并支持跨节点启动 ([#785](https://github.com/xiangnan0811/xirang/issues/785)) ([099f853](https://github.com/xiangnan0811/xirang/commit/099f85343374a2af69abaddb76b3c6f6020100e9))
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 按 Escape 只关闭恢复验证弹窗 ([#787](https://github.com/xiangnan0811/xirang/issues/787)) ([ad9d4c6](https://github.com/xiangnan0811/xirang/commit/ad9d4c613515ad72bbc12bc62d61c45c0e7d520d))
+
 ### 备份与恢复
 
 - 重整备份概览、文件和恢复页，提供带文字的「恢复此版本」和「恢复所选」。受管 Rsync 恢复可按节点名称选择已登记的恢复位置，填写本次新建的目录。提交时系统自动规划和预检，验证一次后传输、校验并交付文件。刷新页面可继续查看已提交的作业，目标已有目录不会被覆盖。
@@ -11,7 +24,6 @@
 
 - 升级前排空并停止旧版 Core 写入者，保全数据库、配置、匹配密钥及备份仓库。新版 Core、内置前端和 Linux 目标端工具随同一镜像交付。SQLite 和 PostgreSQL 将应用迁移 104。升级前已有恢复作业保留，仍可通过原入口查看。
 - 已创建快捷恢复作业的数据库会拒绝迁移 104 的降级。回退时须保全新版数据，使用匹配的升级前备份恢复旧版环境。目标节点上已经交付的文件和已经启动的服务由运维者管理，不随数据库回退而撤销。
-
 
 ## [0.76.2](https://github.com/xiangnan0811/xirang/compare/v0.76.1...v0.76.2) (2026-12-07)
 
