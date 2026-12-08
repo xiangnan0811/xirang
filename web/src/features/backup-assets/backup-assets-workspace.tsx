@@ -18,6 +18,7 @@ import {
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import type { AuthContextValue } from "@/context/auth-context.shared";
+import { vetoGuidedStepUpEscape } from "@/context/guided-step-up-escape";
 import { getAuthSessionGeneration, type SessionExpiryReturn } from "@/lib/api/core";
 import type { AssetRef, CatalogProjection } from "@/types/domain";
 
@@ -864,7 +865,9 @@ export function BackupAssetsWorkspace({
           <DialogContent
             size="lg"
             className="flex max-h-[90dvh] flex-col"
-            onEscapeKeyDown={(event) => { if (guidedDispatchRef.current !== null) event.preventDefault(); }}
+            onEscapeKeyDown={(event) => {
+              if (!vetoGuidedStepUpEscape(event) && guidedDispatchRef.current !== null) event.preventDefault();
+            }}
             onInteractOutside={(event) => { if (guidedDispatchRef.current !== null) event.preventDefault(); }}
             onCloseAutoFocus={(event) => {
               event.preventDefault();

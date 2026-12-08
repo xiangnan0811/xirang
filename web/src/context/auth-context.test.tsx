@@ -9,6 +9,7 @@ import { saveStepUpProof } from "@/lib/step-up-storage";
 import { apiClient } from "@/lib/api/client";
 import { STEP_UP_ACTIONS, type StepUpAction, type StepUpProofResponse } from "@/lib/api/totp-api";
 import type { AuthContextValue, StepUpProofOptions } from "./auth-context.shared";
+import { vetoGuidedStepUpEscape } from "./guided-step-up-escape";
 import { AuthTransitionRejectedError, bumpAuthSessionGeneration, clearAuthTransitionBarrier, dismissTOTPActivationFailure, request } from "@/lib/api/core";
 import type { CronBackupStatus } from "@/lib/api/cron-backup-status";
 import type { BackupEntry } from "@/lib/api/system-api";
@@ -1017,6 +1018,91 @@ describe("AuthProvider intent-bound guided recovery step-up", () => {
 
     await expect(proof).rejects.toThrow(i18n.t("stepUp.loginRequired"));
     expect(sessionStorage.getItem("xirang-step-up-proofs-v2") ?? "").not.toContain("stale-guided-proof");
+  });
+
+  describe("Escape inside a guided prompt hosted by another dialog", () => {
+    // Stand-ins for document-capture Escape listeners that run before the prompt's own dismiss layer,
+    // like a host dialog whose layer handled the key instead of the prompt's.
+    const listeners: Array<(event: KeyboardEvent) => void> = [];
+    function onEscapeFirst(listener: (event: KeyboardEvent) => void) {
+      const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") listener(event); };
+      listeners.push(onKeyDown);
+      document.addEventListener("keydown", onKeyDown, true);
+    }
+    afterEach(() => {
+      for (const listener of listeners.splice(0)) document.removeEventListener("keydown", listener, true);
+    });
+
+    // Returned wrapped: an async function returning the pending proof itself would wait for it to settle.
+    async function openGuided(user: UserEvent, controller: AbortController) {
+      const proof = startProof(guided, { intentDigest: digestA, signal: controller.signal });
+      await user.click(await screen.findByLabelText("验证器验证码"));
+      return { proof };
+    }
+
+    it("cancels the pending guided prompt once with the Escape its host vetoed, then the host owns Escape again", async () => {
+      const user = userEvent.setup();
+      const hostVetoes: boolean[] = [];
+      onEscapeFirst((event) => hostVetoes.push(vetoGuidedStepUpEscape(event)));
+      renderSignedIn();
+      const controller = new AbortController();
+
+      const { proof } = await openGuided(user, controller);
+      await user.keyboard("{Escape}");
+
+      await expect(proof).rejects.toThrow(i18n.t("stepUp.cancelled"));
+      expect(hostVetoes).toEqual([true]);
+      expect(screen.queryByRole("dialog", { name: dialogName })).toBeNull();
+
+      // No guided proof pending: the host's next Escape is no longer vetoed.
+      const next = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      act(() => { document.body.dispatchEvent(next); });
+      expect(hostVetoes).toEqual([true, false]);
+      expect(next.defaultPrevented).toBe(false);
+      expect(requestStepUpProofMock).not.toHaveBeenCalled();
+    });
+
+    it("leaves an Escape another handler already prevented to that handler", async () => {
+      const user = userEvent.setup();
+      const hostVetoes: boolean[] = [];
+      const blocker = vi.fn((event: KeyboardEvent) => event.preventDefault());
+      onEscapeFirst(blocker);
+      onEscapeFirst((event) => hostVetoes.push(vetoGuidedStepUpEscape(event)));
+      renderSignedIn();
+      const controller = new AbortController();
+      const settled = vi.fn();
+
+      const { proof } = await openGuided(user, controller);
+      proof.then(settled, settled);
+      await user.keyboard("{Escape}");
+
+      expect(blocker).toHaveBeenCalledTimes(1);
+      expect(hostVetoes).toEqual([true]);
+      expect(screen.getByRole("dialog", { name: dialogName })).toBeInTheDocument();
+      await act(async () => { await Promise.resolve(); });
+      expect(settled).not.toHaveBeenCalled();
+
+      // Without other listeners, the prompt's own dismiss layer cancels it as before.
+      for (const listener of listeners.splice(0)) document.removeEventListener("keydown", listener, true);
+      await user.keyboard("{Escape}");
+      await expect(proof).rejects.toThrow(i18n.t("stepUp.cancelled"));
+      expect(screen.queryByRole("dialog", { name: dialogName })).toBeNull();
+    });
+
+    it("never vetoes Escape for a prompt that is not guided", async () => {
+      const user = userEvent.setup();
+      const hostVetoes: boolean[] = [];
+      onEscapeFirst((event) => hostVetoes.push(vetoGuidedStepUpEscape(event)));
+      renderSignedIn();
+
+      const legacy = startProof(STEP_UP_ACTIONS.assetRecover, { persist: false, reuseCached: false, signal: new AbortController().signal });
+      await user.click(await screen.findByLabelText("验证器验证码"));
+      await user.keyboard("{Escape}");
+
+      await expect(legacy).rejects.toThrow(i18n.t("stepUp.cancelled"));
+      expect(hostVetoes).toEqual([false]);
+      expect(screen.queryByRole("dialog", { name: dialogName })).toBeNull();
+    });
   });
 });
 

@@ -809,10 +809,19 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
   expect(calls).toEqual([]);
   await dialog.getByRole("button", { name: copy.form.submitFiles }).click();
   if (scenario === "canceling verification") {
+    const verification = page.getByRole("dialog", { name: en.stepUp.title });
     await expect(page.getByLabel(en.stepUp.codeLabel)).toBeFocused();
+    // One Escape cancels only the verification prompt; the restore form stays with its outcome.
     await page.keyboard.press("Escape");
+    await expect(verification).toBeHidden();
+    await expect(dialog).toBeVisible();
     await expect(dialog.getByText(copy.error.verification_incomplete)).toBeVisible();
     await expect.poll(() => dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+    expect(calls).toEqual(["plan", "preflight", "intent"]);
+    // A second, deliberate Escape dismisses the restore form and returns focus to its trigger.
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("button", { name: copy.restorePoint })).toBeFocused();
     expect(calls).toEqual(["plan", "preflight", "intent"]);
     return;
   }
