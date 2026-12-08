@@ -64,4 +64,10 @@ export type AuthContextValue = {
   clearStepUpProof: (action?: StepUpAction) => void;
 };
 
+/**
+ * Escape events a guided host vetoed itself (see `vetoGuidedStepUpEscape`), which the pending guided prompt
+ * may still cancel itself with; weak so no event outlives its dispatch.
+ */
+export const guidedStepUpEscapeVetoes = new WeakSet<Event>();
+
 export const AuthContext = createContext<AuthContextValue | null>(null);

@@ -13,6 +13,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "@/components/ui/input";
 import {
   AuthContext,
+  guidedStepUpEscapeVetoes,
   type AuthContextValue,
   type AuthRole,
   type StepUpProofOptions,
@@ -560,6 +561,14 @@ export function AuthProvider({ children }: PropsWithChildren) {
       }}>
         <DialogContent
           size="sm"
+          data-guided-step-up={stepUpIntentBound}
+          onKeyDown={({ key, nativeEvent }) => {
+            // A guided prompt's Escape no other handler claimed, or that only its host vetoed, still cancels it.
+            if (key === "Escape" && pendingStepUpRef.current?.intentDigest
+              && (!nativeEvent.defaultPrevented || guidedStepUpEscapeVetoes.has(nativeEvent))) {
+              closeStepUpDialog();
+            }
+          }}
           onCloseAutoFocus={(event) => {
             const target = closingStepUpFocusRef.current;
             closingStepUpFocusRef.current = null;
