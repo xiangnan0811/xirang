@@ -1,0 +1,208 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+
+	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/recovery"
+	"xirang/backend/internal/secure"
+)
+
+func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("DATA_ENCRYPTION_KEY", "FAKE_GUIDED_VIEW_KEY_FOR_TEST_ONLY")
+	secure.ResetForTesting()
+	t.Cleanup(secure.ResetForTesting)
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	// No source tables or private execution receipt column are needed for reads.
+	for _, statement := range []string{
+		`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id INTEGER, endpoint TEXT)`,
+		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT)`,
+		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id INTEGER, encrypted_destination TEXT, launch_manifest_digest TEXT, phase TEXT, published_at DATETIME, failure_code TEXT)`,
+	} {
+		if err := db.Exec(statement).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	planID, jobID, emptyPlan, legacyPlan := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32), strings.Repeat("d", 32)
+	for _, row := range []struct{ id, endpoint string }{{planID, recovery.GuidedPlanEndpoint}, {emptyPlan, recovery.GuidedPlanEndpoint}, {legacyPlan, "/api/v1/recovery-plans"}} {
+		if err := db.Exec("INSERT INTO backup_asset_recovery_plans VALUES (?, ?, ?)", row.id, 7, row.endpoint).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec("INSERT INTO backup_asset_recovery_jobs VALUES (?, ?, ?)", jobID, planID, string(recovery.JobStateNeedsAttention)).Error; err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := secure.EncryptString("restores/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO backup_asset_recovery_deliveries VALUES (?, ?, ?, ?, ?, ?, ?)", jobID, 7, ciphertext, strings.Repeat("e", 64), "failed", time.Now().UTC(), "launch_failed").Error; err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{contentAuthorizer: &runtimeContentAuthorizer{db: db}}
+	ctx := context.Background()
+	id, err := runtime.GetGuidedJob(ctx, 7, planID)
+	if err != nil || id == nil || *id != jobID {
+		t.Fatalf("job=%v err=%v", id, err)
+	}
+	id, err = runtime.GetGuidedJob(ctx, 7, emptyPlan)
+	if err != nil || id != nil {
+		t.Fatalf("empty job=%v err=%v", id, err)
+	}
+	for _, plan := range []string{planID, legacyPlan} {
+		owner := uint(8)
+		if plan == legacyPlan {
+			owner = 7
+		}
+		if _, err := runtime.GetGuidedJob(ctx, owner, plan); !errors.Is(err, backupasset.ErrNotFound) {
+			t.Fatalf("foreign/legacy job: %v", err)
+		}
+	}
+	view, err := runtime.GetGuidedDelivery(ctx, 7, jobID)
+	if err != nil || view.JobID != jobID || view.Destination != "restores/app" || view.Phase != "failed" || view.FailureCode != "launch_failed" || !view.FilesPublished || !view.StartRequested {
+		t.Fatalf("view=%+v err=%v", view, err)
+	}
+	encoded, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{ciphertext, strings.Repeat("e", 64), "receipt", "requester"} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("private data in projection: %s", encoded)
+		}
+	}
+	if _, err := runtime.GetGuidedDelivery(ctx, 8, jobID); !errors.Is(err, backupasset.ErrNotFound) {
+		t.Fatalf("foreign delivery: %v", err)
+	}
+	for _, change := range []struct{ column, value string }{{"phase", "private-phase"}, {"failure_code", "private-failure"}, {"encrypted_destination", "../escape"}} {
+		if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET "+change.column+" = ? WHERE job_id = ?", change.value, jobID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runtime.GetGuidedDelivery(ctx, 7, jobID); !errors.Is(err, recovery.ErrRecoveryAPIUnavailable) {
+			t.Fatalf("unsafe %s: %v", change.column, err)
+		}
+		if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET encrypted_destination = ?, phase = ?, failure_code = ? WHERE job_id = ?", ciphertext, "failed", "launch_failed", jobID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		jobState, phase, failure string
+		published                bool
+		wantPhase, wantFailure   string
+	}{
+		{"canceled", "awaiting_files", "", false, "failed", "unavailable"},
+		{"failed", "publishing", "", false, "unknown", "dispatch_unknown"},
+		{"needs_attention", "starting", "", true, "unknown", "dispatch_unknown"},
+		{"canceled", "checking", "", true, "unknown", "dispatch_unknown"},
+		{"failed", "published", "", true, "failed", "unavailable"},
+		{"running", "publishing", "", false, "publishing", ""},
+		{"succeeded", "succeeded", "", true, "succeeded", ""},
+	} {
+		var publishedAt any
+		if test.published {
+			publishedAt = time.Now().UTC()
+		}
+		if err := db.Exec("UPDATE backup_asset_recovery_jobs SET state = ? WHERE id = ?", test.jobState, jobID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET phase = ?, failure_code = ?, published_at = ? WHERE job_id = ?", test.phase, test.failure, publishedAt, jobID).Error; err != nil {
+			t.Fatal(err)
+		}
+		view, err := runtime.GetGuidedDelivery(ctx, 7, jobID)
+		if err != nil || view.Phase != test.wantPhase || view.FailureCode != test.wantFailure || view.FilesPublished != test.published {
+			t.Fatalf("state %s phase %s: view=%+v err=%v", test.jobState, test.phase, view, err)
+		}
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_jobs SET state = ? WHERE id = ?", "succeeded", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET phase = ? WHERE job_id = ?", "starting", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.GetGuidedDelivery(ctx, 7, jobID); !errors.Is(err, recovery.ErrRecoveryAPIUnavailable) {
+		t.Fatalf("inconsistent success: %v", err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := runtime.GetGuidedDelivery(cancelled, 7, jobID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled read: %v", err)
+	}
+}
+
+type guidedFacadeBackend struct {
+	result recovery.GuidedStartResult
+	err    error
+}
+
+func (backend *guidedFacadeBackend) ReplayAuthorization(context.Context, recovery.RecoveryAuthorizationRequest) (recovery.RecoveryAuthorizationResult, bool, error) {
+	return recovery.RecoveryAuthorizationResult{}, false, nil
+}
+func (backend *guidedFacadeBackend) Authorize(context.Context, recovery.RecoveryAuthorizationRequest) (recovery.RecoveryAuthorizationResult, error) {
+	return recovery.RecoveryAuthorizationResult{}, nil
+}
+func (backend *guidedFacadeBackend) GuidedStartIntentDigest(context.Context, recovery.GuidedStartRequest) (string, error) {
+	return "digest", backend.err
+}
+func (backend *guidedFacadeBackend) StartGuidedRecovery(context.Context, recovery.GuidedStartRequest) (recovery.GuidedStartResult, error) {
+	return backend.result, backend.err
+}
+
+func TestGuidedStartUsesAdmissionAndWakesOnlySuccessfulJob(t *testing.T) {
+	jobID := strings.Repeat("a", 32)
+	backend := &guidedFacadeBackend{result: recovery.GuidedStartResult{JobID: jobID}}
+	worker := &managedRecoveryWorker{wake: make(chan string, 1)}
+	publication := newManagedRecoveryPublication()
+	graph := &managedRecoveryGraph{admissionEnabled: true, authorization: backend, worker: worker}
+	if err := publication.publish(graph); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{recoveryAuthorization: &managedRecoveryAuthorizationFacade{publication: publication}}
+	request := recovery.GuidedStartRequest{}
+	if digest, err := runtime.GuidedStartIntentDigest(context.Background(), request); err != nil || digest != "digest" {
+		t.Fatalf("digest=%q err=%v", digest, err)
+	}
+	for _, replay := range []bool{false, true} {
+		backend.result.Replay = replay
+		if _, err := runtime.StartGuidedRecovery(context.Background(), request); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-worker.wake:
+			if got != jobID {
+				t.Fatalf("wake %q", got)
+			}
+		default:
+			t.Fatal("missing wake")
+		}
+	}
+	backend.err = errors.New("failed")
+	if _, err := runtime.StartGuidedRecovery(context.Background(), request); err == nil {
+		t.Fatal("expected failure")
+	}
+	select {
+	case <-worker.wake:
+		t.Fatal("woke failed start")
+	default:
+	}
+	publication.unpublish()
+	if _, err := runtime.StartGuidedRecovery(context.Background(), request); !errors.Is(err, recovery.ErrRecoveryPlanUnavailable) {
+		t.Fatalf("unpublished: %v", err)
+	}
+}

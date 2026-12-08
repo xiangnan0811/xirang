@@ -706,9 +706,9 @@ export async function waitForFontsAndFiniteTransitions(page: Page, theme: "light
       return false;
     }
     flushSurfaceStyles();
-    const pending = finiteMotionPending();
-    if (pending.length > 0) {
-      await Promise.all(pending.map((animation) => animation.finished.catch(() => undefined)));
+    if (finiteMotionPending().length > 0) {
+      // A style flush can retire these transition objects before their finished promises settle.
+      // Let the next poll read the current animations instead of blocking on the old objects.
       return false;
     }
     const probe = document.createElement("span");

@@ -1,0 +1,404 @@
+package runtime
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path"
+	"reflect"
+	"strings"
+	"unicode/utf8"
+
+	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/catalog"
+	"xirang/backend/internal/backupasset/content"
+	"xirang/backend/internal/backupasset/recovery"
+	"xirang/backend/internal/backupasset/recoverylaunch"
+	"xirang/backend/internal/model"
+
+	"gorm.io/gorm"
+)
+
+// GuidedRecoveryDeliveryView contains only the owner-visible durable outcome.
+type GuidedRecoveryDeliveryView struct {
+	SchemaVersion  int    `json:"schema_version"`
+	JobID          string `json:"job_id"`
+	Phase          string `json:"phase"`
+	Destination    string `json:"destination"`
+	FailureCode    string `json:"failure_code,omitempty"`
+	FilesPublished bool   `json:"files_published"`
+	StartRequested bool   `json:"start_requested"`
+}
+
+func (runtime *Runtime) ResolveGuidedWholePointEntryIDs(ctx context.Context, scope catalog.AuthorizationScope, repositoryID, pointID, generationID string) ([]string, error) {
+	if runtime == nil || runtime.foundation == nil || runtime.catalogService == nil {
+		return nil, guidedLaunchUnavailable()
+	}
+	config, err := runtime.foundation.RecoveryConfig()
+	if err != nil || !config.Enabled || config.MaxSelectionItems <= 0 {
+		return nil, guidedLaunchUnavailable()
+	}
+	return ResolveGuidedWholePointEntryIDs(ctx, runtime.catalogService, scope, repositoryID, pointID, generationID, min(config.MaxSelectionItems, recovery.MaxRecoverySelectionItems))
+}
+
+// guidedPlanSnapshot is private: its source binding must never be exposed in an API.
+type guidedPlanSnapshot struct {
+	plan  model.BackupAssetRecoveryPlan
+	items []model.BackupAssetRecoveryPlanItem
+}
+
+func loadGuidedPlanSnapshot(ctx context.Context, db *gorm.DB, requesterID uint, planID string) (guidedPlanSnapshot, error) {
+	var snapshot guidedPlanSnapshot
+	if requesterID == 0 || backupasset.ValidateOpaqueID(planID) != nil {
+		return snapshot, backupasset.ErrNotFound
+	}
+	validator, err := recovery.NewSourceValidator(db)
+	if err != nil {
+		return snapshot, guidedLaunchUnavailable()
+	}
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Select("id", "requester_id", "endpoint", "repository_id", "recovery_point_id", "catalog_generation_id", "source_revision_digest", "source_revision_kind", "immutable_locator_digest", "immutable_manifest_digest", "observation_fingerprint", "observed_at", "encrypted_source_locator", "selection_digest", "binding_digest", "target_mode", "conflict_policy", "state", "transition_revision").
+			Where("id = ? AND requester_id = ? AND endpoint = ?", planID, requesterID, recovery.GuidedPlanEndpoint).Limit(1).Find(&snapshot.plan)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return backupasset.ErrNotFound
+		}
+		if snapshot.plan.TargetMode != string(recovery.TargetModeIsolated) || snapshot.plan.ConflictPolicy != string(recovery.ConflictFailOnConflict) || !validRecoveryDowngradeDigest(snapshot.plan.BindingDigest) {
+			return recovery.ErrRecoverySourceChanged
+		}
+		result = tx.Select("id", "plan_id", "ordinal", "recovery_point_id", "catalog_generation_id", "entry_id", "entry_type", "source_fingerprint", "relative_path_digest").Where("plan_id = ?", planID).Order("ordinal ASC").Limit(recovery.MaxRecoverySelectionItems + 1).Find(&snapshot.items)
+		if result.Error != nil {
+			return result.Error
+		}
+		if len(snapshot.items) == 0 || len(snapshot.items) > recovery.MaxRecoverySelectionItems {
+			return recovery.ErrRecoverySourceChanged
+		}
+		for i, item := range snapshot.items {
+			if item.Ordinal != i || item.PlanID != planID || item.RecoveryPointID != snapshot.plan.RecoveryPointID || item.CatalogGenerationID != snapshot.plan.CatalogGenerationID || backupasset.ValidateAssetRef(backupasset.AssetRef{RecoveryPointID: item.RecoveryPointID, EntryID: item.EntryID}) != nil {
+				return recovery.ErrRecoverySourceChanged
+			}
+		}
+		return validator.RevalidatePlanTx(ctx, tx, snapshot.plan)
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		if ctx.Err() != nil {
+			return guidedPlanSnapshot{}, ctx.Err()
+		}
+		if errors.Is(err, backupasset.ErrNotFound) {
+			return guidedPlanSnapshot{}, backupasset.ErrNotFound
+		}
+		if errors.Is(err, recovery.ErrRecoverySourceChanged) || errors.Is(err, recovery.ErrInvalidExactSelection) {
+			return guidedPlanSnapshot{}, recovery.ErrRecoverySourceChanged
+		}
+		return guidedPlanSnapshot{}, guidedLaunchUnavailable()
+	}
+	return snapshot, nil
+}
+
+// PlanLaunchDigest is an internal authorization input; it never belongs in a response.
+func (runtime *Runtime) PlanLaunchDigest(ctx context.Context, actor content.DeliveryActor, session content.DeliverySession, planID string) (string, error) {
+	ctx = nonNilRecoveryRuntimeContext(ctx)
+	if runtime == nil || runtime.contentAuthorizer == nil || runtime.contentAuthorizer.db == nil || runtime.contentSession == nil {
+		return "", guidedLaunchUnavailable()
+	}
+	if actor.UserID == 0 || actor.Role != "admin" || session.UserID != actor.UserID || session.Role != actor.Role || runtime.contentSession.Validate(ctx, session) != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", backupasset.ErrForbidden
+	}
+	if runtime.foundation == nil {
+		return "", guidedLaunchUnavailable()
+	}
+	config, err := runtime.foundation.RecoveryConfig()
+	if err != nil || !config.Enabled || config.MaxSelectionItems <= 0 {
+		return "", guidedLaunchUnavailable()
+	}
+	return planLaunchDigest(ctx, runtime.contentAuthorizer.db, actor, session, planID,
+		min(config.MaxSelectionItems, recovery.MaxRecoverySelectionItems), runtime.DetectGuidedRecoveryLaunch)
+}
+
+func planLaunchDigest(ctx context.Context, db *gorm.DB, actor content.DeliveryActor, session content.DeliverySession, planID string, maxItems int,
+	detect func(context.Context, content.DeliveryActor, content.DeliverySession, string, string, string, []string) (GuidedRecoveryLaunchDetection, error),
+) (string, error) {
+	before, err := loadGuidedPlanSnapshot(ctx, db, actor.UserID, planID)
+	if err != nil {
+		return "", err
+	}
+	validator, err := recovery.NewSourceValidator(db)
+	if err != nil {
+		return "", guidedLaunchUnavailable()
+	}
+	ids, err := guidedFrozenSelectionRoots(ctx, db, before)
+	if err != nil {
+		return "", err
+	}
+	refs := make([]backupasset.AssetRef, len(ids))
+	for i, id := range ids {
+		refs[i] = backupasset.AssetRef{RecoveryPointID: before.plan.RecoveryPointID, EntryID: id}
+	}
+	checkSelection := func() error {
+		selection, err := validator.FreezeSelection(ctx, recovery.SourceSelectionRequest{
+			RepositoryID: before.plan.RepositoryID, RecoveryPointID: before.plan.RecoveryPointID,
+			CatalogGenerationID: before.plan.CatalogGenerationID, AssetRefs: refs,
+			MaxItems: maxItems, TargetMode: recovery.TargetModeIsolated,
+		})
+		if err != nil {
+			return guidedLaunchError(ctx, err)
+		}
+		if selection.Validate() != nil || selection.SelectionDigest != before.plan.SelectionDigest || selection.SourceRevisionDigest != before.plan.SourceRevisionDigest || len(selection.AssetRefs) != len(before.items) {
+			return recovery.ErrRecoverySourceChanged
+		}
+		return nil
+	}
+	if err := checkSelection(); err != nil {
+		return "", err
+	}
+	detection, err := detect(ctx, actor, session, before.plan.RepositoryID, before.plan.RecoveryPointID, before.plan.CatalogGenerationID, ids)
+	if err != nil {
+		return "", err
+	}
+	if detection.Status != recoverylaunch.Supported || !validRecoveryDowngradeDigest(detection.ManifestDigest) {
+		return "", backupasset.ErrConflict
+	}
+	if err := checkSelection(); err != nil {
+		return "", err
+	}
+	after, err := loadGuidedPlanSnapshot(ctx, db, actor.UserID, planID)
+	if err != nil {
+		return "", err
+	}
+	if !reflect.DeepEqual(before, after) {
+		return "", recovery.ErrRecoverySourceChanged
+	}
+	return detection.ManifestDigest, nil
+}
+
+// guidedFrozenSelectionRoots reconstructs disjoint explicit roots from the
+// frozen inventory. The subsequent freezer and plan validation prove that
+// their closure still matches every frozen item and its source facts.
+func guidedFrozenSelectionRoots(ctx context.Context, db *gorm.DB, snapshot guidedPlanSnapshot) ([]string, error) {
+	entryIDs := make([]string, len(snapshot.items))
+	for i, item := range snapshot.items {
+		entryIDs[i] = item.EntryID
+	}
+	var rows []struct {
+		EntryID       string
+		ParentEntryID *string
+		EntryType     string
+	}
+	result := db.WithContext(ctx).Table("catalog_entries").Select("entry_id, parent_entry_id, entry_type").
+		Where("generation_id = ? AND recovery_point_id = ? AND entry_id IN ?", snapshot.plan.CatalogGenerationID, snapshot.plan.RecoveryPointID, entryIDs).Find(&rows)
+	if result.Error != nil {
+		return nil, guidedLaunchError(ctx, result.Error)
+	}
+	if len(rows) != len(snapshot.items) {
+		return nil, recovery.ErrRecoverySourceChanged
+	}
+	directories := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if row.EntryType == string(backupasset.CatalogEntryDirectory) {
+			directories[row.EntryID] = true
+		}
+	}
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if row.ParentEntryID == nil || !directories[*row.ParentEntryID] {
+			ids = append(ids, row.EntryID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, recovery.ErrRecoverySourceChanged
+	}
+	return ids, nil
+}
+
+type guidedAuthorizationBackend interface {
+	GuidedStartIntentDigest(context.Context, recovery.GuidedStartRequest) (string, error)
+	StartGuidedRecovery(context.Context, recovery.GuidedStartRequest) (recovery.GuidedStartResult, error)
+}
+
+func (runtime *Runtime) LookupGuidedStartReplay(ctx context.Context, request recovery.GuidedStartRequest, start bool) (recovery.GuidedStartResult, bool, error) {
+	if runtime == nil || runtime.recoveryAuthorization == nil || runtime.recoveryAuthorization.publication == nil {
+		return recovery.GuidedStartResult{}, false, recovery.ErrRecoveryPlanUnavailable
+	}
+	graph, release, ok := runtime.recoveryAuthorization.publication.acquireAdmission()
+	if !ok {
+		return recovery.GuidedStartResult{}, false, recovery.ErrRecoveryPlanUnavailable
+	}
+	defer release()
+	backend, ok := graph.authorization.(interface {
+		LookupGuidedStartReplay(context.Context, recovery.GuidedStartRequest, bool) (recovery.GuidedStartResult, bool, error)
+	})
+	if !ok || backend == nil {
+		return recovery.GuidedStartResult{}, false, recovery.ErrRecoveryPlanUnavailable
+	}
+	return backend.LookupGuidedStartReplay(ctx, request, start)
+}
+
+func (runtime *Runtime) GuidedStartIntentDigest(ctx context.Context, request recovery.GuidedStartRequest) (string, error) {
+	if runtime == nil || runtime.recoveryAuthorization == nil || runtime.recoveryAuthorization.publication == nil {
+		return "", recovery.ErrRecoveryPlanUnavailable
+	}
+	graph, release, ok := runtime.recoveryAuthorization.publication.acquireAdmission()
+	if !ok {
+		return "", recovery.ErrRecoveryPlanUnavailable
+	}
+	defer release()
+	backend, ok := graph.authorization.(guidedAuthorizationBackend)
+	if !ok || backend == nil {
+		return "", recovery.ErrRecoveryPlanUnavailable
+	}
+	return backend.GuidedStartIntentDigest(ctx, request)
+}
+
+func (runtime *Runtime) StartGuidedRecovery(ctx context.Context, request recovery.GuidedStartRequest) (recovery.GuidedStartResult, error) {
+	if runtime == nil || runtime.recoveryAuthorization == nil || runtime.recoveryAuthorization.publication == nil {
+		return recovery.GuidedStartResult{}, recovery.ErrRecoveryPlanUnavailable
+	}
+	graph, release, ok := runtime.recoveryAuthorization.publication.acquireAdmission()
+	if !ok {
+		return recovery.GuidedStartResult{}, recovery.ErrRecoveryPlanUnavailable
+	}
+	defer release()
+	backend, ok := graph.authorization.(guidedAuthorizationBackend)
+	if !ok || backend == nil {
+		return recovery.GuidedStartResult{}, recovery.ErrRecoveryPlanUnavailable
+	}
+	result, err := backend.StartGuidedRecovery(ctx, request)
+	if err == nil && result.JobID != "" && graph.worker != nil {
+		graph.worker.TryWake(result.JobID)
+	}
+	return result, err
+}
+
+func (runtime *Runtime) guidedReadDB() *gorm.DB {
+	if runtime == nil || runtime.contentAuthorizer == nil {
+		return nil
+	}
+	return runtime.contentAuthorizer.db
+}
+
+func guidedReadError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, backupasset.ErrNotFound) {
+		return backupasset.ErrNotFound
+	}
+	return recovery.ErrRecoveryAPIUnavailable
+}
+
+// GetGuidedJob uses only durable owner-scoped rows, even if the source is gone.
+func (runtime *Runtime) GetGuidedJob(ctx context.Context, requesterID uint, planID string) (*string, error) {
+	ctx = nonNilRecoveryRuntimeContext(ctx)
+	db := runtime.guidedReadDB()
+	if db == nil {
+		return nil, recovery.ErrRecoveryAPIUnavailable
+	}
+	if requesterID == 0 || backupasset.ValidateOpaqueID(planID) != nil {
+		return nil, backupasset.ErrNotFound
+	}
+	var row struct {
+		ID    string
+		JobID *string
+	}
+	result := db.WithContext(ctx).Table("backup_asset_recovery_plans AS p").Select("p.id, j.id AS job_id").Joins("LEFT JOIN backup_asset_recovery_jobs AS j ON j.plan_id = p.id").Where("p.id = ? AND p.requester_id = ? AND p.endpoint = ?", planID, requesterID, recovery.GuidedPlanEndpoint).Limit(1).Scan(&row)
+	if result.Error != nil {
+		return nil, guidedReadError(ctx, result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return nil, backupasset.ErrNotFound
+	}
+	if row.JobID != nil && backupasset.ValidateOpaqueID(*row.JobID) != nil {
+		return nil, recovery.ErrRecoveryAPIUnavailable
+	}
+	return row.JobID, nil
+}
+
+func validGuidedDestination(value string) bool {
+	if value == "" || len(value) > 4096 || !utf8.ValidString(value) || strings.ContainsAny(value, "\\\x00") || strings.HasPrefix(value, "/") || path.Clean(value) != value || value == "." || value == ".." || strings.HasPrefix(value, "../") {
+		return false
+	}
+	if len(value) >= 2 && value[1] == ':' {
+		drive := value[0]
+		if drive >= 'a' && drive <= 'z' || drive >= 'A' && drive <= 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+// GetGuidedDelivery reads the encrypted destination through its model hook and
+// selects only the fields needed for the public projection.
+func (runtime *Runtime) GetGuidedDelivery(ctx context.Context, requesterID uint, jobID string) (GuidedRecoveryDeliveryView, error) {
+	ctx = nonNilRecoveryRuntimeContext(ctx)
+	db := runtime.guidedReadDB()
+	if db == nil {
+		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+	}
+	if requesterID == 0 || backupasset.ValidateOpaqueID(jobID) != nil {
+		return GuidedRecoveryDeliveryView{}, backupasset.ErrNotFound
+	}
+	var row struct {
+		model.BackupAssetRecoveryDelivery `gorm:"embedded"`
+		JobState                          string `gorm:"column:job_state"`
+	}
+	result := db.WithContext(ctx).Model(&model.BackupAssetRecoveryDelivery{}).
+		Select("backup_asset_recovery_deliveries.job_id", "backup_asset_recovery_deliveries.encrypted_destination", "backup_asset_recovery_deliveries.launch_manifest_digest", "backup_asset_recovery_deliveries.phase", "backup_asset_recovery_deliveries.published_at", "backup_asset_recovery_deliveries.failure_code", "j.state AS job_state").
+		Joins("JOIN backup_asset_recovery_jobs AS j ON j.id = backup_asset_recovery_deliveries.job_id").
+		Joins("JOIN backup_asset_recovery_plans AS p ON p.id = j.plan_id").
+		Where("backup_asset_recovery_deliveries.job_id = ? AND backup_asset_recovery_deliveries.requester_id = ? AND p.requester_id = ? AND p.endpoint = ?", jobID, requesterID, requesterID, recovery.GuidedPlanEndpoint).Limit(1).Scan(&row)
+	if result.Error != nil {
+		return GuidedRecoveryDeliveryView{}, guidedReadError(ctx, result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return GuidedRecoveryDeliveryView{}, backupasset.ErrNotFound
+	}
+	delivery := &row.BackupAssetRecoveryDelivery
+	if err := delivery.AfterFind(db); err != nil {
+		return GuidedRecoveryDeliveryView{}, guidedReadError(ctx, err)
+	}
+	switch delivery.Phase {
+	case "awaiting_files", "publishing", "published", "starting", "checking", "succeeded", "failed", "unknown":
+	default:
+		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+	}
+	switch delivery.FailureCode {
+	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space":
+	default:
+		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+	}
+	if !validGuidedDestination(delivery.EncryptedDestination) || (delivery.LaunchManifestDigest != "" && !validRecoveryDowngradeDigest(delivery.LaunchManifestDigest)) {
+		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+	}
+	state := recovery.JobState(row.JobState)
+	if !state.Valid() || state == recovery.JobStateDegraded || (state == recovery.JobStateSucceeded) != (delivery.Phase == "succeeded") {
+		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+	}
+	published := delivery.PublishedAt != nil
+	switch delivery.Phase {
+	case "awaiting_files", "publishing":
+		if published {
+			return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+		}
+	case "published", "starting", "checking", "succeeded":
+		if !published {
+			return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+		}
+	}
+	if (delivery.Phase == "starting" || delivery.Phase == "checking") && delivery.LaunchManifestDigest == "" {
+		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+	}
+	if state == recovery.JobStateCanceled || state == recovery.JobStateFailed || state == recovery.JobStateNeedsAttention {
+		switch delivery.Phase {
+		case "awaiting_files", "published":
+			delivery.Phase, delivery.FailureCode = "failed", "unavailable"
+		case "publishing", "starting", "checking":
+			delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
+		}
+	}
+	return GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != ""}, nil
+}

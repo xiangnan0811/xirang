@@ -20,6 +20,7 @@ type RecoveryApplicationPlanRequest struct {
 
 type RecoveryApplicationPlanSnapshot struct {
 	PlanID             string
+	Endpoint           string
 	RequesterID        uint
 	TransitionRevision uint64
 	BindingDigest      string
@@ -120,7 +121,7 @@ func (authority *recoveryApplicationPlanAuthority) LoadRecoveryApplicationPlan(
 			return active.Error
 		}
 		snapshot = RecoveryApplicationPlanSnapshot{
-			PlanID: plan.ID, RequesterID: plan.RequesterID, TransitionRevision: plan.TransitionRevision,
+			PlanID: plan.ID, Endpoint: plan.Endpoint, RequesterID: plan.RequesterID, TransitionRevision: plan.TransitionRevision,
 			BindingDigest: plan.BindingDigest, Selection: selection, Target: target,
 			ConflictPolicy: ConflictPolicy(plan.ConflictPolicy), OperationSetDigest: plan.OperationSetDigest,
 			DeleteSetDigest: plan.DeleteSetDigest, CapabilityRevision: plan.CapabilityRevision,

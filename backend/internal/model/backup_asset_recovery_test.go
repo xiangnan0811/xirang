@@ -11,13 +11,14 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestBackupAssetRecoveryModelsUseExactTwelveTables(t *testing.T) {
+func TestBackupAssetRecoveryModelsUseExactThirteenTables(t *testing.T) {
 	models := []interface{ TableName() string }{
 		BackupAssetRecoveryPlan{},
 		BackupAssetRecoveryPlanItem{},
 		BackupAssetRecoveryPreflight{},
 		BackupAssetRecoveryGrant{},
 		BackupAssetRecoveryJob{},
+		BackupAssetRecoveryDelivery{},
 		BackupAssetRecoveryJobItem{},
 		BackupAssetRecoveryAttempt{},
 		BackupAssetRecoveryCheckpoint{},
@@ -32,6 +33,7 @@ func TestBackupAssetRecoveryModelsUseExactTwelveTables(t *testing.T) {
 		"backup_asset_recovery_preflights",
 		"backup_asset_recovery_grants",
 		"backup_asset_recovery_jobs",
+		"backup_asset_recovery_deliveries",
 		"backup_asset_recovery_job_items",
 		"backup_asset_recovery_attempts",
 		"backup_asset_recovery_checkpoints",
@@ -535,6 +537,8 @@ func TestBackupAssetRecoverySensitiveFieldsEncryptAndStayOutOfJSON(t *testing.T)
 		{model: &BackupAssetRecoveryPlan{}, field: "EncryptedOverrideReason"},
 		{model: &BackupAssetRecoveryGrant{}, field: "EncryptedReason"},
 		{model: &BackupAssetRecoveryJob{}, field: "EncryptedWorkspaceRelativeLocator"},
+		{model: &BackupAssetRecoveryDelivery{}, field: "EncryptedDestination"},
+		{model: &BackupAssetRecoveryDelivery{}, field: "EncryptedExecutionReceipts"},
 		{model: &BackupAssetRecoveryResult{}, field: "EncryptedRelativeLocator"},
 	}
 

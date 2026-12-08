@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import i18n from "@/i18n";
+
 import type {
   RecoveryJob,
   RecoveryJobItem,
@@ -191,5 +193,46 @@ describe("RecoveryJobPanel", () => {
     );
     expect(screen.queryByRole("button", { name: /Download result|下载结果/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Retain results|延长结果保留/ })).not.toBeInTheDocument();
+  });
+
+  it("reports known job progress from persisted counts without a derived percentage", () => {
+    const progress = {
+      totalItems: 60,
+      completedItems: 30,
+      succeededItems: 28,
+      skippedItems: 2,
+      failedItems: 0,
+      bytesWritten: 2800,
+    };
+    render(
+      <RecoveryJobPanel
+        job={job({ outcome: "running", failureCategory: null, resultSet: null, progress })}
+        itemPage={null}
+        resultPage={null}
+        onLoadItems={vi.fn()}
+        onLoadResults={vi.fn()}
+        onDownloadResult={vi.fn()}
+        onRetainResults={vi.fn()}
+        onCleanupResults={vi.fn()}
+      />,
+    );
+
+    const bar = screen.getByRole("progressbar", { name: i18n.t("backupAssets.recovery.job.progress") });
+    expect(bar).toHaveAttribute("aria-valuenow", "30");
+    expect(bar).toHaveAttribute("aria-valuemax", "60");
+    expect(bar).toHaveAttribute(
+      "aria-valuetext",
+      i18n.t("backupAssets.recovery.job.itemsProcessed", { completed: 30, total: 60 }),
+    );
+    const summary = screen.getByTestId("recovery-job-progress");
+    expect(summary.textContent).not.toMatch(/%/);
+    const pending = within(summary).getByText(i18n.t("backupAssets.recovery.job.itemOutcome.pending")).closest("div");
+    expect(within(pending!).getByRole("definition")).toHaveTextContent("30");
+
+    // The isolated workspace keeps an explicit expiry before any result set is published.
+    expect(screen.getByTestId("recovery-job-deadline").querySelector("time"))
+      .toHaveAttribute("datetime", "2026-08-16T13:00:00Z");
+    expect(screen.queryByTestId("recovery-result-deadline")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Download result|下载结果/ })).not.toBeInTheDocument();
   });
 });

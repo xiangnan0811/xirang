@@ -467,6 +467,16 @@ describe("backup assets route state", () => {
     });
   });
 
+  it("reattaches a guided restore from its opaque plan handle only", () => {
+    const planId = "d".repeat(32);
+    const href = `/app/backups/recovery?planId=${planId}&guided=1`;
+    const state = expectValid("/app/backups/recovery", `?planId=${planId}&guided=1`);
+    expect(state).toMatchObject({ planId, guided: true });
+    expect(serializeBackupAssetsRoute(state)).toBe(href);
+    expect(parseBackupAssetsRoute("/app/backups/recovery", "?guided=1").status).toBe("invalid");
+    expect(parseBackupAssetsRoute("/app/backups/recovery", `?planId=${planId}&guided=1&destination=private`).status).toBe("invalid");
+  });
+
   it("builds a task-context compatibility link without legacy snapshot or path state", () => {
     const href = backupAssetsTaskContextHref(101);
 

@@ -1,0 +1,410 @@
+// Package recoveryhelpertransport stages the packaged Linux helper over an
+// already authenticated, dedicated SSH connection. It does not authorize a
+// recovery operation or establish an SSH connection.
+package recoveryhelpertransport
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+
+	"xirang/backend/internal/backupasset/recoveryhelperartifact"
+)
+
+var (
+	// ErrNotStarted means this invocation did not attempt to start the helper.
+	ErrNotStarted = errors.New("recovery helper not started")
+	// ErrUnknown means a helper exec request may have reached the target but a
+	// successful, complete response and exit were not both observed.
+	ErrUnknown     = errors.New("recovery helper outcome unknown")
+	ErrUnsupported = errors.New("recovery helper target unsupported")
+	ErrUnavailable = errors.New("recovery helper transport unavailable")
+)
+
+const maxProbeStderr = 4096
+
+type artifact struct {
+	io.ReadCloser
+	size   int64
+	digest [sha256.Size]byte
+}
+
+type artifactOpener func(recoveryhelperartifact.Architecture) (*artifact, error)
+
+func packagedArtifact(arch recoveryhelperartifact.Architecture) (*artifact, error) {
+	file, err := recoveryhelperartifact.Open(arch)
+	if err != nil {
+		return nil, err
+	}
+	return &artifact{ReadCloser: file, size: file.Size, digest: file.SHA256}, nil
+}
+
+// Staged owns one verified helper for one authorized Recovery claim. Runs are
+// serialized. The caller must use a dedicated client and contexts with bounded
+// deadlines: cancellation closes that SSH connection to join outstanding I/O.
+// Close removes only the recorded objects after known-complete runs. An
+// uncertain run invalidates the instance and deliberately leaves them in place.
+// The authenticated target principal and administrators are trusted; this is
+// not protection from malicious code running as that principal or as root.
+type Staged struct {
+	client    *ssh.Client
+	sftp      *sftp.Client
+	gate      chan struct{}
+	jobID     string
+	uid       uint32
+	parents   []observedPath
+	directory observedPath
+	binary    observedPath
+	size      int64
+	digest    [sha256.Size]byte
+	unsafe    bool
+	closed    bool
+}
+
+type fileIdentity struct {
+	device, inode uint64
+	mode          uint32
+	uid, gid      uint32
+	links         uint64
+	size          int64
+	times         string
+}
+
+type observedPath struct {
+	name string
+	id   fileIdentity
+}
+
+func (id fileIdentity) sameObject(other fileIdentity) bool {
+	return id.device == other.device && id.inode == other.inode && id.mode == other.mode && id.uid == other.uid && id.gid == other.gid
+}
+func (id fileIdentity) sameFile(other fileIdentity) bool {
+	return id.sameObject(other) && id.links == other.links && id.size == other.size && id.times == other.times
+}
+
+// Stage accepts ownership of client, including closing it on failure or Close.
+// The first frame must already have been prepared before staging. No helper
+// process is started here; caller authorization and the job lease must already
+// have been established before calling it.
+func Stage(ctx context.Context, client *ssh.Client, first Frame) (*Staged, error) {
+	return stage(ctx, client, first, packagedArtifact)
+}
+
+func boundedContext(ctx context.Context) bool {
+	if ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	_, ok := ctx.Deadline()
+	return ok
+}
+
+// watchTransport interrupts potentially blocked SFTP operations. Stopping the
+// watcher joins it before the caller may reuse the connection.
+func watchTransport(ctx context.Context, client *ssh.Client) func() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-ctx.Done():
+			_ = client.Close()
+		case <-stop:
+		}
+	}()
+	return func() { close(stop); <-done }
+}
+
+func stage(ctx context.Context, client *ssh.Client, first Frame, open artifactOpener) (result *Staged, resultErr error) {
+	if client == nil || open == nil || len(first.payload) == 0 || first.used == nil || first.used.Load() || !boundedContext(ctx) {
+		if client != nil {
+			_ = client.Close()
+		}
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	stop := watchTransport(ctx, client)
+	defer stop()
+	st := &Staged{client: client, gate: make(chan struct{}, 1), jobID: first.jobID}
+	st.gate <- struct{}{}
+	defer func() {
+		if resultErr != nil {
+			// Only known identities in a still-verified private directory are
+			// eligible; an observation failure or cancellation leaves them alone.
+			if !st.unsafe && ctx.Err() == nil && st.sftp != nil && st.directory.name != "" {
+				_ = st.removeKnown(ctx, st.binary.name != "")
+			}
+			if st.sftp != nil {
+				_ = st.sftp.Close()
+			}
+			_ = client.Close()
+		}
+	}()
+
+	linux := runFixed(ctx, client, "uname -s", nil, 64, maxProbeStderr)
+	if linux.err != nil || !linux.exited || linux.status != 0 {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	if string(linux.output) != "Linux\n" && string(linux.output) != "Linux" {
+		return nil, errors.Join(ErrNotStarted, ErrUnsupported)
+	}
+	machine := runFixed(ctx, client, "uname -m", nil, recoveryhelperartifact.MaxUnameBytes, maxProbeStderr)
+	if machine.err != nil || !machine.exited || machine.status != 0 {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	arch, err := recoveryhelperartifact.DecodeUname(string(machine.output))
+	if err != nil {
+		return nil, errors.Join(ErrNotStarted, ErrUnsupported)
+	}
+	payload, err := open(arch)
+	if err != nil || payload == nil {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	defer func() { _ = payload.Close() }()
+	if payload.size <= 0 || payload.size > recoveryhelperartifact.MaxSize {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	st.size, st.digest = payload.size, payload.digest
+
+	user := runFixed(ctx, client, "id -u", nil, 11, maxProbeStderr)
+	if user.err != nil || !user.exited || user.status != 0 {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	uidText := strings.TrimSuffix(string(user.output), "\n")
+	uid, err := strconv.ParseUint(uidText, 10, 32)
+	if err != nil || strconv.FormatUint(uid, 10) != uidText {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	st.uid = uint32(uid)
+	home := runFixed(ctx, client, `printf '%s' "$HOME"`, nil, 4096, maxProbeStderr)
+	if home.err != nil || !home.exited || home.status != 0 {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	homePath := string(home.output)
+	if !path.IsAbs(homePath) || homePath == "/" || path.Clean(homePath) != homePath || strings.ContainsAny(homePath, "\x00\r\n") {
+		return nil, errors.Join(ErrNotStarted, ErrUnsupported)
+	}
+	st.sftp, err = sftp.NewClient(client)
+	if err != nil {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+
+	prefixes := []string{"/"}
+	current := ""
+	for _, component := range strings.Split(strings.TrimPrefix(homePath, "/"), "/") {
+		current = path.Join(current, "/", component)
+		prefixes = append(prefixes, current)
+	}
+	for _, prefix := range prefixes {
+		id, observeErr := st.observe(ctx, prefix)
+		if observeErr != nil || !isDirectory(id) || (id.uid != 0 && id.uid != st.uid) || id.mode&0022 != 0 {
+			return nil, errors.Join(ErrNotStarted, ErrUnsupported)
+		}
+		st.parents = append(st.parents, observedPath{prefix, id})
+	}
+	if st.parents[len(st.parents)-1].id.uid != st.uid {
+		return nil, errors.Join(ErrNotStarted, ErrUnsupported)
+	}
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	dir := path.Join(homePath, ".xirang-recovery-"+hex.EncodeToString(random[:]))
+	mkdir := runFixed(ctx, client, "mkdir -m 700 -- "+shellQuote(dir), nil, 0, maxProbeStderr)
+	if mkdir.err != nil || !mkdir.exited || mkdir.status != 0 {
+		// An unacknowledged mkdir is not proof that this directory is ours.
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	dirID, err := st.observe(ctx, dir)
+	if err != nil || !isDirectory(dirID) || dirID.uid != st.uid || dirID.mode&07777 != 0700 {
+		st.unsafe = true
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	st.directory = observedPath{dir, dirID}
+	if err := st.checkDirectories(ctx); err != nil {
+		st.unsafe = true
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	binary := path.Join(dir, "recovery-target")
+	file, err := st.sftp.OpenFile(binary, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		// A lost open reply may still have created a file; its identity is not known.
+		st.unsafe = true
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	if err = file.Chmod(0700); err != nil {
+		_ = file.Close()
+		st.unsafe = true
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	fileID, err := st.observe(ctx, binary)
+	if err != nil || !st.acceptFile(fileID) {
+		_ = file.Close()
+		st.unsafe = true
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	st.binary = observedPath{binary, fileID}
+	// LimitReader prevents writing more than the advertised size even if the
+	// local artifact changes; the remote readback below verifies both contents
+	// and exact length against the originally opened artifact.
+	written, writeErr := io.Copy(file, io.LimitReader(payload, st.size))
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil || written != st.size {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	finalID, err := st.observe(ctx, binary)
+	if err != nil || !fileID.sameObject(finalID) || !st.acceptFile(finalID) || finalID.size != st.size {
+		st.unsafe = true
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	st.binary.id = finalID
+	if err := st.verifyContents(ctx); err != nil {
+		// A mismatched digest is not an ownership failure: cleanup still
+		// requires and checks the original directory and file identity.
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	if err := st.checkDirectories(ctx); err != nil {
+		st.unsafe = true
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	return st, nil
+}
+
+func shellQuote(value string) string   { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
+func isDirectory(id fileIdentity) bool { return id.mode&0170000 == 0040000 }
+func (st *Staged) acceptFile(id fileIdentity) bool {
+	return id.mode&0170000 == 0100000 && id.mode&07777 == 0700 && id.uid == st.uid && id.links == 1
+}
+
+// stat is deliberately fixed and bounded; paths are internally generated or the
+// verified HOME and are shell-quoted, never included in returned errors.
+func (st *Staged) observe(ctx context.Context, name string) (fileIdentity, error) {
+	info, err := st.sftp.Lstat(name)
+	if err != nil || info == nil || info.Mode()&os.ModeSymlink != 0 {
+		return fileIdentity{}, ErrUnavailable
+	}
+	canonical, err := st.sftp.RealPath(name)
+	if err != nil || canonical != name {
+		return fileIdentity{}, ErrUnavailable
+	}
+	cmd := "stat -c '%d:%i:%f:%u:%g:%h:%s:%y:%z' -- " + shellQuote(name)
+	result := runFixed(ctx, st.client, cmd, nil, 512, maxProbeStderr)
+	if result.err != nil || !result.exited || result.status != 0 {
+		return fileIdentity{}, ErrUnavailable
+	}
+	parts := strings.SplitN(strings.TrimSuffix(string(result.output), "\n"), ":", 8)
+	if len(parts) != 8 {
+		return fileIdentity{}, ErrUnavailable
+	}
+	parse := func(s string, base int, bits int) (uint64, error) { return strconv.ParseUint(s, base, bits) }
+	dev, e1 := parse(parts[0], 10, 64)
+	ino, e2 := parse(parts[1], 10, 64)
+	mode, e3 := parse(parts[2], 16, 32)
+	uid, e4 := parse(parts[3], 10, 32)
+	gid, e5 := parse(parts[4], 10, 32)
+	links, e6 := parse(parts[5], 10, 64)
+	size, e7 := strconv.ParseInt(parts[6], 10, 64)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil || e7 != nil || ino == 0 || size < 0 || parts[7] == "" {
+		return fileIdentity{}, ErrUnavailable
+	}
+	id := fileIdentity{dev, ino, uint32(mode), uint32(uid), uint32(gid), links, size, parts[7]}
+	// Cross-check the SFTP observation against the fixed remote stat; neither a
+	// symlink nor a mode/ownership change is accepted between the observations.
+	attrs, ok := info.Sys().(*sftp.FileStat)
+	if !ok || attrs.UID != id.uid || attrs.GID != id.gid || uint32(attrs.Mode) != id.mode || info.Size() != id.size {
+		return fileIdentity{}, ErrUnavailable
+	}
+	return id, nil
+}
+
+func (st *Staged) checkDirectories(ctx context.Context) error {
+	for _, observed := range st.parents {
+		id, err := st.observe(ctx, observed.name)
+		if err != nil || !observed.id.sameObject(id) {
+			return ErrUnavailable
+		}
+	}
+	if st.directory.name == "" {
+		return ErrUnavailable
+	}
+	id, err := st.observe(ctx, st.directory.name)
+	if err != nil || !st.directory.id.sameObject(id) {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func (st *Staged) verifyContents(ctx context.Context) error {
+	before, err := st.observe(ctx, st.binary.name)
+	if err != nil || !st.binary.id.sameFile(before) {
+		st.unsafe = true
+		return ErrUnavailable
+	}
+	file, err := st.sftp.Open(st.binary.name)
+	if err != nil {
+		st.unsafe = true
+		return ErrUnavailable
+	}
+	hash := sha256.New()
+	size, readErr := io.Copy(hash, io.LimitReader(file, st.size+1))
+	closeErr := file.Close()
+	after, err := st.observe(ctx, st.binary.name)
+	if err != nil || !before.sameFile(after) {
+		st.unsafe = true
+		return ErrUnavailable
+	}
+	if readErr != nil || closeErr != nil || size != st.size || !equalDigest(hash.Sum(nil), st.digest) {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func equalDigest(value []byte, expected [sha256.Size]byte) bool {
+	return bytes.Equal(value, expected[:])
+}
+
+func (st *Staged) removeKnown(ctx context.Context, withFile bool) error {
+	if err := st.checkDirectories(ctx); err != nil {
+		st.unsafe = true
+		return ErrUnavailable
+	}
+	if withFile {
+		id, err := st.observe(ctx, st.binary.name)
+		if err != nil || !st.binary.id.sameObject(id) {
+			st.unsafe = true
+			return ErrUnavailable
+		}
+		if err := st.sftp.Remove(st.binary.name); err != nil {
+			return ErrUnavailable
+		}
+	}
+	if err := st.checkDirectories(ctx); err != nil {
+		st.unsafe = true
+		return ErrUnavailable
+	}
+	if err := st.sftp.RemoveDirectory(st.directory.name); err != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+// guard serializes operations without making a canceled waiter block on a run.
+func (st *Staged) guard(ctx context.Context) (func(), bool) {
+	if st == nil || !boundedContext(ctx) {
+		return nil, false
+	}
+	select {
+	case <-ctx.Done():
+		return nil, false
+	case <-st.gate:
+		return func() { st.gate <- struct{}{} }, true
+	}
+}

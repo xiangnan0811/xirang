@@ -1,6 +1,9 @@
-import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { act, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
+
+import { server } from "@/test/mocks/server";
 
 import type { BackupRecoveryApi, RecoveryJob, RecoveryPlan, RecoveryPreflight } from "@/lib/api/backup-recovery-api";
 import { ApiError } from "@/lib/api/core";
@@ -103,6 +106,58 @@ function pausedJob(): RecoveryJob {
   };
 }
 
+const NODES_URL = "/api/v1/nodes";
+const ROOTS_URL = "/api/v1/settings/backup-assets/recovery/target-roots";
+
+interface TargetOptionsFixture {
+  nodes?: unknown[];
+  roots?: Record<number, unknown>;
+  rootsResolver?: (nodeId: number, request: Request) => Promise<Response> | Response;
+}
+
+function rootList(nodeId: number, items: Array<[string, string]>) {
+  return {
+    schema_version: 1,
+    items: items.map(([rootId, label]) => ({ node_id: nodeId, root_id: rootId, safe_label: label })),
+  };
+}
+
+/** Serves the existing node list and target-root registry; records each read the chooser makes. */
+function serveTargetOptions({
+  nodes = [
+    { id: 9, name: "nas-east", host: "10.0.0.9" },
+    { id: 12, name: "app-west", host: "10.0.0.12" },
+    { id: 15, name: "retired", host: "10.0.0.15", archived: true },
+  ],
+  roots = { 9: rootList(9, [["safe-root", "Restore staging"]]), 12: rootList(12, [["west-root", "West restore area"]]) },
+  rootsResolver,
+}: TargetOptionsFixture = {}) {
+  const calls: string[] = [];
+  server.use(
+    http.get(NODES_URL, () => {
+      calls.push("nodes");
+      return HttpResponse.json({ code: 0, message: "ok", data: nodes });
+    }),
+    http.get(ROOTS_URL, ({ request }) => {
+      const nodeId = Number(new URL(request.url).searchParams.get("node_id"));
+      calls.push(`roots:${nodeId}`);
+      if (rootsResolver) return rootsResolver(nodeId, request);
+      return HttpResponse.json({ code: 0, message: "ok", data: roots[nodeId] ?? rootList(nodeId, []) });
+    }),
+  );
+  return calls;
+}
+
+const NODE_LABEL = /Target node|目标节点/;
+const ROOT_LABEL = /Restore destination|恢复位置/;
+
+async function chooseTarget(user: UserEvent, nodeName: string, rootLabel: string) {
+  await screen.findByRole("option", { name: nodeName });
+  await user.selectOptions(screen.getByLabelText(NODE_LABEL), nodeName);
+  await screen.findByRole("option", { name: rootLabel });
+  await user.selectOptions(screen.getByLabelText(ROOT_LABEL), rootLabel);
+}
+
 describe("RecoveryPlanWizard", () => {
   it("renders the Admin transport action for an exact Recovery result ticket denial", () => {
     const recovery = controller(recoveryState({ phase: "error", error: "secure_transport_required" }));
@@ -121,18 +176,31 @@ describe("RecoveryPlanWizard", () => {
     await waitFor(() => expect(screen.getByTestId("recovery-error")).toHaveFocus());
     expect(screen.getByRole("alert")).toHaveTextContent(/temporarily unavailable|暂时不可用/);
   });
-  it("owns labelled target inputs and advances only through controller actions", async () => {
+  it("chooses a node by name and a registered destination by label, then advances only through controller actions", async () => {
     const user = userEvent.setup();
+    const calls = serveTargetOptions();
     const recovery = controller(recoveryState());
     render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
 
     expect(screen.getByRole("dialog")).toHaveAttribute("aria-describedby");
+    expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    const create = screen.getByRole("button", { name: /Create recovery plan|创建恢复计划/ });
+    expect(create).toBeDisabled();
+
+    const nodeSelect = screen.getByLabelText(NODE_LABEL);
+    await screen.findByRole("option", { name: "nas-east" });
+    expect(within(nodeSelect).queryByRole("option", { name: "retired" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(ROOT_LABEL)).toBeDisabled();
+    expect(calls).toEqual(["nodes"]);
+
+    await chooseTarget(user, "nas-east", "Restore staging");
+    expect(calls).toEqual(["nodes", "roots:9"]);
+    expect(screen.getByLabelText(ROOT_LABEL)).toHaveAccessibleDescription(/checked in preflight|预检时检查/);
+    expect(document.body).not.toHaveTextContent(/online|writable|在线|可写/i);
     await user.selectOptions(screen.getByLabelText(/Target mode|目标模式/), "isolated");
-    await user.clear(screen.getByLabelText(/Target node|目标节点/));
-    await user.type(screen.getByLabelText(/Target node|目标节点/), "9");
-    await user.type(screen.getByLabelText(/Target root|目标根/), "safe-root");
     await user.selectOptions(screen.getByLabelText(/Conflict policy|冲突策略/), "fail_on_conflict");
-    await user.click(screen.getByRole("button", { name: /Create recovery plan|创建恢复计划/ }));
+    await user.click(create);
 
     expect(recovery.setTarget).toHaveBeenCalledWith({
       targetMode: "isolated", targetNodeId: 9, targetRootId: "safe-root", conflictPolicy: "fail_on_conflict",
@@ -141,15 +209,30 @@ describe("RecoveryPlanWizard", () => {
     expect(screen.getByTestId("recovery-announcement")).toHaveAttribute("aria-live", "polite");
   });
 
+  it("freezes the chosen target fields while creating a plan", async () => {
+    const user = userEvent.setup();
+    serveTargetOptions();
+    const recovery = controller(recoveryState());
+    const rendered = render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+
+    await chooseTarget(user, "nas-east", "Restore staging");
+
+    recovery.state = recoveryState({ phase: "creating" });
+    rendered.rerender(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    for (const label of [/Target mode|目标模式/, NODE_LABEL, ROOT_LABEL, /Conflict policy|冲突策略/]) {
+      expect(screen.getByLabelText(label)).toBeDisabled();
+    }
+    expect(screen.getByLabelText(ROOT_LABEL)).toHaveValue("safe-root");
+  });
+
   it("requires an extra confirmation before creating an in-place recovery plan", async () => {
     const user = userEvent.setup();
+    serveTargetOptions();
     const recovery = controller(recoveryState());
     render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
 
     await user.selectOptions(screen.getByLabelText(/Target mode|目标模式/), "in_place");
-    await user.clear(screen.getByLabelText(/Target node|目标节点/));
-    await user.type(screen.getByLabelText(/Target node|目标节点/), "9");
-    await user.type(screen.getByLabelText(/Target root|目标根/), "safe-root");
+    await chooseTarget(user, "nas-east", "Restore staging");
     await user.click(screen.getByRole("button", { name: /Create recovery plan|创建恢复计划/ }));
 
     expect(recovery.createPlan).not.toHaveBeenCalled();
@@ -158,6 +241,186 @@ describe("RecoveryPlanWizard", () => {
       targetMode: "in_place", targetNodeId: 9, targetRootId: "safe-root", conflictPolicy: "fail_on_conflict",
     });
     expect(recovery.createPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a slower destination list once a different node is chosen", async () => {
+    const user = userEvent.setup();
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let firstSignal: AbortSignal | null = null;
+    serveTargetOptions({
+      rootsResolver: async (nodeId, request) => {
+        if (nodeId === 9) {
+          firstSignal = request.signal;
+          await firstGate;
+          return HttpResponse.json({ code: 0, message: "ok", data: rootList(9, [["safe-root", "Restore staging"]]) });
+        }
+        return HttpResponse.json({ code: 0, message: "ok", data: rootList(12, [["west-root", "West restore area"]]) });
+      },
+    });
+    const recovery = controller(recoveryState());
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+
+    await screen.findByRole("option", { name: "nas-east" });
+    await user.selectOptions(screen.getByLabelText(NODE_LABEL), "nas-east");
+    expect(await screen.findByRole("option", { name: /Loading registered destinations|正在加载已登记的恢复位置/ })).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText(NODE_LABEL), "app-west");
+    await screen.findByRole("option", { name: "West restore area" });
+    expect(firstSignal!.aborted).toBe(true);
+
+    await act(async () => { releaseFirst(); await firstGate; });
+    const rootSelect = screen.getByLabelText(ROOT_LABEL);
+    expect(within(rootSelect).queryByRole("option", { name: "Restore staging" })).not.toBeInTheDocument();
+    await user.selectOptions(rootSelect, "West restore area");
+    await user.click(screen.getByRole("button", { name: /Create recovery plan|创建恢复计划/ }));
+    expect(recovery.setTarget).toHaveBeenCalledWith(expect.objectContaining({ targetNodeId: 12, targetRootId: "west-root" }));
+  });
+
+  it("requires freshly loaded destinations when returning to an earlier node", async () => {
+    const user = userEvent.setup();
+    let previousReads = 0;
+    let releaseReload!: () => void;
+    const reload = new Promise<void>((resolve) => { releaseReload = resolve; });
+    serveTargetOptions({
+      rootsResolver: async (nodeId) => {
+        if (nodeId !== 9) {
+          await reload;
+          return HttpResponse.json({ code: 0, data: rootList(12, []) });
+        }
+        if (++previousReads === 1) {
+          return HttpResponse.json({ code: 0, data: rootList(9, [["safe-root", "Previous destination"]]) });
+        }
+        await reload;
+        return HttpResponse.json({ code: 0, data: rootList(9, [["safe-root", "Current destination"]]) });
+      },
+    });
+    const recovery = controller(recoveryState());
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+
+    try {
+      await chooseTarget(user, "nas-east", "Previous destination");
+      const node = screen.getByLabelText(NODE_LABEL);
+      await user.selectOptions(node, "app-west");
+      await user.selectOptions(node, "nas-east");
+      const root = screen.getByLabelText(ROOT_LABEL);
+      expect(root).toBeDisabled();
+      expect(within(root).queryByRole("option", { name: "Previous destination" })).not.toBeInTheDocument();
+      expect(recovery.createPlan).not.toHaveBeenCalled();
+    } finally {
+      releaseReload();
+    }
+    expect(await screen.findByRole("option", { name: "Current destination" })).toBeInTheDocument();
+  });
+
+  it("explains a node without registered destinations and recovers a failed list through retry", async () => {
+    const user = userEvent.setup();
+    let attempts = 0;
+    serveTargetOptions({
+      rootsResolver: (nodeId) => {
+        if (nodeId === 9) return HttpResponse.json({ code: 0, message: "ok", data: rootList(9, []) });
+        attempts += 1;
+        return attempts === 1
+          ? HttpResponse.json({ code: 503, message: "unavailable" }, { status: 503 })
+          : HttpResponse.json({ code: 0, message: "ok", data: rootList(12, [["west-root", "West restore area"]]) });
+      },
+    });
+    const recovery = controller(recoveryState());
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+
+    await screen.findByRole("option", { name: "nas-east" });
+    await user.selectOptions(screen.getByLabelText(NODE_LABEL), "nas-east");
+    expect(await screen.findByText(/No restore destinations are registered|尚未登记恢复位置/)).toBeInTheDocument();
+    expect(screen.getByLabelText(ROOT_LABEL)).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Create recovery plan|创建恢复计划/ })).toBeDisabled();
+
+    await user.selectOptions(screen.getByLabelText(NODE_LABEL), "app-west");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not load restore destinations|无法加载此节点的恢复位置/);
+    await user.click(screen.getByRole("button", { name: /^(Retry|重试)$/ }));
+    await screen.findByRole("option", { name: "West restore area" });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(recovery.createPlan).not.toHaveBeenCalled();
+  });
+
+  it("rejects a destination list that is not scoped to the chosen node", async () => {
+    const user = userEvent.setup();
+    serveTargetOptions({ roots: { 9: rootList(12, [["west-root", "West restore area"]]) } });
+    render(<RecoveryPlanWizard open recovery={controller(recoveryState())} onOpenChange={vi.fn()} />);
+
+    await screen.findByRole("option", { name: "nas-east" });
+    await user.selectOptions(screen.getByLabelText(NODE_LABEL), "nas-east");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not load restore destinations|无法加载此节点的恢复位置/);
+    expect(screen.queryByRole("option", { name: "West restore area" })).not.toBeInTheDocument();
+  });
+
+  it("reports a node list failure with retry and an inactive node separately", async () => {
+    const user = userEvent.setup();
+    let nodeAttempts = 0;
+    server.use(
+      http.get(NODES_URL, () => {
+        nodeAttempts += 1;
+        return nodeAttempts === 1
+          ? HttpResponse.json({ code: 500, message: "boom" }, { status: 500 })
+          : HttpResponse.json({ code: 0, message: "ok", data: [{ id: 9, name: "nas-east", host: "10.0.0.9" }] });
+      }),
+      http.get(ROOTS_URL, () => HttpResponse.json({ code: 404, message: "missing" }, { status: 404 })),
+    );
+    render(<RecoveryPlanWizard open recovery={controller(recoveryState())} onOpenChange={vi.fn()} />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not load nodes|无法加载节点/);
+    expect(screen.getByLabelText(NODE_LABEL)).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /^(Retry|重试)$/ }));
+    await screen.findByRole("option", { name: "nas-east" });
+    await user.selectOptions(screen.getByLabelText(NODE_LABEL), "nas-east");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/not available for recovery|不可用于恢复/);
+  });
+
+  it.each([
+    ["an auth transition", { authTransitioning: true }],
+    ["a non-admin role", { role: "operator" as const }],
+    ["no session token", { token: null }],
+  ])("does not read target options during %s", async (_label, auth) => {
+    const calls = serveTargetOptions();
+    render(<RecoveryPlanWizard open recovery={controller(recoveryState())} onOpenChange={vi.fn()} />, auth);
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(calls).toEqual([]);
+    expect(screen.getByLabelText(NODE_LABEL)).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Create recovery plan|创建恢复计划/ })).toBeDisabled();
+  });
+
+  it("aborts pending target reads when the wizard closes", async () => {
+    let nodesSignal: AbortSignal | null = null;
+    server.use(http.get(NODES_URL, async ({ request }) => {
+      nodesSignal = request.signal;
+      await new Promise(() => undefined);
+      return HttpResponse.json({ code: 0, message: "ok", data: [] });
+    }));
+    const recovery = controller(recoveryState());
+    const rendered = render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    await waitFor(() => expect(nodesSignal).not.toBeNull());
+
+    rendered.rerender(<RecoveryPlanWizard open={false} recovery={recovery} onOpenChange={vi.fn()} />);
+    await waitFor(() => expect(nodesSignal!.aborted).toBe(true));
+  });
+
+  it("describes a hydrated plan or job by its persisted total and never probes target options", async () => {
+    const calls = serveTargetOptions();
+    const recovery = controller(recoveryState({ phase: "closed", selection: [] }));
+    const rendered = render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAccessibleDescription(/saved recovery plan|已保存的恢复计划/);
+    expect(dialog).not.toHaveAccessibleDescription(/\b0\b/);
+
+    recovery.state = recoveryState({ phase: "target", selection: [], plan });
+    rendered.rerender(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    expect(screen.getByRole("dialog")).toHaveAccessibleDescription(/2 items|共 2 项/);
+
+    recovery.state = recoveryState({ phase: "delete_authorization", selection: [], plan, preflight, job: pausedJob() });
+    rendered.rerender(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    expect(screen.getByRole("dialog")).toHaveAccessibleDescription(/4 items|共 4 项/);
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(calls).toEqual([]);
   });
 
   it("RecoveryReviewF2 never exposes override for a non-overridable finding and requires its own confirmation otherwise", async () => {

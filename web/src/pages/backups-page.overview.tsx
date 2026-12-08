@@ -1,12 +1,27 @@
+import { useState } from "react";
+import { ArchiveRestore, ChevronRight, FolderSearch, Settings2 } from "lucide-react";
+import { Link, useLocation, useOutletContext } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+
 import { BackupConfidencePanel } from "@/components/backup-confidence-panel";
 import { BackupHealthPanel } from "@/components/backup-health-panel";
 import { StorageGuideCard } from "@/components/storage-guide-card";
 import { StorageUsagePanel } from "@/components/storage-usage-panel";
+import { Button } from "@/components/ui/button";
+import { DataSurface, DataSurfaceHeader } from "@/components/ui/data-surface";
 import { Reveal, Stagger } from "@/components/ui/reveal";
 import { useAuth } from "@/context/auth-context.hooks";
+import type { AuthRole } from "@/context/auth-context.shared";
 import { GaReadinessPanel } from "@/features/backup-assets/ga-readiness-panel";
 import { PrivateNetworkContentTransportPanel } from "@/features/backup-assets/private-network-content-transport-panel";
-import { useTranslation } from "react-i18next";
+import { BACKUP_FILES_PATH, canAccessBackupData } from "@/lib/backup-navigation";
+import { cn } from "@/lib/utils";
+
+/** Deep-link targets owned by the admin settings panels; either one opens the disclosure. */
+const SETTINGS_HASHES: Record<string, true> = {
+  "#backup-assets-ga": true,
+  "#backup-assets-content-transport": true,
+};
 
 export function BackupsOverviewPage() {
   const { t } = useTranslation();
@@ -15,16 +30,9 @@ export function BackupsOverviewPage() {
   return (
     <Stagger className="flex min-h-0 flex-col space-y-5">
       <h2 className="sr-only">{t("backups.tabs.overview")}</h2>
-      {role === "admin" && token ? (
-        <>
-          <Reveal>
-            <GaReadinessPanel token={token} role={role} />
-          </Reveal>
-          <Reveal>
-            <PrivateNetworkContentTransportPanel token={token} />
-          </Reveal>
-        </>
-      ) : null}
+      <Reveal>
+        <OverviewNextSteps role={role} />
+      </Reveal>
       <Reveal>
         <BackupConfidencePanel />
       </Reveal>
@@ -41,6 +49,98 @@ export function BackupsOverviewPage() {
           </div>
         </section>
       </Reveal>
+      {role === "admin" && token ? (
+        <Reveal>
+          <AdminSettingsDisclosure token={token} role={role} />
+        </Reveal>
+      ) : null}
     </Stagger>
+  );
+}
+
+function OverviewNextSteps({ role }: { role: AuthRole | null }) {
+  const { t } = useTranslation();
+  const canBrowse = canAccessBackupData(role);
+  const filesHref = useOutletContext<string | null>() ?? BACKUP_FILES_PATH;
+  const canRecover = role === "admin";
+  const description = canRecover
+    ? "backups.overview.nextAdmin"
+    : canBrowse
+      ? "backups.overview.nextOperator"
+      : "backups.overview.nextViewer";
+
+  return (
+    <DataSurface aria-labelledby="backups-overview-next-title">
+      <DataSurfaceHeader
+        className="border-b-0 md:flex-col md:items-start xl:flex-row xl:items-center xl:[&>div:last-child]:shrink"
+        title={<span id="backups-overview-next-title">{t("backups.overview.nextTitle")}</span>}
+        description={<span className="block max-w-3xl text-sm leading-6">{t(description)}</span>}
+        actions={canBrowse ? (
+          <>
+            <Button className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9" asChild>
+              <Link to={filesHref}>
+                <FolderSearch className="size-4 shrink-0" aria-hidden />
+                {t("backups.overview.browseFiles")}
+              </Link>
+            </Button>
+            {canRecover ? (
+              <Button variant="outline" className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9" asChild>
+                <Link to="/app/backups/recovery">
+                  <ArchiveRestore className="size-4 shrink-0" aria-hidden />
+                  {t("backups.overview.openRecovery")}
+                </Link>
+              </Button>
+            ) : null}
+          </>
+        ) : null}
+      />
+    </DataSurface>
+  );
+}
+
+function AdminSettingsDisclosure({ token, role }: { token: string; role: AuthRole }) {
+  const { t } = useTranslation();
+  const { hash } = useLocation();
+  const targeted = SETTINGS_HASHES[hash] === true;
+  const [open, setOpen] = useState(targeted);
+  const [lastHash, setLastHash] = useState(hash);
+  if (lastHash !== hash) {
+    setLastHash(hash);
+    if (targeted) setOpen(true);
+  }
+
+  return (
+    <section aria-labelledby="backups-overview-settings-title">
+      <details
+        open={open}
+        onToggle={(event) => setOpen(event.currentTarget.open)}
+        className="group"
+      >
+        <summary
+          className={cn(
+            "flex min-h-11 cursor-pointer list-none items-center gap-3 rounded-lg border border-border bg-card px-4 py-3 shadow-sm",
+            "hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 [&::-webkit-details-marker]:hidden",
+          )}
+        >
+          <ChevronRight
+            className="size-4 shrink-0 text-muted-foreground group-open:rotate-90 !transition-none"
+            aria-hidden
+          />
+          <Settings2 className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="min-w-0">
+            <span id="backups-overview-settings-title" className="block text-sm font-semibold text-foreground">
+              {t("backups.overview.settingsTitle")}
+            </span>
+            <span className="mt-0.5 block text-xs text-muted-foreground">
+              {t("backups.overview.settingsDescription")}
+            </span>
+          </span>
+        </summary>
+        <div className="mt-5 space-y-5">
+          <GaReadinessPanel token={token} role={role} />
+          <PrivateNetworkContentTransportPanel token={token} />
+        </div>
+      </details>
+    </section>
   );
 }

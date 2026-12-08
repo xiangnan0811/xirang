@@ -1,4 +1,4 @@
-.PHONY: backend-run backend-test backend-build web-dev web-test web-build install-web dev prod-pull prod-up prod-down e2e-alert-demo e2e-check docker-build docker-push docker-buildx deploy-init setup-hooks swag-init clean lint lint-backend lint-frontend coverage coverage-backend coverage-frontend check test build
+.PHONY: backend-run backend-test backend-build backend-recovery-targets web-dev web-test web-build install-web dev prod-pull prod-up prod-down e2e-alert-demo e2e-check docker-build docker-push docker-buildx deploy-init setup-hooks swag-init clean lint lint-backend lint-frontend coverage coverage-backend coverage-frontend check test build
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -6,15 +6,22 @@ BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -X xirang/backend/internal/version.Version=$(VERSION) \
            -X xirang/backend/internal/version.BuildTime=$(BUILD_TIME) \
            -X xirang/backend/internal/version.GitCommit=$(GIT_COMMIT)
+RECOVERY_HELPER_DIR := $(CURDIR)/.tmp/recovery-target
+RECOVERY_HELPER_LDFLAGS := -X 'xirang/backend/internal/backupasset/recoveryhelperartifact.artifactDir=$(RECOVERY_HELPER_DIR)'
 
-backend-run:
-	cd backend && go run ./cmd/server
+backend-recovery-targets:
+	cd backend && mkdir -p ../.tmp/recovery-target && \
+		CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o ../.tmp/recovery-target/amd64 ./cmd/recovery-target && \
+		CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o ../.tmp/recovery-target/arm64 ./cmd/recovery-target
+
+backend-run: backend-recovery-targets
+	cd backend && go run -ldflags "$(RECOVERY_HELPER_LDFLAGS)" ./cmd/server
 
 backend-test:
 	cd backend && go test ./...
 
-backend-build:
-	cd backend && go build -ldflags "$(LDFLAGS)" -o xirang-server ./cmd/server
+backend-build: backend-recovery-targets
+	cd backend && go build -ldflags "$(LDFLAGS) $(RECOVERY_HELPER_LDFLAGS)" -o xirang-server ./cmd/server
 
 install-web:
 	cd web && npm install
@@ -78,7 +85,7 @@ test: backend-test web-test ## Run all tests
 build: backend-build web-build ## Build all
 
 clean: ## Remove build artifacts
-	rm -rf backend/xirang-server backend/coverage.out web/dist web/coverage
+	rm -rf backend/xirang-server .tmp/recovery-target backend/coverage.out web/dist web/coverage
 
 swag-init: ## Regenerate OpenAPI docs from handler annotations
 	cd backend && swag init -g cmd/server/main.go -o internal/api/docs --parseDependency

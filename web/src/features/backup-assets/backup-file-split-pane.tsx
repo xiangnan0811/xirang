@@ -113,34 +113,6 @@ export function BackupFileSplitPane({ browser, preview, previewActive, onBack, o
 
   return (
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col overflow-hidden" data-layout={!measured ? "pending" : sequential ? "sequential" : "split"}>
-      <div className="flex min-h-11 shrink-0 items-center justify-end gap-1 border-b border-border bg-muted/20 px-2 lg:min-h-10">
-        {!sequential ? (
-          <Button
-            ref={focusTriggerRef}
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={!previewActive}
-            hidden={focused}
-            tabIndex={focused ? -1 : 0}
-            className="touch-target min-h-11 gap-2 lg:min-h-8"
-            onClick={() => {
-              priorRatioRef.current = browserRatio;
-              setFocused(true);
-            }}
-          >
-            <Maximize2 className="size-4" aria-hidden />
-            {t("backupAssets.splitPane.focus")}
-          </Button>
-        ) : null}
-        {focused && !sequential ? (
-          <Button ref={exitFocusRef} type="button" variant="ghost" size="sm" className="touch-target min-h-11 gap-2 lg:min-h-8" onClick={exitFocused}>
-            <Minimize2 className="size-4" aria-hidden />
-            {t("backupAssets.splitPane.exitFocus")}
-          </Button>
-        ) : null}
-      </div>
-
       {!measured ? <div className="min-h-0 flex-1 overflow-hidden">{browser}</div> : sequential ? (
         previewActive ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -154,42 +126,73 @@ export function BackupFileSplitPane({ browser, preview, previewActive, onBack, o
           </div>
         ) : <div className="min-h-0 flex-1 overflow-hidden">{browser}</div>
       ) : (
+        // The browser keeps its grid slot so opening or closing the preview never remounts it.
         <div
           className="grid min-h-0 flex-1 overflow-hidden"
           style={{
-            gridTemplateColumns: focused
+            gridTemplateColumns: focused || !previewActive
               ? "minmax(0, 1fr)"
               : `minmax(20rem, ${browserRatio}fr) ${SEPARATOR_PX}px minmax(30rem, ${100 - browserRatio}fr)`,
           }}
         >
           <div hidden={focused} className="min-h-0 min-w-0 overflow-hidden">{browser}</div>
-          <div
-            ref={separatorRef}
-            hidden={focused}
-            role="separator"
-            aria-label={t("backupAssets.splitPane.resize")}
-            aria-orientation="vertical"
-            aria-valuemin={Math.round(limits[0])}
-            aria-valuemax={Math.round(limits[1])}
-            aria-valuenow={Math.round(browserRatio)}
-            tabIndex={focused ? -1 : 0}
-            className="relative cursor-col-resize bg-border outline-none after:absolute after:inset-y-0 after:left-1/2 after:w-px after:-translate-x-1/2 after:bg-muted-foreground/30 hover:bg-primary/25 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            onPointerDown={(event) => {
-              dragPointerRef.current = event.pointerId;
-              event.currentTarget.setPointerCapture?.(event.pointerId);
-              setDragging(true);
-            }}
-            onLostPointerCapture={() => {
-              dragPointerRef.current = null;
-              setDragging(false);
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-              event.preventDefault();
-              setBrowserRatio((current) => clamp(current + (event.key === "ArrowRight" ? 2 : -2), ...limits));
-            }}
-          />
-          <div className="min-h-0 min-w-0 overflow-hidden">{preview}</div>
+          {previewActive ? (
+            <>
+              <div
+                ref={separatorRef}
+                hidden={focused}
+                role="separator"
+                aria-label={t("backupAssets.splitPane.resize")}
+                aria-orientation="vertical"
+                aria-valuemin={Math.round(limits[0])}
+                aria-valuemax={Math.round(limits[1])}
+                aria-valuenow={Math.round(browserRatio)}
+                tabIndex={focused ? -1 : 0}
+                className="backup-split-handle relative bg-border outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                onPointerDown={(event) => {
+                  dragPointerRef.current = event.pointerId;
+                  event.currentTarget.setPointerCapture?.(event.pointerId);
+                  setDragging(true);
+                }}
+                onLostPointerCapture={() => {
+                  dragPointerRef.current = null;
+                  setDragging(false);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                  event.preventDefault();
+                  setBrowserRatio((current) => clamp(current + (event.key === "ArrowRight" ? 2 : -2), ...limits));
+                }}
+              />
+              <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
+                <div className="flex min-h-11 shrink-0 items-center justify-end gap-1 border-b border-border bg-muted/20 px-2 lg:min-h-10">
+                  <Button
+                    ref={focusTriggerRef}
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    hidden={focused}
+                    tabIndex={focused ? -1 : 0}
+                    className="touch-target min-h-11 gap-2 lg:min-h-8"
+                    onClick={() => {
+                      priorRatioRef.current = browserRatio;
+                      setFocused(true);
+                    }}
+                  >
+                    <Maximize2 className="size-4" aria-hidden />
+                    {t("backupAssets.splitPane.focus")}
+                  </Button>
+                  {focused ? (
+                    <Button ref={exitFocusRef} type="button" variant="ghost" size="sm" className="touch-target min-h-11 gap-2 lg:min-h-8" onClick={exitFocused}>
+                      <Minimize2 className="size-4" aria-hidden />
+                      {t("backupAssets.splitPane.exitFocus")}
+                    </Button>
+                  ) : null}
+                </div>
+                <div className="min-h-0 flex-1 overflow-hidden">{preview}</div>
+              </div>
+            </>
+          ) : null}
         </div>
       )}
     </div>

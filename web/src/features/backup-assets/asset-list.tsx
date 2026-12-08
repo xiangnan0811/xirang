@@ -145,7 +145,7 @@ export function AssetList({
                 role="listitem"
                 data-selected={selected}
                 data-index={virtualRow.index}
-                className="absolute left-0 top-0 grid h-11 w-full grid-cols-[44px_minmax(0,1fr)_72px_96px] items-center border-b border-border/65 text-xs transition-colors data-[selected=true]:bg-primary/8"
+                className="backup-asset-row absolute left-0 top-0 grid h-11 w-full grid-cols-[44px_minmax(0,1fr)_72px_96px] items-center border-b text-xs transition-colors"
                 style={{ transform: `translateY(${virtualRow.start}px)` }}
               >
                 <AssetSelectionCheckbox
@@ -162,7 +162,7 @@ export function AssetList({
                   aria-current={key === currentKey ? "true" : undefined}
                   aria-label={`${t("backupAssets.actions.openAsset")} ${row.asset.name}`}
                   tabIndex={virtualRow.index === focusIndex ? 0 : -1}
-                  className="col-span-3 grid h-11 min-w-0 grid-cols-[minmax(0,1fr)_72px_96px] items-center px-2 text-left outline-none transition-colors hover:bg-muted/55 focus-visible:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-[current=true]:bg-accent/40"
+                  className="backup-asset-row-action col-span-3 grid h-11 min-w-0 grid-cols-[minmax(0,1fr)_72px_96px] items-center px-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   onClick={() => activate(virtualRow.index)}
                   onKeyDown={(event) => handleKeyDown(event, virtualRow.index)}
                 >
@@ -214,7 +214,7 @@ export function AssetSelectionCheckbox({
 }) {
   const { t } = useTranslation();
   return (
-    <label className="flex size-11 cursor-pointer items-center justify-center focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring">
+    <label className="backup-asset-select flex size-11 cursor-pointer items-center justify-center">
       <input
         type="checkbox"
         checked={selected}

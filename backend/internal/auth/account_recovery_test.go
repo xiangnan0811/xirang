@@ -223,6 +223,7 @@ func TestAccountRecoveryClaimsAndCurrentIdentity(t *testing.T) {
 			{"session", func(c *Claims) { c.SessionID = strings.Repeat("a", 32) }},
 			{"binding", func(c *Claims) { c.TOTPBinding = "not-sessionless" }},
 			{"action", func(c *Claims) { c.StepUpAction = StepUpActionAssetSecretReveal }},
+			{"guided-intent", func(c *Claims) { c.StepUpIntentDigest = strings.Repeat("a", 64) }},
 			{"nbf", func(c *Claims) { c.NotBefore = jwt.NewNumericDate(time.Now().Add(-time.Minute)) }},
 		}
 		before := accountRecoveryRow(t, db, f.user.ID)

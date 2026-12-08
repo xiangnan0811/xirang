@@ -3,7 +3,13 @@ import i18n from "@/i18n";
 import { clearStepUpProof } from "@/lib/step-up-storage";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api/v1";
-const AUTH_TOKEN_KEY = "xirang-auth-token";
+// Session-storage auth identity, in clearing order; the auth provider writes these same keys.
+export const AUTH_TOKEN_KEY = "xirang-auth-token";
+export const AUTH_USERNAME_KEY = "xirang-username";
+export const AUTH_ROLE_KEY = "xirang-role";
+export const AUTH_USER_ID_KEY = "xirang-user-id";
+export const AUTH_TOTP_ENABLED_KEY = "xirang-totp-enabled";
+export const AUTH_SESSION_KEYS = [AUTH_TOKEN_KEY, AUTH_USERNAME_KEY, AUTH_ROLE_KEY, AUTH_USER_ID_KEY, AUTH_TOTP_ENABLED_KEY];
 
 let authSessionGeneration = 0;
 const authSessionGenerationListeners = new Set<() => void>();
@@ -182,6 +188,13 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Login return for a session expiry while the browser still shows `at` (pathname + search + hash): a
+ * caller that replaced its history entry right before sending can name the app route it replaced, `path`.
+ * Any other location, or a `path` that is not a safe app route, falls back to the current location.
+ */
+export type SessionExpiryReturn = { at: string; path: string };
+
 export type RequestOptions = {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
@@ -190,6 +203,8 @@ export type RequestOptions = {
   idempotencyKey?: string;
   signal?: AbortSignal;
   authTransitionId?: number;
+  /** Never sent; only read when this request's 401 expires the still-current session. */
+  sessionExpiryReturn?: SessionExpiryReturn;
 };
 
 export type Envelope<T> = {
@@ -262,20 +277,33 @@ function isCurrentAuthSession(requestToken: string | undefined, requestGeneratio
   return true;
 }
 
-function invalidateCurrentAuthSession(): void {
+function invalidateCurrentAuthSession(expiryReturn: SessionExpiryReturn | undefined): void {
   clearAuthTransitionBarrier();
   bumpAuthSessionGeneration();
   try {
-    sessionStorage.removeItem(AUTH_TOKEN_KEY);
-    sessionStorage.removeItem("xirang-username");
-    sessionStorage.removeItem("xirang-role");
-    sessionStorage.removeItem("xirang-user-id");
-    sessionStorage.removeItem("xirang-totp-enabled");
+    for (const key of AUTH_SESSION_KEYS) {
+      sessionStorage.removeItem(key);
+    }
     clearStepUpProof();
   } catch { /* ignore */ }
   if (typeof window !== "undefined") {
-    window.location.href = buildLoginRedirectPath(window.location);
+    window.location.href = buildLoginRedirectPath(sessionExpiryLocation(window.location, expiryReturn));
   }
+}
+
+/** The location a session-expiry login returns to: `path` only while the browser still shows exactly `at`. */
+function sessionExpiryLocation(current: LocationLike, expiryReturn: SessionExpiryReturn | undefined): LocationLike {
+  if (expiryReturn === undefined) {
+    return current;
+  }
+  const { at, path } = expiryReturn;
+  const shown = `${current.pathname || ""}${current.search || ""}${current.hash || ""}`;
+  if (shown !== at || normalizeRedirectTarget(path) !== path) {
+    return current;
+  }
+  // Same split as a URL: pathname up to the first `?` or `#`, search up to the first `#`, then the hash.
+  const [, pathname, search, hash] = /^([^?#]*)([^#]*)(.*)$/s.exec(path)!;
+  return { pathname, search, hash };
 }
 
 function requestHeaders(options: RequestOptions): Record<string, string> {
@@ -410,11 +438,12 @@ const AUTH_PUBLIC_PATHS = ["/auth/login", "/auth/captcha", "/auth/2fa/login", "/
 type RequestSession = {
   token: string | undefined;
   generation: number;
+  expiryReturn: SessionExpiryReturn | undefined;
 };
 
 function beginRequestSession(options: RequestOptions): RequestSession {
   assertAuthTransitionAllowed(options.authTransitionId);
-  return { token: options.token, generation: getAuthSessionGeneration() };
+  return { token: options.token, generation: getAuthSessionGeneration(), expiryReturn: options.sessionExpiryReturn };
 }
 
 function parseResponsePayload(text: string): unknown {
@@ -432,7 +461,7 @@ function parseResponsePayload(text: string): unknown {
 function assertResponseStatus(path: string, response: Response, payload: unknown, session: RequestSession): void {
   if (response.status === 401 && !AUTH_PUBLIC_PATHS.includes(path)) {
     if (isCurrentAuthSession(session.token, session.generation)) {
-      invalidateCurrentAuthSession();
+      invalidateCurrentAuthSession(session.expiryReturn);
     }
     throw requestError(401, "session expired", payload, response.status);
   }

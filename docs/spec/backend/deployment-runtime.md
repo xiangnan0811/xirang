@@ -22,6 +22,8 @@ Core/worker 停止后选择重置原账户密码和/或第二因子；均不执�
 新工具无常驻进程或网络监听，`-h` 不读取配置或数据库；控制终端、状态查证、密钥保全
 与受限重新绑定流程见[安全加固](../../admin/security.md#原账户密码或第二因子丢失)。
 
+All-in-One 镜像在 `/usr/local/libexec/xirang/recovery-target/` 同时打包静态 Linux amd64 和 arm64 恢复工具，覆盖与 Core 架构不同的目标节点。Core 按目标架构选择制品，作业执行时通过现有 SSH/SFTP 会话上传并验证后运行。Compose 启动使用目标节点的 Docker Engine，Core 容器无需挂载 Docker socket。使用条件见[备份恢复操作](../../admin/backup-recovery.md#从恢复页开始)。
+
 ## 健康检查与进程生命周期
 
 `/healthz` 只表示进程路由存活。`/readyz` 在 2 秒请求期限内检查数据库连接/Ping，数据库缺失、取连接失败或 Ping 失败返回 503，成功返回 200。它不证明所有外部节点、Provider、备份资产能力或可选 Worker 已可用。

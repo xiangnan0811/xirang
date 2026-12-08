@@ -458,7 +458,13 @@ func generateStepUpProofForAction(t *testing.T, manager *auth.JWTManager, user m
 	if len(sessionIDs) == 1 {
 		sessionID = sessionIDs[0]
 	}
-	proof, _, err := manager.GenerateStepUpToken(user, action, sessionID)
+	var proof string
+	var err error
+	if action == auth.StepUpActionAssetGuidedRecover {
+		proof, _, err = manager.GenerateBoundStepUpToken(user, sessionID, strings.Repeat("a", 64))
+	} else {
+		proof, _, err = manager.GenerateStepUpToken(user, action, sessionID)
+	}
 	if err != nil {
 		t.Fatalf("生成 step-up proof 失败: %v", err)
 	}
@@ -528,7 +534,7 @@ func TestStepUpProofPairwiseCrossPurposeRejection(t *testing.T) {
 		proof := generateStepUpProofForAction(t, manager, user, issuedAction)
 		for _, expectedAction := range actions {
 			_, err := validateStepUpProof(db, manager, proof, user.ID, user.Role, expectedAction, stepUpTestSessionID)
-			if issuedAction == expectedAction {
+			if issuedAction == expectedAction && issuedAction != auth.StepUpActionAssetGuidedRecover {
 				if err != nil {
 					t.Fatalf("matching action %q rejected: %v", issuedAction, err)
 				}
@@ -652,6 +658,105 @@ func TestAuthHandlerStepUpIssuesProofForEnabledTOTP(t *testing.T) {
 	metadata := assertNoForbiddenAuditMetadata(t, events[0].Metadata)
 	if metadata["stage"] != "step_up" || metadata["proof"] != "issued" || metadata["operation"] != "step_up" {
 		t.Fatalf("step-up 成功审计 metadata 不符合预期: %#v", metadata)
+	}
+}
+
+func TestAuthHandlerStepUpIssuesGuidedProofOnlyForExactAdminIntent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openStepUpHandlerTestDB(t)
+	manager := newStepUpTestJWTManager(db)
+	admin := seedStepUpUser(t, db, "guided-step-up-admin", "admin")
+	primaryToken := generatePrimaryToken(t, manager, admin)
+	primary, err := manager.ParseToken(primaryToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewAuthHandler(nil, manager, nil).WithDB(db)
+	router := gin.New()
+	router.Use(middleware.AuthMiddleware(manager, db))
+	router.POST("/auth/step-up", handler.StepUp)
+	digest := strings.Repeat("a", 64)
+	code := currentStepUpCode(t, admin)
+	body := func(code, digestField string) string {
+		return fmt.Sprintf(`{"code":%q,"step_up_action":"asset.guided_recover"%s}`, code, digestField)
+	}
+	for _, field := range []string{
+		"", `,"intent_digest":null`, `,"intent_digest":""`,
+		fmt.Sprintf(`,"intent_digest":%q`, strings.Repeat("a", 63)),
+		fmt.Sprintf(`,"intent_digest":%q`, strings.Repeat("A", 64)),
+		fmt.Sprintf(`,"intent_digest":%q`, strings.Repeat("a", 63)+"g"),
+	} {
+		resp := performStepUpRequest(t, router, http.MethodPost, "/auth/step-up", primaryToken, "", body(code, field))
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("invalid intent status=%d body=%s", resp.Code, resp.Body.String())
+		}
+	}
+	field := fmt.Sprintf(`,"intent_digest":%q`, digest)
+	wrongCode := code[:len(code)-1] + "9"
+	if wrongCode == code {
+		wrongCode = code[:len(code)-1] + "8"
+	}
+	if resp := performStepUpRequest(t, router, http.MethodPost, "/auth/step-up", primaryToken, "", body(wrongCode, field)); resp.Code != http.StatusForbidden {
+		t.Fatalf("invalid TOTP status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	for _, role := range []string{"operator", "viewer"} {
+		other := seedStepUpUser(t, db, "guided-step-up-"+role, role)
+		resp := performStepUpRequest(t, router, http.MethodPost, "/auth/step-up", generatePrimaryToken(t, manager, other), "", body(currentStepUpCode(t, other), field))
+		if resp.Code != http.StatusForbidden {
+			t.Fatalf("%s received guided proof: status=%d body=%s", role, resp.Code, resp.Body.String())
+		}
+	}
+	resp := performStepUpRequest(t, router, http.MethodPost, "/auth/step-up", primaryToken, "", body(code, field))
+	if resp.Code != http.StatusOK {
+		t.Fatalf("guided step-up status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	var payload struct {
+		Data stepUpResponse `json:"data"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := manager.VerifyGuidedRecoveryProof(db, payload.Data.Proof, admin.ID, admin.Role, admin.TokenVersion, primary.ID, digest)
+	if err != nil || claims == nil || claims.SessionID != primary.ID || claims.StepUpIntentDigest != digest ||
+		claims.ExpiresAt == nil || !claims.ExpiresAt.Equal(payload.Data.ExpiresAt) || payload.Data.ProofTTLSeconds != 300 {
+		t.Fatalf("issued proof did not bind intent and session: claims=%+v err=%v", claims, err)
+	}
+	if _, err := manager.VerifyGuidedRecoveryProof(db, payload.Data.Proof, admin.ID, admin.Role, admin.TokenVersion, primary.ID, strings.Repeat("b", 64)); !errors.Is(err, auth.ErrGuidedRecoveryProofInvalid) {
+		t.Fatalf("issued proof accepted different intent: %v", err)
+	}
+	if _, err := validateStepUpProof(db, manager, payload.Data.Proof, admin.ID, admin.Role, auth.StepUpActionAssetGuidedRecover, primary.ID); !errors.Is(err, ErrStepUpProofInvalid) {
+		t.Fatalf("legacy verifier accepted guided proof: %v", err)
+	}
+	events := loadCredentialAuditEvents(t, db, "asset.guided_recover")
+	for _, event := range events {
+		assertNoForbiddenAuditMetadata(t, event.Metadata)
+		if strings.Contains(event.Metadata, digest) || strings.Contains(event.Metadata, code) || strings.Contains(event.Metadata, payload.Data.Proof) {
+			t.Fatal("guided issuance audit exposed intent or credentials")
+		}
+	}
+}
+
+func TestGuidedStepUpRejectsSessionTooShortForProof(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openStepUpHandlerTestDB(t)
+	manager := newStepUpTestJWTManager(db)
+	user := seedStepUpUser(t, db, "guided-short-session", "admin")
+	handler := NewAuthHandler(nil, manager, nil).WithDB(db)
+	router := gin.New()
+	router.Use(middleware.AuthMiddleware(manager, db))
+	router.POST("/auth/step-up", handler.StepUp)
+	shortManager := auth.NewJWTManager(stepUpTestJWTSecret, 4*time.Minute)
+	shortToken := generatePrimaryToken(t, shortManager, user)
+	body := fmt.Sprintf(`{"code":%q,"step_up_action":"asset.guided_recover","intent_digest":%q}`, currentStepUpCode(t, user), strings.Repeat("a", 64))
+	resp := performStepUpRequest(t, router, http.MethodPost, "/auth/step-up", shortToken, "", body)
+	if resp.Code != http.StatusUnauthorized || !strings.Contains(resp.Body.String(), "重新登录") {
+		t.Fatalf("short-session guided proof status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	mediumManager := auth.NewJWTManager(stepUpTestJWTSecret, 8*time.Minute)
+	mediumToken := generatePrimaryToken(t, mediumManager, user)
+	resp = performStepUpRequest(t, router, http.MethodPost, "/auth/step-up", mediumToken, "", body)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("eight-minute session guided proof status=%d body=%s", resp.Code, resp.Body.String())
 	}
 }
 

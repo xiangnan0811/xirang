@@ -1,6 +1,6 @@
 import { ApiError, request } from "./core";
 import { finiteNumber } from "./number-utils";
-import type { StepUpAction } from "@/lib/step-up-storage";
+import { assertStepUpIntent, type StepUpAction } from "@/lib/step-up-storage";
 
 export { ALL_STEP_UP_ACTIONS, STEP_UP_ACTIONS } from "@/lib/step-up-storage";
 export type { StepUpAction } from "@/lib/step-up-storage";
@@ -91,8 +91,12 @@ type RawStepUpProofResponse = {
   proof_ttl_seconds?: unknown;
 };
 
+function isAuthRole(value: unknown): value is "admin" | "operator" | "viewer" {
+  return value === "admin" || value === "operator" || value === "viewer";
+}
+
 function mapRole(raw: unknown): "admin" | "operator" | "viewer" {
-  return raw === "admin" || raw === "operator" || raw === "viewer" ? raw : "viewer";
+  return isAuthRole(raw) ? raw : "viewer";
 }
 
 export function mapTOTPSetupResponse(raw: RawTOTPSetupResponse | null | undefined): TOTPSetupResponse {
@@ -103,10 +107,6 @@ export function mapTOTPSetupResponse(raw: RawTOTPSetupResponse | null | undefine
     enrollmentId: String(raw?.enrollment_id ?? "").trim(),
     expiresAt: String(raw?.expires_at ?? "").trim(),
   };
-}
-
-function isAuthRole(value: unknown): value is "admin" | "operator" | "viewer" {
-  return value === "admin" || value === "operator" || value === "viewer";
 }
 
 function isRecoveryCodeList(value: unknown): value is string[] {
@@ -313,12 +313,17 @@ export function createTOTPApi() {
       token: string,
       code: string,
       action: StepUpAction,
-      options: { signal?: AbortSignal } = {},
+      options: { signal?: AbortSignal; intentDigest?: string } = {},
     ): Promise<StepUpProofResponse> {
+      const { intentDigest } = options;
+      // Throwing before `request` guarantees a digest that does not fit the action never reaches the server.
+      assertStepUpIntent(action, intentDigest, "intent_digest");
       const raw = await request<RawStepUpProofResponse>("/auth/step-up", {
         method: "POST",
         token,
-        body: { code, step_up_action: action },
+        body: intentDigest === undefined
+          ? { code, step_up_action: action }
+          : { code, step_up_action: action, intent_digest: intentDigest },
         signal: options.signal,
       });
       return mapStepUpProofResponse(raw);

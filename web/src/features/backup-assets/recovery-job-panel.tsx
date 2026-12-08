@@ -12,7 +12,7 @@ import type {
   RecoveryPage,
   RecoveryResultPage,
 } from "@/lib/api/backup-recovery-api";
-import { formatBytes } from "@/lib/utils";
+import { cn, formatBytes } from "@/lib/utils";
 
 export interface RecoveryJobPanelProps {
   job: RecoveryJob;
@@ -39,6 +39,77 @@ function badgeTone(outcome: RecoveryJob["outcome"]): "info" | "success" | "warni
   return "info";
 }
 
+/** Visual-only segments: each width is a persisted item count over the persisted total, never a derived estimate. */
+const PROGRESS_SEGMENTS = [
+  { key: "succeeded", fill: "bg-success" },
+  { key: "skipped", fill: "bg-muted-foreground opacity-50" },
+  { key: "failed", fill: "bg-destructive" },
+] as const;
+
+function ProgressSummary({ job }: { job: RecoveryJob }) {
+  const { t } = useTranslation();
+  const { totalItems, succeededItems, skippedItems, failedItems, bytesWritten } = job.progress;
+  const completed = Math.min(totalItems, job.progress.completedItems);
+  const counts = { succeeded: succeededItems, skipped: skippedItems, failed: failedItems };
+  const processed = t("backupAssets.recovery.job.itemsProcessed", { completed, total: totalItems });
+
+  return (
+    <div data-testid="recovery-job-progress" className="space-y-3 rounded-lg border border-border p-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        {/* Not a heading: the wizard's phase heading already names this step. */}
+        <span id="recovery-job-progress-label" className="text-xs font-semibold">{t("backupAssets.recovery.job.progress")}</span>
+        <span className="font-mono text-xs tabular-nums text-foreground">{processed}</span>
+      </div>
+      <div
+        role="progressbar"
+        aria-labelledby="recovery-job-progress-label"
+        aria-valuemin={0}
+        aria-valuemax={totalItems}
+        aria-valuenow={completed}
+        aria-valuetext={processed}
+        className="flex h-2 overflow-hidden rounded-full bg-muted"
+      >
+        {PROGRESS_SEGMENTS.map(({ key, fill }) => (
+          counts[key] > 0 && totalItems > 0 ? (
+            <span
+              key={key}
+              aria-hidden
+              className={cn("block h-full", fill)}
+              style={{ width: `${(Math.min(counts[key], totalItems) / totalItems) * 100}%` }}
+            />
+          ) : null
+        ))}
+      </div>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-3">
+        {PROGRESS_SEGMENTS.map(({ key, fill }) => (
+          <div key={key} className="min-w-0">
+            <dt className="flex items-center gap-1.5 text-muted-foreground">
+              <span aria-hidden className={cn("size-2 shrink-0 rounded-full", fill)} />
+              {t(`backupAssets.recovery.job.itemOutcome.${key}`)}
+            </dt>
+            <dd className="mt-0.5 font-mono tabular-nums">{counts[key]}</dd>
+          </div>
+        ))}
+        <div className="min-w-0">
+          <dt className="flex items-center gap-1.5 text-muted-foreground">
+            <span aria-hidden className="size-2 shrink-0 rounded-full border border-border bg-muted" />
+            {t("backupAssets.recovery.job.itemOutcome.pending")}
+          </dt>
+          <dd className="mt-0.5 font-mono tabular-nums">{totalItems - completed}</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-muted-foreground">{t("backupAssets.recovery.job.bytesWritten")}</dt>
+          <dd className="mt-0.5 font-mono tabular-nums">{formatBytes(bytesWritten)}</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-muted-foreground">{t("backupAssets.recovery.impact.estimatedBytes")}</dt>
+          <dd className="mt-0.5 font-mono tabular-nums">{formatBytes(job.estimatedBytes)}</dd>
+        </div>
+      </dl>
+    </div>
+  );
+}
+
 export function RecoveryJobPanel({
   job,
   itemPage,
@@ -55,48 +126,49 @@ export function RecoveryJobPanel({
     (job.outcome === "succeeded" || job.outcome === "degraded") &&
     job.failureCategory === null && job.progress.completedItems === job.progress.totalItems &&
     job.progress.failedItems === 0 && resultSet?.lifecycle === "ready";
-  const completed = Math.min(job.progress.totalItems, job.progress.completedItems);
+  // Before a result set exists, the isolated workspace's own plaintext deadline is the only expiry to show.
+  const workspaceDeadline = resultSet === null ? job.plaintextDeadline : null;
 
   return (
     <section aria-labelledby="recovery-job-title" className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <h3 id="recovery-job-title" className="text-sm font-semibold">{t("backupAssets.recovery.job.title")}</h3>
-          <p className="mt-1 font-mono text-[11px] text-muted-foreground">{job.id}</p>
+          <p className="mt-1 break-all font-mono text-[11px] text-muted-foreground">{job.id}</p>
         </div>
         <Badge tone={badgeTone(job.outcome)} data-testid="recovery-job-outcome">
           {t(`backupAssets.recovery.job.outcome.${job.outcome}`)}
         </Badge>
       </div>
 
-      <div className="space-y-2">
-        <div className="flex items-center justify-between gap-3 text-xs">
-          <span>{t("backupAssets.recovery.job.progress")}</span>
-          <span className="font-mono tabular-nums">{completed}/{job.progress.totalItems}</span>
+      <dl className="grid gap-x-4 gap-y-2 text-xs sm:grid-cols-[repeat(auto-fit,minmax(10rem,1fr))]">
+        <div className="min-w-0">
+          <dt className="text-muted-foreground">{t("backupAssets.recovery.target.mode")}</dt>
+          <dd className="mt-0.5">
+            {t(job.targetMode === "isolated" ? "backupAssets.recovery.target.isolated" : "backupAssets.recovery.target.inPlace")}
+          </dd>
         </div>
-        <div
-          role="progressbar"
-          aria-label={t("backupAssets.recovery.job.progress")}
-          aria-valuemin={0}
-          aria-valuemax={job.progress.totalItems}
-          aria-valuenow={completed}
-          className="h-1.5 overflow-hidden rounded-full bg-muted"
-        >
-          <span
-            aria-hidden
-            className="block h-full rounded-full bg-primary"
-            style={{ width: `${job.progress.totalItems === 0 ? 0 : (completed / job.progress.totalItems) * 100}%` }}
-          />
+        <div className="min-w-0">
+          <dt className="text-muted-foreground">{t("backupAssets.recovery.job.updatedAt")}</dt>
+          <dd className="mt-0.5">
+            <time dateTime={job.updatedAt} className="font-mono tabular-nums">
+              {new Date(job.updatedAt).toLocaleString()}
+            </time>
+          </dd>
         </div>
-        <p className="text-xs text-muted-foreground">
-          {t("backupAssets.recovery.job.progressCounts", {
-            succeeded: job.progress.succeededItems,
-            skipped: job.progress.skippedItems,
-            failed: job.progress.failedItems,
-            bytes: formatBytes(job.progress.bytesWritten),
-          })}
-        </p>
-      </div>
+        {workspaceDeadline !== null ? (
+          <div className="min-w-0" data-testid="recovery-job-deadline">
+            <dt className="text-muted-foreground">{t("backupAssets.recovery.results.plaintextDeadline")}</dt>
+            <dd className="mt-0.5">
+              <time dateTime={workspaceDeadline} className="font-mono tabular-nums">
+                {new Date(workspaceDeadline).toLocaleString()}
+              </time>
+            </dd>
+          </div>
+        ) : null}
+      </dl>
+
+      <ProgressSummary job={job} />
 
       {job.failureCategory !== null ? (
         <InlineAlert tone="warning" live={false} title={t("backupAssets.recovery.job.attention") }>
@@ -161,12 +233,15 @@ export function RecoveryJobPanel({
             </Badge>
           </div>
 
-          <p data-testid="recovery-result-deadline" className="text-xs text-muted-foreground">
-            {t("backupAssets.recovery.results.plaintextDeadline")}{" "}
-            <time dateTime={resultSet.plaintextDeadline} className="font-mono tabular-nums">
-              {new Date(resultSet.plaintextDeadline).toLocaleString()}
-            </time>
-          </p>
+          <div data-testid="recovery-result-deadline" className="space-y-0.5 text-xs text-muted-foreground">
+            <p>
+              {t("backupAssets.recovery.results.plaintextDeadline")}{" "}
+              <time dateTime={resultSet.plaintextDeadline} className="font-mono tabular-nums text-foreground">
+                {new Date(resultSet.plaintextDeadline).toLocaleString()}
+              </time>
+            </p>
+            {resultSet.lifecycle === "ready" ? <p>{t("backupAssets.recovery.results.temporaryNote")}</p> : null}
+          </div>
 
           {completeReadyResults ? (
             <ReadyRecoveryResults

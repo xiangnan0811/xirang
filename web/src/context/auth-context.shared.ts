@@ -26,6 +26,18 @@ export type StepUpProofOptions = {
    * signal/action/persist; aborting it cancels the dialog and any in-flight proof POST it owns.
    */
   signal?: AbortSignal;
+  /**
+   * Required for, and only accepted by, intent-bound actions (`asset.guided_recover`): the exact
+   * 64-character lowercase hex plan digest. Such a proof is never cached, persisted, or shared with
+   * another pending request; `persist`/`reuseCached` default to false and `true` is rejected.
+   */
+  intentDigest?: string;
+  /**
+   * Intent-bound actions only, never sent or stored: where focus returns when this attempt's dialog closes
+   * (cancelled, verified or dropped by an auth change). Skipped when it is detached by then or the user has
+   * already moved focus elsewhere; other prompts keep the dialog's default close focus.
+   */
+  returnFocus?: HTMLElement;
 };
 
 export type AuthContextValue = {

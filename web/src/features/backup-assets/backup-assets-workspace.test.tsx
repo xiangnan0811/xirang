@@ -6,11 +6,13 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { runAxe } from "@/test/a11y-helpers";
 import type { AuthRole } from "@/context/auth-context.shared";
+import { bumpAuthSessionGeneration, type SessionExpiryReturn } from "@/lib/api/core";
 import type { BackupAsset, BackupRecoveryPoint, SavedAssetSearch } from "@/types/domain";
 
 import { createInitialBackupAssetsState } from "./backup-assets-state";
 import { defaultBackupAssetsRouteState, updateBackupAssetsRoute, type BackupAssetsRouteState } from "./backup-assets-route-state";
 import { BackupAssetsWorkspace } from "./backup-assets-workspace";
+import type { GuidedRecoveryFormProps } from "./guided-recovery-form";
 import type { BackupAssetsController } from "./use-backup-assets-state";
 import { buildAssetRows, recoveryPoint, renderBackupSurface as render, repository } from "./__tests__/test-utils";
 
@@ -53,6 +55,9 @@ const { archivePanelRenderMock } = vi.hoisted(() => ({
 const { recoveryWizardRenderMock } = vi.hoisted(() => ({
   recoveryWizardRenderMock: vi.fn(),
 }));
+const { guidedForm } = vi.hoisted(() => ({
+  guidedForm: { props: null as GuidedRecoveryFormProps | null },
+}));
 
 vi.mock("./processing-coverage-panel", () => ({
   ProcessingCoveragePanel: (props: unknown) => {
@@ -87,6 +92,13 @@ vi.mock("./recovery-plan-wizard", () => ({
   RecoveryPlanWizard: (props: unknown) => {
     recoveryWizardRenderMock(props);
     return <section data-testid="synthetic-recovery-wizard">Synthetic recovery wizard</section>;
+  },
+}));
+
+vi.mock("./guided-recovery-form", () => ({
+  GuidedRecoveryForm: (props: GuidedRecoveryFormProps) => {
+    guidedForm.props = props;
+    return <section data-testid="synthetic-guided-form">Synthetic guided form</section>;
   },
 }));
 
@@ -595,19 +607,89 @@ describe("BackupAssetsWorkspace", () => {
     expect(screen.queryByRole("button", { name: /Processing coverage|处理覆盖/ })).not.toBeInTheDocument();
   });
 
-  it("renders the canonical browser-preview shell with support context kept optional", () => {
+  it("gives the result list the full width until file detail opens, then splits browser and preview", () => {
     setViewport(1440);
     setElementRect(1440);
-    const { container } = render(
+    const row = buildAssetRows(1)[0];
+    const route = {
+      ...defaultBackupAssetsRouteState("data"),
+      repositoryId: repository.id,
+      recoveryPointId: recoveryPoint.id,
+    };
+    const { container, rerender } = render(
       <BackupAssetsWorkspace controller={controller()} onRoutePatch={vi.fn()} onReturnOverview={vi.fn()} />
     );
 
     expect(screen.getByTestId("backup-assets-workspace")).toHaveAttribute("data-viewport", "desktop");
     expect(screen.getByRole("region", { name: /File results|文件结果/ })).toBeInTheDocument();
-    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "42");
+    expect(screen.queryByRole("separator")).not.toBeInTheDocument();
+    expect(screen.queryByRole("complementary", { name: /File inspector|文件检查器/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Focused reading|专注阅读/ })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Open file context|打开文件上下文/ })).toBeInTheDocument();
     expect(screen.queryByLabelText(/Repository|仓库/)).not.toBeInTheDocument();
     expect(container.querySelectorAll('[data-component="data-surface"], [data-component="card"]')).toHaveLength(0);
+
+    rerender(
+      <BackupAssetsWorkspace
+        controller={controller({
+          state: createInitialBackupAssetsState({ ...route, entryId: row.ref.entryId }),
+          selectedRecoveryPoint: recoveryPoint,
+          selectedEntry: { status: "ready", value: row.asset },
+        })}
+        onRoutePatch={vi.fn()}
+        onReturnOverview={vi.fn()}
+      />
+    );
+    expect(screen.getByRole("region", { name: /File results|文件结果/ })).toBeInTheDocument();
+    expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "42");
+    expect(screen.getByRole("complementary", { name: /File inspector|文件检查器/ })).toHaveTextContent(row.asset.name);
+  });
+
+  it("keeps the opened desktop result focused and scrolled while detail opens and closes", async () => {
+    setViewport(1440);
+    setElementRect(1440);
+    const user = userEvent.setup();
+    const rows = buildAssetRows(24);
+    const route = {
+      ...defaultBackupAssetsRouteState("data"),
+      repositoryId: repository.id,
+      recoveryPointId: recoveryPoint.id,
+      layout: "list" as const,
+    };
+    const onRoutePatch = vi.fn();
+    const renderWorkspace = (selected: boolean) => {
+      const state = createInitialBackupAssetsState(selected ? { ...route, entryId: rows[2].ref.entryId } : route);
+      state.result = {
+        status: "ready", requestKey: "desktop-detail", generation: 1, rows, nextCursor: null,
+        coverage: "complete", authoritativeEmpty: false, directory: null,
+      };
+      return (
+        <BackupAssetsWorkspace
+          controller={controller({
+            state,
+            selectedRecoveryPoint: recoveryPoint,
+            selectedEntry: selected ? { status: "ready", value: rows[2].asset } : { status: "idle", value: null },
+          })}
+          onRoutePatch={onRoutePatch}
+          onReturnOverview={vi.fn()}
+        />
+      );
+    };
+    const rendered = render(renderWorkspace(false));
+    (await screen.findByRole("list")).scrollTop = 88;
+
+    await user.click(screen.getByRole("button", { name: new RegExp(rows[2].asset.name) }));
+    expect(onRoutePatch).toHaveBeenCalledWith({ entryId: rows[2].ref.entryId });
+    rendered.rerender(renderWorkspace(true));
+    expect(screen.getByRole("separator")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("list").scrollTop).toBe(88));
+    await waitFor(() => expect(screen.getByRole("button", { name: new RegExp(rows[2].asset.name) })).toHaveFocus());
+
+    await user.click(screen.getByRole("button", { name: /Close file inspector|关闭文件检查器/ }));
+    rendered.rerender(renderWorkspace(false));
+    expect(screen.queryByRole("separator")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("list").scrollTop).toBe(88));
+    await waitFor(() => expect(screen.getByRole("button", { name: new RegExp(rows[2].asset.name) })).toHaveFocus());
   });
 
   it.each([390, 1440])(
@@ -701,10 +783,21 @@ describe("BackupAssetsWorkspace", () => {
   it("does not persist presentation widths through legacy workspace preferences", () => {
     setViewport(1440);
     setElementRect(1440);
+    const row = buildAssetRows(1)[0];
+    const route = {
+      ...defaultBackupAssetsRouteState("data"),
+      repositoryId: repository.id,
+      recoveryPointId: recoveryPoint.id,
+      entryId: row.ref.entryId,
+    };
 
     render(
       <BackupAssetsWorkspace
-        controller={controller()}
+        controller={controller({
+          state: createInitialBackupAssetsState(route),
+          selectedRecoveryPoint: recoveryPoint,
+          selectedEntry: { status: "ready", value: row.asset },
+        })}
         preferences={{ version: 1, layout: "list", contextWidth: 320, inspectorWidth: 480 }}
         onRoutePatch={vi.fn()}
         onReturnOverview={vi.fn()}
@@ -2223,5 +2316,128 @@ describe("BackupAssetsWorkspace", () => {
       await Promise.resolve();
     });
     await waitFor(() => expect(archivePanelRenderMock.mock.calls.at(-1)?.[0]).toMatchObject({ online: true }));
+  });
+});
+
+describe("BackupAssetsWorkspace guided Start dispatch", () => {
+  const planId = "e".repeat(32);
+  const filesHref = `/app/backups/data?repositoryId=${"a".repeat(32)}&exportJobId=job-1#entry`;
+  const filesState = { usr: null, key: "files-entry", idx: 3 };
+  const currentHref = () => `${window.location.pathname}${window.location.search}${window.location.hash}`;
+
+  async function renderGuided() {
+    setViewport(1440);
+    window.history.replaceState(filesState, "", filesHref);
+    guidedForm.props = null;
+    const onRoutePatch = vi.fn();
+    const selectedPoint = {
+      ...recoveryPoint,
+      catalog: recoveryPoint.catalog.status === "available" ? {
+        status: "available" as const,
+        value: {
+          ...recoveryPoint.catalog.value,
+          generation: {
+            id: "c".repeat(32), sequence: 4, state: "complete" as const,
+            startedAt: "2026-08-16T12:00:00Z", finishedAt: "2026-08-16T12:01:00Z",
+            errorCode: "" as const, correlationId: "guided-generation",
+          },
+        },
+      } : recoveryPoint.catalog,
+    };
+    const rsync = { ...repository, providerKind: "rsync" as const };
+    const view = render(
+      <BackupAssetsWorkspace
+        controller={controller({
+          state: createInitialBackupAssetsState({
+            ...defaultBackupAssetsRouteState("data"), repositoryId: rsync.id, recoveryPointId: selectedPoint.id,
+          }),
+          repositories: { status: "ready", items: [{ status: "available", value: rsync }], nextCursor: null },
+          selectedRecoveryPoint: selectedPoint,
+        })}
+        processingRuntime={{ token: "admin-token", role: "admin", userId: 17, ensureStepUpProof: vi.fn() }}
+        onRoutePatch={onRoutePatch}
+        onReturnOverview={vi.fn()}
+      />,
+    );
+    await userEvent.setup().click(screen.getByRole("button", { name: /Restore this version|恢复此版本/ }));
+    await screen.findByTestId("synthetic-guided-form");
+    const props = guidedForm.props!;
+    let expiry!: SessionExpiryReturn;
+    act(() => {
+      expiry = props.onBeforeDispatch!(planId) as SessionExpiryReturn;
+    });
+    return { props, expiry, onRoutePatch, unmount: view.unmount };
+  }
+
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("hands Start the plan-only route it wrote and the Files route it replaced", async () => {
+    const { expiry } = await renderGuided();
+
+    expect(expiry).toEqual({ at: currentHref(), path: filesHref });
+    expect(expiry.at).toContain(`planId=${planId}`);
+    expect(window.history.state).toMatchObject(filesState);
+  });
+
+  it("restores the exact Files entry after a definite rejection while it still owns it", async () => {
+    const { props } = await renderGuided();
+
+    act(() => props.onDispatchRejected!(planId));
+
+    expect(currentHref()).toBe(filesHref);
+    expect(window.history.state).toEqual(filesState);
+  });
+
+  it.each([
+    ["a newer entry", () => window.history.pushState({ key: "overview" }, "", "/app/backups/overview")],
+    ["a router replace of the same href", () => window.history.replaceState({ key: "replaced" }, "", currentHref())],
+  ])("never rewrites %s after a late rejection", async (_label, move) => {
+    const { props } = await renderGuided();
+    move();
+    const movedHref = currentHref();
+    const movedState: unknown = window.history.state;
+
+    act(() => props.onDispatchRejected!(planId));
+
+    expect(currentHref()).toBe(movedHref);
+    expect(window.history.state).toEqual(movedState);
+  });
+
+  it("leaves the entry to the login redirect once the session expired", async () => {
+    const { props, expiry } = await renderGuided();
+    bumpAuthSessionGeneration();
+
+    act(() => props.onDispatchRejected!(planId));
+
+    expect(currentHref()).toBe(expiry.at);
+  });
+
+  it("neither rolls back nor navigates from a callback that outlives the workspace", async () => {
+    const { props, expiry, onRoutePatch, unmount } = await renderGuided();
+    unmount();
+
+    props.onRouteChange({ planId, jobId: "f".repeat(32) });
+    props.onDispatchRejected!(planId);
+
+    expect(onRoutePatch).not.toHaveBeenCalled();
+    expect(currentHref()).toBe(expiry.at);
+  });
+
+  it("follows an accepted Start only from the entry it owns", async () => {
+    const jobId = "f".repeat(32);
+    const owned = await renderGuided();
+    act(() => owned.props.onRouteChange({ planId, jobId }));
+    expect(owned.onRoutePatch).toHaveBeenCalledWith(
+      expect.objectContaining({ page: "recovery", guided: true, planId, jobId }), { replace: true },
+    );
+    owned.unmount();
+
+    const moved = await renderGuided();
+    window.history.pushState({ key: "overview" }, "", "/app/backups/overview");
+    act(() => moved.props.onRouteChange({ planId, jobId }));
+    expect(moved.onRoutePatch).not.toHaveBeenCalled();
+    expect(currentHref()).toBe("/app/backups/overview");
   });
 });

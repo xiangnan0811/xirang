@@ -495,6 +495,11 @@ func TestRecoveryRBACRouterRegistersTaskNineRouteMatrix(t *testing.T) {
 		path   string
 	}{
 		{http.MethodPost, "/api/v1/recovery-plans"},
+		{http.MethodPost, "/api/v1/recovery-plans/guided"},
+		{http.MethodPost, "/api/v1/recovery-plans/guided/launch-options"},
+		{http.MethodPost, "/api/v1/recovery-plans/:id/guided-intent"},
+		{http.MethodPost, "/api/v1/recovery-plans/:id/guided-start"},
+		{http.MethodGet, "/api/v1/recovery-plans/:id/guided-job"},
 		{http.MethodGet, "/api/v1/recovery-plans/:id"},
 		{http.MethodPost, "/api/v1/recovery-plans/:id/preflights"},
 		{http.MethodPost, "/api/v1/recovery-plans/:id/security-overrides"},
@@ -502,6 +507,7 @@ func TestRecoveryRBACRouterRegistersTaskNineRouteMatrix(t *testing.T) {
 		{http.MethodPost, "/api/v1/recovery-plans/:id/execute"},
 		{http.MethodPost, "/api/v1/recovery-plans/:id/cancel"},
 		{http.MethodGet, "/api/v1/recovery-jobs/:id"},
+		{http.MethodGet, "/api/v1/recovery-jobs/:id/delivery"},
 		{http.MethodGet, "/api/v1/recovery-jobs/:id/items"},
 		{http.MethodGet, "/api/v1/recovery-jobs/:id/results"},
 		{http.MethodPost, "/api/v1/recovery-jobs/:id/cancel"},
@@ -563,6 +569,11 @@ func TestRecoveryRouteMatrixEnforcesAuthenticatedAdminRecoverRBACWithClosedEnvel
 		path   string
 	}{
 		{http.MethodPost, "/api/v1/recovery-plans"},
+		{http.MethodPost, "/api/v1/recovery-plans/guided"},
+		{http.MethodPost, "/api/v1/recovery-plans/guided/launch-options"},
+		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/guided-intent"},
+		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/guided-start"},
+		{http.MethodGet, "/api/v1/recovery-plans/" + id + "/guided-job"},
 		{http.MethodGet, "/api/v1/recovery-plans/" + id},
 		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/preflights"},
 		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/security-overrides"},
@@ -570,6 +581,7 @@ func TestRecoveryRouteMatrixEnforcesAuthenticatedAdminRecoverRBACWithClosedEnvel
 		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/execute"},
 		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/cancel"},
 		{http.MethodGet, "/api/v1/recovery-jobs/" + id},
+		{http.MethodGet, "/api/v1/recovery-jobs/" + id + "/delivery"},
 		{http.MethodGet, "/api/v1/recovery-jobs/" + id + "/items?page=1&page_size=25"},
 		{http.MethodGet, "/api/v1/recovery-jobs/" + id + "/results?page=1&page_size=25"},
 		{http.MethodPost, "/api/v1/recovery-jobs/" + id + "/cancel"},

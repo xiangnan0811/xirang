@@ -35,6 +35,7 @@ export interface BackupAssetsRouteState {
   exportJobId?: string;
   planId?: string;
   jobId?: string;
+  guided?: true;
   scope: BackupAssetsScope;
   types: CatalogEntryType[];
   tagId?: string;
@@ -79,7 +80,7 @@ const DATA_QUERY_KEYS = new Set([
   "layout",
   "inspectorTab",
 ]);
-const RECOVERY_QUERY_KEYS = new Set(["taskId", "recoveryPointId", "planId", "jobId", "inspectorTab"]);
+const RECOVERY_QUERY_KEYS = new Set(["taskId", "recoveryPointId", "planId", "jobId", "guided", "inspectorTab"]);
 const ENTRY_TYPES: readonly CatalogEntryType[] = [
   "directory",
   "file",
@@ -140,6 +141,7 @@ export function serializeBackupAssetsRoute(state: BackupAssetsRouteState): strin
     appendString(params, "recoveryPointId", normalized.recoveryPointId);
     appendString(params, "planId", normalized.planId);
     appendString(params, "jobId", normalized.jobId);
+    if (normalized.guided) params.set("guided", "1");
     if (normalized.inspectorTab !== "evidence") params.set("inspectorTab", normalized.inspectorTab);
     return withQuery(RECOVERY_PATH, params);
   }
@@ -373,6 +375,7 @@ function parseRecoveryRoute(params: URLSearchParams): BackupAssetsRouteResult {
   const recoveryPointId = parseOpaqueId(params.get("recoveryPointId"));
   const planId = parseOpaqueId(params.get("planId"));
   const jobId = parseOpaqueId(params.get("jobId"));
+  const guided = params.get("guided");
   const tab = params.get("inspectorTab") ?? "evidence";
   if (
     (params.has("taskId") && taskId === undefined) ||
@@ -380,6 +383,7 @@ function parseRecoveryRoute(params: URLSearchParams): BackupAssetsRouteResult {
     (params.has("planId") && planId === undefined) ||
     (params.has("jobId") && jobId === undefined) ||
     (jobId !== undefined && planId === undefined) ||
+    (guided !== null && (guided !== "1" || planId === undefined)) ||
     (tab !== "evidence" && tab !== "diff")
   ) {
     return invalid(RECOVERY_PATH);
@@ -392,6 +396,7 @@ function parseRecoveryRoute(params: URLSearchParams): BackupAssetsRouteResult {
       recoveryPointId,
       planId,
       jobId,
+      guided: guided === null ? undefined : true,
       inspectorTab: tab,
     },
   };
@@ -504,6 +509,7 @@ function isValidState(state: BackupAssetsRouteState): boolean {
       state.savedSearchId === undefined &&
       state.exportJobId === undefined &&
       (state.jobId === undefined || state.planId !== undefined) &&
+      (state.guided === undefined || (state.guided === true && state.planId !== undefined)) &&
       state.scope === "current" &&
       state.types.length === 0 &&
       state.tagId === undefined &&
@@ -515,7 +521,7 @@ function isValidState(state: BackupAssetsRouteState): boolean {
     );
   }
 
-  if (state.planId !== undefined || state.jobId !== undefined) return false;
+  if (state.planId !== undefined || state.jobId !== undefined || state.guided !== undefined) return false;
 
   if ((state.parentEntryId !== undefined || state.entryId !== undefined) && state.recoveryPointId === undefined) return false;
   if (state.scope === "all_retained" && state.recoveryPointId !== undefined) return false;

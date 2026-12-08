@@ -21,6 +21,12 @@ var (
 	ErrRecoveryAPIInvalidPage    = errors.New("invalid recovery API page")
 )
 
+// GuidedPlanEndpoint is the server-owned provenance of isolated guided plans.
+const GuidedPlanEndpoint = "/api/v1/recovery-plans/guided"
+
+// MaxRecoverySelectionItems is the hard bound shared by plan selection callers.
+const MaxRecoverySelectionItems = exactSelectionMaxItems
+
 const (
 	recoveryAPIDefaultPageSize = 25
 	recoveryAPIHardPageSize    = 100
@@ -137,6 +143,7 @@ const (
 	RecoveryPublicFailureRemoteOutcomeUnresolved RecoveryPublicFailureCategory = "remote_outcome_unresolved"
 	RecoveryPublicFailurePartialWrite            RecoveryPublicFailureCategory = "partial_write"
 	RecoveryPublicFailureCleanupUnavailable      RecoveryPublicFailureCategory = "cleanup_unavailable"
+	RecoveryPublicFailureGuidedDeliveryFailed    RecoveryPublicFailureCategory = "guided_delivery_failed"
 )
 
 type RecoveryJobProgressView struct {
@@ -1374,6 +1381,8 @@ func recoveryPublicFailureCategory(value string) (RecoveryPublicFailureCategory,
 		return RecoveryPublicFailurePartialWrite, true
 	case recoveryCleanupKeyUnavailableFailureCategory:
 		return RecoveryPublicFailureCleanupUnavailable, true
+	case "guided_delivery_failed":
+		return RecoveryPublicFailureGuidedDeliveryFailed, true
 	default:
 		return "", false
 	}

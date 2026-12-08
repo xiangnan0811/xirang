@@ -3890,6 +3890,7 @@ type CreateOwnedJobDirRequest struct {
 type OwnedJobDir struct {
 	Object              TargetObjectRef
 	MarkerBindingDigest string `json:"-"`
+	MarkerSHA256        string `json:"-"`
 	TargetRevision      string
 }
 
@@ -10034,8 +10035,10 @@ func recoveryOwnedJobDirObservation(
 	request CreateOwnedJobDirRequest,
 	marker []byte,
 ) OwnedJobDir {
+	markerSum := sha256.Sum256(marker)
 	return OwnedJobDir{
 		Object: request.Object, MarkerBindingDigest: request.MarkerBindingDigest,
+		MarkerSHA256: hex.EncodeToString(markerSum[:]),
 		TargetRevision: recoveryOwnedWorkspaceObservationRevision(
 			binding, request.Object.PrivateRelativeLocator, marker,
 		),

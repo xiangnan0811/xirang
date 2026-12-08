@@ -315,7 +315,8 @@ func (service *ResultLifecycleService) loadSealedCandidates(
 			if expired {
 				return query.Where("plaintext_deadline <= ?", now)
 			}
-			return query.Where("plaintext_deadline > ?", now)
+			return query.Where("plaintext_deadline > ?", now).
+				Where("NOT EXISTS (SELECT 1 FROM backup_asset_recovery_deliveries AS delivery WHERE delivery.job_id = backup_asset_recovery_jobs.id)")
 		}
 		if window.highWaterCreatedAt.IsZero() {
 			var high recoverySealedResultCandidate
@@ -389,6 +390,13 @@ func (service *ResultLifecycleService) publishRecoveryResults(
 			return loaded.Error
 		}
 		if loaded.RowsAffected != 1 {
+			return ErrInvalidResultPublication
+		}
+		guided, err := guidedDeliveryExistsTx(ctx, tx, job.ID)
+		if err != nil {
+			return err
+		}
+		if guided {
 			return ErrInvalidResultPublication
 		}
 		now := service.now().UTC()

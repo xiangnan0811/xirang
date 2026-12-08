@@ -1078,6 +1078,113 @@ describe("apiClient 会话跳转", () => {
     expect(location.href).not.toContain("exportJobId");
     expect(location.href).toContain("layout%3Dtable");
   });
+
+  describe("sessionExpiryReturn", () => {
+    const planHref = "/app/backups/recovery?recoveryPointId=rp-1&planId=plan-1&guided=1";
+    const filesHref = "/app/backups/data?recoveryPointId=rp-1&exportJobId=job-1&layout=table#entry";
+
+    function stubLocation(pathname: string, search = "", hash = "") {
+      const location = { href: `http://localhost${pathname}${search}${hash}`, hostname: "localhost", pathname, search, hash };
+      vi.stubGlobal("window", { location, sessionStorage });
+      return location;
+    }
+
+    function redirectOf(href: string): string | null {
+      return new URL(href, "http://localhost").searchParams.get("redirect");
+    }
+
+    it("returns the login to the named route while the browser still shows exactly `at`", async () => {
+      const location = stubLocation("/app/backups/recovery", "?recoveryPointId=rp-1&planId=plan-1&guided=1");
+      fetchMock.mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "expired" })));
+
+      await expect(request("/protected", {
+        method: "POST", token: "request-token", sessionExpiryReturn: { at: planHref, path: filesHref },
+      })).rejects.toMatchObject({ status: 401 });
+
+      expect(redirectOf(location.href)).toBe("/app/backups/data?recoveryPointId=rp-1&layout=table#entry");
+    });
+
+    it("uses the current location once the browser moved away from `at`", async () => {
+      const location = stubLocation("/app/backups/overview", "?tab=health");
+      fetchMock.mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "expired" })));
+
+      await expect(request("/protected", {
+        method: "POST", token: "request-token", sessionExpiryReturn: { at: planHref, path: filesHref },
+      })).rejects.toMatchObject({ status: 401 });
+
+      expect(redirectOf(location.href)).toBe("/app/backups/overview?tab=health");
+    });
+
+    it("matches `at` exactly, including the hash", async () => {
+      const location = stubLocation("/app/backups/recovery", "?recoveryPointId=rp-1&planId=plan-1&guided=1", "#later");
+      fetchMock.mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "expired" })));
+
+      await expect(request("/protected", {
+        method: "POST", token: "request-token", sessionExpiryReturn: { at: planHref, path: filesHref },
+      })).rejects.toMatchObject({ status: 401 });
+
+      expect(redirectOf(location.href)).toBe(`${planHref}#later`);
+    });
+
+    it.each([
+      ["an absolute URL", "https://evil.example/app/backups/data"],
+      ["a protocol-relative URL", "//evil.example/app/backups/data"],
+      ["a backslash", "/app\\evil"],
+      ["a non-app route", "/login?redirect=%2Fapp"],
+      ["surrounding whitespace", " /app/backups/data"],
+    ])("ignores %s as the return route", async (_label, path) => {
+      const location = stubLocation("/app/backups/recovery", "?recoveryPointId=rp-1&planId=plan-1&guided=1");
+      fetchMock.mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "expired" })));
+
+      await expect(request("/protected", {
+        method: "POST", token: "request-token", sessionExpiryReturn: { at: planHref, path },
+      })).rejects.toMatchObject({ status: 401 });
+
+      expect(redirectOf(location.href)).toBe(planHref);
+    });
+
+    it("leaves requests without it on the current location", async () => {
+      const location = stubLocation("/app/backups/recovery", "?recoveryPointId=rp-1&planId=plan-1&guided=1");
+      fetchMock.mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "expired" })));
+
+      await expect(request("/protected", { token: "request-token" })).rejects.toMatchObject({ status: 401 });
+
+      expect(redirectOf(location.href)).toBe(planHref);
+    });
+
+    it("never redirects for a stale session's 401 or a non-401 failure", async () => {
+      const location = stubLocation("/app/backups/recovery", "?recoveryPointId=rp-1&planId=plan-1&guided=1");
+      const originalHref = location.href;
+      sessionStorage.setItem("xirang-auth-token", "new-token");
+      fetchMock
+        .mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "expired" })))
+        .mockResolvedValueOnce(createMockResponse(403, JSON.stringify({ code: 403, message: "denied" })));
+      const options = {
+        method: "POST" as const, token: "old-token", sessionExpiryReturn: { at: planHref, path: filesHref },
+      };
+
+      await expect(request("/protected", options)).rejects.toMatchObject({ status: 401 });
+      await expect(request("/protected", { ...options, token: "new-token" })).rejects.toMatchObject({ status: 403 });
+
+      expect(location.href).toBe(originalHref);
+      expect(sessionStorage.getItem("xirang-auth-token")).toBe("new-token");
+    });
+
+    it("is never sent with the request", async () => {
+      stubLocation("/app/backups/recovery");
+      fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({ code: 0, message: "ok", data: null })));
+
+      await request("/protected", {
+        method: "POST", token: "request-token", body: { a: 1 }, sessionExpiryReturn: { at: planHref, path: filesHref },
+      });
+
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      const sent = `${url}${JSON.stringify(init.headers)}${String(init.body)}`;
+      expect(sent).not.toContain("backups/data");
+      expect(sent).not.toContain("guided");
+    });
+  });
+
   it("延迟到达的旧 401 不会清掉新会话或跳转", async () => {
     const location = {
       href: "http://localhost/app/overview",

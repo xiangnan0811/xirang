@@ -251,18 +251,19 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 		return CreatePlanRequest{}, err
 	}
 
+	targetSecurity := recoveryPlanTargetSecurity(intent.Endpoint, security)
 	expiresAt := now.Add(materializer.policy.PreflightTTL)
 	target, err := materializer.targets.EnumerateRecoveryPlanTarget(observeCtx, RecoveryPlanTargetEnumerationRequest{
 		RequesterID: intent.RequesterID, SelectionDigest: selection.SelectionDigest,
 		TargetMode: intent.TargetMode, TargetNodeID: intent.TargetNodeID, TargetRootID: intent.TargetRootID,
-		ConflictPolicy: intent.ConflictPolicy, Items: cloneRecoveryPlanSourceItemEvidence(security.Items),
+		ConflictPolicy: intent.ConflictPolicy, Items: targetSecurity.Items,
 		MaxRows: materializer.policy.MaxTargetRows, MaxBytes: materializer.policy.MaxTargetBytes,
 		ExpiresAt: expiresAt,
 	})
 	if err != nil {
 		return CreatePlanRequest{}, err
 	}
-	products, err := validateRecoveryPlanTargetEnumeration(intent, selection, security, target, materializer.policy)
+	products, err := validateRecoveryPlanTargetEnumeration(intent, selection, targetSecurity, target, materializer.policy)
 	if err != nil {
 		return CreatePlanRequest{}, err
 	}
@@ -341,6 +342,10 @@ func validateRecoveryPlanTargetEnumeration(
 		enumeration.Target.NodeID != intent.TargetNodeID || enumeration.Target.RootID != intent.TargetRootID {
 		return RecoveryOperationProducts{}, ErrRecoveryTargetChanged
 	}
+	if intent.Endpoint == GuidedPlanEndpoint && (len(security.Items) == 0 ||
+		enumeration.Target.EncryptedRelativePath != security.Items[0].TargetRelativeLocator) {
+		return RecoveryOperationProducts{}, ErrRecoveryTargetChanged
+	}
 	rebuilt, err := NewOperationProducts(RecoveryOperationProductsInput{
 		TargetMode: intent.TargetMode, ConflictPolicy: intent.ConflictPolicy,
 		Operations: enumeration.Operations.Rows,
@@ -364,6 +369,13 @@ func validateRecoveryPlanTargetEnumeration(
 	}
 	seen := make(map[backupasset.AssetRef]struct{}, len(wanted))
 	for _, operation := range rebuilt.Rows {
+		if intent.Endpoint == GuidedPlanEndpoint {
+			pathDigest, pathErr := TargetPathDigest(intent.TargetRootID, enumeration.Target.RootLocatorDigest, operation.TargetRelativeLocator)
+			semanticDigest, semanticErr := SemanticTargetDigest(intent.TargetMode, intent.TargetRootID, enumeration.Target.RootLocatorDigest, operation.TargetRelativeLocator)
+			if pathErr != nil || semanticErr != nil || pathDigest != operation.TargetPathDigest || semanticDigest != operation.SemanticTargetDigest {
+				return RecoveryOperationProducts{}, ErrRecoveryTargetChanged
+			}
+		}
 		if operation.Kind == RecoveryOperationDelete {
 			continue
 		}
@@ -384,8 +396,16 @@ func validateRecoveryPlanTargetEnumeration(
 	return rebuilt, nil
 }
 
-func cloneRecoveryPlanSourceItemEvidence(items []RecoveryPlanSourceItemEvidence) []RecoveryPlanSourceItemEvidence {
-	return append([]RecoveryPlanSourceItemEvidence(nil), items...)
+// The source evidence remains in its original namespace. Only the target-side
+// copy is remapped into the independently prepared guided payload directory.
+func recoveryPlanTargetSecurity(endpoint string, security RecoveryPlanSecurityEvidence) RecoveryPlanSecurityEvidence {
+	security.Items = append([]RecoveryPlanSourceItemEvidence(nil), security.Items...)
+	if endpoint == GuidedPlanEndpoint {
+		for index := range security.Items {
+			security.Items[index].TargetRelativeLocator = guidedPayloadPrefix + security.Items[index].TargetRelativeLocator
+		}
+	}
+	return security
 }
 
 func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
@@ -412,6 +432,9 @@ func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
 		!plan.PreflightExpiresAt.After(now) || plan.PreflightExpiresAt.Sub(now) > materializer.policy.PreflightTTL {
 		return PreflightPersistenceRequest{}, ErrRecoveryPreflightConflict
 	}
+	if plan.Endpoint == GuidedPlanEndpoint && (plan.Target.Mode != TargetModeIsolated || plan.ConflictPolicy != ConflictFailOnConflict) {
+		return PreflightPersistenceRequest{}, ErrRecoveryPreflightConflict
+	}
 	observeCtx, cancel := context.WithTimeout(nonNilRecoveryAPIContext(ctx), materializer.policy.ObservationTimeout)
 	defer cancel()
 	security, err := materializer.security.ObserveRecoveryPlanSecurity(observeCtx, RecoveryPlanSecurityRequest{
@@ -431,10 +454,11 @@ func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
 	if security.CapabilityRevision != plan.CapabilityRevision || security.Security.Decision != plan.SecurityDecision {
 		return PreflightPersistenceRequest{}, ErrRecoverySourceChanged
 	}
+	targetSecurity := recoveryPlanTargetSecurity(plan.Endpoint, security)
 	target, err := materializer.targets.EnumerateRecoveryPlanTarget(observeCtx, RecoveryPlanTargetEnumerationRequest{
 		RequesterID: request.RequesterID, SelectionDigest: plan.Selection.SelectionDigest,
 		TargetMode: plan.Target.Mode, TargetNodeID: plan.Target.NodeID, TargetRootID: plan.Target.RootID,
-		ConflictPolicy: plan.ConflictPolicy, Items: cloneRecoveryPlanSourceItemEvidence(security.Items),
+		ConflictPolicy: plan.ConflictPolicy, Items: targetSecurity.Items,
 		MaxRows: materializer.policy.MaxTargetRows, MaxBytes: materializer.policy.MaxTargetBytes,
 		ExpiresAt: plan.PreflightExpiresAt,
 	})
@@ -442,9 +466,9 @@ func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
 		return PreflightPersistenceRequest{}, err
 	}
 	products, err := validateRecoveryPlanTargetEnumeration(CreatePlanIntentRequest{
-		TargetMode: plan.Target.Mode, TargetNodeID: plan.Target.NodeID,
+		Endpoint: plan.Endpoint, TargetMode: plan.Target.Mode, TargetNodeID: plan.Target.NodeID,
 		TargetRootID: plan.Target.RootID, ConflictPolicy: plan.ConflictPolicy,
-	}, plan.Selection, security, target, materializer.policy)
+	}, plan.Selection, targetSecurity, target, materializer.policy)
 	if err != nil {
 		return PreflightPersistenceRequest{}, err
 	}
@@ -584,7 +608,7 @@ func (service *ApplicationService) Preflight(
 }
 
 func validateCreatePlanIntent(intent CreatePlanIntentRequest) error {
-	if intent.RequesterID == 0 || intent.Endpoint != "/api/v1/recovery-plans" ||
+	if intent.RequesterID == 0 || (intent.Endpoint != "/api/v1/recovery-plans" && intent.Endpoint != GuidedPlanEndpoint) ||
 		len(intent.IdempotencyKey) < 16 || len(intent.IdempotencyKey) > 256 ||
 		strings.TrimSpace(intent.IdempotencyKey) != intent.IdempotencyKey ||
 		backupasset.ValidateOpaqueID(intent.RepositoryID) != nil ||
@@ -593,7 +617,8 @@ func validateCreatePlanIntent(intent CreatePlanIntentRequest) error {
 		intent.TargetMode.Validate() != nil || intent.TargetNodeID == 0 ||
 		!validBoundedOpaque(intent.TargetRootID, targetRootIDMax) || intent.ConflictPolicy.Validate() != nil ||
 		len(intent.EntryIDs) == 0 || len(intent.EntryIDs) > exactSelectionMaxItems ||
-		(intent.ConflictPolicy == ConflictExactMirror && intent.TargetMode != TargetModeInPlace) {
+		(intent.ConflictPolicy == ConflictExactMirror && intent.TargetMode != TargetModeInPlace) ||
+		(intent.Endpoint == GuidedPlanEndpoint && (intent.TargetMode != TargetModeIsolated || intent.ConflictPolicy != ConflictFailOnConflict)) {
 		return ErrInvalidRecoveryPlan
 	}
 	seen := make(map[string]struct{}, len(intent.EntryIDs))

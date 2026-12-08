@@ -151,7 +151,7 @@ func (s *Service) recoveryEnrollmentClaims(token string) (*Claims, error) {
 	if !ok || claims.Purpose != PurposeRecoveryEnrollment || claims.UserID == 0 || !isKnownRecoveryCodeRole(claims.Role) ||
 		claims.Subject != strconv.FormatUint(uint64(claims.UserID), 10) || !lowerHexID(claims.ID) || !lowerHexID(claims.EnrollmentID) ||
 		claims.IssuedAt == nil || claims.ExpiresAt == nil || claims.NotBefore != nil ||
-		claims.SessionID != "" || claims.StepUpAction != "" || claims.TOTPBinding != "" ||
+		claims.SessionID != "" || claims.StepUpAction != "" || claims.StepUpIntentDigest != "" || claims.TOTPBinding != "" ||
 		!claims.ExpiresAt.Equal(claims.IssuedAt.Add(TOTPEnrollmentTTL)) || !claims.ExpiresAt.After(identityNow(s)) {
 		return nil, ErrRecoveryEnrollmentInvalid
 	}

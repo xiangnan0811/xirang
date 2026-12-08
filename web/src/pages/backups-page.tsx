@@ -8,9 +8,11 @@ import { useAuth } from "@/context/auth-context.hooks";
 import { canAccessBackupData, getBackupActivePage } from "@/lib/backup-navigation";
 import { cn } from "@/lib/utils";
 
+import "./backups-page.css";
+
 const routeTabs = [
-  { page: "data", path: "/app/backups/data", labelKey: "backups.tabs.data" },
   { page: "overview", path: "/app/backups/overview", labelKey: "backups.tabs.overview" },
+  { page: "data", path: "/app/backups/data", labelKey: "backups.tabs.data" },
   { page: "recovery", path: "/app/backups/recovery", labelKey: "backups.tabs.recovery" },
 ] as const;
 
@@ -34,6 +36,7 @@ export function BackupsPage() {
     setLastDataSearch(location.search);
   }
   const filesSearch = routeActivePage === "data" ? location.search : lastDataSearch;
+  const filesHref = `/app/backups/data${filesSearch}`;
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLAnchorElement>, index: number) => {
     let targetIndex: number | null = null;
@@ -49,7 +52,7 @@ export function BackupsPage() {
     if (targetIndex === null) return;
     event.preventDefault();
     const target = visibleTabs[targetIndex];
-    navigate(target.page === "data" ? `${target.path}${filesSearch}` : target.path);
+    navigate(target.page === "data" ? filesHref : target.path);
     requestAnimationFrame(() => tabRefs.current[targetIndex]?.focus());
   };
 
@@ -59,7 +62,7 @@ export function BackupsPage() {
         title={t("backups.pageTitle")}
         subtitle={t("backups.pageDesc")}
         actions={
-          <Button shape="pill" size="lg" asChild>
+          <Button variant="outline" className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9" asChild>
             <Link to="/app/tasks">{t("backups.newBackup")}</Link>
           </Button>
         }
@@ -80,7 +83,7 @@ export function BackupsPage() {
                   tabRefs.current[index] = node;
                 }}
                 id={`backups-${tab.page}-tab`}
-                to={tab.page === "data" ? `${tab.path}${filesSearch}` : tab.path}
+                to={tab.page === "data" ? filesHref : tab.path}
                 role="tab"
                 aria-selected={selected}
                 aria-controls={`backups-${tab.page}-panel`}
@@ -112,7 +115,7 @@ export function BackupsPage() {
               hidden={!selected}
               className="min-h-0"
             >
-              {selected ? <Outlet /> : null}
+              {selected ? <Outlet context={filesHref} /> : null}
             </section>
           );
         })}

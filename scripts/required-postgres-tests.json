@@ -2950,6 +2950,19 @@
           ]
         },
         {
+          "name": "TestRecoveryDeliveryMigrationPostgres",
+          "required_paths": [
+            "TestRecoveryDeliveryMigrationPostgres/UnusedDownAndReupgrade",
+            "TestRecoveryDeliveryMigrationPostgres/DeliveryContract",
+            "TestRecoveryDeliveryMigrationPostgres/UsedDownRejected",
+            "TestRecoveryDeliveryMigrationPostgres/SchemaDrift"
+          ]
+        },
+        {
+          "name": "TestRecoveryDeliveryMigrationSQLite",
+          "required_paths": []
+        },
+        {
           "name": "TestComposedSourcesMigrationSQLite",
           "required_paths": []
         },

@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { ClipboardList } from "lucide-react";
+import { CircleCheck, CircleDashed, ClipboardList, FolderSearch, LayoutDashboard } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -12,7 +12,9 @@ import {
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Reveal, Stagger } from "@/components/ui/reveal";
 import { useAuth } from "@/context/auth-context.hooks";
+import type { AuthRole } from "@/context/auth-context.shared";
 import {
+  backupAssetsRecoveryPointHref,
   backupAssetsTaskContextHref,
   defaultBackupAssetsRouteState,
   parseBackupAssetsRoute,
@@ -20,8 +22,9 @@ import {
   type BackupAssetsRouteState,
 } from "@/features/backup-assets/backup-assets-route-state";
 import { RecoveryPlanWizard } from "@/features/backup-assets/recovery-plan-wizard";
+import { GuidedRecoveryProgress } from "@/features/backup-assets/guided-recovery-progress";
 import { useBackupRecovery } from "@/features/backup-assets/use-backup-recovery";
-import { canAccessBackupData, normalizeAppPathname } from "@/lib/backup-navigation";
+import { BACKUP_FILES_PATH, canAccessBackupData, normalizeAppPathname } from "@/lib/backup-navigation";
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 
 const recoveryOverviewHref = serializeBackupAssetsRoute(defaultBackupAssetsRouteState("overview"));
@@ -38,7 +41,45 @@ export function BackupsRecoveryPage() {
     return <Navigate to={route.safePath} replace />;
   }
 
+  if (route.state.guided && route.state.planId) {
+    return <GuidedJobRoute route={route.state} planId={route.state.planId} />;
+  }
+
   return <BackupsRecoveryContent route={route.state} />;
+}
+
+function GuidedJobRoute({ route, planId }: { route: BackupAssetsRouteState; planId: string }) {
+  const { token, role, authTransitioning } = useAuth();
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const available = Boolean(token) && role === "admin" && !authTransitioning;
+
+  return (
+    <Stagger>
+      <Reveal>
+        <DataSurface aria-labelledby="backup-assets-recovery-title" className="mx-auto w-full max-w-3xl">
+          <DataSurfaceHeader
+            title={<span id="backup-assets-recovery-title">{t("backups.recoveryTitle")}</span>}
+            headingLevel="h2"
+          />
+          <DataSurfaceContent className="p-4 sm:p-6">
+            {available ? (
+              <GuidedRecoveryProgress
+                key={planId}
+                planId={planId}
+                jobId={route.jobId ?? null}
+                onRouteChange={({ jobId }) => navigate(serializeBackupAssetsRoute({ ...route, jobId: jobId ?? undefined }), { replace: true })}
+              />
+            ) : (
+              <InlineAlert tone="critical" title={t("backupAssets.recovery.unavailable.title")}>
+                {t("backupAssets.recovery.unavailable.body")}
+              </InlineAlert>
+            )}
+          </DataSurfaceContent>
+        </DataSurface>
+      </Reveal>
+    </Stagger>
+  );
 }
 
 function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
@@ -118,14 +159,52 @@ function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
     );
   }
 
-  const { recoveryPointId, taskId } = route;
-  const allowTaskData = canAccessBackupData(role) && !authTransitioning;
-  const taskDataHref = taskId !== undefined && allowTaskData
-    ? backupAssetsTaskContextHref(taskId)
-    : null;
-  const showOverviewAction = recoveryPointId === undefined
-    || !canAccessBackupData(role)
-    || (taskId !== undefined && authTransitioning);
+  return (
+    <RecoveryDefaultView
+      role={role}
+      authTransitioning={authTransitioning}
+      taskId={route.taskId}
+      recoveryPointId={route.recoveryPointId}
+    />
+  );
+}
+
+const ACTION_CLASS = "touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9";
+
+interface RecoveryDefaultViewProps {
+  role: AuthRole | null;
+  authTransitioning: boolean;
+  taskId: number | undefined;
+  recoveryPointId: string | undefined;
+}
+
+/**
+ * Default Recovery view: route context plus exactly one role-aware primary action.
+ * Browsing stays on the Files route; nothing here probes data or recovery APIs.
+ */
+function RecoveryDefaultView({ role, authTransitioning, taskId, recoveryPointId }: RecoveryDefaultViewProps) {
+  const { t } = useTranslation();
+  const dataRole = canAccessBackupData(role);
+  const canBrowse = dataRole && !authTransitioning;
+  const hasPoint = recoveryPointId !== undefined;
+  // Task context is a separate destination only once an exact point is the primary target.
+  const taskDataHref = canBrowse && hasPoint && taskId !== undefined ? backupAssetsTaskContextHref(taskId) : null;
+  const showOverviewSecondary = canBrowse && !hasPoint;
+
+  const lead = !dataRole
+    ? t("backups.recovery.viewerLead")
+    : authTransitioning
+      ? t("backups.recovery.pausedLead")
+      : hasPoint
+        ? t("backups.recovery.pointLead")
+        : taskId !== undefined
+          ? t("backups.recovery.taskLead")
+          : t("backups.recovery.anyLead");
+  const roleNote = !canBrowse
+    ? null
+    : role === "admin"
+      ? t("backups.recovery.adminNote")
+      : t("backups.recovery.operatorNote");
 
   return (
     <Stagger>
@@ -133,60 +212,118 @@ function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
         <DataSurface aria-labelledby="backup-assets-recovery-title">
           <DataSurfaceHeader
             title={<span id="backup-assets-recovery-title">{t("backups.recoveryTitle")}</span>}
+            description={<span className="block max-w-3xl">{t("backups.recovery.description")}</span>}
             headingLevel="h2"
           />
-          <DataSurfaceContent className="space-y-4">
-            {role === "admin" ? <StepUpPrerequisiteNotice /> : null}
-            <InlineAlert tone="info" title={t("backups.recoveryEvidenceTitle")}>
-              {recoveryPointId ? (
-                <div className="space-y-1.5">
-                  <p>{t("backups.recoverySelectedPoint")}</p>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                    <span>{t("backups.recoveryPointLabel")}</span>
-                    <code className="font-mono text-foreground" title={recoveryPointId}>
-                      {shortOpaqueId(recoveryPointId)}
-                    </code>
-                    {taskId !== undefined ? <span>{t("backups.recoveryTaskLabel", { id: taskId })}</span> : null}
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  <p>{t("backups.recoveryNoPoint")}</p>
-                  <p>
-                    {t(canAccessBackupData(role)
-                      ? "backups.recoveryNoPointGuidance"
-                      : "backups.recoveryNoPointViewerGuidance")}
-                  </p>
-                  {taskId !== undefined ? (
-                    <p className="text-xs">{t("backups.recoveryTaskLabel", { id: taskId })}</p>
-                  ) : null}
-                </div>
-              )}
-            </InlineAlert>
-            {showOverviewAction || taskDataHref !== null ? (
-              <div className="flex flex-wrap items-center gap-3">
-                {showOverviewAction ? (
-                  <Button variant="outline" size="lg" asChild>
+          <DataSurfaceContent className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(16rem,20rem)] lg:items-start">
+            <section
+              aria-labelledby="backups-recovery-next-title"
+              className="min-w-0 space-y-3"
+            >
+              <h3 id="backups-recovery-next-title" className="text-sm font-semibold text-foreground">
+                {t("backups.recovery.nextTitle")}
+              </h3>
+              {role === "admin" ? <StepUpPrerequisiteNotice /> : null}
+              <div className="max-w-2xl space-y-1 text-sm leading-6">
+                <p className="text-foreground">{lead}</p>
+                {roleNote !== null ? <p className="text-muted-foreground">{roleNote}</p> : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {canBrowse ? (
+                  <Button className={ACTION_CLASS} asChild>
+                    <Link to={recoveryFilesHref(taskId, recoveryPointId)}>
+                      <FolderSearch className="size-4" aria-hidden />
+                      {t(hasPoint
+                        ? "backups.recovery.browsePoint"
+                        : taskId !== undefined
+                          ? "backups.recovery.choosePoint"
+                          : "backups.recovery.browsePoints")}
+                    </Link>
+                  </Button>
+                ) : (
+                  <Button className={ACTION_CLASS} asChild>
                     <Link to={recoveryOverviewHref}>
+                      <LayoutDashboard className="size-4" aria-hidden />
                       {t("backups.recoveryOverviewAction")}
                     </Link>
                   </Button>
-                ) : null}
-                {taskDataHref !== null ? (
-                  <Button variant="outline" size="lg" asChild>
-                    <Link to={taskDataHref}>
-                      <ClipboardList className="size-4" aria-hidden />
-                      {t("backups.taskContext")}
-                    </Link>
-                  </Button>
-                ) : null}
+                )}
               </div>
-            ) : null}
+            </section>
+
+            <section
+              aria-labelledby="backups-recovery-context-title"
+              className="min-w-0 space-y-3 rounded-lg border border-border bg-muted/30 p-3"
+            >
+              <h3 id="backups-recovery-context-title" className="text-xs font-semibold text-foreground">
+                {t("backups.recoveryEvidenceTitle")}
+              </h3>
+              <p className="flex items-center gap-2 text-sm text-foreground">
+                {hasPoint ? (
+                  <CircleCheck className="size-4 shrink-0 text-success" aria-hidden />
+                ) : (
+                  <CircleDashed className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                )}
+                <span>{t(hasPoint ? "backups.recoverySelectedPoint" : "backups.recoveryNoPoint")}</span>
+              </p>
+              {hasPoint || taskId !== undefined ? (
+                <dl className="grid gap-2 text-xs">
+                  {hasPoint ? (
+                    <div className="grid gap-0.5">
+                      <dt className="text-muted-foreground">{t("backups.recoveryPointLabel")}</dt>
+                      <dd>
+                        <code className="font-mono text-foreground" title={recoveryPointId}>
+                          {shortOpaqueId(recoveryPointId)}
+                        </code>
+                      </dd>
+                    </div>
+                  ) : null}
+                  {taskId !== undefined ? (
+                    <div className="grid gap-0.5">
+                      <dt className="sr-only">{t("backups.taskContext")}</dt>
+                      <dd className="font-mono tabular-nums text-foreground">
+                        {t("backups.recoveryTaskLabel", { id: taskId })}
+                      </dd>
+                    </div>
+                  ) : null}
+                </dl>
+              ) : null}
+              {taskDataHref !== null || showOverviewSecondary ? (
+                <div className="flex flex-wrap gap-2 border-t border-border pt-3">
+                  {taskDataHref !== null ? (
+                    <Button variant="outline" size="sm" className={ACTION_CLASS} asChild>
+                      <Link to={taskDataHref}>
+                        <ClipboardList className="size-4" aria-hidden />
+                        {t("backups.taskContext")}
+                      </Link>
+                    </Button>
+                  ) : null}
+                  {showOverviewSecondary ? (
+                    <Button variant="outline" size="sm" className={ACTION_CLASS} asChild>
+                      <Link to={recoveryOverviewHref}>
+                        <LayoutDashboard className="size-4" aria-hidden />
+                        {t("backups.recoveryOverviewAction")}
+                      </Link>
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+            </section>
           </DataSurfaceContent>
         </DataSurface>
       </Reveal>
     </Stagger>
   );
+}
+
+/** Files destination that keeps whichever exact task/point context the recovery route carries. */
+function recoveryFilesHref(taskId: number | undefined, recoveryPointId: string | undefined): string {
+  if (recoveryPointId !== undefined) {
+    return taskId !== undefined
+      ? backupAssetsRecoveryPointHref(taskId, recoveryPointId)
+      : serializeBackupAssetsRoute({ ...defaultBackupAssetsRouteState("data"), recoveryPointId });
+  }
+  return taskId !== undefined ? backupAssetsTaskContextHref(taskId) : BACKUP_FILES_PATH;
 }
 
 function shortOpaqueId(value: string): string {

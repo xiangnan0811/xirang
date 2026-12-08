@@ -579,6 +579,7 @@ func (h *AuthHandler) TOTPVerify(c *gin.Context) {
 type stepUpRequest struct {
 	Code         string            `json:"code" binding:"required"`
 	StepUpAction auth.StepUpAction `json:"step_up_action" binding:"required"`
+	IntentDigest string            `json:"intent_digest"`
 }
 
 type stepUpResponse struct {
@@ -601,6 +602,10 @@ func (h *AuthHandler) StepUp(c *gin.Context) {
 		respondBadRequest(c, "step_up_action 不合法")
 		return
 	}
+	if req.StepUpAction == auth.StepUpActionAssetGuidedRecover && !auth.IsValidStepUpIntentDigest(req.IntentDigest) {
+		respondBadRequest(c, "intent_digest 不合法")
+		return
+	}
 	userID := c.GetUint(middleware.CtxUserID)
 	if userID == 0 {
 		respondUnauthorized(c, "未登录")
@@ -616,6 +621,29 @@ func (h *AuthHandler) StepUp(c *gin.Context) {
 		respondUnauthorized(c, "用户不存在")
 		return
 	}
+	if req.StepUpAction == auth.StepUpActionAssetGuidedRecover {
+		if session.Role != "admin" || user.Role != "admin" {
+			respondForbidden(c, "无权执行此操作")
+			return
+		}
+		if session.TokenVersion != user.TokenVersion || user.TOTPReenrollmentRequired || !session.ExpiresAt.After(time.Now().UTC()) {
+			respondUnauthorized(c, "登录会话无效")
+			return
+		}
+		revoked, err := h.jwtManager.IsSessionRevokedWithDB(c.Request.Context(), h.db, session.JTI)
+		if err != nil {
+			respondServiceUnavailable(c, "认证服务不可用")
+			return
+		}
+		if revoked {
+			respondUnauthorized(c, "登录会话无效")
+			return
+		}
+		if session.ExpiresAt.Before(time.Now().UTC().Add(auth.StepUpProofTTLForAction(req.StepUpAction))) {
+			respondUnauthorized(c, "登录会话即将过期，请重新登录后再试")
+			return
+		}
+	}
 	if !user.TOTPEnabled || strings.TrimSpace(user.TOTPSecret) == "" {
 		writeStepUpCredentialAudit(c, h.db, nil, stepUpAuditOperation{ExpectedAction: req.StepUpAction, Action: string(req.StepUpAction), Purpose: auth.PurposeStepUp, Operation: "step_up"}, credentialaudit.OutcomeBlocked, "unavailable")
 		respondForbidden(c, "请先启用两步验证")
@@ -626,9 +654,20 @@ func (h *AuthHandler) StepUp(c *gin.Context) {
 		respondForbidden(c, "二次验证失败")
 		return
 	}
-	proof, expiresAt, err := h.jwtManager.GenerateStepUpToken(user, req.StepUpAction, session.JTI)
+	var proof string
+	var expiresAt time.Time
+	var err error
+	if req.StepUpAction == auth.StepUpActionAssetGuidedRecover {
+		proof, expiresAt, err = h.jwtManager.GenerateBoundStepUpToken(user, session.JTI, req.IntentDigest)
+	} else {
+		proof, expiresAt, err = h.jwtManager.GenerateStepUpToken(user, req.StepUpAction, session.JTI)
+	}
 	if err != nil {
 		respondInternalError(c, fmt.Errorf("生成 step-up proof 失败: %w", err))
+		return
+	}
+	if req.StepUpAction == auth.StepUpActionAssetGuidedRecover && expiresAt.After(session.ExpiresAt) {
+		respondUnauthorized(c, "登录会话即将过期，请重新登录后再试")
 		return
 	}
 	writeStepUpCredentialAudit(c, h.db, nil, stepUpAuditOperation{ExpectedAction: req.StepUpAction, Action: string(req.StepUpAction), Purpose: auth.PurposeStepUp, Operation: "step_up"}, credentialaudit.OutcomeSuccess, "issued")

@@ -1745,6 +1745,38 @@ func (port *RsyncRestorePort) Preflight(ctx context.Context, request provider.Re
 	return evidence, nil
 }
 
+// rsyncExecutionSource lets a runner finish the Repository-owned source before
+// an irreversible delivery, while preserving the normal post-run cleanup path.
+type rsyncExecutionSource struct {
+	provider.RsyncRestoreSource
+	closed bool
+}
+
+func (source *rsyncExecutionSource) FinalizeRecoverySource(ctx context.Context) error {
+	if source.closed {
+		return provider.ErrRsyncRestoreUnavailable
+	}
+	revalidateErr := source.Revalidate(ctx)
+	source.closed = true
+	closeErr := source.Close()
+	if revalidateErr != nil {
+		return sourceDriftRsyncRestorePortError(ctx, revalidateErr)
+	}
+	if closeErr != nil {
+		return unavailableRsyncRestorePortError(ctx, closeErr)
+	}
+	return nil
+}
+
+type rsyncExecutionComposedSource struct {
+	*rsyncExecutionSource
+	composed provider.RsyncComposedRestoreSource
+}
+
+func (source *rsyncExecutionComposedSource) MaterializeComposedEntries(ctx context.Context, entries []provider.RestoreEntry) ([]provider.RsyncComposedEntry, error) {
+	return source.composed.MaterializeComposedEntries(ctx, entries)
+}
+
 func (port *RsyncRestorePort) Execute(ctx context.Context, request provider.RestoreRequest, progress provider.RestoreProgress) (result provider.RestoreResult, err error) {
 	if err = port.validateDependencies(); err != nil {
 		return provider.RestoreResult{}, err
@@ -1759,10 +1791,17 @@ func (port *RsyncRestorePort) Execute(ctx context.Context, request provider.Rest
 	if err != nil {
 		return provider.RestoreResult{}, err
 	}
+	executionSource := &rsyncExecutionSource{RsyncRestoreSource: source}
+	intent.Source = executionSource
+	if composed, ok := source.(provider.RsyncComposedRestoreSource); ok && !isNilRsyncRestoreDependency(composed) {
+		intent.Source = &rsyncExecutionComposedSource{rsyncExecutionSource: executionSource, composed: composed}
+	}
 	defer func() {
-		if closeErr := source.Close(); err == nil && closeErr != nil {
-			result = provider.RestoreResult{}
-			err = unavailableRsyncRestorePortError(ctx, closeErr)
+		if !executionSource.closed {
+			if closeErr := source.Close(); err == nil && closeErr != nil {
+				result = provider.RestoreResult{}
+				err = unavailableRsyncRestorePortError(ctx, closeErr)
+			}
 		}
 	}()
 	runnerResult, runnerErr := port.runner.Execute(ctx, provider.RsyncRestoreExecuteCall{
@@ -1770,8 +1809,10 @@ func (port *RsyncRestorePort) Execute(ctx context.Context, request provider.Rest
 		Permit:             request.MutationPermit,
 		Progress:           progress,
 	})
-	if err = source.Revalidate(ctx); err != nil {
-		return provider.RestoreResult{}, sourceDriftRsyncRestorePortError(ctx, runnerErr, err)
+	if !executionSource.closed {
+		if err = source.Revalidate(ctx); err != nil {
+			return provider.RestoreResult{}, sourceDriftRsyncRestorePortError(ctx, runnerErr, err)
+		}
 	}
 	if runnerErr != nil {
 		return provider.RestoreResult{}, unavailableRsyncRestorePortError(ctx, runnerErr)

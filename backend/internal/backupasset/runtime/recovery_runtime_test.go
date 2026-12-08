@@ -1003,8 +1003,10 @@ func (writer *managedRecoveryDeclaredTargetWriterFake) WriteDeclaredRegular(
 
 type managedRecoveryCloseFailureSourceFake struct {
 	managedRecoveryDeclaredSourceFake
-	closeErr error
-	closes   int
+	closeErr      error
+	closes        int
+	revalidations int
+	failAt        int
 }
 
 func (source *managedRecoveryCloseFailureSourceFake) MaterializeDeclaredEntries(
@@ -1016,6 +1018,14 @@ func (source *managedRecoveryCloseFailureSourceFake) MaterializeDeclaredEntries(
 		materialized[index].ExpectedDigest = fmt.Sprintf("%x", digest)
 	}
 	return materialized, nil
+}
+
+func (source *managedRecoveryCloseFailureSourceFake) Revalidate(context.Context) error {
+	source.revalidations++
+	if source.revalidations == source.failAt {
+		return provider.ErrRsyncRestoreSourceDrift
+	}
+	return nil
 }
 
 func (source *managedRecoveryCloseFailureSourceFake) Close() error {
@@ -1067,6 +1077,66 @@ func TestManagedRecoveryClaimExecutorDoesNotCloseAfterPortSourceCloseFailure(t *
 	}
 	if closer.calls != 0 || len(builder.released) != 1 || builder.released[0] != claim {
 		t.Fatalf("post-dispatch prewrite calls=%d releases=%+v", closer.calls, builder.released)
+	}
+}
+
+type managedRecoveryFinalizingCoordinator struct {
+	managedRecoveryClaimRestoreCoordinatorFake
+	published bool
+}
+
+func (coordinator *managedRecoveryFinalizingCoordinator) ExecuteClaimWithRsyncTargetWriterAndDeleteGrant(ctx context.Context, _ recovery.RecoveryWorkerClaim, source provider.RsyncRestoreSource, _ provider.RsyncTargetWriter, _ provider.RsyncBoundRemoteTarget, _ string) error {
+	finalizer, ok := source.(interface{ FinalizeRecoverySource(context.Context) error })
+	if !ok {
+		return errors.New("missing repository finalizer")
+	}
+	if err := finalizer.FinalizeRecoverySource(ctx); err != nil {
+		return err
+	}
+	coordinator.published = true
+	return nil
+}
+
+func TestManagedRecoveryBridgeFinalizesRepositorySourceBeforePublication(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		closeErr      error
+		failAt        int
+		wantPublished bool
+	}{
+		{"close failure", errors.New("source close failed"), 0, false},
+		{"final revalidation failure", nil, 2, false},
+		{"success", nil, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claim, request := managedRecoveryClaimAndRequestForTest(t)
+			source := &managedRecoveryCloseFailureSourceFake{
+				managedRecoveryDeclaredSourceFake: managedRecoveryDeclaredSourceFake{payload: "payload"},
+				closeErr:                          tc.closeErr, failAt: tc.failAt,
+			}
+			coordinator := &managedRecoveryFinalizingCoordinator{}
+			bridge := &managedRecoveryClaimRestoreBridge{
+				db: &gorm.DB{}, coordinator: coordinator,
+				claims: map[string]recovery.RecoveryWorkerClaim{managedRecoveryClaimKey(claim): claim},
+			}
+			port, err := newManagedRecoveryRsyncRestorePort(managedRecoveryRsyncRestoreDependencies{
+				Resolver: &managedRecoveryRestoreSourceResolverFake{source: source}, Writer: &managedRecoveryDeclaredTargetWriterFake{}, Runner: bridge,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.WithValue(context.Background(), managedRecoveryDeleteGrantContextKey{}, "test-grant")
+			_, err = port.Execute(ctx, request, provider.RestoreProgress{})
+			if !tc.wantPublished && !errors.Is(err, provider.ErrRsyncRestoreUnavailable) {
+				t.Fatalf("finalization failure = %v", err)
+			}
+			if tc.wantPublished && err != nil {
+				t.Fatalf("successful finalization = %v", err)
+			}
+			if coordinator.published != tc.wantPublished || source.closes != 1 || source.revalidations != 2 {
+				t.Fatalf("published=%t closes=%d revalidations=%d err=%v", coordinator.published, source.closes, source.revalidations, err)
+			}
+		})
 	}
 }
 
@@ -1892,7 +1962,7 @@ func managedRecoverySealedCursorsForTest(t *testing.T) (recovery.RecoverySealedR
 		&model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryAttempt{},
 		&model.BackupAssetRecoveryResultSet{}, &model.BackupAssetRecoveryPlan{},
 		&model.BackupAssetRecoveryPlanItem{}, &model.BackupAssetRecoveryPreflight{},
-		&model.BackupAssetRecoveryJobItem{},
+		&model.BackupAssetRecoveryJobItem{}, &model.BackupAssetRecoveryDelivery{},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -4644,6 +4714,12 @@ func TestManagedRecoveryWorkerWakeAndTakeoverUseIndependentSchedules(t *testing.
 		}
 	}()
 
+	select {
+	case <-coordinator.claims:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("Recovery worker did not check the durable queue on startup")
+	}
+
 	if !worker.TryWake(strings.Repeat("a", 32)) {
 		t.Fatal("Recovery worker rejected valid nonblocking wake")
 	}
@@ -5082,6 +5158,51 @@ func TestManagedRecoveryWorkerReusesAndStopsTakeoverTimer(t *testing.T) {
 	}
 }
 
+type managedRecoveryBusyExpiryCoordinator struct {
+	*managedRecoveryConcurrentCoordinator
+	settled chan struct{}
+}
+
+func (coordinator *managedRecoveryBusyExpiryCoordinator) SettleExpiredGuidedJobs(context.Context) error {
+	coordinator.settled <- struct{}{}
+	return nil
+}
+
+func TestManagedRecoveryWorkerSettlesExpiryWhileSlotBusy(t *testing.T) {
+	coordinator := &managedRecoveryBusyExpiryCoordinator{
+		managedRecoveryConcurrentCoordinator: newManagedRecoveryConcurrentCoordinator(1), settled: make(chan struct{}, 2),
+	}
+	timer := newManagedRecoveryTimerFake()
+	worker, err := newManagedRecoveryWorker(managedRecoveryWorkerDependencies{
+		Coordinator: coordinator, Executor: coordinator, WorkerID: "recovery-expiry-test", WorkerConcurrency: 1,
+		TakeoverCadence: time.Hour, RetryBase: time.Second, RetryMaxDelay: time.Minute,
+		Policy: managedRecoveryWorkerPolicyForTest(), NewTimer: func(time.Duration) managedRecoveryTimer { return timer },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { worker.Run(ctx); close(done) }()
+	defer func() { cancel(); coordinator.releaseAll(); <-done }()
+	select {
+	case <-coordinator.started:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start claim")
+	}
+	for range 2 {
+		timer.ticks <- time.Now()
+		select {
+		case <-coordinator.settled:
+		case <-time.After(time.Second):
+			t.Fatal("busy worker did not settle expiry")
+		}
+	}
+	if got := len(timer.resetsSnapshot()); got < 2 {
+		t.Fatalf("expiry timer reset %d times", got)
+	}
+}
+
 func TestManagedRecoveryWorkerHonorsConfiguredConcurrency(t *testing.T) {
 	coordinator := newManagedRecoveryConcurrentCoordinator(3)
 	worker, err := newManagedRecoveryWorker(managedRecoveryWorkerDependencies{
@@ -5269,9 +5390,6 @@ func TestManagedRecoveryWorkerDoesNotRearmStaleRetryTickAfterSuccess(t *testing.
 		}
 	}()
 
-	if !worker.TryWake(strings.Repeat("a", 32)) {
-		t.Fatal("Recovery worker rejected initial wake")
-	}
 	waitManagedRecoveryWorkerCalls(t, coordinator.calls, 1)
 	select {
 	case duration := <-allocations:
