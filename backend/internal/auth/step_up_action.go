@@ -25,6 +25,7 @@ const (
 	StepUpActionAssetExportCreate      StepUpAction = "asset.export_create"
 	StepUpActionAssetExportDownload    StepUpAction = "asset.export_download"
 	StepUpActionAssetRecover           StepUpAction = "asset.recover"
+	StepUpActionAssetGuidedRecover     StepUpAction = "asset.guided_recover"
 	StepUpActionRecoveryResultDownload StepUpAction = "recovery.result_download"
 	StepUpActionRecoveryResultRetain   StepUpAction = "recovery.result_retain"
 	StepUpActionRepositoryPurge        StepUpAction = "repository.purge"
@@ -49,6 +50,7 @@ var stepUpActions = []StepUpAction{
 	StepUpActionAssetExportCreate,
 	StepUpActionAssetExportDownload,
 	StepUpActionAssetRecover,
+	StepUpActionAssetGuidedRecover,
 	StepUpActionRecoveryResultDownload,
 	StepUpActionRecoveryResultRetain,
 	StepUpActionRepositoryPurge,

@@ -132,7 +132,8 @@ export type RecoveryFailureCategory =
   | "verification_mismatch"
   | "remote_outcome_unresolved"
   | "partial_write"
-  | "cleanup_unavailable";
+  | "cleanup_unavailable"
+  | "guided_delivery_failed";
 export type RecoveryResultSetLifecycle = "ready" | "revoking" | "cleaned" | "cleanup_failed";
 
 export interface RecoveryResultSet {
@@ -549,7 +550,7 @@ const jobRequiredKeys = [
 ] as const;
 const failureCategories = [
   "source_drift", "verification_mismatch", "remote_outcome_unresolved", "partial_write", "cleanup_unavailable",
-  "pre_write_failed",
+  "pre_write_failed", "guided_delivery_failed",
 ] as const;
 
 export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJob> {

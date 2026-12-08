@@ -38,7 +38,8 @@ describe("AssetBulkBar", () => {
       />,
     );
 
-    const exportButton = screen.getByRole("button", { name: /导出|Export/ });
+    const exportButton = screen.getByRole("button", { name: /导出所选|Export selected/ });
+    expect(exportButton).toHaveTextContent(/导出所选|Export selected/);
     expect(exportButton).toHaveClass("min-h-11", "min-w-11", "touch-target");
     await user.click(exportButton);
     expect(onExport).toHaveBeenCalledOnce();
@@ -57,7 +58,9 @@ describe("AssetBulkBar", () => {
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: /Recover selected|恢复所选/ }));
+    const recoverButton = screen.getByRole("button", { name: /Recover selected|恢复所选/ });
+    expect(recoverButton).toHaveTextContent(/Recover selected|恢复所选/);
+    await user.click(recoverButton);
     expect(onRecover).toHaveBeenCalledOnce();
   });
 });

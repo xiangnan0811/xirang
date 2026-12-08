@@ -212,7 +212,7 @@ func TestJWTManagerGenerateStepUpTokenIncludesDedicatedPurposeTTLAndVersion(t *t
 
 func TestJWTManagerGenerateStepUpTokenUsesExactActionTTLPolicy(t *testing.T) {
 	manager := NewJWTManager("FAKE_JWT_SECRET_FOR_TEST_ONLY", time.Hour)
-	user := model.User{ID: 9, Username: "alice", Role: "admin", TokenVersion: 3}
+	user := model.User{ID: 9, Username: "alice", Role: "admin", TokenVersion: 3, TOTPEnabled: true}
 
 	for _, action := range AllStepUpActions() {
 		t.Run(string(action), func(t *testing.T) {
@@ -224,15 +224,22 @@ func TestJWTManagerGenerateStepUpTokenUsesExactActionTTLPolicy(t *testing.T) {
 				t.Fatalf("StepUpProofTTLForAction(%q) = %s, want %s", action, got, wantTTL)
 			}
 
-			proof, returnedExpiry, err := manager.GenerateStepUpToken(user, action, testStepUpSessionID)
+			var proof string
+			var returnedExpiry time.Time
+			var err error
+			if action == StepUpActionAssetGuidedRecover {
+				proof, returnedExpiry, err = manager.GenerateBoundStepUpToken(user, testStepUpSessionID, strings.Repeat("a", 64))
+			} else {
+				proof, returnedExpiry, err = manager.GenerateStepUpToken(user, action, testStepUpSessionID)
+			}
 			if err != nil {
 				t.Fatalf("GenerateStepUpToken(%q): %v", action, err)
 			}
-			first, err := manager.ParseToken(proof)
+			first, err := manager.parseToken(proof, true)
 			if err != nil {
 				t.Fatalf("ParseToken(%q): %v", action, err)
 			}
-			second, err := manager.ParseToken(proof)
+			second, err := manager.parseToken(proof, true)
 			if err != nil {
 				t.Fatalf("second ParseToken(%q): %v", action, err)
 			}

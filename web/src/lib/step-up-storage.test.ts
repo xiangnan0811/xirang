@@ -119,6 +119,23 @@ describe("step-up proof storage", () => {
     expect(sessionStorage.getItem("xirang-step-up-expires-at")).toBeNull();
   });
 
+  it("never stores or returns an intent-bound guided recovery proof", () => {
+    const now = Date.now();
+    sessionStorage.setItem("xirang-step-up-proofs-v2", JSON.stringify({
+      "asset.guided_recover": { proof: "planted-guided-proof", expiresAt: now + 60_000 },
+      "asset.recover": { proof: "recover-proof", expiresAt: now + 60_000 },
+    }));
+
+    expect(readStepUpProof(STEP_UP_ACTIONS.assetGuidedRecover, now)).toBeNull();
+
+    saveStepUpProof(STEP_UP_ACTIONS.assetGuidedRecover, "guided-proof", now + 60_000);
+
+    expect(readStepUpProof(STEP_UP_ACTIONS.assetGuidedRecover, now)).toBeNull();
+    expect(readStepUpProof(STEP_UP_ACTIONS.assetRecover, now)?.proof).toBe("recover-proof");
+    const stored = sessionStorage.getItem("xirang-step-up-proofs-v2") ?? "";
+    expect(stored).not.toContain("guided");
+  });
+
   it("remains a dependency leaf so API core cannot form a storage cycle", () => {
     const source = readFileSync(path.resolve(process.cwd(), "src/lib/step-up-storage.ts"), "utf8");
 

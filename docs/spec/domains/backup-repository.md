@@ -231,7 +231,7 @@ Recovery 创建计划（含 caller-owned transaction 入口）在计算意图摘
 
 job-bound 权威使用私有 current-target expectation，绑定当前 job、attempt/node/source fence、完整有序 checkpoint 历史及冻结 chain；source token 仅进入私有摘要。首次未 armed 的写入要求空历史与冻结目标；其后 in-place anchor 已完成时，以对应唯一 checkpoint 和 item 的精确摘要／长度验证当前文件；发布后未 checkpoint 的 anchor 仅在当前首个 pending create/overwrite 已通过真实 verification 后用于成功投影。原 preflight 身份不改写，chain 不充当 filesystem revision。内容验证必须有界完整读取并成功 Close，前后校验 canonical root、parent、安全 metadata 与文件稳定性；事务内重验不执行远端 I/O，也不保证观察之后远端从未变化。
 
-isolated 的 preflight 和后续权威只观察真实 root 的 canonical 路径、祖先、权限、filesystem、容量及 overlap；保留 selected locator 的词法绑定，但不遍历根下无关同名文件或 parent。真正目的地仍是 `jobs/<jobID>`，owned workspace、authenticated marker、foreign collision、expected absence 和发布检查继续生效。旧 path-derived 计划／快照不重写或续期；新尝试创建新计划，既有明确授权的取消与 cleanup 仍遵守自身合同。
+isolated 的 preflight 和后续权威只观察真实 root 的 canonical 路径、祖先、权限、filesystem、容量及 overlap；保留 selected locator 的词法绑定，不遍历根下无关同名文件或 parent。传统隔离结果写入 `jobs/<jobID>`；快捷恢复在同一已认证工作区的独占 `payload/` 准备文件，再交付到用户本次选择的持久新目录。工作区标记和现有取消、清理、授权检查保持适用。旧 path-derived 计划／快照不重写或续期。
 
 限制性 mismatch/unresolved/post-pause 记录只使用当前 durable fence、原结果分类及 CAS，不要求已经失败的目标满足成功权威，不签发新许可或推进成功 chain。完成 item 的补充 verification evidence 只能精确匹配既有 bytes、digest 和 checkpoint，不修改 terminal item。中断 adoption 在真实目标 verification 后重验当前权威及同一 durable handoff；覆盖还须核对 authenticated artifact tuple，删除须绑定原 consumed checkpoint/grant 并证明 final 与 captured 均已缺失。captured 未发布、标记矛盾、错误身份或观察失败保持 unresolved；此入口不盲重放写入、不替代清理、不新增 Runtime 自动 adoption。
 
@@ -268,6 +268,13 @@ enabled Recovery 仅当 Repository、target 和真正 ready 的 Processing malwa
 SFTP v3 的合法 NAME 包可以仅含 `.` 与 `..`；有界读取器最多连续跨过两个这种无实际子项的包，再要求真实子项或协议 EOF。第三个无进展包、零条目的 NAME、坏包、overflow、传输或关闭失败继续拒绝；空包不能伪造 EOF，非空目录与前后身份校验不变。
 
 取消先独立中断本次SSH transport，使目录通道打开、握手、读取或关闭不依赖同一资源锁才能退出；正常关闭仍先释放SFTP，再关闭SSH，并join在途目录初始化和tracked files。目录状态锁不跨网络初始化，同次初始化调用共享结果；关闭后拒绝新打开，晚到session/reader由取得它的调用关闭。文件目录读取与关闭状态串行，普通文件句柄可由关闭路径中断；重复关闭不重复释放，正常关闭完成前保持取消watcher有效。释放失败沿现有安全错误合同返回，不跳过后续资源清理，也不把本地join等同于远端未知写入已停止。
+
+### 快捷恢复交付
+
+- admin 选定精确恢复点、选中范围、登记目标根下的本次相对目标及启动意图。整点范围按当时授权的 Catalog 根级条目展开。`asset.guided_recover` 二次验证绑定当前登录和封存的计划、预检、目的地及启动意图，一次事务内消费证明和内部写入授权，写入作业、依赖租约与交付回执。仅同一身份、幂等键、会话和意图可以找回该次作业。旧授权不能启动快捷恢复。
+- Core 交付工具随镜像提供 Linux amd64/arm64 制品，仅在已接收的作业内按目标节点架构暂存及校验。工作器在每个远端效果前验证同一作业的源与节点租约和尝试身份，记录派发事实，遇无法确认的效果停止重放。工具验证目标身份和容量，用同挂载的已验证完整清单原子发布新目录。已有目的地、路径或挂载漂移均不得覆盖。临时工作区和结果集清理不拥有已交付目录。
+- Compose 启动只使用唯一已选、经验证配置及清单可编译出的受限参数。识别过程不运行目标程序；选定启动后，目标工具只在已交付的数据上访问本机 Docker，依序创建本作业资源、记录返回身份，按这些身份启动及验证。检测不支持的配置只恢复文件。只有文件交付和选定的服务验证均有持久证据才记作完整成功。启动失败或结果未知不撤销已交付文件。
+- 104 交付记录绑定已有恢复计划及作业，不回填旧计划。SQLite 和 PostgreSQL 都拒绝改绑交付或复用证明与幂等键。已建立交付记录时保护所需 schema，升级不得混用不理解交付记录的 worker。
 
 ## 快照异常比较
 

@@ -1,0 +1,448 @@
+import { http, HttpResponse } from "msw";
+import { describe, expect, it } from "vitest";
+
+import { server } from "@/test/mocks/server";
+
+import { ApiError, isStepUpRequiredError, type RequestOptions } from "./core";
+import {
+  createGuidedRecoveryApi,
+  isGuidedDestination,
+  mapGuidedDelivery,
+  mapGuidedLaunchOptions,
+  type GuidedIntentInput,
+} from "./guided-recovery-api";
+
+const API = "/api/v1";
+const token = "session-token";
+const planId = "1".repeat(32);
+const repositoryId = "2".repeat(32);
+const recoveryPointId = "3".repeat(32);
+const catalogGenerationId = "4".repeat(32);
+const preflightId = "5".repeat(32);
+const jobId = "6".repeat(32);
+const entryId = "7".repeat(64);
+const intentDigest = "8".repeat(64);
+const idempotencyKey = "guided-key-0001-abcdef";
+const proof = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+
+const source = { repositoryId, recoveryPointId, catalogGenerationId };
+const intentInput: GuidedIntentInput = {
+  planId, expectedPlanRevision: "3", preflightId, destination: "restored/uptime-kuma",
+  startAfterRestore: true, idempotencyKey,
+};
+const ok = (data: unknown, status = 200) => HttpResponse.json({ code: status, message: "ok", data }, { status });
+
+interface Captured {
+  method: string;
+  path: string;
+  headers: Headers;
+  body: unknown;
+}
+
+/** Serves one route and records every request it receives, including headers and parsed JSON. */
+function serve(method: "get" | "post", path: string, respond: () => Response | Promise<Response>) {
+  const calls: Captured[] = [];
+  server.use(http[method](`${API}${path}`, async ({ request }) => {
+    const text = await request.text();
+    calls.push({
+      method: request.method, path: new URL(request.url).pathname, headers: request.headers,
+      body: text ? JSON.parse(text) : undefined,
+    });
+    return respond();
+  }));
+  return calls;
+}
+
+function rawPlan(overrides: Record<string, unknown> = {}) {
+  return {
+    schema_version: 1, id: planId, state: "draft", revision: "1", repository_id: repositoryId,
+    recovery_point_id: recoveryPointId, target_mode: "isolated", target_node_id: 9, target_root_id: "restore-root",
+    conflict_policy: "fail_on_conflict", security_decision: "allow_clean", selection_digest: "a".repeat(64),
+    operation_set_digest: "b".repeat(64), delete_set_digest: "c".repeat(64), estimated_items: 3,
+    estimated_bytes: 2048, created_at: "2026-12-07T01:00:00Z", updated_at: "2026-12-07T01:00:00Z",
+    ...overrides,
+  };
+}
+
+function rawDelivery(overrides: Record<string, unknown> = {}) {
+  return {
+    schema_version: 1, job_id: jobId, phase: "checking", files_published: true, start_requested: true,
+    destination: "restored/uptime-kuma", ...overrides,
+  };
+}
+
+describe("guided launch options", () => {
+  it("omits entry_ids for a whole point and sends exactly the chosen entries otherwise", async () => {
+    const calls = serve("post", "/recovery-plans/guided/launch-options",
+      () => ok({ schema_version: 1, status: "supported", method: "docker_compose" }));
+    const api = createGuidedRecoveryApi();
+
+    await expect(api.getLaunchOptions(token, source)).resolves.toEqual({
+      status: "available", value: { status: "supported", method: "docker_compose" },
+    });
+    await api.getLaunchOptions(token, { ...source, entryIds: [entryId] });
+
+    expect(calls.map((call) => call.body)).toEqual([
+      { schema_version: 1, repository_id: repositoryId, recovery_point_id: recoveryPointId, catalog_generation_id: catalogGenerationId },
+      {
+        schema_version: 1, repository_id: repositoryId, recovery_point_id: recoveryPointId,
+        catalog_generation_id: catalogGenerationId, entry_ids: [entryId],
+      },
+    ]);
+    expect(calls[0].headers.get("authorization")).toBe(`Bearer ${token}`);
+    expect(calls[0].headers.get("idempotency-key")).toBeNull();
+    expect(calls[0].headers.get("x-xirang-step-up")).toBeNull();
+  });
+
+  it("rejects empty, duplicate or non-canonical sources before sending", async () => {
+    const calls = serve("post", "/recovery-plans/guided/launch-options", () => ok({}));
+    const api = createGuidedRecoveryApi();
+    for (const input of [
+      { ...source, entryIds: [] },
+      { ...source, entryIds: [entryId, entryId] },
+      { ...source, entryIds: [entryId.toUpperCase().replace(/7/g, "A")] },
+      { ...source, repositoryId: repositoryId.replace(/2/g, "A") },
+      { ...source, catalogGenerationId: "" },
+    ]) {
+      await expect(api.getLaunchOptions(token, input)).rejects.toThrow("invalid guided recovery request");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("only accepts the closed status/method combinations", () => {
+    expect(mapGuidedLaunchOptions({ schema_version: 1, status: "unrecognized" }))
+      .toEqual({ status: "available", value: { status: "unrecognized" } });
+    expect(mapGuidedLaunchOptions({ schema_version: 1, status: "unsupported" }))
+      .toEqual({ status: "available", value: { status: "unsupported", method: null } });
+    expect(mapGuidedLaunchOptions({ schema_version: 1, status: "unsupported", method: "docker_compose" }))
+      .toEqual({ status: "available", value: { status: "unsupported", method: "docker_compose" } });
+    for (const raw of [
+      { schema_version: 1, status: "supported" },
+      { schema_version: 1, status: "unrecognized", method: "docker_compose" },
+      { schema_version: 1, status: "supported", method: "podman" },
+      { schema_version: 1, status: "maybe" },
+      { schema_version: 2, status: "unrecognized" },
+      { schema_version: 1, status: "supported", method: "docker_compose", reason: "manifest" },
+      null,
+    ]) {
+      expect(mapGuidedLaunchOptions(raw)).toEqual({ status: "unavailable", reason: "invalid_product" });
+    }
+  });
+});
+
+describe("guided plan creation", () => {
+  const input = { ...source, targetNodeId: 9, targetRootId: "restore-root", idempotencyKey };
+
+  it("sends source plus target with the idempotency key and maps the plan view", async () => {
+    const calls = serve("post", "/recovery-plans/guided", () => ok(rawPlan(), 201));
+    const result = await createGuidedRecoveryApi().createPlan(token, input);
+
+    expect(result.status === "available" && result.value).toMatchObject({
+      id: planId, targetMode: "isolated", conflictPolicy: "fail_on_conflict", targetRootId: "restore-root",
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toEqual({
+      schema_version: 1, repository_id: repositoryId, recovery_point_id: recoveryPointId,
+      catalog_generation_id: catalogGenerationId, target_node_id: 9, target_root_id: "restore-root",
+    });
+    expect(calls[0].headers.get("idempotency-key")).toBe(idempotencyKey);
+    expect(calls[0].headers.get("x-xirang-step-up")).toBeNull();
+  });
+
+  it.each([
+    ["another repository", { repository_id: "9".repeat(32) }],
+    ["another target root", { target_root_id: "other-root" }],
+    ["another node", { target_node_id: 10 }],
+    ["in-place mode", { target_mode: "in_place" }],
+    ["a leaked field", { destination_path: "/srv/data" }],
+  ])("treats a plan for %s as unavailable", async (_label, overrides) => {
+    serve("post", "/recovery-plans/guided", () => ok(rawPlan(overrides), 201));
+    await expect(createGuidedRecoveryApi().createPlan(token, input))
+      .resolves.toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it("rejects invalid targets and keys before sending", async () => {
+    const calls = serve("post", "/recovery-plans/guided", () => ok(rawPlan(), 201));
+    const api = createGuidedRecoveryApi();
+    for (const bad of [
+      { targetNodeId: 0 }, { targetNodeId: 1.5 }, { targetRootId: " root" }, { targetRootId: "r".repeat(33) },
+      { idempotencyKey: "short" }, { idempotencyKey: "has space in it 123" }, { idempotencyKey: "slash/key/0123456789" },
+    ]) {
+      await expect(api.createPlan(token, { ...input, ...bad })).rejects.toThrow("invalid guided recovery request");
+    }
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("guided intent and start", () => {
+  it("binds Start to the identical body and key as Intent and sends the proof only on Start", async () => {
+    const intentCalls = serve("post", `/recovery-plans/${planId}/guided-intent`,
+      () => ok({ schema_version: 1, intent_digest: intentDigest }));
+    const startCalls = serve("post", `/recovery-plans/${planId}/guided-start`,
+      () => ok({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }, 201));
+    const api = createGuidedRecoveryApi();
+
+    await expect(api.requestIntent(token, intentInput))
+      .resolves.toEqual({ status: "available", value: { intentDigest } });
+    await expect(api.start(token, { ...intentInput, proof }))
+      .resolves.toEqual({ status: "available", value: { planId, jobId, replay: false } });
+
+    expect(intentCalls[0].body).toEqual({
+      schema_version: 1, expected_plan_revision: "3", preflight_id: preflightId,
+      destination: "restored/uptime-kuma", start_after_restore: true,
+    });
+    expect(startCalls[0].body).toEqual(intentCalls[0].body);
+    expect(intentCalls[0].headers.get("idempotency-key")).toBe(idempotencyKey);
+    expect(startCalls[0].headers.get("idempotency-key")).toBe(idempotencyKey);
+    expect(intentCalls[0].headers.get("x-xirang-step-up")).toBeNull();
+    expect(startCalls[0].headers.get("x-xirang-step-up")).toBe(proof);
+  });
+
+  it("sends start_after_restore=false verbatim", async () => {
+    const calls = serve("post", `/recovery-plans/${planId}/guided-intent`,
+      () => ok({ schema_version: 1, intent_digest: intentDigest }));
+    await createGuidedRecoveryApi().requestIntent(token, { ...intentInput, startAfterRestore: false });
+    expect(calls[0].body).toMatchObject({ start_after_restore: false });
+  });
+
+  it("hands the session-expiry return to the requester for Start only, never on the wire", async () => {
+    const sessionExpiryReturn = { at: `/app/backups/recovery?planId=${planId}&guided=1`, path: "/app/backups/data" };
+    const seen: Array<{ path: string; options: RequestOptions | undefined }> = [];
+    const api = createGuidedRecoveryApi(async (path, options) => {
+      seen.push({ path, options });
+      return path.endsWith("/guided-intent")
+        ? { schema_version: 1, intent_digest: intentDigest }
+        : { schema_version: 1, plan_id: planId, job_id: jobId, replay: false };
+    });
+    const startInput = { ...intentInput, proof, sessionExpiryReturn };
+
+    await api.requestIntent(token, startInput);
+    await api.start(token, startInput);
+    await api.start(token, { ...intentInput, proof });
+
+    expect(seen.map(({ options }) => options?.sessionExpiryReturn)).toEqual([undefined, sessionExpiryReturn, undefined]);
+    expect(seen[0].options).not.toHaveProperty("sessionExpiryReturn");
+    expect(seen[2].options).not.toHaveProperty("sessionExpiryReturn");
+    expect(seen[1].options?.body).toEqual(seen[0].options?.body);
+
+    const startCalls = serve("post", `/recovery-plans/${planId}/guided-start`,
+      () => ok({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }, 201));
+    await createGuidedRecoveryApi().start(token, startInput);
+    const wire = `${startCalls[0].path}${JSON.stringify([...startCalls[0].headers])}${JSON.stringify(startCalls[0].body)}`;
+    expect(wire).not.toContain("backups");
+    expect(wire).not.toContain("guided=1");
+  });
+
+  it.each([
+    ["absolute path", "/srv/app"],
+    ["parent traversal", "app/../../etc"],
+    ["dot component", "./app"],
+    ["empty component", "app//data"],
+    ["trailing slash", "app/"],
+    ["backslash", "app\\data"],
+    ["windows volume", "C:app"],
+    ["workspace directory", "jobs/app"],
+    ["bare workspace directory", "jobs"],
+    ["NUL", "app\u0000x"],
+    ["newline", "app\nx"],
+    ["lone surrogate", "app\ud800"],
+    ["over 4096 bytes", "é".repeat(2049)],
+    ["empty", ""],
+  ])("rejects a %s destination before Intent or Start", async (_label, destination) => {
+    const calls = serve("post", `/recovery-plans/${planId}/guided-intent`, () => ok({}));
+    const api = createGuidedRecoveryApi();
+    await expect(api.requestIntent(token, { ...intentInput, destination })).rejects.toThrow();
+    await expect(api.start(token, { ...intentInput, destination, proof })).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+    expect(isGuidedDestination(destination)).toBe(false);
+  });
+
+  it("accepts nested and unicode root-relative destinations", () => {
+    expect(isGuidedDestination("恢复/uptime-kuma 2")).toBe(true);
+    expect(isGuidedDestination("jobsite/app")).toBe(true);
+  });
+
+  it("rejects stale or non-canonical revisions, keys and proofs before Start", async () => {
+    const calls = serve("post", `/recovery-plans/${planId}/guided-start`, () => ok({}));
+    const api = createGuidedRecoveryApi();
+    for (const bad of [
+      { expectedPlanRevision: "0" }, { expectedPlanRevision: "03" }, { expectedPlanRevision: "18446744073709551616" },
+      { preflightId: preflightId.toUpperCase().replace(/5/g, "F") }, { idempotencyKey: " guided-key-0001-abcdef" },
+      { proof: "" }, { proof: ` ${proof}` }, { proof: "not-a-jws" }, { proof: `${proof}.extra` },
+    ]) {
+      await expect(api.start(token, { ...intentInput, proof, ...bad })).rejects.toThrow("invalid guided recovery request");
+    }
+    await expect(api.start(token, { ...intentInput, expectedPlanRevision: "18446744073709551615", proof }))
+      .resolves.toEqual({ status: "unavailable", reason: "invalid_product" });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([
+    ["uppercase digest", { schema_version: 1, intent_digest: intentDigest.toUpperCase().replace(/8/g, "A") }],
+    ["short digest", { schema_version: 1, intent_digest: "8".repeat(63) }],
+    ["leaked proof", { schema_version: 1, intent_digest: intentDigest, proof }],
+  ])("treats an Intent with %s as unavailable", async (_label, raw) => {
+    serve("post", `/recovery-plans/${planId}/guided-intent`, () => ok(raw));
+    await expect(createGuidedRecoveryApi().requestIntent(token, intentInput))
+      .resolves.toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it.each([
+    ["another plan", { plan_id: "9".repeat(32) }],
+    ["a malformed job", { job_id: "job-1" }],
+    ["a non-boolean replay", { replay: "true" }],
+    ["a leaked grant", { grant_secret: "x".repeat(43) }],
+  ])("treats a Start receipt for %s as an unknown outcome", async (_label, overrides) => {
+    serve("post", `/recovery-plans/${planId}/guided-start`,
+      () => ok({ schema_version: 1, plan_id: planId, job_id: jobId, replay: true, ...overrides }));
+    await expect(createGuidedRecoveryApi().start(token, { ...intentInput, proof }))
+      .resolves.toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it("reports a replayed Start without resending", async () => {
+    const calls = serve("post", `/recovery-plans/${planId}/guided-start`,
+      () => ok({ schema_version: 1, plan_id: planId, job_id: jobId, replay: true }));
+    await expect(createGuidedRecoveryApi().start(token, { ...intentInput, proof }))
+      .resolves.toEqual({ status: "available", value: { planId, jobId, replay: true } });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("surfaces step-up, conflict and server failures as ApiError without retrying", async () => {
+    const api = createGuidedRecoveryApi();
+    const failures = [
+      HttpResponse.json({ code: 403, message: "step-up required", data: { error_code: "STEP_UP_REQUIRED" } }, { status: 403 }),
+      HttpResponse.json({ code: 409, message: "plan changed", data: null }, { status: 409 }),
+      new HttpResponse("upstream down", { status: 502 }),
+    ];
+    let next = 0;
+    const calls = serve("post", `/recovery-plans/${planId}/guided-start`, () => failures[next++]);
+
+    const stepUp = await api.start(token, { ...intentInput, proof }).catch((error: unknown) => error);
+    expect(isStepUpRequiredError(stepUp)).toBe(true);
+    const conflict = await api.start(token, { ...intentInput, proof }).catch((error: unknown) => error);
+    expect(conflict).toBeInstanceOf(ApiError);
+    expect((conflict as ApiError).httpStatus).toBe(409);
+    expect(isStepUpRequiredError(conflict)).toBe(false);
+    const upstream = await api.start(token, { ...intentInput, proof }).catch((error: unknown) => error);
+    expect((upstream as ApiError).httpStatus).toBe(502);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("does not retry Start after a network failure", async () => {
+    const calls = serve("post", `/recovery-plans/${planId}/guided-start`, () => HttpResponse.error());
+    await expect(createGuidedRecoveryApi().start(token, { ...intentInput, proof })).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("propagates abort of an in-flight Start", async () => {
+    let release: () => void = () => {};
+    const arrived = new Promise<void>((resolve) => { release = resolve; });
+    serve("post", `/recovery-plans/${planId}/guided-start`, async () => {
+      release();
+      await new Promise(() => {});
+      return ok({});
+    });
+    const controller = new AbortController();
+    const pending = createGuidedRecoveryApi().start(token, { ...intentInput, proof, signal: controller.signal });
+    await arrived;
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
+
+describe("guided job lookup", () => {
+  it("resolves an unknown Start to no job or the plan's job", async () => {
+    const bodies = [
+      { schema_version: 1, plan_id: planId, job_id: null },
+      { schema_version: 1, plan_id: planId, job_id: jobId },
+    ];
+    let next = 0;
+    const calls = serve("get", `/recovery-plans/${planId}/guided-job`, () => ok(bodies[next++]));
+    const api = createGuidedRecoveryApi();
+
+    await expect(api.getGuidedJob(token, planId)).resolves.toEqual({ status: "available", value: { planId, jobId: null } });
+    await expect(api.getGuidedJob(token, planId)).resolves.toEqual({ status: "available", value: { planId, jobId } });
+    expect(calls.map((call) => [call.method, call.body])).toEqual([["GET", undefined], ["GET", undefined]]);
+    expect(calls[0].headers.get("authorization")).toBe(`Bearer ${token}`);
+  });
+
+  it.each([
+    ["another plan", { schema_version: 1, plan_id: "9".repeat(32), job_id: null }],
+    ["a missing job field", { schema_version: 1, plan_id: planId }],
+    ["an uppercase job", { schema_version: 1, plan_id: planId, job_id: "A".repeat(32) }],
+  ])("treats %s as unavailable", async (_label, raw) => {
+    serve("get", `/recovery-plans/${planId}/guided-job`, () => ok(raw));
+    await expect(createGuidedRecoveryApi().getGuidedJob(token, planId))
+      .resolves.toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it("rejects a malformed plan id before sending", async () => {
+    await expect(createGuidedRecoveryApi().getGuidedJob(token, "../plans")).rejects.toThrow();
+  });
+});
+
+describe("guided delivery", () => {
+  it("maps a running delivery from the job route", async () => {
+    const calls = serve("get", `/recovery-jobs/${jobId}/delivery`, () => ok(rawDelivery()));
+    await expect(createGuidedRecoveryApi().getDelivery(token, jobId)).resolves.toEqual({
+      status: "available",
+      value: {
+        jobId, phase: "checking", filesPublished: true, startRequested: true,
+        destination: "restored/uptime-kuma", failureCode: null,
+      },
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([
+    ["awaiting_files", { phase: "awaiting_files", files_published: false, start_requested: false }],
+    ["publishing", { phase: "publishing", files_published: false }],
+    ["published", { phase: "published", start_requested: false }],
+    ["starting", { phase: "starting" }],
+    ["succeeded", { phase: "succeeded", start_requested: false }],
+    ["failed before publish", { phase: "failed", files_published: false, failure_code: "conflict" }],
+    ["failed after publish", { phase: "failed", failure_code: "launch_failed" }],
+    ["unknown", { phase: "unknown", files_published: false, failure_code: "dispatch_unknown" }],
+  ])("accepts the coherent %s state", (_label, overrides) => {
+    expect(mapGuidedDelivery(rawDelivery(overrides), jobId).status).toBe("available");
+  });
+
+  it("keeps the failure category", () => {
+    const product = mapGuidedDelivery(rawDelivery({ phase: "failed", failure_code: "source_drift" }), jobId);
+    expect(product.status === "available" && product.value.failureCode).toBe("source_drift");
+  });
+
+  it.each([
+    ["another job", { job_id: "9".repeat(32) }],
+    ["an unknown phase", { phase: "paused" }],
+    ["published files while awaiting", { phase: "awaiting_files", files_published: true }],
+    ["succeeded without files", { phase: "succeeded", files_published: false }],
+    ["checking without a start request", { phase: "checking", start_requested: false }],
+    ["a failure code on success", { phase: "succeeded", failure_code: "conflict" }],
+    ["a null failure code", { phase: "failed", failure_code: null }],
+    ["a free-text failure code", { phase: "failed", failure_code: "Permission denied: /srv" }],
+    ["an absolute destination", { destination: "/srv/restore/app" }],
+    ["a traversing destination", { destination: "../app" }],
+    ["a workspace destination", { destination: "jobs/1/payload" }],
+    ["a leaked host path", { host_path: "/srv/restore" }],
+    ["a string boolean", { files_published: "true" }],
+    ["a new schema", { schema_version: 2 }],
+  ])("treats %s as unavailable", (_label, overrides) => {
+    expect(mapGuidedDelivery(rawDelivery(overrides), jobId))
+      .toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it("treats a delivery missing its destination as unavailable", () => {
+    const { destination: _destination, ...raw } = rawDelivery();
+    expect(mapGuidedDelivery(raw, jobId)).toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it("does not send a poll with an already aborted signal", async () => {
+    const calls = serve("get", `/recovery-jobs/${jobId}/delivery`, () => ok(rawDelivery()));
+    const controller = new AbortController();
+    controller.abort();
+    await expect(createGuidedRecoveryApi().getDelivery(token, jobId, controller.signal))
+      .rejects.toMatchObject({ name: "AbortError" });
+    expect(calls).toHaveLength(0);
+  });
+});

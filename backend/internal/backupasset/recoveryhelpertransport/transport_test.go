@@ -1,0 +1,693 @@
+//go:build linux
+
+package recoveryhelpertransport
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+
+	"xirang/backend/internal/backupasset/recoveryhelperartifact"
+	"xirang/backend/internal/backupasset/recoverytarget"
+)
+
+// The SSH endpoint and SFTP server run only in this test process. The server
+// executes just the fixed stat/mkdir probes locally; the helper invocation is
+// intercepted, so no binary from the test is executed.
+type testEndpoint struct {
+	home      string
+	system    string
+	machine   string
+	behavior  string
+	response  string
+	started   chan struct{}
+	release   chan struct{}
+	once      sync.Once
+	mu        sync.Mutex
+	serves    int
+	lastInput int64
+	commands  []string
+	blockStat string
+	observed  chan struct{}
+	blockOnce sync.Once
+}
+
+func newEndpoint(t *testing.T) (*testEndpoint, *ssh.Client) {
+	t.Helper()
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no local home for isolated SSH fixture")
+	}
+	// Production intentionally rejects writable shared ancestors. Skip only when
+	// the local test runner itself has no suitable private ancestry.
+	canonical, err := filepath.EvalSymlinks(home)
+	if err != nil || canonical != home {
+		t.Skip("test home is not canonical")
+	}
+	for p := home; ; p = filepath.Dir(p) {
+		info, err := os.Lstat(p)
+		if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 {
+			t.Skip("test home has shared ancestry")
+		}
+		if p == "/" {
+			break
+		}
+	}
+	fixtureHome, err := os.MkdirTemp(home, ".xirang-transport-test-'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fixtureHome) })
+	endpoint := &testEndpoint{home: fixtureHome, system: "Linux\n", machine: "x86_64\n", response: "{\"schema_version\":1,\"outcome\":\"ready\"}\n", started: make(chan struct{}), release: make(chan struct{})}
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serverConn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		server, channels, requests, err := ssh.NewServerConn(serverConn, config)
+		if err != nil {
+			_ = serverConn.Close()
+			return
+		}
+		defer func() { _ = server.Close() }()
+		go ssh.DiscardRequests(requests)
+		for incoming := range channels {
+			if incoming.ChannelType() != "session" {
+				_ = incoming.Reject(ssh.UnknownChannelType, "unsupported")
+				continue
+			}
+			channel, requests, err := incoming.Accept()
+			if err == nil {
+				go endpoint.handle(channel, requests)
+			}
+		}
+	}()
+	clientConn, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		_ = listener.Close()
+		t.Fatal(err)
+	}
+	conn, channels, requests, err := ssh.NewClientConn(clientConn, "fixture", &ssh.ClientConfig{User: "fixture", HostKeyCallback: ssh.FixedHostKey(signer.PublicKey())})
+	if err != nil {
+		_ = clientConn.Close()
+		t.Fatal(err)
+	}
+	client := ssh.NewClient(conn, channels, requests)
+	t.Cleanup(func() {
+		endpoint.once.Do(func() { close(endpoint.release) })
+		_ = client.Close()
+		_ = listener.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("fixture SSH server did not stop")
+		}
+	})
+	return endpoint, client
+}
+
+func (endpoint *testEndpoint) handle(channel ssh.Channel, requests <-chan *ssh.Request) {
+	defer func() { _ = channel.Close() }()
+	request, ok := <-requests
+	if !ok {
+		return
+	}
+	if request.Type == "subsystem" {
+		var subsystem struct{ Name string }
+		if ssh.Unmarshal(request.Payload, &subsystem) != nil || subsystem.Name != "sftp" {
+			_ = request.Reply(false, nil)
+			return
+		}
+		_ = request.Reply(true, nil)
+		go ssh.DiscardRequests(requests)
+		server, err := sftp.NewServer(channel)
+		if err == nil {
+			_ = server.Serve()
+			_ = server.Close()
+		}
+		return
+	}
+	if request.Type != "exec" {
+		_ = request.Reply(false, nil)
+		return
+	}
+	var message struct{ Command string }
+	if ssh.Unmarshal(request.Payload, &message) != nil {
+		_ = request.Reply(false, nil)
+		return
+	}
+	command := message.Command
+	endpoint.mu.Lock()
+	endpoint.commands = append(endpoint.commands, command)
+	isServe := strings.HasSuffix(command, "' serve")
+	if isServe {
+		endpoint.serves++
+	}
+	endpoint.mu.Unlock()
+	if isServe && endpoint.behavior == "reject" {
+		_ = request.Reply(false, nil)
+		return
+	}
+	_ = request.Reply(true, nil)
+	go ssh.DiscardRequests(requests)
+	count, _ := io.Copy(io.Discard, channel)
+	var output []byte
+	status := uint32(0)
+	switch {
+	case command == "uname -s":
+		output = []byte(endpoint.system)
+	case command == "uname -m":
+		output = []byte(endpoint.machine)
+	case command == "id -u":
+		output = []byte(fmt.Sprintf("%d\n", os.Geteuid()))
+	case command == `printf '%s' "$HOME"`:
+		output = []byte(endpoint.home)
+	case strings.HasPrefix(command, "stat -c ") || strings.HasPrefix(command, "mkdir -m 700 -- "):
+		cmd := exec.Command("/bin/sh", "-c", command)
+		var err error
+		output, err = cmd.Output()
+		endpoint.mu.Lock()
+		blockStat, observed := endpoint.blockStat, endpoint.observed
+		endpoint.mu.Unlock()
+		if blockStat != "" && strings.Contains(command, shellQuote(blockStat)) {
+			endpoint.blockOnce.Do(func() {
+				close(observed)
+				<-endpoint.release
+			})
+		}
+		if err != nil {
+			status = 1
+		}
+	case isServe:
+		endpoint.mu.Lock()
+		endpoint.lastInput = count
+		endpoint.mu.Unlock()
+		select {
+		case <-endpoint.started:
+		default:
+			close(endpoint.started)
+		}
+		if endpoint.behavior == "hang" {
+			<-endpoint.release
+			return
+		}
+		output = []byte(endpoint.response)
+		if endpoint.behavior == "nonzero" {
+			status = 3
+		}
+		if endpoint.behavior == "invalid-response" {
+			output = []byte(`{"schema_version":1`)
+		}
+		if endpoint.behavior == "oversized-response" {
+			output = bytes.Repeat([]byte("s"), MaxResponseBytes+1)
+		}
+	default:
+		status = 1
+	}
+	_, _ = channel.Write(output)
+	if isServe && endpoint.behavior == "missing-exit" {
+		return
+	}
+	_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+}
+
+func testContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func fixtureFrame(t *testing.T) Frame {
+	t.Helper()
+	frame, err := Prepare(Request{Version: recoverytarget.SchemaVersion, Operation: "inspect", JobID: strings.Repeat("a", 32), Root: "/target", Name: "result"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return frame
+}
+
+func artifactForTest(content []byte, size int64, digest [sha256.Size]byte) artifactOpener {
+	return func(arch recoveryhelperartifact.Architecture) (*artifact, error) {
+		if arch != recoveryhelperartifact.AMD64 {
+			return nil, errors.New("unexpected architecture")
+		}
+		return &artifact{ReadCloser: io.NopCloser(bytes.NewReader(content)), size: size, digest: digest}, nil
+	}
+}
+
+func stageFixture(t *testing.T, client *ssh.Client, frame Frame) *Staged {
+	t.Helper()
+	content := []byte("fixture helper executable")
+	st, err := stage(testContext(t), client, frame, artifactForTest(content, int64(len(content)), sha256.Sum256(content)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestRevokedPermitAfterObservationDoesNotDispatch(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	frame := fixtureFrame(t)
+	st := stageFixture(t, client, frame)
+	endpoint.mu.Lock()
+	endpoint.blockStat = st.binary.name
+	endpoint.observed = make(chan struct{})
+	endpoint.mu.Unlock()
+	var revoked atomic.Bool
+	result := make(chan error, 1)
+	ctx := testContext(t)
+	go func() {
+		_, err := st.Run(ctx, frame, func(context.Context) error {
+			if revoked.Load() {
+				return errors.New("permit revoked")
+			}
+			return nil
+		})
+		result <- err
+	}()
+	select {
+	case <-endpoint.observed:
+	case <-ctx.Done():
+		t.Fatal("binary observation did not start")
+	}
+	revoked.Store(true)
+	endpoint.once.Do(func() { close(endpoint.release) })
+	if err := <-result; !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("revoked run = %v", err)
+	}
+	endpoint.mu.Lock()
+	serves := endpoint.serves
+	endpoint.mu.Unlock()
+	if serves != 0 {
+		t.Fatalf("revoked helper dispatched %d times", serves)
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatalf("close after revoked dispatch: %v", err)
+	}
+}
+
+func TestStagedHelperReusedAndCleaned(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	frame := fixtureFrame(t)
+	st := stageFixture(t, client, frame)
+	binary := st.binary.name
+	before, err := os.Stat(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := st.Run(testContext(t), frame, nil)
+	if err != nil || string(response) != endpoint.response {
+		t.Fatalf("response %q: %v", response, err)
+	}
+	if _, err := st.Run(testContext(t), frame, nil); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("replayed frame: %v", err)
+	}
+	response, err = st.Run(testContext(t), fixtureFrame(t), nil)
+	if err != nil || string(response) != endpoint.response {
+		t.Fatalf("second response %q: %v", response, err)
+	}
+	after, err := os.Stat(binary)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("helper was replaced between runs")
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(st.directory.name); !os.IsNotExist(err) {
+		t.Fatalf("private staging directory remains: %v", err)
+	}
+	endpoint.mu.Lock()
+	serves := endpoint.serves
+	endpoint.mu.Unlock()
+	if serves != 2 {
+		t.Fatalf("helper ran %d times", serves)
+	}
+}
+
+func TestFrameCannotCrossJobBoundary(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	frame := fixtureFrame(t)
+	st := stageFixture(t, client, frame)
+	other, err := Prepare(Request{Version: recoverytarget.SchemaVersion, Operation: "inspect", JobID: strings.Repeat("b", 32), Root: "/target", Name: "result"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Run(testContext(t), other, nil); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("cross-job frame: %v", err)
+	}
+	endpoint.mu.Lock()
+	serves := endpoint.serves
+	endpoint.mu.Unlock()
+	if serves != 0 {
+		t.Fatal("cross-job frame executed")
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPreparedResponseReturnedExactly(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	endpoint.response = "{\"schema_version\":1,\"outcome\":\"prepared\",\"payload_identity\":{\"device\":2,\"inode\":3,\"mount_id\":4}}\n"
+	request := Request{Version: recoverytarget.SchemaVersion, Operation: "prepare", JobID: strings.Repeat("a", 32), Root: "/target", Name: "result", Expected: &recoverytarget.IdentitySet{Root: recoverytarget.Identity{Inode: 1, MountID: 1}, Parent: recoverytarget.Identity{Inode: 1, MountID: 1}}, ExpectedWorkspaceMarkerSHA256: strings.Repeat("a", 64)}
+	frame, err := Prepare(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := stageFixture(t, client, frame)
+	response, err := st.Run(testContext(t), frame, nil)
+	if err != nil || string(response) != endpoint.response {
+		t.Fatalf("prepared response %q: %v", response, err)
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLaunchDescribeLargeResponse(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	names := make([]string, 128)
+	for i := range names {
+		names[i] = strings.Repeat("x", 249) + fmt.Sprintf("%06d", i)
+	}
+	response := recoverytarget.Response{Version: recoverytarget.SchemaVersion, Outcome: recoverytarget.Ready, Launch: &recoverytarget.LaunchResult{Status: "ok", Services: names}}
+	encoded, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint.response = string(encoded) + "\n"
+	if len(endpoint.response) <= 16<<10 || len(endpoint.response) > MaxResponseBytes {
+		t.Fatalf("unexpected response size: %d", len(endpoint.response))
+	}
+	id := recoverytarget.Identity{Inode: 1, MountID: 1}
+	request := Request{Version: recoverytarget.SchemaVersion, Operation: "launch", JobID: strings.Repeat("a", 32), Root: "/target", Name: "result", Expected: &recoverytarget.IdentitySet{Root: id, Parent: id}, ExpectedPublishedIdentity: &id, Items: []recoverytarget.Item{{Path: "", Type: "directory"}}, Launch: &recoverytarget.LaunchCommand{Action: "describe", ManifestSHA256: strings.Repeat("b", 64)}}
+	frame, err := Prepare(request)
+	if err != nil {
+		t.Fatalf("valid launch request: %v", err)
+	}
+	var decoded Request
+	if json.Unmarshal(frame.payload, &decoded) != nil || decoded.Launch == nil || *decoded.Launch != *request.Launch || decoded.ExpectedPublishedIdentity == nil {
+		t.Fatal("launch request fields were lost")
+	}
+	invalid := request
+	invalid.ExpectedPublishedIdentity = nil
+	if _, err := Prepare(invalid); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("invalid launch request: %v", err)
+	}
+	st := stageFixture(t, client, frame)
+	got, err := st.Run(testContext(t), frame, nil)
+	if err != nil || string(got) != endpoint.response {
+		t.Fatalf("describe response: %v", err)
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStageRejectsCorruptOrShortArtifact(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		size   int64
+		digest [sha256.Size]byte
+	}{
+		{"short", 20, sha256.Sum256([]byte("expected bytes longer"))},
+		{"digest", 7, sha256.Sum256([]byte("another"))},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			endpoint, client := newEndpoint(t)
+			frame := fixtureFrame(t)
+			_, err := stage(testContext(t), client, frame, artifactForTest([]byte("payload"), test.size, test.digest))
+			if !errors.Is(err, ErrNotStarted) {
+				t.Fatalf("stage error = %v", err)
+			}
+			endpoint.mu.Lock()
+			serves := endpoint.serves
+			endpoint.mu.Unlock()
+			if serves != 0 {
+				t.Fatal("unverified helper was executed")
+			}
+			entries, err := os.ReadDir(endpoint.home)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("known staging files were not cleaned: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestUnknownRunNeverDeletes(t *testing.T) {
+	for _, behavior := range []string{"missing-exit", "reject", "hang", "nonzero", "invalid-response", "oversized-response"} {
+		t.Run(behavior, func(t *testing.T) {
+			endpoint, client := newEndpoint(t)
+			endpoint.behavior = behavior
+			frame := fixtureFrame(t)
+			st := stageFixture(t, client, frame)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			var err error
+			if behavior == "hang" {
+				result := make(chan error, 1)
+				go func() { _, runErr := st.Run(ctx, frame, nil); result <- runErr }()
+				select {
+				case <-endpoint.started:
+					cancel()
+				case <-ctx.Done():
+					t.Fatal("helper never started")
+				}
+				err = <-result
+			} else {
+				response, runErr := st.Run(ctx, frame, nil)
+				if len(response) != 0 {
+					t.Fatal("incomplete response was returned")
+				}
+				err = runErr
+			}
+			if !errors.Is(err, ErrUnknown) || strings.Contains(err.Error(), st.binary.name) {
+				t.Fatalf("run error = %v", err)
+			}
+			if !errors.Is(st.Close(testContext(t)), ErrUnknown) {
+				t.Fatal("ambiguous run was not retained")
+			}
+			if _, err := os.Lstat(st.binary.name); err != nil {
+				t.Fatalf("ambiguous binary removed: %v", err)
+			}
+			if _, err := os.Lstat(st.directory.name); err != nil {
+				t.Fatalf("ambiguous directory removed: %v", err)
+			}
+		})
+	}
+}
+
+func TestUnknownResponsePreservesOwnedArtifact(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	endpoint.response = "{\"schema_version\":1,\"outcome\":\"unknown\"}\n"
+	frame := fixtureFrame(t)
+	st := stageFixture(t, client, frame)
+	response, err := st.Run(testContext(t), frame, nil)
+	if err != nil || string(response) != endpoint.response {
+		t.Fatalf("unknown response %q: %v", response, err)
+	}
+	if !errors.Is(st.Close(testContext(t)), ErrUnknown) {
+		t.Fatal("unknown outcome did not preserve the artifact")
+	}
+	if _, err := os.Lstat(st.binary.name); err != nil {
+		t.Fatalf("unknown outcome removed binary: %v", err)
+	}
+}
+
+func TestCallerInvalidationPreservesArtifact(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	frame := fixtureFrame(t)
+	st := stageFixture(t, client, frame)
+	response, err := st.Run(testContext(t), frame, nil)
+	if err != nil || string(response) != endpoint.response {
+		t.Fatalf("response %q: %v", response, err)
+	}
+	st.Invalidate()
+	if _, err := st.Run(testContext(t), fixtureFrame(t), nil); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("invalidated run: %v", err)
+	}
+	if !errors.Is(st.Close(testContext(t)), ErrUnknown) {
+		t.Fatal("invalidated outcome did not preserve the artifact")
+	}
+	if _, err := os.Lstat(st.binary.name); err != nil {
+		t.Fatalf("invalidation removed binary: %v", err)
+	}
+	if _, err := os.Lstat(st.directory.name); err != nil {
+		t.Fatalf("invalidation removed directory: %v", err)
+	}
+}
+
+func TestOwnershipDriftPreventsExecutionAndCleanup(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	frame := fixtureFrame(t)
+	st := stageFixture(t, client, frame)
+	if err := os.Chmod(st.directory.name, 0755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := st.Run(testContext(t), frame, nil)
+	if !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("run error = %v", err)
+	}
+	_ = st.Close(testContext(t))
+	if _, err := os.Lstat(st.binary.name); err != nil {
+		t.Fatalf("binary removed after ownership drift: %v", err)
+	}
+	endpoint.mu.Lock()
+	serves := endpoint.serves
+	endpoint.mu.Unlock()
+	if serves != 0 {
+		t.Fatal("helper ran after private mode changed")
+	}
+}
+
+func TestReplacedBinaryNeverExecutesOrCleans(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	frame := fixtureFrame(t)
+	st := stageFixture(t, client, frame)
+	original := st.binary.name + ".original"
+	if err := os.Rename(st.binary.name, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(original, st.binary.name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Run(testContext(t), frame, nil); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("run error = %v", err)
+	}
+	_ = st.Close(testContext(t))
+	if _, err := os.Lstat(st.binary.name); err != nil {
+		t.Fatalf("replacement removed: %v", err)
+	}
+	if _, err := os.Lstat(original); err != nil {
+		t.Fatalf("original removed: %v", err)
+	}
+	endpoint.mu.Lock()
+	serves := endpoint.serves
+	endpoint.mu.Unlock()
+	if serves != 0 {
+		t.Fatal("replaced helper was executed")
+	}
+}
+
+func TestPrepareRejectsInvalidAndOversizedFrames(t *testing.T) {
+	if _, err := Prepare(Request{Version: recoverytarget.SchemaVersion}); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("invalid request: %v", err)
+	}
+	largePath := strings.Repeat("x", 4096)
+	items := make([]recoverytarget.Item, MaxRequestBytes/4096+1)
+	for i := range items {
+		items[i] = recoverytarget.Item{Path: largePath, Type: "directory"}
+	}
+	if _, err := Prepare(Request{Version: recoverytarget.SchemaVersion, Items: items}); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("oversized request: %v", err)
+	}
+}
+
+func TestARM64ArtifactSelection(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	endpoint.machine = "aarch64\n"
+	frame := fixtureFrame(t)
+	content := []byte("arm64 fixture")
+	selected := false
+	open := func(arch recoveryhelperartifact.Architecture) (*artifact, error) {
+		if arch != recoveryhelperartifact.ARM64 {
+			return nil, errors.New("wrong architecture")
+		}
+		selected = true
+		return &artifact{ReadCloser: io.NopCloser(bytes.NewReader(content)), size: int64(len(content)), digest: sha256.Sum256(content)}, nil
+	}
+	st, err := stage(testContext(t), client, frame, open)
+	if err != nil || !selected {
+		t.Fatalf("arm64 stage: %v", err)
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnsupportedSystemAndArchitecture(t *testing.T) {
+	for _, test := range []struct{ name, system, machine string }{
+		{"system", "Darwin\n", "x86_64\n"},
+		{"architecture", "Linux\n", "riscv64\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			endpoint, client := newEndpoint(t)
+			endpoint.system, endpoint.machine = test.system, test.machine
+			_, err := stage(testContext(t), client, fixtureFrame(t), artifactForTest([]byte("payload"), 7, sha256.Sum256([]byte("payload"))))
+			if !errors.Is(err, ErrNotStarted) || !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("stage error = %v", err)
+			}
+			endpoint.mu.Lock()
+			serves := endpoint.serves
+			endpoint.mu.Unlock()
+			if serves != 0 {
+				t.Fatal("unsupported target executed helper")
+			}
+		})
+	}
+}
+
+func TestLargeInventoryFramePassesOverSSH(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	request := Request{Version: recoverytarget.SchemaVersion, Operation: "publish", JobID: strings.Repeat("a", 32), Root: "/target", Name: "result", Expected: &recoverytarget.IdentitySet{Root: recoverytarget.Identity{Inode: 1, MountID: 1}, Parent: recoverytarget.Identity{Inode: 1, MountID: 1}}, ExpectedWorkspaceMarkerSHA256: strings.Repeat("a", 64), ExpectedPayloadIdentity: &recoverytarget.Identity{Inode: 2, MountID: 1}}
+	request.Items = append(request.Items, recoverytarget.Item{Path: "", Type: "directory"})
+	prefix := strings.Repeat("x", 220)
+	for i := range 70000 {
+		request.Items = append(request.Items, recoverytarget.Item{Path: fmt.Sprintf("%s%06d", prefix, i), Type: "directory"})
+	}
+	frame, err := Prepare(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frame.payload) <= 16<<20 || len(frame.payload) > MaxRequestBytes {
+		t.Fatalf("unexpected frame size %d", len(frame.payload))
+	}
+	st := stageFixture(t, client, frame)
+	if _, err := st.Run(testContext(t), frame, nil); err != nil {
+		t.Fatal(err)
+	}
+	endpoint.mu.Lock()
+	received := endpoint.lastInput
+	endpoint.mu.Unlock()
+	if received != int64(len(frame.payload)) {
+		t.Fatalf("received %d of %d request bytes", received, len(frame.payload))
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+}

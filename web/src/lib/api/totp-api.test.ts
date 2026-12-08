@@ -85,6 +85,42 @@ describe("totp-api step-up", () => {
 
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   });
+
+  it("sends intent_digest only for the guided recovery action", async () => {
+    const api = createTOTPApi();
+    const digest = "0123456789abcdef".repeat(4);
+    await api.requestStepUpProof("token", "123456", STEP_UP_ACTIONS.assetGuidedRecover, { intentDigest: digest });
+
+    expect(STEP_UP_ACTIONS.assetGuidedRecover).toBe("asset.guided_recover");
+    expect((fetchMock.mock.calls[0] as [string, RequestInit])[1].body).toBe(JSON.stringify({
+      code: "123456",
+      step_up_action: "asset.guided_recover",
+      intent_digest: digest,
+    }));
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["uppercase", "A".repeat(64)],
+    ["short", "a".repeat(63)],
+    ["long", "a".repeat(65)],
+    ["padded", ` ${"a".repeat(63)}`],
+    ["non-hex", `${"a".repeat(63)}g`],
+  ])("rejects a guided proof request with a %s digest before any network call", async (_label, intentDigest) => {
+    const api = createTOTPApi();
+
+    await expect(api.requestStepUpProof("token", "123456", STEP_UP_ACTIONS.assetGuidedRecover, { intentDigest }))
+      .rejects.toThrow("intent_digest");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects an intent digest on any other action before any network call", async () => {
+    const api = createTOTPApi();
+
+    await expect(api.requestStepUpProof("token", "123456", STEP_UP_ACTIONS.assetRecover, { intentDigest: "a".repeat(64) }))
+      .rejects.toThrow("intent_digest");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("totp-api enrollment", () => {

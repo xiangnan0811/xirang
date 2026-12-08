@@ -1,0 +1,353 @@
+import { request, type RequestOptions, type SessionExpiryReturn } from "./core";
+import { mapRecoveryPlanProduct, type RecoveryPlan, type RecoveryProduct } from "./backup-recovery-api";
+
+/**
+ * Guided restore wire (schema_version 1): exact recovery point, approved target root, root-relative
+ * destination, conditional Compose start. Mutations are never cached, retried or replayed here; a
+ * malformed 2xx product is `unavailable`, which for Start means the outcome is unknown until
+ * `getGuidedJob` resolves it.
+ */
+
+export type GuidedLaunchMethod = "docker_compose";
+
+export type GuidedLaunchOptions =
+  | { status: "supported"; method: GuidedLaunchMethod }
+  | { status: "unsupported"; method: GuidedLaunchMethod | null }
+  | { status: "unrecognized" };
+
+export interface GuidedIntent {
+  intentDigest: string;
+}
+
+export interface GuidedStartReceipt {
+  planId: string;
+  jobId: string;
+  replay: boolean;
+}
+
+export interface GuidedJobLookup {
+  planId: string;
+  jobId: string | null;
+}
+
+export type GuidedDeliveryPhase =
+  | "awaiting_files"
+  | "publishing"
+  | "published"
+  | "starting"
+  | "checking"
+  | "succeeded"
+  | "failed"
+  | "unknown";
+
+export interface GuidedDelivery {
+  jobId: string;
+  phase: GuidedDeliveryPhase;
+  filesPublished: boolean;
+  startRequested: boolean;
+  /** Approved-root-relative label; never an absolute host path. */
+  destination: string;
+  /** Present only for `failed` and `unknown`. */
+  failureCode: string | null;
+}
+
+interface GuidedCall {
+  signal?: AbortSignal;
+}
+
+export interface GuidedSourceInput extends GuidedCall {
+  repositoryId: string;
+  recoveryPointId: string;
+  catalogGenerationId: string;
+  /** Omitted restores the whole recovery point; an empty list is rejected. */
+  entryIds?: readonly string[];
+}
+
+export interface CreateGuidedPlanInput extends GuidedSourceInput {
+  targetNodeId: number;
+  targetRootId: string;
+  idempotencyKey: string;
+}
+
+/** Intent and Start must be sent with this identical input; Start adds only the step-up proof. */
+export interface GuidedIntentInput extends GuidedCall {
+  planId: string;
+  expectedPlanRevision: string;
+  preflightId: string;
+  destination: string;
+  startAfterRestore: boolean;
+  idempotencyKey: string;
+}
+
+export interface GuidedStartInput extends GuidedIntentInput {
+  proof: string;
+  /** Login return if this Start's 401 expires the session; never part of the request. */
+  sessionExpiryReturn?: SessionExpiryReturn;
+}
+
+type RawObject = Record<string, unknown>;
+type GuidedRequester = (path: string, options?: RequestOptions) => Promise<unknown>;
+
+const coreGuidedRequester: GuidedRequester = (path, options) => request<unknown>(path, options);
+
+const UINT64_MAX = 18_446_744_073_709_551_615n;
+const MAX_ENTRY_IDS = 10_000;
+const MAX_DESTINATION_BYTES = 4096;
+const MAX_ROOT_ID_BYTES = 32;
+const MAX_PROOF_LENGTH = 8192;
+const WORKSPACE_DIRECTORY = "jobs";
+const utf8 = new TextEncoder();
+
+const deliveryPhases = [
+  "awaiting_files", "publishing", "published", "starting", "checking", "succeeded", "failed", "unknown",
+] as const;
+const launchOptionKeys = new Set(["schema_version", "status", "method"]);
+const intentKeys = new Set(["schema_version", "intent_digest"]);
+const startKeys = new Set(["schema_version", "plan_id", "job_id", "replay"]);
+const jobLookupKeys = new Set(["schema_version", "plan_id", "job_id"]);
+const deliveryKeys = new Set([
+  "schema_version", "job_id", "phase", "files_published", "start_requested", "destination", "failure_code",
+]);
+const deliveryRequiredKeys = [
+  "schema_version", "job_id", "phase", "files_published", "start_requested", "destination",
+] as const;
+
+function unavailable<T>(): RecoveryProduct<T> {
+  return { status: "unavailable", reason: "invalid_product" };
+}
+
+function available<T>(value: T): RecoveryProduct<T> {
+  return { status: "available", value };
+}
+
+function isRawObject(value: unknown): value is RawObject {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasKeys(value: RawObject, allowed: ReadonlySet<string>, required: Iterable<string> = allowed): boolean {
+  if (!Object.keys(value).every((key) => allowed.has(key))) return false;
+  for (const key of required) if (!Object.hasOwn(value, key)) return false;
+  return true;
+}
+
+function isV1(value: unknown, allowed: ReadonlySet<string>, required?: Iterable<string>): value is RawObject {
+  return isRawObject(value) && hasKeys(value, allowed, required) && value.schema_version === 1;
+}
+
+function isOpaqueId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+}
+
+function isDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function isPlanRevision(value: string): boolean {
+  return /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= UINT64_MAX;
+}
+
+function isIdempotencyKey(value: string): boolean {
+  return /^[A-Za-z0-9._~-]{16,256}$/.test(value);
+}
+
+/** The step-up proof is a compact JWS; anything else cannot verify and must not be sent. */
+function isProof(value: string): boolean {
+  return value.length <= MAX_PROOF_LENGTH && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value);
+}
+
+function isWellFormedText(value: string): boolean {
+  try {
+    encodeURIComponent(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isRootId(value: string): boolean {
+  return value.length > 0 && value.trim() === value && isWellFormedText(value) &&
+    utf8.encode(value).byteLength <= MAX_ROOT_ID_BYTES;
+}
+
+/**
+ * Mirrors the server's canonical approved-root-relative locator and additionally rejects control
+ * characters so the label is always safe to display. The workspace directory is server-reserved.
+ */
+export function isGuidedDestination(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0 || !isWellFormedText(value) ||
+    utf8.encode(value).byteLength > MAX_DESTINATION_BYTES ||
+    value.startsWith("/") || value.endsWith("/") || value.includes("\\") ||
+    /\p{Cc}/u.test(value) || /^[A-Za-z]:/.test(value)) {
+    return false;
+  }
+  const components = value.split("/");
+  return components[0] !== WORKSPACE_DIRECTORY &&
+    components.every((component) => component !== "" && component !== "." && component !== "..");
+}
+
+function isFailureCode(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value);
+}
+
+function assertGuidedCall(condition: boolean): void {
+  if (!condition) throw new Error("invalid guided recovery request");
+}
+
+function sourceBody(input: GuidedSourceInput): RawObject {
+  const entryIds = input.entryIds;
+  assertGuidedCall(isOpaqueId(input.repositoryId) && isOpaqueId(input.recoveryPointId) &&
+    isOpaqueId(input.catalogGenerationId) && (entryIds === undefined || (
+      entryIds.length > 0 && entryIds.length <= MAX_ENTRY_IDS && entryIds.every((id) => /^[0-9a-f]{64}$/.test(id)) &&
+      new Set(entryIds).size === entryIds.length)));
+  const body: RawObject = {
+    schema_version: 1,
+    repository_id: input.repositoryId,
+    recovery_point_id: input.recoveryPointId,
+    catalog_generation_id: input.catalogGenerationId,
+  };
+  if (entryIds !== undefined) body.entry_ids = [...entryIds];
+  return body;
+}
+
+function intentBody(input: GuidedIntentInput): RawObject {
+  assertGuidedCall(isOpaqueId(input.planId) && isPlanRevision(input.expectedPlanRevision) &&
+    isOpaqueId(input.preflightId) && isGuidedDestination(input.destination) &&
+    typeof input.startAfterRestore === "boolean" && isIdempotencyKey(input.idempotencyKey));
+  return {
+    schema_version: 1,
+    expected_plan_revision: input.expectedPlanRevision,
+    preflight_id: input.preflightId,
+    destination: input.destination,
+    start_after_restore: input.startAfterRestore,
+  };
+}
+
+export function mapGuidedLaunchOptions(value: unknown): RecoveryProduct<GuidedLaunchOptions> {
+  if (!isV1(value, launchOptionKeys, ["schema_version", "status"])) return unavailable();
+  const hasMethod = Object.hasOwn(value, "method");
+  if (hasMethod && value.method !== "docker_compose") return unavailable();
+  switch (value.status) {
+    case "supported":
+      return hasMethod ? available({ status: "supported", method: "docker_compose" }) : unavailable();
+    case "unsupported":
+      return available({ status: "unsupported", method: hasMethod ? "docker_compose" : null });
+    case "unrecognized":
+      return hasMethod ? unavailable() : available({ status: "unrecognized" });
+    default:
+      return unavailable();
+  }
+}
+
+function mapGuidedPlan(value: unknown, input: CreateGuidedPlanInput): RecoveryProduct<RecoveryPlan> {
+  const product = mapRecoveryPlanProduct(value);
+  if (product.status !== "available") return product;
+  const plan = product.value;
+  return plan.repositoryId === input.repositoryId && plan.recoveryPointId === input.recoveryPointId &&
+    plan.targetNodeId === input.targetNodeId && plan.targetRootId === input.targetRootId &&
+    plan.targetMode === "isolated" && plan.conflictPolicy === "fail_on_conflict"
+    ? product
+    : unavailable();
+}
+
+export function mapGuidedIntent(value: unknown): RecoveryProduct<GuidedIntent> {
+  if (!isV1(value, intentKeys) || !isDigest(value.intent_digest)) return unavailable();
+  return available({ intentDigest: value.intent_digest });
+}
+
+export function mapGuidedStartReceipt(value: unknown, planId: string): RecoveryProduct<GuidedStartReceipt> {
+  if (!isV1(value, startKeys) || value.plan_id !== planId || !isOpaqueId(value.job_id) ||
+    typeof value.replay !== "boolean") {
+    return unavailable();
+  }
+  return available({ planId, jobId: value.job_id, replay: value.replay });
+}
+
+export function mapGuidedJobLookup(value: unknown, planId: string): RecoveryProduct<GuidedJobLookup> {
+  if (!isV1(value, jobLookupKeys) || value.plan_id !== planId ||
+    (value.job_id !== null && !isOpaqueId(value.job_id))) {
+    return unavailable();
+  }
+  return available({ planId, jobId: value.job_id });
+}
+
+export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduct<GuidedDelivery> {
+  if (!isV1(value, deliveryKeys, deliveryRequiredKeys) || value.job_id !== jobId) return unavailable();
+  const phase = deliveryPhases.find((candidate) => candidate === value.phase);
+  const { files_published: filesPublished, start_requested: startRequested, destination } = value;
+  const hasFailureCode = Object.hasOwn(value, "failure_code");
+  if (phase === undefined || typeof filesPublished !== "boolean" || typeof startRequested !== "boolean" ||
+    !isGuidedDestination(destination) || (hasFailureCode && !isFailureCode(value.failure_code))) {
+    return unavailable();
+  }
+  const terminalFailure = phase === "failed" || phase === "unknown";
+  const coherent =
+    (terminalFailure || !hasFailureCode) &&
+    (phase !== "awaiting_files" && phase !== "publishing" || !filesPublished) &&
+    (phase !== "published" && phase !== "starting" && phase !== "checking" && phase !== "succeeded" ||
+      filesPublished) &&
+    (phase !== "starting" && phase !== "checking" || startRequested);
+  if (!coherent) return unavailable();
+  return available({
+    jobId,
+    phase,
+    filesPublished,
+    startRequested,
+    destination,
+    failureCode: typeof value.failure_code === "string" ? value.failure_code : null,
+  });
+}
+
+export interface GuidedRecoveryApi {
+  getLaunchOptions(token: string, input: GuidedSourceInput): Promise<RecoveryProduct<GuidedLaunchOptions>>;
+  /** Returns the created (or idempotently replayed) isolated, fail-on-conflict plan for the requested source and target. */
+  createPlan(token: string, input: CreateGuidedPlanInput): Promise<RecoveryProduct<RecoveryPlan>>;
+  requestIntent(token: string, input: GuidedIntentInput): Promise<RecoveryProduct<GuidedIntent>>;
+  /** `unavailable` means the Start outcome is unknown; resolve it with `getGuidedJob`, never by resending. */
+  start(token: string, input: GuidedStartInput): Promise<RecoveryProduct<GuidedStartReceipt>>;
+  getGuidedJob(token: string, planId: string, signal?: AbortSignal): Promise<RecoveryProduct<GuidedJobLookup>>;
+  getDelivery(token: string, jobId: string, signal?: AbortSignal): Promise<RecoveryProduct<GuidedDelivery>>;
+}
+
+/** Guided restore client. Load it only from the recovery route; it is not part of the startup `apiClient`. */
+export function createGuidedRecoveryApi(requester: GuidedRequester = coreGuidedRequester): GuidedRecoveryApi {
+  return {
+    async getLaunchOptions(token, input) {
+      const body = sourceBody(input);
+      return mapGuidedLaunchOptions(await requester("/recovery-plans/guided/launch-options", {
+        method: "POST", token, signal: input.signal, body,
+      }));
+    },
+    async createPlan(token, input) {
+      const body = sourceBody(input);
+      assertGuidedCall(Number.isSafeInteger(input.targetNodeId) && input.targetNodeId > 0 && isRootId(input.targetRootId) &&
+        isIdempotencyKey(input.idempotencyKey));
+      return mapGuidedPlan(await requester("/recovery-plans/guided", {
+        method: "POST", token, idempotencyKey: input.idempotencyKey, signal: input.signal,
+        body: { ...body, target_node_id: input.targetNodeId, target_root_id: input.targetRootId },
+      }), input);
+    },
+    async requestIntent(token, input) {
+      const body = intentBody(input);
+      return mapGuidedIntent(await requester(`/recovery-plans/${input.planId}/guided-intent`, {
+        method: "POST", token, idempotencyKey: input.idempotencyKey, signal: input.signal, body,
+      }));
+    },
+    async start(token, input) {
+      const body = intentBody(input);
+      assertGuidedCall(isProof(input.proof));
+      return mapGuidedStartReceipt(await requester(`/recovery-plans/${input.planId}/guided-start`, {
+        method: "POST", token, idempotencyKey: input.idempotencyKey, stepUpProof: input.proof,
+        signal: input.signal, body,
+        ...(input.sessionExpiryReturn ? { sessionExpiryReturn: input.sessionExpiryReturn } : {}),
+      }), input.planId);
+    },
+    async getGuidedJob(token, planId, signal) {
+      assertGuidedCall(isOpaqueId(planId));
+      return mapGuidedJobLookup(await requester(`/recovery-plans/${planId}/guided-job`, { token, signal }), planId);
+    },
+    async getDelivery(token, jobId, signal) {
+      assertGuidedCall(isOpaqueId(jobId));
+      return mapGuidedDelivery(await requester(`/recovery-jobs/${jobId}/delivery`, { token, signal }), jobId);
+    },
+  };
+}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ShieldAlert, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -35,7 +35,8 @@ import type { AuthRole } from "@/context/auth-context.shared";
 
 import { RecoveryImpactPanel } from "./recovery-impact-panel";
 import { RecoveryJobPanel } from "./recovery-job-panel";
-import type { useBackupRecovery } from "./use-backup-recovery";
+import type { RecoveryTargetDraft, useBackupRecovery } from "./use-backup-recovery";
+import { useRecoveryTargetOptions } from "./use-recovery-target-options";
 import { backupStepUpErrorKey } from "./backup-sensitive-runtime";
 import { ContentTransportGuidance } from "./content-transport-guidance";
 
@@ -202,16 +203,187 @@ function DeleteAuthorizationForm({
   );
 }
 
+const FIELD_CLASS = "h-9 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm disabled:cursor-not-allowed disabled:opacity-70";
+
+function TargetOptionsNotice({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <InlineAlert tone="warning">
+      <span className="block">{message}</span>
+      <Button type="button" size="sm" variant="outline" className="mt-2" onClick={onRetry}>
+        {t("common.retry")}
+      </Button>
+    </InlineAlert>
+  );
+}
+
+/**
+ * Target step fields. Node and destination come only from the authorized node list and that node's
+ * registered recovery roots; reachability and capacity remain the preflight's decision.
+ */
+function RecoveryTargetFields({
+  creating,
+  onCreate,
+}: {
+  creating: boolean;
+  onCreate: (target: RecoveryTargetDraft) => void;
+}) {
+  const { t } = useTranslation();
+  const fieldId = useId();
+  const [targetMode, setTargetMode] = useState<RecoveryTargetMode>("isolated");
+  const [conflictPolicy, setConflictPolicy] = useState<RecoveryConflictPolicy>("fail_on_conflict");
+  const [nodeId, setNodeId] = useState<number | null>(null);
+  const [rootId, setRootId] = useState("");
+  const { nodes, roots, retryNodes, retryRoots } = useRecoveryTargetOptions(nodeId);
+
+  const selectedNode = nodes.status === "ready" ? nodes.items.find((node) => node.id === nodeId) ?? null : null;
+  const selectedRoot = roots.status === "ready" ? roots.items.find((root) => root.rootId === rootId) ?? null : null;
+  const duplicateLabels = new Set<string>();
+  if (roots.status === "ready") {
+    const labels = new Set<string>();
+    for (const root of roots.items) {
+      if (labels.has(root.label)) duplicateLabels.add(root.label);
+      labels.add(root.label);
+    }
+  }
+
+  const changeMode = (mode: RecoveryTargetMode) => {
+    setTargetMode(mode);
+    if (mode === "isolated" && conflictPolicy === "exact_mirror") setConflictPolicy("fail_on_conflict");
+  };
+
+  const nodePlaceholder = nodes.status === "loading"
+    ? t("backupAssets.recovery.target.nodesLoading")
+    : t("backupAssets.recovery.target.nodePlaceholder");
+  const rootPlaceholder = selectedNode === null
+    ? t("backupAssets.recovery.target.rootNeedsNode")
+    : roots.status === "loading"
+      ? t("backupAssets.recovery.target.rootsLoading")
+      : t("backupAssets.recovery.target.rootPlaceholder");
+  const nodeStatusId = `${fieldId}-node-status`;
+  const rootStatusId = `${fieldId}-root-status`;
+
+  return (
+    <>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="grid min-w-0 content-start gap-1 text-xs font-medium">
+          {t("backupAssets.recovery.target.mode")}
+          <select
+            value={targetMode}
+            onChange={(event) => changeMode(event.target.value === "in_place" ? "in_place" : "isolated")}
+            disabled={creating}
+            className={FIELD_CLASS}
+          >
+            <option value="isolated">{t("backupAssets.recovery.target.isolated")}</option>
+            <option value="in_place">{t("backupAssets.recovery.target.inPlace")}</option>
+          </select>
+        </label>
+        <label className="grid min-w-0 content-start gap-1 text-xs font-medium">
+          {t("backupAssets.recovery.target.conflict")}
+          <select
+            value={conflictPolicy}
+            onChange={(event) => setConflictPolicy(event.target.value as RecoveryConflictPolicy)}
+            disabled={creating}
+            className={FIELD_CLASS}
+          >
+            <option value="fail_on_conflict">{t("backupAssets.recovery.target.fail")}</option>
+            <option value="skip_existing">{t("backupAssets.recovery.target.skip")}</option>
+            <option value="overwrite_selected">{t("backupAssets.recovery.target.overwrite")}</option>
+            {targetMode === "in_place" ? <option value="exact_mirror">{t("backupAssets.recovery.target.exactMirror")}</option> : null}
+          </select>
+        </label>
+        <div className="grid min-w-0 content-start gap-1">
+          <label className="grid gap-1 text-xs font-medium">
+            {t("backupAssets.recovery.target.node")}
+            <select
+              value={selectedNode === null ? "" : String(selectedNode.id)}
+              onChange={(event) => {
+                setNodeId(event.target.value === "" ? null : Number(event.target.value));
+                setRootId("");
+              }}
+              disabled={creating || nodes.status !== "ready" || nodes.items.length === 0}
+              aria-busy={nodes.status === "loading"}
+              aria-describedby={nodes.status === "ready" && nodes.items.length > 0 ? undefined : nodeStatusId}
+              className={FIELD_CLASS}
+            >
+              <option value="" disabled>{nodePlaceholder}</option>
+              {nodes.status === "ready"
+                ? nodes.items.map((node) => <option key={node.id} value={String(node.id)}>{node.name}</option>)
+                : null}
+            </select>
+          </label>
+          <div id={nodeStatusId}>
+            {nodes.status === "error" ? (
+              <TargetOptionsNotice message={t("backupAssets.recovery.target.nodesError")} onRetry={retryNodes} />
+            ) : nodes.status === "ready" && nodes.items.length === 0 ? (
+              <p className="text-xs text-muted-foreground">{t("backupAssets.recovery.target.nodesEmpty")}</p>
+            ) : null}
+          </div>
+        </div>
+        <div className="grid min-w-0 content-start gap-1">
+          <label className="grid gap-1 text-xs font-medium">
+            {t("backupAssets.recovery.target.root")}
+            <select
+              value={selectedRoot === null ? "" : selectedRoot.rootId}
+              onChange={(event) => setRootId(event.target.value)}
+              disabled={creating || roots.status !== "ready" || roots.items.length === 0}
+              aria-busy={roots.status === "loading"}
+              aria-describedby={rootStatusId}
+              className={FIELD_CLASS}
+            >
+              <option value="" disabled>{rootPlaceholder}</option>
+              {roots.status === "ready"
+                ? roots.items.map((root) => (
+                  <option key={root.rootId} value={root.rootId}>
+                    {duplicateLabels.has(root.label) ? `${root.label} (${root.rootId})` : root.label}
+                  </option>
+                ))
+                : null}
+            </select>
+          </label>
+          <div id={rootStatusId}>
+            {roots.status === "error" ? (
+              <TargetOptionsNotice
+                message={t(roots.error === "node_unavailable"
+                  ? "backupAssets.recovery.target.rootsNodeUnavailable"
+                  : "backupAssets.recovery.target.rootsError")}
+                onRetry={retryRoots}
+              />
+            ) : roots.status === "ready" && roots.items.length === 0 ? (
+              <p className="text-xs text-muted-foreground">{t("backupAssets.recovery.target.rootsEmpty")}</p>
+            ) : (
+              <p className="text-xs text-muted-foreground">{t("backupAssets.recovery.target.destinationHint")}</p>
+            )}
+          </div>
+        </div>
+      </div>
+      <Button
+        type="button"
+        loading={creating}
+        disabled={selectedNode === null || selectedRoot === null}
+        onClick={() => {
+          if (selectedNode === null || selectedRoot === null) return;
+          onCreate({ targetMode, targetNodeId: selectedNode.id, targetRootId: selectedRoot.rootId, conflictPolicy });
+        }}
+      >
+        {t("backupAssets.recovery.target.create")}
+      </Button>
+    </>
+  );
+}
+
 export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChange }: RecoveryPlanWizardProps) {
   const { t } = useTranslation();
   const { state } = recovery;
   const phaseHeadingRef = useRef<HTMLHeadingElement>(null);
   const errorFocusRef = useRef<HTMLDivElement>(null);
-  const [targetMode, setTargetMode] = useState<RecoveryTargetMode>("isolated");
-  const [targetNodeId, setTargetNodeId] = useState("");
-  const [targetRootId, setTargetRootId] = useState("");
-  const [conflictPolicy, setConflictPolicy] = useState<RecoveryConflictPolicy>("fail_on_conflict");
-  const [inPlaceConfirmOpen, setInPlaceConfirmOpen] = useState(false);
+  const [pendingInPlaceTarget, setPendingInPlaceTarget] = useState<RecoveryTargetDraft | null>(null);
 
   const showError = state.phase === "unavailable" || state.error !== null;
 
@@ -224,28 +396,26 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChan
     phaseHeadingRef.current?.focus();
   }, [open, showError, state.phase]);
 
-  const changeMode = (mode: RecoveryTargetMode) => {
-    setTargetMode(mode);
-    if (mode === "isolated" && conflictPolicy === "exact_mirror") setConflictPolicy("fail_on_conflict");
-  };
-
-  const submitTarget = async () => {
-    recovery.setTarget({
-      targetMode,
-      targetNodeId: Number(targetNodeId),
-      targetRootId: targetRootId.trim(),
-      conflictPolicy,
-    });
+  const submitTarget = async (target: RecoveryTargetDraft) => {
+    recovery.setTarget(target);
     await recovery.createPlan();
   };
 
-  const requestCreate = () => {
-    if (targetMode === "in_place") {
-      setInPlaceConfirmOpen(true);
+  const requestCreate = (target: RecoveryTargetDraft) => {
+    if (target.targetMode === "in_place") {
+      setPendingInPlaceTarget(target);
       return;
     }
-    void submitTarget();
+    void submitTarget(target);
   };
+
+  // A hydrated plan/job carries no in-browser selection; describe it by its persisted total instead of 0.
+  const savedTotal = state.job?.progress.totalItems ?? state.plan?.estimatedItems ?? null;
+  const description = state.selection.length > 0
+    ? t("backupAssets.recovery.description", { count: state.selection.length })
+    : savedTotal !== null
+      ? t("backupAssets.recovery.descriptionSaved", { count: savedTotal })
+      : t("backupAssets.recovery.descriptionSavedPending");
 
   const close = () => {
     recovery.dismiss();
@@ -279,7 +449,7 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChan
       >
         <DialogHeader className="border-b border-border pr-10">
           <DialogTitle>{t("backupAssets.recovery.title")}</DialogTitle>
-          <DialogDescription>{t("backupAssets.recovery.description", { count: state.selection.length })}</DialogDescription>
+          <DialogDescription>{description}</DialogDescription>
           <Button type="button" variant="ghost" size="icon" className="absolute right-3 top-3" aria-label={t("backupAssets.recovery.close")} onClick={close}>
             <X className="size-4" aria-hidden />
           </Button>
@@ -299,63 +469,7 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChan
                 <h2 ref={phaseHeadingRef} tabIndex={-1} id="recovery-target-title" className="text-sm font-semibold outline-none">
                   {t("backupAssets.recovery.target.title")}
                 </h2>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="grid gap-1 text-xs font-medium">
-                    {t("backupAssets.recovery.target.mode")}
-                    <select
-                      value={targetMode}
-                      onChange={(event) => changeMode(event.target.value === "in_place" ? "in_place" : "isolated")}
-                      disabled={state.phase === "creating"}
-                      className="h-9 rounded-md border border-input bg-background px-2 text-sm"
-                    >
-                      <option value="isolated">{t("backupAssets.recovery.target.isolated")}</option>
-                      <option value="in_place">{t("backupAssets.recovery.target.inPlace")}</option>
-                    </select>
-                  </label>
-                  <label className="grid gap-1 text-xs font-medium">
-                    {t("backupAssets.recovery.target.node")}
-                    <input
-                      type="number"
-                      min={1}
-                      value={targetNodeId}
-                      onChange={(event) => setTargetNodeId(event.target.value)}
-                      disabled={state.phase === "creating"}
-                      className="h-9 rounded-md border border-input bg-background px-2 text-sm"
-                    />
-                  </label>
-                  <label className="grid gap-1 text-xs font-medium">
-                    {t("backupAssets.recovery.target.root")}
-                    <input
-                      value={targetRootId}
-                      maxLength={32}
-                      onChange={(event) => setTargetRootId(event.target.value)}
-                      disabled={state.phase === "creating"}
-                      className="h-9 rounded-md border border-input bg-background px-2 text-sm"
-                    />
-                  </label>
-                  <label className="grid gap-1 text-xs font-medium">
-                    {t("backupAssets.recovery.target.conflict")}
-                    <select
-                      value={conflictPolicy}
-                      onChange={(event) => setConflictPolicy(event.target.value as RecoveryConflictPolicy)}
-                      disabled={state.phase === "creating"}
-                      className="h-9 rounded-md border border-input bg-background px-2 text-sm"
-                    >
-                      <option value="fail_on_conflict">{t("backupAssets.recovery.target.fail")}</option>
-                      <option value="skip_existing">{t("backupAssets.recovery.target.skip")}</option>
-                      <option value="overwrite_selected">{t("backupAssets.recovery.target.overwrite")}</option>
-                      {targetMode === "in_place" ? <option value="exact_mirror">{t("backupAssets.recovery.target.exactMirror")}</option> : null}
-                    </select>
-                  </label>
-                </div>
-                <Button
-                  type="button"
-                  loading={state.phase === "creating"}
-                  disabled={targetNodeId === "" || targetRootId.trim() === ""}
-                  onClick={requestCreate}
-                >
-                  {t("backupAssets.recovery.target.create")}
-                </Button>
+                <RecoveryTargetFields creating={state.phase === "creating"} onCreate={requestCreate} />
               </section>
             ) : (
               <section className="space-y-3" aria-labelledby="recovery-preflight-title">
@@ -477,7 +591,7 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChan
         </DialogFooter>
       </DialogContent>
     </Dialog>
-    <AlertDialog open={inPlaceConfirmOpen} onOpenChange={setInPlaceConfirmOpen}>
+    <AlertDialog open={pendingInPlaceTarget !== null} onOpenChange={(next) => { if (!next) setPendingInPlaceTarget(null); }}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{t("backupAssets.recovery.target.inPlaceConfirmTitle")}</AlertDialogTitle>
@@ -487,8 +601,9 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChan
           <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
           <AlertDialogAction
             onClick={() => {
-              setInPlaceConfirmOpen(false);
-              void submitTarget();
+              const target = pendingInPlaceTarget;
+              setPendingInPlaceTarget(null);
+              if (target !== null) void submitTarget(target);
             }}
           >
             {t("backupAssets.recovery.target.inPlaceConfirm")}

@@ -181,7 +181,8 @@ async function waitForStandardData(page: Page, scenario: WalkthroughScenario): P
     return;
   }
   if (path === "/app/backups/overview") {
-    await expect(page.getByText(copy(language, "就绪状态为就绪", "Readiness is Ready"), { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: copy(language, "当前可以做什么", "What you can do now") })).toBeVisible();
+    await expect(page.getByRole("link", { name: copy(language, "浏览备份文件", "Browse backup files") })).toBeVisible();
     return;
   }
   if (path === "/app/backups/data") {
@@ -189,7 +190,7 @@ async function waitForStandardData(page: Page, scenario: WalkthroughScenario): P
     return;
   }
   if (path === "/app/backups/recovery") {
-    await expect(page.getByText(copy(language, "尚未选择恢复点", "No recovery point selected"), { exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: copy(language, "浏览恢复点", "Browse recovery points") })).toBeVisible();
     return;
   }
   if (path === "/app/tasks") {

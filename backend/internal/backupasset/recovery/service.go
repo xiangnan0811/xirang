@@ -1605,6 +1605,10 @@ func normalizeCreatePlanRequest(request CreatePlanRequest, now time.Time) (Creat
 		!request.Selection.hasPrivateSourceBinding() {
 		return CreatePlanRequest{}, ErrInvalidRecoveryPlan
 	}
+	if request.Endpoint == GuidedPlanEndpoint &&
+		(request.Plan.Binding.Target.Mode != TargetModeIsolated || request.Plan.Binding.ConflictPolicy != ConflictFailOnConflict) {
+		return CreatePlanRequest{}, ErrInvalidRecoveryPlan
+	}
 
 	normalized := copyCreatePlanRequest(request)
 	normalized.Plan.Binding.PlanDigest = strings.Repeat("0", sha256DigestLength)
@@ -1630,7 +1634,7 @@ func copyCreatePlanRequest(request CreatePlanRequest) CreatePlanRequest {
 }
 
 func validPlanEndpoint(value string) bool {
-	if value == "/api/v1/recovery-plans" {
+	if value == "/api/v1/recovery-plans" || value == GuidedPlanEndpoint {
 		return true
 	}
 	if !validBoundedOpaque(value, 64) {
@@ -4151,6 +4155,10 @@ func (service *AuthorizationService) persistAuthorizationTx(
 		plan.TransitionRevision != normalized.request.ExpectedPlanRevision {
 		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
 	}
+	// Guided plans may only start through the intent-bound guided transaction.
+	if plan.Endpoint == GuidedPlanEndpoint {
+		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
+	}
 	if err := service.refreshAuthorizationIntentTx(ctx, tx, &normalized); err != nil {
 		return RecoveryAuthorizationResult{}, err
 	}
@@ -4174,7 +4182,7 @@ func (service *AuthorizationService) persistAuthorizationTx(
 	case AuthorizationReceiptWriteAuthorize:
 		result, err = service.persistWriteAuthorizationTx(ctx, tx, normalized, &plan, now, authority)
 	case AuthorizationReceiptExecute:
-		result, err = service.persistExecuteAuthorizationTx(ctx, tx, normalized, &plan, preparedExecute, now, authority)
+		result, err = service.persistExecuteAuthorizationTx(ctx, tx, normalized, &plan, preparedExecute, now, authority, false)
 	case AuthorizationReceiptDeleteAuthorize:
 		result, err = service.persistDeleteAuthorizationTx(ctx, tx, normalized, &plan, now, authority)
 	default:
@@ -4351,6 +4359,7 @@ func (service *AuthorizationService) persistExecuteAuthorizationTx(
 	prepared *preparedExecuteAggregate,
 	now time.Time,
 	authority observedAuthorizationAuthority,
+	guidedAuthorityChecked bool,
 ) (RecoveryAuthorizationResult, error) {
 	if PlanState(plan.State) != PlanStateAuthorized || !validOpaqueID(normalized.request.GrantID) ||
 		!validOpaqueID(normalized.request.PreflightID) || !now.Before(plan.PreflightExpiresAt.UTC()) ||
@@ -4372,7 +4381,17 @@ func (service *AuthorizationService) persistExecuteAuthorizationTx(
 	if err := service.sourceValidator.RevalidatePlanTx(ctx, tx, *plan); err != nil {
 		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
 	}
-	if err := service.revalidateAuthorizationAuthorityTx(
+	if guidedAuthorityChecked {
+		// The same transaction has just checked this exact pre-grant binding
+		// while holding the plan and repository locks.
+		prior := *plan
+		prior.TransitionRevision--
+		providerKind, err := recoveryAuthorityProvider(ctx, tx, prior)
+		if plan.Endpoint != GuidedPlanEndpoint || plan.TransitionRevision < 2 || err != nil ||
+			recoveryAuthorityBinding(AuthorizationReceiptWriteAuthorize, providerKind, prior, preflight) != authority.binding {
+			return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
+		}
+	} else if err := service.revalidateAuthorizationAuthorityTx(
 		ctx, tx, normalized.request.Operation, *plan, preflight, authority,
 	); err != nil {
 		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
@@ -4897,15 +4916,26 @@ func (service *AuthorizationService) prepareExecuteAggregate(
 	normalized normalizedRecoveryAuthorization,
 	now time.Time,
 ) (*preparedExecuteAggregate, error) {
+	return service.prepareExecuteAggregateForState(ctx, normalized, now, false)
+}
+
+func (service *AuthorizationService) prepareExecuteAggregateForState(
+	ctx context.Context,
+	normalized normalizedRecoveryAuthorization,
+	now time.Time,
+	guided bool,
+) (*preparedExecuteAggregate, error) {
 	if service == nil || service.db == nil || service.locatorKeys == nil ||
 		normalized.request.Operation != AuthorizationReceiptExecute || now.IsZero() {
 		return nil, ErrAuthorizationDenied
 	}
-	if _, found, err := loadAuthorizationReplay(ctx, service.db, normalized, now); found || err != nil {
-		if err != nil {
-			return nil, err
+	if !guided {
+		if _, found, err := loadAuthorizationReplay(ctx, service.db, normalized, now); found || err != nil {
+			if err != nil {
+				return nil, err
+			}
+			return nil, ErrAuthorizationIdempotencyConflict
 		}
-		return nil, ErrAuthorizationIdempotencyConflict
 	}
 
 	var plan model.BackupAssetRecoveryPlan
@@ -4913,10 +4943,18 @@ func (service *AuthorizationService) prepareExecuteAggregate(
 	if loaded.Error != nil {
 		return nil, loaded.Error
 	}
-	if loaded.RowsAffected != 1 || PlanState(plan.State) != PlanStateAuthorized ||
-		plan.RequesterID != normalized.request.RequesterID || plan.TransitionRevision != normalized.request.ExpectedPlanRevision ||
-		!validOpaqueID(normalized.request.PreflightID) || !validOpaqueID(normalized.request.GrantID) ||
-		!now.Before(plan.PreflightExpiresAt.UTC()) {
+	if loaded.RowsAffected != 1 || plan.RequesterID != normalized.request.RequesterID ||
+		plan.TransitionRevision != normalized.request.ExpectedPlanRevision ||
+		!validOpaqueID(normalized.request.PreflightID) || !now.Before(plan.PreflightExpiresAt.UTC()) {
+		return nil, ErrAuthorizationDenied
+	}
+	if guided {
+		if plan.Endpoint != GuidedPlanEndpoint || PlanState(plan.State) != PlanStatePreflightReady ||
+			TargetMode(plan.TargetMode) != TargetModeIsolated {
+			return nil, ErrAuthorizationDenied
+		}
+	} else if plan.Endpoint == GuidedPlanEndpoint || PlanState(plan.State) != PlanStateAuthorized ||
+		!validOpaqueID(normalized.request.GrantID) {
 		return nil, ErrAuthorizationDenied
 	}
 	var preflight model.BackupAssetRecoveryPreflight

@@ -118,6 +118,8 @@
 
 本节默认值、范围和重启标记对应 [Settings 注册表](../backend/internal/settings/service.go)。类型为整数的字节配额单位均为字节。启用开关默认关闭，填写 `true` 只是请求启用，实际仍须满足[备份资产启用合同](spec/domains/backup-enablement.md)。
 
+快捷恢复沿用现有备份资产与恢复准入设置。目标端工具随 Core 镜像打包，路径在构建时确定，无需配置环境变量。可选的 Compose 启动使用目标节点现有 SSH 身份的 Docker socket 访问权限，见[备份恢复操作](admin/backup-recovery.md#从恢复页开始)。
+
 `BACKUP_ASSETS_CONTENT_ALLOW_INSECURE_PRIVATE_NETWORK` 可动态调整，数据库覆盖值优先；回退到环境值需要先删除覆盖。HTTP 允许范围、可信代理链及票据失效规则见[内容交付合同](spec/domains/backup-content-delivery.md)。Worker 的网络、身份、socket 与存储隔离见[处理与导出合同](spec/domains/backup-processing-export.md)和[部署指南](deployment.md)。内部 pipeline revision 是 Core 维护的发布状态，不是环境变量或公开 Settings 键。
 
 下面每行列出对应 Settings 键，便于区分 `backup_assets.export.root` 等包含多层名称的映射。范围只是单项边界；租约、心跳、总量/单项配额、票据期限和存储根仍须满足关联校验。启用远程 Worker 时必须提供专用监听地址、服务端证书和私钥、客户端 CA 与信任域；请求 updater 在线配置时必须同时启用 updater 并提供精确 HTTPS 来源白名单，实际部署边界见[处理与导出合同](spec/domains/backup-processing-export.md#updater-身份签名与原子激活)。

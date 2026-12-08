@@ -34,8 +34,12 @@ func materializeComposedSourceDeclarations(ctx context.Context, source provider.
 	for i, declaration := range snapshot.declarations {
 		entry := byRef[declaration.entry.AssetRef]
 		fact := facts[i]
+		targetLocator := fact.TargetRelativeLocator
+		if snapshot.guided {
+			targetLocator = guidedPayloadPrefix + targetLocator
+		}
 		if entry.Type != declaration.entry.Type || entry.Size != declaration.entry.ExpectedSize ||
-			fact.TargetRelativeLocator != declaration.targetRelativeLocator ||
+			targetLocator != declaration.targetRelativeLocator ||
 			fact.DisplayClass != declaration.displayClass || fact.Bytes != declaration.expectedPostBytes ||
 			declaration.operationKind != RecoveryOperationCreate ||
 			fact.ContentDigest != declaration.expectedPostIdentityDigest || fact.Bytes != declaration.estimatedBytes {

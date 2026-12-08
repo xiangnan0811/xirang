@@ -1,0 +1,56 @@
+package recoverydocker
+
+import (
+	"context"
+	"net/http"
+)
+
+// InspectContainerExpected reports Running only when the exact recorded
+// container is running with the recorded image and attached network IDs. A
+// stopped container is NotRunning; an identity mismatch or malformed response
+// is Unknown. Object provenance remains the caller's responsibility.
+func (c *Client) InspectContainerExpected(ctx context.Context, container ContainerID, image ImageID, network NetworkID) Status {
+	if !validID(string(container)) || !validImageID(image) || !validID(string(network)) {
+		return Rejected
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestBudget)
+	defer cancel()
+	resp, err := c.request(ctx, http.MethodGet, "/v"+apiVersion+"/containers/"+string(container)+"/json", nil)
+	if err != nil {
+		return Unknown
+	}
+	body, ok := boundedBody(resp, maxResponse)
+	if !ok {
+		return Unknown
+	}
+	if resp.StatusCode != http.StatusOK {
+		return mutationFailure(resp.StatusCode)
+	}
+	var result struct {
+		ID    ContainerID `json:"Id"`
+		Image ImageID     `json:"Image"`
+		State *struct {
+			Running *bool `json:"Running"`
+		} `json:"State"`
+		NetworkSettings *struct {
+			Networks map[string]*struct {
+				NetworkID NetworkID `json:"NetworkID"`
+			} `json:"Networks"`
+		} `json:"NetworkSettings"`
+	}
+	if !decodeJSON(body, &result) || result.ID != container || result.Image != image || result.State == nil || result.State.Running == nil {
+		return Unknown
+	}
+	if !*result.State.Running {
+		return NotRunning
+	}
+	if result.NetworkSettings == nil {
+		return Unknown
+	}
+	for _, endpoint := range result.NetworkSettings.Networks {
+		if endpoint != nil && endpoint.NetworkID == network {
+			return Running
+		}
+	}
+	return Unknown
+}

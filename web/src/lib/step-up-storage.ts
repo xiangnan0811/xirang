@@ -18,6 +18,7 @@ export const STEP_UP_ACTIONS = {
   assetExportCreate: "asset.export_create",
   assetExportDownload: "asset.export_download",
   assetRecover: "asset.recover",
+  assetGuidedRecover: "asset.guided_recover",
   recoveryResultDownload: "recovery.result_download",
   recoveryResultRetain: "recovery.result_retain",
   repositoryPurge: "repository.purge",
@@ -28,6 +29,18 @@ export const STEP_UP_ACTIONS = {
 export type StepUpAction = (typeof STEP_UP_ACTIONS)[keyof typeof STEP_UP_ACTIONS];
 
 export const ALL_STEP_UP_ACTIONS: readonly StepUpAction[] = Object.values(STEP_UP_ACTIONS);
+
+// Intent-bound proofs authorize one exact server-side plan digest. They are single-use, so they must
+// never enter the per-action cache, be shared with a concurrent request, or be reused for another plan.
+export function isIntentBoundStepUpAction(action: StepUpAction): boolean {
+  return action === STEP_UP_ACTIONS.assetGuidedRecover;
+}
+
+const STEP_UP_INTENT_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+export function isStepUpIntentDigest(value: unknown): value is string {
+  return typeof value === "string" && STEP_UP_INTENT_DIGEST_PATTERN.test(value);
+}
 
 const STEP_UP_PROOFS_V2_KEY = "xirang-step-up-proofs-v2";
 const LEGACY_STEP_UP_PROOF_KEY = "xirang-step-up-proof";
@@ -94,7 +107,13 @@ function readProofMap(storage: Storage | null): StepUpProofMap {
     }
     const result: StepUpProofMap = {};
     for (const [action, state] of Object.entries(raw)) {
-      if (!isKnownStepUpAction(action) || !state || typeof state !== "object" || Array.isArray(state)) {
+      if (
+        !isKnownStepUpAction(action)
+        || isIntentBoundStepUpAction(action)
+        || !state
+        || typeof state !== "object"
+        || Array.isArray(state)
+      ) {
         continue;
       }
       const proof = "proof" in state && typeof state.proof === "string" ? state.proof.trim() : "";
@@ -136,7 +155,7 @@ export function saveStepUpProof(action: StepUpAction, proof: string, expiresAt: 
   const storage = getSessionStorage();
   const proofs = readProofMap(storage);
   const cleanProof = proof.trim();
-  if (!cleanProof || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+  if (isIntentBoundStepUpAction(action) || !cleanProof || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
     delete proofs[action];
     writeProofMap(storage, proofs);
     return;

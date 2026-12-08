@@ -1,8 +1,8 @@
 import { ApiError, request } from "./core";
 import { finiteNumber } from "./number-utils";
-import type { StepUpAction } from "@/lib/step-up-storage";
+import { isIntentBoundStepUpAction, isStepUpIntentDigest, type StepUpAction } from "@/lib/step-up-storage";
 
-export { ALL_STEP_UP_ACTIONS, STEP_UP_ACTIONS } from "@/lib/step-up-storage";
+export { ALL_STEP_UP_ACTIONS, STEP_UP_ACTIONS, isIntentBoundStepUpAction, isStepUpIntentDigest } from "@/lib/step-up-storage";
 export type { StepUpAction } from "@/lib/step-up-storage";
 
 export interface TOTPSetupResponse {
@@ -252,6 +252,21 @@ export function mapStepUpProofResponse(raw: RawStepUpProofResponse | null | unde
   };
 }
 
+// Intent-bound actions must carry the exact plan digest; every other action must omit it.
+// Throwing here (before `request`) guarantees a wrong shape never reaches the server.
+function stepUpProofRequestBody(code: string, action: StepUpAction, intentDigest: string | undefined) {
+  if (isIntentBoundStepUpAction(action)) {
+    if (!isStepUpIntentDigest(intentDigest)) {
+      throw new Error(`${action} requires intent_digest of 64 lowercase hex characters`);
+    }
+    return { code, step_up_action: action, intent_digest: intentDigest };
+  }
+  if (intentDigest !== undefined) {
+    throw new Error(`intent_digest is not accepted for ${action}`);
+  }
+  return { code, step_up_action: action };
+}
+
 export function createTOTPApi() {
   return {
     async totpSetup(token: string): Promise<TOTPSetupResponse> {
@@ -313,12 +328,13 @@ export function createTOTPApi() {
       token: string,
       code: string,
       action: StepUpAction,
-      options: { signal?: AbortSignal } = {},
+      options: { signal?: AbortSignal; intentDigest?: string } = {},
     ): Promise<StepUpProofResponse> {
+      const body = stepUpProofRequestBody(code, action, options.intentDigest);
       const raw = await request<RawStepUpProofResponse>("/auth/step-up", {
         method: "POST",
         token,
-        body: { code, step_up_action: action },
+        body,
         signal: options.signal,
       });
       return mapStepUpProofResponse(raw);

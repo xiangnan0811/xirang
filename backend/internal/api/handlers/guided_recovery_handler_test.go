@@ -1,0 +1,356 @@
+package handlers
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"xirang/backend/internal/auth"
+	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/catalog"
+	"xirang/backend/internal/backupasset/content"
+	"xirang/backend/internal/backupasset/recovery"
+	"xirang/backend/internal/backupasset/recoverylaunch"
+	backupruntime "xirang/backend/internal/backupasset/runtime"
+	"xirang/backend/internal/middleware"
+
+	"github.com/gin-gonic/gin"
+)
+
+type guidedHandlerFake struct {
+	resolved     []string
+	resolveCalls int
+	detectCalls  int
+	launchCalls  int
+	intentCalls  int
+	startCalls   int
+	lookupCalls  int
+	lookupFound  bool
+	lookupErr    error
+	launchErr    error
+	readCalls    int
+	scope        catalog.AuthorizationScope
+	actor        content.DeliveryActor
+	session      content.DeliverySession
+	selection    []string
+	detection    backupruntime.GuidedRecoveryLaunchDetection
+	launchDigest string
+	lastRequest  recovery.GuidedStartRequest
+	startResult  recovery.GuidedStartResult
+	jobID        *string
+	delivery     backupruntime.GuidedRecoveryDeliveryView
+	err          error
+}
+
+func (f *guidedHandlerFake) ResolveGuidedWholePointEntryIDs(_ context.Context, scope catalog.AuthorizationScope, _, _, _ string) ([]string, error) {
+	f.resolveCalls++
+	f.scope = scope
+	return f.resolved, f.err
+}
+func (f *guidedHandlerFake) DetectGuidedRecoveryLaunch(_ context.Context, actor content.DeliveryActor, session content.DeliverySession, _, _, _ string, entries []string) (backupruntime.GuidedRecoveryLaunchDetection, error) {
+	f.detectCalls++
+	f.actor, f.session, f.selection = actor, session, entries
+	return f.detection, f.err
+}
+func (f *guidedHandlerFake) PlanLaunchDigest(_ context.Context, actor content.DeliveryActor, session content.DeliverySession, _ string) (string, error) {
+	f.launchCalls++
+	f.actor, f.session = actor, session
+	if f.launchErr != nil {
+		return "", f.launchErr
+	}
+	return f.launchDigest, f.err
+}
+func (f *guidedHandlerFake) GuidedStartIntentDigest(_ context.Context, request recovery.GuidedStartRequest) (string, error) {
+	f.intentCalls++
+	f.lastRequest = request
+	return strings.Repeat("a", 64), f.err
+}
+func (f *guidedHandlerFake) LookupGuidedStartReplay(_ context.Context, request recovery.GuidedStartRequest, startAfterRestore bool) (recovery.GuidedStartResult, bool, error) {
+	f.lookupCalls++
+	f.lastRequest = request
+	return f.startResult, f.lookupFound, f.lookupErr
+}
+func (f *guidedHandlerFake) StartGuidedRecovery(_ context.Context, request recovery.GuidedStartRequest) (recovery.GuidedStartResult, error) {
+	f.startCalls++
+	f.lastRequest = request
+	return f.startResult, f.err
+}
+func (f *guidedHandlerFake) GetGuidedJob(_ context.Context, requesterID uint, _ string) (*string, error) {
+	f.readCalls++
+	if requesterID != 7 {
+		return nil, backupasset.ErrNotFound
+	}
+	return f.jobID, f.err
+}
+func (f *guidedHandlerFake) GetGuidedDelivery(_ context.Context, requesterID uint, _ string) (backupruntime.GuidedRecoveryDeliveryView, error) {
+	f.readCalls++
+	if requesterID != 7 {
+		return backupruntime.GuidedRecoveryDeliveryView{}, backupasset.ErrNotFound
+	}
+	return f.delivery, f.err
+}
+
+func guidedHandlerRouter(service *guidedHandlerFake, operations *backupRecoveryLifecycleServiceFake, role string) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	handler := NewGuidedRecoveryHandler(operations, operations, &auth.JWTManager{}, service)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(middleware.CtxUserID, uint(7))
+		c.Set(middleware.CtxUsername, "test-admin")
+		c.Set(middleware.CtxRole, role)
+		c.Set(middleware.CtxSessionBinding, middleware.SessionBinding{JTI: strings.Repeat("9", 32), UserID: 7, Role: role, TokenVersion: 1, ExpiresAt: time.Now().UTC().Add(time.Hour)})
+		c.Next()
+	})
+	router.POST("/api/v1/recovery-plans/guided/launch-options", handler.LaunchOptions)
+	router.POST("/api/v1/recovery-plans/guided", handler.CreatePlan)
+	router.POST("/api/v1/recovery-plans/:id/guided-intent", handler.GuidedIntent)
+	router.POST("/api/v1/recovery-plans/:id/guided-start", handler.GuidedStart)
+	router.GET("/api/v1/recovery-plans/:id/guided-job", handler.GuidedJob)
+	router.GET("/api/v1/recovery-jobs/:id/delivery", handler.Delivery)
+	return router
+}
+
+func guidedHandlerRequest(router http.Handler, method, path, body string, proof bool) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "guided-request-key-123")
+	}
+	if proof {
+		req.Header.Set(StepUpHeaderName, "FAKE_GUIDED_PROOF_FOR_TEST_ONLY")
+	}
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, req)
+	return response
+}
+
+func guidedHandlerSource(fields string) string {
+	return `{"schema_version":1,"repository_id":"` + strings.Repeat("b", 32) + `","recovery_point_id":"` + strings.Repeat("c", 32) + `","catalog_generation_id":"` + strings.Repeat("d", 32) + `"` + fields + `}`
+}
+
+func TestGuidedLaunchOptionsSelectionAndClosedResponse(t *testing.T) {
+	entry := strings.Repeat("e", 64)
+	service := &guidedHandlerFake{resolved: []string{entry}, detection: backupruntime.GuidedRecoveryLaunchDetection{
+		Status: recoverylaunch.Supported, Method: recoverylaunch.DockerCompose, ManifestDigest: strings.Repeat("a", 64),
+		ProjectRoot: "FAKE_PRIVATE_PATH_FOR_TEST_ONLY", Reason: "FAKE_PRIVATE_REASON_FOR_TEST_ONLY",
+	}}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	path := "/api/v1/recovery-plans/guided/launch-options"
+	response := guidedHandlerRequest(router, http.MethodPost, path, guidedHandlerSource(""), false)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"status":"supported"`) || !strings.Contains(response.Body.String(), `"method":"docker_compose"`) {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "FAKE_PRIVATE") || strings.Contains(response.Body.String(), strings.Repeat("a", 64)) {
+		t.Fatalf("private discovery data leaked: %s", response.Body.String())
+	}
+	if service.resolveCalls != 1 || service.detectCalls != 1 || service.scope.UserID != 7 || service.scope.Role != "admin" || service.session.UserID != 7 || len(service.selection) != 1 || service.selection[0] != entry {
+		t.Fatal("whole-point selection was not resolved under the authenticated scope")
+	}
+	for _, suffix := range []string{`,"entry_ids":[]`, `,"entry_ids":null`, `,"entry_ids":["bad"]`, `,"entry_ids":["` + entry + `","` + entry + `"]`, `,"unexpected":true`} {
+		response = guidedHandlerRequest(router, http.MethodPost, path, guidedHandlerSource(suffix), false)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("selection %s status=%d", suffix, response.Code)
+		}
+	}
+	if service.resolveCalls != 1 || service.detectCalls != 1 {
+		t.Fatal("invalid selection reached source service")
+	}
+	service.detection.Status = "FAKE_UNSAFE_STATUS_FOR_TEST_ONLY"
+	response = guidedHandlerRequest(router, http.MethodPost, path, guidedHandlerSource(`,"entry_ids":["`+entry+`"]`), false)
+	if response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), "FAKE_UNSAFE") {
+		t.Fatal("unknown status was exposed")
+	}
+}
+
+func TestGuidedCreateUsesIsolatedPolicyAndOwnedPlanRead(t *testing.T) {
+	planID, entry := strings.Repeat("a", 32), strings.Repeat("e", 64)
+	service := &guidedHandlerFake{resolved: []string{entry}}
+	operations := &backupRecoveryLifecycleServiceFake{
+		planCreate: recovery.CreatePlanResult{PlanID: planID, State: recovery.PlanStateDraft},
+		plan:       recovery.RecoveryPlanView{SchemaVersion: 1, ID: planID, State: recovery.PlanStateDraft, Revision: "1"},
+	}
+	router := guidedHandlerRouter(service, operations, "admin")
+	path := "/api/v1/recovery-plans/guided"
+	body := guidedHandlerSource(`,"target_node_id":3,"target_root_id":"root"`)
+	response := guidedHandlerRequest(router, http.MethodPost, path, body, false)
+	if response.Code != http.StatusCreated || len(operations.planCreates) != 1 || len(operations.planReads) != 1 {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	created := operations.planCreates[0]
+	if created.Endpoint != recovery.GuidedPlanEndpoint || created.RequesterID != 7 || created.TargetMode != recovery.TargetModeIsolated || created.ConflictPolicy != recovery.ConflictFailOnConflict || len(created.EntryIDs) != 1 || created.EntryIDs[0] != entry || operations.planReads[0].RequesterID != 7 || operations.planReads[0].ID != planID {
+		t.Fatal("plan was not created and read with guided ownership and policy")
+	}
+	for _, suffix := range []string{`,"entry_ids":[],"target_node_id":3,"target_root_id":"root"`, `,"target_node_id":3,"target_root_id":"root","target_mode":"in_place"`} {
+		response = guidedHandlerRequest(router, http.MethodPost, path, guidedHandlerSource(suffix), false)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid create status=%d", response.Code)
+		}
+	}
+	if len(operations.planCreates) != 1 {
+		t.Fatal("invalid request created a plan")
+	}
+}
+
+func TestGuidedIntentAndStartBindTrustedSelectionAndExactRequest(t *testing.T) {
+	planID, preflightID, jobID := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
+	service := &guidedHandlerFake{launchDigest: strings.Repeat("d", 64), startResult: recovery.GuidedStartResult{PlanID: planID, JobID: jobID}}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	body := `{"schema_version":1,"expected_plan_revision":"12","preflight_id":"` + preflightID + `","destination":"restores/new-project","start_after_restore":true}`
+	base := "/api/v1/recovery-plans/" + planID
+	response := guidedHandlerRequest(router, http.MethodPost, base+"/guided-intent", body, false)
+	if response.Code != http.StatusOK || service.intentCalls != 1 || service.launchCalls != 1 {
+		t.Fatalf("intent status=%d body=%s", response.Code, response.Body.String())
+	}
+	request := service.lastRequest
+	if request.RequesterID != 7 || request.Session.UserID != 7 || request.Session.Role != "admin" || request.PlanID != planID || request.ExpectedPlanRevision != 12 || request.PreflightID != preflightID || request.Destination != "restores/new-project" || request.LaunchManifestDigest != service.launchDigest || request.Proof != "" {
+		t.Fatal("intent did not use the exact trusted request")
+	}
+	response = guidedHandlerRequest(router, http.MethodPost, base+"/guided-start", body, true)
+	if response.Code != http.StatusAccepted || service.startCalls != 1 || service.launchCalls != 2 || service.lastRequest.Proof != "FAKE_GUIDED_PROOF_FOR_TEST_ONLY" || service.lastRequest.LaunchManifestDigest != service.launchDigest {
+		t.Fatalf("start status=%d body=%s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "FAKE_GUIDED_PROOF") || strings.Contains(response.Body.String(), service.launchDigest) {
+		t.Fatal("private proof or manifest digest leaked")
+	}
+	for _, bad := range []string{
+		strings.Replace(body, `"start_after_restore":true`, `"start_after_restore":null`, 1),
+		strings.Replace(body, `"expected_plan_revision":"12"`, `"expected_plan_revision":"012"`, 1),
+		strings.Replace(body, `"restores/new-project"`, `"../outside"`, 1),
+		strings.TrimSuffix(body, "}") + `,"launch_manifest_digest":"` + service.launchDigest + `"}`,
+		strings.TrimSuffix(body, "}") + `,"start_after_restore":true}`,
+	} {
+		response = guidedHandlerRequest(router, http.MethodPost, base+"/guided-start", bad, true)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid start status=%d body=%s", response.Code, response.Body.String())
+		}
+	}
+	if service.startCalls != 1 {
+		t.Fatal("invalid start caused an operation")
+	}
+	response = guidedHandlerRequest(router, http.MethodPost, base+"/guided-start", body, false)
+	if response.Code != http.StatusForbidden || service.startCalls != 1 {
+		t.Fatal("missing proof reached start service")
+	}
+	filesOnly := strings.Replace(body, `"start_after_restore":true`, `"start_after_restore":false`, 1)
+	before := service.launchCalls
+	response = guidedHandlerRequest(router, http.MethodPost, base+"/guided-intent", filesOnly, false)
+	if response.Code != http.StatusOK || service.launchCalls != before || service.lastRequest.LaunchManifestDigest != "" {
+		t.Fatal("files-only intent used launch authority")
+	}
+}
+
+func TestGuidedStartReplayDoesNotReadUnavailableComposeSource(t *testing.T) {
+	planID, preflightID, jobID := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
+	service := &guidedHandlerFake{
+		launchErr: errors.New("source offline"), lookupFound: true,
+		startResult: recovery.GuidedStartResult{PlanID: planID, JobID: jobID, Replay: true},
+	}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	body := `{"schema_version":1,"expected_plan_revision":"12","preflight_id":"` + preflightID + `","destination":"restores/new-project","start_after_restore":true}`
+	path := "/api/v1/recovery-plans/" + planID + "/guided-start"
+	response := guidedHandlerRequest(router, http.MethodPost, path, body, true)
+	if response.Code != http.StatusAccepted || service.lookupCalls != 1 || service.launchCalls != 0 || service.startCalls != 0 || !strings.Contains(response.Body.String(), `"replay":true`) {
+		t.Fatalf("replay status=%d body=%s lookup=%d launch=%d start=%d", response.Code, response.Body.String(), service.lookupCalls, service.launchCalls, service.startCalls)
+	}
+	service.lookupErr = recovery.ErrAuthorizationIdempotencyConflict
+	response = guidedHandlerRequest(router, http.MethodPost, path, body, true)
+	if response.Code != http.StatusConflict || service.launchCalls != 0 {
+		t.Fatalf("conflicting replay status=%d launch=%d", response.Code, service.launchCalls)
+	}
+	service.lookupFound, service.lookupErr = false, nil
+	response = guidedHandlerRequest(router, http.MethodPost, path, body, true)
+	if response.Code == http.StatusAccepted || service.launchCalls != 1 || service.startCalls != 0 {
+		t.Fatalf("fresh start did not check source: status=%d launch=%d", response.Code, service.launchCalls)
+	}
+}
+
+func TestGuidedIntentRejectsShortSessionBeforeSourceRead(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service := &guidedHandlerFake{launchDigest: strings.Repeat("d", 64)}
+	handler := NewGuidedRecoveryHandler(&backupRecoveryLifecycleServiceFake{}, &backupRecoveryLifecycleServiceFake{}, &auth.JWTManager{}, service)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(middleware.CtxUserID, uint(7))
+		c.Set(middleware.CtxUsername, "test-admin")
+		c.Set(middleware.CtxRole, "admin")
+		c.Set(middleware.CtxSessionBinding, middleware.SessionBinding{JTI: strings.Repeat("9", 32), UserID: 7, Role: "admin", TokenVersion: 1, ExpiresAt: time.Now().UTC().Add(4 * time.Minute)})
+		c.Next()
+	})
+	router.POST("/api/v1/recovery-plans/:id/guided-intent", handler.GuidedIntent)
+	path := "/api/v1/recovery-plans/" + strings.Repeat("a", 32) + "/guided-intent"
+	body := `{"schema_version":1,"expected_plan_revision":"12","preflight_id":"` + strings.Repeat("b", 32) + `","destination":"restores/new-project","start_after_restore":true}`
+	response := guidedHandlerRequest(router, http.MethodPost, path, body, false)
+	if response.Code != http.StatusUnauthorized || !strings.Contains(response.Body.String(), "重新登录") || service.launchCalls != 0 || service.intentCalls != 0 {
+		t.Fatalf("short session status=%d body=%s launch=%d intent=%d", response.Code, response.Body.String(), service.launchCalls, service.intentCalls)
+	}
+}
+
+func TestGuidedDestinationComponentBoundsBeforeAuthorization(t *testing.T) {
+	planID := strings.Repeat("a", 32)
+	service := &guidedHandlerFake{launchDigest: strings.Repeat("d", 64)}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	base := "/api/v1/recovery-plans/" + planID
+	body := `{"schema_version":1,"expected_plan_revision":"1","preflight_id":"` + strings.Repeat("b", 32) + `","destination":"restores/DESTINATION","start_after_restore":true}`
+	for _, destination := range []string{
+		`bad\u001f`, `bad\u007f`, `bad\u0085`, strings.Repeat("a", 256), strings.Repeat("界", 86),
+	} {
+		for _, route := range []string{"/guided-intent", "/guided-start"} {
+			response := guidedHandlerRequest(router, http.MethodPost, base+route, strings.Replace(body, "DESTINATION", destination, 1), true)
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("destination %q route %s status=%d", destination, route, response.Code)
+			}
+		}
+	}
+	if service.launchCalls != 0 || service.intentCalls != 0 || service.startCalls != 0 {
+		t.Fatal("invalid destination reached authorization")
+	}
+	valid := strings.Replace(body, "DESTINATION", strings.Repeat("界", 85), 1)
+	response := guidedHandlerRequest(router, http.MethodPost, base+"/guided-intent", valid, false)
+	if response.Code != http.StatusOK || service.intentCalls != 1 {
+		t.Fatalf("255-byte destination status=%d", response.Code)
+	}
+}
+
+func TestGuidedReadsAreScopedAndSanitizeUnknownValues(t *testing.T) {
+	planID, jobID := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	service := &guidedHandlerFake{delivery: backupruntime.GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: jobID, Phase: "succeeded", Destination: "restores/new-project", FilesPublished: true}}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	response := guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-plans/"+planID+"/guided-job", "", false)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"job_id":null`) {
+		t.Fatalf("missing job status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"destination":"restores/new-project"`) {
+		t.Fatalf("delivery status=%d body=%s", response.Code, response.Body.String())
+	}
+	service.delivery.Phase, service.delivery.FailureCode = "failed", "insufficient_space"
+	response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"failure_code":"insufficient_space"`) {
+		t.Fatalf("capacity failure status=%d body=%s", response.Code, response.Body.String())
+	}
+	service.delivery.FailureCode = "FAKE_INTERNAL_FAILURE_FOR_TEST_ONLY"
+	response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
+	if response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), "FAKE_INTERNAL") {
+		t.Fatal("unsafe failure code exposed")
+	}
+	service.err = backupasset.ErrNotFound
+	response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-plans/"+planID+"/guided-job", "", false)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("hidden object status=%d", response.Code)
+	}
+	service.err = errors.New("FAKE_INTERNAL_DETAIL_FOR_TEST_ONLY")
+	response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
+	if response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), "FAKE_INTERNAL") {
+		t.Fatal("internal error exposed")
+	}
+	calls := service.readCalls
+	operator := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "operator")
+	response = guidedHandlerRequest(operator, http.MethodGet, "/api/v1/recovery-plans/"+planID+"/guided-job", "", false)
+	if response.Code != http.StatusForbidden || service.readCalls != calls {
+		t.Fatal("non-admin reached owned guided read")
+	}
+}

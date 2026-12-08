@@ -395,7 +395,6 @@ function primaryFilesCopy(
   return [
     locale.backups.dataLoading,
     ...Object.values(backupAssets.regions),
-    backupAssets.states.selectAsset,
     backupAssets.states.loadingAssets,
     backupAssets.states.partialCoverage,
     backupAssets.states.noMatchingAssets,

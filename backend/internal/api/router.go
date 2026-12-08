@@ -312,6 +312,11 @@ func NewRouter(dep Dependencies) *gin.Engine {
 		WithRecoveryAdministration(recoveryTargetRoots, recoveryDowngrade).
 		WithRecoveryLifecycle(recoveryLifecycle).
 		WithRecoveryOperations(recoveryOperations)
+	var guidedRecoveryService handlers.GuidedRecoveryHandlerService
+	if dep.BackupAssets != nil {
+		guidedRecoveryService = dep.BackupAssets
+	}
+	guidedRecoveryHandler := handlers.NewGuidedRecoveryHandler(recoveryOperations, recoveryLifecycle, dep.JWTManager, guidedRecoveryService)
 	authHandler.WithContentSessionRevoker(backupContentService)
 	overviewHandler := handlers.NewOverviewHandler(dep.DB)
 	overviewTrafficHandler := handlers.NewOverviewTrafficHandler(dep.DB, nil)
@@ -536,6 +541,11 @@ func NewRouter(dep Dependencies) *gin.Engine {
 		middleware.APIRateLimit(30, time.Minute),
 	}
 	secured.POST("/recovery-plans", append(recoveryRouteHandlers, backupRecoveryHandler.CreatePlan)...)
+	secured.POST("/recovery-plans/guided/launch-options", append(recoveryRouteHandlers, guidedRecoveryHandler.LaunchOptions)...)
+	secured.POST("/recovery-plans/guided", append(recoveryRouteHandlers, guidedRecoveryHandler.CreatePlan)...)
+	secured.POST("/recovery-plans/:id/guided-intent", append(recoveryRouteHandlers, guidedRecoveryHandler.GuidedIntent)...)
+	secured.POST("/recovery-plans/:id/guided-start", append(recoveryRouteHandlers, guidedRecoveryHandler.GuidedStart)...)
+	secured.GET("/recovery-plans/:id/guided-job", append(recoveryRouteHandlers, guidedRecoveryHandler.GuidedJob)...)
 	secured.GET("/recovery-plans/:id", append(recoveryRouteHandlers, backupRecoveryHandler.GetPlan)...)
 	secured.POST("/recovery-plans/:id/preflights", append(recoveryRouteHandlers, backupRecoveryHandler.Preflight)...)
 	secured.POST("/recovery-plans/:id/security-overrides", append(recoveryRouteHandlers, backupRecoveryHandler.SecurityOverride)...)
@@ -543,6 +553,7 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	secured.POST("/recovery-plans/:id/execute", append(recoveryRouteHandlers, backupRecoveryHandler.Execute)...)
 	secured.POST("/recovery-plans/:id/cancel", append(recoveryRouteHandlers, backupRecoveryHandler.CancelPlan)...)
 	secured.GET("/recovery-jobs/:id", append(recoveryRouteHandlers, backupRecoveryHandler.GetJob)...)
+	secured.GET("/recovery-jobs/:id/delivery", append(recoveryRouteHandlers, guidedRecoveryHandler.Delivery)...)
 	secured.GET("/recovery-jobs/:id/items", append(recoveryRouteHandlers, backupRecoveryHandler.GetJobItems)...)
 	secured.GET("/recovery-jobs/:id/results", append(recoveryRouteHandlers, backupRecoveryHandler.GetJobResults)...)
 	secured.POST("/recovery-jobs/:id/cancel", append(recoveryRouteHandlers, backupRecoveryHandler.CancelJob)...)

@@ -182,6 +182,13 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Login return for a session expiry while the browser still shows `at` (pathname + search + hash): a
+ * caller that replaced its history entry right before sending can name the app route it replaced, `path`.
+ * Any other location, or a `path` that is not a safe app route, falls back to the current location.
+ */
+export type SessionExpiryReturn = { at: string; path: string };
+
 export type RequestOptions = {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
@@ -190,6 +197,8 @@ export type RequestOptions = {
   idempotencyKey?: string;
   signal?: AbortSignal;
   authTransitionId?: number;
+  /** Never sent; only read when this request's 401 expires the still-current session. */
+  sessionExpiryReturn?: SessionExpiryReturn;
 };
 
 export type Envelope<T> = {
@@ -262,7 +271,7 @@ function isCurrentAuthSession(requestToken: string | undefined, requestGeneratio
   return true;
 }
 
-function invalidateCurrentAuthSession(): void {
+function invalidateCurrentAuthSession(expiryReturn: SessionExpiryReturn | undefined): void {
   clearAuthTransitionBarrier();
   bumpAuthSessionGeneration();
   try {
@@ -274,8 +283,28 @@ function invalidateCurrentAuthSession(): void {
     clearStepUpProof();
   } catch { /* ignore */ }
   if (typeof window !== "undefined") {
-    window.location.href = buildLoginRedirectPath(window.location);
+    window.location.href = buildLoginRedirectPath(sessionExpiryLocation(window.location, expiryReturn));
   }
+}
+
+/** The location a session-expiry login returns to: `path` only while the browser still shows exactly `at`. */
+function sessionExpiryLocation(current: LocationLike, expiryReturn: SessionExpiryReturn | undefined): LocationLike {
+  if (expiryReturn === undefined) {
+    return current;
+  }
+  const { at, path } = expiryReturn;
+  const shown = `${current.pathname || ""}${current.search || ""}${current.hash || ""}`;
+  if (shown !== at || normalizeRedirectTarget(path) !== path) {
+    return current;
+  }
+  const hashStart = path.indexOf("#");
+  const beforeHash = hashStart === -1 ? path : path.slice(0, hashStart);
+  const searchStart = beforeHash.indexOf("?");
+  return {
+    pathname: searchStart === -1 ? beforeHash : beforeHash.slice(0, searchStart),
+    search: searchStart === -1 ? "" : beforeHash.slice(searchStart),
+    hash: hashStart === -1 ? "" : path.slice(hashStart),
+  };
 }
 
 function requestHeaders(options: RequestOptions): Record<string, string> {
@@ -410,11 +439,12 @@ const AUTH_PUBLIC_PATHS = ["/auth/login", "/auth/captcha", "/auth/2fa/login", "/
 type RequestSession = {
   token: string | undefined;
   generation: number;
+  expiryReturn: SessionExpiryReturn | undefined;
 };
 
 function beginRequestSession(options: RequestOptions): RequestSession {
   assertAuthTransitionAllowed(options.authTransitionId);
-  return { token: options.token, generation: getAuthSessionGeneration() };
+  return { token: options.token, generation: getAuthSessionGeneration(), expiryReturn: options.sessionExpiryReturn };
 }
 
 function parseResponsePayload(text: string): unknown {
@@ -432,7 +462,7 @@ function parseResponsePayload(text: string): unknown {
 function assertResponseStatus(path: string, response: Response, payload: unknown, session: RequestSession): void {
   if (response.status === 401 && !AUTH_PUBLIC_PATHS.includes(path)) {
     if (isCurrentAuthSession(session.token, session.generation)) {
-      invalidateCurrentAuthSession();
+      invalidateCurrentAuthSession(session.expiryReturn);
     }
     throw requestError(401, "session expired", payload, response.status);
   }

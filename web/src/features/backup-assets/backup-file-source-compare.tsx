@@ -73,7 +73,7 @@ export function BackupFileSourceCompare({ token, role, backupSetId, ...bodyProps
           type="button"
           variant="outline"
           size="sm"
-          className="touch-target min-h-11 w-full lg:min-h-8"
+          className="touch-target min-h-11 w-full sm:w-auto lg:min-h-9"
           disabled={scopeKey === null}
         >
           <GitCompareArrows className="size-4" aria-hidden />

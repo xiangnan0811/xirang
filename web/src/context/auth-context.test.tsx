@@ -7,7 +7,8 @@ import { AuthProvider } from "./auth-context";
 import { useAuth } from "./auth-context.hooks";
 import { saveStepUpProof } from "@/lib/step-up-storage";
 import { apiClient } from "@/lib/api/client";
-import { STEP_UP_ACTIONS, type StepUpProofResponse } from "@/lib/api/totp-api";
+import { STEP_UP_ACTIONS, type StepUpAction, type StepUpProofResponse } from "@/lib/api/totp-api";
+import type { AuthContextValue, StepUpProofOptions } from "./auth-context.shared";
 import { AuthTransitionRejectedError, bumpAuthSessionGeneration, clearAuthTransitionBarrier, dismissTOTPActivationFailure, request } from "@/lib/api/core";
 import type { CronBackupStatus } from "@/lib/api/cron-backup-status";
 import type { BackupEntry } from "@/lib/api/system-api";
@@ -229,6 +230,16 @@ function OwnedStepUpHost({ record }: { record: (entry: string) => void }) {
       <button type="button" onClick={() => setMounted(false)}>卸载所有者</button>
     </div>
   );
+}
+
+let capturedAuth: AuthContextValue | null = null;
+
+function CaptureAuthProbe() {
+  const auth = useAuth();
+  useEffect(() => {
+    capturedAuth = auth;
+  }, [auth]);
+  return null;
 }
 
 describe("AuthProvider", () => {
@@ -848,6 +859,164 @@ describe("AuthProvider owned step-up attempts", () => {
     await screen.findByRole("dialog", { name: dialogName });
     unowned.unmount();
     await waitFor(() => expect(unownedLog).toEqual(["unowned:AbortError"]));
+  });
+});
+
+describe("AuthProvider intent-bound guided recovery step-up", () => {
+  const dialogName = "需要二次验证";
+  const guided = STEP_UP_ACTIONS.assetGuidedRecover;
+  const digestA = "a".repeat(64);
+  const digestB = "0123456789abcdef".repeat(4);
+
+  beforeEach(() => {
+    capturedAuth = null;
+    clearAuthTransitionBarrier();
+    localStorage.clear();
+    sessionStorage.clear();
+    requestStepUpProofMock.mockReset();
+  });
+
+  function renderSignedIn() {
+    const view = render(<AuthProvider><CaptureAuthProbe /></AuthProvider>);
+    act(() => {
+      capturedAuth!.login("auth-marker", "alice", "admin", 1, true);
+    });
+    return view;
+  }
+
+  function startProof(action: StepUpAction, options?: StepUpProofOptions): Promise<string> {
+    let promise!: Promise<string>;
+    act(() => {
+      promise = capturedAuth!.ensureStepUpProof(action, options);
+      promise.catch(() => undefined);
+    });
+    return promise;
+  }
+
+  async function submitCode(user: UserEvent, code: string) {
+    await user.type(await screen.findByLabelText("验证器验证码"), code);
+    await user.click(screen.getByRole("button", { name: "验证" }));
+  }
+
+  it("sends the exact digest, never caches the proof, and re-prompts for the same intent", async () => {
+    const user = userEvent.setup();
+    requestStepUpProofMock
+      .mockResolvedValueOnce(proofResult("guided-proof-1"))
+      .mockResolvedValueOnce(proofResult("guided-proof-2"));
+    renderSignedIn();
+    sessionStorage.setItem("xirang-step-up-proofs-v2", JSON.stringify({
+      "asset.guided_recover": { proof: "planted-guided-proof", expiresAt: Date.now() + 60_000 },
+    }));
+
+    const first = startProof(guided, { intentDigest: digestA });
+    expect(await screen.findByRole("dialog", { name: dialogName })).toBeInTheDocument();
+    await submitCode(user, "111111");
+    await expect(first).resolves.toBe("guided-proof-1");
+    expect(requestStepUpProofMock).toHaveBeenNthCalledWith(1, "auth-marker", "111111", guided, { intentDigest: digestA });
+    expect(sessionStorage.getItem("xirang-step-up-proofs-v2") ?? "").not.toContain("guided");
+
+    const second = startProof(guided, { intentDigest: digestA, persist: false, reuseCached: false });
+    expect(await screen.findByRole("dialog", { name: dialogName })).toBeInTheDocument();
+    await submitCode(user, "222222");
+    await expect(second).resolves.toBe("guided-proof-2");
+    expect(requestStepUpProofMock).toHaveBeenNthCalledWith(2, "auth-marker", "222222", guided, { intentDigest: digestA });
+    expect(sessionStorage.getItem("xirang-step-up-proofs-v2") ?? "").not.toContain("guided");
+  });
+
+  it("never shares a pending guided prompt with the same intent, another intent, or another action", async () => {
+    const user = userEvent.setup();
+    requestStepUpProofMock.mockResolvedValueOnce(proofResult("guided-proof-a"));
+    renderSignedIn();
+
+    const first = startProof(guided, { intentDigest: digestA });
+    await screen.findByRole("dialog", { name: dialogName });
+    const sameIntent = startProof(guided, { intentDigest: digestA });
+    const otherIntent = startProof(guided, { intentDigest: digestB });
+    const otherAction = startProof(STEP_UP_ACTIONS.assetRecover, { persist: false, reuseCached: false });
+
+    await expect(sameIntent).rejects.toThrow(i18n.t("stepUp.alreadyOpen"));
+    await expect(otherIntent).rejects.toThrow(i18n.t("stepUp.alreadyOpen"));
+    await expect(otherAction).rejects.toThrow(i18n.t("stepUp.alreadyOpen"));
+    expect(screen.getAllByRole("dialog", { name: dialogName })).toHaveLength(1);
+
+    await submitCode(user, "123456");
+    await expect(first).resolves.toBe("guided-proof-a");
+    expect(requestStepUpProofMock).toHaveBeenCalledTimes(1);
+    expect(requestStepUpProofMock).toHaveBeenCalledWith("auth-marker", "123456", guided, { intentDigest: digestA });
+  });
+
+  it("does not let a guided request join a pending legacy prompt", async () => {
+    renderSignedIn();
+
+    const legacy = startProof(STEP_UP_ACTIONS.assetRecover, { persist: false, reuseCached: false });
+    await screen.findByRole("dialog", { name: dialogName });
+    const guidedRequest = startProof(guided, { intentDigest: digestA });
+
+    await expect(guidedRequest).rejects.toThrow(i18n.t("stepUp.alreadyOpen"));
+    act(() => capturedAuth!.logout());
+    await expect(legacy).rejects.toThrow(i18n.t("stepUp.loginRequired"));
+    expect(requestStepUpProofMock).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, StepUpAction, StepUpProofOptions | undefined]>([
+    ["missing options", STEP_UP_ACTIONS.assetGuidedRecover, undefined],
+    ["missing digest", STEP_UP_ACTIONS.assetGuidedRecover, { persist: false, reuseCached: false }],
+    ["uppercase digest", STEP_UP_ACTIONS.assetGuidedRecover, { intentDigest: "A".repeat(64) }],
+    ["short digest", STEP_UP_ACTIONS.assetGuidedRecover, { intentDigest: "a".repeat(63) }],
+    ["padded digest", STEP_UP_ACTIONS.assetGuidedRecover, { intentDigest: ` ${"a".repeat(64)}` }],
+    ["persist", STEP_UP_ACTIONS.assetGuidedRecover, { intentDigest: "a".repeat(64), persist: true }],
+    ["reuseCached", STEP_UP_ACTIONS.assetGuidedRecover, { intentDigest: "a".repeat(64), reuseCached: true }],
+    ["digest on another action", STEP_UP_ACTIONS.assetRecover, { intentDigest: "a".repeat(64) }],
+  ])("rejects a %s request without opening a prompt or requesting a proof", async (_label, action, options) => {
+    renderSignedIn();
+    saveStepUpProof(STEP_UP_ACTIONS.assetRecover, "cached-recover-proof", Date.now() + 60_000);
+
+    await expect(startProof(action, options)).rejects.toThrow(/intentDigest|cannot be persisted/);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(requestStepUpProofMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem("xirang-step-up-proofs-v2")).toContain("cached-recover-proof");
+  });
+
+  it("forwards the owner signal with the digest and aborts the in-flight guided POST", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<StepUpProofResponse>();
+    requestStepUpProofMock.mockReturnValueOnce(pending.promise);
+    renderSignedIn();
+    const controller = new AbortController();
+
+    const proof = startProof(guided, { intentDigest: digestB, signal: controller.signal });
+    await submitCode(user, "123456");
+    await waitFor(() => expect(requestStepUpProofMock).toHaveBeenCalledTimes(1));
+    expect(requestStepUpProofMock.mock.calls[0]?.[3]).toEqual({ signal: expect.any(AbortSignal), intentDigest: digestB });
+
+    act(() => controller.abort());
+    await expect(proof).rejects.toMatchObject({ name: "AbortError" });
+    expect(submittedSignal(0)?.aborted).toBe(true);
+    await act(async () => {
+      pending.resolve(proofResult("late-guided-proof"));
+      await pending.promise;
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(sessionStorage.getItem("xirang-step-up-proofs-v2") ?? "").not.toContain("late-guided-proof");
+  });
+
+  it("rejects a guided proof that resolves after the session changed", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<StepUpProofResponse>();
+    requestStepUpProofMock.mockReturnValueOnce(pending.promise);
+    renderSignedIn();
+
+    const proof = startProof(guided, { intentDigest: digestA });
+    await submitCode(user, "123456");
+    await waitFor(() => expect(requestStepUpProofMock).toHaveBeenCalledTimes(1));
+    act(() => bumpAuthSessionGeneration());
+    await act(async () => {
+      pending.resolve(proofResult("stale-guided-proof"));
+      await pending.promise;
+    });
+
+    await expect(proof).rejects.toThrow(i18n.t("stepUp.loginRequired"));
+    expect(sessionStorage.getItem("xirang-step-up-proofs-v2") ?? "").not.toContain("stale-guided-proof");
   });
 });
 

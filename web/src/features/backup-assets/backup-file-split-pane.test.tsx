@@ -148,7 +148,7 @@ describe("BackupFileSplitPane", () => {
 
     await waitFor(() => expect(screen.getByText("Browser")).toBeVisible());
     expect(screen.queryByRole("button", { name: /Exit focused reading|退出专注阅读/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Focused reading|专注阅读/ })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Focused reading|专注阅读/ })).not.toBeInTheDocument();
   });
 
   it("resets its ratio on remount without writing layout state to browser storage", () => {
@@ -187,9 +187,32 @@ describe("BackupFileSplitPane", () => {
     expect(onBack).toHaveBeenCalledOnce();
   });
 
-  it("does not offer focused reading without an active preview", () => {
-    render(<BackupFileSplitPane browser={<div>Browser</div>} preview={<div>Preview</div>} previewActive={false} onBack={vi.fn()} />);
+  it("gives the browser the full width without an empty preview track and keeps it mounted while preview opens and closes", () => {
+    const pane = (previewActive: boolean) => (
+      <BackupFileSplitPane
+        browser={<div data-testid="browser-scroll">Browser</div>}
+        preview={<div>Preview</div>}
+        previewActive={previewActive}
+        onBack={vi.fn()}
+      />
+    );
+    const { rerender } = render(pane(false));
+    const browser = screen.getByTestId("browser-scroll");
+    browser.scrollTop = 64;
 
-    expect(screen.getByRole("button", { name: /Focused reading|专注阅读/ })).toBeDisabled();
+    expect(screen.getByText("Browser").closest("[data-layout]")).toHaveAttribute("data-layout", "split");
+    expect(screen.queryByText("Preview")).not.toBeInTheDocument();
+    expect(screen.queryByRole("separator")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Focused reading|专注阅读/ })).not.toBeInTheDocument();
+
+    rerender(pane(true));
+    expect(screen.getByText("Preview")).toBeVisible();
+    expect(screen.getByRole("separator")).toBeInTheDocument();
+    expect(screen.getByTestId("browser-scroll")).toBe(browser);
+
+    rerender(pane(false));
+    expect(screen.queryByText("Preview")).not.toBeInTheDocument();
+    expect(screen.getByTestId("browser-scroll")).toBe(browser);
+    expect(browser.scrollTop).toBe(64);
   });
 });

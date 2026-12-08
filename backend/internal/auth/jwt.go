@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -25,16 +26,45 @@ const (
 )
 
 type Claims struct {
-	UserID       uint         `json:"uid"`
-	Username     string       `json:"username"`
-	Role         string       `json:"role"`
-	Purpose      string       `json:"purpose,omitempty"`
-	StepUpAction StepUpAction `json:"step_up_action,omitempty"`
-	SessionID    string       `json:"sid,omitempty"`
-	TOTPBinding  string       `json:"totp_binding,omitempty"`
-	TokenVersion uint         `json:"ver"`
-	EnrollmentID string       `json:"enrollment_id,omitempty"`
+	UserID             uint         `json:"uid"`
+	Username           string       `json:"username"`
+	Role               string       `json:"role"`
+	Purpose            string       `json:"purpose,omitempty"`
+	StepUpAction       StepUpAction `json:"step_up_action,omitempty"`
+	StepUpIntentDigest string       `json:"step_up_intent_digest,omitempty"`
+	SessionID          string       `json:"sid,omitempty"`
+	TOTPBinding        string       `json:"totp_binding,omitempty"`
+	TokenVersion       uint         `json:"ver"`
+	EnrollmentID       string       `json:"enrollment_id,omitempty"`
 	jwt.RegisteredClaims
+}
+
+// UnmarshalJSON enforces the intent claim's scope for every JWT parser,
+// including the separate recovery-enrollment parser. Presence matters: even
+// an empty or null intent claim is forbidden on any other purpose/action.
+func (c *Claims) UnmarshalJSON(data []byte) error {
+	type claimsAlias Claims
+	decoded := struct {
+		*claimsAlias
+		Intent json.RawMessage `json:"step_up_intent_digest"`
+	}{claimsAlias: (*claimsAlias)(c)}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Intent == nil {
+		if c.Purpose == PurposeStepUp && c.StepUpAction == StepUpActionAssetGuidedRecover {
+			return fmt.Errorf("guided step-up intent missing")
+		}
+		return nil
+	}
+	if c.Purpose != PurposeStepUp || c.StepUpAction != StepUpActionAssetGuidedRecover ||
+		string(decoded.Intent) == "null" {
+		return fmt.Errorf("step-up intent claim invalid")
+	}
+	if err := json.Unmarshal(decoded.Intent, &c.StepUpIntentDigest); err != nil || !IsValidStepUpIntentDigest(c.StepUpIntentDigest) {
+		return fmt.Errorf("step-up intent claim invalid")
+	}
+	return nil
 }
 
 type JWTManager struct {
@@ -153,11 +183,12 @@ func TOTPBindingDigest(secret string) string {
 // StepUpActionRequiresSession identifies proofs bound to the issuing login session.
 func StepUpActionRequiresSession(action StepUpAction) bool {
 	return action == StepUpActionAssetSecretReveal || action == StepUpActionSSHKeyReplace ||
-		action == StepUpActionAssetExportCreate || action == StepUpActionAssetExportDownload
+		action == StepUpActionAssetExportCreate || action == StepUpActionAssetExportDownload ||
+		action == StepUpActionAssetGuidedRecover
 }
 
 func (m *JWTManager) GenerateStepUpToken(user model.User, action StepUpAction, sessionIDs ...string) (string, time.Time, error) {
-	if !IsValidStepUpAction(action) {
+	if !IsValidStepUpAction(action) || action == StepUpActionAssetGuidedRecover {
 		return "", time.Time{}, fmt.Errorf("step-up action 无效")
 	}
 	if len(sessionIDs) > 1 {
@@ -171,6 +202,20 @@ func (m *JWTManager) GenerateStepUpToken(user model.User, action StepUpAction, s
 	if (requiresSession || sessionID != "") && !lowerHexID(sessionID) {
 		return "", time.Time{}, fmt.Errorf("step-up session binding 无效")
 	}
+	return m.generateStepUpToken(user, action, sessionID, "")
+}
+
+// GenerateBoundStepUpToken signs a guided recovery intent for the issuing
+// administrator session. The handler must first verify the current TOTP.
+func (m *JWTManager) GenerateBoundStepUpToken(user model.User, sessionID string, intentDigest string) (string, time.Time, error) {
+	if user.ID == 0 || user.Role != "admin" || !user.TOTPEnabled || user.TOTPReenrollmentRequired ||
+		!lowerHexID(sessionID) || !IsValidStepUpIntentDigest(intentDigest) {
+		return "", time.Time{}, fmt.Errorf("guided step-up binding 无效")
+	}
+	return m.generateStepUpToken(user, StepUpActionAssetGuidedRecover, sessionID, intentDigest)
+}
+
+func (m *JWTManager) generateStepUpToken(user model.User, action StepUpAction, sessionID string, intentDigest string) (string, time.Time, error) {
 	// NumericDate is serialized at whole-second precision. Return the same exact
 	// expiry carried by the signed claim so API/storage facts cannot outlive it.
 	now := time.Now().UTC().Truncate(time.Second)
@@ -180,13 +225,14 @@ func (m *JWTManager) GenerateStepUpToken(user model.User, action StepUpAction, s
 		return "", time.Time{}, err
 	}
 	claims := Claims{
-		UserID:       user.ID,
-		Username:     user.Username,
-		Role:         user.Role,
-		Purpose:      PurposeStepUp,
-		StepUpAction: action,
-		SessionID:    sessionID,
-		TokenVersion: user.TokenVersion,
+		UserID:             user.ID,
+		Username:           user.Username,
+		Role:               user.Role,
+		Purpose:            PurposeStepUp,
+		StepUpAction:       action,
+		StepUpIntentDigest: intentDigest,
+		SessionID:          sessionID,
+		TokenVersion:       user.TokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        tokenID,
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -264,7 +310,15 @@ func (m *JWTManager) generateActivationToken(user model.User, session TOTPActiva
 }
 
 func (m *JWTManager) ParseToken(tokenString string) (*Claims, error) {
-	return m.parseToken(tokenString, true)
+	claims, err := m.parseToken(tokenString, true)
+	if err != nil {
+		return nil, err
+	}
+	// Guided proofs can only be admitted through the intent-checking verifier.
+	if claims.StepUpAction == StepUpActionAssetGuidedRecover {
+		return nil, fmt.Errorf("guided step-up requires intent verification")
+	}
+	return claims, nil
 }
 
 // ParseLogoutToken validates the signed primary-session claims required by the

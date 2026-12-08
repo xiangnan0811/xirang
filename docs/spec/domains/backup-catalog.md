@@ -62,7 +62,7 @@ Catalog 是可浏览事实的数据库投影，Provider 观察由有界后台协
 - 多来源点按来源选择时，目录输出使用该目录的常规分页，单文件输出按精确 `only_entry_id` 和 `catalog_generation_id` 读取所属目录中的单行。筛选只投影当前点的输出，不能扩大 Catalog 或恢复权限。切换来源或恢复点须清除旧选择；恢复始终提交精确条目引用，选中目录仍表示完整子树。
 - `/app/backups` 到 `/app/backups/data`；overview/recovery 为显式同级，repositories 是 data 内视图。page 负责组合，共用 browser/source-selector/preview/split-pane 在 `features/backup-assets`。
 - 普通 Files 浏览在确认无可访问来源时显示接入指引。管理员可通过任务列表「更多」→「查看备份文件」打开预览接入对话框，再选择「开始扫描」；已有可浏览预览时该入口直接打开文件，「刷新备份存储关联…」提供重新连接。操作员看到联系管理员的说明。加载、读取失败、无权限、索引中、分页与已有导航上下文各自保留原状态。
-- recovery 未选择恢复点时提供概览优先的下一步，合法任务上下文的数据链接仅向 admin/operator 展示；viewer/未知角色及身份切换期间仅给概览入口。无可信能力信息时不探测数据或恢复接口、不宣称功能可用；已有 point/plan/job 流程不被空态替代。闭合 URL 与恢复授权边界见[任务执行与恢复](task-execution-recovery.md#恢复页空态与导航)。
+- 恢复页的文件入口、空态和 URL 授权边界见[任务执行与恢复](task-execution-recovery.md#恢复页空态与导航)。
 - list/grid 使用复合 `assetRefKey`。非 browsable lineage 保持可见但 disabled，精确 version browsable 前清 descendants。目录定位用有标签 nav，root crumb 常驻，祖先原生按钮，只有当前 `aria-current=page`。仅一个本地化 Up，root disabled，root child 依据 nullable opaque parent 回 root，不猜路径。
 - 「文件」页在版本选择处说明不可浏览的原因。离线、断开等原因使用已知码的本地化文案，索引中单独显示；备份集按服务端汇总提示，原因不一致时从各版本的说明查看。键盘及读屏可以查看禁用版本的说明。
 - list/grid 指针/Enter/Space 一致，Up/crumb 在空目录仍可用且最小 44×44。导航同步 abort/detach content，再清 selected/bulk descendants 和 patch route；generation 阻 late response/StrictMode。恢复态仅内存 opaque ref/index/scroll；commit 后恢复有效 origin，否则焦点 current/root crumb 或 results，禁止 late request 偷焦点。

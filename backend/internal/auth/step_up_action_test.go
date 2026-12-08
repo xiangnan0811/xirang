@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -9,7 +10,7 @@ import (
 
 func TestStepUpActionRegistrySupportsProofIssuance(t *testing.T) {
 	manager := NewJWTManager("FAKE_JWT_SECRET_FOR_TEST_ONLY", time.Hour)
-	user := model.User{ID: 9, Username: "alice", Role: "admin", TokenVersion: 3}
+	user := model.User{ID: 9, Username: "alice", Role: "admin", TokenVersion: 3, TOTPEnabled: true}
 	actions := AllStepUpActions()
 	if len(actions) == 0 {
 		t.Fatal("step-up action registry must not be empty")
@@ -24,11 +25,16 @@ func TestStepUpActionRegistrySupportsProofIssuance(t *testing.T) {
 		if err != nil || parsed != action {
 			t.Fatalf("parse registered action %q: action=%q err=%v", action, parsed, err)
 		}
-		proof, _, err := manager.GenerateStepUpToken(user, action, testStepUpSessionID)
+		var proof string
+		if action == StepUpActionAssetGuidedRecover {
+			proof, _, err = manager.GenerateBoundStepUpToken(user, testStepUpSessionID, strings.Repeat("a", 64))
+		} else {
+			proof, _, err = manager.GenerateStepUpToken(user, action, testStepUpSessionID)
+		}
 		if err != nil {
 			t.Fatalf("issue registered action %q: %v", action, err)
 		}
-		claims, err := manager.ParseToken(proof)
+		claims, err := manager.parseToken(proof, true)
 		if err != nil || claims.StepUpAction != action || claims.Purpose != PurposeStepUp {
 			t.Fatalf("registered action %q proof: claims=%+v err=%v", action, claims, err)
 		}

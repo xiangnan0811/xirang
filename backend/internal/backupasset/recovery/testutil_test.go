@@ -365,7 +365,7 @@ func newAuthorizationReceiptServiceFixtureConfiguredWithKinds(
 	}
 	base := newPlanServiceTestFixture(t, exactMirror)
 	ensureRecoveryPlanRollbackTables(t, base.db)
-	if err := base.db.AutoMigrate(&model.Node{}); err != nil {
+	if err := base.db.AutoMigrate(&model.Node{}, &model.BackupAssetRecoveryDelivery{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := base.db.Create(&model.Node{
@@ -718,7 +718,7 @@ func newAuthorizationReceiptServiceFixtureOnDBWithOptions(
 			&model.RecoveryPointManifest{}, &model.CatalogGeneration{}, &model.CatalogEntry{},
 			&model.RecoveryPointLease{}, &model.BackupAssetRecoveryPlan{},
 			&model.BackupAssetRecoveryPlanItem{}, &model.BackupAssetRecoveryPreflight{},
-			&model.BackupAssetRecoveryGrant{}, &model.BackupAssetRecoveryJob{},
+			&model.BackupAssetRecoveryGrant{}, &model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryDelivery{},
 			&model.BackupAssetRecoveryJobItem{}, &model.BackupAssetRecoveryAttempt{},
 			&model.BackupAssetRecoveryCheckpoint{}, &model.BackupAssetRecoveryEvidence{},
 			&model.BackupAssetRecoveryResultSet{}, &model.BackupAssetRecoveryResult{},

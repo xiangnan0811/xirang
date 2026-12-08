@@ -1348,11 +1348,16 @@ func buildManagedRecoveryGraph(
 	if err != nil {
 		return nil, fmt.Errorf("build Recovery authorization service: %w", err)
 	}
+	guidedDelivery, err := recovery.NewProductionGuidedDelivery(target)
+	if err != nil {
+		return nil, fmt.Errorf("build guided Recovery delivery: %w", err)
+	}
 	workerCoordinator, err := recovery.NewWorkerCoordinator(recovery.WorkerCoordinatorDependencies{
 		DB: dependencies.DB, Audit: dependencies.Audit, SourceLeases: dependencies.SourceLeases,
 		LiveRevalidator: dependencies.AuthorityRevalidator, WorkspaceKeys: dependencies.WorkspaceKeys,
 		Target: target, SourceResolver: dependencies.SourceResolver, Now: dependencies.Now,
-		LeaseTTL: config.LeaseTTL, ScanLimit: config.ScanLimit,
+		GuidedDelivery: guidedDelivery,
+		LeaseTTL:       config.LeaseTTL, ScanLimit: config.ScanLimit,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build Recovery worker coordinator: %w", err)
@@ -2438,6 +2443,10 @@ type managedRecoveryHeartbeatCoordinator interface {
 	Heartbeat(context.Context, recovery.RecoveryWorkerClaim) (recovery.RecoveryWorkerClaim, error)
 }
 
+type managedRecoveryGuidedExpirySettler interface {
+	SettleExpiredGuidedJobs(context.Context) error
+}
+
 type managedRecoveryClaimFencer interface {
 	CancelJob(context.Context, string) error
 }
@@ -2672,6 +2681,14 @@ type managedRecoveryPinnedSource struct {
 }
 
 func (managedRecoveryPinnedSource) Close() error { return nil }
+
+func (source managedRecoveryPinnedSource) FinalizeRecoverySource(ctx context.Context) error {
+	finalizer, ok := source.RsyncRestoreSource.(interface{ FinalizeRecoverySource(context.Context) error })
+	if !ok {
+		return provider.ErrRsyncRestoreUnavailable
+	}
+	return finalizer.FinalizeRecoverySource(ctx)
+}
 
 func (source managedRecoveryPinnedSource) MaterializeComposedEntries(
 	ctx context.Context, entries []provider.RestoreEntry,
@@ -2976,7 +2993,7 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 	executionResults := make(chan executionResult, worker.concurrency)
 	var attempts sync.WaitGroup
 	active := 0
-	claimPending := false
+	claimPending := true
 	takeoverPending := false
 
 	scheduleRetry := func(schedule *retrySchedule) {
@@ -3061,6 +3078,13 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 		case <-worker.wake:
 			claimPending = true
 		case <-takeoverTimer.Chan():
+			if active >= worker.concurrency {
+				takeoverTimer.Reset(worker.takeoverCadence)
+			}
+			if settler, ok := worker.coordinator.(managedRecoveryGuidedExpirySettler); ok {
+				_ = settler.SettleExpiredGuidedJobs(ctx)
+			}
+			claimPending = true
 			takeoverPending = true
 		case <-claimRetry.tick:
 			claimRetry.tick = nil

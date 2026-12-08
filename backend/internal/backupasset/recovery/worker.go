@@ -111,6 +111,7 @@ type WorkerCoordinatorDependencies struct {
 	LiveRevalidator RecoveryAuthorityRevalidator
 	WorkspaceKeys   recoveryWorkerKeySource
 	Target          TargetPort
+	GuidedDelivery  GuidedDeliveryPort
 	SourceResolver  provider.RsyncRestoreSourceResolver
 	Now             func() time.Time
 	LeaseTTL        time.Duration
@@ -126,6 +127,7 @@ type WorkerCoordinator struct {
 	liveRevalidator RecoveryAuthorityRevalidator
 	workspaceKeys   recoveryWorkerKeySource
 	target          TargetPort
+	guidedDelivery  GuidedDeliveryPort
 	sourceResolver  provider.RsyncRestoreSourceResolver
 	now             func() time.Time
 	leaseTTL        time.Duration
@@ -306,7 +308,7 @@ func (coordinator *WorkerCoordinator) withTransactionDB(tx *gorm.DB) *WorkerCoor
 		db: tx.Session(&gorm.Session{DisableNestedTransaction: true}), metrics: coordinator.metrics,
 		sourceValidator: coordinator.sourceValidator, sourceLeases: coordinator.sourceLeases,
 		liveRevalidator: coordinator.liveRevalidator, workspaceKeys: coordinator.workspaceKeys,
-		target: coordinator.target, sourceResolver: coordinator.sourceResolver,
+		target: coordinator.target, guidedDelivery: coordinator.guidedDelivery, sourceResolver: coordinator.sourceResolver,
 		now: coordinator.now, leaseTTL: coordinator.leaseTTL, scanLimit: coordinator.scanLimit,
 	}
 }
@@ -359,7 +361,7 @@ func NewWorkerCoordinator(dependencies WorkerCoordinatorDependencies) (*WorkerCo
 		db: dependencies.DB, metrics: dependencies.Metrics, audit: dependencies.Audit,
 		sourceValidator: sourceValidator, sourceLeases: dependencies.SourceLeases,
 		liveRevalidator: dependencies.LiveRevalidator, workspaceKeys: dependencies.WorkspaceKeys,
-		target: dependencies.Target, sourceResolver: dependencies.SourceResolver,
+		target: dependencies.Target, guidedDelivery: dependencies.GuidedDelivery, sourceResolver: dependencies.SourceResolver,
 		now: dependencies.Now, leaseTTL: dependencies.LeaseTTL, scanLimit: dependencies.ScanLimit,
 		declaredWrites: make(map[string]*declaredWriteContext),
 	}, nil
@@ -1249,6 +1251,9 @@ func (coordinator *WorkerCoordinator) TakeoverExpired(
 	if err := ctx.Err(); err != nil {
 		return RecoveryWorkerClaim{}, false, err
 	}
+	if err := coordinator.settleExpiredGuidedJobs(ctx); err != nil {
+		return RecoveryWorkerClaim{}, false, err
+	}
 	for scan := 0; scan < coordinator.scanLimit; scan++ {
 		candidate, found, err := coordinator.reserveRecoverySchedulerCandidate(ctx, recoverySchedulerSpec{
 			rowID: recoveryTakeoverSchedulerRowID, scope: recoveryTakeoverSchedulerScope,
@@ -1601,6 +1606,7 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 	var workspaceRequest *CreateOwnedJobDirRequest
 	var workspaceRelativeLocator string
 	var preWriteDrift bool
+	var guidedJob bool
 	err = coordinator.recoveryAuthorityEffectTx(ctx, observedAuthority, func(tx *gorm.DB) error {
 		now := coordinator.now().UTC()
 
@@ -1630,6 +1636,10 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 		}
 		if TargetMode(job.TargetMode) == TargetModeIsolated {
 			workspaceRelativeLocator = job.EncryptedWorkspaceRelativeLocator
+		}
+		_, guidedJob, err = loadGuidedDeliveryTx(ctx, tx, plan, job)
+		if err != nil {
+			return err
 		}
 
 		var preflight model.BackupAssetRecoveryPreflight
@@ -1903,6 +1913,16 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 			return TargetWritePermit{}, fmt.Errorf("validate owned recovery workspace result: %w", ErrRecoveryWorkerFenceLost)
 		}
 		if err := coordinator.markWorkspaceMarkerCreated(ctx, claim, *workspaceRequest); err != nil {
+			return TargetWritePermit{}, err
+		}
+		if guidedJob {
+			if err := coordinator.prepareGuidedPayload(ctx, claim, owned.MarkerSHA256); err != nil {
+				return TargetWritePermit{}, err
+			}
+		}
+	}
+	if guidedJob && workspaceRequest == nil {
+		if err := coordinator.prepareGuidedPayload(ctx, claim, ""); err != nil {
 			return TargetWritePermit{}, err
 		}
 	}
@@ -4272,6 +4292,13 @@ func (coordinator *WorkerCoordinator) projectInterruptedOperationTx(
 	if pending != 0 {
 		return checkpoint, nil
 	}
+	_, guided, err := loadGuidedDeliveryTx(ctx, tx, handoff.plan, job)
+	if err != nil {
+		return model.BackupAssetRecoveryCheckpoint{}, err
+	}
+	if guided {
+		return checkpoint, nil
+	}
 	if err := coordinator.completeOrdinaryRecoveryJobTx(ctx, tx, claim, job, nextRevision, now); err != nil {
 		return model.BackupAssetRecoveryCheckpoint{}, err
 	}
@@ -4293,6 +4320,22 @@ func (coordinator *WorkerCoordinator) completeOrdinaryRecoveryJobTx(
 		!validRecoveryWorkerClaim(claim) || job.ID != claim.JobID ||
 		job.State != string(JobStateRunning) || job.TransitionRevision != claim.TransitionRevision ||
 		!validOpaqueRevision(targetRevision) || now.IsZero() {
+		return ErrRecoveryWorkerFenceLost
+	}
+	var plan model.BackupAssetRecoveryPlan
+	loaded := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+		Where("id = ?", job.PlanID).Limit(1).Find(&plan)
+	if loaded.Error != nil {
+		return loaded.Error
+	}
+	if loaded.RowsAffected != 1 {
+		return ErrRecoveryWorkerFenceLost
+	}
+	delivery, guided, err := loadGuidedDeliveryTx(ctx, tx, plan, job)
+	if err != nil {
+		return err
+	}
+	if guided && delivery.Phase != "succeeded" {
 		return ErrRecoveryWorkerFenceLost
 	}
 	if err := closeInterruptedOperationAttemptTx(ctx, tx, claim, now); err != nil {

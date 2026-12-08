@@ -25,8 +25,7 @@
 
 ```bash
 # 终端 1：后端 (:8080)
-cd backend
-ADMIN_INITIAL_PASSWORD='LocalDev#2026' APP_ENV=development go run ./cmd/server
+ADMIN_INITIAL_PASSWORD='LocalDev#2026' APP_ENV=development make backend-run
 
 # 终端 2：前端 (:5173)
 cd web
@@ -36,6 +35,7 @@ npm run dev
 
 后端不自动读取 `.env`，通过 shell、systemd 或容器注入变量；默认值、优先级和
 生效条件见 [环境变量](docs/env-vars.md)。不要将示例开发密码用于真实实例。
+`make backend-run` 同时构建快捷恢复的 Linux 目标工具。直接运行 `go run ./cmd/server` 时不会生成这些制品。
 
 仅查看界面时，可在 `web/` 安装依赖后运行
 `VITE_ENABLE_DEMO_MODE=true npm run dev`。Demo 使用本地 mock，不连接真实服务器

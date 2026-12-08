@@ -215,6 +215,7 @@ pending token。恢复码模式允许完整粘贴并说明一次性及大小写�
 - 校验签名 purpose、精确 action、proof JTI、user ID/subject、role、token version、当前 TOTP 启用及非 reenrollment 状态、iat、exp、精确操作 TTL；`asset.secret_reveal`、`ssh_key.replace`、`asset.export_create` 和 `asset.export_download` 还校验签发时的主登录 session JTI 及当前撤销状态。复用不改变 iat/exp。
 - JWT 每段使用严格 Base64URL 解码；解码字节相同但文本非规范的 token 仍非法。响应 `expires_at` 等于签名 exp，响应和审计 `proof_ttl_seconds` 来自同一策略，非法操作为零。
 - 响应、日志、审计不含 proof/session token、OTP、内容、locator、ticket 或原始错误。回归覆盖全操作和未来操作、跨 purpose、篡改、过期、身份/角色/TOTP/版本变更、会话不匹配及撤销、不滑动复用、确定性的非规范 Base64URL 同字节变体；相关修改运行重复与 race 测试。
+- `asset.guided_recover` 仅由当前管理员会话签发，`POST /auth/step-up` 必须带精确 `intent_digest`。签名证明绑定该摘要、会话和 300 秒期限，前端只交给当前请求，不缓存、不共享。此证明不能用于通用验证或旧恢复端点。作业预约事务内重验并消费，见[快捷恢复交付](backup-repository.md#快捷恢复交付)。
 
 批量命令显式重试使用独立 action `batch_command.retry`，不接受 create、manual-trigger 或
 batch-trigger 的 proof/grant 替代。`POST /credential-access-grants/batch-command-retry`

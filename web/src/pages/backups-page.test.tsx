@@ -318,6 +318,90 @@ describe("BackupsPage", () => {
     }
   });
 
+  it("leads the admin overview with next steps and keeps settings behind a closed disclosure", async () => {
+    const user = userEvent.setup();
+    getBackupConfidenceMock.mockResolvedValue(backupConfidence);
+    getBackupHealthMock.mockResolvedValue(backupHealth);
+    getStorageUsageMock.mockResolvedValue(storageUsage);
+
+    renderBackups("/app/backups/overview");
+
+    const nextSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    expect(within(nextSteps).getByRole("link", { name: /Browse backup files|浏览备份文件/ }))
+      .toHaveAttribute("href", "/app/backups/data");
+    expect(within(nextSteps).getByRole("link", { name: /Open Recovery|打开恢复/ }))
+      .toHaveAttribute("href", "/app/backups/recovery");
+
+    const confidence = await screen.findByText(/Backup Confidence|备份可信度/);
+    const settings = screen.getByRole("region", { name: /Backup asset settings|备份资产设置/ });
+    const disclosure = settings.querySelector("details") as HTMLDetailsElement;
+    expect(disclosure.open).toBe(false);
+    expect(nextSteps.compareDocumentPosition(confidence) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(confidence.compareDocumentPosition(settings) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(settings).getByTestId("private-network-content-transport")).toHaveTextContent("test-token");
+    await waitFor(() => expect(settings.querySelector("#backup-assets-ga")).not.toBeNull());
+
+    await user.click(within(settings).getByText(/Backup asset settings|备份资产设置/));
+    expect(disclosure.open).toBe(true);
+    expectNoBackupDataRequests();
+    expectNoRecoveryWrites();
+  });
+
+  it("returns to the same Files view from the Overview action", async () => {
+    const user = userEvent.setup();
+    getBackupConfidenceMock.mockResolvedValue(backupConfidence);
+    getBackupHealthMock.mockResolvedValue(backupHealth);
+    getStorageUsageMock.mockResolvedValue(storageUsage);
+    const fileView = "/app/backups/data?layout=grid";
+    renderBackups(fileView);
+
+    await user.click(screen.getByRole("tab", { name: /Overview|概览/ }));
+    const browse = await screen.findByRole("link", { name: /Browse backup files|浏览备份文件/ });
+    await user.click(browse);
+
+    expect(screen.getByTestId("backups-location").textContent).toBe(fileView);
+  });
+
+  it.each([
+    ["#backup-assets-ga"],
+    ["#backup-assets-content-transport"],
+  ])("opens the admin settings disclosure for the %s deep link", async (hash) => {
+    getBackupConfidenceMock.mockResolvedValue(backupConfidence);
+    getBackupHealthMock.mockResolvedValue(backupHealth);
+    getStorageUsageMock.mockResolvedValue(storageUsage);
+
+    renderBackups(`/app/backups/overview${hash}`);
+
+    const settings = await screen.findByRole("region", { name: /Backup asset settings|备份资产设置/ });
+    expect((settings.querySelector("details") as HTMLDetailsElement).open).toBe(true);
+  });
+
+  it("offers operators browsing only and viewers no file or recovery actions from the overview", async () => {
+    getBackupConfidenceMock.mockResolvedValue(backupConfidence);
+    getBackupHealthMock.mockResolvedValue(backupHealth);
+    getStorageUsageMock.mockResolvedValue(storageUsage);
+
+    authRef.current = { ...authRef.current, token: "operator-token", role: "operator" };
+    const operator = renderBackups("/app/backups/overview#backup-assets-ga");
+    const operatorSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    expect(within(operatorSteps).getAllByRole("link").map((link) => link.getAttribute("href")))
+      .toEqual(["/app/backups/data"]);
+    expect(within(operatorSteps).getByText(/administrator|管理员/)).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /Backup asset settings|备份资产设置/ })).not.toBeInTheDocument();
+    operator.unmount();
+
+    authRef.current = { ...authRef.current, token: "viewer-token", role: "viewer" };
+    renderBackups("/app/backups/overview");
+    const viewerSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    expect(within(viewerSteps).queryAllByRole("link")).toHaveLength(0);
+    expect(screen.getAllByRole("link").every((link) => {
+      const href = link.getAttribute("href") ?? "";
+      return !href.startsWith("/app/backups/data") && !href.startsWith("/app/backups/recovery?");
+    })).toBe(true);
+    expect(screen.queryByRole("region", { name: /Backup asset settings|备份资产设置/ })).not.toBeInTheDocument();
+    expectNoBackupDataRequests();
+  });
+
   it("demo 模式无 token 时展示 mock 可信路径和故障路径", async () => {
     vi.stubEnv("VITE_ENABLE_DEMO_MODE", "true");
     authRef.current = { token: null, role: null, userId: 7, totpEnabled: true, authTransitioning: false, ensureStepUpProof: vi.fn(), clearStepUpProof: vi.fn() };
@@ -352,7 +436,7 @@ describe("BackupsPage", () => {
     const tablist = await screen.findByRole("tablist", { name: /Backup views|备份视图/ });
     expect(tablist).toBeInTheDocument();
     expect(tablist).toHaveClass("min-h-11");
-    expect(within(tablist).getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["文件", "概览", "恢复"]);
+    expect(within(tablist).getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["概览", "文件", "恢复"]);
     expect(within(tablist).getAllByRole("tab").every((tab) => tab.className.includes("min-h-11"))).toBe(true);
     expect(screen.getByRole("tab", { name: /Overview|概览/ })).toHaveAttribute("aria-selected", "false");
     expect(screen.getByRole("tab", { name: /Files|文件/ })).toHaveAttribute("aria-selected", "true");
@@ -814,7 +898,7 @@ describe("BackupsPage", () => {
     expect(resolveBackupFileSourceRecoveryPointMock).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps recovery evidence context separate from future recovery controls", async () => {
+  it("opens the exact recovery point in Files without preparing or starting a restore", async () => {
     getBackupHealthMock.mockResolvedValue(backupHealth);
 
     renderBackups(
@@ -822,9 +906,7 @@ describe("BackupsPage", () => {
     );
 
     expect(await screen.findByRole("tabpanel", { name: /Recovery|恢复/ })).toBeInTheDocument();
-    const recoveryStatus = screen
-      .getByText(/Recovery point evidence|恢复点证据/)
-      .closest('[role="status"]');
+    const recoveryStatus = screen.getByRole("region", { name: /Recovery point evidence|恢复点证据/ });
     expect(recoveryStatus).toHaveTextContent(
       /Exact recovery point selected|已选择精确恢复点/
     );
@@ -834,6 +916,10 @@ describe("BackupsPage", () => {
     );
     expect(recoveryStatus).not.toHaveTextContent(
       /No recovery point selected|尚未选择恢复点/
+    );
+    expect(screen.getByRole("link", { name: /Browse this recovery point|浏览此恢复点/ })).toHaveAttribute(
+      "href",
+      `/app/backups/data?taskId=7&recoveryPointId=${recoveryPoint.id}`,
     );
     expect(screen.getByRole("link", { name: /Task context|任务上下文/ })).toHaveAttribute(
       "href",
@@ -1001,10 +1087,10 @@ describe("BackupsPage", () => {
   it("restores Files search after a mounted keyboard round-trip through a sibling tab", () => {
     renderBackupTabs(`/app/backups/data${filesSearch}`);
 
-    fireEvent.keyDown(screen.getByRole("tab", { name: /Files|文件/ }), { key: "ArrowRight" });
+    fireEvent.keyDown(screen.getByRole("tab", { name: /Files|文件/ }), { key: "ArrowLeft" });
     expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/overview");
 
-    fireEvent.keyDown(screen.getByRole("tab", { name: /Overview|概览/ }), { key: "ArrowLeft" });
+    fireEvent.keyDown(screen.getByRole("tab", { name: /Overview|概览/ }), { key: "ArrowRight" });
     expect(screen.getByTestId("backups-location").textContent).toBe(`/app/backups/data${filesSearch}`);
   });
 
@@ -1179,6 +1265,7 @@ describe("BackupsPage", () => {
     renderBackups("/app/backups/recovery");
 
     expect(await screen.findByText(/No recovery point selected|尚未选择恢复点/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Browse recovery points|浏览恢复点/ })).toHaveAttribute("href", "/app/backups/data");
     expect(screen.getByRole("link", { name: /Open overview|打开概览/ })).toHaveAttribute("href", "/app/backups/overview");
     expect(screen.queryByRole("link", { name: /Task context|任务上下文/ })).not.toBeInTheDocument();
     expectNoBackupDataRequests();
@@ -1200,7 +1287,8 @@ describe("BackupsPage", () => {
 
       expect(await screen.findByText(/No recovery point selected|尚未选择恢复点/)).toBeInTheDocument();
       expect(screen.getByRole("link", { name: /Open overview|打开概览/ })).toHaveAttribute("href", "/app/backups/overview");
-      expect(screen.getByRole("link", { name: /Task context|任务上下文/ })).toHaveAttribute("href", "/app/backups/data?taskId=7");
+      expect(screen.getByRole("link", { name: /Choose a recovery point|选择恢复点/ })).toHaveAttribute("href", "/app/backups/data?taskId=7");
+      expect(screen.getByText(/find the backup set for this task|找到这项任务对应的备份集/)).toBeInTheDocument();
       expectNoBackupDataRequests();
       expectNoRecoveryWrites();
     },
@@ -1297,16 +1385,16 @@ describe("BackupsPage", () => {
     renderBackupTabs(`/app/backups/data${filesSearch}`);
 
     expect(screen.getAllByRole("tab").map((tab) => tab.getAttribute("href"))).toEqual([
-      `/app/backups/data${filesSearch}`,
       "/app/backups/overview",
+      `/app/backups/data${filesSearch}`,
       "/app/backups/recovery",
     ]);
     fireEvent.keyDown(screen.getByRole("tab", { name: /Files|文件/ }), { key: "End" });
     expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/recovery");
     fireEvent.keyDown(screen.getByRole("tab", { name: /Recovery|恢复/ }), { key: "Home" });
-    expect(screen.getByTestId("backups-location").textContent).toBe(`/app/backups/data${filesSearch}`);
-    fireEvent.keyDown(screen.getByRole("tab", { name: /Files|文件/ }), { key: "ArrowDown" });
     expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/overview");
+    fireEvent.keyDown(screen.getByRole("tab", { name: /Overview|概览/ }), { key: "ArrowDown" });
+    expect(screen.getByTestId("backups-location").textContent).toBe(`/app/backups/data${filesSearch}`);
   });
 
   it.each([

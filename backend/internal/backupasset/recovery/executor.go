@@ -11,6 +11,7 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/model"
 
 	"gorm.io/gorm"
@@ -55,9 +56,26 @@ func (coordinator *WorkerCoordinator) executeClaim(
 		return ErrInvalidRecoveryWorker
 	}
 	ctx = recoveryWorkerContext(ctx)
+	sourceClosed := false
+	closeSource := func() error {
+		sourceClosed = true
+		return source.Close()
+	}
+	finalizeGuidedSource := func() error {
+		if finalizer, ok := source.(interface{ FinalizeRecoverySource(context.Context) error }); ok {
+			sourceClosed = true
+			return finalizer.FinalizeRecoverySource(ctx)
+		}
+		if err := source.Revalidate(ctx); err != nil {
+			return err
+		}
+		return closeSource()
+	}
 	defer func() {
-		if closeErr := source.Close(); closeErr != nil && resultErr == nil {
-			resultErr = publicOrdinaryExecutionError(closeErr)
+		if !sourceClosed {
+			if closeErr := closeSource(); closeErr != nil && resultErr == nil {
+				resultErr = publicOrdinaryExecutionError(closeErr)
+			}
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -119,6 +137,20 @@ func (coordinator *WorkerCoordinator) executeClaim(
 		))
 	}
 	if len(snapshot.pendingJobItemIDs) == 0 {
+		if snapshot.guided {
+			materialized, err := coordinator.materializeOrdinarySourceDeclarations(ctx, source, claim, snapshot)
+			if err != nil {
+				return publicOrdinaryExecutionError(err)
+			}
+			manifest, err := guidedManifest(materialized)
+			if err != nil {
+				return publicOrdinaryExecutionError(err)
+			}
+			if err := finalizeGuidedSource(); err != nil {
+				return publicOrdinaryExecutionError(err)
+			}
+			return coordinator.finalizeGuidedDelivery(ctx, claim, materialized, manifest)
+		}
 		if err := coordinator.completeReconciledOrdinaryOverwrite(ctx, claim); err != nil {
 			return publicOrdinaryExecutionError(fmt.Errorf(
 				"complete reconciled ordinary overwrite: %w", err,
@@ -143,6 +175,16 @@ func (coordinator *WorkerCoordinator) executeClaim(
 			}
 		}
 		return publicOrdinaryExecutionError(fmt.Errorf("materialize ordinary source declaration: %w", err))
+	}
+	var manifest []recoverytarget.Item
+	if snapshot.guided {
+		manifest, err = guidedManifest(materialized)
+		if err != nil {
+			if snapshot.pristine {
+				return coordinator.failPristineExecution(ctx, claim, err)
+			}
+			return publicOrdinaryExecutionError(err)
+		}
 	}
 	itemIDs := materialized.snapshot.pendingJobItemIDs
 	if len(itemIDs) == 0 {
@@ -327,6 +369,12 @@ func (coordinator *WorkerCoordinator) executeClaim(
 		if postRevalidateErr != nil {
 			return publicOrdinaryExecutionError(postRevalidateErr)
 		}
+	}
+	if snapshot.guided {
+		if err := finalizeGuidedSource(); err != nil {
+			return publicOrdinaryExecutionError(err)
+		}
+		return coordinator.finalizeGuidedDelivery(ctx, claim, materialized, manifest)
 	}
 	return nil
 }
@@ -902,6 +950,8 @@ type ordinarySourceDeclarationSnapshot struct {
 	pendingJobItemIDs    []string
 	operationItemDigests []string
 	pristine             bool
+	guided               bool
+	guidedRequest        GuidedDeliveryRequest
 	composed             bool
 }
 
@@ -1194,6 +1244,10 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			(TargetMode(job.TargetMode) != TargetModeIsolated && TargetMode(job.TargetMode) != TargetModeInPlace) {
 			return ErrRecoveryWorkerFenceLost
 		}
+		delivery, guided, err := loadGuidedDeliveryTx(ctx, tx, plan, job)
+		if err != nil {
+			return err
+		}
 
 		var preflight model.BackupAssetRecoveryPreflight
 		loaded = tx.WithContext(ctx).Clauses(lock).
@@ -1212,6 +1266,11 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			return ErrRecoveryWorkerFenceLost
 		}
 		if facts != nil {
+			if guided {
+				if err := lockRecoveryAuthorityRepositoryTx(ctx, tx, plan.RepositoryID); err != nil {
+					return err
+				}
+			}
 			if coordinator.sourceValidator == nil {
 				return ErrRecoveryWorkerFenceLost
 			}
@@ -1444,7 +1503,11 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			declarations:        declarations, pendingJobItemIDs: pendingJobItemIDs,
 			operationItemDigests: operationItemDigests,
 			composed:             composed,
+			guided:               guided,
 			pristine:             !attempt.MutationArmed && len(pendingJobItemIDs) == len(jobItems),
+		}
+		if guided {
+			snapshot.guidedRequest = guidedRequestFor(plan, job, delivery, claim)
 		}
 		return nil
 	}()
@@ -1528,7 +1591,8 @@ func validateOrdinarySourceDeclarationSnapshot(
 	current ordinarySourceDeclarationSnapshot,
 ) error {
 	if frozen.jobID != current.jobID || frozen.planID != current.planID ||
-		frozen.recoveryPointID != current.recoveryPointID || frozen.composed != current.composed ||
+		frozen.recoveryPointID != current.recoveryPointID || frozen.composed != current.composed || frozen.guided != current.guided ||
+		frozen.guidedRequest != current.guidedRequest ||
 		frozen.targetChainRevision != current.targetChainRevision ||
 		len(frozen.operationItemDigests) != len(current.operationItemDigests) ||
 		len(frozen.pendingJobItemIDs) != len(current.pendingJobItemIDs) ||
@@ -2867,6 +2931,13 @@ func (coordinator *WorkerCoordinator) projectOrdinaryOperation(
 			return err
 		}
 		if pending != 0 {
+			return nil
+		}
+		_, guided, err := loadGuidedDeliveryTx(ctx, tx, fence.plan, fence.job)
+		if err != nil {
+			return err
+		}
+		if guided {
 			return nil
 		}
 		if err := coordinator.completeOrdinaryRecoveryJobTx(ctx, tx, claim, fence.job, nextRevision, now); err != nil {

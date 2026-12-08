@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { FolderTree, PanelRight } from "lucide-react";
+import { ArchiveRestore, FolderTree, Gauge } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
@@ -10,6 +10,7 @@ import {
   DialogBody,
   DialogCloseButton,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
@@ -17,13 +18,20 @@ import {
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import type { AuthContextValue } from "@/context/auth-context.shared";
+import { getAuthSessionGeneration, type SessionExpiryReturn } from "@/lib/api/core";
 import type { AssetRef, CatalogProjection } from "@/types/domain";
 
 import { AssetContextPanel } from "./asset-context-panel";
 import {
   type BackupAssetsPreferencesV1,
 } from "./backup-assets-preferences";
-import type { BackupAssetsRouteState, BackupAssetsScope } from "./backup-assets-route-state";
+import {
+  defaultBackupAssetsRouteState,
+  serializeBackupAssetsRoute,
+  type BackupAssetsRouteState,
+  type BackupAssetsScope,
+} from "./backup-assets-route-state";
+import type { GuidedRecoveryRoute } from "./guided-recovery-model";
 import type { BackupAssetsController } from "./use-backup-assets-state";
 import { useBackupRecovery } from "./use-backup-recovery";
 import { AssetBrowser } from "./asset-browser";
@@ -57,6 +65,9 @@ const LazyRecoveryPlanWizard = lazy(() =>
     default: module.RecoveryPlanWizard,
   }))
 );
+const LazyGuidedRecoveryForm = lazy(() =>
+  import("./guided-recovery-form").then((module) => ({ default: module.GuidedRecoveryForm }))
+);
 const LazyRepositoryManagementPanel = lazy(() =>
   import("./repository-management-panel").then((module) => ({
     default: module.RepositoryManagementPanel,
@@ -87,6 +98,23 @@ type ExportReviewSnapshot = {
   selection: Array<{ ref: AssetRef; logicalBytes: number }>;
 };
 
+/** The one guided Start this workspace has sent and not yet seen settle. */
+type GuidedDispatch = {
+  recoveryPointId: string;
+  planId: string;
+  /** Plan-only recovery route written over the current entry right before Start was sent. */
+  href: string;
+  /** Marks that exact history entry, so a later entry showing the same href is never mistaken for it. */
+  guard: string;
+  /** Auth session the Start was sent in; a later session never inherits its routing. */
+  generation: number;
+  previousHref: string;
+  previousState: unknown;
+};
+
+const GUIDED_DISPATCH_STATE_KEY = "xirangGuidedDispatch";
+let guidedDispatchSerial = 0;
+
 export function BackupAssetsWorkspace({
   controller,
   processingRuntime,
@@ -99,8 +127,20 @@ export function BackupAssetsWorkspace({
   const [overlaySection, setOverlaySection] = useState<BackupAssetsOverlaySection | null>(null);
   const [exportReviewSnapshot, setExportReviewSnapshot] = useState<ExportReviewSnapshot | null>(null);
   const [recoveryDialogOpen, setRecoveryDialogOpen] = useState(false);
+  const [guidedSelection, setGuidedSelection] = useState<{ entryIds?: readonly string[] } | null>(null);
   const [sequentialLayout, setSequentialLayout] = useState(false);
   const overlayTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const guidedTriggerRef = useRef<HTMLElement | null>(null);
+  const guidedDispatchRef = useRef<GuidedDispatch | null>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  // Mirrors `guidedDispatchRef` for rendering: once Start is sent the dialog offers no way to dismiss it.
+  const [guidedDispatching, setGuidedDispatching] = useState(false);
   const exportTriggerRef = useRef<HTMLElement | null>(null);
   const resultsRegionRef = useRef<HTMLElement | null>(null);
   const restorationRegistryRef = useRef<BackupAssetsRestorationRegistry | null>(null);
@@ -113,6 +153,7 @@ export function BackupAssetsWorkspace({
     setReviewScope(composedSources.scopeKey);
     setExportReviewSnapshot(null);
     setRecoveryDialogOpen(false);
+    setGuidedSelection(null);
   }
   const recovery = useBackupRecovery({
     token: processingRuntime?.token ?? null,
@@ -184,22 +225,102 @@ export function BackupAssetsWorkspace({
   const recoveryGenerationId = selectedCatalog?.generation?.state === "complete"
     ? selectedCatalog.generation.id
     : null;
-  const canRecoverRefs = (refs: readonly AssetRef[]) => Boolean(
-    refs.length > 0 &&
-      processingRuntime?.token &&
+  const canRecoverPoint = Boolean(
+    processingRuntime?.token && !processingRuntime.authTransitioning &&
       processingRuntime.role === "admin" &&
       selectedRepository?.accessActive &&
       selectedRepository.capabilities.restore &&
       controller.selectedRecoveryPoint?.state === "committed" &&
       controller.selectedRecoveryPoint.physicalAvailability === "online" &&
-      recoveryGenerationId &&
+      recoveryGenerationId
+  );
+  const canRecoverRefs = (refs: readonly AssetRef[]) => Boolean(
+    canRecoverPoint && refs.length > 0 &&
       refs.every(
         (ref) => ref.recoveryPointId === controller.selectedRecoveryPoint?.id,
       )
   );
   const canRecoverSelection = canRecoverRefs([...controller.state.selection.values()]);
+  const canUseGuided = canRecoverPoint && selectedRepository?.providerKind === "rsync";
+  const openGuided = (selection: { entryIds?: readonly string[] }, trigger: HTMLElement | null) => {
+    guidedTriggerRef.current = trigger;
+    guidedDispatchRef.current = null;
+    setGuidedDispatching(false);
+    setGuidedSelection(selection);
+  };
+  const closeGuided = () => {
+    // Once Start is on its way the dialog stays until it settles; a reload still finds the plan.
+    if (guidedDispatchRef.current === null) setGuidedSelection(null);
+  };
+  /**
+   * Persists the opaque plan handle before Start is sent. Outside the router on purpose: the form and its
+   * Start stay mounted while a reload, or a callback that outlives this view, lands on the read-only lookup.
+   * The router's entry state is kept (plus this dispatch's guard), so its later replace stays consistent.
+   * Throwing cancels the Start. Returns where a session-expiring 401 on that Start should send the login
+   * back to: the Files route it replaced, as long as the browser still shows the plan-only route.
+   */
+  const recordGuidedDispatch = (planId: string): SessionExpiryReturn => {
+    const recoveryPointId = controller.selectedRecoveryPoint?.id;
+    if (recoveryPointId === undefined) throw new Error("guided recovery point is no longer selected");
+    const href = serializeBackupAssetsRoute({
+      ...defaultBackupAssetsRouteState("recovery"), recoveryPointId, planId, guided: true,
+    });
+    const previousHref = currentBrowserHref();
+    const previousState: unknown = window.history.state;
+    const guard = `${Date.now().toString(36)}-${++guidedDispatchSerial}`;
+    window.history.replaceState(guidedEntryState(previousState, guard), "", href);
+    guidedDispatchRef.current = {
+      recoveryPointId, planId, href, guard, generation: getAuthSessionGeneration(), previousHref, previousState,
+    };
+    setGuidedDispatching(true);
+    return { at: href, path: previousHref };
+  };
+  /**
+   * Whether the browser still shows the exact entry this mounted workspace wrote for `dispatch`, in the
+   * session that sent it. Anything else (unmounted view, user navigation, a router replace, a new or
+   * expired session) belongs to someone else and is never rewritten.
+   */
+  const ownsGuidedEntry = (dispatch: GuidedDispatch) => {
+    const entryState: unknown = window.history.state;
+    return mountedRef.current &&
+      dispatch.generation === getAuthSessionGeneration() &&
+      currentBrowserHref() === dispatch.href &&
+      entryState !== null && typeof entryState === "object" &&
+      (entryState as Record<string, unknown>)[GUIDED_DISPATCH_STATE_KEY] === dispatch.guard;
+  };
+  /** Drops a handle whose Start provably created nothing, restoring the Files entry only if it still owns it. */
+  const releaseGuidedDispatch = (planId: string) => {
+    const dispatch = guidedDispatchRef.current;
+    if (dispatch === null || dispatch.planId !== planId) return;
+    guidedDispatchRef.current = null;
+    if (!mountedRef.current) return;
+    setGuidedDispatching(false);
+    if (ownsGuidedEntry(dispatch)) {
+      window.history.replaceState(dispatch.previousState, "", dispatch.previousHref);
+    }
+  };
+  /** Follows a sent Start only while this mounted workspace still owns the entry recorded for it. */
+  const routeGuidedOutcome = ({ planId, jobId }: GuidedRecoveryRoute) => {
+    const dispatch = guidedDispatchRef.current;
+    if (dispatch === null || dispatch.planId !== planId) return;
+    guidedDispatchRef.current = null;
+    if (!mountedRef.current) return;
+    setGuidedDispatching(false);
+    if (!ownsGuidedEntry(dispatch)) return;
+    setGuidedSelection(null);
+    onRoutePatch({
+      page: "recovery", guided: true, recoveryPointId: dispatch.recoveryPointId, planId, jobId: jobId ?? undefined,
+    }, { replace: true });
+  };
   const openRecovery = (refs: readonly AssetRef[]) => {
     if (!canRecoverRefs(refs) || selectedRepository === null || recoveryGenerationId === null) return;
+    if (canUseGuided) {
+      openGuided(
+        { entryIds: refs.map((ref) => ref.entryId) },
+        document.activeElement instanceof HTMLElement ? document.activeElement : null,
+      );
+      return;
+    }
     recovery.open(
       refs.map((ref) => ({ recoveryPointId: ref.recoveryPointId, entryId: ref.entryId })),
       { repositoryId: selectedRepository.id, catalogGenerationId: recoveryGenerationId },
@@ -585,33 +706,59 @@ export function BackupAssetsWorkspace({
             : "calc(100dvh - 14.25rem)",
         }}
       >
-        <div className="flex min-h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-2">
+        {canUseGuided ? (
+          <div className="flex shrink-0 border-b border-border px-3 py-2">
+            <Button
+              type="button"
+              className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left sm:min-h-9"
+              onClick={(event) => openGuided({}, event.currentTarget)}
+            >
+              <ArchiveRestore className="size-4 shrink-0" aria-hidden />
+              {t("backupAssets.guided.restorePoint")}
+            </Button>
+          </div>
+        ) : null}
+        <div className="flex min-h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-2 lg:min-h-10">
           <ContextDialog triggerLabel={t("backupAssets.actions.openContext")} title={t("backupAssets.regions.context")}>
             {contextPanel}
           </ContextDialog>
-          {(["saved", "favorites", "tags", "recent"] as const).map((section) => (
-            <Button
-              key={section}
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="touch-target min-h-11 shrink-0 lg:min-h-8"
-              aria-label={`${t(`backupAssets.context.${section === "saved" ? "savedSearches" : section}`)} ${overlaySectionCount(controller, section)}`}
-              onClick={(event) => {
-                overlayTriggerRef.current = event.currentTarget;
-                setOverlaySection(section);
-                controller.actions.loadOverlaySection(section);
-              }}
-            >
-              {t(`backupAssets.context.${section === "saved" ? "savedSearches" : section}`)}
-            </Button>
-          ))}
+          <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-border" />
+          <div role="group" aria-label={t("backupAssets.context.personalViews")} className="flex shrink-0 items-center gap-1">
+            <span aria-hidden className="hidden px-1 text-mini font-medium uppercase tracking-wide text-muted-foreground xl:inline">
+              {t("backupAssets.context.personalViews")}
+            </span>
+            {(["saved", "favorites", "tags", "recent"] as const).map((section) => (
+              <Button
+                key={section}
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="touch-target min-h-11 shrink-0 lg:min-h-8"
+                aria-label={`${t(`backupAssets.context.${section === "saved" ? "savedSearches" : section}`)} ${overlaySectionCount(controller, section)}`}
+                onClick={(event) => {
+                  overlayTriggerRef.current = event.currentTarget;
+                  setOverlaySection(section);
+                  controller.actions.loadOverlaySection(section);
+                }}
+              >
+                {t(`backupAssets.context.${section === "saved" ? "savedSearches" : section}`)}
+              </Button>
+            ))}
+          </div>
           {processingRuntime?.token && processingRuntime.role === "admin" ? (
-            <ProcessingCoverageDialog runtime={processingRuntime} />
+            <>
+              <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-border" />
+              <ProcessingCoverageDialog runtime={processingRuntime} />
+            </>
           ) : null}
-          <span className="min-w-0 truncate px-2 text-xs text-muted-foreground">
-            {controller.selectedRecoveryPoint?.producingNodeName ?? t("backupAssets.sources.title")}
-          </span>
+          {controller.selectedRecoveryPoint?.producingNodeName ? (
+            <span
+              className="ml-auto hidden min-w-0 truncate px-2 text-xs text-muted-foreground sm:inline"
+              title={controller.selectedRecoveryPoint.producingNodeName}
+            >
+              {controller.selectedRecoveryPoint.producingNodeName}
+            </span>
+          ) : null}
         </div>
         {composedSources.applicable ? (
           <ComposedSourcePicker
@@ -640,7 +787,7 @@ export function BackupAssetsWorkspace({
                 data-testid={viewport === "mobile" ? "backup-assets-mobile-inspector" : undefined}
                 className="flex h-full min-h-0 flex-col overflow-hidden"
               >
-                {inspector ?? <WorkspacePendingState icon={PanelRight} text={t("backupAssets.states.selectAsset")} />}
+                {inspector}
               </aside>
             }
             previewActive={inspector !== null}
@@ -712,6 +859,45 @@ export function BackupAssetsWorkspace({
           />
         </Suspense>
       ) : null}
+      {canUseGuided && guidedSelection !== null && controller.selectedRecoveryPoint && selectedRepository && recoveryGenerationId ? (
+        <Dialog open onOpenChange={(open) => { if (!open) closeGuided(); }}>
+          <DialogContent
+            size="lg"
+            className="flex max-h-[90dvh] flex-col"
+            onEscapeKeyDown={(event) => { if (guidedDispatchRef.current !== null) event.preventDefault(); }}
+            onInteractOutside={(event) => { if (guidedDispatchRef.current !== null) event.preventDefault(); }}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              const trigger = guidedTriggerRef.current;
+              if (trigger?.isConnected) trigger.focus();
+            }}
+          >
+            <DialogHeader className="pr-12">
+              <DialogTitle>{t("backupAssets.guided.formTitle")}</DialogTitle>
+              <DialogDescription>{t("backupAssets.guided.formIntro")}</DialogDescription>
+            </DialogHeader>
+            {guidedDispatching ? null : <DialogCloseButton />}
+            <DialogBody className="min-h-0 overflow-auto">
+              <Suspense fallback={<LoadingState title={t("backupAssets.guided.formTitle")} rows={4} />}>
+                <LazyGuidedRecoveryForm
+                  repositoryId={selectedRepository.id}
+                  recoveryPointId={controller.selectedRecoveryPoint.id}
+                  generationId={recoveryGenerationId}
+                  recoveryPointLabel={t("backupAssets.guided.pointLabel", {
+                    name: controller.selectedRecoveryPoint.producingTaskName || selectedRepository.displayName,
+                    date: new Date(controller.selectedRecoveryPoint.capturedAt ?? controller.selectedRecoveryPoint.createdAt).toLocaleString(),
+                  })}
+                  entryIds={guidedSelection.entryIds}
+                  onCancel={closeGuided}
+                  onBeforeDispatch={recordGuidedDispatch}
+                  onDispatchRejected={releaseGuidedDispatch}
+                  onRouteChange={routeGuidedOutcome}
+                />
+              </Suspense>
+            </DialogBody>
+          </DialogContent>
+        </Dialog>
+      ) : null}
       {processingRuntime?.role === "admin" ? (
         <Dialog open={exportDialogOpen} onOpenChange={(nextOpen) => {
           if (!nextOpen) {
@@ -759,31 +945,29 @@ function ProcessingCoverageDialog({ runtime }: { runtime: BackupAssetsProcessing
   const { t } = useTranslation();
   const title = t("backupAssets.adminProcessing.title");
   return (
-    <div className="flex min-h-11 items-center border-b border-border px-2">
-      <Dialog>
-        <DialogTrigger asChild>
-          <Button type="button" variant="ghost" size="sm" className="touch-target min-h-11 lg:min-h-8">
-            <PanelRight className="size-4" aria-hidden />
-            {title}
-          </Button>
-        </DialogTrigger>
-        <DialogContent size="lg" aria-label={title} aria-describedby={undefined}>
-          <DialogHeader>
-            <DialogTitle>{title}</DialogTitle>
-            <DialogCloseButton aria-label={title} />
-          </DialogHeader>
-          <DialogBody className="max-h-[75dvh] overflow-y-auto p-0">
-            <Suspense fallback={<LoadingState title={t("backupAssets.adminProcessing.loading")} rows={7} />}>
-              <LazyProcessingCoveragePanel
-                token={runtime.token}
-                role={runtime.role}
-                ensureStepUpProof={runtime.ensureStepUpProof}
-              />
-            </Suspense>
-          </DialogBody>
-        </DialogContent>
-      </Dialog>
-    </div>
+    <Dialog>
+      <DialogTrigger asChild>
+        <Button type="button" variant="ghost" size="sm" className="touch-target min-h-11 shrink-0 lg:min-h-8">
+          <Gauge className="size-4" aria-hidden />
+          {title}
+        </Button>
+      </DialogTrigger>
+      <DialogContent size="lg" aria-label={title} aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogCloseButton aria-label={title} />
+        </DialogHeader>
+        <DialogBody className="max-h-[75dvh] overflow-y-auto p-0">
+          <Suspense fallback={<LoadingState title={t("backupAssets.adminProcessing.loading")} rows={7} />}>
+            <LazyProcessingCoveragePanel
+              token={runtime.token}
+              role={runtime.role}
+              ensureStepUpProof={runtime.ensureStepUpProof}
+            />
+          </Suspense>
+        </DialogBody>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -910,15 +1094,6 @@ function ContextDialog({
   );
 }
 
-function WorkspacePendingState({ icon: Icon, text }: { icon: typeof FolderTree; text: string }) {
-  return (
-    <div className="flex min-h-56 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-sm text-muted-foreground">
-      <Icon className="size-5" aria-hidden />
-      <span>{text}</span>
-    </div>
-  );
-}
-
 function RecoveryPointBlockedState({
   issue,
   recoveryPoint,
@@ -983,6 +1158,16 @@ function findAvailable<T extends { id: string }>(
   if (!id) return null;
   const item = items.find((candidate) => candidate.status === "available" && candidate.value.id === id);
   return item?.status === "available" ? item.value : null;
+}
+
+function currentBrowserHref(): string {
+  return `${window.location.pathname}${window.location.search}${window.location.hash}`;
+}
+
+/** The router's entry state, kept as is, marked as owned by one guided dispatch. */
+function guidedEntryState(state: unknown, guard: string): Record<string, unknown> {
+  const base = state !== null && typeof state === "object" ? state as Record<string, unknown> : {};
+  return { ...base, [GUIDED_DISPATCH_STATE_KEY]: guard };
 }
 
 function useBackupAssetsViewport(): BackupAssetsViewport {

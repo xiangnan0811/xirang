@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import fixture from "../src/lib/api/__fixtures__/backup-assets.fixture.json" with { type: "json" };
+import en from "../src/i18n/locales/en";
 
 const fileSourceNodeId = 17;
 const fileSourceSetId = "12121212121212121212121212121212";
@@ -11,6 +12,7 @@ const liveRoute =
 
 async function seedSession(page: Page, language: "zh" | "en" = "zh", role: "admin" | "operator" = "admin") {
   await page.addInitScript(({ selectedLanguage, selectedRole }) => {
+    if (window.location.pathname === "/login") return;
     sessionStorage.setItem("xirang-auth-token", `e2e-${selectedRole}-token`);
     sessionStorage.setItem("xirang-username", selectedRole);
     sessionStorage.setItem("xirang-role", selectedRole);
@@ -648,6 +650,195 @@ test("directory Up navigation restores origin focus on mobile at 200% text zoom"
   await expect(page).not.toHaveURL(/parentEntryId=/);
   await expect(directory).toBeFocused();
   await expect(page.getByText("合成审计日志-synthetic-audit.log")).toBeVisible();
+});
+
+test("long backup actions stay readable at 200% mobile text zoom", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  await page.goto(liveRoute);
+  await expect(page.getByRole("list", { name: "File list" })).toBeVisible();
+  const checkbox = page.getByRole("checkbox", { name: /Select file or directory.*synthetic-audit/ });
+  await checkbox.press("Space");
+  await expect(checkbox).toBeChecked();
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+
+  const expectActionFits = async (action: Locator) => {
+    await expect(action).toBeVisible();
+    await expect.poll(() => action.evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const box = el.getBoundingClientRect();
+      return box.left >= -1 && box.right <= window.innerWidth + 1 &&
+        [...range.getClientRects()].every((rect) => rect.left >= box.left - 1 && rect.right <= box.right + 1);
+    })).toBe(true);
+  };
+
+  await expectActionFits(page.getByRole("button", { name: "Export selected" }));
+  await expectActionFits(page.getByRole("button", { name: "Recover selected" }));
+
+  await page.goto(`/app/backups/recovery?taskId=71&recoveryPointId=${fixture.ids.onlineRecoveryPoint}`);
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  await expectActionFits(page.getByRole("link", { name: "Browse this recovery point" }));
+
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expectActionFits(page.getByRole("link", { name: "Browse backup files" }));
+});
+
+test("restore opens from a labeled action and uses registered destination names", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  await page.route((url) => url.pathname === "/api/v1/nodes", (route) =>
+    route.fulfill(envelope([{ id: 9, name: "Test destination", host: "target.example.test" }])),
+  );
+  await page.route((url) => url.pathname === "/api/v1/settings/backup-assets/recovery/target-roots", async (route) => {
+    expect(new URL(route.request().url()).searchParams.get("node_id")).toBe("9");
+    await route.fulfill(envelope({ schema_version: 1, items: [{ node_id: 9, root_id: "test-root", safe_label: "Test restore area" }] }));
+  });
+  const planRequests: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/recovery-plans") {
+      planRequests.push(request.url());
+    }
+  });
+  await page.goto(liveRoute);
+  await page.getByRole("checkbox", { name: /Select file or directory.*synthetic-audit/ }).press("Space");
+  await page.getByRole("button", { name: "Recover selected" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Recover backup assets" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByLabel("Restore destination")).toBeDisabled();
+  await dialog.getByLabel("Target node").selectOption({ label: "Test destination" });
+  await dialog.getByLabel("Restore destination").selectOption({ label: "Test restore area" });
+  await expect(dialog.getByRole("button", { name: "Create recovery plan" })).toBeEnabled();
+  expect(planRequests).toEqual([]);
+});
+
+for (const scenario of ["refresh after acceptance", "refresh during submission", "canceling verification", "session expiry"] as const) test(`guided restores handle ${scenario}`, async ({ page }) => {
+  const reloadDuringStart = scenario === "refresh during submission";
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const repo = { ...fixture.repositories[0], provider_kind: "rsync", version_mode: "full_copy_tree" };
+  const planId = "a".repeat(32);
+  const preflightId = "b".repeat(32);
+  const jobId = "c".repeat(32);
+  const digest = "8".repeat(64);
+  const proof = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+  const operation = "1".repeat(64);
+  const emptyDelete = "2".repeat(64);
+  const calls: string[] = [];
+  const time = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 300_000).toISOString();
+  const stamp = { created_at: time, updated_at: time };
+  const target = { target_mode: "isolated", target_node_id: 9, target_root_id: "test-root" };
+  const metrics = { estimated_items: 3, estimated_bytes: 4096 };
+  const plan = {
+    schema_version: 1, id: planId, revision: "1", state: "draft", ...target, ...metrics, ...stamp,
+    repository_id: repo.id, recovery_point_id: fixture.ids.onlineRecoveryPoint, conflict_policy: "fail_on_conflict",
+    security_decision: "allow_clean", selection_digest: "3".repeat(64),
+    operation_set_digest: operation, delete_set_digest: emptyDelete,
+  };
+
+  await page.route((url) => url.pathname.startsWith("/api/v1/"), async (route) => {
+    const pathname = new URL(route.request().url()).pathname.slice("/api/v1".length);
+    switch (pathname) {
+      case "/backup-repositories":
+        return route.fulfill(envelope({ items: [repo], next_cursor: null }));
+      case "/nodes":
+        return route.fulfill(envelope([{ id: 9, name: "Kuma destination", host: "target.example.test" }]));
+      case "/settings/backup-assets/recovery/target-roots":
+        return route.fulfill(envelope({ schema_version: 1, items: [{ node_id: 9, root_id: "test-root", safe_label: "Services" }] }));
+      case "/recovery-plans/guided/launch-options":
+        expect(route.request().postDataJSON()).not.toHaveProperty("entry_ids");
+        return route.fulfill(envelope({ schema_version: 1, status: "supported", method: "docker_compose" }));
+      case "/recovery-plans/guided":
+        calls.push("plan");
+        return route.fulfill(envelope(plan));
+      case `/recovery-plans/${planId}/preflights`:
+        calls.push("preflight");
+        return route.fulfill(envelope({
+          schema_version: 1, plan_id: planId, plan_revision: "2", persisted: true, eligible: true, preferred: true,
+          reasons: [], preflight_id: preflightId, preflight_revision: "p1", target_mode: "isolated", conflict_policy: "fail_on_conflict",
+          operation_set_digest: operation, delete_set_digest: emptyDelete,
+          impact: { ...metrics, create_count: 3, overwrite_count: 0, skip_count: 0, delete_count: 0 },
+          security: { decision: "allow_clean", finding_count: 0, overridable_categories: [] }, observed_at: time, expires_at: expiresAt,
+        }));
+      case `/recovery-plans/${planId}/guided-intent`:
+        calls.push("intent");
+        expect(route.request().postDataJSON()).toMatchObject({ destination: "kuma-restore", start_after_restore: false });
+        return route.fulfill(envelope({ schema_version: 1, intent_digest: digest }));
+      case "/auth/step-up":
+        calls.push("proof");
+        expect(route.request().postDataJSON()).toMatchObject({ step_up_action: "asset.guided_recover", intent_digest: digest });
+        return route.fulfill(envelope({ proof, expires_at: expiresAt, proof_ttl_seconds: 300 }));
+      case `/recovery-plans/${planId}/guided-start`:
+        calls.push("start");
+        expect(route.request().postDataJSON()).toMatchObject({ destination: "kuma-restore", start_after_restore: false });
+        expect(route.request().headers()["x-xirang-step-up"]).toBe(proof);
+        if (reloadDuringStart) return;
+        if (scenario === "session expiry") return route.fulfill(envelope(null, 401));
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }));
+      case `/recovery-plans/${planId}/guided-job`:
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: calls.includes("start") ? jobId : null }));
+      case `/recovery-jobs/${jobId}`:
+        return route.fulfill(envelope({
+          schema_version: 1, id: jobId, plan_id: planId, state: "succeeded", revision: "3", ...target, ...metrics, ...stamp,
+          progress: { total_items: 3, completed_items: 3, succeeded_items: 3, failed_items: 0, skipped_items: 0, bytes_written: 4096 },
+        }));
+      case `/recovery-jobs/${jobId}/delivery`:
+        return route.fulfill(envelope({ schema_version: 1, job_id: jobId, phase: "succeeded", files_published: true, start_requested: false, destination: "kuma-restore" }));
+      default:
+        return route.fallback();
+    }
+  });
+  const copy = en.backupAssets.guided;
+  await page.goto(liveRoute);
+  if (scenario === "canceling verification") {
+    await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  }
+  await page.getByRole("button", { name: copy.restorePoint }).click();
+  const dialog = page.getByRole("dialog", { name: copy.formTitle });
+  await dialog.getByLabel(en.backupAssets.recovery.target.node).selectOption({ label: "Kuma destination" });
+  await dialog.getByLabel(en.backupAssets.recovery.target.root).selectOption({ label: "Services" });
+  await dialog.getByLabel(copy.form.directory).fill("kuma-restore");
+  const startup = dialog.getByRole("checkbox", { name: copy.launch.start });
+  await expect(startup).toBeChecked();
+  await startup.uncheck();
+  expect(calls).toEqual([]);
+  await dialog.getByRole("button", { name: copy.form.submitFiles }).click();
+  if (scenario === "canceling verification") {
+    await expect(page.getByLabel(en.stepUp.codeLabel)).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog.getByText(copy.error.verification_incomplete)).toBeVisible();
+    await expect.poll(() => dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+    expect(calls).toEqual(["plan", "preflight", "intent"]);
+    return;
+  }
+  await page.getByLabel(en.stepUp.codeLabel).fill("123456");
+  await page.getByRole("button", { name: en.stepUp.verify }).click();
+
+  if (scenario === "session expiry") {
+    await expect.poll(() => {
+      const url = new URL(page.url());
+      return url.pathname === "/login" ? url.searchParams.get("redirect") : null;
+    }).toBe(liveRoute);
+    expect(calls).toEqual(["plan", "preflight", "intent", "proof", "start"]);
+    return;
+  }
+
+  if (reloadDuringStart) {
+    await expect.poll(() => calls.at(-1)).toBe("start");
+    await expect(page).toHaveURL(/guided=1/);
+    await page.reload();
+  }
+
+  await expect(page).toHaveURL(/guided=1/);
+  await expect(page.getByText(copy.progress.filesPublished, { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText(copy.progress.filesPublished, { exact: true })).toBeVisible();
+  expect(calls).toEqual(["plan", "preflight", "intent", "proof", "start"]);
 });
 
 for (const scenario of [
