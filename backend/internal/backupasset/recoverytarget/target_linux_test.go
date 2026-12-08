@@ -131,8 +131,14 @@ func TestInspectAndPublishRealTree(t *testing.T) {
 	if err := unix.Statfs(f.parent, &stat); err != nil {
 		t.Fatal(err)
 	}
-	if *info.AvailableBytes != stat.Bavail*uint64(stat.Bsize) {
-		t.Fatalf("available bytes: %d", *info.AvailableBytes)
+	if stat.Bsize <= 0 {
+		t.Fatalf("invalid filesystem block size: %d", stat.Bsize)
+	}
+	// Other processes can change free space between the two calls. The sampled
+	// value must still count whole blocks within this filesystem's capacity.
+	blockSize := uint64(stat.Bsize)
+	if available := *info.AvailableBytes; available%blockSize != 0 || available/blockSize > stat.Blocks {
+		t.Fatalf("available bytes %d do not match filesystem geometry: %d blocks of %d bytes", available, stat.Blocks, blockSize)
 	}
 	r := f.inspect
 	r.Operation, r.Expected, r.Items = "publish", info.Identity, f.items
