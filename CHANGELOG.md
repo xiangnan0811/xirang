@@ -13,6 +13,18 @@
 - 已创建快捷恢复作业的数据库会拒绝迁移 104 的降级。回退时须保全新版数据，使用匹配的升级前备份恢复旧版环境。目标节点上已经交付的文件和已经启动的服务由运维者管理，不随数据库回退而撤销。
 
 
+## [0.77.0](https://github.com/xiangnan0811/xirang/compare/v0.76.2...v0.77.0) (2026-12-08)
+
+
+### ✨ Features
+
+* **backup:** 简化恢复并支持跨节点启动 ([#785](https://github.com/xiangnan0811/xirang/issues/785)) ([099f853](https://github.com/xiangnan0811/xirang/commit/099f85343374a2af69abaddb76b3c6f6020100e9))
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 按 Escape 只关闭恢复验证弹窗 ([#787](https://github.com/xiangnan0811/xirang/issues/787)) ([ad9d4c6](https://github.com/xiangnan0811/xirang/commit/ad9d4c613515ad72bbc12bc62d61c45c0e7d520d))
+
 ## [0.76.2](https://github.com/xiangnan0811/xirang/compare/v0.76.1...v0.76.2) (2026-12-07)
 
 
