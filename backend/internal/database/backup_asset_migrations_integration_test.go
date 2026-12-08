@@ -8018,8 +8018,7 @@ func (fixture migrationFixture) test069WorkerClaimHeartbeatAndTakeover(t *testin
 	secure.ResetForTesting()
 	t.Cleanup(secure.ResetForTesting)
 
-	_, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
-	db := fixture.recoveryWorkerGorm(t, sqlDB)
+	migrator, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
 	now := time.Now().UTC().Truncate(time.Second)
 	aggregate := fixture.seedRecoveryMigrationAggregateWithOptions(
 		t,
@@ -8045,6 +8044,11 @@ func (fixture migrationFixture) test069WorkerClaimHeartbeatAndTakeover(t *testin
 		now,
 		now,
 	)
+
+	// Exercise the current worker against the upgraded historical aggregate and lease.
+	migrateToBackupAssetVersion(t, migrator, latestMigrationVersion)
+	assertMigrationVersion(t, migrator, latestMigrationVersion)
+	db := fixture.recoveryWorkerGorm(t, sqlDB)
 
 	clock := now.Add(time.Minute)
 	sourceLeases, err := backupasset.NewLeaseService(

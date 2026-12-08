@@ -1962,7 +1962,7 @@ func managedRecoverySealedCursorsForTest(t *testing.T) (recovery.RecoverySealedR
 		&model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryAttempt{},
 		&model.BackupAssetRecoveryResultSet{}, &model.BackupAssetRecoveryPlan{},
 		&model.BackupAssetRecoveryPlanItem{}, &model.BackupAssetRecoveryPreflight{},
-		&model.BackupAssetRecoveryJobItem{},
+		&model.BackupAssetRecoveryJobItem{}, &model.BackupAssetRecoveryDelivery{},
 	); err != nil {
 		t.Fatal(err)
 	}
