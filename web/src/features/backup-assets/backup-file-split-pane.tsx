@@ -148,7 +148,7 @@ export function BackupFileSplitPane({ browser, preview, previewActive, onBack, o
                 aria-valuemax={Math.round(limits[1])}
                 aria-valuenow={Math.round(browserRatio)}
                 tabIndex={focused ? -1 : 0}
-                className="relative cursor-col-resize bg-border outline-none after:absolute after:inset-y-0 after:left-1/2 after:w-px after:-translate-x-1/2 after:bg-muted-foreground/30 hover:bg-primary/25 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                className="backup-split-handle relative bg-border outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 onPointerDown={(event) => {
                   dragPointerRef.current = event.pointerId;
                   event.currentTarget.setPointerCapture?.(event.pointerId);

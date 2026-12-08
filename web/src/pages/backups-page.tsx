@@ -8,6 +8,8 @@ import { useAuth } from "@/context/auth-context.hooks";
 import { canAccessBackupData, getBackupActivePage } from "@/lib/backup-navigation";
 import { cn } from "@/lib/utils";
 
+import "./backups-page.css";
+
 const routeTabs = [
   { page: "overview", path: "/app/backups/overview", labelKey: "backups.tabs.overview" },
   { page: "data", path: "/app/backups/data", labelKey: "backups.tabs.data" },

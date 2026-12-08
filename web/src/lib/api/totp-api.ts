@@ -1,8 +1,8 @@
 import { ApiError, request } from "./core";
 import { finiteNumber } from "./number-utils";
-import { isIntentBoundStepUpAction, isStepUpIntentDigest, type StepUpAction } from "@/lib/step-up-storage";
+import { assertStepUpIntent, type StepUpAction } from "@/lib/step-up-storage";
 
-export { ALL_STEP_UP_ACTIONS, STEP_UP_ACTIONS, isIntentBoundStepUpAction, isStepUpIntentDigest } from "@/lib/step-up-storage";
+export { ALL_STEP_UP_ACTIONS, STEP_UP_ACTIONS } from "@/lib/step-up-storage";
 export type { StepUpAction } from "@/lib/step-up-storage";
 
 export interface TOTPSetupResponse {
@@ -91,8 +91,12 @@ type RawStepUpProofResponse = {
   proof_ttl_seconds?: unknown;
 };
 
+function isAuthRole(value: unknown): value is "admin" | "operator" | "viewer" {
+  return value === "admin" || value === "operator" || value === "viewer";
+}
+
 function mapRole(raw: unknown): "admin" | "operator" | "viewer" {
-  return raw === "admin" || raw === "operator" || raw === "viewer" ? raw : "viewer";
+  return isAuthRole(raw) ? raw : "viewer";
 }
 
 export function mapTOTPSetupResponse(raw: RawTOTPSetupResponse | null | undefined): TOTPSetupResponse {
@@ -103,10 +107,6 @@ export function mapTOTPSetupResponse(raw: RawTOTPSetupResponse | null | undefine
     enrollmentId: String(raw?.enrollment_id ?? "").trim(),
     expiresAt: String(raw?.expires_at ?? "").trim(),
   };
-}
-
-function isAuthRole(value: unknown): value is "admin" | "operator" | "viewer" {
-  return value === "admin" || value === "operator" || value === "viewer";
 }
 
 function isRecoveryCodeList(value: unknown): value is string[] {
@@ -252,21 +252,6 @@ export function mapStepUpProofResponse(raw: RawStepUpProofResponse | null | unde
   };
 }
 
-// Intent-bound actions must carry the exact plan digest; every other action must omit it.
-// Throwing here (before `request`) guarantees a wrong shape never reaches the server.
-function stepUpProofRequestBody(code: string, action: StepUpAction, intentDigest: string | undefined) {
-  if (isIntentBoundStepUpAction(action)) {
-    if (!isStepUpIntentDigest(intentDigest)) {
-      throw new Error(`${action} requires intent_digest of 64 lowercase hex characters`);
-    }
-    return { code, step_up_action: action, intent_digest: intentDigest };
-  }
-  if (intentDigest !== undefined) {
-    throw new Error(`intent_digest is not accepted for ${action}`);
-  }
-  return { code, step_up_action: action };
-}
-
 export function createTOTPApi() {
   return {
     async totpSetup(token: string): Promise<TOTPSetupResponse> {
@@ -330,11 +315,15 @@ export function createTOTPApi() {
       action: StepUpAction,
       options: { signal?: AbortSignal; intentDigest?: string } = {},
     ): Promise<StepUpProofResponse> {
-      const body = stepUpProofRequestBody(code, action, options.intentDigest);
+      const { intentDigest } = options;
+      // Throwing before `request` guarantees a digest that does not fit the action never reaches the server.
+      assertStepUpIntent(action, intentDigest, "intent_digest");
       const raw = await request<RawStepUpProofResponse>("/auth/step-up", {
         method: "POST",
         token,
-        body,
+        body: intentDigest === undefined
+          ? { code, step_up_action: action }
+          : { code, step_up_action: action, intent_digest: intentDigest },
         signal: options.signal,
       });
       return mapStepUpProofResponse(raw);

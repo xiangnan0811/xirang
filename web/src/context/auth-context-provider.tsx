@@ -22,6 +22,12 @@ import i18n from "@/i18n";
 import { apiClient } from "@/lib/api/client";
 import {
   ApiError,
+  AUTH_ROLE_KEY,
+  AUTH_SESSION_KEYS,
+  AUTH_TOKEN_KEY,
+  AUTH_TOTP_ENABLED_KEY,
+  AUTH_USER_ID_KEY,
+  AUTH_USERNAME_KEY,
   AuthTransitionRejectedError,
   beginAuthTransitionBarrier,
   bumpAuthSessionGeneration,
@@ -38,19 +44,14 @@ import {
 } from "@/lib/api/core";
 import type { StepUpAction } from "@/lib/api/totp-api";
 import { assertStepUpPrerequisite } from "@/lib/step-up-prerequisite";
+import { getSessionStorage, safeGetItem, safeRemoveItem, safeSetItem } from "@/lib/safe-storage";
 import {
+  assertStepUpIntent,
   clearStepUpProof as clearStoredStepUpProof,
   isIntentBoundStepUpAction,
-  isStepUpIntentDigest,
   readStepUpProof,
   saveStepUpProof,
 } from "@/lib/step-up-storage";
-
-const AUTH_TOKEN_KEY = "xirang-auth-token";
-const AUTH_USERNAME_KEY = "xirang-username";
-const AUTH_ROLE_KEY = "xirang-role";
-const AUTH_USER_ID_KEY = "xirang-user-id";
-const AUTH_TOTP_ENABLED_KEY = "xirang-totp-enabled";
 
 type StoredAuthState = {
   token: string | null;
@@ -66,8 +67,8 @@ type PendingStepUpRequest = {
   promise: Promise<string>;
   persist: boolean;
   action: StepUpAction;
-  /** Exact plan digest for an intent-bound action; such a request is never shared or persisted. */
-  intentDigest: string | null;
+  /** Exact plan digest of an intent-bound action, else undefined; such a request is never shared or persisted. */
+  intentDigest: string | undefined;
   authGeneration: number;
   /** Attempt owner; null keeps the historical shared, non-cancellable-while-submitting semantics. */
   ownerSignal: AbortSignal | null;
@@ -83,13 +84,6 @@ function stepUpAbortError(): DOMException {
   return new DOMException("Step-up proof aborted", "AbortError");
 }
 
-function getSessionStorage() {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  return window.sessionStorage;
-}
-
 function getLocalStorage() {
   if (typeof window === "undefined") {
     return null;
@@ -97,27 +91,12 @@ function getLocalStorage() {
   return window.localStorage;
 }
 
-function safeGetItem(storage: Storage | null, key: string) {
-  try {
-    return storage?.getItem(key) ?? null;
-  } catch {
-    return null;
-  }
-}
+// Keys of the pre-session-storage login, migrated once and then always cleared from localStorage.
+const LEGACY_AUTH_KEYS = [AUTH_TOKEN_KEY, AUTH_USERNAME_KEY, AUTH_ROLE_KEY, AUTH_USER_ID_KEY];
 
-function safeSetItem(storage: Storage | null, key: string, value: string) {
-  try {
-    storage?.setItem(key, value);
-  } catch {
-    // ignore
-  }
-}
-
-function safeRemoveItem(storage: Storage | null, key: string) {
-  try {
-    storage?.removeItem(key);
-  } catch {
-    // ignore
+function safeRemoveItems(storage: Storage | null, keys: readonly string[]) {
+  for (const key of keys) {
+    safeRemoveItem(storage, key);
   }
 }
 
@@ -130,7 +109,7 @@ function isActivationUser(user: TOTPActivationUser): boolean {
     && user.id > 0
     && typeof user.username === "string"
     && user.username.trim() !== ""
-    && (user.role === "admin" || user.role === "operator" || user.role === "viewer")
+    && parseAuthRole(user.role) !== null
     && user.totpEnabled === true;
 }
 
@@ -174,10 +153,7 @@ function readStoredAuthState(): StoredAuthState {
       totpEnabled: sessionTotpEnabled === "true"
     };
   }
-  safeRemoveItem(sessionStorageRef, AUTH_USERNAME_KEY);
-  safeRemoveItem(sessionStorageRef, AUTH_ROLE_KEY);
-  safeRemoveItem(sessionStorageRef, AUTH_USER_ID_KEY);
-  safeRemoveItem(sessionStorageRef, AUTH_TOTP_ENABLED_KEY);
+  safeRemoveItems(sessionStorageRef, [AUTH_USERNAME_KEY, AUTH_ROLE_KEY, AUTH_USER_ID_KEY, AUTH_TOTP_ENABLED_KEY]);
 
   const legacyToken = safeGetItem(localStorageRef, AUTH_TOKEN_KEY);
   const legacyUsername = safeGetItem(localStorageRef, AUTH_USERNAME_KEY);
@@ -197,10 +173,7 @@ function readStoredAuthState(): StoredAuthState {
     }
   }
 
-  safeRemoveItem(localStorageRef, AUTH_TOKEN_KEY);
-  safeRemoveItem(localStorageRef, AUTH_USERNAME_KEY);
-  safeRemoveItem(localStorageRef, AUTH_ROLE_KEY);
-  safeRemoveItem(localStorageRef, AUTH_USER_ID_KEY);
+  safeRemoveItems(localStorageRef, LEGACY_AUTH_KEYS);
 
   const parsedLegacyUserID = legacyUserID ? Number.parseInt(legacyUserID, 10) : Number.NaN;
   const parsedLegacyRole = parseAuthRole(legacyRole);
@@ -289,10 +262,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       safeRemoveItem(sessionStorageRef, AUTH_USER_ID_KEY);
     }
     safeSetItem(sessionStorageRef, AUTH_TOTP_ENABLED_KEY, String(totpEnabledValue));
-    safeRemoveItem(localStorageRef, AUTH_TOKEN_KEY);
-    safeRemoveItem(localStorageRef, AUTH_USERNAME_KEY);
-    safeRemoveItem(localStorageRef, AUTH_ROLE_KEY);
-    safeRemoveItem(localStorageRef, AUTH_USER_ID_KEY);
+    safeRemoveItems(localStorageRef, LEGACY_AUTH_KEYS);
 
     const nextRoleValue = nextRole ?? null;
     rememberAuthIdentity(nextToken, nextRoleValue);
@@ -313,16 +283,9 @@ export function AuthProvider({ children }: PropsWithChildren) {
 
     bumpAuthSessionGeneration();
     dropPendingStepUp(new Error(i18n.t("stepUp.loginRequired")));
-    safeRemoveItem(sessionStorageRef, AUTH_TOKEN_KEY);
-    safeRemoveItem(sessionStorageRef, AUTH_USERNAME_KEY);
-    safeRemoveItem(sessionStorageRef, AUTH_ROLE_KEY);
-    safeRemoveItem(sessionStorageRef, AUTH_USER_ID_KEY);
-    safeRemoveItem(sessionStorageRef, AUTH_TOTP_ENABLED_KEY);
+    safeRemoveItems(sessionStorageRef, AUTH_SESSION_KEYS);
     clearStoredStepUpProof();
-    safeRemoveItem(localStorageRef, AUTH_TOKEN_KEY);
-    safeRemoveItem(localStorageRef, AUTH_USERNAME_KEY);
-    safeRemoveItem(localStorageRef, AUTH_ROLE_KEY);
-    safeRemoveItem(localStorageRef, AUTH_USER_ID_KEY);
+    safeRemoveItems(localStorageRef, LEGACY_AUTH_KEYS);
 
     rememberAuthIdentity(null, null);
     setAuthState({ token: null, username: null, role: null, userId: null, totpEnabled: false });
@@ -385,17 +348,9 @@ export function AuthProvider({ children }: PropsWithChildren) {
     // Shape errors are caller bugs: reject before touching the cache, the dialog, or the network.
     const intentBound = isIntentBoundStepUpAction(action);
     const intentDigest = options.intentDigest;
-    if (intentBound) {
-      if (!isStepUpIntentDigest(intentDigest)) {
-        throw new Error(`${action} requires intentDigest of 64 lowercase hex characters`);
-      }
-      if (options.persist === true || options.reuseCached === true) {
-        throw new Error(`${action} proofs cannot be persisted or reused`);
-      }
-    } else if (intentDigest !== undefined) {
-      throw new Error(`intentDigest is not accepted for ${action}`);
-    } else if (options.returnFocus !== undefined) {
-      throw new Error(`returnFocus is not accepted for ${action}`);
+    assertStepUpIntent(action, intentDigest, "intentDigest");
+    if (intentBound ? options.persist === true || options.reuseCached === true : options.returnFocus !== undefined) {
+      throw new Error(intentBound ? `${action} proofs cannot be persisted or reused` : `returnFocus is not accepted for ${action}`);
     }
     assertStepUpPrerequisite(token, totpEnabled);
     if (isAuthTransitionActive()) {
@@ -405,8 +360,9 @@ export function AuthProvider({ children }: PropsWithChildren) {
     if (ownerSignal?.aborted) {
       throw stepUpAbortError();
     }
-    const persist = intentBound ? false : options.persist ?? true;
-    const reuseCached = intentBound ? false : options.reuseCached ?? persist;
+    // An intent-bound request that asked for either was rejected above, so it is never persisted or reused.
+    const persist = options.persist ?? !intentBound;
+    const reuseCached = options.reuseCached ?? persist;
     if (reuseCached) {
       const cached = readStepUpProof(action);
       if (cached) {
@@ -443,12 +399,12 @@ export function AuthProvider({ children }: PropsWithChildren) {
       promise,
       persist,
       action,
-      intentDigest: intentDigest ?? null,
+      intentDigest,
       authGeneration: getAuthSessionGeneration(),
       ownerSignal,
       submitController: ownerSignal ? new AbortController() : null,
       releaseOwner: () => undefined,
-      returnFocus: intentBound ? options.returnFocus ?? null : null,
+      returnFocus: options.returnFocus ?? null,
     };
     if (ownerSignal) {
       const onOwnerAbort = () => {
@@ -494,17 +450,13 @@ export function AuthProvider({ children }: PropsWithChildren) {
     setStepUpError(null);
     try {
       const { submitController, intentDigest } = pendingRequest;
-      const transportOptions: { signal?: AbortSignal; intentDigest?: string } = {};
-      if (submitController) {
-        transportOptions.signal = submitController.signal;
-      }
-      if (intentDigest !== null) {
-        transportOptions.intentDigest = intentDigest;
-      }
       // Legacy unowned calls keep their historical three-argument transport shape.
-      const response = submitController || intentDigest !== null
-        ? await apiClient.requestStepUpProof(token, code, pendingRequest.action, transportOptions)
-        : await apiClient.requestStepUpProof(token, code, pendingRequest.action);
+      const response = await (submitController || intentDigest !== undefined
+        ? apiClient.requestStepUpProof(token, code, pendingRequest.action, {
+          ...(submitController && { signal: submitController.signal }),
+          ...(intentDigest !== undefined && { intentDigest }),
+        })
+        : apiClient.requestStepUpProof(token, code, pendingRequest.action));
       const stillCurrent = pendingStepUpRef.current === pendingRequest
         && !pendingRequest.ownerSignal?.aborted
         && pendingRequest.authGeneration === getAuthSessionGeneration()
@@ -623,9 +575,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
             <DialogHeader>
               <DialogTitle>{i18n.t("stepUp.title")}</DialogTitle>
               <DialogDescription>
-                {stepUpIntentBound
-                  ? i18n.t("stepUp.guidedRecoverDescription", { defaultValue: i18n.t("stepUp.description") })
-                  : i18n.t("stepUp.description")}
+                {i18n.t(stepUpIntentBound ? "stepUp.guidedRecoverDescription" : "stepUp.description")}
               </DialogDescription>
             </DialogHeader>
             <DialogBody className="space-y-3">

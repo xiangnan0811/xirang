@@ -42,7 +42,7 @@ function badgeTone(outcome: RecoveryJob["outcome"]): "info" | "success" | "warni
 /** Visual-only segments: each width is a persisted item count over the persisted total, never a derived estimate. */
 const PROGRESS_SEGMENTS = [
   { key: "succeeded", fill: "bg-success" },
-  { key: "skipped", fill: "bg-muted-foreground/50" },
+  { key: "skipped", fill: "bg-muted-foreground opacity-50" },
   { key: "failed", fill: "bg-destructive" },
 ] as const;
 

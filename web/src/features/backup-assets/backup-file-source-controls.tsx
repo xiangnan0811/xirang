@@ -80,7 +80,7 @@ export function BackupFileSourceControls({
       ?? (unbrowsableVersions.some((item) => item.browseState === "unavailable") ? t("backupAssets.sources.unavailableSeeVersions") : null)
     : null;
   // Visual path step between source levels; hidden when the levels stack on narrow screens.
-  const sourceStep = <ChevronRight className="mt-3.5 hidden size-3.5 shrink-0 text-muted-foreground/60 sm:block lg:mt-2.5" aria-hidden />;
+  const sourceStep = <ChevronRight className="mt-3.5 hidden size-3.5 shrink-0 text-muted-foreground opacity-60 sm:block lg:mt-2.5" aria-hidden />;
 
   return (
     <section aria-label={t("backupAssets.sources.title")} className="border-b border-border bg-card/45 px-3 py-2">

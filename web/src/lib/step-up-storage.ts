@@ -1,5 +1,7 @@
-// Keep the action registry in this dependency leaf: API core clears proofs on
-// 401, while the TOTP client re-exports these values for its public API.
+import { getSessionStorage, safeGetItem, safeRemoveItem, safeSetItem } from "@/lib/safe-storage";
+
+// Keep the action registry in this dependency leaf (it imports only the storage leaf): API core
+// clears proofs on 401, while the TOTP client re-exports these values for its public API.
 // Importing the TOTP client here would create core -> storage -> TOTP -> core.
 export const STEP_UP_ACTIONS = {
   sshKeyExport: "ssh_key.export",
@@ -38,8 +40,18 @@ export function isIntentBoundStepUpAction(action: StepUpAction): boolean {
 
 const STEP_UP_INTENT_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 
-export function isStepUpIntentDigest(value: unknown): value is string {
-  return typeof value === "string" && STEP_UP_INTENT_DIGEST_PATTERN.test(value);
+/**
+ * Throws unless the intent digest fits the action: intent-bound actions need the exact 64-character
+ * lowercase hex plan digest, every other action must omit it. `field` names the digest in the message.
+ */
+export function assertStepUpIntent(action: StepUpAction, intentDigest: unknown, field: string): void {
+  if (isIntentBoundStepUpAction(action)) {
+    if (typeof intentDigest !== "string" || !STEP_UP_INTENT_DIGEST_PATTERN.test(intentDigest)) {
+      throw new Error(`${action} requires ${field} of 64 lowercase hex characters`);
+    }
+  } else if (intentDigest !== undefined) {
+    throw new Error(`${field} is not accepted for ${action}`);
+  }
 }
 
 const STEP_UP_PROOFS_V2_KEY = "xirang-step-up-proofs-v2";
@@ -55,37 +67,6 @@ type StepUpProofMap = Partial<Record<StepUpAction, StepUpProofState>>;
 
 function isKnownStepUpAction(action: string): action is StepUpAction {
   return (ALL_STEP_UP_ACTIONS as readonly string[]).includes(action);
-}
-
-function getSessionStorage(): Storage | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  return window.sessionStorage;
-}
-
-function safeGetItem(storage: Storage | null, key: string): string | null {
-  try {
-    return storage?.getItem(key) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function safeSetItem(storage: Storage | null, key: string, value: string): void {
-  try {
-    storage?.setItem(key, value);
-  } catch {
-    // ignore storage failures
-  }
-}
-
-function safeRemoveItem(storage: Storage | null, key: string): void {
-  try {
-    storage?.removeItem(key);
-  } catch {
-    // ignore storage failures
-  }
 }
 
 function clearLegacyProofs(storage: Storage | null): void {

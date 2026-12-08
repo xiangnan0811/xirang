@@ -159,7 +159,7 @@ export function AssetGrid({
                       aria-current={key === currentKey ? "true" : undefined}
                       aria-label={`${t("backupAssets.actions.openAsset")} ${row.asset.name}`}
                       tabIndex={index === focusIndex ? 0 : -1}
-                      className="flex h-full w-full min-w-0 flex-col p-3 pr-12 text-left outline-none transition-colors hover:bg-muted/35 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-[current=true]:bg-accent/40"
+                      className="backup-asset-tile-action flex h-full w-full min-w-0 flex-col p-3 pr-12 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                       onClick={() => activate(index)}
                       onKeyDown={(event) => handleKeyDown(event, index)}
                     >

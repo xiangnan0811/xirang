@@ -3,7 +3,13 @@ import i18n from "@/i18n";
 import { clearStepUpProof } from "@/lib/step-up-storage";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api/v1";
-const AUTH_TOKEN_KEY = "xirang-auth-token";
+// Session-storage auth identity, in clearing order; the auth provider writes these same keys.
+export const AUTH_TOKEN_KEY = "xirang-auth-token";
+export const AUTH_USERNAME_KEY = "xirang-username";
+export const AUTH_ROLE_KEY = "xirang-role";
+export const AUTH_USER_ID_KEY = "xirang-user-id";
+export const AUTH_TOTP_ENABLED_KEY = "xirang-totp-enabled";
+export const AUTH_SESSION_KEYS = [AUTH_TOKEN_KEY, AUTH_USERNAME_KEY, AUTH_ROLE_KEY, AUTH_USER_ID_KEY, AUTH_TOTP_ENABLED_KEY];
 
 let authSessionGeneration = 0;
 const authSessionGenerationListeners = new Set<() => void>();
@@ -275,11 +281,9 @@ function invalidateCurrentAuthSession(expiryReturn: SessionExpiryReturn | undefi
   clearAuthTransitionBarrier();
   bumpAuthSessionGeneration();
   try {
-    sessionStorage.removeItem(AUTH_TOKEN_KEY);
-    sessionStorage.removeItem("xirang-username");
-    sessionStorage.removeItem("xirang-role");
-    sessionStorage.removeItem("xirang-user-id");
-    sessionStorage.removeItem("xirang-totp-enabled");
+    for (const key of AUTH_SESSION_KEYS) {
+      sessionStorage.removeItem(key);
+    }
     clearStepUpProof();
   } catch { /* ignore */ }
   if (typeof window !== "undefined") {
@@ -297,14 +301,9 @@ function sessionExpiryLocation(current: LocationLike, expiryReturn: SessionExpir
   if (shown !== at || normalizeRedirectTarget(path) !== path) {
     return current;
   }
-  const hashStart = path.indexOf("#");
-  const beforeHash = hashStart === -1 ? path : path.slice(0, hashStart);
-  const searchStart = beforeHash.indexOf("?");
-  return {
-    pathname: searchStart === -1 ? beforeHash : beforeHash.slice(0, searchStart),
-    search: searchStart === -1 ? "" : beforeHash.slice(searchStart),
-    hash: hashStart === -1 ? "" : path.slice(hashStart),
-  };
+  // Same split as a URL: pathname up to the first `?` or `#`, search up to the first `#`, then the hash.
+  const [, pathname, search, hash] = /^([^?#]*)([^#]*)(.*)$/s.exec(path)!;
+  return { pathname, search, hash };
 }
 
 function requestHeaders(options: RequestOptions): Record<string, string> {
