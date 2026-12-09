@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.78.0](https://github.com/xiangnan0811/xirang/compare/v0.77.1...v0.78.0) (2026-12-09)
+
+
+### ✨ Features
+
+* **backup:** 支持单镜像恢复与大文件处理 ([#790](https://github.com/xiangnan0811/xirang/issues/790)) ([d5845ed](https://github.com/xiangnan0811/xirang/commit/d5845ed6d79957950432f3f540c3109f4c475cf0))
+
 ### 备份与恢复
 
 - 官方 All-in-One 镜像内置资产处理 Worker 和扫描定义。标准部署只需更换息壤镜像版本，即可使用配套的安全扫描、受管恢复和导出能力。快捷恢复继续使用节点已有的 SSH 连接，支持的 Uptime Kuma 可在文件校验并交付后自动启动。
@@ -13,13 +20,6 @@
 - 换版前完成在途操作并停止旧版 Core，保全数据库、配置、匹配密钥、备份仓库和实际使用的派生与导出存储。既有存储挂载继续使用。显式配置独立 Worker 的部署按现有配套流程换版。
 - 内置处理需要 Docker 宿主的 Linux 提供 Landlock ABI 3 及 seccomp。目标节点的 SSH/SFTP 权限、Compose 启动条件和 Docker Engine 要求详见[部署指南](docs/deployment.md#运行架构)和[恢复指南](docs/admin/backup-recovery.md#从恢复页开始)。
 - 本次沿用已有数据库迁移及降级限制。回退到旧镜像时，受管恢复仍依赖该版本对应的处理能力。目标节点已交付的文件和已启动的服务继续保留。
-
-## [0.78.0](https://github.com/xiangnan0811/xirang/compare/v0.77.1...v0.78.0) (2026-12-09)
-
-
-### ✨ Features
-
-* **backup:** 支持单镜像恢复与大文件处理 ([#790](https://github.com/xiangnan0811/xirang/issues/790)) ([d5845ed](https://github.com/xiangnan0811/xirang/commit/d5845ed6d79957950432f3f540c3109f4c475cf0))
 
 ## [0.77.1](https://github.com/xiangnan0811/xirang/compare/v0.77.0...v0.77.1) (2026-12-09)
 
