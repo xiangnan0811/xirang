@@ -65,7 +65,7 @@ func (runtime *Runtime) FeatureLive() (bool, error) {
 		return false, fmt.Errorf("%w: backup asset runtime unavailable", backupasset.ErrInvalidState)
 	}
 	live, err := featureLive(runtime.foundation, runtime.enablement)
-	if runtime.featureTransitionFenced.Load() {
+	if runtime.featureTransitionFenced.Load() || runtime.startupInventoryUnobserved.Load() {
 		live = false
 	}
 	observeFeatureGates(runtime, live && err == nil)
@@ -165,23 +165,61 @@ func backupAssetFoundationValues(svc *settings.Service) map[string]string {
 	return values
 }
 
+func (runtime *Runtime) acquireGAGate(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	runtime.gaGateOnce.Do(func() { runtime.gaGate = make(chan struct{}, 1) })
+	select {
+	case runtime.gaGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-runtime.gaGate
+			return nil, err
+		}
+		return func() { <-runtime.gaGate }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (runtime *Runtime) RunInventory(ctx context.Context) (ga.AdminReport, error) {
 	if runtime == nil || runtime.inventory == nil || runtime.enablement == nil || runtime.featureTransitionFenced.Load() {
 		return ga.AdminReport{}, fmt.Errorf("%w: backup asset GA runtime unavailable", backupasset.ErrInvalidState)
 	}
+	release, err := runtime.acquireGAGate(ctx)
+	if err != nil {
+		return ga.AdminReport{}, err
+	}
+	defer release()
 	document, err := runtime.inventory.DryRun(ctx)
 	if err != nil {
+		runtime.startupInventoryUnobserved.Store(true)
 		ga.ObserveInventory(runtime.gaMetrics, ga.InventoryDocument{}, ga.InventoryResultFailed)
 		return ga.AdminReport{}, err
 	}
 	snapshot, err := runtime.enablement.CurrentReadiness(ctx)
 	if err != nil {
+		runtime.startupInventoryUnobserved.Store(true)
 		ga.ObserveInventory(runtime.gaMetrics, document, ga.InventoryResultFailed)
 		return ga.AdminReport{}, err
 	}
 	if err := runtime.inventory.MaterializeReadiness(ctx, snapshot); err != nil {
+		runtime.startupInventoryUnobserved.Store(true)
 		ga.ObserveInventory(runtime.gaMetrics, document, ga.InventoryResultFailed)
 		return ga.AdminReport{}, err
+	}
+	if snapshot.InventoryComplete && snapshot.InventoryDigest == document.Digest && snapshot.Class == document.Class {
+		runtime.startupInventoryUnobserved.Store(false)
+	} else {
+		runtime.startupInventoryUnobserved.Store(true)
+	}
+	if runtime.startupInventoryUnobserved.Load() {
+		snapshot.Status = ga.ReadinessBlocked
+		snapshot.InventoryComplete = false
+		snapshot.AcknowledgedDigest = ""
 	}
 	ga.ObserveInventory(runtime.gaMetrics, document, ga.InventoryResultComplete)
 	ga.ObserveReadiness(runtime.gaMetrics, snapshot)
@@ -203,6 +241,11 @@ func (runtime *Runtime) Readiness(ctx context.Context) (ga.AdminReport, error) {
 			return ga.AdminReport{}, err
 		}
 	}
+	if runtime.startupInventoryUnobserved.Load() {
+		snapshot.Status = ga.ReadinessBlocked
+		snapshot.InventoryComplete = false
+		snapshot.AcknowledgedDigest = ""
+	}
 	if document.Digest != "" {
 		ga.ObserveInventory(runtime.gaMetrics, document, ga.InventoryResultComplete)
 	}
@@ -213,6 +256,14 @@ func (runtime *Runtime) Readiness(ctx context.Context) (ga.AdminReport, error) {
 func (runtime *Runtime) Acknowledge(ctx context.Context, actorID uint, digest string) (ga.AdminReport, error) {
 	if runtime == nil || runtime.inventory == nil || runtime.enablement == nil || runtime.featureTransitionFenced.Load() {
 		return ga.AdminReport{}, fmt.Errorf("%w: backup asset GA runtime unavailable", backupasset.ErrInvalidState)
+	}
+	release, err := runtime.acquireGAGate(ctx)
+	if err != nil {
+		return ga.AdminReport{}, err
+	}
+	defer release()
+	if runtime.startupInventoryUnobserved.Load() {
+		return ga.AdminReport{}, fmt.Errorf("%w: startup inventory observation unavailable", ga.ErrEnablementBlocked)
 	}
 	if err := runtime.inventory.Acknowledge(ctx, actorID, digest); err != nil {
 		return ga.AdminReport{}, err

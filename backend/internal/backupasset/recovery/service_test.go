@@ -8255,7 +8255,7 @@ func TestRecoveryReconcileDowngradeReadinessRequiresFreshAllRootsClear(t *testin
 				context.Background(), RecoveryDowngradeReconciliationRequest{AdmissionGeneration: generation},
 			)
 			if reconcileErr != nil || result.State != RecoveryReconciliationClear ||
-				!result.Complete || result.NextCursor != "" || len(result.Findings) != 0 {
+				!result.Complete || !result.AdmissionReady || result.NextCursor != "" || len(result.Findings) != 0 {
 				t.Fatalf("fresh downgrade call %d result=%+v err=%v", call+1, result, reconcileErr)
 			}
 			wantPasses := (call + 1) * 3
@@ -8299,7 +8299,7 @@ func TestRecoveryReconcileDowngradeReadinessRequiresFreshAllRootsClear(t *testin
 				AdmissionGeneration: "r65-bounded-admission-generation",
 			},
 		)
-		if err != nil || result.State != RecoveryReconciliationBlocked || result.Complete ||
+		if err != nil || result.State != RecoveryReconciliationBlocked || result.Complete || result.AdmissionReady ||
 			result.Counts.ScanIncomplete != 1 || calls != 16 ||
 			len(fixture.audit.inputs) != 16 || len(fixture.findings.alerts) != 16 {
 			t.Fatalf("bounded pagination result=%+v err=%v calls=%d audit=%d alerts=%d",
@@ -8409,7 +8409,7 @@ func TestRecoveryReconcileDowngradeReadinessRequiresFreshAllRootsClear(t *testin
 			t.Fatal(err)
 		}
 		result, err := fixture.service.ReconcileDowngradeReadiness(context.Background(), RecoveryDowngradeReconciliationRequest{AdmissionGeneration: "scoped-startup-generation"})
-		if err != nil || result.State != RecoveryReconciliationBlocked || result.Complete || len(fixture.target.permits) != 0 {
+		if err != nil || result.State != RecoveryReconciliationBlocked || result.Complete || !result.AdmissionReady || len(fixture.target.permits) != 0 {
 			t.Fatalf("scoped startup result=%+v err=%v", result, err)
 		}
 	})
@@ -8474,10 +8474,10 @@ func TestRecoveryReconcileDowngradeReadinessRequiresFreshAllRootsClear(t *testin
 					},
 				)
 				if test.err != nil {
-					if !errors.Is(err, ErrRecoveryReconciliationUnavailable) || result.State == RecoveryReconciliationClear {
+					if !errors.Is(err, ErrRecoveryReconciliationUnavailable) || result.State == RecoveryReconciliationClear || result.AdmissionReady {
 						t.Fatalf("unavailable root result=%+v err=%v", result, err)
 					}
-				} else if err != nil || result.State != RecoveryReconciliationBlocked {
+				} else if err != nil || result.State != RecoveryReconciliationBlocked || result.AdmissionReady {
 					t.Fatalf("blocked root result=%+v err=%v", result, err)
 				}
 				if len(fixture.target.permits) != 1 {

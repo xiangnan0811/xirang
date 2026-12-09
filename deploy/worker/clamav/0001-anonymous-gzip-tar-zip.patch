@@ -1,0 +1,417 @@
+--- a/libclamav/scanners.c
++++ b/libclamav/scanners.c
+@@ -55,6 +55,7 @@
+ 
+ #include "clamav_rust.h"
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "others.h"
+ #include "dconf.h"
+ #include "scanners.h"
+@@ -1074,7 +1075,7 @@
+     size_t outsize = 0;
+     int bytes;
+     fmap_t *map = ctx->fmap;
+-    char *tmpname;
++    cli_anon_scratch scratch;
+     gzFile gz;
+ 
+     ret = fmap_fd(map);
+@@ -1089,46 +1090,28 @@
+         return CL_EOPEN;
+     }
+ 
+-    if ((ret = cli_gentempfd(ctx->sub_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
++    if ((ret = cli_anon_scratch_create(&scratch, "clamav-gzip")) != CL_SUCCESS) {
+         cli_dbgmsg("GZip: Can't generate temporary file.\n");
+         gzclose(gz);
+-        close(fd);
+         return ret;
+     }
++    fd = scratch.fd;
+ 
+     while ((bytes = gzread(gz, buff, FILEBUFF)) > 0) {
+         outsize += bytes;
+         if (cli_checklimits("GZip", ctx, outsize, 0, 0) != CL_CLEAN)
+             break;
+         if (cli_writen(fd, buff, (size_t)bytes) != (size_t)bytes) {
+-            close(fd);
++            cli_anon_scratch_close(&scratch);
+             gzclose(gz);
+-            if (cli_unlink(tmpname)) {
+-                free(tmpname);
+-                return CL_EUNLINK;
+-            }
+-            free(tmpname);
+             return CL_EWRITE;
+         }
+     }
+ 
+     gzclose(gz);
+ 
+-    if (CL_SUCCESS != (ret = cli_magic_scan_desc(fd, tmpname, ctx, NULL, LAYER_ATTRIBUTES_NONE))) {
+-        close(fd);
+-        if (!ctx->engine->keeptmp) {
+-            (void)cli_unlink(tmpname);
+-        }
+-        free(tmpname);
+-        return ret;
+-    }
+-    close(fd);
+-    if (!ctx->engine->keeptmp) {
+-        if (cli_unlink(tmpname)) {
+-            ret = CL_EUNLINK;
+-        }
+-    }
+-    free(tmpname);
++    ret = cli_magic_scan_desc(fd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++    cli_anon_scratch_close(&scratch);
+     return ret;
+ }
+ 
+@@ -1137,7 +1120,7 @@
+     int fd;
+     cl_error_t ret = CL_CLEAN;
+     unsigned char buff[FILEBUFF];
+-    char *tmpname;
++    cli_anon_scratch scratch;
+     z_stream z;
+     size_t at = 0, outsize = 0;
+     fmap_t *map = ctx->fmap;
+@@ -1150,23 +1133,19 @@
+         return cli_scangzip_with_zib_from_the_80s(ctx, buff);
+     }
+ 
+-    if ((ret = cli_gentempfd(ctx->sub_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
++    if ((ret = cli_anon_scratch_create(&scratch, "clamav-gzip")) != CL_SUCCESS) {
+         cli_dbgmsg("GZip: Can't generate temporary file.\n");
+         inflateEnd(&z);
+         return ret;
+     }
++    fd = scratch.fd;
+ 
+     while (at < map->len) {
+         unsigned int bytes = MIN(map->len - at, map->pgsz);
+         if (!(z.next_in = (void *)fmap_need_off_once(map, at, bytes))) {
+             cli_dbgmsg("GZip: Can't read %u bytes @ %lu.\n", bytes, (long unsigned)at);
+             inflateEnd(&z);
+-            close(fd);
+-            if (cli_unlink(tmpname)) {
+-                free(tmpname);
+-                return CL_EUNLINK;
+-            }
+-            free(tmpname);
++            cli_anon_scratch_close(&scratch);
+             return CL_EREAD;
+         }
+         at += bytes;
+@@ -1188,12 +1167,7 @@
+             }
+             if (cli_writen(fd, buff, sizeof(buff) - z.avail_out) == (size_t)-1) {
+                 inflateEnd(&z);
+-                close(fd);
+-                if (cli_unlink(tmpname)) {
+-                    free(tmpname);
+-                    return CL_EUNLINK;
+-                }
+-                free(tmpname);
++                cli_anon_scratch_close(&scratch);
+                 return CL_EWRITE;
+             }
+             outsize += sizeof(buff) - z.avail_out;
+@@ -1214,22 +1188,8 @@
+ 
+     inflateEnd(&z);
+ 
+-    if (CL_SUCCESS != (ret = cli_magic_scan_desc(fd, tmpname, ctx, NULL, LAYER_ATTRIBUTES_NONE))) {
+-        close(fd);
+-        if (!ctx->engine->keeptmp) {
+-            if (cli_unlink(tmpname)) {
+-                free(tmpname);
+-                return CL_EUNLINK;
+-            }
+-        }
+-        free(tmpname);
+-        return ret;
+-    }
+-    close(fd);
+-    if (!ctx->engine->keeptmp)
+-        if (cli_unlink(tmpname))
+-            ret = CL_EUNLINK;
+-    free(tmpname);
++    ret = cli_magic_scan_desc(fd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++    cli_anon_scratch_close(&scratch);
+ 
+     return ret;
+ }
+--- a/libclamav/unzip.c
++++ b/libclamav/unzip.c
+@@ -45,6 +45,7 @@
+ #include "explode.h"
+ #include "others.h"
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "scanners.h"
+ #include "matcher.h"
+ #include "fmap.h"
+@@ -118,29 +119,16 @@
+     bool decrypted)
+ {
+     char obuf[BUFSIZ] = {0};
+-    char *tempfile    = NULL;
++    cli_anon_scratch scratch;
+     int out_file, ret = CL_CLEAN;
+     int res        = 1;
+     size_t written = 0;
+ 
+-    if (tmpd) {
+-        if (ctx->engine->keeptmp && (NULL != original_filename)) {
+-            if (!(tempfile = cli_gentemp_with_prefix(tmpd, original_filename))) return CL_EMEM;
+-        } else {
+-            if (!(tempfile = cli_gentemp(tmpd))) return CL_EMEM;
+-        }
+-    } else {
+-        if (ctx->engine->keeptmp && (NULL != original_filename)) {
+-            if (!(tempfile = cli_gentemp_with_prefix(ctx->sub_tmpdir, original_filename))) return CL_EMEM;
+-        } else {
+-            if (!(tempfile = cli_gentemp(ctx->sub_tmpdir))) return CL_EMEM;
+-        }
+-    }
+-    if ((out_file = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) == -1) {
+-        cli_warnmsg("cli_unzip: failed to create temporary file %s\n", tempfile);
+-        free(tempfile);
++    if (cli_anon_scratch_create(&scratch, "clamav-zip") != CL_SUCCESS) {
++        cli_warnmsg("cli_unzip: failed to create temporary file\n");
+         return CL_ETMPFILE;
+     }
++    out_file = scratch.fd;
+     switch (method) {
+         case ALG_STORED:
+             if (csize < usize) {
+@@ -344,25 +332,18 @@
+ 
+     if (!res) {
+         (*num_files_unzipped)++;
+-        cli_dbgmsg("cli_unzip: extracted to %s\n", tempfile);
++        cli_dbgmsg("cli_unzip: extracted to anonymous file\n");
+         if (lseek(out_file, 0, SEEK_SET) == -1) {
+             cli_dbgmsg("cli_unzip: call to lseek() failed\n");
+-            free(tempfile);
+-            close(out_file);
++            cli_anon_scratch_close(&scratch);
+             return CL_ESEEK;
+         }
+-        ret = zcb(out_file, tempfile, ctx, original_filename, decrypted);
+-        close(out_file);
+-        if (!ctx->engine->keeptmp)
+-            if (cli_unlink(tempfile)) ret = CL_EUNLINK;
+-        free(tempfile);
++        ret = zcb(out_file, scratch.path, ctx, original_filename, decrypted);
++        cli_anon_scratch_close(&scratch);
+         return ret;
+     }
+ 
+-    close(out_file);
+-    if (!ctx->engine->keeptmp)
+-        if (cli_unlink(tempfile)) ret = CL_EUNLINK;
+-    free(tempfile);
++    cli_anon_scratch_close(&scratch);
+     cli_dbgmsg("cli_unzip: extraction failed\n");
+     return ret;
+ }
+@@ -491,8 +472,8 @@
+         }
+ 
+         if (v) {
+-            char name[1024], obuf[BUFSIZ];
+-            char *tempfile = name;
++            char obuf[BUFSIZ];
++            cli_anon_scratch scratch;
+             size_t written = 0, total = 0;
+             fmap_t *dcypt_map;
+             const uint8_t *dcypt_zip;
+@@ -500,18 +481,11 @@
+ 
+             cli_dbgmsg("cli_unzip: decrypt - password [%s] matches\n", password->name);
+ 
+-            /* output decrypted data to tempfile */
+-            if (tmpd) {
+-                snprintf(name, sizeof(name), "%s" PATHSEP "zip.decrypt.%03u", tmpd, *num_files_unzipped);
+-                name[sizeof(name) - 1] = '\0';
+-            } else {
+-                if (!(tempfile = cli_gentemp_with_prefix(ctx->sub_tmpdir, "zip-decrypt"))) return CL_EMEM;
+-            }
+-            if ((out_file = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) == -1) {
+-                cli_warnmsg("cli_unzip: decrypt - failed to create temporary file %s\n", tempfile);
+-                if (!tmpd) free(tempfile);
++            if (cli_anon_scratch_create(&scratch, "clamav-zip-decrypt") != CL_SUCCESS) {
++                cli_warnmsg("cli_unzip: decrypt - failed to create temporary file\n");
+                 return CL_ETMPFILE;
+             }
++            out_file = scratch.fd;
+ 
+             for (i = 12; i < csize; i++) {
+                 obuf[written] = src[i] ^ zdecryptbyte(key);
+@@ -536,17 +510,17 @@
+                 written = 0;
+             }
+ 
+-            cli_dbgmsg("cli_unzip: decrypt - decrypted %zu bytes to %s\n", total, tempfile);
++            cli_dbgmsg("cli_unzip: decrypt - decrypted %zu bytes to anonymous file\n", total);
+ 
+             /* decrypt data to new fmap -> buffer */
+             if (!(dcypt_map = fmap(out_file, 0, total, NULL))) {
+-                cli_warnmsg("cli_unzip: decrypt - failed to create fmap on decrypted file %s\n", tempfile);
++                cli_warnmsg("cli_unzip: decrypt - failed to create fmap on decrypted file\n");
+                 ret = CL_EMAP;
+                 goto zd_clean;
+             }
+ 
+             if (!(dcypt_zip = fmap_need_off_once(dcypt_map, 0, total))) {
+-                cli_warnmsg("cli_unzip: decrypt - failed to acquire buffer on decrypted file %s\n", tempfile);
++                cli_warnmsg("cli_unzip: decrypt - failed to acquire buffer on decrypted file\n");
+                 funmap(dcypt_map);
+                 ret = CL_EREAD;
+                 goto zd_clean;
+@@ -559,13 +533,7 @@
+             /* clean-up and return */
+             funmap(dcypt_map);
+         zd_clean:
+-            close(out_file);
+-            if (!ctx->engine->keeptmp)
+-                if (cli_unlink(tempfile)) {
+-                    if (!tmpd) free(tempfile);
+-                    return CL_EUNLINK;
+-                }
+-            if (!tmpd) free(tempfile);
++            cli_anon_scratch_close(&scratch);
+             return ret;
+         }
+ 
+--- a/libclamav/untar.c
++++ b/libclamav/untar.c
+@@ -41,6 +41,7 @@
+ #endif
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "others.h"
+ #include "untar.h"
+ #include "mbox.h"
+@@ -133,7 +134,7 @@
+     int last_header_bad = 0;
+     int limitnear       = 0;
+     unsigned int files  = 0;
+-    char fullname[PATH_MAX + 1];
++    cli_anon_scratch scratch;
+     char name[101];
+     size_t pos      = 0;
+     size_t currsize = 0;
+@@ -157,7 +158,7 @@
+ 
+         if (!block) {
+             if (fout >= 0)
+-                close(fout);
++                cli_anon_scratch_close(&scratch);
+             cli_errmsg("cli_untar: block read error\n");
+             return CL_EREAD;
+         }
+@@ -172,13 +173,8 @@
+ 
+             if (fout >= 0) {
+                 lseek(fout, 0, SEEK_SET);
+-                ret = cli_magic_scan_desc(fout, fullname, ctx, name, LAYER_ATTRIBUTES_NONE);
+-                close(fout);
+-                if (!ctx->engine->keeptmp) {
+-                    if (cli_unlink(fullname)) {
+-                        return CL_EUNLINK;
+-                    }
+-                }
++                ret = cli_magic_scan_desc(fout, scratch.path, ctx, name, LAYER_ATTRIBUTES_NONE);
++                cli_anon_scratch_close(&scratch);
+                 if (ret != CL_SUCCESS) {
+                     return ret;
+                 }
+@@ -306,17 +302,14 @@
+                 return CL_VIRUS;
+             }
+ 
+-            snprintf(fullname, sizeof(fullname) - 1, "%s" PATHSEP "tar%02u", dir, files);
+-            fullname[sizeof(fullname) - 1] = '\0';
+-            fout                           = open(fullname, O_RDWR | O_CREAT | O_EXCL | O_TRUNC | O_BINARY, 0600);
+-
+-            if (fout < 0) {
++            if (cli_anon_scratch_create(&scratch, "clamav-tar") != CL_SUCCESS) {
+                 char err[128];
+-                cli_errmsg("cli_untar: Can't create temporary file %s: %s\n", fullname, cli_strerror(errno, err, sizeof(err)));
++                cli_errmsg("cli_untar: Can't create temporary file: %s\n", cli_strerror(errno, err, sizeof(err)));
+                 return CL_ETMPFILE;
+             }
++            fout = scratch.fd;
+ 
+-            cli_dbgmsg("cli_untar: extracting to %s\n", fullname);
++            cli_dbgmsg("cli_untar: extracting to %s\n", scratch.path);
+ 
+             in_block = 1;
+         } else { /* write or continue writing file contents */
+@@ -343,8 +336,8 @@
+ 
+                 if (nwritten != nbytes) {
+                     cli_errmsg("cli_untar: only wrote %zu bytes to file %s (out of disc space?): %s\n",
+-                               nwritten, fullname, cli_strerror(errno, err, sizeof(err)));
+-                    close(fout);
++                               nwritten, scratch.path, cli_strerror(errno, err, sizeof(err)));
++                    cli_anon_scratch_close(&scratch);
+                     return CL_EWRITE;
+                 }
+             }
+@@ -365,13 +358,8 @@
+     }
+     if (fout >= 0) {
+         lseek(fout, 0, SEEK_SET);
+-        ret = cli_magic_scan_desc(fout, fullname, ctx, name, LAYER_ATTRIBUTES_NONE);
+-        close(fout);
+-        if (!ctx->engine->keeptmp) {
+-            if (cli_unlink(fullname)) {
+-                return CL_EUNLINK;
+-            }
+-        }
++        ret = cli_magic_scan_desc(fout, scratch.path, ctx, name, LAYER_ATTRIBUTES_NONE);
++        cli_anon_scratch_close(&scratch);
+         if (ret != CL_SUCCESS) {
+             return ret;
+         }
+--- /dev/null
++++ b/libclamav/xirang_scratch.h
+@@ -0,0 +1,31 @@
++#ifndef XIRANG_SCRATCH_H
++#define XIRANG_SCRATCH_H
++
++#include <linux/memfd.h>
++#include <stdio.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include "clamav.h"
++
++typedef struct {
++    int fd;
++    char path[64];
++} cli_anon_scratch;
++
++static inline cl_error_t cli_anon_scratch_create(cli_anon_scratch *scratch, const char *label)
++{
++    scratch->fd = syscall(SYS_memfd_create, label, MFD_CLOEXEC);
++    if (scratch->fd < 0)
++        return CL_ETMPFILE;
++    snprintf(scratch->path, sizeof(scratch->path), "/proc/self/fd/%d", scratch->fd);
++    return CL_SUCCESS;
++}
++
++static inline void cli_anon_scratch_close(cli_anon_scratch *scratch)
++{
++    close(scratch->fd);
++    scratch->fd = -1;
++}
++
++#endif

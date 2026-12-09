@@ -24,6 +24,9 @@ export interface GaReadinessPanelProps {
 const TARGET_ID = "backup-assets-ga";
 
 function canEnable(snapshot: BackupGaReadiness): boolean {
+  if (snapshot.canEnable !== undefined) {
+    return snapshot.canEnable;
+  }
   return (
     (snapshot.class === "fresh" && snapshot.status === "ready") ||
     snapshot.status === "acknowledged"
@@ -203,7 +206,7 @@ export function GaReadinessPanel({ token, role, api }: GaReadinessPanelProps) {
           >
             {t("backupAssets.ga.runInventory")}
           </Button>
-          {snapshot.class === "existing" && snapshot.status !== "acknowledged" ? (
+          {snapshot.class === "existing" && snapshot.status !== "acknowledged" && snapshot.canEnable !== true ? (
             <Button
               type="button"
               size="sm"

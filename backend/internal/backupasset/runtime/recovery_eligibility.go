@@ -238,7 +238,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 	if err := ctx.Err(); err != nil {
 		return recovery.RecoveryPlanSecurityEvidence{}, err
 	}
-	if adapter == nil || adapter.runtime == nil || adapter.runtime.db == nil ||
+	if adapter == nil || adapter.runtime == nil || !adapter.runtime.bundledScannerAvailable() || adapter.runtime.db == nil ||
 		adapter.runtime.authorize == nil || adapter.runtime.now == nil ||
 		request.RequesterID == 0 || request.Selection.Validate() != nil || request.MaxItems <= 0 ||
 		request.MaxBytes < 0 || len(request.Selection.AssetRefs) == 0 || len(request.Selection.AssetRefs) > request.MaxItems {
@@ -418,7 +418,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryEligibi
 	if err := ctx.Err(); err != nil {
 		return recovery.RecoveryEligibilitySecurityObservation{}, err
 	}
-	if adapter == nil || adapter.runtime == nil || adapter.runtime.db == nil ||
+	if adapter == nil || adapter.runtime == nil || !adapter.runtime.bundledScannerAvailable() || adapter.runtime.db == nil ||
 		adapter.runtime.authorize == nil || adapter.runtime.now == nil {
 		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityUnavailable()
 	}
@@ -520,7 +520,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) RevalidateRecoveryElig
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if adapter == nil || adapter.runtime == nil || tx == nil || !observation.Complete ||
+	if adapter == nil || adapter.runtime == nil || !adapter.runtime.bundledScannerAvailable() || tx == nil || !observation.Complete ||
 		observation.PolicyRevision != binding.SecurityPolicyRevision ||
 		observation.FindingSetDigest != binding.SecurityFindingSetDigest || observation.ObservedAt.IsZero() ||
 		!managedRecoveryEligibilitySecurityDecisionMatches(binding.SecurityDecision, observation.Disposition) {
@@ -642,7 +642,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) loadManagedRecoveryEli
 		publication.SecurityPolicyRevision != processingSecurityPolicyRevision {
 		return nil, "", managedRecoveryEligibilityDependencyError(ctx, err)
 	}
-	bundleFingerprint, err := activeUpdaterFingerprintDB(ctx, tx, lock)
+	bundleFingerprint, err := adapter.runtime.activeProcessingFingerprintTx(ctx, tx, lock)
 	if err != nil || bundleFingerprint == "" {
 		return nil, "", managedRecoveryEligibilityDependencyError(ctx, err)
 	}

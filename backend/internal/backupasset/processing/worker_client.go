@@ -35,6 +35,8 @@ import (
 
 var ErrWorkerTemporarilyUnavailable = errors.New("worker protocol service temporarily unavailable")
 
+var errWorkerSessionClosed = errors.New("bundled worker session closed")
+
 type WorkerClientConfig struct {
 	LocalSocketPath      string
 	RemoteEndpoint       string
@@ -61,21 +63,10 @@ func NewWorkerClient(config WorkerClientConfig) (*WorkerClient, error) {
 	if (local == "") == (remote == "") {
 		return nil, ErrWorkerTransportUnsafe
 	}
-	if config.JSONMaxBytes == 0 {
-		config.JSONMaxBytes = 64 << 10
-	}
-	if config.InputMaxBytes == 0 {
-		config.InputMaxBytes = 16 << 20
-	}
-	if config.ArtifactMaxBytes == 0 {
-		config.ArtifactMaxBytes = 64 << 20
-	}
-	if config.RequestTimeout == 0 {
-		config.RequestTimeout = 30 * time.Second
-	}
-	if config.JSONMaxBytes <= 0 || config.JSONMaxBytes > 64<<10 || config.InputMaxBytes <= 0 || config.ArtifactMaxBytes <= 0 ||
-		config.RequestTimeout <= 0 || config.RequestTimeout > 2*time.Minute {
-		return nil, ErrWorkerTransportUnsafe
+	var err error
+	config, err = normalizeWorkerClientConfig(config)
+	if err != nil {
+		return nil, err
 	}
 
 	transport := &http.Transport{
@@ -108,6 +99,26 @@ func NewWorkerClient(config WorkerClientConfig) (*WorkerClient, error) {
 	}
 	client.artifactMaxBytes = config.ArtifactMaxBytes
 	return client, nil
+}
+
+func normalizeWorkerClientConfig(config WorkerClientConfig) (WorkerClientConfig, error) {
+	if config.JSONMaxBytes == 0 {
+		config.JSONMaxBytes = 64 << 10
+	}
+	if config.InputMaxBytes == 0 {
+		config.InputMaxBytes = 16 << 20
+	}
+	if config.ArtifactMaxBytes == 0 {
+		config.ArtifactMaxBytes = 64 << 20
+	}
+	if config.RequestTimeout == 0 {
+		config.RequestTimeout = 30 * time.Second
+	}
+	if config.JSONMaxBytes <= 0 || config.JSONMaxBytes > 64<<10 || config.InputMaxBytes <= 0 || config.ArtifactMaxBytes <= 0 ||
+		config.RequestTimeout <= 0 || config.RequestTimeout > 2*time.Minute {
+		return config, ErrWorkerTransportUnsafe
+	}
+	return config, nil
 }
 
 func workerRemoteClientTLS(config WorkerClientConfig) (string, *tls.Config, error) {
@@ -246,6 +257,12 @@ func (client *WorkerClient) ReadInput(ctx context.Context, requestBody WorkerInp
 	request.Header.Set("Accept", "application/octet-stream")
 	response, err := client.httpClient.Do(request)
 	if err != nil {
+		if errors.Is(err, errWorkerSessionClosed) {
+			return nil, errWorkerSessionClosed
+		}
+		if client.isBundled() {
+			return nil, ErrWorkerTemporarilyUnavailable
+		}
 		return nil, ErrProtocolInvalid
 	}
 	if response.StatusCode != http.StatusOK {
@@ -285,6 +302,9 @@ func (client *WorkerClient) ActivateSink(ctx context.Context, request WorkerSink
 
 func (client *WorkerClient) UploadArtifact(ctx context.Context, requestBody WorkerUploadArtifactRequest, content io.Reader) (UploadedArtifact, error) {
 	if client == nil || client.httpClient == nil || ctx == nil || content == nil || !lowerHex(requestBody.SessionID, 32) {
+		return UploadedArtifact{}, ErrProtocolInvalid
+	}
+	if requestBody.Artifact.PlaintextSize < 0 || requestBody.Artifact.PlaintextSize > client.artifactMaxBytes {
 		return UploadedArtifact{}, ErrProtocolInvalid
 	}
 	metadata, err := json.Marshal(requestBody)
@@ -335,11 +355,25 @@ func (client *WorkerClient) UploadArtifact(ctx context.Context, requestBody Work
 	request.Header.Set("Content-Type", parts.FormDataContentType())
 	request.Header.Set("Accept", "application/json")
 	response, requestErr := client.httpClient.Do(request)
+	if requestErr != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+		_ = reader.Close()
+	}
 	writeErr := <-writeResult
-	if requestErr != nil || writeErr != nil {
+	if requestErr != nil {
 		if response != nil {
 			_ = response.Body.Close()
 		}
+		if errors.Is(requestErr, errWorkerSessionClosed) {
+			return UploadedArtifact{}, errWorkerSessionClosed
+		}
+		return UploadedArtifact{}, ErrWorkerTemporarilyUnavailable
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		defer func() { _ = response.Body.Close() }()
+		return UploadedArtifact{}, client.decodeErrorResponse(response)
+	}
+	if writeErr != nil {
+		_ = response.Body.Close()
 		if errors.Is(writeErr, ErrProtocolInvalid) {
 			return UploadedArtifact{}, ErrProtocolInvalid
 		}
@@ -391,6 +425,9 @@ func (client *WorkerClient) postJSON(ctx context.Context, path string, requestBo
 	request.Header.Set("Accept", "application/json")
 	response, err := client.httpClient.Do(request)
 	if err != nil {
+		if errors.Is(err, errWorkerSessionClosed) {
+			return errWorkerSessionClosed
+		}
 		return ErrWorkerTemporarilyUnavailable
 	}
 	defer func() { _ = response.Body.Close() }()
@@ -2093,10 +2130,32 @@ func (runner *WorkerRunner) Run(ctx context.Context) error {
 	if runner == nil || ctx == nil {
 		return ErrProtocolInvalid
 	}
-	if err := runner.handshake(ctx); err != nil {
-		return err
-	}
 	defer runner.client.CloseIdleConnections()
+	for {
+		err := runner.handshake(ctx)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		client, bundled := runner.client.(*WorkerClient)
+		if !bundled || !client.isBundled() || !errors.Is(err, ErrWorkerTemporarilyUnavailable) {
+			return err
+		}
+		timer := time.NewTimer(runner.config.PullBackoff)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return nil
+		case <-timer.C:
+		}
+	}
 	defer runner.drain()
 	for {
 		if err := ctx.Err(); err != nil {
@@ -2164,6 +2223,9 @@ func (runner *WorkerRunner) runOnce(ctx context.Context) error {
 		SchemaVersion: 1, WorkerID: runner.workerID, InstanceID: runner.config.InstanceID,
 	})
 	if err != nil {
+		if errors.Is(err, ErrAttemptLost) {
+			return nil
+		}
 		return err
 	}
 	capability, ok := runner.capabilities.capability(envelope.Descriptor)
@@ -2173,15 +2235,19 @@ func (runner *WorkerRunner) runOnce(ctx context.Context) error {
 			JobID: envelope.JobID, AttemptID: envelope.AttemptID, ExpectedRevision: envelope.TransitionRevision,
 			To: ProcessingFailed, ErrorCode: ProcessingErrorProtocolIncompatible,
 		})
-		if transitionErr != nil {
+		if transitionErr != nil && !errors.Is(transitionErr, ErrAttemptLost) && !errors.Is(transitionErr, ErrGrantDenied) {
 			return transitionErr
 		}
 		return nil
 	}
-	return runner.runAttempt(ctx, envelope, capability)
+	err = runner.runAttempt(ctx, envelope, capability)
+	if errors.Is(err, ErrAttemptLost) || errors.Is(err, ErrGrantDenied) {
+		return nil
+	}
+	return err
 }
 
-func (runner *WorkerRunner) runAttempt(ctx context.Context, envelope WorkerJobEnvelope, capability WorkerCapability) error {
+func (runner *WorkerRunner) runAttempt(ctx context.Context, envelope WorkerJobEnvelope, capability WorkerCapability) (attemptErr error) {
 	heartbeat, err := runner.client.Heartbeat(ctx, envelope.JobID, WorkerHeartbeatRequest{
 		SchemaVersion: 1, WorkerID: runner.workerID, InstanceID: runner.config.InstanceID, AttemptID: envelope.AttemptID,
 	})
@@ -2200,6 +2266,15 @@ func (runner *WorkerRunner) runAttempt(ctx context.Context, envelope WorkerJobEn
 		close(stopHeartbeats)
 		cancelAttempt()
 		<-heartbeatsDone
+		select {
+		case event := <-heartbeatEvents:
+			if event.err != nil {
+				attemptErr = event.err
+			} else if event.result.CancelRequested && ctx.Err() == nil {
+				attemptErr = runner.cancelAttempt(ctx, envelope, event.result.TransitionRevision, event.result.CancelReason)
+			}
+		default:
+		}
 	}()
 
 	input, err := runner.client.ActivateInput(attemptCtx, WorkerInputActivateRequest{
@@ -2238,7 +2313,10 @@ func (runner *WorkerRunner) runAttempt(ctx context.Context, envelope WorkerJobEn
 		Parameters: envelope.Descriptor.Parameters, EntryFingerprint: envelope.Descriptor.EntryFingerprint, Input: inputPort,
 	})
 	if err != nil {
-		return runner.handleAttemptInterruption(ctx, envelope, revision, heartbeatEvents, err)
+		if attemptCtx.Err() != nil {
+			return err
+		}
+		return runner.handleAttemptInterruption(ctx, envelope, revision, err)
 	}
 	transition, err = runner.client.Transition(attemptCtx, WorkerTransitionRequest{
 		SchemaVersion: 1, WorkerID: runner.workerID, InstanceID: runner.config.InstanceID,
@@ -2256,11 +2334,23 @@ func (runner *WorkerRunner) runAttempt(ctx context.Context, envelope WorkerJobEn
 	if err != nil {
 		return err
 	}
-	declarations := make([]ArtifactDeclaration, 0, len(artifacts))
+	if len(artifacts) == 0 || len(artifacts) > sink.MaxArtifacts {
+		return runner.failAttempt(ctx, envelope, revision, ProcessingErrorInvalidOutput)
+	}
+	maxArtifactBytes := sink.MaxArtifactBytes
+	if client, ok := runner.client.(*WorkerClient); ok {
+		maxArtifactBytes = min(maxArtifactBytes, client.artifactMaxBytes)
+	}
+	var totalBytes int64
 	for _, artifact := range artifacts {
-		if artifact.Content == nil {
+		size := artifact.Declaration.PlaintextSize
+		if artifact.Content == nil || size < 0 || size > maxArtifactBytes || size > sink.MaxTotalBytes-totalBytes {
 			return runner.failAttempt(ctx, envelope, revision, ProcessingErrorInvalidOutput)
 		}
+		totalBytes += size
+	}
+	declarations := make([]ArtifactDeclaration, 0, len(artifacts))
+	for _, artifact := range artifacts {
 		if _, err := runner.client.UploadArtifact(attemptCtx, WorkerUploadArtifactRequest{
 			SchemaVersion: 1, WorkerID: runner.workerID, InstanceID: runner.config.InstanceID,
 			SessionID: sink.SessionID, JobID: envelope.JobID, AttemptID: envelope.AttemptID, Artifact: artifact.Declaration,
@@ -2298,6 +2388,14 @@ func (runner *WorkerRunner) heartbeatLoop(
 			result, err := runner.client.Heartbeat(ctx, envelope.JobID, WorkerHeartbeatRequest{
 				SchemaVersion: 1, WorkerID: runner.workerID, InstanceID: runner.config.InstanceID, AttemptID: envelope.AttemptID,
 			})
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			if err != nil || result.CancelRequested {
 				select {
 				case events <- workerHeartbeatEvent{result: result, err: err}:
@@ -2319,18 +2417,12 @@ func (runner *WorkerRunner) handleAttemptInterruption(
 	ctx context.Context,
 	envelope WorkerJobEnvelope,
 	revision int64,
-	events <-chan workerHeartbeatEvent,
 	executionErr error,
 ) error {
-	select {
-	case event := <-events:
-		if event.err != nil {
-			return event.err
-		}
-		if event.result.CancelRequested {
-			return runner.cancelAttempt(ctx, envelope, event.result.TransitionRevision, event.result.CancelReason)
-		}
-	default:
+	if errors.Is(executionErr, ErrAttemptLost) || errors.Is(executionErr, ErrGrantDenied) ||
+		errors.Is(executionErr, ErrWorkerUnauthenticated) || errors.Is(executionErr, ErrWorkerQuarantined) ||
+		errors.Is(executionErr, errWorkerSessionClosed) || errors.Is(executionErr, ErrWorkerTemporarilyUnavailable) {
+		return executionErr
 	}
 	if ctx.Err() != nil || errors.Is(executionErr, context.Canceled) && ctx.Err() != nil {
 		return nil

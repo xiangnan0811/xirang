@@ -36,6 +36,13 @@ import (
 
 const recoveryRuntimeTransitionTimeout = 30 * time.Second
 
+// Startup and unchanged settings may publish a maintenance-only graph when
+// Processing security authority is unavailable.
+type recoveryStartupContextKey struct{}
+
+// A coordinated Foundation update can retain existing Recovery intent.
+type recoveryCarryIntentContextKey struct{}
+
 const (
 	managedRecoveryNodeRevisionDomain        = "xirang/recovery/runtime-node-revision/v1"
 	managedRecoveryCredentialRevisionDomain  = "xirang/recovery/runtime-credential-revision/v1"
@@ -380,6 +387,21 @@ func nilManagedRecoveryDependency(value any) bool {
 	}
 }
 
+type managedRecoveryRuntimeConfig struct {
+	Recovery      backupasset.RecoveryConfig
+	GlobalAllowed bool
+}
+
+type managedRecoveryRuntimeConfigContextKey struct{}
+
+func recoveryRuntimeConfigFromContext(ctx context.Context, config backupasset.RecoveryConfig) managedRecoveryRuntimeConfig {
+	if value, ok := ctx.Value(managedRecoveryRuntimeConfigContextKey{}).(managedRecoveryRuntimeConfig); ok {
+		value.Recovery = config
+		return value
+	}
+	return managedRecoveryRuntimeConfig{Recovery: config, GlobalAllowed: true}
+}
+
 type managedRecoveryRuntimeDependencies struct {
 	Build              func(context.Context, backupasset.RecoveryConfig) (*managedRecoveryGraph, error)
 	Validate           func(context.Context, backupasset.RecoveryConfig) error
@@ -391,6 +413,10 @@ type managedRecoveryRuntimeDependencies struct {
 
 type managedRecoveryGraphBuildDependencies struct {
 	DB                      *gorm.DB
+	Publication             *managedRecoveryPublication
+	SecurityReady           func(context.Context) bool
+	ScannerAvailable        func() bool
+	RegistrationResult      <-chan struct{}
 	Settings                *settings.Service
 	Now                     func() time.Time
 	Metrics                 recovery.Metrics
@@ -622,6 +648,8 @@ type managedRecoveryGraph struct {
 	downgradeReconciler    managedRecoveryDowngradeReconciler
 	reconciliationOwner    *managedRecoveryReconciliationOwner
 	reconciliationState    recovery.RecoveryReconciliationState
+	reconciliationReady    atomic.Bool
+	admissionCheck         func() bool
 	rsyncRestorePort       *managedRecoveryRsyncRestorePort
 
 	workerCoordinatorSourceResolver provider.RsyncRestoreSourceResolver
@@ -732,22 +760,28 @@ func (facade *managedRecoveryAPIFacade) RequestResultCleanup(
 }
 
 type managedRecoveryReconciliationOwner struct {
-	reconciler managedRecoveryDowngradeReconciler
-	generation string
-	cadence    time.Duration
-	newTimer   func(time.Duration) managedRecoveryTimer
-	record     func(recovery.RecoveryReconciliationState)
+	reconciler         managedRecoveryDowngradeReconciler
+	generation         string
+	cadence            time.Duration
+	newTimer           func(time.Duration) managedRecoveryTimer
+	record             func(recovery.RecoveryReconciliationState)
+	securityReady      func(context.Context) bool
+	recordAdmission    func(context.Context, bool)
+	registrationResult <-chan struct{}
 
 	mu      sync.Mutex
 	running bool
 }
 
 type managedRecoveryReconciliationOwnerDependencies struct {
-	Reconciler managedRecoveryDowngradeReconciler
-	Generation string
-	Cadence    time.Duration
-	NewTimer   func(time.Duration) managedRecoveryTimer
-	Record     func(recovery.RecoveryReconciliationState)
+	Reconciler         managedRecoveryDowngradeReconciler
+	Generation         string
+	Cadence            time.Duration
+	NewTimer           func(time.Duration) managedRecoveryTimer
+	Record             func(recovery.RecoveryReconciliationState)
+	SecurityReady      func(context.Context) bool
+	RecordAdmission    func(context.Context, bool)
+	RegistrationResult <-chan struct{}
 }
 
 func newManagedRecoveryReconciliationOwner(
@@ -766,6 +800,8 @@ func newManagedRecoveryReconciliationOwner(
 	return &managedRecoveryReconciliationOwner{
 		reconciler: dependencies.Reconciler, generation: dependencies.Generation,
 		cadence: dependencies.Cadence, newTimer: dependencies.NewTimer, record: dependencies.Record,
+		recordAdmission: dependencies.RecordAdmission, registrationResult: dependencies.RegistrationResult,
+		securityReady: dependencies.SecurityReady,
 	}, nil
 }
 
@@ -782,6 +818,7 @@ func (owner *managedRecoveryReconciliationOwner) Run(ctx context.Context) {
 	}
 	defer timer.Stop()
 
+	registrationResult := owner.registrationResult
 	for {
 		if !owner.runPass(ctx) {
 			return
@@ -791,11 +828,14 @@ func (owner *managedRecoveryReconciliationOwner) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.Chan():
+		case <-registrationResult:
+			registrationResult = nil
 		}
 	}
 }
 
 func (owner *managedRecoveryReconciliationOwner) runPass(ctx context.Context) bool {
+	readyAtStart := owner.securityReady == nil || owner.securityReady(ctx)
 	result, err := owner.reconciler.ReconcileDowngradeReadiness(
 		ctx, recovery.RecoveryDowngradeReconciliationRequest{AdmissionGeneration: owner.generation},
 	)
@@ -803,8 +843,14 @@ func (owner *managedRecoveryReconciliationOwner) runPass(ctx context.Context) bo
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return false
 		}
+		if owner.recordAdmission != nil {
+			owner.recordAdmission(ctx, false)
+		}
 		owner.record(recovery.RecoveryReconciliationBlocked)
 		return true
+	}
+	if owner.recordAdmission != nil {
+		owner.recordAdmission(ctx, result.AdmissionReady && readyAtStart)
 	}
 	owner.record(managedRecoveryReconciliationResultState(result))
 	return true
@@ -1407,6 +1453,19 @@ func buildManagedRecoveryGraph(
 		cancelJoinAttempts:  worker.CancelAndJoin,
 		fenceOwnership:      worker.FenceActiveClaims,
 	}
+	graph.admissionCheck = func() bool {
+		return graph.reconciliationReady.Load() && (dependencies.ScannerAvailable == nil || dependencies.ScannerAvailable())
+	}
+	if dependencies.Publication != nil {
+		worker.acquireAdmission = func() (func(), bool) {
+			current, release, ok := dependencies.Publication.acquireAdmission()
+			if !ok || current != graph {
+				release()
+				return func() {}, false
+			}
+			return release, true
+		}
+	}
 	graph.revokeDrainDelivery = managedRecoveryDeliveryShutdown(
 		graph, dependencies.DB, dependencies.ContentLifecycle, dependencies.Now, config.ResultDrainTimeout,
 	)
@@ -1415,6 +1474,18 @@ func buildManagedRecoveryGraph(
 		managedRecoveryReconciliationOwnerDependencies{
 			Reconciler: reconciliation, Generation: generationID, Cadence: config.CleanupCadence,
 			NewTimer: dependencies.CleanupNewTimer, Record: graph.setReconciliationState,
+			SecurityReady:      dependencies.SecurityReady,
+			RegistrationResult: dependencies.RegistrationResult,
+			RecordAdmission: func(ctx context.Context, ready bool) {
+				ready = ready && (dependencies.SecurityReady == nil || dependencies.SecurityReady(ctx))
+				if ready {
+					graph.reconciliationReady.Store(true)
+					select {
+					case worker.wake <- "":
+					default:
+					}
+				}
+			},
 		},
 	)
 	if err != nil {
@@ -1422,16 +1493,19 @@ func buildManagedRecoveryGraph(
 	}
 	graph.reconciliationOwner = reconciliationOwner
 	graph.reconcileMetadata = func(ctx context.Context) error {
-		if _, reconcileErr := workerCoordinator.ReconcilePermanentCleanupKeyLoss(ctx); reconcileErr != nil {
-			return reconcileErr
-		}
+		readyAtStart := dependencies.SecurityReady == nil || dependencies.SecurityReady(ctx)
 		result, reconcileErr := graph.downgradeReconciler.ReconcileDowngradeReadiness(
 			ctx, recovery.RecoveryDowngradeReconciliationRequest{AdmissionGeneration: generationID},
 		)
+		if errors.Is(reconcileErr, recovery.ErrRecoveryReconciliationUnavailable) {
+			graph.setReconciliationState(recovery.RecoveryReconciliationBlocked)
+			return nil
+		}
 		if reconcileErr != nil {
 			return reconcileErr
 		}
 		graph.setReconciliationState(managedRecoveryReconciliationResultState(result))
+		graph.reconciliationReady.Store(result.AdmissionReady && readyAtStart && (dependencies.SecurityReady == nil || dependencies.SecurityReady(ctx)))
 		return nil
 	}
 	graph.run = func(ctx context.Context) {
@@ -1460,10 +1534,11 @@ func buildManagedRecoveryGraph(
 }
 
 type managedRecoveryPublication struct {
-	mu     sync.Mutex
-	graph  *managedRecoveryGraph
-	active int
-	change chan struct{}
+	mu               sync.Mutex
+	graph            *managedRecoveryGraph
+	active           int
+	change           chan struct{}
+	admissionBlocked atomic.Bool
 }
 
 func newManagedRecoveryPublication() *managedRecoveryPublication {
@@ -1526,7 +1601,7 @@ func (publication *managedRecoveryPublication) acquireAdmission() (*managedRecov
 	if !ok {
 		return nil, release, false
 	}
-	if !graph.admissionEnabled {
+	if publication.admissionBlocked.Load() || !graph.admissionEnabled || (graph.admissionCheck != nil && !graph.admissionCheck()) {
 		release()
 		return nil, func() {}, false
 	}
@@ -1568,11 +1643,11 @@ func (facade *managedRecoveryAuthorizationFacade) ReplayAuthorization(
 	request recovery.RecoveryAuthorizationRequest,
 ) (recovery.RecoveryAuthorizationResult, bool, error) {
 	if facade == nil || facade.publication == nil {
-		return recovery.RecoveryAuthorizationResult{}, false, recovery.ErrRecoveryPlanUnavailable
+		return recovery.RecoveryAuthorizationResult{}, false, recovery.ErrAuthorizationUnavailable
 	}
 	graph, release, ok := facade.publication.acquireAdmission()
 	if !ok || graph.authorization == nil {
-		return recovery.RecoveryAuthorizationResult{}, false, recovery.ErrRecoveryPlanUnavailable
+		return recovery.RecoveryAuthorizationResult{}, false, recovery.ErrAuthorizationUnavailable
 	}
 	defer release()
 	result, found, err := graph.authorization.ReplayAuthorization(ctx, request)
@@ -1590,11 +1665,11 @@ func (facade *managedRecoveryAuthorizationFacade) Authorize(
 	request recovery.RecoveryAuthorizationRequest,
 ) (recovery.RecoveryAuthorizationResult, error) {
 	if facade == nil || facade.publication == nil {
-		return recovery.RecoveryAuthorizationResult{}, recovery.ErrRecoveryPlanUnavailable
+		return recovery.RecoveryAuthorizationResult{}, recovery.ErrAuthorizationUnavailable
 	}
 	graph, release, ok := facade.publication.acquireAdmission()
 	if !ok || graph.authorization == nil {
-		return recovery.RecoveryAuthorizationResult{}, recovery.ErrRecoveryPlanUnavailable
+		return recovery.RecoveryAuthorizationResult{}, recovery.ErrAuthorizationUnavailable
 	}
 	defer release()
 	result, err := graph.authorization.Authorize(ctx, request)
@@ -1720,6 +1795,7 @@ type managedRecoveryRuntime struct {
 	mu                  sync.Mutex
 	graph               *managedRecoveryGraph
 	config              backupasset.RecoveryConfig
+	runtimeConfig       managedRecoveryRuntimeConfig
 	initialized         bool
 	change              chan struct{}
 	runMu               sync.Mutex
@@ -1779,6 +1855,7 @@ func (runtime *managedRecoveryRuntime) StartupWithConfig(ctx context.Context, co
 		return nil
 	}
 	ctx = nonNilRecoveryRuntimeContext(ctx)
+	ctx = context.WithValue(ctx, recoveryStartupContextKey{}, true)
 	if err := runtime.validate(ctx, config); err != nil {
 		return fmt.Errorf("validate Recovery runtime: %w", err)
 	}
@@ -1803,6 +1880,7 @@ func (runtime *managedRecoveryRuntime) StartupWithConfig(ctx context.Context, co
 	runtime.mu.Lock()
 	runtime.graph = graph
 	runtime.config = config
+	runtime.runtimeConfig = recoveryRuntimeConfigFromContext(ctx, config)
 	runtime.initialized = true
 	runtime.signalChangedLocked()
 	runtime.mu.Unlock()
@@ -1976,6 +2054,7 @@ func (runtime *managedRecoveryRuntime) transitionWithRestore(
 	}
 	runtime.mu.Lock()
 	previousGraph, previousConfig := runtime.graph, runtime.config
+	previousRuntimeConfig := runtime.runtimeConfig
 	initialized := runtime.initialized
 	downgradeFenced := runtime.downgradeFenced
 	runtime.mu.Unlock()
@@ -1984,9 +2063,14 @@ func (runtime *managedRecoveryRuntime) transitionWithRestore(
 			return fmt.Errorf("%w: Recovery runtime has no installed current configuration", backupasset.ErrInvalidState)
 		}
 		config = previousConfig
+		ctx = context.WithValue(ctx, managedRecoveryRuntimeConfigContextKey{}, previousRuntimeConfig)
+		ctx = context.WithValue(ctx, recoveryCarryIntentContextKey{}, true)
 	}
 	if downgradeFenced {
 		return fmt.Errorf("%w: Recovery downgrade transition is fenced", backupasset.ErrInvalidState)
+	}
+	if ctx.Value(recoveryCarryIntentContextKey{}) != nil {
+		ctx = context.WithValue(ctx, recoveryStartupContextKey{}, true)
 	}
 	if err := runtime.validate(ctx, config); err != nil {
 		return fmt.Errorf("validate Recovery settings transition: %w", err)
@@ -2004,7 +2088,7 @@ func (runtime *managedRecoveryRuntime) transitionWithRestore(
 		if err != nil {
 			return runtime.restoreManagedRecoveryTransitionLocked(ctx, err, previousConfig, restorePersisted, true)
 		}
-		if err := runtime.publishPreparedGraph(candidate, config); err != nil {
+		if err := runtime.publishPreparedGraph(ctx, candidate, config); err != nil {
 			return runtime.restoreManagedRecoveryTransitionLocked(
 				ctx, errors.Join(err, discardCandidate(candidate)), previousConfig, restorePersisted, true,
 			)
@@ -2033,7 +2117,7 @@ func (runtime *managedRecoveryRuntime) transitionWithRestore(
 	if err != nil {
 		return runtime.restoreManagedRecoveryTransitionLocked(ctx, err, previousConfig, restorePersisted, true)
 	}
-	if err := runtime.publishPreparedGraph(candidate, config); err != nil {
+	if err := runtime.publishPreparedGraph(ctx, candidate, config); err != nil {
 		return runtime.restoreManagedRecoveryTransitionLocked(
 			ctx, errors.Join(err, discardCandidate(candidate)), previousConfig, restorePersisted, true,
 		)
@@ -2050,6 +2134,10 @@ func (runtime *managedRecoveryRuntime) restoreManagedRecoveryTransitionLocked(
 ) error {
 	cleanupCtx, cancelCleanup := newFeatureTransitionCleanupContext(ctx)
 	defer cancelCleanup()
+	runtime.mu.Lock()
+	previousRuntimeConfig := runtime.runtimeConfig
+	runtime.mu.Unlock()
+	cleanupCtx = context.WithValue(cleanupCtx, managedRecoveryRuntimeConfigContextKey{}, previousRuntimeConfig)
 	var restoreErr error
 	if persistMayHaveChanged {
 		restoreErr = restorePersisted(cleanupCtx)
@@ -2182,6 +2270,7 @@ func (runtime *managedRecoveryRuntime) prepareGraph(
 }
 
 func (runtime *managedRecoveryRuntime) publishPreparedGraph(
+	ctx context.Context,
 	graph *managedRecoveryGraph,
 	config backupasset.RecoveryConfig,
 ) error {
@@ -2196,6 +2285,7 @@ func (runtime *managedRecoveryRuntime) publishPreparedGraph(
 	runtime.mu.Lock()
 	runtime.graph = graph
 	runtime.config = config
+	runtime.runtimeConfig = recoveryRuntimeConfigFromContext(ctx, config)
 	runtime.initialized = true
 	runtime.signalChangedLocked()
 	runtime.mu.Unlock()
@@ -2210,7 +2300,7 @@ func (runtime *managedRecoveryRuntime) restoreManagedRecoveryGraphLocked(
 	if err != nil {
 		return err
 	}
-	if err := runtime.publishPreparedGraph(graph, config); err != nil {
+	if err := runtime.publishPreparedGraph(ctx, graph, config); err != nil {
 		return errors.Join(err, shutdownManagedRecoveryGraph(ctx, graph))
 	}
 	return nil
@@ -2885,6 +2975,8 @@ func nextManagedRecoveryRetryDelay(current, maximum time.Duration) time.Duration
 
 type managedRecoveryWorker struct {
 	coordinator       managedRecoveryWorkerCoordinator
+	maintenanceOnly   bool
+	acquireAdmission  func() (func(), bool)
 	executor          managedRecoveryClaimExecutor
 	workerID          string
 	concurrency       int
@@ -2982,6 +3074,21 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 		return
 	}
 	defer takeoverTimer.Stop()
+	if worker.maintenanceOnly {
+		for {
+			if settler, ok := worker.coordinator.(managedRecoveryGuidedExpirySettler); ok {
+				_ = settler.SettleExpiredGuidedJobs(ctx)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-worker.stop:
+				return
+			case <-takeoverTimer.Chan():
+				takeoverTimer.Reset(worker.takeoverCadence)
+			}
+		}
+	}
 	type retrySchedule struct {
 		timer managedRecoveryTimer
 		tick  <-chan time.Time
@@ -3028,18 +3135,29 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 	}
 	fillClaims := func() {
 		for claimPending && active < worker.concurrency {
+			release := func() {}
+			if worker.acquireAdmission != nil {
+				var ok bool
+				release, ok = worker.acquireAdmission()
+				if !ok {
+					return
+				}
+			}
 			claim, found, err := worker.coordinator.ClaimNext(ctx, worker.workerID)
 			if err != nil {
+				release()
 				claimPending = false
 				scheduleRetry(&claimRetry)
 				return
 			}
 			resetRetry(&claimRetry)
 			if !found {
+				release()
 				claimPending = false
 				return
 			}
 			startExecution(claim)
+			release()
 		}
 	}
 	tryTakeover := func() {
@@ -3047,8 +3165,18 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 			return
 		}
 		takeoverPending = false
+		release := func() {}
+		if worker.acquireAdmission != nil {
+			var ok bool
+			release, ok = worker.acquireAdmission()
+			if !ok {
+				takeoverTimer.Reset(worker.takeoverCadence)
+				return
+			}
+		}
 		claim, found, err := worker.coordinator.TakeoverExpired(ctx, worker.workerID)
 		if err != nil {
+			release()
 			scheduleRetry(&takeoverRetry)
 			return
 		}
@@ -3056,6 +3184,7 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 		if found {
 			startExecution(claim)
 		}
+		release()
 		takeoverTimer.Reset(worker.takeoverCadence)
 	}
 	defer func() {

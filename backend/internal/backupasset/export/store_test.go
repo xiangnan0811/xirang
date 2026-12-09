@@ -18,6 +18,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestExportStoreReservedRootIsExactAndRoleSpecific(t *testing.T) {
+	for root, forbidden := range map[string]bool{
+		"/data/.xirang-asset-runtime/export":       false,
+		"/data/.xirang-asset-runtime/derived":      true,
+		"/data/.xirang-asset-runtime":              true,
+		"/data/.xirang-asset-runtime/export/child": true,
+		"/data": true,
+	} {
+		if got := forbiddenStoreRoot(root); got != forbidden {
+			t.Errorf("forbiddenStoreRoot(%q)=%t, want %t", root, got, forbidden)
+		}
+	}
+	if _, err := OpenStore(StoreConfig{Root: "/data/.xirang-asset-runtime/other/../export"}); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("unclean reserved root accepted: %v", err)
+	}
+}
+
 func TestExportStoreStagesSealsAndPurgesOpaqueObjects(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "exports")
 	store, err := OpenStore(StoreConfig{Root: root})

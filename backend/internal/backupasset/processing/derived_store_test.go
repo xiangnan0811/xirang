@@ -27,6 +27,135 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestDerivedStoreReservedRootIsRoleSpecific(t *testing.T) {
+	for root, allowed := range map[string]bool{
+		"/data/.xirang-asset-runtime/derived":       true,
+		"/data/.xirang-asset-runtime/export":        false,
+		"/data/.xirang-asset-runtime":               false,
+		"/data/.xirang-asset-runtime/derived/child": false,
+		"/data": false,
+	} {
+		if got := safePrivateRootPath(root); got != allowed {
+			t.Errorf("safePrivateRootPath(%q)=%t, want %t", root, got, allowed)
+		}
+	}
+}
+
+func TestReservedDerivedRootPreservesOccupiedAndMissingState(t *testing.T) {
+	h := newDerivedStoreHarness(t)
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "derived")
+	if err := validateReservedDerivedRoot(ctx, h.db, root); err != nil {
+		t.Fatalf("empty first use: %v", err)
+	}
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canary := filepath.Join(root, "unrelated")
+	if err := os.WriteFile(canary, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedDerivedRoot(ctx, h.db, root); err == nil {
+		t.Fatal("occupied root accepted")
+	}
+	if data, err := os.ReadFile(canary); err != nil || string(data) != "keep" {
+		t.Fatal("occupied root changed")
+	}
+	if err := os.Remove(canary); err != nil {
+		t.Fatal(err)
+	}
+	first, err := h.store.PutBlob(ctx, derivedDeclaration([]byte("first ciphertext")), bytes.NewReader([]byte("first ciphertext")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := h.store.PutBlob(ctx, derivedDeclaration([]byte("second ciphertext")), bytes.NewReader([]byte("second ciphertext")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedDerivedRoot(ctx, h.db, root); err == nil {
+		t.Fatal("empty replacement accepted with active ciphertext")
+	}
+	if err := claimReservedDerivedRoot(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedDerivedRoot(ctx, h.db, root); err == nil {
+		t.Fatal("marker without active ciphertext accepted")
+	}
+	copyBlob := func(locator string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(h.root, locator))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, locator), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	firstBytes := copyBlob(first.OpaqueLocator)
+	if err := validateReservedDerivedRoot(ctx, h.db, root); err == nil {
+		t.Fatal("partially restored ciphertext accepted")
+	}
+	copyBlob(second.OpaqueLocator)
+	if err := validateReservedDerivedRoot(ctx, h.db, root); err != nil {
+		t.Fatalf("complete restart rejected: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, first.OpaqueLocator), firstBytes[:len(firstBytes)-1], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedDerivedRoot(ctx, h.db, root); err == nil {
+		t.Fatal("truncated active ciphertext accepted")
+	}
+	if err := os.WriteFile(filepath.Join(root, first.OpaqueLocator), firstBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Model(&model.BackupAssetDerivedBlob{}).Where("id = ?", second.BlobID).Update("state", "staged").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, second.OpaqueLocator)); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedDerivedRoot(ctx, h.db, root); err != nil {
+		t.Fatalf("incomplete staged write prevented recovery: %v", err)
+	}
+}
+
+func TestReservedDerivedRootPreservesUnclaimedStagedState(t *testing.T) {
+	h := newDerivedStoreHarness(t)
+	ctx := context.Background()
+	payload := []byte("recoverable staged ciphertext")
+	blob, err := h.store.PutBlob(ctx, derivedDeclaration(payload), bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Model(&model.BackupAssetDerivedBlob{}).Where("id = ?", blob.BlobID).Update("state", "staged").Error; err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "derived")
+	if err := validateReservedDerivedRoot(ctx, h.db, root); !errors.Is(err, ErrDerivedStoreUnavailable) {
+		t.Fatalf("absent root with staged blob: %v", err)
+	}
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("absent root changed: %v", err)
+	}
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedDerivedRoot(ctx, h.db, root); !errors.Is(err, ErrDerivedStoreUnavailable) {
+		t.Fatalf("empty unmarked root with staged blob: %v", err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("unmarked root changed: entries=%d err=%v", len(entries), err)
+	}
+	if err := claimReservedDerivedRoot(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedDerivedRoot(ctx, h.db, root); err != nil {
+		t.Fatalf("marked root must allow staged reconciliation: %v", err)
+	}
+}
+
 func TestDerivedStoreWritesOnlyOpaqueAuthenticatedCiphertextWithRandomDEKs(t *testing.T) {
 	harness := newDerivedStoreHarness(t)
 	firstPayload := bytes.Repeat([]byte("first-private-artifact"), 5000)

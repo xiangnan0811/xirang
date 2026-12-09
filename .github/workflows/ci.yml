@@ -592,6 +592,11 @@ jobs:
           printf 'Verified Core image: os=%s arch=%s imageid=%s\n' \
             "${actual_os}" "${actual_arch}" "${actual_image_id}"
 
+      - name: Smoke test bundled scanner
+        env:
+          BUILD_IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        run: python3 scripts/test-bundled-scanner.py "${BUILD_IMAGE_ID}"
+
       - name: Scan local Core image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:

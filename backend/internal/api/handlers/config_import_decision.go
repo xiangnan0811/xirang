@@ -2665,7 +2665,7 @@ func (h *ConfigHandler) Import(c *gin.Context) {
 	}
 	accumulator := newConfigImportAccumulator()
 	rollbackJournal := newConfigImportRollbackJournal(h.db, h.settingsSvc)
-	persistImport := func(persistCtx context.Context) error {
+	persistImport := func(persistCtx context.Context, validate func(context.Context, *gorm.DB) error) error {
 		var rollbackSnapshot *configImportRollbackSnapshot
 		err := configImportTransaction(persistCtx, h.db, func(tx *gorm.DB) error {
 			if len(input.envelope.Classic.Tasks) > 0 || len(input.envelope.Classic.Policies) > 0 || len(input.envelope.Graph.TaskRepositoryLinks) > 0 {
@@ -2707,6 +2707,11 @@ func (h *ConfigHandler) Import(c *gin.Context) {
 			}
 			if input.envelope.Version == configExportVersion2 || input.envelope.Version == configExportVersion3 {
 				if err := h.importBackupAssetGraph(tx, input.envelope, configImportActorID(c), &rollbackSnapshot.graph); err != nil {
+					return err
+				}
+			}
+			if validate != nil {
+				if err := validate(persistCtx, tx); err != nil {
 					return err
 				}
 			}

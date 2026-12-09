@@ -118,6 +118,30 @@ describe("GaReadinessPanel", () => {
     expect(screen.getByRole("status")).toHaveTextContent(/Ready|就绪/);
   });
 
+  it("enables an existing installation the server allows without requiring acknowledgement", async () => {
+    const user = userEvent.setup();
+    const adminApi = api(readiness({ canEnable: true }));
+    renderAdminPanel(adminApi);
+
+    const enable = await screen.findByRole("button", { name: /Enable backup assets|启用备份资产/ });
+    expect(screen.queryByRole("button", { name: /Acknowledge inventory|确认清单/ })).not.toBeInTheDocument();
+    expect(enable).toBeEnabled();
+    await user.click(enable);
+    expect(adminApi.enable).toHaveBeenCalledWith("admin-token");
+  });
+
+  it("respects an explicit server refusal even when status looks enableable", async () => {
+    renderAdminPanel(api(readiness({ class: "fresh", status: "ready", canEnable: false })));
+    expect(await screen.findByRole("button", { name: /Enable backup assets|启用备份资产/ })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Acknowledge inventory|确认清单/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps acknowledgement available when the server refuses an existing installation", async () => {
+    renderAdminPanel(api(readiness({ canEnable: false })));
+    expect(await screen.findByRole("button", { name: /Enable backup assets|启用备份资产/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Acknowledge inventory|确认清单/ })).toBeEnabled();
+  });
+
   it("explains unconnected tasks with safe task IDs and links to Tasks", async () => {
     const user = userEvent.setup();
     const gapRepository = "b".repeat(32);

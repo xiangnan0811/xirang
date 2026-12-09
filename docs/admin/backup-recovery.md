@@ -15,6 +15,10 @@
 
 组合备份中有文件尚未完成安全检查时，弹窗会显示扫描状态。息壤会检查本次选中的文件，检查完成后自动继续预检。系统平时暂停后台回填时，这次恢复仍可发起所需检查。
 
+默认官方单容器使用镜像内置的安全检查服务和随镜像固定的扫描定义，快捷恢复所选内容无需另行部署 Worker、导入签名包或预先登记恢复位置。扫描服务不可用或证据不足时不会放行恢复；内置运行前提和失败处理见[部署指南](../deployment.md#运行架构)。
+
+官方镜像将受管恢复和导出的请求默认值设为启用；已有环境变量或数据库设置覆盖仍生效。备份资产全局启用、库存就绪、恢复权限和安全证据的要求不变。
+
 选中的备份包含受支持的 Compose 项目时，**恢复后启动** 默认勾选，可取消。若无法检查启动方式，可重试检查，或明确选择只恢复文件后继续；系统不会因检查出错而自动改为只恢复文件。点 **恢复并启动** 或 **恢复文件**。自动预检通过后，按提示完成一次绑定本次恢复意图的验证。息壤随后传输并校验文件，交付到你选择的目录，再按选择启动服务。恢复页显示实际处理量、文件交付状态和启动结果。已交付文件可以长期使用。启动失败时，已交付文件仍可使用；临时恢复工作区继续按原期限清理。源实例、域名和新机后续的备份任务由你安排。
 
 目标端使用节点现有的 SSH 连接和登录身份，仍须满足当前节点、凭据用途和恢复授权策略；填写路径不扩大该身份的权限，也不绕过主机密钥校验。目标需要 Linux amd64 或 arm64、可执行的私有 SSH 主目录、SFTP 及支持原子创建新目录的文件系统。勾选启动还要求该身份可访问 `/var/run/docker.sock`，Docker Engine 支持 API 1.44，且使用的镜像已缓存或可匿名拉取。Kuma 自动验收要求发布可从本机访问的 TCP 端口。条件不满足时，作业会显示受阻阶段及已交付文件的状态。
@@ -254,7 +258,9 @@ Legacy Rclone 的未决写入按持久化的不可变资源身份划定冲突域
 
 ## Restic 精确血缘与安全回退
 
-`backup_assets.enabled` 默认是 `false`，CodeDefault 也不会在升级时改成 `true`。该键是**请求值**，不是有效开启。请求启用必须先通过就绪门禁：双引擎迁移、所需密钥域、已校验的导出根，以及一次完成的库存盘点。全新安装（没有文件备份任务、Repository 或 managed-history latch）在就绪后即可启用；已有安装还须管理员确认当前库存摘要，不会静默转换 Provider 数据。只把 `BACKUP_ASSETS_ENABLED=true` 写进环境、但现有安装尚未 ack 时，Core 会启动，admission / Catalog / Search / Content 仍保持关闭。在从未产生过 managed 恢复点的安装上，关闭该开关保持既有 Restic 兼容行为。启用或关闭开关、以及通过设置导入/删除覆盖值时，服务会先停止新的 Restic admission，并排空已经开始的 backup、list、files、search、diff、snapshot restore、anomaly、retention、publication 与 reconciliation 命令；数据库设置只会在该排空完成后写入。设置界面启用未就绪的现有安装会返回 409。
+`backup_assets.enabled` 默认是 `false`。生效前，息壤会检查数据库迁移、所需密钥域、导出根以及当前库存清单。全新安装在检查通过后即可启用。已成功启用过的安装，如果当前完整清单为空，且历史完整清单也始终为空，升级后可沿用之前的启用状态。其他已有安装由管理员确认当前清单摘要，Provider 数据沿用原有格式。若启动清单失败，可在「备份 → 概览 → 备份资产就绪」重新运行清单检查。
+
+请求启用但尚未通过就绪检查时，Core 仍可启动，受管发布、Catalog、Search 和内容访问保持关闭。通过设置启用时若未就绪，接口返回 409。在从未产生过受管恢复点的安装上，关闭功能后保留既有 Restic 兼容行为。显式开启或关闭功能时，包括通过设置导入或删除覆盖值，服务先暂停准入并排空在途的备份、目录读取、搜索、比较、恢复、异常检查、保留、发布和对账，再写入数据库设置。
 
 启用后，一次 Restic backup 只有在 exit-zero summary、完整原生 snapshot ID、精确 Task/TaskRun 标记、Manifest 和最低验证全部一致时，才会异步发布为可信恢复点。传输成功与发布成功是独立事实：Manifest 或血缘失败不会改写已经发生的 TaskRun 传输结果。
 
@@ -370,11 +376,14 @@ outcome_unknown/publication_deadline_exceeded，不续期、不重新执行 prov
 - Rclone 不是源端时间点快照。需要数据库或应用一致性时，仍应使用应用静默、dump 或底层卷快照。
 - 一旦产生受管 reservation/history，持久 latch 会在 feature 后续关闭时继续阻止不安全的 legacy mutable fallback。关闭 `backup_assets.enabled` 不是降级或清除受管历史的方法。
 
-## 备份资产增强处理与预览（默认关闭）
+<a id="备份资产增强处理与预览默认关闭"></a>
+## 备份资产增强处理与预览
 
-备份资产 Worker 是可选的增强处理面，当前**不是 GA**，也没有稳定公共 Worker 镜像。它不会替代备份引擎、Provider、RecoveryPoint、Catalog、Content Broker 或 recovery 流程。全局 `backup_assets.enabled`、本机/远程 Worker transport、独立 updater 和有限秘密分类默认都是关闭状态；仓库 Compose 的 `asset-worker` profile 仅供本地 build 与验证。
+官方 All-in-One 镜像内置 Worker，不替代备份引擎、Provider、RecoveryPoint、Catalog、Content Broker 或恢复授权。`backup_assets.enabled` 的默认值和库存就绪门禁不变；本机/远程独立 Worker transport、独立 updater 和有限秘密分类默认关闭。仓库 Compose 的 `asset-worker` profile 是可选的本地 build 与验证路径，非 GA，也没有稳定公共 Worker 镜像。
 
-安装、隔离挂载和停用步骤统一见[部署指南](../deployment.md)，信任边界见[安全加固](security.md#备份资产-worker-与-updater-信任边界)。增强能力包括有界缩略图、文本/OCR、文档页、恶意软件检测、媒体预览和归档索引；不支持或超限时保留仍获准的原生预览与下载路径。
+内置模式的 Derived 和 Export 密文保存在各自实际选中的持久根；已有对应旧挂载时继续使用旧挂载，否则使用现有 `/data` 内的私有目录。升级和灾难恢复须保留这些密文及匹配密钥，存储不可安全确认时不会当空目录重新开始。选择与校验规则见[部署指南](../deployment.md#运行架构)。
+
+运行前提及可选 profile 步骤见[部署指南](../deployment.md)，独立 profile 的信任边界见[安全加固](security.md#备份资产-worker-与-updater-信任边界)。增强能力按实际就绪状态提供；不支持或超限时保留仍获准的原生预览与下载路径。
 
 资产检查器使用以下闭合状态，不会把缺少 Worker 解释为文件不存在或备份失败：
 
@@ -392,11 +401,13 @@ Malware 状态严格区分 `not_scanned`、`no_finding`、`finding` 和 `stale`�
 
 派生产物通过受控内容票据交付，没有直接 blob URL。处理状态、搜索投影、秘密分类和撤销的一致性由[处理与导出合同](../spec/domains/backup-processing-export.md)统一约束。
 
-无 Worker、禁用 profile、bundle 激活失败或增强处理失败时，Catalog、元数据 Search、workspace 以及仍获准的原生预览、下载可继续使用；系统不会仅因 `not_deployed` 产生 backup failure 或告警。
+Worker、沙箱或匹配运行证据不可用，以及增强处理失败时，Catalog、元数据 Search、workspace 以及仍获准的原生预览、下载可继续使用；系统不会仅因 `not_deployed` 产生 backup failure 或告警。
 
-受管 Recovery 另有安全准入：当前实现启用它时要求 Processing 已就绪且具备恶意软件证据服务；本机和远程 Worker 均关闭时无法满足该条件。某项增强处理失败也不能直接推导受管恢复可用，须检查所选内容的恢复资格与安全证据。旧版普通任务恢复继续遵守各执行器自己的证据与授权合同，不能拿它绕过受管恢复准入；完整边界见[处理与导出合同](../spec/domains/backup-processing-export.md)。
+受管 Recovery 另有安全准入：Processing 必须就绪并具备恶意软件证据服务。内置 Worker 不依赖本机或远程独立 transport 开关；某项增强处理失败不能直接推导受管恢复可用，须检查所选内容的恢复资格与安全证据。旧版普通任务恢复继续遵守各执行器自己的证据与授权合同，不能拿它绕过受管恢复准入；完整边界见[处理与导出合同](../spec/domains/backup-processing-export.md)。
 
-回退应暂停 backfill、关闭 Worker/updater 设置并停止可选 profile，同时评估受管 Recovery 的可用性变化；不得删除 Provider bytes、RecoveryPoint、Catalog 或源备份。加密 Derived 数据可留给受控调和或之后重建。
+启动时如果安全检查服务暂不可用，息壤仍可启动并维护已有恢复记录；新的受管恢复计划和写入授权保持不可用。
+
+停用可选独立 profile 时，应暂停 backfill、关闭该 profile 的 Worker/updater 设置并停止可选服务，同时评估受管 Recovery 的可用性变化；不得删除 Provider bytes、RecoveryPoint、Catalog 或源备份。加密 Derived 数据可留给受控调和或之后重建。
 
 ## 应用感知备份
 

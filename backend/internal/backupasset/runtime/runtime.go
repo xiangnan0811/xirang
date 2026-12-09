@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -73,6 +75,10 @@ type Dependencies struct {
 	SessionRevocations           ContentSessionRevocationSource
 	Tombstones                   repository.ManagedHistoryTombstoneSource
 	AlertDispatcher              *alerting.Dispatcher
+	// BundledProcessingFingerprint selects the image-owned Processing bundle.
+	// The launcher must supply verified immutable image metadata as lowercase SHA-256 hex.
+	// An empty value preserves the legacy worker and updater transports.
+	BundledProcessingFingerprint string
 }
 
 type ContentSessionRevocationSource interface {
@@ -239,6 +245,9 @@ type Runtime struct {
 	metrics                       publication.Metrics
 	gaMetrics                     ga.Metrics
 	featureTransitionFenced       atomic.Bool
+	startupInventoryUnobserved    atomic.Bool
+	gaGateOnce                    sync.Once
+	gaGate                        chan struct{}
 
 	mu          sync.Mutex
 	searchKeyMu sync.Mutex
@@ -473,6 +482,9 @@ func (facade *managedRecoveryTargetRootFacade) List(
 var _ RecoveryTargetRootAuthority = (*managedRecoveryTargetRootFacade)(nil)
 
 func New(dependencies Dependencies) (*Runtime, error) {
+	if fingerprint := dependencies.BundledProcessingFingerprint; fingerprint != "" && (len(fingerprint) != 64 || !lowerHexRuntime(fingerprint)) {
+		return nil, fmt.Errorf("%w: invalid bundled Processing fingerprint", backupasset.ErrInvalidState)
+	}
 	if dependencies.DB == nil || dependencies.Settings == nil || dependencies.SessionRevocations == nil {
 		return nil, fmt.Errorf("%w: backup asset runtime requires database, settings, and session revocation state", backupasset.ErrInvalidState)
 	}
@@ -537,11 +549,11 @@ func New(dependencies Dependencies) (*Runtime, error) {
 	enablement := composeGAReadiness(dependencies.DB, dependencies.Settings, keyring)
 	var result *Runtime
 	comparisonFeature := func(ctx context.Context) (bool, error) {
-		if result == nil || result.featureTransitionFenced.Load() {
+		if result == nil || result.featureTransitionFenced.Load() || result.startupInventoryUnobserved.Load() {
 			return false, nil
 		}
 		live, err := comparisonFeatureLive(ctx, dependencies.DB, dependencies.Settings, keyring)
-		if result.featureTransitionFenced.Load() {
+		if result.featureTransitionFenced.Load() || result.startupInventoryUnobserved.Load() {
 			return false, err
 		}
 		return live, err
@@ -1056,12 +1068,22 @@ func New(dependencies Dependencies) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	recoverySecurityReady := func(ctx context.Context) bool {
+		if !processingManager.recoverySecurityReady() {
+			return false
+		}
+		pipeline, err := processingManager.activePipelineFingerprint(ctx, capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1)
+		return err == nil && pipeline != ""
+	}
 	recoveryManager, err := newManagedRecoveryRuntime(managedRecoveryRuntimeDependencies{
 		ReceiptOwner: receiptOwner, DowngradeInspector: downgradeInspector, Publication: recoveryPublication,
-		Build: func(ctx context.Context, config backupasset.RecoveryConfig) (*managedRecoveryGraph, error) {
-			if config.Enabled && !processingManager.recoverySecurityReady() {
-				return nil, fmt.Errorf("%w: enabled Recovery requires ready Processing security evidence", backupasset.ErrInvalidState)
+		Validate: func(ctx context.Context, config backupasset.RecoveryConfig) error {
+			if config.Enabled && !recoverySecurityReady(ctx) && ctx.Value(recoveryStartupContextKey{}) == nil {
+				return fmt.Errorf("%w: enabled Recovery requires ready Processing security evidence", backupasset.ErrInvalidState)
 			}
+			return nil
+		},
+		Build: func(ctx context.Context, config backupasset.RecoveryConfig) (*managedRecoveryGraph, error) {
 			sourceEligibility, eligibilityErr := newManagedRecoveryEligibilitySourceAdapter(
 				repositoryService, repositoryService,
 			)
@@ -1101,9 +1123,14 @@ func New(dependencies Dependencies) (*Runtime, error) {
 			}
 			return buildManagedRecoveryGraph(ctx, config, managedRecoveryGraphBuildDependencies{
 				DB: dependencies.DB, Settings: dependencies.Settings, Now: dependencies.Now,
-				Metrics:         recoveryMetrics,
-				CleanupWorkerID: "recovery-cleanup-" + cleanupWorkerID,
-				SourceLeases:    lease, NodeAdmission: nodeWriteCoordinator,
+				Publication: recoveryPublication, SecurityReady: recoverySecurityReady,
+				ScannerAvailable: func() bool {
+					return recoveryRuntimeConfigFromContext(ctx, config).GlobalAllowed && processingManager.recoverySecurityReady()
+				},
+				RegistrationResult: processingManager.bundledResult,
+				Metrics:            recoveryMetrics,
+				CleanupWorkerID:    "recovery-cleanup-" + cleanupWorkerID,
+				SourceLeases:       lease, NodeAdmission: nodeWriteCoordinator,
 				NodeRevisions:        nodeRevisions,
 				PreflightEvidence:    eligibility.preflight,
 				AuthorityRevalidator: eligibility.live,
@@ -1150,7 +1177,7 @@ func New(dependencies Dependencies) (*Runtime, error) {
 	}
 	processingManager, err = newProcessingRuntime(processingRuntimeDependencies{
 		DB: dependencies.DB, Foundation: foundation, Settings: dependencies.Settings, Keyring: keyring, Lease: lease,
-		Source: processingSource, Authorize: contentAuthorizer, ValidateRoot: repositoryService.ValidatePrivateRuntimeRoot,
+		Source: processingSource, Authorize: contentAuthorizer, ValidateRoot: repositoryService.ValidateDerivedRuntimeRoot,
 		RevalidateSource: runtimeProcessingSourceRevalidator{source: processingSource},
 		Projection: runtimeDerivedProjectionPort{
 			db: dependencies.DB, ingest: searchIngest, classification: searchIngest,
@@ -1162,15 +1189,16 @@ func New(dependencies Dependencies) (*Runtime, error) {
 				return runtimeProjectionRevisions{Content: revisions.Content, OCR: revisions.OCR}, nil
 			},
 		},
-		Metrics: processingMetrics,
-		Now:     dependencies.Now,
+		Metrics:                      processingMetrics,
+		BundledProcessingFingerprint: dependencies.BundledProcessingFingerprint,
+		Now:                          dependencies.Now,
 	})
 	if err != nil {
 		return nil, err
 	}
 	exportManager, err := newManagedExportRuntime(managedExportRuntimeDependencies{
 		DB: dependencies.DB, Foundation: foundation, Keyring: keyring,
-		ValidateRoot: repositoryService.ValidatePrivateRuntimeRoot,
+		ValidateRoot: repositoryService.ValidateExportRuntimeRoot,
 		Publication:  exportPublication, Service: exportServiceFacade,
 		Delivery: exportDeliveryFacade, Archive: archiveMemberFacade,
 		Build: func(ctx context.Context, config backupasset.ExportConfig, store *assetexport.Store) (*managedExportGraph, error) {
@@ -1859,6 +1887,71 @@ func (runtime *Runtime) ProcessingConfig() (backupasset.ProcessingConfig, error)
 	}
 	return runtime.processingManager.ProcessingConfig()
 }
+
+// SetBundledWorkerStarter installs the process-owned inherited channel before startup.
+func (runtime *Runtime) SetBundledWorkerStarter(start func(backupasset.ProcessingConfig, *processing.WorkerProtocolService)) {
+	if runtime != nil && runtime.processingManager != nil {
+		runtime.processingManager.bundledStart = start
+	}
+}
+
+func (runtime *Runtime) BundledWorkerRegistered(request processing.HandshakeRequest, result processing.HandshakeResult) {
+	if runtime != nil && runtime.processingManager != nil {
+		runtime.processingManager.bundledRegistered(request, result)
+	}
+}
+
+func (runtime *Runtime) BundledWorkerClosed() {
+	if runtime != nil && runtime.processingManager != nil {
+		runtime.processingManager.bundledClosed()
+	}
+}
+
+func (runtime *Runtime) BundledWorkerCanPull() bool {
+	return runtime != nil && runtime.processingManager != nil && runtime.processingManager.bundledPull.Load()
+}
+
+// ValidateReservedRuntimeOperand protects the exact packaged roots selected or retained by this process.
+func (runtime *Runtime) ValidateReservedRuntimeOperand(ctx context.Context, operand string) error {
+	const derived = "/data/.xirang-asset-runtime/derived"
+	const export = "/data/.xirang-asset-runtime/export"
+	derivedActive, exportActive := false, false
+	if runtime != nil && runtime.processingManager != nil {
+		runtime.processingManager.mu.RLock()
+		derivedActive = runtime.processingManager.store != nil && runtime.processingManager.derivedSelectedRoot == derived
+		runtime.processingManager.mu.RUnlock()
+	}
+	if runtime != nil {
+		if manager, ok := runtime.exportManager.(*managedExportRuntime); ok {
+			manager.mu.RLock()
+			exportActive = manager.startupRootSet && manager.startupRootPath == export && manager.graph != nil && manager.graph.store != nil
+			manager.mu.RUnlock()
+		}
+	}
+	if !derivedActive {
+		marker := filepath.Join(derived, ".xirang-derived-store")
+		info, err := os.Lstat(marker)
+		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o077 == 0 && info.Size() == int64(len("xirang derived store v1\n")) {
+			body, readErr := os.ReadFile(marker)
+			derivedActive = readErr == nil && string(body) == "xirang derived store v1\n"
+		}
+	}
+	if !exportActive {
+		info, err := os.Lstat(filepath.Join(export, ".xirang-export.lock"))
+		exportActive = err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o077 == 0
+	}
+	if derivedActive {
+		if err := repository.ValidateReservedRuntimeSourceSeparation(ctx, derived, operand); err != nil {
+			return err
+		}
+	}
+	if exportActive {
+		if err := repository.ValidateReservedRuntimeSourceSeparation(ctx, export, operand); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (runtime *Runtime) ProcessingAdminSummary(ctx context.Context) (ProcessingAdminSummary, error) {
 	if runtime == nil || runtime.processingManager == nil {
 		return ProcessingAdminSummary{}, fmt.Errorf("%w: Processing summary unavailable", backupasset.ErrInvalidState)
@@ -2057,6 +2150,7 @@ func (runtime *Runtime) currentFeatureTransitionConfigs(enabled bool) (foundatio
 	prospective.Content.Enabled = enabled
 	prospective.Search.Enabled = enabled
 	prospective.Overlay.Enabled = enabled
+	prospective.Processing.Enabled = enabled
 	return foundationTransitionConfigs{Prior: prior, Prospective: prospective}, nil
 }
 
@@ -2075,7 +2169,7 @@ func (runtime *Runtime) transitionFeatureWithOperationContext(
 	configs foundationTransitionConfigs,
 	persist func() error,
 ) error {
-	return runtime.transitionFeatureWithOperationContextAndRestore(ctx, configs, persist, nil)
+	return runtime.transitionFeatureWithOperationContextAndRestore(ctx, configs, persist, nil, nil)
 }
 
 func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
@@ -2083,6 +2177,7 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 	configs foundationTransitionConfigs,
 	persist func() error,
 	restore func(context.Context) error,
+	accepted *ga.ReadinessSnapshot,
 ) error {
 	if runtime == nil || runtime.transitioner == nil || runtime.contentManager == nil {
 		return fmt.Errorf("%w: backup asset feature transition unavailable", backupasset.ErrInvalidState)
@@ -2109,6 +2204,22 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 		if err := runtime.authorizeEnablement(ctx); err != nil {
 			return err
 		}
+		priorPull := false
+		committedPull := false
+		if runtime.processingManager != nil {
+			priorPull = runtime.processingManager.bundledPull.Load()
+		}
+		defer func() {
+			if !committedPull && runtime.processingManager != nil {
+				runtime.processingManager.setBundledPull(priorPull)
+			}
+		}()
+		if runtime.processingManager != nil {
+			runtime.processingManager.setBundledPull(false)
+			if err := runtime.processingManager.prepareBundled(ctx, configs.Prospective.Processing); err != nil {
+				return err
+			}
+		}
 		if err := runtime.contentManager.PrepareEnable(ctx, configs.Prospective.Content); err != nil {
 			runtime.contentManager.SetReady(false)
 			cleanupCtx, cancelCleanup := newFeatureTransitionCleanupContext(ctx)
@@ -2116,8 +2227,31 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 			disableErr := runtime.contentManager.PrepareDisable(cleanupCtx)
 			return runtime.joinFeatureTransitionFailure(err, disableErr)
 		}
-		err := runtime.transitioner.TransitionFeature(ctx, true, persist)
+		var releaseGA func()
+		unlockGA := func() {
+			if releaseGA != nil {
+				releaseGA()
+				releaseGA = nil
+			}
+		}
+		defer unlockGA()
+		err := runtime.transitioner.TransitionFeature(ctx, true, func() error {
+			var err error
+			releaseGA, err = runtime.acquireGAGate(ctx)
+			if err != nil {
+				return err
+			}
+			snapshot, err := runtime.authorizeEnablementSnapshot(ctx)
+			if err != nil {
+				return err
+			}
+			if accepted != nil {
+				*accepted = snapshot
+			}
+			return persist()
+		})
 		if err != nil {
+			unlockGA()
 			runtime.contentManager.SetReady(false)
 			cleanupCtx, cancelCleanup := newFeatureTransitionCleanupContext(ctx)
 			defer cancelCleanup()
@@ -2126,6 +2260,7 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 			return runtime.joinFeatureTransitionFailure(err, restoreErr, disableErr)
 		}
 		if err := runtime.startSearchAfterEnableWithConfig(ctx, configs.Prospective, true); err != nil {
+			unlockGA()
 			runtime.contentManager.SetReady(false)
 			cleanupCtx, cancelCleanup := newFeatureTransitionCleanupContext(ctx)
 			defer cancelCleanup()
@@ -2134,6 +2269,7 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 			return runtime.joinFeatureTransitionFailure(err, revertErr, disableErr)
 		}
 		if err := runtime.recordEnablementSucceeded(ctx); err != nil {
+			unlockGA()
 			runtime.setSearchReady(false)
 			runtime.contentManager.SetReady(false)
 			cleanupCtx, cancelCleanup := newFeatureTransitionCleanupContext(ctx)
@@ -2142,6 +2278,10 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 			disableErr := runtime.contentManager.PrepareDisable(cleanupCtx)
 			return runtime.joinFeatureTransitionFailure(err, revertErr, disableErr)
 		}
+		if runtime.processingManager != nil {
+			runtime.processingManager.setBundledPull(true)
+		}
+		committedPull = true
 		runtime.contentManager.SetReady(true)
 		if runtime.searchWorker != nil {
 			runtime.searchWorker.TryWake()
@@ -2151,12 +2291,18 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 	priorSearchReady := runtime.searchReady != nil && runtime.searchReady.Load()
 	runtime.contentManager.SetReady(false)
 	runtime.setSearchReady(false)
+	if runtime.processingManager != nil {
+		runtime.processingManager.setBundledPull(false)
+	}
 	if err := runtime.contentManager.PrepareDisable(ctx); err != nil {
 		cleanupCtx, cancelCleanup := newFeatureTransitionCleanupContext(ctx)
 		defer cancelCleanup()
 		restoreSearchErr := runtime.restorePriorSearchReadiness(cleanupCtx, configs.Prior, priorSearchReady)
 		restoreContentErr := runtime.contentManager.RestoreEnable(cleanupCtx, configs.Prior.Content)
 		runtime.contentManager.SetReady(restoreSearchErr == nil && restoreContentErr == nil)
+		if runtime.processingManager != nil {
+			runtime.processingManager.setBundledPull(configs.Prior.Enabled)
+		}
 		return runtime.joinFeatureTransitionFailure(err, restoreSearchErr, restoreContentErr)
 	}
 	err := runtime.transitioner.TransitionFeature(ctx, false, persist)
@@ -2167,14 +2313,25 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 		restoreSearchErr := runtime.restorePriorSearchReadiness(cleanupCtx, configs.Prior, priorSearchReady)
 		restoreErr := runtime.contentManager.RestoreEnable(cleanupCtx, configs.Prior.Content)
 		runtime.contentManager.SetReady(restoreSettingsErr == nil && restoreSearchErr == nil && restoreErr == nil)
+		if runtime.processingManager != nil {
+			runtime.processingManager.setBundledPull(configs.Prior.Enabled)
+		}
 		return runtime.joinFeatureTransitionFailure(err, restoreSettingsErr, restoreSearchErr, restoreErr)
 	}
 	return nil
 }
 
 func (runtime *Runtime) authorizeEnablement(ctx context.Context) error {
+	_, err := runtime.authorizeEnablementSnapshot(ctx)
+	return err
+}
+
+func (runtime *Runtime) authorizeEnablementSnapshot(ctx context.Context) (ga.ReadinessSnapshot, error) {
 	if runtime == nil || runtime.enablement == nil {
-		return fmt.Errorf("%w: readiness unavailable", ga.ErrEnablementBlocked)
+		return ga.ReadinessSnapshot{}, fmt.Errorf("%w: readiness unavailable", ga.ErrEnablementBlocked)
+	}
+	if runtime.startupInventoryUnobserved.Load() {
+		return ga.ReadinessSnapshot{}, fmt.Errorf("%w: startup inventory observation unavailable", ga.ErrEnablementBlocked)
 	}
 	snapshot, err := runtime.enablement.CurrentReadiness(ctx)
 	if err != nil {
@@ -2182,22 +2339,22 @@ func (runtime *Runtime) authorizeEnablement(ctx context.Context) error {
 		if runtime.gaMetrics != nil {
 			runtime.gaMetrics.ObserveEnablementReject(ga.RejectReadinessUnavailable)
 		}
-		return fmt.Errorf("%w: %w", ga.ErrEnablementBlocked, err)
+		return ga.ReadinessSnapshot{}, fmt.Errorf("%w: %w", ga.ErrEnablementBlocked, err)
 	}
 	if err := ga.EvaluateEnablement(snapshot); err != nil {
 		ga.ObserveReadiness(runtime.gaMetrics, snapshot)
 		if runtime.gaMetrics != nil {
 			runtime.gaMetrics.ObserveEnablementReject(ga.ClassifyEnablementReject(snapshot, err))
 		}
-		return err
+		return ga.ReadinessSnapshot{}, err
 	}
 	if runtime.inventory != nil {
 		if err := runtime.inventory.MaterializeReadiness(ctx, snapshot); err != nil {
-			return err
+			return ga.ReadinessSnapshot{}, err
 		}
 	}
 	ga.ObserveReadiness(runtime.gaMetrics, snapshot)
-	return nil
+	return snapshot, nil
 }
 
 func (runtime *Runtime) recordEnablementSucceeded(ctx context.Context) error {
@@ -2220,7 +2377,8 @@ func (runtime *Runtime) authorizeRequestedStartupEnablement(ctx context.Context)
 	}
 	if runtime.inventory != nil {
 		if _, err := runtime.inventory.DryRun(ctx); err != nil {
-			logger.Module("backup_asset_ga").Warn().Err(err).Msg("启动库存盘点失败，继续按当前就绪状态评估")
+			runtime.startupInventoryUnobserved.Store(true)
+			return fmt.Errorf("%w: startup inventory: %w", ga.ErrEnablementBlocked, err)
 		}
 	}
 	return runtime.authorizeEnablement(ctx)
@@ -2258,7 +2416,7 @@ func (runtime *Runtime) TransitionBackupAssetSettingsContext(
 	persist func(context.Context) error,
 ) error {
 	return runtime.transitionBackupAssetSettingsContextWithRestore(
-		ctx, current, overlay, effective, config, persist, nil,
+		ctx, current, overlay, effective, config, persist, nil, nil,
 	)
 }
 
@@ -2277,8 +2435,34 @@ func (runtime *Runtime) TransitionBackupAssetSettingsContextWithRestore(
 		return fmt.Errorf("%w: backup asset settings restoration unavailable", backupasset.ErrInvalidState)
 	}
 	return runtime.transitionBackupAssetSettingsContextWithRestore(
-		ctx, current, overlay, effective, config, persist, restore,
+		ctx, current, overlay, effective, config, persist, restore, nil,
 	)
+}
+
+// TransitionBackupAssetImport binds an explicit enable to the facts committed by the import.
+func (runtime *Runtime) TransitionBackupAssetImport(
+	ctx context.Context,
+	current, overlay, effective map[string]string,
+	config backupasset.ExportConfig,
+	persist func(context.Context, func(context.Context, *gorm.DB) error) error,
+	restore func(context.Context) error,
+) error {
+	if persist == nil || restore == nil {
+		return fmt.Errorf("%w: backup asset import transition unavailable", backupasset.ErrInvalidState)
+	}
+	var accepted ga.ReadinessSnapshot
+	var validate func(context.Context, *gorm.DB) error
+	enabled, err := strconv.ParseBool(strings.TrimSpace(effective["backup_assets.enabled"]))
+	if err != nil {
+		return err
+	}
+	if _, explicit := overlay["backup_assets.enabled"]; explicit && enabled {
+		validate = func(ctx context.Context, tx *gorm.DB) error {
+			return ga.ValidateInventoryForEnablement(ctx, tx, accepted)
+		}
+	}
+	return runtime.transitionBackupAssetSettingsContextWithRestore(ctx, current, overlay, effective, config,
+		func(ctx context.Context) error { return persist(ctx, validate) }, restore, &accepted)
 }
 
 func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
@@ -2289,6 +2473,7 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 	_ backupasset.ExportConfig,
 	persist func(context.Context) error,
 	restore func(context.Context) error,
+	accepted *ga.ReadinessSnapshot,
 ) error {
 	if runtime == nil || runtime.exportManager == nil || runtime.transitioner == nil || persist == nil {
 		return fmt.Errorf("%w: backup asset settings transition unavailable", backupasset.ErrInvalidState)
@@ -2302,7 +2487,6 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 	if err != nil {
 		return err
 	}
-	enabled := configs.Prospective.Enabled
 	keys := make([]string, 0, len(overlay))
 	for key := range overlay {
 		if _, exists := current[key]; !exists {
@@ -2351,16 +2535,52 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 		}
 		hasPriorAdmissionMode = true
 	}
+	_, changesGlobalEnabled := overlay["backup_assets.enabled"]
+	if hasPriorAdmissionMode {
+		configs.Prior.Enabled = priorAdmissionMode == publication.AdmissionManaged
+		if !changesGlobalEnabled {
+			configs.Prospective.Enabled = configs.Prior.Enabled
+		}
+	}
 	_, changesIdempotencyTTL := overlay["backup_assets.idempotency_ttl"]
 	_, changesIdempotencyKeyMaxBytes := overlay["backup_assets.idempotency_key_max_bytes"]
 	if (changesIdempotencyTTL || changesIdempotencyKeyMaxBytes) && runtime.overlayService == nil {
 		return fmt.Errorf("%w: Overlay idempotency settings transition unavailable", backupasset.ErrInvalidState)
 	}
+	var recoveryPublication *managedRecoveryPublication
+	priorRecoveryBlocked := true
+	if manager, ok := runtime.recoveryManager.(*managedRecoveryRuntime); ok {
+		recoveryPublication = manager.publication
+		priorRecoveryBlocked = recoveryPublication.admissionBlocked.Swap(true)
+	}
+	transitionCommitted := false
+	defer func() {
+		if recoveryPublication == nil {
+			return
+		}
+		if transitionCommitted {
+			recoveryPublication.admissionBlocked.Store(!configs.Prospective.Enabled)
+		} else if !runtime.featureTransitionFenced.Load() {
+			recoveryPublication.admissionBlocked.Store(priorRecoveryBlocked)
+		}
+		if !recoveryPublication.admissionBlocked.Load() {
+			recoveryPublication.mu.Lock()
+			graph := recoveryPublication.graph
+			if graph != nil && graph.worker != nil {
+				select {
+				case graph.worker.wake <- "":
+				default:
+				}
+			}
+			recoveryPublication.mu.Unlock()
+		}
+	}()
 	transitionBundle := func(
 		transitionCtx context.Context,
 		target foundationTransitionConfigs,
 		transitionPersist func(context.Context) error,
 		restoreTarget func(context.Context) error,
+		carryRecoveryIntent bool,
 	) error {
 		if changesIdempotencyTTL || changesIdempotencyKeyMaxBytes {
 			persistTarget := transitionPersist
@@ -2374,9 +2594,15 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 			}
 		}
 		transitionRecovery := transitionPersist
+		transitionCtx = context.WithValue(transitionCtx, managedRecoveryRuntimeConfigContextKey{}, managedRecoveryRuntimeConfig{
+			Recovery: target.Prospective.Recovery, GlobalAllowed: target.Prospective.Enabled,
+		})
 		if runtime.recoveryManager != nil {
 			if restorer, ok := runtime.recoveryManager.(recoveryRuntimeContextSettingsRestorer); ok {
 				transitionRecovery = func(persistCtx context.Context) error {
+					if carryRecoveryIntent {
+						persistCtx = context.WithValue(persistCtx, recoveryCarryIntentContextKey{}, true)
+					}
 					return restorer.TransitionSettingsContextWithRestore(
 						persistCtx,
 						target.Prospective.Recovery,
@@ -2386,6 +2612,9 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 				}
 			} else {
 				transitionRecovery = func(persistCtx context.Context) error {
+					if carryRecoveryIntent {
+						persistCtx = context.WithValue(persistCtx, recoveryCarryIntentContextKey{}, true)
+					}
 					return runtime.recoveryManager.TransitionSettingsWithRestore(
 						persistCtx,
 						target.Prospective.Recovery,
@@ -2421,29 +2650,35 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 		)
 	}
 	transitionExport := func() error {
-		return transitionBundle(opCtx, configs, persist, restorePersisted)
+		carryIntent := (configs.Prior.Recovery.Enabled || !configs.Prospective.Recovery.Enabled) &&
+			(!changesGlobalEnabled || !configs.Prospective.Enabled || runtime.processingManager == nil || !runtime.processingManager.recoverySecurityReady())
+		return transitionBundle(opCtx, configs, persist, restorePersisted, carryIntent)
 	}
 	restoreRuntimeBundle := func(cleanupCtx context.Context) error {
 		priorTarget := foundationTransitionConfigs{Prior: configs.Prospective, Prospective: configs.Prior}
 		var restoreErr error
 		if hasPriorAdmissionMode {
 			restoreErr = runtime.admission.transitionAdmissionMode(cleanupCtx, priorAdmissionMode, func() error {
-				return transitionBundle(cleanupCtx, priorTarget, restorePersisted, restorePersisted)
+				return transitionBundle(cleanupCtx, priorTarget, restorePersisted, restorePersisted, true)
 			})
 		} else {
 			restoreErr = runtime.transitioner.TransitionFeature(cleanupCtx, configs.Prior.Enabled, func() error {
-				return transitionBundle(cleanupCtx, priorTarget, restorePersisted, restorePersisted)
+				return transitionBundle(cleanupCtx, priorTarget, restorePersisted, restorePersisted, true)
 			})
 		}
 		return errors.Join(restoreErr, restorePersistedErr)
 	}
 	var transitionErr error
-	if _, changesGlobalEnabled := overlay["backup_assets.enabled"]; changesGlobalEnabled {
+	if changesGlobalEnabled {
 		transitionErr = runtime.transitionFeatureWithOperationContextAndRestore(
-			opCtx, configs, transitionExport, restoreRuntimeBundle,
+			opCtx, configs, transitionExport, restoreRuntimeBundle, accepted,
 		)
 	} else {
-		transitionErr = runtime.transitioner.TransitionFeature(opCtx, enabled, transitionExport)
+		if hasPriorAdmissionMode {
+			transitionErr = runtime.admission.transitionAdmissionMode(opCtx, priorAdmissionMode, transitionExport)
+		} else {
+			transitionErr = runtime.transitioner.TransitionFeature(opCtx, configs.Prospective.Enabled, transitionExport)
+		}
 		if restorePersistedErr != nil {
 			transitionErr = runtime.joinFeatureTransitionFailure(transitionErr, restorePersistedErr)
 		}
@@ -2457,6 +2692,7 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 	if transitionErr != nil {
 		return transitionErr
 	}
+	transitionCommitted = true
 	return nil
 }
 
@@ -2580,6 +2816,9 @@ func (runtime *Runtime) StartupPass(ctx context.Context) error {
 		if err := runtime.admission.InitializeDisabled(ctx); err != nil {
 			return err
 		}
+		if err := runtime.startupRecovery(ctx, false); err != nil {
+			return err
+		}
 		return nil
 	}
 	requested, err := runtime.foundation.FeatureEnabled()
@@ -2632,20 +2871,24 @@ func (runtime *Runtime) StartupPass(ctx context.Context) error {
 		if err := runtime.processingManager.Startup(ctx); err != nil {
 			logger.Module("backup_asset_processing").Warn().Str("stage", "startup").Msg("备份资产处理运行时不可用，核心服务继续启动")
 		}
+		if requested && runtime.processingManager.bundledProcessingFingerprint != "" {
+			config, configErr := runtime.processingManager.ProcessingConfig()
+			if configErr == nil {
+				configErr = runtime.processingManager.prepareBundled(ctx, config)
+			}
+			if configErr != nil {
+				logger.Module("backup_asset_processing").Warn().Str("stage", "bundled_startup").Msg("内置 Worker 不可用，核心服务继续启动")
+			}
+			runtime.processingManager.setBundledPull(true)
+		}
 	}
 	if runtime.exportManager != nil {
 		if err := runtime.exportManager.Startup(ctx); err != nil {
 			logger.Module("backup_asset_export").Warn().Str("stage", "startup").Msg("备份资产导出运行时不可用，核心服务继续启动")
 		}
 	}
-	if runtime.recoveryManager != nil {
-		config, err := runtime.foundation.RecoveryConfig()
-		if err != nil {
-			return err
-		}
-		if err := runtime.recoveryManager.StartupWithConfig(ctx, config); err != nil {
-			return err
-		}
+	if err := runtime.startupRecovery(ctx, requested); err != nil {
+		return err
 	}
 	if runtime.retentionWorker != nil {
 		if err := runtime.retentionWorker.StartupPass(ctx); err != nil {
@@ -2653,6 +2896,21 @@ func (runtime *Runtime) StartupPass(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (runtime *Runtime) startupRecovery(ctx context.Context, allowed bool) error {
+	if runtime.recoveryManager == nil {
+		return nil
+	}
+	config, err := runtime.foundation.RecoveryConfig()
+	if err != nil {
+		return err
+	}
+	if manager, ok := runtime.recoveryManager.(*managedRecoveryRuntime); ok {
+		manager.publication.admissionBlocked.Store(!allowed)
+	}
+	ctx = context.WithValue(ctx, managedRecoveryRuntimeConfigContextKey{}, managedRecoveryRuntimeConfig{Recovery: config, GlobalAllowed: allowed})
+	return runtime.recoveryManager.StartupWithConfig(ctx, config)
 }
 
 func (runtime *Runtime) startSearchAfterEnableWithConfig(

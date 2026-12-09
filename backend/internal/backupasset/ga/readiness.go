@@ -2,6 +2,7 @@ package ga
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,13 +37,14 @@ const (
 )
 
 type ReadinessSnapshot struct {
-	Class              InstallationClass
-	Status             ReadinessStatus
-	InventoryComplete  bool
-	InventoryDigest    string
-	AcknowledgedDigest string
-	ExportRootValid    bool
-	KeyDomainsReady    bool
+	Class                InstallationClass
+	Status               ReadinessStatus
+	InventoryComplete    bool
+	InventoryDigest      string
+	AcknowledgedDigest   string
+	ExportRootValid      bool
+	KeyDomainsReady      bool
+	PriorEmptyEnablement bool
 }
 
 type ReadinessSource interface {
@@ -106,7 +108,7 @@ func (source *DatabaseReadiness) CurrentReadiness(ctx context.Context) (Readines
 		return ReadinessSnapshot{}, fmt.Errorf("%w: %w", ErrEnablementBlocked, runResult.Error)
 	}
 	snapshot.InventoryComplete = runResult.RowsAffected > 0 &&
-		run.Status == InventoryRunComplete &&
+		run.Status == InventoryRunComplete && run.ErrorCategory == "" &&
 		strings.TrimSpace(run.Digest) == snapshot.InventoryDigest &&
 		snapshot.InventoryDigest != ""
 
@@ -117,6 +119,27 @@ func (source *DatabaseReadiness) CurrentReadiness(ctx context.Context) (Readines
 		snapshot.Status = ReadinessAcknowledged
 	default:
 		snapshot.Status = ReadinessReady
+	}
+	if snapshot.Class == InstallationExisting && snapshot.Status == ReadinessReady &&
+		installation.EnablementSucceededAt != nil && !installation.EnablementSucceededAt.IsZero() {
+		emptyDigest, err := inventoryDigest(InventoryDocument{
+			Candidates: []InventoryCandidate{}, Conflicts: []InventoryConflict{},
+		})
+		if err != nil {
+			return ReadinessSnapshot{}, fmt.Errorf("%w: %w", ErrEnablementBlocked, err)
+		}
+		emptyCounts, err := json.Marshal(InventoryCounts{})
+		if err != nil {
+			return ReadinessSnapshot{}, fmt.Errorf("%w: %w", ErrEnablementBlocked, err)
+		}
+		if run.Digest == emptyDigest && installation.InventoryDigest == emptyDigest && run.CountsJSON == string(emptyCounts) {
+			var previous model.BackupAssetInventoryRun
+			result := source.db.WithContext(ctx).Select("id").Where("status = ? AND digest <> ?", InventoryRunComplete, emptyDigest).Limit(1).Find(&previous)
+			if result.Error != nil {
+				return ReadinessSnapshot{}, fmt.Errorf("%w: %w", ErrEnablementBlocked, result.Error)
+			}
+			snapshot.PriorEmptyEnablement = result.RowsAffected == 0
+		}
 	}
 	return snapshot, nil
 }
@@ -139,6 +162,9 @@ func EvaluateEnablement(snapshot ReadinessSnapshot) error {
 		}
 		return nil
 	case InstallationExisting:
+		if snapshot.Status == ReadinessReady && snapshot.PriorEmptyEnablement && snapshot.InventoryDigest != "" {
+			return nil
+		}
 		if snapshot.InventoryDigest == "" || snapshot.AcknowledgedDigest != snapshot.InventoryDigest {
 			if snapshot.Status == ReadinessReady || snapshot.Status == ReadinessAcknowledged {
 				return ErrEnablementAckRequired

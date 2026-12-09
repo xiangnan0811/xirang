@@ -896,6 +896,7 @@ type Manager struct {
 	publicationCoordinator         publication.Coordinator
 	lineageGuard                   publication.LineageGuard
 	backupSourceCompletionObserver BackupSourceCompletionObserver
+	reservedRuntimeSourceValidator func(context.Context, string) error
 	legacyBlockRecorder            publication.LegacyBlockRecorder
 	managedRetention               ManagedRecoveryPointRetention
 	resticRetentionFunc            func(context.Context, model.Policy, model.Task)

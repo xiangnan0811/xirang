@@ -285,7 +285,7 @@ func TestManagedRecoveryAuthorizationFacadeBorrowsPublishedAdmissionAndWakesExec
 	publication := newManagedRecoveryPublication()
 	facade := &managedRecoveryAuthorizationFacade{publication: publication}
 	request := recovery.RecoveryAuthorizationRequest{Operation: recovery.AuthorizationReceiptExecute}
-	if _, err := facade.Authorize(context.Background(), request); !errors.Is(err, recovery.ErrRecoveryPlanUnavailable) {
+	if _, err := facade.Authorize(context.Background(), request); !errors.Is(err, recovery.ErrAuthorizationUnavailable) {
 		t.Fatalf("unpublished authorization error=%v", err)
 	}
 
@@ -318,7 +318,7 @@ func TestManagedRecoveryAuthorizationFacadeBorrowsPublishedAdmissionAndWakesExec
 		t.Fatal("durable execute result did not wake the Recovery worker")
 	}
 	graph.admissionEnabled = false
-	if _, _, err := facade.ReplayAuthorization(context.Background(), request); !errors.Is(err, recovery.ErrRecoveryPlanUnavailable) {
+	if _, _, err := facade.ReplayAuthorization(context.Background(), request); !errors.Is(err, recovery.ErrAuthorizationUnavailable) {
 		t.Fatalf("disabled replay error=%v", err)
 	}
 }
@@ -2570,9 +2570,11 @@ func TestRecoveryProductionAuthorityRuntimePublishesCompleteGraphOnceAfterReconc
 	if err != nil {
 		t.Fatalf("Runtime.New with production Recovery authorities: %v", err)
 	}
+	runtime.processingManager.bundledProcessingFingerprint = strings.Repeat("a", 64)
 	if err := runtime.processingManager.Startup(context.Background()); err != nil {
 		t.Fatalf("start genuinely configured Processing runtime: %v", err)
 	}
+	runtime.processingManager.bundledScanner.Store(true)
 	if !runtime.processingManager.recoverySecurityReady() || runtime.processingManager.malwareEvidence == nil {
 		t.Fatalf("configured Processing ready=%t evidence=%T",
 			runtime.processingManager.recoverySecurityReady(), runtime.processingManager.malwareEvidence)
@@ -2624,9 +2626,11 @@ func TestRecoveryProductionAuthorityRuntimePublishesCompleteGraphOnceAfterReconc
 	if err != nil {
 		t.Fatalf("construct process runtime before enabled Recovery startup: %v", err)
 	}
+	candidate.processingManager.bundledProcessingFingerprint = strings.Repeat("a", 64)
 	if err := candidate.processingManager.Startup(context.Background()); err != nil {
 		t.Fatalf("start candidate Processing runtime: %v", err)
 	}
+	candidate.processingManager.bundledScanner.Store(true)
 	candidateManager := candidate.recoveryManager.(*managedRecoveryRuntime)
 	if err := candidateManager.StartupWithConfig(context.Background(), config); !errors.Is(err, backupasset.ErrInvalidState) {
 		t.Fatalf("missing canonical alert dispatcher startup error=%v, want invalid state", err)
@@ -2659,87 +2663,295 @@ func TestRecoveryProductionAuthorityRuntimePublishesCompleteGraphOnceAfterReconc
 	}
 }
 
-func TestRecoveryProductionAuthorityRuntimeRejectsEnabledPublicationWithoutReadyProcessing(t *testing.T) {
+func TestRecoveryProductionAuthorityRuntimeStartsMaintenanceWithoutReadyProcessing(t *testing.T) {
 	for _, testCase := range []struct {
-		name                  string
-		startControlPlaneOnly bool
-		throughStartupPass    bool
+		name               string
+		processingMode     string
+		throughStartupPass bool
+		offlineTarget      bool
 	}{
 		{name: "Processing disabled", throughStartupPass: true},
-		{name: "Processing control plane only", startControlPlaneOnly: true},
+		{name: "Processing control plane only", processingMode: "control"},
+		{name: "unavailable target", throughStartupPass: true, offlineTarget: true},
+		{name: "Processing ready without a bundle", processingMode: "no-bundle"},
+		{name: "Processing startup failed", processingMode: "failed"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Setenv("APP_ENV", "development")
-			t.Setenv("DATA_ENCRYPTION_KEY", "FAKE_RUNTIME_RECOVERY_PROCESSING_READINESS_KEY")
 			secure.ResetForTesting()
 			t.Cleanup(secure.ResetForTesting)
-			db := openRuntimeTestDB(t)
+			db := openProcessingRuntimeTestDB(t)
 			if err := db.AutoMigrate(
-				&model.WrappedDomainKey{}, &model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryJob{},
+				&model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryJob{},
 				&model.BackupAssetRecoveryAttempt{}, &model.BackupAssetRecoveryNodeLease{},
-				&model.BackupAssetRecoveryEvidence{}, &model.Node{}, &model.Task{},
-				&model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{},
-				&model.RecoveryPoint{}, &model.BackupAssetManagedHistoryLatch{},
+				&model.BackupAssetRecoveryEvidence{}, &model.BackupAssetRecoveryResultSet{},
+				&model.BackupAssetRecoveryResult{}, &model.BackupAssetGuidedTarget{},
+				&model.Node{}, &model.Task{}, &model.BackupRepository{},
+				&model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{},
+				&model.BackupAssetManagedHistoryLatch{},
 			); err != nil {
 				t.Fatal(err)
 			}
 			settingsService := settings.NewService(db)
 			updates := map[string]string{"backup_assets.recovery.enabled": "true"}
-			if testCase.startControlPlaneOnly {
+			if testCase.processingMode != "" {
 				updates["backup_assets.enabled"] = "true"
+			}
+			if testCase.processingMode == "no-bundle" {
+				updates["backup_assets.worker_local_enabled"] = "true"
+				updates["backup_assets.derived_store_root"] = filepath.Join(t.TempDir(), "derived")
+			}
+			if testCase.processingMode == "failed" {
+				updates["backup_assets.worker_local_enabled"] = "true"
+				updates["backup_assets.derived_store_root"] = filepath.Join(t.TempDir(), "derived")
+				keyring := backupasset.NewKeyring(db, time.Now)
+				material, err := keyring.Ensure(context.Background(), backupasset.KeyDomainDerivedStore)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Model(&model.WrappedDomainKey{}).
+					Where("domain = ? AND version = ?", backupasset.KeyDomainDerivedStore, material.Version).
+					Update("wrapped_key", []byte("corrupt-derived-envelope")).Error; err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := settingsService.UpdateMany(updates); err != nil {
 				t.Fatal(err)
+			}
+			now := time.Now().UTC().Truncate(time.Second)
+			var armed runtimeCleanupKeyFixture
+			if testCase.offlineTarget {
+				if _, err := backupasset.NewKeyring(db, func() time.Time { return now }).Ensure(
+					context.Background(), backupasset.KeyDomainRecoveryCleanupOwnership,
+				); err != nil {
+					t.Fatalf("ensure usable Recovery cleanup key: %v", err)
+				}
+				armed = seedRuntimeCleanupKeyCurrentWork(t, db, now)
 			}
 			transport := &runtimeTransportFake{}
 			dependencies := Dependencies{
 				DB: db, Settings: settingsService, Transport: transport, StreamTransport: transport,
 				StagedPayload: &runtimeStagedPayloadFake{}, Metrics: publication.NoopMetrics{},
 				ContentMetrics: content.NoopMetrics{}, SessionRevocations: &runtimeSessionRevocationsFake{},
+				Now: func() time.Time { return now },
 			}
 			setRuntimeAlertDispatcherForTest(t, &dependencies, alerting.NewDispatcher(db, settingsService, nil))
 			runtime, err := New(dependencies)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if testCase.startControlPlaneOnly {
-				if err := runtime.processingManager.Startup(context.Background()); err != nil {
-					t.Fatalf("start Processing control plane: %v", err)
+			if testCase.processingMode != "" {
+				err := runtime.processingManager.Startup(context.Background())
+				if (err != nil) != (testCase.processingMode == "failed") {
+					t.Fatalf("Processing startup error=%v, mode=%s", err, testCase.processingMode)
 				}
 			}
-			if runtime.processingManager.ready.Load() || runtime.processingManager.malwareEvidence != nil {
-				t.Fatalf("non-ready Processing ready=%t malwareEvidence=%T",
-					runtime.processingManager.ready.Load(), runtime.processingManager.malwareEvidence)
+			if runtime.processingManager.recoverySecurityReady() != (testCase.processingMode == "no-bundle") {
+				t.Fatal("unexpected Processing store readiness")
 			}
 			manager := runtime.recoveryManager.(*managedRecoveryRuntime)
-			productionBuild := manager.build
-			manager.build = func(ctx context.Context, candidate backupasset.RecoveryConfig) (*managedRecoveryGraph, error) {
-				graph, buildErr := productionBuild(ctx, candidate)
-				if buildErr != nil || graph == nil {
-					return graph, buildErr
+			var unavailable *managedRecoveryDowngradeReconcilerFake
+			if testCase.offlineTarget {
+				unavailable = &managedRecoveryDowngradeReconcilerFake{err: recovery.ErrRecoveryReconciliationUnavailable}
+				build := manager.build
+				manager.build = func(ctx context.Context, config backupasset.RecoveryConfig) (*managedRecoveryGraph, error) {
+					graph, err := build(ctx, config)
+					if err == nil && graph != nil && config.Enabled {
+						graph.downgradeReconciler = unavailable
+						graph.reconciliationOwner.reconciler = unavailable
+					}
+					return graph, err
 				}
-				graph.reconcileMetadata = func(context.Context) error { return nil }
-				return graph, nil
 			}
 			config, err := runtime.foundation.RecoveryConfig()
 			if err != nil || !config.Enabled {
 				t.Fatalf("Recovery config=%+v err=%v", config, err)
 			}
-			installs := 0
-			manager.install = func(publication *managedRecoveryPublication, graph *managedRecoveryGraph) error {
-				installs++
-				return publication.publish(graph)
+			if err := manager.validate(context.Background(), config); !errors.Is(err, backupasset.ErrInvalidState) {
+				t.Fatalf("enabled transition without Processing security error=%v", err)
 			}
 			if testCase.throughStartupPass {
 				err = runtime.StartupPass(context.Background())
 			} else {
 				err = manager.StartupWithConfig(context.Background(), config)
 			}
-			if !errors.Is(err, backupasset.ErrInvalidState) {
-				t.Fatalf("enabled Recovery with non-ready Processing error=%v, want invalid state", err)
+			if err != nil {
+				t.Fatalf("start Recovery maintenance graph: %v", err)
 			}
-			if installs != 0 || manager.publication.current() != nil {
-				t.Fatalf("non-ready Processing installs=%d publication=%p", installs, manager.publication.current())
+			graph := manager.publication.current()
+			wantReconciliation := recovery.RecoveryReconciliationClear
+			if testCase.offlineTarget {
+				wantReconciliation = recovery.RecoveryReconciliationBlocked
+			}
+			if graph == nil || !graph.admissionEnabled || graph.workerCoordinator == nil || graph.cleanup == nil ||
+				graph.resultPublicationOwner == nil || graph.reconciliationOwner == nil ||
+				graph.currentReconciliationState() != wantReconciliation {
+				t.Fatalf("unexpected maintenance graph after reconciliation: %+v", graph)
+			}
+			if testCase.offlineTarget && (unavailable.calls.Load() != 1 || !graph.reconciliationOwner.runPass(context.Background()) || unavailable.calls.Load() != 2 || graph.currentReconciliationState() != recovery.RecoveryReconciliationBlocked) {
+				t.Fatal("unavailable target was not kept blocked and retried")
+			}
+			if testCase.offlineTarget {
+				job := loadRuntimeCleanupKeyJob(t, db, armed.jobID)
+				attempt := loadRuntimeCleanupKeyAttempt(t, db, armed.attemptID)
+				if job.State != "running" || job.FailureCategory != "" || job.WorkspacePhase != "reserved" ||
+					job.TransitionRevision != 7 || attempt.State != "running" || attempt.ClosedAt != nil {
+					t.Fatalf("Processing outage changed armed recovery evidence: job=%+v attempt=%+v", job, attempt)
+				}
+			}
+			if _, err := runtime.RecoveryOperations().CreatePlan(context.Background(), recovery.CreatePlanIntentRequest{}); !errors.Is(err, recovery.ErrRecoveryPlanUnavailable) {
+				t.Fatalf("plan admission error=%v", err)
+			}
+			if _, err := runtime.RecoveryAuthorization().Authorize(context.Background(), recovery.RecoveryAuthorizationRequest{}); !errors.Is(err, recovery.ErrAuthorizationUnavailable) {
+				t.Fatalf("write authorization error=%v", err)
+			}
+			currentMutation := false
+			if err := manager.TransitionCurrentWithRestore(context.Background(), func() error {
+				currentMutation = true
+				return nil
+			}, func() error { return nil }); err != nil || !currentMutation {
+				t.Fatalf("current target mutation without scanner: persisted=%t error=%v", currentMutation, err)
+			}
+			graph = manager.publication.current()
+			if graph == nil || graph.cleanup == nil {
+				t.Fatal("current target mutation lost Recovery maintenance")
+			}
+			if _, release, ok := manager.publication.acquireAdmission(); ok {
+				release()
+				t.Fatal("current target mutation admitted Recovery without scanner proof")
+			}
+			persisted := false
+			if err := manager.TransitionSettings(context.Background(), config, func() error {
+				persisted = true
+				return nil
+			}); !errors.Is(err, backupasset.ErrInvalidState) || persisted || manager.publication.current() != graph {
+				t.Fatalf("unready transition error=%v persisted=%t graph=%p", err, persisted, manager.publication.current())
+			}
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			graph.run(canceled)
+			graph.worker.runMu.Lock()
+			workerStarted := graph.worker.runDone != nil
+			graph.worker.runMu.Unlock()
+			if !workerStarted {
+				t.Fatal("maintenance graph did not start the worker")
+			}
+			// Later Processing readiness must not silently reopen the startup graph.
+			runtime.processingManager.mu.Lock()
+			runtime.processingManager.malwareEvidence = &processingRuntimeMalwareEvidenceReaderFake{}
+			runtime.processingManager.mu.Unlock()
+			runtime.processingManager.ready.Store(true)
+			if !runtime.processingManager.recoverySecurityReady() {
+				t.Fatal("test did not restore Processing readiness")
+			}
+			if _, err := runtime.RecoveryOperations().CreatePlan(context.Background(), recovery.CreatePlanIntentRequest{}); !errors.Is(err, recovery.ErrRecoveryPlanUnavailable) {
+				t.Fatalf("plan admission reopened after Processing readiness: %v", err)
+			}
+			if testCase.offlineTarget {
+				return
+			}
+			disabled := config
+			disabled.Enabled = false
+			for _, failure := range []string{"persist", "build"} {
+				injected := errors.New("injected transition failure")
+				build := manager.build
+				if failure == "build" {
+					manager.build = func(ctx context.Context, candidate backupasset.RecoveryConfig) (*managedRecoveryGraph, error) {
+						if !candidate.Enabled {
+							return nil, injected
+						}
+						return build(ctx, candidate)
+					}
+				}
+				restored := false
+				err := manager.TransitionSettingsWithRestore(context.Background(), disabled, func() error {
+					if failure == "persist" {
+						return injected
+					}
+					return nil
+				}, func() error { restored = true; return nil })
+				manager.build = build
+				graph = manager.publication.current()
+				if !errors.Is(err, injected) || !restored || graph == nil || graph.reconciliationReady.Load() || manager.downgradeFenced {
+					t.Fatalf("%s rollback error=%v restored=%t graph=%p fenced=%t", failure, err, restored, graph, manager.downgradeFenced)
+				}
+			}
+			if testCase.processingMode == "control" || testCase.processingMode == "no-bundle" {
+				if testCase.processingMode == "no-bundle" {
+					disabled := config
+					disabled.Enabled = false
+					if err := manager.TransitionSettings(context.Background(), disabled, func() error {
+						return settingsService.Update("backup_assets.recovery.enabled", "false")
+					}); err != nil {
+						t.Fatalf("disable before bundle activation: %v", err)
+					}
+					runtime.processingManager.bundledProcessingFingerprint = strings.Repeat("a", 64)
+					runtime.processingManager.bundledScanner.Store(true)
+					if err := manager.TransitionSettings(context.Background(), config, func() error {
+						return settingsService.Update("backup_assets.recovery.enabled", "true")
+					}); err != nil {
+						t.Fatalf("enable with bundle: %v", err)
+					}
+					if graph = manager.publication.current(); graph == nil || !graph.admissionEnabled {
+						t.Fatalf("enabled graph unavailable: %+v", graph)
+					}
+					runtime.processingManager.bundledProcessingFingerprint = ""
+				}
+				events := []string{}
+				runtime.exportManager = &runtimeExportSettingsManagerFake{events: &events}
+				if err := runtime.admission.InitializeManaged(context.Background()); err != nil {
+					t.Fatalf("initialize managed admission: %v", err)
+				}
+				runtime.contentManager = &runtimeContentManagerFake{events: &events}
+				current, err := settingsService.BackupAssetSettingsSnapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				apply := func(overlay map[string]string) error {
+					effective := make(map[string]string, len(current))
+					for key, value := range current {
+						effective[key] = value
+					}
+					for key, value := range overlay {
+						effective[key] = value
+					}
+					err := runtime.TransitionBackupAssetSettingsContextWithRestore(
+						context.Background(), current, overlay, effective, backupasset.ExportConfig{},
+						func(context.Context) error { return settingsService.UpdateMany(overlay) },
+						func(context.Context) error { return nil },
+					)
+					if err == nil {
+						current = effective
+					}
+					return err
+				}
+				for _, overlay := range []map[string]string{
+					{"backup_assets.export.enabled": "true", "backup_assets.recovery.enabled": "true"},
+					{"backup_assets.enabled": "false"},
+				} {
+					if err := apply(overlay); err != nil {
+						t.Fatalf("unchanged Recovery intent transition %v: %v", overlay, err)
+					}
+					graph = manager.publication.current()
+					if graph == nil || graph.reconciliationReady.Load() || graph.reconciliationOwner == nil ||
+						graph.currentReconciliationState() != recovery.RecoveryReconciliationClear {
+						t.Fatalf("transition did not retain reconciled maintenance graph: %+v", graph)
+					}
+					mode, err := runtime.admission.CurrentMode()
+					if err != nil || (overlay["backup_assets.enabled"] == "false") == (mode == publication.AdmissionManaged) {
+						t.Fatalf("admission mode after %v: %s, error=%v", overlay, mode, err)
+					}
+					if _, err := runtime.RecoveryOperations().CreatePlan(context.Background(), recovery.CreatePlanIntentRequest{}); !errors.Is(err, recovery.ErrRecoveryPlanUnavailable) {
+						t.Fatalf("suspended plan admission error=%v", err)
+					}
+				}
+				if err := apply(map[string]string{"backup_assets.recovery.enabled": "false"}); err != nil {
+					t.Fatalf("disable Recovery: %v", err)
+				}
+				graph = manager.publication.current()
+				if err := apply(map[string]string{"backup_assets.recovery.enabled": "true"}); !errors.Is(err, backupasset.ErrInvalidState) || manager.publication.current() != graph {
+					t.Fatalf("enable Recovery without bundle error=%v", err)
+				}
 			}
 		})
 	}
@@ -5166,6 +5378,56 @@ type managedRecoveryBusyExpiryCoordinator struct {
 func (coordinator *managedRecoveryBusyExpiryCoordinator) SettleExpiredGuidedJobs(context.Context) error {
 	coordinator.settled <- struct{}{}
 	return nil
+}
+
+type managedRecoveryMaintenanceExpiryCoordinator struct {
+	*managedRecoveryWorkerCoordinatorFake
+	settled chan struct{}
+}
+
+func (coordinator *managedRecoveryMaintenanceExpiryCoordinator) SettleExpiredGuidedJobs(context.Context) error {
+	coordinator.settled <- struct{}{}
+	return nil
+}
+
+func TestManagedRecoveryMaintenanceSettlesExpiryWithoutClaims(t *testing.T) {
+	coordinator := &managedRecoveryMaintenanceExpiryCoordinator{
+		managedRecoveryWorkerCoordinatorFake: &managedRecoveryWorkerCoordinatorFake{
+			claims: make(chan struct{}, 2), takeovers: make(chan struct{}, 2),
+		},
+		settled: make(chan struct{}, 2),
+	}
+	timer := newManagedRecoveryTimerFake()
+	worker, err := newManagedRecoveryWorker(managedRecoveryWorkerDependencies{
+		Coordinator: coordinator, WorkerID: "recovery-maintenance-expiry", WorkerConcurrency: 1,
+		TakeoverCadence: time.Hour, RetryBase: time.Second, RetryMaxDelay: time.Minute,
+		Policy: managedRecoveryWorkerPolicyForTest(), NewTimer: func(time.Duration) managedRecoveryTimer { return timer },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.maintenanceOnly = true
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { worker.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	for index := range 2 {
+		if index > 0 {
+			timer.ticks <- time.Now()
+		}
+		select {
+		case <-coordinator.settled:
+		case <-time.After(time.Second):
+			t.Fatal("maintenance did not settle guided expiry")
+		}
+	}
+	select {
+	case <-coordinator.claims:
+		t.Fatal("maintenance claimed Recovery work")
+	case <-coordinator.takeovers:
+		t.Fatal("maintenance took over Recovery work")
+	default:
+	}
 }
 
 func TestManagedRecoveryWorkerSettlesExpiryWhileSlotBusy(t *testing.T) {

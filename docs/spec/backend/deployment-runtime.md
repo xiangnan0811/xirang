@@ -4,7 +4,7 @@
 
 ## 官方入口与配置
 
-根 `docker-compose.yml` 是唯一官方生产 Compose。Core 镜像为 `linnea7171/xirang:${IMAGE_TAG:-latest}`，`IMAGE_TAG` 是 Core 镜像选择变量；不增加 registry、namespace 或 image-name 分拆变量。可选本地 Worker 的构建标识不属于 Core 的公共镜像选择。
+根 `docker-compose.yml` 是唯一官方生产 Compose。All-in-One 镜像为 `linnea7171/xirang:${IMAGE_TAG:-latest}`，内含 Core、受限 Worker 和镜像固定的扫描定义；`IMAGE_TAG` 是公共镜像选择变量，不增加 registry、namespace 或 image-name 分拆变量。可选本地独立 Worker 的构建标识不属于公共镜像选择。
 
 公开 HTTP 端口映射 `10761:10761`。TLS 由外部反向代理/负载均衡器管理，镜像不提供证书挂载、HTTPS 监听或内置重定向。容器后端 `SERVER_ADDR=:3000`，Nginx 上游 `127.0.0.1:3000`；源码运行的默认值为 `:8080`，不承诺仅绑定回环地址。
 
@@ -42,14 +42,9 @@ root；采用同一次原生采集的完整八事务，其他包版本、固定�
 保持不变。生成的 Worker APK 投影编译进程序，自动推进 toolchain／pipeline 指纹；
 旧二进制、闭包或签名 receipt 不能作为新输入的证明。
 
-修复须同源重建并替换 Core／Worker，重新生成架构匹配的最终闭包、attestations、
-授权签名 bundle 和 proof 后配套切换。先保全数据库、匹配密钥、配置与备份副本，
-暂停新工作并排空旧 Core／Worker owner 的在途操作；输入锁不会修补已启动进程或
-外部 PostgreSQL 服务。不新增运行时配置或 schema migration，Worker 仍默认关闭。
-回退须恢复匹配整套旧镜像、二进制与制品，并会恢复上述旧漏洞；既有数据库降级限制
-继续适用。输入采集、CI 临时签名 fixture 和最终 CI 分别取证，均不表示生产部署。
+制品须同源重建 Core／Worker，重新生成架构匹配的最终闭包、attestations 和适用的授权签名 bundle／proof。使用独立 profile 的部署须配套切换其 Worker 与签名制品；官方内置路径随镜像标签整体更新。保全数据库、匹配密钥、配置与备份副本；跨数据合同迁移仍按原排空和恢复规则执行。输入锁不会修补已启动进程或外部 PostgreSQL 服务。不新增运行时配置或 schema migration；备份资产全局开关及独立 profile 默认值不变。回退须恢复匹配旧版本并遵守数据库降级限制，旧镜像会恢复上述漏洞；输入采集、CI 临时签名 fixture 和最终 CI 分别取证，均不表示生产部署。
 
-后端、supercronic、Nginx 任一关键子进程退出，容器退出并向其他子进程发 TERM 后等待，避免只剩 Nginx 对外提供 502。默认运行用户为 UID/GID 10000；entrypoint 可先以 root 修复 bind mount 权限再切换后端与定时器用户，挂载权限仍应在部署验证中实际检查。
+后端、supercronic、Nginx 任一关键子进程退出，容器退出并向其他子进程发 TERM 后等待，避免只剩 Nginx 对外提供 502。默认入口以 root 启动 supervisor，Core 及定时器使用 UID/GID `10000:10000`；内置 Worker 使用 `10003:10003`。入口仍可先修复 bind mount 权限，挂载权限应在部署验证中实际检查。内置 Worker 无法安全启动时 Core 继续运行，健康探针不证明处理可用。
 
 回归入口为 `scripts/test-core-compose.sh` 及其自测、入口脚本相关测试、`internal/api/router_test.go` 中 readyz 的健康/数据库关闭/nil DB 案例。Compose 渲染在临时环境使用示例 env，不能覆盖操作者现有 `.env`。
 
@@ -59,14 +54,16 @@ root；采用同一次原生采集的完整八事务，其他包版本、固定�
 
 | 存储 | 用途及约束 |
 | --- | --- |
-| `./data:/data` | SQLite 及应用数据，包括默认 known_hosts |
+| `./data:/data` | SQLite 及应用数据，包括默认 known_hosts；无对应旧挂载时亦保存各角色私有 Derived／Export 密文 |
 | `./backups:/backup` | 数据库备份；不等价于全部远程备份源或恢复点 |
 | `./logs:/logs` | 应用与 Nginx 文件日志 |
-| Core 的 derived/export named volumes | 备份资产衍生与导出密文，容器替换时保留；归领域生命周期管理 |
+| 既有 derived/export named volumes | 对应旧挂载存在时继续保存各角色密文；容器替换时保留，归领域生命周期管理 |
 | updater/worker runtime named volumes | 分隔的私有 socket 运行时，不能当业务备份目录 |
 | `/var/cache/xirang/asset-content` | 独立、非持久化的认证内容缓存，不声明为 volume |
 
-备份资产 named volume 的挂载者、权限、排他用途及 parser/updater 隔离见[处理与导出合同](../domains/backup-processing-export.md)，缓存根身份校验见[内容交付合同](../domains/backup-content-delivery.md)。不得以“只有三个 bind mount”为由删除 named volume 或丢失密文。
+入口在未显式指定根时分别检查两个旧挂载；有对应挂载则继续使用，无挂载则使用 `/data/.xirang-asset-runtime/derived` 或 `/data/.xirang-asset-runtime/export`。Core 校验角色路径、来源及物理别名分离和已有活动密文，不安全时失败关闭；不得删除已有卷或把缺失密文视为空存储。详细边界见[处理与导出合同](../domains/backup-processing-export.md)，缓存根身份校验见[内容交付合同](../domains/backup-content-delivery.md)。
+
+官方镜像的 `BACKUP_ASSETS_RECOVERY_ENABLED` 和 `BACKUP_ASSETS_EXPORT_ENABLED` 默认均为 `true`；环境变量及 Settings 数据库覆盖仍生效，代码默认值和 `backup_assets.enabled` 全局门禁不变。这些默认请求值不替代库存就绪、恢复授权或安全证据。
 
 All-in-One 镜像默认写 `/logs/xirang.log` 并启用 Core 文件轮转。Compose 的 Docker `json-file` 按 `max-size=10m`、`max-file=3` 轮转 stdout/stderr；Nginx 文件日志仍由宿主机轮转。Core 文件上限、兼容开关和故障行为见[日志合同](logging-guidelines.md)及[部署指南](../../deployment.md#轮转宿主机日志文件)。
 
@@ -260,13 +257,16 @@ overdue_running；锁已释放但没有完成记录则只读推导 interrupted�
 介质上保存失败事实，也不以回滚文件或重建状态掩盖不确定结果。
 损坏状态不自动覆盖或重置身份；运维须保全现场并从匹配的私有状态备份恢复。
 
-## 内容网关与可选 Worker
+<a id="内容网关与可选-worker"></a>
+## 内容网关与 Worker
 
 资产内容精确路由与形状兜底路由的顺序、Range、buffering、75 秒网关上限、独立脱敏日志和转发头安全全部归[内容交付合同](../domains/backup-content-delivery.md)，改动 Nginx 时运行 `check-asset-content-nginx.sh` 及变异自测，并以实际渲染模板验证。应用授权和更短 deadline 仍是最终边界。
 
-Worker 保持可选、本地构建且不发布公共镜像。启用能力与安装就绪不能混为一谈；Core-only 运行保留 `10761` 入口。Compose 改动须通过 `check-compose-config.sh` 及自测；涉及 Worker 的静态检查使用 `ASSET_WORKER_STATIC_ONLY=1 scripts/test-asset-worker.sh`，静态通过不代表实际沙箱或容器验收完成。
+官方镜像内置 Worker 使用独立身份、私有继承通道、Landlock 与 seccomp；镜像闭包、`/dev/shm` tmpfs、内核隔离等前提及宿主 swap 策略见[处理与导出合同](../domains/backup-processing-export.md)。内置扫描定义随镜像固定，运行前提不满足时处理失败关闭而 Core 保持可用。已有安装按原标签升级流程替换整个镜像，不需要额外 Docker 参数、挂载、sidecar、密钥或签名包操作；现有备份资产和恢复准入仍生效。独立 Worker profile 仍仅供本地构建验证。Compose 改动须通过 `check-compose-config.sh` 及自测；涉及独立 Worker 的静态检查使用 `ASSET_WORKER_STATIC_ONLY=1 scripts/test-asset-worker.sh`，静态通过不代表实际沙箱或容器验收完成。
 
 依赖固定、镜像发布、版本来源与部署文档同步归维护者主文。[Go 工具链升级](../../maintainers/automation.md#go-工具链升级)须同时覆盖模块声明、Core/Worker/supercronic 构建和 Worker 指纹，保持 CGO 与运行镜像的 libc 兼容。Alpine 软件源移除已锁定版本时，按[镜像构建依赖](../../maintainers/automation.md#镜像构建依赖)核对两个架构的可安装版本；包解析错误中出现的基础镜像已安装旧版本不是降级依据，安全修复库仍须保留精确锁定。修改镜像/配置后按贡献指南执行对应 backend、frontend、YAML、Nginx、文档及 CI 门禁；本篇不以文档检查代替真实容器运行证据。
+
+下列依赖更新中的闭包和签名包是制品构建及独立 profile 的要求；官方内置路径由镜像携带配套制品，不要求部署者另行重建或导入。既有跨数据合同迁移、备份和恢复门禁不因此改变。
 
 共享加密库补丁不改变 BuilderBase 或运行接口，但必须同步两个镜像与生产工具链 inventory；工具链和 pipeline 指纹按新 inventory 派生。两架构运行时闭包及签名运行包须按新源码重新生成，并保持 Core/Worker 一致，不能手改摘要或把旧闭包声明为新包版本。
 

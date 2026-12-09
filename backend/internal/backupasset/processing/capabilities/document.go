@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"io"
+	"os"
 	"path"
 	"strings"
 
@@ -108,14 +109,23 @@ func inspectDocumentPackage(input []byte, mediaType string, odf bool) error {
 		return ErrInvalidToolOutput
 	}
 	members := make(map[string]bool, len(reader.File))
+	seen := make(map[string]bool, len(reader.File))
 	lookup := make(map[string]*zip.File, len(reader.File))
 	var expanded uint64
 	for _, file := range reader.File {
-		clean, pathErr := validateArchivePath(file.Name, 32)
-		lower := strings.ToLower(clean)
 		mode := file.FileInfo().Mode()
-		if pathErr != nil || members[lower] || file.Flags&1 != 0 || mode.IsDir() || !mode.IsRegular() ||
-			mode&(0o7000) != 0 || file.UncompressedSize64 > documentPackageMaxEntryBytes ||
+		isDir := mode.Type() == os.ModeDir && strings.HasSuffix(file.Name, "/")
+		name := file.Name
+		if isDir {
+			name = strings.TrimSuffix(name, "/")
+		}
+		clean, pathErr := validateArchivePath(name, 32)
+		lower := strings.ToLower(clean)
+		collision := archivePathCollisionKey(clean)
+		if pathErr != nil || seen[collision] || file.Flags&1 != 0 ||
+			mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || (!mode.IsRegular() && !isDir) ||
+			(isDir && (file.Method != zip.Store || file.CRC32 != 0 || file.CompressedSize64 != 0 || file.UncompressedSize64 != 0)) ||
+			file.UncompressedSize64 > documentPackageMaxEntryBytes ||
 			file.UncompressedSize64 > uint64(documentPackageMaxExpandedBytes)-expanded ||
 			(file.CompressedSize64 == 0 && file.UncompressedSize64 > 0) ||
 			(file.CompressedSize64 > 0 && file.UncompressedSize64 > file.CompressedSize64*documentPackageMaxRatio) {
@@ -123,6 +133,10 @@ func inspectDocumentPackage(input []byte, mediaType string, odf bool) error {
 		}
 		if activeDocumentMember(lower, odf) {
 			return capabilityspec.ErrUnsupportedMedia
+		}
+		seen[collision] = true
+		if isDir {
+			continue
 		}
 		expanded += file.UncompressedSize64
 		members[lower] = true
@@ -218,6 +232,7 @@ func inspectDocumentXML(payload []byte, memberName string, odf bool, members map
 	}
 	decoder := xml.NewDecoder(bytes.NewReader(payload))
 	decoder.Strict = true
+	emptyScripts := false
 	tokens := 0
 	for {
 		if tokens >= maximumTokens {
@@ -231,6 +246,20 @@ func inspectDocumentXML(payload []byte, memberName string, odf bool, members map
 			return tokens, ErrInvalidToolOutput
 		}
 		tokens++
+		if emptyScripts {
+			switch value := token.(type) {
+			case xml.CharData:
+				if strings.TrimSpace(string(value)) == "" {
+					continue
+				}
+			case xml.EndElement:
+				if value.Name.Space == "urn:oasis:names:tc:opendocument:xmlns:office:1.0" && value.Name.Local == "scripts" {
+					emptyScripts = false
+					continue
+				}
+			}
+			return tokens, capabilityspec.ErrUnsupportedMedia
+		}
 		switch value := token.(type) {
 		case xml.Directive:
 			return tokens, capabilityspec.ErrUnsupportedMedia
@@ -246,6 +275,10 @@ func inspectDocumentXML(payload []byte, memberName string, odf bool, members map
 		}
 		local := strings.ToLower(start.Name.Local)
 		space := strings.ToLower(start.Name.Space)
+		if odf && start.Name.Space == "urn:oasis:names:tc:opendocument:xmlns:office:1.0" && start.Name.Local == "scripts" && len(start.Attr) == 0 {
+			emptyScripts = true
+			continue
+		}
 		if odf && (strings.Contains(local, "script") || strings.Contains(local, "macro") || strings.Contains(space, "script")) {
 			return tokens, capabilityspec.ErrUnsupportedMedia
 		}
@@ -263,6 +296,9 @@ func inspectDocumentXML(payload []byte, memberName string, odf bool, members map
 					strings.HasPrefix(lowerValue, "scripts/") {
 					return tokens, capabilityspec.ErrUnsupportedMedia
 				}
+			}
+			if odf && namespace == "http://www.w3.org/1999/xlink" && ((name == "type" && value == "simple") || (name == "show" && value == "embed") || (name == "actuate" && value == "onLoad")) {
+				continue
 			}
 			if odf && (name == "href" || strings.Contains(namespace, "xlink")) && externalDocumentReference(value, memberName, members) {
 				return tokens, capabilityspec.ErrUnsupportedMedia

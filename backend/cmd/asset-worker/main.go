@@ -53,6 +53,9 @@ func runAssetWorkerWithRuntimeClosureWriter(ctx context.Context, args []string, 
 		}
 		return writer()
 	}
+	if len(args) == 1 && args[0] == "--bundled-worker" {
+		return runBundledWorker(ctx)
+	}
 	return runAssetWorkerService(ctx, args)
 }
 
@@ -119,7 +122,17 @@ func writeAssetWorkerPreflightDiagnostic(writer io.Writer, bundleReady, runnerRe
 }
 
 func parseAssetWorkerOptions(args []string) (assetWorkerOptions, error) {
+	return parseAssetWorkerOptionsForTransport(args, false)
+}
+
+func parseAssetWorkerOptionsForTransport(args []string, bundled bool) (assetWorkerOptions, error) {
 	options := assetWorkerOptions{bundleRoot: assetWorkerBundleRoot}
+	artifactMaxBytes := int64(64 << 20)
+	if bundled {
+		for _, profile := range capabilityspec.WorkerProfiles() {
+			artifactMaxBytes = max(artifactMaxBytes, profile.Limits.MaxOutputBytes)
+		}
+	}
 	flags := flag.NewFlagSet("asset-worker", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&options.client.LocalSocketPath, "local-socket", "", "Core Unix socket")
@@ -129,7 +142,7 @@ func parseAssetWorkerOptions(args []string) (assetWorkerOptions, error) {
 	flags.StringVar(&options.client.RemoteServerCAFile, "remote-server-ca", "", "Core server CA")
 	flags.Int64Var(&options.client.JSONMaxBytes, "json-max-bytes", 64<<10, "protocol JSON ceiling")
 	flags.Int64Var(&options.client.InputMaxBytes, "input-max-bytes", 16<<20, "per-read Input ceiling")
-	flags.Int64Var(&options.client.ArtifactMaxBytes, "artifact-max-bytes", 64<<20, "per-artifact ceiling")
+	flags.Int64Var(&options.client.ArtifactMaxBytes, "artifact-max-bytes", artifactMaxBytes, "per-artifact ceiling")
 	flags.DurationVar(&options.client.RequestTimeout, "request-timeout", 30*time.Second, "protocol request timeout")
 	flags.StringVar(&options.runner.InstanceID, "instance-id", "", "optional non-secret instance ID")
 	flags.Int64Var(&options.runner.IdentityRevision, "identity-revision", 1, "Worker identity revision")
@@ -147,12 +160,19 @@ func parseAssetWorkerOptions(args []string) (assetWorkerOptions, error) {
 	}
 	local := strings.TrimSpace(options.client.LocalSocketPath)
 	remote := strings.TrimSpace(options.client.RemoteEndpoint)
-	if (local == "") == (remote == "") {
+	if !bundled && (local == "") == (remote == "") {
 		return assetWorkerOptions{}, errInvalidAssetWorkerConfig
 	}
 	if !filepath.IsAbs(options.tools.WorkspaceRoot) || filepath.Clean(options.tools.WorkspaceRoot) != options.tools.WorkspaceRoot ||
 		options.tools.WorkspaceRoot == "/" {
 		return assetWorkerOptions{}, errInvalidAssetWorkerConfig
+	}
+	if bundled {
+		if local != "" || remote != "" || options.client.RemoteClientCertFile != "" ||
+			options.client.RemoteClientKeyFile != "" || options.client.RemoteServerCAFile != "" {
+			return assetWorkerOptions{}, errInvalidAssetWorkerConfig
+		}
+		return options, nil
 	}
 	if local != "" {
 		if !filepath.IsAbs(local) || filepath.Clean(local) != local || options.client.RemoteClientCertFile != "" ||

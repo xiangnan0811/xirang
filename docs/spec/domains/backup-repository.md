@@ -255,7 +255,7 @@ workspace 与 ResultSet cleanup 的新 claim、接管及续租在计算 `now + c
 
 作业查询中的删除确认是可选投影，只适用于in_place+exact_mirror。其他模式返回无删除检查点；合法running、尚未armed且没有任何检查点历史的镜像attempt也返回无检查点。仍须验证镜像attempt的live claim、source/node lease与fence；未armed却有历史、已有armed历史或tuple矛盾不可作为正常“尚无确认”隐藏。普通作业进度仍走完整item/state一致性校验，查询不签发或放宽删除权限。
 
-enabled Recovery 仅当 Repository、target 和真正 ready 的 Processing malware evidence lifecycle 存在，且 metadata reconciliation 完成后才发布。Processing disabled/control-plane-only/stopped/无 installed reader 时不得发布 admission graph；非空对象指针不够。disabled Recovery 可不依赖 Processing 发布 cleanup/logical reconciliation/receipt reaping 等 maintenance，但不能 admission/effect。已发布后 reader 故障使 effect fail closed，maintenance 仍可用。
+enabled Recovery 仅当 Repository、target 和真正 ready 的 Processing malware evidence lifecycle 存在，且 metadata reconciliation 完成后才发布 admission graph；非空对象指针不够。启动时 Processing disabled/control-plane-only/stopped/无 installed reader，Core 可发布不接纳计划、授权或作业执行的 maintenance graph；既有 cleanup、结果补发、到期快捷作业结算、logical reconciliation 和 receipt reaping 继续，目标不可用时对账保持 blocked 并由 owner 重试，不能把未知证明为 clear。Processing 后来就绪不会自动开放该 graph。disabled Recovery 沿原语义仅运行 maintenance。已发布后 reader 故障使 effect fail closed，maintenance 仍可用。
 
 `StartupWithConfig`、`TransitionSettingsWithRestore`、`TransitionCurrentWithRestore` 必须保持 graph owner。current-config mutation 仅已启动并安装 config/graph 后可用，启动前在 validate/persist/build/publish 前拒绝，zero config 不能隐式成为 disabled installation。target-root facade 仅给安全 `RecoveryTargetRootSummary`，exact encrypted row/absence rollback 用 Recovery 私有 opaque token。
 

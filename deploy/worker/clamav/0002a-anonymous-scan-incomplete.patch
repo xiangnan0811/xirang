@@ -1,0 +1,272 @@
+--- a/libclamav/others.h
++++ b/libclamav/others.h
+@@ -219,8 +219,16 @@
+     struct timeval time_limit;
+     bool limit_exceeded; /* To guard against alerting on limits exceeded more than once, or storing that in the JSON metadata more than once. */
+     bool abort_scan;     /* So we can guarantee a scan is aborted, even if CL_ETIMEOUT/etc. status is lost in the scan recursion stack. */
++    cl_error_t xirang_incomplete;
+ } cli_ctx;
+ 
++static inline cl_error_t cli_xirang_incomplete(cli_ctx *ctx, cl_error_t cause)
++{
++    if (ctx->xirang_incomplete == CL_SUCCESS)
++        ctx->xirang_incomplete = cause;
++    return cause;
++}
++
+ #define STATS_ANON_UUID "5b585e8f-3be5-11e3-bf0b-18037319526c"
+ #define STATS_MAX_SAMPLES 50
+ #define STATS_MAX_MEM 1024 * 1024
+--- a/libclamav/scanners.c
++++ b/libclamav/scanners.c
+@@ -1087,7 +1087,7 @@
+ 
+     if (!(gz = gzdopen(fd, "rb"))) {
+         close(fd);
+-        return CL_EOPEN;
++        return cli_xirang_incomplete(ctx, CL_EOPEN);
+     }
+ 
+     if ((ret = cli_anon_scratch_create(&scratch, "clamav-gzip")) != CL_SUCCESS) {
+@@ -1108,7 +1108,10 @@
+         }
+     }
+ 
+-    gzclose(gz);
++    if (bytes < 0)
++        cli_xirang_incomplete(ctx, CL_EREAD);
++    if (gzclose(gz) != Z_OK)
++        cli_xirang_incomplete(ctx, CL_EREAD);
+ 
+     ret = cli_magic_scan_desc(fd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+     cli_anon_scratch_close(&scratch);
+@@ -1123,6 +1126,7 @@
+     cli_anon_scratch scratch;
+     z_stream z;
+     size_t at = 0, outsize = 0;
++    bool complete = false;
+     fmap_t *map = ctx->fmap;
+ 
+     cli_dbgmsg("in cli_scangzip()\n");
+@@ -1146,7 +1150,7 @@
+             cli_dbgmsg("GZip: Can't read %u bytes @ %lu.\n", bytes, (long unsigned)at);
+             inflateEnd(&z);
+             cli_anon_scratch_close(&scratch);
+-            return CL_EREAD;
++            return cli_xirang_incomplete(ctx, CL_EREAD);
+         }
+         at += bytes;
+         z.avail_in = bytes;
+@@ -1156,6 +1160,7 @@
+             z.next_out  = buff;
+             inf         = inflate(&z, Z_NO_FLUSH);
+             if (inf != Z_OK && inf != Z_STREAM_END && inf != Z_BUF_ERROR) {
++                cli_xirang_incomplete(ctx, CL_EUNPACK);
+                 if (sizeof(buff) == z.avail_out) {
+                     cli_dbgmsg("GZip: Bad stream, nothing in output buffer.\n");
+                     at = map->len;
+@@ -1176,8 +1181,11 @@
+                 break;
+             }
+             if (inf == Z_STREAM_END) {
++                complete = true;
+                 at -= z.avail_in;
+                 inflateReset(&z);
++                if (at < map->len)
++                    complete = false;
+                 break;
+             } else if (inf != Z_OK && inf != Z_BUF_ERROR) {
+                 at = map->len;
+@@ -1185,6 +1193,8 @@
+             }
+         } while (z.avail_out == 0);
+     }
++    if (!complete)
++        cli_xirang_incomplete(ctx, CL_EUNPACK);
+ 
+     inflateEnd(&z);
+ 
+@@ -1217,7 +1227,7 @@
+     rc             = BZ2_bzDecompressInit(&strm, 0, 0);
+     if (BZ_OK != rc) {
+         cli_dbgmsg("Bzip: DecompressInit failed: %d\n", rc);
+-        return CL_EOPEN;
++        return cli_xirang_incomplete(ctx, CL_EOPEN);
+     }
+ 
+     if ((ret = cli_anon_scratch_create(&scratch, "clamav-bzip")) != CL_SUCCESS) {
+@@ -1262,6 +1272,8 @@
+             strm.avail_out = sizeof(buf);
+         }
+     } while (BZ_STREAM_END != rc);
++    if (rc != BZ_STREAM_END)
++        cli_xirang_incomplete(ctx, CL_EUNPACK);
+ 
+     BZ2_bzDecompressEnd(&strm);
+ 
+@@ -1294,7 +1306,7 @@
+     if (rc != XZ_RESULT_OK) {
+         cli_errmsg("cli_scanxz: DecompressInit failed: %i\n", rc);
+         free(buf);
+-        return CL_EOPEN;
++        return cli_xirang_incomplete(ctx, CL_EOPEN);
+     }
+ 
+     if ((ret = cli_anon_scratch_create(&scratch, "clamav-xz")) != CL_SUCCESS) {
+@@ -1314,8 +1326,8 @@
+             off += avail;
+             if (!strm.avail_in) {
+                 cli_errmsg("cli_scanxz: premature end of compressed stream\n");
+-                ret = CL_EFORMAT;
+-                goto xz_exit;
++                cli_xirang_incomplete(ctx, CL_EFORMAT);
++                goto xz_scan;
+             }
+         }
+ 
+@@ -1323,12 +1335,13 @@
+         rc = cli_XzDecode(&strm);
+         if (XZ_RESULT_OK != rc && XZ_STREAM_END != rc) {
+             if (rc == XZ_DIC_HEURISTIC) {
++                cli_xirang_incomplete(ctx, CL_EMAXSIZE);
+                 ret = cli_append_potentially_unwanted(ctx, "Heuristics.XZ.DicSizeLimit");
+                 goto xz_exit;
+             }
+             cli_errmsg("cli_scanxz: decompress error: %d\n", rc);
+-            ret = CL_EFORMAT;
+-            goto xz_exit;
++            cli_xirang_incomplete(ctx, CL_EFORMAT);
++            goto xz_scan;
+         }
+         // cli_dbgmsg("cli_scanxz: xz decompressed %li of %li available bytes\n",
+         //            avail - strm.avail_in, avail);
+@@ -1357,6 +1370,7 @@
+         }
+     } while (XZ_STREAM_END != rc);
+ 
++xz_scan:
+     /* scan decompressed file */
+     ret = cli_magic_scan_desc(fd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+ 
+@@ -1384,6 +1398,8 @@
+     ret = cli_msexpand(ctx, ofd);
+ 
+     if (ret != CL_SUCCESS) { /* CL_VIRUS or some error */
++        if (ret != CL_VIRUS)
++            cli_xirang_incomplete(ctx, ret);
+         cli_anon_scratch_close(&scratch);
+         return ret;
+     }
+@@ -4085,6 +4101,8 @@
+         case CL_ETMPFILE:
+         case CL_ETMPDIR:
+         case CL_EMEM:
++            if (result_in != CL_VIRUS)
++                cli_xirang_incomplete(ctx, result_in);
+             cli_dbgmsg("Descriptor[%d]: halting after file scan because: %s\n", fmap_fd(ctx->fmap), cl_strerror(result_in));
+             halt_scan   = true;
+             *result_out = result_in;
+@@ -5572,9 +5590,13 @@
+     }
+ 
+ done:
++    if (status != CL_SUCCESS && status != CL_VIRUS && status != CL_VERIFIED)
++        cli_xirang_incomplete(&ctx, status);
+     // Filter the result from the post-scan hooks and stuff, so we don't propagate non-fatal errors.
+     // And to convert CL_VERIFIED -> CL_CLEAN
+     (void)result_should_goto_done(&ctx, status, &status);
++    if (status == CL_SUCCESS && (ctx.xirang_incomplete != CL_SUCCESS || ctx.limit_exceeded || ctx.abort_scan))
++        status = CL_EUNPACK;
+ 
+     if (logg_initialized) {
+         cli_logg_unsetup();
+--- a/libclamav/msexpand.c
++++ b/libclamav/msexpand.c
+@@ -180,6 +180,8 @@
+     if (w) {
+         WRITEBYTES;
+     }
++    if (wbytes < fsize)
++        cli_xirang_incomplete(ctx, CL_EREAD);
+ 
+     return CL_SUCCESS;
+ }
+--- a/libclamav/untar.c
++++ b/libclamav/untar.c
+@@ -153,14 +153,16 @@
+         if (!in_block && !nread)
+             break;
+ 
+-        if (!nread)
++        if (!nread) {
++            cli_xirang_incomplete(ctx, CL_EREAD);
+             block = zero;
++        }
+ 
+         if (!block) {
+             if (fout >= 0)
+                 cli_anon_scratch_close(&scratch);
+             cli_errmsg("cli_untar: block read error\n");
+-            return CL_EREAD;
++            return cli_xirang_incomplete(ctx, CL_EREAD);
+         }
+         pos += nread;
+ 
+--- a/libclamav/unzip.c
++++ b/libclamav/unzip.c
+@@ -343,6 +343,7 @@
+         return ret;
+     }
+ 
++    cli_xirang_incomplete(ctx, ret == CL_SUCCESS ? CL_EUNPACK : ret);
+     cli_anon_scratch_close(&scratch);
+     cli_dbgmsg("cli_unzip: extraction failed\n");
+     return ret;
+@@ -425,6 +426,7 @@
+     /* dconf */
+     if (ctx->dconf && !(ctx->dconf->archive & ARCH_CONF_PASSWD)) {
+         cli_dbgmsg("cli_unzip: decrypt - skipping encrypted file\n");
++        cli_xirang_incomplete(ctx, CL_EUNPACK);
+         return CL_SUCCESS;
+     }
+ 
+@@ -533,6 +535,8 @@
+             /* clean-up and return */
+             funmap(dcypt_map);
+         zd_clean:
++            if (ret != CL_SUCCESS && ret != CL_VIRUS)
++                cli_xirang_incomplete(ctx, ret);
+             cli_anon_scratch_close(&scratch);
+             return ret;
+         }
+@@ -544,6 +548,7 @@
+     }
+ 
+     cli_dbgmsg("cli_unzip: decrypt - skipping encrypted file, no valid passwords\n");
++    cli_xirang_incomplete(ctx, CL_EUNPACK);
+     return CL_SUCCESS;
+ }
+ 
+--- a/libclamav/7z_iface.c
++++ b/libclamav/7z_iface.c
+@@ -109,6 +109,8 @@
+ 
+     SzArEx_Init(&db);
+     res = SzArEx_Open(&db, &lookStream.s, &allocImp, &allocTempImp);
++    if (res != SZ_OK)
++        cli_xirang_incomplete(ctx, CL_EUNPACK);
+     if (res == SZ_ERROR_ENCRYPTED && SCAN_HEURISTIC_ENCRYPTED_ARCHIVE) {
+         cli_dbgmsg("cli_7unz: Encrypted header found in archive.\n");
+         found = cli_append_potentially_unwanted(ctx, "Heuristics.Encrypted.7Zip");
+@@ -176,8 +178,10 @@
+                 found = CL_VIRUS;
+                 break;
+             }
+-            if (res != SZ_OK)
++            if (res != SZ_OK) {
++                cli_xirang_incomplete(ctx, CL_EUNPACK);
+                 cli_dbgmsg("cli_unz: extraction failed with %d\n", res);
++            }
+             else if ((outBuffer == NULL) || (outSizeProcessed == 0)) {
+                 cli_dbgmsg("cli_unz: extracted empty file\n");
+             } else {

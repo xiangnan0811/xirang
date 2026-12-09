@@ -730,7 +730,7 @@ container_id=$("$DOCKER" create \
       tesseract-ocr-data-eng=5.5.1-r0 \
       vips-tools=8.17.3-r1 \
       gzip=1.14-r3 \
-      xz=5.8.4-r0 \
+      xz=5.8.5-r0 \
       zlib=1.4-r0 \
       zstd=1.6.0-r1; do
       apk info -e "$package" >/dev/null

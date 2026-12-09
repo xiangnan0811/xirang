@@ -1,6 +1,6 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:c40662eedb613ab088ffbb79a2e5f19a53dc53345dc6b32f89bb368ad42b82ce AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:321791958e45be9aaf27a9bc55c6150a040630acb56ea2694cf0a452fcbb6d84 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:c2b2f90206a6c26bf43422e37fc7e797dbac3ad56d013babecc51b3e7ac98b21 AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:bcae3333b6ca032431447640a87eacfc47cb205a3185b6c194c9c6e5996a2e24 AS worker-runtime-inputs
 
 # Retained golang:1.27.4-alpine3.24 platform images; upstream identities are in the lock.
 FROM docker.io/linnea7171/xirang@sha256:adf296efebd945f153f77f6fe1b7806be3f50f09c7edbc4f815deb8cb1932da4 AS worker-builder
@@ -64,7 +64,7 @@ RUN --network=none --mount=from=worker-runtime-inputs,source=/inputs,target=/bui
       tesseract-ocr-data-eng=5.5.1-r0 \
       tesseract-ocr=5.5.1-r0 \
       vips-tools=8.17.3-r1 \
-      xz=5.8.4-r0 \
+      xz=5.8.5-r0 \
       zlib=1.4-r0 \
       zstd=1.6.0-r1
 

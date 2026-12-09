@@ -35,6 +35,8 @@ export interface BackupGaReadiness {
   workerOptional: boolean;
   counts: BackupGaCounts;
   conflicts: BackupGaConflict[];
+  /** Server-authoritative enablement decision; absent on legacy payloads. */
+  canEnable?: boolean;
 }
 
 export type BackupGaInventory = BackupGaReadiness;
@@ -133,6 +135,7 @@ export function mapBackupGaReadiness(raw: unknown): BackupGaReadiness {
           return mapped === null ? [] : [mapped];
         })
       : [],
+    ...(typeof raw.can_enable === "boolean" ? { canEnable: raw.can_enable } : {}),
   };
 }
 

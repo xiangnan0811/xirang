@@ -615,11 +615,7 @@ Docker Hub、不读取发布凭据，也不创建远端 digest、manifest 或 pr
 attestation。
 
 每个矩阵任务都检查本地镜像的 `.Os`、`.Architecture` 与矩阵值匹配，并要求
-`.Id` 与 Buildx `imageid` 输出相等且非空；Trivy 使用该本地 image ID，并通过
-`TRIVY_PLATFORM`、`HIGH,CRITICAL`、`exit-code: 1` 和 `ignore-unfixed: true` 保持
-严格扫描门槛。随后使用架构专属的 Compose tag/project 执行 Core readiness
-smoke。因而该作业证明候选源码在两种原生平台上的构建、扫描和临时运行时检查，
-但不能证明 Docker Hub 已收到镜像或已完成正式发布。
+`.Id` 与 Buildx `imageid` 输出相等且非空。在默认 64 MiB `/dev/shm` 下，同一 image ID 的内置扫描器必须通过两个大归档用例。归档先放入 66 MiB 的数据，再放入嵌套 ZIP，分别验证清洁结果和 EICAR 测试特征检出。Trivy 使用该 ID 并设置 `TRIVY_PLATFORM`、`HIGH,CRITICAL`、`exit-code: 1` 和 `ignore-unfixed: true`。随后以架构专属的 Compose tag/project 验证 Core 就绪。
 
 正式发布所需的按 digest 推送、远端 digest 扫描、multi-arch manifest/tag 提升、
 凭据使用和 provenance attestation，仍只由[发布手册](release.md)规定的发布工作流
@@ -736,9 +732,7 @@ Alpine 索引可能将 `noarch` 改写成仓库架构；归档保留在线安装
 源码身份进入事务 manifest 和 lock，原始字节随该角色 carrier 长期保留。正式构建从
 固定 digest 的 `clamav-builder-inputs` 挂载 `/inputs`，以离线安装器验证角色、架构、
 roots 和全部字节，再从挂载内 `source/clamav-1.4.4.tar.gz` 读取源码，不在线下载。
-构建阶段 xz 开发库为 5.8.5，现有 Worker 运行时锁定 xz 5.8.4；已观察的 amd64
-原生构建中 `libclamav` 不直接依赖 liblzma，也没有未定义的 lzma 符号，且现有运行时
-通过扫描验证。仍须在最终两架构镜像检查实际动态链接闭包，不能仅凭构建库版本升级运行时。
+当前输入来自配方 `c7ebf85e55b805af48993eb712ae76b02577c5a1` 的[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/48315394874)。新增的 ClamAV 构建环境使用 `busybox`、`busybox-binsh`、`ssl_client` 的 `1.37.0-r31` 和 `musl`、`musl-dev`、`musl-utils` 的 `1.2.5-r24`，修复 CVE-2026-140044 与 CVE-2026-107891。构建包随该角色留存。Worker 运行时将 `xz` 和 `xz-libs` 从 `5.8.4-r0` 更新为 `5.8.5-r0`，并采用传递依赖 `libffi=3.8.3-r0`。最终两架构的镜像验收继续验证实际运行库和大归档扫描。
 
 归档复用 `docker.io/linnea7171/xirang` 与已有镜像推送凭据。每种输入各保存两份
 平台 carrier；Go、Node、Nginx、Alpine 的原始平台 manifest 和 blob 同时保留。

@@ -2335,3 +2335,88 @@ func (client *workerMalwareClientFake) Transition(ctx context.Context, request W
 	}
 	return client.workerRunnerClientFake.Transition(ctx, request)
 }
+
+type workerPullRecoveryFake struct {
+	*workerRunnerClientFake
+	firstErr  error
+	pulls     atomic.Int32
+	committed chan WorkerCommitManifestRequest
+}
+
+func (client *workerPullRecoveryFake) Pull(ctx context.Context, request WorkerPullRequest) (WorkerJobEnvelope, error) {
+	switch client.pulls.Add(1) {
+	case 1:
+		return WorkerJobEnvelope{}, client.firstErr
+	case 2:
+		return client.workerRunnerClientFake.Pull(ctx, request)
+	default:
+		return WorkerJobEnvelope{}, ErrNoWork
+	}
+}
+
+func (client *workerPullRecoveryFake) CommitManifest(ctx context.Context, request WorkerCommitManifestRequest) (WorkerCommitManifestResult, error) {
+	result, err := client.workerRunnerClientFake.CommitManifest(ctx, request)
+	client.committed <- request
+	return result, err
+}
+
+func TestWorkerRunnerPullFenceLossContinuesToSuccessor(t *testing.T) {
+	client := &workerPullRecoveryFake{
+		workerRunnerClientFake: newWorkerRunnerClientFake(),
+		firstErr:               ErrAttemptLost,
+		committed:              make(chan WorkerCommitManifestRequest, 1),
+	}
+	capabilities, err := NewWorkerCapabilitySet([]WorkerCapability{&workerNoopCapabilityFake{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewWorkerRunner(client, capabilities, WorkerRunnerConfig{
+		InstanceID: strings.Repeat("2", 32), IdentityRevision: 1, InteractiveSlots: 1,
+		HeartbeatInterval: time.Second, PullBackoff: time.Millisecond, GracePeriod: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(ctx) }()
+	select {
+	case manifest := <-client.committed:
+		if manifest.AttemptID != strings.Repeat("4", 32) {
+			t.Fatalf("successor manifest = %+v", manifest)
+		}
+	case err := <-done:
+		t.Fatalf("runner stopped before successor: %v", err)
+	case <-ctx.Done():
+		t.Fatal("runner did not commit successor")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if client.pulls.Load() < 2 {
+		t.Fatalf("pulls = %d", client.pulls.Load())
+	}
+}
+
+func TestWorkerRunnerPullSessionFailuresRemainTerminal(t *testing.T) {
+	for _, pullErr := range []error{ErrWorkerUnauthenticated, ErrWorkerQuarantined, ErrProtocolInvalid, ErrGrantDenied, errWorkerSessionClosed} {
+		t.Run(pullErr.Error(), func(t *testing.T) {
+			client := &workerPullRecoveryFake{workerRunnerClientFake: newWorkerRunnerClientFake(), firstErr: pullErr, committed: make(chan WorkerCommitManifestRequest, 1)}
+			runner, err := NewWorkerRunner(client, NewProductionWorkerCapabilitySet(), WorkerRunnerConfig{
+				InstanceID: strings.Repeat("2", 32), IdentityRevision: 1, InteractiveSlots: 1,
+				HeartbeatInterval: time.Second, PullBackoff: time.Millisecond, GracePeriod: time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runner.Run(context.Background()); !errors.Is(err, pullErr) {
+				t.Fatalf("Run = %v, want %v", err, pullErr)
+			}
+			if client.pulls.Load() != 1 {
+				t.Fatalf("pulls = %d", client.pulls.Load())
+			}
+		})
+	}
+}

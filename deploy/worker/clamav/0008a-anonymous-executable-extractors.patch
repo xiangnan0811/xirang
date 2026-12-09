@@ -1,0 +1,2040 @@
+--- a/libclamav/autoit.c
++++ b/libclamav/autoit.c
+@@ -37,6 +37,7 @@
+ #endif
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "others.h"
+ #include "scanners.h"
+ #include "autoit.h"
+@@ -634,11 +635,30 @@
+     return (uint32_t)UNP->bitmap.half.h;
+ }
+ 
++static cl_error_t autoit_scan_output(cli_ctx *ctx, const void *data, size_t length)
++{
++    cli_anon_scratch scratch;
++    cl_error_t ret = cli_anon_scratch_create(&scratch, "clamav-autoit");
++    if (ret != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, ret);
++    if (cli_writen(scratch.fd, data, length) != length)
++        ret = cli_xirang_incomplete(ctx, CL_EWRITE);
++    else if (lseek(scratch.fd, 0, SEEK_SET) == -1)
++        ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++    else {
++        ret = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++        if (ret != CL_SUCCESS && ret != CL_VIRUS)
++            cli_xirang_incomplete(ctx, ret);
++    }
++    cli_anon_scratch_close(&scratch);
++    return ret;
++}
++
+ /*********************
+  autoit3 EA05 handler
+ *********************/
+ 
+-static cl_error_t ea05(cli_ctx *ctx, const uint8_t *base, char *tmpd)
++static cl_error_t ea05(cli_ctx *ctx, const uint8_t *base)
+ {
+     cl_error_t status = CL_SUCCESS;
+     cl_error_t ret;
+@@ -646,13 +666,11 @@
+     uint8_t comp;
+     uint32_t s, m4sum = 0;
+     int i;
+-    unsigned int files  = 0;
+-    char tempfile[1024] = {0};
+-    int tempfd          = -1;
+     struct UNP UNP      = {0};
+     fmap_t *map         = ctx->fmap;
+ 
+     if (!fmap_need_ptr_once(map, base, 16)) {
++        status = cli_xirang_incomplete(ctx, CL_EREAD);
+         goto done;
+     }
+ 
+@@ -674,11 +692,13 @@
+         s = cli_readint32(base + 4) ^ 0x29bc;
+         if ((int32_t)s < 0) {
+             /* the original code wouldn't seek back here */
++            status = cli_xirang_incomplete(ctx, CL_EFORMAT);
+             goto done;
+         }
+         base += 8;
+         if (cli_debug_flag && s < sizeof(b)) {
+             if (!fmap_need_ptr_once(map, base, s)) {
++                status = cli_xirang_incomplete(ctx, CL_EREAD);
+                 goto done;
+             }
+             memcpy(b, base, s);
+@@ -689,16 +709,19 @@
+         base += s;
+ 
+         if (!fmap_need_ptr_once(map, base, 4)) {
++            status = cli_xirang_incomplete(ctx, CL_EREAD);
+             goto done;
+         }
+         s = cli_readint32(base) ^ 0x29ac;
+         if ((int32_t)s < 0) {
+             /* the original code wouldn't seek back here */
++            status = cli_xirang_incomplete(ctx, CL_EFORMAT);
+             goto done;
+         }
+         base += 4;
+         if (cli_debug_flag && s < sizeof(b)) {
+             if (!fmap_need_ptr_once(map, base, s)) {
++                status = cli_xirang_incomplete(ctx, CL_EREAD);
+                 goto done;
+             }
+ 
+@@ -710,6 +733,7 @@
+         base += s;
+ 
+         if (!fmap_need_ptr_once(map, base, 13)) {
++            status = cli_xirang_incomplete(ctx, CL_EREAD);
+             goto done;
+         }
+ 
+@@ -717,6 +741,7 @@
+         UNP.csize = cli_readint32(base + 1) ^ 0x45aa;
+         if ((int32_t)UNP.csize < 0) {
+             cli_dbgmsg("autoit: bad file size - giving up\n");
++            status = cli_xirang_incomplete(ctx, CL_EFORMAT);
+             goto done;
+         }
+ 
+@@ -731,12 +756,14 @@
+ 
+         base += 13 + 16;
+ 
+-        if (cli_checklimits("autoit", ctx, UNP.csize, 0, 0) != CL_CLEAN) {
++        if ((ret = cli_checklimits("autoit", ctx, UNP.csize, 0, 0)) != CL_CLEAN) {
++            cli_xirang_incomplete(ctx, ret);
+             base += UNP.csize;
+             continue;
+         }
+ 
+-        if (comp == 1 && UNP.csize < sizeof(union unaligned_32)) {
++        if (comp == 1 && UNP.csize < 8) {
++            cli_xirang_incomplete(ctx, CL_EFORMAT);
+             cli_dbgmsg("autoit: compressed size too small, skipping\n");
+             continue;
+         }
+@@ -747,6 +774,7 @@
+         }
+         if (!fmap_need_ptr_once(map, base, UNP.csize)) {
+             cli_dbgmsg("autoit: failed to read compressed stream. broken/truncated file?\n");
++            status = cli_xirang_incomplete(ctx, CL_EREAD);
+             goto done;
+         }
+ 
+@@ -761,6 +789,7 @@
+             cli_dbgmsg("autoit: file is compressed\n");
+             if (cli_readint32(UNP.inputbuf) != 0x35304145) {
+                 cli_dbgmsg("autoit: bad magic or unsupported version\n");
++                cli_xirang_incomplete(ctx, CL_EFORMAT);
+                 // Free this inputbuf and set back to NULL.
+                 free(UNP.inputbuf);
+                 UNP.inputbuf = NULL;
+@@ -772,7 +801,8 @@
+                 UNP.usize = UNP.csize; /* only a specifically crafted or badly corrupted sample should land here */
+             }
+ 
+-            if (cli_checklimits("autoit", ctx, UNP.usize, 0, 0) != CL_CLEAN) {
++            if ((ret = cli_checklimits("autoit", ctx, UNP.usize, 0, 0)) != CL_CLEAN) {
++                cli_xirang_incomplete(ctx, ret);
+                 // Free this inputbuf and set back to NULL.
+                 free(UNP.inputbuf);
+                 UNP.inputbuf = NULL;
+@@ -848,6 +878,7 @@
+              */
+             if (UNP.error) {
+                 cli_dbgmsg("autoit: decompression error after %u bytes  - partial file may exist\n", UNP.cur_output);
++                cli_xirang_incomplete(ctx, CL_EUNPACK);
+                 UNP.usize = UNP.cur_output;
+             }
+         } else {
+@@ -869,53 +900,17 @@
+             continue;
+         }
+ 
+-        files++;
+ 
+         /* FIXME: REGRESSION NEEDED! */
+         /* UNP.usize = u2a(UNP.outputbuf, UNP.usize); */
+ 
+-        snprintf(tempfile, 1023, "%s" PATHSEP "autoit.%.3u", tmpd, files);
+-        tempfile[1023] = '\0';
+-
+-        tempfd = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR);
+-        if (tempfd < 0) {
+-            cli_dbgmsg("autoit: Can't create file %s\n", tempfile);
+-            status = CL_ECREAT;
+-            goto done;
+-        }
+-
+-        if (cli_writen(tempfd, UNP.outputbuf, UNP.usize) != UNP.usize) {
+-            cli_dbgmsg("autoit: cannot write %d bytes\n", UNP.usize);
+-            status = CL_EWRITE;
+-            goto done;
+-        }
+-
++        ret = autoit_scan_output(ctx, UNP.outputbuf, UNP.usize);
+         free(UNP.outputbuf);
+         UNP.outputbuf = NULL;
+-
+-        if (ctx->engine->keeptmp) {
+-            cli_dbgmsg("autoit: file extracted to %s\n", tempfile);
+-        } else {
+-            cli_dbgmsg("autoit: file successfully extracted\n");
+-        }
+-
+-        if (lseek(tempfd, 0, SEEK_SET) == -1) {
+-            cli_dbgmsg("autoit: call to lseek() has failed\n");
+-            status = CL_ESEEK;
+-            goto done;
+-        }
+-
+-        ret = cli_magic_scan_desc(tempfd, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+         if (CL_SUCCESS != ret) {
+             status = ret;
+             goto done;
+         }
+-
+-        close(tempfd);
+-        tempfd = -1;
+-        if (!ctx->engine->keeptmp) {
+-            (void)cli_unlink(tempfile);
+-        }
+     }
+ 
+ done:
+@@ -925,12 +920,6 @@
+     if (NULL != UNP.outputbuf) {
+         free(UNP.outputbuf);
+     }
+-    if (tempfd >= 0) {
+-        close(tempfd);
+-        if (!ctx->engine->keeptmp) {
+-            (void)cli_unlink(tempfile);
+-        }
+-    }
+     return status;
+ }
+ 
+@@ -1023,14 +1012,11 @@
+  autoit3 EA06 handler
+ *********************/
+ 
+-static int ea06(cli_ctx *ctx, const uint8_t *base, char *tmpd)
++static int ea06(cli_ctx *ctx, const uint8_t *base)
+ {
+     cl_error_t ret;
+     uint8_t b[600], comp, *buf;
+     uint32_t s;
+-    int i;
+-    unsigned int files = 0;
+-    char tempfile[1024];
+     const char prefixes[] = {'\0', '\0', '@', '$', '\0', '.', '"', '\0'};
+     const char *opers[]   = {",", "=", ">", "<", "<>", ">=", "<=", "(", ")", "+", "-", "/", "*", "&", "[", "]", "==", "^", "+=", "-=", "/=", "*=", "&=", "?", ":"};
+     struct UNP UNP;
+@@ -1041,6 +1027,9 @@
+     /*     return CL_CLEAN; */
+     /*   LAME_decrypt(buf, 0x10, 0x99f2); */
+     /*   buf+=0x10; */
++    if (!fmap_need_ptr_once(map, base, 16))
++        return cli_xirang_incomplete(ctx, CL_EREAD);
++
+     base += 16; /* for now we just skip the garbage */
+ 
+     while (CL_SUCCESS == (ret = cli_checklimits("cli_autoit", ctx, 0, 0, 0))) {
+@@ -1058,14 +1047,14 @@
+ 
+         s = cli_readint32(base + 4) ^ 0xadbc;
+         if ((int32_t)(s * 2) < 0) {
+-            return CL_SUCCESS; /* the original code wouldn't seek back here */
++            return cli_xirang_incomplete(ctx, CL_EFORMAT);
+         }
+ 
+         base += 8;
+ 
+         if (s < sizeof(b) / 2) {
+             if (!fmap_need_ptr_once(map, base, s * 2)) {
+-                return CL_SUCCESS;
++                return cli_xirang_incomplete(ctx, CL_EREAD);
+             }
+ 
+             memcpy(b, base, s * 2);
+@@ -1083,19 +1072,19 @@
+         base += s * 2;
+ 
+         if (!fmap_need_ptr_once(map, base, 4)) {
+-            return CL_SUCCESS;
++            return cli_xirang_incomplete(ctx, CL_EREAD);
+         }
+ 
+         s = cli_readint32(base) ^ 0xf820;
+         if ((int32_t)(s * 2) < 0) {
+-            return CL_SUCCESS; /* the original code wouldn't seek back here */
++            return cli_xirang_incomplete(ctx, CL_EFORMAT);
+         }
+ 
+         base += 4;
+ 
+         if (cli_debug_flag && s < sizeof(b) / 2) {
+             if (!fmap_need_ptr_once(map, base, s * 2)) {
+-                return CL_SUCCESS;
++                return cli_xirang_incomplete(ctx, CL_EREAD);
+             }
+ 
+             memcpy(b, base, s * 2);
+@@ -1110,14 +1099,14 @@
+         base += s * 2;
+ 
+         if (!fmap_need_ptr_once(map, base, 13)) {
+-            return CL_SUCCESS;
++            return cli_xirang_incomplete(ctx, CL_EREAD);
+         }
+ 
+         comp      = *base;
+         UNP.csize = cli_readint32(base + 1) ^ 0x87bc;
+         if ((int32_t)UNP.csize < 0) {
+             cli_dbgmsg("autoit: bad file size - giving up\n");
+-            return CL_SUCCESS;
++            return cli_xirang_incomplete(ctx, CL_EFORMAT);
+         }
+ 
+         if (!UNP.csize) {
+@@ -1132,17 +1121,18 @@
+ 
+         base += 13 + 16;
+ 
+-        if (cli_checklimits("autoit", ctx, UNP.csize, 0, 0) != CL_CLEAN) {
++        if ((ret = cli_checklimits("autoit", ctx, UNP.csize, 0, 0)) != CL_CLEAN) {
++            cli_xirang_incomplete(ctx, ret);
+             base += UNP.csize;
+             continue;
+         }
+ 
+-        if (comp == 1 && UNP.csize < sizeof(union unaligned_32)) {
++        if (comp == 1 && UNP.csize < 8) {
++            cli_xirang_incomplete(ctx, CL_EFORMAT);
+             cli_dbgmsg("autoit: compressed size too small, skipping\n");
+             continue;
+         }
+ 
+-        files++;
+ 
+         if (!(UNP.inputbuf = cli_max_malloc(UNP.csize))) {
+             return CL_EMEM;
+@@ -1151,7 +1141,7 @@
+         if (!fmap_need_ptr_once(map, base, UNP.csize)) {
+             cli_dbgmsg("autoit: failed to read compressed stream. broken/truncated file?\n");
+             free(UNP.inputbuf);
+-            return CL_SUCCESS;
++            return cli_xirang_incomplete(ctx, CL_EREAD);
+         }
+ 
+         memcpy(UNP.inputbuf, base, UNP.csize);
+@@ -1164,6 +1154,7 @@
+ 
+             if (cli_readint32(UNP.inputbuf) != 0x36304145) {
+                 cli_dbgmsg("autoit: bad magic or unsupported version\n");
++                cli_xirang_incomplete(ctx, CL_EFORMAT);
+                 free(UNP.inputbuf);
+                 continue;
+             }
+@@ -1172,7 +1163,8 @@
+                 UNP.usize = UNP.csize; /* only a specifically crafted or badly corrupted sample should land here */
+             }
+ 
+-            if (cli_checklimits("autoit", ctx, UNP.usize, 0, 0) != CL_CLEAN) {
++            if ((ret = cli_checklimits("autoit", ctx, UNP.usize, 0, 0)) != CL_CLEAN) {
++                cli_xirang_incomplete(ctx, ret);
+                 free(UNP.inputbuf);
+                 continue;
+             }
+@@ -1238,6 +1230,7 @@
+             free(UNP.inputbuf);
+             if (UNP.error) {
+                 cli_dbgmsg("autoit: decompression error after %u bytes - partial file may exist\n", UNP.cur_output);
++                cli_xirang_incomplete(ctx, CL_EUNPACK);
+                 UNP.usize = UNP.cur_output;
+             }
+         } else {
+@@ -1564,6 +1557,7 @@
+ 
+             if (UNP.error) {
+                 cli_dbgmsg("autoit: decompilation aborted - partial script may exist\n");
++                cli_xirang_incomplete(ctx, CL_EUNPACK);
+             }
+ 
+             free(UNP.outputbuf);
+@@ -1572,52 +1566,10 @@
+             UNP.cur_output = UNP.usize;
+         }
+ 
+-        snprintf(tempfile, 1023, "%s" PATHSEP "autoit.%.3u", tmpd, files);
+-        tempfile[1023] = '\0';
+-        if ((i = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
+-            cli_dbgmsg("autoit: Can't create file %s\n", tempfile);
+-            free(buf);
+-            return CL_ECREAT;
+-        }
+-        if (cli_writen(i, buf, UNP.cur_output) != UNP.cur_output) {
+-            cli_dbgmsg("autoit: cannot write %d bytes\n", UNP.usize);
+-            close(i);
+-            free(buf);
+-            return CL_EWRITE;
+-        }
+-
++        ret = autoit_scan_output(ctx, buf, UNP.cur_output);
+         free(buf);
+-
+-        if (ctx->engine->keeptmp) {
+-            cli_dbgmsg("autoit: %s extracted to %s\n", (script) ? "script" : "file", tempfile);
+-        } else {
+-            cli_dbgmsg("autoit: %s successfully extracted\n", (script) ? "script" : "file");
+-        }
+-
+-        if (lseek(i, 0, SEEK_SET) == -1) {
+-            cli_dbgmsg("autoit: call to lseek() has failed\n");
+-            close(i);
+-            return CL_ESEEK;
+-        }
+-
+-        ret = cli_magic_scan_desc(i, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+-        if (CL_SUCCESS != ret) {
+-            close(i);
+-            if (!ctx->engine->keeptmp) {
+-                if (cli_unlink(tempfile)) {
+-                    return CL_EUNLINK;
+-                }
+-            }
+-            return CL_VIRUS;
+-        }
+-
+-        close(i);
+-
+-        if (!ctx->engine->keeptmp) {
+-            if (cli_unlink(tempfile)) {
+-                return CL_EUNLINK;
+-            }
+-        }
++        if (CL_SUCCESS != ret)
++            return ret;
+     }
+     return ret;
+ }
+@@ -1630,27 +1582,17 @@
+ {
+     cl_error_t status = CL_SUCCESS;
+     const uint8_t *version;
+-    char *tmpd;
+     fmap_t *map = ctx->fmap;
+ 
+     cli_dbgmsg("in scanautoit()\n");
+ 
+     if (!(version = fmap_need_off_once(map, offset, sizeof(*version))))
+-        return CL_EREAD;
++        return cli_xirang_incomplete(ctx, CL_EREAD);
+ 
+-    if (!(tmpd = cli_gentemp_with_prefix(ctx->sub_tmpdir, "autoit-tmp")))
+-        return CL_ETMPDIR;
+-    if (mkdir(tmpd, 0700)) {
+-        cli_dbgmsg("autoit: Can't create temporary directory %s\n", tmpd);
+-        free(tmpd);
+-        return CL_ETMPDIR;
+-    }
+-    if (ctx->engine->keeptmp)
+-        cli_dbgmsg("autoit: Extracting files to %s\n", tmpd);
+ 
+     switch (*version) {
+         case 0x35:
+-            status = ea05(ctx, version + 1, tmpd);
++            status = ea05(ctx, version + 1);
+             break;
+         case 0x36:
+             if (fpu_words == FPU_ENDIAN_INITME)
+@@ -1658,9 +1600,9 @@
+             if (fpu_words == FPU_ENDIAN_UNKNOWN) {
+                 cli_dbgmsg("autoit: EA06 support not available"
+                            "(cannot extract ea06 doubles, unknown floating double representation).\n");
+-                status = CL_CLEAN;
++                status = cli_xirang_incomplete(ctx, CL_EUNPACK);
+             } else
+-                status = ea06(ctx, version + 1, tmpd);
++                status = ea06(ctx, version + 1);
+             break;
+         default:
+             /* NOT REACHED */
+@@ -1668,9 +1610,8 @@
+             status = CL_CLEAN;
+     }
+ 
+-    if (!ctx->engine->keeptmp)
+-        cli_rmdirs(tmpd);
++    if (status != CL_SUCCESS && status != CL_VIRUS)
++        cli_xirang_incomplete(ctx, status);
+ 
+-    free(tmpd);
+     return status;
+ }
+--- a/libclamav/ishield.c
++++ b/libclamav/ishield.c
+@@ -44,6 +44,7 @@
+ #include <zlib.h>
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "scanners.h"
+ #include "others.h"
+ #include "fmap.h"
+@@ -215,14 +216,17 @@
+         struct IS_FB fb;
+         uint8_t obuf[BUFSIZ], *key = (uint8_t *)&fb.fname;
+         char *filename = NULL;
+-        char *tempfile;
++        cli_anon_scratch scratch;
+         unsigned int i, lameidx = 0, keylen;
+         int ofd;
+         uint64_t csize;
+         z_stream z;
++        bool stream_end = false;
++        bool stream_expected;
+ 
+         if (fmap_readn(map, &fb, off, sizeof(fb)) != sizeof(fb)) {
+             cli_dbgmsg("ishield-msi: short read for fileblock\n");
++            cli_xirang_incomplete(ctx, CL_EREAD);
+             return CL_SUCCESS;
+         }
+ 
+@@ -230,19 +234,23 @@
+         fb.fname[sizeof(fb.fname) - 1] = '\0';
+ 
+         csize = le64_to_host(fb.csize);
++        stream_expected = csize != 0;
+         if (!CLI_ISCONTAINED_0_TO(map->len, off, csize)) {
+             cli_dbgmsg("ishield-msi: next stream is out of file, giving up\n");
++            cli_xirang_incomplete(ctx, CL_EREAD);
+             return CL_SUCCESS;
+         }
+ 
+         if (ctx->engine->maxfilesize && csize > ctx->engine->maxfilesize) {
+             cli_dbgmsg("ishield-msi: skipping stream due to size limits (%lu vs %lu)\n", (unsigned long int)csize, (unsigned long int)ctx->engine->maxfilesize);
++            cli_xirang_incomplete(ctx, CL_EMAXSIZE);
+             off += csize;
+             continue;
+         }
+ 
+         keylen = strlen((const char *)key);
+         if (!keylen) {
++            cli_xirang_incomplete(ctx, CL_EFORMAT);
+             return CL_SUCCESS;
+         }
+ 
+@@ -250,28 +258,23 @@
+ 
+         /* FIXMEISHIELD: cleanup the spam below */
+         cli_dbgmsg("ishield-msi: File %s (csize: %llx, unk1:%x unk2:%x unk3:%x unk4:%x unk5:%x unk6:%x unk7:%x unk8:%x unk9:%x unk10:%x unk11:%x)\n", key, (long long)csize, fb.unk1, fb.unk2, fb.unk3, fb.unk4, fb.unk5, fb.unk6, fb.unk7, fb.unk8, fb.unk9, fb.unk10, fb.unk11);
+-        if (!(tempfile = cli_gentemp(ctx->sub_tmpdir))) {
+-            if (NULL != filename) {
+-                free(filename);
+-            }
+-            return CL_EMEM;
++        ret = cli_anon_scratch_create(&scratch, "clamav-ishield-msi");
++        if (ret != CL_SUCCESS) {
++            free(filename);
++            return cli_xirang_incomplete(ctx, ret);
+         }
++        ofd = scratch.fd;
+ 
+-        if ((ofd = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
+-            cli_dbgmsg("ishield-msi: failed to create file %s\n", tempfile);
+-            free(tempfile);
+-            if (NULL != filename) {
+-                free(filename);
+-            }
+-            return CL_ECREAT;
+-        }
+-
+         for (i = 0; i < keylen; i++) {
+             key[i] ^= skey[i & 3];
+         }
+ 
+         memset(&z, 0, sizeof(z));
+-        inflateInit(&z);
++        if (inflateInit(&z) != Z_OK) {
++            cli_anon_scratch_close(&scratch);
++            free(filename);
++            return cli_xirang_incomplete(ctx, CL_EUNPACK);
++        }
+ 
+         ret = CL_SUCCESS;
+ 
+@@ -280,6 +283,7 @@
+             z.avail_in = MIN(csize, sizeof(buf2));
+             if (fmap_readn(map, buf2, off, z.avail_in) != z.avail_in) {
+                 cli_dbgmsg("ishield-msi: premature EOS or read fail\n");
++                cli_xirang_incomplete(ctx, CL_EREAD);
+                 break;
+             }
+             off += z.avail_in;
+@@ -296,46 +300,49 @@
+                 z.avail_out = sizeof(obuf);
+                 z.next_out  = obuf;
+                 inf         = inflate(&z, 0);
++                if (inf == Z_STREAM_END)
++                    stream_end = true;
+                 if (inf != Z_OK && inf != Z_STREAM_END && inf != Z_BUF_ERROR) {
+                     cli_dbgmsg("ishield-msi: bad stream\n");
+-                    csize = 0;
++                    cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     off += csize;
++                    csize = 0;
+                     break;
+                 }
+-                if (cli_writen(ofd, obuf, sizeof(obuf) - z.avail_out) == (size_t)-1) {
++                if (cli_writen(ofd, obuf, sizeof(obuf) - z.avail_out) != sizeof(obuf) - z.avail_out) {
+                     ret   = CL_EWRITE;
++                    cli_xirang_incomplete(ctx, CL_EWRITE);
+                     csize = 0;
+                     break;
+                 }
+                 if (ctx->engine->maxfilesize && z.total_out > ctx->engine->maxfilesize) {
+                     cli_dbgmsg("ishield-msi: trimming output file due to size limits (%lu vs %lu)\n", z.total_out, (unsigned long int)ctx->engine->maxfilesize);
++                    cli_xirang_incomplete(ctx, CL_EMAXSIZE);
+                     off += csize;
+                     csize = 0;
+                     break;
+                 }
+             } while (!z.avail_out);
+         }
++        if (stream_expected && !stream_end)
++            cli_xirang_incomplete(ctx, CL_EUNPACK);
+ 
+         inflateEnd(&z);
+ 
+         if (ret == CL_SUCCESS) {
+-            cli_dbgmsg("ishield-msi: extracted to %s\n", tempfile);
++            cli_dbgmsg("ishield-msi: scanning extracted file\n");
+ 
+             if (lseek(ofd, 0, SEEK_SET) == -1) {
+                 cli_dbgmsg("ishield-msi: call to lseek() failed\n");
+-                ret = CL_ESEEK;
++                ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++            } else {
++                ret = cli_magic_scan_desc(ofd, scratch.path, ctx, filename, LAYER_ATTRIBUTES_NONE);
++                if (ret != CL_SUCCESS && ret != CL_VIRUS)
++                    cli_xirang_incomplete(ctx, ret);
+             }
+-            ret = cli_magic_scan_desc(ofd, tempfile, ctx, filename, LAYER_ATTRIBUTES_NONE);
+         }
+-        close(ofd);
++        cli_anon_scratch_close(&scratch);
+ 
+-        if (!ctx->engine->keeptmp) {
+-            if (cli_unlink(tempfile)) {
+-                ret = CL_EUNLINK;
+-            }
+-        }
+-        free(tempfile);
+-
+         if (NULL != filename) {
+             free(filename);
+         }
+@@ -481,7 +488,7 @@
+ /* Utility func to scan a fd @ a given offset and size */
+ static cl_error_t is_dump_and_scan(cli_ctx *ctx, off_t off, size_t fsize)
+ {
+-    char *fname;
++    cli_anon_scratch scratch;
+     const char *buf;
+     cl_error_t ofd, ret = CL_SUCCESS;
+     fmap_t *map = ctx->fmap;
+@@ -491,25 +498,20 @@
+         return CL_SUCCESS;
+     }
+ 
+-    if (!(fname = cli_gentemp(ctx->sub_tmpdir))) {
+-        return CL_EMEM;
+-    }
++    ret = cli_anon_scratch_create(&scratch, "clamav-ishield");
++    if (ret != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, ret);
++    ofd = scratch.fd;
+ 
+-    if ((ofd = open(fname, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
+-        cli_errmsg("ishield: failed to create file %s\n", fname);
+-        free(fname);
+-        return CL_ECREAT;
+-    }
+-
+     while (fsize) {
+         size_t rd = MIN(fsize, map->pgsz);
+         if (!(buf = fmap_need_off_once(map, off, rd))) {
+             cli_dbgmsg("ishield: read error\n");
+-            ret = CL_EREAD;
++            ret = cli_xirang_incomplete(ctx, CL_EREAD);
+             break;
+         }
+         if (cli_writen(ofd, buf, rd) != rd) {
+-            ret = CL_EWRITE;
++            ret = cli_xirang_incomplete(ctx, CL_EWRITE);
+             break;
+         }
+         fsize -= rd;
+@@ -517,23 +519,18 @@
+     }
+ 
+     if (!fsize) {
+-        cli_dbgmsg("ishield: extracted to %s\n", fname);
++        cli_dbgmsg("ishield: scanning extracted file\n");
+         if (lseek(ofd, 0, SEEK_SET) == -1) {
+             cli_dbgmsg("ishield: call to lseek() failed\n");
+-            ret = CL_ESEEK;
++            ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++        } else {
++            ret = cli_magic_scan_desc(ofd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++            if (ret != CL_SUCCESS && ret != CL_VIRUS)
++                cli_xirang_incomplete(ctx, ret);
+         }
+-        ret = cli_magic_scan_desc(ofd, fname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+     }
+ 
+-    close(ofd);
+-
+-    if (!ctx->engine->keeptmp) {
+-        if (cli_unlink(fname)) {
+-            ret = CL_EUNLINK;
+-        }
+-    }
+-
+-    free(fname);
++    cli_anon_scratch_close(&scratch);
+     return ret;
+ }
+ 
+@@ -739,7 +736,7 @@
+     cl_error_t ret = CL_SUCCESS;
+     const uint8_t *inbuf;
+     uint8_t *outbuf;
+-    char *tempfile;
++    cli_anon_scratch scratch;
+     int ofd;
+     z_stream z;
+     uint64_t outsz = 0;
+@@ -748,30 +745,28 @@
+ 
+     if (!(outbuf = malloc(IS_CABBUFSZ))) {
+         cli_errmsg("is_extract_cab: Unable to allocate memory for outbuf\n");
+-        return CL_EMEM;
++        return cli_xirang_incomplete(ctx, CL_EMEM);
+     }
+ 
+-    if (!(tempfile = cli_gentemp(ctx->sub_tmpdir))) {
++    ret = cli_anon_scratch_create(&scratch, "clamav-ishield-cab");
++    if (ret != CL_SUCCESS) {
+         free(outbuf);
+-        return CL_EMEM;
++        return cli_xirang_incomplete(ctx, ret);
+     }
+-    if ((ofd = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
+-        cli_errmsg("is_extract_cab: failed to create file %s\n", tempfile);
+-        free(tempfile);
+-        free(outbuf);
+-        return CL_ECREAT;
+-    }
++    ofd = scratch.fd;
+ 
+     while (csize) {
+         uint16_t chunksz;
+         success = 0;
+         if (csize < 2) {
+             cli_dbgmsg("is_extract_cab: no room for chunk size\n");
++            cli_xirang_incomplete(ctx, CL_EREAD);
+             break;
+         }
+         csize -= 2;
+         if (!(inbuf = fmap_need_off_once(map, off, 2))) {
+             cli_dbgmsg("is_extract_cab: short read for chunk size\n");
++            cli_xirang_incomplete(ctx, CL_EREAD);
+             break;
+         }
+         off += 2;
+@@ -782,16 +777,21 @@
+         }
+         if (csize < chunksz) {
+             cli_dbgmsg("is_extract_cab: chunk is bigger than csize\n");
++            cli_xirang_incomplete(ctx, CL_EREAD);
+             break;
+         }
+         csize -= chunksz;
+         if (!(inbuf = fmap_need_off_once(map, off, chunksz))) {
+             cli_dbgmsg("is_extract_cab: short read for chunk\n");
++            cli_xirang_incomplete(ctx, CL_EREAD);
+             break;
+         }
+         off += chunksz;
+         memset(&z, 0, sizeof(z));
+-        inflateInit2(&z, -MAX_WBITS);
++        if (inflateInit2(&z, -MAX_WBITS) != Z_OK) {
++            cli_xirang_incomplete(ctx, CL_EUNPACK);
++            break;
++        }
+         z.next_in  = (uint8_t *)inbuf;
+         z.avail_in = chunksz;
+         while (1) {
+@@ -801,8 +801,10 @@
+             zret        = inflate(&z, 0);
+             if (zret == Z_OK || zret == Z_STREAM_END || zret == Z_BUF_ERROR) {
+                 unsigned int umpd = IS_CABBUFSZ - z.avail_out;
+-                if (cli_writen(ofd, outbuf, umpd) != umpd)
++                if (cli_writen(ofd, outbuf, umpd) != umpd) {
++                    cli_xirang_incomplete(ctx, CL_EWRITE);
+                     break;
++                }
+                 outsz += umpd;
+                 if (zret == Z_STREAM_END || z.avail_out == IS_CABBUFSZ /* FIXMEISHIELD: is the latter ok? */) {
+                     success = 1;
+@@ -810,6 +812,7 @@
+                 }
+                 if (ctx->engine->maxfilesize && z.total_out > ctx->engine->maxfilesize) {
+                     cli_dbgmsg("ishield_extract_cab: trimming output file due to size limits (%lu vs %lu)\n", z.total_out, (unsigned long int)ctx->engine->maxfilesize);
++                    cli_xirang_incomplete(ctx, CL_EMAXSIZE);
+                     success = 1;
+                     outsz   = size;
+                     break;
+@@ -817,25 +820,25 @@
+                 continue;
+             }
+             cli_dbgmsg("is_extract_cab: file decompression failed with %d\n", zret);
++            cli_xirang_incomplete(ctx, CL_EUNPACK);
+             break;
+         }
+         inflateEnd(&z);
+         if (!success) break;
+     }
+     free(outbuf);
+-    if (success) {
+-        if (outsz != size)
+-            cli_dbgmsg("is_extract_cab: extracted %llu bytes to %s, expected %llu, scanning anyway.\n", (long long)outsz, tempfile, (long long)size);
+-        else
+-            cli_dbgmsg("is_extract_cab: extracted to %s\n", tempfile);
++    if (outsz != size)
++        cli_xirang_incomplete(ctx, CL_EUNPACK);
++    if (success || outsz) {
+         if (lseek(ofd, 0, SEEK_SET) == -1)
+-            cli_dbgmsg("is_extract_cab: call to lseek() failed\n");
+-        ret = cli_magic_scan_desc(ofd, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++            ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++        else {
++            ret = cli_magic_scan_desc(ofd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++            if (ret != CL_SUCCESS && ret != CL_VIRUS)
++                cli_xirang_incomplete(ctx, ret);
++        }
+     }
+ 
+-    close(ofd);
+-    if (!ctx->engine->keeptmp)
+-        if (cli_unlink(tempfile)) ret = CL_EUNLINK;
+-    free(tempfile);
+-    return success ? ret : CL_BREAK;
++    cli_anon_scratch_close(&scratch);
++    return (success || ret != CL_SUCCESS) ? ret : CL_BREAK;
+ }
+--- a/libclamav/sis.c
++++ b/libclamav/sis.c
+@@ -41,6 +41,7 @@
+ 
+ #include "others.h"
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "scanners.h"
+ #include "sis.h"
+ 
+@@ -57,9 +58,28 @@
+  */
+ #define SIZEOF_HEADER_UUIDS 16
+ 
+-static cl_error_t real_scansis(cli_ctx *, const char *);
+-static cl_error_t real_scansis9x(cli_ctx *, const char *);
++static cl_error_t real_scansis(cli_ctx *);
++static cl_error_t real_scansis9x(cli_ctx *);
+ 
++static cl_error_t sis_scan_output(cli_ctx *ctx, const void *data, size_t length, const char *name)
++{
++    cli_anon_scratch scratch;
++    cl_error_t ret = cli_anon_scratch_create(&scratch, "clamav-sis");
++    if (ret != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, ret);
++    if (cli_writen(scratch.fd, data, length) != length)
++        ret = cli_xirang_incomplete(ctx, CL_EWRITE);
++    else if (lseek(scratch.fd, 0, SEEK_SET) == -1)
++        ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++    else {
++        ret = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, name, LAYER_ATTRIBUTES_NONE);
++        if (ret != CL_SUCCESS && ret != CL_VIRUS)
++            cli_xirang_incomplete(ctx, ret);
++    }
++    cli_anon_scratch_close(&scratch);
++    return ret;
++}
++
+ /*************************************************
+        This is the wrapper to the old and new
+             format handlers - see below.
+@@ -67,44 +87,28 @@
+ 
+ cl_error_t cli_scansis(cli_ctx *ctx)
+ {
+-    char *tmpd;
+     unsigned int i;
+     uint32_t uid[4];
+     fmap_t *map = ctx->fmap;
+ 
+     cli_dbgmsg("in scansis()\n");
+ 
+-    if (!(tmpd = cli_gentemp_with_prefix(ctx->sub_tmpdir, "sis-tmp")))
+-        return CL_ETMPDIR;
+-    if (mkdir(tmpd, 0700)) {
+-        cli_dbgmsg("SIS: Can't create temporary directory %s\n", tmpd);
+-        free(tmpd);
+-        return CL_ETMPDIR;
+-    }
+-    if (ctx->engine->keeptmp)
+-        cli_dbgmsg("SIS: Extracting files to %s\n", tmpd);
+ 
+     if (fmap_readn(map, &uid, 0, SIZEOF_HEADER_UUIDS) != SIZEOF_HEADER_UUIDS) {
+         cli_dbgmsg("SIS: unable to read UIDs\n");
+-        cli_rmdirs(tmpd);
+-        free(tmpd);
+         return CL_EREAD;
+     }
+ 
+     cli_dbgmsg("SIS: UIDS %x %x %x - %x\n", EC32(uid[0]), EC32(uid[1]), EC32(uid[2]), EC32(uid[3]));
+     if (uid[2] == le32_to_host(0x10000419)) {
+-        i = real_scansis(ctx, tmpd);
++        i = real_scansis(ctx);
+     } else if (uid[0] == le32_to_host(0x10201a7a)) {
+-        i = real_scansis9x(ctx, tmpd);
++        i = real_scansis9x(ctx);
+     } else {
+         cli_dbgmsg("SIS: UIDs failed to match\n");
+         i = CL_EFORMAT;
+     }
+ 
+-    if (!ctx->engine->keeptmp)
+-        cli_rmdirs(tmpd);
+-
+-    free(tmpd);
+     return i;
+ }
+ 
+@@ -145,11 +149,11 @@
+             smax       = tmp;                                                \
+             if (((size_t)-1) == tmp) {                                       \
+                 cli_dbgmsg("SIS: Read failed during GETD2\n");               \
+-                status = CL_CLEAN;                                           \
++                status = cli_xirang_incomplete(ctx, CL_EREAD);               \
+                 goto done;                                                   \
+             } else if ((smax += sleft) < 4) {                                \
+                 cli_dbgmsg("SIS: EOF\n");                                    \
+-                status = CL_CLEAN;                                           \
++                status = cli_xirang_incomplete(ctx, CL_EREAD);               \
+                 goto done;                                                   \
+             }                                                                \
+             pos += smax - sleft;                                             \
+@@ -173,8 +177,8 @@
+         size_t tmp = fmap_readn(map, buff, pos, BUFSIZ);        \
+         if (((size_t)-1) == tmp) {                              \
+             cli_dbgmsg("SIS: Read failed during SKIP\n");       \
+-            free((void *)alangs);                               \
+-            return CL_CLEAN;                                    \
++            status = cli_xirang_incomplete(ctx, CL_EREAD);      \
++            goto done;                                          \
+         }                                                       \
+         sleft = smax = tmp;                                     \
+         pos += smax;                                            \
+@@ -230,7 +234,7 @@
+     return 1;
+ }
+ 
+-static cl_error_t real_scansis(cli_ctx *ctx, const char *tmpd)
++static cl_error_t real_scansis(cli_ctx *ctx)
+ {
+     cl_error_t status = CL_CLEAN;
+ 
+@@ -261,19 +265,19 @@
+     } sis;
+     const char **alangs = NULL;
+     const uint16_t *llangs;
+-    unsigned int i, umped = 0;
++    unsigned int i;
+     uint32_t sleft = 0, smax = 0;
+     uint8_t compd, buff[BUFSIZ];
+     size_t pos;
+     fmap_t *map             = ctx->fmap;
+     uint32_t *ptrs          = NULL;
+     void *decomp            = NULL;
+-    int fd                  = -1;
+     char *original_filepath = NULL;
+     char *install_filepath  = NULL;
+ 
+     if (fmap_readn(map, &sis, SIZEOF_HEADER_UUIDS, sizeof(sis)) != sizeof(sis)) {
+         cli_dbgmsg("SIS: Unable to read header\n");
++        status = cli_xirang_incomplete(ctx, CL_EREAD);
+         goto done;
+     }
+     /*  cli_dbgmsg("SIS HEADER INFO: \nFile checksum: %x\nLangs: %d\nFiles: %d\nDeps: %d\nUsed langs: %d\nInstalled files: %d\nDest drive: %d\nCapabilities: %d\nSIS Version: %d\nFlags: %x\nType: %d\nVersion: %d.%d.%d\nLangs@: %x\nFiles@: %x\nDeps@: %x\nCerts@: %x\nName@: %x\nSig@: %x\nCaps@: %x\nUspace: %d\nNspace: %d\n\n", sis.filesum, sis.langs, sis.files, sis.deps, sis.ulangs, sis.instfiles, sis.drive, sis.caps, sis.version, sis.flags, sis.type, sis.verhi, sis.verlo, sis.versub, sis.plangs, sis.pfiles, sis.pdeps, sis.pcerts, sis.pnames, sis.psig, sis.pcaps, sis.uspace, sis.nspace);
+@@ -446,7 +450,6 @@
+                     GETD2(olens[j]);
+ 
+                 if (ftype != FTnull) {
+-                    char ofn[1024];
+ 
+                     /*
+                      * There should be 1 version of the file for each language.
+@@ -463,14 +466,22 @@
+ 
+                         if (SIZEOF_HEADER_UUIDS + sizeof(sis) > ptrs[j]) {
+                             cli_dbgmsg("\tThe pointer (offset) of the file in the archive cannot be within the SIS header: %u\n", ptrs[j]);
++                            cli_xirang_incomplete(ctx, CL_EFORMAT);
+                             continue;
+                         }
+ 
+-                        if (cli_checklimits("sis", ctx, lens[j], 0, 0) != CL_CLEAN) continue;
++                        {
++                            cl_error_t limit = cli_checklimits("sis", ctx, lens[j], 0, 0);
++                            if (limit != CL_CLEAN) {
++                                cli_xirang_incomplete(ctx, limit);
++                                continue;
++                            }
++                        }
+                         cli_dbgmsg("\tUnpacking lang#%d - ptr:%x compressed size:%x original (decompressed) size:%x\n", j, ptrs[j], lens[j], olens[j]);
+ 
+                         if (!(comp = fmap_need_off_once(map, ptrs[j], lens[j]))) {
+                             cli_dbgmsg("\tSkipping ghost or otherwise out of archive file\n");
++                            cli_xirang_incomplete(ctx, CL_EREAD);
+                             continue;
+                         }
+ 
+@@ -478,20 +489,23 @@
+                             /*
+                              * The compressed flag was set. Try to decompress it.
+                              */
+-                            if (olens[j] <= lens[j] * 3 && cli_checklimits("sis", ctx, lens[j] * 3, 0, 0) == CL_CLEAN)
+-                                olen = lens[j] * 3;
++                            if (olens[j] <= (uint64_t)lens[j] * 3 && cli_checklimits("sis", ctx, (uint64_t)lens[j] * 3, 0, 0) == CL_CLEAN)
++                                olen = (uLongf)lens[j] * 3;
+                             else if (cli_checklimits("sis", ctx, olens[j], 0, 0) == CL_CLEAN)
+                                 olen = olens[j];
+                             else {
++                                cli_xirang_incomplete(ctx, CL_EMAXSIZE);
+                                 continue;
+                             }
+ 
+                             if (!(decomp = cli_max_malloc(olen))) {
+                                 cli_dbgmsg("\tOOM\n");
++                                status = cli_xirang_incomplete(ctx, CL_EMEM);
+                                 goto done;
+                             }
+                             if (uncompress(decomp, &olen, comp, lens[j]) != Z_OK) {
+                                 cli_dbgmsg("\tUnpacking failure\n");
++                                cli_xirang_incomplete(ctx, CL_EUNPACK);
+                                 CLI_FREE_AND_SET_NULL(decomp);
+                                 continue;
+                             }
+@@ -503,29 +517,10 @@
+                             olen    = lens[j];
+                             decompp = comp;
+                         }
+-                        snprintf(ofn, 1024, "%s" PATHSEP "sis%02d", tmpd, umped);
+-                        ofn[1023] = '\0';
+-                        if ((fd = open(ofn, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600)) == -1) {
+-                            cli_errmsg("SIS: unable to create output file %s - aborting.", ofn);
+-                            status = CL_ECREAT;
+-                            goto done;
+-                        }
+-                        if (cli_writen(fd, decompp, olen) != olen) {
+-                            status = CL_EWRITE;
+-                            goto done;
+-                        }
+-
++                        status = sis_scan_output(ctx, decompp, olen, original_filepath);
+                         CLI_FREE_AND_SET_NULL(decomp);
+-
+-                        status = cli_magic_scan_desc(fd, ofn, ctx, original_filepath, LAYER_ATTRIBUTES_NONE);
+-                        if (CL_SUCCESS != status) {
++                        if (CL_SUCCESS != status)
+                             goto done;
+-                        }
+-
+-                        close(fd);
+-                        fd = -1;
+-
+-                        umped++;
+                     }
+                 }
+ 
+@@ -566,9 +561,6 @@
+     status = CL_CLEAN;
+ 
+ done:
+-    if (-1 != fd) {
+-        close(fd);
+-    }
+     CLI_FREE_AND_SET_NULL(original_filepath);
+     CLI_FREE_AND_SET_NULL(decomp);
+     CLI_FREE_AND_SET_NULL(ptrs);
+@@ -634,6 +626,7 @@
+ 
+ struct SISTREAM {
+     fmap_t *map;
++    cli_ctx *ctx;
+     size_t pos;
+     uint8_t buff[BUFSIZ];
+     uint32_t smax;
+@@ -649,9 +642,13 @@
+         size_t nread;
+         memcpy(s->buff, s->buff + s->smax - s->sleft, s->sleft);
+         nread = fmap_readn(s->map, &s->buff[s->sleft], s->pos, BUFSIZ - s->sleft);
+-        if ((nread == (size_t)-1) || ((s->sleft = s->smax = nread + s->sleft) < 4)) {
++        if (nread == (size_t)-1) {
++            cli_xirang_incomplete(s->ctx, CL_EREAD);
+             return 1;
+         }
++        if ((s->sleft = s->smax = nread + s->sleft) < 4) {
++            return 1;
++        }
+         s->pos += nread;
+     }
+     *v = cli_readint32(&s->buff[s->smax - s->sleft]);
+@@ -711,7 +708,7 @@
+     s->sleft = s->smax = 0;
+ }
+ 
+-static cl_error_t real_scansis9x(cli_ctx *ctx, const char *tmpd)
++static cl_error_t real_scansis9x(cli_ctx *ctx)
+ {
+     cl_error_t ret;
+ 
+@@ -721,6 +718,7 @@
+     unsigned int i;
+ 
+     s->map   = ctx->fmap;
++    s->ctx   = ctx;
+     s->pos   = 0;
+     s->smax  = 0;
+     s->sleft = 0;
+@@ -742,7 +740,6 @@
+     }
+     if (field != T_COMPRESSED) return CL_CLEAN;
+ 
+-    i = 0;
+     while (1) { /* 1DATA */
+         if (getfield(s, &field) || field != T_DATA) break;
+ 
+@@ -769,9 +766,7 @@
+                     while (s->fsize[s->level - 1] && !getsize(s)) { /* FOREACH DATA::ARRAY::DATAUNIT[x]::ARRAY::FILEDATA */
+                         uint32_t usize, usizeh, len;
+                         void *src, *dst;
+-                        char tempf[1024];
+                         uLongf uusize;
+-                        int fd;
+ 
+                         cli_dbgmsg("SIS: %d:Got filedata element with size %x\n", s->level, s->fsize[s->level]);
+                         if (ALIGN4(s->fsize[s->level]) < s->fsize[s->level - 1])
+@@ -781,19 +776,37 @@
+ 
+                         s->level++;
+                         while (1) { /* DATA::ARRAY::DATAUNIT[x]::ARRAY::FILEDATA[x]::COMPRESSED */
+-                            if (getfield(s, &field) || field != T_COMPRESSED || getd(s, &field) || getd(s, &usize) || getd(s, &usizeh) || usizeh) break;
++                            if (getfield(s, &field)) {
++                                cli_xirang_incomplete(ctx, CL_EREAD);
++                                break;
++                            }
++                            if (field != T_COMPRESSED) break;
++                            if (s->fsize[s->level] < 12 || getd(s, &field) || getd(s, &usize) || getd(s, &usizeh)) {
++                                cli_xirang_incomplete(ctx, CL_EREAD);
++                                break;
++                            }
++                            if (usizeh) {
++                                cli_xirang_incomplete(ctx, CL_EMAXSIZE);
++                                break;
++                            }
+                             s->fsize[s->level] -= 12;
+                             cli_dbgmsg("SIS: File is%s compressed - size %x -> %x\n", (field) ? "" : " not", s->fsize[s->level], usize);
+-                            snprintf(tempf, 1024, "%s" PATHSEP "sis9x%02d", tmpd, i++);
+-                            tempf[1023] = '\0';
+                             s->pos -= (long)s->sleft;
+                             s->sleft = s->smax = 0;
+ 
+-                            if (cli_checklimits("sis", ctx, ALIGN4(s->fsize[s->level]), 0, 0) != CL_CLEAN) break;
+-                            if (!(src = cli_max_malloc(ALIGN4(s->fsize[s->level])))) break;
++                            ret = cli_checklimits("sis", ctx, ALIGN4(s->fsize[s->level]), 0, 0);
++                            if (ret != CL_SUCCESS) {
++                                cli_xirang_incomplete(ctx, ret);
++                                break;
++                            }
++                            if (!(src = cli_max_malloc(ALIGN4(s->fsize[s->level])))) {
++                                cli_xirang_incomplete(ctx, CL_EMEM);
++                                break;
++                            }
+ 
+                             len = ALIGN4(s->fsize[s->level]);
+                             if ((uint32_t)fmap_readn(s->map, src, s->pos, len) != len) {
++                                cli_xirang_incomplete(ctx, CL_EREAD);
+                                 free(src);
+                                 break;
+                             }
+@@ -802,17 +815,19 @@
+                             if (field) { /* compressed */
+                                 int zresult;
+ 
+-                                if (usize <= s->fsize[s->level] * 3 && cli_checklimits("sis", ctx, s->fsize[s->level] * 3, 0, 0) == CL_CLEAN)
+-                                    uusize = s->fsize[s->level] * 3;
++                                if (usize <= (uint64_t)s->fsize[s->level] * 3 && cli_checklimits("sis", ctx, (uint64_t)s->fsize[s->level] * 3, 0, 0) == CL_CLEAN)
++                                    uusize = (uLongf)s->fsize[s->level] * 3;
+                                 else if (cli_checklimits("sis", ctx, usize, 0, 0) == CL_CLEAN)
+                                     uusize = usize;
+                                 else {
++                                    cli_xirang_incomplete(ctx, CL_EMAXSIZE);
+                                     free(src);
+                                     break;
+                                 }
+ 
+                                 if (!(dst = cli_max_malloc(uusize))) {
+                                     cli_dbgmsg("SIS: OOM\n");
++                                    cli_xirang_incomplete(ctx, CL_EMEM);
+                                     free(src);
+                                     break;
+                                 }
+@@ -820,6 +835,7 @@
+                                 free(src);
+                                 if (zresult != Z_OK) {
+                                     cli_dbgmsg("SIS: Inflate failure (%d)\n", zresult);
++                                    cli_xirang_incomplete(ctx, CL_EUNPACK);
+                                     free(dst);
+                                     break;
+                                 }
+@@ -831,23 +847,10 @@
+                                 dst    = src;
+                                 uusize = s->fsize[s->level];
+                             }
+-                            if ((fd = open(tempf, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600)) == -1) {
+-                                cli_errmsg("SIS: unable to create output file %s - aborting.", tempf);
+-                                free(dst);
+-                                break;
+-                            }
+-                            if (cli_writen(fd, dst, uusize) != uusize) {
+-                                free(dst);
+-                                close(fd);
+-                                break;
+-                            }
++                            ret = sis_scan_output(ctx, dst, uusize, NULL);
+                             free(dst);
+-                            ret = cli_magic_scan_desc(fd, tempf, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+-                            if (CL_SUCCESS != ret) {
+-                                close(fd);
++                            if (CL_SUCCESS != ret)
+                                 return ret;
+-                            }
+-                            close(fd);
+                             break;
+                         } /* DATA::ARRAY::DATAUNIT[x]::ARRAY::FILEDATA[x]::COMPRESSED */
+                         s->level--;
+--- a/libclamav/swf.c
++++ b/libclamav/swf.c
+@@ -47,6 +47,7 @@
+ 
+ #include "swf.h"
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "scanners.h"
+ #include "lzma_iface.h"
+ 
+@@ -124,180 +125,85 @@
+     struct CLI_LZMA lz;
+     unsigned char inbuff[FILEBUFF], outbuff[FILEBUFF];
+     fmap_t *map = ctx->fmap;
+-    /* strip off header */
+-    size_t offset = 8;
++    cli_anon_scratch scratch;
++    size_t offset = 8, outsize = 8, n_read, count;
+     uint32_t d_insize;
+-    size_t outsize = 8;
+     cl_error_t ret;
+     int lret;
+-    size_t count;
+-    char *tmpname;
+-    int fd;
+-    size_t n_read;
+ 
+-    if ((ret = cli_gentempfd(ctx->sub_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
+-        cli_errmsg("scanzws: Can't generate temporary file\n");
+-        return ret;
+-    }
+-
++    ret = cli_anon_scratch_create(&scratch, "clamav-swf-lzma");
++    if (ret != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, ret);
+     hdr->signature[0] = 'F';
+-    if (cli_writen(fd, hdr, sizeof(struct swf_file_hdr)) != sizeof(struct swf_file_hdr)) {
+-        cli_errmsg("scanzws: Can't write to file %s\n", tmpname);
+-        close(fd);
+-        if (cli_unlink(tmpname)) {
+-            free(tmpname);
+-            return CL_EUNLINK;
+-        }
+-        free(tmpname);
+-        return CL_EWRITE;
++    if (cli_writen(scratch.fd, hdr, sizeof(*hdr)) != sizeof(*hdr)) {
++        ret = cli_xirang_incomplete(ctx, CL_EWRITE);
++        goto done;
+     }
+-
+-    /* read 4 bytes (for compressed 32-bit filesize) [not used for LZMA] */
+     if (fmap_readn(map, &d_insize, offset, sizeof(d_insize)) != sizeof(d_insize)) {
+-        cli_errmsg("scanzws: Error reading SWF file\n");
+-        close(fd);
+-        if (cli_unlink(tmpname)) {
+-            free(tmpname);
+-            return CL_EUNLINK;
+-        }
+-        free(tmpname);
+-        return CL_EREAD;
++        ret = cli_xirang_incomplete(ctx, CL_EREAD);
++        goto done;
+     }
+     offset += sizeof(d_insize);
+-
+-    /* check if declared input size matches actual output size */
+-    /* map->len = header (8 bytes) + d_insize (4 bytes) + flags (5 bytes) + compressed stream */
+-    if (d_insize != (map->len - 17)) {
+-        cli_warnmsg("SWF: declared input length != compressed stream size, %u != %llu\n",
+-                    d_insize, (long long unsigned)(map->len - 17));
+-    } else {
+-        cli_dbgmsg("SWF: declared input length == compressed stream size, %u == %llu\n",
+-                   d_insize, (long long unsigned)(map->len - 17));
+-    }
+-
+-    /* first buffer required for initializing LZMA */
+     n_read = fmap_readn(map, inbuff, offset, FILEBUFF);
+-    if (n_read == (size_t)-1) {
+-        cli_errmsg("scanzws: Error reading SWF file\n");
+-        close(fd);
+-        if (cli_unlink(tmpname)) {
+-            free(tmpname);
+-            return CL_EUNLINK;
+-        }
+-        free(tmpname);
+-        return CL_EUNPACK;
++    if (n_read == (size_t)-1 || n_read == 0) {
++        ret = cli_xirang_incomplete(ctx, CL_EREAD);
++        goto done;
+     }
+-    /* nothing written, likely truncated */
+-    if (0 == n_read) {
+-        cli_errmsg("scanzws: possibly truncated file\n");
+-        close(fd);
+-        if (cli_unlink(tmpname)) {
+-            free(tmpname);
+-            return CL_EUNLINK;
+-        }
+-        free(tmpname);
+-        return CL_EFORMAT;
+-    }
+     offset += n_read;
+-
+     memset(&lz, 0, sizeof(lz));
+-    lz.next_in   = inbuff;
+-    lz.next_out  = outbuff;
+-    lz.avail_in  = n_read;
++    lz.next_in = inbuff;
++    lz.next_out = outbuff;
++    lz.avail_in = n_read;
+     lz.avail_out = FILEBUFF;
+-
+     lret = cli_LzmaInit(&lz, hdr->filesize);
+     if (lret != LZMA_RESULT_OK) {
+-        cli_errmsg("scanzws: LzmaInit() failed\n");
+-        close(fd);
+-        if (cli_unlink(tmpname)) {
+-            free(tmpname);
+-            return CL_EUNLINK;
+-        }
+-        free(tmpname);
+-        return CL_EUNPACK;
++        ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
++        cli_LzmaShutdown(&lz);
++        goto done;
+     }
+-
+     while (lret == LZMA_RESULT_OK) {
+         if (lz.avail_in == 0) {
+-            lz.next_in = inbuff;
+-
+             n_read = fmap_readn(map, inbuff, offset, FILEBUFF);
+-            if ((size_t)-1 == n_read) {
+-                cli_errmsg("scanzws: Error reading SWF file\n");
+-                cli_LzmaShutdown(&lz);
+-                close(fd);
+-                if (cli_unlink(tmpname)) {
+-                    free(tmpname);
+-                    return CL_EUNLINK;
+-                }
+-                free(tmpname);
+-                return CL_EUNPACK;
++            if (n_read == (size_t)-1) {
++                cli_xirang_incomplete(ctx, CL_EREAD);
++                break;
+             }
+-            if (0 == n_read)
++            if (!n_read)
+                 break;
++            lz.next_in = inbuff;
+             lz.avail_in = n_read;
+             offset += n_read;
+         }
+-        lret  = cli_LzmaDecode(&lz);
++        lret = cli_LzmaDecode(&lz);
+         count = FILEBUFF - lz.avail_out;
+         if (count) {
+-            if (cli_checklimits("SWF", ctx, outsize + count, 0, 0) != CL_SUCCESS)
++            ret = cli_checklimits("SWF", ctx, outsize + count, 0, 0);
++            if (ret != CL_SUCCESS) {
++                cli_xirang_incomplete(ctx, ret);
+                 break;
+-            if (cli_writen(fd, outbuff, count) != count) {
+-                cli_errmsg("scanzws: Can't write to file %s\n", tmpname);
+-                cli_LzmaShutdown(&lz);
+-                close(fd);
+-                if (cli_unlink(tmpname)) {
+-                    free(tmpname);
+-                    return CL_EUNLINK;
+-                }
+-                free(tmpname);
+-                return CL_EWRITE;
+             }
++            if (cli_writen(scratch.fd, outbuff, count) != count) {
++                cli_xirang_incomplete(ctx, CL_EWRITE);
++                break;
++            }
+             outsize += count;
+         }
+-        lz.next_out  = outbuff;
++        lz.next_out = outbuff;
+         lz.avail_out = FILEBUFF;
+     }
+-
+     cli_LzmaShutdown(&lz);
+-
+-    if (lret != LZMA_STREAM_END && lret != LZMA_RESULT_OK) {
+-        /* outsize starts at 8, therefore, if its still 8, nothing was decompressed */
+-        if (outsize == 8) {
+-            cli_infomsg(ctx, "scanzws: Error decompressing SWF file. No data decompressed.\n");
+-            close(fd);
+-            if (cli_unlink(tmpname)) {
+-                free(tmpname);
+-                return CL_EUNLINK;
+-            }
+-            free(tmpname);
+-            return CL_EUNPACK;
+-        }
+-        cli_infomsg(ctx, "scanzws: Error decompressing SWF file. Scanning what was decompressed.\n");
++    if ((lret != LZMA_STREAM_END && lret != LZMA_RESULT_OK) ||
++        (lret != LZMA_STREAM_END && outsize != hdr->filesize))
++        cli_xirang_incomplete(ctx, CL_EUNPACK);
++    if (outsize == 8) {
++        ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
++        goto done;
+     }
+-    cli_dbgmsg("SWF: Decompressed[LZMA] to %s, size %llu\n", tmpname, (long long unsigned)outsize);
+-
+-    /* check if declared output size matches actual output size */
+-    if (hdr->filesize != outsize) {
+-        cli_warnmsg("SWF: declared output length != inflated stream size, %u != %llu\n",
+-                    hdr->filesize, (long long unsigned)outsize);
+-    } else {
+-        cli_dbgmsg("SWF: declared output length == inflated stream size, %u == %llu\n",
+-                   hdr->filesize, (long long unsigned)outsize);
+-    }
+-
+-    ret = cli_magic_scan_desc(fd, tmpname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+-
+-    close(fd);
+-    if (!ctx->engine->keeptmp) {
+-        if (cli_unlink(tmpname)) {
+-            free(tmpname);
+-            return CL_EUNLINK;
+-        }
+-    }
+-    free(tmpname);
++    ret = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++    if (ret != CL_SUCCESS && ret != CL_VIRUS)
++        cli_xirang_incomplete(ctx, ret);
++done:
++    cli_anon_scratch_close(&scratch);
+     return ret;
+ }
+ 
+@@ -305,135 +211,71 @@
+ {
+     z_stream stream;
+     char inbuff[FILEBUFF], outbuff[FILEBUFF];
+-    fmap_t *map   = ctx->fmap;
+-    size_t offset = 8;
+-    int zret, zend;
++    fmap_t *map = ctx->fmap;
++    cli_anon_scratch scratch;
++    size_t offset = 8, outsize = 8, count, n_read;
+     cl_error_t ret;
+-    size_t outsize = 8;
+-    size_t count;
+-    size_t n_read;
+-    char *tmpname;
+-    int fd;
++    int zret, zend;
+ 
+-    if ((ret = cli_gentempfd(ctx->sub_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
+-        cli_errmsg("scancws: Can't generate temporary file\n");
+-        return ret;
+-    }
+-
++    ret = cli_anon_scratch_create(&scratch, "clamav-swf-zlib");
++    if (ret != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, ret);
+     hdr->signature[0] = 'F';
+-    if (cli_writen(fd, hdr, sizeof(struct swf_file_hdr)) != sizeof(struct swf_file_hdr)) {
+-        cli_errmsg("scancws: Can't write to file %s\n", tmpname);
+-        close(fd);
+-        if (cli_unlink(tmpname)) {
+-            free(tmpname);
+-            return CL_EUNLINK;
+-        }
+-        free(tmpname);
+-        return CL_EWRITE;
++    if (cli_writen(scratch.fd, hdr, sizeof(*hdr)) != sizeof(*hdr)) {
++        ret = cli_xirang_incomplete(ctx, CL_EWRITE);
++        goto done;
+     }
+-
+-    stream.avail_in  = 0;
+-    stream.next_in   = (Bytef *)inbuff;
+-    stream.next_out  = (Bytef *)outbuff;
+-    stream.zalloc    = (alloc_func)NULL;
+-    stream.zfree     = (free_func)NULL;
+-    stream.opaque    = (voidpf)0;
++    memset(&stream, 0, sizeof(stream));
++    stream.next_in = (Bytef *)inbuff;
++    stream.next_out = (Bytef *)outbuff;
+     stream.avail_out = FILEBUFF;
+-
+     zret = inflateInit(&stream);
+     if (zret != Z_OK) {
+-        cli_errmsg("scancws: inflateInit() failed\n");
+-        close(fd);
+-        if (cli_unlink(tmpname)) {
+-            free(tmpname);
+-            return CL_EUNLINK;
+-        }
+-        free(tmpname);
+-        return CL_EUNPACK;
++        ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
++        goto done;
+     }
+-
+     do {
+         if (stream.avail_in == 0) {
+-            stream.next_in = (Bytef *)inbuff;
+-            n_read         = fmap_readn(map, inbuff, offset, FILEBUFF);
++            n_read = fmap_readn(map, inbuff, offset, FILEBUFF);
+             if (n_read == (size_t)-1) {
+-                cli_errmsg("scancws: Error reading SWF file\n");
+-                close(fd);
+-                inflateEnd(&stream);
+-                if (cli_unlink(tmpname)) {
+-                    free(tmpname);
+-                    return CL_EUNLINK;
+-                }
+-                free(tmpname);
+-                return CL_EUNPACK;
++                cli_xirang_incomplete(ctx, CL_EREAD);
++                break;
+             }
+-            if (0 == n_read)
++            if (!n_read)
+                 break;
++            stream.next_in = (Bytef *)inbuff;
+             stream.avail_in = n_read;
+             offset += n_read;
+         }
+-        zret  = inflate(&stream, Z_SYNC_FLUSH);
++        zret = inflate(&stream, Z_SYNC_FLUSH);
+         count = FILEBUFF - stream.avail_out;
+         if (count) {
+-            if (cli_checklimits("SWF", ctx, outsize + count, 0, 0) != CL_SUCCESS)
++            ret = cli_checklimits("SWF", ctx, outsize + count, 0, 0);
++            if (ret != CL_SUCCESS) {
++                cli_xirang_incomplete(ctx, ret);
+                 break;
+-            if (cli_writen(fd, outbuff, count) != count) {
+-                cli_errmsg("scancws: Can't write to file %s\n", tmpname);
+-                inflateEnd(&stream);
+-                close(fd);
+-                if (cli_unlink(tmpname)) {
+-                    free(tmpname);
+-                    return CL_EUNLINK;
+-                }
+-                free(tmpname);
+-                return CL_EWRITE;
+             }
++            if (cli_writen(scratch.fd, outbuff, count) != count) {
++                cli_xirang_incomplete(ctx, CL_EWRITE);
++                break;
++            }
+             outsize += count;
+         }
+-        stream.next_out  = (Bytef *)outbuff;
++        stream.next_out = (Bytef *)outbuff;
+         stream.avail_out = FILEBUFF;
+     } while (zret == Z_OK);
+-
+     zend = inflateEnd(&stream);
+-
+-    if ((zret != Z_STREAM_END && zret != Z_OK) || zend != Z_OK) {
+-        /*
+-         * outsize is initialized to 8, it being 8 here means that we couldn't even read a single byte.
+-         * If outsize > 8, then we have data. Let's scan what we have.
+-         */
+-        if (outsize == 8) {
+-            cli_infomsg(ctx, "scancws: Error decompressing SWF file. No data decompressed.\n");
+-            close(fd);
+-            if (cli_unlink(tmpname)) {
+-                free(tmpname);
+-                return CL_EUNLINK;
+-            }
+-            free(tmpname);
+-            return CL_EUNPACK;
+-        }
+-        cli_infomsg(ctx, "scancws: Error decompressing SWF file. Scanning what was decompressed.\n");
++    if (zret != Z_STREAM_END || zend != Z_OK)
++        cli_xirang_incomplete(ctx, CL_EUNPACK);
++    if (outsize == 8) {
++        ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
++        goto done;
+     }
+-    cli_dbgmsg("SWF: Decompressed[zlib] to %s, size %zu\n", tmpname, outsize);
+-
+-    /* check if declared output size matches actual output size */
+-    if (hdr->filesize != outsize) {
+-        cli_warnmsg("SWF: declared output length != inflated stream size, %u != %zu\n",
+-                    hdr->filesize, outsize);
+-    } else {
+-        cli_dbgmsg("SWF: declared output length == inflated stream size, %u == %zu\n",
+-                   hdr->filesize, outsize);
+-    }
+-
+-    ret = cli_magic_scan_desc(fd, tmpname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+-
+-    close(fd);
+-    if (!ctx->engine->keeptmp) {
+-        if (cli_unlink(tmpname)) {
+-            free(tmpname);
+-            return CL_EUNLINK;
+-        }
+-    }
+-    free(tmpname);
++    ret = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++    if (ret != CL_SUCCESS && ret != CL_VIRUS)
++        cli_xirang_incomplete(ctx, ret);
++done:
++    cli_anon_scratch_close(&scratch);
+     return ret;
+ }
+ 
+--- a/libclamav/nsis/nulsft.c
++++ b/libclamav/nsis/nulsft.c
+@@ -32,6 +32,7 @@
+ #endif
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "others.h"
+ #include "nsis_bzlib.h"
+ /* #include "zlib.h" */
+@@ -58,7 +59,7 @@
+     int opened;
+     off_t off;
+     off_t fullsz;
+-    char *dir;
++    cli_anon_scratch scratch;
+     uint32_t asz;
+     uint32_t hsz;
+     uint32_t fno;
+@@ -73,7 +74,6 @@
+     nsis_z_stream z;
+     const unsigned char *freeme;
+     fmap_t *map;
+-    char ofn[1024];
+ };
+ 
+ #define LINESTR(x) #x
+@@ -198,13 +198,11 @@
+         return CL_BREAK;
+     }
+ 
+-    if ((ret = cli_checklimits("NSIS", ctx, 0, 0, 0)) != CL_CLEAN)
+-        return ret;
++    if ((ret = cli_checklimits("NSIS", ctx, 0, 0, 0)) != CL_CLEAN) {
++        cli_xirang_incomplete(ctx, ret);
++        return CL_BREAK;
++    }
+ 
+-    if (n->fno)
+-        snprintf(n->ofn, 1023, "%s" PATHSEP "content.%.3u", n->dir, n->fno);
+-    else
+-        snprintf(n->ofn, 1023, "%s" PATHSEP "headers", n->dir);
+ 
+     n->fno++;
+     n->opened = 0;
+@@ -212,6 +210,8 @@
+     if (!n->solid) {
+         if (fmap_readn(n->map, &size, n->curpos, 4) != 4) {
+             cli_dbgmsg("NSIS: reached EOF - extraction complete\n");
++            if (n->asz > 4)
++                cli_xirang_incomplete(ctx, CL_EREAD);
+             return CL_BREAK;
+         }
+         n->curpos += 4;
+@@ -219,13 +219,20 @@
+             cli_dbgmsg("NSIS: reached CRC - extraction complete\n");
+             return CL_BREAK;
+         }
++        if (n->asz < 4) {
++            cli_dbgmsg("NSIS: incomplete member header\n");
++            cli_xirang_incomplete(ctx, CL_EFORMAT);
++            return CL_BREAK;
++        }
+         loops = EC32(size);
+         if (!(size = (loops & ~0x80000000))) {
+             cli_dbgmsg("NSIS: empty file found\n");
++            n->asz -= 4;
+             return CL_SUCCESS;
+         }
+         if (n->asz < 4 || size > n->asz - 4) {
+             cli_dbgmsg("NSIS: next file is outside the archive\n");
++            cli_xirang_incomplete(ctx, CL_EFORMAT);
+             return CL_BREAK;
+         }
+ 
+@@ -241,10 +242,9 @@
+                        size);
+             return CL_EREAD;
+         }
+-        if ((n->ofd = open(n->ofn, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600)) == -1) {
+-            cli_errmsg("NSIS: unable to create output file %s - aborting.", n->ofn);
+-            return CL_ECREAT;
+-        }
++        if ((ret = cli_anon_scratch_create(&n->scratch, "clamav-nsis")) != CL_SUCCESS)
++            return cli_xirang_incomplete(ctx, ret);
++        n->ofd = n->scratch.fd;
+         n->opened = 1;
+         n->curpos += size;
+         if (loops == size) {
+@@ -307,6 +307,8 @@
+                 }
+             }
+ 
++            if (ret != CL_SUCCESS && ret != CL_BREAK)
++                cli_xirang_incomplete(ctx, ret);
+             if (ret != CL_SUCCESS && ret != CL_BREAK) {
+                 cli_dbgmsg("NSIS: bad stream"__AT__
+                            "\n");
+@@ -376,10 +378,9 @@
+         n->nsis.avail_out = MIN(BUFSIZ, size);
+         loops             = 0;
+ 
+-        if ((n->ofd = open(n->ofn, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600)) == -1) {
+-            cli_errmsg("NSIS: unable to create output file %s - aborting.", n->ofn);
+-            return CL_ECREAT;
+-        }
++        if ((ret = cli_anon_scratch_create(&n->scratch, "clamav-nsis")) != CL_SUCCESS)
++            return cli_xirang_incomplete(ctx, ret);
++        n->ofd = n->scratch.fd;
+         n->opened = 1;
+ 
+         while (size && (ret = nsis_decomp(n)) == CL_SUCCESS) {
+@@ -412,8 +413,11 @@
+                 close(n->ofd);
+                 return CL_EWRITE;
+             }
++            size -= (uint32_t)(n->nsis.next_out - obuf);
+         }
+ 
++        if (ret == CL_EFORMAT || (ret == CL_BREAK && size != 0))
++            cli_xirang_incomplete(ctx, CL_EFORMAT);
+         if (ret == CL_EFORMAT) {
+             cli_dbgmsg("NSIS: bad stream"__AT__
+                        "\n");
+@@ -461,6 +465,7 @@
+     if (n->fullsz - n->off < (off_t)n->asz) {
+         cli_dbgmsg("NSIS: Possibly truncated file\n");
+         n->asz = n->fullsz - n->off;
++        cli_xirang_incomplete(ctx, CL_EREAD);
+         trunc++;
+     } else if (n->fullsz - n->off != (off_t)n->asz) {
+         cli_dbgmsg("NSIS: Overlays found\n");
+@@ -521,19 +526,14 @@
+     memset(&nsist, 0, sizeof(struct nsis_st));
+ 
+     nsist.off = offset;
+-    if (!(nsist.dir = cli_gentemp_with_prefix(ctx->sub_tmpdir, "nulsft-tmp")))
+-        return CL_ETMPDIR;
+-    if (mkdir(nsist.dir, 0700)) {
+-        cli_dbgmsg("NSIS: Can't create temporary directory %s\n", nsist.dir);
+-        free(nsist.dir);
+-        return CL_ETMPDIR;
+-    }
++    nsist.scratch.fd = -1;
+ 
+     nsist.map = ctx->fmap;
+-    if (ctx->engine->keeptmp) cli_dbgmsg("NSIS: Extracting files to %s\n", nsist.dir);
+ 
+     do {
+         ret = cli_nsis_unpack(&nsist, ctx);
++        if (ret != CL_SUCCESS && ret != CL_BREAK && ret != CL_VIRUS)
++            cli_xirang_incomplete(ctx, ret);
+         if (ret == CL_SUCCESS && nsist.opened == 0) {
+             /* Don't scan a non-existent file */
+             continue;
+@@ -542,21 +542,20 @@
+             cli_dbgmsg("NSIS: Successfully extracted file #%u\n", nsist.fno);
+             if (lseek(nsist.ofd, 0, SEEK_SET) == -1) {
+                 cli_dbgmsg("NSIS: call to lseek() failed\n");
+-                free(nsist.dir);
+-                return CL_ESEEK;
++                cli_anon_scratch_close(&nsist.scratch);
++                nsis_shutdown(&nsist);
++                return cli_xirang_incomplete(ctx, CL_ESEEK);
+             }
+             if (nsist.fno == 1) {
+                 ret = cli_scan_desc(nsist.ofd, ctx, CL_TYPE_ANY, false, NULL, AC_SCAN_VIR, NULL, NULL, LAYER_ATTRIBUTES_NONE); /// TODO: Extract file names
+             } else {
+-                ret = cli_magic_scan_desc(nsist.ofd, nsist.ofn, ctx, NULL, LAYER_ATTRIBUTES_NONE); /// TODO: Extract file names
++                ret = cli_magic_scan_desc(nsist.ofd, nsist.scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE); /// TODO: Extract file names
+             }
+-            close(nsist.ofd);
+-            if (!ctx->engine->keeptmp) {
+-                if (cli_unlink(nsist.ofn)) {
+-                    ret = CL_EUNLINK;
+-                }
+-            }
++            if (ret != CL_SUCCESS && ret != CL_VIRUS)
++                cli_xirang_incomplete(ctx, ret);
++            cli_anon_scratch_close(&nsist.scratch);
+         } else if (ret == CL_EMAXSIZE) {
++            cli_xirang_incomplete(ctx, ret);
+             ret = nsist.solid ? CL_BREAK : CL_SUCCESS;
+         }
+     } while (ret == CL_SUCCESS);
+@@ -566,11 +565,6 @@
+ 
+     nsis_shutdown(&nsist);
+ 
+-    if (!ctx->engine->keeptmp) {
+-        cli_rmdirs(nsist.dir);
+-    }
+ 
+-    free(nsist.dir);
+-
+     return ret;
+ }
+--- a/libclamav/pe.c
++++ b/libclamav/pe.c
+@@ -63,6 +63,7 @@
+ #include <stdarg.h>
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "others.h"
+ #include "pe.h"
+ #include "petite.h"
+@@ -118,34 +119,34 @@
+ #define PESALIGN(o, a) (((a)) ? (((o) / (a) + ((o) % (a) != 0)) * (a)) : (o))
+ 
+ // TODO Replace all of these with static inline functions
+-#define CLI_UNPSIZELIMITS(NAME, CHK)                           \
+-    if (cli_checklimits(NAME, ctx, (CHK), 0, 0) != CL_CLEAN) { \
+-        cli_exe_info_destroy(peinfo);                          \
+-        return CL_CLEAN;                                       \
++#define CLI_UNPSIZELIMITS(NAME, CHK)                                 \
++    if ((ret = cli_checklimits(NAME, ctx, (CHK), 0, 0)) != CL_CLEAN) { \
++        cli_xirang_incomplete(ctx, ret);                             \
++        cli_exe_info_destroy(peinfo);                                \
++        return CL_CLEAN;                                             \
+     }
+ 
+-#define CLI_UNPTEMP(NAME, FREEME)                                                                 \
+-    if (!(tempfile = cli_gentemp(ctx->sub_tmpdir))) {                                             \
+-        cli_exe_info_destroy(peinfo);                                                             \
+-        cli_multifree FREEME;                                                                     \
+-        return CL_EMEM;                                                                           \
+-    }                                                                                             \
+-    if ((ndesc = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) { \
+-        cli_dbgmsg(NAME ": Can't create file %s\n", tempfile);                                    \
+-        free(tempfile);                                                                           \
+-        cli_exe_info_destroy(peinfo);                                                             \
+-        cli_multifree FREEME;                                                                     \
+-        return CL_ECREAT;                                                                         \
+-    }
++#define CLI_UNPTEMP(NAME, FREEME)                                         \
++    do {                                                                  \
++        cli_anon_scratch scratch;                                         \
++        ret = cli_anon_scratch_create(&scratch, "clamav-pe");             \
++        if (ret != CL_SUCCESS) {                                          \
++            cli_xirang_incomplete(ctx, ret);                              \
++            cli_exe_info_destroy(peinfo);                                 \
++            cli_multifree FREEME;                                         \
++            return ret;                                                   \
++        }                                                                 \
++        tempfile = cli_safer_strdup(scratch.path);                        \
++        if (!tempfile) {                                                  \
++            cli_anon_scratch_close(&scratch);                             \
++            cli_xirang_incomplete(ctx, CL_EMEM);                          \
++            cli_exe_info_destroy(peinfo);                                 \
++            cli_multifree FREEME;                                         \
++            return CL_EMEM;                                               \
++        }                                                                 \
++        ndesc = scratch.fd;                                               \
++    } while (0)
+ 
+-#define CLI_TMPUNLK()               \
+-    if (!ctx->engine->keeptmp) {    \
+-        if (cli_unlink(tempfile)) { \
+-            free(tempfile);         \
+-            return CL_EUNLINK;      \
+-        }                           \
+-    }
+-
+ #ifdef HAVE__INTERNAL__SHA_COLLECT
+ #define SHA_OFF                \
+     do {                       \
+@@ -168,12 +169,6 @@
+     case 0: /* Unpacked and NOT rebuilt */                \
+         cli_dbgmsg(NAME ": Successfully decompressed\n"); \
+         close(ndesc);                                     \
+-        if (cli_unlink(tempfile)) {                       \
+-            cli_exe_info_destroy(peinfo);                 \
+-            free(tempfile);                               \
+-            FREESEC;                                      \
+-            return CL_EUNLINK;                            \
+-        }                                                 \
+         free(tempfile);                                   \
+         FREESEC;                                          \
+         found       = 0;                                  \
+@@ -184,12 +179,8 @@
+     case 2:                                                \
+         free(spinned);                                     \
+         close(ndesc);                                      \
+-        if (cli_unlink(tempfile)) {                        \
+-            cli_exe_info_destroy(peinfo);                  \
+-            free(tempfile);                                \
+-            return CL_EUNLINK;                             \
+-        }                                                  \
+         cli_dbgmsg("cli_scanpe: PESpin: Size exceeded\n"); \
++        cli_xirang_incomplete(ctx, CL_EMAXSIZE);           \
+         free(tempfile);                                    \
+         break;
+ 
+@@ -199,19 +190,22 @@
+             cli_dbgmsg(NAME ": Unpacked and rebuilt executable saved in %s\n", tempfile);                       \
+             cli_multifree FREEME;                                                                               \
+             cli_exe_info_destroy(peinfo);                                                                       \
+-            lseek(ndesc, 0, SEEK_SET);                                                                          \
++            if (lseek(ndesc, 0, SEEK_SET) == -1) {                                                              \
++                close(ndesc);                                                                                   \
++                free(tempfile);                                                                                 \
++                return cli_xirang_incomplete(ctx, CL_ESEEK);                                                   \
++            }                                                                                                   \
+             cli_dbgmsg("***** Scanning rebuilt PE file *****\n");                                               \
+             SHA_OFF;                                                                                            \
+             if (CL_SUCCESS != (ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE))) { \
++                if (ret != CL_VIRUS) cli_xirang_incomplete(ctx, ret);                                           \
+                 close(ndesc);                                                                                   \
+                 SHA_RESET;                                                                                      \
+-                CLI_TMPUNLK();                                                                                  \
+                 free(tempfile);                                                                                 \
+                 return ret;                                                                                     \
+             }                                                                                                   \
+             SHA_RESET;                                                                                          \
+             close(ndesc);                                                                                       \
+-            CLI_TMPUNLK();                                                                                      \
+             free(tempfile);                                                                                     \
+             return CL_CLEAN;                                                                                    \
+                                                                                                                 \
+@@ -220,12 +214,6 @@
+         default:                                                                                                \
+             cli_dbgmsg(NAME ": Unpacking failed\n");                                                            \
+             close(ndesc);                                                                                       \
+-            if (cli_unlink(tempfile)) {                                                                         \
+-                cli_exe_info_destroy(peinfo);                                                                   \
+-                free(tempfile);                                                                                 \
+-                cli_multifree FREEME;                                                                           \
+-                return CL_EUNLINK;                                                                              \
+-            }                                                                                                   \
+             cli_multifree FREEME;                                                                               \
+             free(tempfile);                                                                                     \
+     }
+@@ -3913,9 +3901,9 @@
+     }
+ 
+     if (upx_success) {
+-        cli_exe_info_destroy(peinfo);
+ 
+         CLI_UNPTEMP("cli_scanpe: UPX/FSG", (dest, 0));
++        cli_exe_info_destroy(peinfo);
+ 
+         if (pe_json != NULL)
+             cli_jsonstr(pe_json, "Packer", "UPX");
+@@ -3925,7 +3913,7 @@
+             free(tempfile);
+             free(dest);
+             close(ndesc);
+-            return CL_EWRITE;
++            return cli_xirang_incomplete(ctx, CL_EWRITE);
+         }
+ 
+         free(dest);
+@@ -3933,9 +3921,8 @@
+             cli_dbgmsg("cli_scanpe: UPX/FSG: lseek() failed\n");
+             close(ndesc);
+             SHA_RESET;
+-            CLI_TMPUNLK();
+             free(tempfile);
+-            return CL_ESEEK;
++            return cli_xirang_incomplete(ctx, CL_ESEEK);
+         }
+ 
+         if (ctx->engine->keeptmp)
+@@ -3945,16 +3932,15 @@
+         SHA_OFF;
+         ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+         if (CL_SUCCESS != ret) {
++            if (ret != CL_VIRUS) cli_xirang_incomplete(ctx, ret);
+             close(ndesc);
+             SHA_RESET;
+-            CLI_TMPUNLK();
+             free(tempfile);
+             return ret;
+         }
+ 
+         SHA_RESET;
+         close(ndesc);
+-        CLI_TMPUNLK();
+         free(tempfile);
+         return ret;
+     }

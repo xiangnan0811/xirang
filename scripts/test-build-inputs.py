@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import subprocess
@@ -134,17 +135,28 @@ class InputManifestTests(unittest.TestCase):
             with self.subTest(arch=arch), self.assertRaises(bi.InvalidInput):
                 bi.validate_manifest(value, "clamav-builder", arch)
 
-    def test_four_role_lock_matches_legacy_spec_projection(self):
+    def test_four_role_lock_uses_its_historical_spec(self):
         lock = bi.read_json(bi.LOCK)
-        spec = bi.load_spec()
+        legacy_spec = {
+            "schema_version": 1,
+            "registry": lock["registry"],
+            "bases": {key: value["source"] for key, value in lock["bases"].items()},
+            "profiles": {role: {key: value[key] for key in ("base", "roots", "source") if key in value}
+                         for role, value in lock["profiles"].items()},
+        }
+        manifests = bi.LOCK.parent / "manifests"
+        bi.validate_spec(legacy_spec)
+        bi.validate_lock(lock, manifests, legacy_spec)
         if "clamav-builder" in lock["profiles"]:
             del lock["profiles"]["clamav-builder"]
-            legacy_spec = {**spec, "profiles": {role: spec["profiles"][role] for role in bi.LEGACY_ROLES}}
+            del legacy_spec["profiles"]["clamav-builder"]
             lock["spec_sha256"] = bi.sha(bi.canonical(legacy_spec))
-        bi.validate_lock(lock, bi.LOCK.parent / "manifests", spec)
-        legacy_spec = {**spec, "profiles": {role: spec["profiles"][role] for role in bi.LEGACY_ROLES}}
-        bi.validate_spec(legacy_spec)
-        bi.validate_lock(lock, bi.LOCK.parent / "manifests", legacy_spec)
+            bi.validate_lock(lock, manifests, legacy_spec)
+        changed_spec = copy.deepcopy(legacy_spec)
+        roots = changed_spec["profiles"]["worker-runtime"]["roots"]
+        roots[roots.index(next(root for root in roots if root.startswith("xz=")))] = "xz=0-r0"
+        with self.assertRaisesRegex(bi.InvalidInput, "input requirements changed"):
+            bi.validate_lock(lock, manifests, changed_spec)
 
     def test_source_capture_and_retained_bytes_are_verified(self):
         raw = b"source archive fixture"
@@ -216,7 +228,102 @@ class ProjectionTests(unittest.TestCase):
         self.assertNotIn(b" ", raw)
 
 
+class BundledTransactionTests(unittest.TestCase):
+    def run_merge(self, *, initial=None, result=None, worker_version="2-r0", worker_arch="x86_64", bad_signature=False, role="worker-runtime"):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            core, worker, binaries = (root / name for name in ("core", "worker", "bin"))
+            core.mkdir()
+            (worker / "apks").mkdir(parents=True)
+            binaries.mkdir()
+            initial = initial or "base\t1-r0\tx86_64\nshared\t1-r0\tx86_64\n"
+            if result is None:
+                result = f"base\t1-r0\tx86_64\nextra\t1-r0\tnoarch\nshared\t{worker_version}\tx86_64\n"
+            (root / "state").write_text(initial)
+            (root / "result").write_text(result)
+            for directory, input_role in ((core, "core-runtime"), (worker, role)):
+                for name, value in (("role.txt", input_role), ("platform.txt", "linux/amd64"),
+                                    ("alpine-arch.txt", "x86_64"), ("apk-tools.txt", "fixture apk")):
+                    (directory / name).write_text(value + "\n")
+            (core / "installed.tsv").write_text("base\t1-r0\tx86_64\nshared\t1-r0\tx86_64\n")
+            (core / "install.sh").write_text('#!/bin/sh\ncat "$TEST_STATE"\n')
+            files = ["extra-1-r0.apk", f"shared-{worker_version}.apk"]
+            (worker / "apks.files").write_text("".join(name + "\n" for name in files))
+            (worker / "installed.tsv").write_text(f"extra\t1-r0\tnoarch\nshared\t{worker_version}\t{worker_arch}\n")
+            for name in files:
+                (worker / "apks" / name).write_text("fixture " + name)
+            for directory in (core, worker):
+                paths = sorted(path for path in directory.rglob("*") if path.is_file())
+                (directory / "files.sha256").write_text("".join(bi.sha(path.read_bytes()) + "  " + str(path.relative_to(directory)) + "\n" for path in paths))
+            apk = binaries / "apk"
+            apk.write_text('''#!/bin/sh
+case "$*" in
+  --print-arch) echo x86_64 ;;
+  --version) echo 'fixture apk' ;;
+  'version -t 1-r0 2-r0') echo '<' ;;
+  'version -t 1-r0 1-r0') echo '=' ;;
+  'version -t 1-r0 0-r0') echo '>' ;;
+  '--no-network verify '*) [ "$BAD_SIGNATURE" = 0 ] ;;
+  '--no-network --no-cache --repositories-file /dev/null add '*) cp "$TEST_RESULT" "$TEST_STATE" ;;
+  *) exit 1 ;;
+esac
+''')
+            apk.chmod(0o755)
+            env = {**os.environ, "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
+                   "TEST_STATE": str(root / "state"), "TEST_RESULT": str(root / "result"),
+                   "BAD_SIGNATURE": "1" if bad_signature else "0"}
+            return subprocess.run(["sh", str(bi.ROOT / "scripts/install-bundled-worker-inputs.sh"), "amd64", str(core), str(worker)], env=env, text=True, capture_output=True)
+
+    def test_same_version_noarch_apk_retains_installed_native_identity(self):
+        self.assertEqual(self.run_merge(worker_version="1-r0", worker_arch="noarch").returncode, 0)
+        result = "base\t1-r0\tx86_64\nextra\t1-r0\tnoarch\nshared\t1-r0\tnoarch\n"
+        outcome = self.run_merge(worker_version="1-r0", worker_arch="noarch", result=result)
+        self.assertNotEqual(outcome.returncode, 0)
+        self.assertIn("combined installed package inventory mismatch", outcome.stderr)
+
+    def test_merge_accepts_only_the_exact_expected_union(self):
+        self.assertEqual(self.run_merge().returncode, 0)
+        for result in ("base\t1-r0\tx86_64\nshared\t2-r0\tx86_64\n",
+                       "base\t1-r0\tx86_64\nextra\t1-r0\tnoarch\nshared\t2-r0\tx86_64\nunexpected\t1-r0\tx86_64\n",
+                       "base\t1-r0\tx86_64\nextra\t1-r0\tnoarch\nshared\t1-r0\tx86_64\n"):
+            with self.subTest(result=result):
+                outcome = self.run_merge(result=result)
+                self.assertNotEqual(outcome.returncode, 0)
+                self.assertIn("combined installed package inventory mismatch", outcome.stderr)
+
+    def test_merge_rejects_wrong_core_role_signature_and_downgrade(self):
+        for arguments, message in (({"initial": "base\t1-r0\tx86_64\n"}, "Core installed inventory mismatch"),
+                                   ({"role": "core-runtime"}, "Worker input role mismatch"),
+                                   ({"bad_signature": True}, "signature verification"),
+                                   ({"worker_version": "0-r0"}, "would downgrade")):
+            with self.subTest(arguments=arguments):
+                outcome = self.run_merge(**arguments)
+                self.assertNotEqual(outcome.returncode, 0)
+                self.assertIn(message, outcome.stderr)
+
+
 class ArchiveBoundaryTests(unittest.TestCase):
+    def test_bundled_consumer_binds_both_locked_inputs_and_helper(self):
+        text = (bi.ROOT / "deploy/allinone/Dockerfile").read_text()
+        bi.verify_bundled_consumer(text)
+        for old, new in (("--network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs", "--mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs"),
+                         ("from=worker-runtime-inputs,source=/inputs,target=/worker-inputs", "from=core-runtime-inputs,source=/inputs,target=/worker-inputs"),
+                         ("source=scripts/install-bundled-worker-inputs.sh", "source=scripts/install-apk-inputs.sh"),
+                         ('sh /tmp/install-bundled-worker-inputs.sh "$TARGETARCH" /core-inputs /worker-inputs', 'sh /tmp/install-bundled-worker-inputs.sh "$TARGETARCH" /worker-inputs /core-inputs')):
+            with self.subTest(old=old), self.assertRaises(bi.InvalidInput):
+                bi.verify_bundled_consumer(text.replace(old, new))
+
+    def test_bundled_archives_map_apks_to_worker_installed_rows_for_both_platforms(self):
+        for arch, alpine_arch in bi.ARCHES.items():
+            with self.subTest(arch=arch):
+                manifest_path = bi.LOCK.parent / "manifests" / bi.manifest_name("worker-runtime", arch)
+                manifest = bi.validate_manifest(bi.read_json(manifest_path), "worker-runtime", arch)
+                installed = {row["name"]: row for row in manifest["installed"]}
+                for apk in manifest["apks"]:
+                    self.assertEqual(apk["file"], apk["name"] + "-" + apk["version"] + ".apk")
+                    self.assertEqual({key: apk[key] for key in ("name", "version", "arch")}, installed[apk["name"]])
+                    self.assertIn(apk["arch"], (alpine_arch, "noarch"))
+
     def test_capture_fetches_missing_metadata_packages_and_upgrades_only(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

@@ -1084,11 +1084,11 @@
     },
     {
       "arch": "aarch64",
-      "file": "libffi-3.8.2-r0.apk",
+      "file": "libffi-3.8.3-r0.apk",
       "name": "libffi",
-      "sha256": "ce2e8dd29e1359747956434391dd7e6509cb733d1a83375f6a6ae0dd7edf707d",
-      "size": 19090,
-      "version": "3.8.2-r0"
+      "sha256": "989abaa6f097726b6165949a7ee40828bb55d01bf4a701f72bcc7c0d2a356a53",
+      "size": 20722,
+      "version": "3.8.3-r0"
     },
     {
       "arch": "aarch64",
@@ -2876,19 +2876,19 @@
     },
     {
       "arch": "aarch64",
-      "file": "xz-5.8.4-r0.apk",
+      "file": "xz-5.8.5-r0.apk",
       "name": "xz",
-      "sha256": "3444ffbe42727c198217ca6dba587e44aa5b17cdbe24310c7acb7765bbfc47e5",
-      "size": 70064,
-      "version": "5.8.4-r0"
+      "sha256": "425a162be80692613256c5c3b6cb9b60c8c0ab3276c27ad80c7eb5a2a0666d96",
+      "size": 70160,
+      "version": "5.8.5-r0"
     },
     {
       "arch": "aarch64",
-      "file": "xz-libs-5.8.4-r0.apk",
+      "file": "xz-libs-5.8.5-r0.apk",
       "name": "xz-libs",
-      "sha256": "55cec0880e1d06049147cd295a7c8a2909a668fc58a00c187741f3a16c25c55d",
-      "size": 119415,
-      "version": "5.8.4-r0"
+      "sha256": "4a14c05e188a22dc9c0c38159109504db1d5bf25155b81741832b411d9d1cfde",
+      "size": 122001,
+      "version": "5.8.5-r0"
     },
     {
       "arch": "aarch64",
@@ -3744,7 +3744,7 @@
     {
       "arch": "aarch64",
       "name": "libffi",
-      "version": "3.8.2-r0"
+      "version": "3.8.3-r0"
     },
     {
       "arch": "aarch64",
@@ -4869,12 +4869,12 @@
     {
       "arch": "aarch64",
       "name": "xz",
-      "version": "5.8.4-r0"
+      "version": "5.8.5-r0"
     },
     {
       "arch": "aarch64",
       "name": "xz-libs",
-      "version": "5.8.4-r0"
+      "version": "5.8.5-r0"
     },
     {
       "arch": "aarch64",
@@ -4937,7 +4937,7 @@
     "tesseract-ocr-data-eng=5.5.1-r0",
     "tesseract-ocr=5.5.1-r0",
     "vips-tools=8.17.3-r1",
-    "xz=5.8.4-r0",
+    "xz=5.8.5-r0",
     "zlib=1.4-r0",
     "zstd=1.6.0-r1"
   ],

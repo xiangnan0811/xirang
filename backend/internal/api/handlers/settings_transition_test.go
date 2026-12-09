@@ -1192,7 +1192,7 @@ func buildThreeEntrypointRouter(db *gorm.DB, svc *settings.Service, runtime *ass
 		c.Next()
 	})
 	settingsHandler := NewSettingsHandler(db, svc).WithBackupAssetTransitioner(runtime)
-	configHandler := NewConfigHandler(db, svc).WithBackupAssetTransitioner(runtime)
+	configHandler := NewConfigHandler(db, svc).WithBackupAssetTransitioner(fixedReadinessImportTransitioner{FeatureTransitioner: runtime, runtime: runtime})
 	assetHandler := NewBackupAssetHandler(runtime.CatalogService(), nil)
 	router.PUT("/settings", settingsHandler.BatchUpdate)
 	router.DELETE("/settings/:key", settingsHandler.Delete)
@@ -1255,6 +1255,19 @@ func TestBackupAssetEnablementThreeEntrypointsEnforceSameGateAndProtectedRoute(t
 				KeyDomainsReady:   true,
 			},
 			wantAllow: false,
+		},
+		{
+			name: "existing_prior_empty_enablement",
+			snapshot: ga.ReadinessSnapshot{
+				Class:                ga.InstallationExisting,
+				Status:               ga.ReadinessReady,
+				InventoryComplete:    true,
+				InventoryDigest:      "current-digest",
+				ExportRootValid:      true,
+				KeyDomainsReady:      true,
+				PriorEmptyEnablement: true,
+			},
+			wantAllow: true,
 		},
 		{
 			name: "existing_stale_ack",

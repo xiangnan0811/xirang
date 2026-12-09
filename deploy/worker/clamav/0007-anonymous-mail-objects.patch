@@ -1,0 +1,1751 @@
+--- a/libclamav/binhex.c
++++ b/libclamav/binhex.c
+@@ -31,6 +31,7 @@
+ #include "clamav.h"
+ #include "fmap.h"
+ #include "binhex.h"
++#include "xirang_scratch.h"
+ 
+ // clang-format off
+ static const uint8_t hqxtbl[] = {
+@@ -48,6 +49,14 @@
+ 
+ #define BH_FLUSH_SZ (BUFSIZ - 256)
+ 
++static cl_error_t binhex_scan_fork(cli_ctx *ctx, int fd, const char *path)
++{
++    cl_error_t ret = cli_magic_scan_desc(fd, path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++    if (ret != CL_CLEAN && ret != CL_VIRUS)
++        cli_xirang_incomplete(ctx, ret);
++    return ret;
++}
++
+ int cli_binhex(cli_ctx *ctx)
+ {
+     fmap_t *map            = ctx->fmap;
+@@ -63,20 +72,22 @@
+                         IN_LIMBO1,
+                         IN_LIMBO2,
+                         IN_RES } write_phase = IN_BANNER;
+-    char *dname, *rname;
++    cli_anon_scratch data, resources;
++    const char *dname, *rname;
+ 
+     cli_dbgmsg("in cli_binhex\n");
+     if (!map->len) return CL_CLEAN;
+ 
+-    if ((ret = cli_gentempfd(ctx->sub_tmpdir, &dname, &datafd)) != CL_SUCCESS)
+-        return ret;
+-
+-    if ((ret = cli_gentempfd(ctx->sub_tmpdir, &rname, &resfd)) != CL_SUCCESS) {
+-        close(datafd);
+-        if (cli_unlink(dname)) ret = CL_EUNLINK;
+-        free(dname);
+-        return ret;
++    if ((ret = cli_anon_scratch_create(&data, "binhex-data")) != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, ret);
++    if ((ret = cli_anon_scratch_create(&resources, "binhex-resources")) != CL_SUCCESS) {
++        cli_anon_scratch_close(&data);
++        return cli_xirang_incomplete(ctx, ret);
+     }
++    datafd = data.fd;
++    resfd = resources.fd;
++    dname = data.path;
++    rname = resources.path;
+ 
+     memset(decoded, 0, 24);
+ 
+@@ -87,21 +98,28 @@
+                 uint32_t namelen = (uint32_t)decoded[0], hdrlen = 1 + namelen + 1 + 4 + 4 + 2;
+                 if (!dec_done) {
+                     cli_dbgmsg("cli_binhex: file is empty\n");
++                    cli_xirang_incomplete(ctx, CL_EFORMAT);
+                     break;
+                 }
++                if (dec_done <= hdrlen + 10) {
++                    cli_dbgmsg("cli_binhex: file too short for header\n");
++                    cli_xirang_incomplete(ctx, CL_EFORMAT);
++                    break;
++                }
+                 datalen = (decoded[hdrlen] << 24) | (decoded[hdrlen + 1] << 16) | (decoded[hdrlen + 2] << 8) | decoded[hdrlen + 3];
+                 hdrlen += 4;
+                 reslen = (decoded[hdrlen] << 24) | (decoded[hdrlen + 1] << 16) | (decoded[hdrlen + 2] << 8) | decoded[hdrlen + 3];
+                 hdrlen += 4 + 2;
+                 decoded[namelen + 1] = 0;
+-                if (dec_done <= hdrlen) {
+-                    cli_dbgmsg("cli_binhex: file too short for header\n");
++                if ((ret = cli_checklimits("cli_binhex(data)", ctx, datalen, 0, 0)) != CL_CLEAN) {
++                    cli_xirang_incomplete(ctx, ret);
+                     break;
+                 }
+-                if ((ret = cli_checklimits("cli_binhex(data)", ctx, datalen, 0, 0)) != CL_CLEAN)
+-                    break;
+-                if (cli_checklimits("cli_binhex(resources)", ctx, reslen, 0, 0) != CL_CLEAN)
++                if ((ret = cli_checklimits("cli_binhex(resources)", ctx, reslen, 0, 0)) != CL_CLEAN) {
++                    cli_xirang_incomplete(ctx, ret);
+                     reslen = 0;
++                    ret = CL_CLEAN;
++                }
+                 cli_dbgmsg("cli_binhex: decoding '%s' - %u bytes of data to %s - %u bytes or resources to %s\n", decoded + 1, datalen, dname, reslen, rname);
+                 memmove(decoded, &decoded[hdrlen], dec_done - hdrlen);
+                 dec_done -= hdrlen;
+@@ -112,17 +130,17 @@
+                 datalen -= todo;
+                 dec_done -= todo;
+                 if (cli_writen(datafd, decoded, todo) != todo) {
+-                    ret = CL_EWRITE;
++                    ret = cli_xirang_incomplete(ctx, CL_EWRITE);
+                     break;
+                 }
+                 if (!datalen) {
+                     write_phase++;
+                     if (lseek(datafd, 0, SEEK_SET) == -1) {
+                         cli_dbgmsg("cli_binhex: call to lseek() has failed\n");
+-                        ret = CL_ESEEK;
++                        ret = cli_xirang_incomplete(ctx, CL_ESEEK);
+                         break;
+                     }
+-                    ret = cli_magic_scan_desc(datafd, dname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++                    ret = binhex_scan_fork(ctx, datafd, dname);
+                     if (ret != CL_SUCCESS) {
+                         break;
+                     }
+@@ -161,36 +179,38 @@
+                 reslen -= todo;
+                 dec_done -= todo;
+                 if (cli_writen(resfd, decoded, todo) != todo) {
+-                    ret = CL_EWRITE;
++                    ret = cli_xirang_incomplete(ctx, CL_EWRITE);
+                     break;
+                 }
+                 if (!reslen) {
+                     if (lseek(resfd, 0, SEEK_SET) == -1) {
+                         cli_dbgmsg("cli_binhex: call to lseek() has failed\n");
+-                        ret = CL_ESEEK;
++                        ret = cli_xirang_incomplete(ctx, CL_ESEEK);
+                         break;
+                     }
+-                    ret = cli_magic_scan_desc(resfd, rname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++                    ret = binhex_scan_fork(ctx, resfd, rname);
+                     break;
+                 }
+             }
+             if (!enc_todo) {
+                 if (write_phase == IN_DATA) {
++                    cli_xirang_incomplete(ctx, CL_EFORMAT);
+                     cli_dbgmsg("cli_binhex: scanning partially extracted data fork\n");
+                     if (lseek(datafd, 0, SEEK_SET) == -1) {
+                         cli_dbgmsg("cli_binhex: call to lseek() has failed\n");
+-                        ret = CL_ESEEK;
++                        ret = cli_xirang_incomplete(ctx, CL_ESEEK);
+                         break;
+                     }
+-                    ret = cli_magic_scan_desc(datafd, dname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++                    ret = binhex_scan_fork(ctx, datafd, dname);
+                 } else if (write_phase == IN_RES) {
++                    cli_xirang_incomplete(ctx, CL_EFORMAT);
+                     cli_dbgmsg("cli_binhex: scanning partially extracted resource fork\n");
+                     if (lseek(resfd, 0, SEEK_SET) == -1) {
+                         cli_dbgmsg("cli_binhex: call to lseek() has failed\n");
+-                        ret = CL_ESEEK;
++                        ret = cli_xirang_incomplete(ctx, CL_ESEEK);
+                         break;
+                     }
+-                    ret = cli_magic_scan_desc(resfd, rname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++                    ret = binhex_scan_fork(ctx, resfd, rname);
+                 }
+                 break;
+             }
+@@ -202,8 +222,9 @@
+             chunksz = MIN(enc_todo, map->pgsz);
+             encoded = fmap_need_off_once(map, enc_done, chunksz);
+             if (!encoded) {
+-                ret = CL_EREAD;
+-                break;
++                ret = cli_xirang_incomplete(ctx, CL_EREAD);
++                enc_todo = 0;
++                continue;
+             }
+             chunkoff = 0;
+         }
+@@ -229,7 +250,9 @@
+             continue;
+         if (b > 0x7f || (b = hqxtbl[b]) == 0xff) {
+             cli_dbgmsg("cli_binhex: Invalid character (%02x)\n", encoded[chunkoff - 1]);
+-            break;
++            cli_xirang_incomplete(ctx, CL_EFORMAT);
++            enc_todo = 0;
++            continue;
+         }
+         switch ((offset++) & 3) { /* 6 bits per char */
+             case 0:               /* left-6h */
+@@ -264,13 +287,7 @@
+         last_byte           = this_byte;
+     }
+ 
+-    close(datafd);
+-    close(resfd);
+-    if (!ctx->engine->keeptmp) {
+-        if (cli_unlink(dname) && ret != CL_VIRUS) ret = CL_EUNLINK;
+-        if (cli_unlink(rname) && ret != CL_VIRUS) ret = CL_EUNLINK;
+-    }
+-    free(dname);
+-    free(rname);
++    cli_anon_scratch_close(&data);
++    cli_anon_scratch_close(&resources);
+     return ret;
+ }
+--- a/libclamav/blob.c
++++ b/libclamav/blob.c
+@@ -49,6 +49,7 @@
+ #include "matcher.h"
+ #include "scanners.h"
+ #include "filetypes.h"
++#include "xirang_scratch.h"
+ 
+ #include <assert.h>
+ 
+@@ -420,17 +421,11 @@
+  */
+ int fileblobScanAndDestroy(fileblob *fb)
+ {
+-    switch (fileblobScan(fb)) {
+-        case CL_VIRUS:
+-            fileblobDestructiveDestroy(fb);
+-            return CL_VIRUS;
+-        case CL_BREAK:
+-            fileblobDestructiveDestroy(fb);
+-            return CL_CLEAN;
+-        default:
+-            fileblobDestroy(fb);
+-            return CL_CLEAN;
+-    }
++    cl_error_t ret = fileblobScan(fb);
++    if (ret != CL_VIRUS && ret != CL_BREAK && ret != CL_CLEAN && fb->ctx)
++        cli_xirang_incomplete(fb->ctx, ret);
++    fileblobDestructiveDestroy(fb);
++    return ret == CL_BREAK ? CL_CLEAN : ret;
+ }
+ 
+ /*
+@@ -441,7 +436,7 @@
+     if (fb->fp && fb->fullname) {
+         fclose(fb->fp);
+         cli_dbgmsg("fileblobDestructiveDestroy: %s\n", fb->fullname);
+-        if (!fb->ctx || !fb->ctx->engine->keeptmp)
++        if (!fb->anonymous && (!fb->ctx || !fb->ctx->engine->keeptmp))
+             cli_unlink(fb->fullname);
+         free(fb->fullname);
+         fb->fp       = NULL;
+@@ -469,7 +464,7 @@
+         fclose(fb->fp);
+         if (fb->fullname) {
+             cli_dbgmsg("fileblobDestroy: %s\n", fb->fullname);
+-            if (!fb->isNotEmpty) {
++            if (!fb->anonymous && !fb->isNotEmpty) {
+                 cli_dbgmsg("fileblobDestroy: not saving empty file\n");
+                 cli_unlink(fb->fullname);
+             }
+@@ -531,6 +526,7 @@
+ 
+ void fileblobSetFilename(fileblob *fb, const char *dir, const char *filename)
+ {
++    cli_anon_scratch scratch;
+     char *fullname;
+ 
+     if (fb->b.name)
+@@ -547,9 +543,23 @@
+      */
+     filename = blobGetFilename(&fb->b);
+ 
+-    assert(filename != NULL);
++    if (!filename) {
++        if (fb->ctx) cli_xirang_incomplete(fb->ctx, CL_EMEM);
++        return;
++    }
+ 
+-    if (cli_gentempfd(dir, &fullname, &fb->fd) != CL_SUCCESS) return;
++    if (cli_anon_scratch_create(&scratch, "mail-part") != CL_SUCCESS) {
++        if (fb->ctx) cli_xirang_incomplete(fb->ctx, CL_ETMPFILE);
++        return;
++    }
++    fullname = cli_safer_strdup(scratch.path);
++    if (!fullname) {
++        cli_anon_scratch_close(&scratch);
++        if (fb->ctx) cli_xirang_incomplete(fb->ctx, CL_EMEM);
++        return;
++    }
++    fb->fd = scratch.fd;
++    fb->anonymous = 1;
+ 
+     cli_dbgmsg("fileblobSetFilename: file %s saved to %s\n", filename, fullname);
+ 
+@@ -558,6 +568,7 @@
+     if (fb->fp == NULL) {
+         cli_errmsg("fileblobSetFilename: fdopen failed\n");
+         close(fb->fd);
++        if (fb->ctx) cli_xirang_incomplete(fb->ctx, CL_EOPEN);
+         free(fullname);
+         return;
+     }
+@@ -607,6 +618,7 @@
+         if (fwrite(data, len, 1, fb->fp) != 1) {
+             cli_errmsg("fileblobAddData: Can't write %lu bytes to temporary file %s\n",
+                        (unsigned long)len, fb->b.name);
++            if (fb->ctx) cli_xirang_incomplete(fb->ctx, CL_EWRITE);
+             return -1;
+         }
+         fb->isNotEmpty = 1;
+@@ -642,6 +654,7 @@
+     if (fb->fp == NULL || fb->fullname == NULL) {
+         /* shouldn't happen, scan called before fileblobSetFilename */
+         cli_warnmsg("fileblobScan, fullname == NULL\n");
++        if (fb->ctx) cli_xirang_incomplete(fb->ctx, CL_ETMPFILE);
+         return CL_ENULLARG; /* there is no CL_UNKNOWN */
+     }
+     if (fb->ctx == NULL) {
+@@ -650,9 +663,12 @@
+         return CL_CLEAN; /* there is no CL_UNKNOWN */
+     }
+ 
+-    fflush(fb->fp);
+-    lseek(fb->fd, 0, SEEK_SET);
+-    FSTAT(fb->fd, &sb);
++    if (fflush(fb->fp) != 0)
++        return cli_xirang_incomplete(fb->ctx, CL_EWRITE);
++    if (lseek(fb->fd, 0, SEEK_SET) < 0)
++        return cli_xirang_incomplete(fb->ctx, CL_ESEEK);
++    if (FSTAT(fb->fd, &sb) < 0)
++        return cli_xirang_incomplete(fb->ctx, CL_ESTAT);
+ 
+     rc = cli_matchmeta(fb->ctx, fb->b.name, sb.st_size, sb.st_size, 0, 0, 0);
+     if (rc != CL_SUCCESS) {
+--- a/libclamav/blob.h
++++ b/libclamav/blob.h
+@@ -65,6 +65,7 @@
+     unsigned long bytes_scanned;
+     unsigned int isNotEmpty : 1;
+     unsigned int isInfected : 1;
++    unsigned int anonymous : 1;
+ } fileblob;
+ 
+ fileblob *fileblobCreate(void);
+--- a/libclamav/htmlnorm.c
++++ b/libclamav/htmlnorm.c
+@@ -51,6 +51,7 @@
+ 
+ #include "clamav_rust.h"
+ #include "scanners.h"
++#include "xirang_scratch.h"
+ 
+ #define HTML_STR_LENGTH 1024
+ #define MAX_TAG_CONTENTS_LENGTH HTML_STR_LENGTH
+@@ -99,6 +100,7 @@
+ 
+ typedef struct file_buff_tag {
+     int fd;
++    cli_ctx *ctx;
+     unsigned char buffer[HTML_FILE_BUFF_LEN];
+     uint64_t length;
+ } file_buff_t;
+@@ -310,11 +312,30 @@
+ static void html_output_flush(file_buff_t *fbuff)
+ {
+     if (fbuff && (fbuff->length > 0)) {
+-        cli_writen(fbuff->fd, fbuff->buffer, fbuff->length);
++        if (cli_writen(fbuff->fd, fbuff->buffer, fbuff->length) != fbuff->length && fbuff->ctx)
++            cli_xirang_incomplete(fbuff->ctx, CL_EWRITE);
+         fbuff->length = 0;
+     }
+ }
+ 
++static void html_finish_data(file_buff_t *file, cli_ctx *ctx, cli_html_outputs *outputs)
++{
++    cl_error_t ret;
++    char path[64];
++    html_output_flush(file);
++    if (!outputs) return;
++    if (lseek(file->fd, 0, SEEK_SET) < 0) {
++        cli_xirang_incomplete(ctx, CL_ESEEK);
++        return;
++    }
++    snprintf(path, sizeof(path), "/proc/self/fd/%d", file->fd);
++    ret = cli_magic_scan_desc(file->fd, path, ctx, NULL, LAYER_ATTRIBUTES_NORMALIZED);
++    if (ret == CL_VIRUS)
++        outputs->status = ret;
++    else if (ret != CL_CLEAN)
++        cli_xirang_incomplete(ctx, ret);
++}
++
+ static inline void html_output_c(file_buff_t *fbuff1, unsigned char c)
+ {
+     if (fbuff1) {
+@@ -630,7 +651,8 @@
+ }
+ 
+ static void js_process(struct parser_state *js_state, const unsigned char *js_begin, const unsigned char *js_end,
+-                       const unsigned char *line, const unsigned char *ptr, tag_type in_tag, const char *dirname)
++                       const unsigned char *line, const unsigned char *ptr, tag_type in_tag, const char *dirname,
++                       cli_ctx *ctx, cli_html_outputs *outputs)
+ {
+     if (!js_begin)
+         js_begin = line;
+@@ -644,12 +666,17 @@
+     if (in_tag == TAG_DONT_EXTRACT) {
+         /*  we found a /script, normalize script now */
+         cli_js_parse_done(js_state);
+-        cli_js_output(js_state, dirname);
++        if (outputs) {
++            int status = cli_js_output_fd(js_state, outputs->javascript_fd);
++            if (status != CL_SUCCESS) cli_xirang_incomplete(ctx, status);
++        } else {
++            cli_js_output(js_state, dirname);
++        }
+         cli_js_destroy(js_state);
+     }
+ }
+ 
+-static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const char *dirname, tag_arguments_t *hrefs, const struct cli_dconf *dconf)
++static bool cli_html_normalise(cli_ctx *ctx, int fd, m_area_t *m_area, const char *dirname, tag_arguments_t *hrefs, const struct cli_dconf *dconf, cli_html_outputs *outputs)
+ {
+     int fd_tmp, tag_length = 0, tag_arg_length = 0;
+     bool binary, retval = false, escape = false, hex = false;
+@@ -729,7 +756,7 @@
+ 
+         /* this will still contains scripts that are inside comments */
+         snprintf(filename, 1024, "%s" PATHSEP "nocomment.html", dirname);
+-        file_buff_o2->fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IWUSR | S_IRUSR);
++        file_buff_o2->fd = outputs ? dup(outputs->nocomment_fd) : open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IWUSR | S_IRUSR);
+         if (file_buff_o2->fd == -1) {
+             cli_dbgmsg("open failed: %s\n", filename);
+             free(file_buff_o2);
+@@ -747,7 +774,7 @@
+         }
+ 
+         snprintf(filename, 1024, "%s" PATHSEP "notags.html", dirname);
+-        file_buff_text->fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IWUSR | S_IRUSR);
++        file_buff_text->fd = outputs ? dup(outputs->notags_fd) : open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IWUSR | S_IRUSR);
+         if (file_buff_text->fd == -1) {
+             cli_dbgmsg("open failed: %s\n", filename);
+             close(file_buff_o2->fd);
+@@ -758,6 +785,7 @@
+         }
+         file_buff_o2->length   = 0;
+         file_buff_text->length = 0;
++        file_buff_o2->ctx = file_buff_text->ctx = outputs ? ctx : NULL;
+     } else {
+         file_buff_o2   = NULL;
+         file_buff_text = NULL;
+@@ -1182,7 +1210,7 @@
+                             in_tag = TAG_DONT_EXTRACT;
+                             if (js_state) {
+                                 js_end = ptr;
+-                                js_process(js_state, js_begin, js_end, line, ptr, in_tag, dirname);
++                                js_process(js_state, js_begin, js_end, line, ptr, in_tag, dirname, ctx, outputs);
+                                 js_state = NULL;
+                                 js_begin = js_end = NULL;
+                             }
+@@ -1664,11 +1692,13 @@
+ 
+                         if (NULL != file_tmp_o1) {
+                             if (file_tmp_o1->fd != -1) {
+-                                html_output_flush(file_tmp_o1);
++                                html_finish_data(file_tmp_o1, ctx, outputs);
+                                 close(file_tmp_o1->fd);
+                                 file_tmp_o1->fd = -1;
+                             }
+                             free(file_tmp_o1);
++                            file_tmp_o1 = NULL;
++                            if (outputs && outputs->status == CL_VIRUS) goto done;
+                         }
+ 
+                         file_tmp_o1 = (file_buff_t *)malloc(sizeof(file_buff_t));
+@@ -1677,23 +1707,26 @@
+                             goto done;
+                         }
+                         file_tmp_o1->fd = -1;
++                        file_tmp_o1->ctx = outputs ? ctx : NULL;
++                        file_tmp_o1->length = 0;
+ 
+-                        /* Create rfc2397 directory if it doesn't already exist */
+-                        snprintf(filename, 1024, "%s" PATHSEP "rfc2397", dirname);
+-                        if (LSTAT(filename, &statbuf) == -1) {
+-                            if (mkdir(filename, 0700) && errno != EEXIST) {
+-                                cli_errmsg("Failed to create directory: %s\n", dirname);
++                        if (outputs) {
++                            cli_anon_scratch scratch;
++                            cl_error_t ret = cli_anon_scratch_create(&scratch, "html-data");
++                            if (ret != CL_SUCCESS) {
++                                cli_xirang_incomplete(ctx, ret);
+                                 goto done;
+                             }
++                            file_tmp_o1->fd = scratch.fd;
++                        } else {
++                            snprintf(filename, 1024, "%s" PATHSEP "rfc2397", dirname);
++                            if (LSTAT(filename, &statbuf) == -1 && mkdir(filename, 0700) && errno != EEXIST)
++                                goto done;
++                            tmp_file = cli_gentemp(filename);
++                            if (!tmp_file) goto done;
++                            file_tmp_o1->fd = open(tmp_file, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IWUSR | S_IRUSR);
++                            free(tmp_file);
+                         }
+-
+-                        tmp_file = cli_gentemp(filename);
+-                        if (!tmp_file) {
+-                            goto done;
+-                        }
+-                        cli_dbgmsg("RFC2397 data file: %s\n", tmp_file);
+-                        file_tmp_o1->fd = open(tmp_file, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IWUSR | S_IRUSR);
+-                        free(tmp_file);
+                         if (file_tmp_o1->fd < 0) {
+                             cli_dbgmsg("open failed: %s\n", filename);
+                             goto done;
+@@ -1765,12 +1798,13 @@
+                 case HTML_RFC2397_FINISH:
+                     if (file_tmp_o1) {
+                         if (file_tmp_o1->fd != -1) {
+-                            html_output_flush(file_tmp_o1);
++                            html_finish_data(file_tmp_o1, ctx, outputs);
+                             close(file_tmp_o1->fd);
+                             file_tmp_o1->fd = -1;
+                         }
+                         free(file_tmp_o1);
+                         file_tmp_o1 = NULL;
++                        if (outputs && outputs->status == CL_VIRUS) goto done;
+                     }
+                     state      = HTML_SKIP_WS;
+                     escape     = false;
+@@ -1821,7 +1855,7 @@
+         ptrend = NULL;
+ 
+         if (js_state) {
+-            js_process(js_state, js_begin, js_end, line, ptr, in_tag, dirname);
++            js_process(js_state, js_begin, js_end, line, ptr, in_tag, dirname, ctx, outputs);
+             js_begin = js_end = NULL;
+             if (in_tag == TAG_DONT_EXTRACT) {
+                 js_state = NULL;
+@@ -1880,12 +1914,15 @@
+             next_state = HTML_BAD_STATE;
+         }
+     }
++    if (outputs && m_area && m_area->offset < m_area->length)
++        cli_xirang_incomplete(ctx, CL_EREAD);
+ 
+     if (style_buff != NULL) {
+         // Found contents of <style> ... </style> block.
+         // Search it for images embedded in the CSS.
+         cl_error_t ret = html_style_block_handler(ctx, (const char *)style_buff);
+         if (CL_SUCCESS != ret) {
++            if (outputs) outputs->status = ret;
+             cli_dbgmsg("Scan of image extracted from html <style> block returned: %s\n", cl_strerror(ret));
+             goto done;
+         }
+@@ -1925,7 +1962,12 @@
+     if (js_state) {
+         /*  output script so far */
+         cli_js_parse_done(js_state);
+-        cli_js_output(js_state, dirname);
++        if (outputs) {
++            int status = cli_js_output_fd(js_state, outputs->javascript_fd);
++            if (status != CL_SUCCESS) cli_xirang_incomplete(ctx, status);
++        } else {
++            cli_js_output(js_state, dirname);
++        }
+         cli_js_destroy(js_state);
+         js_state = NULL;
+     }
+@@ -1948,7 +1990,7 @@
+     }
+     if (file_tmp_o1) {
+         if (file_tmp_o1->fd != -1) {
+-            html_output_flush(file_tmp_o1);
++            html_finish_data(file_tmp_o1, ctx, outputs);
+             close(file_tmp_o1->fd);
+         }
+         free(file_tmp_o1);
+@@ -1968,7 +2010,7 @@
+     m_area.offset = 0;
+     m_area.map    = NULL;
+ 
+-    return cli_html_normalise(ctx, -1, &m_area, dirname, hrefs, dconf);
++    return cli_html_normalise(ctx, -1, &m_area, dirname, hrefs, dconf, NULL);
+ }
+ 
+ bool html_normalise_map(cli_ctx *ctx, fmap_t *map, const char *dirname, tag_arguments_t *hrefs, const struct cli_dconf *dconf)
+@@ -1979,17 +2021,26 @@
+     m_area.length = map->len;
+     m_area.offset = 0;
+     m_area.map    = map;
+-    retval        = cli_html_normalise(ctx, -1, &m_area, dirname, hrefs, dconf);
++    retval = cli_html_normalise(ctx, -1, &m_area, dirname, hrefs, dconf, NULL);
+     return retval;
+ }
+ 
+-bool html_screnc_decode(fmap_t *map, const char *dirname)
++bool html_normalise_map_fd(cli_ctx *ctx, fmap_t *map, cli_html_outputs *outputs, const struct cli_dconf *dconf)
+ {
++    m_area_t area;
++    area.length = map->len;
++    area.offset = 0;
++    area.map = map;
++    return cli_html_normalise(ctx, -1, &area, ".", NULL, dconf, outputs);
++}
++
++bool html_screnc_decode(cli_ctx *ctx, int ofd)
++{
+     int count;
+     bool retval         = false;
+     unsigned char *line = NULL, tmpstr[6];
+-    unsigned char *ptr, filename[1024];
+-    int ofd;
++    unsigned char *ptr;
++    fmap_t *map = ctx->fmap;
+     struct screnc_state screnc_state;
+     m_area_t m_area;
+ 
+@@ -1998,14 +2049,7 @@
+     m_area.offset = 0;
+     m_area.map    = map;
+ 
+-    snprintf((char *)filename, 1024, "%s" PATHSEP "screnc.html", dirname);
+-    ofd = open((const char *)filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IWUSR | S_IRUSR);
+ 
+-    if (ofd < 0) {
+-        cli_dbgmsg("open failed: %s\n", filename);
+-        return false;
+-    }
+-
+     while ((line = cli_readchunk(NULL, &m_area, 8192)) != NULL) {
+         ptr = (unsigned char *)strstr((char *)line, "#@~^");
+         if (ptr) {
+@@ -2015,6 +2059,8 @@
+         line = NULL;
+     }
+     if (!line) {
++        if (m_area.offset < m_area.length)
++            cli_xirang_incomplete(ctx, CL_EREAD);
+         goto done;
+     }
+ 
+@@ -2026,6 +2072,7 @@
+             free(line);
+             ptr = line = cli_readchunk(NULL, &m_area, 8192);
+             if (!line) {
++                cli_xirang_incomplete(ctx, CL_EFORMAT);
+                 goto done;
+             }
+         }
+@@ -2044,23 +2091,32 @@
+     screnc_state.length += base64_chars[tmpstr[3]] < 0 ? 0 : base64_chars[tmpstr[3]] << 16;
+     screnc_state.length += (base64_chars[tmpstr[4]] < 0 ? 0 : base64_chars[tmpstr[4]] << 2) << 24;
+     screnc_state.length += ((base64_chars[tmpstr[5]] >> 4) < 0 ? 0 : (base64_chars[tmpstr[5]] >> 4)) << 24;
+-    cli_writen(ofd, "<script>", strlen("<script>"));
++    if (cli_writen(ofd, "<script>", strlen("<script>")) != strlen("<script>")) {
++        cli_xirang_incomplete(ctx, CL_EWRITE);
++        goto scan_partial;
++    }
+     while (screnc_state.length && line) {
+         screnc_decode(ptr, &screnc_state);
+-        cli_writen(ofd, ptr, strlen((const char *)ptr));
++        if (cli_writen(ofd, ptr, strlen((const char *)ptr)) != strlen((const char *)ptr)) {
++            cli_xirang_incomplete(ctx, CL_EWRITE);
++            goto scan_partial;
++        }
+         free(line);
+         line = NULL;
+         if (screnc_state.length) {
+             ptr = line = cli_readchunk(NULL, &m_area, 8192);
+         }
+     }
+-    cli_writen(ofd, "</script>", strlen("</script>"));
+-    if (screnc_state.length)
++    if (cli_writen(ofd, "</script>", strlen("</script>")) != strlen("</script>"))
++        cli_xirang_incomplete(ctx, CL_EWRITE);
++    if (screnc_state.length) {
+         cli_dbgmsg("html_screnc_decode: missing %u bytes\n", screnc_state.length);
++        cli_xirang_incomplete(ctx, CL_EFORMAT);
++    }
++scan_partial:
+     retval = true;
+ 
+ done:
+-    close(ofd);
+     if (line) {
+         free(line);
+     }
+--- a/libclamav/htmlnorm.h
++++ b/libclamav/htmlnorm.h
+@@ -44,11 +44,19 @@
+     off_t offset;
+     fmap_t *map;
+ } m_area_t;
++typedef struct {
++    int nocomment_fd;
++    int notags_fd;
++    int javascript_fd;
++    cl_error_t status;
++} cli_html_outputs;
+ 
++bool html_normalise_map_fd(cli_ctx *ctx, fmap_t *map, cli_html_outputs *outputs, const struct cli_dconf *dconf);
++
+ bool html_normalise_mem(cli_ctx *ctx, unsigned char *in_buff, off_t in_size, const char *dirname, tag_arguments_t *hrefs, const struct cli_dconf *dconf);
+ bool html_normalise_map(cli_ctx *ctx, fmap_t *map, const char *dirname, tag_arguments_t *hrefs, const struct cli_dconf *dconf);
+ void html_tag_arg_free(tag_arguments_t *tags);
+-bool html_screnc_decode(fmap_t *map, const char *dirname);
++bool html_screnc_decode(cli_ctx *ctx, int ofd);
+ void html_tag_arg_add(tag_arguments_t *tags, const char *tag, char *value);
+ 
+ #endif
+--- a/libclamav/tnef.c
++++ b/libclamav/tnef.c
+@@ -38,9 +38,15 @@
+ 
+ #include "mbox.h"
+ #include "tnef.h"
++#include "scanners.h"
++#include "xirang_scratch.h"
+ 
+ static int tnef_message(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t length, off_t fsize);
+-static int tnef_attachment(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t length, const char *dir, fileblob **fbref, off_t fsize);
++typedef struct {
++    cli_anon_scratch scratch;
++    char *name;
++} tnef_object;
++static cl_error_t tnef_attachment(cli_ctx *ctx, off_t *pos, uint16_t type, uint16_t tag, int32_t length, tnef_object *object, off_t fsize);
+ static int tnef_header(fmap_t *map, off_t *pos, uint8_t *part, uint16_t *type, uint16_t *tag, int32_t *length);
+ 
+ #define TNEF_SIGNATURE 0x223E9f78
+@@ -52,6 +58,7 @@
+ #define attATTACHDATA 0x800f  /* Attachment Data */
+ #define attATTACHTITLE 0x8010 /* Attachment File Name */
+ #define attDATEMODIFIED 0x8020
++#define attATTACHRENDDATA 0x9002
+ #define attTNEFVERSION 0x9006
+ #define attOEMCODEPAGE 0x9007
+ 
+@@ -61,141 +68,92 @@
+ /* a TNEF file must be at least this size */
+ #define MIN_SIZE (sizeof(uint32_t) + sizeof(uint16_t))
+ 
++static cl_error_t tnef_scan_object(cli_ctx *ctx, tnef_object *object)
++{
++    cl_error_t ret = CL_CLEAN;
++    if (object->scratch.fd >= 0) {
++        if (lseek(object->scratch.fd, 0, SEEK_SET) < 0)
++            ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++        else {
++            ret = cli_magic_scan_desc(object->scratch.fd, object->scratch.path, ctx,
++                                      object->name ? object->name : "tnef", LAYER_ATTRIBUTES_NONE);
++            if (ret != CL_CLEAN && ret != CL_VIRUS)
++                cli_xirang_incomplete(ctx, ret);
++        }
++        cli_anon_scratch_close(&object->scratch);
++    }
++    free(object->name);
++    object->name = NULL;
++    return ret;
++}
++
+ int cli_tnef(const char *dir, cli_ctx *ctx)
+ {
+     uint32_t i32;
+     uint16_t i16;
+-    fileblob *fb;
+-    int ret, alldone;
+-    off_t fsize, pos = 0;
++    tnef_object object;
++    cl_error_t ret = CL_CLEAN, scan_ret;
++    int header;
++    off_t fsize = ctx->fmap->len, pos = 0;
+ 
+-    fsize = ctx->fmap->len;
+-
+-    if (fsize < (off_t)MIN_SIZE) {
+-        cli_dbgmsg("cli_tngs: file too small, ignoring\n");
++    UNUSEDPARAM(dir);
++    memset(&object, 0, sizeof(object));
++    object.scratch.fd = -1;
++    if (fsize < (off_t)sizeof(i32))
+         return CL_CLEAN;
+-    }
+-
+-    if (fmap_readn(ctx->fmap, &i32, pos, sizeof(uint32_t)) != sizeof(uint32_t)) {
+-        /* The file is at least MIN_SIZE bytes, so it "can't" fail */
+-        return CL_EREAD;
+-    }
+-    pos += sizeof(uint32_t);
+-
+-    if (host32(i32) != TNEF_SIGNATURE) {
++    if (fmap_readn(ctx->fmap, &i32, pos, sizeof(i32)) != sizeof(i32))
++        return cli_xirang_incomplete(ctx, CL_EREAD);
++    pos += sizeof(i32);
++    if (host32(i32) != TNEF_SIGNATURE)
+         return CL_EFORMAT;
+-    }
++    if (fsize < (off_t)MIN_SIZE)
++        return cli_xirang_incomplete(ctx, CL_EFORMAT);
++    if (fmap_readn(ctx->fmap, &i16, pos, sizeof(i16)) != sizeof(i16))
++        return cli_xirang_incomplete(ctx, CL_EREAD);
++    pos += sizeof(i16);
+ 
+-    if (fmap_readn(ctx->fmap, &i16, pos, sizeof(uint16_t)) != sizeof(uint16_t)) {
+-        /* The file is at least MIN_SIZE bytes, so it "can't" fail */
+-        return CL_EREAD;
+-    }
+-    pos += sizeof(uint16_t);
+-
+-    fb      = NULL;
+-    ret     = CL_CLEAN; /* we don't know if it's clean or not :-) */
+-    alldone = 0;
+-
+-    do {
+-        uint8_t part  = 0;
++    while (1) {
++        uint8_t part = 0;
+         uint16_t type = 0, tag = 0;
+         int32_t length = 0;
++        off_t header_start = pos;
+ 
+-        switch (tnef_header(ctx->fmap, &pos, &part, &type, &tag, &length)) {
+-            case 0:
+-                alldone = 1;
+-                break;
+-            case 1:
+-                break;
+-            default:
+-                /*
+-                 * Assume truncation, not file I/O error
+-                 */
+-                cli_warnmsg("cli_tnef: file truncated, returning CLEAN\n");
+-                ret     = CL_CLEAN;
+-                alldone = 1;
+-                break;
+-        }
+-        if (length == 0)
+-            continue;
+-        if (length < 0) {
+-            cli_warnmsg("Corrupt TNEF header detected - length %d\n",
+-                        (int)length);
+-            ret = CL_EFORMAT;
++        header = tnef_header(ctx->fmap, &pos, &part, &type, &tag, &length);
++        if (header == 0) {
++            if (pos == header_start && pos < fsize)
++                ret = cli_xirang_incomplete(ctx, CL_EREAD);
+             break;
+         }
+-        if (alldone)
++        if (header < 0 || length < 0) {
++            ret = cli_xirang_incomplete(ctx, CL_EFORMAT);
+             break;
+-        switch (part) {
+-            case LVL_MESSAGE:
+-                cli_dbgmsg("TNEF - found message\n");
+-                if (fb != NULL) {
+-                    fileblobDestroy(fb);
+-                    fb = NULL;
+-                }
+-                fb = fileblobCreate();
+-                if (tnef_message(ctx->fmap, &pos, type, tag, length, fsize) != 0) {
+-                    cli_dbgmsg("TNEF: Error reading TNEF message\n");
+-                    ret     = CL_EFORMAT;
+-                    alldone = 1;
+-                }
++        }
++        if (part == LVL_MESSAGE) {
++            ret = tnef_scan_object(ctx, &object);
++            if (ret != CL_CLEAN)
+                 break;
+-            case LVL_ATTACHMENT:
+-                cli_dbgmsg("TNEF - found attachment\n");
+-                if (tnef_attachment(ctx->fmap, &pos, type, tag, length, dir, &fb, fsize) != 0) {
+-                    cli_dbgmsg("TNEF: Error reading TNEF attachment\n");
+-                    ret     = CL_EFORMAT;
+-                    alldone = 1;
+-                }
++            if (tnef_message(ctx->fmap, &pos, type, tag, length, fsize) != 0) {
++                ret = cli_xirang_incomplete(ctx, CL_EFORMAT);
+                 break;
+-            case 0:
++            }
++        } else if (part == LVL_ATTACHMENT) {
++            if (tag == attATTACHRENDDATA || (tag == attATTACHDATA && object.scratch.fd >= 0)) {
++                ret = tnef_scan_object(ctx, &object);
++                if (ret != CL_CLEAN)
++                    break;
++            }
++            ret = tnef_attachment(ctx, &pos, type, tag, length, &object, fsize);
++            if (ret != CL_CLEAN)
+                 break;
+-            default:
+-                cli_warnmsg("TNEF - unknown level %d tag 0x%x\n", (int)part, (int)tag);
+-
+-                /*
+-                 * Dump the file incase it was part of an
+-                 * email that's about to be deleted
+-                 */
+-                if (cli_debug_flag) {
+-                    int fout       = -1;
+-                    char *filename = cli_gentemp(ctx->sub_tmpdir);
+-                    char buffer[BUFSIZ];
+-
+-                    if (filename)
+-                        fout = open(filename, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC | O_BINARY, 0600);
+-
+-                    if (fout >= 0) {
+-                        size_t count;
+-
+-                        cli_warnmsg("Saving dump to %s:  refer to https://docs.clamav.net/manual/Installing.html\n", filename);
+-
+-                        pos = 0;
+-                        while ((count = fmap_readn(ctx->fmap, buffer, pos, sizeof(buffer))) != (size_t)-1) {
+-                            pos += count;
+-                            cli_writen(fout, buffer, count);
+-                        }
+-                        close(fout);
+-                    }
+-                    free(filename);
+-                }
+-                ret     = CL_EFORMAT;
+-                alldone = 1;
+-                break;
++        } else {
++            ret = cli_xirang_incomplete(ctx, CL_EFORMAT);
++            break;
+         }
+-    } while (!alldone);
+-
+-    if (fb) {
+-        cli_dbgmsg("cli_tnef: flushing final data\n");
+-        if (fileblobGetFilename(fb) == NULL) {
+-            cli_dbgmsg("Saving TNEF portion with an unknown name\n");
+-            fileblobSetFilename(fb, dir, "tnef");
+-        }
+-        fileblobDestroy(fb);
+-        fb = NULL;
+     }
+ 
+-    cli_dbgmsg("cli_tnef: returning %d\n", ret);
++    scan_ret = tnef_scan_object(ctx, &object);
++    if (scan_ret == CL_VIRUS || ret == CL_CLEAN)
++        ret = scan_ret;
+     return ret;
+ }
+ 
+@@ -280,79 +238,53 @@
+     return 0;
+ }
+ 
+-static int
+-tnef_attachment(fmap_t *map, off_t *pos, uint16_t type, uint16_t tag, int32_t length, const char *dir, fileblob **fbref, off_t fsize)
++static cl_error_t
++tnef_attachment(cli_ctx *ctx, off_t *pos, uint16_t type, uint16_t tag, int32_t length, tnef_object *object, off_t fsize)
+ {
++    off_t offset = *pos;
+     uint32_t todo;
+-    off_t offset;
+-    char *string;
++    int truncated;
++    cl_error_t ret;
+ 
+-    cli_dbgmsg("attachment tag 0x%x, type 0x%x, length %d\n", tag, type,
+-               (int)length);
++    UNUSEDPARAM(type);
++    if (offset < 0 || offset > fsize)
++        return cli_xirang_incomplete(ctx, CL_EFORMAT);
++    truncated = (off_t)length > fsize - offset || fsize - offset - length < 2;
++    if (truncated && tag != attATTACHDATA)
++        return cli_xirang_incomplete(ctx, CL_EFORMAT);
+ 
+-    offset = *pos;
+-
+-    switch (tag) {
+-        case attATTACHTITLE:
+-            if (length <= 0)
+-                return -1;
+-            string = cli_max_malloc(length + 1);
+-            if (string == NULL) {
+-                cli_errmsg("tnef_attachment: Unable to allocate memory for string\n");
+-                return -1;
+-            }
+-            if ((uint32_t)fmap_readn(map, string, *pos, (uint32_t)length) != (uint32_t)length) {
+-                free(string);
+-                return -1;
+-            }
+-            (*pos) += (uint32_t)length;
+-            string[length] = '\0';
+-            cli_dbgmsg("TNEF filename %s\n", string);
+-            if (*fbref == NULL) {
+-                *fbref = fileblobCreate();
+-                if (*fbref == NULL) {
+-                    free(string);
+-                    return -1;
+-                }
+-            }
+-            fileblobSetFilename(*fbref, dir, string);
+-            free(string);
+-            break;
+-        case attATTACHDATA:
+-            if (*fbref == NULL) {
+-                *fbref = fileblobCreate();
+-                if (*fbref == NULL)
+-                    return -1;
+-            }
+-            todo = length;
+-            while (todo) {
+-                unsigned char buf[BUFSIZ];
+-                size_t got = fmap_readn(map, buf, *pos, MIN(sizeof(buf), todo));
+-                if (got == 0 || got == (size_t)-1)
+-                    break;
+-                (*pos) += (off_t)got;
+-
+-                fileblobAddData(*fbref, buf, got);
+-                todo -= (uint32_t)got;
+-            }
+-            break;
+-        default:
+-            cli_dbgmsg("TNEF - unsupported attachment tag 0x%x type 0x%d length %d\n",
+-                       tag, type, (int)length);
+-            break;
++    if (tag == attATTACHTITLE) {
++        char *name = cli_max_malloc((size_t)length + 1);
++        if (!name)
++            return cli_xirang_incomplete(ctx, CL_EMEM);
++        if (fmap_readn(ctx->fmap, name, offset, length) != (size_t)length) {
++            free(name);
++            return cli_xirang_incomplete(ctx, CL_EREAD);
++        }
++        name[length] = '\0';
++        sanitiseName(name);
++        free(object->name);
++        object->name = name;
++    } else if (tag == attATTACHDATA) {
++        ret = cli_anon_scratch_create(&object->scratch, "tnef-attachment");
++        if (ret != CL_SUCCESS)
++            return cli_xirang_incomplete(ctx, ret);
++        todo = (uint32_t)MIN((off_t)length, fsize - offset);
++        while (todo) {
++            unsigned char buf[BUFSIZ];
++            size_t got = fmap_readn(ctx->fmap, buf, *pos, MIN(sizeof(buf), todo));
++            if (got == 0 || got == (size_t)-1)
++                return cli_xirang_incomplete(ctx, CL_EREAD);
++            *pos += (off_t)got;
++            if (cli_writen(object->scratch.fd, buf, got) != got)
++                return cli_xirang_incomplete(ctx, CL_EWRITE);
++            todo -= (uint32_t)got;
++        }
+     }
+-
+-    /*cli_dbgmsg("%lu %lu\n", (long)(offset + length), ftell(fp));*/
+-
+-    if (!CLI_ISCONTAINED_2_0_TO(fsize, offset, length)) {
+-        cli_dbgmsg("TNEF: Incorrect length field in tnef_attachment\n");
+-        return -1;
+-    }
+-    (*pos) = offset + (off_t)length; /* shouldn't be needed */
+-
+-    (*pos) += 2;
+-
+-    return 0;
++    if (truncated)
++        return cli_xirang_incomplete(ctx, CL_EFORMAT);
++    *pos = offset + (off_t)length + 2;
++    return CL_CLEAN;
+ }
+ 
+ static int
+--- a/libclamav/scanners.c
++++ b/libclamav/scanners.c
+@@ -2026,116 +2026,69 @@
+     return ret;
+ }
+ 
++static cl_error_t cli_scanhtml_output(cli_ctx *ctx, int fd, cli_file_t type)
++{
++    cl_error_t ret;
++    if (lseek(fd, 0, SEEK_SET) < 0)
++        return cli_xirang_incomplete(ctx, CL_ESEEK);
++    ret = cli_scan_desc(fd, ctx, type, false, NULL, AC_SCAN_VIR, NULL, NULL, LAYER_ATTRIBUTES_NORMALIZED);
++    if (ret != CL_CLEAN && ret != CL_VIRUS)
++        cli_xirang_incomplete(ctx, ret);
++    return ret;
++}
++
+ static cl_error_t cli_scanhtml(cli_ctx *ctx)
+ {
+-    cl_error_t status = CL_SUCCESS;
+-    char *tempname    = NULL;
+-    char fullname[1024];
+-    int fd            = -1;
+-    fmap_t *map       = ctx->fmap;
+-    uint64_t curr_len = map->len;
++    cli_anon_scratch nocomment, notags, javascript;
++    cli_html_outputs outputs;
++    cl_error_t status = CL_CLEAN;
++    STATBUF sb;
++    fmap_t *map = ctx->fmap;
+ 
+-    cli_dbgmsg("in cli_scanhtml()\n");
+-
+-    /* CL_ENGINE_MAX_HTMLNORMALIZE */
+-    if (curr_len > ctx->engine->maxhtmlnormalize) {
+-        cli_dbgmsg("cli_scanhtml: exiting (file larger than MaxHTMLNormalize)\n");
+-        status = CL_SUCCESS;
++    nocomment.fd = notags.fd = javascript.fd = -1;
++    if (map->len > ctx->engine->maxhtmlnormalize)
++        return cli_xirang_incomplete(ctx, CL_EMAXSIZE);
++    status = cli_anon_scratch_create(&nocomment, "html-nocomment");
++    if (status != CL_SUCCESS) goto failed;
++    status = cli_anon_scratch_create(&notags, "html-notags");
++    if (status != CL_SUCCESS) goto failed;
++    status = cli_anon_scratch_create(&javascript, "html-javascript");
++    if (status != CL_SUCCESS) goto failed;
++    outputs.nocomment_fd = nocomment.fd;
++    outputs.notags_fd = notags.fd;
++    outputs.javascript_fd = javascript.fd;
++    outputs.status = CL_CLEAN;
++    if (!html_normalise_map_fd(ctx, map, &outputs, ctx->dconf) && outputs.status == CL_CLEAN)
++        cli_xirang_incomplete(ctx, CL_EFORMAT);
++    if (outputs.status == CL_VIRUS) {
++        status = CL_VIRUS;
+         goto done;
+     }
++    if (outputs.status != CL_CLEAN)
++        cli_xirang_incomplete(ctx, outputs.status);
+ 
+-    if (NULL == (tempname = cli_gentemp_with_prefix(ctx->sub_tmpdir, "html-tmp"))) {
+-        status = CL_EMEM;
+-        goto done;
++    status = cli_scanhtml_output(ctx, nocomment.fd, CL_TYPE_HTML);
++    if (status == CL_VIRUS) goto done;
++    if (map->len > ctx->engine->maxhtmlnotags)
++        cli_xirang_incomplete(ctx, CL_EMAXSIZE);
++    else {
++        status = cli_scanhtml_output(ctx, notags.fd, CL_TYPE_HTML);
++        if (status == CL_VIRUS) goto done;
+     }
+-
+-    if (mkdir(tempname, 0700)) {
+-        cli_errmsg("cli_scanhtml: Can't create temporary directory %s\n", tempname);
+-        status = CL_ETMPDIR;
+-        goto done;
++    if (FSTAT(javascript.fd, &sb) < 0)
++        cli_xirang_incomplete(ctx, CL_ESTAT);
++    else if (sb.st_size > 0) {
++        status = cli_scanhtml_output(ctx, javascript.fd, CL_TYPE_HTML);
++        if (status == CL_VIRUS) goto done;
++        status = cli_scanhtml_output(ctx, javascript.fd, CL_TYPE_TEXT_ASCII);
+     }
+-
+-    cli_dbgmsg("cli_scanhtml: using tempdir %s\n", tempname);
+-
+-    (void)html_normalise_map(ctx, map, tempname, NULL, ctx->dconf);
+-
+-    snprintf(fullname, 1024, "%s" PATHSEP "nocomment.html", tempname);
+-    fd = open(fullname, O_RDONLY | O_BINARY);
+-    if (fd >= 0) {
+-        // nocomment.html file exists, so lets scan it.
+-
+-        status = cli_scan_desc(fd, ctx, CL_TYPE_HTML, false, NULL, AC_SCAN_VIR, NULL, NULL, LAYER_ATTRIBUTES_NORMALIZED);
+-        if (CL_SUCCESS != status) {
+-            goto done;
+-        }
+-
+-        close(fd);
+-        fd = -1;
+-    }
+-
+-    /* CL_ENGINE_MAX_HTMLNOTAGS */
+-    curr_len = map->len;
+-    if (curr_len > ctx->engine->maxhtmlnotags) {
+-        /* we're not interested in scanning large files in notags form */
+-        /* TODO: don't even create notags if file is over limit */
+-        cli_dbgmsg("cli_scanhtml: skipping notags (normalized size over MaxHTMLNoTags)\n");
+-    } else {
+-        snprintf(fullname, 1024, "%s" PATHSEP "notags.html", tempname);
+-
+-        fd = open(fullname, O_RDONLY | O_BINARY);
+-        if (fd >= 0) {
+-            // notags.html file exists, so lets scan it.
+-
+-            status = cli_scan_desc(fd, ctx, CL_TYPE_HTML, false, NULL, AC_SCAN_VIR, NULL, NULL, LAYER_ATTRIBUTES_NORMALIZED);
+-            if (CL_SUCCESS != status) {
+-                goto done;
+-            }
+-
+-            close(fd);
+-            fd = -1;
+-        }
+-    }
+-
+-    snprintf(fullname, 1024, "%s" PATHSEP "javascript", tempname);
+-    fd = open(fullname, O_RDONLY | O_BINARY);
+-    if (fd >= 0) {
+-        // javascript file exists, so lets scan it (twice, as different types).
+-
+-        status = cli_scan_desc(fd, ctx, CL_TYPE_HTML, false, NULL, AC_SCAN_VIR, NULL, NULL, LAYER_ATTRIBUTES_NORMALIZED);
+-        if (CL_SUCCESS != status) {
+-            goto done;
+-        }
+-
+-        status = cli_scan_desc(fd, ctx, CL_TYPE_TEXT_ASCII, false, NULL, AC_SCAN_VIR, NULL, NULL, LAYER_ATTRIBUTES_NORMALIZED);
+-        if (CL_SUCCESS != status) {
+-            goto done;
+-        }
+-
+-        close(fd);
+-        fd = -1;
+-    }
+-
+-    snprintf(fullname, 1024, "%s" PATHSEP "rfc2397", tempname);
+-
+-    status = cli_magic_scan_dir(fullname, ctx, LAYER_ATTRIBUTES_NORMALIZED);
+-    if (CL_EOPEN == status) {
+-        /* If the directory doesn't exist, that's fine */
+-        status = CL_SUCCESS;
+-    } else {
+-        goto done;
+-    }
+-
++    goto done;
++failed:
++    cli_xirang_incomplete(ctx, status);
+ done:
+-    if (fd >= 0) {
+-        close(fd);
+-    }
+-    if (NULL != tempname) {
+-        if (!ctx->engine->keeptmp) {
+-            cli_rmdirs(tempname);
+-        }
+-        free(tempname);
+-    }
+-
++    if (nocomment.fd >= 0) cli_anon_scratch_close(&nocomment);
++    if (notags.fd >= 0) cli_anon_scratch_close(&notags);
++    if (javascript.fd >= 0) cli_anon_scratch_close(&javascript);
+     return status;
+ }
+ 
+@@ -2650,27 +2603,23 @@
+ 
+ static cl_error_t cli_scanscrenc(cli_ctx *ctx)
+ {
+-    char *tempname;
+-    cl_error_t ret = CL_CLEAN;
++    cli_anon_scratch scratch;
++    cl_error_t ret;
+ 
+-    cli_dbgmsg("in cli_scanscrenc()\n");
++    ret = cli_anon_scratch_create(&scratch, "screnc");
++    if (ret != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, ret);
+ 
+-    if (!(tempname = cli_gentemp_with_prefix(ctx->sub_tmpdir, "screnc-tmp")))
+-        return CL_EMEM;
+-
+-    if (mkdir(tempname, 0700)) {
+-        cli_dbgmsg("CHM: Can't create temporary directory %s\n", tempname);
+-        free(tempname);
+-        return CL_ETMPDIR;
++    if (html_screnc_decode(ctx, scratch.fd)) {
++        if (lseek(scratch.fd, 0, SEEK_SET) < 0)
++            ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++        else {
++            ret = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, "screnc.html", LAYER_ATTRIBUTES_NONE);
++            if (ret != CL_CLEAN && ret != CL_VIRUS)
++                cli_xirang_incomplete(ctx, ret);
++        }
+     }
+-
+-    if (html_screnc_decode(ctx->fmap, tempname))
+-        ret = cli_magic_scan_dir(tempname, ctx, LAYER_ATTRIBUTES_NONE);
+-
+-    if (!ctx->engine->keeptmp)
+-        cli_rmdirs(tempname);
+-
+-    free(tempname);
++    cli_anon_scratch_close(&scratch);
+     return ret;
+ }
+ 
+@@ -2771,98 +2720,17 @@
+ 
+ static cl_error_t cli_scantnef(cli_ctx *ctx)
+ {
+-    cl_error_t ret;
+-    char *dir = cli_gentemp_with_prefix(ctx->sub_tmpdir, "tnef-tmp");
+-
+-    if (!dir)
+-        return CL_EMEM;
+-
+-    if (mkdir(dir, 0700)) {
+-        cli_dbgmsg("Can't create temporary directory for tnef file %s\n", dir);
+-        free(dir);
+-        return CL_ETMPDIR;
+-    }
+-
+-    ret = cli_tnef(dir, ctx);
+-
+-    if (ret == CL_CLEAN)
+-        ret = cli_magic_scan_dir(dir, ctx, LAYER_ATTRIBUTES_NONE);
+-
+-    if (!ctx->engine->keeptmp)
+-        cli_rmdirs(dir);
+-
+-    free(dir);
+-    return ret;
++    return cli_tnef(NULL, ctx);
+ }
+ 
+ static cl_error_t cli_scanuuencoded(cli_ctx *ctx)
+ {
+-    cl_error_t ret;
+-    char *dir = cli_gentemp_with_prefix(ctx->sub_tmpdir, "uuencoded-tmp");
+-
+-    if (!dir)
+-        return CL_EMEM;
+-
+-    if (mkdir(dir, 0700)) {
+-        cli_dbgmsg("Can't create temporary directory for uuencoded file %s\n", dir);
+-        free(dir);
+-        return CL_ETMPDIR;
+-    }
+-
+-    ret = cli_uuencode(dir, ctx->fmap);
+-
+-    if (ret == CL_CLEAN)
+-        ret = cli_magic_scan_dir(dir, ctx, LAYER_ATTRIBUTES_NONE);
+-
+-    if (!ctx->engine->keeptmp)
+-        cli_rmdirs(dir);
+-
+-    free(dir);
+-    return ret;
++    return cli_uuencode(ctx);
+ }
+ 
+ static cl_error_t cli_scanmail(cli_ctx *ctx)
+ {
+-    char *dir = NULL;
+-    cl_error_t ret;
+-
+-    cli_dbgmsg("Starting cli_scanmail()\n");
+-
+-    /* generate the temporary directory */
+-    if (NULL == (dir = cli_gentemp_with_prefix(ctx->sub_tmpdir, "mail-tmp"))) {
+-        ret = CL_EMEM;
+-        goto done;
+-    }
+-
+-    if (mkdir(dir, 0700)) {
+-        cli_dbgmsg("Mail: Can't create temporary directory %s\n", dir);
+-        ret = CL_ETMPDIR;
+-        goto done;
+-    }
+-
+-    /*
+-     * Extract the attachments into the temporary directory
+-     */
+-    ret = cli_mbox(dir, ctx);
+-    if (CL_SUCCESS != ret) {
+-        goto done;
+-    }
+-
+-    ret = cli_magic_scan_dir(dir, ctx, LAYER_ATTRIBUTES_NONE);
+-    if (CL_SUCCESS != ret) {
+-        goto done;
+-    }
+-
+-done:
+-    if (NULL != dir) {
+-        if (!ctx->engine->keeptmp) {
+-            cli_rmdirs(dir);
+-        }
+-
+-        free(dir);
+-    }
+-
+-    return ret;
++    return cli_mbox(ctx->sub_tmpdir ? ctx->sub_tmpdir : ".", ctx);
+ }
+ 
+ static cl_error_t cli_scan_structured(cli_ctx *ctx)
+--- a/libclamav/message.c
++++ b/libclamav/message.c
+@@ -1196,6 +1196,8 @@
+ 
+     if (ret == NULL)
+         return NULL;
++    if (setCTX && m->ctx)
++        (*setCTX)(ret, m->ctx);
+ 
+     cli_dbgmsg("messageExport: numberOfEncTypes == %d\n", m->numberOfEncTypes);
+ 
+@@ -1244,8 +1246,6 @@
+             return exportText(messageGetBody(m), ret, destroy_text);
+     }
+ 
+-    if (setCTX && m->ctx)
+-        (*setCTX)(ret, m->ctx);
+ 
+     for (i = 0; i < m->numberOfEncTypes; i++) {
+         encoding_type enctype = m->encodingTypes[i];
+@@ -1257,8 +1257,20 @@
+             newret = (*create)();
+             if (newret == NULL) {
+                 cli_dbgmsg("Not all decoding algorithms were run\n");
++                if (setCTX && m->ctx) cli_xirang_incomplete(m->ctx, CL_EMEM);
+                 return ret;
+             }
++            if (setCTX && m->ctx) {
++                cl_error_t scan_ret = fileblobScan((fileblob *)ret);
++                if (scan_ret == CL_VIRUS) {
++                    ((fileblob *)ret)->isInfected = 1;
++                    (*destroy)(newret);
++                    return ret;
++                }
++                if (scan_ret != CL_CLEAN && scan_ret != CL_BREAK)
++                    cli_xirang_incomplete(m->ctx, scan_ret);
++                (*setCTX)(newret, m->ctx);
++            }
+             (*destroy)(ret);
+             ret = newret;
+         }
+@@ -1376,6 +1388,7 @@
+                 data = bigbuf = (unsigned char *)cli_max_malloc(datasize);
+                 if (NULL == data) {
+                     cli_dbgmsg("Failed to allocate data buffer of size %zu\n", datasize);
++                    if (setCTX && m->ctx) cli_xirang_incomplete(m->ctx, CL_EMEM);
+                     break;
+                 }
+             } else {
+@@ -1386,6 +1399,7 @@
+ 
+             uptr = decodeLine(m, enctype, line, data, datasize);
+             if (uptr == NULL) {
++                if (setCTX && m->ctx) cli_xirang_incomplete(m->ctx, CL_EFORMAT);
+                 if (data == bigbuf) {
+                     free(data);
+                 }
+@@ -1902,8 +1916,10 @@
+                 copy = base64buf;
+             } else {
+                 copy = cli_safer_strdup(line);
+-                if (copy == NULL)
++                if (copy == NULL) {
++                    if (m->ctx) cli_xirang_incomplete(m->ctx, CL_EMEM);
+                     break;
++                }
+             }
+ 
+             p2 = strchr(copy, '=');
+--- a/libclamav/mbox.c
++++ b/libclamav/mbox.c
+@@ -482,11 +482,14 @@
+                  * Fast track visa to uudecode.
+                  * TODO: binhex, yenc
+                  */
+-                if (uudecodeFile(m, buffer, dir, map, &at) < 0) {
+-                    if (messageAddStr(m, buffer) < 0) {
+-                        break;
+-                    }
++                int uu_ret = uudecodeFile(m, buffer, dir, map, &at);
++                if (uu_ret == CL_VIRUS) {
++                    retcode = CL_VIRUS;
++                    if (body == m) body = NULL;
++                    break;
+                 }
++                if (uu_ret < 0 && messageAddStr(m, buffer) < 0)
++                    break;
+             } else {
+                 /* at this point, the \n has been removed */
+                 if (messageAddStr(m, buffer) < 0) {
+@@ -837,6 +840,7 @@
+     ret = messageCreate();
+     if (ret == NULL)
+         return NULL;
++    messageSetCTX(ret, ctx);
+ 
+     CLI_CALLOC_OR_GOTO_DONE(head, 1, sizeof(ReadStruct));
+     curr = head;
+@@ -1051,9 +1055,13 @@
+              * TODO: binhex, yenc
+              */
+             bodyIsEmpty = false;
+-            if (uudecodeFile(ret, line, dir, map, at) < 0)
+-                if (messageAddStr(ret, line) < 0)
+-                    break;
++            int uu_ret = uudecodeFile(ret, line, dir, map, at);
++            if (uu_ret == CL_VIRUS) {
++                *heuristicFound = true;
++                break;
++            }
++            if (uu_ret < 0 && messageAddStr(ret, line) < 0)
++                break;
+         } else {
+             if (line == NULL) {
+                 /*
+@@ -2378,15 +2386,32 @@
+                     messageDestroy(mainMessage);
+ 
+                 if (aText && (textIn == NULL)) {
+-                    if ((!infected) && (fb = fileblobCreate()) != NULL) {
+-                        cli_dbgmsg("Save non mime and/or text/plain part\n");
+-                        fileblobSetFilename(fb, mctx->dir, "textpart");
+-                        /*fileblobAddData(fb, "Received: by clamd (textpart)\n", 30);*/
+-                        fileblobSetCTX(fb, mctx->ctx);
+-                        (void)textToFileblob(aText, fb, 1);
+-
+-                        fileblobDestroy(fb);
+-                        mctx->files++;
++                    if (!infected && rc != VIRUS) {
++                        fb = fileblobCreate();
++                        if (!fb) {
++                            cli_xirang_incomplete(mctx->ctx, CL_EMEM);
++                            if (rc == OK || rc == OK_ATTACHMENTS_NOT_SAVED)
++                                rc = FAIL;
++                        } else {
++                            cl_error_t scan_ret;
++                            bool write_failed;
++                            cli_dbgmsg("Scan non mime and/or text/plain part\n");
++                            fileblobSetCTX(fb, mctx->ctx);
++                            fileblobSetFilename(fb, mctx->dir, "textpart");
++                            (void)textToFileblob(aText, fb, 1);
++                            /* textToFileblob clears the context while copying. */
++                            fileblobSetCTX(fb, mctx->ctx);
++                            write_failed = fb->fp && ferror(fb->fp);
++                            if (write_failed)
++                                cli_xirang_incomplete(mctx->ctx, CL_EWRITE);
++                            scan_ret = fileblobScanAndDestroy(fb);
++                            if (scan_ret == CL_VIRUS)
++                                rc = VIRUS;
++                            else if ((write_failed || scan_ret != CL_CLEAN) &&
++                                     (rc == OK || rc == OK_ATTACHMENTS_NOT_SAVED))
++                                rc = FAIL;
++                            mctx->files++;
++                        }
+                     }
+                     textDestroy(aText);
+                 }
+@@ -2489,6 +2514,7 @@
+                 if((strcasecmp(cptr, "octet-stream") == 0) ||
+                    (strcasecmp(cptr, "x-msdownload") == 0)) {*/
+                 {
++                    messageSetCTX(mainMessage, mctx->ctx);
+                     fb = messageToFileblob(mainMessage, mctx->dir, 1);
+ 
+                     if (fb) {
+@@ -3308,6 +3334,7 @@
+ {
+     fileblob *fb;
+ 
++    messageSetCTX(m, mctx->ctx);
+     messageAddArgument(m, "filename=textportion");
+     if ((fb = messageToFileblob(m, mctx->dir, destroy_text)) != NULL) {
+         /*
+@@ -4085,6 +4112,7 @@
+ 
+     if (messageGetEncoding(m) == NOENCODING)
+         messageSetEncoding(m, "x-binhex");
++    messageSetCTX(m, mctx->ctx);
+ 
+     fb = messageToFileblob(m, mctx->dir, 0);
+ 
+@@ -4437,7 +4465,9 @@
+     }
+ 
+     if (*rc != VIRUS) {
+-        fileblob *fb = messageToFileblob(aMessage, mctx->dir, 1);
++        fileblob *fb;
++        messageSetCTX(aMessage, mctx->ctx);
++        fb = messageToFileblob(aMessage, mctx->dir, 1);
+ 
+         json_object *arrobj;
+ #if (JSON_C_MAJOR_VERSION == 0) && (JSON_C_MINOR_VERSION < 13)
+--- a/libclamav/uuencode.c
++++ b/libclamav/uuencode.c
+@@ -45,11 +45,13 @@
+ /* Maximum line length according to RFC821 */
+ #define RFC2821LENGTH 1000
+ 
+-int cli_uuencode(const char *dir, fmap_t *map)
++int cli_uuencode(cli_ctx *ctx)
+ {
+     message *m;
+     char buffer[RFC2821LENGTH + 1];
+     size_t at = 0;
++    fmap_t *map = ctx->fmap;
++    int result;
+ 
+     if (!fmap_gets(map, buffer, &at, sizeof(buffer) - 1)) {
+         /* empty message */
+@@ -64,17 +66,15 @@
+     if (m == NULL) {
+         return CL_EMEM;
+     }
++    messageSetCTX(m, ctx);
+ 
+     cli_dbgmsg("found uuencode file\n");
+ 
+-    if (uudecodeFile(m, buffer, dir, map, &at) < 0) {
+-        messageDestroy(m);
+-        cli_dbgmsg("Message is not in uuencoded format\n");
+-        return CL_EFORMAT;
+-    }
++    result = uudecodeFile(m, buffer, ctx->sub_tmpdir ? ctx->sub_tmpdir : ".", map, &at);
+     messageDestroy(m);
+-
+-    return CL_CLEAN; /* a lie - but it gets things going */
++    if (result < 0)
++        return CL_EFORMAT;
++    return result == CL_VIRUS ? CL_VIRUS : CL_CLEAN;
+ }
+ 
+ /*
+@@ -97,6 +97,7 @@
+         return -1;
+     }
+ 
++    fileblobSetCTX(fb, m->ctx);
+     fileblobSetFilename(fb, dir, filename);
+     cli_dbgmsg("uudecode %s\n", filename);
+     free(filename);
+@@ -124,7 +125,5 @@
+             break;
+     }
+ 
+-    fileblobDestroy(fb);
+-
+-    return 1;
++    return fileblobScanAndDestroy(fb);
+ }
+--- a/libclamav/uuencode.h
++++ b/libclamav/uuencode.h
+@@ -24,7 +24,7 @@
+ 
+ #include "fmap.h"
+ 
+-int cli_uuencode(const char *dir, fmap_t *map);
++int cli_uuencode(cli_ctx *ctx);
+ int uudecodeFile(message *m, const char *firstline, const char *dir, fmap_t *map, size_t *at);
+ 
+ #endif
+--- a/libclamav/jsparse/js-norm.c
++++ b/libclamav/jsparse/js-norm.c
+@@ -307,14 +307,17 @@
+ struct buf {
+     size_t pos;
+     int outfd;
++    cl_error_t status;
+     char buf[65536];
+ };
+ 
+ static inline cl_error_t buf_outc(char c, struct buf *buf)
+ {
++    if (buf->status != CL_SUCCESS)
++        return buf->status;
+     if (buf->pos >= sizeof(buf->buf)) {
+-        if (write(buf->outfd, buf->buf, sizeof(buf->buf)) != sizeof(buf->buf))
+-            return CL_EWRITE;
++        if (cli_writen(buf->outfd, buf->buf, sizeof(buf->buf)) != sizeof(buf->buf))
++            return buf->status = CL_EWRITE;
+         buf->pos = 0;
+     }
+     buf->buf[buf->pos++] = c;
+@@ -325,6 +328,8 @@
+ {
+     const size_t buf_len = sizeof(buf->buf);
+     size_t i;
++    if (buf->status != CL_SUCCESS)
++        return buf->status;
+ 
+     i = buf->pos;
+     while (*s) {
+@@ -336,8 +341,8 @@
+             ++s;
+         }
+         if (i == buf_len) {
+-            if (write(buf->outfd, buf->buf, buf_len) < 0)
+-                return CL_EWRITE;
++            if (cli_writen(buf->outfd, buf->buf, buf_len) != buf_len)
++                return buf->status = CL_EWRITE;
+             i = 0;
+         }
+     }
+@@ -951,40 +956,47 @@
+     state->scanner = NULL;
+ }
+ 
+-void cli_js_output(struct parser_state *state, const char *tempdir)
++int cli_js_output_fd(struct parser_state *state, int fd)
+ {
+     unsigned i;
+     struct buf buf;
+     char lastchar = '\0';
+-    char filename[1024];
++    off_t end;
+ 
+-    snprintf(filename, 1024, "%s" PATHSEP "javascript", tempdir);
+-
+-    buf.pos   = 0;
+-    buf.outfd = open(filename, O_CREAT | O_WRONLY | O_BINARY, 0600);
+-    if (buf.outfd < 0) {
+-        cli_errmsg(MODULE "cannot open output file for writing: %s\n", filename);
+-        return;
+-    }
+-    /* append to file */
+-    if (lseek(buf.outfd, 0, SEEK_END) != 0) {
+-        /* separate multiple scripts with \n */
++    buf.pos = 0;
++    buf.outfd = fd;
++    buf.status = CL_SUCCESS;
++    end = lseek(fd, 0, SEEK_END);
++    if (end < 0)
++        return CL_ESEEK;
++    if (end != 0)
+         buf_outc('\n', &buf);
+-    }
+     buf_outs("<script>", &buf);
+     state->current = state->global;
+     for (i = 0; i < state->tokens.cnt; i++) {
+         if (state_update_scope(state, &state->tokens.data[i]))
+             lastchar = output_token(&state->tokens.data[i], state->current, &buf, lastchar);
+     }
+-    /* add /script if not already there */
+     if (buf.pos < 9 || memcmp(buf.buf + buf.pos - 9, "</script>", 9))
+         buf_outs("</script>", &buf);
+-    if (write(buf.outfd, buf.buf, buf.pos) < 0) {
+-        cli_dbgmsg(MODULE "I/O error\n");
++    if (buf.status == CL_SUCCESS && cli_writen(fd, buf.buf, buf.pos) != buf.pos)
++        buf.status = CL_EWRITE;
++    return buf.status;
++}
++
++void cli_js_output(struct parser_state *state, const char *tempdir)
++{
++    char filename[1024];
++    int fd;
++    snprintf(filename, sizeof(filename), "%s" PATHSEP "javascript", tempdir);
++    fd = open(filename, O_CREAT | O_WRONLY | O_BINARY, 0600);
++    if (fd < 0) {
++        cli_errmsg(MODULE "cannot open output file for writing: %s\n", filename);
++        return;
+     }
+-    close(buf.outfd);
+-    cli_dbgmsg(MODULE "dumped/appended normalized script to: %s\n", filename);
++    if (cli_js_output_fd(state, fd) != CL_SUCCESS)
++        cli_dbgmsg(MODULE "I/O error\n");
++    close(fd);
+ }
+ 
+ void cli_js_destroy(struct parser_state *state)
+--- a/libclamav/jsparse/js-norm.h
++++ b/libclamav/jsparse/js-norm.h
+@@ -29,6 +29,7 @@
+ void cli_js_process_buffer(struct parser_state *state, const char *buf, size_t n);
+ void cli_js_parse_done(struct parser_state *state);
+ void cli_js_output(struct parser_state *state, const char *tempdir);
++int cli_js_output_fd(struct parser_state *state, int fd);
+ void cli_js_destroy(struct parser_state *state);
+ 
+ char *cli_unescape(const char *str);

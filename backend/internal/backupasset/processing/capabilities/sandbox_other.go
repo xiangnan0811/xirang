@@ -16,6 +16,8 @@ type mountInfo struct {
 
 func runtimeClosureManifestOwnerOK(os.FileInfo) bool { return false }
 
+func validateBundledWorkspaceMount(string) error { return ErrSecureWorkspaceUnavailable }
+
 func inspectWorkspaceMount(string) (mountInfo, error) {
 	return mountInfo{}, ErrSecureWorkspaceUnavailable
 }

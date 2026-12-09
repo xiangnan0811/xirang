@@ -28,6 +28,8 @@ const productionAPKDatabase = "/lib/apk/db/installed"
 
 const ProductionRuntimeClosureManifestPath = "/usr/local/share/xirang/runtime-closure.v1.json"
 
+const bundledWorkspaceRoot = "/dev/shm/xirang-asset-jobs"
+
 const StoredBundleReceiptPath = ".xirang-bundle-receipt.v1.json"
 
 const ToolchainAttestationsBundlePath = "toolchain/attestations.v1.json"
@@ -580,52 +582,52 @@ func verifyRuntimeClosureAttestationPayloads(manifestPayload, attestationPayload
 	if goos == "" || goarch == "" || strings.ContainsAny(goos+goarch, "\x00\r\n/\\ ") {
 		return "", ErrInvalidInvocation
 	}
-	var manifest runtimeClosureManifest
-	if err := decodeCanonicalToolchainJSON(manifestPayload, maximumRuntimeClosureBytes, &manifest); err != nil {
-		return "", err
-	}
-	platform := goos + "/" + goarch
-	if manifest.SchemaVersion != 1 || manifest.Platform != platform || len(manifest.Files) == 0 || len(manifest.Files) > maximumRuntimeClosureFiles {
-		return "", ErrInvalidInvocation
-	}
-	seen := make(map[string]bool, len(manifest.Files))
-	var total int64
-	for index, file := range manifest.Files {
-		if !filepath.IsAbs(file.Path) || filepath.Clean(file.Path) != file.Path || file.Path == string(os.PathSeparator) ||
-			strings.ContainsAny(file.Path, "\x00\r\n") || seen[file.Path] || index > 0 && file.Path <= manifest.Files[index-1].Path ||
-			(file.Kind != "regular" && file.Kind != "symlink") || file.Mode < 0 || file.Mode > 0o777 ||
-			file.Kind == "regular" && file.Mode&0o022 != 0 || file.Kind == "symlink" && file.Mode != 0o777 || file.Size < 0 ||
-			file.Size > maximumRuntimeClosureFileBytes-total || !lowerHexToolchain(file.SHA256, 64) {
-			return "", ErrInvalidInvocation
-		}
-		seen[file.Path] = true
-		total += file.Size
-	}
 	var attestations runtimeClosureAttestations
 	if err := decodeCanonicalToolchainJSON(attestationPayload, 64<<10, &attestations); err != nil ||
 		attestations.SchemaVersion != 1 || len(attestations.Attestations) != 2 {
 		return "", ErrInvalidInvocation
 	}
-	expectedPlatforms := []string{"linux/amd64", "linux/arm64"}
+	platform := goos + "/" + goarch
 	expectedDigest := ""
 	for index, attestation := range attestations.Attestations {
-		if attestation.Platform != expectedPlatforms[index] || !lowerHexToolchain(attestation.RuntimeManifestSHA256, 64) {
+		if attestation.Platform != []string{"linux/amd64", "linux/arm64"}[index] || !lowerHexToolchain(attestation.RuntimeManifestSHA256, 64) {
 			return "", ErrInvalidInvocation
 		}
 		if attestation.Platform == platform {
 			expectedDigest = attestation.RuntimeManifestSHA256
 		}
 	}
-	manifestDigest := SHA256Hex(manifestPayload)
-	if expectedDigest == "" || expectedDigest != manifestDigest {
+	return verifyRuntimeClosureManifestPayload(manifestPayload, platform, expectedDigest)
+}
+
+func verifyRuntimeClosureManifestPayload(manifestPayload []byte, platform, expectedDigest string) (string, error) {
+	if !lowerHexToolchain(expectedDigest, 64) || SHA256Hex(manifestPayload) != expectedDigest {
 		return "", ErrInvalidInvocation
+	}
+	var manifest runtimeClosureManifest
+	if err := decodeCanonicalToolchainJSON(manifestPayload, maximumRuntimeClosureBytes, &manifest); err != nil {
+		return "", err
+	}
+	if manifest.SchemaVersion != 1 || manifest.Platform != platform || len(manifest.Files) == 0 || len(manifest.Files) > maximumRuntimeClosureFiles {
+		return "", ErrInvalidInvocation
+	}
+	var total int64
+	for index, file := range manifest.Files {
+		if !filepath.IsAbs(file.Path) || filepath.Clean(file.Path) != file.Path || file.Path == string(os.PathSeparator) ||
+			strings.ContainsAny(file.Path, "\x00\r\n") || index > 0 && file.Path <= manifest.Files[index-1].Path ||
+			(file.Kind != "regular" && file.Kind != "symlink") || file.Mode < 0 || file.Mode > 0o777 ||
+			file.Kind == "regular" && file.Mode&0o022 != 0 || file.Kind == "symlink" && file.Mode != 0o777 || file.Size < 0 ||
+			file.Size > maximumRuntimeClosureFileBytes-total || !lowerHexToolchain(file.SHA256, 64) {
+			return "", ErrInvalidInvocation
+		}
+		total += file.Size
 	}
 	for index, file := range manifest.Files {
 		if err := verifyRuntimeClosureDeclaredFile(index, file); err != nil {
 			return "", err
 		}
 	}
-	return manifestDigest, nil
+	return expectedDigest, nil
 }
 
 func verifyRuntimeClosureDeclaredFile(index int, file runtimeClosureFile) error {
@@ -672,6 +674,11 @@ func verifyBoundRuntimeClosureAttestationPayloads(
 }
 
 func VerifyProductionRuntimeClosure(runtimeManifestPath, activeBundleRoot, goos, goarch, expectedAttestationSHA256 string) error {
+	return verifyRuntimeClosureFiles(runtimeManifestPath, activeBundleRoot, goos, goarch, expectedAttestationSHA256, verifyBoundRuntimeClosureAttestationPayloads)
+}
+
+func verifyRuntimeClosureFiles(runtimeManifestPath, activeBundleRoot, goos, goarch, expectedAttestationSHA256 string,
+	verify func([]byte, []byte, string, string, string) (string, error)) error {
 	if !filepath.IsAbs(runtimeManifestPath) || filepath.Clean(runtimeManifestPath) != runtimeManifestPath ||
 		!filepath.IsAbs(activeBundleRoot) || filepath.Clean(activeBundleRoot) != activeBundleRoot ||
 		!lowerHexToolchain(expectedAttestationSHA256, 64) {
@@ -695,9 +702,7 @@ func VerifyProductionRuntimeClosure(runtimeManifestPath, activeBundleRoot, goos,
 	if err != nil {
 		return ErrInvalidInvocation
 	}
-	if _, err := verifyBoundRuntimeClosureAttestationPayloads(
-		manifestPayload, attestationPayload, expectedAttestationSHA256, goos, goarch,
-	); err != nil {
+	if _, err := verify(manifestPayload, attestationPayload, expectedAttestationSHA256, goos, goarch); err != nil {
 		return err
 	}
 	manifestAfter, manifestErr := os.Lstat(runtimeManifestPath)
@@ -920,7 +925,7 @@ func productionToolchainInventory() toolchainInventory {
 			{Name: "tesseract-ocr-data-chi_sim", Version: "5.5.1-r0", Runtime: true},
 			{Name: "tesseract-ocr-data-eng", Version: "5.5.1-r0", Runtime: true},
 			{Name: "vips-tools", Version: "8.17.3-r1", Runtime: true},
-			{Name: "xz", Version: "5.8.4-r0", Runtime: true},
+			{Name: "xz", Version: "5.8.5-r0", Runtime: true},
 			{Name: "zlib", Version: "1.4-r0"},
 			{Name: "zlib", Version: "1.4-r0", Runtime: true},
 			{Name: "zstd", Version: "1.6.0-r1", Runtime: true},
@@ -951,7 +956,7 @@ func productionToolchainInventory() toolchainInventory {
 				{ID: "ffmpeg-encoders", Executable: "/usr/bin/ffmpeg", Arguments: []string{"-hide_banner", "-encoders"}, Required: []string{"libx264", "aac", "png"}},
 			}},
 			{ID: "gzip", Revision: "gzip-1.14", Packages: []string{"gzip"}, Assets: []toolchainAsset{{ID: "gzip", Path: "/bin/gzip", Executable: true}}},
-			{ID: "xz", Revision: "xz-5.8.4", Packages: []string{"xz"}, Assets: []toolchainAsset{{ID: "xz", Path: "/usr/bin/xz", Executable: true}}},
+			{ID: "xz", Revision: "xz-5.8.5", Packages: []string{"xz"}, Assets: []toolchainAsset{{ID: "xz", Path: "/usr/bin/xz", Executable: true}}},
 			{ID: "zstd", Revision: "zstd-1.6.0", Packages: []string{"zstd"}, Assets: []toolchainAsset{{ID: "zstd", Path: "/usr/bin/zstd", Executable: true}}},
 			{ID: "builtin-text", Revision: "bounded-text-v1"},
 			{ID: "builtin-archive", Revision: "archive-parser-v1"},
@@ -1248,6 +1253,7 @@ func runToolchainProbe(ctx context.Context, probe toolchainProbe) string {
 	probeContext, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	command := exec.CommandContext(probeContext, probe.Executable, probe.Arguments...)
+	command.Stdin = strings.NewReader("")
 	command.Env = []string{"HOME=/nonexistent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TZ=UTC", "PATH="}
 	stdout, stderr := &boundedProbeOutput{}, &boundedProbeOutput{}
 	command.Stdout, command.Stderr = stdout, stderr
@@ -1315,18 +1321,19 @@ func packageVersion(inventory toolchainInventory, name string) string {
 type executableResolver func(ExecutableID) (string, error)
 
 type SandboxExecution struct {
-	Executable     string
-	Profile        ToolArgProfile
-	Args           []string
-	Workspace      string
-	InputMode      ToolInputMode
-	InputPath      string
-	OutputDir      string
-	HomeDir        string
-	CPUTime        time.Duration
-	MaxMemoryBytes int64
-	MaxFileBytes   int64
-	MaxProcesses   int
+	Executable       string
+	Profile          ToolArgProfile
+	Args             []string
+	Workspace        string
+	InputMode        ToolInputMode
+	BundledWorkspace bool
+	InputPath        string
+	OutputDir        string
+	HomeDir          string
+	CPUTime          time.Duration
+	MaxMemoryBytes   int64
+	MaxFileBytes     int64
+	MaxProcesses     int
 }
 
 func ExecuteSandbox(request SandboxExecution) error {
@@ -1347,13 +1354,25 @@ func validateSandboxExecution(value SandboxExecution) error {
 		resources.ValidateFor(value.Profile) != nil || len(value.Args) == 0 || len(value.Args) > 64 {
 		return ErrInvalidInvocation
 	}
+	if value.BundledWorkspace && filepath.Dir(value.Workspace) != bundledWorkspaceRoot {
+		return ErrInvalidInvocation
+	}
+	if value.Executable == "/usr/bin/python3.12" && (!value.BundledWorkspace || value.Profile != ArgsOfficePDF ||
+		len(value.Args) != 3 || value.Args[0] != "/usr/libexec/xirang-office-to-pdf.py" ||
+		value.Args[1] != "-env:UserInstallation=file://"+value.HomeDir || value.Args[2] != "-env:OSL_SOCKET_PATH=.") {
+		return ErrInvalidInvocation
+	}
 	switch value.InputMode {
 	case ToolInputPipe:
 		if value.InputPath != "" {
 			return ErrInvalidInvocation
 		}
 	case ToolInputPath:
-		if value.InputPath != filepath.Join(value.Workspace, "input.bin") {
+		if value.BundledWorkspace {
+			if value.InputPath != sandboxInputFDPath {
+				return ErrInvalidInvocation
+			}
+		} else if value.InputPath != filepath.Join(value.Workspace, "input.bin") {
 			return ErrInvalidInvocation
 		}
 	default:
@@ -1380,6 +1399,8 @@ func allowedSandboxExecutableProfile(executable string, profile ToolArgProfile) 
 	case "/usr/bin/pdftotext":
 		return profile == ArgsPDFText
 	case "/usr/lib/libreoffice/program/soffice.bin":
+		return profile == ArgsOfficePDF
+	case "/usr/bin/python3.12":
 		return profile == ArgsOfficePDF
 	case "/usr/bin/clamscan":
 		return profile == ArgsClamScan

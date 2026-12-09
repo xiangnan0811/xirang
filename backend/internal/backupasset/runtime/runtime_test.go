@@ -1582,7 +1582,7 @@ func TestRuntimeStartupManagedModeRequiresInterruptedRunReadiness(t *testing.T) 
 	prepareRuntimeIdentityFixture(t, db)
 	if err := db.AutoMigrate(
 		&model.Node{}, &model.Task{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{},
-		&model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.RecoveryPointLease{},
+		&model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.RecoveryPointLease{}, &model.RecoveryPointLifecycleTombstone{},
 		&model.BackupAssetManagedHistoryLatch{}, &model.BackupAssetInstallation{},
 		&model.BackupAssetInventoryRun{}, &model.BackupAssetRepositoryConflict{}, &model.BackupCompletion{},
 	); err != nil {
@@ -1604,8 +1604,12 @@ func TestRuntimeStartupManagedModeRequiresInterruptedRunReadiness(t *testing.T) 
 		t.Fatal(err)
 	}
 	runtime.enablement = readyGAEnablement()
-	if err := runtime.StartupPass(context.Background()); !errors.Is(err, backupasset.ErrInvalidState) {
-		t.Fatalf("managed startup without TaskRun readiness error=%v, want invalid state", err)
+	err = runtime.StartupPass(context.Background())
+	if !errors.Is(err, backupasset.ErrInvalidState) || !strings.Contains(err.Error(), "requires interrupted TaskRun readiness") {
+		t.Fatalf("managed startup without TaskRun readiness error=%v, want interrupted TaskRun readiness invalid state", err)
+	}
+	if mode, modeErr := runtime.admission.CurrentMode(); modeErr != nil || mode != publication.AdmissionManaged {
+		t.Fatalf("startup admission mode=%q err=%v, want managed admission", mode, modeErr)
 	}
 }
 

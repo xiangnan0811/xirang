@@ -22,6 +22,7 @@ import (
 	"xirang/backend/internal/api/handlers"
 	"xirang/backend/internal/auth"
 	"xirang/backend/internal/automation"
+	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/processing"
 	processingupdater "xirang/backend/internal/backupasset/processing/updater"
 	"xirang/backend/internal/backupasset/provider"
@@ -57,6 +58,8 @@ import (
 // @name Authorization
 // @description JWT Bearer token (格式: Bearer <token>)
 func main() {
+	bundled := newBundledWorkerStartup(os.Args[1:])
+	defer bundled.close()
 	logger.Init(os.Getenv("LOG_LEVEL"))
 	log := logger.Module("main")
 	log.Info().
@@ -125,6 +128,9 @@ func main() {
 	defer cronScheduler.Stop()
 
 	settingsSvc := settings.NewService(db)
+	if configErr := bundled.selectProcessing(backupasset.NewFoundationService(settingsSvc).ProcessingConfig); configErr != nil {
+		log.Fatal().Err(configErr).Msg("解析备份资产 Worker 配置失败")
+	}
 	sshutil.SetAutoAcceptNewHostsSource(func() string {
 		return settingsSvc.GetEffective(sshutil.AutoAcceptNewHostsSettingKey)
 	})
@@ -149,6 +155,7 @@ func main() {
 		Msg("备份资产 SLO 规则已按 backup_assets.enabled 解析")
 	assetRuntime, err := backupruntime.New(backupruntime.Dependencies{
 		DB: db, Settings: settingsSvc, SessionRevocations: jwtManager, AlertDispatcher: alertDispatcher,
+		BundledProcessingFingerprint: bundled.fingerprint,
 		ToolBinaries: provider.ToolBinaries{
 			Restic: util.GetEnvOrDefault("RESTIC_BINARY", "restic"),
 			Rclone: util.GetEnvOrDefault("RCLONE_BINARY", "rclone"),
@@ -156,6 +163,11 @@ func main() {
 	})
 	if err != nil {
 		log.Fatal().Err(err).Msg("构建备份资产运行时失败")
+	}
+	if bundled.enabled && bundled.file != nil {
+		assetRuntime.SetBundledWorkerStarter(func(config backupasset.ProcessingConfig, protocol *processing.WorkerProtocolService) {
+			bundled.start(hubCtx, assetRuntime, config, protocol)
+		})
 	}
 	raiser := alerting.DefaultRaiser{DB: db}
 
@@ -204,6 +216,7 @@ func main() {
 		log.Fatal().Msg("Restic legacy adapter type mismatch")
 	}
 	taskManager := task.NewManager(db, executorFactory, hub, cronScheduler, settingsSvc, alertDispatcher, cfg.TaskTrafficRetentionDays, cfg.TaskRunRetentionDays)
+	taskManager.SetReservedRuntimeSourceValidator(assetRuntime.ValidateReservedRuntimeOperand)
 	taskManager.SetPublicationCoordinator(assetRuntime.PublicationCoordinator())
 	taskManager.SetLineageGuard(assetRuntime.LineageGuard())
 	taskManager.SetBackupSourceCompletionObserver(assetRuntime.RepositoryService())
@@ -228,13 +241,19 @@ func main() {
 	if err := assetRuntime.StartupPass(context.Background()); err != nil {
 		log.Fatal().Err(err).Msg("备份资产启动对账失败")
 	}
-	workerServers, workerServerErr := startWorkerHTTPServers(assetRuntime)
-	if workerServerErr != nil {
-		log.Warn().Str("stage", "worker_listener_startup").Msg("备份资产 Worker 监听器未完全启动，核心服务继续运行")
-	}
-	updaterServer, updaterServerErr := startUpdaterHTTPServer(assetRuntime)
-	if updaterServerErr != nil {
-		log.Warn().Str("stage", "updater_listener_startup").Msg("备份资产 updater 监听器未启动，核心服务继续运行")
+	var workerServers *workerHTTPServerSet
+	var updaterServer *updaterHTTPServer
+	if !bundled.enabled {
+		var workerServerErr error
+		workerServers, workerServerErr = startWorkerHTTPServers(assetRuntime)
+		if workerServerErr != nil {
+			log.Warn().Str("stage", "worker_listener_startup").Msg("备份资产 Worker 监听器未完全启动，核心服务继续运行")
+		}
+		var updaterServerErr error
+		updaterServer, updaterServerErr = startUpdaterHTTPServer(assetRuntime)
+		if updaterServerErr != nil {
+			log.Warn().Str("stage", "updater_listener_startup").Msg("备份资产 updater 监听器未启动，核心服务继续运行")
+		}
 	}
 	if err := taskManager.LoadSchedules(context.Background()); err != nil {
 		log.Fatal().Err(err).Msg("加载定时任务失败")
@@ -340,6 +359,12 @@ func main() {
 	log.Info().Msg("收到退出信号，开始优雅关闭")
 
 	cronScheduler.Stop()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bundled.stop()
+	if err := bundled.join(shutdownCtx); err != nil {
+		log.Warn().Str("stage", "bundled_worker_shutdown").Msg("内置 Worker 会话未在宽限期内结束")
+	}
 	taskManager.StopAccepting()
 	if err := workerServers.StopAccepting(); err != nil {
 		log.Warn().Str("stage", "worker_listener_close").Msg("备份资产 Worker 监听器关闭不完整")
@@ -349,8 +374,6 @@ func main() {
 	}
 	assetRuntime.StopAccepting()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	if err := workerServers.Shutdown(shutdownCtx); err != nil {
 		log.Warn().Str("stage", "worker_http_shutdown").Msg("备份资产 Worker 请求未在宽限期内完成")
 	}

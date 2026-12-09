@@ -87,10 +87,14 @@ func executeSandbox(request SandboxExecution) error {
 	if err := applyLandlock(request); err != nil {
 		return ErrSecureWorkspaceUnavailable
 	}
-	if err := applySeccomp(linuxSandboxPolicy(request.Profile)); err != nil {
+	policy := linuxSandboxPolicy(request.Profile)
+	if request.BundledWorkspace && request.Profile == ArgsOfficePDF {
+		policy = linuxSandboxPolicy(ArgsPDFPages)
+	}
+	if err := applySeccomp(policy); err != nil {
 		return ErrSecureWorkspaceUnavailable
 	}
-	if err := unix.CloseRange(3, ^uint(0), 0); err != nil && !errors.Is(err, unix.ENOSYS) {
+	if err := closeSandboxDescriptors(request); err != nil {
 		return ErrSecureWorkspaceUnavailable
 	}
 	if err := applySandboxRlimits(request); err != nil {
@@ -100,6 +104,17 @@ func executeSandbox(request SandboxExecution) error {
 		return ErrToolFailed
 	}
 	return nil
+}
+
+func closeSandboxDescriptors(request SandboxExecution) error {
+	firstClosedFD := uint(3)
+	if request.InputPath == sandboxInputFDPath {
+		firstClosedFD = 4
+		if request.BundledWorkspace && (request.Profile == ArgsMediaPreview || request.Profile == ArgsOfficePDF) {
+			firstClosedFD = 5
+		}
+	}
+	return unix.CloseRange(firstClosedFD, ^uint(0), 0)
 }
 
 func sandboxExecEnvironment(request SandboxExecution) []string {
@@ -113,6 +128,16 @@ func sandboxExecEnvironment(request SandboxExecution) []string {
 	}
 	if request.Profile == ArgsOfficePDF || request.Profile == ArgsClamScan {
 		environment = append(environment, "TMPDIR="+request.HomeDir)
+	}
+	if request.BundledWorkspace && request.Profile == ArgsOfficePDF {
+		environment = append(environment,
+			"LD_PRELOAD=/usr/libexec/xirang-office-bridge.so",
+			"LD_LIBRARY_PATH=/usr/lib/libreoffice/program",
+			"PYTHONPATH=/usr/lib/libreoffice/program",
+			"PYTHONDONTWRITEBYTECODE=1",
+			"URE_BOOTSTRAP=vnd.sun.star.pathname:/usr/lib/libreoffice/program/fundamentalrc",
+			"SAL_USE_VCLPLUGIN=svp",
+		)
 	}
 	if request.InputMode == ToolInputPath {
 		environment = append(environment, "XIRANG_INPUT_PATH="+request.InputPath)
@@ -171,15 +196,21 @@ func execPreparedSandbox(value preparedSandboxExecve) error {
 }
 
 func validateSandboxFilesystem(request SandboxExecution) error {
-	info, err := inspectWorkspaceMount(request.Workspace)
-	if err != nil || validateWorkspaceMount(info) != nil {
-		return ErrSecureWorkspaceUnavailable
-	}
-	if request.Profile == ArgsOfficePDF {
-		tmpMount, mountErr := inspectWorkspaceMount("/tmp")
-		tmpInfo, infoErr := os.Lstat("/tmp")
-		if mountErr != nil || infoErr != nil || validatePrivateTmpfsMount("/tmp", tmpMount, tmpInfo) != nil {
+	if request.BundledWorkspace {
+		if err := validateBundledWorkspaceMount(request.Workspace); err != nil {
 			return ErrSecureWorkspaceUnavailable
+		}
+	} else {
+		info, err := inspectWorkspaceMount(request.Workspace)
+		if err != nil || validateWorkspaceMount(info) != nil {
+			return ErrSecureWorkspaceUnavailable
+		}
+		if request.Profile == ArgsOfficePDF {
+			tmpMount, mountErr := inspectWorkspaceMount("/tmp")
+			tmpInfo, infoErr := os.Lstat("/tmp")
+			if mountErr != nil || infoErr != nil || validatePrivateTmpfsMount("/tmp", tmpMount, tmpInfo) != nil {
+				return ErrSecureWorkspaceUnavailable
+			}
 		}
 	}
 	for _, directory := range []string{request.Workspace, request.OutputDir, request.HomeDir} {
@@ -189,8 +220,19 @@ func validateSandboxFilesystem(request SandboxExecution) error {
 		}
 	}
 	if request.InputMode == ToolInputPath {
-		info, err := os.Lstat(request.InputPath)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o400 || !ownedByCurrentUID(info) {
+		if request.InputPath == sandboxInputFDPath {
+			if err := validateAnonymousInput(3); err != nil {
+				return ErrSecureWorkspaceUnavailable
+			}
+		} else {
+			info, err := os.Lstat(request.InputPath)
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o400 || !ownedByCurrentUID(info) {
+				return ErrSecureWorkspaceUnavailable
+			}
+		}
+	}
+	if request.BundledWorkspace && (request.Profile == ArgsMediaPreview || request.Profile == ArgsOfficePDF) {
+		if request.InputPath != sandboxInputFDPath || validateAnonymousOutput(4, true) != nil {
 			return ErrSecureWorkspaceUnavailable
 		}
 	}
@@ -364,15 +406,22 @@ func sandboxLandlockRoots(request SandboxExecution, abi int) []landlockRoot {
 	readFile, readTree, executeFile, writableTree := sandboxLandlockAccess(abi)
 	roots := []landlockRoot{
 		{path: request.Executable, access: executeFile},
-		{path: request.InputPath, access: readFile},
 		{path: "/usr", access: readTree},
 		{path: "/lib", access: readTree},
 		{path: "/lib64", access: readTree},
-		{path: "/etc/ld.so.cache", access: readFile},
 		{path: "/lib/ld-musl-x86_64.so.1", access: executeFile},
 		{path: "/lib/ld-musl-aarch64.so.1", access: executeFile},
 		{path: request.HomeDir, access: writableTree},
 		{path: request.OutputDir, access: writableTree},
+	}
+	if !request.BundledWorkspace {
+		roots = append(roots, landlockRoot{path: "/etc/ld.so.cache", access: readFile})
+	}
+	// Anonymous memfds are not Landlock path hierarchy anchors. They remain
+	// reachable only through their validated inherited descriptors; other proc
+	// paths have no rule. Named sidecar input still needs its file rule.
+	if request.InputPath != sandboxInputFDPath {
+		roots = append(roots, landlockRoot{path: request.InputPath, access: readFile})
 	}
 	if request.Executable == "/usr/bin/clamscan" {
 		roots = append(roots, landlockRoot{
@@ -381,17 +430,60 @@ func sandboxLandlockRoots(request SandboxExecution, abi int) []landlockRoot {
 		})
 	}
 	if request.Profile == ArgsOfficePDF {
-		roots = append(roots,
-			landlockRoot{
+		if !request.BundledWorkspace {
+			roots = append(roots, landlockRoot{
 				path: "/tmp",
 				access: uint64(unix.LANDLOCK_ACCESS_FS_READ_DIR | unix.LANDLOCK_ACCESS_FS_MAKE_SOCK |
 					unix.LANDLOCK_ACCESS_FS_REMOVE_FILE),
-			},
+			})
+		}
+		roots = append(roots,
 			landlockRoot{path: "/dev/urandom", access: readFile},
 			landlockRoot{path: "/etc/fonts", access: readTree},
 		)
 	}
 	return roots
+}
+
+func validateBundledWorkspaceMount(path string) error {
+	if path != bundledWorkspaceRoot && filepath.Dir(path) != bundledWorkspaceRoot {
+		return ErrSecureWorkspaceUnavailable
+	}
+	shm, err := unix.Open("/dev/shm", unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ErrSecureWorkspaceUnavailable
+	}
+	defer func() { _ = unix.Close(shm) }()
+	root, err := unix.Openat(shm, "xirang-asset-jobs", unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ErrSecureWorkspaceUnavailable
+	}
+	defer func() { _ = unix.Close(root) }()
+	workspace := root
+	if path != bundledWorkspaceRoot {
+		workspace, err = unix.Openat(root, filepath.Base(path), unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return ErrSecureWorkspaceUnavailable
+		}
+		defer func() { _ = unix.Close(workspace) }()
+	}
+	return validateSamePrivateTmpfs(shm, workspace)
+}
+
+func validateSamePrivateTmpfs(mountFD, pathFD int) error {
+	var filesystem unix.Statfs_t
+	if err := unix.Fstatfs(pathFD, &filesystem); err != nil || filesystem.Type != unix.TMPFS_MAGIC ||
+		filesystem.Flags&unix.ST_RDONLY != 0 || filesystem.Flags&(unix.ST_NOEXEC|unix.ST_NOSUID|unix.ST_NODEV) != unix.ST_NOEXEC|unix.ST_NOSUID|unix.ST_NODEV {
+		return ErrSecureWorkspaceUnavailable
+	}
+	var mount, path unix.Statx_t
+	if err := unix.Statx(mountFD, "", unix.AT_EMPTY_PATH|unix.AT_NO_AUTOMOUNT, unix.STATX_MNT_ID, &mount); err != nil || mount.Mask&unix.STATX_MNT_ID == 0 || mount.Mnt_id == 0 {
+		return ErrSecureWorkspaceUnavailable
+	}
+	if err := unix.Statx(pathFD, "", unix.AT_EMPTY_PATH|unix.AT_NO_AUTOMOUNT, unix.STATX_MNT_ID, &path); err != nil || path.Mask&unix.STATX_MNT_ID == 0 || path.Mnt_id != mount.Mnt_id {
+		return ErrSecureWorkspaceUnavailable
+	}
+	return nil
 }
 
 func inspectWorkspaceMount(root string) (mountInfo, error) {

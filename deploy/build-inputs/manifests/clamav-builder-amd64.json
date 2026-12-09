@@ -1,0 +1,1372 @@
+{
+  "alpine_arch": "x86_64",
+  "apk_tools": "apk-tools 3.0.6-r0, compiled for x86_64.",
+  "apks": [
+    {
+      "arch": "x86_64",
+      "file": "acl-libs-2.3.2-r1.apk",
+      "name": "acl-libs",
+      "sha256": "05e45f947328d5cfcf7f18ecd9abc30dfe562c6b69909732375d063875c10a35",
+      "size": 14337,
+      "version": "2.3.2-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "binutils-2.45.1-r0.apk",
+      "name": "binutils",
+      "sha256": "aa14316996719d126cd1c3edee159a7f477c788ed0c1e6228ddb4df9cdc391dc",
+      "size": 3229588,
+      "version": "2.45.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "brotli-1.2.1-r0.apk",
+      "name": "brotli",
+      "sha256": "7ff8678063d3e21aa3b2f32df8381f206cbf9492a3d87440790f6e09620ee404",
+      "size": 12836,
+      "version": "1.2.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "brotli-dev-1.2.1-r0.apk",
+      "name": "brotli-dev",
+      "sha256": "df8530ec94006901c1bdf92925806427e57af8403edbe55952671c7cc341bda8",
+      "size": 14476,
+      "version": "1.2.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "brotli-libs-1.2.1-r0.apk",
+      "name": "brotli-libs",
+      "sha256": "cf3dc08928958bb42fe71c07a179ca33adb9e2c341daa29d88777061956d84f5",
+      "size": 429434,
+      "version": "1.2.1-r0"
+    },
+    {
+      "arch": "noarch",
+      "file": "bsd-compat-headers-0.7.2-r6.apk",
+      "name": "bsd-compat-headers",
+      "sha256": "463ef8b6dc5d2ed5c333e608981ca05602d9c9c9fe2db3fcea9ca21f4a0e9fdf",
+      "size": 12032,
+      "version": "0.7.2-r6"
+    },
+    {
+      "arch": "noarch",
+      "file": "build-base-0.5-r3.apk",
+      "name": "build-base",
+      "sha256": "d8516466765870157591696f144cb32785b575d8b851254100a93cf8dd913d10",
+      "size": 1306,
+      "version": "0.5-r3"
+    },
+    {
+      "arch": "x86_64",
+      "file": "busybox-1.37.0-r31.apk",
+      "name": "busybox",
+      "sha256": "7e668f45921f4924b1501ecd4a80bdac49e82b091bb88f012c3066dcc9325429",
+      "size": 504729,
+      "version": "1.37.0-r31"
+    },
+    {
+      "arch": "noarch",
+      "file": "busybox-binsh-1.37.0-r31.apk",
+      "name": "busybox-binsh",
+      "sha256": "33c47576eb08bf356bf933648585b06adcb03007d276e8b6afdd163fd860d966",
+      "size": 1568,
+      "version": "1.37.0-r31"
+    },
+    {
+      "arch": "x86_64",
+      "file": "bzip2-dev-1.0.8-r6.apk",
+      "name": "bzip2-dev",
+      "sha256": "59a73f8712a9c0c16553a759149ee5ecf87a6160ef021aeb922ddb0c0b3a695b",
+      "size": 3617,
+      "version": "1.0.8-r6"
+    },
+    {
+      "arch": "x86_64",
+      "file": "c-ares-1.34.9-r0.apk",
+      "name": "c-ares",
+      "sha256": "90a5da68630b32cddbd5e5fd68f0f244f065f812f97fded3252800dbe6c6c85c",
+      "size": 113079,
+      "version": "1.34.9-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "c-ares-dev-1.34.9-r0.apk",
+      "name": "c-ares-dev",
+      "sha256": "73c876444da41d6690a161f685f2e8c3b80443b3945718102a814f2aee27ab49",
+      "size": 1044262,
+      "version": "1.34.9-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "cargo-1.91.1-r2.apk",
+      "name": "cargo",
+      "sha256": "6317982dcdc7f0ac11e4e42b94f2ae702d30a71a7020899d5c12e1d495a754bb",
+      "size": 9862564,
+      "version": "1.91.1-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "cmake-4.1.3-r0.apk",
+      "name": "cmake",
+      "sha256": "615e0efc09807c66d603eb338d6aaa84b4acee088a717dc16deaa02b76829505",
+      "size": 22656535,
+      "version": "4.1.3-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "curl-dev-8.23.0-r0.apk",
+      "name": "curl-dev",
+      "sha256": "095ec0a6132118e09239e9b495a4b98f36c674358757a6ab12767cadddc8cb68",
+      "size": 67374,
+      "version": "8.23.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "file-5.46-r2.apk",
+      "name": "file",
+      "sha256": "634b19688837316f83b440c0f3ba6f35c90c308cdb9163fb8acd7e8b41b154d1",
+      "size": 9709,
+      "version": "5.46-r2"
+    },
+    {
+      "arch": "noarch",
+      "file": "fortify-headers-1.1-r5.apk",
+      "name": "fortify-headers",
+      "sha256": "2163524765f6c7536ec0bab40d74e8521e6effc4aa2a9fbe16b2cf1c130d7393",
+      "size": 6814,
+      "version": "1.1-r5"
+    },
+    {
+      "arch": "x86_64",
+      "file": "g++-15.2.0-r2.apk",
+      "name": "g++",
+      "sha256": "2519885a63d85f3b6c8771464ec0bf6d44def11b93b5ad987ffc4a1e14cd51df",
+      "size": 18449916,
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "gcc-15.2.0-r2.apk",
+      "name": "gcc",
+      "sha256": "039886b6ad6e36a040a18db0ffa898f8ad1d0fc69eadd49d3c77270eafdc5e7e",
+      "size": 62741450,
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "gmp-6.3.0-r4.apk",
+      "name": "gmp",
+      "sha256": "5aa4a73a11126f2bc757ef1fee1eddb70105bd38f2659ae93aae1fafa02a0359",
+      "size": 220080,
+      "version": "6.3.0-r4"
+    },
+    {
+      "arch": "x86_64",
+      "file": "isl26-0.26-r1.apk",
+      "name": "isl26",
+      "sha256": "ad583e51f55f16d83db85f0a8279ddfd15b3909f7158afff25d93c72b018a2a1",
+      "size": 915994,
+      "version": "0.26-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "jansson-2.14.1-r0.apk",
+      "name": "jansson",
+      "sha256": "6dc100ea8b420ed1adabe13553325620afd9fbcae9b62de5b63c9bae0b7c2e91",
+      "size": 48775,
+      "version": "2.14.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "json-c-0.18-r1.apk",
+      "name": "json-c",
+      "sha256": "b82b644f1a77d9d2699a8e17eccf779184e8db9075dd09f59a060731306c9a81",
+      "size": 27825,
+      "version": "0.18-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "json-c-dev-0.18-r1.apk",
+      "name": "json-c-dev",
+      "sha256": "6a407e482b2fee40726fb8c68933d140e6217066a3d3cd8ae13146356227ddba",
+      "size": 68926,
+      "version": "0.18-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libarchive-3.8.11-r0.apk",
+      "name": "libarchive",
+      "sha256": "532733686a9fc9d750b3590941c6688d714d2c9aa936d287eff7a3c1f66660e6",
+      "size": 325540,
+      "version": "3.8.11-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libatomic-15.2.0-r2.apk",
+      "name": "libatomic",
+      "sha256": "81fe3f7d9935ba883bc84f4622b2738a4e9a646d0ae7c1f944fd4b799bc768f2",
+      "size": 10240,
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libbz2-1.0.8-r6.apk",
+      "name": "libbz2",
+      "sha256": "9995840a76ac97ec006259391b7a81b73b73c5cf2f462bf12bb2250afbf665b9",
+      "size": 35471,
+      "version": "1.0.8-r6"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libcrypto3-3.5.10-r0.apk",
+      "name": "libcrypto3",
+      "sha256": "e36330f81a5177dcb9d77d14ea8a19563269a45d5bf7e8f8b6f4d54d4a51f86f",
+      "size": 1981270,
+      "version": "3.5.10-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libcurl-8.23.0-r0.apk",
+      "name": "libcurl",
+      "sha256": "d35e08ce3bafbcaf1a68512ac31483bd93e795ad5e8d8bfd76ada3106d81b569",
+      "size": 364575,
+      "version": "8.23.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libedit-20251016.3.1-r0.apk",
+      "name": "libedit",
+      "sha256": "3ba80d87818d7e23c96607373655ab8eeef42d9fd5252d7a2a5b48d9e2973f35",
+      "size": 76561,
+      "version": "20251016.3.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libedit-dev-20251016.3.1-r0.apk",
+      "name": "libedit-dev",
+      "sha256": "bf5ff24e826bd73db3225586280e611e36c00af3fb5bef24441ba3d9e39338a0",
+      "size": 7722,
+      "version": "20251016.3.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libexpat-2.11.0-r0.apk",
+      "name": "libexpat",
+      "sha256": "53dd39ba2dff70c2252ea81ee727289341ea28735e8e2d4f3664f9e5e5c21763",
+      "size": 65229,
+      "version": "2.11.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libffi-3.8.3-r0.apk",
+      "name": "libffi",
+      "sha256": "c988223d8d3c998f9e2e802f589dc4ee88f1f3288c4681780bfd4ae9175fe1c1",
+      "size": 22836,
+      "version": "3.8.3-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libformw-6.5_p20251123-r0.apk",
+      "name": "libformw",
+      "sha256": "a12d7781d731f0198e6eb48988322cf51002649f1a0e855e85571d7dd1b9a0c4",
+      "size": 27416,
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libgcc-15.2.0-r2.apk",
+      "name": "libgcc",
+      "sha256": "4279d14cbf43311312d3a7d43619f4c15ede2e46d5608ba421ed157ded57c700",
+      "size": 80358,
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libgomp-15.2.0-r2.apk",
+      "name": "libgomp",
+      "sha256": "7eda0581da0d10365e9ebd62f9b4e3a973cd2b791d6a174d2f7a1150c2753d64",
+      "size": 153736,
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libidn2-2.3.8-r0.apk",
+      "name": "libidn2",
+      "sha256": "526275e11e449b99e5264e0ba32625fa12a78c426de61378f8b5cc0af5fc7014",
+      "size": 104625,
+      "version": "2.3.8-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libidn2-dev-2.3.8-r0.apk",
+      "name": "libidn2-dev",
+      "sha256": "8e21d1d2d2261c1960779a3b1c0c42ce4cd6f1fa7cb68c0e2f9dde2a740a5eca",
+      "size": 6122,
+      "version": "2.3.8-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libmagic-5.46-r2.apk",
+      "name": "libmagic",
+      "sha256": "b23d3cffbba8b1d0c1aeb36d4b44bd549f69bd0ef4fd37422c7dc165954902e0",
+      "size": 512250,
+      "version": "5.46-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libmenuw-6.5_p20251123-r0.apk",
+      "name": "libmenuw",
+      "sha256": "5d73f0fd5958d88ae7436087893efd710cd2dc9f64becd0052e0393ad6436984",
+      "size": 13838,
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libmspack-0.11_alpha-r1.apk",
+      "name": "libmspack",
+      "sha256": "9f78b1f42e1f40440153d3b8ecae84d0af454bcc06196633da63b56f98f9994c",
+      "size": 32452,
+      "version": "0.11_alpha-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libmspack-dev-0.11_alpha-r1.apk",
+      "name": "libmspack-dev",
+      "sha256": "46cd68105ec914edf4019e0f3c7ade81fc920af0547e16b7068a2fcbe17354c1",
+      "size": 20964,
+      "version": "0.11_alpha-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libncurses++-6.5_p20251123-r0.apk",
+      "name": "libncurses++",
+      "sha256": "efb1d9989991dfff34e991f8540ff5eb53956245d1ef4b4f51f28682caa48d36",
+      "size": 24351,
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libncursesw-6.5_p20251123-r0.apk",
+      "name": "libncursesw",
+      "sha256": "233f20a6d64d87afbc4b03ad3e7508f5d56af747508c395ba7a6c5f1033b15f0",
+      "size": 158748,
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libpanelw-6.5_p20251123-r0.apk",
+      "name": "libpanelw",
+      "sha256": "43b7346857c51ef2426fc4953177d4fa0ef4703d412215744fcd4bc96e6facfd",
+      "size": 5556,
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libpcre2-16-10.49-r0.apk",
+      "name": "libpcre2-16",
+      "sha256": "457ebb634b0471c96f720921d9c23fbe3df459010bcee4120900de45538445bf",
+      "size": 297655,
+      "version": "10.49-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libpcre2-32-10.49-r0.apk",
+      "name": "libpcre2-32",
+      "sha256": "ddc289164e4991a4186c0510b53fbc0effc36a279001c104556a378821bc7372",
+      "size": 277447,
+      "version": "10.49-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libpsl-0.21.5-r3.apk",
+      "name": "libpsl",
+      "sha256": "86ada309d460ea8768b340cbf83c7234a1564f8fea9c370fb19f028a2a165891",
+      "size": 54695,
+      "version": "0.21.5-r3"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libpsl-dev-0.21.5-r3.apk",
+      "name": "libpsl-dev",
+      "sha256": "4b18c4184af6a9222ba8500fea76c534e073e0cc234b34f3ccd9cfda5f947df8",
+      "size": 4127,
+      "version": "0.21.5-r3"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libpsl-utils-0.21.5-r3.apk",
+      "name": "libpsl-utils",
+      "sha256": "85045a133ff11622f6b07c4f1925164fcf2ae7c5ab823b24b004fe5eb1ad751c",
+      "size": 13147,
+      "version": "0.21.5-r3"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libssl3-3.5.10-r0.apk",
+      "name": "libssl3",
+      "sha256": "789b9a61675f4c0318818a892b3d5764837d3e9d72683cd86b92d392385c4fa3",
+      "size": 383417,
+      "version": "3.5.10-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libstdc++-15.2.0-r2.apk",
+      "name": "libstdc++",
+      "sha256": "d4be2967a06d78b499f5e136323f4ebe51ad367b381933b3369539499c4f5752",
+      "size": 961296,
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libstdc++-dev-15.2.0-r2.apk",
+      "name": "libstdc++-dev",
+      "sha256": "dee79044d2efdc6229896971fc86fd481c554eb0c3cd3ad337bf3d6356c08b49",
+      "size": 4144993,
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libunistring-1.4.1-r0.apk",
+      "name": "libunistring",
+      "sha256": "eca5eb66c8ac64cca7160fb766b15e885f75d18c15d0919d0adee987a53b9473",
+      "size": 743482,
+      "version": "1.4.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libuv-1.52.1-r0.apk",
+      "name": "libuv",
+      "sha256": "7b6e033cb708c9323135ac444bb66ea6ff3fa0bd90fe4dc8d47b6d971d0ff1d2",
+      "size": 99582,
+      "version": "1.52.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libxml2-2.13.9-r2.apk",
+      "name": "libxml2",
+      "sha256": "53cd72242e178e4887431abaf6c04f21307f406d578781f290f691569e8c7f0a",
+      "size": 495897,
+      "version": "2.13.9-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libxml2-dev-2.13.9-r2.apk",
+      "name": "libxml2-dev",
+      "sha256": "3d72c28f16ab976cf931cab6fd432b386d8dd5375765810144b31cc4c9f2285c",
+      "size": 87417,
+      "version": "2.13.9-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "libxml2-utils-2.13.9-r2.apk",
+      "name": "libxml2-utils",
+      "sha256": "f9b2f895bac1df70282a6777aca2ea502b42910dc5825177f83036b9015df725",
+      "size": 28180,
+      "version": "2.13.9-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "linux-headers-6.16.12-r0.apk",
+      "name": "linux-headers",
+      "sha256": "fc83eea0ee6c438b6ca5fd5ee67a64728a6f23580584b19c522fcbff550af80b",
+      "size": 1706807,
+      "version": "6.16.12-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "llvm21-libs-21.1.2-r1.apk",
+      "name": "llvm21-libs",
+      "sha256": "a77fe85f4deb73621739a04918badeeee85b1b6e4963186a9bdacde4a46e7db8",
+      "size": 64546232,
+      "version": "21.1.2-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "lz4-libs-1.10.0-r0.apk",
+      "name": "lz4-libs",
+      "sha256": "85766b2ab3e9fdb975e437368af06b22278fbcb1ce935f07cca07fd6611f4c62",
+      "size": 79082,
+      "version": "1.10.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "make-4.4.1-r3.apk",
+      "name": "make",
+      "sha256": "db47019dc9ebbfec1c0224efb8c30b3e26f22728b6f433b492af57da622787d5",
+      "size": 116298,
+      "version": "4.4.1-r3"
+    },
+    {
+      "arch": "x86_64",
+      "file": "mpc1-1.3.1-r1.apk",
+      "name": "mpc1",
+      "sha256": "114dcb18a4e5c7739fdab19414e156295c2783d56cdd226bcee4b5afc6a88c76",
+      "size": 48552,
+      "version": "1.3.1-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "mpfr4-4.2.2-r0.apk",
+      "name": "mpfr4",
+      "sha256": "4361c9084ae95e3987cee87fed35bbaca10c75907eb1900365707196d250bdc8",
+      "size": 313349,
+      "version": "4.2.2-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "musl-1.2.5-r24.apk",
+      "name": "musl",
+      "sha256": "d49d703392f1a6d2fe822db1b57e61735063077e1ad846d5f40d79fe507ec727",
+      "size": 414107,
+      "version": "1.2.5-r24"
+    },
+    {
+      "arch": "x86_64",
+      "file": "musl-dev-1.2.5-r24.apk",
+      "name": "musl-dev",
+      "sha256": "9a45a27051991319c020abd2e4f300f01b85febd745634d9e71cdbf133363448",
+      "size": 3418558,
+      "version": "1.2.5-r24"
+    },
+    {
+      "arch": "x86_64",
+      "file": "musl-fts-1.2.7-r7.apk",
+      "name": "musl-fts",
+      "sha256": "ea60d2b50a019d1d2001acdd8466566bb164335cba60924c2d12820c7540b2d1",
+      "size": 7578,
+      "version": "1.2.7-r7"
+    },
+    {
+      "arch": "x86_64",
+      "file": "musl-fts-dev-1.2.7-r7.apk",
+      "name": "musl-fts-dev",
+      "sha256": "cd044012a9bdc21e5cb62af17090320045beebc1d3b8efb9379fb25102186e5b",
+      "size": 9528,
+      "version": "1.2.7-r7"
+    },
+    {
+      "arch": "x86_64",
+      "file": "musl-utils-1.2.5-r24.apk",
+      "name": "musl-utils",
+      "sha256": "ee9a8106067ead36b8930f5ccdb3e515574871ac8e07f88cc7bab7049effc945",
+      "size": 13596,
+      "version": "1.2.5-r24"
+    },
+    {
+      "arch": "x86_64",
+      "file": "ncurses-dev-6.5_p20251123-r0.apk",
+      "name": "ncurses-dev",
+      "sha256": "4573c020836b6505e1cc3bd8c04b434a606c3abcb38f9d1a741064d4d10ac68d",
+      "size": 72023,
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "noarch",
+      "file": "ncurses-terminfo-base-6.5_p20251123-r0.apk",
+      "name": "ncurses-terminfo-base",
+      "sha256": "9392f4d87fd9446c7c35dd1a29abe8e3566174e03bd75c848028e46829403f1f",
+      "size": 21855,
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "nghttp2-dev-1.69.0-r0.apk",
+      "name": "nghttp2-dev",
+      "sha256": "24f3eb259cedcf1022f2b1312460d708df4e1c23f41315a96cc06cd496fa30ab",
+      "size": 42800,
+      "version": "1.69.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "nghttp2-libs-1.69.0-r0.apk",
+      "name": "nghttp2-libs",
+      "sha256": "e52a5325b8720449ed4f123a33202794361b6b164c127abdb4b3c057467e7a41",
+      "size": 63226,
+      "version": "1.69.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "openssl-dev-3.5.10-r0.apk",
+      "name": "openssl-dev",
+      "sha256": "ad2e54646ab989797d787f2fc768fc41d1dddb6c54127b55be0085fae5d4971d",
+      "size": 366037,
+      "version": "3.5.10-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "patch-2.8-r0.apk",
+      "name": "patch",
+      "sha256": "e7104a7dd5c4a8a0e4a1df2ff8ff0fd9a1587d8de791dffc18d8dae1c0e7ec3f",
+      "size": 69769,
+      "version": "2.8-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "pcre2-10.49-r0.apk",
+      "name": "pcre2",
+      "sha256": "d8057917531ed5eead1d4ccc8dd3ef630e4d90c0587e9b9feafe56c4f954265f",
+      "size": 323103,
+      "version": "10.49-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "pcre2-dev-10.49-r0.apk",
+      "name": "pcre2-dev",
+      "sha256": "982a794286bc32625860dd302655babc4bbf42ed6399940f2f295426a08d53fe",
+      "size": 17168,
+      "version": "10.49-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "pkgconf-2.5.1-r0.apk",
+      "name": "pkgconf",
+      "sha256": "01244a680c1db46539f7e6160ba56476a18f53aefb86cc18354c8d283b6dda71",
+      "size": 53899,
+      "version": "2.5.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "rhash-libs-1.4.6-r0.apk",
+      "name": "rhash-libs",
+      "sha256": "053837d8bb973415d034cbf7cc182366ddf6d2de144bea460e9c346e6f1f95ad",
+      "size": 143467,
+      "version": "1.4.6-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "rust-1.91.1-r2.apk",
+      "name": "rust",
+      "sha256": "bea6c3ee2b7355c87c70d24046af8489efba8e6b67c3e943a658c0b00b978ce4",
+      "size": 78129674,
+      "version": "1.91.1-r2"
+    },
+    {
+      "arch": "x86_64",
+      "file": "samurai-1.2-r7.apk",
+      "name": "samurai",
+      "sha256": "4e3c14b6d21a5f1ce351503a1c40d6847939a2ba8f8e8d9f7058322856f4371e",
+      "size": 29342,
+      "version": "1.2-r7"
+    },
+    {
+      "arch": "x86_64",
+      "file": "scudo-malloc-21.1.2-r0.apk",
+      "name": "scudo-malloc",
+      "sha256": "d8ed722d1b0a20293e7cb7e5c81f2f2623eb3c32dd115544fc9685c3857b6321",
+      "size": 54539,
+      "version": "21.1.2-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "sqlite-libs-3.53.4-r0.apk",
+      "name": "sqlite-libs",
+      "sha256": "414be12c879052f4614a42a10fc12af67a88ba49e8e1e33f78cd9ddbbdb13fee",
+      "size": 877766,
+      "version": "3.53.4-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "ssl_client-1.37.0-r31.apk",
+      "name": "ssl_client",
+      "sha256": "513ea9666801e180dbdd0027c35c8815256e15209032088ad0c85643a2ad5f85",
+      "size": 4683,
+      "version": "1.37.0-r31"
+    },
+    {
+      "arch": "x86_64",
+      "file": "xz-5.8.5-r0.apk",
+      "name": "xz",
+      "sha256": "1cd9019f853aee3c32519a74fa463dac0b5ce5e794b9a63866af8b4633f9a8c5",
+      "size": 64592,
+      "version": "5.8.5-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "xz-dev-5.8.5-r0.apk",
+      "name": "xz-dev",
+      "sha256": "ac44f522fd466ccccd708710a48a0b3aab4cc4b1032404bd5cccdf4c266f5716",
+      "size": 56629,
+      "version": "5.8.5-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "xz-libs-5.8.5-r0.apk",
+      "name": "xz-libs",
+      "sha256": "c3787b5f5704a95f5915731013eaf295683b3d0673d15e6252f6c1470d17431a",
+      "size": 120381,
+      "version": "5.8.5-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "zlib-1.4-r0.apk",
+      "name": "zlib",
+      "sha256": "22ff5ae6b704ac1786d6565dcb3f5dde489e44a5038297a565382b76f656ee08",
+      "size": 56762,
+      "version": "1.4-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "zlib-dev-1.4-r0.apk",
+      "name": "zlib-dev",
+      "sha256": "4531555c57b1208f0eaa8ef2eefcd2f53afc928d0794cce1c4989adfecf5198d",
+      "size": 34785,
+      "version": "1.4-r0"
+    },
+    {
+      "arch": "x86_64",
+      "file": "zstd-1.6.0-r1.apk",
+      "name": "zstd",
+      "sha256": "6e448afc904dd86c440b260ee295329b66cc168c2d27fb461304a79764f0c5e8",
+      "size": 134189,
+      "version": "1.6.0-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "zstd-dev-1.6.0-r1.apk",
+      "name": "zstd-dev",
+      "sha256": "14732974e0090b51fedb8c6b6bcda40fe5fd644a6350b0a0b36f2fcf9241edaa",
+      "size": 56954,
+      "version": "1.6.0-r1"
+    },
+    {
+      "arch": "x86_64",
+      "file": "zstd-libs-1.6.0-r1.apk",
+      "name": "zstd-libs",
+      "sha256": "6b4ba996d4d41a361bd7d1fd2cd0fedd2436d3cec5fc944d7b489ad7f5621960",
+      "size": 346649,
+      "version": "1.6.0-r1"
+    }
+  ],
+  "base_source_digest": "sha256:1beb0dc0a51de7ff38e3b5274078a2e0b81113ba5c7535e1a03d5913a5edbda3",
+  "before": [
+    {
+      "arch": "x86_64",
+      "name": "alpine-baselayout",
+      "version": "3.7.2-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "alpine-baselayout-data",
+      "version": "3.7.2-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "alpine-keys",
+      "version": "2.6-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "alpine-release",
+      "version": "3.23.5-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "apk-tools",
+      "version": "3.0.6-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "busybox",
+      "version": "1.37.0-r30"
+    },
+    {
+      "arch": "x86_64",
+      "name": "busybox-binsh",
+      "version": "1.37.0-r30"
+    },
+    {
+      "arch": "x86_64",
+      "name": "ca-certificates-bundle",
+      "version": "20260611-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libapk",
+      "version": "3.0.6-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libcrypto3",
+      "version": "3.5.7-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libssl3",
+      "version": "3.5.7-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "musl",
+      "version": "1.2.5-r23"
+    },
+    {
+      "arch": "x86_64",
+      "name": "musl-utils",
+      "version": "1.2.5-r23"
+    },
+    {
+      "arch": "x86_64",
+      "name": "scanelf",
+      "version": "1.3.8-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "ssl_client",
+      "version": "1.37.0-r30"
+    },
+    {
+      "arch": "x86_64",
+      "name": "zlib",
+      "version": "1.3.2-r0"
+    }
+  ],
+  "installed": [
+    {
+      "arch": "x86_64",
+      "name": "acl-libs",
+      "version": "2.3.2-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "alpine-baselayout",
+      "version": "3.7.2-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "alpine-baselayout-data",
+      "version": "3.7.2-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "alpine-keys",
+      "version": "2.6-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "alpine-release",
+      "version": "3.23.5-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "apk-tools",
+      "version": "3.0.6-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "binutils",
+      "version": "2.45.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "brotli",
+      "version": "1.2.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "brotli-dev",
+      "version": "1.2.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "brotli-libs",
+      "version": "1.2.1-r0"
+    },
+    {
+      "arch": "noarch",
+      "name": "bsd-compat-headers",
+      "version": "0.7.2-r6"
+    },
+    {
+      "arch": "noarch",
+      "name": "build-base",
+      "version": "0.5-r3"
+    },
+    {
+      "arch": "x86_64",
+      "name": "busybox",
+      "version": "1.37.0-r31"
+    },
+    {
+      "arch": "noarch",
+      "name": "busybox-binsh",
+      "version": "1.37.0-r31"
+    },
+    {
+      "arch": "x86_64",
+      "name": "bzip2-dev",
+      "version": "1.0.8-r6"
+    },
+    {
+      "arch": "x86_64",
+      "name": "c-ares",
+      "version": "1.34.9-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "c-ares-dev",
+      "version": "1.34.9-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "ca-certificates-bundle",
+      "version": "20260611-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "cargo",
+      "version": "1.91.1-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "cmake",
+      "version": "4.1.3-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "curl-dev",
+      "version": "8.23.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "file",
+      "version": "5.46-r2"
+    },
+    {
+      "arch": "noarch",
+      "name": "fortify-headers",
+      "version": "1.1-r5"
+    },
+    {
+      "arch": "x86_64",
+      "name": "g++",
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "gcc",
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "gmp",
+      "version": "6.3.0-r4"
+    },
+    {
+      "arch": "x86_64",
+      "name": "isl26",
+      "version": "0.26-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "jansson",
+      "version": "2.14.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "json-c",
+      "version": "0.18-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "json-c-dev",
+      "version": "0.18-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libapk",
+      "version": "3.0.6-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libarchive",
+      "version": "3.8.11-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libatomic",
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libbz2",
+      "version": "1.0.8-r6"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libcrypto3",
+      "version": "3.5.10-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libcurl",
+      "version": "8.23.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libedit",
+      "version": "20251016.3.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libedit-dev",
+      "version": "20251016.3.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libexpat",
+      "version": "2.11.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libffi",
+      "version": "3.8.3-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libformw",
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libgcc",
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libgomp",
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libidn2",
+      "version": "2.3.8-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libidn2-dev",
+      "version": "2.3.8-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libmagic",
+      "version": "5.46-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libmenuw",
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libmspack",
+      "version": "0.11_alpha-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libmspack-dev",
+      "version": "0.11_alpha-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libncurses++",
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libncursesw",
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libpanelw",
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libpcre2-16",
+      "version": "10.49-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libpcre2-32",
+      "version": "10.49-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libpsl",
+      "version": "0.21.5-r3"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libpsl-dev",
+      "version": "0.21.5-r3"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libpsl-utils",
+      "version": "0.21.5-r3"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libssl3",
+      "version": "3.5.10-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libstdc++",
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libstdc++-dev",
+      "version": "15.2.0-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libunistring",
+      "version": "1.4.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libuv",
+      "version": "1.52.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libxml2",
+      "version": "2.13.9-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libxml2-dev",
+      "version": "2.13.9-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "libxml2-utils",
+      "version": "2.13.9-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "linux-headers",
+      "version": "6.16.12-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "llvm21-libs",
+      "version": "21.1.2-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "lz4-libs",
+      "version": "1.10.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "make",
+      "version": "4.4.1-r3"
+    },
+    {
+      "arch": "x86_64",
+      "name": "mpc1",
+      "version": "1.3.1-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "mpfr4",
+      "version": "4.2.2-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "musl",
+      "version": "1.2.5-r24"
+    },
+    {
+      "arch": "x86_64",
+      "name": "musl-dev",
+      "version": "1.2.5-r24"
+    },
+    {
+      "arch": "x86_64",
+      "name": "musl-fts",
+      "version": "1.2.7-r7"
+    },
+    {
+      "arch": "x86_64",
+      "name": "musl-fts-dev",
+      "version": "1.2.7-r7"
+    },
+    {
+      "arch": "x86_64",
+      "name": "musl-utils",
+      "version": "1.2.5-r24"
+    },
+    {
+      "arch": "x86_64",
+      "name": "ncurses-dev",
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "noarch",
+      "name": "ncurses-terminfo-base",
+      "version": "6.5_p20251123-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "nghttp2-dev",
+      "version": "1.69.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "nghttp2-libs",
+      "version": "1.69.0-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "openssl-dev",
+      "version": "3.5.10-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "patch",
+      "version": "2.8-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "pcre2",
+      "version": "10.49-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "pcre2-dev",
+      "version": "10.49-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "pkgconf",
+      "version": "2.5.1-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "rhash-libs",
+      "version": "1.4.6-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "rust",
+      "version": "1.91.1-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "samurai",
+      "version": "1.2-r7"
+    },
+    {
+      "arch": "x86_64",
+      "name": "scanelf",
+      "version": "1.3.8-r2"
+    },
+    {
+      "arch": "x86_64",
+      "name": "scudo-malloc",
+      "version": "21.1.2-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "sqlite-libs",
+      "version": "3.53.4-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "ssl_client",
+      "version": "1.37.0-r31"
+    },
+    {
+      "arch": "x86_64",
+      "name": "xz",
+      "version": "5.8.5-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "xz-dev",
+      "version": "5.8.5-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "xz-libs",
+      "version": "5.8.5-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "zlib",
+      "version": "1.4-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "zlib-dev",
+      "version": "1.4-r0"
+    },
+    {
+      "arch": "x86_64",
+      "name": "zstd",
+      "version": "1.6.0-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "zstd-dev",
+      "version": "1.6.0-r1"
+    },
+    {
+      "arch": "x86_64",
+      "name": "zstd-libs",
+      "version": "1.6.0-r1"
+    }
+  ],
+  "installer_sha256": "3dd03b3e5dfd6be3fd09ae0ba9b091626aa7c7cf20e0c853607716a135e444f5",
+  "platform": "linux/amd64",
+  "role": "clamav-builder",
+  "roots": [
+    "build-base=0.5-r3",
+    "busybox-binsh=1.37.0-r31",
+    "busybox=1.37.0-r31",
+    "bzip2-dev=1.0.8-r6",
+    "cargo=1.91.1-r2",
+    "cmake=4.1.3-r0",
+    "curl-dev=8.23.0-r0",
+    "json-c-dev=0.18-r1",
+    "libmspack-dev=0.11_alpha-r1",
+    "libxml2-dev=2.13.9-r2",
+    "linux-headers=6.16.12-r0",
+    "musl-dev=1.2.5-r24",
+    "musl-fts-dev=1.2.7-r7",
+    "musl-utils=1.2.5-r24",
+    "musl=1.2.5-r24",
+    "openssl-dev=3.5.10-r0",
+    "pcre2-dev=10.49-r0",
+    "samurai=1.2-r7",
+    "ssl_client=1.37.0-r31",
+    "zlib-dev=1.4-r0"
+  ],
+  "schema_version": 1,
+  "source": {
+    "file": "clamav-1.4.4.tar.gz",
+    "sha256": "1f3c2401af7b388a13ffed7e6f72b5e70f1bed7c82c34c218379d0ee45595616",
+    "url": "https://www.clamav.net/downloads/production/clamav-1.4.4.tar.gz"
+  },
+  "trusted_keys": [
+    {
+      "name": "alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub",
+      "sha256": "9c102bcc376af1498d549b77bdbfa815ae86faa1d2d82f040e616b18ef2df2d4"
+    },
+    {
+      "name": "alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub",
+      "sha256": "12f899e55a7691225603d6fb3324940fc51cd7f133e7ead788663c2b7eecb00c"
+    },
+    {
+      "name": "alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub",
+      "sha256": "207e4696d3c05f7cb05966aee557307151f1f00217af4143c1bcaf33b8df733f"
+    }
+  ]
+}

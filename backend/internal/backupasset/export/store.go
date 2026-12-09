@@ -88,7 +88,7 @@ func (staging StagingObject) Locator() string { return staging.finalLocator }
 func HasNonLockEntries(config StoreConfig) (result bool, resultErr error) {
 	ownerUID := uint32(os.Geteuid())
 	root := filepath.Clean(config.Root)
-	if !filepath.IsAbs(root) || forbiddenStoreRoot(root) {
+	if !filepath.IsAbs(root) || forbiddenStoreRoot(root) || (root == "/data/.xirang-asset-runtime/export" && root != config.Root) {
 		return false, ErrInvalidStore
 	}
 	directory, identity, err := openExportStoreRootPath(root, false, ownerUID)
@@ -117,10 +117,62 @@ func HasNonLockEntries(config StoreConfig) (result bool, resultErr error) {
 	return false, nil
 }
 
+// ExistingObject identifies an already sealed ciphertext object. This read-only
+// probe is used before a reserved store can be opened or reconciled.
+type ExistingObject struct {
+	Locator string
+	Size    int64
+}
+
+func VerifyExistingObjects(ctx context.Context, config StoreConfig, objects []ExistingObject) (resultErr error) {
+	if len(objects) == 0 {
+		return nil
+	}
+	root := filepath.Clean(config.Root)
+	if ctx == nil || !filepath.IsAbs(root) || forbiddenStoreRoot(root) || root != config.Root {
+		return ErrInvalidStore
+	}
+	ownerUID := uint32(os.Geteuid())
+	directory, identity, err := openExportStoreRootPath(root, false, ownerUID)
+	if err != nil {
+		return ErrInvalidStore
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, exportStoreSystemError("close existing object root probe", directory.Close()))
+	}()
+	probe := &Store{root: root, ownerUID: ownerUID, rootIdentity: identity, directory: directory, openStoreEntryDescriptor: unix.Openat2}
+	for _, object := range objects {
+		if ctx.Err() != nil || !validStoreLocator(object.Locator) || !strings.HasSuffix(object.Locator, ".xre") || object.Size <= 0 {
+			return ErrInvalidStore
+		}
+		if err := verifyExportStoreRootPath(root, directory, identity, ownerUID, true); err != nil {
+			return ErrInvalidStore
+		}
+		entry, found, err := probe.openRegularEntryLocked(object.Locator)
+		if err != nil || !found {
+			return ErrInvalidStore
+		}
+		if entry.stat.Size != object.Size {
+			_ = entry.file.Close()
+			return ErrInvalidStore
+		}
+		info, statErr := entry.file.Stat()
+		identityErr := probe.verifyOpenedEntryLocked(entry)
+		closeErr := entry.file.Close()
+		if statErr != nil || info.Size() != object.Size || identityErr != nil || closeErr != nil {
+			return ErrInvalidStore
+		}
+	}
+	if err := verifyExportStoreRootPath(root, directory, identity, ownerUID, true); err != nil {
+		return ErrInvalidStore
+	}
+	return nil
+}
+
 func OpenStore(config StoreConfig) (result *Store, resultErr error) {
 	ownerUID := uint32(os.Geteuid())
 	root := filepath.Clean(config.Root)
-	if !filepath.IsAbs(root) || forbiddenStoreRoot(root) {
+	if !filepath.IsAbs(root) || forbiddenStoreRoot(root) || (root == "/data/.xirang-asset-runtime/export" && root != config.Root) {
 		return nil, ErrInvalidStore
 	}
 
@@ -1085,6 +1137,9 @@ func validStoreLocator(locator string) bool {
 }
 
 func forbiddenStoreRoot(root string) bool {
+	if root == "/data/.xirang-asset-runtime/export" {
+		return false
+	}
 	if root == string(filepath.Separator) {
 		return true
 	}

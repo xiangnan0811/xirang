@@ -34,18 +34,19 @@ const secretContinuationBatchSize = 100
 const malwareResultMaxBytes = 64 << 10
 
 type processingRuntimeDependencies struct {
-	DB               *gorm.DB
-	Foundation       *backupasset.FoundationService
-	Settings         *settings.Service
-	Keyring          *backupasset.Keyring
-	Lease            *backupasset.LeaseService
-	Source           content.SourceResolver
-	Authorize        processingAssetAuthorizer
-	ValidateRoot     func(context.Context, string) error
-	RevalidateSource processing.ProcessingSourceRevalidator
-	Projection       processing.DerivedProjectionPort
-	Metrics          processing.Metrics
-	Now              func() time.Time
+	DB                           *gorm.DB
+	Foundation                   *backupasset.FoundationService
+	Settings                     *settings.Service
+	Keyring                      *backupasset.Keyring
+	Lease                        *backupasset.LeaseService
+	Source                       content.SourceResolver
+	Authorize                    processingAssetAuthorizer
+	ValidateRoot                 func(context.Context, string) error
+	RevalidateSource             processing.ProcessingSourceRevalidator
+	Projection                   processing.DerivedProjectionPort
+	Metrics                      processing.Metrics
+	Now                          func() time.Time
+	BundledProcessingFingerprint string
 }
 
 type processingAssetAuthorizer interface {
@@ -162,18 +163,27 @@ type ProcessingAdminSummary struct {
 }
 
 type managedProcessingRuntime struct {
-	db               *gorm.DB
-	foundation       *backupasset.FoundationService
-	settings         *settings.Service
-	keyring          *backupasset.Keyring
-	lease            *backupasset.LeaseService
-	source           content.SourceResolver
-	authorize        processingAssetAuthorizer
-	validateRoot     func(context.Context, string) error
-	revalidateSource processing.ProcessingSourceRevalidator
-	projection       processing.DerivedProjectionPort
-	metrics          processing.Metrics
-	now              func() time.Time
+	db                           *gorm.DB
+	foundation                   *backupasset.FoundationService
+	settings                     *settings.Service
+	keyring                      *backupasset.Keyring
+	lease                        *backupasset.LeaseService
+	source                       content.SourceResolver
+	authorize                    processingAssetAuthorizer
+	validateRoot                 func(context.Context, string) error
+	revalidateSource             processing.ProcessingSourceRevalidator
+	projection                   processing.DerivedProjectionPort
+	metrics                      processing.Metrics
+	now                          func() time.Time
+	bundledProcessingFingerprint string
+	bundledStart                 func(backupasset.ProcessingConfig, *processing.WorkerProtocolService)
+	bundledStartOnce             sync.Once
+	bundledResultOnce            sync.Once
+	bundledResult                chan struct{}
+	bundledScanner               atomic.Bool
+	bundledPull                  atomic.Bool
+	wake                         chan struct{}
+	derivedSelectedRoot          string
 
 	coordinator       *processing.Coordinator
 	grants            *processing.GrantService
@@ -265,6 +275,8 @@ func newProcessingRuntime(dependencies processingRuntimeDependencies) (*managedP
 		db: dependencies.DB, foundation: dependencies.Foundation, settings: dependencies.Settings, keyring: dependencies.Keyring,
 		lease: dependencies.Lease, source: dependencies.Source, authorize: dependencies.Authorize, validateRoot: dependencies.ValidateRoot,
 		revalidateSource: dependencies.RevalidateSource, projection: dependencies.Projection, metrics: dependencies.Metrics, now: dependencies.Now,
+		bundledProcessingFingerprint: dependencies.BundledProcessingFingerprint,
+		bundledResult:                make(chan struct{}), wake: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -275,10 +287,14 @@ func (runtime *managedProcessingRuntime) Startup(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	config, err := runtime.foundation.ProcessingConfig()
+	config, err := runtime.ProcessingConfig()
 	if err != nil {
 		return err
 	}
+	return runtime.startupWithConfig(ctx, config)
+}
+
+func (runtime *managedProcessingRuntime) startupWithConfig(ctx context.Context, config backupasset.ProcessingConfig) error {
 	runtime.mu.Lock()
 	runtime.config = config
 	runtime.mu.Unlock()
@@ -286,7 +302,7 @@ func (runtime *managedProcessingRuntime) Startup(ctx context.Context) error {
 		runtime.ready.Store(false)
 		return nil
 	}
-	if !config.LocalWorker.Enabled && !config.RemoteWorker.Enabled {
+	if runtime.bundledProcessingFingerprint == "" && !config.LocalWorker.Enabled && !config.RemoteWorker.Enabled {
 		if err := runtime.initializeControlPlane(config); err != nil {
 			return err
 		}
@@ -297,7 +313,11 @@ func (runtime *managedProcessingRuntime) Startup(ctx context.Context) error {
 		runtime.ready.Store(false)
 		return err
 	}
-	if err := runtime.reconcile(ctx); err != nil {
+	if err := runtime.reconcileExpiredAttempts(ctx); err != nil {
+		runtime.ready.Store(false)
+		return err
+	}
+	if err := runtime.reconcileWithConfig(ctx, config); err != nil {
 		runtime.ready.Store(false)
 		return err
 	}
@@ -312,7 +332,74 @@ func (runtime *managedProcessingRuntime) recoverySecurityReady() bool {
 	runtime.mu.RLock()
 	evidence := runtime.malwareEvidence
 	runtime.mu.RUnlock()
-	return evidence != nil && runtime.ready.Load() && !runtime.stopped.Load()
+	return evidence != nil && runtime.ready.Load() && !runtime.stopped.Load() &&
+		(runtime.bundledProcessingFingerprint == "" || runtime.bundledScanner.Load())
+}
+
+func (runtime *managedProcessingRuntime) prepareBundled(ctx context.Context, config backupasset.ProcessingConfig) error {
+	if runtime == nil || runtime.bundledProcessingFingerprint == "" || !config.Enabled {
+		return nil
+	}
+	if err := runtime.startupWithConfig(ctx, config); err != nil {
+		return err
+	}
+	if runtime.bundledStart == nil {
+		return nil
+	}
+	runtime.bundledStartOnce.Do(func() { runtime.bundledStart(config, runtime.WorkerProtocol()) })
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-runtime.bundledResult:
+	case <-timer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (runtime *managedProcessingRuntime) bundledRegistered(request processing.HandshakeRequest, result processing.HandshakeResult) {
+	ready := false
+	if result.TrustState == "active" && result.HealthState == "ready" && request.InteractiveSlots+request.BackgroundSlots > 0 {
+		pipeline, err := runtime.activePipelineFingerprint(context.Background(), capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1)
+		if err == nil && pipeline != "" {
+			for _, capability := range request.Capabilities {
+				if capability.Capability != capabilityspec.CapabilityMalwareScan || capability.CapabilitySchema != "malware.scan.v1" || capability.OutputProfile != capabilityspec.ProfileSignatureScanV1 || capability.PipelineFingerprint != pipeline || capability.Limits.MaxInputBytes <= 0 {
+					continue
+				}
+				for _, mode := range capability.InputModes {
+					if mode == processing.ProtocolInputSequential || mode == processing.ProtocolInputRange {
+						ready = true
+					}
+				}
+			}
+		}
+	}
+	runtime.bundledScanner.Store(ready)
+	runtime.bundledResultOnce.Do(func() { close(runtime.bundledResult) })
+}
+
+func (runtime *managedProcessingRuntime) bundledClosed() {
+	runtime.bundledScanner.Store(false)
+	runtime.bundledPull.Store(false)
+	runtime.bundledResultOnce.Do(func() { close(runtime.bundledResult) })
+}
+
+func (runtime *managedProcessingRuntime) setBundledPull(ready bool) {
+	if runtime == nil || runtime.bundledProcessingFingerprint == "" {
+		return
+	}
+	runtime.bundledPull.Store(ready)
+	if ready {
+		select {
+		case runtime.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (runtime *managedProcessingRuntime) bundledScannerAvailable() bool {
+	return runtime != nil && (runtime.bundledProcessingFingerprint == "" || runtime.bundledScanner.Load())
 }
 
 func (runtime *managedProcessingRuntime) initializeControlPlane(config backupasset.ProcessingConfig) error {
@@ -343,6 +430,9 @@ func (runtime *managedProcessingRuntime) buildControlPlane(
 			backfill, err := runtime.foundation.ProcessingBackfillConfigTx(ctx, tx)
 			if err != nil {
 				return processing.BackfillPolicy{}, err
+			}
+			if runtime.bundledProcessingFingerprint != "" && !runtime.bundledPull.Load() {
+				backfill.Paused = true
 			}
 			return processingBackfillPolicy(backfill), nil
 		},
@@ -396,6 +486,10 @@ func (runtime *managedProcessingRuntime) malwareSafetyForAsset(
 		asset.ProviderCapabilityRevision <= 0 || asset.SourceFingerprint == "" ||
 		len(asset.SourceFingerprint) > 128 || len(asset.EntryFingerprint) > 128 || asset.Size < 0 {
 		return decision, processing.ErrInvalidContract
+	}
+	if !runtime.bundledScannerAvailable() {
+		decision.Active = true
+		return decision, nil
 	}
 	ctx = nonNilRuntimeContext(ctx)
 	profile, ok := capabilityspec.Lookup(
@@ -476,6 +570,9 @@ func (runtime *managedProcessingRuntime) recoverySecurityObservation(
 		asset.ProviderCapabilityRevision <= 0 || asset.SourceFingerprint == "" ||
 		asset.EntryFingerprint == "" || asset.Size < 0 {
 		return managedProcessingRecoverySecurityObservation{}, fmt.Errorf("%w: invalid Recovery security observation", backupasset.ErrCapabilityUnavailable)
+	}
+	if !runtime.bundledScannerAvailable() {
+		return managedProcessingRecoverySecurityObservation{}, fmt.Errorf("%w: live scanner unavailable", backupasset.ErrCapabilityUnavailable)
 	}
 	profile, ok := capabilityspec.Lookup(capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1, false)
 	if !ok {
@@ -703,6 +800,10 @@ func (runtime *managedProcessingRuntime) scheduleSecretContinuations(ctx context
 		coordinator = runtime.coordinator
 		runtime.mu.Unlock()
 	}
+	return runtime.scheduleSecretContinuationsWithConfig(ctx, enabled, coordinator)
+}
+
+func (runtime *managedProcessingRuntime) scheduleSecretContinuationsWithConfig(ctx context.Context, enabled bool, coordinator *processing.Coordinator) (int, error) {
 	if !enabled {
 		return 0, nil
 	}
@@ -919,6 +1020,7 @@ func (runtime *managedProcessingRuntime) initialize(ctx context.Context, config 
 	runtime.grants = grants
 	runtime.attemptBroker = attemptBroker
 	runtime.store = store
+	runtime.derivedSelectedRoot = config.DerivedStore.Root
 	runtime.lifecycle = lifecycle
 	runtime.malwareEvidence = lifecycle
 	runtime.malwareWork = coordinator
@@ -981,7 +1083,7 @@ func (runtime *managedProcessingRuntime) activePublicationIdentityTx(
 	if runtime == nil || tx == nil || capability == "" || outputProfile == "" {
 		return processing.ActivePublicationIdentity{}, processing.ErrProtocolUnavailable
 	}
-	fingerprint, err := activeUpdaterFingerprintDB(nonNilRuntimeContext(ctx), tx, true)
+	fingerprint, err := runtime.activeProcessingFingerprintTx(nonNilRuntimeContext(ctx), tx, true)
 	if err != nil {
 		return processing.ActivePublicationIdentity{}, err
 	}
@@ -1261,6 +1363,11 @@ func (runtime *managedProcessingRuntime) ProcessingUpdaterStatus(ctx context.Con
 		return ProcessingUpdaterStatus{}, processing.ErrProcessingDisabled
 	}
 	result := ProcessingUpdaterStatus{SchemaVersion: 1, Enabled: config.Updater.Enabled, OnlineEnabled: config.Updater.OnlineEnabled}
+	if runtime.bundledProcessingFingerprint != "" {
+		result.Enabled = false
+		result.OnlineEnabled = false
+		return result, nil
+	}
 	var row model.BackupAssetUpdaterMetadata
 	query := runtime.db.WithContext(nonNilRuntimeContext(ctx)).Where("state = ?", "active").Order("updated_at DESC").Limit(1).Find(&row)
 	if query.Error != nil {
@@ -1349,8 +1456,7 @@ func (runtime *managedProcessingRuntime) UpdateProcessingBackfillPolicy(
 }
 
 func (runtime *managedProcessingRuntime) RequestProcessingUpdaterScan(context.Context) error {
-	config, err := runtime.ProcessingConfig()
-	if err != nil || !config.Enabled || !config.Updater.Enabled {
+	if !runtime.updaterEnabled() {
 		return processing.ErrProcessingDisabled
 	}
 	runtime.updaterMu.Lock()
@@ -1366,8 +1472,7 @@ func (runtime *managedProcessingRuntime) ActivateProcessingUpdaterCandidate(
 	if backupasset.ValidateOpaqueID(request.CandidateID) != nil {
 		return processing.ErrInvalidContract
 	}
-	config, err := runtime.ProcessingConfig()
-	if err != nil || !config.Enabled || !config.Updater.Enabled {
+	if !runtime.updaterEnabled() {
 		return processing.ErrProcessingDisabled
 	}
 	var candidate model.BackupAssetUpdaterMetadata
@@ -1659,6 +1764,9 @@ func (runtime *managedProcessingRuntime) ReportUpdaterActivation(
 }
 
 func (runtime *managedProcessingRuntime) updaterEnabled() bool {
+	if runtime == nil || runtime.bundledProcessingFingerprint != "" {
+		return false
+	}
 	config, err := runtime.ProcessingConfig()
 	return err == nil && config.Enabled && config.Updater.Enabled
 }
@@ -1667,7 +1775,22 @@ func (runtime *managedProcessingRuntime) activeUpdaterFingerprint(ctx context.Co
 	if runtime == nil {
 		return "", processing.ErrProtocolUnavailable
 	}
+	if runtime.bundledProcessingFingerprint != "" {
+		return runtime.bundledProcessingFingerprint, nil
+	}
 	return activeUpdaterFingerprintDB(nonNilRuntimeContext(ctx), runtime.db, false)
+}
+
+// activeProcessingFingerprintTx preserves the updater row lock in legacy mode.
+// Bundled metadata is immutable for the lifetime of this runtime.
+func (runtime *managedProcessingRuntime) activeProcessingFingerprintTx(ctx context.Context, tx *gorm.DB, lock bool) (string, error) {
+	if runtime == nil || tx == nil {
+		return "", processing.ErrProtocolUnavailable
+	}
+	if runtime.bundledProcessingFingerprint != "" {
+		return runtime.bundledProcessingFingerprint, nil
+	}
+	return activeUpdaterFingerprintDB(ctx, tx, lock)
 }
 
 func activeUpdaterFingerprintDB(ctx context.Context, db *gorm.DB, lock bool) (string, error) {
@@ -1920,7 +2043,7 @@ func (runtime *managedProcessingRuntime) AdminSummary(ctx context.Context) (Proc
 	runtime.mu.RUnlock()
 	if config.QueueMax == 0 {
 		var err error
-		config, err = runtime.foundation.ProcessingConfig()
+		config, err = runtime.ProcessingConfig()
 		if err != nil {
 			return ProcessingAdminSummary{}, err
 		}
@@ -1931,7 +2054,7 @@ func (runtime *managedProcessingRuntime) AdminSummary(ctx context.Context) (Proc
 	}
 	summary := ProcessingAdminSummary{
 		SchemaVersion: 1, BackfillPolicy: backfillPolicy,
-		Configured:   config.LocalWorker.Enabled || config.RemoteWorker.Enabled,
+		Configured:   runtime.bundledProcessingFingerprint != "" || config.LocalWorker.Enabled || config.RemoteWorker.Enabled,
 		LocalEnabled: config.LocalWorker.Enabled, RemoteEnabled: config.RemoteWorker.Enabled,
 		Slots:        ProcessingSlotSummary{InteractiveTotal: config.InteractiveSlots, BackgroundTotal: config.BackgroundSlots},
 		Queue:        ProcessingQueueSummary{ByState: make(map[string]int64), ByPriority: make(map[string]int64)},
@@ -2077,6 +2200,44 @@ func (runtime *managedProcessingRuntime) loadDerivedSummary(ctx context.Context,
 }
 
 func (runtime *managedProcessingRuntime) reconcile(ctx context.Context) error {
+	config, err := runtime.ProcessingConfig()
+	if err != nil {
+		return err
+	}
+	runtime.mu.Lock()
+	runtime.config = config
+	runtime.mu.Unlock()
+	return runtime.reconcileWithConfig(ctx, config)
+}
+
+func (runtime *managedProcessingRuntime) reconcileExpiredAttempts(ctx context.Context) error {
+	runtime.mu.RLock()
+	reconciler := runtime.reconciler
+	runtime.mu.RUnlock()
+	if reconciler == nil {
+		return nil
+	}
+	result, err := reconciler.Reconcile(ctx)
+	for range result.ExpiredAttempts {
+		runtime.metrics.ObserveLeaseLoss()
+	}
+	return err
+}
+
+func (runtime *managedProcessingRuntime) reconcileTick(ctx context.Context) error {
+	if err := runtime.reconcileExpiredAttempts(ctx); err != nil {
+		return err
+	}
+	if !runtime.ready.Load() || (runtime.bundledProcessingFingerprint != "" && !runtime.bundledPull.Load()) {
+		return nil
+	}
+	return runtime.reconcile(ctx)
+}
+
+func (runtime *managedProcessingRuntime) reconcileWithConfig(ctx context.Context, config backupasset.ProcessingConfig) error {
+	if !config.Enabled {
+		return nil
+	}
 	runtime.mu.RLock()
 	reconciler := runtime.reconciler
 	derivedReconciler := runtime.derivedReconciler
@@ -2086,7 +2247,10 @@ func (runtime *managedProcessingRuntime) reconcile(ctx context.Context) error {
 	if err := runtime.reconcileActivePipelines(ctx); err != nil {
 		return err
 	}
-	if _, err := runtime.scheduleSecretContinuations(ctx); err != nil {
+	runtime.mu.RLock()
+	coordinator := runtime.coordinator
+	runtime.mu.RUnlock()
+	if _, err := runtime.scheduleSecretContinuationsWithConfig(ctx, config.SecretClassify, coordinator); err != nil {
 		return err
 	}
 	if reconciler == nil {
@@ -2096,13 +2260,6 @@ func (runtime *managedProcessingRuntime) reconcile(ctx context.Context) error {
 		if _, err := sink.ReconcilePendingProjections(ctx, projectionBatchSize); err != nil {
 			return err
 		}
-	}
-	reconcileResult, err := reconciler.Reconcile(ctx)
-	if err != nil {
-		return err
-	}
-	for index := 0; index < reconcileResult.ExpiredAttempts; index++ {
-		runtime.metrics.ObserveLeaseLoss()
 	}
 	if _, err := reconciler.PromoteRetries(ctx); err != nil {
 		return err
@@ -2246,7 +2403,7 @@ func (runtime *managedProcessingRuntime) publishMetrics(ctx context.Context) {
 }
 
 func (runtime *managedProcessingRuntime) Run(ctx context.Context) {
-	if runtime == nil || !runtime.ready.Load() || runtime.stopped.Load() {
+	if runtime == nil || runtime.stopped.Load() {
 		return
 	}
 	if ctx == nil {
@@ -2282,8 +2439,10 @@ func (runtime *managedProcessingRuntime) Run(ctx context.Context) {
 		select {
 		case <-runCtx.Done():
 			return
+		case <-runtime.wake:
+			_ = runtime.reconcileTick(runCtx)
 		case <-ticker.C:
-			_ = runtime.reconcile(runCtx)
+			_ = runtime.reconcileTick(runCtx)
 		}
 	}
 }

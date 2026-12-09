@@ -628,6 +628,17 @@ def reject_direct_apk_commands(text):
     require(not re.search(r"(?<![A-Za-z0-9_.-])apk(?:\.static)?(?=$|[^A-Za-z0-9_./-])", instructions), "Dockerfile contains a direct APK command outside the offline installer")
 
 
+def verify_bundled_consumer(text):
+    instruction = ('RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs \\\n'
+                   '    --mount=from=worker-runtime-inputs,source=/inputs,target=/worker-inputs \\\n'
+                   '    --mount=type=bind,source=scripts/install-bundled-worker-inputs.sh,target=/tmp/install-bundled-worker-inputs.sh \\\n'
+                   '    sh /tmp/install-bundled-worker-inputs.sh "$TARGETARCH" /core-inputs /worker-inputs')
+    helper = ROOT / "scripts/install-bundled-worker-inputs.sh"
+    require(helper.is_file() and not helper.is_symlink(), "missing bundled Worker input helper")
+    require(re.search(r"^" + re.escape(instruction) + r"$", text, re.M) is not None, "Dockerfile does not replay the locked bundled Worker inputs offline")
+
+
+
 def verify_clamav_consumer(text, lock, *, required=False):
     instructions = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     used = "clamav-builder" in instructions
@@ -649,13 +660,14 @@ def verify(args):
         require(WORKER_PROJECTION.read_bytes() == projection_bytes(lock), "Worker embedded inputs differ from the canonical lock projection")
         core = (ROOT / "deploy/allinone/Dockerfile").read_text()
         worker = (ROOT / "deploy/worker/Dockerfile").read_text()
-        for text, required_bases, required_roles in ((core, ("node", "go", "nginx"), ("cgo-builder", "supercronic-builder", "core-runtime")), (worker, ("go", "alpine"), ("cgo-builder", "worker-runtime"))):
+        for text, required_bases, required_roles in ((core, ("node", "go", "nginx"), ("cgo-builder", "supercronic-builder", "core-runtime", "worker-runtime")), (worker, ("go", "alpine"), ("cgo-builder", "worker-runtime"))):
             verify_clamav_consumer(text, lock, required=text is core)
             for key in required_bases:
                 require(re.search(r"^FROM " + re.escape(lock["bases"][key]["ref"]) + r"(?:\s|$)", text, re.M), f"Dockerfile does not consume retained {key} base")
             for role in required_roles:
                 require(re.search(r"^FROM " + re.escape(lock["profiles"][role]["ref"]) + r" AS " + re.escape(role + "-inputs") + r"$", text, re.M), f"Dockerfile does not consume locked {role} input")
             reject_direct_apk_commands(text)
+        verify_bundled_consumer(core)
     print("Build input lock, full transaction manifests and consumer identities verified")
 
 

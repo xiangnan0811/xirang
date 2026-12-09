@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -2010,6 +2011,9 @@ func (runtime *managedExportRuntime) startDisabledMaintenance(ctx context.Contex
 	if err := runtime.validateRoot(ctx, config.Root); err != nil {
 		return fmt.Errorf("validate Export root for disabled maintenance: %w", err)
 	}
+	if err := runtime.validateReservedExportRoot(ctx, config.Root); err != nil {
+		return err
+	}
 	store, err := assetexport.OpenStore(assetexport.StoreConfig{Root: config.Root})
 	if err != nil {
 		return err
@@ -2064,6 +2068,9 @@ func (runtime *managedExportRuntime) startWithConfig(ctx context.Context, config
 	}
 	if err := runtime.validateRoot(ctx, config.Root); err != nil {
 		return fmt.Errorf("validate Export root: %w", err)
+	}
+	if err := runtime.validateReservedExportRoot(ctx, config.Root); err != nil {
+		return err
 	}
 	if err := runtime.prepareExportStoreKeyring(ctx, config); err != nil {
 		return err
@@ -2346,6 +2353,9 @@ func (runtime *managedExportRuntime) invalidateUnreadableExportKeys(
 	}
 	if len(unreadableVersions) == 0 {
 		return false, nil
+	}
+	if err := runtime.validateReservedExportRoot(ctx, config.Root); err != nil {
+		return true, err
 	}
 
 	store, err := assetexport.OpenStore(assetexport.StoreConfig{Root: config.Root})
@@ -2780,11 +2790,68 @@ func (runtime *managedExportRuntime) PrepareSchemaDown(ctx context.Context, down
 	if err := runtime.validateRoot(ctx, root); err != nil {
 		return fmt.Errorf("validate Export root for schema down: %w", err)
 	}
+	if err := runtime.validateReservedExportRoot(ctx, root); err != nil {
+		return err
+	}
 	store, err := assetexport.OpenStore(assetexport.StoreConfig{Root: root})
 	if err != nil {
 		return err
 	}
 	return errors.Join(store.PrepareSchemaDown(down), store.Close())
+}
+
+func (runtime *managedExportRuntime) validateReservedExportRoot(ctx context.Context, root string) error {
+	if root != "/data/.xirang-asset-runtime/export" {
+		return nil
+	}
+	return validateReservedExportContents(ctx, runtime.db, root)
+}
+
+func validateReservedExportContents(ctx context.Context, db *gorm.DB, root string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return assetexport.ErrInvalidStore
+	}
+	if err == nil {
+		info, statErr := os.Lstat(root)
+		if statErr != nil || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+			return assetexport.ErrInvalidStore
+		}
+	}
+	lockFound := false
+	for _, entry := range entries {
+		info, err := os.Lstat(filepath.Join(root, entry.Name()))
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+			return assetexport.ErrInvalidStore
+		}
+		if entry.Name() == ".xirang-export.lock" {
+			lockFound = true
+			continue
+		}
+		extension := filepath.Ext(entry.Name())
+		if (extension != ".xre" && extension != ".xrs") || backupasset.ValidateOpaqueID(strings.TrimSuffix(entry.Name(), extension)) != nil {
+			return assetexport.ErrInvalidStore
+		}
+	}
+	if len(entries) != 0 && !lockFound {
+		return assetexport.ErrInvalidStore
+	}
+	var artifacts []model.BackupAssetExportArtifact
+	if err := db.WithContext(ctx).Select("locator", "ciphertext_size").
+		Where("state IN ?", []string{"sealed", "ready"}).Find(&artifacts).Error; err != nil {
+		return assetexport.ErrInvalidStore
+	}
+	if len(artifacts) != 0 && !lockFound {
+		return assetexport.ErrInvalidStore
+	}
+	objects := make([]assetexport.ExistingObject, 0, len(artifacts))
+	for _, artifact := range artifacts {
+		objects = append(objects, assetexport.ExistingObject{Locator: artifact.Locator, Size: artifact.CiphertextSize})
+	}
+	if err := assetexport.VerifyExistingObjects(ctx, assetexport.StoreConfig{Root: root}, objects); err != nil {
+		return assetexport.ErrInvalidStore
+	}
+	return nil
 }
 
 func (runtime *managedExportRuntime) pinStartupRoot(config backupasset.ExportConfig) backupasset.ExportConfig {
