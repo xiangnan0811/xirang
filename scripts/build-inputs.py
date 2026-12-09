@@ -29,8 +29,10 @@ CAPTURE = ROOT / "scripts/capture-apk-inputs.sh"
 WORKER_PROJECTION = ROOT / "backend/internal/backupasset/processing/capabilities/production_apk_inputs.json"
 REGISTRY = "docker.io/linnea7171/xirang"
 ARCHES = {"amd64": "x86_64", "arm64": "aarch64"}
-ROLES = ("cgo-builder", "supercronic-builder", "core-runtime", "worker-runtime")
-BASES = {"cgo-builder": "go", "supercronic-builder": "go", "core-runtime": "nginx", "worker-runtime": "alpine"}
+LEGACY_ROLES = ("cgo-builder", "supercronic-builder", "core-runtime", "worker-runtime")
+ROLES = (*LEGACY_ROLES, "clamav-builder")
+BASES = {"cgo-builder": "go", "supercronic-builder": "go", "core-runtime": "nginx", "worker-runtime": "alpine", "clamav-builder": "alpine"}
+CLAMAV_SOURCE = {"file": "clamav-1.4.4.tar.gz", "url": "https://www.clamav.net/downloads/production/clamav-1.4.4.tar.gz", "sha256": "1f3c2401af7b388a13ffed7e6f72b5e70f1bed7c82c34c218379d0ee45595616"}
 WORKER_ROLES = ("cgo-builder", "worker-runtime")
 HEX = re.compile(r"[a-f0-9]{64}\Z")
 PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9+_.-]*)=([A-Za-z0-9][A-Za-z0-9+_.~-]*)\Z")
@@ -118,15 +120,18 @@ def validate_spec(value):
         name, _ = pinned_ref(ref)
         expected = {"go": "golang:", "node": "node:", "nginx": "nginx:", "alpine": "alpine:"}[key]
         require(name.startswith(expected), f"unexpected upstream base for {key}")
-    require(set(value["profiles"]) == set(ROLES), "incomplete input roles")
+    require(set(value["profiles"]) in (set(LEGACY_ROLES), set(ROLES)), "incomplete input roles")
     for role, profile in value["profiles"].items():
-        require(set(profile) == {"base", "roots"} and profile["base"] == BASES[role], "invalid role base mapping")
+        fields = {"base", "roots", "source"} if role == "clamav-builder" else {"base", "roots"}
+        require(set(profile) == fields and profile["base"] == BASES[role], "invalid role base mapping")
         validate_roots(profile["roots"])
+        if role == "clamav-builder":
+            require(profile["source"] == CLAMAV_SOURCE, "invalid ClamAV source identity")
     return value
 
 
-def load_spec():
-    return validate_spec(read_json(SPEC))
+def load_spec(path=SPEC):
+    return validate_spec(read_json(path))
 
 
 def platform_record(value):
@@ -146,6 +151,9 @@ def inventory(path):
 
 def validate_manifest(value, role=None, arch=None):
     fields = {"schema_version", "role", "platform", "alpine_arch", "base_source_digest", "apk_tools", "roots", "installer_sha256", "before", "installed", "apks", "trusted_keys"}
+    if value.get("role") == "clamav-builder":
+        fields.add("source")
+        require(value.get("source") == CLAMAV_SOURCE, "invalid ClamAV source identity")
     require(set(value) == fields and value["schema_version"] == 1, "invalid package manifest schema")
     require(value["role"] in ROLES and (role is None or role == value["role"]), "manifest role mismatch")
     require(value["platform"] in ("linux/amd64", "linux/arm64"), "unsupported manifest platform")
@@ -287,7 +295,27 @@ def snapshot_manifest(directory, role, arch, source_digest):
     for path in sorted((directory / "apks").iterdir()):
         require(path.is_file() and not path.is_symlink() and path.name in filenames, "unexpected downloaded APK")
         apks.append({"file": path.name, **filenames[path.name], "size": path.stat().st_size, "sha256": sha(path.read_bytes())})
-    return validate_manifest({"schema_version": 1, "role": role, "platform": f"linux/{arch}", "alpine_arch": (directory / "alpine-arch.txt").read_text().strip(), "base_source_digest": source_digest, "apk_tools": (directory / "apk-tools.txt").read_text().strip(), "roots": (directory / "roots.txt").read_text().splitlines(), "installer_sha256": sha(INSTALLER.read_bytes()), "before": inventory(directory / "before.tsv"), "installed": installed, "apks": apks, "trusted_keys": [{"name": p.name, "sha256": sha(p.read_bytes())} for p in sorted((directory / "evidence/trusted-keys").iterdir()) if p.is_file()]}, role, arch)
+    manifest = {"schema_version": 1, "role": role, "platform": f"linux/{arch}", "alpine_arch": (directory / "alpine-arch.txt").read_text().strip(), "base_source_digest": source_digest, "apk_tools": (directory / "apk-tools.txt").read_text().strip(), "roots": (directory / "roots.txt").read_text().splitlines(), "installer_sha256": sha(INSTALLER.read_bytes()), "before": inventory(directory / "before.tsv"), "installed": installed, "apks": apks, "trusted_keys": [{"name": p.name, "sha256": sha(p.read_bytes())} for p in sorted((directory / "evidence/trusted-keys").iterdir()) if p.is_file()]}
+    if role == "clamav-builder":
+        manifest["source"] = CLAMAV_SOURCE.copy()
+    return validate_manifest(manifest, role, arch)
+
+
+def verify_source(directory, manifest):
+    if manifest["role"] != "clamav-builder":
+        return
+    source = manifest["source"]
+    path = directory / "source" / source["file"]
+    require(path.is_file() and not path.is_symlink() and sha(path.read_bytes()) == source["sha256"], "retained ClamAV source bytes mismatch")
+
+
+def capture_source(directory, source):
+    require(source == CLAMAV_SOURCE, "invalid ClamAV source identity")
+    target = directory / "source" / source["file"]
+    target.parent.mkdir()
+    with urllib.request.urlopen(source["url"], timeout=120) as response, target.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    require(sha(target.read_bytes()) == source["sha256"], "downloaded ClamAV source bytes mismatch")
 
 
 def prepare_snapshot(directory, manifest):
@@ -317,6 +345,7 @@ def verify_snapshot(directory, profile, role, arch):
     require(sha(canonical(manifest)) == profile["manifest_sha256"], "snapshot manifest changed after replay")
     require(snapshot_payload_digest(directory) == profile["payload_sha256"], "snapshot bytes changed after replay")
     require((directory / "install.sh").read_bytes() == INSTALLER.read_bytes(), "snapshot installer mismatch")
+    verify_source(directory, manifest)
     require(sorted(p.name for p in (directory / "apks").iterdir()) == [x["file"] for x in manifest["apks"]], "snapshot has missing or additional APKs")
     for package in manifest["apks"]:
         path = directory / "apks" / package["file"]
@@ -376,6 +405,7 @@ def replay_failure_cases(directory, role, arch, base_ref):
 
 def capture_inputs(args):
     spec = load_spec()
+    require(set(spec["profiles"]) == set(ROLES), "new capture requires all input roles")
     require(args.arch in ARCHES, "unsupported architecture")
     native = run(["docker", "info", "--format", "{{.Architecture}}"], capture=True)
     require(native in (args.arch, ARCHES[args.arch]), "capture must run on the target native architecture")
@@ -398,6 +428,8 @@ def capture_inputs(args):
         directory = output / "snapshots" / role
         directory.mkdir(parents=True)
         run(["docker", "run", "--rm", "--platform", f"linux/{args.arch}", "--env", f"INPUT_UID={os.getuid()}", "--env", f"INPUT_GID={os.getgid()}", "--mount", f"type=bind,src={directory},dst=/output", "--mount", f"type=bind,src={CAPTURE},dst=/capture.sh,readonly", "--mount", f"type=bind,src={INSTALLER},dst=/input-install.sh,readonly", base["source_platform_ref"], "sh", "/capture.sh", *profile["roots"]])
+        if role == "clamav-builder":
+            capture_source(directory, profile["source"])
         manifest = snapshot_manifest(directory, role, args.arch, base["digest"])
         payload_sha256 = prepare_snapshot(directory, manifest)
         replay(directory, role, args.arch, base["source_platform_ref"])
@@ -464,11 +496,12 @@ def publish_platform(args):
         with tempfile.TemporaryDirectory(prefix="xirang-input-carrier-") as temp:
             dockerfile = Path(temp) / "Dockerfile"
             labels = {"role": role, "manifest-sha256": profile["manifest_sha256"], "payload-sha256": profile["payload_sha256"]}
-            require({p.name for p in directory.iterdir() if p.is_dir()} == {"apks", "evidence"}, "unexpected archive directory")
+            directories = {"apks", "evidence", "source"} if role == "clamav-builder" else {"apks", "evidence"}
+            require({p.name for p in directory.iterdir() if p.is_dir()} == directories, "unexpected archive directory")
             metadata_files = sorted(p.name for p in directory.iterdir() if p.is_file())
-            # Keep large APK bytes in their own layer. Fresh signed repository
-            # indices and review metadata then reuse unchanged package blobs.
-            dockerfile.write_text("FROM scratch\nCOPY apks/ /inputs/apks/\nCOPY evidence/ /inputs/evidence/\nCOPY " + json.dumps(metadata_files + ["/inputs/"]) + "\nLABEL org.opencontainers.image.source=\"https://github.com/xiangnan0811/xirang\"\n" + "".join(f'LABEL io.xirang.build-inputs.{key}="{value}"\n' for key, value in labels.items()))
+            # Keep large APK and source bytes in separate reusable layers.
+            source_copy = "COPY source/ /inputs/source/\n" if role == "clamav-builder" else ""
+            dockerfile.write_text("FROM scratch\nCOPY apks/ /inputs/apks/\nCOPY evidence/ /inputs/evidence/\n" + source_copy + "COPY " + json.dumps(metadata_files + ["/inputs/"]) + "\nLABEL org.opencontainers.image.source=\"https://github.com/xiangnan0811/xirang\"\n" + "".join(f'LABEL io.xirang.build-inputs.{key}="{value}"\n' for key, value in labels.items()))
             build = ["docker", "buildx", "build", "--no-cache", "--platform", f"linux/{arch}", "--output", "type=docker,rewrite-timestamp=true", "--provenance=false", "--build-arg", "SOURCE_DATE_EPOCH=0", "-f", dockerfile, "-t", tag, directory]
             run(build)
             image_id = run(["docker", "image", "inspect", "--format", "{{.Id}}", tag], capture=True)
@@ -546,9 +579,14 @@ def assemble(args):
 def validate_lock(lock, manifests, spec=None):
     require(set(lock) == {"schema_version", "registry", "spec_sha256", "bases", "profiles"} and lock["schema_version"] == 1 and lock["registry"] == REGISTRY, "invalid input lock schema")
     require(digest(lock["spec_sha256"]), "invalid spec identity")
+    roles = set(lock["profiles"])
+    require(roles in (set(LEGACY_ROLES), set(ROLES)), "incomplete input lock")
     if spec is not None:
-        require(lock["spec_sha256"] == sha(canonical(spec)), "input requirements changed without a new verified snapshot")
-    require(set(lock["bases"]) == {"go", "node", "nginx", "alpine"} and set(lock["profiles"]) == set(ROLES), "incomplete input lock")
+        lock_spec = spec
+        if roles == set(LEGACY_ROLES):
+            lock_spec = {**spec, "profiles": {role: spec["profiles"][role] for role in LEGACY_ROLES}}
+        require(lock["spec_sha256"] == sha(canonical(lock_spec)), "input requirements changed without a new verified snapshot")
+    require(set(lock["bases"]) == {"go", "node", "nginx", "alpine"}, "incomplete input lock")
     for key, base in lock["bases"].items():
         require(set(base) == {"source", "source_index", "ref", "platforms"}, "unknown base lock field")
         _, expected = pinned_ref(base["source"])
@@ -560,7 +598,10 @@ def validate_lock(lock, manifests, spec=None):
         if spec is not None:
             require(base["source"] == spec["bases"][key], "base specification drift")
     for role, profile in lock["profiles"].items():
-        require(set(profile) == {"base", "roots", "ref", "platforms"} and profile["base"] == BASES[role], "invalid profile lock")
+        fields = {"base", "roots", "ref", "platforms", "source"} if role == "clamav-builder" else {"base", "roots", "ref", "platforms"}
+        require(set(profile) == fields and profile["base"] == BASES[role], "invalid profile lock")
+        if role == "clamav-builder":
+            require(profile["source"] == CLAMAV_SOURCE, "invalid ClamAV source identity")
         validate_roots(profile["roots"])
         retained_ref(profile["ref"])
         platform_record(profile["platforms"])
@@ -573,6 +614,8 @@ def validate_lock(lock, manifests, spec=None):
             manifest = validate_manifest(read_json(manifests / manifest_name(role, arch)), role, arch)
             require(sha(canonical(manifest)) == entry["manifest_sha256"], "input manifest digest mismatch")
             require(manifest["roots"] == profile["roots"] and manifest["base_source_digest"] == lock["bases"][BASES[role]]["platforms"][f"linux/{arch}"]["digest"], "manifest source binding mismatch")
+            if role == "clamav-builder":
+                require(manifest["source"] == profile["source"], "manifest source identity mismatch")
             require(manifest["installer_sha256"] == sha(INSTALLER.read_bytes()), "installer changed without capturing and validating new inputs")
             require(type(entry["package_count"]) is int and entry["package_count"] == len(manifest["apks"]) and type(entry["compressed_apk_bytes"]) is int and entry["compressed_apk_bytes"] == sum(x["size"] for x in manifest["apks"]), "snapshot size accounting mismatch")
     return lock
@@ -585,14 +628,29 @@ def reject_direct_apk_commands(text):
     require(not re.search(r"(?<![A-Za-z0-9_.-])apk(?:\.static)?(?=$|[^A-Za-z0-9_./-])", instructions), "Dockerfile contains a direct APK command outside the offline installer")
 
 
+def verify_clamav_consumer(text, lock, *, required=False):
+    instructions = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    used = "clamav-builder" in instructions
+    if required and "clamav-builder" in lock["profiles"]:
+        require(used, "Dockerfile omits locked clamav-builder input")
+    if used:
+        require("clamav-builder" in lock["profiles"], "Dockerfile consumes an unlocked clamav-builder input")
+        profile = lock["profiles"]["clamav-builder"]
+        require(re.search(r"^FROM " + re.escape(profile["ref"]) + r" AS clamav-builder-inputs$", instructions, re.M), "Dockerfile does not consume locked clamav-builder input")
+        normalized = re.sub(r"\\\s*\n\s*", " ", instructions)
+        replay = 'RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs,target=/build-inputs sh /build-inputs/install.sh clamav-builder "$TARGETARCH" -- ' + " ".join(profile["roots"])
+        require(re.search(r"^" + re.escape(replay) + r"(?:\s|$)", normalized, re.M), "Dockerfile does not replay locked clamav-builder roots offline")
+
+
 def verify(args):
     lock_path = args.lock.resolve()
-    lock = validate_lock(read_json(lock_path), lock_path.parent / "manifests", load_spec())
+    lock = validate_lock(read_json(lock_path), lock_path.parent / "manifests", load_spec(args.spec))
     if not args.candidate:
         require(WORKER_PROJECTION.read_bytes() == projection_bytes(lock), "Worker embedded inputs differ from the canonical lock projection")
         core = (ROOT / "deploy/allinone/Dockerfile").read_text()
         worker = (ROOT / "deploy/worker/Dockerfile").read_text()
         for text, required_bases, required_roles in ((core, ("node", "go", "nginx"), ("cgo-builder", "supercronic-builder", "core-runtime")), (worker, ("go", "alpine"), ("cgo-builder", "worker-runtime"))):
+            verify_clamav_consumer(text, lock, required=text is core)
             for key in required_bases:
                 require(re.search(r"^FROM " + re.escape(lock["bases"][key]["ref"]) + r"(?:\s|$)", text, re.M), f"Dockerfile does not consume retained {key} base")
             for role in required_roles:
@@ -618,7 +676,7 @@ def adopt(args):
                 for key, value in previous[category].items():
                     text = re.sub(r"(?m)^FROM " + re.escape(value["ref"]) + r"(?=\s|$)", "FROM " + lock[category][key]["ref"], text)
         replacements.append((path, text))
-    for role in ROLES:
+    for role in lock["profiles"]:
         for arch in ARCHES:
             source = directory / "manifests" / manifest_name(role, arch)
             target = LOCK.parent / "manifests" / source.name
@@ -632,7 +690,7 @@ def adopt(args):
 
 
 def audit(args):
-    lock = validate_lock(read_json(args.lock), args.lock.parent / "manifests", load_spec())
+    lock = validate_lock(read_json(args.lock), args.lock.parent / "manifests", load_spec(args.spec))
     require(args.arch in ARCHES, "unsupported architecture")
     native = run(["docker", "info", "--format", "{{.Architecture}}"], capture=True)
     require(native in (args.arch, ARCHES[args.arch]), "audit must run on the target native architecture")
@@ -658,6 +716,7 @@ def audit(args):
             run(["docker", "rm", container])
         manifest = validate_manifest(read_json(directory / "manifest.json"), role, args.arch)
         require(sha(canonical(manifest)) == entry["manifest_sha256"], "retained archive contains a different package manifest")
+        verify_source(directory, manifest)
         base_digest = lock["bases"][BASES[role]]["platforms"][f"linux/{args.arch}"]["digest"]
         replay(directory, role, args.arch, REGISTRY + "@" + base_digest)
     print(f"Retained {args.arch} inputs passed fresh offline replay")
@@ -703,6 +762,8 @@ def main():
             child.add_argument("--input-dir", type=Path, required=True)
         if command in ("verify", "audit", "report"):
             child.add_argument("--lock", type=Path, default=LOCK)
+        if command in ("verify", "audit"):
+            child.add_argument("--spec", type=Path, default=SPEC)
         if command == "verify":
             child.add_argument("--candidate", action="store_true")
         if command == "adopt":

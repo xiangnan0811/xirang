@@ -34,11 +34,13 @@ def example_manifest(role="cgo-builder", arch="amd64"):
 
 
 class InputManifestTests(unittest.TestCase):
-    def test_real_spec_has_four_separate_roles_and_two_builder_consumers(self):
+    def test_real_spec_has_five_roles_and_retained_alpine_builder(self):
         spec = bi.load_spec()
         self.assertEqual(set(spec["profiles"]), set(bi.ROLES))
         self.assertEqual(spec["profiles"]["cgo-builder"]["base"], "go")
         self.assertEqual(spec["profiles"]["supercronic-builder"]["base"], "go")
+        self.assertEqual(spec["profiles"]["clamav-builder"]["base"], "alpine")
+        self.assertEqual(spec["profiles"]["clamav-builder"]["source"], bi.CLAMAV_SOURCE)
 
     def test_duplicate_json_keys_are_rejected_before_validation(self):
         with self.assertRaises(bi.InvalidInput):
@@ -123,14 +125,68 @@ class InputManifestTests(unittest.TestCase):
         value["apks"][0].update(name="libX11", file="libX11-1.0-r0.apk")
         bi.validate_manifest(value)
 
+    def test_clamav_manifest_binds_the_upstream_source_on_both_platforms(self):
+        for arch in bi.ARCHES:
+            value = example_manifest("clamav-builder", arch)
+            value["source"] = bi.CLAMAV_SOURCE.copy()
+            bi.validate_manifest(value, "clamav-builder", arch)
+            value["source"]["sha256"] = "f" * 64
+            with self.subTest(arch=arch), self.assertRaises(bi.InvalidInput):
+                bi.validate_manifest(value, "clamav-builder", arch)
+
+    def test_four_role_lock_matches_legacy_spec_projection(self):
+        lock = bi.read_json(bi.LOCK)
+        spec = bi.load_spec()
+        if "clamav-builder" in lock["profiles"]:
+            del lock["profiles"]["clamav-builder"]
+            legacy_spec = {**spec, "profiles": {role: spec["profiles"][role] for role in bi.LEGACY_ROLES}}
+            lock["spec_sha256"] = bi.sha(bi.canonical(legacy_spec))
+        bi.validate_lock(lock, bi.LOCK.parent / "manifests", spec)
+        legacy_spec = {**spec, "profiles": {role: spec["profiles"][role] for role in bi.LEGACY_ROLES}}
+        bi.validate_spec(legacy_spec)
+        bi.validate_lock(lock, bi.LOCK.parent / "manifests", legacy_spec)
+
+    def test_source_capture_and_retained_bytes_are_verified(self):
+        raw = b"source archive fixture"
+        source = {**bi.CLAMAV_SOURCE, "sha256": bi.sha(raw)}
+        manifest = {"role": "clamav-builder", "source": source}
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(bi, "CLAMAV_SOURCE", source), mock.patch.object(bi.urllib.request, "urlopen", return_value=io.BytesIO(raw)):
+            directory = Path(temp)
+            bi.capture_source(directory, source)
+            bi.verify_source(directory, manifest)
+            (directory / "source" / source["file"]).write_bytes(b"changed")
+            with self.assertRaisesRegex(bi.InvalidInput, "source bytes mismatch"):
+                bi.verify_source(directory, manifest)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(bi.urllib.request, "urlopen", return_value=io.BytesIO(b"wrong source")):
+            with self.assertRaisesRegex(bi.InvalidInput, "downloaded ClamAV source bytes mismatch"):
+                bi.capture_source(Path(temp), bi.CLAMAV_SOURCE)
+
+    def test_builder_consumer_requires_locked_role_mount_and_roots(self):
+        profile = {"ref": bi.REGISTRY + "@sha256:" + "e" * 64, "roots": ["build-base=0.5-r3"]}
+        lock = {"profiles": {"clamav-builder": profile}}
+        text = ('FROM ' + profile["ref"] + ' AS clamav-builder-inputs\n'
+                'RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs,target=/build-inputs '
+                'sh /build-inputs/install.sh clamav-builder "$TARGETARCH" -- build-base=0.5-r3\n')
+        bi.verify_clamav_consumer(text, lock, required=True)
+        for changed in (text.replace(profile["ref"], bi.REGISTRY + "@sha256:" + "f" * 64),
+                        text.replace("from=clamav-builder-inputs", "from=worker-runtime-inputs"),
+                        text.replace("--network=none ", ""),
+                        text.replace("build-base=0.5-r3", "build-base=0.5-r4")):
+            with self.assertRaises(bi.InvalidInput):
+                bi.verify_clamav_consumer(changed, lock, required=True)
+        with self.assertRaises(bi.InvalidInput):
+            bi.verify_clamav_consumer(text, {"profiles": {}})
+        with self.assertRaises(bi.InvalidInput):
+            bi.verify_clamav_consumer("FROM alpine\n", lock, required=True)
+
 
 class ProjectionTests(unittest.TestCase):
     def setUp(self):
         self.lock = {"profiles": {role: {"platforms": {"linux/" + arch: {"manifest_sha256": bi.sha((role + arch).encode()), "ref": bi.REGISTRY + "@sha256:" + "e" * 64} for arch in bi.ARCHES}} for role in bi.ROLES}}
 
-    def test_core_and_supercronic_changes_do_not_change_worker_binary_input(self):
+    def test_other_roles_do_not_change_worker_binary_input(self):
         previous = bi.projection_bytes(self.lock)
-        for role in ("core-runtime", "supercronic-builder"):
+        for role in ("core-runtime", "supercronic-builder", "clamav-builder"):
             for entry in self.lock["profiles"][role]["platforms"].values():
                 entry["manifest_sha256"] = "f" * 64
         self.assertEqual(previous, bi.projection_bytes(self.lock))
