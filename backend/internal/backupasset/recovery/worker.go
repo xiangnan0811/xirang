@@ -1619,7 +1619,7 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 		if loaded.RowsAffected != 1 || PlanState(plan.State) != PlanStateExecuted {
 			return ErrRecoveryWorkerFenceLost
 		}
-		sessionBinding, err = newRecoveryTargetSessionBinding(plan)
+		sessionBinding, err = newRecoveryTargetSessionBindingTx(ctx, tx, plan)
 		if err != nil {
 			return ErrRecoveryWorkerFenceLost
 		}
@@ -1802,7 +1802,7 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 		permitPathDigest := job.PathDigest
 		if TargetMode(job.TargetMode) == TargetModeIsolated {
 			workspaceLocator := job.EncryptedWorkspaceRelativeLocator
-			if !validPreallocatedRecoveryWorkspace(plan, job) {
+			if !validPreallocatedRecoveryWorkspace(ctx, tx, plan, job) {
 				return ErrRecoveryWorkerFenceLost
 			}
 			workspacePathDigest, err := TargetPathDigest(job.TargetRootID, job.RootLocatorDigest, workspaceLocator)
@@ -1851,7 +1851,7 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 			}
 			permitPathDigest = workspacePathDigest
 		} else {
-			if TargetMode(job.TargetMode) != TargetModeInPlace || !validPreallocatedRecoveryWorkspace(plan, job) {
+			if TargetMode(job.TargetMode) != TargetModeInPlace || !validPreallocatedRecoveryWorkspace(ctx, tx, plan, job) {
 				return ErrRecoveryWorkerFenceLost
 			}
 			if err := ensureRecoverySchemaUseLatchTx(ctx, tx, now); err != nil {
@@ -2062,6 +2062,8 @@ func isRecoveryPreWriteAuthorityDrift(err error) bool {
 }
 
 func validPreallocatedRecoveryWorkspace(
+	ctx context.Context,
+	tx *gorm.DB,
 	plan model.BackupAssetRecoveryPlan,
 	job model.BackupAssetRecoveryJob,
 ) bool {
@@ -2072,8 +2074,8 @@ func validPreallocatedRecoveryWorkspace(
 	}
 	switch TargetMode(job.TargetMode) {
 	case TargetModeIsolated:
-		locator := recoveryWorkspaceLocatorDirectory + "/" + job.ID
-		return job.EncryptedWorkspaceRelativeLocator == locator &&
+		locator, err := recoveryWorkspaceLocatorTx(ctx, tx, plan, job.ID)
+		return err == nil && job.EncryptedWorkspaceRelativeLocator == locator &&
 			job.WorkspaceBindingDigest == recoveryWorkspaceBindingDigest(plan, job.ID, locator)
 	case TargetModeInPlace:
 		return job.EncryptedWorkspaceRelativeLocator == "" && job.WorkspaceBindingDigest == ""
@@ -2143,7 +2145,7 @@ func (coordinator *WorkerCoordinator) FailPristinePrewrite(ctx context.Context, 
 		}
 		if loaded.RowsAffected != 1 || JobState(job.State) != JobStateRunning || job.FailureCategory != "" ||
 			job.TransitionRevision != claim.TransitionRevision || job.TransitionRevision >= math.MaxInt64 ||
-			!validPreallocatedRecoveryWorkspace(plan, job) {
+			!validPreallocatedRecoveryWorkspace(ctx, tx, plan, job) {
 			return ErrRecoveryWorkerFenceLost
 		}
 		var preflight model.BackupAssetRecoveryPreflight
@@ -3150,7 +3152,7 @@ func (coordinator *WorkerCoordinator) loadInterruptedOperationHandoffTx(
 		return interruptedOperationHandoff{}, loaded.Error
 	}
 	checkpointDigest, err := validateInterruptedOperationWorkspace(
-		plan, job, claim, checkpoints, checkpointOperations, materials[selected.TargetLocatorKeyVersion],
+		ctx, tx, plan, job, claim, checkpoints, checkpointOperations, materials[selected.TargetLocatorKeyVersion],
 		selectedOperation, selected.ID, ordinaryExecution, completedOverwrite, now,
 	)
 	if err != nil {
@@ -3194,7 +3196,7 @@ func (coordinator *WorkerCoordinator) loadInterruptedOperationHandoffTx(
 	if err != nil {
 		return interruptedOperationHandoff{}, err
 	}
-	targetSessionBinding, err := newRecoveryTargetSessionBinding(plan)
+	targetSessionBinding, err := newRecoveryTargetSessionBindingTx(ctx, tx, plan)
 	if err != nil {
 		return interruptedOperationHandoff{}, ErrRecoveryWorkerFenceLost
 	}
@@ -3574,6 +3576,8 @@ func (coordinator *WorkerCoordinator) validateDurableRecoveryItem(
 }
 
 func validateInterruptedOperationWorkspace(
+	ctx context.Context,
+	tx *gorm.DB,
 	plan model.BackupAssetRecoveryPlan,
 	job model.BackupAssetRecoveryJob,
 	claim RecoveryWorkerClaim,
@@ -3588,7 +3592,10 @@ func validateInterruptedOperationWorkspace(
 ) (string, error) {
 	switch TargetMode(job.TargetMode) {
 	case TargetModeIsolated:
-		locator := recoveryWorkspaceLocatorDirectory + "/" + job.ID
+		locator, err := recoveryWorkspaceLocatorTx(ctx, tx, plan, job.ID)
+		if err != nil {
+			return "", ErrRecoveryWorkerFenceLost
+		}
 		markerClaim := RecoveryWorkerClaim{WorkerID: job.WorkspaceOwner, AttemptFence: job.WorkspaceFence}
 		workspacePhase := WorkspacePhase(job.WorkspacePhase)
 		admitted := len(checkpoints) >= 1 && checkpoints[0].AttemptID != claim.AttemptID &&
@@ -5333,7 +5340,7 @@ func (coordinator *WorkerCoordinator) currentFirstWritePermitPathTx(
 			return "", ErrRecoveryWorkerFenceLost
 		}
 		if _, err := validateInterruptedOperationWorkspace(
-			plan, job, claim, checkpoints, operations, markerKey, RecoveryOperation{},
+			ctx, tx, plan, job, claim, checkpoints, operations, markerKey, RecoveryOperation{},
 			selectedItemID, true, false, now,
 		); err != nil {
 			return "", err

@@ -22,8 +22,8 @@ const (
 	guidedStartKeyDomain    = "xirang.recovery.guided-start-key.v1"
 )
 
-// GuidedStartRequest is a private server boundary. The destination is relative
-// to the plan's approved root; the launch digest is approved by the caller.
+// GuidedStartRequest is a private server boundary. Destination is relative to
+// a registered root or the exact leaf frozen by a scoped guided plan.
 // Proof is transient and must not be logged or persisted.
 type GuidedStartRequest struct {
 	RequesterID          uint
@@ -145,6 +145,12 @@ func loadGuidedReadyPlan(ctx context.Context, db *gorm.DB, request GuidedStartRe
 		TargetMode(plan.TargetMode) != TargetModeIsolated || ConflictPolicy(plan.ConflictPolicy) != ConflictFailOnConflict ||
 		!validDigest(plan.BindingDigest) ||
 		(plan.SecurityDecision != string(SecurityDecisionAllowClean) && plan.SecurityDecision != string(SecurityDecisionAdminOverride)) {
+		return plan, ErrAuthorizationDenied
+	}
+	// A scoped target's exact new directory is frozen when its guided plan is
+	// created. A caller cannot redirect the proof to a different leaf.
+	target, scoped, targetErr := loadGuidedTargetTx(ctx, db, plan)
+	if targetErr != nil || (scoped && target.EncryptedLeaf != request.Destination) {
 		return plan, ErrAuthorizationDenied
 	}
 	var preflight model.BackupAssetRecoveryPreflight

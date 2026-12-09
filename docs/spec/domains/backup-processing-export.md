@@ -61,6 +61,7 @@ Updater 的注册 wire 是签名离线包经过 inbox 验证后生成的 `InboxR
   每次 upload、ArtifactSet、Artifact 和来源 BlobReference 保留独立身份；同一 grant 的 ordinal 和每个 job 的 ArtifactSet 仍分别唯一。来源引用绑定各自 point／Catalog generation／entry 和 source fingerprint；授权读取须验证活跃引用、匹配的 artifact 及可读且已完成必要 Search 投影的 ArtifactSet，不能跨来源串用授权或撤销。
   命中已有 blob 仍须完整流式验证实际大小、EOF 和 SHA-256；复用不重复计入物理容量，Sink grant 仍按本次明文字节结算。并发相同输出通过有界重试收敛，不能绕过内容校验。
 - Worker pull 同时拥有短 Worker lease 和 `processing_job` RecoveryPoint lease。heartbeat 在同事务续 attempt、RP lease、live grants。takeover 建新 attempt/fence，旧 heartbeat/grant/upload/projection/manifest 永久失效。
+- 已认证 Worker 拉取会刷新活动时间，空队列响应也计入。快捷恢复发起的按需扫描只使用有近期活动且能力匹配的 Worker。成功拉取到空队列时，Worker 的 `--pull-backoff` 最多等待 30 秒。连接或服务暂不可用时沿用配置的退避时长。
 - activation secret 仅 hash 持久化且一次性；Input/Sink request count、bytes、in-flight reservation 双引擎事务约束。最后一个 interest 删除先 revoke 两 grants 再 cancel_requested；仍有其他 interest 保持共享 job。
 - Input activation 响应使用 schema v2，携带服务端实际准入的 `max_bytes_per_request`；Worker 要求正值并取其与本地上限的较小者。其余协议 DTO 保持 v1。严格解码拒绝新旧 activation 混用，Core/Worker 必须同次配套切换，没有旧协议回退。
 - 每次 HTTP 输入读取在 200 前声明 `X-Xirang-Input-Status` trailer，流式复制与句柄关闭都成功才为唯一的 `ok`；失败为 `failed`，不在 200 后追加 JSON。Worker 有界读取至 EOF 并关闭响应体，拒绝 transport/read/close 错误、超长、缺失或重复终态，不交付部分 bytes。

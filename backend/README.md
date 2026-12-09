@@ -33,20 +33,22 @@ Worker 工具链 v3 的输入身份、保留镜像引用及 v1 签名闭包的�
 
 ## 数据库迁移版本
 
-当前迁移版本：`000104_recovery_deliveries`。
+当前迁移版本：`000105_guided_targets`。
 
 该迁移的 SQLite/PostgreSQL 配对文件为：
 
-- `internal/database/migrations/sqlite/000104_recovery_deliveries.up.sql`
-- `internal/database/migrations/sqlite/000104_recovery_deliveries.down.sql`
-- `internal/database/migrations/postgres/000104_recovery_deliveries.up.sql`
-- `internal/database/migrations/postgres/000104_recovery_deliveries.down.sql`
+- `internal/database/migrations/sqlite/000105_guided_targets.up.sql`
+- `internal/database/migrations/sqlite/000105_guided_targets.down.sql`
+- `internal/database/migrations/postgres/000105_guided_targets.up.sql`
+- `internal/database/migrations/postgres/000105_guided_targets.down.sql`
 
 升级前必须停止并排空旧版写入者；降级前必须停止并排空新版写入者。会话授权的手动备份及其重试尚可执行时拒绝降级，完成后的历史记录允许降级，但会丢弃该授权来源标记。
 
 创建过多来源任务后，`000103` 会阻止降级移除来源和恢复点身份，即使后来归档或删除该任务。回退旧版前须保全新版数据库、匹配密钥和备份仓库，再使用对应的升级前备份恢复旧环境。
 
 创建过恢复投递后，`000104` 保留投递及其恢复任务，并阻止降级；未使用时可正常降级。回退前须保全新版数据库、匹配密钥和备份数据，并使用升级前备份恢复旧环境。
+
+创建过直接目标的引导恢复计划后，`000105` 保留目标证据并阻止降级；未使用时可正常降级。回退旧版须使用升级前备份。
 
 `000098_processing_shared_derived_blobs` 保留独立上传／产物集共享物理 blob 的关系、迁移与历史；出现重复 staging ID 或 manifest 摘要后，该版本的降级保护仍独立生效，不因配额迁移可回退而解除。
 

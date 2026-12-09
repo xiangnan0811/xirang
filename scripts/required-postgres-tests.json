@@ -1909,6 +1909,23 @@
           ]
         },
         {
+          "name": "TestCoordinatorRequestWorkOncePostgres",
+          "required_paths": [
+            "TestCoordinatorRequestWorkOncePostgres",
+            "TestCoordinatorRequestWorkOncePostgres/PromoteAndRepeat",
+            "TestCoordinatorRequestWorkOncePostgres/ConcurrentSameOwner",
+            "TestCoordinatorRequestWorkOncePostgres/PausedBackgroundStillAllowsInteractive",
+            "TestCoordinatorRequestWorkOncePostgres/FailureIsDurable",
+            "TestCoordinatorRequestWorkOncePostgres/SuccessWithoutPublicationIsNotResubmitted",
+            "TestCoordinatorRequestWorkOncePostgres/LegacyQueueIgnoresWorkerActivity",
+            "TestCoordinatorRequestWorkOncePostgres/WorkerActivity",
+            "TestCoordinatorRequestWorkOncePostgres/RemovedInterestDoesNotResume",
+            "TestCoordinatorRequestWorkOncePostgres/DeadlinesAndUnavailableWorker",
+            "TestCoordinatorRequestWorkOncePostgres/PublishedExactWork",
+            "TestCoordinatorRequestWorkOncePostgres/QueueCapacity"
+          ]
+        },
+        {
           "name": "TestProcessingBehaviorPostgres",
           "required_paths": [
             "TestProcessingBehaviorPostgres",
@@ -2957,6 +2974,18 @@
             "TestRecoveryDeliveryMigrationPostgres/UsedDownRejected",
             "TestRecoveryDeliveryMigrationPostgres/SchemaDrift"
           ]
+        },
+        {
+          "name": "TestGuidedTargetMigrationPostgres",
+          "required_paths": [
+            "TestGuidedTargetMigrationPostgres/UnusedDownAndReupgrade",
+            "TestGuidedTargetMigrationPostgres/AuthorityAndDowngrade",
+            "TestGuidedTargetMigrationPostgres/SchemaDrift"
+          ]
+        },
+        {
+          "name": "TestGuidedTargetMigrationSQLite",
+          "required_paths": []
         },
         {
           "name": "TestRecoveryDeliveryMigrationSQLite",

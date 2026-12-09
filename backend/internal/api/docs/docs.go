@@ -10061,7 +10061,7 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "description": "guided recovery intent",
+                        "description": "Provide either target_root_id or absolute_destination. An absolute destination requires a node with no registered restore locations.",
                         "name": "body",
                         "in": "body",
                         "required": true,
@@ -10087,6 +10087,30 @@ const docTemplate = `{
                                     }
                                 }
                             ]
+                        }
+                    },
+                    "202": {
+                        "description": "Accepted",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.guidedRecoveryScanPendingResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        },
+                        "headers": {
+                            "Retry-After": {
+                                "type": "integer",
+                                "description": "Seconds before retrying the same plan request"
+                            }
                         }
                     },
                     "400": {
@@ -21182,10 +21206,12 @@ const docTemplate = `{
                 "recovery_point_id",
                 "repository_id",
                 "schema_version",
-                "target_node_id",
-                "target_root_id"
+                "target_node_id"
             ],
             "properties": {
+                "absolute_destination": {
+                    "type": "string"
+                },
                 "catalog_generation_id": {
                     "type": "string"
                 },
@@ -21261,6 +21287,32 @@ const docTemplate = `{
                         {
                             "$ref": "#/definitions/xirang_backend_internal_backupasset_recoverylaunch.Status"
                         }
+                    ]
+                }
+            }
+        },
+        "internal_api_handlers.guidedRecoveryScanPendingResponse": {
+            "type": "object",
+            "required": [
+                "poll_after_seconds",
+                "schema_version",
+                "status"
+            ],
+            "properties": {
+                "poll_after_seconds": {
+                    "type": "integer",
+                    "maximum": 30,
+                    "minimum": 1
+                },
+                "schema_version": {
+                    "type": "integer",
+                    "maximum": 1,
+                    "minimum": 1
+                },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "scan_pending"
                     ]
                 }
             }
@@ -27433,6 +27485,9 @@ const docTemplate = `{
         "xirang_backend_internal_backupasset_runtime.GuidedRecoveryDeliveryView": {
             "type": "object",
             "properties": {
+                "absolute_destination": {
+                    "type": "string"
+                },
                 "destination": {
                     "type": "string"
                 },

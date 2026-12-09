@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"xirang/backend/internal/backupasset"
@@ -36,6 +37,7 @@ type RecoveryApplicationPlanSnapshot struct {
 	EstimatedItems     int64
 	EstimatedBytes     int64
 	ActiveWriter       bool
+	directPath         string
 }
 
 func (RecoveryApplicationPlanRequest) String() string   { return "[recovery application plan request]" }
@@ -128,6 +130,15 @@ func (authority *recoveryApplicationPlanAuthority) LoadRecoveryApplicationPlan(
 			SecurityDecision: decision, PreflightRevision: plan.PreflightRevision,
 			PreflightExpiresAt: plan.PreflightExpiresAt.UTC(), EstimatedItems: plan.EstimatedItems,
 			EstimatedBytes: plan.EstimatedBytes, ActiveWriter: activeWriters > 0,
+		}
+		if plan.Endpoint == GuidedPlanEndpoint && strings.HasPrefix(plan.TargetRootID, "guided-") {
+			scoped, found, scopedErr := loadGuidedTargetTx(ctx, tx, plan)
+			if scopedErr != nil {
+				return scopedErr
+			}
+			if found {
+				snapshot.directPath = plan.EncryptedTargetRootLocator + "/" + scoped.EncryptedLeaf
+			}
 		}
 		return nil
 	})

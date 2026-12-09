@@ -54,11 +54,17 @@ func execute(req Request, op operations) Response {
 		return response(Unavailable)
 	}
 	ids := IdentitySet{Root: rootID, Parent: parentID}
-	if req.Operation != "inspect" && *req.Expected != ids {
+	if req.DirectParent != nil && (rootID != *req.DirectParent || parentID != *req.DirectParent) {
+		return response(Unavailable)
+	}
+	if req.Operation != "inspect" && req.Operation != "create_workspace" && *req.Expected != ids {
 		return response(Unavailable)
 	}
 	if !pathsMatch(req, rootFD, parentFD, ids) {
 		return response(Unavailable)
+	}
+	if req.Operation == "create_workspace" {
+		return createDirectWorkspace(req, op, rootFD, parentFD, ids)
 	}
 	if req.Operation == "launch" {
 		return launch(req, rootFD, parentFD, ids, op.openEngine)

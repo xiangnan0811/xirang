@@ -79,7 +79,7 @@ func validLaunchCommand(c *LaunchCommand) bool {
 // launchFrame checks exact field names and presence, including nested objects;
 // typed validation alone cannot distinguish a missing field from a zero value.
 func launchFrame(raw map[string]json.RawMessage, req Request) bool {
-	if !members(raw, []string{"schema_version", "operation", "job_id", "root", "parent", "name", "expected", "expected_published_identity", "items", "launch"}, nil) {
+	if !members(raw, []string{"schema_version", "operation", "job_id", "root", "parent", "name", "expected", "expected_published_identity", "items", "launch"}, []string{"direct_parent"}) {
 		return false
 	}
 	var expected map[string]json.RawMessage

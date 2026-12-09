@@ -2,9 +2,10 @@ import { request, type RequestOptions, type SessionExpiryReturn } from "./core";
 import { mapRecoveryPlanProduct, type RecoveryPlan, type RecoveryProduct } from "./backup-recovery-api";
 
 /**
- * Guided restore wire (schema_version 1): exact recovery point, approved target root, root-relative
- * destination, conditional Compose start. Mutations are never cached, retried or replayed here; a
- * malformed 2xx product is `unavailable`, which for Start means the outcome is unknown until
+ * Guided restore wire (schema_version 1): exact recovery point, then either an approved target root with a
+ * root-relative destination or, on a node without registered roots, one absolute destination whose last
+ * component is the fresh folder. Conditional Compose start. Mutations are never cached, retried or replayed
+ * here; a malformed 2xx product is `unavailable`, which for Start means the outcome is unknown until
  * `getGuidedJob` resolves it.
  */
 
@@ -45,8 +46,13 @@ export interface GuidedDelivery {
   phase: GuidedDeliveryPhase;
   filesPublished: boolean;
   startRequested: boolean;
-  /** Approved-root-relative label; never an absolute host path. */
+  /**
+   * Folder relative to the approved root (registered destination), or the final folder name of an absolute
+   * destination. Never an absolute host path.
+   */
   destination: string;
+  /** The normalized absolute folder of a restore planned by path; null for registered destinations. */
+  absoluteDestination: string | null;
   /** Present only for `failed` and `unknown`. */
   failureCode: string | null;
 }
@@ -63,11 +69,15 @@ export interface GuidedSourceInput extends GuidedCall {
   entryIds?: readonly string[];
 }
 
-export interface CreateGuidedPlanInput extends GuidedSourceInput {
+/** Exactly one target: a registered root, or an absolute path ending in a fresh folder on a node without roots. */
+export type GuidedPlanTarget =
+  | { targetRootId: string; absoluteDestination?: never }
+  | { absoluteDestination: string; targetRootId?: never };
+
+export type CreateGuidedPlanInput = GuidedSourceInput & GuidedPlanTarget & {
   targetNodeId: number;
-  targetRootId: string;
   idempotencyKey: string;
-}
+};
 
 /** Intent and Start must be sent with this identical input; Start adds only the step-up proof. */
 export interface GuidedIntentInput extends GuidedCall {
@@ -85,6 +95,18 @@ export interface GuidedStartInput extends GuidedIntentInput {
   sessionExpiryReturn?: SessionExpiryReturn;
 }
 
+/**
+ * Plan creation accepted the request but the exact selection is still being scanned for malware (HTTP 202).
+ * Repeat the identical request with the same idempotency key after `pollAfterSeconds`; nothing is planned yet.
+ */
+export interface GuidedScanPending {
+  status: "scan_pending";
+  /** Server hint in whole seconds, 1–30. */
+  pollAfterSeconds: number;
+}
+
+export type GuidedPlanCreation = RecoveryProduct<RecoveryPlan> | GuidedScanPending;
+
 type RawObject = Record<string, unknown>;
 type GuidedRequester = (path: string, options?: RequestOptions) => Promise<unknown>;
 
@@ -96,6 +118,9 @@ const MAX_DESTINATION_BYTES = 4096;
 const MAX_ROOT_ID_BYTES = 32;
 const MAX_PROOF_LENGTH = 8192;
 const WORKSPACE_DIRECTORY = "jobs";
+/** Same-parent workspace the server reserves for restores planned by path. */
+const PATH_WORKSPACE_DIRECTORY = ".xirang-guided-jobs";
+const MAX_COMPONENT_BYTES = 255;
 const utf8 = new TextEncoder();
 
 const deliveryPhases = [
@@ -105,8 +130,11 @@ const launchOptionKeys = new Set(["schema_version", "status", "method"]);
 const intentKeys = new Set(["schema_version", "intent_digest"]);
 const startKeys = new Set(["schema_version", "plan_id", "job_id", "replay"]);
 const jobLookupKeys = new Set(["schema_version", "plan_id", "job_id"]);
+const scanPendingKeys = new Set(["schema_version", "status", "poll_after_seconds"]);
+const MAX_SCAN_POLL_SECONDS = 30;
 const deliveryKeys = new Set([
-  "schema_version", "job_id", "phase", "files_published", "start_requested", "destination", "failure_code",
+  "schema_version", "job_id", "phase", "files_published", "start_requested", "destination", "absolute_destination",
+  "failure_code",
 ]);
 const deliveryRequiredKeys = [
   "schema_version", "job_id", "phase", "files_published", "start_requested", "destination",
@@ -185,6 +213,44 @@ export function isGuidedDestination(value: unknown): value is string {
     components.every((component) => component !== "" && component !== "." && component !== "..");
 }
 
+/**
+ * Why a value is not a strict, already-normalized POSIX absolute folder below an existing non-root parent;
+ * null when it is one. Nothing is trimmed or cleaned. The last component is the folder the restore creates
+ * and must itself be a valid guided destination outside the server's reserved workspace names. No folder
+ * on the path may be the server's private restore workspace, whose contents another job's cleanup removes.
+ */
+export type GuidedAbsoluteDestinationProblem =
+  | "empty" | "relative" | "characters" | "trailing" | "segments" | "too_long" | "top_level" | "workspace"
+  | "reserved" | "invalid";
+
+export function guidedAbsoluteDestinationProblem(value: string): GuidedAbsoluteDestinationProblem | null {
+  if (value.length === 0) return "empty";
+  if (!value.startsWith("/")) return "relative";
+  if (!isWellFormedText(value) || value.includes("\\") || /\p{Cc}/u.test(value)) return "characters";
+  if (value === "/") return "top_level";
+  if (value.endsWith("/")) return "trailing";
+  const components = value.slice(1).split("/");
+  if (components.some((component) => component === "" || component === "." || component === "..")) return "segments";
+  if (utf8.encode(value).byteLength > MAX_DESTINATION_BYTES ||
+    components.some((component) => utf8.encode(component).byteLength > MAX_COMPONENT_BYTES)) {
+    return "too_long";
+  }
+  if (components.length < 2) return "top_level";
+  const leaf = components.at(-1)!;
+  if (components.slice(0, -1).includes(PATH_WORKSPACE_DIRECTORY)) return "workspace";
+  if (leaf === WORKSPACE_DIRECTORY || leaf === PATH_WORKSPACE_DIRECTORY) return "reserved";
+  return isGuidedDestination(leaf) ? null : "invalid";
+}
+
+export function isGuidedAbsoluteDestination(value: unknown): value is string {
+  return typeof value === "string" && guidedAbsoluteDestinationProblem(value) === null;
+}
+
+/** The folder an absolute destination creates; call only with a valid absolute destination. */
+export function guidedAbsoluteLeaf(value: string): string {
+  return value.slice(value.lastIndexOf("/") + 1);
+}
+
 function isFailureCode(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value);
 }
@@ -242,10 +308,25 @@ function mapGuidedPlan(value: unknown, input: CreateGuidedPlanInput): RecoveryPr
   const product = mapRecoveryPlanProduct(value);
   if (product.status !== "available") return product;
   const plan = product.value;
+  // A plan by path carries a server-issued opaque root; only a registered root can be compared.
   return plan.repositoryId === input.repositoryId && plan.recoveryPointId === input.recoveryPointId &&
-    plan.targetNodeId === input.targetNodeId && plan.targetRootId === input.targetRootId &&
+    plan.targetNodeId === input.targetNodeId &&
+    (input.targetRootId === undefined || plan.targetRootId === input.targetRootId) &&
     plan.targetMode === "isolated" && plan.conflictPolicy === "fail_on_conflict"
     ? product
+    : unavailable();
+}
+
+/**
+ * The closed v1 scan-pending product, else the guided plan. A plan never carries `status`, so anything
+ * claiming `scan_pending` that is not exactly the closed product is malformed, never a plan.
+ */
+export function mapGuidedPlanCreation(value: unknown, input: CreateGuidedPlanInput): GuidedPlanCreation {
+  if (!isRawObject(value) || value.status !== "scan_pending") return mapGuidedPlan(value, input);
+  const seconds = value.poll_after_seconds;
+  return isV1(value, scanPendingKeys) && typeof seconds === "number" && Number.isInteger(seconds) &&
+    seconds >= 1 && seconds <= MAX_SCAN_POLL_SECONDS
+    ? { status: "scan_pending", pollAfterSeconds: seconds }
     : unavailable();
 }
 
@@ -275,8 +356,11 @@ export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduc
   const phase = deliveryPhases.find((candidate) => candidate === value.phase);
   const { files_published: filesPublished, start_requested: startRequested, destination } = value;
   const hasFailureCode = Object.hasOwn(value, "failure_code");
+  const hasAbsolute = Object.hasOwn(value, "absolute_destination");
   if (phase === undefined || typeof filesPublished !== "boolean" || typeof startRequested !== "boolean" ||
-    !isGuidedDestination(destination) || (hasFailureCode && !isFailureCode(value.failure_code))) {
+    !isGuidedDestination(destination) || (hasFailureCode && !isFailureCode(value.failure_code)) ||
+    (hasAbsolute && (!isGuidedAbsoluteDestination(value.absolute_destination) ||
+      guidedAbsoluteLeaf(value.absolute_destination) !== destination))) {
     return unavailable();
   }
   const terminalFailure = phase === "failed" || phase === "unknown";
@@ -293,14 +377,18 @@ export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduc
     filesPublished,
     startRequested,
     destination,
+    absoluteDestination: typeof value.absolute_destination === "string" ? value.absolute_destination : null,
     failureCode: typeof value.failure_code === "string" ? value.failure_code : null,
   });
 }
 
 export interface GuidedRecoveryApi {
   getLaunchOptions(token: string, input: GuidedSourceInput): Promise<RecoveryProduct<GuidedLaunchOptions>>;
-  /** Returns the created (or idempotently replayed) isolated, fail-on-conflict plan for the requested source and target. */
-  createPlan(token: string, input: CreateGuidedPlanInput): Promise<RecoveryProduct<RecoveryPlan>>;
+  /**
+   * Returns the created (or idempotently replayed) isolated, fail-on-conflict plan for the requested source and
+   * target, or `scan_pending` while the selection's malware scan runs. Never infer pending from an error status.
+   */
+  createPlan(token: string, input: CreateGuidedPlanInput): Promise<GuidedPlanCreation>;
   requestIntent(token: string, input: GuidedIntentInput): Promise<RecoveryProduct<GuidedIntent>>;
   /** `unavailable` means the Start outcome is unknown; resolve it with `getGuidedJob`, never by resending. */
   start(token: string, input: GuidedStartInput): Promise<RecoveryProduct<GuidedStartReceipt>>;
@@ -319,11 +407,18 @@ export function createGuidedRecoveryApi(requester: GuidedRequester = coreGuidedR
     },
     async createPlan(token, input) {
       const body = sourceBody(input);
-      assertGuidedCall(Number.isSafeInteger(input.targetNodeId) && input.targetNodeId > 0 && isRootId(input.targetRootId) &&
+      const byRoot = input.targetRootId !== undefined;
+      assertGuidedCall(Number.isSafeInteger(input.targetNodeId) && input.targetNodeId > 0 &&
+        byRoot === (input.absoluteDestination === undefined) &&
+        (byRoot ? isRootId(input.targetRootId) : isGuidedAbsoluteDestination(input.absoluteDestination)) &&
         isIdempotencyKey(input.idempotencyKey));
-      return mapGuidedPlan(await requester("/recovery-plans/guided", {
+      return mapGuidedPlanCreation(await requester("/recovery-plans/guided", {
         method: "POST", token, idempotencyKey: input.idempotencyKey, signal: input.signal,
-        body: { ...body, target_node_id: input.targetNodeId, target_root_id: input.targetRootId },
+        body: {
+          ...body,
+          target_node_id: input.targetNodeId,
+          ...(byRoot ? { target_root_id: input.targetRootId } : { absolute_destination: input.absoluteDestination }),
+        },
       }), input);
     },
     async requestIntent(token, input) {

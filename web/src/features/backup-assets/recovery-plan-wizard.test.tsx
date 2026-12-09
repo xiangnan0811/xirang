@@ -329,7 +329,9 @@ describe("RecoveryPlanWizard", () => {
 
     await screen.findByRole("option", { name: "nas-east" });
     await user.selectOptions(screen.getByLabelText(NODE_LABEL), "nas-east");
-    expect(await screen.findByText(/No restore destinations are registered|尚未登记恢复位置/)).toBeInTheDocument();
+    // States what the node lacks without a detour to a path restore this repository cannot use or to an administrator.
+    const empty = await screen.findByText(/no configured restore destinations|没有已配置的恢复位置/);
+    expect(empty).not.toHaveTextContent(/Restore this version|恢复此版本|administrator|管理员/);
     expect(screen.getByLabelText(ROOT_LABEL)).toBeDisabled();
     expect(screen.getByRole("button", { name: /Create recovery plan|创建恢复计划/ })).toBeDisabled();
 

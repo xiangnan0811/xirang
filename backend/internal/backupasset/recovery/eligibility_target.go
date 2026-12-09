@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/fileaccess"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/settings"
@@ -57,6 +58,12 @@ func (authority *recoveryEligibilityTargetRootAuthority) CaptureRecoveryEligibil
 	if err := recoveryEligibilityTargetRootCallValid(authority, ctx, tx); err != nil {
 		return RecoveryEligibilityTargetRootSnapshot{}, err
 	}
+	if strings.HasPrefix(binding.TargetRootID, "guided-") {
+		snapshot, scoped, err := captureGuidedEligibilityRootTx(ctx, tx, binding, time.Now().UTC())
+		if err != nil || scoped {
+			return snapshot, err
+		}
+	}
 	revisions, err := authority.revisions.ResolveRecoveryNodeRevisionsTx(
 		ctx, tx, binding.TargetNodeID, TargetPurposePreflight,
 	)
@@ -97,6 +104,18 @@ func (authority *recoveryEligibilityTargetRootAuthority) RevalidateRecoveryEligi
 	if !recoveryEligibilityTargetRootSnapshotValid(captured) ||
 		!recoveryEligibilityTargetRootMatchesBinding(binding, captured) {
 		return ErrRecoveryTargetChanged
+	}
+	if strings.HasPrefix(binding.TargetRootID, "guided-") {
+		current, scoped, err := captureGuidedEligibilityRootTx(ctx, tx, binding, time.Now().UTC())
+		if err != nil {
+			return recoveryEligibilityTargetRootChanged(ctx)
+		}
+		if scoped {
+			if current != captured {
+				return ErrRecoveryTargetChanged
+			}
+			return nil
+		}
 	}
 	revisions, err := authority.revisions.ResolveRecoveryNodeRevisionsTx(
 		ctx, tx, binding.TargetNodeID, TargetPurposePreflight,
@@ -253,7 +272,26 @@ const targetEligibilityObservationFreshness = 30 * time.Second
 type recoveryEligibilityTargetPlanSnapshot struct {
 	privateRelativeLocator string
 	expiresAt              time.Time
+	guided                 *guidedEligibilityTargetSnapshot
 }
+
+type guidedEligibilityTargetSnapshot struct {
+	credential       guidedCredentialCandidate
+	target           model.BackupAssetGuidedTarget
+	leafPolicy       guidedEligibilityLeafPolicy
+	expectedIdentity recoverytarget.Identity
+	deliveryRevision uint64
+}
+
+type guidedEligibilityLeafPolicy uint8
+
+const (
+	guidedEligibilityLeafAbsent guidedEligibilityLeafPolicy = iota
+	guidedEligibilityLeafPublishing
+	guidedEligibilityLeafPublished
+)
+
+type guidedEligibilityTargetProbe func(context.Context, guidedCredentialCandidate, string, string) (guidedDirectObservation, error)
 
 func (recoveryEligibilityTargetPlanSnapshot) String() string {
 	return "recoveryEligibilityTargetPlanSnapshot{redacted}"
@@ -340,15 +378,19 @@ type recoveryEligibilityTargetSessionOpener interface {
 }
 
 type recoveryEligibilityTargetObserverDependencies struct {
-	Now      func() time.Time
-	Plans    recoveryEligibilityTargetPlanSource
-	Sessions recoveryEligibilityTargetSessionOpener
+	Now                  func() time.Time
+	Plans                recoveryEligibilityTargetPlanSource
+	Sessions             recoveryEligibilityTargetSessionOpener
+	GuidedProbe          guidedEligibilityTargetProbe
+	GuidedPublishedProbe guidedEligibilityTargetProbe
 }
 
 type recoveryEligibilityTargetObserver struct {
-	now      func() time.Time
-	plans    recoveryEligibilityTargetPlanSource
-	sessions recoveryEligibilityTargetSessionOpener
+	now                  func() time.Time
+	plans                recoveryEligibilityTargetPlanSource
+	sessions             recoveryEligibilityTargetSessionOpener
+	guidedProbe          guidedEligibilityTargetProbe
+	guidedPublishedProbe guidedEligibilityTargetProbe
 }
 
 // RecoveryEligibilityTargetObservationDependencies compose only durable plan
@@ -375,11 +417,13 @@ func NewRecoveryEligibilityTargetObservation(
 	return newRecoveryEligibilityTargetObserverForTest(recoveryEligibilityTargetObserverDependencies{
 		Now: dependencies.Now,
 		Plans: &recoveryEligibilityTargetGORMPlanSource{
-			db: dependencies.DB,
+			db: dependencies.DB, now: dependencies.Now,
 		},
 		Sessions: newRecoveryEligibilityTargetProductionSessions(
 			dependencies.DB, dependencies.Revisions, dependencies.Now,
 		),
+		GuidedProbe:          observeGuidedDirectTarget,
+		GuidedPublishedProbe: observePublishedGuidedDirectTarget,
 	}), nil
 }
 
@@ -391,6 +435,7 @@ func newRecoveryEligibilityTargetObserverForTest(
 	}
 	return &recoveryEligibilityTargetObserver{
 		now: dependencies.Now, plans: dependencies.Plans, sessions: dependencies.Sessions,
+		guidedProbe: dependencies.GuidedProbe, guidedPublishedProbe: dependencies.GuidedPublishedProbe,
 	}
 }
 
@@ -426,6 +471,9 @@ func (observer *recoveryEligibilityTargetObserver) ObserveRecoveryEligibilityTar
 	)
 	if err != nil || pathDigest != request.Binding.PathDigest {
 		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
+	}
+	if plan.guided != nil {
+		return observer.observeGuidedTarget(ctx, request, plan, now)
 	}
 	session, openErr := observer.sessions.OpenRecoveryEligibilityTarget(ctx, recoveryEligibilityTargetSessionRequest{
 		nodeID: request.TargetRoot.NodeID, nodeRevision: request.TargetRoot.NodeRevision,
@@ -520,8 +568,161 @@ func (observer *recoveryEligibilityTargetObserver) ObserveRecoveryEligibilityTar
 	}, nil
 }
 
+// observeGuidedTarget binds the authenticated host, frozen parent and the
+// destination leaf to the durable state captured before remote observation.
+func (observer *recoveryEligibilityTargetObserver) observeGuidedTarget(
+	ctx context.Context,
+	request RecoveryEligibilityTargetObservationRequest,
+	plan recoveryEligibilityTargetPlanSnapshot,
+	now time.Time,
+) (RecoveryEligibilityTargetObservation, error) {
+	if observer.guidedProbe == nil || plan.guided == nil || request.Binding.TargetMode != TargetModeIsolated ||
+		request.Binding.targetExpectation.verifiesContent(request.Binding.TargetMode) {
+		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetUnavailable
+	}
+	credential, saved := plan.guided.credential, plan.guided.target
+	if credential.planID != request.Binding.PlanID || credential.purpose != TargetPurposePreflight ||
+		credential.node.ID != request.TargetRoot.NodeID || credential.revisions.NodeRevision != request.TargetRoot.NodeRevision ||
+		credential.revisions.CredentialRevision != request.TargetRoot.CredentialRevision || saved.PlanID != request.Binding.PlanID ||
+		saved.TargetNodeID != request.TargetRoot.NodeID || saved.TargetRootID != request.TargetRoot.RootID {
+		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
+	}
+	probe := observer.guidedProbe
+	if plan.guided.leafPolicy != guidedEligibilityLeafAbsent {
+		probe = observer.guidedPublishedProbe
+	}
+	if probe == nil {
+		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetUnavailable
+	}
+	observed, err := probe(ctx, credential, request.TargetRoot.Locator, saved.EncryptedLeaf)
+	if err != nil {
+		return RecoveryEligibilityTargetObservation{}, recoveryEligibilityTargetObservationError(ctx, err)
+	}
+	switch plan.guided.leafPolicy {
+	case guidedEligibilityLeafAbsent:
+		if observed.leafExists {
+			return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
+		}
+	case guidedEligibilityLeafPublishing:
+		if observed.leafExists && observed.publishedIdentity != plan.guided.expectedIdentity {
+			return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
+		}
+	case guidedEligibilityLeafPublished:
+		if !observed.leafExists || observed.publishedIdentity != plan.guided.expectedIdentity {
+			return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
+		}
+	default:
+		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
+	}
+	identity := observed.identity
+	if identity.Device != saved.ParentDevice || identity.Inode == 0 || identity.Inode != saved.ParentInode ||
+		identity.MountID == 0 || identity.MountID != saved.ParentMountID || observed.filesystemID == 0 ||
+		observed.authenticatedNodeIdentity == "" || observed.freeBytes > math.MaxInt64 || observed.freeInodes > math.MaxInt64 {
+		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
+	}
+	rootRevision := guidedDirectRootRevision(request.TargetRoot.LocatorDigest, identity, observed.authenticatedNodeIdentity)
+	filesystemRevision := framedDigest("xirang/recovery/guided-direct-filesystem/v1",
+		strconv.FormatUint(identity.Device, 10), strconv.FormatUint(identity.MountID, 10))
+	if rootRevision != request.Binding.RootRevision || rootRevision != request.TargetRoot.RootObservationRevision ||
+		rootRevision != request.Binding.PreflightTargetRevision || filesystemRevision != request.Binding.FilesystemRevision {
+		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
+	}
+	expiresAt := now.Add(targetEligibilityObservationFreshness)
+	if plan.expiresAt.UTC().Before(expiresAt) {
+		expiresAt = plan.expiresAt.UTC()
+	}
+	if !expiresAt.After(now) {
+		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetUnavailable
+	}
+	return RecoveryEligibilityTargetObservation{
+		AuthenticatedNodeIdentity: observed.authenticatedNodeIdentity, CanonicalRoot: request.TargetRoot.Locator,
+		targetFilesystemID: observed.filesystemID, NodeRevision: request.TargetRoot.NodeRevision,
+		CredentialRevision: request.TargetRoot.CredentialRevision, RootRevision: rootRevision,
+		RootObservationRevision: rootRevision, FilesystemRevision: filesystemRevision, TargetRevision: rootRevision,
+		FreeBytes: int64(observed.freeBytes), FreeInodes: int64(observed.freeInodes),
+		guidedDeliveryRevision: plan.guided.deliveryRevision,
+		ReadOnly:               true, Complete: true, ObservedAt: now, ExpiresAt: expiresAt,
+	}, nil
+}
+
+// Capture only leaf states justified by the exact job's durable dispatch and
+// receipts. Remote observation happens after this transaction has closed.
+func captureGuidedEligibilityJobTx(
+	ctx context.Context,
+	tx *gorm.DB,
+	plan model.BackupAssetRecoveryPlan,
+	expectation recoveryAuthorityTargetExpectation,
+	snapshot *guidedEligibilityTargetSnapshot,
+) error {
+	if expectation.phase == recoveryAuthorityTargetPreJob {
+		return nil
+	}
+	var job model.BackupAssetRecoveryJob
+	loaded := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+		Where("id = ?", expectation.jobID).Limit(1).Find(&job)
+	if loaded.Error != nil || loaded.RowsAffected != 1 || job.ID != expectation.jobID || job.PlanID != plan.ID ||
+		job.State != string(JobStateRunning) || job.TransitionRevision != expectation.jobTransitionRevision {
+		return ErrRecoveryTargetChanged
+	}
+	delivery, guided, err := loadGuidedDeliveryTx(ctx, tx, plan, job)
+	if err != nil || !guided || delivery.EncryptedDestination != snapshot.target.EncryptedLeaf {
+		return ErrRecoveryTargetChanged
+	}
+	receipts, err := readGuidedReceipts(delivery)
+	if err != nil {
+		return ErrRecoveryTargetChanged
+	}
+	snapshot.deliveryRevision = delivery.Revision
+	if receipts.Publication != nil {
+		if expectation.phase == recoveryAuthorityTargetFreshFirstWrite ||
+			(delivery.Phase != "published" && delivery.Phase != "starting" && delivery.Phase != "checking") ||
+			!receipts.PrepareDispatched || !validDigest(receipts.PrepareClaimDigest) ||
+			!receipts.PublishDispatched || !validDigest(receipts.PublishClaimDigest) ||
+			receipts.Payload == nil || !guidedIdentityValid(receipts.Payload.Identity) ||
+			receipts.Publication.Identity != receipts.Payload.Identity || delivery.PublishedAt == nil ||
+			!validDigest(delivery.PublicationEvidenceDigest) {
+			return ErrRecoveryTargetChanged
+		}
+		snapshot.leafPolicy = guidedEligibilityLeafPublished
+		snapshot.expectedIdentity = receipts.Publication.Identity
+	} else if delivery.Phase == "publishing" {
+		claimDigest := framedDigest("xirang/recovery/guided-dispatch-claim/v1", delivery.IntentDigest, job.ID,
+			expectation.attemptID, expectation.nodeLeaseID, expectation.workerID,
+			strconv.FormatUint(expectation.attemptFence, 10), strconv.FormatUint(expectation.nodeFence, 10),
+			strconv.FormatUint(expectation.jobTransitionRevision, 10), expectation.sourceFenceDigest)
+		if expectation.phase != recoveryAuthorityTargetFreshFirstWrite &&
+			receipts.PrepareDispatched && validDigest(receipts.PrepareClaimDigest) &&
+			receipts.PublishDispatched && receipts.PublishClaimDigest == claimDigest && receipts.Payload != nil &&
+			guidedIdentityValid(receipts.Payload.Identity) && receipts.Inspection != nil &&
+			guidedInspectionValid(*receipts.Inspection) && validDigest(receipts.MarkerSHA256) {
+			snapshot.leafPolicy = guidedEligibilityLeafPublishing
+			snapshot.expectedIdentity = receipts.Payload.Identity
+		}
+	} else if delivery.Phase != "awaiting_files" {
+		return ErrRecoveryTargetChanged
+	}
+	return nil
+}
+
+// A delivery transition between the remote sample and the effect invalidates
+// that sample; in particular an absent leaf cannot authorize completion after
+// a publication receipt is committed.
+func revalidateGuidedEligibilityDeliveryTx(ctx context.Context, tx *gorm.DB, jobID string, revision uint64) error {
+	if revision == 0 {
+		return nil
+	}
+	var delivery model.BackupAssetRecoveryDelivery
+	loaded := tx.WithContext(ctx).Select("revision").Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+		Where("job_id = ?", jobID).Limit(1).Find(&delivery)
+	if loaded.Error != nil || loaded.RowsAffected != 1 || delivery.Revision != revision {
+		return ErrRecoveryTargetChanged
+	}
+	return nil
+}
+
 type recoveryEligibilityTargetGORMPlanSource struct {
-	db *gorm.DB
+	now func() time.Time
+	db  *gorm.DB
 }
 
 func (source *recoveryEligibilityTargetGORMPlanSource) ResolveRecoveryEligibilityTargetPlan(
@@ -537,12 +738,33 @@ func (source *recoveryEligibilityTargetGORMPlanSource) ResolveRecoveryEligibilit
 	}
 	var plan model.BackupAssetRecoveryPlan
 	var preflight model.BackupAssetRecoveryPreflight
+	var guided *guidedEligibilityTargetSnapshot
 	draftPreflight := request.Binding.draftPreflight
 	err := source.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		loaded := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 			Where("id = ?", request.Binding.PlanID).Limit(1).Find(&plan)
 		if loaded.Error != nil || loaded.RowsAffected != 1 || plan.ID != request.Binding.PlanID {
 			return ErrRecoveryTargetUnavailable
+		}
+		if strings.HasPrefix(request.Binding.TargetRootID, "guided-") {
+			target, scoped, targetErr := loadGuidedTargetTx(ctx, tx, plan)
+			if targetErr != nil {
+				return targetErr
+			}
+			if scoped {
+				now := time.Now().UTC()
+				if source.now != nil {
+					now = source.now().UTC()
+				}
+				credential, credentialErr := capturePersistedGuidedCredentialTx(ctx, tx, plan.ID, request.TargetRoot.NodeID, TargetPurposePreflight, now)
+				if credentialErr != nil {
+					return credentialErr
+				}
+				guided = &guidedEligibilityTargetSnapshot{credential: credential, target: target}
+				if leafErr := captureGuidedEligibilityJobTx(ctx, tx, plan, request.Binding.targetExpectation, guided); leafErr != nil {
+					return leafErr
+				}
+			}
 		}
 		if draftPreflight {
 			return nil
@@ -591,6 +813,7 @@ func (source *recoveryEligibilityTargetGORMPlanSource) ResolveRecoveryEligibilit
 	}
 	return recoveryEligibilityTargetPlanSnapshot{
 		privateRelativeLocator: plan.EncryptedTargetRelativePath,
+		guided:                 guided,
 		expiresAt:              expiresAt,
 	}, nil
 }

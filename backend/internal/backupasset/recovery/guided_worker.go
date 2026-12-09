@@ -27,14 +27,16 @@ const (
 // GuidedDeliveryRequest is derived by the worker from the locked executed
 // plan, job, and delivery intent, never from an adapter-supplied path.
 type GuidedDeliveryRequest struct {
-	JobID, AttemptID, NodeLeaseID, WorkerID                       string `json:"-"`
-	PlanID, PlanBindingDigest                                     string `json:"-"`
-	AttemptFence, NodeFence, TransitionRevision                   uint64 `json:"-"`
-	NodeID                                                        uint   `json:"-"`
-	RequiredBytes                                                 uint64 `json:"-"`
-	NodeRevision, CredentialRevision                              string `json:"-"`
-	RootID, RootRevision, RootLocatorDigest, RootLocator          string `json:"-"`
-	Destination, Parent, Name, IntentDigest, LaunchManifestDigest string `json:"-"`
+	JobID, AttemptID, NodeLeaseID, WorkerID                       string                  `json:"-"`
+	PlanID, PlanBindingDigest                                     string                  `json:"-"`
+	AttemptFence, NodeFence, TransitionRevision                   uint64                  `json:"-"`
+	NodeID                                                        uint                    `json:"-"`
+	RequiredBytes                                                 uint64                  `json:"-"`
+	NodeRevision, CredentialRevision                              string                  `json:"-"`
+	RootID, RootRevision, RootLocatorDigest, RootLocator          string                  `json:"-"`
+	Direct                                                        bool                    `json:"-"`
+	ExpectedParent                                                recoverytarget.Identity `json:"-"`
+	Destination, Parent, Name, IntentDigest, LaunchManifestDigest string                  `json:"-"`
 }
 
 func (GuidedDeliveryRequest) String() string           { return "GuidedDeliveryRequest{redacted}" }
@@ -158,8 +160,9 @@ func loadGuidedDeliveryTx(ctx context.Context, tx *gorm.DB, plan model.BackupAss
 		return delivery, false, nil
 	}
 	intent, err := guidedDeliveryIntentDigest(plan, job, delivery.EncryptedDestination, delivery.LaunchManifestDigest)
-	if err != nil || intent != delivery.IntentDigest || TargetMode(job.TargetMode) != TargetModeIsolated ||
-		job.EncryptedWorkspaceRelativeLocator != recoveryWorkspaceLocatorDirectory+"/"+job.ID || delivery.Revision == 0 {
+	workspace, workspaceErr := recoveryWorkspaceLocatorTx(ctx, tx, plan, job.ID)
+	if err != nil || workspaceErr != nil || intent != delivery.IntentDigest || TargetMode(job.TargetMode) != TargetModeIsolated ||
+		job.EncryptedWorkspaceRelativeLocator != workspace || delivery.Revision == 0 {
 		return delivery, false, ErrRecoveryWorkerFenceLost
 	}
 	return delivery, true, nil
@@ -215,12 +218,16 @@ func guidedInspectionValid(inspection GuidedDeliveryInspection) bool {
 	return guidedIdentityValid(inspection.Identity.Root) && guidedIdentityValid(inspection.Identity.Parent)
 }
 
-func guidedRequestFor(plan model.BackupAssetRecoveryPlan, job model.BackupAssetRecoveryJob, delivery model.BackupAssetRecoveryDelivery, claim RecoveryWorkerClaim) GuidedDeliveryRequest {
+func guidedRequestFor(ctx context.Context, tx *gorm.DB, plan model.BackupAssetRecoveryPlan, job model.BackupAssetRecoveryJob, delivery model.BackupAssetRecoveryDelivery, claim RecoveryWorkerClaim) (GuidedDeliveryRequest, error) {
+	target, direct, err := loadGuidedTargetTx(ctx, tx, plan)
+	if err != nil || (direct && delivery.EncryptedDestination != target.EncryptedLeaf) {
+		return GuidedDeliveryRequest{}, ErrRecoveryWorkerFenceLost
+	}
 	parent := path.Dir(delivery.EncryptedDestination)
 	if parent == "." {
 		parent = ""
 	}
-	return GuidedDeliveryRequest{
+	request := GuidedDeliveryRequest{
 		JobID: job.ID, AttemptID: claim.AttemptID, NodeLeaseID: claim.NodeLeaseID, WorkerID: claim.WorkerID,
 		PlanID: plan.ID, PlanBindingDigest: plan.BindingDigest,
 		AttemptFence: claim.AttemptFence, NodeFence: claim.NodeFence, TransitionRevision: claim.TransitionRevision,
@@ -231,6 +238,24 @@ func guidedRequestFor(plan model.BackupAssetRecoveryPlan, job model.BackupAssetR
 		Destination: delivery.EncryptedDestination, Parent: parent, Name: path.Base(delivery.EncryptedDestination),
 		IntentDigest: delivery.IntentDigest, LaunchManifestDigest: delivery.LaunchManifestDigest,
 	}
+	if direct {
+		request.Direct = true
+		request.ExpectedParent = recoverytarget.Identity{Device: target.ParentDevice, Inode: target.ParentInode, MountID: target.ParentMountID}
+	}
+	return request, nil
+}
+
+// GuidedAbsoluteDestination resolves private companion evidence for an already
+// owner-authorized plan. The caller must not expose the plan or companion.
+func GuidedAbsoluteDestination(ctx context.Context, db *gorm.DB, plan model.BackupAssetRecoveryPlan, destination string) (string, error) {
+	target, direct, err := loadGuidedTargetTx(ctx, db, plan)
+	if err != nil || (direct && destination != target.EncryptedLeaf) {
+		return "", ErrRecoveryTargetUnavailable
+	}
+	if !direct {
+		return "", nil
+	}
+	return plan.EncryptedTargetRootLocator + "/" + target.EncryptedLeaf, nil
 }
 
 // guidedEffectTx reuses the existing authenticated plan observation and the
@@ -260,7 +285,10 @@ func (coordinator *WorkerCoordinator) guidedEffectTx(ctx context.Context, claim 
 			(facts.job.WorkspacePhase != string(WorkspacePhaseMarkerCreated) && facts.job.WorkspacePhase != string(WorkspacePhaseWriting)) {
 			return ErrRecoveryWorkerFenceLost
 		}
-		request := guidedRequestFor(facts.plan, facts.job, delivery, claim)
+		request, err := guidedRequestFor(ctx, tx, facts.plan, facts.job, delivery, claim)
+		if err != nil {
+			return err
+		}
 		if expected != nil && request != *expected {
 			return ErrRecoveryWorkerFenceLost
 		}

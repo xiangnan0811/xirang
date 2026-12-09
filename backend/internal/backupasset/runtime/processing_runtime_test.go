@@ -2647,8 +2647,12 @@ func (fake *processingRuntimeMalwareEvidenceReaderFake) ReadAuthorized(
 }
 
 type processingRuntimeWorkRequesterFake struct {
-	requests []processing.WorkRequest
-	err      error
+	requests     []processing.WorkRequest
+	err          error
+	state        processing.ProcessingState
+	onceErr      error
+	onceRequests []processing.WorkRequest
+	once         func(processing.WorkRequest) (processing.WorkResult, error)
 }
 
 func (fake *processingRuntimeWorkRequesterFake) RequestWork(
@@ -2660,6 +2664,16 @@ func (fake *processingRuntimeWorkRequesterFake) RequestWork(
 		return processing.WorkResult{}, fake.err
 	}
 	return processing.WorkResult{InterestID: strings.Repeat("6", 32), Created: true}, nil
+}
+
+func (fake *processingRuntimeWorkRequesterFake) RequestWorkOnce(
+	_ context.Context, request processing.WorkRequest,
+) (processing.WorkResult, error) {
+	fake.onceRequests = append(fake.onceRequests, request)
+	if fake.once != nil {
+		return fake.once(request)
+	}
+	return processing.WorkResult{State: fake.state}, fake.onceErr
 }
 
 func processingRuntimeFoundation(t *testing.T, db *gorm.DB, root string, enabled, local bool) *backupasset.FoundationService {

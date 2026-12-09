@@ -183,6 +183,7 @@ type RecoveryEligibilityTargetObservation struct {
 	targetContentVerified     bool
 	verifiedTargetDigest      string
 	verifiedTargetBytes       int64
+	guidedDeliveryRevision    uint64
 }
 
 func (RecoveryEligibilityTargetObservation) String() string {
@@ -525,6 +526,9 @@ func (authority *RecoveryEligibilityAuthority) RevalidateRecoveryAuthorityTx(
 	); err != nil {
 		return recoveryEligibilityRevalidationError(ctx, err)
 	}
+	if err := revalidateGuidedEligibilityDeliveryTx(ctx, tx, binding.targetExpectation.jobID, observation.binding.target.guidedDeliveryRevision); err != nil {
+		return err
+	}
 	finishedAt := authority.now().UTC()
 	if finishedAt.IsZero() || finishedAt.Before(now) || !finishedAt.Before(observation.expiresAt.UTC()) {
 		return ErrRecoveryTargetChanged
@@ -763,6 +767,7 @@ func recoveryEligibilityBindingDigest(binding recoveryEligibilityBinding) string
 		binding.target.ExpiresAt.UTC().Format(time.RFC3339Nano), strconv.FormatBool(binding.target.ReadOnly),
 		strconv.FormatBool(binding.target.targetContentVerified), binding.target.verifiedTargetDigest,
 		strconv.FormatInt(binding.target.verifiedTargetBytes, 10),
+		strconv.FormatUint(binding.target.guidedDeliveryRevision, 10),
 		strconv.FormatBool(binding.target.Complete), strconv.FormatBool(binding.sourceAccessible),
 		strconv.FormatBool(binding.overlapsXirangRoot), strconv.FormatBool(binding.overlapsSourceRoot),
 		strconv.FormatInt(binding.reservedBytes, 10), strconv.FormatInt(binding.reservedInodes, 10),

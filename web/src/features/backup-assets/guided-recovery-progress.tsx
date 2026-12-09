@@ -108,9 +108,12 @@ export function GuidedRecoveryProgress({
   const nodeName = targets.nodes.status === "ready"
     ? targets.nodes.items.find((node) => node.id === job.targetNodeId)?.name ?? null
     : null;
-  const rootLabel = targets.roots.status === "ready"
+  // A restore planned by path has no registered root to name; its full path already says where.
+  const rootLabel = delivery.absoluteDestination === null && targets.roots.status === "ready"
     ? targets.roots.items.find((root) => root.rootId === job.targetRootId)?.label ?? null
     : null;
+  const folderPath = delivery.absoluteDestination ?? delivery.destination;
+  const folderPrefix = [nodeName, rootLabel].filter((part) => part !== null).join(" · ");
   const { completedItems, totalItems, bytesWritten } = job.progress;
   const failureKey = view.summary === "failed" || view.summary === "unknown"
     ? delivery.phase === "failed" || delivery.phase === "unknown"
@@ -131,10 +134,10 @@ export function GuidedRecoveryProgress({
       <dl className="grid min-w-0 gap-x-4 gap-y-2 text-xs sm:grid-cols-[auto_1fr]">
         <dt className="text-muted-foreground">{t("backupAssets.guided.progress.folder")}</dt>
         <dd className="min-w-0 font-mono [overflow-wrap:anywhere]">
-          {[nodeName, rootLabel].filter((part) => part !== null).join(" · ")}
-          {nodeName !== null || rootLabel !== null ? " / " : null}
+          {folderPrefix}
+          {folderPrefix !== "" ? (delivery.absoluteDestination === null ? " / " : " · ") : null}
           {/* Break after each path separator first; overflow-wrap still splits a segment too long for a line. */}
-          {delivery.destination.split("/").flatMap((segment, index) => (
+          {folderPath.split("/").flatMap((segment, index) => (
             index === 0 ? [segment] : ["/", <wbr key={index} />, segment]
           ))}
         </dd>

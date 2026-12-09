@@ -607,8 +607,8 @@ func (service *ResultLifecycleService) loadRecoveryPublicationItemsTx(
 	if loaded.Error != nil {
 		return nil, loaded.Error
 	}
-	workspaceLocator := recoveryWorkspaceLocatorDirectory + "/" + job.ID
-	if loaded.RowsAffected != 1 || PlanState(plan.State) != PlanStateExecuted || plan.RequesterID == 0 ||
+	workspaceLocator, locatorErr := recoveryWorkspaceLocatorTx(ctx, tx, plan, job.ID)
+	if locatorErr != nil || loaded.RowsAffected != 1 || PlanState(plan.State) != PlanStateExecuted || plan.RequesterID == 0 ||
 		plan.ID != job.PlanID || job.PlanBindingDigest != plan.BindingDigest || job.SelectionDigest != plan.SelectionDigest ||
 		job.SourceRevisionDigest != plan.SourceRevisionDigest || job.TargetMode != plan.TargetMode ||
 		job.TargetNodeID != plan.TargetNodeID || job.TargetRootID != plan.TargetRootID ||
@@ -2942,13 +2942,13 @@ func loadRecoveryCleanupTargetBindingTx(
 		(!requireMarkerValidation && !emptyRecoveryMarkerValidation(job) && !validRecoveryMarkerValidation(job)) {
 		return recoveryCleanupTargetBinding{}, ErrRecoveryResultCleanupValidationFailed
 	}
-	sessionBinding, err := newRecoveryTargetSessionBinding(plan)
+	sessionBinding, err := newRecoveryTargetSessionBindingTx(ctx, tx, plan)
 	if err != nil {
 		return recoveryCleanupTargetBinding{}, ErrRecoveryResultCleanupValidationFailed
 	}
 
-	workspaceLocator := recoveryWorkspaceLocatorDirectory + "/" + job.ID
-	if job.EncryptedWorkspaceRelativeLocator != workspaceLocator ||
+	workspaceLocator, err := recoveryWorkspaceLocatorTx(ctx, tx, plan, job.ID)
+	if err != nil || job.EncryptedWorkspaceRelativeLocator != workspaceLocator ||
 		job.WorkspaceBindingDigest != recoveryWorkspaceBindingDigest(plan, job.ID, workspaceLocator) {
 		return recoveryCleanupTargetBinding{}, ErrRecoveryResultCleanupValidationFailed
 	}

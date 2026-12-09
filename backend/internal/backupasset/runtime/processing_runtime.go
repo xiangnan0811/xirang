@@ -219,6 +219,10 @@ type processingMalwareWorkRequester interface {
 	RequestWork(context.Context, processing.WorkRequest) (processing.WorkResult, error)
 }
 
+type processingMalwareWorkOnceRequester interface {
+	RequestWorkOnce(context.Context, processing.WorkRequest) (processing.WorkResult, error)
+}
+
 type processingMalwareEvidence struct {
 	ArtifactID    string
 	PlaintextSize int64
@@ -589,21 +593,13 @@ func (runtime *managedProcessingRuntime) requestMalwareContinuation(
 	if runtime.malwareWork == nil {
 		return fmt.Errorf("%w: malware continuation coordinator unavailable", processing.ErrInvalidContract)
 	}
-	descriptor := processing.WorkDescriptorV1{
-		SchemaVersion: 1, Source: asset.Ref, CatalogGenerationID: asset.CatalogGenerationID,
-		SourceFingerprint: asset.SourceFingerprint, EntryFingerprint: asset.EntryFingerprint,
-		ProviderCapabilityRevision: asset.ProviderCapabilityRevision,
-		Capability:                 profile.Capability, CapabilitySchema: profile.CapabilitySchema,
-		PipelineFingerprint: pipeline, OutputProfile: profile.OutputProfile,
-		SecurityPolicyRevision: processingSecurityPolicyRevision,
-		Parameters:             processing.CanonicalProductionParameters(profile),
-	}
-	if err := processing.ValidateProductionWorkDescriptorV1(descriptor, false); err != nil {
+	descriptor, err := malwareWorkDescriptor(asset, profile, pipeline)
+	if err != nil {
 		return err
 	}
 	digest := sha256.Sum256([]byte("xirang.processing.malware-continuation.v1\x00" +
 		asset.Ref.RecoveryPointID + "\x00" + asset.Ref.EntryID))
-	_, err := runtime.malwareWork.RequestWork(ctx, processing.WorkRequest{
+	_, err = runtime.malwareWork.RequestWork(ctx, processing.WorkRequest{
 		Descriptor: descriptor,
 		Interest: processing.InterestRequest{
 			OwnerKind: processing.InterestSystem, OwnerKey: "malware:" + hex.EncodeToString(digest[:]),
@@ -614,6 +610,77 @@ func (runtime *managedProcessingRuntime) requestMalwareContinuation(
 		return nil
 	}
 	return err
+}
+
+func malwareWorkDescriptor(asset content.AuthorizedAsset, profile capabilityspec.Profile, pipeline string) (processing.WorkDescriptorV1, error) {
+	descriptor := processing.WorkDescriptorV1{
+		SchemaVersion: 1, Source: asset.Ref, CatalogGenerationID: asset.CatalogGenerationID,
+		SourceFingerprint: asset.SourceFingerprint, EntryFingerprint: asset.EntryFingerprint,
+		ProviderCapabilityRevision: asset.ProviderCapabilityRevision,
+		Capability:                 profile.Capability, CapabilitySchema: profile.CapabilitySchema,
+		PipelineFingerprint: pipeline, OutputProfile: profile.OutputProfile,
+		SecurityPolicyRevision: processingSecurityPolicyRevision,
+		Parameters:             processing.CanonicalProductionParameters(profile),
+	}
+	if err := processing.ValidateProductionWorkDescriptorV1(descriptor, false); err != nil {
+		return processing.WorkDescriptorV1{}, err
+	}
+	return descriptor, nil
+}
+
+// guidedMalwareAdmission returns pending only for exact admitted live work.
+// A current or concurrently completed result must pass the strict reader.
+func (runtime *managedProcessingRuntime) guidedMalwareAdmission(ctx context.Context, asset content.AuthorizedAsset, ownerKey string) (bool, error) {
+	profile, ok := capabilityspec.Lookup(capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1, false)
+	if !ok || runtime.malwareEvidence == nil {
+		return false, managedRecoveryEligibilityUnavailable()
+	}
+	pipeline, err := runtime.activePipelineFingerprint(ctx, profile.Capability, profile.OutputProfile)
+	if err != nil || pipeline == "" {
+		return false, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	bundle, err := runtime.activeUpdaterFingerprint(ctx)
+	if err != nil || bundle == "" {
+		return false, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	_, found, err := runtime.currentMalwareEvidence(ctx, asset, profile, pipeline)
+	if err != nil {
+		return false, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	if found {
+		_, err = runtime.recoverySecurityObservation(ctx, asset)
+		return false, err
+	}
+	if asset.Size > profile.Limits.MaxInputBytes {
+		return false, managedRecoveryEligibilityUnavailable()
+	}
+	requester, ok := runtime.malwareWork.(processingMalwareWorkOnceRequester)
+	if !ok {
+		return false, managedRecoveryEligibilityUnavailable()
+	}
+	descriptor, err := malwareWorkDescriptor(asset, profile, pipeline)
+	if err != nil {
+		return false, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	result, err := requester.RequestWorkOnce(ctx, processing.WorkRequest{
+		Descriptor: descriptor,
+		Interest: processing.InterestRequest{OwnerKind: processing.InterestSystem, OwnerKey: ownerKey,
+			PriorityClass: processing.PriorityInteractive, Priority: 900},
+	})
+	if err != nil {
+		return false, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	switch result.State {
+	case processing.ProcessingQueued, processing.ProcessingLeased, processing.ProcessingFetching,
+		processing.ProcessingMaterializing, processing.ProcessingProcessing, processing.ProcessingUploading,
+		processing.ProcessingValidating, processing.ProcessingRetryWait:
+		return true, nil
+	case processing.ProcessingSucceeded:
+		_, err = runtime.recoverySecurityObservation(ctx, asset)
+		return false, err
+	default:
+		return false, managedRecoveryEligibilityUnavailable()
+	}
 }
 
 func (runtime *managedProcessingRuntime) scheduleSecretContinuations(ctx context.Context) (int, error) {

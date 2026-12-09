@@ -46,7 +46,7 @@ func guidedTestValues() (GuidedDeliveryRequest, GuidedDeliveryPermit, GuidedDeli
 	return request, permit, inspection, payload, items
 }
 func guidedTestTransport(helper *guidedTestHelper) *guidedTransport {
-	return &guidedTransport{open: func(context.Context, GuidedDeliveryPermit, GuidedDeliveryRequest, recoveryhelpertransport.Frame) (guidedHelper, error) {
+	return &guidedTransport{open: func(context.Context, GuidedDeliveryPermit, GuidedDeliveryRequest, recoveryhelpertransport.Frame, string) (guidedHelper, error) {
 		return helper, nil
 	}}
 }
@@ -97,6 +97,35 @@ func TestGuidedTransportFramesAndReceipts(t *testing.T) {
 	}
 	if !helper.closed {
 		t.Fatal("helper was not closed")
+	}
+}
+
+func TestGuidedTransportBindsDirectIdentity(t *testing.T) {
+	request, _, inspection, _, _ := guidedTestValues()
+	request.Direct, request.Parent = true, ""
+	request.ExpectedParent = inspection.Identity.Root
+	inspection.Identity.Parent = request.ExpectedParent
+	permit := GuidedDeliveryPermit{request: request, validate: func(context.Context) error { return nil }}
+	helper := &guidedTestHelper{}
+	helper.run = func(_ context.Context, req recoverytarget.Request) (recoverytarget.Response, error) {
+		if req.DirectParent == nil || *req.DirectParent != request.ExpectedParent {
+			t.Fatal("direct identity omitted from helper request")
+		}
+		response := guidedTestResponse(recoverytarget.Ready)
+		response.Identity, response.AvailableBytes = &inspection.Identity, &inspection.AvailableBytes
+		return response, nil
+	}
+	transport := guidedTestTransport(helper)
+	if _, err := transport.Inspect(context.Background(), permit, request); err != nil {
+		t.Fatalf("direct inspect: %v", err)
+	}
+	inspection.Identity.Parent.Inode++
+	if _, err := transport.Inspect(context.Background(), permit, request); !errors.Is(err, ErrGuidedDeliveryUnknown) {
+		t.Fatalf("accepted mismatched parent identity: %v", err)
+	}
+	request.Direct = false
+	if wire := guidedFrame(request, "inspect"); wire.DirectParent != nil {
+		t.Fatal("registered request acquired direct binding")
 	}
 }
 

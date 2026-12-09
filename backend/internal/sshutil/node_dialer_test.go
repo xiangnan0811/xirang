@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -234,6 +235,63 @@ func TestNilNodeDialerFailsClosedWithoutPanic(t *testing.T) {
 	_, err := dialer.Dial(context.Background(), model.Node{ID: 1}, PurposeRepositoryProbe, DialAuditContext{Action: "repository.probe"})
 	if err == nil {
 		t.Fatal("nil NodeDialer unexpectedly succeeded")
+	}
+}
+
+func TestNodeDialerPreparedAuthAuditsCapturedCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fail       bool
+		withClient bool
+		outcome    string
+	}{
+		{name: "success", withClient: true, outcome: "success"},
+		{name: "failure", fail: true, outcome: "failure"},
+		{name: "missing client", outcome: "success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupNodeDialerDB(t)
+			key := model.SSHKey{Name: "captured-key", PrivateKey: nodeDialerTestPrivateKey(t)}
+			if err := db.Create(&key).Error; err != nil {
+				t.Fatal(err)
+			}
+			credential := ResolvedCredential{Kind: "ssh_key", Source: "ssh_key_id=" + strconv.FormatUint(uint64(key.ID), 10), KeyID: &key.ID}
+			dialer := NewNodeDialer(db)
+			dialer.buildAuth = func(model.Node, *gorm.DB, string) ([]ssh.AuthMethod, ResolvedCredential, error) {
+				t.Fatal("prepared credential was resolved again")
+				return nil, ResolvedCredential{}, nil
+			}
+			dialer.dial = func(_ context.Context, address, user string, auth []ssh.AuthMethod, callback ssh.HostKeyCallback) (*ssh.Client, error) {
+				if address != "example.invalid:22" || user != "reader" || len(auth) != 1 || callback == nil {
+					t.Fatalf("unexpected prepared dial: %q %q", address, user)
+				}
+				if tc.fail {
+					return nil, errors.New("FAKE_SECRET_REMOTE_ERROR")
+				}
+				if tc.withClient {
+					return &ssh.Client{}, nil
+				}
+				return nil, nil
+			}
+			_, err := dialer.DialWithPreparedAuth(context.Background(), model.Node{ID: 17, Host: "example.invalid", Username: "reader"}, PurposeRecoveryPreflight, DialAuditContext{}, []ssh.AuthMethod{ssh.Password("FAKE_SECRET_AUTH")}, credential, ssh.InsecureIgnoreHostKey())
+			if (err != nil) != tc.fail || (err != nil && strings.Contains(err.Error(), "FAKE_SECRET")) {
+				t.Fatalf("unsanitized or unexpected error: %v", err)
+			}
+			var event model.CredentialAuditEvent
+			if err := db.Where("action = ?", "recovery_preflight").First(&event).Error; err != nil {
+				t.Fatal(err)
+			}
+			if event.Outcome != tc.outcome || event.Purpose != PurposeRecoveryPreflight || event.SSHKeyID == nil || *event.SSHKeyID != key.ID || strings.Contains(fmt.Sprintf("%+v", event), "FAKE_SECRET") {
+				t.Fatalf("unexpected audit: %+v", event)
+			}
+			var persisted model.SSHKey
+			if err := db.First(&persisted, key.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if (persisted.LastUsedAt != nil) != tc.withClient {
+				t.Fatalf("unexpected captured key accounting: %v", persisted.LastUsedAt)
+			}
+		})
 	}
 }
 

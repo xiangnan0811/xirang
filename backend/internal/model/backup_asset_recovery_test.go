@@ -539,6 +539,7 @@ func TestBackupAssetRecoverySensitiveFieldsEncryptAndStayOutOfJSON(t *testing.T)
 		{model: &BackupAssetRecoveryJob{}, field: "EncryptedWorkspaceRelativeLocator"},
 		{model: &BackupAssetRecoveryDelivery{}, field: "EncryptedDestination"},
 		{model: &BackupAssetRecoveryDelivery{}, field: "EncryptedExecutionReceipts"},
+		{model: &BackupAssetGuidedTarget{}, field: "EncryptedLeaf"},
 		{model: &BackupAssetRecoveryResult{}, field: "EncryptedRelativeLocator"},
 	}
 

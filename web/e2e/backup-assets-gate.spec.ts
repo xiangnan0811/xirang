@@ -850,6 +850,147 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
   expect(calls).toEqual(["plan", "preflight", "intent", "proof", "start"]);
 });
 
+test("guided restore on a node without registered destinations restores to a full path by keyboard on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const repo = { ...fixture.repositories[0], provider_kind: "rsync", version_mode: "full_copy_tree" };
+  const planId = "d".repeat(32);
+  const preflightId = "e".repeat(32);
+  const jobId = "f".repeat(32);
+  const digest = "9".repeat(64);
+  const proof = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+  const operation = "1".repeat(64);
+  const emptyDelete = "2".repeat(64);
+  const calls: string[] = [];
+  const time = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 300_000).toISOString();
+  const stamp = { created_at: time, updated_at: time };
+  // The server issues an opaque root for a path plan; the browser never sees a host path in it.
+  const target = { target_mode: "isolated", target_node_id: 12, target_root_id: "g-5f1c2a" };
+  const metrics = { estimated_items: 3, estimated_bytes: 4096 };
+
+  await page.route((url) => url.pathname.startsWith("/api/v1/"), async (route) => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname.slice("/api/v1".length);
+    if (request.method() !== "GET" && pathname.startsWith("/settings/")) calls.push(`settings:${pathname}`);
+    switch (pathname) {
+      case "/backup-repositories":
+        return route.fulfill(envelope({ items: [repo], next_cursor: null }));
+      case "/nodes":
+        return route.fulfill(envelope([{ id: 12, name: "racknerd-bf-2025-dc3", host: "target.example.test" }]));
+      case "/settings/backup-assets/recovery/target-roots":
+        return route.fulfill(envelope({ schema_version: 1, items: [] }));
+      case "/recovery-plans/guided/launch-options":
+        calls.push("launch-options");
+        return route.fulfill(envelope(null, 503));
+      case "/recovery-plans/guided":
+        calls.push("plan");
+        expect(request.postDataJSON()).toMatchObject({ target_node_id: 12, absolute_destination: "/opt/kuma-restored" });
+        expect(request.postDataJSON()).not.toHaveProperty("target_root_id");
+        return route.fulfill(envelope({
+          schema_version: 1, id: planId, revision: "1", state: "draft", ...target, ...metrics, ...stamp,
+          repository_id: repo.id, recovery_point_id: fixture.ids.onlineRecoveryPoint, conflict_policy: "fail_on_conflict",
+          security_decision: "allow_clean", selection_digest: "3".repeat(64),
+          operation_set_digest: operation, delete_set_digest: emptyDelete,
+        }));
+      case `/recovery-plans/${planId}/preflights`:
+        calls.push("preflight");
+        return route.fulfill(envelope({
+          schema_version: 1, plan_id: planId, plan_revision: "2", persisted: true, eligible: true, preferred: true,
+          reasons: [], preflight_id: preflightId, preflight_revision: "p1", target_mode: "isolated", conflict_policy: "fail_on_conflict",
+          operation_set_digest: operation, delete_set_digest: emptyDelete,
+          impact: { ...metrics, create_count: 3, overwrite_count: 0, skip_count: 0, delete_count: 0 },
+          security: { decision: "allow_clean", finding_count: 0, overridable_categories: [] }, observed_at: time, expires_at: expiresAt,
+        }));
+      case `/recovery-plans/${planId}/guided-intent`:
+        calls.push("intent");
+        expect(request.postDataJSON()).toMatchObject({ destination: "kuma-restored", start_after_restore: false });
+        return route.fulfill(envelope({ schema_version: 1, intent_digest: digest }));
+      case "/auth/step-up":
+        calls.push("proof");
+        expect(request.postDataJSON()).toMatchObject({ step_up_action: "asset.guided_recover", intent_digest: digest });
+        return route.fulfill(envelope({ proof, expires_at: expiresAt, proof_ttl_seconds: 300 }));
+      case `/recovery-plans/${planId}/guided-start`:
+        calls.push("start");
+        expect(request.postDataJSON()).toMatchObject({ destination: "kuma-restored", start_after_restore: false });
+        expect(request.headers()["x-xirang-step-up"]).toBe(proof);
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }));
+      case `/recovery-plans/${planId}/guided-job`:
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: calls.includes("start") ? jobId : null }));
+      case `/recovery-jobs/${jobId}`:
+        return route.fulfill(envelope({
+          schema_version: 1, id: jobId, plan_id: planId, state: "succeeded", revision: "3", ...target, ...metrics, ...stamp,
+          progress: { total_items: 3, completed_items: 3, succeeded_items: 3, failed_items: 0, skipped_items: 0, bytes_written: 4096 },
+        }));
+      // Core pairs a succeeded job only with a succeeded delivery.
+      case `/recovery-jobs/${jobId}/delivery`:
+        return route.fulfill(envelope({
+          schema_version: 1, job_id: jobId, phase: "succeeded", files_published: true, start_requested: false,
+          destination: "kuma-restored", absolute_destination: "/opt/kuma-restored",
+        }));
+      default:
+        return route.fallback();
+    }
+  });
+  const copy = en.backupAssets.guided;
+  await page.goto(liveRoute);
+  await page.getByRole("button", { name: copy.restorePoint }).click();
+  const dialog = page.getByRole("dialog", { name: copy.formTitle });
+
+  // The only node has no registered destinations: one full-path field replaces the destination picker.
+  const path = dialog.getByLabel(copy.form.path);
+  await expect(path).toBeVisible();
+  await expect(dialog.getByLabel(en.backupAssets.recovery.target.root)).toHaveCount(0);
+  await expect(dialog.getByText(/administrator/i)).toHaveCount(0);
+
+  // The failed source check is named, retryable, and never silently turns into a files-only restore.
+  await expect(dialog.getByText(copy.launch.error)).toBeVisible();
+  const launchReads = () => calls.filter((call) => call === "launch-options").length;
+  const readsBeforeRetry = launchReads();
+  await dialog.getByRole("button", { name: en.common.retry }).press("Enter");
+  await expect.poll(launchReads).toBeGreaterThan(readsBeforeRetry);
+  await expect(dialog.getByText(copy.launch.error)).toBeVisible();
+  // Focus stays in the section being retried instead of falling back to the dialog.
+  await expect(dialog.getByRole("group", { name: copy.form.afterLegend })).toBeFocused();
+  const restoreCalls = () => calls.filter((call) => call !== "launch-options");
+  const filesOnly = dialog.getByRole("button", { name: copy.form.submitFilesOnly });
+  await expect(filesOnly).toBeDisabled();
+
+  // Another job's private workspace is never a destination, at any depth.
+  await path.fill("/srv/.xirang-guided-jobs/0123456789abcdef0123456789abcdef/kuma-restored");
+  await expect(dialog.getByText(copy.form.pathIssue.workspace)).toBeVisible();
+  await expect(path).toHaveAttribute("aria-invalid", "true");
+  await expect(filesOnly).toBeDisabled();
+  await path.fill("");
+
+  await path.focus();
+  await page.keyboard.type("/kuma-restored");
+  await expect(dialog.getByText(copy.form.pathIssue.top_level)).toBeVisible();
+  await expect(filesOnly).toBeDisabled();
+  await page.keyboard.press("Home");
+  await page.keyboard.type("/opt");
+  await expect(path).toHaveValue("/opt/kuma-restored");
+  await expect(dialog.getByText("racknerd-bf-2025-dc3 · /opt/kuma-restored")).toBeVisible();
+  await expect(filesOnly).toBeEnabled();
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  expect(restoreCalls()).toEqual([]);
+
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel(en.stepUp.codeLabel)).toBeFocused();
+  await page.keyboard.type("123456");
+  await page.keyboard.press("Enter");
+
+  const folder = page.getByRole("definition").filter({ hasText: "racknerd-bf-2025-dc3 · /opt/kuma-restored" });
+  await expect(page.getByText(copy.progress.filesPublished, { exact: true })).toBeVisible();
+  await expect(folder).toBeVisible();
+  await page.reload();
+  await expect(folder).toBeVisible();
+  expect(page.url()).not.toContain("kuma-restored");
+  expect(await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]))).not.toContain("kuma-restored");
+  expect(restoreCalls()).toEqual(["plan", "preflight", "intent", "proof", "start"]);
+});
+
 for (const scenario of [
   {
     language: "zh" as const,

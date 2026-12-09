@@ -67,6 +67,7 @@ type WorkResult struct {
 	JobID      string
 	InterestID string
 	WorkKey    string
+	State      ProcessingState
 	Created    bool
 }
 
@@ -160,6 +161,138 @@ func (coordinator *Coordinator) RequestWork(ctx context.Context, request WorkReq
 		return WorkResult{}, err
 	}
 	return result, nil
+}
+
+// RequestWorkOnce preserves the outcome for an owner across repeated requests.
+// Published output is only an indication to reread and verify the artifact.
+func (coordinator *Coordinator) RequestWorkOnce(ctx context.Context, request WorkRequest) (WorkResult, error) {
+	if err := ValidateWorkDescriptorV1(request.Descriptor); err != nil {
+		return WorkResult{}, err
+	}
+	if err := validateInterestRequest(request.Interest); err != nil {
+		return WorkResult{}, err
+	}
+	workKey, err := ComputeWorkKey(request.Descriptor)
+	if err != nil {
+		return WorkResult{}, err
+	}
+	canonical, err := json.Marshal(request.Descriptor)
+	if err != nil {
+		return WorkResult{}, fmt.Errorf("marshal work descriptor: %w", err)
+	}
+	var response WorkResult
+	err = coordinator.retryConflicts(ctx, func() error {
+		return backfillTransaction(ctx, coordinator.db, func(tx *gorm.DB) error {
+			if err := backupasset.ValidateRecoveryPointWriteAdmissionTx(ctx, tx, request.Descriptor.Source.RecoveryPointID); err != nil {
+				return err
+			}
+			var published model.BackupAssetDerivedArtifactSet
+			result := tx.WithContext(ctx).Where("work_key = ? AND recovery_point_id = ? AND state = ?", workKey, request.Descriptor.Source.RecoveryPointID, "active").Limit(1).Find(&published)
+			if result.Error != nil {
+				return fmt.Errorf("load published processing output: %w", result.Error)
+			}
+			if result.RowsAffected == 1 {
+				response = WorkResult{JobID: published.JobID, WorkKey: workKey, State: ProcessingSucceeded}
+				return nil
+			}
+			var job model.BackupAssetProcessingJob
+			result = tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("work_key = ? AND recovery_point_id = ? AND EXISTS (SELECT 1 FROM backup_asset_processing_interests AS interests WHERE interests.job_id = backup_asset_processing_jobs.id AND interests.owner_kind = ? AND interests.owner_key = ?)", workKey, request.Descriptor.Source.RecoveryPointID, request.Interest.OwnerKind, request.Interest.OwnerKey).
+				Order("created_at DESC, id DESC").Limit(1).Find(&job)
+			if result.Error != nil {
+				return fmt.Errorf("load owned processing job: %w", result.Error)
+			}
+			if result.RowsAffected == 1 {
+				response = WorkResult{JobID: job.ID, WorkKey: workKey, State: coordinator.onceJobState(job)}
+				var interest model.BackupAssetProcessingInterest
+				if err := tx.WithContext(ctx).Where("job_id = ? AND owner_kind = ? AND owner_key = ?", job.ID, request.Interest.OwnerKind, request.Interest.OwnerKey).
+					Order("active DESC, created_at DESC, id DESC").First(&interest).Error; err != nil {
+					return fmt.Errorf("load owned processing interest: %w", err)
+				}
+				response.InterestID = interest.ID
+				if !interest.Active && !isTerminalState(response.State) {
+					response.State = ProcessingCanceled
+				}
+				if response.State == ProcessingSucceeded || isTerminalState(response.State) || response.State == ProcessingCancelRequested {
+					return nil
+				}
+				return coordinator.requireCompatibleWorkerTx(ctx, tx, request.Descriptor, request.Interest.PriorityClass)
+			}
+			if err := coordinator.requireCompatibleWorkerTx(ctx, tx, request.Descriptor, request.Interest.PriorityClass); err != nil {
+				return err
+			}
+			job, created, err := coordinator.findOrCreateJobTx(ctx, tx, request, workKey, canonical)
+			if err != nil {
+				return err
+			}
+			response = WorkResult{JobID: job.ID, WorkKey: workKey, Created: created, State: coordinator.onceJobState(job)}
+			if isTerminalState(response.State) || response.State == ProcessingCancelRequested {
+				return nil
+			}
+			interestID, err := coordinator.upsertInterestTx(ctx, tx, job.ID, request.Interest)
+			if err != nil {
+				return err
+			}
+			if err := coordinator.recomputePriorityTx(ctx, tx, job.ID); err != nil {
+				return err
+			}
+			response.InterestID = interestID
+			return nil
+		})
+	})
+	if err != nil {
+		return WorkResult{}, err
+	}
+	return response, nil
+}
+
+func (coordinator *Coordinator) onceJobState(job model.BackupAssetProcessingJob) ProcessingState {
+	state := ProcessingState(job.State)
+	if !job.IsCurrent && !isTerminalState(state) {
+		return ProcessingExpired
+	}
+	if !isTerminalState(state) && state != ProcessingCancelRequested &&
+		(!coordinator.utcNow().Before(job.AbsoluteDeadline.UTC()) ||
+			(state == ProcessingRetryWait && (job.RetryCount > coordinator.config.RetryMax || job.RetryAt == nil || !job.RetryAt.UTC().Before(job.AbsoluteDeadline.UTC())))) {
+		return ProcessingExpired
+	}
+	return state
+}
+
+// workerActivityGrace allows two pull leases plus a 30-second request timeout,
+// including the normal idle poll/backoff and the throttled activity update.
+func (coordinator *Coordinator) workerActivityGrace() time.Duration {
+	return 2*coordinator.config.PullLease + 30*time.Second
+}
+
+func (coordinator *Coordinator) requireCompatibleWorkerTx(ctx context.Context, tx *gorm.DB, descriptor WorkDescriptorV1, priority PriorityClass) error {
+	query := tx.WithContext(ctx).Table("backup_asset_worker_identities AS workers").
+		Joins("JOIN backup_asset_worker_capabilities AS capabilities ON capabilities.worker_id = workers.id").
+		Where(`workers.trust_state = ? AND workers.health_state = ? AND workers.last_seen_at >= ? AND capabilities.health_state = ?
+			AND capabilities.capability = ? AND capabilities.capability_schema = ?
+			AND capabilities.pipeline_fingerprint = ? AND capabilities.output_profile = ?`,
+			"active", "ready", coordinator.utcNow().Add(-coordinator.workerActivityGrace()), "ready", descriptor.Capability, descriptor.CapabilitySchema,
+			descriptor.PipelineFingerprint, descriptor.OutputProfile)
+	interactive := priority == PriorityInteractive && coordinator.config.InteractiveReservedSlots > 0
+	background := coordinator.config.BackgroundSlots > 0
+	switch {
+	case interactive && background:
+		query = query.Where("(workers.interactive_slots > 0 OR workers.background_slots > 0)")
+	case interactive:
+		query = query.Where("workers.interactive_slots > 0")
+	case background:
+		query = query.Where("workers.background_slots > 0")
+	default:
+		return ErrNotDeployed
+	}
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		return fmt.Errorf("check compatible Workers: %w", err)
+	}
+	if count == 0 {
+		return ErrNotDeployed
+	}
+	return nil
 }
 
 func (coordinator *Coordinator) requestWorkTx(ctx context.Context, tx *gorm.DB, request WorkRequest) (WorkResult, error) {

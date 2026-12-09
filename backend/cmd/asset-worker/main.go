@@ -136,7 +136,7 @@ func parseAssetWorkerOptions(args []string) (assetWorkerOptions, error) {
 	flags.IntVar(&options.runner.InteractiveSlots, "interactive-slots", 1, "interactive reserved slots")
 	flags.IntVar(&options.runner.BackgroundSlots, "background-slots", 1, "background slots")
 	flags.DurationVar(&options.runner.HeartbeatInterval, "heartbeat-interval", 10*time.Second, "attempt heartbeat interval")
-	flags.DurationVar(&options.runner.PullBackoff, "pull-backoff", time.Second, "empty pull backoff")
+	flags.DurationVar(&options.runner.PullBackoff, "pull-backoff", time.Second, "pull retry backoff (empty pulls capped at 30s)")
 	flags.DurationVar(&options.runner.GracePeriod, "grace-period", 30*time.Second, "bounded shutdown grace")
 	flags.StringVar(&options.tools.WorkspaceRoot, "workspace-root", "/run/xirang/asset-jobs", "private noexec tmpfs workspace")
 	flags.IntVar(&options.tools.StdoutLimit, "tool-stdout-limit", 16<<10, "bounded tool stdout")

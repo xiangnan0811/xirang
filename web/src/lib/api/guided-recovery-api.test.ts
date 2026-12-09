@@ -6,6 +6,7 @@ import { server } from "@/test/mocks/server";
 import { ApiError, isStepUpRequiredError, type RequestOptions } from "./core";
 import {
   createGuidedRecoveryApi,
+  guidedAbsoluteDestinationProblem,
   isGuidedDestination,
   mapGuidedDelivery,
   mapGuidedLaunchOptions,
@@ -171,6 +172,111 @@ describe("guided plan creation", () => {
       await expect(api.createPlan(token, { ...input, ...bad })).rejects.toThrow("invalid guided recovery request");
     }
     expect(calls).toHaveLength(0);
+  });
+
+  it("plans by path with only the absolute destination and accepts the server-issued opaque root", async () => {
+    const calls = serve("post", "/recovery-plans/guided", () => ok(rawPlan({ target_root_id: "g-5f1c2a" }), 201));
+    const result = await createGuidedRecoveryApi().createPlan(token, {
+      ...source, targetNodeId: 9, absoluteDestination: "/opt/kuma-restored", idempotencyKey,
+    });
+
+    expect(result.status === "available" && result.value).toMatchObject({ id: planId, targetRootId: "g-5f1c2a" });
+    expect(calls[0].body).toEqual({
+      schema_version: 1, repository_id: repositoryId, recovery_point_id: recoveryPointId,
+      catalog_generation_id: catalogGenerationId, target_node_id: 9, absolute_destination: "/opt/kuma-restored",
+    });
+  });
+
+  it("never sends both targets, neither, or a path the server would have to clean", async () => {
+    const calls = serve("post", "/recovery-plans/guided", () => ok(rawPlan(), 201));
+    const api = createGuidedRecoveryApi();
+    const base = { ...source, targetNodeId: 9, idempotencyKey };
+    const bad = [
+      { ...base, targetRootId: "restore-root", absoluteDestination: "/opt/kuma-restored" },
+      base,
+      ...["/kuma-restored", "/opt/kuma-restored/", "/opt//kuma", "/opt/./kuma", "opt/kuma", "/opt/jobs"]
+        .map((absoluteDestination) => ({ ...base, absoluteDestination })),
+    ];
+    for (const input of bad) {
+      await expect(api.createPlan(token, input as never)).rejects.toThrow("invalid guided recovery request");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("decodes the closed scan-pending product and sends the same request and key each time", async () => {
+    let reads = 0;
+    const calls = serve("post", "/recovery-plans/guided", () => {
+      reads += 1;
+      return reads === 1
+        ? HttpResponse.json(
+          { code: 202, message: "ok", data: { schema_version: 1, status: "scan_pending", poll_after_seconds: 5 } },
+          { status: 202, headers: { "Retry-After": "5" } },
+        )
+        : ok(rawPlan(), 201);
+    });
+    const api = createGuidedRecoveryApi();
+
+    await expect(api.createPlan(token, input)).resolves.toEqual({ status: "scan_pending", pollAfterSeconds: 5 });
+    const created = await api.createPlan(token, input);
+
+    expect(created.status === "available" && created.value.id).toBe(planId);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.body).toEqual(calls[0]!.body);
+    expect(calls.map((call) => call.headers.get("idempotency-key"))).toEqual([idempotencyKey, idempotencyKey]);
+  });
+
+  it.each([
+    ["a zero interval", { poll_after_seconds: 0 }],
+    ["an interval above 30 seconds", { poll_after_seconds: 31 }],
+    ["a fractional interval", { poll_after_seconds: 5.5 }],
+    ["a string interval", { poll_after_seconds: "5" }],
+    ["a missing interval", { poll_after_seconds: undefined }],
+    ["another schema version", { schema_version: 2 }],
+    ["a leaked identifier", { job_id: jobId }],
+    ["plan fields", rawPlan()],
+  ])("treats a scan-pending product with %s as unavailable", async (_label, overrides) => {
+    serve("post", "/recovery-plans/guided", () =>
+      ok({ schema_version: 1, status: "scan_pending", poll_after_seconds: 5, ...overrides }, 202));
+    await expect(createGuidedRecoveryApi().createPlan(token, input))
+      .resolves.toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it("never reads a legacy 503 as a pending scan", async () => {
+    serve("post", "/recovery-plans/guided", () =>
+      HttpResponse.json({ code: 503, message: "unavailable" }, { status: 503, headers: { "Retry-After": "5" } }));
+    await expect(createGuidedRecoveryApi().createPlan(token, input)).rejects.toMatchObject({ status: 503 });
+  });
+});
+
+describe("guided absolute destination", () => {
+  it.each([
+    ["/opt/kuma-restored", null],
+    ["/srv/apps/uptime kuma", null],
+    ["", "empty"],
+    ["opt/kuma-restored", "relative"],
+    [" /opt/kuma", "relative"],
+    ["/opt\\kuma", "characters"],
+    ["/opt/ku\u0007ma", "characters"],
+    ["/opt/ku\u0085ma", "characters"],
+    ["/opt/kuma\uD800", "characters"],
+    ["/opt/kuma-restored/", "trailing"],
+    ["/", "top_level"],
+    ["/kuma-restored", "top_level"],
+    ["/opt//kuma", "segments"],
+    ["/opt/./kuma", "segments"],
+    ["/opt/../kuma", "segments"],
+    [`/opt/${"a".repeat(256)}`, "too_long"],
+    [`/${"a/".repeat(2100)}kuma`, "too_long"],
+    ["/opt/jobs", "reserved"],
+    ["/opt/.xirang-guided-jobs", "reserved"],
+    ["/opt/.xirang-guided-jobs/kuma", "workspace"],
+    ["/.xirang-guided-jobs/kuma", "workspace"],
+    ["/srv/.xirang-guided-jobs/0123456789abcdef0123456789abcdef/kuma", "workspace"],
+    ["/srv/jobs/kuma", null],
+    ["/srv/.xirang-guided-jobs-old/kuma", null],
+    ["/opt/C:kuma", "invalid"],
+  ] as const)("classifies %j as %s", (value, problem) => {
+    expect(guidedAbsoluteDestinationProblem(value)).toBe(problem);
   });
 });
 
@@ -388,7 +494,7 @@ describe("guided delivery", () => {
       status: "available",
       value: {
         jobId, phase: "checking", filesPublished: true, startRequested: true,
-        destination: "restored/uptime-kuma", failureCode: null,
+        destination: "restored/uptime-kuma", absoluteDestination: null, failureCode: null,
       },
     });
     expect(calls).toHaveLength(1);
@@ -412,6 +518,15 @@ describe("guided delivery", () => {
     expect(product.status === "available" && product.value.failureCode).toBe("source_drift");
   });
 
+  it("keeps the actual folder of a restore planned by path", () => {
+    const product = mapGuidedDelivery(
+      rawDelivery({ destination: "kuma-restored", absolute_destination: "/opt/kuma-restored" }), jobId,
+    );
+    expect(product.status === "available" && product.value).toMatchObject({
+      destination: "kuma-restored", absoluteDestination: "/opt/kuma-restored",
+    });
+  });
+
   it.each([
     ["another job", { job_id: "9".repeat(32) }],
     ["an unknown phase", { phase: "paused" }],
@@ -427,6 +542,11 @@ describe("guided delivery", () => {
     ["a leaked host path", { host_path: "/srv/restore" }],
     ["a string boolean", { files_published: "true" }],
     ["a new schema", { schema_version: 2 }],
+    ["an absolute folder for another leaf", { destination: "kuma", absolute_destination: "/opt/kuma-restored" }],
+    ["a relative absolute folder", { destination: "kuma", absolute_destination: "opt/kuma" }],
+    ["an absolute folder under /", { destination: "kuma", absolute_destination: "/kuma" }],
+    ["an uncleaned absolute folder", { destination: "kuma", absolute_destination: "/opt//kuma" }],
+    ["a null absolute folder", { absolute_destination: null }],
   ])("treats %s as unavailable", (_label, overrides) => {
     expect(mapGuidedDelivery(rawDelivery(overrides), jobId))
       .toEqual({ status: "unavailable", reason: "invalid_product" });
