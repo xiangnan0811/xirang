@@ -13,7 +13,9 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/recovery"
+	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
+	"xirang/backend/internal/settings"
 )
 
 func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) {
@@ -32,7 +34,7 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	// No source tables or private execution receipt column are needed for reads.
 	for _, statement := range []string{
-		`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id INTEGER, endpoint TEXT)`,
+		`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id INTEGER, endpoint TEXT, target_mode TEXT, conflict_policy TEXT, target_node_id INTEGER, target_root_id TEXT, encrypted_target_root_locator TEXT, root_locator_digest TEXT)`,
 		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT)`,
 		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id INTEGER, encrypted_destination TEXT, launch_manifest_digest TEXT, phase TEXT, published_at DATETIME, failure_code TEXT)`,
 	} {
@@ -40,9 +42,12 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
+	if err := db.AutoMigrate(&model.BackupAssetGuidedTarget{}); err != nil {
+		t.Fatal(err)
+	}
 	planID, jobID, emptyPlan, legacyPlan := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32), strings.Repeat("d", 32)
 	for _, row := range []struct{ id, endpoint string }{{planID, recovery.GuidedPlanEndpoint}, {emptyPlan, recovery.GuidedPlanEndpoint}, {legacyPlan, "/api/v1/recovery-plans"}} {
-		if err := db.Exec("INSERT INTO backup_asset_recovery_plans VALUES (?, ?, ?)", row.id, 7, row.endpoint).Error; err != nil {
+		if err := db.Exec("INSERT INTO backup_asset_recovery_plans (id, requester_id, endpoint) VALUES (?, ?, ?)", row.id, 7, row.endpoint).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -83,6 +88,9 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if view.AbsoluteDestination != "" || strings.Contains(string(encoded), "absolute_destination") {
+		t.Fatal("registered delivery gained an absolute destination")
+	}
 	for _, secret := range []string{ciphertext, strings.Repeat("e", 64), "receipt", "requester"} {
 		if strings.Contains(string(encoded), secret) {
 			t.Fatalf("private data in projection: %s", encoded)
@@ -90,6 +98,49 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 	}
 	if _, err := runtime.GetGuidedDelivery(ctx, 8, jobID); !errors.Is(err, backupasset.ErrNotFound) {
 		t.Fatalf("foreign delivery: %v", err)
+	}
+	rootID := "guided-" + strings.Repeat("f", 25)
+	root := "/private/restore-parent"
+	rootDigest, err := settings.RecoveryTargetRootLocatorDigest(27, rootID, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootCiphertext, err := secure.EncryptString(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_plans SET target_mode = ?, conflict_policy = ?, target_node_id = ?, target_root_id = ?, encrypted_target_root_locator = ?, root_locator_digest = ? WHERE id = ?", "isolated", "fail_on_conflict", 27, rootID, rootCiphertext, rootDigest, planID).Error; err != nil {
+		t.Fatal(err)
+	}
+	leafCiphertext, err := secure.EncryptString("app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET encrypted_destination = ? WHERE job_id = ?", leafCiphertext, jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.BackupAssetGuidedTarget{PlanID: planID, TargetNodeID: 27, TargetRootID: rootID, EncryptedLeaf: "app", ParentDevice: 1, ParentInode: 2, ParentMountID: 3}).Error; err != nil {
+		t.Fatal(err)
+	}
+	view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
+	if err != nil || view.Destination != "app" || view.AbsoluteDestination != root+"/app" {
+		t.Fatalf("direct projection: view=%+v err=%v", view, err)
+	}
+	encoded, err = json.Marshal(view)
+	if err != nil || !strings.Contains(string(encoded), `"absolute_destination":"/private/restore-parent/app"`) || strings.Contains(string(encoded), rootCiphertext) || strings.Contains(string(encoded), "parent_inode") {
+		t.Fatalf("direct projection encoded unsafe or incomplete: %s, %v", encoded, err)
+	}
+	if _, err := runtime.GetGuidedDelivery(ctx, 8, jobID); !errors.Is(err, backupasset.ErrNotFound) {
+		t.Fatalf("foreign direct delivery: %v", err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET encrypted_destination = ? WHERE job_id = ?", ciphertext, jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.GetGuidedDelivery(ctx, 7, jobID); !errors.Is(err, recovery.ErrRecoveryAPIUnavailable) {
+		t.Fatalf("switched direct delivery: %v", err)
+	}
+	if err := db.Where("plan_id = ?", planID).Delete(&model.BackupAssetGuidedTarget{}).Error; err != nil {
+		t.Fatal(err)
 	}
 	for _, change := range []struct{ column, value string }{{"phase", "private-phase"}, {"failure_code", "private-failure"}, {"encrypted_destination", "../escape"}} {
 		if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET "+change.column+" = ? WHERE job_id = ?", change.value, jobID).Error; err != nil {

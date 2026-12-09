@@ -5,11 +5,15 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"time"
 
 	"xirang/backend/internal/backupasset"
 )
+
+// ErrGuidedScanPending indicates that all missing guided scan evidence has live work.
+var ErrGuidedScanPending = errors.New("guided recovery scan pending")
 
 // RecoveryApplicationMaterializer is the private authority boundary that turns
 // public intent into already-frozen Task 2/3 products. Its production
@@ -46,7 +50,8 @@ type RecoveryPlanSecurityRequest struct {
 	MaxItems    int            `json:"-"`
 	MaxBytes    int64          `json:"-"`
 	// RequestMissingScans is set only during plan creation, after selection freezing.
-	RequestMissingScans bool `json:"-"`
+	RequestMissingScans bool   `json:"-"`
+	GuidedScanOwnerKey  string `json:"-"`
 }
 
 func (RecoveryPlanSecurityRequest) String() string   { return "[recovery security request]" }
@@ -85,6 +90,8 @@ type RecoveryPlanTargetEnumerationRequest struct {
 	MaxRows         int                              `json:"-"`
 	MaxBytes        int64                            `json:"-"`
 	ExpiresAt       time.Time                        `json:"-"`
+	directPath      string
+	directPlanID    string
 }
 
 func (RecoveryPlanTargetEnumerationRequest) String() string {
@@ -101,6 +108,7 @@ type RecoveryPlanTargetEnumeration struct {
 	TargetRevision string                         `json:"-"`
 	Node           RecoveryPlanTargetNodeEvidence `json:"-"`
 	Operations     RecoveryOperationProducts      `json:"-"`
+	directTarget   *guidedDirectTargetCandidate
 }
 
 func (RecoveryPlanTargetEnumeration) String() string {
@@ -211,6 +219,9 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 		materializer.targets == nil || validateCreatePlanIntent(intent) != nil {
 		return CreatePlanRequest{}, ErrInvalidRecoveryPlan
 	}
+	if intent.AbsoluteDestination != "" {
+		intent.TargetRootID = guidedDirectRootID(intent.RequesterID, intent.IdempotencyKey)
+	}
 	now := materializer.now().UTC()
 	if now.IsZero() {
 		return CreatePlanRequest{}, ErrRecoveryPlanUnavailable
@@ -235,10 +246,23 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 
 	observeCtx, cancel := context.WithTimeout(nonNilRecoveryAPIContext(ctx), materializer.policy.ObservationTimeout)
 	defer cancel()
+	var guidedScanOwnerKey string
+	if intent.Endpoint == GuidedPlanEndpoint {
+		canonical := backupasset.NewCanonicalSHA256()
+		canonical.String("xirang/recovery/guided-scan-owner/v1")
+		canonical.Uint64(uint64(intent.RequesterID))
+		canonical.String(intent.Endpoint)
+		canonical.String(intent.IdempotencyKey)
+		digest, err := canonical.HexDigest()
+		if err != nil {
+			return CreatePlanRequest{}, ErrRecoveryPlanUnavailable
+		}
+		guidedScanOwnerKey = "guided:" + digest
+	}
 	security, err := materializer.security.ObserveRecoveryPlanSecurity(observeCtx, RecoveryPlanSecurityRequest{
 		RequesterID: intent.RequesterID, Selection: selection,
 		MaxItems: materializer.policy.MaxSelectionItems, MaxBytes: materializer.policy.MaxLogicalBytes,
-		RequestMissingScans: true,
+		RequestMissingScans: true, GuidedScanOwnerKey: guidedScanOwnerKey,
 	})
 	if err != nil {
 		return CreatePlanRequest{}, err
@@ -258,7 +282,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 		TargetMode: intent.TargetMode, TargetNodeID: intent.TargetNodeID, TargetRootID: intent.TargetRootID,
 		ConflictPolicy: intent.ConflictPolicy, Items: targetSecurity.Items,
 		MaxRows: materializer.policy.MaxTargetRows, MaxBytes: materializer.policy.MaxTargetBytes,
-		ExpiresAt: expiresAt,
+		ExpiresAt: expiresAt, directPath: intent.AbsoluteDestination,
 	})
 	if err != nil {
 		return CreatePlanRequest{}, err
@@ -275,6 +299,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 		RequesterID: intent.RequesterID, Endpoint: intent.Endpoint, IdempotencyKey: intent.IdempotencyKey,
 		Selection: selection, AuthorityCategory: AuthorityWrite,
 		EstimatedItems: products.Impact.EstimatedItems, EstimatedBytes: products.Impact.EstimatedBytes,
+		directTarget: target.directTarget,
 		Plan: RecoveryPlan{
 			PreflightExpiresAt: expiresAt,
 			Binding: PlanBinding{
@@ -460,7 +485,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
 		TargetMode: plan.Target.Mode, TargetNodeID: plan.Target.NodeID, TargetRootID: plan.Target.RootID,
 		ConflictPolicy: plan.ConflictPolicy, Items: targetSecurity.Items,
 		MaxRows: materializer.policy.MaxTargetRows, MaxBytes: materializer.policy.MaxTargetBytes,
-		ExpiresAt: plan.PreflightExpiresAt,
+		ExpiresAt: plan.PreflightExpiresAt, directPath: plan.directPath, directPlanID: plan.PlanID,
 	})
 	if err != nil {
 		return PreflightPersistenceRequest{}, err
@@ -567,6 +592,16 @@ func (service *ApplicationService) CreatePlan(
 		validateCreatePlanIntent(intent) != nil {
 		return CreatePlanResult{}, ErrInvalidRecoveryPlan
 	}
+	if intent.AbsoluteDestination != "" {
+		if replayer, ok := service.plans.(interface {
+			ReplayGuidedDirectPlan(context.Context, CreatePlanIntentRequest) (CreatePlanResult, bool, error)
+		}); ok {
+			result, found, err := replayer.ReplayGuidedDirectPlan(nonNilRecoveryAPIContext(ctx), intent)
+			if err != nil || found {
+				return result, err
+			}
+		}
+	}
 	request, err := service.materializer.MaterializeCreatePlan(nonNilRecoveryAPIContext(ctx), intent)
 	if err != nil {
 		return CreatePlanResult{}, err
@@ -577,7 +612,7 @@ func (service *ApplicationService) CreatePlan(
 		request.Selection.CatalogGenerationID != intent.CatalogGenerationID ||
 		request.Plan.Binding.Target.Mode != intent.TargetMode ||
 		request.Plan.Binding.Target.NodeID != intent.TargetNodeID ||
-		request.Plan.Binding.Target.RootID != intent.TargetRootID ||
+		(intent.AbsoluteDestination == "" && request.Plan.Binding.Target.RootID != intent.TargetRootID) ||
 		request.Plan.Binding.ConflictPolicy != intent.ConflictPolicy {
 		return CreatePlanResult{}, ErrRecoveryPlanUnavailable
 	}
@@ -615,7 +650,8 @@ func validateCreatePlanIntent(intent CreatePlanIntentRequest) error {
 		backupasset.ValidateOpaqueID(intent.RecoveryPointID) != nil ||
 		backupasset.ValidateOpaqueID(intent.CatalogGenerationID) != nil ||
 		intent.TargetMode.Validate() != nil || intent.TargetNodeID == 0 ||
-		!validBoundedOpaque(intent.TargetRootID, targetRootIDMax) || intent.ConflictPolicy.Validate() != nil ||
+		(intent.AbsoluteDestination == "" && !validBoundedOpaque(intent.TargetRootID, targetRootIDMax)) ||
+		(intent.AbsoluteDestination != "" && (intent.Endpoint != GuidedPlanEndpoint || intent.TargetRootID != "" || !ValidGuidedAbsoluteDestination(intent.AbsoluteDestination))) || intent.ConflictPolicy.Validate() != nil ||
 		len(intent.EntryIDs) == 0 || len(intent.EntryIDs) > exactSelectionMaxItems ||
 		(intent.ConflictPolicy == ConflictExactMirror && intent.TargetMode != TargetModeInPlace) ||
 		(intent.Endpoint == GuidedPlanEndpoint && (intent.TargetMode != TargetModeIsolated || intent.ConflictPolicy != ConflictFailOnConflict)) {

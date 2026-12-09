@@ -80,6 +80,7 @@ type CreatePlanRequest struct {
 	AuthorityCategory AuthorityCategory
 	EstimatedItems    int64
 	EstimatedBytes    int64
+	directTarget      *guidedDirectTargetCandidate
 }
 
 // CreatePlanResult is the durable-plan acknowledgement. It contains no source
@@ -1455,9 +1456,28 @@ func (service *PlanService) createPlanTx(
 	if err := revalidateSelectedEntries(ctx, tx, source, request.Selection.AssetRefs); err != nil {
 		return CreatePlanResult{}, sanitizePlanSourceError(ctx, err)
 	}
-	targetRoot, err := service.resolvePlanTargetRoot(ctx, tx, request.Plan.Binding.Target)
-	if err != nil {
-		return CreatePlanResult{}, err
+	var targetRoot settings.RecoveryTargetRootResolution
+	if request.directTarget != nil {
+		candidate := request.directTarget
+		if request.Endpoint != GuidedPlanEndpoint || candidate.credential.revalidateTx(ctx, tx, lockedAt) != nil ||
+			candidate.credential.node.ID != request.Plan.Binding.Target.NodeID {
+			return CreatePlanResult{}, ErrRecoveryTargetChanged
+		}
+		roots, listErr := settings.NewService(tx).ListRecoveryTargetRoots(ctx, candidate.credential.node.ID)
+		if listErr != nil || len(roots) != 0 {
+			return CreatePlanResult{}, ErrRecoveryTargetChanged
+		}
+		digest, digestErr := settings.RecoveryTargetRootLocatorDigest(candidate.credential.node.ID, request.Plan.Binding.Target.RootID, candidate.parent)
+		if digestErr != nil || digest != request.Plan.Binding.Target.RootLocatorDigest ||
+			candidate.identity.Inode == 0 || candidate.identity.MountID == 0 {
+			return CreatePlanResult{}, ErrRecoveryTargetChanged
+		}
+		targetRoot = settings.RecoveryTargetRootResolution{NodeID: candidate.credential.node.ID, RootID: request.Plan.Binding.Target.RootID, Locator: candidate.parent, LocatorDigest: digest}
+	} else {
+		targetRoot, err = service.resolvePlanTargetRoot(ctx, tx, request.Plan.Binding.Target)
+		if err != nil {
+			return CreatePlanResult{}, err
+		}
 	}
 
 	planID, err := backupasset.NewOpaqueID()
@@ -1477,6 +1497,15 @@ func (service *PlanService) createPlanTx(
 	}
 	if err := tx.WithContext(ctx).Create(&plan).Error; err != nil {
 		return CreatePlanResult{}, sanitizePlanDatabaseError(ctx, err)
+	}
+	if request.directTarget != nil {
+		candidate := request.directTarget
+		target := model.BackupAssetGuidedTarget{PlanID: planID, TargetNodeID: plan.TargetNodeID, TargetRootID: plan.TargetRootID,
+			EncryptedLeaf: candidate.leaf, ParentDevice: candidate.identity.Device, ParentInode: candidate.identity.Inode,
+			ParentMountID: candidate.identity.MountID, CreatedAt: now}
+		if err := tx.WithContext(ctx).Create(&target).Error; err != nil {
+			return CreatePlanResult{}, sanitizePlanDatabaseError(ctx, err)
+		}
 	}
 	for index := range items {
 		if err := service.beforePlanPersist(planCreateBeforeItemInsert, items[index].Ordinal); err != nil {
@@ -1684,6 +1713,9 @@ func planIntentDigest(request CreatePlanRequest) string {
 		request.Plan.PreflightExpiresAt.UTC().Format(time.RFC3339Nano),
 		strconv.FormatInt(request.EstimatedItems, 10), strconv.FormatInt(request.EstimatedBytes, 10),
 		string(request.AuthorityCategory),
+	}
+	if request.directTarget != nil {
+		values = append(values, request.directTarget.parent, request.directTarget.leaf)
 	}
 	if privateBinding != nil {
 		values = append(values, string(privateBinding.Provider), privateBinding.LocatorDigest)
@@ -4400,7 +4432,7 @@ func (service *AuthorizationService) persistExecuteAuthorizationTx(
 	if err != nil {
 		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
 	}
-	if !preparedExecuteMatchesLocked(*plan, operationRows, prepared) {
+	if !preparedExecuteMatchesLocked(ctx, tx, *plan, operationRows, prepared) {
 		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
 	}
 	var grant model.BackupAssetRecoveryGrant
@@ -4528,6 +4560,8 @@ func (service *AuthorizationService) persistExecuteAuthorizationTx(
 }
 
 func preparedExecuteMatchesLocked(
+	ctx context.Context,
+	tx *gorm.DB,
 	plan model.BackupAssetRecoveryPlan,
 	rows []executeOperationRow,
 	prepared *preparedExecuteAggregate,
@@ -4540,7 +4574,8 @@ func preparedExecuteMatchesLocked(
 		return false
 	}
 	if TargetMode(plan.TargetMode) == TargetModeIsolated {
-		if prepared.workspaceRelativeLocator != "jobs/"+prepared.jobID ||
+		locator, err := recoveryWorkspaceLocatorTx(ctx, tx, plan, prepared.jobID)
+		if err != nil || prepared.workspaceRelativeLocator != locator ||
 			prepared.workspaceBindingDigest != recoveryWorkspaceBindingDigest(plan, prepared.jobID, prepared.workspaceRelativeLocator) ||
 			prepared.encryptedWorkspaceLocator == "" || !secure.IsEncrypted(prepared.encryptedWorkspaceLocator) {
 			return false
@@ -4984,7 +5019,10 @@ func (service *AuthorizationService) prepareExecuteAggregateForState(
 		items: make([]preparedExecuteItem, len(rows)),
 	}
 	if TargetMode(plan.TargetMode) == TargetModeIsolated {
-		prepared.workspaceRelativeLocator = "jobs/" + jobID
+		prepared.workspaceRelativeLocator, err = recoveryWorkspaceLocatorTx(ctx, service.db, plan, jobID)
+		if err != nil {
+			return nil, ErrAuthorizationUnavailable
+		}
 		prepared.workspaceBindingDigest = recoveryWorkspaceBindingDigest(plan, jobID, prepared.workspaceRelativeLocator)
 		prepared.encryptedWorkspaceLocator, err = secure.EncryptIfNeeded(prepared.workspaceRelativeLocator)
 		if err != nil || !secure.IsEncrypted(prepared.encryptedWorkspaceLocator) {
@@ -5830,8 +5868,20 @@ func (service *RecoveryReconciliationService) ReconcileDowngradeReadiness(
 	if err != nil {
 		return RecoveryReconciliationResult{}, err
 	}
-	if len(roots) == 0 {
+	var scopedMarker struct{ PlanID string }
+	marker := service.db.WithContext(ctx).Table("backup_asset_guided_targets").Select("plan_id").Limit(1).Find(&scopedMarker)
+	if marker.Error != nil {
 		return RecoveryReconciliationResult{}, ErrRecoveryReconciliationUnavailable
+	}
+	hasScopedTargets := marker.RowsAffected != 0
+	if len(roots) == 0 {
+		if err := service.validateUnregisteredScopedJobs(ctx); err != nil {
+			return RecoveryReconciliationResult{}, ErrRecoveryReconciliationUnavailable
+		}
+		if hasScopedTargets {
+			return RecoveryReconciliationResult{State: RecoveryReconciliationBlocked, Complete: false}, nil
+		}
+		return RecoveryReconciliationResult{State: RecoveryReconciliationClear, Complete: true}, nil
 	}
 	seen := make(map[string]struct{}, len(roots))
 	for _, root := range roots {
@@ -5881,6 +5931,10 @@ func (service *RecoveryReconciliationService) ReconcileDowngradeReadiness(
 				Counts: RecoveryReconciliationCounts{ScanIncomplete: 1},
 			}, nil
 		}
+	}
+	if hasScopedTargets {
+		aggregate.State = RecoveryReconciliationBlocked
+		aggregate.Complete = false
 	}
 	return aggregate, nil
 }

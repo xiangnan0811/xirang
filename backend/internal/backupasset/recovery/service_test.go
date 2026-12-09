@@ -8307,6 +8307,113 @@ func TestRecoveryReconcileDowngradeReadinessRequiresFreshAllRootsClear(t *testin
 		}
 	})
 
+	t.Run("fresh empty registry and job inventory is clear", func(t *testing.T) {
+		fixture := newRecoveryReconciliationServiceTestFixture(t)
+		fixture.roots.roots = []settings.RecoveryTargetRootReference{}
+		if err := fixture.db.Where("id = ?", fixture.job.ID).Delete(&model.BackupAssetRecoveryJob{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		result, err := fixture.service.ReconcileDowngradeReadiness(
+			context.Background(), RecoveryDowngradeReconciliationRequest{AdmissionGeneration: "r65-empty-generation"},
+		)
+		if err != nil || !validRecoveryReconciliationClearResult(result) || len(fixture.target.permits) != 0 {
+			t.Fatalf("empty inventory result=%+v err=%v scans=%d", result, err, len(fixture.target.permits))
+		}
+	})
+
+	t.Run("removed legacy guided-prefixed root retains workspace namespace", func(t *testing.T) {
+		fixture := newRecoveryReconciliationServiceTestFixture(t)
+		plan := fixture.plan
+		plan.Endpoint = GuidedPlanEndpoint
+		plan.TargetRootID = "guided-legacy-root"
+		locator, err := recoveryWorkspaceLocatorTx(context.Background(), fixture.db, plan, fixture.job.ID)
+		if err != nil || locator != recoveryWorkspaceLocatorDirectory+"/"+fixture.job.ID {
+			t.Fatalf("legacy workspace %q: %v", locator, err)
+		}
+	})
+
+	t.Run("settled registered workspace does not block empty registry", func(t *testing.T) {
+		fixture := newRecoveryReconciliationServiceTestFixture(t)
+		fixture.roots.roots = []settings.RecoveryTargetRootReference{}
+		if err := fixture.db.Model(&model.BackupAssetRecoveryJob{}).Where("id = ?", fixture.job.ID).Updates(map[string]any{
+			"state": string(JobStateFailed), "workspace_phase": string(WorkspacePhaseCleaned),
+			"workspace_cleanup_phase": string(CleanupPhaseTombstoned), "workspace_cleanup_owner": "",
+			"workspace_cleanup_lease_expires_at": nil, "workspace_cleanup_fence": 1,
+			"workspace_cleanup_node_lease_id": nil, "workspace_cleanup_node_fence": 0, "workspace_cleanup_attempt": 1,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		result, err := fixture.service.ReconcileDowngradeReadiness(context.Background(), RecoveryDowngradeReconciliationRequest{AdmissionGeneration: "settled-startup-generation"})
+		if err != nil || !validRecoveryReconciliationClearResult(result) {
+			t.Fatalf("settled inventory result=%+v err=%v", result, err)
+		}
+	})
+
+	t.Run("settled unreserved workspace is ignored but queued work is unresolved", func(t *testing.T) {
+		fixture := newRecoveryReconciliationServiceTestFixture(t)
+		fixture.roots.roots = []settings.RecoveryTargetRootReference{}
+		job := fixture.db.Model(&model.BackupAssetRecoveryJob{}).Where("id = ?", fixture.job.ID)
+		if err := job.Updates(map[string]any{
+			"state": string(JobStateFailed), "workspace_phase": string(WorkspacePhaseNone),
+			"workspace_marker_binding_digest": "", "workspace_owner": "", "workspace_fence": 0,
+			"plaintext_deadline": nil, "workspace_cleanup_phase": string(CleanupPhaseClaimed),
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		request := RecoveryDowngradeReconciliationRequest{AdmissionGeneration: "unreserved-startup-generation"}
+		result, err := fixture.service.ReconcileDowngradeReadiness(context.Background(), request)
+		if err != nil || !validRecoveryReconciliationClearResult(result) {
+			t.Fatalf("settled unreserved inventory result=%+v err=%v", result, err)
+		}
+		if err := fixture.db.Model(&model.BackupAssetRecoveryJob{}).Where("id = ?", fixture.job.ID).Update("state", string(JobStateRunning)).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.service.ReconcileDowngradeReadiness(context.Background(), request); !errors.Is(err, ErrRecoveryReconciliationUnavailable) {
+			t.Fatalf("unresolved unreserved job: %v", err)
+		}
+	})
+
+	t.Run("scoped job blocks downgrade but allows startup reconciliation", func(t *testing.T) {
+		fixture := newRecoveryReconciliationServiceTestFixture(t)
+		fixture.roots.roots = []settings.RecoveryTargetRootReference{}
+		var plan model.BackupAssetRecoveryPlan
+		if err := fixture.db.Where("id = ?", fixture.plan.ID).Take(&plan).Error; err != nil {
+			t.Fatal(err)
+		}
+		rootID := guidedDirectRootID(7, "scoped-startup-key-0001")
+		digest, err := settings.RecoveryTargetRootLocatorDigest(plan.TargetNodeID, rootID, plan.EncryptedTargetRootLocator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan.Endpoint, plan.TargetRootID, plan.RootLocatorDigest = GuidedPlanEndpoint, rootID, digest
+		plan.ConflictPolicy = string(ConflictFailOnConflict)
+		if err := fixture.db.Model(&model.BackupAssetRecoveryPlan{}).Where("id = ?", plan.ID).Updates(map[string]any{
+			"endpoint": plan.Endpoint, "target_root_id": rootID, "root_locator_digest": digest, "conflict_policy": plan.ConflictPolicy,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		companion := model.BackupAssetGuidedTarget{PlanID: plan.ID, TargetNodeID: plan.TargetNodeID, TargetRootID: rootID,
+			EncryptedLeaf: "restored", ParentDevice: 1, ParentInode: 2, ParentMountID: 3, CreatedAt: fixture.now}
+		if err := fixture.db.Create(&companion).Error; err != nil {
+			t.Fatal(err)
+		}
+		locator := guidedWorkspaceLocatorDirectory + "/" + fixture.job.ID
+		encrypted, err := secure.EncryptString(locator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.Model(&model.BackupAssetRecoveryJob{}).Where("id = ?", fixture.job.ID).Updates(map[string]any{
+			"target_root_id": rootID, "root_locator_digest": digest, "plan_binding_digest": plan.BindingDigest,
+			"encrypted_workspace_relative_locator": encrypted, "workspace_binding_digest": recoveryWorkspaceBindingDigest(plan, fixture.job.ID, locator),
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		result, err := fixture.service.ReconcileDowngradeReadiness(context.Background(), RecoveryDowngradeReconciliationRequest{AdmissionGeneration: "scoped-startup-generation"})
+		if err != nil || result.State != RecoveryReconciliationBlocked || result.Complete || len(fixture.target.permits) != 0 {
+			t.Fatalf("scoped startup result=%+v err=%v", result, err)
+		}
+	})
+
 	t.Run("missing and duplicate roots fail closed before scanning", func(t *testing.T) {
 		for _, test := range []struct {
 			name  string
@@ -8705,6 +8812,7 @@ func newRecoveryReconciliationServiceTestFixtureOnDB(
 	if err := db.AutoMigrate(
 		&model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryJob{},
 		&model.BackupAssetRecoveryResultSet{}, &model.BackupAssetRecoveryResult{},
+		&model.BackupAssetGuidedTarget{},
 	); err != nil {
 		t.Fatal(err)
 	}

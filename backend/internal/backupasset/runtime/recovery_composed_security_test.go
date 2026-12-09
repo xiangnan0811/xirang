@@ -10,6 +10,7 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/catalog"
 	"xirang/backend/internal/backupasset/content"
+	"xirang/backend/internal/backupasset/processing"
 	"xirang/backend/internal/backupasset/processing/capabilityspec"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/publication"
@@ -374,11 +375,135 @@ func TestComposedPlanCreationQueuesOnlyAuthorizedMissingScans(t *testing.T) {
 			requested.Descriptor.Capability != capabilityspec.CapabilityMalwareScan {
 			t.Fatalf("wrong scan request: %+v", requested.Descriptor)
 		}
+		if requested.Interest.OwnerKind != processing.InterestSystem || requested.Interest.PriorityClass != processing.PriorityBackground {
+			t.Fatalf("legacy scan interest changed: %+v", requested.Interest)
+		}
 	}
 	reader.payloads[row.ArtifactID] = []byte("invalid scanner result")
 	work.requests = nil
 	work.err = errors.New("continuation unavailable")
 	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || len(work.requests) != 3 {
 		t.Fatalf("stale and missing continuations: requests=%d err=%v", len(work.requests), err)
+	}
+	reader.payloads[row.ArtifactID] = payload
+	work.err = nil
+	work.requests = nil
+	delete(assets, last)
+	request.GuidedScanOwnerKey = "guided:" + strings.Repeat("f", 64)
+	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || len(work.onceRequests) != 0 {
+		t.Fatalf("unauthorized guided selection queued work: requests=%d err=%v", len(work.onceRequests), err)
+	}
+	assets[last] = lastAsset
+	for _, state := range []processing.ProcessingState{
+		processing.ProcessingQueued, processing.ProcessingLeased, processing.ProcessingFetching,
+		processing.ProcessingMaterializing, processing.ProcessingProcessing, processing.ProcessingUploading,
+		processing.ProcessingValidating, processing.ProcessingRetryWait,
+	} {
+		work.onceRequests = nil
+		work.state = state
+		if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); !errors.Is(err, recovery.ErrGuidedScanPending) {
+			t.Fatalf("state %s: expected pending, got %v", state, err)
+		}
+		if len(work.onceRequests) != 2 || len(work.requests) != 0 {
+			t.Fatalf("state %s: guided requests=%d background=%d", state, len(work.onceRequests), len(work.requests))
+		}
+		for i, queued := range work.onceRequests {
+			if queued.Descriptor.Source != resolver.entries[i+3].AssetRef || queued.Interest.OwnerKind != processing.InterestSystem ||
+				queued.Interest.OwnerKey != request.GuidedScanOwnerKey || queued.Interest.PriorityClass != processing.PriorityInteractive || queued.Interest.Priority != 900 {
+				t.Fatalf("wrong guided scan interest: %+v", queued)
+			}
+		}
+	}
+	for _, state := range []processing.ProcessingState{processing.ProcessingSucceeded, processing.ProcessingFailed,
+		processing.ProcessingCanceled, processing.ProcessingCancelRequested, processing.ProcessingExpired, processing.ProcessingSuperseded, ""} {
+		work.state = state
+		if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || errors.Is(err, recovery.ErrGuidedScanPending) {
+			t.Fatalf("state %s with no evidence should be unavailable: %v", state, err)
+		}
+	}
+	work.state = processing.ProcessingQueued
+	for _, failure := range []error{processing.ErrNotDeployed, processing.ErrQueueFull} {
+		work.onceErr = failure
+		if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || errors.Is(err, recovery.ErrGuidedScanPending) {
+			t.Fatalf("admission failure %v reported pending: %v", failure, err)
+		}
+	}
+	work.onceErr = nil
+	reader.payloads[row.ArtifactID] = []byte("invalid scanner result")
+	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || errors.Is(err, recovery.ErrGuidedScanPending) {
+		t.Fatalf("unreadable evidence reported pending: %v", err)
+	}
+	reader.payloads[row.ArtifactID] = payload
+	work.onceRequests = nil
+	work.once = func(scan processing.WorkRequest) (processing.WorkResult, error) {
+		index := 1
+		state := capabilityspec.ScanNoFinding
+		if scan.Descriptor.Source == resolver.entries[4].AssetRef {
+			index = 2
+			state = capabilityspec.ScanFinding
+		}
+		asset := assets[scan.Descriptor.Source]
+		item := model.BackupAssetRecoveryPlanItem{Ordinal: index + 2, RecoveryPointID: asset.Ref.RecoveryPointID,
+			CatalogGenerationID: asset.CatalogGenerationID, EntryID: asset.Ref.EntryID}
+		completedPayload, completedRow := seedManagedRecoveryEligibilitySecurityEvidence(t, db, now, item, asset, pipeline, bundle, state, index)
+		reader.payloads[completedRow.ArtifactID] = completedPayload
+		return processing.WorkResult{State: processing.ProcessingSucceeded}, nil
+	}
+	evidence, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request)
+	if err != nil || evidence.Security.Decision.Kind != recovery.SecurityDecisionBlock || len(work.onceRequests) != 2 {
+		t.Fatalf("concurrent completed scans did not supply blocked evidence: decision=%v requests=%d err=%v", evidence.Security.Decision.Kind, len(work.onceRequests), err)
+	}
+}
+
+func TestGuidedMalwareAdmissionRespectsScannerInputLimit(t *testing.T) {
+	db, adapter, resolver, selection, now := composedSecurityFixture(t, true)
+	file := resolver.entries[2]
+	asset := content.AuthorizedAsset{Ref: file.AssetRef, RepositoryID: selection.RepositoryID,
+		CatalogGenerationID: selection.CatalogGenerationID, Provider: backupasset.ProviderRsync,
+		ProviderCapabilityRevision: 7, SourceFingerprint: "current-source-v1", EntryFingerprint: file.ContentDigest,
+		FingerprintStrength: "strong", Path: file.RelativePath}
+	bundle := strings.Repeat("d", 64)
+	if err := db.Create(&model.BackupAssetUpdaterMetadata{ID: strings.Repeat("e", 32), SourceKind: "admin_registered", SourceID: "guided-limit-test",
+		Version: "1.0.0", ManifestDigest: strings.Repeat("1", 64), SigningKeyFingerprint: strings.Repeat("2", 64), BundleFingerprint: bundle,
+		State: "active", ActivatedAt: &now, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	profile, ok := capabilityspec.Lookup(capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1, false)
+	if !ok {
+		t.Fatal("malware scan profile unavailable")
+	}
+	reader := &managedRecoveryEligibilitySecurityReaderFake{payloads: map[string][]byte{}}
+	work := &processingRuntimeWorkRequesterFake{state: processing.ProcessingQueued}
+	adapter.runtime.malwareEvidence, adapter.runtime.malwareWork = reader, work
+	ownerKey := "guided:" + strings.Repeat("f", 64)
+	for _, size := range []int64{0, profile.Limits.MaxInputBytes} {
+		asset.Size = size
+		work.onceRequests = nil
+		pending, err := adapter.runtime.guidedMalwareAdmission(context.Background(), asset, ownerKey)
+		if err != nil || !pending || len(work.onceRequests) != 1 {
+			t.Fatalf("size %d: pending=%t requests=%d err=%v", size, pending, len(work.onceRequests), err)
+		}
+	}
+	asset.Size = profile.Limits.MaxInputBytes + 1
+	work.onceRequests = nil
+	pending, err := adapter.runtime.guidedMalwareAdmission(context.Background(), asset, ownerKey)
+	if pending || !errors.Is(err, backupasset.ErrCapabilityUnavailable) || len(work.onceRequests) != 0 || len(work.requests) != 0 {
+		t.Fatalf("oversized missing scan: pending=%t guided=%d background=%d err=%v", pending, len(work.onceRequests), len(work.requests), err)
+	}
+	pipeline, err := adapter.runtime.activePipelineFingerprint(context.Background(), profile.Capability, profile.OutputProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := model.BackupAssetRecoveryPlanItem{RecoveryPointID: asset.Ref.RecoveryPointID, CatalogGenerationID: asset.CatalogGenerationID, EntryID: asset.Ref.EntryID}
+	payload, row := seedManagedRecoveryEligibilitySecurityEvidence(t, db, now, item, asset, pipeline, bundle, capabilityspec.ScanNoFinding, 0)
+	reader.payloads[row.ArtifactID] = payload
+	pending, err = adapter.runtime.guidedMalwareAdmission(context.Background(), asset, ownerKey)
+	if pending || err != nil || len(work.onceRequests) != 0 {
+		t.Fatalf("oversized existing scan: pending=%t requests=%d err=%v", pending, len(work.onceRequests), err)
+	}
+	reader.payloads[row.ArtifactID] = []byte("invalid scanner result")
+	pending, err = adapter.runtime.guidedMalwareAdmission(context.Background(), asset, ownerKey)
+	if pending || err == nil || len(work.onceRequests) != 0 {
+		t.Fatalf("oversized invalid scan: pending=%t requests=%d err=%v", pending, len(work.onceRequests), err)
 	}
 }

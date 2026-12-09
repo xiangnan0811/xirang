@@ -459,7 +459,7 @@ func (coordinator *WorkerCoordinator) refreshOrdinaryMutationPermit(
 		if loaded.Error != nil {
 			return loaded.Error
 		}
-		binding, bindingErr := newRecoveryTargetSessionBinding(plan)
+		binding, bindingErr := newRecoveryTargetSessionBindingTx(ctx, tx, plan)
 		if loaded.RowsAffected != 1 || PlanState(plan.State) != PlanStateExecuted ||
 			bindingErr != nil || binding != handoff.targetSessionBinding {
 			return ErrRecoveryWorkerFenceLost
@@ -1080,7 +1080,7 @@ func (coordinator *WorkerCoordinator) BuildRsyncRestoreRequest(
 				Find(&priorArmed).Error; err != nil {
 				return err
 			}
-			if !snapshot.pristine || len(priorArmed) != 0 || !validPreallocatedRecoveryWorkspace(facts.plan, facts.job) {
+			if !snapshot.pristine || len(priorArmed) != 0 || !validPreallocatedRecoveryWorkspace(ctx, tx, facts.plan, facts.job) {
 				return ErrRecoveryWorkerFenceLost
 			}
 		}
@@ -1507,7 +1507,11 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			pristine:             !attempt.MutationArmed && len(pendingJobItemIDs) == len(jobItems),
 		}
 		if guided {
-			snapshot.guidedRequest = guidedRequestFor(plan, job, delivery, claim)
+			var requestErr error
+			snapshot.guidedRequest, requestErr = guidedRequestFor(ctx, tx, plan, job, delivery, claim)
+			if requestErr != nil {
+				return requestErr
+			}
 		}
 		return nil
 	}()
@@ -1888,7 +1892,7 @@ func (coordinator *WorkerCoordinator) ordinaryDeletePermit(
 		if !expiresAt.After(now) {
 			return ErrRecoveryWorkerFenceLost
 		}
-		binding, err := newRecoveryTargetSessionBinding(fence.plan)
+		binding, err := newRecoveryTargetSessionBindingTx(ctx, tx, fence.plan)
 		if err != nil || binding != handoff.targetSessionBinding {
 			return ErrRecoveryWorkerFenceLost
 		}
@@ -2086,7 +2090,7 @@ func (coordinator *WorkerCoordinator) ordinaryOverwriteFinalizePermit(
 			handoff.operation.ExpectedPriorBytes != fence.item.ExpectedPriorBytes {
 			return ErrRecoveryWorkerFenceLost
 		}
-		binding, err := newRecoveryTargetSessionBinding(fence.plan)
+		binding, err := newRecoveryTargetSessionBindingTx(ctx, tx, fence.plan)
 		if err != nil || binding != handoff.targetSessionBinding {
 			return ErrRecoveryWorkerFenceLost
 		}

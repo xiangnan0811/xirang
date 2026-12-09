@@ -12,7 +12,75 @@ import (
 	"xirang/backend/internal/backupasset/recoverydocker"
 	"xirang/backend/internal/backupasset/recoveryhelpertransport"
 	"xirang/backend/internal/backupasset/recoverytarget"
+
+	"golang.org/x/crypto/ssh"
 )
+
+// createGuidedDirectWorkspace owns the dedicated SSH client. The authorization
+// callback is checked before staging and again immediately before helper exec.
+func createGuidedDirectWorkspace(ctx context.Context, client *ssh.Client, parent, leaf string, expected recoverytarget.Identity, jobID string, marker []byte, beforeStart func(context.Context) error) error {
+	if client == nil {
+		return ErrRecoveryTargetUnavailable
+	}
+	defer func() { _ = client.Close() }()
+	if beforeStart == nil {
+		return ErrRecoveryTargetUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
+	defer cancel()
+	wire := recoverytarget.Request{Version: recoverytarget.SchemaVersion, Operation: "create_workspace", JobID: jobID,
+		Root: parent, Name: leaf, DirectParent: &expected, WorkspaceMarker: marker}
+	frame, err := recoveryhelpertransport.Prepare(wire)
+	if err != nil {
+		return ErrRecoveryTargetUnavailable
+	}
+	actual, _, _, err := probeGuidedDirectSSH(ctx, client, parent, leaf, true)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return ErrRecoveryTargetChanged
+	}
+	if err := beforeStart(ctx); err != nil {
+		return err
+	}
+	staged, err := recoveryhelpertransport.Stage(ctx, client, frame)
+	if err != nil {
+		return ErrRecoveryTargetUnavailable
+	}
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), guidedCloseTimeout)
+		defer closeCancel()
+		_ = staged.Close(closeCtx)
+	}()
+	data, err := staged.Run(ctx, frame, beforeStart)
+	if err != nil {
+		if errors.Is(err, recoveryhelpertransport.ErrNotStarted) {
+			return ErrRecoveryTargetUnavailable
+		}
+		return ErrGuidedDeliveryUnknown
+	}
+	var result recoverytarget.Response
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var extra any
+	if len(data) > recoveryhelpertransport.MaxResponseBytes || decoder.Decode(&result) != nil || decoder.Decode(&extra) != io.EOF ||
+		result != (recoverytarget.Response{Version: recoverytarget.SchemaVersion, Outcome: result.Outcome}) {
+		staged.Invalidate()
+		return ErrGuidedDeliveryUnknown
+	}
+	switch result.Outcome {
+	case recoverytarget.Ready:
+		return nil
+	case recoverytarget.Conflict:
+		return ErrRecoveryTargetChanged
+	case recoverytarget.Unavailable, recoverytarget.InvalidRequest:
+		return ErrRecoveryTargetUnavailable
+	default:
+		staged.Invalidate()
+		return ErrGuidedDeliveryUnknown
+	}
+}
 
 // NewProductionGuidedDelivery reuses the Recovery-owned target's authenticated
 // session factory. Connection addresses and credentials never come from a delivery request.
@@ -21,10 +89,14 @@ func NewProductionGuidedDelivery(target TargetPort) (GuidedDeliveryPort, error) 
 	if !ok || concrete == nil || concrete.sessions == nil {
 		return nil, ErrRecoveryTargetUnavailable
 	}
-	return &guidedTransport{open: func(ctx context.Context, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, frame recoveryhelpertransport.Frame) (guidedHelper, error) {
+	return &guidedTransport{open: func(ctx context.Context, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, frame recoveryhelpertransport.Frame, operation string) (guidedHelper, error) {
 		binding := recoveryTargetSessionBinding{PlanID: request.PlanID, PlanBindingDigest: request.PlanBindingDigest,
 			NodeID: request.NodeID, NodeRevision: request.NodeRevision, CredentialRevision: request.CredentialRevision,
 			RootID: request.RootID, RootRevision: request.RootRevision, RootLocator: request.RootLocator, RootLocatorDigest: request.RootLocatorDigest}
+		if request.Direct {
+			binding.Direct, binding.DirectLeaf = true, request.Name
+			binding.ParentDevice, binding.ParentInode, binding.ParentMountID = request.ExpectedParent.Device, request.ExpectedParent.Inode, request.ExpectedParent.MountID
+		}
 		binding.bindingDigest = binding.digest()
 		if !binding.valid() || permit.Validate(ctx, request) != nil {
 			return nil, GuidedDeliveryFailure{Code: "unavailable"}
@@ -36,6 +108,13 @@ func NewProductionGuidedDelivery(target TargetPort) (GuidedDeliveryPort, error) 
 		if permit.Validate(ctx, request) != nil {
 			_ = session.Close()
 			return nil, GuidedDeliveryFailure{Code: "unavailable"}
+		}
+		if request.Direct {
+			identity, _, _, probeErr := probeGuidedDirectSSH(ctx, session.sshClient, request.RootLocator, request.Name, operation != "launch")
+			if probeErr != nil || identity != request.ExpectedParent || permit.Validate(ctx, request) != nil {
+				_ = session.Close()
+				return nil, GuidedDeliveryFailure{Code: "unavailable"}
+			}
 		}
 		staged, err := recoveryhelpertransport.Stage(ctx, session.sshClient, frame)
 		if err != nil {
@@ -67,7 +146,7 @@ func (helper *productionGuidedHelper) Close(ctx context.Context) {
 }
 
 type guidedTransport struct {
-	open func(context.Context, GuidedDeliveryPermit, GuidedDeliveryRequest, recoveryhelpertransport.Frame) (guidedHelper, error)
+	open func(context.Context, GuidedDeliveryPermit, GuidedDeliveryRequest, recoveryhelpertransport.Frame, string) (guidedHelper, error)
 }
 
 // A single launch may contain multiple bounded image pulls. Each command has
@@ -80,15 +159,19 @@ const guidedReadinessInitialDelay = 250 * time.Millisecond
 const guidedReadinessMaxDelay = 2 * time.Second
 
 func guidedFrame(request GuidedDeliveryRequest, operation string) recoverytarget.Request {
-	return recoverytarget.Request{Version: recoverytarget.SchemaVersion, Operation: operation, JobID: request.JobID,
+	wire := recoverytarget.Request{Version: recoverytarget.SchemaVersion, Operation: operation, JobID: request.JobID,
 		Root: request.RootLocator, Parent: request.Parent, Name: request.Name}
+	if request.Direct {
+		wire.DirectParent = &request.ExpectedParent
+	}
+	return wire
 }
 
-func guidedOpen(ctx context.Context, transport *guidedTransport, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, frame recoveryhelpertransport.Frame) (guidedHelper, error) {
+func guidedOpen(ctx context.Context, transport *guidedTransport, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, frame recoveryhelpertransport.Frame, operation string) (guidedHelper, error) {
 	if transport == nil || transport.open == nil || permit.Validate(ctx, request) != nil {
 		return nil, GuidedDeliveryFailure{Code: "unavailable"}
 	}
-	helper, err := transport.open(ctx, permit, request, frame)
+	helper, err := transport.open(ctx, permit, request, frame, operation)
 	if err != nil || helper == nil {
 		return nil, GuidedDeliveryFailure{Code: "unavailable"}
 	}
@@ -161,7 +244,7 @@ func (transport *guidedTransport) Inspect(ctx context.Context, permit GuidedDeli
 	}
 	ctx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
 	defer cancel()
-	helper, err := guidedOpen(ctx, transport, permit, request, frame)
+	helper, err := guidedOpen(ctx, transport, permit, request, frame, wire.Operation)
 	if err != nil {
 		return GuidedDeliveryInspection{}, err
 	}
@@ -175,7 +258,8 @@ func (transport *guidedTransport) Inspect(ctx context.Context, permit GuidedDeli
 		return GuidedDeliveryInspection{}, ErrGuidedDeliveryUnknown
 	}
 	inspection := GuidedDeliveryInspection{Identity: *response.Identity, AvailableBytes: *response.AvailableBytes}
-	if !guidedInspectionValid(inspection) || inspection.Identity.Root.Device != inspection.Identity.Parent.Device || inspection.Identity.Root.MountID != inspection.Identity.Parent.MountID {
+	if !guidedInspectionValid(inspection) || inspection.Identity.Root.Device != inspection.Identity.Parent.Device || inspection.Identity.Root.MountID != inspection.Identity.Parent.MountID ||
+		(request.Direct && (inspection.Identity.Root != request.ExpectedParent || inspection.Identity.Parent != request.ExpectedParent)) {
 		return GuidedDeliveryInspection{}, ErrGuidedDeliveryUnknown
 	}
 	return inspection, nil
@@ -196,7 +280,7 @@ func (transport *guidedTransport) Prepare(ctx context.Context, permit GuidedDeli
 	}
 	ctx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
 	defer cancel()
-	helper, err := guidedOpen(ctx, transport, permit, request, frame)
+	helper, err := guidedOpen(ctx, transport, permit, request, frame, wire.Operation)
 	if err != nil {
 		return GuidedPayloadReceipt{}, err
 	}
@@ -227,7 +311,7 @@ func (transport *guidedTransport) Publish(ctx context.Context, permit GuidedDeli
 	}
 	ctx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
 	defer cancel()
-	helper, err := guidedOpen(ctx, transport, permit, request, frame)
+	helper, err := guidedOpen(ctx, transport, permit, request, frame, wire.Operation)
 	if err != nil {
 		return GuidedPublicationReceipt{}, err
 	}
@@ -306,7 +390,7 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 	}
 	ctx, cancel := context.WithTimeout(ctx, guidedSessionTimeout)
 	defer cancel()
-	helper, err := guidedOpen(ctx, transport, permit, request, frame)
+	helper, err := guidedOpen(ctx, transport, permit, request, frame, wire.Operation)
 	if err != nil {
 		return GuidedLaunchOutcome{}, err
 	}

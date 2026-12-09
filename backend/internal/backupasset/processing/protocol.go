@@ -358,8 +358,22 @@ func (service *WorkerProtocolService) Pull(ctx context.Context, identity WorkerT
 	if request.SchemaVersion != 1 || !lowerHex(request.WorkerID, 32) || !lowerHex(request.InstanceID, 32) {
 		return WorkerJobEnvelope{}, ErrProtocolInvalid
 	}
-	if err := service.protocol.AuthenticateWorker(ctx, identity, request.WorkerID, request.InstanceID); err != nil {
+	worker, err := service.protocol.authenticateWorker(ctx, identity, request.WorkerID, request.InstanceID)
+	if err != nil {
 		return WorkerJobEnvelope{}, err
+	}
+	// An idle pull returns ErrNoWork from a rolled-back scheduling transaction,
+	// so persist authenticated activity before attempting to lease work.
+	now := service.coordinator.utcNow()
+	refreshBefore := now.Add(-service.coordinator.config.PullLease / 2)
+	if !worker.LastSeenAt.After(refreshBefore) {
+		result := service.protocol.db.WithContext(ctx).Model(&model.BackupAssetWorkerIdentity{}).
+			Where("id = ? AND transport_kind = ? AND transport_fingerprint = ? AND instance_id = ? AND identity_revision = ? AND trust_state = ? AND last_seen_at <= ?",
+				worker.ID, worker.TransportKind, worker.TransportFingerprint, worker.InstanceID, worker.IdentityRevision, "active", refreshBefore).
+			Updates(map[string]any{"last_seen_at": now, "updated_at": now})
+		if result.Error != nil {
+			return WorkerJobEnvelope{}, fmt.Errorf("record Worker pull activity: %w", result.Error)
+		}
 	}
 	leased, err := service.coordinator.PullAttempt(ctx, PullRequest{WorkerID: request.WorkerID}, service.grants)
 	if err != nil {
@@ -1097,25 +1111,30 @@ func (service *ProtocolService) hasLiveWorkerAuthorityTx(ctx context.Context, tx
 }
 
 func (service *ProtocolService) AuthenticateWorker(ctx context.Context, identity WorkerTransportIdentity, workerID, instanceID string) error {
+	_, err := service.authenticateWorker(ctx, identity, workerID, instanceID)
+	return err
+}
+
+func (service *ProtocolService) authenticateWorker(ctx context.Context, identity WorkerTransportIdentity, workerID, instanceID string) (model.BackupAssetWorkerIdentity, error) {
 	if service == nil || !validTransportIdentity(identity) || !lowerHex(workerID, 32) || !lowerHex(instanceID, 32) {
-		return ErrWorkerUnauthenticated
+		return model.BackupAssetWorkerIdentity{}, ErrWorkerUnauthenticated
 	}
 	var worker model.BackupAssetWorkerIdentity
 	result := service.db.WithContext(ctx).Where("id = ?", workerID).Limit(1).Find(&worker)
 	if result.Error != nil || result.RowsAffected != 1 || worker.TransportKind != string(identity.Kind) ||
 		worker.TransportFingerprint != identity.Fingerprint || worker.InstanceID != instanceID {
-		return ErrWorkerUnauthenticated
+		return model.BackupAssetWorkerIdentity{}, ErrWorkerUnauthenticated
 	}
 	if identity.Kind == WorkerTransportMTLS && identity.WorkerID != worker.ID {
-		return ErrWorkerUnauthenticated
+		return model.BackupAssetWorkerIdentity{}, ErrWorkerUnauthenticated
 	}
 	if worker.TrustState == "quarantined" {
-		return ErrWorkerQuarantined
+		return model.BackupAssetWorkerIdentity{}, ErrWorkerQuarantined
 	}
 	if worker.TrustState != "active" || !oneOf(worker.HealthState, "ready", "degraded", "draining") {
-		return ErrWorkerUnauthenticated
+		return model.BackupAssetWorkerIdentity{}, ErrWorkerUnauthenticated
 	}
-	return nil
+	return worker, nil
 }
 
 func (service *ProtocolService) SetDraining(ctx context.Context, workerID string) error {

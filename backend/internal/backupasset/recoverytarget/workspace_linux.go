@@ -12,8 +12,6 @@ import (
 
 const (
 	workspaceMarker = ".xirang-recovery-owner-v1"
-	// Match the existing Core workspace-marker document bound.
-	workspaceMarkerMaxBytes = 2048
 )
 
 type workspace struct {
@@ -26,7 +24,7 @@ func openWorkspace(rootFD int, req Request, rootID Identity) (*workspace, Outcom
 	w := &workspace{jobsFD: -1, jobFD: -1, markerFD: -1}
 	fail := func(outcome Outcome) (*workspace, Outcome) { w.close(); return nil, outcome }
 	var err error
-	w.jobsFD, err = openDir(rootFD, "jobs")
+	w.jobsFD, err = openDir(rootFD, workspaceDirectory(req))
 	if err != nil {
 		return fail(SourceDrift)
 	}
@@ -103,7 +101,7 @@ func (w *workspace) checkMarker(expected string) bool {
 
 func (w *workspace) stable(req Request, rootFD, parentFD int, ids IdentitySet) bool {
 	if !pathsMatch(req, rootFD, parentFD, ids) || !privateDirectory(w.jobsFD) || !privateDirectory(w.jobFD) ||
-		!childMatches(rootFD, "jobs", w.jobsID) || !childMatches(w.jobsFD, req.JobID, w.jobID) {
+		!childMatches(rootFD, workspaceDirectory(req), w.jobsID) || !childMatches(w.jobsFD, req.JobID, w.jobID) {
 		return false
 	}
 	var held unix.Stat_t

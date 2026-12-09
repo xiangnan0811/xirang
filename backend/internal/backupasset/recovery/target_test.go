@@ -3,7 +3,9 @@ package recovery
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -18,6 +20,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -33,6 +36,7 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/settings"
@@ -44,6 +48,158 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+func TestGuidedEffectParentIdentityDoesNotDependOnLeaf(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "parent")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	probe := func() (string, error) {
+		output, err := exec.Command("sh", "-c", guidedEffectParentScript, "sh", parent).Output()
+		return strings.TrimSpace(string(output)), err
+	}
+	before, err := probe()
+	if err != nil || len(strings.Fields(before)) != 3 {
+		t.Fatalf("initial parent identity %q: %v", before, err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "destination"), []byte("published"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withLeaf, err := probe()
+	if err != nil || withLeaf != before {
+		t.Fatalf("published leaf changed parent identity: %q, %v", withLeaf, err)
+	}
+	if err := os.Rename(parent, parent+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	after, err := probe()
+	if err != nil || after == before {
+		t.Fatalf("replacement parent identity %q, old %q: %v", after, before, err)
+	}
+}
+
+func TestGuidedEffectSessionCancellationInterruptsParentProbe(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range []string{"open channel", "start command"} {
+		t.Run(stage, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = listener.Close() }()
+			blocked := make(chan struct{})
+			serverDone := make(chan error, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				config := &ssh.ServerConfig{NoClientAuth: true}
+				config.AddHostKey(signer)
+				server, channels, requests, err := ssh.NewServerConn(conn, config)
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				defer func() { _ = server.Close() }()
+				go ssh.DiscardRequests(requests)
+				channel, ok := <-channels
+				if !ok {
+					serverDone <- errors.New("SSH closed before parent channel")
+					return
+				}
+				if stage == "start command" {
+					accepted, channelRequests, err := channel.Accept()
+					if err != nil {
+						serverDone <- err
+						return
+					}
+					defer func() { _ = accepted.Close() }()
+					if _, ok := <-channelRequests; !ok {
+						serverDone <- errors.New("SSH closed before parent command")
+						return
+					}
+				}
+				close(blocked)
+				serverDone <- server.Wait()
+			}()
+			client, err := ssh.Dial("tcp", listener.Addr().String(), &ssh.ClientConfig{
+				User: "test", HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = client.Close() }()
+			var sshCloseCalls atomic.Int32
+			sftpClient := &recoveryTargetSFTPClientFake{}
+			factory := newRecoveryTargetSessionFactoryForTest(nil, nil,
+				func(*ssh.Client) (recoveryTargetSFTPClient, error) { return sftpClient, nil },
+				func(client *ssh.Client) error {
+					sshCloseCalls.Add(1)
+					return client.Close()
+				},
+			)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				session, err := factory.openGuidedEffectSession(ctx, client, recoveryTargetSessionBinding{Direct: true, RootLocator: "/srv"})
+				if session != nil {
+					_ = session.Close()
+				}
+				done <- err
+			}()
+			select {
+			case <-blocked:
+			case err := <-serverDone:
+				t.Fatalf("SSH server stopped before parent probe: %v", err)
+			case <-time.After(time.Second):
+				t.Fatal("parent probe did not reach the stalled SSH operation")
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled parent probe error=%v, want context canceled", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("cancellation did not interrupt and join the parent probe")
+			}
+			if got := sshCloseCalls.Load(); got != 1 || sftpClient.closeCalls != 1 {
+				t.Fatalf("close calls SSH=%d SFTP=%d, want one each", got, sftpClient.closeCalls)
+			}
+			select {
+			case <-serverDone:
+			case <-time.After(time.Second):
+				t.Fatal("parent probe returned without closing the SSH transport")
+			}
+		})
+	}
+}
+
+func TestGuidedDirectRootRevisionBindsAuthenticatedHost(t *testing.T) {
+	identity := recoverytarget.Identity{Device: 12, Inode: 34, MountID: 56}
+	first := guidedDirectRootRevision("locator", identity, "authenticated-host-a")
+	if first == guidedDirectRootRevision("locator", identity, "authenticated-host-b") {
+		t.Fatal("host rotation retained the approved target revision")
+	}
+	identity.Inode++
+	if first == guidedDirectRootRevision("locator", identity, "authenticated-host-a") {
+		t.Fatal("parent replacement retained the approved target revision")
+	}
+}
 
 type closedTargetPortFake struct{}
 

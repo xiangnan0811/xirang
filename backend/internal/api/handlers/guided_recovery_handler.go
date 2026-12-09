@@ -71,8 +71,9 @@ type guidedRecoverySourcePayload struct {
 
 type guidedRecoveryCreatePayload struct {
 	guidedRecoverySourcePayload
-	TargetNodeID uint   `json:"target_node_id" binding:"required"`
-	TargetRootID string `json:"target_root_id" binding:"required"`
+	TargetNodeID        uint   `json:"target_node_id" binding:"required"`
+	TargetRootID        string `json:"target_root_id,omitempty"`
+	AbsoluteDestination string `json:"absolute_destination,omitempty"`
 }
 
 type guidedRecoveryStartPayload struct {
@@ -87,6 +88,12 @@ type guidedRecoveryLaunchOptionsResponse struct {
 	SchemaVersion int                   `json:"schema_version"`
 	Status        recoverylaunch.Status `json:"status" enums:"supported,unrecognized,unsupported"`
 	Method        string                `json:"method,omitempty" enums:"docker_compose"`
+}
+
+type guidedRecoveryScanPendingResponse struct {
+	SchemaVersion    int    `json:"schema_version" binding:"required" minimum:"1" maximum:"1"`
+	Status           string `json:"status" binding:"required" enums:"scan_pending"`
+	PollAfterSeconds int    `json:"poll_after_seconds" binding:"required" minimum:"1" maximum:"30"`
 }
 
 type guidedRecoveryIntentResponse struct {
@@ -276,8 +283,10 @@ func (handler *GuidedRecoveryHandler) LaunchOptions(c *gin.Context) {
 // @Accept       json
 // @Produce      json
 // @Param        Idempotency-Key header string true "idempotency key"
-// @Param        body body guidedRecoveryCreatePayload true "guided recovery intent"
+// @Param        body body guidedRecoveryCreatePayload true "Provide either target_root_id or absolute_destination. An absolute destination requires a node with no registered restore locations."
 // @Success      201 {object} handlers.Response{data=recovery.RecoveryPlanView}
+// @Success      202 {object} handlers.Response{data=guidedRecoveryScanPendingResponse}
+// @Header       202 {integer} Retry-After "Seconds before retrying the same plan request"
 // @Failure      400 {object} handlers.Response
 // @Failure      401 {object} handlers.Response
 // @Failure      403 {object} handlers.Response
@@ -313,7 +322,10 @@ func (handler *GuidedRecoveryHandler) CreatePlan(c *gin.Context) {
 		respondPayloadTooLarge(c, "恢复请求超过允许范围")
 		return
 	}
-	if !validGuidedSource(payload.guidedRecoverySourcePayload) || payload.TargetNodeID == 0 || payload.TargetRootID == "" || len(payload.TargetRootID) > 128 || strings.TrimSpace(payload.TargetRootID) != payload.TargetRootID {
+	if !validGuidedSource(payload.guidedRecoverySourcePayload) || payload.TargetNodeID == 0 ||
+		(payload.TargetRootID == "") == (payload.AbsoluteDestination == "") ||
+		(payload.TargetRootID != "" && (len(payload.TargetRootID) > 128 || strings.TrimSpace(payload.TargetRootID) != payload.TargetRootID)) ||
+		(payload.AbsoluteDestination != "" && !recovery.ValidGuidedAbsoluteDestination(payload.AbsoluteDestination)) {
 		respondBadRequest(c, "请求参数不合法")
 		return
 	}
@@ -329,8 +341,13 @@ func (handler *GuidedRecoveryHandler) CreatePlan(c *gin.Context) {
 		RequesterID: authority.actor.UserID, Endpoint: recovery.GuidedPlanEndpoint, IdempotencyKey: key,
 		RepositoryID: payload.RepositoryID, RecoveryPointID: payload.RecoveryPointID, CatalogGenerationID: payload.CatalogGenerationID,
 		EntryIDs: ids, TargetMode: recovery.TargetModeIsolated, TargetNodeID: payload.TargetNodeID,
-		TargetRootID: payload.TargetRootID, ConflictPolicy: recovery.ConflictFailOnConflict,
+		TargetRootID: payload.TargetRootID, AbsoluteDestination: payload.AbsoluteDestination, ConflictPolicy: recovery.ConflictFailOnConflict,
 	})
+	if errors.Is(err, recovery.ErrGuidedScanPending) {
+		c.Header("Retry-After", "5")
+		respondAccepted(c, guidedRecoveryScanPendingResponse{SchemaVersion: 1, Status: "scan_pending", PollAfterSeconds: 5})
+		return
+	}
 	if err != nil {
 		respondGuidedRecoveryError(c, err)
 		return

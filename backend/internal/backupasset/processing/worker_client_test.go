@@ -1992,6 +1992,26 @@ func (input *workerCapabilityMemoryInput) ReadRange(_ context.Context, offset, l
 	return append([]byte(nil), input.content[offset:end]...), nil
 }
 
+func TestWorkerRunnerPullDelay(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		err     error
+		backoff time.Duration
+		want    time.Duration
+	}{
+		{"default idle", ErrNoWork, time.Second, time.Second},
+		{"idle boundary", ErrNoWork, 30 * time.Second, 30 * time.Second},
+		{"long idle", fmt.Errorf("pull: %w", ErrNoWork), 5 * time.Minute, 30 * time.Second},
+		{"unavailable", ErrWorkerTemporarilyUnavailable, 5 * time.Minute, 5 * time.Minute},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := workerPullDelay(test.err, test.backoff); got != test.want {
+				t.Fatalf("pull delay = %s, want %s", got, test.want)
+			}
+		})
+	}
+}
+
 func TestWorkerRunnerCancellationStopsPullsAndDrainsWithinGrace(t *testing.T) {
 	client := &workerIdleClientFake{
 		workerRunnerClientFake: newWorkerRunnerClientFake(),

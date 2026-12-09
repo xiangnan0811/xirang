@@ -128,6 +128,20 @@ func TestGuidedPlanFrozenPathsAndPreflightUseEndpointProvenance(t *testing.T) {
 			if err != nil {
 				t.Fatalf("create materialization: %v", err)
 			}
+			if !evidence.request.RequestMissingScans || (evidence.request.GuidedScanOwnerKey != "") != (tc.endpoint == GuidedPlanEndpoint) {
+				t.Fatalf("wrong create scan authority: %+v", evidence.request)
+			}
+			if tc.endpoint == GuidedPlanEndpoint {
+				firstKey := evidence.request.GuidedScanOwnerKey
+				if _, err := materializer.MaterializeCreatePlan(context.Background(), intent); err != nil || evidence.request.GuidedScanOwnerKey != firstKey {
+					t.Fatalf("guided scan owner not stable: %v", err)
+				}
+				changed := intent
+				changed.IdempotencyKey += "-other"
+				if _, err := materializer.MaterializeCreatePlan(context.Background(), changed); err != nil || evidence.request.GuidedScanOwnerKey == firstKey {
+					t.Fatalf("guided scan owner did not bind idempotency: %v", err)
+				}
+			}
 			if private.Endpoint != tc.endpoint || private.Selection.SelectionDigest != selection.SelectionDigest ||
 				private.EstimatedItems != 1 || private.Plan.Binding.Target.EncryptedRelativePath != tc.want || evidence.evidence.Items[0].TargetRelativeLocator != "payload" {
 				t.Fatalf("wrong frozen plan/source: %+v", private)
@@ -146,6 +160,9 @@ func TestGuidedPlanFrozenPathsAndPreflightUseEndpointProvenance(t *testing.T) {
 			preflight, err := materializer.MaterializePreflight(context.Background(), request)
 			if err != nil {
 				t.Fatalf("preflight materialization: %v", err)
+			}
+			if evidence.request.RequestMissingScans || evidence.request.GuidedScanOwnerKey != "" {
+				t.Fatal("preflight requested scans")
 			}
 			if len(preflight.Input.Operations.Rows) != 1 {
 				t.Fatalf("unexpected operation count: %+v", preflight.Input.Operations)

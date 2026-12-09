@@ -14,7 +14,8 @@ import (
 const (
 	SchemaVersion = 1
 	// MaxFrameBytes bounds the complete request, including the inventory.
-	MaxFrameBytes = 64 << 20
+	MaxFrameBytes           = 64 << 20
+	workspaceMarkerMaxBytes = 2048
 )
 
 type Request struct {
@@ -24,6 +25,8 @@ type Request struct {
 	Root                          string         `json:"root"`
 	Parent                        string         `json:"parent"`
 	Name                          string         `json:"name"`
+	DirectParent                  *Identity      `json:"direct_parent,omitempty"`
+	WorkspaceMarker               []byte         `json:"workspace_marker,omitempty"`
 	Expected                      *IdentitySet   `json:"expected,omitempty"`
 	ExpectedWorkspaceMarkerSHA256 string         `json:"expected_workspace_marker_sha256,omitempty"`
 	ExpectedPayloadIdentity       *Identity      `json:"expected_payload_identity,omitempty"`
@@ -137,7 +140,7 @@ func decodeRequest(frame []byte) (Request, bool) {
 		return req, false
 	}
 	var raw map[string]json.RawMessage
-	if json.Unmarshal(frame, &raw) != nil || !members(raw, []string{"schema_version", "operation", "job_id", "root", "parent", "name"}, []string{"expected", "expected_workspace_marker_sha256", "expected_payload_identity", "expected_published_identity", "items", "launch"}) {
+	if json.Unmarshal(frame, &raw) != nil || !members(raw, []string{"schema_version", "operation", "job_id", "root", "parent", "name"}, []string{"direct_parent", "workspace_marker", "expected", "expected_workspace_marker_sha256", "expected_payload_identity", "expected_published_identity", "items", "launch"}) {
 		return req, false
 	}
 	strict := json.NewDecoder(bytes.NewReader(frame))
@@ -145,9 +148,16 @@ func decodeRequest(frame []byte) (Request, bool) {
 	if strict.Decode(&req) != nil {
 		return req, false
 	}
+	if value, ok := raw["direct_parent"]; ok && !identityMembers(value) {
+		return req, false
+	}
 	switch req.Operation {
+	case "create_workspace":
+		if len(raw) != 8 || !hasNonNull(raw, "direct_parent") || !hasNonNull(raw, "workspace_marker") {
+			return req, false
+		}
 	case "inspect":
-		if len(raw) != 6 {
+		if len(raw) != 6 && (len(raw) != 7 || req.DirectParent == nil) {
 			return req, false
 		}
 	case "prepare", "publish":
@@ -294,15 +304,27 @@ func ValidateRequest(req Request) bool {
 	if req.Version != SchemaVersion || !lowerHex(req.JobID, 32) || !validRoot(req.Root) || !validRelative(req.Parent, true) || !validLeaf(req.Name) {
 		return false
 	}
+	if req.DirectParent != nil && (req.Parent != "" || req.DirectParent.Inode == 0 || req.DirectParent.MountID == 0) {
+		return false
+	}
+	if req.Operation != "create_workspace" && req.WorkspaceMarker != nil {
+		return false
+	}
 	destination := req.Name
 	if req.Parent != "" {
 		destination = req.Parent + "/" + req.Name
 	}
-	source := "jobs/" + req.JobID + "/payload"
+	source := workspaceDirectory(req) + "/" + req.JobID + "/payload"
 	if destination == source || strings.HasPrefix(destination, source+"/") {
 		return false
 	}
+	if req.DirectParent != nil && (containsGuidedWorkspace(req.Root) || containsGuidedWorkspace(destination)) {
+		return false
+	}
 	switch req.Operation {
+	case "create_workspace":
+		return req.DirectParent != nil && len(req.WorkspaceMarker) > 0 && len(req.WorkspaceMarker) <= workspaceMarkerMaxBytes &&
+			req.Expected == nil && req.Items == nil && req.ExpectedWorkspaceMarkerSHA256 == "" && req.ExpectedPayloadIdentity == nil && req.ExpectedPublishedIdentity == nil && req.Launch == nil
 	case "inspect":
 		return req.Expected == nil && req.Items == nil && req.ExpectedWorkspaceMarkerSHA256 == "" && req.ExpectedPayloadIdentity == nil && req.ExpectedPublishedIdentity == nil && req.Launch == nil
 	case "prepare", "publish":
@@ -328,6 +350,22 @@ func ValidateRequest(req Request) bool {
 	default:
 		return false
 	}
+}
+
+func workspaceDirectory(req Request) string {
+	if req.DirectParent != nil {
+		return ".xirang-guided-jobs"
+	}
+	return "jobs"
+}
+
+func containsGuidedWorkspace(value string) bool {
+	for _, component := range strings.Split(value, "/") {
+		if component == ".xirang-guided-jobs" {
+			return true
+		}
+	}
+	return false
 }
 
 func lowerHex(s string, n int) bool {

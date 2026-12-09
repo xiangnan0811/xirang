@@ -3,13 +3,17 @@ package recovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"xirang/backend/internal/auth"
+	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
+	"xirang/backend/internal/settings"
 
 	"github.com/golang-jwt/jwt/v5"
 
@@ -48,6 +52,117 @@ func guidedStartFixture(t *testing.T) (*authorizationReceiptServiceFixture, Guid
 		t.Fatal(err)
 	}
 	return fixture, request
+}
+
+// scopedGuidedStartFixture inserts a separate direct plan and its matching
+// items and preflight without changing the original fixture's bindings.
+func scopedGuidedStartFixture(t *testing.T) (*authorizationReceiptServiceFixture, GuidedStartRequest, model.BackupAssetRecoveryPlan) {
+	t.Helper()
+	fixture, request := guidedStartFixture(t)
+	var plan model.BackupAssetRecoveryPlan
+	if err := fixture.db.Where("id = ?", request.PlanID).Take(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	var items []model.BackupAssetRecoveryPlanItem
+	if err := fixture.db.Where("plan_id = ?", plan.ID).Order("ordinal").Find(&items).Error; err != nil {
+		t.Fatal(err)
+	}
+	var preflight model.BackupAssetRecoveryPreflight
+	if err := fixture.db.Where("id = ?", request.PreflightID).Take(&preflight).Error; err != nil {
+		t.Fatal(err)
+	}
+	refs := make([]backupasset.AssetRef, 0, len(items))
+	for _, item := range items {
+		refs = append(refs, backupasset.AssetRef{RecoveryPointID: item.RecoveryPointID, EntryID: item.EntryID})
+	}
+	rootID := "guided-" + strings.Repeat("a", 25)
+	root := "/private/restore-parent"
+	digest, err := settings.RecoveryTargetRootLocatorDigest(plan.TargetNodeID, rootID, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	products, encoded := mustAuthorizationReceiptOperationSnapshot(t, refs, nil, false, rootID, digest)
+	plan.ID = strings.Repeat("4", 32)
+	plan.IdempotencyKeyDigest = strings.Repeat("4", 64)
+	plan.TargetRootID = rootID
+	plan.EncryptedTargetRootLocator = root
+	plan.RootLocatorDigest = digest
+	plan.EncryptedTargetRelativePath = products.Rows[0].TargetRelativeLocator
+	plan.PathDigest = products.Rows[0].TargetPathDigest
+	plan.RootRevision = guidedDirectRootRevision(digest, recoverytarget.Identity{Device: 9, Inode: 10, MountID: 11}, strings.Repeat("f", 64))
+	plan.OperationSetDigest, plan.DeleteSetDigest = products.OperationSetDigest, products.DeleteSetDigest
+	plan.EstimatedItems, plan.EstimatedBytes = products.Impact.EstimatedItems, products.Impact.EstimatedBytes
+	if err := fixture.db.Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Create(&model.BackupAssetGuidedTarget{PlanID: plan.ID, TargetNodeID: plan.TargetNodeID, TargetRootID: rootID, EncryptedLeaf: "app", ParentDevice: 9, ParentInode: 10, ParentMountID: 11, CreatedAt: fixture.now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for index := range items {
+		items[index].ID = fmt.Sprintf("%032x", index+9)
+		items[index].PlanID = plan.ID
+		if err := fixture.db.Create(&items[index]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	preflight.ID = strings.Repeat("8", 32)
+	preflight.PlanID = plan.ID
+	preflight.TargetRootID, preflight.RootLocatorDigest, preflight.PathDigest = rootID, digest, plan.PathDigest
+	preflight.TargetRevision = plan.RootRevision
+	preflight.OperationSetDigest, preflight.DeleteSetDigest = plan.OperationSetDigest, plan.DeleteSetDigest
+	preflight.EncryptedOperationRows = encoded
+	preflight.EstimatedItems, preflight.EstimatedBytes = plan.EstimatedItems, plan.EstimatedBytes
+	if err := fixture.db.Create(&preflight).Error; err != nil {
+		t.Fatal(err)
+	}
+	request.PlanID, request.PreflightID = plan.ID, preflight.ID
+	request.Destination = "app"
+	if err := fixture.db.Where("id = ?", request.PlanID).Take(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	return fixture, request, plan
+}
+
+func TestGuidedScopedIntentRejectsSwitchBeforeProofConsumption(t *testing.T) {
+	fixture, request, _ := scopedGuidedStartFixture(t)
+	ctx := context.Background()
+	intent, err := fixture.service.GuidedStartIntentDigest(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var user model.User
+	if err := fixture.db.First(&user, request.RequesterID).Error; err != nil {
+		t.Fatal(err)
+	}
+	request.Proof, _, err = request.JWTManager.GenerateBoundStepUpToken(user, request.Session.JTI, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := request
+	changed.Destination = "another-app"
+	if _, err := fixture.service.GuidedStartIntentDigest(ctx, changed); !errors.Is(err, ErrAuthorizationDenied) {
+		t.Fatalf("switched intent: %v", err)
+	}
+	if _, err := fixture.service.StartGuidedRecovery(ctx, changed); !errors.Is(err, ErrAuthorizationDenied) {
+		t.Fatalf("switched start: %v", err)
+	}
+	claims, err := request.JWTManager.VerifyGuidedRecoveryProof(fixture.db, request.Proof, request.RequesterID, request.Session.Role, request.Session.TokenVersion, request.Session.JTI, intent)
+	if err != nil {
+		t.Fatalf("proof changed by rejected start: %v", err)
+	}
+	proofDigest := framedDigest(recoveryAuthorizationProofDomain, claims.ID)
+	if used, err := guidedProofUsed(ctx, fixture.db, proofDigest); err != nil || used {
+		t.Fatalf("rejected start consumed proof: used=%v, err=%v", used, err)
+	}
+	if guidedCount(t, fixture, "backup_asset_recovery_grants") != 0 || guidedCount(t, fixture, "backup_asset_recovery_deliveries") != 0 {
+		t.Fatal("rejected start created durable effects")
+	}
+	if _, err := fixture.service.StartGuidedRecovery(ctx, request); err != nil {
+		t.Fatalf("start with frozen destination: %v", err)
+	}
+	if used, err := guidedProofUsed(ctx, fixture.db, proofDigest); err != nil || !used {
+		t.Fatalf("accepted start did not consume proof: used=%v, err=%v", used, err)
+	}
 }
 
 func guidedCount(t *testing.T, fixture *authorizationReceiptServiceFixture, table string) int64 {

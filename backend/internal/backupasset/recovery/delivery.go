@@ -150,14 +150,14 @@ func (resolver *RecoveryResultResolver) resolve(
 		Revision: int64(result.ClassificationRevision), SourceRevision: result.ClassificationSourceRevision,
 	}
 	kind := RecoveryResultKind(result.ResultKind)
-	workspaceLocator := recoveryWorkspaceLocatorDirectory + "/" + job.ID
+	workspaceLocator, locatorErr := recoveryWorkspaceLocatorTx(ctx, resolver.db, plan, job.ID)
 	fullLocator := job.EncryptedWorkspaceRelativeLocator + "/" + result.EncryptedRelativeLocator
 	targetPathDigest, digestErr := TargetPathDigest(job.TargetRootID, job.RootLocatorDigest, fullLocator)
 	approvedSecurity := SecurityDecisionKind(job.SecurityDecision) == SecurityDecisionAllowClean ||
 		SecurityDecisionKind(job.SecurityDecision) == SecurityDecisionAdminOverride
 	provider := backupasset.ProviderKind(repository.ProviderKind)
-	sessionBinding, sessionBindingErr := newRecoveryTargetSessionBinding(plan)
-	if now.IsZero() || plan.RequesterID != request.RequesterID || plan.ID != job.PlanID ||
+	sessionBinding, sessionBindingErr := newRecoveryTargetSessionBindingTx(ctx, resolver.db, plan)
+	if locatorErr != nil || now.IsZero() || plan.RequesterID != request.RequesterID || plan.ID != job.PlanID ||
 		!validOpaqueID(plan.RepositoryID) || !validOpaqueID(plan.RecoveryPointID) ||
 		repository.ID != plan.RepositoryID || !validRecoveryProvider(provider) ||
 		!validOpaqueRevision(plan.RootRevision) ||

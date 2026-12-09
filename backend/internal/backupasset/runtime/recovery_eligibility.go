@@ -265,7 +265,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 			RecoveryPointID: request.Selection.RecoveryPointID, CatalogGenerationID: request.Selection.CatalogGenerationID,
 			SelectionDigest: request.Selection.SelectionDigest, SourceRevisionDigest: request.Selection.SourceRevisionDigest,
 			ManifestDigest: request.Selection.SourceRevision.Immutable.ManifestDigest, AssetRefs: request.Selection.AssetRefs,
-		}, nil, request.MaxBytes, request.RequestMissingScans)
+		}, nil, request.MaxBytes, request.RequestMissingScans, request.GuidedScanOwnerKey)
 	}
 	if adapter.runtime.malwareEvidence == nil {
 		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
@@ -826,9 +826,9 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) isComposedRecoveryPoin
 
 func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedPlanSecurity(
 	ctx context.Context, actor content.DeliveryActor, request provider.RsyncComposedSelectionRequest,
-	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool,
+	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool, guidedScanOwnerKey string,
 ) (recovery.RecoveryPlanSecurityEvidence, error) {
-	evidence, _, err := adapter.observeComposedSecurity(ctx, actor, request, planItems, maxBytes, requestMissingScans)
+	evidence, _, err := adapter.observeComposedSecurity(ctx, actor, request, planItems, maxBytes, requestMissingScans, guidedScanOwnerKey)
 	return evidence, err
 }
 
@@ -844,7 +844,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedEligibi
 		CatalogGenerationID: binding.CatalogGenerationID, SelectionDigest: binding.SelectionDigest,
 		SourceRevisionDigest: binding.SourceRevisionDigest, ManifestDigest: binding.ManifestDigest, AssetRefs: refs,
 	}
-	evidence, private, err := adapter.observeComposedSecurity(ctx, snapshot.actor, request, snapshot.items, snapshot.plan.EstimatedBytes, false)
+	evidence, private, err := adapter.observeComposedSecurity(ctx, snapshot.actor, request, snapshot.items, snapshot.plan.EstimatedBytes, false, "")
 	if err != nil || evidence.Security.Decision.FindingSetDigest != binding.SecurityFindingSetDigest ||
 		binding.SecurityPolicyRevision != processingSecurityPolicyRevision {
 		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityDependencyError(ctx, err)
@@ -864,7 +864,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedEligibi
 
 func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurity(
 	ctx context.Context, actor content.DeliveryActor, request provider.RsyncComposedSelectionRequest,
-	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool,
+	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool, guidedScanOwnerKey string,
 ) (recovery.RecoveryPlanSecurityEvidence, *managedComposedSecurityEvidence, error) {
 	entries, err := adapter.composed.ResolveRsyncComposedSelection(ctx, request)
 	if err != nil {
@@ -919,9 +919,31 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 		assets = append(assets, asset)
 	}
 	// Resolve and authorize the entire bounded set before requesting any work.
-	// The existing continuation path checks the current scan and deduplicates
-	// requests; it never supplies security evidence for the Recovery decision.
-	if requestMissingScans && planItems == nil {
+	var pending bool
+	if requestMissingScans && planItems == nil && guidedScanOwnerKey != "" {
+		verifiedItems := make([]model.BackupAssetRecoveryPlanItem, 0, len(scanItems))
+		verifiedAssets := make([]content.AuthorizedAsset, 0, len(assets))
+		var admissionErr error
+		for i, asset := range assets {
+			waiting, err := adapter.runtime.guidedMalwareAdmission(ctx, asset, guidedScanOwnerKey)
+			if err != nil {
+				if admissionErr == nil {
+					admissionErr = err
+				}
+				continue
+			}
+			if waiting {
+				pending = true
+				continue
+			}
+			verifiedItems = append(verifiedItems, scanItems[i])
+			verifiedAssets = append(verifiedAssets, asset)
+		}
+		if admissionErr != nil {
+			return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, admissionErr)
+		}
+		scanItems, assets = verifiedItems, verifiedAssets
+	} else if requestMissingScans && planItems == nil {
 		var continuationErr error
 		for _, asset := range assets {
 			_, err := adapter.runtime.malwareSafetyForAsset(ctx, asset)
@@ -971,6 +993,9 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 			}
 			states = append(states, result.Result)
 		}
+	}
+	if pending {
+		return recovery.RecoveryPlanSecurityEvidence{}, nil, recovery.ErrGuidedScanPending
 	}
 	var digest, capability string
 	err = adapter.runtime.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

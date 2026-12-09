@@ -265,6 +265,7 @@ type CreatePlanIntentRequest struct {
 	TargetMode          TargetMode
 	TargetNodeID        uint
 	TargetRootID        string
+	AbsoluteDestination string
 	ConflictPolicy      ConflictPolicy
 }
 

@@ -567,3 +567,54 @@ func TestGuidedStartRejectsDifferentBindIdentity(t *testing.T) {
 		t.Fatal("missing bind evidence must differ from an explicitly empty bind list")
 	}
 }
+
+func TestGuidedScopedWorkerRequestUsesFrozenParentAndLeaf(t *testing.T) {
+	fixture, start, plan := scopedGuidedStartFixture(t)
+	ctx := context.Background()
+	intent, err := fixture.service.GuidedStartIntentDigest(ctx, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var user model.User
+	if err := fixture.db.First(&user, start.RequesterID).Error; err != nil {
+		t.Fatal(err)
+	}
+	start.Proof, _, err = start.JWTManager.GenerateBoundStepUpToken(user, start.Session.JTI, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := fixture.service.StartGuidedRecovery(ctx, start)
+	if err != nil {
+		t.Fatalf("start scoped recovery: %v", err)
+	}
+	var job model.BackupAssetRecoveryJob
+	if err := fixture.db.Where("id = ?", started.JobID).Take(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	var delivery model.BackupAssetRecoveryDelivery
+	if err := fixture.db.Where("job_id = ?", job.ID).Take(&delivery).Error; err != nil {
+		t.Fatal(err)
+	}
+	claim := RecoveryWorkerClaim{AttemptID: strings.Repeat("c", 32), NodeLeaseID: strings.Repeat("d", 32), WorkerID: "worker", AttemptFence: 2, NodeFence: 3, TransitionRevision: 4}
+	request, err := guidedRequestFor(ctx, fixture.db, plan, job, delivery, claim)
+	if err != nil || !request.Direct || request.RootLocator != "/private/restore-parent" || request.Parent != "" || request.Name != "app" || request.ExpectedParent != (recoverytarget.Identity{Device: 9, Inode: 10, MountID: 11}) {
+		t.Fatalf("scoped worker request = %+v, %v", request, err)
+	}
+	if request.JobID != job.ID || request.PlanID != plan.ID || request.PlanBindingDigest != plan.BindingDigest ||
+		request.NodeID != plan.TargetNodeID || request.RootID != plan.TargetRootID || request.RootLocatorDigest != plan.RootLocatorDigest ||
+		request.RootRevision != plan.RootRevision || request.IntentDigest != delivery.IntentDigest || request.LaunchManifestDigest != delivery.LaunchManifestDigest ||
+		request.AttemptID != claim.AttemptID || request.NodeLeaseID != claim.NodeLeaseID || request.WorkerID != claim.WorkerID ||
+		request.AttemptFence != claim.AttemptFence || request.NodeFence != claim.NodeFence || request.TransitionRevision != claim.TransitionRevision {
+		t.Fatal("worker request does not match its durable plan, job, delivery, and claim")
+	}
+	permit := GuidedDeliveryPermit{request: request, validate: func(context.Context) error { return nil }}
+	changed := request
+	changed.ExpectedParent.Inode++
+	if err := permit.Validate(context.Background(), changed); !errors.Is(err, ErrRecoveryWorkerFenceLost) {
+		t.Fatalf("changed parent retained permit: %v", err)
+	}
+	delivery.EncryptedDestination = "another-app"
+	if _, err := guidedRequestFor(context.Background(), fixture.db, plan, job, delivery, RecoveryWorkerClaim{}); !errors.Is(err, ErrRecoveryWorkerFenceLost) {
+		t.Fatalf("switched worker destination: %v", err)
+	}
+}

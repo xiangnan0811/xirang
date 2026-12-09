@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
 	"xirang/backend/internal/settings"
@@ -604,6 +605,247 @@ func TestRecoveryEligibilityTargetObservationRequiresStrictStableReadOnlyEvidenc
 	if client.closeCalls != 1 || opener.calls != 1 || client.lstatCalls == 0 || client.realPathCalls == 0 || client.statVFSCalls == 0 {
 		t.Fatalf("target observation resource/access counts: opener=%d close=%d lstat=%d realpath=%d statvfs=%d",
 			opener.calls, client.closeCalls, client.lstatCalls, client.realPathCalls, client.statVFSCalls)
+	}
+}
+
+func TestGuidedEligibilityUsesScopedPlanWithoutRegisteredRoot(t *testing.T) {
+	db := guidedCredentialDB(t)
+	if err := db.AutoMigrate(&model.BackupAssetRecoveryPlan{}, &model.BackupAssetGuidedTarget{}, &model.BackupAssetRecoveryPreflight{}, &model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryDelivery{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	node := model.Node{ID: 71, Name: "guided-eligibility", Host: "target.invalid", Username: "user", AuthType: "password", Password: "fake-password", BackupDir: "guided"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	credential, err := guidedCapture(t, db, node.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planID := strings.Repeat("1", 32)
+	rootID := "guided-" + strings.Repeat("a", 25)
+	root, relative := "/srv/restore", "file.txt"
+	rootDigest, err := settings.RecoveryTargetRootLocatorDigest(node.ID, rootID, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pathDigest, err := TargetPathDigest(rootID, rootDigest, relative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootRevision := guidedDirectRootRevision(rootDigest, recoverytarget.Identity{Device: 12, Inode: 34, MountID: 56}, "strict-host-identity")
+	filesystemRevision := framedDigest("xirang/recovery/guided-direct-filesystem/v1", "12", "56")
+	plan := model.BackupAssetRecoveryPlan{
+		ID: planID, Endpoint: GuidedPlanEndpoint, TargetMode: string(TargetModeIsolated), ConflictPolicy: string(ConflictFailOnConflict),
+		TargetNodeID: node.ID, TargetRootID: rootID, EncryptedTargetRootLocator: root, EncryptedTargetRelativePath: relative,
+		RootLocatorDigest: rootDigest, PathDigest: pathDigest, TargetBaseRevision: credential.revisions.NodeRevision,
+		CredentialScopeRevision: credential.revisions.CredentialRevision, RootRevision: rootRevision, FilesystemRevision: filesystemRevision,
+		BindingDigest: strings.Repeat("d", 64), PreflightRevision: "preflight-v1", PreflightExpiresAt: now.Add(time.Minute),
+		State: string(PlanStateDraft), TransitionRevision: 1,
+	}
+	if err := db.Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	target := model.BackupAssetGuidedTarget{PlanID: planID, TargetNodeID: node.ID, TargetRootID: rootID, EncryptedLeaf: "output", ParentDevice: 12, ParentInode: 34, ParentMountID: 56, CreatedAt: now}
+	if err := db.Create(&target).Error; err != nil {
+		t.Fatal(err)
+	}
+	binding := RecoveryAuthorityBinding{
+		PlanID: planID, PlanBindingDigest: plan.BindingDigest, PlanTransitionRevision: 1, TargetMode: TargetModeIsolated,
+		TargetNodeID: node.ID, TargetRootID: rootID, RootLocatorDigest: rootDigest, PathDigest: pathDigest,
+		TargetBaseRevision: credential.revisions.NodeRevision, PreflightNodeRevision: credential.revisions.NodeRevision,
+		CredentialScopeRevision: credential.revisions.CredentialRevision, RootRevision: rootRevision, FilesystemRevision: filesystemRevision,
+		PreflightTargetRevision: rootRevision, PreflightID: planID, PreflightRevision: "preflight-v1", draftPreflight: true,
+	}
+	registry := &recoveryEligibilityTargetRootRegistryFake{}
+	revisions := &recoveryEligibilityTargetRevisionSourceFake{}
+	authority, err := NewRecoveryEligibilityTargetRootAuthority(RecoveryEligibilityTargetRootAuthorityDependencies{Registry: registry, Revisions: revisions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var captured RecoveryEligibilityTargetRootSnapshot
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		var captureErr error
+		captured, captureErr = authority.CaptureRecoveryEligibilityTargetRootTx(context.Background(), tx, binding)
+		return captureErr
+	}); err != nil {
+		t.Fatalf("capture without registered root: %v", err)
+	}
+	request := RecoveryEligibilityTargetObservationRequest{Binding: binding, TargetRoot: captured, Purpose: TargetPurposePreflight}
+	remote := guidedDirectObservation{identity: recoverytarget.Identity{Device: 12, Inode: 34, MountID: 56}, filesystemID: 47,
+		authenticatedNodeIdentity: "strict-host-identity", freeBytes: 1000, freeInodes: 100}
+	var probeErr error
+	probe := func(_ context.Context, got guidedCredentialCandidate, parent, leaf string) (guidedDirectObservation, error) {
+		if got.planID != planID || parent != root || leaf != "output" {
+			t.Fatal("probe did not receive exact plan, parent and leaf")
+		}
+		return remote, probeErr
+	}
+	opener := &recoveryEligibilityTargetSessionOpenerFake{}
+	observer := newRecoveryEligibilityTargetObserverForTest(recoveryEligibilityTargetObserverDependencies{
+		Now: func() time.Time { return now }, Plans: &recoveryEligibilityTargetGORMPlanSource{db: db, now: func() time.Time { return now }},
+		Sessions: opener, GuidedProbe: probe, GuidedPublishedProbe: probe,
+	})
+	observed, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request)
+	if err != nil || !validRecoveryEligibilityTarget(binding, captured, observed, now) || observed.targetFilesystemID != 47 ||
+		observed.AuthenticatedNodeIdentity != "strict-host-identity" || opener.calls != 0 {
+		t.Fatalf("guided eligibility observation: %v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return authority.RevalidateRecoveryEligibilityTargetRootTx(context.Background(), tx, binding, captured)
+	}); err != nil {
+		t.Fatalf("guided eligibility root revalidation: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func()
+	}{
+		{"device", func() { remote.identity.Device++ }},
+		{"inode", func() { remote.identity.Inode++ }},
+		{"mount", func() { remote.identity.MountID++ }},
+		{"filesystem unavailable", func() { remote.filesystemID = 0 }},
+		{"host identity unavailable", func() { remote.authenticatedNodeIdentity = "" }},
+		{"trusted host rotated", func() { remote.authenticatedNodeIdentity = "different-strict-host-identity" }},
+		{"unsafe parent ownership", func() { probeErr = ErrRecoveryTargetUnavailable }},
+		{"occupied leaf", func() { probeErr = ErrRecoveryTargetChanged }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := remote
+			tc.change()
+			if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err == nil {
+				t.Fatal("unsafe observation accepted")
+			}
+			remote, probeErr = before, nil
+		})
+	}
+	// Before publication the destination must remain absent; the dispatch and
+	// publication receipt then authorize only the same payload identity.
+	jobID, preflightID := strings.Repeat("2", 32), strings.Repeat("3", 32)
+	preflight := model.BackupAssetRecoveryPreflight{ID: preflightID, PlanID: planID, Revision: binding.PreflightRevision,
+		TargetNodeID: node.ID, NodeRevision: binding.PreflightNodeRevision, TargetRootID: rootID,
+		RootLocatorDigest: rootDigest, PathDigest: pathDigest, TargetRevision: rootRevision, ExpiresAt: plan.PreflightExpiresAt}
+	if err := db.Create(&preflight).Error; err != nil {
+		t.Fatal(err)
+	}
+	job := model.BackupAssetRecoveryJob{ID: jobID, PlanID: planID, State: string(JobStateRunning), TransitionRevision: 4,
+		TargetMode: string(TargetModeIsolated), TargetNodeID: node.ID, TargetRootID: rootID, RootLocatorDigest: rootDigest,
+		EncryptedWorkspaceRelativeLocator: guidedWorkspaceLocatorDirectory + "/" + jobID}
+	if err := db.Create(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	intent, err := guidedDeliveryIntentDigest(plan, job, "output", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery := model.BackupAssetRecoveryDelivery{JobID: jobID, RequesterID: 1, IntentDigest: intent, EncryptedDestination: "output", Phase: "awaiting_files", Revision: 1}
+	if err := db.Create(&delivery).Error; err != nil {
+		t.Fatal(err)
+	}
+	observer.guidedProbe = func(context.Context, guidedCredentialCandidate, string, string) (guidedDirectObservation, error) {
+		return guidedDirectObservation{}, ErrRecoveryTargetChanged
+	}
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); !errors.Is(err, ErrRecoveryTargetChanged) {
+		t.Fatalf("occupied leaf accepted by preflight: %v", err)
+	}
+	request.Binding.draftPreflight = false
+	request.Binding.PreflightID = preflightID
+	request.Binding.targetExpectation = recoveryAuthorityTargetExpectation{
+		phase: recoveryAuthorityTargetCheckpointed, jobID: jobID, jobTransitionRevision: 4,
+		chainRevision: "chain-v1", historyDigest: strings.Repeat("b", 64), workerID: "worker-1",
+		attemptID: strings.Repeat("4", 32), attemptFence: 1, nodeLeaseID: strings.Repeat("5", 32), nodeFence: 1,
+		sourceLeaseID: strings.Repeat("6", 32), sourceFenceDigest: strings.Repeat("c", 64),
+	}
+	observer.guidedProbe = probe
+	remote.leafExists = true
+	payloadID := recoverytarget.Identity{Device: 12, Inode: 99, MountID: 56}
+	remote.publishedIdentity = payloadID
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err == nil {
+		t.Fatal("occupied leaf accepted before publication")
+	}
+	expectation := request.Binding.targetExpectation
+	dispatch := framedDigest("xirang/recovery/guided-dispatch-claim/v1", intent, jobID,
+		expectation.attemptID, expectation.nodeLeaseID, expectation.workerID,
+		fmt.Sprint(expectation.attemptFence), fmt.Sprint(expectation.nodeFence),
+		fmt.Sprint(expectation.jobTransitionRevision), expectation.sourceFenceDigest)
+	parentID := recoverytarget.Identity{Device: 12, Inode: 34, MountID: 56}
+	receipts := guidedReceipts{Version: 1, IntentDigest: intent,
+		Inspection:   &GuidedDeliveryInspection{Identity: recoverytarget.IdentitySet{Root: parentID, Parent: parentID}},
+		MarkerSHA256: strings.Repeat("8", 64), PrepareDispatched: true, PrepareClaimDigest: strings.Repeat("9", 64),
+		Payload: &GuidedPayloadReceipt{Identity: payloadID}, PublishDispatched: true, PublishClaimDigest: dispatch}
+	store := func(phase string, evidence string, publishedAt *time.Time) {
+		t.Helper()
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			var current model.BackupAssetRecoveryDelivery
+			if err := tx.Where("job_id = ?", jobID).First(&current).Error; err != nil {
+				return err
+			}
+			return saveGuidedDeliveryTx(context.Background(), tx, current, phase, receipts, evidence, publishedAt, "", now)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store("publishing", "", nil)
+	remote.leafExists = false
+	observed, err = observer.ObserveRecoveryEligibilityTarget(context.Background(), request)
+	if err != nil || !validRecoveryEligibilityTarget(request.Binding, captured, observed, now) || observed.guidedDeliveryRevision == 0 {
+		t.Fatalf("absent leaf during publishing: %v", err)
+	}
+	remote.leafExists = true
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err != nil {
+		t.Fatalf("published payload before receipt: %v", err)
+	}
+	request.Binding.targetExpectation.phase = recoveryAuthorityTargetFreshFirstWrite
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err == nil {
+		t.Fatal("first write accepted an occupied leaf")
+	}
+	request.Binding.targetExpectation.phase = recoveryAuthorityTargetCheckpointed
+	remote.publishedIdentity.Inode++
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err == nil {
+		t.Fatal("different leaf accepted during publishing")
+	}
+	remote.publishedIdentity = payloadID
+	receipts.PublishClaimDigest = strings.Repeat("a", 64)
+	store("publishing", "", nil)
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err == nil {
+		t.Fatal("another dispatch accepted")
+	}
+	receipts.PublishClaimDigest = dispatch
+	receipts.Publication = &GuidedPublicationReceipt{Identity: payloadID}
+	store("published", strings.Repeat("f", 64), &now)
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return revalidateGuidedEligibilityDeliveryTx(context.Background(), tx, jobID, observed.guidedDeliveryRevision)
+	}); !errors.Is(err, ErrRecoveryTargetChanged) {
+		t.Fatalf("stale pre-receipt observation accepted: %v", err)
+	}
+	if observed, err = observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err != nil ||
+		!validRecoveryEligibilityTarget(request.Binding, captured, observed, now) {
+		t.Fatalf("job-bound published eligibility: %v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return revalidateGuidedEligibilityDeliveryTx(context.Background(), tx, jobID, observed.guidedDeliveryRevision)
+	}); err != nil {
+		t.Fatalf("current delivery revision rejected: %v", err)
+	}
+	remote.leafExists = false
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err == nil {
+		t.Fatal("missing published leaf accepted")
+	}
+	remote.leafExists = true
+	remote.publishedIdentity.Inode++
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err == nil {
+		t.Fatal("replaced published leaf accepted")
+	}
+	remote.publishedIdentity = payloadID
+	request.Binding.targetExpectation.jobID = strings.Repeat("7", 32)
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err == nil {
+		t.Fatal("different job accepted")
+	}
+	request.Binding.targetExpectation.jobID = jobID
+	if err := db.Model(&model.BackupAssetGuidedTarget{}).Where("plan_id = ?", planID).UpdateColumn("target_node_id", node.ID+1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request); err == nil {
+		t.Fatal("substituted companion accepted")
 	}
 }
 

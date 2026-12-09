@@ -107,7 +107,7 @@ func validTargetAdoptionVerifyProof(permit TargetObservationPermit, parent *targ
 	proof := parent.adoption
 	if proof == nil || !validDigest(proof.durableDigest) || !validOpaqueID(proof.jobItemID) ||
 		!validDigest(proof.operationDigest) || !proof.object.valid() || !permit.matchesObject(proof.object) ||
-		validateRecoveryVerifyNamespace(proof.object.PrivateRelativeLocator, parent.jobID, parent.targetMode) != nil {
+		validateRecoveryVerifyNamespace(proof.object.PrivateRelativeLocator, parent.jobID, parent.targetMode, parent.sessionBinding.Direct) != nil {
 		return false
 	}
 	noOverwrite := proof.overwriteArtifacts == (recoveryOverwriteArtifactBinding{})

@@ -2112,7 +2112,7 @@ func (runner *WorkerRunner) Run(ctx context.Context) error {
 		if !errors.Is(err, ErrNoWork) && !errors.Is(err, ErrWorkerTemporarilyUnavailable) {
 			return err
 		}
-		timer := time.NewTimer(runner.config.PullBackoff)
+		timer := time.NewTimer(workerPullDelay(err, runner.config.PullBackoff))
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -2125,6 +2125,14 @@ func (runner *WorkerRunner) Run(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// Successful empty pulls must recur within Core's worker activity window.
+func workerPullDelay(err error, backoff time.Duration) time.Duration {
+	if errors.Is(err, ErrNoWork) && backoff > 30*time.Second {
+		return 30 * time.Second
+	}
+	return backoff
 }
 
 func (runner *WorkerRunner) handshake(ctx context.Context) error {

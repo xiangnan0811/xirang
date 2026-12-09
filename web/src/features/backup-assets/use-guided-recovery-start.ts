@@ -11,8 +11,10 @@ import {
 import { ApiError, getAuthSessionGeneration, type SessionExpiryReturn } from "@/lib/api/core";
 import {
   createGuidedRecoveryApi,
+  guidedAbsoluteLeaf,
   type GuidedIntentInput,
   type GuidedLaunchOptions,
+  type GuidedPlanTarget,
   type GuidedStartReceipt,
 } from "@/lib/api/guided-recovery-api";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
@@ -81,7 +83,11 @@ export function useGuidedLaunchOptions(source: GuidedRecoverySource, enabled: bo
   return { load, retry };
 }
 
-export type GuidedStartStep = "planning" | "checking" | "verifying" | "starting";
+/**
+ * `scanning`: plan creation is waiting for the selection's malware scan; it continues on its own until the server
+ * answers with a plan, a terminal outcome or an error, or the owner cancels.
+ */
+export type GuidedStartStep = "planning" | "scanning" | "checking" | "verifying" | "starting";
 
 export type GuidedStartError =
   | "forbidden"
@@ -127,11 +133,18 @@ export interface GuidedStartRouting {
   onDispatchRejected?: (planId: string) => void;
 }
 
+/**
+ * Where to restore: a folder under a registered root, or (on a node without registered roots) one absolute
+ * path whose last component is the new folder. The plan binds the path; intent and Start carry its leaf.
+ */
+export type GuidedStartTarget =
+  | { kind: "root"; rootId: string; destination: string }
+  | { kind: "path"; absoluteDestination: string };
+
 export interface GuidedStartRequest {
   source: GuidedRecoverySource;
   targetNodeId: number;
-  targetRootId: string;
-  destination: string;
+  target: GuidedStartTarget;
   startAfterRestore: boolean;
 }
 
@@ -182,12 +195,40 @@ function startDefinitelyRejected(error: unknown): boolean {
     (error.status === 400 || error.status === 401 || error.status === 403 || error.status === 429);
 }
 
+/**
+ * Server-hinted pending polls never run sooner than this, then back off up to the cap (below the router limiter).
+ * There is no client-side deadline: the server answers pending only while admitted scan work is live and enforces
+ * that work's deadline itself.
+ */
+const SCAN_POLL_MIN_SECONDS = 5;
+const SCAN_POLL_MAX_SECONDS = 30;
+
+/** Resolves after `ms`, or immediately once `signal` aborts; the caller re-checks liveness either way. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  // Executor form: the web lib target (ES2022) has no Promise.withResolvers.
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = window.setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 const newKey = (prefix: string) => `${prefix}-${generateRecoveryGrantSecret()}`;
 
 /**
  * One explicit Start: create (or idempotently replay) the exact isolated plan, run the existing preflight,
- * bind the intent, ask for one intent-bound proof, then Start with that same request and key. Nothing
- * mutating is retried; an uncertain Start is only ever resolved by reading the plan's guided job.
+ * bind the intent, ask for one intent-bound proof, then Start with that same request and key. While the
+ * selection is still being scanned, plan creation is repeated with the identical request and key until the
+ * plan exists. Nothing else mutating is retried; an uncertain Start is only ever resolved by reading the
+ * plan's guided job.
  */
 export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: GuidedStartRouting) {
   const { token, role, totpEnabled, authTransitioning, ensureStepUpProof } = useAuth();
@@ -288,7 +329,15 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
 
     try {
       setState({ status: "running", step: "planning" });
-      const binding = JSON.stringify([guidedSourceKey(request.source), request.targetNodeId, request.targetRootId]);
+      const { target } = request;
+      const planTarget: GuidedPlanTarget = target.kind === "root"
+        ? { targetRootId: target.rootId }
+        : { absoluteDestination: target.absoluteDestination };
+      const destination = target.kind === "root" ? target.destination : guidedAbsoluteLeaf(target.absoluteDestination);
+      const binding = JSON.stringify([
+        guidedSourceKey(request.source), request.targetNodeId,
+        target.kind, target.kind === "root" ? target.rootId : target.absoluteDestination,
+      ]);
       let cache = planCacheRef.current;
       if (cache === null || cache.binding !== binding) {
         cache = { binding, idempotencyKey: newKey("guided-plan"), plan: null };
@@ -303,13 +352,25 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         let current: RecoveryPlan | null = cache.plan;
         if (current === null) {
           setState({ status: "running", step: "planning" });
-          const created = await guided.createPlan(token, {
+          // The identical request and key on every poll: the server coalesces it onto the same scan work.
+          const planInput = {
             ...request.source,
+            ...planTarget,
             targetNodeId: request.targetNodeId,
-            targetRootId: request.targetRootId,
             idempotencyKey: cache.idempotencyKey,
             signal,
-          });
+          };
+          let delaySeconds = 0;
+          let created = await guided.createPlan(token, planInput);
+          while (created.status === "scan_pending") {
+            if (!live()) return;
+            delaySeconds = Math.min(SCAN_POLL_MAX_SECONDS,
+              Math.max(SCAN_POLL_MIN_SECONDS, created.pollAfterSeconds, delaySeconds * 2));
+            setState({ status: "running", step: "scanning" });
+            await pause(delaySeconds * 1000, signal);
+            if (!live()) return;
+            created = await guided.createPlan(token, planInput);
+          }
           if (!live()) return;
           if (created.status !== "available") {
             planCacheRef.current = null;
@@ -353,7 +414,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         planId: plan.id,
         expectedPlanRevision: preflight.planRevision!,
         preflightId: preflight.preflightId!,
-        destination: request.destination,
+        destination,
         startAfterRestore: request.startAfterRestore,
         idempotencyKey: newKey("guided-start"),
       };
@@ -408,7 +469,10 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       else routingRef.current.onRouteChange({ planId: plan.id, jobId: null });
     } catch (error) {
       if (!live()) return;
-      if (!startSent && !isAmbiguous(error)) planCacheRef.current = null;
+      // A 429 comes from the shared router limiter before any handler runs: keep the plan key so a retry
+      // resumes the same pending scan.
+      const rateLimited = error instanceof ApiError && error.status === 429;
+      if (!startSent && !rateLimited && !isAmbiguous(error)) planCacheRef.current = null;
       setState(errorState(error));
     } finally {
       if (runRef.current?.id === id) runRef.current = null;
@@ -434,7 +498,8 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
   const dismiss = useCallback(() => {
     if (runRef.current !== null) return;
     setState((current) => (
-      current.status === "blocked" || (current.status === "error" && current.retryInSeconds === undefined)
+      current.status === "blocked" ||
+      (current.status === "error" && current.retryInSeconds === undefined)
         ? { status: "idle" }
         : current
     ));

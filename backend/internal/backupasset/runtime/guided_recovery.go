@@ -21,13 +21,14 @@ import (
 
 // GuidedRecoveryDeliveryView contains only the owner-visible durable outcome.
 type GuidedRecoveryDeliveryView struct {
-	SchemaVersion  int    `json:"schema_version"`
-	JobID          string `json:"job_id"`
-	Phase          string `json:"phase"`
-	Destination    string `json:"destination"`
-	FailureCode    string `json:"failure_code,omitempty"`
-	FilesPublished bool   `json:"files_published"`
-	StartRequested bool   `json:"start_requested"`
+	SchemaVersion       int    `json:"schema_version"`
+	JobID               string `json:"job_id"`
+	Phase               string `json:"phase"`
+	Destination         string `json:"destination"`
+	AbsoluteDestination string `json:"absolute_destination,omitempty"`
+	FailureCode         string `json:"failure_code,omitempty"`
+	FilesPublished      bool   `json:"files_published"`
+	StartRequested      bool   `json:"start_requested"`
 }
 
 func (runtime *Runtime) ResolveGuidedWholePointEntryIDs(ctx context.Context, scope catalog.AuthorizationScope, repositoryID, pointID, generationID string) ([]string, error) {
@@ -345,9 +346,10 @@ func (runtime *Runtime) GetGuidedDelivery(ctx context.Context, requesterID uint,
 	var row struct {
 		model.BackupAssetRecoveryDelivery `gorm:"embedded"`
 		JobState                          string `gorm:"column:job_state"`
+		PlanID                            string `gorm:"column:plan_id"`
 	}
 	result := db.WithContext(ctx).Model(&model.BackupAssetRecoveryDelivery{}).
-		Select("backup_asset_recovery_deliveries.job_id", "backup_asset_recovery_deliveries.encrypted_destination", "backup_asset_recovery_deliveries.launch_manifest_digest", "backup_asset_recovery_deliveries.phase", "backup_asset_recovery_deliveries.published_at", "backup_asset_recovery_deliveries.failure_code", "j.state AS job_state").
+		Select("backup_asset_recovery_deliveries.job_id", "backup_asset_recovery_deliveries.encrypted_destination", "backup_asset_recovery_deliveries.launch_manifest_digest", "backup_asset_recovery_deliveries.phase", "backup_asset_recovery_deliveries.published_at", "backup_asset_recovery_deliveries.failure_code", "j.state AS job_state", "p.id AS plan_id").
 		Joins("JOIN backup_asset_recovery_jobs AS j ON j.id = backup_asset_recovery_deliveries.job_id").
 		Joins("JOIN backup_asset_recovery_plans AS p ON p.id = j.plan_id").
 		Where("backup_asset_recovery_deliveries.job_id = ? AND backup_asset_recovery_deliveries.requester_id = ? AND p.requester_id = ? AND p.endpoint = ?", jobID, requesterID, requesterID, recovery.GuidedPlanEndpoint).Limit(1).Scan(&row)
@@ -373,6 +375,19 @@ func (runtime *Runtime) GetGuidedDelivery(ctx context.Context, requesterID uint,
 	}
 	if !validGuidedDestination(delivery.EncryptedDestination) || (delivery.LaunchManifestDigest != "" && !validRecoveryDowngradeDigest(delivery.LaunchManifestDigest)) {
 		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+	}
+	var plan model.BackupAssetRecoveryPlan
+	result = db.WithContext(ctx).Select("id", "endpoint", "target_mode", "conflict_policy", "target_node_id", "target_root_id", "encrypted_target_root_locator", "root_locator_digest").
+		Where("id = ? AND requester_id = ? AND endpoint = ?", row.PlanID, requesterID, recovery.GuidedPlanEndpoint).Limit(1).Find(&plan)
+	if result.Error != nil {
+		return GuidedRecoveryDeliveryView{}, guidedReadError(ctx, result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
+	}
+	absoluteDestination, err := recovery.GuidedAbsoluteDestination(ctx, db, plan, delivery.EncryptedDestination)
+	if err != nil {
+		return GuidedRecoveryDeliveryView{}, guidedReadError(ctx, err)
 	}
 	state := recovery.JobState(row.JobState)
 	if !state.Valid() || state == recovery.JobStateDegraded || (state == recovery.JobStateSucceeded) != (delivery.Phase == "succeeded") {
@@ -400,5 +415,5 @@ func (runtime *Runtime) GetGuidedDelivery(ctx context.Context, requesterID uint,
 			delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
 		}
 	}
-	return GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != ""}, nil
+	return GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, AbsoluteDestination: absoluteDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != ""}, nil
 }

@@ -74,6 +74,48 @@ func (dialer *NodeDialer) Dial(ctx context.Context, node model.Node, purpose str
 	auditContext.Action = action
 
 	client, attempt, err := dialer.DialAttempt(ctx, node, purpose)
+	return dialer.finishDial(ctx, node, purpose, auditContext, client, attempt, err)
+}
+
+// DialWithPreparedAuth uses authentication captured under the caller's lock and
+// a caller-supplied host verifier, without resolving the credential again.
+func (dialer *NodeDialer) DialWithPreparedAuth(ctx context.Context, node model.Node, purpose string, auditContext DialAuditContext, auth []ssh.AuthMethod, credential ResolvedCredential, callback ssh.HostKeyCallback) (*ssh.Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if dialer == nil || dialer.dial == nil || dialer.now == nil || callback == nil || len(auth) == 0 {
+		return nil, fmt.Errorf("repository SSH dialer unavailable")
+	}
+	purpose = NormalizePurpose(purpose)
+	action, ok := credentialAuditActionForPurpose(purpose)
+	if !ok {
+		return nil, fmt.Errorf("repository SSH purpose unavailable")
+	}
+	if strings.TrimSpace(auditContext.Action) != "" && auditContext.Action != action {
+		return nil, fmt.Errorf("repository SSH audit action mismatch")
+	}
+	auditContext.Action = action
+	port := node.Port
+	if port == 0 {
+		port = 22
+	}
+	user := strings.TrimSpace(node.Username)
+	if user == "" {
+		user = "root"
+	}
+	startedAt := dialer.now()
+	client, err := dialer.dial(ctx, net.JoinHostPort(strings.TrimSpace(node.Host), strconv.Itoa(port)), user, auth, callback)
+	attempt := NodeDialAttempt{Credential: credential, Stage: NodeDialStageDial, LatencyMS: dialer.now().Sub(startedAt).Milliseconds()}
+	if attempt.LatencyMS < 0 {
+		attempt.LatencyMS = 0
+	}
+	if err == nil && client != nil {
+		markSSHKeyLastUsed(dialer.db, credential)
+	}
+	return dialer.finishDial(ctx, node, purpose, auditContext, client, attempt, err)
+}
+
+func (dialer *NodeDialer) finishDial(ctx context.Context, node model.Node, purpose string, auditContext DialAuditContext, client *ssh.Client, attempt NodeDialAttempt, err error) (*ssh.Client, error) {
 	if err != nil {
 		outcome := credentialaudit.OutcomeFailure
 		if attempt.Stage == NodeDialStageAuthBuild {

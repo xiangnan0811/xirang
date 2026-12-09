@@ -25,7 +25,7 @@ Task executor 到 Provider 的映射只能在 `backupasset/repository/binding.go
 ## 身份、密钥与读取边界
 
 - `entry_identity`、`recovery_cleanup_ownership`、`rclone_preflight_identity`、`search_token` 是安装稳定密钥域，`Keyring.Rotate` 必须拒绝。KEK 轮换只能重新包裹，不能改变密钥材料。丢失时不得静默生成替代；Entry ID 支撑深链接与用户引用，更换需要明确兼容方案。Rclone 预检身份独立于可重建的 Search 域，用于持久 binding/历史 attempt 的私有身份摘要，不允许 rebuildable 替换或 lost 转换。Runtime 无论 Search 是否启用，均先重新包裹再初始化该域；缺表、lost、历史无 active 或解包失败拒绝启动。完全删除某域全部历史无法与首次安装区分，恢复仍要求匹配数据库与 KEK。Search、Entry、Cursor、Audit、Derived、Export 和预检身份域不复用。
-- Provider locator 和 access binding 只在进程内部使用并保持 `json:"-"`。HTTP 只接受不透明 Xirang ID，不接受路径、remote、仓库字符串、shell 片段或凭据。
+- Provider locator 和 access binding 只在进程内部使用并保持 `json:"-"`。Provider 读取 HTTP 只接受不透明 Xirang ID，不接受路径、remote、仓库字符串、shell 片段或凭据。快捷恢复允许的目标路径输入及其授权边界单独见[快捷恢复交付](#快捷恢复交付)，不赋予 Provider 定位器输入或任意写入权限。
 - Restic 使用完整原生仓库/快照身份。可变 Rsync/Rclone 使用 Task 范围、带盐且域隔离的 HMAC 身份，不能跨 Task 自动合并。共享 Restic 仓库也不合并所有权。
 - 保留的 active binding 通常要求指向未归档 Task，当前 Provider/Node 血缘须匹配加密绑定。漂移在 probe 前拒绝，保留原 Repository/link/binding。替换必须指定精确 Repository 并显式 `replace_access=true`。已提交的多来源点以其冻结的任务运行、保留链接和加密绑定授权精确历史读取，支持任务归档后的 Catalog、内容和受控恢复。写入仍要求当前活动 Task 和精确绑定。
 - 窄端口为 `RepositoryProber`、`PointLister`、`EntryLister`、`EntryStatter`、`SequentialReader`、可选 `RangeReader`。每次读取携带绑定 Repository、capability revision、source revision 和私有访问的 `ReadSnapshot`。分页有界并签名；顺序读取要求 `MaxBytes>0`，Range 要求非负 offset 和正 length。
@@ -271,10 +271,15 @@ SFTP v3 的合法 NAME 包可以仅含 `.` 与 `..`；有界读取器最多连�
 
 ### 快捷恢复交付
 
-- admin 选定精确恢复点、选中范围、登记目标根下的本次相对目标及启动意图。整点范围按当时授权的 Catalog 根级条目展开。`asset.guided_recover` 二次验证绑定当前登录和封存的计划、预检、目的地及启动意图，一次事务内消费证明和内部写入授权，写入作业、依赖租约与交付回执。仅同一身份、幂等键、会话和意图可以找回该次作业。旧授权不能启动快捷恢复。
+- admin 选定精确恢复点、选中范围、目标节点和启动意图。整点范围按当时授权的 Catalog 根级条目展开。`POST /recovery-plans/guided` 的 schema 1 请求必须且只能提供 `target_root_id` 或 `absolute_destination` 之一。前者沿用已登记目标根及本次相对 `destination`；后者仅用于目标节点没有登记恢复位置的首次使用，输入须为规范 POSIX 绝对路径，末尾为本次新建的单个目录名，上层目录必须已存在，不得静默清理路径。成功读取目标列表为空时界面提供直接路径输入；读取失败不能当作空列表。已有登记位置的选择和权限保持原有行为。
+- 快捷恢复创建组合来源计划时，先确认所选文件的当前扫描证据。通过来源授权和范围校验后，缺少证据的普通文件以交互优先级提交给 Processing。请求通过同一计划幂等键和文件身份复用在途检查。只有实际已受理且仍可完成的检查才返回 schema 1 `202`、`status: "scan_pending"` 和 `poll_after_seconds`。页面保留原选择和幂等键，按提示查询直至可创建计划。读取失败、终态失败或 Worker 不可用沿现有错误合同处理。预检、二次验证和执行仍要求完整且有效的安全证据。后台回填暂停继续适用于后台任务。
+- 直接路径由服务端分解为已存在的父目录和精确叶名；计划和预检将权威绑定到规范化后的真实父目录身份与该叶名，并检查节点、SSH 身份和凭据用途、权限、文件系统、容量、来源重叠及目标冲突。父目录或目标身份漂移、已有同名项和不满足当前授权均拒绝，交付时仍须保证不覆盖。现有 SSH 连接、主机密钥校验和恢复授权策略继续适用，直接输入路径不创建通用目标根，也不授权任意写入。
+- 直接路径计划的 intent 和 start 沿用相对 `destination` 字段，值必须精确等于创建计划时的叶名；登记根计划继续使用原相对路径。计划投影中的 `target_root_id` 保持不透明，不公开本地路径。仅作业所有者可读的 schema 1 交付视图仍以 `destination` 返回登记根下相对路径或直接路径叶名；直接路径另可返回 `absolute_destination`，使重载后能展示所选位置。
+- `asset.guided_recover` 使用一次 TOTP 二次验证，绑定当前登录和封存的计划、预检、目的地及启动意图，一次事务内消费证明和内部写入授权，写入作业、依赖租约与交付回执。仅同一身份、幂等键、会话和意图可以找回该次作业。旧授权不能启动快捷恢复。启动方式检查独立于目标选择；检查出错时须由操作者明确选择只恢复文件或重试，不能静默改变启动意图。
 - Core 交付工具随镜像提供 Linux amd64/arm64 制品，仅在已接收的作业内按目标节点架构暂存及校验。工作器在每个远端效果前验证同一作业的源与节点租约和尝试身份，记录派发事实，遇无法确认的效果停止重放。工具验证目标身份和容量，用同挂载的已验证完整清单原子发布新目录。已有目的地、路径或挂载漂移均不得覆盖。临时工作区和结果集清理不拥有已交付目录。
 - Compose 启动只使用唯一已选、经验证配置及清单可编译出的受限参数。识别过程不运行目标程序；选定启动后，目标工具只在已交付的数据上访问本机 Docker，依序创建本作业资源、记录返回身份，按这些身份启动及验证。检测不支持的配置只恢复文件。只有文件交付和选定的服务验证均有持久证据才记作完整成功。启动失败或结果未知不撤销已交付文件。
 - 104 交付记录绑定已有恢复计划及作业，不回填旧计划。SQLite 和 PostgreSQL 都拒绝改绑交付或复用证明与幂等键。已建立交付记录时保护所需 schema，升级不得混用不理解交付记录的 worker。
+- 105 随直接路径计划保存精确叶名与父目录的物理身份。创建计划和记录应为同一事务。临时工作区按该计划和作业验证所有权，清理时保留已交付目录。首次写入后需要原记录完成重启、对账和清理，已创建直接路径计划的数据库拒绝降级到 104。
 
 ## 快照异常比较
 

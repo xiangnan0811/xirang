@@ -14,6 +14,7 @@ import (
 	"xirang/backend/internal/backupasset/content"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
+	"xirang/backend/internal/settings"
 	"xirang/backend/internal/task"
 
 	"gorm.io/driver/sqlite"
@@ -1617,6 +1618,117 @@ func TestRecoveryWorkspaceCleanupRevokeAndDrainRenewsWithoutContent(t *testing.T
 		after.WorkspaceMarkerValidationAttemptFence != before.WorkspaceMarkerValidationAttemptFence ||
 		after.WorkspaceMarkerValidationNodeFence != before.WorkspaceMarkerValidationNodeFence {
 		t.Fatalf("workspace cleanup rewrote execution provenance: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestGuidedDirectWorkspaceCleanupUsesDurableCompanion(t *testing.T) {
+	for _, scenario := range []string{"cleanup after restart", "mismatched workspace", "mismatched companion"} {
+		t.Run(scenario, func(t *testing.T) {
+			fixture := newRecoveryResultLifecycleFixture(t)
+			if err := fixture.db.AutoMigrate(&model.BackupAssetGuidedTarget{}); err != nil {
+				t.Fatal(err)
+			}
+			var plan model.BackupAssetRecoveryPlan
+			if err := fixture.db.Where("id = ?", fixture.job.PlanID).Take(&plan).Error; err != nil {
+				t.Fatal(err)
+			}
+			plan.Endpoint = GuidedPlanEndpoint
+			plan.ConflictPolicy = string(ConflictFailOnConflict)
+			plan.TargetRootID = "guided-" + strings.Repeat("a", 25)
+			plan.EncryptedTargetRootLocator = "/srv/restore-parent"
+			var err error
+			plan.RootLocatorDigest, err = settings.RecoveryTargetRootLocatorDigest(plan.TargetNodeID, plan.TargetRootID, plan.EncryptedTargetRootLocator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encryptedParent, err := secure.EncryptString(plan.EncryptedTargetRootLocator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fixture.db.Model(&model.BackupAssetRecoveryPlan{}).Where("id = ?", plan.ID).UpdateColumns(map[string]any{
+				"endpoint": plan.Endpoint, "conflict_policy": plan.ConflictPolicy, "target_root_id": plan.TargetRootID,
+				"encrypted_target_root_locator": encryptedParent, "root_locator_digest": plan.RootLocatorDigest,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := fixture.db.Create(&model.BackupAssetGuidedTarget{
+				PlanID: plan.ID, TargetNodeID: plan.TargetNodeID, TargetRootID: plan.TargetRootID,
+				EncryptedLeaf: "restored", ParentDevice: 1, ParentInode: 2, ParentMountID: 3, CreatedAt: fixture.now,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			workspace := guidedWorkspaceLocatorDirectory + "/" + fixture.job.ID
+			key, err := fixture.service.workspaceKeys.Active(context.Background(), backupasset.KeyDomainRecoveryCleanupOwnership)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker := recoveryWorkspaceMarkerBindingDigest(key, fixture.job.ID, plan.TargetRootID, plan.RootRevision, workspace,
+				RecoveryWorkerClaim{WorkerID: fixture.job.WorkspaceOwner, AttemptFence: fixture.job.WorkspaceFence})
+			persistedWorkspace := workspace
+			if scenario == "mismatched workspace" {
+				persistedWorkspace = recoveryWorkspaceLocatorDirectory + "/" + fixture.job.ID
+			}
+			encryptedWorkspace, err := secure.EncryptString(persistedWorkspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture.updateJob(t, map[string]any{
+				"target_root_id": plan.TargetRootID, "root_locator_digest": plan.RootLocatorDigest,
+				"encrypted_workspace_relative_locator": encryptedWorkspace,
+				"workspace_binding_digest":             recoveryWorkspaceBindingDigest(plan, fixture.job.ID, persistedWorkspace),
+				"workspace_marker_binding_digest":      marker,
+			})
+			drained, _ := fixture.prepareWorkspaceCleanupDrained(t, "guided-cleanup-owner")
+			if scenario == "mismatched companion" {
+				if err := fixture.db.Table((model.BackupAssetGuidedTarget{}).TableName()).Where("plan_id = ?", plan.ID).
+					UpdateColumn("parent_inode", "0").Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Reconstructing the service leaves only durable database state and dependencies.
+			restarted := *fixture.service
+			fixture.now = fixture.now.Add(time.Minute)
+			validated, err := restarted.ValidateRecoveryWorkspaceCleanup(context.Background(), drained)
+			if scenario != "cleanup after restart" {
+				assertSanitizedCleanupValidationFailure(t, err)
+				if fixture.target.calls != 0 || fixture.target.removeCalls != 0 {
+					t.Fatal("inconsistent direct target reached cleanup")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validate direct cleanup: %v", err)
+			}
+			permit := fixture.target.permits[0]
+			if permit.proof == nil || !permit.proof.sessionBinding.Direct || permit.proof.sessionBinding.DirectLeaf != "restored" ||
+				permit.proof.sessionBinding.ParentInode != 2 || permit.proof.sessionBinding.ParentMountID != 3 ||
+				fixture.target.requests[0].Object.PrivateRelativeLocator != workspace || fixture.target.requests[0].MarkerBindingDigest != marker {
+				t.Fatal("direct cleanup did not retain its exact workspace, marker and parent identity")
+			}
+			fixture.target.removal = OwnedJobDirRemoval{Complete: true, ProgressDigest: framedDigest("direct-cleanup-test", fixture.job.ID)}
+			fixture.target.plannedMutations = 1
+			fixture.now = fixture.now.Add(time.Minute)
+			progress, err := restarted.AdvanceRecoveryWorkspaceCleanup(context.Background(), validated)
+			if err != nil || progress.Phase != CleanupPhaseDeleted || len(fixture.target.removeRequests) != 1 ||
+				fixture.target.removeRequests[0].Object.PrivateRelativeLocator != workspace || fixture.target.removeRequests[0].MarkerBindingDigest != marker {
+				t.Fatalf("direct cleanup removal progress=%+v error=%v", progress, err)
+			}
+			validated.Phase = CleanupPhaseDeleted
+			validated.LeaseExpiresAt = fixture.target.removePermits[0].ExpiresAt.Add(time.Second)
+			fixture.now = fixture.now.Add(time.Minute)
+			progress, err = restarted.AdvanceRecoveryWorkspaceCleanup(context.Background(), validated)
+			if err != nil || progress.Phase != CleanupPhaseTombstoned {
+				t.Fatalf("finalize direct cleanup progress=%+v error=%v", progress, err)
+			}
+			var companion model.BackupAssetGuidedTarget
+			if err := fixture.db.Where("plan_id = ?", plan.ID).Take(&companion).Error; err != nil || companion.EncryptedLeaf != "restored" {
+				t.Fatalf("durable companion missing after cleanup: %v", err)
+			}
+			var lease model.BackupAssetRecoveryNodeLease
+			if err := fixture.db.Where("id = ?", validated.NodeLeaseID).Take(&lease).Error; err != nil || lease.State != "released" {
+				t.Fatalf("cleanup node lease not released: %v", err)
+			}
+		})
 	}
 }
 

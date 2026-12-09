@@ -120,6 +120,20 @@ describe("GuidedRecoveryProgress", () => {
     expect(screen.getByText(i18n.t("backupAssets.guided.progress.filesKept"))).toBeInTheDocument();
   });
 
+  it("shows the actual full path of a restore planned by path after a reload", async () => {
+    serveProgress(
+      [{ ...rawJob("succeeded", done), target_root_id: "g-5f1c2a" }],
+      [rawDelivery("published", {
+        start_requested: false, destination: "kuma-restored", absolute_destination: "/opt/kuma-restored",
+      })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.filesPublished"))).toBeInTheDocument();
+    const folder = screen.getByText(i18n.t("backupAssets.guided.progress.folder")).nextElementSibling!;
+    await vi.waitFor(() => expect(folder).toHaveTextContent(/^nas-east · \/opt\/kuma-restored$/));
+  });
+
   it("marks only the unconfirmed start as unknown and keeps the delivered steps done", async () => {
     serveProgress(
       [rawJob("succeeded", done)],

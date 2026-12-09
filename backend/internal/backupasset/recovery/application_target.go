@@ -110,6 +110,9 @@ func (authority *recoveryPlanTargetEnumerationAuthority) EnumerateRecoveryPlanTa
 	if now.IsZero() || !request.ExpiresAt.UTC().After(now) {
 		return RecoveryPlanTargetEnumeration{}, ErrRecoveryTargetUnavailable
 	}
+	if request.directPath != "" {
+		return authority.enumerateGuidedDirectTarget(ctx, request, now)
+	}
 	var captured RecoveryEligibilityTargetRootSnapshot
 	err := authority.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var captureErr error

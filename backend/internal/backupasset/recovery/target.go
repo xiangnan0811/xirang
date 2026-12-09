@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/settings"
 	"xirang/backend/internal/sshutil"
@@ -118,6 +119,11 @@ type recoveryTargetSessionBinding struct {
 	RootLocator        string
 	RootLocatorDigest  string
 	RootRevision       string
+	Direct             bool
+	DirectLeaf         string
+	ParentDevice       uint64
+	ParentInode        uint64
+	ParentMountID      uint64
 	bindingDigest      string
 }
 
@@ -297,13 +303,17 @@ func newRecoveryTargetSessionBinding(
 }
 
 func (binding recoveryTargetSessionBinding) digest() string {
-	return framedDigest(
-		recoveryTargetSessionBindingDomain,
+	values := []string{
 		binding.PlanID, binding.PlanBindingDigest,
 		strconv.FormatUint(uint64(binding.NodeID), 10), binding.NodeRevision,
 		binding.CredentialRevision, binding.RootID, binding.RootLocator,
 		binding.RootLocatorDigest, binding.RootRevision,
-	)
+	}
+	if binding.Direct {
+		values = append(values, binding.DirectLeaf, strconv.FormatUint(binding.ParentDevice, 10),
+			strconv.FormatUint(binding.ParentInode, 10), strconv.FormatUint(binding.ParentMountID, 10))
+	}
+	return framedDigest(recoveryTargetSessionBindingDomain, values...)
 }
 
 func (binding recoveryTargetSessionBinding) valid() bool {
@@ -315,11 +325,26 @@ func (binding recoveryTargetSessionBinding) valid() bool {
 		!validDigest(binding.bindingDigest) || strings.HasPrefix(binding.RootLocator, "enc:v2:") {
 		return false
 	}
+	if binding.Direct && (!ValidGuidedRecoveryDestination(binding.DirectLeaf) ||
+		binding.ParentInode == 0 || binding.ParentMountID == 0) {
+		return false
+	}
 	locatorDigest, err := settings.RecoveryTargetRootLocatorDigest(
 		binding.NodeID, binding.RootID, binding.RootLocator,
 	)
 	return err == nil && locatorDigest == binding.RootLocatorDigest &&
 		binding.bindingDigest == binding.digest()
+}
+
+func (binding recoveryTargetSessionBinding) workspaceDirectory() string {
+	if binding.Direct {
+		return guidedWorkspaceLocatorDirectory
+	}
+	return recoveryWorkspaceLocatorDirectory
+}
+
+func (binding recoveryTargetSessionBinding) workspaceLocator(jobID string) string {
+	return binding.workspaceDirectory() + "/" + jobID
 }
 
 type recoveryTargetNodeSession struct {
@@ -832,6 +857,9 @@ func newRecoveryTargetSessionFactory(
 		resolver,
 		dialer,
 		func(client *ssh.Client) (recoveryTargetSFTPClient, error) {
+			if client == nil {
+				return nil, ErrRecoveryTargetUnavailable
+			}
 			sftpClient, err := sftp.NewClient(client)
 			if err != nil {
 				return nil, err
@@ -900,6 +928,31 @@ func (factory *recoveryTargetSessionFactory) Open(
 			purpose != TargetPurposeResultRead && purpose != TargetPurposeCleanup) ||
 		!validOpaqueID(jobID) {
 		return nil, ErrInvalidTargetPermit
+	}
+	if binding.Direct {
+		resolver, ok := factory.resolver.(*productionRecoveryTargetNodeSessionResolver)
+		if !ok || resolver.db == nil {
+			return nil, ErrRecoveryTargetUnavailable
+		}
+		var candidate guidedCredentialCandidate
+		err := resolver.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var captureErr error
+			candidate, captureErr = capturePersistedGuidedCredentialTx(ctx, tx, binding.PlanID, binding.NodeID, purpose, time.Now().UTC())
+			return captureErr
+		})
+		if err != nil || candidate.revisions.NodeRevision != binding.NodeRevision || candidate.revisions.CredentialRevision != binding.CredentialRevision {
+			return nil, recoveryTargetUnavailableForContext(ctx)
+		}
+		sshClient, authenticated, err := dialGuidedDirectSSHWithIdentity(ctx, candidate)
+		if err != nil || sshClient == nil {
+			return nil, recoveryTargetUnavailableForContext(ctx)
+		}
+		identity := recoverytarget.Identity{Device: binding.ParentDevice, Inode: binding.ParentInode, MountID: binding.ParentMountID}
+		if authenticated == "" || guidedDirectRootRevision(binding.RootLocatorDigest, identity, authenticated) != binding.RootRevision {
+			_ = factory.closeSSH(sshClient)
+			return nil, ErrRecoveryTargetChanged
+		}
+		return factory.openGuidedEffectSession(ctx, sshClient, binding)
 	}
 	resolved, err := factory.resolver.ResolveRecoveryTargetNodeSession(ctx, binding.NodeID, purpose)
 	if err != nil {
@@ -992,6 +1045,26 @@ func (factory *recoveryTargetSessionFactory) openResolved(
 		}
 		return nil, recoveryTargetOperationError(ctx, err)
 	}
+	return factory.openSSHClient(ctx, sshClient)
+}
+
+func (factory *recoveryTargetSessionFactory) openGuidedEffectSession(ctx context.Context, sshClient *ssh.Client, binding recoveryTargetSessionBinding) (*recoveryTargetSession, error) {
+	session, err := factory.openSSHClient(ctx, sshClient)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateGuidedEffectParent(ctx, session.sshClient, binding); err != nil {
+		_ = session.Close()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = session.Close()
+		return nil, err
+	}
+	return session, nil
+}
+
+func (factory *recoveryTargetSessionFactory) openSSHClient(ctx context.Context, sshClient *ssh.Client) (*recoveryTargetSession, error) {
 	session := &recoveryTargetSession{
 		sshClient: sshClient, closeSSH: factory.closeSSH,
 		watchStop: make(chan struct{}), watchDone: make(chan struct{}),
@@ -1014,6 +1087,56 @@ func (factory *recoveryTargetSessionFactory) openResolved(
 		return nil, err
 	}
 	return session, nil
+}
+
+// The effect channel checks only the frozen parent, independently of the
+// destination leaf, which may already have been published or removed.
+const guidedEffectParentScript = `set -eu
+parent=$1
+[ ! -L "$parent" ] && [ -d "$parent" ] || exit 1
+exec 3< "$parent"
+held=$(stat -Lc '%d %i' /proc/self/fd/3)
+mount=$(awk '$1 == "mnt_id:" { print $2; found=1 } END { if (!found) exit 1 }' /proc/self/fdinfo/3)
+[ ! -L "$parent" ] && [ -d "$parent" ] || exit 1
+exec 4< "$parent"
+[ "$(stat -Lc '%d %i' /proc/self/fd/4)" = "$held" ] || exit 1
+[ "$(awk '$1 == "mnt_id:" { print $2; found=1 } END { if (!found) exit 1 }' /proc/self/fdinfo/4)" = "$mount" ] || exit 1
+printf '%s %s\n' "$held" "$mount"
+`
+
+func validateGuidedEffectParent(ctx context.Context, client *ssh.Client, binding recoveryTargetSessionBinding) error {
+	if !binding.Direct {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if client == nil {
+		return ErrRecoveryTargetUnavailable
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return recoveryTargetUnavailableForContext(ctx)
+	}
+	defer func() { _ = session.Close() }()
+	var output guidedBoundedOutput
+	session.Stdout, session.Stderr = &output, &guidedLimitedDiscard{}
+	command := "sh -c " + guidedShellQuote(guidedEffectParentScript) + " sh " + guidedShellQuote(binding.RootLocator)
+	if err := session.Start(command); err != nil {
+		return recoveryTargetUnavailableForContext(ctx)
+	}
+	err = session.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return ErrRecoveryTargetChanged
+	}
+	want := strconv.FormatUint(binding.ParentDevice, 10) + " " + strconv.FormatUint(binding.ParentInode, 10) + " " + strconv.FormatUint(binding.ParentMountID, 10)
+	if strings.TrimSpace(output.String()) != want {
+		return ErrRecoveryTargetChanged
+	}
+	return nil
 }
 
 func (session *recoveryTargetSession) watch(ctx context.Context) {
@@ -1650,7 +1773,7 @@ func (authority targetResultReadAuthority) valid() bool {
 		authority.sessionBinding.RootID == authority.object.RootID &&
 		authority.sessionBinding.RootLocatorDigest == authority.object.RootLocatorDigest &&
 		validateRecoveryVerifyNamespace(
-			authority.object.PrivateRelativeLocator, authority.jobID, TargetModeIsolated,
+			authority.object.PrivateRelativeLocator, authority.jobID, TargetModeIsolated, authority.sessionBinding.Direct,
 		) == nil
 }
 
@@ -2872,7 +2995,7 @@ func targetItemWritePermitProofMatches(
 		proof.sessionBinding.RootID != permit.permit.RootID ||
 		proof.sessionBinding.RootLocatorDigest != permit.permit.RootLocatorDigest ||
 		proof.sessionBinding.RootRevision != permit.permit.RootRevision ||
-		validateRecoveryVerifyNamespace(proof.object.PrivateRelativeLocator, proof.jobID, proof.targetMode) != nil ||
+		validateRecoveryVerifyNamespace(proof.object.PrivateRelativeLocator, proof.jobID, proof.targetMode, proof.sessionBinding.Direct) != nil ||
 		!proof.expectedPrior.valid() || !validDigest(proof.expectedDigest) || proof.expectedBytes < 0 {
 		return false
 	}
@@ -2880,7 +3003,7 @@ func targetItemWritePermitProofMatches(
 		if !proof.composed || proof.targetMode != TargetModeIsolated ||
 			proof.operation != RecoveryOperationCreate || proof.expectedBytes != 0 ||
 			proof.expectedDigest != recoveryStructuralIdentityDigest(proof.structuralKind, proof.structuralLinkTarget) ||
-			!validRecoveryStructuralInput(proof.object, proof.jobID, proof.structuralKind, proof.structuralLinkTarget) {
+			!validRecoveryStructuralInput(proof.object, proof.jobID, proof.structuralKind, proof.structuralLinkTarget, proof.sessionBinding.Direct) {
 			return false
 		}
 	} else if proof.composed || proof.structuralLinkTarget != "" {
@@ -3633,6 +3756,10 @@ func deriveRecoveryOwnedCleanupArtifactBinding(
 		permit.MarkerCreatorFence == 0 || len(markerBytes) == 0 {
 		return recoveryOwnedCleanupArtifactBinding{}, ErrInvalidTargetPermit
 	}
+	workspaceLocator := recoveryWorkspaceLocatorDirectory + "/" + permit.JobID
+	if permit.proof != nil {
+		workspaceLocator = permit.proof.sessionBinding.workspaceLocator(permit.JobID)
+	}
 	markerSum := sha256.Sum256(markerBytes)
 	markerDigest := hex.EncodeToString(markerSum[:])
 	capturedComponent, verifiedComponent := recoveryOwnedCleanupComponents(
@@ -3642,7 +3769,7 @@ func deriveRecoveryOwnedCleanupArtifactBinding(
 	body := recoveryOwnedCleanupArtifactBody{
 		SchemaVersion: 1, KeyVersion: markerDocument.KeyVersion, JobID: permit.JobID,
 		RootID: permit.RootID, RootRevision: permit.RootRevision,
-		WorkspaceLocator:    recoveryWorkspaceLocatorDirectory + "/" + permit.JobID,
+		WorkspaceLocator:    workspaceLocator,
 		MarkerBindingDigest: permit.MarkerBindingDigest, MarkerCreatorID: permit.MarkerCreatorID,
 		MarkerCreatorFence: permit.MarkerCreatorFence, MarkerDigest: markerDigest,
 		CapturedComponent: capturedComponent,
@@ -4932,6 +5059,12 @@ func (target *recoverySFTPTarget) ProbeRoot(
 		return TargetRootProbeFacts{}, ErrRecoveryTargetUnavailable
 	}
 	binding := permit.proof.sessionBinding
+	if strings.HasPrefix(binding.rootID, "guided-") {
+		facts, scoped, directErr := target.probeGuidedPreflight(ctx, binding, permit, now)
+		if directErr != nil || scoped {
+			return facts, directErr
+		}
+	}
 	session, err := target.sessions.OpenPreflight(ctx, binding)
 	if err != nil {
 		return TargetRootProbeFacts{}, recoveryTargetOperationError(ctx, err)
@@ -6352,7 +6485,7 @@ func (target *recoverySFTPTarget) WriteAtomic(
 		if current != authority {
 			return ErrInvalidTargetPermit
 		}
-		return nil
+		return validateGuidedEffectParent(ctx, session.sshClient, authority.sessionBinding)
 	}
 	prepared, operationErr := prepareRecoveryCreateParents(
 		client, authority.sessionBinding, authority, request.Object, validateLive,
@@ -6912,11 +7045,11 @@ func validateRecoveryOwnedResultMarker(
 	if target == nil || target.marker == nil || client == nil || !authority.valid() {
 		return ErrInvalidTargetPermit
 	}
-	workspaceLocator := recoveryWorkspaceLocatorDirectory + "/" + authority.jobID
+	workspaceLocator := authority.sessionBinding.workspaceLocator(authority.jobID)
 	if err := validateRecoveryRootPrefixes(client, authority.sessionBinding.RootLocator); err != nil {
 		return err
 	}
-	jobsPath := path.Join(authority.sessionBinding.RootLocator, recoveryWorkspaceLocatorDirectory)
+	jobsPath := path.Join(authority.sessionBinding.RootLocator, authority.sessionBinding.workspaceDirectory())
 	jobPath := path.Join(authority.sessionBinding.RootLocator, workspaceLocator)
 	if err := validateRecoveryCanonicalDirectory(client, jobsPath, true); err != nil {
 		return err
@@ -6967,6 +7100,17 @@ func (target *recoverySFTPTarget) RemoveOwnedJobDir(
 	if err != nil {
 		return OwnedJobDirRemoval{}, err
 	}
+	if binding.Direct {
+		proof := *permit.proof
+		validateLive := proof.validateLive
+		proof.validateLive = func(ctx context.Context, current TargetCleanupPermit) error {
+			if err := validateLive(ctx, current); err != nil {
+				return err
+			}
+			return validateGuidedEffectParent(ctx, session.sshClient, binding)
+		}
+		permit.proof = &proof
+	}
 	removal, operationErr := target.removeOwnedJobDir(ctx, session.client, binding, permit, request, now)
 	closeErr := session.Close()
 	if err := ctx.Err(); err != nil {
@@ -7007,7 +7151,44 @@ func (target *recoverySFTPTarget) CreateOwnedJobDir(
 	if err != nil {
 		return OwnedJobDir{}, err
 	}
-	owned, operationErr := target.createOwnedJobDir(ctx, session.client, binding, permit, request, now)
+	var owned OwnedJobDir
+	var operationErr error
+	if binding.Direct {
+		encoded, markerErr := target.marker.EncodeForCreate(ctx, permit, request, now)
+		if markerErr != nil {
+			_ = session.Close()
+			return OwnedJobDir{}, markerErr
+		}
+		jobsPath := path.Join(binding.RootLocator, binding.workspaceDirectory())
+		jobPath := path.Join(binding.RootLocator, request.Object.PrivateRelativeLocator)
+		markerPath := path.Join(jobPath, recoveryWorkspaceMarkerFileName)
+		if _, statErr := session.client.Lstat(markerPath); statErr == nil {
+			prior, _, readErr := readRecoveryMarkerFile(session.client, markerPath)
+			if readErr != nil || target.marker.ValidateForCreate(ctx, permit, request, prior, now) != nil {
+				_ = session.Close()
+				return OwnedJobDir{}, ErrRecoveryTargetChanged
+			}
+			encoded = prior
+		} else if !os.IsNotExist(statErr) {
+			_ = session.Close()
+			return OwnedJobDir{}, ErrRecoveryTargetUnavailable
+		}
+		helperSession, openErr := target.sessions.Open(ctx, binding, TargetPurposeWrite, permit.permit.JobID)
+		if openErr != nil {
+			_ = session.Close()
+			return OwnedJobDir{}, openErr
+		}
+		identity := recoverytarget.Identity{Device: binding.ParentDevice, Inode: binding.ParentInode, MountID: binding.ParentMountID}
+		operationErr = createGuidedDirectWorkspace(ctx, helperSession.sshClient, binding.RootLocator, binding.DirectLeaf, identity, permit.permit.JobID, encoded, func(context.Context) error {
+			return permit.ValidateOwnedJobDirRequestAt(target.now().UTC(), request)
+		})
+		_ = helperSession.Close()
+		if operationErr == nil {
+			owned, operationErr = target.validateExistingCreatedWorkspace(ctx, session.client, binding, permit, request, jobsPath, jobPath, markerPath, target.now().UTC())
+		}
+	} else {
+		owned, operationErr = target.createOwnedJobDir(ctx, session.client, binding, permit, request, now)
+	}
 	closeErr := session.Close()
 	if err := ctx.Err(); err != nil {
 		return OwnedJobDir{}, err
@@ -7106,7 +7287,7 @@ func recoveryTargetWriteSessionBinding(
 		return recoveryTargetSessionBinding{}, ErrInvalidTargetPermit
 	}
 	binding := permit.permit.proof.sessionBinding
-	wantLocator := recoveryWorkspaceLocatorDirectory + "/" + permit.permit.JobID
+	wantLocator := binding.workspaceLocator(permit.permit.JobID)
 	if !binding.valid() || binding.NodeID != permit.permit.NodeID ||
 		binding.RootID != permit.permit.RootID ||
 		binding.RootLocatorDigest != permit.permit.RootLocatorDigest ||
@@ -7127,7 +7308,7 @@ func recoveryTargetCleanupSessionBinding(
 		return recoveryTargetSessionBinding{}, ErrInvalidTargetPermit
 	}
 	binding := permit.proof.sessionBinding
-	wantLocator := recoveryWorkspaceLocatorDirectory + "/" + permit.JobID
+	wantLocator := binding.workspaceLocator(permit.JobID)
 	if !binding.valid() || binding.NodeID != permit.NodeID || binding.RootID != permit.RootID ||
 		binding.RootLocatorDigest != permit.RootLocatorDigest || binding.RootRevision != permit.RootRevision ||
 		request.Object.PrivateRelativeLocator != wantLocator ||
@@ -7148,7 +7329,7 @@ func recoveryTargetCleanupRemovalSessionBinding(
 		return recoveryTargetSessionBinding{}, ErrInvalidTargetPermit
 	}
 	binding := permit.proof.sessionBinding
-	wantLocator := recoveryWorkspaceLocatorDirectory + "/" + permit.JobID
+	wantLocator := binding.workspaceLocator(permit.JobID)
 	if !binding.valid() || binding.NodeID != permit.NodeID || binding.RootID != permit.RootID ||
 		binding.RootLocatorDigest != permit.RootLocatorDigest || binding.RootRevision != permit.RootRevision ||
 		request.Object.PrivateRelativeLocator != wantLocator || request.Object.TargetPathDigest != permit.TargetPathDigest {
@@ -7167,7 +7348,7 @@ func recoveryTargetCleanupRemovedSessionBinding(
 		return recoveryTargetSessionBinding{}, ErrInvalidTargetPermit
 	}
 	binding := permit.proof.sessionBinding
-	wantLocator := recoveryWorkspaceLocatorDirectory + "/" + permit.JobID
+	wantLocator := binding.workspaceLocator(permit.JobID)
 	if !binding.valid() || binding.NodeID != permit.NodeID || binding.RootID != permit.RootID ||
 		binding.RootLocatorDigest != permit.RootLocatorDigest || binding.RootRevision != permit.RootRevision ||
 		request.Object.PrivateRelativeLocator != wantLocator || request.Object.TargetPathDigest != permit.TargetPathDigest {
@@ -7191,7 +7372,7 @@ func (target *recoverySFTPTarget) removeOwnedJobDir(
 	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
 		return OwnedJobDirRemoval{}, err
 	}
-	jobsPath := path.Join(binding.RootLocator, recoveryWorkspaceLocatorDirectory)
+	jobsPath := path.Join(binding.RootLocator, binding.workspaceDirectory())
 	jobPath := path.Join(binding.RootLocator, request.Object.PrivateRelativeLocator)
 	if err := validateRecoveryCanonicalDirectory(client, jobsPath, true); err != nil {
 		return OwnedJobDirRemoval{}, err
@@ -7393,7 +7574,7 @@ func (target *recoverySFTPTarget) authenticateCapturedOwnedJobDir(
 	expectedBody := recoveryOwnedCleanupArtifactBody{
 		SchemaVersion: 1, KeyVersion: artifacts.keyVersion, JobID: permit.JobID,
 		RootID: permit.RootID, RootRevision: permit.RootRevision,
-		WorkspaceLocator:    recoveryWorkspaceLocatorDirectory + "/" + permit.JobID,
+		WorkspaceLocator:    permit.proof.sessionBinding.workspaceLocator(permit.JobID),
 		MarkerBindingDigest: permit.MarkerBindingDigest, MarkerCreatorID: permit.MarkerCreatorID,
 		MarkerCreatorFence: permit.MarkerCreatorFence, MarkerDigest: artifacts.markerDigest,
 		CapturedComponent: artifacts.capturedComponent,
@@ -7673,7 +7854,7 @@ func (target *recoverySFTPTarget) removeCapturedOwnedCleanup(
 	expectedBody := recoveryOwnedCleanupArtifactBody{
 		SchemaVersion: 1, KeyVersion: artifacts.keyVersion, JobID: permit.JobID,
 		RootID: permit.RootID, RootRevision: permit.RootRevision,
-		WorkspaceLocator:    recoveryWorkspaceLocatorDirectory + "/" + permit.JobID,
+		WorkspaceLocator:    permit.proof.sessionBinding.workspaceLocator(permit.JobID),
 		MarkerBindingDigest: permit.MarkerBindingDigest, MarkerCreatorID: permit.MarkerCreatorID,
 		MarkerCreatorFence: permit.MarkerCreatorFence, MarkerDigest: artifacts.markerDigest,
 		CapturedComponent: artifacts.capturedComponent,
@@ -7850,7 +8031,7 @@ func recoveryTargetVerifyObjectAuthority(
 		binding.NodeID != permit.permit.NodeID || binding.RootID != object.RootID ||
 		binding.RootLocatorDigest != object.RootLocatorDigest ||
 		binding.RootRevision != permit.permit.RootRevision ||
-		validateRecoveryVerifyNamespace(object.PrivateRelativeLocator, proof.jobID, proof.targetMode) != nil {
+		validateRecoveryVerifyNamespace(object.PrivateRelativeLocator, proof.jobID, proof.targetMode, binding.Direct) != nil {
 		return recoveryTargetSessionBinding{}, "", "", ErrInvalidTargetPermit
 	}
 	return binding, proof.jobID, proof.targetMode, nil
@@ -7860,6 +8041,7 @@ func validateRecoveryVerifyNamespace(
 	privateRelativeLocator string,
 	jobID string,
 	mode TargetMode,
+	direct ...bool,
 ) error {
 	if !validTargetRelativeLocator(privateRelativeLocator) || !validOpaqueID(jobID) || mode.Validate() != nil {
 		return ErrInvalidTargetPermit
@@ -7867,8 +8049,12 @@ func validateRecoveryVerifyNamespace(
 	if mode == TargetModeInPlace {
 		return nil
 	}
+	directory := recoveryWorkspaceLocatorDirectory
+	if len(direct) > 0 && direct[0] {
+		directory = guidedWorkspaceLocatorDirectory
+	}
 	components := strings.Split(privateRelativeLocator, "/")
-	if len(components) < 3 || components[0] != recoveryWorkspaceLocatorDirectory ||
+	if len(components) < 3 || components[0] != directory ||
 		components[1] != jobID || components[2] == recoveryWorkspaceMarkerFileName ||
 		strings.HasPrefix(components[2], recoveryWorkspaceMarkerTempPrefix) {
 		return ErrInvalidTargetPermit
@@ -7890,7 +8076,7 @@ func (target *recoverySFTPTarget) createOwnedJobDir(
 	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
 		return OwnedJobDir{}, err
 	}
-	jobsPath := path.Join(binding.RootLocator, recoveryWorkspaceLocatorDirectory)
+	jobsPath := path.Join(binding.RootLocator, binding.workspaceDirectory())
 	jobPath := path.Join(binding.RootLocator, request.Object.PrivateRelativeLocator)
 	markerPath := path.Join(jobPath, recoveryWorkspaceMarkerFileName)
 	jobsMissing, err := recoverySFTPPathMissing(client, jobsPath)
@@ -8088,7 +8274,7 @@ func (target *recoverySFTPTarget) validateOwnedJobDir(
 	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
 		return OwnedJobDirValidation{}, err
 	}
-	jobsPath := path.Join(binding.RootLocator, recoveryWorkspaceLocatorDirectory)
+	jobsPath := path.Join(binding.RootLocator, binding.workspaceDirectory())
 	jobPath := path.Join(binding.RootLocator, request.Object.PrivateRelativeLocator)
 	markerPath := path.Join(jobPath, recoveryWorkspaceMarkerFileName)
 	if err := validateRecoveryCanonicalDirectory(client, jobsPath, true); err != nil {
@@ -8136,7 +8322,7 @@ func (target *recoverySFTPTarget) validateOwnedJobDirRemoved(
 	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
 		return OwnedJobDirRemovalValidation{}, err
 	}
-	jobsPath := path.Join(binding.RootLocator, recoveryWorkspaceLocatorDirectory)
+	jobsPath := path.Join(binding.RootLocator, binding.workspaceDirectory())
 	jobPath := path.Join(binding.RootLocator, request.Object.PrivateRelativeLocator)
 	if err := validateRecoveryCanonicalDirectory(client, jobsPath, true); err != nil {
 		return OwnedJobDirRemovalValidation{}, err
@@ -9583,7 +9769,9 @@ func writeRecoveryRegularCreate(
 			_ = file.Close()
 		}
 		if tempOwned {
-			_ = client.Remove(tempPath)
+			if !binding.Direct || validateLive() == nil {
+				_ = client.Remove(tempPath)
+			}
 		}
 	}()
 
@@ -9730,7 +9918,7 @@ func validateRecoveryCreateParentAuthority(
 		authority.expectedPrior != (ExpectedTargetIdentity{Kind: ExpectedTargetAbsent}) ||
 		!object.valid() ||
 		validateRecoveryVerifyNamespace(
-			object.PrivateRelativeLocator, authority.jobID, authority.targetMode,
+			object.PrivateRelativeLocator, authority.jobID, authority.targetMode, binding.Direct,
 		) != nil {
 		return ErrInvalidTargetPermit
 	}
@@ -9745,7 +9933,7 @@ func validateRecoveryVerifyCanonicalParents(
 	object TargetObjectRef,
 ) (string, error) {
 	if client == nil || !binding.valid() || !object.valid() ||
-		validateRecoveryVerifyNamespace(object.PrivateRelativeLocator, jobID, mode) != nil {
+		validateRecoveryVerifyNamespace(object.PrivateRelativeLocator, jobID, mode, binding.Direct) != nil {
 		return "", ErrInvalidTargetPermit
 	}
 	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
@@ -10318,8 +10506,8 @@ func recoveryStructuralIdentityDigest(kind TargetEntryKind, linkTarget string) s
 
 // The producer additionally validates the resolved referent and every link in
 // its chain against the authenticated configured source tree.
-func validRecoveryStructuralInput(object TargetObjectRef, jobID string, kind TargetEntryKind, linkTarget string) bool {
-	if !object.valid() || validateRecoveryVerifyNamespace(object.PrivateRelativeLocator, jobID, TargetModeIsolated) != nil {
+func validRecoveryStructuralInput(object TargetObjectRef, jobID string, kind TargetEntryKind, linkTarget string, direct ...bool) bool {
+	if !object.valid() || validateRecoveryVerifyNamespace(object.PrivateRelativeLocator, jobID, TargetModeIsolated, direct...) != nil {
 		return false
 	}
 	if kind == TargetEntryDirectory {
@@ -10331,7 +10519,7 @@ func validRecoveryStructuralInput(object TargetObjectRef, jobID string, kind Tar
 		return false
 	}
 	resolved := path.Clean(path.Join(path.Dir(object.PrivateRelativeLocator), linkTarget))
-	return validateRecoveryVerifyNamespace(resolved, jobID, TargetModeIsolated) == nil
+	return validateRecoveryVerifyNamespace(resolved, jobID, TargetModeIsolated, direct...) == nil
 }
 
 func issueTargetStructuralVerifyPermit(permit TargetVerifyPermit, expectation TargetStructuralExpectation) TargetVerifyPermit {
@@ -10367,7 +10555,7 @@ func recoveryStructuralAdoptionMatches(permit TargetObservationPermit, proof *ta
 	return validTargetAdoptionVerifyProof(permit, proof) &&
 		adoption.expectationKind == TargetPresencePresent && adoption.expectedBytes == 0 &&
 		adoption.expectedDigest == recoveryStructuralIdentityDigest(expectation.Kind, expectation.LinkTarget) &&
-		validRecoveryStructuralInput(adoption.object, proof.jobID, expectation.Kind, expectation.LinkTarget)
+		validRecoveryStructuralInput(adoption.object, proof.jobID, expectation.Kind, expectation.LinkTarget, proof.sessionBinding.Direct)
 }
 
 func recoveryStructuralWriteAuthority(permit TargetWritePermit, object TargetObjectRef, expectation TargetStructuralExpectation, now time.Time) (targetItemWriteAuthority, error) {
@@ -10377,7 +10565,7 @@ func recoveryStructuralWriteAuthority(permit TargetWritePermit, object TargetObj
 		proof.bindingDigest != targetItemWritePermitProofDigest(permit, proof) ||
 		proof.object != object || proof.structuralKind != expectation.Kind ||
 		proof.structuralLinkTarget != expectation.LinkTarget || !proof.composed ||
-		!validRecoveryStructuralInput(object, proof.jobID, expectation.Kind, expectation.LinkTarget) {
+		!validRecoveryStructuralInput(object, proof.jobID, expectation.Kind, expectation.LinkTarget, proof.sessionBinding.Direct) {
 		return targetItemWriteAuthority{}, ErrInvalidTargetPermit
 	}
 	return targetItemWriteAuthority{
@@ -10426,7 +10614,7 @@ func (target *recoverySFTPTarget) createStructural(ctx context.Context, permit T
 		if current != authority {
 			return ErrInvalidTargetPermit
 		}
-		return nil
+		return validateGuidedEffectParent(ctx, session.sshClient, authority.sessionBinding)
 	}
 	prepared, operationErr := prepareRecoveryCreateParents(client, authority.sessionBinding, authority, object, validateLive)
 	if operationErr == nil {
@@ -10499,7 +10687,7 @@ func validateRecoveryStructuralParents(client recoveryTargetSFTPClient, binding 
 }
 
 func observeRecoveryStructural(client recoveryTargetSFTPClient, binding recoveryTargetSessionBinding, jobID string, object TargetObjectRef, expectation TargetStructuralExpectation) (TargetVerifyObservation, error) {
-	if client == nil || !validRecoveryStructuralInput(object, jobID, expectation.Kind, expectation.LinkTarget) {
+	if client == nil || !validRecoveryStructuralInput(object, jobID, expectation.Kind, expectation.LinkTarget, binding.Direct) {
 		return TargetVerifyObservation{}, ErrInvalidTargetPermit
 	}
 	finalPath, err := validateRecoveryStructuralParents(client, binding, jobID, object)
@@ -10572,7 +10760,7 @@ func (target *recoverySFTPTarget) VerifyStructural(ctx context.Context, permit T
 		if err != nil || proof == nil || mode != TargetModeIsolated ||
 			proof.operation != RecoveryOperationCreate || proof.expectedPrior != (ExpectedTargetIdentity{Kind: ExpectedTargetAbsent}) ||
 			proof.structuralKind != expectation.Kind || proof.structuralLinkTarget != expectation.LinkTarget ||
-			!validRecoveryStructuralInput(object, jobID, expectation.Kind, expectation.LinkTarget) ||
+			!validRecoveryStructuralInput(object, jobID, expectation.Kind, expectation.LinkTarget, binding.Direct) ||
 			(proof.adoption != nil && proof.adoption.object != object) ||
 			!recoveryStructuralAdoptionMatches(permit.permit, proof, expectation) {
 			return recoveryTargetSessionBinding{}, "", ErrInvalidTargetPermit

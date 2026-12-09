@@ -94,7 +94,20 @@ func (f *guidedHandlerFake) GetGuidedDelivery(_ context.Context, requesterID uin
 	return f.delivery, f.err
 }
 
-func guidedHandlerRouter(service *guidedHandlerFake, operations *backupRecoveryLifecycleServiceFake, role string) *gin.Engine {
+type guidedCreateErrorFake struct {
+	*backupRecoveryLifecycleServiceFake
+	err error
+}
+
+func (f *guidedCreateErrorFake) CreatePlan(_ context.Context, request recovery.CreatePlanIntentRequest) (recovery.CreatePlanResult, error) {
+	f.planCreates = append(f.planCreates, request)
+	return recovery.CreatePlanResult{}, f.err
+}
+
+func guidedHandlerRouter(service *guidedHandlerFake, operations interface {
+	RecoveryOperationsHandlerService
+	RecoveryLifecycleHandlerService
+}, role string) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	handler := NewGuidedRecoveryHandler(operations, operations, &auth.JWTManager{}, service)
 	router := gin.New()
@@ -192,6 +205,67 @@ func TestGuidedCreateUsesIsolatedPolicyAndOwnedPlanRead(t *testing.T) {
 	}
 	if len(operations.planCreates) != 1 {
 		t.Fatal("invalid request created a plan")
+	}
+}
+
+func TestGuidedCreateScanPending(t *testing.T) {
+	service := &guidedHandlerFake{resolved: []string{strings.Repeat("e", 64)}}
+	operations := &guidedCreateErrorFake{
+		backupRecoveryLifecycleServiceFake: &backupRecoveryLifecycleServiceFake{},
+		err:                                errors.Join(errors.New("wrapped pending"), recovery.ErrGuidedScanPending),
+	}
+	router := guidedHandlerRouter(service, operations, "admin")
+	response := guidedHandlerRequest(router, http.MethodPost, "/api/v1/recovery-plans/guided", guidedHandlerSource(`,"target_node_id":3,"target_root_id":"root"`), false)
+	if response.Code != http.StatusAccepted || response.Header().Get("Retry-After") != "5" {
+		t.Fatalf("status=%d retry-after=%q body=%s", response.Code, response.Header().Get("Retry-After"), response.Body.String())
+	}
+	const expected = `{"code":202,"message":"ok","data":{"schema_version":1,"status":"scan_pending","poll_after_seconds":5}}`
+	if response.Body.String() != expected || response.Header().Get("Location") != "" {
+		t.Fatalf("unexpected pending response: headers=%v body=%s", response.Header(), response.Body.String())
+	}
+	if len(operations.planCreates) != 1 || operations.planCreates[0].Endpoint != recovery.GuidedPlanEndpoint || len(operations.planReads) != 0 {
+		t.Fatalf("pending create calls=%d plan reads=%d", len(operations.planCreates), len(operations.planReads))
+	}
+}
+
+func TestGuidedScanPendingOnlyAppliesToPlanCreation(t *testing.T) {
+	service := &guidedHandlerFake{err: recovery.ErrGuidedScanPending}
+	operations := &backupRecoveryLifecycleServiceFake{}
+	router := guidedHandlerRouter(service, operations, "admin")
+	response := guidedHandlerRequest(router, http.MethodPost, "/api/v1/recovery-plans/guided", guidedHandlerSource(`,"target_node_id":3,"target_root_id":"root"`), false)
+	if response.Code != http.StatusInternalServerError || response.Header().Get("Retry-After") != "" || len(operations.planCreates) != 0 {
+		t.Fatalf("status=%d retry-after=%q creates=%d body=%s", response.Code, response.Header().Get("Retry-After"), len(operations.planCreates), response.Body.String())
+	}
+}
+
+func TestGuidedCreateAcceptsOnlyOneDestination(t *testing.T) {
+	planID, entry := strings.Repeat("a", 32), strings.Repeat("e", 64)
+	service := &guidedHandlerFake{resolved: []string{entry}}
+	operations := &backupRecoveryLifecycleServiceFake{
+		planCreate: recovery.CreatePlanResult{PlanID: planID, State: recovery.PlanStateDraft},
+		plan:       recovery.RecoveryPlanView{SchemaVersion: 1, ID: planID, State: recovery.PlanStateDraft, Revision: "1"},
+	}
+	router := guidedHandlerRouter(service, operations, "admin")
+	path := "/api/v1/recovery-plans/guided"
+	response := guidedHandlerRequest(router, http.MethodPost, path, guidedHandlerSource(`,"target_node_id":3,"absolute_destination":"/srv/restore"`), false)
+	if response.Code != http.StatusCreated || len(operations.planCreates) != 1 ||
+		operations.planCreates[0].AbsoluteDestination != "/srv/restore" || operations.planCreates[0].TargetRootID != "" {
+		t.Fatalf("direct create status=%d body=%s", response.Code, response.Body.String())
+	}
+	for _, suffix := range []string{
+		`,"target_node_id":3`,
+		`,"target_node_id":3,"target_root_id":"root","absolute_destination":"/srv/restore"`,
+		`,"target_node_id":3,"absolute_destination":"/restore"`,
+		`,"target_node_id":3,"absolute_destination":"/srv/../restore"`,
+		`,"target_node_id":3,"absolute_destination":"/srv/jobs"`,
+	} {
+		response = guidedHandlerRequest(router, http.MethodPost, path, guidedHandlerSource(suffix), false)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid destination status=%d body=%s", response.Code, response.Body.String())
+		}
+	}
+	if len(operations.planCreates) != 1 {
+		t.Fatal("invalid destination reached plan creation")
 	}
 }
 
