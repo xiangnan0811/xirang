@@ -12,6 +12,13 @@
 - 升级前排空在途恢复并停止旧版 Core，保全数据库、配置、匹配密钥及备份仓库。SQLite 和 PostgreSQL 自动应用迁移 105。创建过直接路径恢复计划的数据库会拒绝降级到迁移 104。回退时保全新版数据，并使用匹配的升级前备份恢复旧版环境。已交付的文件和已启动的服务保留在目标节点。
 
 
+## [0.77.1](https://github.com/xiangnan0811/xirang/compare/v0.77.0...v0.77.1) (2026-12-09)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复无登记节点的快捷恢复 ([#788](https://github.com/xiangnan0811/xirang/issues/788)) ([b3dd7a2](https://github.com/xiangnan0811/xirang/commit/b3dd7a25ee4f6ccd4e73711fdbc058a9cf915bcb))
+
 ## [0.77.0](https://github.com/xiangnan0811/xirang/compare/v0.76.2...v0.77.0) (2026-12-08)
 
 
