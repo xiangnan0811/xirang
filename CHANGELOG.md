@@ -14,6 +14,13 @@
 - 内置处理需要 Docker 宿主的 Linux 提供 Landlock ABI 3 及 seccomp。目标节点的 SSH/SFTP 权限、Compose 启动条件和 Docker Engine 要求详见[部署指南](docs/deployment.md#运行架构)和[恢复指南](docs/admin/backup-recovery.md#从恢复页开始)。
 - 本次沿用已有数据库迁移及降级限制。回退到旧镜像时，受管恢复仍依赖该版本对应的处理能力。目标节点已交付的文件和已启动的服务继续保留。
 
+## [0.78.0](https://github.com/xiangnan0811/xirang/compare/v0.77.1...v0.78.0) (2026-12-09)
+
+
+### ✨ Features
+
+* **backup:** 支持单镜像恢复与大文件处理 ([#790](https://github.com/xiangnan0811/xirang/issues/790)) ([d5845ed](https://github.com/xiangnan0811/xirang/commit/d5845ed6d79957950432f3f540c3109f4c475cf0))
+
 ## [0.77.1](https://github.com/xiangnan0811/xirang/compare/v0.77.0...v0.77.1) (2026-12-09)
 
 
