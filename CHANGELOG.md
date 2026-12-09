@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+
+## [0.77.1](https://github.com/xiangnan0811/xirang/compare/v0.77.0...v0.77.1) (2026-12-09)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复无登记节点的快捷恢复 ([#788](https://github.com/xiangnan0811/xirang/issues/788)) ([b3dd7a2](https://github.com/xiangnan0811/xirang/commit/b3dd7a25ee4f6ccd4e73711fdbc058a9cf915bcb))
+
 ### 备份与恢复
 
 - 管理员在恢复弹窗选择没有已登记恢复位置的节点后，可以直接填写本次要创建的完整目录。息壤使用节点已有的 SSH 连接进行预检，一次验证后开始恢复。已登记的位置仍可继续使用。已有目录不会被覆盖。
@@ -10,7 +18,7 @@
 ### 升级与回退
 
 - 升级前排空在途恢复并停止旧版 Core，保全数据库、配置、匹配密钥及备份仓库。SQLite 和 PostgreSQL 自动应用迁移 105。创建过直接路径恢复计划的数据库会拒绝降级到迁移 104。回退时保全新版数据，并使用匹配的升级前备份恢复旧版环境。已交付的文件和已启动的服务保留在目标节点。
-
+- 已部署资产 Worker 时，按现有方式同步更新 Worker。新版在成功拉取到空队列后最多等待 30 秒再拉取，使长退避配置仍可参与按需扫描。
 
 ## [0.77.0](https://github.com/xiangnan0811/xirang/compare/v0.76.2...v0.77.0) (2026-12-08)
 
