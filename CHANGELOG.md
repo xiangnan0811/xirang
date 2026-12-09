@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.78.0](https://github.com/xiangnan0811/xirang/compare/v0.77.1...v0.78.0) (2026-12-09)
+
+
+### ✨ Features
+
+* **backup:** 支持单镜像恢复与大文件处理 ([#790](https://github.com/xiangnan0811/xirang/issues/790)) ([d5845ed](https://github.com/xiangnan0811/xirang/commit/d5845ed6d79957950432f3f540c3109f4c475cf0))
+
 ### 备份与恢复
 
 - 官方 All-in-One 镜像内置资产处理 Worker 和扫描定义。标准部署只需更换息壤镜像版本，即可使用配套的安全扫描、受管恢复和导出能力。快捷恢复继续使用节点已有的 SSH 连接，支持的 Uptime Kuma 可在文件校验并交付后自动启动。
