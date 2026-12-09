@@ -644,6 +644,30 @@ func (inventory *databaseInventory) LoadFacts(ctx context.Context) (InventoryFac
 	}, nil
 }
 
+// ValidateInventoryForEnablement compares imported facts using the caller's transaction.
+func ValidateInventoryForEnablement(ctx context.Context, tx *gorm.DB, accepted ReadinessSnapshot) error {
+	if tx == nil {
+		return fmt.Errorf("inventory transaction unavailable")
+	}
+	inventory := newDatabaseInventory(tx, nil)
+	facts, err := inventory.LoadFacts(ctx)
+	if err != nil {
+		return err
+	}
+	var installation model.BackupAssetInstallation
+	if err := tx.WithContext(ctx).Where("slot = ?", 1).Limit(1).Find(&installation).Error; err != nil {
+		return err
+	}
+	document, err := classifyInventory(facts, InstallationClass(installation.Class))
+	if err != nil {
+		return err
+	}
+	if document.Class != accepted.Class || document.Digest != accepted.InventoryDigest {
+		return ErrEnablementAckRequired
+	}
+	return nil
+}
+
 func (inventory *databaseInventory) CurrentClass(ctx context.Context) (InstallationClass, error) {
 	installation, ok, err := inventory.loadInstallation(ctx, inventory.db)
 	if err != nil || !ok {

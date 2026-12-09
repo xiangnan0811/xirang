@@ -17,6 +17,7 @@ import (
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/sshutil"
 	"xirang/backend/internal/task/executor"
+	"xirang/backend/internal/task/localpaths"
 )
 
 type providerRunResult struct {
@@ -185,7 +186,14 @@ func (m *Manager) executeProviderWithCapture(
 		if composed {
 			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: backupasset.ErrCapabilityUnavailable, Managed: true})
 		}
-		if beforeErr := invokeBeforeProvider(commandCtx, beforeExecutor); beforeErr != nil {
+		var beforeErr error
+		if providerKind == "rsync" {
+			beforeErr = m.validateReservedRuntimeOperand(commandCtx, localpaths.RsyncTarget(taskEntity), "备份目标路径")
+		}
+		if beforeErr == nil {
+			beforeErr = invokeBeforeProvider(commandCtx, beforeExecutor)
+		}
+		if beforeErr != nil {
 			cleanupCtx, cleanupCancel := newPublicationCleanupContext(ctx)
 			completeErr := session.CompleteCompatibility(cleanupCtx)
 			cleanupCancel()
@@ -243,6 +251,14 @@ func (m *Manager) executeProviderWithCapture(
 		input, inputErr := inputProvider.RsyncTreePublicationInput()
 		if inputErr != nil {
 			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: inputErr, Managed: true})
+		}
+		if err := m.validateReservedRuntimeOperand(commandCtx, input.ManagedRoot, "备份目标路径"); err != nil {
+			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: err, Managed: true})
+		}
+		if !composed && input.Source.Remote == nil {
+			if err := m.validateReservedRuntimeOperand(commandCtx, input.Source.LocalPath, "备份源路径"); err != nil {
+				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: err, Managed: true})
+			}
 		}
 		request.RsyncTreeInput = &input
 		recoveryPointID = rsyncAttempt.RecoveryPointID

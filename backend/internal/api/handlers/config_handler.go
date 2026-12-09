@@ -318,24 +318,48 @@ func (h *ConfigHandler) normalizeImportSettings(records []map[string]interface{}
 	return plan, foundation, nil
 }
 
+type backupAssetImportTransitioner interface {
+	TransitionBackupAssetImport(context.Context, map[string]string, map[string]string, map[string]string,
+		backupasset.ExportConfig, func(context.Context, func(context.Context, *gorm.DB) error) error,
+		func(context.Context) error) error
+}
+
 func (h *ConfigHandler) persistConfigImport(
 	ctx context.Context,
 	foundation map[string]string,
-	persist func(context.Context) error,
+	persist func(context.Context, func(context.Context, *gorm.DB) error) error,
 	restore func(context.Context) error,
 ) error {
 	if persist == nil {
 		return fmt.Errorf("config import persistence callback is required")
 	}
 	if len(foundation) == 0 {
-		return persist(ctx)
+		return persist(ctx, nil)
 	}
 	if h == nil || h.settingsSvc == nil {
 		return fmt.Errorf("settings service is unavailable for backup asset import")
 	}
 	return h.settingsSvc.WithBackupAssetMutation(ctx, func(current map[string]string) error {
+		if transitioner, ok := h.transitioner.(backupAssetImportTransitioner); ok {
+			if err := h.settingsSvc.ValidateBackupAssetEffectiveUpdate(current, foundation); err != nil {
+				return wrapSettingsValidation(err)
+			}
+			effective := copyBackupAssetSettings(current)
+			for key, value := range foundation {
+				effective[key] = value
+			}
+			config, err := backupasset.ExportConfigFromValues(effective)
+			if err != nil {
+				return err
+			}
+			if _, changesRoot := foundation["backup_assets.export.root"]; changesRoot {
+				config.Root = strings.TrimSpace(current["backup_assets.export.root"])
+			}
+			return transitioner.TransitionBackupAssetImport(ctx, current, foundation, effective, config, persist, restore)
+		}
 		return transitionBackupAssetSettingsMutationWithRestore(
-			ctx, h.settingsSvc, h.transitioner, current, foundation, persist, restore,
+			ctx, h.settingsSvc, h.transitioner, current, foundation,
+			func(ctx context.Context) error { return persist(ctx, nil) }, restore,
 		)
 	})
 }

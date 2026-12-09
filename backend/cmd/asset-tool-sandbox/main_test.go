@@ -375,3 +375,56 @@ func containsSandboxArgument(arguments []string, expected string) bool {
 	}
 	return false
 }
+
+func TestSandboxInvocationAcceptsOnlyFixedAnonymousInputAlias(t *testing.T) {
+	workspace := "/dev/shm/xirang-asset-jobs/job-anonymous"
+	environment := sandboxEnvironment{
+		Workspace: workspace, InputMode: "path", InputPath: "/proc/self/fd/3",
+		BundledWorkspace: true,
+		OutputDir:        filepath.Join(workspace, "output"), HomeDir: filepath.Join(workspace, "home"),
+		CPUSeconds: 600, MemoryBytes: 2 << 30, FileBytes: 64 << 10, MaxProcesses: 16,
+	}
+	invocation, err := parseSandboxInvocation([]string{"--executable-id=clamscan", "--arg-profile=clam_scan_v1"}, environment)
+	if err != nil || !containsSandboxArgument(invocation.Args, "/proc/self/fd/3") {
+		t.Fatalf("anonymous ClamAV invocation=%+v err=%v", invocation, err)
+	}
+	for _, path := range []string{"/proc/self/fd/4", "/proc/1/fd/3", "/proc/self/fd/03", "/etc/passwd"} {
+		environment.InputPath = path
+		if _, err := parseSandboxInvocation([]string{"--executable-id=clamscan", "--arg-profile=clam_scan_v1"}, environment); err == nil {
+			t.Fatalf("accepted input alias %q", path)
+		}
+	}
+}
+
+func TestBundledMediaPreviewUsesFixedAnonymousMP4Output(t *testing.T) {
+	workspace := "/dev/shm/xirang-asset-jobs/job-media"
+	environment := sandboxEnvironment{
+		Workspace: workspace, InputMode: "path", InputPath: "/proc/self/fd/3", BundledWorkspace: true,
+		OutputDir: filepath.Join(workspace, "output"), HomeDir: filepath.Join(workspace, "home"),
+		CPUSeconds: 600, MemoryBytes: 2 << 30, FileBytes: 512 << 20, MaxProcesses: 16,
+	}
+	invocation, err := parseSandboxInvocation([]string{"--executable-id=ffmpeg", "--arg-profile=media_preview_v1"}, environment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := invocation.Args
+	if len(args) < 4 || !slices.Equal(args[len(args)-4:], []string{"-f", "mp4", "-y", "/proc/self/fd/4"}) ||
+		!containsSandboxArgument(args, "+faststart") || !containsSandboxArgument(args, "/proc/self/fd/3") {
+		t.Fatalf("unexpected bundled media arguments: %v", args)
+	}
+}
+
+func TestBundledOfficeUsesFixedAnonymousConversionHelper(t *testing.T) {
+	workspace := "/dev/shm/xirang-asset-jobs/job-office"
+	environment := sandboxEnvironment{
+		Workspace: workspace, InputMode: "path", InputPath: "/proc/self/fd/3", BundledWorkspace: true,
+		OutputDir: filepath.Join(workspace, "output"), HomeDir: filepath.Join(workspace, "home"),
+		CPUSeconds: 600, MemoryBytes: 2 << 30, FileBytes: 64 << 20, MaxProcesses: 16,
+	}
+	invocation, err := parseSandboxInvocation([]string{"--executable-id=libreoffice", "--arg-profile=office_pdf_v1"}, environment)
+	if err != nil || invocation.Executable != "/usr/bin/python3.12" || !slices.Equal(invocation.Args, []string{
+		"/usr/libexec/xirang-office-to-pdf.py", "-env:UserInstallation=file://" + environment.HomeDir, "-env:OSL_SOCKET_PATH=.",
+	}) {
+		t.Fatalf("unexpected bundled Office invocation=%+v err=%v", invocation, err)
+	}
+}

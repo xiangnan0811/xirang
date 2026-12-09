@@ -2,16 +2,21 @@
 
 处理队列、Worker、Derived Store、归档成员和 Export 是备份资产的独立增强面。它们不替代 Provider、RecoveryPoint、Catalog、Content Broker 或恢复授权。公共交付遵守[内容交付](backup-content-delivery.md)，源撤销遵守[生命周期](backup-lifecycle.md)。
 
-## 可选 Worker 与安全隔离
+<a id="可选-worker-与安全隔离"></a>
+## Worker 与安全隔离
 
-- Worker 当前非 GA、没有稳定公共镜像；全局 feature、local/remote transport、updater 和有限秘密分类默认关闭。缺 Worker 不阻止 Core GA，不把 `not_deployed` 当文件不存在、备份失败或告警。
-- Compose `asset-worker` profile 仅本地 build/验证。Parser 与 updater UDS 分属 `asset-worker-worker-runtime` 和 `asset-worker-updater-runtime`，双方只读各自 socket volume，parser 不加入 updater GID。bundle store updater 写/parser 读；inbox/trust updater-only。
+- 官方 All-in-One 镜像内置 Worker 与镜像固定的扫描定义；默认容器随镜像整体替换，不需要独立 Worker、updater 或签名包操作。备份资产全局 feature 的默认值及就绪门禁不变；独立 local/remote transport、updater 和有限秘密分类默认关闭。不可用的处理不得被解释为文件不存在、备份失败或告警。
+- Core 启动时按 DB、环境变量、代码默认值的优先级解析独立 Worker 和 updater 设置。明确开启本机或远程 Worker 或 updater 时沿用独立路径。内置路径在备份资产经现有门禁启用后使用继承连接注册能力，无需重启。受管恢复须观察到该连接上的匹配扫描能力，并验证每项内容的安全证据。
+- 内置模式由 root supervisor 校验镜像固定 fingerprint、bundle 内容与实际架构的运行时闭包，并以私有继承 socketpair 连接 Core（UID/GID `10000:10000`）和 Worker（`10003:10003`）。launcher 无补充组及 capability，先设置 `no-new-privileges`、Landlock 和 seccomp，后执行 Worker；禁止创建网络连接。Worker 不继承 Core 环境或凭据。
+- 内置模式要求 Linux amd64/arm64、Landlock ABI 至少 3、可应用 seccomp、可用的 `/proc/self/fd`，以及可写且带 `noexec,nosuid,nodev` 的 `/dev/shm` tmpfs。私有作业目录为 `0700:10003:10003`。镜像文件须由 root 控制且不可被其他用户写入。作业元数据和有界的命名派生输出保存在该私有 tmpfs，输入和大文件处理使用匿名内存，明文暂存限制在这两处。工作内存遵循宿主现有 swap 策略。任一安全前提不满足时处理不可用，Core 继续运行。
+- Compose `asset-worker` profile 仅供本地 build/验证独立 parser/updater。两者 UDS 分属 `asset-worker-worker-runtime` 和 `asset-worker-updater-runtime`，双方只读各自 socket volume，parser 不加入 updater GID。bundle store updater 写/parser 读；inbox/trust updater-only。
 - Worker 仅凭一次性 attempt-bound Input grant 读 bytes，再通过一次性 Sink grant 交回 Core。不得访问 Provider locator、DB、SSH/Restic/Rclone/command 凭据、宿主 source 或网络，不得改 Provider bytes。
 - 能力为闭合 profile/limit：静态缩略图、有界 text/OCR、静态文档页、malware finding、媒体探测/预览、有界归档索引。未支持/超限保留原生预览、download/recovery 路径，不把增强失败提升为 RecoveryPoint 不可信。
 
-### Parser 沙箱与工具调用
+<a id="parser-沙箱与工具调用"></a>
+### 独立 profile 的 Parser 沙箱与工具调用
 
-Parser 固定 non-root UID/GID `10000:10000`，read-only rootfs、drop-all capabilities、`no-new-privileges`、经审查的 seccomp、PID/CPU/memory 上限及 `noexec,nosuid,nodev` job tmpfs。Compose 中 parser/updater 的 `memswap_limit` 必须等于 `mem_limit`，禁止容器 swap；其他运行方式仍须关闭宿主 swap 或使用经审计的全盘加密 swap，不能让敏感 tmpfs 内容进入明文交换空间。
+独立 Parser 固定 non-root UID/GID `10000:10000`，read-only rootfs、drop-all capabilities、`no-new-privileges`、经审查的 seccomp、PID/CPU/memory 上限及 `noexec,nosuid,nodev` job tmpfs。Compose 中 parser/updater 的 `memswap_limit` 必须等于 `mem_limit`，禁止容器 swap；其他独立运行方式仍须关闭宿主 swap 或使用经审计的全盘加密 swap，不能让敏感 tmpfs 内容进入明文交换空间。此规则不改变内置模式的宿主 swap 策略。
 
 Parser 使用 `network_mode: none` 且不配置 DNS。它只读挂载 worker runtime 到 `/run/xirang/worker`，只连接 mode `0600`、owner `10000:10000` 的 Core UDS，并只读挂载 active bundle；不挂载 updater runtime、`/data`、`/backup`、`/logs`、Docker socket、updater inbox/credential 或 Provider source。
 
@@ -38,9 +43,10 @@ inventory 的 `BuilderBase`、`RuntimeBase` 保留原始上游的版本与 diges
 
 APK 输入锁负责重新取得构建依赖；runtime closure 负责验证最终安装结果。后者仍须在 APK 安装、用户与文件权限规范化、Worker 二进制及入口文件复制完成后生成，且继续覆盖 `/etc/apk/world`、`/etc/apk/repositories` 和 `/lib/apk/db/installed`。不得以输入摘要替代安装后闭包，也不得把最终镜像或闭包摘要写回输入 manifest 形成循环。
 
-runtime closure、双架构 attestations 与签名 bundle manifest 的 schema 保持 1。v3 输入绑定会改变 Worker 二进制；必须从两种架构的新最终镜像重新取得 closure，再生成同时绑定两者的 `toolchain/attestations.v1.json` 并重新签名 bundle。旧 bundle 中的闭包证据不能沿用到新二进制；Core/Worker 也必须共享相同的工具链合同与输入投影，不能混用 v2/v3 身份。输入留存不改变 Worker 的非 GA 状态、默认关闭和既有签名、运行时校验及漏洞扫描门槛。
+runtime closure、双架构 attestations 与签名 bundle manifest 的 schema 保持 1。v3 输入绑定会改变 Worker 二进制；独立 profile 须从两种架构的新最终镜像重新取得 closure，再生成同时绑定两者的 `toolchain/attestations.v1.json` 并重新签名 bundle。旧 bundle 中的闭包证据不能沿用到新二进制；Core/Worker 也必须共享相同的工具链合同与输入投影，不能混用 v2/v3 身份。独立 profile 的默认关闭、签名、运行时校验及漏洞扫描门槛不变；内置模式的镜像固定证据不要求操作者导入签名包。
 
-### Updater 身份、签名与原子激活
+<a id="updater-身份签名与原子激活"></a>
+### 独立 profile 的 Updater 身份、签名与原子激活
 
 Updater 使用独立进程、UID/GID `10002:10002`、PID namespace、socket 和可写 bundle volume。它只读挂载独立 updater runtime 到 `/run/xirang`，不挂 worker runtime，parser 也不可反向观察 updater socket。Core 在 setgid mode `2770`、owner/group `10000:10002` 的 updater runtime 中创建 `/run/xirang/asset-worker-updater.sock`，socket mode `0660`、owner/group `10000:10002`，并在解码 receipt 前验证 socket 和 Linux peer credential。跨 PID namespace 的 `SO_PEERCRED` PID 可以为 0；PID 仅供诊断，不是认证主体，认证由受保护 UDS、精确 UID/GID 和 socket owner/mode 共同完成。
 
@@ -89,7 +95,7 @@ Updater 的注册 wire 是签名离线包经过 inbox 验证后生成的 `InboxR
 
 上述各状态均保留本身仍获准的原生路径。malware 严格 `not_scanned|no_finding|finding|stale`：finding 是成功扫描结果，不是 crash，不能通过 retry 变 no_finding；未扫描/过期不展示安全。preview job、derived ticket、实际 read、Search hit/snippet 释放都重验 malware+sensitivity。`secret.classify` 默认 off，只能加强 Core classification，unknown/secret 继续失败关闭。派生内容通过 Broker ticket/cookie/Range/audit，不提供 blob URL。
 
-没有 Worker/禁 profile/bundle activation 失败时，Catalog、metadata Search、workspace 和获准的原生预览/download 保持可用。受控 Recovery 另须满足其自身 malware evidence 要求，不能以通用“可回退”绕过[恢复合同](task-execution-recovery.md)。回退暂停 backfill、关 Worker/updater、停可选 profile，保留 Provider/point/Catalog/source；Derived 可交调和或重建。
+Worker、沙箱或匹配运行证据不可用时，Catalog、metadata Search、workspace 和获准的原生预览/download 保持可用。受控 Recovery 另须满足其自身 malware evidence 要求，不能以通用“可回退”绕过[恢复合同](task-execution-recovery.md)。停用独立 profile 时暂停 backfill、关该 profile 的 Worker/updater 并停止服务，保留 Provider/point/Catalog/source；Derived 可交调和或重建。
 
 ## 有界 backfill 与管理 UI
 
@@ -128,9 +134,13 @@ audit failure 使已发 grant 撤销后才返回 ticket 错误，read summary �
 
 ## 存储运行时
 
-Derived named volume `asset-worker-derived-store`、Export `asset-worker-export-store` 为独立持久加密存储。initializer 设置 `0700:10000:10000`，仅 Core 与 initializer 挂载，parser/updater 不能看到。Export root 为 `/var/lib/xirang-asset-runtime/export`，配置 `backup_assets.export.root` / `BACKUP_ASSETS_EXPORT_ROOT`；不得放在 /data、/backup、/logs、Content cache、Derived 或 Provider source。readiness 验实际配置/目录，不只是路径非空。
+入口在未显式指定各角色根时，分别检查 `/var/lib/xirang-asset-runtime/derived`、`/var/lib/xirang-asset-runtime/export` 是否为旧挂载点：存在则保留使用该挂载，否则分别使用 `/data/.xirang-asset-runtime/derived`、`/data/.xirang-asset-runtime/export`。挂载信息不可读取时不能假定旧挂载不存在。显式配置与 Settings 数据库覆盖仍遵守现有优先级。原 Compose 的 named volume 及其密文保留；独立 profile initializer 设置 `0700:10000:10000`，parser/updater 不能看到。
 
-官方 All-in-One 镜像/端口不因 Worker 改变；不得通过改 Worker Dockerfile/seccomp/publish workflow 创建公共发布承诺。新增安装例子保持 feature false，说明 env true 仍受 GA 门禁；不重写已有环境文件。
+仅上述精确 `/data` 角色路径可作为相应私有根，不扩大到另一角色、父目录、子目录或其他 `/data` 路径；`/backup`、`/logs` 和 Provider source 仍不得作为私有根。Core 在预留前校验规范路径、私有目录及身份、来源路径和物理别名的分离，并检查是否缺失已有活动密文；不满足时失败关闭，不迁移、覆盖或丢弃旧内容。readiness 验实际配置/目录，不只是路径非空。
+
+官方镜像将 Recovery 和 Export 的现有请求开关默认设为 `true`；CodeDefault、环境变量及数据库覆盖的优先级不变。全局备份资产 feature 默认值、库存和安全准入不变，不因镜像默认值绕过。
+
+官方 All-in-One 镜像和端口不因内置 Worker 改变。现有安装按原镜像标签升级，不增加 Docker 参数、挂载、sidecar、密钥或手动签名包步骤；既有 feature 门禁、数据迁移和独立发布验收仍适用。
 
 ## 回归证据
 

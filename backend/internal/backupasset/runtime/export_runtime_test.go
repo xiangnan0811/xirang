@@ -46,6 +46,92 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestReservedExportRootPreservesOccupiedAndMissingState(t *testing.T) {
+	db, _ := exportRuntimeKeyringFixture(t)
+	if err := db.Exec("CREATE TABLE backup_asset_export_artifacts (state TEXT, locator TEXT, ciphertext_size INTEGER)").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "export")
+	if err := validateReservedExportContents(ctx, db, root); err != nil {
+		t.Fatalf("empty first use: %v", err)
+	}
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canary := filepath.Join(root, "unrelated")
+	if err := os.WriteFile(canary, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedExportContents(ctx, db, root); err == nil {
+		t.Fatal("occupied root accepted")
+	}
+	if data, err := os.ReadFile(canary); err != nil || string(data) != "keep" {
+		t.Fatal("occupied root changed")
+	}
+	if err := os.Remove(canary); err != nil {
+		t.Fatal(err)
+	}
+	firstLocator := strings.Repeat("a", 32) + ".xre"
+	secondLocator := strings.Repeat("b", 32) + ".xre"
+	firstBytes := []byte("first ciphertext")
+	secondBytes := []byte("second ciphertext")
+	for _, artifact := range []struct {
+		locator string
+		data    []byte
+	}{
+		{firstLocator, firstBytes},
+		{secondLocator, secondBytes},
+	} {
+		if err := db.Exec("INSERT INTO backup_asset_export_artifacts (state, locator, ciphertext_size) VALUES (?, ?, ?)", "sealed", artifact.locator, len(artifact.data)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := validateReservedExportContents(ctx, db, root); err == nil {
+		t.Fatal("empty replacement accepted with sealed ciphertext")
+	}
+	if err := os.WriteFile(filepath.Join(root, ".xirang-export.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spool := filepath.Join(root, strings.Repeat("c", 32)+".xrs")
+	if err := os.WriteFile(spool, []byte("unrelated spool"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedExportContents(ctx, db, root); err == nil {
+		t.Fatal("unrelated spool masked missing archives")
+	}
+	if err := os.WriteFile(filepath.Join(root, firstLocator), firstBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedExportContents(ctx, db, root); err == nil {
+		t.Fatal("partial restore accepted")
+	}
+	if err := os.WriteFile(filepath.Join(root, secondLocator), secondBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedExportContents(ctx, db, root); err != nil {
+		t.Fatalf("complete restart rejected: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, firstLocator), firstBytes[:len(firstBytes)-1], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedExportContents(ctx, db, root); err == nil {
+		t.Fatal("truncated ciphertext accepted")
+	}
+	if err := os.WriteFile(filepath.Join(root, firstLocator), firstBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE backup_asset_export_artifacts SET state = ? WHERE locator = ?", "purging", secondLocator).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, secondLocator)); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReservedExportContents(ctx, db, root); err != nil {
+		t.Fatalf("in-progress cleanup prevented recovery: %v", err)
+	}
+}
+
 func (publication *managedExportPublication) current() *managedExportGraph {
 	if publication == nil {
 		return nil

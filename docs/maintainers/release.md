@@ -376,7 +376,7 @@ Core curl `8.22.0-r0` → `8.23.0-r0` 同样保留不可安装旧锁定、同版
 
 1. 从发布工作流自身的不可变提交加载验证策略，一次解析并冻结源码 SHA。
 2. 等待同仓库 `main` 的同 SHA、`push` 事件、完整 `ci.yml` 成功，默认最多 90 分钟，为 PostgreSQL 等串行合同测试留出时间；验证任务超时为 95 分钟，预留 checkout 和 API 调用开销。缺失、未完成、失败、取消或超时均拒绝发布，新的失败运行不能被旧成功掩盖。
-3. 在原生 amd64/arm64 runner 分别构建并按 digest 推送，再用显式 `TRIVY_PLATFORM` 扫描各自 digest。
+3. 在原生 amd64/arm64 runner 分别构建并按 digest 推送。对内置 Worker 镜像，各平台按 digest 拉取刚构建的镜像，运行大归档扫描验收，并用显式 `TRIVY_PLATFORM` 扫描同一 digest。重发早于内置 Worker 的历史源码时继续执行平台漏洞扫描。
 4. 提升 multi-arch manifest/tag 前再次验证同 SHA CI；只有全部平台任务成功才发布正式标签。
 5. 发布后生成 provenance attestation 和摘要，记录源码 SHA、CI run、平台 digest 与扫描结论。
 
@@ -400,9 +400,7 @@ Go 1.27.1 → 1.27.2 和 Core TIFF 4.7.1-r0 → 4.7.2-r0 安全更新。
 
 持续 CI 的 Core `docker-build` 仅在原生 `amd64`/`arm64` runner 上构建并加载本地
 镜像：`push: false`，无 Docker Hub 登录或发布凭据。它会核对本地镜像的
-OS/架构和 Buildx image ID，使用显式 `TRIVY_PLATFORM` 扫描本地 image ID，并运行
-架构专属 Compose readiness smoke。该绿色结果是候选源码的双架构构建、漏洞门槛和
-临时运行时证据，不是远端镜像已存在、已推送或已完成证明的证据。
+OS/架构和 Buildx image ID，对该 ID 运行内置扫描器的大归档验收和显式 `TRIVY_PLATFORM` 漏洞扫描，并运行架构专属 Compose readiness smoke。结果对应候选源码的双架构构建、扫描和临时运行。正式镜像的推送及证明见上文发布流程。
 
 只有本手册上文发布顺序中的正式工作流，才能证明按 digest 推送、远端 digest 扫描、
 multi-arch manifest/tag 提升、发布凭据使用和 provenance attestation。交付记录必须

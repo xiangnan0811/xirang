@@ -1,0 +1,181 @@
+--- a/libclamav/htmlnorm.c
++++ b/libclamav/htmlnorm.c
+@@ -101,6 +101,7 @@
+ typedef struct file_buff_tag {
+     int fd;
+     cli_ctx *ctx;
++    bool *output_failed;
+     unsigned char buffer[HTML_FILE_BUFF_LEN];
+     uint64_t length;
+ } file_buff_t;
+@@ -312,8 +313,11 @@
+ static void html_output_flush(file_buff_t *fbuff)
+ {
+     if (fbuff && (fbuff->length > 0)) {
+-        if (cli_writen(fbuff->fd, fbuff->buffer, fbuff->length) != fbuff->length && fbuff->ctx)
+-            cli_xirang_incomplete(fbuff->ctx, CL_EWRITE);
++        if (cli_writen(fbuff->fd, fbuff->buffer, fbuff->length) != fbuff->length) {
++            *fbuff->output_failed = true;
++            if (fbuff->ctx)
++                cli_xirang_incomplete(fbuff->ctx, CL_EWRITE);
++        }
+         fbuff->length = 0;
+     }
+ }
+@@ -354,7 +358,11 @@
+         }
+         if (len >= HTML_FILE_BUFF_LEN) {
+             html_output_flush(fbuff);
+-            cli_writen(fbuff->fd, str, len);
++            if (cli_writen(fbuff->fd, str, len) != len) {
++                *fbuff->output_failed = true;
++                if (fbuff->ctx)
++                    cli_xirang_incomplete(fbuff->ctx, CL_EWRITE);
++            }
+         } else {
+             memcpy(fbuff->buffer + fbuff->length, str, len);
+             fbuff->length += len;
+@@ -680,6 +688,7 @@
+ {
+     int fd_tmp, tag_length = 0, tag_arg_length = 0;
+     bool binary, retval = false, escape = false, hex = false;
++    bool output_failed = false;
+     int64_t value = 0, tag_val_length = 0;
+     bool look_for_screnc = false, in_screnc = false, text_space_written = false;
+     tag_type in_tag  = TAG_DONT_EXTRACT;
+@@ -786,6 +795,7 @@
+         file_buff_o2->length   = 0;
+         file_buff_text->length = 0;
+         file_buff_o2->ctx = file_buff_text->ctx = outputs ? ctx : NULL;
++        file_buff_o2->output_failed = file_buff_text->output_failed = &output_failed;
+     } else {
+         file_buff_o2   = NULL;
+         file_buff_text = NULL;
+@@ -1708,6 +1718,7 @@
+                         }
+                         file_tmp_o1->fd = -1;
+                         file_tmp_o1->ctx = outputs ? ctx : NULL;
++                        file_tmp_o1->output_failed = &output_failed;
+                         file_tmp_o1->length = 0;
+ 
+                         if (outputs) {
+@@ -1998,7 +2009,7 @@
+     if (style_buff != NULL) {
+         free(style_buff);
+     }
+-    return retval;
++    return retval && !output_failed;
+ }
+ 
+ bool html_normalise_mem(cli_ctx *ctx, unsigned char *in_buff, off_t in_size, const char *dirname, tag_arguments_t *hrefs, const struct cli_dconf *dconf)
+--- a/libclamav/scanners.c
++++ b/libclamav/scanners.c
+@@ -1999,9 +1999,7 @@
+ 
+     status = cli_scanhtml_output(ctx, nocomment.fd, CL_TYPE_HTML);
+     if (status == CL_VIRUS) goto done;
+-    if (map->len > ctx->engine->maxhtmlnotags)
+-        cli_xirang_incomplete(ctx, CL_EMAXSIZE);
+-    else {
++    if (map->len <= ctx->engine->maxhtmlnotags) {
+         status = cli_scanhtml_output(ctx, notags.fd, CL_TYPE_HTML);
+         if (status == CL_VIRUS) goto done;
+     }
+@@ -2229,29 +2227,19 @@
+ static cl_error_t cli_scanhtml_utf16(cli_ctx *ctx)
+ {
+     cl_error_t status = CL_ERROR;
+-    char *tempname    = NULL;
+-    char *decoded     = NULL;
++    cli_anon_scratch scratch;
++    char *decoded = NULL;
+     const char *buff;
+-    int fd = -1;
+     int bytes;
+     size_t at       = 0;
+     fmap_t *new_map = NULL;
+ 
+     cli_dbgmsg("in cli_scanhtml_utf16()\n");
+ 
+-    if (!(tempname = cli_gentemp_with_prefix(ctx->sub_tmpdir, "html-utf16-tmp"))) {
+-        status = CL_EMEM;
+-        goto done;
+-    }
++    status = cli_anon_scratch_create(&scratch, "html-utf16");
++    if (status != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, status);
+ 
+-    if ((fd = open(tempname, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
+-        cli_errmsg("cli_scanhtml_utf16: Can't create file %s\n", tempname);
+-        status = CL_EOPEN;
+-        goto done;
+-    }
+-
+-    cli_dbgmsg("cli_scanhtml_utf16: using tempfile %s\n", tempname);
+-
+     while (at < ctx->fmap->len) {
+         bytes = MIN(ctx->fmap->len - at, ctx->fmap->pgsz * 16);
+         if (!(buff = fmap_need_off_once(ctx->fmap, at, bytes))) {
+@@ -2259,21 +2247,24 @@
+             goto done;
+         }
+         at += bytes;
++        if (bytes < 2)
++            continue;
+         decoded = cli_utf16toascii(buff, bytes);
+-        if (decoded) {
+-            if (write(fd, decoded, bytes / 2) == -1) {
+-                cli_errmsg("cli_scanhtml_utf16: Can't write to file %s\n", tempname);
+-                status = CL_EWRITE;
+-                goto done;
+-            }
+-            free(decoded);
+-            decoded = NULL;
++        if (!decoded) {
++            status = CL_EMEM;
++            goto done;
+         }
++        if (cli_writen(scratch.fd, decoded, bytes / 2) != bytes / 2) {
++            status = CL_EWRITE;
++            goto done;
++        }
++        free(decoded);
++        decoded = NULL;
+     }
+ 
+-    new_map = fmap(fd, 0, 0, NULL);
++    new_map = fmap(scratch.fd, 0, 0, NULL);
+     if (NULL == new_map) {
+-        cli_errmsg("cli_scanhtml_utf16: failed to create fmap for ascii HTML file decoded from utf16: %s\n.", tempname);
++        cli_errmsg("cli_scanhtml_utf16: failed to create fmap for decoded HTML\n");
+         status = CL_EMEM;
+         goto done;
+     }
+@@ -2297,24 +2288,15 @@
+     if (NULL != new_map) {
+         funmap(new_map);
+     }
+-    if (-1 != fd) {
+-        close(fd);
+-    }
+ 
+     if (NULL != decoded) {
+         free(decoded);
+     }
+ 
+-    if (NULL != tempname) {
+-        if (!ctx->engine->keeptmp) {
+-            (void)cli_unlink(tempname);
+-        } else {
+-            cli_dbgmsg("cli_scanhtml_utf16: Decoded HTML data saved in %s\n", tempname);
+-        }
++    cli_anon_scratch_close(&scratch);
++    if (status != CL_SUCCESS && status != CL_VIRUS)
++        cli_xirang_incomplete(ctx, status);
+ 
+-        free(tempname);
+-    }
+-
+     return status;
+ }
+ 

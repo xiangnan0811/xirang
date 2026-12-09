@@ -1,0 +1,886 @@
+--- a/libclamav/scanners.c
++++ b/libclamav/scanners.c
+@@ -231,7 +231,6 @@
+ 
+     unrar_metadata_t metadata;
+     char *filename_base    = NULL;
+-    char *extract_fullpath = NULL;
+     char *comment_fullpath = NULL;
+ 
+     UNUSEDPARAM(desc);
+@@ -252,6 +251,7 @@
+     if (UNRAR_OK != (unrar_ret = cli_unrar_open(filepath, &hArchive, &comment, &comment_size, cli_debug_flag))) {
+         if (unrar_ret == UNRAR_ENCRYPTED) {
+             cli_dbgmsg("RAR: Encrypted main header\n");
++            cli_xirang_incomplete(ctx, CL_EUNPACK);
+             status = CL_SUCCESS;
+             nEncryptedFilesFound += 1;
+             goto done;
+@@ -322,10 +322,12 @@
+                 /* Found an encrypted file header, must skip. */
+                 cli_dbgmsg("RAR: Encrypted file header, unable to reading file metadata and file contents. Skipping file...\n");
+                 nEncryptedFilesFound += 1;
++                cli_xirang_incomplete(ctx, CL_EUNPACK);
+ 
+                 if (UNRAR_OK != cli_unrar_skip_file(hArchive)) {
+                     /* Failed to skip!  Break extraction loop. */
+                     cli_dbgmsg("RAR: Failed to skip file. RAR archive extraction has failed.\n");
++                    status = cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     break;
+                 }
+             } else if (unrar_ret == UNRAR_BREAK) {
+@@ -335,6 +337,7 @@
+             } else {
+                 /* Memory error or some other error reading the header info. */
+                 cli_dbgmsg("RAR: Error (%u) reading file header!\n", unrar_ret);
++                status = cli_xirang_incomplete(ctx, unrar_ret == UNRAR_EMEM ? CL_EMEM : CL_EPARSE);
+                 break;
+             }
+         } else {
+@@ -346,13 +349,16 @@
+             status = cli_unrar_scanmetadata(&metadata, ctx, file_count);
+             if (status == CL_EUNPACK) {
+                 nEncryptedFilesFound += 1;
++                status = CL_SUCCESS;
+             } else if (status != CL_SUCCESS) {
+                 break;
+             }
+ 
+             /* Check if we've already exceeded the scan limit */
+-            if (cli_checklimits("RAR", ctx, 0, 0, 0))
++            if ((status = cli_checklimits("RAR", ctx, 0, 0, 0)) != CL_SUCCESS) {
++                status = cli_xirang_incomplete(ctx, status);
+                 break;
++            }
+ 
+             if (metadata.is_dir) {
+                 /* Entry is a directory. Skip. */
+@@ -361,9 +367,12 @@
+                 if (UNRAR_OK != cli_unrar_skip_file(hArchive)) {
+                     /* Failed to skip!  Break extraction loop. */
+                     cli_dbgmsg("RAR: Failed to skip directory. RAR archive extraction has failed.\n");
++                    status = cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     break;
+                 }
+-            } else if (cli_checklimits("RAR", ctx, metadata.unpack_size, 0, 0)) {
++            } else if ((status = cli_checklimits("RAR", ctx, metadata.unpack_size, 0, 0)) != CL_SUCCESS) {
++                cli_xirang_incomplete(ctx, status);
++                status = CL_SUCCESS;
+                 /* File size exceeds maxfilesize, must skip extraction.
+                  * Although we may be able to scan the metadata */
+                 nTooLargeFilesFound += 1;
+@@ -373,98 +382,63 @@
+                 if (UNRAR_OK != cli_unrar_skip_file(hArchive)) {
+                     /* Failed to skip!  Break extraction loop. */
+                     cli_dbgmsg("RAR: Failed to skip file. RAR archive extraction has failed.\n");
++                    status = cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     break;
+                 }
+             } else if (metadata.encrypted != 0) {
+                 /* Found an encrypted file, must skip. */
+                 cli_dbgmsg("RAR: Encrypted file, unable to extract file contents. Skipping file...\n");
+                 nEncryptedFilesFound += 1;
++                cli_xirang_incomplete(ctx, CL_EUNPACK);
+ 
+                 if (UNRAR_OK != cli_unrar_skip_file(hArchive)) {
+                     /* Failed to skip!  Break extraction loop. */
+                     cli_dbgmsg("RAR: Failed to skip file. RAR archive extraction has failed.\n");
++                    status = cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     break;
+                 }
+             } else {
+                 /*
+                  * Extract the file...
+                  */
+-                if (0 != metadata.filename[0]) {
++                cli_anon_scratch scratch;
++                struct stat extracted;
++                cl_error_t scan_ret;
++                cl_error_t extract_error = CL_SUCCESS;
++
++                if (0 != metadata.filename[0])
+                     (void)cli_basename(metadata.filename, strlen(metadata.filename), &filename_base);
+-                }
+ 
+-                if (!(ctx->engine->keeptmp) ||
+-                    (NULL == filename_base)) {
+-                    extract_fullpath = cli_gentemp(ctx->sub_tmpdir);
+-                } else {
+-                    extract_fullpath = cli_gentemp_with_prefix(ctx->sub_tmpdir, filename_base);
+-                }
+-                if (NULL == extract_fullpath) {
+-                    cli_dbgmsg("RAR: Memory error allocating filename for extracted file.");
+-                    status = CL_EMEM;
++                status = cli_anon_scratch_create(&scratch, "clamav-rar-entry");
++                if (status != CL_SUCCESS) {
++                    status = cli_xirang_incomplete(ctx, status);
+                     break;
+                 }
+-                cli_dbgmsg("RAR: Extracting file: %s to %s\n", metadata.filename, extract_fullpath);
+ 
+-                unrar_ret = cli_unrar_extract_file(hArchive, extract_fullpath, NULL);
+-                if (unrar_ret != UNRAR_OK) {
+-                    /*
+-                     * Some other error extracting the file
+-                     */
+-                    cli_dbgmsg("RAR: Error extracting file: %s\n", metadata.filename);
+-
+-                    /* TODO:
+-                     *   may need to manually skip the file depending on what, specifically, cli_unrar_extract_file() returned.
+-                     */
+-                } else {
+-                    /*
+-                     * File should be extracted...
+-                     * ... make sure we have read permissions to the file.
+-                     */
+-#ifdef _WIN32
+-                    if (0 != _access_s(extract_fullpath, R_OK)) {
+-#else
+-                    if (0 != access(extract_fullpath, R_OK)) {
+-#endif
+-                        cli_dbgmsg("RAR: Don't have read permissions, attempting to change file permissions to make it readable..\n");
+-#ifdef _WIN32
+-                        if (0 != _chmod(extract_fullpath, _S_IREAD)) {
+-#else
+-                        if (0 != chmod(extract_fullpath, S_IRUSR | S_IRGRP)) {
+-#endif
+-                            cli_dbgmsg("RAR: Failed to change permission bits so the extracted file is readable..\n");
+-                        }
+-                    }
+-
+-                    /*
+-                     * ... scan the extracted file.
+-                     */
+-                    cli_dbgmsg("RAR: Extraction complete.  Scanning now...\n");
+-                    status = cli_magic_scan_file(extract_fullpath, ctx, filename_base, LAYER_ATTRIBUTES_NONE);
+-                    if (status == CL_EOPEN) {
+-                        cli_dbgmsg("RAR: File not found, Extraction failed!\n");
+-
+-                        // Don't abort the scan just because one file failed to extract.
+-                        status = CL_SUCCESS;
+-                    } else {
+-                        /* Delete the tempfile if not --leave-temps */
+-                        if (!ctx->engine->keeptmp) {
+-                            if (cli_unlink(extract_fullpath)) {
+-                                cli_dbgmsg("RAR: Failed to unlink the extracted file: %s\n", extract_fullpath);
+-                            }
+-                        }
+-
+-                        if (status != CL_SUCCESS) {
+-                            // Bail out if "virus" and also if exceeded scan maximums, etc.
+-                            goto done;
+-                        }
+-                    }
++                unrar_ret = cli_unrar_extract_file(hArchive, scratch.path, NULL);
++                if (unrar_ret == UNRAR_EMEM)
++                    extract_error = CL_EMEM;
++                else if (unrar_ret == UNRAR_EOPEN)
++                    extract_error = CL_EOPEN;
++                else if (unrar_ret == UNRAR_EWRITE)
++                    extract_error = CL_EWRITE;
++                else if (unrar_ret != UNRAR_OK)
++                    extract_error = CL_EUNPACK;
++                else if (fstat(scratch.fd, &extracted) != 0)
++                    extract_error = CL_ESTAT;
++                else if (extracted.st_size < 0 || (uint64_t)extracted.st_size != metadata.unpack_size)
++                    extract_error = CL_EUNPACK;
++                if (extract_error != CL_SUCCESS)
++                    cli_xirang_incomplete(ctx, extract_error);
++                scan_ret = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, filename_base, LAYER_ATTRIBUTES_NONE);
++                cli_anon_scratch_close(&scratch);
++                if (scan_ret != CL_SUCCESS) {
++                    status = scan_ret;
++                    goto done;
+                 }
+-
+-                /* Free up that the filepath */
+-                if (NULL != extract_fullpath) {
+-                    free(extract_fullpath);
+-                    extract_fullpath = NULL;
++                if (extract_error != CL_SUCCESS) {
++                    status = extract_error;
++                    break;
+                 }
+             }
+         }
+@@ -507,10 +481,6 @@
+         filename_base = NULL;
+     }
+ 
+-    if (NULL != extract_fullpath) {
+-        free(extract_fullpath);
+-        extract_fullpath = NULL;
+-    }
+ 
+     if ((CL_VIRUS != status) && (nEncryptedFilesFound > 0)) {
+         /* If user requests enabled the Heuristic for encrypted archives... */
+@@ -528,67 +498,33 @@
+ 
+ static cl_error_t cli_scanrar(cli_ctx *ctx)
+ {
+-    cl_error_t status = CL_SUCCESS;
++    cli_anon_scratch scratch;
++    cl_error_t status;
++    size_t offset = 0;
+ 
+-    const char *filepath = NULL;
+-    int fd               = -1;
++    status = cli_anon_scratch_create(&scratch, "clamav-rar-input");
++    if (status != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, status);
+ 
+-    char *tmpname = NULL;
+-    int tmpfd     = -1;
+-
+-#ifdef _WIN32
+-    if ((SCAN_UNPRIVILEGED) || (NULL == ctx->sub_filepath) || (0 != _access_s(ctx->sub_filepath, R_OK))) {
+-#else
+-    if ((SCAN_UNPRIVILEGED) || (NULL == ctx->sub_filepath) || (0 != access(ctx->sub_filepath, R_OK))) {
+-#endif
+-        /* If map is not file-backed have to dump to file for scanrar. */
+-        status = fmap_dump_to_file(ctx->fmap, ctx->sub_filepath, ctx->sub_tmpdir, &tmpname, &tmpfd, 0, SIZE_MAX);
+-        if (status != CL_SUCCESS) {
+-            cli_dbgmsg("cli_magic_scan: failed to generate temporary file.\n");
++    while (offset < ctx->fmap->len) {
++        size_t length = MIN((size_t)BUFSIZ, ctx->fmap->len - offset);
++        const void *data = fmap_need_off_once(ctx->fmap, offset, length);
++        if (data == NULL) {
++            status = cli_xirang_incomplete(ctx, CL_EREAD);
+             goto done;
+         }
+-        filepath = tmpname;
+-        fd       = tmpfd;
+-    } else {
+-        /* Use the original file and file descriptor. */
+-        filepath = ctx->sub_filepath;
+-        fd       = fmap_fd(ctx->fmap);
+-    }
+-
+-    /* scan file */
+-    status = cli_scanrar_file(filepath, fd, ctx);
+-
+-    if ((NULL == tmpname) && (CL_EOPEN == status)) {
+-        /*
+-         * Failed to open the file using the original filename.
+-         * Try writing the file descriptor to a temp file and try again.
+-         */
+-        status = fmap_dump_to_file(ctx->fmap, ctx->sub_filepath, ctx->sub_tmpdir, &tmpname, &tmpfd, 0, SIZE_MAX);
+-        if (status != CL_SUCCESS) {
+-            cli_dbgmsg("cli_magic_scan: failed to generate temporary file.\n");
++        if (cli_writen(scratch.fd, data, length) != length) {
++            status = cli_xirang_incomplete(ctx, CL_EWRITE);
+             goto done;
+         }
+-        filepath = tmpname;
+-        fd       = tmpfd;
+-
+-        /* try to scan again */
+-        status = cli_scanrar_file(filepath, fd, ctx);
++        offset += length;
+     }
+ 
++    status = cli_scanrar_file(scratch.path, scratch.fd, ctx);
++    if (status != CL_SUCCESS && status != CL_VIRUS)
++        status = cli_xirang_incomplete(ctx, status);
+ done:
+-    if (tmpfd != -1) {
+-        /* If dumped tempfile, need to cleanup */
+-        close(tmpfd);
+-        if (!ctx->engine->keeptmp) {
+-            if (cli_unlink(tmpname)) {
+-                status = CL_EUNLINK;
+-            }
+-        }
+-    }
+-
+-    if (tmpname != NULL) {
+-        free(tmpname);
+-    }
++    cli_anon_scratch_close(&scratch);
+     return status;
+ }
+ 
+@@ -657,17 +593,20 @@
+      * Open the archive.
+      */
+     if (CL_SUCCESS != (egg_ret = cli_egg_open(ctx->fmap, &hArchive, &comments, &nComments))) {
+-        if (egg_ret == CL_EUNPACK) {
++        if (hArchive != NULL) {
++            cli_xirang_incomplete(ctx, egg_ret);
++            status = CL_SUCCESS;
++        } else if (egg_ret == CL_EUNPACK) {
+             cli_dbgmsg("EGG: Encrypted main header\n");
+             nEncryptedFilesFound += 1;
++            cli_xirang_incomplete(ctx, CL_EUNPACK);
+             status = CL_SUCCESS;
+             goto done;
+-        }
+-        if (egg_ret == CL_EMEM) {
+-            status = CL_EMEM;
++        } else if (egg_ret == CL_EMEM) {
++            status = cli_xirang_incomplete(ctx, CL_EMEM);
+             goto done;
+         } else {
+-            status = CL_EFORMAT;
++            status = cli_xirang_incomplete(ctx, egg_ret);
+             goto done;
+         }
+     }
+@@ -743,10 +682,12 @@
+                 /* Found an encrypted file header, must skip. */
+                 cli_dbgmsg("EGG: Encrypted file header, unable to reading file metadata and file contents. Skipping file...\n");
+                 nEncryptedFilesFound += 1;
++                cli_xirang_incomplete(ctx, CL_EUNPACK);
+ 
+                 if (CL_SUCCESS != cli_egg_skip_file(hArchive)) {
+                     /* Failed to skip!  Break extraction loop. */
+                     cli_dbgmsg("EGG: Failed to skip file. EGG archive extraction has failed.\n");
++                    status = cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     break;
+                 }
+             } else if (egg_ret == CL_BREAK) {
+@@ -754,8 +695,8 @@
+                 cli_dbgmsg("EGG: No more files in archive.\n");
+                 break;
+             } else {
+-                /* Memory error or some other error reading the header info. */
+                 cli_dbgmsg("EGG: Error (%u) reading file header!\n", egg_ret);
++                status = cli_xirang_incomplete(ctx, egg_ret);
+                 break;
+             }
+         } else {
+@@ -767,13 +708,16 @@
+             status = cli_egg_scanmetadata(&metadata, ctx, file_count);
+             if (status == CL_EUNPACK) {
+                 nEncryptedFilesFound += 1;
++                status = CL_SUCCESS;
+             } else if (status != CL_SUCCESS) {
+                 break;
+             }
+ 
+             /* Check if we've already exceeded the scan limit */
+-            if (cli_checklimits("EGG", ctx, 0, 0, 0))
++            if ((status = cli_checklimits("EGG", ctx, 0, 0, 0)) != CL_SUCCESS) {
++                status = cli_xirang_incomplete(ctx, status);
+                 break;
++            }
+ 
+             if (metadata.is_dir) {
+                 /* Entry is a directory. Skip. */
+@@ -782,9 +726,12 @@
+                 if (CL_SUCCESS != cli_egg_skip_file(hArchive)) {
+                     /* Failed to skip!  Break extraction loop. */
+                     cli_dbgmsg("EGG: Failed to skip directory. EGG archive extraction has failed.\n");
++                    status = cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     break;
+                 }
+-            } else if (cli_checklimits("EGG", ctx, metadata.unpack_size, 0, 0)) {
++            } else if ((status = cli_checklimits("EGG", ctx, metadata.unpack_size, 0, 0)) != CL_SUCCESS) {
++                cli_xirang_incomplete(ctx, status);
++                status = CL_SUCCESS;
+                 /* File size exceeds maxfilesize, must skip extraction.
+                  * Although we may be able to scan the metadata */
+                 nTooLargeFilesFound += 1;
+@@ -794,16 +741,19 @@
+                 if (CL_SUCCESS != cli_egg_skip_file(hArchive)) {
+                     /* Failed to skip!  Break extraction loop. */
+                     cli_dbgmsg("EGG: Failed to skip file. EGG archive extraction has failed.\n");
++                    status = cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     break;
+                 }
+             } else if (metadata.encrypted != 0) {
+                 /* Found an encrypted file, must skip. */
+                 cli_dbgmsg("EGG: Encrypted file, unable to extract file contents. Skipping file...\n");
+                 nEncryptedFilesFound += 1;
++                cli_xirang_incomplete(ctx, CL_EUNPACK);
+ 
+                 if (CL_SUCCESS != cli_egg_skip_file(hArchive)) {
+                     /* Failed to skip!  Break extraction loop. */
+                     cli_dbgmsg("EGG: Failed to skip file. EGG archive extraction has failed.\n");
++                    status = cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     break;
+                 }
+             } else {
+@@ -815,10 +765,45 @@
+ 
+                 egg_ret = cli_egg_extract_file(hArchive, (const char **)&extract_filename, (const char **)&extract_buffer, &extract_buffer_len);
+                 if (egg_ret != CL_SUCCESS) {
+-                    /*
+-                     * Some other error extracting the file
+-                     */
+                     cli_dbgmsg("EGG: Error extracting file: %s\n", metadata.filename);
++                    cli_xirang_incomplete(ctx, egg_ret);
++                    if (extract_buffer && extract_buffer_len > 0) {
++                        cli_anon_scratch scratch;
++                        if (metadata.filename)
++                            (void)cli_basename(metadata.filename, strlen(metadata.filename), &filename_base);
++                        status = cli_anon_scratch_create(&scratch, "clamav-egg-entry");
++                        if (status != CL_SUCCESS) {
++                            status = cli_xirang_incomplete(ctx, status);
++                            goto done;
++                        }
++                        if (cli_writen(scratch.fd, extract_buffer, extract_buffer_len) != extract_buffer_len)
++                            status = cli_xirang_incomplete(ctx, CL_EWRITE);
++                        else
++                            status = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, filename_base, LAYER_ATTRIBUTES_NONE);
++                        cli_anon_scratch_close(&scratch);
++                        if (status != CL_SUCCESS)
++                            goto done;
++                    }
++                    free(filename_base);
++                    filename_base = NULL;
++                    free(extract_filename);
++                    extract_filename = NULL;
++                    free(extract_buffer);
++                    extract_buffer = NULL;
++                    free(metadata.filename);
++                    metadata.filename = NULL;
++                    status = CL_SUCCESS;
++                    continue;
++                } else if ((!extract_buffer || 0 == extract_buffer_len) && metadata.unpack_size != 0) {
++                    cli_xirang_incomplete(ctx, CL_EUNPACK);
++                    free(extract_filename);
++                    extract_filename = NULL;
++                    free(extract_buffer);
++                    extract_buffer = NULL;
++                    free(metadata.filename);
++                    metadata.filename = NULL;
++                    status = CL_SUCCESS;
++                    continue;
+                 } else if (!extract_buffer || 0 == extract_buffer_len) {
+                     /*
+                      * Empty file. Skip.
+@@ -871,10 +856,22 @@
+                     /*
+                      * Scan the extracted file...
+                      */
+-                    cli_dbgmsg("EGG: Extraction complete.  Scanning now...\n");
+-                    status = cli_magic_scan_buff(extract_buffer, extract_buffer_len, ctx, filename_base, LAYER_ATTRIBUTES_NONE);
+-                    if (status != CL_SUCCESS) {
+-                        goto done;
++                    {
++                        cli_anon_scratch scratch;
++                        status = cli_anon_scratch_create(&scratch, "clamav-egg-entry");
++                        if (status != CL_SUCCESS) {
++                            status = cli_xirang_incomplete(ctx, status);
++                            goto done;
++                        }
++                        if (cli_writen(scratch.fd, extract_buffer, extract_buffer_len) != extract_buffer_len)
++                            status = cli_xirang_incomplete(ctx, CL_EWRITE);
++                        else
++                            status = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, filename_base, LAYER_ATTRIBUTES_NONE);
++                        cli_anon_scratch_close(&scratch);
++                        if (status != CL_SUCCESS)
++                            goto done;
++                        if (extract_buffer_len != metadata.unpack_size)
++                            cli_xirang_incomplete(ctx, CL_EUNPACK);
+                     }
+ 
+                     if (NULL != filename_base) {
+@@ -974,29 +971,18 @@
+     cl_error_t ret = CL_CLEAN;
+     int file       = 0;
+     arj_metadata_t metadata;
+-    char *dir = NULL;
++    const char *dir = ".";
+ 
+     cli_dbgmsg("in cli_scanarj()\n");
+ 
+     memset(&metadata, 0, sizeof(arj_metadata_t));
+ 
+-    /* generate the temporary directory */
+-    if (!(dir = cli_gentemp_with_prefix(ctx->sub_tmpdir, "arj-tmp")))
+-        return CL_EMEM;
++    metadata.ofd = -1;
+ 
+-    if (mkdir(dir, 0700)) {
+-        cli_dbgmsg("ARJ: Can't create temporary directory %s\n", dir);
+-        free(dir);
+-        return CL_ETMPDIR;
+-    }
+-
+     ret = cli_unarj_open(ctx->fmap, dir, &metadata);
+     if (ret != CL_SUCCESS) {
+-        if (!ctx->engine->keeptmp)
+-            cli_rmdirs(dir);
+-        free(dir);
+         cli_dbgmsg("ARJ: Error: %s\n", cl_strerror(ret));
+-        return ret;
++        return cli_xirang_incomplete(ctx, ret);
+     }
+ 
+     do {
+@@ -1011,33 +997,40 @@
+         file++;
+ 
+         if (CL_VIRUS == cli_matchmeta(ctx, metadata.filename, metadata.comp_size, metadata.orig_size, metadata.encrypted, file, 0)) {
+-            cli_rmdirs(dir);
+-            free(dir);
++            free(metadata.filename);
+             return CL_VIRUS;
+         }
+ 
+         if ((ret = cli_checklimits("ARJ", ctx, metadata.orig_size, metadata.comp_size, 0)) != CL_CLEAN) {
+-            ret = CL_SUCCESS;
+-            if (metadata.filename)
+-                free(metadata.filename);
+-            continue;
++            ret = cli_xirang_incomplete(ctx, ret);
++            break;
+         }
+ 
++        if (metadata.encrypted)
++            cli_xirang_incomplete(ctx, CL_EUNPACK);
++
+         ret = cli_unarj_extract_file(dir, &metadata);
+         if (ret != CL_SUCCESS) {
+             cli_dbgmsg("ARJ: cli_unarj_extract_file Error: %s\n", cl_strerror(ret));
++            if (metadata.ofd >= 0) {
++                cl_error_t scan_ret = cli_magic_scan_desc(metadata.ofd, NULL, ctx, metadata.filename, LAYER_ATTRIBUTES_NONE);
++                close(metadata.ofd);
++                metadata.ofd = -1;
++                if (scan_ret == CL_VIRUS) {
++                    ret = scan_ret;
++                    break;
++                }
++            }
++            ret = cli_xirang_incomplete(ctx, ret);
++            break;
+         }
+ 
+         if (metadata.ofd >= 0) {
+-            if (lseek(metadata.ofd, 0, SEEK_SET) == -1) {
+-                cli_dbgmsg("ARJ: call to lseek() failed\n");
+-            }
+-
+             ret = cli_magic_scan_desc(metadata.ofd, NULL, ctx, metadata.filename, LAYER_ATTRIBUTES_NONE);
+             close(metadata.ofd);
+-            if (ret != CL_SUCCESS) {
++            metadata.ofd = -1;
++            if (ret != CL_SUCCESS)
+                 break;
+-            }
+         }
+ 
+         if (metadata.filename) {
+@@ -1047,23 +1040,17 @@
+ 
+     } while (ret == CL_SUCCESS);
+ 
+-    if (!ctx->engine->keeptmp) {
+-        cli_rmdirs(dir);
+-    }
+ 
+-    if (NULL != dir) {
+-        free(dir);
+-    }
+-
+     if (metadata.filename) {
+         free(metadata.filename);
+     }
+ 
+     cli_dbgmsg("ARJ: Exit code: %d\n", ret);
+ 
+-    if (ret == CL_BREAK) {
++    if (ret == CL_BREAK)
+         ret = CL_SUCCESS;
+-    }
++    else if (ret != CL_SUCCESS && ret != CL_VIRUS)
++        ret = cli_xirang_incomplete(ctx, ret);
+ 
+     return ret;
+ }
+--- a/libclamav/unarj.c
++++ b/libclamav/unarj.c
+@@ -37,6 +37,7 @@
+ #include <ctype.h>
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "str.h"
+ #include "others.h"
+ #include "unarj.h"
+@@ -1173,7 +1174,8 @@
+ cl_error_t cli_unarj_extract_file(const char *dirname, arj_metadata_t *metadata)
+ {
+     cl_error_t ret = CL_SUCCESS;
+-    char filename[1024];
++    cli_anon_scratch scratch;
++    struct stat output_stat;
+ 
+     cli_dbgmsg("in cli_unarj_extract_file\n");
+     if (!metadata || !dirname) {
+@@ -1187,12 +1189,10 @@
+         return CL_SUCCESS;
+     }
+ 
+-    snprintf(filename, 1024, "%s" PATHSEP "file.uar", dirname);
+-    cli_dbgmsg("Filename: %s\n", filename);
+-    metadata->ofd = open(filename, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0600);
+-    if (metadata->ofd < 0) {
+-        return CL_EOPEN;
+-    }
++    ret = cli_anon_scratch_create(&scratch, "clamav-arj");
++    if (ret != CL_SUCCESS)
++        return ret;
++    metadata->ofd = scratch.fd;
+     switch (metadata->method) {
+         case 0:
+             ret = arj_unstore(metadata, metadata->ofd, metadata->comp_size);
+@@ -1209,5 +1209,11 @@
+             ret = CL_EFORMAT;
+             break;
+     }
++    if (ret == CL_SUCCESS) {
++        if (fstat(metadata->ofd, &output_stat) != 0)
++            ret = CL_ESTAT;
++        else if (output_stat.st_size < 0 || (uint64_t)output_stat.st_size != metadata->orig_size)
++            ret = CL_EFORMAT;
++    }
+     return ret;
+ }
+--- a/libclamav/egg.c
++++ b/libclamav/egg.c
+@@ -1209,7 +1209,8 @@
+ 
+             if (CL_SUCCESS != (retval = egg_parse_comment_header(index, size, extraField, &comment))) {
+                 cli_dbgmsg("egg_parse_file_extra_field: Issue parsing comment header. Error code: %u\n", retval);
+-                // Don't fail out with a `goto done;`. We're making a best effort to process the file, so just move on.
++                status = retval;
++                goto done;
+             } else if (comment == NULL) {
+                 cli_errmsg("egg_parse_file_extra_field: Logic error! Successfully parsed comment header,"
+                            " but did not return egg_comment information!\n");
+@@ -1430,10 +1431,13 @@
+             retval = egg_parse_file_extra_field(handle, eggFile);
+             if (CL_SUCCESS != retval) {
+                 cli_dbgmsg("egg_parse_file_headers: Failed to parse archive header, magic: %08x (%s)\n", magic, getMagicHeaderName(magic));
+-                break; /* Break out of the loop */
++                status = retval;
++                goto done;
+             }
+         }
+     }
++    if (magic != EOFARC)
++        goto done;
+ 
+     *file   = eggFile;
+     eggFile = NULL;
+@@ -1572,10 +1576,13 @@
+             retval = egg_parse_archive_extra_field(handle);
+             if (CL_SUCCESS != retval) {
+                 cli_dbgmsg("egg_parse_archive_headers: Failed to parse archive header, magic: %08x (%s)\n", magic, getMagicHeaderName(magic));
+-                break; /* Break out of the loop */
++                status = retval;
++                goto done;
+             }
+         }
+     }
++    if (magic != EOFARC)
++        goto done;
+ 
+     status = CL_SUCCESS;
+ 
+@@ -1630,8 +1637,8 @@
+         /* Get the next magic32_t */
+         index = (const uint8_t*)fmap_need_off_once(handle->map, handle->offset, sizeof(magic32_t));
+         if (!index) {
+-            cli_dbgmsg("cli_egg_open: No more data in archive.\n");
+-            break;
++            cli_dbgmsg("cli_egg_open: Truncated archive before end marker.\n");
++            goto done;
+         }
+ 
+         magic = le32_to_host(*((uint32_t*)index));
+@@ -1768,7 +1775,7 @@
+ 
+             if (CL_SUCCESS != (retval = egg_parse_comment_header(index, size, extraField, &comment))) {
+                 cli_dbgmsg("cli_egg_open: Issue parsing comment header. Error code: %u\n", retval);
+-                // Don't fail out with a `goto done;`. We're making a best effort to process the file, so just move on.
++                goto done;
+             } else {
+                 /*
+                  * Success?
+@@ -1799,21 +1806,16 @@
+         }
+     }
+ 
+-    if (CL_SUCCESS != retval) {
+-        if (CL_BREAK == retval) {
+-            /* End of archive. */
+-            if ((handle->bSplit) && (handle->splitInfo->next_file_id != 0))
+-                cli_warnmsg("cli_egg_open: Abrupt end to EGG volume!\n");
+-            else
+-                cli_dbgmsg("cli_egg_open: End of EGG volume in split archive.\n");
+-        } else {
+-            /* Something went wrong. */
+-            cli_warnmsg("cli_egg_open: Failed to parse file headers!\n");
+-        }
++    if (CL_SUCCESS != retval)
++        goto done;
++    if (handle->bSplit && (!handle->splitInfo ||
++                           handle->splitInfo->prev_file_id != 0 ||
++                           handle->splitInfo->next_file_id != 0)) {
++        status = CL_EFORMAT;
++        goto done;
+     }
+ 
+     *comments        = handle->comments;
+-    handle->comments = NULL;
+ 
+     *nComments = handle->nComments;
+ 
+@@ -1823,6 +1825,12 @@
+     status = CL_SUCCESS;
+ 
+ done:
++    if (handle && handle->nFiles > 0) {
++        *comments = handle->comments;
++        *nComments = handle->nComments;
++        *hArchive = handle;
++        handle = NULL;
++    }
+     if (NULL != handle) {
+         egg_free_egg_handle(handle);
+     }
+@@ -2275,6 +2283,7 @@
+     char* decompressed         = NULL;
+     uint64_t decompressed_size = 0;
+     uint64_t i                 = 0;
++    int incomplete = 0;
+ 
+     if (!hArchive || !filename || !output_buffer || !output_buffer_length) {
+         cli_errmsg("cli_egg_extract_file: Invalid args!\n");
+@@ -2469,6 +2478,7 @@
+             if (CL_SUCCESS != retval) {
+                 cli_warnmsg("cli_egg_extract_file: Unable to decompress file: %s\n",
+                             currFile->filename.name_utf8);
++                incomplete = 1;
+             }
+ 
+             if ((i == currFile->nBlocks - 1) &&                       // last block ?
+@@ -2476,8 +2486,11 @@
+                 cli_warnmsg("cli_egg_extract_file: alleged filesize (%" PRIu64 ") != actual filesize (%" PRIu64 ")!\n",
+                             currFile->file->file_length,
+                             decompressed_size);
++                incomplete = 1;
+             }
+         }
++        if (decompressed_size != currFile->file->file_length)
++            incomplete = 1;
+     }
+ 
+     cli_dbgmsg("cli_egg_extract_file: File extracted: %s\n", currFile->filename.name_utf8);
+@@ -2488,7 +2501,7 @@
+ 
+     *output_buffer_length = decompressed_size;
+ 
+-    status = CL_SUCCESS;
++    status = incomplete ? CL_EUNPACK : CL_SUCCESS;
+ 
+ done:
+     if (NULL != handle) {
+--- a/libclamav/egg.h
++++ b/libclamav/egg.h
+@@ -55,6 +55,8 @@
+  * @param map               fmap representing archive file.
+  * @param sfx_offset        0 for a regular file, or an offset into the fmap for the EGG archive if found embedded in another file.
+  * @param[out] hArchive     Handle to opened archive.
++ *                          May be non-NULL on error if earlier members were indexed;
++ *                          the caller must close it in that case too.
+  * @param[out] comments     Array of null terminated archive comments, if present in archive. Array will be free'd by cli_egg_close()
+  * @param[out] nComments    Number of archive comments in array.
+  * @return cl_error_t   CL_SUCCESS if success.
+--- a/libclamunrar_iface/unrar_iface.h
++++ b/libclamunrar_iface/unrar_iface.h
+@@ -51,7 +51,8 @@
+     UNRAR_ENCRYPTED,
+     UNRAR_EMEM,
+     UNRAR_ERR,
+-    UNRAR_EOPEN
++    UNRAR_EOPEN,
++    UNRAR_EWRITE
+ } cl_unrar_error_t;
+ 
+ typedef struct unrar_metadata_tag {
+--- a/libclamunrar_iface/unrar_iface.cpp
++++ b/libclamunrar_iface/unrar_iface.cpp
+@@ -38,6 +38,7 @@
+ 
+ extern "C" {
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <stdarg.h>
+ #include <stdint.h>
+@@ -79,6 +80,33 @@
+ 
+ int CALLBACK CallbackProc(UINT msg, LPARAM UserData, LPARAM P1, LPARAM P2);
+ 
++struct scratch_output {
++    int fd;
++    int failed;
++};
++
++static int CALLBACK ScratchCallback(UINT msg, LPARAM userdata, LPARAM p1, LPARAM p2)
++{
++    struct scratch_output* output = (struct scratch_output*)userdata;
++    if (msg == UCM_PROCESSDATA) {
++        const char* data = (const char*)p1;
++        size_t remaining = (size_t)p2;
++        while (remaining > 0) {
++            ssize_t written = write(output->fd, data, remaining);
++            if (written < 0 && errno == EINTR)
++                continue;
++            if (written <= 0) {
++                output->failed = 1;
++                return -1;
++            }
++            data += written;
++            remaining -= (size_t)written;
++        }
++        return 1;
++    }
++    return CallbackProc(msg, 0, p1, p2);
++}
++
+ static void unrar_dbgmsg_internal(const char* str, ...)
+ {
+     va_list ap;
+@@ -375,6 +403,7 @@
+ {
+     cl_unrar_error_t status = UNRAR_ERR;
+     int process_file_ret    = 0;
++    struct scratch_output output = { -1, 0 };
+ 
+     if (NULL == hArchive || NULL == destPath) {
+         unrar_dbgmsg("unrar_extract_file: Invalid arguments.\n");
+@@ -384,12 +413,23 @@
+     if (NULL != outputBuffer) {
+         LPARAM UserData = (LPARAM)outputBuffer;
+         RARSetCallback(hArchive, CallbackProc, UserData);
++        process_file_ret = RARProcessFile(hArchive, RAR_EXTRACT, NULL, (char*)destPath);
++    } else {
++        output.fd = open(destPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++        if (output.fd < 0) {
++            status = UNRAR_EOPEN;
++            goto done;
++        }
++        RARSetCallback(hArchive, ScratchCallback, (LPARAM)&output);
++        process_file_ret = RARProcessFile(hArchive, RAR_TEST, NULL, NULL);
++        RARSetCallback(hArchive, NULL, 0);
++        close(output.fd);
++        if (output.failed) {
++            status = UNRAR_EWRITE;
++            goto done;
++        }
+     }
+-
+-    process_file_ret = RARProcessFile(hArchive, RAR_EXTRACT, NULL, (char*)destPath);
+-    if (ERAR_BAD_DATA == process_file_ret) {
+-        unrar_dbgmsg("unrar_extract_file: Warning: Bad data/Invalid CRC. Attempting to scan anyways...\n");
+-    } else if (ERAR_SUCCESS != process_file_ret) {
++    if (ERAR_SUCCESS != process_file_ret) {
+         status = unrar_retcode(process_file_ret);
+         goto done;
+     }

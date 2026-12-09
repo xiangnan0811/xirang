@@ -1,0 +1,352 @@
+--- a/libclamav/libmspack.c
++++ b/libclamav/libmspack.c
+@@ -17,6 +17,7 @@
+ #include <mspack.h>
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "fmap.h"
+ #include "scanners.h"
+ #include "others.h"
+@@ -36,6 +37,8 @@
+ struct mspack_system_ex {
+     struct mspack_system ops;
+     uint64_t max_size;
++    bool write_failed;
++    bool limit_failed;
+ };
+ 
+ struct mspack_handle {
+@@ -47,6 +50,8 @@
+ 
+     FILE *f;
+     uint64_t max_size;
++    bool *write_failed;
++    bool *limit_failed;
+ };
+ 
+ static struct mspack_file *mspack_fmap_open(struct mspack_system *self,
+@@ -104,6 +109,8 @@
+ 
+     self_ex                 = (struct mspack_system_ex *)((char *)mptr - offsetof(struct mspack_system_ex, ops));
+     mspack_handle->max_size = self_ex->max_size;
++    mspack_handle->write_failed = &self_ex->write_failed;
++    mspack_handle->limit_failed = &self_ex->limit_failed;
+     return (struct mspack_file *)mspack_handle;
+ 
+ out_err:
+@@ -120,9 +127,9 @@
+     if (!mspack_handle)
+         return;
+ 
+-    if (mspack_handle->type == FILETYPE_FILENAME)
+-        if (mspack_handle->f)
+-            fclose(mspack_handle->f);
++    if (mspack_handle->type == FILETYPE_FILENAME && mspack_handle->f &&
++        fclose(mspack_handle->f) != 0)
++        *mspack_handle->write_failed = true;
+ 
+     memset(mspack_handle, 0, (sizeof(*mspack_handle)));
+     free(mspack_handle);
+@@ -195,19 +202,17 @@
+         return 0;
+ 
+     max_size = mspack_handle->max_size;
+-    if (!max_size)
+-        return bytes;
+-
+     max_size = max_size < (uint64_t)bytes ? max_size : (uint64_t)bytes;
+-
+-    mspack_handle->max_size -= max_size;
+-
+-    count = fwrite(buffer, max_size, 1, mspack_handle->f);
+-    if (count < 1) {
+-        cli_dbgmsg("%s() err %d <%zu %d>\n", __func__, __LINE__, count, bytes);
++    count = fwrite(buffer, 1, (size_t)max_size, mspack_handle->f);
++    mspack_handle->max_size -= count;
++    if (count != (size_t)max_size) {
++        *mspack_handle->write_failed = true;
+         return -1;
+     }
+-
++    if (max_size != (uint64_t)bytes) {
++        *mspack_handle->limit_failed = true;
++        return -1;
++    }
+     return bytes;
+ }
+ 
+@@ -340,8 +345,21 @@
+     .copy    = mspack_fmap_copy,
+ };
+ 
+-cl_error_t cli_scanmscab(cli_ctx *ctx, off_t sfx_offset)
++static cl_error_t mspack_extract_error(int error, bool write_failed, bool limit_failed)
+ {
++    if (write_failed || error == MSPACK_ERR_WRITE)
++        return limit_failed && !write_failed ? CL_EMAXSIZE : CL_EWRITE;
++    switch (error) {
++        case MSPACK_ERR_OPEN: return CL_EOPEN;
++        case MSPACK_ERR_READ: return CL_EREAD;
++        case MSPACK_ERR_SEEK: return CL_ESEEK;
++        case MSPACK_ERR_NOMEMORY: return CL_EMEM;
++        default: return CL_EUNPACK;
++    }
++}
++
++cl_error_t cli_scanmscab(cli_ctx *ctx, off_t sfx_offset, bool recognized)
++{
+     cl_error_t ret                   = CL_SUCCESS;
+     struct mscab_decompressor *cab_d = NULL;
+     struct mscabd_cabinet *cab_h     = NULL;
+@@ -353,8 +371,7 @@
+     };
+     struct mspack_system_ex ops_ex;
+ 
+-    char *tmp_fname      = NULL;
+-    bool tempfile_exists = false;
++    cl_error_t incomplete = CL_SUCCESS;
+ 
+     memset(&ops_ex, 0, sizeof(struct mspack_system_ex));
+     ops_ex.ops = mspack_sys_fmap_ops;
+@@ -362,7 +379,7 @@
+     cab_d = mspack_create_cab_decompressor(&ops_ex.ops);
+     if (!cab_d) {
+         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
+-        ret = CL_EUNPACK;
++        ret = recognized ? cli_xirang_incomplete(ctx, CL_EUNPACK) : CL_EUNPACK;
+         goto done;
+     }
+ 
+@@ -374,7 +391,7 @@
+     cab_h = cab_d->open(cab_d, (char *)&mspack_fmap);
+     if (NULL == cab_h) {
+         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
+-        ret = CL_EFORMAT;
++        ret = recognized ? cli_xirang_incomplete(ctx, CL_EFORMAT) : CL_EFORMAT;
+         goto done;
+     }
+ 
+@@ -390,7 +407,7 @@
+ 
+         if (ctx->engine->maxscansize) {
+             if (ctx->scansize >= ctx->engine->maxscansize) {
+-                ret = CL_CLEAN;
++                ret = CL_SUCCESS;
+                 goto done;
+             }
+         }
+@@ -417,54 +434,37 @@
+             }
+         }
+ 
+-        tmp_fname = cli_gentemp(ctx->sub_tmpdir);
+-        if (!tmp_fname) {
+-            ret = CL_EMEM;
++        cli_anon_scratch scratch;
++        int extract_result;
++
++        ret = cli_anon_scratch_create(&scratch, "clamav-cab");
++        if (ret != CL_SUCCESS)
+             goto done;
+-        }
+ 
+         ops_ex.max_size = max_size;
+-
+-        /* scan */
+-        ret = cab_d->extract(cab_d, cab_f, tmp_fname);
+-        if (ret) {
+-            /* Failed to extract. Try to scan what is there */
+-            cli_dbgmsg("%s() failed to extract %d\n", __func__, ret);
++        ops_ex.write_failed = false;
++        ops_ex.limit_failed = false;
++        extract_result = cab_d->extract(cab_d, cab_f, scratch.path);
++        if (extract_result != MSPACK_ERR_OK || ops_ex.write_failed || ops_ex.limit_failed) {
++            cli_dbgmsg("%s() failed to extract %d\n", __func__, extract_result);
++            if (incomplete == CL_SUCCESS)
++                incomplete = cli_xirang_incomplete(ctx, mspack_extract_error(extract_result, ops_ex.write_failed, ops_ex.limit_failed));
+         }
+-        tempfile_exists = true; // probably
+ 
+-        ret = cli_magic_scan_file(tmp_fname, ctx, cab_f->filename, LAYER_ATTRIBUTES_NONE);
+-        if (CL_EOPEN == ret) {
+-            // okay so the file didn't actually get extracted. That's okay, we'll move on.
+-            tempfile_exists = false;
+-            ret             = CL_SUCCESS;
+-        } else if (CL_SUCCESS != ret) {
++        /* Even a partial extraction may contain a detection. */
++        ret = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, cab_f->filename, LAYER_ATTRIBUTES_NONE);
++        cli_anon_scratch_close(&scratch);
++        if (CL_SUCCESS != ret)
+             goto done;
+-        }
+ 
+-        if (!ctx->engine->keeptmp && tempfile_exists) {
+-            if (cli_unlink(tmp_fname)) {
+-                ret = CL_EUNLINK;
+-                goto done;
+-            }
+-        }
+-
+-        free(tmp_fname);
+-        tmp_fname = NULL;
+-
+         files++;
+     }
+ 
+ done:
+ 
+-    if (NULL != tmp_fname) {
+-        if (!ctx->engine->keeptmp && tempfile_exists) {
+-            (void)cli_unlink(tmp_fname);
+-        }
++    if (ret == CL_SUCCESS && incomplete != CL_SUCCESS)
++        ret = incomplete;
+ 
+-        free(tmp_fname);
+-    }
+-
+     if (NULL != cab_d) {
+         if (NULL != cab_h) {
+             cab_d->close(cab_d, cab_h);
+@@ -487,8 +487,7 @@
+     };
+     struct mspack_system_ex ops_ex;
+ 
+-    char *tmp_fname      = NULL;
+-    bool tempfile_exists = false;
++    cl_error_t incomplete = CL_SUCCESS;
+ 
+     memset(&ops_ex, 0, sizeof(struct mspack_system_ex));
+     ops_ex.ops = mspack_sys_fmap_ops;
+@@ -496,14 +495,14 @@
+     mschm_d = mspack_create_chm_decompressor(&ops_ex.ops);
+     if (!mschm_d) {
+         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
+-        ret = CL_EUNPACK;
++        ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
+         goto done;
+     }
+ 
+     mschm_h = mschm_d->open(mschm_d, (char *)&mspack_fmap);
+     if (!mschm_h) {
+         cli_dbgmsg("%s() failed at %d\n", __func__, __LINE__);
+-        ret = CL_EFORMAT;
++        ret = cli_xirang_incomplete(ctx, CL_EFORMAT);
+         goto done;
+     }
+ 
+@@ -519,7 +518,7 @@
+ 
+         if (ctx->engine->maxscansize) {
+             if (ctx->scansize >= ctx->engine->maxscansize) {
+-                ret = CL_CLEAN;
++                ret = CL_SUCCESS;
+                 goto done;
+             }
+         }
+@@ -546,54 +545,37 @@
+             }
+         }
+ 
+-        tmp_fname = cli_gentemp(ctx->sub_tmpdir);
+-        if (!tmp_fname) {
+-            ret = CL_EMEM;
+-            break;
+-        }
++        cli_anon_scratch scratch;
++        int extract_result;
+ 
+-        ops_ex.max_size = max_size;
++        ret = cli_anon_scratch_create(&scratch, "clamav-chm");
++        if (ret != CL_SUCCESS)
++            goto done;
+ 
+-        /* scan */
+-        ret = mschm_d->extract(mschm_d, mschm_f, tmp_fname);
+-        if (ret) {
+-            /* Failed to extract. Try to scan what is there */
+-            cli_dbgmsg("%s() failed to extract %d\n", __func__, ret);
++        ops_ex.max_size = max_size;
++        ops_ex.write_failed = false;
++        ops_ex.limit_failed = false;
++        extract_result = mschm_d->extract(mschm_d, mschm_f, scratch.path);
++        if (extract_result != MSPACK_ERR_OK || ops_ex.write_failed || ops_ex.limit_failed) {
++            cli_dbgmsg("%s() failed to extract %d\n", __func__, extract_result);
++            if (incomplete == CL_SUCCESS)
++                incomplete = cli_xirang_incomplete(ctx, mspack_extract_error(extract_result, ops_ex.write_failed, ops_ex.limit_failed));
+         }
+-        tempfile_exists = true; // probably
+ 
+-        ret = cli_magic_scan_file(tmp_fname, ctx, mschm_f->filename, LAYER_ATTRIBUTES_NONE);
+-        if (CL_EOPEN == ret) {
+-            // okay so the file didn't actually get extracted. That's okay, we'll move on.
+-            tempfile_exists = false;
+-            ret             = CL_SUCCESS;
+-        } else if (CL_SUCCESS != ret) {
++        /* Even a partial extraction may contain a detection. */
++        ret = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, mschm_f->filename, LAYER_ATTRIBUTES_NONE);
++        cli_anon_scratch_close(&scratch);
++        if (CL_SUCCESS != ret)
+             goto done;
+-        }
+ 
+-        if (!ctx->engine->keeptmp && tempfile_exists) {
+-            if (cli_unlink(tmp_fname)) {
+-                ret = CL_EUNLINK;
+-                goto done;
+-            }
+-        }
+-
+-        free(tmp_fname);
+-        tmp_fname = NULL;
+-
+         files++;
+     }
+ 
+ done:
+ 
+-    if (NULL != tmp_fname) {
+-        if (!ctx->engine->keeptmp && tempfile_exists) {
+-            (void)cli_unlink(tmp_fname);
+-        }
++    if (ret == CL_SUCCESS && incomplete != CL_SUCCESS)
++        ret = incomplete;
+ 
+-        free(tmp_fname);
+-    }
+-
+     if (NULL != mschm_d) {
+         if (NULL != mschm_h) {
+             mschm_d->close(mschm_d, mschm_h);
+--- a/libclamav/libmspack.h
++++ b/libclamav/libmspack.h
+@@ -10,7 +10,7 @@
+ #ifndef __LIBMSPACK_H__
+ #define __LIBMSPACK_H__
+ 
+-int cli_scanmscab(cli_ctx *ctx, off_t sfx_offset);
++int cli_scanmscab(cli_ctx *ctx, off_t sfx_offset, bool recognized);
+ int cli_scanmschm(cli_ctx *ctx);
+ 
+ #endif
+--- a/libclamav/scanners.c
++++ b/libclamav/scanners.c
+@@ -3566,7 +3566,7 @@
+                                     break;
+                                 }
+ 
+-                                nret = cli_scanmscab(ctx, 0);
++                                nret = cli_scanmscab(ctx, 0, false);
+ 
+                                 (void)cli_recursion_stack_pop(ctx);
+                             }
+@@ -4589,7 +4589,7 @@
+ 
+         case CL_TYPE_MSCAB:
+             if (SCAN_PARSE_ARCHIVE && (DCONF_ARCH & ARCH_CONF_CAB))
+-                ret = cli_scanmscab(ctx, 0);
++                ret = cli_scanmscab(ctx, 0, true);
+             break;
+ 
+         case CL_TYPE_HTML:

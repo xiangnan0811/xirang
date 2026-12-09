@@ -312,12 +312,13 @@ type RecoveryConfig struct {
 // FoundationTransitionConfig is the complete typed configuration needed to
 // prepare one backup-assets enable transition without rereading settings.
 type FoundationTransitionConfig struct {
-	Enabled  bool
-	Content  ContentConfig
-	Search   SearchConfig
-	Overlay  OverlayConfig
-	Export   ExportConfig
-	Recovery RecoveryConfig
+	Enabled    bool
+	Content    ContentConfig
+	Search     SearchConfig
+	Overlay    OverlayConfig
+	Export     ExportConfig
+	Processing ProcessingConfig
+	Recovery   RecoveryConfig
 }
 
 func NewFoundationService(reader SettingsReader) *FoundationService {
@@ -837,6 +838,9 @@ func (service *FoundationService) ProcessingBackfillConfigTx(ctx context.Context
 	if err != nil {
 		return ProcessingBackfillConfig{}, err
 	}
+	if !config.Enabled {
+		config.Backfill.Paused = true
+	}
 	return config.Backfill, nil
 }
 
@@ -1059,13 +1063,18 @@ func FoundationTransitionConfigFromValues(values map[string]string) (FoundationT
 	if err != nil {
 		return FoundationTransitionConfig{}, err
 	}
+	processingConfig, err := processingConfigFromValidatedValues(values)
+	if err != nil {
+		return FoundationTransitionConfig{}, err
+	}
 	return FoundationTransitionConfig{
-		Enabled:  enabled,
-		Content:  contentConfig,
-		Search:   searchConfig,
-		Overlay:  overlayConfig,
-		Export:   exportConfig,
-		Recovery: recoveryConfig,
+		Enabled:    enabled,
+		Content:    contentConfig,
+		Search:     searchConfig,
+		Overlay:    overlayConfig,
+		Export:     exportConfig,
+		Processing: processingConfig,
+		Recovery:   recoveryConfig,
 	}, nil
 }
 

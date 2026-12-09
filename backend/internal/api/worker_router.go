@@ -56,6 +56,10 @@ func WorkerConnContext(ctx context.Context, connection net.Conn) context.Context
 }
 
 func NewWorkerRouter(service WorkerProtocolAPI, config WorkerRouterConfig) (http.Handler, error) {
+	return newWorkerRouter(service, config, false)
+}
+
+func newWorkerRouter(service WorkerProtocolAPI, config WorkerRouterConfig, bundled bool) (http.Handler, error) {
 	if service == nil || config.JSONMaxBytes <= 0 || config.ArtifactMaxBytes <= 0 {
 		return nil, processing.ErrProtocolInvalid
 	}
@@ -63,7 +67,7 @@ func NewWorkerRouter(service WorkerProtocolAPI, config WorkerRouterConfig) (http
 		config.Now = func() time.Time { return time.Now().UTC() }
 	}
 	router := &workerRouter{
-		service: service, config: config,
+		service: service, config: config, bundled: bundled,
 		limiter: workerIdentityLimiter{entries: make(map[string]workerIdentityRate)},
 	}
 	mux := http.NewServeMux()
@@ -84,6 +88,7 @@ type workerRouter struct {
 	service WorkerProtocolAPI
 	config  WorkerRouterConfig
 	limiter workerIdentityLimiter
+	bundled bool
 }
 
 type workerIdentityLimiter struct {
@@ -159,6 +164,10 @@ func (router *workerRouter) handshake(response http.ResponseWriter, request *htt
 	}
 	result, err := router.service.Handshake(request.Context(), identity, decoded)
 	if err != nil {
+		if router.bundled && (errors.Is(err, processing.ErrProtocolIncompatible) || errors.Is(err, processing.ErrProtocolCapabilityUnsupported)) {
+			writeWorkerError(response, http.StatusBadRequest, "invalid_request")
+			return
+		}
 		writeMappedWorkerError(response, err)
 		return
 	}

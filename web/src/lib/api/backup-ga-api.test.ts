@@ -97,6 +97,15 @@ describe("backup GA API boundary", () => {
     expect(mapped).not.toHaveProperty("candidates");
   });
 
+  it("decodes can_enable only from an actual boolean", () => {
+    expect(mapBackupGaReadiness(rawReadiness({ can_enable: true })).canEnable).toBe(true);
+    expect(mapBackupGaReadiness(rawReadiness({ can_enable: false })).canEnable).toBe(false);
+    for (const value of ["true", 1, null, {}]) {
+      expect(mapBackupGaReadiness(rawReadiness({ can_enable: value }))).not.toHaveProperty("canEnable");
+    }
+    expect(mapBackupGaReadiness(rawReadiness())).not.toHaveProperty("canEnable");
+  });
+
   it("calls the admin-only GA routes through the shared request wrapper", async () => {
     requestMock.mockResolvedValue(rawReadiness());
     const api = createBackupGaApi();

@@ -29,6 +29,14 @@ HTTP :10761  ───> │ Nginx                          │
 
 容器内入口端口固定为 `10761`，后端默认监听 `:3000`。入口脚本和 Nginx 都使用后端 3000 端口，不应只通过 `SERVER_ADDR` 改变镜像内部端口。项目不在容器内处理 HTTPS；公网 HTTPS 由外部代理终止 TLS，再反代到 `http://127.0.0.1:10761`。宿主机端口默认发布到所有接口，若只允许同机代理访问，将 Compose 的 `ports` 改为 `127.0.0.1:10761:10761`。
 
+官方 All-in-One 镜像内含处理 Worker 和随镜像固定的扫描定义。已安装的默认容器按现有流程替换镜像标签即可取得配套版本；不需为快捷恢复增加 Docker 参数、挂载、sidecar、密钥、签名包操作或预先登记恢复位置。原有备份资产启用门禁、恢复授权、来源和安全证据仍适用，跨数据合同的升级保护仍按下文执行。
+
+官方镜像中受管恢复和导出的默认请求值为启用；环境变量或 Settings 数据库覆盖仍可改变它们。全局 `backup_assets.enabled` 的默认值和库存就绪门禁不变，这些请求值不单独授予恢复或导出权限。
+
+未显式配置存储根时，入口分别为 Derived 和 Export 选择路径：存在对应旧版挂载点则继续使用旧挂载，否则使用现有 `/data` 下的 `/data/.xirang-asset-runtime/derived` 或 `/data/.xirang-asset-runtime/export`。已有旧卷及内容保留，不需迁移或新增挂载。Core 在预留私有存储前校验规范路径、与来源的分离、物理别名和已有活动密文；无法安全确认时失败关闭，不得将已有密文当作空存储重建。备份和恢复时须保留实际使用的存储及匹配密钥。
+
+内置 Worker 使用独立 UID/GID、私有继承通道及 Landlock/seccomp。默认 `/dev/shm` 存放私有作业元数据和有界的命名派生输出，输入和大文件处理使用匿名内存。工作内存遵循宿主现有 swap 策略。运行前提包括 Linux amd64/arm64、Landlock ABI 3 及 seccomp 可用、可读的 `/proc/self/fd`、带 `noexec,nosuid,nodev` 的可写 `/dev/shm` tmpfs，以及镜像内文件和运行时闭包完整可信。处理不可用时 Core 继续运行，`/readyz` 只检查 Core 是否就绪。详见[处理与导出合同](spec/domains/backup-processing-export.md)。
+
 ### Rsync 路径隔离部署
 
 配置任一 `RSYNC_ALLOWED_SOURCE_PREFIXES` / `RSYNC_ALLOWED_TARGET_PREFIXES` 后，Rsync 使用一次性 `xirang-rsync-confined` helper 固定文件描述符并应用 Linux Landlock 文件系统权限；本地与 SSH 远端都必须具备所需隔离能力（Landlock ABI 至少 3，包含文件截断保护）。缺 helper、内核不支持或策略不可安全应用时拒绝执行，不回退到普通 Rsync。两项均留空保留原有不限制模式。允许列表是文件系统根边界，包含根本身及真实后代，不包含名称相似的兄弟目录或越界符号链接。
@@ -128,11 +136,9 @@ curl -fsS http://127.0.0.1:10761/healthz
 
 ### 4. 可选：本地备份资产 Worker profile（非 GA）
 
-仓库根 Compose 提供 `asset-worker` 可选 profile，用于在本机从源码构建和验证 parser Worker 与独立 updater。该能力当前**不是 GA**，没有稳定公共 Worker 镜像，也不会发布到 Docker Hub 或 GitHub Release。它使用本地镜像名 `xirang-asset-worker:${ASSET_WORKER_IMAGE_TAG:-local}`；官方 Core 仍是 `linnea7171/xirang:${IMAGE_TAG:-latest}`，公开端口仍只有 `10761`。
+仓库根 Compose 还提供 `asset-worker` 可选 profile，供本机从源码构建和验证独立 parser Worker 与 updater；这条路径非 GA，没有稳定公共 Worker 镜像。它使用本地镜像名 `xirang-asset-worker:${ASSET_WORKER_IMAGE_TAG:-local}`；普通 `docker compose up -d` 不启动这些服务，官方镜像中的内置 Worker 不依赖该 profile。公开端口仍只有 `10761`。
 
-普通 `docker compose up -d` 不会启动 profile 服务；在备份资产启用门禁和各自授权满足时，Catalog、元数据搜索、Content Broker、workspace、原生预览和下载可继续工作。未部署 Worker、没有 active verified bundle 或 capability 不匹配时，增强处理显示 `not_deployed`/`unsupported`，不会仅因此制造备份失败或告警。
-
-共享运行时包补丁会改变 Core/Worker 的生产工具链指纹。升级此类补丁时同时重建同源 Core 与可选 Worker，并重新生成匹配当前源码和架构的运行时闭包及签名运行包；不得复用旧指纹的运行包或绕过就绪检查。包版本不通过 `.env` 覆盖，维护步骤见[镜像构建依赖](maintainers/automation.md#镜像构建依赖)。
+以下签名包、独立进程和运维步骤只适用于该可选 profile。共享运行时包补丁会改变 Core/Worker 的生产工具链指纹；使用该 profile 时须同时重建同源 Core 与可选 Worker，并重新生成匹配当前源码和架构的运行时闭包及签名运行包，不得复用旧指纹或绕过就绪检查。包版本不通过 `.env` 覆盖，维护步骤见[镜像构建依赖](maintainers/automation.md#镜像构建依赖)。
 
 源码构建从固定 digest 的保留基础镜像与完整 APK 输入安装依赖，APK 安装步骤禁网，
 不需要部署者维护 Alpine 软件源。首次接入使 Worker 工具链身份推进到 v3：升级时
@@ -150,7 +156,7 @@ Python 安全补丁将 Worker 的 `pyc`、`python3`、`python3-pyc` 与
 或迁移；配套回退会恢复旧 Python 漏洞风险，且仍受同版本稳定身份密钥和 Portable V2
 的恢复限制约束。
 
-Go 1.27.4 与 libxslt 安全更新要求重建并替换 Core 和 supercronic；若使用 Worker，
+Go 1.27.4 与 libxslt 安全更新要求重建并替换 Core 和 supercronic；使用此可选 profile 时，
 还须暂停 backfill、排空旧处理，并从同一源码配套重建并切换 Worker、Core、匹配架构的
 最终 closure 和授权签名 bundle／proof。Core 直接固定 `libxslt=1.1.43-r4`，Worker 通过
 实际传递依赖获得 r4；工具链与 pipeline 指纹随真实输入更新，不能复用旧制品或仅重启
@@ -158,7 +164,7 @@ Go 1.27.4 与 libxslt 安全更新要求重建并替换 Core 和 supercronic；�
 libxslt 漏洞风险。此更新无新增 API、配置或数据库迁移；既有降级限制仍适用。CI 的临时
 签名材料不是生产授权制品，输入采集成功也不代表公开发行或生产部署已完成。
 
-受管 Recovery 不属于上述无 Worker 可用承诺：当前实现启用它时要求 Processing 已就绪且具备恶意软件证据服务，本机与远程 Worker 均关闭时不满足准入。旧版普通任务恢复仍按各执行器的证据和授权要求处理，不能代替受管恢复的安全检查。部署前须按[处理与导出合同](spec/domains/backup-processing-export.md)核验实际需要的恢复路径。
+受管 Recovery 要求 Processing 就绪并具备恶意软件证据服务；内置 Worker 可提供该处理路径，未通过沙箱或证据检查时不能准入。旧版普通任务恢复仍按各执行器的证据和授权要求处理，不能代替受管恢复的安全检查。部署前须按[处理与导出合同](spec/domains/backup-processing-export.md)核验实际需要的恢复路径。
 
 Profile 固定使用以下本地身份和权限合同：
 
@@ -203,7 +209,7 @@ sudo chmod 0555 asset-worker-inbox
 sudo chmod 0440 asset-worker-updater-trust.json
 ```
 
-在 `.env` 中显式启用全局 feature、本机 UDS 和独立 updater，并让加密 Derived / Export Store 使用 Compose 提供的专用 volume 与默认路径。`BACKUP_ASSETS_ENABLED=true` 仍须通过就绪门禁：全新安装在库存盘点、导出根和密钥域就绪后即可启用；已有安装还须管理员确认当前库存摘要。CodeDefault 与官方 `.env.deploy` 仍是 `false`。`/data`、`/backup` 和 `/logs` 及其子路径会被 private-runtime guard 拒绝，不能用作 Derived 或 Export Store。Settings 数据库覆盖优先于环境变量；若已有同名 DB override，必须在设置界面同步更新或删除旧覆盖值：
+在 `.env` 中显式启用全局 feature、本机 UDS 和独立 updater，并让加密 Derived / Export Store 使用 Compose 提供的专用 volume 与路径。`BACKUP_ASSETS_ENABLED=true` 仍须通过就绪门禁：全新安装在库存盘点、导出根和密钥域就绪后即可启用；已有安装还须管理员确认当前库存摘要。该全局开关的 CodeDefault 与官方 `.env.deploy` 仍是 `false`。一般不能将 `/data`、`/backup` 和 `/logs` 及其子路径用作 Derived 或 Export Store；官方内置路径仅允许各角色对应的 `/data/.xirang-asset-runtime/derived` 或 `/data/.xirang-asset-runtime/export`，仍须通过私有存储校验。Settings 数据库覆盖优先于环境变量；若已有同名 DB override，必须在设置界面同步更新或删除旧覆盖值：
 
 ```env
 BACKUP_ASSETS_ENABLED=true
@@ -223,7 +229,7 @@ ASSET_WORKER_UPDATER_TRUST_FILE=./asset-worker-updater-trust.json
 
 仓库 profile 固定为 offline-only，并给 Worker 与 updater 都设置 `network_mode: none`。不要在该 profile 中启用 online updater；在线模式需要独立的 allowlist proxy/firewall、隔离网络和凭据 secret 合同，当前仓库 Compose 不提供这条部署路径。
 
-Worker 的 job workspace 是敏感 `tmpfs`。仓库 Compose 已把 parser/updater 的 `memswap_limit` 设为与各自 `mem_limit` 相同，使这两个容器不能使用 swap；部署前仍应确认宿主 swap 已关闭，或只使用经过审计的全盘加密 swap。若改用 `docker run` 或外部编排，必须保留同等的 no-swap、memory、PID、read-only、no-network、seccomp 与 `noexec,nosuid,nodev` tmpfs 限制。
+此独立 profile 的 Worker job workspace 是敏感 `tmpfs`。仓库 Compose 已把 parser/updater 的 `memswap_limit` 设为与各自 `mem_limit` 相同，使这两个容器不能使用 swap；部署前仍应确认宿主 swap 已关闭，或只使用经过审计的全盘加密 swap。若改用 `docker run` 或外部编排，必须保留同等的 no-swap、memory、PID、read-only、no-network、seccomp 与 `noexec,nosuid,nodev` tmpfs 限制。此规则不改变内置 Worker 的宿主 swap 策略。
 
 本地构建并启动：
 
@@ -303,7 +309,7 @@ DB_DSN=postgresql://user:pass@host:5432/xirang?sslmode=require
 
    Nginx／PCRE2 等镜像内依赖的安全修复要求拉取修复后的完整镜像并重建容器；只更新应用文件或宿主机软件包不会替换容器中的漏洞版本。回退旧镜像也会恢复其中的旧依赖，须重新评估对应漏洞风险。
 
-   Go 1.27.2 安全补丁须同源重建 Core、Worker 与 supercronic，并重新生成匹配架构的 Worker 闭包、签名运行包及证明；旧工具链指纹产物不能复用。Core 同时将镜像中 TIFF 4.7.1-r0 替换为直接锁定的 4.7.2-r0，修复 CVE-2026-4775。
+   Go 1.27.2 安全补丁的制品须同源重建 Core、Worker 与 supercronic，并重新生成匹配架构的 Worker 闭包、签名运行包及证明；旧工具链指纹产物不能复用。独立 profile 的使用者须配套更新其签名制品，官方内置路径随镜像更新。Core 同时将镜像中 TIFF 4.7.1-r0 替换为直接锁定的 4.7.2-r0，修复 CVE-2026-4775。
 
    Go 1.27.3 继续要求上述同源重建与 Worker 制品更新，修复 GO-2026-6809（CVE-2026-111943）中已不可信中间证书的验证风险；仅更新宿主 Go 不会修补运行中的二进制。新版拒绝相关证书时，应修复证书链，不得关闭验证；回退旧镜像会恢复漏洞。该补丁无新增数据库迁移，不代表生产已升级。
 

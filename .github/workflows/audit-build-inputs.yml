@@ -36,6 +36,11 @@ jobs:
       - name: Verify committed input contract
         run: python3 scripts/build-inputs.py verify --lock deploy/build-inputs/lock.json
 
+      - name: Detect retained ClamAV builder
+        id: clamav
+        run: |
+          python3 -c 'import json, os; lock=json.load(open("deploy/build-inputs/lock.json")); print("present=" + str("clamav-builder" in lock["profiles"]).lower(), file=open(os.environ["GITHUB_OUTPUT"], "a"))'
+
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -69,6 +74,18 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
 
+      - name: Scan ClamAV builder inputs
+        if: steps.clamav.outputs.present == 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/${{ matrix.arch }}
+        with:
+          image-ref: xirang-build-inputs:clamav-builder-${{ matrix.arch }}
+          format: table
+          exit-code: '1'
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+
       - name: Scan Core runtime inputs
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
@@ -97,7 +114,7 @@ jobs:
             echo '### Preserved input audit: linux/${{ matrix.arch }}'
             echo '- Committed source: `${{ github.sha }}`'
             echo '- Public retained bases and complete APK inputs were retrieved successfully.'
-            echo '- All four APK transactions replayed with package network access disabled.'
+            echo '- All locked APK transactions replayed with package network access disabled.'
             echo '- Current HIGH/CRITICAL vulnerability gates passed for installed dependency images.'
             echo '- A new vulnerability requires a reviewed input refresh and full product CI.'
           } >> "$GITHUB_STEP_SUMMARY"

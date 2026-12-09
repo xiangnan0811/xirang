@@ -1,0 +1,1289 @@
+--- a/libclamav/hfsplus.c
++++ b/libclamav/hfsplus.c
+@@ -36,6 +36,7 @@
+ #include "hfsplus.h"
+ #include "scanners.h"
+ #include "entconv.h"
++#include "xirang_scratch.h"
+ 
+ #define DECMPFS_HEADER_MAGIC 0x636d7066
+ #define DECMPFS_HEADER_MAGIC_LE 0x66706d63
+@@ -51,7 +52,7 @@
+ static cl_error_t hfsplus_readheader(cli_ctx *, hfsPlusVolumeHeader *, hfsNodeDescriptor *,
+                                      hfsHeaderRecord *, int, const char *);
+ static cl_error_t hfsplus_scanfile(cli_ctx *, hfsPlusVolumeHeader *, hfsHeaderRecord *,
+-                                   hfsPlusForkData *, const char *, char **, char *);
++                                   hfsPlusForkData *, int *, char *);
+ static cl_error_t hfsplus_validate_catalog(cli_ctx *, hfsPlusVolumeHeader *, hfsHeaderRecord *);
+ static cl_error_t hfsplus_fetch_node(cli_ctx *, hfsPlusVolumeHeader *, hfsHeaderRecord *,
+                                      hfsHeaderRecord *, hfsPlusForkData *, uint32_t, uint8_t *,
+@@ -301,28 +302,25 @@
+ /**
+  * @brief Read and dump a file for scanning.
+  *
+- * If the filename pointer is provided, the file name will be set and the
+- * resulting file will __NOT__ be scanned. The returned pointer must be freed
+- * by the caller. If the pointer is NULL, the file will be scanned and,
+- * depending on the --leave-temps value, deleted or not.
++ * If resource_fd is provided, ownership of the extracted descriptor is
++ * transferred to the caller; otherwise the extracted fork is scanned here.
+  *
+  * @param ctx           The current scan context
+  * @param volHeader     Volume header
+  * @param extHeader     Extent overflow file header
+  * @param fork          Fork Data
+- * @param dirname       Temp directory name
+- * @param[out] filename (optional) temp file name
++ * @param[out] resource_fd (optional) extracted resource descriptor
+  * @param orig_filename (optional) Original filename
+  * @return cl_error_t
+  */
+ static cl_error_t hfsplus_scanfile(cli_ctx *ctx, hfsPlusVolumeHeader *volHeader, hfsHeaderRecord *extHeader,
+-                                   hfsPlusForkData *fork, const char *dirname, char **filename, char *orig_filename)
++                                   hfsPlusForkData *fork, int *resource_fd, char *orig_filename)
+ {
+     cl_error_t status = CL_SUCCESS;
+     hfsPlusExtentDescriptor *currExt;
+     const uint8_t *mPtr = NULL;
+-    char *tmpname       = NULL;
+-    int ofd             = -1;
++    cli_anon_scratch scratch = { .fd = -1 };
++    int ofd = -1;
+     uint64_t targetSize;
+     uint32_t outputBlocks = 0;
+     uint8_t ext;
+@@ -350,12 +348,12 @@
+     }
+ 
+     /* open file */
+-    status = cli_gentempfd(dirname, &tmpname, &ofd);
++    status = cli_anon_scratch_create(&scratch, "hfsplus-fork");
+     if (status != CL_SUCCESS) {
+         cli_dbgmsg("hfsplus_scanfile: Cannot generate temporary file.\n");
+         goto done;
+     }
+-    cli_dbgmsg("hfsplus_scanfile: Extracting to %s\n", tmpname);
++    ofd = scratch.fd;
+ 
+     ext = 0;
+     /* Dump file, extent by extent */
+@@ -441,38 +439,27 @@
+         ext++;
+     } while (status == CL_SUCCESS);
+ 
+-    /* Now that we're done, ...
+-     *  A) if filename output param is provided, just pass back the filename.
+-     *  B) otherwise scan the file.
+-     */
+-    if (filename) {
+-        *filename = tmpname;
+-
+-    } else {
+-        status = cli_magic_scan_desc(ofd, tmpname, ctx, orig_filename, LAYER_ATTRIBUTES_NONE);
+-        if (status != CL_SUCCESS) {
++    if (targetSize != 0) {
++        status = CL_EFORMAT;
++        goto done;
++    }
++    if (resource_fd) {
++        if (lseek(ofd, 0, SEEK_SET) == (off_t)-1) {
++            status = CL_ESEEK;
+             goto done;
+         }
+-
+-        /* TODO: Scan overlay if outputBlocks >= fork->totalBlocks ? */
++        *resource_fd = ofd;
++        scratch.fd = -1;
++    } else {
++        status = cli_magic_scan_desc(ofd, scratch.path, ctx, orig_filename, LAYER_ATTRIBUTES_NONE);
+     }
+ 
+ done:
++    if (status != CL_SUCCESS && status != CL_VIRUS && status != CL_BREAK)
++        cli_xirang_incomplete(ctx, status);
++    if (scratch.fd >= 0)
++        cli_anon_scratch_close(&scratch);
+ 
+-    if (ofd >= 0) {
+-        close(ofd);
+-    }
+-    if ((NULL == filename) ||     // output param not provided, which means we should clean up the temp file,
+-        (status != CL_SUCCESS)) { // or we failed, so we should clean up the temp file.
+-
+-        if (tmpname) {
+-            if (!ctx->engine->keeptmp) {
+-                (void)cli_unlink(tmpname);
+-            }
+-            free(tmpname);
+-        }
+-    }
+-
+     return status;
+ }
+ 
+@@ -932,16 +919,16 @@
+     uint16_t recordStart, nextDist, nextStart;
+     uint8_t *nodeBuf                = NULL;
+     const uint8_t COMPRESSED_ATTR[] = {0, 'c', 0, 'o', 0, 'm', 0, '.', 0, 'a', 0, 'p', 0, 'p', 0, 'l', 0, 'e', 0, '.', 0, 'd', 0, 'e', 0, 'c', 0, 'm', 0, 'p', 0, 'f', 0, 's'};
+-    char *tmpname                   = NULL;
+-    uint8_t *uncompressed           = NULL;
+-    char *resourceFile              = NULL;
+-    int ifd                         = -1;
+-    int ofd                         = -1;
++    cli_anon_scratch scratch = { .fd = -1 };
++    uint8_t *uncompressed = NULL;
++    int ifd = -1;
++    int ofd = -1;
+     char *name_utf8                 = NULL;
+     size_t name_utf8_size           = 0;
+     bool extracted_file             = false;
+ 
+     hfsPlusResourceBlockTable *table = NULL;
++    UNUSEDPARAM(dirname);
+ 
+     nodeLimit = MIN(catHeader->totalNodes, HFSPLUS_NODE_LIMIT);
+     thisNode  = catHeader->firstLeafNode;
+@@ -1072,8 +1059,9 @@
+                 forkdata_to_host(&(fileRec.resourceFork));
+                 forkdata_print("resource fork:", &(fileRec.resourceFork));
+ 
+-                if (hfsplus_check_attribute(ctx, volHeader, attrHeader, fileRec.fileID, COMPRESSED_ATTR, sizeof(COMPRESSED_ATTR), &compressed, attribute, &attributeSize) != CL_SUCCESS) {
+-                    cli_dbgmsg("hfsplus_walk_catalog: Failed to check compressed attribute, assuming no compression\n");
++                if (attrHeader && (status = hfsplus_check_attribute(ctx, volHeader, attrHeader, fileRec.fileID, COMPRESSED_ATTR, sizeof(COMPRESSED_ATTR), &compressed, attribute, &attributeSize)) != CL_SUCCESS) {
++                    cli_dbgmsg("hfsplus_walk_catalog: Failed to check compressed attribute\n");
++                    goto done;
+                 }
+ 
+                 if (compressed) {
+@@ -1102,12 +1090,13 @@
+                         goto done;
+                     }
+ 
+-                    /* open file */
+-                    status = cli_gentempfd(dirname, &tmpname, &ofd);
++                    extracted_file = false;
++                    status = cli_anon_scratch_create(&scratch, "hfsplus-compressed");
+                     if (status != CL_SUCCESS) {
+                         cli_dbgmsg("hfsplus_walk_catalog: Cannot generate temporary file.\n");
+                         goto done;
+                     }
++                    ofd = scratch.fd;
+ 
+                     cli_dbgmsg("Found compressed file type %u size %" PRIu64 "\n", header.compressionType, header.fileSize);
+                     switch (header.compressionType) {
+@@ -1127,6 +1116,7 @@
+                                 }
+ 
+                                 written = cli_writen(ofd, &attribute[sizeof(header) + 1], header.fileSize);
++                                extracted_file = true;
+                             } else {
+                                 z_stream stream;
+                                 int z_ret;
+@@ -1174,8 +1164,15 @@
+                                 }
+ 
+                                 z_ret = inflate(&stream, Z_NO_FLUSH);
+-                                if (z_ret != Z_OK && z_ret != Z_STREAM_END) {
++                                if (z_ret == Z_OK && stream.avail_out == 0) {
++                                    uint8_t extra;
++                                    stream.next_out = &extra;
++                                    stream.avail_out = 1;
++                                    z_ret = inflate(&stream, Z_NO_FLUSH);
++                                }
++                                if (z_ret != Z_STREAM_END || stream.total_out != header.fileSize) {
+                                     cli_dbgmsg("hfsplus_walk_catalog: inflateSync failed to extract compressed stream (%d)\n", z_ret);
++                                    inflateEnd(&stream);
+                                     status = CL_EFORMAT;
+                                     goto done;
+                                 }
+@@ -1219,21 +1216,15 @@
+                                 goto done;
+                             }
+ 
+-                            if ((status = hfsplus_scanfile(ctx, volHeader, extHeader, &(fileRec.resourceFork), dirname, &resourceFile, name_utf8)) != CL_SUCCESS) {
++                            if ((status = hfsplus_scanfile(ctx, volHeader, extHeader, &(fileRec.resourceFork), &ifd, name_utf8)) != CL_SUCCESS) {
+                                 cli_dbgmsg("hfsplus_walk_catalog: Error while extracting the resource fork\n");
+                                 goto done;
+                             }
+ 
+-                            if (NULL == resourceFile) {
++                            if (ifd < 0) {
+                                 cli_dbgmsg("hfsplus_walk_catalog: Error: hfsplus_scanfile returned no resource file\n");
+                                 status = CL_EFORMAT;
+                                 goto done;
+-                            }
+-
+-                            if (-1 == (ifd = safe_open(resourceFile, O_RDONLY | O_BINARY))) {
+-                                cli_dbgmsg("hfsplus_walk_catalog: Failed to open temporary file %s\n", resourceFile);
+-                                status = CL_EOPEN;
+-                                goto done;
+                             } else {
+                                 size_t resourceLen;
+                                 if (CL_SUCCESS != (status = hfsplus_seek_to_cmpf_resource(ifd, &resourceLen))) {
+@@ -1344,14 +1335,16 @@
+                                                 streamBeginning = 0;
+                                             }
+ 
+-                                            if (Z_OK != (z_ret = inflateEnd(&stream))) {
++                                            if (streamCompressed && Z_OK != (z_ret = inflateEnd(&stream))) {
+                                                 cli_dbgmsg("hfsplus_walk_catalog: inflateEnd failed (%d)\n", z_ret);
+                                                 status = CL_EFORMAT;
+                                                 goto done;
+                                             }
+                                         }
+ 
+-                                        cli_dbgmsg("hfsplus_walk_catalog: Extracted compressed file from resource fork to %s (size %zu)\n", tmpname, written);
++                                        cli_dbgmsg("hfsplus_walk_catalog: Extracted compressed file from resource fork (size %zu)\n", written);
++                                        if (written != header.fileSize)
++                                            status = CL_EFORMAT;
+ 
+                                         if (table) {
+                                             free(table);
+@@ -1361,54 +1354,32 @@
+                                 }
+                             }
+ 
+-                            if (!ctx->engine->keeptmp) {
+-                                if (cli_unlink(resourceFile)) {
+-                                    status = CL_EUNLINK;
+-                                    goto done;
+-                                }
+-                            }
+-                            free(resourceFile);
+-                            resourceFile = NULL;
++                            close(ifd);
++                            ifd = -1;
++                            if (status != CL_SUCCESS)
++                                goto done;
+ 
+                             cli_dbgmsg("hfsplus_walk_catalog: Resource compression not implemented\n");
+                             break;
+                         }
+                         default:
+                             cli_dbgmsg("hfsplus_walk_catalog: Unknown compression type %u\n", header.compressionType);
+-                            break;
++                            status = CL_EFORMAT;
++                            goto done;
+                     }
+ 
+-                    if (tmpname) {
+-                        if (extracted_file) {
+-                            cli_dbgmsg("hfsplus_walk_catalog: Extracted to %s\n", tmpname);
+-
+-                            /* Scan the extracted file */
+-                            status = cli_magic_scan_desc(ofd, tmpname, ctx, name_utf8, LAYER_ATTRIBUTES_NONE);
+-                            if (status != CL_SUCCESS) {
+-                                goto done;
+-                            }
+-                        }
+-
+-                        if (!ctx->engine->keeptmp) {
+-                            if (cli_unlink(tmpname)) {
+-                                status = CL_EUNLINK;
+-                                goto done;
+-                            }
+-                        }
+-
+-                        free(tmpname);
+-                        tmpname = NULL;
++                    if (extracted_file) {
++                        status = cli_magic_scan_desc(ofd, scratch.path, ctx, name_utf8, LAYER_ATTRIBUTES_NONE);
++                        if (status != CL_SUCCESS)
++                            goto done;
+                     }
+-
+-                    if (ofd >= 0) {
+-                        close(ofd);
+-                        ofd = -1;
+-                    }
++                    cli_anon_scratch_close(&scratch);
++                    ofd = -1;
+                 }
+ 
+                 /* Scan data fork */
+                 if (fileRec.dataFork.logicalSize) {
+-                    status = hfsplus_scanfile(ctx, volHeader, extHeader, &(fileRec.dataFork), dirname, NULL, name_utf8);
++                    status = hfsplus_scanfile(ctx, volHeader, extHeader, &(fileRec.dataFork), NULL, name_utf8);
+                     if (status != CL_SUCCESS) {
+                         cli_dbgmsg("hfsplus_walk_catalog: data fork retcode %d\n", status);
+                         goto done;
+@@ -1416,7 +1387,7 @@
+                 }
+                 /* Scan resource fork */
+                 if (fileRec.resourceFork.logicalSize) {
+-                    status = hfsplus_scanfile(ctx, volHeader, extHeader, &(fileRec.resourceFork), dirname, NULL, name_utf8);
++                    status = hfsplus_scanfile(ctx, volHeader, extHeader, &(fileRec.resourceFork), NULL, name_utf8);
+                     if (status != CL_SUCCESS) {
+                         cli_dbgmsg("hfsplus_walk_catalog: resource fork retcode %d", status);
+                         goto done;
+@@ -1450,24 +1421,10 @@
+     if (-1 != ifd) {
+         close(ifd);
+     }
+-    if (-1 != ofd) {
+-        close(ofd);
+-    }
+-    if (NULL != resourceFile) {
+-        if (!ctx->engine->keeptmp) {
+-            (void)cli_unlink(resourceFile);
+-        }
+-        free(resourceFile);
+-    }
+-    if (NULL != tmpname) {
+-        if (!ctx->engine->keeptmp) {
+-            if (cli_unlink(tmpname)) {
+-                status = CL_EUNLINK;
+-                goto done;
+-            }
+-        }
+-        free(tmpname);
+-    }
++    if (scratch.fd >= 0)
++        cli_anon_scratch_close(&scratch);
++    if (status != CL_SUCCESS && status != CL_VIRUS && status != CL_BREAK)
++        cli_xirang_incomplete(ctx, status);
+     if (NULL != nodeBuf) {
+         free(nodeBuf);
+     }
+@@ -1486,7 +1443,6 @@
+ {
+     cl_error_t status = CL_SUCCESS;
+     cl_error_t ret;
+-    char *targetdir                = NULL;
+     hfsPlusVolumeHeader *volHeader = NULL;
+     hfsNodeDescriptor catFileDesc;
+     hfsHeaderRecord catFileHeader;
+@@ -1538,23 +1494,7 @@
+         hasAttributesFileHeader = 0;
+     }
+ 
+-    /* Create temp folder for contents */
+-    if (!(targetdir = cli_gentemp_with_prefix(ctx->sub_tmpdir, "hfsplus-tmp"))) {
+-        cli_errmsg("cli_scanhfsplus: cli_gentemp failed\n");
+-        status = CL_ETMPDIR;
+-        goto done;
+-    }
+-    if (mkdir(targetdir, 0700)) {
+-        cli_errmsg("cli_scanhfsplus: Cannot create temporary directory %s\n", targetdir);
+-        status = CL_ETMPDIR;
+-        goto done;
+-    }
+-    cli_dbgmsg("cli_scanhfsplus: Extracting into %s\n", targetdir);
+ 
+-    /* Can build and scan catalog file if we want ***
+-    ret = hfsplus_scanfile(ctx, volHeader, &extentFileHeader, &(volHeader->catalogFile), targetdir);
+-     */
+-
+     status = hfsplus_validate_catalog(ctx, volHeader, &catFileHeader);
+     if (status == CL_SUCCESS) {
+         cli_dbgmsg("cli_scanhfsplus: validation successful\n");
+@@ -1564,19 +1504,12 @@
+     }
+ 
+     /* Walk through catalog to identify files to scan */
+-    status = hfsplus_walk_catalog(ctx, volHeader, &catFileHeader, &extentFileHeader, hasAttributesFileHeader ? &attributesFileHeader : NULL, targetdir);
++    status = hfsplus_walk_catalog(ctx, volHeader, &catFileHeader, &extentFileHeader, hasAttributesFileHeader ? &attributesFileHeader : NULL, NULL);
+     if (status != CL_SUCCESS) {
+         goto done;
+     }
+ 
+ done:
+-    if (NULL != targetdir) {
+-        /* Clean up extracted content, if needed */
+-        if (!ctx->engine->keeptmp) {
+-            (void)cli_rmdirs(targetdir);
+-        }
+-        free(targetdir);
+-    }
+     if (NULL != volHeader) {
+         free(volHeader);
+     }
+--- a/libclamav/dmg.c
++++ b/libclamav/dmg.c
+@@ -50,6 +50,7 @@
+ #include "scanners.h"
+ #include "sf_base64decode.h"
+ #include "adc.h"
++#include "xirang_scratch.h"
+ 
+ /* #define DEBUG_DMG_PARSE */
+ /* #define DEBUG_DMG_BZIP */
+@@ -78,19 +79,17 @@
+     DMG_MAX_STATE               = 8
+ };
+ 
+-static int dmg_extract_xml(cli_ctx *, char *, struct dmg_koly_block *);
+ static int dmg_decode_mish(cli_ctx *, unsigned int *, xmlChar *, struct dmg_mish_with_stripes *);
+ static int cmp_mish_stripes(const void *stripe_a, const void *stripe_b);
+ static int dmg_track_sectors(uint64_t *, uint8_t *, uint32_t, uint32_t, uint64_t);
+-static int dmg_handle_mish(cli_ctx *, unsigned int, char *, uint64_t, struct dmg_mish_with_stripes *);
++static int dmg_handle_mish(cli_ctx *, unsigned int, uint64_t, struct dmg_mish_with_stripes *);
+ 
+ int cli_scandmg(cli_ctx *ctx)
+ {
+     struct dmg_koly_block hdr;
+-    int ret;
++    int ret, xmlret = 0;
+     size_t maplen, nread;
+     size_t pos = 0;
+-    char *dirname;
+     const char *outdata;
+     unsigned int file                       = 0;
+     struct dmg_mish_with_stripes *mish_list = NULL, *mish_list_tail = NULL;
+@@ -133,49 +132,24 @@
+     hdr.xmlLength = be64_to_host(hdr.xmlLength);
+     if (hdr.xmlLength > (uint64_t)INT_MAX) {
+         cli_dbgmsg("cli_scandmg: The embedded XML is way larger than necessary, and probably corrupt or tampered with.\n");
+-        return CL_EFORMAT;
++        return cli_xirang_incomplete(ctx, CL_EFORMAT);
+     }
+     if ((hdr.xmlOffset > (uint64_t)maplen) || (hdr.xmlLength > (uint64_t)maplen) || (hdr.xmlOffset + hdr.xmlLength) > (uint64_t)maplen) {
+         cli_dbgmsg("cli_scandmg: XML out of range for this file\n");
+-        return CL_EFORMAT;
++        return cli_xirang_incomplete(ctx, CL_EFORMAT);
+     }
+     cli_dbgmsg("cli_scandmg: XML offset %lu len %d\n", (unsigned long)hdr.xmlOffset, (int)hdr.xmlLength);
+     if (hdr.xmlLength == 0) {
+         cli_dbgmsg("cli_scandmg: Embedded XML length is zero.\n");
+-        return CL_EFORMAT;
++        return cli_xirang_incomplete(ctx, CL_EFORMAT);
+     }
+ 
+-    /* Create temp folder for contents */
+-    if (!(dirname = cli_gentemp_with_prefix(ctx->sub_tmpdir, "dmg-tmp"))) {
+-        return CL_ETMPDIR;
+-    }
+-    if (mkdir(dirname, 0700)) {
+-        cli_errmsg("cli_scandmg: Cannot create temporary directory %s\n", dirname);
+-        free(dirname);
+-        return CL_ETMPDIR;
+-    }
+-    cli_dbgmsg("cli_scandmg: Extracting into %s\n", dirname);
+ 
+-    /* Dump XML to tempfile, if needed */
+-    if (ctx->engine->keeptmp && !(ctx->engine->engine_options & ENGINE_OPTIONS_FORCE_TO_DISK)) {
+-        int xret;
+-        xret = dmg_extract_xml(ctx, dirname, &hdr);
+-
+-        if (xret != CL_SUCCESS) {
+-            /* Printed err detail inside dmg_extract_xml */
+-            free(dirname);
+-            return xret;
+-        }
+-    }
+-
+     /* scan XML with cli_magic_scan_nested_fmap_type */
+     ret = cli_magic_scan_nested_fmap_type(ctx->fmap, (size_t)hdr.xmlOffset, (size_t)hdr.xmlLength,
+                                           ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+     if (ret != CL_CLEAN) {
+         cli_dbgmsg("cli_scandmg: retcode from scanning TOC xml: %s\n", cl_strerror(ret));
+-        if (!ctx->engine->keeptmp)
+-            cli_rmdirs(dirname);
+-        free(dirname);
+         return ret;
+     }
+ 
+@@ -183,10 +157,7 @@
+     outdata = fmap_need_off_once_len(ctx->fmap, hdr.xmlOffset, hdr.xmlLength, &nread);
+     if (!outdata || (nread != hdr.xmlLength)) {
+         cli_errmsg("cli_scandmg: Failed getting XML from map, len %d\n", (int)hdr.xmlLength);
+-        if (!ctx->engine->keeptmp)
+-            cli_rmdirs(dirname);
+-        free(dirname);
+-        return CL_EMAP;
++        return cli_xirang_incomplete(ctx, CL_EMAP);
+     }
+ 
+     /* time to walk the tree */
+@@ -199,10 +170,7 @@
+     reader = xmlReaderForMemory(outdata, (int)hdr.xmlLength, "toc.xml", NULL, DMG_XML_PARSE_OPTS);
+     if (!reader) {
+         cli_dbgmsg("cli_scandmg: Failed parsing XML!\n");
+-        if (!ctx->engine->keeptmp)
+-            cli_rmdirs(dirname);
+-        free(dirname);
+-        return CL_EFORMAT;
++        return cli_xirang_incomplete(ctx, CL_EFORMAT);
+     }
+ 
+     stateDepth[DMG_FIND_BASE_PLIST] = -1;
+@@ -210,7 +178,7 @@
+     // May need to check for (xmlTextReaderIsEmptyElement(reader) == 0)
+ 
+     /* Break loop if have return code or reader can't read any more */
+-    while ((ret == CL_CLEAN) && (xmlTextReaderRead(reader) == 1)) {
++    while ((ret == CL_CLEAN) && ((xmlret = xmlTextReaderRead(reader)) == 1)) {
+         xmlReaderTypes nodeType;
+         nodeType = xmlTextReaderNodeType(reader);
+ 
+@@ -275,14 +243,8 @@
+                 }
+                 ret = dmg_decode_mish(ctx, &file, textValue, mish_set);
+                 xmlFree(textValue);
+-                if (ret == CL_EFORMAT) {
+-                    /* Didn't decode, or not a mish block */
+-                    ret = CL_CLEAN;
+-                    free(mish_set);
++                if (ret != CL_CLEAN) {
+                     xmlFree(nodeName);
+-                    continue;
+-                } else if (ret != CL_CLEAN) {
+-                    xmlFree(nodeName);
+                     free(mish_set);
+                     continue;
+                 }
+@@ -418,6 +380,8 @@
+             }
+         }
+     }
++    if (xmlret < 0 && ret == CL_CLEAN)
++        ret = CL_EFORMAT;
+ 
+     xmlFreeTextReader(reader);
+ 
+@@ -425,7 +389,7 @@
+     file = 0;
+     while ((ret == CL_CLEAN) && (mish_list != NULL)) {
+         /* Handle & scan mish block */
+-        ret = dmg_handle_mish(ctx, file++, dirname, hdr.xmlOffset, mish_list);
++        ret = dmg_handle_mish(ctx, file++, hdr.xmlOffset, mish_list);
+         free(mish_list->mish);
+         mish_list_tail = mish_list;
+         mish_list      = mish_list->next;
+@@ -440,9 +404,8 @@
+         mish_list      = mish_list->next;
+         free(mish_list_tail);
+     }
+-    if (!ctx->engine->keeptmp)
+-        cli_rmdirs(dirname);
+-    free(dirname);
++    if (ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
++        cli_xirang_incomplete(ctx, ret);
+     return ret;
+ }
+ 
+@@ -795,9 +758,9 @@
+                     size_so_far += written;
+                     strm.next_out  = (Bytef *)obuf;
+                     strm.avail_out = sizeof(obuf);
+-                    if (zstat == Z_STREAM_END)
+-                        break;
+                 }
++                if (zstat == Z_STREAM_END)
++                    break;
+                 if (strm.msg)
+                     cli_dbgmsg("dmg_stripe_inflate: after writing " STDu64 " bytes, "
+                                "got error \"%s\" inflating stripe " STDu32 "\n",
+@@ -813,7 +776,7 @@
+     }
+ 
+     if (strm.avail_out != sizeof(obuf)) {
+-        if (cli_writen(fd, obuf, sizeof(obuf) - strm.avail_out) == (size_t)-1) {
++        if (cli_writen(fd, obuf, sizeof(obuf) - strm.avail_out) != sizeof(obuf) - strm.avail_out) {
+             cli_errmsg("dmg_stripe_inflate: failed write to output file\n");
+             inflateEnd(&strm);
+             return CL_EWRITE;
+@@ -821,7 +784,7 @@
+     }
+ 
+     inflateEnd(&strm);
+-    return CL_CLEAN;
++    return zstat == Z_STREAM_END ? CL_CLEAN : CL_EFORMAT;
+ }
+ 
+ /* Stripe handling: bzip block (type 0x80000006) */
+@@ -934,6 +897,8 @@
+             strm.avail_out = sizeof(obuf);
+         }
+     } while ((rc == BZ_OK) && (len > 0));
++    if (ret == CL_CLEAN && rc != BZ_STREAM_END)
++        ret = CL_EFORMAT;
+ 
+     BZ2_bzDecompressEnd(&strm);
+ 
+@@ -946,7 +911,7 @@
+ }
+ 
+ /* Given mish data, reconstruct the partition details */
+-static int dmg_handle_mish(cli_ctx *ctx, unsigned int mishblocknum, char *dir,
++static int dmg_handle_mish(cli_ctx *ctx, unsigned int mishblocknum,
+                            uint64_t xmlOffset, struct dmg_mish_with_stripes *mish_set)
+ {
+     struct dmg_block_data *blocklist = mish_set->stripes;
+@@ -955,7 +920,7 @@
+     unsigned long projected_size;
+     int ret        = CL_CLEAN, ofd;
+     uint8_t sorted = 1, writeable_data = 0;
+-    char outfile[PATH_MAX + 1];
++    cli_anon_scratch scratch;
+ 
+     /* First loop, fix endian-ness and check if already sorted */
+     for (i = 0; i < mish_set->mish->blockDataCount; i++) {
+@@ -996,7 +961,7 @@
+     } else if (totalSectors > (ULONG_MAX / DMG_SECTOR_SIZE)) {
+         /* cli_checklimits only takes unsigned long for now */
+         cli_warnmsg("dmg_handle_mish: mish block %u too big to handle (for now)", mishblocknum);
+-        return CL_CLEAN;
++        return CL_EFORMAT;
+     }
+     projected_size = (unsigned long)(totalSectors * DMG_SECTOR_SIZE);
+     ret            = cli_checklimits("cli_scandmg", ctx, projected_size, 0, 0);
+@@ -1006,17 +971,11 @@
+         return ret;
+     }
+ 
+-    /* Prepare for file */
+-    snprintf(outfile, sizeof(outfile) - 1, "%s" PATHSEP "dmg%02u", dir, mishblocknum);
+-    outfile[sizeof(outfile) - 1] = '\0';
+-    ofd                          = open(outfile, O_RDWR | O_CREAT | O_EXCL | O_TRUNC | O_BINARY, 0600);
+-    if (ofd < 0) {
+-        char err[128];
+-        cli_errmsg("cli_scandmg: Can't create temporary file %s: %s\n",
+-                   outfile, cli_strerror(errno, err, sizeof(err)));
+-        return CL_ETMPFILE;
+-    }
+-    cli_dbgmsg("dmg_handle_mish: extracting block %u to %s\n", mishblocknum, outfile);
++    ret = cli_anon_scratch_create(&scratch, "dmg-partition");
++    if (ret != CL_SUCCESS)
++        return ret;
++    ofd = scratch.fd;
++    cli_dbgmsg("dmg_handle_mish: extracting block %u to %s\n", mishblocknum, scratch.path);
+ 
+     /* Push data, stripe by stripe */
+     for (i = 0; i < mish_set->mish->blockDataCount && ret == CL_CLEAN; i++) {
+@@ -1048,54 +1007,10 @@
+     /* If okay so far, scan rebuilt partition */
+     if (ret == CL_CLEAN) {
+         /* Have to keep partition typing separate */
+-        ret = cli_magic_scan_desc_type(ofd, outfile, ctx, CL_TYPE_PART_ANY, NULL, LAYER_ATTRIBUTES_NONE);
++        ret = cli_magic_scan_desc_type(ofd, scratch.path, ctx, CL_TYPE_PART_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+     }
+ 
+-    close(ofd);
+-    if (!ctx->engine->keeptmp)
+-        if (cli_unlink(outfile)) return CL_EUNLINK;
++    cli_anon_scratch_close(&scratch);
+ 
+     return ret;
+ }
+-
+-static int dmg_extract_xml(cli_ctx *ctx, char *dir, struct dmg_koly_block *hdr)
+-{
+-    char *xmlfile;
+-    const char *outdata;
+-    size_t namelen, nread;
+-    int ofd;
+-
+-    /* Prep TOC XML for output */
+-    outdata = fmap_need_off_once_len(ctx->fmap, hdr->xmlOffset, hdr->xmlLength, &nread);
+-    if (!outdata || (nread != hdr->xmlLength)) {
+-        cli_errmsg("cli_scandmg: Failed getting XML from map, len " STDu64 "\n", hdr->xmlLength);
+-        return CL_EMAP;
+-    }
+-
+-    namelen = strlen(dir) + 1 + 7 + 1;
+-    if (!(xmlfile = cli_max_malloc(namelen))) {
+-        return CL_EMEM;
+-    }
+-    snprintf(xmlfile, namelen, "%s" PATHSEP "toc.xml", dir);
+-    cli_dbgmsg("cli_scandmg: Extracting XML as %s\n", xmlfile);
+-
+-    /* Write out TOC XML */
+-    if ((ofd = open(xmlfile, O_CREAT | O_RDWR | O_EXCL | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
+-        char err[128];
+-        cli_errmsg("cli_scandmg: Can't create temporary file %s: %s\n",
+-                   xmlfile, cli_strerror(errno, err, sizeof(err)));
+-        free(xmlfile);
+-        return CL_ETMPFILE;
+-    }
+-
+-    if ((uint64_t)cli_writen(ofd, outdata, (size_t)hdr->xmlLength) != hdr->xmlLength) {
+-        cli_errmsg("cli_scandmg: Not all bytes written!\n");
+-        close(ofd);
+-        free(xmlfile);
+-        return CL_EWRITE;
+-    }
+-
+-    close(ofd);
+-    free(xmlfile);
+-    return CL_SUCCESS;
+-}
+--- a/libclamav/iso9660.c
++++ b/libclamav/iso9660.c
+@@ -28,6 +28,8 @@
+ #include "str.h"
+ #include "entconv.h"
+ #include "hashtab.h"
++#include "xirang_scratch.h"
++#include "others.h"
+ 
+ typedef struct {
+     cli_ctx *ctx;
+@@ -56,15 +58,15 @@
+ 
+ static cl_error_t iso_scan_file(const iso9660_t *iso, unsigned int block, unsigned int len)
+ {
+-    char *tmpf;
+-    int fd         = -1;
+-    cl_error_t ret = CL_SUCCESS;
++    cli_anon_scratch scratch;
++    int fd;
++    cl_error_t ret = cli_anon_scratch_create(&scratch, "iso9660");
+ 
+-    if (cli_gentempfd(iso->ctx->sub_tmpdir, &tmpf, &fd) != CL_SUCCESS) {
+-        return CL_ETMPFILE;
+-    }
++    if (ret != CL_SUCCESS)
++        return cli_xirang_incomplete(iso->ctx, ret);
++    fd = scratch.fd;
+ 
+-    cli_dbgmsg("iso_scan_file: dumping to %s\n", tmpf);
++    cli_dbgmsg("iso_scan_file: dumping to %s\n", scratch.path);
+     while (len) {
+         const void *buf   = needblock(iso, block, 1);
+         unsigned int todo = MIN(len, iso->blocksz);
+@@ -75,7 +77,7 @@
+             break;
+         }
+         if (cli_writen(fd, buf, todo) != todo) {
+-            cli_warnmsg("iso_scan_file: Can't write to file %s\n", tmpf);
++            cli_warnmsg("iso_scan_file: Can't write to file %s\n", scratch.path);
+             ret = CL_EWRITE;
+             break;
+         }
+@@ -84,17 +86,12 @@
+     }
+ 
+     if (!len) {
+-        ret = cli_magic_scan_desc(fd, tmpf, iso->ctx, iso->buf, LAYER_ATTRIBUTES_NONE);
++        ret = cli_magic_scan_desc(fd, scratch.path, iso->ctx, iso->buf, LAYER_ATTRIBUTES_NONE);
+     }
+ 
+-    close(fd);
+-    if (!iso->ctx->engine->keeptmp) {
+-        if (cli_unlink(tmpf)) {
+-            ret = CL_EUNLINK;
+-        }
+-    }
+-
+-    free(tmpf);
++    if (ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
++        cli_xirang_incomplete(iso->ctx, ret);
++    cli_anon_scratch_close(&scratch);
+     return ret;
+ }
+ 
+@@ -149,7 +146,7 @@
+ 
+         dir = dir_orig = needblock(iso, block, 0);
+         if (!dir) {
+-            return CL_SUCCESS;
++            return cli_xirang_incomplete(ctx, CL_EREAD);
+         }
+ 
+         for (dirsz = MIN(iso->blocksz, len);;) {
+@@ -203,8 +200,10 @@
+                 if (dir[25] & 2) {
+                     ret = iso_parse_dir(iso, fileoff, filesz);
+                 } else {
+-                    if (CL_SUCCESS != cli_checklimits("ISO9660", ctx, filesz, 0, 0)) {
++                    if (CL_SUCCESS != (ret = cli_checklimits("ISO9660", ctx, filesz, 0, 0))) {
+                         cli_dbgmsg("iso_parse_dir: Skipping overlimit file\n");
++                        cli_xirang_incomplete(ctx, ret);
++                        ret = CL_SUCCESS;
+                     } else {
+                         ret = iso_scan_file(iso, fileoff, filesz);
+                     }
+--- a/libclamav/xar.c
++++ b/libclamav/xar.c
+@@ -33,31 +33,9 @@
+ #include "scanners.h"
+ #include "inflate64.h"
+ #include "lzma_iface.h"
++#include "xirang_scratch.h"
++#include "others.h"
+ 
+-/*
+-   xar_cleanup_temp_file - cleanup after cli_gentempfd
+-   parameters:
+-     ctx - cli_ctx context pointer
+-     fd  - fd to close
+-     tmpname - name of file to unlink, address of storage to free
+-   returns - CL_SUCCESS or CL_EUNLINK
+- */
+-static int xar_cleanup_temp_file(cli_ctx *ctx, int fd, char *tmpname)
+-{
+-    int rc = CL_SUCCESS;
+-    if (fd > -1)
+-        close(fd);
+-    if (tmpname != NULL) {
+-        if (!ctx->engine->keeptmp) {
+-            if (cli_unlink(tmpname)) {
+-                cli_dbgmsg("cli_scanxar: error unlinking tmpfile %s\n", tmpname);
+-                rc = CL_EUNLINK;
+-            }
+-        }
+-        free(tmpname);
+-    }
+-    return rc;
+-}
+ 
+ /*
+    xar_get_numeric_from_xml_element - extract xml element value as numeric
+@@ -260,7 +238,9 @@
+         rc = xmlTextReaderRead(reader);
+     }
+ 
+-    if (gotoffset && gotlength && gotsize) {
++    if (rc < 0) {
++        rc = CL_EFORMAT;
++    } else if (gotoffset && gotlength && gotsize) {
+         rc = CL_SUCCESS;
+     } else if (0 == gotoffset + gotlength + gotsize)
+         rc = CL_BREAK;
+@@ -282,10 +262,9 @@
+ */
+ static int xar_scan_subdocuments(xmlTextReaderPtr reader, cli_ctx *ctx)
+ {
+-    int rc = CL_SUCCESS, subdoc_len, fd;
++    int rc = CL_SUCCESS, subdoc_len;
+     xmlChar *subdoc;
+     const xmlChar *name;
+-    char *tmpname;
+ 
+     while (xmlTextReaderRead(reader) == 1) {
+         name = xmlTextReaderConstLocalName(reader);
+@@ -309,20 +288,6 @@
+             cli_dbgmsg("cli_scanxar: in-memory scan of xml subdocument, len %i.\n", subdoc_len);
+             rc = cli_magic_scan_buff(subdoc, subdoc_len, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+ 
+-            /* make a file to leave if --leave-temps in effect */
+-            if (ctx->engine->keeptmp) {
+-                if ((rc = cli_gentempfd(ctx->sub_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
+-                    cli_dbgmsg("cli_scanxar: Can't create temporary file for subdocument.\n");
+-                } else {
+-                    cli_dbgmsg("cli_scanxar: Writing subdoc to temp file %s.\n", tmpname);
+-                    if (cli_writen(fd, subdoc, subdoc_len) == (size_t)-1) {
+-                        cli_dbgmsg("cli_scanxar: cli_writen error writing subdoc temporary file.\n");
+-                        rc = CL_EWRITE;
+-                    }
+-                    rc      = xar_cleanup_temp_file(ctx, fd, tmpname);
+-                    tmpname = NULL;
+-                }
+-            }
+ 
+             xmlFree(subdoc);
+             if (rc != CL_SUCCESS)
+@@ -421,13 +386,14 @@
+     unsigned int cksum_fails    = 0;
+     unsigned int extract_errors = 0;
+ 
++    cli_anon_scratch scratch = { .fd = -1 };
+     int fd = -1;
+     struct xar_header hdr;
+     fmap_t *map = ctx->fmap;
+     size_t length, offset, size, at;
+     int encoding;
+     z_stream strm;
+-    char *toc, *tmpname = NULL;
++    char *toc;
+     xmlTextReaderPtr reader = NULL;
+     int a_hash, e_hash;
+     unsigned char *a_cksum = NULL, *e_cksum = NULL;
+@@ -467,7 +433,7 @@
+     strm.next_in = (unsigned char *)fmap_need_off_once(ctx->fmap, hdr.size, hdr.toc_length_compressed);
+     if (strm.next_in == NULL) {
+         cli_dbgmsg("cli_scanxar: fmap_need_off_once fails on TOC.\n");
+-        return CL_EREAD;
++        return cli_xirang_incomplete(ctx, CL_EREAD);
+     }
+     strm.avail_in = hdr.toc_length_compressed;
+     toc           = cli_max_malloc(hdr.toc_length_decompressed + 1);
+@@ -517,27 +483,11 @@
+         goto exit_toc;
+     }
+ 
+-    /* make a file to leave if --leave-temps in effect */
+-    if (ctx->engine->keeptmp) {
+-        if ((rc = cli_gentempfd(ctx->sub_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
+-            cli_dbgmsg("cli_scanxar: Can't create temporary file for TOC.\n");
+-            goto exit_toc;
+-        }
+-        if (cli_writen(fd, toc, hdr.toc_length_decompressed) == (size_t)-1) {
+-            cli_dbgmsg("cli_scanxar: cli_writen error writing TOC.\n");
+-            rc = CL_EWRITE;
+-            xar_cleanup_temp_file(ctx, fd, tmpname);
+-            goto exit_toc;
+-        }
+-        rc      = xar_cleanup_temp_file(ctx, fd, tmpname);
+-        tmpname = NULL;
+-        if (rc != CL_SUCCESS)
+-            goto exit_toc;
+-    }
+ 
+     reader = xmlReaderForMemory(toc, hdr.toc_length_decompressed, "noname.xml", NULL, CLAMAV_MIN_XMLREADER_FLAGS);
+     if (reader == NULL) {
+         cli_dbgmsg("cli_scanxar: xmlReaderForMemory error for TOC\n");
++        rc = CL_EFORMAT;
+         goto exit_toc;
+     }
+ 
+@@ -548,8 +498,7 @@
+     }
+ 
+     /* Walk the TOC XML and extract files */
+-    fd      = -1;
+-    tmpname = NULL;
++    fd = -1;
+     while (CL_SUCCESS == (rc = xar_get_toc_data_values(reader, &length, &offset, &size, &encoding,
+                                                        &a_cksum, &a_hash, &e_cksum, &e_hash))) {
+         int do_extract_cksum = 1;
+@@ -557,25 +506,38 @@
+         void *a_sc, *e_sc;
+         void *a_mc, *e_mc;
+         char *expected;
++        cl_error_t limit_status;
++        int stream_end = 0;
++        int limited = 0;
+ 
+         /* clean up temp file from previous loop iteration */
+-        if (fd > -1 && tmpname) {
+-            rc      = xar_cleanup_temp_file(ctx, fd, tmpname);
+-            tmpname = NULL;
+-            if (rc != CL_SUCCESS)
+-                goto exit_reader;
++        if (scratch.fd >= 0) {
++            cli_anon_scratch_close(&scratch);
++            fd = -1;
+         }
+ 
++        if (hdr.size > map->len || hdr.toc_length_compressed > map->len - hdr.size ||
++            offset > map->len - hdr.size - hdr.toc_length_compressed ||
++            length > map->len - hdr.size - hdr.toc_length_compressed - offset) {
++            rc = CL_EREAD;
++            goto exit_tmpfile;
++        }
++        if (encoding == CL_TYPE_7Z && length < LZMA_PROPS_SIZE + 8) {
++            rc = CL_EFORMAT;
++            goto exit_tmpfile;
++        }
+         at = offset + hdr.toc_length_compressed + hdr.size;
+ 
+-        if ((rc = cli_gentempfd(ctx->sub_tmpdir, &tmpname, &fd)) != CL_SUCCESS) {
++        if ((rc = cli_anon_scratch_create(&scratch, "xar-entry")) != CL_SUCCESS) {
+             cli_dbgmsg("cli_scanxar: Can't generate temporary file.\n");
++            cli_xirang_incomplete(ctx, rc);
+             goto exit_reader;
+         }
++        fd = scratch.fd;
+ 
+         cli_dbgmsg("cli_scanxar: decompress into temp file:\n%s, size %zu,\n"
+                    "from xar heap offset %zu length %zu\n",
+-                   tmpname, size, offset, length);
++                   scratch.path, size, offset, length);
+ 
+         a_hash_ctx = xar_hash_init(a_hash, &a_sc, &a_mc);
+         e_hash_ctx = xar_hash_init(e_hash, &e_sc, &e_mc);
+@@ -595,7 +557,7 @@
+                     unsigned long avail_in;
+                     void *next_in;
+                     unsigned int bytes = MIN(map->len - at, map->pgsz);
+-                    bytes              = MIN(length, bytes);
++                    bytes = MIN(offset + hdr.toc_length_compressed + hdr.size + length - at, bytes);
+                     if (!(strm.next_in = next_in = (void *)fmap_need_off_once(map, at, bytes))) {
+                         cli_dbgmsg("cli_scanxar: Can't read %u bytes @ %lu.\n", bytes, (long unsigned)at);
+                         inflateEnd(&strm);
+@@ -622,17 +584,20 @@
+                         if (e_hash_ctx != NULL)
+                             xar_hash_update(e_hash_ctx, buff, bytes, e_hash);
+ 
+-                        if (cli_writen(fd, buff, bytes) == (size_t)-1) {
+-                            cli_dbgmsg("cli_scanxar: cli_writen error file %s.\n", tmpname);
++                        if (cli_writen(fd, buff, bytes) != bytes) {
++                            cli_dbgmsg("cli_scanxar: cli_writen error file %s.\n", scratch.path);
+                             inflateEnd(&strm);
+                             rc = CL_EWRITE;
+                             goto exit_tmpfile;
+                         }
+                         outsize += sizeof(buff) - strm.avail_out;
+-                        if (cli_checklimits("cli_scanxar", ctx, outsize, 0, 0) != CL_CLEAN) {
++                        if ((limit_status = cli_checklimits("cli_scanxar", ctx, outsize, 0, 0)) != CL_CLEAN) {
++                            cli_xirang_incomplete(ctx, limit_status);
++                            limited = 1;
+                             break;
+                         }
+                         if (inf == Z_STREAM_END) {
++                            stream_end = 1;
+                             break;
+                         }
+                     } while (strm.avail_out == 0);
+@@ -643,9 +608,13 @@
+                     avail_in -= strm.avail_in;
+                     if (a_hash_ctx != NULL)
+                         xar_hash_update(a_hash_ctx, next_in, avail_in, a_hash);
++                    if (stream_end)
++                        break;
+                 }
+ 
+                 inflateEnd(&strm);
++                if (rc == CL_SUCCESS && !stream_end && !limited)
++                    cli_xirang_incomplete(ctx, CL_EFORMAT);
+                 break;
+             case CL_TYPE_7Z:
+ #define CLI_LZMA_OBUF_SIZE 1024 * 1024
+@@ -729,6 +698,10 @@
+                     in_remaining -= in_consumed;
+                     at += in_consumed;
+                     avail_out = CLI_LZMA_OBUF_SIZE - lz.avail_out;
++                    if (!in_consumed && !avail_out && lret != LZMA_STREAM_END) {
++                        rc = CL_EFORMAT;
++                        break;
++                    }
+ 
+                     if (avail_out == 0)
+                         cli_dbgmsg("cli_scanxar: cli_LzmaDecode() produces no output for "
+@@ -745,7 +718,7 @@
+                     /*            "consumed %li of %li available compressed bytes.\n", */
+                     /*            avail_out, in_consumed, avail_in); */
+ 
+-                    if (cli_writen(fd, buff, avail_out) == (size_t)-1) {
++                    if (cli_writen(fd, buff, avail_out) != avail_out) {
+                         cli_dbgmsg("cli_scanxar: cli_writen error writing lzma temp file for %llu bytes.\n",
+                                    (long long unsigned)avail_out);
+                         __lzma_wrap_free(NULL, buff);
+@@ -756,7 +729,8 @@
+ 
+                     /* Check file size limitation. */
+                     out_size += avail_out;
+-                    if (cli_checklimits("cli_scanxar", ctx, out_size, 0, 0) != CL_CLEAN) {
++                    if ((limit_status = cli_checklimits("cli_scanxar", ctx, out_size, 0, 0)) != CL_CLEAN) {
++                        cli_xirang_incomplete(ctx, limit_status);
+                         break;
+                     }
+ 
+@@ -776,6 +750,11 @@
+                 {
+                     size_t writelen = MIN(map->len - at, length);
+ 
++                    if (ctx->engine->maxfilesize && writelen > ctx->engine->maxfilesize) {
++                        limit_status = cli_checklimits("cli_scanxar", ctx, writelen, 0, 0);
++                        if (limit_status != CL_SUCCESS)
++                            cli_xirang_incomplete(ctx, limit_status);
++                    }
+                     if (ctx->engine->maxfilesize)
+                         writelen = MIN((size_t)(ctx->engine->maxfilesize), writelen);
+ 
+@@ -791,7 +770,7 @@
+                     if (a_hash_ctx != NULL)
+                         xar_hash_update(a_hash_ctx, blockp, writelen, a_hash);
+ 
+-                    if (cli_writen(fd, blockp, writelen) == (size_t)-1) {
++                    if (cli_writen(fd, blockp, writelen) != writelen) {
+                         cli_dbgmsg("cli_scanxar: cli_writen error %zu bytes @ %zu.\n", writelen, at);
+                         rc = CL_EWRITE;
+                         goto exit_tmpfile;
+@@ -814,6 +793,8 @@
+             cli_dbgmsg("cli_scanxar: extracted-checksum(unarchived-checksum) missing.\n");
+             cksum_fails++;
+         }
++        if (rc != CL_SUCCESS)
++            goto exit_tmpfile;
+ 
+         if (rc == CL_SUCCESS) {
+             if (a_cksum != NULL) {
+@@ -840,7 +821,7 @@
+                 }
+             }
+ 
+-            rc = cli_magic_scan_desc(fd, tmpname, ctx, NULL, LAYER_ATTRIBUTES_NONE); /// TODO: collect file names in xar_get_toc_data_values()
++            rc = cli_magic_scan_desc(fd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE); /// TODO: collect file names in xar_get_toc_data_values()
+             if (rc != CL_SUCCESS) {
+                 goto exit_tmpfile;
+             }
+@@ -857,7 +838,8 @@
+     }
+ 
+ exit_tmpfile:
+-    xar_cleanup_temp_file(ctx, fd, tmpname);
++    if (scratch.fd >= 0)
++        cli_anon_scratch_close(&scratch);
+     if (a_hash_ctx != NULL)
+         xar_hash_final(a_hash_ctx, a_hash_result, a_hash);
+     if (e_hash_ctx != NULL)
+@@ -872,6 +854,8 @@
+     xmlFreeTextReader(reader);
+ 
+ exit_toc:
++    if (rc != CL_SUCCESS && rc != CL_VIRUS && rc != CL_BREAK)
++        cli_xirang_incomplete(ctx, rc);
+     free(toc);
+     if (rc == CL_BREAK)
+         rc = CL_SUCCESS;
+--- a/libclamav/udf.c
++++ b/libclamav/udf.c
+@@ -27,6 +27,8 @@
+ #include "str.h"
+ #include "entconv.h"
+ #include "hashtab.h"
++#include "others.h"
++#include "xirang_scratch.h"
+ 
+ typedef enum {
+     INVALID_DESCRIPTOR                          = 0,
+@@ -56,58 +58,33 @@
+ 
+ static cl_error_t writeWholeFile(cli_ctx *ctx, const char *const fileName, const uint8_t *const data, const size_t dataLen)
+ {
+-    int fd     = -1;
+-    char *tmpf = NULL;
++    cli_anon_scratch scratch = { .fd = -1 };
++    cl_error_t status;
+ 
+-    cl_error_t status = CL_ETMPFILE;
+-
+     if (0 == dataLen || NULL == data) {
+         cli_warnmsg("writeWholeFile: Invalid arguments\n");
+-        status = CL_EARG;
+-        goto done;
++        return CL_EARG;
+     }
+ 
+-    /* Not sure if I care about the name that is actually created. */
+-    if (cli_gentempfd_with_prefix(ctx->sub_tmpdir, fileName, &tmpf, &fd) != CL_SUCCESS) {
+-        cli_warnmsg("writeWholeFile: Can't create temp file\n");
+-        status = CL_ETMPFILE;
+-        goto done;
+-    }
++    status = cli_anon_scratch_create(&scratch, "udf-entry");
++    if (status != CL_SUCCESS)
++        return status;
+ 
+-    if (cli_writen(fd, data, dataLen) != dataLen) {
+-        cli_warnmsg("writeWholeFile: Can't write to file %s\n", tmpf);
++    if (cli_writen(scratch.fd, data, dataLen) != dataLen) {
++        cli_warnmsg("writeWholeFile: Can't write to file %s\n", scratch.path);
+         status = CL_EWRITE;
+-        goto done;
++    } else {
++        status = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, fileName, LAYER_ATTRIBUTES_NONE);
+     }
++    cli_anon_scratch_close(&scratch);
+ 
+-    status = cli_magic_scan_desc(fd, tmpf, ctx, fileName, LAYER_ATTRIBUTES_NONE);
+-
+-done:
+-    if (-1 != fd) {
+-        close(fd);
+-        fd = -1;
+-    }
+-    if (!ctx->engine->keeptmp) {
+-        if (NULL != tmpf) {
+-            if (cli_unlink(tmpf)) {
+-                /* If status is already set to virus or something, that should take priority of the
+-                 * error unlinking the file. */
+-                if (CL_CLEAN == status) {
+-                    status = CL_EUNLINK;
+-                }
+-            }
+-        }
+-    }
+-
+-    CLI_FREE_AND_SET_NULL(tmpf);
+-
+     return status;
+ }
+ 
+ static cl_error_t extractFile(cli_ctx *ctx, PartitionDescriptor *pPartitionDescriptor, LogicalVolumeDescriptor *pLogicalVolumeDescriptor,
+                               void *allocation_descriptor,
+                               size_t allocation_descriptor_len,
+-                              uint16_t icbFlags, FileIdentifierDescriptor *fileIdentifierDescriptor)
++                              uint16_t icbFlags, bool empty_regular, FileIdentifierDescriptor *fileIdentifierDescriptor)
+ {
+     cl_error_t ret                     = CL_EPARSE;
+     uint32_t offset                    = 0;
+@@ -121,7 +98,13 @@
+         ret = CL_SUCCESS;
+         goto done;
+     }
++    /* Empty regular files can have no allocation descriptors at all. */
++    if (empty_regular && allocation_descriptor_len == 0) {
++        ret = CL_SUCCESS;
++        goto done;
++    }
+ 
++
+     switch (icbFlags & 3) {
+         case 0: {
+             if (sizeof(short_ad) != allocation_descriptor_len) {
+@@ -179,10 +162,20 @@
+             cli_warnmsg("extractFile: Unknown descriptor type found.\n");
+             goto done;
+     }
++    /* Descriptor size and any partition reference have already been checked. */
++    if (empty_regular && length == 0) {
++        ret = CL_SUCCESS;
++        goto done;
++    }
++    ret = cli_checklimits("UDF", ctx, length, 0, 0);
++    if (ret != CL_SUCCESS)
++        goto done;
+ 
++
+     contents = (uint8_t *)fmap_need_off(ctx->fmap, offset, length);
+     if (NULL == contents) {
+         cli_warnmsg("extractFile: Unable to get offset referenced in the file.\n");
++        ret = CL_EREAD;
+         goto done;
+     }
+ 
+@@ -195,9 +188,9 @@
+     return ret;
+ }
+ 
+-static bool parseFileEntryDescriptor(cli_ctx *ctx, FileEntryDescriptor *fed, PartitionDescriptor *pPartitionDescriptor, LogicalVolumeDescriptor *pLogicalVolumeDescriptor, FileIdentifierDescriptor *fileIdentifierDescriptor)
++static cl_error_t parseFileEntryDescriptor(cli_ctx *ctx, FileEntryDescriptor *fed, PartitionDescriptor *pPartitionDescriptor, LogicalVolumeDescriptor *pLogicalVolumeDescriptor, FileIdentifierDescriptor *fileIdentifierDescriptor)
+ {
+-    bool ret                    = false;
++    cl_error_t ret              = CL_EPARSE;
+     uint16_t tagId              = getDescriptorTagId(&fed->tag);
+     void *allocation_descriptor = NULL;
+ 
+@@ -233,16 +226,16 @@
+     // No need to use an `fmap_need...()` function here.
+ 
+     // Extract the file.
+-    if (CL_SUCCESS != extractFile(ctx, pPartitionDescriptor, pLogicalVolumeDescriptor,
+-                                  allocation_descriptor,
+-                                  allocation_descriptor_len,
+-                                  le16_to_host(fed->icbTag.flags), fileIdentifierDescriptor)) {
++    ret = extractFile(ctx, pPartitionDescriptor, pLogicalVolumeDescriptor,
++                      allocation_descriptor, allocation_descriptor_len,
++                      le16_to_host(fed->icbTag.flags),
++                      fed->icbTag.fileType == 5 && le64_to_host(fed->infoLength) == 0,
++                      fileIdentifierDescriptor);
++    if (CL_SUCCESS != ret)
+         cli_dbgmsg("parseFileEntryDescriptor: Failed to extract file.\n");
+-        goto done;
+-    }
+-
+-    ret = true;
+ done:
++    if (ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
++        cli_xirang_incomplete(ctx, ret);
+     return ret;
+ }
+ 
+@@ -964,9 +957,10 @@
+                 }
+ 
+                 for (i = 0; i < cnt; i++) {
+-                    if (!parseFileEntryDescriptor(ctx,
+-                                                  (FileEntryDescriptor *)fileEntryList.idxs[i],
+-                                                  pd, lvd, (FileIdentifierDescriptor *)fileIdentifierList.idxs[i])) {
++                    ret = parseFileEntryDescriptor(ctx,
++                                                   (FileEntryDescriptor *)fileEntryList.idxs[i],
++                                                   pd, lvd, (FileIdentifierDescriptor *)fileIdentifierList.idxs[i]);
++                    if (ret != CL_SUCCESS) {
+                         cli_dbgmsg("cli_scanudf: Failed to extract file %zu\n", i);
+                         goto done;
+                     }

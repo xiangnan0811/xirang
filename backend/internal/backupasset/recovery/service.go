@@ -5879,9 +5879,9 @@ func (service *RecoveryReconciliationService) ReconcileDowngradeReadiness(
 			return RecoveryReconciliationResult{}, ErrRecoveryReconciliationUnavailable
 		}
 		if hasScopedTargets {
-			return RecoveryReconciliationResult{State: RecoveryReconciliationBlocked, Complete: false}, nil
+			return RecoveryReconciliationResult{State: RecoveryReconciliationBlocked, Complete: false, AdmissionReady: true}, nil
 		}
-		return RecoveryReconciliationResult{State: RecoveryReconciliationClear, Complete: true}, nil
+		return RecoveryReconciliationResult{State: RecoveryReconciliationClear, Complete: true, AdmissionReady: true}, nil
 	}
 	seen := make(map[string]struct{}, len(roots))
 	for _, root := range roots {
@@ -5932,6 +5932,7 @@ func (service *RecoveryReconciliationService) ReconcileDowngradeReadiness(
 			}, nil
 		}
 	}
+	aggregate.AdmissionReady = true
 	if hasScopedTargets {
 		aggregate.State = RecoveryReconciliationBlocked
 		aggregate.Complete = false

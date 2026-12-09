@@ -128,8 +128,9 @@ function inputSourceFixture(t, adopted = false) {
   if (adopted) {
     // Exercise the real verifier and committed lock, without registry/network access.
     for (const relative of ['scripts/build-inputs.py', 'scripts/capture-apk-inputs.sh',
-      'scripts/install-apk-inputs.sh', 'scripts/test-build-inputs.py', 'deploy/build-inputs',
-      workerProjection, 'deploy/allinone/Dockerfile', 'deploy/worker/Dockerfile']) {
+      'scripts/install-apk-inputs.sh', 'scripts/install-bundled-worker-inputs.sh',
+      'scripts/test-build-inputs.py', 'deploy/build-inputs', workerProjection,
+      'deploy/allinone/Dockerfile', 'deploy/worker/Dockerfile']) {
       const target = join(root, relative);
       mkdirSync(dirname(target), { recursive: true });
       cpSync(join(sourceRoot, relative), target, { recursive: true });
@@ -182,6 +183,7 @@ for (const [name, relative] of [
   ['verifier', 'scripts/build-inputs.py'],
   ['lock', 'deploy/build-inputs/lock.json'],
   ['installer', 'scripts/install-apk-inputs.sh'],
+  ['bundled Worker installer', 'scripts/install-bundled-worker-inputs.sh'],
   ['platform manifests', 'deploy/build-inputs/manifests'],
   ['Worker projection', workerProjection],
 ]) {

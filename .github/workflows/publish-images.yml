@@ -175,6 +175,22 @@ jobs:
           cache-from: type=gha,scope=xirang-${{ matrix.platform_key }}
           cache-to: type=gha,scope=xirang-${{ matrix.platform_key }},mode=max
 
+      - name: Smoke test bundled scanner
+        shell: bash
+        env:
+          IMAGE_REF: ${{ env.REGISTRY_IMAGE }}@${{ steps.build.outputs.digest }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if grep -Fq 'xirang-bundled-worker-supervisor' deploy/allinone/Dockerfile || \
+            [[ -e scripts/test-bundled-scanner.py || -L scripts/test-bundled-scanner.py ]]; then
+            test -f scripts/test-bundled-scanner.py
+            docker pull --platform "${TARGET_PLATFORM}" "${IMAGE_REF}"
+            python3 scripts/test-bundled-scanner.py "${IMAGE_REF}"
+          else
+            echo 'Historical source predates the bundled worker and scanner smoke; existing CI and image-scan gates remain required.'
+          fi
+
       # Trivy 扫描平台 digest；HIGH/CRITICAL 漏洞会阻断 manifest/tag 发布。
       # 注：trivy-action 钉到 v0.36.0 tag 的解引用 commit，避免浮动 ref 供应链攻击窗口。
       # v0.36.0 已通过 `git ls-remote` 在 2026-05-06 核验为 ed142fd...。

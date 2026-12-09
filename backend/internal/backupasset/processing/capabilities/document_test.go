@@ -119,7 +119,10 @@ func TestDocumentPlanRejectsODFMacrosScriptsAndExternalXLinks(t *testing.T) {
 		{name: "manifest script metadata", entries: []documentZIPEntry{{name: "META-INF/manifest.xml", content: `<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="Scripts/" manifest:media-type="application/binary"/></manifest:manifest>`}}},
 		{name: "content external xlink", entries: []documentZIPEntry{{name: "content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><draw:image xlink:href="https://FAKE_EXTERNAL_FOR_TEST_ONLY"/></office:document-content>`}}},
 		{name: "embedded content external xlink", entries: []documentZIPEntry{{name: "Object 1/content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><draw:image xlink:href="https://FAKE_EXTERNAL_FOR_TEST_ONLY"/></office:document-content>`}}},
-		{name: "embedded script element", entries: []documentZIPEntry{{name: "Object 1/content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"><office:scripts/></office:document-content>`}}},
+		{name: "embedded script element", entries: []documentZIPEntry{{name: "Object 1/content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"><office:scripts><office:script/></office:scripts></office:document-content>`}}},
+		{name: "nonempty scripts text", entries: []documentZIPEntry{{name: "content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"><office:scripts>active</office:scripts></office:document-content>`}}},
+		{name: "scripts with attributes", entries: []documentZIPEntry{{name: "content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"><office:scripts type="active"/></office:document-content>`}}},
+		{name: "unsafe xlink attribute", entries: []documentZIPEntry{{name: "content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:show="https://FAKE_EXTERNAL_FOR_TEST_ONLY"/></office:document-content>`}}},
 		{name: "styles external xlink", entries: []documentZIPEntry{{name: "styles.xml", content: `<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><style:background-image xlink:href="file:///FAKE_EXTERNAL_FOR_TEST_ONLY"/></office:document-styles>`}}},
 		{name: "settings external xlink", entries: []documentZIPEntry{{name: "settings.xml", content: `<office:document-settings xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><config:item xlink:href="ftp://FAKE_EXTERNAL_FOR_TEST_ONLY"/></office:document-settings>`}}},
 	}
@@ -152,6 +155,19 @@ func TestDocumentPlanRejectsMalformedEncryptedDuplicateTraversalAndOversizedPack
 		}},
 		{name: "traversal", mediaType: ooxml, payload: func(t *testing.T) []byte {
 			return makeDocumentZIP(t, []documentZIPEntry{{name: "[Content_Types].xml", content: `<Types/>`}, {name: "../escape.xml", content: `<x/>`}})
+		}},
+		{name: "directory traversal", mediaType: odf, payload: func(t *testing.T) []byte {
+			return makeDocumentZIP(t, []documentZIPEntry{{name: "mimetype", content: odf, store: true}, {name: "../escape/", store: true}})
+		}},
+		{name: "directory and file collision", mediaType: odf, payload: func(t *testing.T) []byte {
+			return makeDocumentZIP(t, []documentZIPEntry{{name: "mimetype", content: odf, store: true}, {name: "Config/", store: true}, {name: "config", content: "data"}})
+		}},
+		{name: "directory normalization collision", mediaType: odf, payload: func(t *testing.T) []byte {
+			return makeDocumentZIP(t, []documentZIPEntry{{name: "mimetype", content: odf, store: true}, {name: "Ｋ/", store: true}, {name: "k", content: "data"}})
+		}},
+		{name: "directory with payload", mediaType: odf, payload: func(t *testing.T) []byte {
+			payload := makeDocumentZIP(t, []documentZIPEntry{{name: "mimetype", content: odf, store: true}, {name: "dirdata_", content: "payload", store: true}})
+			return bytes.ReplaceAll(payload, []byte("dirdata_"), []byte("dirdata/"))
 		}},
 		{name: "oversized allowlisted XML", mediaType: odf, payload: func(t *testing.T) []byte {
 			return makeDocumentZIP(t, []documentZIPEntry{{name: "mimetype", content: odf, store: true}, {name: "content.xml", content: oversized}})
@@ -192,13 +208,13 @@ func TestDocumentPlanAllowsOnlySafeCanonicalOOXMLAndODF(t *testing.T) {
 		},
 		{
 			name: "safe ODF", mediaType: "application/vnd.oasis.opendocument.text",
-			entries: []documentZIPEntry{{name: "mimetype", content: "application/vnd.oasis.opendocument.text", store: true}, {name: "META-INF/manifest.xml", content: `<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"/>`}, {name: "content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"/>`}},
+			entries: []documentZIPEntry{{name: "mimetype", content: "application/vnd.oasis.opendocument.text", store: true}, {name: "Configurations2/", store: true}, {name: "META-INF/manifest.xml", content: `<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"/>`}, {name: "content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"><office:scripts/></office:document-content>`}},
 		},
 		{
 			name: "safe embedded ODF object", mediaType: "application/vnd.oasis.opendocument.text",
 			entries: []documentZIPEntry{
 				{name: "mimetype", content: "application/vnd.oasis.opendocument.text", store: true},
-				{name: "Object 1/content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><draw:image xlink:href="Pictures/image.png"/></office:document-content>`},
+				{name: "Object 1/content.xml", content: `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><office:scripts> </office:scripts><draw:image xlink:href="Pictures/image.png" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></office:document-content>`},
 				{name: "Object 1/Pictures/image.png", content: "safe-static-placeholder"},
 			},
 		},

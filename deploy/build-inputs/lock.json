@@ -61,16 +61,16 @@
           "compressed_apk_bytes": 75430597,
           "manifest_sha256": "3c044736f834ea293198244deb683e586e6a9aaab7c7b685b920e43a635decee",
           "package_count": 20,
-          "ref": "docker.io/linnea7171/xirang@sha256:cf656f532b97d7a3021cd610a3bc09b92a137949d223a437bc1bd98dc507c532"
+          "ref": "docker.io/linnea7171/xirang@sha256:71c489608bf6cd017ad5a77e88a56a6cf3e4e69eab03709d915f53c7f503bd0c"
         },
         "linux/arm64": {
           "compressed_apk_bytes": 66757301,
           "manifest_sha256": "170389e3bb0cb0d09fa6a4e3aeadc5e16d98d9884f67d7ed42b7a530c43f983f",
           "package_count": 20,
-          "ref": "docker.io/linnea7171/xirang@sha256:8bee0998223100528b7c0162808c96c050951df592c9bcbb5d1faf13d74fdb56"
+          "ref": "docker.io/linnea7171/xirang@sha256:042e2e32eb659dcbdc42f025c3d649fd4cc811dbd482e51f4c253f99dc018091"
         }
       },
-      "ref": "docker.io/linnea7171/xirang@sha256:c40662eedb613ab088ffbb79a2e5f19a53dc53345dc6b32f89bb368ad42b82ce",
+      "ref": "docker.io/linnea7171/xirang@sha256:c2b2f90206a6c26bf43422e37fc7e797dbac3ad56d013babecc51b3e7ac98b21",
       "roots": [
         "busybox-binsh=1.37.0-r32",
         "busybox=1.37.0-r32",
@@ -84,6 +84,51 @@
         "zlib=1.4-r0"
       ]
     },
+    "clamav-builder": {
+      "base": "alpine",
+      "platforms": {
+        "linux/amd64": {
+          "compressed_apk_bytes": 283892400,
+          "manifest_sha256": "f2e972b7bb025e183a648ba7eec887453cbc09c826c2eba94994af4e713f4f85",
+          "package_count": 92,
+          "ref": "docker.io/linnea7171/xirang@sha256:3aa8da5cd5226d4062975e4168ad47a3ccb738739828c3b02ac951dc003fafcf"
+        },
+        "linux/arm64": {
+          "compressed_apk_bytes": 262188676,
+          "manifest_sha256": "2a30b0301ce1d028d631a2f26d86224283ff4ee683618f2f821ec5ea29c96070",
+          "package_count": 92,
+          "ref": "docker.io/linnea7171/xirang@sha256:05562911df3b84e7a1438f538f126a8a8d0c25f083ec64ca0fb26e53ab42cd7b"
+        }
+      },
+      "ref": "docker.io/linnea7171/xirang@sha256:45efe786539e44c7206e9151b686de413271c4322f31ece4e58cfbe9e2709649",
+      "roots": [
+        "build-base=0.5-r3",
+        "busybox-binsh=1.37.0-r31",
+        "busybox=1.37.0-r31",
+        "bzip2-dev=1.0.8-r6",
+        "cargo=1.91.1-r2",
+        "cmake=4.1.3-r0",
+        "curl-dev=8.23.0-r0",
+        "json-c-dev=0.18-r1",
+        "libmspack-dev=0.11_alpha-r1",
+        "libxml2-dev=2.13.9-r2",
+        "linux-headers=6.16.12-r0",
+        "musl-dev=1.2.5-r24",
+        "musl-fts-dev=1.2.7-r7",
+        "musl-utils=1.2.5-r24",
+        "musl=1.2.5-r24",
+        "openssl-dev=3.5.10-r0",
+        "pcre2-dev=10.49-r0",
+        "samurai=1.2-r7",
+        "ssl_client=1.37.0-r31",
+        "zlib-dev=1.4-r0"
+      ],
+      "source": {
+        "file": "clamav-1.4.4.tar.gz",
+        "sha256": "1f3c2401af7b388a13ffed7e6f72b5e70f1bed7c82c34c218379d0ee45595616",
+        "url": "https://www.clamav.net/downloads/production/clamav-1.4.4.tar.gz"
+      }
+    },
     "core-runtime": {
       "base": "nginx",
       "platforms": {
@@ -91,16 +136,16 @@
           "compressed_apk_bytes": 12228276,
           "manifest_sha256": "ded7b0fed6336b12a488fbe61cbe52677ed0bfc800a6bf6d0939a7f3210eb6b0",
           "package_count": 44,
-          "ref": "docker.io/linnea7171/xirang@sha256:40538f87bd8fd19c04ce7608b9573f8b537210a270a5bc7a39e94e7559e8d071"
+          "ref": "docker.io/linnea7171/xirang@sha256:159a17c90247f80e16d4956f965d4948fbe946e9c9db6dffe1d68fb22354dd6f"
         },
         "linux/arm64": {
           "compressed_apk_bytes": 12696268,
           "manifest_sha256": "7e578b1e3ebc18bc63237bca131102693fa681768003ae565f539f4a73b6f447",
           "package_count": 44,
-          "ref": "docker.io/linnea7171/xirang@sha256:4fae735d4211831e9766872561d876c5b8a4542eeabc1cd35d780efb787955e0"
+          "ref": "docker.io/linnea7171/xirang@sha256:60b39bddd424d5dace3b6edf09b4c1c254395187df2b498f16c60327dd09f88e"
         }
       },
-      "ref": "docker.io/linnea7171/xirang@sha256:de55203734309ac051248734aed6f6f245942446a10cd8df2f5a2d04ed3bacad",
+      "ref": "docker.io/linnea7171/xirang@sha256:a7b339b3cd08d0d9dc750e0f605d51e6ca5a09a17ad754b67e670bb73fe3518b",
       "roots": [
         "bash=5.3.3-r1",
         "brotli-libs=1.2.1-r0",
@@ -137,16 +182,16 @@
           "compressed_apk_bytes": 9100918,
           "manifest_sha256": "3dff9fbc54501711c894607b9770365d7e24241b289df8923a4409d3e2f32d7a",
           "package_count": 18,
-          "ref": "docker.io/linnea7171/xirang@sha256:6c7921639b7bc2a92c32c5f96a9913759485b56257b90492c8aa0b04c9240fb4"
+          "ref": "docker.io/linnea7171/xirang@sha256:61c97fde00e222229843017a376445d318253ae8e26438d87da51e581bb5d93a"
         },
         "linux/arm64": {
           "compressed_apk_bytes": 9449258,
           "manifest_sha256": "fec9a9f6cae22495c14da075c13e0fab26a97398dba3deacf583154e41a3f65e",
           "package_count": 18,
-          "ref": "docker.io/linnea7171/xirang@sha256:2da20ee951849ef1864480ded9b13f6eccba66181a7c36b60d80b707783b0b1a"
+          "ref": "docker.io/linnea7171/xirang@sha256:5060d21219fbee57d2588b53db84f98e67d3c9e24b39954d72b4e152b9ec6b62"
         }
       },
-      "ref": "docker.io/linnea7171/xirang@sha256:d213a46c0e1090a25547102f9635e7ccfca0ce6b91250993c907eca72eed126b",
+      "ref": "docker.io/linnea7171/xirang@sha256:d8d9fe1806ec79121438f778d1dc6b5ed091300baa8dd33c48c6a4622e163d55",
       "roots": [
         "busybox-binsh=1.37.0-r32",
         "busybox=1.37.0-r32",
@@ -163,19 +208,19 @@
       "base": "alpine",
       "platforms": {
         "linux/amd64": {
-          "compressed_apk_bytes": 574852465,
-          "manifest_sha256": "4c2a12590632fe58bbcf17101939183a03b215d280c6e4b1fd29ddbd81552722",
+          "compressed_apk_bytes": 574856031,
+          "manifest_sha256": "6254831e53317733d4c910832959079772a71f9416b77f9305b97e260f049171",
           "package_count": 369,
-          "ref": "docker.io/linnea7171/xirang@sha256:cd63173915c52b9e7452971b91ecc5b8916dcaadd30dc810b78ca5fb1651b5a0"
+          "ref": "docker.io/linnea7171/xirang@sha256:4588ea6f278070d13ace498e5cf9628161a91e87c6cec74ab1ac490046183b6a"
         },
         "linux/arm64": {
-          "compressed_apk_bytes": 549587556,
-          "manifest_sha256": "91f66141f467d0374347db96b24dea2585805e9be84147fffe785b70bdf5e686",
+          "compressed_apk_bytes": 549591870,
+          "manifest_sha256": "e65a28390632fb475d57c88258cd9f5e144b68d3992180f9da751d97a4060c54",
           "package_count": 368,
-          "ref": "docker.io/linnea7171/xirang@sha256:1881b87d5e5a6e6ac25da3c813c73de39edf02beb7ead0c511dd3e62d0d0ef2e"
+          "ref": "docker.io/linnea7171/xirang@sha256:7b062d137c5ab7553ef5343f85d7822db1f0ae9a3fd70574d6e8c9537780283f"
         }
       },
-      "ref": "docker.io/linnea7171/xirang@sha256:321791958e45be9aaf27a9bc55c6150a040630acb56ea2694cf0a452fcbb6d84",
+      "ref": "docker.io/linnea7171/xirang@sha256:bcae3333b6ca032431447640a87eacfc47cb205a3185b6c194c9c6e5996a2e24",
       "roots": [
         "bash=5.3.3-r1",
         "busybox-binsh=1.37.0-r31",
@@ -198,7 +243,7 @@
         "tesseract-ocr-data-eng=5.5.1-r0",
         "tesseract-ocr=5.5.1-r0",
         "vips-tools=8.17.3-r1",
-        "xz=5.8.4-r0",
+        "xz=5.8.5-r0",
         "zlib=1.4-r0",
         "zstd=1.6.0-r1"
       ]
@@ -206,5 +251,5 @@
   },
   "registry": "docker.io/linnea7171/xirang",
   "schema_version": 1,
-  "spec_sha256": "82090fa61bfa9dc67cc15cce7e47dca2439bddb8d6343a70a35cde114d1d1e29"
+  "spec_sha256": "595a5293f58fc2821d4ba2a434fc0b187618a31761155f6890789de7300d3576"
 }

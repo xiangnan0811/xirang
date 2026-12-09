@@ -1382,6 +1382,34 @@ func TestBackupAssetExportFoundationKeysAreComplete(t *testing.T) {
 	}
 }
 
+func TestBackupAssetReservedRootsAreRoleSpecific(t *testing.T) {
+	derived := "/data/.xirang-asset-runtime/derived"
+	export := "/data/.xirang-asset-runtime/export"
+	values := backupAssetFoundationValuesForTest()
+	values["backup_assets.derived_store_root"] = derived
+	values["backup_assets.export.root"] = export
+	if err := ValidateBackupAssetFoundationConfig(values); err != nil {
+		t.Fatalf("reserved role roots rejected: %v", err)
+	}
+	for _, test := range []struct{ key, path string }{
+		{"backup_assets.derived_store_root", export},
+		{"backup_assets.export.root", derived},
+		{"backup_assets.content_cache_root", derived},
+		{"backup_assets.derived_store_root", "/data/.xirang-asset-runtime"},
+		{"backup_assets.export.root", export + "/nested"},
+		{"backup_assets.derived_store_root", "/data"},
+		{"backup_assets.export.root", "/backup"},
+	} {
+		t.Run(test.key+test.path, func(t *testing.T) {
+			candidate := cloneSettingsValues(values)
+			candidate[test.key] = test.path
+			if err := ValidateBackupAssetFoundationConfig(candidate); err == nil {
+				t.Fatalf("accepted %s=%q", test.key, test.path)
+			}
+		})
+	}
+}
+
 func TestBackupAssetExportCrossSettingBoundaries(t *testing.T) {
 	valid := backupAssetFoundationValuesForTest()
 	if err := ValidateBackupAssetFoundationConfig(valid); err != nil {

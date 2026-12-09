@@ -18,11 +18,29 @@ var ErrUnsafePrivateRuntimeRoot = errors.New("unsafe private runtime root")
 // a non-symlink local boundary disjoint from every known backup source. Errors
 // are deliberately closed and never include private locators.
 func (service *Service) ValidatePrivateRuntimeRoot(ctx context.Context, candidate string) error {
-	if service == nil || service.db == nil || !validPrivateRuntimeCandidate(candidate) || unsafePrivateRuntimeFilesystem(candidate) {
+	return service.validatePrivateRuntimeRoot(ctx, candidate, "")
+}
+
+func (service *Service) ValidateDerivedRuntimeRoot(ctx context.Context, candidate string) error {
+	return service.validatePrivateRuntimeRoot(ctx, candidate, "/data/.xirang-asset-runtime/derived")
+}
+
+func (service *Service) ValidateExportRuntimeRoot(ctx context.Context, candidate string) error {
+	return service.validatePrivateRuntimeRoot(ctx, candidate, "/data/.xirang-asset-runtime/export")
+}
+
+func (service *Service) validatePrivateRuntimeRoot(ctx context.Context, candidate, reserved string) error {
+	if service == nil || service.db == nil || ((reserved == "" || candidate != reserved) && !validPrivateRuntimeCandidate(candidate)) || unsafePrivateRuntimeFilesystem(candidate) {
 		return ErrUnsafePrivateRuntimeRoot
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := validatePrivateRuntimeReservations(ctx, candidate, reserved); err != nil {
+		return err
+	}
+	if candidate == reserved && reserved != "" {
+		return service.validateReservedRuntimeSources(ctx, candidate)
 	}
 	var tasks []struct {
 		RsyncSource string
@@ -112,6 +130,5 @@ func privateRuntimePathOverlaps(candidate, source string) bool {
 
 func privateRuntimePathsRelated(left, right string) bool {
 	left, right = filepath.Clean(left), filepath.Clean(right)
-	separator := string(filepath.Separator)
-	return left == right || strings.HasPrefix(left, right+separator) || strings.HasPrefix(right, left+separator)
+	return runtimePathWithin(left, right) || runtimePathWithin(right, left)
 }

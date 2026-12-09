@@ -615,11 +615,7 @@ Docker Hub、不读取发布凭据，也不创建远端 digest、manifest 或 pr
 attestation。
 
 每个矩阵任务都检查本地镜像的 `.Os`、`.Architecture` 与矩阵值匹配，并要求
-`.Id` 与 Buildx `imageid` 输出相等且非空；Trivy 使用该本地 image ID，并通过
-`TRIVY_PLATFORM`、`HIGH,CRITICAL`、`exit-code: 1` 和 `ignore-unfixed: true` 保持
-严格扫描门槛。随后使用架构专属的 Compose tag/project 执行 Core readiness
-smoke。因而该作业证明候选源码在两种原生平台上的构建、扫描和临时运行时检查，
-但不能证明 Docker Hub 已收到镜像或已完成正式发布。
+`.Id` 与 Buildx `imageid` 输出相等且非空。在默认 64 MiB `/dev/shm` 下，同一 image ID 的内置扫描器必须通过两个大归档用例。归档先放入 66 MiB 的数据，再放入嵌套 ZIP，分别验证清洁结果和 EICAR 测试特征检出。Trivy 使用该 ID 并设置 `TRIVY_PLATFORM`、`HIGH,CRITICAL`、`exit-code: 1` 和 `ignore-unfixed: true`。随后以架构专属的 Compose tag/project 验证 Core 就绪。
 
 正式发布所需的按 digest 推送、远端 digest 扫描、multi-arch manifest/tag 提升、
 凭据使用和 provenance attestation，仍只由[发布手册](release.md)规定的发布工作流
@@ -676,14 +672,14 @@ worktree，不按工具名称维护清单；Docker 自身所需的构建控制�
 | 路径 | 能保证的范围 | 维护与存储取舍 |
 | --- | --- | --- |
 | 持续更新精确版本 | 及时修复当前分支的兼容性与安全问题 | 仍需双架构验证；不保留已消失的旧版本，单独采用无法保证历史构建 |
-| 完整 APK 集合＋基础镜像保留（采用） | 保存过的精确安装事务可验签、核对内容并断网重放 | 四种事务各两份清单；保存原始压缩 APK 和必要的基础层，复用共享 CGO 输入 |
+| 完整 APK 集合＋基础镜像保留（采用） | 保存过的精确安装事务可验签、核对内容并断网重放 | 当前四种事务各两份清单；新增 ClamAV 构建事务后为五种，保存原始压缩 APK 和必要的基础层，复用共享 CGO 输入 |
 | 另外保留已安装的工具链／运行依赖镜像 | 可直接复用安装结果，减少重复安装时间 | 仍需双架构构建、扫描、来源证明和保留策略；若还保留 APK，会增加安装结果层的存储与维护对象 |
 
 已安装依赖镜像目前只用于采集验收与扫描，不另外长期发布。后续若安装时间成为
 瓶颈，可把它们作为由现有归档重建的缓存；原始 APK 与基础镜像仍是重建输入。
 不把普通构建缓存、短期 Actions artifact 或仅固定上游 digest 当作长期留存。
 
-[输入规格](../../deploy/build-inputs/spec.json)按四种安装事务管理依赖：
+[输入规格](../../deploy/build-inputs/spec.json)定义五种安装事务；已采用的四角色 lock 在新候选完成前仍有效：
 
 | 输入角色 | 安装起点 | 使用者 |
 | --- | --- | --- |
@@ -691,6 +687,7 @@ worktree，不按工具名称维护清单；Docker 自身所需的构建控制�
 | `supercronic-builder` | Go / Alpine | supercronic 构建阶段的 Git 依赖 |
 | `core-runtime` | Nginx / Alpine | Core 运行时直接及传递依赖 |
 | `worker-runtime` | Alpine | Worker 解析器、语言、字体及传递依赖 |
+| `clamav-builder` | Alpine 3.23 | 仅构建 ClamAV 的原生编译工具及开发库，不进入运行时 |
 
 roots 固定具体包名和版本，不使用可由多个包满足的虚拟名称。Core 的 SSH 客户端
 明确选择 `openssh-client-default`，避免 `openssh-client` 在 default 与 krb5 provider
@@ -728,7 +725,16 @@ Alpine 索引可能将 `noarch` 改写成仓库架构；归档保留在线安装
 离线目标清单采用已验签 APK 自身的 `noarch` 声明，仍逐项精确比较包名、版本和
 安装后架构，不能因此接受来自另一原生架构的包。
 
-归档复用 `docker.io/linnea7171/xirang` 与已有镜像推送凭据。四种输入各保存两份
+`clamav-builder` 的两架构使用同一组精确 root，包括构建所需的
+`linux-headers=6.16.12-r0`；每个架构仍独立保存并验签完整解析结果。采集时从
+上游下载 ClamAV 1.4.4 源码归档，核对 SHA-256
+`1f3c2401af7b388a13ffed7e6f72b5e70f1bed7c82c34c218379d0ee45595616`，
+源码身份进入事务 manifest 和 lock，原始字节随该角色 carrier 长期保留。正式构建从
+固定 digest 的 `clamav-builder-inputs` 挂载 `/inputs`，以离线安装器验证角色、架构、
+roots 和全部字节，再从挂载内 `source/clamav-1.4.4.tar.gz` 读取源码，不在线下载。
+当前输入来自配方 `c7ebf85e55b805af48993eb712ae76b02577c5a1` 的[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/48315394874)。新增的 ClamAV 构建环境使用 `busybox`、`busybox-binsh`、`ssl_client` 的 `1.37.0-r31` 和 `musl`、`musl-dev`、`musl-utils` 的 `1.2.5-r24`，修复 CVE-2026-140044 与 CVE-2026-107891。构建包随该角色留存。Worker 运行时将 `xz` 和 `xz-libs` 从 `5.8.4-r0` 更新为 `5.8.5-r0`，并采用传递依赖 `libffi=3.8.3-r0`。最终两架构的镜像验收继续验证实际运行库和大归档扫描。
+
+归档复用 `docker.io/linnea7171/xirang` 与已有镜像推送凭据。每种输入各保存两份
 平台 carrier；Go、Node、Nginx、Alpine 的原始平台 manifest 和 blob 同时保留。
 上游多架构 index 原始字节作为证据保存，保留仓库另建只含这两个平台的 index，
 不宣称它与上游包含其他架构和证明的 index 具有相同 digest。
@@ -737,7 +743,7 @@ Alpine 索引可能将 `noarch` 改写成仓库架构；归档保留在线安装
 
 流程先在原始基础镜像中安装，并在禁网的新构建中重放，验证缺包、字节篡改、
 无可信签名、错架构及额外包都会失败。APK 签名使用安装起点内的可信密钥；归档
-附带密钥仅供审计，不能成为独立信任根。四种安装后的镜像均按现有 Trivy
+附带密钥仅供审计，不能成为独立信任根。各角色安装后的镜像均按现有 Trivy
 `HIGH,CRITICAL`、`exit-code: 1`、`ignore-unfixed: true` 扫描，成功后才推送输入。
 两平台全部成功才生成和 attest candidate lock；不能用存放压缩 APK 的 scratch
 carrier 扫描替代安装后扫描。最终 Core/Worker 的漏洞与运行时检查仍独立执行。
@@ -763,7 +769,7 @@ python3 scripts/build-inputs.py verify
 
 安全更新以规格中的必要版本或基础镜像变更开始，在维护分支重新生成候选。
 共享输入变更要验证两种使用者，Core 专属输入本身不进入 Worker 工具链投影。
-当前采集一次重建四种事务；即使起因是 Core 修复，重新解析时若 Worker 或共享
+当前新采集一次重建五种事务；即使起因是 Core 修复，重新解析时若 Worker 或共享
 CGO 的传递依赖也发生变化，仍须按实际内容差异处理 Worker 身份与制品更新。
 禁止通过放宽版本、关闭签名、临时漏洞豁免或回退在线安装使候选通过。
 保留旧输入只提供重建能力；旧版本仍须通过当时执行的漏洞门槛才能重新发布。
@@ -773,6 +779,8 @@ CGO 的传递依赖也发生变化，仍须按实际内容差异处理 Worker �
 锁定、不删除输入；失败须检查归档可用性、数据完整性或新增漏洞，再通过维护 PR
 处理。普通产品 CI 继续生成最终 Worker closure、验证签名 bundle、执行 Compose
 smoke 和两架构镜像扫描；保留输入检查不能替代这些运行时证据。
+审计历史 lock 时可用 `--lock <历史 lock>` 和 `--spec <该 lock 对应的历史 spec>`
+指定同一来源版本的规格、lock 及同目录 manifests；不能用当前规格替换历史配方。
 
 存储按 registry 中实际引用 blob 的压缩大小、跨 manifest 去重后计量，不能用
 容器内 installed size 估算账单。`python3 scripts/build-inputs.py report` 输出当前
@@ -784,12 +792,12 @@ lock 的引用与去重大小；`--lock <路径>/lock.json` 可指定待审查�
 每个角色的 APK 单独组成一层，避免索引证据变化重复保存 APK；任一 APK 内容变化
 会产生该角色该架构的新 APK 层，不能假设 registry 会在层内部按包去重。
 因此每次更新须比较新增 blob 字节数，再结合保留窗口和实际下载流量评估增量费用。
-每次完整采集包含八次在线安装、八次原生断网重放、十个拒绝边界，以及八个 carrier
-各两次无缓存构建；每周审计包含八次断网安装。两种流程各扫描八个依赖镜像，
-最终产品 CI 的构建、扫描与运行验证费用另计。
+五角色完整采集包含十次在线安装、十次原生断网重放、十个拒绝边界，以及十个 carrier
+各两次无缓存构建；五角色每周审计包含十次断网安装。两种流程各扫描十个依赖镜像，
+最终产品 CI 的构建、扫描与运行验证费用另计。四角色历史 lock 继续只重放和扫描其四种事务。
 
 Worker 的 v3 工具链只嵌入共享 CGO 与 Worker runtime 的两架构内容摘要。
-Core runtime、supercronic、存储位置、抓取时间和原始索引审计证据不进入该投影；
+Core runtime、supercronic、ClamAV builder、存储位置、抓取时间和原始索引审计证据不进入该投影；
 同一 APK 内容重新归档不应仅因位置变化重签 Worker。输入或生产二进制变化后，
 仍须重新生成最终闭包并按[工具链身份合同](../spec/domains/backup-processing-export.md#工具链身份与构建输入)
 提供新的签名制品。闭包是在安装完成后生成，不能代替原始 APK 与基础镜像留存。

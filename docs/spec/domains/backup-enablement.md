@@ -6,8 +6,8 @@
 
 - `backup_assets.enabled` CodeDefault 永远为 `false`，按 DB > env > default 解析。`FoundationService.FeatureEnabled()` 仅请求值；产品面注入 `Runtime.FeatureLive()`，即请求 true 且 `ga.EvaluateEnablement(snapshot)==nil`。readiness 异常失败关闭，blocked/ack-required 返回 `(false,nil)`。
 - `AdmissionController.Initialize` 从 disabled 开始；只有 `StartupPass` 授权后 `InitializeManaged`。请求启用但未 ready 时 Core 继续启动且 disabled，允许 Admin inventory/ack，不能 Fatal 或暗中 managed。发布 `Prepare` 以准入令牌模式决定 compatibility/evidence 路径，请求值只作首次操作提示；请求值与准入模式长期不一致时不得重试等待，任务按 disabled 语义继续。
-- readiness 校验真实 Foundation config、所需 key domains、迁移与有效 export root；非空路径字符串不构成就绪。fresh+ready 无需 ack；existing 必须 Admin 确认当前 64-hex inventory digest。class 仅 fresh→existing，不能反向。
-- 开启前先授权，再 `PrepareEnable`/admission transition；`FeatureTransitioner` 返回 Runtime 而非绕过门禁的 AdmissionController。关闭仍排空，不需 readiness/ack。
+- 就绪检查验证 Foundation 配置、所需密钥域、数据库迁移及有效的导出目录。`fresh/ready` 无需确认。已有安装通常由管理员确认当前清单摘要。若安装已成功启用，当前完整清单经验证为空，且历史完整清单从未出现待评估项，则 `existing/ready` 可继续使用。该路径不生成管理员确认，安装分类只允许从 `fresh` 变为 `existing`。
+- 显式开启先检查就绪，完成准备和准入排空后，在保存设置前使用当前清单再次授权。清单刷新和确认与最终授权串行。普通 Foundation 设置修改保留实际准入模式，即使请求值仍为 `true`。`FeatureTransitioner` 返回负责门禁的 Runtime。关闭仍排空，沿用既有关闭条件。
 - 持久化成功 callback 首次记录 `enablement_succeeded_at`。计算 passing readiness 必须通过 `MaterializeReadiness` 写 stored ready；DryRun persist 保持 unknown，不 stamp。门禁使用的 durable latch 必须由生产代码真实写入。
 
 ## 库存、API 与 UI
@@ -16,9 +16,11 @@
 - DryRun 只分类 Task/link/非秘密身份/managed-history latch。共享 Restic 身份可合并 Repository，不合并所有权；command unsupported，未链接且无存储身份的文件任务 capability_gap，不能按 locator 当身份。run/conflicts 同事务，`ProviderMutationSurface=forbiddenGAMutations`，不可调用 import/rebuild/purge 或触碰 Provider bytes。
 - Auth + `backup_repositories:manage` + admin 的 `/settings/backup-assets/ga/{inventory,readiness,acknowledge}` 是独立入口；不复用 recovery downgrade-readiness。
 - PUT enable、DELETE 恢复到 env true、config import 均执行同一门禁。blocked/ack-required 返回 409 `就绪检查未完成` 且不持久化 true；stale digest 为专门 409 `清单已变化，请重新核对`。其他运行时/取消/持久化/补偿故障通用 500，不返回 `err.Error()`。
-- 公共 JSON 仅 schema 1、counts、closed kinds、opaque IDs/digests，不含 locator/proof/ticket/identity key/SnapshotFileIndex。前端未知字段丢弃，未知 schema/class/status 拒绝，坏 Repository ID 变空安全值；渲染 counts/i18n，不显示 raw candidate。Viewer/Operator 无 Admin CTA。
+- 同时导入其他配置并显式启用时，使用同一写入事务中的实际导入结果分类。安装分类或清单摘要有变化时返回 409，并回滚该次导入。
+- 公共 JSON 使用 schema 1，仅含计数、闭合类型、不透明 ID、摘要及 `can_enable` 等就绪状态，不含 locator、proof、ticket、身份密钥或 `SnapshotFileIndex`。`can_enable` 来自服务端启用规则。页面依据该字段显示启用和确认入口，兼容缺少该字段的旧响应。前端丢弃未知字段，拒绝未知 schema、分类或状态，并将无效 Repository ID 置空。Viewer/Operator 无管理员操作入口。
 - 概览把 `capability_gap` 说明为上次清单时尚未关联仓库，向管理员展示受影响的任务 ID 和前往任务列表的入口。全局启用和清单确认不建立任务关联，本地目标的传统 Rsync 文件预览沿用显式接入流程。
 - 已确认的现有安装重新运行清单前，面板说明结果变化需要再次确认。摘要变化会使原确认失效，完成新确认后恢复有效启用。
+- 请求启用的 Core 在启动清单失败时继续提供维护能力。已开始的清单刷新若失败或未能匹配持久化结果，就绪报告标记清单未完成，旧清单停止提供启用和确认依据。成功写入并读取一致的清单后可以继续。
 - GA 不加入通用 Settings `CATEGORY_ORDER`（security、node_monitor、retention、storage、alert、anomaly）；Admin readiness 面板单独拥有流程。Worker optional 是布尔事实，不是公共镜像承诺。
 - 已认证遗留 snapshot list/files/search/diff HTTP 始终 410，替代为 Catalog/Search；legacy restore 保留注册但要求 FeatureLive + Admin + step-up。关闭 feature 不使退役读 API 复活。
 - 任务历史不提供调用退役 snapshot list/diff 的比较入口，仍保留运行历史、备份资产工作区、Search 与恢复深链。Catalog/Search 不承诺旧比较接口的等价替代；快照异常检测的后台能力不因移除该入口而退役。
@@ -34,6 +36,7 @@
 - 批量设置更新按键名顺序写入。设置 API 和配置导入的 persist 回调在事务提交后失效本进程内实际写入的设置缓存，再返回 runtime；补偿在其恢复事务提交后再次失效对应缓存。
 - `Content.PrepareEnable` 接受显式 config；Search `PrepareWithConfig` 只校验 config/key、reconcile abandoned/overlay、list candidates，不同步 Build。候选 projection 归已有生命周期 worker 和 Search timeout，不继承 HTTP/settings deadline，不另起无 owner goroutine。
 - hot enable 仅在 persist、durable stamp、Content ready 和全部 fallible stage 成功后 `TryWake`。容量一、非阻塞、合并；失败/补偿无 wake；cold startup 无额外 wake。wake dequeue 后重读 committed config，disabled 时不做 reconcile/list/Build。Run 前 wake 吸收，重复 wake 不并行 pass，shutdown cancel/join woken Build、gauge 0。
+- 关闭备份资产全局开关后，受管恢复暂停新计划、授权和作业认领，保留既有作业的查询、取消和清理。管理员仍可管理恢复位置。内置扫描器较晚注册时，运行时完成首次安全核对后开放准入。之后一个节点离线只影响该节点的恢复检查，其他节点仍按各自的证据和权限判断。
 - gate waiter canceled 时 callback 不进入；forward work 全用一个有界 operation context。返回前取消/join 自有异步工作。
 
 ## 精确回滚与失败围栏

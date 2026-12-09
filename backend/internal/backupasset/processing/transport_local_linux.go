@@ -131,12 +131,16 @@ func localPeerIdentity(connection *net.UnixConn) (WorkerTransportIdentity, error
 	}); err != nil || socketErr != nil || credential == nil || credential.Uid != uint32(os.Geteuid()) {
 		return WorkerTransportIdentity{}, ErrWorkerUnauthenticated
 	}
+	return localCredentialIdentity(credential), nil
+}
+
+func localCredentialIdentity(credential *syscall.Ucred) WorkerTransportIdentity {
 	payload := "xirang.asset-worker.local.v1\x00" + strconv.FormatUint(uint64(credential.Uid), 10) + "\x00" + strconv.FormatUint(uint64(credential.Gid), 10)
 	digest := sha256.Sum256([]byte(payload))
 	return WorkerTransportIdentity{
 		Kind: WorkerTransportLocal, Fingerprint: hex.EncodeToString(digest[:]),
 		PeerPID: credential.Pid, PeerUID: credential.Uid, PeerGID: credential.Gid,
-	}, nil
+	}
 }
 
 func validLocalSocketPath(path string) bool {

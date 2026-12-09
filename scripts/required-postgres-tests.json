@@ -969,6 +969,13 @@
           ]
         },
         {
+          "name": "TestConfigImportEnableValidatesPostImportInventory",
+          "required_paths": [
+            "TestConfigImportEnableValidatesPostImportInventory/postgres/unchanged",
+            "TestConfigImportEnableValidatesPostImportInventory/postgres/classic_task"
+          ]
+        },
+        {
           "name": "TestConfigImportClassicRollbackScopedWritesMigrated",
           "required_paths": ["TestConfigImportClassicRollbackScopedWritesMigrated/postgres"]
         },

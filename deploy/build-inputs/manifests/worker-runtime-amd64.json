@@ -1084,11 +1084,11 @@
     },
     {
       "arch": "x86_64",
-      "file": "libffi-3.8.2-r0.apk",
+      "file": "libffi-3.8.3-r0.apk",
       "name": "libffi",
-      "sha256": "8d470601a29ab4ed913f7c3e96e02f091f67fe1bb8808c19c13c5b6f4a165b13",
-      "size": 21174,
-      "version": "3.8.2-r0"
+      "sha256": "c988223d8d3c998f9e2e802f589dc4ee88f1f3288c4681780bfd4ae9175fe1c1",
+      "size": 22836,
+      "version": "3.8.3-r0"
     },
     {
       "arch": "x86_64",
@@ -2884,19 +2884,19 @@
     },
     {
       "arch": "x86_64",
-      "file": "xz-5.8.4-r0.apk",
+      "file": "xz-5.8.5-r0.apk",
       "name": "xz",
-      "sha256": "a8bac22fbca6e15f5275e9f33178dac573893f6e1280e9164ad7e7203c7abc0e",
-      "size": 64568,
-      "version": "5.8.4-r0"
+      "sha256": "1cd9019f853aee3c32519a74fa463dac0b5ce5e794b9a63866af8b4633f9a8c5",
+      "size": 64592,
+      "version": "5.8.5-r0"
     },
     {
       "arch": "x86_64",
-      "file": "xz-libs-5.8.4-r0.apk",
+      "file": "xz-libs-5.8.5-r0.apk",
       "name": "xz-libs",
-      "sha256": "3c8cc415e88c2a097543d9ee828081ec1905e7d0f57a319c8896269b0e00a672",
-      "size": 118501,
-      "version": "5.8.4-r0"
+      "sha256": "c3787b5f5704a95f5915731013eaf295683b3d0673d15e6252f6c1470d17431a",
+      "size": 120381,
+      "version": "5.8.5-r0"
     },
     {
       "arch": "x86_64",
@@ -3752,7 +3752,7 @@
     {
       "arch": "x86_64",
       "name": "libffi",
-      "version": "3.8.2-r0"
+      "version": "3.8.3-r0"
     },
     {
       "arch": "x86_64",
@@ -4882,12 +4882,12 @@
     {
       "arch": "x86_64",
       "name": "xz",
-      "version": "5.8.4-r0"
+      "version": "5.8.5-r0"
     },
     {
       "arch": "x86_64",
       "name": "xz-libs",
-      "version": "5.8.4-r0"
+      "version": "5.8.5-r0"
     },
     {
       "arch": "x86_64",
@@ -4950,7 +4950,7 @@
     "tesseract-ocr-data-eng=5.5.1-r0",
     "tesseract-ocr=5.5.1-r0",
     "vips-tools=8.17.3-r1",
-    "xz=5.8.4-r0",
+    "xz=5.8.5-r0",
     "zlib=1.4-r0",
     "zstd=1.6.0-r1"
   ],

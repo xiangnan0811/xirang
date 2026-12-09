@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ type RunnerConfig struct {
 	StdoutLimit   int
 	StderrLimit   int
 	GracePeriod   time.Duration
+	inputStorage  runnerInputStorage
 }
 
 type Runner struct {
@@ -28,13 +30,37 @@ type Runner struct {
 	testDirect bool
 }
 
+type runnerInputStorage uint8
+
+const (
+	runnerInputNamed runnerInputStorage = iota
+	runnerInputAnonymous
+	sandboxInputFDPath = "/proc/self/fd/3"
+)
+
 func NewRunner(config RunnerConfig) (*Runner, error) {
+	return newRunner(config)
+}
+
+// NewBundledRunner uses anonymous input storage for the in-image worker.
+func NewBundledRunner(config RunnerConfig) (*Runner, error) {
+	config.inputStorage = runnerInputAnonymous
+	return newRunner(config)
+}
+
+func newRunner(config RunnerConfig) (*Runner, error) {
 	if err := validateRunnerConfig(config); err != nil {
 		return nil, err
 	}
-	info, err := inspectWorkspaceMount(config.WorkspaceRoot)
-	if err != nil || validateWorkspaceMount(info) != nil {
-		return nil, ErrSecureWorkspaceUnavailable
+	if config.inputStorage == runnerInputAnonymous {
+		if config.WorkspaceRoot != bundledWorkspaceRoot || validateBundledWorkspaceMount(config.WorkspaceRoot) != nil {
+			return nil, ErrSecureWorkspaceUnavailable
+		}
+	} else {
+		info, err := inspectWorkspaceMount(config.WorkspaceRoot)
+		if err != nil || validateWorkspaceMount(info) != nil {
+			return nil, ErrSecureWorkspaceUnavailable
+		}
 	}
 	if err := cleanupOrphanWorkspaces(config.WorkspaceRoot); err != nil {
 		return nil, ErrSecureWorkspaceUnavailable
@@ -100,6 +126,9 @@ func (runner *Runner) RunInput(ctx context.Context, invocation ToolInvocation, i
 	if err := validateRunnerConfig(runner.config); err != nil {
 		return ToolResult{}, err
 	}
+	if runner.config.inputStorage != runnerInputNamed && runner.config.inputStorage != runnerInputAnonymous {
+		return ToolResult{}, ErrInvalidInvocation
+	}
 	if err := invocation.Validate(); err != nil {
 		return ToolResult{}, err
 	}
@@ -121,16 +150,42 @@ func (runner *Runner) RunInput(ctx context.Context, invocation ToolInvocation, i
 	}
 	var boundedInput *boundedInputReader
 	inputPath := ""
+	var inputFile *os.File
 	switch invocation.InputMode {
 	case ToolInputPipe:
 		boundedInput = &boundedInputReader{source: input, maximum: invocation.Limits.MaxInputBytes}
 	case ToolInputPath:
-		inputPath = filepath.Join(workspace, "input.bin")
-		if err := materializeInput(inputPath, input, invocation.Limits.MaxInputBytes); err != nil {
-			return ToolResult{}, err
+		if runner.config.inputStorage == runnerInputAnonymous {
+			inputFile, err = materializeAnonymousInput(input, invocation.Limits.MaxInputBytes)
+			if err != nil {
+				return ToolResult{}, err
+			}
+			defer func() { _ = inputFile.Close() }()
+			inputPath = sandboxInputFDPath
+		} else {
+			inputPath = filepath.Join(workspace, "input.bin")
+			if err := materializeInput(inputPath, input, invocation.Limits.MaxInputBytes); err != nil {
+				return ToolResult{}, err
+			}
 		}
 	default:
 		return ToolResult{}, ErrInvalidInvocation
+	}
+	var outputFile *os.File
+	outputName := ""
+	if runner.config.inputStorage == runnerInputAnonymous && (invocation.ArgProfile == ArgsMediaPreview || invocation.ArgProfile == ArgsOfficePDF) {
+		outputName = "preview.mp4"
+		if invocation.ArgProfile == ArgsOfficePDF {
+			outputName = "input.pdf"
+		}
+		if inputFile == nil || !slices.Contains(invocation.OutputSpec.AllowedNames, outputName) {
+			return ToolResult{}, ErrInvalidInvocation
+		}
+		outputFile, err = newAnonymousOutput()
+		if err != nil {
+			return ToolResult{}, err
+		}
+		defer func() { _ = outputFile.Close() }()
 	}
 
 	executable, err := runner.resolver(invocation.ExecutableID)
@@ -144,8 +199,19 @@ func (runner *Runner) RunInput(ctx context.Context, invocation ToolInvocation, i
 	command := exec.Command(executable, args...)
 	command.Dir = workspace
 	command.Env = runtimeEnvironment(invocation.Environment, workspace, output, invocation.InputMode, inputPath, invocation.Limits)
+	if runner.config.inputStorage == runnerInputAnonymous {
+		command.Env = append(command.Env, "XIRANG_BUNDLED_WORKSPACE=1")
+	}
+	if inputFile != nil {
+		command.ExtraFiles = []*os.File{inputFile}
+		if outputFile != nil {
+			command.ExtraFiles = append(command.ExtraFiles, outputFile)
+		}
+	}
 	if boundedInput != nil {
 		command.Stdin = boundedInput
+	} else if runner.config.inputStorage == runnerInputAnonymous {
+		command.Stdin = strings.NewReader("")
 	}
 	configureToolProcess(command)
 	stdout := newBoundedBuffer(runner.config.StdoutLimit)
@@ -205,6 +271,20 @@ func (runner *Runner) RunInput(ctx context.Context, invocation ToolInvocation, i
 	if err != nil {
 		return ToolResult{}, err
 	}
+	if outputFile != nil {
+		if _, exists := outputs[outputName]; exists || len(outputs) >= invocation.OutputSpec.MaximumFiles {
+			return ToolResult{}, ErrInvalidToolOutput
+		}
+		remaining := invocation.Limits.MaxOutputBytes
+		for _, content := range outputs {
+			remaining -= int64(len(content))
+		}
+		content, err := readAnonymousOutput(outputFile, min(remaining, invocation.Limits.MaxFileBytes))
+		if err != nil {
+			return ToolResult{}, err
+		}
+		outputs[outputName] = content
+	}
 	result := ToolResult{
 		ExitCode: exitCode, Stdout: stdout.String(), Stderr: stderr.String(),
 		StdoutTruncated: stdout.Truncated(), StderrTruncated: stderr.Truncated(), Outputs: outputs,
@@ -263,6 +343,9 @@ func (runner *Runner) RunInputStream(
 	command := exec.Command(executable, args...)
 	command.Dir = workspace
 	command.Env = runtimeEnvironment(invocation.Environment, workspace, output, invocation.InputMode, "", invocation.Limits)
+	if runner.config.inputStorage == runnerInputAnonymous {
+		command.Env = append(command.Env, "XIRANG_BUNDLED_WORKSPACE=1")
+	}
 	command.Stdin = boundedInput
 	configureToolProcess(command)
 	stdout, stdoutWriter, err := os.Pipe()

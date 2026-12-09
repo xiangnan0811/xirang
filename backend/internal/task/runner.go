@@ -919,6 +919,19 @@ func (m *Manager) runTaskWithContext(
 		}
 		return
 	}
+	if err := m.validateReservedRuntimeTaskPaths(execCtx, taskEntity); err != nil {
+		message := err.Error()
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", message, taskEntity.Status)
+		failedAt := time.Now().UTC()
+		if terminalErr := m.failTaskExecutionBeforeExecutor(runCtx, taskID, runID,
+			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
+			map[string]interface{}{"finished_at": &failedAt, "last_error": message}); terminalErr != nil {
+			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("reserved runtime path rejection persistence failed")
+			return
+		}
+		runCompleted = true
+		return
+	}
 	runStartedAt := now
 	m.sampleWriter.BeginRun(taskID, runStartedAt)
 	defer m.sampleWriter.RetireRun(taskID, runStartedAt)

@@ -57,6 +57,7 @@ type backupGAReportResponse struct {
 	AcknowledgedDigest string                     `json:"acknowledged_digest"`
 	ExportRootValid    bool                       `json:"export_root_valid"`
 	KeyDomainsReady    bool                       `json:"key_domains_ready"`
+	CanEnable          bool                       `json:"can_enable"`
 	WorkerOptional     bool                       `json:"worker_optional"`
 	Counts             backupGACountsResponse     `json:"counts"`
 	Conflicts          []backupGAConflictResponse `json:"conflicts"`
@@ -179,6 +180,7 @@ func publicBackupGAReport(report ga.AdminReport) backupGAReportResponse {
 		AcknowledgedDigest: strings.TrimSpace(report.Snapshot.AcknowledgedDigest),
 		ExportRootValid:    report.Snapshot.ExportRootValid,
 		KeyDomainsReady:    report.Snapshot.KeyDomainsReady,
+		CanEnable:          ga.EvaluateEnablement(report.Snapshot) == nil,
 		WorkerOptional:     true,
 		Counts: backupGACountsResponse{
 			Candidates:     report.Inventory.Counts.Candidates,

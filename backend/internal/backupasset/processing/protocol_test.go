@@ -351,6 +351,34 @@ func TestProtocolServicePersistsOnlyTransportDerivedWorkerIdentity(t *testing.T)
 	}
 }
 
+func TestAuthenticatedDrainCannotRetireReplacement(t *testing.T) {
+	db, service := newProtocolServiceHarness(t)
+	identity := WorkerTransportIdentity{Kind: WorkerTransportMTLS, WorkerID: strings.Repeat("a", 32), Fingerprint: strings.Repeat("b", 64)}
+	first := validHandshakeRequest()
+	result, err := service.Handshake(context.Background(), identity, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := first
+	replacement.InstanceID = strings.Repeat("c", 32)
+	if _, err := service.Handshake(context.Background(), identity, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.setDrainingAuthenticated(context.Background(), identity, result.WorkerID, first.InstanceID); !errors.Is(err, ErrWorkerUnauthenticated) {
+		t.Fatalf("old instance drain: %v", err)
+	}
+	var row model.BackupAssetWorkerIdentity
+	if err := db.First(&row, "id = ?", result.WorkerID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.InstanceID != replacement.InstanceID || row.HealthState != "ready" {
+		t.Fatalf("replacement was retired: %+v", row)
+	}
+	if err := service.setDrainingAuthenticated(context.Background(), identity, result.WorkerID, replacement.InstanceID); err != nil {
+		t.Fatalf("replacement drain: %v", err)
+	}
+}
+
 func TestProtocolServiceRemoteRestartAndRevisionCannotInheritActiveAuthority(t *testing.T) {
 	db, service := newProtocolServiceHarness(t)
 	workerID := strings.Repeat("b", 32)

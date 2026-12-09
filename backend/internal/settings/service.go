@@ -2456,7 +2456,7 @@ func validateBackupAssetFoundationConfig(values map[string]string, requireComple
 		return fmt.Errorf("backup_assets.worker_local_socket 不是 clean absolute path")
 	}
 	derivedRoot := resolved["backup_assets.derived_store_root"]
-	if !safePrivateRuntimeRootPath(derivedRoot) {
+	if derivedRoot != "/data/.xirang-asset-runtime/derived" && !safePrivateRuntimeRootPath(derivedRoot) {
 		return fmt.Errorf("backup_assets.derived_store_root 不是安全的专用绝对路径")
 	}
 	if privateRuntimePathsRelated(derivedRoot, resolved["backup_assets.content_cache_root"]) {
@@ -2517,7 +2517,7 @@ func validateBackupAssetFoundationConfig(values map[string]string, requireComple
 		return fmt.Errorf("backup_assets.export.default_profile 不在允许列表")
 	}
 	exportRoot := resolved["backup_assets.export.root"]
-	if !safePrivateRuntimeRootPath(exportRoot) {
+	if exportRoot != "/data/.xirang-asset-runtime/export" && !safePrivateRuntimeRootPath(exportRoot) {
 		return fmt.Errorf("backup_assets.export.root 不是安全的专用绝对路径")
 	}
 	if privateRuntimePathsRelated(exportRoot, resolved["backup_assets.content_cache_root"]) ||

@@ -739,6 +739,19 @@ func (service *WorkerProtocolService) Drain(ctx context.Context, identity Worker
 	return service.protocol.SetDraining(ctx, request.WorkerID)
 }
 
+// RetireBundledWorker atomically fences the inherited connection's cleanup to
+// its authenticated Worker and instance.
+func (service *WorkerProtocolService) RetireBundledWorker(ctx context.Context, identity WorkerTransportIdentity, request WorkerDrainRequest) error {
+	if service == nil || request.SchemaVersion != 1 {
+		return ErrProtocolInvalid
+	}
+	if err := service.beginCall(false); err != nil {
+		return err
+	}
+	defer service.endCall()
+	return service.protocol.setDrainingAuthenticated(ctx, identity, request.WorkerID, request.InstanceID)
+}
+
 func (service *WorkerProtocolService) ActivateSink(ctx context.Context, identity WorkerTransportIdentity, request WorkerSinkActivateRequest) (WorkerSinkActivation, error) {
 	if service == nil {
 		return WorkerSinkActivation{}, ErrProtocolInvalid
@@ -1143,6 +1156,26 @@ func (service *ProtocolService) SetDraining(ctx context.Context, workerID string
 	}
 	updated := service.db.WithContext(ctx).Model(&model.BackupAssetWorkerIdentity{}).
 		Where("id = ? AND trust_state = ? AND health_state IN ?", workerID, "active", []string{"ready", "degraded"}).
+		Updates(map[string]any{"health_state": "draining", "updated_at": service.utcNow()})
+	if updated.Error != nil {
+		return updated.Error
+	}
+	if updated.RowsAffected != 1 {
+		return ErrWorkerUnauthenticated
+	}
+	return nil
+}
+
+// setDrainingAuthenticated fences retirement to the identity and instance that
+// authenticated the request, even if another handshake replaces the row.
+func (service *ProtocolService) setDrainingAuthenticated(ctx context.Context, identity WorkerTransportIdentity, workerID, instanceID string) error {
+	if !validTransportIdentity(identity) || !lowerHex(workerID, 32) || !lowerHex(instanceID, 32) ||
+		(identity.Kind == WorkerTransportMTLS && identity.WorkerID != workerID) {
+		return ErrWorkerUnauthenticated
+	}
+	updated := service.db.WithContext(ctx).Model(&model.BackupAssetWorkerIdentity{}).
+		Where("id = ? AND instance_id = ? AND transport_kind = ? AND transport_fingerprint = ? AND trust_state = ? AND health_state IN ?",
+			workerID, instanceID, string(identity.Kind), identity.Fingerprint, "active", []string{"ready", "degraded", "draining"}).
 		Updates(map[string]any{"health_state": "draining", "updated_at": service.utcNow()})
 	if updated.Error != nil {
 		return updated.Error

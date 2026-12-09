@@ -28,6 +28,256 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestBundledProcessingRejectsInvalidInjectedFingerprint(t *testing.T) {
+	for _, value := range []string{strings.Repeat("a", 63), strings.Repeat("A", 64), strings.Repeat("g", 64), strings.Repeat("a", 65)} {
+		_, err := New(Dependencies{BundledProcessingFingerprint: value})
+		if !errors.Is(err, backupasset.ErrInvalidState) || !strings.Contains(err.Error(), "invalid bundled Processing fingerprint") {
+			t.Fatalf("fingerprint %q: got %v", value, err)
+		}
+	}
+}
+
+func TestBundledProcessingRegistryAndRecoveryUseImageEvidence(t *testing.T) {
+	db := openProcessingRuntimeTestDB(t)
+	root := filepath.Join(t.TempDir(), "derived")
+	foundation := processingRuntimeFoundation(t, db, root, true, false)
+	fingerprint := strings.Repeat("a", 64)
+	managed, err := newProcessingRuntime(processingRuntimeDependencies{
+		DB: db, Foundation: foundation, Keyring: backupasset.NewKeyring(db, time.Now), Lease: processingRuntimeLease(t, db),
+		Source: processingRuntimeSourceFake{}, Authorize: processingRuntimeAssetAuthorizerFake{},
+		ValidateRoot: processingRuntimeRootValidator, RevalidateSource: processingRuntimeSourceRevalidatorFake{},
+		Projection: processingRuntimeProjectionFake{}, BundledProcessingFingerprint: fingerprint,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := managed.Startup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if managed.WorkerProtocol() == nil {
+		t.Fatal("bundled processing did not start without legacy worker flags")
+	}
+	settingsService := settings.NewService(db)
+	for _, key := range []string{"backup_assets.worker_local_enabled", "backup_assets.worker_updater_enabled"} {
+		if err := settingsService.Update(key, "true"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	managed.foundation = backupasset.NewFoundationService(settingsService)
+	config, err := managed.ProcessingConfig()
+	if err != nil || !config.LocalWorker.Enabled || config.RemoteWorker.Enabled || !config.Updater.Enabled {
+		t.Fatalf("bundled transport configuration: %+v, %v", config, err)
+	}
+	if err := managed.RequestProcessingUpdaterScan(context.Background()); !errors.Is(err, processing.ErrProcessingDisabled) {
+		t.Fatalf("bundled updater scan: %v", err)
+	}
+	if err := managed.ActivateProcessingUpdaterCandidate(context.Background(), ProcessingUpdaterActivationRequest{CandidateID: strings.Repeat("1", 32)}); !errors.Is(err, processing.ErrProcessingDisabled) {
+		t.Fatalf("bundled updater activation: %v", err)
+	}
+	profile, ok := capabilityspec.Lookup(capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1, false)
+	if !ok {
+		t.Fatal("missing malware profile")
+	}
+	registry, err := managed.activeProductionCapabilityRegistry(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeline, ok := registry.ActivePipelineFingerprint(profile.Capability, profile.OutputProfile)
+	if !ok || pipeline == "" {
+		t.Fatal("bundled registry missing malware pipeline")
+	}
+	now := time.Now().UTC()
+	asset := content.AuthorizedAsset{
+		Ref:                 backupasset.AssetRef{RecoveryPointID: strings.Repeat("1", 32), EntryID: strings.Repeat("2", 64)},
+		CatalogGenerationID: strings.Repeat("3", 32), Provider: backupasset.ProviderRsync,
+		ProviderCapabilityRevision: 1, SourceFingerprint: "source-v1", EntryFingerprint: strings.Repeat("4", 64),
+		FingerprintStrength: "strong", Size: 256,
+	}
+	if seeded := seedProcessingRuntimeMalwareEvidence(t, db, now, asset, fingerprint); seeded != pipeline {
+		t.Fatalf("registry pipeline %q differs from evidence %q", pipeline, seeded)
+	}
+	if err := db.Model(&model.BackupAssetUpdaterMetadata{}).Where("state = ?", "active").Update("bundle_fingerprint", strings.Repeat("b", 64)).Error; err != nil {
+		t.Fatal(err)
+	}
+	item := model.BackupAssetRecoveryPlanItem{RecoveryPointID: asset.Ref.RecoveryPointID, CatalogGenerationID: asset.CatalogGenerationID, EntryID: asset.Ref.EntryID}
+	adapter := &managedRecoveryEligibilitySecurityAdapter{runtime: managed}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		identity, err := managed.activePublicationIdentityTx(context.Background(), tx, profile.Capability, profile.OutputProfile)
+		if err != nil || identity.PipelineFingerprint != pipeline || identity.SecurityPolicyRevision != processingSecurityPolicyRevision {
+			return fmt.Errorf("publication identity=%+v: %v", identity, err)
+		}
+		rows, bundle, err := adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(context.Background(), tx, []model.BackupAssetRecoveryPlanItem{item}, true)
+		if err != nil || len(rows) != 1 || bundle != fingerprint || rows[0].PipelineFingerprint != pipeline {
+			return fmt.Errorf("recovery evidence=%+v bundle=%q: %v", rows, bundle, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	other := &managedRecoveryEligibilitySecurityAdapter{runtime: &managedProcessingRuntime{db: db, bundledProcessingFingerprint: strings.Repeat("b", 64)}}
+	if _, _, err := other.loadManagedRecoveryEligibilitySecurityEvidenceTx(context.Background(), db, []model.BackupAssetRecoveryPlanItem{item}, false); err == nil {
+		t.Fatal("recovery accepted evidence from a different image bundle")
+	}
+}
+
+func TestBundledScannerRequiresCurrentRegisteredCapability(t *testing.T) {
+	fingerprint := strings.Repeat("a", 64)
+	runtime := &managedProcessingRuntime{bundledProcessingFingerprint: fingerprint, bundledResult: make(chan struct{})}
+	registry, err := productionCapabilityRegistryForFingerprint(fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeline, ok := registry.ActivePipelineFingerprint(capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1)
+	if !ok {
+		t.Fatal("scanner pipeline unavailable")
+	}
+	result := processing.HandshakeResult{TrustState: "active", HealthState: "ready"}
+	request := processing.HandshakeRequest{BackgroundSlots: 1}
+	runtime.bundledRegistered(request, result)
+	if runtime.bundledScannerAvailable() {
+		t.Fatal("capability-free registration admitted scanner")
+	}
+	request.Capabilities = []processing.CapabilityAdvertisement{{
+		Capability: capabilityspec.CapabilityMalwareScan, CapabilitySchema: "malware.scan.v1",
+		OutputProfile: capabilityspec.ProfileSignatureScanV1, PipelineFingerprint: pipeline,
+		InputModes: []processing.ProtocolInputMode{processing.ProtocolInputStat},
+		Limits:     processing.ProtocolCapabilityLimits{MaxInputBytes: 1024},
+	}}
+	runtime.bundledRegistered(request, result)
+	if runtime.bundledScannerAvailable() {
+		t.Fatal("stat-only registration admitted scanner")
+	}
+	request.Capabilities[0].InputModes = append(request.Capabilities[0].InputModes, processing.ProtocolInputRange)
+	runtime.bundledRegistered(request, result)
+	if !runtime.bundledScannerAvailable() {
+		t.Fatal("compatible registration did not admit scanner")
+	}
+	runtime.bundledClosed()
+	if runtime.bundledScannerAvailable() {
+		t.Fatal("closed session retained scanner authority")
+	}
+}
+
+func TestBundledDisconnectExpiresAttemptsWithoutBackfill(t *testing.T) {
+	for _, mode := range []string{"disconnected", "disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			fixture := newRuntimeQuotaFixture(t, "sqlite", "")
+			runtime := fixture.runtime[0]
+			runtime.metrics = processing.NoopMetrics{}
+			runtime.bundledProcessingFingerprint = strings.Repeat("a", 64)
+			runtime.bundledResult = make(chan struct{})
+			runtime.bundledPull.Store(true)
+			runtime.ready.Store(true)
+			var err error
+			runtime.reconciler, err = processing.NewReconciler(runtime.coordinator, fixture.grants[0], runtime.now, processing.ReconcilerConfig{BatchSize: 100, RetryBase: time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture.queue(t, 0, 1)
+			leased, err := runtime.coordinator.PullAttempt(ctx, processing.PullRequest{WorkerID: fixture.worker}, fixture.grants[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var descriptor processing.WorkDescriptorV1
+			if err := json.Unmarshal(leased.Lease.DescriptorCanonical, &descriptor); err != nil {
+				t.Fatal(err)
+			}
+			descriptor.Source.EntryID = fixture.entries[1]
+			if mode == "disconnected" {
+				runtime.bundledClosed()
+			} else if err := runtime.settings.Update("backup_assets.enabled", "false"); err != nil {
+				t.Fatal(err)
+			}
+			fixture.now = leased.Lease.WorkerLeaseExpiresAt.Add(time.Second)
+			if err := runtime.reconcileTick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			fixture.now = fixture.now.Add(2 * time.Second)
+			if err := runtime.reconcileTick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var job model.BackupAssetProcessingJob
+			var attempt model.BackupAssetProcessingAttempt
+			var lease model.RecoveryPointLease
+			var grants []model.BackupAssetProcessingGrant
+			for _, query := range []struct {
+				dest any
+				id   string
+			}{{&job, leased.Lease.JobID}, {&attempt, leased.Lease.AttemptID}, {&lease, leased.Lease.RecoveryPointFence.LeaseID}} {
+				if err := fixture.db[0].First(query.dest, "id = ?", query.id).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := fixture.db[0].Where("attempt_id = ?", attempt.ID).Find(&grants).Error; err != nil {
+				t.Fatal(err)
+			}
+			if job.State != string(processing.ProcessingRetryWait) || job.CurrentAttemptID != nil || attempt.State != "expired" || attempt.IsCurrent || lease.Status == string(backupasset.LeaseActive) {
+				t.Fatalf("expiry left authority active: job=%+v attempt=%+v lease=%+v", job, attempt, lease)
+			}
+			if len(grants) != 2 {
+				t.Fatalf("grant count=%d, want 2", len(grants))
+			}
+			for _, grant := range grants {
+				if grant.State != string(processing.GrantRevoked) || grant.RevocationReason != "lease_lost" {
+					t.Fatalf("grant not revoked: %+v", grant)
+				}
+			}
+			if _, err := runtime.coordinator.TransitionAttempt(ctx, processing.AttemptTransitionRequest{
+				JobID: job.ID, AttemptID: attempt.ID, WorkerID: fixture.worker, ExpectedRevision: job.TransitionRevision, To: processing.ProcessingFetching,
+			}); !errors.Is(err, processing.ErrAttemptLost) {
+				t.Fatalf("stale attempt transition: %v", err)
+			}
+			policy, _, err := runtime.coordinator.BackfillSnapshot(ctx)
+			if err != nil || !policy.Paused {
+				t.Fatalf("backfill policy=%+v err=%v", policy, err)
+			}
+			_, err = runtime.coordinator.RequestWork(ctx, processing.WorkRequest{Descriptor: descriptor, Interest: processing.InterestRequest{
+				OwnerKind: processing.InterestSystem, OwnerKey: "after-disconnect", PriorityClass: processing.PriorityBackground, Priority: 100,
+			}})
+			if !errors.Is(err, processing.ErrBackfillDenied) {
+				t.Fatalf("background work after %s: %v", mode, err)
+			}
+			fixture.queue(t, 0, 0)
+			var count int64
+			if err := fixture.db[0].Model(&model.BackupAssetProcessingJob{}).Count(&count).Error; err != nil || count != 1 {
+				t.Fatalf("jobs after %s=%d err=%v", mode, count, err)
+			}
+		})
+	}
+}
+
+func TestProcessingBackfillPolicySeesTransactionalGlobalDisable(t *testing.T) {
+	fixture := newRuntimeQuotaFixture(t, "sqlite", "")
+	runtime := fixture.runtime[0]
+	ctx := context.Background()
+	before, _, err := runtime.coordinator.BackfillSnapshot(ctx)
+	if err != nil || before.Paused {
+		t.Fatalf("legacy backfill policy=%+v err=%v", before, err)
+	}
+	rollback := errors.New("rollback settings")
+	err = fixture.db[0].Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.SystemSetting{}).Where("key = ?", "backup_assets.enabled").Update("value", "false").Error; err != nil {
+			return err
+		}
+		policy, err := runtime.foundation.ProcessingBackfillConfigTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !policy.Paused || policy.BatchSize != before.BatchSize || policy.JobsPerHour != before.JobsPerHour {
+			t.Fatalf("transactional disabled policy=%+v, before=%+v", policy, before)
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatalf("settings transaction: %v", err)
+	}
+	after, _, err := runtime.coordinator.BackfillSnapshot(ctx)
+	if err != nil || after != before {
+		t.Fatalf("legacy policy after rollback=%+v, before=%+v, err=%v", after, before, err)
+	}
+}
+
 func TestProcessingRuntimeDisabledOrUnconfiguredDoesNotCreateDerivedState(t *testing.T) {
 	for _, testCase := range []struct {
 		name    string
@@ -468,9 +718,16 @@ func TestProcessingRuntimeSecretContinuationIsDefaultOffCompleteOnlyAndIdempoten
 		t.Fatal(err)
 	}
 	seedProcessingRuntimeSecretContinuation(t, db, now)
+	settingsService := settings.NewService(db)
+	if err := settingsService.UpdateMany(map[string]string{
+		"backup_assets.enabled":                    "true",
+		"backup_assets.processing_secret_classify": "false",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	runtime := &managedProcessingRuntime{
 		db: db, coordinator: coordinator, now: func() time.Time { return now },
-		config: backupasset.ProcessingConfig{SecretClassify: false},
+		foundation: backupasset.NewFoundationService(settingsService),
 	}
 	type secretContinuationScheduler interface {
 		scheduleSecretContinuations(context.Context) (int, error)
@@ -482,9 +739,17 @@ func TestProcessingRuntimeSecretContinuationIsDefaultOffCompleteOnlyAndIdempoten
 	if scheduled, err := scheduler.scheduleSecretContinuations(context.Background()); err != nil || scheduled != 0 {
 		t.Fatalf("default-off secret continuations=%d err=%v", scheduled, err)
 	}
-	runtime.config.SecretClassify = true
+	if err := runtime.reconcile(context.Background()); err != nil {
+		t.Fatalf("default-off secret continuation reconcile: %v", err)
+	}
+	if err := settingsService.Update("backup_assets.processing_secret_classify", "true"); err != nil {
+		t.Fatal(err)
+	}
 	if err := runtime.reconcile(context.Background()); err != nil {
 		t.Fatalf("enabled secret continuation reconcile: %v", err)
+	}
+	if err := runtime.reconcile(context.Background()); err != nil {
+		t.Fatalf("replayed secret continuation reconcile: %v", err)
 	}
 	if scheduled, err := scheduler.scheduleSecretContinuations(context.Background()); err != nil || scheduled != 0 {
 		t.Fatalf("replayed secret continuations=%d err=%v", scheduled, err)

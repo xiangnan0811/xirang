@@ -1013,6 +1013,28 @@ func TestLinuxOfficePolicyAndLandlockContract(t *testing.T) {
 	if fontsAccess != wantFonts {
 		t.Fatalf("Office /etc/fonts Landlock access=%#x want=%#x", fontsAccess, wantFonts)
 	}
+
+	request.BundledWorkspace = true
+	request.HomeDir = "/dev/shm/xirang-asset-jobs/job-office/home"
+	request.OutputDir = "/dev/shm/xirang-asset-jobs/job-office/output"
+	request.InputPath = sandboxInputFDPath
+	bundledRoots := make(map[string]uint64)
+	for _, root := range sandboxLandlockRoots(request, 3) {
+		bundledRoots[root.path] = root.access
+	}
+	for _, path := range []string{"/tmp", "/etc/ld.so.cache", sandboxInputFDPath} {
+		if _, exists := bundledRoots[path]; exists {
+			t.Fatalf("bundled Office unexpectedly grants %q", path)
+		}
+	}
+	for _, path := range []string{request.HomeDir, request.OutputDir} {
+		if bundledRoots[path]&unix.LANDLOCK_ACCESS_FS_WRITE_FILE == 0 {
+			t.Fatalf("bundled Office workspace %q is not writable", path)
+		}
+	}
+	if bundledRoots["/dev/urandom"] != unix.LANDLOCK_ACCESS_FS_READ_FILE || bundledRoots["/etc/fonts"] != wantFonts {
+		t.Fatalf("bundled Office runtime access: urandom=%#x fonts=%#x", bundledRoots["/dev/urandom"], bundledRoots["/etc/fonts"])
+	}
 }
 
 func TestLinuxOfficeSeccompAllowsAFUNIXServerButDeniesOtherSocketOperations(t *testing.T) {

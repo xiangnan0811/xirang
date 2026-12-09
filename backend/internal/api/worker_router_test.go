@@ -545,6 +545,10 @@ func (fake *workerProtocolAPIFake) Drain(_ context.Context, identity processing.
 	return fake.drainErr
 }
 
+func (fake *workerProtocolAPIFake) RetireBundledWorker(ctx context.Context, identity processing.WorkerTransportIdentity, request processing.WorkerDrainRequest) error {
+	return fake.Drain(ctx, identity, request)
+}
+
 type workerRouterReadHandle struct {
 	*bytes.Reader
 }

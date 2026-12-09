@@ -42,7 +42,9 @@ start_supercronic() {
 }
 
 start_backend() {
-  if is_root; then
+  if is_root && [ -x /usr/local/bin/xirang-bundled-worker-supervisor ]; then
+    /usr/local/bin/xirang-bundled-worker-supervisor &
+  elif is_root; then
     su -s /bin/sh xirang -c 'exec /usr/local/bin/xirang' &
   else
     /usr/local/bin/xirang &
@@ -50,9 +52,45 @@ start_backend() {
   XIRANG_PID=$!
 }
 
+asset_store_root() {
+  legacy_root=$1
+  bundled_root=$2
+  if ! mount_options=$(awk -v root="$legacy_root" '$5 == root { print $6; exit }' /proc/self/mountinfo); then
+    printf '%s\n' "$legacy_root"
+    return
+  fi
+  if [ -z "$mount_options" ]; then
+    printf '%s\n' "$bundled_root"
+    return
+  fi
+  case "$mount_options" in
+    rw|rw,*)
+      if is_root && [ -d "$legacy_root" ] && [ ! -L "$legacy_root" ] &&
+        entries=$(find "$legacy_root" -mindepth 1 -maxdepth 1 -print -quit) && [ -z "$entries" ]; then
+        chown xirang:xirang "$legacy_root" && chmod 0700 "$legacy_root" || true
+      fi
+      ;;
+  esac
+  printf '%s\n' "$legacy_root"
+}
+
+case "${BACKUP_ASSETS_DERIVED_STORE_ROOT:-}" in
+  *[![:space:]]*) ;;
+  *) export BACKUP_ASSETS_DERIVED_STORE_ROOT=$(asset_store_root \
+    /var/lib/xirang-asset-runtime/derived /data/.xirang-asset-runtime/derived) ;;
+esac
+case "${BACKUP_ASSETS_EXPORT_ROOT:-}" in
+  *[![:space:]]*) ;;
+  *) export BACKUP_ASSETS_EXPORT_ROOT=$(asset_store_root \
+    /var/lib/xirang-asset-runtime/export /data/.xirang-asset-runtime/export) ;;
+esac
+
 # 修复 bind mount 目录权限（宿主机目录可能是 root 所有）
 if is_root; then
-  chown -R xirang:xirang /data /backup /logs 2>/dev/null || true
+  chown xirang:xirang /data 2>/dev/null || true
+  find /data -mindepth 1 -maxdepth 1 ! -name .xirang-asset-runtime \
+    -exec chown -hR xirang:xirang '{}' + 2>/dev/null || true
+  chown -R xirang:xirang /backup /logs 2>/dev/null || true
 fi
 mkdir -p /backup/db /logs
 if is_root; then

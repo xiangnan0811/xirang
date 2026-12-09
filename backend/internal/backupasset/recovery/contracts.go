@@ -119,11 +119,12 @@ type RecoveryReconciliationCounts struct {
 }
 
 type RecoveryReconciliationResult struct {
-	State      RecoveryReconciliationState     `json:"state"`
-	Complete   bool                            `json:"complete"`
-	NextCursor string                          `json:"next_cursor,omitempty"`
-	Counts     RecoveryReconciliationCounts    `json:"counts"`
-	Findings   []RecoveryReconciliationFinding `json:"findings"`
+	State          RecoveryReconciliationState     `json:"state"`
+	Complete       bool                            `json:"complete"`
+	NextCursor     string                          `json:"next_cursor,omitempty"`
+	Counts         RecoveryReconciliationCounts    `json:"counts"`
+	Findings       []RecoveryReconciliationFinding `json:"findings"`
+	AdmissionReady bool                            `json:"-"`
 }
 
 func (RecoveryReconciliationResult) String() string {

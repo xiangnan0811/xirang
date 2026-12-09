@@ -316,6 +316,22 @@ func TestManagedRecoveryEligibilitySecurityAdapterAggregatesEveryPlanItemAndReva
 	if reader.calls != readsBeforeRevalidation {
 		t.Fatalf("tx revalidation performed external artifact reads: before=%d after=%d", readsBeforeRevalidation, reader.calls)
 	}
+	runtime.bundledProcessingFingerprint = bundleFingerprint
+	if _, err := adapter.ObserveRecoveryEligibilitySecurity(context.Background(), binding); !errors.Is(err, backupasset.ErrCapabilityUnavailable) {
+		t.Fatalf("offline scanner observation error=%v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return adapter.RevalidateRecoveryEligibilitySecurityTx(context.Background(), tx, binding, observed)
+	}); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("offline scanner revalidation error=%v", err)
+	}
+	runtime.bundledScanner.Store(true)
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return adapter.RevalidateRecoveryEligibilitySecurityTx(context.Background(), tx, binding, observed)
+	}); err != nil {
+		t.Fatalf("restored scanner revalidation: %v", err)
+	}
+	runtime.bundledProcessingFingerprint = ""
 
 	if err := db.Model(&model.BackupAssetDerivedArtifact{}).Where("id = ?", evidence[1].ArtifactID).
 		Update("plaintext_digest", strings.Repeat("f", 64)).Error; err != nil {
@@ -410,6 +426,12 @@ func TestManagedRecoveryPlanSecurityAuthorityBuildsBoundedPreCreateEvidence(t *t
 		evidence.Items[0].TargetRelativeLocator != assets[0].Path || evidence.Items[0].ContentDigest != assets[0].EntryFingerprint ||
 		!evidence.ObservedAt.Equal(now) || reader.calls != 2 {
 		t.Fatalf("pre-create security evidence=%#v reads=%d", evidence, reader.calls)
+	}
+	adapter.runtime.bundledProcessingFingerprint = bundleFingerprint
+	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), recovery.RecoveryPlanSecurityRequest{
+		RequesterID: 41, Selection: selection, MaxItems: 2, MaxBytes: 8192,
+	}); !errors.Is(err, backupasset.ErrCapabilityUnavailable) {
+		t.Fatalf("offline scanner plan security error=%v", err)
 	}
 	encoded, marshalErr := json.Marshal(evidence)
 	formatted := fmt.Sprintf("%+v %#v", evidence, evidence)

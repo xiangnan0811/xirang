@@ -48,45 +48,59 @@ check_offline_apk_profile() {
     .[]
   ' "$BUILD_INPUTS_LOCK") || fail "Core exact package roots are invalid: $role"
   actual_packages=$(awk -v role="$role" '
-    $0 == "RUN --network=none --mount=from=" role "-inputs,source=/inputs,target=/build-inputs \\" {
-      blocks++
-      state = 1
-      next
-    }
-    state == 1 {
-      if ($0 != "    sh /build-inputs/install.sh " role " \"$TARGETARCH\" -- \\") invalid = 1
-      state = 2
-      next
-    }
-    state == 2 {
+    {
       line = $0
-      sub(/[[:space:]]+\\$/, "", line)
-      sub(/^[[:space:]]+/, "", line)
-      sub(/[[:space:]]+$/, "", line)
-      if (line !~ /^[A-Za-z0-9][A-Za-z0-9+_.-]*=[^[:space:]=]+$/) invalid = 1
-      print line
-      if ($0 !~ /\\$/) {
-        state = 0
-        completed++
+      continuation = sub(/\\[[:space:]]*$/, "", line)
+      instruction = instruction " " line
+      if (continuation) next
+      gsub(/[[:space:]]+/, " ", instruction)
+      sub(/^ /, "", instruction)
+      sub(/ $/, "", instruction)
+      if (instruction ~ /^FROM /) target_arch = 0
+      if (instruction == "ARG TARGETARCH") target_arch = 1
+      prefix = "RUN --network=none --mount=from=" role "-inputs,source=/inputs,target=/build-inputs sh /build-inputs/install.sh " role " \"$TARGETARCH\" -- "
+      if (index(instruction, prefix) == 1) {
+        blocks++
+        if (!target_arch) invalid = 1
+        count = split(substr(instruction, length(prefix) + 1), packages, " ")
+        for (i = 1; i <= count; i++) {
+          if (packages[i] !~ /^[A-Za-z0-9][A-Za-z0-9+_.-]*=[^[:space:]=]+$/) invalid = 1
+          print packages[i]
+        }
       }
+      instruction = ""
     }
-    END { exit invalid || blocks != 1 || completed != 1 || state != 0 ? 1 : 0 }
+    END { exit invalid || blocks != 1 || instruction != "" ? 1 : 0 }
   ' "$DOCKERFILE") || fail "Core APK installation is not a single closed offline transaction: $role"
   [[ "$actual_packages" == "$expected_packages" ]] || fail "Core package roots differ from the preserved transaction: $role"
 }
 
 check_offline_apk_profile cgo-builder
 check_offline_apk_profile supercronic-builder
+check_offline_apk_profile clamav-builder
 check_offline_apk_profile core-runtime
+grep -Fqx -- "FROM $(locked_ref profiles worker-runtime) AS worker-runtime-inputs" "$DOCKERFILE" ||
+  fail "Core Worker APK archive differs from the retained lock"
 awk '
-  /^FROM / { target_arch = 0 }
-  /^ARG TARGETARCH$/ { target_arch = 1 }
-  /^RUN --network=none --mount=from=/ {
-    installs++
-    if (!target_arch) invalid = 1
+  {
+    line = $0
+    continuation = sub(/\\[[:space:]]*$/, "", line)
+    instruction = instruction " " line
+    if (continuation) next
+    gsub(/[[:space:]]+/, " ", instruction)
+    sub(/^ /, "", instruction)
+    sub(/ $/, "", instruction)
+    if (instruction ~ /^FROM /) target_arch = 0
+    if (instruction == "ARG TARGETARCH") target_arch = 1
+    expected = "RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs --mount=from=worker-runtime-inputs,source=/inputs,target=/worker-inputs --mount=type=bind,source=scripts/install-bundled-worker-inputs.sh,target=/tmp/install-bundled-worker-inputs.sh sh /tmp/install-bundled-worker-inputs.sh \"$TARGETARCH\" /core-inputs /worker-inputs"
+    if (instruction == expected) {
+      installs++
+      if (!target_arch) invalid = 1
+    }
+    instruction = ""
   }
-  END { exit invalid || installs != 3 ? 1 : 0 }
-' "$DOCKERFILE" || fail "Core offline APK installation does not bind the target architecture"
+  END { exit invalid || installs != 1 || instruction != "" ? 1 : 0 }
+' "$DOCKERFILE" || fail "Core bundled Worker offline APK installation does not bind the target architecture"
 if sed '/^[[:space:]]*#/d' "$DOCKERFILE" |
   grep -E '(^|[^[:alnum:]_.-])apk(\.static)?([^[:alnum:]_./-]|$)' >/dev/null; then
   fail "all-in-one Dockerfile bypasses its closed offline APK inputs"
@@ -158,6 +172,46 @@ if [[ "${CORE_COMPOSE_RUNTIME_PIN_MUTATION_CHILD:-0}" != "1" ]]; then
     wrong-supercronic-apk-profile \
     's/install.sh supercronic-builder /install.sh cgo-builder /' \
     "supercronic package guard accepted a different installation profile"
+  assert_runtime_pin_mutation_rejected \
+    unbound-cgo-apk-architecture \
+    's/install.sh cgo-builder "$TARGETARCH"/install.sh cgo-builder amd64/' \
+    "CGO package guard accepted a fixed installation architecture"
+  assert_runtime_pin_mutation_rejected \
+    unbound-supercronic-apk-architecture \
+    's/install.sh supercronic-builder "$TARGETARCH"/install.sh supercronic-builder amd64/' \
+    "supercronic package guard accepted a fixed installation architecture"
+  assert_runtime_pin_mutation_rejected \
+    unbound-core-apk-architecture \
+    's/install.sh core-runtime "$TARGETARCH"/install.sh core-runtime amd64/' \
+    "Core package guard accepted a fixed installation architecture"
+  assert_runtime_pin_mutation_rejected \
+    missing-clamav-stage-architecture \
+    '/^FROM .* AS clamav-native$/,/^FROM /{/^ARG TARGETARCH$/d;}' \
+    "ClamAV package guard accepted an undeclared stage architecture"
+  assert_runtime_pin_mutation_rejected \
+    missing-core-stage-architecture \
+    '/^FROM [^[:space:]]*$/,/^VOLUME /{/^ARG TARGETARCH$/d;}' \
+    "Core and bundled Worker package guard accepted an undeclared stage architecture"
+  assert_runtime_pin_mutation_rejected \
+    changed-clamav-apk-root \
+    's/cmake=4.1.3-r0/cmake=4.1.3-r1/' \
+    "ClamAV package guard accepted a root outside its locked transaction"
+  assert_runtime_pin_mutation_rejected \
+    networked-clamav-apk-install \
+    's/RUN --network=none --mount=from=clamav-builder-inputs,source=\/inputs,target=\/build-inputs/RUN --network=default --mount=from=clamav-builder-inputs,source=\/inputs,target=\/build-inputs/' \
+    "ClamAV package guard accepted package network access"
+  assert_runtime_pin_mutation_rejected \
+    unbound-clamav-apk-architecture \
+    's/install.sh clamav-builder "$TARGETARCH"/install.sh clamav-builder amd64/' \
+    "ClamAV package guard accepted a fixed installation architecture"
+  assert_runtime_pin_mutation_rejected \
+    unbound-bundled-apk-architecture \
+    's/install-bundled-worker-inputs.sh "$TARGETARCH"/install-bundled-worker-inputs.sh amd64/' \
+    "bundled Worker package guard accepted a fixed installation architecture"
+  assert_runtime_pin_mutation_rejected \
+    networked-bundled-apk-install \
+    's/RUN --network=none --mount=from=core-runtime-inputs,source=\/inputs,target=\/core-inputs/RUN --network=default --mount=from=core-runtime-inputs,source=\/inputs,target=\/core-inputs/' \
+    "bundled Worker package guard accepted package network access"
   assert_runtime_pin_mutation_rejected \
     missing-target-architecture \
     '/^ARG TARGETARCH$/d' \

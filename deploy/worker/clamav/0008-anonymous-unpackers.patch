@@ -1,0 +1,248 @@
+--- a/libclamav/bytecode_api.c
++++ b/libclamav/bytecode_api.c
+@@ -39,6 +39,7 @@
+ #include <bzlib.h>
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "clambc.h"
+ #include "bytecode.h"
+ #include "bytecode_priv.h"
+@@ -215,31 +216,39 @@
+         return -1;
+     }
+     if (-1 == ctx->outfd) {
+-        ctx->tempfile = cli_gentemp_with_prefix(cctx ? cctx->sub_tmpdir : NULL, "bcapi_write");
++        cli_anon_scratch scratch;
++        cl_error_t status = cli_anon_scratch_create(&scratch, "clamav-bytecode");
++        if (status != CL_SUCCESS) {
++            if (cctx) cli_xirang_incomplete(cctx, status);
++            cli_event_error_str(EV, "cli_bcapi_write: Can't create temporary file");
++            return -1;
++        }
++        ctx->tempfile = cli_safer_strdup(scratch.path);
+         if (!ctx->tempfile) {
+-            cli_dbgmsg("Bytecode API: Unable to allocate memory for tempfile\n");
++            cli_anon_scratch_close(&scratch);
++            if (cctx) cli_xirang_incomplete(cctx, CL_EMEM);
+             cli_event_error_oom(EV, 0);
+             return -1;
+         }
+-        ctx->outfd = open(ctx->tempfile, O_RDWR | O_CREAT | O_EXCL | O_TRUNC | O_BINARY, 0600);
+-        if (ctx->outfd == -1) {
+-            cli_warnmsg("Bytecode API: Can't create file %s: %s\n", ctx->tempfile, cli_strerror(errno, err, sizeof(err)));
+-            cli_event_error_str(EV, "cli_bcapi_write: Can't create temporary file");
+-            free(ctx->tempfile);
+-            return -1;
+-        }
+-        cli_dbgmsg("bytecode opened new tempfile: %s\n", ctx->tempfile);
++        ctx->outfd = scratch.fd;
+     }
+ 
+     cli_event_fastdata(ctx->bc_events, BCEV_WRITE, data, len);
+-    if (cli_checklimits("bytecode api", cctx, ctx->written + len, 0, 0))
+-        return -1;
++    {
++        cl_error_t status = cli_checklimits("bytecode api", cctx, ctx->written + len, 0, 0);
++        if (status != CL_SUCCESS) {
++            if (cctx) cli_xirang_incomplete(cctx, status);
++            return -1;
++        }
++    }
+     res = cli_writen(ctx->outfd, data, (size_t)len);
+-    if (res > 0) ctx->written += res;
+-    if (res == (size_t)-1) {
++    if (res != (size_t)len) {
++        if (cctx) cli_xirang_incomplete(cctx, CL_EWRITE);
+         cli_warnmsg("Bytecode API: write failed: %s\n", cli_strerror(errno, err, sizeof(err)));
+         cli_event_error_str(EV, "cli_bcapi_write: write failed");
++        return -1;
+     }
++    ctx->written += res;
+     return (int32_t)res;
+ }
+ 
+@@ -540,33 +549,34 @@
+     cli_dbgmsg("previous tempfile had %u bytes\n", ctx->written);
+     if (!ctx->written)
+         return 0;
+-    if (ctx->ctx && cli_updatelimits(ctx->ctx, ctx->written))
+-        return -1;
++    cctx = (cli_ctx *)ctx->ctx;
++    if (cctx) {
++        cl_error_t status = cli_updatelimits(cctx, ctx->written);
++        if (status != CL_SUCCESS) {
++            cli_xirang_incomplete(cctx, status);
++            return -1;
++        }
++    }
+     ctx->written = 0;
+     if (lseek(ctx->outfd, 0, SEEK_SET) == -1) {
+         cli_dbgmsg("bytecode: call to lseek() has failed\n");
++        if (cctx) cli_xirang_incomplete(cctx, CL_ESEEK);
+         return CL_ESEEK;
+     }
+     cli_dbgmsg("bytecode: scanning extracted file %s\n", ctx->tempfile);
+-    cctx = (cli_ctx *)ctx->ctx;
+     if (cctx) {
+         res = cli_magic_scan_desc_type(ctx->outfd, ctx->tempfile, cctx, ctx->containertype, NULL, LAYER_ATTRIBUTES_NONE);
+         if (res == CL_VIRUS) {
+             ctx->virname = cli_get_last_virus(cctx);
+             ctx->found   = 1;
+         }
++        if (res != CL_SUCCESS && res != CL_VIRUS)
++            cli_xirang_incomplete(cctx, res);
+     }
+-    if ((cctx && cctx->engine->keeptmp) ||
+-        (ftruncate(ctx->outfd, 0) == -1)) {
+-        close(ctx->outfd);
+-        ctx->outfd = -1;
+-
+-        if (!(cctx && cctx->engine->keeptmp) && ctx->tempfile) {
+-            cli_unlink(ctx->tempfile);
+-        }
+-        free(ctx->tempfile);
+-        ctx->tempfile = NULL;
+-    }
++    close(ctx->outfd);
++    ctx->outfd = -1;
++    free(ctx->tempfile);
++    ctx->tempfile = NULL;
+     cli_dbgmsg("bytecode: extracting new file with id %u\n", id);
+     return res;
+ }
+--- a/libclamav/bytecode.c
++++ b/libclamav/bytecode.c
+@@ -123,10 +123,6 @@
+         close(ctx->outfd);
+         ctx->outfd = -1;
+ 
+-        cli_ctx *cctx = ctx->ctx;
+-        if (ctx->tempfile && (!cctx || !cctx->engine->keeptmp)) {
+-            cli_unlink(ctx->tempfile);
+-        }
+         free(ctx->tempfile);
+         ctx->tempfile = NULL;
+     }
+@@ -2952,7 +2948,7 @@
+             char *tempfile;
+ 
+             int fd = cli_bytecode_context_getresult_file(ctx, &tempfile);
+-            if (fd && fd != -1) {
++            if (fd != -1) {
+                 if (cctx->engine->keeptmp) {
+                     cli_dbgmsg("Bytecode %u unpacked file saved in %s\n",
+                                bc->id, tempfile);
+@@ -2960,24 +2956,18 @@
+                     cli_dbgmsg("Bytecode %u unpacked file\n", bc->id);
+                 }
+ 
+-                lseek(fd, 0, SEEK_SET);
+                 cli_dbgmsg("***** Scanning unpacked file ******\n");
+-
+-                ret = cli_magic_scan_desc(fd, tempfile, cctx, NULL, LAYER_ATTRIBUTES_NONE);
+-
+-                if (!cctx->engine->keeptmp) {
+-                    if (ftruncate(fd, 0) == -1) {
+-                        cli_dbgmsg("ftruncate failed on %d\n", fd);
+-                    }
++                if (lseek(fd, 0, SEEK_SET) == -1) {
++                    ret = cli_xirang_incomplete(cctx, CL_ESEEK);
++                } else {
++                    ret = cli_magic_scan_desc(fd, tempfile, cctx, NULL, LAYER_ATTRIBUTES_NONE);
++                    if (ret != CL_SUCCESS && ret != CL_VIRUS)
++                        cli_xirang_incomplete(cctx, ret);
+                 }
+ 
++
+                 close(fd);
+ 
+-                if (!cctx->engine->keeptmp) {
+-                    if (tempfile && cli_unlink(tempfile)) {
+-                        ret = CL_EUNLINK;
+-                    }
+-                }
+ 
+                 free(tempfile);
+ 
+--- a/libclamav/elf.c
++++ b/libclamav/elf.c
+@@ -864,10 +864,13 @@
+         if (ndesc != -1 && tempfile) {
+             cli_dbgmsg("cli_scanelf: Unpacked and rebuilt ELF executable saved in %s\n", tempfile);
+ 
+-            lseek(ndesc, 0, SEEK_SET);
+-
+             cli_dbgmsg("***** Scanning rebuilt ELF file *****\n");
+-            ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++            if (lseek(ndesc, 0, SEEK_SET) == -1)
++                ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++            else
++                ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++            if (ret != CL_SUCCESS && ret != CL_VIRUS)
++                cli_xirang_incomplete(ctx, ret);
+         }
+     }
+ 
+@@ -877,9 +880,6 @@
+         close(ndesc);
+     }
+     if (NULL != tempfile) {
+-        if (!ctx->engine->keeptmp) {
+-            (void)cli_unlink(tempfile);
+-        }
+         free(tempfile);
+     }
+ 
+--- a/libclamav/macho.c
++++ b/libclamav/macho.c
+@@ -603,10 +603,13 @@
+         if (ndesc != -1 && tempfile) {
+             cli_dbgmsg("cli_unpackmacho: Unpacked and rebuilt Mach-O executable saved in %s\n", tempfile);
+ 
+-            lseek(ndesc, 0, SEEK_SET);
+-
+             cli_dbgmsg("***** Scanning rebuilt Mach-O file *****\n");
+-            ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++            if (lseek(ndesc, 0, SEEK_SET) == -1)
++                ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++            else
++                ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++            if (ret != CL_SUCCESS && ret != CL_VIRUS)
++                cli_xirang_incomplete(ctx, ret);
+         }
+     }
+ 
+@@ -616,9 +619,6 @@
+         close(ndesc);
+     }
+     if (NULL != tempfile) {
+-        if (!ctx->engine->keeptmp) {
+-            (void)cli_unlink(tempfile);
+-        }
+         free(tempfile);
+     }
+ 
+--- a/libclamav/pe.c
++++ b/libclamav/pe.c
+@@ -4383,7 +4383,19 @@
+             ndesc = cli_bytecode_context_getresult_file(bc_ctx, &tempfile);
+             cli_bytecode_context_destroy(bc_ctx);
+             if (ndesc != -1 && tempfile) {
+-                CLI_UNPRESULTS("cli_scanpe: bytecode PE hook", 1, 1, (0));
++                cli_exe_info_destroy(peinfo);
++                if (lseek(ndesc, 0, SEEK_SET) == -1) {
++                    ret = cli_xirang_incomplete(ctx, CL_ESEEK);
++                } else {
++                    SHA_OFF;
++                    ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++                    SHA_RESET;
++                    if (ret != CL_SUCCESS && ret != CL_VIRUS)
++                        cli_xirang_incomplete(ctx, ret);
++                }
++                close(ndesc);
++                free(tempfile);
++                return ret;
+             }
+ 
+             break;

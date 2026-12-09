@@ -69,8 +69,18 @@ func NewDerivedStore(ctx context.Context, db *gorm.DB, keyring *backupasset.Keyr
 	if err := config.ValidateRoot(ctx, config.Root); err != nil {
 		return nil, errors.Join(ErrDerivedStoreUnavailable, err)
 	}
+	if config.Root == "/data/.xirang-asset-runtime/derived" {
+		if err := validateReservedDerivedRoot(ctx, db, config.Root); err != nil {
+			return nil, err
+		}
+	}
 	if err := prepareDerivedRoot(config.Root); err != nil {
 		return nil, err
+	}
+	if config.Root == "/data/.xirang-asset-runtime/derived" {
+		if err := claimReservedDerivedRoot(config.Root); err != nil {
+			return nil, err
+		}
 	}
 	cipher, err := NewDerivedCipher(config.Random)
 	if err != nil {
@@ -417,7 +427,7 @@ func (store *DerivedStore) admitQuota(ctx context.Context, estimate int64) error
 
 func validDerivedStoreConfig(config DerivedStoreConfig) bool {
 	root := strings.TrimSpace(config.Root)
-	return root != "" && filepath.IsAbs(root) && filepath.Clean(root) == root && root != string(filepath.Separator) &&
+	return root == config.Root && root != "" && filepath.IsAbs(root) && filepath.Clean(root) == root && root != string(filepath.Separator) &&
 		config.ChunkSize >= derivedMinimumChunkSize && config.ChunkSize <= derivedMaximumChunkSize &&
 		config.BlobMaxBytes >= config.ChunkSize && config.BlobMaxBytes <= derivedMaximumBlobSize &&
 		config.GlobalMaxBytes >= config.BlobMaxBytes && config.GlobalMaxBytes <= 1<<40 && safePrivateRootPath(root)
@@ -425,6 +435,93 @@ func validDerivedStoreConfig(config DerivedStoreConfig) bool {
 
 func validDerivedBlobDeclaration(value DerivedBlobDeclaration, maximum int64) bool {
 	return value.PlaintextSize >= 0 && value.PlaintextSize <= maximum && lowerHex(value.PlaintextDigest, 64)
+}
+
+const reservedDerivedMarker = ".xirang-derived-store"
+
+func validateReservedDerivedRoot(ctx context.Context, db *gorm.DB, root string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return ErrDerivedStoreUnavailable
+	}
+	marked := false
+	if err == nil {
+		for _, entry := range entries {
+			if entry.Name() != reservedDerivedMarker {
+				continue
+			}
+			info, statErr := os.Lstat(filepath.Join(root, reservedDerivedMarker))
+			if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() != int64(len("xirang derived store v1\n")) {
+				return ErrDerivedStoreUnavailable
+			}
+			data, readErr := os.ReadFile(filepath.Join(root, reservedDerivedMarker))
+			if readErr != nil || string(data) != "xirang derived store v1\n" {
+				return ErrDerivedStoreUnavailable
+			}
+			marked = true
+		}
+		if !marked && len(entries) != 0 {
+			return ErrDerivedStoreUnavailable
+		}
+	}
+	if !marked {
+		var row model.BackupAssetDerivedBlob
+		result := db.WithContext(ctx).Select("id").Where("state IN ?", []string{"active", "staged"}).Limit(1).Find(&row)
+		if result.Error != nil || result.RowsAffected != 0 {
+			return ErrDerivedStoreUnavailable
+		}
+		return nil
+	}
+	var rows []model.BackupAssetDerivedBlob
+	if err := db.WithContext(ctx).Select("opaque_locator", "physical_size").Where("state = ?", "active").Find(&rows).Error; err != nil {
+		return ErrDerivedStoreUnavailable
+	}
+	for _, row := range rows {
+		if !safeOpaqueLocator(row.OpaqueLocator) {
+			return ErrDerivedStoreUnavailable
+		}
+		path := filepath.Join(root, row.OpaqueLocator)
+		readable, err := derivedReconcileRegularFile(path, row.PhysicalSize)
+		if err != nil || !readable {
+			return ErrDerivedStoreUnavailable
+		}
+		file, err := openDerivedRegularFile(path)
+		if err != nil {
+			return ErrDerivedStoreUnavailable
+		}
+		info, statErr := file.Stat()
+		closeErr := file.Close()
+		if statErr != nil || closeErr != nil || info.Size() != row.PhysicalSize {
+			return ErrDerivedStoreUnavailable
+		}
+	}
+	return nil
+}
+
+func claimReservedDerivedRoot(root string) error {
+	path := filepath.Join(root, reservedDerivedMarker)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		info, statErr := os.Lstat(path)
+		if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() != int64(len("xirang derived store v1\n")) {
+			return ErrDerivedStoreUnavailable
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil || string(data) != "xirang derived store v1\n" {
+			return ErrDerivedStoreUnavailable
+		}
+		return nil
+	}
+	if err != nil {
+		return ErrDerivedStoreUnavailable
+	}
+	_, writeErr := file.WriteString("xirang derived store v1\n")
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		return ErrDerivedStoreUnavailable
+	}
+	return syncDerivedDirectory(root)
 }
 
 func prepareDerivedRoot(root string) error {
@@ -443,6 +540,9 @@ func prepareDerivedRoot(root string) error {
 }
 
 func safePrivateRootPath(path string) bool {
+	if path == "/data/.xirang-asset-runtime/derived" {
+		return true
+	}
 	for _, forbidden := range []string{"/data", "/backup", "/logs"} {
 		if pathsRelated(path, forbidden) {
 			return false

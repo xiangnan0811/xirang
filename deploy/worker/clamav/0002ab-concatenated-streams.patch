@@ -1,0 +1,125 @@
+--- a/libclamav/scanners.c
++++ b/libclamav/scanners.c
+@@ -1068,6 +1068,24 @@
+     return ret;
+ }
+ 
++static bool cli_gzip_zero_tail(cli_ctx *ctx, size_t offset)
++{
++    while (offset < ctx->fmap->len) {
++        size_t available, i;
++        const unsigned char *data = fmap_need_off_once_len(ctx->fmap, offset, FILEBUFF, &available);
++        if (!data || !available) {
++            cli_xirang_incomplete(ctx, CL_EREAD);
++            return false;
++        }
++        for (i = 0; i < available; i++) {
++            if (data[i] != 0)
++                return false;
++        }
++        offset += available;
++    }
++    return true;
++}
++
+ static cl_error_t cli_scangzip_with_zib_from_the_80s(cli_ctx *ctx, unsigned char *buff)
+ {
+     int fd;
+@@ -1184,8 +1202,18 @@
+                 complete = true;
+                 at -= z.avail_in;
+                 inflateReset(&z);
+-                if (at < map->len)
+-                    complete = false;
++                if (at < map->len) {
++                    const unsigned char *next = fmap_need_off_once(map, at, 1);
++                    if (!next) {
++                        cli_xirang_incomplete(ctx, CL_EREAD);
++                        complete = false;
++                        at = map->len;
++                    } else if (*next == 0 && cli_gzip_zero_tail(ctx, at)) {
++                        at = map->len;
++                    } else {
++                        complete = false;
++                    }
++                }
+                 break;
+             } else if (inf != Z_OK && inf != Z_BUF_ERROR) {
+                 at = map->len;
+@@ -1218,6 +1246,7 @@
+     cli_anon_scratch scratch;
+     bz_stream strm;
+     size_t off = 0;
++    bool active = true;
+     size_t avail;
+     char buf[FILEBUFF];
+ 
+@@ -1271,11 +1300,33 @@
+             strm.next_out  = buf;
+             strm.avail_out = sizeof(buf);
+         }
+-    } while (BZ_STREAM_END != rc);
++        if (rc == BZ_STREAM_END) {
++            char *next_in;
++            unsigned int remaining;
++            if (!strm.avail_in && off == ctx->fmap->len)
++                break;
++            next_in = strm.next_in;
++            remaining = strm.avail_in;
++            BZ2_bzDecompressEnd(&strm);
++            active = false;
++            memset(&strm, 0, sizeof(strm));
++            rc = BZ2_bzDecompressInit(&strm, 0, 0);
++            if (rc != BZ_OK) {
++                cli_xirang_incomplete(ctx, CL_EOPEN);
++                break;
++            }
++            active = true;
++            strm.next_in = next_in;
++            strm.avail_in = remaining;
++            strm.next_out = buf;
++            strm.avail_out = sizeof(buf);
++        }
++    } while (1);
+     if (rc != BZ_STREAM_END)
+         cli_xirang_incomplete(ctx, CL_EUNPACK);
+ 
+-    BZ2_bzDecompressEnd(&strm);
++    if (active)
++        BZ2_bzDecompressEnd(&strm);
+ 
+     ret = cli_magic_scan_desc(fd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+     cli_anon_scratch_close(&scratch);
+@@ -1368,7 +1419,7 @@
+             strm.next_out  = buf;
+             strm.avail_out = CLI_XZ_OBUF_SIZE;
+         }
+-    } while (XZ_STREAM_END != rc);
++    } while (rc != XZ_STREAM_END || strm.avail_in || off < ctx->fmap->len);
+ 
+ xz_scan:
+     /* scan decompressed file */
+--- a/libclamav/xz_iface.c
++++ b/libclamav/xz_iface.c
+@@ -79,15 +79,16 @@
+     XZ->next_in += inbytes;
+     XZ->avail_out -= outbytes;
+     XZ->next_out += outbytes;
++    if (res != SZ_OK) {
++        if (res == SZ_ERROR_MEM)
++            return XZ_DIC_HEURISTIC;
++        return XZ_RESULT_DATA_ERROR;
++    }
+     if (XZ->status == CODER_STATUS_FINISHED_WITH_MARK || XzUnpacker_IsStreamWasFinished(&XZ->state))
+         return XZ_STREAM_END;
+     if (XZ->status == CODER_STATUS_NOT_FINISHED && XZ->avail_out == 0)
+         return XZ_RESULT_OK;
+-    if (((inbytes == 0) && (outbytes == 0)) || res != SZ_OK) {
+-        if (res == SZ_ERROR_MEM) {
+-            return XZ_DIC_HEURISTIC;
+-        }
++    if ((inbytes == 0) && (outbytes == 0))
+         return XZ_RESULT_DATA_ERROR;
+-    }
+     return XZ_RESULT_OK;
+ }

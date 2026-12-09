@@ -128,6 +128,8 @@
 
 Rclone 预检在提交复验时通过调用者事务读取有效的 Foundation 设置，并重新执行关联校验；数据库覆盖及环境回退的优先级不变，不新增环境变量或修改默认值。稳定的 `rclone_preflight_identity` 由数据库密钥域维护，不能通过更换环境变量重新生成。bound config 的每命令临时文件由 Provider 管理，要求执行节点提供 SFTP 和私有可写 home，不提供调用者指定配置路径或自动清理未知残留的开关；部署及恢复边界见[部署指南](deployment.md)。
 
+下表列出代码默认值。官方 All-in-One 镜像将 `BACKUP_ASSETS_RECOVERY_ENABLED` 和 `BACKUP_ASSETS_EXPORT_ENABLED` 的环境默认值设为 `true`，生效仍取决于备份资产总开关和各自的准入检查。全局 `BACKUP_ASSETS_ENABLED` 默认 `false`。未设置派生和导出根时，镜像沿用存在的对应旧挂载，否则分别使用 `/data/.xirang-asset-runtime/derived` 和 `/data/.xirang-asset-runtime/export`。显式设置仍按数据库、环境变量和默认值的既有优先级生效。内置 Worker 的运行前提见[部署指南](deployment.md#运行架构)。
+
 ### 基础、目录与发布
 
 | 环境变量 / Settings 键 | 类型 | 代码默认值 | 范围与用途 |

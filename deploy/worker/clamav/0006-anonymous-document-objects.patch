@@ -1,0 +1,2848 @@
+--- a/libclamav/ole2_extract.c
++++ b/libclamav/ole2_extract.c
+@@ -43,6 +43,7 @@
+ #include <stdbool.h>
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "others.h"
+ #include "hwp.h"
+ #include "ole2_extract.h"
+@@ -54,6 +55,106 @@
+ #include "rijndael.h"
+ #include "ole2_encryption.h"
+ 
++/* The directory holds empty name markers only; payloads share one memfd. */
++static int ole2_entry_compare(const void *a, const void *b)
++{
++    const struct cli_ole2_entry *left = a, *right = b;
++    return strcmp(left->path, right->path);
++}
++
++void cli_ole2_registry_close(struct cli_ole2_registry *registry)
++{
++    size_t i;
++    for (i = 0; i < registry->count; i++)
++        free(registry->entries[i].path);
++    free(registry->entries);
++    if (registry->fd >= 0)
++        close(registry->fd);
++}
++
++static cl_error_t ole2_registry_add(struct cli_ole2_registry *registry, const char *path)
++{
++    struct cli_ole2_entry *entry;
++    int marker;
++    if (registry->fd < 0) {
++        cli_anon_scratch scratch;
++        cl_error_t ret = cli_anon_scratch_create(&scratch, "clamav-ole2-store");
++        if (ret != CL_SUCCESS)
++            return ret;
++        registry->fd = scratch.fd;
++    }
++    if (registry->count == registry->capacity) {
++        size_t capacity = registry->capacity ? registry->capacity * 2 : 16;
++        struct cli_ole2_entry *entries = cli_max_realloc(registry->entries, capacity * sizeof(*entries));
++        if (!entries)
++            return CL_EMEM;
++        registry->entries = entries;
++        registry->capacity = capacity;
++    }
++    entry = &registry->entries[registry->count];
++    entry->path = strdup(path);
++    if (!entry->path)
++        return CL_EMEM;
++    entry->offset = lseek(registry->fd, 0, SEEK_END);
++    entry->size = 0;
++    if (entry->offset == (off_t)-1) {
++        free(entry->path);
++        return CL_ESEEK;
++    }
++    marker = open(path, O_WRONLY | O_CREAT | O_EXCL | O_BINARY, S_IRUSR | S_IWUSR);
++    if (marker < 0) {
++        free(entry->path);
++        return CL_ECREAT;
++    }
++    close(marker);
++    registry->count++;
++    return CL_SUCCESS;
++}
++
++int cli_ole2_registry_open(struct cli_ole2_registry *registry, cli_ctx *ctx, const char *path)
++{
++    struct cli_ole2_entry key, *entry;
++    cli_anon_scratch scratch;
++    size_t pos = 0;
++    char buffer[FILEBUFF];
++    cl_error_t ret;
++
++    if (!registry)
++        return open(path, O_RDONLY | O_BINARY);
++    key.path = (char *)path;
++    entry = bsearch(&key, registry->entries, registry->count, sizeof(*entry), ole2_entry_compare);
++    if (!entry) {
++        errno = ENOENT;
++        return -1;
++    }
++    ret = cli_anon_scratch_create(&scratch, "clamav-ole2-member");
++    if (ret != CL_SUCCESS) {
++        cli_xirang_incomplete(ctx, ret);
++        return -1;
++    }
++    while (pos < entry->size) {
++        size_t count = MIN(sizeof(buffer), entry->size - pos);
++        ssize_t n = pread(registry->fd, buffer, count, entry->offset + pos);
++        if (n <= 0) {
++            cli_xirang_incomplete(ctx, CL_EREAD);
++            cli_anon_scratch_close(&scratch);
++            return -1;
++        }
++        if (cli_writen(scratch.fd, buffer, n) != (size_t)n) {
++            cli_xirang_incomplete(ctx, CL_EWRITE);
++            cli_anon_scratch_close(&scratch);
++            return -1;
++        }
++        pos += n;
++    }
++    if (lseek(scratch.fd, 0, SEEK_SET) == (off_t)-1) {
++        cli_xirang_incomplete(ctx, CL_ESEEK);
++        cli_anon_scratch_close(&scratch);
++        return -1;
++    }
++    return scratch.fd;
++}
++
+ #ifdef DEBUG_OLE2_LIST
+ #define ole2_listmsg(...) cli_dbgmsg(__VA_ARGS__)
+ #else
+@@ -749,6 +850,8 @@
+                         return ret;
+                     }
+                 } else {
++                    if (ctx)
++                        cli_xirang_incomplete(ctx, CL_EMAXSIZE);
+                     cli_dbgmsg("OLE2: filesize exceeded\n");
+                 }
+                 if ((int)(prop_block[idx].child) != -1) {
+@@ -797,7 +900,7 @@
+                         ole2_listmsg("OLE2: mkdir failed for directory %s\n", dirname);
+                         free(dirname);
+                         ole2_list_delete(&node_list);
+-                        return CL_BREAK;
++                        return ctx ? cli_xirang_incomplete(ctx, CL_ETMPDIR) : CL_ETMPDIR;
+                     }
+                     cli_dbgmsg("OLE2 dir entry: %s\n", dirname);
+                 } else
+@@ -853,8 +956,7 @@
+     bitset_t *blk_bitset = NULL;
+     uint32_t cnt         = 0;
+ 
+-    UNUSEDPARAM(ctx);
+-    UNUSEDPARAM(handler_ctx);
++    struct cli_ole2_registry *registry = handler_ctx;
+ 
+     if (prop->type != 2) {
+         /* Not a file */
+@@ -871,12 +973,12 @@
+     name = cli_ole2_get_property_name2(prop->name, prop->name_size);
+     if (name) {
+         cli_dbgmsg("Storing %s in uniq\n", name);
+-        if (CL_SUCCESS != uniq_add(hdr->U, name, strlen(name), &hash, &cnt)) {
++        if (CL_SUCCESS != (ret = uniq_add(hdr->U, name, strlen(name), &hash, &cnt))) {
+             cli_dbgmsg("OLE2 [handler_writefile]: too many property names added to uniq store.\n");
+             goto done;
+         }
+     } else {
+-        if (CL_SUCCESS != uniq_add(hdr->U, NULL, 0, &hash, &cnt)) {
++        if (CL_SUCCESS != (ret = uniq_add(hdr->U, NULL, 0, &hash, &cnt))) {
+             cli_dbgmsg("OLE2 [handler_writefile]: too many property names added to uniq store.\n");
+             goto done;
+         }
+@@ -886,11 +988,17 @@
+     newname[sizeof(newname) - 1] = '\0';
+     cli_dbgmsg("OLE2 [handler_writefile]: Dumping '%s' to '%s'\n", name ? name : "<empty>", newname);
+ 
+-    ofd = open(newname, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR);
+-    if (ofd < 0) {
+-        cli_errmsg("OLE2 [handler_writefile]: failed to create file: %s\n", newname);
+-        ret = CL_SUCCESS;
+-        goto done;
++    if (registry) {
++        ret = ole2_registry_add(registry, newname);
++        if (ret != CL_SUCCESS)
++            goto done;
++        ofd = registry->fd;
++    } else {
++        ofd = open(newname, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR);
++        if (ofd < 0) {
++            ret = CL_ECREAT;
++            goto done;
++        }
+     }
+ 
+     current_block = prop->start_block;
+@@ -903,6 +1011,7 @@
+     blk_bitset = cli_bitset_init();
+     if (!blk_bitset) {
+         cli_errmsg("OLE2 [handler_writefile]: init bitset failed\n");
++        ret = CL_EMEM;
+         goto done;
+     }
+ 
+@@ -934,6 +1043,7 @@
+             offset = (((size_t)1) << hdr->log2_small_block_size) * (((size_t)current_block) % (((size_t)1) << (hdr->log2_big_block_size - hdr->log2_small_block_size)));
+ 
+             if (cli_writen(ofd, &buff[offset], MIN(len, 1 << hdr->log2_small_block_size)) != MIN(len, 1 << hdr->log2_small_block_size)) {
++                ret = CL_EWRITE;
+                 goto done;
+             }
+ 
+@@ -954,6 +1064,8 @@
+             len -= MIN(len, (1 << hdr->log2_big_block_size));
+         }
+     }
++    if (len != 0)
++        cli_xirang_incomplete(ctx, CL_EFORMAT);
+ 
+     /*
+      * Unlike w/ handler_otf(), the ole2 summary JSON will be recorded
+@@ -965,7 +1077,15 @@
+ 
+ done:
+     CLI_FREE_AND_SET_NULL(name);
+-    if (-1 != ofd) {
++    if (-1 != ofd && registry) {
++        off_t end = lseek(ofd, 0, SEEK_CUR);
++        struct cli_ole2_entry *entry = &registry->entries[registry->count - 1];
++        if (end < entry->offset) {
++            ret = CL_ESEEK;
++        } else {
++            entry->size = end - entry->offset;
++        }
++    } else if (-1 != ofd) {
+         close(ofd);
+     }
+     CLI_FREE_AND_SET_NULL(buff);
+@@ -1396,7 +1516,7 @@
+     off_t off_in = 0;
+     size_t count, outsize = 0;
+     z_stream zstrm;
+-    char *tmpname;
++    cli_anon_scratch scratch;
+     uint32_t prefix;
+     unsigned char inbuf[FILEBUFF], outbuf[FILEBUFF];
+ 
+@@ -1420,11 +1540,12 @@
+     }
+ 
+     /* reserve tempfile for output and scanning */
+-    if ((ret = cli_gentempfd(ctx->sub_tmpdir, &tmpname, &ofd)) != CL_SUCCESS) {
++    if ((ret = cli_anon_scratch_create(&scratch, "clamav-mso")) != CL_SUCCESS) {
+         cli_errmsg("scan_mso_stream: Can't generate temporary file\n");
+         funmap(input);
+-        return ret;
++        return cli_xirang_incomplete(ctx, ret);
+     }
++    ofd = scratch.fd;
+ 
+     /* initialize zlib inflation stream */
+     memset(&zstrm, 0, sizeof(zstrm));
+@@ -1477,11 +1598,14 @@
+         zret  = inflate(&zstrm, Z_SYNC_FLUSH);
+         count = FILEBUFF - zstrm.avail_out;
+         if (count) {
+-            if (cli_checklimits("MSO", ctx, outsize + count, 0, 0) != CL_SUCCESS)
++            ret = cli_checklimits("MSO", ctx, outsize + count, 0, 0);
++            if (ret != CL_SUCCESS) {
++                cli_xirang_incomplete(ctx, ret);
+                 break;
++            }
+             if (cli_writen(ofd, outbuf, count) != count) {
+-                cli_errmsg("scan_mso_stream: Can't write to file %s\n", tmpname);
+-                ret = CL_EWRITE;
++                cli_errmsg("scan_mso_stream: Can't write decompressed stream\n");
++                ret = cli_xirang_incomplete(ctx, CL_EWRITE);
+                 goto mso_end;
+             }
+             outsize += count;
+@@ -1492,6 +1616,7 @@
+ 
+     /* post inflation checks */
+     if (zret != Z_STREAM_END && zret != Z_OK) {
++        cli_xirang_incomplete(ctx, CL_EUNPACK);
+         if (outsize == 0) {
+             cli_infomsg(ctx, "scan_mso_stream: Error decompressing MSO file. No data decompressed.\n");
+             ret = CL_EUNPACK;
+@@ -1500,7 +1625,7 @@
+ 
+         cli_infomsg(ctx, "scan_mso_stream: Error decompressing MSO file. Scanning what was decompressed.\n");
+     }
+-    cli_dbgmsg("scan_mso_stream: Decompressed %llu bytes to %s\n", (long long unsigned)outsize, tmpname);
++    cli_dbgmsg("scan_mso_stream: Decompressed %llu bytes to %s\n", (long long unsigned)outsize, scratch.path);
+ 
+     if (outsize != prefix) {
+         cli_warnmsg("scan_mso_stream: declared prefix != inflated stream size, %llu != %llu\n",
+@@ -1511,18 +1636,16 @@
+     }
+ 
+     /* scanning inflated stream */
+-    ret = cli_magic_scan_desc(ofd, tmpname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++    ret = cli_magic_scan_desc(ofd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+ 
+     /* clean-up */
+ mso_end:
+     zret = inflateEnd(&zstrm);
+-    if (zret != Z_OK)
++    if (zret != Z_OK && ret == CL_SUCCESS)
+         ret = CL_EUNPACK;
+-    close(ofd);
+-    if (!ctx->engine->keeptmp)
+-        if (cli_unlink(tmpname))
+-            ret = CL_EUNLINK;
+-    free(tmpname);
++    if (ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
++        cli_xirang_incomplete(ctx, ret);
++    cli_anon_scratch_close(&scratch);
+     funmap(input);
+     return ret;
+ }
+@@ -1530,7 +1653,8 @@
+ static cl_error_t handler_otf(ole2_header_t *hdr, property_t *prop, const char *dir, cli_ctx *ctx, void *handler_ctx)
+ {
+     cl_error_t ret        = CL_BREAK;
+-    char *tempfile        = NULL;
++    cli_anon_scratch scratch;
++    const char *tempfile = NULL;
+     char *name            = NULL;
+     unsigned char *buff   = NULL;
+     int32_t current_block = 0;
+@@ -1549,17 +1673,15 @@
+     }
+     print_ole2_property(prop);
+ 
+-    if (!(tempfile = cli_gentemp(ctx->sub_tmpdir))) {
+-        ret = CL_EMEM;
++    ret = cli_anon_scratch_create(&scratch, "clamav-ole2");
++    if (ret != CL_SUCCESS) {
++        cli_xirang_incomplete(ctx, ret);
+         goto done;
+     }
++    ofd = scratch.fd;
++    tempfile = scratch.path;
++    ret = CL_BREAK;
+ 
+-    if ((ofd = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
+-        cli_dbgmsg("OLE2 [handler_otf]: Can't create file %s\n", tempfile);
+-        ret = CL_ECREAT;
+-        goto done;
+-    }
+-
+     current_block = prop->start_block;
+     len           = prop->size;
+ 
+@@ -1575,6 +1697,7 @@
+     blk_bitset = cli_bitset_init();
+     if (!blk_bitset) {
+         cli_errmsg("OLE2 [handler_otf]: init bitset failed\n");
++        ret = CL_EMEM;
+         goto done;
+     }
+ 
+@@ -1605,6 +1728,7 @@
+             /* buff now contains the block with N small blocks in it */
+             offset = (1 << hdr->log2_small_block_size) * (current_block % (1 << (hdr->log2_big_block_size - hdr->log2_small_block_size)));
+             if (cli_writen(ofd, &buff[offset], MIN(len, 1 << hdr->log2_small_block_size)) != MIN(len, 1 << hdr->log2_small_block_size)) {
++                ret = CL_EWRITE;
+                 goto done;
+             }
+ 
+@@ -1625,6 +1749,8 @@
+             len -= MIN(len, (1 << hdr->log2_big_block_size));
+         }
+     }
++    if (len != 0)
++        cli_xirang_incomplete(ctx, CL_EFORMAT);
+ 
+     /* defragmenting of ole2 stream complete */
+ 
+@@ -1674,27 +1800,21 @@
+         /* Normal File Scan */
+         ret = cli_magic_scan_desc(ofd, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+     }
+-
++    if (ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
++        cli_xirang_incomplete(ctx, ret);
+     ret = ret == CL_VIRUS ? CL_VIRUS : CL_SUCCESS;
+ 
++
+ done:
+     CLI_FREE_AND_SET_NULL(name);
+-    if (-1 != ofd) {
+-        close(ofd);
+-    }
++    if (-1 != ofd)
++        cli_anon_scratch_close(&scratch);
+     CLI_FREE_AND_SET_NULL(buff);
+     if (NULL != blk_bitset) {
+         cli_bitset_free(blk_bitset);
+     }
+-    if (NULL != tempfile) {
+-        if (!ctx->engine->keeptmp) {
+-            if (cli_unlink(tempfile)) {
+-                ret = CL_EUNLINK;
+-            }
+-        }
+-        free(tempfile);
+-        tempfile = NULL;
+-    }
++    if (ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
++        cli_xirang_incomplete(ctx, ret);
+ 
+     return ret;
+ }
+@@ -1715,7 +1835,8 @@
+ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, const char *dir, cli_ctx *ctx, void *handler_ctx)
+ {
+     cl_error_t ret        = CL_BREAK;
+-    char *tempfile        = NULL;
++    cli_anon_scratch scratch;
++    const char *tempfile = NULL;
+     char *name            = NULL;
+     uint8_t *buff         = NULL;
+     int32_t current_block = 0;
+@@ -1753,17 +1874,15 @@
+ 
+     nrounds = rijndaelSetupDecrypt(rk, key->key, key->key_length_bits);
+ 
+-    if (!(tempfile = cli_gentemp(ctx->sub_tmpdir))) {
+-        ret = CL_EMEM;
++    ret = cli_anon_scratch_create(&scratch, "clamav-ole2-encrypted");
++    if (ret != CL_SUCCESS) {
++        cli_xirang_incomplete(ctx, ret);
+         goto done;
+     }
++    ofd = scratch.fd;
++    tempfile = scratch.path;
++    ret = CL_BREAK;
+ 
+-    if ((ofd = open(tempfile, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IRUSR | S_IWUSR)) < 0) {
+-        cli_dbgmsg("OLE2 [handler_otf]: Can't create file %s\n", tempfile);
+-        ret = CL_ECREAT;
+-        goto done;
+-    }
+-
+     current_block = prop->start_block;
+     len           = prop->size;
+ 
+@@ -1781,6 +1900,7 @@
+     blk_bitset = cli_bitset_init();
+     if (!blk_bitset) {
+         cli_errmsg("OLE2 [handler_otf]: init bitset failed\n");
++        ret = CL_EMEM;
+         goto done;
+     }
+ 
+@@ -1812,6 +1932,7 @@
+             offset = (((size_t)1) << hdr->log2_small_block_size) * (((size_t)current_block) % (((size_t)1) << (hdr->log2_big_block_size - hdr->log2_small_block_size)));
+ 
+             if (cli_writen(ofd, &buff[offset], MIN(len, 1 << hdr->log2_small_block_size)) != MIN(len, 1 << hdr->log2_small_block_size)) {
++                ret = CL_EWRITE;
+                 goto done;
+             }
+ 
+@@ -1852,6 +1973,7 @@
+             }
+             if (cli_writen(ofd, decryptDst, decryptDstIdx) != decryptDstIdx) {
+                 cli_errmsg("ole2: Error writing to file '%s'\n", tempfile);
++                ret = CL_EWRITE;
+                 goto done;
+             }
+             bytesWritten += decryptDstIdx;
+@@ -1914,27 +2036,21 @@
+         /* Normal File Scan */
+         ret = cli_magic_scan_desc(ofd, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+     }
+-
++    if (ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
++        cli_xirang_incomplete(ctx, ret);
+     ret = ret == CL_VIRUS ? CL_VIRUS : CL_SUCCESS;
+ 
++
+ done:
+     CLI_FREE_AND_SET_NULL(name);
+-    if (-1 != ofd) {
+-        close(ofd);
+-    }
++    if (-1 != ofd)
++        cli_anon_scratch_close(&scratch);
+     CLI_FREE_AND_SET_NULL(buff);
+     if (NULL != blk_bitset) {
+         cli_bitset_free(blk_bitset);
+     }
+-    if (NULL != tempfile) {
+-        if (!ctx->engine->keeptmp) {
+-            if (cli_unlink(tempfile)) {
+-                ret = CL_EUNLINK;
+-            }
+-        }
+-        free(tempfile);
+-        tempfile = NULL;
+-    }
++    if (ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
++        cli_xirang_incomplete(ctx, ret);
+     CLI_FREE_AND_SET_NULL(decryptDst);
+     CLI_FREE_AND_SET_NULL(rk);
+ 
+@@ -2459,7 +2575,7 @@
+  * @param has_image [out] If the ole2 contained 1 or more images
+  * @return cl_error_t
+  */
+-cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **files, int *has_vba, int *has_xlm, int *has_image)
++cl_error_t cli_ole2_extract_registry(const char *dirname, cli_ctx *ctx, struct uniq **files, int *has_vba, int *has_xlm, int *has_image, struct cli_ole2_registry *registry)
+ {
+     ole2_header_t hdr;
+     cl_error_t ret = CL_CLEAN;
+@@ -2612,14 +2728,24 @@
+     if (hdr.has_vba || hdr.has_xlm || hdr.has_image) {
+         /* PASS 2/A : VBA scan */
+         cli_dbgmsg("OLE2: VBA project found\n");
++        if (mkdir(dirname, 0700) != 0 && errno != EEXIST) {
++            ret = cli_xirang_incomplete(ctx, CL_ETMPDIR);
++            goto done;
++        }
+         if (!(hdr.U = uniq_init(file_count))) {
+             cli_dbgmsg("OLE2: uniq_init() failed\n");
+             ret = CL_EMEM;
+             goto done;
+         }
+         file_count = 0;
+-        ole2_walk_property_tree(&hdr, dirname, 0, handler_writefile, 0, &file_count, ctx, &scansize2, NULL);
+-        ret    = CL_CLEAN;
++        ret = ole2_walk_property_tree(&hdr, dirname, 0, handler_writefile, 0, &file_count, ctx, &scansize2, registry);
++        if (registry && registry->count)
++            qsort(registry->entries, registry->count, sizeof(*registry->entries), ole2_entry_compare);
++        if (ret != CL_SUCCESS && ret != CL_VIRUS && ret != CL_BREAK)
++            cli_xirang_incomplete(ctx, ret);
++        if (ret == CL_VIRUS)
++            goto done;
++        ret = CL_SUCCESS;
+         *files = hdr.U;
+         if (has_vba) {
+             *has_vba = hdr.has_vba;
+@@ -2650,3 +2776,8 @@
+     }
+     return ret == CL_BREAK ? CL_CLEAN : ret;
+ }
++
++cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **files, int *has_vba, int *has_xlm, int *has_image)
++{
++    return cli_ole2_extract_registry(dirname, ctx, files, has_vba, has_xlm, has_image, NULL);
++}
+--- a/libclamav/ole2_extract.h
++++ b/libclamav/ole2_extract.h
+@@ -28,7 +28,23 @@
+ 
+ #include "others.h"
+ #include "uniq.h"
++struct cli_ole2_entry {
++    char *path;
++    off_t offset;
++    size_t size;
++};
+ 
++struct cli_ole2_registry {
++    int fd;
++    size_t count;
++    size_t capacity;
++    struct cli_ole2_entry *entries;
++};
++
++void cli_ole2_registry_close(struct cli_ole2_registry *registry);
++int cli_ole2_registry_open(struct cli_ole2_registry *registry, cli_ctx *ctx, const char *path);
++cl_error_t cli_ole2_extract_registry(const char *dirname, cli_ctx *ctx, struct uniq **files, int *has_vba, int *has_xlm, int *has_image, struct cli_ole2_registry *registry);
++
+ cl_error_t cli_ole2_extract(const char *dirname, cli_ctx *ctx, struct uniq **files, int *has_vba, int *has_xlm, int *has_image);
+ char *cli_ole2_get_property_name2(const char *name, int size);
+ 
+--- a/libclamav/vba_extract.c
++++ b/libclamav/vba_extract.c
+@@ -38,6 +38,7 @@
+ #include <json.h>
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ 
+ #include "others.h"
+ #include "scanners.h"
+@@ -356,10 +357,11 @@
+  * Read a VBA project in an OLE directory.
+  * Contrary to cli_vba_readdir, this function uses the dir file to locate VBA modules.
+  */
+-cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, const char *hash, uint32_t which, int *tempfd, int *has_macros, char **tempfile)
++cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, const char *hash, uint32_t which, int *tempfd, int *has_macros, char **tempfile, struct cli_ole2_registry *registry)
+ {
+     cl_error_t ret = CL_SUCCESS;
+     char fullname[1024];
++    cli_anon_scratch scratch;
+     int fd              = -1;
+     unsigned char *data = NULL;
+     size_t data_len;
+@@ -380,7 +382,7 @@
+ 
+     snprintf(fullname, sizeof(fullname), "%s" PATHSEP "%s_%u", dir, hash, which);
+     fullname[sizeof(fullname) - 1] = '\0';
+-    fd                             = open(fullname, O_RDONLY | O_BINARY);
++    fd = cli_ole2_registry_open(registry, ctx, fullname);
+ 
+     if (fd == -1) {
+         ret = CL_EOPEN;
+@@ -395,13 +397,15 @@
+ 
+     *has_macros = *has_macros + 1;
+ 
+-    if ((ret = cli_gentempfd_with_prefix(ctx->sub_tmpdir, "vba_project", tempfile, tempfd)) != CL_SUCCESS) {
+-        cli_warnmsg("vba_readdir_new: VBA project cannot be dumped to file\n");
++    ret = cli_anon_scratch_create(&scratch, "clamav-vba-project");
++    if (ret != CL_SUCCESS) {
++        cli_xirang_incomplete(ctx, ret);
+         goto done;
+     }
++    *tempfd = scratch.fd;
++    *tempfile = NULL;
++    cli_dbgmsg("Dumping VBA project from dir %s to file %s\n", fullname, scratch.path);
+ 
+-    cli_dbgmsg("Dumping VBA project from dir %s to file %s\n", fullname, *tempfile);
+-
+ #define CLI_WRITEN(msg, size)                                                 \
+     do {                                                                      \
+         if (cli_writen(*tempfd, msg, size) != size) {                         \
+@@ -1279,7 +1283,7 @@
+                     snprintf(module_filename, sizeof(module_filename), "%s" PATHSEP "%s_%u", dir, module_hash, i);
+                     module_filename[sizeof(module_filename) - 1] = '\0';
+ 
+-                    int module_fd = open(module_filename, O_RDONLY | O_BINARY);
++                    int module_fd = cli_ole2_registry_open(registry, ctx, module_filename);
+                     if (module_fd == -1) {
+                         continue;
+                     }
+@@ -1344,6 +1348,8 @@
+ #undef CLI_WRITEN_UTF16LE
+ 
+ done:
++    if (ret == CL_EWRITE || ret == CL_EMEM)
++        cli_xirang_incomplete(ctx, ret);
+     if (fd >= 0) {
+         close(fd);
+     }
+@@ -1378,7 +1384,7 @@
+ }
+ 
+ vba_project_t *
+-cli_vba_readdir(const char *dir, struct uniq *U, uint32_t which)
++cli_vba_readdir_registry(const char *dir, struct uniq *U, uint32_t which, cli_ctx *ctx, struct cli_ole2_registry *registry)
+ {
+     unsigned char *buf;
+     const unsigned char vba56_signature[] = {0xcc, 0x61};
+@@ -1409,7 +1415,7 @@
+     }
+     snprintf(fullname, sizeof(fullname), "%s" PATHSEP "%s_%u", dir, hash, which);
+     fullname[sizeof(fullname) - 1] = '\0';
+-    fd                             = open(fullname, O_RDONLY | O_BINARY);
++    fd = cli_ole2_registry_open(registry, ctx, fullname);
+ 
+     if (fd == -1)
+         return NULL;
+@@ -1604,6 +1610,11 @@
+     return vba_project;
+ }
+ 
++vba_project_t *cli_vba_readdir(const char *dir, struct uniq *U, uint32_t which)
++{
++    return cli_vba_readdir_registry(dir, U, which, NULL, NULL);
++}
++
+ unsigned char *
+ cli_vba_inflate(int fd, off_t offset, size_t *size)
+ {
+@@ -1691,7 +1702,7 @@
+ /*
+  * See also cli_filecopy()
+  */
+-static void
++static cl_error_t
+ ole_copy_file_data(int s, int d, uint32_t len)
+ {
+     unsigned char data[FILEBUFF];
+@@ -1700,9 +1711,9 @@
+         size_t todo = MIN(sizeof(data), len);
+ 
+         if (cli_readn(s, data, todo) != todo)
+-            break;
++            return CL_EREAD;
+         if (cli_writen(d, data, todo) != todo)
+-            break;
++            return CL_EWRITE;
+ 
+         if (todo > len) {
+             break;
+@@ -1710,15 +1721,16 @@
+             len -= todo;
+         }
+     }
++    return CL_SUCCESS;
+ }
+ 
+ int cli_scan_ole10(int fd, cli_ctx *ctx)
+ {
++    cli_anon_scratch scratch;
+     int ofd;
+     cl_error_t ret;
+     uint32_t object_size;
+     STATBUF statbuf;
+-    char *fullname;
+ 
+     if (fd < 0)
+         return CL_CLEAN;
+@@ -1755,35 +1767,22 @@
+         if (!read_uint32(fd, &object_size, FALSE))
+             return CL_CLEAN;
+     }
+-    if (!(fullname = cli_gentemp(ctx ? ctx->sub_tmpdir : NULL))) {
+-        return CL_EMEM;
+-    }
+-    ofd = open(fullname, O_RDWR | O_CREAT | O_TRUNC | O_BINARY | O_EXCL,
+-               S_IWUSR | S_IRUSR);
+-    if (ofd < 0) {
+-        cli_warnmsg("cli_decode_ole_object: can't create %s\n", fullname);
+-        free(fullname);
+-        return CL_ECREAT;
+-    }
++    ret = cli_anon_scratch_create(&scratch, "clamav-ole10");
++    if (ret != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, ret);
++    ofd = scratch.fd;
+ 
+-    cli_dbgmsg("cli_decode_ole_object: decoding to %s\n", fullname);
++    cli_dbgmsg("cli_decode_ole_object: decoding to %s\n", scratch.path);
+ 
+-    ole_copy_file_data(fd, ofd, object_size);
++    ret = ole_copy_file_data(fd, ofd, object_size);
++    if (ret != CL_SUCCESS)
++        cli_xirang_incomplete(ctx, ret);
+ 
+     lseek(ofd, 0, SEEK_SET);
+ 
+-    ret = cli_magic_scan_desc(ofd, fullname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++    ret = cli_magic_scan_desc(ofd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++    cli_anon_scratch_close(&scratch);
+ 
+-    close(ofd);
+-
+-    if (ctx && !ctx->engine->keeptmp) {
+-        if (cli_unlink(fullname)) {
+-            cli_dbgmsg("cli_decode_ole_object: Failed to remove temp file: %s\n", fullname);
+-        }
+-    }
+-
+-    free(fullname);
+-
+     return ret;
+ }
+ 
+@@ -1960,7 +1959,86 @@
+     }
+     return dir;
+ }
++static cl_error_t ppt_unlzw_scan(cli_ctx *ctx, int fd, uint32_t length)
++{
++    cli_anon_scratch scratch;
++    cl_error_t ret, scan_ret;
++    z_stream stream;
++    unsigned char inbuff[PPT_LZW_BUFFSIZE], outbuff[PPT_LZW_BUFFSIZE];
++    char logical_name[32];
++    int zret = Z_OK;
+ 
++    snprintf(logical_name, sizeof(logical_name), "ppt%.8lx.doc", (long)lseek(fd, 0, SEEK_CUR));
++    ret = cli_anon_scratch_create(&scratch, "clamav-ppt-object");
++    if (ret != CL_SUCCESS)
++        return cli_xirang_incomplete(ctx, ret);
++
++    memset(&stream, 0, sizeof(stream));
++    if (inflateInit(&stream) != Z_OK) {
++        ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
++        goto done;
++    }
++
++    while (zret == Z_OK) {
++        size_t produced;
++        if (stream.avail_in == 0 && length != 0) {
++            size_t count = MIN(length, sizeof(inbuff));
++            if (cli_readn(fd, inbuff, count) != count) {
++                ret = cli_xirang_incomplete(ctx, CL_EREAD);
++                break;
++            }
++            length -= count;
++            stream.next_in = inbuff;
++            stream.avail_in = count;
++        }
++        stream.next_out = outbuff;
++        stream.avail_out = sizeof(outbuff);
++        zret = inflate(&stream, Z_NO_FLUSH);
++        produced = sizeof(outbuff) - stream.avail_out;
++        if (cli_writen(scratch.fd, outbuff, produced) != produced) {
++            ret = cli_xirang_incomplete(ctx, CL_EWRITE);
++            break;
++        }
++    }
++    if (zret != Z_STREAM_END && ret == CL_SUCCESS)
++        ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
++    if (inflateEnd(&stream) != Z_OK && ret == CL_SUCCESS)
++        ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
++
++    scan_ret = cli_magic_scan_desc(scratch.fd, scratch.path, ctx, logical_name, LAYER_ATTRIBUTES_NONE);
++    if (scan_ret == CL_VIRUS || ret == CL_SUCCESS)
++        ret = scan_ret;
++done:
++    cli_anon_scratch_close(&scratch);
++    return ret;
++}
++
++cl_error_t cli_ppt_vba_scan(int fd, cli_ctx *ctx)
++{
++    atom_header_t atom_header;
++
++    while (ppt_read_atom_header(fd, &atom_header)) {
++        if (atom_header.length == 0)
++            break;
++        if (atom_header.type == 0x1011) {
++            cl_error_t ret;
++            if (atom_header.length < sizeof(uint32_t))
++                return cli_xirang_incomplete(ctx, CL_EFORMAT);
++            if (lseek(fd, sizeof(uint32_t), SEEK_CUR) == -1)
++                return cli_xirang_incomplete(ctx, CL_ESEEK);
++            ret = ppt_unlzw_scan(ctx, fd, atom_header.length - sizeof(uint32_t));
++            if (ret != CL_SUCCESS)
++                return ret;
++        } else {
++            off_t offset = lseek(fd, 0, SEEK_CUR);
++            if (offset < 0 || (offset + (off_t)atom_header.length) < offset ||
++                lseek(fd, offset + atom_header.length, SEEK_SET) != offset + atom_header.length)
++                return cli_xirang_incomplete(ctx, CL_ESEEK);
++        }
++    }
++    return CL_SUCCESS;
++}
++
+ /*
+  * Word 6 macros
+  */
+--- a/libclamav/vba_extract.h
++++ b/libclamav/vba_extract.h
+@@ -27,6 +27,7 @@
+ #include "others.h"
+ #include "clamav-types.h"
+ #include "uniq.h"
++struct cli_ole2_registry;
+ 
+ typedef struct vba_project_tag {
+     char **name;
+@@ -40,13 +41,15 @@
+ } vba_project_t;
+ 
+ vba_project_t *cli_vba_readdir(const char *dir, struct uniq *U, uint32_t which);
+-cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, const char *hash, uint32_t which, int *tempfd, int *has_macros, char **tempfile);
++vba_project_t *cli_vba_readdir_registry(const char *dir, struct uniq *U, uint32_t which, cli_ctx *ctx, struct cli_ole2_registry *registry);
++cl_error_t cli_vba_readdir_new(cli_ctx *ctx, const char *dir, struct uniq *U, const char *hash, uint32_t which, int *tempfd, int *has_macros, char **tempfile, struct cli_ole2_registry *registry);
+ vba_project_t *cli_wm_readdir(int fd);
+ void cli_free_vba_project(vba_project_t *vba_project);
+ 
+ unsigned char *cli_vba_inflate(int fd, off_t offset, size_t *size);
+ int cli_scan_ole10(int fd, cli_ctx *ctx);
+ char *cli_ppt_vba_read(int fd, cli_ctx *ctx);
++cl_error_t cli_ppt_vba_scan(int fd, cli_ctx *ctx);
+ unsigned char *cli_wm_decrypt_macro(int fd, off_t offset, uint32_t len,
+                                     unsigned char key);
+ #endif
+--- a/libclamav/hwp.c
++++ b/libclamav/hwp.c
+@@ -36,6 +36,7 @@
+ #endif
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "fmap.h"
+ #include "str.h"
+ #include "conv.h"
+@@ -77,7 +78,7 @@
+     size_t off_in = at;
+     size_t count, remain = 1, outsize = 0;
+     z_stream zstrm;
+-    char *tmpname;
++    cli_anon_scratch scratch;
+     unsigned char inbuf[FILEBUFF], outbuf[FILEBUFF];
+ 
+     if (!ctx || !input || !cb)
+@@ -87,10 +88,11 @@
+         remain = len;
+ 
+     /* reserve tempfile for output and callback */
+-    if ((ret = cli_gentempfd(ctx->sub_tmpdir, &tmpname, &ofd)) != CL_SUCCESS) {
++    if ((ret = cli_anon_scratch_create(&scratch, "clamav-hwp")) != CL_SUCCESS) {
+         cli_errmsg("%s: Can't generate temporary file\n", parent);
+-        return ret;
++        return cli_xirang_incomplete(ctx, ret);
+     }
++    ofd = scratch.fd;
+ 
+     /* initialize zlib inflation stream */
+     memset(&zstrm, 0, sizeof(zstrm));
+@@ -105,7 +107,7 @@
+     zret = inflateInit2(&zstrm, -15);
+     if (zret != Z_OK) {
+         cli_errmsg("%s: Can't initialize zlib inflation stream\n", parent);
+-        ret = CL_EUNPACK;
++        ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
+         goto dc_end;
+     }
+ 
+@@ -117,7 +119,7 @@
+             in = fmap_readn(input, inbuf, off_in, FILEBUFF);
+             if (in == (size_t)-1) {
+                 cli_errmsg("%s: Error reading stream\n", parent);
+-                ret = CL_EUNPACK;
++                ret = cli_xirang_incomplete(ctx, CL_EREAD);
+                 goto dc_end;
+             }
+             if (!in)
+@@ -134,12 +136,14 @@
+         zret  = inflate(&zstrm, Z_SYNC_FLUSH);
+         count = FILEBUFF - zstrm.avail_out;
+         if (count) {
+-            if ((ret = cli_checklimits("HWP", ctx, outsize + count, 0, 0)) != CL_SUCCESS)
++            if ((ret = cli_checklimits("HWP", ctx, outsize + count, 0, 0)) != CL_SUCCESS) {
++                cli_xirang_incomplete(ctx, ret);
+                 break;
++            }
+ 
+             if (cli_writen(ofd, outbuf, count) != count) {
+-                cli_errmsg("%s: Can't write to file %s\n", parent, tmpname);
+-                ret = CL_EWRITE;
++                cli_errmsg("%s: Can't write decompressed stream\n", parent);
++                ret = cli_xirang_incomplete(ctx, CL_EWRITE);
+                 goto dc_end;
+             }
+             outsize += count;
+@@ -148,15 +152,16 @@
+         zstrm.avail_out = FILEBUFF;
+     } while (zret == Z_OK && remain);
+ 
+-    cli_dbgmsg("%s: Decompressed %zu bytes to %s\n", parent, outsize, tmpname);
++    cli_dbgmsg("%s: Decompressed %zu bytes to %s\n", parent, outsize, scratch.path);
+ 
+     /* post inflation checks */
+     if (zret != Z_STREAM_END && zret != Z_OK) {
+         if (outsize == 0) {
+             cli_infomsg(ctx, "%s: Error decompressing stream. No data decompressed.\n", parent);
+-            ret = CL_EUNPACK;
++            ret = cli_xirang_incomplete(ctx, CL_EUNPACK);
+             goto dc_end;
+         }
++        cli_xirang_incomplete(ctx, CL_EUNPACK);
+ 
+         cli_infomsg(ctx, "%s: Error decompressing stream. Scanning what was decompressed.\n", parent);
+     }
+@@ -167,10 +172,10 @@
+             cli_infomsg(ctx, "%s: Error decompressing stream. Not all requested input was converted\n", parent);
+ 
+         /* scanning inflated stream */
+-        ret = cb(cbdata, ofd, tmpname, ctx);
++        ret = cb(cbdata, ofd, scratch.path, ctx);
+     } else {
+         /* default to scanning what we got */
+-        ret = cli_magic_scan_desc(ofd, tmpname, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++        ret = cli_magic_scan_desc(ofd, scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+     }
+ 
+     /* clean-up */
+@@ -181,11 +186,7 @@
+         if (ret == CL_SUCCESS)
+             ret = CL_EUNPACK;
+     }
+-    close(ofd);
+-    if (!ctx->engine->keeptmp)
+-        if (cli_unlink(tmpname))
+-            ret = CL_EUNLINK;
+-    free(tmpname);
++    cli_anon_scratch_close(&scratch);
+     return ret;
+ }
+ 
+--- a/libclamav/pdf.c
++++ b/libclamav/pdf.c
+@@ -53,6 +53,7 @@
+ #endif
+ 
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "others.h"
+ #include "pdf.h"
+ #include "pdfdecode.h"
+@@ -121,8 +122,8 @@
+ 
+ static int pdf_readint(const char *q0, int len, const char *key);
+ static const char *pdf_getdict(const char *q0, int *len, const char *key);
+-static char *pdf_readval(const char *q, int len, const char *key);
+-static char *pdf_readstring(const char *q0, int len, const char *key, unsigned *slen, const char **qend, bool noescape);
++static char *pdf_readval(cli_ctx *ctx, const char *q, int len, const char *key);
++static char *pdf_readstring(cli_ctx *ctx, const char *q0, int len, const char *key, unsigned *slen, const char **qend, bool noescape);
+ 
+ static int xrefCheck(const char *xref, const char *eof)
+ {
+@@ -478,11 +479,10 @@
+     }
+ 
+     /* Success! Add the object to the list of all objects found. */
+-    pdf->nobjs++;
+-    CLI_MAX_REALLOC_OR_GOTO_DONE(pdf->objs, sizeof(struct pdf_obj *) * pdf->nobjs,
++    CLI_MAX_REALLOC_OR_GOTO_DONE(pdf->objs, sizeof(struct pdf_obj *) * (pdf->nobjs + 1),
+                                  cli_warnmsg("pdf_findobj_in_objstm: out of memory finding objects in stream\n"),
+                                  status = CL_EMEM);
+-    pdf->objs[pdf->nobjs - 1] = obj;
++    pdf->objs[pdf->nobjs++] = obj;
+ 
+     *obj_found = obj;
+ 
+@@ -532,6 +532,7 @@
+     const char *endobj_begin = NULL, *endobj_end = NULL;
+ 
+     struct pdf_obj *obj = NULL;
++    bool obj_reserved = false;
+     size_t bytesleft;
+     unsigned long genid, objid;
+     long temp_long;
+@@ -543,8 +544,9 @@
+         status = CL_BREAK;
+         goto done;
+     }
++    CLI_MAX_REALLOC_OR_GOTO_DONE(pdf->objs, sizeof(struct pdf_obj *) * (pdf->nobjs + 1), status = CL_EMEM);
+     pdf->nobjs++;
+-    CLI_MAX_REALLOC_OR_GOTO_DONE(pdf->objs, sizeof(struct pdf_obj *) * pdf->nobjs, status = CL_EMEM);
++    obj_reserved = true;
+ 
+     obj = malloc(sizeof(struct pdf_obj));
+     if (!obj) {
+@@ -693,6 +695,7 @@
+          * Will record that the object is truncated.
+          * Will position the pdf offset to the end of the PDF.
+          * The next iteration of this function will find no more objects. */
++        cli_xirang_incomplete(pdf->ctx, CL_EFORMAT);
+         obj->flags |= 1 << OBJ_TRUNCATED;
+         obj->size   = (pdf->map + pdf->size) - obj_end;
+         pdf->offset = pdf->size;
+@@ -718,8 +721,10 @@
+     } else {
+         /* Remove the unused obj reference from our list of objects found */
+         /* No need to realloc pdf->objs back down.  It won't leak. */
+-        pdf->objs[pdf->nobjs - 1] = NULL;
+-        pdf->nobjs--;
++        if (obj_reserved) {
++            pdf->objs[pdf->nobjs - 1] = NULL;
++            pdf->nobjs--;
++        }
+ 
+         /* Free up the obj struct. */
+         if (NULL != obj)
+@@ -741,8 +746,11 @@
+ {
+     UNUSEDPARAM(obj);
+ 
+-    if (cli_checklimits("pdf", pdf->ctx, (uint64_t)*sum, 0, 0))
++    cl_error_t limit = cli_checklimits("pdf", pdf->ctx, (uint64_t)*sum, 0, 0);
++    if (limit != CL_SUCCESS) {
++        cli_xirang_incomplete(pdf->ctx, limit);
+         return len;
++    }
+ 
+     *sum += len;
+ 
+@@ -1257,6 +1265,7 @@
+ 
+     key = cli_max_malloc(n);
+     if (!key) {
++        cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+         noisy_warnmsg("decrypt_any: malloc failed\n");
+         return NULL;
+     }
+@@ -1280,6 +1289,7 @@
+ 
+     q = cli_max_calloc(*length, sizeof(char));
+     if (!q) {
++        cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+         noisy_warnmsg("decrypt_any: malloc failed\n");
+         return NULL;
+     }
+@@ -1357,7 +1367,7 @@
+     CSTATE_TJ_PAROPEN
+ };
+ 
+-static void process(struct text_norm_state *s, enum cstate *st, const char *buf, size_t length, int fout)
++static cl_error_t process(struct text_norm_state *s, enum cstate *st, const char *buf, size_t length, int fout)
+ {
+     do {
+         switch (*st) {
+@@ -1367,7 +1377,7 @@
+                 } else {
+                     const char *nl = memchr(buf, '\n', length);
+                     if (!nl)
+-                        return;
++                        return CL_SUCCESS;
+ 
+                     if ((size_t)(nl - buf) > length) {
+                         length = 0;
+@@ -1388,7 +1398,8 @@
+                     *st = CSTATE_TJ;
+                 } else {
+                     if (text_normalize_buffer(s, (const unsigned char *)buf, 1) != 1) {
+-                        cli_writen(fout, s->out, s->out_pos);
++                        if (cli_writen(fout, s->out, s->out_pos) != s->out_pos)
++                            return CL_EWRITE;
+                         text_normalize_reset(s);
+                     }
+                 }
+@@ -1400,53 +1411,60 @@
+         if (length > 0)
+             length--;
+     } while (length > 0);
++    return CL_SUCCESS;
+ }
+ 
+ static int pdf_scan_contents(int fd, struct pdf_struct *pdf, struct pdf_obj *obj)
+ {
+     struct text_norm_state s;
+-    char fullname[1024];
++    cli_anon_scratch scratch;
+     char outbuff[BUFSIZ];
+     char inbuf[BUFSIZ];
+     int fout;
+     size_t n;
+     cl_error_t rc;
+     enum cstate st = CSTATE_NONE;
++    UNUSEDPARAM(obj);
+ 
+-    snprintf(fullname, sizeof(fullname), "%s" PATHSEP "pdf obj %d %d contents", pdf->dir, obj->id >> 8, obj->id & 0xff);
+-    fout = open(fullname, O_RDWR | O_CREAT | O_EXCL | O_TRUNC | O_BINARY, 0600);
+-    if (fout < 0) {
+-        char err[128];
++    rc = cli_anon_scratch_create(&scratch, "clamav-pdf-contents");
++    if (rc != CL_SUCCESS)
++        return cli_xirang_incomplete(pdf->ctx, rc);
++    fout = scratch.fd;
+ 
+-        cli_errmsg("pdf_scan_contents: can't create temporary file %s: %s\n", fullname, cli_strerror(errno, err, sizeof(err)));
+-        return CL_ETMPFILE;
+-    }
+-
+     text_normalize_init(&s, (unsigned char *)outbuff, sizeof(outbuff));
+     while (1) {
+         n = cli_readn(fd, inbuf, sizeof(inbuf));
+-        if ((n == 0) || (n == (size_t)-1))
++        if (n == (size_t)-1) {
++            rc = cli_xirang_incomplete(pdf->ctx, CL_EREAD);
++            goto contents_done;
++        }
++        if (n == 0)
+             break;
+ 
+-        process(&s, &st, inbuf, n, fout);
++        rc = process(&s, &st, inbuf, n, fout);
++        if (rc != CL_SUCCESS) {
++            cli_xirang_incomplete(pdf->ctx, rc);
++            goto contents_done;
++        }
+     }
+ 
+-    cli_writen(fout, s.out, s.out_pos);
++    if (cli_writen(fout, s.out, s.out_pos) != s.out_pos) {
++        rc = cli_xirang_incomplete(pdf->ctx, CL_EWRITE);
++        goto contents_done;
++    }
+ 
+     lseek(fout, 0, SEEK_SET);
+-    rc = cli_magic_scan_desc(fout, fullname, pdf->ctx, NULL, LAYER_ATTRIBUTES_NONE);
+-    close(fout);
++    rc = cli_magic_scan_desc(fout, scratch.path, pdf->ctx, NULL, LAYER_ATTRIBUTES_NONE);
++contents_done:
++    cli_anon_scratch_close(&scratch);
+ 
+-    if (!pdf->ctx->engine->keeptmp || (s.out_pos == 0))
+-        if (cli_unlink(fullname) && rc != CL_VIRUS)
+-            rc = CL_EUNLINK;
+-
+     return rc;
+ }
+ 
+ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t flags)
+ {
+     char fullname[PATH_MAX + 1];
++    cli_anon_scratch scratch;
+     int fout      = -1;
+     size_t sum    = 0;
+     cl_error_t rc = CL_SUCCESS;
+@@ -1496,21 +1514,12 @@
+ 
+     cli_dbgmsg("pdf_extract_obj: dumping obj %u %u\n", obj->id >> 8, obj->id & 0xff);
+ 
+-    snprintf(fullname, sizeof(fullname), "%s" PATHSEP "pdf obj %d %d", pdf->dir, obj->id >> 8, obj->id & 0xff);
+-    fout = open(fullname, O_RDWR | O_CREAT | O_EXCL | O_TRUNC | O_BINARY, 0600);
+-    if (fout < 0) {
+-        char err[128];
+-        cli_errmsg("pdf_extract_obj: can't create temporary file %s: %s\n", fullname, cli_strerror(errno, err, sizeof(err)));
++    rc = cli_anon_scratch_create(&scratch, "clamav-pdf-object");
++    if (rc != CL_SUCCESS)
++        return cli_xirang_incomplete(pdf->ctx, rc);
++    fout = scratch.fd;
++    snprintf(fullname, sizeof(fullname), "%s", scratch.path);
+ 
+-        return CL_ETMPFILE;
+-    }
+-
+-    if (!(flags & PDF_EXTRACT_OBJ_SCAN)) {
+-        if (NULL != obj->path) {
+-            obj->path = strdup(fullname);
+-        }
+-    }
+-
+     if ((NULL == obj->objstm) &&
+         (obj->flags & (1 << OBJ_STREAM))) {
+         /*
+@@ -1643,21 +1652,21 @@
+                 cli_warnmsg("pdf_extract_obj: Failed to find num objects in object stream\n");
+             } else {
+                 /* Add objstm to pdf struct, so it can be freed eventually */
+-                pdf->nobjstms++;
+-                pdf->objstms = cli_max_realloc_or_free(pdf->objstms, sizeof(struct objstm_struct *) * pdf->nobjstms);
+-                if (!pdf->objstms) {
+-                    cli_warnmsg("pdf_extract_obj: out of memory parsing object stream (%u)\n", pdf->nobjstms);
++                struct objstm_struct **new_objstms = cli_max_realloc(
++                    pdf->objstms, sizeof(*pdf->objstms) * (pdf->nobjstms + 1));
++                if (!new_objstms) {
+                     pdf_free_dict(dparams);
+-                    return CL_EMEM;
++                    rc = cli_xirang_incomplete(pdf->ctx, CL_EMEM);
++                    goto really_done;
+                 }
+-
++                pdf->objstms = new_objstms;
+                 objstm = malloc(sizeof(struct objstm_struct));
+                 if (!objstm) {
+-                    cli_warnmsg("pdf_extract_obj: out of memory parsing object stream (%u)\n", pdf->nobjstms);
+                     pdf_free_dict(dparams);
+-                    return CL_EMEM;
++                    rc = cli_xirang_incomplete(pdf->ctx, CL_EMEM);
++                    goto really_done;
+                 }
+-                pdf->objstms[pdf->nobjstms - 1] = objstm;
++                pdf->objstms[pdf->nobjstms++] = objstm;
+ 
+                 memset(objstm, 0, sizeof(*objstm));
+ 
+@@ -1680,8 +1689,10 @@
+             /* It's ok if we couldn't decode the stream,
+              *   make a best effort to keep parsing...
+              *   Unless we were unable to allocate memory.*/
++            cli_xirang_incomplete(pdf->ctx, rc);
+             if (CL_EMEM == rc) {
+-                goto really_done;
++                pdf_free_dict(dparams);
++                goto done;
+             }
+             if (CL_EPARSE == rc) {
+                 rc = CL_SUCCESS;
+@@ -1708,13 +1719,6 @@
+                         if (0 == pdf->nobjstms) {
+                             free(pdf->objstms);
+                             pdf->objstms = NULL;
+-                        } else {
+-                            pdf->objstms = cli_max_realloc_or_free(pdf->objstms, sizeof(struct objstm_struct *) * pdf->nobjstms);
+-
+-                            if (!pdf->objstms) {
+-                                cli_warnmsg("pdf_extract_obj: out of memory when shrinking down objstm array\n");
+-                                return CL_EMEM;
+-                            }
+                         }
+                     } else {
+                         /* hm.. this shouldn't happen */
+@@ -1756,7 +1760,7 @@
+             bytesleft -= q2 - q + 11;
+             q = q2 + 11;
+ 
+-            js = pdf_readstring(q, bytesleft, "/JS", NULL, &q2, !(pdf->flags & (1 << DECRYPTABLE_PDF)));
++            js = pdf_readstring(pdf->ctx, q, bytesleft, "/JS", NULL, &q2, !(pdf->flags & (1 << DECRYPTABLE_PDF)));
+             bytesleft -= q2 - q;
+             q = q2;
+ 
+@@ -1790,6 +1794,7 @@
+ 
+                 if (filter_writen(pdf, obj, fout, out, js_len, (size_t *)&sum) != js_len) {
+                     rc = CL_EWRITE;
++                    free(decrypted);
+                     free(js);
+                     break;
+                 }
+@@ -1813,7 +1818,10 @@
+ 
+                     if (q2 > q) {
+                         q--;
+-                        filter_writen(pdf, obj, fout, q, q2 - q, (size_t *)&sum);
++                        if (filter_writen(pdf, obj, fout, q, q2 - q, (size_t *)&sum) != (size_t)(q2 - q)) {
++                            rc = CL_EWRITE;
++                            break;
++                        }
+                         q++;
+                     }
+                 }
+@@ -1839,6 +1847,8 @@
+ done:
+ 
+     cli_dbgmsg("pdf_extract_obj: extracted %td bytes %u %u obj\n", sum, obj->id >> 8, obj->id & 0xff);
++    if (rc != CL_SUCCESS && rc != CL_VIRUS)
++        cli_xirang_incomplete(pdf->ctx, rc);
+     cli_dbgmsg("pdf_extract_obj:         ... to %s\n", fullname);
+ 
+     if (flags & PDF_EXTRACT_OBJ_SCAN && sum) {
+@@ -1873,12 +1883,10 @@
+     }
+ 
+ really_done:
+-    close(fout);
+-
+-    if (CL_EMEM != rc) {
+-        if (flags & PDF_EXTRACT_OBJ_SCAN && !pdf->ctx->engine->keeptmp)
+-            if (cli_unlink(fullname) && rc != CL_VIRUS)
+-                rc = CL_EUNLINK;
++    if (!(flags & PDF_EXTRACT_OBJ_SCAN) && rc == CL_SUCCESS) {
++        obj->extracted_fd_plus_one = scratch.fd + 1;
++    } else {
++        cli_anon_scratch_close(&scratch);
+     }
+ 
+     return rc;
+@@ -2088,7 +2096,7 @@
+ 
+         pdf->flags |= 1 << ENCRYPTED_PDF;
+         pdf_parse_encrypt(pdf, enc, s + length - enc);
+-        newID = pdf_readstring(s, length, "/ID", &newIDlen, NULL, false);
++        newID = pdf_readstring(pdf->ctx, s, length, "/ID", &newIDlen, NULL, false);
+ 
+         if (newID) {
+             free(pdf->fileID);
+@@ -2549,7 +2557,7 @@
+  * @param noescape      Select 'true' to ignore escape characters, 'false' to process them.
+  * @return char*
+  */
+-static char *pdf_readstring(const char *q0, int len, const char *key, unsigned *slen, const char **qend, bool noescape)
++static char *pdf_readstring(cli_ctx *ctx, const char *q0, int len, const char *key, unsigned *slen, const char **qend, bool noescape)
+ {
+     char *s, *s0;
+     const char *start, *q, *end;
+@@ -2596,6 +2604,7 @@
+         len = q - start;
+         s0 = s = cli_max_malloc(len + 1);
+         if (!s) {
++            cli_xirang_incomplete(ctx, CL_EMEM);
+             cli_errmsg("pdf_readstring: Unable to allocate buffer\n");
+             return NULL;
+         }
+@@ -2689,6 +2698,7 @@
+ 
+         s = cli_max_malloc((q - start) / 2 + 1);
+         if (s == NULL) { /* oops, couldn't allocate memory */
++            cli_xirang_incomplete(ctx, CL_EMEM);
+             cli_dbgmsg("pdf_readstring: unable to allocate memory...\n");
+             return NULL;
+         }
+@@ -2710,7 +2720,7 @@
+     return NULL;
+ }
+ 
+-static char *pdf_readval(const char *q, int len, const char *key)
++static char *pdf_readval(cli_ctx *ctx, const char *q, int len, const char *key)
+ {
+     const char *end;
+     char *s;
+@@ -2744,8 +2754,10 @@
+     }
+ 
+     s = cli_max_malloc(end - q + 1);
+-    if (!s)
++    if (!s) {
++        cli_xirang_incomplete(ctx, CL_EMEM);
+         return NULL;
++    }
+ 
+     memcpy(s, q, end - q);
+     s[end - q] = '\0';
+@@ -2952,6 +2964,7 @@
+                 pdf->keylen = 32;
+                 pdf->key    = cli_max_malloc(pdf->keylen);
+                 if (!pdf->key) {
++                    cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                     cli_errmsg("check_owner_password: Cannot allocate memory for pdf->key\n");
+                     goto done;
+                 }
+@@ -3009,8 +3022,10 @@
+             size_t sz = 68 + pdf->fileIDlen + (R >= 4 && !EM ? 4 : 0);
+             d         = calloc(1, sz);
+ 
+-            if (!(d))
++            if (!(d)) {
++                cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                 goto done;
++            }
+ 
+             memcpy(d, key_padding, 32);
+             memcpy(d + 32, O, 32);
+@@ -3039,8 +3054,10 @@
+ 
+             pdf->keylen = length / 8;
+             pdf->key    = cli_max_malloc(pdf->keylen);
+-            if (!pdf->key)
++            if (!pdf->key) {
++                cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                 goto done;
++            }
+ 
+             memcpy(pdf->key, result, pdf->keylen);
+             dbg_printhex("md5", (const char *)result, 16);
+@@ -3064,8 +3081,10 @@
+                 unsigned char *d;
+ 
+                 d = calloc(1, 32 + pdf->fileIDlen);
+-                if (!(d))
++                if (!(d)) {
++                    cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                     goto done;
++                }
+ 
+                 /* 7.6.3.3 Algorithm 5 */
+                 memcpy(d, key_padding, 32);
+@@ -3118,6 +3137,7 @@
+                     pdf->keylen = 32;
+                     pdf->key    = cli_max_malloc(pdf->keylen);
+                     if (!pdf->key) {
++                        cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                         cli_errmsg("check_user_password: Cannot allocate memory for pdf->key\n");
+                         goto done;
+                     }
+@@ -3180,6 +3200,7 @@
+                 pdf->keylen = 32;
+                 pdf->key    = cli_max_malloc(pdf->keylen);
+                 if (!pdf->key) {
++                    cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                     cli_errmsg("check_user_password: Cannot allocate memory for pdf->key\n");
+                     goto done;
+                 }
+@@ -3215,7 +3236,7 @@
+     return;
+ }
+ 
+-enum enc_method parse_enc_method(const char *dict, unsigned len, const char *key, enum enc_method def)
++enum enc_method parse_enc_method(struct pdf_struct *pdf, const char *dict, unsigned len, const char *key, enum enc_method def)
+ {
+     const char *q;
+     char *CFM           = NULL;
+@@ -3231,7 +3252,7 @@
+     if (!q)
+         return def;
+ 
+-    CFM = pdf_readval(q, len, "/CFM");
++    CFM = pdf_readval(pdf->ctx, q, len, "/CFM");
+     if (CFM) {
+         cli_dbgmsg("parse_enc_method: %s CFM: %s\n", key, CFM);
+         if (!strncmp(CFM, "V2", 2))
+@@ -3363,9 +3384,9 @@
+         pdf->enc_method_embeddedfile = ENC_V2;
+     } else if (R == 4 || R == 5 || R == 6) {
+         EM        = pdf_readbool(q, len, "/EncryptMetadata", 1);
+-        StmF      = pdf_readval(q, len, "/StmF");
+-        StrF      = pdf_readval(q, len, "/StrF");
+-        EFF       = pdf_readval(q, len, "/EFF");
++        StmF      = pdf_readval(pdf->ctx, q, len, "/StmF");
++        StrF      = pdf_readval(pdf->ctx, q, len, "/StrF");
++        EFF       = pdf_readval(pdf->ctx, q, len, "/EFF");
+         n         = len;
+         pdf->CF   = pdf_getdict(q, (int *)(&n), "/CF");
+         pdf->CF_n = n;
+@@ -3380,9 +3401,9 @@
+             cli_dbgmsg("pdf_handle_enc: EFF: %s\n", EFF);
+         }
+ 
+-        pdf->enc_method_stream       = parse_enc_method(pdf->CF, n, StmF, ENC_IDENTITY);
+-        pdf->enc_method_string       = parse_enc_method(pdf->CF, n, StrF, ENC_IDENTITY);
+-        pdf->enc_method_embeddedfile = parse_enc_method(pdf->CF, n, EFF, pdf->enc_method_stream);
++        pdf->enc_method_stream       = parse_enc_method(pdf, pdf->CF, n, StmF, ENC_IDENTITY);
++        pdf->enc_method_string       = parse_enc_method(pdf, pdf->CF, n, StrF, ENC_IDENTITY);
++        pdf->enc_method_embeddedfile = parse_enc_method(pdf, pdf->CF, n, EFF, pdf->enc_method_stream);
+ 
+         cli_dbgmsg("pdf_handle_enc: EncryptMetadata: %s\n", EM ? "true" : "false");
+ 
+@@ -3395,14 +3416,14 @@
+              * Read the UE value (for checking user-password)
+              */
+             n      = 0;
+-            UE     = pdf_readstring(q, len, "/UE", &n, NULL, false);
++            UE     = pdf_readstring(pdf->ctx, q, len, "/UE", &n, NULL, false);
+             UE_len = n;
+ 
+             /*
+              * Read the OE value (for checking owner-password)
+              */
+             n      = 0;
+-            OE     = pdf_readstring(q, len, "/OE", &n, NULL, false);
++            OE     = pdf_readstring(pdf->ctx, q, len, "/OE", &n, NULL, false);
+             OE_len = n;
+         }
+     }
+@@ -3414,7 +3435,7 @@
+      * Read the O value
+      */
+     n = 0;
+-    O = pdf_readstring(q, len, "/O", &n, NULL, false);
++    O = pdf_readstring(pdf->ctx, q, len, "/O", &n, NULL, false);
+     if (!O || n < oulen) {
+         cli_dbgmsg("pdf_handle_enc: invalid O: %d\n", n);
+         noisy_warnmsg("pdf_handle_enc: invalid O: %d\n", n);
+@@ -3438,7 +3459,7 @@
+      * Read the U value
+      */
+     n = 0;
+-    U = pdf_readstring(q, len, "/U", &n, NULL, false);
++    U = pdf_readstring(pdf->ctx, q, len, "/U", &n, NULL, false);
+     if (!U || n < oulen) {
+         cli_dbgmsg("pdf_handle_enc: invalid U: %u\n", n);
+         noisy_warnmsg("pdf_handle_enc: invalid U: %u\n", n);
+@@ -3535,6 +3556,7 @@
+         retval = pdf_findobj_in_objstm(pdf, objstm, &obj);
+         if (retval != CL_SUCCESS) {
+             if (retval != CL_BREAK) {
++                cli_xirang_incomplete(pdf->ctx, retval);
+                 cli_dbgmsg("pdf_find_and_parse_objs_in_objstm: Fewer objects in stream than expected: %zu found, %zu expected.\n",
+                            objstm->nobjs_found, objstm->n);
+                 badobjects++;
+@@ -3563,6 +3585,8 @@
+     status = CL_SUCCESS;
+ 
+ done:
++    if (status != CL_SUCCESS && status != CL_BREAK && status != CL_VIRUS)
++        cli_xirang_incomplete(pdf->ctx, status);
+     return status;
+ }
+ 
+@@ -3593,7 +3617,7 @@
+     while (CL_BREAK != (rv = pdf_findobj(pdf))) {
+         if (rv == CL_EMEM) {
+             cli_errmsg("pdf_find_and_extract_objs: Memory allocation error.\n");
+-            status = CL_EMEM;
++            status = cli_xirang_incomplete(ctx, CL_EMEM);
+             goto done;
+         }
+     }
+@@ -3696,7 +3720,7 @@
+     json_object *pdfobj = NULL;
+     char *begin, *end, *p1;
+ 
+-    cli_dbgmsg("in cli_pdf(%s)\n", dir);
++    cli_dbgmsg("in cli_pdf()\n");
+     memset(&pdf, 0, sizeof(pdf));
+     pdf.ctx       = ctx;
+     pdf.dir       = dir;
+@@ -3910,6 +3934,8 @@
+     if (CL_SUCCESS == rc && pdf.stats.ninvalidobjs > 0) {
+         rc = CL_EFORMAT;
+     }
++    if (rc != CL_SUCCESS && rc != CL_VIRUS && rc != CL_BREAK)
++        cli_xirang_incomplete(ctx, rc);
+ 
+ err:
+ 
+@@ -3933,10 +3959,8 @@
+     if (NULL != pdf.objs) {
+         for (i = 0; i < pdf.nobjs; i++) {
+             if (NULL != pdf.objs[i]) {
+-                if (NULL != pdf.objs[i]->path) {
+-                    free(pdf.objs[i]->path);
+-                    pdf.objs[i]->path = NULL;
+-                }
++                if (pdf.objs[i]->extracted_fd_plus_one)
++                    close(pdf.objs[i]->extracted_fd_plus_one - 1);
+                 free(pdf.objs[i]);
+                 pdf.objs[i] = NULL;
+             }
+--- a/libclamav/pdf.h
++++ b/libclamav/pdf.h
+@@ -48,7 +48,7 @@
+     const char *stream;           // pointer to stream contained in object.
+     size_t stream_size;           // size of stream contained in object.
+     struct objstm_struct *objstm; // Should be NULL unless the obj exists in an object stream (separate buffer)
+-    char *path;
++    int extracted_fd_plus_one; /* zero means no retained anonymous object */
+     bool extracted; // We've attempted to extract this object. Check to prevent doing it more than once!
+ };
+ 
+@@ -188,7 +188,7 @@
+ void pdf_handle_enc(struct pdf_struct *pdf);
+ char *decrypt_any(struct pdf_struct *pdf, uint32_t id, const char *in, size_t *length, enum enc_method enc_method);
+ enum enc_method get_enc_method(struct pdf_struct *pdf, struct pdf_obj *obj);
+-enum enc_method parse_enc_method(const char *dict, unsigned len, const char *key, enum enc_method def);
++enum enc_method parse_enc_method(struct pdf_struct *pdf, const char *dict, unsigned len, const char *key, enum enc_method def);
+ 
+ void pdfobj_flag(struct pdf_struct *pdf, struct pdf_obj *obj, enum pdf_flag flag);
+ char *pdf_finalize_string(struct pdf_struct *pdf, struct pdf_obj *obj, const char *in, size_t len);
+--- a/libclamav/pdfng.c
++++ b/libclamav/pdfng.c
+@@ -71,9 +71,9 @@
+ #include "conv.h"
+ #include "entconv.h"
+ 
+-char *pdf_convert_utf(char *begin, size_t sz);
++static char *pdf_convert_utf(cli_ctx *ctx, char *begin, size_t sz);
+ 
+-char *pdf_convert_utf(char *begin, size_t sz)
++static char *pdf_convert_utf(cli_ctx *ctx, char *begin, size_t sz)
+ {
+     char *res = NULL;
+     char *buf, *outbuf;
+@@ -87,8 +87,10 @@
+ #endif
+ 
+     buf = cli_max_calloc(1, sz + 1);
+-    if (!(buf))
++    if (!(buf)) {
++        cli_xirang_incomplete(ctx, CL_EMEM);
+         return NULL;
++    }
+     memcpy(buf, begin, sz);
+ 
+ #if HAVE_ICONV
+@@ -96,6 +98,7 @@
+ 
+     p2 = outbuf = cli_max_calloc(1, sz + 1);
+     if (!(outbuf)) {
++        cli_xirang_incomplete(ctx, CL_EMEM);
+         free(buf);
+         return NULL;
+     }
+@@ -312,8 +315,10 @@
+ 
+     /* get a working copy */
+     wrkstr = cli_max_calloc(len + 1, sizeof(char));
+-    if (!wrkstr)
++    if (!wrkstr) {
++        cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+         return NULL;
++    }
+     memcpy(wrkstr, in, len);
+ 
+     // cli_errmsg("pdf_final: start(%d):   %s\n", wrklen, wrkstr);
+@@ -323,6 +328,7 @@
+     if (strchr(wrkstr, '\\')) {
+         output = cli_max_calloc(wrklen + 1, sizeof(char));
+         if (!output) {
++            cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+             free(wrkstr);
+             return NULL;
+         }
+@@ -385,6 +391,7 @@
+         free(wrkstr);
+         wrkstr = cli_max_calloc(outlen + 1, sizeof(char));
+         if (!wrkstr) {
++            cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+             free(output);
+             return NULL;
+         }
+@@ -404,6 +411,7 @@
+         if (output) {
+             wrkstr = cli_max_calloc(outlen + 1, sizeof(char));
+             if (!wrkstr) {
++                cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                 free(output);
+                 return NULL;
+             }
+@@ -426,7 +434,7 @@
+     }
+ 
+     if (likelyutf) {
+-        output = pdf_convert_utf(wrkstr, wrklen);
++        output = pdf_convert_utf(pdf->ctx, wrkstr, wrklen);
+         free(wrkstr);
+         wrkstr = output;
+     }
+@@ -540,46 +548,34 @@
+         pdf->parse_recursion_depth++;
+         ret = pdf_extract_obj(pdf, newobj, PDF_EXTRACT_OBJ_NONE);
+         pdf->parse_recursion_depth--;
+-        if (ret != CL_SUCCESS) {
+-            return NULL;
+-        }
+-
+         newobj->flags = objflags;
+-
+-        if (!(newobj->path))
++        if (ret != CL_SUCCESS || !newobj->extracted_fd_plus_one)
+             return NULL;
+ 
+-        fd = open(newobj->path, O_RDONLY | O_BINARY);
+-        if (fd == -1) {
+-            cli_unlink(newobj->path);
+-            free(newobj->path);
+-            newobj->path = NULL;
++        fd = newobj->extracted_fd_plus_one - 1;
++        newobj->extracted_fd_plus_one = 0;
++        if (lseek(fd, 0, SEEK_SET) == -1) {
++            cli_xirang_incomplete(pdf->ctx, CL_ESEEK);
++            close(fd);
+             return NULL;
+         }
+-
+         if (FSTAT(fd, &sb)) {
++            cli_xirang_incomplete(pdf->ctx, CL_ESTAT);
+             close(fd);
+-            cli_unlink(newobj->path);
+-            free(newobj->path);
+-            newobj->path = NULL;
+             return NULL;
+         }
+ 
+         if (sb.st_size) {
+             begin = calloc(1, sb.st_size + 1);
+             if (!(begin)) {
++                cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                 close(fd);
+-                cli_unlink(newobj->path);
+-                free(newobj->path);
+-                newobj->path = NULL;
+                 return NULL;
+             }
+ 
+             if (read(fd, begin, sb.st_size) != sb.st_size) {
++                cli_xirang_incomplete(pdf->ctx, CL_EREAD);
+                 close(fd);
+-                cli_unlink(newobj->path);
+-                free(newobj->path);
+-                newobj->path = NULL;
+                 free(begin);
+                 return NULL;
+             }
+@@ -603,10 +599,8 @@
+                     if (!res) {
+                         res = cli_max_calloc(1, objsize2 + 1);
+                         if (!(res)) {
++                            cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                             close(fd);
+-                            cli_unlink(newobj->path);
+-                            free(newobj->path);
+-                            newobj->path = NULL;
+                             free(begin);
+                             return NULL;
+                         }
+@@ -628,9 +622,8 @@
+         }
+ 
+         close(fd);
+-        cli_unlink(newobj->path);
+-        free(newobj->path);
+-        newobj->path = NULL;
++        /* The indirect value was parsed, but has not been scanned as an object. */
++        newobj->extracted = false;
+ 
+         if (endchar)
+             *endchar = p2;
+@@ -652,8 +645,10 @@
+         res = pdf_finalize_string(pdf, obj, p1, (p2 - p1) + 1);
+         if (!res) {
+             res = cli_max_calloc(1, (p2 - p1) + 2);
+-            if (!(res))
++            if (!(res)) {
++                cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                 return NULL;
++            }
+             memcpy(res, p1, (p2 - p1) + 1);
+             res[(p2 - p1) + 1] = '\0';
+ 
+@@ -709,8 +704,10 @@
+     res = pdf_finalize_string(pdf, obj, p1, len);
+     if (!res) {
+         res = cli_max_calloc(1, len + 1);
+-        if (!(res))
++        if (!(res)) {
++            cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+             return NULL;
++        }
+         memcpy(res, p1, len);
+         res[len] = '\0';
+ 
+@@ -805,8 +802,10 @@
+         return NULL;
+ 
+     res = calloc(1, sizeof(struct pdf_dict));
+-    if (!(res))
++    if (!(res)) {
++        cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+         return NULL;
++    }
+ 
+     /* Loop through each element of the dictionary */
+     begin += 2;
+@@ -862,8 +861,10 @@
+             break;
+ 
+         key = cli_max_calloc((p1 - begin) + 2, 1);
+-        if (!(key))
++        if (!(key)) {
++            cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+             break;
++        }
+ 
+         if (nhex == 0) {
+             /* Key isn't obfuscated with hex. Just copy the string */
+@@ -941,8 +942,10 @@
+                 is_object_reference(begin, &p1, NULL);
+ 
+                 val = cli_max_calloc((p1 - begin) + 2, 1);
+-                if (!(val))
++                if (!(val)) {
++                    cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                     break;
++                }
+ 
+                 strncpy(val, begin, p1 - begin);
+                 val[p1 - begin] = '\0';
+@@ -963,6 +966,7 @@
+         if (!(res->nodes)) {
+             res->nodes = res->tail = node = calloc(1, sizeof(struct pdf_dict_node));
+             if (!(node)) {
++                cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                 free(key);
+                 if (dict)
+                     pdf_free_dict(dict);
+@@ -975,6 +979,7 @@
+         } else {
+             node = calloc(1, sizeof(struct pdf_dict_node));
+             if (!(node)) {
++                cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                 free(key);
+                 if (dict)
+                     pdf_free_dict(dict);
+@@ -1081,8 +1086,10 @@
+         return NULL;
+ 
+     res = calloc(1, sizeof(struct pdf_array));
+-    if (!(res))
++    if (!(res)) {
++        cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+         return NULL;
++    }
+ 
+     begin++;
+     while (begin < end) {
+@@ -1129,8 +1136,10 @@
+                 }
+ 
+                 val = cli_max_calloc((p1 - begin) + 2, 1);
+-                if (!(val))
++                if (!(val)) {
++                    cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                     break;
++                }
+ 
+                 strncpy(val, begin, p1 - begin);
+                 val[p1 - begin] = '\0';
+@@ -1146,6 +1155,7 @@
+         if (!(node)) {
+             res->nodes = res->tail = node = calloc(1, sizeof(struct pdf_array_node));
+             if (!(node)) {
++                cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                 if (dict)
+                     pdf_free_dict(dict);
+                 if (val)
+@@ -1158,6 +1168,7 @@
+         } else {
+             node = calloc(1, sizeof(struct pdf_array_node));
+             if (!(node)) {
++                cli_xirang_incomplete(pdf->ctx, CL_EMEM);
+                 if (dict)
+                     pdf_free_dict(dict);
+                 if (val)
+@@ -1199,6 +1210,9 @@
+ {
+     struct pdf_dict_node *node, *next;
+ 
++    if (!dict)
++        return;
++
+     node = dict->nodes;
+     while (node != NULL) {
+         free(node->key);
+--- a/libclamav/pdfdecode.c
++++ b/libclamav/pdfdecode.c
+@@ -174,14 +174,24 @@
+          * Nota bene: If it did decode any filters, the internal() function would
+          *            have written out the decoded stream to be scanned.
+          */
+-        if (!cli_checklimits("pdf", pdf->ctx, streamlen, 0, 0)) {
++        cl_error_t limit = cli_checklimits("pdf", pdf->ctx, streamlen, 0, 0);
++        if (limit == CL_SUCCESS) {
+             cli_dbgmsg("pdf_decodestream: no non-forced filters decoded, returning raw stream\n");
+-
+             if (cli_writen(fout, stream, streamlen) != streamlen) {
++                off_t partial = lseek(fout, 0, SEEK_CUR);
+                 cli_errmsg("pdf_decodestream: failed to write raw stream to output file\n");
++                cli_xirang_incomplete(pdf->ctx, CL_EWRITE);
++                if (*status != CL_VIRUS)
++                    *status = CL_EWRITE;
++                if (partial > 0)
++                    bytes_scanned = partial;
+             } else {
+                 bytes_scanned = streamlen;
+             }
++        } else {
++            cli_xirang_incomplete(pdf->ctx, limit);
++            if (*status != CL_VIRUS)
++                *status = limit;
+         }
+     }
+ 
+@@ -249,7 +259,7 @@
+             cli_dbgmsg("pdf_decodestream_internal: decoding => non-filter CRYPT\n");
+             retval = filter_decrypt(pdf, obj, params, token, 1);
+             if (retval != CL_SUCCESS) {
+-                *status = CL_EPARSE;
++                *status = retval;
+                 goto done;
+             }
+         }
+@@ -310,10 +320,6 @@
+                 break;
+         }
+ 
+-        if (!(token->content) || !(token->length)) {
+-            cli_dbgmsg("pdf_decodestream_internal: empty content, breaking after %u (of %u) filters\n", i, obj->numfilters);
+-            break;
+-        }
+ 
+         if (retval != CL_SUCCESS) {
+             const char *reason;
+@@ -328,7 +334,7 @@
+                     reason  = "decoding break";
+                     break;
+                 default:
+-                    *status = CL_EPARSE;
++                    *status = retval;
+                     reason  = "decoding error";
+                     break;
+             }
+@@ -336,6 +342,10 @@
+             cli_dbgmsg("pdf_decodestream_internal: stopping after %d (of %u) filters (reason: %s)\n", i, obj->numfilters, reason);
+             break;
+         }
++        if (!(token->content) || !(token->length)) {
++            cli_dbgmsg("pdf_decodestream_internal: empty content, breaking after %u (of %u) filters\n", i, obj->numfilters);
++            break;
++        }
+         token->success++;
+     }
+ 
+@@ -348,12 +358,23 @@
+          * weren't any filters), the calling function will do the same with
+          * the raw stream.
+          */
+-        if (CL_SUCCESS == cli_checklimits("pdf", pdf->ctx, token->length, 0, 0)) {
++        cl_error_t limit = cli_checklimits("pdf", pdf->ctx, token->length, 0, 0);
++        if (limit == CL_SUCCESS) {
+             if (cli_writen(fout, token->content, token->length) != token->length) {
++                off_t partial = lseek(fout, 0, SEEK_CUR);
+                 cli_errmsg("pdf_decodestream_internal: failed to write decoded stream content to output file\n");
++                cli_xirang_incomplete(pdf->ctx, CL_EWRITE);
++                if (*status != CL_VIRUS)
++                    *status = CL_EWRITE;
++                if (partial > 0)
++                    bytes_scanned = partial;
+             } else {
+                 bytes_scanned = token->length;
+             }
++        } else {
++            cli_xirang_incomplete(pdf->ctx, limit);
++            if (*status != CL_VIRUS)
++                *status = limit;
+         }
+     }
+ 
+@@ -732,6 +753,7 @@
+     /* error handling */
+     switch (zstat) {
+         case Z_OK:
++            cli_xirang_incomplete(pdf->ctx, rc == CL_SUCCESS ? CL_EUNPACK : rc);
+             cli_dbgmsg("cli_pdf: Z_OK on stream inflation completion\n");
+             /* intentional fall-through */
+         case Z_STREAM_END:
+@@ -745,6 +767,7 @@
+         case Z_DATA_ERROR:
+         case Z_MEM_ERROR:
+         default:
++            cli_xirang_incomplete(pdf->ctx, zstat == Z_MEM_ERROR ? CL_EMEM : CL_EUNPACK);
+             if (stream.msg)
+                 cli_dbgmsg("cli_pdf: after writing %lu bytes, got error \"%s\" inflating PDF stream in %u %u obj\n",
+                            (unsigned long)declen, stream.msg, obj->id >> 8, obj->id & 0xff);
+@@ -866,7 +889,7 @@
+                     /* overrides document and default encryption method */
+                     if (node->value)
+                         cli_dbgmsg("cli_pdf: Name: %s\n", (char *)(node->value));
+-                    enc = parse_enc_method(pdf->CF, pdf->CF_n, (char *)(node->value), enc);
++                    enc = parse_enc_method(pdf, pdf->CF, pdf->CF_n, (char *)(node->value), enc);
+                 }
+             }
+             node = node->next;
+--- a/libclamav/xdp.c
++++ b/libclamav/xdp.c
+@@ -55,41 +55,7 @@
+ #include "xdp.h"
+ #include "filetypes.h"
+ 
+-static char *dump_xdp(cli_ctx *ctx, const char *start, size_t sz);
+ 
+-static char *dump_xdp(cli_ctx *ctx, const char *start, size_t sz)
+-{
+-    int fd;
+-    char *filename;
+-    size_t nwritten = 0;
+-    ssize_t writeret;
+-
+-    if (cli_gentempfd(ctx->sub_tmpdir, &filename, &fd) != CL_SUCCESS)
+-        return NULL;
+-
+-    while (nwritten < sz) {
+-        writeret = write(fd, start + nwritten, sz - nwritten);
+-        if (writeret < 0) {
+-            if (errno == EAGAIN)
+-                continue;
+-
+-            close(fd);
+-            cli_unlink(filename);
+-            free(filename);
+-
+-            return NULL;
+-        }
+-
+-        nwritten += writeret;
+-    }
+-
+-    cli_dbgmsg("dump_xdp: Dumped payload to %s\n", filename);
+-
+-    close(fd);
+-
+-    return filename;
+-}
+-
+ cl_error_t cli_scanxdp(cli_ctx *ctx)
+ {
+     xmlTextReaderPtr reader = NULL;
+@@ -98,18 +64,12 @@
+     char *decoded;
+     size_t decodedlen;
+     int rc = CL_SUCCESS;
+-    char *dumpname;
+     size_t i;
+ 
+     buf = (const char *)fmap_need_off_once(ctx->fmap, 0, ctx->fmap->len);
+     if (!(buf))
+         return CL_EREAD;
+ 
+-    if (ctx->engine->keeptmp) {
+-        dumpname = dump_xdp(ctx, buf, ctx->fmap->len);
+-        if (dumpname)
+-            free(dumpname);
+-    }
+ 
+     /*
+      * Since a PDF file can contain embedded XDP documents,
+--- a/libclamav/xlm_extract.c
++++ b/libclamav/xlm_extract.c
+@@ -34,6 +34,8 @@
+ #include "entconv.h"
+ #include "xlm_extract.h"
+ #include "scanners.h"
++#include "ole2_extract.h"
++#include "xirang_scratch.h"
+ 
+ #define min(x, y) (((x) < (y)) ? (x) : (y))
+ 
+@@ -4218,8 +4220,6 @@
+     cl_error_t status = CL_EARG;
+     cl_error_t ret;
+ 
+-    char *extracted_image_filepath = NULL;
+-    int extracted_image_tempfd     = -1;
+ 
+     size_t blip_bytes_before_image      = 0; /* the number of bytes between the record header and the image */
+     const unsigned char *start_of_image = NULL;
+@@ -4331,32 +4331,8 @@
+         start_of_image = index + sizeof(struct OfficeArtRecordHeader_PackedLittleEndian) + blip_bytes_before_image;
+         size_of_image  = MIN(rh->recLen, remaining - (sizeof(struct OfficeArtRecordHeader_PackedLittleEndian) + blip_bytes_before_image));
+ 
+-        cli_dbgmsg("Scanning extracted image of size %zu\n", size_of_image);
+-
+-        if (ctx->engine->keeptmp) {
+-            /* Drop a temp file and scan that */
+-            if (CL_SUCCESS != (ret = cli_gentempfd_with_prefix(
+-                                   ctx->sub_tmpdir,
+-                                   extracted_image_type,
+-                                   &extracted_image_filepath,
+-                                   &extracted_image_tempfd))) {
+-                cli_warnmsg("Failed to create temp file for extracted %s file\n", extracted_image_type);
+-                status = CL_EOPEN;
+-                goto done;
+-            }
+-
+-            if (cli_writen(extracted_image_tempfd, start_of_image, size_of_image) != size_of_image) {
+-                cli_errmsg("failed to write output file\n");
+-                status = CL_EWRITE;
+-                goto done;
+-            }
+-
+-            ret = cli_magic_scan_desc_type(extracted_image_tempfd, extracted_image_filepath, ctx, CL_TYPE_ANY,
+-                                           NULL, LAYER_ATTRIBUTES_NONE);
+-        } else {
+-            /* Scan the buffer */
+-            ret = cli_magic_scan_buff(start_of_image, size_of_image, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+-        }
++        cli_dbgmsg("Scanning extracted %s image of size %zu\n", extracted_image_type, size_of_image);
++        ret = cli_magic_scan_buff(start_of_image, size_of_image, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+         if (CL_SUCCESS != ret) {
+             status = ret;
+             goto done;
+@@ -4373,12 +4349,6 @@
+     status = CL_SUCCESS;
+ 
+ done:
+-    if (-1 != extracted_image_tempfd) {
+-        close(extracted_image_tempfd);
+-    }
+-    if (NULL != extracted_image_filepath) {
+-        free(extracted_image_filepath);
+-    }
+ 
+     return status;
+ }
+@@ -4606,7 +4576,7 @@
+     return status;
+ }
+ 
+-cl_error_t cli_extract_xlm_macros_and_images(const char *dir, cli_ctx *ctx, char *hash, uint32_t which)
++cl_error_t cli_extract_xlm_macros_and_images(const char *dir, cli_ctx *ctx, char *hash, uint32_t which, struct cli_ole2_registry *registry)
+ {
+     cl_error_t status = CL_SUCCESS;
+     cl_error_t ret;
+@@ -4614,7 +4584,7 @@
+     int in_fd = -1, out_fd = -1;
+     FILE *out_file = NULL;
+     const char *opcode_name;
+-    char *tempfile = NULL;
++    cli_anon_scratch scratch;
+     char *data     = NULL;
+     int len;
+     size_t size_written;
+@@ -4634,7 +4604,7 @@
+ 
+     snprintf(fullname, sizeof(fullname), "%s" PATHSEP "%s_%u", dir, hash, which);
+     fullname[sizeof(fullname) - 1] = '\0';
+-    in_fd                          = open(fullname, O_RDONLY | O_BINARY);
++    in_fd = cli_ole2_registry_open(registry, ctx, fullname);
+ 
+     if (in_fd == -1) {
+         cli_dbgmsg("[cli_extract_xlm_macros_and_images] Failed to open input file\n");
+@@ -4644,15 +4614,17 @@
+         goto done;
+     }
+ 
+-    if ((ret = cli_gentempfd_with_prefix(ctx->sub_tmpdir, "xlm_macros", &tempfile, &out_fd)) != CL_SUCCESS) {
+-        cli_dbgmsg("[cli_extract_xlm_macros_and_images] Failed to open output file descriptor\n");
+-        status = ret;
++    ret = cli_anon_scratch_create(&scratch, "clamav-xlm");
++    if (ret != CL_SUCCESS) {
++        status = cli_xirang_incomplete(ctx, ret);
+         goto done;
+     }
++    out_fd = scratch.fd;
+ 
+     out_file = fdopen(out_fd, "wb");
+     if (NULL == out_file) {
+         cli_dbgmsg("[cli_extract_xlm_macros_and_images] Failed to open output file pointer\n");
++        status = cli_xirang_incomplete(ctx, CL_EOPEN);
+         goto done;
+     }
+ 
+@@ -4668,7 +4640,7 @@
+         goto done;
+     }
+ 
+-    cli_dbgmsg("[cli_extract_xlm_macros_and_images] Extracting macros to %s\n", tempfile);
++    cli_dbgmsg("[cli_extract_xlm_macros_and_images] Extracting macros to %s\n", scratch.path);
+ 
+     while (sizeof(biff_header) == (size_read = cli_readn(in_fd, &biff_header, sizeof(biff_header)))) {
+         biff_header.opcode = le16_to_host(biff_header.opcode);
+@@ -4935,6 +4907,7 @@
+         len = fputc('\n', out_file);
+         if (len == EOF) {
+             cli_dbgmsg("[cli_extract_xlm_macros_and_images] Error writing new line to out file\n");
++            status = CL_EWRITE;
+             goto done;
+         }
+ 
+@@ -4945,6 +4918,10 @@
+     }
+ 
+     /* Scan the extracted content */
++    if (fflush(out_file) != 0) {
++        status = cli_xirang_incomplete(ctx, CL_EWRITE);
++        goto done;
++    }
+     if (lseek(out_fd, 0, SEEK_SET) != 0) {
+         cli_dbgmsg("cli_extract_xlm_macros_and_images: Failed to seek to beginning of temporary file\n");
+         status = CL_ESEEK;
+@@ -4979,6 +4956,8 @@
+     status = CL_SUCCESS;
+ 
+ done:
++    if (status != CL_SUCCESS && status != CL_VIRUS && status != CL_BREAK)
++        cli_xirang_incomplete(ctx, status);
+     CLI_FREE_AND_SET_NULL(drawinggroup);
+ 
+     if (in_fd != -1) {
+@@ -4996,10 +4975,6 @@
+ 
+     CLI_FREE_AND_SET_NULL(data);
+ 
+-    if (tempfile && !ctx->engine->keeptmp) {
+-        remove(tempfile);
+-    }
+-    CLI_FREE_AND_SET_NULL(tempfile);
+ 
+     return status;
+ }
+--- a/libclamav/xlm_extract.h
++++ b/libclamav/xlm_extract.h
+@@ -31,6 +31,7 @@
+ #include "others.h"
+ #include "clamav-types.h"
+ #include "uniq.h"
++struct cli_ole2_registry;
+ 
+ // Page 58 CONTINUE record Microsoft Office Excel97-2007Binary File Format (.xls) Specification
+ #define BIFF8_MAX_RECORD_LENGTH 8228
+@@ -44,5 +45,5 @@
+     OPC_STRING          = 0x207,
+ } biff8_opcode;
+ 
+-cl_error_t cli_extract_xlm_macros_and_images(const char *dir, cli_ctx *ctx, char *hash, uint32_t which);
++cl_error_t cli_extract_xlm_macros_and_images(const char *dir, cli_ctx *ctx, char *hash, uint32_t which, struct cli_ole2_registry *registry);
+ #endif
+--- a/libclamav/rtf.c
++++ b/libclamav/rtf.c
+@@ -37,6 +37,7 @@
+ #include "others.h"
+ #include "rtf.h"
+ #include "clamav.h"
++#include "xirang_scratch.h"
+ #include "table.h"
+ #include "scanners.h"
+ #include "vba_extract.h"
+@@ -104,13 +105,12 @@
+ static const size_t rtf_data_magic_len      = sizeof(rtf_data_magic);
+ 
+ struct rtf_object_data {
+-    char* name;
++    cli_anon_scratch scratch;
+     int fd;
+     int partial;
+     int has_partial;
+     enum rtf_objdata_state internal_state;
+     char* desc_name;
+-    const char* tmpdir;
+     cli_ctx* ctx;
+     size_t desc_len;
+     size_t bread;
+@@ -228,9 +228,8 @@
+     data->has_partial    = 0;
+     data->bread          = 0;
+     data->internal_state = WAIT_MAGIC;
+-    data->tmpdir         = tmpdir;
++    UNUSEDPARAM(tmpdir);
+     data->ctx            = ctx;
+-    data->name           = NULL;
+     data->desc_name      = NULL;
+ 
+     state->cb_data = data;
+@@ -241,27 +240,21 @@
+ {
+     cl_error_t ret = CL_CLEAN;
+ 
+-    cli_dbgmsg("RTF:Scanning embedded object: %s\n", data->name);
++    cli_dbgmsg("RTF:Scanning embedded object\n");
+ 
+-    if (data->fd > 0) {
++    if (data->fd >= 0) {
+         if (data->bread == 1) {
+             cli_dbgmsg("Decoding ole object\n");
+ 
+             ret = cli_scan_ole10(data->fd, ctx);
+         } else {
+-            ret = cli_magic_scan_desc(data->fd, data->name, ctx, NULL, LAYER_ATTRIBUTES_NONE);
++            ret = cli_magic_scan_desc(data->fd, data->scratch.path, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+         }
+ 
+-        close(data->fd);
++        cli_anon_scratch_close(&data->scratch);
+         data->fd = -1;
+     }
+ 
+-    if (data->name) {
+-        if (!ctx->engine->keeptmp)
+-            if (cli_unlink(data->name)) ret = CL_EUNLINK;
+-        free(data->name);
+-        data->name = NULL;
+-    }
+ 
+     return ret;
+ }
+@@ -398,8 +391,9 @@
+                     out_data += i;
+                     data->bread = 0;
+                     cli_dbgmsg("Dumping rtf embedded object of size:%lu\n", (unsigned long int)data->desc_len);
+-                    if ((ret = cli_gentempfd(data->tmpdir, &data->name, &data->fd)))
+-                        return ret;
++                    if ((ret = cli_anon_scratch_create(&data->scratch, "clamav-rtf")))
++                        return cli_xirang_incomplete(data->ctx, ret);
++                    data->fd = data->scratch.fd;
+                     data->internal_state = DUMP_DATA;
+                     cli_dbgmsg("RTF: next state: DUMP_DATA\n");
+                 }
+@@ -415,14 +409,14 @@
+                         data->bread = 1; /* flag to indicate this needs to be scanned with cli_decode_ole_object*/
+                         cli_writeint32(out, data->desc_len);
+                         if (cli_writen(data->fd, out, 4) != 4)
+-                            return CL_EWRITE;
++                            return cli_xirang_incomplete(data->ctx, CL_EWRITE);
+                     } else
+                         data->bread = 2;
+                 }
+ 
+                 data->desc_len -= out_want;
+                 if (cli_writen(data->fd, out_data, out_want) != out_want) {
+-                    return CL_EWRITE;
++                    return cli_xirang_incomplete(data->ctx, CL_EWRITE);
+                 }
+                 out_data += out_want;
+                 out_cnt -= out_want;
+@@ -450,11 +444,9 @@
+     int rc                       = 0;
+     if (!data)
+         return 0;
+-    if (data->fd > 0) {
++    if (data->fd >= 0) {
+         rc = decode_and_scan(data, ctx);
+     }
+-    if (data->name)
+-        free(data->name);
+     if (data->desc_name)
+         free(data->desc_name);
+     free(data);
+@@ -478,32 +470,38 @@
+     };
+ }
+ 
+-static void cleanup_stack(struct stack* stack, struct rtf_state* state, cli_ctx* ctx)
++static int cleanup_stack(struct stack* stack, struct rtf_state* state, cli_ctx* ctx)
+ {
++    int ret = CL_CLEAN;
+     if (!stack || !stack->states)
+-        return;
+-    while (stack && stack->stack_cnt /* && state->default_elements*/) {
++        return ret;
++    while (stack->stack_cnt) {
+         pop_state(stack, state);
+-        if (state->cb_data && state->cb_end)
+-            state->cb_end(state, ctx);
++        if (state->cb_data && state->cb_end) {
++            int rc = state->cb_end(state, ctx);
++            if (ret == CL_CLEAN || rc == CL_VIRUS)
++                ret = rc;
++        }
+     }
++    return ret;
+ }
+ 
+-#define SCAN_CLEANUP                     \
+-    if (state.cb_data && state.cb_end)   \
+-        ret = state.cb_end(&state, ctx); \
+-    tableDestroy(actiontable);           \
+-    cleanup_stack(&stack, &state, ctx);  \
+-    if (!ctx->engine->keeptmp)           \
+-        cli_rmdirs(tempname);            \
+-    else                                 \
+-        rmdir(tempname);                 \
+-    free(tempname);                      \
++#define SCAN_CLEANUP                              \
++    if (state.cb_data && state.cb_end) {          \
++        int cleanup_ret = state.cb_end(&state, ctx); \
++        if (ret == CL_CLEAN || cleanup_ret == CL_VIRUS) \
++            ret = cleanup_ret;                    \
++    }                                             \
++    tableDestroy(actiontable);                    \
++    {                                             \
++        int cleanup_ret = cleanup_stack(&stack, &state, ctx); \
++        if (ret == CL_CLEAN || cleanup_ret == CL_VIRUS) \
++            ret = cleanup_ret;                    \
++    }                                             \
+     free(stack.states);
+ 
+ int cli_scanrtf(cli_ctx* ctx)
+ {
+-    char* tempname;
+     const unsigned char* ptr;
+     const unsigned char* ptr_end;
+     int ret = CL_CLEAN;
+@@ -532,23 +530,11 @@
+         return CL_EMEM;
+     }
+ 
+-    if (!(tempname = cli_gentemp_with_prefix(ctx->sub_tmpdir, "rtf-tmp")))
+-        return CL_EMEM;
+ 
+-    if (mkdir(tempname, 0700)) {
+-        cli_dbgmsg("ScanRTF -> Can't create temporary directory %s\n", tempname);
+-        free(stack.states);
+-        free(tempname);
+-        return CL_ETMPDIR;
+-    }
+-
+     actiontable = tableCreate();
+     if ((ret = load_actions(actiontable))) {
+         cli_dbgmsg("RTF: Unable to load rtf action table\n");
+         free(stack.states);
+-        if (!ctx->engine->keeptmp)
+-            cli_rmdirs(tempname);
+-        free(tempname);
+         tableDestroy(actiontable);
+         return ret;
+     }
+@@ -596,14 +582,12 @@
+                                     }
+                                 if (state.cb_begin) {
+                                     if (!state.cb_data)
+-                                        if ((ret = state.cb_begin(&state, ctx, tempname))) {
++                                        if ((ret = state.cb_begin(&state, ctx, NULL))) {
+                                             SCAN_CLEANUP;
+                                             return ret;
+                                         }
+                                     if ((ret = state.cb_process(&state, ptr, use))) {
+-                                        if (state.cb_end) {
+-                                            state.cb_end(&state, ctx);
+-                                        }
++                                        /* SCAN_CLEANUP scans and closes the partial object. */
+                                         SCAN_CLEANUP;
+                                         return ret;
+                                     }
+@@ -672,7 +656,11 @@
+                     action                                   = tableFind(actiontable, state.controlword);
+                     if (action != -1) {
+                         if (state.cb_data && state.cb_end) { /* premature end of previous block */
+-                            state.cb_end(&state, ctx);
++                            ret = state.cb_end(&state, ctx);
++                            if (ret != CL_CLEAN) {
++                                SCAN_CLEANUP;
++                                return ret;
++                            }
+                             state.cb_begin = NULL;
+                             state.cb_end   = NULL;
+                             state.cb_data  = NULL;
+--- a/libclamav/scanners.c
++++ b/libclamav/scanners.c
+@@ -1547,7 +1547,7 @@
+  * Scan an OLE directory for a VBA project.
+  * Contrary to cli_ole2_tempdir_scan_vba, this function uses the dir file to locate VBA modules.
+  */
+-static cl_error_t cli_ole2_tempdir_scan_vba_new(const char *dir, cli_ctx *ctx, struct uniq *U, int *has_macros)
++static cl_error_t cli_ole2_tempdir_scan_vba_new(const char *dir, cli_ctx *ctx, struct uniq *U, int *has_macros, struct cli_ole2_registry *registry)
+ {
+     cl_error_t ret   = CL_SUCCESS;
+     uint32_t hashcnt = 0;
+@@ -1572,7 +1572,7 @@
+ 
+         if (CL_SUCCESS == find_file(filename, dir, path, sizeof(path))) {
+             cli_dbgmsg("cli_ole2_tempdir_scan_vba_new: Found dir file: %s\n", path);
+-            if ((ret = cli_vba_readdir_new(ctx, path, U, hash, hashcnt, &tempfd, has_macros, &tempfile)) != CL_SUCCESS) {
++            if ((ret = cli_vba_readdir_new(ctx, path, U, hash, hashcnt, &tempfd, has_macros, &tempfile, registry)) != CL_SUCCESS) {
+                 // FIXME: Since we only know the stream name of the OLE2 stream, but not its path inside the
+                 //        OLE2 archive, we don't know if we have the right file. The only thing we can do is
+                 //        iterate all of them until one succeeds.
+@@ -1662,7 +1662,7 @@
+  * @param U         The unique structure indicating while files exist in the directory
+  * @return cl_error_t
+  */
+-static cl_error_t cli_ole2_tempdir_scan_summary(const char *dir, cli_ctx *ctx, struct uniq *U)
++static cl_error_t cli_ole2_tempdir_scan_summary(const char *dir, cli_ctx *ctx, struct uniq *U, struct cli_ole2_registry *registry)
+ {
+     cl_error_t status = CL_CLEAN;
+     cl_error_t ret;
+@@ -1681,7 +1681,7 @@
+         snprintf(summary_filename, sizeof(summary_filename), "%s" PATHSEP "%s_%u", dir, hash, hashcnt);
+         summary_filename[sizeof(summary_filename) - 1] = '\0';
+ 
+-        fd = open(summary_filename, O_RDONLY | O_BINARY);
++        fd = cli_ole2_registry_open(registry, ctx, summary_filename);
+         if (fd >= 0) {
+             cli_dbgmsg("cli_ole2_tempdir_scan_summary: detected a '_5_summaryinformation' stream\n");
+             /* JSONOLE2 - what to do if something breaks? */
+@@ -1702,7 +1702,7 @@
+         snprintf(summary_filename, sizeof(summary_filename), "%s" PATHSEP "%s_%u", dir, hash, hashcnt);
+         summary_filename[sizeof(summary_filename) - 1] = '\0';
+ 
+-        fd = open(summary_filename, O_RDONLY | O_BINARY);
++        fd = cli_ole2_registry_open(registry, ctx, summary_filename);
+         if (fd >= 0) {
+             cli_dbgmsg("cli_ole2_tempdir_scan_summary: detected a '_5_documentsummaryinformation' stream\n");
+             /* JSONOLE2 - what to do if something breaks? */
+@@ -1725,7 +1725,7 @@
+  * @param U         The uniq structure which recors what files are in the temp directory
+  * @return cl_error_t
+  */
+-static cl_error_t cli_ole2_tempdir_scan_embedded_ole10(const char *dir, cli_ctx *ctx, struct uniq *U)
++static cl_error_t cli_ole2_tempdir_scan_embedded_ole10(const char *dir, cli_ctx *ctx, struct uniq *U, struct cli_ole2_registry *registry)
+ {
+     cl_error_t status = CL_CLEAN;
+     cl_error_t ret;
+@@ -1745,7 +1745,7 @@
+         snprintf(ole10_filename, sizeof(ole10_filename), "%s" PATHSEP "%s_%u", dir, hash, hashcnt);
+         ole10_filename[sizeof(ole10_filename) - 1] = '\0';
+ 
+-        fd = open(ole10_filename, O_RDONLY | O_BINARY);
++        fd = cli_ole2_registry_open(registry, ctx, ole10_filename);
+         if (fd < 0) {
+             hashcnt--;
+             continue;
+@@ -1772,14 +1772,13 @@
+     return status;
+ }
+ 
+-static cl_error_t cli_ole2_tempdir_scan_vba(const char *dir, cli_ctx *ctx, struct uniq *U, int *has_macros)
++static cl_error_t cli_ole2_tempdir_scan_vba(const char *dir, cli_ctx *ctx, struct uniq *U, int *has_macros, struct cli_ole2_registry *registry)
+ {
+     cl_error_t status = CL_SUCCESS;
+     cl_error_t ret;
+     int i, j;
+     size_t data_len;
+     vba_project_t *vba_project;
+-    char *fullname = NULL;
+     char vbaname[1024];
+     unsigned char *data = NULL;
+     char *hash;
+@@ -1787,15 +1786,13 @@
+ 
+     int fd = -1;
+ 
+-    int proj_contents_fd      = -1;
+-    char *proj_contents_fname = NULL;
+ 
+     if (CL_SUCCESS != (status = uniq_get(U, "_vba_project", 12, NULL, &hashcnt))) {
+         cli_dbgmsg("cli_ole2_tempdir_scan_vba: uniq_get('_vba_project') failed with ret code (%d)!\n", status);
+         goto done;
+     }
+     while (hashcnt) {
+-        if (!(vba_project = (vba_project_t *)cli_vba_readdir(dir, U, hashcnt))) {
++        if (!(vba_project = cli_vba_readdir_registry(dir, U, hashcnt, ctx, registry))) {
+             hashcnt--;
+             continue;
+         }
+@@ -1805,7 +1802,7 @@
+                 snprintf(vbaname, 1024, "%s" PATHSEP "%s_%u", vba_project->dir, vba_project->name[i], j);
+                 vbaname[sizeof(vbaname) - 1] = '\0';
+ 
+-                fd = open(vbaname, O_RDONLY | O_BINARY);
++                fd = cli_ole2_registry_open(registry, ctx, vbaname);
+                 if (fd == -1) {
+                     continue;
+                 }
+@@ -1823,27 +1820,7 @@
+                     /* cli_dbgmsg("Project content:\n%s", data); */
+                     if (ctx->scanned)
+                         *ctx->scanned += data_len / CL_COUNT_PRECISION;
+-                    if (ctx->engine->keeptmp) {
+-                        if (CL_SUCCESS != (status = cli_gentempfd(ctx->sub_tmpdir, &proj_contents_fname, &proj_contents_fd))) {
+-                            cli_warnmsg("WARNING: VBA project '%s_%u' cannot be dumped to file\n", vba_project->name[i], j);
+-                            goto done;
+-                        }
+ 
+-                        if (cli_writen(proj_contents_fd, data, data_len) != data_len) {
+-                            cli_warnmsg("WARNING: VBA project '%s_%u' failed to write to file\n", vba_project->name[i], j);
+-                            status = CL_EWRITE;
+-                            goto done;
+-                        }
+-
+-                        close(proj_contents_fd);
+-                        proj_contents_fd = -1;
+-
+-                        cli_dbgmsg("cli_ole2_tempdir_scan_vba: VBA project '%s_%u' dumped to %s\n", vba_project->name[i], j, proj_contents_fname);
+-
+-                        free(proj_contents_fname);
+-                        proj_contents_fname = NULL;
+-                    }
+-
+                     status = vba_scandata(data, data_len, ctx);
+                     if (CL_SUCCESS != status) {
+                         goto done;
+@@ -1869,26 +1846,16 @@
+         snprintf(vbaname, 1024, "%s" PATHSEP "%s_%u", dir, hash, hashcnt);
+         vbaname[sizeof(vbaname) - 1] = '\0';
+ 
+-        fd = open(vbaname, O_RDONLY | O_BINARY);
++        fd = cli_ole2_registry_open(registry, ctx, vbaname);
+         if (fd == -1) {
+             hashcnt--;
+             continue;
+         }
+ 
+-        fullname = cli_ppt_vba_read(fd, ctx);
+-        if (NULL != fullname) {
+-            status = cli_magic_scan_dir(fullname, ctx, LAYER_ATTRIBUTES_NONE);
+-            if (CL_SUCCESS != status) {
+-                goto done;
+-            }
++        status = cli_ppt_vba_scan(fd, ctx);
++        if (status != CL_SUCCESS)
++            goto done;
+ 
+-            if (!ctx->engine->keeptmp) {
+-                cli_rmdirs(fullname);
+-            }
+-            free(fullname);
+-            fullname = NULL;
+-        }
+-
+         close(fd);
+         fd = -1;
+ 
+@@ -1903,7 +1870,7 @@
+         snprintf(vbaname, sizeof(vbaname), "%s" PATHSEP "%s_%u", dir, hash, hashcnt);
+         vbaname[sizeof(vbaname) - 1] = '\0';
+ 
+-        fd = open(vbaname, O_RDONLY | O_BINARY);
++        fd = cli_ole2_registry_open(registry, ctx, vbaname);
+         if (fd == -1) {
+             hashcnt--;
+             continue;
+@@ -1969,25 +1936,12 @@
+         }
+     }
+ 
+-    if (proj_contents_fd >= 0) {
+-        close(proj_contents_fd);
+-    }
+-    if (NULL != proj_contents_fname) {
+-        free(proj_contents_fname);
+-    }
+ 
+     if (NULL != data) {
+         free(data);
+     }
+ 
+-    if (NULL != fullname) {
+-        if (!ctx->engine->keeptmp) {
+-            (void)cli_rmdirs(fullname);
+-        }
+ 
+-        free(fullname);
+-    }
+-
+     if (fd >= 0) {
+         close(fd);
+     }
+@@ -1995,7 +1949,7 @@
+     return status;
+ }
+ 
+-static cl_error_t cli_ole2_tempdir_scan_for_xlm_and_images(const char *dir, cli_ctx *ctx, struct uniq *U)
++static cl_error_t cli_ole2_tempdir_scan_for_xlm_and_images(const char *dir, cli_ctx *ctx, struct uniq *U, struct cli_ole2_registry *registry)
+ {
+     cl_error_t ret      = CL_CLEAN;
+     char *hash          = NULL;
+@@ -2011,7 +1965,7 @@
+     }
+ 
+     for (; hashcnt > 0; hashcnt--) {
+-        if (CL_SUCCESS != (ret = cli_extract_xlm_macros_and_images(dir, ctx, hash, hashcnt))) {
++        if (CL_SUCCESS != (ret = cli_extract_xlm_macros_and_images(dir, ctx, hash, hashcnt, registry))) {
+             switch (ret) {
+                 case CL_VIRUS:
+                 case CL_EMEM:
+@@ -2435,13 +2389,38 @@
+     return status;
+ }
+ 
++static cl_error_t cli_ole2_scan_registry(const char *dir, cli_ctx *ctx, struct cli_ole2_registry *registry)
++{
++    size_t i, dirlen = strlen(dir);
++    for (i = 0; i < registry->count; i++) {
++        const char *path = registry->entries[i].path;
++        const char *name;
++        char fdpath[64];
++        int fd;
++        cl_error_t ret;
++        if (strncmp(path, dir, dirlen) || path[dirlen] != PATHSEP[0])
++            continue;
++        fd = cli_ole2_registry_open(registry, ctx, path);
++        if (fd < 0)
++            return cli_xirang_incomplete(ctx, CL_EOPEN);
++        snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", fd);
++        name = strrchr(path, PATHSEP[0]);
++        ret = cli_magic_scan_desc(fd, fdpath, ctx, name ? name + 1 : path, LAYER_ATTRIBUTES_NONE);
++        close(fd);
++        if (ret != CL_SUCCESS)
++            return ret;
++    }
++    return CL_SUCCESS;
++}
++
+ static cl_error_t cli_ole2_scan_tempdir(
+     cli_ctx *ctx,
+     const char *dir,
+     struct uniq *files,
+     int has_vba,
+     int has_xlm,
+-    int has_image)
++    int has_image,
++    struct cli_ole2_registry *registry)
+ {
+     cl_error_t status = CL_CLEAN;
+     DIR *dd           = NULL;
+@@ -2455,21 +2434,21 @@
+ 
+     /* Output JSON Summary Information */
+     if (SCAN_COLLECT_METADATA && (ctx->wrkproperty != NULL)) {
+-        (void)cli_ole2_tempdir_scan_summary(dir, ctx, files);
++        (void)cli_ole2_tempdir_scan_summary(dir, ctx, files, registry);
+     }
+ 
+-    status = cli_ole2_tempdir_scan_embedded_ole10(dir, ctx, files);
++    status = cli_ole2_tempdir_scan_embedded_ole10(dir, ctx, files, registry);
+     if (CL_SUCCESS != status) {
+         goto done;
+     }
+ 
+     if (has_vba) {
+-        status = cli_ole2_tempdir_scan_vba(dir, ctx, files, &has_macros);
++        status = cli_ole2_tempdir_scan_vba(dir, ctx, files, &has_macros, registry);
+         if (CL_SUCCESS != status) {
+             goto done;
+         }
+ 
+-        status = cli_ole2_tempdir_scan_vba_new(dir, ctx, files, &has_macros);
++        status = cli_ole2_tempdir_scan_vba_new(dir, ctx, files, &has_macros, registry);
+         if (CL_SUCCESS != status) {
+             goto done;
+         }
+@@ -2487,14 +2466,14 @@
+     if (has_xlm || has_image) {
+         /* TODO: Consider moving image extraction to handler_enum and
+          * removing the has_image and found_image stuff. */
+-        status = cli_ole2_tempdir_scan_for_xlm_and_images(dir, ctx, files);
++        status = cli_ole2_tempdir_scan_for_xlm_and_images(dir, ctx, files, registry);
+         if (CL_SUCCESS != status) {
+             goto done;
+         }
+     }
+ 
+     if (has_xlm || has_vba) {
+-        status = cli_magic_scan_dir(dir, ctx, LAYER_ATTRIBUTES_NONE);
++        status = cli_ole2_scan_registry(dir, ctx, registry);
+         if (CL_SUCCESS != status) {
+             goto done;
+         }
+@@ -2529,7 +2508,8 @@
+                                 files,
+                                 has_vba,
+                                 has_xlm,
+-                                has_image);
++                                has_image,
++                                registry);
+                             if (CL_SUCCESS != status) {
+                                 goto done;
+                             }
+@@ -2565,6 +2545,7 @@
+     int has_vba        = 0;
+     int has_xlm        = 0;
+     int has_image      = 0;
++    struct cli_ole2_registry registry = { .fd = -1 };
+ 
+     cli_dbgmsg("in cli_scanole2()\n");
+ 
+@@ -2574,15 +2555,8 @@
+         goto done;
+     }
+ 
+-    if (mkdir(dir, 0700)) {
+-        cli_dbgmsg("OLE2: Can't create temporary directory %s\n", dir);
+-        free(dir);
+-        dir = NULL;
+-        ret = CL_ETMPDIR;
+-        goto done;
+-    }
+ 
+-    ret = cli_ole2_extract(dir, ctx, &files, &has_vba, &has_xlm, &has_image);
++    ret = cli_ole2_extract_registry(dir, ctx, &files, &has_vba, &has_xlm, &has_image, &registry);
+     if (CL_SUCCESS != ret) {
+         goto done;
+     }
+@@ -2604,13 +2578,15 @@
+             files,
+             has_vba,
+             has_xlm,
+-            has_image);
++            has_image,
++            &registry);
+     }
+ 
+ done:
+     if (files) {
+         uniq_free(files);
+     }
++    cli_ole2_registry_close(&registry);
+ 
+     if (NULL != dir) {
+         if (!ctx->engine->keeptmp) {
+@@ -2748,25 +2724,7 @@
+ 
+ static cl_error_t cli_scanpdf(cli_ctx *ctx, off_t offset)
+ {
+-    cl_error_t ret;
+-    char *dir = cli_gentemp_with_prefix(ctx->sub_tmpdir, "pdf-tmp");
+-
+-    if (!dir)
+-        return CL_EMEM;
+-
+-    if (mkdir(dir, 0700)) {
+-        cli_dbgmsg("Can't create temporary directory for PDF file %s\n", dir);
+-        free(dir);
+-        return CL_ETMPDIR;
+-    }
+-
+-    ret = cli_pdf(dir, ctx, offset);
+-
+-    if (!ctx->engine->keeptmp)
+-        cli_rmdirs(dir);
+-
+-    free(dir);
+-    return ret;
++    return cli_pdf(NULL, ctx, offset);
+ }
+ 
+ static cl_error_t cli_scantnef(cli_ctx *ctx)

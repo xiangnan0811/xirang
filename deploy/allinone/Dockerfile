@@ -1,7 +1,13 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:c40662eedb613ab088ffbb79a2e5f19a53dc53345dc6b32f89bb368ad42b82ce AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:d213a46c0e1090a25547102f9635e7ccfca0ce6b91250993c907eca72eed126b AS supercronic-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:de55203734309ac051248734aed6f6f245942446a10cd8df2f5a2d04ed3bacad AS core-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:c2b2f90206a6c26bf43422e37fc7e797dbac3ad56d013babecc51b3e7ac98b21 AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:45efe786539e44c7206e9151b686de413271c4322f31ece4e58cfbe9e2709649 AS clamav-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:d8d9fe1806ec79121438f778d1dc6b5ed091300baa8dd33c48c6a4622e163d55 AS supercronic-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:a7b339b3cd08d0d9dc750e0f605d51e6ca5a09a17ad754b67e670bb73fe3518b AS core-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:bcae3333b6ca032431447640a87eacfc47cb205a3185b6c194c9c6e5996a2e24 AS worker-runtime-inputs
+
+# The signed CVD archives are architecture-independent. Only the archive
+# files are consumed from this vendor image, including on arm64 builds.
+FROM --platform=linux/amd64 docker.io/clamav/clamav@sha256:918b668d446b43590ab99ed418b987b38dd8785a938a8d6e15f6836961458a83 AS scanner-definitions
 
 FROM docker.io/linnea7171/xirang@sha256:3e4c9ad8b3fd601ce93e5a8f7a77a639efe8d7d36846846c5179f89175f89d86 AS web-builder
 
@@ -45,10 +51,20 @@ RUN set -eux; \
     CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/xirang-recover-account ./cmd/recover-account; \
     CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/xirang-rsync-confined ./cmd/rsync-confined; \
     CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/xirang-cron-db-backup ./cmd/cron-db-backup; \
+    CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/asset-worker ./cmd/asset-worker; \
+    CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/asset-tool-sandbox ./cmd/asset-tool-sandbox; \
+    CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/asset-bundle-build ./cmd/asset-bundle-build; \
+    CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/xirang-bundled-worker-supervisor ./cmd/xirang-bundled-worker-supervisor; \
+    CGO_ENABLED=0 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/xirang-bundled-worker-launcher ./cmd/xirang-bundled-worker-supervisor/launcher; \
     mkdir -p /out/recovery-target; \
     for arch in amd64 arm64; do \
       CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "/out/recovery-target/$arch" ./cmd/recovery-target; \
     done
+
+RUN --network=none \
+    --mount=type=bind,source=deploy/allinone/bundled-office-bridge.c,target=/office-bridge.c \
+    cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
+      -o /out/bundled-office-bridge.so /office-bridge.c -ldl
 
 # 自行使用与后端一致的 Go 工具链编译 supercronic，避免官方预编译二进制带入过期 stdlib 的 HIGH CVE，
 # 并支持 linux/amd64 与 linux/arm64 交叉编译。
@@ -74,6 +90,14 @@ RUN set -eux; \
     git -C /src checkout --detach FETCH_HEAD; \
     CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" \
         go -C /src build -trimpath -ldflags='-s -w' -o /out/supercronic
+
+# Build the bundled scanner from verified source and the retained native APK transaction.
+FROM docker.io/linnea7171/xirang@sha256:f918df6f5dc296d250d2f59bfb8a40ec16933df94c6894a91085f4ad7added8d AS clamav-native
+ARG TARGETARCH
+RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs,target=/build-inputs sh /build-inputs/install.sh clamav-builder "$TARGETARCH" -- build-base=0.5-r3 busybox-binsh=1.37.0-r31 busybox=1.37.0-r31 bzip2-dev=1.0.8-r6 cargo=1.91.1-r2 cmake=4.1.3-r0 curl-dev=8.23.0-r0 json-c-dev=0.18-r1 libmspack-dev=0.11_alpha-r1 libxml2-dev=2.13.9-r2 linux-headers=6.16.12-r0 musl-dev=1.2.5-r24 musl-fts-dev=1.2.7-r7 musl-utils=1.2.5-r24 musl=1.2.5-r24 openssl-dev=3.5.10-r0 pcre2-dev=10.49-r0 samurai=1.2-r7 ssl_client=1.37.0-r31 zlib-dev=1.4-r0
+COPY deploy/worker/clamav/ /clamav-adapter/
+RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs/source,target=/source \
+    CARGO_BUILD_JOBS=4 sh /clamav-adapter/build-native.sh /source/clamav-1.4.4.tar.gz /clamav-native
 
 FROM docker.io/linnea7171/xirang@sha256:c8faeaa02d9794e17ce55d4fd646b89614c71cc1eafb4e187dc3d3ce8dd759e9
 ARG TARGETARCH
@@ -111,6 +135,23 @@ RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/build
       util-linux-misc=2.41.6-r1 \
       zlib=1.4-r0
 
+# Extend the verified Core inventory with the retained Worker APK transaction.
+RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs \
+    --mount=from=worker-runtime-inputs,source=/inputs,target=/worker-inputs \
+    --mount=type=bind,source=scripts/install-bundled-worker-inputs.sh,target=/tmp/install-bundled-worker-inputs.sh \
+    sh /tmp/install-bundled-worker-inputs.sh "$TARGETARCH" /core-inputs /worker-inputs
+
+COPY --from=clamav-native --chmod=0755 /clamav-native/build/clamscan/clamscan /usr/bin/clamscan
+COPY --from=clamav-native --chmod=0644 /clamav-native/build/libclamav/libclamav.so.12.0.3 /usr/lib/libclamav.so.12.0.3
+COPY --from=clamav-native --chmod=0644 /clamav-native/build/libclamunrar/libclamunrar.so.12.0.3 /usr/lib/libclamunrar.so.12.0.3
+COPY --from=clamav-native --chmod=0644 /clamav-native/build/libclamunrar_iface/libclamunrar_iface.so.12.0.3 /usr/lib/libclamunrar_iface.so.12.0.3
+COPY --from=clamav-native /clamav-native/clamav-1.4.4/COPYING/ /usr/share/licenses/xirang-clamav/
+COPY --from=clamav-native /clamav-native/clamav-1.4.4/COPYING.txt /usr/share/licenses/xirang-clamav/COPYING.txt
+COPY --from=clamav-native /clamav-native/clamav-1.4.4/libclamunrar/license.txt /usr/share/licenses/xirang-clamav/UnRAR-license.txt
+RUN --network=none ln -sfn libclamav.so.12.0.3 /usr/lib/libclamav.so.12 && \
+    ln -sfn libclamunrar.so.12.0.3 /usr/lib/libclamunrar.so.12 && \
+    ln -sfn libclamunrar_iface.so.12.0.3 /usr/lib/libclamunrar_iface.so.12
+
 COPY --from=supercronic-builder /out/supercronic /usr/local/bin/supercronic
 RUN chmod +x /usr/local/bin/supercronic
 
@@ -129,7 +170,13 @@ COPY --from=backend-builder /out/xirang-recover-admin /usr/local/bin/xirang-reco
 COPY --from=backend-builder /out/xirang-recover-account /usr/local/bin/xirang-recover-account
 COPY --from=backend-builder /out/xirang-rsync-confined /usr/local/bin/xirang-rsync-confined
 COPY --from=backend-builder /out/xirang-cron-db-backup /usr/local/bin/xirang-cron-db-backup
+COPY --from=backend-builder /out/asset-worker /usr/local/bin/asset-worker
+COPY --from=backend-builder /out/asset-tool-sandbox /usr/local/bin/asset-tool-sandbox
+COPY --from=backend-builder /out/xirang-bundled-worker-supervisor /usr/local/bin/xirang-bundled-worker-supervisor
+COPY --from=backend-builder /out/xirang-bundled-worker-launcher /usr/local/libexec/xirang/bundled-worker-launcher
 COPY --from=backend-builder /out/recovery-target/ /usr/local/libexec/xirang/recovery-target/
+COPY --from=backend-builder --chmod=0444 /out/bundled-office-bridge.so /usr/libexec/xirang-office-bridge.so
+COPY --chmod=0444 deploy/allinone/bundled-office-to-pdf.py /usr/libexec/xirang-office-to-pdf.py
 COPY deploy/nginx/templates/default.conf.template /etc/nginx/templates/default.conf.template
 COPY deploy/allinone/entrypoint.sh /entrypoint.sh
 COPY scripts/backup-db.sh /usr/local/bin/backup-db.sh
@@ -139,10 +186,18 @@ RUN chmod +x /usr/local/bin/backup-db.sh /entrypoint.sh /usr/local/bin/xirang-rs
     mkdir -p /data /backup/db /logs /var/cache/xirang/asset-content /etc/supercronic && \
     chown -R xirang:xirang /data /backup /logs /var/cache/xirang /usr/share/nginx/html /etc/supercronic /etc/nginx/templates
 
+RUN --network=none \
+    --mount=from=backend-builder,source=/out/asset-bundle-build,target=/run/xirang-build/asset-bundle-build \
+    --mount=from=scanner-definitions,source=/var/lib/clamav,target=/run/xirang-build/cvd \
+    mkdir -p /usr/local/share/xirang && \
+    /run/xirang-build/asset-bundle-build --cvd-dir /run/xirang-build/cvd
+
 # 后端监听 3000（容器内部），nginx 监听 10761 对外提供服务
 ENV SERVER_ADDR=:3000
 ENV DB_TYPE=sqlite
 ENV SQLITE_PATH=/data/xirang.db
+ENV BACKUP_ASSETS_RECOVERY_ENABLED=true
+ENV BACKUP_ASSETS_EXPORT_ENABLED=true
 ENV CRON_DB_BACKUP_DIR=/backup/db
 # cron 作业状态记录持久化在备份卷中，与产物清理范围分离
 ENV CRON_DB_BACKUP_STATE_DIR=/backup/.cron-db-state
