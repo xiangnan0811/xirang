@@ -2524,11 +2524,7 @@ type composedSourceProof struct {
 }
 
 func authenticatedComposedSourceProof(ctx context.Context, request provider.RsyncCommittedPointReadRequest) (*composedSourceProof, error) {
-	access, err := provider.NewRsyncCommittedPointRuntimeAccess(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-	manifest, rawInventory, err := access.AuthenticatedComposedManifest(ctx)
+	manifest, rawInventory, err := provider.AuthenticatedComposedManifest(ctx, request)
 	if err != nil {
 		return nil, err
 	}

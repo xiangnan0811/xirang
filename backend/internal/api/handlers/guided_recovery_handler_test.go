@@ -228,6 +228,18 @@ func TestGuidedCreateScanPending(t *testing.T) {
 	}
 }
 
+func TestGuidedCreateMissingComposedNamespace(t *testing.T) {
+	service := &guidedHandlerFake{resolved: []string{strings.Repeat("e", 64)}}
+	operations := &guidedCreateErrorFake{backupRecoveryLifecycleServiceFake: &backupRecoveryLifecycleServiceFake{},
+		err: errors.Join(errors.New("private"), recovery.ErrComposedSourceNamespaceMissing)}
+	router := guidedHandlerRouter(service, operations, "admin")
+	response := guidedHandlerRequest(router, http.MethodPost, "/api/v1/recovery-plans/guided", guidedHandlerSource(`,"target_node_id":3,"target_root_id":"root"`), false)
+	const expected = `{"code":409,"message":"此备份缺少恢复所需的来源信息，无法执行引导恢复","data":{"reason":{"code":"composed_source_namespace_missing","params":{}}}}`
+	if response.Code != http.StatusConflict || response.Body.String() != expected || len(operations.planReads) != 0 {
+		t.Fatalf("status=%d body=%s reads=%d", response.Code, response.Body.String(), len(operations.planReads))
+	}
+}
+
 func TestGuidedScanPendingOnlyAppliesToPlanCreation(t *testing.T) {
 	service := &guidedHandlerFake{err: recovery.ErrGuidedScanPending}
 	operations := &backupRecoveryLifecycleServiceFake{}

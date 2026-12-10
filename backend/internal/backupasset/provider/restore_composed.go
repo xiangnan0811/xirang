@@ -27,11 +27,14 @@ func (entry RsyncComposedManifestEntry) GoString() string { return entry.String(
 // AuthenticatedComposedManifest checks the committed marker and complete tree,
 // then returns its entries and the exact inventory bytes bound by that manifest.
 // Callers must independently bind every entry to the selected Catalog and point.
-func (access RsyncCommittedPointRuntimeAccess) AuthenticatedComposedManifest(ctx context.Context) ([]RsyncComposedManifestEntry, []byte, error) {
+func AuthenticatedComposedManifest(ctx context.Context, request RsyncCommittedPointReadRequest) ([]RsyncComposedManifestEntry, []byte, error) {
+	if err := validateRsyncCommittedPointReadRequest(request); err != nil {
+		return nil, nil, err
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	proof, err := validateRsyncCommittedPointTree(ctx, access.request)
+	proof, err := validateRsyncCommittedPointTree(ctx, request)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -80,7 +83,7 @@ func (access RsyncCommittedPointRuntimeAccess) AuthenticatedComposedManifest(ctx
 	if readErr != nil || closeErr != nil || int64(len(body)) != int64(inventory.Size) || stat.Size != int64(inventory.Size) || fmt.Sprintf("%x", sum) != inventory.ContentDigest {
 		return nil, nil, fmt.Errorf("%w: composed inventory changed", backupasset.ErrConflict)
 	}
-	if _, err := validateRsyncCommittedPointTree(ctx, access.request); err != nil {
+	if _, err := validateRsyncCommittedPointTree(ctx, request); err != nil {
 		return nil, nil, err
 	}
 	return entries, body, nil

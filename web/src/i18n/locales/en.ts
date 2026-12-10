@@ -3206,6 +3206,10 @@ const en = {
       scan: {
         hint: "The restore continues on its own when the scan finishes. Closing stops waiting here but does not cancel the scan.",
       },
+      sourceProofMissing: {
+        title: "This recovery point lacks the source proof guided restore needs",
+        body: "Choose another recovery point, or check the Xirang server logs before running another backup.",
+      },
       blocked: {
         title: "The restore can't start yet",
         node: "The target node cannot receive files. Check its connection and recovery access, or choose another node.",

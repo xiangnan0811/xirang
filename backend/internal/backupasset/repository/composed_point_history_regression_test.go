@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -344,14 +345,41 @@ func TestComposedPointHistoryAfterArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 		refs := []backupasset.AssetRef{{RecoveryPointID: item.point.ID, EntryID: directory.EntryID}, {RecoveryPointID: item.point.ID, EntryID: linkEntry.EntryID}, {RecoveryPointID: item.point.ID, EntryID: entry.EntryID}}
-		shapes, err := service.ResolveRsyncComposedSelection(ctx, provider.RsyncComposedSelectionRequest{
+		selection := provider.RsyncComposedSelectionRequest{
 			RequesterID: owner.ID, RepositoryID: item.point.RepositoryID, RecoveryPointID: item.point.ID, CatalogGenerationID: generation.ID,
 			SelectionDigest: strings.Repeat("c", 64), SourceRevisionDigest: strings.Repeat("7", 64), ManifestDigest: item.point.ManifestDigest, AssetRefs: refs,
-		})
+		}
+		shapes, err := service.ResolveRsyncComposedSelection(ctx, selection)
 		if err != nil || len(shapes) != 3 || shapes[0].Type != backupasset.CatalogEntryDirectory || shapes[0].SourceRoot != "files" || shapes[0].Size != 0 ||
 			shapes[1].Type != backupasset.CatalogEntrySymlink || shapes[1].LinkTarget != "payload.txt" || shapes[1].SourceRoot != "files" || shapes[1].Size != 0 ||
 			shapes[2].Type != backupasset.CatalogEntryFile || shapes[2].ContentDigest != entry.Fingerprint || shapes[2].Size != entry.Size {
 			t.Fatalf("historical typed selection: %+v %v", shapes, err)
+		}
+		siblingPath := filepath.Join(pointRoot, "tree", "files", "sibling.bin")
+		sibling, err := os.ReadFile(siblingPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		siblingStat, err := os.Stat(siblingPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sibling[0] ^= 1
+		if err := os.WriteFile(siblingPath, sibling, siblingStat.Mode()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(siblingPath, siblingStat.ModTime(), siblingStat.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.ResolveRsyncComposedSelection(ctx, selection); !errors.Is(err, backupasset.ErrConflict) {
+			t.Fatalf("accepted same-size unselected content mutation: %v", err)
+		}
+		sibling[0] ^= 1
+		if err := os.WriteFile(siblingPath, sibling, siblingStat.Mode()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(siblingPath, siblingStat.ModTime(), siblingStat.ModTime()); err != nil {
+			t.Fatal(err)
 		}
 		badSelection := provider.RsyncComposedSelectionRequest{
 			RequesterID: owner.ID, RepositoryID: item.point.RepositoryID, RecoveryPointID: item.point.ID, CatalogGenerationID: generation.ID,

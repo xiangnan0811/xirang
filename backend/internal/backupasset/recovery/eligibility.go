@@ -322,15 +322,19 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 	}
 
 	var targetRoot RecoveryEligibilityTargetRootSnapshot
+	var captureErr error
 	err := authority.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var captureErr error
 		targetRoot, captureErr = authority.targetRoot.CaptureRecoveryEligibilityTargetRootTx(
 			ctx, tx, binding,
 		)
 		return captureErr
 	})
 	if err != nil || !validRecoveryEligibilityTargetRoot(binding, targetRoot) {
-		return RecoveryAuthorityObservation{}, recoveryEligibilityObservationError(ctx, err)
+		reason := "target_state"
+		if err != nil && captureErr == nil {
+			reason = "database"
+		}
+		return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_target_capture", reason, err, recoveryEligibilityObservationError(ctx, err))
 	}
 
 	sourceCapability, sourceObservation, err := authority.source.ObserveRecoveryEligibilitySource(
@@ -341,25 +345,25 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 		if sourceCapability != nil {
 			_ = sourceCapability.Close()
 		}
-		return RecoveryAuthorityObservation{}, recoveryEligibilityObservationError(ctx, err)
+		return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_source", "source_open", err, recoveryEligibilityObservationError(ctx, err))
 	}
 	defer func() {
 		if closeErr := sourceCapability.Close(); closeErr != nil && resultErr == nil {
 			result = RecoveryAuthorityObservation{}
-			resultErr = recoveryEligibilityObservationError(ctx, closeErr)
+			resultErr = diagnosePreflightFailure(ctx, "external_source", "source_close", closeErr, recoveryEligibilityObservationError(ctx, closeErr))
 		}
 	}()
 	if err := sourceCapability.Revalidate(ctx); err != nil {
-		return RecoveryAuthorityObservation{}, recoveryEligibilityObservationError(ctx, err)
+		return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_source", "source_revalidation", err, recoveryEligibilityObservationError(ctx, err))
 	}
 	sourceNamespace, ok := sourceCapability.(*RecoverySourceNamespaceObservation)
 	if !ok || !validRecoveryEligibilitySource(binding, sourceObservation, sourceNamespace, authority.now().UTC()) {
-		return RecoveryAuthorityObservation{}, ErrRecoveryTargetUnavailable
+		return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_source", "source_state", nil, ErrRecoveryTargetUnavailable)
 	}
 
 	securityObservation, err := authority.security.ObserveRecoveryEligibilitySecurity(ctx, binding)
 	if err != nil || !validRecoveryEligibilitySecurity(binding, securityObservation, authority.now().UTC()) {
-		return RecoveryAuthorityObservation{}, recoveryEligibilityObservationError(ctx, err)
+		return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_security", "", err, recoveryEligibilityObservationError(ctx, err))
 	}
 
 	targetObservation, err := authority.targetObservation.ObserveRecoveryEligibilityTarget(
@@ -371,7 +375,7 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 	)
 	now := authority.now().UTC()
 	if err != nil || !validRecoveryEligibilityTarget(binding, targetRoot, targetObservation, now) {
-		return RecoveryAuthorityObservation{}, recoveryEligibilityObservationError(ctx, err)
+		return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_target", "", err, recoveryEligibilityObservationError(ctx, err))
 	}
 
 	sourceProof := sourceNamespace.observation.proof
@@ -379,11 +383,11 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 	if isComposedRecoverySource(sourceNamespace.observation.captured) {
 		envelope, decodeErr := backupsource.DecodeNamespaceEnvelope(sourceNamespace.observation.captured.namespaceEnvelope)
 		if decodeErr != nil || targetObservation.targetFilesystemID == 0 {
-			return RecoveryAuthorityObservation{}, ErrRecoveryTargetUnavailable
+			return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_source_overlap", "source_evidence", decodeErr, ErrRecoveryTargetUnavailable)
 		}
 		overlapsSourceRoot = composedNamespaceOverlaps(envelope.Evidence, targetObservation.CanonicalRoot, targetObservation.targetFilesystemID)
 		if overlapsSourceRoot {
-			return RecoveryAuthorityObservation{}, ErrRecoveryTargetChanged
+			return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_source_overlap", "shared_filesystem", nil, ErrRecoveryTargetChanged)
 		}
 	} else if sourceProof.authenticatedNodeIdentity == targetObservation.AuthenticatedNodeIdentity {
 		overlapsSourceRoot = fileaccess.Contains(sourceProof.canonicalPath, targetObservation.CanonicalRoot) ||
@@ -417,22 +421,25 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 		if revalidateErr := authority.targetRoot.RevalidateRecoveryEligibilityTargetRootTx(
 			ctx, tx, binding, targetRoot,
 		); revalidateErr != nil {
-			return revalidateErr
+			return diagnosePreflightFailure(ctx, "external_target_revalidation", "target_state", revalidateErr, revalidateErr)
 		}
 		if revalidateErr := sourceNamespace.revalidateTx(ctx, tx); revalidateErr != nil {
-			return revalidateErr
+			return diagnosePreflightFailure(ctx, "external_source_revalidation", "source_revalidation", revalidateErr, revalidateErr)
 		}
 		if revalidateErr := authority.source.RevalidateRecoveryEligibilitySourceTx(
 			ctx, tx, binding, sourceObservation,
 		); revalidateErr != nil {
-			return revalidateErr
+			return diagnosePreflightFailure(ctx, "external_source_revalidation", "source_revalidation", revalidateErr, revalidateErr)
 		}
-		return authority.security.RevalidateRecoveryEligibilitySecurityTx(
+		if revalidateErr := authority.security.RevalidateRecoveryEligibilitySecurityTx(
 			ctx, tx, binding, securityObservation,
-		)
+		); revalidateErr != nil {
+			return diagnosePreflightFailure(ctx, "external_security_revalidation", "", revalidateErr, revalidateErr)
+		}
+		return nil
 	})
 	if err != nil {
-		return RecoveryAuthorityObservation{}, recoveryEligibilityObservationError(ctx, err)
+		return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_revalidation", "database", err, recoveryEligibilityObservationError(ctx, err))
 	}
 	if err := ctx.Err(); err != nil {
 		return RecoveryAuthorityObservation{}, err
@@ -458,9 +465,6 @@ func composedNamespaceOverlaps(evidence backupsource.NamespaceEvidence, targetRo
 		return true
 	}
 	for _, operand := range evidence.Operands {
-		if fileaccess.Contains(operand.Path, targetRoot) || fileaccess.Contains(targetRoot, operand.Path) {
-			return true
-		}
 		for _, id := range operand.FilesystemIDs {
 			if id == targetFilesystemID {
 				return true
@@ -819,17 +823,20 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryPreflightEvidence(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return PreflightExternalEvidenceObservation{}, ctxErr
 		}
-		return PreflightExternalEvidenceObservation{}, sanitizePreflightExternalEvidenceError(ctx, err)
+		if errors.Is(err, ErrRecoveryPreflightConflict) {
+			return PreflightExternalEvidenceObservation{}, diagnosePreflightFailure(ctx, "external_binding", "plan_state", err, ErrRecoveryPreflightConflict)
+		}
+		return PreflightExternalEvidenceObservation{}, diagnosePreflightFailure(ctx, "external_binding", "database", err, sanitizePreflightExternalEvidenceError(ctx, err))
 	}
 	sealed, err := authority.ObserveRecoveryAuthority(ctx, binding)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return PreflightExternalEvidenceObservation{}, ctxErr
+			return PreflightExternalEvidenceObservation{}, diagnosePreflightFailure(ctx, "external", "", err, ctxErr)
 		}
 		if errors.Is(err, ErrRecoveryTargetChanged) {
-			return PreflightExternalEvidenceObservation{}, ErrRecoveryPreflightConflict
+			return PreflightExternalEvidenceObservation{}, diagnosePreflightFailure(ctx, "external", "target_state", err, ErrRecoveryPreflightConflict)
 		}
-		return PreflightExternalEvidenceObservation{}, ErrTargetPreflightUnavailable
+		return PreflightExternalEvidenceObservation{}, diagnosePreflightFailure(ctx, "external", "", err, ErrTargetPreflightUnavailable)
 	}
 	return recoveryEligibilityPreflightProjection(request, sealed)
 }

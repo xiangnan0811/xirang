@@ -87,3 +87,36 @@ func TestAuthenticatedComposedMetadataRejectsFIFOWithinDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthenticatedComposedManifestRequestAndLimits(t *testing.T) {
+	fixture := newPublishedRsyncTreeReconcileFixture(t)
+	inventory := []byte(`{"sources":[]}`)
+	if err := os.WriteFile(filepath.Join(fixture.input.Source.LocalPath, backupsource.InventoryPath), inventory, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.attempt.RecoveryPointID = strings.Repeat("8", 32)
+	fixture.attempt.AttemptID = strings.Repeat("9", 32)
+	fixture.attempt.FinalComponent = fixture.attempt.RecoveryPointID
+	fixture.attempt.StagingComponent = fixture.attempt.RecoveryPointID + "." + fixture.attempt.AttemptID
+	fixture.commit = runRsyncTreePublicationForTest(t, fixture.strategy, fixture.attempt, fixture.input)
+	request := rsyncCommittedPointRequestForTest(fixture)
+	entries, body, err := AuthenticatedComposedManifest(context.Background(), request)
+	if err != nil || !bytes.Equal(body, inventory) || len(entries) != 2 {
+		t.Fatalf("authenticated manifest entries=%d body=%q error=%v", len(entries), body, err)
+	}
+	invalid := request
+	invalid.MarkerKey = nil
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := AuthenticatedComposedManifest(canceled, invalid); !errors.Is(err, backupasset.ErrInvalidState) {
+		t.Fatalf("invalid request error=%v, want invalid state", err)
+	}
+	if _, _, err := AuthenticatedComposedManifest(canceled, request); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled request error=%v, want context canceled", err)
+	}
+	limited := request
+	limited.ManifestLimits.MaxEntries = 1
+	if _, _, err := AuthenticatedComposedManifest(context.Background(), limited); err == nil {
+		t.Fatal("accepted manifest exceeding entry limit")
+	}
+}

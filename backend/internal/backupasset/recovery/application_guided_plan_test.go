@@ -128,7 +128,8 @@ func TestGuidedPlanFrozenPathsAndPreflightUseEndpointProvenance(t *testing.T) {
 			if err != nil {
 				t.Fatalf("create materialization: %v", err)
 			}
-			if !evidence.request.RequestMissingScans || (evidence.request.GuidedScanOwnerKey != "") != (tc.endpoint == GuidedPlanEndpoint) {
+			if !evidence.request.RequestMissingScans || (evidence.request.GuidedScanOwnerKey != "") != (tc.endpoint == GuidedPlanEndpoint) ||
+				evidence.request.RequireComposedNamespaceProof != (tc.endpoint == GuidedPlanEndpoint) {
 				t.Fatalf("wrong create scan authority: %+v", evidence.request)
 			}
 			if tc.endpoint == GuidedPlanEndpoint {
@@ -161,8 +162,19 @@ func TestGuidedPlanFrozenPathsAndPreflightUseEndpointProvenance(t *testing.T) {
 			if err != nil {
 				t.Fatalf("preflight materialization: %v", err)
 			}
-			if evidence.request.RequestMissingScans || evidence.request.GuidedScanOwnerKey != "" {
-				t.Fatal("preflight requested scans")
+			if evidence.request.RequestMissingScans || evidence.request.GuidedScanOwnerKey != "" ||
+				evidence.request.RequireComposedNamespaceProof != (tc.endpoint == GuidedPlanEndpoint) {
+				t.Fatal("wrong preflight security authority")
+			}
+			calls := evidence.calls
+			wrongOwner := request
+			wrongOwner.RequesterID++
+			wrongRevision := request
+			wrongRevision.ExpectedPlanRevision++
+			for _, invalid := range []RecoveryPreflightRequest{wrongOwner, wrongRevision} {
+				if _, err := materializer.MaterializePreflight(context.Background(), invalid); err == nil || evidence.calls != calls {
+					t.Fatalf("invalid owner/revision reached security: calls=%d err=%v", evidence.calls, err)
+				}
 			}
 			if len(preflight.Input.Operations.Rows) != 1 {
 				t.Fatalf("unexpected operation count: %+v", preflight.Input.Operations)

@@ -42,7 +42,10 @@ func (target *recoverySFTPTarget) probeGuidedPreflight(ctx context.Context, bind
 	}
 	observation, err := observeGuidedDirectTarget(ctx, candidate, binding.rootLocator, saved.EncryptedLeaf)
 	identity, availableBytes, availableInodes := observation.identity, observation.freeBytes, observation.freeInodes
-	if err != nil || observation.authenticatedNodeIdentity == "" || identity.Device != saved.ParentDevice || identity.Inode != saved.ParentInode || identity.MountID != saved.ParentMountID ||
+	if err != nil {
+		return TargetRootProbeFacts{}, true, diagnosePreflightFailure(ctx, "", "", err, ErrRecoveryTargetChanged)
+	}
+	if observation.authenticatedNodeIdentity == "" || identity.Device != saved.ParentDevice || identity.Inode != saved.ParentInode || identity.MountID != saved.ParentMountID ||
 		availableBytes > math.MaxInt64 || availableInodes > math.MaxInt64 {
 		return TargetRootProbeFacts{}, true, ErrRecoveryTargetChanged
 	}

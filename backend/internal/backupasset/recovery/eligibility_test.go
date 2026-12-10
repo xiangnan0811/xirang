@@ -8,6 +8,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -566,6 +567,46 @@ func TestRecoveryEligibilityAuthorityRejectsPartialAndSubstitutedEvidence(t *tes
 	}
 }
 
+func TestRecoveryEligibilityTargetCaptureFailureDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		want         error
+		setup        func(*testing.T, *recoveryEligibilityHarness)
+	}{
+		{"begin", "database", ErrRecoveryTargetUnavailable, func(t *testing.T, h *recoveryEligibilityHarness) {
+			db, err := h.authority.db.DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"commit", "database", ErrRecoveryTargetUnavailable, func(t *testing.T, h *recoveryEligibilityHarness) {
+			var armed atomic.Bool
+			armed.Store(true)
+			db := h.authority.db
+			pool, statementPool := db.ConnPool, db.Statement.ConnPool
+			db.ConnPool = sealedPublicationCommitPool{ConnPool: pool, armed: &armed}
+			db.Statement.ConnPool = db.ConnPool
+			t.Cleanup(func() { db.ConnPool, db.Statement.ConnPool = pool, statementPool })
+		}},
+		{"capture rejection", "target_state", ErrRecoveryTargetChanged, func(_ *testing.T, h *recoveryEligibilityHarness) { h.root.captureErr = ErrRecoveryTargetChanged }},
+		{"invalid target", "target_state", ErrRecoveryTargetUnavailable, func(_ *testing.T, h *recoveryEligibilityHarness) { h.root.current.Policy.ReserveBytes = -1 }},
+		{"canceled", "canceled", context.Canceled, func(_ *testing.T, h *recoveryEligibilityHarness) { h.root.captureErr = context.Canceled }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRecoveryEligibilityHarness(t)
+			tc.setup(t, h)
+			_, err := h.authority.ObserveRecoveryAuthority(context.Background(), h.binding)
+			stage, reason := PreflightFailureDetail(err)
+			if !errors.Is(err, tc.want) || stage != "external_target_capture" || reason != tc.reason || h.source.observeCalls != 0 {
+				t.Fatalf("error=%v stage=%q reason=%q source calls=%d", err, stage, reason, h.source.observeCalls)
+			}
+		})
+	}
+}
+
 func TestRecoveryEligibilityAuthorityUsesAuthenticatedComponentBoundaryOverlap(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -1050,12 +1091,16 @@ type statefulRecoveryEligibilityTargetRoot struct {
 	current         RecoveryEligibilityTargetRootSnapshot
 	captureCalls    int
 	revalidateCalls int
+	captureErr      error
 }
 
 func (root *statefulRecoveryEligibilityTargetRoot) CaptureRecoveryEligibilityTargetRootTx(
 	_ context.Context, tx *gorm.DB, _ RecoveryAuthorityBinding,
 ) (RecoveryEligibilityTargetRootSnapshot, error) {
 	root.captureCalls++
+	if root.captureErr != nil {
+		return RecoveryEligibilityTargetRootSnapshot{}, root.captureErr
+	}
 	if tx == nil {
 		return RecoveryEligibilityTargetRootSnapshot{}, ErrRecoveryTargetUnavailable
 	}

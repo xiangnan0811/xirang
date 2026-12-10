@@ -357,6 +357,72 @@ func TestProductionApplicationMaterializerReconstructsOwnedPreflightFromSameSeal
 	if securityAuthority.request.RequestMissingScans {
 		t.Fatal("preflight requested missing scans")
 	}
+	for _, tc := range []struct {
+		name               string
+		planTTL            time.Duration
+		observationTimeout time.Duration
+		parentTimeout      time.Duration
+		target             bool
+		want               error
+		reason             string
+	}{
+		{"plan expiry", 15 * time.Millisecond, time.Second, 0, false, ErrRecoveryPreflightConflict, "plan_expired"},
+		{"target plan expiry", 15 * time.Millisecond, time.Second, 0, true, ErrRecoveryPreflightConflict, "plan_expired"},
+		{"observation timeout", time.Second, 15 * time.Millisecond, 0, false, context.DeadlineExceeded, "deadline"},
+		{"parent deadline", time.Second, time.Second, 15 * time.Millisecond, false, context.DeadlineExceeded, "deadline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			planAuthority.snapshot.PreflightExpiresAt = now.Add(tc.planTTL)
+			materializer.policy.ObservationTimeout = tc.observationTimeout
+			block := func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			expectedStage := "plan_security"
+			if tc.target {
+				targetAuthority.onObserve = block
+				expectedStage = "plan_target"
+			} else {
+				securityAuthority.onObserve = block
+			}
+			defer func() {
+				planAuthority.snapshot.PreflightExpiresAt = now.Add(time.Hour)
+				materializer.policy.ObservationTimeout = time.Second
+				securityAuthority.onObserve = nil
+				targetAuthority.onObserve = nil
+			}()
+			ctx := context.Background()
+			if tc.parentTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.parentTimeout)
+				defer cancel()
+			}
+			_, err := materializer.MaterializePreflight(ctx, request)
+			stage, reason := PreflightFailureDetail(err)
+			if !errors.Is(err, tc.want) || stage != expectedStage || reason != tc.reason {
+				t.Fatalf("error=%v stage=%q reason=%q", err, stage, reason)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, stage string
+		set         func(error)
+	}{
+		{"plan", "plan_load", func(err error) { planAuthority.err = err }},
+		{"security", "plan_security", func(err error) { securityAuthority.err = err }},
+		{"target", "plan_target", func(err error) { targetAuthority.err = err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failure := errors.Join(ErrTargetPreflightUnavailable, errors.New("SECRET_CANARY"))
+			tc.set(failure)
+			defer tc.set(nil)
+			_, err := materializer.MaterializePreflight(context.Background(), request)
+			stage, reason := PreflightFailureDetail(err)
+			if !errors.Is(err, ErrTargetPreflightUnavailable) || stage != tc.stage || reason != "unavailable" || strings.Contains(err.Error(), "SECRET_CANARY") {
+				t.Fatalf("failure=%v stage=%q reason=%q", err, stage, reason)
+			}
+		})
+	}
 
 	targetAuthority.result.Operations.OperationSetDigest = strings.Repeat("0", 64)
 	if _, err := materializer.MaterializePreflight(context.Background(), request); !errors.Is(err, ErrRecoveryTargetChanged) {
@@ -443,6 +509,39 @@ func TestProductionApplicationMaterializerRebuildsOwnedPreflightFromPersistedPla
 	}
 }
 
+func TestProductionPlanLoaderExpiredDraftDiagnosticsAndOwnership(t *testing.T) {
+	fixture := newPreflightPersistenceFixture(t)
+	authority, err := NewRecoveryApplicationPlanAuthority(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	materializer, err := NewProductionApplicationMaterializer(ProductionApplicationMaterializerDependencies{
+		Selections: &recoveryApplicationSelectionFreezerFake{}, Plans: authority,
+		Security: &recoveryPlanSecurityAuthorityFake{}, Targets: &recoveryPlanTargetEnumerationFake{},
+		Policy: RecoveryApplicationMaterializationPolicy{
+			MaxSelectionItems: 1, MaxLogicalBytes: 1, MaxTargetRows: 1, MaxTargetBytes: 1,
+			ObservationTimeout: time.Second, PreflightTTL: time.Hour,
+		},
+		Now: func() time.Time { return fixture.request.Input.Permit.ExpiresAt },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := RecoveryPreflightRequest{
+		RequesterID: fixture.request.RequesterID, PlanID: fixture.planID,
+		ExpectedPlanRevision: fixture.request.ExpectedPlanRevision,
+	}
+	_, err = materializer.MaterializePreflight(context.Background(), request)
+	stage, reason := PreflightFailureDetail(err)
+	if !errors.Is(err, ErrRecoveryPreflightConflict) || stage != "plan_load" || reason != "plan_expired" {
+		t.Fatalf("expired plan error=%v stage=%q reason=%q", err, stage, reason)
+	}
+	request.RequesterID++
+	if _, err := materializer.MaterializePreflight(context.Background(), request); !errors.Is(err, ErrRecoveryAPIObjectNotFound) {
+		t.Fatalf("foreign expired plan error=%v, want hidden not found", err)
+	}
+}
+
 func TestRecoveryApplicationServiceFailsClosedWithoutConcreteMaterializationAuthority(t *testing.T) {
 	service, err := NewApplicationService(RecoveryApplicationServiceDependencies{
 		Materializer: UnavailableApplicationMaterializer{},
@@ -493,26 +592,33 @@ func (fake *recoveryApplicationSelectionFreezerFake) FreezeSelection(
 }
 
 type recoveryPlanSecurityAuthorityFake struct {
-	evidence RecoveryPlanSecurityEvidence
-	err      error
-	request  RecoveryPlanSecurityRequest
-	calls    int
+	evidence  RecoveryPlanSecurityEvidence
+	err       error
+	request   RecoveryPlanSecurityRequest
+	calls     int
+	onObserve func(context.Context) error
 }
 
 func (fake *recoveryPlanSecurityAuthorityFake) ObserveRecoveryPlanSecurity(
-	_ context.Context,
+	ctx context.Context,
 	request RecoveryPlanSecurityRequest,
 ) (RecoveryPlanSecurityEvidence, error) {
 	fake.calls++
+	if fake.onObserve != nil {
+		if err := fake.onObserve(ctx); err != nil {
+			return RecoveryPlanSecurityEvidence{}, err
+		}
+	}
 	fake.request = request
 	return fake.evidence, fake.err
 }
 
 type recoveryPlanTargetEnumerationFake struct {
-	result  RecoveryPlanTargetEnumeration
-	err     error
-	request RecoveryPlanTargetEnumerationRequest
-	calls   int
+	result    RecoveryPlanTargetEnumeration
+	err       error
+	request   RecoveryPlanTargetEnumerationRequest
+	calls     int
+	onObserve func(context.Context) error
 }
 
 type recoveryApplicationPlanAuthorityFake struct {
@@ -532,10 +638,15 @@ func (fake *recoveryApplicationPlanAuthorityFake) LoadRecoveryApplicationPlan(
 }
 
 func (fake *recoveryPlanTargetEnumerationFake) EnumerateRecoveryPlanTarget(
-	_ context.Context,
+	ctx context.Context,
 	request RecoveryPlanTargetEnumerationRequest,
 ) (RecoveryPlanTargetEnumeration, error) {
 	fake.calls++
+	if fake.onObserve != nil {
+		if err := fake.onObserve(ctx); err != nil {
+			return RecoveryPlanTargetEnumeration{}, err
+		}
+	}
 	fake.request = request
 	return fake.result, fake.err
 }

@@ -78,7 +78,7 @@ func (authority *recoveryPlanTargetEnumerationAuthority) enumerateGuidedDirectTa
 	requiredBytes, requiredInodes, ok := recoveryPlanTargetRequirements(request)
 	if err != nil || !ok || observation.authenticatedNodeIdentity == "" || availableBytes < uint64(requiredBytes) || availableInodes < uint64(requiredInodes) ||
 		identity.Inode == 0 || identity.MountID == 0 {
-		return RecoveryPlanTargetEnumeration{}, recoveryPlanTargetEnumerationError(ctx, err)
+		return RecoveryPlanTargetEnumeration{}, diagnosePreflightFailure(ctx, "", "target_state", err, recoveryPlanTargetEnumerationError(ctx, err))
 	}
 	if request.directPlanID != "" && (saved.ParentDevice != identity.Device || saved.ParentInode != identity.Inode || saved.ParentMountID != identity.MountID) {
 		return RecoveryPlanTargetEnumeration{}, ErrRecoveryTargetChanged

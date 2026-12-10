@@ -113,7 +113,7 @@ func probeGuidedDirectSSHEvidence(ctx context.Context, client *ssh.Client, paren
 	}
 	session, err := client.NewSession()
 	if err != nil {
-		return zero, 0, 0, ErrRecoveryTargetUnavailable
+		return zero, 0, 0, diagnosePreflightFailure(ctx, "", "ssh_session", err, ErrRecoveryTargetUnavailable)
 	}
 	defer func() { _ = session.Close() }()
 	var output guidedBoundedOutput
@@ -124,21 +124,21 @@ func probeGuidedDirectSSHEvidence(ctx context.Context, client *ssh.Client, paren
 	}
 	command := "sh -c " + guidedShellQuote(guidedDirectProbeScript) + " sh " + guidedShellQuote(parent) + " " + guidedShellQuote(leaf) + " " + absent
 	if err := session.Start(command); err != nil {
-		return zero, 0, 0, ErrRecoveryTargetUnavailable
+		return zero, 0, 0, diagnosePreflightFailure(ctx, "", "target_probe", err, ErrRecoveryTargetUnavailable)
 	}
 	done := make(chan error, 1)
 	go func() { done <- session.Wait() }()
 	select {
 	case <-ctx.Done():
 		_ = session.Close()
-		return zero, 0, 0, ErrRecoveryTargetUnavailable
+		return zero, 0, 0, diagnosePreflightFailure(ctx, "", "", ctx.Err(), ErrRecoveryTargetUnavailable)
 	case err = <-done:
 		if err != nil {
 			var exitErr *ssh.ExitError
 			if errors.As(err, &exitErr) && exitErr.ExitStatus() == 42 {
 				return zero, 0, 0, ErrRecoveryTargetChanged
 			}
-			return zero, 0, 0, ErrRecoveryTargetUnavailable
+			return zero, 0, 0, diagnosePreflightFailure(ctx, "", "target_probe", err, ErrRecoveryTargetUnavailable)
 		}
 	}
 	return parseGuidedDirectProbeOutput(output.String(), requireAbsent, leafIdentity)
@@ -217,7 +217,7 @@ func dialGuidedDirectSSHWithIdentity(ctx context.Context, candidate guidedCreden
 		if client != nil {
 			_ = client.Close()
 		}
-		return nil, "", ErrRecoveryTargetUnavailable
+		return nil, "", diagnosePreflightFailure(ctx, "", "ssh_dial", err, ErrRecoveryTargetUnavailable)
 	}
 	identity, ok := recoverySourceAuthenticatedNodeIdentity(verifier.Proof(), node.ID, endpoint)
 	if !ok {
@@ -267,7 +267,7 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 		if sftpClient != nil {
 			_ = sftpClient.Close()
 		}
-		return zero, ErrRecoveryTargetUnavailable
+		return zero, diagnosePreflightFailure(ctx, "", "sftp_init", err, ErrRecoveryTargetUnavailable)
 	}
 	defer func() { _ = sftpClient.Close() }()
 	base, backup := strings.TrimSpace(node.BasePath), strings.TrimSpace(node.BackupDir)
@@ -275,7 +275,7 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 	if backup != "" && !strings.HasPrefix(backup, "/") && backupBase == "" {
 		backupBase, err = sftpClient.RealPath(".")
 		if err != nil || !strings.HasPrefix(backupBase, "/") || path.Clean(backupBase) != backupBase {
-			return zero, ErrRecoveryTargetUnavailable
+			return zero, diagnosePreflightFailure(ctx, "", "target_state", err, ErrRecoveryTargetUnavailable)
 		}
 	}
 	if backup != "" && !strings.HasPrefix(backup, "/") {
@@ -290,7 +290,7 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 			continue
 		}
 		if !guidedProtectedPathSafe(ctx, sftpClient, protected) || fileaccess.Contains(protected, parent) || fileaccess.Contains(parent, protected) {
-			return zero, ErrRecoveryTargetUnavailable
+			return zero, diagnosePreflightFailure(ctx, "", "target_state", nil, ErrRecoveryTargetUnavailable)
 		}
 	}
 	var firstLeaf, secondLeaf recoverytarget.Identity
@@ -300,7 +300,7 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 	}
 	vfs, err := sftpClient.StatVFS(parent)
 	if err != nil || vfs == nil || vfs.Fsid == 0 {
-		return zero, ErrRecoveryTargetUnavailable
+		return zero, diagnosePreflightFailure(ctx, "", "sftp_statvfs", err, ErrRecoveryTargetUnavailable)
 	}
 	confirmed, freeBytes, freeInodes, err := probeGuidedDirectSSHEvidence(ctx, client, parent, leaf, requireAbsent, &secondLeaf)
 	if err != nil {

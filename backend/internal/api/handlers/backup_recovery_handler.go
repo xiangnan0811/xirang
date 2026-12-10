@@ -18,6 +18,7 @@ import (
 	"xirang/backend/internal/backupasset/content"
 	"xirang/backend/internal/backupasset/recovery"
 	backupruntime "xirang/backend/internal/backupasset/runtime"
+	"xirang/backend/internal/logger"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/settings"
 
@@ -33,6 +34,8 @@ const (
 	minBackupRecoveryIdempotencyKeyBytes      = 16
 	maxBackupRecoveryIdempotencyKeyBytes      = 256
 	maxBackupRecoveryStepUpProofBytes         = 8 << 10
+	recoveryPreflightWorkTimeout              = 59*time.Minute + 30*time.Second
+	recoveryPreflightWriteGrace               = 15 * time.Second
 
 	backupRecoverySecurityOverrideEndpoint    = "/api/v1/recovery-plans/:id/security-overrides"
 	backupRecoveryWriteAuthorizationEndpoint  = "/api/v1/recovery-plans/:id/write-authorizations"
@@ -405,7 +408,12 @@ func (handler *BackupRecoveryHandler) CreatePlan(c *gin.Context) {
 // @Failure      503 {object} handlers.Response
 // @Router       /recovery-plans/{id}/preflights [post]
 func (handler *BackupRecoveryHandler) Preflight(c *gin.Context) {
+	handler.preflight(c, recoveryPreflightWorkTimeout, recoveryPreflightWriteGrace)
+}
+
+func (handler *BackupRecoveryHandler) preflight(c *gin.Context, workTimeout, writeGrace time.Duration) {
 	if handler == nil || handler.operations == nil {
+		logRecoveryPreflightFailure(c, http.StatusServiceUnavailable, "materialization", "unavailable")
 		respondServiceUnavailable(c, "恢复服务暂不可用")
 		return
 	}
@@ -413,14 +421,39 @@ func (handler *BackupRecoveryHandler) Preflight(c *gin.Context) {
 	if !ok {
 		return
 	}
-	result, err := handler.operations.Preflight(c.Request.Context(), recovery.RecoveryPreflightRequest{
+
+	deadline := time.Now().Add(workTimeout)
+	if err := http.NewResponseController(c.Writer).SetWriteDeadline(deadline.Add(writeGrace)); err != nil {
+		// Direct in-memory handler invocations have no server transport to configure.
+		if !errors.Is(err, http.ErrNotSupported) || c.Request.Context().Value(http.ServerContextKey) != nil {
+			logRecoveryPreflightFailure(c, http.StatusServiceUnavailable, "transport", "write_deadline_unavailable")
+			respondServiceUnavailable(c, "恢复服务暂不可用")
+			return
+		}
+	}
+	ctx, cancel := context.WithDeadline(c.Request.Context(), deadline)
+	defer cancel()
+	result, err := handler.operations.Preflight(ctx, recovery.RecoveryPreflightRequest{
 		RequesterID: middleware.CurrentUserID(c), PlanID: id, ExpectedPlanRevision: revision,
 	})
 	if err != nil {
 		respondBackupRecoveryLifecycleError(c, err)
+		status := c.Writer.Status()
+		if status == http.StatusConflict || status == http.StatusServiceUnavailable {
+			stage, reason := recovery.PreflightFailureDetail(err)
+			if errors.Is(err, recovery.ErrComposedSourceNamespaceMissing) {
+				reason = "composed_source_namespace_missing"
+			}
+			logRecoveryPreflightFailure(c, status, stage, reason)
+		}
 		return
 	}
 	respondOK(c, result)
+}
+
+func logRecoveryPreflightFailure(c *gin.Context, status int, stage, reason string) {
+	logger.Module("api").Warn().Str("request_id", c.GetString(middleware.RequestIDKey)).
+		Int("status", status).Str("stage", stage).Str("reason", reason).Msg("恢复预检失败")
 }
 
 func validBackupRecoveryCreatePlanPayload(payload backupRecoveryCreatePlanPayload) bool {
@@ -1931,6 +1964,10 @@ func respondBackupRecoverySanitizedInternalError(c *gin.Context) {
 
 func respondBackupRecoveryLifecycleError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, recovery.ErrComposedSourceNamespaceMissing):
+		respondConflictData(c, "此备份缺少恢复所需的来源信息，无法执行引导恢复", map[string]any{
+			"reason": map[string]any{"code": "composed_source_namespace_missing", "params": map[string]string{}},
+		})
 	case errors.Is(err, recovery.ErrInvalidRecoveryPlan),
 		errors.Is(err, recovery.ErrInvalidExactSelection),
 		errors.Is(err, recovery.ErrInvalidTargetPreflight),
