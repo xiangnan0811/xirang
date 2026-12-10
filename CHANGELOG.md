@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.78.1](https://github.com/xiangnan0811/xirang/compare/v0.78.0...v0.78.1) (2026-12-10)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复跨节点同路径恢复预检 ([#792](https://github.com/xiangnan0811/xirang/issues/792)) ([a90d875](https://github.com/xiangnan0811/xirang/commit/a90d875e1005f06a7a1b8da0e0c07143f06fc087))
+
 ### 备份与恢复
 
 - 跨节点恢复组合备份时，源与目标文件系统独立即可沿用相同的目录路径。恢复仍会核对实际目标身份，并保护已有目录免被覆盖。
@@ -12,13 +19,6 @@
 
 - 排空在途操作，保全数据库、配置、匹配密钥和备份仓库。标准单镜像部署沿用原有挂载换版。本次无新增数据库迁移。替换 Core 及其内置前端并重新加载页面后，修复对新发起的预检和恢复生效。已有来源证明的恢复点可继续使用。
 - 回退到 v0.78.0 会恢复同名路径误判及长预检写入超时行为。已交付到目标节点的文件和已启动服务在换版后保留。
-
-## [0.78.1](https://github.com/xiangnan0811/xirang/compare/v0.78.0...v0.78.1) (2026-12-10)
-
-
-### 🐛 Bug Fixes
-
-* **backup:** 修复跨节点同路径恢复预检 ([#792](https://github.com/xiangnan0811/xirang/issues/792)) ([a90d875](https://github.com/xiangnan0811/xirang/commit/a90d875e1005f06a7a1b8da0e0c07143f06fc087))
 
 ## [0.78.0](https://github.com/xiangnan0811/xirang/compare/v0.77.1...v0.78.0) (2026-12-09)
 
