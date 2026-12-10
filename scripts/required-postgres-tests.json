@@ -2840,6 +2840,12 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestComposedRecoveryPointProjectionPostgres",
+          "required_paths": [
+            "TestComposedRecoveryPointProjectionPostgres"
+          ]
+        },
+        {
           "name": "TestRuntimeBackfillQuotaPostgres",
           "required_paths": [
             "TestRuntimeBackfillQuotaPostgres",
