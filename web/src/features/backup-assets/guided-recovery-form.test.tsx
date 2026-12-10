@@ -239,6 +239,84 @@ describe("GuidedRecoveryForm", () => {
     expect(onRouteChange).not.toHaveBeenCalled();
   });
 
+  describe("for a recovery point without its source proof", () => {
+    const serverMessage = "此备份缺少恢复所需的来源信息，无法执行引导恢复";
+    const proofMissing = (params: unknown = {}, status = 409) => HttpResponse.json(
+      { code: status, message: serverMessage, data: { reason: { code: "composed_source_namespace_missing", params } } },
+      { status },
+    );
+    const expectProofMissingAlert = async () => {
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(i18n.t("backupAssets.guided.sourceProofMissing.title"));
+      expect(alert).toHaveTextContent(i18n.t("backupAssets.guided.sourceProofMissing.body"));
+      expect(alert).not.toHaveTextContent(serverMessage);
+    };
+
+    it("names the missing proof when planning is refused, before any preflight, verification or Start", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveWire(log, { create: () => proofMissing() });
+      const { ensureStepUpProof, onRouteChange } = renderForm(log);
+
+      await user.click(await readyToSubmit(true));
+
+      await expectProofMissingAlert();
+      expect(log).toEqual(["launch-options", "create"]);
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+      expect(onRouteChange).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["with unexpected params", () => proofMissing({ point: "x" }), "backupAssets.guided.error.conflict"],
+      ["without the reason", () => failure(409), "backupAssets.guided.error.conflict"],
+      ["on a 503", () => proofMissing({}, 503), "backupAssets.guided.error.unavailable"],
+    ])("keeps the generic message for a refusal %s", async (_label, create, key) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveWire(log, { create });
+      renderForm(log);
+
+      await user.click(await readyToSubmit(true));
+
+      expect(await screen.findByText(i18n.t(key))).toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("backupAssets.guided.sourceProofMissing.title"))).not.toBeInTheDocument();
+      expect(screen.queryByText(serverMessage)).not.toBeInTheDocument();
+    });
+
+    it("stops at a reused plan's preflight instead of planning again, while another conflict still replans once", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const preflights = [() => failure(503), () => proofMissing()];
+      serveWire(log, { preflight: () => preflights.shift()?.() ?? ok(rawPreflight()) });
+      const { ensureStepUpProof, onRouteChange } = renderForm(log);
+
+      // An ambiguous preflight failure keeps the drafted plan for the next explicit Start.
+      await user.click(await readyToSubmit(true));
+      expect(await screen.findByText(i18n.t("backupAssets.guided.error.unavailable"))).toBeInTheDocument();
+      await user.click(await readyToSubmit(true));
+
+      await expectProofMissingAlert();
+      expect(log).toEqual(["launch-options", "create", "preflight", "preflight"]);
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+      expect(onRouteChange).not.toHaveBeenCalled();
+    });
+
+    it("replans once when a reused plan's preflight meets an ordinary conflict", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const preflights = [() => failure(503), () => failure(409)];
+      serveWire(log, { preflight: () => preflights.shift()?.() ?? ok(rawPreflight()) });
+      const { onRouteChange } = renderForm(log);
+
+      await user.click(await readyToSubmit(true));
+      expect(await screen.findByText(i18n.t("backupAssets.guided.error.unavailable"))).toBeInTheDocument();
+      await user.click(await readyToSubmit(true));
+
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      expect(log).toEqual(["launch-options", "create", "preflight", "preflight", "create", "preflight", "intent", "proof", "start"]);
+    });
+  });
+
   it("resolves an uncertain Start only by reading the plan's guided job, never by resending", async () => {
     const user = userEvent.setup();
     const log: string[] = [];

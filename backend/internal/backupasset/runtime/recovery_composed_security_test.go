@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"xirang/backend/internal/backupasset/recovery"
 	"xirang/backend/internal/model"
 
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -149,10 +151,88 @@ func TestComposedSecurityAuthorizesBeforeResolvingManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), recovery.RecoveryPlanSecurityRequest{
-		RequesterID: 42, Selection: selection, MaxItems: 2, MaxBytes: 0,
+		RequesterID: 42, Selection: selection, MaxItems: 2, MaxBytes: 0, RequireComposedNamespaceProof: true,
 	})
 	if err == nil || fake.calls != 0 {
 		t.Fatalf("unauthorized resolver access: calls=%d error=%v", fake.calls, err)
+	}
+}
+
+func TestOrdinaryPointDoesNotReportMissingComposedNamespace(t *testing.T) {
+	db, adapter, _, selection, _ := composedSecurityFixture(t, false)
+	if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", selection.RecoveryPointID).
+		Updates(map[string]any{"composed_source": false, "state": "committed", "encrypted_source_namespace": ""}).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), recovery.RecoveryPlanSecurityRequest{
+		RequesterID: 41, Selection: selection, MaxItems: 2, MaxBytes: 0, RequireComposedNamespaceProof: true,
+	})
+	if err == nil || errors.Is(err, recovery.ErrComposedSourceNamespaceMissing) {
+		t.Fatalf("ordinary point changed behavior: %v", err)
+	}
+}
+
+func TestComposedRecoveryPointProjectionPostgres(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	pointID, repositoryID := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`CREATE TEMPORARY TABLE recovery_points (
+			id text PRIMARY KEY, repository_id text NOT NULL, producing_task_id bigint,
+			producing_task_run_id bigint, producing_node_id_snapshot bigint NOT NULL DEFAULT 0,
+			semantics text NOT NULL, state text NOT NULL, lineage_json text NOT NULL,
+			composed_source boolean NOT NULL, encrypted_source_namespace text NOT NULL
+		) ON COMMIT DROP`).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(`INSERT INTO recovery_points
+			(id, repository_id, semantics, state, lineage_json, composed_source, encrypted_source_namespace)
+			VALUES (?, ?, 'snapshot', 'committed', '{}', TRUE, '')`, pointID, repositoryID).Error; err != nil {
+			return err
+		}
+		ownership, err := catalog.NewOwnership(tx)
+		if err != nil {
+			return err
+		}
+		adapter := &managedRecoveryEligibilitySecurityAdapter{runtime: &managedProcessingRuntime{db: tx},
+			composed: &composedSecurityResolverFake{}, ownership: ownership}
+		actor := content.DeliveryActor{UserID: 1, Role: "admin"}
+		for _, tc := range []struct {
+			composed     bool
+			state, proof string
+			missing      bool
+		}{
+			{true, "committed", "", true},
+			{true, "committed", "present", false},
+			{true, "degraded", "", false},
+			{false, "committed", "", false},
+		} {
+			if err := tx.Exec("UPDATE recovery_points SET composed_source = ?, state = ?, encrypted_source_namespace = ? WHERE id = ?", tc.composed, tc.state, tc.proof, pointID).Error; err != nil {
+				return err
+			}
+			point, err := adapter.composedRecoveryPoint(context.Background(), actor, repositoryID, pointID)
+			if err != nil {
+				return err
+			}
+			if point.composed != tc.composed || point.namespaceMissing != tc.missing {
+				t.Fatalf("projection for %+v: %+v", tc, point)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -390,10 +470,52 @@ func TestComposedPlanCreationQueuesOnlyAuthorizedMissingScans(t *testing.T) {
 	work.requests = nil
 	delete(assets, last)
 	request.GuidedScanOwnerKey = "guided:" + strings.Repeat("f", 64)
-	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || len(work.onceRequests) != 0 {
-		t.Fatalf("unauthorized guided selection queued work: requests=%d err=%v", len(work.onceRequests), err)
+	request.RequireComposedNamespaceProof = true
+	if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", selection.RecoveryPointID).
+		Updates(map[string]any{"state": "committed", "encrypted_source_namespace": ""}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || errors.Is(err, recovery.ErrComposedSourceNamespaceMissing) || len(work.onceRequests) != 0 {
+		t.Fatalf("unauthorized guided selection disclosed missing proof or queued work: requests=%d err=%v", len(work.onceRequests), err)
 	}
 	assets[last] = lastAsset
+	request.MaxBytes = 0
+	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); !errors.Is(err, recovery.ErrExactSelectionLimit) || len(work.onceRequests) != 0 {
+		t.Fatalf("limit did not precede missing proof: requests=%d err=%v", len(work.onceRequests), err)
+	}
+	request.MaxBytes = 1
+	originalEntries := resolver.entries
+	resolver.entries = resolver.entries[:len(resolver.entries)-1]
+	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || errors.Is(err, recovery.ErrComposedSourceNamespaceMissing) || len(work.onceRequests) != 0 {
+		t.Fatalf("invalid shape disclosed missing proof or queued work: requests=%d err=%v", len(work.onceRequests), err)
+	}
+	resolver.entries = originalEntries
+	for _, scans := range []bool{true, false} {
+		request.RequestMissingScans = scans
+		if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); !errors.Is(err, recovery.ErrComposedSourceNamespaceMissing) || len(work.onceRequests) != 0 {
+			t.Fatalf("missing proof scans=%v requests=%d err=%v", scans, len(work.onceRequests), err)
+		}
+	}
+	request.RequestMissingScans = true
+	request.RequireComposedNamespaceProof = false
+	work.state = processing.ProcessingQueued
+	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); !errors.Is(err, recovery.ErrGuidedScanPending) {
+		t.Fatalf("non-guided missing proof changed: %v", err)
+	}
+	work.onceRequests = nil
+	request.RequireComposedNamespaceProof = true
+	for _, values := range []map[string]any{
+		{"state": "committed", "encrypted_source_namespace": "present"},
+		{"state": "unknown", "encrypted_source_namespace": ""},
+	} {
+		if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", selection.RecoveryPointID).Updates(values).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); !errors.Is(err, recovery.ErrGuidedScanPending) {
+			t.Fatalf("present or unknown proof changed existing branch: %v", err)
+		}
+		work.onceRequests = nil
+	}
 	for _, state := range []processing.ProcessingState{
 		processing.ProcessingQueued, processing.ProcessingLeased, processing.ProcessingFetching,
 		processing.ProcessingMaterializing, processing.ProcessingProcessing, processing.ProcessingUploading,

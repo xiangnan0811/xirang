@@ -15,6 +15,9 @@ import (
 // ErrGuidedScanPending indicates that all missing guided scan evidence has live work.
 var ErrGuidedScanPending = errors.New("guided recovery scan pending")
 
+// ErrComposedSourceNamespaceMissing indicates that a committed composed point lacks its source namespace proof.
+var ErrComposedSourceNamespaceMissing = errors.New("composed source namespace missing")
+
 // RecoveryApplicationMaterializer is the private authority boundary that turns
 // public intent into already-frozen Task 2/3 products. Its production
 // implementation must own source freezing, target observation/enumeration,
@@ -50,8 +53,9 @@ type RecoveryPlanSecurityRequest struct {
 	MaxItems    int            `json:"-"`
 	MaxBytes    int64          `json:"-"`
 	// RequestMissingScans is set only during plan creation, after selection freezing.
-	RequestMissingScans bool   `json:"-"`
-	GuidedScanOwnerKey  string `json:"-"`
+	RequestMissingScans           bool   `json:"-"`
+	GuidedScanOwnerKey            string `json:"-"`
+	RequireComposedNamespaceProof bool   `json:"-"`
 }
 
 func (RecoveryPlanSecurityRequest) String() string   { return "[recovery security request]" }
@@ -263,6 +267,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 		RequesterID: intent.RequesterID, Selection: selection,
 		MaxItems: materializer.policy.MaxSelectionItems, MaxBytes: materializer.policy.MaxLogicalBytes,
 		RequestMissingScans: true, GuidedScanOwnerKey: guidedScanOwnerKey,
+		RequireComposedNamespaceProof: intent.Endpoint == GuidedPlanEndpoint,
 	})
 	if err != nil {
 		return CreatePlanRequest{}, err
@@ -450,24 +455,34 @@ func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
 		ExpectedRevision: request.ExpectedPlanRevision, ObservedAt: now,
 	})
 	if err != nil {
-		return PreflightPersistenceRequest{}, err
+		return PreflightPersistenceRequest{}, diagnosePreflightFailure(ctx, "plan_load", "", err, err)
+	}
+	if !plan.PreflightExpiresAt.After(now) {
+		return PreflightPersistenceRequest{}, diagnosePreflightFailure(ctx, "plan_load", "plan_expired", nil, ErrRecoveryPreflightConflict)
 	}
 	if plan.PlanID != request.PlanID || plan.RequesterID != request.RequesterID ||
 		plan.TransitionRevision != request.ExpectedPlanRevision || plan.Selection.Validate() != nil ||
-		!plan.PreflightExpiresAt.After(now) || plan.PreflightExpiresAt.Sub(now) > materializer.policy.PreflightTTL {
+		plan.PreflightExpiresAt.Sub(now) > materializer.policy.PreflightTTL {
 		return PreflightPersistenceRequest{}, ErrRecoveryPreflightConflict
 	}
 	if plan.Endpoint == GuidedPlanEndpoint && (plan.Target.Mode != TargetModeIsolated || plan.ConflictPolicy != ConflictFailOnConflict) {
 		return PreflightPersistenceRequest{}, ErrRecoveryPreflightConflict
 	}
-	observeCtx, cancel := context.WithTimeout(nonNilRecoveryAPIContext(ctx), materializer.policy.ObservationTimeout)
+	parentCtx := nonNilRecoveryAPIContext(ctx)
+	observeCtx, cancel := context.WithTimeout(parentCtx, materializer.policy.ObservationTimeout)
 	defer cancel()
+	observeCtx, cancelPlanBudget := context.WithTimeoutCause(observeCtx, plan.PreflightExpiresAt.Sub(materializer.now().UTC()), errPreflightPlanBudget)
+	defer cancelPlanBudget()
 	security, err := materializer.security.ObserveRecoveryPlanSecurity(observeCtx, RecoveryPlanSecurityRequest{
 		RequesterID: request.RequesterID, Selection: plan.Selection,
 		MaxItems: materializer.policy.MaxSelectionItems, MaxBytes: materializer.policy.MaxLogicalBytes,
+		RequireComposedNamespaceProof: plan.Endpoint == GuidedPlanEndpoint,
 	})
 	if err != nil {
-		return PreflightPersistenceRequest{}, err
+		return PreflightPersistenceRequest{}, preflightBudgetError(parentCtx, observeCtx, "plan_security", diagnosePreflightFailure(observeCtx, "plan_security", "", err, err))
+	}
+	if err := observeCtx.Err(); err != nil {
+		return PreflightPersistenceRequest{}, preflightBudgetError(parentCtx, observeCtx, "plan_security", diagnosePreflightFailure(observeCtx, "plan_security", "", err, err))
 	}
 	securityValidatedAt := materializer.now().UTC()
 	if securityValidatedAt.IsZero() || securityValidatedAt.Before(now) {
@@ -477,7 +492,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
 		return PreflightPersistenceRequest{}, err
 	}
 	if security.CapabilityRevision != plan.CapabilityRevision || security.Security.Decision != plan.SecurityDecision {
-		return PreflightPersistenceRequest{}, ErrRecoverySourceChanged
+		return PreflightPersistenceRequest{}, diagnosePreflightFailure(ctx, "plan_security", "source_state", nil, ErrRecoverySourceChanged)
 	}
 	targetSecurity := recoveryPlanTargetSecurity(plan.Endpoint, security)
 	target, err := materializer.targets.EnumerateRecoveryPlanTarget(observeCtx, RecoveryPlanTargetEnumerationRequest{
@@ -488,7 +503,10 @@ func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
 		ExpiresAt: plan.PreflightExpiresAt, directPath: plan.directPath, directPlanID: plan.PlanID,
 	})
 	if err != nil {
-		return PreflightPersistenceRequest{}, err
+		return PreflightPersistenceRequest{}, preflightBudgetError(parentCtx, observeCtx, "plan_target", diagnosePreflightFailure(observeCtx, "plan_target", "", err, err))
+	}
+	if err := observeCtx.Err(); err != nil {
+		return PreflightPersistenceRequest{}, preflightBudgetError(parentCtx, observeCtx, "plan_target", diagnosePreflightFailure(observeCtx, "plan_target", "", err, err))
 	}
 	products, err := validateRecoveryPlanTargetEnumeration(CreatePlanIntentRequest{
 		Endpoint: plan.Endpoint, TargetMode: plan.Target.Mode, TargetNodeID: plan.Target.NodeID,
@@ -501,7 +519,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
 		products.DeleteSetDigest != plan.DeleteSetDigest || products.Impact.EstimatedItems != plan.EstimatedItems ||
 		products.Impact.EstimatedBytes != plan.EstimatedBytes || !validOpaqueRevision(target.TargetRevision) ||
 		!target.Node.Registered || target.Node.Archived || !target.Node.Online || !target.Node.Authorized {
-		return PreflightPersistenceRequest{}, ErrRecoveryTargetChanged
+		return PreflightPersistenceRequest{}, diagnosePreflightFailure(ctx, "plan_target", "target_state", nil, ErrRecoveryTargetChanged)
 	}
 	snapshotID, err := materializer.newID()
 	if err != nil || !validOpaqueID(snapshotID) {
@@ -629,7 +647,7 @@ func (service *ApplicationService) Preflight(
 	}
 	privateRequest, err := service.materializer.MaterializePreflight(nonNilRecoveryAPIContext(ctx), request)
 	if err != nil {
-		return RecoveryPreflightView{}, err
+		return RecoveryPreflightView{}, diagnosePreflightFailure(ctx, "materialization", "", err, err)
 	}
 	if privateRequest.RequesterID != request.RequesterID || privateRequest.PlanID != request.PlanID ||
 		privateRequest.ExpectedPlanRevision != request.ExpectedPlanRevision {
@@ -637,7 +655,7 @@ func (service *ApplicationService) Preflight(
 	}
 	result, err := service.preflights.EvaluateAndPersist(nonNilRecoveryAPIContext(ctx), privateRequest)
 	if err != nil {
-		return RecoveryPreflightView{}, err
+		return RecoveryPreflightView{}, diagnosePreflightFailure(ctx, "evaluation", "", err, err)
 	}
 	return ProjectPreflightResult(result)
 }

@@ -130,7 +130,7 @@ func (authority *recoveryPlanTargetEnumerationAuthority) EnumerateRecoveryPlanTa
 		if session != nil {
 			_ = session.close()
 		}
-		return RecoveryPlanTargetEnumeration{}, recoveryPlanTargetEnumerationError(ctx, err)
+		return RecoveryPlanTargetEnumeration{}, diagnosePreflightFailure(ctx, "", "", err, recoveryPlanTargetEnumerationError(ctx, err))
 	}
 	stopCancellationClose := context.AfterFunc(ctx, func() { _ = session.close() })
 	defer stopCancellationClose()
@@ -167,7 +167,7 @@ func (authority *recoveryPlanTargetEnumerationAuthority) EnumerateRecoveryPlanTa
 	if err != nil || firstRoot.overlapsXirangRoot ||
 		firstRoot.freeBytes < requiredBytes+captured.Policy.ReserveBytes ||
 		firstRoot.freeInodes < requiredInodes+captured.Policy.ReserveInodes {
-		return RecoveryPlanTargetEnumeration{}, recoveryPlanTargetEnumerationError(ctx, err)
+		return RecoveryPlanTargetEnumeration{}, diagnosePreflightFailure(ctx, "", "", err, recoveryPlanTargetEnumerationError(ctx, err))
 	}
 	first, err := enumerateRecoveryPlanTargetOperations(ctx, session, captured, firstRoot, request)
 	if err != nil {
@@ -178,7 +178,10 @@ func (authority *recoveryPlanTargetEnumerationAuthority) EnumerateRecoveryPlanTa
 		return RecoveryPlanTargetEnumeration{}, recoveryPlanTargetEnumerationError(ctx, err)
 	}
 	secondRoot, err := observeRecoveryEligibilityTargetState(ctx, session.sftp, observationRequest, anchor, session.protectedRoots)
-	if err != nil || !firstRoot.sameStableIdentity(secondRoot) ||
+	if err != nil {
+		return RecoveryPlanTargetEnumeration{}, diagnosePreflightFailure(ctx, "", "", err, ErrRecoveryTargetChanged)
+	}
+	if !firstRoot.sameStableIdentity(secondRoot) ||
 		first.OperationSetDigest != second.OperationSetDigest || first.DeleteSetDigest != second.DeleteSetDigest ||
 		first.Impact.EstimatedItems != second.Impact.EstimatedItems || first.Impact.EstimatedBytes != second.Impact.EstimatedBytes {
 		return RecoveryPlanTargetEnumeration{}, ErrRecoveryTargetChanged

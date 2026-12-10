@@ -89,9 +89,11 @@ func (authority *recoveryApplicationPlanAuthority) LoadRecoveryApplicationPlan(
 		if loaded.RowsAffected != 1 {
 			return ErrRecoveryAPIObjectNotFound
 		}
-		if PlanState(plan.State) != PlanStateDraft || plan.TransitionRevision != request.ExpectedRevision ||
-			!plan.PreflightExpiresAt.UTC().After(request.ObservedAt.UTC()) {
+		if PlanState(plan.State) != PlanStateDraft || plan.TransitionRevision != request.ExpectedRevision {
 			return ErrRecoveryPreflightConflict
+		}
+		if !plan.PreflightExpiresAt.UTC().After(request.ObservedAt.UTC()) {
+			return diagnosePreflightFailure(ctx, "plan_load", "plan_expired", nil, ErrRecoveryPreflightConflict)
 		}
 		selection, err := authority.reconstructSelectionTx(ctx, tx, plan)
 		if err != nil {
@@ -147,7 +149,7 @@ func (authority *recoveryApplicationPlanAuthority) LoadRecoveryApplicationPlan(
 		case errors.Is(err, ErrRecoveryAPIObjectNotFound):
 			return RecoveryApplicationPlanSnapshot{}, ErrRecoveryAPIObjectNotFound
 		case errors.Is(err, ErrRecoveryPreflightConflict):
-			return RecoveryApplicationPlanSnapshot{}, ErrRecoveryPreflightConflict
+			return RecoveryApplicationPlanSnapshot{}, err
 		case errors.Is(err, ErrRecoverySourceChanged), errors.Is(err, ErrInvalidRecoveryPlan):
 			return RecoveryApplicationPlanSnapshot{}, ErrRecoverySourceChanged
 		default:

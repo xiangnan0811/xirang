@@ -450,6 +450,14 @@ function GuidedStartStatus({ state, onCheck }: {
         </InlineAlert>
       );
     case "error":
+      if (state.error === "source_proof_missing") {
+        return (
+          <InlineAlert tone="critical" title={t("backupAssets.guided.sourceProofMissing.title")}>
+            <p>{t("backupAssets.guided.sourceProofMissing.body")}</p>
+            <p className="mt-2">{t("backupAssets.guided.nothingWritten")}</p>
+          </InlineAlert>
+        );
+      }
       return (
         <InlineAlert tone="critical">
           {t(

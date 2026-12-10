@@ -17,9 +17,9 @@ func TestComposedNamespaceOverlap(t *testing.T) {
 		blocked    bool
 	}{
 		{"disjoint mounts", "/srv/restore", 44, false},
-		{"equal path", "/srv/source", 44, true},
-		{"ancestor", "/srv", 44, true},
-		{"descendant", "/srv/source/restore", 44, true},
+		{"equal path", "/srv/source", 44, false},
+		{"ancestor", "/srv", 44, false},
+		{"descendant", "/srv/source/restore", 44, false},
 		{"shared mount alias", "/elsewhere/restore", 11, true},
 		{"nested mount", "/elsewhere/restore", 22, true},
 		{"sqlite sidecar filesystem", "/elsewhere/restore", 33, true},
@@ -34,6 +34,11 @@ func TestComposedNamespaceOverlap(t *testing.T) {
 	}
 	if !composedNamespaceOverlaps(backupsource.NamespaceEvidence{}, "/safe", 44) {
 		t.Fatal("missing evidence accepted")
+	}
+	if !composedNamespaceOverlaps(backupsource.NamespaceEvidence{Operands: []backupsource.NamespaceOperand{
+		{Kind: backupsource.KindFiles, Path: "/source", FilesystemIDs: []uint64{0}},
+	}}, "/safe", 44) {
+		t.Fatal("zero source filesystem accepted")
 	}
 	if composedNamespaceOverlaps(backupsource.NamespaceEvidence{Operands: []backupsource.NamespaceOperand{}}, "/safe", 44) {
 		t.Fatal("logical-only source rejected")

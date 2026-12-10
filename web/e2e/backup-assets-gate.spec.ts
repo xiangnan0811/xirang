@@ -715,7 +715,7 @@ test("restore opens from a labeled action and uses registered destination names"
   expect(planRequests).toEqual([]);
 });
 
-for (const scenario of ["refresh after acceptance", "refresh during submission", "canceling verification", "session expiry"] as const) test(`guided restores handle ${scenario}`, async ({ page }) => {
+for (const scenario of ["refresh after acceptance", "refresh during submission", "canceling verification", "session expiry", "a recovery point without source proof"] as const) test(`guided restores handle ${scenario}`, async ({ page }) => {
   const reloadDuringStart = scenario === "refresh during submission";
   await page.setViewportSize({ width: 390, height: 844 });
   await seedSession(page, "en");
@@ -755,6 +755,16 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
         return route.fulfill(envelope({ schema_version: 1, status: "supported", method: "docker_compose" }));
       case "/recovery-plans/guided":
         calls.push("plan");
+        if (scenario === "a recovery point without source proof") {
+          return route.fulfill({
+            status: 409,
+            contentType: "application/json",
+            body: JSON.stringify({
+              code: 409, message: "此备份缺少恢复所需的来源信息，无法执行引导恢复",
+              data: { reason: { code: "composed_source_namespace_missing", params: {} } },
+            }),
+          });
+        }
         return route.fulfill(envelope(plan));
       case `/recovery-plans/${planId}/preflights`:
         calls.push("preflight");
@@ -808,6 +818,17 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
   await startup.uncheck();
   expect(calls).toEqual([]);
   await dialog.getByRole("button", { name: copy.form.submitFiles }).click();
+  if (scenario === "a recovery point without source proof") {
+    // The refusal is named with its remedy, in place of the server's text, and nothing proceeds to verification.
+    const alert = dialog.getByRole("alert").filter({ hasText: copy.sourceProofMissing.title });
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText(copy.sourceProofMissing.body);
+    await expect(alert).not.toContainText("此备份缺少恢复所需的来源信息");
+    await expect(page.getByRole("dialog", { name: en.stepUp.title })).toHaveCount(0);
+    expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    expect(calls).toEqual(["plan"]);
+    return;
+  }
   if (scenario === "canceling verification") {
     const verification = page.getByRole("dialog", { name: en.stepUp.title });
     await expect(page.getByLabel(en.stepUp.codeLabel)).toBeFocused();

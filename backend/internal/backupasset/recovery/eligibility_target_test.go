@@ -358,6 +358,38 @@ func TestRecoveryPlanTargetEnumerationIsBoundedReadOnlyAndCompleteForEveryMode(t
 					t.Fatalf("private target evidence escaped: json=%q formatted=%q err=%v", encoded, formatted, marshalErr)
 				}
 			}
+			if testCase.name == "isolated" {
+				request := RecoveryPlanTargetEnumerationRequest{
+					RequesterID: 41, SelectionDigest: strings.Repeat("b", 64), TargetMode: testCase.mode,
+					TargetNodeID: 71, TargetRootID: "root-a", ConflictPolicy: testCase.policy,
+					Items: []RecoveryPlanSourceItemEvidence{item}, MaxRows: 4, MaxBytes: 64, ExpiresAt: now.Add(time.Hour),
+				}
+				for _, reason := range []string{"ssh_dial", "sftp_init", "sftp_statvfs"} {
+					t.Run(reason, func(t *testing.T) {
+						privateErr := errors.New("PRIVATE_TARGET_CANARY")
+						client := &recoveryEligibilityTargetSFTPFake{infos: base.infos, realPaths: base.realPaths, vfs: vfs}
+						opener := &recoveryEligibilityTargetSessionOpenerFake{session: &recoveryEligibilityTargetSession{
+							nodeID: 71, nodeRevision: "node-v1", credentialRevision: "credential-v1",
+							registeredNodeEndpoint: "target.invalid:22", authenticatedNodeIdentity: identity,
+							hostIdentityProof: proof, sftp: client, planReader: reader,
+						}}
+						if reason == "sftp_statvfs" {
+							client.statVFSErr = privateErr
+						} else {
+							opener.session = nil
+							opener.err = diagnosePreflightFailure(context.Background(), "", reason, privateErr, ErrRecoveryTargetUnavailable)
+						}
+						owner := newRecoveryPlanTargetEnumerationAuthorityForTest(recoveryPlanTargetEnumerationDependencies{
+							DB: db, Roots: registry, Revisions: revisions, Sessions: opener, Now: func() time.Time { return now },
+						})
+						_, err := owner.EnumerateRecoveryPlanTarget(context.Background(), request)
+						_, gotReason := PreflightFailureDetail(err)
+						if !errors.Is(err, ErrRecoveryTargetUnavailable) || gotReason != reason || strings.Contains(fmt.Sprint(err), "PRIVATE_TARGET_CANARY") {
+							t.Fatalf("error=%v reason=%q want=%q", err, gotReason, reason)
+						}
+					})
+				}
+			}
 		})
 	}
 }
@@ -605,6 +637,33 @@ func TestRecoveryEligibilityTargetObservationRequiresStrictStableReadOnlyEvidenc
 	if client.closeCalls != 1 || opener.calls != 1 || client.lstatCalls == 0 || client.realPathCalls == 0 || client.statVFSCalls == 0 {
 		t.Fatalf("target observation resource/access counts: opener=%d close=%d lstat=%d realpath=%d statvfs=%d",
 			opener.calls, client.closeCalls, client.lstatCalls, client.realPathCalls, client.statVFSCalls)
+	}
+	for _, reason := range []string{"ssh_dial", "sftp_init", "sftp_statvfs"} {
+		t.Run(reason, func(t *testing.T) {
+			privateErr := errors.New("PRIVATE_TARGET_CANARY")
+			client := &recoveryEligibilityTargetSFTPFake{infos: client.infos, realPaths: client.realPaths, vfs: rootVFS}
+			opener := &recoveryEligibilityTargetSessionOpenerFake{session: &recoveryEligibilityTargetSession{
+				nodeID: 71, nodeRevision: "node-v1", credentialRevision: "credential-v1",
+				registeredNodeEndpoint: "target.example.invalid:22", authenticatedNodeIdentity: identity,
+				hostIdentityProof: proof, protectedRoots: []string{"/var/lib/xirang"}, sftp: client,
+			}}
+			if reason == "sftp_statvfs" {
+				client.statVFSErr = privateErr
+			} else {
+				opener.session = nil
+				opener.err = diagnosePreflightFailure(context.Background(), "", reason, privateErr, ErrRecoveryTargetUnavailable)
+			}
+			observer := newRecoveryEligibilityTargetObserverForTest(recoveryEligibilityTargetObserverDependencies{
+				Now:      func() time.Time { return now },
+				Plans:    &recoveryEligibilityTargetPlanSourceFake{snapshot: recoveryEligibilityTargetPlanSnapshot{privateRelativeLocator: relative, expiresAt: now.Add(time.Minute)}},
+				Sessions: opener,
+			})
+			_, err := observer.ObserveRecoveryEligibilityTarget(context.Background(), request)
+			_, gotReason := PreflightFailureDetail(err)
+			if !errors.Is(err, ErrRecoveryTargetUnavailable) || gotReason != reason || strings.Contains(fmt.Sprint(err), "PRIVATE_TARGET_CANARY") {
+				t.Fatalf("error=%v reason=%q want=%q", err, gotReason, reason)
+			}
+		})
 	}
 }
 
@@ -1556,6 +1615,7 @@ type recoveryEligibilityTargetSFTPFake struct {
 	statVFSCalls  int
 	closeCalls    int
 	closeErr      error
+	statVFSErr    error
 }
 
 type recoveryPlanTargetReaderFake struct {
@@ -1638,6 +1698,9 @@ func (fake *recoveryEligibilityTargetSFTPFake) RealPath(value string) (string, e
 
 func (fake *recoveryEligibilityTargetSFTPFake) StatVFS(value string) (*sftp.StatVFS, error) {
 	fake.statVFSCalls++
+	if fake.statVFSErr != nil {
+		return nil, fake.statVFSErr
+	}
 	if vfs, ok := fake.vfsByPath[value]; ok {
 		copy := *vfs
 		return &copy, nil

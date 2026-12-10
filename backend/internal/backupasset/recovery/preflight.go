@@ -210,7 +210,7 @@ func (adapter *RecoveryPreflightExternalEvidenceAdapter) ObservePreflightEvidenc
 	}
 	observation, err := adapter.authority.ObserveRecoveryPreflightEvidence(ctx, request)
 	if err != nil {
-		return PreflightExternalEvidence{}, sanitizePreflightExternalEvidenceError(ctx, err)
+		return PreflightExternalEvidence{}, diagnosePreflightFailure(ctx, "external", "", err, sanitizePreflightExternalEvidenceError(ctx, err))
 	}
 	if !observation.matches(request) {
 		return PreflightExternalEvidence{}, ErrRecoveryPreflightConflict
@@ -253,7 +253,7 @@ func (adapter *RecoveryPreflightExternalEvidenceAdapter) RevalidatePreflightEvid
 		return ErrRecoveryPreflightConflict
 	}
 	if err := adapter.authority.RevalidateRecoveryPreflightEvidenceTx(ctx, tx, request, evidence.proof.authority); err != nil {
-		return sanitizePreflightExternalEvidenceError(ctx, err)
+		return diagnosePreflightFailure(ctx, "external_revalidation", "", err, sanitizePreflightExternalEvidenceError(ctx, err))
 	}
 	return nil
 }
@@ -552,11 +552,14 @@ func (service *PreflightService) EvaluateAndPersist(
 		Where("id = ? AND requester_id = ?", request.PlanID, request.RequesterID).
 		Limit(1).Find(&observedPlan)
 	if loaded.Error != nil {
-		return PreflightPersistenceResult{}, preflightPersistenceDatabaseError(ctx)
+		return PreflightPersistenceResult{}, diagnosePreflightFailure(ctx, "plan_load", "database", loaded.Error, preflightPersistenceDatabaseError(ctx))
 	}
 	durableExpiresAt := observedPlan.PreflightExpiresAt.UTC()
 	remainingTTL := durableExpiresAt.Sub(now)
-	if loaded.RowsAffected != 1 || remainingTTL <= 0 || remainingTTL > service.policy.TTL {
+	if loaded.RowsAffected == 1 && remainingTTL <= 0 {
+		return PreflightPersistenceResult{}, diagnosePreflightFailure(ctx, "plan_load", "plan_expired", nil, ErrRecoveryPreflightConflict)
+	}
+	if loaded.RowsAffected != 1 || remainingTTL > service.policy.TTL {
 		return PreflightPersistenceResult{}, ErrRecoveryPreflightConflict
 	}
 	request.Input.SnapshotTTL = remainingTTL
@@ -577,10 +580,16 @@ func (service *PreflightService) EvaluateAndPersist(
 	if input.targetPermit.ValidateRequestAt(now, input.Permit, input.ProbeRequest) != nil {
 		return PreflightPersistenceResult{}, ErrRecoveryPreflightConflict
 	}
+	parentCtx := ctx
+	ctx, cancelPlanBudget := context.WithTimeoutCause(parentCtx, durableExpiresAt.Sub(service.now().UTC()), errPreflightPlanBudget)
+	defer cancelPlanBudget()
 
 	evaluation, err := service.evaluator.Evaluate(ctx, now, input)
 	if err != nil {
-		return PreflightPersistenceResult{}, err
+		return PreflightPersistenceResult{}, preflightBudgetError(parentCtx, ctx, "evaluation", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return PreflightPersistenceResult{}, preflightBudgetError(parentCtx, ctx, "evaluation", err)
 	}
 	commitNow := service.now().UTC()
 	if commitNow.IsZero() || evaluation.completedAt.IsZero() || commitNow.Before(evaluation.completedAt) ||
@@ -588,6 +597,9 @@ func (service *PreflightService) EvaluateAndPersist(
 		(!evaluation.Snapshot.ExpiresAt.IsZero() && !commitNow.Before(evaluation.Snapshot.ExpiresAt)) ||
 		(evaluation.external != nil && (evaluation.external.evidence.ValidateFor(commitNow, evaluation.external.request) != nil ||
 			input.targetPermit.ValidateRequestAt(commitNow, input.Permit, input.ProbeRequest) != nil)) {
+		if !commitNow.Before(durableExpiresAt) {
+			return PreflightPersistenceResult{}, diagnosePreflightFailure(ctx, "evaluation", "plan_expired", nil, ErrRecoveryPreflightConflict)
+		}
 		return PreflightPersistenceResult{}, ErrRecoveryPreflightConflict
 	}
 	result := PreflightPersistenceResult{PlanID: request.PlanID, Evaluation: evaluation}
@@ -599,7 +611,8 @@ func (service *PreflightService) EvaluateAndPersist(
 		return PreflightPersistenceResult{}, err
 	}
 
-	err = service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	callbackComplete := false
+	err = service.db.WithContext(parentCtx).Transaction(func(tx *gorm.DB) error {
 		var lockedPlan model.BackupAssetRecoveryPlan
 		locked := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ? AND requester_id = ?", request.PlanID, request.RequesterID).
@@ -617,9 +630,9 @@ func (service *PreflightService) EvaluateAndPersist(
 		}
 		if err := service.sourceValidator.RevalidatePlanTx(ctx, tx, lockedPlan); err != nil {
 			if errors.Is(err, ErrRecoverySourceChanged) || errors.Is(err, ErrInvalidRecoveryPlan) {
-				return ErrRecoveryPreflightConflict
+				return diagnosePreflightFailure(ctx, "commit_source", "source_state", nil, ErrRecoveryPreflightConflict)
 			}
-			return err
+			return diagnosePreflightFailure(ctx, "commit_source", "source_revalidation", err, err)
 		}
 		transactionNow := service.now().UTC()
 		if transactionNow.IsZero() || transactionNow.Before(commitNow) ||
@@ -627,6 +640,9 @@ func (service *PreflightService) EvaluateAndPersist(
 			validatePreflightPlanInput(
 				lockedPlan, request.ExpectedPlanRevision, input, transactionNow,
 			) != nil {
+			if !transactionNow.IsZero() && !transactionNow.Before(durableExpiresAt) {
+				return diagnosePreflightFailure(ctx, "commit", "plan_expired", nil, ErrRecoveryPreflightConflict)
+			}
 			return ErrRecoveryPreflightConflict
 		}
 		txInput, err := canonicalPreflightPersistenceInput(input)
@@ -650,6 +666,9 @@ func (service *PreflightService) EvaluateAndPersist(
 			validateProductionPreflightExternalEvidence(lockedPlan, input, evaluation, revalidatedNow) != nil ||
 			evaluation.Snapshot.ValidateAt(revalidatedNow) != nil ||
 			input.targetPermit.ValidateRequestAt(revalidatedNow, input.Permit, input.ProbeRequest) != nil {
+			if !revalidatedNow.IsZero() && !revalidatedNow.Before(durableExpiresAt) {
+				return diagnosePreflightFailure(ctx, "commit", "plan_expired", nil, ErrRecoveryPreflightConflict)
+			}
 			return ErrRecoveryPreflightConflict
 		}
 		transactionNow = revalidatedNow
@@ -699,21 +718,38 @@ func (service *PreflightService) EvaluateAndPersist(
 			validateProductionPreflightExternalEvidence(lockedPlan, input, evaluation, finalNow) != nil ||
 			evaluation.Snapshot.ValidateAt(finalNow) != nil ||
 			input.targetPermit.ValidateRequestAt(finalNow, input.Permit, input.ProbeRequest) != nil {
+			if !finalNow.IsZero() && !finalNow.Before(durableExpiresAt) {
+				return diagnosePreflightFailure(ctx, "commit", "plan_expired", nil, ErrRecoveryPreflightConflict)
+			}
 			return ErrRecoveryPreflightConflict
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		callbackComplete = true
 		return nil
 	})
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return PreflightPersistenceResult{}, ctxErr
+		if callbackComplete {
+			if parentCtx.Err() != nil {
+				return PreflightPersistenceResult{}, diagnosePreflightFailure(parentCtx, "commit", "", err, parentCtx.Err())
+			}
+			return PreflightPersistenceResult{}, diagnosePreflightFailure(parentCtx, "commit", "database", err, ErrTargetPreflightUnavailable)
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		err = preflightBudgetError(parentCtx, ctx, "commit", err)
+		if parentCtx.Err() != nil || errors.Is(context.Cause(ctx), errPreflightPlanBudget) {
 			return PreflightPersistenceResult{}, err
 		}
-		if errors.Is(err, ErrRecoveryPreflightConflict) {
-			return PreflightPersistenceResult{}, ErrRecoveryPreflightConflict
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return PreflightPersistenceResult{}, diagnosePreflightFailure(ctx, "commit", "", err, ctxErr)
 		}
-		return PreflightPersistenceResult{}, ErrTargetPreflightUnavailable
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return PreflightPersistenceResult{}, diagnosePreflightFailure(ctx, "commit", "", err, err)
+		}
+		if errors.Is(err, ErrRecoveryPreflightConflict) {
+			return PreflightPersistenceResult{}, err
+		}
+		return PreflightPersistenceResult{}, diagnosePreflightFailure(ctx, "commit", "database", err, ErrTargetPreflightUnavailable)
 	}
 	result.Persisted = true
 	result.PlanTransitionRevision = request.ExpectedPlanRevision + 1
@@ -1013,14 +1049,17 @@ func (evaluator *TargetPreflightEvaluator) Evaluate(
 	targetFacts, err := evaluator.observer.ProbeRoot(ctx, input.targetPermit, input.ProbeRequest)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return TargetPreflightResult{}, err
+			return TargetPreflightResult{}, diagnosePreflightFailure(ctx, "target_probe", "", err, err)
 		}
-		return TargetPreflightResult{}, ErrTargetPreflightUnavailable
+		return TargetPreflightResult{}, diagnosePreflightFailure(ctx, "target_probe", "", err, ErrTargetPreflightUnavailable)
 	}
 	postProbeAt := evaluator.now().UTC()
 	if postProbeAt.IsZero() || postProbeAt.Before(now) || !budgetDeadline.After(postProbeAt) ||
 		!targetFacts.ExpiresAt.After(postProbeAt) ||
 		input.targetPermit.ValidateRequestAt(postProbeAt, input.Permit, input.ProbeRequest) != nil {
+		if !postProbeAt.IsZero() && !budgetDeadline.After(postProbeAt) {
+			return TargetPreflightResult{}, diagnosePreflightFailure(ctx, "target_probe", "plan_expired", nil, ErrRecoveryPreflightConflict)
+		}
 		return TargetPreflightResult{}, ErrRecoveryPreflightConflict
 	}
 	if targetFacts.ObservedAt.IsZero() || targetFacts.ObservedAt.After(postProbeAt) ||
@@ -1037,7 +1076,7 @@ func (evaluator *TargetPreflightEvaluator) Evaluate(
 		targetFacts.CredentialRevision != binding.credentialRevision ||
 		targetFacts.TargetRevision != input.Frozen.TargetRevision ||
 		targetFacts.TargetRevision != binding.targetRevision {
-		return TargetPreflightResult{}, ErrRecoveryPreflightConflict
+		return TargetPreflightResult{}, diagnosePreflightFailure(ctx, "target_probe", "target_state", nil, ErrRecoveryPreflightConflict)
 	}
 
 	externalRequest := PreflightExternalEvidenceRequest{
@@ -1056,20 +1095,23 @@ func (evaluator *TargetPreflightEvaluator) Evaluate(
 	externalFacts, err := evaluator.externalEvidence.ObservePreflightEvidence(ctx, externalRequest)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return TargetPreflightResult{}, err
+			return TargetPreflightResult{}, diagnosePreflightFailure(ctx, "external", "", err, err)
 		}
 		if errors.Is(err, ErrRecoveryPreflightConflict) {
-			return TargetPreflightResult{}, ErrRecoveryPreflightConflict
+			return TargetPreflightResult{}, diagnosePreflightFailure(ctx, "external", "", err, ErrRecoveryPreflightConflict)
 		}
 		if errors.Is(err, ErrInvalidTargetPreflight) {
 			return TargetPreflightResult{}, ErrInvalidTargetPreflight
 		}
-		return TargetPreflightResult{}, ErrTargetPreflightUnavailable
+		return TargetPreflightResult{}, diagnosePreflightFailure(ctx, "external", "", err, ErrTargetPreflightUnavailable)
 	}
 	completedAt := evaluator.now().UTC()
 	if completedAt.IsZero() || completedAt.Before(postProbeAt) || !budgetDeadline.After(completedAt) ||
 		!targetFacts.ExpiresAt.After(completedAt) || !externalFacts.ObservationExpiresAt.After(completedAt) ||
 		input.targetPermit.ValidateRequestAt(completedAt, input.Permit, input.ProbeRequest) != nil {
+		if !completedAt.IsZero() && !budgetDeadline.After(completedAt) {
+			return TargetPreflightResult{}, diagnosePreflightFailure(ctx, "external", "plan_expired", nil, ErrRecoveryPreflightConflict)
+		}
 		return TargetPreflightResult{}, ErrRecoveryPreflightConflict
 	}
 	if targetFacts.ObservedAt.IsZero() || targetFacts.ObservedAt.After(completedAt) {
@@ -1082,7 +1124,7 @@ func (evaluator *TargetPreflightEvaluator) Evaluate(
 		externalFacts.CapabilityRevision != input.Frozen.CapabilityRevision ||
 		externalFacts.PolicyRevision != input.Frozen.PolicyRevision ||
 		externalFacts.FindingSetDigest != input.Frozen.FindingSetDigest {
-		return TargetPreflightResult{}, ErrRecoveryPreflightConflict
+		return TargetPreflightResult{}, diagnosePreflightFailure(ctx, "external", "source_state", nil, ErrRecoveryPreflightConflict)
 	}
 	if err := input.Security.ValidateBinding(
 		externalFacts.FindingSetDigest,

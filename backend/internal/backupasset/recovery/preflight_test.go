@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,17 +22,24 @@ import (
 )
 
 type readOnlyPreflightTargetFake struct {
-	facts      TargetRootProbeFacts
-	probeCalls int
-	onProbe    func()
+	facts          TargetRootProbeFacts
+	probeCalls     int
+	onProbe        func()
+	err            error
+	onProbeContext func(context.Context) error
 }
 
-func (fake *readOnlyPreflightTargetFake) ProbeRoot(_ context.Context, _ TargetPreflightPermit, _ TargetProbeRequest) (TargetRootProbeFacts, error) {
+func (fake *readOnlyPreflightTargetFake) ProbeRoot(ctx context.Context, _ TargetPreflightPermit, _ TargetProbeRequest) (TargetRootProbeFacts, error) {
 	fake.probeCalls++
 	if fake.onProbe != nil {
 		fake.onProbe()
 	}
-	return fake.facts, nil
+	if fake.onProbeContext != nil {
+		if err := fake.onProbeContext(ctx); err != nil {
+			return TargetRootProbeFacts{}, err
+		}
+	}
+	return fake.facts, fake.err
 }
 
 func (*readOnlyPreflightTargetFake) CreateOwnedJobDir(context.Context, TargetWritePermit, CreateOwnedJobDirRequest) (OwnedJobDir, error) {
@@ -616,6 +624,275 @@ func TestPreflightServicePersistsCanonicalEncryptedSnapshotAndCandidate(t *testi
 		audit.events[0].ByteCount != fixture.operations.Impact.EstimatedBytes ||
 		audit.events[0].Fields[backupasset.AuditFieldStage] != "persist" {
 		t.Fatalf("preflight audit=%+v", audit.events)
+	}
+}
+
+func TestPreflightFailureStagesPreserveIdentityAndRedactCauses(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage, reason string
+		inject              func(*preflightPersistenceFixture, error)
+	}{
+		{"target probe", "target_probe", "unavailable", func(f *preflightPersistenceFixture, err error) { f.target.err = err }},
+		{"source open", "external_source", "source_open", func(f *preflightPersistenceFixture, err error) { f.harness.source.observeErr = err }},
+		{"source revalidation", "external_source", "source_revalidation", func(f *preflightPersistenceFixture, err error) { f.harness.source.pinnedRevalidateErr = err }},
+		{"external security", "external_security", "unavailable", func(f *preflightPersistenceFixture, _ error) { f.harness.security.current.Complete = false }},
+		{"external target", "external_target", "unavailable", func(f *preflightPersistenceFixture, _ error) { f.harness.target.current.Complete = false }},
+		{"commit", "commit", "database", func(f *preflightPersistenceFixture, err error) {
+			if registerErr := f.db.Callback().Create().Before("gorm:create").Register("test_preflight_failure", func(tx *gorm.DB) {
+				if tx.Statement.Table == (model.BackupAssetRecoveryPreflight{}).TableName() {
+					_ = tx.AddError(err)
+				}
+			}); registerErr != nil {
+				t.Fatal(registerErr)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newPreflightPersistenceFixture(t)
+			tc.inject(fixture, errors.New("SECRET_CANARY"))
+			_, err := fixture.service.EvaluateAndPersist(context.Background(), fixture.request)
+			stage, reason := PreflightFailureDetail(err)
+			if !errors.Is(err, ErrTargetPreflightUnavailable) || stage != tc.stage || reason != tc.reason || strings.Contains(err.Error(), "SECRET_CANARY") {
+				t.Fatalf("failure=%v stage=%q reason=%q", err, stage, reason)
+			}
+			assertPreflightPersistenceWriteSet(t, fixture, 0, PlanStateDraft, 1)
+		})
+	}
+}
+
+func TestPreflightFailureDeadlineAndCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"deadline", context.DeadlineExceeded},
+		{"canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newPreflightPersistenceFixture(t)
+			fixture.target.err = tc.err
+			_, err := fixture.service.EvaluateAndPersist(context.Background(), fixture.request)
+			stage, reason := PreflightFailureDetail(err)
+			if !errors.Is(err, tc.err) || stage != "target_probe" || reason != tc.name {
+				t.Fatalf("failure=%v stage=%q reason=%q", err, stage, reason)
+			}
+		})
+	}
+}
+
+func TestPreflightSharedFilesystemConflictKeepsDiagnosticThroughMapping(t *testing.T) {
+	fixture := newPreflightPersistenceFixture(t)
+	h := fixture.harness
+	snapshot := recoverySourceNamespaceSnapshot{
+		sourceRef: h.binding.SourceRef, producingTaskID: 23, composedSource: true,
+		pointRevision: 3, producingTaskRunID: 99,
+		namespaceEnvelope: `{"version":1,"repository_id":"r","recovery_point_id":"p","task_id":23,"task_run_id":99,"tagged_attempt":"attempt","fence_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","evidence":{"operands":[{"kind":"files","path":"/source","filesystem_ids":[11]}]}}`,
+		namespaceDigest:   "source-evidence-digest", repositoryBindingRevision: h.source.current.RepositoryBindingRevision,
+		provenanceRevision: h.source.current.ProvenanceRevision,
+	}
+	h.source.namespaceCaptured = snapshot
+	h.source.namespaceDurable = &lateRecoverySourceNamespaceDurable{current: snapshot}
+	h.target.current.targetFilesystemID = 11
+	_, err := fixture.service.EvaluateAndPersist(context.Background(), fixture.request)
+	stage, reason := PreflightFailureDetail(err)
+	if !errors.Is(err, ErrRecoveryPreflightConflict) || stage != "external_source_overlap" || reason != "shared_filesystem" {
+		t.Fatalf("error=%v stage=%q reason=%q", err, stage, reason)
+	}
+	assertPreflightPersistenceWriteSet(t, fixture, 0, PlanStateDraft, 1)
+}
+
+func TestPreflightExternalBindingRevisionConflictDiagnostics(t *testing.T) {
+	fixture := newPreflightPersistenceFixture(t)
+	fixture.target.onProbe = func() {
+		if err := fixture.db.Model(&model.BackupAssetRecoveryPlan{}).Where("id = ?", fixture.planID).
+			Update("transition_revision", 2).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := fixture.service.EvaluateAndPersist(context.Background(), fixture.request)
+	stage, reason := PreflightFailureDetail(err)
+	if !errors.Is(err, ErrRecoveryPreflightConflict) || stage != "external_binding" || reason != "plan_state" {
+		t.Fatalf("error=%v stage=%q reason=%q", err, stage, reason)
+	}
+	assertPreflightPersistenceWriteSet(t, fixture, 0, PlanStateDraft, 2)
+}
+
+func TestPreflightParentCancellationRemainsCancellation(t *testing.T) {
+	fixture := newPreflightPersistenceFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fixture.target.onProbeContext = func(ctx context.Context) error {
+		cancel()
+		return ctx.Err()
+	}
+	_, err := fixture.service.EvaluateAndPersist(ctx, fixture.request)
+	stage, reason := PreflightFailureDetail(err)
+	if !errors.Is(err, context.Canceled) || stage != "target_probe" || reason != "canceled" {
+		t.Fatalf("error=%v stage=%q reason=%q", err, stage, reason)
+	}
+	assertPreflightPersistenceWriteSet(t, fixture, 0, PlanStateDraft, 1)
+}
+
+func TestPreflightPersistedPlanBudgetAndParentDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		parentDeadline bool
+		commit         bool
+		want           error
+		stage, reason  string
+	}{
+		{"probe plan expiry", false, false, ErrRecoveryPreflightConflict, "target_probe", "plan_expired"},
+		{"probe parent deadline", true, false, context.DeadlineExceeded, "target_probe", "deadline"},
+		{"commit plan expiry", false, true, ErrRecoveryPreflightConflict, "commit", "plan_expired"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newPreflightPersistenceFixture(t)
+			expires := fixture.now.Add(250 * time.Millisecond)
+			if tc.parentDeadline {
+				expires = fixture.now.Add(time.Second)
+			}
+			if err := fixture.db.Model(&model.BackupAssetRecoveryPlan{}).Where("id = ?", fixture.planID).
+				Update("preflight_expires_at", expires).Error; err != nil {
+				t.Fatal(err)
+			}
+			fixture.request.Input.Permit.ExpiresAt = expires
+			if tc.commit {
+				// A canceled SQLite transaction can discard its connection; keep a
+				// second connection open so the shared in-memory fixture survives.
+				sqlDB, err := fixture.db.DB()
+				if err != nil {
+					t.Fatal(err)
+				}
+				anchor, err := sqlDB.Conn(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = anchor.Close() })
+				if err := fixture.db.Callback().Create().Before("gorm:create").Register("test_plan_budget", func(tx *gorm.DB) {
+					if tx.Statement.Table == (model.BackupAssetRecoveryPreflight{}).TableName() {
+						<-tx.Statement.Context.Done()
+						_ = tx.AddError(tx.Statement.Context.Err())
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				fixture.target.onProbeContext = func(ctx context.Context) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			}
+			ctx := context.Background()
+			if tc.parentDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 15*time.Millisecond)
+				defer cancel()
+			}
+			_, err := fixture.service.EvaluateAndPersist(ctx, fixture.request)
+			stage, reason := PreflightFailureDetail(err)
+			if !errors.Is(err, tc.want) || stage != tc.stage || reason != tc.reason {
+				t.Fatalf("error=%v stage=%q reason=%q", err, stage, reason)
+			}
+			assertPreflightPersistenceWriteSet(t, fixture, 0, PlanStateDraft, 1)
+		})
+	}
+}
+
+// preflightCommitBudgetPool keeps the statement and transaction contexts
+// observable and can delay acknowledgement after the database has committed.
+type preflightCommitBudgetPool struct {
+	gorm.ConnPool
+	loseAck bool
+}
+
+func (pool *preflightCommitBudgetPool) BeginTx(ctx context.Context, options *sql.TxOptions) (gorm.ConnPool, error) {
+	var conn gorm.ConnPool
+	var err error
+	if beginner, ok := pool.ConnPool.(gorm.ConnPoolBeginner); ok {
+		conn, err = beginner.BeginTx(ctx, options)
+	} else {
+		conn, err = pool.ConnPool.(gorm.TxBeginner).BeginTx(ctx, options)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &preflightCommitBudgetTx{ConnPool: conn, committer: conn.(gorm.TxCommitter), beginCtx: ctx, loseAck: pool.loseAck}, nil
+}
+
+type preflightCommitBudgetTx struct {
+	gorm.ConnPool
+	committer    gorm.TxCommitter
+	beginCtx     context.Context
+	statementCtx context.Context
+	loseAck      bool
+}
+
+func (tx *preflightCommitBudgetTx) Commit() error {
+	if err := tx.committer.Commit(); err != nil {
+		return err
+	}
+	if tx.statementCtx != nil {
+		<-tx.statementCtx.Done()
+		if tx.loseAck {
+			return errors.New("committed preflight acknowledgement lost")
+		}
+	}
+	return nil
+}
+
+func (tx *preflightCommitBudgetTx) Rollback() error { return tx.committer.Rollback() }
+
+func TestPreflightCommitAcknowledgementOutlivesPlanBudget(t *testing.T) {
+	for _, loseAck := range []bool{false, true} {
+		name := "acknowledged"
+		if loseAck {
+			name = "acknowledgement lost"
+		}
+		t.Run(name, func(t *testing.T) {
+			fixture := newPreflightPersistenceFixture(t)
+			expires := fixture.now.Add(250 * time.Millisecond)
+			if err := fixture.db.Model(&model.BackupAssetRecoveryPlan{}).Where("id = ?", fixture.planID).
+				Update("preflight_expires_at", expires).Error; err != nil {
+				t.Fatal(err)
+			}
+			fixture.request.Input.Permit.ExpiresAt = expires
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pool, statementPool := fixture.db.ConnPool, fixture.db.Statement.ConnPool
+			fixture.db.ConnPool = &preflightCommitBudgetPool{ConnPool: pool, loseAck: loseAck}
+			fixture.db.Statement.ConnPool = fixture.db.ConnPool
+			t.Cleanup(func() { fixture.db.ConnPool, fixture.db.Statement.ConnPool = pool, statementPool })
+			armed := false
+			if err := fixture.db.Callback().Create().Before("gorm:create").Register("test_commit_budget_context", func(db *gorm.DB) {
+				if db.Statement.Table != (model.BackupAssetRecoveryPreflight{}).TableName() {
+					return
+				}
+				tx, ok := db.Statement.ConnPool.(*preflightCommitBudgetTx)
+				if !ok {
+					t.Fatal("preflight insert did not use the wrapped transaction")
+				}
+				if tx.beginCtx.Done() != parent.Done() || db.Statement.Context.Done() == parent.Done() {
+					t.Fatal("transaction must use parent context and statement must use plan context")
+				}
+				tx.statementCtx = db.Statement.Context
+				armed = true
+			}); err != nil {
+				t.Fatal(err)
+			}
+			result, err := fixture.service.EvaluateAndPersist(parent, fixture.request)
+			if !armed {
+				t.Fatalf("preflight transaction did not reach insert: %v", err)
+			}
+			if loseAck {
+				stage, reason := PreflightFailureDetail(err)
+				if !errors.Is(err, ErrTargetPreflightUnavailable) || errors.Is(err, ErrRecoveryPreflightConflict) || stage != "commit" || reason != "database" {
+					t.Fatalf("lost acknowledgement error=%v stage=%q reason=%q", err, stage, reason)
+				}
+			} else if err != nil || !result.Persisted {
+				t.Fatalf("acknowledged commit result=%#v error=%v", result, err)
+			}
+			assertPreflightPersistenceWriteSet(t, fixture, 1, PlanStatePreflightReady, 2)
+		})
 	}
 }
 

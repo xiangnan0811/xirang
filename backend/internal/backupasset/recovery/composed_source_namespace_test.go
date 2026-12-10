@@ -102,6 +102,38 @@ func newComposedEligibilityHarness(t *testing.T) *recoveryEligibilityHarness {
 	return h
 }
 
+func TestComposedEligibilityUsesFilesystemEvidenceAcrossNamespaces(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		path    string
+		fsid    uint64
+		blocked bool
+	}{
+		{"same path", "/source", 22, false},
+		{"nested target", "/source/restore", 22, false},
+		{"ancestor target", "/", 22, false},
+		{"shared filesystem elsewhere", "/elsewhere", 11, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newComposedEligibilityHarness(t)
+			h.root.current.Locator = tc.path
+			h.target.current.CanonicalRoot = tc.path
+			h.target.current.targetFilesystemID = tc.fsid
+			observed, err := h.authority.ObserveRecoveryAuthority(context.Background(), h.binding)
+			if tc.blocked {
+				stage, reason := PreflightFailureDetail(err)
+				if !errors.Is(err, ErrRecoveryTargetChanged) || stage != "external_source_overlap" || reason != "shared_filesystem" {
+					t.Fatalf("shared filesystem error=%v stage=%q reason=%q", err, stage, reason)
+				}
+				return
+			}
+			if err != nil || observed.binding.overlapsSourceRoot {
+				t.Fatalf("independent filesystem rejected: %v", err)
+			}
+		})
+	}
+}
+
 func TestComposedEligibilityRequiresIsolatedAuthenticatedTarget(t *testing.T) {
 	t.Run("isolated and revalidated", func(t *testing.T) {
 		h := newComposedEligibilityHarness(t)

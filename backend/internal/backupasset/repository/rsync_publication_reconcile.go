@@ -12,6 +12,7 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
 
 	"gorm.io/gorm"
@@ -565,6 +566,7 @@ func (service *PublicationService) commitReconciledRsyncManifest(ctx context.Con
 		return publication.Outcome{}, err
 	}
 	var outcome publication.Outcome
+	var missingComposedNamespace bool
 	err = service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var point model.RecoveryPoint
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&point, "id = ?", claim.point.ID).Error; err != nil {
@@ -625,12 +627,20 @@ func (service *PublicationService) commitReconciledRsyncManifest(ctx context.Con
 		if err := service.lease.ReleaseTx(ctx, tx, claim.lease.Fence); err != nil {
 			return err
 		}
+		missingComposedNamespace = point.ComposedSource && point.EncryptedSourceNamespace == ""
 		outcome = publication.Outcome{
 			RepositoryID: point.RepositoryID, RecoveryPointID: point.ID, TaskID: claim.attempt.TaskID, TaskRunID: claim.attempt.TaskRunID,
 			State: backupasset.RecoveryPointCommitted, CapturedAt: capturedAt, ProviderCommitRecorded: true,
 		}
 		return nil
 	})
+	if err == nil && missingComposedNamespace {
+		logger.Module("backup_repository").Warn().
+			Str("reason", "composed_source_namespace_missing").
+			Str("point_id", outcome.RecoveryPointID).
+			Uint("task_run_id", outcome.TaskRunID).
+			Msg("组合备份恢复点已提交，但缺少采集时的源命名空间凭证")
+	}
 	return outcome, err
 }
 

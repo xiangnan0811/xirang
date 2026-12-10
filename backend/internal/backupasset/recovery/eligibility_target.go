@@ -490,7 +490,7 @@ func (observer *recoveryEligibilityTargetObserver) ObserveRecoveryEligibilityTar
 		if session != nil {
 			_ = session.close()
 		}
-		return RecoveryEligibilityTargetObservation{}, recoveryEligibilityTargetObservationError(ctx, openErr)
+		return RecoveryEligibilityTargetObservation{}, diagnosePreflightFailure(ctx, "", "", openErr, recoveryEligibilityTargetObservationError(ctx, openErr))
 	}
 	defer func() { _ = session.close() }()
 	expectedIdentity, identityValid := recoverySourceAuthenticatedNodeIdentity(
@@ -505,7 +505,7 @@ func (observer *recoveryEligibilityTargetObserver) ObserveRecoveryEligibilityTar
 		ctx, session.sftp, request, plan.privateRelativeLocator, session.protectedRoots,
 	)
 	if err != nil {
-		return RecoveryEligibilityTargetObservation{}, recoveryEligibilityTargetObservationError(ctx, err)
+		return RecoveryEligibilityTargetObservation{}, diagnosePreflightFailure(ctx, "", "", err, recoveryEligibilityTargetObservationError(ctx, err))
 	}
 	var verifiedDigest string
 	var verifiedBytes int64
@@ -537,7 +537,7 @@ func (observer *recoveryEligibilityTargetObserver) ObserveRecoveryEligibilityTar
 		ctx, session.sftp, request, plan.privateRelativeLocator, session.protectedRoots,
 	)
 	if err != nil {
-		return RecoveryEligibilityTargetObservation{}, recoveryEligibilityTargetObservationError(ctx, err)
+		return RecoveryEligibilityTargetObservation{}, diagnosePreflightFailure(ctx, "", "", err, recoveryEligibilityTargetObservationError(ctx, err))
 	}
 	if !first.sameStableIdentity(second) {
 		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
@@ -596,7 +596,7 @@ func (observer *recoveryEligibilityTargetObserver) observeGuidedTarget(
 	}
 	observed, err := probe(ctx, credential, request.TargetRoot.Locator, saved.EncryptedLeaf)
 	if err != nil {
-		return RecoveryEligibilityTargetObservation{}, recoveryEligibilityTargetObservationError(ctx, err)
+		return RecoveryEligibilityTargetObservation{}, diagnosePreflightFailure(ctx, "", "", err, recoveryEligibilityTargetObservationError(ctx, err))
 	}
 	switch plan.guided.leafPolicy {
 	case guidedEligibilityLeafAbsent:
@@ -1157,7 +1157,7 @@ func (sessions *recoveryEligibilityTargetProductionSessions) openRecoveryEligibi
 		if connection != nil {
 			_ = connection.Close()
 		}
-		return nil, recoveryEligibilityTargetObservationError(ctx, err)
+		return nil, diagnosePreflightFailure(ctx, "", "ssh_dial", err, recoveryEligibilityTargetObservationError(ctx, err))
 	}
 	proof := verifier.Proof()
 	identity, validIdentity := recoverySourceAuthenticatedNodeIdentity(proof, node.ID, endpoint)
@@ -1171,7 +1171,7 @@ func (sessions *recoveryEligibilityTargetProductionSessions) openRecoveryEligibi
 			_ = client.Close()
 		}
 		_ = connection.Close()
-		return nil, recoveryEligibilityTargetObservationError(ctx, err)
+		return nil, diagnosePreflightFailure(ctx, "", "sftp_init", err, recoveryEligibilityTargetObservationError(ctx, err))
 	}
 	protectedRoots, ok := recoveryEligibilityTargetProtectedRoots(node)
 	if !ok {
@@ -1264,10 +1264,13 @@ func observeRecoveryEligibilityTargetState(
 	}
 	rootVFS, err := client.StatVFS(canonicalRoot)
 	if err != nil || rootVFS == nil || rootVFS.Fsid == 0 {
-		return recoveryEligibilityTargetState{}, recoveryEligibilityTargetObservationError(ctx, err)
+		return recoveryEligibilityTargetState{}, diagnosePreflightFailure(ctx, "", "sftp_statvfs", err, recoveryEligibilityTargetObservationError(ctx, err))
 	}
 	parentVFS, err := client.StatVFS(path.Dir(canonicalRoot))
-	if err != nil || parentVFS == nil || parentVFS.Fsid != rootVFS.Fsid {
+	if err != nil {
+		return recoveryEligibilityTargetState{}, diagnosePreflightFailure(ctx, "", "sftp_statvfs", err, recoveryEligibilityTargetObservationError(ctx, err))
+	}
+	if parentVFS == nil || parentVFS.Fsid != rootVFS.Fsid {
 		return recoveryEligibilityTargetState{}, recoveryEligibilityTargetObservationError(ctx, err)
 	}
 	freeBytes, ok := recoveryAvailableBytes(rootVFS.Bavail, rootVFS.Frsize)

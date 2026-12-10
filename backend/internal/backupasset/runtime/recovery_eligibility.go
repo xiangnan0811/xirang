@@ -252,11 +252,11 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
 	}
 	actor = content.DeliveryActor{UserID: user.ID, Username: user.Username, Role: user.Role}
-	composed, err := adapter.isComposedRecoveryPoint(ctx, actor, request.Selection.RepositoryID, request.Selection.RecoveryPointID)
+	point, err := adapter.composedRecoveryPoint(ctx, actor, request.Selection.RepositoryID, request.Selection.RecoveryPointID)
 	if err != nil {
 		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
-	if composed {
+	if point.composed {
 		if request.Selection.SourceRevision.Immutable == nil {
 			return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
 		}
@@ -265,7 +265,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 			RecoveryPointID: request.Selection.RecoveryPointID, CatalogGenerationID: request.Selection.CatalogGenerationID,
 			SelectionDigest: request.Selection.SelectionDigest, SourceRevisionDigest: request.Selection.SourceRevisionDigest,
 			ManifestDigest: request.Selection.SourceRevision.Immutable.ManifestDigest, AssetRefs: request.Selection.AssetRefs,
-		}, nil, request.MaxBytes, request.RequestMissingScans, request.GuidedScanOwnerKey)
+		}, nil, request.MaxBytes, request.RequestMissingScans, request.GuidedScanOwnerKey, request.RequireComposedNamespaceProof && point.namespaceMissing)
 	}
 	if adapter.runtime.malwareEvidence == nil {
 		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
@@ -431,11 +431,11 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryEligibi
 	if err != nil {
 		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
-	composed, err := adapter.isComposedRecoveryPoint(ctx, snapshot.actor, binding.RepositoryID, binding.RecoveryPointID)
+	point, err := adapter.composedRecoveryPoint(ctx, snapshot.actor, binding.RepositoryID, binding.RecoveryPointID)
 	if err != nil {
 		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
-	if composed {
+	if point.composed {
 		return adapter.observeComposedEligibilitySecurity(ctx, binding, snapshot)
 	}
 	if adapter.runtime.malwareEvidence == nil {
@@ -796,39 +796,45 @@ func (writer *managedComposedSecurityArtifactWriter) Write(p []byte) (int, error
 	return writer.Buffer.Write(p)
 }
 
-func (adapter *managedRecoveryEligibilitySecurityAdapter) isComposedRecoveryPoint(
+type managedRecoveryPointProjection struct {
+	composed         bool
+	namespaceMissing bool
+}
+
+func (adapter *managedRecoveryEligibilitySecurityAdapter) composedRecoveryPoint(
 	ctx context.Context, actor content.DeliveryActor, repositoryID, pointID string,
-) (bool, error) {
-	// A nil resolver is used by legacy unit authorities; the production graph
-	// always installs both the resolver and ownership authority.
+) (managedRecoveryPointProjection, error) {
+	// A nil resolver is used by legacy unit authorities; production installs both.
 	if adapter.composed == nil && adapter.ownership == nil {
-		return false, nil
+		return managedRecoveryPointProjection{}, nil
 	}
 	if adapter.composed == nil || adapter.ownership == nil {
-		return false, managedRecoveryEligibilityUnavailable()
+		return managedRecoveryPointProjection{}, managedRecoveryEligibilityUnavailable()
 	}
 	ids, err := adapter.ownership.AuthorizedPointIDs(ctx, catalog.AuthorizationScope{Role: actor.Role, UserID: actor.UserID}, []string{pointID})
 	if err != nil || len(ids) != 1 || ids[0] != pointID {
-		return false, managedRecoveryEligibilityDependencyError(ctx, err)
+		return managedRecoveryPointProjection{}, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
 	var point struct {
-		ID             string
-		RepositoryID   string
-		ComposedSource bool
+		ID               string
+		RepositoryID     string
+		ComposedSource   bool
+		NamespaceMissing bool
 	}
-	result := adapter.runtime.db.WithContext(ctx).Table("recovery_points").Select("id, repository_id, composed_source").
+	result := adapter.runtime.db.WithContext(ctx).Table("recovery_points").
+		Select("id, repository_id, composed_source, CASE WHEN composed_source = ? AND state = ? AND encrypted_source_namespace = '' THEN TRUE ELSE FALSE END AS namespace_missing", true, "committed").
 		Where("id = ? AND repository_id = ?", pointID, repositoryID).Limit(1).Scan(&point)
 	if result.Error != nil || result.RowsAffected != 1 || point.ID != pointID || point.RepositoryID != repositoryID {
-		return false, managedRecoveryEligibilityUnavailable()
+		return managedRecoveryPointProjection{}, managedRecoveryEligibilityUnavailable()
 	}
-	return point.ComposedSource, nil
+	return managedRecoveryPointProjection{composed: point.ComposedSource, namespaceMissing: point.NamespaceMissing}, nil
 }
 
 func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedPlanSecurity(
 	ctx context.Context, actor content.DeliveryActor, request provider.RsyncComposedSelectionRequest,
-	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool, guidedScanOwnerKey string,
+	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool, guidedScanOwnerKey string, namespaceMissing bool,
 ) (recovery.RecoveryPlanSecurityEvidence, error) {
-	evidence, _, err := adapter.observeComposedSecurity(ctx, actor, request, planItems, maxBytes, requestMissingScans, guidedScanOwnerKey)
+	evidence, _, err := adapter.observeComposedSecurity(ctx, actor, request, planItems, maxBytes, requestMissingScans, guidedScanOwnerKey, namespaceMissing)
 	return evidence, err
 }
 
@@ -844,7 +850,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedEligibi
 		CatalogGenerationID: binding.CatalogGenerationID, SelectionDigest: binding.SelectionDigest,
 		SourceRevisionDigest: binding.SourceRevisionDigest, ManifestDigest: binding.ManifestDigest, AssetRefs: refs,
 	}
-	evidence, private, err := adapter.observeComposedSecurity(ctx, snapshot.actor, request, snapshot.items, snapshot.plan.EstimatedBytes, false, "")
+	evidence, private, err := adapter.observeComposedSecurity(ctx, snapshot.actor, request, snapshot.items, snapshot.plan.EstimatedBytes, false, "", false)
 	if err != nil || evidence.Security.Decision.FindingSetDigest != binding.SecurityFindingSetDigest ||
 		binding.SecurityPolicyRevision != processingSecurityPolicyRevision {
 		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityDependencyError(ctx, err)
@@ -864,7 +870,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedEligibi
 
 func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurity(
 	ctx context.Context, actor content.DeliveryActor, request provider.RsyncComposedSelectionRequest,
-	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool, guidedScanOwnerKey string,
+	planItems []model.BackupAssetRecoveryPlanItem, maxBytes int64, requestMissingScans bool, guidedScanOwnerKey string, namespaceMissing bool,
 ) (recovery.RecoveryPlanSecurityEvidence, *managedComposedSecurityEvidence, error) {
 	entries, err := adapter.composed.ResolveRsyncComposedSelection(ctx, request)
 	if err != nil {
@@ -917,6 +923,9 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 		}
 		scanItems = append(scanItems, planItem)
 		assets = append(assets, asset)
+	}
+	if namespaceMissing {
+		return recovery.RecoveryPlanSecurityEvidence{}, nil, recovery.ErrComposedSourceNamespaceMissing
 	}
 	// Resolve and authorize the entire bounded set before requesting any work.
 	var pending bool

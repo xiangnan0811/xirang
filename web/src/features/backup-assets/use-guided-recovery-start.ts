@@ -98,6 +98,8 @@ export type GuidedStartError =
   | "unavailable"
   | "invalid_response"
   | "verification_incomplete"
+  /** The recovery point was committed without the source proof guided restore requires; terminal for it. */
+  | "source_proof_missing"
   | BackupSensitiveDenial;
 
 export type GuidedStartState =
@@ -154,6 +156,21 @@ interface PlanCache {
   plan: RecoveryPlan | null;
 }
 
+/**
+ * The documented terminal 409 for a recovery point that lacks its capture-time source proof. Only this exact
+ * closed reason qualifies (no params); any other 409 stays a generic conflict.
+ */
+function isSourceProofMissing(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.status !== 409) return false;
+  if (error.httpStatus !== undefined && error.httpStatus !== 409) return false;
+  const reason: unknown = (error.detail as { data?: { reason?: unknown } | null } | null | undefined)?.data?.reason;
+  if (typeof reason !== "object" || reason === null || Array.isArray(reason)) return false;
+  const { code, params, ...rest } = reason as { code?: unknown; params?: unknown };
+  if (code !== "composed_source_namespace_missing" || Object.keys(rest).length > 0) return false;
+  return params === undefined ||
+    (typeof params === "object" && params !== null && !Array.isArray(params) && Object.keys(params).length === 0);
+}
+
 function classify(error: unknown): GuidedStartError {
   const denial = backupSensitiveDenialFromError(error);
   if (denial) return denial;
@@ -161,6 +178,7 @@ function classify(error: unknown): GuidedStartError {
     if (error.status === 400) return "invalid";
     if (error.status === 401 || error.status === 403) return "forbidden";
     if (error.status === 404) return "not_found";
+    if (isSourceProofMissing(error)) return "source_proof_missing";
     if (error.status === 409) return "conflict";
     if (error.status === 429) return "rate_limited";
   }
@@ -394,7 +412,9 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
           }
           preflight = product.value;
         } catch (error) {
-          if (!reused || !(error instanceof ApiError) || (error.status !== 404 && error.status !== 409)) throw error;
+          // A missing source proof is a property of the recovery point: a fresh plan would only fail again.
+          if (!reused || !(error instanceof ApiError) || (error.status !== 404 && error.status !== 409) ||
+            isSourceProofMissing(error)) throw error;
           if (!live()) return;
           cache = { binding, idempotencyKey: newKey("guided-plan"), plan: null };
           planCacheRef.current = cache;
