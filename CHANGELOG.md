@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.78.1](https://github.com/xiangnan0811/xirang/compare/v0.78.0...v0.78.1) (2026-12-10)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复跨节点同路径恢复预检 ([#792](https://github.com/xiangnan0811/xirang/issues/792)) ([a90d875](https://github.com/xiangnan0811/xirang/commit/a90d875e1005f06a7a1b8da0e0c07143f06fc087))
+
 ### 备份与恢复
 
 - 跨节点恢复组合备份时，源与目标文件系统独立即可沿用相同的目录路径。恢复仍会核对实际目标身份，并保护已有目录免被覆盖。
