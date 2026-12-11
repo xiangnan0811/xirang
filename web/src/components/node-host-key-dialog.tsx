@@ -11,9 +11,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { InlineAlert } from "@/components/ui/inline-alert";
 import { toast } from "@/components/ui/toast-sonner";
 import type { NodeHostKeyInfo, NodeHostKeyIssueCode } from "@/types/domain";
+
+const HOST_KEY_UPDATE_HREF = "https://github.com/xiangnan0811/xirang/blob/main/docs/admin/security.md#更新已知主机指纹";
 
 export type NodeHostKeyDialogProps = {
   open: boolean;
@@ -71,17 +72,16 @@ export function NodeHostKeyDialog({
             )}
             <span>{issue ? `${title} — ${issue.nodeName}` : title}</span>
           </DialogTitle>
-          <DialogDescription className={mismatch ? "sr-only" : "text-sm leading-relaxed text-muted-foreground"}>
+          <DialogDescription
+            role={mismatch ? "alert" : undefined}
+            className={mismatch ? "text-sm leading-relaxed text-foreground" : "text-sm leading-relaxed text-muted-foreground"}
+          >
             {mismatch ? t("nodes.hostKeyMismatchWarning") : t("nodes.hostKeyVerifyHint")}
           </DialogDescription>
           <DialogCloseButton />
         </DialogHeader>
 
         <DialogBody className="space-y-3">
-          {mismatch ? (
-            <InlineAlert tone="warning">{t("nodes.hostKeyMismatchWarning")}</InlineAlert>
-          ) : null}
-
           {issue ? (
             <dl className="space-y-3 rounded-lg border border-border bg-secondary/40 p-3">
               <div className="flex items-baseline justify-between gap-3">
@@ -110,6 +110,15 @@ export function NodeHostKeyDialog({
                 </dd>
               </div>
             </dl>
+          ) : null}
+
+          {mismatch && isAdmin ? (
+            <a href={HOST_KEY_UPDATE_HREF} target="_blank" rel="noopener noreferrer" className="text-sm text-primary underline underline-offset-4">
+              {t("nodes.hostKeyUpdateGuide")}
+            </a>
+          ) : null}
+          {mismatch && !isAdmin ? (
+            <p className="text-sm font-medium">{t("nodes.hostKeyMismatchContactAdmin")}</p>
           ) : null}
 
           {canTrust ? (

@@ -949,6 +949,9 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 			verifiedAssets = append(verifiedAssets, asset)
 		}
 		if admissionErr != nil {
+			if errors.Is(admissionErr, recovery.ErrGuidedScanFailed) && ctx.Err() == nil {
+				return recovery.RecoveryPlanSecurityEvidence{}, nil, recovery.ErrGuidedScanFailed
+			}
 			return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, admissionErr)
 		}
 		scanItems, assets = verifiedItems, verifiedAssets

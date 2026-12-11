@@ -15,6 +15,7 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
 
@@ -7165,6 +7166,587 @@ func TestTargetChainAdvanceRejectsIncompleteOrStaleAuthority(t *testing.T) {
 	for index, input := range invalid {
 		if _, err := input.NextRevision(); !errors.Is(err, ErrInvalidTargetChain) {
 			t.Fatalf("invalid target-chain input %d error = %v", index, err)
+		}
+	}
+}
+
+type directLatencyTarget struct {
+	*guidedWorkerTarget
+	beforeWorkspace func(context.Context, TargetWritePermit, CreateOwnedJobDirRequest) error
+}
+
+func (target *directLatencyTarget) CreateOwnedJobDir(ctx context.Context, permit TargetWritePermit, request CreateOwnedJobDirRequest) (OwnedJobDir, error) {
+	if target.beforeWorkspace != nil {
+		if err := target.beforeWorkspace(ctx, permit, request); err != nil {
+			return OwnedJobDir{}, err
+		}
+	}
+	return target.guidedWorkerTarget.CreateOwnedJobDir(ctx, permit, request)
+}
+
+func newDirectLatencyFixture(t *testing.T) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *directLatencyTarget) {
+	return newDirectLatencyFixtureWithOptions(t, 0, false)
+}
+
+func newDirectLatencyFixtureWithOptions(t *testing.T, preflightTTL time.Duration, launch bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *directLatencyTarget) {
+	t.Helper()
+	fixture, request := guidedStartFixture(t)
+	fixture, request, plan := scopedGuidedStartFixtureFromServiceWithCredential(t, fixture, request, preflightTTL > 0)
+	return newDirectLatencyFixtureFromService(t, fixture, request, plan, preflightTTL, launch)
+}
+
+func newDirectLatencyFixtureFromService(t *testing.T, fixture *authorizationReceiptServiceFixture, request GuidedStartRequest, plan model.BackupAssetRecoveryPlan, preflightTTL time.Duration, launch bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *directLatencyTarget) {
+	t.Helper()
+	var preflight model.BackupAssetRecoveryPreflight
+	if err := fixture.db.Where("id = ?", request.PreflightID).Take(&preflight).Error; err != nil {
+		t.Fatal(err)
+	}
+	operations, err := decodeRecoveryOperationRows(preflight.EncryptedOperationRows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range operations {
+		op := &operations[i]
+		if op.Kind != RecoveryOperationCreate || op.Source.AssetRef == nil {
+			t.Fatal("fixture requires create operations")
+		}
+		op.TargetRelativeLocator = guidedPayloadPrefix + op.TargetRelativeLocator
+		op.TargetPathDigest, err = TargetPathDigest(plan.TargetRootID, plan.RootLocatorDigest, op.TargetRelativeLocator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op.SemanticTargetDigest, err = SemanticTargetDigest(TargetModeIsolated, plan.TargetRootID, plan.RootLocatorDigest, op.TargetRelativeLocator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var entry model.CatalogEntry
+		if err := fixture.db.Where("generation_id = ? AND recovery_point_id = ? AND entry_id = ?", plan.CatalogGenerationID, op.Source.AssetRef.RecoveryPointID, op.Source.AssetRef.EntryID).Take(&entry).Error; err != nil {
+			t.Fatal(err)
+		}
+		op.ExpectedPostIdentityDigest = recoveryExecutionPayloadDigest(entry.Size)
+	}
+	products, err := NewOperationProducts(RecoveryOperationProductsInput{TargetMode: TargetModeIsolated, ConflictPolicy: ConflictFailOnConflict, Operations: operations, Limits: RecoveryOperationLimits{MaxRows: len(operations), MaxItems: len(operations), MaxBytes: plan.EstimatedBytes, MaxImpactRows: len(operations)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := encodeRecoveryOperationRows(products.Rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updates := map[string]any{"operation_set_digest": products.OperationSetDigest, "delete_set_digest": products.DeleteSetDigest}
+	if preflightTTL > 0 {
+		fixture.service.writeGrantTTL = 40 * time.Second
+		preflight.ExpiresAt = fixture.now.Add(preflightTTL)
+		updates["preflight_expires_at"] = preflight.ExpiresAt
+	}
+	if err := fixture.db.Model(&model.BackupAssetRecoveryPlan{}).Where("id = ?", plan.ID).Updates(updates).Error; err != nil {
+		t.Fatal(err)
+	}
+	var restoreTrigger func()
+	if fixture.db.Name() == "postgres" {
+		if err := fixture.db.Exec("ALTER TABLE backup_asset_recovery_preflights DISABLE TRIGGER trg_backup_asset_recovery_preflights_immutable").Error; err != nil {
+			t.Fatal(err)
+		}
+		restoreTrigger = func() {
+			if err := fixture.db.Exec("ALTER TABLE backup_asset_recovery_preflights ENABLE TRIGGER trg_backup_asset_recovery_preflights_immutable").Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else {
+		var triggerSQL string
+		if err := fixture.db.Raw("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", "trg_backup_asset_recovery_preflights_immutable").Scan(&triggerSQL).Error; err != nil || triggerSQL == "" {
+			t.Fatal("missing preflight trigger", err)
+		}
+		if err := fixture.db.Exec("DROP TRIGGER trg_backup_asset_recovery_preflights_immutable").Error; err != nil {
+			t.Fatal(err)
+		}
+		restoreTrigger = func() {
+			if err := fixture.db.Exec(triggerSQL).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	preflight.OperationSetDigest, preflight.DeleteSetDigest, preflight.EncryptedOperationRows = products.OperationSetDigest, products.DeleteSetDigest, encoded
+	if err := fixture.db.Save(&preflight).Error; err != nil {
+		t.Fatal(err)
+	}
+	restoreTrigger()
+	if !launch {
+		request.LaunchManifestDigest = ""
+	}
+	digest, err := fixture.service.GuidedStartIntentDigest(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var user model.User
+	if err := fixture.db.Where("id = ?", request.RequesterID).Take(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	request.Proof, _, err = request.JWTManager.GenerateBoundStepUpToken(user, request.Session.JTI, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := fixture.service.StartGuidedRecovery(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator := newRecoveryWorkerCoordinator(t, fixture)
+	claim, found, err := coordinator.ClaimNext(context.Background(), "direct-latency-worker")
+	if err != nil || !found || claim.JobID != started.JobID {
+		t.Fatalf("claim: found=%t err=%v", found, err)
+	}
+	source := newRecoveryRepositoryContractSource(t, fixture.db, claim.JobID)
+	base := &recoveryExecutionTargetFake{db: fixture.db, now: func() time.Time { return fixture.now }}
+	target := &directLatencyTarget{guidedWorkerTarget: &guidedWorkerTarget{base}}
+	coordinator.target = target
+	coordinator.guidedDelivery = &guidedWorkerPort{t: t, fixture: fixture, source: source, claim: claim}
+	return fixture, coordinator, claim, source, target
+}
+
+func assertGuidedDeadlineEligibility(t *testing.T, fixture *authorizationReceiptServiceFixture, claim RecoveryWorkerClaim, job model.BackupAssetRecoveryJob) {
+	t.Helper()
+	ctx := context.Background()
+	originalNow := fixture.now
+	defer func() { fixture.now = originalNow }()
+	fixture.now = job.PreflightExpiresAt
+	var plan model.BackupAssetRecoveryPlan
+	var preflight model.BackupAssetRecoveryPreflight
+	if err := fixture.db.Where("id = ?", job.PlanID).Take(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Where("id = ?", job.PreflightID).Take(&preflight).Error; err != nil {
+		t.Fatal(err)
+	}
+	intent := recoveryAuthorityTargetIntent{phase: recoveryAuthorityTargetFreshFirstWrite}
+	expectation, err := captureRecoveryAuthorityTarget(ctx, fixture.db, claim, intent, fixture.now)
+	if err != nil {
+		t.Fatalf("capture post-preflight authority: %v", err)
+	}
+	binding := recoveryAuthorityBinding(AuthorizationReceiptExecute, backupasset.ProviderRestic, plan, preflight)
+	binding.targetExpectation = expectation
+	var root RecoveryEligibilityTargetRootSnapshot
+	if err := fixture.db.Transaction(func(tx *gorm.DB) error {
+		var scoped bool
+		var err error
+		root, scoped, err = captureGuidedEligibilityRootTx(ctx, tx, binding, fixture.now)
+		if err == nil && !scoped {
+			return ErrRecoveryTargetChanged
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("capture guided eligibility root: %v", err)
+	}
+	request := RecoveryEligibilityTargetObservationRequest{Binding: binding, TargetRoot: root,
+		Purpose: TargetPurposePreflight, RequiredBytes: binding.RequiredBytes, RequiredInodes: binding.RequiredInodes}
+	planSource := &recoveryEligibilityTargetGORMPlanSource{db: fixture.db, now: func() time.Time { return fixture.now }}
+	snapshot, err := planSource.ResolveRecoveryEligibilityTargetPlan(ctx, request)
+	if err != nil || snapshot.guided == nil || !snapshot.expiresAt.Equal(claim.AbsoluteDeadline) {
+		t.Fatalf("resolve extended target plan: deadline=%v err=%v", snapshot.expiresAt, err)
+	}
+	probeCalls := 0
+	probe := func(context.Context, guidedCredentialCandidate, string, string) (guidedDirectObservation, error) {
+		probeCalls++
+		return guidedDirectObservation{identity: recoverytarget.Identity{Device: 9, Inode: 10, MountID: 11},
+			filesystemID: 9, authenticatedNodeIdentity: strings.Repeat("f", 64), freeBytes: 1 << 30, freeInodes: 1 << 20}, nil
+	}
+	observer := newRecoveryEligibilityTargetObserverForTest(recoveryEligibilityTargetObserverDependencies{
+		Now: func() time.Time { return fixture.now }, Plans: planSource,
+		Sessions: &recoveryEligibilityTargetSessionOpenerFake{}, GuidedProbe: probe,
+	})
+	observation, err := observer.ObserveRecoveryEligibilityTarget(ctx, request)
+	if err != nil || !observation.ExpiresAt.Equal(claim.AbsoluteDeadline) {
+		t.Fatalf("extended observation ceiling=%v deadline=%v err=%v", observation.ExpiresAt, claim.AbsoluteDeadline, err)
+	}
+	for _, changed := range []recoveryAuthorityTargetExpectation{
+		func() recoveryAuthorityTargetExpectation {
+			value := expectation
+			value.sourceFenceDigest = strings.Repeat("9", 64)
+			return value
+		}(),
+		func() recoveryAuthorityTargetExpectation {
+			value := expectation
+			value.absoluteDeadline = value.absoluteDeadline.Add(time.Microsecond)
+			return value
+		}(),
+	} {
+		bad := request
+		bad.Binding.targetExpectation = changed
+		if _, err := planSource.ResolveRecoveryEligibilityTargetPlan(ctx, bad); err == nil {
+			t.Fatal("target plan accepted a changed authority tuple")
+		}
+		if _, err := observer.ObserveRecoveryEligibilityTarget(ctx, bad); err == nil {
+			t.Fatal("target observation accepted a changed authority tuple")
+		}
+	}
+	fixture.now = claim.AbsoluteDeadline
+	if _, err := planSource.ResolveRecoveryEligibilityTargetPlan(ctx, request); err == nil {
+		t.Fatal("target plan accepted the exact deadline")
+	}
+	if _, err := observer.ObserveRecoveryEligibilityTarget(ctx, request); err == nil {
+		t.Fatal("target observation accepted the exact deadline")
+	}
+	if probeCalls != 1 {
+		t.Fatalf("invalid authority reached target probe %d times", probeCalls-1)
+	}
+}
+
+type directDeadlineFixtureFactory func(*testing.T, bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *directLatencyTarget)
+
+func TestGuidedDirectExecutionCrossesPreflightExpiry(t *testing.T) {
+	testGuidedDirectExecutionCrossesPreflightExpiry(t, func(t *testing.T, launch bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *directLatencyTarget) {
+		return newDirectLatencyFixtureWithOptions(t, 20*time.Second, launch)
+	})
+}
+
+func TestGuidedDirectExecutionCrossesPreflightExpiryPostgres(t *testing.T) {
+	testGuidedDirectExecutionCrossesPreflightExpiry(t, func(t *testing.T, launch bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *directLatencyTarget) {
+		base := newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCount(t, AuthorizationReceiptWriteAuthorize, false, false, 0)
+		// Exercise Go nanoseconds across PostgreSQL's microsecond precision.
+		base.advanceTo(base.now.Truncate(time.Microsecond).Add(time.Microsecond + 123*time.Nanosecond))
+		base, request := guidedStartFixtureFromService(t, base)
+		base, request, plan := scopedGuidedStartFixtureFromServiceWithCredential(t, base, request, true)
+		return newDirectLatencyFixtureFromService(t, base, request, plan, 20*time.Second, launch)
+	})
+}
+
+func testGuidedDirectExecutionCrossesPreflightExpiry(t *testing.T, newFixture directDeadlineFixtureFactory) {
+	for _, stage := range []string{"before_first_write", "during_first_write"} {
+		for _, launch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/launch=%t", stage, launch), func(t *testing.T) {
+				fixture, coordinator, claim, source, target := newFixture(t, launch)
+				var job model.BackupAssetRecoveryJob
+				if err := fixture.db.Where("id = ?", claim.JobID).Take(&job).Error; err != nil {
+					t.Fatal(err)
+				}
+				if !claim.AbsoluteDeadline.After(job.PreflightExpiresAt) {
+					t.Fatal("guided deadline was capped by preflight")
+				}
+				var grant model.BackupAssetRecoveryGrant
+				var lease model.RecoveryPointLease
+				if err := fixture.db.Where("id = ?", job.AuthorityGrantID).Take(&grant).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := fixture.db.Where("id = ?", claim.SourceFence.LeaseID).Take(&lease).Error; err != nil {
+					t.Fatal(err)
+				}
+				if grant.ConsumedAt == nil || !grant.ConsumedAt.Equal(job.AuthorityConsumedAt) ||
+					!grant.ConsumedAt.Equal(job.CreatedAt) || !claim.AbsoluteDeadline.Equal(lease.AbsoluteDeadline) ||
+					!claim.AbsoluteDeadline.Equal(grant.ExpiresAt) {
+					t.Fatal("persisted deadline or consumed grant lost its exact binding")
+				}
+				assertGuidedDeadlineEligibility(t, fixture, claim, job)
+				if stage == "during_first_write" {
+					fixture.now = job.PreflightExpiresAt.Add(-time.Second)
+					target.beforeWorkspace = func(_ context.Context, _ TargetWritePermit, _ CreateOwnedJobDirRequest) error {
+						fixture.now = job.PreflightExpiresAt
+						return nil
+					}
+				} else {
+					fixture.now = job.PreflightExpiresAt
+				}
+				intent := recoveryAuthorityTargetIntent{phase: recoveryAuthorityTargetFreshFirstWrite}
+				captured, err := captureRecoveryAuthorityTarget(context.Background(), fixture.db, claim, intent, fixture.now)
+				if err != nil || !captured.absoluteDeadline.Equal(claim.AbsoluteDeadline) {
+					t.Fatalf("capture extended durable authority: %v", err)
+				}
+				mismatch := claim
+				mismatch.AbsoluteDeadline = mismatch.AbsoluteDeadline.Add(-time.Microsecond)
+				if _, err := captureRecoveryAuthorityTarget(context.Background(), fixture.db, mismatch, intent, fixture.now); err == nil {
+					t.Fatal("recapture accepted a mismatched deadline")
+				}
+				if _, err := captureRecoveryAuthorityTarget(context.Background(), fixture.db, claim, intent, claim.AbsoluteDeadline); err == nil {
+					t.Fatal("recapture accepted the exact deadline")
+				}
+				if err := coordinator.ExecuteClaim(context.Background(), claim, source, ""); err != nil {
+					t.Fatalf("execute after preflight expiry: %v", err)
+				}
+				var delivery model.BackupAssetRecoveryDelivery
+				if err := fixture.db.Where("job_id = ?", job.ID).Take(&delivery).Error; err != nil {
+					t.Fatal(err)
+				}
+				port := coordinator.guidedDelivery.(*guidedWorkerPort)
+				if len(target.writes) == 0 || delivery.Phase != "succeeded" || delivery.PublishedAt == nil || port.publishEffects != 1 ||
+					(launch && port.startDispatches != 1) {
+					t.Fatalf("writes=%d phase=%s publication=%v launches=%d", len(target.writes), delivery.Phase, delivery.PublishedAt, port.startDispatches)
+				}
+			})
+		}
+	}
+}
+
+func TestGuidedDirectExtendedDeadlineRejectsMismatchedClaimAndExpiry(t *testing.T) {
+	fixture, coordinator, claim, _, _ := newDirectLatencyFixtureWithOptions(t, 20*time.Second, false)
+	var job model.BackupAssetRecoveryJob
+	if err := fixture.db.Where("id = ?", claim.JobID).Take(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	fixture.now = job.PreflightExpiresAt
+	changed := claim
+	changed.AbsoluteDeadline = claim.AbsoluteDeadline.Add(-time.Second)
+	if _, err := coordinator.PrepareFirstWrite(context.Background(), changed); err == nil {
+		t.Fatal("accepted a claim with a different stored deadline")
+	}
+	fixture.now = claim.AbsoluteDeadline
+	if _, err := coordinator.PrepareFirstWrite(context.Background(), claim); err == nil {
+		t.Fatal("accepted a claim at the exact deadline")
+	}
+}
+
+func TestGuidedDirectPermitSurvivesRenewalDuringWorkspaceWriteAndVerify(t *testing.T) {
+	for _, stage := range []string{"workspace", "write", "verify"} {
+		t.Run(stage, func(t *testing.T) {
+			fixture, coordinator, claim, source, target := newDirectLatencyFixture(t)
+			renew := func(ctx context.Context) {
+				fixture.now = claim.LeaseExpiresAt.Add(-30 * time.Second)
+				renewed, err := coordinator.Heartbeat(ctx, claim)
+				if err != nil || !renewed.LeaseExpiresAt.After(claim.LeaseExpiresAt) {
+					t.Fatalf("heartbeat: renewed=%+v err=%v", renewed, err)
+				}
+				fixture.now = claim.LeaseExpiresAt.Add(time.Second)
+			}
+			switch stage {
+			case "workspace":
+				target.beforeWorkspace = func(ctx context.Context, permit TargetWritePermit, request CreateOwnedJobDirRequest) error {
+					if !permit.permit.ExpiresAt.Equal(claim.AbsoluteDeadline) {
+						t.Fatal("workspace permit does not use durable deadline")
+					}
+					renew(ctx)
+					return permit.ValidateOwnedJobDirRequestAt(fixture.now, request)
+				}
+			case "write":
+				target.afterWrite = func(call int) {
+					if call == 1 {
+						renew(context.Background())
+					}
+				}
+			case "verify":
+				target.afterVerify = func(call int) {
+					if call == 1 {
+						renew(context.Background())
+					}
+				}
+			}
+			if err := coordinator.ExecuteClaim(context.Background(), claim, source, ""); err != nil {
+				t.Fatalf("execute after renewal: %v", err)
+			}
+			if len(target.writes) == 0 || !target.writes[0].permit.permit.ExpiresAt.Equal(claim.AbsoluteDeadline) ||
+				len(target.verifyPermits) == 0 || !target.verifyPermits[0].permit.ExpiresAt.Equal(claim.AbsoluteDeadline) {
+				t.Fatal("direct create and verification did not share durable deadline")
+			}
+		})
+	}
+}
+
+func TestGuidedDirectPermitRejectsLostFenceAndAbsoluteDeadline(t *testing.T) {
+	for _, stage := range []string{"workspace", "write", "verify", "deadline"} {
+		t.Run(stage, func(t *testing.T) {
+			fixture, coordinator, claim, source, target := newDirectLatencyFixture(t)
+			expire := func() { fixture.now = claim.LeaseExpiresAt }
+			switch stage {
+			case "workspace":
+				target.beforeWorkspace = func(_ context.Context, permit TargetWritePermit, request CreateOwnedJobDirRequest) error {
+					expire()
+					return permit.ValidateOwnedJobDirRequestAt(fixture.now, request)
+				}
+			case "write":
+				target.afterWrite = func(call int) {
+					if call == 1 {
+						expire()
+					}
+				}
+			case "verify":
+				target.afterVerify = func(call int) {
+					if call == 1 {
+						expire()
+					}
+				}
+			case "deadline":
+				target.afterVerify = func(call int) {
+					if call != 1 {
+						return
+					}
+					for fixture.now.Add(9 * time.Minute).Before(claim.AbsoluteDeadline) {
+						fixture.now = fixture.now.Add(9 * time.Minute)
+						if _, err := coordinator.Heartbeat(context.Background(), claim); err != nil {
+							t.Fatalf("heartbeat approaching deadline: %v", err)
+						}
+					}
+					fixture.now = claim.AbsoluteDeadline.Add(-time.Second)
+					write := target.writes[0]
+					if err := write.permit.ValidateObjectAt(fixture.now, write.request.Object); err != nil {
+						t.Fatalf("renewed write permit before deadline: %v", err)
+					}
+					fixture.now = claim.AbsoluteDeadline
+				}
+			}
+			if err := coordinator.ExecuteClaim(context.Background(), claim, source, ""); err == nil {
+				t.Fatal("execution succeeded without live authority")
+			}
+			var count int64
+			if err := fixture.db.Model(&model.BackupAssetRecoveryCheckpoint{}).Where("job_id = ? AND phase = ?", claim.JobID, CheckpointPhaseOperation).Count(&count).Error; err != nil || count != 0 {
+				t.Fatalf("operation checkpoints=%d err=%v", count, err)
+			}
+		})
+	}
+}
+
+func TestGuidedDirectFirstWriteRejectsAlteredClaimAuthority(t *testing.T) {
+	for _, alteration := range []string{"deadline", "source_fence"} {
+		t.Run(alteration, func(t *testing.T) {
+			_, coordinator, claim, _, target := newDirectLatencyFixture(t)
+			forged := claim
+			if alteration == "deadline" {
+				forged.AbsoluteDeadline = forged.AbsoluteDeadline.Add(time.Minute)
+			} else {
+				forged.SourceFence.FenceToken = strings.Repeat("f", len(forged.SourceFence.FenceToken))
+			}
+			if _, err := coordinator.PrepareFirstWrite(context.Background(), forged); err == nil {
+				t.Fatal("altered claim acquired first-write authority")
+			}
+			if len(target.workspaceCalls) != 0 {
+				t.Fatal("altered claim reached workspace creation")
+			}
+		})
+	}
+}
+
+// The durable claim and item path come from the ordinary direct fixture; the
+// structural item proof exercises the composed target boundary without a
+// separate repository manifest fixture.
+type directStructuralLatencyTarget struct {
+	*directLatencyTarget
+	afterCreate func()
+	afterVerify func()
+	verifyCalls int
+}
+
+func (target *directStructuralLatencyTarget) createStructural(permit TargetWritePermit, object TargetObjectRef, expectation TargetStructuralExpectation) (TargetWriteResult, error) {
+	authority, err := recoveryStructuralWriteAuthority(permit, object, expectation, target.now())
+	if err != nil {
+		return TargetWriteResult{}, err
+	}
+	if target.afterCreate != nil {
+		target.afterCreate()
+	}
+	current, err := recoveryStructuralWriteAuthority(permit, object, expectation, target.now())
+	if err != nil || current != authority {
+		return TargetWriteResult{}, ErrInvalidTargetPermit
+	}
+	return TargetWriteResult{IdentityDigest: recoveryStructuralIdentityDigest(expectation.Kind, expectation.LinkTarget), TargetRevision: "structural-revision"}, nil
+}
+
+func (target *directStructuralLatencyTarget) CreateStructuralDirectory(_ context.Context, permit TargetWritePermit, request CreateTargetDirectoryRequest) (TargetWriteResult, error) {
+	return target.createStructural(permit, request.Object, TargetStructuralExpectation{Kind: TargetEntryDirectory})
+}
+
+func (target *directStructuralLatencyTarget) CreateSymlink(_ context.Context, permit TargetWritePermit, request CreateTargetSymlinkRequest) (TargetWriteResult, error) {
+	return target.createStructural(permit, request.Object, TargetStructuralExpectation{Kind: TargetEntrySymlink, LinkTarget: request.LinkTarget})
+}
+
+func (target *directStructuralLatencyTarget) VerifyStructural(_ context.Context, permit TargetVerifyPermit, object TargetObjectRef, expectation TargetStructuralExpectation) (TargetVerifyObservation, error) {
+	if permit.ValidateObjectAt(target.now(), object) != nil || permit.permit.proof == nil ||
+		permit.permit.proof.structuralKind != expectation.Kind || permit.permit.proof.structuralLinkTarget != expectation.LinkTarget {
+		return TargetVerifyObservation{}, ErrInvalidTargetPermit
+	}
+	target.verifyCalls++
+	if target.afterVerify != nil {
+		target.afterVerify()
+	}
+	return TargetVerifyObservation{Kind: TargetPresencePresent, Present: &PresentObservation{
+		IdentityDigest: recoveryStructuralIdentityDigest(expectation.Kind, expectation.LinkTarget),
+	}, ObservedRevision: "structural-revision"}, nil
+}
+
+func TestGuidedDirectStructuralPermitTracksRenewalAndLoss(t *testing.T) {
+	for _, kind := range []TargetEntryKind{TargetEntryDirectory, TargetEntrySymlink} {
+		for _, stage := range []string{"create_renewed", "verify_renewed", "create_lost", "verify_lost", "verify_deadline"} {
+			t.Run(string(kind)+"/"+stage, func(t *testing.T) {
+				fixture, coordinator, claim, _, direct := newDirectLatencyFixture(t)
+				base, err := coordinator.PrepareFirstWrite(context.Background(), claim)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var item model.BackupAssetRecoveryJobItem
+				if err := fixture.db.Where("job_id = ?", claim.JobID).Order("ordinal ASC").First(&item).Error; err != nil {
+					t.Fatal(err)
+				}
+				handoff, err := coordinator.loadOrdinaryOperationHandoff(context.Background(), claim, item.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				revision := handoff.job.TargetChainRevision
+				// Refresh under real locked source/node/attempt and checkpoint facts.
+				handoff.composed = true
+				handoff.operation.DisplayClass = RecoveryDisplayClassDirectory
+				if kind == TargetEntrySymlink {
+					handoff.operation.DisplayClass = RecoveryDisplayClassLink
+				}
+				base, err = coordinator.refreshOrdinaryMutationPermit(context.Background(), claim, base, handoff, revision)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !base.permit.ExpiresAt.Equal(claim.AbsoluteDeadline) {
+					t.Fatal("structural permit does not use durable deadline")
+				}
+				// The regular fixture supplies the durable item path and fence; seal a
+				// structural proof for that path to exercise both typed callbacks.
+				original := handoff
+				original.composed = false
+				original.operation.DisplayClass = RecoveryDisplayClassRegular
+				writePermit, err := coordinator.ordinaryItemWritePermit(claim, base, original, revision)
+				if err != nil {
+					t.Fatal(err)
+				}
+				expectation := TargetStructuralExpectation{Kind: kind}
+				if kind == TargetEntrySymlink {
+					expectation.LinkTarget = "sibling"
+				}
+				digest := recoveryStructuralIdentityDigest(kind, expectation.LinkTarget)
+				proof := *writePermit.itemProof
+				proof.structuralKind, proof.structuralLinkTarget, proof.composed = kind, expectation.LinkTarget, true
+				proof.expectedDigest, proof.expectedBytes = digest, 0
+				writePermit = issueTargetItemWritePermit(writePermit, proof)
+				if writePermit.itemProof == nil {
+					t.Fatal("structural proof rejected")
+				}
+				handoff.expectation = TargetVerifyExpectation{Kind: TargetPresencePresent, Present: &PresentExpectation{IdentityDigest: digest, Bytes: 0}}
+				execution := ordinaryOperationExecution{handoff: handoff, structural: expectation, hasEntry: true,
+					entry: provider.RestoreEntry{ExpectedDigest: digest}}
+				target := &directStructuralLatencyTarget{directLatencyTarget: direct}
+				coordinator.target = target
+				advance := func() {
+					if strings.HasSuffix(stage, "renewed") {
+						fixture.now = claim.LeaseExpiresAt.Add(-30 * time.Second)
+						if _, err := coordinator.Heartbeat(context.Background(), claim); err != nil {
+							t.Fatal(err)
+						}
+						fixture.now = claim.LeaseExpiresAt.Add(time.Second)
+					} else if stage == "verify_deadline" {
+						for fixture.now.Add(9 * time.Minute).Before(claim.AbsoluteDeadline) {
+							fixture.now = fixture.now.Add(9 * time.Minute)
+							if _, err := coordinator.Heartbeat(context.Background(), claim); err != nil {
+								t.Fatal(err)
+							}
+						}
+						fixture.now = claim.AbsoluteDeadline
+					} else {
+						fixture.now = claim.LeaseExpiresAt
+					}
+				}
+				if strings.HasPrefix(stage, "create") {
+					target.afterCreate = advance
+				} else {
+					target.afterVerify = advance
+				}
+				_, err = coordinator.executeOrdinaryOperation(context.Background(), claim, nil, execution, writePermit, base, revision, "", nil, provider.RsyncBoundRemoteTarget{})
+				if strings.HasSuffix(stage, "renewed") {
+					if err != nil || target.verifyCalls != 1 {
+						t.Fatalf("renewed structural operation err=%v verifies=%d", err, target.verifyCalls)
+					}
+				} else if err == nil {
+					t.Fatal("structural operation accepted lost authority")
+				}
+			})
 		}
 	}
 }

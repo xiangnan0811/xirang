@@ -19,6 +19,7 @@ import (
 	"xirang/backend/internal/backupasset/processing"
 	"xirang/backend/internal/backupasset/processing/capabilityspec"
 	processingupdater "xirang/backend/internal/backupasset/processing/updater"
+	"xirang/backend/internal/backupasset/recovery"
 	"xirang/backend/internal/backupasset/search"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/settings"
@@ -291,10 +292,10 @@ func (runtime *managedProcessingRuntime) Startup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return runtime.startupWithConfig(ctx, config)
+	return runtime.startupWithConfig(ctx, config, config)
 }
 
-func (runtime *managedProcessingRuntime) startupWithConfig(ctx context.Context, config backupasset.ProcessingConfig) error {
+func (runtime *managedProcessingRuntime) startupWithConfig(ctx context.Context, config, committed backupasset.ProcessingConfig) error {
 	runtime.mu.Lock()
 	runtime.config = config
 	runtime.mu.Unlock()
@@ -313,7 +314,7 @@ func (runtime *managedProcessingRuntime) startupWithConfig(ctx context.Context, 
 		runtime.ready.Store(false)
 		return err
 	}
-	if err := runtime.reconcileExpiredAttempts(ctx); err != nil {
+	if err := runtime.reconcileExpiredAttemptsWithConfig(ctx, &committed); err != nil {
 		runtime.ready.Store(false)
 		return err
 	}
@@ -336,11 +337,11 @@ func (runtime *managedProcessingRuntime) recoverySecurityReady() bool {
 		(runtime.bundledProcessingFingerprint == "" || runtime.bundledScanner.Load())
 }
 
-func (runtime *managedProcessingRuntime) prepareBundled(ctx context.Context, config backupasset.ProcessingConfig) error {
+func (runtime *managedProcessingRuntime) prepareBundled(ctx context.Context, config, committed backupasset.ProcessingConfig) error {
 	if runtime == nil || runtime.bundledProcessingFingerprint == "" || !config.Enabled {
 		return nil
 	}
-	if err := runtime.startupWithConfig(ctx, config); err != nil {
+	if err := runtime.startupWithConfig(ctx, config, committed); err != nil {
 		return err
 	}
 	if runtime.bundledStart == nil {
@@ -426,6 +427,7 @@ func (runtime *managedProcessingRuntime) buildControlPlane(
 		QueueMax: config.QueueMax, InteractiveReservedSlots: config.InteractiveSlots,
 		BackgroundSlots: config.BackgroundSlots, PullLease: config.PullLease,
 		AttemptTimeout: config.AttemptTimeout, RetryMax: config.RetryMax,
+		RetryScheduleSource: runtime.processingRetrySchedule,
 		BackfillPolicySource: func(ctx context.Context, tx *gorm.DB) (processing.BackfillPolicy, error) {
 			backfill, err := runtime.foundation.ProcessingBackfillConfigTx(ctx, tx)
 			if err != nil {
@@ -461,6 +463,11 @@ func (runtime *managedProcessingRuntime) buildControlPlane(
 		return nil, nil, nil, err
 	}
 	return coordinator, capabilityService, coverageService, nil
+}
+
+func (runtime *managedProcessingRuntime) processingRetrySchedule() (time.Duration, time.Duration, error) {
+	current, err := runtime.foundation.ProcessingConfig()
+	return current.RetryBase, current.RetryMaxDelay, err
 }
 
 func processingBackfillPolicy(config backupasset.ProcessingBackfillConfig) processing.BackfillPolicy {
@@ -775,6 +782,8 @@ func (runtime *managedProcessingRuntime) guidedMalwareAdmission(ctx context.Cont
 	case processing.ProcessingSucceeded:
 		_, err = runtime.recoverySecurityObservation(ctx, asset)
 		return false, err
+	case processing.ProcessingFailed:
+		return false, recovery.ErrGuidedScanFailed
 	default:
 		return false, managedRecoveryEligibilityUnavailable()
 	}
@@ -995,7 +1004,7 @@ func (runtime *managedProcessingRuntime) initialize(ctx context.Context, config 
 	}
 	sink.SetMetrics(runtime.metrics)
 	reconciler, err := processing.NewReconciler(coordinator, grants, runtime.now, processing.ReconcilerConfig{
-		BatchSize: config.DerivedStore.ReconcileBatchSize, RetryBase: config.RetryBase,
+		BatchSize: config.DerivedStore.ReconcileBatchSize, RetryBase: config.RetryBase, RetryMaxDelay: config.RetryMaxDelay,
 	})
 	if err != nil {
 		return err
@@ -2211,13 +2220,23 @@ func (runtime *managedProcessingRuntime) reconcile(ctx context.Context) error {
 }
 
 func (runtime *managedProcessingRuntime) reconcileExpiredAttempts(ctx context.Context) error {
+	return runtime.reconcileExpiredAttemptsWithConfig(ctx, nil)
+}
+
+func (runtime *managedProcessingRuntime) reconcileExpiredAttemptsWithConfig(ctx context.Context, config *backupasset.ProcessingConfig) error {
 	runtime.mu.RLock()
 	reconciler := runtime.reconciler
 	runtime.mu.RUnlock()
 	if reconciler == nil {
 		return nil
 	}
-	result, err := reconciler.Reconcile(ctx)
+	var result processing.ReconcileResult
+	var err error
+	if config == nil {
+		result, err = reconciler.Reconcile(ctx)
+	} else {
+		result, err = reconciler.ReconcileWithRetrySchedule(ctx, config.RetryBase, config.RetryMaxDelay)
+	}
 	for range result.ExpiredAttempts {
 		runtime.metrics.ObserveLeaseLoss()
 	}
@@ -2475,6 +2494,7 @@ func (runtime *managedProcessingRuntime) Shutdown(ctx context.Context) error {
 	protocol := runtime.workerProtocol
 	reconciler := runtime.reconciler
 	derivedReconciler := runtime.derivedReconciler
+	config := runtime.config
 	runtime.mu.Unlock()
 	var shutdownErrors []error
 	if cancel != nil {
@@ -2493,7 +2513,10 @@ func (runtime *managedProcessingRuntime) Shutdown(ctx context.Context) error {
 		}
 	}
 	if reconciler != nil {
-		if _, err := reconciler.Shutdown(ctx); err != nil {
+		committed, err := runtime.committedProcessingConfig(ctx, config)
+		if err != nil {
+			shutdownErrors = append(shutdownErrors, err)
+		} else if _, err := reconciler.ShutdownWithRetrySchedule(ctx, committed.RetryBase, committed.RetryMaxDelay); err != nil {
 			shutdownErrors = append(shutdownErrors, err)
 		}
 	}
@@ -2503,6 +2526,28 @@ func (runtime *managedProcessingRuntime) Shutdown(ctx context.Context) error {
 		}
 	}
 	return errors.Join(shutdownErrors...)
+}
+
+// Resolve committed settings in the caller's transaction without reentering
+// the settings mutation gate, which may already be held during shutdown.
+func (runtime *managedProcessingRuntime) committedProcessingConfig(ctx context.Context, fallback backupasset.ProcessingConfig) (backupasset.ProcessingConfig, error) {
+	if runtime.settings == nil {
+		return fallback, nil
+	}
+	var config backupasset.ProcessingConfig
+	err := runtime.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		values, err := runtime.settings.BackupAssetSettingsSnapshotTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		bundle, err := backupasset.FoundationTransitionConfigFromValues(values)
+		if err != nil {
+			return err
+		}
+		config = bundle.Processing
+		return nil
+	})
+	return config, err
 }
 
 func cloneProcessingTime(value *time.Time) *time.Time {

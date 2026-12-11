@@ -347,7 +347,7 @@ func TestManagedRecoveryAuthorizationFacadeOffersExactDeleteHandoffOnFreshAndRep
 		PlanID: request.PlanID, JobID: request.JobID, AttemptID: request.AttemptID,
 		GrantID: strings.Repeat("3", 32), PlanTransitionRevision: request.ExpectedPlanRevision,
 	}
-	worker.recordDeleteAuthorizationPause(managedRecoveryDeleteAuthorizationPause{
+	worker.recordDeleteAuthorizationPause(claim, managedRecoveryDeleteAuthorizationPause{
 		JobID: request.JobID, PlanID: request.PlanID, CheckpointID: request.CheckpointID,
 		AttemptID: request.AttemptID, ExpectedPlanRevision: request.ExpectedPlanRevision,
 	})
@@ -5860,8 +5860,8 @@ func (fake *recoveryHeartbeatCoordinatorFake) Heartbeat(
 	return fake.heartbeatResult, fake.heartbeatErr
 }
 
-func (fake *recoveryHeartbeatCoordinatorFake) CancelJob(_ context.Context, jobID string) error {
-	fake.fenced <- jobID
+func (fake *recoveryHeartbeatCoordinatorFake) CancelClaim(_ context.Context, claim recovery.RecoveryWorkerClaim) error {
+	fake.fenced <- claim.JobID
 	return nil
 }
 
@@ -6003,7 +6003,9 @@ func (*managedRecoveryConcurrentCoordinator) Heartbeat(
 	return managedRecoveryHeartbeatForTest(claim)
 }
 
-func (*managedRecoveryConcurrentCoordinator) CancelJob(context.Context, string) error { return nil }
+func (*managedRecoveryConcurrentCoordinator) CancelClaim(context.Context, recovery.RecoveryWorkerClaim) error {
+	return nil
+}
 
 func (coordinator *managedRecoveryConcurrentCoordinator) ExecuteResolvedClaim(
 	ctx context.Context,
@@ -6088,7 +6090,7 @@ func (*managedRecoveryLostFenceCoordinator) TakeoverExpired(
 	return recovery.RecoveryWorkerClaim{}, false, nil
 }
 
-func (*managedRecoveryLostFenceCoordinator) CancelJob(context.Context, string) error {
+func (*managedRecoveryLostFenceCoordinator) CancelClaim(context.Context, recovery.RecoveryWorkerClaim) error {
 	return recovery.ErrRecoveryWorkerFenceLost
 }
 
@@ -6138,7 +6140,7 @@ func (coordinator *managedRecoveryCompletedContextCoordinator) ExecuteResolvedCl
 	return context.Canceled
 }
 
-func (coordinator *managedRecoveryCompletedContextCoordinator) CancelJob(context.Context, string) error {
+func (coordinator *managedRecoveryCompletedContextCoordinator) CancelClaim(context.Context, recovery.RecoveryWorkerClaim) error {
 	coordinator.fenceCalls.Add(1)
 	return nil
 }
@@ -6190,8 +6192,8 @@ func (coordinator *managedRecoveryShutdownErrorCoordinator) ExecuteResolvedClaim
 	return recovery.ErrRecoveryWorkerUnavailable
 }
 
-func (coordinator *managedRecoveryShutdownErrorCoordinator) CancelJob(_ context.Context, jobID string) error {
-	coordinator.fenced <- jobID
+func (coordinator *managedRecoveryShutdownErrorCoordinator) CancelClaim(_ context.Context, claim recovery.RecoveryWorkerClaim) error {
+	coordinator.fenced <- claim.JobID
 	return nil
 }
 
@@ -6226,7 +6228,7 @@ func newManagedRecoveryFencingCoordinator(total int) *managedRecoveryFencingCoor
 	}
 }
 
-func (coordinator *managedRecoveryFencingCoordinator) CancelJob(ctx context.Context, jobID string) error {
+func (coordinator *managedRecoveryFencingCoordinator) CancelClaim(ctx context.Context, claim recovery.RecoveryWorkerClaim) error {
 	if coordinator.active.Load() != 0 {
 		return errors.New("Recovery claim fenced before execution joined")
 	}
@@ -6235,7 +6237,7 @@ func (coordinator *managedRecoveryFencingCoordinator) CancelJob(ctx context.Cont
 	}
 	coordinator.mu.Lock()
 	defer coordinator.mu.Unlock()
-	coordinator.fenced = append(coordinator.fenced, jobID)
+	coordinator.fenced = append(coordinator.fenced, claim.JobID)
 	return nil
 }
 
@@ -6274,7 +6276,9 @@ func (*managedRecoveryRetryCoordinator) Heartbeat(
 	return managedRecoveryHeartbeatForTest(claim)
 }
 
-func (*managedRecoveryRetryCoordinator) CancelJob(context.Context, string) error { return nil }
+func (*managedRecoveryRetryCoordinator) CancelClaim(context.Context, recovery.RecoveryWorkerClaim) error {
+	return nil
+}
 
 func (coordinator *managedRecoveryRetryResetCoordinator) ClaimNext(
 	context.Context,
@@ -6308,7 +6312,9 @@ func (*managedRecoveryRetryResetCoordinator) Heartbeat(
 	return managedRecoveryHeartbeatForTest(claim)
 }
 
-func (*managedRecoveryRetryResetCoordinator) CancelJob(context.Context, string) error { return nil }
+func (*managedRecoveryRetryResetCoordinator) CancelClaim(context.Context, recovery.RecoveryWorkerClaim) error {
+	return nil
+}
 
 func waitManagedRecoveryWorkerCalls(t *testing.T, calls <-chan struct{}, want int) {
 	t.Helper()
@@ -6589,7 +6595,9 @@ func (*managedRecoveryWorkerCoordinatorFake) Heartbeat(
 	return managedRecoveryHeartbeatForTest(claim)
 }
 
-func (*managedRecoveryWorkerCoordinatorFake) CancelJob(context.Context, string) error { return nil }
+func (*managedRecoveryWorkerCoordinatorFake) CancelClaim(context.Context, recovery.RecoveryWorkerClaim) error {
+	return nil
+}
 
 func (coordinator *managedRecoveryWorkerCoordinatorFake) ExecuteResolvedClaim(
 	_ context.Context,
@@ -6685,4 +6693,104 @@ func (reaper *blockingRecoveryAuthorizationReceiptReaper) ReapAuthorizationRecei
 	<-ctx.Done()
 	close(reaper.finished)
 	return 0, ctx.Err()
+}
+
+type lateRecoveryHeartbeatCoordinator struct {
+	*recoveryHeartbeatCoordinatorFake
+	entered        chan struct{}
+	release        chan struct{}
+	fencedClaim    chan recovery.RecoveryWorkerClaim
+	invalidRenewal bool
+}
+
+func (fake *lateRecoveryHeartbeatCoordinator) Heartbeat(_ context.Context, claim recovery.RecoveryWorkerClaim) (recovery.RecoveryWorkerClaim, error) {
+	close(fake.entered)
+	<-fake.release
+	if fake.invalidRenewal {
+		claim.AttemptFence++
+		return claim, nil
+	}
+	return recovery.RecoveryWorkerClaim{}, recovery.ErrRecoveryWorkerFenceLost
+}
+
+func (fake *lateRecoveryHeartbeatCoordinator) CancelClaim(_ context.Context, claim recovery.RecoveryWorkerClaim) error {
+	fake.fencedClaim <- claim
+	return recovery.ErrRecoveryWorkerFenceLost
+}
+
+func TestManagedRecoveryLateHeartbeatKeepsReplacementTracking(t *testing.T) {
+	for _, invalidRenewal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("invalid_renewal=%t", invalidRenewal), func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			old := recovery.RecoveryWorkerClaim{JobID: strings.Repeat("a", 32), AttemptID: strings.Repeat("b", 32),
+				NodeLeaseID: strings.Repeat("c", 32), WorkerID: "old-worker", AttemptFence: 1, NodeFence: 1,
+				TransitionRevision: 1, LeaseExpiresAt: now.Add(time.Minute), AbsoluteDeadline: now.Add(time.Hour),
+				SourceFence: backupasset.LeaseFence{LeaseID: strings.Repeat("d", 32), RecoveryPointID: strings.Repeat("e", 32),
+					HolderType: backupasset.LeaseHolderRecoveryJob, OwnerID: strings.Repeat("a", 32),
+					AttemptID: strings.Repeat("b", 32), FenceToken: strings.Repeat("f", 64)}}
+			replacement := old
+			replacement.AttemptID = strings.Repeat("1", 32)
+			replacement.SourceFence.AttemptID = replacement.AttemptID
+			replacement.SourceFence.FenceToken = strings.Repeat("2", 64)
+			replacement.WorkerID, replacement.AttemptFence, replacement.NodeFence, replacement.TransitionRevision = "new-worker", 2, 2, 2
+			coordinator := &lateRecoveryHeartbeatCoordinator{recoveryHeartbeatCoordinatorFake: &recoveryHeartbeatCoordinatorFake{},
+				entered: make(chan struct{}), release: make(chan struct{}), fencedClaim: make(chan recovery.RecoveryWorkerClaim, 1), invalidRenewal: invalidRenewal}
+			timer := newManagedRecoveryTimerFake()
+			executor := &recoveryHeartbeatExecutorFake{started: make(chan struct{}), target: &recoveryHeartbeatTargetFake{}}
+			worker, err := newManagedRecoveryWorker(managedRecoveryWorkerDependencies{Coordinator: coordinator, Executor: executor,
+				WorkerID: old.WorkerID, WorkerConcurrency: 2, TakeoverCadence: time.Hour, RetryBase: time.Second,
+				RetryMaxDelay: time.Minute, Policy: managedRecoveryWorkerPolicyForTest(), Now: func() time.Time { return now },
+				NewHeartbeatTimer: func(time.Duration) managedRecoveryTimer { return timer }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker.trackActiveClaim(old)
+			done := make(chan error, 1)
+			go func() { done <- worker.executeClaim(context.Background(), old, true, nil) }()
+			<-executor.started
+			timer.ticks <- now
+			<-coordinator.entered
+			worker.trackActiveClaim(replacement)
+			pause := managedRecoveryDeleteAuthorizationPause{JobID: replacement.JobID, AttemptID: replacement.AttemptID}
+			worker.recordDeleteAuthorizationPause(replacement, pause)
+			slot := worker.deleteAuthorizationHandoffChannel(replacement)
+			worker.updateActiveClaim(old)
+			worker.recordDeleteAuthorizationPause(old, managedRecoveryDeleteAuthorizationPause{JobID: old.JobID, AttemptID: old.AttemptID})
+			if worker.consumeDeleteAuthorizationHandoff(old) {
+				t.Fatal("stale owner consumed replacement handoff")
+			}
+			worker.finishActiveClaim(old)
+			close(coordinator.release)
+			if canceled := <-coordinator.fencedClaim; !sameManagedRecoveryClaim(canceled, old) {
+				t.Fatalf("heartbeat fenced wrong claim: %+v", canceled)
+			}
+			if err := <-done; !errors.Is(err, recovery.ErrRecoveryWorkerFenceLost) {
+				t.Fatalf("heartbeat error=%v", err)
+			}
+			worker.finishActiveClaim(old)
+			worker.activeMu.Lock()
+			active := worker.activeClaims[replacement.JobID]
+			storedPause := worker.deletePauses[replacement.JobID]
+			worker.activeMu.Unlock()
+			if !sameManagedRecoveryClaim(active, replacement) || storedPause != pause || worker.deleteAuthorizationHandoffChannel(replacement) != slot {
+				t.Fatal("late old owner disturbed replacement tracking")
+			}
+			renewed := replacement
+			renewed.LeaseExpiresAt = renewed.LeaseExpiresAt.Add(time.Minute)
+			worker.updateActiveClaim(renewed)
+			worker.activeMu.Lock()
+			active = worker.activeClaims[replacement.JobID]
+			worker.activeMu.Unlock()
+			if !active.LeaseExpiresAt.Equal(renewed.LeaseExpiresAt) {
+				t.Fatal("same-claim renewal was not tracked")
+			}
+			worker.finishActiveClaim(replacement)
+			worker.activeMu.Lock()
+			_, remains := worker.activeClaims[replacement.JobID]
+			worker.activeMu.Unlock()
+			if remains {
+				t.Fatal("same claim completion did not clear renewed tracking")
+			}
+		})
+	}
 }

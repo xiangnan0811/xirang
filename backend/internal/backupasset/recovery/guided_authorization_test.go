@@ -23,6 +23,11 @@ import (
 func guidedStartFixture(t *testing.T) (*authorizationReceiptServiceFixture, GuidedStartRequest) {
 	t.Helper()
 	fixture := newAuthorizationReceiptSQLiteMigrationServiceFixture(t, AuthorizationReceiptWriteAuthorize, false, false)
+	return guidedStartFixtureFromService(t, fixture)
+}
+
+func guidedStartFixtureFromService(t *testing.T, fixture *authorizationReceiptServiceFixture) (*authorizationReceiptServiceFixture, GuidedStartRequest) {
+	t.Helper()
 	if err := fixture.db.Model(&model.BackupAssetRecoveryPlan{}).Where("id = ?", fixture.request.PlanID).
 		Update("endpoint", GuidedPlanEndpoint).Error; err != nil {
 		t.Fatal(err)
@@ -59,6 +64,16 @@ func guidedStartFixture(t *testing.T) (*authorizationReceiptServiceFixture, Guid
 func scopedGuidedStartFixture(t *testing.T) (*authorizationReceiptServiceFixture, GuidedStartRequest, model.BackupAssetRecoveryPlan) {
 	t.Helper()
 	fixture, request := guidedStartFixture(t)
+	return scopedGuidedStartFixtureFromService(t, fixture, request)
+}
+
+func scopedGuidedStartFixtureFromService(t *testing.T, fixture *authorizationReceiptServiceFixture, request GuidedStartRequest) (*authorizationReceiptServiceFixture, GuidedStartRequest, model.BackupAssetRecoveryPlan) {
+	t.Helper()
+	return scopedGuidedStartFixtureFromServiceWithCredential(t, fixture, request, false)
+}
+
+func scopedGuidedStartFixtureFromServiceWithCredential(t *testing.T, fixture *authorizationReceiptServiceFixture, request GuidedStartRequest, realCredential bool) (*authorizationReceiptServiceFixture, GuidedStartRequest, model.BackupAssetRecoveryPlan) {
+	t.Helper()
 	var plan model.BackupAssetRecoveryPlan
 	if err := fixture.db.Where("id = ?", request.PlanID).Take(&plan).Error; err != nil {
 		t.Fatal(err)
@@ -91,6 +106,22 @@ func scopedGuidedStartFixture(t *testing.T) (*authorizationReceiptServiceFixture
 	plan.PathDigest = products.Rows[0].TargetPathDigest
 	plan.RootRevision = guidedDirectRootRevision(digest, recoverytarget.Identity{Device: 9, Inode: 10, MountID: 11}, strings.Repeat("f", 64))
 	plan.OperationSetDigest, plan.DeleteSetDigest = products.OperationSetDigest, products.DeleteSetDigest
+	if realCredential {
+		var node model.Node
+		if err := fixture.db.Where("id = ?", plan.TargetNodeID).Take(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		node.AuthType, node.Password = "password", "FAKE_DIRECT_DEADLINE_PASSWORD"
+		if err := fixture.db.Save(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		credential, err := guidedCapture(t, fixture.db, node.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan.TargetBaseRevision, plan.CredentialScopeRevision = credential.revisions.NodeRevision, credential.revisions.CredentialRevision
+		plan.FilesystemRevision = framedDigest("xirang/recovery/guided-direct-filesystem/v1", "9", "11")
+	}
 	plan.EstimatedItems, plan.EstimatedBytes = products.Impact.EstimatedItems, products.Impact.EstimatedBytes
 	if err := fixture.db.Create(&plan).Error; err != nil {
 		t.Fatal(err)
@@ -108,6 +139,7 @@ func scopedGuidedStartFixture(t *testing.T) (*authorizationReceiptServiceFixture
 	preflight.ID = strings.Repeat("8", 32)
 	preflight.PlanID = plan.ID
 	preflight.TargetRootID, preflight.RootLocatorDigest, preflight.PathDigest = rootID, digest, plan.PathDigest
+	preflight.NodeRevision = plan.TargetBaseRevision
 	preflight.TargetRevision = plan.RootRevision
 	preflight.OperationSetDigest, preflight.DeleteSetDigest = plan.OperationSetDigest, plan.DeleteSetDigest
 	preflight.EncryptedOperationRows = encoded
@@ -121,6 +153,84 @@ func scopedGuidedStartFixture(t *testing.T) (*authorizationReceiptServiceFixture
 		t.Fatal(err)
 	}
 	return fixture, request, plan
+}
+
+func TestGuidedAdmissionDeadlineBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		direct                          bool
+		execution, grant, session, want time.Duration
+	}{
+		{"direct grant", true, 20 * time.Minute, 10 * time.Minute, 30 * time.Minute, 10 * time.Minute},
+		{"direct execution", true, 6 * time.Minute, 10 * time.Minute, 30 * time.Minute, 6 * time.Minute},
+		{"direct session", true, 20 * time.Minute, 15 * time.Minute, 8 * time.Minute, 8 * time.Minute},
+		{"direct expired", true, 20 * time.Minute, 10 * time.Minute, 30 * time.Minute, 0},
+		{"registered preflight", false, 20 * time.Minute, 10 * time.Minute, 30 * time.Minute, 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fixture *authorizationReceiptServiceFixture
+			var request GuidedStartRequest
+			if tc.direct {
+				fixture, request, _ = scopedGuidedStartFixture(t)
+			} else {
+				fixture, request = guidedStartFixture(t)
+			}
+			ctx := context.Background()
+			expires := fixture.now.Add(30 * time.Second)
+			if err := fixture.db.Model(&model.BackupAssetRecoveryPlan{}).Where("id = ?", request.PlanID).Update("preflight_expires_at", expires).Error; err != nil {
+				t.Fatal(err)
+			}
+			var trigger string
+			if err := fixture.db.Raw("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", "trg_backup_asset_recovery_preflights_immutable").Scan(&trigger).Error; err != nil || trigger == "" {
+				t.Fatal("missing preflight trigger", err)
+			}
+			if err := fixture.db.Exec("DROP TRIGGER trg_backup_asset_recovery_preflights_immutable").Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := fixture.db.Model(&model.BackupAssetRecoveryPreflight{}).Where("id = ?", request.PreflightID).Update("expires_at", expires).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := fixture.db.Exec(trigger).Error; err != nil {
+				t.Fatal(err)
+			}
+			fixture.service.policy.ExecutionTimeout = tc.execution
+			fixture.service.writeGrantTTL = tc.grant
+			request.Session.ExpiresAt = fixture.now.Add(tc.session)
+			intent, err := fixture.service.GuidedStartIntentDigest(ctx, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var user model.User
+			if err := fixture.db.First(&user, request.RequesterID).Error; err != nil {
+				t.Fatal(err)
+			}
+			request.Proof, _, err = request.JWTManager.GenerateBoundStepUpToken(user, request.Session.JTI, intent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == 0 {
+				fixture.now = expires
+				if _, err := fixture.service.StartGuidedRecovery(ctx, request); err == nil {
+					t.Fatal("admitted an expired preflight")
+				}
+				if count := guidedCount(t, fixture, "backup_asset_recovery_jobs"); count != 0 {
+					t.Fatalf("expired preflight created %d jobs", count)
+				}
+				return
+			}
+			result, err := fixture.service.StartGuidedRecovery(ctx, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var lease model.RecoveryPointLease
+			if err := fixture.db.Where("owner_id = ? AND holder_type = ?", result.JobID, backupasset.LeaseHolderRecoveryJob).Take(&lease).Error; err != nil {
+				t.Fatal(err)
+			}
+			if want := fixture.now.Add(tc.want); !lease.AbsoluteDeadline.Equal(want) {
+				t.Fatalf("deadline = %v, want %v", lease.AbsoluteDeadline, want)
+			}
+		})
+	}
 }
 
 func TestGuidedScopedIntentRejectsSwitchBeforeProofConsumption(t *testing.T) {

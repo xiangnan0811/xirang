@@ -120,6 +120,34 @@ describe("GuidedRecoveryProgress", () => {
     expect(screen.getByText(i18n.t("backupAssets.guided.progress.filesKept"))).toBeInTheDocument();
   });
 
+  it.each([
+    { published: false, startRequested: true },
+    { published: true, startRequested: true },
+    { published: true, startRequested: false },
+  ])("shows the execution limit with files published=$published and start requested=$startRequested", async ({ published, startRequested }) => {
+    serveProgress(
+      [{ ...rawJob("needs_attention", published ? done : {}), failure_category: "guided_delivery_failed" }],
+      [rawDelivery("failed", { failure_code: "execution_timeout", files_published: published, start_requested: startRequested })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.failure.execution_timeout"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t(published ? "backupAssets.guided.progress.filesPublished" : "backupAssets.guided.progress.filesPending"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("backupAssets.guided.progress.failure.generic"))).not.toBeInTheDocument();
+    if (published) {
+      const publish = screen.getByText(i18n.t("backupAssets.guided.progress.step.publish")).closest("li")!;
+      expect(within(publish).getByText(`— ${i18n.t("backupAssets.guided.progress.stepStatus.done")}`)).toBeInTheDocument();
+    }
+  });
+
+  it("provides the execution limit message in both supported languages", async () => {
+    await i18n.loadLanguages(["en", "zh"]);
+    expect(i18n.getFixedT("en")("backupAssets.guided.progress.failure.execution_timeout"))
+      .toBe("The job reached its execution time limit.");
+    expect(i18n.getFixedT("zh")("backupAssets.guided.progress.failure.execution_timeout"))
+      .toBe("作业已达到执行时间限制。");
+  });
+
   it("shows the actual full path of a restore planned by path after a reload", async () => {
     serveProgress(
       [{ ...rawJob("succeeded", done), target_root_id: "g-5f1c2a" }],

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "registry": "docker.io/linnea7171/xirang",
   "bases": {
-    "go": "golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf",
+    "go": "golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968",
     "node": "node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293",
     "nginx": "nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de",
     "alpine": "alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40"
@@ -86,7 +86,7 @@
         "musl-utils=1.2.5-r24",
         "musl=1.2.5-r24",
         "nghttp2-libs=1.69.0-r0",
-        "openssh-client-default=10.2_p1-r1",
+        "openssh-client-default=10.2_p1-r2",
         "pcre2=10.49-r0",
         "postgresql18-client=18.7-r0",
         "rsync=3.5.2-r1",

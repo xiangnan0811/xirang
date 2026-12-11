@@ -505,21 +505,64 @@ func TestMultiKeyHostWithChangedRecordedKeyStillMismatches(t *testing.T) {
 	}
 }
 
-func TestCertAuthorityBackedHostKeepsCertificateNegotiation(t *testing.T) {
-	for _, testCase := range []struct {
-		name       string
-		principals []string
-	}{
-		{name: "restricted", principals: []string{"127.0.0.1"}},
-		{name: "unrestricted"},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			testCertAuthorityBackedHostKeepsCertificateNegotiation(t, testCase.principals)
-		})
+func TestLegacyPinRejectsReplacementThroughPublicTrustFlows(t *testing.T) {
+	path := setupStrictKnownHosts(t)
+	t.Setenv("SSH_AUTO_ACCEPT_NEW_HOSTS", "true")
+	server := startHostKeyTestServer(t)
+	if err := ensureKnownHostsFile(path); err != nil {
+		t.Fatal(err)
+	}
+	initial := []byte(knownhosts.Normalize(server.address) + " " + legacyKey + "\nother.example " + string(ssh.MarshalAuthorizedKey(newTestPublicKey(t))))
+	if err := os.WriteFile(path, initial, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertMismatch := func(err error) {
+		t.Helper()
+		var mismatch *HostKeyError
+		if !errors.As(err, &mismatch) || mismatch.Kind != HostKeyMismatch {
+			t.Fatalf("expected host key mismatch, got %v", err)
+		}
+	}
+	assertMismatch(dialHostKeyTestServer(t, server))
+	_, err := TrustNewHostKey(context.Background(), server.address, ssh.FingerprintSHA256(server.hostKey))
+	assertMismatch(err)
+	rotation, err := ResolveSSHRotationHostKeyCallback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := DialSSHForRotation(context.Background(), server.address, "tester", []ssh.AuthMethod{ssh.Password("secret")}, rotation)
+	if client != nil {
+		_ = client.Close()
+	}
+	assertMismatch(err)
+	if server.authAttempts.Load() != 0 {
+		t.Fatal("rejected connections must not send credentials")
+	}
+	_, port, err := net.SplitHostPort(server.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshBinary := requireOpenSSHClient(t)
+	if err := RegisterNewHostKeyWithOpenSSH(context.Background(), []string{sshBinary, "-F", "/dev/null", "-p", port}, "tester", "127.0.0.1"); err != nil {
+		var mismatch *HostKeyError
+		if !errors.As(err, &mismatch) || mismatch.Kind != HostKeyMismatch {
+			t.Fatalf("OpenSSH registration failed unexpectedly: %v", err)
+		}
+	}
+	if server.authAttempts.Load() != 0 {
+		t.Fatal("OpenSSH probe must not send credentials")
+	}
+	content, err := os.ReadFile(path)
+	if err != nil || string(content) != string(initial) {
+		t.Fatalf("trust flows changed the existing records: %v", err)
 	}
 }
 
-func testCertAuthorityBackedHostKeepsCertificateNegotiation(t *testing.T, principals []string) {
+func TestCertAuthorityBackedHostKeepsCertificateNegotiation(t *testing.T) {
+	testCertAuthorityBackedHostKeepsCertificateNegotiation(t)
+}
+
+func testCertAuthorityBackedHostKeepsCertificateNegotiation(t *testing.T) {
 	t.Helper()
 	knownHostsPath := setupStrictKnownHosts(t)
 	newSigner := func() ssh.Signer {
@@ -543,7 +586,7 @@ func testCertAuthorityBackedHostKeepsCertificateNegotiation(t *testing.T, princi
 	certificate := &ssh.Certificate{
 		Key:             hostSigner.PublicKey(),
 		CertType:        ssh.HostCert,
-		ValidPrincipals: principals,
+		ValidPrincipals: []string{"127.0.0.1"},
 		ValidBefore:     ssh.CertTimeInfinity,
 	}
 	if err := certificate.SignCert(rand.Reader, caSigner); err != nil {

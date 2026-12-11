@@ -192,7 +192,7 @@ func stage(ctx context.Context, client *ssh.Client, first Frame, open artifactOp
 	if !path.IsAbs(homePath) || homePath == "/" || path.Clean(homePath) != homePath || strings.ContainsAny(homePath, "\x00\r\n") {
 		return nil, errors.Join(ErrNotStarted, ErrUnsupported)
 	}
-	st.sftp, err = sftp.NewClient(client)
+	st.sftp, err = sftp.NewClient(client, sftp.UseConcurrentWrites(true))
 	if err != nil {
 		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
 	}
@@ -252,12 +252,19 @@ func stage(ctx context.Context, client *ssh.Client, first Frame, open artifactOp
 		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
 	}
 	st.binary = observedPath{binary, fileID}
-	// LimitReader prevents writing more than the advertised size even if the
-	// local artifact changes; the remote readback below verifies both contents
-	// and exact length against the originally opened artifact.
-	written, writeErr := io.Copy(file, io.LimitReader(payload, st.size))
+	// Only the exclusively created private file receives pipelined writes: a
+	// failed acknowledgement can leave later packets written past a hole.
+	hash := sha256.New()
+	written, writeErr := copyStagedExact(io.MultiWriter(file, hash), payload, st.size)
+	var extraCount int
+	var extraErr error
+	if writeErr == nil {
+		var extra [1]byte
+		extraCount, extraErr = payload.Read(extra[:])
+	}
 	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil || written != st.size {
+	if writeErr != nil || closeErr != nil || written != st.size ||
+		extraCount != 0 || extraErr != io.EOF || !equalDigest(hash.Sum(nil), st.digest) {
 		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
 	}
 	finalID, err := st.observe(ctx, binary)
@@ -354,17 +361,75 @@ func (st *Staged) verifyContents(ctx context.Context) error {
 		return ErrUnavailable
 	}
 	hash := sha256.New()
-	size, readErr := io.Copy(hash, io.LimitReader(file, st.size+1))
+	size, readErr := copyStagedExact(hash, file, st.size)
+	var extraCount int
+	var extraErr error
+	if readErr == nil {
+		var extra [1]byte
+		extraCount, extraErr = file.Read(extra[:])
+	}
 	closeErr := file.Close()
 	after, err := st.observe(ctx, st.binary.name)
 	if err != nil || !before.sameFile(after) {
 		st.unsafe = true
 		return ErrUnavailable
 	}
-	if readErr != nil || closeErr != nil || size != st.size || !equalDigest(hash.Sum(nil), st.digest) {
+	if readErr != nil || closeErr != nil || size != st.size || extraCount != 0 ||
+		extraErr != io.EOF || !equalDigest(hash.Sum(nil), st.digest) {
 		return ErrUnavailable
 	}
 	return nil
+}
+
+// copyStagedExact fills a bounded SFTP window and preserves read and write
+// errors, including errors returned with the final bytes. Some SFTP servers
+// return short data packets before EOF; pkg/sftp reports those as positive EOF,
+// so continue at the returned offset until the requested size is accounted for.
+func copyStagedExact(dst io.Writer, src io.Reader, size int64) (int64, error) {
+	if size == 0 {
+		return 0, nil
+	}
+	const window = 2 * 1024 * 1024
+	bufferSize := int64(window)
+	if size < bufferSize {
+		bufferSize = size
+	}
+	buffer := make([]byte, int(bufferSize))
+	var copied int64
+	for copied < size {
+		want := len(buffer)
+		if remaining := size - copied; remaining < int64(want) {
+			want = int(remaining)
+		}
+		filled, emptyReads := 0, 0
+		for filled < want {
+			n, err := src.Read(buffer[filled:want])
+			filled += n
+			if err != nil && err != io.EOF {
+				return copied, err
+			}
+			if n == 0 {
+				if err != nil {
+					return copied, err
+				}
+				emptyReads++
+				if emptyReads >= 100 {
+					return copied, io.ErrNoProgress
+				}
+			} else {
+				emptyReads = 0
+			}
+		}
+		written, err := dst.Write(buffer[:filled])
+		copied += int64(written)
+		if err != nil {
+			return copied, err
+		}
+		if written != filled {
+			return copied, io.ErrShortWrite
+		}
+	}
+	return copied, nil
 }
 
 func equalDigest(value []byte, expected [sha256.Size]byte) bool {

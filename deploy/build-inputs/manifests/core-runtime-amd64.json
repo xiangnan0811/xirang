@@ -212,27 +212,27 @@
     },
     {
       "arch": "x86_64",
-      "file": "openssh-client-common-10.2_p1-r1.apk",
+      "file": "openssh-client-common-10.2_p1-r2.apk",
       "name": "openssh-client-common",
-      "sha256": "12793a8702234fb835495f772d86b2c2df75f4ee0fdbac03966f4248428fb4f9",
-      "size": 870937,
-      "version": "10.2_p1-r1"
+      "sha256": "c117691fdde82463be29b305af88e66776dd9f0dd2c5f635127f69d8d623dcf4",
+      "size": 871178,
+      "version": "10.2_p1-r2"
     },
     {
       "arch": "x86_64",
-      "file": "openssh-client-default-10.2_p1-r1.apk",
+      "file": "openssh-client-default-10.2_p1-r2.apk",
       "name": "openssh-client-default",
-      "sha256": "cda2e53e07e2ddb886e101a0fc2faa9090bc94f632f3a75661710b0f393be4a9",
-      "size": 377053,
-      "version": "10.2_p1-r1"
+      "sha256": "5cc71c8e9236da8b9c95c5a8f6963e8c1e232bf53fd36f3d6b274559807ef724",
+      "size": 377298,
+      "version": "10.2_p1-r2"
     },
     {
       "arch": "x86_64",
-      "file": "openssh-keygen-10.2_p1-r1.apk",
+      "file": "openssh-keygen-10.2_p1-r2.apk",
       "name": "openssh-keygen",
-      "sha256": "29fd67ada00a625eb64609477ae9f635161d419dfb8ee6ecdff1062a17b5da94",
-      "size": 207566,
-      "version": "10.2_p1-r1"
+      "sha256": "d9095202291d33c9685c1f6bc5177b541fad363de3063a7439efb62ba19ce310",
+      "size": 207560,
+      "version": "10.2_p1-r2"
     },
     {
       "arch": "x86_64",
@@ -1092,17 +1092,17 @@
     {
       "arch": "x86_64",
       "name": "openssh-client-common",
-      "version": "10.2_p1-r1"
+      "version": "10.2_p1-r2"
     },
     {
       "arch": "x86_64",
       "name": "openssh-client-default",
-      "version": "10.2_p1-r1"
+      "version": "10.2_p1-r2"
     },
     {
       "arch": "x86_64",
       "name": "openssh-keygen",
-      "version": "10.2_p1-r1"
+      "version": "10.2_p1-r2"
     },
     {
       "arch": "x86_64",
@@ -1215,7 +1215,7 @@
     "musl-utils=1.2.5-r24",
     "musl=1.2.5-r24",
     "nghttp2-libs=1.69.0-r0",
-    "openssh-client-default=10.2_p1-r1",
+    "openssh-client-default=10.2_p1-r2",
     "pcre2=10.49-r0",
     "postgresql18-client=18.7-r0",
     "rsync=3.5.2-r1",

@@ -2216,7 +2216,7 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 		}()
 		if runtime.processingManager != nil {
 			runtime.processingManager.setBundledPull(false)
-			if err := runtime.processingManager.prepareBundled(ctx, configs.Prospective.Processing); err != nil {
+			if err := runtime.processingManager.prepareBundled(ctx, configs.Prospective.Processing, configs.Prior.Processing); err != nil {
 				return err
 			}
 		}
@@ -2874,7 +2874,7 @@ func (runtime *Runtime) StartupPass(ctx context.Context) error {
 		if requested && runtime.processingManager.bundledProcessingFingerprint != "" {
 			config, configErr := runtime.processingManager.ProcessingConfig()
 			if configErr == nil {
-				configErr = runtime.processingManager.prepareBundled(ctx, config)
+				configErr = runtime.processingManager.prepareBundled(ctx, config, config)
 			}
 			if configErr != nil {
 				logger.Module("backup_asset_processing").Warn().Str("stage", "bundled_startup").Msg("内置 Worker 不可用，核心服务继续启动")

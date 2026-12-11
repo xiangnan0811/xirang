@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"xirang/backend/internal/backupasset"
@@ -48,6 +49,7 @@ type CoordinatorConfig struct {
 	PullLease                time.Duration
 	AttemptTimeout           time.Duration
 	RetryMax                 int
+	RetryScheduleSource      func() (time.Duration, time.Duration, error)
 	BackfillPolicySource     BackfillPolicySource
 }
 
@@ -127,10 +129,12 @@ type AttemptTransitionResult struct {
 }
 
 type Coordinator struct {
-	db           *gorm.DB
-	leaseService *backupasset.LeaseService
-	now          func() time.Time
-	config       CoordinatorConfig
+	db            *gorm.DB
+	leaseService  *backupasset.LeaseService
+	now           func() time.Time
+	config        CoordinatorConfig
+	retrySchedule atomic.Pointer[processingRetrySchedule]
+	reconciler    atomic.Pointer[Reconciler]
 }
 
 func NewCoordinator(db *gorm.DB, leaseService *backupasset.LeaseService, now func() time.Time, config CoordinatorConfig) (*Coordinator, error) {
@@ -145,7 +149,23 @@ func NewCoordinator(db *gorm.DB, leaseService *backupasset.LeaseService, now fun
 		config.AttemptTimeout < config.PullLease || config.RetryMax < 0 || config.RetryMax > 20 || config.BackfillPolicySource == nil {
 		return nil, fmt.Errorf("%w: invalid coordinator configuration", ErrInvalidContract)
 	}
-	return &Coordinator{db: db, leaseService: leaseService, now: now, config: config}, nil
+	coordinator := &Coordinator{db: db, leaseService: leaseService, now: now, config: config}
+	coordinator.retrySchedule.Store(&processingRetrySchedule{base: defaultRetryBase, max: defaultRetryMaxDelay})
+	return coordinator, nil
+}
+
+func (coordinator *Coordinator) currentRetrySchedule() (processingRetrySchedule, error) {
+	if coordinator.config.RetryScheduleSource == nil {
+		return *coordinator.retrySchedule.Load(), nil
+	}
+	base, max, err := coordinator.config.RetryScheduleSource()
+	if err != nil {
+		return processingRetrySchedule{}, err
+	}
+	if base < time.Second || base > 5*time.Minute || max < base || max > 2*time.Hour {
+		return processingRetrySchedule{}, fmt.Errorf("%w: invalid retry schedule", ErrInvalidContract)
+	}
+	return processingRetrySchedule{base: base, max: max}, nil
 }
 
 func (coordinator *Coordinator) RequestWork(ctx context.Context, request WorkRequest) (WorkResult, error) {
@@ -666,6 +686,12 @@ func (coordinator *Coordinator) TransitionAttempt(ctx context.Context, request A
 		backupasset.ValidateOpaqueID(request.WorkerID) != nil || request.ExpectedRevision <= 0 || !workerTransitionTarget(request.To) {
 		return AttemptTransitionResult{}, fmt.Errorf("%w: invalid Worker transition", ErrInvalidContract)
 	}
+	var schedule processingRetrySchedule
+	var scheduleErr error
+	if request.To == ProcessingFailed && (request.ErrorCode == ProcessingErrorWorkerCrash || request.ErrorCode == ProcessingErrorTimeout) &&
+		request.RetryAt == nil && request.CancelReason == "" && request.SupersedeReason == "" && request.ExpiryReason == "" {
+		schedule, scheduleErr = coordinator.currentRetrySchedule()
+	}
 	var response AttemptTransitionResult
 	err := coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var worker model.BackupAssetWorkerIdentity
@@ -712,7 +738,20 @@ func (coordinator *Coordinator) TransitionAttempt(ctx context.Context, request A
 			return errors.Join(ErrAttemptLost, err)
 		}
 		effective := request
-		if request.To == ProcessingRetryWait && job.RetryCount >= coordinator.config.RetryMax {
+		if ProcessingState(job.State) == ProcessingProcessing && request.To == ProcessingFailed &&
+			(request.ErrorCode == ProcessingErrorWorkerCrash || request.ErrorCode == ProcessingErrorTimeout) &&
+			request.RetryAt == nil && request.CancelReason == "" && request.SupersedeReason == "" && request.ExpiryReason == "" {
+			if scheduleErr != nil {
+				return scheduleErr
+			}
+			retryAt := now.Add(processingRetryDelay(schedule.base, schedule.max, job.RetryCount+1))
+			effective.To = ProcessingRetryWait
+			effective.RetryAt = &retryAt
+		}
+		retryExhausted := effective.To == ProcessingRetryWait &&
+			(job.RetryCount >= coordinator.config.RetryMax ||
+				(request.To == ProcessingFailed && !effective.RetryAt.Before(job.AbsoluteDeadline.UTC())))
+		if retryExhausted {
 			effective.To = ProcessingFailed
 			effective.RetryAt = nil
 		}
@@ -720,7 +759,7 @@ func (coordinator *Coordinator) TransitionAttempt(ctx context.Context, request A
 			From: ProcessingState(job.State), To: effective.To,
 			CurrentRevision: job.TransitionRevision, ExpectedRevision: request.ExpectedRevision,
 			ErrorCode: effective.ErrorCode, RetryAt: effective.RetryAt,
-			RetryExhausted: request.To == ProcessingRetryWait && effective.To == ProcessingFailed,
+			RetryExhausted: retryExhausted,
 			CancelReason:   effective.CancelReason, SupersedeReason: effective.SupersedeReason, ExpiryReason: effective.ExpiryReason,
 		})
 		if err != nil {
@@ -806,7 +845,13 @@ func (coordinator *Coordinator) findOrCreateJobTx(ctx context.Context, tx *gorm.
 		if existing.RecoveryPointID != request.Descriptor.Source.RecoveryPointID {
 			return model.BackupAssetProcessingJob{}, false, fmt.Errorf("%w: current processing job source changed", ErrInvalidContract)
 		}
-		return existing, false, nil
+		now := coordinator.utcNow()
+		if ProcessingState(existing.State) != ProcessingQueued || now.Before(existing.AbsoluteDeadline.UTC()) {
+			return existing, false, nil
+		}
+		if err := expireUnownedJobTx(tx, existing, now); err != nil {
+			return model.BackupAssetProcessingJob{}, false, err
+		}
 	}
 	var queued int64
 	if err := tx.WithContext(ctx).Model(&model.BackupAssetProcessingJob{}).

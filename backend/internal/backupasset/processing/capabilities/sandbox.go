@@ -891,7 +891,7 @@ type toolchainInspection struct {
 func productionToolchainInventory() toolchainInventory {
 	return toolchainInventory{
 		SchemaVersion: productionToolchainSchemaVersion,
-		BuilderBase:   "golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf",
+		BuilderBase:   "golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968",
 		RuntimeBase:   "alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40",
 		APKInputs:     productionAPKInputs(),
 		Packages: []toolchainPackage{

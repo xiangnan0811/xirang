@@ -641,7 +641,7 @@ func guidedRecoveryDeliveryPhase(phase string) bool {
 
 func guidedRecoveryFailure(code string) bool {
 	switch code {
-	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space":
+	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space", "execution_timeout":
 		return true
 	}
 	return false
@@ -649,6 +649,10 @@ func guidedRecoveryFailure(code string) bool {
 
 func respondGuidedRecoveryError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, recovery.ErrGuidedScanFailed):
+		respondConflictData(c, "安全扫描未完成。请重试，或选择其他恢复点。", map[string]any{
+			"reason": map[string]any{"code": "guided_scan_failed", "params": map[string]string{}},
+		})
 	case errors.Is(err, catalog.ErrCatalogSourceChanged):
 		respondConflict(c, "恢复状态冲突")
 	case errors.Is(err, recovery.ErrAuthorizationProofLifetime):

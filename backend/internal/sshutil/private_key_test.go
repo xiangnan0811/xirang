@@ -271,10 +271,10 @@ func TestSamePrivateKeyMaterialRejectsUnsupportedDSA(t *testing.T) {
 		t.Fatal(err)
 	}
 	material := string(pem.EncodeToMemory(&pem.Block{Type: "DSA PRIVATE KEY", Bytes: der}))
-	if _, err := ssh.ParseRawPrivateKey([]byte(material)); err != nil {
-		t.Fatal("DSA fixture must be parseable")
-	}
 	if SamePrivateKeyMaterial(material, material) {
-		t.Fatal("parseable but unsupported DSA must not compare equal")
+		t.Fatal("unsupported DSA must not compare equal")
+	}
+	if _, _, err := ValidateAndPreparePrivateKey(material, SSHKeyTypeAuto); err == nil {
+		t.Fatal("unsupported DSA must not be accepted for authentication")
 	}
 }

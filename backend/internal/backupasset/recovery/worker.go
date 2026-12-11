@@ -1658,7 +1658,7 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 		if loaded.Error != nil {
 			return loaded.Error
 		}
-		if loaded.RowsAffected != 1 || !validRecoveryJobBinding(plan, job, preflight, grant, now, false) {
+		if loaded.RowsAffected != 1 || !validRecoveryJobBinding(plan, job, preflight, grant, now, false, extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, now)) {
 			return ErrRecoveryWorkerFenceLost
 		}
 
@@ -1674,7 +1674,8 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 		if loaded.Error != nil {
 			return loaded.Error
 		}
-		if loaded.RowsAffected != 1 || !matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, now) {
+		if loaded.RowsAffected != 1 || !matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, now) ||
+			!source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) {
 			return ErrRecoveryWorkerFenceLost
 		}
 
@@ -1704,7 +1705,7 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 		}
 		current := coordinator.now().UTC()
 		if current.IsZero() || current.Before(now) ||
-			!validRecoveryJobBinding(plan, job, preflight, grant, current, false) ||
+			!validRecoveryJobBinding(plan, job, preflight, grant, current, false, extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, current)) ||
 			!matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, current) ||
 			!matchesCurrentRecoveryNodeFence(node, claim, job, current) ||
 			!matchesCurrentRecoveryAttemptFence(attempt, claim, current) || !current.Before(claim.AbsoluteDeadline) {
@@ -1715,6 +1716,9 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 			permitExpiry := earliestRecoveryFirstWriteExpiry(
 				source.LeaseExpiresAt, source.AbsoluteDeadline, node.LeaseExpiresAt, *attempt.LeaseExpiresAt,
 			)
+			if guidedJob && sessionBinding.Direct {
+				permitExpiry = source.AbsoluteDeadline.UTC()
+			}
 			if !permitExpiry.After(now) {
 				return ErrRecoveryWorkerFenceLost
 			}
@@ -1912,6 +1916,9 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 			!validOpaqueRevision(owned.TargetRevision) {
 			return TargetWritePermit{}, fmt.Errorf("validate owned recovery workspace result: %w", ErrRecoveryWorkerFenceLost)
 		}
+		if sessionBinding.Direct && permit.ValidateOwnedJobDirRequestAt(coordinator.now().UTC(), *workspaceRequest) != nil {
+			return TargetWritePermit{}, ErrRecoveryWorkerFenceLost
+		}
 		if err := coordinator.markWorkspaceMarkerCreated(ctx, claim, *workspaceRequest); err != nil {
 			return TargetWritePermit{}, err
 		}
@@ -1999,7 +2006,8 @@ func (coordinator *WorkerCoordinator) markWorkspaceMarkerCreated(
 		if loaded.Error != nil {
 			return loaded.Error
 		}
-		if loaded.RowsAffected != 1 ||
+		if loaded.RowsAffected != 1 || !now.Before(claim.AbsoluteDeadline) ||
+			!source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) ||
 			!matchesCurrentRecoverySourceFence(source, claim.SourceFence, claim.SourceFence.RecoveryPointID, now) {
 			return ErrRecoveryWorkerFenceLost
 		}
@@ -2251,6 +2259,9 @@ func (coordinator *WorkerCoordinator) FailPristinePrewrite(ctx context.Context, 
 			now.Before(source.UpdatedAt.UTC()) || now.Before(node.UpdatedAt.UTC()) || now.Before(attempt.UpdatedAt.UTC()) {
 			return ErrRecoveryWorkerFenceLost
 		}
+		if plan.Endpoint == GuidedPlanEndpoint && !now.Before(source.AbsoluteDeadline) {
+			return ErrRecoveryWorkerFenceLost
+		}
 		for _, unused := range unusedGrants {
 			if !validOpaqueID(unused.ID) || unused.CreatedAt.IsZero() || unused.UpdatedAt.IsZero() ||
 				unused.UpdatedAt.Before(unused.CreatedAt) || now.Before(unused.UpdatedAt.UTC()) {
@@ -2320,7 +2331,8 @@ func (coordinator *WorkerCoordinator) FailPristinePrewrite(ctx context.Context, 
 			return ErrRecoveryWorkerFenceLost
 		}
 		finished := coordinator.now().UTC()
-		if finished.IsZero() || finished.Before(now) {
+		if finished.IsZero() || finished.Before(now) ||
+			(plan.Endpoint == GuidedPlanEndpoint && !finished.Before(source.AbsoluteDeadline)) {
 			return ErrRecoveryWorkerFenceLost
 		}
 		return nil
@@ -2361,6 +2373,16 @@ func (coordinator *WorkerCoordinator) CancelJob(ctx context.Context, jobID strin
 	return coordinator.cancelJob(ctx, CancelRecoveryJobRequest{JobID: jobID})
 }
 
+// CancelClaim fences only the exact runtime owner, including after lease expiry.
+func (coordinator *WorkerCoordinator) CancelClaim(ctx context.Context, claim RecoveryWorkerClaim) error {
+	identity := claim
+	identity.LeaseExpiresAt = identity.AbsoluteDeadline
+	if !validRecoveryWorkerClaim(identity) {
+		return ErrInvalidRecoveryWorker
+	}
+	return coordinator.cancelJob(ctx, CancelRecoveryJobRequest{JobID: claim.JobID, claim: &claim})
+}
+
 // CancelRecoveryPoint binds source lifecycle authority to the same transaction
 // that performs the existing Recovery cancellation handoff. RecoveryResult and
 // workspace cleanup state remain outside this source-scoped operation.
@@ -2385,6 +2407,7 @@ type CancelRecoveryJobRequest struct {
 	JobID            string
 	ExpectedRevision uint64
 
+	claim                  *RecoveryWorkerClaim
 	sourceLifecycleRequest *backupasset.SourceLifecycleRequest
 }
 
@@ -2475,6 +2498,9 @@ func (coordinator *WorkerCoordinator) cancelJob(ctx context.Context, request Can
 		if request.RequesterID != 0 && (job.PlanID != planID || job.TransitionRevision != request.ExpectedRevision) {
 			return ErrRecoveryWorkerFenceLost
 		}
+		if request.claim != nil && job.TransitionRevision != request.claim.TransitionRevision {
+			return ErrRecoveryWorkerFenceLost
+		}
 		if sourceScoped {
 			// PrepareFirstWrite owns the canonical plan -> job -> point order.
 			// Validate the exact lifecycle point/attempt only after taking the
@@ -2507,6 +2533,10 @@ func (coordinator *WorkerCoordinator) cancelJob(ctx context.Context, request Can
 			}
 			return ErrRecoveryWorkerFenceLost
 		}
+		if request.claim != nil && (attempt.ID != request.claim.AttemptID || attempt.OwnerID != request.claim.WorkerID ||
+			attempt.Fence != request.claim.AttemptFence) {
+			return ErrRecoveryWorkerFenceLost
+		}
 
 		var source model.RecoveryPointLease
 		sourceQuery := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
@@ -2525,6 +2555,30 @@ func (coordinator *WorkerCoordinator) cancelJob(ctx context.Context, request Can
 			}
 			return ErrRecoveryWorkerFenceLost
 		}
+		if request.claim != nil && (recoverySourceFence(source) != request.claim.SourceFence ||
+			!source.AbsoluteDeadline.Equal(request.claim.AbsoluteDeadline)) {
+			return ErrRecoveryWorkerFenceLost
+		}
+		guidedRuntimeCancellation := false
+		if request.RequesterID == 0 && !sourceScoped {
+			var plan struct {
+				Endpoint        string
+				RecoveryPointID string
+			}
+			loaded = tx.WithContext(ctx).Model(&model.BackupAssetRecoveryPlan{}).
+				Select("endpoint", "recovery_point_id").Where("id = ?", job.PlanID).Limit(1).Find(&plan)
+			if loaded.Error != nil {
+				return loaded.Error
+			}
+			guidedRuntimeCancellation = plan.Endpoint == GuidedPlanEndpoint
+			if guidedRuntimeCancellation {
+				now = coordinator.now().UTC()
+				if now.IsZero() || source.RecoveryPointID != plan.RecoveryPointID || source.AbsoluteDeadline.IsZero() ||
+					!now.Before(source.AbsoluteDeadline) {
+					return ErrRecoveryWorkerFenceLost
+				}
+			}
+		}
 		sourceCurrent := now.Before(source.LeaseExpiresAt.UTC()) && now.Before(source.AbsoluteDeadline.UTC())
 
 		var node model.BackupAssetRecoveryNodeLease
@@ -2534,6 +2588,11 @@ func (coordinator *WorkerCoordinator) cancelJob(ctx context.Context, request Can
 			return loaded.Error
 		}
 		if loaded.RowsAffected != 1 || node.OwnerID != attempt.OwnerID || node.Fence != attempt.Fence {
+			return ErrRecoveryWorkerFenceLost
+		}
+		if request.claim != nil && (node.ID != request.claim.NodeLeaseID || node.NodeID != job.TargetNodeID ||
+			node.AttemptID == nil || *node.AttemptID != request.claim.AttemptID ||
+			node.OwnerID != request.claim.WorkerID || node.Fence != request.claim.NodeFence) {
 			return ErrRecoveryWorkerFenceLost
 		}
 
@@ -2615,6 +2674,12 @@ func (coordinator *WorkerCoordinator) cancelJob(ctx context.Context, request Can
 		}
 		if updated.RowsAffected != 1 {
 			return ErrRecoveryWorkerFenceLost
+		}
+		if guidedRuntimeCancellation {
+			finished := coordinator.now().UTC()
+			if finished.IsZero() || finished.Before(now) || !finished.Before(source.AbsoluteDeadline) {
+				return ErrRecoveryWorkerFenceLost
+			}
 		}
 		transitioned = true
 		terminalOutcome = terminalState
@@ -3022,7 +3087,7 @@ func (coordinator *WorkerCoordinator) loadInterruptedOperationHandoffTx(
 		return interruptedOperationHandoff{}, loadedGrant.Error
 	}
 	if loaded.RowsAffected != 1 || loadedGrant.RowsAffected != 1 ||
-		!validRecoveryJobBinding(plan, job, preflight, grant, now, false) {
+		!validRecoveryJobBinding(plan, job, preflight, grant, now, false, extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, now)) {
 		return interruptedOperationHandoff{}, ErrRecoveryWorkerFenceLost
 	}
 	if err := lockRecoveryAuthorityRepositoryTx(ctx, tx, plan.RepositoryID); err != nil {
@@ -3045,7 +3110,7 @@ func (coordinator *WorkerCoordinator) loadInterruptedOperationHandoffTx(
 	if loaded.Error != nil {
 		return interruptedOperationHandoff{}, loaded.Error
 	}
-	if loaded.RowsAffected != 1 || !matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, now) {
+	if loaded.RowsAffected != 1 || !source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) || !matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, now) {
 		return interruptedOperationHandoff{}, ErrRecoveryWorkerFenceLost
 	}
 	var node model.BackupAssetRecoveryNodeLease
@@ -3068,7 +3133,7 @@ func (coordinator *WorkerCoordinator) loadInterruptedOperationHandoffTx(
 	}
 	current := coordinator.now().UTC()
 	if current.IsZero() || current.Before(now) ||
-		!validRecoveryJobBinding(plan, job, preflight, grant, current, false) ||
+		!validRecoveryJobBinding(plan, job, preflight, grant, current, false, extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, current)) ||
 		!matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, current) ||
 		!matchesCurrentRecoveryNodeFence(node, claim, job, current) ||
 		!matchesCurrentRecoveryAttemptFence(attempt, claim, current) || !current.Before(claim.AbsoluteDeadline) {
@@ -4533,7 +4598,7 @@ func (coordinator *WorkerCoordinator) ProjectOperationVerification(
 		if loaded.Error != nil {
 			return loaded.Error
 		}
-		if loaded.RowsAffected != 1 || !validRecoveryJobBinding(plan, job, preflight, grant, now, false) {
+		if loaded.RowsAffected != 1 || !validRecoveryJobBinding(plan, job, preflight, grant, now, false, extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, now)) {
 			return ErrRecoveryWorkerFenceLost
 		}
 		if err := lockRecoveryAuthorityRepositoryTx(ctx, tx, plan.RepositoryID); err != nil {
@@ -4554,7 +4619,7 @@ func (coordinator *WorkerCoordinator) ProjectOperationVerification(
 		if loaded.Error != nil {
 			return loaded.Error
 		}
-		if loaded.RowsAffected != 1 || !matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, now) {
+		if loaded.RowsAffected != 1 || !source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) || !matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, now) {
 			return ErrRecoveryWorkerFenceLost
 		}
 		var node model.BackupAssetRecoveryNodeLease
@@ -4577,7 +4642,7 @@ func (coordinator *WorkerCoordinator) ProjectOperationVerification(
 		}
 		current := coordinator.now().UTC()
 		if current.IsZero() || current.Before(now) || verifiedAt.After(current) ||
-			!validRecoveryJobBinding(plan, job, preflight, grant, current, false) ||
+			!validRecoveryJobBinding(plan, job, preflight, grant, current, false, extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, current)) ||
 			!matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, current) ||
 			!matchesCurrentRecoveryNodeFence(node, claim, job, current) ||
 			!matchesCurrentRecoveryAttemptFence(attempt, claim, current) || !current.Before(claim.AbsoluteDeadline) {
@@ -5152,6 +5217,8 @@ func (coordinator *WorkerCoordinator) validateFirstWritePermitAt(
 	var source model.RecoveryPointLease
 	loaded = coordinator.db.WithContext(ctx).Where("id = ?", claim.SourceFence.LeaseID).Limit(1).Find(&source)
 	if loaded.Error != nil || loaded.RowsAffected != 1 ||
+		(permit.proof != nil && permit.proof.sessionBinding.Direct &&
+			(!source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) || permit.ExpiresAt.After(source.AbsoluteDeadline))) ||
 		!matchesCurrentRecoverySourceFence(source, claim.SourceFence, claim.SourceFence.RecoveryPointID, now) {
 		return ErrInvalidTargetPermit
 	}
@@ -5203,6 +5270,34 @@ func validRecoverySchemaUseLatch(latch model.BackupAssetRecoveryEvidence) bool {
 		latch.GrantBindingDigest == "" && latch.SourceLeaseBindingDigest == "" && latch.NodeLeaseFence == 0
 }
 
+// extendedGuidedRecoveryBindingTx proves the stored deadline belongs to the
+// exact direct guided job and its consumed, session-bound write grant.
+func extendedGuidedRecoveryBindingTx(ctx context.Context, tx *gorm.DB, claim RecoveryWorkerClaim, plan model.BackupAssetRecoveryPlan, job model.BackupAssetRecoveryJob, preflight model.BackupAssetRecoveryPreflight, grant model.BackupAssetRecoveryGrant, now time.Time) bool {
+	if !claim.AbsoluteDeadline.After(preflight.ExpiresAt) || claim.AbsoluteDeadline.After(grant.ExpiresAt) ||
+		!now.Before(claim.AbsoluteDeadline) || grant.ConsumedAt == nil || now.Before(grant.ConsumedAt.UTC()) || grant.JobID != nil || grant.PlanID != plan.ID ||
+		grant.ActorUserID != plan.RequesterID || !validDigest(grant.ActorSessionID) || !validDigest(grant.GrantHash) ||
+		!validDigest(grant.BindingDigest) ||
+		validateAuthorizationPreflightBindings(plan, preflight, grant.ConsumedAt.UTC()) != nil {
+		return false
+	}
+	var source model.RecoveryPointLease
+	loaded := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id = ?", claim.SourceFence.LeaseID).Limit(1).Find(&source)
+	if loaded.Error != nil || loaded.RowsAffected != 1 || !source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) ||
+		!matchesCurrentRecoverySourceFence(source, claim.SourceFence, plan.RecoveryPointID, now) {
+		return false
+	}
+	target, direct, err := loadGuidedTargetTx(ctx, tx, plan)
+	if err != nil || !direct {
+		return false
+	}
+	delivery, guided, err := loadGuidedDeliveryTx(ctx, tx, plan, job)
+	return err == nil && guided && delivery.RequesterID == plan.RequesterID &&
+		delivery.EncryptedDestination == target.EncryptedLeaf && delivery.StartSessionDigest == grant.ActorSessionID &&
+		validDigest(delivery.StartIdempotencyKeyDigest) && validDigest(delivery.StartIntentDigest) &&
+		validDigest(delivery.StartProofDigest) && delivery.CreatedAt.Equal(job.CreatedAt) &&
+		grant.ConsumedAt.Equal(job.CreatedAt)
+}
+
 func validRecoveryJobBinding(
 	plan model.BackupAssetRecoveryPlan,
 	job model.BackupAssetRecoveryJob,
@@ -5210,8 +5305,13 @@ func validRecoveryJobBinding(
 	grant model.BackupAssetRecoveryGrant,
 	now time.Time,
 	requireBaseTargetRevision bool,
+	extended bool,
 ) bool {
-	if validateAuthorizationPreflightBindings(plan, preflight, now) != nil || job.PlanID != plan.ID ||
+	preflightTime := now
+	if extended && grant.ConsumedAt != nil {
+		preflightTime = grant.ConsumedAt.UTC()
+	}
+	if validateAuthorizationPreflightBindings(plan, preflight, preflightTime) != nil || job.PlanID != plan.ID ||
 		job.PlanBindingDigest != plan.BindingDigest || job.SelectionDigest != plan.SelectionDigest ||
 		job.SourceRevisionDigest != plan.SourceRevisionDigest || job.PreflightID != preflight.ID ||
 		job.PreflightRevision != preflight.Revision || !job.PreflightExpiresAt.Equal(preflight.ExpiresAt) ||

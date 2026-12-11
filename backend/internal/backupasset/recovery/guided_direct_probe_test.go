@@ -165,6 +165,100 @@ func TestGuidedDirectProbeCapacityEvidence(t *testing.T) {
 	}
 }
 
+func TestGuidedDirectDirectoryScriptOrderedChecks(t *testing.T) {
+	root := t.TempDir()
+	bin := t.TempDir()
+	trace := filepath.Join(t.TempDir(), "stat.log")
+	wrapper := "#!/bin/sh\nprintf '%s\\n' \"$4\" >> \"$TRACE\"\nexec /usr/bin/stat \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "stat"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	first := "quoted ' ; $(ignored)\nname"
+	second := "child"
+	parent := filepath.Join(root, first)
+	child := filepath.Join(parent, second)
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(relative, checks string) ([]byte, error) {
+		t.Helper()
+		if err := os.WriteFile(trace, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		command := "sh -c " + guidedShellQuote(guidedDirectDirectoryScript) + " sh " +
+			guidedShellQuote(root) + " " + guidedShellQuote(relative) + " " + guidedShellQuote(checks)
+		cmd := exec.Command("sh", "-c", command)
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "TRACE="+trace)
+		return cmd.Output()
+	}
+	output, err := run(first+"/"+second, "-,p700,e700")
+	if err != nil || string(output) != "ok\n" {
+		t.Fatalf("valid quoted path: output=%q err=%v", output, err)
+	}
+	rootChecks := strings.Repeat("any,", strings.Count(root, "/")+1) + "private,any"
+	rootCommand := "sh -c " + guidedShellQuote(guidedDirectDirectoryScript) + " sh / " +
+		guidedShellQuote(strings.TrimPrefix(root, "/")+"/"+first+"/"+second) + " " + guidedShellQuote(rootChecks)
+	rootProbe := exec.Command("sh", "-c", rootCommand)
+	rootProbe.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "TRACE="+trace)
+	if output, err := rootProbe.Output(); err != nil || string(output) != "ok\n" {
+		t.Fatalf("root prefix traversal: output=%q err=%v", output, err)
+	}
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(first+"/"+second, "-,private,any"); err == nil {
+		t.Fatal("non-private ancestor accepted")
+	}
+	observed, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(observed), child) {
+		t.Fatalf("examined descendant after invalid ancestor: %q", observed)
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(first+"/"+second, "-,p700,e755"); err == nil {
+		t.Fatal("snapshot mode change accepted")
+	}
+	if err := os.Chmod(parent, os.ModeSticky|0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(first+"/"+second, "-,p1700,e700"); err != nil {
+		t.Fatalf("special-bit snapshot rejected: %v", err)
+	}
+	if _, err := run(first+"/"+second, "-,p700,any"); err == nil {
+		t.Fatal("special-bit snapshot change accepted")
+	}
+	if _, err := run("missing/child", "-,any,any"); err == nil {
+		t.Fatal("missing ancestor accepted")
+	}
+	observed, err = os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(observed), filepath.Join(root, "missing", "child")) {
+		t.Fatalf("examined descendant after missing parent: %q", observed)
+	}
+	if err := os.Rename(parent, parent+"-real"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent+"-real", parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(first+"/"+second, "-,any,any"); err == nil {
+		t.Fatal("symlink ancestor accepted")
+	}
+	observed, err = os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(observed), child) {
+		t.Fatalf("examined descendant after symlink: %q", observed)
+	}
+}
+
 func TestGuidedDirectPersistedHostRejectedBeforeAuthentication(t *testing.T) {
 	db := guidedCredentialDB(t)
 	if err := db.AutoMigrate(&model.BackupAssetRecoveryPlan{}, &model.BackupAssetGuidedTarget{}, &model.CredentialAuditEvent{}); err != nil {

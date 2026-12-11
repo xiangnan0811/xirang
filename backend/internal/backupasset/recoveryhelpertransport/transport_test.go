@@ -183,6 +183,11 @@ func (endpoint *testEndpoint) handle(channel ssh.Channel, requests <-chan *ssh.R
 		return
 	}
 	_ = request.Reply(true, nil)
+	if command == "fast-probe" {
+		_, _ = channel.Write([]byte("ok\n"))
+		_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+		return
+	}
 	go ssh.DiscardRequests(requests)
 	count, _ := io.Copy(io.Discard, channel)
 	var output []byte
@@ -245,6 +250,82 @@ func (endpoint *testEndpoint) handle(channel ssh.Channel, requests <-chan *ssh.R
 	_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 }
 
+// A fast command can close its SSH channel before the client closes stdin.
+// Wait for the actual SSH session to close to make this ordering deterministic.
+func TestFastCommandCanCloseBeforeEmptyStdin(t *testing.T) {
+	_, client := newEndpoint(t)
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = session.Close() }()
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Start("fast-probe"); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Wait(); err != nil {
+		t.Fatalf("fast command did not exit successfully: %v", err)
+	}
+	if _, err := io.Copy(stdin, bytes.NewReader(nil)); err != nil {
+		t.Fatalf("empty stdin copy: %v", err)
+	}
+	if err := stdin.Close(); !errors.Is(err, io.EOF) {
+		t.Fatalf("closing stdin after remote close: got %v, want EOF", err)
+	}
+}
+
+func TestRunFixedFastCommand(t *testing.T) {
+	_, client := newEndpoint(t)
+	result := runFixed(testContext(t), client, "fast-probe", nil, 1024, 1024)
+	if result.err != nil || !result.attempted || !result.exited || result.status != 0 || string(result.output) != "ok\n" {
+		t.Fatalf("unexpected fast command result: %+v", result)
+	}
+}
+
+type commandInputWriter struct {
+	write    func([]byte) (int, error)
+	closeErr error
+}
+
+func (w commandInputWriter) Write(p []byte) (int, error) { return w.write(p) }
+func (w commandInputWriter) Close() error                { return w.closeErr }
+
+func TestWriteCommandInputCloseErrors(t *testing.T) {
+	writeFailure := errors.New("write failed")
+	closeFailure := errors.New("close failed")
+	tests := []struct {
+		name     string
+		input    string
+		write    func([]byte) (int, error)
+		closeErr error
+		want     []error
+	}{
+		{"empty input and EOF", "", func(p []byte) (int, error) { return len(p), nil }, io.EOF, nil},
+		{"complete input and EOF", "input", func(p []byte) (int, error) { return len(p), nil }, io.EOF, nil},
+		{"complete input and close failure", "input", func(p []byte) (int, error) { return len(p), nil }, closeFailure, []error{closeFailure}},
+		{"wrapped EOF remains a close failure", "input", func(p []byte) (int, error) { return len(p), nil }, fmt.Errorf("close: %w", io.EOF), []error{io.EOF}},
+		{"partial input and EOF", "input", func(p []byte) (int, error) { return 1, writeFailure }, io.EOF, []error{writeFailure, io.EOF}},
+		{"short input and EOF", "input", func(p []byte) (int, error) { return 1, nil }, io.EOF, []error{io.ErrShortWrite, io.EOF}},
+		{"write and close failures", "input", func(p []byte) (int, error) { return 1, writeFailure }, closeFailure, []error{writeFailure, closeFailure}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := writeCommandInput(commandInputWriter{tt.write, tt.closeErr}, []byte(tt.input))
+			if len(tt.want) == 0 && err != nil {
+				t.Fatalf("got %v, want nil", err)
+			}
+			for _, want := range tt.want {
+				if !errors.Is(err, want) {
+					t.Errorf("got %v, want %v", err, want)
+				}
+			}
+		})
+	}
+}
+
 func testContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -269,6 +350,14 @@ func artifactForTest(content []byte, size int64, digest [sha256.Size]byte) artif
 		return &artifact{ReadCloser: io.NopCloser(bytes.NewReader(content)), size: size, digest: digest}, nil
 	}
 }
+
+type stagingReaderFunc func([]byte) (int, error)
+
+func (read stagingReaderFunc) Read(p []byte) (int, error) { return read(p) }
+
+type stagingWriterFunc func([]byte) (int, error)
+
+func (write stagingWriterFunc) Write(p []byte) (int, error) { return write(p) }
 
 func stageFixture(t *testing.T, client *ssh.Client, frame Frame) *Staged {
 	t.Helper()
@@ -356,6 +445,82 @@ func TestStagedHelperReusedAndCleaned(t *testing.T) {
 	endpoint.mu.Unlock()
 	if serves != 2 {
 		t.Fatalf("helper ran %d times", serves)
+	}
+}
+
+func TestStageLargeHelperExactContent(t *testing.T) {
+	_, client := newEndpoint(t)
+	content := bytes.Repeat([]byte("helper-pipeline-content"), 100000)
+	st, err := stage(testContext(t), client, fixtureFrame(t), artifactForTest(content, int64(len(content)), sha256.Sum256(content)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(st.binary.name)
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("staged content differs: %v", err)
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStagedCopyPreservesShortReadsAndFailures(t *testing.T) {
+	content := bytes.Repeat([]byte("short-remote-packet"), 5000)
+	t.Run("positive short EOF", func(t *testing.T) {
+		source := bytes.NewReader(content)
+		reader := stagingReaderFunc(func(p []byte) (int, error) {
+			if len(p) > 8191 {
+				p = p[:8191]
+			}
+			n, err := source.Read(p)
+			if n > 0 {
+				return n, io.EOF
+			}
+			return n, err
+		})
+		var output bytes.Buffer
+		n, err := copyStagedExact(&output, reader, int64(len(content)))
+		if err != nil || n != int64(len(content)) || !bytes.Equal(output.Bytes(), content) {
+			t.Fatalf("content differs: size=%d error=%v", n, err)
+		}
+	})
+	t.Run("error with final source bytes", func(t *testing.T) {
+		failure := errors.New("source failure")
+		reader := stagingReaderFunc(func(p []byte) (int, error) { return copy(p, content), failure })
+		if _, err := copyStagedExact(io.Discard, reader, int64(len(content))); !errors.Is(err, failure) {
+			t.Fatalf("source failure lost: %v", err)
+		}
+	})
+	t.Run("error with final write acknowledgement", func(t *testing.T) {
+		failure := errors.New("write failure")
+		writer := stagingWriterFunc(func(p []byte) (int, error) { return len(p), failure })
+		if _, err := copyStagedExact(writer, bytes.NewReader(content), int64(len(content))); !errors.Is(err, failure) {
+			t.Fatalf("write failure lost: %v", err)
+		}
+	})
+}
+
+func TestStageRejectsFinalSourceErrorAndCleansOwnedFile(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	content := []byte("complete helper bytes")
+	opener := func(recoveryhelperartifact.Architecture) (*artifact, error) {
+		reader := stagingReaderFunc(func(p []byte) (int, error) {
+			return copy(p, content), errors.New("source failed with final bytes")
+		})
+		return &artifact{ReadCloser: io.NopCloser(reader), size: int64(len(content)), digest: sha256.Sum256(content)}, nil
+	}
+	if _, err := stage(testContext(t), client, fixtureFrame(t), opener); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("stage accepted failed source: %v", err)
+	}
+	entries, err := os.ReadDir(endpoint.home)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("known staging files were not cleaned: %v, %v", entries, err)
+	}
+	endpoint.mu.Lock()
+	serves := endpoint.serves
+	endpoint.mu.Unlock()
+	if serves != 0 {
+		t.Fatal("helper ran after source failure")
 	}
 }
 
@@ -447,6 +612,7 @@ func TestStageRejectsCorruptOrShortArtifact(t *testing.T) {
 	}{
 		{"short", 20, sha256.Sum256([]byte("expected bytes longer"))},
 		{"digest", 7, sha256.Sum256([]byte("another"))},
+		{"extra", 6, sha256.Sum256([]byte("payloa"))},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			endpoint, client := newEndpoint(t)

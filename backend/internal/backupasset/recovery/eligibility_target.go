@@ -739,6 +739,7 @@ func (source *recoveryEligibilityTargetGORMPlanSource) ResolveRecoveryEligibilit
 	var plan model.BackupAssetRecoveryPlan
 	var preflight model.BackupAssetRecoveryPreflight
 	var guided *guidedEligibilityTargetSnapshot
+	var executionDeadline time.Time
 	draftPreflight := request.Binding.draftPreflight
 	err := source.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		loaded := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
@@ -776,6 +777,33 @@ func (source *recoveryEligibilityTargetGORMPlanSource) ResolveRecoveryEligibilit
 			preflight.PlanID != request.Binding.PlanID {
 			return ErrRecoveryTargetUnavailable
 		}
+		expectation := request.Binding.targetExpectation
+		if !expectation.absoluteDeadline.IsZero() {
+			var sourceLease model.RecoveryPointLease
+			loaded = tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+				Where("id = ?", expectation.sourceLeaseID).Limit(1).Find(&sourceLease)
+			if loaded.Error != nil || loaded.RowsAffected != 1 ||
+				!sourceLease.AbsoluteDeadline.Equal(expectation.absoluteDeadline) ||
+				recoveryAuthoritySourceFenceDigest(recoverySourceFence(sourceLease)) != expectation.sourceFenceDigest {
+				return ErrRecoveryTargetChanged
+			}
+			claim := RecoveryWorkerClaim{
+				JobID: expectation.jobID, AttemptID: expectation.attemptID, NodeLeaseID: expectation.nodeLeaseID,
+				WorkerID: expectation.workerID, AttemptFence: expectation.attemptFence, NodeFence: expectation.nodeFence,
+				TransitionRevision: expectation.jobTransitionRevision, LeaseExpiresAt: sourceLease.LeaseExpiresAt,
+				AbsoluteDeadline: expectation.absoluteDeadline, SourceFence: recoverySourceFence(sourceLease),
+			}
+			now := time.Now().UTC()
+			if source.now != nil {
+				now = source.now().UTC()
+			}
+			current, captureErr := loadRecoveryAuthorityTargetExpectationTx(ctx, tx, claim,
+				recoveryAuthorityTargetIntent{phase: expectation.phase, itemID: expectation.currentItemID}, now)
+			if captureErr != nil || current != expectation {
+				return ErrRecoveryTargetChanged
+			}
+			executionDeadline = expectation.absoluteDeadline.UTC()
+		}
 		return nil
 	})
 	if err != nil {
@@ -810,6 +838,9 @@ func (source *recoveryEligibilityTargetGORMPlanSource) ResolveRecoveryEligibilit
 	expiresAt := preflight.ExpiresAt.UTC()
 	if draftPreflight {
 		expiresAt = plan.PreflightExpiresAt.UTC()
+	}
+	if !executionDeadline.IsZero() {
+		expiresAt = executionDeadline
 	}
 	return recoveryEligibilityTargetPlanSnapshot{
 		privateRelativeLocator: plan.EncryptedTargetRelativePath,

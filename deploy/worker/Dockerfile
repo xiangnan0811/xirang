@@ -1,9 +1,9 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:c2b2f90206a6c26bf43422e37fc7e797dbac3ad56d013babecc51b3e7ac98b21 AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:bcae3333b6ca032431447640a87eacfc47cb205a3185b6c194c9c6e5996a2e24 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:cc2245a8c89e61fda1a32adbf884c244bae6983dd099a283ad51e3f6bdadc8dd AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:80a4ce3a77a332ab111dba55a4150b25c903d883c141a5e88b30cfaacb114a27 AS worker-runtime-inputs
 
-# Retained golang:1.27.4-alpine3.24 platform images; upstream identities are in the lock.
-FROM docker.io/linnea7171/xirang@sha256:adf296efebd945f153f77f6fe1b7806be3f50f09c7edbc4f815deb8cb1932da4 AS worker-builder
+# Retained golang:1.27.5-alpine3.24 platform images; upstream identities are in the lock.
+FROM docker.io/linnea7171/xirang@sha256:a9170311b242da49b47c49bb92271436e180db03ce3d14c606a3226092e7291b AS worker-builder
 
 WORKDIR /src/backend
 ARG TARGETOS

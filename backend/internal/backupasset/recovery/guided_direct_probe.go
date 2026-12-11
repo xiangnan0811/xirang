@@ -338,3 +338,73 @@ func guidedProtectedPathSafe(ctx context.Context, client recoveryEligibilityTarg
 	}
 	return true
 }
+
+// Each component is checked before the next is touched. The final marker is
+// emitted only after all checks, so partial or malformed output is rejected.
+const guidedDirectDirectoryScript = `set -eu
+export LC_ALL=C
+base=$1
+rest=$2
+checks=$3
+p=$base
+while :; do
+  check=${checks%%,*}
+  case "$checks" in *,*) checks=${checks#*,};; *) checks=;; esac
+  if [ "$check" != - ]; then
+    if ! raw=$(stat -c '%f' -- "$p"); then
+      if [ ! -e "$p" ] && [ ! -L "$p" ]; then exit 42; fi
+      exit 1
+    fi
+    case "$raw" in ''|*[!0123456789abcdefABCDEF]*) exit 1;; esac
+    n=$((0x$raw))
+    [ $((n & 61440)) -eq 16384 ] || exit 42
+    case "$check" in
+      any|private|e*|p*) ;;
+      *) exit 1;;
+    esac
+    case "$check" in private|p*) [ $((n & 511)) -eq 448 ] || exit 42;; esac
+    physical=$(CDPATH= cd -P "$p" && printf '%sX' "$PWD") || exit 1
+    [ "$physical" = "${p}X" ] || exit 42
+    case "$check" in private) :;; e*|p*) expected=${check#?}; [ $((n & 4095)) -eq "$((0$expected))" ] || exit 42;; esac
+  fi
+  if [ -z "$rest" ]; then
+    [ -z "$checks" ] || exit 1
+    break
+  fi
+  [ -n "$checks" ] || exit 1
+  part=${rest%%/*}
+  case "$rest" in */*) rest=${rest#*/};; *) rest=;; esac
+  if [ "$p" = / ]; then p=/$part; else p=$p/$part; fi
+done
+printf 'ok\n'
+`
+
+func runGuidedDirectDirectoryProbe(client *ssh.Client, base, relative string, checks []string) error {
+	if client == nil || base == "" || len(base) > 4096 || len(relative) > 8192 ||
+		len(checks) == 0 || len(checks) > 4098 {
+		return ErrRecoveryTargetUnavailable
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return ErrRecoveryTargetUnavailable
+	}
+	defer func() { _ = session.Close() }()
+	var output guidedBoundedOutput
+	session.Stdout, session.Stderr = &output, &guidedLimitedDiscard{}
+	command := "sh -c " + guidedShellQuote(guidedDirectDirectoryScript) + " sh " +
+		guidedShellQuote(base) + " " + guidedShellQuote(relative) + " " + guidedShellQuote(strings.Join(checks, ","))
+	if err := session.Start(command); err != nil {
+		return ErrRecoveryTargetUnavailable
+	}
+	if err := session.Wait(); err != nil {
+		var exitErr *ssh.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitStatus() == 42 {
+			return ErrRecoveryTargetChanged
+		}
+		return ErrRecoveryTargetUnavailable
+	}
+	if output.String() != "ok\n" {
+		return ErrRecoveryTargetUnavailable
+	}
+	return nil
+}

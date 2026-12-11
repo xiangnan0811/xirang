@@ -2538,7 +2538,7 @@ type managedRecoveryGuidedExpirySettler interface {
 }
 
 type managedRecoveryClaimFencer interface {
-	CancelJob(context.Context, string) error
+	CancelClaim(context.Context, recovery.RecoveryWorkerClaim) error
 }
 
 type managedRecoveryClaimExecutor interface {
@@ -3242,7 +3242,7 @@ func (worker *managedRecoveryWorker) executeClaim(
 	if claim.AbsoluteDeadline.IsZero() || claim.LeaseExpiresAt.IsZero() ||
 		!now.Before(claim.AbsoluteDeadline.UTC()) ||
 		claim.LeaseExpiresAt.UTC().After(claim.AbsoluteDeadline.UTC()) {
-		fenceErr := worker.fencer.CancelJob(context.WithoutCancel(ctx), claim.JobID)
+		fenceErr := worker.fencer.CancelClaim(context.WithoutCancel(ctx), claim)
 		return errors.Join(recovery.ErrRecoveryWorkerFenceLost, fenceErr)
 	}
 	claimCtx, cancel := context.WithDeadline(ctx, claim.AbsoluteDeadline.UTC())
@@ -3254,7 +3254,7 @@ func (worker *managedRecoveryWorker) executeClaim(
 		heartbeatTimer = worker.newHeartbeatTimer(delay)
 		if heartbeatTimer == nil {
 			cancel()
-			fenceErr := worker.fencer.CancelJob(context.WithoutCancel(ctx), claim.JobID)
+			fenceErr := worker.fencer.CancelClaim(context.WithoutCancel(ctx), claim)
 			return errors.Join(fmt.Errorf("%w: Recovery heartbeat timer unavailable", backupasset.ErrInvalidState), fenceErr)
 		}
 		heartbeatTick = heartbeatTimer.Chan()
@@ -3284,7 +3284,7 @@ func (worker *managedRecoveryWorker) executeClaim(
 			var pause *managedRecoveryDeleteAuthorizationPause
 			if errors.As(err, &pause) && pause != nil && pause.valid() &&
 				pause.JobID == current.JobID && pause.AttemptID == current.AttemptID {
-				worker.recordDeleteAuthorizationPause(*pause)
+				worker.recordDeleteAuthorizationPause(current, *pause)
 				deleteHandoff = worker.deleteAuthorizationHandoffChannel(claim)
 				if deleteHandoff == nil {
 					return recovery.ErrRecoveryWorkerFenceLost
@@ -3297,7 +3297,9 @@ func (worker *managedRecoveryWorker) executeClaim(
 			if handoff.JobID != current.JobID || handoff.AttemptID != current.AttemptID || !handoff.valid() {
 				return recovery.ErrRecoveryWorkerFenceLost
 			}
-			worker.consumeDeleteAuthorizationHandoff(current.JobID)
+			if !worker.consumeDeleteAuthorizationHandoff(current) {
+				return recovery.ErrRecoveryWorkerFenceLost
+			}
 			startExecution(current, handoff.GrantSecret)
 			handoff.GrantSecret = ""
 		case <-claimCtx.Done():
@@ -3310,7 +3312,7 @@ func (worker *managedRecoveryWorker) executeClaim(
 			renewed, err := worker.heartbeat.Heartbeat(claimCtx, current)
 			if err != nil {
 				cancel()
-				fenceErr := worker.fencer.CancelJob(context.WithoutCancel(ctx), claim.JobID)
+				fenceErr := worker.fencer.CancelClaim(context.WithoutCancel(ctx), current)
 				if executionActive {
 					<-executionDone
 				}
@@ -3325,7 +3327,7 @@ func (worker *managedRecoveryWorker) executeClaim(
 				!renewed.LeaseExpiresAt.UTC().After(now) ||
 				renewed.LeaseExpiresAt.UTC().After(current.AbsoluteDeadline.UTC()) {
 				cancel()
-				fenceErr := worker.fencer.CancelJob(context.WithoutCancel(ctx), claim.JobID)
+				fenceErr := worker.fencer.CancelClaim(context.WithoutCancel(ctx), current)
 				if executionActive {
 					<-executionDone
 				}
@@ -3408,20 +3410,28 @@ func (worker *managedRecoveryWorker) FenceActiveClaims(ctx context.Context) erro
 		return fmt.Errorf("%w: Recovery worker fencing unavailable", backupasset.ErrInvalidState)
 	}
 	worker.activeMu.Lock()
-	jobIDs := make([]string, 0, len(worker.activeClaims))
-	for jobID := range worker.activeClaims {
-		jobIDs = append(jobIDs, jobID)
+	claims := make([]recovery.RecoveryWorkerClaim, 0, len(worker.activeClaims))
+	for _, claim := range worker.activeClaims {
+		claims = append(claims, claim)
 	}
 	worker.activeMu.Unlock()
-	slices.Sort(jobIDs)
+	slices.SortFunc(claims, func(left, right recovery.RecoveryWorkerClaim) int { return strings.Compare(left.JobID, right.JobID) })
 	var errs []error
-	for _, jobID := range jobIDs {
-		err := fencer.CancelJob(nonNilRecoveryRuntimeContext(ctx), jobID)
+	for _, claim := range claims {
+		err := fencer.CancelClaim(nonNilRecoveryRuntimeContext(ctx), claim)
 		if !errors.Is(err, recovery.ErrRecoveryWorkerFenceLost) {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func sameManagedRecoveryClaim(left, right recovery.RecoveryWorkerClaim) bool {
+	return left.JobID == right.JobID && left.AttemptID == right.AttemptID &&
+		left.NodeLeaseID == right.NodeLeaseID && left.WorkerID == right.WorkerID &&
+		left.AttemptFence == right.AttemptFence && left.NodeFence == right.NodeFence &&
+		left.TransitionRevision == right.TransitionRevision && left.SourceFence == right.SourceFence &&
+		left.AbsoluteDeadline.Equal(right.AbsoluteDeadline)
 }
 
 func (worker *managedRecoveryWorker) trackActiveClaim(claim recovery.RecoveryWorkerClaim) {
@@ -3435,7 +3445,7 @@ func (worker *managedRecoveryWorker) trackActiveClaim(claim recovery.RecoveryWor
 
 func (worker *managedRecoveryWorker) updateActiveClaim(claim recovery.RecoveryWorkerClaim) {
 	worker.activeMu.Lock()
-	if _, active := worker.activeClaims[claim.JobID]; active {
+	if active, ok := worker.activeClaims[claim.JobID]; ok && sameManagedRecoveryClaim(active, claim) {
 		worker.activeClaims[claim.JobID] = claim
 	}
 	worker.activeMu.Unlock()
@@ -3443,10 +3453,12 @@ func (worker *managedRecoveryWorker) updateActiveClaim(claim recovery.RecoveryWo
 
 func (worker *managedRecoveryWorker) finishActiveClaim(claim recovery.RecoveryWorkerClaim) {
 	worker.activeMu.Lock()
-	delete(worker.activeClaims, claim.JobID)
-	delete(worker.deleteHandoffs, claim.JobID)
-	delete(worker.deletePauses, claim.JobID)
-	delete(worker.deleteOffers, claim.JobID)
+	if active, ok := worker.activeClaims[claim.JobID]; ok && sameManagedRecoveryClaim(active, claim) {
+		delete(worker.activeClaims, claim.JobID)
+		delete(worker.deleteHandoffs, claim.JobID)
+		delete(worker.deletePauses, claim.JobID)
+		delete(worker.deleteOffers, claim.JobID)
+	}
 	worker.activeMu.Unlock()
 }
 
@@ -3456,8 +3468,7 @@ func (worker *managedRecoveryWorker) deleteAuthorizationHandoffChannel(
 	worker.activeMu.Lock()
 	defer worker.activeMu.Unlock()
 	active, ok := worker.activeClaims[claim.JobID]
-	if !ok || active.AttemptID != claim.AttemptID || active.NodeLeaseID != claim.NodeLeaseID ||
-		active.AttemptFence != claim.AttemptFence || active.NodeFence != claim.NodeFence {
+	if !ok || !sameManagedRecoveryClaim(active, claim) {
 		return nil
 	}
 	return worker.deleteHandoffs[claim.JobID]
@@ -3499,18 +3510,25 @@ func (worker *managedRecoveryWorker) offerDeleteAuthorization(
 	}
 }
 
-func (worker *managedRecoveryWorker) consumeDeleteAuthorizationHandoff(jobID string) {
+func (worker *managedRecoveryWorker) consumeDeleteAuthorizationHandoff(claim recovery.RecoveryWorkerClaim) bool {
 	worker.activeMu.Lock()
-	delete(worker.deleteHandoffs, jobID)
-	delete(worker.deletePauses, jobID)
-	worker.activeMu.Unlock()
+	defer worker.activeMu.Unlock()
+	if active, ok := worker.activeClaims[claim.JobID]; !ok || !sameManagedRecoveryClaim(active, claim) {
+		return false
+	}
+	delete(worker.deleteHandoffs, claim.JobID)
+	delete(worker.deletePauses, claim.JobID)
+	return true
 }
 
 func (worker *managedRecoveryWorker) recordDeleteAuthorizationPause(
-	pause managedRecoveryDeleteAuthorizationPause,
+	claim recovery.RecoveryWorkerClaim, pause managedRecoveryDeleteAuthorizationPause,
 ) {
 	worker.activeMu.Lock()
-	worker.deletePauses[pause.JobID] = pause
+	if active, ok := worker.activeClaims[claim.JobID]; ok && sameManagedRecoveryClaim(active, claim) &&
+		pause.JobID == claim.JobID && pause.AttemptID == claim.AttemptID {
+		worker.deletePauses[pause.JobID] = pause
+	}
 	worker.activeMu.Unlock()
 }
 

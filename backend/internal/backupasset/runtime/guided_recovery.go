@@ -369,7 +369,7 @@ func (runtime *Runtime) GetGuidedDelivery(ctx context.Context, requesterID uint,
 		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
 	}
 	switch delivery.FailureCode {
-	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space":
+	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space", "execution_timeout":
 	default:
 		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
 	}

@@ -7085,3 +7085,133 @@ func recoveryTargetChainAdvanceForTest(
 		TargetRevision:       "target-revision-e",
 	}
 }
+
+func TestGuidedDeadlineOwnsPristineAndRuntimeCancellationSettlement(t *testing.T) {
+	for _, action := range []string{"pristine", "runtime_cancel", "runtime_cancel_crossing"} {
+		t.Run(action, func(t *testing.T) {
+			fixture, coordinator, claim, _, _ := newGuidedWorkerFixture(t, false)
+			fixture.now = claim.AbsoluteDeadline
+			if action == "runtime_cancel_crossing" {
+				fixture.now = claim.AbsoluteDeadline.Add(-time.Second)
+				calls := 0
+				coordinator.now = func() time.Time {
+					calls++
+					if calls >= 3 {
+						return claim.AbsoluteDeadline
+					}
+					return fixture.now
+				}
+			}
+			var err error
+			if action == "pristine" {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				err = coordinator.failPristineExecution(ctx, claim, context.DeadlineExceeded)
+			} else {
+				err = coordinator.CancelJob(context.Background(), claim.JobID)
+			}
+			if !errors.Is(err, ErrRecoveryWorkerFenceLost) {
+				t.Fatalf("deadline disposition error=%v", err)
+			}
+			var job model.BackupAssetRecoveryJob
+			if err := fixture.db.Where("id = ?", claim.JobID).Take(&job).Error; err != nil {
+				t.Fatal(err)
+			}
+			if job.State != string(JobStateRunning) || job.TransitionRevision != claim.TransitionRevision {
+				t.Fatalf("deadline race committed job disposition: %+v", job)
+			}
+			fixture.now = claim.AbsoluteDeadline
+			coordinator.now = func() time.Time { return fixture.now }
+			if err := coordinator.SettleExpiredGuidedJobs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			var delivery model.BackupAssetRecoveryDelivery
+			if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
+				t.Fatal(err)
+			}
+			if delivery.Phase != "failed" || delivery.FailureCode != "execution_timeout" {
+				t.Fatalf("guided deadline delivery=%+v", delivery)
+			}
+		})
+	}
+}
+
+func TestRecoveryCancelClaimPreservesReplacementAndAcceptsRenewal(t *testing.T) {
+	t.Run("takeover is not canceled by old owner", func(t *testing.T) {
+		fixture := newRecoveryExecutionFixture(t)
+		if _, err := fixture.service.Authorize(context.Background(), fixture.request); err != nil {
+			t.Fatal(err)
+		}
+		coordinator := newRecoveryWorkerCoordinator(t, fixture)
+		old, found, err := coordinator.ClaimNext(context.Background(), "old-owner")
+		if err != nil || !found {
+			t.Fatalf("claim: found=%t err=%v", found, err)
+		}
+		fixture.now = old.LeaseExpiresAt.Add(time.Second)
+		replacement, found, err := coordinator.TakeoverExpired(context.Background(), "new-owner")
+		if err != nil || !found {
+			t.Fatalf("takeover: found=%t err=%v", found, err)
+		}
+		if err := coordinator.CancelClaim(context.Background(), old); !errors.Is(err, ErrRecoveryWorkerFenceLost) {
+			t.Fatalf("stale cancellation error=%v", err)
+		}
+		var job model.BackupAssetRecoveryJob
+		var attempt model.BackupAssetRecoveryAttempt
+		var node model.BackupAssetRecoveryNodeLease
+		var source model.RecoveryPointLease
+		if err := fixture.db.Where("id = ?", replacement.JobID).Take(&job).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.Where("id = ?", replacement.AttemptID).Take(&attempt).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.Where("id = ?", replacement.NodeLeaseID).Take(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.Where("id = ?", replacement.SourceFence.LeaseID).Take(&source).Error; err != nil {
+			t.Fatal(err)
+		}
+		if job.State != string(JobStateRunning) || job.TransitionRevision != replacement.TransitionRevision ||
+			attempt.State != string(AttemptStateRunning) || node.State != "active" || source.Status != string(backupasset.LeaseActive) {
+			t.Fatal("stale owner changed replacement authority")
+		}
+		for name, alter := range map[string]func(*RecoveryWorkerClaim){
+			"attempt owner": func(c *RecoveryWorkerClaim) { c.WorkerID = "other-owner" },
+			"attempt fence": func(c *RecoveryWorkerClaim) { c.AttemptFence++ },
+			"node lease":    func(c *RecoveryWorkerClaim) { c.NodeLeaseID = strings.Repeat("1", 32) },
+			"node fence":    func(c *RecoveryWorkerClaim) { c.NodeFence++ },
+			"source lease":  func(c *RecoveryWorkerClaim) { c.SourceFence.LeaseID = strings.Repeat("2", 32) },
+			"source token":  func(c *RecoveryWorkerClaim) { c.SourceFence.FenceToken = strings.Repeat("3", 64) },
+			"deadline":      func(c *RecoveryWorkerClaim) { c.AbsoluteDeadline = c.AbsoluteDeadline.Add(time.Minute) },
+		} {
+			modified := replacement
+			alter(&modified)
+			if err := coordinator.CancelClaim(context.Background(), modified); !errors.Is(err, ErrRecoveryWorkerFenceLost) {
+				t.Fatalf("altered %s cancellation error=%v", name, err)
+			}
+		}
+		if err := coordinator.CancelClaim(context.Background(), replacement); err != nil {
+			t.Fatalf("current owner cancellation: %v", err)
+		}
+	})
+	t.Run("same fence remains valid after heartbeat", func(t *testing.T) {
+		fixture := newRecoveryExecutionFixture(t)
+		if _, err := fixture.service.Authorize(context.Background(), fixture.request); err != nil {
+			t.Fatal(err)
+		}
+		coordinator := newRecoveryWorkerCoordinator(t, fixture)
+		claim, found, err := coordinator.ClaimNext(context.Background(), "renewed-owner")
+		if err != nil || !found {
+			t.Fatalf("claim: found=%t err=%v", found, err)
+		}
+		fixture.now = claim.LeaseExpiresAt.Add(-time.Minute)
+		if _, err := coordinator.Heartbeat(context.Background(), claim); err != nil {
+			t.Fatal(err)
+		}
+		fixture.now = claim.LeaseExpiresAt.Add(time.Second)
+		claim.LeaseExpiresAt = time.Time{}
+		if err := coordinator.CancelClaim(context.Background(), claim); err != nil {
+			t.Fatalf("same claim cancellation after renewal: %v", err)
+		}
+	})
+}

@@ -260,11 +260,11 @@
     },
     {
       "arch": "x86_64",
-      "file": "dbus-libs-1.16.2-r1.apk",
+      "file": "dbus-libs-1.16.6-r0.apk",
       "name": "dbus-libs",
-      "sha256": "03db1045a6983f8fa7638eed2327d3b149355aab1080875f230f2bd7e8f9596f",
-      "size": 130204,
-      "version": "1.16.2-r1"
+      "sha256": "3cafdaf4a106d502c11c5a3c9571be91a931637753507d5f28a9481207ebf7fa",
+      "size": 130433,
+      "version": "1.16.6-r0"
     },
     {
       "arch": "x86_64",
@@ -3232,7 +3232,7 @@
     {
       "arch": "x86_64",
       "name": "dbus-libs",
-      "version": "1.16.2-r1"
+      "version": "1.16.6-r0"
     },
     {
       "arch": "x86_64",

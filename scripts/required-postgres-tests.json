@@ -1995,6 +1995,16 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres",
+          "required_paths": [
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/before_first_write/launch=false",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/before_first_write/launch=true",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/during_first_write/launch=false",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/during_first_write/launch=true"
+          ]
+        },
+        {
           "name": "TestRecoveryAuthorityTargetDurablePostgres",
           "required_paths": [
             "TestRecoveryAuthorityTargetDurablePostgres",

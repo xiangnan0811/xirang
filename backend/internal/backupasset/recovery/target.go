@@ -504,6 +504,7 @@ type recoveryDirectoryInitialization struct {
 
 type recoverySFTPClient struct {
 	client               *sftp.Client
+	directMetadata       *ssh.Client
 	directoryMu          sync.Mutex
 	directorySession     recoverySFTPDirectorySession
 	directoryInit        *recoveryDirectoryInitialization
@@ -860,7 +861,7 @@ func newRecoveryTargetSessionFactory(
 			if client == nil {
 				return nil, ErrRecoveryTargetUnavailable
 			}
-			sftpClient, err := sftp.NewClient(client)
+			sftpClient, err := sftp.NewClient(client, sftp.UseConcurrentWrites(true))
 			if err != nil {
 				return nil, err
 			}
@@ -1056,6 +1057,9 @@ func (factory *recoveryTargetSessionFactory) openGuidedEffectSession(ctx context
 	if err := validateGuidedEffectParent(ctx, session.sshClient, binding); err != nil {
 		_ = session.Close()
 		return nil, err
+	}
+	if client, ok := session.client.(*recoverySFTPClient); ok {
+		client.directMetadata = session.sshClient
 	}
 	if err := ctx.Err(); err != nil {
 		_ = session.Close()
@@ -9630,7 +9634,11 @@ func prepareRecoveryCreateParents(
 	if validateRecoveryCreateParentAuthority(binding, authority, object) != nil {
 		return recoveryPreparedCreateParents{}, ErrInvalidTargetPermit
 	}
-	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
+	if handled, err := validateDirectRecoveryDirectories(client, binding.RootLocator, nil, nil, true); handled {
+		if err != nil {
+			return recoveryPreparedCreateParents{}, err
+		}
+	} else if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
 		return recoveryPreparedCreateParents{}, err
 	}
 
@@ -9714,6 +9722,36 @@ func revalidateRecoveryCreateParents(
 	if prepared.finalPath != path.Join(binding.RootLocator, object.PrivateRelativeLocator) ||
 		len(prepared.parents) != len(components)-1 {
 		return ErrRecoveryTargetChanged
+	}
+	if directRecoveryMetadataClient(client) != nil {
+		checks := make([]string, 0, len(prepared.parents))
+		current := binding.RootLocator
+		for index, component := range components[:len(components)-1] {
+			current = path.Join(current, component)
+			snapshot := prepared.parents[index]
+			if snapshot.path != current || snapshot.mode&os.ModeDir == 0 ||
+				snapshot.mode & ^(os.ModeDir|os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 ||
+				(authority.targetMode == TargetModeIsolated && snapshot.mode.Perm() != 0o700) {
+				return ErrRecoveryTargetChanged
+			}
+			mode := uint32(snapshot.mode.Perm())
+			if snapshot.mode&os.ModeSetuid != 0 {
+				mode |= 0o4000
+			}
+			if snapshot.mode&os.ModeSetgid != 0 {
+				mode |= 0o2000
+			}
+			if snapshot.mode&os.ModeSticky != 0 {
+				mode |= 0o1000
+			}
+			prefix := "e"
+			if authority.targetMode == TargetModeIsolated {
+				prefix = "p"
+			}
+			checks = append(checks, prefix+strconv.FormatUint(uint64(mode), 8))
+		}
+		_, err := validateDirectRecoveryDirectories(client, binding.RootLocator, components[:len(components)-1], checks, true)
+		return err
 	}
 	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
 		return err
@@ -9875,19 +9913,70 @@ func writeRecoveryRegularContent(
 		return ErrRecoveryTargetUnavailable
 	}
 	hasher := sha256.New()
-	copied, err := io.CopyN(io.MultiWriter(file, hasher), content, expectedBytes)
+	copied, err := copyRecoveryExact(io.MultiWriter(file, hasher), content, expectedBytes)
 	if err != nil || copied != expectedBytes {
 		return ErrRecoveryTargetUnavailable
 	}
 	var extra [1]byte
 	count, err := content.Read(extra[:])
-	if count != 0 || err == nil || !errors.Is(err, io.EOF) {
+	if count != 0 || err != io.EOF {
 		return ErrRecoveryTargetUnavailable
 	}
 	if hex.EncodeToString(hasher.Sum(nil)) != expectedDigest {
 		return ErrRecoveryTargetUnavailable
 	}
 	return nil
+}
+
+// copyRecoveryExact keeps a bounded window large enough for SFTP to pipeline
+// requests. A positive short read with EOF is retried: some SFTP servers send
+// short data packets before the actual end of a file. Non-EOF errors are never
+// discarded, even when accompanied by the last expected bytes.
+func copyRecoveryExact(dst io.Writer, src io.Reader, size int64) (int64, error) {
+	if size == 0 {
+		return 0, nil
+	}
+	const window = 2 * 1024 * 1024
+	bufferSize := int64(window)
+	if size < bufferSize {
+		bufferSize = size
+	}
+	buffer := make([]byte, int(bufferSize))
+	var copied int64
+	for copied < size {
+		want := len(buffer)
+		if remaining := size - copied; remaining < int64(want) {
+			want = int(remaining)
+		}
+		filled, emptyReads := 0, 0
+		for filled < want {
+			n, err := src.Read(buffer[filled:want])
+			filled += n
+			if err != nil && err != io.EOF {
+				return copied, err
+			}
+			if n == 0 {
+				if err != nil {
+					return copied, err
+				}
+				emptyReads++
+				if emptyReads >= 100 {
+					return copied, io.ErrNoProgress
+				}
+			} else {
+				emptyReads = 0
+			}
+		}
+		written, err := dst.Write(buffer[:filled])
+		copied += int64(written)
+		if err != nil {
+			return copied, err
+		}
+		if written != filled {
+			return copied, io.ErrShortWrite
+		}
+	}
+	return copied, nil
 }
 
 func validateRecoveryFinalAbsent(
@@ -9936,10 +10025,24 @@ func validateRecoveryVerifyCanonicalParents(
 		validateRecoveryVerifyNamespace(object.PrivateRelativeLocator, jobID, mode, binding.Direct) != nil {
 		return "", ErrInvalidTargetPermit
 	}
+	components := strings.Split(object.PrivateRelativeLocator, "/")
+	if directRecoveryMetadataClient(client) != nil {
+		checks := make([]string, len(components)-1)
+		for index := range checks {
+			checks[index] = "any"
+			if mode == TargetModeIsolated && index < 2 {
+				checks[index] = "private"
+			}
+		}
+		_, err := validateDirectRecoveryDirectories(client, binding.RootLocator, components[:len(components)-1], checks, true)
+		if err != nil {
+			return "", err
+		}
+		return path.Join(binding.RootLocator, object.PrivateRelativeLocator), nil
+	}
 	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
 		return "", err
 	}
-	components := strings.Split(object.PrivateRelativeLocator, "/")
 	current := binding.RootLocator
 	for index, component := range components[:len(components)-1] {
 		current = path.Join(current, component)
@@ -9949,6 +10052,52 @@ func validateRecoveryVerifyCanonicalParents(
 		}
 	}
 	return path.Join(binding.RootLocator, object.PrivateRelativeLocator), nil
+}
+
+// Direct sessions may observe a whole ordered phase locally on the same
+// authenticated transport. Test doubles and registered targets keep SFTP.
+func directRecoveryMetadataClient(client recoveryTargetSFTPClient) *ssh.Client {
+	if tracked, ok := client.(*recoveryResultTrackedSFTPClient); ok {
+		client = tracked.recoveryTargetSFTPClient
+	}
+	if direct, ok := client.(*recoverySFTPClient); ok {
+		return direct.directMetadata
+	}
+	return nil
+}
+
+func validateDirectRecoveryDirectories(client recoveryTargetSFTPClient, root string, components, checks []string, includeRoot bool) (bool, error) {
+	sshClient := directRecoveryMetadataClient(client)
+	if sshClient == nil {
+		return false, nil
+	}
+	if !path.IsAbs(root) || path.Clean(root) != root || root == "/" || len(root) > 4096 || len(components) != len(checks) {
+		return true, ErrRecoveryTargetChanged
+	}
+	for _, component := range components {
+		if component == "" || component == "." || component == ".." || strings.ContainsAny(component, "/\x00") {
+			return true, ErrRecoveryTargetChanged
+		}
+	}
+	base, relative := root, strings.Join(components, "/")
+	allChecks := make([]string, 0, len(checks)+strings.Count(root, "/")+1)
+	if includeRoot {
+		base = "/"
+		relative = strings.TrimPrefix(root, "/")
+		if len(components) != 0 {
+			relative += "/" + strings.Join(components, "/")
+		}
+		for range strings.Count(root, "/") + 1 {
+			allChecks = append(allChecks, "any")
+		}
+	} else {
+		if len(components) == 0 {
+			return true, nil
+		}
+		allChecks = append(allChecks, "-")
+	}
+	allChecks = append(allChecks, checks...)
+	return true, runGuidedDirectDirectoryProbe(sshClient, base, relative, allChecks)
 }
 
 func validateRecoveryRootPrefixes(client recoveryTargetSFTPClient, root string) error {
@@ -10187,7 +10336,7 @@ func readRecoveryPresentRegularFile(
 		return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
 	}
 	hasher := sha256.New()
-	copied, err := io.CopyN(hasher, file, expectation.Bytes)
+	copied, err := copyRecoveryExact(hasher, file, expectation.Bytes)
 	if err != nil || copied != expectation.Bytes {
 		_ = file.Close()
 		if errors.Is(err, sftp.ErrSSHFxConnectionLost) {
@@ -10208,7 +10357,7 @@ func readRecoveryPresentRegularFile(
 		_ = file.Close()
 		return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
 	}
-	if !errors.Is(extraErr, io.EOF) {
+	if extraErr != io.EOF {
 		_ = file.Close()
 		return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetUnavailable
 	}
@@ -10676,6 +10825,17 @@ func validateRecoveryStructuralParents(client recoveryTargetSFTPClient, binding 
 		return "", err
 	}
 	components := strings.Split(object.PrivateRelativeLocator, "/")
+	if directRecoveryMetadataClient(client) != nil {
+		checks := make([]string, len(components)-1)
+		for index := range checks {
+			checks[index] = "private"
+		}
+		_, err := validateDirectRecoveryDirectories(client, binding.RootLocator, components[:len(components)-1], checks, false)
+		if err != nil {
+			return "", err
+		}
+		return finalPath, nil
+	}
 	current := binding.RootLocator
 	for _, component := range components[:len(components)-1] {
 		current = path.Join(current, component)

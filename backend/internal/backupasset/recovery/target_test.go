@@ -3530,7 +3530,7 @@ func TestRecoverySFTPTargetVerifyPresentRegularFile(t *testing.T) {
 		}
 		client := fixture.clients[len(fixture.clients)-1]
 		if client.openCalls != 1 || client.readBytes != len(payload) ||
-			client.maxReadRequest <= 0 || client.maxReadRequest > 32*1024 {
+			client.maxReadRequest <= 0 || client.maxReadRequest > 2*1024*1024 {
 			t.Fatalf("bounded verify reads: opens=%d bytes=%d/%d max-request=%d",
 				client.openCalls, client.readBytes, len(payload), client.maxReadRequest)
 		}
@@ -3884,7 +3884,12 @@ func TestRecoverySFTPTargetVerifyRejectsPathContentAndStatDrift(t *testing.T) {
 	t.Run("short read", func(t *testing.T) {
 		value := newRecoverySFTPVerifyCaseForTest(t, "item.bin", payload)
 		value.decorateFile = func(file *recoveryScriptedSFTPFile) {
+			first := true
 			file.read = func(buffer []byte) (int, error) {
+				if !first {
+					return 0, io.EOF
+				}
+				first = false
 				limit := len(buffer) / 2
 				if limit == 0 {
 					limit = 1
@@ -4483,7 +4488,7 @@ func TestRecoverySFTPTargetLstatPresentIdentityMatrix(t *testing.T) {
 			}
 			if testCase.kind == TargetEntryRegular {
 				if base.openCalls != 2 || base.readBytes != 2*len(payload) ||
-					base.maxReadRequest <= 0 || base.maxReadRequest > recoveryResultReadChunkBytes {
+					base.maxReadRequest <= 0 || base.maxReadRequest > 2*1024*1024 {
 					t.Fatalf("regular Lstat bounded reads opens=%d bytes=%d/%d max=%d",
 						base.openCalls, base.readBytes, 2*len(payload), base.maxReadRequest)
 				}
@@ -10759,6 +10764,79 @@ func TestRecoveryReadPresentRegularFileAcceptsFileEOF(t *testing.T) {
 	}
 }
 
+func TestRecoveryRegularTransferPipelinesAndPreservesAcknowledgements(t *testing.T) {
+	payload := bytes.Repeat([]byte("recovery-content-"), 140000)
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	t.Run("large exact write", func(t *testing.T) {
+		var output bytes.Buffer
+		maxWrite := 0
+		file := &recoveryScriptedSFTPFile{write: func(p []byte) (int, error) {
+			if len(p) > maxWrite {
+				maxWrite = len(p)
+			}
+			return output.Write(p)
+		}}
+		if err := writeRecoveryRegularContent(file, bytes.NewReader(payload), int64(len(payload)), digest); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(output.Bytes(), payload) || maxWrite <= 32*1024 || maxWrite > 2*1024*1024 {
+			t.Fatalf("content differs or write window out of bounds: max=%d", maxWrite)
+		}
+	})
+	t.Run("final read error", func(t *testing.T) {
+		small := payload[:12345]
+		smallSum := sha256.Sum256(small)
+		reader := &recoveryReadTrackingReader{read: func(p []byte) (int, error) {
+			return copy(p, small), errors.New("source read failed")
+		}}
+		file := &recoveryScriptedSFTPFile{write: func(p []byte) (int, error) { return len(p), nil }}
+		if err := writeRecoveryRegularContent(file, reader, int64(len(small)), hex.EncodeToString(smallSum[:])); !errors.Is(err, ErrRecoveryTargetUnavailable) {
+			t.Fatalf("read error accepted: %v", err)
+		}
+	})
+	t.Run("final write error", func(t *testing.T) {
+		small := payload[:12345]
+		smallSum := sha256.Sum256(small)
+		file := &recoveryScriptedSFTPFile{write: func(p []byte) (int, error) {
+			return len(p), errors.New("write acknowledgement failed")
+		}}
+		if err := writeRecoveryRegularContent(file, bytes.NewReader(small), int64(len(small)), hex.EncodeToString(smallSum[:])); !errors.Is(err, ErrRecoveryTargetUnavailable) {
+			t.Fatalf("write error accepted: %v", err)
+		}
+	})
+}
+
+func TestRecoveryReadPresentRegularFileContinuesPositiveShortEOF(t *testing.T) {
+	payload := bytes.Repeat([]byte("short-packet-content"), 4000)
+	value := newRecoverySFTPDeleteCaptureCaseForTest(t, payload)
+	maxRead := 0
+	value.client.open = func(name string) (recoveryTargetSFTPFile, error) {
+		file, err := value.base.Open(name)
+		if err != nil {
+			return file, err
+		}
+		return &recoveryScriptedSFTPFile{base: file, read: func(p []byte) (int, error) {
+			if len(p) > maxRead {
+				maxRead = len(p)
+			}
+			if len(p) > 8191 {
+				p = p[:8191]
+			}
+			n, err := file.Read(p)
+			if n > 0 {
+				return n, io.EOF
+			}
+			return n, err
+		}}, nil
+	}
+	digest, size, _, err := readRecoveryPresentRegularFile(value.client, value.finalPath, PresentExpectation{Bytes: int64(len(payload))})
+	sum := sha256.Sum256(payload)
+	if err != nil || size != int64(len(payload)) || digest != hex.EncodeToString(sum[:]) || maxRead <= 32*1024 || maxRead > 2*1024*1024 {
+		t.Fatalf("digest=%q size=%d max read=%d error=%v", digest, size, maxRead, err)
+	}
+}
+
 func TestRecoverySFTPTargetDeleteCapturesMutationInstantObject(t *testing.T) {
 	t.Run("exact prior is captured after live revalidation", func(t *testing.T) {
 		testCase := newRecoverySFTPDeleteCaptureCaseForTest(t, []byte("exact delete prior payload"))
@@ -11064,7 +11142,7 @@ func TestRecoverySFTPTargetDeleteCapturedIdentityMatrix(t *testing.T) {
 				!validDigest(observation.result.IdentityDigest) {
 				t.Fatalf("%s captured regular observation=%+v error=%v", testCase.name, observation, err)
 			}
-			if value.base.readBytes != len(testCase.payload)*2 || value.base.maxReadRequest > 32<<10 {
+			if value.base.readBytes != len(testCase.payload)*2 || value.base.maxReadRequest > 2*1024*1024 {
 				t.Fatalf("%s captured reads=%d max_request=%d, want two exact reads with bounded buffer",
 					testCase.name, value.base.readBytes, value.base.maxReadRequest)
 			}
@@ -12393,7 +12471,7 @@ func TestRecoverySFTPTargetOverwritePreparesAuthenticatedPost(t *testing.T) {
 					testCase.base.openFilePaths, testCase.base.openFileFlags, testCase.base.syncCalls)
 			}
 			if len(tracker.requests) == 0 || tracker.requests[len(tracker.requests)-1] != 1 ||
-				tracker.maxReadRequest > 32*1024 {
+				tracker.maxReadRequest > 2*1024*1024 {
 				t.Fatalf("post source reads=%v max=%d, want bounded exact EOF proof", tracker.requests, tracker.maxReadRequest)
 			}
 			assertRecoveryOverwritePreparationHasNoRenameOrRemoveForTest(t, testCase.base)
@@ -14434,7 +14512,7 @@ func TestRecoverySFTPTargetOverwriteCapturesExactPriorWithoutReplacement(t *test
 	if err != nil || !bytes.Equal(prior, testCase.priorPayload) {
 		t.Fatalf("captured prior=%q error=%v, want exact expected prior", prior, err)
 	}
-	if testCase.base.maxReadRequest <= 0 || testCase.base.maxReadRequest > recoveryResultReadChunkBytes {
+	if testCase.base.maxReadRequest <= 0 || testCase.base.maxReadRequest > 2*1024*1024 {
 		t.Fatalf("captured prior max read=%d, want bounded full verification", testCase.base.maxReadRequest)
 	}
 	assertRecoveryOverwritePreparedEvidenceForTest(t, testCase)
@@ -15975,7 +16053,7 @@ func TestRecoverySFTPTargetWriteAtomicStreamsExactContent(t *testing.T) {
 				if len(tracker.requests) == 0 || tracker.requests[len(tracker.requests)-1] != 1 {
 					t.Fatalf("exact stream read requests=%v, want final one-byte EOF proof", tracker.requests)
 				}
-				if tracker.maxReadRequest > 32*1024 {
+				if tracker.maxReadRequest > 2*1024*1024 {
 					t.Fatalf("exact stream max read request=%d, want bounded copy buffer", tracker.maxReadRequest)
 				}
 				if testCase.base.renameCalls > 1 {
@@ -16674,7 +16752,7 @@ func TestRecoverySFTPTargetOpenOwnedResultValidatesMarkerAndExactContent(t *test
 					finalOpens++
 				}
 			}
-			if finalOpens != 2 || client.maxReadRequest <= 0 || client.maxReadRequest > 32*1024 ||
+			if finalOpens != 2 || client.maxReadRequest <= 0 || client.maxReadRequest > 2*1024*1024 ||
 				client.mkdirCalls != 0 || client.chmodCalls != 0 || client.openFileCalls != 0 ||
 				client.renameCalls != 0 || client.removeCalls != 0 || client.closeCalls != 1 {
 				t.Fatalf("result-read client=%+v final_opens=%d", client, finalOpens)

@@ -17,7 +17,7 @@
 - BusyBox 及同源子包的安全版本由构建输入锁固定，须重建并替换镜像后生效。没有运行时环境变量覆盖。启用 Worker 的部署按[运行时合同](spec/backend/deployment-runtime.md#内容网关与可选-worker)更新配套镜像和签名制品。
 - 官方镜像的 Go 工具链由 Dockerfile 构建阶段固定；容器启动时设置 `GOTOOLCHAIN` 不会替换已经编译的程序。源码开发的工具链选择与 linter 入口见[贡献指南](../CONTRIBUTING.md#开发环境)，版本同步要求见[Go 工具链升级](maintainers/automation.md#go-工具链升级)。
 - Go 1.27.3 的证书验证安全补丁须重新构建并替换 Core、Worker 与 supercronic 后生效；没有关闭证书拒绝的受支持环境变量，遇到不可信证书须修复证书链。具体漏洞与 Worker 制品重建要求见[Go 工具链升级](maintainers/automation.md#go-工具链升级)。
-- Go 1.27.4 与 Core／Worker 的 libxslt 安全输入由构建时固定，不是运行时开关；修改环境变量或重启旧镜像不会替换旧二进制或库，须重建并替换配套镜像，见[构建输入维护](maintainers/automation.md#构建输入保留与更新)。
+- Go 1.27.5、Go 模块和 Core OpenSSH 客户端随配套镜像交付。升级时替换镜像以加载修复后的二进制和库，见[构建输入维护](maintainers/automation.md#构建输入保留与更新)。
 - Core 的 TIFF 安全补丁通过 Dockerfile 直接锁定 `tiff=4.7.2-r0`；它替换基础镜像携带的旧库，需要重建镜像和容器，不增加运行时配置项。
 - Core 与 Worker 的 Expat 固定为 `libexpat=2.11.0-r0`，并随 libxml2 安全更新配套重建 Core／Worker、两架构闭包及签名制品。此更新无环境变量覆盖或数据迁移，详见[运行时合同](spec/backend/deployment-runtime.md)。
 - Core 的 c-ares 直接锁定为 `1.34.9-r0`，替代软件源已不可安装的 `1.34.8-r0`；须重建并替换 Core 镜像后生效，没有环境变量覆盖，不因此修改 Worker 的显式依赖或工具链 inventory。
@@ -330,7 +330,7 @@ Backfill 每小时任务／字节上限由共享数据库的持久 UTC 整点账
 | `BACKUP_ASSETS_RECOVERY_RETRY_BASE`<br>`backup_assets.recovery.retry_base` | duration | `5s` | 受控恢复重试基础延迟；范围 `1s..5m` |
 | `BACKUP_ASSETS_RECOVERY_RETRY_MAX_DELAY`<br>`backup_assets.recovery.retry_max_delay` | duration | `5m` | 受控恢复重试最大延迟；范围 `1s..1h` |
 | `BACKUP_ASSETS_RECOVERY_SCAN_LIMIT`<br>`backup_assets.recovery.scan_limit` | int | `100` | 受控恢复持久调度扫描上限；范围 `1..1000` |
-| `BACKUP_ASSETS_RECOVERY_EXECUTION_TIMEOUT`<br>`backup_assets.recovery.execution_timeout` | duration | `2h` | 受控恢复执行绝对时限；范围 `5m..24h` |
+| `BACKUP_ASSETS_RECOVERY_EXECUTION_TIMEOUT`<br>`backup_assets.recovery.execution_timeout` | duration | `2h` | 受控恢复执行时长上限，范围 `5m..24h`。直接路径快捷恢复还受本次写入授权到期时间约束 |
 | `BACKUP_ASSETS_RECOVERY_RESULT_DEFAULT_TTL`<br>`backup_assets.recovery.result_default_ttl` | duration | `1h` | 恢复结果默认明文有效期；范围 `5m..24h` |
 | `BACKUP_ASSETS_RECOVERY_RESULT_RETAIN_HARD_CAP`<br>`backup_assets.recovery.result_retain_hard_cap` | duration | `24h` | 恢复结果保留硬上限；范围 `5m..720h` |
 | `BACKUP_ASSETS_RECOVERY_RESULT_READ_PERMIT_TTL`<br>`backup_assets.recovery.result_read_permit_ttl` | duration | `2m` | 恢复结果读取许可有效期；范围 `10s..10m` |
