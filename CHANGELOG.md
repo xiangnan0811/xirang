@@ -21,6 +21,13 @@
 - 单镜像用户按原流程替换镜像即可使用同版 Core、内置 Worker、恢复工具和 supercronic。使用可选独立 Worker 的部署需要按原流程排空在途处理，配套重建、签名并切换同源镜像和闭包。回退至旧镜像会恢复旧 Go 依赖的漏洞风险。
 - 替换镜像前，使用无主体 SSH 主机证书的节点须由现有可信 CA 重新签发，列入息壤实际连接的主机名或 IP。若某个连接地址和端口唯一的可信记录是 DSA（`ssh-dss`），管理员须通过独立可信渠道核对受支持的主机密钥，再[更新已知主机指纹](https://github.com/xiangnan0811/xirang/blob/main/docs/admin/security.md#更新已知主机指纹)。已有有效的 RSA 或 Ed25519 记录可直接继续使用。
 
+## [0.78.2](https://github.com/xiangnan0811/xirang/compare/v0.78.1...v0.78.2) (2026-12-11)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复高延迟网络下的快捷恢复超时 ([#794](https://github.com/xiangnan0811/xirang/issues/794)) ([e7bfef2](https://github.com/xiangnan0811/xirang/commit/e7bfef2e0d0af65df09e956c149d0028cfadb93f))
+
 ## [0.78.1](https://github.com/xiangnan0811/xirang/compare/v0.78.0...v0.78.1) (2026-12-10)
 
 
