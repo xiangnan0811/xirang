@@ -418,6 +418,11 @@ func TestGuidedReadsAreScopedAndSanitizeUnknownValues(t *testing.T) {
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"failure_code":"insufficient_space"`) {
 		t.Fatalf("capacity failure status=%d body=%s", response.Code, response.Body.String())
 	}
+	service.delivery.FailureCode = "execution_timeout"
+	response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"failure_code":"execution_timeout"`) {
+		t.Fatalf("timeout status=%d body=%s", response.Code, response.Body.String())
+	}
 	service.delivery.FailureCode = "FAKE_INTERNAL_FAILURE_FOR_TEST_ONLY"
 	response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
 	if response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), "FAKE_INTERNAL") {

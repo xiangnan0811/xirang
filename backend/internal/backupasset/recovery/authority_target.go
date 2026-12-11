@@ -1,6 +1,9 @@
 package recovery
 
-import "strconv"
+import (
+	"strconv"
+	"time"
+)
 
 // These phases are private authority inputs derived from locked job history.
 // They never replace the immutable plan/preflight identity.
@@ -31,6 +34,7 @@ type recoveryAuthorityTargetExpectation struct {
 	nodeFence              uint64
 	sourceLeaseID          string
 	sourceFenceDigest      string
+	absoluteDeadline       time.Time
 	anchorItemID           string
 	anchorOperationDigest  string
 	anchorCheckpointID     string
@@ -92,7 +96,7 @@ func recoveryAuthorityTargetDigest(expectation recoveryAuthorityTargetExpectatio
 		strconv.Itoa(int(expectation.phase)), expectation.jobID, strconv.FormatUint(expectation.jobTransitionRevision, 10),
 		expectation.chainRevision, expectation.historyDigest, expectation.workerID, expectation.attemptID,
 		strconv.FormatUint(expectation.attemptFence, 10), expectation.nodeLeaseID, strconv.FormatUint(expectation.nodeFence, 10),
-		expectation.sourceLeaseID, expectation.sourceFenceDigest, expectation.anchorItemID, expectation.anchorOperationDigest,
+		expectation.sourceLeaseID, expectation.sourceFenceDigest, expectation.absoluteDeadline.UTC().Format(time.RFC3339Nano), expectation.anchorItemID, expectation.anchorOperationDigest,
 		expectation.anchorCheckpointID, expectation.currentItemID, expectation.currentOperationDigest,
 		expectation.expectedDigest, strconv.FormatInt(expectation.expectedBytes, 10))
 }

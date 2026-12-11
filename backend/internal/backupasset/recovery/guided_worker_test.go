@@ -25,18 +25,18 @@ func (target *guidedWorkerTarget) CreateOwnedJobDir(ctx context.Context, permit 
 }
 
 type guidedWorkerPort struct {
-	t                                                           *testing.T
-	fixture                                                     *authorizationReceiptServiceFixture
-	source                                                      *recoveryRepositoryContractSource
-	claim                                                       RecoveryWorkerClaim
-	publishCalls, publishEffects                                int
-	prepareCalls                                                int
-	resumeCalls                                                 int
-	availableBytes                                              *uint64
-	inspectErr, prepareErr, publishErr, launchErr               error
-	loseLease, expireOnPublish, expireOnStart, expireOnChecking bool
-	invalidContainer                                            bool
-	startDispatches                                             int
+	t                                                                            *testing.T
+	fixture                                                                      *authorizationReceiptServiceFixture
+	source                                                                       *recoveryRepositoryContractSource
+	claim                                                                        RecoveryWorkerClaim
+	publishCalls, publishEffects                                                 int
+	prepareCalls                                                                 int
+	resumeCalls                                                                  int
+	availableBytes                                                               *uint64
+	inspectErr, prepareErr, publishErr, launchErr                                error
+	loseLease, expireOnPrepare, expireOnPublish, expireOnStart, expireOnChecking bool
+	invalidContainer                                                             bool
+	startDispatches                                                              int
 }
 
 func (port *guidedWorkerPort) Inspect(ctx context.Context, permit GuidedDeliveryPermit, request GuidedDeliveryRequest) (GuidedDeliveryInspection, error) {
@@ -58,6 +58,10 @@ func (port *guidedWorkerPort) Prepare(ctx context.Context, permit GuidedDelivery
 		return GuidedPayloadReceipt{}, err
 	}
 	port.prepareCalls++
+	if port.expireOnPrepare {
+		port.fixture.now = port.claim.AbsoluteDeadline
+		return GuidedPayloadReceipt{}, ErrRecoveryWorkerFenceLost
+	}
 	if port.prepareErr != nil {
 		return GuidedPayloadReceipt{}, port.prepareErr
 	}
@@ -325,8 +329,8 @@ func TestGuidedWorkerUnknownPublishNeverReplays(t *testing.T) {
 	if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
 		t.Fatal(err)
 	}
-	if delivery.Phase != "unknown" || delivery.PublishedAt != nil {
-		t.Fatal("unknown publish claimed a receipt")
+	if delivery.Phase != "unknown" || delivery.FailureCode != "dispatch_unknown" || delivery.PublishedAt != nil {
+		t.Fatal("unknown publish claimed a receipt or deadline expiry")
 	}
 	_ = coordinator.ExecuteClaim(context.Background(), claim, newRecoveryRepositoryContractSource(t, fixture.db, claim.JobID), "")
 	if port.publishCalls != 1 {
@@ -446,8 +450,8 @@ func TestGuidedWorkerUnknownPreparationNeverReplays(t *testing.T) {
 	if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
 		t.Fatal(err)
 	}
-	if delivery.Phase != "unknown" || port.prepareCalls != 1 || len(source.opened) != 0 {
-		t.Fatal("unknown prepare was treated as a safe payload")
+	if delivery.Phase != "unknown" || delivery.FailureCode != "dispatch_unknown" || delivery.PublishedAt != nil || port.prepareCalls != 1 || len(source.opened) != 0 {
+		t.Fatal("unknown prepare was treated as a safe or published payload")
 	}
 	_ = coordinator.ExecuteClaim(context.Background(), claim, newRecoveryRepositoryContractSource(t, fixture.db, claim.JobID), "")
 	if port.prepareCalls != 1 {
@@ -485,16 +489,17 @@ func TestGuidedInspectionPreservesConflict(t *testing.T) {
 
 func TestGuidedExpirySettlesDurableOutcomesWithoutRetry(t *testing.T) {
 	for _, tc := range []struct {
-		name                             string
-		queued, publish, start, checking bool
-		expiredSource                    bool
-		phase, code                      string
-		jobState                         JobState
+		name                                      string
+		queued, prepare, publish, start, checking bool
+		expiredSource                             bool
+		phase, code                               string
+		jobState                                  JobState
 	}{
-		{"queued", true, false, false, false, false, "failed", "unavailable", JobStateFailed},
-		{"publish", false, true, false, false, false, "unknown", "dispatch_unknown", JobStateNeedsAttention},
-		{"start", false, false, true, false, true, "unknown", "dispatch_unknown", JobStateNeedsAttention},
-		{"checking", false, false, false, true, false, "failed", "unavailable", JobStateNeedsAttention},
+		{"queued", true, false, false, false, false, false, "failed", "execution_timeout", JobStateFailed},
+		{"prepare", false, true, false, false, false, false, "unknown", "dispatch_unknown", JobStateNeedsAttention},
+		{"publish", false, false, true, false, false, false, "unknown", "dispatch_unknown", JobStateNeedsAttention},
+		{"start", false, false, false, true, false, true, "unknown", "dispatch_unknown", JobStateNeedsAttention},
+		{"checking", false, false, false, false, true, false, "failed", "execution_timeout", JobStateNeedsAttention},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture, coordinator, claim, source, port := newGuidedWorkerFixtureState(t, tc.start || tc.checking, !tc.queued)
@@ -503,9 +508,13 @@ func TestGuidedExpirySettlesDurableOutcomesWithoutRetry(t *testing.T) {
 				if err := fixture.db.Where("owner_id = ? AND holder_type = ?", claim.JobID, backupasset.LeaseHolderRecoveryJob).Take(&lease).Error; err != nil {
 					t.Fatal(err)
 				}
-				fixture.now = lease.AbsoluteDeadline.Add(time.Second)
+				fixture.now = lease.AbsoluteDeadline.Add(-time.Nanosecond)
+				if err := coordinator.settleExpiredGuidedJob(context.Background(), claim.JobID); !errors.Is(err, errRecoveryWorkerClaimConflict) {
+					t.Fatalf("settlement before deadline: %v", err)
+				}
+				fixture.now = lease.AbsoluteDeadline
 			} else {
-				port.expireOnPublish, port.expireOnStart, port.expireOnChecking = tc.publish, tc.start, tc.checking
+				port.expireOnPrepare, port.expireOnPublish, port.expireOnStart, port.expireOnChecking = tc.prepare, tc.publish, tc.start, tc.checking
 				if err := coordinator.ExecuteClaim(context.Background(), claim, source, ""); err == nil {
 					t.Fatal("deadline accepted")
 				}
@@ -541,6 +550,9 @@ func TestGuidedExpirySettlesDurableOutcomesWithoutRetry(t *testing.T) {
 			if delivery.Phase != tc.phase || delivery.FailureCode != tc.code || job.State != string(tc.jobState) ||
 				(node.State != "released" && node.State != "expired") || lease.Status == string(backupasset.LeaseActive) {
 				t.Fatalf("job=%s delivery=%s/%s node=%s lease=%s", job.State, delivery.Phase, delivery.FailureCode, node.State, lease.Status)
+			}
+			if job.FailureCategory != "guided_delivery_failed" {
+				t.Fatalf("failure category=%q", job.FailureCategory)
 			}
 			if (tc.start || tc.checking) && (delivery.PublishedAt == nil || !validDigest(delivery.PublicationEvidenceDigest)) {
 				t.Fatal("expiry erased known publication evidence")

@@ -296,7 +296,8 @@ func (coordinator *WorkerCoordinator) guidedEffectTx(ctx context.Context, claim 
 			return err
 		}
 		now := coordinator.now().UTC()
-		if now.Before(facts.sampledAt) || !validRecoveryJobBinding(facts.plan, facts.job, facts.preflight, facts.grant, now, false) ||
+		if now.Before(facts.sampledAt) || !facts.source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) ||
+			!validRecoveryJobBinding(facts.plan, facts.job, facts.preflight, facts.grant, now, false, facts.extended && now.Before(claim.AbsoluteDeadline)) ||
 			!matchesCurrentRecoverySourceFence(facts.source, claim.SourceFence, facts.plan.RecoveryPointID, now) ||
 			!matchesCurrentRecoveryNodeFence(facts.node, claim, facts.job, now) ||
 			!matchesCurrentRecoveryAttemptFence(facts.attempt, claim, now) || !now.Before(claim.AbsoluteDeadline) {
@@ -651,7 +652,7 @@ func (coordinator *WorkerCoordinator) settleExpiredGuidedJob(ctx context.Context
 			node.OwnerID != attempt.OwnerID || node.Fence != attempt.Fence {
 			return errRecoveryWorkerClaimConflict
 		}
-		phase, code := "failed", "unavailable"
+		phase, code := "failed", "execution_timeout"
 		if (receipts.PrepareDispatched && receipts.Payload == nil) ||
 			(receipts.PublishDispatched && receipts.Publication == nil) || receipts.PendingEffect != nil {
 			phase, code = "unknown", "dispatch_unknown"

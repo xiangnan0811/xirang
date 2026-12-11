@@ -46,6 +46,7 @@ type recoveryAuthorityTargetFacts struct {
 	job         model.BackupAssetRecoveryJob
 	preflight   model.BackupAssetRecoveryPreflight
 	grant       model.BackupAssetRecoveryGrant
+	extended    bool
 	source      model.RecoveryPointLease
 	node        model.BackupAssetRecoveryNodeLease
 	attempt     model.BackupAssetRecoveryAttempt
@@ -100,7 +101,7 @@ func loadRecoveryAuthorityTargetExpectationTx(ctx context.Context, tx *gorm.DB, 
 	if loaded.Error != nil {
 		return result, loaded.Error
 	}
-	if loaded.RowsAffected != 1 || !validRecoveryJobBinding(plan, job, preflight, grant, now, false) {
+	if loaded.RowsAffected != 1 || !validRecoveryJobBinding(plan, job, preflight, grant, now, false, extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, now)) {
 		return result, ErrRecoveryWorkerFenceLost
 	}
 	var source model.RecoveryPointLease
@@ -145,7 +146,8 @@ func loadRecoveryAuthorityTargetExpectationTx(ctx context.Context, tx *gorm.DB, 
 	}
 	return recoveryAuthorityTargetExpectationFromFacts(claim, intent, now, recoveryAuthorityTargetFacts{
 		plan: plan, job: job, preflight: preflight, grant: grant, source: source, node: node,
-		attempt: attempt, rows: rows, items: items, checkpoints: checkpoints,
+		extended: extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, now),
+		attempt:  attempt, rows: rows, items: items, checkpoints: checkpoints,
 	})
 }
 
@@ -235,6 +237,9 @@ func recoveryAuthorityTargetExpectationFromFacts(
 	result.attemptID, result.attemptFence = attempt.ID, attempt.Fence
 	result.nodeLeaseID, result.nodeFence = node.ID, node.Fence
 	result.sourceLeaseID, result.sourceFenceDigest = source.ID, recoveryAuthoritySourceFenceDigest(recoverySourceFence(source))
+	if facts.extended {
+		result.absoluteDeadline = source.AbsoluteDeadline.UTC()
+	}
 	if currentExecution >= 0 {
 		result.currentItemID, result.currentOperationDigest = operations[currentExecution].itemID, operations[currentExecution].digest
 	}

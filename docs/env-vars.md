@@ -330,7 +330,7 @@ Backfill 每小时任务／字节上限由共享数据库的持久 UTC 整点账
 | `BACKUP_ASSETS_RECOVERY_RETRY_BASE`<br>`backup_assets.recovery.retry_base` | duration | `5s` | 受控恢复重试基础延迟；范围 `1s..5m` |
 | `BACKUP_ASSETS_RECOVERY_RETRY_MAX_DELAY`<br>`backup_assets.recovery.retry_max_delay` | duration | `5m` | 受控恢复重试最大延迟；范围 `1s..1h` |
 | `BACKUP_ASSETS_RECOVERY_SCAN_LIMIT`<br>`backup_assets.recovery.scan_limit` | int | `100` | 受控恢复持久调度扫描上限；范围 `1..1000` |
-| `BACKUP_ASSETS_RECOVERY_EXECUTION_TIMEOUT`<br>`backup_assets.recovery.execution_timeout` | duration | `2h` | 受控恢复执行绝对时限；范围 `5m..24h` |
+| `BACKUP_ASSETS_RECOVERY_EXECUTION_TIMEOUT`<br>`backup_assets.recovery.execution_timeout` | duration | `2h` | 受控恢复执行时长上限，范围 `5m..24h`。直接路径快捷恢复还受本次写入授权到期时间约束 |
 | `BACKUP_ASSETS_RECOVERY_RESULT_DEFAULT_TTL`<br>`backup_assets.recovery.result_default_ttl` | duration | `1h` | 恢复结果默认明文有效期；范围 `5m..24h` |
 | `BACKUP_ASSETS_RECOVERY_RESULT_RETAIN_HARD_CAP`<br>`backup_assets.recovery.result_retain_hard_cap` | duration | `24h` | 恢复结果保留硬上限；范围 `5m..720h` |
 | `BACKUP_ASSETS_RECOVERY_RESULT_READ_PERMIT_TTL`<br>`backup_assets.recovery.result_read_permit_ttl` | duration | `2m` | 恢复结果读取许可有效期；范围 `10s..10m` |

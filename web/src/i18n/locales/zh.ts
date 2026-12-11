@@ -3264,6 +3264,7 @@ const zh = {
           invalid_request: "目标拒绝了本次恢复请求。",
           launch_failed: "文件已可用。应用未能启动或未通过就绪检查。",
           dispatch_unknown: "服务器无法确认目标上的执行结果。重试前请检查文件夹和应用状态。",
+          execution_timeout: "作业已达到执行时间限制。",
           generic: "恢复意外停止。",
         },
       },

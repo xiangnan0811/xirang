@@ -508,6 +508,8 @@ describe("guided delivery", () => {
     ["succeeded", { phase: "succeeded", start_requested: false }],
     ["failed before publish", { phase: "failed", files_published: false, failure_code: "conflict" }],
     ["failed after publish", { phase: "failed", failure_code: "launch_failed" }],
+    ["execution timeout before publish", { phase: "failed", files_published: false, failure_code: "execution_timeout" }],
+    ["execution timeout after publish", { phase: "failed", failure_code: "execution_timeout" }],
     ["unknown", { phase: "unknown", files_published: false, failure_code: "dispatch_unknown" }],
   ])("accepts the coherent %s state", (_label, overrides) => {
     expect(mapGuidedDelivery(rawDelivery(overrides), jobId).status).toBe("available");

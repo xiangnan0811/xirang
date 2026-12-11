@@ -3264,6 +3264,7 @@ const en = {
           invalid_request: "The target rejected this restore request.",
           launch_failed: "The files are available. The app could not start or pass the readiness check.",
           dispatch_unknown: "The server couldn't confirm the target outcome. Check the folder and app before retrying.",
+          execution_timeout: "The job reached its execution time limit.",
           generic: "The restore stopped unexpectedly.",
         },
       },

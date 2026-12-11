@@ -163,6 +163,8 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 		{"needs_attention", "starting", "", true, "unknown", "dispatch_unknown"},
 		{"canceled", "checking", "", true, "unknown", "dispatch_unknown"},
 		{"failed", "published", "", true, "failed", "unavailable"},
+		{"failed", "failed", "execution_timeout", false, "failed", "execution_timeout"},
+		{"needs_attention", "failed", "execution_timeout", true, "failed", "execution_timeout"},
 		{"running", "publishing", "", false, "publishing", ""},
 		{"succeeded", "succeeded", "", true, "succeeded", ""},
 	} {

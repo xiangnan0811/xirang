@@ -156,7 +156,7 @@ export function guidedProgressView(job: RecoveryJob | null, delivery: GuidedDeli
   let terminal = false;
   if (delivery?.phase === "failed") {
     summary = "failed";
-    haltedAt = delivery.failureCode === "launch_failed" && startRequested && delivery.filesPublished ? 4 : current;
+    haltedAt = current < keys.length ? current : null;
     terminal = true;
   } else if (delivery?.phase === "unknown") {
     summary = "unknown";
@@ -204,7 +204,7 @@ export function guidedProgressView(job: RecoveryJob | null, delivery: GuidedDeli
 /** Delivery failure codes the server documents; anything else uses a generic message. */
 export const GUIDED_FAILURE_CODES = [
   "conflict", "insufficient_space", "source_drift", "unavailable", "invalid_request", "launch_failed",
-  "dispatch_unknown",
+  "dispatch_unknown", "execution_timeout",
 ] as const;
 
 export function guidedFailureKey(code: string | null): string {

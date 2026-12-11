@@ -641,7 +641,7 @@ func guidedRecoveryDeliveryPhase(phase string) bool {
 
 func guidedRecoveryFailure(code string) bool {
 	switch code {
-	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space":
+	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space", "execution_timeout":
 		return true
 	}
 	return false

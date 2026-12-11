@@ -4471,10 +4471,18 @@ func (service *AuthorizationService) persistExecuteAuthorizationTx(
 
 	jobID := prepared.jobID
 	absoluteDeadline := now.Add(service.policy.ExecutionTimeout).UTC()
-	for _, bound := range []time.Time{grant.ExpiresAt.UTC(), preflight.ExpiresAt.UTC()} {
-		if bound.Before(absoluteDeadline) {
-			absoluteDeadline = bound
+	if grant.ExpiresAt.UTC().Before(absoluteDeadline) {
+		absoluteDeadline = grant.ExpiresAt.UTC()
+	}
+	direct := false
+	if guidedAuthorityChecked {
+		_, direct, err = loadGuidedTargetTx(ctx, tx, *plan)
+		if err != nil {
+			return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
 		}
+	}
+	if !direct && preflight.ExpiresAt.UTC().Before(absoluteDeadline) {
+		absoluteDeadline = preflight.ExpiresAt.UTC()
 	}
 	if !absoluteDeadline.After(now) {
 		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied

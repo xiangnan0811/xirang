@@ -406,6 +406,11 @@ func publicPristineExecutionError(err error) error {
 	}
 }
 
+func directIsolatedCreate(handoff interruptedOperationHandoff) bool {
+	return handoff.targetSessionBinding.Direct && TargetMode(handoff.job.TargetMode) == TargetModeIsolated &&
+		handoff.operation.Kind == RecoveryOperationCreate
+}
+
 func (coordinator *WorkerCoordinator) refreshOrdinaryMutationPermit(
 	ctx context.Context,
 	claim RecoveryWorkerClaim,
@@ -525,6 +530,9 @@ func (coordinator *WorkerCoordinator) refreshOrdinaryMutationPermit(
 		expiresAt := earliestRecoveryFirstWriteExpiry(
 			source.LeaseExpiresAt, source.AbsoluteDeadline, node.LeaseExpiresAt, *attempt.LeaseExpiresAt,
 		)
+		if directIsolatedCreate(handoff) {
+			expiresAt = source.AbsoluteDeadline.UTC()
+		}
 		if !expiresAt.After(now) {
 			return ErrRecoveryWorkerFenceLost
 		}
@@ -755,6 +763,14 @@ func (coordinator *WorkerCoordinator) executeOrdinaryOperation(
 		return result, ErrRecoveryWorkerFenceLost
 	}
 
+	if directIsolatedCreate(execution.handoff) {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if writePermit.ValidateObjectAt(coordinator.now().UTC(), execution.handoff.object) != nil {
+			return result, ErrRecoveryWorkerFenceLost
+		}
+	}
 	verifyPermit, err := newRecoveryTargetVerifyPermit(
 		execution.handoff, basePermit.permit.ExpiresAt, coordinator.now().UTC(),
 	)
@@ -771,6 +787,14 @@ func (coordinator *WorkerCoordinator) executeOrdinaryOperation(
 		observation, err = structuralTarget.VerifyStructural(ctx, verifyPermit, execution.handoff.object, execution.structural)
 	} else {
 		observation, err = coordinator.target.Verify(ctx, verifyPermit, execution.handoff.object, cloneTargetVerifyExpectation(execution.handoff.expectation))
+	}
+	if directIsolatedCreate(execution.handoff) {
+		if contextErr := ctx.Err(); contextErr != nil {
+			return result, contextErr
+		}
+		if writePermit.ValidateObjectAt(coordinator.now().UTC(), execution.handoff.object) != nil {
+			return result, ErrRecoveryWorkerFenceLost
+		}
 	}
 	if err != nil {
 		if execution.handoff.operation.Kind == RecoveryOperationDelete &&
@@ -1171,7 +1195,7 @@ func validRecoveryRequestClock(facts recoveryAuthorityTargetFacts, claim Recover
 		now.Before(facts.node.UpdatedAt.UTC()) || now.Before(facts.attempt.UpdatedAt.UTC()) ||
 		!now.Before(claim.LeaseExpiresAt.UTC()) || !now.Before(claim.AbsoluteDeadline.UTC()) ||
 		!facts.source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) ||
-		!validRecoveryJobBinding(facts.plan, facts.job, facts.preflight, facts.grant, now, false) ||
+		!validRecoveryJobBinding(facts.plan, facts.job, facts.preflight, facts.grant, now, false, facts.extended && now.Before(claim.AbsoluteDeadline)) ||
 		!matchesCurrentRecoverySourceFence(facts.source, claim.SourceFence, facts.plan.RecoveryPointID, now) ||
 		!matchesCurrentRecoveryNodeFence(facts.node, claim, facts.job, now) ||
 		!matchesCurrentRecoveryAttemptFence(facts.attempt, claim, now) {
@@ -1262,7 +1286,7 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			return loadedGrant.Error
 		}
 		if loaded.RowsAffected != 1 || loadedGrant.RowsAffected != 1 ||
-			!validRecoveryJobBinding(plan, job, preflight, grant, now, false) {
+			!validRecoveryJobBinding(plan, job, preflight, grant, now, false, extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, now)) {
 			return ErrRecoveryWorkerFenceLost
 		}
 		if facts != nil {
@@ -1494,7 +1518,8 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			*facts = recoveryAuthorityTargetFacts{
 				sampledAt: now,
 				plan:      plan, job: job, preflight: preflight, grant: grant, source: sourceLease,
-				node: nodeLease, attempt: attempt, rows: operationRows, items: jobItems, checkpoints: checkpoints,
+				extended: extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, now),
+				node:     nodeLease, attempt: attempt, rows: operationRows, items: jobItems, checkpoints: checkpoints,
 			}
 		}
 		snapshot = ordinarySourceDeclarationSnapshot{
@@ -2167,11 +2192,13 @@ type ordinaryExecutionFence struct {
 	source    model.RecoveryPointLease
 	node      model.BackupAssetRecoveryNodeLease
 	now       time.Time
+	extended  bool
 }
 
 func (fence ordinaryExecutionFence) validAt(claim RecoveryWorkerClaim, now time.Time) bool {
 	return !now.IsZero() && !now.Before(fence.now) &&
-		validRecoveryJobBinding(fence.plan, fence.job, fence.preflight, fence.grant, now, false) &&
+		validRecoveryJobBinding(fence.plan, fence.job, fence.preflight, fence.grant, now, false, fence.extended && now.Before(claim.AbsoluteDeadline)) &&
+		fence.source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) &&
 		matchesCurrentRecoverySourceFence(fence.source, claim.SourceFence, fence.plan.RecoveryPointID, now) &&
 		matchesCurrentRecoveryNodeFence(fence.node, claim, fence.job, now) &&
 		matchesCurrentRecoveryAttemptFence(fence.attempt, claim, now) && now.Before(claim.AbsoluteDeadline)
@@ -2269,8 +2296,9 @@ func (coordinator *WorkerCoordinator) lockOrdinaryExecutionFenceTx(
 	if loadedGrant.Error != nil {
 		return fence, loadedGrant.Error
 	}
+	fence.extended = extendedGuidedRecoveryBindingTx(ctx, tx, claim, fence.plan, fence.job, fence.preflight, fence.grant, now)
 	if loaded.RowsAffected != 1 || loadedGrant.RowsAffected != 1 ||
-		!validRecoveryJobBinding(fence.plan, fence.job, fence.preflight, fence.grant, now, false) {
+		!validRecoveryJobBinding(fence.plan, fence.job, fence.preflight, fence.grant, now, false, fence.extended) {
 		return fence, ErrRecoveryWorkerFenceLost
 	}
 	if err := lockRecoveryAuthorityRepositoryTx(ctx, tx, fence.plan.RepositoryID); err != nil {
@@ -2284,7 +2312,7 @@ func (coordinator *WorkerCoordinator) lockOrdinaryExecutionFenceTx(
 	if loaded.Error != nil {
 		return fence, loaded.Error
 	}
-	if loaded.RowsAffected != 1 ||
+	if loaded.RowsAffected != 1 || !fence.source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) ||
 		!matchesCurrentRecoverySourceFence(fence.source, claim.SourceFence, fence.plan.RecoveryPointID, now) {
 		return fence, ErrRecoveryWorkerFenceLost
 	}

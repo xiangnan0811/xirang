@@ -270,6 +270,14 @@ func artifactForTest(content []byte, size int64, digest [sha256.Size]byte) artif
 	}
 }
 
+type stagingReaderFunc func([]byte) (int, error)
+
+func (read stagingReaderFunc) Read(p []byte) (int, error) { return read(p) }
+
+type stagingWriterFunc func([]byte) (int, error)
+
+func (write stagingWriterFunc) Write(p []byte) (int, error) { return write(p) }
+
 func stageFixture(t *testing.T, client *ssh.Client, frame Frame) *Staged {
 	t.Helper()
 	content := []byte("fixture helper executable")
@@ -356,6 +364,82 @@ func TestStagedHelperReusedAndCleaned(t *testing.T) {
 	endpoint.mu.Unlock()
 	if serves != 2 {
 		t.Fatalf("helper ran %d times", serves)
+	}
+}
+
+func TestStageLargeHelperExactContent(t *testing.T) {
+	_, client := newEndpoint(t)
+	content := bytes.Repeat([]byte("helper-pipeline-content"), 100000)
+	st, err := stage(testContext(t), client, fixtureFrame(t), artifactForTest(content, int64(len(content)), sha256.Sum256(content)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(st.binary.name)
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("staged content differs: %v", err)
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStagedCopyPreservesShortReadsAndFailures(t *testing.T) {
+	content := bytes.Repeat([]byte("short-remote-packet"), 5000)
+	t.Run("positive short EOF", func(t *testing.T) {
+		source := bytes.NewReader(content)
+		reader := stagingReaderFunc(func(p []byte) (int, error) {
+			if len(p) > 8191 {
+				p = p[:8191]
+			}
+			n, err := source.Read(p)
+			if n > 0 {
+				return n, io.EOF
+			}
+			return n, err
+		})
+		var output bytes.Buffer
+		n, err := copyStagedExact(&output, reader, int64(len(content)))
+		if err != nil || n != int64(len(content)) || !bytes.Equal(output.Bytes(), content) {
+			t.Fatalf("content differs: size=%d error=%v", n, err)
+		}
+	})
+	t.Run("error with final source bytes", func(t *testing.T) {
+		failure := errors.New("source failure")
+		reader := stagingReaderFunc(func(p []byte) (int, error) { return copy(p, content), failure })
+		if _, err := copyStagedExact(io.Discard, reader, int64(len(content))); !errors.Is(err, failure) {
+			t.Fatalf("source failure lost: %v", err)
+		}
+	})
+	t.Run("error with final write acknowledgement", func(t *testing.T) {
+		failure := errors.New("write failure")
+		writer := stagingWriterFunc(func(p []byte) (int, error) { return len(p), failure })
+		if _, err := copyStagedExact(writer, bytes.NewReader(content), int64(len(content))); !errors.Is(err, failure) {
+			t.Fatalf("write failure lost: %v", err)
+		}
+	})
+}
+
+func TestStageRejectsFinalSourceErrorAndCleansOwnedFile(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	content := []byte("complete helper bytes")
+	opener := func(recoveryhelperartifact.Architecture) (*artifact, error) {
+		reader := stagingReaderFunc(func(p []byte) (int, error) {
+			return copy(p, content), errors.New("source failed with final bytes")
+		})
+		return &artifact{ReadCloser: io.NopCloser(reader), size: int64(len(content)), digest: sha256.Sum256(content)}, nil
+	}
+	if _, err := stage(testContext(t), client, fixtureFrame(t), opener); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("stage accepted failed source: %v", err)
+	}
+	entries, err := os.ReadDir(endpoint.home)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("known staging files were not cleaned: %v, %v", entries, err)
+	}
+	endpoint.mu.Lock()
+	serves := endpoint.serves
+	endpoint.mu.Unlock()
+	if serves != 0 {
+		t.Fatal("helper ran after source failure")
 	}
 }
 
@@ -447,6 +531,7 @@ func TestStageRejectsCorruptOrShortArtifact(t *testing.T) {
 	}{
 		{"short", 20, sha256.Sum256([]byte("expected bytes longer"))},
 		{"digest", 7, sha256.Sum256([]byte("another"))},
+		{"extra", 6, sha256.Sum256([]byte("payloa"))},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			endpoint, client := newEndpoint(t)
