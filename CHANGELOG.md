@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.78.2](https://github.com/xiangnan0811/xirang/compare/v0.78.1...v0.78.2) (2026-12-11)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复高延迟网络下的快捷恢复超时 ([#794](https://github.com/xiangnan0811/xirang/issues/794)) ([e7bfef2](https://github.com/xiangnan0811/xirang/commit/e7bfef2e0d0af65df09e956c149d0028cfadb93f))
+
 ### 备份与恢复
 
 - 快捷恢复并行传输和回读目标文件。直接路径恢复会在目标节点顺序完成每组目录检查，减少高延迟 SSH 连接上的往返。文件、目录和相对符号链接可跨越同一次尝试的正常续租，全部通过校验后才会交付。
