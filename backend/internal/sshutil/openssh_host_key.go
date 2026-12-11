@@ -138,12 +138,10 @@ func mergeDiscoveredKnownHosts(path string, discovered []byte) error {
 			if verifyErr == nil {
 				continue
 			}
+			verifyErr = knownHostVerificationError(path, address, &net.TCPAddr{IP: net.IPv4zero}, key, verifyErr)
 			var keyErr *knownhosts.KeyError
 			if !errors.As(verifyErr, &keyErr) {
 				return verifyErr
-			}
-			if len(keyErr.Want) > 0 {
-				return &HostKeyError{Kind: HostKeyMismatch, Key: key}
 			}
 			if err := appendKnownHostLocked(path, address, key); err != nil {
 				return fmt.Errorf("写入 known_hosts 失败")

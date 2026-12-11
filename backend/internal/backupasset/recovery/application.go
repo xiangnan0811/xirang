@@ -15,6 +15,9 @@ import (
 // ErrGuidedScanPending indicates that all missing guided scan evidence has live work.
 var ErrGuidedScanPending = errors.New("guided recovery scan pending")
 
+// ErrGuidedScanFailed indicates that an exact guided scan finished without a result.
+var ErrGuidedScanFailed = errors.New("guided recovery scan failed")
+
 // ErrComposedSourceNamespaceMissing indicates that a committed composed point lacks its source namespace proof.
 var ErrComposedSourceNamespaceMissing = errors.New("composed source namespace missing")
 

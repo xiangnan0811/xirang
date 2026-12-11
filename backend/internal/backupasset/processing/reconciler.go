@@ -18,8 +18,9 @@ import (
 )
 
 type ReconcilerConfig struct {
-	BatchSize int
-	RetryBase time.Duration
+	BatchSize     int
+	RetryBase     time.Duration
+	RetryMaxDelay time.Duration
 }
 
 type ReconcileResult struct {
@@ -36,6 +37,13 @@ type Reconciler struct {
 }
 
 const derivedReconcileOrphanGrace = time.Minute
+const defaultRetryBase = 5 * time.Second
+const defaultRetryMaxDelay = 15 * time.Minute
+
+type processingRetrySchedule struct {
+	base time.Duration
+	max  time.Duration
+}
 
 var errStagedDerivedBlobUnreadable = errors.New("staged Derived blob unreadable")
 
@@ -439,15 +447,32 @@ func NewReconciler(coordinator *Coordinator, grants *GrantService, now func() ti
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	if config.RetryBase == 0 {
-		config.RetryBase = 5 * time.Second
+		config.RetryBase = defaultRetryBase
 	}
-	if config.RetryBase < time.Second || config.RetryBase > 5*time.Minute {
+	if config.RetryMaxDelay == 0 {
+		config.RetryMaxDelay = defaultRetryMaxDelay
+	}
+	if config.RetryBase < time.Second || config.RetryBase > 5*time.Minute ||
+		config.RetryMaxDelay < config.RetryBase || config.RetryMaxDelay > 2*time.Hour {
 		return nil, ErrInvalidContract
 	}
-	return &Reconciler{coordinator: coordinator, grants: grants, now: now, config: config}, nil
+	coordinator.retrySchedule.Store(&processingRetrySchedule{base: config.RetryBase, max: config.RetryMaxDelay})
+	reconciler := &Reconciler{coordinator: coordinator, grants: grants, now: now, config: config}
+	coordinator.reconciler.Store(reconciler)
+	return reconciler, nil
 }
 
 func (reconciler *Reconciler) Reconcile(ctx context.Context) (ReconcileResult, error) {
+	return reconciler.reconcile(ctx, nil)
+}
+
+// ReconcileWithRetrySchedule uses an already resolved settings snapshot when
+// its caller holds the settings mutation gate.
+func (reconciler *Reconciler) ReconcileWithRetrySchedule(ctx context.Context, base, max time.Duration) (ReconcileResult, error) {
+	return reconciler.reconcile(ctx, &processingRetrySchedule{base: base, max: max})
+}
+
+func (reconciler *Reconciler) reconcile(ctx context.Context, schedule *processingRetrySchedule) (ReconcileResult, error) {
 	now := reconciler.utcNow()
 	var attempts []model.BackupAssetProcessingAttempt
 	if err := reconciler.coordinator.db.WithContext(ctx).
@@ -457,7 +482,7 @@ func (reconciler *Reconciler) Reconcile(ctx context.Context) (ReconcileResult, e
 	}
 	result := ReconcileResult{}
 	for _, attempt := range attempts {
-		expired, retrying, err := reconciler.expireAttempt(ctx, attempt.ID, now)
+		expired, retrying, err := reconciler.expireAttemptWithSchedule(ctx, attempt.ID, now, schedule)
 		if err != nil {
 			return result, err
 		}
@@ -475,11 +500,15 @@ func (reconciler *Reconciler) Reconcile(ctx context.Context) (ReconcileResult, e
 }
 
 func (reconciler *Reconciler) PromoteRetries(ctx context.Context) (int, error) {
+	return reconciler.promoteRetries(ctx, reconciler.config.BatchSize)
+}
+
+func (reconciler *Reconciler) promoteRetries(ctx context.Context, limit int) (int, error) {
 	now := reconciler.utcNow()
 	var jobs []model.BackupAssetProcessingJob
 	if err := reconciler.coordinator.db.WithContext(ctx).
 		Where("state = ? AND is_current = ? AND retry_at IS NOT NULL AND retry_at <= ?", ProcessingRetryWait, true, now).
-		Order("retry_at ASC, id ASC").Limit(reconciler.config.BatchSize).Find(&jobs).Error; err != nil {
+		Order("retry_at ASC, id ASC").Limit(limit).Find(&jobs).Error; err != nil {
 		return 0, fmt.Errorf("load due processing retries: %w", err)
 	}
 	promoted := 0
@@ -487,7 +516,10 @@ func (reconciler *Reconciler) PromoteRetries(ctx context.Context) (int, error) {
 		err := reconciler.coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var job model.BackupAssetProcessingJob
 			result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", candidate.ID).Limit(1).Find(&job)
-			if result.Error != nil || result.RowsAffected != 1 || job.State != string(ProcessingRetryWait) ||
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 || job.State != string(ProcessingRetryWait) ||
 				job.RetryAt == nil || job.RetryAt.UTC().After(now) || !job.IsCurrent {
 				return nil
 			}
@@ -536,6 +568,16 @@ func (reconciler *Reconciler) PromoteRetries(ctx context.Context) (int, error) {
 // interest. The job remains current in retry_wait, while grants and both lease
 // authorities are made unusable before the process releases its runtime graph.
 func (reconciler *Reconciler) Shutdown(ctx context.Context) (int, error) {
+	return reconciler.shutdown(ctx, nil)
+}
+
+// ShutdownWithRetrySchedule retires attempts using the runtime's cached
+// settings without reentering a settings mutation in progress.
+func (reconciler *Reconciler) ShutdownWithRetrySchedule(ctx context.Context, base, max time.Duration) (int, error) {
+	return reconciler.shutdown(ctx, &processingRetrySchedule{base: base, max: max})
+}
+
+func (reconciler *Reconciler) shutdown(ctx context.Context, schedule *processingRetrySchedule) (int, error) {
 	if reconciler == nil || reconciler.coordinator == nil || reconciler.grants == nil {
 		return 0, ErrInvalidContract
 	}
@@ -575,7 +617,7 @@ func (reconciler *Reconciler) Shutdown(ctx context.Context) (int, error) {
 		}
 		progressed := 0
 		for _, attempt := range attempts {
-			retired, err := reconciler.retireAttemptForShutdown(ctx, attempt.ID, now)
+			retired, err := reconciler.retireAttemptForShutdown(ctx, attempt.ID, now, schedule)
 			if err != nil {
 				return drained, err
 			}
@@ -590,9 +632,13 @@ func (reconciler *Reconciler) Shutdown(ctx context.Context) (int, error) {
 	}
 }
 
-func (reconciler *Reconciler) retireAttemptForShutdown(ctx context.Context, attemptID string, now time.Time) (bool, error) {
+func (reconciler *Reconciler) retireAttemptForShutdown(ctx context.Context, attemptID string, now time.Time, override *processingRetrySchedule) (bool, error) {
+	schedule, err := reconciler.retryScheduleForLifecycle(override)
+	if err != nil {
+		return false, err
+	}
 	retired := false
-	err := reconciler.coordinator.retryConflicts(ctx, func() error {
+	err = reconciler.coordinator.retryConflicts(ctx, func() error {
 		retired = false
 		return reconciler.coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			job, attempt, found, err := lockRetiringAttemptTx(tx, attemptID)
@@ -623,7 +669,7 @@ func (reconciler *Reconciler) retireAttemptForShutdown(ctx context.Context, atte
 				updates["is_current"] = false
 				updates["finished_at"] = now
 			} else {
-				retryAt := now.Add(reconciler.retryDelay(job.RetryCount + 1))
+				retryAt := now.Add(processingRetryDelay(schedule.base, schedule.max, job.RetryCount+1))
 				nextRevision, err = ValidateTransition(TransitionRequest{
 					From: ProcessingState(job.State), To: ProcessingRetryWait,
 					CurrentRevision: job.TransitionRevision, ExpectedRevision: job.TransitionRevision,
@@ -658,9 +704,17 @@ func (reconciler *Reconciler) retireAttemptForShutdown(ctx context.Context, atte
 }
 
 func (reconciler *Reconciler) expireAttempt(ctx context.Context, attemptID string, now time.Time) (bool, bool, error) {
+	return reconciler.expireAttemptWithSchedule(ctx, attemptID, now, nil)
+}
+
+func (reconciler *Reconciler) expireAttemptWithSchedule(ctx context.Context, attemptID string, now time.Time, override *processingRetrySchedule) (bool, bool, error) {
+	schedule, err := reconciler.retryScheduleForLifecycle(override)
+	if err != nil {
+		return false, false, err
+	}
 	expiredJob := false
 	retryingJob := false
-	err := reconciler.coordinator.retryConflicts(ctx, func() error {
+	err = reconciler.coordinator.retryConflicts(ctx, func() error {
 		expiredJob, retryingJob = false, false
 		return reconciler.coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			job, attempt, found, err := lockRetiringAttemptTx(tx, attemptID)
@@ -700,7 +754,7 @@ func (reconciler *Reconciler) expireAttempt(ctx context.Context, attemptID strin
 				expiredJob = true
 				return nil
 			}
-			retryAt := now.Add(reconciler.retryDelay(job.RetryCount + 1))
+			retryAt := now.Add(processingRetryDelay(schedule.base, schedule.max, job.RetryCount+1))
 			revision, err := ValidateTransition(TransitionRequest{
 				From: ProcessingState(job.State), To: ProcessingRetryWait,
 				CurrentRevision: job.TransitionRevision, ExpectedRevision: job.TransitionRevision,
@@ -726,6 +780,13 @@ func (reconciler *Reconciler) expireAttempt(ctx context.Context, attemptID strin
 		})
 	})
 	return expiredJob, retryingJob, err
+}
+
+func (reconciler *Reconciler) retryScheduleForLifecycle(override *processingRetrySchedule) (processingRetrySchedule, error) {
+	if override != nil {
+		return *override, nil
+	}
+	return reconciler.coordinator.currentRetrySchedule()
 }
 
 // Discover without locks, then take the shared point, job and attempt order.
@@ -785,20 +846,31 @@ func (reconciler *Reconciler) retireRecoveryLeaseTx(ctx context.Context, tx *gor
 }
 
 func (reconciler *Reconciler) expireRetryJobTx(tx *gorm.DB, job model.BackupAssetProcessingJob, now time.Time) error {
+	return expireUnownedJobTx(tx, job, now)
+}
+
+func expireUnownedJobTx(tx *gorm.DB, job model.BackupAssetProcessingJob, now time.Time) error {
 	revision, err := ValidateTransition(TransitionRequest{
-		From: ProcessingRetryWait, To: ProcessingExpired,
+		From: ProcessingState(job.State), To: ProcessingExpired,
 		CurrentRevision: job.TransitionRevision, ExpectedRevision: job.TransitionRevision,
 		ExpiryReason: ExpiryReasonDeadline,
 	})
 	if err != nil {
 		return err
 	}
-	return tx.Model(&model.BackupAssetProcessingJob{}).Where("id = ? AND transition_revision = ?", job.ID, job.TransitionRevision).
+	updated := tx.Model(&model.BackupAssetProcessingJob{}).Where("id = ? AND transition_revision = ?", job.ID, job.TransitionRevision).
 		Updates(map[string]any{
 			"state": string(ProcessingExpired), "transition_revision": revision, "error_code": "", "retry_at": nil,
 			"expiry_reason": string(ExpiryReasonDeadline), "is_current": false, "finished_at": now,
 			"updated_at": now, "version": gorm.Expr("version + 1"),
-		}).Error
+		})
+	if updated.Error != nil {
+		return updated.Error
+	}
+	if updated.RowsAffected != 1 {
+		return ErrRevisionConflict
+	}
+	return nil
 }
 
 func (reconciler *Reconciler) cancelRetryJobTx(tx *gorm.DB, job model.BackupAssetProcessingJob, now time.Time) error {
@@ -817,13 +889,13 @@ func (reconciler *Reconciler) cancelRetryJobTx(tx *gorm.DB, job model.BackupAsse
 		}).Error
 }
 
-func (reconciler *Reconciler) retryDelay(retry int) time.Duration {
-	delay := reconciler.config.RetryBase
-	for index := 1; index < retry && delay < 15*time.Minute; index++ {
+func processingRetryDelay(base, max time.Duration, retry int) time.Duration {
+	delay := base
+	for index := 1; index < retry && delay < max; index++ {
 		delay *= 2
 	}
-	if delay > 15*time.Minute {
-		return 15 * time.Minute
+	if delay > max {
+		return max
 	}
 	return delay
 }

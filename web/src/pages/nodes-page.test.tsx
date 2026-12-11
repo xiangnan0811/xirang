@@ -1011,7 +1011,11 @@ describe("NodesPage", () => {
 
     expect(await screen.findByRole("dialog", { name: /主机密钥不一致/ })).toBeInTheDocument();
     expect(screen.getByText(HOST_KEY_FINGERPRINT)).toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent("中间人攻击");
+    expect(screen.getByRole("alert")).toHaveTextContent("连接已停止");
+    expect(screen.getByRole("link", { name: "查看如何更新已知主机指纹" })).toHaveAttribute(
+      "href",
+      expect.stringContaining("docs/admin/security.md#更新已知主机指纹"),
+    );
     expect(screen.queryByRole("button", { name: "信任并重试" })).not.toBeInTheDocument();
     expect(toastErrorMock).not.toHaveBeenCalled();
   });

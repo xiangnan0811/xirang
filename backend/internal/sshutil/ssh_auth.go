@@ -291,11 +291,9 @@ func ResolveSSHHostKeyCallbackWithGuard(guard KnownHostsWriteGuard) (ssh.HostKey
 	}
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		if callbackErr := callback(hostname, remote, key); callbackErr != nil {
+			callbackErr = knownHostVerificationError(knownHostsPath, hostname, remote, key, callbackErr)
 			var keyErr *knownhosts.KeyError
 			if errors.As(callbackErr, &keyErr) {
-				if len(keyErr.Want) > 0 {
-					return &HostKeyError{Kind: HostKeyMismatch, Key: key}
-				}
 				autoAccept, autoAcceptErr := AutoAcceptNewHosts()
 				if autoAcceptErr != nil || !autoAccept {
 					return &HostKeyError{Kind: HostKeyUnknown, Key: key}
@@ -311,6 +309,10 @@ func ResolveSSHHostKeyCallbackWithGuard(guard KnownHostsWriteGuard) (ssh.HostKey
 				}
 				callback = refreshedCallback
 				return nil
+			}
+			var hostKeyErr *HostKeyError
+			if errors.As(callbackErr, &hostKeyErr) {
+				return hostKeyErr
 			}
 			return fmt.Errorf("knownhosts: host key verification failed")
 		}
@@ -455,12 +457,14 @@ func recordNewKnownHostWithGuard(path, hostname string, remote net.Addr, key ssh
 	verifyErr := verify(hostname, remote, key)
 	alreadyTrusted = verifyErr == nil
 	if verifyErr != nil {
+		verifyErr = knownHostVerificationError(path, hostname, remote, key, verifyErr)
 		var keyErr *knownhosts.KeyError
 		if !errors.As(verifyErr, &keyErr) {
+			var hostKeyErr *HostKeyError
+			if errors.As(verifyErr, &hostKeyErr) {
+				return false, hostKeyErr
+			}
 			return false, fmt.Errorf("knownhosts: host key verification failed")
-		}
-		if len(keyErr.Want) > 0 {
-			return false, &HostKeyError{Kind: HostKeyMismatch, Key: key}
 		}
 	}
 	if guard == nil {
@@ -538,9 +542,10 @@ func verifyCurrentKnownHost(hostname string, remote net.Addr, key ssh.PublicKey)
 		return nil, fmt.Errorf("加载 known_hosts 失败")
 	}
 	if err := verify(hostname, remote, key); err != nil {
-		var keyErr *knownhosts.KeyError
-		if errors.As(err, &keyErr) && len(keyErr.Want) > 0 {
-			return nil, &HostKeyError{Kind: HostKeyMismatch, Key: key}
+		err = knownHostVerificationError(path, hostname, remote, key, err)
+		var hostKeyErr *HostKeyError
+		if errors.As(err, &hostKeyErr) {
+			return nil, hostKeyErr
 		}
 		return nil, fmt.Errorf("knownhosts: host key verification failed")
 	}

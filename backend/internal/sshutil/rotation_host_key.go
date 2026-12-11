@@ -23,13 +23,14 @@ func ResolveSSHRotationHostKeyCallback() (ssh.HostKeyCallback, error) {
 	}
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		if callbackErr := callback(hostname, remote, key); callbackErr != nil {
+			callbackErr = knownHostVerificationError(knownHostsPath, hostname, remote, key, callbackErr)
+			var hostKeyErr *HostKeyError
+			if errors.As(callbackErr, &hostKeyErr) {
+				return hostKeyErr
+			}
 			var keyErr *knownhosts.KeyError
 			if errors.As(callbackErr, &keyErr) {
-				kind := HostKeyUnknown
-				if len(keyErr.Want) > 0 {
-					kind = HostKeyMismatch
-				}
-				return &HostKeyError{Kind: kind, Key: key}
+				return &HostKeyError{Kind: HostKeyUnknown, Key: key}
 			}
 			return errors.New("knownhosts: host key verification failed")
 		}

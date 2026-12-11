@@ -163,7 +163,7 @@
       "version": "1.6.0-r1"
     }
   ],
-  "base_source_digest": "sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586",
+  "base_source_digest": "sha256:36cfc34f83827376c65008785f9be4be7928cfc9ac6c211f891b5380c15e4f5c",
   "before": [
     {
       "arch": "x86_64",

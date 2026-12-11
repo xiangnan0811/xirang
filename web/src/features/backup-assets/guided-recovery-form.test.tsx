@@ -578,6 +578,51 @@ describe("GuidedRecoveryForm", () => {
       expect(new Set(creates.map((call) => call.idempotencyKey)).size).toBe(1);
     });
 
+    it("stops on a failed scan and retries with a fresh plan request only when asked", async () => {
+      const user = scanClock();
+      const log: string[] = [];
+      const failed = () => HttpResponse.json({
+        code: 409, message: "private server message", data: { reason: { code: "guided_scan_failed", params: {} } },
+      }, { status: 409 });
+      const answers = [pending, failed];
+      const calls = serveWire(log, { create: () => answers.shift()?.() });
+      const { onRouteChange, ensureStepUpProof } = renderForm(log);
+
+      await user.click(await readyToSubmit(true));
+      expect(await screen.findByText(scanningText())).toBeInTheDocument();
+      await advance(5_000);
+      expect(await screen.findByText(i18n.t("backupAssets.guided.error.guided_scan_failed"))).toBeInTheDocument();
+      expect(screen.queryByText("private server message")).not.toBeInTheDocument();
+      await advance(60_000);
+      expect(count(log, "create")).toBe(2);
+      expect(log).not.toContain("preflight");
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+
+      await user.click(await readyToSubmit(true));
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      const creates = calls.filter((call) => call.name === "create");
+      expect(creates).toHaveLength(3);
+      expect(creates[0]!.idempotencyKey).toBe(creates[1]!.idempotencyKey);
+      expect(creates[2]!.idempotencyKey).not.toBe(creates[1]!.idempotencyKey);
+      expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["unexpected parameters", 409, { code: "guided_scan_failed", params: { file: "private" } }, "conflict"],
+      ["an unexpected reason field", 409, { code: "guided_scan_failed", params: {}, detail: "private" }, "conflict"],
+      ["a dependency failure", 503, { code: "guided_scan_failed", params: {} }, "unavailable"],
+    ])("keeps the generic error for %s", async (_label, status, reason, expected) => {
+      const user = scanClock();
+      const log: string[] = [];
+      serveWire(log, { create: () => HttpResponse.json({ code: status, message: "private", data: { reason } }, { status }) });
+      renderForm(log);
+
+      await user.click(await readyToSubmit(true));
+      expect(await screen.findByText(i18n.t(`backupAssets.guided.error.${expected}`))).toBeInTheDocument();
+      await advance(60_000);
+      expect(count(log, "create")).toBe(1);
+    });
+
     it("stops at a rate-limited poll, then an explicit Start resumes the same plan key without verifying early", async () => {
       const user = scanClock();
       const log: string[] = [];

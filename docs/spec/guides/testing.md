@@ -95,7 +95,7 @@ CI 账户恢复使用独立无条件 job、Node20/Go/Python3/Chromium 和零重�
 ## 隔离 cron 与真实网关
 
 `bash scripts/cron-backup-isolated.integration.test.sh` 是本地和 CI 共用入口，不接受业务
-DSN。每次使用随机独占 Docker network、PG18 容器及保留的 Go1.27.4 Alpine 工具镜像；
+DSN。每次使用随机独占 Docker network、PG18 容器及保留的 Go 1.27.5 Alpine 工具镜像；
 PG 数据为专用 tmpfs，不发布数据库宿主端口、不挂持久业务卷或 Docker socket。
 客户端与服务端主版本核对后运行原完整 SQLite/PG cron roundtrip，恢复已知内容并核对
 私有状态、回执与失败后的成功回执保留；源码只读，构建 scratch 私有可执行。

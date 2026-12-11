@@ -52,6 +52,17 @@ func runFixed(ctx context.Context, client *ssh.Client, command string, input []b
 	return runFixedGuarded(ctx, client, command, input, maxOutput, maxStderr, nil)
 }
 
+func writeCommandInput(stdin io.WriteCloser, input []byte) error {
+	_, writeErr := io.Copy(stdin, bytes.NewReader(input))
+	closeErr := stdin.Close()
+	// A fast remote command may close the channel before our EOF arrives.
+	// Match ssh.Session's stdin handling when the complete write succeeded.
+	if writeErr == nil && closeErr == io.EOF {
+		closeErr = nil
+	}
+	return errors.Join(writeErr, closeErr)
+}
+
 func runFixedGuarded(ctx context.Context, client *ssh.Client, command string, input []byte, maxOutput, maxStderr int, beforeStart func(context.Context) error) (result commandResult) {
 	if ctx == nil || client == nil || ctx.Err() != nil {
 		result.err = errors.New("command unavailable")
@@ -125,9 +136,7 @@ func runFixedGuarded(ctx context.Context, client *ssh.Client, command string, in
 	}
 	events := make(chan event, 4)
 	go func() {
-		_, writeErr := io.Copy(stdin, bytes.NewReader(input))
-		closeErr := stdin.Close()
-		events <- event{0, errors.Join(writeErr, closeErr)}
+		events <- event{0, writeCommandInput(stdin, input)}
 	}()
 	go func() {
 		_, readErr := io.Copy(&out, stdout)

@@ -183,6 +183,11 @@ func (endpoint *testEndpoint) handle(channel ssh.Channel, requests <-chan *ssh.R
 		return
 	}
 	_ = request.Reply(true, nil)
+	if command == "fast-probe" {
+		_, _ = channel.Write([]byte("ok\n"))
+		_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+		return
+	}
 	go ssh.DiscardRequests(requests)
 	count, _ := io.Copy(io.Discard, channel)
 	var output []byte
@@ -243,6 +248,82 @@ func (endpoint *testEndpoint) handle(channel ssh.Channel, requests <-chan *ssh.R
 		return
 	}
 	_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+}
+
+// A fast command can close its SSH channel before the client closes stdin.
+// Wait for the actual SSH session to close to make this ordering deterministic.
+func TestFastCommandCanCloseBeforeEmptyStdin(t *testing.T) {
+	_, client := newEndpoint(t)
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = session.Close() }()
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Start("fast-probe"); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Wait(); err != nil {
+		t.Fatalf("fast command did not exit successfully: %v", err)
+	}
+	if _, err := io.Copy(stdin, bytes.NewReader(nil)); err != nil {
+		t.Fatalf("empty stdin copy: %v", err)
+	}
+	if err := stdin.Close(); !errors.Is(err, io.EOF) {
+		t.Fatalf("closing stdin after remote close: got %v, want EOF", err)
+	}
+}
+
+func TestRunFixedFastCommand(t *testing.T) {
+	_, client := newEndpoint(t)
+	result := runFixed(testContext(t), client, "fast-probe", nil, 1024, 1024)
+	if result.err != nil || !result.attempted || !result.exited || result.status != 0 || string(result.output) != "ok\n" {
+		t.Fatalf("unexpected fast command result: %+v", result)
+	}
+}
+
+type commandInputWriter struct {
+	write    func([]byte) (int, error)
+	closeErr error
+}
+
+func (w commandInputWriter) Write(p []byte) (int, error) { return w.write(p) }
+func (w commandInputWriter) Close() error                { return w.closeErr }
+
+func TestWriteCommandInputCloseErrors(t *testing.T) {
+	writeFailure := errors.New("write failed")
+	closeFailure := errors.New("close failed")
+	tests := []struct {
+		name     string
+		input    string
+		write    func([]byte) (int, error)
+		closeErr error
+		want     []error
+	}{
+		{"empty input and EOF", "", func(p []byte) (int, error) { return len(p), nil }, io.EOF, nil},
+		{"complete input and EOF", "input", func(p []byte) (int, error) { return len(p), nil }, io.EOF, nil},
+		{"complete input and close failure", "input", func(p []byte) (int, error) { return len(p), nil }, closeFailure, []error{closeFailure}},
+		{"wrapped EOF remains a close failure", "input", func(p []byte) (int, error) { return len(p), nil }, fmt.Errorf("close: %w", io.EOF), []error{io.EOF}},
+		{"partial input and EOF", "input", func(p []byte) (int, error) { return 1, writeFailure }, io.EOF, []error{writeFailure, io.EOF}},
+		{"short input and EOF", "input", func(p []byte) (int, error) { return 1, nil }, io.EOF, []error{io.ErrShortWrite, io.EOF}},
+		{"write and close failures", "input", func(p []byte) (int, error) { return 1, writeFailure }, closeFailure, []error{writeFailure, closeFailure}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := writeCommandInput(commandInputWriter{tt.write, tt.closeErr}, []byte(tt.input))
+			if len(tt.want) == 0 && err != nil {
+				t.Fatalf("got %v, want nil", err)
+			}
+			for _, want := range tt.want {
+				if !errors.Is(err, want) {
+					t.Errorf("got %v, want %v", err, want)
+				}
+			}
+		})
+	}
 }
 
 func testContext(t *testing.T) context.Context {

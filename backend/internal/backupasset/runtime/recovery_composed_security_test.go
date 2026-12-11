@@ -536,17 +536,21 @@ func TestComposedPlanCreationQueuesOnlyAuthorizedMissingScans(t *testing.T) {
 			}
 		}
 	}
-	for _, state := range []processing.ProcessingState{processing.ProcessingSucceeded, processing.ProcessingFailed,
+	work.state = processing.ProcessingFailed
+	if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); !errors.Is(err, recovery.ErrGuidedScanFailed) {
+		t.Fatalf("failed guided scan should return a terminal error: %v", err)
+	}
+	for _, state := range []processing.ProcessingState{processing.ProcessingSucceeded,
 		processing.ProcessingCanceled, processing.ProcessingCancelRequested, processing.ProcessingExpired, processing.ProcessingSuperseded, ""} {
 		work.state = state
-		if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || errors.Is(err, recovery.ErrGuidedScanPending) {
+		if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || errors.Is(err, recovery.ErrGuidedScanPending) || errors.Is(err, recovery.ErrGuidedScanFailed) {
 			t.Fatalf("state %s with no evidence should be unavailable: %v", state, err)
 		}
 	}
 	work.state = processing.ProcessingQueued
 	for _, failure := range []error{processing.ErrNotDeployed, processing.ErrQueueFull} {
 		work.onceErr = failure
-		if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || errors.Is(err, recovery.ErrGuidedScanPending) {
+		if _, err := adapter.ObserveRecoveryPlanSecurity(context.Background(), request); err == nil || errors.Is(err, recovery.ErrGuidedScanPending) || errors.Is(err, recovery.ErrGuidedScanFailed) {
 			t.Fatalf("admission failure %v reported pending: %v", failure, err)
 		}
 	}

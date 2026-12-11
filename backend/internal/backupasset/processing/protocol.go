@@ -375,6 +375,13 @@ func (service *WorkerProtocolService) Pull(ctx context.Context, identity WorkerT
 			return WorkerJobEnvelope{}, fmt.Errorf("record Worker pull activity: %w", result.Error)
 		}
 	}
+	// Promote a bounded batch before selection so due retries compete using the
+	// same priority rules as queued work, without waiting for maintenance.
+	if reconciler := service.coordinator.reconciler.Load(); reconciler != nil {
+		if _, err := reconciler.promoteRetries(ctx, 32); err != nil {
+			return WorkerJobEnvelope{}, err
+		}
+	}
 	leased, err := service.coordinator.PullAttempt(ctx, PullRequest{WorkerID: request.WorkerID}, service.grants)
 	if err != nil {
 		return WorkerJobEnvelope{}, err
@@ -713,7 +720,7 @@ func (service *WorkerProtocolService) Transition(ctx context.Context, identity W
 	if err != nil {
 		return WorkerTransitionResult{}, err
 	}
-	if attemptTerminalTransition(request.To) {
+	if attemptTerminalTransition(result.State) {
 		service.closeAttemptInputSessions(request.AttemptID)
 	}
 	return WorkerTransitionResult{

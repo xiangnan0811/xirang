@@ -14,8 +14,8 @@
 
 ### Go 工具链升级
 
-项目使用 Go 1.27.4；CI 从 `backend/go.mod` 读取版本。Core、Worker 和
-supercronic 的构建镜像同步固定到 Go 1.27.4 / Alpine 3.24 的多架构摘要，
+项目使用 Go 1.27.5，CI 从 `backend/go.mod` 读取版本。Core、Worker 和
+supercronic 的构建镜像同步固定到 Go 1.27.5 / Alpine 3.24 的多架构摘要，
 Worker 的 `BuilderBase` 运行环境指纹和镜像检查脚本须随之更新。
 保留 SQLite 所需的 CGO，以及与运行镜像兼容的 musl；升级 Go 不自动升级 Alpine 主线。
 
@@ -27,8 +27,13 @@ Go 升级不要求所有模块跟随更新。先核对上游兼容说明、构�
 SSH 轮换预验证候选将 `golang.org/x/net` 从 v0.59.0 定向更新到 v0.60.0，
 修复 HTTP/2 安全公告；未升级其他模块。验收继续使用固定版本 govulncheck
 及完整本地 CI 门禁，不以依赖升级代替业务验证。
-本地验证须显式使用 `GOTOOLCHAIN=go1.27.4`，避免宿主工具链与 CI 不同导致错误复用证据；
+本地验证须显式使用 `GOTOOLCHAIN=go1.27.5`，避免宿主工具链与 CI 不同导致错误复用证据。
 Go 1.27.4 修复 [GO-2026-6859](https://vuln.go.dev/ID/GO-2026-6859.json)。
+
+[GO-2026-7051](https://vuln.go.dev/ID/GO-2026-7051.json) 涉及 Go 标准库和 `golang.org/x/net`。
+Go 1.27.5 修复标准库，`x/net` v0.64.0 修复模块，模块解析要求 `x/crypto` v0.60.0。
+Core 同批采用 Alpine 3.23 提供的 OpenSSH default 客户端 10.2_p1-r2。正式镜像验证
+应检查实际二进制的 Go 构建信息，并验证两个架构的配套输入、扫描与恢复工具。
 
 验收包括模块完整性、完整后端测试与构建、lint、漏洞扫描、并发敏感路径的 race、
 SQLite / PostgreSQL 行为，以及目标镜像的启动和 `/readyz`。
@@ -71,6 +76,9 @@ DSA 解析并改变混合 `known_hosts` 文件及空 principal 列表的证书�
 `cases` 实现及其表相同，Search 持久化 normalizer 版本保持不变；未来输出变化仍按
 搜索合同推进代次。模块完整性、受影响消费者和既有完整门禁仍须验证；更新后的后端
 依赖需要重新构建并部署相应二进制或镜像。
+
+修复 GO-2026-7051 时采用 `x/crypto` v0.60.0。升级前须重新签发仍使用空主体列表的
+SSH 主机证书，使用实际连接的主机名或 IP。旧 DSA 记录继续阻止对同一地址进行首次信任。
 
 ## 前端依赖审计
 
@@ -679,7 +687,7 @@ worktree，不按工具名称维护清单；Docker 自身所需的构建控制�
 瓶颈，可把它们作为由现有归档重建的缓存；原始 APK 与基础镜像仍是重建输入。
 不把普通构建缓存、短期 Actions artifact 或仅固定上游 digest 当作长期留存。
 
-[输入规格](../../deploy/build-inputs/spec.json)定义五种安装事务；已采用的四角色 lock 在新候选完成前仍有效：
+[输入规格](../../deploy/build-inputs/spec.json)定义五种安装事务：
 
 | 输入角色 | 安装起点 | 使用者 |
 | --- | --- | --- |
@@ -693,10 +701,9 @@ roots 固定具体包名和版本，不使用可由多个包满足的虚拟名�
 明确选择 `openssh-client-default`，避免 `openssh-client` 在 default 与 krb5 provider
 之间重新选择；当前精确版本以输入规格和 lock 为准。
 
-已采用的输入来自提交 `f2eb82e7aff90b3b00da64655e09f2d5ef755bd4` 的
-[原生采集 Q2](https://github.com/xiangnan0811/xirang/actions/runs/42972630089)，
-同一次成功运行的双架构 lock、八份 manifest 和 Worker 投影经来源绑定的签名证明及内容核验后采用。
-Go 来源为 `golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf`；
+当前输入采用提交 `ab2c21109ab69668fa0cc85d88ba86fd16210d3b` 的[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/48725813528)。同次运行的 lock、十份 manifest 和 Worker 投影均经来源绑定的签名证明及内容核验。Go 来源为 `golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968`。双架构 Core 同步采用 OpenSSH 10.2_p1-r2，Worker 的传递依赖 `dbus-libs` 更新为 1.16.6-r0。
+
+先前提交 `f2eb82e7aff90b3b00da64655e09f2d5ef755bd4` 的[原生采集 Q2](https://github.com/xiangnan0811/xirang/actions/runs/42972630089)使用 Go 1.27.4。
 Core 保留 Nginx 基础镜像，并以 `libxslt=1.1.43-r4` 直接 root 将基础镜像内 r3 升级为 r4，
 Worker 不新增该 root，双架构实际事务以传递依赖将 r3 升为 r4，修复
 [CVE-2026-87636](https://security.alpinelinux.org/vuln/CVE-2026-87636) 和
@@ -732,7 +739,7 @@ Alpine 索引可能将 `noarch` 改写成仓库架构；归档保留在线安装
 源码身份进入事务 manifest 和 lock，原始字节随该角色 carrier 长期保留。正式构建从
 固定 digest 的 `clamav-builder-inputs` 挂载 `/inputs`，以离线安装器验证角色、架构、
 roots 和全部字节，再从挂载内 `source/clamav-1.4.4.tar.gz` 读取源码，不在线下载。
-当前输入来自配方 `c7ebf85e55b805af48993eb712ae76b02577c5a1` 的[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/48315394874)。新增的 ClamAV 构建环境使用 `busybox`、`busybox-binsh`、`ssl_client` 的 `1.37.0-r31` 和 `musl`、`musl-dev`、`musl-utils` 的 `1.2.5-r24`，修复 CVE-2026-140044 与 CVE-2026-107891。构建包随该角色留存。Worker 运行时将 `xz` 和 `xz-libs` 从 `5.8.4-r0` 更新为 `5.8.5-r0`，并采用传递依赖 `libffi=3.8.3-r0`。最终两架构的镜像验收继续验证实际运行库和大归档扫描。
+该构建环境最初来自配方 `c7ebf85e55b805af48993eb712ae76b02577c5a1` 的[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/48315394874)。ClamAV 构建环境使用 `busybox`、`busybox-binsh`、`ssl_client` 的 `1.37.0-r31` 和 `musl`、`musl-dev`、`musl-utils` 的 `1.2.5-r24`，修复 CVE-2026-140044 与 CVE-2026-107891。构建包随该角色留存。该次采集将 Worker 运行时的 `xz` 和 `xz-libs` 从 `5.8.4-r0` 更新为 `5.8.5-r0`，并采用传递依赖 `libffi=3.8.3-r0`。最终两架构的镜像验收继续验证实际运行库和大归档扫描。
 
 归档复用 `docker.io/linnea7171/xirang` 与已有镜像推送凭据。每种输入各保存两份
 平台 carrier；Go、Node、Nginx、Alpine 的原始平台 manifest 和 blob 同时保留。

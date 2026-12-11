@@ -1,9 +1,9 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:c2b2f90206a6c26bf43422e37fc7e797dbac3ad56d013babecc51b3e7ac98b21 AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:45efe786539e44c7206e9151b686de413271c4322f31ece4e58cfbe9e2709649 AS clamav-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:d8d9fe1806ec79121438f778d1dc6b5ed091300baa8dd33c48c6a4622e163d55 AS supercronic-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:a7b339b3cd08d0d9dc750e0f605d51e6ca5a09a17ad754b67e670bb73fe3518b AS core-runtime-inputs
-FROM docker.io/linnea7171/xirang@sha256:bcae3333b6ca032431447640a87eacfc47cb205a3185b6c194c9c6e5996a2e24 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:cc2245a8c89e61fda1a32adbf884c244bae6983dd099a283ad51e3f6bdadc8dd AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:5cf113c68081547eda9f4998c841be727418dae43de780bded6a740b54e25654 AS clamav-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:3b699216d60fb77a3d33a78d77f5040ca543a311ee7fb04ed0ca1117b9d4ec89 AS supercronic-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:b0bb6e50c4f6088db49ea24d1ca96863f19517062c26cd7218951feac459f6c2 AS core-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:80a4ce3a77a332ab111dba55a4150b25c903d883c141a5e88b30cfaacb114a27 AS worker-runtime-inputs
 
 # The signed CVD archives are architecture-independent. Only the archive
 # files are consumed from this vendor image, including on arm64 builds.
@@ -20,7 +20,7 @@ COPY web/ ./
 RUN npm run check:dependency-patches
 RUN npm run build
 
-FROM docker.io/linnea7171/xirang@sha256:adf296efebd945f153f77f6fe1b7806be3f50f09c7edbc4f815deb8cb1932da4 AS backend-builder
+FROM docker.io/linnea7171/xirang@sha256:a9170311b242da49b47c49bb92271436e180db03ce3d14c606a3226092e7291b AS backend-builder
 
 WORKDIR /app/backend
 ARG TARGETOS
@@ -68,7 +68,7 @@ RUN --network=none \
 
 # 自行使用与后端一致的 Go 工具链编译 supercronic，避免官方预编译二进制带入过期 stdlib 的 HIGH CVE，
 # 并支持 linux/amd64 与 linux/arm64 交叉编译。
-FROM docker.io/linnea7171/xirang@sha256:adf296efebd945f153f77f6fe1b7806be3f50f09c7edbc4f815deb8cb1932da4 AS supercronic-builder
+FROM docker.io/linnea7171/xirang@sha256:a9170311b242da49b47c49bb92271436e180db03ce3d14c606a3226092e7291b AS supercronic-builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG SUPERCRONIC_COMMIT=c14d35dd8bb0d34e984097d5613cef2eea4a675f
@@ -124,7 +124,7 @@ RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/build
       musl-utils=1.2.5-r24 \
       musl=1.2.5-r24 \
       nghttp2-libs=1.69.0-r0 \
-      openssh-client-default=10.2_p1-r1 \
+      openssh-client-default=10.2_p1-r2 \
       pcre2=10.49-r0 \
       postgresql18-client=18.7-r0 \
       rsync=3.5.2-r1 \
