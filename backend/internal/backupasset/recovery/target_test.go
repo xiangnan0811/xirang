@@ -15988,9 +15988,9 @@ func TestRecoverySFTPTargetWriteAtomicStreamsExactContent(t *testing.T) {
 			name:    "temp canonical replacement",
 			payload: []byte("expected-payload"),
 			configure: func(_ *testing.T, testCase *recoverySFTPParentWriteCaseForTest, tempPath string, _ []byte) {
-				testCase.client.realPath = func(value string, call int) (string, error) {
+				testCase.client.realPath = func(value string, _ int) (string, error) {
 					canonical, err := testCase.base.RealPath(value)
-					if err == nil && value == tempPath && call >= 4 {
+					if err == nil && value == tempPath && slices.Contains(testCase.base.openPaths, tempPath) {
 						return canonical + "-alias", nil
 					}
 					return canonical, err
@@ -16379,9 +16379,9 @@ func TestRecoverySFTPTargetWriteAtomicRejectsFinalAndCloseDrift(t *testing.T) {
 			filepath.Dir(testCase.finalPath),
 			recoveryPayloadTempPrefix+"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
 		)
-		testCase.client.realPath = func(value string, call int) (string, error) {
+		testCase.client.realPath = func(value string, _ int) (string, error) {
 			canonical, err := testCase.base.RealPath(value)
-			if err == nil && value == tempPath && call >= 4 {
+			if err == nil && value == tempPath && slices.Contains(testCase.base.openPaths, tempPath) {
 				revoked = true
 			}
 			return canonical, err
@@ -16623,9 +16623,9 @@ func TestRecoverySFTPTargetWriteAtomicCancellationAndPrivacy(t *testing.T) {
 					return nil, rawErr
 				}
 			case "pre-rename":
-				testCase.client.realPath = func(value string, call int) (string, error) {
+				testCase.client.realPath = func(value string, _ int) (string, error) {
 					canonical, err := testCase.base.RealPath(value)
-					if err == nil && value == tempPath && call >= 4 {
+					if err == nil && value == tempPath && slices.Contains(testCase.base.openPaths, tempPath) {
 						cancel()
 					}
 					return canonical, err

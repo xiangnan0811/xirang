@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -382,6 +383,27 @@ func TestGuidedDirectPersistedHostRejectedBeforeAuthentication(t *testing.T) {
 			t.Fatalf("rejected host: client=%v server=%v authentications=%d", err, server.err, server.authentications)
 		}
 	}
+	t.Run("refused dial retains network diagnosis", func(t *testing.T) {
+		unused, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := unused.Addr().(*net.TCPAddr).Port
+		if err := unused.Close(); err != nil {
+			t.Fatal(err)
+		}
+		candidate := fresh
+		candidate.node.Port = port
+		tracker := &guidedProgressTracker{}
+		ctx := context.WithValue(context.Background(), guidedProgressContextKey{}, tracker)
+		if client, _, err := dialGuidedDirectSSHWithIdentity(ctx, candidate); err == nil || client != nil {
+			t.Fatal("refused endpoint accepted")
+		}
+		progress := tracker.snapshot()
+		if progress.NetworkIssue != "disconnected" || progress.SSHConnectMS == nil {
+			t.Fatalf("refused endpoint progress=%+v", progress)
+		}
+	})
 	t.Run("fresh accepts trusted replacement", func(t *testing.T) { check(t, fresh, replacement, true) })
 	t.Run("fresh rejects untrusted", func(t *testing.T) { check(t, fresh, untrusted, false) })
 	for _, purpose := range []TargetPurpose{TargetPurposePreflight, TargetPurposeWrite, TargetPurposeVerify, TargetPurposeCleanup} {
@@ -399,4 +421,276 @@ func TestGuidedDirectPersistedHostRejectedBeforeAuthentication(t *testing.T) {
 			check(t, candidate, replacement, false)
 		})
 	}
+	t.Run("attempt reconnects after idle transport closes", func(t *testing.T) {
+		var candidate guidedCredentialCandidate
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			var captureErr error
+			candidate, captureErr = capturePersistedGuidedCredentialTx(context.Background(), tx, planID, node.ID, TargetPurposeWrite, time.Now().UTC())
+			return captureErr
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := listener.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		servers := make(chan *ssh.ServerConn, 2)
+		serverErrors := make(chan error, 2)
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			var handlers sync.WaitGroup
+			defer handlers.Wait()
+			for range 2 {
+				conn, err := listener.Accept()
+				if err != nil {
+					serverErrors <- err
+					return
+				}
+				handlers.Add(1)
+				go func() {
+					defer handlers.Done()
+					config := &ssh.ServerConfig{PasswordCallback: func(_ ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+						if string(password) != "fixture-password" {
+							return nil, ErrRecoveryTargetUnavailable
+						}
+						return nil, nil
+					}}
+					config.AddHostKey(original)
+					server, channels, requests, err := ssh.NewServerConn(conn, config)
+					if err != nil {
+						_ = conn.Close()
+						serverErrors <- err
+						return
+					}
+					go ssh.DiscardRequests(requests)
+					go func() {
+						for channel := range channels {
+							_ = channel.Reject(ssh.Prohibited, "unavailable")
+						}
+					}()
+					servers <- server
+					_ = server.Wait()
+					_ = server.Close()
+				}()
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ctx, cleanup := withGuidedTransport(ctx)
+		defer cleanup()
+		first, identity, shared, err := acquireGuidedSSH(ctx, candidate)
+		if err != nil || first == nil || identity == "" || !shared {
+			t.Fatalf("first acquisition: shared=%v err=%v", shared, err)
+		}
+		var server *ssh.ServerConn
+		select {
+		case server = <-servers:
+		case err := <-serverErrors:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cache := ctx.Value(guidedTransportContextKey{}).(*guidedTransportCache)
+		cache.mu.Lock()
+		var done <-chan struct{}
+		for _, connection := range cache.connections {
+			if connection.client == first {
+				done = connection.done
+			}
+		}
+		cache.mu.Unlock()
+		if done == nil {
+			t.Fatal("first connection not cached")
+		}
+		_ = server.Close()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		next, nextIdentity, shared, err := acquireGuidedSSH(ctx, candidate)
+		if err != nil || !shared || next == nil || next == first || nextIdentity != identity {
+			t.Fatalf("reconnect: shared=%v err=%v", shared, err)
+		}
+		select {
+		case <-servers:
+		case err := <-serverErrors:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cleanup()
+		<-serverDone
+	})
+	t.Run("authority probe reconnects when cached SSH closes during SFTP setup", func(t *testing.T) {
+		var candidate guidedCredentialCandidate
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			var captureErr error
+			candidate, captureErr = capturePersistedGuidedCredentialTx(context.Background(), tx, planID, node.ID, TargetPurposePreflight, time.Now().UTC())
+			return captureErr
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := listener.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		handshakes := make(chan int, 2)
+		serverErrors := make(chan error, 2)
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			var handlers sync.WaitGroup
+			defer handlers.Wait()
+			for index := range 2 {
+				conn, err := listener.Accept()
+				if err != nil {
+					serverErrors <- err
+					return
+				}
+				handlers.Add(1)
+				go func(index int) {
+					defer handlers.Done()
+					config := &ssh.ServerConfig{PasswordCallback: func(_ ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+						if string(password) != "fixture-password" {
+							return nil, ErrRecoveryTargetUnavailable
+						}
+						return nil, nil
+					}}
+					config.AddHostKey(original)
+					server, channels, requests, err := ssh.NewServerConn(conn, config)
+					if err != nil {
+						_ = conn.Close()
+						serverErrors <- err
+						return
+					}
+					defer func() { _ = server.Close() }()
+					go ssh.DiscardRequests(requests)
+					handshakes <- index
+					channel, ok := <-channels
+					if !ok {
+						return
+					}
+					if index == 0 {
+						// Close precisely after reuse, while the SFTP channel opens.
+						return
+					}
+					_ = channel.Reject(ssh.Prohibited, "test stops after fresh authentication")
+					_ = server.Wait()
+				}(index)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ctx, cleanup := withGuidedTransport(ctx)
+		defer cleanup()
+		if client, _, shared, err := acquireGuidedSSH(ctx, candidate); err != nil || client == nil || !shared {
+			t.Fatalf("seed cached SSH: shared=%v err=%v", shared, err)
+		}
+		select {
+		case first := <-handshakes:
+			if first != 0 {
+				t.Fatalf("first handshake=%d", first)
+			}
+		case err := <-serverErrors:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if _, err := observeGuidedDirectTarget(ctx, candidate, "/srv", "restored"); err == nil {
+			t.Fatal("second server must reject SFTP setup")
+		}
+		select {
+		case second := <-handshakes:
+			if second != 1 {
+				t.Fatalf("second handshake=%d", second)
+			}
+		case err := <-serverErrors:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal("probe did not reauthenticate after setup disconnect")
+		}
+		cleanup()
+		<-serverDone
+	})
+	t.Run("attempt reuse respects host revocation", func(t *testing.T) {
+		var candidate guidedCredentialCandidate
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			var captureErr error
+			candidate, captureErr = capturePersistedGuidedCredentialTx(context.Background(), tx, planID, node.ID, TargetPurposeWrite, time.Now().UTC())
+			return captureErr
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := listener.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		serverResults := make(chan error, 2)
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			var handlers sync.WaitGroup
+			defer handlers.Wait()
+			for range 2 {
+				conn, err := listener.Accept()
+				if err != nil {
+					serverResults <- err
+					return
+				}
+				handlers.Add(1)
+				go func() {
+					defer handlers.Done()
+					config := &ssh.ServerConfig{PasswordCallback: func(_ ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+						if string(password) != "fixture-password" {
+							return nil, ErrRecoveryTargetUnavailable
+						}
+						return nil, nil
+					}}
+					config.AddHostKey(original)
+					server, channels, requests, handshakeErr := ssh.NewServerConn(conn, config)
+					serverResults <- handshakeErr
+					if server == nil {
+						_ = conn.Close()
+						return
+					}
+					go ssh.DiscardRequests(requests)
+					go func() {
+						for channel := range channels {
+							_ = channel.Reject(ssh.Prohibited, "unavailable")
+						}
+					}()
+					_ = server.Wait()
+					_ = server.Close()
+				}()
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ctx, cleanup := withGuidedTransport(ctx)
+		defer cleanup()
+		first, identity, shared, err := acquireGuidedSSH(ctx, candidate)
+		if err != nil || first == nil || identity == "" || !shared {
+			t.Fatalf("first acquisition: shared=%v err=%v", shared, err)
+		}
+		if err := <-serverResults; err != nil {
+			t.Fatal(err)
+		}
+		again, againIdentity, shared, err := acquireGuidedSSH(ctx, candidate)
+		if err != nil || !shared || again != first || againIdentity != identity {
+			t.Fatalf("reuse: shared=%v err=%v", shared, err)
+		}
+		if err := os.WriteFile(knownHosts, []byte(knownhosts.Line([]string{endpoint}, replacement.PublicKey())+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if client, _, _, err := acquireGuidedSSH(ctx, candidate); err == nil || client != nil {
+			t.Fatal("revoked host reused or accepted")
+		}
+		if err := <-serverResults; err == nil {
+			t.Fatal("revoked host handshake succeeded")
+		}
+		cleanup()
+		<-serverDone
+		if client, _, _, err := acquireGuidedSSH(ctx, candidate); err == nil || client != nil {
+			t.Fatal("closed attempt accepted a connection")
+		}
+	})
 }

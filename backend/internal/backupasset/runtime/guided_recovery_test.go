@@ -32,11 +32,12 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	// No source tables or private execution receipt column are needed for reads.
+	// Delivery reads do not require source tables.
 	for _, statement := range []string{
 		`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id INTEGER, endpoint TEXT, target_mode TEXT, conflict_policy TEXT, target_node_id INTEGER, target_root_id TEXT, encrypted_target_root_locator TEXT, root_locator_digest TEXT)`,
-		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT)`,
-		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id INTEGER, encrypted_destination TEXT, launch_manifest_digest TEXT, phase TEXT, published_at DATETIME, failure_code TEXT)`,
+		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT, workspace_phase TEXT)`,
+		`CREATE TABLE backup_asset_recovery_attempts (id TEXT PRIMARY KEY, job_id TEXT, created_at DATETIME)`,
+		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id INTEGER, encrypted_destination TEXT, launch_manifest_digest TEXT, phase TEXT, published_at DATETIME, failure_code TEXT, intent_digest TEXT, encrypted_execution_receipts TEXT)`,
 	} {
 		if err := db.Exec(statement).Error; err != nil {
 			t.Fatal(err)
@@ -51,14 +52,14 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	if err := db.Exec("INSERT INTO backup_asset_recovery_jobs VALUES (?, ?, ?)", jobID, planID, string(recovery.JobStateNeedsAttention)).Error; err != nil {
+	if err := db.Exec("INSERT INTO backup_asset_recovery_jobs VALUES (?, ?, ?, ?)", jobID, planID, string(recovery.JobStateNeedsAttention), string(recovery.WorkspacePhaseNone)).Error; err != nil {
 		t.Fatal(err)
 	}
 	ciphertext, err := secure.EncryptString("restores/app")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec("INSERT INTO backup_asset_recovery_deliveries VALUES (?, ?, ?, ?, ?, ?, ?)", jobID, 7, ciphertext, strings.Repeat("e", 64), "failed", time.Now().UTC(), "launch_failed").Error; err != nil {
+	if err := db.Exec("INSERT INTO backup_asset_recovery_deliveries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", jobID, 7, ciphertext, strings.Repeat("e", 64), "failed", time.Now().UTC(), "launch_failed", "intent", "").Error; err != nil {
 		t.Fatal(err)
 	}
 	runtime := &Runtime{contentAuthorizer: &runtimeContentAuthorizer{db: db}}
@@ -98,6 +99,73 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 	}
 	if _, err := runtime.GetGuidedDelivery(ctx, 8, jobID); !errors.Is(err, backupasset.ErrNotFound) {
 		t.Fatalf("foreign delivery: %v", err)
+	}
+	now := time.Now().UTC()
+	receipt, err := json.Marshal(map[string]any{"version": 1, "intent_digest": "intent", "progress": recovery.GuidedProgress{Stage: "verifying", StartedAt: now, UpdatedAt: now, DeadlineAt: now.Add(time.Hour)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedReceipt, err := secure.EncryptString(string(receipt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET encrypted_execution_receipts = ? WHERE job_id = ?", sealedReceipt, jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	view, err = runtime.GetGuidedDelivery(context.Background(), 7, jobID)
+	if err != nil || view.Progress == nil || view.Progress.Stage != "verifying" {
+		t.Fatalf("terminal progress: view=%+v err=%v", view, err)
+	}
+	attemptID := strings.Repeat("9", 32)
+	if err := db.Exec("INSERT INTO backup_asset_recovery_attempts VALUES (?, ?, ?)", attemptID, jobID, now).Error; err != nil {
+		t.Fatal(err)
+	}
+	live := &guidedProgressSnapshotStub{attemptID: attemptID, progress: &recovery.GuidedProgress{Stage: "uploading", StartedAt: now, UpdatedAt: now, DeadlineAt: now.Add(time.Hour)}}
+	publication := newManagedRecoveryPublication()
+	if err := publication.publish(&managedRecoveryGraph{guidedProgress: live}); err != nil {
+		t.Fatal(err)
+	}
+	runtime.recoveryManager = &managedRecoveryRuntime{publication: publication}
+	view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
+	if err != nil || view.Progress == nil || view.Progress.Stage != "uploading" {
+		t.Fatalf("first terminal poll did not see live attempt: view=%+v err=%v", view, err)
+	}
+	if err := db.Exec("INSERT INTO backup_asset_recovery_attempts VALUES (?, ?, ?)", strings.Repeat("8", 32), jobID, now.Add(time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
+	if err != nil || view.Progress == nil || view.Progress.Stage != "verifying" {
+		t.Fatalf("stale attempt replaced durable progress: view=%+v err=%v", view, err)
+	}
+	finalReceipt, err := json.Marshal(map[string]any{"version": 1, "intent_digest": "intent", "progress": recovery.GuidedProgress{Stage: "checking", StartedAt: now, UpdatedAt: now, DeadlineAt: now.Add(time.Hour)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalCiphertext, err := secure.EncryptString(string(finalReceipt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.onSnapshot = func() {
+		live.onSnapshot = nil
+		live.progress = nil
+		if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET encrypted_execution_receipts = ? WHERE job_id = ?", finalCiphertext, jobID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
+	if err != nil || view.Progress == nil || view.Progress.Stage != "checking" || view.Phase != "failed" || view.FailureCode != "launch_failed" {
+		t.Fatalf("terminal tracker-to-receipt handoff: view=%+v err=%v", view, err)
+	}
+	runtime.recoveryManager = nil
+	if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET encrypted_execution_receipts = ? WHERE job_id = ?", "enc:v2:invalid", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
+	if err != nil || view.Progress != nil || view.Phase != "failed" {
+		t.Fatalf("corrupt diagnostics affected delivery: view=%+v err=%v", view, err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET encrypted_execution_receipts = ? WHERE job_id = ?", "", jobID).Error; err != nil {
+		t.Fatal(err)
 	}
 	rootID := "guided-" + strings.Repeat("f", 25)
 	root := "/private/restore-parent"
@@ -158,7 +226,7 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 		published                bool
 		wantPhase, wantFailure   string
 	}{
-		{"canceled", "awaiting_files", "", false, "failed", "unavailable"},
+		{"canceled", "awaiting_files", "", false, "awaiting_files", ""},
 		{"failed", "publishing", "", false, "unknown", "dispatch_unknown"},
 		{"needs_attention", "starting", "", true, "unknown", "dispatch_unknown"},
 		{"canceled", "checking", "", true, "unknown", "dispatch_unknown"},
@@ -183,6 +251,30 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 			t.Fatalf("state %s phase %s: view=%+v err=%v", test.jobState, test.phase, view, err)
 		}
 	}
+	uncertain, err := secure.EncryptString(`{"version":1,"intent_digest":"intent","prepare_dispatched":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_jobs SET state = ?, workspace_phase = ? WHERE id = ?", "canceled", "none", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET phase = ?, failure_code = ?, published_at = ?, encrypted_execution_receipts = ? WHERE job_id = ?", "awaiting_files", "", nil, uncertain, jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
+	if err != nil || view.Phase != "unknown" || view.FailureCode != "dispatch_unknown" {
+		t.Fatalf("canceled pending dispatch lost uncertainty: view=%+v err=%v", view, err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_jobs SET workspace_phase = ? WHERE id = ?", "writing", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET encrypted_execution_receipts = ? WHERE job_id = ?", "", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
+	if err != nil || view.Phase != "failed" || view.FailureCode != "unavailable" {
+		t.Fatalf("non-pristine cancellation projection: view=%+v err=%v", view, err)
+	}
 	if err := db.Exec("UPDATE backup_asset_recovery_jobs SET state = ? WHERE id = ?", "succeeded", jobID).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +289,19 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 	if _, err := runtime.GetGuidedDelivery(cancelled, 7, jobID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled read: %v", err)
 	}
+}
+
+type guidedProgressSnapshotStub struct {
+	progress   *recovery.GuidedProgress
+	attemptID  string
+	onSnapshot func()
+}
+
+func (stub *guidedProgressSnapshotStub) SnapshotWithAttempt(string) (*recovery.GuidedProgress, string) {
+	if stub.onSnapshot != nil {
+		stub.onSnapshot()
+	}
+	return stub.progress, stub.attemptID
 }
 
 type guidedFacadeBackend struct {

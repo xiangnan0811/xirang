@@ -101,7 +101,7 @@ func NewProductionGuidedDelivery(target TargetPort) (GuidedDeliveryPort, error) 
 		if !binding.valid() || permit.Validate(ctx, request) != nil {
 			return nil, GuidedDeliveryFailure{Code: "unavailable"}
 		}
-		session, err := concrete.sessions.Open(ctx, binding, TargetPurposeWrite, request.JobID)
+		session, err := concrete.sessions.Open(withoutGuidedTransport(ctx), binding, TargetPurposeWrite, request.JobID)
 		if err != nil {
 			return nil, GuidedDeliveryFailure{Code: "unavailable"}
 		}

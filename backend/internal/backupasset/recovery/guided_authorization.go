@@ -20,6 +20,7 @@ import (
 const (
 	guidedStartIntentDomain = "xirang.recovery.guided-start.v1"
 	guidedStartKeyDomain    = "xirang.recovery.guided-start-key.v1"
+	guidedAdmissionReason   = "guided recovery: admitted execution deadline v1"
 )
 
 // GuidedStartRequest is a private server boundary. Destination is relative to
@@ -417,6 +418,14 @@ func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, re
 				write := normalized
 				write.request.Operation = AuthorizationReceiptWriteAuthorize
 				write.request.Category = AuthorizationReceiptCategoryWrite
+				_, direct, err := loadGuidedTargetTx(ctx, tx, lockedPlan)
+				if err != nil {
+					return ErrAuthorizationDenied
+				}
+				if direct {
+					write.guidedDeadline = newPlanPreflightExpiry(tx, startedAt, service.policy.ExecutionTimeout)
+					write.request.Reason = guidedAdmissionReason
+				}
 				issued, err := service.persistWriteAuthorizationTx(ctx, tx, write, &lockedPlan, startedAt, authority)
 				if err != nil {
 					return err
@@ -424,6 +433,7 @@ func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, re
 				lockedPlan.State = string(PlanStateAuthorized)
 				lockedPlan.TransitionRevision = issued.PlanTransitionRevision
 				execute := normalized
+				execute.guidedDeadline = write.guidedDeadline
 				execute.request.GrantID = issued.GrantID
 				execute.request.ExpectedPlanRevision = issued.PlanTransitionRevision
 				executed, err := service.persistExecuteAuthorizationTx(ctx, tx, execute, &lockedPlan, prepared, startedAt, authority, true)

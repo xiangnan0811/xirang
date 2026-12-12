@@ -630,6 +630,10 @@ func (inspector *managedRecoveryDowngradeDBInspector) SnapshotRecoveryDowngradeB
 	return snapshot, nil
 }
 
+type managedGuidedProgressReader interface {
+	SnapshotWithAttempt(string) (*recovery.GuidedProgress, string)
+}
+
 type managedRecoveryGraph struct {
 	admissionEnabled       bool
 	application            *recovery.ApplicationService
@@ -651,6 +655,7 @@ type managedRecoveryGraph struct {
 	reconciliationReady    atomic.Bool
 	admissionCheck         func() bool
 	rsyncRestorePort       *managedRecoveryRsyncRestorePort
+	guidedProgress         managedGuidedProgressReader
 
 	workerCoordinatorSourceResolver provider.RsyncRestoreSourceResolver
 	reconcileMetadata               func(context.Context) error
@@ -1414,6 +1419,8 @@ func buildManagedRecoveryGraph(
 	if err != nil {
 		return nil, fmt.Errorf("build Recovery restore bridge: %w", err)
 	}
+	progress := recovery.NewGuidedProgressRegistry()
+	restoreBridge.guidedProgress = progress
 	restorePort, err := newManagedRecoveryRsyncRestorePort(managedRecoveryRsyncRestoreDependencies{
 		Resolver: dependencies.SourceResolver, Writer: workerCoordinator.RsyncTargetWriter(), Runner: restoreBridge,
 	})
@@ -1440,8 +1447,10 @@ func buildManagedRecoveryGraph(
 	if err != nil {
 		return nil, fmt.Errorf("build Recovery reconciliation generation: %w", err)
 	}
+	worker.guidedProgress = progress
 	graph := &managedRecoveryGraph{
 		admissionEnabled: true,
+		guidedProgress:   progress,
 		application:      application, plan: plan, preflight: preflight, authorization: authorization, target: target,
 		workerCoordinator: workerCoordinator, deleteHandoffValidator: workerCoordinator, worker: worker,
 		resultLifecycle: resultLifecycle, cleanup: cleanup, resultDelivery: resultDelivery, reconciliation: reconciliation,
@@ -2681,9 +2690,10 @@ type managedRecoveryClaimRestoreCoordinator interface {
 }
 
 type managedRecoveryClaimRestoreBridge struct {
-	db          *gorm.DB
-	coordinator managedRecoveryClaimRestoreCoordinator
-	now         func() time.Time
+	db             *gorm.DB
+	coordinator    managedRecoveryClaimRestoreCoordinator
+	now            func() time.Time
+	guidedProgress *recovery.GuidedProgressRegistry
 
 	mu     sync.Mutex
 	claims map[string]recovery.RecoveryWorkerClaim
@@ -2827,6 +2837,7 @@ func (bridge *managedRecoveryClaimRestoreBridge) Execute(
 		}
 		return provider.RsyncRestoreRunnerResult{Checkpoint: call.Checkpoint}, nil
 	}
+	ctx = recovery.WithGuidedProgressRegistry(ctx, bridge.guidedProgress)
 	deleteGrantSecret := managedRecoveryDeleteGrantSecret(ctx)
 	var err error
 	if deleteGrantSecret == "" {
@@ -2978,6 +2989,7 @@ type managedRecoveryWorker struct {
 	maintenanceOnly   bool
 	acquireAdmission  func() (func(), bool)
 	executor          managedRecoveryClaimExecutor
+	guidedProgress    *recovery.GuidedProgressRegistry
 	workerID          string
 	concurrency       int
 	takeoverCadence   time.Duration
@@ -3077,7 +3089,7 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 	if worker.maintenanceOnly {
 		for {
 			if settler, ok := worker.coordinator.(managedRecoveryGuidedExpirySettler); ok {
-				_ = settler.SettleExpiredGuidedJobs(ctx)
+				_ = settler.SettleExpiredGuidedJobs(recovery.WithGuidedProgressRegistry(ctx, worker.guidedProgress))
 			}
 			select {
 			case <-ctx.Done():
@@ -3211,7 +3223,7 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 				takeoverTimer.Reset(worker.takeoverCadence)
 			}
 			if settler, ok := worker.coordinator.(managedRecoveryGuidedExpirySettler); ok {
-				_ = settler.SettleExpiredGuidedJobs(ctx)
+				_ = settler.SettleExpiredGuidedJobs(recovery.WithGuidedProgressRegistry(ctx, worker.guidedProgress))
 			}
 			claimPending = true
 			takeoverPending = true

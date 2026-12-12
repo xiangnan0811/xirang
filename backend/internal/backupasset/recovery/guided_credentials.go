@@ -168,5 +168,6 @@ func captureGuidedCredentialSnapshotTx(ctx context.Context, tx *gorm.DB, nodeID 
 }
 
 func dialGuidedCredential(ctx context.Context, candidate guidedCredentialCandidate, callback ssh.HostKeyCallback) (*ssh.Client, error) {
-	return sshutil.NewNodeDialer(candidate.db).DialWithPreparedAuth(ctx, candidate.node, string(candidate.purpose), sshutil.DialAuditContext{}, candidate.auth, candidate.credential, callback)
+	return sshutil.NewNodeDialer(candidate.db).DialWithPreparedAuthObserved(ctx, candidate.node, string(candidate.purpose), sshutil.DialAuditContext{}, candidate.auth, candidate.credential, callback,
+		func(elapsed time.Duration, err error) { guidedSSHObservation(ctx, elapsed, err) })
 }

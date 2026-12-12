@@ -315,7 +315,7 @@ Backfill 每小时任务／字节上限由共享数据库的持久 UTC 整点账
 | 环境变量 / Settings 键 | 类型 | 代码默认值 | 范围与用途 |
 |---|---|---|---|
 | `BACKUP_ASSETS_RECOVERY_RECEIPT_REPLAY_TTL`<br>`backup_assets.recovery.receipt_replay_ttl` | duration | `20m` | 恢复授权回执回放与保留有效期；范围 `5m..24h` |
-| `BACKUP_ASSETS_RECOVERY_WRITE_GRANT_TTL`<br>`backup_assets.recovery.write_grant_ttl` | duration | `15m` | 恢复写入授权有效期；范围 `1m..24h` |
+| `BACKUP_ASSETS_RECOVERY_WRITE_GRANT_TTL`<br>`backup_assets.recovery.write_grant_ttl` | duration | `15m` | 恢复写入授权有效期；范围 `1m..24h`。新接收的快捷直接路径隔离作业消费授权后，其执行期限不再受该授权到期时间缩短 |
 | `BACKUP_ASSETS_RECOVERY_DELETE_GRANT_TTL`<br>`backup_assets.recovery.delete_grant_ttl` | duration | `10m` | 恢复精确镜像删除授权有效期；范围 `1m..24h` |
 | `BACKUP_ASSETS_RECOVERY_RECEIPT_REAPER_CADENCE`<br>`backup_assets.recovery.receipt_reaper_cadence` | duration | `1m` | 恢复授权回执清理周期；范围 `10s..1h` |
 | `BACKUP_ASSETS_RECOVERY_RECEIPT_REAPER_BATCH_SIZE`<br>`backup_assets.recovery.receipt_reaper_batch_size` | int | `100` | 恢复授权回执单次清理批次；范围 `1..1000` |
@@ -330,7 +330,7 @@ Backfill 每小时任务／字节上限由共享数据库的持久 UTC 整点账
 | `BACKUP_ASSETS_RECOVERY_RETRY_BASE`<br>`backup_assets.recovery.retry_base` | duration | `5s` | 受控恢复重试基础延迟；范围 `1s..5m` |
 | `BACKUP_ASSETS_RECOVERY_RETRY_MAX_DELAY`<br>`backup_assets.recovery.retry_max_delay` | duration | `5m` | 受控恢复重试最大延迟；范围 `1s..1h` |
 | `BACKUP_ASSETS_RECOVERY_SCAN_LIMIT`<br>`backup_assets.recovery.scan_limit` | int | `100` | 受控恢复持久调度扫描上限；范围 `1..1000` |
-| `BACKUP_ASSETS_RECOVERY_EXECUTION_TIMEOUT`<br>`backup_assets.recovery.execution_timeout` | duration | `2h` | 受控恢复执行时长上限，范围 `5m..24h`。直接路径快捷恢复还受本次写入授权到期时间约束 |
+| `BACKUP_ASSETS_RECOVERY_EXECUTION_TIMEOUT`<br>`backup_assets.recovery.execution_timeout` | duration | `2h` | 受控恢复执行时长上限，范围 `5m..24h`。新接收的快捷直接路径隔离作业从接收时起计算，包含排队时间；已消费写入授权和登录会话的到期时间不缩短此期限。既有作业及其他恢复路径沿用原规则 |
 | `BACKUP_ASSETS_RECOVERY_RESULT_DEFAULT_TTL`<br>`backup_assets.recovery.result_default_ttl` | duration | `1h` | 恢复结果默认明文有效期；范围 `5m..24h` |
 | `BACKUP_ASSETS_RECOVERY_RESULT_RETAIN_HARD_CAP`<br>`backup_assets.recovery.result_retain_hard_cap` | duration | `24h` | 恢复结果保留硬上限；范围 `5m..720h` |
 | `BACKUP_ASSETS_RECOVERY_RESULT_READ_PERMIT_TTL`<br>`backup_assets.recovery.result_read_permit_ttl` | duration | `2m` | 恢复结果读取许可有效期；范围 `10s..10m` |

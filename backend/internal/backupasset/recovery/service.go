@@ -3089,6 +3089,7 @@ type normalizedRecoveryAuthorization struct {
 	grantSecretHash string
 	replayExpiresAt time.Time
 	grantExpiresAt  time.Time
+	guidedDeadline  time.Time
 }
 
 // authorizationIntentBinding is the closed, private input product committed
@@ -4358,6 +4359,9 @@ func (service *AuthorizationService) persistWriteAuthorizationTx(
 	bindingDigest := framedDigest(recoveryAuthorizationGrantBindingDomain,
 		string(AuthorizationReceiptCategoryWrite), plan.ID, plan.BindingDigest,
 		normalized.grantSecretHash, normalized.grantExpiresAt.UTC().Format(time.RFC3339Nano))
+	if !normalized.guidedDeadline.IsZero() {
+		bindingDigest = guidedAdmissionDeadlineDigest(*plan, normalized.grantSecretHash, normalized.guidedDeadline)
+	}
 	grant := model.BackupAssetRecoveryGrant{
 		ID: grantID, PlanID: plan.ID, AuthorityCategory: string(AuthorityWrite),
 		GrantHash: normalized.grantSecretHash, ActorUserID: normalized.request.RequesterID,
@@ -4471,9 +4475,6 @@ func (service *AuthorizationService) persistExecuteAuthorizationTx(
 
 	jobID := prepared.jobID
 	absoluteDeadline := now.Add(service.policy.ExecutionTimeout).UTC()
-	if grant.ExpiresAt.UTC().Before(absoluteDeadline) {
-		absoluteDeadline = grant.ExpiresAt.UTC()
-	}
 	direct := false
 	if guidedAuthorityChecked {
 		_, direct, err = loadGuidedTargetTx(ctx, tx, *plan)
@@ -4481,8 +4482,22 @@ func (service *AuthorizationService) persistExecuteAuthorizationTx(
 			return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
 		}
 	}
-	if !direct && preflight.ExpiresAt.UTC().Before(absoluteDeadline) {
-		absoluteDeadline = preflight.ExpiresAt.UTC()
+	if direct {
+		absoluteDeadline = newPlanPreflightExpiry(tx, now, service.policy.ExecutionTimeout)
+		if !normalized.guidedDeadline.Equal(absoluteDeadline) || grant.EncryptedReason != guidedAdmissionReason ||
+			grant.BindingDigest != guidedAdmissionDeadlineDigest(*plan, grant.GrantHash, absoluteDeadline) {
+			return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
+		}
+	} else {
+		if !normalized.guidedDeadline.IsZero() {
+			return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
+		}
+		if grant.ExpiresAt.UTC().Before(absoluteDeadline) {
+			absoluteDeadline = grant.ExpiresAt.UTC()
+		}
+		if preflight.ExpiresAt.UTC().Before(absoluteDeadline) {
+			absoluteDeadline = preflight.ExpiresAt.UTC()
+		}
 	}
 	if !absoluteDeadline.After(now) {
 		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied

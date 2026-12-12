@@ -1,4 +1,4 @@
-import { isGuidedDestination, type GuidedDelivery } from "@/lib/api/guided-recovery-api";
+import { isGuidedDestination, type GuidedDelivery, type GuidedDeliveryProgress } from "@/lib/api/guided-recovery-api";
 import type { RecoveryJob, RecoveryPreflight, RecoveryPreflightReason } from "@/lib/api/backup-recovery-api";
 
 /** Opaque plan/job identities a caller may keep in its route to reattach progress. */
@@ -199,6 +199,58 @@ export function guidedProgressView(job: RecoveryJob | null, delivery: GuidedDeli
   if (startRequested && delivery?.phase === "succeeded") appReadiness = "ready";
 
   return { summary, steps, filesPublished: delivery?.filesPublished === true, appReadiness, terminal };
+}
+
+const JOB_CANCELABLE: Partial<Record<RecoveryJob["outcome"], true>> = { queued: true, running: true, verifying: true };
+
+/**
+ * Whether to offer Cancel: only before publication is dispatched. Once `publishing` the target helper may
+ * already be placing the folder, so a cancel could not stop it. The server still decides the outcome.
+ */
+export function guidedCancelable(job: RecoveryJob, delivery: GuidedDelivery, view: GuidedProgressView): boolean {
+  return !view.terminal && !delivery.filesPublished && JOB_CANCELABLE[job.outcome] === true &&
+    delivery.phase === "awaiting_files";
+}
+
+/**
+ * Without a newer observation for this long the page says so. Progress only changes on observed events or
+ * bytes, so this is not evidence of a connection problem: one large item on a slow link looks the same.
+ */
+export const GUIDED_QUIET_AFTER_MS = 90_000;
+
+/**
+ * Best estimate of the server's current time: never earlier than the newest server instant already seen,
+ * advanced by the browser clock since that read. A browser clock running behind cannot show a negative age;
+ * one running ahead can only overstate elapsed time and understate what is left.
+ */
+export function guidedServerNow(clientNow: number, observedAt: number | null, serverInstant: number | null): number {
+  if (observedAt === null || serverInstant === null) return clientNow;
+  return Math.max(clientNow, serverInstant + Math.max(0, clientNow - observedAt));
+}
+
+export interface GuidedTiming {
+  elapsedMs: number;
+  remainingMs: number;
+  /** The recorded limit has passed but the server has not settled the job yet; never shown as a timeout. */
+  deadlinePassed: boolean;
+  /** Set only while the job runs and nothing new was observed for `GUIDED_QUIET_AFTER_MS`. */
+  quietSince: number | null;
+}
+
+export function guidedTiming(progress: GuidedDeliveryProgress, now: number, terminal: boolean): GuidedTiming {
+  const end = terminal ? progress.updatedAt : now;
+  return {
+    elapsedMs: Math.max(0, end - progress.startedAt),
+    remainingMs: Math.max(0, progress.deadlineAt - now),
+    deadlinePassed: !terminal && now >= progress.deadlineAt,
+    quietSince: !terminal && now - progress.updatedAt >= GUIDED_QUIET_AFTER_MS ? progress.updatedAt : null,
+  };
+}
+
+/** Whole hours, minutes and seconds of a nonnegative duration, for localized display. */
+export function guidedDurationParts(ms: number): { hours: number; minutes: number; seconds: number } {
+  const total = Math.floor(Math.max(0, ms) / 1_000);
+  return { hours: Math.floor(total / 3_600), minutes: Math.floor((total % 3_600) / 60), seconds: total % 60 };
 }
 
 /** Delivery failure codes the server documents; anything else uses a generic message. */

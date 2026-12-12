@@ -161,9 +161,9 @@ func TestGuidedAdmissionDeadlineBounds(t *testing.T) {
 		direct                          bool
 		execution, grant, session, want time.Duration
 	}{
-		{"direct grant", true, 20 * time.Minute, 10 * time.Minute, 30 * time.Minute, 10 * time.Minute},
+		{"direct grant", true, 20 * time.Minute, 10 * time.Minute, 30 * time.Minute, 20 * time.Minute},
 		{"direct execution", true, 6 * time.Minute, 10 * time.Minute, 30 * time.Minute, 6 * time.Minute},
-		{"direct session", true, 20 * time.Minute, 15 * time.Minute, 8 * time.Minute, 8 * time.Minute},
+		{"direct session", true, 20 * time.Minute, 15 * time.Minute, 8 * time.Minute, 20 * time.Minute},
 		{"direct expired", true, 20 * time.Minute, 10 * time.Minute, 30 * time.Minute, 0},
 		{"registered preflight", false, 20 * time.Minute, 10 * time.Minute, 30 * time.Minute, 30 * time.Second},
 	} {

@@ -98,6 +98,17 @@ func (coordinator *WorkerCoordinator) executeClaim(
 	if err != nil {
 		return coordinator.failPristineExecution(ctx, claim, fmt.Errorf("load ordinary source declaration: %w", err))
 	}
+	if snapshot.guided {
+		var finishProgress func()
+		ctx, finishProgress = beginGuidedProgress(ctx, claim, snapshot.jobCreatedAt)
+		defer finishProgress()
+		defer coordinator.saveGuidedFinalProgress(ctx, claim)
+		if snapshot.guidedRequest.Direct {
+			var closeTransport func()
+			ctx, closeTransport = withGuidedTransport(ctx)
+			defer closeTransport()
+		}
+	}
 	if revalidateErr := source.Revalidate(ctx); revalidateErr != nil {
 		if snapshot.pristine && !errors.Is(revalidateErr, provider.ErrRsyncRestoreSourceDrift) {
 			return coordinator.failPristineExecution(ctx, claim, revalidateErr)
@@ -261,6 +272,9 @@ func (coordinator *WorkerCoordinator) executeClaim(
 				return fmt.Errorf("attach ordinary source materialization for item %d: %w", index, err)
 			}
 			execution = executions[0]
+		}
+		if snapshot.guided {
+			guidedItem(ctx, snapshot.pendingExecutionPositions[index], execution.entry.ExpectedSize)
 		}
 		if execution.handoff.operation.Kind == RecoveryOperationDelete && deleteGrantSecret == "" &&
 			!execution.handoff.deleteAuthorityConsumed {
@@ -966,17 +980,19 @@ type ordinarySourceDeclaration struct {
 }
 
 type ordinarySourceDeclarationSnapshot struct {
-	jobID                string
-	planID               string
-	recoveryPointID      string
-	targetChainRevision  string
-	declarations         []ordinarySourceDeclaration
-	pendingJobItemIDs    []string
-	operationItemDigests []string
-	pristine             bool
-	guided               bool
-	guidedRequest        GuidedDeliveryRequest
-	composed             bool
+	jobID                     string
+	planID                    string
+	recoveryPointID           string
+	jobCreatedAt              time.Time
+	targetChainRevision       string
+	declarations              []ordinarySourceDeclaration
+	pendingJobItemIDs         []string
+	pendingExecutionPositions []int
+	operationItemDigests      []string
+	pristine                  bool
+	guided                    bool
+	guidedRequest             GuidedDeliveryRequest
+	composed                  bool
 }
 
 type ordinarySourceMaterializedEntry struct {
@@ -1468,10 +1484,14 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 				jobItemDigest:              recoveryJobItemOperationDigest(item),
 			}
 		}
+		pendingExecutionPositions := make([]int, 0, len(jobItems))
+		executionPosition := 0
 		appendPending := func(index int) error {
+			executionPosition++
 			item := jobItems[index]
 			if item.Outcome == "" && item.FailureCategory == "" {
 				pendingJobItemIDs = append(pendingJobItemIDs, item.ID)
+				pendingExecutionPositions = append(pendingExecutionPositions, executionPosition)
 			}
 			return nil
 		}
@@ -1523,9 +1543,9 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 			}
 		}
 		snapshot = ordinarySourceDeclarationSnapshot{
-			jobID: job.ID, planID: plan.ID, recoveryPointID: plan.RecoveryPointID,
+			jobID: job.ID, planID: plan.ID, recoveryPointID: plan.RecoveryPointID, jobCreatedAt: job.CreatedAt.UTC(),
 			targetChainRevision: job.TargetChainRevision,
-			declarations:        declarations, pendingJobItemIDs: pendingJobItemIDs,
+			declarations:        declarations, pendingJobItemIDs: pendingJobItemIDs, pendingExecutionPositions: pendingExecutionPositions,
 			operationItemDigests: operationItemDigests,
 			composed:             composed,
 			guided:               guided,
