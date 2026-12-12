@@ -11742,6 +11742,13 @@ func (fixture migrationFixture) seedRecoveryMigrationAggregateWithOptions(
 		planItemRelativePathDigest = firstWriteSeed.PlanItemPathDigest
 		encryptedOperationRows = firstWriteSeed.EncryptedOperationRows
 		encryptedWriteReason = firstWriteSeed.EncryptedWriteReason
+	} else if options.decryptableWorkspace {
+		// Claim and takeover read the consumed grant before opening the workspace.
+		var err error
+		encryptedWriteReason, err = secure.EncryptString("migration worker test")
+		if err != nil {
+			t.Fatalf("encrypt %s recovery write reason: %v", fixture.engine, err)
+		}
 	}
 	targetRevision := recoveryMigrationDigest(base + 13)
 	targetChainRevision := recoveryMigrationDigest(base + 21)
