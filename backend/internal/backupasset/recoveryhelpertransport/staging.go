@@ -336,7 +336,7 @@ func (st *Staged) observePath(ctx context.Context, name string, sharedParent boo
 	attrs, ok := info.Sys().(*sftp.FileStat)
 	// Entries in shared parent directories can change their size between observations.
 	if !ok || attrs.UID != id.uid || attrs.GID != id.gid || uint32(attrs.Mode) != id.mode ||
-		(info.Size() != id.size && !(sharedParent && isDirectory(id))) {
+		(info.Size() != id.size && (!sharedParent || !isDirectory(id))) {
 		return fileIdentity{}, ErrUnavailable
 	}
 	return id, nil
