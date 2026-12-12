@@ -11,7 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
@@ -88,6 +90,31 @@ func TestNodeDialerSanitizesDependencyErrors(t *testing.T) {
 	_, err := dialer.Dial(context.Background(), model.Node{ID: 1}, PurposeRepositoryList, DialAuditContext{Action: "repository.list"})
 	if err == nil || strings.Contains(err.Error(), "FAKE_PASSWORD_FOR_TEST_ONLY") {
 		t.Fatalf("dependency error leaked: %v", err)
+	}
+}
+
+func TestPreparedDialObservesRawFailureBeforeRedaction(t *testing.T) {
+	db := setupNodeDialerDB(t)
+	dialer := NewNodeDialer(db)
+	const canary = "private-network-diagnostic"
+	dialer.dial = func(context.Context, string, string, []ssh.AuthMethod, ssh.HostKeyCallback) (*ssh.Client, error) {
+		return nil, fmt.Errorf("%s: %w", canary, syscall.ECONNREFUSED)
+	}
+	observed := false
+	_, err := dialer.DialWithPreparedAuthObserved(context.Background(), model.Node{ID: 7, Host: "example.invalid"}, PurposeRecoveryWrite,
+		DialAuditContext{}, []ssh.AuthMethod{ssh.Password("fixture")}, ResolvedCredential{Kind: "password", Source: "node.password"}, ssh.InsecureIgnoreHostKey(),
+		func(elapsed time.Duration, raw error) {
+			observed = elapsed >= 0 && errors.Is(raw, syscall.ECONNREFUSED)
+		})
+	if !observed || err == nil || errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(err.Error(), canary) {
+		t.Fatalf("observed=%v public error=%v", observed, err)
+	}
+	var event model.CredentialAuditEvent
+	if err := db.Where("node_id = ?", 7).First(&event).Error; err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(event.ErrorMessage, canary) || strings.Contains(event.Metadata, canary) {
+		t.Fatal("raw dial failure leaked to credential audit")
 	}
 }
 

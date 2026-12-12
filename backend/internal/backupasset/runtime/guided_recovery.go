@@ -15,20 +15,22 @@ import (
 	"xirang/backend/internal/backupasset/recovery"
 	"xirang/backend/internal/backupasset/recoverylaunch"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/secure"
 
 	"gorm.io/gorm"
 )
 
 // GuidedRecoveryDeliveryView contains only the owner-visible durable outcome.
 type GuidedRecoveryDeliveryView struct {
-	SchemaVersion       int    `json:"schema_version"`
-	JobID               string `json:"job_id"`
-	Phase               string `json:"phase"`
-	Destination         string `json:"destination"`
-	AbsoluteDestination string `json:"absolute_destination,omitempty"`
-	FailureCode         string `json:"failure_code,omitempty"`
-	FilesPublished      bool   `json:"files_published"`
-	StartRequested      bool   `json:"start_requested"`
+	SchemaVersion       int                      `json:"schema_version"`
+	JobID               string                   `json:"job_id"`
+	Phase               string                   `json:"phase"`
+	Destination         string                   `json:"destination"`
+	AbsoluteDestination string                   `json:"absolute_destination,omitempty"`
+	FailureCode         string                   `json:"failure_code,omitempty"`
+	FilesPublished      bool                     `json:"files_published"`
+	StartRequested      bool                     `json:"start_requested"`
+	Progress            *recovery.GuidedProgress `json:"progress,omitempty"`
 }
 
 func (runtime *Runtime) ResolveGuidedWholePointEntryIDs(ctx context.Context, scope catalog.AuthorizationScope, repositoryID, pointID, generationID string) ([]string, error) {
@@ -332,9 +334,27 @@ func validGuidedDestination(value string) bool {
 	return true
 }
 
+// A terminal job may still have an executing goroutine completing its final
+// receipt write. Only the newest unambiguous attempt can supply live progress.
+func guidedTerminalProgressAttemptMatches(ctx context.Context, db *gorm.DB, jobID, attemptID string) bool {
+	if attemptID == "" {
+		return false
+	}
+	var matches int64
+	result := db.WithContext(ctx).Table("backup_asset_recovery_attempts AS a").
+		Where("a.job_id = ? AND a.id = ?", jobID, attemptID).
+		Where("NOT EXISTS (SELECT 1 FROM backup_asset_recovery_attempts AS newer WHERE newer.job_id = a.job_id AND newer.id <> a.id AND newer.created_at >= a.created_at)").
+		Count(&matches)
+	return result.Error == nil && matches == 1
+}
+
 // GetGuidedDelivery reads the encrypted destination through its model hook and
 // selects only the fields needed for the public projection.
 func (runtime *Runtime) GetGuidedDelivery(ctx context.Context, requesterID uint, jobID string) (GuidedRecoveryDeliveryView, error) {
+	return runtime.getGuidedDelivery(ctx, requesterID, jobID, true)
+}
+
+func (runtime *Runtime) getGuidedDelivery(ctx context.Context, requesterID uint, jobID string, rereadTerminal bool) (GuidedRecoveryDeliveryView, error) {
 	ctx = nonNilRecoveryRuntimeContext(ctx)
 	db := runtime.guidedReadDB()
 	if db == nil {
@@ -346,10 +366,12 @@ func (runtime *Runtime) GetGuidedDelivery(ctx context.Context, requesterID uint,
 	var row struct {
 		model.BackupAssetRecoveryDelivery `gorm:"embedded"`
 		JobState                          string `gorm:"column:job_state"`
+		WorkspacePhase                    string `gorm:"column:workspace_phase"`
 		PlanID                            string `gorm:"column:plan_id"`
+		ProgressReceipts                  string `gorm:"column:progress_receipts"`
 	}
 	result := db.WithContext(ctx).Model(&model.BackupAssetRecoveryDelivery{}).
-		Select("backup_asset_recovery_deliveries.job_id", "backup_asset_recovery_deliveries.encrypted_destination", "backup_asset_recovery_deliveries.launch_manifest_digest", "backup_asset_recovery_deliveries.phase", "backup_asset_recovery_deliveries.published_at", "backup_asset_recovery_deliveries.failure_code", "j.state AS job_state", "p.id AS plan_id").
+		Select("backup_asset_recovery_deliveries.job_id", "backup_asset_recovery_deliveries.encrypted_destination", "backup_asset_recovery_deliveries.encrypted_execution_receipts AS progress_receipts", "backup_asset_recovery_deliveries.intent_digest", "backup_asset_recovery_deliveries.launch_manifest_digest", "backup_asset_recovery_deliveries.phase", "backup_asset_recovery_deliveries.published_at", "backup_asset_recovery_deliveries.failure_code", "j.state AS job_state", "j.workspace_phase AS workspace_phase", "p.id AS plan_id").
 		Joins("JOIN backup_asset_recovery_jobs AS j ON j.id = backup_asset_recovery_deliveries.job_id").
 		Joins("JOIN backup_asset_recovery_plans AS p ON p.id = j.plan_id").
 		Where("backup_asset_recovery_deliveries.job_id = ? AND backup_asset_recovery_deliveries.requester_id = ? AND p.requester_id = ? AND p.endpoint = ?", jobID, requesterID, requesterID, recovery.GuidedPlanEndpoint).Limit(1).Scan(&row)
@@ -407,13 +429,49 @@ func (runtime *Runtime) GetGuidedDelivery(ctx context.Context, requesterID uint,
 	if (delivery.Phase == "starting" || delivery.Phase == "checking") && delivery.LaunchManifestDigest == "" {
 		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
 	}
+	var progress *recovery.GuidedProgress
+	var dispatchUnknown, receiptKnown bool
+	if plaintext, decryptErr := secure.DecryptIfNeeded(row.ProgressReceipts); decryptErr == nil {
+		privateReceipt := *delivery
+		privateReceipt.EncryptedExecutionReceipts = plaintext
+		progress = recovery.GuidedReceiptProgress(privateReceipt)
+		dispatchUnknown, receiptKnown = recovery.GuidedReceiptDispatchUnknown(privateReceipt)
+	}
 	if state == recovery.JobStateCanceled || state == recovery.JobStateFailed || state == recovery.JobStateNeedsAttention {
 		switch delivery.Phase {
-		case "awaiting_files", "published":
-			delivery.Phase, delivery.FailureCode = "failed", "unavailable"
+		case "awaiting_files":
+			if dispatchUnknown || (state == recovery.JobStateCanceled && !receiptKnown) {
+				delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
+			} else if state != recovery.JobStateCanceled || row.WorkspacePhase != string(recovery.WorkspacePhaseNone) || delivery.FailureCode != "" {
+				delivery.Phase, delivery.FailureCode = "failed", "unavailable"
+			}
+		case "published":
+			if dispatchUnknown {
+				delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
+			} else {
+				delivery.Phase, delivery.FailureCode = "failed", "unavailable"
+			}
 		case "publishing", "starting", "checking":
 			delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
 		}
 	}
-	return GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, AbsoluteDestination: absoluteDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != ""}, nil
+	liveMatched := false
+	if manager, ok := runtime.recoveryManager.(*managedRecoveryRuntime); ok && manager != nil {
+		if graph, release, acquired := manager.publication.acquire(); acquired {
+			if graph.guidedProgress != nil {
+				live, attemptID := graph.guidedProgress.SnapshotWithAttempt(jobID)
+				if live != nil && (state == recovery.JobStateRunning || guidedTerminalProgressAttemptMatches(ctx, db, jobID, attemptID)) {
+					progress, liveMatched = live, true
+				}
+			}
+			release()
+		}
+	}
+	if rereadTerminal && !liveMatched && (state == recovery.JobStateSucceeded || state == recovery.JobStateFailed || state == recovery.JobStateCanceled || state == recovery.JobStateNeedsAttention) {
+		// The worker may have saved the final receipt and removed its tracker
+		// after the first read. Re-read the full owner-scoped view once so its
+		// outcome and diagnostics come from the same authoritative snapshot.
+		return runtime.getGuidedDelivery(ctx, requesterID, jobID, false)
+	}
+	return GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, AbsoluteDestination: absoluteDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != "", Progress: progress}, nil
 }

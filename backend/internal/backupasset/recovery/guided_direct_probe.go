@@ -11,6 +11,8 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/fileaccess"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"gorm.io/gorm"
 )
 
 // The script only reads metadata. Descriptor 3 pins the parent throughout the
@@ -247,15 +250,22 @@ func observePublishedGuidedDirectTarget(ctx context.Context, candidate guidedCre
 
 func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guidedCredentialCandidate, parent, leaf string, requireAbsent bool) (guidedDirectObservation, error) {
 	var zero guidedDirectObservation
-	client, authenticated, err := dialGuidedDirectSSHWithIdentity(ctx, candidate)
+	client, authenticated, shared, err := acquireGuidedSSH(ctx, candidate)
 	if err != nil {
 		return zero, err
 	}
-	defer func() { _ = client.Close() }()
+	if !shared {
+		defer func() { _ = client.Close() }()
+	}
 	node := candidate.node
 	stop := make(chan struct{})
-	defer close(stop)
+	watchDone := make(chan struct{})
+	defer func() {
+		close(stop)
+		<-watchDone
+	}()
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-ctx.Done():
 			_ = client.Close()
@@ -264,8 +274,22 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 	}()
 	sftpClient, err := sftp.NewClient(client)
 	if err != nil || sftpClient == nil {
+		if err != nil {
+			guidedNetworkError(ctx, err)
+		}
 		if sftpClient != nil {
 			_ = sftpClient.Close()
+		}
+		if shared && evictClosedGuidedSSH(ctx, client) {
+			if candidate.db == nil {
+				return zero, ErrRecoveryTargetUnavailable
+			}
+			if err := candidate.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				return candidate.revalidateTx(ctx, tx, time.Now().UTC())
+			}); err != nil {
+				return zero, recoveryTargetUnavailableForContext(ctx)
+			}
+			return observeGuidedDirectTargetWithLeafPolicy(context.WithValue(ctx, guidedTransportRetryKey{}, true), candidate, parent, leaf, requireAbsent)
 		}
 		return zero, diagnosePreflightFailure(ctx, "", "sftp_init", err, ErrRecoveryTargetUnavailable)
 	}
@@ -285,13 +309,28 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 	if protectedBase == "/" {
 		protectedBase = ""
 	}
-	for _, protected := range []string{protectedBase, backup} {
-		if protected == "" {
-			continue
-		}
-		if !guidedProtectedPathSafe(ctx, sftpClient, protected) || fileaccess.Contains(protected, parent) || fileaccess.Contains(parent, protected) {
+	protectedPaths := []string{protectedBase, backup}
+	for _, protected := range protectedPaths {
+		if protected != "" && (fileaccess.Contains(protected, parent) || fileaccess.Contains(parent, protected)) {
 			return zero, diagnosePreflightFailure(ctx, "", "target_state", nil, ErrRecoveryTargetUnavailable)
 		}
+	}
+	var protectedSafe [2]bool
+	var protectedChecks sync.WaitGroup
+	for i, protected := range protectedPaths {
+		if protected == "" {
+			protectedSafe[i] = true
+			continue
+		}
+		protectedChecks.Add(1)
+		go func(i int, value string) {
+			defer protectedChecks.Done()
+			protectedSafe[i] = guidedProtectedPathSafe(ctx, sftpClient, value)
+		}(i, protected)
+	}
+	protectedChecks.Wait()
+	if !protectedSafe[0] || !protectedSafe[1] {
+		return zero, diagnosePreflightFailure(ctx, "", "target_state", nil, ErrRecoveryTargetUnavailable)
 	}
 	var firstLeaf, secondLeaf recoverytarget.Identity
 	identity, _, _, err := probeGuidedDirectSSHEvidence(ctx, client, parent, leaf, requireAbsent, &firstLeaf)

@@ -494,7 +494,7 @@ describe("guided delivery", () => {
       status: "available",
       value: {
         jobId, phase: "checking", filesPublished: true, startRequested: true,
-        destination: "restored/uptime-kuma", absoluteDestination: null, failureCode: null,
+        destination: "restored/uptime-kuma", absoluteDestination: null, failureCode: null, progress: null,
       },
     });
     expect(calls).toHaveLength(1);
@@ -552,6 +552,50 @@ describe("guided delivery", () => {
   ])("treats %s as unavailable", (_label, overrides) => {
     expect(mapGuidedDelivery(rawDelivery(overrides), jobId))
       .toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  const rawProgress = {
+    stage: "uploading", started_at: "2026-12-12T08:00:00Z", deadline_at: "2026-12-12T10:00:00Z",
+    updated_at: "2026-12-12T08:08:17.250Z", item_index: 3, item_bytes: 4_000_000, transferred_bytes: 1_250_000,
+    bytes_per_second: 52_000, ssh_connect_ms: 1_840, network_issue: "slow_connection",
+  };
+
+  it("maps the observed progress of a running delivery", () => {
+    const product = mapGuidedDelivery(rawDelivery({ phase: "awaiting_files", files_published: false, progress: rawProgress }), jobId);
+    expect(product.status === "available" && product.value.progress).toEqual({
+      stage: "uploading",
+      startedAt: Date.parse("2026-12-12T08:00:00Z"),
+      deadlineAt: Date.parse("2026-12-12T10:00:00Z"),
+      updatedAt: Date.parse("2026-12-12T08:08:17.250Z"),
+      itemIndex: 3, itemBytes: 4_000_000, transferredBytes: 1_250_000, bytesPerSecond: 52_000, sshConnectMs: 1_840,
+      networkIssue: "slow_connection",
+    });
+  });
+
+  it("keeps a progress with only the required fields and ignores keys added later", () => {
+    const { stage, started_at, deadline_at, updated_at } = rawProgress;
+    const product = mapGuidedDelivery(rawDelivery({
+      phase: "failed", failure_code: "execution_timeout", progress: { stage, started_at, deadline_at, updated_at, attempt_hint: 2 },
+    }), jobId);
+    expect(product.status === "available" && product.value.progress).toMatchObject({
+      stage: "uploading", itemIndex: null, transferredBytes: null, bytesPerSecond: null, sshConnectMs: null, networkIssue: null,
+    });
+  });
+
+  it.each([
+    ["an unknown stage", { stage: "downloading" }],
+    ["a local time", { started_at: "2026-12-12T08:00:00+08:00" }],
+    ["a deadline before the start", { deadline_at: "2026-12-12T07:59:59Z" }],
+    ["an update before the start", { updated_at: "2026-12-12T07:00:00Z" }],
+    ["a zero item index", { item_index: 0 }],
+    ["a negative rate", { bytes_per_second: -1 }],
+    ["a fractional connect time", { ssh_connect_ms: 12.5 }],
+    ["more uploaded than the item", { transferred_bytes: 4_000_001 }],
+    ["an unknown network issue", { network_issue: "packet_loss" }],
+  ])("drops a progress with %s but keeps the confirmed delivery", (_label, overrides) => {
+    const product = mapGuidedDelivery(rawDelivery({ progress: { ...rawProgress, ...overrides } }), jobId);
+    expect(product.status).toBe("available");
+    expect(product.status === "available" && product.value.progress).toBeNull();
   });
 
   it("treats a delivery missing its destination as unavailable", () => {

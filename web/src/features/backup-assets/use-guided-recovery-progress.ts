@@ -9,6 +9,12 @@ import { guidedProgressView, isGuidedOpaqueId, type GuidedRecoveryRoute } from "
 
 export type GuidedProgressError = "forbidden" | "not_found" | "invalid_response" | "unavailable";
 
+/**
+ * Outcome of the latest Cancel request. `sending` is in flight; `conflict` means the job changed first;
+ * `unconfirmed` means the request's effect is unknown until the next read. A confirmed cancel shows as the job.
+ */
+export type GuidedCancelState = "idle" | "sending" | "conflict" | "forbidden" | "not_found" | "unconfirmed";
+
 export interface GuidedProgressState {
   /** Plan and session this view belongs to; a new one never shows the previous view. */
   scope: string;
@@ -21,6 +27,9 @@ export interface GuidedProgressState {
   /** Latest read failure. `unavailable` keeps retrying with backoff; the others stop until `retry`. */
   error: GuidedProgressError | null;
   stopped: boolean;
+  /** Browser time of the last successful read; while reads fail, the view shown is from this moment. */
+  observedAt: number | null;
+  cancel: GuidedCancelState;
 }
 
 /**
@@ -69,8 +78,17 @@ function waitVisible(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 const initial = (scope: string, jobId: string | null): GuidedProgressState => ({
-  scope, jobId, noJobYet: false, job: null, delivery: null, error: null, stopped: false,
+  scope, jobId, noJobYet: false, job: null, delivery: null, error: null, stopped: false, observedAt: null, cancel: "idle",
 });
+
+function classifyCancel(error: unknown): GuidedCancelState {
+  if (error instanceof ApiError) {
+    if (error.status === 409) return "conflict";
+    if (error.status === 401 || error.status === 403) return "forbidden";
+    if (error.status === 404) return "not_found";
+  }
+  return "unconfirmed";
+}
 
 /**
  * Follows one guided restore read-only: a plan-only route first reads the plan's guided job once, then
@@ -99,9 +117,20 @@ export function useGuidedRecoveryProgress(
       : initial(scope, jobId)));
   }
   const onRouteRef = useRef(onRouteChange);
+  const stateRef = useRef(state);
+  const mountedRef = useRef(true);
+  /** Bumped by every read that shows the job canceling or finished; a cancel answer from before it is stale. */
+  const settledReadsRef = useRef(0);
   useEffect(() => {
     onRouteRef.current = onRouteChange;
+    stateRef.current = state;
   });
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!enabled || token === null) return;
@@ -163,10 +192,15 @@ export function useGuidedRecoveryProgress(
             job.value.targetMode !== "isolated" || delivery.status !== "available") {
             return fail("invalid_response");
           }
+          const { terminal } = guidedProgressView(job.value, delivery.value);
+          // Once a fresh read shows the job canceling or finished, an earlier cancel answer no longer applies.
+          const settled = terminal || job.value.outcome === "cancel_requested";
+          if (settled) settledReadsRef.current += 1;
           setState((current) => ({
             ...current, jobId: followedJobId, job: job.value, delivery: delivery.value, error: null, stopped: false,
+            observedAt: Date.now(), cancel: settled ? "idle" : current.cancel,
           }));
-          if (guidedProgressView(job.value, delivery.value).terminal) return;
+          if (terminal) return;
           delay = pollIntervalMs;
         }
         await waitVisible(delay, signal);
@@ -179,5 +213,40 @@ export function useGuidedRecoveryProgress(
   }, [key, enabled, pollIntervalMs]);
 
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
-  return { state, enabled, retry };
+
+  /**
+   * Requests cancellation of the followed job at its last read revision, once. Whatever the answer, the job
+   * and delivery are read again immediately so the confirmed outcome replaces any assumption. If a read has
+   * already shown the job canceling or finished, the late answer and its job product are older than that
+   * read and are dropped, so neither can replace it, even when the next read fails.
+   */
+  const cancel = useCallback(async () => {
+    const before = stateRef.current;
+    const job = before.job;
+    if (!enabled || token === null || job === null || before.scope !== scope || before.cancel === "sending") return;
+    setState((current) => (current.scope === scope && current.job?.id === job.id
+      ? { ...current, cancel: "sending" }
+      : current));
+    const settledReads = settledReadsRef.current;
+    let outcome: GuidedCancelState = "idle";
+    let canceled: RecoveryJob | null = null;
+    try {
+      const product = await createBackupRecoveryApi().cancelJob(token, { jobId: job.id, expectedRevision: job.revision });
+      if (product.status === "available" && product.value.id === job.id && product.value.planId === planId) {
+        canceled = product.value;
+      } else {
+        outcome = "unconfirmed";
+      }
+    } catch (error) {
+      outcome = classifyCancel(error);
+    }
+    if (!mountedRef.current || generation !== getAuthSessionGeneration() ||
+      settledReadsRef.current !== settledReads) return;
+    setState((current) => (current.scope === scope && current.job?.id === job.id
+      ? { ...current, cancel: outcome, ...(canceled !== null ? { job: canceled } : {}) }
+      : current));
+    retry();
+  }, [enabled, generation, planId, retry, scope, token]);
+
+  return { state, enabled, retry, cancel };
 }

@@ -7192,10 +7192,15 @@ func newDirectLatencyFixtureWithOptions(t *testing.T, preflightTTL time.Duration
 	t.Helper()
 	fixture, request := guidedStartFixture(t)
 	fixture, request, plan := scopedGuidedStartFixtureFromServiceWithCredential(t, fixture, request, preflightTTL > 0)
+	request.Session.ExpiresAt = fixture.now.Add(8 * time.Minute)
 	return newDirectLatencyFixtureFromService(t, fixture, request, plan, preflightTTL, launch)
 }
 
 func newDirectLatencyFixtureFromService(t *testing.T, fixture *authorizationReceiptServiceFixture, request GuidedStartRequest, plan model.BackupAssetRecoveryPlan, preflightTTL time.Duration, launch bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *directLatencyTarget) {
+	return newDirectLatencyFixtureFromServiceQueued(t, fixture, request, plan, preflightTTL, launch, false)
+}
+
+func newDirectLatencyFixtureFromServiceQueued(t *testing.T, fixture *authorizationReceiptServiceFixture, request GuidedStartRequest, plan model.BackupAssetRecoveryPlan, preflightTTL time.Duration, launch, queued bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *directLatencyTarget) {
 	t.Helper()
 	var preflight model.BackupAssetRecoveryPreflight
 	if err := fixture.db.Where("id = ?", request.PreflightID).Take(&preflight).Error; err != nil {
@@ -7291,7 +7296,35 @@ func newDirectLatencyFixtureFromService(t *testing.T, fixture *authorizationRece
 		t.Fatal(err)
 	}
 	coordinator := newRecoveryWorkerCoordinator(t, fixture)
-	claim, found, err := coordinator.ClaimNext(context.Background(), "direct-latency-worker")
+	leaseService, err := backupasset.NewLeaseService(fixture.db, func() time.Time { return fixture.now }, backupasset.LeaseConfig{
+		Duration: 10 * time.Minute, Heartbeat: time.Minute, AbsoluteDeadline: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.sourceLeases = leaseService
+	var claim RecoveryWorkerClaim
+	var found bool
+	if queued {
+		var job model.BackupAssetRecoveryJob
+		var lease model.RecoveryPointLease
+		if err := fixture.db.Where("id = ?", started.JobID).Take(&job).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.db.Where("owner_id = ? AND holder_type = ?", started.JobID, backupasset.LeaseHolderRecoveryJob).Take(&lease).Error; err != nil {
+			t.Fatal(err)
+		}
+		if job.State != string(JobStateQueued) || !lease.LeaseExpiresAt.After(request.Session.ExpiresAt) {
+			t.Fatal("fixture did not leave the job queued through the session expiry")
+		}
+		fixture.now = lease.LeaseExpiresAt
+		claim, found, err = coordinator.TakeoverExpired(context.Background(), "direct-latency-worker")
+		if err == nil && found && !claim.AbsoluteDeadline.Equal(lease.AbsoluteDeadline) {
+			t.Fatal("queued takeover changed the admission deadline")
+		}
+	} else {
+		claim, found, err = coordinator.ClaimNext(context.Background(), "direct-latency-worker")
+	}
 	if err != nil || !found || claim.JobID != started.JobID {
 		t.Fatalf("claim: found=%t err=%v", found, err)
 	}
@@ -7354,8 +7387,12 @@ func assertGuidedDeadlineEligibility(t *testing.T, fixture *authorizationReceipt
 		Sessions: &recoveryEligibilityTargetSessionOpenerFake{}, GuidedProbe: probe,
 	})
 	observation, err := observer.ObserveRecoveryEligibilityTarget(ctx, request)
-	if err != nil || !observation.ExpiresAt.Equal(claim.AbsoluteDeadline) {
-		t.Fatalf("extended observation ceiling=%v deadline=%v err=%v", observation.ExpiresAt, claim.AbsoluteDeadline, err)
+	wantObservationExpiry := fixture.now.Add(targetEligibilityObservationFreshness)
+	if claim.AbsoluteDeadline.Before(wantObservationExpiry) {
+		wantObservationExpiry = claim.AbsoluteDeadline
+	}
+	if err != nil || !observation.ExpiresAt.Equal(wantObservationExpiry) {
+		t.Fatalf("observation expiry=%v want=%v err=%v", observation.ExpiresAt, wantObservationExpiry, err)
 	}
 	for _, changed := range []recoveryAuthorityTargetExpectation{
 		func() recoveryAuthorityTargetExpectation {
@@ -7405,12 +7442,13 @@ func TestGuidedDirectExecutionCrossesPreflightExpiryPostgres(t *testing.T) {
 		base.advanceTo(base.now.Truncate(time.Microsecond).Add(time.Microsecond + 123*time.Nanosecond))
 		base, request := guidedStartFixtureFromService(t, base)
 		base, request, plan := scopedGuidedStartFixtureFromServiceWithCredential(t, base, request, true)
+		request.Session.ExpiresAt = base.now.Add(8 * time.Minute)
 		return newDirectLatencyFixtureFromService(t, base, request, plan, 20*time.Second, launch)
 	})
 }
 
 func testGuidedDirectExecutionCrossesPreflightExpiry(t *testing.T, newFixture directDeadlineFixtureFactory) {
-	for _, stage := range []string{"before_first_write", "during_first_write"} {
+	for _, stage := range []string{"before_first_write", "during_first_write", "after_grant", "after_session", "after_takeover"} {
 		for _, launch := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/launch=%t", stage, launch), func(t *testing.T) {
 				fixture, coordinator, claim, source, target := newFixture(t, launch)
@@ -7431,7 +7469,8 @@ func testGuidedDirectExecutionCrossesPreflightExpiry(t *testing.T, newFixture di
 				}
 				if grant.ConsumedAt == nil || !grant.ConsumedAt.Equal(job.AuthorityConsumedAt) ||
 					!grant.ConsumedAt.Equal(job.CreatedAt) || !claim.AbsoluteDeadline.Equal(lease.AbsoluteDeadline) ||
-					!claim.AbsoluteDeadline.Equal(grant.ExpiresAt) {
+					!claim.AbsoluteDeadline.Equal(job.CreatedAt.Add(fixture.service.policy.ExecutionTimeout)) ||
+					!claim.AbsoluteDeadline.After(grant.ExpiresAt) {
 					t.Fatal("persisted deadline or consumed grant lost its exact binding")
 				}
 				assertGuidedDeadlineEligibility(t, fixture, claim, job)
@@ -7443,6 +7482,22 @@ func testGuidedDirectExecutionCrossesPreflightExpiry(t *testing.T, newFixture di
 					}
 				} else {
 					fixture.now = job.PreflightExpiresAt
+				}
+				switch stage {
+				case "after_grant":
+					fixture.now = grant.ExpiresAt
+				case "after_session":
+					fixture.now = job.CreatedAt.Add(8*time.Minute + time.Second)
+				case "after_takeover":
+					fixture.now = claim.LeaseExpiresAt
+					originalDeadline := claim.AbsoluteDeadline
+					var found bool
+					var err error
+					claim, found, err = coordinator.TakeoverExpired(context.Background(), "direct-takeover-worker")
+					if err != nil || !found || !claim.AbsoluteDeadline.Equal(originalDeadline) {
+						t.Fatalf("takeover deadline changed: found=%t err=%v", found, err)
+					}
+					coordinator.guidedDelivery.(*guidedWorkerPort).claim = claim
 				}
 				intent := recoveryAuthorityTargetIntent{phase: recoveryAuthorityTargetFreshFirstWrite}
 				captured, err := captureRecoveryAuthorityTarget(context.Background(), fixture.db, claim, intent, fixture.now)
@@ -7489,6 +7544,187 @@ func TestGuidedDirectExtendedDeadlineRejectsMismatchedClaimAndExpiry(t *testing.
 	fixture.now = claim.AbsoluteDeadline
 	if _, err := coordinator.PrepareFirstWrite(context.Background(), claim); err == nil {
 		t.Fatal("accepted a claim at the exact deadline")
+	}
+}
+
+func TestGuidedDirectDeadlineBeforePreflightBoundsTargetObservation(t *testing.T) {
+	fixture, request := guidedStartFixture(t)
+	fixture, request, plan := scopedGuidedStartFixtureFromServiceWithCredential(t, fixture, request, true)
+	fixture.service.policy.ExecutionTimeout = 10 * time.Second
+	fixture, _, claim, _, _ := newDirectLatencyFixtureFromService(t, fixture, request, plan, 20*time.Second, false)
+	var job model.BackupAssetRecoveryJob
+	if err := fixture.db.Where("id = ?", claim.JobID).Take(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !claim.AbsoluteDeadline.Before(job.PreflightExpiresAt) {
+		t.Fatal("fixture does not isolate the shorter execution deadline")
+	}
+	expectation, err := captureRecoveryAuthorityTarget(context.Background(), fixture.db, claim,
+		recoveryAuthorityTargetIntent{phase: recoveryAuthorityTargetFreshFirstWrite}, fixture.now)
+	if err != nil || !expectation.absoluteDeadline.Equal(claim.AbsoluteDeadline) {
+		t.Fatalf("target observation did not inherit the execution deadline: %v", err)
+	}
+	fixture.now = claim.AbsoluteDeadline
+	if _, err := captureRecoveryAuthorityTarget(context.Background(), fixture.db, claim,
+		recoveryAuthorityTargetIntent{phase: recoveryAuthorityTargetFreshFirstWrite}, fixture.now); err == nil {
+		t.Fatal("target observation accepted the execution deadline")
+	}
+}
+
+func TestGuidedDirectDeadlineTamperingAndLegacyExpiry(t *testing.T) {
+	fixture, coordinator, claim, _, _ := newDirectLatencyFixtureWithOptions(t, 20*time.Second, false)
+	ctx := context.Background()
+	var job model.BackupAssetRecoveryJob
+	var plan model.BackupAssetRecoveryPlan
+	var preflight model.BackupAssetRecoveryPreflight
+	var grant model.BackupAssetRecoveryGrant
+	if err := fixture.db.Where("id = ?", claim.JobID).Take(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Where("id = ?", job.PlanID).Take(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Where("id = ?", job.PreflightID).Take(&preflight).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Where("id = ?", job.AuthorityGrantID).Take(&grant).Error; err != nil {
+		t.Fatal(err)
+	}
+	originalDeadline := claim.AbsoluteDeadline
+	changedDeadline := originalDeadline.Add(time.Minute)
+	if err := fixture.db.Model(&model.RecoveryPointLease{}).Where("id = ?", claim.SourceFence.LeaseID).
+		Update("absolute_deadline", changedDeadline).Error; err != nil {
+		t.Fatal(err)
+	}
+	changed := claim
+	changed.AbsoluteDeadline = changedDeadline
+	fixture.now = grant.ExpiresAt
+	if _, err := captureRecoveryAuthorityTarget(ctx, fixture.db, changed,
+		recoveryAuthorityTargetIntent{phase: recoveryAuthorityTargetFreshFirstWrite}, fixture.now); err == nil {
+		t.Fatal("accepted a changed persisted deadline and matching claim")
+	}
+	fixture.now = changedDeadline
+	if err := coordinator.settleExpiredGuidedJob(ctx, claim.JobID); !errors.Is(err, errRecoveryWorkerClaimConflict) {
+		t.Fatalf("settled a tampered deadline: %v", err)
+	}
+	if err := fixture.db.Model(&model.RecoveryPointLease{}).Where("id = ?", claim.SourceFence.LeaseID).
+		Update("absolute_deadline", originalDeadline).Error; err != nil {
+		t.Fatal(err)
+	}
+	fixture.now = originalDeadline
+	if err := coordinator.settleExpiredGuidedJob(ctx, claim.JobID); err != nil {
+		t.Fatalf("genuine deadline did not settle: %v", err)
+	}
+
+	// Older direct jobs carry their original grant-limited deadline and no
+	// admission marker. Reproduce that durable tuple without creating a job.
+	legacyFixture, _, legacyClaim, _, _ := newDirectLatencyFixtureWithOptions(t, 20*time.Second, false)
+	job = model.BackupAssetRecoveryJob{}
+	plan = model.BackupAssetRecoveryPlan{}
+	preflight = model.BackupAssetRecoveryPreflight{}
+	grant = model.BackupAssetRecoveryGrant{}
+	if err := legacyFixture.db.Where("id = ?", legacyClaim.JobID).Take(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyFixture.db.Where("id = ?", job.PlanID).Take(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyFixture.db.Where("id = ?", job.PreflightID).Take(&preflight).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyFixture.db.Where("id = ?", job.AuthorityGrantID).Take(&grant).Error; err != nil {
+		t.Fatal(err)
+	}
+	grant.EncryptedReason = "guided recovery"
+	legacyClaim.AbsoluteDeadline = grant.ExpiresAt
+	if err := legacyFixture.db.Model(&model.RecoveryPointLease{}).Where("id = ?", legacyClaim.SourceFence.LeaseID).
+		Update("absolute_deadline", legacyClaim.AbsoluteDeadline).Error; err != nil {
+		t.Fatal(err)
+	}
+	legacyFixture.now = preflight.ExpiresAt
+	if !extendedGuidedRecoveryBindingTx(ctx, legacyFixture.db, legacyClaim, plan, job, preflight, grant, legacyFixture.now) ||
+		!validRecoveryJobBinding(plan, job, preflight, grant, legacyFixture.now, false, true) {
+		t.Fatal("legacy direct job lost its original preflight extension")
+	}
+	legacyFixture.now = grant.ExpiresAt
+	if extendedGuidedRecoveryBindingTx(ctx, legacyFixture.db, legacyClaim, plan, job, preflight, grant, legacyFixture.now) ||
+		validRecoveryJobBinding(plan, job, preflight, grant, legacyFixture.now, false, false) {
+		t.Fatal("legacy direct job outlived its original grant deadline")
+	}
+}
+
+func TestGuidedDirectQueuedAcrossAdmissionExpiry(t *testing.T) {
+	for _, postgres := range []bool{false, true} {
+		t.Run(fmt.Sprintf("postgres=%t", postgres), func(t *testing.T) {
+			var fixture *authorizationReceiptServiceFixture
+			var request GuidedStartRequest
+			if postgres {
+				fixture = newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCount(t, AuthorizationReceiptWriteAuthorize, false, false, 0)
+				fixture, request = guidedStartFixtureFromService(t, fixture)
+			} else {
+				fixture, request = guidedStartFixture(t)
+			}
+			fixture, request, plan := scopedGuidedStartFixtureFromServiceWithCredential(t, fixture, request, true)
+			request.Session.ExpiresAt = fixture.now.Add(8 * time.Minute)
+			fixture, coordinator, claim, source, target := newDirectLatencyFixtureFromServiceQueued(t, fixture, request, plan, 20*time.Second, false, true)
+			var job model.BackupAssetRecoveryJob
+			var grant model.BackupAssetRecoveryGrant
+			if err := fixture.db.Where("id = ?", claim.JobID).Take(&job).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := fixture.db.Where("id = ?", job.AuthorityGrantID).Take(&grant).Error; err != nil {
+				t.Fatal(err)
+			}
+			if fixture.now.Before(request.Session.ExpiresAt) || fixture.now.Before(grant.ExpiresAt) ||
+				!claim.AbsoluteDeadline.Equal(job.CreatedAt.Add(fixture.service.policy.ExecutionTimeout)) {
+				t.Fatal("queued takeover did not cross the admission expiries with its original deadline")
+			}
+			if err := coordinator.ExecuteClaim(context.Background(), claim, source, ""); err != nil {
+				t.Fatalf("queued job failed after admission expiry: %v", err)
+			}
+			var delivery model.BackupAssetRecoveryDelivery
+			if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
+				t.Fatal(err)
+			}
+			if delivery.Phase != "succeeded" || len(target.writes) == 0 {
+				t.Fatal("queued takeover did not deliver the accepted job")
+			}
+		})
+	}
+}
+
+func TestGuidedDirectExecutionAfterLogoutAndReceiptReaping(t *testing.T) {
+	for _, postgres := range []bool{false, true} {
+		t.Run(fmt.Sprintf("postgres=%t", postgres), func(t *testing.T) {
+			var fixture *authorizationReceiptServiceFixture
+			var request GuidedStartRequest
+			if postgres {
+				fixture = newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCount(t, AuthorizationReceiptWriteAuthorize, false, false, 0)
+				fixture, request = guidedStartFixtureFromService(t, fixture)
+			} else {
+				fixture, request = guidedStartFixture(t)
+			}
+			fixture, request, plan := scopedGuidedStartFixtureFromServiceWithCredential(t, fixture, request, true)
+			request.Session.ExpiresAt = fixture.now.Add(8 * time.Minute)
+			fixture, coordinator, claim, source, target := newDirectLatencyFixtureFromService(t, fixture, request, plan, 20*time.Second, false)
+			if err := request.JWTManager.RevokeSession(request.Session.JTI, request.RequesterID, request.Session.ExpiresAt); err != nil {
+				t.Fatal(err)
+			}
+			fixture.now = request.Session.ExpiresAt
+			if _, err := fixture.service.ReapAuthorizationReceipts(context.Background(), 100); err != nil {
+				t.Fatal(err)
+			}
+			if err := coordinator.ExecuteClaim(context.Background(), claim, source, ""); err != nil {
+				t.Fatalf("accepted job stopped after logout and expiry: %v", err)
+			}
+			var delivery model.BackupAssetRecoveryDelivery
+			if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
+				t.Fatal(err)
+			}
+			if delivery.Phase != "succeeded" || len(target.writes) == 0 || !validDigest(delivery.StartProofDigest) {
+				t.Fatal("accepted job lost delivery or proof evidence")
+			}
+		})
 	}
 }
 

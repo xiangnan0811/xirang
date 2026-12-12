@@ -118,6 +118,8 @@ describe("GuidedRecoveryProgress", () => {
     expect(await screen.findByText(i18n.t("backupAssets.guided.progress.failure.launch_failed"))).toBeInTheDocument();
     expect(screen.getByText(i18n.t("backupAssets.guided.progress.filesPublished"))).toBeInTheDocument();
     expect(screen.getByText(i18n.t("backupAssets.guided.progress.filesKept"))).toBeInTheDocument();
+    // An older server sends no progress: nothing observational is invented.
+    expect(screen.queryByText(i18n.t("backupAssets.guided.progress.live.title"))).not.toBeInTheDocument();
   });
 
   it.each([
@@ -214,6 +216,282 @@ describe("GuidedRecoveryProgress", () => {
     expect(reads.some((read) => read.startsWith("unexpected"))).toBe(false);
   });
 
+  const iso = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString();
+  const live = (overrides: Record<string, unknown> = {}) => ({
+    stage: "uploading", started_at: iso(-497_000), deadline_at: iso(7_200_000 - 497_000), updated_at: iso(-2_000),
+    item_index: 3, item_bytes: 4_000_000, transferred_bytes: 1_000_000, bytes_per_second: 51_200, ssh_connect_ms: 1_840,
+    ...overrides,
+  });
+  const running = rawJob("running", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 });
+  const P = "backupAssets.guided.progress";
+  /** The current language's copy as a pattern; every `ANY` value matches any text. */
+  const copy = (key: string, values: Record<string, string | number> = {}) => new RegExp(
+    i18n.t(`${P}.${key}`, values).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll("ANY", ".+?"),
+  );
+  const cancelButton = () => screen.queryByRole("button", { name: i18n.t(`${P}.cancel.action`) });
+  const livePanel = async () => (await screen.findByRole("heading", { name: i18n.t(`${P}.live.title`) })).closest("section")!;
+  const networkCopy = new RegExp(["slow_connection", "disconnected", "timeout"]
+    .map((issue) => copy(`network.${issue}`, { time: "ANY" }).source).join("|"));
+
+  it("shows the observed stage, item, rate, connection setup and time left, and treats a slow link as normal", async () => {
+    serveProgress([running], [rawDelivery("awaiting_files", { progress: live({ network_issue: "slow_connection" }) })]);
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    const panel = await livePanel();
+    expect(panel).toHaveTextContent(i18n.t(`${P}.live.stage`));
+    expect(panel).toHaveTextContent(`${i18n.t(`${P}.live.stages.uploading`)} · ${i18n.t(`${P}.live.itemOf`, { index: "3", total: "4" })}`);
+    expect(panel).toHaveTextContent(i18n.t(`${P}.live.uploaded`, { transferred: "976.6 KB", size: "3.8 MB" }));
+    expect(within(panel).getByRole("progressbar", { name: i18n.t(`${P}.live.currentItem`) })).toHaveAttribute("aria-valuenow", "1000000");
+    expect(panel).toHaveTextContent(i18n.t(`${P}.live.rateValue`, { rate: "50.0 KB" }));
+    expect(panel).toHaveTextContent(i18n.t(`${P}.live.sshHint`));
+    expect(panel).toHaveTextContent(copy("live.duration.minutes", { minutes: 8, seconds: "ANY" }));
+    expect(panel).toHaveTextContent(copy("live.limitLeft", {
+      time: "ANY", left: i18n.t(`${P}.live.duration.hours`, { hours: 1, minutes: 51 }),
+    }));
+    // Slow is information, never an alert; confirmed steps stay as the job says.
+    expect(screen.getByText(i18n.t(`${P}.network.slow_connection`))).toBeInTheDocument();
+    const progressRegion = screen.getByRole("region", { name: i18n.t(`${P}.title`) });
+    expect(within(progressRegion).queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText(i18n.t(`${P}.summary.receiving`))).toBeInTheDocument();
+  });
+
+  it("names a quiet period without claiming a connection problem", async () => {
+    serveProgress([running], [rawDelivery("awaiting_files", { progress: live({ updated_at: iso(-120_000) }) })]);
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    expect(await screen.findByText(copy("quiet", { time: "ANY" }))).toBeInTheDocument();
+    expect(screen.queryByText(networkCopy)).not.toBeInTheDocument();
+  });
+
+  it("keeps the last view as a last observation when this browser cannot refresh, without blaming the node", async () => {
+    const reads = serveProgress([running], [rawDelivery("awaiting_files", { progress: live({ updated_at: iso(-120_000) }) })]);
+    let deliveryReads = 0;
+    server.use(http.get(`${API}/recovery-jobs/:id/delivery`, () => {
+      deliveryReads += 1;
+      reads.push("delivery");
+      return deliveryReads === 1
+        ? ok(rawDelivery("awaiting_files", { progress: live({ updated_at: iso(-120_000) }) }))
+        : HttpResponse.json({ code: 503, message: "unavailable" }, { status: 503 });
+    }));
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    expect(await screen.findByText(copy("stale", { time: "ANY" }))).toBeInTheDocument();
+    const panel = await livePanel();
+    // Nothing is claimed as happening now: the stage is the last observed one and no quiet period is inferred.
+    expect(within(panel).getByText(i18n.t(`${P}.live.lastStage`))).toBeInTheDocument();
+    expect(within(panel).getByText(i18n.t(`${P}.live.lastItem`))).toBeInTheDocument();
+    expect(within(panel).queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(screen.queryByText(copy("quiet", { time: "ANY" }))).not.toBeInTheDocument();
+    expect(screen.queryByText(networkCopy)).not.toBeInTheDocument();
+  });
+
+  it("shows a real disconnect and the stage where a failed restore stopped", async () => {
+    serveProgress(
+      [{ ...rawJob("needs_attention", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }), failure_category: "guided_delivery_failed" }],
+      [rawDelivery("failed", {
+        files_published: false, failure_code: "execution_timeout", progress: live({ network_issue: "disconnected" }),
+      })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    expect(await screen.findByText(i18n.t(`${P}.failure.execution_timeout`))).toBeInTheDocument();
+    const panel = await livePanel();
+    expect(within(panel).getByText(i18n.t(`${P}.live.stoppedDuring`))).toBeInTheDocument();
+    expect(within(panel).queryByRole("progressbar")).not.toBeInTheDocument();
+    // Worded as something that happened during the restore, not as a restore still going on.
+    expect(screen.getByText(copy("networkStopped.disconnected", { time: "ANY" }))).toBeInTheDocument();
+    expect(screen.queryByText(copy("network.disconnected", { time: "ANY" }))).not.toBeInTheDocument();
+    expect(cancelButton()).not.toBeInTheDocument();
+  });
+
+  it("drops the slow-link hint once the restore has stopped", async () => {
+    serveProgress([rawJob("succeeded", done)], [rawDelivery("published", {
+      start_requested: false, progress: live({ stage: "publishing", network_issue: "slow_connection" }),
+    })]);
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    expect(await screen.findByText(i18n.t(`${P}.summary.published`))).toBeInTheDocument();
+    expect(screen.queryByText(networkCopy)).not.toBeInTheDocument();
+  });
+
+  it("does not offer Cancel once publication has been dispatched, nor show a per-item position for it", async () => {
+    serveProgress([rawJob("succeeded", done)], [rawDelivery("publishing", { progress: live({ stage: "publishing" }) })]);
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    expect(await screen.findByText(i18n.t(`${P}.summary.publishing`))).toBeInTheDocument();
+    expect(cancelButton()).not.toBeInTheDocument();
+    const panel = await livePanel();
+    expect(panel).toHaveTextContent(i18n.t(`${P}.live.stages.publishing`));
+    expect(panel).not.toHaveTextContent(i18n.t(`${P}.live.itemOf`, { index: "3", total: "4" }));
+  });
+
+  it("clears an unconfirmed cancel answer once a fresh read confirms the cancellation", async () => {
+    const user = userEvent.setup();
+    serveProgress([running], [rawDelivery("awaiting_files", { progress: live() })]);
+    server.use(http.post(`${API}/recovery-jobs/:id/cancel`, () => {
+      // The request reached the server but its answer was lost.
+      server.use(http.get(`${API}/recovery-jobs/:id`, () => ok(rawJob("canceled", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }))));
+      return HttpResponse.error();
+    }));
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.cancel.action`) }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
+
+    expect(await screen.findByText(i18n.t(`${P}.summary.canceled`))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t(`${P}.cancel.unconfirmed`))).not.toBeInTheDocument();
+  });
+
+  const canceledJob = rawJob("canceled", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 });
+  const failedJob = { ...rawJob("needs_attention", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }), failure_category: "partial_write" };
+  it.each([
+    {
+      label: "a confirmed cancellation, then a late conflict",
+      job: canceledJob, delivery: rawDelivery("awaiting_files"), summary: "canceled",
+      late: () => HttpResponse.json({ code: 409, message: "conflict" }, { status: 409 }),
+    },
+    {
+      label: "a pending cancellation whose next read fails, then a late stale job",
+      job: rawJob("cancel_requested", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }),
+      delivery: rawDelivery("awaiting_files"), summary: "canceling", failAfter: true,
+      late: () => ok(running),
+    },
+    {
+      label: "a success, then a late lost answer",
+      job: rawJob("succeeded", done), delivery: rawDelivery("published", { start_requested: false }), summary: "published",
+      late: () => HttpResponse.error(),
+    },
+    {
+      label: "a failure, then a late canceled job",
+      job: failedJob, delivery: rawDelivery("failed", { files_published: false, failure_code: "unavailable" }), summary: "failed",
+      late: () => ok(canceledJob),
+    },
+    {
+      label: "an unknown outcome whose next read fails, then a late canceled job",
+      job: failedJob, delivery: rawDelivery("unknown", { files_published: false, failure_code: "dispatch_unknown" }),
+      summary: "unknown", failAfter: true, late: () => ok(canceledJob),
+    },
+  ])("ignores the cancel answer that arrives after a read showing $label", async ({ job, delivery, summary, failAfter, late }) => {
+    const user = userEvent.setup();
+    serveProgress([running], [rawDelivery("awaiting_files", { progress: live() })]);
+    let posted = false;
+    let settledReads = 0;
+    let release!: () => void;
+    const answered = new Promise<void>((resolve) => { release = resolve; });
+    server.use(
+      http.get(`${API}/recovery-jobs/:id/delivery`, () => ok(posted ? delivery : rawDelivery("awaiting_files", { progress: live() }))),
+      http.get(`${API}/recovery-jobs/:id`, () => {
+        if (!posted) return ok(running);
+        settledReads += 1;
+        return failAfter && settledReads > 1 ? HttpResponse.json({ code: 503, message: "unavailable" }, { status: 503 }) : ok(job);
+      }),
+      http.post(`${API}/recovery-jobs/:id/cancel`, async () => {
+        posted = true;
+        await answered;
+        return late();
+      }),
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.cancel.action`) }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
+    const confirmed = copy(`summary.${summary}`);
+    expect(await screen.findByText(confirmed)).toBeInTheDocument();
+    // The settled read already ended the request's pending state.
+    expect(screen.queryByText(i18n.t(`${P}.cancel.sending`))).not.toBeInTheDocument();
+
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.getByText(confirmed)).toBeInTheDocument();
+    for (const answer of ["conflict", "forbidden", "not_found", "unconfirmed"]) {
+      expect(screen.queryByText(i18n.t(`${P}.cancel.${answer}`))).not.toBeInTheDocument();
+    }
+    if (summary !== "canceling") expect(cancelButton()).not.toBeInTheDocument();
+  });
+
+  it("keeps keyboard focus on Cancel when the request fails and can be retried", async () => {
+    const user = userEvent.setup();
+    serveProgress([running], [rawDelivery("awaiting_files", { progress: live() })]);
+    server.use(http.post(`${API}/recovery-jobs/:id/cancel`, () => HttpResponse.json({ code: 409, message: "conflict" }, { status: 409 })));
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    const trigger = await screen.findByRole("button", { name: i18n.t(`${P}.cancel.action`) });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    const dialog = await screen.findByRole("alertdialog");
+    within(dialog).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }).focus();
+    await user.keyboard("{Enter}");
+
+    expect(await screen.findByText(i18n.t(`${P}.cancel.conflict`))).toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: i18n.t(`${P}.cancel.action`) });
+    expect(retry).toHaveFocus();
+    expect(retry).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("cancels at the read revision after confirmation and then shows the server's canceled projection", async () => {
+    const user = userEvent.setup();
+    serveProgress([running], [rawDelivery("awaiting_files", { progress: live() })]);
+    const bodies: unknown[] = [];
+    let rereads = 0;
+    const canceled = rawJob("canceled", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 });
+    server.use(http.post(`${API}/recovery-jobs/:id/cancel`, async ({ request }) => {
+      bodies.push(await request.json());
+      // A pristine cancel: the job is canceled and the delivery stays awaiting files without a failure.
+      server.use(http.get(`${API}/recovery-jobs/:id`, () => {
+        rereads += 1;
+        return ok(canceled);
+      }));
+      return ok(canceled);
+    }));
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.cancel.action`) }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog).toHaveTextContent(i18n.t(`${P}.cancel.confirmBody`));
+    expect(bodies).toEqual([]);
+    await user.click(within(dialog).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
+
+    expect(await screen.findByText(i18n.t(`${P}.summary.canceled`))).toBeInTheDocument();
+    expect(bodies).toEqual([{ schema_version: 1, expected_revision: "3" }]);
+    expect(cancelButton()).not.toBeInTheDocument();
+    // The confirmed state is read again right away instead of trusting the cancel response alone.
+    await vi.waitFor(() => expect(rereads).toBeGreaterThan(0));
+    expect(screen.getByText(i18n.t(`${P}.summary.canceled`))).toBeInTheDocument();
+  });
+
+  it("shows an unconfirmed outcome, not a cancellation, when the server cannot confirm the remote effect", async () => {
+    const user = userEvent.setup();
+    serveProgress([running], [rawDelivery("awaiting_files", { progress: live() })]);
+    server.use(http.post(`${API}/recovery-jobs/:id/cancel`, () => {
+      server.use(
+        http.get(`${API}/recovery-jobs/:id`, () => ok({ ...rawJob("needs_attention", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }), failure_category: "partial_write" })),
+        http.get(`${API}/recovery-jobs/:id/delivery`, () => ok(rawDelivery("unknown", { files_published: false, failure_code: "dispatch_unknown" }))),
+      );
+      return ok({ ...rawJob("needs_attention", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }), failure_category: "partial_write" });
+    }));
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.cancel.action`) }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
+
+    expect(await screen.findByText(i18n.t(`${P}.failure.dispatch_unknown`))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t(`${P}.summary.unknown`))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t(`${P}.summary.canceled`))).not.toBeInTheDocument();
+  });
+
+  it("reports a cancel that lost a revision race without assuming it worked", async () => {
+    const user = userEvent.setup();
+    serveProgress([running], [rawDelivery("awaiting_files", { progress: live() })]);
+    server.use(http.post(`${API}/recovery-jobs/:id/cancel`, () => HttpResponse.json({ code: 409, message: "conflict" }, { status: 409 })));
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.cancel.action`) }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
+
+    expect(await screen.findByText(i18n.t(`${P}.cancel.conflict`))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t(`${P}.summary.receiving`))).toBeInTheDocument();
+  });
+
   it("keeps the last progress through a rate-limited read and waits the server's Retry-After before reading again", async () => {
     const reads = serveProgress([], [rawDelivery("awaiting_files"), rawDelivery("succeeded")]);
     const jobReads: number[] = [];
@@ -232,15 +510,17 @@ describe("GuidedRecoveryProgress", () => {
     }));
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.error.unavailable"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("backupAssets.guided.progress.summary.receiving"))).toBeInTheDocument();
+    // A view was already read, so the failed refresh names when it was read instead of a bare error.
+    expect(await screen.findByText(copy("stale", { time: "ANY" }))).toBeInTheDocument();
+    // The last read is dated rather than presented as what is happening now.
+    expect(screen.getByText(copy("summaryAsOf", { time: "ANY", summary: i18n.t(`${P}.summary.receiving`) }))).toBeInTheDocument();
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1024");
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: i18n.t("common.retry") })).not.toBeInTheDocument();
 
     expect(await screen.findByText(
       i18n.t("backupAssets.guided.progress.appReadiness.ready"), undefined, { timeout: 3_000 },
     )).toBeInTheDocument();
-    expect(screen.queryByText(i18n.t("backupAssets.guided.progress.error.unavailable"))).not.toBeInTheDocument();
+    expect(screen.queryByText(copy("stale", { time: "ANY" }))).not.toBeInTheDocument();
     expect(jobReads).toHaveLength(3);
     expect(jobReads[2] - jobReads[1]).toBeGreaterThanOrEqual(950);
     expect(reads.some((read) => read.startsWith("unexpected"))).toBe(false);

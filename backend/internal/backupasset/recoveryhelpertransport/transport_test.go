@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,21 +34,22 @@ import (
 // executes just the fixed stat/mkdir probes locally; the helper invocation is
 // intercepted, so no binary from the test is executed.
 type testEndpoint struct {
-	home      string
-	system    string
-	machine   string
-	behavior  string
-	response  string
-	started   chan struct{}
-	release   chan struct{}
-	once      sync.Once
-	mu        sync.Mutex
-	serves    int
-	lastInput int64
-	commands  []string
-	blockStat string
-	observed  chan struct{}
-	blockOnce sync.Once
+	home       string
+	system     string
+	machine    string
+	behavior   string
+	response   string
+	started    chan struct{}
+	release    chan struct{}
+	once       sync.Once
+	mu         sync.Mutex
+	serves     int
+	lastInput  int64
+	commands   []string
+	blockStat  string
+	observed   chan struct{}
+	blockOnce  sync.Once
+	statOutput func(string, []byte) []byte
 }
 
 func newEndpoint(t *testing.T) (*testEndpoint, *ssh.Client) {
@@ -207,6 +209,9 @@ func (endpoint *testEndpoint) handle(channel ssh.Channel, requests <-chan *ssh.R
 		output, err = cmd.Output()
 		endpoint.mu.Lock()
 		blockStat, observed := endpoint.blockStat, endpoint.observed
+		if err == nil && strings.HasPrefix(command, "stat -c ") && endpoint.statOutput != nil {
+			output = endpoint.statOutput(command, output)
+		}
 		endpoint.mu.Unlock()
 		if blockStat != "" && strings.Contains(command, shellQuote(blockStat)) {
 			endpoint.blockOnce.Do(func() {
@@ -407,6 +412,149 @@ func TestRevokedPermitAfterObservationDoesNotDispatch(t *testing.T) {
 	}
 	if err := st.Close(testContext(t)); err != nil {
 		t.Fatalf("close after revoked dispatch: %v", err)
+	}
+}
+
+// alterStatSize simulates a size change between SFTP Lstat and the shell stat.
+// The fixture calls it under endpoint.mu, so the observed count is synchronized.
+func alterStatSize(match func(string) bool, occurrence int, hits *int, altered *bool) func(string, []byte) []byte {
+	return func(command string, output []byte) []byte {
+		if !match(command) {
+			return output
+		}
+		*hits++
+		if *hits != occurrence {
+			return output
+		}
+		parts := bytes.SplitN(output, []byte(":"), 8)
+		if len(parts) != 8 {
+			return output
+		}
+		size, err := strconv.ParseInt(string(parts[6]), 10, 64)
+		if err != nil {
+			return output
+		}
+		parts[6] = []byte(strconv.FormatInt(size+1, 10))
+		*altered = true
+		return bytes.Join(parts, []byte(":"))
+	}
+}
+
+func TestSharedHomeSizeChangesDoNotBlockHelper(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		occurrence int
+	}{
+		{"initial observation", 1},
+		{"observation after staging directory creation", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint, client := newEndpoint(t)
+			hits := 0
+			altered := false
+			endpoint.mu.Lock()
+			endpoint.statOutput = alterStatSize(func(command string) bool {
+				return strings.HasSuffix(command, shellQuote(endpoint.home))
+			}, tc.occurrence, &hits, &altered)
+			endpoint.mu.Unlock()
+			frame := fixtureFrame(t)
+			st := stageFixture(t, client, frame)
+			response, err := st.Run(testContext(t), frame, nil)
+			if err != nil || string(response) != endpoint.response {
+				t.Fatalf("run response %q: %v", response, err)
+			}
+			if err := st.Close(testContext(t)); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			if _, err := os.Lstat(st.directory.name); !os.IsNotExist(err) {
+				t.Fatalf("private staging directory remains: %v", err)
+			}
+			endpoint.mu.Lock()
+			observations, injected, serves := hits, altered, endpoint.serves
+			endpoint.mu.Unlock()
+			if observations < tc.occurrence || !injected || serves != 1 {
+				t.Fatalf("home observations = %d, size altered = %t, helper runs = %d", observations, injected, serves)
+			}
+		})
+	}
+}
+
+func TestPrivateObjectSizeMismatchPreventsStage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		match func(string) bool
+	}{
+		{"private directory", func(command string) bool {
+			return strings.Contains(command, ".xirang-recovery-") && !strings.Contains(command, "/recovery-target")
+		}},
+		{"regular file", func(command string) bool {
+			return strings.Contains(command, ".xirang-recovery-") && strings.HasSuffix(command, "/recovery-target'")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint, client := newEndpoint(t)
+			hits := 0
+			altered := false
+			endpoint.mu.Lock()
+			endpoint.statOutput = alterStatSize(tc.match, 1, &hits, &altered)
+			endpoint.mu.Unlock()
+			content := []byte("fixture helper executable")
+			_, err := stage(testContext(t), client, fixtureFrame(t), artifactForTest(content, int64(len(content)), sha256.Sum256(content)))
+			if !errors.Is(err, ErrNotStarted) || !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("size mismatch stage error = %v", err)
+			}
+			endpoint.mu.Lock()
+			observations, injected, serves := hits, altered, endpoint.serves
+			endpoint.mu.Unlock()
+			if observations == 0 || !injected || serves != 0 {
+				t.Fatalf("object observations = %d, size altered = %t, helper runs = %d", observations, injected, serves)
+			}
+		})
+	}
+}
+
+func TestHomeIdentityDriftPreventsDispatch(t *testing.T) {
+	for _, drift := range []string{"replacement", "permissions", "symlink"} {
+		t.Run(drift, func(t *testing.T) {
+			endpoint, client := newEndpoint(t)
+			frame := fixtureFrame(t)
+			st := stageFixture(t, client, frame)
+			home := endpoint.home
+			if drift == "permissions" {
+				if err := os.Chmod(home, 0755); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(home, 0700) })
+			} else {
+				original := home + ".original"
+				if err := os.Rename(home, original); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = os.Remove(home)
+					_ = os.Rename(original, home)
+				})
+				var err error
+				if drift == "replacement" {
+					err = os.Mkdir(home, 0700)
+				} else {
+					err = os.Symlink(original, home)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := st.Run(testContext(t), frame, nil); !errors.Is(err, ErrNotStarted) {
+				t.Fatalf("run after home %s = %v", drift, err)
+			}
+			_ = st.Close(testContext(t))
+			endpoint.mu.Lock()
+			serves := endpoint.serves
+			endpoint.mu.Unlock()
+			if serves != 0 {
+				t.Fatalf("helper ran %d times after home %s", serves, drift)
+			}
+		})
 	}
 }
 

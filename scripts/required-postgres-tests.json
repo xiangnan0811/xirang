@@ -2001,7 +2001,27 @@
             "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/before_first_write/launch=false",
             "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/before_first_write/launch=true",
             "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/during_first_write/launch=false",
-            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/during_first_write/launch=true"
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/during_first_write/launch=true",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/after_grant/launch=false",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/after_grant/launch=true",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/after_session/launch=false",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/after_session/launch=true",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/after_takeover/launch=false",
+            "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres/after_takeover/launch=true"
+          ]
+        },
+        {
+          "name": "TestGuidedDirectQueuedAcrossAdmissionExpiry",
+          "required_paths": [
+            "TestGuidedDirectQueuedAcrossAdmissionExpiry",
+            "TestGuidedDirectQueuedAcrossAdmissionExpiry/postgres=true"
+          ]
+        },
+        {
+          "name": "TestGuidedDirectExecutionAfterLogoutAndReceiptReaping",
+          "required_paths": [
+            "TestGuidedDirectExecutionAfterLogoutAndReceiptReaping",
+            "TestGuidedDirectExecutionAfterLogoutAndReceiptReaping/postgres=true"
           ]
         },
         {

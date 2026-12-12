@@ -944,7 +944,7 @@ func (factory *recoveryTargetSessionFactory) Open(
 		if err != nil || candidate.revisions.NodeRevision != binding.NodeRevision || candidate.revisions.CredentialRevision != binding.CredentialRevision {
 			return nil, recoveryTargetUnavailableForContext(ctx)
 		}
-		sshClient, authenticated, err := dialGuidedDirectSSHWithIdentity(ctx, candidate)
+		sshClient, authenticated, shared, err := acquireGuidedSSH(ctx, candidate)
 		if err != nil || sshClient == nil {
 			return nil, recoveryTargetUnavailableForContext(ctx)
 		}
@@ -952,6 +952,22 @@ func (factory *recoveryTargetSessionFactory) Open(
 		if authenticated == "" || guidedDirectRootRevision(binding.RootLocatorDigest, identity, authenticated) != binding.RootRevision {
 			_ = factory.closeSSH(sshClient)
 			return nil, ErrRecoveryTargetChanged
+		}
+		if shared {
+			// Each operation closes its own SFTP channel; cancellation still
+			// interrupts the shared SSH transport before joining that channel.
+			borrowed := *factory
+			borrowed.closeSSH = func(client *ssh.Client) error {
+				if ctx.Err() != nil {
+					return factory.closeSSH(client)
+				}
+				return nil
+			}
+			session, openErr := borrowed.openGuidedEffectSession(ctx, sshClient, binding)
+			if openErr != nil && evictClosedGuidedSSH(ctx, sshClient) {
+				return factory.Open(context.WithValue(ctx, guidedTransportRetryKey{}, true), binding, purpose, jobID)
+			}
+			return session, openErr
 		}
 		return factory.openGuidedEffectSession(ctx, sshClient, binding)
 	}
@@ -1076,6 +1092,7 @@ func (factory *recoveryTargetSessionFactory) openSSHClient(ctx context.Context, 
 	session.watch(ctx)
 	sftpClient, err := factory.openSFTP(sshClient)
 	if err != nil {
+		guidedNetworkError(ctx, err)
 		if sftpClient != nil {
 			_ = sftpClient.Close()
 		}
@@ -6356,7 +6373,7 @@ func (target *recoverySFTPTarget) Lstat(
 		return TargetLstatResult{}, err
 	}
 	result, operationErr := observeRecoveryDeleteEntryTwice(
-		session.client, binding, jobID, mode, request.Object,
+		guidedObserveReadClient(ctx, session.client), binding, jobID, mode, request.Object,
 	)
 	if operationErr == nil {
 		currentBinding, currentJobID, currentMode, currentErr := recoveryTargetVerifyObjectAuthority(
@@ -6473,7 +6490,7 @@ func (target *recoverySFTPTarget) WriteAtomic(
 		return TargetWriteResult{}, err
 	}
 	client := &recoveryResultTrackedSFTPClient{
-		recoveryTargetSFTPClient: session.client,
+		recoveryTargetSFTPClient: guidedObserveReadClient(ctx, session.client),
 		session:                  session,
 	}
 	validateLive := func() error {
@@ -6502,7 +6519,7 @@ func (target *recoverySFTPTarget) WriteAtomic(
 	}
 	if operationErr == nil {
 		result, operationErr = writeRecoveryRegularCreate(
-			client, authority.sessionBinding, authority, request.Object,
+			ctx, client, authority.sessionBinding, authority, request.Object,
 			request, prepared, tempPath, validateLive,
 		)
 	}
@@ -6668,20 +6685,21 @@ func (target *recoverySFTPTarget) Verify(
 	if err != nil {
 		return TargetVerifyObservation{}, err
 	}
+	client := guidedObserveReadClient(ctx, session.client)
 	var observation TargetVerifyObservation
 	var operationErr error
 	var before recoveryAdoptionTuple
 	if initialProof.adoption != nil {
-		before, operationErr = observeRecoveryAdoptionTuple(session.client, &initialProof, material)
+		before, operationErr = observeRecoveryAdoptionTuple(client, &initialProof, material)
 	}
 	if operationErr == nil && expectation.Kind == TargetPresencePresent {
 		observation, operationErr = verifyRecoveryPresentRegularFile(
-			session.client, binding, jobID, mode, object, *expectation.Present,
+			client, binding, jobID, mode, object, *expectation.Present,
 		)
 	} else if operationErr == nil {
 		var result TargetLstatResult
 		result, operationErr = observeRecoveryDeleteEntryTwice(
-			session.client, binding, jobID, mode, object,
+			client, binding, jobID, mode, object,
 		)
 		if operationErr == nil {
 			if result.Kind != TargetEntryMissing || result.IdentityDigest != "" ||
@@ -6697,7 +6715,7 @@ func (target *recoverySFTPTarget) Verify(
 		}
 	}
 	if operationErr == nil && initialProof.adoption != nil {
-		after, err := observeRecoveryAdoptionTuple(session.client, &initialProof, material)
+		after, err := observeRecoveryAdoptionTuple(client, &initialProof, material)
 		if err != nil {
 			operationErr = err
 		} else if before != after {
@@ -7177,7 +7195,7 @@ func (target *recoverySFTPTarget) CreateOwnedJobDir(
 			_ = session.Close()
 			return OwnedJobDir{}, ErrRecoveryTargetUnavailable
 		}
-		helperSession, openErr := target.sessions.Open(ctx, binding, TargetPurposeWrite, permit.permit.JobID)
+		helperSession, openErr := target.sessions.Open(withoutGuidedTransport(ctx), binding, TargetPurposeWrite, permit.permit.JobID)
 		if openErr != nil {
 			_ = session.Close()
 			return OwnedJobDir{}, openErr
@@ -8418,6 +8436,18 @@ func verifyRecoveryPresentRegularFile(
 	object TargetObjectRef,
 	expectation PresentExpectation,
 ) (TargetVerifyObservation, error) {
+	return verifyRecoveryPresentRegularFileMode(client, binding, jobID, mode, object, expectation, nil)
+}
+
+func verifyRecoveryPresentRegularFileMode(
+	client recoveryTargetSFTPClient,
+	binding recoveryTargetSessionBinding,
+	jobID string,
+	mode TargetMode,
+	object TargetObjectRef,
+	expectation PresentExpectation,
+	requiredMode *os.FileMode,
+) (TargetVerifyObservation, error) {
 	if client == nil {
 		return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
 	}
@@ -8427,8 +8457,8 @@ func verifyRecoveryPresentRegularFile(
 	if err != nil {
 		return TargetVerifyObservation{}, err
 	}
-	identityDigest, bytesRead, beforeSnapshot, err := readRecoveryPresentRegularFile(
-		client, finalPath, expectation,
+	identityDigest, bytesRead, beforeSnapshot, err := readRecoveryPresentRegularFileMode(
+		client, finalPath, expectation, requiredMode,
 	)
 	if err != nil {
 		return TargetVerifyObservation{}, err
@@ -9777,6 +9807,7 @@ func revalidateRecoveryCreateParents(
 }
 
 func writeRecoveryRegularCreate(
+	ctx context.Context,
 	client recoveryTargetSFTPClient,
 	binding recoveryTargetSessionBinding,
 	authority targetItemWriteAuthority,
@@ -9798,6 +9829,7 @@ func writeRecoveryRegularCreate(
 	}
 	file, err := client.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
+		guidedNetworkError(ctx, err)
 		return TargetWriteResult{}, ErrRecoveryTargetUnavailable
 	}
 	tempOwned := true
@@ -9822,26 +9854,27 @@ func writeRecoveryRegularCreate(
 	if err := validateRecoveryCanonicalRegularFile(client, tempPath, 0o600); err != nil {
 		return TargetWriteResult{}, err
 	}
-	if err := writeRecoveryRegularContent(
-		file, request.Content, request.ExpectedBytes, request.ExpectedDigest,
+	if err := writeRecoveryRegularContentObserved(
+		ctx, file, request.Content, request.ExpectedBytes, request.ExpectedDigest,
 	); err != nil {
 		return TargetWriteResult{}, err
 	}
 	if err := file.Sync(); err != nil {
+		guidedNetworkError(ctx, err)
 		return TargetWriteResult{}, ErrRecoveryTargetUnavailable
 	}
 	fileClosed = true
 	if err := file.Close(); err != nil {
+		guidedNetworkError(ctx, err)
 		return TargetWriteResult{}, ErrRecoveryTargetUnavailable
 	}
-	if err := validateRecoveryCanonicalRegularFile(client, tempPath, 0o600); err != nil {
-		return TargetWriteResult{}, err
-	}
-	identityDigest, bytesRead, _, err := readRecoveryPresentRegularFile(
-		client, tempPath, PresentExpectation{
+	guidedStage(ctx, "verifying")
+	privateMode := os.FileMode(0o600)
+	identityDigest, bytesRead, _, err := readRecoveryPresentRegularFileMode(
+		guidedObserveReadClient(ctx, client), tempPath, PresentExpectation{
 			IdentityDigest: request.ExpectedDigest,
 			Bytes:          request.ExpectedBytes,
-		},
+		}, &privateMode,
 	)
 	if err != nil {
 		return TargetWriteResult{}, err
@@ -9867,15 +9900,12 @@ func writeRecoveryRegularCreate(
 		return TargetWriteResult{}, ErrRecoveryTargetUnavailable
 	}
 	tempOwned = false
-	if err := validateRecoveryCanonicalRegularFile(client, prepared.finalPath, 0o600); err != nil {
-		return TargetWriteResult{}, err
-	}
-	observation, err := verifyRecoveryPresentRegularFile(
+	observation, err := verifyRecoveryPresentRegularFileMode(
 		client, binding, authority.jobID, authority.targetMode, object,
 		PresentExpectation{
 			IdentityDigest: request.ExpectedDigest,
 			Bytes:          request.ExpectedBytes,
-		},
+		}, &privateMode,
 	)
 	if err != nil {
 		return TargetWriteResult{}, err
@@ -9909,11 +9939,85 @@ func writeRecoveryRegularContent(
 	expectedBytes int64,
 	expectedDigest string,
 ) error {
-	if file == nil || content == nil || expectedBytes < 0 || !validDigest(expectedDigest) {
+	return writeRecoveryRegularContentFrom(file, content, content, expectedBytes, expectedDigest)
+}
+
+func writeRecoveryRegularContentObserved(ctx context.Context, file recoveryTargetSFTPFile, content io.Reader, expectedBytes int64, expectedDigest string) error {
+	if file == nil || content == nil {
+		return ErrRecoveryTargetUnavailable
+	}
+	return writeRecoveryRegularContentFrom(guidedUploadWriter(ctx, guidedObservedUploadWriter{ctx: ctx, file: file}), content, content, expectedBytes, expectedDigest)
+}
+
+type guidedObservedUploadWriter struct {
+	ctx  context.Context
+	file recoveryTargetSFTPFile
+}
+
+func (writer guidedObservedUploadWriter) Write(p []byte) (int, error) {
+	n, err := writer.file.Write(p)
+	if err != nil {
+		guidedNetworkError(writer.ctx, err)
+	}
+	return n, err
+}
+
+func guidedObserveReadClient(ctx context.Context, client recoveryTargetSFTPClient) recoveryTargetSFTPClient {
+	if guidedTracker(ctx) == nil {
+		return client
+	}
+	return guidedObservedReadClient{recoveryTargetSFTPClient: client, ctx: ctx}
+}
+
+type guidedObservedReadClient struct {
+	recoveryTargetSFTPClient
+	ctx context.Context
+}
+
+func (client guidedObservedReadClient) Open(name string) (recoveryTargetSFTPFile, error) {
+	file, err := client.recoveryTargetSFTPClient.Open(name)
+	if err != nil {
+		guidedNetworkError(client.ctx, err)
+	}
+	if file == nil {
+		return nil, err
+	}
+	return guidedObservedReadFile{recoveryTargetSFTPFile: file, ctx: client.ctx}, err
+}
+
+type guidedObservedReadFile struct {
+	recoveryTargetSFTPFile
+	ctx context.Context
+}
+
+func (file guidedObservedReadFile) Read(p []byte) (int, error) {
+	n, err := file.recoveryTargetSFTPFile.Read(p)
+	if errors.Is(err, sftp.ErrSSHFxConnectionLost) || (err != nil && !errors.Is(err, io.EOF)) {
+		guidedNetworkError(file.ctx, err)
+	}
+	return n, err
+}
+
+func (file guidedObservedReadFile) Close() error {
+	err := file.recoveryTargetSFTPFile.Close()
+	if err != nil {
+		guidedNetworkError(file.ctx, err)
+	}
+	return err
+}
+
+func writeRecoveryRegularContentFrom(
+	file io.Writer,
+	content io.Reader,
+	upload io.Reader,
+	expectedBytes int64,
+	expectedDigest string,
+) error {
+	if file == nil || content == nil || upload == nil || expectedBytes < 0 || !validDigest(expectedDigest) {
 		return ErrRecoveryTargetUnavailable
 	}
 	hasher := sha256.New()
-	copied, err := copyRecoveryExact(io.MultiWriter(file, hasher), content, expectedBytes)
+	copied, err := copyRecoveryExact(io.MultiWriter(file, hasher), upload, expectedBytes)
 	if err != nil || copied != expectedBytes {
 		return ErrRecoveryTargetUnavailable
 	}
@@ -10057,13 +10161,18 @@ func validateRecoveryVerifyCanonicalParents(
 // Direct sessions may observe a whole ordered phase locally on the same
 // authenticated transport. Test doubles and registered targets keep SFTP.
 func directRecoveryMetadataClient(client recoveryTargetSFTPClient) *ssh.Client {
-	if tracked, ok := client.(*recoveryResultTrackedSFTPClient); ok {
-		client = tracked.recoveryTargetSFTPClient
+	for {
+		switch current := client.(type) {
+		case *recoveryResultTrackedSFTPClient:
+			client = current.recoveryTargetSFTPClient
+		case guidedObservedReadClient:
+			client = current.recoveryTargetSFTPClient
+		case *recoverySFTPClient:
+			return current.directMetadata
+		default:
+			return nil
+		}
 	}
-	if direct, ok := client.(*recoverySFTPClient); ok {
-		return direct.directMetadata
-	}
-	return nil
 }
 
 func validateDirectRecoveryDirectories(client recoveryTargetSFTPClient, root string, components, checks []string, includeRoot bool) (bool, error) {
@@ -10306,9 +10415,21 @@ func readRecoveryPresentRegularFile(
 	finalPath string,
 	expectation PresentExpectation,
 ) (string, int64, recoverySFTPFileSnapshot, error) {
+	return readRecoveryPresentRegularFileMode(client, finalPath, expectation, nil)
+}
+
+func readRecoveryPresentRegularFileMode(
+	client recoveryTargetSFTPClient,
+	finalPath string,
+	expectation PresentExpectation,
+	requiredMode *os.FileMode,
+) (string, int64, recoverySFTPFileSnapshot, error) {
 	before, err := observeRecoveryCanonicalRegularFile(client, finalPath)
 	if err != nil {
 		return "", 0, recoverySFTPFileSnapshot{}, err
+	}
+	if requiredMode != nil && before.Mode().Perm() != *requiredMode {
+		return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
 	}
 	if before.Size() != expectation.Bytes {
 		return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
@@ -10820,22 +10941,27 @@ func (target *recoverySFTPTarget) createStructural(ctx context.Context, permit T
 }
 
 func validateRecoveryStructuralParents(client recoveryTargetSFTPClient, binding recoveryTargetSessionBinding, jobID string, object TargetObjectRef) (string, error) {
+	if directRecoveryMetadataClient(client) != nil {
+		if !binding.valid() || !object.valid() ||
+			validateRecoveryVerifyNamespace(object.PrivateRelativeLocator, jobID, TargetModeIsolated, binding.Direct) != nil {
+			return "", ErrInvalidTargetPermit
+		}
+		components := strings.Split(object.PrivateRelativeLocator, "/")
+		checks := make([]string, len(components)-1)
+		for index := range checks {
+			checks[index] = "private"
+		}
+		_, err := validateDirectRecoveryDirectories(client, binding.RootLocator, components[:len(components)-1], checks, true)
+		if err != nil {
+			return "", err
+		}
+		return path.Join(binding.RootLocator, object.PrivateRelativeLocator), nil
+	}
 	finalPath, err := validateRecoveryVerifyCanonicalParents(client, binding, jobID, TargetModeIsolated, object)
 	if err != nil {
 		return "", err
 	}
 	components := strings.Split(object.PrivateRelativeLocator, "/")
-	if directRecoveryMetadataClient(client) != nil {
-		checks := make([]string, len(components)-1)
-		for index := range checks {
-			checks[index] = "private"
-		}
-		_, err := validateDirectRecoveryDirectories(client, binding.RootLocator, components[:len(components)-1], checks, false)
-		if err != nil {
-			return "", err
-		}
-		return finalPath, nil
-	}
 	current := binding.RootLocator
 	for _, component := range components[:len(components)-1] {
 		current = path.Join(current, component)

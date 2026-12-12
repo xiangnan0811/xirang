@@ -1149,6 +1149,9 @@ func (coordinator *WorkerCoordinator) claimJob(
 			!now.Before(source.AbsoluteDeadline.UTC()) {
 			return errRecoveryWorkerClaimConflict
 		}
+		if !validGuidedAdmissionLeaseDeadlineTx(ctx, tx, job, source.AbsoluteDeadline) {
+			return ErrRecoveryWorkerFenceLost
+		}
 
 		var node model.BackupAssetRecoveryNodeLease
 		loaded = tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
@@ -1310,6 +1313,9 @@ func (coordinator *WorkerCoordinator) takeoverJob(
 		if loaded.RowsAffected != 1 || now.Before(source.LeaseExpiresAt.UTC()) ||
 			!now.Before(source.AbsoluteDeadline.UTC()) {
 			return errRecoveryWorkerClaimConflict
+		}
+		if !validGuidedAdmissionLeaseDeadlineTx(ctx, tx, job, source.AbsoluteDeadline) {
+			return ErrRecoveryWorkerFenceLost
 		}
 		renewed, err := coordinator.sourceLeases.TakeoverTx(ctx, tx, backupasset.TakeoverLeaseRequest{
 			LeaseID: source.ID, OwnerID: job.ID,
@@ -5270,11 +5276,46 @@ func validRecoverySchemaUseLatch(latch model.BackupAssetRecoveryEvidence) bool {
 		latch.GrantBindingDigest == "" && latch.SourceLeaseBindingDigest == "" && latch.NodeLeaseFence == 0
 }
 
+// validGuidedAdmissionLeaseDeadlineTx checks the immutable admission before a
+// claim or takeover can transfer ownership. Older grants retain their existing
+// lease semantics and are revalidated at their normal effect boundary.
+func validGuidedAdmissionLeaseDeadlineTx(ctx context.Context, tx *gorm.DB, job model.BackupAssetRecoveryJob, deadline time.Time) bool {
+	var grant model.BackupAssetRecoveryGrant
+	loaded := tx.WithContext(ctx).Where("id = ? AND plan_id = ?", job.AuthorityGrantID, job.PlanID).Limit(1).Find(&grant)
+	if loaded.Error != nil || loaded.RowsAffected != 1 {
+		return false
+	}
+	if grant.EncryptedReason != guidedAdmissionReason {
+		return true
+	}
+	plan := model.BackupAssetRecoveryPlan{ID: job.PlanID, BindingDigest: job.PlanBindingDigest}
+	return !deadline.IsZero() && grant.AuthorityCategory == string(AuthorityWrite) && grant.JobID == nil &&
+		grant.RevokedAt == nil && grant.ConsumedAt != nil && grant.ConsumedAt.Equal(job.AuthorityConsumedAt) &&
+		grant.ConsumedAt.Equal(job.CreatedAt) && grant.ExpiresAt.After(*grant.ConsumedAt) &&
+		grant.ExpiresAt.Equal(job.AuthorityExpiresAt) && grant.BindingDigest == job.AuthorityBindingDigest &&
+		validDigest(grant.GrantHash) && grant.BindingDigest == guidedAdmissionDeadlineDigest(plan, grant.GrantHash, deadline)
+}
+
+// guidedAdmissionDeadlineDigest binds the immutable consumed grant to the
+// original source lease deadline, independently of later lease ownership.
+func guidedAdmissionDeadlineDigest(plan model.BackupAssetRecoveryPlan, grantHash string, deadline time.Time) string {
+	return framedDigest("xirang/recovery/guided-admission-deadline/v1", plan.ID, plan.BindingDigest,
+		grantHash, deadline.UTC().Format(time.RFC3339Nano))
+}
+
 // extendedGuidedRecoveryBindingTx proves the stored deadline belongs to the
 // exact direct guided job and its consumed, session-bound write grant.
 func extendedGuidedRecoveryBindingTx(ctx context.Context, tx *gorm.DB, claim RecoveryWorkerClaim, plan model.BackupAssetRecoveryPlan, job model.BackupAssetRecoveryJob, preflight model.BackupAssetRecoveryPreflight, grant model.BackupAssetRecoveryGrant, now time.Time) bool {
-	if !claim.AbsoluteDeadline.After(preflight.ExpiresAt) || claim.AbsoluteDeadline.After(grant.ExpiresAt) ||
-		!now.Before(claim.AbsoluteDeadline) || grant.ConsumedAt == nil || now.Before(grant.ConsumedAt.UTC()) || grant.JobID != nil || grant.PlanID != plan.ID ||
+	newAdmission := grant.EncryptedReason == guidedAdmissionReason
+	if newAdmission {
+		if grant.BindingDigest != guidedAdmissionDeadlineDigest(plan, grant.GrantHash, claim.AbsoluteDeadline) {
+			return false
+		}
+	} else if !claim.AbsoluteDeadline.After(preflight.ExpiresAt) || claim.AbsoluteDeadline.After(grant.ExpiresAt) {
+		// Legacy direct jobs remain bounded by their original grant.
+		return false
+	}
+	if !now.Before(claim.AbsoluteDeadline) || grant.ConsumedAt == nil || now.Before(grant.ConsumedAt.UTC()) || grant.JobID != nil || grant.PlanID != plan.ID ||
 		grant.ActorUserID != plan.RequesterID || !validDigest(grant.ActorSessionID) || !validDigest(grant.GrantHash) ||
 		!validDigest(grant.BindingDigest) ||
 		validateAuthorizationPreflightBindings(plan, preflight, grant.ConsumedAt.UTC()) != nil {
@@ -5311,7 +5352,8 @@ func validRecoveryJobBinding(
 	if extended && grant.ConsumedAt != nil {
 		preflightTime = grant.ConsumedAt.UTC()
 	}
-	if validateAuthorizationPreflightBindings(plan, preflight, preflightTime) != nil || job.PlanID != plan.ID ||
+	if (grant.EncryptedReason == guidedAdmissionReason && !extended) ||
+		validateAuthorizationPreflightBindings(plan, preflight, preflightTime) != nil || job.PlanID != plan.ID ||
 		job.PlanBindingDigest != plan.BindingDigest || job.SelectionDigest != plan.SelectionDigest ||
 		job.SourceRevisionDigest != plan.SourceRevisionDigest || job.PreflightID != preflight.ID ||
 		job.PreflightRevision != preflight.Revision || !job.PreflightExpiresAt.Equal(preflight.ExpiresAt) ||
@@ -5328,7 +5370,7 @@ func validRecoveryJobBinding(
 		job.AuthorityGrantID != grant.ID || job.AuthorityCategory != string(AuthorityWrite) ||
 		job.AuthorityBindingDigest != grant.BindingDigest || !job.AuthorityExpiresAt.Equal(grant.ExpiresAt) ||
 		grant.AuthorityCategory != string(AuthorityWrite) || grant.ConsumedAt == nil || grant.RevokedAt != nil ||
-		!grant.ConsumedAt.Equal(job.AuthorityConsumedAt) || !now.Before(job.AuthorityExpiresAt.UTC()) ||
+		!grant.ConsumedAt.Equal(job.AuthorityConsumedAt) || (!extended && !now.Before(job.AuthorityExpiresAt.UTC())) ||
 		TargetMode(job.TargetMode).Validate() != nil {
 		return false
 	}

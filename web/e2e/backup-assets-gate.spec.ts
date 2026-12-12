@@ -1012,6 +1012,184 @@ test("guided restore on a node without registered destinations restores to a ful
   expect(restoreCalls()).toEqual(["plan", "preflight", "intent", "proof", "start"]);
 });
 
+/**
+ * Controlled reads for one running direct-path guided restore of 201 items (199,602,176 bytes). Each scenario
+ * mutates `reads` to change what the next poll sees. Screenshots land in this test's output directory
+ * (`test-results/<test>/guided-*.png`) for visual review; they are not assertions.
+ */
+async function mockGuidedRun(page: Page, progress: Record<string, unknown>) {
+  const planId = "7".repeat(32);
+  const jobId = "5".repeat(32);
+  const now = Date.now();
+  const at = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+  const job = (state: string) => ({
+    schema_version: 1, id: jobId, plan_id: planId, state, revision: "4", target_mode: "isolated",
+    target_node_id: 9, target_root_id: "g-5f1c2a", estimated_items: 201, estimated_bytes: 199_602_176,
+    progress: { total_items: 201, completed_items: 56, succeeded_items: 56, skipped_items: 0, failed_items: 0, bytes_written: 31_457_280 },
+    created_at: at(-600_000), updated_at: at(-5_000),
+  });
+  const reads = {
+    jobStatus: 200,
+    deliveryStatus: 200,
+    jobState: "running",
+    cancelBodies: [] as unknown[],
+    progress: {
+      stage: "uploading", started_at: at(-600_000), deadline_at: at(7_200_000 - 600_000), updated_at: at(-4_000),
+      item_index: 57, item_bytes: 4_194_304, transferred_bytes: 1_310_720, bytes_per_second: 51_200, ssh_connect_ms: 1_840,
+      ...progress,
+    } as Record<string, unknown>,
+  };
+  await page.route((url) => url.pathname.startsWith("/api/v1/"), async (route) => {
+    const pathname = new URL(route.request().url()).pathname.slice("/api/v1".length);
+    switch (pathname) {
+      case "/nodes":
+        return route.fulfill(envelope([{ id: 9, name: "Kuma destination", host: "target.example.test" }]));
+      case "/settings/backup-assets/recovery/target-roots":
+        return route.fulfill(envelope({ schema_version: 1, items: [] }));
+      case `/recovery-jobs/${jobId}`:
+        return route.fulfill(reads.jobStatus === 200 ? envelope(job(reads.jobState)) : envelope(null, reads.jobStatus));
+      case `/recovery-jobs/${jobId}/delivery`:
+        return route.fulfill(reads.deliveryStatus === 200
+          ? envelope({
+            schema_version: 1, job_id: jobId, phase: "awaiting_files", files_published: false, start_requested: false,
+            destination: "kuma-restored", absolute_destination: "/opt/kuma-restored", progress: reads.progress,
+          })
+          : envelope(null, reads.deliveryStatus));
+      case `/recovery-jobs/${jobId}/cancel`:
+        reads.cancelBodies.push(route.request().postDataJSON());
+        reads.jobState = "canceled";
+        return route.fulfill(envelope(job("canceled")));
+      default:
+        return route.fallback();
+    }
+  });
+  return { reads, route: `/app/backups/recovery?planId=${planId}&jobId=${jobId}&guided=1` };
+}
+
+const noHorizontalOverflow = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+
+test("guided progress shows a slow but healthy upload with live detail on a desktop", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const { route } = await mockGuidedRun(page, { network_issue: "slow_connection" });
+  const copy = en.backupAssets.guided.progress;
+  await page.goto(route);
+
+  const live = page.getByRole("region", { name: copy.live.title });
+  await expect(live).toBeVisible();
+  await expect(live).toContainText("Uploading files · item 57 of 201");
+  await expect(live).toContainText("1.3 MB of 4.0 MB uploaded");
+  await expect(live).toContainText("50.0 KB/s");
+  await expect(live).toContainText("1,840 ms");
+  await expect(live).toContainText(copy.live.sshHint);
+  await expect(live).toContainText(/Elapsed\s*10m \d+s/);
+  await expect(live).toContainText(/1h 49m left/);
+  await expect(page.getByText(copy.network.slow_connection)).toBeVisible();
+  // A slow link is information: nothing in the progress is announced as an alert.
+  await expect(page.getByRole("region", { name: copy.title }).getByRole("alert")).toHaveCount(0);
+  await expect(page.getByText(/Closing this page or signing out doesn't stop it/)).toBeVisible();
+  await expect(page.getByRole("button", { name: copy.cancel.action })).toBeVisible();
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath("guided-slow-en-desktop.png"), fullPage: true });
+});
+
+test("guided progress names a real disconnect in Chinese on a phone", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedSession(page, "zh");
+  await mockLiveFeature(page);
+  const { route } = await mockGuidedRun(page, { network_issue: "disconnected" });
+  await page.goto(route);
+
+  await expect(page.getByRole("region", { name: "执行观察" })).toContainText("第 57 / 201 项");
+  await expect(page.getByRole("alert").filter({ hasText: "到目标节点的连接已断开" })).toBeVisible();
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath("guided-disconnected-zh-mobile.png"), fullPage: true });
+});
+
+test("guided progress keeps the last view when this browser can't refresh and recovers after a reload", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const { reads, route } = await mockGuidedRun(page, {});
+  const copy = en.backupAssets.guided.progress;
+  await page.goto(route);
+  const live = page.getByRole("region", { name: copy.live.title });
+  await expect(live).toContainText("item 57 of 201");
+
+  reads.deliveryStatus = 503;
+  const stale = page.getByText(/^Showing the status read at \d{2}:\d{2}:\d{2}\. A newer status hasn't been read yet/);
+  await expect(stale).toBeVisible({ timeout: 20_000 });
+  // The browser's own refresh failing is never presented as a target-node connection problem or as live activity.
+  await expect(stale).toContainText("says nothing about the target node's connection");
+  await expect(page.getByText(/connection to the target node (dropped|is slow)|timed out/)).toHaveCount(0);
+  await expect(live).toContainText("item 57 of 201");
+  await expect(live).toContainText(copy.live.lastStage);
+  await expect(live.getByRole("progressbar")).toHaveCount(0);
+  await page.screenshot({ path: test.info().outputPath("guided-stale-en-mobile.png"), fullPage: true });
+
+  reads.deliveryStatus = 200;
+  reads.progress = { ...reads.progress, item_index: 58, updated_at: new Date().toISOString() };
+  await page.reload();
+  await expect(live).toContainText("item 58 of 201");
+  await expect(stale).toHaveCount(0);
+});
+
+test("guided progress flags a quiet period and cancels by keyboard on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const { reads, route } = await mockGuidedRun(page, { updated_at: new Date(Date.now() - 180_000).toISOString() });
+  const copy = en.backupAssets.guided.progress;
+  await page.goto(route);
+
+  await expect(page.getByText(/No new activity has been observed since/)).toBeVisible();
+  await expect(page.getByRole("region", { name: copy.title }).getByRole("alert")).toHaveCount(0);
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath("guided-quiet-en-narrow.png"), fullPage: true });
+
+  const trigger = page.getByRole("button", { name: copy.cancel.action });
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("alertdialog", { name: copy.cancel.confirmTitle });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: copy.cancel.keep })).toBeFocused();
+  // Escape keeps the restore running and returns focus to the trigger.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  expect(reads.cancelBodies).toEqual([]);
+
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByRole("button", { name: copy.cancel.keep })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("button", { name: copy.cancel.confirm })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByText(en.backupAssets.guided.progress.summary.canceled)).toBeVisible();
+  expect(reads.cancelBodies).toEqual([{ schema_version: 1, expected_revision: "4" }]);
+  await expect(page.getByRole("button", { name: copy.cancel.action })).toHaveCount(0);
+});
+
+test("guided progress returns to the same restore after the session expires and the user signs in again", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const { reads, route } = await mockGuidedRun(page, {});
+  await page.goto(route);
+  await expect(page.getByRole("region", { name: en.backupAssets.guided.progress.live.title })).toBeVisible();
+
+  reads.jobStatus = 401;
+  await expect.poll(() => {
+    const url = new URL(page.url());
+    return url.pathname === "/login" ? url.searchParams.get("redirect") : null;
+  }, { timeout: 20_000 }).toBe(route);
+
+  // Signing in again follows `redirect`; the seeded session stands in for the login form.
+  reads.jobStatus = 200;
+  await page.goto(route);
+  await expect(page.getByRole("region", { name: en.backupAssets.guided.progress.live.title })).toContainText("item 57 of 201");
+});
+
 for (const scenario of [
   {
     language: "zh" as const,

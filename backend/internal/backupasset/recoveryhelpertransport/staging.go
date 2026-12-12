@@ -204,7 +204,7 @@ func stage(ctx context.Context, client *ssh.Client, first Frame, open artifactOp
 		prefixes = append(prefixes, current)
 	}
 	for _, prefix := range prefixes {
-		id, observeErr := st.observe(ctx, prefix)
+		id, observeErr := st.observeParent(ctx, prefix)
 		if observeErr != nil || !isDirectory(id) || (id.uid != 0 && id.uid != st.uid) || id.mode&0022 != 0 {
 			return nil, errors.Join(ErrNotStarted, ErrUnsupported)
 		}
@@ -294,6 +294,14 @@ func (st *Staged) acceptFile(id fileIdentity) bool {
 // stat is deliberately fixed and bounded; paths are internally generated or the
 // verified HOME and are shell-quoted, never included in returned errors.
 func (st *Staged) observe(ctx context.Context, name string) (fileIdentity, error) {
+	return st.observePath(ctx, name, false)
+}
+
+func (st *Staged) observeParent(ctx context.Context, name string) (fileIdentity, error) {
+	return st.observePath(ctx, name, true)
+}
+
+func (st *Staged) observePath(ctx context.Context, name string, sharedParent bool) (fileIdentity, error) {
 	info, err := st.sftp.Lstat(name)
 	if err != nil || info == nil || info.Mode()&os.ModeSymlink != 0 {
 		return fileIdentity{}, ErrUnavailable
@@ -326,7 +334,9 @@ func (st *Staged) observe(ctx context.Context, name string) (fileIdentity, error
 	// Cross-check the SFTP observation against the fixed remote stat; neither a
 	// symlink nor a mode/ownership change is accepted between the observations.
 	attrs, ok := info.Sys().(*sftp.FileStat)
-	if !ok || attrs.UID != id.uid || attrs.GID != id.gid || uint32(attrs.Mode) != id.mode || info.Size() != id.size {
+	// Entries in shared parent directories can change their size between observations.
+	if !ok || attrs.UID != id.uid || attrs.GID != id.gid || uint32(attrs.Mode) != id.mode ||
+		(info.Size() != id.size && !(sharedParent && isDirectory(id))) {
 		return fileIdentity{}, ErrUnavailable
 	}
 	return id, nil
@@ -334,7 +344,7 @@ func (st *Staged) observe(ctx context.Context, name string) (fileIdentity, error
 
 func (st *Staged) checkDirectories(ctx context.Context) error {
 	for _, observed := range st.parents {
-		id, err := st.observe(ctx, observed.name)
+		id, err := st.observeParent(ctx, observed.name)
 		if err != nil || !observed.id.sameObject(id) {
 			return ErrUnavailable
 		}

@@ -196,6 +196,7 @@ type guidedReceipts struct {
 	PendingEffect      *GuidedLaunchEffect         `json:"pending_effect,omitempty"`
 	EffectClaimDigest  string                      `json:"effect_claim_digest,omitempty"`
 	Effects            []GuidedLaunchEffectReceipt `json:"effects,omitempty"`
+	Progress           *GuidedProgress             `json:"progress,omitempty"`
 }
 
 func readGuidedReceipts(delivery model.BackupAssetRecoveryDelivery) (guidedReceipts, error) {
@@ -208,6 +209,17 @@ func readGuidedReceipts(delivery model.BackupAssetRecoveryDelivery) (guidedRecei
 		return guidedReceipts{}, ErrRecoveryWorkerFenceLost
 	}
 	return receipts, nil
+}
+
+// GuidedReceiptDispatchUnknown reports whether encrypted delivery evidence
+// contains a dispatched effect without its confirming receipt.
+func GuidedReceiptDispatchUnknown(delivery model.BackupAssetRecoveryDelivery) (bool, bool) {
+	receipts, err := readGuidedReceipts(delivery)
+	if err != nil {
+		return false, false
+	}
+	return (receipts.PrepareDispatched && receipts.Payload == nil) ||
+		(receipts.PublishDispatched && receipts.Publication == nil) || receipts.PendingEffect != nil, true
 }
 
 func guidedIdentityValid(identity recoverytarget.Identity) bool {
@@ -356,6 +368,15 @@ func (coordinator *WorkerCoordinator) guidedPermit(claim RecoveryWorkerClaim, re
 }
 
 func saveGuidedDeliveryTx(ctx context.Context, tx *gorm.DB, before model.BackupAssetRecoveryDelivery, phase string, receipts guidedReceipts, evidence string, publishedAt *time.Time, failure string, now time.Time) error {
+	progress := guidedTracker(ctx).snapshot()
+	if progress == nil {
+		if registry, ok := ctx.Value(guidedProgressRegistryKey{}).(*GuidedProgressRegistry); ok {
+			progress = registry.Snapshot(before.JobID)
+		}
+	}
+	if progress != nil {
+		receipts.Progress = progress
+	}
 	encoded, err := json.Marshal(receipts)
 	if err != nil {
 		return err
@@ -637,6 +658,20 @@ func (coordinator *WorkerCoordinator) settleExpiredGuidedJob(ctx context.Context
 			return loaded.Error
 		}
 		if loaded.RowsAffected != 1 {
+			return errRecoveryWorkerClaimConflict
+		}
+		var grant model.BackupAssetRecoveryGrant
+		loaded = locked.Where("id = ? AND plan_id = ?", job.AuthorityGrantID, plan.ID).Find(&grant)
+		if loaded.Error != nil {
+			return loaded.Error
+		}
+		if loaded.RowsAffected != 1 {
+			return errRecoveryWorkerClaimConflict
+		}
+		if grant.EncryptedReason == guidedAdmissionReason &&
+			(grant.BindingDigest != job.AuthorityBindingDigest || grant.ConsumedAt == nil ||
+				!grant.ConsumedAt.Equal(job.AuthorityConsumedAt) || !grant.ConsumedAt.Equal(job.CreatedAt) ||
+				grant.BindingDigest != guidedAdmissionDeadlineDigest(plan, grant.GrantHash, source.AbsoluteDeadline)) {
 			return errRecoveryWorkerClaimConflict
 		}
 		now := coordinator.now().UTC()
@@ -1042,6 +1077,7 @@ func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerC
 			})
 		},
 		BeginChecking: func(ctx context.Context) error {
+			guidedStage(ctx, "checking")
 			return coordinator.guidedEffectTx(ctx, claim, &request, func(tx *gorm.DB, _ recoveryAuthorityTargetFacts, delivery model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
 				receipts, err := readGuidedReceipts(delivery)
 				if err != nil {
@@ -1112,6 +1148,7 @@ func guidedPublicationEvidence(request GuidedDeliveryRequest, dispatchDigest str
 }
 
 func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context, claim RecoveryWorkerClaim, materialized ordinarySourceMaterialization, manifest []recoverytarget.Item) error {
+	guidedStage(ctx, "publishing")
 	if coordinator.guidedDelivery == nil {
 		return ErrRecoveryWorkerUnavailable
 	}
@@ -1214,6 +1251,7 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 		return ErrRecoveryWorkerFenceLost
 	}
 	if request.LaunchManifestDigest != "" {
+		guidedStage(ctx, "starting")
 		err = coordinator.guidedEffectTx(ctx, claim, &request, func(tx *gorm.DB, facts recoveryAuthorityTargetFacts, current model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
 			if err := coordinator.validateGuidedItemsTx(ctx, tx, facts, materialized); err != nil {
 				return err

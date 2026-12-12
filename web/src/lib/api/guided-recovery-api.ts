@@ -41,6 +41,34 @@ export type GuidedDeliveryPhase =
   | "failed"
   | "unknown";
 
+/** The worker's last observed stage of the current attempt; never a confirmed outcome. */
+export type GuidedProgressStage = "preparing" | "uploading" | "verifying" | "publishing" | "starting" | "checking";
+
+/** Reported only with real evidence from the target connection; absence proves nothing. */
+export type GuidedNetworkIssue = "slow_connection" | "disconnected" | "timeout";
+
+/**
+ * Observational progress of the current attempt (`delivery.progress`, optional and additive). Times are epoch
+ * milliseconds from the server's UTC instants. Optional counters are null when the server has not observed them.
+ */
+export interface GuidedDeliveryProgress {
+  stage: GuidedProgressStage;
+  startedAt: number;
+  deadlineAt: number;
+  updatedAt: number;
+  /** One-based position in the job's full execution order (directories and completed items included). */
+  itemIndex: number | null;
+  /** Size of the current item. */
+  itemBytes: number | null;
+  /** Upload bytes observed for the current item only; kept as last observed through later stages. */
+  transferredBytes: number | null;
+  /** Observed upload rate for the current item. */
+  bytesPerSecond: number | null;
+  /** SSH connection setup time; not a network round-trip time. */
+  sshConnectMs: number | null;
+  networkIssue: GuidedNetworkIssue | null;
+}
+
 export interface GuidedDelivery {
   jobId: string;
   phase: GuidedDeliveryPhase;
@@ -55,6 +83,8 @@ export interface GuidedDelivery {
   absoluteDestination: string | null;
   /** Present only for `failed` and `unknown`. */
   failureCode: string | null;
+  /** Null for older servers or jobs, or when the observation is malformed; the confirmed fields stay authoritative. */
+  progress: GuidedDeliveryProgress | null;
 }
 
 interface GuidedCall {
@@ -134,8 +164,10 @@ const scanPendingKeys = new Set(["schema_version", "status", "poll_after_seconds
 const MAX_SCAN_POLL_SECONDS = 30;
 const deliveryKeys = new Set([
   "schema_version", "job_id", "phase", "files_published", "start_requested", "destination", "absolute_destination",
-  "failure_code",
+  "failure_code", "progress",
 ]);
+const progressStages = ["preparing", "uploading", "verifying", "publishing", "starting", "checking"] as const;
+const networkIssues = ["slow_connection", "disconnected", "timeout"] as const;
 const deliveryRequiredKeys = [
   "schema_version", "job_id", "phase", "files_published", "start_requested", "destination",
 ] as const;
@@ -253,6 +285,51 @@ export function guidedAbsoluteLeaf(value: string): string {
 
 function isFailureCode(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value);
+}
+
+function utcEpoch(value: unknown): number | null {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) return null;
+  const epoch = Date.parse(value);
+  return Number.isFinite(epoch) ? epoch : null;
+}
+
+/** Absent or null is null; otherwise a nonnegative safe integer, else (undefined) the observation is discarded. */
+function optionalCount(value: RawObject, key: string): number | null | undefined {
+  const count = value[key];
+  if (count === undefined || count === null) return null;
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+}
+
+/**
+ * Maps the additive progress observation. It is display-only, so a malformed one is dropped (null) instead of
+ * hiding the confirmed delivery, and keys added by newer servers are ignored.
+ */
+export function mapGuidedDeliveryProgress(value: unknown): GuidedDeliveryProgress | null {
+  if (!isRawObject(value)) return null;
+  const stage = progressStages.find((candidate) => candidate === value.stage);
+  const startedAt = utcEpoch(value.started_at);
+  const deadlineAt = utcEpoch(value.deadline_at);
+  const updatedAt = utcEpoch(value.updated_at);
+  const itemIndex = optionalCount(value, "item_index");
+  const itemBytes = optionalCount(value, "item_bytes");
+  const transferredBytes = optionalCount(value, "transferred_bytes");
+  const bytesPerSecond = optionalCount(value, "bytes_per_second");
+  const sshConnectMs = optionalCount(value, "ssh_connect_ms");
+  const issue = value.network_issue;
+  const networkIssue = issue === undefined || issue === null
+    ? null
+    : networkIssues.find((candidate) => candidate === issue);
+  if (stage === undefined || startedAt === null || deadlineAt === null || updatedAt === null ||
+    deadlineAt <= startedAt || updatedAt < startedAt || itemIndex === undefined || itemIndex === 0 ||
+    itemBytes === undefined || transferredBytes === undefined || bytesPerSecond === undefined ||
+    sshConnectMs === undefined || networkIssue === undefined ||
+    (itemBytes !== null && transferredBytes !== null && transferredBytes > itemBytes)) {
+    return null;
+  }
+  return {
+    stage, startedAt, deadlineAt, updatedAt, itemIndex, itemBytes, transferredBytes, bytesPerSecond, sshConnectMs,
+    networkIssue,
+  };
 }
 
 function assertGuidedCall(condition: boolean): void {
@@ -379,6 +456,7 @@ export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduc
     destination,
     absoluteDestination: typeof value.absolute_destination === "string" ? value.absolute_destination : null,
     failureCode: typeof value.failure_code === "string" ? value.failure_code : null,
+    progress: Object.hasOwn(value, "progress") ? mapGuidedDeliveryProgress(value.progress) : null,
   });
 }
 

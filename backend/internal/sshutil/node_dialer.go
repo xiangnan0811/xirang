@@ -80,6 +80,13 @@ func (dialer *NodeDialer) Dial(ctx context.Context, node model.Node, purpose str
 // DialWithPreparedAuth uses authentication captured under the caller's lock and
 // a caller-supplied host verifier, without resolving the credential again.
 func (dialer *NodeDialer) DialWithPreparedAuth(ctx context.Context, node model.Node, purpose string, auditContext DialAuditContext, auth []ssh.AuthMethod, credential ResolvedCredential, callback ssh.HostKeyCallback) (*ssh.Client, error) {
+	return dialer.DialWithPreparedAuthObserved(ctx, node, purpose, auditContext, auth, credential, callback, nil)
+}
+
+// DialWithPreparedAuthObserved invokes observe immediately after the network
+// dial, before errors are redacted and before audit or credential accounting.
+// The observer must not expose or retain the raw error.
+func (dialer *NodeDialer) DialWithPreparedAuthObserved(ctx context.Context, node model.Node, purpose string, auditContext DialAuditContext, auth []ssh.AuthMethod, credential ResolvedCredential, callback ssh.HostKeyCallback, observe func(time.Duration, error)) (*ssh.Client, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -104,7 +111,11 @@ func (dialer *NodeDialer) DialWithPreparedAuth(ctx context.Context, node model.N
 		user = "root"
 	}
 	startedAt := dialer.now()
+	started := time.Now()
 	client, err := dialer.dial(ctx, net.JoinHostPort(strings.TrimSpace(node.Host), strconv.Itoa(port)), user, auth, callback)
+	if observe != nil {
+		observe(time.Since(started), err)
+	}
 	attempt := NodeDialAttempt{Credential: credential, Stage: NodeDialStageDial, LatencyMS: dialer.now().Sub(startedAt).Milliseconds()}
 	if attempt.LatencyMS < 0 {
 		attempt.LatencyMS = 0
