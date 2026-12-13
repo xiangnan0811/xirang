@@ -1995,6 +1995,12 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestGuidedExpirySettlementPostgresPlanFirst",
+          "required_paths": [
+            "TestGuidedExpirySettlementPostgresPlanFirst"
+          ]
+        },
+        {
           "name": "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres",
           "required_paths": [
             "TestGuidedDirectExecutionCrossesPreflightExpiryPostgres",
@@ -2869,6 +2875,13 @@
       "package": "./internal/backupasset/runtime",
       "timeout": "20m",
       "tests": [
+        {
+          "name": "TestGuidedHistoryBatchOwnershipFilteringAndCursor",
+          "required_paths": [
+            "TestGuidedHistoryBatchOwnershipFilteringAndCursor",
+            "TestGuidedHistoryBatchOwnershipFilteringAndCursor/postgres"
+          ]
+        },
         {
           "name": "TestComposedRecoveryPointProjectionPostgres",
           "required_paths": [

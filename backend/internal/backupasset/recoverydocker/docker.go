@@ -222,6 +222,9 @@ func validImageRef(ref string) bool {
 	return len(name) <= 255 && imagePattern.MatchString(name) && (!hasDigest || strings.HasPrefix(digest, "sha256:") && validID(strings.TrimPrefix(digest, "sha256:")))
 }
 
+// ValidImageReference applies the same reference boundary as launch.
+func ValidImageReference(ref string) bool { return validImageRef(ref) }
+
 // ResolveImage returns an immutable ID for the exact profile reference. A
 // missing local image is pulled without credentials, within a bounded budget;
 // streamed errors, oversized/truncated responses and timeouts are unavailable.

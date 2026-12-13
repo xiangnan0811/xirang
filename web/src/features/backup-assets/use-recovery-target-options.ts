@@ -8,6 +8,8 @@ import { createNodesApi } from "@/lib/api/nodes-api";
 export interface RecoveryTargetNode {
   id: number;
   name: string;
+  /** The address registered for reaching the node; unvalidated, so check it before building any link. */
+  host: string;
 }
 
 /** A registered recovery destination on one node: opaque root ID plus its reviewed safe label. */
@@ -70,7 +72,7 @@ async function listTargetNodes(token: string, signal: AbortSignal): Promise<Reco
   const nodes = await createNodesApi().getNodes(token, { signal });
   return nodes
     .filter((node) => !node.archived && Number.isSafeInteger(node.id) && node.id > 0 && node.name.trim() !== "")
-    .map((node) => ({ id: node.id, name: node.name }))
+    .map((node) => ({ id: node.id, name: node.name, host: node.host }))
     .sort((left, right) => left.name.localeCompare(right.name) || left.id - right.id);
 }
 

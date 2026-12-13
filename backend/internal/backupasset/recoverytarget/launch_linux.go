@@ -36,6 +36,7 @@ func openLaunchEngine() (launchEngine, recoverydocker.Status) {
 type pinnedBind struct {
 	fd   int
 	path string
+	kind recoverylaunch.EntryType
 	id   Identity
 }
 
@@ -130,7 +131,7 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 	}
 
 	var service *recoverylaunch.ComposeService
-	if req.Launch.Action != "create_network" && req.Launch.Action != "describe" {
+	if req.Launch.Action != "create_network" && req.Launch.Action != "describe" && req.Launch.Action != "compose_up" {
 		for i := range spec.Services {
 			if spec.Services[i].Name == req.Launch.Service {
 				service = &spec.Services[i]
@@ -147,11 +148,19 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 			_ = unix.Close(bind.fd)
 		}
 	}()
-	if req.Launch.Action == "create_container" || req.Launch.Action == "start" {
+	if req.Launch.Action == "create_container" || req.Launch.Action == "start" || req.Launch.Action == "compose_up" {
+		mounts := []recoverylaunch.DataMount{}
+		if req.Launch.Action == "compose_up" {
+			for _, compiled := range spec.Services {
+				mounts = append(mounts, compiled.Mounts...)
+			}
+		} else {
+			mounts = service.Mounts
+		}
 		if req.Launch.Action == "start" && len(*req.Launch.BindIdentities) != len(service.Mounts) {
 			return response(SourceDrift)
 		}
-		for _, mount := range service.Mounts {
+		for _, mount := range mounts {
 			fd, err := openBind(projectFD, mount.Source, mount.Type)
 			if err != nil {
 				return response(SourceDrift)
@@ -162,7 +171,7 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 				_ = unix.Close(fd)
 				return response(SourceDrift)
 			}
-			binds = append(binds, pinnedBind{fd: fd, path: mount.Source, id: id})
+			binds = append(binds, pinnedBind{fd: fd, path: mount.Source, kind: mount.Type, id: id})
 		}
 	}
 	stable := func() bool {
@@ -183,11 +192,11 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 		if !ok {
 			return false
 		}
-		for i, bind := range binds {
+		for _, bind := range binds {
 			if !matchesFD(bind.fd, bind.id) {
 				return false
 			}
-			fd, err := openBind(projectFD, bind.path, service.Mounts[i].Type)
+			fd, err := openBind(projectFD, bind.path, bind.kind)
 			if err != nil {
 				return false
 			}
@@ -224,6 +233,8 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 	command := req.Launch
 	result := LaunchResult{}
 	switch command.Action {
+	case "compose_up":
+		return composeUp(req, publishedFD, projectPath, spec, engine, stable)
 	case "resolve_image":
 		id, status := engine.ResolveImage(ctx, service.Image)
 		result.Status = status
@@ -247,6 +258,15 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 				identities[i] = bind.id
 			}
 			result.BindIdentities = &identities
+			result.ServiceMetadata = serviceMetadata(service)
+			if recoverylaunch.IsKuma(service.Image) {
+				for _, port := range service.Ports {
+					if recoverylaunch.KumaProbePort(port) {
+						result.ProbePort = &ProbePort{HostIP: port.HostIP, HostPort: port.HostPort, ContainerPort: port.ContainerPort, Protocol: port.Protocol}
+						break
+					}
+				}
+			}
 		}
 	case "start":
 		result.Status = engine.Start(ctx, recoverydocker.ContainerID(command.ContainerID))
@@ -281,6 +301,17 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 		}
 	}
 	return launchResponse(result)
+}
+
+func serviceMetadata(service *recoverylaunch.ComposeService) *LaunchServiceMetadata {
+	metadata := &LaunchServiceMetadata{Image: service.Image, Restart: service.Restart, Ports: make([]LaunchPort, 0, len(service.Ports)), Mounts: make([]LaunchMount, 0, len(service.Mounts))}
+	for _, port := range service.Ports {
+		metadata.Ports = append(metadata.Ports, LaunchPort{HostIP: port.HostIP, HostPort: port.HostPort, ContainerPort: port.ContainerPort, Protocol: port.Protocol})
+	}
+	for _, mount := range service.Mounts {
+		metadata.Mounts = append(metadata.Mounts, LaunchMount{Source: mount.Source, Target: mount.Target})
+	}
+	return metadata
 }
 
 func launchResponse(result LaunchResult) Response {

@@ -8956,6 +8956,193 @@ const docTemplate = `{
                 }
             }
         },
+        "/recovery-jobs": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets-recovery"
+                ],
+                "summary": "列出引导恢复作业",
+                "parameters": [
+                    {
+                        "enum": [
+                            "active",
+                            "history",
+                            "all"
+                        ],
+                        "type": "string",
+                        "description": "active, history or all",
+                        "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "target node ID",
+                        "name": "target_node_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "recovery point ID",
+                        "name": "recovery_point_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "producing task ID",
+                        "name": "task_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "created from RFC3339",
+                        "name": "from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "created through RFC3339",
+                        "name": "to",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "continuation cursor",
+                        "name": "cursor",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "page size, 1 to 100",
+                        "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "task, node or job search",
+                        "name": "q",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.GuidedJobList"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/recovery-jobs/notifications": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets-recovery"
+                ],
+                "summary": "查询本人未读恢复通知",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.guidedRecoveryNotificationsResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/recovery-jobs/{id}": {
             "get": {
                 "security": [
@@ -9452,6 +9639,192 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/recovery-jobs/{id}/notification-read": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets-recovery"
+                ],
+                "summary": "标记本人恢复通知已读",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "job ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "空对象",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.guidedRecoveryNotificationReadResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/recovery-jobs/{id}/recheck": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets-recovery"
+                ],
+                "summary": "重新检查引导恢复应用",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "job ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "empty object",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.guidedEmptyActionPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.GuidedRecoveryCheckView"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
@@ -10914,6 +11287,99 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/recovery-plans/{id}/launch-preview": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets-recovery"
+                ],
+                "summary": "预览引导恢复启动能力",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "plan ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "empty object",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.guidedEmptyActionPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.GuidedLaunchPreviewView"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
@@ -21199,6 +21665,9 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_api_handlers.guidedEmptyActionPayload": {
+            "type": "object"
+        },
         "internal_api_handlers.guidedRecoveryCreatePayload": {
             "type": "object",
             "required": [
@@ -21291,6 +21760,48 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_api_handlers.guidedRecoveryNotificationItem": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "job_id": {
+                    "type": "string"
+                },
+                "outcome": {
+                    "type": "string"
+                },
+                "plan_id": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.guidedRecoveryNotificationReadResponse": {
+            "type": "object",
+            "properties": {
+                "schema_version": {
+                    "type": "integer"
+                }
+            }
+        },
+        "internal_api_handlers.guidedRecoveryNotificationsResponse": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_api_handlers.guidedRecoveryNotificationItem"
+                    }
+                },
+                "schema_version": {
+                    "type": "integer"
+                },
+                "unread_count": {
+                    "type": "integer"
+                }
+            }
+        },
         "internal_api_handlers.guidedRecoveryScanPendingResponse": {
             "type": "object",
             "required": [
@@ -21363,6 +21874,13 @@ const docTemplate = `{
                 },
                 "expected_plan_revision": {
                     "type": "string"
+                },
+                "management": {
+                    "type": "string",
+                    "enum": [
+                        "engine",
+                        "compose"
+                    ]
                 },
                 "preflight_id": {
                     "type": "string"
@@ -26471,6 +26989,81 @@ const docTemplate = `{
                 "ConflictExactMirror"
             ]
         },
+        "xirang_backend_internal_backupasset_recovery.GuidedLastCheck": {
+            "type": "object",
+            "properties": {
+                "checked_at": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_recovery.GuidedProgress": {
+            "type": "object",
+            "properties": {
+                "bytes_per_second": {
+                    "type": "integer"
+                },
+                "checks": {
+                    "type": "integer"
+                },
+                "deadline_at": {
+                    "type": "string"
+                },
+                "events": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.GuidedProgressEvent"
+                    }
+                },
+                "heartbeat_at": {
+                    "type": "string"
+                },
+                "item_bytes": {
+                    "type": "integer"
+                },
+                "item_index": {
+                    "type": "integer"
+                },
+                "network_issue": {
+                    "type": "string"
+                },
+                "operation": {
+                    "type": "string"
+                },
+                "ssh_connect_ms": {
+                    "type": "integer"
+                },
+                "stage": {
+                    "type": "string"
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "transferred_bytes": {
+                    "type": "integer"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "verified_bytes": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_recovery.GuidedProgressEvent": {
+            "type": "object",
+            "properties": {
+                "at": {
+                    "type": "string"
+                },
+                "stage": {
+                    "type": "string"
+                }
+            }
+        },
         "xirang_backend_internal_backupasset_recovery.JobState": {
             "type": "string",
             "enum": [
@@ -27482,14 +28075,46 @@ const docTemplate = `{
                 }
             }
         },
-        "xirang_backend_internal_backupasset_runtime.GuidedRecoveryDeliveryView": {
+        "xirang_backend_internal_backupasset_runtime.GuidedJobList": {
+            "type": "object",
+            "properties": {
+                "active_count": {
+                    "type": "integer"
+                },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.GuidedJobSummary"
+                    }
+                },
+                "next_cursor": {
+                    "type": "string"
+                },
+                "schema_version": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.GuidedJobSummary": {
             "type": "object",
             "properties": {
                 "absolute_destination": {
                     "type": "string"
                 },
+                "bytes_written": {
+                    "type": "integer"
+                },
+                "completed_items": {
+                    "type": "integer"
+                },
+                "created_at": {
+                    "type": "string"
+                },
                 "destination": {
                     "type": "string"
+                },
+                "estimated_bytes": {
+                    "type": "integer"
                 },
                 "failure_code": {
                     "type": "string"
@@ -27500,14 +28125,188 @@ const docTemplate = `{
                 "job_id": {
                     "type": "string"
                 },
+                "node_name": {
+                    "type": "string"
+                },
                 "phase": {
+                    "type": "string"
+                },
+                "plan_id": {
+                    "type": "string"
+                },
+                "recovery_point_id": {
+                    "type": "string"
+                },
+                "start_requested": {
+                    "type": "boolean"
+                },
+                "state": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.JobState"
+                },
+                "target_node_id": {
+                    "type": "integer"
+                },
+                "task_id": {
+                    "type": "integer"
+                },
+                "task_name": {
+                    "type": "string"
+                },
+                "total_items": {
+                    "type": "integer"
+                },
+                "updated_at": {
+                    "type": "string"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.GuidedLaunchPreviewView": {
+            "type": "object",
+            "properties": {
+                "available_bytes": {
+                    "type": "integer"
+                },
+                "compose_available": {
+                    "type": "boolean"
+                },
+                "images_cached": {
+                    "type": "boolean"
+                },
+                "ports_available": {
+                    "type": "boolean"
+                },
+                "schema_version": {
+                    "type": "integer"
+                },
+                "services": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.GuidedRecoveryCheckView": {
+            "type": "object",
+            "properties": {
+                "checked_at": {
                     "type": "string"
                 },
                 "schema_version": {
                     "type": "integer"
                 },
+                "status": {
+                    "type": "string"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.GuidedRecoveryDeliveryView": {
+            "type": "object",
+            "properties": {
+                "absolute_destination": {
+                    "type": "string"
+                },
+                "app_started": {
+                    "type": "boolean"
+                },
+                "destination": {
+                    "type": "string"
+                },
+                "failure_code": {
+                    "type": "string"
+                },
+                "files_published": {
+                    "type": "boolean"
+                },
+                "finished_at": {
+                    "type": "string"
+                },
+                "job_id": {
+                    "type": "string"
+                },
+                "last_check": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.GuidedLastCheck"
+                },
+                "management": {
+                    "type": "string"
+                },
+                "phase": {
+                    "type": "string"
+                },
+                "progress": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.GuidedProgress"
+                },
+                "project_name": {
+                    "type": "string"
+                },
+                "schema_version": {
+                    "type": "integer"
+                },
+                "services": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.GuidedRecoveryServiceView"
+                    }
+                },
                 "start_requested": {
                     "type": "boolean"
+                },
+                "stopped_stage": {
+                    "type": "string"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.GuidedRecoveryMountView": {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string"
+                },
+                "target": {
+                    "type": "string"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.GuidedRecoveryPortView": {
+            "type": "object",
+            "properties": {
+                "container_port": {
+                    "type": "integer"
+                },
+                "host_ip": {
+                    "type": "string"
+                },
+                "host_port": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.GuidedRecoveryServiceView": {
+            "type": "object",
+            "properties": {
+                "container_id": {
+                    "type": "string"
+                },
+                "image": {
+                    "type": "string"
+                },
+                "mounts": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.GuidedRecoveryMountView"
+                    }
+                },
+                "name": {
+                    "type": "string"
+                },
+                "ports": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.GuidedRecoveryPortView"
+                    }
+                },
+                "restart": {
+                    "type": "string"
                 }
             }
         },

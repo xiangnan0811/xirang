@@ -36,7 +36,7 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 	for _, statement := range []string{
 		`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id INTEGER, endpoint TEXT, target_mode TEXT, conflict_policy TEXT, target_node_id INTEGER, target_root_id TEXT, encrypted_target_root_locator TEXT, root_locator_digest TEXT)`,
 		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT, workspace_phase TEXT)`,
-		`CREATE TABLE backup_asset_recovery_attempts (id TEXT PRIMARY KEY, job_id TEXT, created_at DATETIME)`,
+		`CREATE TABLE backup_asset_recovery_attempts (id TEXT PRIMARY KEY, job_id TEXT, created_at DATETIME, closed_at DATETIME)`,
 		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id INTEGER, encrypted_destination TEXT, launch_manifest_digest TEXT, phase TEXT, published_at DATETIME, failure_code TEXT, intent_digest TEXT, encrypted_execution_receipts TEXT)`,
 	} {
 		if err := db.Exec(statement).Error; err != nil {
@@ -117,8 +117,12 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 		t.Fatalf("terminal progress: view=%+v err=%v", view, err)
 	}
 	attemptID := strings.Repeat("9", 32)
-	if err := db.Exec("INSERT INTO backup_asset_recovery_attempts VALUES (?, ?, ?)", attemptID, jobID, now).Error; err != nil {
+	if err := db.Exec("INSERT INTO backup_asset_recovery_attempts (id, job_id, created_at, closed_at) VALUES (?, ?, ?, ?)", attemptID, jobID, now, now).Error; err != nil {
 		t.Fatal(err)
+	}
+	view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
+	if err != nil || view.FinishedAt == nil || !view.FinishedAt.Equal(now) || view.StoppedStage != "verifying" {
+		t.Fatalf("terminal facts: view=%+v err=%v", view, err)
 	}
 	live := &guidedProgressSnapshotStub{attemptID: attemptID, progress: &recovery.GuidedProgress{Stage: "uploading", StartedAt: now, UpdatedAt: now, DeadlineAt: now.Add(time.Hour)}}
 	publication := newManagedRecoveryPublication()
@@ -130,12 +134,12 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 	if err != nil || view.Progress == nil || view.Progress.Stage != "uploading" {
 		t.Fatalf("first terminal poll did not see live attempt: view=%+v err=%v", view, err)
 	}
-	if err := db.Exec("INSERT INTO backup_asset_recovery_attempts VALUES (?, ?, ?)", strings.Repeat("8", 32), jobID, now.Add(time.Second)).Error; err != nil {
+	if err := db.Exec("INSERT INTO backup_asset_recovery_attempts (id, job_id, created_at) VALUES (?, ?, ?)", strings.Repeat("8", 32), jobID, now.Add(time.Second)).Error; err != nil {
 		t.Fatal(err)
 	}
 	view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
-	if err != nil || view.Progress == nil || view.Progress.Stage != "verifying" {
-		t.Fatalf("stale attempt replaced durable progress: view=%+v err=%v", view, err)
+	if err != nil || view.Progress == nil || view.Progress.Stage != "verifying" || view.FinishedAt != nil {
+		t.Fatalf("stale attempt replaced durable progress or completion: view=%+v err=%v", view, err)
 	}
 	finalReceipt, err := json.Marshal(map[string]any{"version": 1, "intent_digest": "intent", "progress": recovery.GuidedProgress{Stage: "checking", StartedAt: now, UpdatedAt: now, DeadlineAt: now.Add(time.Hour)}})
 	if err != nil {

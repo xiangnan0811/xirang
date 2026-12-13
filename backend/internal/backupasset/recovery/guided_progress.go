@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
 
@@ -19,28 +20,73 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// GuidedProgressEvent records an observed stage transition.
+type GuidedProgressEvent struct {
+	Stage string    `json:"stage"`
+	At    time.Time `json:"at"`
+}
+
 // GuidedProgress is observational only; durable job and delivery outcomes remain authoritative.
 type GuidedProgress struct {
-	Stage            string    `json:"stage"`
-	StartedAt        time.Time `json:"started_at"`
-	DeadlineAt       time.Time `json:"deadline_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
-	ItemIndex        *int      `json:"item_index,omitempty"`
-	ItemBytes        *int64    `json:"item_bytes,omitempty"`
-	TransferredBytes *int64    `json:"transferred_bytes,omitempty"`
-	BytesPerSecond   *int64    `json:"bytes_per_second,omitempty"`
-	SSHConnectMS     *int64    `json:"ssh_connect_ms,omitempty"`
-	NetworkIssue     string    `json:"network_issue,omitempty"`
+	Stage            string                `json:"stage"`
+	StartedAt        time.Time             `json:"started_at"`
+	DeadlineAt       time.Time             `json:"deadline_at"`
+	UpdatedAt        time.Time             `json:"updated_at"`
+	ItemIndex        *int                  `json:"item_index,omitempty"`
+	ItemBytes        *int64                `json:"item_bytes,omitempty"`
+	TransferredBytes *int64                `json:"transferred_bytes,omitempty"`
+	BytesPerSecond   *int64                `json:"bytes_per_second,omitempty"`
+	SSHConnectMS     *int64                `json:"ssh_connect_ms,omitempty"`
+	NetworkIssue     string                `json:"network_issue,omitempty"`
+	HeartbeatAt      *time.Time            `json:"heartbeat_at,omitempty"`
+	VerifiedBytes    *int64                `json:"verified_bytes,omitempty"`
+	Operation        string                `json:"operation,omitempty"`
+	Checks           *int                  `json:"checks,omitempty"`
+	Events           []GuidedProgressEvent `json:"events,omitempty"`
 }
 
 type guidedProgressContextKey struct{}
 type guidedProgressRegistryKey struct{}
+type guidedSettlementAttemptKey struct{}
+
+const guidedProgressEventLimit = 128
+
+var guidedProgressStages = [...]string{"preparing", "uploading", "verifying", "publishing", "starting", "checking"}
+
+type guidedStageSummary struct {
+	startedAt time.Time
+	endedAt   time.Time
+	duration  time.Duration
+	bytes     int64
+	entries   int
+}
 
 type guidedProgressTracker struct {
-	mu          sync.Mutex
-	value       GuidedProgress
-	uploadStart time.Time
-	attemptID   string
+	mu           sync.Mutex
+	value        GuidedProgress
+	jobID        string
+	stageStarted time.Time
+	stageStats   [len(guidedProgressStages)]guidedStageSummary
+	eventStart   int
+	uploadStart  time.Time
+	attemptID    string
+}
+
+func guidedStageIndex(stage string) int {
+	for index, name := range guidedProgressStages {
+		if name == stage {
+			return index
+		}
+	}
+	return -1
+}
+
+func guidedStageBytes(summary *guidedStageSummary, n int64) {
+	if n > math.MaxInt64-summary.bytes {
+		summary.bytes = math.MaxInt64
+	} else {
+		summary.bytes += n
+	}
 }
 
 // GuidedProgressRegistry is owned by one runtime graph and retains only active attempts.
@@ -83,6 +129,23 @@ func (tracker *guidedProgressTracker) snapshot() *GuidedProgress {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 	value := tracker.value
+	value.Events = make([]GuidedProgressEvent, len(tracker.value.Events))
+	if len(value.Events) != 0 {
+		n := copy(value.Events, tracker.value.Events[tracker.eventStart:])
+		copy(value.Events[n:], tracker.value.Events[:tracker.eventStart])
+	}
+	if value.HeartbeatAt != nil {
+		t := *value.HeartbeatAt
+		value.HeartbeatAt = &t
+	}
+	if value.VerifiedBytes != nil {
+		n := *value.VerifiedBytes
+		value.VerifiedBytes = &n
+	}
+	if value.Checks != nil {
+		n := *value.Checks
+		value.Checks = &n
+	}
 	if value.ItemIndex != nil {
 		n := *value.ItemIndex
 		value.ItemIndex = &n
@@ -113,17 +176,44 @@ func beginGuidedProgress(ctx context.Context, claim RecoveryWorkerClaim, admitte
 	if registry == nil {
 		return ctx, func() {}
 	}
-	now := time.Now().UTC()
-	tracker := &guidedProgressTracker{attemptID: claim.AttemptID, value: GuidedProgress{Stage: "preparing", StartedAt: admittedAt.UTC(), UpdatedAt: now, DeadlineAt: claim.AbsoluteDeadline.UTC()}}
+	now := time.Now()
+	tracker := &guidedProgressTracker{jobID: claim.JobID, attemptID: claim.AttemptID, stageStarted: now, value: GuidedProgress{Stage: "preparing", StartedAt: admittedAt.UTC(), UpdatedAt: now.UTC(), DeadlineAt: claim.AbsoluteDeadline.UTC(), Events: []GuidedProgressEvent{{Stage: "preparing", At: now.UTC()}}}}
+	tracker.stageStats[0] = guidedStageSummary{startedAt: now, entries: 1}
+	logger.Module("backupasset.recovery").Info().Str("job_id", claim.JobID).Str("stage", "preparing").Time("started_at", now.UTC()).Msg("恢复阶段开始")
 	registry.mu.Lock()
 	registry.active[claim.JobID] = tracker
 	registry.mu.Unlock()
 	return context.WithValue(ctx, guidedProgressContextKey{}, tracker), func() {
+		tracker.finishStages()
 		registry.mu.Lock()
 		if registry.active[claim.JobID] == tracker {
 			delete(registry.active, claim.JobID)
 		}
 		registry.mu.Unlock()
+	}
+}
+
+func (tracker *guidedProgressTracker) finishStages() {
+	now := time.Now()
+	tracker.mu.Lock()
+	if index := guidedStageIndex(tracker.value.Stage); index >= 0 {
+		summary := &tracker.stageStats[index]
+		if !tracker.stageStarted.IsZero() {
+			summary.duration += now.Sub(tracker.stageStarted)
+			summary.endedAt = now
+			tracker.stageStarted = time.Time{}
+		}
+	}
+	stats := tracker.stageStats
+	tracker.mu.Unlock()
+	for index, summary := range stats {
+		if summary.entries == 0 {
+			continue
+		}
+		logger.Module("backupasset.recovery").Info().Str("job_id", tracker.jobID).
+			Str("stage", guidedProgressStages[index]).Time("started_at", summary.startedAt.UTC()).
+			Time("finished_at", summary.endedAt.UTC()).Int64("duration_ms", summary.duration.Milliseconds()).
+			Int64("observed_bytes", summary.bytes).Int("entries", summary.entries).Msg("恢复阶段结束")
 	}
 }
 
@@ -155,8 +245,35 @@ func guidedStage(ctx context.Context, stage string) {
 	if tracker.value.Stage == "uploading" && stage != "uploading" && tracker.value.TransferredBytes != nil && !tracker.uploadStart.IsZero() {
 		tracker.value.BytesPerSecond = guidedUploadRate(*tracker.value.TransferredBytes, time.Since(tracker.uploadStart))
 	}
-	tracker.value.Stage, tracker.value.UpdatedAt = stage, time.Now().UTC()
+	now := time.Now()
+	first := false
+	if tracker.value.Stage != stage {
+		if index := guidedStageIndex(tracker.value.Stage); index >= 0 && !tracker.stageStarted.IsZero() {
+			summary := &tracker.stageStats[index]
+			summary.duration += now.Sub(tracker.stageStarted)
+			summary.endedAt = now
+		}
+		index := guidedStageIndex(stage)
+		summary := &tracker.stageStats[index]
+		first = summary.entries == 0
+		if first {
+			summary.startedAt = now
+		}
+		summary.entries++
+		tracker.stageStarted = now
+		event := GuidedProgressEvent{Stage: stage, At: now.UTC()}
+		if len(tracker.value.Events) < guidedProgressEventLimit {
+			tracker.value.Events = append(tracker.value.Events, event)
+		} else {
+			tracker.value.Events[tracker.eventStart] = event
+			tracker.eventStart = (tracker.eventStart + 1) % guidedProgressEventLimit
+		}
+	}
+	tracker.value.Stage, tracker.value.UpdatedAt = stage, now.UTC()
 	tracker.mu.Unlock()
+	if first {
+		logger.Module("backupasset.recovery").Info().Str("job_id", tracker.jobID).Str("stage", stage).Time("started_at", now.UTC()).Msg("恢复阶段开始")
+	}
 }
 
 func guidedItem(ctx context.Context, index int, size int64) {
@@ -166,10 +283,75 @@ func guidedItem(ctx context.Context, index int, size int64) {
 	}
 	tracker.mu.Lock()
 	tracker.value.ItemIndex, tracker.value.ItemBytes = &index, &size
-	tracker.value.TransferredBytes, tracker.value.BytesPerSecond = nil, nil
-	tracker.value.Stage, tracker.value.UpdatedAt = "preparing", time.Now().UTC()
+	tracker.value.TransferredBytes, tracker.value.BytesPerSecond, tracker.value.VerifiedBytes = nil, nil, nil
 	tracker.uploadStart = time.Time{}
 	tracker.mu.Unlock()
+	guidedStage(ctx, "preparing")
+}
+
+// guidedVerified records bytes only after successful verification.
+func guidedVerified(ctx context.Context, bytes int64) {
+	tracker := guidedTracker(ctx)
+	if tracker == nil || bytes < 0 {
+		return
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.value.ItemBytes == nil {
+		return
+	}
+	var total int64
+	if tracker.value.VerifiedBytes != nil {
+		total = *tracker.value.VerifiedBytes
+	}
+	limit := int64(math.MaxInt64)
+	if *tracker.value.ItemBytes <= math.MaxInt64/3 {
+		limit = *tracker.value.ItemBytes * 3
+	}
+	if bytes > limit-total {
+		bytes = limit - total
+	}
+	total += bytes
+	guidedStageBytes(&tracker.stageStats[guidedStageIndex("verifying")], bytes)
+	tracker.value.VerifiedBytes = &total
+	tracker.value.UpdatedAt = time.Now().UTC()
+}
+
+func guidedOperation(ctx context.Context, operation string, check bool) {
+	tracker := guidedTracker(ctx)
+	if tracker == nil {
+		return
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	tracker.value.Operation = operation
+	tracker.value.UpdatedAt = time.Now().UTC()
+	if check {
+		count := 0
+		if tracker.value.Checks != nil {
+			count = *tracker.value.Checks
+		}
+		if count < math.MaxInt {
+			count++
+		}
+		tracker.value.Checks = &count
+	}
+}
+
+// Heartbeat records a successful lease renewal for the same attempt only.
+func (registry *GuidedProgressRegistry) Heartbeat(jobID, attemptID string, at time.Time) {
+	if registry == nil || at.IsZero() {
+		return
+	}
+	registry.mu.Lock()
+	tracker := registry.active[jobID]
+	if tracker != nil && tracker.attemptID == attemptID {
+		tracker.mu.Lock()
+		at = at.UTC()
+		tracker.value.HeartbeatAt = &at
+		tracker.mu.Unlock()
+	}
+	registry.mu.Unlock()
 }
 
 func guidedSSHObservation(ctx context.Context, elapsed time.Duration, err error) {
@@ -235,10 +417,10 @@ func guidedUploadWriter(ctx context.Context, w io.Writer) io.Writer {
 	}
 	tracker.mu.Lock()
 	zero := int64(0)
-	tracker.value.Stage, tracker.value.UpdatedAt = "uploading", time.Now().UTC()
 	tracker.value.TransferredBytes = &zero
 	tracker.uploadStart = time.Now()
 	tracker.mu.Unlock()
+	guidedStage(ctx, "uploading")
 	return &guidedObservedWriter{writer: w, tracker: tracker, counter: &zero}
 }
 
@@ -248,6 +430,7 @@ func (writer *guidedObservedWriter) Write(buffer []byte) (int, error) {
 		writer.tracker.mu.Lock()
 		if writer.tracker.value.TransferredBytes == writer.counter {
 			*writer.counter += int64(n)
+			guidedStageBytes(&writer.tracker.stageStats[guidedStageIndex("uploading")], int64(n))
 			writer.tracker.value.UpdatedAt = time.Now().UTC()
 		}
 		writer.tracker.mu.Unlock()
@@ -274,9 +457,11 @@ func (coordinator *WorkerCoordinator) saveGuidedFinalProgress(ctx context.Contex
 	defer cancel()
 	if !claim.AbsoluteDeadline.IsZero() && !coordinator.now().Before(claim.AbsoluteDeadline) {
 		// Settle while the attempt's last observation is still in the registry.
-		_ = coordinator.settleExpiredGuidedJob(ctx, claim.JobID)
+		if err := coordinator.settleExpiredGuidedJob(ctx, claim.JobID); err != nil && !errors.Is(err, errRecoveryWorkerClaimConflict) {
+			logger.Module("backupasset.recovery").Warn().Str("stage", "final_expiry_settlement").Str("job_id", claim.JobID).Msg("恢复作业到期结算失败")
+		}
 	}
-	_ = coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	if err := coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var job model.BackupAssetRecoveryJob
 		result := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Select("id", "state").Where("id = ?", claim.JobID).Find(&job)
 		if result.Error != nil {
@@ -317,6 +502,11 @@ func (coordinator *WorkerCoordinator) saveGuidedFinalProgress(ctx context.Contex
 		if err != nil {
 			return err
 		}
+		// A terminal transaction may already have retained its final snapshot.
+		// A late executor must not replace that observation after settlement.
+		if receipts.Progress != nil {
+			return nil
+		}
 		receipts.Progress = guidedTracker(ctx).snapshot()
 		encoded, err := json.Marshal(receipts)
 		if err != nil {
@@ -327,7 +517,9 @@ func (coordinator *WorkerCoordinator) saveGuidedFinalProgress(ctx context.Contex
 			return err
 		}
 		return tx.Model(&model.BackupAssetRecoveryDelivery{}).Where("job_id = ? AND revision = ? AND phase = ?", delivery.JobID, delivery.Revision, delivery.Phase).UpdateColumn("encrypted_execution_receipts", sealed).Error
-	})
+	}); err != nil {
+		logger.Module("backupasset.recovery").Warn().Str("stage", "final_progress").Str("job_id", claim.JobID).Msg("恢复进度保存失败")
+	}
 }
 
 // GuidedReceiptProgress projects only well-formed optional diagnostics from an existing receipt.
@@ -340,7 +532,18 @@ func GuidedReceiptProgress(delivery model.BackupAssetRecoveryDelivery) *GuidedPr
 	if !validGuidedProgressStage(p.Stage) || p.StartedAt.IsZero() || p.DeadlineAt.IsZero() || p.UpdatedAt.IsZero() ||
 		(p.ItemIndex != nil && *p.ItemIndex < 1) || (p.ItemBytes != nil && *p.ItemBytes < 0) ||
 		(p.TransferredBytes != nil && *p.TransferredBytes < 0) || (p.BytesPerSecond != nil && *p.BytesPerSecond < 0) ||
-		(p.SSHConnectMS != nil && *p.SSHConnectMS < 0) {
+		(p.SSHConnectMS != nil && *p.SSHConnectMS < 0) || (p.VerifiedBytes != nil && *p.VerifiedBytes < 0) ||
+		(p.Checks != nil && *p.Checks < 0) || len(p.Events) > guidedProgressEventLimit {
+		return nil
+	}
+	for _, event := range p.Events {
+		if !validGuidedProgressStage(event.Stage) || event.At.IsZero() {
+			return nil
+		}
+	}
+	switch p.Operation {
+	case "", "inspect", "prepare", "publish", "describe", "resolve_image", "create_network", "create_container", "connect", "start", "check", "compose_up":
+	default:
 		return nil
 	}
 	switch p.NetworkIssue {

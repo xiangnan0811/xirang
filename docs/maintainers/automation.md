@@ -562,6 +562,8 @@ Firefox/WebKit下载项目不扩大。业务边界见
 保留 action 的缓存与注解处理；源码安装不依赖 GitHub Release 二进制资产，但仍依赖 Go
 模块获取渠道，不能保证 Go Proxy 始终可用。升级 linter 后执行配置校验、全仓库 lint 和本地完整门禁。
 
+默认浏览器矩阵由实际执行的 `ci.yml` 中 `Run backup-asset Playwright matrix` 步骤声明 `XIRANG_DEFAULT_BROWSER_CASES`，当前要求 99 项。更新场景时同步修改该计数，核对原生收集、选择和首次通过数。离线复验从已认证的工作流读取期望值，不接受制品自报的期望数。沿用旧流程且没有这项声明的历史记录仍按 87 项验证。更新计数不要求重新采集已通过认证的原件。
+
 浏览器 CI 将 mock 三浏览器矩阵与真实后端场景分开：默认配置排除
 `real-backend-smoke.spec.ts` 和 `lifecycle-p1.spec.ts`；真实配置的 `chromium`
 项目依赖 `chromium-smoke`，在同一隔离后端上串行执行。Ubuntu runner 安装
@@ -575,8 +577,7 @@ fixture 并清理；不接受共享手工 fixture 作为自动化通过证据。
 原464场景不缩减，Docker/history新增状态由独立显式配置执行。正常 typecheck/check
 包含严格 ES2023/DOM/Node 的全部 e2e 与 Playwright 配置，不把测试加入生产 bundle。
 这些 job 均属于发布所要求的整轮 main CI；skip/list/重试后的成功不能替代首次实际通过。
-浏览器测试库存变化时，按各配置和浏览器项目的实际执行数量同步
-[`ARTIFACTS`](../../scripts/ci_evidence/source.py) 中对应的精确计数；保留选中、收集和首次通过等严格校验。
+默认矩阵增减场景时，只更新上述工作流声明，保留 [`ARTIFACTS`](../../scripts/ci_evidence/source.py) 中供历史工作流使用的原始计数。其他配置仍按各自的实际执行数量核对对应的清单，保留选中、收集和首次通过等严格校验。
 
 cron job 使用本地同一隔离入口，PG18与工具容器每次独占，不复用 parity DSN。
 Core双架构原生job保留静态及mutation检查，并运行locked Nginx live probe；资源清理失败

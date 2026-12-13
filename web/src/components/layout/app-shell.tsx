@@ -15,7 +15,9 @@ const SetupWizard = React.lazy(() =>
 const AccessDeniedNavigationNotice = React.lazy(() =>
   import("@/components/access-denied-navigation").then(m => ({ default: m.AccessDeniedNavigationNotice }))
 );
-import { NotificationBell } from "@/components/notification-bell";
+const NotificationBell = React.lazy(() =>
+  import("@/components/notification-bell").then(m => ({ default: m.NotificationBell }))
+);
 import { UserDropdown } from "@/components/user-dropdown";
 import { VersionBanner } from "@/components/version-banner";
 
@@ -264,7 +266,9 @@ function AppShellInner() {
                 <RefreshCw className={`size-4 ${consoleData.loading ? "animate-spin" : ""}`} aria-hidden />
               </Button>
 
-              <NotificationBell token={token} />
+              <Suspense fallback={<span aria-hidden className="size-8" />}>
+                <NotificationBell token={token} />
+              </Suspense>
               <DisplayPreferencesToggle className="hidden md:flex items-center h-8 [&>button]:size-8 [&_svg]:size-4" />
               <div className="flex items-center h-8 [&>button]:size-8 [&_svg]:size-4">
                 <ThemeToggle />

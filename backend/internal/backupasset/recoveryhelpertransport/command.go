@@ -18,6 +18,7 @@ type commandResult struct {
 	exited    bool
 	status    int
 	err       error
+	streamErr bool
 }
 
 var errOutputLimit = errors.New("output limit exceeded")
@@ -164,6 +165,7 @@ func runFixedGuarded(ctx context.Context, client *ssh.Client, command string, in
 			// A nonzero exit is a known remote exit, not a stream failure.
 			var exit *ssh.ExitError
 			if e.kind != 3 || !errors.As(e.err, &exit) {
+				result.streamErr = true
 				interrupt()
 			}
 		}

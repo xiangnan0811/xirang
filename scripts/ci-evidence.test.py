@@ -73,9 +73,8 @@ def prepare_checkout(root):
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
 
 
-def source_fixture(profile):
+def source_fixture(profile, *, browser_count=87, workflow=b'fixture workflow\n'):
     head, tree, repo, repo_id = 'a' * 40, 'b' * 40, 'fixture/example', 1234
-    workflow = b'fixture workflow\n'
     workflow_blob = hashlib.sha1(b'blob ' + str(len(workflow)).encode() + b'\0' + workflow).hexdigest()
     run = {'id': 123, 'run_attempt': 1, 'event': 'push', 'path': '.github/workflows/ci.yml',
            'head_sha': head, 'head_branch': 'main', 'status': 'completed', 'conclusion': 'success',
@@ -156,7 +155,9 @@ def source_fixture(profile):
             arch = name.rsplit('-', 1)[1]
             payloads[name] = zip_bytes({'runtime-closure.v1.json': (profile / f'native-{arch}.json').read_bytes()})
         else:
-            payloads[name] = zip_bytes({member: browser(config, count, nested)
+            payloads[name] = zip_bytes({member: browser(config, browser_count if
+                                        name == 'browser-execution-evidence' and member == 'e2e-default/summary.json'
+                                        else count, nested)
                                         for member, (config, count, nested) in members.items()})
     payloads['asset-worker-profile-signing-evidence-amd64'] = zip_bytes(
         {path.name: path.read_bytes() for path in (profile / 'profile').iterdir()})
@@ -733,6 +734,55 @@ raise SystemExit(cli.main(sys.argv[2:]))
             self.assertEqual(dict(counts), before)
             self.assertEqual({path.relative_to(case).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                               for path in case.rglob('*') if path.is_file()}, files_before)
+            # The run's authenticated workflow, not its uploaded summary, sets the count.
+            workflow = (ROOT / '.github/workflows/ci.yml').read_bytes()
+            bad_workflows = (
+                workflow.replace(b"'99'", b'99'),
+                workflow.replace(b"          XIRANG_DEFAULT_BROWSER_CASES: '99'\n",
+                                 b"          XIRANG_DEFAULT_BROWSER_CASES: '99'\n" * 2),
+                workflow.replace(b"        env:\n          XIRANG_DEFAULT_BROWSER_CASES: '99'\n",
+                                 b"        run: echo misplaced\n          XIRANG_DEFAULT_BROWSER_CASES: '99'\n"),
+                workflow.replace(b'  frontend:\n', b'  backend:\n'),
+            )
+            original_routes, original_request, original_counts = dict(routes), request_path.read_bytes(), counts.copy()
+            try:
+                for label, browser_count, candidate_workflow, accepted in (
+                    ('new-99', 99, workflow, True),
+                    ('new-88', 88, workflow, False),
+                    ('new-87', 87, workflow, False),
+                    ('old-88', 88, b'fixture workflow\n', False),
+                    *((f'invalid-{index}', 99, invalid, False)
+                      for index, invalid in enumerate(bad_workflows)),
+                ):
+                    with self.subTest(browser_inventory=label):
+                        candidate_routes, candidate_request, _ = source_fixture(
+                            profile, browser_count=browser_count, workflow=candidate_workflow)
+                        routes.clear()
+                        routes.update(candidate_routes)
+                        request_path.write_bytes(context.canonical(candidate_request))
+                        target = agent / 'cases' / label
+                        cmd = ['source', '--context', str(request_path), '--case', str(target),
+                               '--profile-verifier', str(verifier)]
+                        result = subprocess.run(common + cmd, cwd=root, env=env, stdout=subprocess.PIPE,
+                                                stderr=subprocess.PIPE, timeout=120, close_fds=True)
+                        if accepted:
+                            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+                            before = dict(counts)
+                            replay = subprocess.run(common + ['verify', '--case', str(target),
+                                '--profile-verifier', str(verifier)], cwd=root, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, close_fds=True)
+                            self.assertEqual(replay.returncode, 0, replay.stderr.decode(errors='replace'))
+                            self.assertEqual(dict(counts), before)
+                        else:
+                            self.assertEqual(result.returncode, 5, result.stderr.decode(errors='replace'))
+                            self.assertIn('E_VERIFY', result.stderr.decode(errors='replace'))
+                            self.assertNotIn('verify', json.loads((target / 'summary.json').read_bytes())['receipts'])
+            finally:
+                routes.clear()
+                routes.update(original_routes)
+                request_path.write_bytes(original_request)
+                counts.clear()
+                counts.update(original_counts)
             # Import the same attempt through the public CLI, without using the log endpoint.
             endpoint = 'repos/fixture/example/actions/runs/123/attempts/1/logs'
             log_route = '/' + endpoint
@@ -855,6 +905,21 @@ raise SystemExit(cli.main(sys.argv[2:]))
             before_helper, remainder = current_text.split('    def verify_inventory():\n', 1)
             _, after_helper = remainder.split('    pg = verify_inventory()\n', 1)
             previous_text = before_helper + '    pg = verify_postgres(inventory, pg_raw)\n' + after_helper
+            before_workflow, remaining = previous_text.split('    workflow = verify_saved_contents(', 1)
+            _, after_workflow = remaining.split('    inventory = json.loads(verify_saved_contents(', 1)
+            previous_text = (before_workflow +
+                "    verify_saved_contents(observation, repo, context['workflow_head_sha'], '.github/workflows/ci.yml',\n"
+                "                          'workflow.yml', expected_blob=context['workflow_blob'])\n"
+                "    verify_saved_contents(observation, repo, record['workflow_sha'], '.github/workflows/ci.yml',\n"
+                "                          'record-workflow.yml', expected_blob=context['workflow_blob'])\n"
+                '    inventory = json.loads(verify_saved_contents(' + after_workflow)
+            before_browser, remaining = previous_text.split('    for name, (producer, members) in ARTIFACTS.items():\n', 1)
+            _, after_browser = remaining.split("        if name.startswith('asset-worker-runtime-closure-'):\n", 1)
+            previous_text = (before_browser +
+                '    for name, (producer, _) in ARTIFACTS.items():\n'
+                '        raw = artifact(name, producer, UPLOAD_STEPS[producer])\n'
+                "        browsers.extend(verify_browser_artifact(name, raw, source['checkout_sha']))\n"
+                "        if name.startswith('asset-worker-runtime-closure-'):\n" + after_browser)
             previous_dir = self.directory()
             previous_module = previous_dir / 'source.py'
             previous_module.write_text(previous_text)

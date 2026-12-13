@@ -342,6 +342,11 @@ async function replyFor(
     ? /^\/backup-repositories\/([0-9a-f]{32})\/recovery-points$/.exec(apiPath)
     : null;
   if (recoveryPoints) return ok({ items: backupFixture.recoveryPoints.online, next_cursor: null });
+  // The admin's own guided restores and their unread outcome notices: none in the walkthrough matrix.
+  if (method === "GET" && apiPath === "/recovery-jobs/notifications") {
+    return ok({ schema_version: 1, unread_count: 0, items: [] });
+  }
+  if (method === "GET" && apiPath === "/recovery-jobs") return ok({ schema_version: 1, active_count: 0, items: [] });
   const repositoryItem = method === "GET" ? /^\/backup-repositories\/([0-9a-f]{32})$/.exec(apiPath) : null;
   if (repositoryItem) {
     const row = backupFixture.repositories.find((item) => item.id === repositoryItem[1]);

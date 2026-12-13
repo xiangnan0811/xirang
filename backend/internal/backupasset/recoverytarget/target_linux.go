@@ -69,6 +69,9 @@ func execute(req Request, op operations) Response {
 	if req.Operation == "launch" {
 		return launch(req, rootFD, parentFD, ids, op.openEngine)
 	}
+	if req.Operation == "recheck" {
+		return recheck(req, rootFD, parentFD, ids, op.openEngine)
+	}
 
 	present, err := entryPresent(parentFD, req.Name)
 	if err != nil {

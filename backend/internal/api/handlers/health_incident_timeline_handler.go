@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"xirang/backend/internal/alerting"
 	"xirang/backend/internal/backuphealth"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/util"
@@ -548,6 +549,7 @@ func (h *HealthIncidentTimelineHandler) recentDeliveryFailures(db *gorm.DB, sinc
 			a.node_id AS node_id, a.node_name AS node_name, a.task_id AS task_id, a.task_run_id AS task_run_id,
 			a.policy_name AS policy_name, a.severity AS alert_severity, a.error_code AS error_code`).
 		Joins("JOIN alerts AS a ON a.id = ad.alert_id").
+		Where("COALESCE(a.error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").
 		Where("ad.status IN ? AND ad.created_at >= ?", []string{"failed", "retrying"}, since).
 		Where("(a.delivery_reason IS NULL OR a.delivery_reason <> ?)", "feature_retired")
 	if needOwnerFilter {

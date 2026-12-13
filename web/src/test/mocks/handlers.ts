@@ -70,6 +70,14 @@ export const handlers = [
       },
     });
   }),
+  // GET /recovery-jobs/notifications — admin shell and notification center poll; no unread restore results
+  http.get(`${API_BASE}/recovery-jobs/notifications`, () => {
+    return HttpResponse.json({
+      code: 0,
+      message: "ok",
+      data: { schema_version: 1, unread_count: 0, items: [] },
+    });
+  }),
   // GET /nodes/:id/summary — open alerts and running tasks
   http.get(`${API_BASE}/nodes/:id/summary`, () => {
     return HttpResponse.json({

@@ -1,26 +1,35 @@
-import { useId, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/context/auth-context.hooks";
 import type { SessionExpiryReturn } from "@/lib/api/core";
 import { guidedAbsoluteDestinationProblem } from "@/lib/api/guided-recovery-api";
+import { formatTimeOnly } from "@/lib/date-utils";
+import { formatBytes } from "@/lib/utils";
 
 import { backupSensitiveBlock, backupSensitiveRuntime, backupStepUpErrorKey } from "./backup-sensitive-runtime";
 import {
   defaultGuidedDestination,
   guidedDestinationIssue,
-  guidedSourceKey,
   validGuidedSource,
   type GuidedRecoveryRoute,
   type GuidedRecoverySource,
 } from "./guided-recovery-model";
-import { useGuidedLaunchOptions, useGuidedRecoveryStart, type GuidedStartState } from "./use-guided-recovery-start";
+import {
+  guidedDefaultFinish,
+  guidedFinishOptions,
+  useGuidedLaunchOptions,
+  useGuidedRecoveryStart,
+  type GuidedFinish,
+  type GuidedPreviewLoad,
+  type GuidedReview,
+  type GuidedStartState,
+} from "./use-guided-recovery-start";
 import { useRecoveryTargetOptions } from "./use-recovery-target-options";
 
 export type { GuidedRecoveryRoute } from "./guided-recovery-model";
@@ -83,9 +92,9 @@ function OptionsNotice({ message, onRetry, focusTarget }: {
 
 /**
  * Guided restore of one exact recovery point (or a same-point subset) into a new folder under a registered
- * destination or, on a node without any, at one full path whose parent already exists. Before Start it only
- * reads target choices and source launch options; one Start click then plans, preflights, asks for one
- * authenticator code and starts.
+ * destination or, on a node without any, at one full path whose parent already exists. Before Check it only
+ * reads target choices and source launch options. Check plans, preflights and reads the target's launch preview,
+ * then shows a review; only its explicit confirmation asks for one authenticator code and starts.
  */
 export function GuidedRecoveryForm({
   repositoryId,
@@ -104,7 +113,6 @@ export function GuidedRecoveryForm({
   const source = useMemo<GuidedRecoverySource>(() => ({
     repositoryId, recoveryPointId, catalogGenerationId: generationId, entryIds,
   }), [entryIds, generationId, recoveryPointId, repositoryId]);
-  const sourceKey = guidedSourceKey(source);
   const isAdmin = role === "admin";
   const sourceValid = validGuidedSource(source);
 
@@ -113,10 +121,10 @@ export function GuidedRecoveryForm({
   const [destination, setDestination] = useState(() => defaultGuidedDestination(new Date()));
   // Kept in memory only: never written to the route or browser storage.
   const [absoluteDestination, setAbsoluteDestination] = useState("");
-  const [startChoice, setStartChoice] = useState<{ key: string; checked: boolean } | null>(null);
+  const [finishChoice, setFinishChoice] = useState<{ planId: string; finish: GuidedFinish } | null>(null);
   const { nodes, roots, retryNodes, retryRoots } = useRecoveryTargetOptions(nodeId);
   const launch = useGuidedLaunchOptions(source, isAdmin && sourceValid);
-  const { state, start, checkOutcome, dismiss } = useGuidedRecoveryStart(source, {
+  const { state, check, confirm, retryPreview, edit, checkOutcome, dismiss } = useGuidedRecoveryStart(source, {
     onRouteChange, onBeforeDispatch, onDispatchRejected,
   });
 
@@ -136,8 +144,6 @@ export function GuidedRecoveryForm({
   }
 
   const launchOptions = launch.load.status === "ready" ? launch.load.options : null;
-  const startSupported = launchOptions?.status === "supported";
-  const startAfterRestore = startSupported && (startChoice?.key === sourceKey ? startChoice.checked : true);
   const destinationIssue = guidedDestinationIssue(destination);
   // A node whose registered destinations loaded and are empty is restored to by full path instead.
   const byPath = selectedNode !== null && roots.status === "ready" && roots.items.length === 0;
@@ -147,29 +153,60 @@ export function GuidedRecoveryForm({
   const running = state.status === "running" || (state.status === "unknown" && state.checking);
   // Leaving while the scan is awaited only stops this dialog's waiting; nothing has been planned or verified.
   const scanning = state.status === "running" && state.step === "scanning";
-  const locked = running || state.status === "accepted" || state.status === "unknown";
+  const reviewing = state.status === "review";
+  const locked = running || reviewing || state.status === "accepted" || state.status === "unknown";
   const coolingDown = state.status === "error" && state.retryInSeconds !== undefined;
-  // Always mounted so Start can hand it to the verification prompt as its return focus: the Start button is
+  // The reviewed summary stays visible, read-only, while its confirmation is verified and sent.
+  const review = state.status === "review" ? state.review : state.status === "running" ? state.review ?? null : null;
+  const finishOptions = review === null ? [] : guidedFinishOptions(review);
+  let finish: GuidedFinish | null = null;
+  if (state.status === "running" && state.finish !== undefined) finish = state.finish;
+  else if (review !== null) {
+    finish = finishChoice !== null && finishChoice.planId === review.planId && finishOptions.includes(finishChoice.finish)
+      ? finishChoice.finish
+      : guidedDefaultFinish(review);
+  }
+  const expired = state.status === "review" && state.expired;
+  // A confirmed port conflict allows no start; it is resolved on the target and checked again.
+  const portConflict = review?.preview.status === "ready" && review.preview.preview.portsAvailable === false;
+  // Always mounted so Start can hand it to the verification prompt as its return focus: the confirm button is
   // disabled while running, so without it a closed prompt drops focus outside this form.
   const statusRef = useRef<HTMLDivElement>(null);
   const targetRef = useRef<HTMLFieldSetElement>(null);
   const launchRef = useRef<HTMLFieldSetElement>(null);
+  const reviewRef = useRef<HTMLElement>(null);
   const targetReady = byPath ? absoluteIssue === null : selectedRoot !== null && destinationIssue === null;
-  const canSubmit = isAdmin && sourceValid && stepUpBlock === null && !locked && !coolingDown &&
+  const canCheck = isAdmin && sourceValid && stepUpBlock === null && !locked && !coolingDown &&
     selectedNode !== null && targetReady && launch.load.status !== "loading";
+  const canConfirm = reviewing && !expired && finish !== null && stepUpBlock === null &&
+    review?.preview.status !== "loading";
 
-  // The same request always maps to the same plan key, so starting again after a long scan resumes it.
-  const startCurrent = () => {
-    if (!canSubmit || selectedNode === null) return;
+  // Screen readers land on the summary the moment it replaces the running step.
+  useEffect(() => {
+    if (reviewing) reviewRef.current?.focus();
+  }, [reviewing]);
+
+  // The same request always maps to the same plan key, so checking again after a long scan resumes it.
+  const checkCurrent = () => {
+    if (selectedNode === null) return;
     const target = byPath
       ? { kind: "path" as const, absoluteDestination }
       : selectedRoot !== null ? { kind: "root" as const, rootId: selectedRoot.rootId, destination } : null;
     if (target === null) return;
-    void start({ source, targetNodeId: selectedNode.id, target, startAfterRestore }, statusRef.current ?? undefined);
+    void check({
+      source,
+      targetNodeId: selectedNode.id,
+      target,
+      launch: launchOptions === null ? "unknown" : launchOptions.status === "supported" ? "supported" : "unsupported",
+    });
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    startCurrent();
+    if (reviewing) {
+      if (canConfirm && finish !== null) void confirm(finish, statusRef.current ?? undefined);
+    } else if (canCheck) {
+      checkCurrent();
+    }
   };
 
   const scope = entryIds === undefined
@@ -187,236 +224,411 @@ export function GuidedRecoveryForm({
   const pathHintId = `${fieldId}-path-hint`;
   const pathErrorId = `${fieldId}-path-error`;
   const pathIssueShown = absoluteIssue !== null && absoluteIssue !== "empty";
-  const startHintId = `${fieldId}-start-hint`;
 
   return (
-    <form className="grid min-w-0 gap-5" onSubmit={submit} noValidate aria-busy={running}>
-      <p className="break-words text-sm text-muted-foreground">{scope}</p>
-      {!sourceValid ? <InlineAlert tone="critical">{t("backupAssets.guided.form.invalidSource")}</InlineAlert> : null}
-      <StepUpPrerequisiteNotice />
-
-      <fieldset ref={targetRef} tabIndex={-1} className="grid min-w-0 gap-3 outline-none" disabled={locked}>
-        <legend className="mb-1 text-sm font-semibold">{t("backupAssets.guided.form.targetLegend")}</legend>
-        <div className="grid min-w-0 gap-1">
-          <label className="grid gap-1 text-xs font-medium">
-            {t("backupAssets.recovery.target.node")}
-            <select
-              value={selectedNode === null ? "" : String(selectedNode.id)}
-              onChange={(event) => {
-                setNodeId(event.target.value === "" ? null : Number(event.target.value));
-                setRootId("");
-                dismiss();
-              }}
-              disabled={nodes.status !== "ready" || nodes.items.length === 0}
-              aria-busy={nodes.status === "loading"}
-              aria-describedby={nodes.status === "ready" && nodes.items.length > 0 ? undefined : nodeStatusId}
-              className={FIELD_CLASS}
-            >
-              <option value="" disabled>
-                {nodes.status === "loading"
-                  ? t("backupAssets.recovery.target.nodesLoading")
-                  : t("backupAssets.recovery.target.nodePlaceholder")}
-              </option>
-              {nodes.status === "ready"
-                ? nodes.items.map((node) => <option key={node.id} value={String(node.id)}>{node.name}</option>)
-                : null}
-            </select>
-          </label>
-          <div id={nodeStatusId}>
-            {nodes.status === "error" ? (
-              <OptionsNotice
-                message={t("backupAssets.recovery.target.nodesError")}
-                onRetry={retryNodes}
-                focusTarget={targetRef}
-              />
-            ) : nodes.status === "ready" && nodes.items.length === 0 ? (
-              <p className="text-xs text-muted-foreground">{t("backupAssets.recovery.target.nodesEmpty")}</p>
-            ) : null}
-          </div>
+    <form className="flex min-h-0 min-w-0 flex-col" onSubmit={submit} noValidate aria-busy={running}>
+      <div className="grid min-h-36 min-w-0 gap-5 overflow-auto px-6 py-3">
+        <div className="grid gap-0.5 border-b border-border pb-2">
+          {review !== null ? (
+            <h3 id={`${fieldId}-review-title`} className="text-sm font-semibold">{t("guidedPreflight.review.title")}</h3>
+          ) : null}
+          <p className="break-words text-sm text-muted-foreground">{scope}</p>
         </div>
+        {!sourceValid ? <InlineAlert tone="critical">{t("backupAssets.guided.form.invalidSource")}</InlineAlert> : null}
+        <StepUpPrerequisiteNotice />
 
-        {!byPath ? (
+        <fieldset ref={targetRef} tabIndex={-1} className="grid min-w-0 scroll-mt-16 gap-3 outline-none" disabled={locked}>
+          <legend className="mb-1 text-sm font-semibold">{t("backupAssets.guided.form.targetLegend")}</legend>
           <div className="grid min-w-0 gap-1">
             <label className="grid gap-1 text-xs font-medium">
-              {t("backupAssets.recovery.target.root")}
+              {t("backupAssets.recovery.target.node")}
               <select
-                value={selectedRoot === null ? "" : selectedRoot.rootId}
+                value={selectedNode === null ? "" : String(selectedNode.id)}
                 onChange={(event) => {
-                  setRootId(event.target.value);
+                  setNodeId(event.target.value === "" ? null : Number(event.target.value));
+                  setRootId("");
                   dismiss();
                 }}
-                disabled={roots.status !== "ready" || roots.items.length === 0}
-                aria-busy={roots.status === "loading"}
-                aria-describedby={rootStatusId}
+                disabled={nodes.status !== "ready" || nodes.items.length === 0}
+                aria-busy={nodes.status === "loading"}
+                aria-describedby={nodes.status === "ready" && nodes.items.length > 0 ? undefined : nodeStatusId}
                 className={FIELD_CLASS}
               >
                 <option value="" disabled>
-                  {selectedNode === null
-                    ? t("backupAssets.recovery.target.rootNeedsNode")
-                    : roots.status === "loading"
-                      ? t("backupAssets.recovery.target.rootsLoading")
-                      : t("backupAssets.recovery.target.rootPlaceholder")}
+                  {nodes.status === "loading"
+                    ? t("backupAssets.recovery.target.nodesLoading")
+                    : t("backupAssets.recovery.target.nodePlaceholder")}
                 </option>
-                {roots.status === "ready"
-                  ? roots.items.map((root) => (
-                    <option key={root.rootId} value={root.rootId}>
-                      {duplicateLabels.has(root.label) ? `${root.label} (${root.rootId})` : root.label}
-                    </option>
-                  ))
+                {nodes.status === "ready"
+                  ? nodes.items.map((node) => <option key={node.id} value={String(node.id)}>{node.name}</option>)
                   : null}
               </select>
             </label>
-            <div id={rootStatusId}>
-              {roots.status === "error" ? (
+            <div id={nodeStatusId}>
+              {nodes.status === "error" ? (
                 <OptionsNotice
-                  message={t(roots.error === "node_unavailable"
-                    ? "backupAssets.recovery.target.rootsNodeUnavailable"
-                    : "backupAssets.recovery.target.rootsError")}
-                  onRetry={retryRoots}
+                  message={t("backupAssets.recovery.target.nodesError")}
+                  onRetry={retryNodes}
                   focusTarget={targetRef}
                 />
+              ) : nodes.status === "ready" && nodes.items.length === 0 ? (
+                <p className="text-xs text-muted-foreground">{t("backupAssets.recovery.target.nodesEmpty")}</p>
               ) : null}
             </div>
           </div>
-        ) : null}
 
-        {byPath && selectedNode !== null ? (
-          <div className="grid min-w-0 gap-1">
-            <label htmlFor={`${fieldId}-path`} className="text-xs font-medium">
-              {t("backupAssets.guided.form.path")}
-            </label>
-            <Input
-              id={`${fieldId}-path`}
-              value={absoluteDestination}
-              onChange={(event) => {
-                setAbsoluteDestination(event.target.value);
-                dismiss();
-              }}
-              placeholder="/opt/kuma-restored"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoComplete="off"
-              className="font-mono"
-              aria-invalid={pathIssueShown}
-              aria-describedby={pathIssueShown ? `${pathErrorId} ${pathHintId}` : pathHintId}
-            />
-            {pathIssueShown ? (
-              <p id={pathErrorId} className="text-xs text-[hsl(var(--destructive-text))]">
-                {t(`backupAssets.guided.form.pathIssue.${absoluteIssue}`)}
-              </p>
-            ) : null}
-            <div id={pathHintId} className="grid gap-1 text-xs text-muted-foreground">
-              {absoluteIssue === null ? (
-                <p className="min-w-0">
-                  {t("backupAssets.guided.form.directoryPreview")}{" "}
-                  <span className="break-all font-mono text-foreground">{`${selectedNode.name} · ${absoluteDestination}`}</span>
-                </p>
-              ) : null}
-              <p>{t("backupAssets.guided.form.pathHint", { node: selectedNode.name })}</p>
-              <p>{t("backupAssets.guided.form.pathRules")}</p>
-            </div>
-          </div>
-        ) : roots.status === "ready" && roots.items.length > 0 ? (
-          <div className="grid min-w-0 gap-1">
-            <label htmlFor={`${fieldId}-directory`} className="text-xs font-medium">
-              {t("backupAssets.guided.form.directory")}
-            </label>
-            <Input
-              id={`${fieldId}-directory`}
-              value={destination}
-              onChange={(event) => {
-                setDestination(event.target.value);
-                dismiss();
-              }}
-              spellCheck={false}
-              autoCapitalize="off"
-              autoComplete="off"
-              className="font-mono"
-              aria-invalid={destinationIssue !== null}
-              aria-describedby={destinationIssue === null ? directoryHintId : `${directoryErrorId} ${directoryHintId}`}
-            />
-            {destinationIssue !== null ? (
-              <p id={directoryErrorId} className="text-xs text-[hsl(var(--destructive-text))]">
-                {t(`backupAssets.guided.form.directoryIssue.${destinationIssue}`)}
-              </p>
-            ) : null}
-            <div id={directoryHintId} className="grid gap-1 text-xs text-muted-foreground">
-              {selectedRoot !== null && destinationIssue === null ? (
-                <p className="min-w-0">
-                  {t("backupAssets.guided.form.directoryPreview")}{" "}
-                  <span className="break-all font-mono text-foreground">{`${selectedRoot.label} / ${destination}`}</span>
-                </p>
-              ) : null}
-              <p>{t("backupAssets.guided.form.directoryHint")}</p>
-            </div>
-          </div>
-        ) : null}
-      </fieldset>
-
-      {sourceValid ? (
-        <fieldset ref={launchRef} tabIndex={-1} className="grid min-w-0 gap-2 outline-none" disabled={locked}>
-          <legend className="mb-1 text-sm font-semibold">{t("backupAssets.guided.form.afterLegend")}</legend>
-          {launch.load.status === "loading" ? (
-            <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status">
-              <Loader2 aria-hidden className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
-              {t("backupAssets.guided.launch.checking")}
-            </p>
-          ) : launch.load.status === "error" ? (
-            <OptionsNotice message={t("backupAssets.guided.launch.error")} onRetry={launch.retry} focusTarget={launchRef} />
-          ) : startSupported ? (
-            <div className="flex min-w-0 items-start gap-3">
-              <Checkbox
-                id={`${fieldId}-start`}
-                className="mt-0.5"
-                checked={startAfterRestore}
-                onCheckedChange={(value) => setStartChoice({ key: sourceKey, checked: value === true })}
-                aria-describedby={startHintId}
-              />
-              <div className="grid min-w-0 gap-1">
-                <label htmlFor={`${fieldId}-start`} className="text-sm font-medium">
-                  {t("backupAssets.guided.launch.start")}
-                </label>
-                <p id={startHintId} className="text-xs text-muted-foreground">{t("backupAssets.guided.launch.startHint")}</p>
+          {!byPath ? (
+            <div className="grid min-w-0 gap-1">
+              <label className="grid gap-1 text-xs font-medium">
+                {t("backupAssets.recovery.target.root")}
+                <select
+                  value={selectedRoot === null ? "" : selectedRoot.rootId}
+                  onChange={(event) => {
+                    setRootId(event.target.value);
+                    dismiss();
+                  }}
+                  disabled={roots.status !== "ready" || roots.items.length === 0}
+                  aria-busy={roots.status === "loading"}
+                  aria-describedby={rootStatusId}
+                  className={FIELD_CLASS}
+                >
+                  <option value="" disabled>
+                    {selectedNode === null
+                      ? t("backupAssets.recovery.target.rootNeedsNode")
+                      : roots.status === "loading"
+                        ? t("backupAssets.recovery.target.rootsLoading")
+                        : t("backupAssets.recovery.target.rootPlaceholder")}
+                  </option>
+                  {roots.status === "ready"
+                    ? roots.items.map((root) => (
+                      <option key={root.rootId} value={root.rootId}>
+                        {duplicateLabels.has(root.label) ? `${root.label} (${root.rootId})` : root.label}
+                      </option>
+                    ))
+                    : null}
+                </select>
+              </label>
+              <div id={rootStatusId}>
+                {roots.status === "error" ? (
+                  <OptionsNotice
+                    message={t(roots.error === "node_unavailable"
+                      ? "backupAssets.recovery.target.rootsNodeUnavailable"
+                      : "backupAssets.recovery.target.rootsError")}
+                    onRetry={retryRoots}
+                    focusTarget={targetRef}
+                  />
+                ) : null}
               </div>
             </div>
-          ) : launchOptions !== null ? (
-            <p className="text-sm text-muted-foreground">
-              {t(launchOptions.status === "unsupported" && launchOptions.method === "docker_compose"
-                ? "backupAssets.guided.launch.unsupportedCompose"
-                : "backupAssets.guided.launch.filesOnly")}
-            </p>
+          ) : null}
+
+          {byPath && selectedNode !== null ? (
+            <div className="grid min-w-0 gap-1">
+              <label htmlFor={`${fieldId}-path`} className="text-xs font-medium">
+                {t("backupAssets.guided.form.path")}
+              </label>
+              <Input
+                id={`${fieldId}-path`}
+                value={absoluteDestination}
+                onChange={(event) => {
+                  setAbsoluteDestination(event.target.value);
+                  dismiss();
+                }}
+                placeholder="/opt/kuma-restored"
+                spellCheck={false}
+                autoCapitalize="off"
+                autoComplete="off"
+                className="font-mono"
+                aria-invalid={pathIssueShown}
+                aria-describedby={pathIssueShown ? `${pathErrorId} ${pathHintId}` : pathHintId}
+              />
+              {pathIssueShown ? (
+                <p id={pathErrorId} className="text-xs text-[hsl(var(--destructive-text))]">
+                  {t(`backupAssets.guided.form.pathIssue.${absoluteIssue}`)}
+                </p>
+              ) : null}
+              <div id={pathHintId} className="grid gap-1 text-xs text-muted-foreground">
+                {absoluteIssue === null ? (
+                  <p className="min-w-0">
+                    {t("backupAssets.guided.form.directoryPreview")}{" "}
+                    <span className="break-all font-mono text-foreground">{`${selectedNode.name} · ${absoluteDestination}`}</span>
+                  </p>
+                ) : null}
+                <p>{t("backupAssets.guided.form.pathHint", { node: selectedNode.name })}</p>
+                <p>{t("backupAssets.guided.form.pathRules")}</p>
+              </div>
+            </div>
+          ) : roots.status === "ready" && roots.items.length > 0 ? (
+            <div className="grid min-w-0 gap-1">
+              <label htmlFor={`${fieldId}-directory`} className="text-xs font-medium">
+                {t("backupAssets.guided.form.directory")}
+              </label>
+              <Input
+                id={`${fieldId}-directory`}
+                value={destination}
+                onChange={(event) => {
+                  setDestination(event.target.value);
+                  dismiss();
+                }}
+                spellCheck={false}
+                autoCapitalize="off"
+                autoComplete="off"
+                className="font-mono"
+                aria-invalid={destinationIssue !== null}
+                aria-describedby={destinationIssue === null ? directoryHintId : `${directoryErrorId} ${directoryHintId}`}
+              />
+              {destinationIssue !== null ? (
+                <p id={directoryErrorId} className="text-xs text-[hsl(var(--destructive-text))]">
+                  {t(`backupAssets.guided.form.directoryIssue.${destinationIssue}`)}
+                </p>
+              ) : null}
+              <div id={directoryHintId} className="grid gap-1 text-xs text-muted-foreground">
+                {selectedRoot !== null && destinationIssue === null ? (
+                  <p className="min-w-0">
+                    {t("backupAssets.guided.form.directoryPreview")}{" "}
+                    <span className="break-all font-mono text-foreground">{`${selectedRoot.label} / ${destination}`}</span>
+                  </p>
+                ) : null}
+                <p>{t("backupAssets.guided.form.directoryHint")}</p>
+              </div>
+            </div>
           ) : null}
         </fieldset>
-      ) : null}
 
-      <div
-        ref={statusRef}
-        tabIndex={-1}
-        className="min-w-0 rounded-lg outline-none empty:hidden focus-visible:ring-[3px] focus-visible:ring-ring/35"
-      >
-        <GuidedStartStatus state={state} onCheck={checkOutcome} />
+        {sourceValid ? (
+          <fieldset ref={launchRef} tabIndex={-1} className="grid min-w-0 scroll-mt-16 gap-2 outline-none" disabled={locked}>
+            <legend className="mb-1 text-sm font-semibold">{t("backupAssets.guided.form.afterLegend")}</legend>
+            {launch.load.status === "loading" ? (
+              <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status">
+                <Loader2 aria-hidden className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+                {t("backupAssets.guided.launch.checking")}
+              </p>
+            ) : launch.load.status === "error" ? (
+              <OptionsNotice message={t("guidedPreflight.launch.error")} onRetry={launch.retry} focusTarget={launchRef} />
+            ) : launchOptions?.status === "supported" ? (
+              <p className="text-sm text-muted-foreground">{t("guidedPreflight.launch.supported")}</p>
+            ) : launchOptions !== null ? (
+              <p className="text-sm text-muted-foreground">
+                {t(launchOptions.status === "unsupported" && launchOptions.method === "docker_compose"
+                  ? "backupAssets.guided.launch.unsupportedCompose"
+                  : "backupAssets.guided.launch.filesOnly")}
+              </p>
+            ) : null}
+          </fieldset>
+        ) : null}
+
+        {review !== null && finish !== null && selectedNode !== null ? (
+          <section
+            ref={reviewRef}
+            tabIndex={-1}
+            aria-labelledby={`${fieldId}-review-title`}
+            className="grid min-w-0 scroll-mt-16 gap-4 rounded-lg border border-border bg-muted/30 p-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35"
+          >
+            <p className="text-xs text-muted-foreground">{t("guidedPreflight.review.intro")}</p>
+            <GuidedReviewSummary
+              review={review}
+              scope={scope}
+              target={byPath
+                ? `${selectedNode.name} · ${absoluteDestination}`
+                : `${selectedNode.name} · ${selectedRoot?.label ?? ""} / ${destination}`}
+            />
+            <GuidedPreviewFacts preview={review.preview} onRetry={() => void retryPreview()} />
+            {expired ? <InlineAlert tone="warning">{t("guidedPreflight.review.expired")}</InlineAlert> : null}
+            <fieldset className="grid min-w-0 gap-2" disabled={!reviewing || expired}>
+              <legend className="mb-1 text-sm font-semibold">{t("guidedPreflight.finish.legend")}</legend>
+              {finishOptions.map((option) => (
+                <label
+                  key={option}
+                  className="flex min-w-0 cursor-pointer items-start gap-2.5 rounded-md border border-border/70 bg-background p-3 transition-colors has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-80"
+                >
+                  <input
+                    type="radio"
+                    name={`${fieldId}-finish`}
+                    value={option}
+                    checked={finish === option}
+                    onChange={() => setFinishChoice({ planId: review.planId, finish: option })}
+                    aria-label={t(`guidedPreflight.finish.${option}`)}
+                    aria-describedby={`${fieldId}-finish-${option}`}
+                    className="mt-0.5 shrink-0"
+                  />
+                  <span className="grid min-w-0 gap-0.5">
+                    <span className="text-sm font-medium">{t(`guidedPreflight.finish.${option}`)}</span>
+                    <span id={`${fieldId}-finish-${option}`} className="text-xs text-muted-foreground">
+                      {t(`guidedPreflight.finish.${option}Hint`)}
+                    </span>
+                  </span>
+                </label>
+              ))}
+              {portConflict ? <InlineAlert tone="warning">{t("guidedPreflight.finish.portsConflict")}</InlineAlert> : null}
+              {finish === "engine" && review.preview.status !== "ready" ? (
+                <InlineAlert tone="warning">{t("guidedPreflight.finish.engineUnchecked")}</InlineAlert>
+              ) : null}
+              {finish === "compose" ? (
+                <InlineAlert tone="info" live={false}>
+                  <span className="block">{t("guidedPreflight.finish.composeFiles")}</span>
+                  <span className="mt-1 block">{t("guidedPreflight.finish.composeKeeps")}</span>
+                </InlineAlert>
+              ) : null}
+            </fieldset>
+          </section>
+        ) : null}
+
+        <div
+          ref={statusRef}
+          tabIndex={-1}
+          className="min-w-0 rounded-lg outline-none empty:hidden focus-visible:ring-[3px] focus-visible:ring-ring/35"
+        >
+          <GuidedStartStatus state={state} onCheck={checkOutcome} />
+        </div>
       </div>
 
-      <div className="grid gap-2">
-        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+      <div className="grid shrink-0 gap-2 border-t border-border bg-card px-6 py-3">
+        <div className="flex flex-wrap justify-end gap-2">
           {onCancel ? (
             <Button type="button" variant="outline" onClick={onCancel} disabled={running && !scanning}>
               {t("common.cancel")}
             </Button>
           ) : null}
-          <Button type="submit" loading={running && state.status === "running"} disabled={!canSubmit}>
-            {t(startAfterRestore
-              ? "backupAssets.guided.form.submitStart"
-              : launch.load.status === "error"
-                ? "backupAssets.guided.form.submitFilesOnly"
-                : "backupAssets.guided.form.submitFiles")}
-          </Button>
+          {reviewing ? (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                edit();
+                targetRef.current?.focus();
+              }}
+            >
+              {t("guidedPreflight.review.edit")}
+            </Button>
+          ) : null}
+          {reviewing && (expired || portConflict) ? (
+            <Button type="button" variant="outline" onClick={checkCurrent}>{t("guidedPreflight.review.recheck")}</Button>
+          ) : null}
+          {review !== null && finish !== null ? (
+            <Button type="submit" loading={state.status === "running"} disabled={!canConfirm}>
+              {t(finish === "files" ? "backupAssets.guided.form.submitFiles" : "backupAssets.guided.form.submitStart")}
+            </Button>
+          ) : (
+            <Button type="submit" loading={running && state.status === "running"} disabled={!canCheck}>
+              {t("guidedPreflight.form.submitCheck")}
+            </Button>
+          )}
         </div>
         {state.status === "idle" ? (
+          <p className="text-xs text-muted-foreground sm:text-right">{t("guidedPreflight.form.checkHint")}</p>
+        ) : reviewing && !expired ? (
           <p className="text-xs text-muted-foreground sm:text-right">{t("backupAssets.guided.form.submitHint")}</p>
         ) : null}
       </div>
     </form>
+  );
+}
+
+function SummaryRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="grid min-w-0 gap-0.5 sm:grid-cols-[8rem_minmax(0,1fr)] sm:gap-3">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 break-words text-sm">{children}</dd>
+    </div>
+  );
+}
+
+/** Only facts the check established; anything without a basis says so instead of guessing. */
+function GuidedReviewSummary({ review, scope, target }: { review: GuidedReview; scope: string; target: string }) {
+  const { t } = useTranslation();
+  const unknown = <span className="text-muted-foreground">{t("guidedPreflight.review.unknown")}</span>;
+  const available = review.preview.status === "ready" ? review.preview.preview.availableBytes : null;
+  const needed = formatBytes(review.estimatedBytes);
+  return (
+    <dl className="grid min-w-0 gap-2">
+      <SummaryRow label={t("guidedPreflight.review.source")}>{scope}</SummaryRow>
+      <SummaryRow label={t("guidedPreflight.review.entries")}>
+        {t("guidedPreflight.review.entriesValue", { count: review.estimatedItems, size: needed })}
+      </SummaryRow>
+      <SummaryRow label={t("guidedPreflight.review.target")}>
+        <span className="break-all font-mono">{target}</span>
+      </SummaryRow>
+      <SummaryRow label={t("guidedPreflight.review.space")}>
+        {available === null ? unknown : available < review.estimatedBytes ? (
+          <span className="text-[hsl(var(--warning-text))]">
+            {t("guidedPreflight.review.spaceShort", { available: formatBytes(available), needed })}
+          </span>
+        ) : t("guidedPreflight.review.spaceValue", { available: formatBytes(available), needed })}
+      </SummaryRow>
+      <SummaryRow label={t("guidedPreflight.review.duration")}>{unknown}</SummaryRow>
+      <SummaryRow label={t("guidedPreflight.review.validUntil")}>
+        {review.validUntil === null
+          ? unknown
+          : t("guidedPreflight.review.validUntilValue", { time: formatTimeOnly(new Date(review.validUntil).toISOString()) })}
+      </SummaryRow>
+    </dl>
+  );
+}
+
+/** What the target reported about starting the app; an unknown preview offers a read-only retry and no start. */
+function GuidedPreviewFacts({ preview, onRetry }: { preview: GuidedPreviewLoad; onRetry: () => void }) {
+  const { t } = useTranslation();
+  const unknown = <span className="text-muted-foreground">{t("guidedPreflight.review.unknown")}</span>;
+  let body: ReactNode;
+  switch (preview.status) {
+    case "skipped":
+    case "not_checked":
+      body = (
+        <p className="text-sm text-muted-foreground">
+          {t(preview.status === "skipped" ? "guidedPreflight.preview.skipped" : "guidedPreflight.preview.notChecked")}
+        </p>
+      );
+      break;
+    case "loading":
+      body = (
+        <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status">
+          <Loader2 aria-hidden className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+          {t("guidedPreflight.preview.loading")}
+        </p>
+      );
+      break;
+    case "unknown":
+      body = (
+        <InlineAlert tone="warning">
+          <span className="block">{t("guidedPreflight.preview.unknown")}</span>
+          <Button type="button" size="sm" variant="outline" className="mt-2" onClick={onRetry}>
+            {t("common.retry")}
+          </Button>
+        </InlineAlert>
+      );
+      break;
+    case "ready": {
+      const { composeAvailable, portsAvailable, imagesCached, services } = preview.preview;
+      body = (
+        <dl className="grid min-w-0 gap-2">
+          <SummaryRow label={t("guidedPreflight.preview.compose")}>
+            {t(composeAvailable ? "guidedPreflight.preview.composeYes" : "guidedPreflight.preview.composeNo")}
+          </SummaryRow>
+          <SummaryRow label={t("guidedPreflight.preview.ports")}>
+            {portsAvailable === null ? unknown : portsAvailable ? t("guidedPreflight.preview.portsOk") : (
+              <span className="text-[hsl(var(--warning-text))]">{t("guidedPreflight.preview.portsConflict")}</span>
+            )}
+          </SummaryRow>
+          <SummaryRow label={t("guidedPreflight.preview.images")}>
+            {imagesCached === null
+              ? unknown
+              : t(imagesCached ? "guidedPreflight.preview.imagesCached" : "guidedPreflight.preview.imagesMissing")}
+          </SummaryRow>
+          <SummaryRow label={t("guidedPreflight.preview.services")}>
+            {services === null ? unknown : services.length === 0 ? t("guidedPreflight.preview.servicesNone") : (
+              <span className="break-all font-mono">{services.join(", ")}</span>
+            )}
+          </SummaryRow>
+        </dl>
+      );
+      break;
+    }
+  }
+  return (
+    <div className="grid min-w-0 gap-2">
+      <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("guidedPreflight.preview.title")}</h4>
+      {body}
+    </div>
   );
 }
 
@@ -427,13 +639,14 @@ function GuidedStartStatus({ state, onCheck }: {
   const { t } = useTranslation();
   switch (state.status) {
     case "idle":
+    case "review":
       return null;
     case "running":
       return (
         <div role="status" className="grid gap-1">
           <p className="flex items-center gap-2 text-sm">
             <Loader2 aria-hidden className="size-4 shrink-0 animate-spin motion-reduce:animate-none" />
-            {t(`backupAssets.guided.step.${state.step}`)}
+            {t(state.step === "previewing" ? "guidedPreflight.step.previewing" : `backupAssets.guided.step.${state.step}`)}
           </p>
           {state.step === "scanning" ? (
             <p className="pl-6 text-xs text-muted-foreground">{t("backupAssets.guided.scan.hint")}</p>

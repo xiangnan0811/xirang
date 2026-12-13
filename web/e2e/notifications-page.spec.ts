@@ -193,6 +193,11 @@ async function installNotificationsRoutes(page: Page, unread: SharedUnread) {
       }));
       return;
     }
+    // The admin's own guided-restore outcomes have their own section; nothing is unread here.
+    if (path === "/api/v1/recovery-jobs/notifications") {
+      await route.fulfill(envelope({ schema_version: 1, unread_count: 0, items: [] }));
+      return;
+    }
     if (path.endsWith("/tasks/failure-summary")) {
       await route.fulfill(envelope({ failed_tasks: 0, window_hours: 24 }));
       return;

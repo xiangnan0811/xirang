@@ -99,7 +99,7 @@ func (h *AlertHandler) getAlertDispatcher() *alerting.Dispatcher {
 // @Failure      401  {object}  handlers.Response
 // @Router       /alerts [get]
 func (h *AlertHandler) List(c *gin.Context) {
-	query := h.db.Model(&model.Alert{})
+	query := h.db.Model(&model.Alert{}).Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%")
 
 	if nodeIDs, needFilter, err := ownershipNodeFilter(c, h.db); err != nil {
 		respondInternalError(c, err)
@@ -180,7 +180,7 @@ func (h *AlertHandler) Get(c *gin.Context) {
 		return
 	}
 	var a model.Alert
-	if err := h.db.First(&a, id).Error; err != nil {
+	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&a, id).Error; err != nil {
 		respondNotFound(c, "告警不存在")
 		return
 	}
@@ -212,7 +212,7 @@ func (h *AlertHandler) GroupInfo(c *gin.Context) {
 		return
 	}
 	var a model.Alert
-	if err := h.db.First(&a, id).Error; err != nil {
+	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&a, id).Error; err != nil {
 		respondNotFound(c, "告警不存在")
 		return
 	}
@@ -265,7 +265,7 @@ func (h *AlertHandler) Ack(c *gin.Context) {
 		return
 	}
 	var alert model.Alert
-	if err := h.db.First(&alert, id).Error; err != nil {
+	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
 		respondNotFound(c, "告警不存在")
 		return
 	}
@@ -290,7 +290,7 @@ func (h *AlertHandler) Ack(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	if err := h.db.First(&alert, id).Error; err != nil {
+	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
 		respondInternalError(c, err)
 		return
 	}
@@ -315,7 +315,7 @@ func (h *AlertHandler) Resolve(c *gin.Context) {
 		return
 	}
 	var alert model.Alert
-	if err := h.db.First(&alert, id).Error; err != nil {
+	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
 		respondNotFound(c, "告警不存在")
 		return
 	}
@@ -335,7 +335,7 @@ func (h *AlertHandler) Resolve(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	if err := h.db.First(&alert, id).Error; err != nil {
+	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
 		respondInternalError(c, err)
 		return
 	}
@@ -373,7 +373,7 @@ func (h *AlertHandler) BulkResolve(c *gin.Context) {
 
 	var response bulkResolveAlertsResponse
 	if err := h.db.Transaction(func(tx *gorm.DB) error {
-		query := tx.Model(&model.Alert{}).Where("status != ?", "resolved")
+		query := tx.Model(&model.Alert{}).Where("status != ? AND COALESCE(error_code, '') NOT LIKE ?", "resolved", alerting.GuidedRecoveryNotificationPrefix+"%")
 		var totalTarget int64
 		if req.NodeID != nil {
 			if *req.NodeID == 0 {
@@ -394,7 +394,7 @@ func (h *AlertHandler) BulkResolve(c *gin.Context) {
 				return bulkResolveBadRequestError{message: "告警 ID 无效"}
 			}
 			var alerts []model.Alert
-			if err := tx.Select("id", "node_id", "status").Where("id IN ?", ids).Find(&alerts).Error; err != nil {
+			if err := tx.Select("id", "node_id", "status").Where("id IN ? AND COALESCE(error_code, '') NOT LIKE ?", ids, alerting.GuidedRecoveryNotificationPrefix+"%").Find(&alerts).Error; err != nil {
 				return err
 			}
 			if len(alerts) != len(ids) {
@@ -510,7 +510,7 @@ func (h *AlertHandler) Deliveries(c *gin.Context) {
 	}
 
 	var alert model.Alert
-	if err := h.db.Select("id", "node_id").First(&alert, id).Error; err != nil {
+	if err := h.db.Select("id", "node_id").Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
 		respondNotFound(c, "告警不存在")
 		return
 	}
@@ -559,7 +559,7 @@ func (h *AlertHandler) RetryDelivery(c *gin.Context) {
 	}
 
 	var alert model.Alert
-	if err := h.db.First(&alert, id).Error; err != nil {
+	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
 		respondNotFound(c, "告警不存在")
 		return
 	}
@@ -622,7 +622,7 @@ func (h *AlertHandler) RetryFailedDeliveries(c *gin.Context) {
 	}
 
 	var alert model.Alert
-	if err := h.db.First(&alert, id).Error; err != nil {
+	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
 		respondNotFound(c, "告警不存在")
 		return
 	}
@@ -718,6 +718,7 @@ func (h *AlertHandler) DeliveryStats(c *gin.Context) {
 		query := h.db.WithContext(c.Request.Context()).
 			Table("alert_deliveries AS ad").
 			Where("ad.created_at >= ?", from).
+			Where("NOT EXISTS (SELECT 1 FROM alerts AS private_alert WHERE private_alert.id = ad.alert_id AND private_alert.error_code LIKE ?)", alerting.GuidedRecoveryNotificationPrefix+"%").
 			Where("(ad.status = 'sent' OR NOT EXISTS (SELECT 1 FROM alerts AS retired_alert WHERE retired_alert.id = ad.alert_id AND retired_alert.delivery_reason = ?))", "feature_retired")
 		if needFilter {
 			query = query.Where("ad.alert_id IN (SELECT id FROM alerts WHERE node_id IN ?)", nodeIDs)
@@ -781,7 +782,7 @@ func (h *AlertHandler) DeliveryStats(c *gin.Context) {
 // @Failure      401  {object}  handlers.Response
 // @Router       /alerts/unread-count [get]
 func (h *AlertHandler) UnreadCount(c *gin.Context) {
-	query := h.db.Model(&model.Alert{}).Where("status = ?", "open")
+	query := h.db.Model(&model.Alert{}).Where("status = ? AND COALESCE(error_code, '') NOT LIKE ?", "open", alerting.GuidedRecoveryNotificationPrefix+"%")
 
 	if nodeIDs, needFilter, err := ownershipNodeFilter(c, h.db); err != nil {
 		respondInternalError(c, err)
@@ -815,7 +816,7 @@ func (h *AlertHandler) EscalationEvents(c *gin.Context) {
 		return
 	}
 	var a model.Alert
-	if err := h.db.WithContext(c.Request.Context()).First(&a, id).Error; err != nil {
+	if err := h.db.WithContext(c.Request.Context()).Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&a, id).Error; err != nil {
 		respondNotFound(c, "告警不存在")
 		return
 	}

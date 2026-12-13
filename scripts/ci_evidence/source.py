@@ -666,10 +666,34 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
     commit = read('checkout-commit.json')
     validate_checkout_commit(context, commit)
 
-    verify_saved_contents(observation, repo, context['workflow_head_sha'], '.github/workflows/ci.yml',
-                          'workflow.yml', expected_blob=context['workflow_blob'])
+    workflow = verify_saved_contents(observation, repo, context['workflow_head_sha'], '.github/workflows/ci.yml',
+                                     'workflow.yml', expected_blob=context['workflow_blob'])
     verify_saved_contents(observation, repo, record['workflow_sha'], '.github/workflows/ci.yml',
                           'record-workflow.yml', expected_blob=context['workflow_blob'])
+    # The authenticated workflow actually used by this run owns the browser
+    # inventory. Older workflows predate the declaration and used 87.
+    lines = workflow.decode('utf-8').splitlines()
+    declarations = [i for i, line in enumerate(lines)
+                    if re.match(r'^\s*XIRANG_DEFAULT_BROWSER_CASES\b', line)]
+    default_browser_count = 87
+    if declarations:
+        require(len(declarations) == 1, 'duplicate browser inventory declaration')
+        index = declarations[0]
+        match = re.fullmatch(r"          XIRANG_DEFAULT_BROWSER_CASES: '([1-9][0-9]*)'", lines[index])
+        require(match is not None, 'invalid browser inventory declaration')
+        steps = [i for i, line in enumerate(lines)
+                 if line == '      - name: Run backup-asset Playwright matrix']
+        require(len(steps) == 1, 'browser inventory step mismatch')
+        step = steps[0]
+        job_lines = [i for i, line in enumerate(lines[:step]) if re.match(r'^  [A-Za-z0-9_-]+:\s*$', line)]
+        require(job_lines and lines[job_lines[-1]] == '  frontend:', 'browser inventory job mismatch')
+        require(step < index and not any(re.match(r'^ {0,6}\S', line) for line in lines[step + 1:index]),
+                'browser inventory step mismatch')
+        envs = [i for i in range(step + 1, index) if lines[i] == '        env:']
+        require(len(envs) == 1 and not any(re.match(r'^ {0,8}\S', line)
+                                            for line in lines[envs[0] + 1:index]),
+                'browser inventory env mismatch')
+        default_browser_count = int(match.group(1))
     inventory = json.loads(verify_saved_contents(observation, repo, source['checkout_sha'],
                                                'scripts/required-postgres-tests.json', 'inventory.json'))
     pg_raw = artifact('required-postgres-evidence', 'PostgreSQL Migration Parity', 'Upload required PostgreSQL evidence')
@@ -738,9 +762,16 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
     architecture = check_architecture(by_name)
     browsers = []
     closures = {}
-    for name, (producer, _) in ARTIFACTS.items():
+    for name, (producer, members) in ARTIFACTS.items():
         raw = artifact(name, producer, UPLOAD_STEPS[producer])
-        browsers.extend(verify_browser_artifact(name, raw, source['checkout_sha']))
+        with archive_members(raw) as archive:
+            for member, (config, count, nested) in members.items():
+                require(member in archive.namelist(), 'browser evidence member missing')
+                if name == 'browser-execution-evidence' and member == 'e2e-default/summary.json':
+                    count = default_browser_count
+                result = assert_summary(json.loads(archive.read(member)), config, count, nested, source['checkout_sha'])
+                result.update(artifact=name, member=member)
+                browsers.append(result)
         if name.startswith('asset-worker-runtime-closure-'):
             arch = name.rsplit('-', 1)[1]
             if closure_cache is not None and arch in closure_cache:

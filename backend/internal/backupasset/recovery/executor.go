@@ -26,7 +26,10 @@ const (
 )
 
 var (
-	ErrInvalidTargetChain                   = errors.New("invalid recovery target revision chain")
+	ErrInvalidTargetChain = errors.New("invalid recovery target revision chain")
+	// ErrGuidedSourceFinalizationRetry marks a retryable pre-publication source
+	// finalization failure after all item checkpoints, without replaying writes.
+	ErrGuidedSourceFinalizationRetry        = errors.New("guided recovery source finalization can be retried")
 	errOrdinaryTargetVerificationMismatch   = errors.New("ordinary recovery target verification mismatch")
 	errOrdinaryRemoteOutcomeUnresolved      = errors.New("ordinary recovery remote outcome unresolved")
 	errOrdinaryDeleteObservationUnavailable = errors.New("ordinary recovery delete observation unavailable")
@@ -103,10 +106,32 @@ func (coordinator *WorkerCoordinator) executeClaim(
 		ctx, finishProgress = beginGuidedProgress(ctx, claim, snapshot.jobCreatedAt)
 		defer finishProgress()
 		defer coordinator.saveGuidedFinalProgress(ctx, claim)
+		defer func() {
+			// Close the source before settling so its finalization error is also
+			// reflected while the attempt's progress remains available.
+			if !sourceClosed {
+				if closeErr := closeSource(); closeErr != nil && resultErr == nil {
+					resultErr = publicOrdinaryExecutionError(closeErr)
+				}
+			}
+			if resultErr != nil && !errors.Is(resultErr, ErrGuidedSourceFinalizationRetry) {
+				settleErr := coordinator.SettleGuidedExecutionFailure(ctx, claim)
+				if settleErr != nil && !errors.Is(settleErr, ErrRecoveryWorkerFenceLost) &&
+					!errors.Is(settleErr, errRecoveryWorkerClaimConflict) {
+					resultErr = errors.Join(resultErr, settleErr)
+				}
+			}
+		}()
 		if snapshot.guidedRequest.Direct {
 			var closeTransport func()
 			ctx, closeTransport = withGuidedTransport(ctx)
 			defer closeTransport()
+			var closePreflight func()
+			ctx, closePreflight = withGuidedPreflightTransport(ctx)
+			defer closePreflight()
+			var closeHelper func(bool)
+			ctx, closeHelper = withGuidedClaimHelper(ctx, claim, snapshot.guidedRequest)
+			defer func() { closeHelper(guidedClaimHelperUnsafe(resultErr)) }()
 		}
 	}
 	if revalidateErr := source.Revalidate(ctx); revalidateErr != nil {
@@ -158,7 +183,7 @@ func (coordinator *WorkerCoordinator) executeClaim(
 				return publicOrdinaryExecutionError(err)
 			}
 			if err := finalizeGuidedSource(); err != nil {
-				return publicOrdinaryExecutionError(err)
+				return guidedSourceFinalizationError(err, sourceClosed)
 			}
 			return coordinator.finalizeGuidedDelivery(ctx, claim, materialized, manifest)
 		}
@@ -386,11 +411,21 @@ func (coordinator *WorkerCoordinator) executeClaim(
 	}
 	if snapshot.guided {
 		if err := finalizeGuidedSource(); err != nil {
-			return publicOrdinaryExecutionError(err)
+			return guidedSourceFinalizationError(err, sourceClosed)
 		}
 		return coordinator.finalizeGuidedDelivery(ctx, claim, materialized, manifest)
 	}
 	return nil
+}
+
+func guidedSourceFinalizationError(err error, sourceClosed bool) error {
+	publicErr := publicOrdinaryExecutionError(err)
+	if sourceClosed && !errors.Is(err, provider.ErrRsyncRestoreSourceDrift) &&
+		!errors.Is(err, ErrRecoverySourceChanged) && !errors.Is(err, ErrRecoveryWorkerFenceLost) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return errors.Join(ErrGuidedSourceFinalizationRetry, publicErr)
+	}
+	return publicErr
 }
 
 func (coordinator *WorkerCoordinator) failPristineExecution(ctx context.Context, claim RecoveryWorkerClaim, cause error) error {

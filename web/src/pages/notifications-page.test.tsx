@@ -5,6 +5,8 @@ import { render as rtlRender, screen, waitFor, within, act, type RenderOptions }
 import { MemoryRouter } from "react-router-dom";
 import type { ReactElement } from "react";
 import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
+import { server } from "@/test/mocks/server";
 import {
   beginAuthTransitionBarrier,
   bumpAuthSessionGeneration,
@@ -2601,6 +2603,43 @@ describe("NotificationsPage", () => {
       const fallback = document.querySelector("[data-silence-focus-fallback]");
       expect(fallback).toContainElement(document.activeElement as HTMLElement);
     });
+  });
+
+  it("shows the admin's unread restore results apart from alert counts", async () => {
+    const planId = "c".repeat(32);
+    const jobId = "d".repeat(32);
+    server.use(http.get("/api/v1/recovery-jobs/notifications", () => HttpResponse.json({
+      code: 0,
+      message: "ok",
+      data: {
+        schema_version: 1,
+        unread_count: 1,
+        items: [{ job_id: jobId, plan_id: planId, outcome: "files_success", created_at: new Date().toISOString() }],
+      },
+    })));
+
+    render(<NotificationsPage />);
+
+    const card = await screen.findByRole("region", { name: "恢复结果" });
+    expect(await within(card).findByText("文件已恢复")).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "查看恢复结果：文件已恢复，作业 dddddddd" })).toBeInTheDocument();
+    // Unread alert totals stay the alert service's numbers; restore results never add to them.
+    await waitFor(() => expect(alertStatCard("待处理告警").value).toHaveTextContent(/^1$/));
+  });
+
+  it.each(["operator", "viewer"] as const)("never reads restore results for %s", async (role) => {
+    let calls = 0;
+    server.use(http.get("/api/v1/recovery-jobs/notifications", () => {
+      calls += 1;
+      return HttpResponse.json({ code: 0, message: "ok", data: { schema_version: 1, unread_count: 0, items: [] } });
+    }));
+    syncAuth({ token: "test-token", role });
+
+    render(<NotificationsPage />);
+
+    expect(await screen.findByText("共 2 条")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "恢复结果" })).not.toBeInTheDocument();
+    expect(calls).toBe(0);
   });
 
   it("does not restore silence focus for an identity that no longer owns the dialog", async () => {

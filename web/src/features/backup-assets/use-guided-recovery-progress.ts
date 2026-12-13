@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/context/auth-context.hooks";
 import { createBackupRecoveryApi, type RecoveryJob } from "@/lib/api/backup-recovery-api";
 import { ApiError, getAuthSessionGeneration } from "@/lib/api/core";
-import { createGuidedRecoveryApi, type GuidedDelivery } from "@/lib/api/guided-recovery-api";
+import { createGuidedRecoveryApi, type GuidedCheckResult, type GuidedDelivery } from "@/lib/api/guided-recovery-api";
 
 import { guidedProgressView, isGuidedOpaqueId, type GuidedRecoveryRoute } from "./guided-recovery-model";
 
@@ -14,6 +14,14 @@ export type GuidedProgressError = "forbidden" | "not_found" | "invalid_response"
  * `unconfirmed` means the request's effect is unknown until the next read. A confirmed cancel shows as the job.
  */
 export type GuidedCancelState = "idle" | "sending" | "conflict" | "forbidden" | "not_found" | "unconfirmed";
+
+/**
+ * The latest readiness recheck asked from this page. `done` carries the server's answer; `conflict` means the
+ * restore is not eligible; `unconfirmed` means no answer was confirmed. Never sent again on its own.
+ */
+export type GuidedRecheckState =
+  | { status: "idle" | "sending" | "conflict" | "forbidden" | "not_found" | "rate_limited" | "unconfirmed" }
+  | { status: "done"; result: GuidedCheckResult };
 
 export interface GuidedProgressState {
   /** Plan and session this view belongs to; a new one never shows the previous view. */
@@ -30,6 +38,7 @@ export interface GuidedProgressState {
   /** Browser time of the last successful read; while reads fail, the view shown is from this moment. */
   observedAt: number | null;
   cancel: GuidedCancelState;
+  recheck: GuidedRecheckState;
 }
 
 /**
@@ -79,7 +88,18 @@ function waitVisible(ms: number, signal: AbortSignal): Promise<void> {
 
 const initial = (scope: string, jobId: string | null): GuidedProgressState => ({
   scope, jobId, noJobYet: false, job: null, delivery: null, error: null, stopped: false, observedAt: null, cancel: "idle",
+  recheck: { status: "idle" },
 });
+
+function classifyRecheck(error: unknown): Exclude<GuidedRecheckState["status"], "done"> {
+  if (error instanceof ApiError) {
+    if (error.status === 409) return "conflict";
+    if (error.status === 401 || error.status === 403) return "forbidden";
+    if (error.status === 404) return "not_found";
+    if (error.status === 429) return "rate_limited";
+  }
+  return "unconfirmed";
+}
 
 function classifyCancel(error: unknown): GuidedCancelState {
   if (error instanceof ApiError) {
@@ -248,5 +268,28 @@ export function useGuidedRecoveryProgress(
     retry();
   }, [enabled, generation, planId, retry, scope, token]);
 
-  return { state, enabled, retry, cancel };
+  /**
+   * Asks the server once to check the started app's readiness again, then reads the job and delivery once so
+   * the persisted result replaces this answer. The restore's outcome is never changed by it.
+   */
+  const recheck = useCallback(async () => {
+    const before = stateRef.current;
+    const jobIdToCheck = before.job?.id ?? null;
+    if (!enabled || token === null || jobIdToCheck === null || before.scope !== scope ||
+      before.recheck.status === "sending") return;
+    const sameJob = (current: GuidedProgressState) => current.scope === scope && current.job?.id === jobIdToCheck;
+    setState((current) => (sameJob(current) ? { ...current, recheck: { status: "sending" } } : current));
+    let next: GuidedRecheckState;
+    try {
+      const product = await createGuidedRecoveryApi().recheck(token, jobIdToCheck);
+      next = product.status === "available" ? { status: "done", result: product.value } : { status: "unconfirmed" };
+    } catch (error) {
+      next = { status: classifyRecheck(error) };
+    }
+    if (!mountedRef.current || generation !== getAuthSessionGeneration()) return;
+    setState((current) => (sameJob(current) ? { ...current, recheck: next } : current));
+    if (next.status === "done") retry();
+  }, [enabled, generation, retry, scope, token]);
+
+  return { state, enabled, retry, cancel, recheck };
 }

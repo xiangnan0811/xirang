@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArchiveRestore, FolderTree, Gauge } from "lucide-react";
+import { ArchiveRestore, FolderTree, Gauge, History } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
@@ -27,6 +27,7 @@ import {
   type BackupAssetsPreferencesV1,
 } from "./backup-assets-preferences";
 import {
+  backupAssetsRestoreHref,
   defaultBackupAssetsRouteState,
   serializeBackupAssetsRoute,
   type BackupAssetsRouteState,
@@ -243,6 +244,17 @@ export function BackupAssetsWorkspace({
   );
   const canRecoverSelection = canRecoverRefs([...controller.state.selection.values()]);
   const canUseGuided = canRecoverPoint && selectedRepository?.providerKind === "rsync";
+  // Restore history is an admin read of their own restores; it keeps the exact point (and its task) as filters.
+  const historyPoint = processingRuntime?.token && !processingRuntime.authTransitioning &&
+    processingRuntime.role === "admin"
+    ? controller.selectedRecoveryPoint
+    : null;
+  const historyTaskId = historyPoint?.lineage.producingTaskId ?? controller.state.route.taskId;
+  const pointHistoryHref = historyPoint == null
+    ? null
+    : historyTaskId === undefined
+      ? serializeBackupAssetsRoute({ ...defaultBackupAssetsRouteState("recovery"), recoveryPointId: historyPoint.id })
+      : backupAssetsRestoreHref(historyTaskId, historyPoint.id);
   const openGuided = (selection: { entryIds?: readonly string[] }, trigger: HTMLElement | null) => {
     guidedTriggerRef.current = trigger;
     guidedDispatchRef.current = null;
@@ -752,6 +764,14 @@ export function BackupAssetsWorkspace({
               <ProcessingCoverageDialog runtime={processingRuntime} />
             </>
           ) : null}
+          {pointHistoryHref !== null ? (
+            <Button variant="ghost" size="sm" className="touch-target min-h-11 shrink-0 lg:min-h-8" asChild>
+              <Link to={pointHistoryHref}>
+                <History className="size-4 shrink-0" aria-hidden />
+                {t("recoveryHistory.pointHistory")}
+              </Link>
+            </Button>
+          ) : null}
           {controller.selectedRecoveryPoint?.producingNodeName ? (
             <span
               className="ml-auto hidden min-w-0 truncate px-2 text-xs text-muted-foreground sm:inline"
@@ -880,7 +900,7 @@ export function BackupAssetsWorkspace({
               <DialogDescription>{t("backupAssets.guided.formIntro")}</DialogDescription>
             </DialogHeader>
             {guidedDispatching ? null : <DialogCloseButton />}
-            <DialogBody className="min-h-0 overflow-auto">
+            <DialogBody className="flex min-h-0 flex-col overflow-auto px-0 py-0">
               <Suspense fallback={<LoadingState title={t("backupAssets.guided.formTitle")} rows={4} />}>
                 <LazyGuidedRecoveryForm
                   repositoryId={selectedRepository.id}

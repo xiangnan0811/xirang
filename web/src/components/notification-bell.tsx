@@ -5,6 +5,9 @@ import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { useAlertBell } from "@/hooks/use-alert-bell";
+import { useGuidedNoticeText, useGuidedRecoveryNotifications } from "@/hooks/use-guided-recovery-notifications";
+import { useAuth } from "@/context/auth-context.hooks";
+import { guidedRecoveryNotificationHref } from "@/lib/api/guided-recovery-notifications-api";
 import { getSeverityMeta } from "@/lib/status";
 import { formatRelativeTime } from "@/lib/date-utils";
 import {
@@ -25,14 +28,19 @@ export function NotificationBell({ token }: NotificationBellProps) {
   const locale = (i18n.language.startsWith("zh") ? "zh" : "en") as "zh" | "en";
   const navigate = useNavigate();
   const { unreadCount, recentAlerts, loading, fetchRecent } = useAlertBell(token);
+  const { role } = useAuth();
+  const recovery = useGuidedRecoveryNotifications(token, role);
+  const reloadRecovery = recovery.reload;
+  const noticeText = useGuidedNoticeText();
 
   const handleOpenChange = useCallback(
     (open: boolean) => {
       if (open) {
         void fetchRecent();
+        reloadRecovery();
       }
     },
-    [fetchRecent]
+    [fetchRecent, reloadRecovery]
   );
 
   const handleViewAll = useCallback(() => {
@@ -43,7 +51,7 @@ export function NotificationBell({ token }: NotificationBellProps) {
   const badgeCapped = unreadCount.total > 99;
   const countLabel = badgeCapped ? "99+" : String(unreadCount.total);
 
-  const ariaLabel = unreadCount.total > 0
+  const alertLabel = unreadCount.total > 0
     ? t(badgeCapped ? 'notificationBell.labelWithCappedCountSeverity' : 'notificationBell.labelWithCountSeverity', {
         badge: countLabel,
         count: unreadCount.total,
@@ -51,6 +59,10 @@ export function NotificationBell({ token }: NotificationBellProps) {
         warning: unreadCount.warning,
       })
     : t('notificationBell.label');
+  // Restore results are counted apart from alerts so the alert badge and severity totals keep their meaning.
+  const ariaLabel = recovery.unreadCount > 0
+    ? alertLabel + t('guidedNotifications.bellSuffix', { count: recovery.unreadCount })
+    : alertLabel;
 
   return (
     <DropdownMenu onOpenChange={handleOpenChange}>
@@ -67,9 +79,15 @@ export function NotificationBell({ token }: NotificationBellProps) {
               {countLabel}
             </span>
           ) : null}
+          {recovery.unreadCount > 0 ? (
+            <span
+              data-testid="guided-recovery-unread-dot"
+              className="absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full border-2 border-background bg-primary"
+            />
+          ) : null}
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-80">
+      <DropdownMenuContent align="end" className="w-80 max-w-[calc(100vw-1rem)]">
         <div className="flex items-center justify-between px-2 py-1.5">
           <DropdownMenuLabel className="p-0 text-sm font-semibold">{t('notificationBell.label')}</DropdownMenuLabel>
           <div className="flex items-center gap-1.5">
@@ -86,6 +104,51 @@ export function NotificationBell({ token }: NotificationBellProps) {
           </div>
         </div>
         <DropdownMenuSeparator />
+
+        {recovery.status === "error" || recovery.items.length > 0 ? (
+          <>
+            <DropdownMenuLabel className="px-3 pb-0.5 pt-1.5 text-micro font-medium uppercase tracking-wide text-muted-foreground">
+              {t('guidedNotifications.title')}
+            </DropdownMenuLabel>
+            {recovery.status === "error" ? (
+              <DropdownMenuItem
+                className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs"
+                aria-label={t('guidedNotifications.retry')}
+                onSelect={(event) => {
+                  event.preventDefault();
+                  reloadRecovery();
+                }}
+              >
+                <span className="text-warning">{t('guidedNotifications.loadFailed')}</span>
+                <span className="shrink-0 text-primary">{t('common.retry')}</span>
+              </DropdownMenuItem>
+            ) : (
+              <div className="max-h-48 overflow-y-auto">
+                {recovery.items.map((item) => {
+                  const text = noticeText(item);
+                  return (
+                    <DropdownMenuItem
+                      key={item.jobId}
+                      className="flex cursor-pointer items-center gap-2 px-3 py-2"
+                      aria-label={t('guidedNotifications.openLabel', text)}
+                      onSelect={() => {
+                        void recovery.markRead(item.jobId);
+                        navigate(guidedRecoveryNotificationHref(item));
+                      }}
+                    >
+                      <Badge tone={text.tone} className="h-5 min-w-0 shrink px-1.5 text-micro">
+                        <span className="truncate">{text.outcome}</span>
+                      </Badge>
+                      <span className="shrink-0 font-mono text-micro text-muted-foreground">{text.job}</span>
+                      <span className="ml-auto shrink-0 text-micro text-muted-foreground">{text.time}</span>
+                    </DropdownMenuItem>
+                  );
+                })}
+              </div>
+            )}
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
 
         {loading ? (
           <div className="px-3 py-6 text-center text-xs text-muted-foreground">

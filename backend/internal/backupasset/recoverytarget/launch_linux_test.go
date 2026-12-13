@@ -175,8 +175,11 @@ func TestLaunchOneEffectAndNestedProject(t *testing.T) {
 				t.Fatal("private manifest settings were not mapped correctly")
 			}
 			encoded, err := json.Marshal(res)
-			if err != nil || bytes.Contains(encoded, []byte("a-private-value")) || bytes.Contains(encoded, []byte(project)) {
-				t.Fatal("response disclosed private manifest settings or paths")
+			if err != nil || bytes.Contains(encoded, []byte("a-private-value")) {
+				t.Fatal("response disclosed private manifest settings")
+			}
+			if res.Launch.ServiceMetadata == nil || res.Launch.ServiceMetadata.Image != "louislam/uptime-kuma:1" || len(res.Launch.ServiceMetadata.Mounts) != 1 || res.Launch.ServiceMetadata.Mounts[0].Source != "data" {
+				t.Fatal("response did not retain authenticated service metadata")
 			}
 		})
 	}

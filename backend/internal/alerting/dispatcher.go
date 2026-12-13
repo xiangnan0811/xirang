@@ -671,7 +671,7 @@ func (d *Dispatcher) prepareDeliveryDecision(alert *model.Alert) (string, error)
 		return model.AlertDeliveryDecisionDirect, nil
 	}
 
-	if d.EscalationResolver != nil {
+	if d.EscalationResolver != nil && !strings.HasPrefix(alert.ErrorCode, GuidedRecoveryNotificationPrefix) {
 		summary, err := d.EscalationResolver(*alert)
 		if err != nil {
 			// A resolver outage is not a no-channel decision. Leave pending so
@@ -712,27 +712,37 @@ func (d *Dispatcher) prepareDeliveryDecision(alert *model.Alert) (string, error)
 		openCount = 1
 	}
 	now := time.Now()
-	var node model.Node
-	if alert.NodeID != 0 {
-		if err := d.DB.First(&node, alert.NodeID).Error; err != nil {
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return "", err
-			}
-			logger.Module("alerting").Info().
-				Uint("alert_id", alert.ID).
-				Uint("node_id", alert.NodeID).
-				Msg("dispatch: 节点已删除，使用空 tags 继续")
-		}
-	}
-
 	// 静默检查：若告警命中活跃静默规则，跳过所有通道投递。 A missing
 	// historical silence table is treated as no active silences for compatibility
 	silences, silenceErr := d.ActiveSilences(now)
 	if silenceErr != nil && !isMissingSilenceTableError(silenceErr) {
 		return "", silenceErr
 	}
+	routingAlert := *alert
+	privateNotice := strings.HasPrefix(alert.ErrorCode, GuidedRecoveryNotificationPrefix)
+	if privateNotice && len(silences) > 0 {
+		nodeID, err := d.guidedRecoverySilenceNode(alert.ErrorCode)
+		if err != nil {
+			return "", err
+		}
+		routingAlert.NodeID = nodeID
+		routingAlert.ErrorCode = "XR-GUIDED-NOTICE"
+	}
+	var node model.Node
+	if routingAlert.NodeID != 0 {
+		if err := d.DB.First(&node, routingAlert.NodeID).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return "", err
+			}
+			event := logger.Module("alerting").Info().Uint("alert_id", alert.ID)
+			if !privateNotice {
+				event.Uint("node_id", routingAlert.NodeID)
+			}
+			event.Msg("dispatch: 节点已删除，使用空 tags 继续")
+		}
+	}
 	if len(silences) > 0 {
-		if matched := MatchSilence(*alert, node, silences, now); matched != nil {
+		if matched := MatchSilence(routingAlert, node, silences, now); matched != nil {
 			if err := d.commitDeliveryDecision(alert, model.AlertDeliveryDecisionSuppressed, model.AlertDeliveryReasonSilence, nil); err != nil {
 				return "", err
 			}
@@ -743,7 +753,11 @@ func (d *Dispatcher) prepareDeliveryDecision(alert *model.Alert) (string, error)
 			return model.AlertDeliveryDecisionSuppressed, nil
 		}
 	}
-	key := GroupKey(alert.ErrorCode, alert.NodeID, splitNodeTags(node.Tags))
+	groupTags := node.Tags
+	if privateNotice {
+		groupTags = ""
+	}
+	key := GroupKey(alert.ErrorCode, alert.NodeID, splitNodeTags(groupTags))
 	if !GetSharedGrouping().ShouldSend(key, alert.ID) {
 		if err := d.commitDeliveryDecision(alert, model.AlertDeliveryDecisionSuppressed, model.AlertDeliveryReasonGrouping, nil); err != nil {
 			return "", err
@@ -1118,6 +1132,9 @@ func (d *Dispatcher) send(channel model.Integration, alert model.Alert) error {
 		ErrorCode:  alert.ErrorCode,
 		Message:    alert.Message,
 		Triggered:  alert.TriggeredAt,
+	}
+	if strings.HasPrefix(alert.ErrorCode, GuidedRecoveryNotificationPrefix) {
+		body = payload{Title: "息壤通知", Severity: "warning", Status: "notice", Message: guidedRecoveryNoticeText, Triggered: time.Now().UTC()}
 	}
 	return sender.Send(getHTTPClient(channel.ProxyURL), channel.Endpoint, channel.Secret, body)
 }

@@ -17,6 +17,7 @@ import {
   type GuidedPlanTarget,
   type GuidedStartReceipt,
 } from "@/lib/api/guided-recovery-api";
+import { createGuidedLaunchPreviewApi, type GuidedLaunchPreview } from "@/lib/api/guided-launch-preview-api";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 
 import {
@@ -85,9 +86,64 @@ export function useGuidedLaunchOptions(source: GuidedRecoverySource, enabled: bo
 
 /**
  * `scanning`: plan creation is waiting for the selection's malware scan; it continues on its own until the server
- * answers with a plan, a terminal outcome or an error, or the owner cancels.
+ * answers with a plan, a terminal outcome or an error, or the owner cancels. `previewing`: reading what the target
+ * reports about starting the application; read-only.
  */
-export type GuidedStartStep = "planning" | "scanning" | "checking" | "verifying" | "starting";
+export type GuidedStartStep = "planning" | "scanning" | "checking" | "previewing" | "verifying" | "starting";
+
+/** How the restore finishes: files only, or files then the application started by the chosen manager. */
+export type GuidedFinish = "files" | "engine" | "compose";
+
+/**
+ * `skipped`: the selection cannot be started automatically, so nothing was asked. `not_checked`: whether it can be
+ * started could not be read, so nothing was asked either. `unknown`: the preview failed or was unusable; nothing is
+ * inferred from it and starting is not offered until a retry succeeds.
+ */
+export type GuidedPreviewLoad =
+  | { status: "skipped" }
+  | { status: "not_checked" }
+  | { status: "loading" }
+  | { status: "ready"; preview: GuidedLaunchPreview }
+  | { status: "unknown" };
+
+/** The checked, not yet authorized request the owner confirms. Nothing has been written to the target. */
+export interface GuidedReview {
+  planId: string;
+  /** Exact items and bytes the checked plan writes. */
+  estimatedItems: number;
+  estimatedBytes: number;
+  /**
+   * Local epoch ms until which this check holds, from the server's own check window (so independent of clock skew);
+   * null when the server did not report one.
+   */
+  validUntil: number | null;
+  preview: GuidedPreviewLoad;
+}
+
+/**
+ * What the owner may choose. A confirmed port conflict allows no start at all (resolve it and check again, or
+ * restore files). Compose needs the preview to have found it. An unknown preview (only read for a launchable
+ * source) still allows the existing Engine start as an explicit, flagged choice; no preview at all allows files only.
+ */
+export function guidedFinishOptions(review: GuidedReview): GuidedFinish[] {
+  const { preview } = review;
+  switch (preview.status) {
+    case "ready":
+      if (preview.preview.portsAvailable === false) return ["files"];
+      return preview.preview.composeAvailable ? ["compose", "engine", "files"] : ["engine", "files"];
+    case "unknown":
+    case "loading":
+      return ["engine", "files"];
+    case "skipped":
+    case "not_checked":
+      return ["files"];
+  }
+}
+
+/** Compose where confirmed, else Engine on a clean preview; anything uncertain defaults to files only. */
+export function guidedDefaultFinish(review: GuidedReview): GuidedFinish {
+  return review.preview.status === "ready" ? guidedFinishOptions(review)[0]! : "files";
+}
 
 export type GuidedStartError =
   | "forbidden"
@@ -105,8 +161,11 @@ export type GuidedStartError =
 
 export type GuidedStartState =
   | { status: "idle" }
-  | { status: "running"; step: GuidedStartStep }
+  /** `review`/`finish`: the confirmed summary while that confirmation is being verified and sent. */
+  | { status: "running"; step: GuidedStartStep; review?: GuidedReview; finish?: GuidedFinish }
   | { status: "blocked"; reasons: GuidedBlockReason[] }
+  /** Checked and waiting for the owner's explicit choice; `expired` once the check window has passed. */
+  | { status: "review"; review: GuidedReview; expired: boolean }
   /** `retryInSeconds` (rate limited only): Start stays unavailable until it passes, then the state returns to idle. */
   | { status: "error"; error: GuidedStartError; retryInSeconds?: number }
   /**
@@ -148,7 +207,16 @@ export interface GuidedStartRequest {
   source: GuidedRecoverySource;
   targetNodeId: number;
   target: GuidedStartTarget;
-  startAfterRestore: boolean;
+  /** What the source's launch options said; only `supported` reads the launch preview. */
+  launch: "supported" | "unsupported" | "unknown";
+}
+
+/** What the review binds: the exact checked plan revision and preflight, and the destination leaf to send. */
+interface PendingConfirmation {
+  planId: string;
+  planRevision: string;
+  preflightId: string;
+  destination: string;
 }
 
 interface PlanCache {
@@ -240,12 +308,33 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 
 const newKey = (prefix: string) => `${prefix}-${generateRecoveryGrantSecret()}`;
 
+/** Longest single timer the browser honours. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** Never throws: any failure or unusable answer is `unknown`. */
+async function loadLaunchPreview(token: string, planId: string, signal: AbortSignal): Promise<GuidedPreviewLoad> {
+  try {
+    const product = await createGuidedLaunchPreviewApi().getLaunchPreview(token, planId, signal);
+    return product.status === "available" ? { status: "ready", preview: product.value } : { status: "unknown" };
+  } catch {
+    return { status: "unknown" };
+  }
+}
+
+/** The server's check window applied to the local receipt time; null without a usable window. */
+function reviewValidUntil(preflight: RecoveryPreflight, receivedAt: number): number | null {
+  if (preflight.observedAt === null || preflight.expiresAt === null) return null;
+  const span = Date.parse(preflight.expiresAt) - Date.parse(preflight.observedAt);
+  return Number.isFinite(span) && span > 0 ? receivedAt + span : null;
+}
+
 /**
- * One explicit Start: create (or idempotently replay) the exact isolated plan, run the existing preflight,
- * bind the intent, ask for one intent-bound proof, then Start with that same request and key. While the
- * selection is still being scanned, plan creation is repeated with the identical request and key until the
- * plan exists. Nothing else mutating is retried; an uncertain Start is only ever resolved by reading the
- * plan's guided job.
+ * Two explicit steps. `check`: create (or idempotently replay) the exact isolated plan, run the existing preflight
+ * and, for a launchable source, read the target's launch preview; it stops at `review` without writing anything.
+ * `confirm`: with the owner's explicit finish, bind the intent, ask for one intent-bound proof, then Start with that
+ * same request and key. While the selection is still being scanned, plan creation is repeated with the identical
+ * request and key until the plan exists. Nothing else mutating is retried; an uncertain Start is only ever resolved
+ * by reading the plan's guided job.
  */
 export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: GuidedStartRouting) {
   const { token, role, totpEnabled, authTransitioning, ensureStepUpProof } = useAuth();
@@ -253,12 +342,13 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
   const runRef = useRef<{ id: number; controller: AbortController } | null>(null);
   const runIdRef = useRef(0);
   const planCacheRef = useRef<PlanCache | null>(null);
+  const pendingRef = useRef<PendingConfirmation | null>(null);
   const routingRef = useRef(routing);
   useEffect(() => {
     routingRef.current = routing;
   });
 
-  // A different source or session never inherits a run, a cached plan or an outcome.
+  // A different source or session never inherits a run, a cached plan, a review or an outcome.
   const identity = JSON.stringify([guidedSourceKey(source), token, getAuthSessionGeneration()]);
   const [seenIdentity, setSeenIdentity] = useState(identity);
   if (seenIdentity !== identity) {
@@ -270,6 +360,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     runRef.current?.controller.abort();
     runRef.current = null;
     planCacheRef.current = null;
+    pendingRef.current = null;
   }, [identity]);
 
   // A rate-limited request re-enables Start only once the wait has passed; nothing is resent automatically.
@@ -281,6 +372,17 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     }, state.retryInSeconds * 1000);
     return () => window.clearTimeout(timer);
   }, [state]);
+
+  // A review stops being confirmable once its check window passes; the owner checks again.
+  const reviewPlanId = state.status === "review" && !state.expired ? state.review.planId : null;
+  const reviewValidUntilMs = state.status === "review" ? state.review.validUntil : null;
+  useEffect(() => {
+    if (reviewPlanId === null || reviewValidUntilMs === null) return;
+    const timer = window.setTimeout(() => setState((current) => (
+      current.status === "review" && current.review.planId === reviewPlanId ? { ...current, expired: true } : current
+    )), Math.min(MAX_TIMER_MS, Math.max(0, reviewValidUntilMs - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [reviewPlanId, reviewValidUntilMs]);
 
   const accept = useCallback((route: { planId: string; jobId: string }) => {
     planCacheRef.current = null;
@@ -315,34 +417,48 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     routingRef.current.onRouteChange({ planId, jobId: null });
   }, [accept, token]);
 
-  /** `returnFocus` (captured by the owner before Start disables its controls) is where the verification prompt returns focus. */
-  const start = useCallback(async (request: GuidedStartRequest, returnFocus?: HTMLElement) => {
-    if (runRef.current !== null) return;
+  /**
+   * Opens one sensitive run, or reports why it cannot. `live` turns false once the run is superseded or aborted,
+   * or the step-up session changes.
+   */
+  const openRun = useCallback(() => {
     if (token === null || role !== "admin") {
       setState({ status: "error", error: "forbidden" });
-      return;
+      return null;
     }
     const runtime = backupSensitiveRuntime(token, totpEnabled, authTransitioning);
     const denial = backupSensitiveBlock(runtime);
     if (denial) {
       setState({ status: "error", error: denial });
-      return;
+      return null;
     }
     let generation: number;
     try {
       generation = beginBackupSensitiveAction(runtime);
     } catch (error) {
       setState({ status: "error", error: classify(error) });
-      return;
+      return null;
     }
     const controller = new AbortController();
     const id = ++runIdRef.current;
     runRef.current = { id, controller };
     const { signal } = controller;
     const live = () => !signal.aborted && runIdRef.current === id && backupSensitiveCurrent(generation);
+    const close = () => {
+      if (runRef.current?.id === id) runRef.current = null;
+    };
+    return { token, generation, signal, live, close };
+  }, [authTransitioning, role, token, totpEnabled]);
+
+  /** Read-only up to the review: plans, preflights and previews; never authorizes or starts anything. */
+  const check = useCallback(async (request: GuidedStartRequest) => {
+    if (runRef.current !== null) return;
+    pendingRef.current = null;
+    const run = openRun();
+    if (run === null) return;
+    const { token: runToken, signal, live } = run;
     const guided = createGuidedRecoveryApi();
     const recovery = createBackupRecoveryApi();
-    let startSent = false;
 
     try {
       setState({ status: "running", step: "planning" });
@@ -378,7 +494,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
             signal,
           };
           let delaySeconds = 0;
-          let created = await guided.createPlan(token, planInput);
+          let created = await guided.createPlan(runToken, planInput);
           while (created.status === "scan_pending") {
             if (!live()) return;
             delaySeconds = Math.min(SCAN_POLL_MAX_SECONDS,
@@ -386,7 +502,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
             setState({ status: "running", step: "scanning" });
             await pause(delaySeconds * 1000, signal);
             if (!live()) return;
-            created = await guided.createPlan(token, planInput);
+            created = await guided.createPlan(runToken, planInput);
           }
           if (!live()) return;
           if (created.status !== "available") {
@@ -402,7 +518,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         plan = checked;
         setState({ status: "running", step: "checking" });
         try {
-          const product = await recovery.preflight(token, { planId: checked.id, expectedRevision: checked.revision, signal });
+          const product = await recovery.preflight(runToken, { planId: checked.id, expectedRevision: checked.revision, signal });
           if (!live()) return;
           if (product.status !== "available" || product.value.planId !== checked.id) {
             planCacheRef.current = null;
@@ -420,6 +536,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         }
       }
       if (plan === null || preflight === null) throw new ApiError(409, "guided plan changed");
+      const receivedAt = Date.now();
 
       const block = guidedPreflightBlock(preflight);
       if (block !== null) {
@@ -428,16 +545,98 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       }
       planCacheRef.current = { ...cache, plan: { ...plan, revision: preflight.planRevision! } };
 
-      setState({ status: "running", step: "verifying" });
-      const intentInput: GuidedIntentInput = {
+      let preview: GuidedPreviewLoad = { status: request.launch === "unknown" ? "not_checked" : "skipped" };
+      if (request.launch === "supported") {
+        setState({ status: "running", step: "previewing" });
+        preview = await loadLaunchPreview(runToken, plan.id, signal);
+        if (!live()) return;
+      }
+      pendingRef.current = {
         planId: plan.id,
-        expectedPlanRevision: preflight.planRevision!,
+        planRevision: preflight.planRevision!,
         preflightId: preflight.preflightId!,
         destination,
-        startAfterRestore: request.startAfterRestore,
+      };
+      setState({
+        status: "review",
+        expired: false,
+        review: {
+          planId: plan.id,
+          estimatedItems: preflight.impact.estimatedItems,
+          estimatedBytes: preflight.impact.estimatedBytes,
+          validUntil: reviewValidUntil(preflight, receivedAt),
+          preview,
+        },
+      });
+    } catch (error) {
+      if (!live()) return;
+      // A 429 comes from the shared router limiter before any handler runs: keep the plan key so a retry
+      // resumes the same pending scan.
+      const rateLimited = error instanceof ApiError && error.status === 429;
+      if (!rateLimited && !isAmbiguous(error)) planCacheRef.current = null;
+      setState(errorState(error));
+    } finally {
+      run.close();
+    }
+  }, [openRun]);
+
+  /** Re-reads an unknown launch preview for the current review. Read-only. */
+  const retryPreview = useCallback(async () => {
+    if (state.status !== "review" || state.expired || state.review.preview.status !== "unknown" ||
+      runRef.current !== null || token === null) return;
+    const { planId } = state.review;
+    const controller = new AbortController();
+    const id = ++runIdRef.current;
+    runRef.current = { id, controller };
+    const generation = getAuthSessionGeneration();
+    const showPreview = (preview: GuidedPreviewLoad) => setState((current) => (
+      current.status === "review" && current.review.planId === planId
+        ? { ...current, review: { ...current.review, preview } }
+        : current
+    ));
+    try {
+      showPreview({ status: "loading" });
+      const preview = await loadLaunchPreview(token, planId, controller.signal);
+      if (!controller.signal.aborted && runIdRef.current === id && generation === getAuthSessionGeneration()) {
+        showPreview(preview);
+      }
+    } finally {
+      if (runRef.current?.id === id) runRef.current = null;
+    }
+  }, [state, token]);
+
+  /**
+   * Sends the reviewed request with the owner's explicit finish. Starting needs a ready preview and Compose needs
+   * that preview to have found it; an expired review must be checked again.
+   */
+  const confirm = useCallback(async (finish: GuidedFinish, returnFocus?: HTMLElement) => {
+    if (runRef.current !== null || state.status !== "review" || state.expired) return;
+    const { review } = state;
+    const pending = pendingRef.current;
+    if (pending === null || pending.planId !== review.planId || !guidedFinishOptions(review).includes(finish)) return;
+    if (review.validUntil !== null && Date.now() >= review.validUntil) {
+      setState({ ...state, expired: true });
+      return;
+    }
+    const run = openRun();
+    if (run === null) return;
+    pendingRef.current = null;
+    const { token: runToken, generation, signal, live } = run;
+    const guided = createGuidedRecoveryApi();
+    let startSent = false;
+
+    try {
+      setState({ status: "running", step: "verifying", review, finish });
+      const intentInput: GuidedIntentInput = {
+        planId: pending.planId,
+        expectedPlanRevision: pending.planRevision,
+        preflightId: pending.preflightId,
+        destination: pending.destination,
+        startAfterRestore: finish !== "files",
+        ...(finish === "files" ? {} : { management: finish }),
         idempotencyKey: newKey("guided-start"),
       };
-      const intent = await guided.requestIntent(token, { ...intentInput, signal });
+      const intent = await guided.requestIntent(runToken, { ...intentInput, signal });
       if (!live()) return;
       if (intent.status !== "available") {
         setState({ status: "error", error: "invalid_response" });
@@ -459,22 +658,22 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       if (!live()) return;
 
       // The owner persists the opaque plan handle first; if it cannot, nothing is sent.
-      const sessionExpiryReturn = routingRef.current.onBeforeDispatch?.(plan.id);
-      setState({ status: "running", step: "starting" });
+      const sessionExpiryReturn = routingRef.current.onBeforeDispatch?.(pending.planId);
+      setState({ status: "running", step: "starting", review, finish });
       startSent = true;
       // Unsignalled on purpose: once sent, letting the request finish keeps its outcome knowable, even when
       // the owner unmounts meanwhile.
       let receipt: RecoveryProduct<GuidedStartReceipt> | null = null;
       let startError: unknown = null;
       try {
-        receipt = await guided.start(token, {
+        receipt = await guided.start(runToken, {
           ...intentInput, proof, ...(sessionExpiryReturn ? { sessionExpiryReturn } : {}),
         });
       } catch (error) {
         startError = error;
       }
       if (receipt?.status !== "available" && startError !== null && startDefinitelyRejected(startError)) {
-        routingRef.current.onDispatchRejected?.(plan.id);
+        routingRef.current.onDispatchRejected?.(pending.planId);
         if (live()) setState(errorState(startError));
         return;
       }
@@ -484,19 +683,17 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         accept({ planId: receipt.value.planId, jobId: receipt.value.jobId });
         return;
       }
-      if (live()) await lookUp(plan.id, live, signal);
-      else routingRef.current.onRouteChange({ planId: plan.id, jobId: null });
+      if (live()) await lookUp(pending.planId, live, signal);
+      else routingRef.current.onRouteChange({ planId: pending.planId, jobId: null });
     } catch (error) {
       if (!live()) return;
-      // A 429 comes from the shared router limiter before any handler runs: keep the plan key so a retry
-      // resumes the same pending scan.
       const rateLimited = error instanceof ApiError && error.status === 429;
       if (!startSent && !rateLimited && !isAmbiguous(error)) planCacheRef.current = null;
       setState(errorState(error));
     } finally {
-      if (runRef.current?.id === id) runRef.current = null;
+      run.close();
     }
-  }, [accept, authTransitioning, ensureStepUpProof, lookUp, role, token, totpEnabled]);
+  }, [accept, ensureStepUpProof, lookUp, openRun, state]);
 
   /** Re-reads the guided job for an uncertain Start. Never resends Start. */
   const checkOutcome = useCallback(async () => {
@@ -513,6 +710,18 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     }
   }, [lookUp, state]);
 
+  /** Leaves an unconfirmed review to change the request; stops only its read-only preview retry. Nothing was sent. */
+  const edit = useCallback(() => {
+    if (state.status !== "review") return;
+    if (runRef.current !== null) {
+      runIdRef.current += 1;
+      runRef.current.controller.abort();
+      runRef.current = null;
+    }
+    pendingRef.current = null;
+    setState({ status: "idle" });
+  }, [state.status]);
+
   /** Clears a settled message after the user edits the request; never interrupts a run or a rate-limit wait. */
   const dismiss = useCallback(() => {
     if (runRef.current !== null) return;
@@ -524,5 +733,5 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     ));
   }, []);
 
-  return { state, start, checkOutcome, dismiss };
+  return { state, check, confirm, retryPreview, edit, checkOutcome, dismiss };
 }

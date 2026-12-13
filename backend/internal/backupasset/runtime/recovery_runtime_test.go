@@ -5329,6 +5329,12 @@ func TestManagedRecoveryWorkerReusesAndStopsTakeoverTimer(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Recovery worker did not allocate its takeover timer")
 	}
+	// Startup checks the durable queue independently of the first wake.
+	select {
+	case <-coordinator.claims:
+	case <-time.After(time.Second):
+		t.Fatal("Recovery worker did not check the durable queue on startup")
+	}
 	for index := 0; index < 3; index++ {
 		if !worker.TryWake(strings.Repeat(string(rune('a'+index)), 32)) {
 			t.Fatalf("Recovery worker rejected wake %d", index)

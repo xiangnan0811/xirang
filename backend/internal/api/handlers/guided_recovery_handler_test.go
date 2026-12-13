@@ -22,28 +22,55 @@ import (
 )
 
 type guidedHandlerFake struct {
-	resolved     []string
-	resolveCalls int
-	detectCalls  int
-	launchCalls  int
-	intentCalls  int
-	startCalls   int
-	lookupCalls  int
-	lookupFound  bool
-	lookupErr    error
-	launchErr    error
-	readCalls    int
-	scope        catalog.AuthorizationScope
-	actor        content.DeliveryActor
-	session      content.DeliverySession
-	selection    []string
-	detection    backupruntime.GuidedRecoveryLaunchDetection
-	launchDigest string
-	lastRequest  recovery.GuidedStartRequest
-	startResult  recovery.GuidedStartResult
-	jobID        *string
-	delivery     backupruntime.GuidedRecoveryDeliveryView
-	err          error
+	resolved      []string
+	resolveCalls  int
+	detectCalls   int
+	launchCalls   int
+	intentCalls   int
+	startCalls    int
+	lookupCalls   int
+	lookupFound   bool
+	lookupErr     error
+	launchErr     error
+	readCalls     int
+	scope         catalog.AuthorizationScope
+	actor         content.DeliveryActor
+	session       content.DeliverySession
+	selection     []string
+	detection     backupruntime.GuidedRecoveryLaunchDetection
+	launchDigest  string
+	lastRequest   recovery.GuidedStartRequest
+	startResult   recovery.GuidedStartResult
+	jobID         *string
+	delivery      backupruntime.GuidedRecoveryDeliveryView
+	err           error
+	historyCalls  int
+	historyOwner  uint
+	historyFilter backupruntime.GuidedJobFilter
+	probeCalls    int
+	probeOwner    uint
+	probeID       string
+}
+
+func (f *guidedHandlerFake) RecheckGuidedRecovery(_ context.Context, owner uint, id string) (backupruntime.GuidedRecoveryCheckView, error) {
+	f.probeCalls++
+	f.probeOwner, f.probeID = owner, id
+	return backupruntime.GuidedRecoveryCheckView{SchemaVersion: 1, CheckedAt: time.Now().UTC(), Status: "ready"}, f.err
+}
+
+func (f *guidedHandlerFake) PreviewGuidedLaunch(_ context.Context, actor content.DeliveryActor, session content.DeliverySession, id string) (backupruntime.GuidedLaunchPreviewView, error) {
+	f.probeCalls++
+	f.probeOwner, f.probeID = actor.UserID, id
+	if actor.UserID != session.UserID {
+		return backupruntime.GuidedLaunchPreviewView{}, backupasset.ErrForbidden
+	}
+	return backupruntime.GuidedLaunchPreviewView{SchemaVersion: 1, ComposeAvailable: true}, f.err
+}
+
+func (f *guidedHandlerFake) ListGuidedJobs(_ context.Context, owner uint, filter backupruntime.GuidedJobFilter) (backupruntime.GuidedJobList, error) {
+	f.historyCalls++
+	f.historyOwner, f.historyFilter = owner, filter
+	return backupruntime.GuidedJobList{SchemaVersion: 1, Items: []backupruntime.GuidedJobSummary{}}, f.err
 }
 
 func (f *guidedHandlerFake) ResolveGuidedWholePointEntryIDs(_ context.Context, scope catalog.AuthorizationScope, _, _, _ string) ([]string, error) {
@@ -124,6 +151,9 @@ func guidedHandlerRouter(service *guidedHandlerFake, operations interface {
 	router.POST("/api/v1/recovery-plans/:id/guided-start", handler.GuidedStart)
 	router.GET("/api/v1/recovery-plans/:id/guided-job", handler.GuidedJob)
 	router.GET("/api/v1/recovery-jobs/:id/delivery", handler.Delivery)
+	router.GET("/api/v1/recovery-jobs", handler.ListJobs)
+	router.POST("/api/v1/recovery-jobs/:id/recheck", handler.Recheck)
+	router.POST("/api/v1/recovery-plans/:id/launch-preview", handler.LaunchPreview)
 	return router
 }
 
@@ -434,6 +464,13 @@ func TestGuidedReadsAreScopedAndSanitizeUnknownValues(t *testing.T) {
 	response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"failure_code":"execution_timeout"`) {
 		t.Fatalf("timeout status=%d body=%s", response.Code, response.Body.String())
+	}
+	for _, code := range []string{"readiness_timeout", "readiness_failed"} {
+		service.delivery.FailureCode = code
+		response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"failure_code":"`+code+`"`) {
+			t.Fatalf("readiness failure %s status=%d body=%s", code, response.Code, response.Body.String())
+		}
 	}
 	service.delivery.FailureCode = "FAKE_INTERNAL_FAILURE_FOR_TEST_ONLY"
 	response = guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)

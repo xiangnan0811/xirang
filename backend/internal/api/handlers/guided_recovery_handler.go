@@ -76,12 +76,24 @@ type guidedRecoveryCreatePayload struct {
 	AbsoluteDestination string `json:"absolute_destination,omitempty"`
 }
 
+type guidedRecoveryManagement string
+
+func (management *guidedRecoveryManagement) UnmarshalJSON(data []byte) error {
+	var value *string
+	if err := json.Unmarshal(data, &value); err != nil || value == nil {
+		return errors.New("invalid management")
+	}
+	*management = guidedRecoveryManagement(*value)
+	return nil
+}
+
 type guidedRecoveryStartPayload struct {
-	SchemaVersion        int    `json:"schema_version" binding:"required" minimum:"1" maximum:"1"`
-	ExpectedPlanRevision string `json:"expected_plan_revision" binding:"required"`
-	PreflightID          string `json:"preflight_id" binding:"required"`
-	Destination          string `json:"destination" binding:"required"`
-	StartAfterRestore    *bool  `json:"start_after_restore" binding:"required"`
+	SchemaVersion        int                      `json:"schema_version" binding:"required" minimum:"1" maximum:"1"`
+	ExpectedPlanRevision string                   `json:"expected_plan_revision" binding:"required"`
+	PreflightID          string                   `json:"preflight_id" binding:"required"`
+	Destination          string                   `json:"destination" binding:"required"`
+	StartAfterRestore    *bool                    `json:"start_after_restore" binding:"required"`
+	Management           guidedRecoveryManagement `json:"management,omitempty" enums:"engine,compose" swaggertype:"string"`
 }
 
 type guidedRecoveryLaunchOptionsResponse struct {
@@ -391,14 +403,14 @@ func (handler *GuidedRecoveryHandler) startRequest(c *gin.Context, template stri
 		return recovery.GuidedStartRequest{}, false
 	}
 	revision, revisionOK := backupRecoveryAuthorizationRevision(payload.ExpectedPlanRevision)
-	if payload.SchemaVersion != 1 || !revisionOK || !backupRecoveryAuthorizationOpaqueID(payload.PreflightID) || payload.StartAfterRestore == nil || !recovery.ValidGuidedRecoveryDestination(payload.Destination) {
+	if payload.SchemaVersion != 1 || !revisionOK || !backupRecoveryAuthorizationOpaqueID(payload.PreflightID) || payload.StartAfterRestore == nil || !recovery.ValidGuidedRecoveryDestination(payload.Destination) || (payload.Management != "" && payload.Management != "engine" && payload.Management != "compose") {
 		respondBadRequest(c, "请求参数不合法")
 		return recovery.GuidedStartRequest{}, false
 	}
 	request := recovery.GuidedStartRequest{
 		RequesterID: authority.actor.UserID, JWTManager: handler.jwtManager, PlanID: planID,
 		Session:              recovery.RecoveryAuthorizationSession{JTI: authority.session.JTI, UserID: authority.session.UserID, Role: authority.session.Role, TokenVersion: authority.session.TokenVersion, ExpiresAt: authority.session.ExpiresAt},
-		ExpectedPlanRevision: revision, PreflightID: payload.PreflightID, IdempotencyKey: key, Destination: payload.Destination,
+		ExpectedPlanRevision: revision, PreflightID: payload.PreflightID, IdempotencyKey: key, Destination: payload.Destination, Management: string(payload.Management),
 	}
 	*startAfterRestore = *payload.StartAfterRestore
 	return request, true
@@ -641,7 +653,7 @@ func guidedRecoveryDeliveryPhase(phase string) bool {
 
 func guidedRecoveryFailure(code string) bool {
 	switch code {
-	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space", "execution_timeout":
+	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space", "execution_timeout", "readiness_timeout", "readiness_failed":
 		return true
 	}
 	return false

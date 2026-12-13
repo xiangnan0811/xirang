@@ -2,6 +2,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import fixture from "../src/lib/api/__fixtures__/backup-assets.fixture.json" with { type: "json" };
 import en from "../src/i18n/locales/en";
+import zh from "../src/i18n/locales/zh";
 
 const fileSourceNodeId = 17;
 const fileSourceSetId = "12121212121212121212121212121212";
@@ -34,6 +35,19 @@ function envelope(data: unknown, status = 200) {
   };
 }
 
+/**
+ * The admin shell's own guided-restore reads (the bell's unread outcomes and the restore list): nothing unread
+ * and nothing listed. Null for any other request.
+ */
+function ownGuidedRecoveriesReply(url: URL, method: string) {
+  if (method !== "GET") return null;
+  if (url.pathname === "/api/v1/recovery-jobs/notifications") {
+    return envelope({ schema_version: 1, unread_count: 0, items: [] });
+  }
+  if (url.pathname === "/api/v1/recovery-jobs") return envelope({ schema_version: 1, active_count: 0, items: [] });
+  return null;
+}
+
 async function expectPreviewFrameToFillViewport(viewport: Locator, label: string) {
   await expect.poll(
     () => viewport.evaluate((node) => {
@@ -54,6 +68,11 @@ async function expectPreviewFrameToFillViewport(viewport: Locator, label: string
 async function mockClosedFeature(page: Page) {
   await page.route("**/api/v1/**", async (route) => {
     const url = route.request().url();
+    const own = ownGuidedRecoveriesReply(new URL(url), route.request().method());
+    if (own) {
+      await route.fulfill(own);
+      return;
+    }
     if (url.includes("/me/onboarded")) {
       await route.fulfill(envelope({ ok: true }));
       return;
@@ -80,6 +99,11 @@ async function mockLiveFeature(page: Page) {
   await page.route("**/api/v1/**", async (route) => {
     const url = route.request().url();
     const method = route.request().method();
+    const own = ownGuidedRecoveriesReply(new URL(url), method);
+    if (own) {
+      await route.fulfill(own);
+      return;
+    }
     if (url.includes("/me/onboarded")) {
       await route.fulfill(envelope({ ok: true }));
       return;
@@ -321,6 +345,11 @@ async function mockTasksTooltip(page: Page) {
 
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
+    const own = ownGuidedRecoveriesReply(url, route.request().method());
+    if (own) {
+      await route.fulfill(own);
+      return;
+    }
     if (url.pathname.endsWith("/me/onboarded")) {
       await route.fulfill(envelope({ ok: true }));
       return;
@@ -350,6 +379,11 @@ async function mockEmptyFileSources(
 
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
+    const own = ownGuidedRecoveriesReply(url, route.request().method());
+    if (own) {
+      await route.fulfill(own);
+      return;
+    }
     if (url.pathname.endsWith("/me/onboarded")) {
       await route.fulfill(envelope({ ok: true }));
       return;
@@ -775,9 +809,18 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
           impact: { ...metrics, create_count: 3, overwrite_count: 0, skip_count: 0, delete_count: 0 },
           security: { decision: "allow_clean", finding_count: 0, overridable_categories: [] }, observed_at: time, expires_at: expiresAt,
         }));
+      case `/recovery-plans/${planId}/launch-preview`:
+        calls.push("preview");
+        expect(route.request().postDataJSON()).toEqual({});
+        return route.fulfill(envelope({
+          schema_version: 1, compose_available: true, ports_available: true, images_cached: true,
+          available_bytes: 64 * 1024 * 1024 * 1024, services: ["uptime-kuma"],
+        }));
       case `/recovery-plans/${planId}/guided-intent`:
         calls.push("intent");
         expect(route.request().postDataJSON()).toMatchObject({ destination: "kuma-restore", start_after_restore: false });
+        // Files only: no management choice reaches the server.
+        expect(route.request().postDataJSON()).not.toHaveProperty("management");
         return route.fulfill(envelope({ schema_version: 1, intent_digest: digest }));
       case "/auth/step-up":
         calls.push("proof");
@@ -786,6 +829,7 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
       case `/recovery-plans/${planId}/guided-start`:
         calls.push("start");
         expect(route.request().postDataJSON()).toMatchObject({ destination: "kuma-restore", start_after_restore: false });
+        expect(route.request().postDataJSON()).not.toHaveProperty("management");
         expect(route.request().headers()["x-xirang-step-up"]).toBe(proof);
         if (reloadDuringStart) return;
         if (scenario === "session expiry") return route.fulfill(envelope(null, 401));
@@ -813,11 +857,10 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
   await dialog.getByLabel(en.backupAssets.recovery.target.node).selectOption({ label: "Kuma destination" });
   await dialog.getByLabel(en.backupAssets.recovery.target.root).selectOption({ label: "Services" });
   await dialog.getByLabel(copy.form.directory).fill("kuma-restore");
-  const startup = dialog.getByRole("checkbox", { name: copy.launch.start });
-  await expect(startup).toBeChecked();
-  await startup.uncheck();
+  // How to finish is chosen only after the check; the form itself sends nothing until it is submitted.
+  await expect(dialog.getByRole("checkbox", { name: copy.launch.start })).toHaveCount(0);
   expect(calls).toEqual([]);
-  await dialog.getByRole("button", { name: copy.form.submitFiles }).click();
+  await dialog.getByRole("button", { name: en.guidedPreflight.form.submitCheck }).click();
   if (scenario === "a recovery point without source proof") {
     // The refusal is named with its remedy, in place of the server's text, and nothing proceeds to verification.
     const alert = dialog.getByRole("alert").filter({ hasText: copy.sourceProofMissing.title });
@@ -829,6 +872,17 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
     expect(calls).toEqual(["plan"]);
     return;
   }
+  // Compose is available on the target and no port conflicts, so it is preselected; Engine stays offered.
+  const finish = dialog.getByRole("group", { name: en.guidedPreflight.finish.legend });
+  await expect(finish.getByRole("radio", { name: en.guidedPreflight.finish.compose })).toBeChecked();
+  await expect(finish.getByRole("radio", { name: en.guidedPreflight.finish.engine })).not.toBeChecked();
+  // The Compose choice states what it adds to the new folder and what it leaves alone.
+  await expect(dialog).toContainText(en.guidedPreflight.finish.composeFiles);
+  await expect(dialog).toContainText(en.guidedPreflight.finish.composeKeeps);
+  // Reviewing writes nothing: no intent, verification or start until the review is confirmed.
+  expect(calls).toEqual(["plan", "preflight", "preview"]);
+  await finish.getByRole("radio", { name: en.guidedPreflight.finish.files }).check();
+  await dialog.getByRole("button", { name: copy.form.submitFiles }).click();
   if (scenario === "canceling verification") {
     const verification = page.getByRole("dialog", { name: en.stepUp.title });
     await expect(page.getByLabel(en.stepUp.codeLabel)).toBeFocused();
@@ -838,12 +892,12 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText(copy.error.verification_incomplete)).toBeVisible();
     await expect.poll(() => dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
-    expect(calls).toEqual(["plan", "preflight", "intent"]);
+    expect(calls).toEqual(["plan", "preflight", "preview", "intent"]);
     // A second, deliberate Escape dismisses the restore form and returns focus to its trigger.
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
     await expect(page.getByRole("button", { name: copy.restorePoint })).toBeFocused();
-    expect(calls).toEqual(["plan", "preflight", "intent"]);
+    expect(calls).toEqual(["plan", "preflight", "preview", "intent"]);
     return;
   }
   await page.getByLabel(en.stepUp.codeLabel).fill("123456");
@@ -854,7 +908,7 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
       const url = new URL(page.url());
       return url.pathname === "/login" ? url.searchParams.get("redirect") : null;
     }).toBe(liveRoute);
-    expect(calls).toEqual(["plan", "preflight", "intent", "proof", "start"]);
+    expect(calls).toEqual(["plan", "preflight", "preview", "intent", "proof", "start"]);
     return;
   }
 
@@ -868,7 +922,181 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
   await expect(page.getByText(copy.progress.filesPublished, { exact: true })).toBeVisible();
   await page.reload();
   await expect(page.getByText(copy.progress.filesPublished, { exact: true })).toBeVisible();
-  expect(calls).toEqual(["plan", "preflight", "intent", "proof", "start"]);
+  expect(calls).toEqual(["plan", "preflight", "preview", "intent", "proof", "start"]);
+});
+
+/**
+ * A supported source whose review depends on the start conditions read from the target. `previews` answers each
+ * launch-preview in turn (the last repeats); a number answers with that HTTP status. Intent and start bodies are
+ * kept so the chosen finish can be checked on the wire.
+ */
+async function mockGuidedReview(page: Page, previews: Array<Record<string, unknown> | number>) {
+  const repo = { ...fixture.repositories[0], provider_kind: "rsync", version_mode: "full_copy_tree" };
+  const planId = "2".repeat(32);
+  const jobId = "4".repeat(32);
+  const digest = "7".repeat(64);
+  const proof = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+  const operation = "1".repeat(64);
+  const emptyDelete = "2".repeat(64);
+  const calls: string[] = [];
+  const bodies: Record<"intent" | "start", unknown[]> = { intent: [], start: [] };
+  const time = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 300_000).toISOString();
+  const target = { target_mode: "isolated", target_node_id: 9, target_root_id: "test-root" };
+  const metrics = { estimated_items: 3, estimated_bytes: 4096 };
+  await page.route((url) => url.pathname.startsWith("/api/v1/"), async (route) => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname.slice("/api/v1".length);
+    switch (pathname) {
+      case "/backup-repositories":
+        return route.fulfill(envelope({ items: [repo], next_cursor: null }));
+      case "/nodes":
+        return route.fulfill(envelope([{ id: 9, name: "Kuma destination", host: "target.example.test" }]));
+      case "/settings/backup-assets/recovery/target-roots":
+        return route.fulfill(envelope({ schema_version: 1, items: [{ node_id: 9, root_id: "test-root", safe_label: "Services" }] }));
+      case "/recovery-plans/guided/launch-options":
+        return route.fulfill(envelope({ schema_version: 1, status: "supported", method: "docker_compose" }));
+      case "/recovery-plans/guided":
+        calls.push("plan");
+        return route.fulfill(envelope({
+          schema_version: 1, id: planId, revision: "1", state: "draft", ...target, ...metrics, created_at: time, updated_at: time,
+          repository_id: repo.id, recovery_point_id: fixture.ids.onlineRecoveryPoint, conflict_policy: "fail_on_conflict",
+          security_decision: "allow_clean", selection_digest: "3".repeat(64),
+          operation_set_digest: operation, delete_set_digest: emptyDelete,
+        }));
+      case `/recovery-plans/${planId}/preflights`:
+        calls.push("preflight");
+        return route.fulfill(envelope({
+          schema_version: 1, plan_id: planId, plan_revision: "2", persisted: true, eligible: true, preferred: true,
+          reasons: [], preflight_id: "8".repeat(32), preflight_revision: "p1", target_mode: "isolated", conflict_policy: "fail_on_conflict",
+          operation_set_digest: operation, delete_set_digest: emptyDelete,
+          impact: { ...metrics, create_count: 3, overwrite_count: 0, skip_count: 0, delete_count: 0 },
+          security: { decision: "allow_clean", finding_count: 0, overridable_categories: [] }, observed_at: time, expires_at: expiresAt,
+        }));
+      case `/recovery-plans/${planId}/launch-preview`: {
+        const reply = previews[Math.min(calls.filter((call) => call === "preview").length, previews.length - 1)];
+        calls.push("preview");
+        expect(request.postDataJSON()).toEqual({});
+        return route.fulfill(typeof reply === "number" ? envelope(null, reply) : envelope({ schema_version: 1, ...reply }));
+      }
+      case `/recovery-plans/${planId}/guided-intent`:
+        calls.push("intent");
+        bodies.intent.push(request.postDataJSON());
+        return route.fulfill(envelope({ schema_version: 1, intent_digest: digest }));
+      case "/auth/step-up":
+        calls.push("proof");
+        expect(request.postDataJSON()).toMatchObject({ step_up_action: "asset.guided_recover", intent_digest: digest });
+        return route.fulfill(envelope({ proof, expires_at: expiresAt, proof_ttl_seconds: 300 }));
+      case `/recovery-plans/${planId}/guided-start`:
+        calls.push("start");
+        bodies.start.push(request.postDataJSON());
+        expect(request.headers()["x-xirang-step-up"]).toBe(proof);
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }));
+      case `/recovery-plans/${planId}/guided-job`:
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: calls.includes("start") ? jobId : null }));
+      case `/recovery-jobs/${jobId}`:
+        return route.fulfill(envelope({
+          schema_version: 1, id: jobId, plan_id: planId, state: "succeeded", revision: "3", ...target, ...metrics,
+          created_at: time, updated_at: time,
+          progress: { total_items: 3, completed_items: 3, succeeded_items: 3, failed_items: 0, skipped_items: 0, bytes_written: 4096 },
+        }));
+      case `/recovery-jobs/${jobId}/delivery`:
+        return route.fulfill(envelope({
+          schema_version: 1, job_id: jobId, phase: "succeeded", files_published: true, start_requested: true,
+          app_started: true, management: "engine", destination: "kuma-restore",
+        }));
+      default:
+        return route.fallback();
+    }
+  });
+  return { calls, bodies };
+}
+
+test("guided review with a taken port offers files only until a recheck finds the port free, on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const { calls } = await mockGuidedReview(page, [
+    { compose_available: true, ports_available: false, images_cached: true, services: ["uptime-kuma"] },
+    { compose_available: true, ports_available: true, images_cached: true, services: ["uptime-kuma"] },
+  ]);
+  const copy = en.backupAssets.guided;
+  const review = en.guidedPreflight;
+  await page.goto(liveRoute);
+  await page.getByRole("button", { name: copy.restorePoint }).click();
+  const dialog = page.getByRole("dialog", { name: copy.formTitle });
+  await dialog.getByLabel(en.backupAssets.recovery.target.node).selectOption({ label: "Kuma destination" });
+  await dialog.getByLabel(en.backupAssets.recovery.target.root).selectOption({ label: "Services" });
+  await dialog.getByLabel(copy.form.directory).fill("kuma-restore");
+  await dialog.getByRole("button", { name: review.form.submitCheck }).click();
+
+  // A known port conflict never offers a start: files only, the reason, and a way to check again.
+  const finish = dialog.getByRole("group", { name: review.finish.legend });
+  await expect(dialog.getByText(review.finish.portsConflict)).toBeVisible();
+  await expect(finish.getByRole("radio", { name: review.finish.files })).toBeChecked();
+  await expect(finish.getByRole("radio", { name: review.finish.engine })).toHaveCount(0);
+  await expect(finish.getByRole("radio", { name: review.finish.compose })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: copy.form.submitStart })).toHaveCount(0);
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath("guided-review-port-conflict-en-narrow.png"), fullPage: true });
+  expect(calls).toEqual(["plan", "preflight", "preview"]);
+
+  const again = dialog.getByRole("button", { name: review.review.recheck });
+  await again.focus();
+  await page.keyboard.press("Enter");
+  // The recheck repeats the check and the start conditions for the same plan; it never writes.
+  await expect(finish.getByRole("radio", { name: review.finish.compose })).toBeChecked();
+  await expect(finish.getByRole("radio", { name: review.finish.engine })).toBeVisible();
+  await expect(dialog.getByText(review.finish.portsConflict)).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: copy.form.submitStart })).toBeVisible();
+  expect(calls).toEqual(["plan", "preflight", "preview", "preflight", "preview"]);
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+});
+
+test("guided review whose start conditions can't be read defaults to files and starts with Engine only by choice, on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await seedSession(page, "zh");
+  await mockLiveFeature(page);
+  const { calls, bodies } = await mockGuidedReview(page, [503]);
+  const copy = zh.backupAssets.guided;
+  const review = zh.guidedPreflight;
+  await page.goto(liveRoute);
+  await page.getByRole("button", { name: copy.restorePoint }).click();
+  const dialog = page.getByRole("dialog", { name: copy.formTitle });
+  await dialog.getByLabel(zh.backupAssets.recovery.target.node).selectOption({ label: "Kuma destination" });
+  await dialog.getByLabel(zh.backupAssets.recovery.target.root).selectOption({ label: "Services" });
+  await dialog.getByLabel(copy.form.directory).fill("kuma-restore");
+  await dialog.getByRole("button", { name: review.form.submitCheck }).click();
+
+  const finish = dialog.getByRole("group", { name: review.finish.legend });
+  await expect(dialog.getByText(review.preview.unknown)).toBeVisible();
+  await expect(finish.getByRole("radio", { name: review.finish.files })).toBeChecked();
+  await expect(finish.getByRole("radio", { name: review.finish.engine })).not.toBeChecked();
+  await expect(finish.getByRole("radio", { name: review.finish.compose })).toHaveCount(0);
+  await expect(dialog.getByText(review.finish.engineUnchecked)).toHaveCount(0);
+
+  // Retrying reads the start conditions again and nothing else.
+  await dialog.getByRole("button", { name: zh.common.retry, exact: true }).click();
+  await expect.poll(() => calls.filter((call) => call === "preview").length).toBe(2);
+  await expect(dialog.getByText(review.preview.unknown)).toBeVisible();
+  expect(calls).toEqual(["plan", "preflight", "preview", "preview"]);
+
+  // Starting unchecked is an explicit choice, named with its risk.
+  await finish.getByRole("radio", { name: review.finish.engine }).check();
+  await expect(dialog.getByText(review.finish.engineUnchecked)).toBeVisible();
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath("guided-review-unchecked-engine-zh-narrow.png"), fullPage: true });
+  expect(calls).toEqual(["plan", "preflight", "preview", "preview"]);
+  await dialog.getByRole("button", { name: copy.form.submitStart }).click();
+  await page.getByLabel(zh.stepUp.codeLabel).fill("123456");
+  await page.getByRole("button", { name: zh.stepUp.verify }).click();
+
+  await expect(page).toHaveURL(/guided=1/);
+  await expect.poll(() => calls.at(-1)).toBe("start");
+  const chosen = { destination: "kuma-restore", start_after_restore: true, management: "engine" };
+  expect(bodies.intent).toEqual([expect.objectContaining(chosen)]);
+  expect(bodies.start).toEqual([expect.objectContaining(chosen)]);
+  expect(calls).toEqual(["plan", "preflight", "preview", "preview", "intent", "proof", "start"]);
 });
 
 test("guided restore on a node without registered destinations restores to a full path by keyboard on a narrow screen", async ({ page }) => {
@@ -927,6 +1155,7 @@ test("guided restore on a node without registered destinations restores to a ful
       case `/recovery-plans/${planId}/guided-intent`:
         calls.push("intent");
         expect(request.postDataJSON()).toMatchObject({ destination: "kuma-restored", start_after_restore: false });
+        expect(request.postDataJSON()).not.toHaveProperty("management");
         return route.fulfill(envelope({ schema_version: 1, intent_digest: digest }));
       case "/auth/step-up":
         calls.push("proof");
@@ -965,38 +1194,49 @@ test("guided restore on a node without registered destinations restores to a ful
   await expect(dialog.getByLabel(en.backupAssets.recovery.target.root)).toHaveCount(0);
   await expect(dialog.getByText(/administrator/i)).toHaveCount(0);
 
-  // The failed source check is named, retryable, and never silently turns into a files-only restore.
-  await expect(dialog.getByText(copy.launch.error)).toBeVisible();
+  // The failed source check is named and retryable.
+  const launchError = dialog.getByText(en.guidedPreflight.launch.error);
+  await expect(launchError).toBeVisible();
   const launchReads = () => calls.filter((call) => call === "launch-options").length;
   const readsBeforeRetry = launchReads();
   await dialog.getByRole("button", { name: en.common.retry }).press("Enter");
   await expect.poll(launchReads).toBeGreaterThan(readsBeforeRetry);
-  await expect(dialog.getByText(copy.launch.error)).toBeVisible();
+  await expect(launchError).toBeVisible();
   // Focus stays in the section being retried instead of falling back to the dialog.
   await expect(dialog.getByRole("group", { name: copy.form.afterLegend })).toBeFocused();
   const restoreCalls = () => calls.filter((call) => call !== "launch-options");
-  const filesOnly = dialog.getByRole("button", { name: copy.form.submitFilesOnly });
-  await expect(filesOnly).toBeDisabled();
+  const check = dialog.getByRole("button", { name: en.guidedPreflight.form.submitCheck });
+  await expect(check).toBeDisabled();
 
   // Another job's private workspace is never a destination, at any depth.
   await path.fill("/srv/.xirang-guided-jobs/0123456789abcdef0123456789abcdef/kuma-restored");
   await expect(dialog.getByText(copy.form.pathIssue.workspace)).toBeVisible();
   await expect(path).toHaveAttribute("aria-invalid", "true");
-  await expect(filesOnly).toBeDisabled();
+  await expect(check).toBeDisabled();
   await path.fill("");
 
   await path.focus();
   await page.keyboard.type("/kuma-restored");
   await expect(dialog.getByText(copy.form.pathIssue.top_level)).toBeVisible();
-  await expect(filesOnly).toBeDisabled();
+  await expect(check).toBeDisabled();
   await page.keyboard.press("Home");
   await page.keyboard.type("/opt");
   await expect(path).toHaveValue("/opt/kuma-restored");
   await expect(dialog.getByText("racknerd-bf-2025-dc3 · /opt/kuma-restored")).toBeVisible();
-  await expect(filesOnly).toBeEnabled();
+  await expect(check).toBeEnabled();
   expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   expect(restoreCalls()).toEqual([]);
 
+  await page.keyboard.press("Enter");
+  // Launch could not be checked, so the review offers files only and says why; it still waits for a confirm.
+  await expect(dialog.getByText(en.guidedPreflight.preview.notChecked)).toBeVisible();
+  const finish = dialog.getByRole("group", { name: en.guidedPreflight.finish.legend });
+  await expect(finish.getByRole("radio", { name: en.guidedPreflight.finish.files })).toBeChecked();
+  await expect(finish.getByRole("radio", { name: en.guidedPreflight.finish.engine })).toHaveCount(0);
+  await expect(finish.getByRole("radio", { name: en.guidedPreflight.finish.compose })).toHaveCount(0);
+  expect(restoreCalls()).toEqual(["plan", "preflight"]);
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await dialog.getByRole("button", { name: copy.form.submitFiles }).focus();
   await page.keyboard.press("Enter");
   await expect(page.getByLabel(en.stepUp.codeLabel)).toBeFocused();
   await page.keyboard.type("123456");
@@ -1083,8 +1323,9 @@ test("guided progress shows a slow but healthy upload with live detail on a desk
   await expect(live).toContainText("50.0 KB/s");
   await expect(live).toContainText("1,840 ms");
   await expect(live).toContainText(copy.live.sshHint);
-  await expect(live).toContainText(/Elapsed\s*10m \d+s/);
-  await expect(live).toContainText(/1h 49m left/);
+  const timing = page.getByRole("heading", { name: copy.timing.title, exact: true }).locator("xpath=ancestor::section[1]");
+  await expect(timing).toContainText(/Elapsed\s*10m \d+s/);
+  await expect(timing).toContainText(/1h 49m \d+s left/);
   await expect(page.getByText(copy.network.slow_connection)).toBeVisible();
   // A slow link is information: nothing in the progress is announced as an alert.
   await expect(page.getByRole("region", { name: copy.title }).getByRole("alert")).toHaveCount(0);
@@ -1188,6 +1429,222 @@ test("guided progress returns to the same restore after the session expires and 
   reads.jobStatus = 200;
   await page.goto(route);
   await expect(page.getByRole("region", { name: en.backupAssets.guided.progress.live.title })).toContainText("item 57 of 201");
+});
+
+/** Fills a copy template's {{placeholders}}. */
+function fillCopy(template: string, values: Record<string, string | number>) {
+  return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => String(values[key]));
+}
+
+/** A copy template as a pattern: each {{placeholder}} matches the given text, or any text when none is given. */
+function copyPattern(template: string, values: Record<string, string> = {}) {
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(template.split(/(\{\{\w+\}\})/).map((part) => {
+    const key = /^\{\{(\w+)\}\}$/.exec(part)?.[1];
+    if (key === undefined) return escape(part);
+    return key in values ? escape(values[key]) : ".+?";
+  }).join(""));
+}
+
+/**
+ * One finished Kuma restore modeled on the reported run (times in Asia/Shanghai): accepted 21:45:46, files delivered
+ * and the app started by 23:20:52, the readiness check entered at 23:21:05 and never confirmed, and the server
+ * settled the job as a time-out at 23:46:00, 14 s after its two-hour limit. The browser holds no link to it; only
+ * the restore home lists it. A recheck answers `ready` and is persisted as the delivery's `last_check`.
+ */
+async function mockTimedOutKumaRestore(page: Page) {
+  const planId = "3".repeat(32);
+  const jobId = "6".repeat(32);
+  const acceptedAt = "2026-12-12T13:45:46Z";
+  const finishedAt = "2026-12-12T15:46:00Z";
+  const reads = {
+    lastCheck: null as { checked_at: string; status: "ready" } | null,
+    listQueries: [] as URLSearchParams[],
+    writes: [] as string[],
+    recheckBodies: [] as unknown[],
+  };
+  const item = {
+    job_id: jobId, plan_id: planId, recovery_point_id: fixture.ids.onlineRecoveryPoint, target_node_id: 9,
+    state: "needs_attention", phase: "failed", created_at: acceptedAt, updated_at: finishedAt,
+    estimated_bytes: 199_602_176, total_items: 201, completed_items: 201, bytes_written: 199_602_176,
+    files_published: true, start_requested: true, destination: "kuma-restored", task_id: 71,
+    task_name: "kuma-nightly", node_name: "Kuma destination", failure_code: "execution_timeout",
+  };
+  const job = {
+    schema_version: 1, id: jobId, plan_id: planId, state: "needs_attention", revision: "9", target_mode: "isolated",
+    target_node_id: 9, target_root_id: "g-5f1c2a", estimated_items: 201, estimated_bytes: 199_602_176,
+    failure_category: "guided_delivery_failed",
+    progress: { total_items: 201, completed_items: 201, succeeded_items: 201, skipped_items: 0, failed_items: 0, bytes_written: 199_602_176 },
+    created_at: acceptedAt, updated_at: finishedAt,
+  };
+  const delivery = () => ({
+    schema_version: 1, job_id: jobId, phase: "failed", files_published: true, start_requested: true,
+    destination: "kuma-restored", absolute_destination: "/opt/kuma-restored", failure_code: "execution_timeout",
+    finished_at: finishedAt, stopped_stage: "checking", app_started: true, management: "engine",
+    services: [{
+      name: "uptime-kuma", container_id: "3f9c2b7a1d4e", image: "louislam/uptime-kuma:1",
+      ports: [{ host_port: 3001, container_port: 3001 }], restart: "unless-stopped",
+      mounts: [{ source: "/opt/kuma-restored/data", target: "/app/data" }],
+    }],
+    progress: {
+      stage: "checking", started_at: acceptedAt, deadline_at: "2026-12-12T15:45:46Z",
+      // The last data progress: 1 h 35 min 19 s after acceptance, which is not how long the restore took.
+      updated_at: "2026-12-12T15:21:05Z", heartbeat_at: "2026-12-12T15:45:40Z", item_index: 201,
+      verified_bytes: 199_602_176, operation: "check", checks: 24,
+      events: [
+        { stage: "preparing", at: "2026-12-12T13:45:50Z" },
+        { stage: "uploading", at: "2026-12-12T13:46:12Z" },
+        { stage: "verifying", at: "2026-12-12T15:14:30Z" },
+        { stage: "publishing", at: "2026-12-12T15:20:31Z" },
+        { stage: "starting", at: "2026-12-12T15:20:40Z" },
+        { stage: "checking", at: "2026-12-12T15:21:05Z" },
+      ],
+    },
+    ...(reads.lastCheck === null ? {} : { last_check: reads.lastCheck }),
+  });
+  await page.route((url) => url.pathname.startsWith("/api/v1/"), async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const pathname = url.pathname.slice("/api/v1".length);
+    // Any restore write (plan, intent, start, cancel, recheck) is recorded; shell bookkeeping is not.
+    if (request.method() !== "GET" && pathname.startsWith("/recovery-")) reads.writes.push(`${request.method()} ${pathname}`);
+    switch (pathname) {
+      case "/nodes":
+        return route.fulfill(envelope([{ id: 9, name: "Kuma destination", host: "target.example.test" }]));
+      case "/settings/backup-assets/recovery/target-roots":
+        return route.fulfill(envelope({ schema_version: 1, items: [] }));
+      case "/recovery-jobs": {
+        reads.listQueries.push(url.searchParams);
+        const finished = url.searchParams.get("status") !== "active";
+        return route.fulfill(envelope({ schema_version: 1, active_count: 0, items: finished ? [item] : [] }));
+      }
+      case `/recovery-plans/${planId}/guided-job`:
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: jobId }));
+      case `/recovery-jobs/${jobId}`:
+        return route.fulfill(envelope(job));
+      case `/recovery-jobs/${jobId}/delivery`:
+        return route.fulfill(envelope(delivery()));
+      case `/recovery-jobs/${jobId}/recheck`:
+        reads.recheckBodies.push(request.postDataJSON());
+        reads.lastCheck = { checked_at: "2026-12-13T02:10:00Z", status: "ready" };
+        return route.fulfill(envelope({ schema_version: 1, ...reads.lastCheck }));
+      default:
+        return route.fallback();
+    }
+  });
+  return { reads, planId, jobId };
+}
+
+test.describe("a timed-out guided restore found again from the restore home", () => {
+  test.use({ timezoneId: "Asia/Shanghai" });
+
+  for (const scenario of [
+    { name: "desktop", language: "zh" as const, viewport: { width: 1280, height: 900 } },
+    { name: "narrow", language: "en" as const, viewport: { width: 360, height: 780 } },
+  ]) {
+    test(`shows the time-out, the started app and the real duration, and keeps the record after a recheck (${scenario.name})`, async ({ page }) => {
+      await page.setViewportSize(scenario.viewport);
+      await seedSession(page, scenario.language);
+      await mockLiveFeature(page);
+      const { reads, planId, jobId } = await mockTimedOutKumaRestore(page);
+      const copy = scenario.language === "zh" ? zh : en;
+      const history = copy.recoveryHistory;
+      const P = copy.backupAssets.guided.progress;
+      const duration = P.live.duration;
+      const shot = (label: string) =>
+        page.screenshot({ path: test.info().outputPath(`guided-timeout-${label}-${scenario.language}-${scenario.name}.png`), fullPage: true });
+
+      // No link to the job: the restore home is the only way back, and it lists the user's own restores.
+      await page.goto("/app/backups/recovery");
+      await expect(page.getByRole("heading", { name: history.title, exact: true })).toBeVisible();
+      const list = page.getByRole("list", { name: history.list.label });
+      const row = list.getByRole("listitem").filter({ hasText: "kuma-nightly" });
+      await expect(row).toHaveCount(1);
+      // A time-out after delivery leaves the app unconfirmed; delivered files are never shown as a failed restore.
+      await expect(row).toContainText(history.status.deliveredUnknown);
+      await expect(row).toContainText(P.failure.execution_timeout);
+      await expect(row).not.toContainText(history.status.failed);
+      expect(reads.listQueries[0]?.get("status")).toBe("all");
+      expect(reads.listQueries.every((query) => !query.has("job_id") && !query.has("plan_id"))).toBe(true);
+      expect(await noHorizontalOverflow(page)).toBe(true);
+      await shot("home");
+
+      const open = row.getByRole("link", {
+        name: copyPattern(history.row.openLabel, { name: "kuma-nightly", time: "2026-12-12 21:45:46" }),
+      });
+      if (scenario.name === "narrow") {
+        await open.focus();
+        await page.keyboard.press("Enter");
+      } else {
+        await open.click();
+      }
+      await expect.poll(() => {
+        const params = new URL(page.url()).searchParams;
+        return [params.get("planId"), params.get("jobId"), params.get("guided")];
+      }).toEqual([planId, jobId, "1"]);
+
+      // The outcome names the time-out while keeping what did happen: files delivered and the app started.
+      const progress = page.getByRole("region", { name: P.title, exact: true });
+      await expect(progress).toContainText(P.summary.startedUnconfirmed);
+      await expect(progress).toContainText(P.appState.started);
+      await expect(progress).toContainText(P.failure.execution_timeout);
+      await expect(progress).toContainText(copyPattern(P.stoppedDuring, { stage: P.live.stages.checking }));
+      const step = (label: string, status: string) =>
+        progress.getByRole("listitem").filter({ hasText: label }).filter({ hasText: `— ${status}` });
+      await expect(step(P.step.publish, P.stepStatus.done)).toHaveCount(1);
+      await expect(step(P.step.start, P.stepStatus.done)).toHaveCount(1);
+      await expect(step(P.step.start, P.stepStatus.failed)).toHaveCount(0);
+      await expect(step(P.step.check, P.stepStatus.failed)).toHaveCount(1);
+
+      // The total runs from acceptance to the server's settlement, never to the last data progress.
+      const timing = page.getByRole("heading", { name: P.timing.title, exact: true }).locator("xpath=ancestor::section[1]");
+      await expect(timing).toContainText(P.timing.total);
+      await expect(timing).toContainText(fillCopy(duration.hours, { hours: 2, minutes: 0, seconds: 14 }));
+      await expect(timing).toContainText(fillCopy(P.timing.overrun, { duration: fillCopy(duration.seconds, { seconds: 14 }) }));
+      await expect(timing).not.toContainText(P.timing.elapsed);
+      await expect(page.locator("main")).not.toContainText(fillCopy(duration.hours, { hours: 1, minutes: 35, seconds: 19 }));
+
+      const log = page.getByRole("heading", { name: P.log.title, exact: true }).locator("xpath=ancestor::section[1]");
+      await expect(log).toContainText(P.log.accepted);
+      await expect(log).toContainText(P.live.stages.checking);
+      const manage = page.getByRole("heading", { name: P.manage.title, exact: true }).locator("xpath=ancestor::section[1]");
+      await expect(manage).toContainText(P.manage.methods.engine);
+      await expect(manage).toContainText("uptime-kuma");
+      await expect(manage).toContainText(fillCopy(P.manage.port, { host: 3001, container: 3001 }));
+      expect(await noHorizontalOverflow(page)).toBe(true);
+      await shot("detail");
+
+      // A recheck only reads the app: one request, the original outcome unchanged, no new delivery or start.
+      const recheck = page.getByRole("heading", { name: P.recheck.title, exact: true }).locator("xpath=ancestor::section[1]");
+      await recheck.getByRole("button", { name: P.recheck.action }).click();
+      const ready = P.recheck.status.ready;
+      await expect(recheck.getByText(copyPattern(P.recheck.result, { status: ready }))
+        .or(recheck.getByText(copyPattern(P.recheck.last, { status: ready }))).first()).toBeVisible();
+      expect(reads.recheckBodies).toEqual([{}]);
+      await expect(progress).toContainText(P.summary.startedUnconfirmed);
+      await expect(progress).toContainText(P.failure.execution_timeout);
+      await expect(timing).toContainText(fillCopy(duration.hours, { hours: 2, minutes: 0, seconds: 14 }));
+      expect(await noHorizontalOverflow(page)).toBe(true);
+      await shot("rechecked");
+
+      // The persisted check survives a reload, still read-only.
+      await page.reload();
+      await expect(recheck.getByText(copyPattern(P.recheck.last, { status: ready }))).toBeVisible();
+      await expect(progress).toContainText(P.summary.startedUnconfirmed);
+
+      // Back on the restore home the record is still there, unchanged.
+      await page.getByRole("link", { name: history.backToHistory, exact: true }).click();
+      await expect.poll(() => {
+        const url = new URL(page.url());
+        return [url.pathname, url.searchParams.get("jobId")];
+      }).toEqual(["/app/backups/recovery", null]);
+      await expect(row).toHaveCount(1);
+      await expect(row).toContainText(history.status.deliveredUnknown);
+      await expect(row).not.toContainText(history.status.failed);
+      await shot("home-after-recheck");
+      expect(reads.writes).toEqual([`POST /recovery-jobs/${jobId}/recheck`]);
+    });
+  }
 });
 
 for (const scenario of [

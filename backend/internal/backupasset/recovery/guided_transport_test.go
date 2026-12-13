@@ -137,8 +137,15 @@ func TestGuidedTransportLaunchReceiptsAndOrdering(t *testing.T) {
 	binds := map[string][]recoverytarget.Identity{"alpha": {{Device: 1, Inode: 5, MountID: 3}}, "beta": {}}
 	var events []string
 	helper := &guidedTestHelper{run: func(_ context.Context, req recoverytarget.Request) (recoverytarget.Response, error) {
-		if req.Expected == nil || *req.Expected != inspection.Identity || req.ExpectedPublishedIdentity == nil || *req.ExpectedPublishedIdentity != payload.Identity || !reflect.DeepEqual(req.Items, items) || req.Launch.ManifestSHA256 != request.LaunchManifestDigest {
+		if req.Expected == nil || *req.Expected != inspection.Identity || req.ExpectedPublishedIdentity == nil || *req.ExpectedPublishedIdentity != payload.Identity || req.Launch.ManifestSHA256 != request.LaunchManifestDigest {
 			t.Fatal("launch binding changed")
+		}
+		if req.Launch.Action == "recheck" {
+			if req.Operation != "recheck" || req.Items != nil {
+				t.Fatal("recheck included inventory")
+			}
+		} else if req.Operation != "launch" || !reflect.DeepEqual(req.Items, items) {
+			t.Fatal("launch inventory binding changed")
 		}
 		command := req.Launch
 		events = append(events, "run:"+command.Action+":"+command.Service)
@@ -165,7 +172,7 @@ func TestGuidedTransportLaunchReceiptsAndOrdering(t *testing.T) {
 				t.Fatal("start lost its recorded bind identities")
 			}
 			result.Status, result.ObjectID = recoverydocker.Running, command.ContainerID
-		case "check":
+		case "recheck":
 			if command.ImageID != image || command.NetworkID != network {
 				t.Fatal("check used unrecorded dependencies")
 			}
@@ -233,7 +240,7 @@ func TestGuidedTransportLaunchReceiptsAndOrdering(t *testing.T) {
 	if err != nil || len(outcome.Services) != 2 || outcome.Services[0].ContainerID != first || outcome.Services[1].ContainerID != second {
 		t.Fatalf("launch: %v", err)
 	}
-	want := []string{"run:describe:", "begin:resolve_image:alpha", "run:resolve_image:alpha", "receipt:resolve_image:alpha", "begin:resolve_image:beta", "run:resolve_image:beta", "receipt:resolve_image:beta", "begin:create_network:network", "run:create_network:", "receipt:create_network:network", "begin:create_container:alpha", "run:create_container:alpha", "receipt:create_container:alpha", "begin:create_container:beta", "run:create_container:beta", "receipt:create_container:beta", "begin:start:alpha", "run:start:alpha", "receipt:start:alpha", "begin:start:beta", "run:start:beta", "receipt:start:beta", "checking", "run:check:alpha", "run:check:beta"}
+	want := []string{"run:describe:", "begin:resolve_image:alpha", "run:resolve_image:alpha", "receipt:resolve_image:alpha", "begin:resolve_image:beta", "run:resolve_image:beta", "receipt:resolve_image:beta", "begin:create_network:network", "run:create_network:", "receipt:create_network:network", "begin:create_container:alpha", "run:create_container:alpha", "receipt:create_container:alpha", "begin:create_container:beta", "run:create_container:beta", "receipt:create_container:beta", "begin:start:alpha", "run:start:alpha", "receipt:start:alpha", "begin:start:beta", "run:start:beta", "receipt:start:beta", "checking", "run:recheck:alpha", "run:recheck:beta"}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("unexpected order: %v", events)
 	}
@@ -344,8 +351,8 @@ func TestGuidedReadinessRetriesOnlyTransientChecks(t *testing.T) {
 		omitBinds        bool
 	}{
 		{"eventually ready", []recoverydocker.Status{recoverydocker.NotReady, recoverydocker.Unavailable, recoverydocker.Running}, 3 * time.Second, "", 3, false, false},
-		{"unavailable at deadline", []recoverydocker.Status{recoverydocker.Unavailable}, 50 * time.Millisecond, "unavailable", 1, false, false},
-		{"rejected immediately", []recoverydocker.Status{recoverydocker.Rejected}, 3 * time.Second, "launch_failed", 1, false, false},
+		{"unavailable at deadline", []recoverydocker.Status{recoverydocker.Unavailable}, 50 * time.Millisecond, "parent_deadline", 1, false, false},
+		{"rejected immediately", []recoverydocker.Status{recoverydocker.Rejected}, 3 * time.Second, "readiness_failed", 1, false, false},
 		{"revoked between checks", []recoverydocker.Status{recoverydocker.NotReady}, 3 * time.Second, "unavailable", 1, true, false},
 		{"missing bind receipt", nil, 3 * time.Second, "dispatch_unknown", 0, false, true},
 	} {
@@ -380,7 +387,7 @@ func TestGuidedReadinessRetriesOnlyTransientChecks(t *testing.T) {
 				case "start":
 					starts++
 					result.Status, result.ObjectID = recoverydocker.Running, container
-				case "check":
+				case "recheck":
 					index := checks
 					checks++
 					if tc.revokeAfterCheck {
@@ -409,6 +416,10 @@ func TestGuidedReadinessRetriesOnlyTransientChecks(t *testing.T) {
 			if tc.wantCode == "" {
 				if err != nil {
 					t.Fatalf("launch: %v", err)
+				}
+			} else if tc.wantCode == "parent_deadline" {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("parent deadline was not preserved: %v", err)
 				}
 			} else if code, _ := guidedFailureCode(err); code != tc.wantCode {
 				t.Fatalf("failure = %v, code %q; want %q", err, code, tc.wantCode)

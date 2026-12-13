@@ -104,6 +104,26 @@ describe("Backups routes accessibility", () => {
   it("keeps overview and recovery route panels axe-clean", async () => {
     useFixture("complete");
     setViewport(1440);
+    server.use(
+      http.get("/api/v1/nodes", () => HttpResponse.json({
+        code: 0, message: "ok", data: [{ id: 4, name: "Synthetic restore node", host: "10.0.0.4" }],
+      })),
+      http.get("/api/v1/recovery-jobs", () => HttpResponse.json({
+        code: 0,
+        message: "ok",
+        data: {
+          schema_version: 1,
+          active_count: 1,
+          items: [{
+            job_id: "6".repeat(32), plan_id: "1".repeat(32), recovery_point_id: backupAssetsFixtureIds.onlineRecoveryPoint,
+            target_node_id: 4, state: "running", phase: "awaiting_files", created_at: "2026-08-16T01:00:00Z",
+            updated_at: "2026-08-16T01:02:00Z", estimated_bytes: 4096, total_items: 4, completed_items: 1,
+            bytes_written: 1024, files_published: false, start_requested: true, destination: "synthetic-restore",
+            task_id: 71, task_name: "Synthetic task", node_name: "Synthetic restore node",
+          }],
+        },
+      })),
+    );
     const overview = renderBackups("/app/backups/overview");
 
     expect(await screen.findByText(/Backup Confidence|备份可信度/)).toBeInTheDocument();
@@ -118,6 +138,7 @@ describe("Backups routes accessibility", () => {
     const recovery = renderBackups("/app/backups/recovery?taskId=71");
     expect(await screen.findByRole("heading", { name: /Recovery evidence|恢复证据/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Export|导出|Start recovery|开始恢复/ })).not.toBeInTheDocument();
+    expect(await screen.findByRole("list", { name: /Restores|恢复列表/ })).toBeInTheDocument();
     expect(await runAxe(recovery.container)).toHaveNoViolations();
   });
 

@@ -28,9 +28,7 @@ func createGuidedDirectWorkspace(ctx context.Context, client *ssh.Client, parent
 	}
 	ctx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
 	defer cancel()
-	wire := recoverytarget.Request{Version: recoverytarget.SchemaVersion, Operation: "create_workspace", JobID: jobID,
-		Root: parent, Name: leaf, DirectParent: &expected, WorkspaceMarker: marker}
-	frame, err := recoveryhelpertransport.Prepare(wire)
+	frame, err := guidedWorkspaceFrame(parent, leaf, expected, jobID, marker)
 	if err != nil {
 		return ErrRecoveryTargetUnavailable
 	}
@@ -53,11 +51,22 @@ func createGuidedDirectWorkspace(ctx context.Context, client *ssh.Client, parent
 		defer closeCancel()
 		_ = staged.Close(closeCtx)
 	}()
-	data, err := staged.Run(ctx, frame, beforeStart)
+	return runGuidedDirectWorkspace(ctx, &productionGuidedHelper{staged: staged}, frame, beforeStart)
+}
+
+func guidedWorkspaceFrame(parent, leaf string, expected recoverytarget.Identity, jobID string, marker []byte) (recoveryhelpertransport.Frame, error) {
+	wire := recoverytarget.Request{Version: recoverytarget.SchemaVersion, Operation: "create_workspace", JobID: jobID,
+		Root: parent, Name: leaf, DirectParent: &expected, WorkspaceMarker: marker}
+	return recoveryhelpertransport.Prepare(wire)
+}
+
+func runGuidedDirectWorkspace(ctx context.Context, helper guidedHelper, frame recoveryhelpertransport.Frame, beforeStart func(context.Context) error) error {
+	data, err := helper.Run(ctx, frame, recoverytarget.Request{}, beforeStart)
 	if err != nil {
 		if errors.Is(err, recoveryhelpertransport.ErrNotStarted) {
 			return ErrRecoveryTargetUnavailable
 		}
+		helper.Invalidate()
 		return ErrGuidedDeliveryUnknown
 	}
 	var result recoverytarget.Response
@@ -66,7 +75,7 @@ func createGuidedDirectWorkspace(ctx context.Context, client *ssh.Client, parent
 	var extra any
 	if len(data) > recoveryhelpertransport.MaxResponseBytes || decoder.Decode(&result) != nil || decoder.Decode(&extra) != io.EOF ||
 		result != (recoverytarget.Response{Version: recoverytarget.SchemaVersion, Outcome: result.Outcome}) {
-		staged.Invalidate()
+		helper.Invalidate()
 		return ErrGuidedDeliveryUnknown
 	}
 	switch result.Outcome {
@@ -77,7 +86,7 @@ func createGuidedDirectWorkspace(ctx context.Context, client *ssh.Client, parent
 	case recoverytarget.Unavailable, recoverytarget.InvalidRequest:
 		return ErrRecoveryTargetUnavailable
 	default:
-		staged.Invalidate()
+		helper.Invalidate()
 		return ErrGuidedDeliveryUnknown
 	}
 }
@@ -90,16 +99,20 @@ func NewProductionGuidedDelivery(target TargetPort) (GuidedDeliveryPort, error) 
 		return nil, ErrRecoveryTargetUnavailable
 	}
 	return &guidedTransport{open: func(ctx context.Context, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, frame recoveryhelpertransport.Frame, operation string) (guidedHelper, error) {
-		binding := recoveryTargetSessionBinding{PlanID: request.PlanID, PlanBindingDigest: request.PlanBindingDigest,
-			NodeID: request.NodeID, NodeRevision: request.NodeRevision, CredentialRevision: request.CredentialRevision,
-			RootID: request.RootID, RootRevision: request.RootRevision, RootLocator: request.RootLocator, RootLocatorDigest: request.RootLocatorDigest}
-		if request.Direct {
-			binding.Direct, binding.DirectLeaf = true, request.Name
-			binding.ParentDevice, binding.ParentInode, binding.ParentMountID = request.ExpectedParent.Device, request.ExpectedParent.Inode, request.ExpectedParent.MountID
-		}
-		binding.bindingDigest = binding.digest()
-		if !binding.valid() || permit.Validate(ctx, request) != nil {
+		binding := guidedDeliveryBinding(request)
+		if !binding.valid() {
 			return nil, GuidedDeliveryFailure{Code: "unavailable"}
+		}
+		if owner, ok := ctx.Value(guidedClaimHelperKey{}).(*guidedClaimHelper); ok && request.Direct {
+			if request != owner.request {
+				invalidateGuidedClaim(ctx)
+				return nil, GuidedDeliveryFailure{Code: "unavailable"}
+			}
+			helper, err := owner.acquire(ctx, concrete.sessions, binding, request.JobID, frame, operation != "launch", func(ctx context.Context) error { return permit.Validate(ctx, request) })
+			if err != nil {
+				return nil, GuidedDeliveryFailure{Code: "unavailable"}
+			}
+			return helper, nil
 		}
 		session, err := concrete.sessions.Open(withoutGuidedTransport(ctx), binding, TargetPurposeWrite, request.JobID)
 		if err != nil {
@@ -142,7 +155,9 @@ func (helper *productionGuidedHelper) Run(ctx context.Context, frame recoveryhel
 func (helper *productionGuidedHelper) Invalidate() { helper.staged.Invalidate() }
 func (helper *productionGuidedHelper) Close(ctx context.Context) {
 	_ = helper.staged.Close(ctx)
-	_ = helper.session.Close()
+	if helper.session != nil {
+		_ = helper.session.Close()
+	}
 }
 
 type guidedTransport struct {
@@ -168,7 +183,11 @@ func guidedFrame(request GuidedDeliveryRequest, operation string) recoverytarget
 }
 
 func guidedOpen(ctx context.Context, transport *guidedTransport, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, frame recoveryhelpertransport.Frame, operation string) (guidedHelper, error) {
-	if transport == nil || transport.open == nil || permit.Validate(ctx, request) != nil {
+	if transport == nil || transport.open == nil {
+		return nil, GuidedDeliveryFailure{Code: "unavailable"}
+	}
+	if permit.Validate(ctx, request) != nil {
+		invalidateGuidedClaim(ctx)
 		return nil, GuidedDeliveryFailure{Code: "unavailable"}
 	}
 	helper, err := transport.open(ctx, permit, request, frame, operation)
@@ -191,16 +210,36 @@ func guidedClose(helper guidedHelper, resultErr *error) {
 }
 
 func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, frame recoveryhelpertransport.Frame, wire recoverytarget.Request) (recoverytarget.Response, error) {
+	operation := wire.Operation
+	if wire.Launch != nil {
+		operation = wire.Launch.Action
+	}
+	if operation == "recheck" {
+		operation = "check"
+	}
 	if permit.Validate(ctx, request) != nil {
+		invalidateBorrowedGuidedHelper(helper)
 		return recoverytarget.Response{}, GuidedDeliveryFailure{Code: "unavailable"}
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
 	defer cancel()
-	data, err := helper.Run(commandCtx, frame, wire, func(ctx context.Context) error { return permit.Validate(ctx, request) })
+	var validationErr error
+	data, err := helper.Run(commandCtx, frame, wire, func(ctx context.Context) error {
+		if err := permit.Validate(ctx, request); err != nil {
+			validationErr = err
+			return err
+		}
+		guidedOperation(ctx, operation, operation == "check")
+		return nil
+	})
+	if validationErr != nil {
+		invalidateBorrowedGuidedHelper(helper)
+	}
 	if err != nil {
 		if errors.Is(err, recoveryhelpertransport.ErrNotStarted) {
 			return recoverytarget.Response{}, GuidedDeliveryFailure{Code: "unavailable"}
 		}
+		invalidateBorrowedGuidedHelper(helper)
 		return recoverytarget.Response{}, ErrGuidedDeliveryUnknown
 	}
 	var response recoverytarget.Response
@@ -208,6 +247,7 @@ func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPe
 	decoder.DisallowUnknownFields()
 	var extra any
 	if len(data) > recoveryhelpertransport.MaxResponseBytes || decoder.Decode(&response) != nil || decoder.Decode(&extra) != io.EOF || response.Version != recoverytarget.SchemaVersion {
+		invalidateBorrowedGuidedHelper(helper)
 		return recoverytarget.Response{}, ErrGuidedDeliveryUnknown
 	}
 	switch response.Outcome {
@@ -220,10 +260,12 @@ func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPe
 	case recoverytarget.InvalidRequest:
 		return response, GuidedDeliveryFailure{Code: "invalid_request"}
 	case recoverytarget.Unknown:
+		invalidateBorrowedGuidedHelper(helper)
 		return response, ErrGuidedDeliveryUnknown
 	case recoverytarget.Ready, recoverytarget.Prepared, recoverytarget.Published:
 		return response, nil
 	default:
+		invalidateBorrowedGuidedHelper(helper)
 		return recoverytarget.Response{}, ErrGuidedDeliveryUnknown
 	}
 }
@@ -407,7 +449,7 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 	if err != nil {
 		return GuidedLaunchOutcome{}, err
 	}
-	if description.Status != recoverydocker.OK || description.ObjectID != "" || description.Ready || description.BindIdentities != nil || len(description.Services) == 0 || len(description.Services) > 128 {
+	if description.Status != recoverydocker.OK || description.ObjectID != "" || description.Ready || description.BindIdentities != nil || description.ProbePort != nil || description.ServiceMetadata != nil || description.ProjectName != "" || len(description.ServicesEvidence) != 0 || len(description.Services) == 0 || len(description.Services) > 128 {
 		return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
 	}
 	seen := make(map[string]bool, len(description.Services))
@@ -418,6 +460,8 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 		seen[name] = true
 	}
 	bindings := make(map[string][]recoverytarget.Identity, len(description.Services))
+	ports := make(map[string]*recoverytarget.ProbePort, len(description.Services))
+	servicePorts := make(map[string]*[]recoverytarget.LaunchPort, len(description.Services))
 	effect := func(command recoverytarget.LaunchCommand, lane string, image bool, expectedID string) (string, error) {
 		wire.Launch = &command
 		frame, err := guidedPrepareFrame(wire)
@@ -441,10 +485,20 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 		if command.Action == "start" {
 			accepted = result.Status == recoverydocker.Running || result.Status == recoverydocker.NotRunning
 		}
-		if !accepted || result.Ready || len(result.Services) != 0 || !guidedObjectID(result.ObjectID, image) || expectedID != "" && result.ObjectID != expectedID || (command.Action == "create_container") != (result.BindIdentities != nil) {
+		if !accepted || result.Ready || len(result.Services) != 0 || result.ProjectName != "" || len(result.ServicesEvidence) != 0 || !guidedObjectID(result.ObjectID, image) || expectedID != "" && result.ObjectID != expectedID || (command.Action == "create_container") != (result.BindIdentities != nil) {
 			return "", ErrGuidedDeliveryUnknown
 		}
-		receipt := GuidedLaunchEffectReceipt{Effect: entry, ResourceID: result.ObjectID}
+		if command.Action != "create_container" && (result.ProbePort != nil || result.ServiceMetadata != nil) {
+			return "", ErrGuidedDeliveryUnknown
+		}
+		receipt := GuidedLaunchEffectReceipt{Effect: entry, ResourceID: result.ObjectID, ProbePort: result.ProbePort, ServiceMetadata: result.ServiceMetadata}
+		if command.Action == "start" {
+			started := result.Status == recoverydocker.Running
+			receipt.Started = &started
+		}
+		if !validGuidedServiceMetadata(receipt.ServiceMetadata) {
+			return "", ErrGuidedDeliveryUnknown
+		}
 		if result.BindIdentities != nil {
 			receipt.BindIdentities = *result.BindIdentities
 			if receipt.BindIdentities == nil {
@@ -456,6 +510,11 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 		}
 		if command.Action == "create_container" {
 			bindings[lane] = receipt.BindIdentities
+			ports[lane] = receipt.ProbePort
+			if receipt.ServiceMetadata != nil {
+				values := append([]recoverytarget.LaunchPort{}, receipt.ServiceMetadata.Ports...)
+				servicePorts[lane] = &values
+			}
 		}
 		if command.Action == "start" && result.Status != recoverydocker.Running {
 			return "", GuidedDeliveryFailure{Code: "launch_failed"}
@@ -467,44 +526,94 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 	}
 	images := make(map[string]string, len(description.Services))
 	containers := make(map[string]string, len(description.Services))
-	for _, service := range description.Services {
-		id, err := effect(base("resolve_image", service), service, true, "")
+	networks := make(map[string]string, len(description.Services))
+	if request.Management == "compose" {
+		command := base("compose_up", "")
+		wire.Launch = &command
+		frame, err := guidedPrepareFrame(wire)
 		if err != nil {
 			return GuidedLaunchOutcome{}, err
 		}
-		images[service] = id
-	}
-	network, err := effect(base("create_network", ""), "network", false, "")
-	if err != nil {
-		return GuidedLaunchOutcome{}, err
-	}
-	for _, service := range description.Services {
-		command := base("create_container", service)
-		command.ImageID, command.NetworkID = images[service], network
-		id, err := effect(command, service, false, "")
+		entry := GuidedLaunchEffect{Kind: GuidedLaunchComposeUp, EffectID: framedDigest("xirang/recovery/guided-launch-effect/v1", request.IntentDigest, request.JobID, command.Action, "")}
+		if err := callbacks.BeginEffect(ctx, entry); err != nil {
+			return GuidedLaunchOutcome{}, err
+		}
+		result, err := dispatch(frame, command)
 		if err != nil {
 			return GuidedLaunchOutcome{}, err
 		}
-		containers[service] = id
-	}
-	for _, service := range description.Services {
-		command := base("start", service)
-		command.ContainerID = containers[service]
-		binds := bindings[service]
-		command.BindIdentities = &binds
-		if _, err := effect(command, service, false, containers[service]); err != nil {
+		receipt := GuidedLaunchEffectReceipt{Effect: entry, ProjectName: result.ProjectName, ServicesEvidence: result.ServicesEvidence}
+		if result.Status != recoverydocker.OK || result.ObjectID != "" || result.Ready || result.BindIdentities != nil || result.ProbePort != nil || result.ServiceMetadata != nil || len(result.Services) != 0 || !validGuidedComposeReceipt(receipt, request.JobID) || len(receipt.ServicesEvidence) != len(description.Services) {
+			return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
+		}
+		for _, service := range receipt.ServicesEvidence {
+			if !seen[service.Service] {
+				return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
+			}
+			images[service.Service], networks[service.Service], containers[service.Service] = service.ImageID, service.NetworkID, service.ContainerID
+			ports[service.Service] = service.ProbePort
+			if service.Metadata != nil {
+				values := append([]recoverytarget.LaunchPort{}, service.Metadata.Ports...)
+				servicePorts[service.Service] = &values
+			}
+		}
+		if err := callbacks.RecordReceipt(ctx, receipt); err != nil {
+			return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
+		}
+		for _, service := range receipt.ServicesEvidence {
+			if service.Started == nil {
+				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
+			}
+			if !*service.Started {
+				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "launch_failed"}
+			}
+		}
+	} else {
+		for _, service := range description.Services {
+			id, err := effect(base("resolve_image", service), service, true, "")
+			if err != nil {
+				return GuidedLaunchOutcome{}, err
+			}
+			images[service] = id
+		}
+		network, err := effect(base("create_network", ""), "network", false, "")
+		if err != nil {
 			return GuidedLaunchOutcome{}, err
+		}
+		for _, service := range description.Services {
+			command := base("create_container", service)
+			command.ImageID, command.NetworkID = images[service], network
+			id, err := effect(command, service, false, "")
+			if err != nil {
+				return GuidedLaunchOutcome{}, err
+			}
+			containers[service] = id
+		}
+		for _, service := range description.Services {
+			command := base("start", service)
+			command.ContainerID = containers[service]
+			binds := bindings[service]
+			command.BindIdentities = &binds
+			if _, err := effect(command, service, false, containers[service]); err != nil {
+				return GuidedLaunchOutcome{}, err
+			}
+			networks[service] = network
 		}
 	}
 	if err := callbacks.BeginChecking(ctx); err != nil {
 		return GuidedLaunchOutcome{}, err
 	}
 	outcome = GuidedLaunchOutcome{ManifestDigest: request.LaunchManifestDigest, Services: make([]GuidedServiceReadiness, 0, len(description.Services))}
+	// The publication and complete launch receipts are already durable. Recheck
+	// binds those identities without repeatedly hashing the recovered payload.
+	wire.Operation, wire.Items = "recheck", nil
 	readinessCtx, readinessCancel := context.WithTimeout(ctx, guidedReadinessTimeout)
 	defer readinessCancel()
 	for _, service := range description.Services {
-		command := base("check", service)
-		command.ImageID, command.NetworkID, command.ContainerID = images[service], network, containers[service]
+		command := base("recheck", service)
+		command.ImageID, command.NetworkID, command.ContainerID = images[service], networks[service], containers[service]
+		command.ProbePort = ports[service]
+		command.Ports = servicePorts[service]
 		delay := guidedReadinessInitialDelay
 		for {
 			wire.Launch = &command
@@ -514,39 +623,57 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 			}
 			response, err := guidedRun(readinessCtx, helper, permit, request, frame, wire)
 			if err != nil {
-				return GuidedLaunchOutcome{}, err
+				// Checking is read-only: a lost response does not make an earlier
+				// confirmed start an unknown mutation.
+				if ctx.Err() != nil {
+					return GuidedLaunchOutcome{}, ctx.Err()
+				}
+				if readinessCtx.Err() != nil {
+					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "readiness_timeout"}
+				}
+				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
 			}
 			result, err := guidedLaunchResult(response)
 			if result == nil || (err != nil && result.Status != recoverydocker.Unavailable) {
-				return GuidedLaunchOutcome{}, err
+				if code, unknown := guidedFailureCode(err); !unknown {
+					if code == "launch_failed" {
+						code = "readiness_failed"
+					}
+					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: code}
+				}
+				invalidateBorrowedGuidedHelper(helper)
+				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
 			}
-			if result.BindIdentities != nil || len(result.Services) != 0 {
-				return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
+			if result.BindIdentities != nil || result.ProbePort != nil || result.ServiceMetadata != nil || result.ProjectName != "" || len(result.ServicesEvidence) != 0 || len(result.Services) != 0 {
+				invalidateBorrowedGuidedHelper(helper)
+				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
 			}
 			switch result.Status {
 			case recoverydocker.Running, recoverydocker.NotRunning:
 				if result.ObjectID != containers[service] || (result.Status != recoverydocker.Running && result.Ready) {
-					return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
+					invalidateBorrowedGuidedHelper(helper)
+					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
 				}
 			default:
 				if result.ObjectID != "" || result.Ready {
-					return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
+					invalidateBorrowedGuidedHelper(helper)
+					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
 				}
 			}
 			if result.Status == recoverydocker.Running && result.Ready {
 				break
 			}
-			failure := error(GuidedDeliveryFailure{Code: "launch_failed"})
-			if result.Status == recoverydocker.Unavailable {
-				failure = err
-			} else if result.Status != recoverydocker.NotReady {
-				return GuidedLaunchOutcome{}, failure
+			if result.Status != recoverydocker.Unavailable && result.Status != recoverydocker.NotReady {
+				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "readiness_failed"}
 			}
 			timer := time.NewTimer(delay)
 			select {
 			case <-readinessCtx.Done():
 				timer.Stop()
-				return GuidedLaunchOutcome{}, failure
+				if ctx.Err() != nil {
+					return GuidedLaunchOutcome{}, ctx.Err()
+				}
+				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "readiness_timeout"}
 			case <-timer.C:
 			}
 			if delay < guidedReadinessMaxDelay {

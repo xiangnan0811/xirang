@@ -2441,3 +2441,37 @@ describe("BackupAssetsWorkspace guided Start dispatch", () => {
     expect(currentHref()).toBe("/app/backups/overview");
   });
 });
+
+describe("BackupAssetsWorkspace restore history entry", () => {
+  function renderWithRole(role: AuthRole) {
+    setViewport(1440);
+    return render(
+      <BackupAssetsWorkspace
+        controller={controller({
+          state: createInitialBackupAssetsState({
+            ...defaultBackupAssetsRouteState("data"), repositoryId: repository.id, recoveryPointId: recoveryPoint.id,
+          }),
+          selectedRecoveryPoint: recoveryPoint,
+        })}
+        processingRuntime={{ token: `${role}-token`, role, userId: 17, ensureStepUpProof: vi.fn() }}
+        onRoutePatch={vi.fn()}
+        onReturnOverview={vi.fn()}
+      />,
+    );
+  }
+
+  it("links an admin to the restores of the selected point, keeping the point and its task", () => {
+    renderWithRole("admin");
+
+    expect(screen.getByRole("link", { name: /Restores of this point|此恢复点的恢复记录/ })).toHaveAttribute(
+      "href",
+      `/app/backups/recovery?taskId=7&recoveryPointId=${recoveryPoint.id}`,
+    );
+  });
+
+  it.each(["operator", "viewer"] as const)("offers %s no restore history entry", (role) => {
+    renderWithRole(role);
+
+    expect(screen.queryByRole("link", { name: /Restores of this point|此恢复点的恢复记录/ })).not.toBeInTheDocument();
+  });
+});

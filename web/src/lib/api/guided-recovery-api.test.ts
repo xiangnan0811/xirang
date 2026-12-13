@@ -280,7 +280,64 @@ describe("guided absolute destination", () => {
   });
 });
 
+describe("guided readiness recheck", () => {
+  it("posts an empty body once without idempotency or step-up and maps the result", async () => {
+    const calls = serve("post", `/recovery-jobs/${jobId}/recheck`,
+      () => ok({ schema_version: 1, checked_at: "2026-12-13T08:00:00Z", status: "ready" }));
+    await expect(createGuidedRecoveryApi().recheck(token, jobId)).resolves.toEqual({
+      status: "available", value: { checkedAt: Date.parse("2026-12-13T08:00:00Z"), status: "ready" },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toEqual({});
+    expect(calls[0].headers.get("idempotency-key")).toBeNull();
+    expect(calls[0].headers.get("x-xirang-step-up")).toBeNull();
+  });
+
+  it.each([
+    ["an unknown status", { schema_version: 1, checked_at: "2026-12-13T08:00:00Z", status: "healthy" }],
+    ["a local time", { schema_version: 1, checked_at: "2026-12-13T08:00:00+08:00", status: "ready" }],
+    ["an extra key", { schema_version: 1, checked_at: "2026-12-13T08:00:00Z", status: "ready", output: "ok" }],
+  ])("treats a recheck with %s as unconfirmed", async (_label, data) => {
+    serve("post", `/recovery-jobs/${jobId}/recheck`, () => ok(data));
+    await expect(createGuidedRecoveryApi().recheck(token, jobId))
+      .resolves.toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it("surfaces an ineligible recheck as an ApiError without retrying", async () => {
+    const calls = serve("post", `/recovery-jobs/${jobId}/recheck`,
+      () => HttpResponse.json({ code: 409, message: "conflict" }, { status: 409 }));
+    await expect(createGuidedRecoveryApi().recheck(token, jobId)).rejects.toMatchObject({ status: 409 });
+    expect(calls).toHaveLength(1);
+  });
+});
+
 describe("guided intent and start", () => {
+  it("sends an explicit management choice on both Intent and Start, and omits it by default", async () => {
+    const intentCalls = serve("post", `/recovery-plans/${planId}/guided-intent`,
+      () => ok({ schema_version: 1, intent_digest: intentDigest }));
+    const startCalls = serve("post", `/recovery-plans/${planId}/guided-start`,
+      () => ok({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }, 201));
+    const api = createGuidedRecoveryApi();
+
+    await api.requestIntent(token, { ...intentInput, management: "compose" });
+    await api.start(token, { ...intentInput, management: "compose", proof });
+    await api.requestIntent(token, intentInput);
+
+    expect(intentCalls[0].body).toMatchObject({ management: "compose" });
+    expect(startCalls[0].body).toEqual(intentCalls[0].body);
+    expect(intentCalls[1].body).not.toHaveProperty("management");
+  });
+
+  it("rejects Compose management without a start, or an unknown management, before sending", async () => {
+    const calls = serve("post", `/recovery-plans/${planId}/guided-intent`, () => ok({}));
+    const api = createGuidedRecoveryApi();
+    await expect(api.requestIntent(token, { ...intentInput, startAfterRestore: false, management: "compose" }))
+      .rejects.toThrow("invalid guided recovery request");
+    await expect(api.requestIntent(token, { ...intentInput, management: "podman" as never }))
+      .rejects.toThrow("invalid guided recovery request");
+    expect(calls).toHaveLength(0);
+  });
+
   it("binds Start to the identical body and key as Intent and sends the proof only on Start", async () => {
     const intentCalls = serve("post", `/recovery-plans/${planId}/guided-intent`,
       () => ok({ schema_version: 1, intent_digest: intentDigest }));
@@ -495,6 +552,7 @@ describe("guided delivery", () => {
       value: {
         jobId, phase: "checking", filesPublished: true, startRequested: true,
         destination: "restored/uptime-kuma", absoluteDestination: null, failureCode: null, progress: null,
+        finishedAt: null, stoppedStage: null, appStarted: null, management: null, lastCheck: null,
       },
     });
     expect(calls).toHaveLength(1);
@@ -568,7 +626,82 @@ describe("guided delivery", () => {
       deadlineAt: Date.parse("2026-12-12T10:00:00Z"),
       updatedAt: Date.parse("2026-12-12T08:08:17.250Z"),
       itemIndex: 3, itemBytes: 4_000_000, transferredBytes: 1_250_000, bytesPerSecond: 52_000, sshConnectMs: 1_840,
-      networkIssue: "slow_connection",
+      networkIssue: "slow_connection", heartbeatAt: null, verifiedBytes: null, operation: null, checks: null, events: [],
+    });
+  });
+
+  it("maps the settlement evidence, management detail and last check of a finished restore", () => {
+    const containerId = "c".repeat(64);
+    const product = mapGuidedDelivery(rawDelivery({
+      phase: "failed", failure_code: "execution_timeout", finished_at: "2026-12-12T10:00:14Z", stopped_stage: "checking",
+      app_started: true, management: "compose", project_name: `xirang-${jobId}`,
+      services: [{
+        name: "kuma", container_id: containerId, image: "louislam/uptime-kuma:1",
+        ports: [{ host_port: 3001, container_port: 3001, host_ip: "127.0.0.1" }], restart: "unless-stopped",
+        mounts: [{ source: "data", target: "/app/data" }],
+      }],
+      last_check: { checked_at: "2026-12-12T11:00:00Z", status: "not_ready" },
+      progress: {
+        ...rawProgress, stage: "checking", heartbeat_at: "2026-12-12T09:59:58Z", verified_bytes: 9_000, operation: "check",
+        checks: 4, events: [{ stage: "starting", at: "2026-12-12T09:00:00Z" }, { stage: "checking", at: "2026-12-12T09:00:20Z" }],
+      },
+    }), jobId);
+    expect(product.status === "available" && product.value).toMatchObject({
+      finishedAt: Date.parse("2026-12-12T10:00:14Z"), stoppedStage: "checking", appStarted: true,
+      management: {
+        management: "compose", projectName: `xirang-${jobId}`,
+        services: [{
+          name: "kuma", containerId, image: "louislam/uptime-kuma:1",
+          ports: [{ hostPort: 3001, containerPort: 3001, hostIp: "127.0.0.1" }], restart: "unless-stopped",
+          mounts: [{ source: "data", target: "/app/data" }],
+        }],
+      },
+      lastCheck: { checkedAt: Date.parse("2026-12-12T11:00:00Z"), status: "not_ready" },
+      progress: {
+        heartbeatAt: Date.parse("2026-12-12T09:59:58Z"), verifiedBytes: 9_000, operation: "check", checks: 4,
+        events: [
+          { stage: "starting", at: Date.parse("2026-12-12T09:00:00Z") },
+          { stage: "checking", at: Date.parse("2026-12-12T09:00:20Z") },
+        ],
+      },
+    });
+  });
+
+  const timedOut = { phase: "failed", failure_code: "execution_timeout" };
+  it.each([
+    ["a local finish time", { ...timedOut, finished_at: "2026-12-12T10:00:14+08:00" }],
+    ["an unknown stopping stage", { ...timedOut, stopped_stage: "downloading" }],
+    ["a string start receipt", { ...timedOut, app_started: "true" }],
+    ["a start receipt without delivered files", { phase: "failed", failure_code: "conflict", files_published: false, app_started: true }],
+    ["a start receipt for a files-only restore", { phase: "succeeded", start_requested: false, app_started: true }],
+  ])("rejects settlement evidence with %s", (_label, overrides) => {
+    expect(mapGuidedDelivery(rawDelivery(overrides), jobId))
+      .toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it.each([
+    ["a shell-unsafe project", { project_name: "kuma; rm -rf /" }],
+    ["a short container id", { services: [{ name: "kuma", container_id: "abc" }] }],
+    ["a control character in an image", { services: [{ name: "kuma", container_id: "d".repeat(64), image: "kuma\nx" }] }],
+    ["an out-of-range port", { services: [{ name: "kuma", container_id: "d".repeat(64), ports: [{ host_port: 0, container_port: 80 }] }] }],
+    ["an unknown management kind", { management: "podman" }],
+  ])("drops management detail with %s but keeps the delivery", (_label, overrides) => {
+    const product = mapGuidedDelivery(rawDelivery({ management: "compose", ...overrides }), jobId);
+    expect(product.status).toBe("available");
+    expect(product.status === "available" && product.value.management).toBeNull();
+  });
+
+  it("drops malformed observation additions one by one, never the delivery", () => {
+    const product = mapGuidedDelivery(rawDelivery({
+      last_check: { checked_at: "yesterday", status: "ready" },
+      progress: {
+        ...rawProgress, heartbeat_at: "soon", operation: "rm_rf", checks: -1,
+        events: [{ stage: "starting", at: "2026-12-12T09:00:00Z" }, { stage: "launching", at: "2026-12-12T09:00:01Z" }],
+      },
+    }), jobId);
+    expect(product.status === "available" && product.value).toMatchObject({
+      lastCheck: null,
+      progress: { stage: "uploading", heartbeatAt: null, operation: null, checks: null, events: [] },
     });
   });
 

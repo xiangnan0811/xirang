@@ -7195,16 +7195,40 @@ func (target *recoverySFTPTarget) CreateOwnedJobDir(
 			_ = session.Close()
 			return OwnedJobDir{}, ErrRecoveryTargetUnavailable
 		}
-		helperSession, openErr := target.sessions.Open(withoutGuidedTransport(ctx), binding, TargetPurposeWrite, permit.permit.JobID)
-		if openErr != nil {
-			_ = session.Close()
-			return OwnedJobDir{}, openErr
-		}
 		identity := recoverytarget.Identity{Device: binding.ParentDevice, Inode: binding.ParentInode, MountID: binding.ParentMountID}
-		operationErr = createGuidedDirectWorkspace(ctx, helperSession.sshClient, binding.RootLocator, binding.DirectLeaf, identity, permit.permit.JobID, encoded, func(context.Context) error {
+		validate := func(context.Context) error {
 			return permit.ValidateOwnedJobDirRequestAt(target.now().UTC(), request)
-		})
-		_ = helperSession.Close()
+		}
+		if owner, ok := ctx.Value(guidedClaimHelperKey{}).(*guidedClaimHelper); ok {
+			if !owner.matchesWorkspace(binding, permit) {
+				_ = session.Close()
+				return OwnedJobDir{}, ErrInvalidTargetPermit
+			}
+			commandCtx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
+			frame, frameErr := guidedWorkspaceFrame(binding.RootLocator, binding.DirectLeaf, identity, permit.permit.JobID, encoded)
+			if frameErr == nil {
+				var helper guidedHelper
+				helper, frameErr = owner.acquire(commandCtx, target.sessions, binding, permit.permit.JobID, frame, true, validate)
+				if frameErr == nil {
+					operationErr = validate(commandCtx)
+					if operationErr == nil {
+						operationErr = runGuidedDirectWorkspace(commandCtx, helper, frame, validate)
+					}
+				}
+			}
+			cancel()
+			if frameErr != nil {
+				operationErr = frameErr
+			}
+		} else {
+			helperSession, openErr := target.sessions.Open(withoutGuidedTransport(ctx), binding, TargetPurposeWrite, permit.permit.JobID)
+			if openErr != nil {
+				_ = session.Close()
+				return OwnedJobDir{}, openErr
+			}
+			operationErr = createGuidedDirectWorkspace(ctx, helperSession.sshClient, binding.RootLocator, binding.DirectLeaf, identity, permit.permit.JobID, encoded, validate)
+			_ = helperSession.Close()
+		}
 		if operationErr == nil {
 			owned, operationErr = target.validateExistingCreatedWorkspace(ctx, session.client, binding, permit, request, jobsPath, jobPath, markerPath, target.now().UTC())
 		}
@@ -8252,11 +8276,17 @@ func (target *recoverySFTPTarget) validateExistingCreatedWorkspace(
 	markerPath string,
 	now time.Time,
 ) (OwnedJobDir, error) {
-	if err := validateRecoveryCanonicalDirectory(client, jobsPath, true); err != nil {
-		return OwnedJobDir{}, err
-	}
-	if err := validateRecoveryCanonicalDirectory(client, jobPath, true); err != nil {
-		return OwnedJobDir{}, err
+	if binding.Direct && directRecoveryMetadataClient(client) != nil {
+		if err := validateRecoveryWorkspaceDirectories(client, binding, jobsPath, jobPath); err != nil {
+			return OwnedJobDir{}, err
+		}
+	} else {
+		if err := validateRecoveryCanonicalDirectory(client, jobsPath, true); err != nil {
+			return OwnedJobDir{}, err
+		}
+		if err := validateRecoveryCanonicalDirectory(client, jobPath, true); err != nil {
+			return OwnedJobDir{}, err
+		}
 	}
 	markerBytes, _, err := readRecoveryMarkerFile(client, markerPath)
 	if err != nil {
@@ -8270,13 +8300,7 @@ func (target *recoverySFTPTarget) validateExistingCreatedWorkspace(
 	if err := target.marker.ValidateForCreate(ctx, permit, request, markerBytes, now); err != nil {
 		return OwnedJobDir{}, err
 	}
-	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
-		return OwnedJobDir{}, err
-	}
-	if err := validateRecoveryCanonicalDirectory(client, jobsPath, true); err != nil {
-		return OwnedJobDir{}, err
-	}
-	if err := validateRecoveryCanonicalDirectory(client, jobPath, true); err != nil {
+	if err := validateRecoveryWorkspaceDirectories(client, binding, jobsPath, jobPath); err != nil {
 		return OwnedJobDir{}, err
 	}
 	return recoveryOwnedJobDirObservation(binding, request, markerBytes), nil
@@ -8293,29 +8317,17 @@ func (target *recoverySFTPTarget) validateOwnedJobDir(
 	if client == nil {
 		return OwnedJobDirValidation{}, ErrRecoveryTargetUnavailable
 	}
-	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
-		return OwnedJobDirValidation{}, err
-	}
 	jobsPath := path.Join(binding.RootLocator, binding.workspaceDirectory())
 	jobPath := path.Join(binding.RootLocator, request.Object.PrivateRelativeLocator)
 	markerPath := path.Join(jobPath, recoveryWorkspaceMarkerFileName)
-	if err := validateRecoveryCanonicalDirectory(client, jobsPath, true); err != nil {
-		return OwnedJobDirValidation{}, err
-	}
-	if err := validateRecoveryCanonicalDirectory(client, jobPath, true); err != nil {
+	if err := validateRecoveryWorkspaceDirectories(client, binding, jobsPath, jobPath); err != nil {
 		return OwnedJobDirValidation{}, err
 	}
 	markerBytes, _, err := readRecoveryMarkerFile(client, markerPath)
 	if err != nil {
 		return OwnedJobDirValidation{}, err
 	}
-	if err := validateRecoveryRootPrefixes(client, binding.RootLocator); err != nil {
-		return OwnedJobDirValidation{}, err
-	}
-	if err := validateRecoveryCanonicalDirectory(client, jobsPath, true); err != nil {
-		return OwnedJobDirValidation{}, err
-	}
-	if err := validateRecoveryCanonicalDirectory(client, jobPath, true); err != nil {
+	if err := validateRecoveryWorkspaceDirectories(client, binding, jobsPath, jobPath); err != nil {
 		return OwnedJobDirValidation{}, err
 	}
 	if err := target.marker.ValidateForCleanup(ctx, permit, request, markerBytes, now); err != nil {
@@ -8457,24 +8469,27 @@ func verifyRecoveryPresentRegularFileMode(
 	if err != nil {
 		return TargetVerifyObservation{}, err
 	}
-	identityDigest, bytesRead, beforeSnapshot, err := readRecoveryPresentRegularFileMode(
-		client, finalPath, expectation, requiredMode,
+	var localHashVerified bool
+	identityDigest, bytesRead, beforeSnapshot, err := readRecoveryPresentRegularFileModeObserved(
+		client, finalPath, expectation, requiredMode, &localHashVerified,
 	)
 	if err != nil {
 		return TargetVerifyObservation{}, err
 	}
-	after, err := client.Lstat(finalPath)
-	if err != nil {
-		if os.IsNotExist(err) {
+	if !localHashVerified {
+		after, err := client.Lstat(finalPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return TargetVerifyObservation{}, ErrRecoveryTargetChanged
+			}
+			return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
+		}
+		if after == nil {
+			return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
+		}
+		if recoverySFTPFileSnapshotOf(after) != beforeSnapshot {
 			return TargetVerifyObservation{}, ErrRecoveryTargetChanged
 		}
-		return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
-	}
-	if after == nil {
-		return TargetVerifyObservation{}, ErrRecoveryTargetUnavailable
-	}
-	if recoverySFTPFileSnapshotOf(after) != beforeSnapshot {
-		return TargetVerifyObservation{}, ErrRecoveryTargetChanged
 	}
 	if _, err := validateRecoveryVerifyCanonicalParents(
 		client, binding, jobID, mode, object,
@@ -9664,6 +9679,21 @@ func prepareRecoveryCreateParents(
 	if validateRecoveryCreateParentAuthority(binding, authority, object) != nil {
 		return recoveryPreparedCreateParents{}, ErrInvalidTargetPermit
 	}
+	components := strings.Split(object.PrivateRelativeLocator, "/")
+	prepared := recoveryPreparedCreateParents{
+		finalPath: path.Join(binding.RootLocator, object.PrivateRelativeLocator),
+		parents:   make([]recoveryCreateParentSnapshot, 0, len(components)-1),
+	}
+	if binding.Direct {
+		parents, handled, err := observeDirectCreateParents(client, binding.RootLocator, components[:len(components)-1], authority.targetMode == TargetModeIsolated)
+		if handled {
+			if err != nil {
+				return recoveryPreparedCreateParents{}, err
+			}
+			prepared.parents = parents
+			return prepared, nil
+		}
+	}
 	if handled, err := validateDirectRecoveryDirectories(client, binding.RootLocator, nil, nil, true); handled {
 		if err != nil {
 			return recoveryPreparedCreateParents{}, err
@@ -9672,11 +9702,6 @@ func prepareRecoveryCreateParents(
 		return recoveryPreparedCreateParents{}, err
 	}
 
-	components := strings.Split(object.PrivateRelativeLocator, "/")
-	prepared := recoveryPreparedCreateParents{
-		finalPath: path.Join(binding.RootLocator, object.PrivateRelativeLocator),
-		parents:   make([]recoveryCreateParentSnapshot, 0, len(components)-1),
-	}
 	current := binding.RootLocator
 	for index, component := range components[:len(components)-1] {
 		current = path.Join(current, component)
@@ -9870,11 +9895,12 @@ func writeRecoveryRegularCreate(
 	}
 	guidedStage(ctx, "verifying")
 	privateMode := os.FileMode(0o600)
-	identityDigest, bytesRead, _, err := readRecoveryPresentRegularFileMode(
+	var localHashVerified bool
+	identityDigest, bytesRead, _, err := readRecoveryPresentRegularFileModeObserved(
 		guidedObserveReadClient(ctx, client), tempPath, PresentExpectation{
 			IdentityDigest: request.ExpectedDigest,
 			Bytes:          request.ExpectedBytes,
-		}, &privateMode,
+		}, &privateMode, &localHashVerified,
 	)
 	if err != nil {
 		return TargetWriteResult{}, err
@@ -9882,8 +9908,10 @@ func writeRecoveryRegularCreate(
 	if identityDigest != request.ExpectedDigest || bytesRead != request.ExpectedBytes {
 		return TargetWriteResult{}, ErrRecoveryTargetChanged
 	}
-	if err := validateRecoveryCanonicalRegularFile(client, tempPath, 0o600); err != nil {
-		return TargetWriteResult{}, err
+	if !localHashVerified {
+		if err := validateRecoveryCanonicalRegularFile(client, tempPath, 0o600); err != nil {
+			return TargetWriteResult{}, err
+		}
 	}
 	if err := revalidateRecoveryCreateParents(
 		client, binding, authority, object, prepared,
@@ -9910,8 +9938,13 @@ func writeRecoveryRegularCreate(
 	if err != nil {
 		return TargetWriteResult{}, err
 	}
-	if err := validateRecoveryCanonicalRegularFile(client, prepared.finalPath, 0o600); err != nil {
-		return TargetWriteResult{}, err
+	// The direct verification immediately above already checked the final
+	// canonical SFTP snapshot and its required mode. No remote operation lies
+	// between it and this point.
+	if !binding.Direct || directRecoveryMetadataClient(client) == nil {
+		if err := validateRecoveryCanonicalRegularFile(client, prepared.finalPath, 0o600); err != nil {
+			return TargetWriteResult{}, err
+		}
 	}
 	if err := revalidateRecoveryCreateParents(
 		client, binding, authority, object, prepared,
@@ -9963,7 +9996,7 @@ func (writer guidedObservedUploadWriter) Write(p []byte) (int, error) {
 }
 
 func guidedObserveReadClient(ctx context.Context, client recoveryTargetSFTPClient) recoveryTargetSFTPClient {
-	if guidedTracker(ctx) == nil {
+	if guidedTracker(ctx) == nil && directRecoveryMetadataClient(client) == nil {
 		return client
 	}
 	return guidedObservedReadClient{recoveryTargetSFTPClient: client, ctx: ctx}
@@ -10356,14 +10389,27 @@ func readRecoveryMarkerFile(
 	client recoveryTargetSFTPClient,
 	value string,
 ) ([]byte, recoverySFTPFileSnapshot, error) {
-	if err := validateRecoveryCanonicalRegularFile(client, value, 0o600); err != nil {
-		return nil, recoverySFTPFileSnapshot{}, err
-	}
-	before, err := client.Lstat(value)
-	if err != nil || before.Size() <= 0 || before.Size() > recoveryWorkspaceMarkerDocumentMaxBytes {
+	direct := directRecoveryMetadataClient(client) != nil
+	var before os.FileInfo
+	var err error
+	if direct {
+		before, err = observeRecoveryCanonicalRegularFile(client, value)
+		if err != nil {
+			return nil, recoverySFTPFileSnapshot{}, err
+		}
+		if before.Mode().Perm() != 0o600 {
+			return nil, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
+		}
+	} else {
+		if err := validateRecoveryCanonicalRegularFile(client, value, 0o600); err != nil {
+			return nil, recoverySFTPFileSnapshot{}, err
+		}
+		before, err = client.Lstat(value)
 		if err != nil {
 			return nil, recoverySFTPFileSnapshot{}, ErrRecoveryTargetUnavailable
 		}
+	}
+	if before.Size() <= 0 || before.Size() > recoveryWorkspaceMarkerDocumentMaxBytes {
 		return nil, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
 	}
 	file, err := client.Open(value)
@@ -10391,12 +10437,20 @@ func readRecoveryMarkerFile(
 	if err := file.Close(); err != nil {
 		return nil, recoverySFTPFileSnapshot{}, ErrRecoveryTargetUnavailable
 	}
-	after, err := client.Lstat(value)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
+	var after os.FileInfo
+	if direct {
+		after, err = observeRecoveryCanonicalRegularFile(client, value)
+		if err != nil {
+			return nil, recoverySFTPFileSnapshot{}, err
 		}
-		return nil, recoverySFTPFileSnapshot{}, ErrRecoveryTargetUnavailable
+	} else {
+		after, err = client.Lstat(value)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
+			}
+			return nil, recoverySFTPFileSnapshot{}, ErrRecoveryTargetUnavailable
+		}
 	}
 	beforeSnapshot := recoverySFTPFileSnapshotOf(before)
 	if len(encoded) == 0 || len(encoded) > recoveryWorkspaceMarkerDocumentMaxBytes ||
@@ -10404,8 +10458,10 @@ func readRecoveryMarkerFile(
 		recoverySFTPFileSnapshotOf(after) != beforeSnapshot {
 		return nil, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
 	}
-	if err := validateRecoveryCanonicalRegularFile(client, value, 0o600); err != nil {
-		return nil, recoverySFTPFileSnapshot{}, err
+	if !direct {
+		if err := validateRecoveryCanonicalRegularFile(client, value, 0o600); err != nil {
+			return nil, recoverySFTPFileSnapshot{}, err
+		}
 	}
 	return encoded, beforeSnapshot, nil
 }
@@ -10423,6 +10479,18 @@ func readRecoveryPresentRegularFileMode(
 	finalPath string,
 	expectation PresentExpectation,
 	requiredMode *os.FileMode,
+) (string, int64, recoverySFTPFileSnapshot, error) {
+	return readRecoveryPresentRegularFileModeObserved(client, finalPath, expectation, requiredMode, nil)
+}
+
+// localHashVerified reports that the returned snapshot was just re-observed
+// through SFTP after the descriptor-pinned target-side read.
+func readRecoveryPresentRegularFileModeObserved(
+	client recoveryTargetSFTPClient,
+	finalPath string,
+	expectation PresentExpectation,
+	requiredMode *os.FileMode,
+	localHashVerified *bool,
 ) (string, int64, recoverySFTPFileSnapshot, error) {
 	before, err := observeRecoveryCanonicalRegularFile(client, finalPath)
 	if err != nil {
@@ -10456,6 +10524,32 @@ func readRecoveryPresentRegularFileMode(
 		_ = file.Close()
 		return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
 	}
+	if digest, handled, hashErr := guidedLocalHash(client, finalPath, expectation.Bytes); handled {
+		if hashErr != nil {
+			_ = file.Close()
+			return "", 0, recoverySFTPFileSnapshot{}, hashErr
+		}
+		after, statErr := file.Stat()
+		closeErr := file.Close()
+		if statErr != nil || after == nil || closeErr != nil {
+			return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetUnavailable
+		}
+		if recoverySFTPFileSnapshotOf(after) != beforeSnapshot {
+			return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
+		}
+		canonical, canonicalErr := observeRecoveryCanonicalRegularFile(client, finalPath)
+		if canonicalErr != nil {
+			return "", 0, recoverySFTPFileSnapshot{}, canonicalErr
+		}
+		if recoverySFTPFileSnapshotOf(canonical) != beforeSnapshot {
+			return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetChanged
+		}
+		guidedRecordVerifiedRead(client, expectation, digest, expectation.Bytes)
+		if localHashVerified != nil {
+			*localHashVerified = true
+		}
+		return digest, expectation.Bytes, beforeSnapshot, nil
+	}
 	hasher := sha256.New()
 	copied, err := copyRecoveryExact(hasher, file, expectation.Bytes)
 	if err != nil || copied != expectation.Bytes {
@@ -10485,7 +10579,9 @@ func readRecoveryPresentRegularFileMode(
 	if err := file.Close(); err != nil {
 		return "", 0, recoverySFTPFileSnapshot{}, ErrRecoveryTargetUnavailable
 	}
-	return hex.EncodeToString(hasher.Sum(nil)), copied, beforeSnapshot, nil
+	digest := hex.EncodeToString(hasher.Sum(nil))
+	guidedRecordVerifiedRead(client, expectation, digest, copied)
+	return digest, copied, beforeSnapshot, nil
 }
 
 func recoveryOwnedJobDirObservation(
