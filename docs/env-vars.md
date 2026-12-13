@@ -116,6 +116,8 @@
 
 ## 备份资产设置
 
+内置 Worker 的 ClamAV 病毒库随 Core 镜像提供，无需设置更新地址或下载凭据。更新方式见[部署指南](deployment.md#运行架构)。
+
 本节默认值、范围和重启标记对应 [Settings 注册表](../backend/internal/settings/service.go)。类型为整数的字节配额单位均为字节。启用开关默认关闭，填写 `true` 只是请求启用，实际仍须满足[备份资产启用合同](spec/domains/backup-enablement.md)。
 
 快捷恢复沿用现有备份资产与恢复准入设置。目标端工具随 Core 镜像打包，路径在构建时确定。直接启动容器需要目标节点的 SSH 用户能够访问 Docker socket。选择原生 Compose 管理还需要目标节点已有兼容的 Docker Compose v2 或更高版本，见[备份恢复操作](admin/backup-recovery.md#从恢复页开始)。
