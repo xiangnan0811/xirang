@@ -15,6 +15,18 @@
 - 保全数据库、配置、匹配密钥和备份副本。等待在途恢复完成，排空并停止旧进程后切换配套的 Core、前端和目标工具。既有目标目录和运行中的容器不会随升级或回退自动转换。回退前先核对已经交付的文件及服务，避免重复启动。
 - 旧版 Core 无法读取包含 `readiness_timeout` 或 `readiness_failed` 的交付详情。保留新版数据库直接回退时，相关历史链接可能显示不可用。需要查询这类记录时请使用支持新回执的版本。若必须恢复升级前的快照，请先保全升级后的数据库和匹配密钥，核对快照之后已交付的目录和容器。
 
+## [0.79.0](https://github.com/xiangnan0811/xirang/compare/v0.78.3...v0.79.0) (2026-12-13)
+
+
+### ✨ Features
+
+* **backup:** 完善跨节点恢复、应用交付与恢复记录 ([#798](https://github.com/xiangnan0811/xirang/issues/798)) ([bfcb273](https://github.com/xiangnan0811/xirang/commit/bfcb27385a788d3c09a33bbc79591fca358d69e5))
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 更新内置 ClamAV 病毒库并恢复扫描验收 ([#800](https://github.com/xiangnan0811/xirang/issues/800)) ([1a740b7](https://github.com/xiangnan0811/xirang/commit/1a740b756537d8287716a129605be3c4abb43d7e))
+
 ## [0.78.3](https://github.com/xiangnan0811/xirang/compare/v0.78.2...v0.78.3) (2026-12-12)
 
 ### 备份与恢复
