@@ -39,6 +39,8 @@ GitHub 设置应保护 `main`、禁止直接 push、要求 CI 通过、使用 sq
 
 ## Release PR 与镜像发布
 
+内置扫描验收报告病毒库超过七天时，核对 `deploy/allinone/Dockerfile` 的 `scanner-definitions` 固定摘要和 `daily.cvd` 的签名构建时间。上游标签的推送时间不能证明数据时效。更新时仅从官方 ClamAV 镜像读取 `main.cvd`、`daily.cvd` 和 `bytecode.cvd`，保留项目的引擎版本和 `sigtool` 签名验证。两个平台均需通过 `scripts/test-bundled-scanner.py` 的干净与 EICAR 归档检查，不能忽略标准错误中的过期警告。临近七天时应为后续发行检查留出时间。
+
 普通 PR 的提交语义和合并前门禁由贡献指南规定。合并后检查 [Release Please](../../.github/workflows/release-please.yml) 是否成功创建或更新 Release PR；没有生成正式 release 时，交付说明明确记录没有预期的 GitHub Release 或 Docker Hub 发布，仍需处理自动化失败。
 
 Core PostgreSQL client／`libpq` 与 Worker 传递 `libpq` 的 `18.6-r0` → `18.7-r0`
