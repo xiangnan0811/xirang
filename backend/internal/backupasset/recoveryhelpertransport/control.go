@@ -15,9 +15,10 @@ import (
 // inventory. It is shared with the helper and admits inventories over 16 MiB.
 const MaxRequestBytes = recoverytarget.MaxFrameBytes
 
-// MaxResponseBytes bounds the complete helper response, including a describe
-// result containing up to 128 service names of up to 255 bytes each.
-const MaxResponseBytes = 64 << 10
+// MaxResponseBytes bounds authenticated service metadata from a one-MiB
+// manifest, including JSON escaping and up to 256 project-relative mounts.
+// Capture grows with actual output rather than allocating this budget eagerly.
+const MaxResponseBytes = 8 << 20
 
 // Request and Response are the helper's versioned protocol types. Run returns
 // the exact response frame rather than re-encoding it.
@@ -142,16 +143,11 @@ func (st *Staged) Run(ctx context.Context, frame Frame, beforeStart func(context
 	}
 	stop := watchTransport(ctx, st.client)
 	defer stop()
-	if err := st.checkDirectories(ctx); err != nil {
+	if err := st.checkObjects(ctx, true, true); err != nil {
 		st.unsafe = true
 		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
 	}
-	id, err := st.observe(ctx, st.binary.name)
-	if err != nil || !st.binary.id.sameFile(id) || !st.acceptFile(id) {
-		st.unsafe = true
-		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
-	}
-	// Contents were read back and hashed during Stage. An unchanged device,
+	// Contents were read and hashed during Stage. An unchanged device,
 	// inode, ownership, mode, size and nanosecond modification/change times
 	// establish that the verified bytes are still the same without repeatedly
 	// transferring the whole helper on each run.

@@ -156,6 +156,7 @@ func TestConfigExportAlwaysOmitsInternalPipelineRevisions(t *testing.T) {
 			for _, row := range []model.SystemSetting{
 				{Key: settings.ProcessingContentPipelineRevisionKey, Value: "7"},
 				{Key: settings.ProcessingOCRPipelineRevisionKey, Value: "8"},
+				{Key: settings.GuidedRecoveryEnrollmentKey, Value: "2026-12-12T15:46:00Z"},
 				{Key: "storage.min_free_gb", Value: "42"},
 			} {
 				if err := db.Create(&row).Error; err != nil {
@@ -181,15 +182,16 @@ func TestConfigExportAlwaysOmitsInternalPipelineRevisions(t *testing.T) {
 			}
 			body := response.Body.String()
 			if strings.Contains(body, settings.ProcessingContentPipelineRevisionKey) ||
-				strings.Contains(body, settings.ProcessingOCRPipelineRevisionKey) || !strings.Contains(body, "storage.min_free_gb") {
-				t.Fatalf("internal revisions leaked or public setting disappeared: %s", body)
+				strings.Contains(body, settings.ProcessingOCRPipelineRevisionKey) ||
+				strings.Contains(body, settings.GuidedRecoveryEnrollmentKey) || !strings.Contains(body, "storage.min_free_gb") {
+				t.Fatalf("internal setting leaked or public setting disappeared: %s", body)
 			}
 		})
 	}
 }
 
 func TestConfigImportRejectsInternalPipelineRevisions(t *testing.T) {
-	for _, key := range []string{settings.ProcessingContentPipelineRevisionKey, settings.ProcessingOCRPipelineRevisionKey} {
+	for _, key := range []string{settings.ProcessingContentPipelineRevisionKey, settings.ProcessingOCRPipelineRevisionKey, settings.GuidedRecoveryEnrollmentKey} {
 		t.Run(key, func(t *testing.T) {
 			db := openConfigHandlerTestDB(t)
 			if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {

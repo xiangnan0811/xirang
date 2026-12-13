@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { CircleCheck, CircleDashed, ClipboardList, FolderSearch, LayoutDashboard } from "lucide-react";
+import { ArrowLeft, CircleCheck, CircleDashed, ClipboardList, FolderSearch, History, LayoutDashboard } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -23,11 +23,13 @@ import {
 } from "@/features/backup-assets/backup-assets-route-state";
 import { RecoveryPlanWizard } from "@/features/backup-assets/recovery-plan-wizard";
 import { GuidedRecoveryProgress } from "@/features/backup-assets/guided-recovery-progress";
+import { RECOVERY_HISTORY_HEADING_ID, RecoveryHistoryPanel } from "@/features/backup-assets/recovery-history-panel";
 import { useBackupRecovery } from "@/features/backup-assets/use-backup-recovery";
 import { BACKUP_FILES_PATH, canAccessBackupData, normalizeAppPathname } from "@/lib/backup-navigation";
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 
 const recoveryOverviewHref = serializeBackupAssetsRoute(defaultBackupAssetsRouteState("overview"));
+const recoveryHistoryHref = serializeBackupAssetsRoute(defaultBackupAssetsRouteState("recovery"));
 
 export function BackupsRecoveryPage() {
   const location = useLocation();
@@ -61,6 +63,14 @@ function GuidedJobRoute({ route, planId }: { route: BackupAssetsRouteState; plan
           <DataSurfaceHeader
             title={<span id="backup-assets-recovery-title">{t("backups.recoveryTitle")}</span>}
             headingLevel="h2"
+            actions={(
+              <Button variant="ghost" size="sm" className={ACTION_CLASS} asChild>
+                <Link to={recoveryHistoryHref}>
+                  <ArrowLeft className="size-4" aria-hidden />
+                  {t("recoveryHistory.backToHistory")}
+                </Link>
+              </Button>
+            )}
           />
           <DataSurfaceContent className="p-4 sm:p-6">
             {available ? (
@@ -161,6 +171,7 @@ function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
 
   return (
     <RecoveryDefaultView
+      token={token}
       role={role}
       authTransitioning={authTransitioning}
       taskId={route.taskId}
@@ -172,6 +183,7 @@ function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
 const ACTION_CLASS = "touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9";
 
 interface RecoveryDefaultViewProps {
+  token: string | null;
   role: AuthRole | null;
   authTransitioning: boolean;
   taskId: number | undefined;
@@ -179,14 +191,16 @@ interface RecoveryDefaultViewProps {
 }
 
 /**
- * Default Recovery view: route context plus exactly one role-aware primary action.
- * Browsing stays on the Files route; nothing here probes data or recovery APIs.
+ * Default Recovery view: route context plus exactly one role-aware primary action, then, for an admin, their
+ * own guided restores filtered by the route's point or task. Browsing stays on the Files route; nothing here
+ * reads backup data or writes recovery state.
  */
-function RecoveryDefaultView({ role, authTransitioning, taskId, recoveryPointId }: RecoveryDefaultViewProps) {
+function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryPointId }: RecoveryDefaultViewProps) {
   const { t } = useTranslation();
   const dataRole = canAccessBackupData(role);
   const canBrowse = dataRole && !authTransitioning;
   const hasPoint = recoveryPointId !== undefined;
+  const historyToken = role === "admin" && !authTransitioning ? token : null;
   // Task context is a separate destination only once an exact point is the primary target.
   const taskDataHref = canBrowse && hasPoint && taskId !== undefined ? backupAssetsTaskContextHref(taskId) : null;
   const showOverviewSecondary = canBrowse && !hasPoint;
@@ -207,7 +221,7 @@ function RecoveryDefaultView({ role, authTransitioning, taskId, recoveryPointId 
       : t("backups.recovery.operatorNote");
 
   return (
-    <Stagger>
+    <Stagger className="space-y-5">
       <Reveal>
         <DataSurface aria-labelledby="backup-assets-recovery-title">
           <DataSurfaceHeader
@@ -248,6 +262,21 @@ function RecoveryDefaultView({ role, authTransitioning, taskId, recoveryPointId 
                     </Link>
                   </Button>
                 )}
+                {historyToken !== null ? (
+                  // The history sits below the evidence card, off the first screen on narrow layouts.
+                  <Button
+                    variant="outline"
+                    className={ACTION_CLASS}
+                    onClick={() => {
+                      const heading = document.getElementById(RECOVERY_HISTORY_HEADING_ID);
+                      heading?.scrollIntoView?.({ block: "start" });
+                      heading?.focus();
+                    }}
+                  >
+                    <History className="size-4" aria-hidden />
+                    {t(hasPoint ? "recoveryHistory.pointHistory" : "recoveryHistory.title")}
+                  </Button>
+                ) : null}
               </div>
             </section>
 
@@ -312,6 +341,16 @@ function RecoveryDefaultView({ role, authTransitioning, taskId, recoveryPointId 
           </DataSurfaceContent>
         </DataSurface>
       </Reveal>
+      {historyToken !== null ? (
+        <Reveal>
+          <RecoveryHistoryPanel
+            key={JSON.stringify([taskId ?? null, recoveryPointId ?? null])}
+            token={historyToken}
+            taskId={taskId}
+            recoveryPointId={recoveryPointId}
+          />
+        </Reveal>
+      ) : null}
     </Stagger>
   );
 }

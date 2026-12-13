@@ -17,6 +17,8 @@ import { getTaskFailureSummary } from "@/lib/api/task-failure-summary-api";
 import { useNotificationContextOwner } from "@/hooks/use-notification-context-owner";
 import { parseNotificationAlertTarget, readNotificationConfigReturn, withoutNotificationConfigReturn } from "@/lib/notification-config-context";
 import { NotificationConfigLinks } from "@/components/notification-config-links";
+import { GuidedRecoveryNotificationsCard } from "@/components/guided-recovery-notifications";
+import { useGuidedRecoveryNotifications } from "@/hooks/use-guided-recovery-notifications";
 
 type AlertUnreadStats = { total: number; critical: number; warning: number };
 
@@ -35,6 +37,7 @@ export function NotificationsPage() {
   const { globalSearch, setGlobalSearch, refreshVersion } = useSharedContext();
   const { fetchAlertDeliveryStats } = useAlertsContext();
   const { integrations, refreshIntegrations } = useIntegrationsContext();
+  const recoveryNotifications = useGuidedRecoveryNotifications(token, role);
 
   useEffect(() => {
     void refreshIntegrations();
@@ -391,6 +394,10 @@ export function NotificationsPage() {
           },
         ]}
       />
+
+      {recoveryNotifications.enabled && owner.active ? (
+        <GuidedRecoveryNotificationsCard state={recoveryNotifications} />
+      ) : null}
 
       <DeliveryStatsCard fetchAlertDeliveryStats={fetchAlertDeliveryStats} />
 

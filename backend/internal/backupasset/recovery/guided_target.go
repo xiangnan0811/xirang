@@ -210,15 +210,23 @@ func loadGuidedTargetTx(ctx context.Context, tx *gorm.DB, plan model.BackupAsset
 	if result.RowsAffected == 0 {
 		return model.BackupAssetGuidedTarget{}, false, nil
 	}
+	if result.RowsAffected != 1 || ValidateGuidedTarget(plan, target) != nil {
+		return model.BackupAssetGuidedTarget{}, false, ErrRecoveryTargetUnavailable
+	}
+	return target, true, nil
+}
+
+// ValidateGuidedTarget checks the same immutable direct-target evidence for batch readers.
+func ValidateGuidedTarget(plan model.BackupAssetRecoveryPlan, target model.BackupAssetGuidedTarget) error {
 	parent, leaf, valid := splitGuidedAbsoluteDestination(plan.EncryptedTargetRootLocator + "/" + target.EncryptedLeaf)
 	digest, err := settings.RecoveryTargetRootLocatorDigest(plan.TargetNodeID, plan.TargetRootID, plan.EncryptedTargetRootLocator)
-	if result.RowsAffected != 1 || plan.Endpoint != GuidedPlanEndpoint ||
+	if plan.Endpoint != GuidedPlanEndpoint ||
 		TargetMode(plan.TargetMode) != TargetModeIsolated || ConflictPolicy(plan.ConflictPolicy) != ConflictFailOnConflict ||
 		target.PlanID != plan.ID || target.TargetNodeID != plan.TargetNodeID || target.TargetRootID != plan.TargetRootID ||
 		!strings.HasPrefix(target.TargetRootID, "guided-") || len(target.TargetRootID) != 32 ||
 		!valid || parent != plan.EncryptedTargetRootLocator || leaf != target.EncryptedLeaf ||
 		err != nil || digest != plan.RootLocatorDigest || target.ParentInode == 0 || target.ParentMountID == 0 {
-		return model.BackupAssetGuidedTarget{}, false, ErrRecoveryTargetUnavailable
+		return ErrRecoveryTargetUnavailable
 	}
-	return target, true, nil
+	return nil
 }

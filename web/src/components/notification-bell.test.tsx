@@ -1,16 +1,37 @@
 import "@testing-library/jest-dom/vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
+import { http, HttpResponse } from "msw";
 import { setLanguage } from "@/i18n";
+import { bumpAuthSessionGeneration } from "@/lib/api/core";
+import { server } from "@/test/mocks/server";
 import { NotificationBell } from "./notification-bell";
 
-const { navigateMock, getAlertUnreadCountMock, getRecentAlertsMock } = vi.hoisted(() => ({
+const { navigateMock, getAlertUnreadCountMock, getRecentAlertsMock, authRef } = vi.hoisted(() => ({
   navigateMock: vi.fn(),
   getAlertUnreadCountMock: vi.fn(),
   getRecentAlertsMock: vi.fn(),
+  authRef: { current: { role: "admin" as "admin" | "operator" | "viewer" | null } },
 }));
+
+vi.mock("@/context/auth-context.hooks", () => ({
+  useAuth: () => authRef.current,
+}));
+
+const API = "/api/v1";
+const PLAN_ID = "a".repeat(32);
+const JOB_ID = "b".repeat(32);
+const ok = (data: unknown) => HttpResponse.json({ code: 0, message: "ok", data });
+const unread = (items: unknown[]) => ok({ schema_version: 1, unread_count: items.length, items });
+const notice = (overrides: Record<string, unknown> = {}) => ({
+  job_id: JOB_ID,
+  plan_id: PLAN_ID,
+  outcome: "partial",
+  created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+  ...overrides,
+});
 
 vi.mock("react-router-dom", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>(
@@ -39,6 +60,7 @@ function renderBell(token: string | null = "test-token") {
 
 describe("NotificationBell", () => {
   beforeEach(() => {
+    authRef.current = { role: "admin" };
     navigateMock.mockReset();
     getAlertUnreadCountMock.mockReset();
     getRecentAlertsMock.mockReset();
@@ -202,5 +224,104 @@ describe("NotificationBell", () => {
     renderBell(null);
 
     expect(getAlertUnreadCountMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("NotificationBell 恢复结果通知", () => {
+  beforeEach(() => {
+    authRef.current = { role: "admin" };
+    navigateMock.mockReset();
+    getAlertUnreadCountMock.mockReset();
+    getRecentAlertsMock.mockReset();
+    getAlertUnreadCountMock.mockResolvedValue({ total: 2, critical: 1, warning: 1 });
+    getRecentAlertsMock.mockResolvedValue([]);
+  });
+
+  it("管理员未读恢复结果单独计入名称，打开后标记已读并跳转到可回看的恢复作业", async () => {
+    const user = userEvent.setup();
+    const reads: { path: string; body: unknown; auth: string | null }[] = [];
+    let read = false;
+    server.use(
+      http.get(`${API}/recovery-jobs/notifications`, () => unread(read ? [] : [notice()])),
+      http.post(`${API}/recovery-jobs/:id/notification-read`, async ({ request, params }) => {
+        reads.push({ path: String(params.id), body: await request.json(), auth: request.headers.get("Authorization") });
+        read = true;
+        return ok({ schema_version: 1 });
+      }),
+    );
+
+    renderBell();
+
+    // Alert badge and severity totals keep their meaning; restore results are a separate suffix.
+    const trigger = await screen.findByRole("button", { name: "通知，2 条未读（严重 1，警告 1）；1 条恢复结果未读" });
+    expect(screen.getByText("2")).toBeInTheDocument();
+    expect(screen.getByTestId("guided-recovery-unread-dot")).toBeInTheDocument();
+
+    await user.click(trigger);
+    const item = await screen.findByRole("menuitem", { name: "查看恢复结果：文件已恢复，启动未完成，作业 bbbbbbbb" });
+    await user.click(item);
+
+    expect(navigateMock).toHaveBeenCalledWith(`/app/backups/recovery?planId=${PLAN_ID}&jobId=${JOB_ID}&guided=1`);
+    await waitFor(() => expect(reads).toEqual([{ path: JOB_ID, body: {}, auth: "Bearer test-token" }]));
+    await waitFor(() => expect(screen.queryByTestId("guided-recovery-unread-dot")).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "通知，2 条未读（严重 1，警告 1）" })).toBeInTheDocument();
+  });
+
+  it("非管理员不读取恢复结果通知", async () => {
+    authRef.current = { role: "operator" };
+    let calls = 0;
+    server.use(http.get(`${API}/recovery-jobs/notifications`, () => {
+      calls += 1;
+      return unread([notice()]);
+    }));
+
+    renderBell();
+
+    expect(await screen.findByRole("button", { name: "通知，2 条未读（严重 1，警告 1）" })).toBeInTheDocument();
+    expect(calls).toBe(0);
+    expect(screen.queryByTestId("guided-recovery-unread-dot")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["服务失败", () => HttpResponse.json({ code: 500, message: "boom", data: null }, { status: 500 })],
+    ["未读数与列表不符", () => ok({ schema_version: 1, unread_count: 3, items: [notice()] })],
+    ["未知结果类型", () => unread([notice({ outcome: "done" })])],
+  ])("读取失败（%s）时不伪装为无通知，可在下拉中重试", async (_name, failure) => {
+    const user = userEvent.setup();
+    let failing = true;
+    server.use(http.get(`${API}/recovery-jobs/notifications`, () => (failing ? failure() : unread([notice({ outcome: "success" })]))));
+
+    renderBell();
+
+    await user.click(await screen.findByRole("button", { name: "通知，2 条未读（严重 1，警告 1）" }));
+    const retry = await screen.findByRole("menuitem", { name: "重新读取恢复结果" });
+    expect(retry).toHaveTextContent("恢复结果读取失败");
+    expect(screen.queryByTestId("guided-recovery-unread-dot")).not.toBeInTheDocument();
+
+    failing = false;
+    await user.click(retry);
+    expect(await screen.findByRole("menuitem", { name: "查看恢复结果：恢复完成，应用已启动，作业 bbbbbbbb" })).toBeInTheDocument();
+  });
+
+  it("身份切换后立即隐藏上一身份的恢复结果", async () => {
+    let pendingForB = false;
+    server.use(http.get(`${API}/recovery-jobs/notifications`, ({ request }) => {
+      if (request.headers.get("Authorization") === "Bearer token-b") {
+        pendingForB = true;
+        return new Promise<never>(() => undefined);
+      }
+      return unread([notice()]);
+    }));
+
+    const view = renderBell("token-a");
+    expect(await screen.findByTestId("guided-recovery-unread-dot")).toBeInTheDocument();
+
+    act(() => {
+      bumpAuthSessionGeneration();
+    });
+    view.rerender(<MemoryRouter><NotificationBell token="token-b" /></MemoryRouter>);
+
+    expect(screen.queryByTestId("guided-recovery-unread-dot")).not.toBeInTheDocument();
+    await waitFor(() => expect(pendingForB).toBe(true));
   });
 });

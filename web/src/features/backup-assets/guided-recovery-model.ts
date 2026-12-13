@@ -1,5 +1,14 @@
-import { isGuidedDestination, type GuidedDelivery, type GuidedDeliveryProgress } from "@/lib/api/guided-recovery-api";
+import {
+  isGuidedDestination,
+  type GuidedCheckResult,
+  type GuidedDelivery,
+  type GuidedDeliveryProgress,
+  type GuidedManagementInfo,
+  type GuidedPortBinding,
+  type GuidedProgressStage,
+} from "@/lib/api/guided-recovery-api";
 import type { RecoveryJob, RecoveryPreflight, RecoveryPreflightReason } from "@/lib/api/backup-recovery-api";
+import { formatTime, formatTimeOnly } from "@/lib/date-utils";
 
 /** Opaque plan/job identities a caller may keep in its route to reattach progress. */
 export interface GuidedRecoveryRoute {
@@ -108,20 +117,32 @@ export type GuidedProgressSummary =
   | "starting"
   | "checking"
   | "running"
+  /** Files delivered and the app confirmed started, but the restore stopped before readiness was confirmed. */
+  | "startedUnconfirmed"
   | "canceling"
   | "canceled"
   | "failed"
   | "unknown";
+
+/**
+ * The app as far as persisted evidence shows. `started`: an exact start receipt, readiness not confirmed;
+ * `not_started`: confirmed not started; `unconfirmed`: the restore stopped with no start evidence either way.
+ */
+export type GuidedAppState = "starting" | "checking" | "ready" | "started" | "not_started" | "unconfirmed";
 
 export interface GuidedProgressView {
   summary: GuidedProgressSummary;
   steps: Array<{ key: GuidedStepKey; status: GuidedStepStatus }>;
   /** True only when the persisted delivery says the files are in the destination. */
   filesPublished: boolean;
-  /** Only when the persisted delivery reached a readiness phase. */
-  appReadiness: "checking" | "ready" | null;
+  /** Only when a start was requested and the delivery reached the app or stopped after files were delivered. */
+  app: GuidedAppState | null;
   terminal: boolean;
 }
+
+const STAGE_STEP: Record<GuidedProgressStage, number> = {
+  preparing: 0, uploading: 1, verifying: 2, publishing: 3, starting: 4, checking: 5,
+};
 
 const JOB_FAILED: Partial<Record<RecoveryJob["outcome"], true>> = { failed: true, needs_attention: true };
 const JOB_FILES_DONE: Partial<Record<RecoveryJob["outcome"], true>> = { succeeded: true, degraded: true };
@@ -133,6 +154,38 @@ function filesProgressIndex(job: RecoveryJob | null, delivery: GuidedDelivery | 
   if (job === null || job.outcome === "queued") return 0;
   if (job.outcome === "verifying") return 2;
   return 1;
+}
+
+/** Failures the server records only after the app started: its readiness check timed out or failed. */
+const READINESS_FAILURES: Partial<Record<string, true>> = { readiness_timeout: true, readiness_failed: true };
+
+/**
+ * The start has server evidence: an exact start receipt, or a readiness failure the server records only for a
+ * started app. Nothing else (a stage observation, a phase reached earlier) counts.
+ */
+export function guidedAppStartConfirmed(delivery: GuidedDelivery): boolean {
+  return delivery.filesPublished && delivery.startRequested && (delivery.appStarted === true ||
+    (delivery.appStarted === null && delivery.failureCode !== null && READINESS_FAILURES[delivery.failureCode] === true));
+}
+
+/**
+ * Where a stopped restore halted. Files steps use the persisted job and delivery, refined forward by the
+ * recorded stopping stage. An app step counts as done only with an exact start receipt: without one the
+ * start step is left unconfirmed rather than marked failed.
+ */
+function haltedStep(
+  delivery: GuidedDelivery | null, current: number, keys: readonly GuidedStepKey[],
+): { index: number; confirmed: boolean } | null {
+  if (current >= keys.length) return null;
+  if (delivery?.filesPublished && delivery.startRequested) {
+    if (guidedAppStartConfirmed(delivery)) return { index: 5, confirmed: true };
+    return { index: 4, confirmed: delivery.appStarted === false };
+  }
+  const stopped = delivery?.stoppedStage ?? null;
+  const observed = stopped === null ? current : STAGE_STEP[stopped];
+  // A recorded stage before the files are delivered can only move the stop later than the job shows.
+  const index = observed > current && observed < 4 ? observed : current;
+  return { index, confirmed: true };
 }
 
 /**
@@ -153,19 +206,21 @@ export function guidedProgressView(job: RecoveryJob | null, delivery: GuidedDeli
   let summary: GuidedProgressSummary;
   /** The one step that stopped short: failed, or unconfirmed when the outcome is unknown. */
   let haltedAt: number | null = null;
+  /** Whether the halted step's failure is confirmed; otherwise it shows as unknown. */
+  let haltConfirmed = true;
   let terminal = false;
-  if (delivery?.phase === "failed") {
-    summary = "failed";
-    haltedAt = current < keys.length ? current : null;
-    terminal = true;
-  } else if (delivery?.phase === "unknown") {
-    summary = "unknown";
-    // Steps before `current` keep their durable evidence; past the last step nothing is left unconfirmed.
-    haltedAt = current < keys.length ? current : null;
+  const settled = delivery !== null && (delivery.phase === "failed" || delivery.phase === "unknown");
+  if (delivery !== null && settled) {
+    const halt = haltedStep(delivery, current, keys);
+    haltedAt = halt?.index ?? null;
+    haltConfirmed = delivery.phase === "failed" && halt?.confirmed !== false;
+    summary = delivery.phase === "failed" ? "failed" : "unknown";
+    // A confirmed start is real progress: the stop happened while readiness was being confirmed.
+    if (guidedAppStartConfirmed(delivery)) summary = "startedUnconfirmed";
     terminal = true;
   } else if (job !== null && JOB_FAILED[job.outcome] && !delivery?.filesPublished) {
     summary = "failed";
-    haltedAt = current;
+    haltedAt = haltedStep(delivery, current, keys)?.index ?? current;
     terminal = true;
   } else if (job?.outcome === "canceled" && !delivery?.filesPublished) {
     summary = "canceled";
@@ -176,29 +231,45 @@ export function guidedProgressView(job: RecoveryJob | null, delivery: GuidedDeli
     summary = startRequested ? "running" : "published";
     terminal = true;
   } else if (delivery?.phase === "published") {
+    // Delivered, but not settled: only the server's succeeded or failed result ends the restore.
     summary = "published";
-    terminal = !startRequested;
   } else if (delivery?.phase === "starting" || delivery?.phase === "checking") {
     summary = delivery.phase;
   } else {
     summary = (["preparing", "receiving", "verifying", "publishing"] as const)[Math.min(current, 3)]!;
   }
 
+  const halted = haltedAt === null ? null : Math.min(haltedAt, keys.length - 1);
   const steps = keys.map((key, index) => {
     let status: GuidedStepStatus;
-    if (haltedAt !== null && index === Math.min(haltedAt, keys.length - 1)) {
-      status = summary === "unknown" ? "unknown" : "failed";
-    } else if (index < current) status = "done";
+    if (halted !== null && index === halted) status = haltConfirmed ? "failed" : "unknown";
+    else if (index < (halted ?? current)) status = "done";
     else if (index === current && !terminal) status = "active";
     else status = "pending";
     return { key, status };
   });
 
-  let appReadiness: GuidedProgressView["appReadiness"] = null;
-  if (startRequested && delivery?.phase === "checking") appReadiness = "checking";
-  if (startRequested && delivery?.phase === "succeeded") appReadiness = "ready";
+  let app: GuidedAppState | null = null;
+  if (startRequested && delivery !== null) {
+    if (delivery.phase === "starting") app = "starting";
+    else if (delivery.phase === "checking") app = "checking";
+    else if (delivery.phase === "succeeded") app = "ready";
+    else if (settled && delivery.filesPublished) {
+      app = guidedAppStartConfirmed(delivery)
+        ? "started"
+        : delivery.appStarted === false ? "not_started" : "unconfirmed";
+    }
+  }
 
-  return { summary, steps, filesPublished: delivery?.filesPublished === true, appReadiness, terminal };
+  return { summary, steps, filesPublished: delivery?.filesPublished === true, app, terminal };
+}
+
+/**
+ * Whether to offer a readiness recheck: only for a finished restore whose files were delivered and whose
+ * start has an exact receipt. A recheck reads the app's state; it never changes the restore's outcome.
+ */
+export function guidedRecheckable(delivery: GuidedDelivery, view: GuidedProgressView): boolean {
+  return view.terminal && delivery.startRequested && delivery.filesPublished && delivery.appStarted === true;
 }
 
 const JOB_CANCELABLE: Partial<Record<RecoveryJob["outcome"], true>> = { queued: true, running: true, verifying: true };
@@ -228,23 +299,190 @@ export function guidedServerNow(clientNow: number, observedAt: number | null, se
   return Math.max(clientNow, serverInstant + Math.max(0, clientNow - observedAt));
 }
 
+/**
+ * `running`: accepted until now; `total`: accepted until the recorded finish; `observed`: finished, but only
+ * the last observation is known, so the duration is a lower bound and never presented as the total.
+ */
+export type GuidedElapsedKind = "running" | "total" | "observed";
+
 export interface GuidedTiming {
-  elapsedMs: number;
-  remainingMs: number;
+  /** When the server accepted the job; the execution limit counts from here, queue time included. */
+  acceptedAt: number;
+  elapsedMs: number | null;
+  elapsedKind: GuidedElapsedKind;
+  remainingMs: number | null;
   /** The recorded limit has passed but the server has not settled the job yet; never shown as a timeout. */
   deadlinePassed: boolean;
-  /** Set only while the job runs and nothing new was observed for `GUIDED_QUIET_AFTER_MS`. */
+  /** How long after the limit the server settled the job, when both instants are recorded. */
+  overrunMs: number | null;
+  /** Set only while the job runs and no data progress was observed for `GUIDED_QUIET_AFTER_MS`. */
   quietSince: number | null;
+  /** While quiet: a heartbeat newer than that window shows the worker is still alive. */
+  heartbeatFresh: boolean;
 }
 
-export function guidedTiming(progress: GuidedDeliveryProgress, now: number, terminal: boolean): GuidedTiming {
-  const end = terminal ? progress.updatedAt : now;
+export interface GuidedTimingInput {
+  /** Job acceptance: the progress `started_at`, else the job's creation time. */
+  acceptedAt: number;
+  progress: GuidedDeliveryProgress | null;
+  finishedAt: number | null;
+  now: number;
+  terminal: boolean;
+}
+
+export function guidedTiming({ acceptedAt, progress, finishedAt, now, terminal }: GuidedTimingInput): GuidedTiming {
+  const deadlineAt = progress?.deadlineAt ?? null;
+  let elapsedKind: GuidedElapsedKind = "running";
+  let end: number | null = now;
+  if (terminal) {
+    elapsedKind = finishedAt !== null ? "total" : "observed";
+    end = finishedAt ?? progress?.updatedAt ?? null;
+  }
+  const quietSince = !terminal && progress !== null && now - progress.updatedAt >= GUIDED_QUIET_AFTER_MS
+    ? progress.updatedAt
+    : null;
+  const heartbeatAt = progress?.heartbeatAt ?? null;
   return {
-    elapsedMs: Math.max(0, end - progress.startedAt),
-    remainingMs: Math.max(0, progress.deadlineAt - now),
-    deadlinePassed: !terminal && now >= progress.deadlineAt,
-    quietSince: !terminal && now - progress.updatedAt >= GUIDED_QUIET_AFTER_MS ? progress.updatedAt : null,
+    acceptedAt,
+    elapsedMs: end === null ? null : Math.max(0, end - acceptedAt),
+    elapsedKind,
+    remainingMs: deadlineAt === null || terminal ? null : Math.max(0, deadlineAt - now),
+    deadlinePassed: !terminal && deadlineAt !== null && now >= deadlineAt,
+    overrunMs: terminal && finishedAt !== null && deadlineAt !== null && finishedAt > deadlineAt
+      ? finishedAt - deadlineAt
+      : null,
+    quietSince,
+    heartbeatFresh: quietSince !== null && heartbeatAt !== null && now - heartbeatAt < GUIDED_QUIET_AFTER_MS,
   };
+}
+
+/** When the stage now in progress (or last stopped in) was entered, from the recorded stage events. */
+export function guidedStageSince(progress: GuidedDeliveryProgress, stage: GuidedProgressStage): number | null {
+  for (let index = progress.events.length - 1; index >= 0; index -= 1) {
+    const event = progress.events[index]!;
+    if (event.stage === stage) return event.at;
+  }
+  return null;
+}
+
+/**
+ * Whether the app is confirmed ready now: the newest readiness check decides; without one, only a delivery
+ * that succeeded (start and readiness both confirmed) counts.
+ */
+export function guidedAppReady(delivery: GuidedDelivery, recheck: GuidedCheckResult | null): boolean {
+  const latest = recheck !== null && (delivery.lastCheck === null || recheck.checkedAt >= delivery.lastCheck.checkedAt)
+    ? recheck
+    : delivery.lastCheck;
+  return latest !== null ? latest.status === "ready" : delivery.phase === "succeeded" && delivery.startRequested;
+}
+
+/** Images whose published container port is known to serve the app over plain HTTP at `/`. */
+const KNOWN_HTTP_APPS: ReadonlyArray<{ image: RegExp; containerPort: number }> = [
+  { image: /^(?:(?:docker\.io|registry-1\.docker\.io)\/)?louislam\/uptime-kuma(?:[:@]|$)/, containerPort: 3001 },
+];
+
+const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+/** A multi-label DNS name whose last label starts with a letter, so it can never be read as a number. */
+const DNS_NAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+type HostClass = "usable" | "wildcard" | "loopback" | "invalid";
+
+/** Classifies an address for an access link: never loopback, wildcard, link-local, multicast or broadcast. */
+function classifyHost(value: string): HostClass {
+  const v4 = IPV4.exec(value);
+  if (v4 !== null) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (value === "0.0.0.0") return "wildcard";
+    if (a === 127) return "loopback";
+    return a === 0 || (a === 169 && b === 254) || a >= 224 ? "invalid" : "usable";
+  }
+  if (value.includes(":")) {
+    if (!/^[0-9a-f:]{2,39}$/i.test(value)) return "invalid";
+    let hostname: string;
+    try {
+      hostname = new URL(`http://[${value}]/`).hostname;
+    } catch {
+      return "invalid";
+    }
+    if (hostname === "[::]") return "wildcard";
+    if (hostname === "[::1]") return "loopback";
+    return /^\[(?:fe[89ab]|ff)/i.test(hostname) ? "invalid" : "usable";
+  }
+  if (!DNS_NAME.test(value)) return "invalid";
+  return /(?:^|\.)localhost$/i.test(value) ? "loopback" : "usable";
+}
+
+/**
+ * How to reach one published port. `link`: a plain-HTTP URL built only for a known web app that is confirmed
+ * ready, on a validated non-loopback address (a specific bind IP, else the node's registered address).
+ * `local`: bound to the node itself. `pending`: known app, not confirmed ready. `no_address`: no trustworthy
+ * address. Null: not a known web port, so no access is suggested.
+ */
+export type GuidedAppAccess =
+  | { kind: "link"; url: string }
+  | { kind: "local" | "pending" | "no_address"; port: number };
+
+export function guidedAppAccess(
+  image: string | null, port: GuidedPortBinding, nodeHost: string | null, ready: boolean,
+): GuidedAppAccess | null {
+  if (image === null || !KNOWN_HTTP_APPS.some((app) => app.containerPort === port.containerPort && app.image.test(image))) {
+    return null;
+  }
+  const bind = port.hostIp === null ? "wildcard" : classifyHost(port.hostIp);
+  if (bind === "loopback") return { kind: "local", port: port.hostPort };
+  if (!ready) return { kind: "pending", port: port.hostPort };
+  const host = bind === "usable" ? port.hostIp : nodeHost !== null && classifyHost(nodeHost) === "usable" ? nodeHost : null;
+  if (bind === "invalid" || host === null) return { kind: "no_address", port: port.hostPort };
+  const url = new URL(`http://${host.includes(":") ? `[${host}]` : host}:${port.hostPort}/`);
+  return url.protocol === "http:" && url.port === String(port.hostPort) ? { kind: "link", url: url.href } : { kind: "no_address", port: port.hostPort };
+}
+
+/**
+ * Local wall-clock text for a server instant: time only on the reference day, the full date otherwise, so a
+ * restore that crossed midnight or is read days later is never ambiguous.
+ */
+export function formatGuidedInstant(epoch: number, reference: number): string {
+  const iso = new Date(epoch).toISOString();
+  return new Date(epoch).toDateString() === new Date(reference).toDateString() ? formatTimeOnly(iso) : formatTime(iso);
+}
+
+export type GuidedCommandKey = "ps" | "logs" | "stop" | "start";
+
+/** POSIX single-quoted shell word; the path is already free of control characters. */
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+/**
+ * Commands that only inspect, stop or start the recorded containers; nothing recreates them. The job ID,
+ * Compose project name and container IDs are validated tokens and a path is shell-quoted, so each command is
+ * safe to paste. `absoluteFolder` names the delivered folder when known; otherwise the commands run inside it.
+ */
+export function guidedManagementCommands(
+  jobId: string, info: GuidedManagementInfo, absoluteFolder: string | null,
+): Array<{ key: GuidedCommandKey; command: string }> | null {
+  if (info.management === "compose") {
+    // The start runs Compose from a manifest Xirang generated in the delivered folder, never the original file,
+    // and no env file, so a kept `.env` cannot change what these commands address.
+    const manifest = `.xirang-compose-${jobId}.json`;
+    const file = absoluteFolder !== null ? shellQuote(`${absoluteFolder}/${manifest}`) : manifest;
+    const base = `docker compose --env-file /dev/null -p ${info.projectName ?? `xirang-${jobId}`} -f ${file}`;
+    return [
+      { key: "ps", command: `${base} ps` },
+      { key: "logs", command: `${base} logs --tail 200` },
+      { key: "stop", command: `${base} stop` },
+      { key: "start", command: `${base} start` },
+    ];
+  }
+  if (info.management === "engine" && info.services.length > 0) {
+    const ids = info.services.map((service) => service.containerId).join(" ");
+    return [
+      { key: "ps", command: `docker ps -a ${info.services.map((service) => `--filter id=${service.containerId}`).join(" ")}` },
+      { key: "stop", command: `docker stop ${ids}` },
+      { key: "start", command: `docker start ${ids}` },
+    ];
+  }
+  return null;
 }
 
 /** Whole hours, minutes and seconds of a nonnegative duration, for localized display. */
@@ -256,7 +494,7 @@ export function guidedDurationParts(ms: number): { hours: number; minutes: numbe
 /** Delivery failure codes the server documents; anything else uses a generic message. */
 export const GUIDED_FAILURE_CODES = [
   "conflict", "insufficient_space", "source_drift", "unavailable", "invalid_request", "launch_failed",
-  "dispatch_unknown", "execution_timeout",
+  "dispatch_unknown", "execution_timeout", "readiness_timeout", "readiness_failed",
 ] as const;
 
 export function guidedFailureKey(code: string | null): string {

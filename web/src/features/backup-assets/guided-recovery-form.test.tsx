@@ -1,5 +1,5 @@
 import { act, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +11,7 @@ import { server } from "@/test/mocks/server";
 
 import { renderBackupSurface as render } from "./__tests__/test-utils";
 import { GuidedRecoveryForm, type GuidedRecoveryFormProps } from "./guided-recovery-form";
+import type { GuidedFinish } from "./use-guided-recovery-start";
 
 const { requestSpy } = vi.hoisted(() => ({ requestSpy: vi.fn() }));
 vi.mock("@/lib/api/core", async (importOriginal) => {
@@ -68,6 +69,8 @@ interface WireCall {
 
 interface WireOptions {
   launch?: Record<string, unknown> | (() => Response);
+  /** Answers the launch preview; defaults to a target without Compose v2 and no further facts. */
+  preview?: Record<string, unknown> | (() => Response);
   /** Nodes offered as targets; defaults to one node, 9. */
   nodes?: Array<{ id: number; name: string }>;
   /** Registered roots answered per node ID; defaults to one root on every node. */
@@ -114,6 +117,11 @@ function serveWire(log: string[], options: WireOptions = {}) {
       await record("preflight", request);
       return options.preflight?.() ?? ok(rawPreflight());
     }),
+    http.post(`${API}/recovery-plans/:id/launch-preview`, async ({ request }) => {
+      await record("launch-preview", request);
+      if (typeof options.preview === "function") return options.preview();
+      return ok(options.preview ?? { schema_version: 1, compose_available: false });
+    }),
     http.post(`${API}/recovery-plans/:id/guided-intent`, async ({ request }) => {
       await record("intent", request);
       return ok({ schema_version: 1, intent_digest: intentDigest });
@@ -153,35 +161,60 @@ function renderForm(log: string[], entryIds?: string[], dispatch: DispatchProps 
   return { onRouteChange, ensureStepUpProof, unmount: view.unmount };
 }
 
-const submitLabel = (start: boolean) =>
+const checkLabel = () => i18n.t("guidedPreflight.form.submitCheck");
+const confirmLabel = (start: boolean) =>
   i18n.t(start ? "backupAssets.guided.form.submitStart" : "backupAssets.guided.form.submitFiles");
+const finishLabel = (finish: GuidedFinish) => i18n.t(`guidedPreflight.finish.${finish}`);
+const reviewRegion = () => screen.findByRole("region", { name: i18n.t("guidedPreflight.review.title") });
 
-async function readyToSubmit(start: boolean) {
-  const button = await screen.findByRole("button", { name: submitLabel(start) });
+async function readyToCheck() {
+  const button = await screen.findByRole("button", { name: checkLabel() });
   await waitFor(() => expect(button).toBeEnabled());
   return button;
 }
 
+/** Chooses how the shown review finishes, then sends its confirmation. */
+async function confirmReview(user: UserEvent, finish: GuidedFinish = "engine") {
+  await user.click(await screen.findByRole("radio", { name: finishLabel(finish) }));
+  const confirm = screen.getByRole("button", { name: confirmLabel(finish !== "files") });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  await user.click(confirm);
+}
+
+async function checkAndConfirm(user: UserEvent, finish?: GuidedFinish) {
+  await user.click(await readyToCheck());
+  await confirmReview(user, finish);
+}
+
 describe("GuidedRecoveryForm", () => {
-  it("lets a detected Compose start be turned off, then asks for one bound proof between intent and Start", async () => {
+  it("checks and reviews before anything is authorized, then sends a files-only choice with one bound proof", async () => {
     const user = userEvent.setup();
     const log: string[] = [];
     const calls = serveWire(log);
     const { onRouteChange, ensureStepUpProof } = renderForm(log);
 
-    const startBox = await screen.findByRole("checkbox", { name: i18n.t("backupAssets.guided.launch.start") });
-    expect(startBox).toBeChecked();
-    await user.click(startBox);
-    expect(startBox).not.toBeChecked();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
     const directory = await screen.findByLabelText(i18n.t("backupAssets.guided.form.directory"));
     await user.clear(directory);
     await user.type(directory, "apps/kuma-restored");
 
-    await user.click(await readyToSubmit(false));
+    await user.click(await readyToCheck());
+
+    const review = await reviewRegion();
+    expect(log).toEqual(["launch-options", "create", "preflight", "launch-preview"]);
+    expect(ensureStepUpProof).not.toHaveBeenCalled();
+    expect(onRouteChange).not.toHaveBeenCalled();
+    // Engine is the default; Compose is not offered by a target without it.
+    expect(screen.getByRole("radio", { name: finishLabel("engine") })).toBeChecked();
+    expect(screen.queryByRole("radio", { name: finishLabel("compose") })).not.toBeInTheDocument();
+    expect(review).toHaveTextContent("Restore staging / apps/kuma-restored");
+    expect(screen.getByRole("textbox", { name: i18n.t("backupAssets.guided.form.directory") })).toBeDisabled();
+
+    await confirmReview(user, "files");
 
     await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
     expect(onRouteChange).toHaveBeenCalledTimes(1);
-    expect(log).toEqual(["launch-options", "create", "preflight", "intent", "proof", "start"]);
+    expect(log).toEqual(["launch-options", "create", "preflight", "launch-preview", "intent", "proof", "start"]);
     expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
     expect(ensureStepUpProof).toHaveBeenCalledWith(STEP_UP_ACTIONS.assetGuidedRecover, {
       intentDigest, signal: expect.any(AbortSignal), returnFocus: expect.any(HTMLElement),
@@ -213,10 +246,14 @@ describe("GuidedRecoveryForm", () => {
     renderForm(log, [entryId]);
 
     expect(await screen.findByText(i18n.t("backupAssets.guided.launch.filesOnly"))).toBeInTheDocument();
-    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
-    await user.click(await readyToSubmit(false));
+    await user.click(await readyToCheck());
+    await reviewRegion();
+    expect(screen.getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual(["files"]);
+    expect(screen.getByText(i18n.t("guidedPreflight.preview.skipped"))).toBeInTheDocument();
+    await confirmReview(user, "files");
 
     await waitFor(() => expect(log).toContain("start"));
+    expect(log).not.toContain("launch-preview");
     expect(calls.find((call) => call.name === "launch-options")!.body).toMatchObject({ entry_ids: [entryId] });
     expect(calls.find((call) => call.name === "create")!.body).toMatchObject({ entry_ids: [entryId] });
     expect(calls.find((call) => call.name === "start")!.body).toMatchObject({ start_after_restore: false });
@@ -230,7 +267,7 @@ describe("GuidedRecoveryForm", () => {
     });
     const { ensureStepUpProof, onRouteChange } = renderForm(log);
 
-    await user.click(await readyToSubmit(true));
+    await user.click(await readyToCheck());
 
     expect(await screen.findByText(i18n.t("backupAssets.guided.blocked.node"))).toBeInTheDocument();
     expect(screen.getByText(i18n.t("backupAssets.guided.blocked.space"))).toBeInTheDocument();
@@ -258,7 +295,7 @@ describe("GuidedRecoveryForm", () => {
       serveWire(log, { create: () => proofMissing() });
       const { ensureStepUpProof, onRouteChange } = renderForm(log);
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
 
       await expectProofMissingAlert();
       expect(log).toEqual(["launch-options", "create"]);
@@ -276,7 +313,7 @@ describe("GuidedRecoveryForm", () => {
       serveWire(log, { create });
       renderForm(log);
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
 
       expect(await screen.findByText(i18n.t(key))).toBeInTheDocument();
       expect(screen.queryByText(i18n.t("backupAssets.guided.sourceProofMissing.title"))).not.toBeInTheDocument();
@@ -290,10 +327,10 @@ describe("GuidedRecoveryForm", () => {
       serveWire(log, { preflight: () => preflights.shift()?.() ?? ok(rawPreflight()) });
       const { ensureStepUpProof, onRouteChange } = renderForm(log);
 
-      // An ambiguous preflight failure keeps the drafted plan for the next explicit Start.
-      await user.click(await readyToSubmit(true));
+      // An ambiguous preflight failure keeps the drafted plan for the next explicit check.
+      await user.click(await readyToCheck());
       expect(await screen.findByText(i18n.t("backupAssets.guided.error.unavailable"))).toBeInTheDocument();
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
 
       await expectProofMissingAlert();
       expect(log).toEqual(["launch-options", "create", "preflight", "preflight"]);
@@ -308,12 +345,15 @@ describe("GuidedRecoveryForm", () => {
       serveWire(log, { preflight: () => preflights.shift()?.() ?? ok(rawPreflight()) });
       const { onRouteChange } = renderForm(log);
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
       expect(await screen.findByText(i18n.t("backupAssets.guided.error.unavailable"))).toBeInTheDocument();
-      await user.click(await readyToSubmit(true));
+      await checkAndConfirm(user);
 
       await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
-      expect(log).toEqual(["launch-options", "create", "preflight", "preflight", "create", "preflight", "intent", "proof", "start"]);
+      expect(log).toEqual([
+        "launch-options", "create", "preflight", "preflight", "create", "preflight", "launch-preview",
+        "intent", "proof", "start",
+      ]);
     });
   });
 
@@ -331,17 +371,17 @@ describe("GuidedRecoveryForm", () => {
     const { onRouteChange, ensureStepUpProof } = renderForm(log);
     const check = () => screen.getByRole("button", { name: i18n.t("backupAssets.guided.unknown.check") });
 
-    await user.click(await readyToSubmit(true));
+    await checkAndConfirm(user);
 
     expect(await screen.findByText(i18n.t("backupAssets.guided.unknown.body"))).toBeInTheDocument();
     expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId: null });
-    expect(screen.getByRole("button", { name: submitLabel(true) })).toBeDisabled();
+    expect(screen.getByRole("button", { name: checkLabel() })).toBeDisabled();
 
     // No job yet after a sent Start is not proof of no effect: keep the read-only check, offer no resubmit.
     await user.click(check());
     expect(await screen.findByText(i18n.t("backupAssets.guided.unknown.noJobYet"))).toBeInTheDocument();
     expect(screen.queryByText(i18n.t("backupAssets.guided.nothingWritten"))).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: submitLabel(true) })).toBeDisabled();
+    expect(screen.getByRole("button", { name: checkLabel() })).toBeDisabled();
     expect(onRouteChange).toHaveBeenLastCalledWith({ planId, jobId: null });
 
     await user.click(check());
@@ -370,7 +410,7 @@ describe("GuidedRecoveryForm", () => {
     });
     const { onRouteChange, unmount } = renderForm(log, undefined, { onBeforeDispatch });
 
-    await user.click(await readyToSubmit(true));
+    await checkAndConfirm(user);
     await waitFor(() => expect(log).toContain("start"));
 
     expect(log.slice(-3)).toEqual(["proof", `handle:${planId}`, "start"]);
@@ -395,7 +435,7 @@ describe("GuidedRecoveryForm", () => {
     const sessionExpiryReturn = { at: `/app/backups/recovery?planId=${planId}&guided=1`, path: "/app/backups/data" };
     const { onRouteChange } = renderForm(log, undefined, { onBeforeDispatch: () => sessionExpiryReturn });
 
-    await user.click(await readyToSubmit(true));
+    await checkAndConfirm(user);
     await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
 
     const carrying = requestSpy.mock.calls.filter(([, options]) => options?.sessionExpiryReturn !== undefined);
@@ -411,12 +451,12 @@ describe("GuidedRecoveryForm", () => {
     });
     const { onRouteChange } = renderForm(log, undefined, { onBeforeDispatch });
 
-    await user.click(await readyToSubmit(true));
+    await checkAndConfirm(user);
 
     expect(await screen.findByText(i18n.t("backupAssets.guided.error.unavailable"))).toBeInTheDocument();
     expect(log).not.toContain("start");
     expect(onRouteChange).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: submitLabel(true) })).toBeEnabled();
+    expect(screen.getByRole("button", { name: checkLabel() })).toBeEnabled();
   });
 
   it("treats a rate-limited Start as rejected, then allows one explicit fresh retry after Retry-After", async () => {
@@ -435,19 +475,20 @@ describe("GuidedRecoveryForm", () => {
     const onDispatchRejected = vi.fn();
     const { onRouteChange, ensureStepUpProof } = renderForm(log, undefined, { onBeforeDispatch, onDispatchRejected });
 
-    await user.click(await readyToSubmit(true));
+    await checkAndConfirm(user);
 
     expect(await screen.findByText(i18n.t("backupAssets.guided.error.rate_limited", { count: 1 }))).toBeInTheDocument();
     expect(onDispatchRejected).toHaveBeenCalledWith(planId);
     expect(onRouteChange).not.toHaveBeenCalled();
     expect(log).not.toContain("guided-job");
-    const submit = screen.getByRole("button", { name: submitLabel(true) });
+    const submit = screen.getByRole("button", { name: checkLabel() });
     expect(submit).toBeDisabled();
 
     await waitFor(() => expect(submit).toBeEnabled(), { timeout: 3_000 });
     expect(log.filter((name) => name === "start")).toHaveLength(1);
 
     await user.click(submit);
+    await confirmReview(user);
 
     await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
     expect(log).not.toContain("guided-job");
@@ -486,7 +527,7 @@ describe("GuidedRecoveryForm", () => {
       const calls = serveWire(log, { create: () => answers.shift()?.() });
       const { onRouteChange, ensureStepUpProof } = renderForm(log);
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
 
       expect(await screen.findByText(scanningText())).toBeInTheDocument();
       expect(screen.getByText(i18n.t("backupAssets.guided.scan.hint"))).toBeInTheDocument();
@@ -500,9 +541,12 @@ describe("GuidedRecoveryForm", () => {
       expect(log).not.toContain("preflight");
       expect(ensureStepUpProof).not.toHaveBeenCalled();
       await advance(2_000);
+      await confirmReview(user);
 
       await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
-      expect(log).toEqual(["launch-options", "create", "create", "create", "preflight", "intent", "proof", "start"]);
+      expect(log).toEqual([
+        "launch-options", "create", "create", "create", "preflight", "launch-preview", "intent", "proof", "start",
+      ]);
       expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
       const creates = calls.filter((call) => call.name === "create");
       expect(new Set(creates.map((call) => call.idempotencyKey)).size).toBe(1);
@@ -517,7 +561,7 @@ describe("GuidedRecoveryForm", () => {
       const onCancel = vi.fn();
       const { ensureStepUpProof, unmount } = renderForm(log, undefined, { onCancel });
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
       expect(await screen.findByText(scanningText())).toBeInTheDocument();
       const cancel = screen.getByRole("button", { name: i18n.t("common.cancel") });
       expect(cancel).toBeEnabled();
@@ -545,7 +589,7 @@ describe("GuidedRecoveryForm", () => {
       });
       const { onRouteChange, ensureStepUpProof } = renderForm(log, undefined, { onCancel: vi.fn() });
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
       expect(await screen.findByText(scanningText())).toBeInTheDocument();
       // Cross the former ten-minute client cut-off with room for one more poll; the bound only stops a broken loop.
       for (let poll = 0; poll < 40 && Date.now() - stamps[0]! <= 10 * 60_000 + 30_000; poll += 1) {
@@ -569,9 +613,10 @@ describe("GuidedRecoveryForm", () => {
 
       scanned = true;
       await advance(30_000);
+      await confirmReview(user);
 
       await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
-      expect(log.slice(polled + 1)).toEqual(["create", "preflight", "intent", "proof", "start"]);
+      expect(log.slice(polled + 1)).toEqual(["create", "preflight", "launch-preview", "intent", "proof", "start"]);
       expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
       const creates = calls.filter((call) => call.name === "create");
       expect(creates).toHaveLength(polled + 1);
@@ -588,7 +633,7 @@ describe("GuidedRecoveryForm", () => {
       const calls = serveWire(log, { create: () => answers.shift()?.() });
       const { onRouteChange, ensureStepUpProof } = renderForm(log);
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
       expect(await screen.findByText(scanningText())).toBeInTheDocument();
       await advance(5_000);
       expect(await screen.findByText(i18n.t("backupAssets.guided.error.guided_scan_failed"))).toBeInTheDocument();
@@ -598,7 +643,7 @@ describe("GuidedRecoveryForm", () => {
       expect(log).not.toContain("preflight");
       expect(ensureStepUpProof).not.toHaveBeenCalled();
 
-      await user.click(await readyToSubmit(true));
+      await checkAndConfirm(user);
       await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
       const creates = calls.filter((call) => call.name === "create");
       expect(creates).toHaveLength(3);
@@ -617,7 +662,7 @@ describe("GuidedRecoveryForm", () => {
       serveWire(log, { create: () => HttpResponse.json({ code: status, message: "private", data: { reason } }, { status }) });
       renderForm(log);
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
       expect(await screen.findByText(i18n.t(`backupAssets.guided.error.${expected}`))).toBeInTheDocument();
       await advance(60_000);
       expect(count(log, "create")).toBe(1);
@@ -633,7 +678,7 @@ describe("GuidedRecoveryForm", () => {
       const calls = serveWire(log, { create: () => answers.shift()?.() });
       const { onRouteChange, ensureStepUpProof } = renderForm(log);
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
       expect(await screen.findByText(scanningText())).toBeInTheDocument();
       await advance(5_000);
 
@@ -641,13 +686,16 @@ describe("GuidedRecoveryForm", () => {
       await advance(60_000);
       expect(count(log, "create")).toBe(2);
       expect(ensureStepUpProof).not.toHaveBeenCalled();
-      const submit = screen.getByRole("button", { name: submitLabel(true) });
+      const submit = screen.getByRole("button", { name: checkLabel() });
       await waitFor(() => expect(submit).toBeEnabled());
 
       await user.click(submit);
+      await confirmReview(user);
 
       await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
-      expect(log.slice(1)).toEqual(["create", "create", "create", "preflight", "intent", "proof", "start"]);
+      expect(log.slice(1)).toEqual([
+        "create", "create", "create", "preflight", "launch-preview", "intent", "proof", "start",
+      ]);
       expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
       const creates = calls.filter((call) => call.name === "create");
       expect(new Set(creates.map((call) => call.idempotencyKey)).size).toBe(1);
@@ -665,7 +713,7 @@ describe("GuidedRecoveryForm", () => {
       serveWire(log, { create });
       const { ensureStepUpProof } = renderForm(log);
 
-      await user.click(await readyToSubmit(true));
+      await user.click(await readyToCheck());
 
       expect(await screen.findByText(i18n.t(message))).toBeInTheDocument();
       expect(screen.queryByText(scanningText())).not.toBeInTheDocument();
@@ -692,7 +740,7 @@ describe("GuidedRecoveryForm", () => {
       expect(screen.queryByText(i18n.t("backupAssets.recovery.target.rootsEmpty"))).not.toBeInTheDocument();
       expect(screen.queryByText(/administrator|管理员/i)).not.toBeInTheDocument();
       expect(screen.getByText(i18n.t("backupAssets.guided.form.pathHint", { node: "nas-east" }))).toBeInTheDocument();
-      const submit = await screen.findByRole("button", { name: submitLabel(true) });
+      const submit = await screen.findByRole("button", { name: checkLabel() });
       expect(submit).toBeDisabled();
 
       // The parent may not be `/`; the message says what to do and Start stays unavailable.
@@ -707,9 +755,11 @@ describe("GuidedRecoveryForm", () => {
       expect(screen.getByText("nas-east · /opt/kuma-restored")).toBeInTheDocument();
       await waitFor(() => expect(submit).toBeEnabled());
       await user.click(submit);
+      expect(await reviewRegion()).toHaveTextContent("nas-east · /opt/kuma-restored");
+      await confirmReview(user);
 
       await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
-      expect(log).toEqual(["launch-options", "create", "preflight", "intent", "proof", "start"]);
+      expect(log).toEqual(["launch-options", "create", "preflight", "launch-preview", "intent", "proof", "start"]);
       expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
       expect(calls.find((call) => call.name === "create")!.body).toEqual({
         schema_version: 1, repository_id: repositoryId, recovery_point_id: recoveryPointId,
@@ -719,7 +769,7 @@ describe("GuidedRecoveryForm", () => {
       const start = calls.find((call) => call.name === "start")!;
       expect(intent.body).toEqual({
         schema_version: 1, expected_plan_revision: "2", preflight_id: preflightId,
-        destination: "kuma-restored", start_after_restore: true,
+        destination: "kuma-restored", start_after_restore: true, management: "engine",
       });
       expect(start.body).toEqual(intent.body);
       expect(start.stepUp).toBe(proof);
@@ -751,7 +801,7 @@ describe("GuidedRecoveryForm", () => {
       expect(screen.queryByLabelText(pathLabel())).not.toBeInTheDocument();
       expect(screen.getByLabelText(i18n.t("backupAssets.guided.form.directory"))).toBeInTheDocument();
 
-      await user.click(await readyToSubmit(true));
+      await checkAndConfirm(user);
       await waitFor(() => expect(log).toContain("start"));
       expect(calls.find((call) => call.name === "create")!.body).toMatchObject({
         target_node_id: 9, target_root_id: "safe-root",
@@ -775,7 +825,7 @@ describe("GuidedRecoveryForm", () => {
       expect(screen.queryByLabelText(pathLabel())).not.toBeInTheDocument();
       // A folder typed now would be discarded if the node turns out to be restored to by path.
       expect(screen.queryByLabelText(i18n.t("backupAssets.guided.form.directory"))).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: submitLabel(true) })).toBeDisabled();
+      expect(screen.getByRole("button", { name: checkLabel() })).toBeDisabled();
 
       await user.click(screen.getByRole("button", { name: i18n.t("common.retry") }));
 
@@ -788,20 +838,192 @@ describe("GuidedRecoveryForm", () => {
       const user = userEvent.setup();
       const log: string[] = [];
       const calls = serveWire(log, { roots: noRoots, launch: () => failure(503) });
-      renderForm(log);
+      const { ensureStepUpProof } = renderForm(log);
 
-      expect(await screen.findByText(i18n.t("backupAssets.guided.launch.error"))).toBeInTheDocument();
-      const filesOnly = screen.getByRole("button", { name: i18n.t("backupAssets.guided.form.submitFilesOnly") });
-      expect(filesOnly).toBeDisabled();
+      expect(await screen.findByText(i18n.t("guidedPreflight.launch.error"))).toBeInTheDocument();
+      const check = screen.getByRole("button", { name: checkLabel() });
+      expect(check).toBeDisabled();
       await user.type(screen.getByLabelText(pathLabel()), "/opt/kuma-restored");
-      expect(filesOnly).toBeEnabled();
+      expect(check).toBeEnabled();
       expect(log).toEqual(["launch-options"]);
 
-      await user.click(filesOnly);
+      await user.click(check);
+
+      // Without launch options nothing is previewed and only files are offered; nothing is sent until confirmed.
+      await reviewRegion();
+      expect(screen.getByText(i18n.t("guidedPreflight.preview.notChecked"))).toBeInTheDocument();
+      expect(screen.getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual(["files"]);
+      expect(log).toEqual(["launch-options", "create", "preflight"]);
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+
+      await confirmReview(user, "files");
 
       await waitFor(() => expect(log).toContain("start"));
-      expect(calls.find((call) => call.name === "start")!.body).toMatchObject({
+      expect(calls.find((call) => call.name === "start")!.body).toEqual({
+        schema_version: 1, expected_plan_revision: "2", preflight_id: preflightId,
         destination: "kuma-restored", start_after_restore: false,
+      });
+    });
+  });
+
+  describe("launch preview", () => {
+    it("prefers native Compose v2 where the target has it, names the files it adds and binds it into intent and Start", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const calls = serveWire(log, {
+        preview: {
+          schema_version: 1, compose_available: true, ports_available: true, images_cached: false,
+          available_bytes: 8 * 1024 * 1024, services: ["kuma", "db"],
+        },
+      });
+      const { onRouteChange } = renderForm(log);
+
+      await user.click(await readyToCheck());
+      const review = await reviewRegion();
+      expect(calls.find((call) => call.name === "launch-preview")!.body).toEqual({});
+      expect(screen.getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual(["compose", "engine", "files"]);
+      expect(screen.getByRole("radio", { name: finishLabel("compose") })).toBeChecked();
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.finish.composeFiles"));
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.finish.composeKeeps"));
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.portsOk"));
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.imagesMissing"));
+      expect(review).toHaveTextContent("kuma, db");
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.review.spaceValue", { available: "8.0 MB", needed: "2.0 KB" }));
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.review.entriesValue", { count: 3, size: "2.0 KB" }));
+
+      await confirmReview(user, "compose");
+
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      const intent = calls.find((call) => call.name === "intent")!;
+      expect(intent.body).toEqual({
+        schema_version: 1, expected_plan_revision: "2", preflight_id: preflightId,
+        destination: expect.any(String), start_after_restore: true, management: "compose",
+      });
+      expect(calls.find((call) => call.name === "start")!.body).toEqual(intent.body);
+    });
+
+    it("allows no start on a confirmed port conflict until a fresh check finds the port free", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const previews = [() => ok({ schema_version: 1, compose_available: false, ports_available: false })];
+      serveWire(log, {
+        preview: () => previews.shift()?.() ?? ok({ schema_version: 1, compose_available: false, ports_available: true }),
+      });
+      const { ensureStepUpProof } = renderForm(log);
+
+      await user.click(await readyToCheck());
+      const review = await reviewRegion();
+
+      expect(screen.getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual(["files"]);
+      expect(screen.getByRole("radio", { name: finishLabel("files") })).toBeChecked();
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.portsConflict"));
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.finish.portsConflict"));
+      expect(screen.queryByRole("button", { name: confirmLabel(true) })).not.toBeInTheDocument();
+      // Space, images, services and duration had no basis.
+      const unknowns = review.textContent!.split(i18n.t("guidedPreflight.review.unknown")).length - 1;
+      expect(unknowns).toBe(4);
+
+      await user.click(screen.getByRole("button", { name: i18n.t("guidedPreflight.review.recheck") }));
+
+      expect(await screen.findByRole("radio", { name: finishLabel("engine") })).toBeChecked();
+      expect(screen.queryByText(i18n.t("guidedPreflight.finish.portsConflict"))).not.toBeInTheDocument();
+      expect(log).toEqual(["launch-options", "create", "preflight", "launch-preview", "preflight", "launch-preview"]);
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+    });
+
+    it("never guesses from a failed preview: files by default, Engine only as a flagged choice, Compose after a retry", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const previews = [() => failure(503), () => ok({ schema_version: 1, compose_available: "yes" })];
+      serveWire(log, {
+        preview: () => previews.shift()?.() ?? ok({ schema_version: 1, compose_available: true }),
+      });
+      const { ensureStepUpProof } = renderForm(log);
+
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      expect(screen.getByText(i18n.t("guidedPreflight.preview.unknown"))).toBeInTheDocument();
+      expect(screen.getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual(["engine", "files"]);
+      expect(screen.getByRole("radio", { name: finishLabel("files") })).toBeChecked();
+      expect(screen.queryByText(i18n.t("guidedPreflight.finish.engineUnchecked"))).not.toBeInTheDocument();
+      await user.click(screen.getByRole("radio", { name: finishLabel("engine") }));
+      expect(screen.getByText(i18n.t("guidedPreflight.finish.engineUnchecked"))).toBeInTheDocument();
+
+      // A malformed answer is as unknown as a failed one.
+      await user.click(screen.getByRole("button", { name: i18n.t("common.retry") }));
+      await waitFor(() => expect(log.filter((name) => name === "launch-preview")).toHaveLength(2));
+      expect(await screen.findByText(i18n.t("guidedPreflight.preview.unknown"))).toBeInTheDocument();
+      expect(screen.queryByRole("radio", { name: finishLabel("compose") })).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: i18n.t("common.retry") }));
+      expect(await screen.findByRole("radio", { name: finishLabel("compose") })).toBeInTheDocument();
+      // The explicit Engine choice survives the retry; nothing switched it to Compose behind the owner's back.
+      expect(screen.getByRole("radio", { name: finishLabel("engine") })).toBeChecked();
+      expect(screen.queryByText(i18n.t("guidedPreflight.finish.engineUnchecked"))).not.toBeInTheDocument();
+      expect(log).toEqual(["launch-options", "create", "preflight", "launch-preview", "launch-preview", "launch-preview"]);
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+    });
+
+    it("sends the existing Engine start when the owner explicitly chooses it despite a failed preview", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const calls = serveWire(log, { preview: () => failure(503) });
+      const { onRouteChange } = renderForm(log);
+
+      await checkAndConfirm(user, "engine");
+
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      expect(calls.find((call) => call.name === "intent")!.body).toMatchObject({
+        start_after_restore: true, management: "engine",
+      });
+    });
+
+    it("returns to the editable form from the review without authorizing anything", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveWire(log);
+      const { ensureStepUpProof, onRouteChange } = renderForm(log);
+
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      await user.click(screen.getByRole("button", { name: i18n.t("guidedPreflight.review.edit") }));
+
+      expect(screen.queryByRole("region", { name: i18n.t("guidedPreflight.review.title") })).not.toBeInTheDocument();
+      expect(screen.getByLabelText(i18n.t("backupAssets.guided.form.directory"))).toBeEnabled();
+      expect(screen.getByRole("button", { name: checkLabel() })).toBeEnabled();
+      expect(log).toEqual(["launch-options", "create", "preflight", "launch-preview"]);
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+      expect(onRouteChange).not.toHaveBeenCalled();
+    });
+
+    describe("once the check window has passed", () => {
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it("refuses the stale review and checks again on request", async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        const log: string[] = [];
+        serveWire(log);
+        const { ensureStepUpProof } = renderForm(log);
+
+        await user.click(await readyToCheck());
+        await reviewRegion();
+        // The server's check window is five minutes.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(5 * 60_000 + 1_000);
+        });
+
+        expect(await screen.findByText(i18n.t("guidedPreflight.review.expired"))).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: confirmLabel(true) })).toBeDisabled();
+        await user.click(screen.getByRole("button", { name: i18n.t("guidedPreflight.review.recheck") }));
+
+        await waitFor(() => expect(log.filter((name) => name === "preflight")).toHaveLength(2));
+        await waitFor(() => expect(screen.getByRole("button", { name: confirmLabel(true) })).toBeEnabled());
+        expect(screen.queryByText(i18n.t("guidedPreflight.review.expired"))).not.toBeInTheDocument();
+        expect(log).not.toContain("intent");
+        expect(ensureStepUpProof).not.toHaveBeenCalled();
       });
     });
   });

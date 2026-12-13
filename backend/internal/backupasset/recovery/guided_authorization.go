@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ type GuidedStartRequest struct {
 	IdempotencyKey       string `json:"-"`
 	Destination          string `json:"-"`
 	LaunchManifestDigest string
+	Management           string
 }
 
 func (GuidedStartRequest) String() string           { return "GuidedStartRequest{redacted}" }
@@ -77,7 +79,8 @@ func validateGuidedStartRequest(request GuidedStartRequest, now time.Time) error
 		!validOpaqueID(request.PreflightID) || !validPlanIdempotencyKey(request.IdempotencyKey) ||
 		!validAuthorizationSession(request.Session, request.RequesterID, now) ||
 		!validOpaqueID(request.Session.JTI) || !ValidGuidedRecoveryDestination(request.Destination) ||
-		(request.LaunchManifestDigest != "" && !validDigest(request.LaunchManifestDigest)) {
+		(request.LaunchManifestDigest != "" && !validDigest(request.LaunchManifestDigest)) ||
+		(request.Management != "" && request.Management != "engine" && request.Management != "compose") {
 		return ErrInvalidRecoveryAuthorization
 	}
 	return nil
@@ -94,11 +97,16 @@ func guidedStartKeyDigest(request GuidedStartRequest) string {
 }
 
 func guidedStartIntentDigest(request GuidedStartRequest, plan model.BackupAssetRecoveryPlan) string {
-	return framedDigest(guidedStartIntentDomain,
+	fields := []string{
 		strconv.FormatUint(uint64(request.RequesterID), 10), request.PlanID, plan.BindingDigest,
 		strconv.FormatUint(request.ExpectedPlanRevision, 10), request.PreflightID,
 		request.IdempotencyKey, request.Destination, request.LaunchManifestDigest,
-		guidedStartSessionDigest(request.Session))
+		guidedStartSessionDigest(request.Session),
+	}
+	if request.Management == "compose" {
+		fields = append(fields, "compose")
+	}
+	return framedDigest(guidedStartIntentDomain, fields...)
 }
 
 // validateGuidedSession uses the same manager's durable and in-process
@@ -173,6 +181,9 @@ func loadGuidedReadyPlan(ctx context.Context, db *gorm.DB, request GuidedStartRe
 // proof issuance. It returns no locator or session secret and performs no node
 // mutation. Start repeats these checks under transaction locks.
 func (service *AuthorizationService) GuidedStartIntentDigest(ctx context.Context, request GuidedStartRequest) (string, error) {
+	if request.Management == "compose" && request.LaunchManifestDigest == "" {
+		return "", ErrInvalidRecoveryAuthorization
+	}
 	if service == nil || service.db == nil {
 		return "", ErrAuthorizationUnavailable
 	}
@@ -303,6 +314,9 @@ func guidedReplayError(ctx context.Context, err error) error {
 // grant, job, leases and delivery receipt in a single transaction. Its internal
 // grant secret is generated here and is never returned to the caller.
 func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, request GuidedStartRequest) (GuidedStartResult, error) {
+	if request.Management == "compose" && request.LaunchManifestDigest == "" {
+		return GuidedStartResult{}, ErrInvalidRecoveryAuthorization
+	}
 	if service == nil || service.db == nil {
 		return GuidedStartResult{}, ErrAuthorizationUnavailable
 	}
@@ -444,7 +458,7 @@ func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, re
 				if err := tx.WithContext(ctx).Where("id = ?", executed.JobID).Take(&job).Error; err != nil {
 					return err
 				}
-				deliveryIntent, err := guidedDeliveryIntentDigest(lockedPlan, job, request.Destination, request.LaunchManifestDigest)
+				deliveryIntent, err := guidedDeliveryIntentDigest(lockedPlan, job, request.Destination, request.LaunchManifestDigest, request.Management)
 				if err != nil {
 					return ErrAuthorizationDenied
 				}
@@ -454,6 +468,13 @@ func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, re
 					StartIdempotencyKeyDigest: guidedStartKeyDigest(request), StartIntentDigest: intent,
 					StartProofDigest: proofDigest, StartSessionDigest: normalized.sessionDigest,
 					Phase: "awaiting_files", Revision: 1, CreatedAt: startedAt, UpdatedAt: startedAt,
+				}
+				if request.Management == "compose" {
+					receipts, err := json.Marshal(guidedReceipts{Version: 1, IntentDigest: deliveryIntent, Management: "compose"})
+					if err != nil {
+						return ErrAuthorizationUnavailable
+					}
+					delivery.EncryptedExecutionReceipts = string(receipts)
 				}
 				if err := tx.WithContext(ctx).Create(&delivery).Error; err != nil {
 					return err

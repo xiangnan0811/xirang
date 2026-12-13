@@ -1,7 +1,6 @@
-import { Check, CircleDashed, HelpCircle, Info, Loader2, X } from "lucide-react";
+import { Check, CircleDashed, HelpCircle, Info, Link2, Loader2, X } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,15 +16,25 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/confirm-dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
-import { formatTimeOnly } from "@/lib/date-utils";
+import { toast } from "@/components/ui/toast-sonner";
 import { cn, formatBytes, getLocale } from "@/lib/utils";
 
+import { defaultBackupAssetsRouteState, serializeBackupAssetsRoute } from "./backup-assets-route-state";
 import {
+  GuidedActivityLog,
+  GuidedManagementSection,
+  GuidedRecheckSection,
+  GuidedTimingSection,
+} from "./guided-recovery-detail";
+import {
+  formatGuidedInstant,
+  guidedAppReady,
   guidedCancelable,
-  guidedDurationParts,
   guidedFailureKey,
   guidedProgressView,
+  guidedRecheckable,
   guidedServerNow,
+  guidedStageSince,
   guidedTiming,
   type GuidedProgressSummary,
   type GuidedRecoveryRoute,
@@ -55,6 +64,7 @@ const SUMMARY_TONE: Record<GuidedProgressSummary, "info" | "success" | "warning"
   starting: "info",
   checking: "info",
   running: "success",
+  startedUnconfirmed: "warning",
   canceling: "warning",
   canceled: "warning",
   failed: "destructive",
@@ -75,15 +85,8 @@ function StepIcon({ status, still }: { status: GuidedStepStatus; still: boolean 
   return <CircleDashed aria-hidden className={cn(base, "text-muted-foreground")} />;
 }
 
-function formatDuration(t: TFunction, ms: number): string {
-  const { hours, minutes, seconds } = guidedDurationParts(ms);
-  if (hours > 0) return t(`${P}.live.duration.hours`, { hours, minutes });
-  if (minutes > 0) return t(`${P}.live.duration.minutes`, { minutes, seconds });
-  return t(`${P}.live.duration.seconds`, { seconds });
-}
-
 /**
- * Browser clock for elapsed and remaining time; ticks only while a running job has a progress observation.
+ * Browser clock for elapsed and remaining time; ticks only while the restore is still running.
  * Callers floor it at the last read time, so a value from before activation is never used as current.
  */
 function useTick(active: boolean): number {
@@ -97,9 +100,10 @@ function useTick(active: boolean): number {
 }
 
 /**
- * Read-only progress of one guided restore: the exact job for preparing/receiving/verifying, then the
- * persisted delivery for publication and, only when a start was requested, the app start and readiness.
- * The optional live observation adds stage, item, rate and time detail; it never replaces those outcomes.
+ * Read-only detail of one guided restore: the exact job for preparing/receiving/verifying, then the persisted
+ * delivery for publication and, only when a start was requested, the app start and readiness. Settlement
+ * evidence (finish time, stopping stage, start receipt) decides what is shown as done, stopped or unknown;
+ * the optional live observation adds stage, item, rate and clock detail and never replaces those outcomes.
  */
 export function GuidedRecoveryProgress({
   planId,
@@ -111,12 +115,14 @@ export function GuidedRecoveryProgress({
   const headingId = useId();
   const liveId = useId();
   const [confirmingCancel, setConfirmingCancel] = useState(false);
-  const { state, enabled, retry, cancel } = useGuidedRecoveryProgress(planId, jobId, onRouteChange, pollIntervalMs);
+  const { state, enabled, retry, cancel, recheck } = useGuidedRecoveryProgress(
+    planId, jobId, onRouteChange, pollIntervalMs,
+  );
   const { job, delivery } = state;
   const targets = useRecoveryTargetOptions(job?.targetNodeId ?? null);
   const view = job !== null && delivery !== null ? guidedProgressView(job, delivery) : null;
   const progress = delivery?.progress ?? null;
-  const tick = useTick(progress !== null && view !== null && !view.terminal);
+  const tick = useTick(view !== null && !view.terminal);
 
   if (!enabled) {
     return <InlineAlert tone="warning">{t(`${P}.unavailable`)}</InlineAlert>;
@@ -138,7 +144,7 @@ export function GuidedRecoveryProgress({
       <span className="block">
         {state.error === "unavailable" && state.observedAt !== null
           // Reads from this browser failed; that says nothing about the target node or the job on the server.
-          ? t(`${P}.stale`, { time: formatTimeOnly(new Date(state.observedAt).toISOString()) })
+          ? t(`${P}.stale`, { time: formatGuidedInstant(state.observedAt, state.observedAt) })
           : t(`${P}.error.${state.error}`)}
       </span>
       {state.stopped ? (
@@ -158,9 +164,10 @@ export function GuidedRecoveryProgress({
     );
   }
 
-  const nodeName = targets.nodes.status === "ready"
-    ? targets.nodes.items.find((node) => node.id === job.targetNodeId)?.name ?? null
+  const targetNode = targets.nodes.status === "ready"
+    ? targets.nodes.items.find((node) => node.id === job.targetNodeId) ?? null
     : null;
+  const nodeName = targetNode?.name ?? null;
   // A restore planned by path has no registered root to name; its full path already says where.
   const rootLabel = delivery.absoluteDestination === null && targets.roots.status === "ready"
     ? targets.roots.items.find((root) => root.rootId === job.targetRootId)?.label ?? null
@@ -168,25 +175,35 @@ export function GuidedRecoveryProgress({
   const folderPath = delivery.absoluteDestination ?? delivery.destination;
   const folderPrefix = [nodeName, rootLabel].filter((part) => part !== null).join(" · ");
   const { completedItems, totalItems, bytesWritten } = job.progress;
-  const failureKey = view.summary === "failed" || view.summary === "unknown"
-    ? delivery.phase === "failed" || delivery.phase === "unknown"
-      ? guidedFailureKey(delivery.failureCode)
-      : job.failureCategory !== null
+  const settled = delivery.phase === "failed" || delivery.phase === "unknown";
+  const failureKey = settled
+    ? guidedFailureKey(delivery.failureCode)
+    : view.summary === "failed"
+      ? job.failureCategory !== null
         ? `backupAssets.recovery.job.failure.${job.failureCategory}`
         : `${P}.failure.generic`
-    : null;
+      : null;
 
-  const stopped = view.summary === "failed" || view.summary === "unknown" || view.summary === "canceled";
+  const stopped = settled || view.summary === "failed" || view.summary === "canceled";
   // Only a fresh read of a job the worker is running describes what happens now; otherwise the observation
   // is the last one recorded (a stale page, a queued takeover, a pending cancel) and is labelled as such.
   const fresh = state.error === null;
   const current = fresh && !view.terminal && (job.outcome === "running" || job.outcome === "verifying");
   const now = guidedServerNow(
     Math.max(tick, state.observedAt ?? 0), state.observedAt,
-    progress === null ? null : Math.max(progress.updatedAt, Date.parse(job.updatedAt)),
+    Math.max(progress?.updatedAt ?? 0, progress?.heartbeatAt ?? 0, delivery.finishedAt ?? 0, Date.parse(job.updatedAt)),
   );
-  const timing = progress === null ? null : guidedTiming(progress, now, view.terminal);
-  const clock = (epoch: number) => formatTimeOnly(new Date(epoch).toISOString());
+  // Acceptance starts the execution limit's clock; `started_at` is that instant, the job row's creation the fallback.
+  const timing = guidedTiming({
+    acceptedAt: progress?.startedAt ?? Date.parse(job.createdAt),
+    progress,
+    finishedAt: view.terminal ? delivery.finishedAt : null,
+    now,
+    terminal: view.terminal,
+  });
+  const clock = (epoch: number) => formatGuidedInstant(epoch, now);
+  // The recorded stopping stage is settlement evidence; the live stage is only the last observation.
+  const shownStage = (settled ? delivery.stoppedStage : null) ?? progress?.stage ?? null;
   const uploading = current && progress?.stage === "uploading";
   const cancelable = guidedCancelable(job, delivery, view);
   const number = new Intl.NumberFormat(getLocale());
@@ -198,18 +215,44 @@ export function GuidedRecoveryProgress({
   const itemStage = progress !== null && (progress.stage === "preparing" || progress.stage === "uploading" ||
     progress.stage === "verifying");
   const sending = state.cancel === "sending";
+  const recheckable = guidedRecheckable(delivery, view);
+  const summaryText = t(`${P}.summary.${view.summary}`);
+
+  const copyLink = async () => {
+    const path = serializeBackupAssetsRoute({
+      ...defaultBackupAssetsRouteState("recovery"), guided: true, planId, jobId: job.id,
+    });
+    try {
+      await navigator.clipboard.writeText(new URL(path, window.location.origin).href);
+      toast.success(t(`${P}.linkCopied`));
+    } catch {
+      toast.error(t(`${P}.linkCopyFailed`));
+    }
+  };
 
   return (
     <section aria-labelledby={headingId} className="grid min-w-0 gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 id={headingId} className="text-sm font-semibold">{t(`${P}.title`)}</h3>
-        <Badge tone={SUMMARY_TONE[view.summary]}>{t(`${P}.badge.${view.summary}`)}</Badge>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge tone={SUMMARY_TONE[view.summary]}>{t(`${P}.badge.${view.summary}`)}</Badge>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="touch-target min-h-11 lg:min-h-8"
+            onClick={() => void copyLink()}
+          >
+            <Link2 aria-hidden className="size-4" />
+            {t(`${P}.copyLink`)}
+          </Button>
+        </div>
       </div>
       <p role="status" className="break-words text-sm">
         {!fresh && !view.terminal && state.observedAt !== null
           // Without a fresh read the page can only say what was true when it last read.
-          ? t(`${P}.summaryAsOf`, { time: clock(state.observedAt), summary: t(`${P}.summary.${view.summary}`) })
-          : t(`${P}.summary.${view.summary}`)}
+          ? t(`${P}.summaryAsOf`, { time: clock(state.observedAt), summary: summaryText })
+          : summaryText}
       </p>
 
       <dl className="grid min-w-0 gap-x-4 gap-y-2 text-xs sm:grid-cols-[auto_1fr]">
@@ -224,15 +267,15 @@ export function GuidedRecoveryProgress({
         </dd>
         <dt className="text-muted-foreground">{t(`${P}.files`)}</dt>
         <dd>{t(view.filesPublished ? `${P}.filesPublished` : `${P}.filesPending`)}</dd>
-        {view.appReadiness !== null ? (
+        {view.app !== null ? (
           <>
             <dt className="text-muted-foreground">{t(`${P}.app`)}</dt>
-            <dd>{t(`${P}.appReadiness.${view.appReadiness}`)}</dd>
+            <dd>{t(`${P}.appState.${view.app}`)}</dd>
           </>
         ) : null}
       </dl>
 
-      <ol className="grid gap-2">
+      <ol aria-label={t(`${P}.stepsLabel`)} className="grid gap-2">
         {view.steps.map(({ key, status }) => (
           <li key={key} className="grid min-w-0 grid-cols-[auto_1fr] items-start gap-x-2 gap-y-1">
             <span className="mt-0.5"><StepIcon status={status} still={!fresh} /></span>
@@ -261,7 +304,7 @@ export function GuidedRecoveryProgress({
                     <span
                       aria-hidden
                       className="block h-full bg-info"
-                      style={{ width: `${(bytesWritten / job.estimatedBytes) * 100}%` }}
+                      style={{ width: `${Math.min(100, (bytesWritten / job.estimatedBytes) * 100)}%` }}
                     />
                   </span>
                 ) : null}
@@ -271,7 +314,50 @@ export function GuidedRecoveryProgress({
         ))}
       </ol>
 
-      {progress !== null && timing !== null ? (
+      {failureKey !== null ? (
+        <InlineAlert tone={view.summary === "failed" ? "critical" : "warning"}>
+          <span className="block">{t(failureKey)}</span>
+          {settled && delivery.stoppedStage !== null && delivery.finishedAt !== null ? (
+            <span className="mt-1 block">
+              {t(`${P}.stoppedDuring`, {
+                stage: t(`${P}.live.stages.${delivery.stoppedStage}`), time: clock(delivery.finishedAt),
+              })}
+            </span>
+          ) : null}
+          {view.filesPublished ? (
+            <span className="mt-1 block">{t(`${P}.filesKept`)}</span>
+          ) : null}
+        </InlineAlert>
+      ) : null}
+      {errorAlert}
+
+      {/* Beside the steps, so a phone shows connection evidence without scrolling past the detail below. */}
+      {progress !== null && shownIssue !== null ? (
+        <InlineAlert
+          tone={shownIssue === "slow_connection" || view.terminal ? "info" : "warning"}
+          live={view.terminal ? false : undefined}
+        >
+          {t(view.terminal ? `${P}.networkStopped.${shownIssue}` : `${P}.network.${shownIssue}`, {
+            time: clock(progress.updatedAt),
+          })}
+        </InlineAlert>
+      ) : current && timing.quietSince !== null ? (
+        <InlineAlert tone="info">
+          {t(timing.heartbeatFresh ? `${P}.quietAlive` : `${P}.quiet`, { time: clock(timing.quietSince) })}
+        </InlineAlert>
+      ) : null}
+
+      {recheckable || delivery.lastCheck !== null || state.recheck.status !== "idle" ? (
+        <GuidedRecheckSection
+          available={recheckable}
+          lastCheck={delivery.lastCheck}
+          recheck={state.recheck}
+          onRecheck={() => void recheck()}
+          now={now}
+        />
+      ) : null}
+
+      {progress !== null && shownStage !== null ? (
         <section
           aria-labelledby={liveId}
           className="grid min-w-0 gap-3 rounded-lg border border-border bg-muted/30 p-3"
@@ -285,7 +371,7 @@ export function GuidedRecoveryProgress({
               {t(stopped ? `${P}.live.stoppedDuring` : current ? `${P}.live.stage` : `${P}.live.lastStage`)}
             </dt>
             <dd className="min-w-0 break-words">
-              {t(`${P}.live.stages.${progress.stage}`)}
+              {t(`${P}.live.stages.${shownStage}`)}
               {itemStage && progress.itemIndex !== null ? (
                 <span className="tabular-nums">
                   {` · ${progress.itemIndex <= totalItems
@@ -294,6 +380,12 @@ export function GuidedRecoveryProgress({
                 </span>
               ) : null}
             </dd>
+            {progress.operation !== null ? (
+              <>
+                <dt className="text-muted-foreground">{t(current ? `${P}.live.operation` : `${P}.live.lastOperation`)}</dt>
+                <dd className="min-w-0 break-words">{t(`${P}.live.operations.${progress.operation}`)}</dd>
+              </>
+            ) : null}
             {progress.transferredBytes !== null || progress.itemBytes !== null ? (
               <>
                 <dt className="text-muted-foreground">{t(uploading ? `${P}.live.currentItem` : `${P}.live.lastItem`)}</dt>
@@ -328,11 +420,31 @@ export function GuidedRecoveryProgress({
                 </dd>
               </>
             ) : null}
+            {progress.verifiedBytes !== null && itemStage ? (
+              <>
+                <dt className="text-muted-foreground">{t(`${P}.live.verified`)}</dt>
+                <dd className="min-w-0">
+                  {/* Several read-backs per item, so the item size is not a denominator. */}
+                  <span className="font-mono tabular-nums">
+                    {t(`${P}.live.verifiedValue`, { verified: formatBytes(progress.verifiedBytes) })}
+                  </span>
+                  <span className="block text-muted-foreground">{t(`${P}.live.verifiedHint`)}</span>
+                </dd>
+              </>
+            ) : null}
             {progress.bytesPerSecond !== null ? (
               <>
                 <dt className="text-muted-foreground">{t(uploading ? `${P}.live.rate` : `${P}.live.lastRate`)}</dt>
                 <dd className="font-mono tabular-nums">
                   {t(`${P}.live.rateValue`, { rate: formatBytes(progress.bytesPerSecond) })}
+                </dd>
+              </>
+            ) : null}
+            {progress.checks !== null && (progress.stage === "checking" || shownStage === "checking") ? (
+              <>
+                <dt className="text-muted-foreground">{t(`${P}.live.checks`)}</dt>
+                <dd className="font-mono tabular-nums">
+                  {t(`${P}.live.checksValue`, { count: progress.checks })}
                 </dd>
               </>
             ) : null}
@@ -347,46 +459,40 @@ export function GuidedRecoveryProgress({
                 </dd>
               </>
             ) : null}
-            <dt className="text-muted-foreground">{t(`${P}.live.elapsed`)}</dt>
-            <dd className="font-mono tabular-nums">{formatDuration(t, timing.elapsedMs)}</dd>
-            <dt className="text-muted-foreground">{t(`${P}.live.timeLimit`)}</dt>
-            <dd className="min-w-0 break-words">
-              {view.terminal
-                ? t(`${P}.live.limitAt`, { time: clock(progress.deadlineAt) })
-                : timing.deadlinePassed
-                  ? t(`${P}.live.limitReached`, { time: clock(progress.deadlineAt) })
-                  : t(`${P}.live.limitLeft`, {
-                    time: clock(progress.deadlineAt), left: formatDuration(t, timing.remainingMs),
-                  })}
-            </dd>
-            <dt className="text-muted-foreground">{t(`${P}.live.lastUpdate`)}</dt>
-            <dd className="font-mono tabular-nums">{clock(progress.updatedAt)}</dd>
           </dl>
         </section>
       ) : null}
 
-      {progress !== null && shownIssue !== null ? (
-        <InlineAlert
-          tone={shownIssue === "slow_connection" || view.terminal ? "info" : "warning"}
-          live={view.terminal ? false : undefined}
-        >
-          {t(view.terminal ? `${P}.networkStopped.${shownIssue}` : `${P}.network.${shownIssue}`, {
-            time: clock(progress.updatedAt),
-          })}
-        </InlineAlert>
-      ) : current && timing !== null && timing.quietSince !== null ? (
-        <InlineAlert tone="info">{t(`${P}.quiet`, { time: clock(timing.quietSince) })}</InlineAlert>
-      ) : null}
+      <GuidedTimingSection
+        timing={timing}
+        progress={progress}
+        finishedAt={view.terminal ? delivery.finishedAt : null}
+        stage={shownStage}
+        stageSince={progress !== null && shownStage !== null ? guidedStageSince(progress, shownStage) : null}
+        observedAt={state.observedAt}
+        now={now}
+        terminal={view.terminal}
+      />
 
-      {failureKey !== null ? (
-        <InlineAlert tone={view.summary === "failed" ? "critical" : "warning"}>
-          <span className="block">{t(failureKey)}</span>
-          {view.filesPublished ? (
-            <span className="mt-1 block">{t(`${P}.filesKept`)}</span>
-          ) : null}
-        </InlineAlert>
+      <GuidedActivityLog
+        acceptedAt={timing.acceptedAt}
+        events={progress?.events ?? []}
+        finished={view.terminal && delivery.finishedAt !== null ? { at: delivery.finishedAt, summary: summaryText } : null}
+        now={now}
+      />
+
+      {delivery.management !== null && view.filesPublished ? (
+        <GuidedManagementSection
+          jobId={job.id}
+          info={delivery.management}
+          folder={[folderPrefix, folderPath].filter((part) => part !== "").join(
+            delivery.absoluteDestination === null ? " / " : " · ",
+          )}
+          absoluteFolder={delivery.absoluteDestination}
+          nodeHost={targetNode?.host ?? null}
+          ready={guidedAppReady(delivery, state.recheck.status === "done" ? state.recheck.result : null)}
+        />
       ) : null}
-      {errorAlert}
 
       {state.cancel !== "idle" && state.cancel !== "sending" ? (
         <InlineAlert tone={state.cancel === "conflict" ? "info" : "warning"}>

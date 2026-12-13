@@ -95,8 +95,8 @@ const (
 	Unknown        Outcome = "unknown"
 )
 
-// Response contains only non-secret evidence; request paths, link targets,
-// contents and system errors are never returned.
+// Response contains non-secret evidence, including project-relative bind
+// sources. Contents, link targets and system errors are never returned.
 type Response struct {
 	Version           int           `json:"schema_version"`
 	Outcome           Outcome       `json:"outcome"`
@@ -211,6 +211,10 @@ func decodeRequest(frame []byte) (Request, bool) {
 		}
 	case "launch":
 		if !launchFrame(raw, req) {
+			return req, false
+		}
+	case "recheck":
+		if !recheckFrame(raw, req) {
 			return req, false
 		}
 	}
@@ -341,6 +345,12 @@ func ValidateRequest(req Request) bool {
 			return req.Items == nil
 		}
 		return req.ExpectedPayloadIdentity != nil && len(req.Items) != 0 && validItems(req.Items)
+	case "recheck":
+		return req.Expected != nil && req.Expected.Root.Inode != 0 && req.Expected.Root.MountID != 0 &&
+			req.Expected.Parent.Inode != 0 && req.Expected.Parent.MountID != 0 &&
+			req.ExpectedPublishedIdentity != nil && req.ExpectedPublishedIdentity.Inode != 0 && req.ExpectedPublishedIdentity.MountID != 0 &&
+			req.ExpectedPayloadIdentity == nil && req.ExpectedWorkspaceMarkerSHA256 == "" && req.Items == nil &&
+			req.Launch != nil && req.Launch.Action == "recheck" && validLaunchCommand(req.Launch)
 	case "launch":
 		return req.Expected != nil && req.Expected.Root.Inode != 0 && req.Expected.Root.MountID != 0 &&
 			req.Expected.Parent.Inode != 0 && req.Expected.Parent.MountID != 0 &&

@@ -10,11 +10,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -149,18 +151,18 @@ func stage(ctx context.Context, client *ssh.Client, first Frame, open artifactOp
 		}
 	}()
 
-	linux := runFixed(ctx, client, "uname -s", nil, 64, maxProbeStderr)
-	if linux.err != nil || !linux.exited || linux.status != 0 {
+	probe := runFixed(ctx, client, systemProbeCommand, nil, 64+recoveryhelperartifact.MaxUnameBytes+11+4096, maxProbeStderr)
+	if probe.err != nil || !probe.exited || probe.status != 0 {
 		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
 	}
-	if string(linux.output) != "Linux\n" && string(linux.output) != "Linux" {
+	fields := strings.SplitN(string(probe.output), "\n", 4)
+	if len(fields) != 4 || fields[0] == "" || fields[1] == "" || fields[2] == "" || len(fields[0]) > 64 || len(fields[1]) > recoveryhelperartifact.MaxUnameBytes || len(fields[2]) > 10 || len(fields[3]) > 4096 {
+		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
+	}
+	if fields[0] != "Linux" {
 		return nil, errors.Join(ErrNotStarted, ErrUnsupported)
 	}
-	machine := runFixed(ctx, client, "uname -m", nil, recoveryhelperartifact.MaxUnameBytes, maxProbeStderr)
-	if machine.err != nil || !machine.exited || machine.status != 0 {
-		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
-	}
-	arch, err := recoveryhelperartifact.DecodeUname(string(machine.output))
+	arch, err := recoveryhelperartifact.DecodeUname(fields[1])
 	if err != nil {
 		return nil, errors.Join(ErrNotStarted, ErrUnsupported)
 	}
@@ -174,21 +176,13 @@ func stage(ctx context.Context, client *ssh.Client, first Frame, open artifactOp
 	}
 	st.size, st.digest = payload.size, payload.digest
 
-	user := runFixed(ctx, client, "id -u", nil, 11, maxProbeStderr)
-	if user.err != nil || !user.exited || user.status != 0 {
-		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
-	}
-	uidText := strings.TrimSuffix(string(user.output), "\n")
+	uidText := fields[2]
 	uid, err := strconv.ParseUint(uidText, 10, 32)
 	if err != nil || strconv.FormatUint(uid, 10) != uidText {
 		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
 	}
 	st.uid = uint32(uid)
-	home := runFixed(ctx, client, `printf '%s' "$HOME"`, nil, 4096, maxProbeStderr)
-	if home.err != nil || !home.exited || home.status != 0 {
-		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
-	}
-	homePath := string(home.output)
+	homePath := fields[3]
 	if !path.IsAbs(homePath) || homePath == "/" || path.Clean(homePath) != homePath || strings.ContainsAny(homePath, "\x00\r\n") {
 		return nil, errors.Join(ErrNotStarted, ErrUnsupported)
 	}
@@ -203,9 +197,13 @@ func stage(ctx context.Context, client *ssh.Client, first Frame, open artifactOp
 		current = path.Join(current, "/", component)
 		prefixes = append(prefixes, current)
 	}
-	for _, prefix := range prefixes {
-		id, observeErr := st.observeParent(ctx, prefix)
-		if observeErr != nil || !isDirectory(id) || (id.uid != 0 && id.uid != st.uid) || id.mode&0022 != 0 {
+	parentIDs, observeErr := st.observePaths(ctx, prefixes, len(prefixes))
+	if observeErr != nil {
+		return nil, errors.Join(ErrNotStarted, ErrUnsupported)
+	}
+	for i, prefix := range prefixes {
+		id := parentIDs[i]
+		if !isDirectory(id) || (id.uid != 0 && id.uid != st.uid) || id.mode&0022 != 0 {
 			return nil, errors.Join(ErrNotStarted, ErrUnsupported)
 		}
 		st.parents = append(st.parents, observedPath{prefix, id})
@@ -278,12 +276,10 @@ func stage(ctx context.Context, client *ssh.Client, first Frame, open artifactOp
 		// requires and checks the original directory and file identity.
 		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
 	}
-	if err := st.checkDirectories(ctx); err != nil {
-		st.unsafe = true
-		return nil, errors.Join(ErrNotStarted, ErrUnavailable)
-	}
 	return st, nil
 }
+
+const systemProbeCommand = `set -e; uname -s; uname -m; id -u; printf '%s' "$HOME"`
 
 func shellQuote(value string) string   { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
 func isDirectory(id fileIdentity) bool { return id.mode&0170000 == 0040000 }
@@ -297,25 +293,89 @@ func (st *Staged) observe(ctx context.Context, name string) (fileIdentity, error
 	return st.observePath(ctx, name, false)
 }
 
-func (st *Staged) observeParent(ctx context.Context, name string) (fileIdentity, error) {
-	return st.observePath(ctx, name, true)
+func (st *Staged) observePath(ctx context.Context, name string, sharedParent bool) (fileIdentity, error) {
+	parents := 0
+	if sharedParent {
+		parents = 1
+	}
+	ids, err := st.observePaths(ctx, []string{name}, parents)
+	if err != nil {
+		return fileIdentity{}, err
+	}
+	return ids[0], nil
 }
 
-func (st *Staged) observePath(ctx context.Context, name string, sharedParent bool) (fileIdentity, error) {
-	info, err := st.sftp.Lstat(name)
-	if err != nil || info == nil || info.Mode()&os.ModeSymlink != 0 {
-		return fileIdentity{}, ErrUnavailable
+// Observe independent SFTP metadata requests concurrently, then cross-check
+// every result with one bounded stat invocation at this observation boundary.
+func (st *Staged) observePaths(ctx context.Context, names []string, sharedParents int) ([]fileIdentity, error) {
+	type snapshot struct {
+		info             os.FileInfo
+		canonical        string
+		statErr, pathErr error
 	}
-	canonical, err := st.sftp.RealPath(name)
-	if err != nil || canonical != name {
-		return fileIdentity{}, ErrUnavailable
+	snapshots := make([]snapshot, len(names))
+	tasks := make(chan int)
+	var workers sync.WaitGroup
+	for range min(8, len(names)*2) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for task := range tasks {
+				index := task / 2
+				if task%2 == 0 {
+					snapshots[index].info, snapshots[index].statErr = st.sftp.Lstat(names[index])
+				} else {
+					snapshots[index].canonical, snapshots[index].pathErr = st.sftp.RealPath(names[index])
+				}
+			}
+		}()
 	}
-	cmd := "stat -c '%d:%i:%f:%u:%g:%h:%s:%y:%z' -- " + shellQuote(name)
-	result := runFixed(ctx, st.client, cmd, nil, 512, maxProbeStderr)
-	if result.err != nil || !result.exited || result.status != 0 {
-		return fileIdentity{}, ErrUnavailable
+	for i := range len(names) * 2 {
+		tasks <- i
 	}
-	parts := strings.SplitN(strings.TrimSuffix(string(result.output), "\n"), ":", 8)
+	close(tasks)
+	workers.Wait()
+	for i, name := range names {
+		snapshot := snapshots[i]
+		if snapshot.statErr != nil || snapshot.pathErr != nil || snapshot.info == nil || snapshot.info.Mode()&os.ModeSymlink != 0 || snapshot.canonical != name {
+			return nil, ErrUnavailable
+		}
+	}
+	ids := make([]fileIdentity, len(names))
+	for start := 0; start < len(names); {
+		cmd := "stat -c '%d:%i:%f:%u:%g:%h:%s:%y:%z' --"
+		end := start
+		for end < len(names) {
+			quoted := shellQuote(names[end])
+			if end > start && len(cmd)+1+len(quoted) > 65536 {
+				break
+			}
+			cmd += " " + quoted
+			end++
+		}
+		result := runFixed(ctx, st.client, cmd, nil, 512*(end-start), maxProbeStderr)
+		if result.err != nil || !result.exited || result.status != 0 || len(result.output) == 0 || result.output[len(result.output)-1] != '\n' {
+			return nil, ErrUnavailable
+		}
+		lines := strings.Split(string(result.output[:len(result.output)-1]), "\n")
+		if len(lines) != end-start {
+			return nil, ErrUnavailable
+		}
+		for offset, line := range lines {
+			i := start + offset
+			id, err := parseObservedIdentity(line, snapshots[i].info, i < sharedParents)
+			if err != nil {
+				return nil, err
+			}
+			ids[i] = id
+		}
+		start = end
+	}
+	return ids, nil
+}
+
+func parseObservedIdentity(line string, info os.FileInfo, sharedParent bool) (fileIdentity, error) {
+	parts := strings.SplitN(line, ":", 8)
 	if len(parts) != 8 {
 		return fileIdentity{}, ErrUnavailable
 	}
@@ -343,27 +403,89 @@ func (st *Staged) observePath(ctx context.Context, name string, sharedParent boo
 }
 
 func (st *Staged) checkDirectories(ctx context.Context) error {
-	for _, observed := range st.parents {
-		id, err := st.observeParent(ctx, observed.name)
-		if err != nil || !observed.id.sameObject(id) {
-			return ErrUnavailable
-		}
-	}
+	return st.checkObjects(ctx, false, false)
+}
+
+func (st *Staged) checkObjects(ctx context.Context, withFile, exactFile bool) error {
 	if st.directory.name == "" {
 		return ErrUnavailable
 	}
-	id, err := st.observe(ctx, st.directory.name)
-	if err != nil || !st.directory.id.sameObject(id) {
+	names := make([]string, 0, len(st.parents)+2)
+	for _, parent := range st.parents {
+		names = append(names, parent.name)
+	}
+	names = append(names, st.directory.name)
+	if withFile {
+		names = append(names, st.binary.name)
+	}
+	ids, err := st.observePaths(ctx, names, len(st.parents))
+	if err != nil {
 		return ErrUnavailable
+	}
+	for i, parent := range st.parents {
+		if !parent.id.sameObject(ids[i]) {
+			return ErrUnavailable
+		}
+	}
+	if !st.directory.id.sameObject(ids[len(st.parents)]) {
+		return ErrUnavailable
+	}
+	if withFile {
+		id := ids[len(ids)-1]
+		if !st.binary.id.sameObject(id) || (exactFile && (!st.binary.id.sameFile(id) || !st.acceptFile(id))) {
+			return ErrUnavailable
+		}
 	}
 	return nil
 }
 
+// The held descriptor and pathname must both remain the recorded SFTP/stat
+// object throughout the local read. Status 77 alone permits SFTP fallback.
+const localHashScript = `set -eu
+export LC_ALL=C
+command -v sha256sum >/dev/null 2>&1 || exit 77
+command -v stat >/dev/null 2>&1 || exit 77
+[ -d /proc/self/fd ] || exit 77
+file=$1
+expected=$2
+[ ! -L "$file" ] && [ -f "$file" ] || exit 42
+before=$(stat -c '%d:%i:%f:%u:%g:%h:%s:%y:%z' -- "$file") || exit 42
+[ "$before" = "$expected" ] || exit 42
+exec 3< "$file"
+held=$(stat -Lc '%d:%i:%f:%u:%g:%h:%s:%y:%z' /proc/self/fd/3) || exit 42
+[ "$held" = "$before" ] || exit 42
+sum=$(sha256sum <&3) || exit 1
+[ "$(stat -Lc '%d:%i:%f:%u:%g:%h:%s:%y:%z' /proc/self/fd/3)" = "$held" ] || exit 42
+[ ! -L "$file" ] && [ -f "$file" ] || exit 42
+[ "$(stat -c '%d:%i:%f:%u:%g:%h:%s:%y:%z' -- "$file")" = "$held" ] || exit 42
+printf '%s\n' "$sum"`
+
 func (st *Staged) verifyContents(ctx context.Context) error {
-	before, err := st.observe(ctx, st.binary.name)
-	if err != nil || !st.binary.id.sameFile(before) {
+	before := st.binary.id
+	expected := fmt.Sprintf("%d:%d:%x:%d:%d:%d:%d:%s", before.device, before.inode, before.mode, before.uid, before.gid, before.links, before.size, before.times)
+	command := "sh -c " + shellQuote(localHashScript) + " sh " + shellQuote(st.binary.name) + " " + shellQuote(expected)
+	result := runFixed(ctx, st.client, command, nil, 68, maxProbeStderr)
+	if !result.exited || result.streamErr || ctx.Err() != nil {
 		st.unsafe = true
 		return ErrUnavailable
+	}
+	if result.status == 77 && len(result.output) != 0 {
+		st.unsafe = true
+		return ErrUnavailable
+	}
+	if result.status != 77 {
+		if err := st.checkObjects(ctx, true, true); err != nil {
+			st.unsafe = true
+			return ErrUnavailable
+		}
+		if result.status != 0 {
+			st.unsafe = true
+			return ErrUnavailable
+		}
+		if string(result.output) != hex.EncodeToString(st.digest[:])+"  -\n" {
+			return ErrUnavailable
+		}
+		return nil
 	}
 	file, err := st.sftp.Open(st.binary.name)
 	if err != nil {
@@ -379,8 +501,7 @@ func (st *Staged) verifyContents(ctx context.Context) error {
 		extraCount, extraErr = file.Read(extra[:])
 	}
 	closeErr := file.Close()
-	after, err := st.observe(ctx, st.binary.name)
-	if err != nil || !before.sameFile(after) {
+	if err := st.checkObjects(ctx, true, true); err != nil {
 		st.unsafe = true
 		return ErrUnavailable
 	}
@@ -447,16 +568,11 @@ func equalDigest(value []byte, expected [sha256.Size]byte) bool {
 }
 
 func (st *Staged) removeKnown(ctx context.Context, withFile bool) error {
-	if err := st.checkDirectories(ctx); err != nil {
+	if err := st.checkObjects(ctx, withFile, false); err != nil {
 		st.unsafe = true
 		return ErrUnavailable
 	}
 	if withFile {
-		id, err := st.observe(ctx, st.binary.name)
-		if err != nil || !st.binary.id.sameObject(id) {
-			st.unsafe = true
-			return ErrUnavailable
-		}
 		if err := st.sftp.Remove(st.binary.name); err != nil {
 			return ErrUnavailable
 		}

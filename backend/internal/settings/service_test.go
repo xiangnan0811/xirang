@@ -820,9 +820,13 @@ func TestRecoveryTargetRootRegistryKeysNeverUseGenericSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := db.Create(&model.SystemSetting{Key: GuidedRecoveryEnrollmentKey, Value: "2026-12-12T15:46:00Z"}).Error; err != nil {
+		t.Fatal(err)
+	}
 	internalKeys := []string{
 		ProcessingContentPipelineRevisionKey,
 		ProcessingOCRPipelineRevisionKey,
+		GuidedRecoveryEnrollmentKey,
 		key,
 		malformedKey,
 		RecoveryTargetRootKeyPrefix + ".",
@@ -862,7 +866,7 @@ func TestRecoveryTargetRootRegistryKeysNeverUseGenericSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, internalKey := range []string{key, malformedKey, receiptKey, downgradeReceiptKey} {
+	for _, internalKey := range []string{key, malformedKey, receiptKey, downgradeReceiptKey, GuidedRecoveryEnrollmentKey} {
 		if _, ok := all[internalKey]; ok {
 			t.Fatalf("internal key appeared in GetAll: %q", internalKey)
 		}

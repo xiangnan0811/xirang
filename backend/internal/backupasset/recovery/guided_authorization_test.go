@@ -355,6 +355,7 @@ func TestGuidedStartAtomicReceiptReplayAndConflict(t *testing.T) {
 		"preflight":   func(r *GuidedStartRequest) { r.PreflightID = strings.Repeat("9", 32) },
 		"revision":    func(r *GuidedStartRequest) { r.ExpectedPlanRevision++ },
 		"destination": func(r *GuidedStartRequest) { r.Destination = "restores/another" },
+		"management":  func(r *GuidedStartRequest) { r.Management = "compose" },
 		"key":         func(r *GuidedStartRequest) { r.IdempotencyKey = "guided-start-idempotency-key-0002" },
 	} {
 		t.Run("lookup-"+name, func(t *testing.T) {
@@ -384,6 +385,7 @@ func TestGuidedStartAtomicReceiptReplayAndConflict(t *testing.T) {
 	for name, change := range map[string]func(*GuidedStartRequest){
 		"destination": func(r *GuidedStartRequest) { r.Destination = "restores/different-run" },
 		"launch":      func(r *GuidedStartRequest) { r.LaunchManifestDigest = "" },
+		"management":  func(r *GuidedStartRequest) { r.Management = "compose" },
 		"revision":    func(r *GuidedStartRequest) { r.ExpectedPlanRevision++ },
 		"preflight":   func(r *GuidedStartRequest) { r.PreflightID = strings.Repeat("9", 32) },
 	} {

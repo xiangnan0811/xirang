@@ -28,12 +28,19 @@ const (
 // to launch. The private fields are for binding the later launch to this exact
 // project; neither they nor manifest contents belong in an API response.
 type GuidedRecoveryLaunchDetection struct {
-	Status         recoverylaunch.Status `json:"status"`
-	Method         string                `json:"method,omitempty"`
-	Reason         string                `json:"reason,omitempty"`
-	ManifestDigest string                `json:"-"`
-	ProjectRoot    string                `json:"-"` // Point-relative; empty is the point root.
-	ManifestPath   string                `json:"-"` // Point-relative.
+	Status          recoverylaunch.Status `json:"status"`
+	Method          string                `json:"method,omitempty"`
+	Reason          string                `json:"reason,omitempty"`
+	ManifestDigest  string                `json:"-"`
+	ProjectRoot     string                `json:"-"` // Point-relative; empty is the point root.
+	ManifestPath    string                `json:"-"` // Point-relative.
+	previewServices []guidedPreviewService
+}
+
+type guidedPreviewService struct {
+	name  string
+	image string
+	ports []recoverylaunch.PortBinding
 }
 
 func (result GuidedRecoveryLaunchDetection) String() string {
@@ -320,12 +327,19 @@ func detectGuidedRecoveryLaunch(
 	if err := deps.authorize.Reauthorize(ctx, actor, asset, content.DeliveryPreview); err != nil {
 		return GuidedRecoveryLaunchDetection{}, guidedLaunchError(ctx, err)
 	}
-	detected := recoverylaunch.DetectCompose(path.Base(manifest.RelativePath), data, inventory)
+	detected, spec := recoverylaunch.CompileCompose(path.Base(manifest.RelativePath), data, inventory)
 	result := GuidedRecoveryLaunchDetection{Status: detected.Status, Method: detected.Method, Reason: detected.Reason}
 	if detected.Status == recoverylaunch.Supported {
+		if spec == nil {
+			return GuidedRecoveryLaunchDetection{}, guidedLaunchUnavailable()
+		}
 		result.ManifestDigest = manifest.ContentDigest
 		result.ProjectRoot = root
 		result.ManifestPath = manifest.RelativePath
+		result.previewServices = make([]guidedPreviewService, 0, len(spec.Services))
+		for _, service := range spec.Services {
+			result.previewServices = append(result.previewServices, guidedPreviewService{name: service.Name, image: service.Image, ports: service.Ports})
+		}
 	}
 	return finish(result)
 }

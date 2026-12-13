@@ -95,6 +95,8 @@ const {
   getRecoveryJobMock,
   recoveryWriteMocks,
   verifyMountMock,
+  listGuidedJobsMock,
+  listGuidedNodesMock,
 } = vi.hoisted(() => ({
   authRef: {
     current: {
@@ -140,6 +142,8 @@ const {
     cleanupResults: vi.fn(),
   },
   verifyMountMock: vi.fn(),
+  listGuidedJobsMock: vi.fn(),
+  listGuidedNodesMock: vi.fn(),
 }));
 
 vi.mock("@/context/auth-context.hooks", () => ({
@@ -223,6 +227,14 @@ vi.mock("@/lib/api/backup-recovery-api", async (importOriginal) => {
   };
 });
 
+vi.mock("@/lib/api/guided-recovery-history-api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api/guided-recovery-history-api")>();
+  return {
+    ...actual,
+    createGuidedRecoveryHistoryApi: () => ({ listJobs: listGuidedJobsMock, listNodes: listGuidedNodesMock }),
+  };
+});
+
 vi.mock("recharts", () => ({
   Area: () => null,
   Bar: () => null,
@@ -285,6 +297,10 @@ describe("BackupsPage", () => {
     getRecoveryJobMock.mockReset();
     for (const mock of Object.values(recoveryWriteMocks)) mock.mockReset();
     verifyMountMock.mockReset();
+    listGuidedJobsMock.mockReset();
+    listGuidedJobsMock.mockResolvedValue({ status: "available", value: { activeCount: 0, items: [], nextCursor: null } });
+    listGuidedNodesMock.mockReset();
+    listGuidedNodesMock.mockResolvedValue([]);
   });
 
   it("renders the page action without violating single-child Slot constraints", async () => {
@@ -343,8 +359,53 @@ describe("BackupsPage", () => {
 
     await user.click(within(settings).getByText(/Backup asset settings|备份资产设置/));
     expect(disclosure.open).toBe(true);
+    expect(listGuidedJobsMock).toHaveBeenCalledWith("test-token", expect.objectContaining({ status: "active", limit: 1 }));
     expectNoBackupDataRequests();
     expectNoRecoveryWrites();
+  });
+
+  it("counts the admin's in-progress restores on the overview Recovery entry", async () => {
+    getBackupConfidenceMock.mockResolvedValue(backupConfidence);
+    getBackupHealthMock.mockResolvedValue(backupHealth);
+    getStorageUsageMock.mockResolvedValue(storageUsage);
+    listGuidedJobsMock.mockResolvedValue({ status: "available", value: { activeCount: 2, items: [], nextCursor: null } });
+
+    renderBackups("/app/backups/overview");
+
+    const nextSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    expect(within(nextSteps).getByRole("link", { name: /Open Recovery|打开恢复/ }))
+      .toHaveAttribute("href", "/app/backups/recovery");
+    expect(await within(nextSteps).findByRole("link", { name: /2 restoring|2 项恢复中/ }))
+      .toHaveAttribute("href", "/app/backups/recovery#recovery-active");
+    expectNoRecoveryWrites();
+  });
+
+  it("links the only in-progress restore straight to its detail from the overview", async () => {
+    getBackupConfidenceMock.mockResolvedValue(backupConfidence);
+    getBackupHealthMock.mockResolvedValue(backupHealth);
+    getStorageUsageMock.mockResolvedValue(storageUsage);
+    const planId = "1".repeat(32);
+    const jobId = "6".repeat(32);
+    listGuidedJobsMock.mockResolvedValue({
+      status: "available",
+      value: {
+        activeCount: 1,
+        nextCursor: null,
+        items: [{
+          jobId, planId, recoveryPointId: recoveryPoint.id, targetNodeId: 9, state: "running",
+          phase: "awaiting_files", createdAt: Date.parse("2026-12-12T15:20:52Z"),
+          updatedAt: Date.parse("2026-12-12T15:21:00Z"), estimatedBytes: 4096, totalItems: 7, completedItems: 2,
+          bytesWritten: 1024, filesPublished: false, startRequested: true, destination: "kuma-restored",
+          absoluteDestination: null, taskId: 7, taskName: "Kuma", nodeName: "nas-east", failureCode: null,
+        }],
+      },
+    });
+
+    renderBackups("/app/backups/overview");
+
+    const nextSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    expect(await within(nextSteps).findByRole("link", { name: /1 restoring|1 项恢复中/ }))
+      .toHaveAttribute("href", `/app/backups/recovery?planId=${planId}&jobId=${jobId}&guided=1`);
   });
 
   it("returns to the same Files view from the Overview action", async () => {
@@ -394,6 +455,7 @@ describe("BackupsPage", () => {
     renderBackups("/app/backups/overview");
     const viewerSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
     expect(within(viewerSteps).queryAllByRole("link")).toHaveLength(0);
+    expect(listGuidedJobsMock).not.toHaveBeenCalled();
     expect(screen.getAllByRole("link").every((link) => {
       const href = link.getAttribute("href") ?? "";
       return !href.startsWith("/app/backups/data") && !href.startsWith("/app/backups/recovery?");
@@ -1244,6 +1306,8 @@ describe("BackupsPage", () => {
 
     expect(await screen.findByText(/Recovery point evidence|恢复点证据/)).toBeInTheDocument();
     expect(screen.getByTitle(recoveryPoint.id)).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /Restore activity|恢复记录/ })).not.toBeInTheDocument();
+    expect(listGuidedJobsMock).not.toHaveBeenCalled();
     expect(screen.queryByRole("link", { name: /Task context|任务上下文/ })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Open overview|打开概览/ })).toHaveAttribute("href", "/app/backups/overview");
     expect(screen.getAllByRole("link").every((link) => !link.getAttribute("href")?.includes("/app/backups/data"))).toBe(true);
@@ -1268,6 +1332,9 @@ describe("BackupsPage", () => {
     expect(screen.getByRole("link", { name: /Browse recovery points|浏览恢复点/ })).toHaveAttribute("href", "/app/backups/data");
     expect(screen.getByRole("link", { name: /Open overview|打开概览/ })).toHaveAttribute("href", "/app/backups/overview");
     expect(screen.queryByRole("link", { name: /Task context|任务上下文/ })).not.toBeInTheDocument();
+    expect(await screen.findByText(/No restores yet|还没有恢复记录/)).toBeInTheDocument();
+    expect(listGuidedJobsMock).toHaveBeenCalledWith("test-token", expect.objectContaining({ status: "all" }));
+    expect(listGuidedJobsMock.mock.calls[0][1].recoveryPointId).toBeUndefined();
     expectNoBackupDataRequests();
     expectNoRecoveryWrites();
 
@@ -1345,6 +1412,40 @@ describe("BackupsPage", () => {
     expect(screen.getByRole("link", { name: /Open overview|打开概览/ })).toHaveAttribute("href", "/app/backups/overview");
     expect(getRecoveryPlanMock).not.toHaveBeenCalled();
     expect(getRecoveryJobMock).not.toHaveBeenCalled();
+    expect(listGuidedJobsMock).not.toHaveBeenCalled();
+    expectNoRecoveryWrites();
+  });
+
+  it("lists the admin's restores of the selected point across devices and links each to its detail", async () => {
+    const planId = "1".repeat(32);
+    const jobId = "6".repeat(32);
+    listGuidedJobsMock.mockResolvedValue({
+      status: "available",
+      value: {
+        activeCount: 0,
+        nextCursor: null,
+        items: [{
+          jobId, planId, recoveryPointId: recoveryPoint.id, targetNodeId: 9, state: "needs_attention",
+          phase: "checking", createdAt: Date.parse("2026-12-12T15:20:52Z"),
+          updatedAt: Date.parse("2026-12-12T15:46:00Z"), estimatedBytes: 4096, totalItems: 7, completedItems: 7,
+          bytesWritten: 4096, filesPublished: true, startRequested: true, destination: "kuma-restored",
+          absoluteDestination: null, taskId: 7, taskName: "Kuma", nodeName: "nas-east",
+          failureCode: "execution_timeout",
+        }],
+      },
+    });
+
+    renderBackups(`/app/backups/recovery?taskId=7&recoveryPointId=${recoveryPoint.id}`);
+
+    const history = await screen.findByRole("region", { name: /Restore activity|恢复记录/ });
+    await waitFor(() => expect(listGuidedJobsMock).toHaveBeenCalledWith("test-token", expect.objectContaining({
+      status: "all", recoveryPointId: recoveryPoint.id, taskId: 7,
+    })));
+    expect(screen.getByRole("button", { name: /Restores of this point|此恢复点的恢复记录/ })).toBeInTheDocument();
+    const detail = await within(history).findByRole("link", { name: /Open details|查看详情/ });
+    expect(detail).toHaveAttribute("href", `/app/backups/recovery?planId=${planId}&jobId=${jobId}&guided=1`);
+    expect(within(history).getByText(/Files delivered · app status unconfirmed|文件已交付 · 应用状态未确认/)).toBeInTheDocument();
+    expectNoBackupDataRequests();
     expectNoRecoveryWrites();
   });
 

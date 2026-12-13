@@ -47,6 +47,20 @@ export type GuidedProgressStage = "preparing" | "uploading" | "verifying" | "pub
 /** Reported only with real evidence from the target connection; absence proves nothing. */
 export type GuidedNetworkIssue = "slow_connection" | "disconnected" | "timeout";
 
+/** How a started app is managed on the target; omitted on the wire keeps the server's Engine default. */
+export type GuidedManagement = "engine" | "compose";
+
+/** The worker's fixed operation names; anything else is not shown. */
+export type GuidedOperation =
+  | "inspect" | "prepare" | "publish" | "describe" | "resolve_image" | "create_network" | "create_container"
+  | "connect" | "start" | "check" | "compose_up";
+
+/** One stage the worker entered, at the server instant it recorded (epoch milliseconds). */
+export interface GuidedStageEvent {
+  stage: GuidedProgressStage;
+  at: number;
+}
+
 /**
  * Observational progress of the current attempt (`delivery.progress`, optional and additive). Times are epoch
  * milliseconds from the server's UTC instants. Optional counters are null when the server has not observed them.
@@ -67,6 +81,53 @@ export interface GuidedDeliveryProgress {
   /** SSH connection setup time; not a network round-trip time. */
   sshConnectMs: number | null;
   networkIssue: GuidedNetworkIssue | null;
+  /** Last worker heartbeat; liveness only, not data progress. Null when not reported. */
+  heartbeatAt: number | null;
+  /** Bytes whose verification actually completed. */
+  verifiedBytes: number | null;
+  /** The worker's current operation, when reported. */
+  operation: GuidedOperation | null;
+  /** Readiness checks performed so far. */
+  checks: number | null;
+  /** Stages entered in this attempt, oldest first; empty when not reported. */
+  events: GuidedStageEvent[];
+}
+
+export interface GuidedPortBinding {
+  hostPort: number;
+  containerPort: number;
+  hostIp: string | null;
+}
+
+export interface GuidedMount {
+  /** As written in the original Compose file, relative to the delivered folder; not a host path. */
+  source: string;
+  /** Absolute path inside the container. */
+  target: string;
+}
+
+/** A container the start created and recorded; display only, never a reason to act on the target. */
+export interface GuidedService {
+  name: string;
+  containerId: string;
+  image: string | null;
+  ports: GuidedPortBinding[];
+  restart: string | null;
+  mounts: GuidedMount[];
+}
+
+/** Management detail of a started app; absent for older servers, files-only restores or malformed data. */
+export interface GuidedManagementInfo {
+  management: GuidedManagement | null;
+  projectName: string | null;
+  services: GuidedService[];
+}
+
+export type GuidedCheckStatus = "ready" | "not_ready" | "unknown";
+
+export interface GuidedCheckResult {
+  checkedAt: number;
+  status: GuidedCheckStatus;
 }
 
 export interface GuidedDelivery {
@@ -85,6 +146,15 @@ export interface GuidedDelivery {
   failureCode: string | null;
   /** Null for older servers or jobs, or when the observation is malformed; the confirmed fields stay authoritative. */
   progress: GuidedDeliveryProgress | null;
+  /** When the server settled the job; null while running or when an older server did not record it. */
+  finishedAt: number | null;
+  /** The stage the job stopped in, as recorded at settlement; null when not recorded. */
+  stoppedStage: GuidedProgressStage | null;
+  /** Exact start receipt: true started, false confirmed not started, null no evidence either way. */
+  appStarted: boolean | null;
+  management: GuidedManagementInfo | null;
+  /** Latest persisted readiness recheck; null when none was recorded or it is malformed. */
+  lastCheck: GuidedCheckResult | null;
 }
 
 interface GuidedCall {
@@ -116,6 +186,8 @@ export interface GuidedIntentInput extends GuidedCall {
   preflightId: string;
   destination: string;
   startAfterRestore: boolean;
+  /** Omitted keeps the server default (Engine); `compose` is valid only with a start. */
+  management?: GuidedManagement;
   idempotencyKey: string;
 }
 
@@ -164,9 +236,21 @@ const scanPendingKeys = new Set(["schema_version", "status", "poll_after_seconds
 const MAX_SCAN_POLL_SECONDS = 30;
 const deliveryKeys = new Set([
   "schema_version", "job_id", "phase", "files_published", "start_requested", "destination", "absolute_destination",
-  "failure_code", "progress",
+  "failure_code", "progress", "finished_at", "stopped_stage", "app_started", "management", "project_name", "services",
+  "last_check",
 ]);
+const recheckKeys = new Set(["schema_version", "checked_at", "status"]);
+const checkStatuses = ["ready", "not_ready", "unknown"] as const;
+const managementKinds = ["engine", "compose"] as const;
 const progressStages = ["preparing", "uploading", "verifying", "publishing", "starting", "checking"] as const;
+const operations = [
+  "inspect", "prepare", "publish", "describe", "resolve_image", "create_network", "create_container", "connect",
+  "start", "check", "compose_up",
+] as const satisfies readonly GuidedOperation[];
+const MAX_STAGE_EVENTS = 64;
+const MAX_SERVICES = 64;
+const MAX_SERVICE_PARTS = 64;
+const MAX_LABEL_BYTES = 512;
 const networkIssues = ["slow_connection", "disconnected", "timeout"] as const;
 const deliveryRequiredKeys = [
   "schema_version", "job_id", "phase", "files_published", "start_requested", "destination",
@@ -326,10 +410,119 @@ export function mapGuidedDeliveryProgress(value: unknown): GuidedDeliveryProgres
     (itemBytes !== null && transferredBytes !== null && transferredBytes > itemBytes)) {
     return null;
   }
+  // The additions are each optional: a malformed one is dropped alone and never invents a value.
+  const heartbeatAt = value.heartbeat_at === undefined || value.heartbeat_at === null ? null : utcEpoch(value.heartbeat_at);
+  const verifiedBytes = optionalCount(value, "verified_bytes") ?? null;
+  const checks = optionalCount(value, "checks") ?? null;
+  const operation = operations.find((candidate) => candidate === value.operation) ?? null;
   return {
     stage, startedAt, deadlineAt, updatedAt, itemIndex, itemBytes, transferredBytes, bytesPerSecond, sshConnectMs,
-    networkIssue,
+    networkIssue, heartbeatAt, verifiedBytes, operation, checks, events: mapStageEvents(value.events),
   };
+}
+
+/** Stage entries in the order observed; anything malformed drops the whole list rather than showing a partial log. */
+function mapStageEvents(value: unknown): GuidedStageEvent[] {
+  if (!Array.isArray(value) || value.length > MAX_STAGE_EVENTS) return [];
+  const events: GuidedStageEvent[] = [];
+  for (const entry of value) {
+    if (!isRawObject(entry)) return [];
+    const stage = progressStages.find((candidate) => candidate === entry.stage);
+    const at = utcEpoch(entry.at);
+    if (stage === undefined || at === null) return [];
+    events.push({ stage, at });
+  }
+  return events;
+}
+
+/** Printable single-line text from the server, bounded; never a control character or lone surrogate. */
+function isLabel(value: unknown, maxBytes = MAX_LABEL_BYTES): value is string {
+  return typeof value === "string" && value.length > 0 && isWellFormedText(value) && !/\p{Cc}/u.test(value) &&
+    utf8.encode(value).byteLength <= maxBytes;
+}
+
+function isPort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65_535;
+}
+
+function mapList<T>(value: unknown, map: (entry: unknown) => T | null): T[] | null {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > MAX_SERVICE_PARTS) return null;
+  const items: T[] = [];
+  for (const entry of value) {
+    const item = map(entry);
+    if (item === null) return null;
+    items.push(item);
+  }
+  return items;
+}
+
+function mapPort(value: unknown): GuidedPortBinding | null {
+  if (!isRawObject(value) || !isPort(value.host_port) || !isPort(value.container_port)) return null;
+  const hostIp = value.host_ip;
+  if (hostIp !== undefined && hostIp !== null && !(typeof hostIp === "string" && /^[0-9A-Fa-f:.]{1,45}$/.test(hostIp))) {
+    return null;
+  }
+  return { hostPort: value.host_port, containerPort: value.container_port, hostIp: typeof hostIp === "string" ? hostIp : null };
+}
+
+function mapMount(value: unknown): GuidedMount | null {
+  return isRawObject(value) && isLabel(value.source, MAX_DESTINATION_BYTES) && isLabel(value.target, MAX_DESTINATION_BYTES)
+    ? { source: value.source, target: value.target }
+    : null;
+}
+
+function mapService(value: unknown): GuidedService | null {
+  if (!isRawObject(value) || !(typeof value.name === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value.name)) ||
+    !(typeof value.container_id === "string" && /^[0-9a-f]{12,64}$/.test(value.container_id))) {
+    return null;
+  }
+  const { image, restart } = value;
+  if ((image !== undefined && image !== null && !isLabel(image)) ||
+    (restart !== undefined && restart !== null && !(typeof restart === "string" && /^[a-z-]{1,32}(?::\d{1,4})?$/.test(restart)))) {
+    return null;
+  }
+  const ports = mapList(value.ports, mapPort);
+  const mounts = mapList(value.mounts, mapMount);
+  if (ports === null || mounts === null) return null;
+  return {
+    name: value.name, containerId: value.container_id, image: typeof image === "string" ? image : null, ports,
+    restart: typeof restart === "string" ? restart : null, mounts,
+  };
+}
+
+/** Display-only management detail; malformed parts make it absent instead of partially shown. */
+function mapManagement(value: RawObject): GuidedManagementInfo | null {
+  const kind = value.management;
+  const project = value.project_name;
+  const services = value.services;
+  if (kind === undefined && project === undefined && services === undefined) return null;
+  const management = kind === undefined || kind === null ? null : managementKinds.find((candidate) => candidate === kind);
+  if (management === undefined ||
+    (project !== undefined && project !== null && !(typeof project === "string" && /^[a-z0-9][a-z0-9_-]{0,127}$/.test(project)))) {
+    return null;
+  }
+  if (services !== undefined && services !== null && (!Array.isArray(services) || services.length > MAX_SERVICES)) return null;
+  const mapped: GuidedService[] = [];
+  for (const entry of Array.isArray(services) ? services : []) {
+    const service = mapService(entry);
+    if (service === null) return null;
+    mapped.push(service);
+  }
+  return { management, projectName: typeof project === "string" ? project : null, services: mapped };
+}
+
+function mapCheckResult(value: unknown): GuidedCheckResult | null {
+  if (!isRawObject(value)) return null;
+  const checkedAt = utcEpoch(value.checked_at);
+  const status = checkStatuses.find((candidate) => candidate === value.status);
+  return checkedAt === null || status === undefined ? null : { checkedAt, status };
+}
+
+export function mapGuidedRecheck(value: unknown): RecoveryProduct<GuidedCheckResult> {
+  if (!isV1(value, recheckKeys)) return unavailable();
+  const result = mapCheckResult(value);
+  return result === null ? unavailable() : available(result);
 }
 
 function assertGuidedCall(condition: boolean): void {
@@ -353,15 +546,18 @@ function sourceBody(input: GuidedSourceInput): RawObject {
 }
 
 function intentBody(input: GuidedIntentInput): RawObject {
+  const { management } = input;
   assertGuidedCall(isOpaqueId(input.planId) && isPlanRevision(input.expectedPlanRevision) &&
     isOpaqueId(input.preflightId) && isGuidedDestination(input.destination) &&
-    typeof input.startAfterRestore === "boolean" && isIdempotencyKey(input.idempotencyKey));
+    typeof input.startAfterRestore === "boolean" && isIdempotencyKey(input.idempotencyKey) &&
+    (management === undefined || management === "engine" || (management === "compose" && input.startAfterRestore)));
   return {
     schema_version: 1,
     expected_plan_revision: input.expectedPlanRevision,
     preflight_id: input.preflightId,
     destination: input.destination,
     start_after_restore: input.startAfterRestore,
+    ...(management !== undefined ? { management } : {}),
   };
 }
 
@@ -441,12 +637,27 @@ export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduc
     return unavailable();
   }
   const terminalFailure = phase === "failed" || phase === "unknown";
+  // Settlement evidence decides which step shows done or stopped, so a malformed value rejects the product.
+  const hasFinished = Object.hasOwn(value, "finished_at") && value.finished_at !== null;
+  const finishedAt = hasFinished ? utcEpoch(value.finished_at) : null;
+  const rawStopped = value.stopped_stage;
+  const stoppedStage = rawStopped === undefined || rawStopped === null
+    ? null
+    : progressStages.find((candidate) => candidate === rawStopped);
+  const rawStarted = value.app_started;
+  if ((hasFinished && finishedAt === null) || stoppedStage === undefined ||
+    (rawStarted !== undefined && rawStarted !== null && typeof rawStarted !== "boolean")) {
+    return unavailable();
+  }
+  const appStarted = typeof rawStarted === "boolean" ? rawStarted : null;
   const coherent =
     (terminalFailure || !hasFailureCode) &&
     (phase !== "awaiting_files" && phase !== "publishing" || !filesPublished) &&
     (phase !== "published" && phase !== "starting" && phase !== "checking" && phase !== "succeeded" ||
       filesPublished) &&
-    (phase !== "starting" && phase !== "checking" || startRequested);
+    (phase !== "starting" && phase !== "checking" || startRequested) &&
+    // A start receipt exists only for a requested start of delivered files.
+    (appStarted !== true || (startRequested && filesPublished));
   if (!coherent) return unavailable();
   return available({
     jobId,
@@ -457,6 +668,11 @@ export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduc
     absoluteDestination: typeof value.absolute_destination === "string" ? value.absolute_destination : null,
     failureCode: typeof value.failure_code === "string" ? value.failure_code : null,
     progress: Object.hasOwn(value, "progress") ? mapGuidedDeliveryProgress(value.progress) : null,
+    finishedAt,
+    stoppedStage,
+    appStarted,
+    management: mapManagement(value),
+    lastCheck: mapCheckResult(value.last_check),
   });
 }
 
@@ -472,6 +688,11 @@ export interface GuidedRecoveryApi {
   start(token: string, input: GuidedStartInput): Promise<RecoveryProduct<GuidedStartReceipt>>;
   getGuidedJob(token: string, planId: string, signal?: AbortSignal): Promise<RecoveryProduct<GuidedJobLookup>>;
   getDelivery(token: string, jobId: string, signal?: AbortSignal): Promise<RecoveryProduct<GuidedDelivery>>;
+  /**
+   * Asks the server to check a finished, started app's readiness once more. Read-only on the target and never
+   * changes the job's outcome; `unavailable` means the answer could not be confirmed. Never retried here.
+   */
+  recheck(token: string, jobId: string, signal?: AbortSignal): Promise<RecoveryProduct<GuidedCheckResult>>;
 }
 
 /** Guided restore client. Load it only from the recovery route; it is not part of the startup `apiClient`. */
@@ -521,6 +742,12 @@ export function createGuidedRecoveryApi(requester: GuidedRequester = coreGuidedR
     async getDelivery(token, jobId, signal) {
       assertGuidedCall(isOpaqueId(jobId));
       return mapGuidedDelivery(await requester(`/recovery-jobs/${jobId}/delivery`, { token, signal }), jobId);
+    },
+    async recheck(token, jobId, signal) {
+      assertGuidedCall(isOpaqueId(jobId));
+      return mapGuidedRecheck(await requester(`/recovery-jobs/${jobId}/recheck`, {
+        method: "POST", token, signal, body: {},
+      }));
     },
   };
 }

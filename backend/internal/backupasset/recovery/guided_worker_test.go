@@ -129,6 +129,10 @@ func (port *guidedWorkerPort) Launch(ctx context.Context, permit GuidedDeliveryP
 			port.startDispatches++
 		}
 		receipt := GuidedLaunchEffectReceipt{Effect: effect, ResourceID: resource}
+		if effect.Kind == GuidedLaunchStart {
+			started := true
+			receipt.Started = &started
+		}
 		if effect.Kind == GuidedLaunchCreateContainer {
 			receipt.BindIdentities = []recoverytarget.Identity{}
 		}
@@ -299,8 +303,8 @@ func TestGuidedWorkerPublishesBeforeCompletion(t *testing.T) {
 
 func TestGuidedWorkerResumesVerifiedItemsAfterSourceCloseFailure(t *testing.T) {
 	fixture, coordinator, claim, source, port := newGuidedWorkerFixture(t, false)
-	if err := coordinator.ExecuteClaim(context.Background(), claim, guidedCloseFailureSource{source}, ""); err == nil {
-		t.Fatal("source close failure was ignored")
+	if err := coordinator.ExecuteClaim(context.Background(), claim, guidedCloseFailureSource{source}, ""); !errors.Is(err, ErrGuidedSourceFinalizationRetry) {
+		t.Fatalf("source close failure was not classified for safe retry: %v", err)
 	}
 	var job model.BackupAssetRecoveryJob
 	if err := fixture.db.Where("id = ?", claim.JobID).Take(&job).Error; err != nil {

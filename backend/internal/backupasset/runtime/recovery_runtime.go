@@ -2546,6 +2546,10 @@ type managedRecoveryGuidedExpirySettler interface {
 	SettleExpiredGuidedJobs(context.Context) error
 }
 
+type managedRecoveryGuidedFailureSettler interface {
+	SettleGuidedExecutionFailure(context.Context, recovery.RecoveryWorkerClaim) error
+}
+
 type managedRecoveryClaimFencer interface {
 	CancelClaim(context.Context, recovery.RecoveryWorkerClaim) error
 }
@@ -3086,11 +3090,18 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 		return
 	}
 	defer takeoverTimer.Stop()
+	settlementTimer := time.NewTicker(5 * time.Second)
+	defer settlementTimer.Stop()
+	settleGuided := func() {
+		if settler, ok := worker.coordinator.(managedRecoveryGuidedExpirySettler); ok {
+			if err := settler.SettleExpiredGuidedJobs(recovery.WithGuidedProgressRegistry(ctx, worker.guidedProgress)); err != nil && ctx.Err() == nil {
+				logger.Module("backupasset.recovery").Warn().Str("stage", "guided_settlement").Msg("恢复作业维护失败")
+			}
+		}
+	}
+	settleGuided()
 	if worker.maintenanceOnly {
 		for {
-			if settler, ok := worker.coordinator.(managedRecoveryGuidedExpirySettler); ok {
-				_ = settler.SettleExpiredGuidedJobs(recovery.WithGuidedProgressRegistry(ctx, worker.guidedProgress))
-			}
 			select {
 			case <-ctx.Done():
 				return
@@ -3098,6 +3109,9 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 				return
 			case <-takeoverTimer.Chan():
 				takeoverTimer.Reset(worker.takeoverCadence)
+				settleGuided()
+			case <-settlementTimer.C:
+				settleGuided()
 			}
 		}
 	}
@@ -3108,7 +3122,10 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 	}
 	claimRetry := retrySchedule{delay: worker.retryBase}
 	takeoverRetry := retrySchedule{delay: worker.retryBase}
-	type executionResult struct{ err error }
+	type executionResult struct {
+		claim recovery.RecoveryWorkerClaim
+		err   error
+	}
 	executionResults := make(chan executionResult, worker.concurrency)
 	var attempts sync.WaitGroup
 	active := 0
@@ -3142,7 +3159,7 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 			if ctx.Err() == nil {
 				worker.finishActiveClaim(claim)
 			}
-			executionResults <- executionResult{err: err}
+			executionResults <- executionResult{claim: claim, err: err}
 		}()
 	}
 	fillClaims := func() {
@@ -3222,9 +3239,7 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 			if active >= worker.concurrency {
 				takeoverTimer.Reset(worker.takeoverCadence)
 			}
-			if settler, ok := worker.coordinator.(managedRecoveryGuidedExpirySettler); ok {
-				_ = settler.SettleExpiredGuidedJobs(recovery.WithGuidedProgressRegistry(ctx, worker.guidedProgress))
-			}
+			settleGuided()
 			claimPending = true
 			takeoverPending = true
 		case <-claimRetry.tick:
@@ -3233,9 +3248,20 @@ func (worker *managedRecoveryWorker) Run(ctx context.Context) {
 		case <-takeoverRetry.tick:
 			takeoverRetry.tick = nil
 			takeoverPending = true
+		case <-settlementTimer.C:
+			settleGuided()
 		case result := <-executionResults:
 			active--
-			_ = result.err
+			if result.err != nil && ctx.Err() == nil {
+				logger.Module("backupasset.recovery").Warn().Str("stage", "execute_claim").Str("job_id", result.claim.JobID).Msg("恢复作业执行未完成")
+				if settler, ok := worker.coordinator.(managedRecoveryGuidedFailureSettler); ok && !errors.Is(result.err, recovery.ErrGuidedSourceFinalizationRetry) {
+					if err := settler.SettleGuidedExecutionFailure(recovery.WithGuidedProgressRegistry(ctx, worker.guidedProgress), result.claim); err != nil &&
+						!errors.Is(err, recovery.ErrRecoveryWorkerFenceLost) {
+						logger.Module("backupasset.recovery").Warn().Str("stage", "execution_settlement").Str("job_id", result.claim.JobID).Msg("恢复作业结算未完成")
+					}
+				}
+				settleGuided()
+			}
 		}
 	}
 }
@@ -3346,6 +3372,7 @@ func (worker *managedRecoveryWorker) executeClaim(
 				return errors.Join(recovery.ErrRecoveryWorkerFenceLost, fenceErr)
 			}
 			current = renewed
+			worker.guidedProgress.Heartbeat(current.JobID, current.AttemptID, now)
 			worker.updateActiveClaim(current)
 			nextDelay, scheduled := nextManagedRecoveryHeartbeat(current, now, worker.policy.LeaseRenewMargin)
 			if !scheduled {

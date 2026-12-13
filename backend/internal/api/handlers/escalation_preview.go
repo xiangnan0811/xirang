@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"xirang/backend/internal/alerting"
 	"xirang/backend/internal/escalation"
 	"xirang/backend/internal/model"
 
@@ -219,7 +220,7 @@ func (h *EscalationPreviewHandler) PreviewAlert(c *gin.Context) {
 	}
 	input := escalation.PreviewInput{Mode: "alert", GeneratedAt: generated, EvaluationAt: generated}
 	err = withReadonlySnapshot(ctx, h.db, func(db *gorm.DB) error {
-		if err := db.WithContext(ctx).Select("id,node_id,task_id,slo_id,severity,status,error_code,triggered_at,tags,last_level_fired,delivery_decision,delivery_reason").First(&input.Alert, uint(id)).Error; err != nil {
+		if err := db.WithContext(ctx).Select("id,node_id,task_id,slo_id,severity,status,error_code,triggered_at,tags,last_level_fired,delivery_decision,delivery_reason").Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&input.Alert, uint(id)).Error; err != nil {
 			return err
 		}
 		policy, reference, err := escalation.NewService(db).ResolvePolicyForPreview(ctx, input.Alert)

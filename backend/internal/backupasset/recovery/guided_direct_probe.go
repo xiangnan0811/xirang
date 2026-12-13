@@ -1,17 +1,16 @@
 package recovery
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"io"
 	"math"
 	"net"
-	"os"
 	"path"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"xirang/backend/internal/backupasset/recoverytarget"
@@ -30,6 +29,29 @@ export LC_ALL=C
 parent=$1
 leaf=$2
 absent=$3
+shift 3
+# Check each existing protected component in order, without following links.
+# Only a definite ENOENT permits the rest of that path to be absent.
+for protected do
+  [ -n "$protected" ] || continue
+  p=/
+  rest=${protected#/}
+  while :; do
+    if raw=$(stat -c '%f' -- "$p" 2>&1); then
+      case "$raw" in ''|*[!0123456789abcdefABCDEF]*) exit 1;; esac
+      n=$((0x$raw))
+      [ $((n & 61440)) -eq 16384 ] || exit 1
+      physical=$(CDPATH= cd -P "$p" && printf '%sX' "$PWD") || exit 1
+      [ "$physical" = "${p}X" ] || exit 1
+    else
+      case "$raw" in *': No such file or directory') break;; *) exit 1;; esac
+    fi
+    [ -n "$rest" ] || break
+    part=${rest%%/*}
+    case "$rest" in */*) rest=${rest#*/};; *) rest=;; esac
+    if [ "$p" = / ]; then p=/$part; else p=$p/$part; fi
+  done
+done
 uid=$(id -u)
 check_ancestry() {
   p=$parent
@@ -109,9 +131,35 @@ func probeGuidedDirectSSH(ctx context.Context, client *ssh.Client, parent, leaf 
 }
 
 func probeGuidedDirectSSHEvidence(ctx context.Context, client *ssh.Client, parent, leaf string, requireAbsent bool, leafIdentity *recoverytarget.Identity) (recoverytarget.Identity, uint64, uint64, error) {
-	var zero recoverytarget.Identity
+	return probeGuidedDirectSSHProtectedEvidence(ctx, client, parent, leaf, requireAbsent, leafIdentity, nil)
+}
+
+func guidedDirectProbeArgs(parent, leaf string, requireAbsent bool, protectedPaths []string) (string, error) {
 	parsedParent, parsedLeaf, ok := splitGuidedAbsoluteDestination(parent + "/" + leaf)
-	if !ok || parent == "/" || parsedParent != parent || parsedLeaf != leaf || client == nil {
+	if !ok || parent == "/" || parsedParent != parent || parsedLeaf != leaf {
+		return "", ErrRecoveryTargetUnavailable
+	}
+	absent := "0"
+	if requireAbsent {
+		absent = "1"
+	}
+	args := " sh " + guidedShellQuote(parent) + " " + guidedShellQuote(leaf) + " " + absent
+	for _, protected := range protectedPaths {
+		if protected == "" {
+			continue
+		}
+		if _, ok := recoveryAbsolutePathPrefixes(protected); !ok || strings.IndexByte(protected, 0) >= 0 {
+			return "", ErrRecoveryTargetUnavailable
+		}
+		args += " " + guidedShellQuote(protected)
+	}
+	return args, nil
+}
+
+func probeGuidedDirectSSHProtectedEvidence(ctx context.Context, client *ssh.Client, parent, leaf string, requireAbsent bool, leafIdentity *recoverytarget.Identity, protectedPaths []string) (recoverytarget.Identity, uint64, uint64, error) {
+	var zero recoverytarget.Identity
+	args, err := guidedDirectProbeArgs(parent, leaf, requireAbsent, protectedPaths)
+	if err != nil || client == nil {
 		return zero, 0, 0, ErrRecoveryTargetUnavailable
 	}
 	session, err := client.NewSession()
@@ -121,11 +169,7 @@ func probeGuidedDirectSSHEvidence(ctx context.Context, client *ssh.Client, paren
 	defer func() { _ = session.Close() }()
 	var output guidedBoundedOutput
 	session.Stdout, session.Stderr = &output, &guidedLimitedDiscard{}
-	absent := "0"
-	if requireAbsent {
-		absent = "1"
-	}
-	command := "sh -c " + guidedShellQuote(guidedDirectProbeScript) + " sh " + guidedShellQuote(parent) + " " + guidedShellQuote(leaf) + " " + absent
+	command := "sh -c " + guidedShellQuote(guidedDirectProbeScript) + args
 	if err := session.Start(command); err != nil {
 		return zero, 0, 0, diagnosePreflightFailure(ctx, "", "target_probe", err, ErrRecoveryTargetUnavailable)
 	}
@@ -145,6 +189,115 @@ func probeGuidedDirectSSHEvidence(ctx context.Context, client *ssh.Client, paren
 		}
 	}
 	return parseGuidedDirectProbeOutput(output.String(), requireAbsent, leafIdentity)
+}
+
+// A completed input can race the remote process closing its channel. Only a
+// bare EOF from Close is harmless; all write failures and other close failures
+// still prevent using the observation.
+func continueGuidedDirectObservation(stdin io.WriteCloser) error {
+	const input = "continue\n"
+	n, err := io.WriteString(stdin, input)
+	if err != nil {
+		return err
+	}
+	if n != len(input) {
+		return io.ErrShortWrite
+	}
+	if err := stdin.Close(); err != nil && err != io.EOF {
+		return err
+	}
+	return nil
+}
+
+// Keep StatVFS between the two independent identity observations while using
+// one SSH session. The remote process cannot start the second observation
+// until the caller has completed the SFTP request.
+func observeGuidedDirectPhysical(ctx context.Context, client *ssh.Client, statVFS func(string) (*sftp.StatVFS, error), parent, leaf string, requireAbsent bool, protectedPaths []string) (recoverytarget.Identity, recoverytarget.Identity, uint64, uint64, uint64, error) {
+	return observeGuidedDirectPhysicalWithContinue(ctx, client, statVFS, parent, leaf, requireAbsent, protectedPaths, continueGuidedDirectObservation)
+}
+
+func observeGuidedDirectPhysicalWithContinue(ctx context.Context, client *ssh.Client, statVFS func(string) (*sftp.StatVFS, error), parent, leaf string, requireAbsent bool, protectedPaths []string, resume func(io.WriteCloser) error) (recoverytarget.Identity, recoverytarget.Identity, uint64, uint64, uint64, error) {
+	var zero recoverytarget.Identity
+	args, err := guidedDirectProbeArgs(parent, leaf, requireAbsent, protectedPaths)
+	if err != nil || client == nil || statVFS == nil {
+		return zero, zero, 0, 0, 0, ErrRecoveryTargetUnavailable
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return zero, zero, 0, 0, 0, diagnosePreflightFailure(ctx, "", "ssh_session", err, ErrRecoveryTargetUnavailable)
+	}
+	defer func() { _ = session.Close() }()
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return zero, zero, 0, 0, 0, ErrRecoveryTargetUnavailable
+	}
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return zero, zero, 0, 0, 0, ErrRecoveryTargetUnavailable
+	}
+	session.Stderr = &guidedLimitedDiscard{}
+	script := "set -e\n(\n" + guidedDirectProbeScript + "\n)\nIFS= read -r resume\n[ \"$resume\" = continue ]\n(\n" + guidedDirectProbeScript + "\n)\n"
+	if err := session.Start("sh -c " + guidedShellQuote(script) + args); err != nil {
+		return zero, zero, 0, 0, 0, diagnosePreflightFailure(ctx, "", "target_probe", err, ErrRecoveryTargetUnavailable)
+	}
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-ctx.Done():
+			_ = session.Close()
+		case <-stop:
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	output := bufio.NewReader(io.LimitReader(stdout, 513))
+	readEvidence := func() (recoverytarget.Identity, recoverytarget.Identity, uint64, uint64, error) {
+		line, readErr := output.ReadString('\n')
+		if readErr != nil {
+			if len(line) >= 513 {
+				return zero, zero, 0, 0, ErrRecoveryTargetUnavailable
+			}
+			waitErr := session.Wait()
+			var exitErr *ssh.ExitError
+			if errors.As(waitErr, &exitErr) && exitErr.ExitStatus() == 42 {
+				return zero, zero, 0, 0, ErrRecoveryTargetChanged
+			}
+			return zero, zero, 0, 0, diagnosePreflightFailure(ctx, "", "target_probe", waitErr, ErrRecoveryTargetUnavailable)
+		}
+		if len(line) > 256 {
+			return zero, zero, 0, 0, ErrRecoveryTargetUnavailable
+		}
+		var leafID recoverytarget.Identity
+		identity, freeBytes, freeInodes, parseErr := parseGuidedDirectProbeOutput(line, requireAbsent, &leafID)
+		return identity, leafID, freeBytes, freeInodes, parseErr
+	}
+	first, firstLeaf, _, _, err := readEvidence()
+	if err != nil {
+		return zero, zero, 0, 0, 0, err
+	}
+	vfs, err := statVFS(parent)
+	if err != nil || vfs == nil || vfs.Fsid == 0 {
+		return zero, zero, 0, 0, 0, diagnosePreflightFailure(ctx, "", "sftp_statvfs", err, ErrRecoveryTargetUnavailable)
+	}
+	if err := resume(stdin); err != nil {
+		return zero, zero, 0, 0, 0, diagnosePreflightFailure(ctx, "", "target_probe", err, ErrRecoveryTargetUnavailable)
+	}
+	second, secondLeaf, freeBytes, freeInodes, err := readEvidence()
+	if err != nil {
+		return zero, zero, 0, 0, 0, err
+	}
+	remainder, readErr := io.ReadAll(output)
+	if readErr != nil || len(remainder) != 0 {
+		return zero, zero, 0, 0, 0, ErrRecoveryTargetUnavailable
+	}
+	waitErr := session.Wait()
+	if waitErr != nil {
+		return zero, zero, 0, 0, 0, diagnosePreflightFailure(ctx, "", "target_probe", waitErr, ErrRecoveryTargetUnavailable)
+	}
+	if first != second || firstLeaf != secondLeaf {
+		return zero, zero, 0, 0, 0, ErrRecoveryTargetChanged
+	}
+	return second, secondLeaf, vfs.Fsid, freeBytes, freeInodes, nil
 }
 
 func parseGuidedDirectProbeOutput(output string, requireAbsent bool, leafIdentity *recoverytarget.Identity) (recoverytarget.Identity, uint64, uint64, error) {
@@ -272,7 +425,7 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 		case <-stop:
 		}
 	}()
-	sftpClient, err := sftp.NewClient(client)
+	sftpClient, releaseSFTP, err := acquireGuidedPreflightSFTP(ctx, client, shared)
 	if err != nil || sftpClient == nil {
 		if err != nil {
 			guidedNetworkError(ctx, err)
@@ -293,7 +446,8 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 		}
 		return zero, diagnosePreflightFailure(ctx, "", "sftp_init", err, ErrRecoveryTargetUnavailable)
 	}
-	defer func() { _ = sftpClient.Close() }()
+	validSFTP := false
+	defer func() { releaseSFTP(validSFTP) }()
 	base, backup := strings.TrimSpace(node.BasePath), strings.TrimSpace(node.BackupDir)
 	backupBase := base
 	if backup != "" && !strings.HasPrefix(backup, "/") && backupBase == "" {
@@ -315,67 +469,12 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 			return zero, diagnosePreflightFailure(ctx, "", "target_state", nil, ErrRecoveryTargetUnavailable)
 		}
 	}
-	var protectedSafe [2]bool
-	var protectedChecks sync.WaitGroup
-	for i, protected := range protectedPaths {
-		if protected == "" {
-			protectedSafe[i] = true
-			continue
-		}
-		protectedChecks.Add(1)
-		go func(i int, value string) {
-			defer protectedChecks.Done()
-			protectedSafe[i] = guidedProtectedPathSafe(ctx, sftpClient, value)
-		}(i, protected)
-	}
-	protectedChecks.Wait()
-	if !protectedSafe[0] || !protectedSafe[1] {
-		return zero, diagnosePreflightFailure(ctx, "", "target_state", nil, ErrRecoveryTargetUnavailable)
-	}
-	var firstLeaf, secondLeaf recoverytarget.Identity
-	identity, _, _, err := probeGuidedDirectSSHEvidence(ctx, client, parent, leaf, requireAbsent, &firstLeaf)
+	identity, leafIdentity, filesystemID, freeBytes, freeInodes, err := observeGuidedDirectPhysical(ctx, client, sftpClient.StatVFS, parent, leaf, requireAbsent, protectedPaths)
 	if err != nil {
 		return zero, err
 	}
-	vfs, err := sftpClient.StatVFS(parent)
-	if err != nil || vfs == nil || vfs.Fsid == 0 {
-		return zero, diagnosePreflightFailure(ctx, "", "sftp_statvfs", err, ErrRecoveryTargetUnavailable)
-	}
-	confirmed, freeBytes, freeInodes, err := probeGuidedDirectSSHEvidence(ctx, client, parent, leaf, requireAbsent, &secondLeaf)
-	if err != nil {
-		return zero, err
-	}
-	if identity != confirmed || firstLeaf != secondLeaf {
-		return zero, ErrRecoveryTargetChanged
-	}
-	return guidedDirectObservation{identity: identity, filesystemID: vfs.Fsid, authenticatedNodeIdentity: authenticated, freeBytes: freeBytes, freeInodes: freeInodes, leafExists: firstLeaf.Inode != 0, publishedIdentity: firstLeaf}, nil
-}
-
-// A fresh node may not have created its configured backup directory yet.
-// Existing components must still be canonical, so a symlink cannot hide an
-// overlap; once a component is absent, all remaining components are absent.
-func guidedProtectedPathSafe(ctx context.Context, client recoveryEligibilityTargetSFTP, value string) bool {
-	prefixes, ok := recoveryAbsolutePathPrefixes(value)
-	if !ok {
-		return false
-	}
-	for _, prefix := range prefixes {
-		if ctx.Err() != nil {
-			return false
-		}
-		info, err := client.Lstat(prefix)
-		if errors.Is(err, os.ErrNotExist) {
-			return true
-		}
-		if err != nil || info == nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return false
-		}
-		canonical, err := client.RealPath(prefix)
-		if err != nil || canonical != prefix {
-			return false
-		}
-	}
-	return true
+	validSFTP = true
+	return guidedDirectObservation{identity: identity, filesystemID: filesystemID, authenticatedNodeIdentity: authenticated, freeBytes: freeBytes, freeInodes: freeInodes, leafExists: leafIdentity.Inode != 0, publishedIdentity: leafIdentity}, nil
 }
 
 // Each component is checked before the next is touched. The final marker is

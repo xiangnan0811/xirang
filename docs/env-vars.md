@@ -118,7 +118,9 @@
 
 本节默认值、范围和重启标记对应 [Settings 注册表](../backend/internal/settings/service.go)。类型为整数的字节配额单位均为字节。启用开关默认关闭，填写 `true` 只是请求启用，实际仍须满足[备份资产启用合同](spec/domains/backup-enablement.md)。
 
-快捷恢复沿用现有备份资产与恢复准入设置。目标端工具随 Core 镜像打包，路径在构建时确定，无需配置环境变量。可选的 Compose 启动使用目标节点现有 SSH 身份的 Docker socket 访问权限，见[备份恢复操作](admin/backup-recovery.md#从恢复页开始)。
+快捷恢复沿用现有备份资产与恢复准入设置。目标端工具随 Core 镜像打包，路径在构建时确定。直接启动容器需要目标节点的 SSH 用户能够访问 Docker socket。选择原生 Compose 管理还需要目标节点已有兼容的 Docker Compose v2 或更高版本，见[备份恢复操作](admin/backup-recovery.md#从恢复页开始)。
+
+恢复结果通知随 Core 启动，无需新增环境变量。发起恢复的管理员可在息壤内查看结果。外部提醒沿用已启用的通知渠道和静音规则，仅提示登录查看。首次启用时，已经结束的历史作业不会补发通知。
 
 `BACKUP_ASSETS_CONTENT_ALLOW_INSECURE_PRIVATE_NETWORK` 可动态调整，数据库覆盖值优先；回退到环境值需要先删除覆盖。HTTP 允许范围、可信代理链及票据失效规则见[内容交付合同](spec/domains/backup-content-delivery.md)。Worker 的网络、身份、socket 与存储隔离见[处理与导出合同](spec/domains/backup-processing-export.md)和[部署指南](deployment.md)。内部 pipeline revision 是 Core 维护的发布状态，不是环境变量或公开 Settings 键。
 

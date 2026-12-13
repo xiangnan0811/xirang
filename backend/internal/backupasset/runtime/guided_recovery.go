@@ -7,6 +7,7 @@ import (
 	"path"
 	"reflect"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"xirang/backend/internal/backupasset"
@@ -20,17 +21,44 @@ import (
 	"gorm.io/gorm"
 )
 
+type GuidedRecoveryPortView struct {
+	HostPort      uint16 `json:"host_port"`
+	ContainerPort uint16 `json:"container_port"`
+	HostIP        string `json:"host_ip,omitempty"`
+}
+
+type GuidedRecoveryMountView struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
+type GuidedRecoveryServiceView struct {
+	Name        string                    `json:"name"`
+	ContainerID string                    `json:"container_id"`
+	Image       string                    `json:"image,omitempty"`
+	Ports       []GuidedRecoveryPortView  `json:"ports,omitempty"`
+	Restart     string                    `json:"restart,omitempty"`
+	Mounts      []GuidedRecoveryMountView `json:"mounts,omitempty"`
+}
+
 // GuidedRecoveryDeliveryView contains only the owner-visible durable outcome.
 type GuidedRecoveryDeliveryView struct {
-	SchemaVersion       int                      `json:"schema_version"`
-	JobID               string                   `json:"job_id"`
-	Phase               string                   `json:"phase"`
-	Destination         string                   `json:"destination"`
-	AbsoluteDestination string                   `json:"absolute_destination,omitempty"`
-	FailureCode         string                   `json:"failure_code,omitempty"`
-	FilesPublished      bool                     `json:"files_published"`
-	StartRequested      bool                     `json:"start_requested"`
-	Progress            *recovery.GuidedProgress `json:"progress,omitempty"`
+	SchemaVersion       int                         `json:"schema_version"`
+	JobID               string                      `json:"job_id"`
+	Phase               string                      `json:"phase"`
+	Destination         string                      `json:"destination"`
+	AbsoluteDestination string                      `json:"absolute_destination,omitempty"`
+	FailureCode         string                      `json:"failure_code,omitempty"`
+	FilesPublished      bool                        `json:"files_published"`
+	StartRequested      bool                        `json:"start_requested"`
+	Progress            *recovery.GuidedProgress    `json:"progress,omitempty"`
+	FinishedAt          *time.Time                  `json:"finished_at,omitempty"`
+	StoppedStage        string                      `json:"stopped_stage,omitempty"`
+	AppStarted          *bool                       `json:"app_started,omitempty"`
+	Management          string                      `json:"management,omitempty"`
+	ProjectName         string                      `json:"project_name,omitempty"`
+	Services            []GuidedRecoveryServiceView `json:"services,omitempty"`
+	LastCheck           *recovery.GuidedLastCheck   `json:"last_check,omitempty"`
 }
 
 func (runtime *Runtime) ResolveGuidedWholePointEntryIDs(ctx context.Context, scope catalog.AuthorizationScope, repositoryID, pointID, generationID string) ([]string, error) {
@@ -102,25 +130,8 @@ func loadGuidedPlanSnapshot(ctx context.Context, db *gorm.DB, requesterID uint, 
 
 // PlanLaunchDigest is an internal authorization input; it never belongs in a response.
 func (runtime *Runtime) PlanLaunchDigest(ctx context.Context, actor content.DeliveryActor, session content.DeliverySession, planID string) (string, error) {
-	ctx = nonNilRecoveryRuntimeContext(ctx)
-	if runtime == nil || runtime.contentAuthorizer == nil || runtime.contentAuthorizer.db == nil || runtime.contentSession == nil {
-		return "", guidedLaunchUnavailable()
-	}
-	if actor.UserID == 0 || actor.Role != "admin" || session.UserID != actor.UserID || session.Role != actor.Role || runtime.contentSession.Validate(ctx, session) != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", backupasset.ErrForbidden
-	}
-	if runtime.foundation == nil {
-		return "", guidedLaunchUnavailable()
-	}
-	config, err := runtime.foundation.RecoveryConfig()
-	if err != nil || !config.Enabled || config.MaxSelectionItems <= 0 {
-		return "", guidedLaunchUnavailable()
-	}
-	return planLaunchDigest(ctx, runtime.contentAuthorizer.db, actor, session, planID,
-		min(config.MaxSelectionItems, recovery.MaxRecoverySelectionItems), runtime.DetectGuidedRecoveryLaunch)
+	detection, err := runtime.guidedPlanLaunchDetection(ctx, actor, session, planID)
+	return detection.ManifestDigest, err
 }
 
 func planLaunchDigest(ctx context.Context, db *gorm.DB, actor content.DeliveryActor, session content.DeliverySession, planID string, maxItems int,
@@ -321,6 +332,27 @@ func (runtime *Runtime) GetGuidedJob(ctx context.Context, requesterID uint, plan
 	return row.JobID, nil
 }
 
+func guidedDeliveryTerminalProjection(delivery *model.BackupAssetRecoveryDelivery, state recovery.JobState, workspacePhase string, dispatchUnknown, receiptKnown bool) {
+	if state == recovery.JobStateCanceled || state == recovery.JobStateFailed || state == recovery.JobStateNeedsAttention {
+		switch delivery.Phase {
+		case "awaiting_files":
+			if dispatchUnknown || (state == recovery.JobStateCanceled && !receiptKnown) {
+				delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
+			} else if state != recovery.JobStateCanceled || workspacePhase != string(recovery.WorkspacePhaseNone) || delivery.FailureCode != "" {
+				delivery.Phase, delivery.FailureCode = "failed", "unavailable"
+			}
+		case "published":
+			if dispatchUnknown {
+				delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
+			} else {
+				delivery.Phase, delivery.FailureCode = "failed", "unavailable"
+			}
+		case "publishing", "starting", "checking":
+			delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
+		}
+	}
+}
+
 func validGuidedDestination(value string) bool {
 	if value == "" || len(value) > 4096 || !utf8.ValidString(value) || strings.ContainsAny(value, "\\\x00") || strings.HasPrefix(value, "/") || path.Clean(value) != value || value == "." || value == ".." || strings.HasPrefix(value, "../") {
 		return false
@@ -391,7 +423,7 @@ func (runtime *Runtime) getGuidedDelivery(ctx context.Context, requesterID uint,
 		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
 	}
 	switch delivery.FailureCode {
-	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space", "execution_timeout":
+	case "", "conflict", "source_drift", "unavailable", "invalid_request", "launch_failed", "dispatch_unknown", "insufficient_space", "execution_timeout", "readiness_timeout", "readiness_failed":
 	default:
 		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
 	}
@@ -430,31 +462,16 @@ func (runtime *Runtime) getGuidedDelivery(ctx context.Context, requesterID uint,
 		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
 	}
 	var progress *recovery.GuidedProgress
+	var receiptFacts *recovery.GuidedReceiptFacts
 	var dispatchUnknown, receiptKnown bool
 	if plaintext, decryptErr := secure.DecryptIfNeeded(row.ProgressReceipts); decryptErr == nil {
 		privateReceipt := *delivery
 		privateReceipt.EncryptedExecutionReceipts = plaintext
 		progress = recovery.GuidedReceiptProgress(privateReceipt)
+		receiptFacts = recovery.GuidedReceiptSummary(privateReceipt)
 		dispatchUnknown, receiptKnown = recovery.GuidedReceiptDispatchUnknown(privateReceipt)
 	}
-	if state == recovery.JobStateCanceled || state == recovery.JobStateFailed || state == recovery.JobStateNeedsAttention {
-		switch delivery.Phase {
-		case "awaiting_files":
-			if dispatchUnknown || (state == recovery.JobStateCanceled && !receiptKnown) {
-				delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
-			} else if state != recovery.JobStateCanceled || row.WorkspacePhase != string(recovery.WorkspacePhaseNone) || delivery.FailureCode != "" {
-				delivery.Phase, delivery.FailureCode = "failed", "unavailable"
-			}
-		case "published":
-			if dispatchUnknown {
-				delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
-			} else {
-				delivery.Phase, delivery.FailureCode = "failed", "unavailable"
-			}
-		case "publishing", "starting", "checking":
-			delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
-		}
-	}
+	guidedDeliveryTerminalProjection(delivery, state, row.WorkspacePhase, dispatchUnknown, receiptKnown)
 	liveMatched := false
 	if manager, ok := runtime.recoveryManager.(*managedRecoveryRuntime); ok && manager != nil {
 		if graph, release, acquired := manager.publication.acquire(); acquired {
@@ -473,5 +490,38 @@ func (runtime *Runtime) getGuidedDelivery(ctx context.Context, requesterID uint,
 		// outcome and diagnostics come from the same authoritative snapshot.
 		return runtime.getGuidedDelivery(ctx, requesterID, jobID, false)
 	}
-	return GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, AbsoluteDestination: absoluteDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != "", Progress: progress}, nil
+	view := GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, AbsoluteDestination: absoluteDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != "", Progress: progress}
+	if receiptFacts != nil {
+		view.AppStarted, view.LastCheck = receiptFacts.AppStarted, receiptFacts.LastCheck
+		if view.StartRequested {
+			view.Management = receiptFacts.Management
+			view.ProjectName = receiptFacts.ProjectName
+			for _, service := range receiptFacts.Services {
+				projected := GuidedRecoveryServiceView{Name: service.Name, ContainerID: service.ContainerID, Image: service.Image, Restart: service.Restart}
+				for _, port := range service.Ports {
+					projected.Ports = append(projected.Ports, GuidedRecoveryPortView{HostIP: port.HostIP, HostPort: port.HostPort, ContainerPort: port.ContainerPort})
+				}
+				for _, mount := range service.Mounts {
+					projected.Mounts = append(projected.Mounts, GuidedRecoveryMountView{Source: mount.Source, Target: mount.Target})
+				}
+				view.Services = append(view.Services, projected)
+			}
+		}
+	}
+	if state == recovery.JobStateSucceeded || state == recovery.JobStateFailed || state == recovery.JobStateCanceled || state == recovery.JobStateNeedsAttention {
+		if progress != nil && state != recovery.JobStateSucceeded {
+			view.StoppedStage = progress.Stage
+		}
+		var attempt struct{ ClosedAt *time.Time }
+		latest := db.WithContext(ctx).Table("backup_asset_recovery_attempts AS a").Select("a.closed_at").
+			Where("a.job_id = ? AND NOT EXISTS (SELECT 1 FROM backup_asset_recovery_attempts AS newer WHERE newer.job_id = a.job_id AND newer.id <> a.id AND newer.created_at >= a.created_at)", jobID).Limit(1).Scan(&attempt)
+		if latest.Error != nil {
+			return GuidedRecoveryDeliveryView{}, guidedReadError(ctx, latest.Error)
+		}
+		if latest.RowsAffected == 1 && attempt.ClosedAt != nil && !attempt.ClosedAt.IsZero() {
+			finished := attempt.ClosedAt.UTC()
+			view.FinishedAt = &finished
+		}
+	}
+	return view, nil
 }

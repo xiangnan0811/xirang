@@ -269,6 +269,10 @@ func main() {
 	reportScheduler := reporting.NewScheduler(db)
 
 	retryWorker := alerting.NewRetryWorker(db)
+	guidedRecoveryNotifications := alerting.NewGuidedRecoveryNotificationWorker(db)
+	if err := guidedRecoveryNotifications.Initialize(context.Background()); err != nil {
+		log.Warn().Msg("恢复通知基线暂不可用，后台将重试")
+	}
 
 	cronBackupConfig, cronBackupConfigErr := cronbackup.LoadConfig(db.Name())
 	if cronBackupConfigErr != nil {
@@ -287,6 +291,7 @@ func main() {
 		taskRetention,
 		reportScheduler,
 		retryWorker,
+		guidedRecoveryNotifications,
 		cronBackupWorker,
 		silenceRetention,
 		sloEvaluator,

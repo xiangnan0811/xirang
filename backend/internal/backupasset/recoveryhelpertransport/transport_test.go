@@ -50,6 +50,7 @@ type testEndpoint struct {
 	observed   chan struct{}
 	blockOnce  sync.Once
 	statOutput func(string, []byte) []byte
+	hashMode   string
 }
 
 func newEndpoint(t *testing.T) (*testEndpoint, *ssh.Client) {
@@ -195,14 +196,51 @@ func (endpoint *testEndpoint) handle(channel ssh.Channel, requests <-chan *ssh.R
 	var output []byte
 	status := uint32(0)
 	switch {
-	case command == "uname -s":
-		output = []byte(endpoint.system)
-	case command == "uname -m":
-		output = []byte(endpoint.machine)
-	case command == "id -u":
-		output = []byte(fmt.Sprintf("%d\n", os.Geteuid()))
-	case command == `printf '%s' "$HOME"`:
-		output = []byte(endpoint.home)
+	case command == systemProbeCommand:
+		output = []byte(fmt.Sprintf("%s%s%d\n%s", endpoint.system, endpoint.machine, os.Geteuid(), endpoint.home))
+	case strings.HasPrefix(command, "sh -c "+shellQuote(localHashScript)):
+		endpoint.mu.Lock()
+		hashMode := endpoint.hashMode
+		endpoint.mu.Unlock()
+		switch hashMode {
+		case "missing":
+			status = 77
+		case "missing-corrupt", "changed-during-hash":
+			entries, err := os.ReadDir(endpoint.home)
+			if err != nil || len(entries) != 1 {
+				status = 1
+				break
+			}
+			binary := filepath.Join(endpoint.home, entries[0].Name(), "recovery-target")
+			if err := os.WriteFile(binary, []byte("changed"), 0700); err != nil {
+				status = 1
+				break
+			}
+			if hashMode == "missing-corrupt" {
+				status = 77
+			} else {
+				cmd := exec.Command("/bin/sh", "-c", command)
+				if output, err = cmd.Output(); err != nil {
+					status = 42
+				}
+			}
+		case "bad-output":
+			output = []byte("invalid hash\n")
+		case "bad-digest":
+			output = []byte(strings.Repeat("0", 64) + "  -\n")
+		case "missing-output":
+			output = []byte("unexpected\n")
+			status = 77
+		case "failure":
+			status = 42
+		default:
+			cmd := exec.Command("/bin/sh", "-c", command)
+			var err error
+			output, err = cmd.Output()
+			if err != nil {
+				status = 1
+			}
+		}
 	case strings.HasPrefix(command, "stat -c ") || strings.HasPrefix(command, "mkdir -m 700 -- "):
 		cmd := exec.Command("/bin/sh", "-c", command)
 		var err error
@@ -417,7 +455,7 @@ func TestRevokedPermitAfterObservationDoesNotDispatch(t *testing.T) {
 
 // alterStatSize simulates a size change between SFTP Lstat and the shell stat.
 // The fixture calls it under endpoint.mu, so the observed count is synchronized.
-func alterStatSize(match func(string) bool, occurrence int, hits *int, altered *bool) func(string, []byte) []byte {
+func alterStatSize(match func(string) bool, lineIndex, occurrence int, hits *int, altered *bool) func(string, []byte) []byte {
 	return func(command string, output []byte) []byte {
 		if !match(command) {
 			return output
@@ -426,7 +464,11 @@ func alterStatSize(match func(string) bool, occurrence int, hits *int, altered *
 		if *hits != occurrence {
 			return output
 		}
-		parts := bytes.SplitN(output, []byte(":"), 8)
+		lines := bytes.Split(output, []byte("\n"))
+		if lineIndex >= len(lines) {
+			return output
+		}
+		parts := bytes.SplitN(lines[lineIndex], []byte(":"), 8)
 		if len(parts) != 8 {
 			return output
 		}
@@ -436,7 +478,8 @@ func alterStatSize(match func(string) bool, occurrence int, hits *int, altered *
 		}
 		parts[6] = []byte(strconv.FormatInt(size+1, 10))
 		*altered = true
-		return bytes.Join(parts, []byte(":"))
+		lines[lineIndex] = bytes.Join(parts, []byte(":"))
+		return bytes.Join(lines, []byte("\n"))
 	}
 }
 
@@ -454,8 +497,8 @@ func TestSharedHomeSizeChangesDoNotBlockHelper(t *testing.T) {
 			altered := false
 			endpoint.mu.Lock()
 			endpoint.statOutput = alterStatSize(func(command string) bool {
-				return strings.HasSuffix(command, shellQuote(endpoint.home))
-			}, tc.occurrence, &hits, &altered)
+				return strings.Contains(command, shellQuote(endpoint.home))
+			}, len(strings.Split(strings.TrimPrefix(endpoint.home, "/"), "/")), tc.occurrence, &hits, &altered)
 			endpoint.mu.Unlock()
 			frame := fixtureFrame(t)
 			st := stageFixture(t, client, frame)
@@ -496,7 +539,7 @@ func TestPrivateObjectSizeMismatchPreventsStage(t *testing.T) {
 			hits := 0
 			altered := false
 			endpoint.mu.Lock()
-			endpoint.statOutput = alterStatSize(tc.match, 1, &hits, &altered)
+			endpoint.statOutput = alterStatSize(tc.match, 0, 1, &hits, &altered)
 			endpoint.mu.Unlock()
 			content := []byte("fixture helper executable")
 			_, err := stage(testContext(t), client, fixtureFrame(t), artifactForTest(content, int64(len(content)), sha256.Sum256(content)))
@@ -593,6 +636,81 @@ func TestStagedHelperReusedAndCleaned(t *testing.T) {
 	endpoint.mu.Unlock()
 	if serves != 2 {
 		t.Fatalf("helper ran %d times", serves)
+	}
+}
+
+func TestStagedHashVerificationAndFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode  string
+		wantSuccess bool
+	}{
+		{"local hash", "", true},
+		{"missing tool falls back to readback", "missing", true},
+		{"fallback detects changed file", "missing-corrupt", false},
+		{"local hash detects changed file", "changed-during-hash", false},
+		{"malformed output", "bad-output", false},
+		{"wrong digest", "bad-digest", false},
+		{"invalid missing-tool response", "missing-output", false},
+		{"failed verification", "failure", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint, client := newEndpoint(t)
+			endpoint.mu.Lock()
+			endpoint.hashMode = tc.mode
+			endpoint.mu.Unlock()
+			frame := fixtureFrame(t)
+			content := []byte("verified transport bytes")
+			st, err := stage(testContext(t), client, frame, artifactForTest(content, int64(len(content)), sha256.Sum256(content)))
+			if !tc.wantSuccess {
+				if !errors.Is(err, ErrNotStarted) {
+					t.Fatalf("stage accepted %s: %v", tc.mode, err)
+				}
+				endpoint.mu.Lock()
+				serves := endpoint.serves
+				endpoint.mu.Unlock()
+				if serves != 0 {
+					t.Fatal("unverified helper executed")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("stage: %v", err)
+			}
+			if _, err := st.Run(testContext(t), frame, nil); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if err := st.Close(testContext(t)); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunAndCloseBatchStatObservations(t *testing.T) {
+	endpoint, client := newEndpoint(t)
+	frame := fixtureFrame(t)
+	st := stageFixture(t, client, frame)
+	endpoint.mu.Lock()
+	endpoint.commands = nil
+	endpoint.mu.Unlock()
+	if _, err := st.Run(testContext(t), frame, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+	endpoint.mu.Lock()
+	defer endpoint.mu.Unlock()
+	var stats, serves int
+	for _, command := range endpoint.commands {
+		if strings.HasPrefix(command, "stat -c ") {
+			stats++
+		} else if strings.HasSuffix(command, "' serve") {
+			serves++
+		}
+	}
+	if stats != 3 || serves != 1 {
+		t.Fatalf("stat observations = %d, helper runs = %d", stats, serves)
 	}
 }
 

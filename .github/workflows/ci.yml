@@ -355,7 +355,19 @@ jobs:
 
       - name: Run backup-asset Playwright matrix
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: env -u NODE_ENV npm run e2e:evidence -- --config=playwright.config.ts --output=.tmp/agent/e2e-default
+        env:
+          XIRANG_DEFAULT_BROWSER_CASES: '99'
+        run: |
+          env -u NODE_ENV npm run e2e:evidence -- --config=playwright.config.ts --output=.tmp/agent/e2e-default
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const { evidence } = JSON.parse(readFileSync('../.tmp/agent/e2e-default/summary.json', 'utf8'));
+          const expected = Number(process.env.XIRANG_DEFAULT_BROWSER_CASES);
+          assert.equal(evidence.collected.total, expected);
+          assert.equal(evidence.selected.total, expected);
+          assert.equal(evidence.first.passed, expected);
+          NODE
       - name: Prepare real-backend smoke build cache
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
         working-directory: backend

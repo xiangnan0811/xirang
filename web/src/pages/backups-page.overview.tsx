@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArchiveRestore, ChevronRight, FolderSearch, Settings2 } from "lucide-react";
+import { ArchiveRestore, ChevronRight, FolderSearch, Loader2, Settings2 } from "lucide-react";
 import { Link, useLocation, useOutletContext } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
@@ -7,6 +7,7 @@ import { BackupConfidencePanel } from "@/components/backup-confidence-panel";
 import { BackupHealthPanel } from "@/components/backup-health-panel";
 import { StorageGuideCard } from "@/components/storage-guide-card";
 import { StorageUsagePanel } from "@/components/storage-usage-panel";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DataSurface, DataSurfaceHeader } from "@/components/ui/data-surface";
 import { Reveal, Stagger } from "@/components/ui/reveal";
@@ -14,6 +15,8 @@ import { useAuth } from "@/context/auth-context.hooks";
 import type { AuthRole } from "@/context/auth-context.shared";
 import { GaReadinessPanel } from "@/features/backup-assets/ga-readiness-panel";
 import { PrivateNetworkContentTransportPanel } from "@/features/backup-assets/private-network-content-transport-panel";
+import { recoveryHistoryActiveHref, recoveryHistoryDetailHref } from "@/features/backup-assets/recovery-history-model";
+import { useRecoveryActiveSummary } from "@/features/backup-assets/use-recovery-history";
 import { BACKUP_FILES_PATH, canAccessBackupData } from "@/lib/backup-navigation";
 import { cn } from "@/lib/utils";
 
@@ -25,13 +28,13 @@ const SETTINGS_HASHES: Record<string, true> = {
 
 export function BackupsOverviewPage() {
   const { t } = useTranslation();
-  const { token, role } = useAuth();
+  const { token, role, authTransitioning } = useAuth();
 
   return (
     <Stagger className="flex min-h-0 flex-col space-y-5">
       <h2 className="sr-only">{t("backups.tabs.overview")}</h2>
       <Reveal>
-        <OverviewNextSteps role={role} />
+        <OverviewNextSteps token={role === "admin" && !authTransitioning ? token : null} role={role} />
       </Reveal>
       <Reveal>
         <BackupConfidencePanel />
@@ -58,11 +61,13 @@ export function BackupsOverviewPage() {
   );
 }
 
-function OverviewNextSteps({ role }: { role: AuthRole | null }) {
+/** `token` is passed only for an admin whose session is settled; it reads their in-progress restore count. */
+function OverviewNextSteps({ token, role }: { token: string | null; role: AuthRole | null }) {
   const { t } = useTranslation();
   const canBrowse = canAccessBackupData(role);
   const filesHref = useOutletContext<string | null>() ?? BACKUP_FILES_PATH;
   const canRecover = role === "admin";
+  const activeRestores = useRecoveryActiveSummary(token, canRecover);
   const description = canRecover
     ? "backups.overview.nextAdmin"
     : canBrowse
@@ -88,6 +93,20 @@ function OverviewNextSteps({ role }: { role: AuthRole | null }) {
                 <Link to="/app/backups/recovery">
                   <ArchiveRestore className="size-4 shrink-0" aria-hidden />
                   {t("backups.overview.openRecovery")}
+                </Link>
+              </Button>
+            ) : null}
+            {canRecover && activeRestores !== null && activeRestores.count > 0 ? (
+              <Button variant="ghost" className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9" asChild>
+                <Link
+                  to={activeRestores.only !== null
+                    ? recoveryHistoryDetailHref(activeRestores.only)
+                    : recoveryHistoryActiveHref}
+                >
+                  <Loader2 className="size-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />
+                  <Badge tone="info" dot={false}>
+                    {t("recoveryHistory.overviewActive", { count: activeRestores.count })}
+                  </Badge>
                 </Link>
               </Button>
             ) : null}
