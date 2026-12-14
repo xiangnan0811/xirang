@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"xirang/backend/internal/alerting"
 	"xirang/backend/internal/backupasset"
@@ -57,7 +58,7 @@ func productionRecoveryLatchFixture(t *testing.T, offline bool) (*Runtime, *mana
 	if err := runtime.processingManager.Startup(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	runtime.processingManager.bundledScanner.Store(true)
+	seedRecoveryBundledSnapshot(t, runtime.processingManager, strings.Repeat("a", 64), time.Now())
 	if !runtime.processingManager.recoverySecurityReady() {
 		t.Fatal("Processing security did not start")
 	}

@@ -519,10 +519,33 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
-  docker-build:
-    name: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' && 'Metadata only / Docker Build' || 'Docker Build' }} (${{ matrix.arch }})
+  scanner-definitions:
+    # GitHub can return an unevaluated name expression for a skipped job.
+    name: Scanner Definitions
     needs: [classify]
     if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      context: ${{ steps.scanner.outputs.context }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+      - name: Select signed scanner definitions
+        id: scanner
+        run: |
+          set -euo pipefail
+          python3 scripts/test-select-scanner-definitions.py
+          context="$(python3 scripts/select-scanner-definitions.py --dockerfile deploy/allinone/Dockerfile)"
+          test -n "$context"
+          echo "context=$context" >> "$GITHUB_OUTPUT"
+
+  docker-build:
+    name: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' && 'Metadata only / Docker Build' || 'Docker Build' }} (${{ matrix.arch }})
+    needs: [classify, scanner-definitions]
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') && needs.scanner-definitions.result == 'success' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -538,6 +561,11 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
+
+      - name: Require shared scanner definition input
+        env:
+          SCANNER_CONTEXT: ${{ needs.scanner-definitions.outputs.context }}
+        run: test -n "$SCANNER_CONTEXT"
 
       - name: Test preserved build input policy
         run: python3 scripts/test-build-inputs.py
@@ -573,6 +601,7 @@ jobs:
           context: .
           file: deploy/allinone/Dockerfile
           platforms: linux/${{ matrix.arch }}
+          build-contexts: ${{ needs.scanner-definitions.outputs.context }}
           push: false
           load: true
           provenance: false

@@ -343,6 +343,39 @@ def verify_postgres(inventory, archive_raw):
     return results
 
 
+def validate_job_inventory(jobs):
+    names = {job['name'] for job in jobs}
+    allowed = (JOB_NAMES, JOB_NAMES | {'Scanner Definitions'})
+    require(names in allowed and len(jobs) == len(names) == len({job['id'] for job in jobs}),
+            'source job inventory mismatch')
+    scanner = next((job for job in jobs if job['name'] == 'Scanner Definitions'), None)
+    if scanner and scanner['status'] == 'completed' and scanner['conclusion'] == 'success':
+        required_step(scanner, 'Checkout')
+        required_step(scanner, 'Select signed scanner definitions')
+
+
+def workflow_has_scanner(workflow):
+    declarations = re.findall(rb'(?m)^  scanner-definitions:\s*$', workflow)
+    require(len(declarations) <= 1, 'duplicate scanner job declaration')
+    return bool(declarations)
+
+
+def validate_workflow_jobs(workflow, jobs):
+    validate_job_inventory(jobs)
+    expected = JOB_NAMES | ({'Scanner Definitions'} if workflow_has_scanner(workflow) else set())
+    require({job['name'] for job in jobs} == expected, 'source jobs differ from authenticated workflow')
+
+
+def validate_metadata_scanner(workflow, jobs):
+    matches = [job for job in jobs if job['name'] == 'Scanner Definitions']
+    if workflow_has_scanner(workflow):
+        require(len(matches) == 1 and matches[0]['status'] == 'completed' and
+                matches[0]['conclusion'] == 'skipped',
+                'metadata scanner job was not skipped')
+    else:
+        require(not matches, 'unexpected metadata scanner job')
+
+
 def validate_run_jobs(context, run, jobs):
     source = context['source']
     require(run['id'] == source['run_id'] and run['run_attempt'] == source['attempt'] and
@@ -353,9 +386,7 @@ def validate_run_jobs(context, run, jobs):
         require(run[field]['id'] == context['repository_id'] and
                 run[field]['full_name'] == context['repository'], 'source repository mismatch')
     require(run['status'] == 'completed' and run['conclusion'] == 'success', 'source run unsuccessful')
-    require(len(jobs) == 15 and len({job['id'] for job in jobs}) == 15 and
-            len({job['name'] for job in jobs}) == 15 and {job['name'] for job in jobs} == JOB_NAMES,
-            'source job inventory mismatch')
+    validate_job_inventory(jobs)
     for job in jobs:
         require(job['run_id'] == source['run_id'] and job['run_attempt'] == source['attempt'] and
                 job['head_sha'] == source['head_sha'] and job['status'] == 'completed' and
@@ -388,9 +419,7 @@ def validate_live_run(context, run):
 def validate_live_jobs(context, run, jobs, artifacts):
     """Classify live status without changing the strict offline selector."""
     try:
-        require(len(jobs) == 15 and len({job['id'] for job in jobs}) == 15 and
-                len({job['name'] for job in jobs}) == 15 and {job['name'] for job in jobs} == JOB_NAMES,
-                'source job inventory mismatch')
+        validate_job_inventory(jobs)
         by_name = {job['name']: job for job in jobs}
         pending_jobs = set()
         for job in jobs:
@@ -435,6 +464,10 @@ def validate_live_jobs(context, run, jobs, artifacts):
             if producer in pending_jobs:
                 pending = True
                 pending_jobs.remove(producer)
+        if 'Scanner Definitions' in pending_jobs:
+            pending_jobs.remove('Scanner Definitions')
+            pending_jobs.difference_update({'Docker Build (amd64)', 'Docker Build (arm64)'})
+            pending = True
         require(not pending_jobs, 'non-producer job pending')
         if pending:
             raise Pending('source producer pending')
@@ -544,6 +577,7 @@ def collect_source(context, case, client, profile_verifier, *, imported_logs=Non
     validate_checkout_commit(context, commit)
     require(contents('.github/workflows/ci.yml', context['workflow_head_sha'], 'workflow.yml') == context['workflow_blob'],
             'workflow input mismatch')
+    validate_workflow_jobs((observation / 'workflow.yml').read_bytes(), jobs)
     require(contents('.github/workflows/ci.yml', record['workflow_sha'], 'record-workflow.yml') == context['workflow_blob'],
             'record workflow mismatch')
     contents('scripts/required-postgres-tests.json', source['checkout_sha'], 'inventory.json')
@@ -668,6 +702,14 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
 
     workflow = verify_saved_contents(observation, repo, context['workflow_head_sha'], '.github/workflows/ci.yml',
                                      'workflow.yml', expected_blob=context['workflow_blob'])
+    validate_workflow_jobs(workflow, jobs)
+    architecture = check_architecture(by_name)
+    if workflow_has_scanner(workflow):
+        for item in architecture:
+            if item['job'].startswith('Docker Build ('):
+                for step in ('Require shared scanner definition input', 'Smoke test bundled scanner'):
+                    required_step(by_name[item['job']], step)
+                    item['steps'].append(step)
     verify_saved_contents(observation, repo, record['workflow_sha'], '.github/workflows/ci.yml',
                           'record-workflow.yml', expected_blob=context['workflow_blob'])
     # The authenticated workflow actually used by this run owns the browser
@@ -759,7 +801,6 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
             raise IntegrityError('invalid authenticated checkout logs') from exc
     else:
         checkout_logs = strict_checkout_logs(logs_raw, by_name, source['checkout_sha'])
-    architecture = check_architecture(by_name)
     browsers = []
     closures = {}
     for name, (producer, members) in ARTIFACTS.items():

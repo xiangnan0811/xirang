@@ -19,6 +19,8 @@ import (
 // with Closed. Closed runs once even when the connection cannot be served.
 // CanPull controls new work independently of registration and existing work.
 type BundledWorkerSessionHooks struct {
+	Handshake  func(context.Context, processing.WorkerTransportIdentity, processing.HandshakeRequest) (processing.HandshakeResult, error)
+	Confirmed  func() error
 	CanPull    func() bool
 	Registered func(processing.HandshakeRequest, processing.HandshakeResult)
 	Closed     func()
@@ -48,13 +50,22 @@ func (session *bundledWorkerSession) Handshake(ctx context.Context, identity pro
 	if session.result.WorkerID != "" && (session.identity != identity || session.request.InstanceID != request.InstanceID) {
 		return processing.HandshakeResult{}, processing.ErrProtocolInvalid
 	}
-	result, err := session.WorkerProtocolAPI.Handshake(ctx, identity, request)
+	handshake := session.WorkerProtocolAPI.Handshake
+	if session.hooks.Handshake != nil {
+		handshake = session.hooks.Handshake
+	}
+	result, err := handshake(ctx, identity, request)
 	if err != nil {
 		return result, err
 	}
 	session.identity, session.request, session.result = identity, request, result
 	if session.hooks.Registered != nil {
 		session.hooks.Registered(request, result)
+	}
+	if session.hooks.Confirmed != nil {
+		if err := session.hooks.Confirmed(); err != nil {
+			return processing.HandshakeResult{}, err
+		}
 	}
 	return result, nil
 }

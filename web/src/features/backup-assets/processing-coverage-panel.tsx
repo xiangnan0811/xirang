@@ -9,9 +9,12 @@ import { Input } from "@/components/ui/input";
 import { LoadingState } from "@/components/ui/loading-state";
 import { Switch } from "@/components/ui/switch";
 import type { AuthContextValue, AuthRole } from "@/context/auth-context.shared";
+import { formatTime } from "@/lib/date-utils";
 import type {
   BackupProcessingAdminControl,
   BackupProcessingBackfillPolicy,
+  BackupProcessingBundledDefinitions,
+  BackupProcessingBundledDefinitionsState,
   BackupProcessingCoverageSummary,
   BackupProcessingUpdaterCandidate,
   BackupProcessingUpdaterStatus,
@@ -268,6 +271,8 @@ function ProcessingCoverageSession({
         </div>
       </div>
 
+      {updater.bundledDefinitions ? <BundledDefinitionsStatus definitions={updater.bundledDefinitions} /> : null}
+
       {draft ? (
         <div className="px-3 py-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -298,67 +303,83 @@ function ProcessingCoverageSession({
         </div>
       ) : null}
 
-      <div className="px-3 py-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h3 className="text-sm font-medium">{t("backupAssets.adminProcessing.updaterTitle")}</h3>
-            <div className="mt-1 flex flex-wrap gap-1.5">
-              <Badge tone={updater.enabled ? "success" : "neutral"}>
-                {t(updater.enabled
-                  ? "backupAssets.adminProcessing.updaterEnabled"
-                  : "backupAssets.adminProcessing.updaterDisabled")}
-              </Badge>
-              <Badge tone="neutral">
-                {t(updater.onlineEnabled
-                  ? "backupAssets.adminProcessing.online"
-                  : "backupAssets.adminProcessing.offlineOnly")}
-              </Badge>
-            </div>
-          </div>
-          <Button type="button" variant="outline" size="sm" loading={pending === "scan"} onClick={() => void scan()}>
-            <RefreshCw className="size-4" aria-hidden />
-            {t("backupAssets.adminProcessing.scan")}
-          </Button>
-        </div>
-        {updater.active ? (
-          <p className="mt-2 text-xs text-muted-foreground">
-            {t("backupAssets.adminProcessing.active", { version: updater.active.version })}
-          </p>
-        ) : null}
-
-        <div className="mt-3 divide-y divide-border border-y border-border">
-          {candidates.length === 0 ? (
-            <p className="px-2 py-3 text-xs text-muted-foreground">{t("backupAssets.adminProcessing.noCandidates")}</p>
-          ) : candidates.map((candidate) => (
-            <article key={candidate.candidateId} className="flex min-w-0 flex-wrap items-start justify-between gap-3 px-2 py-3">
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium">{candidate.version}</span>
-                  <Badge tone={candidate.state === "verified" ? "success" : "neutral"}>
-                    {t(`backupAssets.adminProcessing.candidateState.${candidate.state}`)}
-                  </Badge>
-                  <code className="text-[11px] text-muted-foreground" title={candidate.bundleFingerprint}>
-                    {shortFingerprint(candidate.bundleFingerprint)}
-                  </code>
-                </div>
-                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                  {candidate.capabilityChanges.map((change) => (
-                    <span key={`${candidate.candidateId}:${change.capability}`}>{change.capability}</span>
-                  ))}
-                </div>
+      {updater.bundledDefinitions ? null : (
+        <div className="px-3 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h3 className="text-sm font-medium">{t("backupAssets.adminProcessing.updaterTitle")}</h3>
+              <div className="mt-1 flex flex-wrap gap-1.5">
+                <Badge tone={updater.enabled ? "success" : "neutral"}>
+                  {t(updater.enabled
+                    ? "backupAssets.adminProcessing.updaterEnabled"
+                    : "backupAssets.adminProcessing.updaterDisabled")}
+                </Badge>
+                <Badge tone="neutral">
+                  {t(updater.onlineEnabled
+                    ? "backupAssets.adminProcessing.online"
+                    : "backupAssets.adminProcessing.offlineOnly")}
+                </Badge>
               </div>
-              {candidate.state === "verified" ? (
-                <Button type="button" variant="outline" size="sm" loading={pending === "activation"} onClick={() => void activate(candidate)}>
-                  <Power className="size-4" aria-hidden />
-                  {t("backupAssets.adminProcessing.activate", { version: candidate.version })}
-                </Button>
-              ) : (
-                <ShieldCheck className="mt-1 size-4 text-muted-foreground" aria-hidden />
-              )}
-            </article>
-          ))}
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              loading={pending === "scan"}
+              disabled={!updater.enabled}
+              onClick={() => void scan()}
+            >
+              <RefreshCw className="size-4" aria-hidden />
+              {t("backupAssets.adminProcessing.scan")}
+            </Button>
+          </div>
+          {updater.active ? (
+            <p className="mt-2 text-xs text-muted-foreground">
+              {t("backupAssets.adminProcessing.active", { version: updater.active.version })}
+            </p>
+          ) : null}
+
+          <div className="mt-3 divide-y divide-border border-y border-border">
+            {candidates.length === 0 ? (
+              <p className="px-2 py-3 text-xs text-muted-foreground">{t("backupAssets.adminProcessing.noCandidates")}</p>
+            ) : candidates.map((candidate) => (
+              <article key={candidate.candidateId} className="flex min-w-0 flex-wrap items-start justify-between gap-3 px-2 py-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">{candidate.version}</span>
+                    <Badge tone={candidate.state === "verified" ? "success" : "neutral"}>
+                      {t(`backupAssets.adminProcessing.candidateState.${candidate.state}`)}
+                    </Badge>
+                    <code className="text-[11px] text-muted-foreground" title={candidate.bundleFingerprint}>
+                      {shortFingerprint(candidate.bundleFingerprint)}
+                    </code>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                    {candidate.capabilityChanges.map((change) => (
+                      <span key={`${candidate.candidateId}:${change.capability}`}>{change.capability}</span>
+                    ))}
+                  </div>
+                </div>
+                {candidate.state === "verified" ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    loading={pending === "activation"}
+                    disabled={!updater.enabled}
+                    onClick={() => void activate(candidate)}
+                  >
+                    <Power className="size-4" aria-hidden />
+                    {t("backupAssets.adminProcessing.activate", { version: candidate.version })}
+                  </Button>
+                ) : (
+                  <ShieldCheck className="mt-1 size-4 text-muted-foreground" aria-hidden />
+                )}
+              </article>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
       {mutationError ? (
         <div className="px-3 py-2">
@@ -366,6 +387,67 @@ function ProcessingCoverageSession({
         </div>
       ) : null}
     </section>
+  );
+}
+
+const DEFINITIONS_BADGE_TONE: Record<
+  BackupProcessingBundledDefinitionsState,
+  "success" | "info" | "warning" | "destructive"
+> = {
+  current: "success",
+  updating: "info",
+  expiring: "warning",
+  expired: "destructive",
+  unavailable: "destructive",
+};
+
+function BundledDefinitionsStatus({ definitions }: { definitions: BackupProcessingBundledDefinitions }) {
+  const { t } = useTranslation();
+  const unusable = definitions.state === "expired" || definitions.state === "unavailable";
+  const notice = unusable
+    ? definitions.state
+    : definitions.lastUpdateFailed
+      ? "updateFailed"
+      : definitions.state === "expiring"
+        ? "expiring"
+        : null;
+  const checkedAt = formatTime(definitions.checkedAt);
+  return (
+    <div className="px-3 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">{t("backupAssets.adminProcessing.definitions.title")}</h3>
+        <Badge tone={DEFINITIONS_BADGE_TONE[definitions.state]}>
+          {t(`backupAssets.adminProcessing.definitions.state.${definitions.state}`)}
+        </Badge>
+      </div>
+      <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-xs sm:grid-cols-4">
+        <div className="min-w-0">
+          <dt className="text-muted-foreground">{t("backupAssets.adminProcessing.definitions.dailyVersion")}</dt>
+          <dd className="tabular-nums">{definitions.dailyVersion ?? "-"}</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-muted-foreground">{t("backupAssets.adminProcessing.definitions.builtAt")}</dt>
+          <dd className="tabular-nums">{formatTime(definitions.builtAt)}</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-muted-foreground">{t("backupAssets.adminProcessing.definitions.checkedAt")}</dt>
+          <dd className="tabular-nums">
+            {definitions.lastUpdateFailed
+              ? t("backupAssets.adminProcessing.definitions.checkFailed", { time: checkedAt })
+              : checkedAt}
+          </dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-muted-foreground">{t("backupAssets.adminProcessing.definitions.nextCheck")}</dt>
+          <dd className="tabular-nums">{formatTime(definitions.nextCheck)}</dd>
+        </div>
+      </dl>
+      {notice ? (
+        <InlineAlert tone={unusable ? "critical" : "warning"} className="mt-2">
+          {t(`backupAssets.adminProcessing.definitions.notice.${notice}`)}
+        </InlineAlert>
+      ) : null}
+    </div>
   );
 }
 

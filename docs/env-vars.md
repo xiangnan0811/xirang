@@ -116,7 +116,7 @@
 
 ## 备份资产设置
 
-内置 Worker 的 ClamAV 病毒库随 Core 镜像提供，无需设置更新地址或下载凭据。更新方式见[部署指南](deployment.md#运行架构)。
+官方镜像自带初始 ClamAV 病毒库。启用内置处理时，息壤通过 FreshClam 自动更新，沿用原有启用门禁，不需要新增环境变量、挂载、更新地址或下载凭据。网络与离线行为见[部署指南](deployment.md#运行架构)。
 
 本节默认值、范围和重启标记对应 [Settings 注册表](../backend/internal/settings/service.go)。类型为整数的字节配额单位均为字节。启用开关默认关闭，填写 `true` 只是请求启用，实际仍须满足[备份资产启用合同](spec/domains/backup-enablement.md)。
 

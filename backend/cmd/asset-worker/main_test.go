@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"xirang/backend/internal/backupasset/processing"
 	"xirang/backend/internal/backupasset/processing/capabilities"
 	"xirang/backend/internal/backupasset/processing/capabilityspec"
 )
@@ -269,6 +271,129 @@ func TestAssetWorkerBundleFingerprintsBindOptionalSecretCapability(t *testing.T)
 		len(bundles[capabilityspec.CapabilitySecretClassify]) != 1 ||
 		bundles[capabilityspec.CapabilitySecretClassify][0] != fingerprint {
 		t.Fatalf("closed Worker bundle identities=%v", bundles)
+	}
+}
+
+type bundledRefreshTool struct{}
+
+func (bundledRefreshTool) RunInput(context.Context, capabilities.ToolInvocation, io.Reader) (capabilities.ToolResult, error) {
+	return capabilities.ToolResult{}, nil
+}
+
+func TestBundledRefreshExpiresOnlyMalwareAndRecoversWithCandidate(t *testing.T) {
+	seed := strings.Repeat("a", 64)
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	status := capabilities.DefinitionStatus{Active: capabilities.DefinitionSet{Fingerprint: seed, DailyVersion: 1, BuiltAt: now}}
+	available := make(map[string]bool)
+	for _, profile := range capabilityspec.WorkerProfiles() {
+		available[profile.Capability] = true
+	}
+	verifications := 0
+	refresh := newBundledCapabilityRefresh(seed, available,
+		func() (capabilities.DefinitionStatus, error) { return status, nil },
+		func(capabilities.DefinitionSet, string) error { verifications++; return nil },
+		func(capabilities.DefinitionSet) (processing.ProductionToolRunner, error) {
+			return bundledRefreshTool{}, nil
+		},
+		func() time.Time { return now },
+	)
+	ads := func(set *processing.WorkerCapabilitySet) map[string]string {
+		t.Helper()
+		result := make(map[string]string)
+		for _, ad := range set.Advertisements() {
+			result[ad.Capability] = ad.PipelineFingerprint
+		}
+		return result
+	}
+	initial, err := refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := ads(initial)
+	if before[capabilityspec.CapabilityMalwareScan] == "" {
+		t.Fatal("fresh malware capability missing")
+	}
+	same, err := refresh(context.Background())
+	if err != nil || same != initial || verifications != 1 {
+		t.Fatalf("stable generation was revalidated: %v, %d", err, verifications)
+	}
+	status.Candidate = capabilities.DefinitionSet{Fingerprint: strings.Repeat("b", 64), DailyVersion: 2, BuiltAt: now}
+	candidate, err := refresh(context.Background())
+	if err != nil || candidate == initial {
+		t.Fatalf("candidate must trigger handshake: %v", err)
+	}
+	status.Candidate = capabilities.DefinitionSet{}
+	rollback, err := refresh(context.Background())
+	if err != nil || rollback == initial || rollback == candidate || ads(rollback)[capabilityspec.CapabilityMalwareScan] != before[capabilityspec.CapabilityMalwareScan] {
+		t.Fatalf("rollback must handshake restored identity: %v", err)
+	}
+	// The worker may miss the invalid-only state before the same-identity
+	// repaired candidate appears; its content must still be revalidated.
+	status.ActiveInvalid = true
+	status.Candidate = status.Active
+	unseenInvalid, err := refresh(context.Background())
+	if err != nil || unseenInvalid == rollback || verifications != 4 {
+		t.Fatalf("unseen invalid state must revalidate and handshake: err=%v verifications=%d", err, verifications)
+	}
+	status.ActiveInvalid = false
+	status.Candidate = capabilities.DefinitionSet{}
+	if _, err := refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	status.ActiveInvalid = true
+	invalid, err := refresh(context.Background())
+	if err != nil || ads(invalid)[capabilityspec.CapabilityMalwareScan] != "" {
+		t.Fatalf("invalid active scanner still advertised: %v", err)
+	}
+	status.Candidate = status.Active
+	repaired, err := refresh(context.Background())
+	if err != nil || repaired == invalid || ads(repaired)[capabilityspec.CapabilityMalwareScan] != before[capabilityspec.CapabilityMalwareScan] {
+		t.Fatalf("same-identity candidate must trigger handshake: %v", err)
+	}
+	status.ActiveInvalid = false
+	status.Candidate = capabilities.DefinitionSet{}
+	confirmedRepair, err := refresh(context.Background())
+	if err != nil || confirmedRepair == repaired || ads(confirmedRepair)[capabilityspec.CapabilityMalwareScan] != before[capabilityspec.CapabilityMalwareScan] {
+		t.Fatalf("repair confirmation must trigger handshake: %v", err)
+	}
+	now = now.Add(7 * 24 * time.Hour)
+	expired, err := refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterExpiry := ads(expired)
+	if afterExpiry[capabilityspec.CapabilityMalwareScan] != "" {
+		t.Fatal("expired malware advertised")
+	}
+	for capability, fingerprint := range before {
+		if capability != capabilityspec.CapabilityMalwareScan && afterExpiry[capability] != fingerprint {
+			t.Fatalf("unrelated capability %s changed", capability)
+		}
+	}
+	status.Candidate = capabilities.DefinitionSet{Fingerprint: strings.Repeat("b", 64), DailyVersion: 2, BuiltAt: now}
+	recovered, err := refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterRecovery := ads(recovered)
+	if afterRecovery[capabilityspec.CapabilityMalwareScan] == "" || afterRecovery[capabilityspec.CapabilityMalwareScan] == before[capabilityspec.CapabilityMalwareScan] {
+		t.Fatal("new malware identity missing")
+	}
+	for capability, fingerprint := range afterExpiry {
+		if afterRecovery[capability] != fingerprint {
+			t.Fatalf("unrelated capability %s changed after recovery", capability)
+		}
+	}
+	status.Active, status.Candidate = status.Candidate, capabilities.DefinitionSet{}
+	confirmed, err := refresh(context.Background())
+	if err != nil || confirmed == recovered {
+		t.Fatalf("confirmation must trigger handshake: %v", err)
+	}
+	if ads(confirmed)[capabilityspec.CapabilityMalwareScan] != afterRecovery[capabilityspec.CapabilityMalwareScan] {
+		t.Fatal("confirmation changed malware identity")
+	}
+	if verifications != 6 {
+		t.Fatalf("generation verifications=%d", verifications)
 	}
 }
 

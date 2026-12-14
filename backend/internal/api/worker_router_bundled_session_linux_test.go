@@ -210,6 +210,32 @@ func TestBundledHandshakeClassifiesIncompatibilityWithoutChangingLegacy(t *testi
 	}
 }
 
+func TestBundledSessionWaitsForConfirmedRegistration(t *testing.T) {
+	identity := processing.WorkerTransportIdentity{Kind: processing.WorkerTransportLocal, Fingerprint: strings.Repeat("d", 64)}
+	request := processing.HandshakeRequest{InstanceID: strings.Repeat("e", 32)}
+	fake := &workerProtocolAPIFake{handshakeResult: processing.HandshakeResult{WorkerID: strings.Repeat("f", 32)}}
+	registered, confirmed := 0, false
+	session := &bundledWorkerSession{WorkerProtocolAPI: fake, hooks: BundledWorkerSessionHooks{
+		Registered: func(processing.HandshakeRequest, processing.HandshakeResult) { registered++ },
+		Confirmed: func() error {
+			if registered == 0 || !confirmed {
+				return processing.ErrProtocolUnavailable
+			}
+			return nil
+		},
+	}}
+	if _, err := session.Handshake(context.Background(), identity, request); !errors.Is(err, processing.ErrProtocolUnavailable) || registered != 1 {
+		t.Fatalf("unconfirmed registration error=%v callbacks=%d", err, registered)
+	}
+	confirmed = true
+	if _, err := session.Handshake(context.Background(), identity, request); err != nil || registered != 2 {
+		t.Fatalf("confirmed retry error=%v callbacks=%d", err, registered)
+	}
+	if err := session.close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBundledSessionRetriesHandshakeWithoutFalseRegistration(t *testing.T) {
 	identity := processing.WorkerTransportIdentity{Kind: processing.WorkerTransportLocal, Fingerprint: strings.Repeat("d", 64)}
 	request := processing.HandshakeRequest{InstanceID: strings.Repeat("e", 32)}

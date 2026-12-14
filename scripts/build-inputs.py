@@ -653,6 +653,15 @@ def verify_clamav_consumer(text, lock, *, required=False):
         require(re.search(r"^" + re.escape(replay) + r"(?:\s|$)", normalized, re.M), "Dockerfile does not replay locked clamav-builder roots offline")
 
 
+def verify_scanner_consumer(text):
+    instructions = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    stage = r"^FROM --platform=linux/amd64 docker\.io/clamav/clamav@sha256:[a-f0-9]{64} AS scanner-definitions$"
+    require(len(re.findall(stage, instructions, re.M)) == 1, "scanner definition seed must be one pinned official amd64 image")
+    require(len(re.findall(r"\bscanner-definitions\b", instructions)) == 2, "scanner definition input must only supply the CVD mount")
+    require("--mount=from=scanner-definitions,source=/var/lib/clamav,target=/run/xirang-build/cvd" in instructions,
+            "scanner definitions must be consumed only as CVD build input")
+
+
 def verify(args):
     lock_path = args.lock.resolve()
     lock = validate_lock(read_json(lock_path), lock_path.parent / "manifests", load_spec(args.spec))
@@ -668,6 +677,7 @@ def verify(args):
                 require(re.search(r"^FROM " + re.escape(lock["profiles"][role]["ref"]) + r" AS " + re.escape(role + "-inputs") + r"$", text, re.M), f"Dockerfile does not consume locked {role} input")
             reject_direct_apk_commands(text)
         verify_bundled_consumer(core)
+        verify_scanner_consumer(core)
     print("Build input lock, full transaction manifests and consumer identities verified")
 
 

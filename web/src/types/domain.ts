@@ -2357,11 +2357,28 @@ export interface BackupProcessingUpdaterCandidate {
   capabilityChanges: BackupProcessingUpdaterCapabilityChange[];
 }
 
+export type BackupProcessingBundledDefinitionsState =
+  | "current"
+  | "updating"
+  | "expiring"
+  | "expired"
+  | "unavailable";
+
+export interface BackupProcessingBundledDefinitions {
+  state: BackupProcessingBundledDefinitionsState;
+  dailyVersion: number | null;
+  builtAt: string | null;
+  checkedAt: string | null;
+  nextCheck: string | null;
+  lastUpdateFailed: boolean;
+}
+
 export interface BackupProcessingUpdaterStatus {
   schemaVersion: 1;
   enabled: boolean;
   onlineEnabled: boolean;
   active: BackupProcessingUpdaterCandidate | null;
+  bundledDefinitions: BackupProcessingBundledDefinitions | null;
 }
 
 export interface BackupProcessingBackfillPolicy {

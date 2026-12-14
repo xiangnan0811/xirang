@@ -5,13 +5,20 @@
 <a id="可选-worker-与安全隔离"></a>
 ## Worker 与安全隔离
 
-- 官方 All-in-One 镜像内置 Worker 与镜像固定的扫描定义；默认容器随镜像整体替换，不需要独立 Worker、updater 或签名包操作。备份资产全局 feature 的默认值及就绪门禁不变；独立 local/remote transport、updater 和有限秘密分类默认关闭。不可用的处理不得被解释为文件不存在、备份失败或告警。
+- 官方 All-in-One 镜像内置 Worker 和不可变的初始病毒库。启用内置处理后由 supervisor 调度自动更新，不需要独立 Worker、updater 或签名包操作。备份资产全局 feature 的默认值及就绪门禁不变。独立 local/remote transport、updater 和有限秘密分类默认关闭。处理不可用不代表文件不存在或备份失败。
 - Core 启动时按 DB、环境变量、代码默认值的优先级解析独立 Worker 和 updater 设置。明确开启本机或远程 Worker 或 updater 时沿用独立路径。内置路径在备份资产经现有门禁启用后使用继承连接注册能力，无需重启。受管恢复须观察到该连接上的匹配扫描能力，并验证每项内容的安全证据。
 - 内置模式由 root supervisor 校验镜像固定 fingerprint、bundle 内容与实际架构的运行时闭包，并以私有继承 socketpair 连接 Core（UID/GID `10000:10000`）和 Worker（`10003:10003`）。launcher 无补充组及 capability，先设置 `no-new-privileges`、Landlock 和 seccomp，后执行 Worker；禁止创建网络连接。Worker 不继承 Core 环境或凭据。
 - 内置模式要求 Linux amd64/arm64、Landlock ABI 至少 3、可应用 seccomp、可用的 `/proc/self/fd`，以及可写且带 `noexec,nosuid,nodev` 的 `/dev/shm` tmpfs。私有作业目录为 `0700:10003:10003`。镜像文件须由 root 控制且不可被其他用户写入。作业元数据和有界的命名派生输出保存在该私有 tmpfs，输入和大文件处理使用匿名内存，明文暂存限制在这两处。工作内存遵循宿主现有 swap 策略。任一安全前提不满足时处理不可用，Core 继续运行。
 - Compose `asset-worker` profile 仅供本地 build/验证独立 parser/updater。两者 UDS 分属 `asset-worker-worker-runtime` 和 `asset-worker-updater-runtime`，双方只读各自 socket volume，parser 不加入 updater GID。bundle store updater 写/parser 读；inbox/trust updater-only。
 - Worker 仅凭一次性 attempt-bound Input grant 读 bytes，再通过一次性 Sink grant 交回 Core。不得访问 Provider locator、DB、SSH/Restic/Rclone/command 凭据、宿主 source 或网络，不得改 Provider bytes。
 - 能力为闭合 profile/limit：静态缩略图、有界 text/OCR、静态文档页、malware finding、媒体探测/预览、有界归档索引。未支持/超限保留原生预览、download/recovery 路径，不把增强失败提升为 RecoveryPoint 不可信。
+
+### 内置 ClamAV 病毒库更新
+
+- 私有控制通道只用于内置更新生命周期。下载进程使用镜像已有的低权限用户，清空继承的应用环境与凭据，不获得扫描连接或活动目录写权限。固定 FreshClam 官方来源和完整 CVD 更新，失败退避，禁止从 HTTP 接口接收更新地址、程序或签名文件。
+- `bytecode.cvd`、`daily.cvd` 和 `main.cvd` 按整组发布。复制至独立快照后验签、核对各自版本及摘要、验证引擎兼容性。下载、验证和试扫失败不替换当前版本。禁止以下载时间或文件修改时间延长日库有效期。按日库构建时间满七天或时间证据无效时拒绝使用该代的安全结论。
+- 镜像工具链闭包与初始指纹仍是静态信任根。更新只改变 `malware.scan` 的有效指纹，其他能力不随病毒库换代。扫描按一次任务绑定到同一只读目录。在任务之间通过原连接重新握手，Core 独立确认候选身份。未确认代次、失效代次、旧代 `no_finding` 均不能授权新代放行。切换不重启 Core，不重放恢复操作。
+- 已确认代和前一代保存在容器可写层，重启时重新验证。当前代损坏时只允许回退到通过复验且仍新鲜的历史代。重新创建容器从镜像种子重新建立本地状态，不将可被 Core 替换的 `/data` 目录作为活动库信任根。独立 profile 仍执行原签名 inbox 与 updater 合同。
 
 <a id="parser-沙箱与工具调用"></a>
 ### 独立 profile 的 Parser 沙箱与工具调用

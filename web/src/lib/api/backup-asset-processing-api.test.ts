@@ -8,6 +8,7 @@ import {
   mapAssetProcessingState,
   mapProcessingProduct,
   mapProcessingUpdaterCandidates,
+  mapProcessingUpdaterStatus,
 } from "./backup-asset-processing-api";
 
 const ref: AssetRef = {
@@ -125,6 +126,64 @@ describe("backup asset processing boundary", () => {
       profiles: ["bounded_text_v1"],
     });
     expect(JSON.stringify(candidates)).not.toMatch(/path|credential|raw_output|tool_revision/);
+  });
+
+  it("keeps updater responses without bundled definitions readable", () => {
+    expect(mapProcessingUpdaterStatus({ schema_version: 1, enabled: true, online_enabled: false })
+      .bundledDefinitions).toBeNull();
+  });
+
+  it("maps the built-in Worker status with nanosecond UTC times and optional unset fields", () => {
+    const status = mapProcessingUpdaterStatus({
+      schema_version: 1,
+      enabled: false,
+      online_enabled: false,
+      bundled_definitions: {
+        state: "current",
+        daily_version: 27_480,
+        built_at: "2026-12-13T08:12:00Z",
+        checked_at: "2026-12-14T08:11:22.123456789Z",
+        next_check: "2026-12-14T14:11:22.123456789Z",
+        last_update_failed: true,
+      },
+    });
+    expect(status).toMatchObject({ enabled: false, onlineEnabled: false, active: null });
+    expect(status.bundledDefinitions).toEqual({
+      state: "current",
+      dailyVersion: 27_480,
+      builtAt: "2026-12-13T08:12:00Z",
+      checkedAt: "2026-12-14T08:11:22.123456789Z",
+      nextCheck: "2026-12-14T14:11:22.123456789Z",
+      lastUpdateFailed: true,
+    });
+    expect(mapProcessingUpdaterStatus({
+      schema_version: 1,
+      enabled: false,
+      online_enabled: false,
+      bundled_definitions: { state: "unavailable", last_update_failed: false },
+    }).bundledDefinitions).toEqual({
+      state: "unavailable",
+      dailyVersion: null,
+      builtAt: null,
+      checkedAt: null,
+      nextCheck: null,
+      lastUpdateFailed: false,
+    });
+  });
+
+  it.each([
+    { state: "stale", last_update_failed: false },
+    { state: "current" },
+    { state: "current", last_update_failed: false, daily_version: 0 },
+    { state: "current", last_update_failed: false, built_at: "2026-12-13 08:12" },
+    { state: "current", last_update_failed: false, mirror_url: "https://example.invalid" },
+  ])("rejects unsafe bundled definition health as a whole: %o", (definitions) => {
+    expect(() => mapProcessingUpdaterStatus({
+      schema_version: 1,
+      enabled: true,
+      online_enabled: false,
+      bundled_definitions: definitions,
+    })).toThrow();
   });
 });
 

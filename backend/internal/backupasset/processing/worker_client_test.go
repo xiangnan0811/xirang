@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2358,6 +2359,224 @@ func (client *workerPullRecoveryFake) CommitManifest(ctx context.Context, reques
 	result, err := client.workerRunnerClientFake.CommitManifest(ctx, request)
 	client.committed <- request
 	return result, err
+}
+
+type generationTestCapability struct {
+	pipeline string
+	started  chan struct{}
+	release  chan struct{}
+}
+
+func (capability *generationTestCapability) Advertisement() CapabilityAdvertisement {
+	advertisement := (&workerNoopCapabilityFake{}).Advertisement()
+	advertisement.PipelineFingerprint = capability.pipeline
+	return advertisement
+}
+
+func (capability *generationTestCapability) Execute(ctx context.Context, job WorkerCapabilityJob) ([]WorkerCapabilityArtifact, error) {
+	if capability.started != nil {
+		close(capability.started)
+		select {
+		case <-capability.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return (&workerNoopCapabilityFake{}).Execute(ctx, job)
+}
+
+type generationTestClient struct {
+	*workerRunnerClientFake
+	events        chan string
+	pulls         int
+	newHandshakes int
+}
+
+func (client *generationTestClient) Handshake(ctx context.Context, request HandshakeRequest) (HandshakeResult, error) {
+	pipeline := request.Capabilities[0].PipelineFingerprint
+	if pipeline == "generation-b" {
+		client.newHandshakes++
+		if client.newHandshakes == 1 {
+			client.events <- "handshake-b-retry"
+			return HandshakeResult{}, ErrWorkerTemporarilyUnavailable
+		}
+	}
+	client.events <- "handshake-" + pipeline
+	return client.workerRunnerClientFake.Handshake(ctx, request)
+}
+
+func (client *generationTestClient) Pull(ctx context.Context, request WorkerPullRequest) (WorkerJobEnvelope, error) {
+	client.pulls++
+	if client.pulls == 1 {
+		client.events <- "pull-a"
+		envelope, err := client.workerRunnerClientFake.Pull(ctx, request)
+		envelope.Descriptor.PipelineFingerprint = "generation-a"
+		return envelope, err
+	}
+	client.events <- "pull-b"
+	return WorkerJobEnvelope{}, ErrNoWork
+}
+
+func (client *generationTestClient) CommitManifest(ctx context.Context, request WorkerCommitManifestRequest) (WorkerCommitManifestResult, error) {
+	result, err := client.workerRunnerClientFake.CommitManifest(ctx, request)
+	client.events <- "commit-a"
+	return result, err
+}
+
+func TestWorkerRefreshWaitsForAttemptAndRetriesBeforePull(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	first, err := NewWorkerCapabilitySet([]WorkerCapability{&generationTestCapability{pipeline: "generation-a", started: started, release: release}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewWorkerCapabilitySet([]WorkerCapability{&generationTestCapability{pipeline: "generation-b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var desired atomic.Pointer[WorkerCapabilitySet]
+	desired.Store(first)
+	client := &generationTestClient{workerRunnerClientFake: newWorkerRunnerClientFake(), events: make(chan string, 16)}
+	runner, err := NewWorkerRunner(client, first, WorkerRunnerConfig{
+		InstanceID: strings.Repeat("2", 32), IdentityRevision: 1, InteractiveSlots: 1,
+		HeartbeatInterval: time.Second, PullBackoff: time.Millisecond, GracePeriod: time.Second,
+		RefreshCapabilities: func(context.Context) (*WorkerCapabilitySet, error) { return desired.Load(), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(ctx) }()
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case got := <-client.events:
+			if got != want {
+				t.Fatalf("event=%q want=%q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", want)
+		}
+	}
+	expect("handshake-generation-a")
+	expect("pull-a")
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("attempt did not start")
+	}
+	desired.Store(second)
+	close(release)
+	expect("commit-a")
+	expect("handshake-b-retry")
+	expect("handshake-generation-b")
+	expect("pull-b")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+type expiryTestCapability struct {
+	workerNoopCapabilityFake
+	fresh atomic.Bool
+}
+
+func (capability *expiryTestCapability) Execute(ctx context.Context, job WorkerCapabilityJob) ([]WorkerCapabilityArtifact, error) {
+	artifacts, err := capability.workerNoopCapabilityFake.Execute(ctx, job)
+	capability.fresh.Store(false)
+	return artifacts, err
+}
+
+func (capability *expiryTestCapability) readyToPublish() bool { return capability.fresh.Load() }
+
+func TestWorkerDoesNotPublishResultThatExpiresDuringAttempt(t *testing.T) {
+	capability := &expiryTestCapability{}
+	capability.fresh.Store(true)
+	set, err := NewWorkerCapabilitySet([]WorkerCapability{capability})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newWorkerRunnerClientFake()
+	runner, err := NewWorkerRunner(client, set, WorkerRunnerConfig{
+		InstanceID: strings.Repeat("2", 32), IdentityRevision: 1, InteractiveSlots: 1,
+		HeartbeatInterval: time.Second, PullBackoff: time.Second, GracePeriod: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.handshake(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.runOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls := client.callSnapshot()
+	if !slices.Contains(calls, "transition:failed") || slices.Contains(calls, "commit_manifest") || slices.Contains(calls, "upload_artifact") {
+		t.Fatalf("expired result lifecycle=%v", calls)
+	}
+}
+
+type unavailableRefreshClient struct {
+	*workerRunnerClientFake
+	events     chan string
+	handshakes int
+	pulls      int
+}
+
+func (client *unavailableRefreshClient) Handshake(ctx context.Context, request HandshakeRequest) (HandshakeResult, error) {
+	client.handshakes++
+	if client.handshakes == 2 {
+		client.events <- "handshake-unavailable"
+		return HandshakeResult{}, ErrWorkerTemporarilyUnavailable
+	}
+	client.events <- "handshake"
+	return client.workerRunnerClientFake.Handshake(ctx, request)
+}
+
+func (client *unavailableRefreshClient) Pull(context.Context, WorkerPullRequest) (WorkerJobEnvelope, error) {
+	client.pulls++
+	if client.pulls == 1 {
+		client.events <- "pull-unavailable"
+		return WorkerJobEnvelope{}, ErrWorkerTemporarilyUnavailable
+	}
+	client.events <- "pull-ready"
+	return WorkerJobEnvelope{}, ErrNoWork
+}
+
+func TestWorkerRehandshakesAfterTemporarilyUnavailablePull(t *testing.T) {
+	set, err := NewWorkerCapabilitySet([]WorkerCapability{&workerNoopCapabilityFake{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &unavailableRefreshClient{workerRunnerClientFake: newWorkerRunnerClientFake(), events: make(chan string, 16)}
+	runner, err := NewWorkerRunner(client, set, WorkerRunnerConfig{
+		InstanceID: strings.Repeat("2", 32), IdentityRevision: 1, InteractiveSlots: 1,
+		HeartbeatInterval: time.Second, PullBackoff: time.Millisecond, GracePeriod: time.Second,
+		RefreshCapabilities: func(context.Context) (*WorkerCapabilitySet, error) { return set, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(ctx) }()
+	for _, want := range []string{"handshake", "pull-unavailable", "handshake-unavailable", "handshake", "pull-ready"} {
+		select {
+		case got := <-client.events:
+			if got != want {
+				t.Fatalf("event=%q want=%q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", want)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestWorkerRunnerPullFenceLossContinuesToSuccessor(t *testing.T) {

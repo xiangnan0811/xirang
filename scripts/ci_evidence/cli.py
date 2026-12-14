@@ -771,7 +771,9 @@ def refresh(obj, case, summary, *, client=None, observation=None):
             source_run = runs[0]
             source_jobs = jobs_for(source_run)
             source.validate_run_jobs(obj, source_run, source_jobs)
-            source_id, source_record = record_for(source_run, source_jobs)
+            source_artifact, _, source_record, source_workflow = record_for(source_run, source_jobs, details=True)
+            source_id = source_artifact['id']
+            source.validate_workflow_jobs(source_workflow, source_jobs)
             source.validate_source_record(obj, source_record, classifier())
             saved_observation = case / summary['observation']
             if obj['kind'] == 'source':
@@ -883,7 +885,8 @@ def refresh(obj, case, summary, *, client=None, observation=None):
                 if any(selected[name]['id'] != source_checks[name] for name in snapshot.NAMES):
                     raise context.StaleError('required source check changed')
             else:
-                _, current_record = record_for(current_run, current_jobs)
+                _, _, current_record, current_workflow = record_for(current_run, current_jobs, details=True)
+                source.validate_metadata_scanner(current_workflow, current_jobs)
                 if (authority['pr']['base']['sha'] != obj['pr']['base_sha'] or
                         current_record['mode'] != 'metadata' or current_record['source_run'] !=
                         {'run_id': source_run['id'], 'run_attempt': source_run['run_attempt'], 'artifact_id': source_id} or
@@ -974,6 +977,7 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
             raise context.StaleError('metadata baseline source changed')
         ci_jobs = jobs_for(ci_run)
         artifact, provenance, record, workflow = record_for(ci_run, ci_jobs, details=True)
+        source.validate_metadata_scanner(workflow, ci_jobs)
         artifact_identity = (artifact['id'], artifact['digest'], provenance['producer']['id'],
                              provenance['upload_step'], provenance['window_start'], provenance['window_end'])
         if (authority['pr']['base']['sha'] != obj['pr']['base_sha'] or

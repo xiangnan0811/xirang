@@ -29,11 +29,12 @@ jobs:
   prepare:
     name: Verify immutable release source
     runs-on: ubuntu-latest
-    # Allow the full 90-minute CI wait plus checkout and API overhead.
-    timeout-minutes: 95
+    # Allow the full 90-minute CI wait plus definition selection and checkout.
+    timeout-minutes: 120
     outputs:
       source_sha: ${{ steps.source.outputs.source_sha }}
       ci_run_id: ${{ steps.source.outputs.ci_run_id }}
+      scanner_context: ${{ steps.scanner.outputs.context }}
     steps:
       - name: Reject prerelease releases
         if: github.event_name == 'release' && github.event.release.prerelease
@@ -48,6 +49,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_REF: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.source_ref }}
         run: node scripts/verify-release-ci.mjs --ref "${SOURCE_REF}"
+      - name: Checkout immutable release source for scanner selection
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ steps.source.outputs.source_sha }}
+          path: .release-source
+          persist-credentials: false
+      - name: Select signed scanner definitions
+        id: scanner
+        run: |
+          set -euo pipefail
+          context="$(python3 scripts/select-scanner-definitions.py --dockerfile .release-source/deploy/allinone/Dockerfile)"
+          echo "context=$context" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build & Scan (${{ matrix.platform }})
@@ -170,6 +183,7 @@ jobs:
           context: .
           file: deploy/allinone/Dockerfile
           platforms: ${{ matrix.platform }}
+          build-contexts: ${{ needs.prepare.outputs.scanner_context }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=xirang-${{ matrix.platform_key }}

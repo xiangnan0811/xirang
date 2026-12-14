@@ -39,7 +39,9 @@ GitHub 设置应保护 `main`、禁止直接 push、要求 CI 通过、使用 sq
 
 ## Release PR 与镜像发布
 
-内置扫描验收报告病毒库超过七天时，核对 `deploy/allinone/Dockerfile` 的 `scanner-definitions` 固定摘要和 `daily.cvd` 的签名构建时间。上游标签的推送时间不能证明数据时效。更新时仅从官方 ClamAV 镜像读取 `main.cvd`、`daily.cvd` 和 `bytecode.cvd`，保留项目的引擎版本和 `sigtool` 签名验证。两个平台均需通过 `scripts/test-bundled-scanner.py` 的干净与 EICAR 归档检查，不能忽略标准错误中的过期警告。临近七天时应为后续发行检查留出时间。
+内置扫描器使用双平台共用的初始病毒库。CI 和正式构建分别在矩阵开始前运行 `scripts/select-scanner-definitions.py`，从官方 ClamAV 镜像选择数据，输出按摘要固定的 `scanner-definitions` 上下文。核对两种架构的构建日志使用同一摘要。直接本地构建仍可使用 Dockerfile 固定输入。来源标签的推送时间不能证明数据时效，请核对 `daily.cvd` 的构建时间。没有足够新的已验证种子时停止发行，不得删除过期检查。
+
+两个平台均需通过 `scripts/test-bundled-scanner.py` 的干净与 EICAR 归档检查。运行时验收需在独立实例中检查下载进程权限、真实签名、重新握手、过期拒绝、无网保持、损坏拒绝和重启复验。下载不应赋予 Worker 网络权限。首次引入自动更新的版本需在发行说明中列明出站连接、容器重建缓存边界和旧版回退后的定义时效。
 
 普通 PR 的提交语义和合并前门禁由贡献指南规定。合并后检查 [Release Please](../../.github/workflows/release-please.yml) 是否成功创建或更新 Release PR；没有生成正式 release 时，交付说明明确记录没有预期的 GitHub Release 或 Docker Hub 发布，仍需处理自动化失败。
 

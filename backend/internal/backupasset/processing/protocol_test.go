@@ -351,6 +351,79 @@ func TestProtocolServicePersistsOnlyTransportDerivedWorkerIdentity(t *testing.T)
 	}
 }
 
+func TestBundledHandshakePublishesRegistryOnlyAfterIdleCommit(t *testing.T) {
+	db, protocol := newProtocolServiceHarness(t)
+	service := &WorkerProtocolService{protocol: protocol}
+	service.accepting.Store(true)
+	identity := WorkerTransportIdentity{Kind: WorkerTransportLocal, Fingerprint: strings.Repeat("d", 64)}
+	request := validHandshakeRequest()
+	first, err := service.Handshake(context.Background(), identity, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextRegistry, err := NewCapabilityRegistry([]CapabilityDefinition{{Capability: "noop", CapabilitySchema: "noop.v1", OutputProfile: "noop.v1", PipelineFingerprint: "next-pipeline"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := request
+	next.Capabilities = append([]CapabilityAdvertisement(nil), request.Capabilities...)
+	next.Capabilities[0].PipelineFingerprint = "next-pipeline"
+	if _, err := service.HandshakeBundled(context.Background(), identity, next, protocol.registry); !errors.Is(err, ErrProtocolCapabilityUnsupported) {
+		t.Fatalf("worker-selected pipeline was accepted: %v", err)
+	}
+	now := time.Now().UTC()
+	attempt := model.BackupAssetProcessingAttempt{ID: strings.Repeat("a", 32), JobID: strings.Repeat("b", 32), AttemptNumber: 1,
+		WorkerID: first.WorkerID, SlotClass: string(SlotInteractive), State: "active", IsCurrent: true,
+		WorkerLeaseExpiresAt: now.Add(time.Minute), LastHeartbeatAt: now, RecoveryPointLeaseID: strings.Repeat("c", 32),
+		RecoveryPointAttemptID: strings.Repeat("d", 32), RecoveryPointFenceHash: strings.Repeat("e", 64),
+		AbsoluteDeadline: now.Add(time.Hour), StartedAt: now, CreatedAt: now, UpdatedAt: now}
+	if err := db.Create(&attempt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.HandshakeBundled(context.Background(), identity, next, nextRegistry); !errors.Is(err, ErrProtocolUnavailable) {
+		t.Fatalf("active attempt allowed replacement: %v", err)
+	}
+	var row model.BackupAssetWorkerCapability
+	if err := db.Where("worker_id = ?", first.WorkerID).First(&row).Error; err != nil || row.PipelineFingerprint != request.Capabilities[0].PipelineFingerprint {
+		t.Fatalf("failed handshake changed capability: %+v, %v", row, err)
+	}
+	if _, ok := protocol.registry.ActivePipelineFingerprint("noop", "noop.v1"); !ok {
+		t.Fatal("failed handshake changed registry")
+	}
+	if err := db.Model(&attempt).Updates(map[string]any{"state": "failed", "is_current": false}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.HandshakeBundled(context.Background(), identity, next, nextRegistry); err != nil {
+		t.Fatalf("idle replacement: %v", err)
+	}
+	row = model.BackupAssetWorkerCapability{}
+	if err := db.Where("worker_id = ?", first.WorkerID).First(&row).Error; err != nil || row.PipelineFingerprint != "next-pipeline" {
+		t.Fatalf("replacement not persisted: %+v, %v", row, err)
+	}
+	if pipeline, _ := protocol.registry.ActivePipelineFingerprint("noop", "noop.v1"); pipeline != "next-pipeline" {
+		t.Fatalf("replacement registry=%q", pipeline)
+	}
+}
+
+func TestBundledDefinitionMappingChangesOnlyMalware(t *testing.T) {
+	seed, next := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	before, err := NewProductionCapabilityRegistryWithBundles(BundledCapabilityBundles(seed, seed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := NewProductionCapabilityRegistryWithBundles(BundledCapabilityBundles(seed, next))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, advertisement := range NewProductionWorkerCapabilitySet().Advertisements() {
+		first, firstOK := before.ActivePipelineFingerprint(advertisement.Capability, advertisement.OutputProfile)
+		second, secondOK := after.ActivePipelineFingerprint(advertisement.Capability, advertisement.OutputProfile)
+		if !firstOK || !secondOK || (first != second) != (advertisement.Capability == "malware.scan") {
+			t.Fatalf("capability %s changed unexpectedly: %q -> %q", advertisement.Capability, first, second)
+		}
+	}
+}
+
 func TestAuthenticatedDrainCannotRetireReplacement(t *testing.T) {
 	db, service := newProtocolServiceHarness(t)
 	identity := WorkerTransportIdentity{Kind: WorkerTransportMTLS, WorkerID: strings.Repeat("a", 32), Fingerprint: strings.Repeat("b", 64)}

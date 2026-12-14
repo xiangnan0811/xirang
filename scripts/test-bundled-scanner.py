@@ -64,7 +64,11 @@ def scan(kind):
         os.close(input_read)
 
     os.chdir(job)
+    with open("/usr/local/share/xirang/bundled-processing-fingerprint", encoding="ascii") as pin:
+        seed = pin.read().strip()
+    generation = os.environ.get("XIRANG_BUNDLED_DEFINITION", seed)
     env = dict(os.environ, HOME=job + "/home", XIRANG_OUTPUT_DIR=job + "/output",
+               XIRANG_BUNDLED_DEFINITION=generation,
                XIRANG_INPUT_MODE="path", XIRANG_INPUT_PATH="/proc/self/fd/3",
                XIRANG_BUNDLED_WORKSPACE="1", XIRANG_RLIMIT_CPU_SECONDS="600",
                XIRANG_RLIMIT_MEMORY_BYTES=str(2 << 30), XIRANG_RLIMIT_FSIZE_BYTES=str(1024 << 20),

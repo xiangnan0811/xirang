@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -46,6 +45,9 @@ func BuildImageProcessingBundle(cvdDir string) error {
 		})
 		_ = os.RemoveAll(staging)
 	}()
+	if err := os.Chmod(staging, 0o755); err != nil {
+		return err
+	}
 	if err := os.Mkdir(filepath.Join(staging, "clamav"), 0o755); err != nil {
 		return err
 	}
@@ -65,10 +67,15 @@ func BuildImageProcessingBundle(cvdDir string) error {
 		if err != nil {
 			return fmt.Errorf("copy %s: %w", name, err)
 		}
-		command := exec.Command(bundledSigtool, "--info="+destination)
-		command.Env = []string{"PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C"}
-		if output, err := command.CombinedOutput(); err != nil {
-			return fmt.Errorf("verify vendor database %s: %w: %s", name, err, output)
+		if err := verifyDefinitionSignature(destination); err != nil {
+			return fmt.Errorf("verify vendor database %s: %w", name, err)
+		}
+		header, err := parseDefinitionHeader(destination)
+		if err != nil {
+			return fmt.Errorf("invalid vendor database header %s: %w", name, err)
+		}
+		if err := verifyDefinitionInfo(destination, name, header); err != nil {
+			return fmt.Errorf("invalid vendor database identity %s: %w", name, err)
 		}
 		files = append(files, file)
 	}

@@ -81,10 +81,15 @@ def source_fixture(profile, *, browser_count=87, workflow=b'fixture workflow\n')
            'check_suite_id': 3000, 'repository': {'id': repo_id, 'full_name': repo},
            'head_repository': {'id': repo_id, 'full_name': repo}}
     steps = {name: {'Checkout': 'success'} for name in source.JOB_NAMES}
+    if source.workflow_has_scanner(workflow):
+        steps['Scanner Definitions'] = {'Checkout': 'success', 'Select signed scanner definitions': 'success'}
     for arch in ('amd64', 'arm64'):
         steps[f'Docker Build ({arch})'].update({name: 'success' for name in (
             'Run asset-content Nginx live gateway probe', 'Build Docker image', 'Inspect local Core image',
             'Scan local Core image', 'Run core-only Compose smoke')})
+        if source.workflow_has_scanner(workflow):
+            steps[f'Docker Build ({arch})'].update({name: 'success' for name in (
+                'Require shared scanner definition input', 'Smoke test bundled scanner')})
         steps[f'Asset Worker Runtime Closure ({arch})'].update({name: 'success' for name in (
             'Build native Worker closure image', 'Extract and validate native runtime closure', 'Upload native runtime closure')})
         worker = steps[f'Asset Worker Build & Scan ({arch})']
@@ -99,7 +104,7 @@ def source_fixture(profile, *, browser_count=87, workflow=b'fixture workflow\n')
     steps['Asset Worker Build & Scan (amd64)']['Upload Worker profile signing evidence'] = 'success'
     jobs = []
     logs = {}
-    for index, name in enumerate(sorted(source.JOB_NAMES), 1):
+    for index, name in enumerate(sorted(steps), 1):
         jobs.append({'id': 1000 + index, 'name': name, 'run_id': 123, 'run_attempt': 1, 'head_sha': head,
                      'status': 'completed', 'conclusion': 'success', 'started_at': '2026-01-01T00:00:00Z',
                      'completed_at': '2026-01-01T00:10:00Z',
@@ -731,6 +736,12 @@ raise SystemExit(cli.main(sys.argv[2:]))
                 routes.update(expired)
             self.assertEqual(offline.returncode, 0, offline.stderr.decode(errors='replace'))
             self.assertEqual(json.loads(offline.stdout)['verification'], 'passed')
+            legacy_summary = json.loads((case / 'summary.json').read_bytes())
+            legacy_verification = json.loads((case / legacy_summary['verification_path']).read_bytes())
+            self.assertEqual(legacy_verification['jobs'], 15)
+            for item in legacy_verification['architecture']:
+                self.assertNotIn('Require shared scanner definition input', item['steps'])
+                self.assertNotIn('Smoke test bundled scanner', item['steps'])
             self.assertEqual(dict(counts), before)
             self.assertEqual({path.relative_to(case).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                               for path in case.rglob('*') if path.is_file()}, files_before)
@@ -773,6 +784,45 @@ raise SystemExit(cli.main(sys.argv[2:]))
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, close_fds=True)
                             self.assertEqual(replay.returncode, 0, replay.stderr.decode(errors='replace'))
                             self.assertEqual(dict(counts), before)
+                            summary = json.loads((target / 'summary.json').read_bytes())
+                            verification = json.loads((target / summary['verification_path']).read_bytes())
+                            self.assertEqual(verification['jobs'], 16)
+                            self.assertIn('verify', summary['receipts'])
+                            self.assertIn('Scanner Definitions',
+                                          {item['job'] for item in verification['checkout_logs']})
+                            for arch in ('amd64', 'arm64'):
+                                docker = next(item for item in verification['architecture']
+                                              if item['job'] == f'Docker Build ({arch})')
+                                self.assertIn('Require shared scanner definition input', docker['steps'])
+                                self.assertIn('Smoke test bundled scanner', docker['steps'])
+                            observation = target / summary['observation']
+                            jobs_path = observation / 'jobs.json'
+                            original_jobs = jobs_path.read_bytes()
+                            try:
+                                for job_name, step_name in (
+                                    ('Scanner Definitions', 'Select signed scanner definitions'),
+                                    *((f'Docker Build ({arch})', step)
+                                      for arch in ('amd64', 'arm64')
+                                      for step in ('Require shared scanner definition input',
+                                                   'Smoke test bundled scanner')),
+                                ):
+                                    for outcome in ('missing', 'skipped', 'failure', 'duplicate'):
+                                        with self.subTest(job=job_name, step=step_name, outcome=outcome):
+                                            pages = json.loads(original_jobs)
+                                            job = next(job for page in pages for job in page['jobs']
+                                                       if job['name'] == job_name)
+                                            step = next(step for step in job['steps'] if step['name'] == step_name)
+                                            if outcome == 'missing':
+                                                job['steps'].remove(step)
+                                            elif outcome == 'duplicate':
+                                                job['steps'].append(dict(step))
+                                            else:
+                                                step['conclusion'] = outcome
+                                            jobs_path.write_bytes(context.canonical(pages))
+                                            with self.assertRaises(RuntimeError):
+                                                source.verify_source(candidate_request, target, observation, verifier)
+                            finally:
+                                jobs_path.write_bytes(original_jobs)
                         else:
                             self.assertEqual(result.returncode, 5, result.stderr.decode(errors='replace'))
                             self.assertIn('E_VERIFY', result.stderr.decode(errors='replace'))
@@ -3802,6 +3852,71 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
                 client.artifact_stream(7)
         self.assertEqual(cli.error_details(raised.exception)[0], 3)
         self.assertNotIn('private', cli.error_details(raised.exception)[1])
+
+
+class ScannerJobEvidenceTests(unittest.TestCase):
+    def jobs(self, *, scanner=False):
+        names = sorted(source.JOB_NAMES | ({'Scanner Definitions'} if scanner else set()))
+        return [{'id': index, 'name': name, 'status': 'completed', 'conclusion': 'success',
+                 'steps': [{'name': step, 'status': 'completed', 'conclusion': 'success'}
+                           for step in (('Checkout', 'Select signed scanner definitions')
+                                        if name == 'Scanner Definitions' else ('Checkout',))]}
+                for index, name in enumerate(names, 1)]
+
+    def test_source_inventory_bound_to_authenticated_old_or_new_workflow(self):
+        old, new = b'jobs:\n  classify:\n', b'jobs:\n  scanner-definitions:\n'
+        legacy, current = self.jobs(), self.jobs(scanner=True)
+        source.validate_workflow_jobs(old, legacy)
+        source.validate_workflow_jobs(new, current)
+        for workflow, jobs in ((new, legacy), (old, current),
+                               (new, current + [dict(current[-1], id=999, name='Unexpected')])):
+            with self.subTest(workflow=workflow, count=len(jobs)), self.assertRaises(RuntimeError):
+                source.validate_workflow_jobs(workflow, jobs)
+        broken = self.jobs(scanner=True)
+        next(job for job in broken if job['name'] == 'Scanner Definitions')['steps'].pop()
+        with self.assertRaises(RuntimeError):
+            source.validate_workflow_jobs(new, broken)
+
+    def test_snapshot_binds_both_source_and_metadata_to_workflow(self):
+        old, new = b'jobs:\n  classify:\n', b'jobs:\n  scanner-definitions:\n'
+        legacy, current = self.jobs(), self.jobs(scanner=True)
+        skipped = {'name': 'Scanner Definitions', 'status': 'completed', 'conclusion': 'skipped'}
+        snapshot.verify_job_inventory(old, legacy, [])
+        snapshot.verify_job_inventory(new, current, [skipped])
+        for status, conclusion in (('in_progress', None), ('completed', 'failure')):
+            unfinished = self.jobs(scanner=True)
+            scanner = next(job for job in unfinished if job['name'] == 'Scanner Definitions')
+            scanner.update(status=status, conclusion=conclusion, steps=[])
+            snapshot.verify_job_inventory(new, unfinished, [skipped])
+            unfinished = self.jobs(scanner=True)
+            docker = next(job for job in unfinished if job['name'] == 'Docker Build (amd64)')
+            docker.update(status=status, conclusion=conclusion, steps=[])
+            snapshot.verify_job_inventory(new, unfinished, [skipped])
+        for workflow, source_jobs, metadata_jobs in ((new, legacy, [skipped]),
+                                                      (new, current, []),
+                                                      (old, current, []),
+                                                      (new, current, [dict(skipped, conclusion='success')])):
+            with self.subTest(workflow=workflow, count=len(source_jobs)), self.assertRaises((ValueError, RuntimeError)):
+                snapshot.verify_job_inventory(workflow, source_jobs, metadata_jobs)
+
+    def test_metadata_requires_scanner_skipped_only_for_new_workflow(self):
+        old, new = b'jobs:\n  classify:\n', b'jobs:\n  scanner-definitions:\n'
+        skipped = {'name': 'Scanner Definitions', 'status': 'completed', 'conclusion': 'skipped'}
+        source.validate_metadata_scanner(old, [])
+        # Skipped non-matrix jobs with dynamic names can retain their expression.
+        other = dict(skipped, name="needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' "
+                                  "&& 'Metadata only / PostgreSQL Migration Parity' || 'PostgreSQL Migration Parity'")
+        source.validate_metadata_scanner(new, [other, skipped])
+        expression = other['name'].replace('PostgreSQL Migration Parity', 'Scanner Definitions')
+        for workflow, jobs in ((new, []), (old, [skipped]),
+                               (new, [dict(skipped, name=expression)]),
+                               (new, [dict(skipped, name='Metadata only / Scanner Definitions')]),
+                               (new, [dict(skipped, status='in_progress', conclusion=None)]),
+                               (new, [dict(skipped, conclusion='success')]),
+                               (new, [dict(skipped, conclusion='failure')]),
+                               (new, [skipped, skipped])):
+            with self.subTest(workflow=workflow, jobs=jobs), self.assertRaises(RuntimeError):
+                source.validate_metadata_scanner(workflow, jobs)
 
 
 if __name__ == '__main__':

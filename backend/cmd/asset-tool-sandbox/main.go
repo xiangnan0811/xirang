@@ -19,16 +19,17 @@ var errSandboxContract = errors.New("asset tool sandbox contract rejected")
 const libreOfficeVersionRC = "/usr/lib/libreoffice/program/versionrc"
 
 type sandboxEnvironment struct {
-	Workspace        string
-	InputMode        string
-	InputPath        string
-	BundledWorkspace bool
-	OutputDir        string
-	HomeDir          string
-	CPUSeconds       int64
-	MemoryBytes      int64
-	FileBytes        int64
-	MaxProcesses     int
+	Workspace             string
+	InputMode             string
+	InputPath             string
+	BundledWorkspace      bool
+	DefinitionFingerprint string
+	OutputDir             string
+	HomeDir               string
+	CPUSeconds            int64
+	MemoryBytes           int64
+	FileBytes             int64
+	MaxProcesses          int
 }
 
 type sandboxInvocation struct {
@@ -94,8 +95,8 @@ func sandboxExecutionForInvocation(
 		Executable: invocation.Executable, Profile: profile, Args: invocation.Args,
 		Workspace: environment.Workspace, InputMode: capabilities.ToolInputMode(environment.InputMode),
 		InputPath: environment.InputPath, OutputDir: environment.OutputDir, HomeDir: environment.HomeDir,
-		BundledWorkspace: environment.BundledWorkspace,
-		CPUTime:          resources.CPUTime, MaxMemoryBytes: resources.MaxMemoryBytes,
+		BundledWorkspace: environment.BundledWorkspace, DefinitionFingerprint: environment.DefinitionFingerprint,
+		CPUTime: resources.CPUTime, MaxMemoryBytes: resources.MaxMemoryBytes,
 		MaxFileBytes: resources.MaxFileBytes, MaxProcesses: resources.MaxProcesses,
 	}, nil
 }
@@ -105,11 +106,12 @@ func sandboxEnvironmentFromProcess() sandboxEnvironment {
 	return sandboxEnvironment{
 		Workspace: filepath.Dir(output), InputMode: os.Getenv("XIRANG_INPUT_MODE"),
 		InputPath: os.Getenv("XIRANG_INPUT_PATH"), OutputDir: output, HomeDir: os.Getenv("HOME"),
-		BundledWorkspace: os.Getenv("XIRANG_BUNDLED_WORKSPACE") == "1",
-		CPUSeconds:       parseSandboxEnvironmentInt64("XIRANG_RLIMIT_CPU_SECONDS"),
-		MemoryBytes:      parseSandboxEnvironmentInt64("XIRANG_RLIMIT_MEMORY_BYTES"),
-		FileBytes:        parseSandboxEnvironmentInt64("XIRANG_RLIMIT_FSIZE_BYTES"),
-		MaxProcesses:     int(parseSandboxEnvironmentInt64("XIRANG_RLIMIT_PROCESSES")),
+		BundledWorkspace:      os.Getenv("XIRANG_BUNDLED_WORKSPACE") == "1",
+		DefinitionFingerprint: os.Getenv("XIRANG_BUNDLED_DEFINITION"),
+		CPUSeconds:            parseSandboxEnvironmentInt64("XIRANG_RLIMIT_CPU_SECONDS"),
+		MemoryBytes:           parseSandboxEnvironmentInt64("XIRANG_RLIMIT_MEMORY_BYTES"),
+		FileBytes:             parseSandboxEnvironmentInt64("XIRANG_RLIMIT_FSIZE_BYTES"),
+		MaxProcesses:          int(parseSandboxEnvironmentInt64("XIRANG_RLIMIT_PROCESSES")),
 	}
 }
 
@@ -215,6 +217,16 @@ func parseSandboxInvocation(args []string, environment sandboxEnvironment) (sand
 			return sandboxInvocation{}, errSandboxContract
 		}
 		invocation.Executable = "/usr/bin/clamscan"
+		database := "/var/lib/xirang/asset-worker-bundles/active/clamav"
+		if environment.BundledWorkspace {
+			var err error
+			database, err = capabilities.DefinitionDirectory(environment.DefinitionFingerprint)
+			if err != nil {
+				return sandboxInvocation{}, errSandboxContract
+			}
+		} else if environment.DefinitionFingerprint != "" {
+			return sandboxInvocation{}, errSandboxContract
+		}
 		inputArgument := "input.bin"
 		if environment.InputPath == "/proc/self/fd/3" {
 			inputArgument = environment.InputPath
@@ -228,7 +240,7 @@ func parseSandboxInvocation(args []string, environment sandboxEnvironment) (sand
 			"--max-files=100000",
 			"--max-recursion=16",
 			"--alert-exceeds-max=yes",
-			"--database=/var/lib/xirang/asset-worker-bundles/active/clamav",
+			"--database=" + database,
 			inputArgument,
 		}
 	case *executableID == "ffprobe" && *profile == "media_probe_v1":

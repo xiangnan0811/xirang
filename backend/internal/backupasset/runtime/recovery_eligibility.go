@@ -270,6 +270,10 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 	if adapter.runtime.malwareEvidence == nil {
 		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
 	}
+	observedPipeline, observedBundle, err := adapter.runtime.currentMalwareIdentity(ctx)
+	if err != nil || observedPipeline == "" || observedBundle == "" {
+		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
 
 	assets := make([]content.AuthorizedAsset, len(request.Selection.AssetRefs))
 	items := make([]model.BackupAssetRecoveryPlanItem, len(request.Selection.AssetRefs))
@@ -305,11 +309,11 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 		rows, bundleFingerprint, loadErr = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, items, false)
 		return loadErr
 	})
-	if err != nil || len(rows) != len(assets) {
+	if err != nil || len(rows) != len(assets) || bundleFingerprint != observedBundle {
 		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
 	for index := range rows {
-		if rows[index].SourceFingerprint != assets[index].SourceFingerprint ||
+		if rows[index].PipelineFingerprint != observedPipeline || rows[index].SourceFingerprint != assets[index].SourceFingerprint ||
 			rows[index].EntryFingerprint != assets[index].EntryFingerprint ||
 			rows[index].ProviderCapabilityRevision != assets[index].ProviderCapabilityRevision ||
 			rows[index].ArtifactPlaintextSize <= 0 || rows[index].ArtifactPlaintextDigest == "" {
@@ -441,6 +445,10 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryEligibi
 	if adapter.runtime.malwareEvidence == nil {
 		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityUnavailable()
 	}
+	observedPipeline, observedBundle, err := adapter.runtime.currentMalwareIdentity(ctx)
+	if err != nil || observedPipeline == "" || observedBundle == "" {
+		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
 
 	states := make([]capabilityspec.ScanState, len(snapshot.items))
 	assets := make([]content.AuthorizedAsset, len(snapshot.items))
@@ -473,11 +481,11 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryEligibi
 		)
 		return captureErr
 	})
-	if err != nil || len(rows) != len(assets) {
+	if err != nil || len(rows) != len(assets) || bundleFingerprint != observedBundle {
 		return recovery.RecoveryEligibilitySecurityObservation{}, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
 	for index := range rows {
-		if rows[index].SourceFingerprint != assets[index].SourceFingerprint ||
+		if rows[index].PipelineFingerprint != observedPipeline || rows[index].SourceFingerprint != assets[index].SourceFingerprint ||
 			rows[index].EntryFingerprint != assets[index].EntryFingerprint ||
 			rows[index].ProviderCapabilityRevision != assets[index].ProviderCapabilityRevision ||
 			rows[index].ArtifactPlaintextSize <= 0 || rows[index].ArtifactPlaintextDigest == "" {
@@ -635,15 +643,8 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) loadManagedRecoveryEli
 	if !ok {
 		return nil, "", managedRecoveryEligibilityUnavailable()
 	}
-	publication, err := adapter.runtime.activePublicationIdentityTx(
-		ctx, tx, profile.Capability, profile.OutputProfile,
-	)
-	if err != nil || publication.PipelineFingerprint == "" ||
-		publication.SecurityPolicyRevision != processingSecurityPolicyRevision {
-		return nil, "", managedRecoveryEligibilityDependencyError(ctx, err)
-	}
-	bundleFingerprint, err := adapter.runtime.activeProcessingFingerprintTx(ctx, tx, lock)
-	if err != nil || bundleFingerprint == "" {
+	pipeline, bundleFingerprint, err := adapter.runtime.malwarePublicationIdentityTx(ctx, tx)
+	if err != nil || pipeline == "" || bundleFingerprint == "" {
 		return nil, "", managedRecoveryEligibilityDependencyError(ctx, err)
 	}
 	rows := make([]managedRecoveryEligibilitySecurityEvidenceRow, 0, len(items))
@@ -673,7 +674,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) loadManagedRecoveryEli
 				AND jobs.current_attempt_id = artifact_sets.attempt_id
 				AND attempts.state = ? AND attempts.is_current = ? AND attempts.finished_at IS NOT NULL`,
 				item.RecoveryPointID, item.CatalogGenerationID, item.EntryID,
-				profile.Capability, profile.CapabilitySchema, publication.PipelineFingerprint,
+				profile.Capability, profile.CapabilitySchema, pipeline,
 				profile.OutputProfile, processingSecurityPolicyRevision,
 				processing.ProcessingSucceeded, false, "succeeded", false).
 			Where(`artifact_sets.recovery_point_id = ? AND artifact_sets.catalog_generation_id = ?
@@ -698,7 +699,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) loadManagedRecoveryEli
 		if err := query.Find(&current).Error; err != nil {
 			return nil, "", err
 		}
-		if len(current) != 1 || current[0].PipelineFingerprint != publication.PipelineFingerprint ||
+		if len(current) != 1 || current[0].PipelineFingerprint != pipeline ||
 			current[0].ArtifactPlaintextSize <= 0 || current[0].ArtifactPlaintextDigest == "" {
 			return nil, "", managedRecoveryEligibilityUnavailable()
 		}
@@ -711,6 +712,10 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) loadManagedRecoveryEli
 		row.PlanSourceFingerprint = item.SourceFingerprint
 		row.RelativePathDigest = item.RelativePathDigest
 		rows = append(rows, row)
+	}
+	currentPipeline, currentBundle, err := adapter.runtime.malwarePublicationIdentityTx(ctx, tx)
+	if err != nil || currentPipeline != pipeline || currentBundle != bundleFingerprint {
+		return nil, "", managedRecoveryEligibilityDependencyError(ctx, err)
 	}
 	return rows, bundleFingerprint, nil
 }

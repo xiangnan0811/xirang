@@ -1321,19 +1321,20 @@ func packageVersion(inventory toolchainInventory, name string) string {
 type executableResolver func(ExecutableID) (string, error)
 
 type SandboxExecution struct {
-	Executable       string
-	Profile          ToolArgProfile
-	Args             []string
-	Workspace        string
-	InputMode        ToolInputMode
-	BundledWorkspace bool
-	InputPath        string
-	OutputDir        string
-	HomeDir          string
-	CPUTime          time.Duration
-	MaxMemoryBytes   int64
-	MaxFileBytes     int64
-	MaxProcesses     int
+	Executable            string
+	Profile               ToolArgProfile
+	Args                  []string
+	Workspace             string
+	InputMode             ToolInputMode
+	BundledWorkspace      bool
+	DefinitionFingerprint string
+	InputPath             string
+	OutputDir             string
+	HomeDir               string
+	CPUTime               time.Duration
+	MaxMemoryBytes        int64
+	MaxFileBytes          int64
+	MaxProcesses          int
 }
 
 func ExecuteSandbox(request SandboxExecution) error {
@@ -1355,6 +1356,26 @@ func validateSandboxExecution(value SandboxExecution) error {
 		return ErrInvalidInvocation
 	}
 	if value.BundledWorkspace && filepath.Dir(value.Workspace) != bundledWorkspaceRoot {
+		return ErrInvalidInvocation
+	}
+	if value.BundledWorkspace && value.Profile == ArgsClamScan {
+		directory, err := DefinitionDirectory(value.DefinitionFingerprint)
+		if err != nil {
+			return ErrInvalidInvocation
+		}
+		databases := 0
+		for _, argument := range value.Args {
+			if strings.HasPrefix(argument, "--database=") {
+				databases++
+				if argument != "--database="+directory {
+					return ErrInvalidInvocation
+				}
+			}
+		}
+		if databases != 1 {
+			return ErrInvalidInvocation
+		}
+	} else if value.DefinitionFingerprint != "" {
 		return ErrInvalidInvocation
 	}
 	if value.Executable == "/usr/bin/python3.12" && (!value.BundledWorkspace || value.Profile != ArgsOfficePDF ||

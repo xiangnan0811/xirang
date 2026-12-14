@@ -164,7 +164,20 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("构建备份资产运行时失败")
 	}
+	definitionMode := bundledDefinitionsActive
+	if !bundled.enabled {
+		definitionMode = bundledDefinitionsIndependent
+	} else if bundled.file == nil {
+		definitionMode = bundledDefinitionsUnavailable
+	}
+	bundled.observeDefinitions(hubCtx, alertDispatcher, assetRuntime.ProcessingConfig, definitionMode)
 	if bundled.enabled && bundled.file != nil {
+		assetRuntime.SetBundledDefinitionsEnabledHook(func(enabled bool) {
+			bundled.setEnabled(enabled)
+			if enabled {
+				bundled.ack(assetRuntime.BundledDefinitionFingerprint())
+			}
+		})
 		assetRuntime.SetBundledWorkerStarter(func(config backupasset.ProcessingConfig, protocol *processing.WorkerProtocolService) {
 			bundled.start(hubCtx, assetRuntime, config, protocol)
 		})

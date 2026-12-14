@@ -19,6 +19,7 @@ import (
 	"xirang/backend/internal/backupasset/catalog"
 	"xirang/backend/internal/backupasset/content"
 	"xirang/backend/internal/backupasset/processing"
+	"xirang/backend/internal/backupasset/processing/capabilities"
 	"xirang/backend/internal/backupasset/processing/capabilityspec"
 	processingupdater "xirang/backend/internal/backupasset/processing/updater"
 	"xirang/backend/internal/backupasset/search"
@@ -87,6 +88,7 @@ func TestBundledProcessingRegistryAndRecoveryUseImageEvidence(t *testing.T) {
 		t.Fatal("bundled registry missing malware pipeline")
 	}
 	now := time.Now().UTC()
+	registerBundledRuntimeTestSnapshot(t, managed, fingerprint, now)
 	asset := content.AuthorizedAsset{
 		Ref:                 backupasset.AssetRef{RecoveryPointID: strings.Repeat("1", 32), EntryID: strings.Repeat("2", 64)},
 		CatalogGenerationID: strings.Repeat("3", 32), Provider: backupasset.ProviderRsync,
@@ -131,6 +133,11 @@ func TestBundledScannerRequiresCurrentRegisteredCapability(t *testing.T) {
 	if !ok {
 		t.Fatal("scanner pipeline unavailable")
 	}
+	set := capabilities.DefinitionSet{Fingerprint: fingerprint, DailyVersion: 1, BuiltAt: time.Now().Add(-time.Hour)}
+	runtime.bundledDefinition.Store(&bundledDefinitionSnapshot{set: set, registry: registry})
+	runtime.readBundledDefinitions = func() (capabilities.DefinitionStatus, error) {
+		return capabilities.DefinitionStatus{Active: set}, nil
+	}
 	result := processing.HandshakeResult{TrustState: "active", HealthState: "ready"}
 	request := processing.HandshakeRequest{BackgroundSlots: 1}
 	runtime.bundledRegistered(request, result)
@@ -155,6 +162,259 @@ func TestBundledScannerRequiresCurrentRegisteredCapability(t *testing.T) {
 	runtime.bundledClosed()
 	if runtime.bundledScannerAvailable() {
 		t.Fatal("closed session retained scanner authority")
+	}
+}
+
+func registerBundledRuntimeTestSnapshot(t *testing.T, runtime *managedProcessingRuntime, fingerprint string, builtAt time.Time) *bundledDefinitionSnapshot {
+	t.Helper()
+	bundles := processing.BundledCapabilityBundles(runtime.bundledProcessingFingerprint, fingerprint)
+	registry, err := processing.NewProductionCapabilityRegistryWithBundles(bundles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := processing.NewProductionWorkerCapabilitySetWithBundles(bundles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := processing.HandshakeRequest{SchemaVersion: 1, ProtocolVersion: processing.WorkerProtocolVersion,
+		InstanceID: strings.Repeat("a", 32), IdentityRevision: 1, InteractiveSlots: 1, Capabilities: set.Advertisements()}
+	identity := processing.WorkerTransportIdentity{Kind: processing.WorkerTransportLocal, Fingerprint: strings.Repeat("b", 64)}
+	result, err := runtime.WorkerProtocol().HandshakeBundled(context.Background(), identity, request, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &bundledDefinitionSnapshot{set: capabilities.DefinitionSet{Fingerprint: fingerprint, DailyVersion: 1, BuiltAt: builtAt}, registry: registry, workerID: result.WorkerID, instanceID: request.InstanceID}
+	runtime.bundledDefinition.Store(snapshot)
+	runtime.readBundledDefinitions = func() (capabilities.DefinitionStatus, error) {
+		return capabilities.DefinitionStatus{Active: snapshot.set}, nil
+	}
+	runtime.bundledScanner.Store(true)
+	return snapshot
+}
+
+func TestBundledPublicationRejectsExpiredAndReplacedDefinitions(t *testing.T) {
+	db := openProcessingRuntimeTestDB(t)
+	foundation := processingRuntimeFoundation(t, db, filepath.Join(t.TempDir(), "derived"), true, false)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	seed := strings.Repeat("a", 64)
+	managed, err := newProcessingRuntime(processingRuntimeDependencies{DB: db, Foundation: foundation,
+		Keyring: backupasset.NewKeyring(db, func() time.Time { return now }), Lease: processingRuntimeLease(t, db),
+		Source: processingRuntimeSourceFake{}, Authorize: processingRuntimeAssetAuthorizerFake{},
+		ValidateRoot: processingRuntimeRootValidator, RevalidateSource: processingRuntimeSourceRevalidatorFake{},
+		Projection: processingRuntimeProjectionFake{}, BundledProcessingFingerprint: seed, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := managed.Startup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	old := registerBundledRuntimeTestSnapshot(t, managed, seed, now.Add(-7*24*time.Hour+time.Second))
+	check := func(want string) error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			pipeline, bundle, err := managed.malwarePublicationIdentityTx(context.Background(), tx)
+			if err != nil {
+				return err
+			}
+			if pipeline == "" || bundle != want {
+				return fmt.Errorf("pipeline=%q bundle=%q", pipeline, bundle)
+			}
+			return nil
+		})
+	}
+	if err := check(seed); err != nil {
+		t.Fatalf("fresh generation: %v", err)
+	}
+	now = now.Add(time.Second)
+	if err := check(seed); err == nil {
+		t.Fatal("accepted a definition set at the seven-day boundary")
+	}
+	updated := strings.Repeat("c", 64)
+	next := registerBundledRuntimeTestSnapshot(t, managed, updated, now)
+	old.set.BuiltAt = now
+	managed.bundledDefinition.Store(old)
+	managed.readBundledDefinitions = func() (capabilities.DefinitionStatus, error) {
+		return capabilities.DefinitionStatus{Active: old.set}, nil
+	}
+	if err := check(seed); err == nil {
+		t.Fatal("accepted the old generation after capability replacement")
+	}
+	managed.bundledDefinition.Store(next)
+	managed.readBundledDefinitions = func() (capabilities.DefinitionStatus, error) {
+		return capabilities.DefinitionStatus{Active: next.set}, nil
+	}
+	if err := check(updated); err != nil {
+		t.Fatalf("fresh replacement did not restore authorization: %v", err)
+	}
+}
+
+func TestBundledHandshakeRetriesDefinitionChangesAndExpiry(t *testing.T) {
+	db := openProcessingRuntimeTestDB(t)
+	foundation := processingRuntimeFoundation(t, db, filepath.Join(t.TempDir(), "derived"), true, false)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	seed, candidate := strings.Repeat("a", 64), strings.Repeat("c", 64)
+	managed, err := newProcessingRuntime(processingRuntimeDependencies{DB: db, Foundation: foundation,
+		Keyring: backupasset.NewKeyring(db, func() time.Time { return now }), Lease: processingRuntimeLease(t, db),
+		Source: processingRuntimeSourceFake{}, Authorize: processingRuntimeAssetAuthorizerFake{},
+		ValidateRoot: processingRuntimeRootValidator, RevalidateSource: processingRuntimeSourceRevalidatorFake{},
+		Projection: processingRuntimeProjectionFake{}, BundledProcessingFingerprint: seed, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := managed.Startup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	old := registerBundledRuntimeTestSnapshot(t, managed, seed, now.Add(-7*24*time.Hour+time.Second))
+	old.verified = true
+	status := capabilities.DefinitionStatus{Active: old.set}
+	managed.readBundledDefinitions = func() (capabilities.DefinitionStatus, error) { return status, nil }
+	workerSet, err := processing.NewProductionWorkerCapabilitySetWithBundles(processing.BundledCapabilityBundles(seed, seed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := processing.HandshakeRequest{SchemaVersion: 1, ProtocolVersion: processing.WorkerProtocolVersion,
+		InstanceID: old.instanceID, IdentityRevision: 1, InteractiveSlots: 1, Capabilities: workerSet.Advertisements()}
+	identity := processing.WorkerTransportIdentity{Kind: processing.WorkerTransportLocal, Fingerprint: strings.Repeat("b", 64)}
+
+	// Worker selected A before the supervisor published B.
+	status.Candidate = capabilities.DefinitionSet{Fingerprint: candidate, DailyVersion: 2, BuiltAt: now}
+	if _, err := managed.bundledHandshake(context.Background(), identity, request); !errors.Is(err, processing.ErrProtocolUnavailable) {
+		t.Fatalf("generation race must be retryable: %v", err)
+	}
+	if managed.bundledDefinition.Load() != old {
+		t.Fatal("rejected generation race changed the registered snapshot")
+	}
+	unsupported := request
+	unsupported.Capabilities = append([]processing.CapabilityAdvertisement(nil), request.Capabilities...)
+	unsupported.Capabilities[0].Capability = "unrecognized.capability"
+	if _, err := managed.bundledHandshake(context.Background(), identity, unsupported); !errors.Is(err, processing.ErrProtocolCapabilityUnsupported) {
+		t.Fatalf("unrelated unsupported capability was treated as a generation race: %v", err)
+	}
+	// A revoked candidate lets the same instance register the still-current A.
+	status.Candidate = capabilities.DefinitionSet{}
+	result, err := managed.bundledHandshake(context.Background(), identity, request)
+	if err != nil || result.WorkerID != old.workerID {
+		t.Fatalf("same-instance retry failed: %+v, %v", result, err)
+	}
+
+	// Crossing the age boundary between selection and registration is retryable.
+	now = now.Add(time.Second)
+	if _, err := managed.bundledHandshake(context.Background(), identity, request); !errors.Is(err, processing.ErrProtocolUnavailable) {
+		t.Fatalf("expiry race must be retryable: %v", err)
+	}
+	incompatible := request
+	incompatible.ProtocolVersion++
+	if _, err := managed.bundledHandshake(context.Background(), identity, incompatible); !errors.Is(err, processing.ErrProtocolIncompatible) {
+		t.Fatalf("incompatible protocol was not terminal: %v", err)
+	}
+	request.Capabilities = append([]processing.CapabilityAdvertisement(nil), request.Capabilities...)
+	filtered := request.Capabilities[:0]
+	for _, advertisement := range request.Capabilities {
+		if advertisement.Capability != capabilityspec.CapabilityMalwareScan {
+			filtered = append(filtered, advertisement)
+		}
+	}
+	request.Capabilities = filtered
+	result, err = managed.bundledHandshake(context.Background(), identity, request)
+	if err != nil || result.WorkerID != old.workerID || result.CapabilityCount == 0 {
+		t.Fatalf("expired definitions blocked other capabilities: %+v, %v", result, err)
+	}
+}
+
+func TestBundledSameFingerprintRepairRequiresNewVerifiedHandshake(t *testing.T) {
+	db := openProcessingRuntimeTestDB(t)
+	foundation := processingRuntimeFoundation(t, db, filepath.Join(t.TempDir(), "derived"), true, false)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	seed, active := strings.Repeat("a", 64), strings.Repeat("c", 64)
+	managed, err := newProcessingRuntime(processingRuntimeDependencies{DB: db, Foundation: foundation,
+		Keyring: backupasset.NewKeyring(db, func() time.Time { return now }), Lease: processingRuntimeLease(t, db),
+		Source: processingRuntimeSourceFake{}, Authorize: processingRuntimeAssetAuthorizerFake{},
+		ValidateRoot: processingRuntimeRootValidator, RevalidateSource: processingRuntimeSourceRevalidatorFake{},
+		Projection: processingRuntimeProjectionFake{}, BundledProcessingFingerprint: seed, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := managed.Startup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	old := registerBundledRuntimeTestSnapshot(t, managed, active, now.Add(-time.Hour))
+	old.verified = true
+	managed.setBundledPull(true)
+	status := capabilities.DefinitionStatus{Active: old.set, Candidate: old.set, ActiveInvalid: true}
+	managed.readBundledDefinitions = func() (capabilities.DefinitionStatus, error) { return status, nil }
+	owner := &Runtime{processingManager: managed}
+	if owner.BundledDefinitionFingerprint() != "" || managed.bundledScannerAvailable() {
+		t.Fatal("previous registration acknowledged or authorized an unverified repair")
+	}
+	workerSet, err := processing.NewProductionWorkerCapabilitySetWithBundles(processing.BundledCapabilityBundles(seed, active))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := processing.HandshakeRequest{SchemaVersion: 1, ProtocolVersion: processing.WorkerProtocolVersion,
+		InstanceID: old.instanceID, IdentityRevision: 1, InteractiveSlots: 1, Capabilities: workerSet.Advertisements()}
+	identity := processing.WorkerTransportIdentity{Kind: processing.WorkerTransportLocal, Fingerprint: strings.Repeat("b", 64)}
+	verifyCalls := 0
+	verifyErr := errors.New("invalid repair")
+	managed.verifyBundledDefinitions = func(set capabilities.DefinitionSet, root string) error {
+		verifyCalls++
+		if set.Fingerprint != active || root != seed {
+			t.Fatalf("unexpected verification identity: %+v, %q", set, root)
+		}
+		return verifyErr
+	}
+	if _, err := managed.bundledHandshake(context.Background(), identity, request); !errors.Is(err, verifyErr) || verifyCalls != 1 {
+		t.Fatalf("damaged repair bypassed full verification: calls=%d, err=%v", verifyCalls, err)
+	}
+	verifyErr = nil
+	result, err := managed.bundledHandshake(context.Background(), identity, request)
+	if err != nil || verifyCalls != 2 || result.WorkerID != old.workerID {
+		t.Fatalf("verified repair handshake: result=%+v calls=%d err=%v", result, verifyCalls, err)
+	}
+	managed.bundledRegistered(request, result)
+	if owner.BundledDefinitionFingerprint() != active || owner.BundledWorkerConfirmed() == nil || owner.BundledWorkerCanPull() {
+		t.Fatal("repair was not acknowledged while awaiting supervisor confirmation")
+	}
+	status.Candidate = capabilities.DefinitionSet{}
+	status.ActiveInvalid = false
+	if owner.BundledWorkerConfirmed() != nil || !owner.BundledWorkerCanPull() || !managed.bundledScannerAvailable() {
+		t.Fatal("confirmed same-fingerprint repair did not restore scanner")
+	}
+}
+
+func TestBundledScannerRequiresSupervisorConfirmation(t *testing.T) {
+	seed, candidate := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	now := time.Now().UTC()
+	registry, err := processing.NewProductionCapabilityRegistryWithBundles(processing.BundledCapabilityBundles(seed, candidate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := capabilities.DefinitionSet{Fingerprint: candidate, DailyVersion: 1, BuiltAt: now}
+	status := capabilities.DefinitionStatus{Active: capabilities.DefinitionSet{Fingerprint: seed}, Candidate: set}
+	manager := &managedProcessingRuntime{bundledProcessingFingerprint: seed, now: func() time.Time { return now },
+		readBundledDefinitions: func() (capabilities.DefinitionStatus, error) { return status, nil }}
+	manager.bundledDefinition.Store(&bundledDefinitionSnapshot{set: set, registry: registry, malwareAdvertised: true, candidate: true})
+	manager.bundledScanner.Store(true)
+	manager.bundledPull.Store(true)
+	owner := &Runtime{processingManager: manager}
+	if owner.BundledWorkerCanPull() || owner.BundledWorkerConfirmed() == nil || owner.BundledDefinitionFingerprint() != candidate {
+		t.Fatal("unconfirmed candidate was admitted or could not be acknowledged")
+	}
+	status.Active = set
+	status.Candidate = capabilities.DefinitionSet{}
+	if !owner.BundledWorkerCanPull() || owner.BundledWorkerConfirmed() != nil {
+		t.Fatal("confirmed candidate was not admitted")
+	}
+	status.ActiveInvalid = true
+	if owner.BundledWorkerCanPull() || owner.BundledWorkerConfirmed() == nil {
+		t.Fatal("invalid active generation was admitted")
+	}
+	manager.bundledDefinition.Store(&bundledDefinitionSnapshot{set: set, registry: registry})
+	if !owner.BundledWorkerCanPull() || owner.BundledWorkerConfirmed() != nil {
+		t.Fatal("unavailable malware blocked other capabilities")
+	}
+	manager.setBundledPull(false)
+	manager.setBundledPull(true)
+	if owner.BundledWorkerCanPull() || owner.BundledWorkerConfirmed() == nil || owner.BundledDefinitionFingerprint() != "" {
+		t.Fatal("feature reenable reused an invalidated registration")
 	}
 }
 

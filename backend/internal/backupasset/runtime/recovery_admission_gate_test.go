@@ -239,6 +239,54 @@ func TestRecoveryRegistrationDuringScanRequiresAnotherPass(t *testing.T) {
 	}
 }
 
+func TestRecoverySecurityChangesReconcileExpiryAndRecovery(t *testing.T) {
+	changes := make(chan struct{}, 1)
+	results := make(chan bool, 4)
+	var scanner atomic.Bool
+	scanner.Store(true)
+	owner, err := newManagedRecoveryReconciliationOwner(managedRecoveryReconciliationOwnerDependencies{
+		Reconciler: &managedRecoveryDowngradeReconcilerFake{result: recovery.RecoveryReconciliationResult{
+			State: recovery.RecoveryReconciliationClear, Complete: true, AdmissionReady: true,
+		}},
+		Generation: "generation", Cadence: time.Hour, SecurityChanges: changes,
+		SecurityReady:   func(context.Context) bool { return scanner.Load() },
+		Record:          func(recovery.RecoveryReconciliationState) {},
+		RecordAdmission: func(_ context.Context, ready bool) { results <- ready && scanner.Load() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { owner.Run(ctx); close(done) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("reconciler did not join")
+		}
+	}()
+	check := func(want bool) {
+		t.Helper()
+		select {
+		case got := <-results:
+			if got != want {
+				t.Fatalf("readiness=%t, want %t", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing reconciliation after security change")
+		}
+	}
+	check(true)
+	scanner.Store(false)
+	changes <- struct{}{}
+	check(false)
+	scanner.Store(true)
+	changes <- struct{}{}
+	check(true)
+}
+
 type recoveryAdmissionTestTimer struct {
 	ticks chan time.Time
 	reset chan struct{}

@@ -74,6 +74,7 @@ func TestRunnerAnonymousInputRejectsTerminalSourceError(t *testing.T) {
 		WorkspaceRoot: root, StdoutLimit: 1024, StderrLimit: 1024,
 		GracePeriod: time.Second, inputStorage: runnerInputAnonymous,
 	}, func(ExecutableID) (string, error) { resolved = true; return "/bin/false", nil })
+	runner.definition = DefinitionSet{Fingerprint: strings.Repeat("a", 64), DailyVersion: 1, BuiltAt: time.Now().Add(-time.Hour)}
 	invocation := ToolInvocation{
 		ExecutableID: ExecutableClamScan, ArgProfile: ArgsClamScan, InputMode: ToolInputPath,
 		OutputSpec: ClosedOutputSpec{MaximumFiles: 1, AllowedNames: []string{"metadata.json"}},

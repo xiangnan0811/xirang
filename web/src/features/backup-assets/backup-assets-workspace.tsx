@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArchiveRestore, FolderTree, Gauge, History } from "lucide-react";
+import { ArchiveRestore, FolderTree, History } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
@@ -44,6 +44,7 @@ import type { BackupAssetsOverlaySection } from "./use-backup-assets-state";
 import { AssetPreview } from "./asset-preview";
 import { BackupFileSplitPane } from "./backup-file-split-pane";
 import { ComposedSourcePicker } from "./composed-source-picker";
+import { ProcessingCoverageDialog } from "./processing-coverage-dialog";
 import {
   assetRefKey,
   createBackupAssetsRestorationRegistry,
@@ -52,11 +53,6 @@ import {
   type BackupAssetsRestorationRegistry,
 } from "./backup-assets-state";
 
-const LazyProcessingCoveragePanel = lazy(() =>
-  import("./processing-coverage-panel").then((module) => ({
-    default: module.ProcessingCoveragePanel,
-  }))
-);
 const LazyExportJobPanel = lazy(() =>
   import("./export-job-panel").then((module) => ({
     default: module.ExportJobPanel,
@@ -761,7 +757,10 @@ export function BackupAssetsWorkspace({
           {processingRuntime?.token && processingRuntime.role === "admin" ? (
             <>
               <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-border" />
-              <ProcessingCoverageDialog runtime={processingRuntime} />
+              <ProcessingCoverageDialog
+                runtime={processingRuntime}
+                className="touch-target min-h-11 shrink-0 lg:min-h-8"
+              />
             </>
           ) : null}
           {pointHistoryHref !== null ? (
@@ -961,36 +960,6 @@ export function BackupAssetsWorkspace({
         </Dialog>
       ) : null}
     </>
-  );
-}
-
-function ProcessingCoverageDialog({ runtime }: { runtime: BackupAssetsProcessingRuntime }) {
-  const { t } = useTranslation();
-  const title = t("backupAssets.adminProcessing.title");
-  return (
-    <Dialog>
-      <DialogTrigger asChild>
-        <Button type="button" variant="ghost" size="sm" className="touch-target min-h-11 shrink-0 lg:min-h-8">
-          <Gauge className="size-4" aria-hidden />
-          {title}
-        </Button>
-      </DialogTrigger>
-      <DialogContent size="lg" aria-label={title} aria-describedby={undefined}>
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          <DialogCloseButton aria-label={title} />
-        </DialogHeader>
-        <DialogBody className="max-h-[75dvh] overflow-y-auto p-0">
-          <Suspense fallback={<LoadingState title={t("backupAssets.adminProcessing.loading")} rows={7} />}>
-            <LazyProcessingCoveragePanel
-              token={runtime.token}
-              role={runtime.role}
-              ensureStepUpProof={runtime.ensureStepUpProof}
-            />
-          </Suspense>
-        </DialogBody>
-      </DialogContent>
-    </Dialog>
   );
 }
 

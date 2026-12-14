@@ -15,6 +15,7 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/content"
 	"xirang/backend/internal/backupasset/processing"
+	"xirang/backend/internal/backupasset/processing/capabilities"
 	"xirang/backend/internal/backupasset/processing/capabilityspec"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/recovery"
@@ -316,6 +317,25 @@ func TestManagedRecoveryEligibilitySecurityAdapterAggregatesEveryPlanItemAndReva
 	if reader.calls != readsBeforeRevalidation {
 		t.Fatalf("tx revalidation performed external artifact reads: before=%d after=%d", readsBeforeRevalidation, reader.calls)
 	}
+	reader.onRead = func() {
+		reader.onRead = nil
+		if err := db.Model(&model.BackupAssetUpdaterMetadata{}).Where("state = ?", "active").
+			Update("bundle_fingerprint", strings.Repeat("f", 64)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := adapter.ObserveRecoveryEligibilitySecurity(context.Background(), binding); !errors.Is(err, backupasset.ErrCapabilityUnavailable) {
+		t.Fatalf("security observation during signature change error=%v", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return adapter.RevalidateRecoveryEligibilitySecurityTx(context.Background(), tx, binding, observed)
+	}); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("old security observation after signature change error=%v", err)
+	}
+	if err := db.Model(&model.BackupAssetUpdaterMetadata{}).Where("state = ?", "active").
+		Update("bundle_fingerprint", bundleFingerprint).Error; err != nil {
+		t.Fatal(err)
+	}
 	runtime.bundledProcessingFingerprint = bundleFingerprint
 	if _, err := adapter.ObserveRecoveryEligibilitySecurity(context.Background(), binding); !errors.Is(err, backupasset.ErrCapabilityUnavailable) {
 		t.Fatalf("offline scanner observation error=%v", err)
@@ -325,11 +345,50 @@ func TestManagedRecoveryEligibilitySecurityAdapterAggregatesEveryPlanItemAndReva
 	}); !errors.Is(err, backupasset.ErrConflict) {
 		t.Fatalf("offline scanner revalidation error=%v", err)
 	}
-	runtime.bundledScanner.Store(true)
-	if err := db.Transaction(func(tx *gorm.DB) error {
-		return adapter.RevalidateRecoveryEligibilitySecurityTx(context.Background(), tx, binding, observed)
-	}); err != nil {
+	seedRecoveryBundledSnapshot(t, runtime, bundleFingerprint, now)
+	profile, _ := capabilityspec.Lookup(capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1, false)
+	workerCapability := model.BackupAssetWorkerCapability{
+		ID: strings.Repeat("f", 32), WorkerID: strings.Repeat("a", 32),
+		Capability: profile.Capability, CapabilitySchema: profile.CapabilitySchema,
+		PipelineFingerprint: pipeline, OutputProfile: profile.OutputProfile,
+		InputModes: "stat,sequential,range", LimitsCanonical: []byte(`{"schema_version":1}`),
+		AdvertisementDigest: strings.Repeat("d", 64), HealthState: "ready", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(&workerCapability).Error; err != nil {
+		t.Fatal(err)
+	}
+	validate := func() error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			return adapter.RevalidateRecoveryEligibilitySecurityTx(context.Background(), tx, binding, observed)
+		})
+	}
+	if err := validate(); err != nil {
 		t.Fatalf("restored scanner revalidation: %v", err)
+	}
+	originalNow := now
+	now = now.Add(7*24*time.Hour - time.Hour - time.Nanosecond)
+	if err := validate(); err != nil {
+		t.Fatalf("scanner rejected evidence before expiry: %v", err)
+	}
+	now = now.Add(time.Nanosecond)
+	if err := validate(); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("expired scanner accepted old evidence: %v", err)
+	}
+	now = originalNow
+	if err := validate(); err != nil {
+		t.Fatalf("fresh scanner failed to restore revalidation: %v", err)
+	}
+	newBundle := strings.Repeat("e", 64)
+	seedRecoveryBundledSnapshot(t, runtime, newBundle, now)
+	newPipeline, _, err := runtime.currentMalwareIdentity(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&workerCapability).Update("pipeline_fingerprint", newPipeline).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := validate(); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("new scanner accepted old evidence: %v", err)
 	}
 	runtime.bundledProcessingFingerprint = ""
 
@@ -699,6 +758,23 @@ func seedManagedRecoveryEligibilitySecurityEvidence(
 	}
 }
 
+func seedRecoveryBundledSnapshot(t *testing.T, runtime *managedProcessingRuntime, fingerprint string, now time.Time) {
+	t.Helper()
+	registry, err := processing.NewProductionCapabilityRegistryWithBundles(processing.BundledCapabilityBundles(fingerprint, fingerprint))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &bundledDefinitionSnapshot{
+		set:      capabilities.DefinitionSet{Fingerprint: fingerprint, DailyVersion: 1, BuiltAt: now.Add(-time.Hour)},
+		registry: registry, workerID: strings.Repeat("a", 32), instanceID: strings.Repeat("b", 32),
+	}
+	runtime.readBundledDefinitions = func() (capabilities.DefinitionStatus, error) {
+		return capabilities.DefinitionStatus{Active: snapshot.set}, nil
+	}
+	runtime.bundledDefinition.Store(snapshot)
+	runtime.bundledScanner.Store(true)
+}
+
 type managedRecoveryEligibilitySecurityAuthorizerFake struct {
 	assets map[backupasset.AssetRef]content.AuthorizedAsset
 	err    error
@@ -723,6 +799,7 @@ func (fake managedRecoveryEligibilitySecurityAuthorizerFake) Authorize(
 type managedRecoveryEligibilitySecurityReaderFake struct {
 	payloads map[string][]byte
 	calls    int
+	onRead   func()
 }
 
 func (fake *managedRecoveryEligibilitySecurityReaderFake) ReadAuthorized(
@@ -736,6 +813,9 @@ func (fake *managedRecoveryEligibilitySecurityReaderFake) ReadAuthorized(
 		return backupasset.ErrNotFound
 	}
 	_, err := destination.Write(payload)
+	if fake.onRead != nil {
+		fake.onRead()
+	}
 	return err
 }
 

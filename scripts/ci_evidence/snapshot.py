@@ -51,6 +51,21 @@ def inventory(raw):
     return result
 
 
+def verify_job_inventory(workflow, source_jobs, metadata_jobs):
+    from .source import JOB_NAMES, validate_metadata_scanner, workflow_has_scanner
+    scanner_required = workflow_has_scanner(workflow)
+    expected = JOB_NAMES | ({'Scanner Definitions'} if scanner_required else set())
+    require({job['name'] for job in source_jobs} == expected and len(source_jobs) == len(expected),
+            'unexpected terminal source job inventory')
+    if scanner_required:
+        scanner = one([job for job in source_jobs if job['name'] == 'Scanner Definitions'], 'source scanner job missing')
+        if scanner['status'] == 'completed' and scanner['conclusion'] == 'success':
+            for step_name in ('Checkout', 'Select signed scanner definitions'):
+                step = one([step for step in scanner['steps'] if step['name'] == step_name], 'source scanner step missing')
+                require(step['status'] == 'completed' and step['conclusion'] == 'success', 'source scanner step unsuccessful')
+    validate_metadata_scanner(workflow, metadata_jobs)
+
+
 def verify_snapshot(context, directory, classifier, *, predecessor=None):
     """Verify one captured observation without network access or mutations."""
     from pathlib import Path
@@ -119,7 +134,8 @@ def verify_snapshot(context, directory, classifier, *, predecessor=None):
         joblist = pages(f'jobs-{rid}-{attempt}.json', f'actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100', 'jobs')
         require(all(j['run_id'] == rid and j['run_attempt'] == attempt and j['head_sha'] == head for j in joblist), 'job identity mismatch')
         jobs[rid] = joblist
-    require(mode == 'pending' or len(jobs[sr]) == 15, 'unexpected terminal source job inventory')
+    if mode != 'pending':
+        verify_job_inventory(raw, jobs[sr], jobs[mr])
     require(all(len({j['name'] for j in jobs[rid]}) == len(jobs[rid]) for rid in (sr, mr, tr)), 'duplicate attempt job name')
     pages(f'artifacts-{tr}.json', f'actions/runs/{tr}/artifacts?per_page=100', 'artifacts')
     head_checks = pages(f'checks-{head}.json', f'commits/{head}/check-runs?filter=all&per_page=100', 'check_runs')

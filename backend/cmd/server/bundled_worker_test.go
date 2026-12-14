@@ -1,19 +1,28 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 
+	"xirang/backend/internal/alerting"
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/processing"
+	"xirang/backend/internal/backupasset/processing/capabilities"
+	"xirang/backend/internal/model"
 )
 
 // With no inherited socket, Core can already have an unrelated file at fd 3
@@ -51,6 +60,117 @@ func TestBundledWorkerUnavailableKeepsOtherFDs(t *testing.T) {
 	}
 	if string(payload) != "open" {
 		t.Fatalf("fd 3 unavailable after Worker startup: %q", payload)
+	}
+}
+
+func TestBundledDefinitionAlertsSurviveCoreRestartAndDisconnect(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "alerts.db")+"?_busy_timeout=5000&_txlock=immediate&_loc=UTC"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+	if err := db.AutoMigrate(&model.Alert{}, &model.AlertDelivery{}, &model.Integration{}, &model.Node{}, &model.Silence{}, &model.AlertEscalationEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	dispatcher := alerting.NewDispatcher(db, nil, nil)
+	now := time.Now()
+	expired := capabilities.DefinitionStatus{Active: capabilities.DefinitionSet{Fingerprint: strings.Repeat("a", 64), DailyVersion: 1, BuiltAt: now.Add(-8 * 24 * time.Hour)}}
+	loadEnabled := func() (backupasset.ProcessingConfig, error) { return backupasset.ProcessingConfig{Enabled: true}, nil }
+	readExpired := func() (capabilities.DefinitionStatus, error) { return expired, nil }
+	reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadEnabled, readExpired, bundledDefinitionsActive)
+	var original model.Alert
+	if err := db.Where("error_code = ?", "XR-CLAMAV-DEFINITIONS-STALE").First(&original).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&original).Update("status", "acked").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.AlertDelivery{AlertID: original.ID, IntegrationID: 1, Status: model.AlertDeliveryStatusSent, SentAt: &now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	assertPreserved := func() {
+		t.Helper()
+		var rows []model.Alert
+		if err := db.Find(&rows).Error; err != nil {
+			t.Fatal(err)
+		}
+		var deliveries []model.AlertDelivery
+		if err := db.Find(&deliveries).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || rows[0].ID != original.ID || rows[0].Status != "acked" || len(deliveries) != 1 || deliveries[0].Status != model.AlertDeliveryStatusSent {
+			t.Fatalf("alert or delivery changed: alerts=%+v deliveries=%+v", rows, deliveries)
+		}
+	}
+	for range 2 {
+		dispatcher = alerting.NewDispatcher(db, nil, nil)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		startup := &bundledWorkerStartup{connected: true, readDefinitions: func() (capabilities.DefinitionStatus, error) {
+			once.Do(func() { close(entered) })
+			<-release
+			return expired, nil
+		}}
+		startup.observeDefinitions(context.Background(), dispatcher, loadEnabled, bundledDefinitionsActive)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("definition observer did not start")
+		}
+		startup.setEnabled(true)
+		startup.connectionClosed()
+		assertPreserved()
+		startup.stop()
+		close(release)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := startup.join(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The next Core observes the same offline, expired generation.
+		reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadEnabled, readExpired, bundledDefinitionsActive)
+		assertPreserved()
+	}
+	loadUnavailable := func() (backupasset.ProcessingConfig, error) {
+		return backupasset.ProcessingConfig{}, errors.New("config unavailable")
+	}
+	reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadUnavailable, readExpired, bundledDefinitionsActive)
+	assertPreserved()
+	loadFutureIndependent := func() (backupasset.ProcessingConfig, error) {
+		return backupasset.ProcessingConfig{Enabled: true, Updater: backupasset.ProcessingUpdaterConfig{Enabled: true}}, nil
+	}
+	// This setting takes effect only on the next startup, so the current
+	// bundled process and a degraded bundled process keep the same alert.
+	reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadFutureIndependent, readExpired, bundledDefinitionsActive)
+	assertPreserved()
+	reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadFutureIndependent, readExpired, bundledDefinitionsUnavailable)
+	assertPreserved()
+	loadDisabled := func() (backupasset.ProcessingConfig, error) { return backupasset.ProcessingConfig{}, nil }
+	reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadDisabled, readExpired, bundledDefinitionsUnavailable)
+	var resolved model.Alert
+	if err := db.First(&resolved, original.ID).Error; err != nil || resolved.Status != "resolved" {
+		t.Fatalf("confirmed disable: alert=%+v err=%v", resolved, err)
+	}
+	reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadEnabled, readExpired, bundledDefinitionsActive)
+	// Once a new process actually selects the independent profile, its
+	// observer resolves the old bundled alert even with the feature enabled.
+	reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadFutureIndependent, readExpired, bundledDefinitionsIndependent)
+	var openAfterSwitch int64
+	if err := db.Model(&model.Alert{}).Where("status IN ?", []string{"open", "acked"}).Count(&openAfterSwitch).Error; err != nil || openAfterSwitch != 0 {
+		t.Fatalf("confirmed independent mode: open=%d err=%v", openAfterSwitch, err)
+	}
+	reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadEnabled, readExpired, bundledDefinitionsActive)
+	fresh := expired
+	fresh.Active.BuiltAt = now
+	reconcileBundledDefinitionAlerts(context.Background(), dispatcher, loadEnabled, func() (capabilities.DefinitionStatus, error) { return fresh, nil }, bundledDefinitionsActive)
+	var open int64
+	if err := db.Model(&model.Alert{}).Where("status IN ?", []string{"open", "acked"}).Count(&open).Error; err != nil || open != 0 {
+		t.Fatalf("fresh recovery: open=%d err=%v", open, err)
 	}
 }
 
