@@ -41,6 +41,8 @@ GitHub 设置应保护 `main`、禁止直接 push、要求 CI 通过、使用 sq
 
 验证构建输入的 Registry 传输变更时，先运行 `python3 scripts/test-build-inputs.py`，再执行 `python3 scripts/select-scanner-definitions.py --dockerfile deploy/allinone/Dockerfile`。核对源码 CI 和正式发布两种架构的实际输入摘要、扫描结果和公开镜像。若 Registry 返回签名下载地址，客户端应只在原请求携带 Registry 授权，重定向后的内容仍须匹配声明摘要。已发布但没有对应镜像的旧版本保留原标签，通过新补丁版本交付修复。
 
+[0.80.1 发行说明](../../CHANGELOG.md#0801-2026-12-14)须说明 0.80.0 仅有源码发行及从 0.79.0 直接升级的条件。核对 `v0.80.1`、`0.80.1` 与 `latest` 的多架构摘要和构建证明，不移动 `v0.80.0` 或为其补打镜像。
+
 内置扫描器使用双平台共用的初始病毒库。CI 和正式构建分别在矩阵开始前运行 `scripts/select-scanner-definitions.py`，从官方 ClamAV 镜像选择数据，输出按摘要固定的 `scanner-definitions` 上下文。核对两种架构的构建日志使用同一摘要。直接本地构建仍可使用 Dockerfile 固定输入。来源标签的推送时间不能证明数据时效，请核对 `daily.cvd` 的构建时间。没有足够新的已验证种子时停止发行，不得删除过期检查。
 
 两个平台均需通过 `scripts/test-bundled-scanner.py` 的干净与 EICAR 归档检查。运行时验收需在独立实例中检查下载进程权限、真实签名、重新握手、过期拒绝、无网保持、损坏拒绝和重启复验。下载不应赋予 Worker 网络权限。首次引入自动更新的版本需在发行说明中列明出站连接、容器重建缓存边界和旧版回退后的定义时效。
