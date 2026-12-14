@@ -11,6 +11,7 @@ import subprocess
 import unittest
 from unittest import mock
 import urllib.error
+import urllib.request
 
 module_spec = importlib.util.spec_from_file_location("build_inputs", Path(__file__).with_name("build-inputs.py"))
 bi = importlib.util.module_from_spec(module_spec)
@@ -433,6 +434,28 @@ class RegistryTransportTests(unittest.TestCase):
         response = io.BytesIO(json.dumps(value).encode())
         response.headers = {}
         return response
+
+    def test_redirect_does_not_send_registry_headers_to_signed_download(self):
+        registry = bi.Registry()
+        registry.tokens["linnea7171/xirang"] = "fixture"
+        value = {"architecture": "amd64", "os": "linux"}
+        digest = "sha256:" + bi.sha(json.dumps(value).encode())
+        location = "https://download.example.test/config?signature=fixture"
+
+        for blob in (True, False):
+            with self.subTest(blob=blob):
+                def redirect(request, **kwargs):
+                    self.assertEqual(request.get_header("Authorization"), "Bearer fixture")
+                    self.assertEqual(request.get_header("Accept"), None if blob else bi.ACCEPT)
+                    download = urllib.request.HTTPRedirectHandler().redirect_request(
+                        request, None, 307, "Temporary Redirect", {}, location)
+                    self.assertEqual(download.full_url, location)
+                    self.assertFalse(download.has_header("Authorization"))
+                    self.assertFalse(download.has_header("Accept"))
+                    return self.response(value)
+
+                with mock.patch.object(urllib.request, "urlopen", side_effect=redirect):
+                    self.assertEqual(registry.get(bi.REGISTRY + "@" + digest, blob=blob)["value"], value)
 
     def test_expired_token_is_refreshed_once_without_changing_digest_verification(self):
         registry = bi.Registry()
