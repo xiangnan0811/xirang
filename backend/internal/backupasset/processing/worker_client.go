@@ -445,6 +445,9 @@ func (client *WorkerClient) decodeJSONResponse(response *http.Response, result a
 		return ErrProtocolInvalid
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, client.jsonMaxBytes+1))
+	if err != nil && client.isBundled() {
+		return ErrWorkerTemporarilyUnavailable
+	}
 	if err != nil || int64(len(body)) > client.jsonMaxBytes {
 		return ErrProtocolInvalid
 	}
@@ -569,6 +572,7 @@ type ProductionWorkerCapabilityOptions struct {
 	MalwareBundleFingerprint string
 	BundleFingerprints       CapabilityBundleFingerprints
 	AvailableCapabilities    map[string]bool
+	MalwareDefinitionFresh   func() bool
 	Now                      func() time.Time
 }
 
@@ -623,6 +627,7 @@ func newProductionWorkerCapabilitySet(options ProductionWorkerCapabilityOptions,
 		capabilities = append(capabilities, productionWorkerCapability{
 			advertisement: advertisement, profile: profiles[index], toolRunner: options.ToolRunner,
 			malwareBundleFingerprint: options.MalwareBundleFingerprint, now: options.Now,
+			malwareDefinitionFresh: options.MalwareDefinitionFresh,
 		})
 	}
 	result, err := NewWorkerCapabilitySet(capabilities)
@@ -638,15 +643,24 @@ type productionWorkerCapability struct {
 	toolRunner               ProductionToolRunner
 	malwareBundleFingerprint string
 	now                      func() time.Time
+	malwareDefinitionFresh   func() bool
 }
 
 func (capability productionWorkerCapability) Advertisement() CapabilityAdvertisement {
 	return capability.advertisement
 }
 
+func (capability productionWorkerCapability) readyToPublish() bool {
+	return capability.profile.Capability != capabilityspec.CapabilityMalwareScan ||
+		capability.malwareDefinitionFresh == nil || capability.malwareDefinitionFresh()
+}
+
 func (capability productionWorkerCapability) Execute(ctx context.Context, job WorkerCapabilityJob) ([]WorkerCapabilityArtifact, error) {
 	if ctx == nil || job.Input == nil || ValidateCanonicalParametersV1(job.Parameters) != nil || capability.profile.Validate() != nil {
 		return nil, ErrProtocolInvalid
+	}
+	if !capability.readyToPublish() {
+		return nil, workerCapabilities.ErrToolFailed
 	}
 	switch capability.profile.Capability {
 	case capabilityspec.CapabilityImageThumbnail, capabilityspec.CapabilityImageOCR, capabilityspec.CapabilityDocumentConvert,
@@ -2101,13 +2115,14 @@ func (set *WorkerCapabilitySet) capability(descriptor WorkDescriptorV1) (WorkerC
 }
 
 type WorkerRunnerConfig struct {
-	InstanceID        string
-	IdentityRevision  int64
-	InteractiveSlots  int
-	BackgroundSlots   int
-	HeartbeatInterval time.Duration
-	PullBackoff       time.Duration
-	GracePeriod       time.Duration
+	InstanceID          string
+	IdentityRevision    int64
+	InteractiveSlots    int
+	BackgroundSlots     int
+	HeartbeatInterval   time.Duration
+	PullBackoff         time.Duration
+	GracePeriod         time.Duration
+	RefreshCapabilities func(context.Context) (*WorkerCapabilitySet, error)
 }
 
 type WorkerRunner struct {
@@ -2132,7 +2147,22 @@ func (runner *WorkerRunner) Run(ctx context.Context) error {
 	}
 	defer runner.client.CloseIdleConnections()
 	for {
-		err := runner.handshake(ctx)
+		var err error
+		if runner.config.RefreshCapabilities != nil {
+			var refreshed *WorkerCapabilitySet
+			refreshed, err = runner.config.RefreshCapabilities(ctx)
+			if err == nil && refreshed == nil {
+				err = ErrProtocolInvalid
+			}
+			if err == nil {
+				err = runner.handshakeWith(ctx, refreshed)
+				if err == nil {
+					runner.capabilities = refreshed
+				}
+			}
+		} else {
+			err = runner.handshake(ctx)
+		}
 		if err == nil {
 			break
 		}
@@ -2140,10 +2170,15 @@ func (runner *WorkerRunner) Run(ctx context.Context) error {
 			return nil
 		}
 		client, bundled := runner.client.(*WorkerClient)
-		if !bundled || !client.isBundled() || !errors.Is(err, ErrWorkerTemporarilyUnavailable) {
+		if !bundled || !client.isBundled() || (!errors.Is(err, ErrWorkerTemporarilyUnavailable) &&
+			(runner.config.RefreshCapabilities == nil || !errors.Is(err, ErrGrantDenied))) {
 			return err
 		}
-		timer := time.NewTimer(runner.config.PullBackoff)
+		delay := runner.config.PullBackoff
+		if runner.config.RefreshCapabilities != nil && delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -2157,21 +2192,47 @@ func (runner *WorkerRunner) Run(ctx context.Context) error {
 		}
 	}
 	defer runner.drain()
+	needsHandshake := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
 		}
-		err := runner.runOnce(ctx)
+		var err error
+		if runner.config.RefreshCapabilities != nil {
+			var refreshed *WorkerCapabilitySet
+			refreshed, err = runner.config.RefreshCapabilities(ctx)
+			if err == nil && refreshed == nil {
+				err = ErrProtocolInvalid
+			}
+			if err == nil && (needsHandshake || refreshed != runner.capabilities) {
+				err = runner.handshakeWith(ctx, refreshed)
+				if err == nil {
+					runner.capabilities = refreshed
+					needsHandshake = false
+				}
+			}
+		}
+		if err == nil {
+			err = runner.runOnce(ctx)
+			if runner.config.RefreshCapabilities != nil && errors.Is(err, ErrWorkerTemporarilyUnavailable) {
+				needsHandshake = true
+			}
+		}
 		if err == nil {
 			continue
 		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		if !errors.Is(err, ErrNoWork) && !errors.Is(err, ErrWorkerTemporarilyUnavailable) {
+		if !errors.Is(err, ErrNoWork) && !errors.Is(err, ErrWorkerTemporarilyUnavailable) &&
+			(runner.config.RefreshCapabilities == nil || !errors.Is(err, ErrGrantDenied)) {
 			return err
 		}
-		timer := time.NewTimer(workerPullDelay(err, runner.config.PullBackoff))
+		delay := workerPullDelay(err, runner.config.PullBackoff)
+		if runner.config.RefreshCapabilities != nil && delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -2195,20 +2256,28 @@ func workerPullDelay(err error, backoff time.Duration) time.Duration {
 }
 
 func (runner *WorkerRunner) handshake(ctx context.Context) error {
-	if runner == nil || runner.client == nil || ctx == nil {
+	if runner == nil {
+		return ErrProtocolInvalid
+	}
+	return runner.handshakeWith(ctx, runner.capabilities)
+}
+
+func (runner *WorkerRunner) handshakeWith(ctx context.Context, capabilities *WorkerCapabilitySet) error {
+	if runner == nil || runner.client == nil || ctx == nil || capabilities == nil {
 		return ErrProtocolInvalid
 	}
 	result, err := runner.client.Handshake(ctx, HandshakeRequest{
 		SchemaVersion: 1, ProtocolVersion: WorkerProtocolVersion,
 		InstanceID: runner.config.InstanceID, IdentityRevision: runner.config.IdentityRevision,
 		InteractiveSlots: runner.config.InteractiveSlots, BackgroundSlots: runner.config.BackgroundSlots,
-		Capabilities: runner.capabilities.Advertisements(),
+		Capabilities: capabilities.Advertisements(),
 	})
 	if err != nil {
 		return err
 	}
 	if result.TrustState != "active" || (result.HealthState != "ready" && result.HealthState != "degraded") ||
-		result.CapabilityCount != len(runner.capabilities.advertisements) {
+		result.CapabilityCount != len(capabilities.advertisements) ||
+		(runner.workerID != "" && result.WorkerID != runner.workerID) {
 		return ErrProtocolInvalid
 	}
 	runner.workerID = result.WorkerID
@@ -2318,6 +2387,9 @@ func (runner *WorkerRunner) runAttempt(ctx context.Context, envelope WorkerJobEn
 		}
 		return runner.handleAttemptInterruption(ctx, envelope, revision, err)
 	}
+	if gated, ok := capability.(interface{ readyToPublish() bool }); ok && !gated.readyToPublish() {
+		return runner.failAttempt(ctx, envelope, revision, ProcessingErrorWorkerUnavailable)
+	}
 	transition, err = runner.client.Transition(attemptCtx, WorkerTransitionRequest{
 		SchemaVersion: 1, WorkerID: runner.workerID, InstanceID: runner.config.InstanceID,
 		JobID: envelope.JobID, AttemptID: envelope.AttemptID, ExpectedRevision: revision, To: ProcessingUploading,
@@ -2358,6 +2430,9 @@ func (runner *WorkerRunner) runAttempt(ctx context.Context, envelope WorkerJobEn
 			return err
 		}
 		declarations = append(declarations, artifact.Declaration)
+	}
+	if gated, ok := capability.(interface{ readyToPublish() bool }); ok && !gated.readyToPublish() {
+		return runner.failAttempt(ctx, envelope, revision, ProcessingErrorWorkerUnavailable)
 	}
 	_, err = runner.client.CommitManifest(attemptCtx, WorkerCommitManifestRequest{
 		SchemaVersion: 1, WorkerID: runner.workerID, InstanceID: runner.config.InstanceID,

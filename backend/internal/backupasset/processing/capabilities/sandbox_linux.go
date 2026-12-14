@@ -424,10 +424,11 @@ func sandboxLandlockRoots(request SandboxExecution, abi int) []landlockRoot {
 		roots = append(roots, landlockRoot{path: request.InputPath, access: readFile})
 	}
 	if request.Executable == "/usr/bin/clamscan" {
-		roots = append(roots, landlockRoot{
-			path:   "/var/lib/xirang/asset-worker-bundles/active/clamav",
-			access: readTree,
-		})
+		directory := "/var/lib/xirang/asset-worker-bundles/active/clamav"
+		if request.BundledWorkspace {
+			directory, _ = DefinitionDirectory(request.DefinitionFingerprint)
+		}
+		roots = append(roots, landlockRoot{path: directory, access: readTree})
 	}
 	if request.Profile == ArgsOfficePDF {
 		if !request.BundledWorkspace {

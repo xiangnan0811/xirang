@@ -4,7 +4,7 @@
 
 ## 官方入口与配置
 
-根 `docker-compose.yml` 是唯一官方生产 Compose。All-in-One 镜像为 `linnea7171/xirang:${IMAGE_TAG:-latest}`，内含 Core、受限 Worker 和镜像固定的扫描定义；`IMAGE_TAG` 是公共镜像选择变量，不增加 registry、namespace 或 image-name 分拆变量。可选本地独立 Worker 的构建标识不属于公共镜像选择。
+根 `docker-compose.yml` 是唯一官方生产 Compose。All-in-One 镜像为 `linnea7171/xirang:${IMAGE_TAG:-latest}`，内含 Core、受限 Worker 和初始扫描定义。`IMAGE_TAG` 是公共镜像选择变量，不增加 registry、namespace 或 image-name 分拆变量。可选本地独立 Worker 的构建标识不属于公共镜像选择。
 
 公开 HTTP 端口映射 `10761:10761`。TLS 由外部反向代理/负载均衡器管理，镜像不提供证书挂载、HTTPS 监听或内置重定向。容器后端 `SERVER_ADDR=:3000`，Nginx 上游 `127.0.0.1:3000`；源码运行的默认值为 `:8080`，不承诺仅绑定回环地址。
 
@@ -262,7 +262,7 @@ overdue_running；锁已释放但没有完成记录则只读推导 interrupted�
 
 资产内容精确路由与形状兜底路由的顺序、Range、buffering、75 秒网关上限、独立脱敏日志和转发头安全全部归[内容交付合同](../domains/backup-content-delivery.md)，改动 Nginx 时运行 `check-asset-content-nginx.sh` 及变异自测，并以实际渲染模板验证。应用授权和更短 deadline 仍是最终边界。
 
-官方镜像内置 Worker 使用独立身份、私有继承通道、Landlock 与 seccomp；镜像闭包、`/dev/shm` tmpfs、内核隔离等前提及宿主 swap 策略见[处理与导出合同](../domains/backup-processing-export.md)。内置扫描定义随镜像固定，运行前提不满足时处理失败关闭而 Core 保持可用。已有安装按原标签升级流程替换整个镜像，不需要额外 Docker 参数、挂载、sidecar、密钥或签名包操作；现有备份资产和恢复准入仍生效。独立 Worker profile 仍仅供本地构建验证。Compose 改动须通过 `check-compose-config.sh` 及自测；涉及独立 Worker 的静态检查使用 `ASSET_WORKER_STATIC_ONLY=1 scripts/test-asset-worker.sh`，静态通过不代表实际沙箱或容器验收完成。
+官方镜像内置 Worker 使用独立身份、私有继承通道、Landlock 与 seccomp。镜像闭包、病毒库自动更新、`/dev/shm` tmpfs、内核隔离等前提及宿主 swap 策略见[处理与导出合同](../domains/backup-processing-export.md)。扫描定义失效时拒绝依赖它的处理，Core 保持可用。已有安装按原标签升级流程替换整个镜像，不需要额外 Docker 参数、挂载、sidecar、密钥或签名包操作。现有备份资产和恢复准入仍生效。独立 Worker profile 仍仅供本地构建验证。Compose 改动须通过 `check-compose-config.sh` 及自测。涉及独立 Worker 的静态检查使用 `ASSET_WORKER_STATIC_ONLY=1 scripts/test-asset-worker.sh`，静态通过不代表实际沙箱或容器验收完成。
 
 依赖固定、镜像发布、版本来源与部署文档同步归维护者主文。[Go 工具链升级](../../maintainers/automation.md#go-工具链升级)须同时覆盖模块声明、Core/Worker/supercronic 构建和 Worker 指纹，保持 CGO 与运行镜像的 libc 兼容。Alpine 软件源移除已锁定版本时，按[镜像构建依赖](../../maintainers/automation.md#镜像构建依赖)核对两个架构的可安装版本；包解析错误中出现的基础镜像已安装旧版本不是降级依据，安全修复库仍须保留精确锁定。修改镜像/配置后按贡献指南执行对应 backend、frontend、YAML、Nginx、文档及 CI 门禁；本篇不以文档检查代替真实容器运行证据。
 

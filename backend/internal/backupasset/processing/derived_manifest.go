@@ -121,17 +121,18 @@ type ProcessingSourceRevalidator interface {
 type ActivePipelineFingerprintSource func(context.Context, string, string) (string, error)
 
 type ArtifactSink struct {
-	db             *gorm.DB
-	leaseService   *backupasset.LeaseService
-	grants         *GrantService
-	store          *DerivedStore
-	lifecycle      *DerivedLifecycle
-	source         ProcessingSourceRevalidator
-	policy         func(context.Context) (string, error)
-	activePipeline ActivePipelineFingerprintSource
-	now            func() time.Time
-	config         ArtifactSinkConfig
-	metrics        Metrics
+	db                    *gorm.DB
+	leaseService          *backupasset.LeaseService
+	grants                *GrantService
+	store                 *DerivedStore
+	lifecycle             *DerivedLifecycle
+	source                ProcessingSourceRevalidator
+	policy                func(context.Context) (string, error)
+	activePipeline        ActivePipelineFingerprintSource
+	publicationIdentityTx func(context.Context, *gorm.DB, string, string) (ActivePublicationIdentity, error)
+	now                   func() time.Time
+	config                ArtifactSinkConfig
+	metrics               Metrics
 }
 
 func NewArtifactSink(
@@ -158,6 +159,13 @@ func NewArtifactSink(
 		db: db, leaseService: leaseService, grants: grants, store: store, lifecycle: lifecycle,
 		source: source, policy: policy, activePipeline: activePipeline, now: now, config: config, metrics: NoopMetrics{},
 	}, nil
+}
+
+// SetPublicationIdentityTx installs the bundled publication fence before use.
+func (sink *ArtifactSink) SetPublicationIdentityTx(identity func(context.Context, *gorm.DB, string, string) (ActivePublicationIdentity, error)) {
+	if sink != nil {
+		sink.publicationIdentityTx = identity
+	}
 }
 
 func (sink *ArtifactSink) SetMetrics(metrics Metrics) {
@@ -403,6 +411,12 @@ func (sink *ArtifactSink) CommitManifest(ctx context.Context, request CommitMani
 		return sink.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if err := sink.publishManifestTx(ctx, tx, request, job, artifacts, uploads, identities, result, setID); err != nil {
 				return err
+			}
+			if sink.publicationIdentityTx != nil && descriptor.Capability == capabilityspec.CapabilityMalwareScan {
+				identity, err := sink.publicationIdentityTx(ctx, tx, descriptor.Capability, descriptor.OutputProfile)
+				if err != nil || identity.PipelineFingerprint != descriptor.PipelineFingerprint {
+					return errors.Join(ErrManifestPipelineChanged, err)
+				}
 			}
 			if !result.ProjectionRequired {
 				return nil

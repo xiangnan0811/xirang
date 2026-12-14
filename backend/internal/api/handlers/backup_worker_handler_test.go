@@ -294,6 +294,57 @@ func TestBackupWorkerHandlerReturnsSanitizedCapabilitiesCoverageUpdaterAndCandid
 	}
 }
 
+func TestBackupWorkerHandlerBundledDefinitionsStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	service := &backupWorkerAdminServiceFake{
+		config:  backupasset.ProcessingConfig{Enabled: true},
+		updater: backupruntime.ProcessingUpdaterStatus{SchemaVersion: 1},
+	}
+	router := gin.New()
+	router.GET("/updater", NewBackupWorkerHandler(service).Updater)
+	read := func() map[string]json.RawMessage {
+		t.Helper()
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/updater", nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+		var envelope struct {
+			Data map[string]json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		return envelope.Data
+	}
+	legacy := read()
+	if _, exists := legacy["bundled_definitions"]; exists {
+		t.Fatalf("legacy status contains bundled definitions: %s", legacy["bundled_definitions"])
+	}
+	service.updater.BundledDefinitions = &backupruntime.BundledDefinitionsStatus{
+		State: "current", DailyVersion: 42, BuiltAt: &now, LastUpdateFailed: true,
+	}
+	data := read()
+	for _, field := range []string{"schema_version", "enabled", "online_enabled", "bundled_definitions"} {
+		if _, ok := data[field]; !ok {
+			t.Fatalf("missing %s: %+v", field, data)
+		}
+	}
+	var definitions map[string]interface{}
+	if err := json.Unmarshal(data["bundled_definitions"], &definitions); err != nil {
+		t.Fatal(err)
+	}
+	if definitions["state"] != "current" || definitions["daily_version"] != float64(42) || definitions["built_at"] != "2026-12-14T12:00:00Z" || definitions["last_update_failed"] != true {
+		t.Fatalf("definitions = %+v", definitions)
+	}
+	for _, forbidden := range []string{"path", "stderr", "source", "fingerprint"} {
+		if strings.Contains(string(data["bundled_definitions"]), forbidden) {
+			t.Fatalf("definitions leaked %s: %s", forbidden, data["bundled_definitions"])
+		}
+	}
+}
+
 func TestBackupWorkerHandlerUsesStrictJSONOnlyPolicyScanAndActivation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	active := strings.Repeat("a", 64)

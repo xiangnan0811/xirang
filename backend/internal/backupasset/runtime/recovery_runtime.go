@@ -417,6 +417,7 @@ type managedRecoveryGraphBuildDependencies struct {
 	SecurityReady           func(context.Context) bool
 	ScannerAvailable        func() bool
 	RegistrationResult      <-chan struct{}
+	SecurityChanges         <-chan struct{}
 	Settings                *settings.Service
 	Now                     func() time.Time
 	Metrics                 recovery.Metrics
@@ -765,28 +766,32 @@ func (facade *managedRecoveryAPIFacade) RequestResultCleanup(
 }
 
 type managedRecoveryReconciliationOwner struct {
-	reconciler         managedRecoveryDowngradeReconciler
-	generation         string
-	cadence            time.Duration
-	newTimer           func(time.Duration) managedRecoveryTimer
-	record             func(recovery.RecoveryReconciliationState)
-	securityReady      func(context.Context) bool
-	recordAdmission    func(context.Context, bool)
-	registrationResult <-chan struct{}
+	reconciler          managedRecoveryDowngradeReconciler
+	generation          string
+	cadence             time.Duration
+	newTimer            func(time.Duration) managedRecoveryTimer
+	record              func(recovery.RecoveryReconciliationState)
+	securityReady       func(context.Context) bool
+	recordAdmission     func(context.Context, bool)
+	invalidateAdmission func()
+	registrationResult  <-chan struct{}
+	securityChanges     <-chan struct{}
 
 	mu      sync.Mutex
 	running bool
 }
 
 type managedRecoveryReconciliationOwnerDependencies struct {
-	Reconciler         managedRecoveryDowngradeReconciler
-	Generation         string
-	Cadence            time.Duration
-	NewTimer           func(time.Duration) managedRecoveryTimer
-	Record             func(recovery.RecoveryReconciliationState)
-	SecurityReady      func(context.Context) bool
-	RecordAdmission    func(context.Context, bool)
-	RegistrationResult <-chan struct{}
+	Reconciler          managedRecoveryDowngradeReconciler
+	Generation          string
+	Cadence             time.Duration
+	NewTimer            func(time.Duration) managedRecoveryTimer
+	Record              func(recovery.RecoveryReconciliationState)
+	SecurityReady       func(context.Context) bool
+	RecordAdmission     func(context.Context, bool)
+	InvalidateAdmission func()
+	RegistrationResult  <-chan struct{}
+	SecurityChanges     <-chan struct{}
 }
 
 func newManagedRecoveryReconciliationOwner(
@@ -806,7 +811,8 @@ func newManagedRecoveryReconciliationOwner(
 		reconciler: dependencies.Reconciler, generation: dependencies.Generation,
 		cadence: dependencies.Cadence, newTimer: dependencies.NewTimer, record: dependencies.Record,
 		recordAdmission: dependencies.RecordAdmission, registrationResult: dependencies.RegistrationResult,
-		securityReady: dependencies.SecurityReady,
+		invalidateAdmission: dependencies.InvalidateAdmission,
+		securityReady:       dependencies.SecurityReady, securityChanges: dependencies.SecurityChanges,
 	}, nil
 }
 
@@ -835,6 +841,10 @@ func (owner *managedRecoveryReconciliationOwner) Run(ctx context.Context) {
 		case <-timer.Chan():
 		case <-registrationResult:
 			registrationResult = nil
+		case <-owner.securityChanges:
+			if owner.invalidateAdmission != nil {
+				owner.invalidateAdmission()
+			}
 		}
 	}
 }
@@ -1483,11 +1493,16 @@ func buildManagedRecoveryGraph(
 		managedRecoveryReconciliationOwnerDependencies{
 			Reconciler: reconciliation, Generation: generationID, Cadence: config.CleanupCadence,
 			NewTimer: dependencies.CleanupNewTimer, Record: graph.setReconciliationState,
-			SecurityReady:      dependencies.SecurityReady,
-			RegistrationResult: dependencies.RegistrationResult,
+			SecurityReady:       dependencies.SecurityReady,
+			RegistrationResult:  dependencies.RegistrationResult,
+			SecurityChanges:     dependencies.SecurityChanges,
+			InvalidateAdmission: func() { graph.reconciliationReady.Store(false) },
 			RecordAdmission: func(ctx context.Context, ready bool) {
-				ready = ready && (dependencies.SecurityReady == nil || dependencies.SecurityReady(ctx))
-				if ready {
+				securityReady := dependencies.SecurityReady == nil || dependencies.SecurityReady(ctx)
+				if !securityReady {
+					graph.reconciliationReady.Store(false)
+				}
+				if ready && securityReady {
 					graph.reconciliationReady.Store(true)
 					select {
 					case worker.wake <- "":

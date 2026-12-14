@@ -3767,6 +3767,27 @@ const zh = {
       active: "当前 bundle {{version}}",
       noCandidates: "没有已验证的离线 candidate",
       activate: "激活 {{version}}",
+      definitions: {
+        title: "内置 ClamAV 病毒库",
+        dailyVersion: "生效日库版本",
+        builtAt: "构建时间",
+        checkedAt: "上次检查",
+        nextCheck: "下次检查",
+        checkFailed: "{{time}}（失败）",
+        state: {
+          current: "最新",
+          updating: "正在更新",
+          expiring: "即将过期",
+          expired: "已过期",
+          unavailable: "不可用",
+        },
+        notice: {
+          updateFailed: "最近一次更新检查失败，病毒扫描继续使用已验证的生效病毒库。",
+          expiring: "病毒库即将过期，过期后病毒扫描将暂停。",
+          expired: "病毒库已过期或无法验证，病毒扫描已暂停。",
+          unavailable: "没有已验证的生效病毒库，病毒扫描不可用。",
+        },
+      },
       candidateState: {
         registered: "已登记",
         verified: "已验证",

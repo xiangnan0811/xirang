@@ -2574,7 +2574,7 @@ func TestRecoveryProductionAuthorityRuntimePublishesCompleteGraphOnceAfterReconc
 	if err := runtime.processingManager.Startup(context.Background()); err != nil {
 		t.Fatalf("start genuinely configured Processing runtime: %v", err)
 	}
-	runtime.processingManager.bundledScanner.Store(true)
+	seedRecoveryBundledSnapshot(t, runtime.processingManager, strings.Repeat("a", 64), time.Now())
 	if !runtime.processingManager.recoverySecurityReady() || runtime.processingManager.malwareEvidence == nil {
 		t.Fatalf("configured Processing ready=%t evidence=%T",
 			runtime.processingManager.recoverySecurityReady(), runtime.processingManager.malwareEvidence)
@@ -2630,7 +2630,7 @@ func TestRecoveryProductionAuthorityRuntimePublishesCompleteGraphOnceAfterReconc
 	if err := candidate.processingManager.Startup(context.Background()); err != nil {
 		t.Fatalf("start candidate Processing runtime: %v", err)
 	}
-	candidate.processingManager.bundledScanner.Store(true)
+	seedRecoveryBundledSnapshot(t, candidate.processingManager, strings.Repeat("a", 64), time.Now())
 	candidateManager := candidate.recoveryManager.(*managedRecoveryRuntime)
 	if err := candidateManager.StartupWithConfig(context.Background(), config); !errors.Is(err, backupasset.ErrInvalidState) {
 		t.Fatalf("missing canonical alert dispatcher startup error=%v, want invalid state", err)
@@ -2886,7 +2886,7 @@ func TestRecoveryProductionAuthorityRuntimeStartsMaintenanceWithoutReadyProcessi
 						t.Fatalf("disable before bundle activation: %v", err)
 					}
 					runtime.processingManager.bundledProcessingFingerprint = strings.Repeat("a", 64)
-					runtime.processingManager.bundledScanner.Store(true)
+					seedRecoveryBundledSnapshot(t, runtime.processingManager, strings.Repeat("a", 64), time.Now())
 					if err := manager.TransitionSettings(context.Background(), config, func() error {
 						return settingsService.Update("backup_assets.recovery.enabled", "true")
 					}); err != nil {

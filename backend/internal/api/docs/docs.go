@@ -28075,6 +28075,29 @@ const docTemplate = `{
                 }
             }
         },
+        "xirang_backend_internal_backupasset_runtime.BundledDefinitionsStatus": {
+            "type": "object",
+            "properties": {
+                "built_at": {
+                    "type": "string"
+                },
+                "checked_at": {
+                    "type": "string"
+                },
+                "daily_version": {
+                    "type": "integer"
+                },
+                "last_update_failed": {
+                    "type": "boolean"
+                },
+                "next_check": {
+                    "type": "string"
+                },
+                "state": {
+                    "type": "string"
+                }
+            }
+        },
         "xirang_backend_internal_backupasset_runtime.GuidedJobList": {
             "type": "object",
             "properties": {
@@ -28521,6 +28544,9 @@ const docTemplate = `{
             "properties": {
                 "active": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.ProcessingUpdaterCandidate"
+                },
+                "bundled_definitions": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.BundledDefinitionsStatus"
                 },
                 "enabled": {
                     "type": "boolean"

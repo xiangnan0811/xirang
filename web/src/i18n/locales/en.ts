@@ -3767,6 +3767,27 @@ const en = {
       active: "Active bundle {{version}}",
       noCandidates: "No verified offline candidates",
       activate: "Activate {{version}}",
+      definitions: {
+        title: "Built-in ClamAV definitions",
+        dailyVersion: "Active daily version",
+        builtAt: "Built",
+        checkedAt: "Last check",
+        nextCheck: "Next check",
+        checkFailed: "{{time}} (failed)",
+        state: {
+          current: "Current",
+          updating: "Updating",
+          expiring: "Expiring soon",
+          expired: "Expired",
+          unavailable: "Unavailable",
+        },
+        notice: {
+          updateFailed: "The last update check failed. Scanning continues with the verified active definitions.",
+          expiring: "Definitions expire soon. Virus scanning pauses once they expire.",
+          expired: "Definitions are expired or could not be verified. Virus scanning is paused.",
+          unavailable: "No verified definitions are active. Virus scanning is unavailable.",
+        },
+      },
       candidateState: {
         registered: "Registered",
         verified: "Verified",

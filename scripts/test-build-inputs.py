@@ -504,5 +504,17 @@ class PublishedIdentityTests(unittest.TestCase):
                 bi.verify_carrier(transport, bi.REGISTRY + "@sha256:" + "d" * 64, "cgo-builder", "amd64", profile)
 
 
+class ScannerInputTests(unittest.TestCase):
+    def test_only_pinned_official_data_stage_and_mount_are_permitted(self):
+        stage = "FROM --platform=linux/amd64 docker.io/clamav/clamav@sha256:" + "a" * 64 + " AS scanner-definitions\n"
+        mount = "RUN --network=none --mount=from=scanner-definitions,source=/var/lib/clamav,target=/run/xirang-build/cvd true\n"
+        bi.verify_scanner_consumer(stage + mount)
+        for text in (stage.replace("@sha256:" + "a" * 64, ":latest") + mount,
+                     stage + mount + "COPY --from=scanner-definitions /bin/sh /bin/sh\n",
+                     stage + mount.replace("/var/lib/clamav", "/etc")):
+            with self.subTest(text=text), self.assertRaises(bi.InvalidInput):
+                bi.verify_scanner_consumer(text)
+
+
 if __name__ == "__main__":
     unittest.main()

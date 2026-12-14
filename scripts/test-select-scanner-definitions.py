@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Regression tests for the immutable scanner definition selector."""
+import datetime as dt
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("selector", Path(__file__).with_name("select-scanner-definitions.py"))
+selector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(selector)
+
+
+class SelectorTests(unittest.TestCase):
+    def setUp(self):
+        self.now = dt.datetime(2026, 12, 14, tzinfo=dt.timezone.utc)
+        self.baseline = {name: (1, self.now - dt.timedelta(days=3), name) for name in selector.NAMES}
+
+    def test_rejects_stale_future_rollback_and_same_version_replacement(self):
+        self.assertTrue(selector.eligible(self.baseline, self.baseline, self.now))
+        stale = dict(self.baseline, daily=(1, self.now - dt.timedelta(days=7), "daily"))
+        self.assertFalse(selector.eligible(stale, stale, self.now))
+        fresh = dict(self.baseline, daily=(1, self.now - dt.timedelta(days=7) + dt.timedelta(seconds=1), "daily"))
+        self.assertTrue(selector.eligible(fresh, fresh, self.now))
+        future = dict(self.baseline, daily=(2, self.now + dt.timedelta(seconds=1), "new"))
+        self.assertFalse(selector.eligible(future, self.baseline, self.now))
+        for name in selector.NAMES:
+            with self.subTest(name=name):
+                self.assertFalse(selector.eligible(dict(self.baseline, **{name: (0, self.now, "old")}), self.baseline, self.now))
+                self.assertFalse(selector.eligible(dict(self.baseline, **{name: (1, self.now, "different")}), self.baseline, self.now))
+                self.assertFalse(selector.eligible(dict(self.baseline, **{name: (2, self.now - dt.timedelta(days=4), "new")}), self.baseline, self.now))
+
+    def test_header_compares_actual_utc_build_date_with_timestamp(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "daily.cvd"
+            data = b"ClamAV-VDB:11 Dec 2026 06-28 +0000:28208:355835:90:abc:sig:builder:1796970484"
+            path.write_bytes(data.ljust(512, b" ") + b"body")
+            version, built, _ = selector.header(path)
+            self.assertEqual(version, 28208)
+            self.assertEqual(built, dt.datetime(2026, 12, 11, 6, 28, 4, tzinfo=dt.timezone.utc))
+            path.write_bytes(data.replace(b"06-28", b"06-29").ljust(512, b" ") + b"body")
+            with self.assertRaises(ValueError):
+                selector.header(path)
+
+    def test_rejects_single_platform_image_for_wrong_architecture(self):
+        registry = mock.Mock()
+        config = "sha256:" + "a" * 64
+        registry.get.side_effect = [
+            {"digest": "sha256:" + "b" * 64, "value": {"config": {"digest": config}}},
+            {"value": {"os": "linux", "architecture": "arm64"}},
+        ]
+        with self.assertRaises(ValueError):
+            selector.image_digest(registry, selector.VERIFIER)
+
+    def test_signature_verification_must_report_success(self):
+        selector.require_verified("Verification OK.\n", "daily")
+        for output in ("", "Verification: FAILED\n", "Verification OK. but corrupted\n"):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                selector.require_verified(output, "daily")
+
+    def test_legacy_source_and_unpinned_stage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "Dockerfile"
+            path.write_text("FROM alpine\n")
+            self.assertEqual(selector.select(path), "")
+            path.write_text("FROM docker.io/clamav/clamav:latest AS scanner-definitions\n")
+            with self.assertRaises(ValueError):
+                selector.baseline_ref(path)
+
+    def test_expired_seed_does_not_block_new_official_set(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "Dockerfile"
+            path.write_text("FROM --platform=linux/amd64 " + selector.VERIFIER + " AS scanner-definitions\n")
+            stale = dict(self.baseline, daily=(1, self.now - dt.timedelta(days=8), "daily"))
+            fresh = dict(stale, daily=(2, self.now - dt.timedelta(hours=1), "new"))
+            refs = {selector.VERIFIER: "base", selector.REPOSITORY + ":1.4": "fresh"}
+            with mock.patch.object(selector, "image_digest", side_effect=lambda registry, ref: refs[ref]), \
+                 mock.patch.object(selector, "inspect", side_effect=lambda ref, directory: {"base": stale, "fresh": fresh}[ref]), \
+                 mock.patch.object(selector, "run"), \
+                 mock.patch.object(selector.dt, "datetime", wraps=dt.datetime) as clock:
+                clock.now.return_value = self.now
+                self.assertEqual(selector.select(path), "scanner-definitions=docker-image://fresh")
+
+    def test_external_command_has_deadline(self):
+        with mock.patch.object(selector.subprocess, "run") as command:
+            selector.run("docker", "pull", "pinned")
+            self.assertEqual(command.call_args.kwargs["timeout"], 300)
+
+    def test_selects_freshest_valid_distinct_digest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "Dockerfile"
+            path.write_text("FROM --platform=linux/amd64 " + selector.VERIFIER + " AS scanner-definitions\n")
+            fresh = dict(self.baseline, daily=(2, self.now - dt.timedelta(hours=1), "new"))
+            rejected = dict(fresh, main=(0, self.now, "old"))
+            refs = {selector.VERIFIER: "base", selector.REPOSITORY + ":1.4": "fresh",
+                    selector.REPOSITORY + ":stable": "base", selector.REPOSITORY + ":latest": "fresh",
+                    selector.REPOSITORY + ":unstable": "rejected"}
+            databases = {"base": self.baseline, "fresh": fresh, "rejected": rejected}
+            with mock.patch.object(selector, "image_digest", side_effect=lambda registry, ref: refs[ref]), \
+                 mock.patch.object(selector, "inspect", side_effect=lambda ref, directory: databases[ref]), \
+                 mock.patch.object(selector, "run"), \
+                 mock.patch.object(selector.dt, "datetime", wraps=dt.datetime) as clock:
+                clock.now.return_value = self.now
+                self.assertEqual(selector.select(path), "scanner-definitions=docker-image://fresh")
+
+
+if __name__ == "__main__":
+    unittest.main()

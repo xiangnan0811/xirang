@@ -1128,6 +1128,7 @@ func New(dependencies Dependencies) (*Runtime, error) {
 					return recoveryRuntimeConfigFromContext(ctx, config).GlobalAllowed && processingManager.recoverySecurityReady()
 				},
 				RegistrationResult: processingManager.bundledResult,
+				SecurityChanges:    processingManager.bundledChanges,
 				Metrics:            recoveryMetrics,
 				CleanupWorkerID:    "recovery-cleanup-" + cleanupWorkerID,
 				SourceLeases:       lease, NodeAdmission: nodeWriteCoordinator,
@@ -1908,7 +1909,19 @@ func (runtime *Runtime) BundledWorkerClosed() {
 }
 
 func (runtime *Runtime) BundledWorkerCanPull() bool {
-	return runtime != nil && runtime.processingManager != nil && runtime.processingManager.bundledPull.Load()
+	if runtime == nil || runtime.processingManager == nil || !runtime.processingManager.bundledPull.Load() {
+		return false
+	}
+	manager := runtime.processingManager
+	snapshot := manager.bundledDefinition.Load()
+	if snapshot == nil {
+		return false
+	}
+	if !snapshot.malwareAdvertised {
+		return true
+	}
+	_, ok := manager.bundledMalwareIdentity()
+	return ok
 }
 
 // ValidateReservedRuntimeOperand protects the exact packaged roots selected or retained by this process.

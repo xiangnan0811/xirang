@@ -101,7 +101,7 @@ function candidate(): BackupProcessingUpdaterCandidate {
 }
 
 function updater(): BackupProcessingUpdaterStatus {
-  return { schemaVersion: 1, enabled: true, onlineEnabled: false, active: null };
+  return { schemaVersion: 1, enabled: true, onlineEnabled: false, active: null, bundledDefinitions: null };
 }
 
 function client(): BackupProcessingAdminClient {
@@ -137,6 +137,72 @@ describe("ProcessingCoveragePanel", () => {
     expect(document.querySelector('input[type="file"]')).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/URL|Path|路径|地址/)).not.toBeInTheDocument();
     expect(await runAxe(container)).toHaveNoViolations();
+  });
+
+  it("omits definition health when the updater does not report it", async () => {
+    renderPanel(api);
+
+    await screen.findByText(/8 of 12|12 项中已完成 8 项/);
+    expect(screen.queryByRole("heading", { name: /ClamAV/ })).not.toBeInTheDocument();
+  });
+
+  it("shows built-in definitions on their own, before limits, without the standalone updater", async () => {
+    vi.mocked(api.getUpdaterStatus).mockResolvedValue({
+      schemaVersion: 1,
+      enabled: false,
+      onlineEnabled: false,
+      active: null,
+      bundledDefinitions: {
+        state: "current",
+        dailyVersion: 27_480,
+        builtAt: "2026-12-13T08:12:00Z",
+        checkedAt: "2026-12-14T02:00:00Z",
+        nextCheck: "2026-12-14T08:00:00Z",
+        lastUpdateFailed: true,
+      },
+    });
+    const { container } = renderPanel(api);
+
+    const definitions = await screen.findByRole("heading", { name: /ClamAV/ });
+    const limits = screen.getByRole("heading", { name: /Background processing limits|后台处理限额/ });
+    expect(definitions.compareDocumentPosition(limits) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText("27480")).toBeInTheDocument();
+    expect(screen.getByText(/\(failed\)|（失败）/)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/verified active definitions|已验证的生效病毒库/);
+    expect(screen.queryByRole("heading", { name: /Worker updater|Worker 更新器/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Updater disabled|更新器未启用/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Offline only|仅离线/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Scan inbox|扫描收件箱/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Activate|激活/ })).not.toBeInTheDocument();
+    expect(await runAxe(container)).toHaveNoViolations();
+  });
+
+  it("keeps standalone updater actions unavailable while the updater is disabled", async () => {
+    vi.mocked(api.getUpdaterStatus).mockResolvedValue({ ...updater(), enabled: false });
+    renderPanel(api);
+
+    expect(await screen.findByRole("button", { name: /Scan inbox|扫描收件箱/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Activate 1.2.3|激活 1.2.3/ })).toBeDisabled();
+    expect(screen.queryByRole("heading", { name: /ClamAV/ })).not.toBeInTheDocument();
+  });
+
+  it("reports expired definitions as unusable for scanning", async () => {
+    vi.mocked(api.getUpdaterStatus).mockResolvedValue({
+      ...updater(),
+      enabled: false,
+      bundledDefinitions: {
+        state: "expired",
+        dailyVersion: 27_400,
+        builtAt: "2026-12-01T08:12:00Z",
+        checkedAt: "2026-12-14T02:00:00Z",
+        nextCheck: null,
+        lastUpdateFailed: true,
+      },
+    });
+    renderPanel(api);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Virus scanning is paused|病毒扫描已暂停/);
+    expect(screen.queryByText(/verified active definitions|已验证的生效病毒库/)).not.toBeInTheDocument();
   });
 
   it("uses JSON-only scan and activation controls with the current active fingerprint", async () => {

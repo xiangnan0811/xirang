@@ -108,6 +108,129 @@ func TestBundledWorkerWaitsForServingAndRetriesHandshake(t *testing.T) {
 	<-serverDone
 }
 
+func TestBundledHandshakeRetriesLatestGenerationAfterUnavailable(t *testing.T) {
+	first, err := NewWorkerCapabilitySet([]WorkerCapability{&generationTestCapability{pipeline: "generation-a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewWorkerCapabilitySet([]WorkerCapability{&generationTestCapability{pipeline: "generation-b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var desired atomic.Pointer[WorkerCapabilitySet]
+	desired.Store(first)
+	coreFile, workerFile := bundledTestPair(t, unix.SOCK_STREAM)
+	core, err := acceptBundledWorkerConn(coreFile, uint32(unix.Geteuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = core.Close() }()
+	worker, err := acceptBundledWorkerConn(workerFile, uint32(unix.Geteuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := normalizeWorkerClientConfig(WorkerClientConfig{RequestTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := newBundledWorkerClient(config, worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	requests := make(chan HandshakeRequest, 2)
+	pulled := make(chan struct{}, 1)
+	var registered atomic.Bool
+	var prematurePull atomic.Bool
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		var count int
+		//nolint:staticcheck // The fixture serves the inherited socket directly.
+		(&http2.Server{}).ServeConn(core, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/internal/v1/asset-worker/handshake":
+				var request HandshakeRequest
+				if json.NewDecoder(r.Body).Decode(&request) != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				requests <- request
+				count++
+				if count == 1 {
+					desired.Store(second)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"schema_version":1,"code":"temporarily_unavailable"}`)
+					return
+				}
+				registered.Store(true)
+				_ = json.NewEncoder(w).Encode(map[string]any{"schema_version": 1, "code": "ok", "data": HandshakeResult{
+					WorkerID: strings.Repeat("1", 32), TrustState: "active", HealthState: "ready", CapabilityCount: len(request.Capabilities),
+				}})
+			case "/internal/v1/asset-worker/leases/pull":
+				if !registered.Load() {
+					prematurePull.Store(true)
+				}
+				select {
+				case pulled <- struct{}{}:
+				default:
+				}
+				w.WriteHeader(http.StatusNoContent)
+			case "/internal/v1/asset-worker/drain":
+				_ = json.NewEncoder(w).Encode(map[string]any{"schema_version": 1, "code": "ok", "data": map[string]any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		})})
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := client.WaitForBundledWorker(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewWorkerRunner(client, first, WorkerRunnerConfig{
+		InstanceID: strings.Repeat("2", 32), IdentityRevision: 1, InteractiveSlots: 1,
+		HeartbeatInterval: time.Second, PullBackoff: time.Millisecond, GracePeriod: time.Second,
+		RefreshCapabilities: func(context.Context) (*WorkerCapabilitySet, error) { return desired.Load(), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(ctx) }()
+	var handshakes [2]HandshakeRequest
+	for index := range handshakes {
+		select {
+		case handshakes[index] = <-requests:
+		case err := <-done:
+			t.Fatalf("runner exited before retry: %v", err)
+		case <-ctx.Done():
+			t.Fatal("handshake retry timed out")
+		}
+	}
+	if handshakes[0].InstanceID != handshakes[1].InstanceID || len(handshakes[0].Capabilities) != 1 ||
+		len(handshakes[1].Capabilities) != 1 || handshakes[0].Capabilities[0].PipelineFingerprint != "generation-a" ||
+		handshakes[1].Capabilities[0].PipelineFingerprint != "generation-b" {
+		t.Fatalf("handshake generations did not converge: %+v", handshakes)
+	}
+	select {
+	case <-pulled:
+	case err := <-done:
+		t.Fatalf("runner exited before pull: %v", err)
+	case <-ctx.Done():
+		t.Fatal("worker did not pull after new handshake")
+	}
+	if prematurePull.Load() {
+		t.Fatal("worker pulled before the new handshake succeeded")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	_ = core.Close()
+	<-serverDone
+}
+
 func TestBundledWorkerReadinessCancellationAndPeerClose(t *testing.T) {
 	for _, closePeer := range []bool{false, true} {
 		t.Run(map[bool]string{false: "cancel", true: "closed"}[closePeer], func(t *testing.T) {

@@ -434,6 +434,25 @@ func (service *WorkerProtocolService) Handshake(ctx context.Context, identity Wo
 	return service.protocol.Handshake(ctx, identity, request)
 }
 
+// HandshakeBundled commits the inherited Worker's capabilities against a
+// registry selected by Core, then publishes that registry only on success.
+func (service *WorkerProtocolService) HandshakeBundled(ctx context.Context, identity WorkerTransportIdentity, request HandshakeRequest, registry *CapabilityRegistry) (HandshakeResult, error) {
+	if service == nil || registry == nil {
+		return HandshakeResult{}, ErrProtocolInvalid
+	}
+	if err := service.beginCall(true); err != nil {
+		return HandshakeResult{}, err
+	}
+	defer service.endCall()
+	service.protocol.registryMu.Lock()
+	defer service.protocol.registryMu.Unlock()
+	result, err := service.protocol.handshake(ctx, identity, request, registry, true)
+	if err == nil {
+		service.protocol.registry = registry
+	}
+	return result, err
+}
+
 func (service *WorkerProtocolService) StopAccepting() {
 	if service == nil {
 		return
@@ -1005,7 +1024,11 @@ func NewProtocolService(db *gorm.DB, registry *CapabilityRegistry, now func() ti
 func (service *ProtocolService) Handshake(ctx context.Context, identity WorkerTransportIdentity, request HandshakeRequest) (HandshakeResult, error) {
 	service.registryMu.RLock()
 	defer service.registryMu.RUnlock()
-	validated, err := ValidateHandshake(identity, request, service.registry)
+	return service.handshake(ctx, identity, request, service.registry, false)
+}
+
+func (service *ProtocolService) handshake(ctx context.Context, identity WorkerTransportIdentity, request HandshakeRequest, registry *CapabilityRegistry, requireIdle bool) (HandshakeResult, error) {
+	validated, err := ValidateHandshake(identity, request, registry)
 	if err != nil {
 		return HandshakeResult{}, err
 	}
@@ -1024,6 +1047,15 @@ func (service *ProtocolService) Handshake(ctx context.Context, identity WorkerTr
 		}
 		now := service.utcNow()
 		if query.RowsAffected == 1 {
+			if requireIdle {
+				live, err := service.hasLiveWorkerAuthorityTx(ctx, tx, existing.ID)
+				if err != nil {
+					return err
+				}
+				if live {
+					return ErrProtocolUnavailable
+				}
+			}
 			if existing.TransportKind != string(validated.TransportKind) ||
 				(validated.TransportKind == WorkerTransportLocal &&
 					(existing.TransportFingerprint != validated.TransportFingerprint || existing.IdentityRevision != validated.IdentityRevision)) {
@@ -1234,6 +1266,20 @@ func NewProductionCapabilityRegistry() *CapabilityRegistry {
 }
 
 type CapabilityBundleFingerprints map[string][]string
+
+// BundledCapabilityBundles binds only malware to the current definition set.
+// All other bundled capabilities remain pinned to the image's seed identity.
+func BundledCapabilityBundles(seedFingerprint, definitionFingerprint string) CapabilityBundleFingerprints {
+	bundles := make(CapabilityBundleFingerprints)
+	for _, profile := range capabilityspec.WorkerProfiles() {
+		fingerprint := seedFingerprint
+		if profile.Capability == capabilityspec.CapabilityMalwareScan {
+			fingerprint = definitionFingerprint
+		}
+		bundles[profile.Capability] = []string{fingerprint}
+	}
+	return bundles
+}
 
 func NewProductionCapabilityRegistryWithBundles(bundles CapabilityBundleFingerprints) (*CapabilityRegistry, error) {
 	advertisements, err := productionCapabilityAdvertisementsWithBundles(bundles)

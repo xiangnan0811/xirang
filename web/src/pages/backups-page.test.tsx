@@ -544,6 +544,9 @@ describe("BackupsPage", () => {
     expect(within(onboarding).getByRole("link", { name: /Check backup asset readiness|查看备份资产就绪状态/ }))
       .toHaveAttribute("href", "/app/backups/overview#backup-assets-ga");
     expect(within(onboarding).queryByRole("link", { name: /Return to overview|返回概览/ })).not.toBeInTheDocument();
+    expect(within(onboarding).getByRole("button", { name: /Processing coverage|处理覆盖/ })).toBeEnabled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Loading processing coverage|正在加载处理覆盖/)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/^(Node|节点)$/)).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: /^(File source|文件来源)$/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: /File results|文件结果/ })).not.toBeInTheDocument();
@@ -567,6 +570,7 @@ describe("BackupsPage", () => {
     expect(within(onboarding).getByRole("link", { name: /Return to overview|返回概览/ }))
       .toHaveAttribute("href", "/app/backups/overview");
     expect(within(onboarding).getAllByRole("link")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /Processing coverage|处理覆盖/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Go to Tasks|前往任务/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Check backup asset readiness|查看备份资产就绪状态/ })).not.toBeInTheDocument();
   });

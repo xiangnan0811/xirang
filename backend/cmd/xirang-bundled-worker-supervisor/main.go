@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -34,6 +35,12 @@ const (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--freshclam-child" {
+		if !runFreshclamChild() {
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "bundled supervisor: core stopped")
 		os.Exit(1)
@@ -55,27 +62,58 @@ func run() error {
 	if coreFD == nil {
 		_, _ = fmt.Fprintln(os.Stderr, "bundled supervisor: processing unavailable")
 	}
+	var controlRead, controlWrite *os.File
+	if coreFD != nil {
+		var err error
+		controlRead, controlWrite, err = os.Pipe()
+		if err != nil {
+			_ = coreFD.Close()
+			_ = workerFD.Close()
+			return err
+		}
+	}
 	command := exec.Command(coreBinary, "--bundled-worker")
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
 	command.Env = withoutFingerprint(os.Environ())
 	if coreFD != nil {
-		command.ExtraFiles = []*os.File{coreFD}
+		command.ExtraFiles = []*os.File{coreFD, controlWrite}
 		command.Env = append(command.Env, fingerprintEnv+"="+fingerprint)
 	}
 	command.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{Uid: 10000, Gid: 10000}, Pdeathsig: syscall.SIGTERM,
 	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
 	if err := command.Start(); err != nil {
 		if coreFD != nil {
 			_ = coreFD.Close()
 			_ = workerFD.Close()
+			_ = controlRead.Close()
+			_ = controlWrite.Close()
 		}
 		return err
+	}
+	definitionCtx, cancelDefinitions := context.WithCancel(context.Background())
+	defer cancelDefinitions()
+	var definitionsDone chan struct{}
+	var verified <-chan bool
+	if controlRead != nil {
+		_ = controlWrite.Close()
+		definitionsDone = make(chan struct{})
+		ready := make(chan bool, 1)
+		verified = ready
+		go func() {
+			defer close(definitionsDone)
+			runDefinitions(definitionCtx, controlRead, fingerprint, ready)
+		}()
 	}
 	var worker *exec.Cmd
 	var workerDone chan error
 	if coreFD != nil {
 		_ = coreFD.Close()
+	}
+	startWorker := func() {
 		worker = exec.Command(workerLauncher)
 		worker.Env = []string{}
 		worker.ExtraFiles = []*os.File{workerFD}
@@ -95,18 +133,24 @@ func run() error {
 			_, _ = fmt.Fprintln(os.Stderr, "bundled supervisor: worker unavailable")
 		}
 		_ = workerFD.Close()
+		workerFD = nil
 	}
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signals)
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
-	var result error
-	select {
-	case result = <-done:
-	case sig := <-signals:
-		_ = command.Process.Signal(sig)
-		result = <-done
+	shutdown := func() {
+		cancelDefinitions()
+		if controlRead != nil {
+			_ = controlRead.Close()
+		}
+	}
+	result := superviseCore(command, signals, verified, startWorker, shutdown)
+	if workerFD != nil {
+		_ = workerFD.Close()
+	}
+	if definitionsDone != nil {
+		select {
+		case <-definitionsDone:
+		case <-time.After(5 * time.Second):
+			_, _ = fmt.Fprintln(os.Stderr, "bundled supervisor: definition shutdown incomplete")
+		}
 	}
 	if workerDone != nil {
 		_ = worker.Process.Signal(syscall.SIGTERM)
@@ -119,6 +163,29 @@ func run() error {
 	}
 	return result
 }
+
+// superviseCore monitors Core immediately, even while candidate verification is running.
+func superviseCore(command *exec.Cmd, signals <-chan os.Signal, verified <-chan bool, startWorker, shutdown func()) error {
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	defer shutdown()
+	for {
+		select {
+		case result := <-done:
+			return result
+		case sig := <-signals:
+			_ = command.Process.Signal(sig)
+			shutdown()
+			return <-done
+		case ready := <-verified:
+			verified = nil
+			if ready {
+				startWorker()
+			}
+		}
+	}
+}
+
 func withoutFingerprint(env []string) []string {
 	result := make([]string, 0, len(env))
 	for _, value := range env {

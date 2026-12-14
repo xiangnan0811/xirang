@@ -892,6 +892,30 @@ func TestLinuxLandlockExecutesOnlySelectedBinaryAndReadsFixedBundle(t *testing.T
 	}
 }
 
+func TestLinuxBundledClamLandlockReadsOnlySelectedGeneration(t *testing.T) {
+	fingerprint := strings.Repeat("a", 64)
+	request := SandboxExecution{Executable: "/usr/bin/clamscan", Profile: ArgsClamScan,
+		BundledWorkspace: true, DefinitionFingerprint: fingerprint, InputPath: sandboxInputFDPath,
+		HomeDir: "/dev/shm/xirang-asset-jobs/job-x/home", OutputDir: "/dev/shm/xirang-asset-jobs/job-x/output"}
+	selected, err := DefinitionDirectory(fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := sandboxLandlockRoots(request, 3)
+	var found bool
+	for _, root := range roots {
+		if root.path == selected {
+			found = root.access&unix.LANDLOCK_ACCESS_FS_READ_FILE != 0 && root.access&unix.LANDLOCK_ACCESS_FS_WRITE_FILE == 0
+		}
+		if root.path == "/var/lib/xirang/asset-worker-bundles/active/clamav" || root.path == "/var/lib/xirang/asset-worker-bundles/bundles" {
+			t.Fatalf("unexpected broad definition access: %q", root.path)
+		}
+	}
+	if !found {
+		t.Fatal("selected definition not readable")
+	}
+}
+
 func TestLinuxSandboxEnvironmentScopesToolTemporaryFilesToPrivateHome(t *testing.T) {
 	officeHome := "/run/xirang/asset-jobs/job-office/home"
 	office := SandboxExecution{

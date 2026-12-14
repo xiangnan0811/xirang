@@ -17,6 +17,7 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/content"
 	"xirang/backend/internal/backupasset/processing"
+	"xirang/backend/internal/backupasset/processing/capabilities"
 	"xirang/backend/internal/backupasset/processing/capabilityspec"
 	processingupdater "xirang/backend/internal/backupasset/processing/updater"
 	"xirang/backend/internal/backupasset/recovery"
@@ -109,10 +110,11 @@ type ProcessingUpdaterCapabilityChange struct {
 }
 
 type ProcessingUpdaterStatus struct {
-	SchemaVersion int                         `json:"schema_version"`
-	Enabled       bool                        `json:"enabled"`
-	OnlineEnabled bool                        `json:"online_enabled"`
-	Active        *ProcessingUpdaterCandidate `json:"active,omitempty"`
+	SchemaVersion      int                         `json:"schema_version"`
+	Enabled            bool                        `json:"enabled"`
+	OnlineEnabled      bool                        `json:"online_enabled"`
+	Active             *ProcessingUpdaterCandidate `json:"active,omitempty"`
+	BundledDefinitions *BundledDefinitionsStatus   `json:"bundled_definitions,omitempty"`
 }
 
 type ProcessingBackfillPolicy struct {
@@ -183,6 +185,15 @@ type managedProcessingRuntime struct {
 	bundledResult                chan struct{}
 	bundledScanner               atomic.Bool
 	bundledPull                  atomic.Bool
+	bundledDefinitionsEnabled    func(bool)
+	bundledHandshakeMu           sync.Mutex
+	bundledStateMu               sync.Mutex
+	bundledDisabled              bool
+	bundledEpoch                 uint64
+	bundledDefinition            atomic.Pointer[bundledDefinitionSnapshot]
+	readBundledDefinitions       func() (capabilities.DefinitionStatus, error)
+	verifyBundledDefinitions     func(capabilities.DefinitionSet, string) error
+	bundledChanges               chan struct{}
 	wake                         chan struct{}
 	derivedSelectedRoot          string
 
@@ -216,6 +227,17 @@ type managedProcessingRuntime struct {
 	lastUpdaterActivation    time.Time
 	updaterCandidateImpacts  map[string]processingUpdaterImpact
 	updaterCandidateChanges  map[string][]ProcessingUpdaterCapabilityChange
+}
+
+type bundledDefinitionSnapshot struct {
+	set               capabilities.DefinitionSet
+	registry          *processing.CapabilityRegistry
+	workerID          string
+	instanceID        string
+	malwareAdvertised bool
+	verified          bool
+	candidate         bool
+	activeInvalid     bool
 }
 
 type processingPipelineInvalidator interface {
@@ -277,7 +299,7 @@ func newProcessingRuntime(dependencies processingRuntimeDependencies) (*managedP
 		lease: dependencies.Lease, source: dependencies.Source, authorize: dependencies.Authorize, validateRoot: dependencies.ValidateRoot,
 		revalidateSource: dependencies.RevalidateSource, projection: dependencies.Projection, metrics: dependencies.Metrics, now: dependencies.Now,
 		bundledProcessingFingerprint: dependencies.BundledProcessingFingerprint,
-		bundledResult:                make(chan struct{}), wake: make(chan struct{}, 1),
+		bundledResult:                make(chan struct{}), bundledChanges: make(chan struct{}, 1), wake: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -333,8 +355,7 @@ func (runtime *managedProcessingRuntime) recoverySecurityReady() bool {
 	runtime.mu.RLock()
 	evidence := runtime.malwareEvidence
 	runtime.mu.RUnlock()
-	return evidence != nil && runtime.ready.Load() && !runtime.stopped.Load() &&
-		(runtime.bundledProcessingFingerprint == "" || runtime.bundledScanner.Load())
+	return evidence != nil && runtime.ready.Load() && !runtime.stopped.Load() && runtime.bundledScannerAvailable()
 }
 
 func (runtime *managedProcessingRuntime) prepareBundled(ctx context.Context, config, committed backupasset.ProcessingConfig) error {
@@ -377,12 +398,19 @@ func (runtime *managedProcessingRuntime) bundledRegistered(request processing.Ha
 		}
 	}
 	runtime.bundledScanner.Store(ready)
+	runtime.notifyBundledChange()
 	runtime.bundledResultOnce.Do(func() { close(runtime.bundledResult) })
 }
 
 func (runtime *managedProcessingRuntime) bundledClosed() {
+	runtime.bundledStateMu.Lock()
+	runtime.bundledEpoch++
+	runtime.bundledDisabled = true
 	runtime.bundledScanner.Store(false)
 	runtime.bundledPull.Store(false)
+	runtime.bundledDefinition.Store(nil)
+	runtime.bundledStateMu.Unlock()
+	runtime.notifyBundledChange()
 	runtime.bundledResultOnce.Do(func() { close(runtime.bundledResult) })
 }
 
@@ -390,7 +418,23 @@ func (runtime *managedProcessingRuntime) setBundledPull(ready bool) {
 	if runtime == nil || runtime.bundledProcessingFingerprint == "" {
 		return
 	}
-	runtime.bundledPull.Store(ready)
+	runtime.bundledStateMu.Lock()
+	changed := runtime.bundledPull.Swap(ready) != ready
+	if changed {
+		runtime.bundledEpoch++
+		runtime.bundledDisabled = !ready
+		if !ready {
+			runtime.bundledScanner.Store(false)
+			runtime.bundledDefinition.Store(nil)
+		}
+	}
+	runtime.bundledStateMu.Unlock()
+	if changed && runtime.bundledDefinitionsEnabled != nil {
+		runtime.bundledDefinitionsEnabled(ready)
+	}
+	if changed {
+		runtime.notifyBundledChange()
+	}
 	if ready {
 		select {
 		case runtime.wake <- struct{}{}:
@@ -400,7 +444,51 @@ func (runtime *managedProcessingRuntime) setBundledPull(ready bool) {
 }
 
 func (runtime *managedProcessingRuntime) bundledScannerAvailable() bool {
-	return runtime != nil && (runtime.bundledProcessingFingerprint == "" || runtime.bundledScanner.Load())
+	if runtime == nil {
+		return false
+	}
+	if runtime.bundledProcessingFingerprint == "" {
+		return true
+	}
+	_, ok := runtime.bundledMalwareIdentity()
+	return ok
+}
+
+func (runtime *managedProcessingRuntime) notifyBundledChange() {
+	select {
+	case runtime.bundledChanges <- struct{}{}:
+	default:
+	}
+}
+
+func (runtime *managedProcessingRuntime) bundledMalwareIdentity() (*bundledDefinitionSnapshot, bool) {
+	if runtime == nil || !runtime.bundledScanner.Load() {
+		return nil, false
+	}
+	snapshot := runtime.bundledDefinition.Load()
+	if snapshot == nil {
+		return nil, false
+	}
+	now := time.Now()
+	if runtime.now != nil {
+		now = runtime.now()
+	}
+	if !snapshot.set.Fresh(now) {
+		return nil, false
+	}
+	status, err := runtime.definitionStatus()
+	if err != nil || status.ActiveInvalid || status.Active.Fingerprint != snapshot.set.Fingerprint ||
+		status.Active.DailyVersion != snapshot.set.DailyVersion || !status.Active.BuiltAt.Equal(snapshot.set.BuiltAt) {
+		return nil, false
+	}
+	return snapshot, true
+}
+
+func (runtime *managedProcessingRuntime) definitionStatus() (capabilities.DefinitionStatus, error) {
+	if runtime.readBundledDefinitions != nil {
+		return runtime.readBundledDefinitions()
+	}
+	return capabilities.ReadDefinitionStatus()
 }
 
 func (runtime *managedProcessingRuntime) initializeControlPlane(config backupasset.ProcessingConfig) error {
@@ -507,7 +595,7 @@ func (runtime *managedProcessingRuntime) malwareSafetyForAsset(
 	if !ok {
 		return decision, processing.ErrInvalidContract
 	}
-	pipeline, err := runtime.activePipelineFingerprint(ctx, profile.Capability, profile.OutputProfile)
+	pipeline, bundleFingerprint, err := runtime.currentMalwareIdentity(ctx)
 	if err != nil {
 		return decision, err
 	}
@@ -515,7 +603,6 @@ func (runtime *managedProcessingRuntime) malwareSafetyForAsset(
 		return decision, nil
 	}
 	decision.Active = true
-	bundleFingerprint, err := runtime.activeUpdaterFingerprint(ctx)
 	if err != nil || bundleFingerprint == "" {
 		return decision, errors.Join(processing.ErrInvalidContract, err)
 	}
@@ -552,6 +639,11 @@ func (runtime *managedProcessingRuntime) malwareSafetyForAsset(
 		decision.Status = capabilityspec.ScanStale
 		return decision, runtime.requestMalwareContinuation(ctx, asset, profile, pipeline)
 	}
+	currentPipeline, currentBundle, identityErr := runtime.currentMalwareIdentity(ctx)
+	if identityErr != nil || currentPipeline != pipeline || currentBundle != bundleFingerprint {
+		decision.Status = capabilityspec.ScanStale
+		return decision, nil
+	}
 	decision.Status = result.Result
 	switch result.Result {
 	case capabilityspec.ScanNoFinding:
@@ -585,11 +677,10 @@ func (runtime *managedProcessingRuntime) recoverySecurityObservation(
 	if !ok {
 		return managedProcessingRecoverySecurityObservation{}, backupasset.ErrCapabilityUnavailable
 	}
-	pipeline, err := runtime.activePipelineFingerprint(nonNilRuntimeContext(ctx), profile.Capability, profile.OutputProfile)
+	pipeline, bundleFingerprint, err := runtime.currentMalwareIdentity(nonNilRuntimeContext(ctx))
 	if err != nil || pipeline == "" {
 		return managedProcessingRecoverySecurityObservation{}, fmt.Errorf("%w: Processing pipeline evidence unavailable", backupasset.ErrCapabilityUnavailable)
 	}
-	bundleFingerprint, err := runtime.activeUpdaterFingerprint(nonNilRuntimeContext(ctx))
 	if err != nil || bundleFingerprint == "" {
 		return managedProcessingRecoverySecurityObservation{}, fmt.Errorf("%w: Processing signature bundle unavailable", backupasset.ErrCapabilityUnavailable)
 	}
@@ -610,6 +701,10 @@ func (runtime *managedProcessingRuntime) recoverySecurityObservation(
 		result.SignatureBundleFingerprint != bundleFingerprint ||
 		(result.Result != capabilityspec.ScanNoFinding && result.Result != capabilityspec.ScanFinding) {
 		return managedProcessingRecoverySecurityObservation{}, fmt.Errorf("%w: incomplete current malware evidence", backupasset.ErrCapabilityUnavailable)
+	}
+	currentPipeline, currentBundle, identityErr := runtime.currentMalwareIdentity(nonNilRuntimeContext(ctx))
+	if identityErr != nil || currentPipeline != pipeline || currentBundle != bundleFingerprint {
+		return managedProcessingRecoverySecurityObservation{}, fmt.Errorf("%w: Processing identity changed", backupasset.ErrCapabilityUnavailable)
 	}
 	canonical := backupasset.NewCanonicalSHA256()
 	canonical.String("xirang/recovery/security-finding-set/v1")
@@ -739,11 +834,10 @@ func (runtime *managedProcessingRuntime) guidedMalwareAdmission(ctx context.Cont
 	if !ok || runtime.malwareEvidence == nil {
 		return false, managedRecoveryEligibilityUnavailable()
 	}
-	pipeline, err := runtime.activePipelineFingerprint(ctx, profile.Capability, profile.OutputProfile)
+	pipeline, bundle, err := runtime.currentMalwareIdentity(ctx)
 	if err != nil || pipeline == "" {
 		return false, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
-	bundle, err := runtime.activeUpdaterFingerprint(ctx)
 	if err != nil || bundle == "" {
 		return false, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
@@ -1003,6 +1097,9 @@ func (runtime *managedProcessingRuntime) initialize(ctx context.Context, config 
 		return err
 	}
 	sink.SetMetrics(runtime.metrics)
+	if runtime.bundledProcessingFingerprint != "" {
+		sink.SetPublicationIdentityTx(runtime.activePublicationIdentityTx)
+	}
 	reconciler, err := processing.NewReconciler(coordinator, grants, runtime.now, processing.ReconcilerConfig{
 		BatchSize: config.DerivedStore.ReconcileBatchSize, RetryBase: config.RetryBase, RetryMaxDelay: config.RetryMaxDelay,
 	})
@@ -1065,6 +1162,32 @@ func (runtime *managedProcessingRuntime) activePipelineFingerprint(
 	if runtime == nil || capability == "" || outputProfile == "" {
 		return "", processing.ErrProtocolUnavailable
 	}
+	if runtime.bundledProcessingFingerprint != "" {
+		fingerprint := runtime.bundledProcessingFingerprint
+		snapshot := runtime.bundledDefinition.Load()
+		if snapshot != nil {
+			if capability == capabilityspec.CapabilityMalwareScan {
+				now := time.Now()
+				if runtime.now != nil {
+					now = runtime.now()
+				}
+				if !snapshot.set.Fresh(now) {
+					return "", nil
+				}
+			}
+			pipeline, _ := snapshot.registry.ActivePipelineFingerprint(capability, outputProfile)
+			return pipeline, nil
+		}
+		if capability == capabilityspec.CapabilityMalwareScan {
+			return "", nil
+		}
+		registry, err := productionCapabilityRegistryForFingerprint(fingerprint)
+		if err != nil {
+			return "", err
+		}
+		pipeline, _ := registry.ActivePipelineFingerprint(capability, outputProfile)
+		return pipeline, nil
+	}
 	fingerprint, err := runtime.activeUpdaterFingerprint(nonNilRuntimeContext(ctx))
 	if err != nil {
 		return "", err
@@ -1091,6 +1214,9 @@ func (runtime *managedProcessingRuntime) activePublicationIdentityTx(
 ) (processing.ActivePublicationIdentity, error) {
 	if runtime == nil || tx == nil || capability == "" || outputProfile == "" {
 		return processing.ActivePublicationIdentity{}, processing.ErrProtocolUnavailable
+	}
+	if runtime.bundledProcessingFingerprint != "" && capability == capabilityspec.CapabilityMalwareScan {
+		return runtime.bundledPublicationIdentityTx(nonNilRuntimeContext(ctx), tx, capability, outputProfile)
 	}
 	fingerprint, err := runtime.activeProcessingFingerprintTx(nonNilRuntimeContext(ctx), tx, true)
 	if err != nil {
@@ -1144,9 +1270,17 @@ func (runtime *managedProcessingRuntime) reconcileActivePipelines(ctx context.Co
 	if err != nil {
 		return err
 	}
+	if runtime.bundledProcessingFingerprint != "" {
+		if snapshot := runtime.bundledDefinition.Load(); snapshot != nil {
+			registry = snapshot.registry
+		}
+	}
 	targets := make([]processing.InvalidationTarget, 0, len(capabilityspec.WorkerProfiles()))
 	seen := make(map[string]bool, len(capabilityspec.WorkerProfiles()))
 	for _, profile := range capabilityspec.WorkerProfiles() {
+		if runtime.bundledProcessingFingerprint != "" && profile.Capability == capabilityspec.CapabilityMalwareScan && !runtime.bundledScannerAvailable() {
+			continue
+		}
 		key := profile.Capability + "\x00" + profile.OutputProfile
 		if seen[key] {
 			continue
@@ -1375,6 +1509,7 @@ func (runtime *managedProcessingRuntime) ProcessingUpdaterStatus(ctx context.Con
 	if runtime.bundledProcessingFingerprint != "" {
 		result.Enabled = false
 		result.OnlineEnabled = false
+		result.BundledDefinitions = runtime.bundledDefinitionsStatus()
 		return result, nil
 	}
 	var row model.BackupAssetUpdaterMetadata
@@ -2471,6 +2606,7 @@ func (runtime *managedProcessingRuntime) StopAccepting() {
 		return
 	}
 	runtime.ready.Store(false)
+	runtime.setBundledPull(false)
 	runtime.mu.RLock()
 	protocol := runtime.workerProtocol
 	runtime.mu.RUnlock()

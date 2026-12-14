@@ -28,6 +28,7 @@ type Runner struct {
 	config     RunnerConfig
 	resolver   executableResolver
 	testDirect bool
+	definition DefinitionSet
 }
 
 type runnerInputStorage uint8
@@ -46,6 +47,19 @@ func NewRunner(config RunnerConfig) (*Runner, error) {
 func NewBundledRunner(config RunnerConfig) (*Runner, error) {
 	config.inputStorage = runnerInputAnonymous
 	return newRunner(config)
+}
+
+// WithBundledDefinition binds a runner to one validated immutable generation.
+func (runner *Runner) WithBundledDefinition(definition DefinitionSet) (*Runner, error) {
+	if runner == nil || runner.config.inputStorage != runnerInputAnonymous {
+		return nil, ErrInvalidInvocation
+	}
+	if _, err := DefinitionDirectory(definition.Fingerprint); err != nil {
+		return nil, ErrInvalidInvocation
+	}
+	bound := *runner
+	bound.definition = definition
+	return &bound, nil
 }
 
 func newRunner(config RunnerConfig) (*Runner, error) {
@@ -132,6 +146,10 @@ func (runner *Runner) RunInput(ctx context.Context, invocation ToolInvocation, i
 	if err := invocation.Validate(); err != nil {
 		return ToolResult{}, err
 	}
+	if runner.config.inputStorage == runnerInputAnonymous && invocation.ArgProfile == ArgsClamScan &&
+		!runner.definition.Fresh(time.Now().UTC()) {
+		return ToolResult{}, ErrToolFailed
+	}
 	workspace, err := os.MkdirTemp(runner.config.WorkspaceRoot, "job-")
 	if err != nil {
 		return ToolResult{}, ErrSecureWorkspaceUnavailable
@@ -201,6 +219,9 @@ func (runner *Runner) RunInput(ctx context.Context, invocation ToolInvocation, i
 	command.Env = runtimeEnvironment(invocation.Environment, workspace, output, invocation.InputMode, inputPath, invocation.Limits)
 	if runner.config.inputStorage == runnerInputAnonymous {
 		command.Env = append(command.Env, "XIRANG_BUNDLED_WORKSPACE=1")
+		if invocation.ArgProfile == ArgsClamScan {
+			command.Env = append(command.Env, "XIRANG_BUNDLED_DEFINITION="+runner.definition.Fingerprint)
+		}
 	}
 	if inputFile != nil {
 		command.ExtraFiles = []*os.File{inputFile}

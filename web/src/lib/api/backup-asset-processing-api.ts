@@ -2,6 +2,7 @@ import type {
   AssetRef,
   BackupProcessingAdminControl,
   BackupProcessingBackfillPolicy,
+  BackupProcessingBundledDefinitions,
   BackupAssetProcessingState,
   BackupProcessingCoverage,
   BackupProcessingCoverageBucket,
@@ -404,14 +405,33 @@ export function mapProcessingUpdaterCandidates(value: unknown): BackupProcessing
   return raw.items.map(mapUpdaterCandidate);
 }
 
+function mapBundledDefinitions(value: unknown): BackupProcessingBundledDefinitions {
+  const raw = rawObject(
+    value,
+    ["state", "last_update_failed"],
+    ["daily_version", "built_at", "checked_at", "next_check"]
+  );
+  return {
+    state: closedValue(raw.state, ["current", "updating", "expiring", "expired", "unavailable"] as const),
+    dailyVersion: raw.daily_version === undefined ? null : positiveInteger(raw.daily_version, 1, Number.MAX_SAFE_INTEGER),
+    builtAt: utcTime(raw.built_at, true),
+    checkedAt: utcTime(raw.checked_at, true),
+    nextCheck: utcTime(raw.next_check, true),
+    lastUpdateFailed: booleanValue(raw.last_update_failed),
+  };
+}
+
 export function mapProcessingUpdaterStatus(value: unknown): BackupProcessingUpdaterStatus {
-  const raw = rawObject(value, ["schema_version", "enabled", "online_enabled"], ["active"]);
+  const raw = rawObject(value, ["schema_version", "enabled", "online_enabled"], ["active", "bundled_definitions"]);
   if (raw.schema_version !== 1) throw new Error("invalid backup processing response");
   return {
     schemaVersion: 1,
     enabled: booleanValue(raw.enabled),
     onlineEnabled: booleanValue(raw.online_enabled),
     active: raw.active === undefined || raw.active === null ? null : mapUpdaterCandidate(raw.active),
+    bundledDefinitions: raw.bundled_definitions === undefined || raw.bundled_definitions === null
+      ? null
+      : mapBundledDefinitions(raw.bundled_definitions),
   };
 }
 

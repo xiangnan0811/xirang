@@ -16,6 +16,10 @@ import {
 } from "@/features/backup-assets/backup-assets-route-state";
 import { BackupAssetsWorkspace } from "@/features/backup-assets/backup-assets-workspace";
 import { BackupFileSourceCompare } from "@/features/backup-assets/backup-file-source-compare";
+import {
+  ProcessingCoverageDialog,
+  type ProcessingCoverageRuntime,
+} from "@/features/backup-assets/processing-coverage-dialog";
 import { BackupFileSourceControls } from "@/features/backup-assets/backup-file-source-controls";
 import { useBackupFileSources } from "@/features/backup-assets/use-backup-file-sources";
 import {
@@ -124,7 +128,10 @@ function BackupsDataWorkspace({
       </h2>
       {role === "admin" || role === "operator" ? <StepUpPrerequisiteNotice className="m-3" /> : null}
       {showOnboarding ? (
-        <BackupFilesOnboarding canManage={role === "admin" && !authTransitioning} />
+        <BackupFilesOnboarding
+          canManage={role === "admin" && !authTransitioning}
+          processingRuntime={{ token, role, ensureStepUpProof }}
+        />
       ) : (
         <>
           <BackupFileSourceControls
@@ -204,7 +211,13 @@ function isOrdinaryBrowseRoute(route: BackupAssetsRouteState): boolean {
     !route.favoriteOnly;
 }
 
-function BackupFilesOnboarding({ canManage }: { canManage: boolean }) {
+function BackupFilesOnboarding({
+  canManage,
+  processingRuntime,
+}: {
+  canManage: boolean;
+  processingRuntime: ProcessingCoverageRuntime;
+}) {
   const { t } = useTranslation();
   const linkClassName = "touch-target min-h-11 lg:min-h-9";
   return (
@@ -230,6 +243,7 @@ function BackupFilesOnboarding({ canManage }: { canManage: boolean }) {
                   {t("backupAssets.sources.onboarding.openReadiness")}
                 </Link>
               </Button>
+              <ProcessingCoverageDialog runtime={processingRuntime} variant="outline" className={linkClassName} />
             </>
           ) : (
             <Button size="sm" variant="outline" className={linkClassName} asChild>

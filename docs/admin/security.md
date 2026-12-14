@@ -223,6 +223,8 @@ admin 主会话、专用 `system.backup_download` TOTP proof，以及
 
 ## 备份资产 Worker 与 updater 信任边界
 
+内置 ClamAV 的下载进程与无网扫描 Worker 分离。下载使用镜像内的 FreshClam，来源固定为官方病毒库服务，不能通过页面或 API 指定其他下载地址。新库在私有目录验签并使用当前引擎试扫，通过后才在任务之间切换。正在处理的任务沿用开始时的版本。旧版本的无发现结论不能作为新版本的安全证据。独立 Worker 的离线签名包流程不受影响。
+
 备份资产 Worker 当前是默认关闭、非 GA 的可选本地 profile，没有稳定公共 Worker 镜像或 Docker Hub/GitHub Release 发布合同。官方 All-in-One Core 和公开端口 `10761` 不变。未部署 Worker 时，仍获准的 Catalog、原生预览和下载可继续使用；受管 Recovery 另依赖 Processing 就绪与恶意软件证据，不能承诺无 Worker 可恢复，完整要求见[处理与导出合同](../spec/domains/backup-processing-export.md)。
 
 按[部署指南](../deployment.md)保留 Compose 的固定用户、独立 socket volume、只读文件系统、无网络、资源限制和敏感 tmpfs 配置。Parser 不能挂载数据库、源备份、Docker socket、updater 凭据或可写 bundle。容器禁止 swap 仍不能替代宿主的禁用或受审计加密 swap 配置。

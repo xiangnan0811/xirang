@@ -6,7 +6,8 @@ FROM docker.io/linnea7171/xirang@sha256:b0bb6e50c4f6088db49ea24d1ca96863f1951706
 FROM docker.io/linnea7171/xirang@sha256:80a4ce3a77a332ab111dba55a4150b25c903d883c141a5e88b30cfaacb114a27 AS worker-runtime-inputs
 
 # The signed CVD archives are architecture-independent. Only the archive
-# files are consumed from this vendor image, including on arm64 builds.
+# files are consumed from this vendor image, including on arm64 builds. CI and
+# release may override this named stage with one verified, immutable amd64 image.
 FROM --platform=linux/amd64 docker.io/clamav/clamav@sha256:da28621f5977713cba8a53d0e06e7dd53320a06fa9532d9c780c888a2b673eb1 AS scanner-definitions
 
 FROM docker.io/linnea7171/xirang@sha256:3e4c9ad8b3fd601ce93e5a8f7a77a639efe8d7d36846846c5179f89175f89d86 AS web-builder

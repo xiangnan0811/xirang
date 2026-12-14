@@ -380,8 +380,8 @@ func TestSandboxInvocationAcceptsOnlyFixedAnonymousInputAlias(t *testing.T) {
 	workspace := "/dev/shm/xirang-asset-jobs/job-anonymous"
 	environment := sandboxEnvironment{
 		Workspace: workspace, InputMode: "path", InputPath: "/proc/self/fd/3",
-		BundledWorkspace: true,
-		OutputDir:        filepath.Join(workspace, "output"), HomeDir: filepath.Join(workspace, "home"),
+		BundledWorkspace: true, DefinitionFingerprint: strings.Repeat("a", 64),
+		OutputDir: filepath.Join(workspace, "output"), HomeDir: filepath.Join(workspace, "home"),
 		CPUSeconds: 600, MemoryBytes: 2 << 30, FileBytes: 64 << 10, MaxProcesses: 16,
 	}
 	invocation, err := parseSandboxInvocation([]string{"--executable-id=clamscan", "--arg-profile=clam_scan_v1"}, environment)
@@ -392,6 +392,33 @@ func TestSandboxInvocationAcceptsOnlyFixedAnonymousInputAlias(t *testing.T) {
 		environment.InputPath = path
 		if _, err := parseSandboxInvocation([]string{"--executable-id=clamscan", "--arg-profile=clam_scan_v1"}, environment); err == nil {
 			t.Fatalf("accepted input alias %q", path)
+		}
+	}
+}
+
+func TestBundledClamUsesOnlySelectedDefinition(t *testing.T) {
+	workspace := "/dev/shm/xirang-asset-jobs/job-definition"
+	environment := sandboxEnvironment{
+		Workspace: workspace, InputMode: "path", InputPath: "/proc/self/fd/3", BundledWorkspace: true,
+		OutputDir: filepath.Join(workspace, "output"), HomeDir: filepath.Join(workspace, "home"),
+		CPUSeconds: 600, MemoryBytes: 2 << 30, FileBytes: 64 << 10, MaxProcesses: 16,
+	}
+	args := []string{"--executable-id=clamscan", "--arg-profile=clam_scan_v1"}
+	for _, fingerprint := range []string{"", "../active", strings.Repeat("A", 64), strings.Repeat("a", 63)} {
+		environment.DefinitionFingerprint = fingerprint
+		if _, err := parseSandboxInvocation(args, environment); err == nil {
+			t.Fatalf("accepted invalid definition %q", fingerprint)
+		}
+	}
+	for _, fingerprint := range []string{strings.Repeat("a", 64), strings.Repeat("b", 64)} {
+		environment.DefinitionFingerprint = fingerprint
+		invocation, err := parseSandboxInvocation(args, environment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "--database=/var/lib/xirang/asset-worker-bundles/bundles/" + fingerprint + "/clamav"
+		if !containsSandboxArgument(invocation.Args, want) || containsSandboxArgument(invocation.Args, "--database=/var/lib/xirang/asset-worker-bundles/active/clamav") {
+			t.Fatalf("scanner did not bind selected generation: %v", invocation.Args)
 		}
 	}
 }
