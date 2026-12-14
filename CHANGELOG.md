@@ -10,6 +10,13 @@
 
 - 保全数据库、配置、密钥和备份并排空旧进程后，按原方式换用新版镜像。无需新增挂载、配置项或数据库迁移。自动更新需要访问 ClamAV 官方服务。重建容器会丢弃本地更新缓存，离线重建前请确认镜像日库仍在有效期内。回退到 0.79.0 后日库仍随旧镜像固定，可能重新出现过期问题。
 
+## [0.80.0](https://github.com/xiangnan0811/xirang/compare/v0.79.0...v0.80.0) (2026-12-14)
+
+
+### ✨ Features
+
+* **backup:** 支持内置 ClamAV 病毒库自动更新与安全热切换 ([#801](https://github.com/xiangnan0811/xirang/issues/801)) ([3088cda](https://github.com/xiangnan0811/xirang/commit/3088cdaee0507daff95bcfc071edd0db55c67e3e))
+
 ## [0.79.0](https://github.com/xiangnan0811/xirang/compare/v0.78.3...v0.79.0) (2026-12-13)
 
 ### 备份与恢复
