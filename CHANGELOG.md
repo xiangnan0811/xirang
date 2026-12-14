@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 构建与发布
+
+- 修复 Docker Hub 将镜像配置下载重定向到带签名的存储地址时，额外的 Registry 授权头可能导致 HTTP 400 的问题。保留镜像摘要和病毒库签名验证。
+
 ## [0.80.0](https://github.com/xiangnan0811/xirang/compare/v0.79.0...v0.80.0) (2026-12-14)
 
 ### 备份与恢复

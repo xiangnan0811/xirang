@@ -222,7 +222,11 @@ class Registry:
                     self.tokens[repository] = json.load(response)["token"]
             endpoint = "blobs" if blob else "manifests"
             url = f"https://registry-1.docker.io/v2/{repository}/{endpoint}/{tag}"
-            request = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.tokens[repository], "Accept": ACCEPT})
+            request = urllib.request.Request(url)
+            # Blob downloads can redirect to a URL with its own signed parameters.
+            request.add_unredirected_header("Authorization", "Bearer " + self.tokens[repository])
+            if not blob:
+                request.add_unredirected_header("Accept", ACCEPT)
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
                     raw = response.read(MAX_JSON + 1)
