@@ -43,6 +43,8 @@ GitHub 设置应保护 `main`、禁止直接 push、要求 CI 通过、使用 sq
 
 两个平台均需通过 `scripts/test-bundled-scanner.py` 的干净与 EICAR 归档检查。运行时验收需在独立实例中检查下载进程权限、真实签名、重新握手、过期拒绝、无网保持、损坏拒绝和重启复验。下载不应赋予 Worker 网络权限。首次引入自动更新的版本需在发行说明中列明出站连接、容器重建缓存边界和旧版回退后的定义时效。
 
+[0.80.0 发行说明](../../CHANGELOG.md#0800-2026-12-14)覆盖 #801 引入的内置自动更新。复核正式制品时，对照选种步骤和两个架构的实际构建日志，并检查成品内三份 CVD 与该轮固定输入一致。启动后日库可能已自动更新，核对镜像初始库应直接读取未经启动的制品。
+
 普通 PR 的提交语义和合并前门禁由贡献指南规定。合并后检查 [Release Please](../../.github/workflows/release-please.yml) 是否成功创建或更新 Release PR；没有生成正式 release 时，交付说明明确记录没有预期的 GitHub Release 或 Docker Hub 发布，仍需处理自动化失败。
 
 Core PostgreSQL client／`libpq` 与 Worker 传递 `libpq` 的 `18.6-r0` → `18.7-r0`
