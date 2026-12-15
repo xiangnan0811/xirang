@@ -15,6 +15,13 @@
 - 换版后执行的作业使用新的就绪检查时限。已保存的有效复查结果会自动生效，无需重新恢复。
 - 回退前先核对目标目录和服务状态，恢复数据库快照不会撤销已交付的文件或已启动的容器。回退至 `v0.80.1` 后，旧页面可能仍显示首次检查超时，部分大文件也可能再次因扫描误判而无法恢复。
 
+## [0.80.2](https://github.com/xiangnan0811/xirang/compare/v0.80.1...v0.80.2) (2026-12-15)
+
+
+### 🐛 Bug Fixes
+
+* **recovery:** 修复快捷恢复就绪状态、传输进度和内置扫描器大文件误判 ([#805](https://github.com/xiangnan0811/xirang/issues/805)) ([11a92b7](https://github.com/xiangnan0811/xirang/commit/11a92b7342b1bc621d032e33dc5ff773ef7dc1f8))
+
 ## [0.80.1](https://github.com/xiangnan0811/xirang/compare/v0.80.0...v0.80.1) (2026-12-14)
 
 ### 构建与发布
