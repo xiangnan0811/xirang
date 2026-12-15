@@ -58,6 +58,19 @@ describe("guided recovery history wire", () => {
     expect(product.value.items[0]).toMatchObject({ taskId: null, taskName: null, nodeName: null, failureCode: null });
   });
 
+  it("maps the latest readiness check beside the recorded failure", () => {
+    const product = mapGuidedHistoryPage(rawPage([rawItem({
+      failure_code: "readiness_timeout", guided_readiness: { status: "ready", checked_at: "2026-12-12T15:50:50Z" },
+    })]));
+    expect(product).toMatchObject({
+      status: "available",
+      value: { items: [{
+        failureCode: "readiness_timeout",
+        guidedReadiness: { status: "ready", checkedAt: Date.parse("2026-12-12T15:50:50Z") },
+      }] },
+    });
+  });
+
   it.each([
     ["a non-opaque job id", { job_id: "../x" }],
     ["an unknown job state", { state: "exploded" }],
@@ -69,6 +82,11 @@ describe("guided recovery history wire", () => {
     ["a control character in a label", { node_name: "nas\u0007" }],
     ["a malformed failure code", { failure_code: "Timeout!" }],
     ["a non-positive node", { target_node_id: 0 }],
+    ["an unknown readiness status", { guided_readiness: { status: "healthy", checked_at: "2026-12-12T15:50:50Z" } }],
+    ["a readiness check before the restore", { guided_readiness: { status: "ready", checked_at: "2026-12-12T15:00:00Z" } }],
+    ["a readiness check of undelivered files", {
+      files_published: false, guided_readiness: { status: "ready", checked_at: "2026-12-12T15:50:50Z" },
+    }],
   ])("rejects the whole page for %s", (_label, overrides) => {
     expect(mapGuidedHistoryPage(rawPage([rawItem(overrides)])).status).toBe("unavailable");
   });

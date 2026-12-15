@@ -227,7 +227,9 @@ Repository 独立解析、捕获与重验 Rsync 恢复源时，每一阶段在 P
 
 Recovery 创建计划（含 caller-owned transaction 入口）在计算意图摘要前，将新签发的 preflight 期限按实际数据库表示固定：PostgreSQL 使用 UTC 微秒向下截断，SQLite 保留纳秒。合法重放使用原持久期限和完整身份，不改写历史计划或引入时间容差。preflight evaluator、生产 target 和持久服务共用注入时钟；目标及外部观察完成后重新取时，拒绝零值、回拨、未来观察和已到期 permit／证据。快照预算以开始时间冻结，提交与事务重验不能早于完成时间或越过原计划／快照期限。
 
-计划和预检快照沿用固定的 `PreflightExpiresAt`。已接收作业以源租约记录的绝对期限 D 为准，通常仍受预检期限约束，[新接收的快捷直接路径隔离恢复](#快捷恢复交付)使用该节的执行期限。工作器和 checkpoint 继续核对同一持久 D 和冻结的预检身份。外部观察的 `ObservationExpiresAt` 只限定本次决定的新鲜度 F。作业和 exact-mirror 确认窗口使用各自的原期限。预检持久化携带原 sealed authority，经 adapter 同事务重验。每次新许可和成功投影重新观察，并在 effect 事务中重验同一 seal、耐久绑定及当前 F/D。观察后、事务内及返回前重新取时，等于期限或回拨均回滚。已签发 permit 继续受 grant、lease、fence、D 和既有操作前后身份检查约束。
+计划和预检快照沿用固定的 `PreflightExpiresAt`。已接收作业以源租约记录的绝对期限 D 为准，通常仍受预检期限约束，[新接收的快捷直接路径隔离恢复](#快捷恢复交付)使用该节的执行期限。工作器和 checkpoint 继续核对同一持久 D 和冻结的预检身份。外部观察的 `ObservationExpiresAt` 只限定本次决定的新鲜度 F。作业和 exact-mirror 确认窗口使用各自的原期限。预检持久化携带原 sealed authority，经 adapter 同事务重验。除下述只读就绪回执外，每次新许可和成功投影重新观察，并在 effect 事务中重验同一 seal、耐久绑定及当前 F/D。观察后、事务内及返回前重新取时，等于期限或回拨均回滚。已签发 permit 继续受 grant、lease、fence、D 和既有操作前后身份检查约束。
+
+快捷恢复自动检查的直接路径身份观察，从最后一次匹配的远端身份采样起计算新鲜期。检查必须在有效许可下派发。在检查预算内取得就绪回执后，允许使用本次检查的派发证据提交该回执，即使等待期间 F 已过。提交事务仍须重验持久授权、目标绑定、租约、尝试与 D，不得凭该证据执行新的远端操作。本地提交失败时按已保存的交付和启动事实收尾，不能将其误判为派发不明。
 
 job-bound 权威使用私有 current-target expectation，绑定当前 job、attempt/node/source fence、完整有序 checkpoint 历史及冻结 chain；source token 仅进入私有摘要。首次未 armed 的写入要求空历史与冻结目标；其后 in-place anchor 已完成时，以对应唯一 checkpoint 和 item 的精确摘要／长度验证当前文件；发布后未 checkpoint 的 anchor 仅在当前首个 pending create/overwrite 已通过真实 verification 后用于成功投影。原 preflight 身份不改写，chain 不充当 filesystem revision。内容验证必须有界完整读取并成功 Close，前后校验 canonical root、parent、安全 metadata 与文件稳定性；事务内重验不执行远端 I/O，也不保证观察之后远端从未变化。
 
@@ -292,8 +294,12 @@ SFTP v3 的合法 NAME 包可以仅含 `.` 与 `..`；有界读取器最多连�
 - Core 交付工具随镜像提供 Linux amd64/arm64 制品，仅在已接收的作业内按目标节点架构暂存及校验。工作器在每个远端效果前验证同一作业的源与节点租约和尝试身份，记录派发事实，遇无法确认的效果停止重放。工具验证目标身份和容量，用同挂载的已验证完整清单原子发布新目录。已有目的地、路径或挂载漂移均不得覆盖。临时工作区和结果集清理不拥有已交付目录。
 - 快捷恢复在目标端私有工作区内以有界 SFTP 流水线传输文件及交付工具。快捷直接路径的普通文件可在目标本机计算 SHA-256，校验读取前后的文件身份、权限、长度和稳定性。缺少本地校验工具时保留 SFTP 回读，身份或内容不匹配时拒绝继续。不能跳过写入后确认、逐项验证和交付前完整清单校验。直接路径的私有工作区及普通文件、目录、相对符号链接的创建和校验可跨越同一次尝试的成功续租。
 - `POST /recovery-plans/:id/launch-preview` 只观察发起人的计划和目标启动条件。可选 `management` 与启动意图和幂等重放绑定，省略时兼容原 Engine 模式。原生 Compose 仅使用受控生成的配置和独立项目名。已有资源冲突不得主动接管、重建或删除。派发前持久记录，收齐各服务真实容器、镜像和网络身份后再记成功，派发后无法确认时禁止重放。
-- 进度的 `events`、`heartbeat_at`、`verified_bytes`、`operation`、`checks` 均为可选观察。校验量累计当前项通过的完整读取，多次验证可能超过文件长度。`finished_at` 只使用可确认的作业结束时间。失败阶段与已确认的 `app_started` 分别提供，不能根据 `start_requested` 推断启动结果。
-- `readiness_failed` 表示应用检查明确未通过，`readiness_timeout` 表示检查超过预算，作业绝对执行期限优先。`POST /recovery-jobs/:id/recheck` 仅对已结束且有交付及启动证据的本人作业复查。按保留的标识核验服务，记录 `last_check`，保留原终态和结束时间。缺少必需的旧回执时不声称复查成功。通知语义见[告警与健康](alerting-health.md)。
+- 进度的 `events`、`heartbeat_at`、`verified_bytes`、`operation`、`checks` 均为可选观察。`checks` 计检查尝试。切换阶段或条目时清除上一操作。接收进度在已确认字节基础上计入正在上传或校验的下一项已传字节，条目落账后不能再加一次。显示数值和进度条必须一致且不超过总量。`verified_bytes` 只用于累计读取工作量统计，用户看到的单项校验大小至多为文件本身的大小。
+- `progress.attempt_id` 是可选的执行尝试标识。仅同一次尝试允许沿用之前观察到的上传进度。接管后或缺少尝试标识时，以已确认记录和当次观察为准，不得仅按作业接收时间沿用旧尝试的字节数。
+- `readiness_failed` 表示检查明确未通过，`readiness_timeout` 表示超过检查预算。自动检查从持久记录进入检查开始，共享 120 秒，重试和多个服务不重新计时。后台超期结算留出 20 秒收尾时间，作业绝对期限优先。`finished_at` 仅取可确认的结束时间，失败阶段与已确认的 `app_started` 分别提供。
+- `POST /recovery-jobs/:id/recheck` 仅对已结束且有交付及启动证据的本人作业复查。按保留的标识核验服务，保存 `last_check`。同一基线的并发复查不能覆盖先提交的有效结果。作业详情、交付详情和快捷恢复列表按同一规则返回可选 `guided_readiness`，包含 `status`（`ready`、`not_ready` 或 `unknown`）和 `checked_at`。仅在可信的已交付、已启动且无未决操作的记录上，用最新有效复查更新当前状态。保留原始执行结论和结束时间。通知语义见[告警与健康](alerting-health.md)。
+- 交付详情以 `recheck_available` 表明能否复查。旧记录只写有检查阶段、没有明确的启动证据时，不允许凭该阶段推断已启动。单独的 `last_check` 不能替代当前状态判定或开放访问链接。
+- 对可能出现在不同阶段的 `execution_timeout` 和 `unavailable`，只有有效持久进度证明停止在 `checking`，且发布与全部启动回执完整时，最新可信复查才能更新任务当前状态。启动阶段的错误、未确认派发或缺失阶段都不能据此显示成功。
 - 新接收的快捷直接路径隔离恢复须在预检有效期内完成接收，消费绑定本次意图的单次 TOTP 证明及写入授权。接收后的作业绝对期限为接收时间加执行时限，排队时间也计入；已消费的短期写入授权或原登录会话到期、登出均不缩短该期限。作业继续使用接收时绑定的预检，工作器持续验证当前源、节点和尝试租约。续租及接管继承已记录的绝对期限；既有作业及恢复点不改写，其他恢复路径保持原期限规则。
 - `GET /recovery-jobs/:id/delivery` 可附带 `progress`：`stage` 为 `preparing`、`uploading`、`verifying`、`publishing`、`starting` 或 `checking`，`started_at`、`deadline_at`、`updated_at` 为 UTC RFC3339 时间。可选非负整数 `item_index` 为从 1 开始的当前处理位置，`item_bytes` 为当前条目大小，`transferred_bytes` 仅为观察到的当前条目上传字节，`bytes_per_second` 为观察到的上传速率，`ssh_connect_ms` 为 SSH 建连耗时而非网络往返时间。可选 `network_issue` 为 `slow_connection`、`disconnected` 或 `timeout`，仅在有实际证据时提供。缺少进度或旧响应仍须正常显示；进度和网络提示只反映观察，不代替已确认的作业、文件交付及启动结果，也不把浏览器与 Core 的连接状态当作目标 SSH 连接状态。
 - 已确认超过绝对期限的作业通过交付视图返回 `failure_code: execution_timeout`。若已有派发且缺少结果回执，则继续显示 `unknown` 和 `dispatch_unknown`。超时结算保留此前已确认的写入量和文件交付证据，且不会重放未知的远端效果。

@@ -22,7 +22,7 @@ import {
   type GuidedHistoryStatus,
 } from "@/lib/api/guided-recovery-history-api";
 import { formatTime, formatTimeOnly } from "@/lib/date-utils";
-import { cn, formatBytes } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 
 import { guidedFailureKey } from "./guided-recovery-model";
 import {
@@ -186,7 +186,6 @@ export function RecoveryHistoryPanel({ token, taskId, recoveryPointId, refreshMs
             ) : null}
           </span>
         )}
-        description={<span className="block max-w-3xl">{t(`${H}.description`)}</span>}
         actions={(
           <div className="flex flex-wrap items-center justify-end gap-2">
             {view !== null ? (
@@ -235,7 +234,7 @@ export function RecoveryHistoryPanel({ token, taskId, recoveryPointId, refreshMs
                 onClick={() => setStatus(tab)}
                 onKeyDown={(event) => handleTabKeyDown(event, index)}
                 className={cn(
-                  "touch-target min-h-11 flex-1 rounded-md px-3 text-sm font-medium transition-colors lg:min-h-8",
+                  "touch-target min-h-11 flex-auto whitespace-nowrap rounded-md px-2.5 text-sm font-medium transition-colors sm:px-3 lg:min-h-8",
                   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   status === tab
                     ? "bg-card text-foreground shadow-sm"
@@ -533,7 +532,9 @@ function RecoveryHistoryRow({
   const started = formatTime(new Date(item.createdAt).toISOString());
   const href = recoveryHistoryDetailHref(item);
   const destination = item.absoluteDestination ?? item.destination;
-  const showFailure = item.failureCode !== null && (status.tone === "warning" || status.tone === "destructive");
+  // A later readiness check supersedes the recorded failure; the detail keeps it in the execution record.
+  const showFailure = item.failureCode !== null && item.guidedReadiness === null &&
+    (status.tone === "warning" || status.tone === "destructive");
   const percent = item.totalItems > 0 ? Math.min(100, Math.round((item.completedItems / item.totalItems) * 100)) : null;
 
   const copyLink = async () => {
@@ -549,12 +550,7 @@ function RecoveryHistoryRow({
     <li className="relative grid gap-3 bg-card p-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
       <span aria-hidden className={cn("absolute inset-y-0 left-0 w-1", STATUS_ICON_TONE[status.tone])} />
       <div className="min-w-0 space-y-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone={status.tone}>{t(`${H}.status.${status.key}`)}</Badge>
-          {item.startRequested && !status.inProgress && status.key !== "ready" ? (
-            <span className="text-xs text-muted-foreground">{t(`${H}.row.appRequested`)}</span>
-          ) : null}
-        </div>
+        <Badge tone={status.tone}>{t(`${H}.status.${status.key}`)}</Badge>
         <p className="break-words text-sm font-semibold text-foreground">{name}</p>
         <dl className="grid gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_minmax(0,1fr)]">
           <dt className="text-muted-foreground">{t(`${H}.row.target`)}</dt>
@@ -574,7 +570,9 @@ function RecoveryHistoryRow({
                 ? t(`${H}.row.runningFor`, {
                   duration: formatDuration(t, Math.max(observedAt, item.updatedAt) - item.createdAt),
                 })
-                : t(`${H}.row.lastUpdate`, { time: formatTime(new Date(item.updatedAt).toISOString()) })}
+                : item.guidedReadiness !== null
+                  ? t(`${H}.row.rechecked`, { time: formatTime(new Date(item.guidedReadiness.checkedAt).toISOString()) })
+                  : t(`${H}.row.lastUpdate`, { time: formatTime(new Date(item.updatedAt).toISOString()) })}
             </span>
           </dd>
           <dt className="text-muted-foreground">{t(`${H}.row.job`)}</dt>
@@ -595,14 +593,8 @@ function RecoveryHistoryRow({
             >
               <div className="h-full rounded-full bg-info transition-[width]" style={{ width: `${percent}%` }} />
             </div>
-            <p className="flex flex-wrap gap-x-3 text-xs tabular-nums text-muted-foreground">
-              <span>{t(`${H}.row.items`, { completed: item.completedItems, total: item.totalItems })}</span>
-              <span>
-                {t(`${H}.row.bytes`, {
-                  written: formatBytes(item.bytesWritten),
-                  total: formatBytes(item.estimatedBytes),
-                })}
-              </span>
+            <p className="text-xs tabular-nums text-muted-foreground">
+              {t(`${H}.row.items`, { completed: item.completedItems, total: item.totalItems })}
             </p>
           </div>
         ) : null}

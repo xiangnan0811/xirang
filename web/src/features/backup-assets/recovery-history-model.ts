@@ -46,6 +46,8 @@ const DELIVERED_FAILURE = new Map<string, RecoveryHistoryStatusKey>([
 /**
  * One label per row from the persisted job state and delivery phase. Delivered files are never shown as a
  * plain failure: a later app start, check or timeout problem keeps the delivery visible as a warning.
+ * A later readiness check of a stopped job replaces the recorded app result: `ready` is a success,
+ * `not_ready` and `unknown` withdraw any earlier success.
  */
 export function recoveryHistoryStatus(item: GuidedHistoryItem): RecoveryHistoryStatus {
   if (item.state === "cancel_requested") return { key: "canceling", tone: "info", inProgress: true };
@@ -56,6 +58,14 @@ export function recoveryHistoryStatus(item: GuidedHistoryItem): RecoveryHistoryS
         ? "verifying"
         : item.phase === "publishing" ? "publishing" : "restoring";
     return { key, tone: "info", inProgress: true };
+  }
+  switch (item.guidedReadiness?.status) {
+    case "ready":
+      return { key: "ready", tone: "success", inProgress: false };
+    case "not_ready":
+      return { key: "readinessFailed", tone: "warning", inProgress: false };
+    case "unknown":
+      return { key: "deliveredUnknown", tone: "warning", inProgress: false };
   }
   const delivered = item.filesPublished && item.phase !== "succeeded" && item.failureCode !== null
     ? DELIVERED_FAILURE.get(item.failureCode)

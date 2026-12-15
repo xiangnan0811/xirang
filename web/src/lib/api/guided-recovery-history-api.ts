@@ -1,5 +1,10 @@
 import { request, type RequestOptions } from "./core";
-import type { RecoveryJobOutcome, RecoveryProduct } from "./backup-recovery-api";
+import {
+  mapGuidedReadiness,
+  type GuidedReadiness,
+  type RecoveryJobOutcome,
+  type RecoveryProduct,
+} from "./backup-recovery-api";
 import {
   guidedAbsoluteLeaf,
   isGuidedAbsoluteDestination,
@@ -54,6 +59,8 @@ export interface GuidedHistoryItem {
   taskName: string | null;
   nodeName: string | null;
   failureCode: string | null;
+  /** Latest later readiness check; state, phase and failure code stay the execution record. */
+  guidedReadiness: GuidedReadiness | null;
 }
 
 export interface GuidedHistoryPage {
@@ -142,6 +149,7 @@ export function mapGuidedHistoryItem(value: unknown): GuidedHistoryItem | null {
   const nodeName = optional(value, "node_name", isLabel);
   const failureCode = optional(value, "failure_code", isFailureCode);
   const absoluteDestination = optional(value, "absolute_destination", isGuidedAbsoluteDestination);
+  const guidedReadiness = mapGuidedReadiness(value.guided_readiness);
   const {
     estimated_bytes: estimatedBytes, total_items: totalItems, completed_items: completedItems,
     bytes_written: bytesWritten, files_published: filesPublished, start_requested: startRequested, destination,
@@ -152,7 +160,8 @@ export function mapGuidedHistoryItem(value: unknown): GuidedHistoryItem | null {
     !isCount(completedItems) || completedItems > totalItems || !isCount(bytesWritten) ||
     typeof filesPublished !== "boolean" || typeof startRequested !== "boolean" || !isGuidedDestination(destination) ||
     taskId === undefined || taskName === undefined || nodeName === undefined || failureCode === undefined ||
-    absoluteDestination === undefined ||
+    absoluteDestination === undefined || guidedReadiness === undefined ||
+    (guidedReadiness !== null && (!filesPublished || guidedReadiness.checkedAt < createdAt)) ||
     (absoluteDestination !== null && guidedAbsoluteLeaf(absoluteDestination) !== destination)) {
     return null;
   }
@@ -177,6 +186,7 @@ export function mapGuidedHistoryItem(value: unknown): GuidedHistoryItem | null {
     taskName,
     nodeName,
     failureCode,
+    guidedReadiness,
   };
 }
 

@@ -36,8 +36,13 @@ type Snapshot =
 // Recovery routes share one per-IP budget with restore progress polling; stay well below it.
 const POLL_INTERVAL_MS = 60_000;
 const EMPTY: GuidedRecoveryNotification[] = [];
-// Bell and notification center read the same list; a read in one refreshes the other.
+// Bell and notification center read the same list; a read or a readiness recheck refreshes both.
 const changeListeners = new Set<() => void>();
+
+/** Reloads every mounted notice reader; call after a recorded read or a settled readiness recheck. */
+export function announceGuidedRecoveryChange(): void {
+  for (const listener of [...changeListeners]) listener();
+}
 
 const OUTCOME_TONE: Record<GuidedRecoveryOutcome, "success" | "warning" | "destructive" | "neutral"> = {
   success: "success",
@@ -117,7 +122,7 @@ export function useGuidedRecoveryNotifications(token: string | null, role: AuthR
       // Unrecorded reads stay unread; the reload below shows the server's list either way.
     }
     if (getAuthSessionGeneration() !== requestGeneration) return false;
-    for (const listener of [...changeListeners]) listener();
+    announceGuidedRecoveryChange();
     return recorded;
   }, [identity, token]);
 

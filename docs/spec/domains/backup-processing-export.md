@@ -13,6 +13,8 @@
 - Worker 仅凭一次性 attempt-bound Input grant 读 bytes，再通过一次性 Sink grant 交回 Core。不得访问 Provider locator、DB、SSH/Restic/Rclone/command 凭据、宿主 source 或网络，不得改 Provider bytes。
 - 能力为闭合 profile/limit：静态缩略图、有界 text/OCR、静态文档页、malware finding、媒体探测/预览、有界归档索引。未支持/超限保留原生预览、download/recovery 路径，不把增强失败提升为 RecoveryPoint 不可信。
 
+内置扫描器检查文件中的嵌入式归档时，若读到的主头长度已排除 ARJ 格式，继续扫描原始内容和其他候选对象。顶层 ARJ 解析失败、已识别归档处理不完整、实际读取失败或扫描超限时，均不得给出 `no_finding`。
+
 ### 内置 ClamAV 病毒库更新
 
 - 私有控制通道只用于内置更新生命周期。下载进程使用镜像已有的低权限用户，清空继承的应用环境与凭据，不获得扫描连接或活动目录写权限。固定 FreshClam 官方来源和完整 CVD 更新，失败退避，禁止从 HTTP 接口接收更新地址、程序或签名文件。

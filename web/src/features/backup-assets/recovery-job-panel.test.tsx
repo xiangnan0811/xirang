@@ -45,6 +45,7 @@ function job(overrides: Partial<RecoveryJob> = {}): RecoveryJob {
       updatedAt: "2026-08-16T12:10:00Z",
     },
     plaintextDeadline: "2026-08-16T13:00:00Z",
+    guidedReadiness: null,
     createdAt: "2026-08-16T12:00:00Z",
     updatedAt: "2026-08-16T12:10:00Z",
     ...overrides,
@@ -158,6 +159,38 @@ describe("RecoveryJobPanel", () => {
     expect(screen.getByRole("button", { name: /Clean up results|清理结果/ })).toBeEnabled();
     },
   );
+
+  it("badges the latest readiness check instead of the recorded guided outcome", () => {
+    const panel = (overrides: Partial<RecoveryJob>) => (
+      <RecoveryJobPanel
+        job={job({ resultSet: null, plaintextDeadline: null, ...overrides })}
+        itemPage={null}
+        resultPage={null}
+        onLoadItems={vi.fn()}
+        onLoadResults={vi.fn()}
+        onDownloadResult={vi.fn()}
+        onRetainResults={vi.fn()}
+        onCleanupResults={vi.fn()}
+      />
+    );
+    const timedOut = {
+      outcome: "needs_attention", failureCategory: "guided_delivery_failed",
+      guidedReadiness: { status: "ready", checkedAt: Date.parse("2026-08-16T12:50:50Z") },
+    } as const;
+    const { rerender } = render(panel(timedOut));
+    expect(screen.getByTestId("recovery-job-outcome")).toHaveTextContent(i18n.t("backupAssets.recovery.job.outcome.succeeded"));
+    expect(screen.queryByText(/Restore delivery needs attention|恢复交付需要处理/)).not.toBeInTheDocument();
+
+    rerender(panel({
+      outcome: "succeeded", failureCategory: null,
+      guidedReadiness: { status: "not_ready", checkedAt: Date.parse("2026-08-16T12:55:00Z") },
+    }));
+    expect(screen.getByTestId("recovery-job-outcome")).toHaveTextContent(/Needs attention|需要关注/);
+
+    rerender(panel({ ...timedOut, guidedReadiness: { status: "unknown", checkedAt: Date.parse("2026-08-16T12:56:00Z") } }));
+    expect(screen.getByTestId("recovery-job-outcome")).toHaveTextContent(/Needs attention|需要关注/);
+    expect(screen.getByText(/Restore delivery needs attention|恢复交付需要处理/)).toBeInTheDocument();
+  });
 
   it("RecoveryReviewF4 never offers published result actions for in-place or partial work", () => {
     const base = {

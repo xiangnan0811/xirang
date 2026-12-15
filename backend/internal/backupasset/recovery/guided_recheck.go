@@ -201,7 +201,42 @@ func guidedObservationSame(a, b guidedObservationSnapshot, job bool) bool {
 	left, right := a.receipts, b.receipts
 	left.Progress, right.Progress = nil, nil
 	left.LastCheck, right.LastCheck = nil, nil
-	return a.job.ID == b.job.ID && a.job.State == b.job.State && a.delivery.Revision == b.delivery.Revision && a.delivery.Phase == b.delivery.Phase && a.delivery.IntentDigest == b.delivery.IntentDigest && a.delivery.PublicationEvidenceDigest == b.delivery.PublicationEvidenceDigest && reflect.DeepEqual(left, right)
+	return a.job.ID == b.job.ID && a.job.State == b.job.State && a.job.FailureCategory == b.job.FailureCategory &&
+		a.delivery.JobID == b.delivery.JobID && a.delivery.RequesterID == b.delivery.RequesterID &&
+		a.delivery.Revision == b.delivery.Revision && a.delivery.Phase == b.delivery.Phase &&
+		a.delivery.FailureCode == b.delivery.FailureCode && a.delivery.IntentDigest == b.delivery.IntentDigest &&
+		a.delivery.EncryptedDestination == b.delivery.EncryptedDestination && a.delivery.LaunchManifestDigest == b.delivery.LaunchManifestDigest &&
+		a.delivery.PublicationEvidenceDigest == b.delivery.PublicationEvidenceDigest && reflect.DeepEqual(a.delivery.PublishedAt, b.delivery.PublishedAt) && reflect.DeepEqual(left, right)
+}
+
+func guidedObservationCanCommit(initial, current guidedObservationSnapshot, checkedAt time.Time) bool {
+	if !guidedObservationSame(initial, current, true) || !reflect.DeepEqual(initial.receipts.LastCheck, current.receipts.LastCheck) {
+		return false
+	}
+	return current.receipts.LastCheck == nil || checkedAt.After(current.receipts.LastCheck.CheckedAt)
+}
+
+func guidedCommitCheckTx(tx *gorm.DB, initial, current guidedObservationSnapshot, check GuidedCheck) error {
+	if !guidedObservationCanCommit(initial, current, check.CheckedAt) {
+		return ErrRecoveryAPIConflict
+	}
+	current.receipts.LastCheck = &GuidedLastCheck{CheckedAt: check.CheckedAt, Status: check.Status}
+	encoded, err := json.Marshal(current.receipts)
+	if err != nil {
+		return err
+	}
+	sealed, err := secure.EncryptIfNeeded(string(encoded))
+	if err != nil {
+		return err
+	}
+	result := tx.Model(&model.BackupAssetRecoveryDelivery{}).Where("job_id = ? AND revision = ? AND phase = ?", current.delivery.JobID, current.delivery.Revision, current.delivery.Phase).UpdateColumn("encrypted_execution_receipts", sealed)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrRecoveryAPIConflict
+	}
+	return nil
 }
 
 func guidedObservationCapture(ctx context.Context, db *gorm.DB, target TargetPort, requester uint, planID, jobID string) (snapshot guidedObservationSnapshot, err error) {
@@ -244,12 +279,9 @@ func guidedRunningReady(result *recoverytarget.LaunchResult, command recoverytar
 }
 
 // guidedObservedServices derives the check exclusively from completed effects.
-func guidedObservedServices(receipts guidedReceipts, jobID, phase string) ([]recoverytarget.LaunchCommand, error) {
+func guidedObservedServices(receipts guidedReceipts, jobID string) ([]recoverytarget.LaunchCommand, error) {
 	started := func(value *bool) bool {
-		if value != nil {
-			return *value
-		}
-		return phase == "checking" || phase == "succeeded"
+		return value != nil && *value
 	}
 	if receipts.Management == "compose" {
 		if receipts.PendingEffect != nil || len(receipts.Effects) != 1 || !validGuidedComposeReceipt(receipts.Effects[0], jobID) {
@@ -676,7 +708,7 @@ func RecheckGuidedRecovery(ctx context.Context, db *gorm.DB, target TargetPort, 
 	if err != nil {
 		return GuidedCheck{}, err
 	}
-	services, err := guidedObservedServices(initial.receipts, jobID, initial.delivery.Phase)
+	services, err := guidedRecheckServices(initial.delivery, initial.receipts)
 	if err != nil {
 		return GuidedCheck{}, err
 	}
@@ -763,29 +795,7 @@ func RecheckGuidedRecovery(ctx context.Context, db *gorm.DB, target TargetPort, 
 		if err != nil {
 			return err
 		}
-		if !guidedObservationSame(initial, current, true) {
-			return ErrRecoveryAPIConflict
-		}
-		if current.receipts.LastCheck != nil && current.receipts.LastCheck.CheckedAt.After(check.CheckedAt) {
-			return ErrRecoveryAPIConflict
-		}
-		current.receipts.LastCheck = &GuidedLastCheck{CheckedAt: check.CheckedAt, Status: check.Status}
-		encoded, err := json.Marshal(current.receipts)
-		if err != nil {
-			return err
-		}
-		sealed, err := secure.EncryptIfNeeded(string(encoded))
-		if err != nil {
-			return err
-		}
-		result := tx.Model(&model.BackupAssetRecoveryDelivery{}).Where("job_id = ? AND revision = ? AND phase = ?", jobID, current.delivery.Revision, current.delivery.Phase).UpdateColumn("encrypted_execution_receipts", sealed)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return ErrRecoveryAPIConflict
-		}
-		return nil
+		return guidedCommitCheckTx(tx, initial, current, check)
 	})
 	if err != nil {
 		return GuidedCheck{}, err

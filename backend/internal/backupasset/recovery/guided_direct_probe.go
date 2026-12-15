@@ -212,11 +212,11 @@ func continueGuidedDirectObservation(stdin io.WriteCloser) error {
 // Keep StatVFS between the two independent identity observations while using
 // one SSH session. The remote process cannot start the second observation
 // until the caller has completed the SFTP request.
-func observeGuidedDirectPhysical(ctx context.Context, client *ssh.Client, statVFS func(string) (*sftp.StatVFS, error), parent, leaf string, requireAbsent bool, protectedPaths []string) (recoverytarget.Identity, recoverytarget.Identity, uint64, uint64, uint64, error) {
-	return observeGuidedDirectPhysicalWithContinue(ctx, client, statVFS, parent, leaf, requireAbsent, protectedPaths, continueGuidedDirectObservation)
+func observeGuidedDirectPhysical(ctx context.Context, client *ssh.Client, statVFS func(string) (*sftp.StatVFS, error), parent, leaf string, requireAbsent bool, protectedPaths []string, sampledAt ...*time.Time) (recoverytarget.Identity, recoverytarget.Identity, uint64, uint64, uint64, error) {
+	return observeGuidedDirectPhysicalWithContinue(ctx, client, statVFS, parent, leaf, requireAbsent, protectedPaths, continueGuidedDirectObservation, sampledAt...)
 }
 
-func observeGuidedDirectPhysicalWithContinue(ctx context.Context, client *ssh.Client, statVFS func(string) (*sftp.StatVFS, error), parent, leaf string, requireAbsent bool, protectedPaths []string, resume func(io.WriteCloser) error) (recoverytarget.Identity, recoverytarget.Identity, uint64, uint64, uint64, error) {
+func observeGuidedDirectPhysicalWithContinue(ctx context.Context, client *ssh.Client, statVFS func(string) (*sftp.StatVFS, error), parent, leaf string, requireAbsent bool, protectedPaths []string, resume func(io.WriteCloser) error, sampledAt ...*time.Time) (recoverytarget.Identity, recoverytarget.Identity, uint64, uint64, uint64, error) {
 	var zero recoverytarget.Identity
 	args, err := guidedDirectProbeArgs(parent, leaf, requireAbsent, protectedPaths)
 	if err != nil || client == nil || statVFS == nil {
@@ -285,6 +285,9 @@ func observeGuidedDirectPhysicalWithContinue(ctx context.Context, client *ssh.Cl
 	second, secondLeaf, freeBytes, freeInodes, err := readEvidence()
 	if err != nil {
 		return zero, zero, 0, 0, 0, err
+	}
+	if len(sampledAt) != 0 && sampledAt[0] != nil {
+		*sampledAt[0] = time.Now().UTC()
 	}
 	remainder, readErr := io.ReadAll(output)
 	if readErr != nil || len(remainder) != 0 {
@@ -390,6 +393,7 @@ type guidedDirectObservation struct {
 	leafExists                bool
 	publishedIdentity         recoverytarget.Identity
 	freeBytes, freeInodes     uint64
+	observedAt                time.Time
 }
 
 func observeGuidedDirectTarget(ctx context.Context, candidate guidedCredentialCandidate, parent, leaf string) (guidedDirectObservation, error) {
@@ -469,12 +473,13 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 			return zero, diagnosePreflightFailure(ctx, "", "target_state", nil, ErrRecoveryTargetUnavailable)
 		}
 	}
-	identity, leafIdentity, filesystemID, freeBytes, freeInodes, err := observeGuidedDirectPhysical(ctx, client, sftpClient.StatVFS, parent, leaf, requireAbsent, protectedPaths)
+	var observedAt time.Time
+	identity, leafIdentity, filesystemID, freeBytes, freeInodes, err := observeGuidedDirectPhysical(ctx, client, sftpClient.StatVFS, parent, leaf, requireAbsent, protectedPaths, &observedAt)
 	if err != nil {
 		return zero, err
 	}
 	validSFTP = true
-	return guidedDirectObservation{identity: identity, filesystemID: filesystemID, authenticatedNodeIdentity: authenticated, freeBytes: freeBytes, freeInodes: freeInodes, leafExists: leafIdentity.Inode != 0, publishedIdentity: leafIdentity}, nil
+	return guidedDirectObservation{identity: identity, filesystemID: filesystemID, authenticatedNodeIdentity: authenticated, freeBytes: freeBytes, freeInodes: freeInodes, leafExists: leafIdentity.Inode != 0, publishedIdentity: leafIdentity, observedAt: observedAt}, nil
 }
 
 // Each component is checked before the next is touched. The final marker is

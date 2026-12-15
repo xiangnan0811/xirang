@@ -6,11 +6,12 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Pagination } from "@/components/ui/pagination";
-import type {
-  RecoveryJob,
-  RecoveryJobItem,
-  RecoveryPage,
-  RecoveryResultPage,
+import {
+  currentRecoveryJobOutcome,
+  type RecoveryJob,
+  type RecoveryJobItem,
+  type RecoveryPage,
+  type RecoveryResultPage,
 } from "@/lib/api/backup-recovery-api";
 import { cn, formatBytes } from "@/lib/utils";
 
@@ -128,6 +129,8 @@ export function RecoveryJobPanel({
     job.progress.failedItems === 0 && resultSet?.lifecycle === "ready";
   // Before a result set exists, the isolated workspace's own plaintext deadline is the only expiry to show.
   const workspaceDeadline = resultSet === null ? job.plaintextDeadline : null;
+  // The badge follows the latest readiness check; result and cleanup eligibility stay on the recorded outcome.
+  const outcome = currentRecoveryJobOutcome(job);
 
   return (
     <section aria-labelledby="recovery-job-title" className="space-y-4">
@@ -136,8 +139,8 @@ export function RecoveryJobPanel({
           <h3 id="recovery-job-title" className="text-sm font-semibold">{t("backupAssets.recovery.job.title")}</h3>
           <p className="mt-1 break-all font-mono text-[11px] text-muted-foreground">{job.id}</p>
         </div>
-        <Badge tone={badgeTone(job.outcome)} data-testid="recovery-job-outcome">
-          {t(`backupAssets.recovery.job.outcome.${job.outcome}`)}
+        <Badge tone={badgeTone(outcome)} data-testid="recovery-job-outcome">
+          {t(`backupAssets.recovery.job.outcome.${outcome}`)}
         </Badge>
       </div>
 
@@ -170,7 +173,7 @@ export function RecoveryJobPanel({
 
       <ProgressSummary job={job} />
 
-      {job.failureCategory !== null ? (
+      {job.failureCategory !== null && job.guidedReadiness?.status !== "ready" ? (
         <InlineAlert tone="warning" live={false} title={t("backupAssets.recovery.job.attention") }>
           {t(`backupAssets.recovery.job.failure.${job.failureCategory}`)}
         </InlineAlert>

@@ -95,11 +95,11 @@ func (c *Client) inspectHTTPBinding(ctx context.Context, container ContainerID, 
 	defer cancel()
 	resp, err := c.request(ctx, http.MethodGet, "/v"+apiVersion+"/containers/"+string(container)+"/json", nil)
 	if err != nil {
-		return Unknown
+		return readOnlyInspectionError(ctx, err)
 	}
-	body, ok := boundedBody(resp, maxResponse)
+	body, ok, readErr := boundedBodyWithError(resp, maxResponse)
 	if !ok {
-		return Unknown
+		return readOnlyInspectionError(ctx, readErr)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return mutationFailure(resp.StatusCode)

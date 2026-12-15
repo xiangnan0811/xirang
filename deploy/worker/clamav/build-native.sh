@@ -45,7 +45,8 @@ for patch_file in \
     "$adapter_directory/0007-anonymous-mail-objects.patch" \
     "$adapter_directory/0008-anonymous-unpackers.patch" \
     "$adapter_directory/0008a-anonymous-executable-extractors.patch" \
-    "$adapter_directory/0008b-anonymous-html-normalization.patch"; do
+    "$adapter_directory/0008b-anonymous-html-normalization.patch" \
+    "$adapter_directory/0009-embedded-arj-header-probe.patch"; do
     patch --fuzz=0 -d "$source_directory" -p1 < "$patch_file"
 done
 

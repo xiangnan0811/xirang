@@ -624,7 +624,7 @@ Docker Hub、不读取发布凭据，也不创建远端 digest、manifest 或 pr
 attestation。
 
 每个矩阵任务都检查本地镜像的 `.Os`、`.Architecture` 与矩阵值匹配，并要求
-`.Id` 与 Buildx `imageid` 输出相等且非空。在默认 64 MiB `/dev/shm` 下，同一 image ID 的内置扫描器必须通过两个大归档用例。归档先放入 66 MiB 的数据，再放入嵌套 ZIP，分别验证清洁结果和 EICAR 测试特征检出。Trivy 使用该 ID 并设置 `TRIVY_PLATFORM`、`HIGH,CRITICAL`、`exit-code: 1` 和 `ignore-unfixed: true`。随后以架构专属的 Compose tag/project 验证 Core 就绪。
+`.Id` 与 Buildx `imageid` 输出相等且非空。在默认 64 MiB `/dev/shm` 下，同一 image ID 的内置扫描器必须通过 `scripts/test-bundled-scanner.py`。大归档先放入 66 MiB 的数据，再放入嵌套 ZIP，分别验证清洁结果和 EICAR 测试特征检出。ARJ 用例验证普通数据误匹配时能完成扫描、有效嵌入归档可处理、损坏的顶层归档和已识别但截断的嵌入归档不能通过。Trivy 使用该 ID 并设置 `TRIVY_PLATFORM`、`HIGH,CRITICAL`、`exit-code: 1` 和 `ignore-unfixed: true`。随后以架构专属的 Compose tag/project 验证 Core 就绪。
 
 正式发布所需的按 digest 推送、远端 digest 扫描、multi-arch manifest/tag 提升、
 凭据使用和 provenance attestation，仍只由[发布手册](release.md)规定的发布工作流

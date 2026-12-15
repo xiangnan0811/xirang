@@ -27003,6 +27003,9 @@ const docTemplate = `{
         "xirang_backend_internal_backupasset_recovery.GuidedProgress": {
             "type": "object",
             "properties": {
+                "attempt_id": {
+                    "type": "string"
+                },
                 "bytes_per_second": {
                     "type": "integer"
                 },
@@ -27266,6 +27269,9 @@ const docTemplate = `{
                 },
                 "failure_category": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.RecoveryPublicFailureCategory"
+                },
+                "guided_readiness": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.GuidedLastCheck"
                 },
                 "id": {
                     "type": "string"
@@ -28145,6 +28151,9 @@ const docTemplate = `{
                 "files_published": {
                     "type": "boolean"
                 },
+                "guided_readiness": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.GuidedLastCheck"
+                },
                 "job_id": {
                     "type": "string"
                 },
@@ -28244,6 +28253,9 @@ const docTemplate = `{
                 "finished_at": {
                     "type": "string"
                 },
+                "guided_readiness": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.GuidedLastCheck"
+                },
                 "job_id": {
                     "type": "string"
                 },
@@ -28261,6 +28273,9 @@ const docTemplate = `{
                 },
                 "project_name": {
                     "type": "string"
+                },
+                "recheck_available": {
+                    "type": "boolean"
                 },
                 "schema_version": {
                     "type": "integer"

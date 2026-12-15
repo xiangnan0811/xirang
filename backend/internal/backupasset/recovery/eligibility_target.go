@@ -281,6 +281,7 @@ type guidedEligibilityTargetSnapshot struct {
 	leafPolicy       guidedEligibilityLeafPolicy
 	expectedIdentity recoverytarget.Identity
 	deliveryRevision uint64
+	checking         bool
 }
 
 type guidedEligibilityLeafPolicy uint8
@@ -627,6 +628,13 @@ func (observer *recoveryEligibilityTargetObserver) observeGuidedTarget(
 		rootRevision != request.Binding.PreflightTargetRevision || filesystemRevision != request.Binding.FilesystemRevision {
 		return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetChanged
 	}
+	if checking, _ := ctx.Value(guidedCheckingPermitKey{}).(bool); checking && plan.guided.checking {
+		finished := observer.now().UTC()
+		if observed.observedAt.IsZero() || observed.observedAt.Before(now) || finished.Before(observed.observedAt) {
+			return RecoveryEligibilityTargetObservation{}, ErrRecoveryTargetUnavailable
+		}
+		now = observed.observedAt.UTC()
+	}
 	expiresAt := now.Add(targetEligibilityObservationFreshness)
 	if plan.expiresAt.UTC().Before(expiresAt) {
 		expiresAt = plan.expiresAt.UTC()
@@ -673,6 +681,7 @@ func captureGuidedEligibilityJobTx(
 		return ErrRecoveryTargetChanged
 	}
 	snapshot.deliveryRevision = delivery.Revision
+	snapshot.checking = delivery.Phase == "checking"
 	if receipts.Publication != nil {
 		if expectation.phase == recoveryAuthorityTargetFreshFirstWrite ||
 			(delivery.Phase != "published" && delivery.Phase != "starting" && delivery.Phase != "checking") ||

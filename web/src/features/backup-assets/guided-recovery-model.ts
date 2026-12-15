@@ -4,10 +4,16 @@ import {
   type GuidedDelivery,
   type GuidedDeliveryProgress,
   type GuidedManagementInfo,
+  type GuidedOperation,
   type GuidedPortBinding,
   type GuidedProgressStage,
 } from "@/lib/api/guided-recovery-api";
-import type { RecoveryJob, RecoveryPreflight, RecoveryPreflightReason } from "@/lib/api/backup-recovery-api";
+import type {
+  GuidedReadiness,
+  RecoveryJob,
+  RecoveryPreflight,
+  RecoveryPreflightReason,
+} from "@/lib/api/backup-recovery-api";
 import { formatTime, formatTimeOnly } from "@/lib/date-utils";
 
 /** Opaque plan/job identities a caller may keep in its route to reattach progress. */
@@ -106,7 +112,7 @@ export function guidedPreflightBlock(preflight: RecoveryPreflight): GuidedBlockR
 
 export type GuidedStepKey = "prepare" | "receive" | "verify" | "publish" | "start" | "check";
 /** `unknown`: the server cannot confirm whether this step took effect; never shown as done or failed. */
-export type GuidedStepStatus = "done" | "active" | "pending" | "failed" | "unknown";
+export type GuidedStepStatus = "done" | "active" | "partial" | "pending" | "failed" | "unknown";
 
 export type GuidedProgressSummary =
   | "preparing"
@@ -119,6 +125,8 @@ export type GuidedProgressSummary =
   | "running"
   /** Files delivered and the app confirmed started, but the restore stopped before readiness was confirmed. */
   | "startedUnconfirmed"
+  /** The newest readiness check found the started app not ready. */
+  | "notReady"
   | "canceling"
   | "canceled"
   | "failed"
@@ -128,7 +136,7 @@ export type GuidedProgressSummary =
  * The app as far as persisted evidence shows. `started`: an exact start receipt, readiness not confirmed;
  * `not_started`: confirmed not started; `unconfirmed`: the restore stopped with no start evidence either way.
  */
-export type GuidedAppState = "starting" | "checking" | "ready" | "started" | "not_started" | "unconfirmed";
+export type GuidedAppState = "starting" | "checking" | "ready" | "not_ready" | "started" | "not_started" | "unconfirmed";
 
 export interface GuidedProgressView {
   summary: GuidedProgressSummary;
@@ -138,6 +146,8 @@ export interface GuidedProgressView {
   /** Only when a start was requested and the delivery reached the app or stopped after files were delivered. */
   app: GuidedAppState | null;
   terminal: boolean;
+  /** The later readiness that replaced the original readiness outcome; null when the original result stands. */
+  readiness: GuidedReadiness | null;
 }
 
 const STAGE_STEP: Record<GuidedProgressStage, number> = {
@@ -189,10 +199,51 @@ function haltedStep(
 }
 
 /**
- * Derives the display purely from the persisted job and delivery: a step is done only after the server
- * recorded the evidence for it, and the app steps exist only when a start was requested.
+ * Whether this page may itself trust a recheck answer as the restore's current state: files delivered, every
+ * service's start confirmed, no unknown dispatch, and the original result either succeeded or stopped only
+ * while readiness was being checked.
  */
-export function guidedProgressView(job: RecoveryJob | null, delivery: GuidedDelivery | null): GuidedProgressView {
+export function guidedReadinessEligible(delivery: GuidedDelivery): boolean {
+  if (!delivery.recheckAvailable || !delivery.filesPublished || !delivery.startRequested || delivery.appStarted !== true) {
+    return false;
+  }
+  if (delivery.phase === "succeeded") return true;
+  if (delivery.phase !== "failed") return false;
+  const code = delivery.failureCode;
+  if (code === null) return false;
+  if (READINESS_FAILURES[code] === true) return delivery.stoppedStage === null || delivery.stoppedStage === "checking";
+  return (code === "execution_timeout" || code === "unavailable") && delivery.stoppedStage === "checking";
+}
+
+/**
+ * The newest current readiness: the server's projection on the job or delivery, or this page's own confirmed
+ * recheck answer when the page can see the restore qualifies. A later result always replaces an earlier one.
+ */
+export function guidedCurrentReadiness(
+  job: RecoveryJob | null, delivery: GuidedDelivery | null, local: GuidedCheckResult | null,
+): GuidedReadiness | null {
+  const candidates = [
+    job?.guidedReadiness ?? null,
+    delivery?.guidedReadiness ?? null,
+    delivery !== null && local !== null && guidedReadinessEligible(delivery) ? local : null,
+  ];
+  let latest: GuidedReadiness | null = null;
+  for (const candidate of candidates) {
+    if (candidate !== null && (latest === null || candidate.checkedAt > latest.checkedAt)) latest = candidate;
+  }
+  return latest;
+}
+
+/**
+ * Derives the display from the persisted job and delivery: a step is done only after the server recorded the
+ * evidence for it, and the app steps exist only when a start was requested. A current readiness of a finished,
+ * started app replaces the readiness outcome shown; the original result remains the execution record.
+ */
+export function guidedProgressView(
+  job: RecoveryJob | null,
+  delivery: GuidedDelivery | null,
+  readiness: GuidedReadiness | null = guidedCurrentReadiness(job, delivery, null),
+): GuidedProgressView {
   const startRequested = delivery?.startRequested === true;
   const keys: GuidedStepKey[] = ["prepare", "receive", "verify", "publish"];
   if (startRequested) keys.push("start", "check");
@@ -237,6 +288,27 @@ export function guidedProgressView(job: RecoveryJob | null, delivery: GuidedDeli
     summary = delivery.phase;
   } else {
     summary = (["preparing", "receiving", "verifying", "publishing"] as const)[Math.min(current, 3)]!;
+    // Per-item verification runs between uploads; the stage names what happens now without confirming the batch.
+    if (summary === "receiving" && delivery?.progress?.stage === "verifying") summary = "verifying";
+  }
+
+  const rechecked = readiness !== null && delivery !== null && startRequested && delivery.filesPublished &&
+    (delivery.phase === "succeeded" || delivery.phase === "failed")
+    ? readiness.status
+    : null;
+  // Only a start receipt marks the start done; a check result never infers it.
+  const startConfirmed = delivery !== null && guidedAppStartConfirmed(delivery);
+  if (rechecked === "ready") {
+    summary = "running";
+    haltedAt = null;
+    current = keys.length;
+    terminal = true;
+  } else if (rechecked !== null) {
+    summary = rechecked === "not_ready" ? "notReady" : "startedUnconfirmed";
+    haltedAt = startConfirmed ? 5 : 4;
+    haltConfirmed = startConfirmed && rechecked === "not_ready";
+    current = haltedAt;
+    terminal = true;
   }
 
   const halted = haltedAt === null ? null : Math.min(haltedAt, keys.length - 1);
@@ -244,13 +316,20 @@ export function guidedProgressView(job: RecoveryJob | null, delivery: GuidedDeli
     let status: GuidedStepStatus;
     if (halted !== null && index === halted) status = haltConfirmed ? "failed" : "unknown";
     else if (index < (halted ?? current)) status = "done";
+    // A single file can be under verification while later files are still outstanding.
+    else if (summary === "verifying" && key === "receive") status = "partial";
+    else if (summary === "verifying" && key === "verify") status = "active";
     else if (index === current && !terminal) status = "active";
     else status = "pending";
     return { key, status };
   });
 
   let app: GuidedAppState | null = null;
-  if (startRequested && delivery !== null) {
+  if (rechecked === "ready") {
+    app = "ready";
+  } else if (rechecked !== null) {
+    app = !startConfirmed ? "unconfirmed" : rechecked === "not_ready" ? "not_ready" : "started";
+  } else if (startRequested && delivery !== null) {
     if (delivery.phase === "starting") app = "starting";
     else if (delivery.phase === "checking") app = "checking";
     else if (delivery.phase === "succeeded") app = "ready";
@@ -261,15 +340,15 @@ export function guidedProgressView(job: RecoveryJob | null, delivery: GuidedDeli
     }
   }
 
-  return { summary, steps, filesPublished: delivery?.filesPublished === true, app, terminal };
+  return {
+    summary, steps, filesPublished: delivery?.filesPublished === true, app, terminal,
+    readiness: rechecked !== null ? readiness : null,
+  };
 }
 
-/**
- * Whether to offer a readiness recheck: only for a finished restore whose files were delivered and whose
- * start has an exact receipt. A recheck reads the app's state; it never changes the restore's outcome.
- */
+/** Whether to offer a readiness recheck: only a finished restore the server says accepts one now. */
 export function guidedRecheckable(delivery: GuidedDelivery, view: GuidedProgressView): boolean {
-  return view.terminal && delivery.startRequested && delivery.filesPublished && delivery.appStarted === true;
+  return view.terminal && delivery.recheckAvailable;
 }
 
 const JOB_CANCELABLE: Partial<Record<RecoveryJob["outcome"], true>> = { queued: true, running: true, verifying: true };
@@ -281,6 +360,65 @@ const JOB_CANCELABLE: Partial<Record<RecoveryJob["outcome"], true>> = { queued: 
 export function guidedCancelable(job: RecoveryJob, delivery: GuidedDelivery, view: GuidedProgressView): boolean {
   return !view.terminal && !delivery.filesPublished && JOB_CANCELABLE[job.outcome] === true &&
     delivery.phase === "awaiting_files";
+}
+
+export type GuidedItemStage = "preparing" | "uploading" | "verifying";
+
+export interface GuidedFilesProgress {
+  completedItems: number;
+  totalItems: number;
+  /** Confirmed bytes, plus the current item's upload while it is in flight; never above the estimate. */
+  bytes: number;
+  estimatedBytes: number;
+  /** The item being worked on now; only from an observation consistent with the confirmed count. */
+  item: { stage: GuidedItemStage; index: number; size: number | null; transferred: number | null } | null;
+}
+
+const JOB_ACTIVE: Partial<Record<RecoveryJob["outcome"], true>> = { running: true, verifying: true };
+const ITEM_STAGES: Partial<Record<GuidedProgressStage, GuidedItemStage>> = {
+  preparing: "preparing", uploading: "uploading", verifying: "verifying",
+};
+
+/**
+ * The single source for the files bar, its text and its accessible value. The current item's upload counts
+ * only while the job runs, before delivery, and when it is exactly the item after the confirmed ones, so a
+ * read on either side of the item being committed never counts it twice.
+ */
+export function guidedFilesProgress(job: RecoveryJob, delivery: GuidedDelivery): GuidedFilesProgress {
+  const { completedItems, totalItems, bytesWritten } = job.progress;
+  const confirmed = {
+    completedItems, totalItems, bytes: Math.min(bytesWritten, job.estimatedBytes), estimatedBytes: job.estimatedBytes,
+    item: null,
+  };
+  const progress = delivery.progress;
+  const stage = progress === null ? undefined : ITEM_STAGES[progress.stage];
+  if (!JOB_ACTIVE[job.outcome] || delivery.filesPublished || delivery.phase !== "awaiting_files" ||
+    progress === null || stage === undefined || progress.itemIndex !== completedItems + 1) {
+    return confirmed;
+  }
+  const { itemBytes: size, transferredBytes: transferred } = progress;
+  const inFlight = stage !== "preparing" && size !== null && transferred !== null && transferred <= size;
+  return {
+    ...confirmed,
+    bytes: inFlight ? Math.min(job.estimatedBytes, bytesWritten + transferred) : confirmed.bytes,
+    item: {
+      stage, index: progress.itemIndex, size,
+      // Upload bytes describe the current item only while it uploads.
+      transferred: stage === "uploading" ? transferred : null,
+    },
+  };
+}
+
+const OPERATION_STAGE: Record<GuidedOperation, GuidedProgressStage> = {
+  inspect: "preparing", prepare: "preparing", publish: "publishing", describe: "starting", resolve_image: "starting",
+  create_network: "starting", create_container: "starting", connect: "starting", start: "starting",
+  compose_up: "starting", check: "checking",
+};
+
+/** The reported operation only when it belongs to the reported stage; a value left from an earlier stage is dropped. */
+export function guidedStageOperation(progress: GuidedDeliveryProgress): GuidedOperation | null {
+  const { operation } = progress;
+  return operation !== null && OPERATION_STAGE[operation] === progress.stage ? operation : null;
 }
 
 /**
@@ -366,14 +504,11 @@ export function guidedStageSince(progress: GuidedDeliveryProgress, stage: Guided
 }
 
 /**
- * Whether the app is confirmed ready now: the newest readiness check decides; without one, only a delivery
- * that succeeded (start and readiness both confirmed) counts.
+ * Whether the app is confirmed ready now, from the trusted current state only: the applied current readiness,
+ * else a delivery that succeeded. A bare recorded check or an answer the page cannot trust never counts.
  */
-export function guidedAppReady(delivery: GuidedDelivery, recheck: GuidedCheckResult | null): boolean {
-  const latest = recheck !== null && (delivery.lastCheck === null || recheck.checkedAt >= delivery.lastCheck.checkedAt)
-    ? recheck
-    : delivery.lastCheck;
-  return latest !== null ? latest.status === "ready" : delivery.phase === "succeeded" && delivery.startRequested;
+export function guidedAppReady(delivery: GuidedDelivery, readiness: GuidedReadiness | null): boolean {
+  return readiness !== null ? readiness.status === "ready" : delivery.phase === "succeeded" && delivery.startRequested;
 }
 
 /** Images whose published container port is known to serve the app over plain HTTP at `/`. */

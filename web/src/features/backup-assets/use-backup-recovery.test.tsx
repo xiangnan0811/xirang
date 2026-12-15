@@ -114,6 +114,7 @@ function job(overrides: Partial<RecoveryJob> = {}): RecoveryJob {
     },
     resultSet: null,
     plaintextDeadline: null,
+    guidedReadiness: null,
     createdAt: "2026-08-16T01:02:00.000Z",
     updatedAt: "2026-08-16T01:05:00.000Z",
     ...overrides,

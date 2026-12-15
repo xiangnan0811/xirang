@@ -228,11 +228,18 @@ func TestGuidedTransportLaunchReceiptsAndOrdering(t *testing.T) {
 			events = append(events, "receipt:"+string(r.Effect.Kind)+":"+r.Effect.Service)
 			return nil
 		},
-		BeginChecking: func(context.Context) error {
+		BeginChecking: func(context.Context) (time.Time, error) {
 			if pending != nil {
 				t.Fatal("checking before receipt")
 			}
 			events = append(events, "checking")
+			return time.Now().Add(guidedReadinessTimeout), nil
+		},
+		CompleteReady: func(_ context.Context, outcome GuidedLaunchOutcome) error {
+			if helper.closed || len(outcome.Services) != 2 || !outcome.Services[0].Ready || !outcome.Services[1].Ready {
+				t.Fatal("ready was not committed before helper close")
+			}
+			events = append(events, "complete")
 			return nil
 		},
 	}
@@ -240,7 +247,7 @@ func TestGuidedTransportLaunchReceiptsAndOrdering(t *testing.T) {
 	if err != nil || len(outcome.Services) != 2 || outcome.Services[0].ContainerID != first || outcome.Services[1].ContainerID != second {
 		t.Fatalf("launch: %v", err)
 	}
-	want := []string{"run:describe:", "begin:resolve_image:alpha", "run:resolve_image:alpha", "receipt:resolve_image:alpha", "begin:resolve_image:beta", "run:resolve_image:beta", "receipt:resolve_image:beta", "begin:create_network:network", "run:create_network:", "receipt:create_network:network", "begin:create_container:alpha", "run:create_container:alpha", "receipt:create_container:alpha", "begin:create_container:beta", "run:create_container:beta", "receipt:create_container:beta", "begin:start:alpha", "run:start:alpha", "receipt:start:alpha", "begin:start:beta", "run:start:beta", "receipt:start:beta", "checking", "run:recheck:alpha", "run:recheck:beta"}
+	want := []string{"run:describe:", "begin:resolve_image:alpha", "run:resolve_image:alpha", "receipt:resolve_image:alpha", "begin:resolve_image:beta", "run:resolve_image:beta", "receipt:resolve_image:beta", "begin:create_network:network", "run:create_network:", "receipt:create_network:network", "begin:create_container:alpha", "run:create_container:alpha", "receipt:create_container:alpha", "begin:create_container:beta", "run:create_container:beta", "receipt:create_container:beta", "begin:start:alpha", "run:start:alpha", "receipt:start:alpha", "begin:start:beta", "run:start:beta", "receipt:start:beta", "checking", "run:recheck:alpha", "run:recheck:beta", "complete"}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("unexpected order: %v", events)
 	}
@@ -262,7 +269,10 @@ func TestGuidedTransportStopsAfterReceiptFailure(t *testing.T) {
 	callbacks := GuidedLaunchCallbacks{
 		BeginEffect:   func(context.Context, GuidedLaunchEffect) error { return nil },
 		RecordReceipt: func(context.Context, GuidedLaunchEffectReceipt) error { return errors.New("storage failed") },
-		BeginChecking: func(context.Context) error { t.Fatal("checking after failed receipt"); return nil },
+		BeginChecking: func(context.Context) (time.Time, error) {
+			t.Fatal("checking after failed receipt")
+			return time.Time{}, nil
+		},
 	}
 	_, err := guidedTestTransport(helper).Launch(context.Background(), permit, request, inspection, publication, items, callbacks)
 	if !errors.Is(err, ErrGuidedDeliveryUnknown) || len(helper.requests) != 2 || !helper.invalidated || !helper.closed {
@@ -408,7 +418,7 @@ func TestGuidedReadinessRetriesOnlyTransientChecks(t *testing.T) {
 			callbacks := GuidedLaunchCallbacks{
 				BeginEffect:   func(context.Context, GuidedLaunchEffect) error { return nil },
 				RecordReceipt: func(context.Context, GuidedLaunchEffectReceipt) error { return nil },
-				BeginChecking: func(context.Context) error { return nil },
+				BeginChecking: func(context.Context) (time.Time, error) { return time.Now().Add(guidedReadinessTimeout), nil },
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
 			defer cancel()
@@ -430,6 +440,115 @@ func TestGuidedReadinessRetriesOnlyTransientChecks(t *testing.T) {
 			}
 			if checks != tc.wantChecks || starts != wantStarts {
 				t.Fatalf("checks = %d, starts = %d", checks, starts)
+			}
+		})
+	}
+}
+
+func TestGuidedReadinessUsesPersistedBudgetAndRejectsLateResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		remaining  time.Duration
+		late       bool
+		cancel     bool
+		stale      bool
+		wantCode   string
+		wantChecks int
+	}{
+		{name: "ready after forty five seconds", remaining: 75 * time.Second, wantChecks: 1},
+		{name: "stale predispatch observation is refreshed", remaining: time.Minute, stale: true, wantChecks: 1},
+		{name: "budget exhausted at 120 seconds", remaining: 0, wantCode: "readiness_timeout"},
+		{name: "budget exhausted before check", remaining: -time.Second, wantCode: "readiness_timeout"},
+		{name: "late ready response", remaining: 20 * time.Millisecond, late: true, wantCode: "readiness_timeout", wantChecks: 1},
+		{name: "cancelled during check", remaining: time.Minute, cancel: true, wantCode: "canceled", wantChecks: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, permit, inspection, payload, items := guidedTestValues()
+			request.Management = "compose"
+			permit.request = request
+			publication := GuidedPublicationReceipt{Identity: payload.Identity, ItemCount: 2, LogicalBytes: 4}
+			container := strings.Repeat("c", 64)
+			started := true
+			evidence := recoverytarget.LaunchServiceEvidence{Service: "app", ContainerID: container, ImageID: "sha256:" + strings.Repeat("a", 64), NetworkID: strings.Repeat("b", 64), Started: &started}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var deadline time.Time
+			starts, checks, checkingValidations, completions := 0, 0, 0, 0
+			checking := false
+			permit.validate = func(context.Context) error {
+				if checking {
+					checkingValidations++
+					if tc.stale && checkingValidations == 1 {
+						return errRecoveryTargetObservationExpired
+					}
+				}
+				return nil
+			}
+			helper := &guidedTestHelper{run: func(checkCtx context.Context, wire recoverytarget.Request) (recoverytarget.Response, error) {
+				response := guidedTestResponse(recoverytarget.Ready)
+				response.Launch = &recoverytarget.LaunchResult{Status: recoverydocker.OK}
+				switch wire.Launch.Action {
+				case "describe":
+					response.Launch.Services = []string{"app"}
+				case "compose_up":
+					starts++
+					response.Launch.ProjectName = "xirang-" + request.JobID
+					response.Launch.ServicesEvidence = []recoverytarget.LaunchServiceEvidence{evidence}
+				case "recheck":
+					checks++
+					observedDeadline, ok := checkCtx.Deadline()
+					if !ok || !observedDeadline.Equal(deadline) {
+						t.Fatalf("check deadline=%s, want persisted deadline=%s", observedDeadline, deadline)
+					}
+					if tc.cancel {
+						cancel()
+					}
+					if tc.late || tc.cancel {
+						<-checkCtx.Done()
+					}
+					response.Launch.Status, response.Launch.ObjectID, response.Launch.Ready = recoverydocker.Running, container, true
+				default:
+					t.Fatalf("unexpected action %s", wire.Launch.Action)
+				}
+				return response, nil
+			}}
+			callbacks := GuidedLaunchCallbacks{
+				BeginEffect:   func(context.Context, GuidedLaunchEffect) error { return nil },
+				RecordReceipt: func(context.Context, GuidedLaunchEffectReceipt) error { return nil },
+				BeginChecking: func(context.Context) (time.Time, error) {
+					checking = true
+					deadline = time.Now().Add(tc.remaining)
+					return deadline, nil
+				},
+				CompleteReady: func(context.Context, GuidedLaunchOutcome) error {
+					completions++
+					return nil
+				},
+			}
+			outcome, err := guidedTestTransport(helper).Launch(ctx, permit, request, inspection, publication, items, callbacks)
+			if tc.wantCode == "canceled" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancellation: %v", err)
+				}
+			} else if tc.wantCode != "" {
+				if code, _ := guidedFailureCode(err); code != tc.wantCode {
+					t.Fatalf("result=%v code=%s", err, code)
+				}
+			} else if err != nil || len(outcome.Services) != 1 || !outcome.Services[0].Ready {
+				t.Fatalf("ready outcome=%+v err=%v", outcome, err)
+			}
+			if starts != 1 || checks != tc.wantChecks {
+				t.Fatalf("starts=%d checks=%d", starts, checks)
+			}
+			if tc.stale && (checkingValidations != 2 || helper.invalidated) {
+				t.Fatalf("refresh validations=%d invalidated=%v", checkingValidations, helper.invalidated)
+			}
+			wantCompletions := 0
+			if tc.wantCode == "" {
+				wantCompletions = 1
+			}
+			if completions != wantCompletions {
+				t.Fatalf("completions=%d want=%d", completions, wantCompletions)
 			}
 		})
 	}
