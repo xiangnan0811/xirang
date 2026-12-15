@@ -1,9 +1,10 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
 
 import i18n from "@/i18n";
+import { formatBytes } from "@/lib/utils";
 import { server } from "@/test/mocks/server";
 
 import { renderBackupSurface as render } from "./__tests__/test-utils";
@@ -15,7 +16,7 @@ const jobId = "6".repeat(32);
 
 const ok = (data: unknown) => HttpResponse.json({ code: 0, message: "ok", data });
 
-function rawJob(state: string, progress: Record<string, number> = {}) {
+function rawJob(state: string, progress: Record<string, number> = {}, overrides: Record<string, unknown> = {}) {
   return {
     schema_version: 1, id: jobId, plan_id: planId, state, revision: "3", target_mode: "isolated",
     target_node_id: 9, target_root_id: "safe-root", estimated_items: 4, estimated_bytes: 4096,
@@ -24,6 +25,7 @@ function rawJob(state: string, progress: Record<string, number> = {}) {
       ...progress,
     },
     created_at: "2026-12-07T01:00:00Z", updated_at: "2026-12-07T01:01:00Z",
+    ...overrides,
   };
 }
 
@@ -70,36 +72,68 @@ function serveProgress(jobs: unknown[], deliveries: unknown[], lookups: unknown[
   return reads;
 }
 
-describe("GuidedRecoveryProgress", () => {
-  it("reattaches a plan-only route read-only, then shows files and app readiness from persisted phases", async () => {
-    let release!: () => void;
-    let opened = new Promise<void>((resolve) => { release = resolve; });
-    const step = () => {
+/** Releases one gated delivery read per call. */
+function stepper() {
+  let release!: () => void;
+  let opened = new Promise<void>((resolve) => { release = resolve; });
+  return {
+    gate: () => opened,
+    step: () => {
       const current = release;
       opened = new Promise<void>((resolve) => { release = resolve; });
       current();
-    };
+    },
+  };
+}
+
+const P = "backupAssets.guided.progress";
+/** The current language's copy as a pattern; every `ANY` value matches any text. */
+const copy = (key: string, values: Record<string, string | number> = {}) => new RegExp(
+  i18n.t(`${P}.${key}`, values).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll("ANY", ".+?"),
+);
+/** The page's own status: the first live status in the region, holding the status badge. */
+const statusBadge = () => screen.getAllByRole("status")[0]!;
+const showsStatus = (key: string) => waitFor(() => expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.${key}`)));
+const cancelButton = () => screen.queryByRole("button", { name: i18n.t(`${P}.cancel.action`) });
+const details = async () => (await screen.findByText(i18n.t(`${P}.details.title`))).closest("details")!;
+const managePanel = async () => (await screen.findByText(i18n.t(`${P}.manage.title`))).closest("details")!;
+const filesBar = () => screen.getByRole("progressbar", { name: i18n.t(`${P}.transfer.label`) });
+const transferText = (done: number, total: number, completed: number, items: number) => i18n.t(`${P}.transfer.value`, {
+  done: formatBytes(done), total: formatBytes(total), completed: String(completed), items: String(items),
+});
+const stepStatuses = () => within(screen.getByRole("list", { name: i18n.t(`${P}.stepsLabel`) }))
+  .getAllByRole("listitem")
+  .map((item) => ["done", "failed", "unknown", "active", "partial", "pending"]
+    .find((status) => item.textContent?.includes(` — ${i18n.t(`${P}.stepStatus.${status}`)}`)));
+
+describe("GuidedRecoveryProgress", () => {
+  it("reattaches a plan-only route read-only, then shows files and app readiness from persisted phases", async () => {
+    const { gate, step } = stepper();
     const reads = serveProgress(
       [rawJob("running", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }), rawJob("succeeded", done)],
       [rawDelivery("awaiting_files"), rawDelivery("checking"), rawDelivery("succeeded")],
       [{ schema_version: 1, plan_id: planId, job_id: jobId }],
-      () => opened,
+      gate,
     );
     const onRouteChange = vi.fn();
     render(<GuidedRecoveryProgress planId={planId} jobId={null} onRouteChange={onRouteChange} pollIntervalMs={5} />);
 
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.summary.receiving"))).toBeInTheDocument();
+    await showsStatus("receiving");
     expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId });
-    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1024");
-    expect(screen.getByText(i18n.t("backupAssets.guided.progress.filesPending"))).toBeInTheDocument();
-    expect(screen.queryByText(i18n.t("backupAssets.guided.progress.app"))).not.toBeInTheDocument();
+    expect(filesBar()).toHaveAttribute("aria-valuenow", "1024");
+    expect(filesBar()).toHaveAttribute("aria-valuetext", transferText(1024, 4096, 2, 4));
+    expect(screen.getByText(transferText(1024, 4096, 2, 4))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t(`${P}.app`))).not.toBeInTheDocument();
 
     step();
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.appState.checking"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("backupAssets.guided.progress.filesPublished"))).toBeInTheDocument();
+    await showsStatus("checking");
+    expect(stepStatuses().slice(0, 4)).toEqual(["done", "done", "done", "done"]);
     step();
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.appState.ready"))).toBeInTheDocument();
+    await showsStatus("running");
+    // The badge already says it; no app row repeats it.
+    expect(screen.queryByText(i18n.t(`${P}.app`))).not.toBeInTheDocument();
     expect(screen.getByText(/Restore staging \/ apps\/kuma-restored/)).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
 
     const settled = reads.length;
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -115,11 +149,11 @@ describe("GuidedRecoveryProgress", () => {
     );
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.failure.launch_failed"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("backupAssets.guided.progress.filesPublished"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("backupAssets.guided.progress.filesKept"))).toBeInTheDocument();
+    expect(await screen.findByText(i18n.t(`${P}.failure.launch_failed`))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t(`${P}.filesKept`))).toBeInTheDocument();
     // An older server sends no progress: nothing observational is invented.
-    expect(screen.queryByText(i18n.t("backupAssets.guided.progress.live.title"))).not.toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(screen.queryByText(copy("current.uploading", { position: "ANY" }))).not.toBeInTheDocument();
   });
 
   it.each([
@@ -133,21 +167,16 @@ describe("GuidedRecoveryProgress", () => {
     );
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.failure.execution_timeout"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t(published ? "backupAssets.guided.progress.filesPublished" : "backupAssets.guided.progress.filesPending"))).toBeInTheDocument();
-    expect(screen.queryByText(i18n.t("backupAssets.guided.progress.failure.generic"))).not.toBeInTheDocument();
-    if (published) {
-      const publish = screen.getByText(i18n.t("backupAssets.guided.progress.step.publish")).closest("li")!;
-      expect(within(publish).getByText(`— ${i18n.t("backupAssets.guided.progress.stepStatus.done")}`)).toBeInTheDocument();
-    }
+    expect(await screen.findByText(i18n.t(`${P}.failure.execution_timeout`))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t(`${P}.failure.generic`))).not.toBeInTheDocument();
+    expect(stepStatuses()[3]).toBe(published ? "done" : "pending");
+    expect(Boolean(screen.queryByText(i18n.t(`${P}.filesKept`)))).toBe(published);
   });
 
   it("provides the execution limit message in both supported languages", async () => {
     await i18n.loadLanguages(["en", "zh"]);
-    expect(i18n.getFixedT("en")("backupAssets.guided.progress.failure.execution_timeout"))
-      .toBe("The job reached its execution time limit.");
-    expect(i18n.getFixedT("zh")("backupAssets.guided.progress.failure.execution_timeout"))
-      .toBe("作业已达到执行时间限制。");
+    expect(i18n.getFixedT("en")(`${P}.failure.execution_timeout`)).toBe("The job reached its execution time limit.");
+    expect(i18n.getFixedT("zh")(`${P}.failure.execution_timeout`)).toBe("作业已达到执行时限。");
   });
 
   it("shows the actual full path of a restore planned by path after a reload", async () => {
@@ -159,8 +188,8 @@ describe("GuidedRecoveryProgress", () => {
     );
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.filesPublished"))).toBeInTheDocument();
-    const folder = screen.getByText(i18n.t("backupAssets.guided.progress.folder")).nextElementSibling!;
+    await showsStatus("published");
+    const folder = screen.getByText(i18n.t(`${P}.folder`)).nextElementSibling!;
     await vi.waitFor(() => expect(folder).toHaveTextContent(/^nas-east · \/opt\/kuma-restored$/));
   });
 
@@ -171,14 +200,8 @@ describe("GuidedRecoveryProgress", () => {
     );
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.failure.dispatch_unknown"))).toBeInTheDocument();
-    const status = (key: string) => ` — ${i18n.t(`backupAssets.guided.progress.stepStatus.${key}`)}`;
-    const list = screen.getByRole("list", { name: i18n.t("backupAssets.guided.progress.stepsLabel") });
-    const steps = within(list).getAllByRole("listitem");
-    expect(steps.map((step) => step.textContent?.includes(status("done")))).toEqual([true, true, true, true, false, false]);
-    expect(steps[4]).toHaveTextContent(`${i18n.t("backupAssets.guided.progress.step.start")}${status("unknown")}`);
-    expect(steps[5]).toHaveTextContent(status("pending"));
-    expect(list).not.toHaveTextContent(status("failed"));
+    expect(await screen.findByText(i18n.t(`${P}.failure.dispatch_unknown`))).toBeInTheDocument();
+    expect(stepStatuses()).toEqual(["done", "done", "done", "done", "unknown", "pending"]);
   });
 
   it("explains a capacity failure before any files were written", async () => {
@@ -188,9 +211,8 @@ describe("GuidedRecoveryProgress", () => {
     );
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.failure.insufficient_space"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("backupAssets.guided.progress.filesPending"))).toBeInTheDocument();
-    expect(screen.queryByText(i18n.t("backupAssets.guided.progress.filesKept"))).not.toBeInTheDocument();
+    expect(await screen.findByText(i18n.t(`${P}.failure.insufficient_space`))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t(`${P}.filesKept`))).not.toBeInTheDocument();
   });
 
   it("shows an unconfirmed plan-only route as no job yet and re-reads only on Check status", async () => {
@@ -211,7 +233,7 @@ describe("GuidedRecoveryProgress", () => {
 
     await user.click(check);
 
-    expect(await screen.findByText(i18n.t("backupAssets.guided.progress.summary.preparing"))).toBeInTheDocument();
+    await showsStatus("preparing");
     expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId });
     expect(reads.filter((read) => read === "guided-job")).toHaveLength(2);
     expect(reads.some((read) => read.startsWith("unexpected"))).toBe(false);
@@ -221,43 +243,122 @@ describe("GuidedRecoveryProgress", () => {
   const live = (overrides: Record<string, unknown> = {}) => ({
     stage: "uploading", started_at: iso(-497_000), deadline_at: iso(7_200_000 - 497_000), updated_at: iso(-2_000),
     item_index: 3, item_bytes: 4_000_000, transferred_bytes: 1_000_000, bytes_per_second: 51_200, ssh_connect_ms: 1_840,
+    attempt_id: "b".repeat(32),
     ...overrides,
   });
-  const running = rawJob("running", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 });
-  const P = "backupAssets.guided.progress";
-  /** The current language's copy as a pattern; every `ANY` value matches any text. */
-  const copy = (key: string, values: Record<string, string | number> = {}) => new RegExp(
-    i18n.t(`${P}.${key}`, values).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll("ANY", ".+?"),
-  );
-  const cancelButton = () => screen.queryByRole("button", { name: i18n.t(`${P}.cancel.action`) });
-  const livePanel = async () => (await screen.findByRole("heading", { name: i18n.t(`${P}.live.title`) })).closest("section")!;
-  const timingPanel = async () => (await screen.findByRole("heading", { name: i18n.t(`${P}.timing.title`) })).closest("section")!;
+  const running = rawJob("running", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }, { estimated_bytes: 8_000_000 });
   const networkCopy = new RegExp(["slow_connection", "disconnected", "timeout"]
     .map((issue) => copy(`network.${issue}`, { time: "ANY" }).source).join("|"));
 
-  it("shows the observed stage, item, rate, connection setup and time left, and treats a slow link as normal", async () => {
+  it("adds the uploading item to the files bar, names it, and keeps rate and connection setup in the details", async () => {
     serveProgress([running], [rawDelivery("awaiting_files", { progress: live({ network_issue: "slow_connection" }) })]);
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
 
-    const panel = await livePanel();
-    expect(panel).toHaveTextContent(i18n.t(`${P}.live.stage`));
-    expect(panel).toHaveTextContent(`${i18n.t(`${P}.live.stages.uploading`)} · ${i18n.t(`${P}.live.itemOf`, { index: "3", total: "4" })}`);
-    expect(panel).toHaveTextContent(i18n.t(`${P}.live.uploaded`, { transferred: "976.6 KB", size: "3.8 MB" }));
-    expect(within(panel).getByRole("progressbar", { name: i18n.t(`${P}.live.currentItem`) })).toHaveAttribute("aria-valuenow", "1000000");
-    expect(panel).toHaveTextContent(i18n.t(`${P}.live.rateValue`, { rate: "50.0 KB" }));
-    expect(panel).toHaveTextContent(i18n.t(`${P}.live.sshHint`));
-    const timing = await timingPanel();
-    expect(timing).toHaveTextContent(i18n.t(`${P}.timing.elapsed`));
-    expect(timing).toHaveTextContent(copy("live.duration.minutes", { minutes: 8, seconds: "ANY" }));
-    expect(timing).toHaveTextContent(copy("timing.limitLeft", {
+    await showsStatus("receiving");
+    const shown = transferText(1_001_024, 8_000_000, 2, 4);
+    expect(filesBar()).toHaveAttribute("aria-valuenow", "1001024");
+    expect(filesBar()).toHaveAttribute("aria-valuetext", shown);
+    expect(screen.getByText(shown)).toBeInTheDocument();
+    expect(screen.getByText(
+      `${i18n.t(`${P}.current.uploading`, { position: "3/4" })} · ${formatBytes(1_000_000)} / ${formatBytes(4_000_000)}`,
+    )).toBeInTheDocument();
+    expect(screen.getByText(i18n.t(`${P}.timing.elapsed`)).nextElementSibling)
+      .toHaveTextContent(copy("live.duration.minutes", { minutes: 8, seconds: "ANY" }));
+    expect(screen.queryByText(i18n.t(`${P}.timing.total`))).not.toBeInTheDocument();
+
+    const panel = await details();
+    expect(panel).not.toHaveAttribute("open");
+    expect(panel).toHaveTextContent(i18n.t(`${P}.live.rateValue`, { rate: formatBytes(51_200) }));
+    expect(panel).toHaveTextContent(copy("live.sshValue", { ms: "ANY" }));
+    expect(panel).toHaveTextContent(copy("timing.limitLeft", {
       time: "ANY", left: i18n.t(`${P}.live.duration.hours`, { hours: 1, minutes: 51, seconds: "ANY" }),
     }));
-    expect(timing).not.toHaveTextContent(i18n.t(`${P}.timing.total`));
-    // Slow is information, never an alert; confirmed steps stay as the job says.
+    // Slow is information, never an alert.
     expect(screen.getByText(i18n.t(`${P}.network.slow_connection`))).toBeInTheDocument();
-    const progressRegion = screen.getByRole("region", { name: i18n.t(`${P}.title`) });
-    expect(within(progressRegion).queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.getByText(i18n.t(`${P}.summary.receiving`))).toBeInTheDocument();
+    const region = screen.getByRole("region", { name: i18n.t(`${P}.title`) });
+    expect(within(region).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows the reported verification as the item's own size and never a stale operation", async () => {
+    const total = 199_602_755;
+    const job = rawJob(
+      "running", { total_items: 7, completed_items: 5, succeeded_items: 5, bytes_written: 197 },
+      { estimated_items: 7, estimated_bytes: total },
+    );
+    serveProgress([job], [rawDelivery("awaiting_files", {
+      progress: live({
+        stage: "verifying", item_index: 6, item_bytes: 199_602_176, transferred_bytes: 199_602_176,
+        verified_bytes: 598_806_528, operation: "prepare", bytes_per_second: null,
+      }),
+    })]);
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    await showsStatus("verifying");
+    const shown = transferText(197 + 199_602_176, total, 5, 7);
+    expect(shown).toContain("190.4 MB");
+    expect(filesBar()).toHaveAttribute("aria-valuetext", shown);
+    expect(screen.getByText(shown)).toBeInTheDocument();
+    expect(screen.getByText(`${i18n.t(`${P}.current.verifying`, { position: "6/7" })} · 190.4 MB`)).toBeInTheDocument();
+    // Neither the cumulative read-back volume nor the operation left from an earlier stage appears anywhere.
+    expect(document.body).not.toHaveTextContent("571.1 MB");
+    expect(document.body).not.toHaveTextContent("197 B");
+    expect(document.body).not.toHaveTextContent(i18n.t(`${P}.live.operations.prepare`));
+    // Receiving is not complete as a batch, and verification of this item is under way.
+    expect(stepStatuses().slice(0, 4)).toEqual(["done", "partial", "active", "pending"]);
+  });
+
+  it("never counts the committed item twice nor moves the files bar back across reads", async () => {
+    const { gate, step } = stepper();
+    const job = (completed: number, bytes: number) => rawJob(
+      "running", { completed_items: completed, succeeded_items: completed, bytes_written: bytes }, { estimated_bytes: 8_000_000 },
+    );
+    const reads = serveProgress(
+      [job(2, 2_000_000), job(3, 5_000_000), job(2, 2_000_000)],
+      [
+        rawDelivery("awaiting_files", { progress: live({ item_bytes: 3_000_000, transferred_bytes: 1_000_000 }) }),
+        // The job read already includes item 3; the delivery still reports it.
+        rawDelivery("awaiting_files", { progress: live({ stage: "verifying", item_bytes: 3_000_000, transferred_bytes: 3_000_000 }) }),
+        // A lagging job read beside the next item.
+        rawDelivery("awaiting_files", { progress: live({ stage: "preparing", item_index: 4, item_bytes: null, transferred_bytes: null }) }),
+      ],
+      [],
+      gate,
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    await vi.waitFor(() => expect(filesBar()).toHaveAttribute("aria-valuenow", "3000000"));
+    step();
+    await vi.waitFor(() => expect(filesBar()).toHaveAttribute("aria-valuenow", "5000000"));
+    step();
+    await vi.waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(3));
+    // The lagging read is not consistent with the next item, so no current item is named from it.
+    expect(screen.queryByText(copy("current.preparing", { position: "ANY" }))).not.toBeInTheDocument();
+    expect(filesBar()).toHaveAttribute("aria-valuenow", "5000000");
+    expect(filesBar()).toHaveAttribute("aria-valuetext", transferText(5_000_000, 8_000_000, 2, 4));
+  });
+
+  it("drops the previous attempt's unconfirmed upload after a takeover with the same acceptance time", async () => {
+    const { gate, step } = stepper();
+    const job = rawJob("running", { completed_items: 2, succeeded_items: 2, bytes_written: 2_000_000 }, { estimated_bytes: 8_000_000 });
+    serveProgress(
+      [job],
+      [
+        rawDelivery("awaiting_files", { progress: live({ item_bytes: 3_000_000, transferred_bytes: 2_900_000 }) }),
+        // The new worker attempt keeps `started_at` but reports its own attempt, still preparing item 3.
+        rawDelivery("awaiting_files", {
+          progress: live({ stage: "preparing", attempt_id: "c".repeat(32), item_bytes: 3_000_000, transferred_bytes: null }),
+        }),
+      ],
+      [],
+      gate,
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    await waitFor(() => expect(filesBar()).toHaveAttribute("aria-valuenow", "4900000"));
+    step();
+    expect(await screen.findByText(i18n.t(`${P}.current.preparing`, { position: "3/4" }))).toBeInTheDocument();
+    expect(filesBar()).toHaveAttribute("aria-valuenow", "2000000");
+    expect(filesBar()).toHaveAttribute("aria-valuetext", transferText(2_000_000, 8_000_000, 2, 4));
   });
 
   it("names a quiet period without claiming a connection problem", async () => {
@@ -281,11 +382,9 @@ describe("GuidedRecoveryProgress", () => {
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
     expect(await screen.findByText(copy("stale", { time: "ANY" }))).toBeInTheDocument();
-    const panel = await livePanel();
-    // Nothing is claimed as happening now: the stage is the last observed one and no quiet period is inferred.
-    expect(within(panel).getByText(i18n.t(`${P}.live.lastStage`))).toBeInTheDocument();
-    expect(within(panel).getByText(i18n.t(`${P}.live.lastItem`))).toBeInTheDocument();
-    expect(within(panel).queryByRole("progressbar")).not.toBeInTheDocument();
+    // Nothing is claimed as happening now: no current item, no current operation, no quiet period.
+    expect(screen.queryByText(copy("current.uploading", { position: "ANY" }))).not.toBeInTheDocument();
+    expect(await details()).toHaveTextContent(i18n.t(`${P}.live.lastRate`));
     expect(screen.queryByText(copy("quiet", { time: "ANY" }))).not.toBeInTheDocument();
     expect(screen.queryByText(networkCopy)).not.toBeInTheDocument();
   });
@@ -294,15 +393,15 @@ describe("GuidedRecoveryProgress", () => {
     serveProgress(
       [{ ...rawJob("needs_attention", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }), failure_category: "guided_delivery_failed" }],
       [rawDelivery("failed", {
-        files_published: false, failure_code: "execution_timeout", progress: live({ network_issue: "disconnected" }),
+        files_published: false, failure_code: "execution_timeout", stopped_stage: "uploading",
+        finished_at: iso(-1_000), progress: live({ network_issue: "disconnected" }),
       })],
     );
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
     expect(await screen.findByText(i18n.t(`${P}.failure.execution_timeout`))).toBeInTheDocument();
-    const panel = await livePanel();
-    expect(within(panel).getByText(i18n.t(`${P}.live.stoppedDuring`))).toBeInTheDocument();
-    expect(within(panel).queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(await details()).toHaveTextContent(`${i18n.t(`${P}.timing.stopped`)}${i18n.t(`${P}.live.stages.uploading`)}`);
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     // Worded as something that happened during the restore, not as a restore still going on.
     expect(screen.getByText(copy("networkStopped.disconnected", { time: "ANY" }))).toBeInTheDocument();
     expect(screen.queryByText(copy("network.disconnected", { time: "ANY" }))).not.toBeInTheDocument();
@@ -313,13 +412,7 @@ describe("GuidedRecoveryProgress", () => {
     { outcome: "succeeded", overrides: {}, summary: "published" },
     { outcome: "failed", overrides: { failure_code: "unavailable" }, summary: "failed" },
   ])("keeps following a files-only restore after delivery until the server settles it as $outcome", async ({ outcome, overrides, summary }) => {
-    let release!: () => void;
-    let opened = new Promise<void>((resolve) => { release = resolve; });
-    const step = () => {
-      const current = release;
-      opened = new Promise<void>((resolve) => { release = resolve; });
-      current();
-    };
+    const { gate, step } = stepper();
     const reads = serveProgress(
       [rawJob("succeeded", done)],
       [
@@ -328,25 +421,23 @@ describe("GuidedRecoveryProgress", () => {
         rawDelivery(outcome, { start_requested: false, ...overrides }),
       ],
       [],
-      () => opened,
+      gate,
     );
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-    // Delivered is shown, but it is not the final result: the page keeps reading.
-    expect(await screen.findByText(i18n.t(`${P}.summary.published`))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t(`${P}.filesPublished`))).toBeInTheDocument();
-    await vi.waitFor(() => expect(reads.filter((read) => read === "delivery")).toHaveLength(2));
+    // Delivered is shown, but it is not the final result: the page keeps reading and keeps counting time.
+    await showsStatus("published");
+    expect(screen.getByText(i18n.t(`${P}.timing.elapsed`))).toBeInTheDocument();
+    await waitFor(() => expect(reads.filter((read) => read === "delivery")).toHaveLength(2));
     step();
-    await vi.waitFor(() => expect(reads.filter((read) => read === "delivery")).toHaveLength(3));
-    expect(screen.getByText(i18n.t(`${P}.summary.published`))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t(`${P}.filesPublished`))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t(`${P}.background.plain`))).toBeInTheDocument();
+    await waitFor(() => expect(reads.filter((read) => read === "delivery")).toHaveLength(3));
+    expect(screen.getByText(i18n.t(`${P}.timing.elapsed`))).toBeInTheDocument();
     step();
 
-    // The third read is now released. Both preceding reads showed the delivered files.
-    await vi.waitFor(() => expect(screen.queryByText(i18n.t(`${P}.background.plain`))).not.toBeInTheDocument());
-    expect(await screen.findByText(i18n.t(`${P}.summary.${summary}`))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t(`${P}.filesPublished`))).toBeInTheDocument();
+    // Settled: the running clock stops. This older server recorded no finish, so no total is claimed either.
+    await waitFor(() => expect(screen.queryByText(i18n.t(`${P}.timing.elapsed`))).not.toBeInTheDocument());
+    expect(screen.queryByText(i18n.t(`${P}.timing.total`))).not.toBeInTheDocument();
+    await showsStatus(summary);
     if (outcome === "failed") {
       expect(screen.getByText(i18n.t(`${P}.failure.unavailable`))).toBeInTheDocument();
       expect(screen.getByText(i18n.t(`${P}.filesKept`))).toBeInTheDocument();
@@ -362,7 +453,7 @@ describe("GuidedRecoveryProgress", () => {
     })]);
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
 
-    expect(await screen.findByText(i18n.t(`${P}.summary.published`))).toBeInTheDocument();
+    await showsStatus("published");
     expect(screen.queryByText(networkCopy)).not.toBeInTheDocument();
   });
 
@@ -370,11 +461,10 @@ describe("GuidedRecoveryProgress", () => {
     serveProgress([rawJob("succeeded", done)], [rawDelivery("publishing", { progress: live({ stage: "publishing" }) })]);
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
 
-    expect(await screen.findByText(i18n.t(`${P}.summary.publishing`))).toBeInTheDocument();
+    await showsStatus("publishing");
     expect(cancelButton()).not.toBeInTheDocument();
-    const panel = await livePanel();
-    expect(panel).toHaveTextContent(i18n.t(`${P}.live.stages.publishing`));
-    expect(panel).not.toHaveTextContent(i18n.t(`${P}.live.itemOf`, { index: "3", total: "4" }));
+    expect(await details()).toHaveTextContent(i18n.t(`${P}.live.stages.publishing`));
+    expect(screen.queryByText(copy("current.uploading", { position: "ANY" }))).not.toBeInTheDocument();
   });
 
   it("clears an unconfirmed cancel answer once a fresh read confirms the cancellation", async () => {
@@ -382,7 +472,9 @@ describe("GuidedRecoveryProgress", () => {
     serveProgress([running], [rawDelivery("awaiting_files", { progress: live() })]);
     server.use(http.post(`${API}/recovery-jobs/:id/cancel`, () => {
       // The request reached the server but its answer was lost.
-      server.use(http.get(`${API}/recovery-jobs/:id`, () => ok(rawJob("canceled", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }))));
+      server.use(http.get(`${API}/recovery-jobs/:id`, () => ok(
+        rawJob("canceled", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }, { estimated_bytes: 8_000_000 }),
+      )));
       return HttpResponse.error();
     }));
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
@@ -390,7 +482,7 @@ describe("GuidedRecoveryProgress", () => {
     await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.cancel.action`) }));
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
 
-    expect(await screen.findByText(i18n.t(`${P}.summary.canceled`))).toBeInTheDocument();
+    await showsStatus("canceled");
     expect(screen.queryByText(i18n.t(`${P}.cancel.unconfirmed`))).not.toBeInTheDocument();
   });
 
@@ -447,14 +539,13 @@ describe("GuidedRecoveryProgress", () => {
 
     await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.cancel.action`) }));
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
-    const confirmed = copy(`summary.${summary}`);
-    expect(await screen.findByText(confirmed)).toBeInTheDocument();
+    await showsStatus(summary);
     // The settled read already ended the request's pending state.
     expect(screen.queryByText(i18n.t(`${P}.cancel.sending`))).not.toBeInTheDocument();
 
     release();
     await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(screen.getByText(confirmed)).toBeInTheDocument();
+    expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.${summary}`));
     for (const answer of ["conflict", "forbidden", "not_found", "unconfirmed"]) {
       expect(screen.queryByText(i18n.t(`${P}.cancel.${answer}`))).not.toBeInTheDocument();
     }
@@ -485,7 +576,7 @@ describe("GuidedRecoveryProgress", () => {
     serveProgress([running], [rawDelivery("awaiting_files", { progress: live() })]);
     const bodies: unknown[] = [];
     let rereads = 0;
-    const canceled = rawJob("canceled", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 });
+    const canceled = rawJob("canceled", { completed_items: 2, succeeded_items: 2, bytes_written: 1024 }, { estimated_bytes: 8_000_000 });
     server.use(http.post(`${API}/recovery-jobs/:id/cancel`, async ({ request }) => {
       bodies.push(await request.json());
       // A pristine cancel: the job is canceled and the delivery stays awaiting files without a failure.
@@ -503,12 +594,14 @@ describe("GuidedRecoveryProgress", () => {
     expect(bodies).toEqual([]);
     await user.click(within(dialog).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
 
-    expect(await screen.findByText(i18n.t(`${P}.summary.canceled`))).toBeInTheDocument();
+    await showsStatus("canceled");
     expect(bodies).toEqual([{ schema_version: 1, expected_revision: "3" }]);
     expect(cancelButton()).not.toBeInTheDocument();
     // The confirmed state is read again right away instead of trusting the cancel response alone.
     await vi.waitFor(() => expect(rereads).toBeGreaterThan(0));
-    expect(screen.getByText(i18n.t(`${P}.summary.canceled`))).toBeInTheDocument();
+    expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.canceled`));
+    // A canceled job's bar shows only what was confirmed, never the interrupted item.
+    expect(screen.getByText(transferText(1024, 8_000_000, 2, 4))).toBeInTheDocument();
   });
 
   it("shows an unconfirmed outcome, not a cancellation, when the server cannot confirm the remote effect", async () => {
@@ -527,8 +620,8 @@ describe("GuidedRecoveryProgress", () => {
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
 
     expect(await screen.findByText(i18n.t(`${P}.failure.dispatch_unknown`))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t(`${P}.summary.unknown`))).toBeInTheDocument();
-    expect(screen.queryByText(i18n.t(`${P}.summary.canceled`))).not.toBeInTheDocument();
+    expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.unknown`));
+    expect(statusBadge()).not.toHaveTextContent(i18n.t(`${P}.badge.canceled`));
   });
 
   it("reports a cancel that lost a revision race without assuming it worked", async () => {
@@ -541,7 +634,7 @@ describe("GuidedRecoveryProgress", () => {
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: i18n.t(`${P}.cancel.confirm`) }));
 
     expect(await screen.findByText(i18n.t(`${P}.cancel.conflict`))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t(`${P}.summary.receiving`))).toBeInTheDocument();
+    expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.receiving`));
   });
 
   it("keeps the last progress through a rate-limited read and waits the server's Retry-After before reading again", async () => {
@@ -564,18 +657,27 @@ describe("GuidedRecoveryProgress", () => {
 
     // A view was already read, so the failed refresh names when it was read instead of a bare error.
     expect(await screen.findByText(copy("stale", { time: "ANY" }))).toBeInTheDocument();
-    // The last read is dated rather than presented as what is happening now.
-    expect(screen.getByText(copy("summaryAsOf", { time: "ANY", summary: i18n.t(`${P}.summary.receiving`) }))).toBeInTheDocument();
-    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1024");
+    expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.receiving`));
+    expect(filesBar()).toHaveAttribute("aria-valuenow", "1024");
     expect(screen.queryByRole("button", { name: i18n.t("common.retry") })).not.toBeInTheDocument();
 
-    expect(await screen.findByText(
-      i18n.t("backupAssets.guided.progress.appState.ready"), undefined, { timeout: 3_000 },
-    )).toBeInTheDocument();
+    await waitFor(() => expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.running`)), { timeout: 3_000 });
     expect(screen.queryByText(copy("stale", { time: "ANY" }))).not.toBeInTheDocument();
     expect(jobReads).toHaveLength(3);
     expect(jobReads[2] - jobReads[1]).toBeGreaterThanOrEqual(950);
     expect(reads.some((read) => read.startsWith("unexpected"))).toBe(false);
+  });
+
+  it("keeps explanatory notes off the page", async () => {
+    serveProgress([running], [rawDelivery("awaiting_files", { progress: live() })]);
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    await showsStatus("receiving");
+    const region = screen.getByRole("region", { name: i18n.t(`${P}.title`) });
+    // One files bar; secondary detail is closed.
+    expect(within(region).getAllByRole("progressbar")).toHaveLength(1);
+    expect(region.querySelectorAll("details")).toHaveLength(1);
+    expect(region.querySelectorAll("details[open]")).toHaveLength(0);
   });
 
   describe("settled detail", () => {
@@ -583,9 +685,10 @@ describe("GuidedRecoveryProgress", () => {
     const accepted = Date.parse("2026-12-12T21:45:46Z");
     const at = (seconds: number) => new Date(accepted + seconds * 1_000).toISOString();
     const containerId = "a".repeat(64);
-    const timedOutJob = {
+    const timedOutJob = (overrides: Record<string, unknown> = {}) => ({
       ...rawJob("needs_attention", done), failure_category: "guided_delivery_failed", created_at: at(0), updated_at: at(7_214),
-    };
+      ...overrides,
+    });
     const checkingProgress = {
       stage: "checking", started_at: at(0), deadline_at: at(7_200), updated_at: at(5_719), heartbeat_at: at(5_719),
       checks: 3, operation: "check",
@@ -596,6 +699,7 @@ describe("GuidedRecoveryProgress", () => {
     };
     const timedOut = (overrides: Record<string, unknown> = {}) => rawDelivery("failed", {
       failure_code: "execution_timeout", app_started: true, stopped_stage: "checking", finished_at: at(7_214),
+      recheck_available: true,
       management: "compose", project_name: `xirang-${jobId}`,
       services: [{
         name: "uptime-kuma", container_id: containerId, image: "louislam/uptime-kuma:1",
@@ -605,99 +709,205 @@ describe("GuidedRecoveryProgress", () => {
       progress: checkingProgress,
       ...overrides,
     });
-    const stepStatuses = () => within(screen.getByRole("list", { name: i18n.t(`${P}.stepsLabel`) }))
-      .getAllByRole("listitem")
-      .map((item) => ["done", "failed", "unknown", "active", "pending"]
-        .find((status) => item.textContent?.includes(` — ${i18n.t(`${P}.stepStatus.${status}`)}`)));
+    const totalTime = i18n.t(`${P}.live.duration.hours`, { hours: 2, minutes: 0, seconds: 14 });
+    const logEntries = async () => within(await details()).getAllByRole("listitem").map((item) => item.textContent);
+    const openRow = () => screen.queryByText(i18n.t(`${P}.manage.open`))?.nextElementSibling ?? null;
 
     it("shows a readiness timeout after a confirmed start as started, with the real total time", async () => {
-      serveProgress([timedOutJob], [timedOut()]);
+      serveProgress([timedOutJob()], [timedOut()]);
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-      expect(await screen.findByText(i18n.t(`${P}.summary.startedUnconfirmed`))).toBeInTheDocument();
+      await showsStatus("startedUnconfirmed");
       // The start had an exact receipt: only the readiness check stopped short.
       expect(stepStatuses()).toEqual(["done", "done", "done", "done", "done", "failed"]);
-      expect(screen.getByText(i18n.t(`${P}.appState.started`), { selector: "dd" })).toBeInTheDocument();
-      expect(screen.getByText(i18n.t(`${P}.filesPublished`))).toBeInTheDocument();
-      expect(screen.getByText(i18n.t(`${P}.failure.execution_timeout`))).toBeInTheDocument();
-      expect(screen.getByText(copy("stoppedDuring", { stage: i18n.t(`${P}.live.stages.checking`), time: "ANY" })))
-        .toBeInTheDocument();
-
-      const timing = await timingPanel();
-      expect(timing).toHaveTextContent(i18n.t(`${P}.timing.total`));
-      expect(timing).toHaveTextContent(i18n.t(`${P}.live.duration.hours`, { hours: 2, minutes: 0, seconds: 14 }));
-      expect(timing).toHaveTextContent(i18n.t(`${P}.timing.overrun`, {
+      expect(screen.queryByText(i18n.t(`${P}.app`))).not.toBeInTheDocument();
+      // One sentence: the started app already shows the files are there.
+      const alert = screen.getByText(i18n.t(`${P}.failure.execution_timeout`)).closest("[role='alert']")!;
+      expect(alert).not.toHaveTextContent(i18n.t(`${P}.filesKept`));
+      expect(await details()).toHaveTextContent(`${i18n.t(`${P}.timing.stopped`)}${i18n.t(`${P}.live.stages.checking`)}`);
+      expect(screen.getByRole("button", { name: i18n.t(`${P}.recheck.action`) })).toBeInTheDocument();
+      expect(screen.getByText(i18n.t(`${P}.timing.total`)).nextElementSibling).toHaveTextContent(totalTime);
+      expect(screen.queryByText(i18n.t(`${P}.timing.elapsed`))).not.toBeInTheDocument();
+      expect(await details()).toHaveTextContent(i18n.t(`${P}.timing.overrun`, {
         duration: i18n.t(`${P}.live.duration.seconds`, { seconds: 14 }),
       }));
-      // Never the acceptance-to-last-observation span the page used to show as the duration.
-      expect(timing).not.toHaveTextContent(copy("live.duration.hours", { hours: 1, minutes: 35, seconds: "ANY" }));
-      expect(timing).not.toHaveTextContent(i18n.t(`${P}.timing.elapsed`));
+      expect(await details()).toHaveTextContent(`${i18n.t(`${P}.live.checks`)}3`);
 
-      const log = (await screen.findByRole("heading", { name: i18n.t(`${P}.log.title`) })).closest("section")!;
-      const entries = within(log).getAllByRole("listitem").map((item) => item.textContent);
+      const entries = await logEntries();
       expect(entries).toHaveLength(8);
       expect(entries[0]).toContain(i18n.t(`${P}.log.accepted`));
-      expect(entries[5]).toContain(i18n.t(`${P}.live.stages.starting`));
       expect(entries[6]).toContain(i18n.t(`${P}.live.stages.checking`));
-      expect(entries[7]).toContain(i18n.t(`${P}.log.finished`, { summary: i18n.t(`${P}.summary.startedUnconfirmed`) }));
+      expect(entries[7]).toContain(i18n.t(`${P}.log.finished`, { outcome: i18n.t(`${P}.failure.execution_timeout`) }));
     });
 
     it("keeps an older settled restore without start evidence unconfirmed instead of failed", async () => {
-      const { finished_at: _finished, app_started: _started, stopped_stage: _stopped, management: _m, project_name: _p, services: _s, ...older } =
+      const {
+        finished_at: _finished, app_started: _started, stopped_stage: _stopped,
+        management: _m, project_name: _p, services: _s, recheck_available: _available, ...older
+      } =
         timedOut({ failure_code: "launch_failed", progress: { ...checkingProgress, heartbeat_at: undefined, events: undefined } });
-      serveProgress([timedOutJob], [older]);
+      serveProgress([timedOutJob()], [older]);
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
       expect(await screen.findByText(i18n.t(`${P}.failure.launch_failed`))).toBeInTheDocument();
       expect(stepStatuses()).toEqual(["done", "done", "done", "done", "unknown", "pending"]);
       expect(screen.getByText(i18n.t(`${P}.appState.unconfirmed`))).toBeInTheDocument();
-      const timing = await timingPanel();
-      expect(timing).toHaveTextContent(i18n.t(`${P}.timing.finishedUnknown`));
       // Only a lower bound to the last observation, never presented as the total.
-      expect(timing).toHaveTextContent(copy("timing.observed", { duration: "ANY" }));
-      expect(timing).toHaveTextContent(i18n.t(`${P}.timing.notReported`));
+      expect(screen.getByText(i18n.t(`${P}.timing.total`)).nextElementSibling)
+        .toHaveTextContent(copy("timing.observed", { duration: "ANY" }));
+      const panel = await details();
+      expect(panel).toHaveTextContent(i18n.t(`${P}.timing.finishedUnknown`));
+      expect(panel).toHaveTextContent(i18n.t(`${P}.timing.notReported`));
       expect(screen.queryByRole("button", { name: i18n.t(`${P}.recheck.action`) })).not.toBeInTheDocument();
-      expect(screen.queryByRole("heading", { name: i18n.t(`${P}.manage.title`) })).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t(`${P}.manage.title`))).not.toBeInTheDocument();
     });
 
     it("treats a recorded readiness failure as a confirmed start", async () => {
       const { app_started: _started, ...delivery } = timedOut({ failure_code: "readiness_failed" });
-      serveProgress([timedOutJob], [delivery]);
+      serveProgress([timedOutJob()], [delivery]);
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
       expect(await screen.findByText(i18n.t(`${P}.failure.readiness_failed`))).toBeInTheDocument();
       expect(stepStatuses()).toEqual(["done", "done", "done", "done", "done", "failed"]);
-      expect(screen.getByText(i18n.t(`${P}.appState.started`), { selector: "dd" })).toBeInTheDocument();
-      // A recheck needs the exact start receipt.
+    });
+
+    it("offers a recheck only when the server says it accepts one", async () => {
+      serveProgress([timedOutJob()], [timedOut({ recheck_available: false })]);
+      render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+      await showsStatus("startedUnconfirmed");
       expect(screen.queryByRole("button", { name: i18n.t(`${P}.recheck.action`) })).not.toBeInTheDocument();
     });
 
-    it("rechecks readiness once on request, shows the answer and never resends it", async () => {
+    const readyAt = at(9_904);
+    const readiness = (status: string, seconds = 9_904) => ({ status, checked_at: at(seconds) });
+
+    it("shows a restore whose readiness was later confirmed as running, keeping the original timeout as history", async () => {
+      serveProgress(
+        [timedOutJob({ guided_readiness: readiness("ready") })],
+        [timedOut({
+          failure_code: "readiness_timeout", guided_readiness: readiness("ready"), last_check: readiness("ready"),
+          progress: { ...checkingProgress, network_issue: "timeout" },
+        })],
+      );
+      render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+      await showsStatus("running");
+      expect(stepStatuses()).toEqual(["done", "done", "done", "done", "done", "done"]);
+      expect(screen.queryByText(i18n.t(`${P}.failure.readiness_timeout`))).not.toBeInTheDocument();
+      // A success keeps no stale connection warning, stage or operation.
+      expect(screen.queryByText(copy("networkStopped.timeout", { time: "ANY" }))).not.toBeInTheDocument();
+      const panel = await details();
+      for (const key of ["timing.stageSince", "timing.stopped", "live.lastOperation"]) {
+        expect(panel).not.toHaveTextContent(i18n.t(`${P}.${key}`));
+      }
+      const region = screen.getByRole("region", { name: i18n.t(`${P}.title`) });
+      expect(within(region).queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getAllByText(copy("recheck.last", { status: i18n.t(`${P}.recheck.status.ready`), time: "ANY" })))
+        .toHaveLength(1);
+      // The total still ends at the original finish; the later check is listed at its own time.
+      expect(screen.getByText(i18n.t(`${P}.timing.total`)).nextElementSibling).toHaveTextContent(totalTime);
+      const entries = await logEntries();
+      expect(entries.at(-2)).toContain(i18n.t(`${P}.log.finished`, { outcome: i18n.t(`${P}.failure.readiness_timeout`) }));
+      expect(entries.at(-1)).toContain(i18n.t(`${P}.log.recheck`, { status: i18n.t(`${P}.recheck.status.ready`) }));
+      expect(await screen.findByRole("link", { name: /http:\/\/10\.0\.0\.9:3001\// })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: i18n.t(`${P}.recheck.action`) })).toBeInTheDocument();
+    });
+
+    it("withdraws an earlier success when the newest check finds the app not ready", async () => {
+      serveProgress(
+        [rawJob("succeeded", done, { guided_readiness: readiness("not_ready") })],
+        [timedOut({
+          phase: "succeeded", failure_code: undefined, stopped_stage: undefined, guided_readiness: readiness("not_ready"),
+        })],
+      );
+      render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+      await showsStatus("notReady");
+      expect(stepStatuses()).toEqual(["done", "done", "done", "done", "done", "failed"]);
+      await vi.waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
+      expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
+    });
+
+    it.each(["execution_timeout", "unavailable"] as const)("updates after checking ended with %s and reads the result without resending", async (code) => {
       const user = userEvent.setup();
-      const reads = serveProgress([timedOutJob], [timedOut()]);
+      const reads = serveProgress([timedOutJob()], [timedOut({ failure_code: code })]);
       const posts: unknown[] = [];
       server.use(http.post(`${API}/recovery-jobs/:id/recheck`, async ({ request }) => {
         posts.push(await request.json());
-        return ok({ schema_version: 1, checked_at: "2026-12-13T08:00:00Z", status: "ready" });
+        return ok({ schema_version: 1, checked_at: readyAt, status: "ready" });
       }));
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
       await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.recheck.action`) }));
 
-      expect(await screen.findByText(copy("recheck.result", {
-        status: i18n.t(`${P}.recheck.status.ready`), time: "ANY",
-      }))).toBeInTheDocument();
+      // The page can see this restore qualifies: delivered, started, stopped only while checking.
+      await showsStatus("running");
+      expect(stepStatuses()).toEqual(["done", "done", "done", "done", "done", "done"]);
+      expect(screen.queryByText(i18n.t(`${P}.failure.${code}`))).not.toBeInTheDocument();
+      expect(screen.getByText(copy("recheck.last", { status: i18n.t(`${P}.recheck.status.ready`), time: "ANY" })))
+        .toBeInTheDocument();
       expect(posts).toEqual([{}]);
-      // The persisted result is read back once; the restore's own outcome is unchanged.
       await vi.waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(1));
-      expect(screen.getByText(i18n.t(`${P}.summary.startedUnconfirmed`))).toBeInTheDocument();
+      // An older server's reread without the projection does not take the confirmed answer back.
+      expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.running`));
       await new Promise((resolve) => setTimeout(resolve, 40));
       expect(posts).toHaveLength(1);
     });
 
-    it("reports an ineligible recheck without retrying it", async () => {
+    it.each([
+      { label: "an older persisted result does not roll it back", persisted: readiness("not_ready", 9_000), badge: "running" },
+      { label: "a newer persisted result replaces it", persisted: readiness("not_ready", 9_999), badge: "notReady" },
+    ])("after a ready answer, $label", async ({ persisted, badge }) => {
       const user = userEvent.setup();
-      serveProgress([timedOutJob], [timedOut({ last_check: { checked_at: at(7_300), status: "not_ready" } })]);
+      let posted = false;
+      serveProgress([timedOutJob()], [timedOut()]);
+      server.use(
+        http.get(`${API}/recovery-jobs/:id/delivery`, () => ok(posted ? timedOut({ guided_readiness: persisted }) : timedOut())),
+        http.post(`${API}/recovery-jobs/:id/recheck`, () => {
+          posted = true;
+          return ok({ schema_version: 1, checked_at: readyAt, status: "ready" });
+        }),
+      );
+      render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+      await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.recheck.action`) }));
+      await vi.waitFor(() => expect(screen.getByText(copy("recheck.last", {
+        status: i18n.t(`${P}.recheck.status.${persisted.checked_at > readyAt ? "not_ready" : "ready"}`), time: "ANY",
+      }))).toBeInTheDocument());
+      await showsStatus(badge);
+    });
+
+    it.each(["launch_failed", "unavailable"] as const)("never turns a startup failure (%s) green from a recheck answer", async (code) => {
+      const user = userEvent.setup();
+      serveProgress([timedOutJob()], [timedOut({ failure_code: code, stopped_stage: "starting" })]);
+      server.use(http.post(`${API}/recovery-jobs/:id/recheck`, () => ok({ schema_version: 1, checked_at: readyAt, status: "ready" })));
+      render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+      await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.recheck.action`) }));
+
+      expect(await screen.findByText(copy("recheck.last", { status: i18n.t(`${P}.recheck.status.ready`), time: "ANY" })))
+        .toBeInTheDocument();
+      expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.startedUnconfirmed`));
+      expect(screen.getByText(i18n.t(`${P}.failure.${code}`))).toBeInTheDocument();
+      expect(stepStatuses()[5]).not.toBe("done");
+      // Neither the answer nor the recorded check opens the app: only the trusted current state does.
+      expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 }));
+      expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
+    });
+
+    it("never links from a recorded check alone", async () => {
+      serveProgress([timedOutJob()], [timedOut({ failure_code: "launch_failed", stopped_stage: "starting", last_check: readiness("ready") })]);
+      render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+      await vi.waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
+      expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
+      expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.startedUnconfirmed`));
+    });
+
+    it("reports an ineligible recheck, reads the restore again and never retries it", async () => {
+      const user = userEvent.setup();
+      const reads = serveProgress([timedOutJob()], [timedOut({ last_check: { checked_at: at(7_300), status: "not_ready" } })]);
       let posts = 0;
       server.use(http.post(`${API}/recovery-jobs/:id/recheck`, () => {
         posts += 1;
@@ -708,18 +918,21 @@ describe("GuidedRecoveryProgress", () => {
       expect(await screen.findByText(copy("recheck.last", {
         status: i18n.t(`${P}.recheck.status.not_ready`), time: "ANY",
       }))).toBeInTheDocument();
+      const before = reads.filter((read) => read === "delivery").length;
       await user.click(screen.getByRole("button", { name: i18n.t(`${P}.recheck.action`) }));
 
       expect(await screen.findByText(i18n.t(`${P}.recheck.conflict`))).toBeInTheDocument();
+      await vi.waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(before));
       await new Promise((resolve) => setTimeout(resolve, 40));
       expect(posts).toBe(1);
     });
 
-    it("gives safe copyable Compose commands for the generated manifest", async () => {
-      serveProgress([timedOutJob], [timedOut()]);
+    it("gives safe copyable Compose commands for the generated manifest, closed by default", async () => {
+      serveProgress([timedOutJob()], [timedOut()]);
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-      const manage = (await screen.findByRole("heading", { name: i18n.t(`${P}.manage.title`) })).closest("section")!;
+      const manage = await managePanel();
+      expect(manage).not.toHaveAttribute("open");
       expect(manage).toHaveTextContent(
         `docker compose --env-file /dev/null -p xirang-${jobId} -f .xirang-compose-${jobId}.json ps`,
       );
@@ -730,51 +943,46 @@ describe("GuidedRecoveryProgress", () => {
     });
 
     it("quotes the absolute manifest path and manages an Engine start by container ID", async () => {
-      serveProgress([timedOutJob], [
+      serveProgress([timedOutJob()], [
         timedOut({ destination: "kuma it's", absolute_destination: "/opt/kuma it's" }),
         timedOut({ management: "engine", project_name: undefined }),
       ]);
       const { unmount } = render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
 
-      const compose = (await screen.findByRole("heading", { name: i18n.t(`${P}.manage.title`) })).closest("section")!;
-      expect(compose).toHaveTextContent(`-f '/opt/kuma it'\\''s/.xirang-compose-${jobId}.json' ps`);
+      expect(await managePanel()).toHaveTextContent(`-f '/opt/kuma it'\\''s/.xirang-compose-${jobId}.json' ps`);
       unmount();
 
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
-      const engine = (await screen.findByRole("heading", { name: i18n.t(`${P}.manage.title`) })).closest("section")!;
+      const engine = await managePanel();
       expect(engine).toHaveTextContent(`docker stop ${containerId}`);
       expect(engine).toHaveTextContent(i18n.t(`${P}.manage.commandsEngine`));
       expect(engine).not.toHaveTextContent("docker compose");
     });
 
-    const openRow = (section: HTMLElement) => within(section).queryByText(i18n.t(`${P}.manage.open`))?.nextElementSibling ?? null;
-
-    it("links a ready Kuma only on the node's verified address, with a reachability caveat", async () => {
+    it("links a ready Kuma on the first screen, only on the node's verified address", async () => {
       // Undefined overrides are dropped from the served JSON.
       serveProgress([rawJob("succeeded", done)], [timedOut({ phase: "succeeded", failure_code: undefined, stopped_stage: undefined })]);
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-      const manage = (await screen.findByRole("heading", { name: i18n.t(`${P}.manage.title`) })).closest("section")!;
-      const link = await within(manage).findByRole("link", { name: /http:\/\/10\.0\.0\.9:3001\// });
+      const link = await screen.findByRole("link", { name: /http:\/\/10\.0\.0\.9:3001\// });
       expect(link).toHaveAttribute("href", "http://10.0.0.9:3001/");
       expect(link).toHaveAttribute("rel", "noopener noreferrer");
-      expect(manage).toHaveTextContent(i18n.t(`${P}.manage.openHint`));
+      expect(link.closest("details")).toBeNull();
     });
 
     it("shows only the port until a recheck confirms the started app is ready, then links it", async () => {
       const user = userEvent.setup();
-      serveProgress([timedOutJob], [timedOut()]);
+      serveProgress([timedOutJob()], [timedOut()]);
       server.use(http.post(`${API}/recovery-jobs/:id/recheck`, () => ok({
         schema_version: 1, checked_at: new Date().toISOString(), status: "ready",
       })));
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-      const manage = (await screen.findByRole("heading", { name: i18n.t(`${P}.manage.title`) })).closest("section")!;
-      await vi.waitFor(() => expect(openRow(manage)).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
-      expect(within(manage).queryByRole("link")).not.toBeInTheDocument();
+      await vi.waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
+      expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: i18n.t(`${P}.recheck.action`) }));
-      expect(await within(manage).findByRole("link", { name: /http:\/\/10\.0\.0\.9:3001\// })).toBeInTheDocument();
+      expect(await screen.findByRole("link", { name: /http:\/\/10\.0\.0\.9:3001\// })).toBeInTheDocument();
     });
 
     it.each([
@@ -792,14 +1000,13 @@ describe("GuidedRecoveryProgress", () => {
       server.use(http.get(`${API}/nodes`, () => ok([{ id: 9, name: "nas-east", host: nodeHost }])));
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-      const manage = (await screen.findByRole("heading", { name: i18n.t(`${P}.manage.title`) })).closest("section")!;
-      await vi.waitFor(() => expect(openRow(manage)).toHaveTextContent(i18n.t(`${P}.manage.access.${kind}`, { port: 3001 })));
-      expect(within(manage).queryByRole("link")).not.toBeInTheDocument();
+      await vi.waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.${kind}`, { port: 3001 })));
+      expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
     });
 
     it("copies a link that reopens this restore's detail", async () => {
       const user = userEvent.setup();
-      serveProgress([timedOutJob], [timedOut()]);
+      serveProgress([timedOutJob()], [timedOut()]);
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
       await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.copyLink`) }));
@@ -811,7 +1018,7 @@ describe("GuidedRecoveryProgress", () => {
     });
   });
 
-  it("separates heartbeat, data progress, stage entry and page refresh while running", async () => {
+  it("separates heartbeat, data progress and stage entry in the details while running", async () => {
     serveProgress([running], [rawDelivery("awaiting_files", {
       progress: live({
         updated_at: iso(-120_000), heartbeat_at: iso(-3_000),
@@ -820,11 +1027,11 @@ describe("GuidedRecoveryProgress", () => {
     })]);
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
 
-    const timing = await timingPanel();
+    const panel = await details();
     for (const key of ["heartbeat", "dataProgress", "stageSince", "refreshed"]) {
-      expect(timing).toHaveTextContent(i18n.t(`${P}.timing.${key}`));
+      expect(panel).toHaveTextContent(i18n.t(`${P}.timing.${key}`));
     }
-    expect(timing).toHaveTextContent(copy("timing.stageSinceValue", { stage: i18n.t(`${P}.live.stages.uploading`), time: "ANY" }));
+    expect(panel).toHaveTextContent(copy("timing.stageSinceValue", { stage: i18n.t(`${P}.live.stages.uploading`), time: "ANY" }));
     // No data for two minutes, but a current heartbeat: still being worked on, and no connection claim.
     expect(screen.getByText(copy("quietAlive", { time: "ANY" }))).toBeInTheDocument();
     expect(screen.queryByText(copy("quiet", { time: "ANY" }))).not.toBeInTheDocument();

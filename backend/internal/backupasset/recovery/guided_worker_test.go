@@ -37,6 +37,8 @@ type guidedWorkerPort struct {
 	loseLease, expireOnPrepare, expireOnPublish, expireOnStart, expireOnChecking bool
 	invalidContainer                                                             bool
 	startDispatches                                                              int
+	checkingDeadline                                                             time.Time
+	afterCheckingPermit                                                          func()
 }
 
 func (port *guidedWorkerPort) Inspect(ctx context.Context, permit GuidedDeliveryPermit, request GuidedDeliveryRequest) (GuidedDeliveryInspection, error) {
@@ -154,16 +156,38 @@ func (port *guidedWorkerPort) Launch(ctx context.Context, permit GuidedDeliveryP
 	if err := emit(GuidedLaunchEffect{Kind: GuidedLaunchStart, Service: "service", EffectID: strings.Repeat("4", 64), ContainerID: startID, BindIdentities: []recoverytarget.Identity{}}, startID); err != nil {
 		return GuidedLaunchOutcome{}, err
 	}
-	if err := callbacks.BeginChecking(ctx); err != nil {
+	var err error
+	port.checkingDeadline, err = callbacks.BeginChecking(ctx)
+	if err != nil {
 		return GuidedLaunchOutcome{}, err
+	}
+	var checking model.BackupAssetRecoveryDelivery
+	if err := port.fixture.db.Where("job_id = ?", request.JobID).Take(&checking).Error; err != nil {
+		port.t.Fatal(err)
+	}
+	wantDeadline := checking.UpdatedAt.Add(guidedReadinessTimeout)
+	if port.claim.AbsoluteDeadline.Before(wantDeadline) {
+		wantDeadline = port.claim.AbsoluteDeadline
+	}
+	if !port.checkingDeadline.Equal(wantDeadline) {
+		port.t.Fatalf("checking deadline %s, want %s", port.checkingDeadline, wantDeadline)
 	}
 	if port.expireOnChecking {
 		port.fixture.now = port.claim.AbsoluteDeadline.Add(time.Second)
 	}
-	if err := permit.Validate(ctx, request); err != nil {
+	if err := permit.Validate(context.WithValue(ctx, guidedCheckingPermitKey{}, true), request); err != nil {
 		return GuidedLaunchOutcome{}, err
 	}
-	return GuidedLaunchOutcome{ManifestDigest: request.LaunchManifestDigest, Services: []GuidedServiceReadiness{{Service: "service", ContainerID: containerID, Ready: true}}}, nil
+	if port.afterCheckingPermit != nil {
+		port.afterCheckingPermit()
+	}
+	outcome := GuidedLaunchOutcome{ManifestDigest: request.LaunchManifestDigest, Services: []GuidedServiceReadiness{{Service: "service", ContainerID: containerID, Ready: true}}}
+	if callbacks.CompleteReady != nil {
+		if err := callbacks.CompleteReady(ctx, outcome); err != nil {
+			return GuidedLaunchOutcome{}, err
+		}
+	}
+	return outcome, nil
 }
 
 func newGuidedWorkerFixture(t *testing.T, launch bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *guidedWorkerPort) {
@@ -272,6 +296,55 @@ type guidedCloseFailureSource struct {
 func (source guidedCloseFailureSource) Close() error {
 	source.closes++
 	return errors.New("injected source close failure")
+}
+
+func TestGuidedReadyCommitsWithoutNewRemoteObservation(t *testing.T) {
+	fixture, coordinator, claim, source, port := newGuidedWorkerFixture(t, true)
+	spy := &recoveryWorkerAuthorityEffectSpy{}
+	coordinator.liveRevalidator = spy
+	port.afterCheckingPermit = func() {
+		// Ready is received within the 120-second checking window, long after
+		// the last permit observation. No more remote authority is available.
+		fixture.now = fixture.now.Add(119 * time.Second)
+		spy.observeErr = errors.New("unexpected remote observation after ready")
+		if err := coordinator.SettleExpiredGuidedJobs(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := coordinator.ExecuteClaim(context.Background(), claim, source, ""); err != nil {
+		t.Fatalf("ready completion: %v", err)
+	}
+	var delivery model.BackupAssetRecoveryDelivery
+	if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
+		t.Fatal(err)
+	}
+	if delivery.Phase != "succeeded" || port.startDispatches != 1 {
+		t.Fatalf("phase=%s starts=%d", delivery.Phase, port.startDispatches)
+	}
+}
+
+func TestGuidedReadyLocalRejectionKeepsConfirmedRemoteEffects(t *testing.T) {
+	fixture, coordinator, claim, source, port := newGuidedWorkerFixture(t, true)
+	spy := &recoveryWorkerAuthorityEffectSpy{}
+	coordinator.liveRevalidator = spy
+	port.afterCheckingPermit = func() {
+		spy.revalidateErr = ErrRecoveryTargetChanged
+	}
+	err := coordinator.ExecuteClaim(context.Background(), claim, source, "")
+	if err == nil || errors.Is(err, ErrGuidedDeliveryUnknown) {
+		t.Fatalf("expected a local authority rejection, got %v", err)
+	}
+	var delivery model.BackupAssetRecoveryDelivery
+	if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
+		t.Fatal(err)
+	}
+	if delivery.Phase != "failed" || delivery.FailureCode != "unavailable" || delivery.PublishedAt == nil || port.startDispatches != 1 {
+		t.Fatalf("phase=%s code=%s published=%v starts=%d", delivery.Phase, delivery.FailureCode, delivery.PublishedAt, port.startDispatches)
+	}
+	facts := GuidedReceiptSummary(delivery)
+	if facts == nil || facts.AppStarted == nil || !*facts.AppStarted {
+		t.Fatal("confirmed startup was lost on local authority rejection")
+	}
 }
 
 func TestGuidedWorkerPublishesBeforeCompletion(t *testing.T) {

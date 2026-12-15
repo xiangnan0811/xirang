@@ -18,20 +18,17 @@ func TestGuidedObservedServicesRequiresConfirmedLineage(t *testing.T) {
 		{Effect: GuidedLaunchEffect{Kind: GuidedLaunchCreateContainer, Service: "app", EffectID: digest("3"), ImageID: image, NetworkID: network}, ResourceID: container, BindIdentities: binds, ProbePort: &recoverytarget.ProbePort{HostPort: 3001, ContainerPort: 3001, Protocol: "tcp"}},
 		{Effect: GuidedLaunchEffect{Kind: GuidedLaunchStart, Service: "app", EffectID: digest("4"), ContainerID: container, BindIdentities: binds}, ResourceID: container},
 	}}
-	services, err := guidedObservedServices(receipts, "job", "checking")
-	if err != nil || len(services) != 1 || services[0].ContainerID != container || services[0].ImageID != image || services[0].NetworkID != network || services[0].ProbePort == nil {
-		t.Fatalf("confirmed service: %+v, %v", services, err)
-	}
-	if _, err := guidedObservedServices(receipts, "job", "failed"); err == nil {
-		t.Fatal("legacy receipt outside checking cannot prove startup")
+	if _, err := guidedObservedServices(receipts, "job"); err == nil {
+		t.Fatal("legacy receipt without startup status cannot prove startup")
 	}
 	receipts.Effects[3].Started = new(false)
-	if _, err := guidedObservedServices(receipts, "job", "checking"); err == nil {
+	if _, err := guidedObservedServices(receipts, "job"); err == nil {
 		t.Fatal("not-running receipt cannot prove startup")
 	}
 	receipts.Effects[3].Started = new(true)
-	if _, err := guidedObservedServices(receipts, "job", "failed"); err != nil {
-		t.Fatalf("confirmed startup in terminal job: %v", err)
+	services, err := guidedObservedServices(receipts, "job")
+	if err != nil || len(services) != 1 || services[0].ContainerID != container || services[0].ImageID != image || services[0].NetworkID != network || services[0].ProbePort == nil {
+		t.Fatalf("confirmed service: %+v, %v", services, err)
 	}
 	cases := []struct {
 		name   string
@@ -47,7 +44,7 @@ func TestGuidedObservedServicesRequiresConfirmedLineage(t *testing.T) {
 			altered := receipts
 			altered.Effects = append([]GuidedLaunchEffectReceipt(nil), receipts.Effects...)
 			tc.change(&altered)
-			if _, err := guidedObservedServices(altered, "job", "checking"); err == nil {
+			if _, err := guidedObservedServices(altered, "job"); err == nil {
 				t.Fatal("accepted incomplete or inconsistent startup evidence")
 			}
 		})
@@ -59,20 +56,20 @@ func TestGuidedObservedServicesRequiresConfirmedComposeReceipt(t *testing.T) {
 	receipt := GuidedLaunchEffectReceipt{
 		Effect:           GuidedLaunchEffect{Kind: GuidedLaunchComposeUp, EffectID: strings.Repeat("2", 64)},
 		ProjectName:      "xirang-" + jobID,
-		ServicesEvidence: []recoverytarget.LaunchServiceEvidence{{Service: "app", ContainerID: strings.Repeat("3", 64), ImageID: "sha256:" + strings.Repeat("4", 64), NetworkID: strings.Repeat("5", 64)}},
+		ServicesEvidence: []recoverytarget.LaunchServiceEvidence{{Service: "app", ContainerID: strings.Repeat("3", 64), ImageID: "sha256:" + strings.Repeat("4", 64), NetworkID: strings.Repeat("5", 64), Started: new(true)}},
 	}
 	receipts := guidedReceipts{Management: "compose", Effects: []GuidedLaunchEffectReceipt{receipt}}
-	services, err := guidedObservedServices(receipts, jobID, "checking")
+	services, err := guidedObservedServices(receipts, jobID)
 	if err != nil || len(services) != 1 || services[0].ContainerID != receipt.ServicesEvidence[0].ContainerID {
 		t.Fatalf("confirmed compose service: %+v, %v", services, err)
 	}
 	receipts.PendingEffect = &receipt.Effect
-	if _, err := guidedObservedServices(receipts, jobID, "checking"); err == nil {
+	if _, err := guidedObservedServices(receipts, jobID); err == nil {
 		t.Fatal("accepted an unresolved compose effect")
 	}
 	receipts.PendingEffect = nil
 	receipts.Effects[0].ProjectName = "xirang-another-job"
-	if _, err := guidedObservedServices(receipts, jobID, "checking"); err == nil {
+	if _, err := guidedObservedServices(receipts, jobID); err == nil {
 		t.Fatal("accepted another project's receipt")
 	}
 }

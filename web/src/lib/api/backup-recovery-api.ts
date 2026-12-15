@@ -153,6 +153,15 @@ export interface RecoveryDeleteCheckpoint {
   expiresAt: string;
 }
 
+export type GuidedReadinessStatus = "ready" | "not_ready" | "unknown";
+
+/** Latest persisted manual readiness check of a delivered guided restore; the server decides when it applies. */
+export interface GuidedReadiness {
+  status: GuidedReadinessStatus;
+  /** Epoch milliseconds. */
+  checkedAt: number;
+}
+
 export interface RecoveryJob {
   id: string;
   planId: string;
@@ -175,6 +184,8 @@ export interface RecoveryJob {
   deleteCheckpoint: RecoveryDeleteCheckpoint | null;
   resultSet: RecoveryResultSet | null;
   plaintextDeadline: string | null;
+  /** Current app state after a later readiness check; the original outcome above stays the execution record. */
+  guidedReadiness: GuidedReadiness | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -290,6 +301,35 @@ function utcInstant(value: unknown): string | null {
 
 function oneOf<T extends string>(value: unknown, values: readonly T[]): T | null {
   return typeof value === "string" && values.includes(value as T) ? value as T : null;
+}
+
+const readinessKeys = new Set(["status", "checked_at"]);
+const readinessStatuses = ["ready", "not_ready", "unknown"] as const;
+
+/**
+ * Decodes the optional `guided_readiness` product field shared by job, delivery and history reads:
+ * null when absent, undefined when malformed (the caller rejects the whole product).
+ */
+export function mapGuidedReadiness(value: unknown): GuidedReadiness | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (!isRawObject(value) || !hasOnlyKeys(value, readinessKeys)) return undefined;
+  const status = oneOf(value.status, readinessStatuses);
+  const checkedAt = typeof value.checked_at === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value.checked_at)
+    ? Date.parse(value.checked_at)
+    : Number.NaN;
+  return status === null || !Number.isFinite(checkedAt) ? undefined : { status, checkedAt };
+}
+
+/**
+ * Outcome to show for a job now. A later `ready` check makes a delivered guided restore a success; a later
+ * `not_ready` or `unknown` withdraws an earlier success. Download, cancel and cleanup stay on `job.outcome`.
+ */
+export function currentRecoveryJobOutcome(job: Pick<RecoveryJob, "outcome" | "guidedReadiness">): RecoveryJobOutcome {
+  const readiness = job.guidedReadiness?.status;
+  if (readiness === "ready") return "succeeded";
+  if (readiness !== undefined && job.outcome === "succeeded") return "needs_attention";
+  return job.outcome;
 }
 
 export function mapRecoveryPlanProduct(value: unknown): RecoveryProduct<RecoveryPlan> {
@@ -542,7 +582,7 @@ const checkpointKeys = new Set(["id", "attempt_id", "expected_plan_revision", "s
 const jobKeys = new Set([
   "schema_version", "id", "plan_id", "state", "revision", "target_mode", "target_node_id", "target_root_id",
   "estimated_items", "estimated_bytes", "progress", "failure_category", "delete_checkpoint", "result_set",
-  "plaintext_deadline", "created_at", "updated_at",
+  "plaintext_deadline", "guided_readiness", "created_at", "updated_at",
 ]);
 const jobRequiredKeys = [
   "schema_version", "id", "plan_id", "state", "revision", "target_mode", "target_node_id", "target_root_id",
@@ -552,6 +592,10 @@ const failureCategories = [
   "source_drift", "verification_mismatch", "remote_outcome_unresolved", "partial_write", "cleanup_unavailable",
   "pre_write_failed", "guided_delivery_failed",
 ] as const;
+/** A readiness check can only follow a delivery whose job has stopped running. */
+const FINISHED_OUTCOMES: Partial<Record<RecoveryJobOutcome, true>> = {
+  succeeded: true, degraded: true, needs_attention: true, failed: true,
+};
 
 export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJob> {
   if (!isRawObject(value) || value.schema_version !== 1 || !hasAllowedKeys(value, jobKeys, jobRequiredKeys) ||
@@ -579,6 +623,7 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
     ? null
     : oneOf(value.failure_category, failureCategories);
   const plaintextDeadline = value.plaintext_deadline === undefined ? null : utcInstant(value.plaintext_deadline);
+  const guidedReadiness = mapGuidedReadiness(value.guided_readiness);
   if (id === null || planId === null || outcome === null || revision === null || targetMode === null ||
     targetNodeId === null || typeof value.target_root_id !== "string" || value.target_root_id.length === 0 ||
     value.target_root_id.length > 32 || estimatedItems === null || estimatedBytes === null || totalItems === null ||
@@ -587,7 +632,9 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
     (value.failure_category !== undefined && failureCategory === null) ||
     (value.plaintext_deadline !== undefined && plaintextDeadline === null) || totalItems !== estimatedItems ||
     completedItems !== succeededItems + skippedItems + failedItems || completedItems > totalItems ||
-    bytesWritten > estimatedBytes) return unavailable();
+    bytesWritten > estimatedBytes || guidedReadiness === undefined ||
+    (guidedReadiness !== null && (!FINISHED_OUTCOMES[outcome] ||
+      guidedReadiness.checkedAt < Date.parse(createdAt)))) return unavailable();
 
   switch (outcome) {
     case "queued":
@@ -635,7 +682,7 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
       id, planId, outcome, revision, targetMode, targetNodeId, targetRootId: value.target_root_id,
       estimatedItems, estimatedBytes,
       progress: { totalItems, completedItems, succeededItems, skippedItems, failedItems, bytesWritten },
-      failureCategory, deleteCheckpoint, resultSet, plaintextDeadline, createdAt, updatedAt,
+      failureCategory, deleteCheckpoint, resultSet, plaintextDeadline, guidedReadiness, createdAt, updatedAt,
     },
   };
 }

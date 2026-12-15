@@ -397,6 +397,7 @@ describe("BackupsPage", () => {
           updatedAt: Date.parse("2026-12-12T15:21:00Z"), estimatedBytes: 4096, totalItems: 7, completedItems: 2,
           bytesWritten: 1024, filesPublished: false, startRequested: true, destination: "kuma-restored",
           absoluteDestination: null, taskId: 7, taskName: "Kuma", nodeName: "nas-east", failureCode: null,
+          guidedReadiness: null,
         }],
       },
     });
@@ -1048,7 +1049,7 @@ describe("BackupsPage", () => {
   it("hides task context when recovery has no producing task", async () => {
     renderBackups("/app/backups/recovery");
 
-    expect(await screen.findByRole("heading", { name: /Recovery evidence|恢复证据/ })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Browse recovery points|浏览恢复点/ })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Task context|任务上下文/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Export|导出|Start recovery|开始恢复/ })).not.toBeInTheDocument();
   });
@@ -1324,27 +1325,20 @@ describe("BackupsPage", () => {
     expectNoRecoveryWrites();
   });
 
-  it("opens a queryless overview from a bare recovery route without probing or writing", async () => {
-    const user = userEvent.setup();
-    getBackupConfidenceMock.mockResolvedValue(backupConfidence);
-    getBackupHealthMock.mockResolvedValue(backupHealth);
-    getStorageUsageMock.mockResolvedValue(storageUsage);
-
+  it("gives an admin on a bare recovery route one browse entry and the restore history right below", async () => {
     renderBackups("/app/backups/recovery");
 
-    expect(await screen.findByText(/No recovery point selected|尚未选择恢复点/)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Browse recovery points|浏览恢复点/ })).toHaveAttribute("href", "/app/backups/data");
-    expect(screen.getByRole("link", { name: /Open overview|打开概览/ })).toHaveAttribute("href", "/app/backups/overview");
-    expect(screen.queryByRole("link", { name: /Task context|任务上下文/ })).not.toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Browse recovery points|浏览恢复点/ })).toHaveAttribute("href", "/app/backups/data");
     expect(await screen.findByText(/No restores yet|还没有恢复记录/)).toBeInTheDocument();
+    expect(screen.queryByText(/No recovery point selected|尚未选择恢复点/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /Recovery point evidence|恢复点证据/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /^(Next step|下一步)$/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Choose the backup version|选择包含所需文件的备份版本/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Open overview|打开概览/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(Restore activity|恢复记录)$/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Task context|任务上下文/ })).not.toBeInTheDocument();
     expect(listGuidedJobsMock).toHaveBeenCalledWith("test-token", expect.objectContaining({ status: "all" }));
     expect(listGuidedJobsMock.mock.calls[0][1].recoveryPointId).toBeUndefined();
-    expectNoBackupDataRequests();
-    expectNoRecoveryWrites();
-
-    await user.click(screen.getByRole("link", { name: /Open overview|打开概览/ }));
-
-    expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/overview");
     expectNoBackupDataRequests();
     expectNoRecoveryWrites();
   });
@@ -1434,7 +1428,7 @@ describe("BackupsPage", () => {
           updatedAt: Date.parse("2026-12-12T15:46:00Z"), estimatedBytes: 4096, totalItems: 7, completedItems: 7,
           bytesWritten: 4096, filesPublished: true, startRequested: true, destination: "kuma-restored",
           absoluteDestination: null, taskId: 7, taskName: "Kuma", nodeName: "nas-east",
-          failureCode: "execution_timeout",
+          failureCode: "execution_timeout", guidedReadiness: null,
         }],
       },
     });
@@ -1456,9 +1450,8 @@ describe("BackupsPage", () => {
   it("safe-resets an unknown recovery query without probing backup data", async () => {
     renderBackups(`/app/backups/recovery?repositoryId=${repository.id}`);
 
-    expect(await screen.findByText(/No recovery point selected|尚未选择恢复点/)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Browse recovery points|浏览恢复点/ })).toHaveAttribute("href", "/app/backups/data");
     expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/recovery");
-    expect(screen.getByRole("link", { name: /Open overview|打开概览/ })).toHaveAttribute("href", "/app/backups/overview");
     expectNoBackupDataRequests();
     expectNoRecoveryWrites();
   });

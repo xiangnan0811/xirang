@@ -19,7 +19,7 @@ import (
 
 func TestGuidedProgressAttemptIsolationAndUpload(t *testing.T) {
 	registry := NewGuidedProgressRegistry()
-	claim := RecoveryWorkerClaim{JobID: "job", AbsoluteDeadline: time.Now().Add(time.Hour)}
+	claim := RecoveryWorkerClaim{JobID: "job", AttemptID: strings.Repeat("a", 32), AbsoluteDeadline: time.Now().Add(time.Hour)}
 	ctx := WithGuidedProgressRegistry(context.Background(), registry)
 	admitted := time.Now().Add(-time.Minute).UTC()
 	first, closeFirst := beginGuidedProgress(ctx, claim, admitted)
@@ -33,9 +33,10 @@ func TestGuidedProgressAttemptIsolationAndUpload(t *testing.T) {
 	if progress == nil || progress.Stage != "verifying" || progress.ItemIndex == nil || *progress.ItemIndex != 1 || progress.TransferredBytes == nil || *progress.TransferredBytes != 7 || progress.BytesPerSecond == nil {
 		t.Fatalf("unexpected progress: %+v", progress)
 	}
+	claim.AttemptID = strings.Repeat("b", 32)
 	second, closeSecond := beginGuidedProgress(ctx, claim, admitted)
 	closeFirst()
-	if got := registry.Snapshot(claim.JobID); got == nil || got.Stage != "preparing" {
+	if got := registry.Snapshot(claim.JobID); got == nil || got.Stage != "preparing" || got.AttemptID != claim.AttemptID || got.AttemptID == progress.AttemptID || got.TransferredBytes != nil {
 		t.Fatalf("older attempt removed newer observation: %+v", got)
 	}
 	guidedSSHObservation(second, time.Second, nil)
@@ -119,6 +120,39 @@ func TestGuidedUploadProgressCountsCompletedWrites(t *testing.T) {
 		if progress := registry.Snapshot(claim.JobID); *progress.TransferredBytes != int64(written) {
 			t.Fatalf("failed write counted incorrectly: %+v", progress)
 		}
+	}
+}
+
+func TestGuidedProgressOperationBelongsToCurrentStageAndItem(t *testing.T) {
+	registry := NewGuidedProgressRegistry()
+	claim := RecoveryWorkerClaim{JobID: "restore", AttemptID: "one", AbsoluteDeadline: time.Now().Add(time.Hour)}
+	ctx, finish := beginGuidedProgress(WithGuidedProgressRegistry(context.Background(), registry), claim, time.Now())
+	defer finish()
+	guidedOperation(ctx, "prepare", false)
+	guidedItem(ctx, 6, 7)
+	if p := registry.Snapshot(claim.JobID); p.Stage != "preparing" || p.Operation != "" {
+		t.Fatalf("work area preparation leaked into item: %+v", p)
+	}
+	w := guidedUploadWriter(ctx, io.Discard)
+	if _, err := io.WriteString(w, "payload"); err != nil {
+		t.Fatal(err)
+	}
+	guidedStage(ctx, "verifying")
+	for range 3 {
+		guidedVerified(ctx, 7)
+	}
+	if p := registry.Snapshot(claim.JobID); p.Stage != "verifying" || p.Operation != "" || *p.TransferredBytes != 7 || *p.ItemIndex != 6 {
+		t.Fatalf("upload lost or multiplied during verification: %+v", p)
+	}
+	guidedItem(ctx, 7, 0)
+	if p := registry.Snapshot(claim.JobID); p.Stage != "preparing" || p.TransferredBytes != nil || p.VerifiedBytes != nil {
+		t.Fatalf("old counters leaked into empty item: %+v", p)
+	}
+	guidedStage(ctx, "starting")
+	guidedOperation(ctx, "compose_up", false)
+	guidedStage(ctx, "checking")
+	if p := registry.Snapshot(claim.JobID); p.Stage != "checking" || p.Operation != "" {
+		t.Fatalf("launch operation leaked into readiness: %+v", p)
 	}
 }
 

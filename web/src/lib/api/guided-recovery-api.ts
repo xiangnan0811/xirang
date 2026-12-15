@@ -1,5 +1,11 @@
 import { request, type RequestOptions, type SessionExpiryReturn } from "./core";
-import { mapRecoveryPlanProduct, type RecoveryPlan, type RecoveryProduct } from "./backup-recovery-api";
+import {
+  mapGuidedReadiness,
+  mapRecoveryPlanProduct,
+  type GuidedReadiness,
+  type RecoveryPlan,
+  type RecoveryProduct,
+} from "./backup-recovery-api";
 
 /**
  * Guided restore wire (schema_version 1): exact recovery point, then either an approved target root with a
@@ -66,6 +72,8 @@ export interface GuidedStageEvent {
  * milliseconds from the server's UTC instants. Optional counters are null when the server has not observed them.
  */
 export interface GuidedDeliveryProgress {
+  /** The worker attempt this observation belongs to; a takeover starts a new one. Null when not reported. */
+  attemptId: string | null;
   stage: GuidedProgressStage;
   startedAt: number;
   deadlineAt: number;
@@ -155,6 +163,13 @@ export interface GuidedDelivery {
   management: GuidedManagementInfo | null;
   /** Latest persisted readiness recheck; null when none was recorded or it is malformed. */
   lastCheck: GuidedCheckResult | null;
+  /**
+   * The server's current readiness of a started app whose original readiness was confirmed or stopped only while
+   * checking; null when the server judged none (or predates it). The original outcome fields stay unchanged.
+   */
+  guidedReadiness: GuidedReadiness | null;
+  /** The server accepts a readiness recheck for this restore now; false when absent (older servers). */
+  recheckAvailable: boolean;
 }
 
 interface GuidedCall {
@@ -237,7 +252,7 @@ const MAX_SCAN_POLL_SECONDS = 30;
 const deliveryKeys = new Set([
   "schema_version", "job_id", "phase", "files_published", "start_requested", "destination", "absolute_destination",
   "failure_code", "progress", "finished_at", "stopped_stage", "app_started", "management", "project_name", "services",
-  "last_check",
+  "last_check", "guided_readiness", "recheck_available",
 ]);
 const recheckKeys = new Set(["schema_version", "checked_at", "status"]);
 const checkStatuses = ["ready", "not_ready", "unknown"] as const;
@@ -415,8 +430,9 @@ export function mapGuidedDeliveryProgress(value: unknown): GuidedDeliveryProgres
   const verifiedBytes = optionalCount(value, "verified_bytes") ?? null;
   const checks = optionalCount(value, "checks") ?? null;
   const operation = operations.find((candidate) => candidate === value.operation) ?? null;
+  const attemptId = isOpaqueId(value.attempt_id) ? value.attempt_id : null;
   return {
-    stage, startedAt, deadlineAt, updatedAt, itemIndex, itemBytes, transferredBytes, bytesPerSecond, sshConnectMs,
+    attemptId, stage, startedAt, deadlineAt, updatedAt, itemIndex, itemBytes, transferredBytes, bytesPerSecond, sshConnectMs,
     networkIssue, heartbeatAt, verifiedBytes, operation, checks, events: mapStageEvents(value.events),
   };
 }
@@ -650,6 +666,9 @@ export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduc
     return unavailable();
   }
   const appStarted = typeof rawStarted === "boolean" ? rawStarted : null;
+  const guidedReadiness = mapGuidedReadiness(value.guided_readiness);
+  const rawRecheck = value.recheck_available;
+  if (guidedReadiness === undefined || (rawRecheck !== undefined && typeof rawRecheck !== "boolean")) return unavailable();
   const coherent =
     (terminalFailure || !hasFailureCode) &&
     (phase !== "awaiting_files" && phase !== "publishing" || !filesPublished) &&
@@ -657,7 +676,9 @@ export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduc
       filesPublished) &&
     (phase !== "starting" && phase !== "checking" || startRequested) &&
     // A start receipt exists only for a requested start of delivered files.
-    (appStarted !== true || (startRequested && filesPublished));
+    (appStarted !== true || (startRequested && filesPublished)) &&
+    // Readiness applies only to a finished restore whose files were delivered for a requested start.
+    (guidedReadiness === null || (startRequested && filesPublished && (phase === "succeeded" || phase === "failed")));
   if (!coherent) return unavailable();
   return available({
     jobId,
@@ -673,6 +694,8 @@ export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduc
     appStarted,
     management: mapManagement(value),
     lastCheck: mapCheckResult(value.last_check),
+    guidedReadiness,
+    recheckAvailable: rawRecheck === true,
   });
 }
 

@@ -8,7 +8,7 @@ const base: GuidedHistoryItem = {
   jobId: "6".repeat(32), planId: "1".repeat(32), recoveryPointId: "3".repeat(32), targetNodeId: 9,
   state: "running", phase: "awaiting_files", createdAt: 0, updatedAt: 0, estimatedBytes: 0, totalItems: 7,
   completedItems: 3, bytesWritten: 0, filesPublished: false, startRequested: true, destination: "kuma",
-  absoluteDestination: null, taskId: null, taskName: null, nodeName: null, failureCode: null,
+  absoluteDestination: null, taskId: null, taskName: null, nodeName: null, failureCode: null, guidedReadiness: null,
 };
 
 describe("recoveryHistoryStatus", () => {
@@ -46,6 +46,25 @@ describe("recoveryHistoryStatus", () => {
     expect(recoveryHistoryStatus({
       ...base, state: "succeeded", phase: "failed", filesPublished: true, failureCode,
     })).toEqual({ key, tone: "warning", inProgress: false });
+  });
+
+  it("shows the latest readiness check of a timed-out delivery instead of the recorded timeout", () => {
+    const timedOut = {
+      ...base, state: "needs_attention", phase: "failed", filesPublished: true, failureCode: "readiness_timeout",
+    } as const;
+    expect(recoveryHistoryStatus({ ...timedOut, guidedReadiness: { status: "ready", checkedAt: 1 } }))
+      .toEqual({ key: "ready", tone: "success", inProgress: false });
+    expect(recoveryHistoryStatus({ ...timedOut, guidedReadiness: { status: "not_ready", checkedAt: 2 } }))
+      .toEqual({ key: "readinessFailed", tone: "warning", inProgress: false });
+    expect(recoveryHistoryStatus({ ...timedOut, guidedReadiness: { status: "unknown", checkedAt: 3 } }))
+      .toEqual({ key: "deliveredUnknown", tone: "warning", inProgress: false });
+  });
+
+  it("withdraws an earlier success when the latest check is not ready", () => {
+    expect(recoveryHistoryStatus({
+      ...base, state: "succeeded", phase: "succeeded", filesPublished: true,
+      guidedReadiness: { status: "not_ready", checkedAt: 1 },
+    })).toEqual({ key: "readinessFailed", tone: "warning", inProgress: false });
   });
 
   it("does not let an unrecognized failure code borrow a label", () => {

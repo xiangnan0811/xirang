@@ -375,6 +375,9 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 	)
 	now := authority.now().UTC()
 	if err != nil || !validRecoveryEligibilityTarget(binding, targetRoot, targetObservation, now) {
+		if err == nil && ctx.Err() == nil && expiredRecoveryTargetObservation(binding, targetRoot, targetObservation, now) {
+			return RecoveryAuthorityObservation{}, errors.Join(ErrRecoveryTargetUnavailable, errRecoveryTargetObservationExpired)
+		}
 		return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_target", "", err, recoveryEligibilityObservationError(ctx, err))
 	}
 
@@ -447,6 +450,9 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 	now = authority.now().UTC()
 	if now.IsZero() || now.Before(targetObservation.ObservedAt.UTC()) ||
 		!now.Before(targetObservation.ExpiresAt.UTC()) {
+		if expiredRecoveryTargetObservation(binding, targetRoot, targetObservation, now) {
+			return RecoveryAuthorityObservation{}, errors.Join(ErrRecoveryTargetChanged, errRecoveryTargetObservationExpired)
+		}
 		return RecoveryAuthorityObservation{}, ErrRecoveryTargetChanged
 	}
 	proof := &recoveryEligibilityProof{production: true}
@@ -501,7 +507,7 @@ func (authority *RecoveryEligibilityAuthority) RevalidateRecoveryAuthorityTx(
 		return ErrRecoveryTargetChanged
 	}
 	now := authority.now().UTC()
-	if now.IsZero() || now.Before(observation.observedAt.UTC()) || !now.Before(observation.expiresAt.UTC()) ||
+	if now.IsZero() || now.Before(observation.observedAt.UTC()) ||
 		!observation.binding.sourceAccessible || observation.binding.reservedBytes < 0 ||
 		observation.binding.reservedInodes < 0 || observation.binding.overlapsXirangRoot ||
 		observation.binding.overlapsSourceRoot || !observation.binding.findingDisposition.valid() ||
@@ -510,6 +516,12 @@ func (authority *RecoveryEligibilityAuthority) RevalidateRecoveryAuthorityTx(
 		) || !recoveryEligibilityCapacityAvailable(
 		observation.binding.target.FreeInodes, binding.RequiredInodes, observation.binding.reservedInodes,
 	) {
+		return ErrRecoveryTargetChanged
+	}
+	if !now.Before(observation.expiresAt.UTC()) && !guidedReadyEvidenceReusable(ctx, observation, now) {
+		if expiredRecoveryTargetObservation(binding, observation.binding.targetRoot, observation.binding.target, now) {
+			return errors.Join(ErrRecoveryTargetChanged, errRecoveryTargetObservationExpired)
+		}
 		return ErrRecoveryTargetChanged
 	}
 	if err := authority.targetRoot.RevalidateRecoveryEligibilityTargetRootTx(
@@ -534,7 +546,10 @@ func (authority *RecoveryEligibilityAuthority) RevalidateRecoveryAuthorityTx(
 		return err
 	}
 	finishedAt := authority.now().UTC()
-	if finishedAt.IsZero() || finishedAt.Before(now) || !finishedAt.Before(observation.expiresAt.UTC()) {
+	if finishedAt.IsZero() || finishedAt.Before(now) || (!finishedAt.Before(observation.expiresAt.UTC()) && !guidedReadyEvidenceReusable(ctx, observation, finishedAt)) {
+		if !finishedAt.Before(now) && expiredRecoveryTargetObservation(binding, observation.binding.targetRoot, observation.binding.target, finishedAt) {
+			return errors.Join(ErrRecoveryTargetChanged, errRecoveryTargetObservationExpired)
+		}
 		return ErrRecoveryTargetChanged
 	}
 	return nil
@@ -685,6 +700,28 @@ func validRecoveryEligibilityTargetRoot(
 		snapshot.Policy.ReserveBytes >= 0 && snapshot.Policy.ReserveInodes >= 0 &&
 		snapshot.Policy.OverlapPolicyBinding != "" && snapshot.NodeRevision == binding.PreflightNodeRevision &&
 		snapshot.CredentialRevision == binding.CredentialScopeRevision
+}
+
+// Reuse is restricted to committing a confirmed read-only response. The
+// original observation and all live durable authority checks remain intact.
+func guidedReadyEvidenceReusable(ctx context.Context, observation RecoveryAuthorityObservation, now time.Time) bool {
+	checked, ok := ctx.Value(guidedReadyCompletionKey{}).(*observedRecoveryAuthority)
+	return ok && checked != nil && observation.proof != nil && observation.proof.production &&
+		checked.observation.proof == observation.proof &&
+		checked.observation.observedAt.Equal(observation.observedAt) && checked.observation.expiresAt.Equal(observation.expiresAt) &&
+		!checked.claim.AbsoluteDeadline.IsZero() && now.Before(checked.claim.AbsoluteDeadline) &&
+		expiredRecoveryTargetObservation(observation.binding.authority, observation.binding.targetRoot, observation.binding.target, now)
+}
+
+// This marker is private to pre-dispatch read-only checking. It never extends
+// freshness and only identifies a complete observation that aged out.
+var errRecoveryTargetObservationExpired = errors.New("recovery target observation expired")
+
+func expiredRecoveryTargetObservation(binding RecoveryAuthorityBinding, root RecoveryEligibilityTargetRootSnapshot, observation RecoveryEligibilityTargetObservation, now time.Time) bool {
+	return !now.IsZero() && !observation.ObservedAt.IsZero() &&
+		observation.ExpiresAt.Equal(observation.ObservedAt.Add(targetEligibilityObservationFreshness)) &&
+		!now.Before(observation.ExpiresAt) &&
+		validRecoveryEligibilityTarget(binding, root, observation, observation.ObservedAt)
 }
 
 func validRecoveryEligibilityTarget(

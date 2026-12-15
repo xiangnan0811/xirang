@@ -4,6 +4,7 @@ import { http, HttpResponse } from "msw";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
+import { formatTime } from "@/lib/date-utils";
 import { server } from "@/test/mocks/server";
 
 import { renderBackupSurface as render } from "./__tests__/test-utils";
@@ -69,6 +70,9 @@ describe("RecoveryHistoryPanel", () => {
       `/app/backups/recovery?planId=${(101).toString(16).padStart(32, "0")}&jobId=${"1".padStart(32, "0")}&guided=1`,
     );
     expect(within(rows[1]).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "3");
+    expect(within(rows[1]).getByText(/^(3 \/ 7 items|3 \/ 7 项)$/)).toBeInTheDocument();
+    // Only confirmed items are known here; bytes of a file still in transit would read as a stall.
+    expect(rows[1]).not.toHaveTextContent(/\d\s?(B|KB|MB|GB)\b/);
     expect(screen.getByRole("tab", { name: /In progress|进行中/ })).toHaveTextContent("1");
   });
 
@@ -98,6 +102,21 @@ describe("RecoveryHistoryPanel", () => {
     expect(within(row).getByText(/app readiness check timed out|应用就绪检查超时/)).toBeInTheDocument();
     expect(within(row).getByText(/readiness check timed out|就绪检查超时。/)).toBeInTheDocument();
     expect(within(row).queryByText(/Restore failed|恢复失败/)).not.toBeInTheDocument();
+  });
+
+  it("shows a timed-out restore as successful with its recheck time once a later check found the app ready", async () => {
+    serveHistory(() => page([rawItem(1, {
+      state: "needs_attention", phase: "failed", start_requested: true, failure_code: "readiness_timeout",
+      updated_at: "2026-12-12T15:23:12Z", guided_readiness: { status: "ready", checked_at: "2026-12-12T15:50:50Z" },
+    })]));
+
+    render(<RecoveryHistoryPanel token="token" refreshMs={0} />);
+
+    const row = within(await screen.findByRole("list", { name: /Restores|恢复列表/ })).getByRole("listitem");
+    expect(within(row).getByText(/^(Restore successful|恢复成功)$/)).toBeInTheDocument();
+    expect(row).toHaveTextContent(new RegExp(`(Rechecked|复查于) ${formatTime("2026-12-12T15:50:50Z")}`));
+    expect(row).not.toHaveTextContent(/Last update|最后更新/);
+    expect(within(row).queryByText(/timed out|超时|Restore failed|恢复失败|unconfirmed|未确认/)).not.toBeInTheDocument();
   });
 
   it("asks the server for in-progress restores only and explains an empty result", async () => {

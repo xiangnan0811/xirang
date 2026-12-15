@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"xirang/backend/internal/alerting"
+	"xirang/backend/internal/backupasset/recovery"
+	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/secure"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -38,9 +41,9 @@ func TestGuidedNotificationsMoreThanOneQueryBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
-		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT)`,
+		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT, failure_category TEXT)`,
 		`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id INTEGER, endpoint TEXT)`,
-		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id INTEGER, phase TEXT, published_at DATETIME, launch_manifest_digest TEXT, intent_digest TEXT, encrypted_execution_receipts TEXT)`,
+		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id INTEGER, phase TEXT, published_at DATETIME, launch_manifest_digest TEXT, intent_digest TEXT, encrypted_execution_receipts TEXT, failure_code TEXT, publication_evidence_digest TEXT)`,
 	} {
 		if err := db.Exec(statement).Error; err != nil {
 			t.Fatal(err)
@@ -52,10 +55,10 @@ func TestGuidedNotificationsMoreThanOneQueryBatch(t *testing.T) {
 			if err := tx.Exec(`INSERT INTO backup_asset_recovery_plans VALUES (?, 1, ?)`, planID, "/api/v1/recovery-plans/guided").Error; err != nil {
 				return err
 			}
-			if err := tx.Exec(`INSERT INTO backup_asset_recovery_jobs VALUES (?, ?, 'succeeded')`, jobID, planID).Error; err != nil {
+			if err := tx.Exec(`INSERT INTO backup_asset_recovery_jobs VALUES (?, ?, 'succeeded', '')`, jobID, planID).Error; err != nil {
 				return err
 			}
-			if err := tx.Exec(`INSERT INTO backup_asset_recovery_deliveries VALUES (?, 1, 'succeeded', NULL, '', '', '')`, jobID).Error; err != nil {
+			if err := tx.Exec(`INSERT INTO backup_asset_recovery_deliveries VALUES (?, 1, 'succeeded', NULL, '', '', '', '', '')`, jobID).Error; err != nil {
 				return err
 			}
 			if err := tx.Create(&model.Alert{NodeID: 0, NodeName: "", Severity: "warning", Status: "resolved", ErrorCode: alerting.GuidedRecoveryNotificationCode(jobID), Message: "generic", Tags: "[]", TriggeredAt: time.Now()}).Error; err != nil {
@@ -123,14 +126,18 @@ func TestGuidedNotificationExcludedFromSharedTimeline(t *testing.T) {
 }
 
 func TestGuidedRecoveryNotificationsOwnerAndRead(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("DATA_ENCRYPTION_KEY", "FAKE_GUIDED_NOTIFICATION_KEY_FOR_TEST_ONLY")
+	secure.ResetForTesting()
+	t.Cleanup(secure.ResetForTesting)
 	db := openAlertHandlerTestDB(t)
 	if err := db.AutoMigrate(&model.Alert{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
-		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT, workspace_phase TEXT)`,
+		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT, workspace_phase TEXT, failure_category TEXT)`,
 		`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id INTEGER, endpoint TEXT)`,
-		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id INTEGER, phase TEXT, published_at DATETIME, launch_manifest_digest TEXT, intent_digest TEXT, encrypted_execution_receipts TEXT, failure_code TEXT)`,
+		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id INTEGER, phase TEXT, published_at DATETIME, launch_manifest_digest TEXT, intent_digest TEXT, encrypted_execution_receipts TEXT, failure_code TEXT, publication_evidence_digest TEXT)`,
 	} {
 		if err := db.Exec(statement).Error; err != nil {
 			t.Fatal(err)
@@ -140,10 +147,10 @@ func TestGuidedRecoveryNotificationsOwnerAndRead(t *testing.T) {
 	if err := db.Exec(`INSERT INTO backup_asset_recovery_plans VALUES (?, 1, ?)`, planID, "/api/v1/recovery-plans/guided").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO backup_asset_recovery_jobs VALUES (?, ?, 'succeeded', 'sealed')`, jobID, planID).Error; err != nil {
+	if err := db.Exec(`INSERT INTO backup_asset_recovery_jobs VALUES (?, ?, 'succeeded', 'sealed', '')`, jobID, planID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO backup_asset_recovery_deliveries VALUES (?, 1, 'succeeded', ?, '', '', '', '')`, jobID, time.Now()).Error; err != nil {
+	if err := db.Exec(`INSERT INTO backup_asset_recovery_deliveries VALUES (?, 1, 'succeeded', ?, '', '', '', '', '')`, jobID, time.Now()).Error; err != nil {
 		t.Fatal(err)
 	}
 	receipt := model.Alert{NodeID: 0, NodeName: "", Severity: "warning", Status: "resolved", ErrorCode: alerting.GuidedRecoveryNotificationCode(jobID), Message: "generic", Tags: "[]", TriggeredAt: time.Now()}
@@ -179,6 +186,67 @@ func TestGuidedRecoveryNotificationsOwnerAndRead(t *testing.T) {
 	if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &result) != nil || result.Data.UnreadCount != 1 || len(result.Data.Items) != 1 || result.Data.Items[0].JobID != jobID || result.Data.Items[0].PlanID != planID || result.Data.Items[0].Outcome != "files_success" {
 		t.Fatalf("owner view: %d %s", got.Code, got.Body.String())
 	}
+	published := time.Now().UTC().Add(-time.Hour)
+	checked := published.Add(time.Minute)
+	identity := recoverytarget.Identity{Device: 1, Inode: 2, MountID: 3}
+	started := true
+	if err := db.Exec(`UPDATE backup_asset_recovery_jobs SET state = ?, failure_category = ? WHERE id = ?`, "needs_attention", "guided_delivery_failed", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ code, stage, status, outcome string }{
+		{"unavailable", "checking", "ready", "success"},
+		{"unavailable", "starting", "ready", "partial"},
+		{"readiness_timeout", "checking", "ready", "success"},
+		{"readiness_timeout", "checking", "not_ready", "partial"},
+		{"readiness_timeout", "checking", "unknown", "unknown"},
+	} {
+		encoded, err := json.Marshal(map[string]any{
+			"version": 1, "intent_digest": "intent",
+			"inspection": recovery.GuidedDeliveryInspection{Identity: recoverytarget.IdentitySet{Root: identity, Parent: identity}},
+			"payload":    recovery.GuidedPayloadReceipt{Identity: identity}, "publication": recovery.GuidedPublicationReceipt{Identity: identity},
+			"management": "compose",
+			"effects":    []recovery.GuidedLaunchEffectReceipt{{Effect: recovery.GuidedLaunchEffect{Kind: recovery.GuidedLaunchComposeUp, EffectID: strings.Repeat("1", 64)}, ProjectName: "xirang-" + jobID, ServicesEvidence: []recoverytarget.LaunchServiceEvidence{{Service: "app", ContainerID: strings.Repeat("2", 64), ImageID: "sha256:" + strings.Repeat("3", 64), NetworkID: strings.Repeat("4", 64), Started: &started}}}},
+			"progress":   recovery.GuidedProgress{Stage: tc.stage, StartedAt: published.Add(-time.Minute), UpdatedAt: published, DeadlineAt: published.Add(time.Hour)},
+			"last_check": recovery.GuidedLastCheck{Status: tc.status, CheckedAt: checked},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := secure.EncryptString(string(encoded))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec(`UPDATE backup_asset_recovery_deliveries SET phase = ?, failure_code = ?, published_at = ?, launch_manifest_digest = ?, publication_evidence_digest = ?, intent_digest = ?, encrypted_execution_receipts = ? WHERE job_id = ?`, "failed", tc.code, published, strings.Repeat("a", 64), strings.Repeat("b", 64), "intent", sealed, jobID).Error; err != nil {
+			t.Fatal(err)
+		}
+		got = request(http.MethodGet, "/api/v1/recovery-jobs/notifications", "")
+		if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &result) != nil || len(result.Data.Items) != 1 || result.Data.Items[0].Outcome != tc.outcome || !result.Data.Items[0].CreatedAt.Equal(receipt.CreatedAt) {
+			t.Fatalf("readiness %s: %d %s", tc.status, got.Code, got.Body.String())
+		}
+	}
+	if err := db.Exec(`UPDATE backup_asset_recovery_jobs SET state = ?, failure_category = ? WHERE id = ?`, "succeeded", "", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE backup_asset_recovery_deliveries SET phase = ?, failure_code = ? WHERE job_id = ?`, "succeeded", "", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	got = request(http.MethodGet, "/api/v1/recovery-jobs/notifications", "")
+	if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &result) != nil || len(result.Data.Items) != 1 || result.Data.Items[0].Outcome != "unknown" {
+		t.Fatalf("successful job with unknown recheck: %d %s", got.Code, got.Body.String())
+	}
+	if err := db.Exec(`UPDATE backup_asset_recovery_jobs SET state = ?, failure_category = ? WHERE id = ?`, "needs_attention", "guided_delivery_failed", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE backup_asset_recovery_deliveries SET phase = ? WHERE job_id = ?`, "failed", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE backup_asset_recovery_deliveries SET failure_code = ? WHERE job_id = ?`, "launch_failed", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
+	got = request(http.MethodGet, "/api/v1/recovery-jobs/notifications", "")
+	if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &result) != nil || len(result.Data.Items) != 1 || result.Data.Items[0].Outcome != "partial" {
+		t.Fatalf("non-check failure: %d %s", got.Code, got.Body.String())
+	}
 	userID = 2
 	got = request(http.MethodGet, "/api/v1/recovery-jobs/notifications", "")
 	if got.Code != http.StatusOK || strings.Contains(got.Body.String(), jobID) || strings.Contains(got.Body.String(), planID) {
@@ -195,9 +263,12 @@ func TestGuidedRecoveryNotificationsOwnerAndRead(t *testing.T) {
 			t.Fatalf("owner read: %d %s", got.Code, got.Body.String())
 		}
 	}
+	if err := db.Exec(`UPDATE backup_asset_recovery_deliveries SET failure_code = ? WHERE job_id = ?`, "readiness_timeout", jobID).Error; err != nil {
+		t.Fatal(err)
+	}
 	got = request(http.MethodGet, "/api/v1/recovery-jobs/notifications", "")
 	if got.Code != http.StatusOK || strings.Contains(got.Body.String(), jobID) {
-		t.Fatalf("read notice still visible: %d %s", got.Code, got.Body.String())
+		t.Fatalf("read notice still visible after recheck: %d %s", got.Code, got.Body.String())
 	}
 	got = request(http.MethodGet, "/alerts", "")
 	if got.Code != http.StatusOK || strings.Contains(got.Body.String(), receipt.ErrorCode) {

@@ -51,9 +51,14 @@ func (request GuidedDeliveryRequest) GoString() string { return request.String()
 // node and attempt fences. Adapters must validate immediately before every
 // remote dispatch; holding the value does not extend a lease.
 type GuidedDeliveryPermit struct {
-	request  GuidedDeliveryRequest
-	validate func(context.Context) error
+	request           GuidedDeliveryRequest
+	validate          func(context.Context) error
+	readinessEvidence *observedRecoveryAuthority
 }
+
+type guidedCheckingPermitKey struct{}
+type guidedPermitEvidenceKey struct{}
+type guidedReadyCompletionKey struct{}
 
 func (permit GuidedDeliveryPermit) Validate(ctx context.Context, request GuidedDeliveryRequest) error {
 	if permit.validate == nil || permit.request != request {
@@ -125,7 +130,8 @@ type GuidedLaunchOutcome struct {
 type GuidedLaunchCallbacks struct {
 	BeginEffect   func(context.Context, GuidedLaunchEffect) error
 	RecordReceipt func(context.Context, GuidedLaunchEffectReceipt) error
-	BeginChecking func(context.Context) error
+	BeginChecking func(context.Context) (time.Time, error)
+	CompleteReady func(context.Context, GuidedLaunchOutcome) error
 }
 
 // GuidedDeliveryPort is the only external-effect seam for guided delivery.
@@ -289,7 +295,17 @@ func GuidedReceiptSummary(delivery model.BackupAssetRecoveryDelivery) *GuidedRec
 		facts.Management = "engine"
 	}
 	facts.Published = receipts.Publication != nil && delivery.PublishedAt != nil && validDigest(delivery.PublicationEvidenceDigest)
-	facts.AppStarted, facts.Services, facts.ProjectName = guidedStartedFacts(delivery, receipts)
+	// A historical phase alone cannot establish that a legacy service started.
+	// Preserve the worker's historical settlement rules while exposing only
+	// explicitly confirmed startup in the read model.
+	readEvidence := delivery
+	readEvidence.Phase = ""
+	facts.AppStarted, facts.Services, facts.ProjectName = guidedStartedFacts(readEvidence, receipts)
+	if delivery.Phase == "succeeded" && facts.AppStarted == nil {
+		// The completed execution still establishes the recorded identities,
+		// even though its old receipts do not establish each start result.
+		_, facts.Services, facts.ProjectName = guidedStartedFacts(delivery, receipts)
+	}
 	if receipts.LastCheck != nil && !receipts.LastCheck.CheckedAt.IsZero() {
 		switch receipts.LastCheck.Status {
 		case "ready", "not_ready", "unknown":
@@ -505,6 +521,16 @@ func (coordinator *WorkerCoordinator) guidedEffectTx(ctx context.Context, claim 
 	if err != nil {
 		return err
 	}
+	err = coordinator.guidedEffectWithObservationTx(ctx, claim, expected, observed, effect)
+	if err == nil {
+		if evidence, ok := ctx.Value(guidedPermitEvidenceKey{}).(*observedRecoveryAuthority); ok && evidence != nil {
+			*evidence = observed
+		}
+	}
+	return err
+}
+
+func (coordinator *WorkerCoordinator) guidedEffectWithObservationTx(ctx context.Context, claim RecoveryWorkerClaim, expected *GuidedDeliveryRequest, observed observedRecoveryAuthority, effect func(*gorm.DB, recoveryAuthorityTargetFacts, model.BackupAssetRecoveryDelivery, GuidedDeliveryRequest) error) error {
 	return coordinator.recoveryAuthorityEffectTx(ctx, observed, func(tx *gorm.DB) error {
 		var facts recoveryAuthorityTargetFacts
 		if _, err := coordinator.loadOrdinarySourceDeclarationSnapshotTx(ctx, tx, claim, &facts); err != nil {
@@ -551,8 +577,15 @@ func guidedDispatchClaimDigest(claim RecoveryWorkerClaim, request GuidedDelivery
 }
 
 func (coordinator *WorkerCoordinator) guidedPermit(claim RecoveryWorkerClaim, request GuidedDeliveryRequest, stage string) GuidedDeliveryPermit {
-	return GuidedDeliveryPermit{request: request, validate: func(ctx context.Context) error {
+	var readinessEvidence observedRecoveryAuthority
+	return GuidedDeliveryPermit{request: request, readinessEvidence: &readinessEvidence, validate: func(ctx context.Context) error {
+		if checking, _ := ctx.Value(guidedCheckingPermitKey{}).(bool); stage == "launch" && checking {
+			ctx = context.WithValue(ctx, guidedPermitEvidenceKey{}, &readinessEvidence)
+		}
 		return coordinator.guidedEffectTx(ctx, claim, &request, func(_ *gorm.DB, _ recoveryAuthorityTargetFacts, delivery model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
+			if checking, _ := ctx.Value(guidedCheckingPermitKey{}).(bool); checking && (stage != "launch" || delivery.Phase != "checking") {
+				return ErrRecoveryWorkerFenceLost
+			}
 			receipts, err := readGuidedReceipts(delivery)
 			if err != nil {
 				return err
@@ -801,7 +834,7 @@ func (coordinator *WorkerCoordinator) settleExpiredGuidedJobs(ctx context.Contex
 			Joins("JOIN recovery_point_leases AS s ON s.owner_id = j.id AND s.attempt_id = a.id AND s.holder_type = ?", backupasset.LeaseHolderRecoveryJob).
 			Where("j.state IN ? AND s.status IN ? AND (s.absolute_deadline <= ? OR (d.phase = ? AND d.updated_at <= ?))",
 				[]string{string(JobStateQueued), string(JobStateRunning)},
-				[]string{string(backupasset.LeaseActive), string(backupasset.LeaseExpired)}, now, "checking", now.Add(-time.Minute))
+				[]string{string(backupasset.LeaseActive), string(backupasset.LeaseExpired)}, now, "checking", now.Add(-guidedReadinessTimeout-guidedReadinessSettlementGrace))
 		if !lastDeadline.IsZero() {
 			query = query.Where("s.absolute_deadline > ? OR (s.absolute_deadline = ? AND j.id > ?)", lastDeadline, lastDeadline, lastID)
 		}
@@ -906,7 +939,7 @@ func (coordinator *WorkerCoordinator) settleGuidedJob(ctx context.Context, jobID
 			return errRecoveryWorkerClaimConflict
 		}
 		expired := !now.Before(source.AbsoluteDeadline.UTC())
-		checkingTimeout := delivery.Phase == "checking" && !delivery.UpdatedAt.IsZero() && !now.Before(delivery.UpdatedAt.UTC().Add(time.Minute))
+		checkingTimeout := delivery.Phase == "checking" && !delivery.UpdatedAt.IsZero() && !now.Before(delivery.UpdatedAt.UTC().Add(guidedReadinessTimeout+guidedReadinessSettlementGrace))
 		if maintenance && !expired && !checkingTimeout {
 			return errRecoveryWorkerClaimConflict
 		}
@@ -1379,9 +1412,10 @@ func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerC
 				return saveGuidedDeliveryTx(ctx, tx, delivery, delivery.Phase, receipts, delivery.PublicationEvidenceDigest, delivery.PublishedAt, "", coordinator.now().UTC())
 			})
 		},
-		BeginChecking: func(ctx context.Context) error {
+		BeginChecking: func(ctx context.Context) (time.Time, error) {
 			guidedStage(ctx, "checking")
-			return coordinator.guidedEffectTx(ctx, claim, &request, func(tx *gorm.DB, _ recoveryAuthorityTargetFacts, delivery model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
+			var deadline time.Time
+			err := coordinator.guidedEffectTx(ctx, claim, &request, func(tx *gorm.DB, _ recoveryAuthorityTargetFacts, delivery model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
 				receipts, err := readGuidedReceipts(delivery)
 				if err != nil {
 					return err
@@ -1392,8 +1426,17 @@ func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerC
 				if !guidedAllServicesStarted(delivery, receipts) {
 					return ErrRecoveryWorkerFenceLost
 				}
-				return saveGuidedDeliveryTx(ctx, tx, delivery, "checking", receipts, delivery.PublicationEvidenceDigest, delivery.PublishedAt, "", coordinator.now().UTC())
+				start := coordinator.now().UTC()
+				if tx.Name() == "postgres" {
+					start = start.Truncate(time.Microsecond)
+				}
+				deadline = start.Add(guidedReadinessTimeout)
+				if claim.AbsoluteDeadline.Before(deadline) {
+					deadline = claim.AbsoluteDeadline
+				}
+				return saveGuidedDeliveryTx(ctx, tx, delivery, "checking", receipts, delivery.PublicationEvidenceDigest, delivery.PublishedAt, "", start)
 			})
+			return deadline, err
 		},
 	}
 }
@@ -1592,7 +1635,28 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 			return err
 		}
 		permit := coordinator.guidedPermit(claim, request, "launch")
-		outcome, callErr := coordinator.guidedDelivery.Launch(ctx, permit, request, *receipts.Inspection, *receipts.Publication, manifest, guidedLaunchCallbacks(coordinator, claim, request))
+		callbacks := guidedLaunchCallbacks(coordinator, claim, request)
+		var completionErr error
+		readyReceived := false
+		callbacks.CompleteReady = func(ctx context.Context, outcome GuidedLaunchOutcome) error {
+			if readyReceived {
+				return ErrRecoveryWorkerFenceLost
+			}
+			readyReceived = true
+			if permit.readinessEvidence == nil || permit.readinessEvidence.claim.JobID != claim.JobID ||
+				permit.readinessEvidence.claim.AttemptID != claim.AttemptID {
+				completionErr = ErrRecoveryWorkerFenceLost
+			} else {
+				completionErr = coordinator.completeGuidedDelivery(ctx, claim, request, materialized, evidence, &outcome, permit.readinessEvidence)
+			}
+			return completionErr
+		}
+		_, callErr := coordinator.guidedDelivery.Launch(ctx, permit, request, *receipts.Inspection, *receipts.Publication, manifest, callbacks)
+		if readyReceived {
+			// The remote check already answered. Let the executor settle any
+			// local transaction error using the durable publication and start receipts.
+			return completionErr
+		}
 		if callErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -1606,23 +1670,13 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 			}
 			return callErr
 		}
-		_, current, currentReceipts, readErr := coordinator.guidedReadState(ctx, claim)
-		if readErr != nil {
-			return readErr
-		}
-		if current.Phase != "checking" || !guidedReadinessValid(outcome, request, currentReceipts) {
-			if err := coordinator.failGuidedDelivery(ctx, claim, request, "unavailable", false); err != nil {
-				return err
-			}
-			return GuidedDeliveryFailure{Code: "unavailable"}
-		}
-		return coordinator.completeGuidedDelivery(ctx, claim, request, materialized, evidence, &outcome)
+		return ErrRecoveryWorkerFenceLost
 	}
-	return coordinator.completeGuidedDelivery(ctx, claim, request, materialized, evidence, nil)
+	return coordinator.completeGuidedDelivery(ctx, claim, request, materialized, evidence, nil, nil)
 }
 
-func (coordinator *WorkerCoordinator) completeGuidedDelivery(ctx context.Context, claim RecoveryWorkerClaim, request GuidedDeliveryRequest, materialized ordinarySourceMaterialization, evidence string, outcome *GuidedLaunchOutcome) error {
-	err := coordinator.guidedEffectTx(ctx, claim, &request, func(tx *gorm.DB, facts recoveryAuthorityTargetFacts, delivery model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
+func (coordinator *WorkerCoordinator) completeGuidedDelivery(ctx context.Context, claim RecoveryWorkerClaim, request GuidedDeliveryRequest, materialized ordinarySourceMaterialization, evidence string, outcome *GuidedLaunchOutcome, observed *observedRecoveryAuthority) error {
+	complete := func(tx *gorm.DB, facts recoveryAuthorityTargetFacts, delivery model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
 		if err := coordinator.validateGuidedItemsTx(ctx, tx, facts, materialized); err != nil {
 			return err
 		}
@@ -1645,7 +1699,14 @@ func (coordinator *WorkerCoordinator) completeGuidedDelivery(ctx context.Context
 			return err
 		}
 		return coordinator.completeOrdinaryRecoveryJobTx(ctx, tx, claim, facts.job, facts.job.TargetChainRevision, now)
-	})
+	}
+	var err error
+	if outcome != nil && observed != nil {
+		ctx = context.WithValue(ctx, guidedReadyCompletionKey{}, observed)
+		err = coordinator.guidedEffectWithObservationTx(ctx, claim, &request, *observed, complete)
+	} else {
+		err = coordinator.guidedEffectTx(ctx, claim, &request, complete)
+	}
 	if err == nil {
 		coordinator.observeJobOutcome(ctx, claim.JobID, JobStateSucceeded)
 	}

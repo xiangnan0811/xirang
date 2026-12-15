@@ -101,7 +101,7 @@ function pausedJob(): RecoveryJob {
       id: "9".repeat(32), attemptId: "a".repeat(32), expectedPlanRevision: "4",
       status: "awaiting_authorization", expiresAt: "2026-08-16T12:05:00Z",
     },
-    resultSet: null, plaintextDeadline: null,
+    resultSet: null, plaintextDeadline: null, guidedReadiness: null,
     createdAt: "2026-08-16T12:00:00Z", updatedAt: "2026-08-16T12:01:00Z",
   };
 }

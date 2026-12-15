@@ -131,6 +131,72 @@ func TestGuidedClaimReusedHelperValidatesImmediatelyBeforeEveryDispatch(t *testi
 	}
 }
 
+func TestGuidedReadOnlyDispatchValidatesOnceImmediatelyBeforeStart(t *testing.T) {
+	request, _, _, _, _ := guidedTestValues()
+	checks := 0
+	revoked := false
+	permit := GuidedDeliveryPermit{request: request, validate: func(context.Context) error {
+		checks++
+		if revoked {
+			return ErrRecoveryWorkerFenceLost
+		}
+		return nil
+	}}
+	response, err := json.Marshal(guidedTestResponse(recoverytarget.Ready))
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := &claimHelperTestDouble{response: response}
+	owner := &guidedClaimHelper{helper: helper}
+	borrowed := &borrowedGuidedHelper{owner: owner, helper: helper}
+	wire := recoverytarget.Request{Operation: "recheck"}
+	if _, err := guidedRun(context.Background(), borrowed, permit, request, recoveryhelpertransport.Frame{}, wire); err != nil {
+		t.Fatal(err)
+	}
+	if checks != 1 || helper.runs != 1 {
+		t.Fatalf("read-only dispatch validations=%d runs=%d", checks, helper.runs)
+	}
+	revoked = true
+	if _, err := guidedRun(context.Background(), borrowed, permit, request, recoveryhelpertransport.Frame{}, wire); err == nil {
+		t.Fatal("read-only dispatch accepted a revoked permit")
+	}
+	if checks != 2 || helper.runs != 1 || !owner.unsafe {
+		t.Fatalf("revoked validations=%d runs=%d unsafe=%v", checks, helper.runs, owner.unsafe)
+	}
+}
+
+func TestGuidedReadOnlyExpiredObservationDoesNotInvalidateHelper(t *testing.T) {
+	request, _, _, _, _ := guidedTestValues()
+	validations := 0
+	permit := GuidedDeliveryPermit{request: request, validate: func(context.Context) error {
+		validations++
+		if validations == 1 {
+			return errors.Join(ErrRecoveryTargetUnavailable, errRecoveryTargetObservationExpired)
+		}
+		return nil
+	}}
+	response, err := json.Marshal(guidedTestResponse(recoverytarget.Ready))
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := &claimHelperTestDouble{response: response}
+	owner := &guidedClaimHelper{helper: helper}
+	borrowed := &borrowedGuidedHelper{owner: owner, helper: helper}
+	wire := recoverytarget.Request{Operation: "recheck"}
+	if _, err := guidedRun(context.Background(), borrowed, permit, request, recoveryhelpertransport.Frame{}, wire); !errors.Is(err, errRecoveryTargetObservationExpired) {
+		t.Fatalf("expired observation: %v", err)
+	}
+	if helper.runs != 0 || owner.unsafe || helper.invalidations != 0 {
+		t.Fatal("unstarted read-only check invalidated the helper")
+	}
+	if _, err := guidedRun(context.Background(), borrowed, permit, request, recoveryhelpertransport.Frame{}, wire); err != nil {
+		t.Fatalf("refreshed check: %v", err)
+	}
+	if helper.runs != 1 || validations != 2 {
+		t.Fatalf("runs=%d validations=%d", helper.runs, validations)
+	}
+}
+
 func TestGuidedClaimWorkspaceMustMatchClaimAndBinding(t *testing.T) {
 	claim := RecoveryWorkerClaim{JobID: "job", AttemptID: "attempt", NodeLeaseID: "lease", AttemptFence: 2, NodeFence: 3}
 	binding := recoveryTargetSessionBinding{PlanID: "plan", Direct: true, DirectLeaf: "destination"}

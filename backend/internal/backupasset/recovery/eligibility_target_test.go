@@ -667,6 +667,49 @@ func TestRecoveryEligibilityTargetObservationRequiresStrictStableReadOnlyEvidenc
 	}
 }
 
+func TestGuidedCheckingFreshnessUsesLastMatchedRemoteIdentity(t *testing.T) {
+	now := time.Date(2026, 8, 15, 8, 0, 0, 0, time.UTC)
+	identity := recoverytarget.Identity{Device: 12, Inode: 34, MountID: 56}
+	published := recoverytarget.Identity{Device: 12, Inode: 99, MountID: 56}
+	rootDigest := strings.Repeat("e", 64)
+	rootRevision := guidedDirectRootRevision(rootDigest, identity, "host")
+	filesystemRevision := framedDigest("xirang/recovery/guided-direct-filesystem/v1", "12", "56")
+	request := RecoveryEligibilityTargetObservationRequest{
+		Binding:    RecoveryAuthorityBinding{PlanID: "plan", TargetMode: TargetModeIsolated, RootRevision: rootRevision, PreflightTargetRevision: rootRevision, FilesystemRevision: filesystemRevision},
+		TargetRoot: RecoveryEligibilityTargetRootSnapshot{NodeID: 7, RootID: "root", Locator: "/srv/restore", LocatorDigest: rootDigest, NodeRevision: "node", CredentialRevision: "credential", RootObservationRevision: rootRevision},
+	}
+	plan := recoveryEligibilityTargetPlanSnapshot{expiresAt: now.Add(10 * time.Minute), guided: &guidedEligibilityTargetSnapshot{
+		credential: guidedCredentialCandidate{planID: "plan", purpose: TargetPurposePreflight, node: model.Node{ID: 7}, revisions: RecoveryNodeRevisionSnapshot{NodeRevision: "node", CredentialRevision: "credential"}},
+		target:     model.BackupAssetGuidedTarget{PlanID: "plan", TargetNodeID: 7, TargetRootID: "root", EncryptedLeaf: "output", ParentDevice: 12, ParentInode: 34, ParentMountID: 56},
+		leafPolicy: guidedEligibilityLeafPublished, expectedIdentity: published, checking: true,
+	}}
+	probe := func(context.Context, guidedCredentialCandidate, string, string) (guidedDirectObservation, error) {
+		now = now.Add(46 * time.Second)
+		return guidedDirectObservation{identity: identity, publishedIdentity: published, leafExists: true, filesystemID: 47, authenticatedNodeIdentity: "host", freeBytes: 1000, freeInodes: 100, observedAt: now}, nil
+	}
+	observer := &recoveryEligibilityTargetObserver{now: func() time.Time { return now }, guidedProbe: probe, guidedPublishedProbe: probe}
+	checkingCtx := context.WithValue(context.Background(), guidedCheckingPermitKey{}, true)
+	for i := range 2 {
+		started := now
+		observed, err := observer.observeGuidedTarget(checkingCtx, request, plan, started)
+		if err != nil || !observed.ObservedAt.Equal(started.Add(46*time.Second)) || !observed.ExpiresAt.Equal(observed.ObservedAt.Add(30*time.Second)) || !validRecoveryEligibilityTarget(request.Binding, request.TargetRoot, observed, now) {
+			t.Fatalf("slow checking observation %d: %+v err=%v", i, observed, err)
+		}
+	}
+	// A mutation or an ordinary observation cannot inherit the later sample.
+	started := now
+	observed, err := observer.observeGuidedTarget(context.Background(), request, plan, started)
+	if err != nil || !observed.ObservedAt.Equal(started) || validRecoveryEligibilityTarget(request.Binding, request.TargetRoot, observed, now) {
+		t.Fatalf("non-checking observation was refreshed: %+v err=%v", observed, err)
+	}
+	plan.guided.checking = false
+	started = now
+	observed, err = observer.observeGuidedTarget(checkingCtx, request, plan, started)
+	if err != nil || !observed.ObservedAt.Equal(started) || validRecoveryEligibilityTarget(request.Binding, request.TargetRoot, observed, now) {
+		t.Fatalf("non-checking phase was refreshed: %+v err=%v", observed, err)
+	}
+}
+
 func TestGuidedEligibilityUsesScopedPlanWithoutRegisteredRoot(t *testing.T) {
 	db := guidedCredentialDB(t)
 	if err := db.AutoMigrate(&model.BackupAssetRecoveryPlan{}, &model.BackupAssetGuidedTarget{}, &model.BackupAssetRecoveryPreflight{}, &model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryDelivery{}); err != nil {

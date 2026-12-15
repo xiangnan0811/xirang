@@ -471,6 +471,39 @@ describe("backup recovery API boundary", () => {
     }))).toEqual({ status: "unavailable", reason: "invalid_product" });
   });
 
+  it("decodes the latest guided readiness check of a finished job and keeps the recorded outcome", () => {
+    const timedOut = {
+      state: "needs_attention", delete_checkpoint: undefined, failure_category: "guided_delivery_failed",
+      target_mode: "isolated",
+      progress: { total_items: 5, completed_items: 5, succeeded_items: 5, skipped_items: 0, failed_items: 0, bytes_written: 4096 },
+    };
+    const product = mapRecoveryJobProduct(rawJob({
+      ...timedOut, guided_readiness: { status: "ready", checked_at: "2026-08-16T01:50:50Z" },
+    }));
+    expect(product).toMatchObject({
+      status: "available",
+      value: {
+        outcome: "needs_attention", failureCategory: "guided_delivery_failed",
+        guidedReadiness: { status: "ready", checkedAt: Date.parse("2026-08-16T01:50:50Z") },
+      },
+    });
+    expect(mapRecoveryJobProduct(rawJob(timedOut))).toMatchObject({ value: { guidedReadiness: null } });
+    for (const guided_readiness of [
+      { status: "healthy", checked_at: "2026-08-16T01:50:50Z" },
+      { status: "ready", checked_at: "2026-08-16T09:50:50+08:00" },
+      { status: "ready", checked_at: "2026-08-16T01:50:50Z", source: "manual" },
+      { status: "ready", checked_at: "2026-08-15T00:00:00Z" },
+    ]) {
+      expect(mapRecoveryJobProduct(rawJob({ ...timedOut, guided_readiness }))).toEqual({
+        status: "unavailable", reason: "invalid_product",
+      });
+    }
+    // A running job has no delivery that could have been checked yet.
+    expect(mapRecoveryJobProduct(rawJob({
+      guided_readiness: { status: "ready", checked_at: "2026-08-16T01:50:50Z" },
+    }))).toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
   it("RecoveryReviewF7 propagates an old-backend 404 without attempting a legacy fallback", async () => {
     const missing = new ApiError(404, "recovery endpoint not found");
     const requester = vi.fn().mockRejectedValue(missing);

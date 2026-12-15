@@ -60,19 +60,14 @@ function GuidedJobRoute({ route, planId }: { route: BackupAssetsRouteState; plan
     <Stagger>
       <Reveal>
         <DataSurface aria-labelledby="backup-assets-recovery-title" className="mx-auto w-full max-w-3xl">
-          <DataSurfaceHeader
-            title={<span id="backup-assets-recovery-title">{t("backups.recoveryTitle")}</span>}
-            headingLevel="h2"
-            actions={(
-              <Button variant="ghost" size="sm" className={ACTION_CLASS} asChild>
-                <Link to={recoveryHistoryHref}>
-                  <ArrowLeft className="size-4" aria-hidden />
-                  {t("recoveryHistory.backToHistory")}
-                </Link>
-              </Button>
-            )}
-          />
+          <h2 id="backup-assets-recovery-title" className="sr-only">{t("backups.recoveryTitle")}</h2>
           <DataSurfaceContent className="p-4 sm:p-6">
+            <Button variant="ghost" size="sm" className={ACTION_CLASS} asChild>
+              <Link to={recoveryHistoryHref}>
+                <ArrowLeft className="size-4" aria-hidden />
+                {t("recoveryHistory.backToHistory")}
+              </Link>
+            </Button>
             {available ? (
               <GuidedRecoveryProgress
                 key={planId}
@@ -204,6 +199,43 @@ function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryP
   // Task context is a separate destination only once an exact point is the primary target.
   const taskDataHref = canBrowse && hasPoint && taskId !== undefined ? backupAssetsTaskContextHref(taskId) : null;
   const showOverviewSecondary = canBrowse && !hasPoint;
+  const historyPanel = historyToken !== null ? (
+    <Reveal>
+      <RecoveryHistoryPanel
+        key={JSON.stringify([taskId ?? null, recoveryPointId ?? null])}
+        token={historyToken}
+        taskId={taskId}
+        recoveryPointId={recoveryPointId}
+      />
+    </Reveal>
+  ) : null;
+
+  // An admin without a chosen point or task gets one entry to the points and their restores right below it.
+  if (historyToken !== null && canBrowse && !hasPoint && taskId === undefined) {
+    return (
+      <Stagger className="space-y-5">
+        <Reveal>
+          <DataSurface aria-labelledby="backup-assets-recovery-title">
+            <DataSurfaceHeader
+              className="border-b-0"
+              title={<span id="backup-assets-recovery-title">{t("backups.recoveryTitle")}</span>}
+              headingLevel="h2"
+              actions={(
+                <Button size="sm" className={ACTION_CLASS} asChild>
+                  <Link to={BACKUP_FILES_PATH}>
+                    <FolderSearch className="size-4" aria-hidden />
+                    {t("backups.recovery.browsePoints")}
+                  </Link>
+                </Button>
+              )}
+            />
+            <StepUpPrerequisiteNotice className="mx-4 mb-3" />
+          </DataSurface>
+        </Reveal>
+        {historyPanel}
+      </Stagger>
+    );
+  }
 
   const lead = !dataRole
     ? t("backups.recovery.viewerLead")
@@ -341,16 +373,7 @@ function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryP
           </DataSurfaceContent>
         </DataSurface>
       </Reveal>
-      {historyToken !== null ? (
-        <Reveal>
-          <RecoveryHistoryPanel
-            key={JSON.stringify([taskId ?? null, recoveryPointId ?? null])}
-            token={historyToken}
-            taskId={taskId}
-            recoveryPointId={recoveryPointId}
-          />
-        </Reveal>
-      ) : null}
+      {historyPanel}
     </Stagger>
   );
 }

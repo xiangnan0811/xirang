@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
@@ -28,6 +29,7 @@ type GuidedProgressEvent struct {
 
 // GuidedProgress is observational only; durable job and delivery outcomes remain authoritative.
 type GuidedProgress struct {
+	AttemptID        string                `json:"attempt_id,omitempty"`
 	Stage            string                `json:"stage"`
 	StartedAt        time.Time             `json:"started_at"`
 	DeadlineAt       time.Time             `json:"deadline_at"`
@@ -178,6 +180,9 @@ func beginGuidedProgress(ctx context.Context, claim RecoveryWorkerClaim, admitte
 	}
 	now := time.Now()
 	tracker := &guidedProgressTracker{jobID: claim.JobID, attemptID: claim.AttemptID, stageStarted: now, value: GuidedProgress{Stage: "preparing", StartedAt: admittedAt.UTC(), UpdatedAt: now.UTC(), DeadlineAt: claim.AbsoluteDeadline.UTC(), Events: []GuidedProgressEvent{{Stage: "preparing", At: now.UTC()}}}}
+	if backupasset.ValidateOpaqueID(claim.AttemptID) == nil {
+		tracker.value.AttemptID = claim.AttemptID
+	}
 	tracker.stageStats[0] = guidedStageSummary{startedAt: now, entries: 1}
 	logger.Module("backupasset.recovery").Info().Str("job_id", claim.JobID).Str("stage", "preparing").Time("started_at", now.UTC()).Msg("恢复阶段开始")
 	registry.mu.Lock()
@@ -242,12 +247,19 @@ func guidedStage(ctx context.Context, stage string) {
 		return
 	}
 	tracker.mu.Lock()
-	if tracker.value.Stage == "uploading" && stage != "uploading" && tracker.value.TransferredBytes != nil && !tracker.uploadStart.IsZero() {
-		tracker.value.BytesPerSecond = guidedUploadRate(*tracker.value.TransferredBytes, time.Since(tracker.uploadStart))
-	}
+	tracker.setStageLocked(stage)
+	tracker.mu.Unlock()
+}
+
+// Publish the stage and its item counters together so a snapshot cannot pair a
+// new item with the previous item's upload or verification phase.
+func (tracker *guidedProgressTracker) setStageLocked(stage string) {
 	now := time.Now()
-	first := false
+	if tracker.value.Stage == "uploading" && stage != "uploading" && tracker.value.TransferredBytes != nil && !tracker.uploadStart.IsZero() {
+		tracker.value.BytesPerSecond = guidedUploadRate(*tracker.value.TransferredBytes, now.Sub(tracker.uploadStart))
+	}
 	if tracker.value.Stage != stage {
+		tracker.value.Operation = ""
 		if index := guidedStageIndex(tracker.value.Stage); index >= 0 && !tracker.stageStarted.IsZero() {
 			summary := &tracker.stageStats[index]
 			summary.duration += now.Sub(tracker.stageStarted)
@@ -255,9 +267,9 @@ func guidedStage(ctx context.Context, stage string) {
 		}
 		index := guidedStageIndex(stage)
 		summary := &tracker.stageStats[index]
-		first = summary.entries == 0
-		if first {
+		if summary.entries == 0 {
 			summary.startedAt = now
+			logger.Module("backupasset.recovery").Info().Str("job_id", tracker.jobID).Str("stage", stage).Time("started_at", now.UTC()).Msg("恢复阶段开始")
 		}
 		summary.entries++
 		tracker.stageStarted = now
@@ -270,10 +282,6 @@ func guidedStage(ctx context.Context, stage string) {
 		}
 	}
 	tracker.value.Stage, tracker.value.UpdatedAt = stage, now.UTC()
-	tracker.mu.Unlock()
-	if first {
-		logger.Module("backupasset.recovery").Info().Str("job_id", tracker.jobID).Str("stage", stage).Time("started_at", now.UTC()).Msg("恢复阶段开始")
-	}
 }
 
 func guidedItem(ctx context.Context, index int, size int64) {
@@ -282,11 +290,12 @@ func guidedItem(ctx context.Context, index int, size int64) {
 		return
 	}
 	tracker.mu.Lock()
+	tracker.setStageLocked("preparing")
+	tracker.value.Operation = ""
 	tracker.value.ItemIndex, tracker.value.ItemBytes = &index, &size
 	tracker.value.TransferredBytes, tracker.value.BytesPerSecond, tracker.value.VerifiedBytes = nil, nil, nil
 	tracker.uploadStart = time.Time{}
 	tracker.mu.Unlock()
-	guidedStage(ctx, "preparing")
 }
 
 // guidedVerified records bytes only after successful verification.
@@ -419,8 +428,8 @@ func guidedUploadWriter(ctx context.Context, w io.Writer) io.Writer {
 	zero := int64(0)
 	tracker.value.TransferredBytes = &zero
 	tracker.uploadStart = time.Now()
+	tracker.setStageLocked("uploading")
 	tracker.mu.Unlock()
-	guidedStage(ctx, "uploading")
 	return &guidedObservedWriter{writer: w, tracker: tracker, counter: &zero}
 }
 
@@ -525,32 +534,37 @@ func (coordinator *WorkerCoordinator) saveGuidedFinalProgress(ctx context.Contex
 // GuidedReceiptProgress projects only well-formed optional diagnostics from an existing receipt.
 func GuidedReceiptProgress(delivery model.BackupAssetRecoveryDelivery) *GuidedProgress {
 	receipts, err := readGuidedReceipts(delivery)
-	if err != nil || receipts.Progress == nil {
+	if err != nil || !validGuidedReceiptProgress(receipts.Progress) {
 		return nil
 	}
 	p := receipts.Progress
-	if !validGuidedProgressStage(p.Stage) || p.StartedAt.IsZero() || p.DeadlineAt.IsZero() || p.UpdatedAt.IsZero() ||
+	p.StartedAt, p.DeadlineAt, p.UpdatedAt = p.StartedAt.UTC(), p.DeadlineAt.UTC(), p.UpdatedAt.UTC()
+	return p
+}
+
+func validGuidedReceiptProgress(p *GuidedProgress) bool {
+	if p == nil || !validGuidedProgressStage(p.Stage) || p.StartedAt.IsZero() || p.DeadlineAt.IsZero() || p.UpdatedAt.IsZero() ||
+		(p.AttemptID != "" && backupasset.ValidateOpaqueID(p.AttemptID) != nil) ||
 		(p.ItemIndex != nil && *p.ItemIndex < 1) || (p.ItemBytes != nil && *p.ItemBytes < 0) ||
 		(p.TransferredBytes != nil && *p.TransferredBytes < 0) || (p.BytesPerSecond != nil && *p.BytesPerSecond < 0) ||
 		(p.SSHConnectMS != nil && *p.SSHConnectMS < 0) || (p.VerifiedBytes != nil && *p.VerifiedBytes < 0) ||
 		(p.Checks != nil && *p.Checks < 0) || len(p.Events) > guidedProgressEventLimit {
-		return nil
+		return false
 	}
 	for _, event := range p.Events {
 		if !validGuidedProgressStage(event.Stage) || event.At.IsZero() {
-			return nil
+			return false
 		}
 	}
 	switch p.Operation {
 	case "", "inspect", "prepare", "publish", "describe", "resolve_image", "create_network", "create_container", "connect", "start", "check", "compose_up":
 	default:
-		return nil
+		return false
 	}
 	switch p.NetworkIssue {
 	case "", "slow_connection", "disconnected", "timeout":
+		return true
 	default:
-		return nil
+		return false
 	}
-	p.StartedAt, p.DeadlineAt, p.UpdatedAt = p.StartedAt.UTC(), p.DeadlineAt.UTC(), p.UpdatedAt.UTC()
-	return p
 }

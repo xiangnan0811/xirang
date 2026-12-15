@@ -20,10 +20,13 @@ type guidedRecoveryNotificationRow struct {
 	JobID                string
 	PlanID               string
 	State                string
+	FailureCategory      string
 	Phase                string
+	FailureCode          string
 	PublishedAt          *time.Time
 	LaunchManifestDigest string
 	IntentDigest         string
+	PublicationDigest    string
 	ExecutionReceipts    string
 }
 
@@ -45,6 +48,20 @@ type guidedRecoveryNotificationReadResponse struct {
 }
 
 func guidedNotificationOutcome(row guidedRecoveryNotificationRow) string {
+	plaintext, decryptErr := secure.DecryptIfNeeded(row.ExecutionReceipts)
+	if decryptErr == nil {
+		delivery := model.BackupAssetRecoveryDelivery{JobID: row.JobID, Phase: row.Phase, FailureCode: row.FailureCode, PublishedAt: row.PublishedAt, PublicationEvidenceDigest: row.PublicationDigest, IntentDigest: row.IntentDigest, LaunchManifestDigest: row.LaunchManifestDigest, EncryptedExecutionReceipts: plaintext}
+		if readiness := recovery.ProjectGuidedReadiness(recovery.JobState(row.State), row.FailureCategory, delivery); readiness != nil {
+			switch readiness.Status {
+			case "ready":
+				return "success"
+			case "not_ready":
+				return "partial"
+			case "unknown":
+				return "unknown"
+			}
+		}
+	}
 	if row.State == "succeeded" {
 		if row.LaunchManifestDigest == "" {
 			return "files_success"
@@ -53,8 +70,7 @@ func guidedNotificationOutcome(row guidedRecoveryNotificationRow) string {
 	}
 	unknown := row.Phase == "unknown"
 	if row.Phase != "failed" && row.Phase != "unknown" {
-		plaintext, err := secure.DecryptIfNeeded(row.ExecutionReceipts)
-		if err != nil {
+		if decryptErr != nil {
 			unknown = true
 		} else {
 			dispatched, known := recovery.GuidedReceiptDispatchUnknown(model.BackupAssetRecoveryDelivery{IntentDigest: row.IntentDigest, EncryptedExecutionReceipts: plaintext})
@@ -144,8 +160,8 @@ func (h *AlertHandler) GuidedRecoveryNotifications(c *gin.Context) {
 		end := min(start+400, len(jobIDs))
 		var rows []guidedRecoveryNotificationRow
 		err := guidedOwnedNotificationJobs(h, c).
-			Select(`j.id AS job_id, j.plan_id, j.state, d.phase, d.published_at, d.launch_manifest_digest, d.intent_digest,
-				CASE WHEN j.state <> 'succeeded' AND d.phase NOT IN ('failed', 'unknown') THEN d.encrypted_execution_receipts ELSE '' END AS execution_receipts`).
+			Select(`j.id AS job_id, j.plan_id, j.state, j.failure_category, d.phase, d.failure_code, d.published_at, d.launch_manifest_digest, d.intent_digest, d.publication_evidence_digest AS publication_digest,
+				d.encrypted_execution_receipts AS execution_receipts`).
 			Where("j.id IN ?", jobIDs[start:end]).Scan(&rows).Error
 		if err != nil {
 			respondInternalError(c, err)

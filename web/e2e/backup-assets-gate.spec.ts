@@ -919,9 +919,12 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
   }
 
   await expect(page).toHaveURL(/guided=1/);
-  await expect(page.getByText(copy.progress.filesPublished, { exact: true })).toBeVisible();
+  const published = progressBadge(
+    page.getByRole("region", { name: copy.progress.title, exact: true }), copy.progress.badge.published, "success",
+  );
+  await expect(published).toBeVisible();
   await page.reload();
-  await expect(page.getByText(copy.progress.filesPublished, { exact: true })).toBeVisible();
+  await expect(published).toBeVisible();
   expect(calls).toEqual(["plan", "preflight", "preview", "intent", "proof", "start"]);
 });
 
@@ -1243,7 +1246,9 @@ test("guided restore on a node without registered destinations restores to a ful
   await page.keyboard.press("Enter");
 
   const folder = page.getByRole("definition").filter({ hasText: "racknerd-bf-2025-dc3 · /opt/kuma-restored" });
-  await expect(page.getByText(copy.progress.filesPublished, { exact: true })).toBeVisible();
+  await expect(progressBadge(
+    page.getByRole("region", { name: copy.progress.title, exact: true }), copy.progress.badge.published, "success",
+  )).toBeVisible();
   await expect(folder).toBeVisible();
   await page.reload();
   await expect(folder).toBeVisible();
@@ -1265,16 +1270,19 @@ async function mockGuidedRun(page: Page, progress: Record<string, unknown>) {
   const job = (state: string) => ({
     schema_version: 1, id: jobId, plan_id: planId, state, revision: "4", target_mode: "isolated",
     target_node_id: 9, target_root_id: "g-5f1c2a", estimated_items: 201, estimated_bytes: 199_602_176,
-    progress: { total_items: 201, completed_items: 56, succeeded_items: 56, skipped_items: 0, failed_items: 0, bytes_written: 31_457_280 },
+    progress: { total_items: 201, skipped_items: 0, failed_items: 0, ...reads.confirmed },
     created_at: at(-600_000), updated_at: at(-5_000),
   });
   const reads = {
+    // The job's confirmed items; the observed item is always the next one.
+    confirmed: { completed_items: 56, succeeded_items: 56, bytes_written: 31_457_280 },
     jobStatus: 200,
     deliveryStatus: 200,
     jobState: "running",
     cancelBodies: [] as unknown[],
     progress: {
       stage: "uploading", started_at: at(-600_000), deadline_at: at(7_200_000 - 600_000), updated_at: at(-4_000),
+      attempt_id: "e".repeat(32),
       item_index: 57, item_bytes: 4_194_304, transferred_bytes: 1_310_720, bytes_per_second: 51_200, ssh_connect_ms: 1_840,
       ...progress,
     } as Record<string, unknown>,
@@ -1308,6 +1316,34 @@ async function mockGuidedRun(page: Page, progress: Record<string, unknown>) {
 
 const noHorizontalOverflow = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
 
+type BadgeTone = "success" | "warning" | "destructive" | "info" | "neutral";
+
+/**
+ * The restore progress status badge by its whole accessible text: the badge's screen-reader tone, then its label.
+ * Without a tone, any tone matches; the label must still match exactly.
+ */
+function progressBadge(progress: Locator, label: string, tone?: BadgeTone) {
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return progress.getByRole("status").filter({
+    hasText: new RegExp(`^${tone ?? "(?:success|warning|destructive|info|neutral)"}\\s*${escaped}$`),
+  });
+}
+
+/** Standing explanations the restore page no longer shows; a fragment of each former sentence. */
+const removedGuidedExplanations = {
+  en: [
+    "Observed by the server while it works", "Times are shown in this browser's time zone",
+    "Checks the started app once more", "Not data progress", "not network round-trip time",
+    "each item is checked up to three times", "The restore runs on the Xirang server",
+    "Xirang doesn't change them after the restore", "doesn't mean this address is reachable",
+  ],
+  zh: [
+    "由服务器在执行中观察所得", "时间按此浏览器所在时区显示", "再次检查已启动的应用", "不代表数据有进展",
+    "不是网络往返时间", "每个条目最多核对三次", "恢复在息壤服务器上执行", "恢复完成后息壤不会再改动它们",
+    "节点本机检查通过不代表",
+  ],
+};
+
 test("guided progress shows a slow but healthy upload with live detail on a desktop", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await seedSession(page, "en");
@@ -1316,20 +1352,20 @@ test("guided progress shows a slow but healthy upload with live detail on a desk
   const copy = en.backupAssets.guided.progress;
   await page.goto(route);
 
-  const live = page.getByRole("region", { name: copy.live.title });
-  await expect(live).toBeVisible();
-  await expect(live).toContainText("Uploading files · item 57 of 201");
-  await expect(live).toContainText("1.3 MB of 4.0 MB uploaded");
-  await expect(live).toContainText("50.0 KB/s");
-  await expect(live).toContainText("1,840 ms");
-  await expect(live).toContainText(copy.live.sshHint);
-  const timing = page.getByRole("heading", { name: copy.timing.title, exact: true }).locator("xpath=ancestor::section[1]");
-  await expect(timing).toContainText(/Elapsed\s*10m \d+s/);
-  await expect(timing).toContainText(/1h 49m \d+s left/);
+  // The current item and the elapsed time lead; rates, SSH timing and the limit wait in the folded details.
+  const progress = page.getByRole("region", { name: copy.title, exact: true });
+  await expect(progress).toContainText(`${fillCopy(copy.current.uploading, { position: "57/201" })} · 1.3 MB / 4.0 MB`);
+  await expect(progress).toContainText(new RegExp(`${copy.timing.elapsed}\\s*10m \\d+s`));
+  const details = progress.locator("details").filter({ has: page.locator("summary", { hasText: copy.details.title }) });
+  await expect(details.getByText("50.0 KB/s")).toBeHidden();
+  await details.locator("summary").click();
+  await expect(details).toContainText("50.0 KB/s");
+  await expect(details).toContainText("1,840 ms");
+  await expect(details).toContainText(/1h 49m \d+s/);
   await expect(page.getByText(copy.network.slow_connection)).toBeVisible();
   // A slow link is information: nothing in the progress is announced as an alert.
-  await expect(page.getByRole("region", { name: copy.title }).getByRole("alert")).toHaveCount(0);
-  await expect(page.getByText(/Closing this page or signing out doesn't stop it/)).toBeVisible();
+  await expect(progress.getByRole("alert")).toHaveCount(0);
+  for (const fragment of removedGuidedExplanations.en) await expect(page.locator("main")).not.toContainText(fragment);
   await expect(page.getByRole("button", { name: copy.cancel.action })).toBeVisible();
   expect(await noHorizontalOverflow(page)).toBe(true);
   await page.screenshot({ path: test.info().outputPath("guided-slow-en-desktop.png"), fullPage: true });
@@ -1342,8 +1378,10 @@ test("guided progress names a real disconnect in Chinese on a phone", async ({ p
   const { route } = await mockGuidedRun(page, { network_issue: "disconnected" });
   await page.goto(route);
 
-  await expect(page.getByRole("region", { name: "执行观察" })).toContainText("第 57 / 201 项");
-  await expect(page.getByRole("alert").filter({ hasText: "到目标节点的连接已断开" })).toBeVisible();
+  const P = zh.backupAssets.guided.progress;
+  await expect(page.getByRole("region", { name: P.title, exact: true }))
+    .toContainText(fillCopy(P.current.uploading, { position: "57/201" }));
+  await expect(page.getByRole("alert").filter({ hasText: copyPattern(P.network.disconnected) })).toBeVisible();
   expect(await noHorizontalOverflow(page)).toBe(true);
   await page.screenshot({ path: test.info().outputPath("guided-disconnected-zh-mobile.png"), fullPage: true });
 });
@@ -1355,24 +1393,25 @@ test("guided progress keeps the last view when this browser can't refresh and re
   const { reads, route } = await mockGuidedRun(page, {});
   const copy = en.backupAssets.guided.progress;
   await page.goto(route);
-  const live = page.getByRole("region", { name: copy.live.title });
-  await expect(live).toContainText("item 57 of 201");
+  const progress = page.getByRole("region", { name: copy.title, exact: true });
+  await expect(progress).toContainText(fillCopy(copy.current.uploading, { position: "57/201" }));
 
   reads.deliveryStatus = 503;
-  const stale = page.getByText(/^Showing the status read at \d{2}:\d{2}:\d{2}\. A newer status hasn't been read yet/);
+  const stale = page.getByText(copyPattern(copy.stale));
   await expect(stale).toBeVisible({ timeout: 20_000 });
-  // The browser's own refresh failing is never presented as a target-node connection problem or as live activity.
-  await expect(stale).toContainText("says nothing about the target node's connection");
-  await expect(page.getByText(/connection to the target node (dropped|is slow)|timed out/)).toHaveCount(0);
-  await expect(live).toContainText("item 57 of 201");
-  await expect(live).toContainText(copy.live.lastStage);
-  await expect(live.getByRole("progressbar")).toHaveCount(0);
+  // The browser's own refresh failing is never presented as a target-node connection problem or as live activity;
+  // the last confirmed totals stay in view.
+  for (const issue of Object.values(copy.network)) await expect(page.getByText(copyPattern(issue))).toHaveCount(0);
+  await expect(progress).not.toContainText(fillCopy(copy.current.uploading, { position: "57/201" }));
+  await expect(progress).toContainText(copyPattern(copy.transfer.value, { total: "190.4 MB", completed: "56", items: "201" }));
   await page.screenshot({ path: test.info().outputPath("guided-stale-en-mobile.png"), fullPage: true });
 
   reads.deliveryStatus = 200;
-  reads.progress = { ...reads.progress, item_index: 58, updated_at: new Date().toISOString() };
+  // Item 57 is confirmed (4 MB) before item 58 is observed, as the server records them.
+  reads.confirmed = { completed_items: 57, succeeded_items: 57, bytes_written: 31_457_280 + 4_194_304 };
+  reads.progress = { ...reads.progress, item_index: 58, transferred_bytes: 0, updated_at: new Date().toISOString() };
   await page.reload();
-  await expect(live).toContainText("item 58 of 201");
+  await expect(progress).toContainText(fillCopy(copy.current.uploading, { position: "58/201" }));
   await expect(stale).toHaveCount(0);
 });
 
@@ -1384,7 +1423,7 @@ test("guided progress flags a quiet period and cancels by keyboard on a narrow s
   const copy = en.backupAssets.guided.progress;
   await page.goto(route);
 
-  await expect(page.getByText(/No new activity has been observed since/)).toBeVisible();
+  await expect(page.getByText(copyPattern(copy.quiet))).toBeVisible();
   await expect(page.getByRole("region", { name: copy.title }).getByRole("alert")).toHaveCount(0);
   expect(await noHorizontalOverflow(page)).toBe(true);
   await page.screenshot({ path: test.info().outputPath("guided-quiet-en-narrow.png"), fullPage: true });
@@ -1406,7 +1445,7 @@ test("guided progress flags a quiet period and cancels by keyboard on a narrow s
   await page.keyboard.press("Tab");
   await expect(dialog.getByRole("button", { name: copy.cancel.confirm })).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(page.getByText(en.backupAssets.guided.progress.summary.canceled)).toBeVisible();
+  await expect(progressBadge(page.getByRole("region", { name: copy.title, exact: true }), copy.badge.canceled)).toBeVisible();
   expect(reads.cancelBodies).toEqual([{ schema_version: 1, expected_revision: "4" }]);
   await expect(page.getByRole("button", { name: copy.cancel.action })).toHaveCount(0);
 });
@@ -1417,7 +1456,8 @@ test("guided progress returns to the same restore after the session expires and 
   await mockLiveFeature(page);
   const { reads, route } = await mockGuidedRun(page, {});
   await page.goto(route);
-  await expect(page.getByRole("region", { name: en.backupAssets.guided.progress.live.title })).toBeVisible();
+  const progress = page.getByRole("region", { name: en.backupAssets.guided.progress.title, exact: true });
+  await expect(progress).toBeVisible();
 
   reads.jobStatus = 401;
   await expect.poll(() => {
@@ -1428,7 +1468,7 @@ test("guided progress returns to the same restore after the session expires and 
   // Signing in again follows `redirect`; the seeded session stands in for the login form.
   reads.jobStatus = 200;
   await page.goto(route);
-  await expect(page.getByRole("region", { name: en.backupAssets.guided.progress.live.title })).toContainText("item 57 of 201");
+  await expect(progress).toContainText(fillCopy(en.backupAssets.guided.progress.current.uploading, { position: "57/201" }));
 });
 
 /** Fills a copy template's {{placeholders}}. */
@@ -1447,61 +1487,94 @@ function copyPattern(template: string, values: Record<string, string> = {}) {
 }
 
 /**
- * One finished Kuma restore modeled on the reported run (times in Asia/Shanghai): accepted 21:45:46, files delivered
- * and the app started by 23:20:52, the readiness check entered at 23:21:05 and never confirmed, and the server
- * settled the job as a time-out at 23:46:00, 14 s after its two-hour limit. The browser holds no link to it; only
- * the restore home lists it. A recheck answers `ready` and is persisted as the delivery's `last_check`.
+ * One Kuma restore modeled on the reported run (times in Asia/Shanghai): seven items, 199,602,755 bytes, accepted
+ * 09:07:00. At 09:16:23 the sixth item (199,602,176 bytes) is fully uploaded and being verified while the job has
+ * confirmed only five items and 197 bytes; the worker still reports the workspace preparation as its last operation
+ * and its read-backs add up to three passes over the item (571.1 MB). The app starts at 09:21:42, its readiness check
+ * begins at 09:21:57, and the server settles the job as a readiness time-out at 09:23:12. A recheck at 09:50:50 finds
+ * it ready; from then on every list, job and delivery read carries that persisted result as `guided_readiness`.
+ * `reads.stage` moves the server from the running job to the finished one.
  */
-async function mockTimedOutKumaRestore(page: Page) {
+async function mockKumaReadinessTimeout(page: Page) {
   const planId = "3".repeat(32);
   const jobId = "6".repeat(32);
-  const acceptedAt = "2026-12-12T13:45:46Z";
-  const finishedAt = "2026-12-12T15:46:00Z";
+  const acceptedAt = "2026-12-14T01:07:00Z";
+  const verifyingAt = "2026-12-14T01:16:23Z";
+  const finishedAt = "2026-12-14T01:23:12Z";
+  const deadlineAt = "2026-12-14T03:07:00Z";
+  // One worker attempt observed both the transfer and the readiness check.
+  const attemptId = "a".repeat(32);
   const reads = {
-    lastCheck: null as { checked_at: string; status: "ready" } | null,
+    stage: "running" as "running" | "timedOut",
+    readiness: null as { status: "ready"; checked_at: string } | null,
     listQueries: [] as URLSearchParams[],
     writes: [] as string[],
     recheckBodies: [] as unknown[],
   };
-  const item = {
+  const running = () => reads.stage === "running";
+  const readiness = () => (reads.readiness === null ? {} : { guided_readiness: reads.readiness });
+  const confirmed = () => (running()
+    ? { completed_items: 5, succeeded_items: 5, bytes_written: 197 }
+    : { completed_items: 7, succeeded_items: 7, bytes_written: 199_602_755 });
+  const item = () => ({
     job_id: jobId, plan_id: planId, recovery_point_id: fixture.ids.onlineRecoveryPoint, target_node_id: 9,
-    state: "needs_attention", phase: "failed", created_at: acceptedAt, updated_at: finishedAt,
-    estimated_bytes: 199_602_176, total_items: 201, completed_items: 201, bytes_written: 199_602_176,
-    files_published: true, start_requested: true, destination: "kuma-restored", task_id: 71,
-    task_name: "kuma-nightly", node_name: "Kuma destination", failure_code: "execution_timeout",
-  };
-  const job = {
-    schema_version: 1, id: jobId, plan_id: planId, state: "needs_attention", revision: "9", target_mode: "isolated",
-    target_node_id: 9, target_root_id: "g-5f1c2a", estimated_items: 201, estimated_bytes: 199_602_176,
-    failure_category: "guided_delivery_failed",
-    progress: { total_items: 201, completed_items: 201, succeeded_items: 201, skipped_items: 0, failed_items: 0, bytes_written: 199_602_176 },
-    created_at: acceptedAt, updated_at: finishedAt,
-  };
-  const delivery = () => ({
-    schema_version: 1, job_id: jobId, phase: "failed", files_published: true, start_requested: true,
-    destination: "kuma-restored", absolute_destination: "/opt/kuma-restored", failure_code: "execution_timeout",
-    finished_at: finishedAt, stopped_stage: "checking", app_started: true, management: "engine",
-    services: [{
-      name: "uptime-kuma", container_id: "3f9c2b7a1d4e", image: "louislam/uptime-kuma:1",
-      ports: [{ host_port: 3001, container_port: 3001 }], restart: "unless-stopped",
-      mounts: [{ source: "/opt/kuma-restored/data", target: "/app/data" }],
-    }],
-    progress: {
-      stage: "checking", started_at: acceptedAt, deadline_at: "2026-12-12T15:45:46Z",
-      // The last data progress: 1 h 35 min 19 s after acceptance, which is not how long the restore took.
-      updated_at: "2026-12-12T15:21:05Z", heartbeat_at: "2026-12-12T15:45:40Z", item_index: 201,
-      verified_bytes: 199_602_176, operation: "check", checks: 24,
-      events: [
-        { stage: "preparing", at: "2026-12-12T13:45:50Z" },
-        { stage: "uploading", at: "2026-12-12T13:46:12Z" },
-        { stage: "verifying", at: "2026-12-12T15:14:30Z" },
-        { stage: "publishing", at: "2026-12-12T15:20:31Z" },
-        { stage: "starting", at: "2026-12-12T15:20:40Z" },
-        { stage: "checking", at: "2026-12-12T15:21:05Z" },
-      ],
-    },
-    ...(reads.lastCheck === null ? {} : { last_check: reads.lastCheck }),
+    state: running() ? "running" : "needs_attention", phase: running() ? "awaiting_files" : "failed",
+    created_at: acceptedAt, updated_at: running() ? verifyingAt : finishedAt,
+    estimated_bytes: 199_602_755, total_items: 7, completed_items: confirmed().completed_items,
+    bytes_written: confirmed().bytes_written, files_published: !running(), start_requested: true,
+    destination: "kuma-restored", task_id: 71, task_name: "kuma-nightly", node_name: "Kuma destination",
+    ...(running() ? {} : { failure_code: "readiness_timeout" }),
+    ...readiness(),
   });
+  const job = () => ({
+    schema_version: 1, id: jobId, plan_id: planId, state: running() ? "running" : "needs_attention",
+    revision: running() ? "4" : "9", target_mode: "isolated", target_node_id: 9, target_root_id: "g-5f1c2a",
+    estimated_items: 7, estimated_bytes: 199_602_755,
+    ...(running() ? {} : { failure_category: "guided_delivery_failed" }),
+    progress: { total_items: 7, skipped_items: 0, failed_items: 0, ...confirmed() },
+    created_at: acceptedAt, updated_at: running() ? verifyingAt : finishedAt,
+    ...readiness(),
+  });
+  const events = [
+    { stage: "preparing", at: "2026-12-14T01:07:04Z" },
+    { stage: "uploading", at: "2026-12-14T01:07:20Z" },
+    { stage: "verifying", at: verifyingAt },
+  ];
+  const place = { destination: "kuma-restored", absolute_destination: "/opt/kuma-restored" };
+  const delivery = () => (running()
+    ? {
+      schema_version: 1, job_id: jobId, phase: "awaiting_files", files_published: false, start_requested: true, ...place,
+      recheck_available: false,
+      progress: {
+        stage: "verifying", started_at: acceptedAt, deadline_at: deadlineAt, attempt_id: attemptId,
+        updated_at: "2026-12-14T01:16:25Z", heartbeat_at: "2026-12-14T01:16:28Z",
+        item_index: 6, item_bytes: 199_602_176, transferred_bytes: 199_602_176,
+        // Three complete read-backs of the item and a stale operation from before the upload: diagnostics only.
+        verified_bytes: 598_806_528, operation: "prepare", bytes_per_second: 412_000, ssh_connect_ms: 4_186, events,
+      },
+    }
+    : {
+      schema_version: 1, job_id: jobId, phase: "failed", files_published: true, start_requested: true, ...place,
+      failure_code: "readiness_timeout", finished_at: finishedAt, stopped_stage: "checking", app_started: true,
+      management: "engine", recheck_available: true,
+      services: [{
+        name: "uptime-kuma", container_id: "3f9c2b7a1d4e", image: "louislam/uptime-kuma:1",
+        ports: [{ host_port: 3001, container_port: 3001 }], restart: "unless-stopped",
+        mounts: [{ source: "/opt/kuma-restored/data", target: "/app/data" }],
+      }],
+      progress: {
+        stage: "checking", started_at: acceptedAt, deadline_at: deadlineAt, attempt_id: attemptId,
+        updated_at: "2026-12-14T01:22:43Z", heartbeat_at: "2026-12-14T01:23:10Z", operation: "check", checks: 1,
+        events: [
+          ...events,
+          { stage: "publishing", at: "2026-12-14T01:21:30Z" },
+          { stage: "starting", at: "2026-12-14T01:21:42Z" },
+          { stage: "checking", at: "2026-12-14T01:21:57Z" },
+        ],
+      },
+      ...(reads.readiness === null ? {} : { last_check: reads.readiness }),
+      ...readiness(),
+    });
   await page.route((url) => url.pathname.startsWith("/api/v1/"), async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -1515,19 +1588,20 @@ async function mockTimedOutKumaRestore(page: Page) {
         return route.fulfill(envelope({ schema_version: 1, items: [] }));
       case "/recovery-jobs": {
         reads.listQueries.push(url.searchParams);
-        const finished = url.searchParams.get("status") !== "active";
-        return route.fulfill(envelope({ schema_version: 1, active_count: 0, items: finished ? [item] : [] }));
+        const status = url.searchParams.get("status");
+        const listed = status === "active" ? running() : status === "history" ? !running() : true;
+        return route.fulfill(envelope({ schema_version: 1, active_count: running() ? 1 : 0, items: listed ? [item()] : [] }));
       }
       case `/recovery-plans/${planId}/guided-job`:
         return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: jobId }));
       case `/recovery-jobs/${jobId}`:
-        return route.fulfill(envelope(job));
+        return route.fulfill(envelope(job()));
       case `/recovery-jobs/${jobId}/delivery`:
         return route.fulfill(envelope(delivery()));
       case `/recovery-jobs/${jobId}/recheck`:
         reads.recheckBodies.push(request.postDataJSON());
-        reads.lastCheck = { checked_at: "2026-12-13T02:10:00Z", status: "ready" };
-        return route.fulfill(envelope({ schema_version: 1, ...reads.lastCheck }));
+        reads.readiness = { status: "ready", checked_at: "2026-12-14T01:50:50Z" };
+        return route.fulfill(envelope({ schema_version: 1, ...reads.readiness }));
       default:
         return route.fallback();
     }
@@ -1535,113 +1609,180 @@ async function mockTimedOutKumaRestore(page: Page) {
   return { reads, planId, jobId };
 }
 
-test.describe("a timed-out guided restore found again from the restore home", () => {
+test.describe("a guided restore that timed out while checking and was found ready on recheck", () => {
   test.use({ timezoneId: "Asia/Shanghai" });
 
   for (const scenario of [
     { name: "desktop", language: "zh" as const, viewport: { width: 1280, height: 900 } },
     { name: "narrow", language: "en" as const, viewport: { width: 360, height: 780 } },
   ]) {
-    test(`shows the time-out, the started app and the real duration, and keeps the record after a recheck (${scenario.name})`, async ({ page }) => {
+    test(`shows real transfer progress, then the time-out, then one recheck's success everywhere (${scenario.name})`, async ({ page }) => {
+      await page.clock.setFixedTime(new Date("2026-12-14T01:16:30Z"));
       await page.setViewportSize(scenario.viewport);
       await seedSession(page, scenario.language);
       await mockLiveFeature(page);
-      const { reads, planId, jobId } = await mockTimedOutKumaRestore(page);
+      const { reads, planId, jobId } = await mockKumaReadinessTimeout(page);
       const copy = scenario.language === "zh" ? zh : en;
       const history = copy.recoveryHistory;
       const P = copy.backupAssets.guided.progress;
-      const duration = P.live.duration;
-      const shot = (label: string) =>
-        page.screenshot({ path: test.info().outputPath(`guided-timeout-${label}-${scenario.language}-${scenario.name}.png`), fullPage: true });
+      const main = page.locator("main");
+      const shot = async (label: string) => {
+        // From the top, so the fixed header and bottom navigation don't land over the content in the full-page capture.
+        const viewport = page.viewportSize() ?? scenario.viewport;
+        await page.mouse.move(viewport.width / 2, viewport.height / 2);
+        await page.mouse.wheel(0, -100_000);
+        await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+        await page.screenshot({ path: test.info().outputPath(`guided-readiness-${label}-${scenario.language}-${scenario.name}.png`), fullPage: true });
+      };
+      const visible = (scope: Locator, text: string) => scope.getByText(text).filter({ visible: true });
+      const expectConcise = async () => {
+        for (const fragment of removedGuidedExplanations[scenario.language]) await expect(main).not.toContainText(fragment);
+        expect(await noHorizontalOverflow(page)).toBe(true);
+      };
+      const openRow = async (row: Locator) => {
+        const open = row.getByRole("link", {
+          name: copyPattern(history.row.openLabel, { name: "kuma-nightly", time: "2026-12-14 09:07:00" }),
+        });
+        if (scenario.name === "narrow") {
+          await open.focus();
+          await page.keyboard.press("Enter");
+        } else {
+          await open.click();
+        }
+        await expect.poll(() => {
+          const params = new URL(page.url()).searchParams;
+          return [params.get("planId"), params.get("jobId"), params.get("guided")];
+        }).toEqual([planId, jobId, "1"]);
+      };
 
-      // No link to the job: the restore home is the only way back, and it lists the user's own restores.
+      // No link to the job: the restore home lists the user's own restores, this one still running.
       await page.goto("/app/backups/recovery");
-      await expect(page.getByRole("heading", { name: history.title, exact: true })).toBeVisible();
+      // While a restore runs the heading also carries the in-progress count badge.
+      await expect(page.getByRole("heading", { name: new RegExp(`^${history.title}(?:\\s|$)`) })).toBeVisible();
       const list = page.getByRole("list", { name: history.list.label });
       const row = list.getByRole("listitem").filter({ hasText: "kuma-nightly" });
       await expect(row).toHaveCount(1);
-      // A time-out after delivery leaves the app unconfirmed; delivered files are never shown as a failed restore.
-      await expect(row).toContainText(history.status.deliveredUnknown);
-      await expect(row).toContainText(P.failure.execution_timeout);
-      await expect(row).not.toContainText(history.status.failed);
+      await expect(row).toContainText(history.status.restoring);
+      // The row counts confirmed items only; no byte figure that could contradict the detail's transfer.
+      await expect(row).toContainText(fillCopy(history.row.items, { completed: 5, total: 7 }));
+      for (const bytes of ["197 B", "190.4 MB"]) await expect(row).not.toContainText(bytes);
+      await expect(main).not.toContainText("571.1 MB");
       expect(reads.listQueries[0]?.get("status")).toBe("all");
       expect(reads.listQueries.every((query) => !query.has("job_id") && !query.has("plan_id"))).toBe(true);
       expect(await noHorizontalOverflow(page)).toBe(true);
-      await shot("home");
+      await shot("home-running");
+      await openRow(row);
 
-      const open = row.getByRole("link", {
-        name: copyPattern(history.row.openLabel, { name: "kuma-nightly", time: "2026-12-12 21:45:46" }),
-      });
-      if (scenario.name === "narrow") {
-        await open.focus();
-        await page.keyboard.press("Enter");
-      } else {
-        await open.click();
-      }
-      await expect.poll(() => {
-        const params = new URL(page.url()).searchParams;
-        return [params.get("planId"), params.get("jobId"), params.get("guided")];
-      }).toEqual([planId, jobId, "1"]);
-
-      // The outcome names the time-out while keeping what did happen: files delivered and the app started.
+      // The main bar counts the fully uploaded sixth item on top of the 197 confirmed bytes; the cumulative
+      // read-back total and the stale preparation step are never shown.
       const progress = page.getByRole("region", { name: P.title, exact: true });
-      await expect(progress).toContainText(P.summary.startedUnconfirmed);
-      await expect(progress).toContainText(P.appState.started);
-      await expect(progress).toContainText(P.failure.execution_timeout);
-      await expect(progress).toContainText(copyPattern(P.stoppedDuring, { stage: P.live.stages.checking }));
+      const badge = (key: keyof typeof P.badge, tone?: BadgeTone) => progressBadge(progress, P.badge[key], tone);
+      await expect(badge("verifying", "info")).toBeVisible();
       const step = (label: string, status: string) =>
         progress.getByRole("listitem").filter({ hasText: label }).filter({ hasText: `— ${status}` });
+      // Only the current verification is active. Receiving the whole batch is not yet complete.
+      await expect(step(P.step.prepare, P.stepStatus.done)).toHaveCount(1);
+      await expect(step(P.step.receive, P.stepStatus.partial)).toHaveCount(1);
+      await expect(step(P.step.verify, P.stepStatus.active)).toHaveCount(1);
+      await expect(step(P.step.publish, P.stepStatus.pending)).toHaveCount(1);
+      const transfer = fillCopy(P.transfer.value, { done: "190.4 MB", total: "190.4 MB", completed: 5, items: 7 });
+      await expect(progress.getByRole("progressbar", { name: P.transfer.label })).toHaveAttribute("aria-valuetext", transfer);
+      await expect(visible(progress, transfer).first()).toBeVisible();
+      await expect(visible(progress, fillCopy(P.current.verifying, { position: "6/7", size: "190.4 MB" })).first()).toBeVisible();
+      await expect(main).not.toContainText("571.1 MB");
+      // The 197 confirmed bytes are not the transfer figure the page leads with.
+      await expect(visible(main, "197 B")).toHaveCount(0);
+      await expect(main).not.toContainText(P.live.operations.prepare);
+      await expectConcise();
+      await shot("progress");
+
+      // The server settles the job; the open page picks it up on its own next read.
+      reads.stage = "timedOut";
+      await page.clock.setFixedTime(new Date("2026-12-14T01:50:40Z"));
+      const timedOut = visible(progress, P.failure.readiness_timeout);
+      await expect(timedOut).toHaveCount(1, { timeout: 20_000 });
+      await expect(badge("startedUnconfirmed", "warning")).toBeVisible();
       await expect(step(P.step.publish, P.stepStatus.done)).toHaveCount(1);
       await expect(step(P.step.start, P.stepStatus.done)).toHaveCount(1);
-      await expect(step(P.step.start, P.stepStatus.failed)).toHaveCount(0);
       await expect(step(P.step.check, P.stepStatus.failed)).toHaveCount(1);
+      const appLink = progress.getByRole("link", { name: "http://target.example.test:3001/" });
+      await expect(appLink).toHaveCount(0);
+      // The total runs from acceptance to the server's settlement.
+      const total = fillCopy(P.live.duration.minutes, { minutes: 16, seconds: 12 });
+      await expect(visible(progress, P.timing.total).first()).toBeVisible();
+      await expect(visible(progress, total).first()).toBeVisible();
+      await expectConcise();
+      await shot("timeout");
 
-      // The total runs from acceptance to the server's settlement, never to the last data progress.
-      const timing = page.getByRole("heading", { name: P.timing.title, exact: true }).locator("xpath=ancestor::section[1]");
-      await expect(timing).toContainText(P.timing.total);
-      await expect(timing).toContainText(fillCopy(duration.hours, { hours: 2, minutes: 0, seconds: 14 }));
-      await expect(timing).toContainText(fillCopy(P.timing.overrun, { duration: fillCopy(duration.seconds, { seconds: 14 }) }));
-      await expect(timing).not.toContainText(P.timing.elapsed);
-      await expect(page.locator("main")).not.toContainText(fillCopy(duration.hours, { hours: 1, minutes: 35, seconds: 19 }));
-
-      const log = page.getByRole("heading", { name: P.log.title, exact: true }).locator("xpath=ancestor::section[1]");
-      await expect(log).toContainText(P.log.accepted);
-      await expect(log).toContainText(P.live.stages.checking);
-      const manage = page.getByRole("heading", { name: P.manage.title, exact: true }).locator("xpath=ancestor::section[1]");
-      await expect(manage).toContainText(P.manage.methods.engine);
-      await expect(manage).toContainText("uptime-kuma");
-      await expect(manage).toContainText(fillCopy(P.manage.port, { host: 3001, container: 3001 }));
-      expect(await noHorizontalOverflow(page)).toBe(true);
-      await shot("detail");
-
-      // A recheck only reads the app: one request, the original outcome unchanged, no new delivery or start.
-      const recheck = page.getByRole("heading", { name: P.recheck.title, exact: true }).locator("xpath=ancestor::section[1]");
-      await recheck.getByRole("button", { name: P.recheck.action }).click();
-      const ready = P.recheck.status.ready;
-      await expect(recheck.getByText(copyPattern(P.recheck.result, { status: ready }))
-        .or(recheck.getByText(copyPattern(P.recheck.last, { status: ready }))).first()).toBeVisible();
+      // One recheck at 09:50:50 finds the app ready: the restore reads as succeeded with no leftover warning.
+      await page.clock.setFixedTime(new Date("2026-12-14T01:50:50Z"));
+      await progress.getByRole("button", { name: P.recheck.action }).click();
+      await expect(badge("running", "success")).toBeVisible();
       expect(reads.recheckBodies).toEqual([{}]);
-      await expect(progress).toContainText(P.summary.startedUnconfirmed);
-      await expect(progress).toContainText(P.failure.execution_timeout);
-      await expect(timing).toContainText(fillCopy(duration.hours, { hours: 2, minutes: 0, seconds: 14 }));
-      expect(await noHorizontalOverflow(page)).toBe(true);
+      const expectReady = async () => {
+        await expect(badge("running", "success")).toBeVisible();
+        await expect(badge("startedUnconfirmed")).toHaveCount(0);
+        await expect(timedOut).toHaveCount(0);
+        await expect(progress.getByRole("alert")).toHaveCount(0);
+        await expect(step(P.step.check, P.stepStatus.done)).toHaveCount(1);
+        await expect(step(P.step.check, P.stepStatus.failed)).toHaveCount(0);
+        await expect(visible(progress, fillCopy(P.recheck.last, { status: P.recheck.status.ready, time: "09:50:50" })))
+          .toHaveCount(1);
+        await expect(visible(progress, total).first()).toBeVisible();
+        await expect(progress.getByRole("button", { name: P.recheck.action })).toBeVisible();
+        // Ready makes the app reachable straight from the summary.
+        await expect(appLink).toHaveAttribute("href", "http://target.example.test:3001/");
+        await expectConcise();
+      };
+      await expectReady();
       await shot("rechecked");
 
-      // The persisted check survives a reload, still read-only.
-      await page.reload();
-      await expect(recheck.getByText(copyPattern(P.recheck.last, { status: ready }))).toBeVisible();
-      await expect(progress).toContainText(P.summary.startedUnconfirmed);
+      // The original time-out stays in the execution record at its own time; the recheck is listed separately.
+      const record = progress.locator("details").filter({ has: page.locator("summary", { hasText: P.details.title }) });
+      await record.locator("summary").click();
+      await expect(record.getByRole("listitem")
+        .filter({ hasText: fillCopy(P.log.finished, { outcome: P.failure.readiness_timeout }) })
+        .filter({ hasText: "09:23:12" })).toHaveCount(1);
+      await expect(record.getByRole("listitem")
+        .filter({ hasText: fillCopy(P.log.recheck, { status: P.recheck.status.ready }) })
+        .filter({ hasText: "09:50:50" })).toHaveCount(1);
+      // A finished, ready restore has no current or stopping stage, no pending limit and no current operation.
+      for (const label of [P.timing.stageSince, P.timing.stopped, P.timing.timeLimit, P.live.operation, P.live.lastOperation]) {
+        await expect(record).not.toContainText(label);
+      }
+      const manage = progress.locator("details").filter({ has: page.locator("summary", { hasText: P.manage.title }) });
+      await manage.locator("summary").click();
+      await expect(manage).toContainText("uptime-kuma");
+      expect(await noHorizontalOverflow(page)).toBe(true);
+      await shot("record");
 
-      // Back on the restore home the record is still there, unchanged.
+      // The persisted result is what a reload reads; nothing is sent again.
+      await page.reload();
+      await expectReady();
+
+      // Back on the restore home the same restore reads as succeeded, also after a reload and on re-entry.
       await page.getByRole("link", { name: history.backToHistory, exact: true }).click();
       await expect.poll(() => {
         const url = new URL(page.url());
         return [url.pathname, url.searchParams.get("jobId")];
       }).toEqual(["/app/backups/recovery", null]);
-      await expect(row).toHaveCount(1);
-      await expect(row).toContainText(history.status.deliveredUnknown);
-      await expect(row).not.toContainText(history.status.failed);
-      await shot("home-after-recheck");
+      const expectReadyRow = async () => {
+        await expect(row).toHaveCount(1);
+        await expect(row).toContainText(history.status.ready);
+        // The row dates its current result by the recheck; the original settlement stays in the execution record.
+        await expect(row).toContainText(fillCopy(history.row.rechecked, { time: "2026-12-14 09:50:50" }));
+        for (const stale of [history.status.readinessTimeout, history.status.deliveredUnknown, history.status.failed,
+          P.failure.readiness_timeout, copyPattern(history.row.lastUpdate), "09:23:12"]) {
+          await expect(row).not.toContainText(stale);
+        }
+        expect(await noHorizontalOverflow(page)).toBe(true);
+      };
+      await expectReadyRow();
+      await shot("home-ready");
+      await page.reload();
+      await expectReadyRow();
+      await openRow(row);
+      await expectReady();
       expect(reads.writes).toEqual([`POST /recovery-jobs/${jobId}/recheck`]);
     });
   }

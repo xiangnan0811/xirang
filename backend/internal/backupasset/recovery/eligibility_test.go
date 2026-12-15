@@ -87,6 +87,109 @@ func TestRecoveryEligibilityAuthorityPostgres(t *testing.T) {
 	}
 }
 
+func TestRecoveryEligibilityDistinguishesExpiredObservationFromDrift(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mutate      func(*recoveryEligibilityHarness)
+		wantExpired bool
+	}{
+		{name: "expired valid observation", wantExpired: true},
+		{name: "different root", mutate: func(h *recoveryEligibilityHarness) { h.target.current.RootRevision = "different" }},
+		{name: "shorter plan expiry", mutate: func(h *recoveryEligibilityHarness) { h.target.current.ExpiresAt = h.now.Add(20 * time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRecoveryEligibilityHarness(t)
+			h.authority.now = func() time.Time { return h.now }
+			h.target.current.ExpiresAt = h.now.Add(targetEligibilityObservationFreshness)
+			if tc.mutate != nil {
+				tc.mutate(h)
+			}
+			h.target.afterObserve = func() { h.now = h.now.Add(targetEligibilityObservationFreshness) }
+			_, err := h.authority.ObserveRecoveryAuthority(context.Background(), h.binding)
+			if err == nil || errors.Is(err, errRecoveryTargetObservationExpired) != tc.wantExpired {
+				t.Fatalf("observation error=%v want expired=%v", err, tc.wantExpired)
+			}
+		})
+	}
+}
+
+func TestRecoveryEligibilityRevalidationReportsObservationExpiry(t *testing.T) {
+	h := newRecoveryEligibilityHarness(t)
+	h.authority.now = func() time.Time { return h.now }
+	h.target.current.ExpiresAt = h.now.Add(targetEligibilityObservationFreshness)
+	observed, err := h.authority.ObserveRecoveryAuthority(context.Background(), h.binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.now = observed.expiresAt
+	err = h.authority.db.Transaction(func(tx *gorm.DB) error {
+		return h.authority.RevalidateRecoveryAuthorityTx(context.Background(), tx, h.binding, observed)
+	})
+	if !errors.Is(err, ErrRecoveryTargetChanged) || !errors.Is(err, errRecoveryTargetObservationExpired) {
+		t.Fatalf("expired revalidation: %v", err)
+	}
+}
+
+func TestGuidedReadyRevalidatesDurableAuthorityAfterObservationExpires(t *testing.T) {
+	h := newRecoveryEligibilityHarness(t)
+	h.authority.now = func() time.Time { return h.now }
+	h.target.current.ExpiresAt = h.now.Add(targetEligibilityObservationFreshness)
+	observation, err := h.authority.ObserveRecoveryAuthority(context.Background(), h.binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := observedRecoveryAuthority{observation: observation, claim: RecoveryWorkerClaim{AbsoluteDeadline: h.now.Add(5 * time.Minute)}}
+	h.now = observation.expiresAt.Add(40 * time.Second)
+	readyCtx := context.WithValue(context.Background(), guidedReadyCompletionKey{}, &checked)
+	revalidate := func(ctx context.Context) error {
+		return h.authority.db.Transaction(func(tx *gorm.DB) error {
+			return h.authority.RevalidateRecoveryAuthorityTx(ctx, tx, h.binding, observation)
+		})
+	}
+	if err := revalidate(context.Background()); !errors.Is(err, ErrRecoveryTargetChanged) {
+		t.Fatalf("ordinary expired authority accepted: %v", err)
+	}
+	if err := revalidate(readyCtx); err != nil {
+		t.Fatalf("ready completion rejected unchanged durable authority: %v", err)
+	}
+	h.security.current.PolicyRevision = "revoked"
+	if err := revalidate(readyCtx); !errors.Is(err, ErrRecoveryTargetChanged) {
+		t.Fatalf("ready completion accepted changed policy: %v", err)
+	}
+	h.security.current.PolicyRevision = h.binding.SecurityPolicyRevision
+	h.now = checked.claim.AbsoluteDeadline
+	if err := revalidate(readyCtx); !errors.Is(err, ErrRecoveryTargetChanged) {
+		t.Fatalf("ready completion accepted absolute deadline: %v", err)
+	}
+}
+
+func TestRecoveryWorkerDistinguishesExpiredObservationAfterTransaction(t *testing.T) {
+	h := newRecoveryEligibilityHarness(t)
+	h.authority.now = func() time.Time { return h.now }
+	h.target.current.ExpiresAt = h.now.Add(targetEligibilityObservationFreshness)
+	observation, err := h.authority.ObserveRecoveryAuthority(context.Background(), h.binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	coordinator := &WorkerCoordinator{db: h.authority.db, now: func() time.Time {
+		calls++
+		if calls > 1 {
+			return observation.expiresAt
+		}
+		return h.now
+	}}
+	observed := observedRecoveryAuthority{observation: observation, observedAt: h.now, claim: RecoveryWorkerClaim{AbsoluteDeadline: h.now.Add(time.Hour)}}
+	err = coordinator.recoveryAuthorityEffectTx(context.Background(), observed, func(*gorm.DB) error { return nil })
+	if !errors.Is(err, ErrRecoveryTargetChanged) || !errors.Is(err, errRecoveryTargetObservationExpired) {
+		t.Fatalf("expired transaction: %v", err)
+	}
+	observation.binding.target.RootRevision = "changed"
+	if err := recoveryObservedTargetExpiry(observation, observation.expiresAt); !errors.Is(err, ErrRecoveryTargetChanged) || errors.Is(err, errRecoveryTargetObservationExpired) {
+		t.Fatalf("target drift misclassified as expiry: %v", err)
+	}
+}
+
 func TestRecoveryEligibilityAuthorityConstructorRejectsMissingOwningPort(t *testing.T) {
 	complete := RecoveryEligibilityAuthorityDependencies{
 		DB:                &gorm.DB{},

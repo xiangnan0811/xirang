@@ -140,22 +140,61 @@ func TestGuidedCheckingSettlementUsesDurableDeadline(t *testing.T) {
 		t.Fatalf("phase = %s", delivery.Phase)
 	}
 	checkingStart := delivery.UpdatedAt.UTC()
-	if !checkingStart.Add(time.Minute).Before(claim.AbsoluteDeadline) {
+	if !checkingStart.Add(guidedReadinessTimeout + guidedReadinessSettlementGrace).Before(claim.AbsoluteDeadline) {
 		t.Fatal("fixture does not leave a checking window")
 	}
-	fixture.now = checkingStart.Add(time.Minute - time.Nanosecond)
-	if err := coordinator.settleExpiredGuidedJob(context.Background(), claim.JobID); !errors.Is(err, errRecoveryWorkerClaimConflict) {
-		t.Fatalf("premature settlement: %v", err)
+	for _, elapsed := range []time.Duration{60 * time.Second, 120 * time.Second, 140*time.Second - time.Nanosecond} {
+		fixture.now = checkingStart.Add(elapsed)
+		if err := coordinator.SettleExpiredGuidedJobs(context.Background()); err != nil {
+			t.Fatalf("scan at %s: %v", elapsed, err)
+		}
+		if err := coordinator.settleExpiredGuidedJob(context.Background(), claim.JobID); !errors.Is(err, errRecoveryWorkerClaimConflict) {
+			t.Fatalf("premature settlement at %s: %v", elapsed, err)
+		}
+		if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
+			t.Fatal(err)
+		}
+		if delivery.Phase != "checking" {
+			t.Fatalf("scan settled at %s: %s", elapsed, delivery.Phase)
+		}
 	}
-	fixture.now = checkingStart.Add(time.Minute)
-	if err := coordinator.settleExpiredGuidedJob(context.Background(), claim.JobID); err != nil {
-		t.Fatalf("checking settlement: %v", err)
+	fixture.now = checkingStart.Add(140 * time.Second)
+	if err := coordinator.SettleExpiredGuidedJobs(context.Background()); err != nil {
+		t.Fatalf("checking settlement scan: %v", err)
 	}
 	if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
 		t.Fatal(err)
 	}
 	if delivery.Phase != "failed" || delivery.FailureCode != "readiness_timeout" || delivery.PublishedAt == nil {
 		t.Fatalf("settlement erased evidence or used wrong failure: %+v", delivery)
+	}
+}
+
+func TestGuidedCheckingAbsoluteDeadlinePrecedesGrace(t *testing.T) {
+	fixture, coordinator, claim, source, port := newGuidedWorkerFixture(t, true)
+	port.expireOnChecking = true
+	if err := coordinator.ExecuteClaim(context.Background(), claim, source, ""); err == nil {
+		t.Fatal("expired checking accepted")
+	}
+	var delivery model.BackupAssetRecoveryDelivery
+	if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Model an absolute deadline reached during the checking window, before
+	// its normal maintenance grace expires.
+	if err := fixture.db.Model(&model.BackupAssetRecoveryDelivery{}).Where("job_id = ?", claim.JobID).
+		Update("updated_at", claim.AbsoluteDeadline.Add(-time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	fixture.now = claim.AbsoluteDeadline
+	if err := coordinator.SettleExpiredGuidedJobs(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Where("job_id = ?", claim.JobID).Take(&delivery).Error; err != nil {
+		t.Fatal(err)
+	}
+	if delivery.Phase != "failed" || delivery.FailureCode != "execution_timeout" || delivery.PublishedAt == nil || port.startDispatches != 1 {
+		t.Fatalf("absolute deadline settlement: phase=%s code=%s starts=%d", delivery.Phase, delivery.FailureCode, port.startDispatches)
 	}
 }
 
@@ -202,11 +241,11 @@ func TestGuidedComposeReceiptPrecedesReadiness(t *testing.T) {
 			confirmed = true
 			return nil
 		},
-		BeginChecking: func(context.Context) error {
+		BeginChecking: func(context.Context) (time.Time, error) {
 			if !confirmed {
 				t.Fatal("checking before receipt")
 			}
-			return nil
+			return time.Now().Add(guidedReadinessTimeout), nil
 		},
 	}
 	outcome, err := guidedTestTransport(helper).Launch(context.Background(), permit, request, inspection, publication, items, callbacks)
@@ -241,7 +280,10 @@ func TestGuidedComposeLostReplyLeavesUnconfirmedEffect(t *testing.T) {
 			t.Fatal("lost reply produced a receipt")
 			return nil
 		},
-		BeginChecking: func(context.Context) error { t.Fatal("checked after unknown dispatch"); return nil },
+		BeginChecking: func(context.Context) (time.Time, error) {
+			t.Fatal("checked after unknown dispatch")
+			return time.Time{}, nil
+		},
 	}
 	_, err := guidedTestTransport(helper).Launch(context.Background(), permit, request, inspection, publication, items, callbacks)
 	if !errors.Is(err, ErrGuidedDeliveryUnknown) || !pending || len(helper.requests) != 2 {
@@ -334,7 +376,10 @@ func TestGuidedEngineNotRunningIsRecordedBeforeFailure(t *testing.T) {
 			}
 			return nil
 		},
-		BeginChecking: func(context.Context) error { t.Fatal("checking began for a stopped container"); return nil },
+		BeginChecking: func(context.Context) (time.Time, error) {
+			t.Fatal("checking began for a stopped container")
+			return time.Time{}, nil
+		},
 	}
 	_, err := guidedTestTransport(helper).Launch(context.Background(), permit, request, inspection, publication, items, callbacks)
 	code, unknown := guidedFailureCode(err)
@@ -392,6 +437,10 @@ func TestGuidedReceiptSummaryRequiresConfirmedStart(t *testing.T) {
 		{Effect: GuidedLaunchEffect{Kind: GuidedLaunchCreateContainer, Service: "app"}, ResourceID: id, BindIdentities: binds},
 		{Effect: GuidedLaunchEffect{Kind: GuidedLaunchStart, Service: "app", EffectID: strings.Repeat("b", 64), ContainerID: id, BindIdentities: binds}, ResourceID: id},
 	}
+	if facts := GuidedReceiptSummary(encode()); facts == nil || facts.AppStarted != nil {
+		t.Fatal("legacy checking without a start status projected as started")
+	}
+	receipts.Effects[1].Started = new(true)
 	if facts := GuidedReceiptSummary(encode()); facts == nil || facts.AppStarted == nil || !*facts.AppStarted {
 		t.Fatal("confirmed start missing")
 	}

@@ -59,6 +59,8 @@ type GuidedRecoveryDeliveryView struct {
 	ProjectName         string                      `json:"project_name,omitempty"`
 	Services            []GuidedRecoveryServiceView `json:"services,omitempty"`
 	LastCheck           *recovery.GuidedLastCheck   `json:"last_check,omitempty"`
+	GuidedReadiness     *recovery.GuidedLastCheck   `json:"guided_readiness,omitempty"`
+	RecheckAvailable    bool                        `json:"recheck_available"`
 }
 
 func (runtime *Runtime) ResolveGuidedWholePointEntryIDs(ctx context.Context, scope catalog.AuthorizationScope, repositoryID, pointID, generationID string) ([]string, error) {
@@ -380,6 +382,23 @@ func guidedTerminalProgressAttemptMatches(ctx context.Context, db *gorm.DB, jobI
 	return result.Error == nil && matches == 1
 }
 
+// The active node lease is transferred in the same transaction as a takeover.
+// Match its owner and fence to the attempt before using any live observation.
+func guidedActiveProgressAttempt(ctx context.Context, db *gorm.DB, jobID string) (string, error) {
+	var attempts []struct{ ID string }
+	result := db.WithContext(ctx).Table("backup_asset_recovery_node_leases AS l").
+		Joins("JOIN backup_asset_recovery_attempts AS a ON a.id = l.attempt_id AND a.job_id = l.job_id AND a.owner_id = l.owner_id AND a.fence = l.fence").
+		Where("l.job_id = ? AND l.state = ? AND a.state IN ?", jobID, "active", []string{string(recovery.AttemptStateClaimed), string(recovery.AttemptStateRunning)}).
+		Select("a.id").Limit(2).Scan(&attempts)
+	if result.Error != nil {
+		return "", result.Error
+	}
+	if len(attempts) != 1 || backupasset.ValidateOpaqueID(attempts[0].ID) != nil {
+		return "", nil
+	}
+	return attempts[0].ID, nil
+}
+
 // GetGuidedDelivery reads the encrypted destination through its model hook and
 // selects only the fields needed for the public projection.
 func (runtime *Runtime) GetGuidedDelivery(ctx context.Context, requesterID uint, jobID string) (GuidedRecoveryDeliveryView, error) {
@@ -398,12 +417,13 @@ func (runtime *Runtime) getGuidedDelivery(ctx context.Context, requesterID uint,
 	var row struct {
 		model.BackupAssetRecoveryDelivery `gorm:"embedded"`
 		JobState                          string `gorm:"column:job_state"`
+		FailureCategory                   string `gorm:"column:failure_category"`
 		WorkspacePhase                    string `gorm:"column:workspace_phase"`
 		PlanID                            string `gorm:"column:plan_id"`
 		ProgressReceipts                  string `gorm:"column:progress_receipts"`
 	}
 	result := db.WithContext(ctx).Model(&model.BackupAssetRecoveryDelivery{}).
-		Select("backup_asset_recovery_deliveries.job_id", "backup_asset_recovery_deliveries.encrypted_destination", "backup_asset_recovery_deliveries.encrypted_execution_receipts AS progress_receipts", "backup_asset_recovery_deliveries.intent_digest", "backup_asset_recovery_deliveries.launch_manifest_digest", "backup_asset_recovery_deliveries.phase", "backup_asset_recovery_deliveries.published_at", "backup_asset_recovery_deliveries.failure_code", "j.state AS job_state", "j.workspace_phase AS workspace_phase", "p.id AS plan_id").
+		Select("backup_asset_recovery_deliveries.job_id", "backup_asset_recovery_deliveries.encrypted_destination", "backup_asset_recovery_deliveries.encrypted_execution_receipts AS progress_receipts", "backup_asset_recovery_deliveries.intent_digest", "backup_asset_recovery_deliveries.launch_manifest_digest", "backup_asset_recovery_deliveries.publication_evidence_digest", "backup_asset_recovery_deliveries.phase", "backup_asset_recovery_deliveries.published_at", "backup_asset_recovery_deliveries.failure_code", "j.state AS job_state", "j.failure_category", "j.workspace_phase AS workspace_phase", "p.id AS plan_id").
 		Joins("JOIN backup_asset_recovery_jobs AS j ON j.id = backup_asset_recovery_deliveries.job_id").
 		Joins("JOIN backup_asset_recovery_plans AS p ON p.id = j.plan_id").
 		Where("backup_asset_recovery_deliveries.job_id = ? AND backup_asset_recovery_deliveries.requester_id = ? AND p.requester_id = ? AND p.endpoint = ?", jobID, requesterID, requesterID, recovery.GuidedPlanEndpoint).Limit(1).Scan(&row)
@@ -461,36 +481,58 @@ func (runtime *Runtime) getGuidedDelivery(ctx context.Context, requesterID uint,
 	if (delivery.Phase == "starting" || delivery.Phase == "checking") && delivery.LaunchManifestDigest == "" {
 		return GuidedRecoveryDeliveryView{}, recovery.ErrRecoveryAPIUnavailable
 	}
+	terminal := state == recovery.JobStateSucceeded || state == recovery.JobStateFailed || state == recovery.JobStateCanceled || state == recovery.JobStateNeedsAttention
 	var progress *recovery.GuidedProgress
 	var receiptFacts *recovery.GuidedReceiptFacts
+	var guidedReadiness *recovery.GuidedLastCheck
+	var recheckAvailable bool
 	var dispatchUnknown, receiptKnown bool
 	if plaintext, decryptErr := secure.DecryptIfNeeded(row.ProgressReceipts); decryptErr == nil {
 		privateReceipt := *delivery
 		privateReceipt.EncryptedExecutionReceipts = plaintext
+		guidedReadiness = recovery.ProjectGuidedReadiness(state, row.FailureCategory, privateReceipt)
+		if terminal {
+			recheckAvailable = recovery.GuidedRecheckAvailable(privateReceipt)
+		}
 		progress = recovery.GuidedReceiptProgress(privateReceipt)
 		receiptFacts = recovery.GuidedReceiptSummary(privateReceipt)
 		dispatchUnknown, receiptKnown = recovery.GuidedReceiptDispatchUnknown(privateReceipt)
 	}
 	guidedDeliveryTerminalProjection(delivery, state, row.WorkspacePhase, dispatchUnknown, receiptKnown)
-	liveMatched := false
+	var live *recovery.GuidedProgress
+	var liveAttemptID string
 	if manager, ok := runtime.recoveryManager.(*managedRecoveryRuntime); ok && manager != nil {
 		if graph, release, acquired := manager.publication.acquire(); acquired {
 			if graph.guidedProgress != nil {
-				live, attemptID := graph.guidedProgress.SnapshotWithAttempt(jobID)
-				if live != nil && (state == recovery.JobStateRunning || guidedTerminalProgressAttemptMatches(ctx, db, jobID, attemptID)) {
-					progress, liveMatched = live, true
-				}
+				live, liveAttemptID = graph.guidedProgress.SnapshotWithAttempt(jobID)
 			}
 			release()
 		}
 	}
-	if rereadTerminal && !liveMatched && (state == recovery.JobStateSucceeded || state == recovery.JobStateFailed || state == recovery.JobStateCanceled || state == recovery.JobStateNeedsAttention) {
+	liveMatched := false
+	if terminal {
+		if live != nil && guidedTerminalProgressAttemptMatches(ctx, db, jobID, liveAttemptID) {
+			progress, liveMatched = live, true
+		}
+	} else if progress != nil || live != nil {
+		attemptID, err := guidedActiveProgressAttempt(ctx, db, jobID)
+		if err != nil {
+			return GuidedRecoveryDeliveryView{}, guidedReadError(ctx, err)
+		}
+		if progress != nil && (attemptID == "" || progress.AttemptID != attemptID) {
+			progress = nil
+		}
+		if live != nil && attemptID != "" && liveAttemptID == attemptID && live.AttemptID == attemptID {
+			progress, liveMatched = live, true
+		}
+	}
+	if rereadTerminal && terminal && !liveMatched {
 		// The worker may have saved the final receipt and removed its tracker
 		// after the first read. Re-read the full owner-scoped view once so its
 		// outcome and diagnostics come from the same authoritative snapshot.
 		return runtime.getGuidedDelivery(ctx, requesterID, jobID, false)
 	}
-	view := GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, AbsoluteDestination: absoluteDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != "", Progress: progress}
+	view := GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, AbsoluteDestination: absoluteDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != "", Progress: progress, GuidedReadiness: guidedReadiness, RecheckAvailable: recheckAvailable}
 	if receiptFacts != nil {
 		view.AppStarted, view.LastCheck = receiptFacts.AppStarted, receiptFacts.LastCheck
 		if view.StartRequested {
@@ -508,7 +550,7 @@ func (runtime *Runtime) getGuidedDelivery(ctx context.Context, requesterID uint,
 			}
 		}
 	}
-	if state == recovery.JobStateSucceeded || state == recovery.JobStateFailed || state == recovery.JobStateCanceled || state == recovery.JobStateNeedsAttention {
+	if terminal {
 		if progress != nil && state != recovery.JobStateSucceeded {
 			view.StoppedStage = progress.Stage
 		}

@@ -90,7 +90,7 @@ func TestGuidedHistoryBatchOwnershipFilteringAndCursor(t *testing.T) {
 			for _, ddl := range []string{
 				`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id BIGINT, endpoint TEXT, recovery_point_id TEXT, target_node_id BIGINT, target_root_id TEXT, target_mode TEXT, conflict_policy TEXT, transition_revision BIGINT, encrypted_target_root_locator TEXT, root_locator_digest TEXT)`,
 				`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT, failure_category TEXT, workspace_phase TEXT, target_mode TEXT, target_node_id BIGINT, target_root_id TEXT, transition_revision BIGINT, estimated_items BIGINT, estimated_bytes BIGINT, created_at TIMESTAMP, updated_at TIMESTAMP)`,
-				`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id BIGINT, encrypted_destination TEXT, launch_manifest_digest TEXT, phase TEXT, failure_code TEXT, intent_digest TEXT, published_at TIMESTAMP, encrypted_execution_receipts TEXT)`,
+				`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id BIGINT, encrypted_destination TEXT, launch_manifest_digest TEXT, phase TEXT, failure_code TEXT, intent_digest TEXT, published_at TIMESTAMP, encrypted_execution_receipts TEXT, publication_evidence_digest TEXT)`,
 				`CREATE TABLE backup_asset_recovery_job_items (id TEXT PRIMARY KEY, job_id TEXT, ordinal BIGINT, operation_kind TEXT, outcome TEXT, estimated_bytes BIGINT, bytes_written BIGINT, verified_size BIGINT, failure_category TEXT, created_at TIMESTAMP, updated_at TIMESTAMP)`,
 				`CREATE TABLE backup_asset_guided_targets (plan_id TEXT PRIMARY KEY, target_node_id BIGINT, target_root_id TEXT, encrypted_leaf TEXT, parent_device TEXT, parent_inode TEXT, parent_mount_id TEXT)`,
 				`CREATE TABLE backup_asset_recovery_result_sets (id TEXT PRIMARY KEY, job_id TEXT, state TEXT, plaintext_deadline TIMESTAMP, hard_deadline TIMESTAMP, cleanup_phase TEXT, cleanup_owner TEXT, cleanup_lease_expires_at TIMESTAMP, cleanup_fence BIGINT, node_lease_id TEXT, node_fence BIGINT, cleanup_attempt BIGINT, created_at TIMESTAMP, updated_at TIMESTAMP)`,
@@ -131,7 +131,7 @@ func TestGuidedHistoryBatchOwnershipFilteringAndCursor(t *testing.T) {
 				if err := db.Exec(`INSERT INTO backup_asset_recovery_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job, plan, "queued", "", "none", "isolated", 5, "root", 1, 1, 12, created, created).Error; err != nil {
 					t.Fatal(err)
 				}
-				if err := db.Exec(`INSERT INTO backup_asset_recovery_deliveries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, job, owner, "restores/app", "", "awaiting_files", "", "", nil, "").Error; err != nil {
+				if err := db.Exec(`INSERT INTO backup_asset_recovery_deliveries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job, owner, "restores/app", "", "awaiting_files", "", "", nil, "", "").Error; err != nil {
 					t.Fatal(err)
 				}
 				if err := db.Exec(`INSERT INTO backup_asset_recovery_job_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, item, job, 0, "create", "", 12, 0, 0, "", created, created).Error; err != nil {
@@ -163,6 +163,50 @@ func TestGuidedHistoryBatchOwnershipFilteringAndCursor(t *testing.T) {
 			empty, err := runtime.ListGuidedJobs(ctx, 7, GuidedJobFilter{Status: "history", Limit: 25})
 			if err != nil || empty.ActiveCount != 2 || len(empty.Items) != 0 {
 				t.Fatalf("empty=%+v err=%v", empty, err)
+			}
+			oldJob := fmt.Sprintf("%032x", 11)
+			if err := db.Exec(`UPDATE backup_asset_recovery_jobs SET state = ?, failure_category = ? WHERE id = ?`, "needs_attention", "guided_delivery_failed", oldJob).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec(`UPDATE backup_asset_recovery_job_items SET outcome = ?, bytes_written = 12, verified_size = 12 WHERE job_id = ?`, "succeeded", oldJob).Error; err != nil {
+				t.Fatal(err)
+			}
+			for _, status := range []string{"ready", "not_ready", "unknown"} {
+				receipt := guidedReadinessReceipt(t, oldJob, status, now.Add(time.Hour))
+				if err := db.Exec(`UPDATE backup_asset_recovery_deliveries SET phase = ?, failure_code = ?, published_at = ?, launch_manifest_digest = ?, publication_evidence_digest = ?, intent_digest = ?, encrypted_execution_receipts = ? WHERE job_id = ?`, "failed", "readiness_timeout", now, strings.Repeat("a", 64), strings.Repeat("b", 64), "intent", receipt, oldJob).Error; err != nil {
+					t.Fatal(err)
+				}
+				history, err := runtime.ListGuidedJobs(ctx, 7, GuidedJobFilter{Status: "history", Limit: 25})
+				if err != nil || len(history.Items) != 1 || history.Items[0].GuidedReadiness == nil || history.Items[0].GuidedReadiness.Status != status || history.Items[0].State != recovery.JobStateNeedsAttention || history.Items[0].FailureCode != "readiness_timeout" {
+					t.Fatalf("history readiness %s: %+v err=%v", status, history, err)
+				}
+			}
+			if err := db.Exec(`UPDATE backup_asset_recovery_jobs SET state = ?, failure_category = ? WHERE id = ?`, "succeeded", "", oldJob).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec(`UPDATE backup_asset_recovery_deliveries SET phase = ?, failure_code = ? WHERE job_id = ?`, "succeeded", "", oldJob).Error; err != nil {
+				t.Fatal(err)
+			}
+			successHistory, err := runtime.ListGuidedJobs(ctx, 7, GuidedJobFilter{Status: "history", Limit: 25})
+			if err != nil || len(successHistory.Items) != 1 || successHistory.Items[0].GuidedReadiness == nil || successHistory.Items[0].GuidedReadiness.Status != "unknown" {
+				t.Fatalf("successful history with unknown recheck: %+v err=%v", successHistory, err)
+			}
+			if err := db.Exec(`UPDATE backup_asset_recovery_jobs SET state = ?, failure_category = ? WHERE id = ?`, "needs_attention", "guided_delivery_failed", oldJob).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec(`UPDATE backup_asset_recovery_deliveries SET phase = ? WHERE job_id = ?`, "failed", oldJob).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec(`UPDATE backup_asset_recovery_deliveries SET failure_code = ? WHERE job_id = ?`, "launch_failed", oldJob).Error; err != nil {
+				t.Fatal(err)
+			}
+			history, err := runtime.ListGuidedJobs(ctx, 7, GuidedJobFilter{Status: "history", Limit: 25})
+			if err != nil || len(history.Items) != 1 || history.Items[0].GuidedReadiness != nil {
+				t.Fatalf("history non-check failure: %+v err=%v", history, err)
+			}
+			foreign, err := runtime.ListGuidedJobs(ctx, 8, GuidedJobFilter{Status: "history", Limit: 25})
+			if err != nil || len(foreign.Items) != 0 {
+				t.Fatalf("foreign history: %+v err=%v", foreign, err)
 			}
 			if err := db.Exec(`UPDATE backup_asset_recovery_job_items SET bytes_written = 1 WHERE job_id = ?`, first.Items[0].JobID).Error; err != nil {
 				t.Fatal(err)

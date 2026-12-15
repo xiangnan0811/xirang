@@ -31,26 +31,27 @@ type GuidedJobFilter struct {
 }
 
 type GuidedJobSummary struct {
-	JobID               string            `json:"job_id"`
-	PlanID              string            `json:"plan_id"`
-	RecoveryPointID     string            `json:"recovery_point_id"`
-	TargetNodeID        uint              `json:"target_node_id"`
-	State               recovery.JobState `json:"state"`
-	Phase               string            `json:"phase"`
-	CreatedAt           time.Time         `json:"created_at"`
-	UpdatedAt           time.Time         `json:"updated_at"`
-	EstimatedBytes      int64             `json:"estimated_bytes"`
-	TotalItems          int64             `json:"total_items"`
-	CompletedItems      int64             `json:"completed_items"`
-	BytesWritten        int64             `json:"bytes_written"`
-	FilesPublished      bool              `json:"files_published"`
-	StartRequested      bool              `json:"start_requested"`
-	Destination         string            `json:"destination"`
-	AbsoluteDestination string            `json:"absolute_destination,omitempty"`
-	TaskID              *uint             `json:"task_id,omitempty"`
-	TaskName            string            `json:"task_name,omitempty"`
-	NodeName            string            `json:"node_name,omitempty"`
-	FailureCode         string            `json:"failure_code,omitempty"`
+	JobID               string                    `json:"job_id"`
+	PlanID              string                    `json:"plan_id"`
+	RecoveryPointID     string                    `json:"recovery_point_id"`
+	TargetNodeID        uint                      `json:"target_node_id"`
+	State               recovery.JobState         `json:"state"`
+	Phase               string                    `json:"phase"`
+	CreatedAt           time.Time                 `json:"created_at"`
+	UpdatedAt           time.Time                 `json:"updated_at"`
+	EstimatedBytes      int64                     `json:"estimated_bytes"`
+	TotalItems          int64                     `json:"total_items"`
+	CompletedItems      int64                     `json:"completed_items"`
+	BytesWritten        int64                     `json:"bytes_written"`
+	FilesPublished      bool                      `json:"files_published"`
+	StartRequested      bool                      `json:"start_requested"`
+	Destination         string                    `json:"destination"`
+	AbsoluteDestination string                    `json:"absolute_destination,omitempty"`
+	TaskID              *uint                     `json:"task_id,omitempty"`
+	TaskName            string                    `json:"task_name,omitempty"`
+	NodeName            string                    `json:"node_name,omitempty"`
+	FailureCode         string                    `json:"failure_code,omitempty"`
+	GuidedReadiness     *recovery.GuidedLastCheck `json:"guided_readiness,omitempty"`
 }
 
 type GuidedJobList struct {

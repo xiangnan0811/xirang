@@ -46,6 +46,25 @@ func TestRecheckUsesReceiptWithoutReadingChangedManifest(t *testing.T) {
 	}
 }
 
+func TestRecheckPreservesReadOnlyInspectionOutcome(t *testing.T) {
+	for _, status := range []recoverydocker.Status{recoverydocker.Unavailable, recoverydocker.Unknown} {
+		t.Run(string(status), func(t *testing.T) {
+			req, _ := launchFixture(t, false)
+			req.Operation, req.Items = "recheck", nil
+			req.Launch = &LaunchCommand{Action: "recheck", ManifestSHA256: req.Launch.ManifestSHA256, Service: "app", ImageID: launchImageID, NetworkID: launchNetworkID, ContainerID: launchContainerID}
+			fake := &launchFake{inspect: []recoverydocker.Status{status}}
+			result := fake.execute(req)
+			want := Ready
+			if status == recoverydocker.Unknown {
+				want = Unknown
+			}
+			if result.Outcome != want || result.Launch == nil || result.Launch.Status != status || result.Launch.Ready || len(fake.calls) != 1 || fake.calls[0] != "inspect" {
+				t.Fatalf("status=%s result=%+v calls=%v", status, result, fake.calls)
+			}
+		})
+	}
+}
+
 func TestRecheckRejectsUntrustedProbePort(t *testing.T) {
 	req, _ := launchFixture(t, false)
 	req.Operation, req.Items = "recheck", nil

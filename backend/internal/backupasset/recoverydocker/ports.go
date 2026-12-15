@@ -17,9 +17,12 @@ func (c *Client) InspectContainerPorts(ctx context.Context, container ContainerI
 	defer cancel()
 	resp, err := c.request(ctx, http.MethodGet, "/v"+apiVersion+"/containers/"+string(container)+"/json", nil)
 	if err != nil {
-		return Unknown
+		return readOnlyInspectionError(ctx, err)
 	}
-	body, ok := boundedBody(resp, maxResponse)
+	body, ok, readErr := boundedBodyWithError(resp, maxResponse)
+	if !ok {
+		return readOnlyInspectionError(ctx, readErr)
+	}
 	var result struct {
 		ID    ContainerID `json:"Id"`
 		State *struct {

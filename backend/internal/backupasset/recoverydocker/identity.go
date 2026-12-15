@@ -8,7 +8,7 @@ import (
 // InspectContainerExpected reports Running only when the exact recorded
 // container is running with the recorded image and attached network IDs. A
 // stopped container is NotRunning; an identity mismatch or malformed response
-// is Unknown. Object provenance remains the caller's responsibility.
+// is Unknown. A request deadline is Unavailable. Object provenance remains the caller's responsibility.
 func (c *Client) InspectContainerExpected(ctx context.Context, container ContainerID, image ImageID, network NetworkID) Status {
 	if !validID(string(container)) || !validImageID(image) || !validID(string(network)) {
 		return Rejected
@@ -17,11 +17,11 @@ func (c *Client) InspectContainerExpected(ctx context.Context, container Contain
 	defer cancel()
 	resp, err := c.request(ctx, http.MethodGet, "/v"+apiVersion+"/containers/"+string(container)+"/json", nil)
 	if err != nil {
-		return Unknown
+		return readOnlyInspectionError(ctx, err)
 	}
-	body, ok := boundedBody(resp, maxResponse)
+	body, ok, readErr := boundedBodyWithError(resp, maxResponse)
 	if !ok {
-		return Unknown
+		return readOnlyInspectionError(ctx, readErr)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return mutationFailure(resp.StatusCode)

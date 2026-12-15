@@ -9,6 +9,7 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/secure"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -127,6 +128,7 @@ type RecoveryJobView struct {
 	EstimatedBytes    int64                         `json:"estimated_bytes"`
 	Progress          RecoveryJobProgressView       `json:"progress"`
 	FailureCategory   RecoveryPublicFailureCategory `json:"failure_category,omitempty"`
+	GuidedReadiness   *GuidedLastCheck              `json:"guided_readiness,omitempty"`
 	DeleteCheckpoint  *RecoveryDeleteCheckpointView `json:"delete_checkpoint,omitempty"`
 	ResultSet         *RecoveryResultSetView        `json:"result_set,omitempty"`
 	PlaintextDeadline *time.Time                    `json:"plaintext_deadline,omitempty"`
@@ -838,6 +840,8 @@ type recoveryAPIJobRow struct {
 	PlanID                 string
 	PlanTransitionRevision uint64
 	PlanConflictPolicy     string
+	PlanEndpoint           string
+	PlanRequesterID        uint
 	State                  string
 	FailureCategory        string
 	TransitionRevision     uint64
@@ -884,7 +888,7 @@ func loadOwnedRecoveryAPIJob(tx *gorm.DB, requesterID uint, jobID string) (recov
 	var row recoveryAPIJobRow
 	loaded := tx.Table((model.BackupAssetRecoveryJob{}).TableName()+" AS jobs").
 		Select(`jobs.id, jobs.plan_id, plans.transition_revision AS plan_transition_revision,
-			plans.conflict_policy AS plan_conflict_policy, jobs.state, jobs.failure_category,
+			plans.conflict_policy AS plan_conflict_policy, plans.endpoint AS plan_endpoint, plans.requester_id AS plan_requester_id, jobs.state, jobs.failure_category,
 			jobs.transition_revision, jobs.target_mode, jobs.target_node_id, jobs.target_root_id,
 			jobs.estimated_items, jobs.estimated_bytes, jobs.plaintext_deadline,
 			jobs.created_at, jobs.updated_at`).
@@ -914,6 +918,21 @@ func (service *APIService) projectRecoveryAPIJobTx(
 		return RecoveryJobView{}, err
 	}
 	view.Progress = progress
+	if row.PlanEndpoint == GuidedPlanEndpoint {
+		var delivery model.BackupAssetRecoveryDelivery
+		loaded := tx.Model(&model.BackupAssetRecoveryDelivery{}).
+			Select("job_id", "intent_digest", "launch_manifest_digest", "phase", "publication_evidence_digest", "published_at", "encrypted_execution_receipts", "failure_code").
+			Where("job_id = ? AND requester_id = ?", row.ID, row.PlanRequesterID).Limit(1).Scan(&delivery)
+		if loaded.Error != nil {
+			return RecoveryJobView{}, loaded.Error
+		}
+		if loaded.RowsAffected == 1 {
+			if plaintext, decryptErr := secure.DecryptIfNeeded(delivery.EncryptedExecutionReceipts); decryptErr == nil {
+				delivery.EncryptedExecutionReceipts = plaintext
+				view.GuidedReadiness = ProjectGuidedReadiness(JobState(row.State), row.FailureCategory, delivery)
+			}
+		}
+	}
 	checkpoint, err := service.projectRecoveryAPIDeleteCheckpointTx(tx, row)
 	if err != nil {
 		return RecoveryJobView{}, err

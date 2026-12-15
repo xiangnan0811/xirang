@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useAuth } from "@/context/auth-context.hooks";
+import { announceGuidedRecoveryChange } from "@/hooks/use-guided-recovery-notifications";
 import { createBackupRecoveryApi, type RecoveryJob } from "@/lib/api/backup-recovery-api";
 import { ApiError, getAuthSessionGeneration } from "@/lib/api/core";
 import { createGuidedRecoveryApi, type GuidedCheckResult, type GuidedDelivery } from "@/lib/api/guided-recovery-api";
 
-import { guidedProgressView, isGuidedOpaqueId, type GuidedRecoveryRoute } from "./guided-recovery-model";
+import {
+  guidedFilesProgress,
+  guidedProgressView,
+  isGuidedOpaqueId,
+  type GuidedRecoveryRoute,
+} from "./guided-recovery-model";
 
 export type GuidedProgressError = "forbidden" | "not_found" | "invalid_response" | "unavailable";
 
@@ -17,7 +23,8 @@ export type GuidedCancelState = "idle" | "sending" | "conflict" | "forbidden" | 
 
 /**
  * The latest readiness recheck asked from this page. `done` carries the server's answer; `conflict` means the
- * restore is not eligible; `unconfirmed` means no answer was confirmed. Never sent again on its own.
+ * restore changed or is not eligible; `unconfirmed` means no answer was confirmed. Never sent again on its own;
+ * after `done`, `conflict` or `unconfirmed` the job and delivery are read once more.
  */
 export type GuidedRecheckState =
   | { status: "idle" | "sending" | "conflict" | "forbidden" | "not_found" | "rate_limited" | "unconfirmed" }
@@ -39,6 +46,12 @@ export interface GuidedProgressState {
   observedAt: number | null;
   cancel: GuidedCancelState;
   recheck: GuidedRecheckState;
+  /**
+   * Highest files byte count shown for this worker attempt, so a later read on the other side of an item being
+   * committed never moves the bar back. Kept only when the server names the attempt; applies only while the
+   * files are still being received.
+   */
+  bytesFloor: { key: string; bytes: number } | null;
 }
 
 /**
@@ -88,8 +101,16 @@ function waitVisible(ms: number, signal: AbortSignal): Promise<void> {
 
 const initial = (scope: string, jobId: string | null): GuidedProgressState => ({
   scope, jobId, noJobYet: false, job: null, delivery: null, error: null, stopped: false, observedAt: null, cancel: "idle",
-  recheck: { status: "idle" },
+  recheck: { status: "idle" }, bytesFloor: null,
 });
+
+/**
+ * Identity of one worker attempt's files progress; a takeover starts a new attempt and a new count. Without a
+ * reported attempt there is none, so no earlier unconfirmed upload is carried over.
+ */
+export function guidedBytesFloorKey(jobId: string, attemptId: string | null): string | null {
+  return attemptId === null ? null : `${jobId}:${attemptId}`;
+}
 
 function classifyRecheck(error: unknown): Exclude<GuidedRecheckState["status"], "done"> {
   if (error instanceof ApiError) {
@@ -141,6 +162,8 @@ export function useGuidedRecoveryProgress(
   const mountedRef = useRef(true);
   /** Bumped by every read that shows the job canceling or finished; a cancel answer from before it is stale. */
   const settledReadsRef = useRef(0);
+  /** Set by a recheck answer; the next successful read tells the history and notifications to refresh. */
+  const announceRef = useRef(false);
   useEffect(() => {
     onRouteRef.current = onRouteChange;
     stateRef.current = state;
@@ -216,10 +239,20 @@ export function useGuidedRecoveryProgress(
           // Once a fresh read shows the job canceling or finished, an earlier cancel answer no longer applies.
           const settled = terminal || job.value.outcome === "cancel_requested";
           if (settled) settledReadsRef.current += 1;
+          const floorKey = guidedBytesFloorKey(followedJobId, delivery.value.progress?.attemptId ?? null);
+          const { bytes } = guidedFilesProgress(job.value, delivery.value);
           setState((current) => ({
             ...current, jobId: followedJobId, job: job.value, delivery: delivery.value, error: null, stopped: false,
             observedAt: Date.now(), cancel: settled ? "idle" : current.cancel,
+            bytesFloor: floorKey === null ? null : {
+              key: floorKey,
+              bytes: current.bytesFloor?.key === floorKey ? Math.max(current.bytesFloor.bytes, bytes) : bytes,
+            },
           }));
+          if (announceRef.current) {
+            announceRef.current = false;
+            announceGuidedRecoveryChange();
+          }
           if (terminal) return;
           delay = pollIntervalMs;
         }
@@ -269,8 +302,10 @@ export function useGuidedRecoveryProgress(
   }, [enabled, generation, planId, retry, scope, token]);
 
   /**
-   * Asks the server once to check the started app's readiness again, then reads the job and delivery once so
-   * the persisted result replaces this answer. The restore's outcome is never changed by it.
+   * Asks the server once to check the started app's readiness again. A confirmed answer, a conflict or an
+   * unconfirmed result is followed by one read of the job and delivery, never by another request; the answer
+   * counts as the current state only where the page can confirm the restore qualifies, and a newer persisted
+   * result replaces it.
    */
   const recheck = useCallback(async () => {
     const before = stateRef.current;
@@ -287,8 +322,13 @@ export function useGuidedRecoveryProgress(
       next = { status: classifyRecheck(error) };
     }
     if (!mountedRef.current || generation !== getAuthSessionGeneration()) return;
+    // An answer for a job this page no longer shows is dropped.
+    if (!sameJob(stateRef.current)) return;
     setState((current) => (sameJob(current) ? { ...current, recheck: next } : current));
-    if (next.status === "done") retry();
+    if (next.status === "done" || next.status === "conflict" || next.status === "unconfirmed") {
+      announceRef.current = true;
+      retry();
+    }
   }, [enabled, generation, retry, scope, token]);
 
   return { state, enabled, retry, cancel, recheck };

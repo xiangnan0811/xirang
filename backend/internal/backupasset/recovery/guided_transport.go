@@ -169,7 +169,8 @@ type guidedTransport struct {
 const guidedSessionTimeout = 4 * time.Hour
 const guidedCommandTimeout = 5 * time.Minute
 const guidedCloseTimeout = 10 * time.Second
-const guidedReadinessTimeout = 40 * time.Second
+const guidedReadinessTimeout = 120 * time.Second
+const guidedReadinessSettlementGrace = 20 * time.Second
 const guidedReadinessInitialDelay = 250 * time.Millisecond
 const guidedReadinessMaxDelay = 2 * time.Second
 
@@ -217,7 +218,9 @@ func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPe
 	if operation == "recheck" {
 		operation = "check"
 	}
-	if permit.Validate(ctx, request) != nil {
+	// Read-only checks still validate immediately before dispatch. Avoid a
+	// second full remote authority observation in the same invocation.
+	if wire.Operation != "recheck" && permit.Validate(ctx, request) != nil {
 		invalidateBorrowedGuidedHelper(helper)
 		return recoverytarget.Response{}, GuidedDeliveryFailure{Code: "unavailable"}
 	}
@@ -225,6 +228,9 @@ func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPe
 	defer cancel()
 	var validationErr error
 	data, err := helper.Run(commandCtx, frame, wire, func(ctx context.Context) error {
+		if wire.Operation == "recheck" {
+			ctx = context.WithValue(ctx, guidedCheckingPermitKey{}, true)
+		}
 		if err := permit.Validate(ctx, request); err != nil {
 			validationErr = err
 			return err
@@ -233,6 +239,10 @@ func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPe
 		return nil
 	})
 	if validationErr != nil {
+		if wire.Operation == "recheck" && errors.Is(validationErr, errRecoveryTargetObservationExpired) &&
+			errors.Is(err, recoveryhelpertransport.ErrNotStarted) && ctx.Err() == nil {
+			return recoverytarget.Response{}, errRecoveryTargetObservationExpired
+		}
 		invalidateBorrowedGuidedHelper(helper)
 	}
 	if err != nil {
@@ -600,14 +610,15 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 			networks[service] = network
 		}
 	}
-	if err := callbacks.BeginChecking(ctx); err != nil {
+	checkingDeadline, err := callbacks.BeginChecking(ctx)
+	if err != nil {
 		return GuidedLaunchOutcome{}, err
 	}
 	outcome = GuidedLaunchOutcome{ManifestDigest: request.LaunchManifestDigest, Services: make([]GuidedServiceReadiness, 0, len(description.Services))}
 	// The publication and complete launch receipts are already durable. Recheck
 	// binds those identities without repeatedly hashing the recovered payload.
 	wire.Operation, wire.Items = "recheck", nil
-	readinessCtx, readinessCancel := context.WithTimeout(ctx, guidedReadinessTimeout)
+	readinessCtx, readinessCancel := context.WithDeadline(ctx, checkingDeadline)
 	defer readinessCancel()
 	for _, service := range description.Services {
 		command := base("recheck", service)
@@ -616,6 +627,12 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 		command.Ports = servicePorts[service]
 		delay := guidedReadinessInitialDelay
 		for {
+			if ctx.Err() != nil {
+				return GuidedLaunchOutcome{}, ctx.Err()
+			}
+			if readinessCtx.Err() != nil || !time.Now().Before(checkingDeadline) {
+				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "readiness_timeout"}
+			}
 			wire.Launch = &command
 			frame, err := guidedPrepareFrame(wire)
 			if err != nil {
@@ -631,40 +648,49 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 				if readinessCtx.Err() != nil {
 					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "readiness_timeout"}
 				}
-				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
-			}
-			result, err := guidedLaunchResult(response)
-			if result == nil || (err != nil && result.Status != recoverydocker.Unavailable) {
-				if code, unknown := guidedFailureCode(err); !unknown {
-					if code == "launch_failed" {
-						code = "readiness_failed"
+				if !errors.Is(err, errRecoveryTargetObservationExpired) {
+					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
+				}
+			} else {
+				if ctx.Err() != nil {
+					return GuidedLaunchOutcome{}, ctx.Err()
+				}
+				if readinessCtx.Err() != nil || !time.Now().Before(checkingDeadline) {
+					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "readiness_timeout"}
+				}
+				result, err := guidedLaunchResult(response)
+				if result == nil || (err != nil && result.Status != recoverydocker.Unavailable) {
+					if code, unknown := guidedFailureCode(err); !unknown {
+						if code == "launch_failed" {
+							code = "readiness_failed"
+						}
+						return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: code}
 					}
-					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: code}
-				}
-				invalidateBorrowedGuidedHelper(helper)
-				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
-			}
-			if result.BindIdentities != nil || result.ProbePort != nil || result.ServiceMetadata != nil || result.ProjectName != "" || len(result.ServicesEvidence) != 0 || len(result.Services) != 0 {
-				invalidateBorrowedGuidedHelper(helper)
-				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
-			}
-			switch result.Status {
-			case recoverydocker.Running, recoverydocker.NotRunning:
-				if result.ObjectID != containers[service] || (result.Status != recoverydocker.Running && result.Ready) {
 					invalidateBorrowedGuidedHelper(helper)
 					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
 				}
-			default:
-				if result.ObjectID != "" || result.Ready {
+				if result.BindIdentities != nil || result.ProbePort != nil || result.ServiceMetadata != nil || result.ProjectName != "" || len(result.ServicesEvidence) != 0 || len(result.Services) != 0 {
 					invalidateBorrowedGuidedHelper(helper)
 					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
 				}
-			}
-			if result.Status == recoverydocker.Running && result.Ready {
-				break
-			}
-			if result.Status != recoverydocker.Unavailable && result.Status != recoverydocker.NotReady {
-				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "readiness_failed"}
+				switch result.Status {
+				case recoverydocker.Running, recoverydocker.NotRunning:
+					if result.ObjectID != containers[service] || (result.Status != recoverydocker.Running && result.Ready) {
+						invalidateBorrowedGuidedHelper(helper)
+						return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
+					}
+				default:
+					if result.ObjectID != "" || result.Ready {
+						invalidateBorrowedGuidedHelper(helper)
+						return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
+					}
+				}
+				if result.Status == recoverydocker.Running && result.Ready {
+					break
+				}
+				if result.Status != recoverydocker.Unavailable && result.Status != recoverydocker.NotReady {
+					return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "readiness_failed"}
+				}
 			}
 			timer := time.NewTimer(delay)
 			select {
@@ -684,6 +710,11 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 			}
 		}
 		outcome.Services = append(outcome.Services, GuidedServiceReadiness{Service: service, ContainerID: containers[service], Ready: true})
+	}
+	if callbacks.CompleteReady != nil {
+		if err := callbacks.CompleteReady(ctx, outcome); err != nil {
+			return GuidedLaunchOutcome{}, err
+		}
 	}
 	return outcome, nil
 }

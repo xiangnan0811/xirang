@@ -1,11 +1,11 @@
 import "@testing-library/jest-dom/vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { http, HttpResponse } from "msw";
 import { server } from "@/test/mocks/server";
-import { useGuidedRecoveryNotifications } from "@/hooks/use-guided-recovery-notifications";
+import { announceGuidedRecoveryChange, useGuidedRecoveryNotifications } from "@/hooks/use-guided-recovery-notifications";
 import { GuidedRecoveryNotificationsCard } from "./guided-recovery-notifications";
 
 const { navigateMock } = vi.hoisted(() => ({ navigateMock: vi.fn() }));
@@ -80,6 +80,23 @@ describe("GuidedRecoveryNotificationsCard", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("未能标为已读，请重试。");
     expect(screen.getByText("恢复失败")).toBeInTheDocument();
     expect(navigateMock).not.toHaveBeenCalled();
+  });
+
+  it("复查确认后立即重读，同一未读通知改为成功且保留原时间", async () => {
+    let outcome = "partial";
+    server.use(http.get(`${API}/recovery-jobs/notifications`, () =>
+      unread([{ ...failedNotice, outcome }])));
+
+    renderCard();
+
+    const card = await screen.findByRole("region", { name: "恢复结果" });
+    expect(await within(card).findByText("文件已恢复，启动未完成")).toBeInTheDocument();
+    outcome = "success";
+    act(() => announceGuidedRecoveryChange());
+    expect(await within(card).findByText("恢复完成，应用已启动")).toBeInTheDocument();
+    expect(within(card).queryByText("文件已恢复，启动未完成")).not.toBeInTheDocument();
+    expect(within(card).getByText("1 条恢复结果未读")).toBeInTheDocument();
+    expect(card.querySelector("time")).toHaveAttribute("dateTime", created);
   });
 
   it("无未读时显示空状态，读取失败时显示错误并可重试", async () => {

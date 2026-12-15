@@ -260,11 +260,24 @@ func (coordinator *WorkerCoordinator) revalidateObservedRecoveryAuthorityTx(
 		return err
 	}
 	finishedAt := coordinator.now().UTC()
-	if finishedAt.IsZero() || finishedAt.Before(now) || !finishedAt.Before(observed.claim.AbsoluteDeadline) ||
-		(!observed.observation.expiresAt.IsZero() && !finishedAt.Before(observed.observation.expiresAt)) {
+	if finishedAt.IsZero() || finishedAt.Before(now) || !finishedAt.Before(observed.claim.AbsoluteDeadline) {
 		return ErrRecoveryTargetChanged
 	}
+	if !observed.observation.expiresAt.IsZero() && !finishedAt.Before(observed.observation.expiresAt) &&
+		!guidedReadyEvidenceReusable(ctx, observed.observation, finishedAt) {
+		return recoveryObservedTargetExpiry(observed.observation, finishedAt)
+	}
 	return nil
+}
+
+func recoveryObservedTargetExpiry(observation RecoveryAuthorityObservation, now time.Time) error {
+	if observation.proof != nil && observation.proof.production &&
+		observation.observedAt.Equal(observation.binding.target.ObservedAt) &&
+		observation.expiresAt.Equal(observation.binding.target.ExpiresAt) &&
+		expiredRecoveryTargetObservation(observation.binding.authority, observation.binding.targetRoot, observation.binding.target, now) {
+		return errors.Join(ErrRecoveryTargetChanged, errRecoveryTargetObservationExpired)
+	}
+	return ErrRecoveryTargetChanged
 }
 
 // The final sample belongs inside the effect transaction, after all callbacks
@@ -285,9 +298,12 @@ func (coordinator *WorkerCoordinator) recoveryAuthorityEffectTxWithFinalCheck(
 			return err
 		}
 		finishedAt := coordinator.now().UTC()
-		if finishedAt.IsZero() || finishedAt.Before(startedAt) || !finishedAt.Before(observed.claim.AbsoluteDeadline) ||
-			(!observed.observation.expiresAt.IsZero() && !finishedAt.Before(observed.observation.expiresAt)) {
+		if finishedAt.IsZero() || finishedAt.Before(startedAt) || !finishedAt.Before(observed.claim.AbsoluteDeadline) {
 			return ErrRecoveryTargetChanged
+		}
+		if !observed.observation.expiresAt.IsZero() && !finishedAt.Before(observed.observation.expiresAt) &&
+			!guidedReadyEvidenceReusable(ctx, observed.observation, finishedAt) {
+			return recoveryObservedTargetExpiry(observed.observation, finishedAt)
 		}
 		if check != nil {
 			return check(finishedAt)

@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -161,9 +162,23 @@ func (c *Client) request(ctx context.Context, method, endpoint string, payload [
 }
 
 func boundedBody(resp *http.Response, limit int64) ([]byte, bool) {
+	b, ok, _ := boundedBodyWithError(resp, limit)
+	return b, ok
+}
+
+func boundedBodyWithError(resp *http.Response, limit int64) ([]byte, bool, error) {
 	defer func() { _ = resp.Body.Close() }()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	return b, err == nil && int64(len(b)) <= limit
+	return b, err == nil && int64(len(b)) <= limit, err
+}
+
+// Only a proven elapsed request deadline is transient. Other read errors and
+// malformed or conflicting identities remain indeterminate.
+func readOnlyInspectionError(ctx context.Context, err error) Status {
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return Unavailable
+	}
+	return Unknown
 }
 
 func decodeJSON(data []byte, out any) bool {

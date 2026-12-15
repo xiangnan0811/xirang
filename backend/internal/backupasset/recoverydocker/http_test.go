@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 )
 
 func readinessClient(t *testing.T, inspect roundTripFunc, probe roundTripFunc) *Client {
@@ -101,6 +102,62 @@ func TestProbeContainerHTTPRequiresObservedOwnedBinding(t *testing.T) {
 			got := c.ProbeContainerHTTP(context.Background(), ContainerID(containerHex), tc.port)
 			if got != tc.want || inspections != tc.inspections || probes != tc.probes {
 				t.Fatalf("status=%s inspections=%d probes=%d", got, inspections, probes)
+			}
+		})
+	}
+}
+
+type deadlineResponseBody struct{ ctx context.Context }
+
+func (body deadlineResponseBody) Read([]byte) (int, error) {
+	<-body.ctx.Done()
+	return 0, body.ctx.Err()
+}
+func (deadlineResponseBody) Close() error { return nil }
+
+func TestReadOnlyDockerInspectionDistinguishesDeadlineFromFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		inspect func(*Client, context.Context) Status
+	}{
+		{name: "identity", inspect: func(c *Client, ctx context.Context) Status {
+			return c.InspectContainerExpected(ctx, ContainerID(containerHex), ImageID("sha256:"+imageHex), NetworkID(networkHex))
+		}},
+		{name: "ports", inspect: func(c *Client, ctx context.Context) Status {
+			return c.InspectContainerPorts(ctx, ContainerID(containerHex), []Port{})
+		}},
+		{name: "probe binding", inspect: func(c *Client, ctx context.Context) Status {
+			return c.ProbeContainerHTTP(ctx, ContainerID(containerHex), Port{HostPort: 3001, ContainerPort: 3001, Protocol: "tcp"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, failure := range []string{"connection", "request_timeout", "body_timeout"} {
+				c := readinessClient(t, func(r *http.Request) (*http.Response, error) {
+					switch failure {
+					case "request_timeout":
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					case "body_timeout":
+						response := reply(http.StatusOK, "")
+						response.Body = deadlineResponseBody{ctx: r.Context()}
+						return response, nil
+					default:
+						return nil, errors.New("connection failed")
+					}
+				}, func(*http.Request) (*http.Response, error) {
+					t.Fatal("application probe without an established identity")
+					return nil, nil
+				})
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+				got := tc.inspect(c, ctx)
+				cancel()
+				want := Unknown
+				if failure != "connection" {
+					want = Unavailable
+				}
+				if got != want {
+					t.Fatalf("failure=%s status=%s want=%s", failure, got, want)
+				}
 			}
 		})
 	}

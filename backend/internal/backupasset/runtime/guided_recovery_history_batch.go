@@ -17,21 +17,21 @@ import (
 const guidedHistoryMaxSafeInteger int64 = 9007199254740991
 
 type guidedHistoryBatchRow struct {
-	ID, PlanID, RecoveryPointID                                                      string
-	TargetNodeID                                                                     uint
-	TaskID                                                                           *uint
-	TaskName, NodeName                                                               string
-	State, FailureCategory, WorkspacePhase, TargetMode, TargetRootID                 string
-	JobTargetNodeID                                                                  uint
-	PlanTargetMode, PlanTargetRootID, ConflictPolicy, RootLocator, RootLocatorDigest string
-	TransitionRevision, PlanTransitionRevision                                       uint64
-	EstimatedItems, EstimatedBytes                                                   int64
-	CreatedAt, UpdatedAt                                                             time.Time
-	Destination, LaunchDigest, Phase, FailureCode, IntentDigest, Receipts            string
-	PublishedAt                                                                      *time.Time
-	DirectPlanID                                                                     *string
-	DirectNodeID                                                                     *uint
-	DirectRootID, DirectLeaf, DirectDevice, DirectInode, DirectMountID               *string
+	ID, PlanID, RecoveryPointID                                                              string
+	TargetNodeID                                                                             uint
+	TaskID                                                                                   *uint
+	TaskName, NodeName                                                                       string
+	State, FailureCategory, WorkspacePhase, TargetMode, TargetRootID                         string
+	JobTargetNodeID                                                                          uint
+	PlanTargetMode, PlanTargetRootID, ConflictPolicy, RootLocator, RootLocatorDigest         string
+	TransitionRevision, PlanTransitionRevision                                               uint64
+	EstimatedItems, EstimatedBytes                                                           int64
+	CreatedAt, UpdatedAt                                                                     time.Time
+	Destination, LaunchDigest, Phase, FailureCode, IntentDigest, PublicationDigest, Receipts string
+	PublishedAt                                                                              *time.Time
+	DirectPlanID                                                                             *string
+	DirectNodeID                                                                             *uint
+	DirectRootID, DirectLeaf, DirectDevice, DirectInode, DirectMountID                       *string
 }
 
 type guidedHistoryAggregate struct {
@@ -88,8 +88,8 @@ func loadGuidedHistoryBatch(ctx context.Context, db *gorm.DB, owner uint, ids []
 			j.estimated_items, j.estimated_bytes, j.created_at, j.updated_at,
 			p.target_mode AS plan_target_mode, p.target_root_id AS plan_target_root_id, p.conflict_policy, p.transition_revision AS plan_transition_revision,
 			p.encrypted_target_root_locator AS root_locator, p.root_locator_digest,
-			d.encrypted_destination AS destination, d.launch_manifest_digest AS launch_digest, d.phase, d.failure_code, d.intent_digest, d.published_at,
-			CASE WHEN j.state IN ('canceled','failed','needs_attention') AND d.phase IN ('awaiting_files','published') THEN d.encrypted_execution_receipts ELSE '' END AS receipts,
+			d.encrypted_destination AS destination, d.launch_manifest_digest AS launch_digest, d.phase, d.failure_code, d.intent_digest, d.published_at, d.publication_evidence_digest AS publication_digest,
+			CASE WHEN j.state IN ('succeeded','canceled','failed','needs_attention') THEN d.encrypted_execution_receipts ELSE '' END AS receipts,
 			gt.plan_id AS direct_plan_id, gt.target_node_id AS direct_node_id, gt.target_root_id AS direct_root_id,
 			gt.encrypted_leaf AS direct_leaf, gt.parent_device AS direct_device, gt.parent_inode AS direct_inode, gt.parent_mount_id AS direct_mount_id`).Scan(&rows)
 	if loaded.Error != nil {
@@ -145,7 +145,7 @@ func loadGuidedHistoryBatch(ctx context.Context, db *gorm.DB, owner uint, ids []
 		if err != nil || !validGuidedDestination(destination) || (row.LaunchDigest != "" && !validRecoveryDowngradeDigest(row.LaunchDigest)) {
 			return nil, recovery.ErrRecoveryAPIUnavailable
 		}
-		delivery := model.BackupAssetRecoveryDelivery{JobID: row.ID, EncryptedDestination: destination, LaunchManifestDigest: row.LaunchDigest, Phase: row.Phase, FailureCode: row.FailureCode, IntentDigest: row.IntentDigest, PublishedAt: row.PublishedAt}
+		delivery := model.BackupAssetRecoveryDelivery{JobID: row.ID, EncryptedDestination: destination, LaunchManifestDigest: row.LaunchDigest, Phase: row.Phase, FailureCode: row.FailureCode, IntentDigest: row.IntentDigest, PublishedAt: row.PublishedAt, PublicationEvidenceDigest: row.PublicationDigest}
 		switch delivery.Phase {
 		case "awaiting_files", "publishing", "published", "starting", "checking", "succeeded", "failed", "unknown":
 		default:
@@ -184,15 +184,17 @@ func loadGuidedHistoryBatch(ctx context.Context, db *gorm.DB, owner uint, ids []
 			absolute = path.Join(root, leaf)
 		}
 		dispatchUnknown, receiptKnown := false, false
-		if (state == recovery.JobStateCanceled || state == recovery.JobStateFailed || state == recovery.JobStateNeedsAttention) && (row.Phase == "awaiting_files" || row.Phase == "published") {
-			if plaintext, err := secure.DecryptIfNeeded(row.Receipts); err == nil {
-				delivery.EncryptedExecutionReceipts = plaintext
+		var readiness *recovery.GuidedLastCheck
+		if plaintext, err := secure.DecryptIfNeeded(row.Receipts); err == nil {
+			delivery.EncryptedExecutionReceipts = plaintext
+			readiness = recovery.ProjectGuidedReadiness(state, row.FailureCategory, delivery)
+			if (state == recovery.JobStateCanceled || state == recovery.JobStateFailed || state == recovery.JobStateNeedsAttention) && (row.Phase == "awaiting_files" || row.Phase == "published") {
 				dispatchUnknown, receiptKnown = recovery.GuidedReceiptDispatchUnknown(delivery)
 			}
 		}
 		guidedDeliveryTerminalProjection(&delivery, state, row.WorkspacePhase, dispatchUnknown, receiptKnown)
 		aggregate := byID[row.ID]
-		result[row.ID] = GuidedJobSummary{JobID: row.ID, PlanID: row.PlanID, RecoveryPointID: row.RecoveryPointID, TargetNodeID: row.TargetNodeID, State: state, Phase: delivery.Phase, CreatedAt: row.CreatedAt.UTC(), UpdatedAt: row.UpdatedAt.UTC(), EstimatedBytes: row.EstimatedBytes, TotalItems: aggregate.TotalItems, CompletedItems: aggregate.CompletedItems, BytesWritten: aggregate.BytesWritten, FilesPublished: published, StartRequested: row.LaunchDigest != "", Destination: destination, AbsoluteDestination: absolute, TaskID: row.TaskID, TaskName: row.TaskName, NodeName: row.NodeName, FailureCode: delivery.FailureCode}
+		result[row.ID] = GuidedJobSummary{JobID: row.ID, PlanID: row.PlanID, RecoveryPointID: row.RecoveryPointID, TargetNodeID: row.TargetNodeID, State: state, Phase: delivery.Phase, CreatedAt: row.CreatedAt.UTC(), UpdatedAt: row.UpdatedAt.UTC(), EstimatedBytes: row.EstimatedBytes, TotalItems: aggregate.TotalItems, CompletedItems: aggregate.CompletedItems, BytesWritten: aggregate.BytesWritten, FilesPublished: published, StartRequested: row.LaunchDigest != "", Destination: destination, AbsoluteDestination: absolute, TaskID: row.TaskID, TaskName: row.TaskName, NodeName: row.NodeName, FailureCode: delivery.FailureCode, GuidedReadiness: readiness}
 	}
 	return result, nil
 }

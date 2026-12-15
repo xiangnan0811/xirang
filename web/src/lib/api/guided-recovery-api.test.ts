@@ -552,10 +552,31 @@ describe("guided delivery", () => {
       value: {
         jobId, phase: "checking", filesPublished: true, startRequested: true,
         destination: "restored/uptime-kuma", absoluteDestination: null, failureCode: null, progress: null,
-        finishedAt: null, stoppedStage: null, appStarted: null, management: null, lastCheck: null,
+        finishedAt: null, stoppedStage: null, appStarted: null, management: null, lastCheck: null, guidedReadiness: null,
+        recheckAvailable: false,
       },
     });
     expect(calls).toHaveLength(1);
+  });
+
+  it("maps the current readiness of a finished, started restore", () => {
+    const product = mapGuidedDelivery(rawDelivery({
+      phase: "failed", failure_code: "readiness_timeout", app_started: true,
+      guided_readiness: { status: "ready", checked_at: "2026-12-12T09:50:50Z" },
+    }), jobId);
+    expect(product.status === "available" && product.value.guidedReadiness)
+      .toEqual({ status: "ready", checkedAt: Date.parse("2026-12-12T09:50:50Z") });
+  });
+
+  it.each([
+    ["a malformed readiness", { phase: "succeeded", guided_readiness: { status: "green", checked_at: "2026-12-12T09:50:50Z" } }],
+    ["a readiness on a running delivery", { phase: "checking", guided_readiness: { status: "ready", checked_at: "2026-12-12T09:50:50Z" } }],
+    ["a readiness without a requested start", {
+      phase: "succeeded", start_requested: false, guided_readiness: { status: "ready", checked_at: "2026-12-12T09:50:50Z" },
+    }],
+    ["a string recheck availability", { phase: "failed", failure_code: "readiness_timeout", recheck_available: "true" }],
+  ])("rejects %s", (_label, overrides) => {
+    expect(mapGuidedDelivery(rawDelivery(overrides), jobId)).toEqual({ status: "unavailable", reason: "invalid_product" });
   });
 
   it.each([
@@ -618,9 +639,22 @@ describe("guided delivery", () => {
     bytes_per_second: 52_000, ssh_connect_ms: 1_840, network_issue: "slow_connection",
   };
 
+  it("keeps the server's recheck availability and the attempt of an observation", () => {
+    const product = mapGuidedDelivery(rawDelivery({
+      phase: "failed", failure_code: "readiness_timeout", recheck_available: true,
+      progress: { ...rawProgress, attempt_id: "a".repeat(32) },
+    }), jobId);
+    expect(product.status === "available" && product.value).toMatchObject({
+      recheckAvailable: true, progress: { attemptId: "a".repeat(32) },
+    });
+    const malformed = mapGuidedDelivery(rawDelivery({ progress: { ...rawProgress, attempt_id: "attempt-2" } }), jobId);
+    expect(malformed.status === "available" && malformed.value.progress?.attemptId).toBeNull();
+  });
+
   it("maps the observed progress of a running delivery", () => {
     const product = mapGuidedDelivery(rawDelivery({ phase: "awaiting_files", files_published: false, progress: rawProgress }), jobId);
     expect(product.status === "available" && product.value.progress).toEqual({
+      attemptId: null,
       stage: "uploading",
       startedAt: Date.parse("2026-12-12T08:00:00Z"),
       deadlineAt: Date.parse("2026-12-12T10:00:00Z"),

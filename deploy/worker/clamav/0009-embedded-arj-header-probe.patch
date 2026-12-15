@@ -1,0 +1,69 @@
+--- a/libclamav/unarj.h
++++ b/libclamav/unarj.h
+@@ -25,6 +25,12 @@
+ #define __UNARJ_H
+ 
+ #include "fmap.h"
++
++#define ARJ_FIRST_HDR_SIZE 30
++#define ARJ_COMMENT_MAX 2048
++#define ARJ_FNAME_MAX 512
++#define ARJ_HEADERSIZE_MAX (ARJ_FIRST_HDR_SIZE + 10 + ARJ_FNAME_MAX + ARJ_COMMENT_MAX)
++
+ typedef struct arj_metadata_tag {
+     char *filename;
+     uint32_t comp_size;
+--- a/libclamav/unarj.c
++++ b/libclamav/unarj.c
+@@ -43,10 +43,6 @@
+ #include "unarj.h"
+ #include "textnorm.h"
+ 
+-#define FIRST_HDR_SIZE 30
+-#define COMMENT_MAX 2048
+-#define FNAME_MAX 512
+-#define HEADERSIZE_MAX (FIRST_HDR_SIZE + 10 + FNAME_MAX + COMMENT_MAX)
+ #define MAXDICBIT 16
+ #define DDICSIZ 26624
+ #define THRESHOLD 3
+@@ -859,7 +855,7 @@
+         ret = FALSE;
+         goto done;
+     }
+-    if (header_size > HEADERSIZE_MAX) {
++    if (header_size > ARJ_HEADERSIZE_MAX) {
+         cli_dbgmsg("arj_read_header: invalid header_size: %u\n ", header_size);
+         ret = FALSE;
+         goto done;
+@@ -997,7 +993,7 @@
+         ret = CL_BREAK;
+         goto done;
+     }
+-    if (header_size > HEADERSIZE_MAX) {
++    if (header_size > ARJ_HEADERSIZE_MAX) {
+         cli_dbgmsg("arj_read_file_header: invalid header_size: %u\n ", header_size);
+         ret = CL_EFORMAT;
+         goto done;
+--- a/libclamav/scanners.c
++++ b/libclamav/scanners.c
+@@ -3420,6 +3420,20 @@
+ 
+                         case CL_TYPE_ARJSFX:
+                             if (type != CL_TYPE_ARJ && SCAN_PARSE_ARCHIVE && (DCONF_ARCH & ARCH_CONF_ARJ)) {
++                                unsigned char header_size[2];
++
++                                /* Reject impossible embedded candidates before accounting for a child map. */
++                                if ((uintmax_t)fpt->offset > ctx->fmap->len ||
++                                    ctx->fmap->len - (size_t)fpt->offset < 4 ||
++                                    fmap_readn(ctx->fmap, header_size, (size_t)fpt->offset + 2,
++                                               sizeof(header_size)) != sizeof(header_size)) {
++                                    nret = cli_xirang_incomplete(ctx, CL_EREAD);
++                                    break;
++                                }
++                                if ((uint16_t)cli_readint16(header_size) > ARJ_HEADERSIZE_MAX) {
++                                    cli_dbgmsg("scanraw: embedded ARJ header exceeds parser limit\n");
++                                    break;
++                                }
+ 
+                                 new_map = fmap_duplicate(ctx->fmap, fpt->offset, ctx->fmap->len - fpt->offset, NULL);
+                                 if (NULL == new_map) {

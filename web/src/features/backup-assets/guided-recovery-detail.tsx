@@ -1,5 +1,5 @@
-import { Copy, ExternalLink, Loader2, RefreshCw } from "lucide-react";
-import { useId, type ReactNode } from "react";
+import { ChevronRight, Copy, ExternalLink, Loader2, RefreshCw } from "lucide-react";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 
@@ -10,10 +10,11 @@ import type {
   GuidedCheckResult,
   GuidedDeliveryProgress,
   GuidedManagementInfo,
+  GuidedOperation,
   GuidedProgressStage,
   GuidedStageEvent,
 } from "@/lib/api/guided-recovery-api";
-import { cn } from "@/lib/utils";
+import { cn, formatBytes, getLocale } from "@/lib/utils";
 
 import {
   formatGuidedInstant,
@@ -33,24 +34,30 @@ function formatGuidedDuration(t: TFunction, ms: number): string {
   return t(`${P}.live.duration.seconds`, { seconds });
 }
 
-function Section({ title, note, children, className }: {
-  title: string; note?: string; children: ReactNode; className?: string;
-}) {
-  const headingId = useId();
+/** Secondary detail, closed by default so the first screen keeps only status, progress and actions. */
+function Disclosure({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section aria-labelledby={headingId} className={cn("grid min-w-0 gap-2 rounded-lg border border-border p-3", className)}>
-      <div className="grid gap-0.5">
-        <h4 id={headingId} className="text-xs font-semibold">{title}</h4>
-        {note !== undefined ? <p className="text-xs text-muted-foreground">{note}</p> : null}
-      </div>
-      {children}
-    </section>
+    <details className="group min-w-0 rounded-lg border border-border">
+      <summary
+        className={cn(
+          "flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-lg px-3 text-xs font-semibold lg:min-h-8",
+          "hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden",
+        )}
+      >
+        <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground group-open:rotate-90 !transition-none" />
+        {title}
+      </summary>
+      <div className="grid min-w-0 gap-3 px-3 pb-3">{children}</div>
+    </details>
   );
 }
 
-const DL = "grid min-w-0 gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-y-1.5";
+/** Label/value list layout shared by the facts and the detail sections. */
+export const GUIDED_DL = "grid min-w-0 gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-y-1.5";
 
-function Row({ label, hint, children, mono = false }: { label: string; hint?: string; children: ReactNode; mono?: boolean }) {
+function Row({ label, hint, children, mono = false }: {
+  label: string; hint?: string; children: ReactNode; mono?: boolean;
+}) {
   return (
     <>
       <dt className="text-muted-foreground">{label}</dt>
@@ -62,27 +69,46 @@ function Row({ label, hint, children, mono = false }: { label: string; hint?: st
   );
 }
 
-export interface GuidedTimingSectionProps {
+/** Elapsed time while running; the total to the recorded finish (or a lower bound) once stopped. */
+export function GuidedElapsedRow({ timing }: { timing: GuidedTiming }) {
+  const { t } = useTranslation();
+  if (timing.elapsedMs === null) return null;
+  return (
+    <Row label={t(timing.elapsedKind === "running" ? `${P}.timing.elapsed` : `${P}.timing.total`)} mono>
+      {timing.elapsedKind === "observed"
+        ? t(`${P}.timing.observed`, { duration: formatGuidedDuration(t, timing.elapsedMs) })
+        : formatGuidedDuration(t, timing.elapsedMs)}
+    </Row>
+  );
+}
+
+export interface GuidedDetailsProps {
   timing: GuidedTiming;
   progress: GuidedDeliveryProgress | null;
   finishedAt: number | null;
-  /** The stage in progress or stopped in, for its entry time. */
+  /** While running, the stage in progress with its entry time; once stopped, only a stopping stage worth showing. */
   stage: GuidedProgressStage | null;
   stageSince: number | null;
+  /** The reported operation, already checked against the stage. */
+  operation: GuidedOperation | null;
+  /** A fresh read of a running job: the values describe now rather than the last observation. */
+  current: boolean;
   /** Browser time of the last successful read. */
   observedAt: number | null;
   /** Best estimate of the server's current time. */
   now: number;
   terminal: boolean;
+  log: GuidedActivityLogProps;
 }
 
 /**
- * Four separate clocks, never merged: worker heartbeat (alive), data progress (moved), stage entry (where),
- * and this page's last read (how fresh the view is). Missing ones are said to be unreported, never guessed.
+ * Diagnostics and the execution record, closed by default. Heartbeat (alive), data progress (moved) and stage
+ * entry (where) stay separate clocks; missing ones are said to be unreported, never guessed. Cumulative
+ * verification reads are not shown: they exceed the item size and are not progress.
  */
-export function GuidedTimingSection({
-  timing, progress, finishedAt, stage, stageSince, observedAt, now, terminal,
-}: GuidedTimingSectionProps) {
+export function GuidedDetails({
+  timing, progress, finishedAt, stage, stageSince, operation, current, observedAt, now, terminal, log,
+}: GuidedDetailsProps) {
   const { t } = useTranslation();
   const at = (epoch: number) => formatGuidedInstant(epoch, now);
   // While running, the age of a liveness or progress clock is the useful part.
@@ -90,28 +116,54 @@ export function GuidedTimingSection({
     ? at(epoch)
     : t(`${P}.timing.ago`, { time: at(epoch), ago: formatGuidedDuration(t, Math.max(0, now - epoch)) }));
   const deadlineAt = progress?.deadlineAt ?? null;
+  const number = new Intl.NumberFormat(getLocale());
 
   return (
-    <Section title={t(`${P}.timing.title`)} note={t(`${P}.timing.note`)}>
-      <dl className={DL}>
+    <Disclosure title={t(`${P}.details.title`)}>
+      <dl className={GUIDED_DL}>
+        {stage !== null && terminal ? (
+          <Row label={t(`${P}.timing.stopped`)}>{t(`${P}.live.stages.${stage}`)}</Row>
+        ) : stage !== null ? (
+          <Row label={t(`${P}.timing.stageSince`)}>
+            {stageSince !== null
+              ? t(`${P}.timing.stageSinceValue`, { stage: t(`${P}.live.stages.${stage}`), time: at(stageSince) })
+              : t(`${P}.live.stages.${stage}`)}
+          </Row>
+        ) : null}
+        {operation !== null ? (
+          <Row label={t(current ? `${P}.live.operation` : `${P}.live.lastOperation`)}>
+            {t(`${P}.live.operations.${operation}`)}
+          </Row>
+        ) : null}
+        {progress?.bytesPerSecond != null && progress.stage === "uploading" ? (
+          <Row label={t(current ? `${P}.live.rate` : `${P}.live.lastRate`)} mono>
+            {t(`${P}.live.rateValue`, { rate: formatBytes(progress.bytesPerSecond) })}
+          </Row>
+        ) : null}
+        {progress?.checks != null && (progress.stage === "checking" || stage === "checking") ? (
+          <Row label={t(`${P}.live.checks`)} mono>{number.format(progress.checks)}</Row>
+        ) : null}
+        {progress?.sshConnectMs != null ? (
+          <Row label={t(`${P}.live.ssh`)} mono>
+            {t(`${P}.live.sshValue`, { ms: number.format(progress.sshConnectMs) })}
+          </Row>
+        ) : null}
+        {progress !== null ? (
+          <>
+            <Row label={t(`${P}.timing.heartbeat`)}>
+              {progress.heartbeatAt !== null ? aged(progress.heartbeatAt) : t(`${P}.timing.notReported`)}
+            </Row>
+            <Row label={t(`${P}.timing.dataProgress`)}>{aged(progress.updatedAt)}</Row>
+          </>
+        ) : null}
         <Row label={t(`${P}.timing.accepted`)} mono>{at(timing.acceptedAt)}</Row>
         {terminal ? (
           <Row label={t(`${P}.timing.finished`)} mono={finishedAt !== null}>
             {finishedAt !== null ? at(finishedAt) : t(`${P}.timing.finishedUnknown`)}
           </Row>
         ) : null}
-        {timing.elapsedMs !== null ? (
-          <Row
-            label={t(timing.elapsedKind === "running" ? `${P}.timing.elapsed` : `${P}.timing.total`)}
-            hint={timing.elapsedKind === "observed" ? t(`${P}.timing.observedHint`) : undefined}
-            mono
-          >
-            {timing.elapsedKind === "observed"
-              ? t(`${P}.timing.observed`, { duration: formatGuidedDuration(t, timing.elapsedMs) })
-              : formatGuidedDuration(t, timing.elapsedMs)}
-          </Row>
-        ) : null}
-        {deadlineAt !== null ? (
+        {/* Once stopped, the limit matters only when the job ran past it. */}
+        {deadlineAt !== null && (!terminal || timing.overrunMs !== null) ? (
           <Row
             label={t(`${P}.timing.timeLimit`)}
             hint={timing.overrunMs !== null
@@ -127,51 +179,39 @@ export function GuidedTimingSection({
                 })}
           </Row>
         ) : null}
-        {progress !== null ? (
-          <>
-            <Row label={t(`${P}.timing.heartbeat`)} hint={t(`${P}.timing.heartbeatHint`)}>
-              {progress.heartbeatAt !== null ? aged(progress.heartbeatAt) : t(`${P}.timing.notReported`)}
-            </Row>
-            <Row label={t(`${P}.timing.dataProgress`)} hint={t(`${P}.timing.dataProgressHint`)}>
-              {aged(progress.updatedAt)}
-            </Row>
-            {stage !== null ? (
-              <Row label={t(`${P}.timing.stageSince`)}>
-                {stageSince !== null
-                  ? t(`${P}.timing.stageSinceValue`, { stage: t(`${P}.live.stages.${stage}`), time: at(stageSince) })
-                  : t(`${P}.timing.notReported`)}
-              </Row>
-            ) : null}
-          </>
-        ) : null}
         {observedAt !== null ? (
-          <Row label={t(`${P}.timing.refreshed`)} hint={t(`${P}.timing.refreshedHint`)} mono>
-            {formatGuidedInstant(observedAt, observedAt)}
-          </Row>
+          <Row label={t(`${P}.timing.refreshed`)} mono>{formatGuidedInstant(observedAt, observedAt)}</Row>
         ) : null}
       </dl>
-    </Section>
+      <GuidedActivityLog {...log} />
+    </Disclosure>
   );
 }
 
 export interface GuidedActivityLogProps {
   acceptedAt: number;
   events: readonly GuidedStageEvent[];
-  /** Present only once the server recorded the finish; the outcome text is the confirmed summary. */
-  finished: { at: number; summary: string } | null;
+  /** Present only once the server recorded the finish; `outcome` is the original result, never a later check. */
+  finished: { at: number; outcome: string } | null;
+  /** The latest readiness check, listed at its own time after the original finish. */
+  check: GuidedCheckResult | null;
   now: number;
 }
 
 /** What the server recorded, oldest first. Nothing is filled in for an older restore without stage events. */
-export function GuidedActivityLog({ acceptedAt, events, finished, now }: GuidedActivityLogProps) {
+function GuidedActivityLog({ acceptedAt, events, finished, check, now }: GuidedActivityLogProps) {
   const { t } = useTranslation();
   const entries = [
     { at: acceptedAt, label: t(`${P}.log.accepted`) },
     ...events.map((event) => ({ at: event.at, label: t(`${P}.live.stages.${event.stage}`) })),
-    ...(finished !== null ? [{ at: finished.at, label: t(`${P}.log.finished`, { summary: finished.summary }) }] : []),
+    ...(finished !== null ? [{ at: finished.at, label: t(`${P}.log.finished`, { outcome: finished.outcome }) }] : []),
+    ...(check !== null
+      ? [{ at: check.checkedAt, label: t(`${P}.log.recheck`, { status: t(`${P}.recheck.status.${check.status}`) }) }]
+      : []),
   ];
   return (
-    <Section title={t(`${P}.log.title`)}>
+    <div className="grid gap-1">
+      <h4 className="text-xs font-semibold">{t(`${P}.log.title`)}</h4>
       <ol className="grid gap-1 text-xs">
         {entries.map((entry, index) => (
           <li key={index} className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3">
@@ -182,36 +222,31 @@ export function GuidedActivityLog({ acceptedAt, events, finished, now }: GuidedA
           </li>
         ))}
       </ol>
-      {events.length === 0 ? <p className="text-xs text-muted-foreground">{t(`${P}.log.empty`)}</p> : null}
-    </Section>
+    </div>
   );
 }
 
-export interface GuidedRecheckSectionProps {
+export interface GuidedRecheckProps {
   /** Offered only for a finished restore with delivered files and an exact start receipt. */
   available: boolean;
-  lastCheck: GuidedCheckResult | null;
+  /** The newest readiness check known to this page. */
+  latest: GuidedCheckResult | null;
   recheck: GuidedRecheckState;
   onRecheck: () => void;
   now: number;
 }
 
-export function GuidedRecheckSection({ available, lastCheck, recheck, onRecheck, now }: GuidedRecheckSectionProps) {
+export function GuidedRecheck({ available, latest, recheck, onRecheck, now }: GuidedRecheckProps) {
   const { t } = useTranslation();
   const sending = recheck.status === "sending";
-  const describe = (result: GuidedCheckResult) => ({
-    status: t(`${P}.recheck.status.${result.status}`), time: formatGuidedInstant(result.checkedAt, now),
-  });
-  // The answer to this page's request is newest; a persisted result from the same check reads the same.
-  const answered = recheck.status === "done" ? recheck.result : null;
-  const persisted = lastCheck !== null && (answered === null || lastCheck.checkedAt > answered.checkedAt) ? lastCheck : null;
   return (
-    <Section title={t(`${P}.recheck.title`)} note={t(`${P}.recheck.hint`)}>
-      {answered !== null ? (
-        <p role="status" className="text-sm">{t(`${P}.recheck.result`, describe(answered))}</p>
-      ) : null}
-      {persisted !== null ? (
-        <p className="text-xs text-muted-foreground">{t(`${P}.recheck.last`, describe(persisted))}</p>
+    <div className="grid min-w-0 gap-2">
+      {latest !== null ? (
+        <p role={recheck.status === "done" ? "status" : undefined} className="text-sm">
+          {t(`${P}.recheck.last`, {
+            status: t(`${P}.recheck.status.${latest.status}`), time: formatGuidedInstant(latest.checkedAt, now),
+          })}
+        </p>
       ) : null}
       {recheck.status !== "idle" && recheck.status !== "sending" && recheck.status !== "done" ? (
         <InlineAlert tone={recheck.status === "unconfirmed" || recheck.status === "rate_limited" ? "warning" : "info"}>
@@ -238,8 +273,40 @@ export function GuidedRecheckSection({ available, lastCheck, recheck, onRecheck,
           </Button>
         </div>
       ) : null}
-    </Section>
+    </div>
   );
+}
+
+export interface GuidedAccessRowsProps {
+  info: GuidedManagementInfo;
+  /** The node's registered address, validated before any link is built from it; null when not read. */
+  nodeHost: string | null;
+  /** The app is confirmed ready now. */
+  ready: boolean;
+}
+
+/** One description-list row per known web port of the started app: a link only once it is confirmed ready. */
+export function GuidedAccessRows({ info, nodeHost, ready }: GuidedAccessRowsProps) {
+  const { t } = useTranslation();
+  return info.services.flatMap((service) => service.ports.flatMap((port) => {
+    const access = guidedAppAccess(service.image, port, nodeHost, ready);
+    if (access === null) return [];
+    return [(
+      <Row key={`${service.containerId}-${port.hostPort}-${port.containerPort}`} label={t(`${P}.manage.open`)}>
+        {access.kind === "link" ? (
+          <a
+            href={access.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-mono text-info underline underline-offset-2 [overflow-wrap:anywhere]"
+          >
+            {access.url}
+            <ExternalLink aria-hidden className="size-3.5 shrink-0" />
+          </a>
+        ) : t(`${P}.manage.access.${access.kind}`, { port: access.port })}
+      </Row>
+    )];
+  }));
 }
 
 const LOOPBACK = /^(?:127\.|::1$)/;
@@ -283,23 +350,16 @@ export interface GuidedManagementSectionProps {
   folder: string;
   /** The delivered folder's absolute path when the restore was planned by path. */
   absoluteFolder: string | null;
-  /** The node's registered address, validated before any link is built from it; null when not read. */
-  nodeHost: string | null;
-  /** The app is confirmed ready by the newest check or a succeeded delivery. */
-  ready: boolean;
 }
 
-/** Management detail recorded by the start, with copyable commands; nothing here acts on the target. */
-export function GuidedManagementSection({
-  jobId, info, folder, absoluteFolder, nodeHost, ready,
-}: GuidedManagementSectionProps) {
+/** Management detail recorded by the start, with copyable commands, closed by default; nothing here acts on the target. */
+export function GuidedManagementSection({ jobId, info, folder, absoluteFolder }: GuidedManagementSectionProps) {
   const { t } = useTranslation();
   const commands = guidedManagementCommands(jobId, info, absoluteFolder);
   return (
-    <Section title={t(`${P}.manage.title`)} note={t(`${P}.manage.note`)}>
+    <Disclosure title={t(`${P}.manage.title`)}>
       {commands !== null ? (
         <div className="grid gap-2">
-          <h5 className="text-xs font-medium">{t(`${P}.manage.commands`)}</h5>
           <p className="text-xs text-muted-foreground">
             {info.management === "compose"
               ? t(absoluteFolder !== null ? `${P}.manage.commandsComposePath` : `${P}.manage.commandsCompose`, {
@@ -314,7 +374,7 @@ export function GuidedManagementSection({
           </ul>
         </div>
       ) : null}
-      <dl className={DL}>
+      <dl className={GUIDED_DL}>
         {info.management !== null ? (
           <Row label={t(`${P}.manage.method`)}>{t(`${P}.manage.methods.${info.management}`)}</Row>
         ) : null}
@@ -329,7 +389,7 @@ export function GuidedManagementSection({
             {info.services.map((service) => (
               <li key={service.containerId} className="grid min-w-0 gap-1 rounded-md bg-muted/40 p-2">
                 <span className="font-mono text-xs font-medium [overflow-wrap:anywhere]">{service.name}</span>
-                <dl className={DL}>
+                <dl className={GUIDED_DL}>
                   <Row label={t(`${P}.manage.container`)} mono>
                     <span title={service.containerId} className="select-all">{service.containerId.slice(0, 12)}</span>
                   </Row>
@@ -355,29 +415,6 @@ export function GuidedManagementSection({
                       </span>
                     )}
                   </Row>
-                  {service.ports.map((port) => {
-                    const access = guidedAppAccess(service.image, port, nodeHost, ready);
-                    if (access === null) return null;
-                    return (
-                      <Row
-                        key={`access-${port.hostPort}-${port.containerPort}`}
-                        label={t(`${P}.manage.open`)}
-                        hint={access.kind === "link" ? t(`${P}.manage.openHint`) : undefined}
-                      >
-                        {access.kind === "link" ? (
-                          <a
-                            href={access.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 font-mono text-info underline underline-offset-2 [overflow-wrap:anywhere]"
-                          >
-                            {access.url}
-                            <ExternalLink aria-hidden className="size-3.5 shrink-0" />
-                          </a>
-                        ) : t(`${P}.manage.access.${access.kind}`, { port: access.port })}
-                      </Row>
-                    );
-                  })}
                   {service.restart !== null ? (
                     <Row label={t(`${P}.manage.restart`)} mono>{service.restart}</Row>
                   ) : null}
@@ -398,6 +435,6 @@ export function GuidedManagementSection({
           </ul>
         </div>
       ) : null}
-    </Section>
+    </Disclosure>
   );
 }
