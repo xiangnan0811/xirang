@@ -520,6 +520,9 @@ func validateRequiredPostgresWorkflow(workflow ciWorkflow) error {
 		}
 	}
 	guard := aggregate.Steps[0]
+	if guard.WorkingDirectory != "." {
+		return fmt.Errorf("aggregate guard must run at the workspace root before checkout")
+	}
 	if !maps.Equal(guard.Env, map[string]string{
 		"CLASSIFY_RESULT": "${{ needs.classify.result }}", "SHARD_1_RESULT": "${{ needs.postgres-shard-1.result }}",
 		"SHARD_2_RESULT": "${{ needs.postgres-shard-2.result }}", "SHARD_3_RESULT": "${{ needs.postgres-shard-3.result }}",
@@ -595,6 +598,7 @@ func TestRequiredPostgresWorkflowRejectsBypasses(t *testing.T) {
 		{"aggregate-skipped-on-failure", "postgres-migration", func(j *ciWorkflowJob) { j.If = requiredPostgresSourceGate }},
 		{"aggregate-missing-shard", "postgres-migration", func(j *ciWorkflowJob) { j.Needs = j.Needs[:3] }},
 		{"aggregate-guard-skipped", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[0].If = "" }},
+		{"aggregate-guard-before-checkout", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[0].WorkingDirectory = "" }},
 		{"aggregate-wrong-attempt", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[3].With["pattern"] = "required-postgres-*" }},
 		{"aggregate-merged-folders", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[3].With["merge-multiple"] = "true" }},
 		{"aggregate-skipped-verifier", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[4].If = "false" }},
@@ -632,12 +636,18 @@ func TestCIShardAggregateRejectsUnsuccessfulPrerequisites(t *testing.T) {
 	if err := validateRequiredPostgresWorkflow(workflow); err != nil {
 		t.Fatal(err)
 	}
-	guard := workflow.Jobs["postgres-migration"].Steps[0].Run
+	guard := workflow.Jobs["postgres-migration"].Steps[0]
+	workspace := t.TempDir() // The runner has not checked out backend/ yet.
+	guardCommand := func() *exec.Cmd {
+		cmd := exec.Command("bash", "-c", guard.Run)
+		cmd.Dir = filepath.Join(workspace, guard.WorkingDirectory)
+		return cmd
+	}
 	keys := []string{"CLASSIFY_RESULT", "SHARD_1_RESULT", "SHARD_2_RESULT", "SHARD_3_RESULT"}
 	for _, key := range keys {
 		for _, result := range []string{"failure", "cancelled", "skipped", ""} {
 			t.Run(key+"/"+result, func(t *testing.T) {
-				cmd := exec.Command("bash", "-c", guard)
+				cmd := guardCommand()
 				for _, k := range keys {
 					value := "success"
 					if k == key {
@@ -652,7 +662,7 @@ func TestCIShardAggregateRejectsUnsuccessfulPrerequisites(t *testing.T) {
 			})
 		}
 	}
-	cmd := exec.Command("bash", "-c", guard)
+	cmd := guardCommand()
 	for _, key := range keys {
 		cmd.Env = append(cmd.Env, key+"=success")
 	}

@@ -539,7 +539,8 @@ typecheck 前执行，也可在 `web/` 单独运行 `npm run check:i18n`。它�
 
 每个分片在成功或失败时都尝试上传逐组 JSON 事件、脱敏 stderr 及摘要，产物名包含 run ID、
 attempt 和分片号。完整源码路径上的 `PostgreSQL Migration Parity` 等待三个分片结束，
-逐一要求成功。上游失败、取消或意外跳过不能让汇总作业按默认依赖规则跳过并放行。
+在检出源码前从工作区根目录逐一核对上游结果，此时 `backend/` 尚不存在。
+上游失败、取消或意外跳过均阻断汇总。确认全部成功后才检出同一 SHA 并进入 `backend/` 验证产物。
 汇总使用同一入口的 `--merge-dir`，按当前 checkout 核对仓库、SHA、run、attempt、库存摘要、
 分片归属、选择器和文件摘要，逐组重放事件并核对摘要。只有完整且无重复的结果才上传原名
 `required-postgres-evidence`，沿用原有全局编号及每组三文件的扁平归档格式。

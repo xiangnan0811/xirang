@@ -301,6 +301,7 @@ jobs:
     steps:
       - name: Require successful PostgreSQL shards
         if: ${{ always() }}
+        working-directory: .
         env:
           CLASSIFY_RESULT: ${{ needs.classify.result }}
           SHARD_1_RESULT: ${{ needs.postgres-shard-1.result }}
