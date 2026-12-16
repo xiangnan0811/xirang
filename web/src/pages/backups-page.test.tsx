@@ -843,7 +843,25 @@ describe("BackupsPage", () => {
       ],
       nextCursor: null,
     });
-    listBackupFileSourceNodesMock.mockResolvedValue({
+    // The node control renders disabled with no node options until the source list arrives; hold that response
+    // so the test selects only after it settles. The ES2022 lib configured for web/ has no Promise.withResolvers.
+    let resolveSourceNodes!: (value: unknown) => void;
+    listBackupFileSourceNodesMock.mockReturnValue(new Promise((resolve) => { resolveSourceNodes = resolve; }));
+    const exportJobId = "d".repeat(32);
+    const user = userEvent.setup();
+    renderBackups([
+      "/app/backups/overview",
+      `/app/backups/data?repositoryId=${repository.id}&exportJobId=${exportJobId}`,
+    ], 1);
+
+    // The open export dialog hides the page from the accessibility tree, so locate the native control directly.
+    const nodeSelect = await waitFor(() => {
+      const element = document.querySelector('select[aria-label="节点"]');
+      expect(element).toBeInstanceOf(HTMLSelectElement);
+      return element as HTMLSelectElement;
+    });
+    expect(nodeSelect).toBeDisabled();
+    resolveSourceNodes({
       status: "available",
       value: {
         items: [
@@ -853,26 +871,22 @@ describe("BackupsPage", () => {
         nextCursor: null,
       },
     });
-    const exportJobId = "d".repeat(32);
-    renderBackups([
-      "/app/backups/overview",
-      `/app/backups/data?repositoryId=${repository.id}&exportJobId=${exportJobId}`,
-    ], 1);
-
-    const nodeSelect = await waitFor(() => {
-      const element = document.querySelector('select[aria-label="节点"]');
-      expect(element).toBeInstanceOf(HTMLSelectElement);
-      return element as HTMLSelectElement;
+    await waitFor(() => {
+      expect(nodeSelect).toBeEnabled();
+      expect(Array.from(nodeSelect.options, (option) => option.value)).toContain("8");
     });
-    fireEvent.change(nodeSelect, { target: { value: "8" } });
+    expect(within(nodeSelect).getByRole("option", { name: /^节点 B/, hidden: true })).toHaveValue("8");
+    expect(await screen.findByRole("button", { name: "Synthetic push export" })).toBeInTheDocument();
 
-    await waitFor(() => expect(screen.getByTestId("backups-location")).toHaveTextContent(
+    await user.selectOptions(nodeSelect, "8");
+
+    await waitFor(() => expect(screen.getByTestId("backups-location").textContent).toBe(
       "/app/backups/data?nodeId=8",
     ));
-    expect(screen.getByTestId("backups-location")).not.toHaveTextContent("exportJobId");
+    expect(screen.queryByRole("button", { name: "Synthetic push export", hidden: true })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("backups-history-back"));
-    await waitFor(() => expect(screen.getByTestId("backups-location")).toHaveTextContent("/app/backups/overview"));
+    await waitFor(() => expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/overview"));
   });
 
   it("hydrates an omitted data layout from the bounded browser preference", async () => {
