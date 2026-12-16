@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 
+import ci_attempt
+
 from . import capture, context, snapshot, source, store
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +55,8 @@ def policy(stage, kind):
         rules.update(origin=('repository-id', 'run-id', 'attempt', 'head', 'branch'),
                      producer='unique-successful-upload-window', digest='sha256')
     if stage in ('verify', 'finalize'):
+        rules.update(completion_gate='authenticated-workflow-execution-and-effective-check',
+                     protection='historical-four-or-gate-transition-four-or-five')
         if kind == 'source':
             rules.update(jobs=(sorted(source.JOB_NAMES), sorted(source.JOB_NAMES | {'Scanner Definitions'}),
                                sorted(source.JOB_NAMES | {'Scanner Definitions'} | source.SHARD_NAMES),
@@ -72,7 +76,8 @@ def policy(stage, kind):
 def identity(stage, kind, verifier, *, binary_sha256=None):
     paths = [ROOT / 'scripts/ci_evidence/__init__.py', ROOT / 'scripts/ci_evidence/context.py',
              ROOT / 'scripts/ci_evidence/store.py', ROOT / 'scripts/ci_evidence/cli.py',
-             ROOT / 'scripts/ci_evidence/capture.py']
+             ROOT / 'scripts/ci_evidence/capture.py', ROOT / 'scripts/ci_attempt.py',
+             ROOT / 'scripts/ci-complete.py']
     if stage != 'finalize':
         paths.extend((ROOT / 'scripts/ci_evidence' / (kind + '.py'), ROOT / 'scripts/classify-ci-event.py'))
         if kind == 'snapshot':
@@ -102,7 +107,8 @@ def identity(stage, kind, verifier, *, binary_sha256=None):
 
 
 def adoption_identity(kind, verifier):
-    names = ['scripts/ci-evidence.py', 'scripts/classify-ci-event.py', 'scripts/verify-release-ci.mjs',
+    names = ['scripts/ci-evidence.py', 'scripts/classify-ci-event.py', 'scripts/ci_attempt.py',
+             'scripts/ci-complete.py', 'scripts/verify-release-ci.mjs',
              'scripts/required-postgres-tests.json', '.github/workflows/ci.yml', '.github/workflows/pr-metadata.yml']
     names += ['scripts/ci_evidence/' + name + '.py' for name in
               ('__init__', 'context', 'store', 'capture', 'source', 'snapshot', 'cli')]
@@ -321,7 +327,42 @@ def predecessor_result(obj, *, allow_stale=False):
                 raise IncompleteError('predecessor capture stale')
     if len(deps) != 4 or summary.get('state') != 'complete':
         raise IncompleteError('predecessor incomplete')
-    return snapshot.verify_snapshot(previous, case / summary['observation'], classifier())
+    result = snapshot.verify_snapshot(previous, case / summary['observation'], classifier())
+    gate = result.get('gate')
+    if gate is not None:
+        authority = context.strict_json((case / summary['authority_path']).read_bytes())
+        try:
+            for index, role in enumerate(('source', 'metadata')):
+                pages = authority['job_pages'][index]['pages']
+                jobs = [job for page in pages for job in page['jobs'] if job['name'] == ci_attempt.GATE]
+                if not jobs:
+                    if role + '_job_id' in gate:
+                        raise store.IntegrityError('predecessor gate disappeared')
+                    continue
+                if len(jobs) != 1:
+                    raise store.IntegrityError('predecessor gate ambiguous')
+                job = jobs[0]
+                check_url = 'https://api.github.com/repos/' + previous['repository'] + '/check-runs/'
+                check_id = job['check_run_url'].removeprefix(check_url)
+                if (not job['check_run_url'].startswith(check_url) or not check_id.isdigit() or
+                        int(check_id) <= 0 or type(job['id']) is not int or job['id'] <= 0):
+                    raise store.IntegrityError('invalid predecessor gate identity')
+                check_id = int(check_id)
+                checks = [check for check in authority['checks'] if check['id'] == check_id]
+                if (len(checks) != 1 or checks[0]['name'] != ci_attempt.GATE or
+                        checks[0]['head_sha'] != previous['source']['head_sha'] or
+                        checks[0]['app']['id'] != 15368 or
+                        checks[0]['check_suite']['id'] != authority['runs'][index]['check_suite_id'] or
+                        checks[0]['status'] != job['status'] or checks[0]['conclusion'] != job['conclusion']):
+                    raise store.IntegrityError('invalid predecessor gate check')
+                for suffix, value in (('_job_id', job['id']), ('_check_id', check_id)):
+                    key = role + suffix
+                    if key in gate and gate[key] != value:
+                        raise store.IntegrityError('predecessor gate identity conflict')
+                    gate[key] = value
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise store.IntegrityError('invalid predecessor gate authority') from exc
+    return result
 
 
 def verify_observation(case, obj, summary, verifier, *, closure_cache=None, allow_stale_predecessor=False):
@@ -532,7 +573,15 @@ def load_refresh_baseline(obj, case, request, *, verifier):
         head = obj['source']['head_sha']
         checks = paged(prefix + 'commits/' + head + '/check-runs?filter=latest&per_page=100', 'check_runs')
         runs = paged(prefix + 'actions/runs?event=pull_request&head_sha=' + head + '&per_page=100', 'workflow_runs')
-        names = (*snapshot.NAMES, 'PR Title')
+        workflow_path = baseline_obs / 'workflow.yml'
+        if workflow_path.relative_to(ROOT).as_posix() not in receipts['capture']['inputs']:
+            raise store.IntegrityError('baseline workflow not bound to capture')
+        workflow = workflow_path.read_bytes()
+        blob = hashlib.sha1(b'blob ' + str(len(workflow)).encode('ascii') + b'\0' + workflow).hexdigest()
+        if blob != baseline_obj['workflow_blob']:
+            raise store.IntegrityError('baseline workflow identity mismatch')
+        ci_names = (*snapshot.NAMES, ci_attempt.GATE) if ci_attempt.has_gate(workflow) else snapshot.NAMES
+        names = (*ci_names, 'PR Title')
         if any(item.get('name') in names and (item.get('app') or {}).get('id') != 15368 for item in checks):
             raise store.IntegrityError('unexpected baseline check app')
         baseline_checks = {}
@@ -591,6 +640,8 @@ def load_refresh_baseline(obj, case, request, *, verifier):
                 raise store.IntegrityError('baseline job mismatch')
             if run is not None and run['id'] == base_spec['run_id']:
                 source.validate_run_jobs(baseline_obj, run, jobs)
+                if ci_attempt.has_gate(workflow):
+                    ci_attempt.validate_source(workflow, run, jobs)
                 saved = baseline_obs / 'jobs.json'
                 saved_record_path = baseline_obs / 'record.json'
                 if (saved.relative_to(ROOT).as_posix() not in bound or
@@ -602,7 +653,7 @@ def load_refresh_baseline(obj, case, request, *, verifier):
                 project = lambda items: sorted((tuple(item.get(field) for field in fields) for item in items), key=lambda item: item[0])
                 if project(saved_jobs) != project(jobs):
                     raise store.IntegrityError('baseline captured jobs differ')
-            for name in (snapshot.NAMES if run['id'] == base_spec['run_id'] else ('PR Title',)):
+            for name in (ci_names if run['id'] == base_spec['run_id'] else ('PR Title',)):
                 matched = [job for job in jobs if job['name'] == name]
                 check = baseline_checks[name]
                 if (len(matched) != 1 or matched[0]['status'] != 'completed' or matched[0]['conclusion'] != 'success' or
@@ -671,7 +722,7 @@ def command_status(args):
                                     missing=[name for name in STAGES if name not in deps], observed_at=observed_at), origin)
 
 
-def refresh(obj, case, summary, *, client=None, observation=None):
+def refresh(obj, case, summary, *, client=None, observation=None, evidence=None):
     """Read current run, source record, checks and protection without writing."""
     import http.client
     import re
@@ -703,12 +754,8 @@ def refresh(obj, case, summary, *, client=None, observation=None):
             prefix = '/repos/' + obj['repository'] + '/'
             branch = obj['pr']['base_ref'] if obj['pr'] else obj['source']['branch']
             protection, _ = client.json('GET', prefix + 'branches/' + quote(branch, safe='') + '/protection')
-            required = protection['required_status_checks']
-            expected = {(name, 15368) for name in (*snapshot.NAMES, 'PR Title')}
-            if (required['strict'] is not True or protection['enforce_admins']['enabled'] is not True or
-                    len(required['checks']) != 4 or
-                    {(check['context'], check['app_id']) for check in required['checks']} != expected):
-                return 'blocked', False
+            if evidence is not None and obj['kind'] == 'snapshot' and protection != evidence.get('protection'):
+                raise context.StaleError('branch protection changed')
             if obj['pr'] is None:
                 branch_obj, _ = client.json('GET', prefix + 'branches/' + quote(branch, safe=''))
                 if branch_obj['commit']['sha'] != obj['source']['checkout_sha']:
@@ -776,7 +823,17 @@ def refresh(obj, case, summary, *, client=None, observation=None):
             source.validate_run_jobs(obj, source_run, source_jobs)
             source_artifact, _, source_record, source_workflow = record_for(source_run, source_jobs, details=True)
             source_id = source_artifact['id']
+            gate_required = source.protection_gate(source_workflow, protection)
+            gate_present = ci_attempt.has_gate(source_workflow)
+            if evidence is not None and gate_present:
+                if obj['kind'] == 'snapshot' and evidence.get('completion_gate_required') is not gate_required:
+                    raise context.StaleError('completion gate enforcement changed')
+                evidence['completion_gate_required'] = gate_required
+                evidence['protection'] = protection
+            ci_names = (*snapshot.NAMES, ci_attempt.GATE) if gate_present else snapshot.NAMES
             source.validate_workflow_jobs(source_workflow, source_jobs)
+            if gate_present:
+                ci_attempt.validate_source(source_workflow, source_run, source_jobs)
             source.validate_source_record(obj, source_record, classifier())
             saved_observation = case / summary['observation']
             if obj['kind'] == 'source':
@@ -809,7 +866,7 @@ def refresh(obj, case, summary, *, client=None, observation=None):
                 return check_id
 
             source_checks = {}
-            for name in snapshot.NAMES:
+            for name in ci_names:
                 matches = [job for job in source_jobs if job['name'] == name]
                 if len(matches) != 1:
                     raise store.IntegrityError('required source job missing')
@@ -821,7 +878,7 @@ def refresh(obj, case, summary, *, client=None, observation=None):
             # The head listing may contain the same names in several legitimate suites.
             current = listing(prefix + 'commits/' + obj['source']['head_sha'] + '/check-runs?filter=latest&per_page=100', 'check_runs')
             selected = {}
-            names = snapshot.NAMES if obj['pr'] is None else (*snapshot.NAMES, 'PR Title')
+            names = ci_names if obj['pr'] is None else (*ci_names, 'PR Title')
             if obj['kind'] == 'snapshot':
                 def declared_check(run, jobs, name, expected_id=None):
                     matching_jobs = [job for job in jobs if job['name'] == name]
@@ -837,11 +894,11 @@ def refresh(obj, case, summary, *, client=None, observation=None):
                         raise store.IntegrityError('declared required check missing or ambiguous')
                     return matches[0]
 
-                for name in snapshot.NAMES:
+                for name in ci_names:
                     declared_check(source_run, source_jobs, name, source_checks[name])
                 metadata_jobs = jobs_for(runs[1])
                 title_jobs = jobs_for(runs[2])
-                for name in snapshot.NAMES:
+                for name in ci_names:
                     selected[name] = declared_check(runs[1], metadata_jobs, name)
                 selected['PR Title'] = declared_check(runs[2], title_jobs, 'PR Title')
             else:
@@ -851,7 +908,7 @@ def refresh(obj, case, summary, *, client=None, observation=None):
                         raise store.IntegrityError('current required check missing or ambiguous')
                     selected[name] = matches[0]
             if obj['pr'] is None:
-                for name in snapshot.NAMES:
+                for name in ci_names:
                     if selected[name]['id'] != source_checks[name]:
                         raise context.StaleError('current source check changed')
                     if (selected[name].get('check_suite') or {}).get('id') != source_run['check_suite_id']:
@@ -880,16 +937,18 @@ def refresh(obj, case, summary, *, client=None, observation=None):
                     raise store.IntegrityError('required job missing')
                 check_job(matches[0], candidate, name, check['id'])
                 associated[name] = (candidate, candidate_jobs)
-            ci_runs = {associated[name][0]['id'] for name in snapshot.NAMES}
+            ci_runs = {associated[name][0]['id'] for name in ci_names}
             if len(ci_runs) != 1:
                 raise store.IntegrityError('required checks have different source runs')
             current_run, current_jobs = associated[snapshot.NAMES[0]]
             if current_run['id'] == source_run['id']:
-                if any(selected[name]['id'] != source_checks[name] for name in snapshot.NAMES):
+                if any(selected[name]['id'] != source_checks[name] for name in ci_names):
                     raise context.StaleError('required source check changed')
             else:
                 _, _, current_record, current_workflow = record_for(current_run, current_jobs, details=True)
                 source.validate_metadata_scanner(current_workflow, current_jobs)
+                if gate_present:
+                    ci_attempt.validate_metadata(current_run, current_jobs)
                 gates = snapshot.inventory(current_workflow)
                 for name in snapshot.NAMES:
                     job = next(job for job in current_jobs if job['name'] == name)
@@ -932,7 +991,9 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
 
     prefix = '/repos/' + obj['repository'] + '/'
     head = obj['source']['head_sha']
-    names = (*snapshot.NAMES, 'PR Title')
+    ci_names = (*snapshot.NAMES, ci_attempt.GATE) if ci_attempt.GATE in source_checks else snapshot.NAMES
+    names = (*ci_names, 'PR Title')
+    gate_required = any(check['context'] == ci_attempt.GATE for check in protection['required_status_checks']['checks'])
     request, baseline = observation['request'], observation['baseline']
     ci_spec, title_spec = request['ci'], request['title']
     old_runs = baseline['runs']
@@ -960,7 +1021,7 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
             raise store.IntegrityError('required job missing')
         return matches[0]
 
-    for role, role_names in (('source', snapshot.NAMES), ('title', ('PR Title',))):
+    for role, role_names in (('source', ci_names), ('title', ('PR Title',))):
         old = old_runs[role]
         live, _ = client.json('GET', prefix + 'actions/runs/' + str(old['id']))
         if _run_projection(live) != _run_projection(old):
@@ -989,6 +1050,8 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
         ci_jobs = jobs_for(ci_run)
         artifact, provenance, record, workflow = record_for(ci_run, ci_jobs, details=True)
         source.validate_metadata_scanner(workflow, ci_jobs)
+        if ci_attempt.GATE in ci_names:
+            ci_attempt.validate_metadata(ci_run, ci_jobs)
         artifact_identity = (artifact['id'], artifact['digest'], provenance['producer']['id'],
                              provenance['upload_step'], provenance['window_start'], provenance['window_end'])
         if (authority['pr']['base']['sha'] != obj['pr']['base_sha'] or
@@ -1013,6 +1076,8 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
                 if outcome == 'skipped':
                     skipped += 1
             current_ids[name] = check_job(job, ci_run, name)
+        if ci_attempt.GATE in ci_names:
+            current_ids[ci_attempt.GATE] = check_job(job_named(ci_jobs, ci_attempt.GATE), ci_run, ci_attempt.GATE)
         if skipped != sum(map(len, gates.values())):
             raise store.IntegrityError('metadata source steps not skipped')
     if (title_run.get('id'), title_run.get('run_attempt')) != (title_spec['run_id'], title_spec['attempt']):
@@ -1127,7 +1192,8 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
     checks = [node for node in direct if node.get('__typename') == 'CheckRun']
     for name in names:
         matches = [node for node in checks if node.get('databaseId') == current_ids[name]]
-        if (len(matches) != 1 or matches[0].get('name') != name or matches[0].get('isRequired') is not True or
+        required = gate_required if name == ci_attempt.GATE else True
+        if (len(matches) != 1 or matches[0].get('name') != name or matches[0].get('isRequired') is not required or
                 matches[0]['checkSuite']['databaseId'] != current_suites[name] or
                 matches[0]['checkSuite']['app']['databaseId'] != 15368 or matches[0].get('status') != 'COMPLETED' or
                 matches[0].get('conclusion') != 'SUCCESS'):
@@ -1338,11 +1404,16 @@ def final_authority(client, obj, observation, verified):
         return authority, 'unknown'
     protection, _ = client.json('GET', prefix + 'branches/' + quote(obj['pr']['base_ref'], safe='') + '/protection')
     authority['protection'] = protection
-    required = protection['required_status_checks']
-    expected = {(name, 15368) for name in (*snapshot.NAMES, 'PR Title')}
-    if (required['strict'] is not True or protection['enforce_admins']['enabled'] is not True or
-            {(check['context'], check['app_id']) for check in required['checks']} != expected):
-        raise context.StaleError('branch protection changed')
+    workflow = (observation / 'workflow.yml').read_bytes()
+    try:
+        gate_required = source.protection_gate(workflow, protection)
+    except ValueError as exc:
+        raise context.StaleError('branch protection changed') from exc
+    gate_present = ci_attempt.has_gate(workflow)
+    if gate_present:
+        if verified.get('gate_enforced') is not gate_required:
+            raise context.StaleError('completion gate enforcement changed')
+        authority['completion_gate_required'] = gate_required
     mode = obj['expected']
     expected_merge = 'clean' if mode == 'success' else 'blocked'
     if authority['pr'].get('mergeable_state') != expected_merge:
@@ -1378,10 +1449,12 @@ def final_authority(client, obj, observation, verified):
     authority['checks'] = []
     waiting = 0
     skipped = 0
-    workflow = (observation / 'workflow.yml').read_bytes()
     gates = snapshot.inventory(workflow)
     if mode != 'pending':
         snapshot.verify_job_inventory(workflow, by_run[0], by_run[1])
+        if gate_present and mode == 'success':
+            ci_attempt.validate_source(workflow, authority['runs'][0], by_run[0])
+            ci_attempt.validate_metadata(authority['runs'][1], by_run[1])
         if mode == 'success' and any(job['status'] != 'completed' or job['conclusion'] != 'success'
                                      for job in by_run[0]):
             raise context.StaleError('source job result changed')
@@ -1429,6 +1502,38 @@ def final_authority(client, obj, observation, verified):
                 if len(matches) != 1 or matches[0]['status'] != 'completed' or matches[0]['conclusion'] != 'skipped':
                     raise context.StaleError('metadata source gate changed')
                 skipped += 1
+    if gate_present:
+        gate = verified.get('gate')
+        if mode != 'pending' and (not isinstance(gate, dict) or gate.get('enforced') is not gate_required):
+            raise context.StaleError('completion gate enforcement changed')
+        for index, role in ((0, 'source'), (1, 'metadata')):
+            matches = [job for job in by_run[index] if job['name'] == ci_attempt.GATE]
+            prior_job_id = gate.get(role + '_job_id') if isinstance(gate, dict) else None
+            if mode != 'pending' and (prior_job_id is None or gate.get(role + '_check_id') is None):
+                raise context.StaleError('completion gate identity missing')
+            if len(matches) > 1 or (not matches and (mode != 'pending' or prior_job_id is not None)):
+                raise context.StaleError('completion gate job changed')
+            if not matches:
+                continue
+            job = matches[0]
+            if prior_job_id is not None and job['id'] != prior_job_id:
+                raise context.StaleError('completion gate job changed')
+            check_url = job.get('check_run_url', '')
+            check_prefix = 'https://api.github.com' + prefix + 'check-runs/'
+            check_id = check_url.removeprefix(check_prefix)
+            if not check_url.startswith(check_prefix) or not check_id.isdigit() or int(check_id) <= 0:
+                raise store.IntegrityError('invalid completion gate check URL')
+            prior_check_id = gate.get(role + '_check_id') if isinstance(gate, dict) else None
+            if prior_check_id is not None and int(check_id) != prior_check_id:
+                raise context.StaleError('completion gate check changed')
+            check, _ = client.json('GET', prefix + 'check-runs/' + check_id)
+            if (check.get('id') != int(check_id) or check.get('name') != ci_attempt.GATE or
+                    check.get('head_sha') != obj['source']['head_sha'] or
+                    (check.get('app') or {}).get('id') != 15368 or
+                    (check.get('check_suite') or {}).get('id') != authority['runs'][index]['check_suite_id'] or
+                    check.get('status') != job.get('status') or check.get('conclusion') != job.get('conclusion')):
+                raise context.StaleError('completion gate check changed')
+            authority['checks'].append(check)
     if mode == 'pending' and not waiting:
         raise context.StaleError('pending verifier window closed')
     if mode != 'pending' and skipped != sum(map(len, gates.values())):
@@ -1665,7 +1770,10 @@ def command_collect(args):
                 final_identity = (identity('finalize', obj['kind'], verifier), policy('finalize', obj['kind']))
                 authority, eligibility = final_authority(client, obj, observation, verified)
                 if obj['kind'] == 'source' or (obj['kind'] == 'snapshot' and obj['expected'] == 'success'):
-                    eligibility, drift = refresh(obj, case, summary, client=client)
+                    if ci_attempt.has_gate((observation / 'workflow.yml').read_bytes()):
+                        eligibility, drift = refresh(obj, case, summary, client=client, evidence=authority)
+                    else:
+                        eligibility, drift = refresh(obj, case, summary, client=client)
                     if drift:
                         raise context.StaleError('current required observation changed')
                     if obj['kind'] == 'snapshot' and eligibility == 'unknown':

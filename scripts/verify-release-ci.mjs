@@ -1,52 +1,85 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const DEFAULT_CI_WAIT_SECONDS = 5400;
 
-const BACKEND_JOBS = ['Backend Full Test & Build', 'Backend Race', 'Backend Backup Asset', 'Backend Test & Build'];
+const validator = fileURLToPath(new URL('./ci_attempt.py', import.meta.url));
+const positiveInteger = value => Number.isSafeInteger(value) && value > 0;
 
-async function verifyBackendAttempt(request, repository, sha, run) {
+// Reject truncated or changing inventories instead of accepting the first page.
+async function listAll(request, path, key) {
+  let total;
+  const items = [];
+  const ids = new Set();
+  for (let page = 1; ; page++) {
+    const response = await request(`${path}${page === 1 ? '' : `&page=${page}`}`);
+    if (!Array.isArray(response?.[key]) || !Number.isSafeInteger(response.total_count)
+        || response.total_count < 0 || (total !== undefined && response.total_count !== total)) {
+      throw new Error('Invalid CI response; release denied');
+    }
+    total = response.total_count;
+    const batch = response[key];
+    if (batch.length !== Math.min(100, total - items.length)) {
+      throw new Error('Incomplete CI inventory; release denied');
+    }
+    for (const item of batch) {
+      if (!item || !positiveInteger(item.id) || ids.has(item.id)) {
+        throw new Error('Invalid or duplicate CI identity; release denied');
+      }
+      ids.add(item.id);
+      items.push(item);
+    }
+    if (items.length === total) return items;
+  }
+}
+
+function runsPath(repository, sha) {
+  return `/repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=100`;
+}
+
+async function verifyAttempt(request, repository, sha, run) {
   const prefix = `/repos/${repository}`;
   const file = await request(`${prefix}/contents/.github/workflows/ci.yml?ref=${sha}`);
   if (file?.type !== 'file' || file.path !== '.github/workflows/ci.yml' || file.encoding !== 'base64'
-      || typeof file.content !== 'string') throw new Error('Invalid CI workflow response; release denied');
+      || typeof file.content !== 'string' || !/^[a-f0-9]{40}$/.test(file.sha)) {
+    throw new Error('Invalid CI workflow response; release denied');
+  }
   const encoded = file.content.replace(/\s/g, '');
   if (!encoded || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
     throw new Error('Invalid CI workflow content; release denied');
   }
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.toString('base64') !== encoded || createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') !== file.sha) {
+    throw new Error('CI workflow blob digest mismatch; release denied');
+  }
   let workflow;
   try {
-    workflow = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(encoded, 'base64'));
+    workflow = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
     throw new Error('Invalid CI workflow content; release denied');
   }
-  const declarations = [...workflow.matchAll(/^  backend-([A-Za-z0-9_-]+):\s*$/gm)].map(match => match[1]).sort();
-  if (!declarations.length) return;
-  if (declarations.join(',') !== 'backupasset,full,race') {
-    throw new Error('Invalid backend workflow topology; release denied');
-  }
-  if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) {
-    throw new Error('Invalid CI attempt identity; release denied');
-  }
-  const response = await request(`${prefix}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
-  if (!Array.isArray(response?.jobs) || !Number.isSafeInteger(response.total_count)
-      || response.total_count !== response.jobs.length || response.total_count > 100
-      || response.jobs.some(job => !job || !Number.isSafeInteger(job.id) || job.id <= 0)
-      || new Set(response.jobs.map(job => job.id)).size !== response.jobs.length) {
-    throw new Error('Incomplete CI attempt jobs; release denied');
-  }
-  for (const name of BACKEND_JOBS) {
-    const matches = response.jobs.filter(job => job.name === name);
-    if (matches.length !== 1 || matches[0].run_id !== run.id || matches[0].run_attempt !== run.run_attempt
-        || matches[0].head_sha !== sha || matches[0].status !== 'completed' || matches[0].conclusion !== 'success') {
-      throw new Error(`Backend job ${name} missing, unsuccessful or mismatched in CI attempt; release denied`);
+  const jobs = await listAll(request, `${prefix}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, 'jobs');
+  let jobDetails;
+  if (jobs.length && jobs.every(job => Array.isArray(job.steps) && job.steps.length === 0)) {
+    try {
+      jobDetails = await Promise.all(jobs.map(job => request(`${prefix}/actions/jobs/${job.id}`)));
+    } catch {
+      throw new Error('CI job detail request failed; release denied');
     }
   }
-  const latest = await request(`${prefix}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=100`);
-  if (!Array.isArray(latest?.workflow_runs)) throw new Error('Invalid CI response; release denied');
-  const current = selectReleaseCI(latest.workflow_runs, repository, sha);
-  if (!current || current.id !== run.id || current.run_attempt !== run.run_attempt) {
+  const result = spawnSync('python3', ['-I', '-B', validator], {
+    input: JSON.stringify({ workflow, run, jobs, job_details: jobDetails }), encoding: 'utf8',
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error(`CI attempt validation failed; release denied${result.stderr ? `: ${result.stderr.trim()}` : ''}`);
+  }
+  const latest = await listAll(request, runsPath(repository, sha), 'workflow_runs');
+  const current = selectReleaseCI(latest, repository, sha);
+  if (!current || current.id !== run.id || current.run_attempt !== run.run_attempt
+      || current.run_started_at !== run.run_started_at) {
     throw new Error('CI attempt changed during verification; release denied');
   }
 }
@@ -54,16 +87,27 @@ async function verifyBackendAttempt(request, repository, sha, run) {
 // Only a complete CI push run in this repository's main branch is release evidence.
 // A newer failed/pending attempt must never be hidden by an older successful run.
 export function selectReleaseCI(runs, repository, sha) {
-  const matching = runs.filter(run => run.head_sha === sha && run.event === 'push'
-    && run.head_branch === 'main' && run.head_repository?.full_name === repository
-    && run.path === '.github/workflows/ci.yml');
+  const matching = runs.filter(run => {
+    if (!run || !positiveInteger(run.id) || !positiveInteger(run.run_attempt)
+        || typeof run.head_sha !== 'string' || typeof run.event !== 'string'
+        || typeof run.head_branch !== 'string' || typeof run.head_repository?.full_name !== 'string'
+        || typeof run.repository?.full_name !== 'string' || typeof run.path !== 'string') {
+      throw new Error('Invalid CI run identity; release denied');
+    }
+    const matches = run.head_sha === sha && run.event === 'push' && run.head_branch === 'main'
+      && run.repository.full_name === repository && run.head_repository.full_name === repository
+      && run.path === '.github/workflows/ci.yml';
+    if (matches && (!positiveInteger(run.repository.id) || run.head_repository.id !== run.repository.id)) {
+      throw new Error('Invalid CI repository identity; release denied');
+    }
+    return matches;
+  });
   matching.sort((a, b) => b.id - a.id || b.run_attempt - a.run_attempt);
   const latest = matching[0];
   if (!latest || latest.status !== 'completed') return null;
   if (latest.conclusion !== 'success') {
     throw new Error(`CI run ${latest.id} for ${sha} concluded ${latest.conclusion}; release denied`);
   }
-  if (!Number.isSafeInteger(latest.id) || latest.id <= 0) throw new Error('Invalid CI run identity');
   return latest;
 }
 
@@ -74,11 +118,10 @@ export async function verifyReleaseCI({ repository, sha, request, waitSeconds = 
   if (!Number.isFinite(waitSeconds) || waitSeconds < 0 || waitSeconds > DEFAULT_CI_WAIT_SECONDS) throw new Error('Invalid CI wait bound');
   const deadline = now() + waitSeconds * 1000;
   while (true) {
-    const result = await request(`/repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=100`);
-    if (!Array.isArray(result.workflow_runs)) throw new Error('Invalid CI response; release denied');
-    const run = selectReleaseCI(result.workflow_runs, repository, sha);
+    const runs = await listAll(request, runsPath(repository, sha), 'workflow_runs');
+    const run = selectReleaseCI(runs, repository, sha);
     if (run) {
-      await verifyBackendAttempt(request, repository, sha, run);
+      await verifyAttempt(request, repository, sha, run);
       return run;
     }
     if (now() >= deadline) throw new Error(`Complete successful CI for ${sha} is missing or pending; release denied`);

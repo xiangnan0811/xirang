@@ -44,6 +44,7 @@ require_cmd python3 "请安装 Python 3.9+，用于文档结构检查。"
 
 section "CI event classification regression"
 python3 "$ROOT_DIR/scripts/classify-ci-event.test.py"
+python3 -B "$ROOT_DIR/scripts/ci-complete.test.py"
 
 section "Backend: lint toolchain regression"
 run_script "$ROOT_DIR/scripts/lint-backend.test.sh"

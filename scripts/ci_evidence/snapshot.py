@@ -5,6 +5,8 @@ import hashlib
 import json
 from urllib.parse import quote
 
+import ci_attempt
+
 from .capture import get_artifact
 from .context import canonical
 from .source import select_attempt_artifact
@@ -74,7 +76,7 @@ def verify_snapshot(context, directory, classifier, *, predecessor=None):
     import hashlib
     import json
     from .capture import next_page, verify_saved_contents
-    from .source import select_attempt_artifact
+    from .source import protection_gate, select_attempt_artifact, validate_attempt_window
 
     directory = Path(directory)
     REPO, REPO_ID = context['repository'], context['repository_id']
@@ -107,8 +109,8 @@ def verify_snapshot(context, directory, classifier, *, predecessor=None):
     require(pr['head']['sha'] == head and pr['base']['sha'] == base and pr['head']['ref'] == context['pr']['head_ref'] and pr['base']['ref'] == context['pr']['base_ref'], 'PR ref mismatch')
     require(all(pr[side]['repo']['id'] == REPO_ID and pr[side]['repo']['full_name'] == REPO for side in ('head', 'base')), 'PR repository mismatch')
     protection = read('protection.json')
-    checks = protection['required_status_checks']
-    require(checks['strict'] is True and protection['enforce_admins']['enabled'] is True and len(checks['checks']) == 4 and {(x['context'], x['app_id']) for x in checks['checks']} == {(x, 15368) for x in (*NAMES, 'PR Title')}, 'branch protection mismatch')
+    enforced = protection_gate(raw, protection)
+    has_gate = ci_attempt.has_gate(raw)
     links = read('rest-pagination.json')
     def pages(name, url, key):
         data = read(name)
@@ -131,17 +133,27 @@ def verify_snapshot(context, directory, classifier, *, predecessor=None):
         final_file = directory / f'run-final-{rid}.json'
         require(final_file.is_file(), 'missing final run')
         final = read(final_file.name)
-        require(all(final[k] == run[k] for k in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event', 'path', 'repository', 'head_repository')), 'final run identity mismatch')
+        require(all(final[k] == run[k] for k in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event', 'path', 'repository', 'head_repository')) and
+                final.get('run_started_at') == run.get('run_started_at'), 'final run identity mismatch')
         runs[rid] = (run, final)
         joblist = pages(f'jobs-{rid}-{attempt}.json', f'actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100', 'jobs')
         require(all(j['run_id'] == rid and j['run_attempt'] == attempt and j['head_sha'] == head for j in joblist), 'job identity mismatch')
+        for job in joblist:
+            if job.get('conclusion') != 'skipped':
+                validate_attempt_window(run, job)
         jobs[rid] = joblist
     if mode != 'pending':
         verify_job_inventory(raw, jobs[sr], jobs[mr])
         if mode == 'success':
             require(all(job['status'] == 'completed' and job['conclusion'] == 'success'
                         for job in jobs[sr]), 'source job unsuccessful')
-    require(all(len({j['name'] for j in jobs[rid]}) == len(jobs[rid]) for rid in (sr, mr, tr)), 'duplicate attempt job name')
+            if has_gate:
+                ci_attempt.validate_source(raw, runs[sr][0], jobs[sr])
+                ci_attempt.validate_metadata(runs[mr][0], jobs[mr])
+    for rid in (sr, mr, tr):
+        named = [j['name'] for j in jobs[rid]
+                 if not (has_gate and rid == mr and j.get('conclusion') == 'skipped')]
+        require(len(set(named)) == len(named), 'duplicate attempt job name')
     pages(f'artifacts-{tr}.json', f'actions/runs/{tr}/artifacts?per_page=100', 'artifacts')
     head_checks = pages(f'checks-{head}.json', f'commits/{head}/check-runs?filter=all&per_page=100', 'check_runs')
     records = {}
@@ -225,6 +237,35 @@ def verify_snapshot(context, directory, classifier, *, predecessor=None):
                 step = one([s for s in meta_job['steps'] if s['name'] == step_name], 'source step missing or ambiguous')
                 require(step['status'] == 'completed' and step['conclusion'] == 'skipped', 'metadata source step was not skipped')
                 skipped += 1
+    gate = None
+    if has_gate and mode == 'pending':
+        gate = {'enforced': enforced}
+        for rid, role in ((sr, 'source'), (mr, 'metadata')):
+            matches = [job for job in jobs[rid] if job['name'] == ci_attempt.GATE]
+            require(len(matches) <= 1, 'gate job ambiguous')
+            if matches:
+                job, check = job_check(rid, ci_attempt.GATE)
+                gate[role + '_job_id'] = job['id']
+                gate[role + '_check_id'] = check['id']
+    elif has_gate:
+        source_gate, source_gate_check = job_check(sr, ci_attempt.GATE)
+        metadata_gate, metadata_gate_check = job_check(mr, ci_attempt.GATE)
+        require(all(item['status'] == 'completed' and
+                    (item['conclusion'] == 'success' if mode == 'success' else
+                     item['conclusion'] in ('failure', 'cancelled', 'skipped', 'timed_out', 'action_required', 'startup_failure'))
+                    for item in (source_gate, source_gate_check, metadata_gate, metadata_gate_check)),
+                'gate outcome mismatch')
+        direct_gate = one([c for c in direct if c.get('__typename') == 'CheckRun' and
+                           c.get('databaseId') == metadata_gate_check['id']], 'direct gate missing or ambiguous')
+        require(direct_gate['name'] == ci_attempt.GATE and direct_gate['isRequired'] is enforced and
+                direct_gate['checkSuite']['databaseId'] == metadata_gate_check['check_suite']['id'] and
+                direct_gate['checkSuite']['app']['databaseId'] == 15368 and
+                direct_gate['status'].lower() == metadata_gate_check['status'] and
+                (direct_gate['conclusion'] or '').lower() == metadata_gate_check['conclusion'],
+                'direct gate mismatch')
+        gate = {'source_job_id': source_gate['id'], 'source_check_id': source_gate_check['id'],
+                'metadata_job_id': metadata_gate['id'], 'metadata_check_id': metadata_gate_check['id'],
+                'enforced': enforced}
     if mode == 'pending':
         require(all(r['status'] != 'completed' for rid in (sr, mr) for r in runs[rid]), 'workflow completed during pending snapshot')
         require(not any(j['status'] == 'completed' and j['conclusion'] != 'success' for j in jobs[sr]), 'source has known unsuccessful job')
@@ -234,6 +275,10 @@ def verify_snapshot(context, directory, classifier, *, predecessor=None):
         require(all(r['status'] == 'completed' and r['conclusion'] == expected for rid in (sr, mr) for r in runs[rid]), 'workflow result mismatch')
         require(skipped == sum(map(len, steps.values())), 'skip count mismatch')
     result = {'mode': mode, 'effective_state': 'CLEAN' if mode == 'success' else 'BLOCKED', 'workflow': {'head': head, 'blob': blob, 'sha256': sha256}, 'source': {'run': sr, 'attempt': sa, 'artifact': artifacts[sr]}, 'metadata': {'run': mr, 'attempt': ma, 'artifact': artifacts[mr]}, 'title': {'run': tr, 'attempt': ta, 'job_id': title_job['id'], 'check_id': title_check['id']}, 'groups': groups, 'waiting_on_whole_run': waiting, 'skip_counts': {name: len(steps[name]) for name in NAMES} if mode != 'pending' else {}, 'skipped': skipped}
+    if has_gate:
+        result['gate_enforced'] = enforced
+    if gate is not None:
+        result['gate'] = gate
     if mode != 'pending':
         require(isinstance(predecessor, dict) and predecessor.get('mode') == 'pending',
                 'missing pending predecessor')
@@ -243,6 +288,13 @@ def verify_snapshot(context, directory, classifier, *, predecessor=None):
             require(all(group[key] == old[group['name']][key] for key in
                         ('source_job_id', 'source_check_id', 'metadata_job_id', 'metadata_check_id')),
                     'predecessor job or check identity mismatch')
+        old_gate = predecessor.get('gate', {})
+        for role in ('source', 'metadata'):
+            for suffix in ('_job_id', '_check_id'):
+                key = role + suffix
+                if key in old_gate:
+                    require(gate is not None and gate.get(key) == old_gate[key],
+                            'predecessor gate identity mismatch')
     return result
 
 

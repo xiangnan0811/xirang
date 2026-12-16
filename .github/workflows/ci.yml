@@ -237,7 +237,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: scripts/classify-ci-event.py
+          sparse-checkout: |
+            scripts/classify-ci-event.py
+            scripts/ci_attempt.py
       - name: Verify source check
         if: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' }}
         working-directory: ${{ github.workspace }}
@@ -471,7 +473,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: scripts/classify-ci-event.py
+          sparse-checkout: |
+            scripts/classify-ci-event.py
+            scripts/ci_attempt.py
       - name: Verify source check
         if: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' }}
         working-directory: ${{ github.workspace }}
@@ -503,7 +507,9 @@ jobs:
 
       - name: Test CI event classification
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: python3 ../scripts/classify-ci-event.test.py
+        run: |
+          python3 ../scripts/classify-ci-event.test.py
+          python3 ../scripts/ci-complete.test.py
 
       - name: Install dependencies
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
@@ -1014,7 +1020,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: scripts/classify-ci-event.py
+          sparse-checkout: |
+            scripts/classify-ci-event.py
+            scripts/ci_attempt.py
       - name: Verify source check
         if: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' }}
         working-directory: ${{ github.workspace }}
@@ -1060,3 +1068,34 @@ jobs:
 
       - name: Self-test the lint script
         run: bash scripts/check-migration-utc-safety.test.sh
+
+  ci-complete:
+    name: CI Complete
+    needs: [classify, backend-full, backend-race, backend-backupasset, backend, postgres-shard-1, postgres-shard-2, postgres-shard-3, postgres-migration, cron-backup, frontend, account-recovery, walkthrough, scanner-definitions, docker-build, asset-worker-closure, asset-worker, doc-freshness, migration-utc-safety]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/workflows/ci.yml
+            scripts/classify-ci-event.py
+            scripts/ci_attempt.py
+            scripts/ci-complete.py
+      - name: Verify CI completion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-complete.py
+      - name: Reject cancelled CI gate
+        if: ${{ cancelled() }}
+        run: exit 1

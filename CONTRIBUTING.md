@@ -112,6 +112,9 @@ git push origin <branch>
 1. 向 `main` 创建 PR，说明具体问题、最终行为、受影响合同、验证和未完成验收。
 2. 负责人持续监控全部 required checks；失败在同一工作分支修复、推送并继续监控，
    直到通过或记录真实外部阻塞。失败、pending 或缺失时不得合并。
+   普通 PR 和 Release PR 均须确认当前候选的 `CI Complete` 和整个 CI 明确成功，
+   包括平台尚未将该汇总设为 required 的过渡期。取消、跳过、neutral 或证据不完整
+   均不得当作成功。重跑完整验证时选择 **Re-run all jobs**。
    `PR Title` 独立读取并校验当前标题；标题或正文编辑只有在可证明源码候选未变时才
    使用轻量验证。`Backend Test & Build`、`Frontend Test & Build` 和
    `Doc Freshness Check` 保持固定 required 名称，metadata 运行产生新的同名 check ID，

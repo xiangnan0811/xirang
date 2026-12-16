@@ -17,6 +17,7 @@ import tempfile
 import threading
 import urllib.parse
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,8 +59,8 @@ def prepare_checkout(root):
     (root / 'scripts').mkdir()
     shutil.copytree(ROOT / 'scripts/ci_evidence', root / 'scripts/ci_evidence',
                     ignore=shutil.ignore_patterns('__pycache__'))
-    names = ['scripts/ci-evidence.py', 'scripts/classify-ci-event.py',
-             'scripts/verify-release-ci.mjs', 'scripts/required-postgres-tests.json',
+    names = ['scripts/ci-evidence.py', 'scripts/classify-ci-event.py', 'scripts/ci_attempt.py',
+             'scripts/ci-complete.py', 'scripts/verify-release-ci.mjs', 'scripts/required-postgres-tests.json',
              '.github/workflows/ci.yml', '.github/workflows/pr-metadata.yml']
     build_files, _ = context.verifier_build_inputs(ROOT)
     names.extend(path.relative_to(ROOT).as_posix() for path in build_files)
@@ -73,31 +74,42 @@ def prepare_checkout(root):
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
 
 
-def source_fixture(profile, *, browser_count=87, workflow=b'fixture workflow\n'):
+def source_fixture(profile, *, browser_count=87, workflow=b'fixture workflow\n', fixture_workflow=None):
+    topology = workflow if fixture_workflow is None else fixture_workflow
     head, tree, repo, repo_id = 'a' * 40, 'b' * 40, 'fixture/example', 1234
     workflow_blob = hashlib.sha1(b'blob ' + str(len(workflow)).encode() + b'\0' + workflow).hexdigest()
     run = {'id': 123, 'run_attempt': 1, 'event': 'push', 'path': '.github/workflows/ci.yml',
            'head_sha': head, 'head_branch': 'main', 'status': 'completed', 'conclusion': 'success',
+           'run_started_at': '2026-01-01T00:00:00Z',
            'check_suite_id': 3000, 'repository': {'id': repo_id, 'full_name': repo},
            'head_repository': {'id': repo_id, 'full_name': repo}}
     steps = {name: {'Checkout': 'success'} for name in source.JOB_NAMES}
-    if source.workflow_has_scanner(workflow):
+    if source.ci_attempt.has_gate(topology):
+        steps[source.ci_attempt.GATE] = {'Checkout': 'success', 'Verify CI completion': 'success'}
+    if source.workflow_has_scanner(topology):
         steps['Scanner Definitions'] = {'Checkout': 'success', 'Select signed scanner definitions': 'success'}
-    if source.workflow_has_shards(workflow):
+    if source.workflow_has_shards(topology):
         for name in source.SHARD_NAMES:
             steps[name] = {'Checkout': 'success', 'Run required PostgreSQL inventory': 'success',
                            'Upload required PostgreSQL shard evidence': 'success'}
         steps['PostgreSQL Shard 1'].update({'Test required PostgreSQL runner protocol': 'success',
                                            'Run PostgreSQL backup and restore round-trip': 'success'})
         steps['PostgreSQL Migration Parity']['Verify required PostgreSQL shards'] = 'success'
-    if source.workflow_has_backend_shards(workflow):
+    if source.workflow_has_backend_shards(topology):
         for name, required in source.BACKEND_STEPS.items():
             steps[name] = {step: 'success' for step in required}
+    if source.ci_attempt.has_gate(topology):
+        for names, declared, _ in source.ci_attempt._workflow(topology).values():
+            for name in names:
+                for step in declared:
+                    if step not in ('Checkout metadata verifier', 'Verify source check',
+                                    'Reject cancelled backend gate', 'Reject cancelled CI gate'):
+                        steps[name][step] = 'success'
     for arch in ('amd64', 'arm64'):
         steps[f'Docker Build ({arch})'].update({name: 'success' for name in (
             'Run asset-content Nginx live gateway probe', 'Build Docker image', 'Inspect local Core image',
             'Scan local Core image', 'Run core-only Compose smoke')})
-        if source.workflow_has_scanner(workflow):
+        if source.workflow_has_scanner(topology):
             steps[f'Docker Build ({arch})'].update({name: 'success' for name in (
                 'Require shared scanner definition input', 'Smoke test bundled scanner')})
         steps[f'Asset Worker Runtime Closure ({arch})'].update({name: 'success' for name in (
@@ -206,7 +218,7 @@ def source_fixture(profile, *, browser_count=87, workflow=b'fixture workflow\n')
             'id': check_id, 'name': job['name'], 'head_sha': head, 'status': job['status'],
             'conclusion': job['conclusion'], 'app': {'id': 15368}, 'check_suite': {'id': 3000}})
     checks = [json.loads(routes[prefix + 'check-runs/' + job['check_run_url'].rsplit('/', 1)[1]])
-              for job in jobs if job['name'] in snapshot.NAMES]
+              for job in jobs if job['name'] in (*snapshot.NAMES, source.ci_attempt.GATE)]
     routes[prefix + 'commits/' + head + '/check-runs'] = context.canonical(
         {'total_count': len(checks), 'check_runs': checks})
     request = {'schema_version': 1, 'kind': 'source', 'task_id': 'fixture', 'repository': repo,
@@ -777,7 +789,8 @@ raise SystemExit(cli.main(sys.argv[2:]))
                 ):
                     with self.subTest(browser_inventory=label):
                         candidate_routes, candidate_request, _ = source_fixture(
-                            profile, browser_count=browser_count, workflow=candidate_workflow)
+                            profile, browser_count=browser_count, workflow=candidate_workflow,
+                            fixture_workflow=workflow if label == 'invalid-3' else None)
                         routes.clear()
                         routes.update(candidate_routes)
                         request_path.write_bytes(context.canonical(candidate_request))
@@ -796,8 +809,9 @@ raise SystemExit(cli.main(sys.argv[2:]))
                             self.assertEqual(dict(counts), before)
                             summary = json.loads((target / 'summary.json').read_bytes())
                             verification = json.loads((target / summary['verification_path']).read_bytes())
-                            self.assertEqual(verification['jobs'], 22 if source.workflow_has_backend_shards(workflow) else
-                                             19 if source.workflow_has_shards(workflow) else 16)
+                            self.assertEqual(verification['jobs'], (22 if source.workflow_has_backend_shards(workflow) else
+                                             19 if source.workflow_has_shards(workflow) else 16) +
+                                             int(source.ci_attempt.has_gate(workflow)))
                             self.assertIn('verify', summary['receipts'])
                             self.assertIn('Scanner Definitions',
                                           {item['job'] for item in verification['checkout_logs']})
@@ -1588,7 +1602,8 @@ raise SystemExit(cli.main(sys.argv[2:]))
                     aggregate['steps'].append({'name': 'Require successful backend jobs', 'status': 'completed', 'conclusion': 'skipped'})
                 added = source.BACKEND_NAMES | source.SHARD_NAMES | {'Scanner Definitions'}
                 for index, name in enumerate(sorted(added), 1):
-                    extra = dict(aggregate, id=900000000000 + index, name=name)
+                    extra = dict(next(job for job in jobs if job['name'] == 'CI Event Classification'),
+                                 id=900000000000 + index, name=name)
                     if role == 'metadata':
                         extra.update(status='completed', conclusion='skipped', steps=[])
                     else:
@@ -1602,6 +1617,57 @@ raise SystemExit(cli.main(sys.argv[2:]))
                         extra.update(status='completed', conclusion='success',
                                      steps=[{'name': step, 'status': 'completed', 'conclusion': 'success'} for step in names])
                     jobs.append(extra)
+                if source.ci_attempt.has_gate(current_workflow):
+                    for run_name in (f"run-{spec['run_id']}.json", f"run-final-{spec['run_id']}.json"):
+                        run_path = obs / run_name
+                        run = json.loads(run_path.read_bytes())
+                        run['run_started_at'] = '2026-11-12T00:00:00Z'
+                        run_path.write_bytes(context.canonical(run))
+                    if role == 'source':
+                        declarations = source.ci_attempt._workflow(current_workflow)
+                        for names, declared, _ in declarations.values():
+                            for name in names:
+                                if name == source.ci_attempt.GATE:
+                                    continue
+                                job = next(item for item in jobs if item['name'] == name)
+                                if job['status'] != 'completed' or job['conclusion'] != 'success':
+                                    continue
+                                present = {step['name'] for step in job['steps']}
+                                for step in declared:
+                                    if step not in present and step not in ('Checkout metadata verifier', 'Verify source check',
+                                            'Reject cancelled backend gate', 'Reject cancelled CI gate'):
+                                        job['steps'].append({'name': step, 'status': 'completed', 'conclusion': 'success'})
+                    if label != 'pending':
+                        run = json.loads((obs / f"run-{spec['run_id']}.json").read_bytes())
+                        gate_id = 990000000001 if role == 'source' else 990000000002
+                        outcome = 'failure' if label == 'failure' else 'success'
+                        gate = dict(aggregate, id=gate_id, name=source.ci_attempt.GATE,
+                                    status='completed', conclusion=outcome,
+                                    started_at='2026-11-12T03:00:00Z', completed_at='2026-11-12T03:01:00Z',
+                                    check_run_url='https://api.github.com/repos/' + original_context['repository'] +
+                                                  '/check-runs/' + str(gate_id),
+                                    steps=[{'name': step, 'status': 'completed', 'conclusion': 'success'}
+                                           for step in ('Checkout', 'Verify CI completion')])
+                        jobs.append(gate)
+                        check = {'id': gate_id, 'name': source.ci_attempt.GATE, 'head_sha': run['head_sha'],
+                                 'status': 'completed', 'conclusion': outcome, 'app': {'id': 15368},
+                                 'check_suite': {'id': run['check_suite_id']}}
+                        for check_path in (obs / f"suite-{run['check_suite_id']}.json",
+                                           obs / f"checks-{run['head_sha']}.json"):
+                            listing = json.loads(check_path.read_bytes())
+                            listing[0]['check_runs'].append(check)
+                            listing[0]['total_count'] += 1
+                            check_path.write_bytes(context.canonical(listing))
+                        if role == 'metadata':
+                            graph_path = obs / 'graphql.json'
+                            graph = json.loads(graph_path.read_bytes())
+                            direct = next(entry for entry in graph if entry['surface'] == 'direct')
+                            graph_contexts = direct['response']['data']['repository']['pullRequest']['statusCheckRollup']['contexts']
+                            graph_contexts['nodes'].append({'__typename': 'CheckRun', 'databaseId': gate_id,
+                                'name': source.ci_attempt.GATE, 'status': 'COMPLETED', 'conclusion': outcome.upper(),
+                                'isRequired': False, 'checkSuite': {'databaseId': run['check_suite_id'],
+                                                                    'app': {'databaseId': 15368}}})
+                            graph_path.write_bytes(context.canonical(graph))
                 pages[0]['total_count'] = len(jobs)
                 path.write_bytes(context.canonical(pages))
         current_pending = snapshot.verify_snapshot(current_contexts['pending'], current_observations['pending'], classifier)
@@ -1612,6 +1678,168 @@ raise SystemExit(cli.main(sys.argv[2:]))
                                                    predecessor=current_pending)
         self.assertEqual((current_failure['mode'], current_failure['effective_state'], current_failure['skipped']),
                          ('failure', 'BLOCKED', 25))
+        if source.ci_attempt.has_gate(current_workflow):
+            # A pending observation may see either gate before the other is registered.
+            pending_obs = current_observations['pending']
+            terminal_obs = current_observations['terminal']
+            for role in ('source', 'metadata'):
+                spec = current_contexts['pending'][role]
+                run = json.loads((pending_obs / f"run-{spec['run_id']}.json").read_bytes())
+                job_path = pending_obs / f"jobs-{spec['run_id']}-{spec['attempt']}.json"
+                pages = json.loads(job_path.read_bytes())
+                terminal_pages = json.loads((terminal_obs / job_path.name).read_bytes())
+                gate_job = next(job for job in terminal_pages[0]['jobs'] if job['name'] == source.ci_attempt.GATE)
+                gate_job.update(status='in_progress', conclusion=None, completed_at=None)
+                pages[0]['jobs'].append(gate_job)
+                pages[0]['total_count'] += 1
+                job_path.write_bytes(context.canonical(pages))
+                for check_path in (pending_obs / f"suite-{run['check_suite_id']}.json",
+                                   pending_obs / f"checks-{run['head_sha']}.json"):
+                    listing = json.loads(check_path.read_bytes())
+                    terminal_listing = json.loads((terminal_obs / check_path.name).read_bytes())
+                    gate_check = next(check for check in terminal_listing[0]['check_runs']
+                                      if check['id'] == gate_job['id'])
+                    gate_check.update(status='in_progress', conclusion=None)
+                    listing[0]['check_runs'].append(gate_check)
+                    listing[0]['total_count'] += 1
+                    check_path.write_bytes(context.canonical(listing))
+                observed = snapshot.verify_snapshot(current_contexts['pending'], pending_obs, classifier)
+                self.assertEqual(observed['gate'][role + '_job_id'], gate_job['id'])
+                self.assertEqual(observed['gate'][role + '_check_id'], gate_job['id'])
+                snapshot.verify_snapshot(current_contexts['terminal'], terminal_obs, classifier, predecessor=observed)
+                for suffix in ('_job_id', '_check_id'):
+                    changed = json.loads(json.dumps(observed))
+                    changed['gate'][role + suffix] += 1
+                    with self.assertRaisesRegex(ValueError, 'predecessor gate identity mismatch'):
+                        snapshot.verify_snapshot(current_contexts['terminal'], terminal_obs, classifier, predecessor=changed)
+                suite_path = pending_obs / f"suite-{run['check_suite_id']}.json"
+                original_suite = suite_path.read_bytes()
+                suite = json.loads(original_suite)
+                next(check for check in suite[0]['check_runs'] if check['id'] == gate_job['id'])['app']['id'] = 1
+                suite_path.write_bytes(context.canonical(suite))
+                with self.assertRaisesRegex(ValueError, 'check identity or outcome mismatch'):
+                    snapshot.verify_snapshot(current_contexts['pending'], pending_obs, classifier)
+                suite_path.write_bytes(original_suite)
+                head_path = pending_obs / f"checks-{run['head_sha']}.json"
+                original_head = head_path.read_bytes()
+                head_checks = json.loads(original_head)
+                next(check for check in head_checks[0]['check_runs'] if check['id'] == gate_job['id'])['head_sha'] = '0' * 40
+                head_path.write_bytes(context.canonical(head_checks))
+                with self.assertRaisesRegex(ValueError, 'head check mismatch'):
+                    snapshot.verify_snapshot(current_contexts['pending'], pending_obs, classifier)
+                head_path.write_bytes(original_head)
+
+            pending_with_gates = snapshot.verify_snapshot(current_contexts['pending'], pending_obs, classifier)
+            obj = dict(current_contexts['pending'], kind='snapshot')
+            runs = [json.loads((pending_obs / f"run-{obj[role]['run_id']}.json").read_bytes())
+                    for role in ('source', 'metadata', 'title')]
+            authority = {'runs': runs, 'pr': {'mergeable_state': 'blocked'}}
+            protection = json.loads((pending_obs / 'protection.json').read_bytes())
+            class PendingClient:
+                def __init__(self):
+                    self.jobs = {run['id']: json.loads((pending_obs / f"jobs-{run['id']}-{run['run_attempt']}.json").read_bytes())[0]
+                                 for run in runs}
+                    self.checks = {check['id']: check for path in pending_obs.glob('suite-*.json')
+                                   for page in json.loads(path.read_bytes()) for check in page['check_runs']}
+                def json(self, method, path):
+                    if path.endswith('/protection'):
+                        return protection, None
+                    if '/attempts/' in path:
+                        return self.jobs[int(path.split('/actions/runs/')[1].split('/')[0])], None
+                    return self.checks[int(path.rsplit('/', 1)[1])], None
+            with mock.patch.object(cli, 'observe_authority', side_effect=lambda *args, **kwargs: json.loads(json.dumps(authority))):
+                cli.final_authority(PendingClient(), obj, pending_obs, pending_with_gates)
+                # Neither gate was in the captured pending snapshot, but both appeared
+                # by final authority. Their authenticated IDs remain predecessor evidence.
+                final, _ = cli.final_authority(PendingClient(), obj, pending_obs, current_pending)
+                previous = dict(obj, task_id='fixture', repository_key='repo', workspace_key='workspace')
+                terminal_request = dict(previous, predecessor={'case': 'pending', 'context_sha256': 'case-id'})
+                authority_path = root / 'late-authority.json'
+                authority_path.write_bytes(context.canonical(final))
+                summary = {'state': 'complete', 'observation': 'unused', 'authority_path': authority_path.name}
+                with mock.patch.object(cli, 'read_case', return_value=(root, previous, summary, 'case-id')), \
+                     mock.patch.object(cli, 'validate_receipts', return_value=({stage: 'bound' for stage in cli.STAGES}, False)), \
+                     mock.patch.object(snapshot, 'verify_snapshot', return_value=json.loads(json.dumps(current_pending))):
+                    late_predecessor = cli.predecessor_result(terminal_request)
+                for role in ('source', 'metadata'):
+                    for suffix in ('_job_id', '_check_id'):
+                        key = role + suffix
+                        self.assertEqual(late_predecessor['gate'][key], current_terminal['gate'][key])
+                        changed = json.loads(json.dumps(late_predecessor))
+                        changed['gate'][key] += 1
+                        with self.assertRaisesRegex(ValueError, 'predecessor gate identity mismatch'):
+                            snapshot.verify_snapshot(current_contexts['terminal'], terminal_obs, classifier, predecessor=changed)
+                snapshot.verify_snapshot(current_contexts['terminal'], terminal_obs, classifier, predecessor=late_predecessor)
+                conflict = json.loads(json.dumps(pending_with_gates))
+                conflict['gate']['source_check_id'] += 1
+                with mock.patch.object(cli, 'read_case', return_value=(root, previous, summary, 'case-id')), \
+                     mock.patch.object(cli, 'validate_receipts', return_value=({stage: 'bound' for stage in cli.STAGES}, False)), \
+                     mock.patch.object(snapshot, 'verify_snapshot', return_value=conflict):
+                    with self.assertRaises(store.IntegrityError):
+                        cli.predecessor_result(terminal_request)
+                no_gates = PendingClient()
+                for role in ('source', 'metadata'):
+                    listing = no_gates.jobs[obj[role]['run_id']]
+                    listing['jobs'] = [job for job in listing['jobs'] if job['name'] != source.ci_attempt.GATE]
+                    listing['total_count'] = len(listing['jobs'])
+                absent, _ = cli.final_authority(no_gates, obj, pending_obs, current_pending)
+                authority_path.write_bytes(context.canonical(absent))
+                with mock.patch.object(cli, 'read_case', return_value=(root, previous, summary, 'case-id')), \
+                     mock.patch.object(cli, 'validate_receipts', return_value=({stage: 'bound' for stage in cli.STAGES}, False)), \
+                     mock.patch.object(snapshot, 'verify_snapshot', return_value=json.loads(json.dumps(current_pending))):
+                    self.assertEqual(cli.predecessor_result(terminal_request)['gate'], current_pending['gate'])
+                for role in ('source', 'metadata'):
+                    for drift in ('disappeared', 'job', 'check'):
+                        client = PendingClient()
+                        jobs = client.jobs[obj[role]['run_id']]['jobs']
+                        gate_job = next(job for job in jobs if job['name'] == source.ci_attempt.GATE)
+                        if drift == 'disappeared':
+                            jobs.remove(gate_job)
+                            client.jobs[obj[role]['run_id']]['total_count'] -= 1
+                        elif drift == 'job':
+                            gate_job['id'] += 1
+                        else:
+                            gate_job['check_run_url'] = gate_job['check_run_url'].rsplit('/', 1)[0] + '/123456'
+                        with self.assertRaises(context.StaleError):
+                            cli.final_authority(client, obj, pending_obs, pending_with_gates)
+
+            self.assertFalse(current_terminal['gate']['enforced'])
+            self.assertEqual(current_terminal['gate']['metadata_check_id'], 990000000002)
+            self.assertEqual(current_failure['gate']['source_check_id'], 990000000001)
+            obs = current_observations['terminal']
+            protection_path = obs / 'protection.json'
+            original_protection = protection_path.read_bytes()
+            graph_path = obs / 'graphql.json'
+            original_graph = graph_path.read_bytes()
+            protection = json.loads(original_protection)
+            protection['required_status_checks']['checks'].append({'context': source.ci_attempt.GATE, 'app_id': 15368})
+            protection_path.write_bytes(context.canonical(protection))
+            graph = json.loads(original_graph)
+            direct = next(entry for entry in graph if entry['surface'] == 'direct')
+            nodes = direct['response']['data']['repository']['pullRequest']['statusCheckRollup']['contexts']['nodes']
+            gate_node = next(node for node in nodes if node.get('databaseId') == 990000000002)
+            with self.assertRaises(ValueError):
+                snapshot.verify_snapshot(current_contexts['terminal'], obs, classifier, predecessor=current_pending)
+            gate_node['isRequired'] = True
+            graph_path.write_bytes(context.canonical(graph))
+            self.assertTrue(snapshot.verify_snapshot(current_contexts['terminal'], obs, classifier,
+                                                     predecessor=current_pending)['gate']['enforced'])
+            gate_node['checkSuite']['app']['databaseId'] = 1
+            graph_path.write_bytes(context.canonical(graph))
+            with self.assertRaises(ValueError):
+                snapshot.verify_snapshot(current_contexts['terminal'], obs, classifier, predecessor=current_pending)
+            graph_path.write_bytes(original_graph)
+            protection_path.write_bytes(original_protection)
+            spec = current_contexts['terminal']['source']
+            path = obs / f"jobs-{spec['run_id']}-{spec['attempt']}.json"
+            original = path.read_bytes()
+            pages = json.loads(original)
+            gate_job = next(job for job in pages[0]['jobs'] if job['name'] == source.ci_attempt.GATE)
+            gate_job['started_at'] = '2026-11-11T23:59:59Z'
+            path.write_bytes(context.canonical(pages))
+            with self.assertRaises(ValueError):
+                snapshot.verify_snapshot(current_contexts['terminal'], obs, classifier, predecessor=current_pending)
+            path.write_bytes(original)
         bad_predecessor = json.loads(json.dumps(pending))
         bad_predecessor['groups'][0]['metadata_check_id'] += 1
         with self.assertRaises(ValueError):
@@ -1673,6 +1901,18 @@ raise SystemExit(cli.main(sys.argv[2:]))
                 snapshot.verify_snapshot(contexts['terminal'], observation, classifier, predecessor=pending)
         finally:
             suite_path.write_bytes(original)
+
+    def test_snapshot_refresh_rejects_final_protection_drift(self):
+        obj = {'kind': 'snapshot', 'repository': 'owner/repo', 'repository_id': 1,
+               'pr': {'base_ref': 'main'}, 'source': {'branch': 'feature'}}
+        original = {'required_status_checks': {'checks': [{'context': 'CI Complete', 'app_id': 15368}]}}
+        class Client:
+            def json(self, method, path):
+                return {'required_status_checks': {'checks': []}}, None
+        evidence = {'protection': original, 'completion_gate_required': True}
+        with mock.patch.object(cli, 'observe_authority', return_value={'runs': [], 'pr': {}}):
+            self.assertEqual(cli.refresh(obj, Path('.'), {}, client=Client(), evidence=evidence), ('blocked', True))
+        self.assertEqual(evidence, {'protection': original, 'completion_gate_required': True})
 
     def test_snapshot_cli_pending_to_terminal_and_readonly_refresh(self):
         fixture = ROOT / 'scripts/testdata/ci-evidence/snapshots.zip'
@@ -2439,6 +2679,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                 (case / 'artifacts' / (name.rsplit('-', 1)[1])).write_bytes(raw)
         observation = case / 'raw/observation'
         (observation / 'record.json').write_bytes(context.canonical(src))
+        (observation / 'workflow.yml').write_bytes(workflow)
         (observation / 'artifacts.json').write_bytes(files[f"artifacts-{source_run['id']}.json"])
         (observation / 'jobs.json').write_bytes(files[f"jobs-{source_run['id']}-{source_run['run_attempt']}.json"])
 
@@ -2697,6 +2938,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
         obj['schema_version'] = 1
         obj['repository_key'], obj['workspace_key'] = context.workspace_identity(ROOT)
         verifier = case / 'raw/observation/record.json'
+        workflow = (case / 'raw/observation/workflow.yml').read_bytes()
 
         def populate_case(target_case, target_obj, source_run_obj, title_run_obj, checks_map):
             for name in ('raw', 'artifacts'):
@@ -2710,6 +2952,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
             src_rec = context.strict_json((case / 'raw/observation/record.json').read_bytes())
             src_rec = dict(src_rec, run_id=source_run_obj['id'], run_attempt=source_run_obj['run_attempt'])
             (obs_dir / 'record.json').write_bytes(context.canonical(src_rec))
+            (obs_dir / 'workflow.yml').write_bytes(workflow)
             (obs_dir / 'jobs.json').write_bytes(context.canonical([{'total_count': len(api.jobs[source_run_obj['id']]),
                                                                     'jobs': api.jobs[source_run_obj['id']]}]))
             if not (obs_dir / 'artifacts.json').exists():
@@ -2759,6 +3002,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
             paths = [item.relative_to(ROOT).as_posix() for item in auth_dir.iterdir()]
             paths.append((obs_dir / 'jobs.json').relative_to(ROOT).as_posix())
             paths.append((obs_dir / 'record.json').relative_to(ROOT).as_posix())
+            paths.append((obs_dir / 'workflow.yml').relative_to(ROOT).as_posix())
             inputs = store.file_hashes(ROOT, paths)
             dependencies, refs = {}, {}
             for stage in cli.STAGES:
@@ -3074,7 +3318,8 @@ auth_dir = dst_case / "raw/final"
 obs_dir = dst_case / "raw/observation"
 paths = [item.relative_to(root).as_posix() for item in auth_dir.iterdir()]
 paths.extend(((obs_dir / "jobs.json").relative_to(root).as_posix(),
-              (obs_dir / "record.json").relative_to(root).as_posix()))
+              (obs_dir / "record.json").relative_to(root).as_posix(),
+              (obs_dir / "workflow.yml").relative_to(root).as_posix()))
 inputs = store.file_hashes(root, paths)
 deps, refs = {}, {}
 for stage in cli.STAGES:
@@ -3237,7 +3482,7 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
         frozen = ROOT / request['baseline']['summary']
         receipt_path = next((case / 'receipts').glob('finalize-*.json'))
         response_path = next(authority_dir.glob('response-*.json'))
-        for target in (frozen, receipt_path, response_path):
+        for target in (frozen, receipt_path, response_path, case / 'raw/observation/workflow.yml'):
             original = target.read_bytes()
             target.write_bytes(original + b' ')
             try:
@@ -3257,7 +3502,8 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
                 obs_dir = b_case / 'raw/observation'
                 paths = [item.relative_to(ROOT).as_posix() for item in b_auth_dir.iterdir() if item.name != 'unbound.json']
                 paths.extend(((obs_dir / 'jobs.json').relative_to(ROOT).as_posix(),
-                              (obs_dir / 'record.json').relative_to(ROOT).as_posix()))
+                              (obs_dir / 'record.json').relative_to(ROOT).as_posix(),
+                              (obs_dir / 'workflow.yml').relative_to(ROOT).as_posix()))
                 inputs = store.file_hashes(ROOT, paths)
                 for rfile in (b_case / 'receipts').glob('*.json'):
                     rfile.unlink()
@@ -3288,7 +3534,8 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
             log_file.write_bytes(context.canonical(log_data))
             paths = [item.relative_to(ROOT).as_posix() for item in b_auth_dir.iterdir() if item.name != extra_name]
             paths.extend(((obs_dir / 'jobs.json').relative_to(ROOT).as_posix(),
-                          (obs_dir / 'record.json').relative_to(ROOT).as_posix()))
+                          (obs_dir / 'record.json').relative_to(ROOT).as_posix(),
+                          (obs_dir / 'workflow.yml').relative_to(ROOT).as_posix()))
             inputs = store.file_hashes(ROOT, paths)
             for rfile in (b_case / 'receipts').glob('*.json'):
                 rfile.unlink()
@@ -4007,6 +4254,8 @@ class ScannerJobEvidenceTests(unittest.TestCase):
 
     def test_backend_topology_steps_and_metadata_are_strict(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_bytes()
+        if source.ci_attempt.has_gate(workflow):
+            workflow = workflow.split(b'\n  ci-complete:\n', 1)[0] + b'\n'
         self.assertTrue(source.workflow_has_backend_shards(workflow))
         old = b'jobs:\n  scanner-definitions:\n  postgres-shard-1:\n  postgres-shard-2:\n  postgres-shard-3:\n'
         jobs = self.jobs(scanner=True, shards=True, backend=True)
@@ -4071,6 +4320,51 @@ class ScannerJobEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 snapshot.inventory(workflow.replace(old_gate, new_gate, 1))
 
+    def test_protection_transition_and_attempt_windows(self):
+        import copy
+        workflow = (ROOT / '.github/workflows/ci.yml').read_bytes()
+        self.assertTrue(source.ci_attempt.has_gate(workflow))
+        checks = [{'context': name, 'app_id': 15368} for name in (*snapshot.NAMES, 'PR Title')]
+        protection = {'required_status_checks': {'strict': True, 'checks': checks},
+                      'enforce_admins': {'enabled': True}}
+        self.assertFalse(source.protection_gate(workflow, protection))
+        protection['required_status_checks']['checks'].append({'context': source.ci_attempt.GATE, 'app_id': 15368})
+        self.assertTrue(source.protection_gate(workflow, protection))
+        with self.assertRaises(ValueError):
+            source.protection_gate(b'fixture workflow\n', protection)
+        for mutate in (lambda p: p['required_status_checks']['checks'].append(dict(checks[0])),
+                       lambda p: p['required_status_checks']['checks'][-1].update(app_id=1),
+                       lambda p: p['enforce_admins'].update(enabled=False),
+                       lambda p: p['required_status_checks'].update(strict=False)):
+            candidate = copy.deepcopy(protection)
+            mutate(candidate)
+            with self.assertRaises(ValueError):
+                source.protection_gate(workflow, candidate)
+        head = 'a' * 40
+        run = {'id': 123, 'run_attempt': 2, 'head_sha': head,
+               'run_started_at': '2026-01-02T00:00:00Z'}
+        job = {'id': 456, 'run_id': 123, 'run_attempt': 2, 'head_sha': head,
+               'status': 'completed', 'conclusion': 'success',
+               'started_at': '2026-01-02T00:00:01Z', 'completed_at': '2026-01-02T00:01:00Z'}
+        source.validate_attempt_window(run, job)
+        for field, value in (('started_at', '2026-01-01T00:00:00Z'),
+                             ('completed_at', '2026-01-01T00:00:00Z')):
+            candidate = dict(job, **{field: value})
+            with self.assertRaises(ValueError):
+                source.validate_attempt_window(run, candidate)
+        # Legacy archives may omit the run timestamp; do not invent one for replay.
+        source.validate_attempt_window({k: v for k, v in run.items() if k != 'run_started_at'}, job)
+        run['head_branch'] = 'main'
+        job.update(name='producer', steps=[{'name': 'upload', 'status': 'completed', 'conclusion': 'success'}])
+        artifact = {'id': 1, 'name': 'evidence', 'expired': False, 'digest': 'sha256:' + 'b' * 64,
+                    'created_at': '2026-01-02T00:00:30Z',
+                    'workflow_run': {'id': 123, 'repository_id': 9, 'head_repository_id': 9,
+                                     'head_sha': head, 'head_branch': 'main'}}
+        source.select_attempt_artifact([artifact], [job], run, 2, 'evidence', 'producer', 'upload', repository_id=9)
+        copied = dict(job, started_at='2026-01-01T00:00:00Z')
+        with self.assertRaises(ValueError):
+            source.select_attempt_artifact([artifact], [copied], run, 2, 'evidence', 'producer', 'upload', repository_id=9)
+
     def test_shard_run_outcomes_and_attempt_identity(self):
         head = 'a' * 40
         repository = {'id': 1234, 'full_name': 'fixture/example'}
@@ -4123,6 +4417,21 @@ class ScannerJobEvidenceTests(unittest.TestCase):
                               'workflow_run': {'id': 123, 'repository_id': 1234, 'head_repository_id': 1234,
                                                'head_sha': head, 'head_branch': 'main'}})
         source.validate_live_jobs(obj, run, jobs, artifacts)
+        workflow = (ROOT / '.github/workflows/ci.yml').read_bytes()
+        with self.assertRaises(source.Pending):
+            source.validate_live_jobs(obj, run, jobs, artifacts, workflow=workflow)
+        gate = {'id': 9999, 'name': source.ci_attempt.GATE, 'run_id': 123, 'run_attempt': 2,
+                'head_sha': head, 'status': 'in_progress', 'conclusion': None,
+                'started_at': '2026-01-01T00:00:00Z', 'completed_at': None, 'steps': []}
+        jobs.append(gate)
+        with self.assertRaises(source.Pending):
+            source.validate_live_jobs(obj, run, jobs, artifacts, workflow=workflow)
+        gate.update(status='completed', conclusion='success')
+        source.validate_live_jobs(obj, run, jobs, artifacts, workflow=workflow)
+        gate['conclusion'] = 'cancelled'
+        with self.assertRaises(source.RemoteFailure):
+            source.validate_live_jobs(obj, run, jobs, artifacts, workflow=workflow)
+        jobs.remove(gate)
         for name in sorted(source.BACKEND_NAMES | {'Backend Test & Build'}):
             backend = by_name[name]
             backend.update(status='in_progress', conclusion=None)

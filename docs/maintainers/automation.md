@@ -294,6 +294,19 @@ PR 打开、更新提交、重新打开及编辑均触发 CI 和独立的
 通过 GitHub API 读取当前 PR 标题并复用标题校验脚本；API 失败或标题为空即失败。
 旧工作流定义的历史运行重跑仍使用其原始行为，应核对当前标题对应的有效检查结果。
 
+`CI Complete` 直接等待全部 CI 作业，按 `always()` 进入汇总并拒绝取消。普通 PR、
+Release PR 和 `main` push 的源码路径要求分类及所有依赖成功，并从当前 attempt 的
+jobs 清单逐项核对实际执行，包括 PostgreSQL 分片与汇总、后端各路与汇总、前端、
+浏览器、定时备份、迁移、文档、扫描器及两个架构的 Core、Worker 闭包与构建扫描。
+仅检查矩阵的整体结果无法发现缺少某个架构。汇总不重复执行测试，也不等待自身的终态。
+下游取证、源码复用和发布还要核对该版本工作流声明的汇总本身已执行成功。
+
+完整重跑选择 **Re-run all jobs**。失败作业重跑或指定作业重跑可能为未执行的成功作业
+分配新 ID 和新 `run_attempt`。除核对仓库、run、attempt、head SHA、作业和关键步骤，
+还须将执行时间与本次 `run_started_at` 比较，排除沿用的旧执行。PR jobs 的 head SHA
+与实际检出的合并候选 SHA 分别核对。后端完成证明和 PostgreSQL 分片制品仍独立绑定
+本次执行。保留原始证据的步骤见[可恢复 CI 取证](#可恢复-ci-取证)。
+
 CI 的 `CI Event Classification` 记录事件、实际 checkout 和来源身份。只有 `edited`
 事件的变化明确仅含标题或正文，且权威 PR 状态、候选源码和可用来源记录均匹配，
 才归类为 metadata；未知变化、身份漂移或证据缺失／不可读取均保守运行完整源码检查。
@@ -325,6 +338,10 @@ neutral 等非成功终态，或证据不可读取、身份不匹配、验证超
 其余源码作业仍在作业级排除 metadata。metadata 的实际步骤状态、来源及新 check 身份
 和有效保护状态须在 GitHub 上逐项验证，不能仅凭配置推断通过。
 
+metadata 路径的 `CI Complete` 在三个验证者结束后运行。仅分类和三个验证者应当成功，
+其余源码依赖必须明确跳过。验证者在来源完成后核对整套源码作业，不能仅依赖来源
+workflow 的结论。汇总再次读取固定来源，若等待期间来源已重跑或不再成功，立即阻断。
+
 使用新版 PR Overview 时，可从页首 `Merge status` 查看 required、等待及实际结论，
 在 `Checks` 按提交、workflow 和运行查看步骤与日志；同时核对当前候选的有效合并状态。
 metadata 验证成功不能代替合并后同 SHA `main` push 的完整 CI 或发布证明。
@@ -333,6 +350,28 @@ CI 将 push 与 PR 的并发组分开：同一 PR 的 opened／synchronize／reo
 可替代较旧的同组源码运行，每次 edited 使用独立运行组，不取消其他源码运行或同 SHA
 的 main push。PR Metadata 使用独立的 PR 并发组，只取消其自身较旧的标题运行。
 合并后的正文仍可用于 Release Please override 和发行说明审阅，规则见[发布手册](release.md)。
+
+### 启用完整合并检查
+
+1. 在改动进入 `main` 前人工核对完整运行和 `CI Complete`。确认该名称在最近七天内
+   由本仓库 GitHub Actions 成功报告。先让仍需合并的旧 PR 更新到包含该工作流的基线，
+   确认当前候选均已产生同名检查。旧定义的重跑不会新增作业。
+2. 保存 `gh api repos/{owner}/{repo}/branches/main/protection` 的当前配置，核对
+   `gh api repos/{owner}/{repo}/rules/branches/main`。在 Settings → Branches 编辑
+   `main` 的现有保护规则，在 required status checks 中追加 `CI Complete`，来源选择
+   GitHub Actions（App ID `15368`）。保留 `PR Title`、`Backend Test & Build`、
+   `Frontend Test & Build`、`Doc Freshness Check` 的原应用绑定、严格同步、管理员约束、
+   会话解决要求及其余设置。不要以同名任意来源检查替代。
+3. 再读保护配置，确认 `required_status_checks.checks` 包含全部五项且 `strict=true`。
+   在当前 PR 的合并框及 GraphQL `statusCheckRollup` 核对当前 suite 的 `CI Complete`
+   为 `isRequired=true`，确认等待期间阻断、完成后明确成功。分别观察完整 PR 与仅编辑
+   标题或正文的 PR。合并后另核同 SHA 的 `main` push。未看到实际保护前仍按过渡期处理。
+4. 若需回滚，先仅移除新增的 required 项，复核原四项和其它设置，再按 PR 流程回退
+   工作流和配套验证策略。回滚期间人工等待全部必跑作业和整个 CI 成功。
+
+[GitHub 对 required checks 的处理](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+接受 `skipped` 和 `neutral`。保护设置本身无法区分这些结论和明确成功，不能为汇总添加
+会跳过整个作业的条件，也不能以合并按钮可用代替当前候选取证。
 
 ### 可恢复 CI 取证
 
@@ -388,13 +427,17 @@ workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要�
 变化，保留实际可得的部分证据并明确记录缺口，不能事后补造 pending 或以其他运行
 代替；失败终态也不能记为成功。
 
+pending 时允许 `CI Complete` 尚未登记。已登记的汇总须保留 job 和 check ID，
+终态逐一核对。成功终态不能缺少源码或 metadata 汇总。收尾复核期间若保护要求变化，
+本次观察失效，不能把之后启用的保护记作本次已验证的状态。
+
 私有 case 连同原始 request、各阶段 receipt、原始 ZIP、实际 Go verifier 和命令输出
 一并保留。完成后执行离线 `verify`，确认 `state=complete`、`verification=passed`；
 需要当前采用或 PR 保护结论时另核 `live_eligibility` 和有效 required checks，分别
 记录观察时间与结果。部分或未完成的 case 如实报告，不能称为完整四阶段证明。
 
-源码取证按已认证的执行工作流精确匹配作业身份。原有流程为 15 项，增加 `Scanner Definitions`
-后为 16 项，再增加三个 PostgreSQL 分片后为 19 项，加入三个后端执行作业后为 22 项。
+源码取证按已认证的执行工作流精确匹配作业身份，包括该版声明的 `Scanner Definitions`、
+PostgreSQL 分片、后端执行作业和 `CI Complete`。矩阵按架构逐项验证。
 不同版本的作业集合不能互换。保留旧流程的原始记录和不可变 receipt；复验须使用与
 证据身份相符的工具和工作区，不能把历史结论作为新的实时资格。
 
@@ -505,10 +548,11 @@ PR 源码完成证明后若因标题或正文 `edited` 产生新一轮检查，�
 前端和文档分别为 `2/17/6`，共 25 项；历史工作流为 `14/17/6`，共 37 项），或在编辑触发
 新完整源码证明时等于当前新 source case 的 tuple。该路径仍保持无写入只读，网络操作仅限认证
 REST GET（含 `filter=latest`、`filter=all` 与 `actions/runs` 完整分页及返回前二次复核）
-和固定只读 `POST /graphql` PR rollup 查询（禁止 GraphQL mutation），核对四个 required
-名称／App 15368 在两份 REST 集合中均恰为“基线旧 check + 声明当前 check”、相关工作流运行集合
-恰为基线与当前声明的并集，且四个当前 check 在 `OPEN`／`MERGEABLE`／`CLEAN` 的 PR rollup
-中均为 `COMPLETED`／`SUCCESS`／`isRequired=true`。额外运行或 check、未知 suite、将基线当当前
+和固定只读 `POST /graphql` PR rollup 查询（禁止 GraphQL mutation），核对受保护名称／App
+15368 在两份 REST 集合中均恰为“基线旧 check + 声明当前 check”、相关工作流运行集合
+恰为基线与当前声明的并集，且当前必需检查在 `OPEN`／`MERGEABLE`／`CLEAN` 的 PR rollup
+中均为 `COMPLETED`／`SUCCESS`／`isRequired=true`。新工作流在原四项保护的过渡期也须
+核对 `CI Complete` 成功，只有追加第五项后才能声明平台强制。额外运行或 check、未知 suite、将基线当当前
 或第二轮编辑观察均返回 `blocked`；声明身份、attempt、PR 或指针漂移返回 `state=stale`、
 `live_eligibility=blocked`。
 
