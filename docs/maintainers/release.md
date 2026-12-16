@@ -408,7 +408,7 @@ Core curl `8.22.0-r0` → `8.23.0-r0` 同样保留不可安装旧锁定、同版
 1. 从发布工作流自身的不可变提交加载验证策略，一次解析并冻结源码 SHA。
 2. 等待同仓库 `main` 的同 SHA、`push` 事件、完整 `ci.yml` 成功，默认最多 90 分钟；验证任务超时为 95 分钟，预留 checkout 和 API 调用开销。缺失、未完成、失败、取消或超时均拒绝发布，新的失败运行不能被旧成功掩盖。`PostgreSQL Migration Parity` 核验同一次 attempt 的全部三个分片，发行取证仍使用该作业产生的[完整归档](automation.md#可恢复-ci-取证)。对声明三个后端执行作业的源码工作流，发布验证还读取所选 attempt 的完整作业清单，确认三个执行作业和 `Backend Test & Build` 汇总各自成功并匹配 run、attempt 和 SHA；缺失、重复或身份不符即拒绝，不能用先前 attempt 的成功补全。历史未拆分工作流沿用原有完整 CI 判断。完整取证按已认证工作流核验对应作业集合。单个执行作业、分片、PR 或 metadata 成功均不能替代 main 的完整结果。需要重跑时选择 **Re-run all jobs**。
 3. 在原生 amd64/arm64 runner 分别构建并按 digest 推送。对内置 Worker 镜像，各平台按 digest 拉取刚构建的镜像，运行大归档扫描验收，并用显式 `TRIVY_PLATFORM` 扫描同一 digest。重发早于内置 Worker 的历史源码时继续执行平台漏洞扫描。
-4. 提升 multi-arch manifest/tag 前再次验证同 SHA CI；只有全部平台任务成功才发布正式标签。
+4. 提升 multi-arch manifest/tag 前再次验证同 SHA CI；只有全部平台任务成功才发布正式标签。清单作业使用 Docker 内置驱动，通过 `buildx imagetools` 合并已扫描的平台 digest 并读取发布摘要，无需另起 BuildKit 容器。
 5. 发布后生成 provenance attestation 和摘要，记录源码 SHA、CI run、平台 digest 与扫描结论。
 
 发布工作流使用 Docker Hub 凭据登录；各平台将 digest 作为短期 Actions 制品传给
