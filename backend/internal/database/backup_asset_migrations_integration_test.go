@@ -4263,7 +4263,7 @@ func TestBackupAssetMigration073ReleasePropagation(t *testing.T) {
 }
 
 func TestBackupAssetMigration073CISelectorRecognition(t *testing.T) {
-	if err := validateRequiredPostgresWorkflow(loadPostgresWorkflowJob(t)); err != nil {
+	if err := validateRequiredPostgresWorkflow(loadCIWorkflow(t)); err != nil {
 		t.Fatal(err)
 	}
 	assertRequiredInventoryTests(t, "./internal/database", "TestBackupAssetMigration073Postgres")

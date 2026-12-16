@@ -83,6 +83,13 @@ def source_fixture(profile, *, browser_count=87, workflow=b'fixture workflow\n')
     steps = {name: {'Checkout': 'success'} for name in source.JOB_NAMES}
     if source.workflow_has_scanner(workflow):
         steps['Scanner Definitions'] = {'Checkout': 'success', 'Select signed scanner definitions': 'success'}
+    if source.workflow_has_shards(workflow):
+        for name in source.SHARD_NAMES:
+            steps[name] = {'Checkout': 'success', 'Run required PostgreSQL inventory': 'success',
+                           'Upload required PostgreSQL shard evidence': 'success'}
+        steps['PostgreSQL Shard 1'].update({'Test required PostgreSQL runner protocol': 'success',
+                                           'Run PostgreSQL backup and restore round-trip': 'success'})
+        steps['PostgreSQL Migration Parity']['Verify required PostgreSQL shards'] = 'success'
     for arch in ('amd64', 'arm64'):
         steps[f'Docker Build ({arch})'].update({name: 'success' for name in (
             'Run asset-content Nginx live gateway probe', 'Build Docker image', 'Inspect local Core image',
@@ -786,7 +793,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
                             self.assertEqual(dict(counts), before)
                             summary = json.loads((target / 'summary.json').read_bytes())
                             verification = json.loads((target / summary['verification_path']).read_bytes())
-                            self.assertEqual(verification['jobs'], 16)
+                            self.assertEqual(verification['jobs'], 19 if source.workflow_has_shards(workflow) else 16)
                             self.assertIn('verify', summary['receipts'])
                             self.assertIn('Scanner Definitions',
                                           {item['job'] for item in verification['checkout_logs']})
@@ -3855,13 +3862,151 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
 
 
 class ScannerJobEvidenceTests(unittest.TestCase):
-    def jobs(self, *, scanner=False):
-        names = sorted(source.JOB_NAMES | ({'Scanner Definitions'} if scanner else set()))
-        return [{'id': index, 'name': name, 'status': 'completed', 'conclusion': 'success',
+    def jobs(self, *, scanner=False, shards=False):
+        names = sorted(source.JOB_NAMES | ({'Scanner Definitions'} if scanner else set()) |
+                       (source.SHARD_NAMES if shards else set()))
+        jobs = [{'id': index, 'name': name, 'status': 'completed', 'conclusion': 'success',
                  'steps': [{'name': step, 'status': 'completed', 'conclusion': 'success'}
                            for step in (('Checkout', 'Select signed scanner definitions')
                                         if name == 'Scanner Definitions' else ('Checkout',))]}
                 for index, name in enumerate(names, 1)]
+        if shards:
+            for job in jobs:
+                steps = []
+                if job['name'] in source.SHARD_NAMES:
+                    steps = ['Run required PostgreSQL inventory', 'Upload required PostgreSQL shard evidence']
+                    if job['name'] == 'PostgreSQL Shard 1':
+                        steps += ['Test required PostgreSQL runner protocol',
+                                  'Run PostgreSQL backup and restore round-trip']
+                elif job['name'] == 'PostgreSQL Migration Parity':
+                    steps = ['Verify required PostgreSQL shards', 'Upload required PostgreSQL evidence']
+                job['steps'].extend({'name': step, 'status': 'completed', 'conclusion': 'success'} for step in steps)
+        return jobs
+
+    def test_shard_topology_and_successful_steps_are_strict(self):
+        old = b'jobs:\n  scanner-definitions:\n'
+        current = (ROOT / '.github/workflows/ci.yml').read_bytes()
+        self.assertTrue(source.workflow_has_shards(current))
+        jobs = self.jobs(scanner=True, shards=True)
+        source.validate_workflow_jobs(current, jobs)
+        self.assertEqual(len(jobs), 19)
+        for workflow, candidate in ((old, jobs), (current, self.jobs(scanner=True)),
+                                    (current, jobs[:-1]), (current, jobs + [dict(jobs[-1], id=999)])):
+            with self.subTest(count=len(candidate)), self.assertRaises(RuntimeError):
+                source.validate_workflow_jobs(workflow, candidate)
+        for name, step_name in (
+            *((name, step) for name in sorted(source.SHARD_NAMES)
+              for step in ('Run required PostgreSQL inventory', 'Upload required PostgreSQL shard evidence')),
+            ('PostgreSQL Shard 1', 'Test required PostgreSQL runner protocol'),
+            ('PostgreSQL Shard 1', 'Run PostgreSQL backup and restore round-trip'),
+            ('PostgreSQL Migration Parity', 'Verify required PostgreSQL shards'),
+            ('PostgreSQL Migration Parity', 'Upload required PostgreSQL evidence')):
+            for outcome in ('missing', 'duplicate', 'failure', 'cancelled', 'skipped'):
+                candidate = self.jobs(scanner=True, shards=True)
+                job = next(job for job in candidate if job['name'] == name)
+                step = next(step for step in job['steps'] if step['name'] == step_name)
+                if outcome == 'missing':
+                    job['steps'].remove(step)
+                elif outcome == 'duplicate':
+                    job['steps'].append(dict(step))
+                else:
+                    step['conclusion'] = outcome
+                with self.subTest(job=name, step=step_name, outcome=outcome), self.assertRaises(RuntimeError):
+                    source.validate_workflow_jobs(current, candidate)
+        for malformed in (current.replace(b'  postgres-shard-1:\n', b''),
+                          current + b'\n  postgres-shard-1:\n',
+                          current + b'\n  postgres-shard-4:\n'):
+            with self.assertRaises(RuntimeError):
+                source.workflow_has_shards(malformed)
+
+    def test_shard_run_outcomes_and_attempt_identity(self):
+        head = 'a' * 40
+        repository = {'id': 1234, 'full_name': 'fixture/example'}
+        run = {'id': 123, 'run_attempt': 2, 'event': 'push', 'head_sha': head,
+               'head_branch': 'main', 'path': '.github/workflows/ci.yml',
+               'repository': repository, 'head_repository': repository,
+               'status': 'completed', 'conclusion': 'success'}
+        obj = {'repository': 'fixture/example', 'repository_id': 1234,
+               'source': {'run_id': 123, 'attempt': 2, 'event': 'push', 'head_sha': head, 'branch': 'main'}}
+        jobs = self.jobs(scanner=True, shards=True)
+        for job in jobs:
+            job.update(run_id=123, run_attempt=2, head_sha=head)
+        source.validate_run_jobs(obj, run, jobs)
+        for outcome in ('failure', 'cancelled', 'skipped'):
+            for name in sorted(source.SHARD_NAMES | {'PostgreSQL Migration Parity'}):
+                candidate = [dict(job) for job in jobs]
+                next(job for job in candidate if job['name'] == name)['conclusion'] = outcome
+                with self.subTest(name=name, outcome=outcome), self.assertRaises(RuntimeError):
+                    source.validate_run_jobs(obj, run, candidate)
+        for field, value in (('run_attempt', 1), ('run_id', 124), ('head_sha', 'b' * 40)):
+            candidate = [dict(job) for job in jobs]
+            next(job for job in candidate if job['name'] == 'PostgreSQL Shard 2')[field] = value
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                source.validate_run_jobs(obj, run, candidate)
+
+    def test_live_shards_preserve_pending_and_reject_failed_attempts(self):
+        head = 'a' * 40
+        run = {'id': 123, 'run_attempt': 2, 'head_sha': head, 'head_branch': 'main'}
+        obj = {'repository_id': 1234}
+        jobs = self.jobs(scanner=True, shards=True)
+        for job in jobs:
+            job.update(run_id=123, run_attempt=2, head_sha=head,
+                       started_at='2026-01-01T00:00:00Z', completed_at='2026-01-01T00:10:00Z')
+        by_name = {job['name']: job for job in jobs}
+        required = [('ci-event-123-2', 'CI Event Classification', 'Upload CI event record'),
+                    ('required-postgres-evidence', 'PostgreSQL Migration Parity', 'Upload required PostgreSQL evidence'),
+                    ('asset-worker-profile-signing-evidence-amd64', 'Asset Worker Build & Scan (amd64)',
+                     'Upload Worker profile signing evidence')]
+        required += [(name, producer, source.UPLOAD_STEPS[producer])
+                     for name, (producer, _) in source.ARTIFACTS.items()]
+        artifacts = []
+        for index, (name, producer, step_name) in enumerate(required, 1):
+            step = next((step for step in by_name[producer]['steps'] if step['name'] == step_name), None)
+            if step is None:
+                step = {'name': step_name, 'status': 'completed', 'conclusion': 'success'}
+                by_name[producer]['steps'].append(step)
+            step['completed_at'] = '2026-01-01T00:01:00Z'
+            artifacts.append({'id': index, 'name': name, 'expired': False, 'digest': 'sha256:' + 'b' * 64,
+                              'created_at': '2026-01-01T00:00:30Z',
+                              'workflow_run': {'id': 123, 'repository_id': 1234, 'head_repository_id': 1234,
+                                               'head_sha': head, 'head_branch': 'main'}})
+        source.validate_live_jobs(obj, run, jobs, artifacts)
+        shard = by_name['PostgreSQL Shard 2']
+        shard.update(status='in_progress', conclusion=None)
+        with self.assertRaises(source.Pending):
+            source.validate_live_jobs(obj, run, jobs, artifacts)
+        for conclusion in ('failure', 'cancelled', 'skipped'):
+            shard.update(status='completed', conclusion=conclusion)
+            with self.subTest(conclusion=conclusion), self.assertRaises(source.RemoteFailure):
+                source.validate_live_jobs(obj, run, jobs, artifacts)
+        shard.update(status='completed', conclusion='success', run_attempt=1)
+        with self.assertRaises(store.IntegrityError):
+            source.validate_live_jobs(obj, run, jobs, artifacts)
+
+    def test_metadata_shards_and_terminal_failure_snapshots(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_bytes()
+        jobs = self.jobs(scanner=True, shards=True)
+        skipped = [{'name': name, 'status': 'completed', 'conclusion': 'skipped'}
+                   for name in sorted(source.SHARD_NAMES | {'Scanner Definitions'})]
+        snapshot.verify_job_inventory(workflow, jobs, skipped)
+        for outcome in ('failure', 'cancelled', 'skipped'):
+            failed = self.jobs(scanner=True, shards=True)
+            next(job for job in failed if job['name'] == 'PostgreSQL Shard 2').update(
+                conclusion=outcome, steps=[])
+            snapshot.verify_job_inventory(workflow, failed, skipped)
+        for outcome in ('missing', 'duplicate', 'failure', 'cancelled', 'success', 'pending'):
+            candidate = [dict(job) for job in skipped]
+            shard = next(job for job in candidate if job['name'] == 'PostgreSQL Shard 2')
+            if outcome == 'missing':
+                candidate.remove(shard)
+            elif outcome == 'duplicate':
+                candidate.append(dict(shard))
+            elif outcome == 'pending':
+                shard.update(status='in_progress', conclusion=None)
+            else:
+                shard['conclusion'] = outcome
+            with self.subTest(outcome=outcome), self.assertRaises(RuntimeError):
+                source.validate_metadata_scanner(workflow, candidate)
 
     def test_source_inventory_bound_to_authenticated_old_or_new_workflow(self):
         old, new = b'jobs:\n  classify:\n', b'jobs:\n  scanner-definitions:\n'

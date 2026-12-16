@@ -87,7 +87,8 @@ func TestUnrelatedPostgres(t *testing.T) {}`,
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "inventory.json")
-				if err := os.WriteFile(path, []byte(tc.inventory), 0600); err != nil {
+				fixture := strings.ReplaceAll(tc.inventory, `"groups":[{"package":`, `"groups":[{"shard":1,"package":`)
+				if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
 					t.Fatal(err)
 				}
 				inv, err := Load(path)

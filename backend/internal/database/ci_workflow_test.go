@@ -43,6 +43,7 @@ type ciWorkflowRunDefaults struct {
 }
 
 type ciWorkflowStep struct {
+	ID               string            `yaml:"id"`
 	Name             string            `yaml:"name"`
 	Run              string            `yaml:"run"`
 	WorkingDirectory string            `yaml:"working-directory"`
@@ -390,10 +391,14 @@ func validateProtectedSourceWorkflow(workflow ciWorkflow) error {
 
 const requiredPostgresTestDSN = "postgres://postgres:FAKE_POSTGRES_PASSWORD_FOR_TEST_ONLY@127.0.0.1:5432/xirang_test?sslmode=disable"
 
-const requiredPostgresRunnerCommand = `bash ../scripts/run-required-postgres-tests.sh --evidence-dir "${{ runner.temp }}/required-postgres-evidence"`
-
+const requiredPostgresRunnerCommand = `bash ../scripts/run-required-postgres-tests.sh --shard "${GITHUB_JOB##*-}" --evidence-dir "${{ runner.temp }}/required-postgres-evidence"`
+const requiredPostgresMergeCommand = `bash ../scripts/run-required-postgres-tests.sh --merge-dir "${{ runner.temp }}/pg-shards" --evidence-dir "${{ runner.temp }}/required-postgres-evidence"`
 const requiredPostgresSourceGate = "${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}"
+const requiredPostgresAggregateGate = "${{ always() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}"
 const requiredPostgresJobName = "${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' && 'Metadata only / PostgreSQL Migration Parity' || 'PostgreSQL Migration Parity' }}"
+const requiredPostgresShardOne = "${{ github.job == 'postgres-shard-1' }}"
+const requiredPostgresEvidencePath = "${{ runner.temp }}/required-postgres-evidence"
+const requiredPostgresArtifactPrefix = "required-postgres-${{ github.run_id }}-${{ github.run_attempt }}-"
 
 var requiredPostgresEnvironment = []string{
 	"REQUIRE_POSTGRES_MIGRATION_TEST", "REQUIRE_POSTGRES_RECOVERY_TEST",
@@ -405,93 +410,147 @@ var requiredPostgresEnvironment = []string{
 	"REQUIRE_POSTGRES_REPOSITORY_TEST", "REQUIRE_POSTGRES_PRODUCER_RETENTION_TEST",
 }
 
-func loadPostgresWorkflowJob(t *testing.T) ciWorkflowJob {
-	t.Helper()
-	workflow := loadCIWorkflow(t)
-	job, ok := workflow.Jobs["postgres-migration"]
-	if !ok {
-		t.Fatal("CI workflow has no postgres-migration job")
+func validateRequiredPostgresWorkflow(workflow ciWorkflow) error {
+	identity := map[string]string{
+		"GITHUB_REPOSITORY": "${{ github.repository }}", "GITHUB_RUN_ID": "${{ github.run_id }}",
+		"GITHUB_RUN_ATTEMPT": "${{ github.run_attempt }}", "GITHUB_SHA": "${{ github.sha }}",
 	}
-	return job
-}
-
-func validateRequiredPostgresWorkflow(job ciWorkflowJob) error {
-	if job.If != requiredPostgresSourceGate || !slices.Equal(job.Needs, []string{"classify"}) || job.Name != requiredPostgresJobName {
-		return fmt.Errorf("postgres job does not use the required source gate, dependency, and isolated metadata name")
-	}
-	if job.Env["TEST_POSTGRES_DSN"] != requiredPostgresTestDSN {
-		return fmt.Errorf("postgres job has an unexpected test DSN")
-	}
-	if job.Services["postgres"].Image == "" {
-		return fmt.Errorf("postgres service is missing")
-	}
-	for _, key := range requiredPostgresEnvironment {
-		if job.Env[key] != "1" {
-			return fmt.Errorf("required environment %s is not enabled", key)
+	for shard := 1; shard <= 3; shard++ {
+		id := fmt.Sprintf("postgres-shard-%d", shard)
+		job, ok := workflow.Jobs[id]
+		if !ok || job.Name != fmt.Sprintf("PostgreSQL Shard %d", shard) || job.If != requiredPostgresSourceGate ||
+			!slices.Equal(job.Needs, []string{"classify"}) || job.Defaults.Run.WorkingDirectory != "backend" {
+			return fmt.Errorf("%s has invalid name, dependency, gate or working directory", id)
+		}
+		if job.Env["TEST_POSTGRES_DSN"] != requiredPostgresTestDSN || job.Services["postgres"].Image == "" {
+			return fmt.Errorf("%s has no PostgreSQL service or test DSN", id)
+		}
+		for key, value := range identity {
+			if job.Env[key] != value {
+				return fmt.Errorf("%s has invalid identity %s", id, key)
+			}
+		}
+		for _, key := range requiredPostgresEnvironment {
+			if job.Env[key] != "1" {
+				return fmt.Errorf("%s does not enable %s", id, key)
+			}
+		}
+		wantSteps := []string{"Checkout", "Identify PostgreSQL shard", "Setup Go", "Install recovery integration tools", "Download modules", "Test required PostgreSQL runner protocol", "Run required PostgreSQL inventory", "Upload required PostgreSQL shard evidence", "Run PostgreSQL backup and restore round-trip"}
+		if len(job.Steps) != len(wantSteps) {
+			return fmt.Errorf("%s invalid step count", id)
+		}
+		goTest := regexp.MustCompile(`\bgo[[:space:]]+test\b`)
+		steps := make(map[string]ciWorkflowStep)
+		for i, step := range job.Steps {
+			if step.Name != wantSteps[i] {
+				return fmt.Errorf("%s invalid step %d", id, i)
+			}
+			if _, exists := steps[step.Name]; exists {
+				return fmt.Errorf("%s duplicate step %q", id, step.Name)
+			}
+			steps[step.Name] = step
+			if goTest.MatchString(step.Run) || strings.Contains(step.Run, "cmd/required-postgres-tests") {
+				return fmt.Errorf("%s has a direct Go test", id)
+			}
+			if strings.Contains(step.Run, "run-required-postgres-tests.sh") && step.Name != "Run required PostgreSQL inventory" {
+				return fmt.Errorf("%s has an extra inventory runner", id)
+			}
+		}
+		checkout := steps["Checkout"]
+		if !checkoutFullSHAReference.MatchString(checkout.Uses) || checkout.With["ref"] != "${{ github.sha }}" || checkout.If != "" {
+			return fmt.Errorf("%s invalid checkout", id)
+		}
+		for _, name := range []string{"Setup Go", "Install recovery integration tools", "Download modules"} {
+			if steps[name].If != "" {
+				return fmt.Errorf("%s has conditional %s", id, name)
+			}
+		}
+		if !regexp.MustCompile(`^actions/setup-go@[0-9a-f]{40}$`).MatchString(steps["Setup Go"].Uses) {
+			return fmt.Errorf("%s has unpinned Go setup", id)
+		}
+		identify := steps["Identify PostgreSQL shard"]
+		if identify.ID != "shard" || identify.If != "" || !strings.Contains(identify.Run, `postgres-shard-[123]) echo "number=${GITHUB_JOB##*-}"`) ||
+			!strings.Contains(identify.Run, "exit 1") {
+			return fmt.Errorf("%s invalid shard identity", id)
+		}
+		runner := steps["Run required PostgreSQL inventory"]
+		if runner.Run != requiredPostgresRunnerCommand || runner.If != "" || runner.WorkingDirectory != "" ||
+			runner.Env["TEST_COMPOSED_POSTGRES_CONTAINER"] != "${{ job.services.postgres.id }}" {
+			return fmt.Errorf("%s invalid inventory runner", id)
+		}
+		protocol := steps["Test required PostgreSQL runner protocol"]
+		if protocol.If != requiredPostgresShardOne || protocol.Run != "bash ../scripts/run-required-postgres-tests.test.sh" {
+			return fmt.Errorf("%s invalid protocol test", id)
+		}
+		backup := steps["Run PostgreSQL backup and restore round-trip"]
+		if backup.If != requiredPostgresShardOne || backup.WorkingDirectory != "." ||
+			backup.Env["POSTGRES_SERVICE_CONTAINER"] != "${{ job.services.postgres.id }}" ||
+			!strings.Contains(backup.Run, "postgres-backup-restore.integration.test.sh") {
+			return fmt.Errorf("%s invalid backup/restore", id)
+		}
+		upload := steps["Upload required PostgreSQL shard evidence"]
+		if !regexp.MustCompile(`^actions/upload-artifact@[0-9a-f]{40}$`).MatchString(upload.Uses) || upload.If != "${{ always() }}" ||
+			upload.With["name"] != requiredPostgresArtifactPrefix+"${{ steps.shard.outputs.number }}" ||
+			upload.With["path"] != requiredPostgresEvidencePath || upload.With["if-no-files-found"] != "error" {
+			return fmt.Errorf("%s invalid shard evidence upload", id)
 		}
 	}
-	goTest := regexp.MustCompile(`\bgo[[:space:]]+test\b`)
-	runners, selftests, uploads, backups, checkouts := 0, 0, 0, 0, 0
-	for _, step := range job.Steps {
-		if strings.HasPrefix(step.Uses, "actions/checkout@") {
-			if !checkoutFullSHAReference.MatchString(step.Uses) || step.With["ref"] != "${{ github.sha }}" || step.If != "" {
-				return fmt.Errorf("postgres checkout must use the pinned action and event SHA")
-			}
-			checkouts++
-		}
-		command := strings.TrimSpace(step.Run)
-		activeLines := make([]string, 0)
-		for _, line := range strings.Split(command, "\n") {
-			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
-				activeLines = append(activeLines, line)
-			}
-		}
-		active := strings.Join(activeLines, "\n")
-		if goTest.MatchString(active) || strings.Contains(active, "cmd/required-postgres-tests") {
-			return fmt.Errorf("unrecognized direct Go test entry in step %q", step.Name)
-		}
-		if strings.Contains(active, "run-required-postgres-tests.sh") {
-			if active != requiredPostgresRunnerCommand || step.If != "" {
-				return fmt.Errorf("unrecognized or conditional PostgreSQL runner in step %q", step.Name)
-			}
-			dir := step.WorkingDirectory
-			if dir == "" {
-				dir = job.Defaults.Run.WorkingDirectory
-			}
-			if filepath.Clean(dir) != "backend" {
-				return fmt.Errorf("PostgreSQL runner working-directory is %q", dir)
-			}
-			runners++
-		}
-		if strings.Contains(active, "run-required-postgres-tests.test.sh") {
-			if active != "bash ../scripts/run-required-postgres-tests.test.sh" || step.If != "" {
-				return fmt.Errorf("unrecognized or conditional runner selftest in step %q", step.Name)
-			}
-			selftests++
-		}
-		if strings.Contains(active, "postgres-backup-restore.integration.test.sh") {
-			if step.If != "" {
-				return fmt.Errorf("backup/restore step is conditional")
-			}
-			backups++
-		}
-		if strings.HasPrefix(step.Uses, "actions/upload-artifact@") &&
-			step.With["path"] == "${{ runner.temp }}/required-postgres-evidence" {
-			if step.If != "${{ always() }}" || step.With["if-no-files-found"] != "error" {
-				return fmt.Errorf("PostgreSQL evidence upload is not fail-closed")
-			}
-			uploads++
+	aggregate, ok := workflow.Jobs["postgres-migration"]
+	if !ok || aggregate.Name != requiredPostgresJobName || aggregate.If != requiredPostgresAggregateGate ||
+		!slices.Equal(aggregate.Needs, []string{"classify", "postgres-shard-1", "postgres-shard-2", "postgres-shard-3"}) ||
+		aggregate.Defaults.Run.WorkingDirectory != "backend" {
+		return fmt.Errorf("invalid PostgreSQL aggregate admission")
+	}
+	for key, value := range identity {
+		if aggregate.Env[key] != value {
+			return fmt.Errorf("aggregate has invalid identity %s", key)
 		}
 	}
-	if runners != 1 || selftests != 1 || uploads != 1 || backups != 1 || checkouts != 1 {
-		return fmt.Errorf("postgres job requires one inventory runner, protocol selftest, evidence upload, backup/restore step, and checkout; got %d/%d/%d/%d/%d", runners, selftests, uploads, backups, checkouts)
+	wantSteps := []string{"Require successful PostgreSQL shards", "Checkout", "Setup Go", "Download required PostgreSQL shard evidence", "Verify required PostgreSQL shards", "Upload required PostgreSQL evidence"}
+	if len(aggregate.Steps) != len(wantSteps) {
+		return fmt.Errorf("invalid aggregate step count")
+	}
+	for i, name := range wantSteps {
+		gate := ""
+		if i == 0 {
+			gate = "${{ always() }}"
+		}
+		if aggregate.Steps[i].Name != name || aggregate.Steps[i].If != gate {
+			return fmt.Errorf("invalid aggregate step %d", i)
+		}
+	}
+	guard := aggregate.Steps[0]
+	if !maps.Equal(guard.Env, map[string]string{
+		"CLASSIFY_RESULT": "${{ needs.classify.result }}", "SHARD_1_RESULT": "${{ needs.postgres-shard-1.result }}",
+		"SHARD_2_RESULT": "${{ needs.postgres-shard-2.result }}", "SHARD_3_RESULT": "${{ needs.postgres-shard-3.result }}",
+	}) {
+		return fmt.Errorf("invalid aggregate dependency results")
+	}
+	checkout := aggregate.Steps[1]
+	if !checkoutFullSHAReference.MatchString(checkout.Uses) || checkout.With["ref"] != "${{ github.sha }}" {
+		return fmt.Errorf("invalid aggregate checkout")
+	}
+	if !regexp.MustCompile(`^actions/setup-go@[0-9a-f]{40}$`).MatchString(aggregate.Steps[2].Uses) {
+		return fmt.Errorf("invalid aggregate Go setup")
+	}
+	download := aggregate.Steps[3]
+	if !regexp.MustCompile(`^actions/download-artifact@[0-9a-f]{40}$`).MatchString(download.Uses) || download.With["pattern"] != requiredPostgresArtifactPrefix+"*" ||
+		download.With["path"] != "${{ runner.temp }}/pg-shards" || download.With["merge-multiple"] != "" {
+		return fmt.Errorf("invalid aggregate download")
+	}
+	if aggregate.Steps[4].Run != requiredPostgresMergeCommand {
+		return fmt.Errorf("invalid aggregate verifier")
+	}
+	upload := aggregate.Steps[5]
+	if !regexp.MustCompile(`^actions/upload-artifact@[0-9a-f]{40}$`).MatchString(upload.Uses) || upload.With["name"] != "required-postgres-evidence" ||
+		upload.With["path"] != requiredPostgresEvidencePath || upload.With["if-no-files-found"] != "error" {
+		return fmt.Errorf("invalid aggregate upload")
 	}
 	return nil
 }
 
 func TestPostgresMigrationCIHasRequiredLifecycleSlices(t *testing.T) {
-	job := loadPostgresWorkflowJob(t)
-	if err := validateRequiredPostgresWorkflow(job); err != nil {
+	if err := validateRequiredPostgresWorkflow(loadCIWorkflow(t)); err != nil {
 		t.Fatal(err)
 	}
 	const retentionPackage = "./internal/backupasset/retention"
@@ -504,137 +563,101 @@ func TestPostgresMigrationCIHasRequiredLifecycleSlices(t *testing.T) {
 }
 
 func TestRequiredPostgresWorkflowRejectsBypasses(t *testing.T) {
-	base := loadPostgresWorkflowJob(t)
-	t.Run("alternative-full-sha-checkout", func(t *testing.T) {
-		job := base
-		job.Steps = slices.Clone(base.Steps)
-		checkout := slices.IndexFunc(job.Steps, func(step ciWorkflowStep) bool {
-			return strings.HasPrefix(step.Uses, "actions/checkout@")
-		})
-		if checkout < 0 {
-			t.Fatal("base workflow has no checkout")
-		}
-		job.Steps[checkout].Uses = "actions/checkout@" + strings.Repeat("a", 40)
-		if err := validateRequiredPostgresWorkflow(job); err != nil {
-			t.Fatalf("alternative full-SHA checkout reference rejected: %v", err)
-		}
-	})
+	base := loadCIWorkflow(t)
+	if err := validateRequiredPostgresWorkflow(base); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name   string
+		job    string
 		mutate func(*ciWorkflowJob)
 	}{
-		{"job-if-false", func(job *ciWorkflowJob) { job.If = "false" }},
-		{"mode-only-gate", func(job *ciWorkflowJob) { job.If = "${{ !cancelled() && needs.classify.outputs.mode != 'metadata' }}" }},
-		{"missing-classify", func(job *ciWorkflowJob) { job.Needs = nil }},
-		{"metadata-source-name", func(job *ciWorkflowJob) { job.Name = "PostgreSQL Migration Parity" }},
-		{"checkout-head-ref", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if strings.HasPrefix(job.Steps[i].Uses, "actions/checkout@") {
-					job.Steps[i].With["ref"] = "${{ github.event.pull_request.head.sha }}"
-				}
-			}
+		{"source-gate", "postgres-shard-1", func(j *ciWorkflowJob) { j.If = "false" }},
+		{"missing-classify", "postgres-shard-2", func(j *ciWorkflowJob) { j.Needs = nil }},
+		{"wrong-shard-name", "postgres-shard-3", func(j *ciWorkflowJob) { j.Name = "wrong" }},
+		{"disabled-require", "postgres-shard-1", func(j *ciWorkflowJob) { j.Env["REQUIRE_POSTGRES_LEASE_TEST"] = "0" }},
+		{"conditional-inventory", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[6].If = "false" }},
+		{"missing-upload", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[7].Uses = "" }},
+		{"conditional-protocol", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[5].If = "false" }},
+		{"conditional-backup", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[8].If = "false" }},
+		{"moving-checkout", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[0].With["ref"] = "main" }},
+		{"unpinned-checkout", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[0].Uses = "actions/checkout@main" }},
+		{"missing-identity", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[1].ID = "" }},
+		{"wrong-artifact", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[7].With["name"] = "required-postgres-evidence" }},
+		{"missing-runner", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[6].Run = "" }},
+		{"missing-backup", "postgres-shard-1", func(j *ciWorkflowJob) { j.Steps[8].Run = "" }},
+		{"extra-runner", "postgres-shard-1", func(j *ciWorkflowJob) {
+			j.Steps = append(j.Steps, ciWorkflowStep{Name: "extra", Run: requiredPostgresRunnerCommand})
 		}},
-		{"checkout-moving-ref", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if strings.HasPrefix(job.Steps[i].Uses, "actions/checkout@") {
-					job.Steps[i].With["ref"] = "main"
-				}
-			}
+		{"direct-go-test", "postgres-shard-1", func(j *ciWorkflowJob) {
+			j.Steps = append(j.Steps, ciWorkflowStep{Name: "extra", Run: "go test ./internal/database"})
 		}},
-		{"checkout-moving-action-ref", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if strings.HasPrefix(job.Steps[i].Uses, "actions/checkout@") {
-					job.Steps[i].Uses = "actions/checkout@main"
-				}
-			}
-		}},
-		{"checkout-version-tag", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if strings.HasPrefix(job.Steps[i].Uses, "actions/checkout@") {
-					job.Steps[i].Uses = "actions/checkout@v4"
-				}
-			}
-		}},
-		{"checkout-short-sha", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if strings.HasPrefix(job.Steps[i].Uses, "actions/checkout@") {
-					job.Steps[i].Uses = "actions/checkout@" + strings.Repeat("a", 39)
-				}
-			}
-		}},
-		{"checkout-nonhex-sha", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if strings.HasPrefix(job.Steps[i].Uses, "actions/checkout@") {
-					job.Steps[i].Uses = "actions/checkout@" + strings.Repeat("a", 39) + "g"
-				}
-			}
-		}},
-		{"checkout-overlong-sha", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if strings.HasPrefix(job.Steps[i].Uses, "actions/checkout@") {
-					job.Steps[i].Uses = "actions/checkout@" + strings.Repeat("a", 41)
-				}
-			}
-		}},
-		{"direct-go-test", func(job *ciWorkflowJob) {
-			job.Steps = append(job.Steps, ciWorkflowStep{Run: "env GOFLAGS='' go test ./internal/database"})
-		}},
-		{"second-runner", func(job *ciWorkflowJob) {
-			job.Steps = append(job.Steps, ciWorkflowStep{Run: requiredPostgresRunnerCommand})
-		}},
-		{"positional-runner", func(job *ciWorkflowJob) {
-			job.Steps = append(job.Steps, ciWorkflowStep{Run: "bash ../scripts/run-required-postgres-tests.sh suite ./internal/database TestOne"})
-		}},
-		{"disabled-require", func(job *ciWorkflowJob) { job.Env["REQUIRE_POSTGRES_LEASE_TEST"] = "0" }},
-		{"conditional-runner", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if job.Steps[i].Run == requiredPostgresRunnerCommand {
-					job.Steps[i].If = "false"
-				}
-			}
-		}},
-		{"missing-runner", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if job.Steps[i].Run == requiredPostgresRunnerCommand {
-					job.Steps[i].Run = "# disabled"
-				}
-			}
-		}},
-		{"missing-evidence", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if job.Steps[i].With["path"] == "${{ runner.temp }}/required-postgres-evidence" {
-					job.Steps[i].Uses = ""
-				}
-			}
-		}},
-		{"conditional-backup", func(job *ciWorkflowJob) {
-			for i := range job.Steps {
-				if strings.Contains(job.Steps[i].Run, "postgres-backup-restore.integration.test.sh") {
-					job.Steps[i].If = "false"
-				}
-			}
-		}},
+		{"aggregate-skipped-on-failure", "postgres-migration", func(j *ciWorkflowJob) { j.If = requiredPostgresSourceGate }},
+		{"aggregate-missing-shard", "postgres-migration", func(j *ciWorkflowJob) { j.Needs = j.Needs[:3] }},
+		{"aggregate-guard-skipped", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[0].If = "" }},
+		{"aggregate-wrong-attempt", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[3].With["pattern"] = "required-postgres-*" }},
+		{"aggregate-merged-folders", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[3].With["merge-multiple"] = "true" }},
+		{"aggregate-skipped-verifier", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[4].If = "false" }},
+		{"aggregate-always-upload", "postgres-migration", func(j *ciWorkflowJob) { j.Steps[5].If = "${{ always() }}" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job := base
-			job.Steps = append([]ciWorkflowStep(nil), base.Steps...)
+			workflow := ciWorkflow{Jobs: maps.Clone(base.Jobs)}
+			job := workflow.Jobs[tc.job]
+			job.Env = maps.Clone(job.Env)
+			job.Steps = slices.Clone(job.Steps)
 			for i := range job.Steps {
-				if base.Steps[i].With != nil {
-					job.Steps[i].With = make(map[string]string, len(base.Steps[i].With))
-					for key, value := range base.Steps[i].With {
-						job.Steps[i].With[key] = value
-					}
-				}
-			}
-			job.Env = make(map[string]string, len(base.Env))
-			for key, value := range base.Env {
-				job.Env[key] = value
+				job.Steps[i].With = maps.Clone(job.Steps[i].With)
+				job.Steps[i].Env = maps.Clone(job.Steps[i].Env)
 			}
 			tc.mutate(&job)
-			if err := validateRequiredPostgresWorkflow(job); err == nil {
+			workflow.Jobs[tc.job] = job
+			if err := validateRequiredPostgresWorkflow(workflow); err == nil {
 				t.Fatal("invalid PostgreSQL workflow accepted")
 			}
 		})
+	}
+	for _, id := range []string{"postgres-shard-1", "postgres-shard-2", "postgres-shard-3", "postgres-migration"} {
+		t.Run("missing-"+id, func(t *testing.T) {
+			workflow := ciWorkflow{Jobs: maps.Clone(base.Jobs)}
+			delete(workflow.Jobs, id)
+			if err := validateRequiredPostgresWorkflow(workflow); err == nil {
+				t.Fatal("missing PostgreSQL job accepted")
+			}
+		})
+	}
+}
+
+func TestCIShardAggregateRejectsUnsuccessfulPrerequisites(t *testing.T) {
+	workflow := loadCIWorkflow(t)
+	if err := validateRequiredPostgresWorkflow(workflow); err != nil {
+		t.Fatal(err)
+	}
+	guard := workflow.Jobs["postgres-migration"].Steps[0].Run
+	keys := []string{"CLASSIFY_RESULT", "SHARD_1_RESULT", "SHARD_2_RESULT", "SHARD_3_RESULT"}
+	for _, key := range keys {
+		for _, result := range []string{"failure", "cancelled", "skipped", ""} {
+			t.Run(key+"/"+result, func(t *testing.T) {
+				cmd := exec.Command("bash", "-c", guard)
+				for _, k := range keys {
+					value := "success"
+					if k == key {
+						value = result
+					}
+					cmd.Env = append(cmd.Env, k+"="+value)
+				}
+				output, err := cmd.CombinedOutput()
+				if err == nil || !strings.Contains(string(output), "Re-run all jobs") {
+					t.Fatalf("expected failure with full rerun guidance: %v: %s", err, output)
+				}
+			})
+		}
+	}
+	cmd := exec.Command("bash", "-c", guard)
+	for _, key := range keys {
+		cmd.Env = append(cmd.Env, key+"=success")
+	}
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("successful prerequisites rejected: %v: %s", err, output)
 	}
 }
 

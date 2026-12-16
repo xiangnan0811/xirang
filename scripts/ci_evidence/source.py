@@ -186,6 +186,8 @@ ARTIFACTS = {
     'asset-worker-runtime-closure-arm64': ('Asset Worker Runtime Closure (arm64)', {}),
 }
 
+SHARD_NAMES = {f'PostgreSQL Shard {index}' for index in (1, 2, 3)}
+
 JOB_NAMES = {
     'CI Event Classification', 'Frontend Test & Build', 'Backend Test & Build',
     'Doc Freshness Check', 'PostgreSQL Migration Parity', 'Migration UTC Safety',
@@ -345,13 +347,42 @@ def verify_postgres(inventory, archive_raw):
 
 def validate_job_inventory(jobs):
     names = {job['name'] for job in jobs}
-    allowed = (JOB_NAMES, JOB_NAMES | {'Scanner Definitions'})
+    allowed = (JOB_NAMES, JOB_NAMES | {'Scanner Definitions'},
+               JOB_NAMES | {'Scanner Definitions'} | SHARD_NAMES)
     require(names in allowed and len(jobs) == len(names) == len({job['id'] for job in jobs}),
             'source job inventory mismatch')
+    validate_successful_postgres_jobs(jobs)
     scanner = next((job for job in jobs if job['name'] == 'Scanner Definitions'), None)
     if scanner and scanner['status'] == 'completed' and scanner['conclusion'] == 'success':
         required_step(scanner, 'Checkout')
         required_step(scanner, 'Select signed scanner definitions')
+
+
+def validate_successful_postgres_jobs(jobs):
+    by_name = {job['name']: job for job in jobs}
+    if not SHARD_NAMES.intersection(by_name):
+        return
+    for name in SHARD_NAMES:
+        job = by_name.get(name)
+        if job and job['status'] == 'completed' and job['conclusion'] == 'success':
+            for step in ('Run required PostgreSQL inventory', 'Upload required PostgreSQL shard evidence'):
+                required_step(job, step)
+            if name == 'PostgreSQL Shard 1':
+                for step in ('Test required PostgreSQL runner protocol',
+                             'Run PostgreSQL backup and restore round-trip'):
+                    required_step(job, step)
+    aggregate = by_name.get('PostgreSQL Migration Parity')
+    if aggregate and aggregate['status'] == 'completed' and aggregate['conclusion'] == 'success':
+        for step in ('Verify required PostgreSQL shards', 'Upload required PostgreSQL evidence'):
+            required_step(aggregate, step)
+
+
+def workflow_has_shards(workflow):
+    declarations = re.findall(rb'(?m)^  postgres-shard-([A-Za-z0-9_-]+):\s*$', workflow)
+    require(not declarations or sorted(declarations) == [b'1', b'2', b'3'],
+            'invalid PostgreSQL shard declarations')
+    require(not declarations or workflow_has_scanner(workflow), 'sharded workflow missing scanner')
+    return bool(declarations)
 
 
 def workflow_has_scanner(workflow):
@@ -363,6 +394,8 @@ def workflow_has_scanner(workflow):
 def validate_workflow_jobs(workflow, jobs):
     validate_job_inventory(jobs)
     expected = JOB_NAMES | ({'Scanner Definitions'} if workflow_has_scanner(workflow) else set())
+    if workflow_has_shards(workflow):
+        expected |= SHARD_NAMES
     require({job['name'] for job in jobs} == expected, 'source jobs differ from authenticated workflow')
 
 
@@ -374,6 +407,14 @@ def validate_metadata_scanner(workflow, jobs):
                 'metadata scanner job was not skipped')
     else:
         require(not matches, 'unexpected metadata scanner job')
+    sharded = workflow_has_shards(workflow)
+    for name in SHARD_NAMES:
+        matches = [job for job in jobs if job['name'] == name]
+        if sharded:
+            require(len(matches) == 1 and matches[0]['status'] == 'completed' and
+                    matches[0]['conclusion'] == 'skipped', 'metadata shard job was not skipped')
+        else:
+            require(not matches, 'unexpected metadata shard job')
 
 
 def validate_run_jobs(context, run, jobs):
@@ -467,6 +508,9 @@ def validate_live_jobs(context, run, jobs, artifacts):
         if 'Scanner Definitions' in pending_jobs:
             pending_jobs.remove('Scanner Definitions')
             pending_jobs.difference_update({'Docker Build (amd64)', 'Docker Build (arm64)'})
+            pending = True
+        if SHARD_NAMES.intersection(pending_jobs):
+            pending_jobs.difference_update(SHARD_NAMES)
             pending = True
         require(not pending_jobs, 'non-producer job pending')
         if pending:
