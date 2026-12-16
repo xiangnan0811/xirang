@@ -45,10 +45,157 @@ jobs:
           path: ${{ runner.temp }}/ci-event-record/record.json
           if-no-files-found: error
 
+  backend-full:
+    name: Backend Full Test & Build
+    needs: [classify]
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}
+    runs-on: ubuntu-latest
+    outputs:
+      proof: ${{ steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.tools.outcome == 'success' && steps.launcher.outcome == 'success' && steps.lint.outcome == 'success' && steps.modules.outcome == 'success' && steps.tests.outcome == 'success' && steps.coverage.outcome == 'success' && steps.build.outcome == 'success' && steps.install_vuln.outcome == 'success' && steps.vuln.outcome == 'success' && format('{0}/{1}/{2}/{3}/backend-full', github.repository, github.run_id, github.run_attempt, github.sha) || '' }}
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+      - name: Setup Go
+        id: setup
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+      - name: Install recovery integration tools
+        id: tools
+        run: sudo apt-get update && sudo apt-get install -y rsync openssh-server
+      - name: Verify local lint toolchain launcher
+        id: launcher
+        run: bash ../scripts/lint-backend.test.sh
+      - name: Lint backend
+        id: lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.14.0
+          install-mode: goinstall
+          working-directory: backend
+          # Full-repository lint avoids GitHub's 20,000-line PR patch limit for
+          # large checkpoint deliveries while preserving the stricter local gate.
+          only-new-issues: false
+      - name: Download modules
+        id: modules
+        run: go mod download
+      - name: Run backend tests
+        id: tests
+        run: |
+          rm -f -- coverage.out
+          go test -count=1 -coverprofile=coverage.out ./...
+          test ! -L "$GITHUB_WORKSPACE/.tmp"
+          test ! -L "$GITHUB_WORKSPACE/.tmp/agent"
+          mkdir -p "$GITHUB_WORKSPACE/.tmp/agent"
+          PROOF_WORK="$(mktemp -d "$GITHUB_WORKSPACE/.tmp/agent/ci-evidence.XXXXXXXX")"
+          trap 'rm -rf -- "$PROOF_WORK"' EXIT
+          TMPDIR="$PROOF_WORK" go build -o "$PROOF_WORK/verify-ci-profile" ./cmd/verify-ci-profile
+          TMPDIR="$PROOF_WORK" python3 -B ../scripts/ci-evidence.test.py --profile-verifier "$PROOF_WORK/verify-ci-profile"
+      - name: Check backend coverage
+        id: coverage
+        run: |
+          COV=$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}' | sed 's/%//')
+          if [ -z "${COV}" ]; then
+            echo "::error::Backend coverage report has no total percentage"
+            exit 1
+          fi
+          echo "Backend coverage: ${COV}%"
+          if ! awk -v coverage="${COV}" 'BEGIN { exit !(coverage >= 60) }'; then
+            echo "::error::Backend coverage ${COV}% is below the enforced 60% threshold"
+            exit 1
+          fi
+      - name: Build backend
+        id: build
+        run: go build ./...
+      - name: Install govulncheck
+        id: install_vuln
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+      - name: Check Go vulnerabilities
+        id: vuln
+        run: govulncheck ./...
+
+  backend-race:
+    name: Backend Race
+    needs: [classify]
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}
+    runs-on: ubuntu-latest
+    outputs:
+      proof: ${{ steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.tools.outcome == 'success' && steps.modules.outcome == 'success' && steps.race.outcome == 'success' && format('{0}/{1}/{2}/{3}/backend-race', github.repository, github.run_id, github.run_attempt, github.sha) || '' }}
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+      - name: Setup Go
+        id: setup
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+      - name: Install recovery integration tools
+        id: tools
+        run: sudo apt-get update && sudo apt-get install -y rsync openssh-server
+      - name: Download modules
+        id: modules
+        run: go mod download
+      - name: Race concurrency-sensitive backend packages
+        id: race
+        run: go test -race -timeout=20m ./internal/sshutil ./internal/backupasset/... ./internal/api/handlers/ ./internal/task ./internal/task/executor ./internal/task/verifier ./internal/ws ./internal/auth ./internal/bootstrap ./internal/policy ./internal/automation ./internal/alerting ./internal/escalation -count=1
+
+  backend-backupasset:
+    name: Backend Backup Asset
+    needs: [classify]
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}
+    runs-on: ubuntu-latest
+    outputs:
+      proof: ${{ steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.tools.outcome == 'success' && steps.modules.outcome == 'success' && steps.coverage.outcome == 'success' && steps.load.outcome == 'success' && format('{0}/{1}/{2}/{3}/backend-backupasset', github.repository, github.run_id, github.run_attempt, github.sha) || '' }}
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+      - name: Setup Go
+        id: setup
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+      - name: Install recovery integration tools
+        id: tools
+        run: sudo apt-get update && sudo apt-get install -y rsync openssh-server
+      - name: Download modules
+        id: modules
+        run: go mod download
+      - name: Backup-asset coverage floor
+        id: coverage
+        run: bash ../scripts/check-backupasset-coverage.sh
+      - name: Backup-asset load contract
+        id: load
+        working-directory: .
+        run: BACKUP_ASSET_LOAD_LOCAL=ci-bounded bash scripts/test-backup-asset-load.sh
+
   backend:
     name: Backend Test & Build
-    needs: [classify]
-    if: ${{ !cancelled() }}
+    needs: [classify, backend-full, backend-race, backend-backupasset]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
@@ -65,7 +212,23 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
-
+      - name: Require successful backend jobs
+        if: ${{ always() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}
+        working-directory: .
+        env:
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          FULL_RESULT: ${{ needs.backend-full.result }}
+          RACE_RESULT: ${{ needs.backend-race.result }}
+          BACKUP_RESULT: ${{ needs.backend-backupasset.result }}
+          FULL_PROOF: ${{ needs.backend-full.outputs.proof }}
+          RACE_PROOF: ${{ needs.backend-race.outputs.proof }}
+          BACKUP_PROOF: ${{ needs.backend-backupasset.outputs.proof }}
+        run: |
+          expected="${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}"
+          if [[ "$CLASSIFY_RESULT" != success || "$FULL_RESULT" != success || "$RACE_RESULT" != success || "$BACKUP_RESULT" != success || "$FULL_PROOF" != "$expected/backend-full" || "$RACE_PROOF" != "$expected/backend-race" || "$BACKUP_PROOF" != "$expected/backend-backupasset" ]]; then
+            echo "::error::Backend prerequisites failed: classify=$CLASSIFY_RESULT full=$FULL_RESULT race=$RACE_RESULT backup=$BACKUP_RESULT or proof mismatch. To retry, use Re-run all jobs so all jobs share one attempt."
+            exit 1
+          fi
       - name: Checkout metadata verifier
         if: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -83,89 +246,10 @@ jobs:
           CI_WORKFLOW_SHA: ${{ github.workflow_sha }}
           CI_METADATA_RECORD: ${{ needs.classify.outputs.record }}
         run: python3 scripts/classify-ci-event.py --source-check 'Backend Test & Build'
-
-      - name: Setup Go
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
-
-      - name: Install recovery integration tools
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: sudo apt-get update && sudo apt-get install -y rsync openssh-server
-
-      - name: Verify local lint toolchain launcher
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: bash ../scripts/lint-backend.test.sh
-
-      - name: Lint backend
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          version: v2.14.0
-          install-mode: goinstall
-          working-directory: backend
-          # Full-repository lint avoids GitHub's 20,000-line PR patch limit for
-          # large checkpoint deliveries while preserving the stricter local gate.
-          only-new-issues: false
-
-      - name: Download modules
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: go mod download
-
-      - name: Run backend tests
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: |
-          rm -f -- coverage.out
-          go test -count=1 -coverprofile=coverage.out ./...
-          test ! -L "$GITHUB_WORKSPACE/.tmp"
-          test ! -L "$GITHUB_WORKSPACE/.tmp/agent"
-          mkdir -p "$GITHUB_WORKSPACE/.tmp/agent"
-          PROOF_WORK="$(mktemp -d "$GITHUB_WORKSPACE/.tmp/agent/ci-evidence.XXXXXXXX")"
-          trap 'rm -rf -- "$PROOF_WORK"' EXIT
-          TMPDIR="$PROOF_WORK" go build -o "$PROOF_WORK/verify-ci-profile" ./cmd/verify-ci-profile
-          TMPDIR="$PROOF_WORK" python3 -B ../scripts/ci-evidence.test.py --profile-verifier "$PROOF_WORK/verify-ci-profile"
-
-      - name: Race concurrency-sensitive backend packages
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: go test -race -timeout=20m ./internal/sshutil ./internal/backupasset/... ./internal/api/handlers/ ./internal/task ./internal/task/executor ./internal/task/verifier ./internal/ws ./internal/auth ./internal/bootstrap ./internal/policy ./internal/automation ./internal/alerting ./internal/escalation -count=1
-
-      - name: Backup-asset coverage floor
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: bash ../scripts/check-backupasset-coverage.sh
-
-      - name: Check backend coverage
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: |
-          COV=$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}' | sed 's/%//')
-          if [ -z "${COV}" ]; then
-            echo "::error::Backend coverage report has no total percentage"
-            exit 1
-          fi
-          echo "Backend coverage: ${COV}%"
-          if ! awk -v coverage="${COV}" 'BEGIN { exit !(coverage >= 60) }'; then
-            echo "::error::Backend coverage ${COV}% is below the enforced 60% threshold"
-            exit 1
-          fi
-
-      - name: Build backend
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: go build ./...
-
-      - name: Install govulncheck
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
-
-      - name: Check Go vulnerabilities
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: govulncheck ./...
-
-      - name: Backup-asset load contract
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
+      - name: Reject cancelled backend gate
+        if: ${{ cancelled() }}
         working-directory: .
-        run: BACKUP_ASSET_LOAD_LOCAL=ci-bounded bash scripts/test-backup-asset-load.sh
+        run: exit 1
 
   postgres-shard-1:
     name: PostgreSQL Shard 1

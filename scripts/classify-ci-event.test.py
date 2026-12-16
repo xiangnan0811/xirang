@@ -253,6 +253,28 @@ class SourceVerificationTest(unittest.TestCase):
         self.verify(api, record, clock)
         self.assertEqual(clock.sleeps, [60, 60])
 
+    def test_backend_aggregate_not_yet_registered_then_failed_or_changed(self):
+        for target in ('run-failure', 'run-cancelled', 'job-failure', 'job-cancelled', 'attempt'):
+            with self.subTest(target=target):
+                api = VerifyAPI(name='Backend Test & Build')
+                api.run.update(status='in_progress', conclusion=None)
+                api.registered = False
+                record = api.metadata()
+
+                def advance():
+                    if target.startswith('run-'):
+                        api.run.update(status='completed', conclusion=target.removeprefix('run-'))
+                    elif target.startswith('job-'):
+                        api.registered = True
+                        api.job.update(status='completed', conclusion=target.removeprefix('job-'))
+                    else:
+                        api.run['run_attempt'] = 2
+
+                clock = Clock(advance)
+                with self.assertRaises(ci.EvidenceError):
+                    self.verify(api, record, clock)
+                self.assertEqual(clock.sleeps, [60])
+
     def test_successful_job_waits_for_run_with_two_requests(self):
         api = VerifyAPI()
         api.run.update(status='in_progress', conclusion=None)

@@ -316,7 +316,8 @@ neutral 等非成功终态，或证据不可读取、身份不匹配、验证超
 
 三个受保护作业在 workflow 未取消时启动。只有分类成功且 mode 为 metadata 时，
 才跳过全部源码步骤，并以稀疏 checkout 获取验证脚本，执行只读来源验证，不运行源码
-测试；每次 metadata 运行最多占用三个轻量等待 runner。这些作业仅有 `contents`、
+测试；三个后端执行作业也在作业级跳过。每次 metadata 运行最多占用三个轻量等待 runner。
+这些作业仅有 `contents`、
 `actions`、`pull-requests`、`checks` 的 read 权限。分类完成后若来源证据失效，验证者
 失败并阻断，不以只运行这三个局部源码作业冒充完整回退；下一事件仍由分类器决定是否
 运行完整源码检查。其他情况执行原源码步骤，普通步骤保留前序失败后的默认跳过行为；
@@ -393,8 +394,9 @@ workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要�
 记录观察时间与结果。部分或未完成的 case 如实报告，不能称为完整四阶段证明。
 
 源码取证按已认证的执行工作流精确匹配作业身份。原有流程为 15 项，增加 `Scanner Definitions`
-后为 16 项，再增加三个 PostgreSQL 分片后为 19 项。不同版本的作业集合不能互换。
-旧流程的完整原始记录仍可离线复验，身份过期时按既有 `stale` 流程处理，不把历史结论作为新的实时资格。
+后为 16 项，再增加三个 PostgreSQL 分片后为 19 项，加入三个后端执行作业后为 22 项。
+不同版本的作业集合不能互换。保留旧流程的原始记录和不可变 receipt；复验须使用与
+证据身份相符的工具和工作区，不能把历史结论作为新的实时资格。
 
 PostgreSQL 取证以该次 checkout 的已认证必跑清单为准。离线复验按清单重放每组原始测试事件，核对所需用例和归档文件齐备；当前清单下非必需子测试允许跳过，但摘要必须与原始事件精确一致，必需路径及其子树不得跳过。
 
@@ -424,7 +426,12 @@ case 按 capture、authenticate、verify、finalize 四阶段保存不可变 rec
 resume 复验原件及依赖，复用完整身份一致的原 receipt 和观察时间；工具、输入、
 依赖或策略变化只使相关链失效。完整认证 ZIP 可在后续失败后复用；部分下载不能采用。
 采集、认证的缓存身份与下游验证身份分开；当前采用资格还核对工具的完整字节身份，
-不能因采集 receipt 可复用就沿用旧资格。不可变发布要求不覆盖目标的原子 rename；
+不能因采集 receipt 可复用就沿用旧资格。本次后端拆分改变了采集时使用的作业库存校验，
+因而采集和认证工具身份变化：旧活动链会变为 `stale`，不能把旧 receipt 冒充新身份；
+原始文件及旧 receipt 仍须原样保留。若同一观察仍可重新采集，可用原 case 续接生成
+新链；若 pending 窗口已经结束，无法重新采集该时刻，也不能将旧 pending receipt 用作
+新身份的 terminal 前驱，须保留历史证据并记录缺口。仅修改下游验证逻辑时，若采集与
+认证身份未变，则复用其原 receipt，重新计算验证和完成阶段。不可变发布要求不覆盖目标的原子 rename；
 平台缺少该能力时返回 `E_INPUT`，不退化为覆盖发布。
 各次调用保留独立命令退出记录，成功续接不改写旧失败。若中断发生在首份命令记录
 发布前，恢复只追加未知结果的中断记录，不补造退出码、原命令或结束时间。源码
@@ -494,7 +501,8 @@ PR 源码完成证明后若因标题或正文 `edited` 产生新一轮检查，�
 `finalize` 绑定的 `authority-requests.json` 中 `check-runs?filter=latest` 与
 `actions/runs?event=pull_request` 完整分页链和对应 attempt jobs／checks；基线损坏返回
 `E_INTEGRITY`。`ci` 为同 head 的 `edited` metadata tuple（验证一跳 `source_run`、
-`change_keys` 仅含 `body`／`title` 及 `14/17/6` 共 37 个源码步骤 skipped），或在编辑触发
+`change_keys` 仅含 `body`／`title`，并按已认证工作流验证源码步骤 skipped：当前后端汇总、
+前端和文档分别为 `2/17/6`，共 25 项；历史工作流为 `14/17/6`，共 37 项），或在编辑触发
 新完整源码证明时等于当前新 source case 的 tuple。该路径仍保持无写入只读，网络操作仅限认证
 REST GET（含 `filter=latest`、`filter=all` 与 `actions/runs` 完整分页及返回前二次复核）
 和固定只读 `POST /graphql` PR rollup 查询（禁止 GraphQL mutation），核对四个 required
@@ -530,6 +538,19 @@ typecheck 前执行，也可在 `web/` 单独运行 `npm run check:i18n`。它�
 缺失或读取、语法、求值错误同样非零退出。它不校验翻译值、共同缺失的 key、代码引用、
 动态 key、复数、间接引用或未使用的 key。
 
+完整 PR 和 main push 在分类后并行启动三个独立的后端执行作业：`Backend Full Test & Build`
+保留 lint、自测、全量测试及 60% 覆盖率门槛、构建与漏洞检查；`Backend Race` 执行原有完整
+race 选择器；`Backend Backup Asset` 独立执行专项覆盖率（55% 门槛）和负载测试。专项使用
+独立分母，全量覆盖率不能代替专项结果。三路各自检出并准备依赖，互不等待；原有测试命令、
+恢复工具和失败诊断保留。
+
+原名 `Backend Test & Build` 作为 required 汇总，等待分类和三路执行结束，源码路径检出同一
+SHA 后核对各路结果及所有必跑步骤的完成证明。证明绑定仓库、run、attempt、SHA 与作业；
+失败、取消、异常跳过、缺失证明或身份不匹配均阻断通过。分类失败或输出不可用时执行源码
+路径，分类失败本身也阻断汇总。合法 metadata 路径跳过三个执行作业和汇总的两个源码步骤，
+由原名检查验证完整来源 workflow。需要重跑时沿用 **Re-run all jobs**，使各路在同一次
+attempt 重新执行；不能使用旧 attempt 的成功结果补全新一次运行。
+
 完整 PR 和 main push 在分类后并行启动 `PostgreSQL Shard 1`、`PostgreSQL Shard 2`、
 `PostgreSQL Shard 3`。每个 GitHub 托管 runner 独占同一版本的 PG18 服务，在 `backend/`
 通过 `bash ../scripts/run-required-postgres-tests.sh --shard N --evidence-dir ...` 执行统一库存。
@@ -564,7 +585,7 @@ proof到期、并发导入与结果未知清理。每个必需PG子路径均须�
 多来源任务的库存覆盖双引擎迁移、凭据绑定、任务激活竞争，以及文件和 PostgreSQL 的混合发布与归档验证。CI 把该 job 的 PostgreSQL 服务容器 ID 传给 `TEST_COMPOSED_POSTGRES_CONTAINER`。本地复验也须指向本次专用的 PostgreSQL 容器，测试在其中创建和清理自己的数据库。
 
 修改 required PostgreSQL 库存或 CI 取证验证策略时，运行
-`bash scripts/run-required-postgres-tests.sh --list-only`，校验库存与 census。源码取证复验使用候选 checkout 的已认证清单核对归档及每个测试结果。验证逻辑更新保留既有采集与认证回执的身份，变更后的验证与完成阶段重新计算。按[取证回归](../spec/guides/testing.md#取证恢复与故障边界)构建真实 Go verifier，并运行证据回归。
+`bash scripts/run-required-postgres-tests.sh --list-only`，校验库存与 census。源码取证复验使用候选 checkout 的已认证清单核对归档及每个测试结果。仅下游验证逻辑变化且上游身份不变时，保留既有采集与认证回执身份，重新计算验证与完成阶段；采集或认证逻辑变化按上述 `stale` 流程处理。按[取证回归](../spec/guides/testing.md#取证恢复与故障边界)构建真实 Go verifier，并运行证据回归。
 
 升级策略只读预演的 `TestEscalationPreviewPostgres` 仍在库存中，使用随机隔离schema
 验证真实路由权限、`REPEATABLE READ READ ONLY`、并发快照、零写入及取消清理。
