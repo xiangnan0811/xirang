@@ -3285,7 +3285,7 @@ func TestTriggerManualRejectsConcurrentDuplicate(t *testing.T) {
 func TestRunTaskPersistsTrafficSamplesWithMinuteThrottle(t *testing.T) {
 	db := openManagerTestDB(t)
 	taskEntity := seedTaskForManagerTest(t, db)
-	now := time.Date(2026, 3, 8, 0, 10, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Minute).Add(-2 * time.Minute)
 	exec := &sampleExecutor{samples: []taskexec.ProgressSample{
 		{ObservedAt: now, ThroughputMbps: 100},
 		{ObservedAt: now.Add(20 * time.Second), ThroughputMbps: 120},
@@ -3307,20 +3307,43 @@ func TestRunTaskPersistsTrafficSamplesWithMinuteThrottle(t *testing.T) {
 	if err := db.Order("sampled_at asc").Find(&samples).Error; err != nil {
 		t.Fatalf("查询采样失败: %v", err)
 	}
+	if got := atomic.LoadInt32(&exec.called); got != 1 {
+		t.Fatalf("executor calls: got %d, want 1", got)
+	}
 	if len(samples) != 3 {
-		t.Fatalf("期望 10 秒节流后落 3 条样本，实际: %d", len(samples))
+		t.Fatalf("before cleanup: got %d samples, want 3", len(samples))
 	}
-	if samples[0].ThroughputMbps != 100 {
-		t.Fatalf("首条样本吞吐应为 100，实际: %v", samples[0].ThroughputMbps)
+	forceSampleCleanup(m.sampleWriter)
+	m.sampleWriter.cleanupExpired()
+	samples = nil
+	if err := db.Order("sampled_at asc").Find(&samples).Error; err != nil {
+		t.Fatalf("查询采样失败: %v", err)
 	}
-	if samples[1].ThroughputMbps != 120 {
-		t.Fatalf("第二条样本吞吐应为 120，实际: %v", samples[1].ThroughputMbps)
+	if len(samples) != 3 {
+		t.Fatalf("after cleanup: got %d samples, want 3", len(samples))
 	}
-	if samples[2].ThroughputMbps != 80 {
-		t.Fatalf("第三条样本吞吐应为 80，实际: %v", samples[2].ThroughputMbps)
+	var run model.TaskRun
+	if err := db.First(&run, runID).Error; err != nil {
+		t.Fatalf("查询任务运行失败: %v", err)
 	}
-	if samples[0].RunStartedAt.IsZero() || samples[1].RunStartedAt.IsZero() {
-		t.Fatalf("期望记录 run_started_at")
+	if run.StartedAt == nil || run.StartedAt.IsZero() || run.FinishedAt == nil {
+		t.Fatalf("任务运行开始或结束时间缺失: started=%v finished=%v", run.StartedAt, run.FinishedAt)
+	}
+	want := []struct {
+		at   time.Time
+		rate float64
+	}{
+		{now, 100},
+		{now.Add(20 * time.Second), 120},
+		{now.Add(65 * time.Second), 80},
+	}
+	for i, sample := range samples {
+		if !sample.SampledAt.Equal(want[i].at) || sample.ThroughputMbps != want[i].rate {
+			t.Errorf("样本 %d: 时间=%v 吞吐=%v, 期望时间=%v 吞吐=%v", i, sample.SampledAt, sample.ThroughputMbps, want[i].at, want[i].rate)
+		}
+		if sample.RunStartedAt.IsZero() || !sample.RunStartedAt.Equal(*run.StartedAt) {
+			t.Errorf("样本 %d: run_started_at=%v, 期望 %v", i, sample.RunStartedAt, *run.StartedAt)
+		}
 	}
 }
 

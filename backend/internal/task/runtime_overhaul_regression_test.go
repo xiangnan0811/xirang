@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"xirang/backend/internal/model"
@@ -36,107 +36,99 @@ func (e *delayedRestoreExecutor) RunRestore(ctx context.Context, _ model.Task, _
 }
 
 func TestRestoreCancellationRetainsLeaseUntilProviderReturns(t *testing.T) {
-	db := openConcurrentManagerTestDB(t)
-	exec := &delayedRestoreExecutor{entered: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{})}
-	m := NewManager(db, stubExecutorFactory{executor: exec}, nil, nil, nil, nil, 8, 90)
-	shutdownManagerOnCleanup(t, m)
-	m.executionLeaseDuration = 120 * time.Millisecond
-	m.ensureRemoteTargetReadyFunc = func(context.Context, model.Node, string) error { return nil }
-	taskEntity := seedTaskForManagerTest(t, db)
-	if err := db.Model(&taskEntity).Updates(map[string]interface{}{"executor_type": "command", "status": string(StatusSuccess)}).Error; err != nil {
-		t.Fatal(err)
-	}
-	taskEntity.ExecutorType = "command"
-	runID := createTestTaskRun(t, db, taskEntity.ID, "restore")
-	ctx, ownership, ok := m.claimPendingRunOwnership(taskEntity.ID)
-	if !ok {
-		t.Fatal("claim ownership")
-	}
-	m.releasePendingRunAdmission(ownership)
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(exec.release) }) }
-	defer release()
-	var armed atomic.Bool
-	renewed := make(chan struct{})
-	var once sync.Once
-	name := "test:restore-lease-after-cancel"
-	if err := db.Callback().Update().After("gorm:update").Register(name, func(tx *gorm.DB) {
-		if armed.Load() && tx.Statement != nil && tx.Statement.Table == "task_runs" {
-			once.Do(func() { close(renewed) })
+	synctest.Test(t, func(t *testing.T) {
+		db := openConcurrentManagerTestDB(t)
+		exec := &delayedRestoreExecutor{entered: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{})}
+		m := NewManager(db, stubExecutorFactory{executor: exec}, nil, nil, nil, nil, 8, 90)
+		shutdownManagerOnCleanup(t, m)
+		m.executionLeaseDuration = 120 * time.Millisecond
+		m.ensureRemoteTargetReadyFunc = func(context.Context, model.Node, string) error { return nil }
+		taskEntity := seedTaskForManagerTest(t, db)
+		if err := db.Model(&taskEntity).Updates(map[string]interface{}{"executor_type": "command", "status": string(StatusSuccess)}).Error; err != nil {
+			t.Fatal(err)
 		}
-	}); err != nil {
-		t.Fatal(err)
-	}
-	finished := make(chan struct{})
-	defer func() {
-		ownership.cancel()
-		release()
-		<-finished
-	}()
-	go func() {
-		defer close(finished)
-		m.runRestoreTaskWithContext(taskEntity.ID, runID, taskEntity, ctx, ownership, ownership.cancel)
-	}()
-	select {
-	case <-exec.entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("restore did not start")
-	}
-	var before model.TaskRun
-	if err := db.First(&before, runID).Error; err != nil || before.ExecutionLeaseUntil == nil {
-		t.Fatalf("read pre-cancel lease: lease=%v err=%v", before.ExecutionLeaseUntil, err)
-	}
-	if err := m.Cancel(taskEntity.ID); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-exec.canceled:
-	case <-time.After(3 * time.Second):
-		t.Fatal("provider did not receive cancellation")
-	}
-	armed.Store(true)
-	select {
-	case <-renewed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("lease heartbeat stopped before provider returned")
-	}
-	var run model.TaskRun
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
+		taskEntity.ExecutorType = "command"
+		runID := createTestTaskRun(t, db, taskEntity.ID, "restore")
+		ctx, ownership, ok := m.claimPendingRunOwnership(taskEntity.ID)
+		if !ok {
+			t.Fatal("claim ownership")
+		}
+		m.releasePendingRunAdmission(ownership)
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(exec.release) }) }
+		finished := make(chan struct{})
+		defer func() {
+			ownership.cancel()
+			release()
+			<-finished
+		}()
+		go func() {
+			defer close(finished)
+			m.runRestoreTaskWithContext(taskEntity.ID, runID, taskEntity, ctx, ownership, ownership.cancel)
+		}()
+		select {
+		case <-exec.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("restore did not start")
+		}
+		var before model.TaskRun
+		if err := db.First(&before, runID).Error; err != nil || before.ExecutionLeaseUntil == nil || !before.ExecutionLeaseUntil.After(time.Now()) {
+			t.Fatalf("read live pre-cancel lease: lease=%v err=%v", before.ExecutionLeaseUntil, err)
+		}
+		if err := m.Cancel(taskEntity.ID); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-exec.canceled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("provider did not receive cancellation")
+		}
+		synctest.Wait()
+		var canceled model.TaskRun
+		if err := db.First(&canceled, runID).Error; err != nil || canceled.ExecutionLeaseUntil == nil || !canceled.ExecutionLeaseUntil.After(time.Now()) {
+			t.Fatalf("read live cancellation lease: lease=%v err=%v", canceled.ExecutionLeaseUntil, err)
+		}
+		// Cross the original expiry and the expiry of a single renewal while the provider drains.
+		checkpoint := time.NewTimer(time.Until(*before.ExecutionLeaseUntil) + m.executionLeaseDuration/2)
+		defer checkpoint.Stop()
+		select {
+		case <-checkpoint.C:
+		case <-finished:
+			t.Fatal("restore finished before provider returned")
+		case <-time.After(3 * time.Second):
+			t.Fatal("lease checkpoint did not arrive")
+		}
+		synctest.Wait()
+		select {
+		case <-finished:
+			t.Fatal("restore finished before provider returned")
+		default:
+		}
+		var run model.TaskRun
 		if err := db.First(&run, runID).Error; err != nil {
 			t.Fatal(err)
 		}
-		if run.ExecutionLeaseUntil != nil && run.ExecutionLeaseUntil.After(*before.ExecutionLeaseUntil) {
-			break
+		if run.Status != model.TaskRunStatusRunning || run.ExecutionOwnerID != m.executionOwnerID || run.ExecutionLeaseUntil == nil || !run.ExecutionLeaseUntil.After(*canceled.ExecutionLeaseUntil) || !run.ExecutionLeaseUntil.After(time.Now()) {
+			t.Fatalf("provider still draining but fence lost: status=%s owner=%s before=%v lease=%v now=%v", run.Status, run.ExecutionOwnerID, canceled.ExecutionLeaseUntil, run.ExecutionLeaseUntil, time.Now())
 		}
+		other := &Manager{db: db, executionOwnerID: "other-owner"}
+		if claimed, err := other.claimTaskRunOwner(context.Background(), taskEntity.ID, runID); err != nil || claimed {
+			t.Fatalf("foreign claim=%v err=%v", claimed, err)
+		}
+		release()
 		select {
-		case <-ticker.C:
-		case <-deadline.C:
-			t.Fatalf("lease did not advance after cancellation: before=%v after=%v", before.ExecutionLeaseUntil, run.ExecutionLeaseUntil)
+		case <-finished:
+		case <-time.After(3 * time.Second):
+			t.Fatal("restore did not finish")
 		}
-	}
-	if run.Status != model.TaskRunStatusRunning || run.ExecutionOwnerID != m.executionOwnerID || !run.ExecutionLeaseUntil.After(time.Now()) {
-		t.Fatalf("provider still draining but fence lost: status=%s owner=%s lease=%v", run.Status, run.ExecutionOwnerID, run.ExecutionLeaseUntil)
-	}
-	other := &Manager{db: db, executionOwnerID: "other-owner"}
-	if claimed, err := other.claimTaskRunOwner(context.Background(), taskEntity.ID, runID); err != nil || claimed {
-		t.Fatalf("foreign claim=%v err=%v", claimed, err)
-	}
-	release()
-	select {
-	case <-finished:
-	case <-time.After(3 * time.Second):
-		t.Fatal("restore did not finish")
-	}
-	if err := db.First(&run, runID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if run.Status != model.TaskRunStatusCanceled {
-		t.Fatalf("status=%s, want canceled", run.Status)
-	}
+		var final model.TaskRun
+		if err := db.First(&final, runID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if final.Status != model.TaskRunStatusCanceled || final.FinishedAt == nil || final.ExecutionOwnerID != "" || final.ExecutionLeaseUntil != nil {
+			t.Fatalf("restore did not release lease: status=%s finished=%v owner=%s lease=%v", final.Status, final.FinishedAt, final.ExecutionOwnerID, final.ExecutionLeaseUntil)
+		}
+	})
 }
 
 func TestCancelDuringMetricFlushPreventsSuccessAndWarning(t *testing.T) {
