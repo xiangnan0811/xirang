@@ -48,6 +48,20 @@ test('newer failed or unfinished CI cannot be hidden by earlier success', () => 
   assert.throws(() => selectReleaseCI([{ ...success, conclusion: 'cancelled' }], repository, sha), /release denied/);
 });
 
+test('latest main rerun controls release despite earlier success and newer PR runs', () => {
+  const pr = { ...success, id: 20, run_attempt: 5, event: 'pull_request' };
+  for (const conclusion of ['failure', 'cancelled']) {
+    const rerun = { ...success, run_attempt: 2, conclusion };
+    for (const runs of [[success, pr, rerun], [rerun, pr, success]]) {
+      assert.throws(() => selectReleaseCI(runs, repository, sha), /release denied/);
+    }
+  }
+  const pending = { ...success, run_attempt: 2, status: 'in_progress', conclusion: null };
+  assert.equal(selectReleaseCI([success, pr, pending], repository, sha), null);
+  const passed = { ...success, run_attempt: 2 };
+  assert.deepEqual(selectReleaseCI([success, pr, passed], repository, sha), passed);
+});
+
 test('pending evidence remains denied until complete and only within the wait bound', async () => {
   let clock = 0;
   let checks = 0;

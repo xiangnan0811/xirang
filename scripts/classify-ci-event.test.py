@@ -216,6 +216,19 @@ class SourceVerificationTest(unittest.TestCase):
                                               'source_conclusion': 'success'})
                     self.assertTrue(all(path.startswith(PREFIX + '/') for path in api.calls))
 
+    def test_title_and_body_edits_verify_each_successful_source_check(self):
+        for changes in ({'title': {'from': 'before'}}, {'body': {'from': None}},
+                        {'title': {'from': 'before'}, 'body': {'from': 'old'}}):
+            for name in ci.SOURCE_CHECKS:
+                with self.subTest(changes=changes, name=name):
+                    api = VerifyAPI(name=name)
+                    api.event['changes'] = changes
+                    result = self.verify(api)
+                    self.assertEqual(result['source_run_id'], 200)
+                    self.assertEqual(result['source_run_attempt'], 1)
+                    self.assertEqual(result['source_job_name'], name)
+                    self.assertEqual(result['source_conclusion'], 'success')
+
     def test_failed_conclusions_rejected(self):
         for target in ('run', 'job', 'check'):
             for conclusion in ('failure', 'cancelled', 'timed_out', 'skipped', 'neutral'):
@@ -482,6 +495,21 @@ class ClassificationTest(unittest.TestCase):
         newer['pull_requests'] = [{'number': 8}]
         api.runs.insert(0, newer)
         self.assertEqual(api.classify()['mode'], 'metadata')
+
+    def test_wrong_source_run_origin_does_not_authorize_metadata(self):
+        for merged in (False, True):
+            mutations = {
+                'repository': ('repository', {'id': 11, 'full_name': 'other/project'}),
+                'head repository': ('head_repository', {'id': 11, 'full_name': 'other/project'}),
+                'workflow': ('path', '.github/workflows/other.yml'),
+                'event': ('event', 'pull_request' if merged else 'push'),
+                'branch': ('head_branch', 'other'),
+            }
+            for name, (field, value) in mutations.items():
+                with self.subTest(merged=merged, origin=name):
+                    api = FakeAPI(merged=merged)
+                    api.run[field] = value
+                    self.assertEqual(api.classify()['mode'], 'source')
 
     def test_json_and_archive_limits(self):
         with self.assertRaises(ci.EvidenceError):

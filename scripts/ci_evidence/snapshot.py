@@ -52,9 +52,12 @@ def inventory(raw):
 
 
 def verify_job_inventory(workflow, source_jobs, metadata_jobs):
-    from .source import JOB_NAMES, validate_metadata_scanner, workflow_has_scanner
+    from .source import (JOB_NAMES, SHARD_NAMES, validate_metadata_scanner,
+                         validate_successful_postgres_jobs, workflow_has_scanner, workflow_has_shards)
     scanner_required = workflow_has_scanner(workflow)
     expected = JOB_NAMES | ({'Scanner Definitions'} if scanner_required else set())
+    if workflow_has_shards(workflow):
+        expected |= SHARD_NAMES
     require({job['name'] for job in source_jobs} == expected and len(source_jobs) == len(expected),
             'unexpected terminal source job inventory')
     if scanner_required:
@@ -63,6 +66,7 @@ def verify_job_inventory(workflow, source_jobs, metadata_jobs):
             for step_name in ('Checkout', 'Select signed scanner definitions'):
                 step = one([step for step in scanner['steps'] if step['name'] == step_name], 'source scanner step missing')
                 require(step['status'] == 'completed' and step['conclusion'] == 'success', 'source scanner step unsuccessful')
+    validate_successful_postgres_jobs(source_jobs)
     validate_metadata_scanner(workflow, metadata_jobs)
 
 
@@ -136,6 +140,9 @@ def verify_snapshot(context, directory, classifier, *, predecessor=None):
         jobs[rid] = joblist
     if mode != 'pending':
         verify_job_inventory(raw, jobs[sr], jobs[mr])
+        if mode == 'success':
+            require(all(job['status'] == 'completed' and job['conclusion'] == 'success'
+                        for job in jobs[sr]), 'source job unsuccessful')
     require(all(len({j['name'] for j in jobs[rid]}) == len(jobs[rid]) for rid in (sr, mr, tr)), 'duplicate attempt job name')
     pages(f'artifacts-{tr}.json', f'actions/runs/{tr}/artifacts?per_page=100', 'artifacts')
     head_checks = pages(f'checks-{head}.json', f'commits/{head}/check-runs?filter=all&per_page=100', 'check_runs')

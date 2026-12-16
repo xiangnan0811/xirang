@@ -2,6 +2,7 @@
   "version": 1,
   "groups": [
     {
+      "shard": 2,
       "package": "./internal/alerting",
       "timeout": "20m",
       "tests": [
@@ -74,6 +75,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/api",
       "timeout": "20m",
       "tests": [
@@ -105,6 +107,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/api/handlers",
       "timeout": "20m",
       "tests": [
@@ -1463,6 +1466,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/auth",
       "timeout": "20m",
       "tests": [
@@ -1644,6 +1648,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/automation",
       "timeout": "20m",
       "tests": [
@@ -1662,6 +1667,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/backupasset",
       "timeout": "20m",
       "tests": [
@@ -1679,6 +1685,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/backupasset/catalog",
       "timeout": "20m",
       "tests": [
@@ -1744,6 +1751,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/backupasset/content",
       "timeout": "20m",
       "tests": [
@@ -1761,6 +1769,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/backupasset/export",
       "timeout": "20m",
       "tests": [
@@ -1774,6 +1783,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/backupasset/overlay",
       "timeout": "20m",
       "tests": [
@@ -1804,6 +1814,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/backupasset/processing",
       "timeout": "20m",
       "tests": [
@@ -1991,6 +2002,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/backupasset/recovery",
       "timeout": "20m",
       "tests": [
@@ -2403,6 +2415,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/backupasset/repository",
       "timeout": "20m",
       "tests": [
@@ -2583,6 +2596,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/backupasset/retention",
       "timeout": "20m",
       "tests": [
@@ -2872,6 +2886,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/backupasset/runtime",
       "timeout": "20m",
       "tests": [
@@ -2923,6 +2938,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/backupasset/search",
       "timeout": "20m",
       "tests": [
@@ -2941,6 +2957,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/backuphealth",
       "timeout": "20m",
       "tests": [
@@ -2959,6 +2976,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/bootstrap",
       "timeout": "20m",
       "tests": [
@@ -2983,6 +3001,7 @@
       ]
     },
     {
+      "shard": 3,
       "package": "./internal/database",
       "timeout": "45m",
       "tests": [
@@ -3690,6 +3709,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/escalation",
       "timeout": "20m",
       "tests": [
@@ -3708,6 +3728,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/policy",
       "timeout": "20m",
       "tests": [
@@ -3732,6 +3753,7 @@
       ]
     },
     {
+      "shard": 2,
       "package": "./internal/task",
       "timeout": "20m",
       "tests": [
@@ -4383,6 +4405,7 @@
       ]
     },
     {
+      "shard": 1,
       "package": "./internal/task/executor",
       "timeout": "5m",
       "tests": [

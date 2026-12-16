@@ -101,6 +101,8 @@ CI frontend 和本地 parity 直接执行 `env -u NODE_ENV npm audit --audit-lev
 
 构建链中的 `brace-expansion` 必须同时核对 ESLint/minimatch 的旧主版本分支与 TypeScript ESLint 的新分支，不能只更新顶层解析结果。针对括号展开拒绝服务公告，分别在父依赖允许的 semver 范围内更新锁定补丁版本，保持 `package.json`、平台选择元数据和审计阈值不变；使用 CI Node 主版本干净安装后执行完整审计与前端门禁。
 
+针对 [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)，`@typescript-eslint/typescript-estree` 和 `make-dir` 下的 `semver` 在各自声明范围内更新至 `7.8.6`，保留 Babel 使用的 6.x 分支。按锁文件重新安装开发依赖后生效，回退旧锁文件会恢复受影响的两处解析结果。
+
 ESLint 的开发依赖 `cross-spawn` 在既有 `^7.0.6` 范围内从 7.0.6 锁定到 7.1.0，
 修复 [CVE-2026-137199](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)。重新安装开发依赖后生效，回退旧锁文件将恢复旧工具链版本。
 
@@ -390,6 +392,10 @@ workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要�
 需要当前采用或 PR 保护结论时另核 `live_eligibility` 和有效 required checks，分别
 记录观察时间与结果。部分或未完成的 case 如实报告，不能称为完整四阶段证明。
 
+源码取证按已认证的执行工作流精确匹配作业身份。原有流程为 15 项，增加 `Scanner Definitions`
+后为 16 项，再增加三个 PostgreSQL 分片后为 19 项。不同版本的作业集合不能互换。
+旧流程的完整原始记录仍可离线复验，身份过期时按既有 `stale` 流程处理，不把历史结论作为新的实时资格。
+
 PostgreSQL 取证以该次 checkout 的已认证必跑清单为准。离线复验按清单重放每组原始测试事件，核对所需用例和归档文件齐备；当前清单下非必需子测试允许跳过，但摘要必须与原始事件精确一致，必需路径及其子树不得跳过。
 
 必跑清单步骤通过步骤环境变量 `TEST_COMPOSED_POSTGRES_CONTAINER` 使用 GitHub Actions 当前作业的 PostgreSQL 服务容器。`job.services.postgres.id` 在步骤执行时可用，不能放在作业级 `env`。
@@ -524,12 +530,24 @@ typecheck 前执行，也可在 `web/` 单独运行 `npm run check:i18n`。它�
 缺失或读取、语法、求值错误同样非零退出。它不校验翻译值、共同缺失的 key、代码引用、
 动态 key、复数、间接引用或未使用的 key。
 
-PostgreSQL job 只通过 `bash ../scripts/run-required-postgres-tests.sh --evidence-dir ...`
-执行 `scripts/required-postgres-tests.json` 的统一库存，工作目录为backend；不再维护多个
-宽regex、位置参数suite或直接Go测试旁路。独立backup/restore步骤保留。库存/原生声明/
-AST候选校验、默认及覆盖timeout、14个required环境开关和逐测试事件失败规则见
-[数据库合同](../spec/backend/database-guidelines.md#双引擎回归证据)。CI还运行隔离fake-process
-协议自测，并在成功或失败时上传逐组JSON事件、脱敏stderr及summary；fake协议通过不代表真实PG通过。
+完整 PR 和 main push 在分类后并行启动 `PostgreSQL Shard 1`、`PostgreSQL Shard 2`、
+`PostgreSQL Shard 3`。每个 GitHub 托管 runner 独占同一版本的 PG18 服务，在 `backend/`
+通过 `bash ../scripts/run-required-postgres-tests.sh --shard N --evidence-dir ...` 执行统一库存。
+分片 1 还执行一次隔离的假进程协议自测和独立的真实备份恢复往返。分片之间没有失败即停的依赖。
+库存、原生声明、AST 候选校验、超时、14 个 required 环境开关和逐测试事件失败规则见
+[数据库合同](../spec/backend/database-guidelines.md#双引擎回归证据)。协议自测不能替代真实 PG。
+
+每个分片在成功或失败时都尝试上传逐组 JSON 事件、脱敏 stderr 及摘要，产物名包含 run ID、
+attempt 和分片号。完整源码路径上的 `PostgreSQL Migration Parity` 等待三个分片结束，
+在检出源码前从工作区根目录逐一核对上游结果，此时 `backend/` 尚不存在。
+上游失败、取消或意外跳过均阻断汇总。确认全部成功后才检出同一 SHA 并进入 `backend/` 验证产物。
+汇总使用同一入口的 `--merge-dir`，按当前 checkout 核对仓库、SHA、run、attempt、库存摘要、
+分片归属、选择器和文件摘要，逐组重放事件并核对摘要。只有完整且无重复的结果才上传原名
+`required-postgres-evidence`，沿用原有全局编号及每组三文件的扁平归档格式。
+分片或汇总失败时，先保全该次可得原件。需要重跑时选择 **Re-run all jobs**，确保同一次
+attempt 重新生成全部证据。GitHub 的 **Re-run failed jobs** 只重跑失败作业及其下游，
+成功的并列分片不会随之执行。汇总拒绝用早先 attempt 的产物补缺。
+合法 metadata 路径跳过三个分片和汇总，受保护检查仍验证原完整源码运行。
 证据文件写入、输出句柄关闭或读取句柄关闭失败也使 runner 失败；测试进程成功不能覆盖证据落盘或读取收尾错误。
 
 逐组 JSONL 的 `Output` 最多保留首处可验证的源码位置，格式为
@@ -666,7 +684,7 @@ exact-mirror删除授权基于真实已暂停执行证据验证事务回滚；�
 
 构建内置扫描器前，源码 CI 与正式发布各自在上游作业选出一份按摘要固定的官方数据输入，再传给本次两个架构。该输入只允许向 `asset-bundle-build` 提供三份 CVD 数据，不提供扫描器或运行库。验证器仅使用已固定的工具，核对签名、构建时间、版本和内容摘要。架构原生构建继续校验各文件并生成匹配的运行时闭包。保留输入中的工具链版本独立于病毒库刷新，不能用浮动标签替换 Dockerfile 中的基础镜像或离线 APK 清单。
 
-源码 CI 的 `Scanner Definitions` 是独立作业，只有 Core 的两架构镜像构建依赖它。作业始终使用固定名称，避免 GitHub 在跳过时返回未求值的名称表达式。元数据事件必须有且仅有一条同名作业记录，状态为 `completed`、结论为 `skipped`。事件分类和记录上传不访问病毒库来源。离线取证按已认证的执行工作流匹配原有 15 项或新增选种后的 16 项。校验器换版后，旧流程的完整原始记录仍可离线复验，身份过期时按既有 `stale` 流程处理，不把历史结论作为新的实时资格。
+源码 CI 的 `Scanner Definitions` 是独立作业，只有 Core 的两架构镜像构建依赖它。作业始终使用固定名称，避免 GitHub 在跳过时返回未求值的名称表达式。元数据事件必须有且仅有一条同名作业记录，状态为 `completed`、结论为 `skipped`。事件分类和记录上传不访问病毒库来源。
 
 根 `.dockerignore` 用通用的 `.*` 规则排除仓库根目录的隐藏配置、工具状态与本地
 worktree，不按工具名称维护清单；Docker 自身所需的构建控制文件仍按客户端规则处理。

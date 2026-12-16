@@ -167,15 +167,15 @@ jobs:
         working-directory: .
         run: BACKUP_ASSET_LOAD_LOCAL=ci-bounded bash scripts/test-backup-asset-load.sh
 
-  postgres-migration:
-    name: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' && 'Metadata only / PostgreSQL Migration Parity' || 'PostgreSQL Migration Parity' }}
+  postgres-shard-1:
+    name: PostgreSQL Shard 1
     needs: [classify]
     if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}
     runs-on: ubuntu-latest
-    defaults:
+    defaults: &postgres-defaults
       run:
         working-directory: backend
-    services:
+    services: &postgres-services
       postgres:
         image: postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2
         env:
@@ -188,7 +188,11 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env:
+    env: &postgres-env
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      GITHUB_RUN_ID: ${{ github.run_id }}
+      GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+      GITHUB_SHA: ${{ github.sha }}
       TEST_POSTGRES_DSN: postgres://postgres:FAKE_POSTGRES_PASSWORD_FOR_TEST_ONLY@127.0.0.1:5432/xirang_test?sslmode=disable
       REQUIRE_POSTGRES_MIGRATION_TEST: "1"
       REQUIRE_POSTGRES_RECOVERY_TEST: "1"
@@ -204,11 +208,19 @@ jobs:
       REQUIRE_POSTGRES_LEASE_TEST: "1"
       REQUIRE_POSTGRES_REPOSITORY_TEST: "1"
       REQUIRE_POSTGRES_PRODUCER_RETENTION_TEST: "1"
-    steps:
+    steps: &postgres-steps
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
+
+      - name: Identify PostgreSQL shard
+        id: shard
+        run: |
+          case "${GITHUB_JOB}" in
+            postgres-shard-[123]) echo "number=${GITHUB_JOB##*-}" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Unexpected PostgreSQL shard job: ${GITHUB_JOB}"; exit 1 ;;
+          esac
 
       - name: Setup Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
@@ -224,22 +236,24 @@ jobs:
         run: go mod download
 
       - name: Test required PostgreSQL runner protocol
+        if: ${{ github.job == 'postgres-shard-1' }}
         run: bash ../scripts/run-required-postgres-tests.test.sh
 
       - name: Run required PostgreSQL inventory
         env:
           TEST_COMPOSED_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
-        run: bash ../scripts/run-required-postgres-tests.sh --evidence-dir "${{ runner.temp }}/required-postgres-evidence"
+        run: bash ../scripts/run-required-postgres-tests.sh --shard "${GITHUB_JOB##*-}" --evidence-dir "${{ runner.temp }}/required-postgres-evidence"
 
-      - name: Upload required PostgreSQL evidence
+      - name: Upload required PostgreSQL shard evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: required-postgres-evidence
+          name: required-postgres-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.shard.outputs.number }}
           path: ${{ runner.temp }}/required-postgres-evidence
           if-no-files-found: error
 
       - name: Run PostgreSQL backup and restore round-trip
+        if: ${{ github.job == 'postgres-shard-1' }}
         working-directory: .
         env:
           POSTGRES_SERVICE_CONTAINER: ${{ job.services.postgres.id }}
@@ -252,6 +266,80 @@ jobs:
             -e TEST_POSTGRES_DSN="${TEST_POSTGRES_DSN}" \
             "${POSTGRES_SERVICE_CONTAINER}" \
             bash /tmp/xirang-contract/scripts/postgres-backup-restore.integration.test.sh
+
+  postgres-shard-2:
+    name: PostgreSQL Shard 2
+    needs: [classify]
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}
+    runs-on: ubuntu-latest
+    defaults: *postgres-defaults
+    services: *postgres-services
+    env: *postgres-env
+    steps: *postgres-steps
+
+  postgres-shard-3:
+    name: PostgreSQL Shard 3
+    needs: [classify]
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}
+    runs-on: ubuntu-latest
+    defaults: *postgres-defaults
+    services: *postgres-services
+    env: *postgres-env
+    steps: *postgres-steps
+
+  postgres-migration:
+    name: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' && 'Metadata only / PostgreSQL Migration Parity' || 'PostgreSQL Migration Parity' }}
+    needs: [classify, postgres-shard-1, postgres-shard-2, postgres-shard-3]
+    if: ${{ always() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}
+    runs-on: ubuntu-latest
+    defaults: *postgres-defaults
+    env:
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      GITHUB_RUN_ID: ${{ github.run_id }}
+      GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+      GITHUB_SHA: ${{ github.sha }}
+    steps:
+      - name: Require successful PostgreSQL shards
+        if: ${{ always() }}
+        working-directory: .
+        env:
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          SHARD_1_RESULT: ${{ needs.postgres-shard-1.result }}
+          SHARD_2_RESULT: ${{ needs.postgres-shard-2.result }}
+          SHARD_3_RESULT: ${{ needs.postgres-shard-3.result }}
+        run: |
+          if [[ "$CLASSIFY_RESULT" != success || "$SHARD_1_RESULT" != success || "$SHARD_2_RESULT" != success || "$SHARD_3_RESULT" != success ]]; then
+            echo "::error::PostgreSQL prerequisites failed: classify=$CLASSIFY_RESULT shard-1=$SHARD_1_RESULT shard-2=$SHARD_2_RESULT shard-3=$SHARD_3_RESULT. To retry, use Re-run all jobs so all shards share one attempt."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Download required PostgreSQL shard evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: required-postgres-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/pg-shards
+
+      - name: Verify required PostgreSQL shards
+        run: bash ../scripts/run-required-postgres-tests.sh --merge-dir "${{ runner.temp }}/pg-shards" --evidence-dir "${{ runner.temp }}/required-postgres-evidence"
+
+      - name: Upload required PostgreSQL evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: required-postgres-evidence
+          path: ${{ runner.temp }}/required-postgres-evidence
+          if-no-files-found: error
 
   cron-backup:
     name: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' && 'Metadata only / Isolated Cron Backup Roundtrip' || 'Isolated Cron Backup Roundtrip' }}

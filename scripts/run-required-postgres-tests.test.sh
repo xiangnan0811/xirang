@@ -91,7 +91,18 @@ if POSTGRES_TEST_TIMEOUT=0 bash "$RUNNER" --evidence-dir "$WORK/invalid-timeout"
 for mode in missing skip invalid exit; do
   if FAKE_MODE=$mode bash "$RUNNER" --evidence-dir "$WORK/$mode" >"$WORK/$mode.out" 2>&1; then echo "$mode accepted" >&2; exit 1; fi
 done
-python3 - "$WORK/fake.log" <<'PY'
+export GITHUB_REPOSITORY='fixture/project' GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=2 GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+mkdir "$WORK/shards"
+for shard in 1 2 3; do
+  (cd "$ROOT_DIR/backend" && FAKE_TAG="shard-$shard" bash ../scripts/run-required-postgres-tests.sh --shard "$shard" --evidence-dir "$WORK/shards/required-postgres-123-2-$shard") >"$WORK/shard-$shard.out"
+done
+before_merge=$(wc -l < "$FAKE_LOG")
+(cd "$ROOT_DIR/backend" && bash ../scripts/run-required-postgres-tests.sh --merge-dir "$WORK/shards" --evidence-dir "$WORK/merged") >"$WORK/merge.out"
+[[ $(wc -l < "$FAKE_LOG") == "$before_merge" ]] || { echo 'merge ran Go tests' >&2; exit 1; }
+if GITHUB_RUN_ATTEMPT=1 bash "$RUNNER" --merge-dir "$WORK/shards" --evidence-dir "$WORK/wrong-attempt" >"$WORK/wrong-attempt.out" 2>&1; then echo 'cross-attempt merge accepted' >&2; exit 1; fi
+if bash "$RUNNER" --shard 4 --evidence-dir "$WORK/bad-shard" >"$WORK/bad-shard.out" 2>&1; then echo 'invalid shard accepted' >&2; exit 1; fi
+if bash "$RUNNER" --shard 1 --merge-dir "$WORK/shards" >"$WORK/bad-options.out" 2>&1; then echo 'incompatible options accepted' >&2; exit 1; fi
+python3 - "$WORK/fake.log" "$WORK/default" "$WORK/merged" "$FAKE_INVENTORY" <<'PY'
 import json, sys
 rows = [json.loads(line) for line in open(sys.argv[1], encoding='utf-8')]
 runs = [r for r in rows if '-run' in r['args']]
@@ -101,5 +112,24 @@ required = ['MIGRATION', 'RECOVERY', 'CATALOG', 'SEARCH', 'OVERLAY', 'CONTENT',
             'LEASE', 'REPOSITORY', 'PRODUCER_RETENTION']
 assert all(all(r['require'].get('REQUIRE_POSTGRES_' + k + '_TEST') == '1' for k in required) for r in rows)
 assert all('-timeout=30m' in r['args'] for r in runs if r['tag'] == 'override')
+from pathlib import Path
+inventory = json.loads(Path(sys.argv[4]).read_text())
+def selected(tag):
+    return {r['args'][1]: (r['args'], r['require'], r['goflags']) for r in runs if r['tag'] == tag}
+baseline = selected('default')
+assert len(baseline) == len(inventory['groups'])
+assert sum(r['tag'] == 'default' for r in runs) == len(inventory['groups'])
+combined = {}
+for shard in (1, 2, 3):
+    actual = selected('shard-' + str(shard))
+    expected = {g['package'] for g in inventory['groups'] if g['shard'] == shard}
+    assert set(actual) == expected and not set(actual) & set(combined)
+    assert sum(r['tag'] == 'shard-' + str(shard) for r in runs) == len(expected)
+    combined.update(actual)
+assert combined == baseline
+original, merged = map(Path, sys.argv[2:4])
+assert {p.name for p in original.iterdir()} == {p.name for p in merged.iterdir()}
+for path in original.iterdir():
+    assert path.read_bytes() == (merged / path.name).read_bytes(), path.name
 PY
 printf 'required PostgreSQL test runner self-test: PASS\n'

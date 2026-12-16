@@ -34,7 +34,8 @@ func TestInventoryValidation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "inventory.json")
-			if err := os.WriteFile(p, []byte(tc.json), 0600); err != nil {
+			fixture := strings.ReplaceAll(tc.json, `"groups":[{"package":`, `"groups":[{"shard":1,"package":`)
+			if err := os.WriteFile(p, []byte(fixture), 0600); err != nil {
 				t.Fatal(err)
 			}
 			_, err := Load(p)

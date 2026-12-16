@@ -108,6 +108,7 @@ type evidence struct {
 func parseEvents(r io.Reader, group Group) evidence {
 	result := evidence{Package: group.Package, Errors: []string{}}
 	states := map[string]*state{}
+	packageTerminal := false
 	pkg := "xirang/backend/" + strings.TrimPrefix(group.Package, "./")
 	selected := map[string]bool{}
 	for _, t := range group.Tests {
@@ -126,6 +127,12 @@ func parseEvents(r io.Reader, group Group) evidence {
 			continue
 		}
 		if e.Test == "" {
+			if e.Action == "pass" || e.Action == "fail" || e.Action == "skip" {
+				if packageTerminal {
+					result.Errors = append(result.Errors, "duplicate package terminal event")
+				}
+				packageTerminal = true
+			}
 			if e.Action == "pass" {
 				result.PackagePass = true
 			}
@@ -469,6 +476,10 @@ func (w *stderrWriter) Write(b []byte) (int, error) {
 }
 
 func Run(inv Inventory, evidenceDir string) error {
+	return run(inv, evidenceDir, 0)
+}
+
+func run(inv Inventory, evidenceDir string, shard int) error {
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
 	if strings.TrimSpace(dsn) == "" {
 		return fmt.Errorf("TEST_POSTGRES_DSN is required")
@@ -493,6 +504,9 @@ func Run(inv Inventory, evidenceDir string) error {
 	}
 	failed := false
 	for i, g := range inv.Groups {
+		if shard != 0 && g.Shard != shard {
+			continue
+		}
 		prefix := filepath.Join(evidenceDir, fmt.Sprintf("%03d", i+1))
 		out, err := os.OpenFile(prefix+".jsonl", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {

@@ -18,6 +18,7 @@ type Inventory struct {
 	Exclusions []Exclusion `json:"exclusions"`
 }
 type Group struct {
+	Shard   int    `json:"shard"`
 	Package string `json:"package"`
 	Timeout string `json:"timeout"`
 	Tests   []Test `json:"tests"`
@@ -75,21 +76,26 @@ func checkObjectKeys(d *json.Decoder) error {
 }
 
 func Load(path string) (Inventory, error) {
-	var inv Inventory
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return inv, err
+		return Inventory{}, err
 	}
+	return Decode(b)
+}
+
+// Decode validates the exact inventory bytes used to identify shard evidence.
+func Decode(b []byte) (Inventory, error) {
+	var inv Inventory
 	d := json.NewDecoder(bytes.NewReader(b))
-	if err = checkObjectKeys(d); err != nil {
+	if err := checkObjectKeys(d); err != nil {
 		return inv, err
 	}
-	if _, err = d.Token(); err != io.EOF {
+	if _, err := d.Token(); err != io.EOF {
 		return inv, fmt.Errorf("trailing JSON data")
 	}
 	d = json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
-	if err = d.Decode(&inv); err != nil {
+	if err := d.Decode(&inv); err != nil {
 		return inv, err
 	}
 	return inv, inv.Validate()
@@ -101,6 +107,9 @@ func (inv Inventory) Validate() error {
 	}
 	groups, entries := map[string]bool{}, map[string]bool{}
 	for _, g := range inv.Groups {
+		if g.Shard < 1 || g.Shard > 3 {
+			return fmt.Errorf("invalid shard for %s", g.Package)
+		}
 		if !packageName.MatchString(g.Package) || groups[g.Package] || len(g.Tests) == 0 {
 			return fmt.Errorf("invalid or duplicate package %q", g.Package)
 		}

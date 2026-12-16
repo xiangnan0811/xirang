@@ -72,7 +72,11 @@ PostgreSQL DSN 未指定 timezone 时补 UTC；显式时区保留，并加载为
 
 迁移回归覆盖 apply、未使用 down、已使用 down 原子拒绝、模型/UTC、外键、CHECK、唯一约束、索引和启动 schema drift。真实 PostgreSQL 唯一库存为 `scripts/required-postgres-tests.json`；`bash scripts/run-required-postgres-tests.sh --list-only` 校验库存、active Go AST census 与原生顶层声明，不需 DSN。执行使用同一入口，可传 `--evidence-dir <目录>`，必须显式提供独占可销毁实例的 `TEST_POSTGRES_DSN`；旧 suite/package/regex 位置参数不再支持。
 
-库存逐包声明精确顶层测试及必须执行的 PostgreSQL 根/静态叶路径，混合引擎不能仅凭父测试通过。工具清除继承 `GOFLAGS`，设置完整 required 环境开关，按包串行执行精确转义并锚定的选择。database 组默认45分钟，其他组20分钟；显式 `POSTGRES_TEST_TIMEOUT` 必须为正 duration 并覆盖全部组。非零进程退出、坏/超长JSON事件、错误包身份、缺 package pass、登记顶层或required路径缺run/pass、required根的任意已观察后代skip/fail均失败；其他optional skip单独报告。事件日志保留协议元数据、隐藏Output正文，stderr脱敏，逐组保存exit与计数，不能以包级ok代替闭包证据。
+库存逐包声明精确顶层测试及必须执行的 PostgreSQL 根/静态叶路径，混合引擎不能仅凭父测试通过。每组的 `shard` 指定唯一分片（整数 1、2 或 3），新增测试继承所在包的分片。新增包须在同一库存中指定分片，不能重复登记或留下空分片。调整分配时参考完整 CI 日志中 `group_command` 的耗时，整包移动，保留组内顺序和清单全局编号。日常运行不查询历史日志。
+
+不指定分片时仍串行执行全量。CI 的 `--shard` 只筛选执行组，各分片先核对完整库存、AST 和原生声明，分别独占 PostgreSQL 实例。同一实例上按包串行执行精确转义并锚定的选择，清除继承的 `GOFLAGS`，设置完整 required 环境开关，每组运行一次。超时以各组 `timeout` 为准；显式 `POSTGRES_TEST_TIMEOUT` 必须为正 duration 并覆盖全部组。
+
+非零进程退出、坏/超长 JSON 事件、错误包身份、缺 package pass、登记顶层或 required 路径缺 run/pass、重复执行、required 根的任意已观察后代 skip/fail 均失败；其他 optional skip 单独报告。事件日志保留协议元数据、隐藏 Output 正文，stderr 脱敏，逐组保存 exit 与计数，不能以包级 ok 代替闭包证据。
 
 新增真实PG fixture遵守可静态发现的同包helper/函数值/闭包、DSN literal或engine循环约定；新动态间接机制须同时扩展census及负例，不得用exclusion逃避真实PG。具体SQLite-only或非PG误报可用源码理由逐项排除，不允许包/前缀豁免。`TestPostgresTimestamptzScanUsesConfiguredUTC` 需在非UTC进程TZ下校验Location与时间值；dirty/search_path回归须证明兄弟schema不干扰当前连接可见的dirty状态。
 
