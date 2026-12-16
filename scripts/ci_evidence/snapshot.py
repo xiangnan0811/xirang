@@ -30,8 +30,10 @@ def inventory(raw):
     jobs = re.split(r'(?m)^  (?=[A-Za-z0-9_-]+:\s*$)', text.split('\njobs:\n', 1)[1])
     gates = ("${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}",
              "${{ always() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}")
+    from .source import workflow_has_backend_shards
+    backend_sharded = workflow_has_backend_shards(raw)
     result = {}
-    for name, count in zip(NAMES, (14, 17, 6)):
+    for name, count in zip(NAMES, (2 if backend_sharded else 14, 17, 6)):
         job = one([j for j in jobs if re.search(r'(?m)^    name: ' + re.escape(name) + r'\s*$', j)], 'workflow job missing or ambiguous')
         steps = re.split(r'(?m)^      - name: ', job)[1:]
         selected = []
@@ -44,29 +46,25 @@ def inventory(raw):
                 if "!= 'success'" in cond or "!= 'metadata'" in cond:
                     require(cond in gates, 'unknown source gate')
                     if cond == gates[1]:
-                        require(name == NAMES[1] and step_name in ('Upload browser execution evidence', 'Check frontend coverage'), 'unexpected always source gate')
+                        require((name == NAMES[1] and step_name in ('Upload browser execution evidence', 'Check frontend coverage')) or
+                                (backend_sharded and name == NAMES[0] and step_name == 'Require successful backend jobs'),
+                                'unexpected always source gate')
                     selected.append(step_name)
         require(len(selected) == count and len(set(selected)) == count, 'source step inventory mismatch')
+        if backend_sharded and name == NAMES[0]:
+            require(selected == ['Checkout', 'Require successful backend jobs'], 'backend source step inventory mismatch')
+            checkout, aggregate = (next(step for step in steps if step.split('\n', 1)[0].strip() == item)
+                                   for item in selected)
+            require(re.findall(r'(?m)^        if: (.*)$', checkout) == [gates[0]] and
+                    re.findall(r'(?m)^        if: (.*)$', aggregate) == [gates[1]],
+                    'backend source gate mismatch')
         result[name] = selected
     return result
 
 
 def verify_job_inventory(workflow, source_jobs, metadata_jobs):
-    from .source import (JOB_NAMES, SHARD_NAMES, validate_metadata_scanner,
-                         validate_successful_postgres_jobs, workflow_has_scanner, workflow_has_shards)
-    scanner_required = workflow_has_scanner(workflow)
-    expected = JOB_NAMES | ({'Scanner Definitions'} if scanner_required else set())
-    if workflow_has_shards(workflow):
-        expected |= SHARD_NAMES
-    require({job['name'] for job in source_jobs} == expected and len(source_jobs) == len(expected),
-            'unexpected terminal source job inventory')
-    if scanner_required:
-        scanner = one([job for job in source_jobs if job['name'] == 'Scanner Definitions'], 'source scanner job missing')
-        if scanner['status'] == 'completed' and scanner['conclusion'] == 'success':
-            for step_name in ('Checkout', 'Select signed scanner definitions'):
-                step = one([step for step in scanner['steps'] if step['name'] == step_name], 'source scanner step missing')
-                require(step['status'] == 'completed' and step['conclusion'] == 'success', 'source scanner step unsuccessful')
-    validate_successful_postgres_jobs(source_jobs)
+    from .source import validate_metadata_scanner, validate_workflow_jobs
+    validate_workflow_jobs(workflow, source_jobs)
     validate_metadata_scanner(workflow, metadata_jobs)
 
 
@@ -234,7 +232,7 @@ def verify_snapshot(context, directory, classifier, *, predecessor=None):
     else:
         expected = 'success' if mode == 'success' else 'failure'
         require(all(r['status'] == 'completed' and r['conclusion'] == expected for rid in (sr, mr) for r in runs[rid]), 'workflow result mismatch')
-        require(skipped == 37, 'skip count mismatch')
+        require(skipped == sum(map(len, steps.values())), 'skip count mismatch')
     result = {'mode': mode, 'effective_state': 'CLEAN' if mode == 'success' else 'BLOCKED', 'workflow': {'head': head, 'blob': blob, 'sha256': sha256}, 'source': {'run': sr, 'attempt': sa, 'artifact': artifacts[sr]}, 'metadata': {'run': mr, 'attempt': ma, 'artifact': artifacts[mr]}, 'title': {'run': tr, 'attempt': ta, 'job_id': title_job['id'], 'check_id': title_check['id']}, 'groups': groups, 'waiting_on_whole_run': waiting, 'skip_counts': {name: len(steps[name]) for name in NAMES} if mode != 'pending' else {}, 'skipped': skipped}
     if mode != 'pending':
         require(isinstance(predecessor, dict) and predecessor.get('mode') == 'pending',

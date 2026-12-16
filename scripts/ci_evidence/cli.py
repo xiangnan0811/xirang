@@ -54,12 +54,15 @@ def policy(stage, kind):
                      producer='unique-successful-upload-window', digest='sha256')
     if stage in ('verify', 'finalize'):
         if kind == 'source':
-            rules.update(jobs=sorted(source.JOB_NAMES), postgres='authenticated-checkout-inventory',
+            rules.update(jobs=(sorted(source.JOB_NAMES), sorted(source.JOB_NAMES | {'Scanner Definitions'}),
+                               sorted(source.JOB_NAMES | {'Scanner Definitions'} | source.SHARD_NAMES),
+                               sorted(source.JOB_NAMES | {'Scanner Definitions'} | source.SHARD_NAMES | source.BACKEND_NAMES)),
+                         postgres='authenticated-checkout-inventory',
                          artifacts=source.ARTIFACTS, profile_files=7,
                          browser_retries=0, browser_failures=0)
         else:
             rules.update(protected_jobs=snapshot.NAMES, app_id=15368,
-                         source_steps=(14, 17, 6), pending='blocked', success='clean',
+                         source_steps=((14, 17, 6), (2, 17, 6)), pending='blocked', success='clean',
                          predecessor='same-source-and-metadata-job-check-ids')
     return context.digest(context.canonical(rules))
 
@@ -887,6 +890,14 @@ def refresh(obj, case, summary, *, client=None, observation=None):
             else:
                 _, _, current_record, current_workflow = record_for(current_run, current_jobs, details=True)
                 source.validate_metadata_scanner(current_workflow, current_jobs)
+                gates = snapshot.inventory(current_workflow)
+                for name in snapshot.NAMES:
+                    job = next(job for job in current_jobs if job['name'] == name)
+                    for step_name in ['Verify source check', *gates[name]]:
+                        steps = [step for step in job['steps'] if step['name'] == step_name]
+                        outcome = 'success' if step_name == 'Verify source check' else 'skipped'
+                        if len(steps) != 1 or steps[0].get('status') != 'completed' or steps[0].get('conclusion') != outcome:
+                            raise store.IntegrityError('metadata source steps not skipped')
                 if (authority['pr']['base']['sha'] != obj['pr']['base_sha'] or
                         current_record['mode'] != 'metadata' or current_record['source_run'] !=
                         {'run_id': source_run['id'], 'run_attempt': source_run['run_attempt'], 'artifact_id': source_id} or
@@ -1002,7 +1013,7 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
                 if outcome == 'skipped':
                     skipped += 1
             current_ids[name] = check_job(job, ci_run, name)
-        if skipped != 37:
+        if skipped != sum(map(len, gates.values())):
             raise store.IntegrityError('metadata source steps not skipped')
     if (title_run.get('id'), title_run.get('run_attempt')) != (title_spec['run_id'], title_spec['attempt']):
         raise context.StaleError('declared title run identity changed')
@@ -1367,7 +1378,22 @@ def final_authority(client, obj, observation, verified):
     authority['checks'] = []
     waiting = 0
     skipped = 0
-    gates = snapshot.inventory((observation / 'workflow.yml').read_bytes())
+    workflow = (observation / 'workflow.yml').read_bytes()
+    gates = snapshot.inventory(workflow)
+    if mode != 'pending':
+        snapshot.verify_job_inventory(workflow, by_run[0], by_run[1])
+        if mode == 'success' and any(job['status'] != 'completed' or job['conclusion'] != 'success'
+                                     for job in by_run[0]):
+            raise context.StaleError('source job result changed')
+        if source.workflow_has_backend_shards(workflow):
+            for index, spec in enumerate((obj['source'], obj['metadata'])):
+                saved = json.loads((observation / f"jobs-{spec['run_id']}-{spec['attempt']}.json").read_bytes())
+                prior = {job['name']: job['id'] for page in saved for job in page['jobs']
+                         if job['name'] in source.BACKEND_NAMES}
+                current = {job['name']: job['id'] for job in by_run[index]
+                           if job['name'] in source.BACKEND_NAMES}
+                if prior != current:
+                    raise context.StaleError('backend job identity changed')
     for name in snapshot.NAMES:
         group = groups[name]
         selected = []
@@ -1405,7 +1431,7 @@ def final_authority(client, obj, observation, verified):
                 skipped += 1
     if mode == 'pending' and not waiting:
         raise context.StaleError('pending verifier window closed')
-    if mode != 'pending' and skipped != 37:
+    if mode != 'pending' and skipped != sum(map(len, gates.values())):
         raise store.IntegrityError('metadata source gate count mismatch')
     title = [job for job in by_run[2] if job['name'] == 'PR Title']
     if len(title) != 1 or title[0]['id'] != verified['title']['job_id']:

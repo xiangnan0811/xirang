@@ -188,6 +188,18 @@ ARTIFACTS = {
 
 SHARD_NAMES = {f'PostgreSQL Shard {index}' for index in (1, 2, 3)}
 
+BACKEND_STEPS = {
+    'Backend Full Test & Build': ('Checkout', 'Setup Go', 'Install recovery integration tools',
+        'Verify local lint toolchain launcher', 'Lint backend', 'Download modules', 'Run backend tests',
+        'Check backend coverage', 'Build backend', 'Install govulncheck', 'Check Go vulnerabilities'),
+    'Backend Race': ('Checkout', 'Setup Go', 'Install recovery integration tools', 'Download modules',
+        'Race concurrency-sensitive backend packages'),
+    'Backend Backup Asset': ('Checkout', 'Setup Go', 'Install recovery integration tools', 'Download modules',
+        'Backup-asset coverage floor', 'Backup-asset load contract'),
+    'Backend Test & Build': ('Checkout', 'Require successful backend jobs'),
+}
+BACKEND_NAMES = set(BACKEND_STEPS) - {'Backend Test & Build'}
+
 JOB_NAMES = {
     'CI Event Classification', 'Frontend Test & Build', 'Backend Test & Build',
     'Doc Freshness Check', 'PostgreSQL Migration Parity', 'Migration UTC Safety',
@@ -348,10 +360,13 @@ def verify_postgres(inventory, archive_raw):
 def validate_job_inventory(jobs):
     names = {job['name'] for job in jobs}
     allowed = (JOB_NAMES, JOB_NAMES | {'Scanner Definitions'},
-               JOB_NAMES | {'Scanner Definitions'} | SHARD_NAMES)
+               JOB_NAMES | {'Scanner Definitions'} | SHARD_NAMES,
+               JOB_NAMES | {'Scanner Definitions'} | SHARD_NAMES | BACKEND_NAMES)
     require(names in allowed and len(jobs) == len(names) == len({job['id'] for job in jobs}),
             'source job inventory mismatch')
     validate_successful_postgres_jobs(jobs)
+    if BACKEND_NAMES.issubset(names):
+        validate_successful_backend_jobs(jobs)
     scanner = next((job for job in jobs if job['name'] == 'Scanner Definitions'), None)
     if scanner and scanner['status'] == 'completed' and scanner['conclusion'] == 'success':
         required_step(scanner, 'Checkout')
@@ -377,6 +392,22 @@ def validate_successful_postgres_jobs(jobs):
             required_step(aggregate, step)
 
 
+def validate_successful_backend_jobs(jobs):
+    for job in jobs:
+        if job['name'] in BACKEND_STEPS and job['status'] == 'completed' and job['conclusion'] == 'success':
+            for step in BACKEND_STEPS[job['name']]:
+                required_step(job, step)
+
+
+def workflow_has_backend_shards(workflow):
+    declarations = re.findall(rb'(?m)^  backend-(?:full|race|backupasset|[A-Za-z0-9_-]+):\s*$', workflow)
+    expected = [b'  backend-backupasset:', b'  backend-full:', b'  backend-race:']
+    require(not declarations or sorted(item.strip() for item in declarations) ==
+            [item.strip() for item in expected], 'invalid backend job declarations')
+    require(not declarations or workflow_has_shards(workflow), 'backend jobs missing PostgreSQL shards')
+    return bool(declarations)
+
+
 def workflow_has_shards(workflow):
     declarations = re.findall(rb'(?m)^  postgres-shard-([A-Za-z0-9_-]+):\s*$', workflow)
     require(not declarations or sorted(declarations) == [b'1', b'2', b'3'],
@@ -396,6 +427,8 @@ def validate_workflow_jobs(workflow, jobs):
     expected = JOB_NAMES | ({'Scanner Definitions'} if workflow_has_scanner(workflow) else set())
     if workflow_has_shards(workflow):
         expected |= SHARD_NAMES
+    if workflow_has_backend_shards(workflow):
+        expected |= BACKEND_NAMES
     require({job['name'] for job in jobs} == expected, 'source jobs differ from authenticated workflow')
 
 
@@ -415,6 +448,14 @@ def validate_metadata_scanner(workflow, jobs):
                     matches[0]['conclusion'] == 'skipped', 'metadata shard job was not skipped')
         else:
             require(not matches, 'unexpected metadata shard job')
+    backend_sharded = workflow_has_backend_shards(workflow)
+    for name in BACKEND_NAMES:
+        matches = [job for job in jobs if job['name'] == name]
+        if backend_sharded:
+            require(len(matches) == 1 and matches[0]['status'] == 'completed' and
+                    matches[0]['conclusion'] == 'skipped', 'metadata backend job was not skipped')
+        else:
+            require(not matches, 'unexpected metadata backend job')
 
 
 def validate_run_jobs(context, run, jobs):
@@ -511,6 +552,12 @@ def validate_live_jobs(context, run, jobs, artifacts):
             pending = True
         if SHARD_NAMES.intersection(pending_jobs):
             pending_jobs.difference_update(SHARD_NAMES)
+            pending = True
+        if BACKEND_NAMES.intersection(pending_jobs):
+            pending_jobs.difference_update(BACKEND_NAMES | {'Backend Test & Build'})
+            pending = True
+        elif BACKEND_NAMES.issubset(by_name) and 'Backend Test & Build' in pending_jobs:
+            pending_jobs.remove('Backend Test & Build')
             pending = True
         require(not pending_jobs, 'non-producer job pending')
         if pending:

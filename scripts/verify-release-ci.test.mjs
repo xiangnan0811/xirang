@@ -13,6 +13,27 @@ const sha = 'a'.repeat(40);
 const success = { id: 10, run_attempt: 1, head_sha: sha, event: 'push', head_branch: 'main',
   head_repository: { full_name: repository }, path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success' };
 
+const workflowPath = `/repos/${repository}/contents/.github/workflows/ci.yml?ref=${sha}`;
+const workflowFile = content => ({ type: 'file', path: '.github/workflows/ci.yml', encoding: 'base64',
+  content: Buffer.from(content).toString('base64') });
+const legacyRequest = request => async path => path === workflowPath
+  ? workflowFile('jobs:\n  backend:\n    name: Backend Test & Build\n') : request(path);
+const backendWorkflow = 'jobs:\n  backend-full:\n  backend-race:\n  backend-backupasset:\n  backend:\n';
+const backendNames = ['Backend Full Test & Build', 'Backend Race', 'Backend Backup Asset', 'Backend Test & Build'];
+const attemptJobs = attempt => backendNames.map((name, index) => ({ id: 100 + index, name, run_id: success.id,
+  run_attempt: attempt, head_sha: sha, status: 'completed', conclusion: 'success' }));
+
+function releaseRequest(run, jobs, workflow = backendWorkflow) {
+  return async path => {
+    if (path === workflowPath) return workflowFile(workflow);
+    if (path === `/repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`) {
+      return { total_count: jobs.length, jobs };
+    }
+    if (path.startsWith(`/repos/${repository}/actions/workflows/ci.yml/runs?`)) return { workflow_runs: [run] };
+    assert.fail(`unexpected request ${path}`);
+  };
+}
+
 test('only exact repository main push CI is release evidence', () => {
   const ineligible = [
     { ...success, head_sha: 'b'.repeat(40) },
@@ -62,14 +83,77 @@ test('latest main rerun controls release despite earlier success and newer PR ru
   assert.deepEqual(selectReleaseCI([success, pr, passed], repository, sha), passed);
 });
 
+test('a pending main rerun settles before release despite older success and newer PR', async () => {
+  for (const conclusion of ['success', 'failure', 'cancelled']) {
+    let clock = 0;
+    const request = legacyRequest(async () => ({ workflow_runs: [success,
+      { ...success, run_attempt: 2, status: clock ? 'completed' : 'in_progress',
+        conclusion: clock ? conclusion : null },
+      { ...success, id: 20, event: 'pull_request' }] }));
+    const verification = verifyReleaseCI({ repository, sha, request, waitSeconds: 30,
+      now: () => clock, sleep: async ms => { clock += ms; } });
+    if (conclusion === 'success') {
+      assert.equal((await verification).run_attempt, 2);
+    } else {
+      await assert.rejects(verification, /release denied/);
+    }
+    assert.equal(clock, 15_000);
+  }
+});
+
 test('pending evidence remains denied until complete and only within the wait bound', async () => {
   let clock = 0;
   let checks = 0;
-  const request = async () => ({ workflow_runs: [{ ...success, status: ++checks < 2 ? 'in_progress' : 'completed' }] });
+  const request = legacyRequest(async () => ({ workflow_runs: [{ ...success, status: ++checks < 2 ? 'in_progress' : 'completed' }] }));
   const run = await verifyReleaseCI({ repository, sha, request, waitSeconds: 30, now: () => clock, sleep: async ms => { clock += ms; } });
   assert.equal(run.id, 10);
   await assert.rejects(verifyReleaseCI({ repository, sha, request: async () => ({ workflow_runs: [] }),
     waitSeconds: 1, now: () => clock, sleep: async ms => { clock += ms; } }), /missing or pending/);
+});
+
+test('split backend release evidence must come from the selected complete attempt', async () => {
+  const rerun = { ...success, run_attempt: 2 };
+  assert.equal((await verifyReleaseCI({ repository, sha, request: releaseRequest(rerun, attemptJobs(2)) })).run_attempt, 2);
+  const invalid = [
+    [],
+    attemptJobs(2).slice(1),
+    [...attemptJobs(2), { ...attemptJobs(2)[0], id: 200 }],
+    attemptJobs(1),
+    attemptJobs(2).map((job, index) => index ? job : { ...job, run_id: 11 }),
+    attemptJobs(2).map((job, index) => index ? job : { ...job, head_sha: 'b'.repeat(40) }),
+    ...['failure', 'cancelled', 'skipped'].map(conclusion => attemptJobs(2).map((job, index) =>
+      index ? job : { ...job, conclusion })),
+    attemptJobs(2).map((job, index) => index ? job : { ...job, status: 'in_progress', conclusion: null }),
+  ];
+  for (const jobs of invalid) {
+    await assert.rejects(verifyReleaseCI({ repository, sha, request: releaseRequest(rerun, jobs) }), /release denied/);
+  }
+});
+
+test('a newer main attempt cannot replace the verified attempt during release verification', async () => {
+  let lists = 0;
+  const request = releaseRequest(success, attemptJobs(1));
+  await assert.rejects(verifyReleaseCI({ repository, sha, request: async path => {
+    if (path.includes('/actions/workflows/ci.yml/runs?') && ++lists === 2) {
+      return { workflow_runs: [{ ...success, run_attempt: 2, status: 'in_progress', conclusion: null }] };
+    }
+    return request(path);
+  } }), /release denied/);
+});
+
+test('release refuses incomplete job inventories and invalid backend workflow declarations', async () => {
+  const jobs = attemptJobs(1);
+  for (const response of [{ total_count: jobs.length + 1, jobs }, { total_count: 101, jobs },
+    { total_count: jobs.length, jobs: jobs.map(job => ({ ...job, id: 100 })) }]) {
+    const request = releaseRequest(success, jobs);
+    await assert.rejects(verifyReleaseCI({ repository, sha, request: async path =>
+      path.includes('/attempts/1/jobs?') ? response : request(path) }), /release denied/);
+  }
+  await assert.rejects(verifyReleaseCI({ repository, sha,
+    request: releaseRequest(success, jobs, 'jobs:\n  backend-full:\n  backend-race:\n') }), /release denied/);
+  await assert.rejects(verifyReleaseCI({ repository, sha, request: async path => path === workflowPath
+    ? { type: 'file', path: '.github/workflows/ci.yml', encoding: 'base64', content: 'invalid!' }
+    : { workflow_runs: [success] } }), /release denied/);
 });
 
 test('a movable ref or malformed verification response never authorizes promotion', async () => {
@@ -81,7 +165,7 @@ test('slow complete CI can succeed after 71 minutes', async () => {
   let clock = 0;
   assert.equal(DEFAULT_CI_WAIT_SECONDS, 5400);
   const run = await verifyReleaseCI({ repository, sha, waitSeconds: DEFAULT_CI_WAIT_SECONDS,
-    request: async () => ({ workflow_runs: [{ ...success, status: clock < 71 * 60_000 ? 'in_progress' : 'completed' }] }),
+    request: legacyRequest(async () => ({ workflow_runs: [{ ...success, status: clock < 71 * 60_000 ? 'in_progress' : 'completed' }] })),
     now: () => clock, sleep: async ms => { clock += ms; } });
   assert.equal(run.id, success.id);
   assert.equal(clock, 71 * 60_000);

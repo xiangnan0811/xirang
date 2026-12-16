@@ -45,6 +45,7 @@ type ciWorkflowRunDefaults struct {
 type ciWorkflowStep struct {
 	ID               string            `yaml:"id"`
 	Name             string            `yaml:"name"`
+	ContinueOnError  string            `yaml:"continue-on-error"`
 	Run              string            `yaml:"run"`
 	WorkingDirectory string            `yaml:"working-directory"`
 	If               string            `yaml:"if"`
@@ -178,6 +179,24 @@ func TestBackendCIRaceGateIncludesConcurrentStatePackages(t *testing.T) {
 					mutate func(*ciWorkflowJob)
 				}{"checkout-shallow", func(job *ciWorkflowJob) { delete(job.Steps[checkout].With, "fetch-depth") }})
 			}
+			if protected.id == "backend" {
+				for _, stepName := range []string{"Require successful backend jobs", "Reject cancelled backend gate"} {
+					stepIndex := slices.IndexFunc(base.Jobs[protected.id].Steps, func(step ciWorkflowStep) bool { return step.Name == stepName })
+					if stepIndex < 0 {
+						t.Fatalf("backend step %q missing from base", stepName)
+					}
+					tests = append(tests, struct {
+						name   string
+						mutate func(*ciWorkflowJob)
+					}{stepName + "/missing-step", func(job *ciWorkflowJob) {
+						job.Steps = slices.Delete(job.Steps, stepIndex, stepIndex+1)
+					}})
+					tests = append(tests, struct {
+						name   string
+						mutate func(*ciWorkflowJob)
+					}{stepName + "/wrong-gate", func(job *ciWorkflowJob) { job.Steps[stepIndex].If = "false" }})
+				}
+			}
 			if protected.id == "frontend" {
 				for _, stepName := range []string{"Upload browser execution evidence", "Check frontend coverage"} {
 					stepIndex := slices.IndexFunc(base.Jobs[protected.id].Steps, func(step ciWorkflowStep) bool {
@@ -239,16 +258,16 @@ func TestBackendCIRaceGateIncludesConcurrentStatePackages(t *testing.T) {
 			t.Fatal("missing record output accepted")
 		}
 	})
-	backendJob, ok := workflow.Jobs["backend"]
+	backendJob, ok := workflow.Jobs["backend-race"]
 	if !ok {
-		t.Fatal("CI workflow has no active backend job")
+		t.Fatal("CI workflow has no active backend race job")
 	}
 
 	requiredPackages := []string{
-		"./internal/backupasset/...",
-		"./internal/api/handlers/",
-		"./internal/task",
-		"./internal/ws",
+		"./internal/sshutil", "./internal/backupasset/...", "./internal/api/handlers/",
+		"./internal/task", "./internal/task/executor", "./internal/task/verifier",
+		"./internal/ws", "./internal/auth", "./internal/bootstrap", "./internal/policy",
+		"./internal/automation", "./internal/alerting", "./internal/escalation",
 	}
 	var raceStep *ciWorkflowStep
 	var raceArgs []string
@@ -313,7 +332,11 @@ func validateProtectedSourceWorkflow(workflow ciWorkflow) error {
 		if !ok {
 			return fmt.Errorf("%s job is missing", protected.id)
 		}
-		if job.If != protectedJobGate || !slices.Equal(job.Needs, []string{"classify"}) || job.Name != protected.name {
+		gate, needs := protectedJobGate, []string{"classify"}
+		if protected.id == "backend" {
+			gate, needs = "${{ always() }}", []string{"classify", "backend-full", "backend-race", "backend-backupasset"}
+		}
+		if job.If != gate || !slices.Equal(job.Needs, needs) || job.Name != protected.name {
 			return fmt.Errorf("%s job has an invalid admission gate, dependency, or name", protected.id)
 		}
 		if job.TimeoutMinutes != 360 || !maps.Equal(job.Permissions, map[string]string{
@@ -325,9 +348,16 @@ func validateProtectedSourceWorkflow(workflow ciWorkflow) error {
 			return fmt.Errorf("%s job has no steps", protected.id)
 		}
 		checkouts := 0
-		metadataCheckout, verifier := 0, 0
+		metadataCheckout, verifier, backendAggregate, cancellation := 0, 0, 0, 0
 		alwaysSteps := map[string]int{"Upload browser execution evidence": 0, "Check frontend coverage": 0}
 		for index, step := range job.Steps {
+			if protected.id == "backend" && step.Name == "Reject cancelled backend gate" {
+				cancellation++
+				if step.If != "${{ cancelled() }}" || step.Run != "exit 1" || step.ContinueOnError != "" || step.WorkingDirectory != "." || index != len(job.Steps)-1 {
+					return fmt.Errorf("backend invalid cancellation guard")
+				}
+				continue
+			}
 			if step.Name == "Checkout metadata verifier" {
 				metadataCheckout++
 				if step.If != metadataStepGate || !checkoutFullSHAReference.MatchString(step.Uses) ||
@@ -356,6 +386,10 @@ func validateProtectedSourceWorkflow(workflow ciWorkflow) error {
 				continue
 			}
 			gate := protectedStepGate
+			if protected.id == "backend" && step.Name == "Require successful backend jobs" {
+				backendAggregate++
+				gate = protectedAlwaysStepGate
+			}
 			if _, isAlways := alwaysSteps[step.Name]; protected.id == "frontend" && isAlways {
 				alwaysSteps[step.Name]++
 				gate = protectedAlwaysStepGate
@@ -377,6 +411,9 @@ func validateProtectedSourceWorkflow(workflow ciWorkflow) error {
 		}
 		if checkouts != 1 {
 			return fmt.Errorf("%s job requires one checkout, got %d", protected.id, checkouts)
+		}
+		if protected.id == "backend" && (backendAggregate != 1 || cancellation != 1) {
+			return fmt.Errorf("backend requires one aggregate and one cancellation guard")
 		}
 		if protected.id == "frontend" {
 			for name, count := range alwaysSteps {
