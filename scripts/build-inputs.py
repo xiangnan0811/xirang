@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Capture, retain, adopt and audit Xirang's native offline APK inputs.
 
-Only capture resolves Alpine repositories. Consumers always start from retained
+Preflight checks repository indexes before capture. Consumers start from retained
 platform images, verify signed APK bytes and replay with networking disabled.
 This tool never publishes product tags, deletes registry objects or changes main.
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,10 +18,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "deploy/build-inputs/spec.json"
@@ -255,6 +259,166 @@ def select_platform(index, arch):
 
 def manifest_name(role, arch):
     return f"{role}-{arch}.json"
+
+
+def apk_records(data, apk_arch):
+    """Read the package identity fields shared by APKINDEX and installed DBs."""
+    require(isinstance(data, bytes), "invalid APK package data")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise InvalidInput("invalid APK package data encoding") from error
+    require(text.endswith("\n\n"), "truncated or empty APK package data")
+    records = []
+    for stanza in text[:-2].split("\n\n"):
+        fields = {}
+        for line in stanza.split("\n"):
+            require(len(line) >= 2 and line[1] == ":", "malformed APK package field")
+            if line[0] in "PVA":
+                require(line[0] not in fields, "duplicate APK package identity field")
+                fields[line[0]] = line[2:]
+        require(set(fields) == {"P", "V", "A"}, "incomplete APK package identity")
+        require(PIN.fullmatch(fields["P"] + "=" + fields["V"]) is not None, "invalid APK package identity")
+        require(fields["A"] in (apk_arch, "noarch"), "APK package architecture mismatch")
+        records.append(fields)
+    require(records, "empty APK package data")
+    return records
+
+
+def parse_installed(data, apk_arch):
+    records = apk_records(data, apk_arch)
+    result = {entry["P"]: entry["V"] for entry in records}
+    require(len(result) == len(records), "duplicate installed package")
+    return result
+
+
+def parse_apk_index(data, apk_arch):
+    require(isinstance(data, bytes), "invalid APK index data")
+    contents = None
+    try:
+        # Alpine splits one tar across gzip members. The signature prefix
+        # has no tar end markers of its own. Read through the final gzip CRC.
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as compressed:
+            raw = compressed.read(64 * 1024 * 1024 + 1)
+        require(len(raw) <= 64 * 1024 * 1024, "oversized APK index archive")
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+            members = archive.getmembers()
+            require(len(raw) % 512 == 0 and len(raw) - archive.offset >= 1024 and
+                    not any(raw[archive.offset:]), "invalid APK index archive trailer")
+            for member in members:
+                if member.name.removeprefix("./") == "APKINDEX":
+                    require(contents is None and member.isfile(), "APKINDEX member missing or duplicated")
+                    contents = archive.extractfile(member).read()
+    except (OSError, EOFError, tarfile.TarError, zlib.error) as error:
+        raise InvalidInput(f"invalid APK index archive: {error}") from error
+    require(contents is not None, "APKINDEX member missing")
+    result = {}
+    for entry in apk_records(contents, apk_arch):
+        result.setdefault(entry["P"], set()).add(entry["V"])
+    return result
+
+
+def check_availability(spec, base_inventory, fetch_index):
+    """Check exact roots against the base inventory and current Alpine indexes."""
+    inventories = {}
+    merged = {}
+    missing = []
+    for arch, apk_arch in ARCHES.items():
+        for role, profile in spec["profiles"].items():
+            key = (profile["base"], arch)
+            if key not in inventories:
+                inventories[key] = base_inventory(*key)
+            before = inventories[key]
+            release = before.get("alpine-release", "")
+            match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?-r\d+", release)
+            require(match is not None, f"invalid alpine-release in {key[0]} {arch} base inventory")
+            branch = f"v{match[1]}.{match[2]}"
+            if (branch, apk_arch) not in merged:
+                available = {}
+                for repo in ("main", "community"):
+                    try:
+                        index = parse_apk_index(fetch_index(branch, apk_arch, repo), apk_arch)
+                    except InvalidInput as error:
+                        raise InvalidInput(f"APKINDEX lookup failure for {branch}/{repo}/{apk_arch}: {error}") from error
+                    for name, versions in index.items():
+                        if name in available:
+                            available[name].update(versions)
+                        else:
+                            available[name] = versions
+                merged[(branch, apk_arch)] = available
+            available = merged[(branch, apk_arch)]
+            for pin in profile["roots"]:
+                name, version = pin.split("=")
+                if before.get(name) != version and version not in available.get(name, set()):
+                    versions = set(available.get(name, ()))
+                    if name in before:
+                        versions.add(before[name])
+                    missing.append(f"{arch} {role} {branch} {pin}: available versions: {', '.join(sorted(versions)) or '(none)'}")
+    return missing
+
+
+def fetch_apk_index(branch, apk_arch, repo):
+    class OfficialRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, fp, code, msg, headers, newurl):
+            target = urllib.parse.urlsplit(newurl)
+            require(target.scheme == "https" and target.netloc == "dl-cdn.alpinelinux.org", "APK index redirect outside official CDN")
+            return super().redirect_request(request, fp, code, msg, headers, newurl)
+
+    url = f"https://dl-cdn.alpinelinux.org/alpine/{branch}/{repo}/{apk_arch}/APKINDEX.tar.gz"
+    try:
+        with urllib.request.build_opener(OfficialRedirect()).open(url, timeout=60) as response:
+            data = response.read(MAX_JSON + 1)
+            require(len(data) <= MAX_JSON, "oversized compressed APK index")
+            return data
+    except OSError as error:
+        raise OSError(f"APKINDEX lookup failure for {branch}/{repo}/{apk_arch}: {error}") from error
+
+
+def preflight(args):
+    spec = load_spec(args.spec)
+    require(set(spec["profiles"]) == set(ROLES), "preflight requires all five input roles")
+    lock = read_json(LOCK)
+    transport = Registry()
+    resolved = {}
+
+    def base_inventory(key, arch):
+        source = spec["bases"][key]
+        base = lock["bases"][key]
+        if source == base["source"]:
+            _, source_digest = pinned_ref(base["source"])
+            require(sha(base["source_index"].encode()) == source_digest, "upstream index evidence does not match pinned digest")
+            platform_digest = select_platform(decode(base["source_index"]), arch)
+            require(base["platforms"][f"linux/{arch}"]["digest"] == platform_digest, "incorrect retained platform identity")
+            roles = [role for role in lock["profiles"] if BASES.get(role) == key]
+            require(roles, f"no locked inventory for {key} {arch}")
+            before = None
+            for role in roles:
+                profile = lock["profiles"][role]
+                manifest = validate_manifest(read_json(LOCK.parent / "manifests" / manifest_name(role, arch)), role, arch)
+                require(sha(canonical(manifest)) == profile["platforms"][f"linux/{arch}"]["manifest_sha256"], "input manifest digest mismatch")
+                require(manifest["base_source_digest"] == platform_digest, "manifest source binding mismatch")
+                inventory = {entry["name"]: entry["version"] for entry in manifest["before"]}
+                require(before is None or before == inventory, "inconsistent inventories for identical base")
+                before = inventory
+            return before
+        if key not in resolved:
+            resolved[key] = transport.get(source)["value"]
+        platform_digest = select_platform(resolved[key], arch)
+        repository, _ = Registry.split(source)
+        image = f"docker.io/{repository}@{platform_digest}"
+        container = run(["docker", "create", "--platform", f"linux/{arch}", "--entrypoint", "/bin/true", image], capture=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix="xirang-base-inventory-") as temp:
+                path = Path(temp) / "installed"
+                run(["docker", "cp", container + ":/lib/apk/db/installed", path])
+                return parse_installed(path.read_bytes(), ARCHES[arch])
+        finally:
+            run(["docker", "rm", container])
+
+    missing = check_availability(spec, base_inventory, fetch_apk_index)
+    if missing:
+        raise InvalidInput("unavailable APK pins:\n" + "\n".join(missing))
+    print("APK root pins are available for both architectures")
 
 
 def normalize_cached_apks(directory, installed, native_arch):
@@ -778,7 +942,7 @@ def report(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("capture", "publish-platform", "assemble", "verify", "adopt", "audit", "report"):
+    for command in ("capture", "publish-platform", "assemble", "verify", "adopt", "audit", "report", "preflight"):
         child = commands.add_parser(command)
         if command in ("capture", "audit"):
             child.add_argument("--arch", choices=ARCHES, required=True)
@@ -788,7 +952,7 @@ def main():
             child.add_argument("--input-dir", type=Path, required=True)
         if command in ("verify", "audit", "report"):
             child.add_argument("--lock", type=Path, default=LOCK)
-        if command in ("verify", "audit"):
+        if command in ("verify", "audit", "preflight"):
             child.add_argument("--spec", type=Path, default=SPEC)
         if command == "verify":
             child.add_argument("--candidate", action="store_true")
@@ -797,7 +961,7 @@ def main():
         if command == "report":
             child.add_argument("--output", type=Path)
     args = parser.parse_args()
-    functions = {"capture": capture_inputs, "publish-platform": publish_platform, "assemble": assemble, "verify": verify, "adopt": adopt, "audit": audit, "report": report}
+    functions = {"capture": capture_inputs, "publish-platform": publish_platform, "assemble": assemble, "verify": verify, "adopt": adopt, "audit": audit, "report": report, "preflight": preflight}
     try:
         functions[args.command](args)
     except (InvalidInput, OSError, KeyError, TypeError, json.JSONDecodeError, subprocess.CalledProcessError) as error:

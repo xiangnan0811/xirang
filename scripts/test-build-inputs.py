@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Failure boundaries for the build-input trust and identity contracts."""
+import contextlib
 import copy
+import gzip
 import importlib.util
 import io
 import json
@@ -8,6 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 import subprocess
+import tarfile
 import unittest
 from unittest import mock
 import urllib.error
@@ -33,6 +36,320 @@ def example_manifest(role="cgo-builder", arch="amd64"):
               "apks": [{"file": name + "-1.0-r0.apk", **package(name, arch=apk_arch), "size": 100, "sha256": char * 64} for name, char in (("compiler", "b"), ("library", "c"))],
               "trusted_keys": [{"name": "test.pub", "sha256": "d" * 64}]}
     return result
+
+
+
+def apk_index_archive(records, *, include_index=True, concatenated=False):
+    """Make a small signed-index-shaped archive; signatures are not verified here."""
+    index = "\n\n".join(
+        f"C:Q1fixture\nP:{name}\nV:{version}\nA:{arch}\nS:123\nI:456\nT:Fixture package"
+        for name, version, arch in records
+    ) + "\n\n"
+
+    def compress(members):
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            for name, data in members:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        return output.getvalue()
+
+    signature = [(".SIGN.RSA.fixture.rsa.pub", b"signature")]
+    index_member = [("APKINDEX", index.encode())] if include_index else []
+    if concatenated:
+        # The first gzip member ends after the padded signature file,
+        # without the two zero blocks that terminate the whole tar.
+        prefix = gzip.decompress(compress(signature))[:1024]
+        return gzip.compress(prefix) + compress(index_member)
+    return compress(signature + index_member)
+
+
+class AvailabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.spec = copy.deepcopy(bi.load_spec())
+        roots = {
+            "cgo-builder": ["compiler=1.0-r0", "shared=2.0-r0"],
+            "supercronic-builder": ["scheduler=1.0-r0", "shared=2.0-r0"],
+            "core-runtime": ["server=1.0-r0"],
+            "worker-runtime": ["worker=1.0-r0"],
+            "clamav-builder": ["scanner=1.0-r0"],
+        }
+        for role, pins in roots.items():
+            self.spec["profiles"][role]["roots"] = sorted(pins)
+        bi.validate_spec(self.spec)
+        self.inventories = {
+            (base, arch): {"alpine-release": "3.24.2-r0" if base == "go" else "3.23.4-r0"}
+            for base in ("go", "nginx", "alpine") for arch in bi.ARCHES
+        }
+        self.records = {}
+        for branch in ("v3.23", "v3.24"):
+            for apk_arch in bi.ARCHES.values():
+                self.records[(branch, apk_arch, "main")] = [
+                    (name, "1.0-r0", apk_arch)
+                    for name in ("compiler", "scheduler", "server", "worker", "scanner")
+                ]
+                self.records[(branch, apk_arch, "community")] = [("shared", "2.0-r0", "noarch")]
+        self.requests = []
+
+    def base_inventory(self, key, arch):
+        return self.inventories[(key, arch)].copy()
+
+    def fetch_index(self, branch, apk_arch, repo):
+        key = branch, apk_arch, repo
+        self.requests.append(key)
+        return apk_index_archive(self.records[key])
+
+    def check(self):
+        return bi.check_availability(self.spec, self.base_inventory, self.fetch_index)
+
+    def test_all_profiles_both_arches_and_noarch_community(self):
+        self.assertEqual(self.check(), [])
+        self.assertTrue({("v3.24", arch, "community") for arch in bi.ARCHES.values()}
+                        <= set(self.requests))
+        self.assertEqual(len(self.requests), len(set(self.requests)))
+
+    def test_concatenated_signature_and_index_gzip_streams(self):
+        def fetch(branch, apk_arch, repo):
+            return apk_index_archive(self.records[(branch, apk_arch, repo)], concatenated=True)
+
+        self.assertEqual(bi.check_availability(self.spec, self.base_inventory, fetch), [])
+
+    def test_each_role_is_checked_on_each_architecture(self):
+        for role, name, branch in (("cgo-builder", "compiler", "v3.24"),
+                                   ("supercronic-builder", "scheduler", "v3.24"),
+                                   ("core-runtime", "server", "v3.23"),
+                                   ("worker-runtime", "worker", "v3.23"),
+                                   ("clamav-builder", "scanner", "v3.23")):
+            for arch, apk_arch in bi.ARCHES.items():
+                with self.subTest(role=role, arch=arch):
+                    key = branch, apk_arch, "main"
+                    original = self.records[key]
+                    self.records[key] = [row for row in original if row[0] != name]
+                    try:
+                        missing = self.check()
+                    finally:
+                        self.records[key] = original
+                    self.assertEqual(len(missing), 1)
+                    for detail in (role, arch, branch, name + "=1.0-r0"):
+                        self.assertIn(detail, missing[0])
+
+    def test_architecture_lag_reports_each_affected_role_and_available_version(self):
+        key = "v3.24", "aarch64", "community"
+        self.records[key] = [("shared", "1.9-r0", "noarch")]
+        missing = self.check()
+        self.assertEqual(len(missing), 2)
+        for role in ("cgo-builder", "supercronic-builder"):
+            diagnostic = next((item for item in missing if role in item), "")
+            for detail in ("arm64", "v3.24", "shared=2.0-r0", "1.9-r0"):
+                self.assertIn(detail, diagnostic)
+        self.assertFalse(any("amd64" in item for item in missing))
+
+    def test_exact_base_package_satisfies_pin_but_other_version_does_not(self):
+        for arch, apk_arch in bi.ARCHES.items():
+            self.records[("v3.23", apk_arch, "main")] = [
+                row for row in self.records[("v3.23", apk_arch, "main")] if row[0] != "worker"
+            ]
+            self.inventories[("alpine", arch)]["worker"] = "1.0-r0"
+        self.assertEqual(self.check(), [])
+        self.inventories[("alpine", "arm64")]["worker"] = "0.9-r0"
+        missing = self.check()
+        self.assertEqual(len(missing), 1)
+        for detail in ("arm64", "worker-runtime", "v3.23", "worker=1.0-r0"):
+            self.assertIn(detail, missing[0])
+
+    def test_base_inventory_is_scoped_to_role_base_and_architecture(self):
+        for apk_arch in bi.ARCHES.values():
+            self.records[("v3.23", apk_arch, "main")] = [
+                row for row in self.records[("v3.23", apk_arch, "main")] if row[0] != "server"
+            ]
+        self.inventories[("alpine", "amd64")]["server"] = "1.0-r0"
+        self.inventories[("nginx", "arm64")]["server"] = "1.0-r0"
+        missing = self.check()
+        self.assertEqual(len(missing), 1)
+        for detail in ("amd64", "core-runtime", "server=1.0-r0"):
+            self.assertIn(detail, missing[0])
+
+    def test_changed_base_does_not_reuse_previous_inventory_or_branch(self):
+        for apk_arch in bi.ARCHES.values():
+            self.records[("v3.24", apk_arch, "main")] = [
+                row for row in self.records[("v3.24", apk_arch, "main")] if row[0] != "compiler"
+            ]
+        for arch in bi.ARCHES:
+            self.inventories[("go", arch)]["compiler"] = "1.0-r0"
+        self.assertEqual(self.check(), [])
+        self.spec["bases"]["go"] = "golang:fixture@sha256:" + "f" * 64
+        for arch in bi.ARCHES:
+            self.inventories[("go", arch)].pop("compiler")
+        missing = self.check()
+        self.assertEqual(len(missing), 2)
+        for arch in bi.ARCHES:
+            self.assertTrue(any(arch in item and "cgo-builder" in item and "compiler=1.0-r0" in item
+                                for item in missing))
+        for arch in bi.ARCHES:
+            self.inventories[("go", arch)]["alpine-release"] = "3.23.4-r0"
+        self.requests.clear()
+        self.assertEqual(self.check(), [])
+        self.assertTrue(all(branch == "v3.23" for branch, _, _ in self.requests))
+
+    def test_missing_or_invalid_base_release_cannot_supply_stale_evidence(self):
+        for release in (None, "not-an-alpine-version"):
+            with self.subTest(release=release):
+                inventory = self.inventories[("go", "arm64")]
+                original = inventory.pop("alpine-release")
+                if release is not None:
+                    inventory["alpine-release"] = release
+                try:
+                    with self.assertRaises(bi.InvalidInput):
+                        self.check()
+                finally:
+                    inventory["alpine-release"] = original
+
+    def test_wrong_architecture_in_index_is_invalid(self):
+        self.records[("v3.24", "aarch64", "main")].append(("compiler", "1.0-r0", "x86_64"))
+        with self.assertRaises(bi.InvalidInput):
+            self.check()
+
+    def test_missing_or_corrupt_index_is_invalid(self):
+        for archive in (apk_index_archive([], include_index=False), b"not a gzip archive",
+                        apk_index_archive([("compiler", "1.0-r0", "noarch")], concatenated=True)[:-4],
+                        apk_index_archive([("compiler", "1.0-r0", "not-an-arch")])):
+            with self.subTest(archive=archive[:20]), self.assertRaises(bi.InvalidInput):
+                bi.check_availability(self.spec, self.base_inventory, lambda *_: archive)
+
+    def test_transport_failure_does_not_become_a_missing_pin(self):
+        errors = (urllib.error.URLError("offline fixture"),
+                  urllib.error.HTTPError("https://fixture.invalid/APKINDEX.tar.gz", 404,
+                                         "not found", {}, io.BytesIO()))
+        self.addCleanup(errors[1].close)
+        for error in errors:
+            def failed_fetch(*_):
+                raise error
+
+            with self.subTest(error=type(error).__name__), self.assertRaises(type(error)):
+                bi.check_availability(self.spec, self.base_inventory, failed_fetch)
+
+
+class PreflightBaseSelectionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.lock_path = self.directory / "lock.json"
+        lock_patch = mock.patch.object(bi, "LOCK", self.lock_path)
+        lock_patch.start()
+        self.addCleanup(lock_patch.stop)
+        self.spec = copy.deepcopy(bi.load_spec())
+        roots = {"cgo-builder": "compiler=1.0-r0", "supercronic-builder": "scheduler=1.0-r0",
+                 "core-runtime": "server=1.0-r0", "worker-runtime": "worker=1.0-r0",
+                 "clamav-builder": "scanner=1.0-r0"}
+        for role, pin in roots.items():
+            self.spec["profiles"][role]["roots"] = [pin]
+        self.lock = {"bases": {}, "profiles": {}}
+        self.digests = {}
+        for key, prefix in (("go", "golang"), ("node", "node"),
+                            ("nginx", "nginx"), ("alpine", "alpine")):
+            platforms = {arch: "sha256:" + bi.sha(f"old-{key}-{arch}".encode()) for arch in bi.ARCHES}
+            index = json.dumps({"manifests": [
+                {"digest": digest, "platform": {"os": "linux", "architecture": arch}}
+                for arch, digest in platforms.items()
+            ]})
+            source = f"{prefix}:fixture@sha256:{bi.sha(index.encode())}"
+            self.spec["bases"][key] = source
+            self.digests[key] = platforms
+            self.lock["bases"][key] = {
+                "source": source, "source_index": index,
+                "platforms": {f"linux/{arch}": {"digest": digest} for arch, digest in platforms.items()},
+            }
+
+    def write_fixtures(self, *, old_go_has_compiler):
+        for role, profile in self.spec["profiles"].items():
+            self.lock["profiles"][role] = {"platforms": {}}
+            for arch, apk_arch in bi.ARCHES.items():
+                manifest = example_manifest(role, arch)
+                if role == "clamav-builder":
+                    manifest["source"] = bi.CLAMAV_SOURCE.copy()
+                manifest["base_source_digest"] = self.digests[profile["base"]][arch]
+                release = package("alpine-release", "3.19.2-r0", apk_arch)
+                manifest["before"].append(release)
+                manifest["installed"].append(release)
+                if profile["base"] == "go" and old_go_has_compiler:
+                    manifest["before"].append(package("compiler", "1.0-r0", apk_arch))
+                for field in ("before", "installed"):
+                    manifest[field].sort(key=lambda row: row["name"])
+                bi.validate_manifest(manifest, role, arch)
+                bi.write_json(self.directory / "manifests" / bi.manifest_name(role, arch), manifest)
+                self.lock["profiles"][role]["platforms"][f"linux/{arch}"] = {
+                    "manifest_sha256": bi.sha(bi.canonical(manifest))}
+        bi.write_json(self.lock_path, self.lock)
+        spec_path = self.directory / "spec.json"
+        bi.write_json(spec_path, self.spec)
+        return spec_path
+
+    @staticmethod
+    def indexes_without_compiler(branch, apk_arch, repo):
+        return apk_index_archive([(name, "1.0-r0", apk_arch)
+                                  for name in ("scheduler", "server", "worker", "scanner")])
+
+    def test_changed_base_uses_each_selected_platform_inventory_and_branch(self):
+        new_digests = {arch: "sha256:" + bi.sha(f"new-go-{arch}".encode()) for arch in bi.ARCHES}
+        self.spec["bases"]["go"] = "golang:new-fixture@sha256:" + "f" * 64
+        spec_path = self.write_fixtures(old_go_has_compiler=True)
+        index = {"manifests": [{"digest": digest,
+                                "platform": {"os": "linux", "architecture": arch}}
+                               for arch, digest in new_digests.items()]}
+        containers = {}
+        creates = []
+
+        def docker(command, *, capture=False, cwd=None):
+            self.assertEqual(command[0], "docker")
+            if command[1] == "create":
+                arch = command[3].removeprefix("linux/")
+                self.assertEqual(command[-1], "docker.io/library/golang@" + new_digests[arch])
+                container = "fixture-" + arch
+                containers[container] = arch
+                creates.append(arch)
+                return container
+            if command[1] == "cp":
+                arch = containers[command[2].split(":", 1)[0]]
+                apk_arch = bi.ARCHES[arch]
+                release = "3.21.2-r0" if arch == "amd64" else "3.22.4-r0"
+                records = [("alpine-release", release, apk_arch)]
+                if arch == "amd64":
+                    records.append(("compiler", "1.0-r0", apk_arch))
+                command[3].write_text("".join(f"P:{name}\nV:{version}\nA:{pkg_arch}\n\n"
+                                              for name, version, pkg_arch in records))
+                return None
+            self.assertEqual(command[1], "rm")
+            self.assertIn(command[2], containers)
+            return None
+
+        stderr = io.StringIO()
+        with mock.patch.object(bi.Registry, "get", return_value={"value": index}) as registry, \
+             mock.patch.object(bi, "run", side_effect=docker), \
+             mock.patch.object(bi, "fetch_apk_index", side_effect=self.indexes_without_compiler), \
+             mock.patch.object(bi.sys, "argv", ["build-inputs.py", "preflight", "--spec", str(spec_path)]), \
+             contextlib.redirect_stderr(stderr):
+            self.assertEqual(bi.main(), 1)
+        registry.assert_called_once_with(self.spec["bases"]["go"])
+        self.assertCountEqual(creates, ["amd64", "arm64"])
+        message = stderr.getvalue()
+        for detail in ("arm64", "cgo-builder", "v3.22", "compiler=1.0-r0"):
+            self.assertIn(detail, message)
+        self.assertNotIn("amd64 cgo-builder", message)
+
+    def test_unchanged_base_uses_before_not_post_transaction_inventory(self):
+        spec_path = self.write_fixtures(old_go_has_compiler=False)
+        stderr = io.StringIO()
+        with mock.patch.object(bi.Registry, "get", side_effect=AssertionError("unexpected registry call")), \
+             mock.patch.object(bi, "run", side_effect=AssertionError("unexpected Docker call")), \
+             mock.patch.object(bi, "fetch_apk_index", side_effect=self.indexes_without_compiler), \
+             mock.patch.object(bi.sys, "argv", ["build-inputs.py", "preflight", "--spec", str(spec_path)]), \
+             contextlib.redirect_stderr(stderr):
+            self.assertEqual(bi.main(), 1)
+        message = stderr.getvalue()
+        for arch in bi.ARCHES:
+            self.assertIn(f"{arch} cgo-builder v3.19 compiler=1.0-r0", message)
 
 
 class InputManifestTests(unittest.TestCase):

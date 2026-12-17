@@ -21,8 +21,23 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Check APK availability on both architectures
+    if: github.repository == 'xiangnan0811/xirang'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact input recipe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check pinned packages before native capture
+        run: python3 scripts/build-inputs.py preflight
+
   capture:
     name: Preserve and scan inputs (${{ matrix.arch }})
+    needs: preflight
     if: github.repository == 'xiangnan0811/xirang'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
