@@ -740,7 +740,9 @@ jobs:
         run: test -n "$SCANNER_CONTEXT"
 
       - name: Test preserved build input policy
-        run: python3 scripts/test-build-inputs.py
+        run: |
+          python3 scripts/test-build-inputs.py
+          python3 scripts/test-watch-build-inputs.py
 
       - name: Verify preserved build input contract
         run: python3 scripts/build-inputs.py verify --lock deploy/build-inputs/lock.json

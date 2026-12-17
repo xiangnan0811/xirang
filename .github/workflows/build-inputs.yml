@@ -6,6 +6,7 @@ on:
       - 'build-inputs/**'
     paths:
       - 'deploy/build-inputs/spec.json'
+      - 'deploy/build-inputs/refresh.json'
       - 'scripts/build-inputs.py'
       - 'scripts/capture-apk-inputs.sh'
       - 'scripts/install-apk-inputs.sh'
@@ -26,14 +27,31 @@ jobs:
     if: github.repository == 'xiangnan0811/xirang'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      baseline: ${{ steps.baseline.outputs.commit }}
     steps:
       - name: Checkout exact input recipe
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Freeze adopted inputs for selective updates
+        id: baseline
+        if: hashFiles('deploy/build-inputs/refresh.json') != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          path: .baseline
+          sparse-checkout: deploy/build-inputs
+          persist-credentials: false
       - name: Check pinned packages before native capture
-        run: python3 scripts/build-inputs.py preflight
+        run: |
+          args=()
+          if [[ -e deploy/build-inputs/refresh.json ]]; then
+            test -n '${{ steps.baseline.outputs.commit }}'
+            args=(--baseline .baseline/deploy/build-inputs --updates deploy/build-inputs/refresh.json)
+          fi
+          python3 scripts/build-inputs.py preflight "${args[@]}"
 
   capture:
     name: Preserve and scan inputs (${{ matrix.arch }})
@@ -56,6 +74,15 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Checkout frozen input baseline
+        if: needs.preflight.outputs.baseline != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.preflight.outputs.baseline }}
+          path: .baseline
+          sparse-checkout: deploy/build-inputs
+          persist-credentials: false
+
       - name: Test input capture and lock policy
         run: python3 scripts/test-build-inputs.py
 
@@ -67,7 +94,11 @@ jobs:
 
       - name: Capture signed APK inputs and verify offline replay
         run: |
-          python3 scripts/build-inputs.py capture \
+          args=()
+          if [[ -e deploy/build-inputs/refresh.json ]]; then
+            args=(--baseline .baseline/deploy/build-inputs --updates deploy/build-inputs/refresh.json)
+          fi
+          python3 scripts/build-inputs.py capture "${args[@]}" \
             --arch '${{ matrix.arch }}' \
             --output '${{ runner.temp }}/build-inputs-${{ matrix.arch }}'
 
@@ -152,7 +183,7 @@ jobs:
 
   assemble:
     name: Assemble verified dual-architecture input lock
-    needs: capture
+    needs: [preflight, capture]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -168,6 +199,15 @@ jobs:
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Checkout frozen input baseline
+        if: needs.preflight.outputs.baseline != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.preflight.outputs.baseline }}
+          path: .baseline
+          sparse-checkout: deploy/build-inputs
+          persist-credentials: false
 
       - name: Download amd64 evidence
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -190,7 +230,11 @@ jobs:
 
       - name: Assemble matching platforms and verify retained public inputs
         run: |
-          python3 scripts/build-inputs.py assemble \
+          args=()
+          if [[ -e deploy/build-inputs/refresh.json ]]; then
+            args=(--baseline .baseline/deploy/build-inputs --updates deploy/build-inputs/refresh.json)
+          fi
+          python3 scripts/build-inputs.py assemble "${args[@]}" \
             --input-dir '${{ runner.temp }}/build-input-evidence' \
             --output '${{ runner.temp }}/build-input-candidate'
 

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import subprocess
 import tarfile
@@ -350,6 +351,483 @@ class PreflightBaseSelectionTests(unittest.TestCase):
         message = stderr.getvalue()
         for arch in bi.ARCHES:
             self.assertIn(f"{arch} cgo-builder v3.19 compiler=1.0-r0", message)
+
+
+class SelectiveRefreshTests(unittest.TestCase):
+    """Exercise selective planning against a complete, independently built lock."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.baseline = self.directory / "baseline"
+        self.baseline.mkdir()
+        self.spec = copy.deepcopy(bi.load_spec())
+        ref = bi.REGISTRY + "@sha256:" + "e" * 64
+        lock = {"schema_version": 1, "registry": bi.REGISTRY, "bases": {}, "profiles": {}}
+        for base in self.spec["bases"]:
+            children = {arch: "sha256:" + bi.sha((base + arch).encode()) for arch in bi.ARCHES}
+            index = json.dumps({"manifests": [
+                {"digest": child, "platform": {"os": "linux", "architecture": arch}}
+                for arch, child in children.items()
+            ]})
+            source = f"{ {'go': 'golang', 'node': 'node', 'nginx': 'nginx', 'alpine': 'alpine'}[base] }:fixture@sha256:{bi.sha(index.encode())}"
+            self.spec["bases"][base] = source
+            base_ref = bi.REGISTRY + "@sha256:" + bi.sha((base + "-retained-index").encode())
+            lock["bases"][base] = {"source": source, "source_index": index, "ref": base_ref,
+                                   "platforms": {"linux/" + arch: {"digest": child}
+                                                 for arch, child in children.items()}}
+        for role in bi.ROLES:
+            self.spec["profiles"][role]["roots"] = ["compiler=1.0-r0"]
+            profile = {**self.spec["profiles"][role], "ref": ref, "platforms": {}}
+            for arch, apk_arch in bi.ARCHES.items():
+                manifest = example_manifest(role, arch)
+                for apk in manifest["apks"]:
+                    raw = ("signed " + apk["name"]).encode()
+                    apk.update(size=len(raw), sha256=bi.sha(raw))
+                manifest["trusted_keys"][0]["sha256"] = bi.sha(b"fixture key")
+                manifest["base_source_digest"] = lock["bases"][bi.BASES[role]]["platforms"]["linux/" + arch]["digest"]
+                if role == "clamav-builder":
+                    manifest["source"] = bi.CLAMAV_SOURCE.copy()
+                release = package("alpine-release", "3.24.2-r0", apk_arch)
+                manifest["before"] = [release, package("base", arch=apk_arch)]
+                manifest["installed"] = [release, *manifest["installed"]]
+                bi.write_json(self.baseline / "manifests" / bi.manifest_name(role, arch), manifest)
+                profile["platforms"]["linux/" + arch] = {
+                    "ref": ref, "manifest_sha256": bi.sha(bi.canonical(manifest)),
+                    "compressed_apk_bytes": sum(item["size"] for item in manifest["apks"]), "package_count": 2,
+                }
+            lock["profiles"][role] = profile
+        lock["spec_sha256"] = bi.sha(bi.canonical(self.spec))
+        self.lock = lock
+        bi.write_json(self.baseline / "spec.json", self.spec)
+        bi.write_json(self.baseline / "lock.json", self.lock)
+        bi.validate_lock(self.lock, self.baseline / "manifests", self.spec)
+
+    def updates_file(self, value):
+        path = self.directory / "refresh.json"
+        bi.write_json(path, value)
+        return path
+
+    def test_unchanged_pins_are_frozen_for_each_role_and_platform(self):
+        self.assertIsNone(bi.refresh_plan(self.spec, None, None))
+        plan = bi.refresh_plan(self.spec, self.baseline, None)
+        for role in bi.ROLES:
+            for arch in bi.ARCHES:
+                with self.subTest(role=role, arch=arch):
+                    selected = plan["roles"][role][arch]
+                    self.assertEqual(selected["pins"], ["compiler=1.0-r0"])
+                    self.assertEqual([item["name"] for item in selected["frozen"]], ["compiler", "library"])
+                    self.assertEqual(selected["manifest"], bi.read_json(self.baseline / "manifests" / bi.manifest_name(role, arch)))
+
+    def test_transitive_update_is_scoped_to_role_and_frees_only_its_target(self):
+        updates = self.updates_file({"worker-runtime": ["library=2.0-r0"]})
+        plan = bi.refresh_plan(self.spec, self.baseline, updates)
+        for role in bi.ROLES:
+            for arch in bi.ARCHES:
+                selected = plan["roles"][role][arch]
+                with self.subTest(role=role, arch=arch):
+                    if role == "worker-runtime":
+                        self.assertEqual(selected["pins"], ["compiler=1.0-r0", "library=2.0-r0"])
+                        self.assertEqual([item["name"] for item in selected["frozen"]], ["compiler"])
+                    else:
+                        self.assertEqual(selected["pins"], ["compiler=1.0-r0"])
+                        self.assertEqual([item["name"] for item in selected["frozen"]], ["compiler", "library"])
+
+    def test_transitive_update_aligns_different_old_architecture_versions(self):
+        role = "worker-runtime"
+        arm_path = self.baseline / "manifests" / bi.manifest_name(role, "arm64")
+        arm = bi.read_json(arm_path)
+        next(item for item in arm["installed"] if item["name"] == "library")["version"] = "1.5-r0"
+        apk = next(item for item in arm["apks"] if item["name"] == "library")
+        apk.update(version="1.5-r0", file="library-1.5-r0.apk")
+        bi.write_json(arm_path, arm)
+        self.lock["profiles"][role]["platforms"]["linux/arm64"]["manifest_sha256"] = bi.sha(bi.canonical(arm))
+        bi.write_json(self.baseline / "lock.json", self.lock)
+        plan = bi.refresh_plan(self.spec, self.baseline, self.updates_file({role: ["library=2.0-r0"]}))
+        for arch in bi.ARCHES:
+            with self.subTest(arch=arch):
+                selected = plan["roles"][role][arch]
+                self.assertEqual(selected["pins"], ["compiler=1.0-r0", "library=2.0-r0"])
+                self.assertEqual(selected["solve"], ["library=2.0-r0"])
+                self.assertEqual([item["name"] for item in selected["frozen"]], ["compiler"])
+                aligned = copy.deepcopy(selected["manifest"])
+                next(item for item in aligned["installed"] if item["name"] == "library")["version"] = "2.0-r0"
+                new_apk = next(item for item in aligned["apks"] if item["name"] == "library")
+                new_apk.update(version="2.0-r0", file="library-2.0-r0.apk", sha256="f" * 64)
+                bi.validate_manifest(aligned, role, arch)
+                bi.verify_selective_manifest(aligned, selected)
+
+    def test_arch_specific_transitive_pin_only_applies_where_installed(self):
+        role = "worker-runtime"
+        arm_path = self.baseline / "manifests" / bi.manifest_name(role, "arm64")
+        arm = bi.read_json(arm_path)
+        arm["installed"] = [row for row in arm["installed"] if row["name"] != "library"]
+        arm["apks"] = [row for row in arm["apks"] if row["name"] != "library"]
+        bi.write_json(arm_path, arm)
+        arm_entry = self.lock["profiles"][role]["platforms"]["linux/arm64"]
+        arm_entry.update(manifest_sha256=bi.sha(bi.canonical(arm)), package_count=1,
+                         compressed_apk_bytes=arm["apks"][0]["size"])
+        amd_path = self.baseline / "manifests" / bi.manifest_name(role, "amd64")
+        amd = bi.read_json(amd_path)
+        next(row for row in amd["installed"] if row["name"] == "library")["arch"] = "noarch"
+        next(row for row in amd["apks"] if row["name"] == "library")["arch"] = "noarch"
+        bi.write_json(amd_path, amd)
+        self.lock["profiles"][role]["platforms"]["linux/amd64"]["manifest_sha256"] = bi.sha(bi.canonical(amd))
+        bi.write_json(self.baseline / "lock.json", self.lock)
+        plan = bi.refresh_plan(self.spec, self.baseline, self.updates_file({role: ["library=2.0-r0"]}))
+        self.assertEqual(plan["roles"][role]["amd64"]["pins"], ["compiler=1.0-r0", "library=2.0-r0"])
+        self.assertEqual(plan["roles"][role]["arm64"]["pins"], ["compiler=1.0-r0"])
+
+    def test_changed_permanent_root_is_solved_and_other_packages_do_not_drift(self):
+        candidate = copy.deepcopy(self.spec)
+        candidate["profiles"]["worker-runtime"]["roots"] = ["compiler=2.0-r0"]
+        plan = bi.refresh_plan(candidate, self.baseline, None)
+        for arch in bi.ARCHES:
+            selected = plan["roles"]["worker-runtime"][arch]
+            self.assertEqual(selected["pins"], ["compiler=2.0-r0"])
+            self.assertEqual([item["name"] for item in selected["frozen"]], ["library"])
+
+    def test_incompatible_baseline_rejected(self):
+        changed_base = copy.deepcopy(self.spec)
+        changed_base["bases"]["go"] = "golang:new@sha256:" + "f" * 64
+        removed_root = copy.deepcopy(self.spec)
+        removed_root["profiles"]["worker-runtime"]["roots"] = ["different=1.0-r0"]
+        for candidate in (changed_base, removed_root):
+            with self.subTest(candidate=candidate), self.assertRaises(bi.InvalidInput):
+                bi.refresh_plan(candidate, self.baseline, None)
+        manifest_path = self.baseline / "manifests" / bi.manifest_name("worker-runtime", "amd64")
+        manifest = bi.read_json(manifest_path)
+        manifest["apks"][0]["sha256"] = "f" * 64
+        bi.write_json(manifest_path, manifest)
+        with self.assertRaises(bi.InvalidInput):
+            bi.refresh_plan(self.spec, self.baseline, None)
+
+    def test_invalid_update_requests_are_rejected(self):
+        invalid = [[], {"unknown-role": ["library=2.0-r0"]},
+                   {"worker-runtime": ["library"]},
+                   {"worker-runtime": ["library=2.0-r0", "library=3.0-r0"]},
+                   {"worker-runtime": ["compiler=2.0-r0"]}]
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(bi.InvalidInput):
+                bi.refresh_plan(self.spec, self.baseline, self.updates_file(value))
+        with self.assertRaises(bi.InvalidInput):
+            bi.refresh_plan(self.spec, None, self.updates_file({"worker-runtime": ["library=2.0-r0"]}))
+
+    def test_preflight_uses_retained_pins_even_when_index_no_longer_has_them(self):
+        spec_path = self.directory / "candidate.json"
+        bi.write_json(spec_path, self.spec)
+        archive = apk_index_archive([("unrelated", "1-r0", "noarch")])
+        with mock.patch.object(bi, "fetch_apk_index", return_value=archive), \
+             mock.patch.object(bi, "run", side_effect=AssertionError("unexpected Docker call")), \
+             mock.patch.object(bi.Registry, "get", side_effect=AssertionError("unexpected registry call")), \
+             mock.patch.object(bi.sys, "argv", ["build-inputs.py", "preflight", "--spec", str(spec_path), "--baseline", str(self.baseline)]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bi.main(), 0)
+
+    def test_preflight_checks_new_transitive_pin_on_both_architectures(self):
+        spec_path = self.directory / "candidate.json"
+        bi.write_json(spec_path, self.spec)
+        updates = self.updates_file({"worker-runtime": ["library=2.0-r0"]})
+        def fetch(branch, apk_arch, repo):
+            rows = [("unrelated", "1-r0", "noarch")]
+            if apk_arch == "x86_64":
+                rows.append(("library", "2.0-r0", apk_arch))
+            return apk_index_archive(rows)
+        stderr = io.StringIO()
+        with mock.patch.object(bi, "fetch_apk_index", side_effect=fetch), \
+             mock.patch.object(bi, "run", side_effect=AssertionError("unexpected Docker call")), \
+             mock.patch.object(bi.Registry, "get", side_effect=AssertionError("unexpected registry call")), \
+             mock.patch.object(bi.sys, "argv", ["build-inputs.py", "preflight", "--spec", str(spec_path), "--baseline", str(self.baseline), "--updates", str(updates)]), \
+             contextlib.redirect_stderr(stderr):
+            self.assertEqual(bi.main(), 1)
+        self.assertIn("arm64", stderr.getvalue())
+        self.assertIn("worker-runtime", stderr.getvalue())
+        self.assertIn("library=2.0-r0", stderr.getvalue())
+        self.assertNotIn("amd64 worker-runtime", stderr.getvalue())
+
+    def test_capture_reuses_frozen_apks_and_solves_only_targeted_pin(self):
+        updates = self.updates_file({"worker-runtime": ["library=2.0-r0"]})
+        output = self.directory / "capture"
+        seen = {}
+        pulled = []
+
+        def extract(transport, lock, role, arch, directory):
+            manifest = bi.read_json(self.baseline / "manifests" / bi.manifest_name(role, arch))
+            (directory / "apks").mkdir()
+            for apk in manifest["apks"]:
+                (directory / "apks" / apk["file"]).write_bytes(("signed " + apk["name"]).encode())
+            if role == "clamav-builder":
+                (directory / "source").mkdir()
+                (directory / "source" / bi.CLAMAV_SOURCE["file"]).write_bytes(b"fixture source")
+            return manifest
+
+        def registry_get(transport, source, **kwargs):
+            base = next((value for value in self.lock["bases"].values() if value["ref"] == source), None)
+            self.assertIsNotNone(base, f"unexpected upstream or unknown registry lookup: {source}")
+            return {"value": json.loads(base["source_index"]), "raw": base["source_index"]}
+
+        def docker(command, *, capture=False, cwd=None):
+            if command[1] == "info":
+                return "x86_64"
+            if command[1] == "pull":
+                pulled.append(command[-1])
+                return None
+            self.assertEqual(command[1], "run")
+            mounts = [value for value in command if isinstance(value, str) and value.startswith("type=bind,src=")]
+            output_mount = next(value for value in mounts if ",dst=/output" in value)
+            retained_mount = next(value for value in mounts if ",dst=/retained,readonly" in value)
+            directory = Path(output_mount.split(",")[1].removeprefix("src="))
+            retained = Path(retained_mount.split(",")[1].removeprefix("src="))
+            role = directory.name
+            solve = (retained / "solve.txt").read_text().splitlines()
+            filenames = sorted(path.name for path in (retained / "apks").iterdir())
+            capture_index = command.index("/capture.sh")
+            seen[role] = (solve, filenames, command[capture_index + 1:], command[capture_index - 2])
+            manifest = bi.read_json(self.baseline / "manifests" / bi.manifest_name(role, "amd64"))
+            (directory / "apks").mkdir()
+            (directory / "evidence" / "trusted-keys").mkdir(parents=True)
+            (directory / "evidence" / "trusted-keys" / "test.pub").write_bytes(b"fixture key")
+            for apk in (retained / "apks").iterdir():
+                shutil.copyfile(apk, directory / "apks" / apk.name)
+            installed = copy.deepcopy(manifest["installed"])
+            if role == "worker-runtime":
+                next(item for item in installed if item["name"] == "library")["version"] = "2.0-r0"
+                (directory / "apks" / "library-2.0-r0.apk").write_bytes(b"signed updated library")
+            for name, rows in (("before.tsv", manifest["before"]), ("installed.tsv", installed)):
+                (directory / name).write_text("".join("\t".join(row[key] for key in ("name", "version", "arch")) + "\n" for row in rows))
+            by_name = {row["name"]: row for row in installed}
+            lines = []
+            for path in sorted((directory / "apks").iterdir()):
+                row = next(row for row in by_name.values() if path.name == row["name"] + "-" + row["version"] + ".apk")
+                lines.append("\t".join((path.name, row["name"], row["version"], row["arch"])) + "\n")
+            (directory / "downloaded.tsv").write_text("".join(lines))
+            (directory / "roots.txt").write_text("compiler=1.0-r0\n")
+            (directory / "alpine-arch.txt").write_text("x86_64\n")
+            (directory / "apk-tools.txt").write_text("apk-tools fixture\n")
+
+        with mock.patch.object(bi, "load_spec", return_value=self.spec), \
+             mock.patch.object(bi, "extract_retained", side_effect=extract), \
+             mock.patch.object(bi.Registry, "get", registry_get), \
+             mock.patch.object(bi, "run", side_effect=docker), \
+             mock.patch.object(bi, "replay") as replay, mock.patch.object(bi, "replay_failure_cases") as negative_replay, \
+             mock.patch.object(bi.sys, "argv", ["build-inputs.py", "capture", "--arch", "amd64",
+                 "--output", str(output), "--baseline", str(self.baseline), "--updates", str(updates)]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bi.main(), 0)
+        expected_bases = {key: bi.REGISTRY + "@" + base["platforms"]["linux/amd64"]["digest"]
+                          for key, base in self.lock["bases"].items()}
+        self.assertCountEqual(pulled, expected_bases.values())
+        for role in bi.ROLES:
+            solve, files, roots, image = seen[role]
+            self.assertEqual(image, expected_bases[bi.BASES[role]])
+            self.assertEqual(roots, ["compiler=1.0-r0"])
+            self.assertEqual(solve, ["library=2.0-r0"] if role == "worker-runtime" else [])
+            expected = ["compiler-1.0-r0.apk"]
+            if role != "worker-runtime":
+                expected.append("library-1.0-r0.apk")
+            self.assertEqual(files, expected)
+            manifest = bi.read_json(output / "manifests" / bi.manifest_name(role, "amd64"))
+            old = bi.read_json(self.baseline / "manifests" / bi.manifest_name(role, "amd64"))
+            if role != "worker-runtime":
+                self.assertEqual(manifest, old)
+            else:
+                self.assertEqual(next(row["version"] for row in manifest["installed"] if row["name"] == "library"), "2.0-r0")
+                self.assertEqual(next(row for row in manifest["apks"] if row["name"] == "compiler"), old["apks"][0])
+            self.assertFalse((output / "snapshots" / role / "retained").exists())
+        for call in replay.call_args_list:
+            _, role, arch, base_ref = call.args
+            self.assertEqual(arch, "amd64")
+            self.assertEqual(base_ref, expected_bases[bi.BASES[role]])
+        self.assertEqual(len(replay.call_args_list), len(bi.ROLES))
+        self.assertEqual(negative_replay.call_args.args[3], expected_bases["go"])
+        record = bi.read_json(output / "platform.json")
+        for key, base in record["bases"].items():
+            self.assertEqual(base["source"], self.lock["bases"][key]["source"])
+            self.assertEqual(base["source_index"], self.lock["bases"][key]["source_index"])
+            self.assertEqual(base["digest"], self.lock["bases"][key]["platforms"]["linux/amd64"]["digest"])
+
+        auth_dir = self.directory / "docker-config"
+        auth_dir.mkdir()
+        (auth_dir / "config.json").write_text("{}")
+        published = {}
+        copies = []
+        image_id = "sha256:" + "f" * 64
+
+        def published_get(transport, ref, *, missing=False, **kwargs):
+            if ":base-" in ref:
+                if ref in published:
+                    return {"digest": published[ref]}
+                if missing:
+                    return None
+                raise AssertionError("base tag not copied")
+            if ":inputs-" in ref:
+                return {"digest": "sha256:" + "e" * 64, "value": {"config": {"digest": image_id}}}
+            raise AssertionError(f"unexpected registry lookup: {ref}")
+
+        def publish_run(command, *, capture=False, cwd=None):
+            if command[0] == "skopeo":
+                source, target = command[-2:]
+                copies.append(source)
+                tag = target.removeprefix("docker://")
+                published[tag] = source.split("@", 1)[1]
+            elif command[:3] == ["docker", "image", "inspect"]:
+                return image_id
+            else:
+                self.assertEqual(command[:3], ["docker", "buildx", "build"])
+
+        with mock.patch.dict(os.environ, {"DOCKER_CONFIG": str(auth_dir)}), \
+             mock.patch.object(bi, "load_spec", return_value=self.spec), \
+             mock.patch.object(bi.Registry, "get", published_get), \
+             mock.patch.object(bi, "run", side_effect=publish_run), \
+             mock.patch.object(bi, "verify_snapshot"), mock.patch.object(bi, "verify_carrier"), \
+             mock.patch.object(bi.sys, "argv", ["build-inputs.py", "publish-platform", "--output", str(output)]):
+            self.assertEqual(bi.main(), 0)
+        self.assertCountEqual(copies, ["docker://" + ref for ref in expected_bases.values()])
+        record = bi.read_json(output / "platform.json")
+        for key in expected_bases:
+            self.assertEqual(record["bases"][key]["ref"], expected_bases[key])
+
+    def test_selective_capture_rejects_frozen_package_drift_or_removal(self):
+        plan = bi.refresh_plan(self.spec, self.baseline, self.updates_file({"worker-runtime": ["library=2.0-r0"]}))
+        role_plan = plan["roles"]["worker-runtime"]["amd64"]
+        old = role_plan["manifest"]
+        changed = copy.deepcopy(old)
+        next(item for item in changed["installed"] if item["name"] == "library")["version"] = "2.0-r0"
+        library = next(item for item in changed["apks"] if item["name"] == "library")
+        library.update(version="2.0-r0", file="library-2.0-r0.apk", sha256="f" * 64)
+        bi.validate_manifest(changed, "worker-runtime", "amd64")
+        bi.verify_selective_manifest(changed, role_plan)
+        for mutation in ("installed", "apk", "removed"):
+            bad = copy.deepcopy(changed)
+            if mutation == "installed":
+                next(item for item in bad["installed"] if item["name"] == "compiler")["version"] = "3.0-r0"
+            elif mutation == "apk":
+                next(item for item in bad["apks"] if item["name"] == "compiler")["sha256"] = "f" * 64
+            else:
+                bad["installed"] = [item for item in bad["installed"] if item["name"] != "compiler"]
+            with self.subTest(mutation=mutation), self.assertRaises(bi.InvalidInput):
+                bi.verify_selective_manifest(bad, role_plan)
+
+    def test_assembly_rejects_mismatched_baseline_or_updates_before_publishing(self):
+        updates = self.updates_file({"worker-runtime": ["library=2.0-r0"]})
+        identity = {"baseline_lock_sha256": bi.sha(bi.canonical(self.lock)),
+                    "updates": {"worker-runtime": ["library=2.0-r0"]}}
+        input_dir = self.directory / "platforms"
+        for arch in bi.ARCHES:
+            bases = {}
+            for key, base in self.lock["bases"].items():
+                child = base["platforms"]["linux/" + arch]["digest"]
+                source_name, _ = bi.pinned_ref(base["source"])
+                bases[key] = {"source": base["source"], "source_index": base["source_index"],
+                              "digest": child, "source_platform_ref": source_name.split(":")[0] + "@" + child,
+                              "ref": bi.REGISTRY + "@" + child}
+            profiles = {}
+            for role in bi.ROLES:
+                entry = self.lock["profiles"][role]["platforms"]["linux/" + arch]
+                profiles[role] = {**entry, "base": bi.BASES[role], "roots": self.spec["profiles"][role]["roots"],
+                                  "payload_sha256": "a" * 64, "replayed": True}
+                manifest = bi.read_json(self.baseline / "manifests" / bi.manifest_name(role, arch))
+                if role == "worker-runtime":
+                    next(item for item in manifest["installed"] if item["name"] == "library")["version"] = "2.0-r0"
+                    apk = next(item for item in manifest["apks"] if item["name"] == "library")
+                    apk.update(version="2.0-r0", file="library-2.0-r0.apk", sha256="f" * 64)
+                    profiles[role]["manifest_sha256"] = bi.sha(bi.canonical(manifest))
+                bi.write_json(input_dir / arch / "manifests" / bi.manifest_name(role, arch), manifest)
+            record = {"schema_version": 1, "arch": arch, "spec_sha256": bi.sha(bi.canonical(self.spec)),
+                      "bases": bases, "profiles": profiles, "selective": copy.deepcopy(identity)}
+            bi.write_json(input_dir / arch / "platform.json", record)
+        for field in ("baseline_lock_sha256", "updates"):
+            path = input_dir / "arm64" / "platform.json"
+            record = bi.read_json(path)
+            record["selective"] = copy.deepcopy(identity)
+            record["selective"][field] = "f" * 64 if field == "baseline_lock_sha256" else {}
+            bi.write_json(path, record)
+            output = self.directory / ("candidate-" + field)
+            stderr = io.StringIO()
+            with self.subTest(field=field), mock.patch.object(bi, "load_spec", return_value=self.spec), \
+                 mock.patch.object(bi.Registry, "get", side_effect=AssertionError("unexpected registry call")), \
+                 mock.patch.object(bi.sys, "argv", ["build-inputs.py", "assemble", "--input-dir", str(input_dir),
+                     "--output", str(output), "--baseline", str(self.baseline), "--updates", str(updates)]), \
+                 contextlib.redirect_stderr(stderr):
+                self.assertEqual(bi.main(), 1)
+                self.assertFalse(output.exists())
+                self.assertIn("selective", stderr.getvalue())
+        record["selective"] = identity
+        bi.write_json(path, record)
+        output = self.directory / "candidate-valid"
+        ref = bi.REGISTRY + "@sha256:" + "e" * 64
+        with mock.patch.object(bi, "load_spec", return_value=self.spec), \
+             mock.patch.object(bi, "verify_carrier"), mock.patch.object(bi, "create_index", return_value=ref), \
+             mock.patch.object(bi.sys, "argv", ["build-inputs.py", "assemble", "--input-dir", str(input_dir),
+                 "--output", str(output), "--baseline", str(self.baseline), "--updates", str(updates)]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bi.main(), 0)
+        candidate_lock = bi.read_json(output / "lock.json")
+        bi.validate_lock(candidate_lock, output / "manifests", self.spec)
+        for role in bi.ROLES:
+            for arch in bi.ARCHES:
+                actual = bi.read_json(output / "manifests" / bi.manifest_name(role, arch))
+                if role == "worker-runtime":
+                    self.assertEqual(next(row["version"] for row in actual["installed"] if row["name"] == "library"), "2.0-r0")
+                else:
+                    self.assertEqual(actual, bi.read_json(self.baseline / "manifests" / bi.manifest_name(role, arch)))
+
+    def test_cli_rejects_missing_baseline_and_updates_without_baseline(self):
+        script = str(Path(__file__).with_name("build-inputs.py"))
+        updates = self.updates_file({"worker-runtime": ["library=2.0-r0"]})
+        for options in (("--baseline", str(self.directory / "missing")), ("--updates", str(updates))):
+            result = subprocess.run([bi.sys.executable, script, "preflight", *options], text=True, capture_output=True)
+            with self.subTest(options=options):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("build-inputs:", result.stderr)
+
+
+class SnapshotIdentityTests(unittest.TestCase):
+    def snapshot(self, directory, *, index_evidence):
+        (directory / "apks").mkdir(parents=True)
+        (directory / "evidence" / "trusted-keys").mkdir(parents=True)
+        (directory / "evidence" / "trusted-keys" / "fixture.pub").write_bytes(b"fixture key")
+        (directory / "evidence" / "index.tar.gz").write_bytes(index_evidence)
+        (directory / "before.tsv").write_text("base\t1.0-r0\tx86_64\n")
+        (directory / "installed.tsv").write_text("base\t1.0-r0\tx86_64\ncompiler\t1.0-r0\tx86_64\nlibrary\t1.0-r0\tx86_64\n")
+        (directory / "downloaded.tsv").write_text(
+            "compiler-1.0-r0.apk\tcompiler\t1.0-r0\tx86_64\n"
+            "library-1.0-r0.apk\tlibrary\t1.0-r0\tx86_64\n")
+        for name in ("compiler", "library"):
+            (directory / "apks" / (name + "-1.0-r0.apk")).write_bytes((name + " signed fixture").encode())
+        (directory / "roots.txt").write_text("compiler=1.0-r0\n")
+        (directory / "alpine-arch.txt").write_text("x86_64\n")
+        (directory / "apk-tools.txt").write_text("apk-tools fixture\n")
+        manifest = bi.snapshot_manifest(directory, "worker-runtime", "amd64", "sha256:" + "a" * 64)
+        payload = bi.prepare_snapshot(directory, manifest)
+        return manifest, {"manifest_sha256": bi.sha(bi.canonical(manifest)), "payload_sha256": payload}
+
+    def test_unchanged_transaction_has_stable_manifest_despite_index_churn(self):
+        with tempfile.TemporaryDirectory() as temp:
+            first, _ = self.snapshot(Path(temp) / "first", index_evidence=b"old index")
+            second, _ = self.snapshot(Path(temp) / "second", index_evidence=b"new index")
+            self.assertEqual(first, second)
+            self.assertEqual(bi.sha(bi.canonical(first)), bi.sha(bi.canonical(second)))
+
+    def test_corrupted_apk_is_rejected_even_if_payload_identity_is_recomputed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "snapshot"
+            _, profile = self.snapshot(directory, index_evidence=b"index")
+            bi.verify_snapshot(directory, profile, "worker-runtime", "amd64")
+            (directory / "apks" / "compiler-1.0-r0.apk").write_bytes(b"tampered fixture")
+            profile["payload_sha256"] = bi.snapshot_payload_digest(directory)
+            with self.assertRaises(bi.InvalidInput):
+                bi.verify_snapshot(directory, profile, "worker-runtime", "amd64")
+
+    def test_snapshot_cannot_be_substituted_for_another_manifest_or_payload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "snapshot"
+            _, profile = self.snapshot(directory, index_evidence=b"index")
+            for field in ("manifest_sha256", "payload_sha256"):
+                changed = {**profile, field: "f" * 64}
+                with self.subTest(field=field), self.assertRaises(bi.InvalidInput):
+                    bi.verify_snapshot(directory, changed, "worker-runtime", "amd64")
 
 
 class InputManifestTests(unittest.TestCase):
@@ -780,6 +1258,7 @@ class RegistryTransportTests(unittest.TestCase):
         value = {"schemaVersion": 2, "manifests": []}
         expected = "sha256:" + bi.sha(json.dumps(value).encode())
         expired = urllib.error.HTTPError("https://registry-1.docker.io", 401, "expired", {}, None)
+        self.addCleanup(expired.close)
         with mock.patch.object(bi.urllib.request, "urlopen", side_effect=[expired, self.response({"token": "renewed-fixture"}), self.response(value)]) as transport:
             self.assertEqual(registry.get(bi.REGISTRY + "@" + expected)["digest"], expected)
         self.assertEqual(transport.call_count, 3)
@@ -789,6 +1268,7 @@ class RegistryTransportTests(unittest.TestCase):
         registry = bi.Registry()
         registry.tokens["linnea7171/xirang"] = "expired-fixture"
         denied = urllib.error.HTTPError("https://registry-1.docker.io", 401, "denied", {}, None)
+        self.addCleanup(denied.close)
         with mock.patch.object(bi.urllib.request, "urlopen", side_effect=[denied, self.response({"token": "renewed-fixture"}), denied]) as transport:
             with self.assertRaises(urllib.error.HTTPError):
                 registry.get(bi.REGISTRY + ":test", missing=True)
@@ -798,9 +1278,13 @@ class RegistryTransportTests(unittest.TestCase):
         for code in (403, 429, 500):
             registry = bi.Registry()
             registry.tokens["linnea7171/xirang"] = "fixture"
-            with mock.patch.object(bi.urllib.request, "urlopen", side_effect=urllib.error.HTTPError("https://registry-1.docker.io", code, "error", {}, None)):
-                with self.assertRaises(urllib.error.HTTPError):
-                    registry.get(bi.REGISTRY + ":test", missing=True)
+            error = urllib.error.HTTPError("https://registry-1.docker.io", code, "error", {}, None)
+            try:
+                with mock.patch.object(bi.urllib.request, "urlopen", side_effect=error):
+                    with self.assertRaises(urllib.error.HTTPError):
+                        registry.get(bi.REGISTRY + ":test", missing=True)
+            finally:
+                error.close()
 
 
 class PublishedIdentityTests(unittest.TestCase):

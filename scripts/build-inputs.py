@@ -318,13 +318,81 @@ def parse_apk_index(data, apk_arch):
     return result
 
 
-def check_availability(spec, base_inventory, fetch_index):
+def refresh_plan(spec, baseline, updates):
+    """Plan a selective transaction using one validated retained input set."""
+    if baseline is None:
+        require(updates is None, "additional pins require a retained baseline")
+        return None
+
+    validate_spec(spec)
+    baseline = Path(baseline)
+    old_spec = load_spec(baseline / "spec.json")
+    lock = read_json(baseline / "lock.json")
+    validate_lock(lock, baseline / "manifests", old_spec)
+    require(set(lock["profiles"]) == set(old_spec["profiles"]) == set(spec["profiles"]),
+            "baseline roles changed; use full capture")
+    require(spec["bases"] == old_spec["bases"], "baseline bases changed; use full capture")
+
+    requested = read_json(Path(updates)) if updates is not None else {}
+    require(isinstance(requested, dict) and set(requested) <= set(spec["profiles"]),
+            "additional pins contain unknown roles")
+    roles = {}
+    base_inventories = {}
+    for role, profile in spec["profiles"].items():
+        old_profile = old_spec["profiles"][role]
+        require(profile["base"] == old_profile["base"], f"baseline role base changed for {role}; use full capture")
+        roots = {pin.split("=", 1)[0]: pin.split("=", 1)[1] for pin in profile["roots"]}
+        old_roots = {pin.split("=", 1)[0] for pin in old_profile["roots"]}
+        require(old_roots <= roots.keys(), f"baseline roots removed for {role}; use full capture")
+        extras = requested.get(role, [])
+        require(isinstance(extras, list) and len(extras) <= 128 and
+                all(isinstance(pin, str) and PIN.fullmatch(pin) for pin in extras),
+                f"invalid additional pins for {role}")
+        extra_names = [pin.split("=", 1)[0] for pin in extras]
+        require(len(extra_names) == len(set(extra_names)), f"duplicate additional pin for {role}")
+        require(not set(extra_names) & roots.keys(), f"additional pin overrides a root for {role}")
+
+        manifests = {arch: validate_manifest(read_json(baseline / "manifests" / manifest_name(role, arch)), role, arch)
+                     for arch in ARCHES}
+        for arch, manifest in manifests.items():
+            key = (profile["base"], arch)
+            if key in base_inventories:
+                require(base_inventories[key] == manifest["before"],
+                        f"inconsistent baseline inventories for {key[0]} {arch}")
+            else:
+                base_inventories[key] = manifest["before"]
+        installed = {arch: {entry["name"]: entry for entry in manifest["installed"]}
+                     for arch, manifest in manifests.items()}
+        for name in extra_names:
+            require(any(name in inventory for inventory in installed.values()),
+                    f"additional pin names unknown package {role}: {name}")
+
+        roles[role] = {}
+        for arch, manifest in manifests.items():
+            applicable = [pin for pin in extras if pin.split("=", 1)[0] in installed[arch]]
+            pins = sorted(profile["roots"] + applicable)
+            targets = dict(pin.split("=", 1) for pin in pins)
+            frozen = [package for package in manifest["apks"]
+                      if package["name"] not in targets or targets[package["name"]] == package["version"]]
+            provided = {x["name"] + "=" + x["version"] for x in frozen + manifest["before"]}
+            solve = [pin for pin in pins if pin not in provided]
+            require(frozen or solve, f"empty APK transaction for {role} {arch}")
+            roles[role][arch] = {"manifest": manifest, "pins": pins, "frozen": frozen, "solve": solve}
+    return {"lock": lock, "updates": requested, "roles": roles}
+
+
+def check_availability(spec, base_inventory, fetch_index, plan=None):
     """Check exact roots against the base inventory and current Alpine indexes."""
     inventories = {}
     merged = {}
     missing = []
     for arch, apk_arch in ARCHES.items():
         for role, profile in spec["profiles"].items():
+            pins = profile["roots"]
+            if plan is not None:
+                pins = plan["roles"][role][arch]["solve"]
+                if not pins:
+                    continue
             key = (profile["base"], arch)
             if key not in inventories:
                 inventories[key] = base_inventory(*key)
@@ -347,7 +415,7 @@ def check_availability(spec, base_inventory, fetch_index):
                             available[name] = versions
                 merged[(branch, apk_arch)] = available
             available = merged[(branch, apk_arch)]
-            for pin in profile["roots"]:
+            for pin in pins:
                 name, version = pin.split("=")
                 if before.get(name) != version and version not in available.get(name, set()):
                     versions = set(available.get(name, ()))
@@ -377,11 +445,17 @@ def fetch_apk_index(branch, apk_arch, repo):
 def preflight(args):
     spec = load_spec(args.spec)
     require(set(spec["profiles"]) == set(ROLES), "preflight requires all five input roles")
-    lock = read_json(LOCK)
+    baseline = getattr(args, "baseline", None)
+    plan = refresh_plan(spec, baseline, getattr(args, "updates", None))
+    lock = plan["lock"] if plan is not None else read_json(LOCK)
+    manifests = LOCK.parent / "manifests"
     transport = Registry()
     resolved = {}
 
     def base_inventory(key, arch):
+        if plan is not None:
+            role = next(role for role in plan["roles"] if BASES[role] == key)
+            return {row["name"]: row["version"] for row in plan["roles"][role][arch]["manifest"]["before"]}
         source = spec["bases"][key]
         base = lock["bases"][key]
         if source == base["source"]:
@@ -394,7 +468,7 @@ def preflight(args):
             before = None
             for role in roles:
                 profile = lock["profiles"][role]
-                manifest = validate_manifest(read_json(LOCK.parent / "manifests" / manifest_name(role, arch)), role, arch)
+                manifest = validate_manifest(read_json(manifests / manifest_name(role, arch)), role, arch)
                 require(sha(canonical(manifest)) == profile["platforms"][f"linux/{arch}"]["manifest_sha256"], "input manifest digest mismatch")
                 require(manifest["base_source_digest"] == platform_digest, "manifest source binding mismatch")
                 inventory = {entry["name"]: entry["version"] for entry in manifest["before"]}
@@ -415,7 +489,7 @@ def preflight(args):
         finally:
             run(["docker", "rm", container])
 
-    missing = check_availability(spec, base_inventory, fetch_apk_index)
+    missing = check_availability(spec, base_inventory, fetch_apk_index, plan) if plan is not None else check_availability(spec, base_inventory, fetch_apk_index)
     if missing:
         raise InvalidInput("unavailable APK pins:\n" + "\n".join(missing))
     print("APK root pins are available for both architectures")
@@ -497,7 +571,6 @@ def prepare_snapshot(directory, manifest):
     (directory / "files.sha256").write_text("".join(sha(p.read_bytes()) + "  " + str(p.relative_to(directory)) + "\n" for p in paths))
     for path in directory.rglob("*"):
         path.chmod(0o755 if path.is_dir() else 0o644)
-        os.utime(path, (0, 0))
     # Content address includes audit evidence; toolchain identity only hashes
     # manifest.json, so unrelated repository index churn does not change it.
     return snapshot_payload_digest(directory)
@@ -526,6 +599,12 @@ def replay(directory, role, arch, base_ref, *, image=None):
     roots = (directory / "roots.txt").read_text().splitlines()
     validate_roots(roots)
     image = image or f"xirang-build-inputs:{role}-{arch}"
+    # BuildKit syncs local sources by size and mtime even with --no-cache.
+    # Same-length updates must not reuse an earlier snapshot's epoch files.
+    # The carrier exporter normalizes timestamps with rewrite-timestamp.
+    for path in directory.rglob("*"):
+        if path.is_file():
+            path.touch()
     with tempfile.TemporaryDirectory(prefix="xirang-input-replay-") as temp:
         dockerfile = Path(temp) / "Dockerfile"
         dockerfile.write_text(f"FROM {base_ref}\nRUN --network=none --mount=type=bind,source=.,target=/build-inputs,ro sh /build-inputs/install.sh {role} {arch} -- " + " ".join(roots) + "\n")
@@ -575,6 +654,7 @@ def capture_inputs(args):
     spec = load_spec()
     require(set(spec["profiles"]) == set(ROLES), "new capture requires all input roles")
     require(args.arch in ARCHES, "unsupported architecture")
+    plan = refresh_plan(spec, getattr(args, "baseline", None), getattr(args, "updates", None))
     native = run(["docker", "info", "--format", "{{.Architecture}}"], capture=True)
     require(native in (args.arch, ARCHES[args.arch]), "capture must run on the target native architecture")
     output = args.output.resolve()
@@ -583,30 +663,112 @@ def capture_inputs(args):
     (output / "manifests").mkdir()
     transport = Registry()
     record = {"schema_version": 1, "arch": args.arch, "spec_sha256": sha(canonical(spec)), "bases": {}, "profiles": {}}
+    if plan is not None:
+        record["selective"] = selective_identity(plan)
+    base_refs = {}
     for key, source in spec["bases"].items():
-        index = transport.get(source)
-        child = select_platform(index["value"], args.arch)
+        if plan is None:
+            index = transport.get(source)
+            child = select_platform(index["value"], args.arch)
+            source_index = index["raw"]
+        else:
+            retained_base = plan["lock"]["bases"][key]
+            child = retained_base["platforms"][f"linux/{args.arch}"]["digest"]
+            source_index = retained_base["source_index"]
         name, _ = pinned_ref(source)
         source_platform_ref = name.split(":")[0] + "@" + child
-        run(["docker", "pull", "--platform", f"linux/{args.arch}", source_platform_ref])
-        record["bases"][key] = {"source": source, "source_index": index["raw"], "digest": child, "source_platform_ref": source_platform_ref}
+        if plan is None:
+            run(["docker", "pull", "--platform", f"linux/{args.arch}", source_platform_ref])
+            base_refs[key] = source_platform_ref
+        else:
+            base_refs[key] = pull_retained_base(transport, retained_base, args.arch)
+        record["bases"][key] = {"source": source, "source_index": source_index, "digest": child, "source_platform_ref": source_platform_ref}
     for role in ROLES:
         profile = spec["profiles"][role]
         base = record["bases"][profile["base"]]
+        base_ref = base_refs[profile["base"]]
         directory = output / "snapshots" / role
         directory.mkdir(parents=True)
-        run(["docker", "run", "--rm", "--platform", f"linux/{args.arch}", "--env", f"INPUT_UID={os.getuid()}", "--env", f"INPUT_GID={os.getgid()}", "--mount", f"type=bind,src={directory},dst=/output", "--mount", f"type=bind,src={CAPTURE},dst=/capture.sh,readonly", "--mount", f"type=bind,src={INSTALLER},dst=/input-install.sh,readonly", base["source_platform_ref"], "sh", "/capture.sh", *profile["roots"]])
-        if role == "clamav-builder":
-            capture_source(directory, profile["source"])
-        manifest = snapshot_manifest(directory, role, args.arch, base["digest"])
+        with tempfile.TemporaryDirectory(prefix="xirang-retained-") as temp:
+            command = ["docker", "run", "--rm", "--platform", f"linux/{args.arch}", "--env", f"INPUT_UID={os.getuid()}", "--env", f"INPUT_GID={os.getgid()}", "--mount", f"type=bind,src={directory},dst=/output", "--mount", f"type=bind,src={CAPTURE},dst=/capture.sh,readonly", "--mount", f"type=bind,src={INSTALLER},dst=/input-install.sh,readonly"]
+            if plan is not None:
+                role_plan = plan["roles"][role][args.arch]
+                archive = Path(temp) / "archive"
+                archive.mkdir()
+                old_manifest = extract_retained(transport, plan["lock"], role, args.arch, archive)
+                require(old_manifest == role_plan["manifest"], "retained archive differs from baseline manifest")
+                retained = Path(temp) / "retained"
+                (retained / "apks").mkdir(parents=True)
+                for package in role_plan["frozen"]:
+                    (archive / "apks" / package["file"]).rename(retained / "apks" / package["file"])
+                (retained / "solve.txt").write_text("".join(pin + "\n" for pin in role_plan["solve"]))
+                command += ["--mount", f"type=bind,src={retained},dst=/retained,readonly"]
+            run(command + [base_ref, "sh", "/capture.sh", *profile["roots"]])
+            if role == "clamav-builder":
+                if plan is None:
+                    capture_source(directory, profile["source"])
+                else:
+                    shutil.move(str(archive / "source"), str(directory / "source"))
+            manifest = snapshot_manifest(directory, role, args.arch, base["digest"])
+            if plan is not None:
+                deltas = verify_selective_manifest(manifest, role_plan)
+                evidence = {**selective_identity(plan), "carrier": plan["lock"]["profiles"][role]["platforms"][f"linux/{args.arch}"]["ref"], "manifest": old_manifest, "pins": role_plan["pins"], "deltas": deltas}
+                write_json(directory / "evidence" / "selective.json", evidence)
+                print(json.dumps({"role": role, "arch": args.arch, "selective_deltas": deltas}, sort_keys=True))
         payload_sha256 = prepare_snapshot(directory, manifest)
-        replay(directory, role, args.arch, base["source_platform_ref"])
+        replay(directory, role, args.arch, base_ref)
         if role == "cgo-builder":
-            replay_failure_cases(directory, role, args.arch, base["source_platform_ref"])
+            replay_failure_cases(directory, role, args.arch, base_ref)
         write_json(output / "manifests" / manifest_name(role, args.arch), manifest)
         record["profiles"][role] = {"base": profile["base"], "roots": profile["roots"], "manifest_sha256": sha(canonical(manifest)), "payload_sha256": payload_sha256, "compressed_apk_bytes": sum(x["size"] for x in manifest["apks"]), "package_count": len(manifest["apks"]), "replayed": True}
     write_json(output / "platform.json", record)
     print(json.dumps({"arch": args.arch, "profiles": {k: {f: v[f] for f in ("package_count", "compressed_apk_bytes")} for k, v in record["profiles"].items()}}))
+
+
+def pull_retained_base(transport, base, arch):
+    child = base["platforms"][f"linux/{arch}"]["digest"]
+    index = transport.get(base["ref"])
+    require(select_platform(index["value"], arch) == child, "retained base index mismatch")
+    ref = REGISTRY + "@" + child
+    run(["docker", "pull", "--platform", f"linux/{arch}", ref])
+    return ref
+
+
+def selective_identity(plan):
+    return {"baseline_lock_sha256": sha(canonical(plan["lock"])), "updates": plan["updates"]}
+
+
+def extract_retained(transport, lock, role, arch, directory):
+    profile = lock["profiles"][role]
+    entry = profile["platforms"][f"linux/{arch}"]
+    index = transport.get(profile["ref"])
+    require(select_platform(index["value"], arch) == entry["ref"].split("@")[1], "retained input index mismatch")
+    run(["docker", "pull", "--platform", f"linux/{arch}", entry["ref"]])
+    container = run(["docker", "create", entry["ref"], "unused"], capture=True)
+    try:
+        run(["docker", "cp", container + ":/inputs/.", directory])
+    finally:
+        run(["docker", "rm", container])
+    identity = {"manifest_sha256": entry["manifest_sha256"], "payload_sha256": snapshot_payload_digest(directory)}
+    manifest = verify_snapshot(directory, identity, role, arch)
+    verify_carrier(transport, entry["ref"], role, arch, identity)
+    return manifest
+
+
+def verify_selective_manifest(manifest, role_plan):
+    old = role_plan["manifest"]
+    installed = {x["name"]: x for x in manifest["installed"]}
+    previous = {x["name"]: x for x in old["installed"]}
+    targets = {pin.split("=")[0]: pin.split("=")[1] for pin in role_plan["pins"]}
+    for name, version in targets.items():
+        require(name in installed and installed[name]["version"] == version, f"selected pin was not installed: {name}={version}")
+    for name, package in previous.items():
+        if name not in targets or targets[name] == package["version"]:
+            require(installed.get(name) == package, f"unapproved retained package drift or removal: {name}")
+    actual_apks = {x["name"]: x for x in manifest["apks"]}
+    for package in role_plan["frozen"]:
+        require(actual_apks.get(package["name"]) == package, f"frozen APK changed or removed: {package['name']}")
+    return [{"name": name, "before": previous.get(name), "after": installed.get(name)} for name in sorted(previous.keys() | installed.keys()) if previous.get(name) != installed.get(name)]
 
 
 def require_platform(record, spec, arch, *, published=False):
@@ -654,7 +816,8 @@ def publish_platform(args):
         existing = transport.get(tag, missing=True)
         require(existing is None or existing["digest"] == base["digest"], "immutable base tag collision")
         if existing is None:
-            run(["skopeo", "copy", "--preserve-digests", "--authfile", auth, "docker://" + base["source_platform_ref"], "docker://" + tag])
+            source_ref = REGISTRY + "@" + base["digest"] if "selective" in record else base["source_platform_ref"]
+            run(["skopeo", "copy", "--preserve-digests", "--authfile", auth, "docker://" + source_ref, "docker://" + tag])
         require(transport.get(tag)["digest"] == base["digest"], "retained base digest differs from upstream")
         base["ref"] = REGISTRY + "@" + base["digest"]
     for role, profile in record["profiles"].items():
@@ -712,9 +875,18 @@ def projection_bytes(lock):
 def assemble(args):
     spec = load_spec()
     records = {}
+    plan = refresh_plan(spec, getattr(args, "baseline", None), getattr(args, "updates", None))
     for arch in ARCHES:
         record = read_json(args.input_dir / arch / "platform.json")
         require_platform(record, spec, arch, published=True)
+        if plan is None:
+            require("selective" not in record, "selective platform requires its baseline and updates at assembly")
+        else:
+            require(record.get("selective") == selective_identity(plan), "platform selective baseline or updates mismatch")
+            for role in ROLES:
+                manifest = validate_manifest(read_json(args.input_dir / arch / "manifests" / manifest_name(role, arch)), role, arch)
+                require(sha(canonical(manifest)) == record["profiles"][role]["manifest_sha256"], "selective platform manifest mismatch")
+                verify_selective_manifest(manifest, plan["roles"][role][arch])
         records[arch] = record
     output = args.output.resolve()
     require(not output.exists(), "candidate output already exists")
@@ -888,25 +1060,12 @@ def audit(args):
     require(not output.exists(), "audit output already exists")
     output.mkdir(parents=True)
     transport = Registry()
-    for key, base in lock["bases"].items():
-        index = transport.get(base["ref"])
-        require(select_platform(index["value"], args.arch) == base["platforms"][f"linux/{args.arch}"]["digest"], "retained base index mismatch")
-        run(["docker", "pull", "--platform", f"linux/{args.arch}", REGISTRY + "@" + base["platforms"][f"linux/{args.arch}"]["digest"]])
-    for role, profile in lock["profiles"].items():
-        entry = profile["platforms"][f"linux/{args.arch}"]
-        index = transport.get(profile["ref"])
-        require(select_platform(index["value"], args.arch) == entry["ref"].split("@")[1], "retained input index mismatch")
-        run(["docker", "pull", "--platform", f"linux/{args.arch}", entry["ref"]])
-        container = run(["docker", "create", entry["ref"], "unused"], capture=True)
+    for base in lock["bases"].values():
+        pull_retained_base(transport, base, args.arch)
+    for role in lock["profiles"]:
         directory = output / role
         directory.mkdir()
-        try:
-            run(["docker", "cp", container + ":/inputs/.", directory])
-        finally:
-            run(["docker", "rm", container])
-        manifest = validate_manifest(read_json(directory / "manifest.json"), role, args.arch)
-        require(sha(canonical(manifest)) == entry["manifest_sha256"], "retained archive contains a different package manifest")
-        verify_source(directory, manifest)
+        extract_retained(transport, lock, role, args.arch, directory)
         base_digest = lock["bases"][BASES[role]]["platforms"][f"linux/{args.arch}"]["digest"]
         replay(directory, role, args.arch, REGISTRY + "@" + base_digest)
     print(f"Retained {args.arch} inputs passed fresh offline replay")
@@ -954,6 +1113,9 @@ def main():
             child.add_argument("--lock", type=Path, default=LOCK)
         if command in ("verify", "audit", "preflight"):
             child.add_argument("--spec", type=Path, default=SPEC)
+        if command in ("preflight", "capture", "assemble"):
+            child.add_argument("--baseline", type=Path)
+            child.add_argument("--updates", type=Path)
         if command == "verify":
             child.add_argument("--candidate", action="store_true")
         if command == "adopt":
