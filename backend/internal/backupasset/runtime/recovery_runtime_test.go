@@ -5458,12 +5458,25 @@ func TestManagedRecoveryWorkerSettlesExpiryWhileSlotBusy(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("worker did not start claim")
 	}
-	for range 2 {
+	// Run settles once before starting any claims; consume that notification
+	// separately so each subsequent notification corresponds to a timer tick.
+	select {
+	case <-coordinator.settled:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not perform initial expiry settlement")
+	}
+	for index := range 2 {
 		timer.ticks <- time.Now()
 		select {
 		case <-coordinator.settled:
 		case <-time.After(time.Second):
 			t.Fatal("busy worker did not settle expiry")
+		}
+		if got := len(timer.resetsSnapshot()); got < index+1 {
+			t.Fatalf("expiry timer reset %d times after tick %d", got, index+1)
+		}
+		if got := coordinator.active.Load(); got != 1 {
+			t.Fatalf("active Recovery executions=%d after tick %d, want 1", got, index+1)
 		}
 	}
 	if got := len(timer.resetsSnapshot()); got < 2 {
