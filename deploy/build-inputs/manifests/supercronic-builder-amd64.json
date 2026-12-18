@@ -12,19 +12,19 @@
     },
     {
       "arch": "x86_64",
-      "file": "busybox-1.37.0-r32.apk",
+      "file": "busybox-1.37.0-r35.apk",
       "name": "busybox",
-      "sha256": "5aa726009dd00e4b0f07cc78b8ed7310c02dd628e2cc093cd8d2af577538b88b",
-      "size": 504768,
-      "version": "1.37.0-r32"
+      "sha256": "a3b1ce37f7196f6996a01815b530cbabbef2240880d453302b5a6e5bc9f24dc2",
+      "size": 505165,
+      "version": "1.37.0-r35"
     },
     {
       "arch": "noarch",
-      "file": "busybox-binsh-1.37.0-r32.apk",
+      "file": "busybox-binsh-1.37.0-r35.apk",
       "name": "busybox-binsh",
-      "sha256": "d07c503fd58968b3246c37a03084f053e58aaa81e7317a89983e603e93c30b8b",
-      "size": 1565,
-      "version": "1.37.0-r32"
+      "sha256": "be137b9cc3e728ce2535d1f32eaeb7700865e7595562c61a2962913e21bf7b6e",
+      "size": 1567,
+      "version": "1.37.0-r35"
     },
     {
       "arch": "x86_64",
@@ -124,11 +124,11 @@
     },
     {
       "arch": "x86_64",
-      "file": "ssl_client-1.37.0-r32.apk",
+      "file": "ssl_client-1.37.0-r35.apk",
       "name": "ssl_client",
-      "sha256": "4e3079af6bfb7ff406283fca446100744543defdbae4baa61b1787028e4d7739",
-      "size": 4683,
-      "version": "1.37.0-r32"
+      "sha256": "80d68aab6e9dbab419e3c0b1db4ad09ba3bd383fcb70661508fc2f1a2625bbcf",
+      "size": 4685,
+      "version": "1.37.0-r35"
     },
     {
       "arch": "x86_64",
@@ -269,12 +269,12 @@
     {
       "arch": "x86_64",
       "name": "busybox",
-      "version": "1.37.0-r32"
+      "version": "1.37.0-r35"
     },
     {
       "arch": "noarch",
       "name": "busybox-binsh",
-      "version": "1.37.0-r32"
+      "version": "1.37.0-r35"
     },
     {
       "arch": "x86_64",
@@ -369,7 +369,7 @@
     {
       "arch": "x86_64",
       "name": "ssl_client",
-      "version": "1.37.0-r32"
+      "version": "1.37.0-r35"
     },
     {
       "arch": "x86_64",
@@ -386,14 +386,14 @@
   "platform": "linux/amd64",
   "role": "supercronic-builder",
   "roots": [
-    "busybox-binsh=1.37.0-r32",
-    "busybox=1.37.0-r32",
+    "busybox-binsh=1.37.0-r35",
+    "busybox=1.37.0-r35",
     "git=2.54.1-r0",
     "libcrypto3=3.5.10-r0",
     "libssl3=3.5.10-r0",
     "musl-utils=1.2.6-r3",
     "musl=1.2.6-r3",
-    "ssl_client=1.37.0-r32",
+    "ssl_client=1.37.0-r35",
     "zlib=1.4-r0"
   ],
   "schema_version": 1,

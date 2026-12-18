@@ -1,0 +1,112 @@
+{
+  "arch": "arm64",
+  "attempt": "1",
+  "decision": "UPSTREAM_PENDING",
+  "findings": [
+    {
+      "FixedVersion": "1.37.0-r34",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r32",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r34",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox-binsh",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r32",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox-binsh",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r0",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119373",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r0",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119374",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r0",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119379",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r1",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119586",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r34",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "ssl_client",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r32",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "ssl_client",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    }
+  ],
+  "image_id": "sha256:09278e155e2cd9adc3e1d4b5b57dd48f6e76c975b6f6480e0121d72f6ca557cf",
+  "manifest_sha256": "8847db54418c0b1f1da47f4c43fb6fe9ad16444438106973c4bb289f810a85a1",
+  "report_sha256": "2b32d0a39a2258021f05f89d522c623b076fd0009acd9cbd30ce1b6dd4a6ddca",
+  "role": "core-runtime",
+  "run_id": "50300244501"
+}

@@ -858,6 +858,19 @@ python3 scripts/build-inputs.py preflight --baseline deploy/build-inputs \
 不会主动发邮件、创建工单或发送聊天消息。状态制品保留 30 天，
 没有可用历史时按首次观察处理。工作流执行成功只表示完成观察，是否缺包以摘要为准。
 
+#### 双架构开发输入基线
+
+[采集运行 50300244501](https://github.com/xiangnan0811/xirang/actions/runs/50300244501/attempts/1)
+的配方提交为 `2123c55954bc0cd5cae4550569fbb77a79aab206`，已验证的 lock SHA-256 为
+`55515fda0646069f3bbf85fa1a7409dba3e55951015f80de8bb7dd5c9f8b984a`。
+四个基础镜像保持原平台摘要。amd64 的两个 Go 构建角色升级 BusyBox 系列至 `1.37.0-r35`，
+三个 Alpine 3.23 角色升级至 `1.37.0-r34`，按角色更新 SQLite 或其运行库至 `3.54.1-r1`，
+Worker 更新 `cups-libs` 至 `2.4.21-r0`。五个 amd64 事务严格通过。
+
+arm64 五个事务保留已采用的原始归档，逐角色的 `UPSTREAM_PENDING` 回执在
+`deploy/build-inputs/security/arm64/`。整份锁仅供开发，不可用于正式发行。重新采集时核对最新
+官方供应和扫描结果，逐项处理仍然存在的报告。只有全部角色严格通过，才能采用不含此限制的新锁。
+
 #### 原生采集与证明
 
 精确版本更新仍负责安全维护；历史可重建性还需要保存原始输入。
@@ -887,7 +900,7 @@ roots 固定具体包名和版本，不使用可由多个包满足的虚拟名�
 明确选择 `openssh-client-default`，避免 `openssh-client` 在 default 与 krb5 provider
 之间重新选择；当前精确版本以输入规格和 lock 为准。
 
-当前输入采用提交 `ab2c21109ab69668fa0cc85d88ba86fd16210d3b` 的[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/48725813528)。同次运行的 lock、十份 manifest 和 Worker 投影均经来源绑定的签名证明及内容核验。Go 来源为 `golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968`。双架构 Core 同步采用 OpenSSH 10.2_p1-r2，Worker 的传递依赖 `dbus-libs` 更新为 1.16.6-r0。
+[双架构开发输入基线](#双架构开发输入基线)沿用的上一版归档来自提交 `ab2c21109ab69668fa0cc85d88ba86fd16210d3b` 的[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/48725813528)。当时的 lock、十份 manifest 和 Worker 投影均经来源绑定的签名证明及内容核验。Go 来源为 `golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968`。双架构 Core 同步采用 OpenSSH 10.2_p1-r2，Worker 的传递依赖 `dbus-libs` 更新为 1.16.6-r0。
 
 先前提交 `f2eb82e7aff90b3b00da64655e09f2d5ef755bd4` 的[原生采集 Q2](https://github.com/xiangnan0811/xirang/actions/runs/42972630089)使用 Go 1.27.4。
 Core 保留 Nginx 基础镜像，并以 `libxslt=1.1.43-r4` 直接 root 将基础镜像内 r3 升级为 r4，
@@ -928,7 +941,7 @@ Alpine 索引可能将 `noarch` 改写成仓库架构；归档保留在线安装
 离线目标清单采用已验签 APK 自身的 `noarch` 声明，仍逐项精确比较包名、版本和
 安装后架构，不能因此接受来自另一原生架构的包。
 
-当前已采用的 `clamav-builder` 两架构共享精确 root，包括构建所需的
+`clamav-builder` 的 BusyBox 系列版本见[双架构开发输入基线](#双架构开发输入基线)。两架构都需要
 `linux-headers=6.16.12-r0`；每个架构仍独立保存并验签完整解析结果。采集时从
 上游下载或从已验证的相同归档复用 ClamAV 1.4.4 源码，核对 SHA-256
 `1f3c2401af7b388a13ffed7e6f72b5e70f1bed7c82c34c218379d0ee45595616`，

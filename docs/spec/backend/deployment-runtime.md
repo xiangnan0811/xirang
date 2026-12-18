@@ -312,4 +312,4 @@ Core 与 Worker 的 Alpine 3.24 构建阶段（`cgo-builder`、`supercronic-buil
 
 Core 的 Rsync 从 `3.5.0-r0` 更新为 `3.5.2-r1`，修复 `CVE-2026-119741`；同次原生完整采集将 Worker 传递 `glib` 从 `2.86.3-r0` 更新为 `2.86.5-r0`，其他包、基础镜像、安装器及可信密钥保持。生成的完整 APK 投影推进 toolchain／pipeline 指纹，不新增 glib 显式 root，也不把其传递更新另称为已证实的漏洞修复。须重新构建并配套切换 Core／Worker、两架构最终闭包、attestations、签名 bundle 和 proof，先保全数据库、匹配密钥、配置和备份并排空旧 Core／Worker 在途工作；输入锁不修复已启动进程或外部节点。仍须独立验证最终镜像扫描、Core readiness 和 Worker 配套运行，CI 生成的临时签名 fixture 不代表生产签名包。无新增 API、配置或 schema migration，回退旧 Core 会恢复已知漏洞，Worker 回退须恢复匹配镜像及制品；既有降级限制不变。
 
-BusyBox 安全更新将 `busybox`、`busybox-binsh` 和 `ssl_client` 固定为 Alpine 3.23 运行阶段的 `1.37.0-r31` 和 Alpine 3.24 构建阶段的 `1.37.0-r32`。Worker 工具链及 pipeline 指纹随完整 APK 投影更新，换版时须配套替换同源 Core／Worker、各架构最终闭包及授权签名制品。部署和回退说明见 [CHANGELOG](../../../CHANGELOG.md#unreleased)。
+[双架构开发输入基线](../../maintainers/automation.md#双架构开发输入基线)中，`busybox`、`busybox-binsh` 和 `ssl_client` 在 Alpine 3.23 与 3.24 分别固定为 amd64 的 `1.37.0-r34`、`1.37.0-r35` 和 arm64 的 `1.37.0-r31`、`1.37.0-r32`。即使 arm64 包未变，Worker 与 pipeline 的共同指纹仍因 amd64 投影变化而更新。换版和回退须配套替换同源 Core／Worker、各架构最终闭包及授权签名制品。`development_only` 限制解除前禁止正式发行。

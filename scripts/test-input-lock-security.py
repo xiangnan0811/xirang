@@ -313,6 +313,7 @@ class InputSecurityTests(unittest.TestCase):
             self.assertEqual(assembled["schema_version"], 2)
             self.assertEqual({arch: set(assembled["development_only"][f"linux/{arch}"]) for arch in bi.ARCHES},
                              {arch: {pending[arch]} for arch in bi.ARCHES})
+            release_args = types.SimpleNamespace(lock=lock_path, spec=candidate_spec_path, candidate=False, for_release=True)
             verify_args = types.SimpleNamespace(lock=candidate / "lock.json", spec=candidate_spec_path, candidate=True)
             bi.verify(verify_args)
             receipt_path = candidate / "security" / "amd64" / (pending["amd64"] + ".json")
@@ -324,6 +325,8 @@ class InputSecurityTests(unittest.TestCase):
                 bi.adopt(types.SimpleNamespace(candidate=candidate))
             receipt_path.write_bytes(receipt_bytes)
             bi.adopt(types.SimpleNamespace(candidate=candidate))
+            with self.assertRaisesRegex(bi.InvalidInput, "development-only input lock"):
+                bi.verify(release_args)
             for arch in bi.ARCHES:
                 source = candidate / "security" / arch / (pending[arch] + ".json")
                 target = lock_path.parent / "security" / arch / source.name
@@ -357,6 +360,7 @@ class InputSecurityTests(unittest.TestCase):
             self.assertNotIn("development_only", bi.read_json(lock_path))
             self.assertEqual(unrelated.read_text(), "keep")
             bi.verify(types.SimpleNamespace(lock=lock_path, spec=candidate_spec_path, candidate=False))
+            bi.verify(release_args)
 
     def test_audit_verifies_receipts_before_replay_without_blocking_pending(self):
         path = self.write_receipt(self.role, self.receipt(decision="UPSTREAM_PENDING"), candidate=True)

@@ -57,7 +57,8 @@ npm run dev
 | 前端逐项检查 | 在 `web/` 执行 `npm run check:dependency-patches`、`npm run check:i18n`、`npm run typecheck`、`npm run lint`、`npm run test`、`npm run build` |
 | 项目 lint、测试和构建 | `make check` |
 | 仅 lint、覆盖率 | `make lint`、`make coverage` |
-| 单架构、多架构镜像 | `make docker-build`、`make docker-buildx` |
+| 本地单架构构建 | `make docker-build` |
+| 镜像推送、多架构构建并推送 | `make docker-push`、`make docker-buildx` 会写入 Docker Hub，开发专用输入锁禁止推送 |
 | 文档新鲜度及结构 | `bash scripts/check-doc-freshness.sh` |
 | 文档检查回归 | `bash scripts/check-doc-freshness.test.sh`、`python3 scripts/check-doc-structure.test.py` |
 | 迁移版本及回归 | `bash scripts/check-migration-version.sh`、`bash scripts/check-migration-version.test.sh` |

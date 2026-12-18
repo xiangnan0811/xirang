@@ -1,0 +1,112 @@
+{
+  "arch": "arm64",
+  "attempt": "1",
+  "decision": "UPSTREAM_PENDING",
+  "findings": [
+    {
+      "FixedVersion": "1.37.0-r34",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r32",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r34",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox-binsh",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r32",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox-binsh",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r0",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite-libs",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119373",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r0",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite-libs",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119374",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r0",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite-libs",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119379",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r1",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite-libs",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119586",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r34",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "ssl_client",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r32",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "ssl_client",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    }
+  ],
+  "image_id": "sha256:aeedc9fe0c618a42d03bd6e6dd3608306a4e722381f1de230728e08a9ec5c726",
+  "manifest_sha256": "2a30b0301ce1d028d631a2f26d86224283ff4ee683618f2f821ec5ea29c96070",
+  "report_sha256": "e136a56954777adf922e9aa67ee04e2fd63a072021327f39277577be07e353d1",
+  "role": "clamav-builder",
+  "run_id": "50300244501"
+}

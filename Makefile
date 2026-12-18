@@ -104,7 +104,11 @@ docker-build:
 	docker build -f deploy/allinone/Dockerfile \
 		$(DOCKER_TAG_ARGS) .
 
-docker-push:
+.PHONY: verify-release-inputs
+verify-release-inputs:
+	python3 scripts/build-inputs.py verify --for-release
+
+docker-push: verify-release-inputs
 	docker push $(DOCKER_FULL_IMAGE):$(DOCKER_TAG)
 	@if [ "$(TAG_LATEST)" = "1" ]; then \
 		docker push $(DOCKER_FULL_IMAGE):latest; \
@@ -112,7 +116,7 @@ docker-push:
 		echo "Skipping latest push. Set TAG_LATEST=1 only for intentional stable release recovery."; \
 	fi
 
-docker-buildx:
+docker-buildx: verify-release-inputs
 	docker buildx build --platform linux/amd64,linux/arm64 \
 		-f deploy/allinone/Dockerfile \
 		$(DOCKER_TAG_ARGS) --push .

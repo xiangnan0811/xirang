@@ -1291,6 +1291,8 @@ def verify(args):
     lock_path = args.lock.resolve()
     lock = validate_lock(read_json(lock_path), lock_path.parent / "manifests", load_spec(args.spec))
     validate_development_evidence(lock, lock_path.parent)
+    if getattr(args, "for_release", False):
+        require("development_only" not in lock, "development-only input lock cannot be published; recapture all roles strictly")
     if not args.candidate:
         require(WORKER_PROJECTION.read_bytes() == projection_bytes(lock), "Worker embedded inputs differ from the canonical lock projection")
         require(WORKER_PROJECTION.with_name("production_apk_packages.json").read_bytes() == worker_package_bytes(lock),
@@ -1419,7 +1421,9 @@ def main():
             child.add_argument("--baseline", type=Path)
             child.add_argument("--updates", type=Path)
         if command == "verify":
-            child.add_argument("--candidate", action="store_true")
+            mode = child.add_mutually_exclusive_group()
+            mode.add_argument("--candidate", action="store_true")
+            mode.add_argument("--for-release", action="store_true", help="reject development-only inputs before publishing images")
         if command == "adopt":
             child.add_argument("--candidate", type=Path, required=True)
         if command == "report":

@@ -46,6 +46,11 @@ GitHub 设置应保护 `main`、禁止直接 push、要求 CI 通过、使用 sq
 ## Release PR 与镜像发布
 
 [开发镜像安全判定](automation.md#镜像安全判定)允许的 `UPSTREAM_PENDING` 不能用于发行。
+[双架构开发输入基线](automation.md#双架构开发输入基线)保留五个 arm64 角色的等待回执。
+不得将 amd64 扫描通过写成全平台修复。正式发行前须替换为已证明的严格输入；发行说明按平台
+核对 SQLite、CUPS 与 BusyBox 的实际版本及生效范围。切换前排空旧 Worker 在途处理，
+同源重建 Core 与 Worker，重新签署两个架构的闭包和运行包。回退须恢复整套匹配的镜像和制品，
+不能复用不同输入指纹的证明。本次输入调整不增加用户配置或数据库迁移。
 集成[输入扫描与发行资格](automation.md#输入扫描与发行资格)后，发布验证器还核对冻结源码中
 `deploy/build-inputs/lock.json` 的内容身份。锁含 `development_only` 时，任何角色或架构的限制
 都阻断整个 Release PR、GitHub Release 和镜像发布。即使产品镜像已清洁，也要重新采集并采用
