@@ -116,21 +116,62 @@ def validate_roots(roots):
     require(len({PIN.fullmatch(x)[1] for x in roots}) == len(roots), "duplicate package root name")
 
 
+def effective_roots(profile, arch):
+    require(isinstance(profile, dict) and isinstance(arch, str) and arch in ARCHES, "invalid profile or architecture")
+    roots = profile.get("roots")
+    validate_roots(roots)
+    versions = dict(pin.split("=", 1) for pin in roots)
+    overrides = profile.get("platform_overrides", {})
+    require(isinstance(overrides, dict) and ("platform_overrides" not in profile or overrides), "invalid platform overrides")
+    require(set(overrides) <= {f"linux/{key}" for key in ARCHES}, "unknown override platform")
+    seen = set()
+    for platform, pins in overrides.items():
+        require(isinstance(pins, dict) and pins, f"invalid overrides for {platform}")
+        for name, version in pins.items():
+            require(isinstance(name, str) and isinstance(version, str) and PIN.fullmatch(name + "=" + version), "invalid platform override pin")
+            require(name in versions, f"platform override names unknown root: {name}")
+            require(version != versions[name], f"redundant platform override: {name}")
+            require(name not in seen, f"root overridden on both platforms: {name}")
+            seen.add(name)
+    selected = overrides.get(f"linux/{arch}", {})
+    return sorted(name + "=" + selected.get(name, version) for name, version in versions.items())
+
+
+def extra_pins(selection, arch):
+    require(isinstance(arch, str) and arch in ARCHES, "unsupported architecture")
+    if isinstance(selection, list):
+        selections = {"common": selection}
+    else:
+        require(isinstance(selection, dict) and selection and set(selection) <= {"common", "linux/amd64", "linux/arm64"}, "invalid additional pin selectors")
+        selections = selection
+    names = {}
+    for selector, pins in selections.items():
+        require(isinstance(pins, list) and len(pins) <= 128 and (selector == "common" or pins) and all(isinstance(pin, str) and PIN.fullmatch(pin) for pin in pins), f"invalid additional pins for {selector}")
+        names[selector] = [pin.split("=", 1)[0] for pin in pins]
+        require(len(names[selector]) == len(set(names[selector])), f"duplicate additional pin for {selector}")
+    common = set(names.get("common", []))
+    require(not common.intersection(names.get("linux/amd64", [])) and not common.intersection(names.get("linux/arm64", [])), "additional pin has ambiguous selectors")
+    return sorted(selections.get("common", []) + selections.get(f"linux/{arch}", []))
+
+
 def validate_spec(value):
-    require(set(value) == {"schema_version", "registry", "bases", "profiles"}, "unknown or missing spec field")
-    require(value["schema_version"] == 1 and value["registry"] == REGISTRY, "invalid spec schema or registry")
-    require(set(value["bases"]) == {"go", "node", "nginx", "alpine"}, "incomplete base images")
+    require(isinstance(value, dict) and set(value) == {"schema_version", "registry", "bases", "profiles"}, "unknown or missing spec field")
+    require(type(value["schema_version"]) is int and value["schema_version"] in (1, 2) and value["registry"] == REGISTRY, "invalid spec schema or registry")
+    require(isinstance(value["bases"], dict) and set(value["bases"]) == {"go", "node", "nginx", "alpine"}, "incomplete base images")
     for key, ref in value["bases"].items():
         name, _ = pinned_ref(ref)
         expected = {"go": "golang:", "node": "node:", "nginx": "nginx:", "alpine": "alpine:"}[key]
         require(name.startswith(expected), f"unexpected upstream base for {key}")
-    require(set(value["profiles"]) in (set(LEGACY_ROLES), set(ROLES)), "incomplete input roles")
+    require(isinstance(value["profiles"], dict) and set(value["profiles"]) in (set(LEGACY_ROLES), set(ROLES)), "incomplete input roles")
+    has_overrides = False
     for role, profile in value["profiles"].items():
         fields = {"base", "roots", "source"} if role == "clamav-builder" else {"base", "roots"}
-        require(set(profile) == fields and profile["base"] == BASES[role], "invalid role base mapping")
-        validate_roots(profile["roots"])
+        require(isinstance(profile, dict) and set(profile) in (fields, fields | {"platform_overrides"}) and profile["base"] == BASES[role], "invalid role base mapping")
+        effective_roots(profile, "amd64")
+        has_overrides |= "platform_overrides" in profile
         if role == "clamav-builder":
             require(profile["source"] == CLAMAV_SOURCE, "invalid ClamAV source identity")
+    require((value["schema_version"] == 2) == has_overrides, "spec schema does not match platform overrides")
     return value
 
 
@@ -154,24 +195,25 @@ def inventory(path):
 
 
 def validate_manifest(value, role=None, arch=None):
+    require(isinstance(value, dict), "invalid package manifest schema")
     fields = {"schema_version", "role", "platform", "alpine_arch", "base_source_digest", "apk_tools", "roots", "installer_sha256", "before", "installed", "apks", "trusted_keys"}
     if value.get("role") == "clamav-builder":
         fields.add("source")
         require(value.get("source") == CLAMAV_SOURCE, "invalid ClamAV source identity")
-    require(set(value) == fields and value["schema_version"] == 1, "invalid package manifest schema")
+    require(set(value) == fields and type(value["schema_version"]) is int and value["schema_version"] == 1, "invalid package manifest schema")
     require(value["role"] in ROLES and (role is None or role == value["role"]), "manifest role mismatch")
     require(value["platform"] in ("linux/amd64", "linux/arm64"), "unsupported manifest platform")
     actual_arch = value["platform"].split("/")[1]
     require(arch is None or actual_arch == arch, "manifest architecture mismatch")
     require(value["alpine_arch"] == ARCHES[actual_arch], "Alpine architecture mismatch")
-    require(digest(value["base_source_digest"].removeprefix("sha256:")) and value["base_source_digest"].startswith("sha256:"), "invalid manifest base digest")
+    require(isinstance(value["base_source_digest"], str) and value["base_source_digest"].startswith("sha256:") and digest(value["base_source_digest"][7:]), "invalid manifest base digest")
     require(digest(value["installer_sha256"]), "invalid installer digest")
     require(isinstance(value["apk_tools"], str) and 0 < len(value["apk_tools"]) < 256 and "\n" not in value["apk_tools"], "invalid apk-tools identity")
     validate_roots(value["roots"])
     for field in ("before", "installed"):
         rows = value[field]
         require(isinstance(rows, list) and 0 < len(rows) <= 4096, "invalid inventory size")
-        require(all(isinstance(x, dict) and set(x) == {"name", "version", "arch"} and PACKAGE_NAME.fullmatch(x["name"]) and PIN.fullmatch(x["name"] + "=" + x["version"]) and x["arch"] in (ARCHES[actual_arch], "noarch") for x in rows), "invalid inventory package")
+        require(all(isinstance(x, dict) and set(x) == {"name", "version", "arch"} and isinstance(x["name"], str) and isinstance(x["version"], str) and PACKAGE_NAME.fullmatch(x["name"]) and PIN.fullmatch(x["name"] + "=" + x["version"]) and x["arch"] in (ARCHES[actual_arch], "noarch") for x in rows), "invalid inventory package")
         require(rows == sorted(rows, key=lambda x: x["name"]) and len({x["name"] for x in rows}) == len(rows), "inventory ordering or duplicate package")
     installed = {x["name"]: x for x in value["installed"]}
     for root in value["roots"]:
@@ -180,7 +222,7 @@ def validate_manifest(value, role=None, arch=None):
     apks = value["apks"]
     require(isinstance(apks, list) and 0 < len(apks) <= 4096, "empty or oversized APK transaction")
     for package in apks:
-        require(set(package) == {"file", "name", "version", "arch", "size", "sha256"}, "invalid APK fields")
+        require(isinstance(package, dict) and set(package) == {"file", "name", "version", "arch", "size", "sha256"} and isinstance(package["name"], str), "invalid APK fields")
         require(package["name"] in installed, "APK absent from installed inventory")
         require(all(package[k] == installed[package["name"]][k] for k in ("name", "version", "arch")), "APK metadata mismatch")
         require(package["file"] == package["name"] + "-" + package["version"] + ".apk", "APK filename mismatch")
@@ -191,7 +233,7 @@ def validate_manifest(value, role=None, arch=None):
     missing = [name + "=" + entry["version"] for name, entry in installed.items() if name not in provided and entry != before.get(name)]
     require(not missing, f"new or upgraded package missing from APK transaction: {missing}")
     keys = value["trusted_keys"]
-    require(isinstance(keys, list) and keys and all(set(x) == {"name", "sha256"} and re.fullmatch(r"[A-Za-z0-9@+_.-]+\.pub", x["name"]) and digest(x["sha256"]) for x in keys), "invalid trusted key evidence")
+    require(isinstance(keys, list) and keys and all(isinstance(x, dict) and set(x) == {"name", "sha256"} and isinstance(x["name"], str) and re.fullmatch(r"[A-Za-z0-9@+_.-]+\.pub", x["name"]) and digest(x["sha256"]) for x in keys), "invalid trusted key evidence")
     require(keys == sorted(keys, key=lambda x: x["name"]) and len({x["name"] for x in keys}) == len(keys), "duplicate or unsorted trusted key")
     return value
 
@@ -344,13 +386,10 @@ def refresh_plan(spec, baseline, updates):
         roots = {pin.split("=", 1)[0]: pin.split("=", 1)[1] for pin in profile["roots"]}
         old_roots = {pin.split("=", 1)[0] for pin in old_profile["roots"]}
         require(old_roots <= roots.keys(), f"baseline roots removed for {role}; use full capture")
-        extras = requested.get(role, [])
-        require(isinstance(extras, list) and len(extras) <= 128 and
-                all(isinstance(pin, str) and PIN.fullmatch(pin) for pin in extras),
-                f"invalid additional pins for {role}")
-        extra_names = [pin.split("=", 1)[0] for pin in extras]
-        require(len(extra_names) == len(set(extra_names)), f"duplicate additional pin for {role}")
-        require(not set(extra_names) & roots.keys(), f"additional pin overrides a root for {role}")
+        selection = requested.get(role, [])
+        selected = {arch: extra_pins(selection, arch) for arch in ARCHES}
+        extra_names = {pin.split("=", 1)[0] for pins in selected.values() for pin in pins}
+        require(not extra_names & roots.keys(), f"additional pin overrides a root for {role}")
 
         manifests = {arch: validate_manifest(read_json(baseline / "manifests" / manifest_name(role, arch)), role, arch)
                      for arch in ARCHES}
@@ -366,11 +405,16 @@ def refresh_plan(spec, baseline, updates):
         for name in extra_names:
             require(any(name in inventory for inventory in installed.values()),
                     f"additional pin names unknown package {role}: {name}")
+        if isinstance(selection, dict):
+            for arch in ARCHES:
+                for pin in selection.get(f"linux/{arch}", []):
+                    name = pin.split("=", 1)[0]
+                    require(name in installed[arch], f"additional pin names unknown package {role} {arch}: {name}")
 
         roles[role] = {}
         for arch, manifest in manifests.items():
-            applicable = [pin for pin in extras if pin.split("=", 1)[0] in installed[arch]]
-            pins = sorted(profile["roots"] + applicable)
+            applicable = [pin for pin in selected[arch] if pin.split("=", 1)[0] in installed[arch]]
+            pins = sorted(effective_roots(profile, arch) + applicable)
             targets = dict(pin.split("=", 1) for pin in pins)
             frozen = [package for package in manifest["apks"]
                       if package["name"] not in targets or targets[package["name"]] == package["version"]]
@@ -388,7 +432,7 @@ def check_availability(spec, base_inventory, fetch_index, plan=None):
     missing = []
     for arch, apk_arch in ARCHES.items():
         for role, profile in spec["profiles"].items():
-            pins = profile["roots"]
+            pins = effective_roots(profile, arch)
             if plan is not None:
                 pins = plan["roles"][role][arch]["solve"]
                 if not pins:
@@ -703,13 +747,15 @@ def capture_inputs(args):
                     (archive / "apks" / package["file"]).rename(retained / "apks" / package["file"])
                 (retained / "solve.txt").write_text("".join(pin + "\n" for pin in role_plan["solve"]))
                 command += ["--mount", f"type=bind,src={retained},dst=/retained,readonly"]
-            run(command + [base_ref, "sh", "/capture.sh", *profile["roots"]])
+            roots = effective_roots(profile, args.arch)
+            run(command + [base_ref, "sh", "/capture.sh", *roots])
             if role == "clamav-builder":
                 if plan is None:
                     capture_source(directory, profile["source"])
                 else:
                     shutil.move(str(archive / "source"), str(directory / "source"))
             manifest = snapshot_manifest(directory, role, args.arch, base["digest"])
+            require(manifest["roots"] == roots, "captured manifest roots differ from specification")
             if plan is not None:
                 deltas = verify_selective_manifest(manifest, role_plan)
                 evidence = {**selective_identity(plan), "carrier": plan["lock"]["profiles"][role]["platforms"][f"linux/{args.arch}"]["ref"], "manifest": old_manifest, "pins": role_plan["pins"], "deltas": deltas}
@@ -720,7 +766,7 @@ def capture_inputs(args):
         if role == "cgo-builder":
             replay_failure_cases(directory, role, args.arch, base_ref)
         write_json(output / "manifests" / manifest_name(role, args.arch), manifest)
-        record["profiles"][role] = {"base": profile["base"], "roots": profile["roots"], "manifest_sha256": sha(canonical(manifest)), "payload_sha256": payload_sha256, "compressed_apk_bytes": sum(x["size"] for x in manifest["apks"]), "package_count": len(manifest["apks"]), "replayed": True}
+        record["profiles"][role] = {"base": profile["base"], "roots": roots, "manifest_sha256": sha(canonical(manifest)), "payload_sha256": payload_sha256, "compressed_apk_bytes": sum(x["size"] for x in manifest["apks"]), "package_count": len(manifest["apks"]), "replayed": True}
     write_json(output / "platform.json", record)
     print(json.dumps({"arch": args.arch, "profiles": {k: {f: v[f] for f in ("package_count", "compressed_apk_bytes")} for k, v in record["profiles"].items()}}))
 
@@ -772,21 +818,22 @@ def verify_selective_manifest(manifest, role_plan):
 
 
 def require_platform(record, spec, arch, *, published=False):
-    require(record["schema_version"] == 1 and record["arch"] == arch and record["spec_sha256"] == sha(canonical(spec)), "platform snapshot spec/architecture mismatch")
-    require(set(record["bases"]) == set(spec["bases"]) and set(record["profiles"]) == set(ROLES), "incomplete platform snapshot")
+    require(isinstance(arch, str) and arch in ARCHES and isinstance(record, dict) and type(record.get("schema_version")) is int and record["schema_version"] == 1 and record.get("arch") == arch and record.get("spec_sha256") == sha(canonical(spec)), "platform snapshot spec/architecture mismatch")
+    require(isinstance(record.get("bases"), dict) and isinstance(record.get("profiles"), dict) and set(record["bases"]) == set(spec["bases"]) and set(record["profiles"]) == set(ROLES), "incomplete platform snapshot")
     for key, base in record["bases"].items():
+        require(isinstance(base, dict) and {"source", "source_index", "digest", "source_platform_ref"} <= set(base) and isinstance(base["source_index"], str), "invalid platform base")
         require(base["source"] == spec["bases"][key], "base source drift")
         require(sha(base["source_index"].encode()) == pinned_ref(base["source"])[1], "source index bytes mismatch")
         require(select_platform(decode(base["source_index"]), arch) == base["digest"], "source platform digest mismatch")
         source_name, _ = pinned_ref(base["source"])
         require(base["source_platform_ref"] == source_name.split(":")[0] + "@" + base["digest"], "source platform reference mismatch")
         if published or "ref" in base:
-            require(base["ref"] == REGISTRY + "@" + base["digest"], "published base reference differs from source digest")
+            require(base.get("ref") == REGISTRY + "@" + base["digest"], "published base reference differs from source digest")
     for role, profile in record["profiles"].items():
-        require(profile["base"] == BASES[role] and profile["roots"] == spec["profiles"][role]["roots"] and profile["replayed"] is True, "profile has not passed the native replay contract")
-        require(digest(profile["manifest_sha256"]) and digest(profile["payload_sha256"]), "invalid profile content identity")
+        require(isinstance(profile, dict) and profile.get("base") == BASES[role] and profile.get("roots") == effective_roots(spec["profiles"][role], arch) and profile.get("replayed") is True, "profile has not passed the native replay contract")
+        require(digest(profile.get("manifest_sha256")) and digest(profile.get("payload_sha256")), "invalid profile content identity")
         if published or "ref" in profile:
-            retained_ref(profile["ref"])
+            retained_ref(profile.get("ref"))
 
 
 def verify_carrier(transport, ref, role, arch, profile):
@@ -872,6 +919,23 @@ def projection_bytes(lock):
     return (json.dumps(worker_projection(lock), separators=(",", ":")) + "\n").encode()
 
 
+def worker_package_bytes(lock):
+    packages = []
+    for role in WORKER_ROLES:
+        profile = lock["profiles"][role]
+        versions = {arch: dict(pin.split("=", 1) for pin in effective_roots(profile, arch))
+                    for arch in ARCHES}
+        for name, amd64 in versions["amd64"].items():
+            arm64 = versions["arm64"][name]
+            package = {"name": name, "version": amd64 if arm64 == amd64 else "",
+                       "runtime": role == "worker-runtime"}
+            if amd64 != arm64:
+                package["platform_versions"] = {"linux/amd64": amd64, "linux/arm64": arm64}
+            packages.append(package)
+    packages.sort(key=lambda row: (row["name"], row["runtime"]))
+    return (json.dumps(packages, separators=(",", ":")) + "\n").encode()
+
+
 def assemble(args):
     spec = load_spec()
     records = {}
@@ -883,16 +947,17 @@ def assemble(args):
             require("selective" not in record, "selective platform requires its baseline and updates at assembly")
         else:
             require(record.get("selective") == selective_identity(plan), "platform selective baseline or updates mismatch")
-            for role in ROLES:
-                manifest = validate_manifest(read_json(args.input_dir / arch / "manifests" / manifest_name(role, arch)), role, arch)
-                require(sha(canonical(manifest)) == record["profiles"][role]["manifest_sha256"], "selective platform manifest mismatch")
+        for role in ROLES:
+            manifest = validate_manifest(read_json(args.input_dir / arch / "manifests" / manifest_name(role, arch)), role, arch)
+            require(sha(canonical(manifest)) == record["profiles"][role]["manifest_sha256"] and manifest["roots"] == effective_roots(spec["profiles"][role], arch) and manifest["base_source_digest"] == record["bases"][BASES[role]]["digest"], "platform manifest differs from specification or published input")
+            if plan is not None:
                 verify_selective_manifest(manifest, plan["roles"][role][arch])
         records[arch] = record
     output = args.output.resolve()
     require(not output.exists(), "candidate output already exists")
     (output / "manifests").mkdir(parents=True)
     transport = Registry()
-    lock = {"schema_version": 1, "registry": REGISTRY, "spec_sha256": sha(canonical(spec)), "bases": {}, "profiles": {}}
+    lock = {"schema_version": spec["schema_version"], "registry": REGISTRY, "spec_sha256": sha(canonical(spec)), "bases": {}, "profiles": {}}
     for key, source in spec["bases"].items():
         indices = {record["bases"][key]["source_index"] for record in records.values()}
         require(len(indices) == 1, "architectures resolved different source index bytes")
@@ -917,47 +982,61 @@ def assemble(args):
 
 
 def validate_lock(lock, manifests, spec=None):
-    require(set(lock) == {"schema_version", "registry", "spec_sha256", "bases", "profiles"} and lock["schema_version"] == 1 and lock["registry"] == REGISTRY, "invalid input lock schema")
+    require(isinstance(lock, dict) and set(lock) == {"schema_version", "registry", "spec_sha256", "bases", "profiles"} and type(lock["schema_version"]) is int and lock["schema_version"] in (1, 2) and lock["registry"] == REGISTRY, "invalid input lock schema")
     require(digest(lock["spec_sha256"]), "invalid spec identity")
+    require(isinstance(lock["profiles"], dict), "invalid input lock profiles")
     roles = set(lock["profiles"])
     require(roles in (set(LEGACY_ROLES), set(ROLES)), "incomplete input lock")
     if spec is not None:
+        validate_spec(spec)
+        require(roles <= set(spec["profiles"]), "input roles differ from specification")
         lock_spec = spec
         if roles == set(LEGACY_ROLES):
             lock_spec = {**spec, "profiles": {role: spec["profiles"][role] for role in LEGACY_ROLES}}
-        require(lock["spec_sha256"] == sha(canonical(lock_spec)), "input requirements changed without a new verified snapshot")
-    require(set(lock["bases"]) == {"go", "node", "nginx", "alpine"}, "incomplete input lock")
+        require(lock["schema_version"] == lock_spec["schema_version"] and lock["spec_sha256"] == sha(canonical(lock_spec)), "input requirements changed without a new verified snapshot")
+    require(isinstance(lock["bases"], dict) and set(lock["bases"]) == {"go", "node", "nginx", "alpine"}, "incomplete input lock")
     for key, base in lock["bases"].items():
-        require(set(base) == {"source", "source_index", "ref", "platforms"}, "unknown base lock field")
+        require(isinstance(base, dict) and set(base) == {"source", "source_index", "ref", "platforms"} and isinstance(base["source_index"], str), "unknown base lock field")
         _, expected = pinned_ref(base["source"])
         retained_ref(base["ref"])
         require(sha(base["source_index"].encode()) == expected, "upstream index evidence does not match pinned digest")
         platform_record(base["platforms"])
         for arch in ARCHES:
-            require(set(base["platforms"][f"linux/{arch}"]) == {"digest"} and base["platforms"][f"linux/{arch}"]["digest"] == select_platform(decode(base["source_index"]), arch), "incorrect retained platform identity")
+            require(isinstance(base["platforms"][f"linux/{arch}"], dict) and set(base["platforms"][f"linux/{arch}"]) == {"digest"} and base["platforms"][f"linux/{arch}"]["digest"] == select_platform(decode(base["source_index"]), arch), "incorrect retained platform identity")
         if spec is not None:
             require(base["source"] == spec["bases"][key], "base specification drift")
+    has_overrides = False
     for role, profile in lock["profiles"].items():
         fields = {"base", "roots", "ref", "platforms", "source"} if role == "clamav-builder" else {"base", "roots", "ref", "platforms"}
-        require(set(profile) == fields and profile["base"] == BASES[role], "invalid profile lock")
+        require(isinstance(profile, dict) and set(profile) in (fields, fields | {"platform_overrides"}) and profile["base"] == BASES[role], "invalid profile lock")
         if role == "clamav-builder":
             require(profile["source"] == CLAMAV_SOURCE, "invalid ClamAV source identity")
-        validate_roots(profile["roots"])
+        effective_roots(profile, "amd64")
+        has_overrides |= "platform_overrides" in profile
         retained_ref(profile["ref"])
         platform_record(profile["platforms"])
         if spec is not None:
-            require(profile["roots"] == spec["profiles"][role]["roots"], "root package specification drift")
+            expected = spec["profiles"][role]
+            require(profile["roots"] == expected["roots"] and profile.get("platform_overrides") == expected.get("platform_overrides"), "root package specification drift")
         for arch in ARCHES:
             entry = profile["platforms"][f"linux/{arch}"]
-            require(set(entry) == {"ref", "manifest_sha256", "compressed_apk_bytes", "package_count"}, "invalid profile platform fields")
+            require(isinstance(entry, dict) and set(entry) == {"ref", "manifest_sha256", "compressed_apk_bytes", "package_count"}, "invalid profile platform fields")
             retained_ref(entry["ref"])
             manifest = validate_manifest(read_json(manifests / manifest_name(role, arch)), role, arch)
             require(sha(canonical(manifest)) == entry["manifest_sha256"], "input manifest digest mismatch")
-            require(manifest["roots"] == profile["roots"] and manifest["base_source_digest"] == lock["bases"][BASES[role]]["platforms"][f"linux/{arch}"]["digest"], "manifest source binding mismatch")
+            require(manifest["roots"] == effective_roots(profile, arch) and manifest["base_source_digest"] == lock["bases"][BASES[role]]["platforms"][f"linux/{arch}"]["digest"], "manifest source binding mismatch")
             if role == "clamav-builder":
                 require(manifest["source"] == profile["source"], "manifest source identity mismatch")
             require(manifest["installer_sha256"] == sha(INSTALLER.read_bytes()), "installer changed without capturing and validating new inputs")
             require(type(entry["package_count"]) is int and entry["package_count"] == len(manifest["apks"]) and type(entry["compressed_apk_bytes"]) is int and entry["compressed_apk_bytes"] == sum(x["size"] for x in manifest["apks"]), "snapshot size accounting mismatch")
+    require((lock["schema_version"] == 2) == has_overrides, "lock schema does not match platform overrides")
+    if lock["schema_version"] == 2:
+        embedded = {"schema_version": 2, "registry": lock["registry"],
+                    "bases": {key: base["source"] for key, base in lock["bases"].items()},
+                    "profiles": {role: {key: value for key, value in profile.items() if key not in ("ref", "platforms")}
+                                 for role, profile in lock["profiles"].items()}}
+        validate_spec(embedded)
+        require(lock["spec_sha256"] == sha(canonical(embedded)), "lock specification identity mismatch")
     return lock
 
 
@@ -966,6 +1045,120 @@ def reject_direct_apk_commands(text):
     # Global apk options may precede the subcommand. All package operations
     # belong inside the verified installer, so consumers need no apk executable.
     require(not re.search(r"(?<![A-Za-z0-9_.-])apk(?:\.static)?(?=$|[^A-Za-z0-9_./-])", instructions), "Dockerfile contains a direct APK command outside the offline installer")
+
+
+# Direct installer instructions have one canonical shape, so verifying the
+# complete instruction also rules out extra commands, mounts and shell branches.
+def render_root_instruction(role, profile):
+    roots = {arch: effective_roots(profile, arch) for arch in ARCHES}
+    mount = f"RUN --network=none --mount=from={role}-inputs,source=/inputs,target=/build-inputs"
+    install = f'sh /build-inputs/install.sh {role} "$TARGETARCH" --'
+    if roots["amd64"] == roots["arm64"]:
+        if role == "clamav-builder":
+            return f'{mount} {install} ' + " ".join(roots["amd64"])
+        return f'{mount} \\\n    {install} \\\n' + " \\\n".join(f"      {pin}" for pin in roots["amd64"])
+    branches = []
+    for arch in ARCHES:
+        branches.append(f'      {arch}) set -- ' + " ".join(roots[arch]) + ' ;; \\\n')
+    return (f'{mount} \\\n    case "$TARGETARCH" in \\\n' + "".join(branches)
+            + '      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \\\n'
+            + f'    esac; \\\n    {install} "$@"')
+
+
+def docker_instructions(text):
+    """Return logical instructions with their byte offsets and stage context."""
+    lines = text.splitlines(keepends=True)
+    result = []
+    offset = 0
+    stage = -1
+    index = 0
+    while index < len(lines):
+        start = offset
+        line = lines[index]
+        offset += len(line)
+        index += 1
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = [line]
+        while parts[-1].rstrip("\r\n").rstrip().endswith("\\"):
+            require(index < len(lines), "unterminated Dockerfile instruction")
+            line = lines[index]
+            parts.append(line)
+            offset += len(line)
+            index += 1
+        instruction = "".join(parts).rstrip("\r\n")
+        normalized = re.sub(r"\s+", " ", re.sub(r"\\\r?\n[ \t]*", " ", instruction)).strip()
+        if re.match(r"(?i)^FROM\s", normalized):
+            stage += 1
+        result.append((start, start + len(instruction), stage, normalized))
+    return result
+
+
+def root_roles(image, lock):
+    require(image in ("core", "worker"), "unknown Dockerfile image")
+    require(isinstance(lock, dict) and type(lock.get("schema_version")) is int
+            and lock["schema_version"] in (1, 2) and isinstance(lock.get("profiles"), dict),
+            "invalid input lock root policy")
+    roles = (["cgo-builder", "supercronic-builder", "core-runtime"]
+             if image == "core" else ["cgo-builder", "worker-runtime"])
+    if image == "core" and "clamav-builder" in lock["profiles"]:
+        roles.append("clamav-builder")
+    for role in roles:
+        require(role in lock["profiles"] and isinstance(lock["profiles"][role], dict), f"missing {role} root policy")
+        profile = lock["profiles"][role]
+        require(lock["schema_version"] == 2 or "platform_overrides" not in profile,
+                "schema 1 cannot contain platform overrides")
+        for arch in ARCHES:
+            effective_roots(profile, arch)
+    return roles
+
+
+def root_instruction_spans(text, image, lock):
+    roles = root_roles(image, lock)
+    instructions = docker_instructions(text)
+    found = {}
+    args = {}
+    expected = {docker_instructions(render_root_instruction(role, lock["profiles"][role]))[0][3]: role
+                for role in roles}
+    for start, end, stage, instruction in instructions:
+        if re.match(r"(?i)^ARG TARGETARCH(?:\s|=|$)", instruction):
+            args.setdefault(stage, []).append((start, instruction))
+        if "/build-inputs/install.sh" not in instruction and "target=/build-inputs" not in instruction:
+            continue
+        require(instruction in expected, "Dockerfile has an invalid offline root instruction")
+        role = expected[instruction]
+        require(role not in found and stage >= 0, f"duplicate or misplaced {role} root instruction")
+        found[role] = (start, end, stage)
+    require(set(found) == set(roles), "Dockerfile is missing an offline root instruction")
+    for role, (start, _, stage) in found.items():
+        require(len(args.get(stage, [])) == 1 and args[stage][0][0] < start
+                and re.fullmatch(r"(?i)ARG TARGETARCH", args[stage][0][1]),
+                f"{role} requires one preceding stage ARG TARGETARCH")
+    return found
+
+
+def verify_dockerfile_roots(text, image, lock):
+    root_instruction_spans(text, image, lock)
+    reject_direct_apk_commands(text)
+
+
+def rewrite_dockerfile_roots(text, image, previous, lock):
+    spans = root_instruction_spans(text, image, previous)
+    require(set(spans) == set(root_roles(image, lock)), "candidate changes Dockerfile root roles")
+    for role, (start, end, _) in sorted(spans.items(), key=lambda item: item[1][0], reverse=True):
+        text = text[:start] + render_root_instruction(role, lock["profiles"][role]) + text[end:]
+    verify_dockerfile_roots(text, image, lock)
+    return text
+
+
+def verify_dockerfile(args):
+    lock = read_json(args.lock)
+    verify_dockerfile_roots(args.dockerfile.read_text(), args.image, lock)
+    if args.runtime_arch:
+        require(args.image == "worker", "runtime pins require the Worker Dockerfile")
+        print(*effective_roots(lock["profiles"]["worker-runtime"], args.runtime_arch), sep="\n")
+    else:
+        print("Dockerfile offline root inputs verified")
 
 
 def verify_bundled_consumer(text):
@@ -988,9 +1181,6 @@ def verify_clamav_consumer(text, lock, *, required=False):
         require("clamav-builder" in lock["profiles"], "Dockerfile consumes an unlocked clamav-builder input")
         profile = lock["profiles"]["clamav-builder"]
         require(re.search(r"^FROM " + re.escape(profile["ref"]) + r" AS clamav-builder-inputs$", instructions, re.M), "Dockerfile does not consume locked clamav-builder input")
-        normalized = re.sub(r"\\\s*\n\s*", " ", instructions)
-        replay = 'RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs,target=/build-inputs sh /build-inputs/install.sh clamav-builder "$TARGETARCH" -- ' + " ".join(profile["roots"])
-        require(re.search(r"^" + re.escape(replay) + r"(?:\s|$)", normalized, re.M), "Dockerfile does not replay locked clamav-builder roots offline")
 
 
 def verify_scanner_consumer(text):
@@ -1007,6 +1197,8 @@ def verify(args):
     lock = validate_lock(read_json(lock_path), lock_path.parent / "manifests", load_spec(args.spec))
     if not args.candidate:
         require(WORKER_PROJECTION.read_bytes() == projection_bytes(lock), "Worker embedded inputs differ from the canonical lock projection")
+        require(WORKER_PROJECTION.with_name("production_apk_packages.json").read_bytes() == worker_package_bytes(lock),
+                "Worker package inventory differs from locked platform versions")
         core = (ROOT / "deploy/allinone/Dockerfile").read_text()
         worker = (ROOT / "deploy/worker/Dockerfile").read_text()
         for text, required_bases, required_roles in ((core, ("node", "go", "nginx"), ("cgo-builder", "supercronic-builder", "core-runtime", "worker-runtime")), (worker, ("go", "alpine"), ("cgo-builder", "worker-runtime"))):
@@ -1015,7 +1207,7 @@ def verify(args):
                 require(re.search(r"^FROM " + re.escape(lock["bases"][key]["ref"]) + r"(?:\s|$)", text, re.M), f"Dockerfile does not consume retained {key} base")
             for role in required_roles:
                 require(re.search(r"^FROM " + re.escape(lock["profiles"][role]["ref"]) + r" AS " + re.escape(role + "-inputs") + r"$", text, re.M), f"Dockerfile does not consume locked {role} input")
-            reject_direct_apk_commands(text)
+            verify_dockerfile_roots(text, "core" if text is core else "worker", lock)
         verify_bundled_consumer(core)
         verify_scanner_consumer(core)
     print("Build input lock, full transaction manifests and consumer identities verified")
@@ -1027,16 +1219,15 @@ def adopt(args):
     require((directory / "worker-inputs.json").read_bytes() == projection_bytes(lock), "candidate Worker projection mismatch")
     # Validate all candidate bytes before modifying any consumer file.
     replacements = []
-    for path in (ROOT / "deploy/allinone/Dockerfile", ROOT / "deploy/worker/Dockerfile"):
-        text = path.read_text()
+    previous = read_json(LOCK)
+    for image, path in (("core", ROOT / "deploy/allinone/Dockerfile"), ("worker", ROOT / "deploy/worker/Dockerfile")):
+        text = rewrite_dockerfile_roots(path.read_text(), image, previous, lock)
         for key, base in lock["bases"].items():
             for original in (base["source"],):
                 text = re.sub(r"(?m)^FROM " + re.escape(original) + r"(?=\s|$)", "FROM " + base["ref"], text)
-        if LOCK.exists():
-            previous = read_json(LOCK)
-            for category in ("bases", "profiles"):
-                for key, value in previous[category].items():
-                    text = re.sub(r"(?m)^FROM " + re.escape(value["ref"]) + r"(?=\s|$)", "FROM " + lock[category][key]["ref"], text)
+        for category in ("bases", "profiles"):
+            for key, value in previous[category].items():
+                text = re.sub(r"(?m)^FROM " + re.escape(value["ref"]) + r"(?=\s|$)", "FROM " + lock[category][key]["ref"], text)
         replacements.append((path, text))
     for role in lock["profiles"]:
         for arch in ARCHES:
@@ -1046,9 +1237,10 @@ def adopt(args):
             target.write_bytes(source.read_bytes())
     write_json(LOCK, lock)
     WORKER_PROJECTION.write_bytes(projection_bytes(lock))
+    WORKER_PROJECTION.with_name("production_apk_packages.json").write_bytes(worker_package_bytes(lock))
     for path, text in replacements:
         path.write_text(text)
-    print("Adopted verified input lock and Worker projection; review Dockerfile roots and run the consumer checks")
+    print("Adopted verified input lock, Worker projections and Dockerfile roots; run the consumer checks")
 
 
 def audit(args):
@@ -1101,7 +1293,7 @@ def report(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("capture", "publish-platform", "assemble", "verify", "adopt", "audit", "report", "preflight"):
+    for command in ("capture", "publish-platform", "assemble", "verify", "adopt", "audit", "report", "preflight", "verify-dockerfile"):
         child = commands.add_parser(command)
         if command in ("capture", "audit"):
             child.add_argument("--arch", choices=ARCHES, required=True)
@@ -1111,6 +1303,11 @@ def main():
             child.add_argument("--input-dir", type=Path, required=True)
         if command in ("verify", "audit", "report"):
             child.add_argument("--lock", type=Path, default=LOCK)
+        if command == "verify-dockerfile":
+            child.add_argument("--dockerfile", type=Path, required=True)
+            child.add_argument("--image", choices=("worker", "core"), required=True)
+            child.add_argument("--runtime-arch", choices=ARCHES)
+            child.add_argument("--lock", type=Path, required=True)
         if command in ("verify", "audit", "preflight"):
             child.add_argument("--spec", type=Path, default=SPEC)
         if command in ("preflight", "capture", "assemble"):
@@ -1123,7 +1320,7 @@ def main():
         if command == "report":
             child.add_argument("--output", type=Path)
     args = parser.parse_args()
-    functions = {"capture": capture_inputs, "publish-platform": publish_platform, "assemble": assemble, "verify": verify, "adopt": adopt, "audit": audit, "report": report, "preflight": preflight}
+    functions = {"capture": capture_inputs, "publish-platform": publish_platform, "assemble": assemble, "verify": verify, "adopt": adopt, "audit": audit, "report": report, "preflight": preflight, "verify-dockerfile": verify_dockerfile}
     try:
         functions[args.command](args)
     except (InvalidInput, OSError, KeyError, TypeError, json.JSONDecodeError, subprocess.CalledProcessError) as error:

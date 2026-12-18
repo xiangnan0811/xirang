@@ -11,6 +11,7 @@ on:
       - 'scripts/capture-apk-inputs.sh'
       - 'scripts/install-apk-inputs.sh'
       - 'scripts/test-build-inputs.py'
+      - 'scripts/test-build-input-consumers.py'
       - '.github/workflows/build-inputs.yml'
   workflow_dispatch:
 
@@ -84,7 +85,9 @@ jobs:
           persist-credentials: false
 
       - name: Test input capture and lock policy
-        run: python3 scripts/test-build-inputs.py
+        run: |
+          python3 scripts/test-build-inputs.py
+          python3 scripts/test-build-input-consumers.py
 
       - name: Install registry copy client
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y skopeo

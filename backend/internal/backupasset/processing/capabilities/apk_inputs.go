@@ -18,6 +18,17 @@ const maximumProductionAPKInputsBytes = 4096
 //go:embed production_apk_inputs.json
 var productionAPKInputDocument []byte
 
+//go:embed production_apk_packages.json
+var productionAPKPackageDocument []byte
+
+func productionAPKPackages() []toolchainPackage {
+	var packages []toolchainPackage
+	if err := decodeCanonicalToolchainJSON(bytes.TrimSpace(productionAPKPackageDocument), 1<<20, &packages); err != nil {
+		return nil
+	}
+	return packages
+}
+
 type toolchainAPKInput struct {
 	Role           string `json:"role"`
 	Platform       string `json:"platform"`

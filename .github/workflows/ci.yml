@@ -742,6 +742,7 @@ jobs:
       - name: Test preserved build input policy
         run: |
           python3 scripts/test-build-inputs.py
+          python3 scripts/test-build-input-consumers.py
           python3 scripts/test-watch-build-inputs.py
 
       - name: Verify preserved build input contract

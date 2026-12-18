@@ -837,9 +837,10 @@ func validToolchainIdentifier(value string, maximum int) bool {
 }
 
 type toolchainPackage struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-	Runtime bool   `json:"runtime"`
+	Name             string            `json:"name"`
+	Version          string            `json:"version"`
+	Runtime          bool              `json:"runtime"`
+	PlatformVersions map[string]string `json:"platform_versions,omitempty"`
 }
 
 type toolchainAsset struct {
@@ -886,50 +887,15 @@ type toolchainInspection struct {
 }
 
 // productionToolchainInventory is the single ordered contract shared by Core
-// and Worker. Package revisions mirror the exact versions in deploy/worker/
-// Dockerfile; data/font/codec identities are checked again at Worker startup.
+// and Worker. Package revisions are generated from the retained input lock;
+// data/font/codec identities are checked again at Worker startup.
 func productionToolchainInventory() toolchainInventory {
 	return toolchainInventory{
 		SchemaVersion: productionToolchainSchemaVersion,
 		BuilderBase:   "golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968",
 		RuntimeBase:   "alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40",
 		APKInputs:     productionAPKInputs(),
-		Packages: []toolchainPackage{
-			{Name: "bash", Version: "5.3.3-r1", Runtime: true},
-			{Name: "busybox", Version: "1.37.0-r32"},
-			{Name: "busybox", Version: "1.37.0-r31", Runtime: true},
-			{Name: "busybox-binsh", Version: "1.37.0-r32"},
-			{Name: "busybox-binsh", Version: "1.37.0-r31", Runtime: true},
-			{Name: "clamav", Version: "1.4.4-r0", Runtime: true},
-			{Name: "ffmpeg", Version: "8.0.1-r1", Runtime: true},
-			{Name: "font-noto", Version: "2026.11.01-r0", Runtime: true},
-			{Name: "font-noto-cjk", Version: "0_git20220127-r1", Runtime: true},
-			{Name: "gcc", Version: "15.2.0-r5"},
-			{Name: "gzip", Version: "1.14-r3", Runtime: true},
-			{Name: "libcrypto3", Version: "3.5.10-r0"},
-			{Name: "libcrypto3", Version: "3.5.10-r0", Runtime: true},
-			{Name: "libexpat", Version: "2.11.0-r0", Runtime: true},
-			{Name: "libreoffice", Version: "25.8.1.1-r5", Runtime: true},
-			{Name: "libssl3", Version: "3.5.10-r0"},
-			{Name: "libssl3", Version: "3.5.10-r0", Runtime: true},
-			{Name: "musl", Version: "1.2.6-r3"},
-			{Name: "musl", Version: "1.2.5-r24", Runtime: true},
-			{Name: "musl-dev", Version: "1.2.6-r3"},
-			{Name: "musl-utils", Version: "1.2.6-r3"},
-			{Name: "musl-utils", Version: "1.2.5-r24", Runtime: true},
-			{Name: "poppler-utils", Version: "25.12.0-r0", Runtime: true},
-			{Name: "python3", Version: "3.12.16-r0", Runtime: true},
-			{Name: "ssl_client", Version: "1.37.0-r32"},
-			{Name: "ssl_client", Version: "1.37.0-r31", Runtime: true},
-			{Name: "tesseract-ocr", Version: "5.5.1-r0", Runtime: true},
-			{Name: "tesseract-ocr-data-chi_sim", Version: "5.5.1-r0", Runtime: true},
-			{Name: "tesseract-ocr-data-eng", Version: "5.5.1-r0", Runtime: true},
-			{Name: "vips-tools", Version: "8.17.3-r1", Runtime: true},
-			{Name: "xz", Version: "5.8.5-r0", Runtime: true},
-			{Name: "zlib", Version: "1.4-r0"},
-			{Name: "zlib", Version: "1.4-r0", Runtime: true},
-			{Name: "zstd", Version: "1.6.0-r1", Runtime: true},
-		},
+		Packages:      productionAPKPackages(),
 		Components: []toolchainComponent{
 			{ID: "sandbox", Revision: "sandbox-v2", Packages: []string{"bash"}, Assets: []toolchainAsset{{ID: "sandbox-helper", Path: productionSandboxBinary, Executable: true}}},
 			{ID: "vips", Revision: "vips-8.17.3", Packages: []string{"vips-tools"}, Assets: []toolchainAsset{{ID: "vips", Path: "/usr/bin/vips", Executable: true}}},
@@ -1032,6 +998,14 @@ func cloneToolchainInventory(value toolchainInventory) toolchainInventory {
 	result := value
 	result.APKInputs = append([]toolchainAPKInput(nil), value.APKInputs...)
 	result.Packages = append([]toolchainPackage(nil), value.Packages...)
+	for index := range result.Packages {
+		if value.Packages[index].PlatformVersions != nil {
+			result.Packages[index].PlatformVersions = make(map[string]string, len(value.Packages[index].PlatformVersions))
+			for platform, version := range value.Packages[index].PlatformVersions {
+				result.Packages[index].PlatformVersions[platform] = version
+			}
+		}
+	}
 	result.Components = append([]toolchainComponent(nil), value.Components...)
 	for index := range result.Components {
 		result.Components[index].Assets = append([]toolchainAsset(nil), value.Components[index].Assets...)
@@ -1075,8 +1049,20 @@ func canonicalToolchainInventory(value toolchainInventory) (toolchainInventory, 
 		return toolchainInventory{}, err
 	}
 	result.APKInputs = inputs
-	for index := range result.Packages {
-		if result.Packages[index].Name == "" || result.Packages[index].Version == "" {
+	if len(result.Packages) == 0 {
+		return toolchainInventory{}, ErrInvalidInvocation
+	}
+	for _, packageValue := range result.Packages {
+		if packageValue.Name == "" {
+			return toolchainInventory{}, ErrInvalidInvocation
+		}
+		if packageValue.PlatformVersions == nil {
+			if packageValue.Version == "" {
+				return toolchainInventory{}, ErrInvalidInvocation
+			}
+		} else if packageValue.Version != "" || len(packageValue.PlatformVersions) != 2 ||
+			packageValue.PlatformVersions["linux/amd64"] == "" || packageValue.PlatformVersions["linux/arm64"] == "" ||
+			packageValue.PlatformVersions["linux/amd64"] == packageValue.PlatformVersions["linux/arm64"] {
 			return toolchainInventory{}, ErrInvalidInvocation
 		}
 	}
@@ -1264,11 +1250,27 @@ func runToolchainProbe(ctx context.Context, probe toolchainProbe) string {
 }
 
 func evaluateToolchainPreflight(_ context.Context, inventory toolchainInventory, inspection toolchainInspection) map[string]bool {
+	componentPackages := make(map[string]bool)
+	for _, component := range inventory.Components {
+		for _, name := range component.Packages {
+			componentPackages[name] = true
+		}
+	}
+	sharedReady := true
+	for _, packageValue := range inventory.Packages {
+		if packageValue.Runtime && packageValue.PlatformVersions != nil && !componentPackages[packageValue.Name] {
+			version := packageValue.versionForPlatform(runtime.GOOS + "/" + runtime.GOARCH)
+			if version == "" || inspection.Packages[packageValue.Name] != version {
+				sharedReady = false
+			}
+		}
+	}
 	componentReady := make(map[string]bool, len(inventory.Components))
 	for _, component := range inventory.Components {
 		ready := true
 		for _, packageName := range component.Packages {
-			if inspection.Packages[packageName] != packageVersion(inventory, packageName) {
+			version := packageVersion(inventory, packageName)
+			if version == "" || inspection.Packages[packageName] != version {
 				ready = false
 			}
 		}
@@ -1289,7 +1291,7 @@ func evaluateToolchainPreflight(_ context.Context, inventory toolchainInventory,
 	}
 	result := make(map[string]bool, len(inventory.Profiles))
 	for _, profile := range inventory.Profiles {
-		ready := true
+		ready := sharedReady
 		for _, component := range profile.Components {
 			if !componentReady[component] {
 				ready = false
@@ -1309,10 +1311,17 @@ func probeOutputContainsIdentity(output, identity string) bool {
 	return false
 }
 
+func (packageValue toolchainPackage) versionForPlatform(platform string) string {
+	if packageValue.PlatformVersions != nil {
+		return packageValue.PlatformVersions[platform]
+	}
+	return packageValue.Version
+}
+
 func packageVersion(inventory toolchainInventory, name string) string {
 	for _, packageValue := range inventory.Packages {
 		if packageValue.Runtime && packageValue.Name == name {
-			return packageValue.Version
+			return packageValue.versionForPlatform(runtime.GOOS + "/" + runtime.GOARCH)
 		}
 	}
 	return ""

@@ -2,6 +2,7 @@
 """Compare a read-only watch-apk recipe against current Alpine APK indexes."""
 import base64
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -22,6 +23,10 @@ LIMIT = 1024 * 1024
 SHA = re.compile(r'[a-f0-9]{40}\Z')
 PIN = re.compile(r'[A-Za-z0-9][A-Za-z0-9+_.-]*=[A-Za-z0-9][A-Za-z0-9+_.~-]*\Z')
 MISSING = re.compile(r'(amd64|arm64) ([A-Za-z0-9-]+) (v[0-9]+\.[0-9]+) ([^ :]+): available versions: (.*)\Z')
+
+module_spec = importlib.util.spec_from_file_location('build_inputs', Path(__file__).with_name('build-inputs.py'))
+bi = importlib.util.module_from_spec(module_spec)
+module_spec.loader.exec_module(bi)
 
 
 class MonitorError(Exception):
@@ -162,15 +167,18 @@ def pin_rows(spec, updates):
     rows = []
     for role, profile in sorted(spec['profiles'].items()):
         require(isinstance(role, str) and re.fullmatch(r'[A-Za-z0-9-]+', role) and isinstance(profile, dict) and isinstance(profile.get('roots'), list), 'invalid candidate profile')
-        extra = (updates or {}).get(role, [])
-        require(isinstance(extra, list), 'invalid refresh selection')
-        for pin in profile['roots']:
-            require(isinstance(pin, str) and PIN.fullmatch(pin), 'invalid candidate pin')
-            rows.append((role, pin))
-        for pin in extra:
-            if not isinstance(pin, str) or not PIN.fullmatch(pin):
-                raise MonitorError('Invalid refresh selection', 'Check refresh.json for invalid additional pins.')
-            rows.append((role, pin))
+        for arch in ('amd64', 'arm64'):
+            try:
+                roots = bi.effective_roots(profile, arch)
+            except (bi.InvalidInput, KeyError, TypeError):
+                raise MonitorError('invalid candidate profile') from None
+            try:
+                extra = bi.extra_pins((updates or {}).get(role, []), arch)
+            except (bi.InvalidInput, KeyError, TypeError):
+                raise MonitorError('Invalid refresh selection', 'Check refresh.json for invalid additional pins.') from None
+            for pin in roots + extra:
+                require(isinstance(pin, str) and PIN.fullmatch(pin), 'invalid candidate pin')
+                rows.append((arch, role, pin))
     require(updates is None or set(updates) <= set(spec['profiles']), 'invalid refresh role')
     return rows
 
@@ -185,7 +193,7 @@ def preflight_error(stderr):
     if refresh:
         return MonitorError('Invalid refresh selection',
                             'Check refresh.json for ' + refresh.group(2) + ': ' + refresh.group(1) + '.')
-    unknown = re.match(r'build-inputs: additional pin names unknown package ([A-Za-z0-9-]{1,64}): ([A-Za-z0-9+_.-]{1,128})(?:\n|$)', stderr)
+    unknown = re.match(r'build-inputs: additional pin names unknown package ([A-Za-z0-9-]{1,64}(?: amd64| arm64)?): ([A-Za-z0-9+_.-]{1,128})(?:\n|$)', stderr)
     if unknown:
         return MonitorError('Invalid refresh selection',
                             'Check refresh.json: ' + unknown.group(2) + ' is absent from the retained ' + unknown.group(1) + ' inventory.')
@@ -197,7 +205,13 @@ def preflight_error(stderr):
 def notification_status(status):
     if status is None or status.get('kind') == 'error':
         return status
-    return {'kind': status.get('kind'), 'recipe': status.get('recipe'),
+    recipe = status.get('recipe')
+    if recipe is not None:
+        # State artifacts written before platform-specific pins had no arch field.
+        recipe = sorted({(arch, row.get('role'), row.get('pin'))
+                         for row in recipe
+                         for arch in ([row['arch']] if 'arch' in row else ('amd64', 'arm64'))})
+    return {'kind': status.get('kind'), 'recipe': recipe,
             'missing': [{key: row.get(key) for key in ('arch', 'role', 'pin')}
                         for row in status.get('missing', [])]}
 
@@ -226,10 +240,10 @@ def check_candidate(spec_data, updates_data, baseline, run=subprocess.run):
             match = MISSING.fullmatch(line)
             require(match is not None, 'invalid preflight result')
             arch, role, branch, pin, versions = match.groups()
-            require((role, pin) in rows, 'unexpected missing pin')
+            require((arch, role, pin) in rows, 'unexpected missing pin')
             missing[(arch, role, pin)] = {'branch': branch, 'versions': sorted(versions.split(', ')) if versions != '(none)' else []}
         require(bool(missing), 'invalid preflight result')
-    recipe = [{'role': role, 'pin': pin} for role, pin in sorted(set(rows))]
+    recipe = [{'arch': arch, 'role': role, 'pin': pin} for arch, role, pin in sorted(set(rows))]
     absent = [{'arch': arch, 'role': role, 'pin': pin, **detail} for (arch, role, pin), detail in sorted(missing.items())]
     return {'kind': 'missing' if missing else 'available', 'recipe': recipe, 'missing': absent}
 
@@ -249,7 +263,7 @@ def render(status, sha, detail=None):
         lines.append('')
     if status.get('recipe'):
         lines += ['Requested pins:', '']
-        lines += ['- ' + row['role'] + ': `' + row['pin'] + '`' for row in status['recipe']]
+        lines += ['- ' + row['arch'] + ' ' + row['role'] + ': `' + row['pin'] + '`' for row in status['recipe']]
     return '\n'.join(lines) + '\n'
 
 

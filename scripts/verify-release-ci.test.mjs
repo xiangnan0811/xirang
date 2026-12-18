@@ -206,6 +206,7 @@ test('invalid wait bounds are rejected before querying CI', async () => {
 
 const sourceRoot = fileURLToPath(new URL('../', import.meta.url));
 const workerProjection = 'backend/internal/backupasset/processing/capabilities/production_apk_inputs.json';
+const workerPackages = 'backend/internal/backupasset/processing/capabilities/production_apk_packages.json';
 
 function publishInputGate() {
   const workflow = readFileSync(join(sourceRoot, '.github/workflows/publish-images.yml'), 'utf8');
@@ -227,7 +228,7 @@ function inputSourceFixture(t, adopted = false) {
     // Exercise the real verifier and committed lock, without registry/network access.
     for (const relative of ['scripts/build-inputs.py', 'scripts/capture-apk-inputs.sh',
       'scripts/install-apk-inputs.sh', 'scripts/install-bundled-worker-inputs.sh',
-      'scripts/test-build-inputs.py', 'deploy/build-inputs', workerProjection,
+      'scripts/test-build-inputs.py', 'deploy/build-inputs', workerProjection, workerPackages,
       'deploy/allinone/Dockerfile', 'deploy/worker/Dockerfile']) {
       const target = join(root, relative);
       mkdirSync(dirname(target), { recursive: true });
@@ -284,6 +285,7 @@ for (const [name, relative] of [
   ['bundled Worker installer', 'scripts/install-bundled-worker-inputs.sh'],
   ['platform manifests', 'deploy/build-inputs/manifests'],
   ['Worker projection', workerProjection],
+  ['Worker packages', workerPackages],
 ]) {
   test(`adopted source with missing ${name} fails closed`, t => {
     const root = inputSourceFixture(t, true);
@@ -295,7 +297,7 @@ for (const [name, relative] of [
 }
 
 for (const relative of ['scripts/build-inputs.py', 'scripts/capture-apk-inputs.sh',
-  'scripts/install-apk-inputs.sh', 'scripts/test-build-inputs.py', workerProjection]) {
+  'scripts/install-apk-inputs.sh', 'scripts/test-build-inputs.py', workerProjection, workerPackages]) {
   test(`an isolated ${relative} is not classified as legacy`, t => {
     const root = inputSourceFixture(t);
     const target = join(root, relative);

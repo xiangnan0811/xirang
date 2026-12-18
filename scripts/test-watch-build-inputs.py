@@ -146,6 +146,83 @@ class MonitorTests(unittest.TestCase):
         _, output = self.execute(FakeAPI(self.candidate, updates=updates, previous=status), self.process(changed_arch, 1))
         self.assertIn('::warning::', output)
 
+    def test_platform_roots_track_swapped_versions_and_old_state(self):
+        self.execute(FakeAPI(self.candidate), self.process())
+        legacy = self.state()
+        legacy['recipe'] = [{'role': 'worker-runtime', 'pin': 'curl=1-r0'}]
+        _, output = self.execute(FakeAPI(self.candidate, previous=legacy), self.process())
+        self.assertNotIn('::notice::', output)
+        message = 'build-inputs: unavailable APK pins:\narm64 worker-runtime v3.23 curl=1-r0: available versions: (none)\n'
+        self.execute(FakeAPI(self.candidate), self.process(message, 1))
+        legacy_missing = self.state()
+        legacy_missing['recipe'] = [{'role': 'worker-runtime', 'pin': 'curl=1-r0'}]
+        _, output = self.execute(FakeAPI(self.candidate, previous=legacy_missing), self.process(message, 1))
+        self.assertNotIn('::warning::', output)
+
+        profile = {'roots': ['curl=1-r0'], 'platform_overrides': {'linux/arm64': {'curl': '2-r0'}}}
+        candidate = json.dumps({**self.spec, 'schema_version': 2, 'profiles': {'worker-runtime': profile}}).encode()
+        self.execute(FakeAPI(candidate), self.process())
+        status = self.state()
+        self.assertEqual(status['recipe'], [
+            {'arch': 'amd64', 'role': 'worker-runtime', 'pin': 'curl=1-r0'},
+            {'arch': 'arm64', 'role': 'worker-runtime', 'pin': 'curl=2-r0'},
+        ])
+        summary = (self.root / 'summary').read_text()
+        self.assertIn('amd64 worker-runtime: `curl=1-r0`', summary)
+        self.assertIn('arm64 worker-runtime: `curl=2-r0`', summary)
+        swapped = {'roots': ['curl=2-r0'], 'platform_overrides': {'linux/arm64': {'curl': '1-r0'}}}
+        swapped_candidate = json.dumps({**self.spec, 'schema_version': 2, 'profiles': {'worker-runtime': swapped}}).encode()
+        _, output = self.execute(FakeAPI(swapped_candidate, previous=status), self.process())
+        self.assertIn('::notice::', output)
+
+    def test_missing_diagnostic_must_match_its_architecture(self):
+        profile = {'roots': ['curl=1-r0'], 'platform_overrides': {'linux/arm64': {'curl': '2-r0'}}}
+        candidate = json.dumps({**self.spec, 'schema_version': 2, 'profiles': {'worker-runtime': profile}}).encode()
+        message = 'build-inputs: unavailable APK pins:\namd64 worker-runtime v3.23 curl=2-r0: available versions: (none)\n'
+        self.execute(FakeAPI(candidate), self.process(message, 1))
+        self.assertEqual(self.state()['kind'], 'error')
+        self.assertEqual(self.state()['reason'], 'unexpected missing pin')
+        self.execute(FakeAPI(candidate), self.process(message.replace('amd64', 'arm64'), 1))
+        self.assertEqual(self.state()['kind'], 'missing')
+        self.assertEqual(self.state()['missing'][0]['arch'], 'arm64')
+
+    def test_platform_refresh_pins_are_isolated(self):
+        updates = json.dumps({'worker-runtime': {
+            'common': ['common=1-r0'],
+            'linux/amd64': ['sqlite-libs=3-r1'],
+            'linux/arm64': ['sqlite-libs=4-r1'],
+        }}).encode()
+        message = 'build-inputs: unavailable APK pins:\narm64 worker-runtime v3.23 sqlite-libs=3-r1: available versions: (none)\n'
+        self.execute(FakeAPI(self.candidate, updates=updates), self.process(message, 1))
+        self.assertEqual(self.state()['reason'], 'unexpected missing pin')
+        self.execute(FakeAPI(self.candidate, updates=updates), self.process(message.replace('3-r1', '4-r1'), 1))
+        status = self.state()
+        self.assertEqual(status['kind'], 'missing')
+        recipe = {(row['arch'], row['pin']) for row in status['recipe']}
+        self.assertIn(('amd64', 'common=1-r0'), recipe)
+        self.assertIn(('arm64', 'common=1-r0'), recipe)
+        self.assertIn(('amd64', 'sqlite-libs=3-r1'), recipe)
+        self.assertIn(('arm64', 'sqlite-libs=4-r1'), recipe)
+        self.assertNotIn(('arm64', 'sqlite-libs=3-r1'), recipe)
+        self.assertNotIn(('amd64', 'sqlite-libs=4-r1'), recipe)
+        changed = json.dumps({'worker-runtime': {
+            'common': ['common=1-r0'],
+            'linux/amd64': ['sqlite-libs=4-r1'],
+            'linux/arm64': ['sqlite-libs=3-r1'],
+        }}).encode()
+        _, output = self.execute(FakeAPI(self.candidate, updates=changed, previous=status), self.process(message, 1))
+        self.assertIn('::warning::', output)
+        self.execute(FakeAPI(self.candidate, updates=updates), self.process())
+        available = self.state()
+        _, output = self.execute(FakeAPI(self.candidate, updates=changed, previous=available), self.process())
+        self.assertIn('::notice::', output)
+
+    def test_invalid_refresh_selector_fails_before_preflight(self):
+        updates = json.dumps({'worker-runtime': {'linux/arm64': ['sqlite-libs=3-r1'], 'other': []}}).encode()
+        calls, _ = self.execute(FakeAPI(self.candidate, updates=updates), self.process())
+        self.assertEqual(calls, [])
+        self.assertEqual(self.state()['reason'], 'Invalid refresh selection')
+
     def test_changed_bases_never_call_preflight(self):
         candidate = dict(self.spec, bases={'alpine': 'different'})
         calls, output = self.execute(FakeAPI(json.dumps(candidate).encode()), self.process())
@@ -194,6 +271,12 @@ class MonitorTests(unittest.TestCase):
         self.execute(FakeAPI(self.candidate, updates=b'{}'), self.process(refresh, 1))
         self.assertIn('Check refresh.json for worker-runtime', (self.root / 'summary').read_text())
         self.assertEqual(self.state()['reason'], 'Invalid refresh selection')
+
+    def test_missing_native_transitive_package_identifies_target(self):
+        message = 'build-inputs: additional pin names unknown package worker-runtime arm64: libfoo\n'
+        self.execute(FakeAPI(self.candidate, updates=b'{}'), self.process(message, 1))
+        self.assertIn('libfoo is absent from the retained worker-runtime arm64 inventory',
+                      (self.root / 'summary').read_text())
 
     def test_previous_state_failure_does_not_save_or_announce(self):
         api = FakeAPI(self.candidate, previous={'kind': 'available'})

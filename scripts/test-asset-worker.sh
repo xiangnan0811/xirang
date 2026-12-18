@@ -7,6 +7,7 @@ ENTRYPOINT=${WORKER_ENTRYPOINT_PATH:-"$ROOT_DIR/deploy/worker/entrypoint.sh"}
 SECCOMP=${WORKER_SECCOMP_PATH:-"$ROOT_DIR/deploy/worker/seccomp.json"}
 WORKFLOW=${CI_WORKFLOW_PATH:-"$ROOT_DIR/.github/workflows/ci.yml"}
 BUILD_INPUTS_LOCK=${BUILD_INPUTS_LOCK_PATH:-"$ROOT_DIR/deploy/build-inputs/lock.json"}
+BUILD_INPUTS_TOOL="$ROOT_DIR/scripts/build-inputs.py"
 DOCKER=${ASSET_WORKER_DOCKER:-docker}
 IMAGE=${ASSET_WORKER_IMAGE:-}
 EXPECTED_ARCH=${EXPECTED_WORKER_ARCH:-}
@@ -78,7 +79,7 @@ validate_runtime_closure() {
   ' "$manifest" >/dev/null || fail "runtime closure artifact is invalid: $platform"
 }
 
-for path in "$DOCKERFILE" "$ENTRYPOINT" "$SECCOMP" "$WORKFLOW" "$BUILD_INPUTS_LOCK"; do
+for path in "$DOCKERFILE" "$ENTRYPOINT" "$SECCOMP" "$WORKFLOW" "$BUILD_INPUTS_LOCK" "$BUILD_INPUTS_TOOL"; do
   [[ -f "$path" ]] || fail "required contract file not found: $path"
 done
 command -v jq >/dev/null 2>&1 || fail "jq is required"
@@ -105,48 +106,17 @@ grep -Fqx -- "FROM $(locked_ref bases go) AS worker-builder" "$DOCKERFILE" ||
 grep -Fqx -- "FROM $(locked_ref bases alpine)" "$DOCKERFILE" ||
   fail "runtime base does not match the retained digest in the input lock"
 
-check_offline_apk_profile() {
-  local role=$1
-  local expected_roots
-  local actual_roots
+for role in cgo-builder worker-runtime; do
   grep -Fqx -- "FROM $(locked_ref profiles "$role") AS $role-inputs" "$DOCKERFILE" ||
     fail "APK archive does not match the retained digest: $role"
-  expected_roots=$(jq -er --arg role "$role" '
-    .profiles[$role].roots |
-    select(type == "array" and length > 0 and
-      all(.[]; type == "string" and test("^[A-Za-z0-9][A-Za-z0-9+_.-]*=[^[:space:]=]+$"))) |
-    .[]
-  ' "$BUILD_INPUTS_LOCK") || fail "invalid exact package roots: $role"
-  actual_roots=$(awk -v role="$role" '
-    $0 == "RUN --network=none --mount=from=" role "-inputs,source=/inputs,target=/build-inputs \\" {
-      blocks++
-      state = 1
-      next
-    }
-    state == 1 {
-      if ($0 != "    sh /build-inputs/install.sh " role " \"$TARGETARCH\" -- \\") invalid = 1
-      state = 2
-      next
-    }
-    state == 2 {
-      line = $0
-      sub(/[[:space:]]+\\$/, "", line)
-      sub(/^[[:space:]]+/, "", line)
-      sub(/[[:space:]]+$/, "", line)
-      if (line !~ /^[A-Za-z0-9][A-Za-z0-9+_.-]*=[^[:space:]=]+$/) invalid = 1
-      print line
-      if ($0 !~ /\\$/) {
-        state = 0
-        completed++
-      }
-    }
-    END { exit invalid || blocks != 1 || completed != 1 || state != 0 ? 1 : 0 }
-  ' "$DOCKERFILE") || fail "APK installation is not a single closed offline transaction: $role"
-  [[ "$actual_roots" == "$expected_roots" ]] || fail "APK roots differ from the preserved transaction: $role"
-}
-
-check_offline_apk_profile cgo-builder
-check_offline_apk_profile worker-runtime
+done
+verify_args=(verify-dockerfile --dockerfile "$DOCKERFILE" --image worker --lock "$BUILD_INPUTS_LOCK")
+if [[ "${ASSET_WORKER_STATIC_ONLY:-0}" != 1 ]]; then
+  [[ "$EXPECTED_ARCH" == "amd64" || "$EXPECTED_ARCH" == "arm64" ]] || fail "EXPECTED_WORKER_ARCH must be amd64 or arm64"
+  verify_args+=(--runtime-arch "$EXPECTED_ARCH")
+fi
+runtime_roots=$(python3 "$BUILD_INPUTS_TOOL" "${verify_args[@]}") ||
+  fail "Worker Dockerfile does not match locked offline APK inputs"
 awk '
   /^FROM / { target_arch = 0 }
   /^ARG TARGETARCH$/ { target_arch = 1 }
@@ -279,7 +249,8 @@ if [[ "${ASSET_WORKER_STATIC_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
 [[ -n "$IMAGE" ]] || fail "ASSET_WORKER_IMAGE is required for runtime smoke"
-[[ "$EXPECTED_ARCH" == "amd64" || "$EXPECTED_ARCH" == "arm64" ]] || fail "EXPECTED_WORKER_ARCH must be amd64 or arm64"
+[[ -n "$runtime_roots" ]] || fail "missing Worker runtime package roots"
+mapfile -t runtime_packages <<<"$runtime_roots"
 case "$EXPECTED_ARCH" in
   amd64)
     validate_runtime_closure "$AMD64_RUNTIME_CLOSURE" linux/amd64
@@ -708,31 +679,7 @@ container_id=$("$DOCKER" create \
 	        exec /usr/local/bin/asset-tool-sandbox --executable-id="$run_executable" --arg-profile="$run_profile" "$@"
 	      )
 	    }
-	    for package in \
-      bash=5.3.3-r1 \
-      busybox=1.37.0-r31 \
-      busybox-binsh=1.37.0-r31 \
-      clamav=1.4.4-r0 \
-      ffmpeg=8.0.1-r1 \
-      font-noto=2026.11.01-r0 \
-      font-noto-cjk=0_git20220127-r1 \
-      libcrypto3=3.5.10-r0 \
-      libexpat=2.11.0-r0 \
-      libreoffice=25.8.1.1-r5 \
-      libssl3=3.5.10-r0 \
-      musl=1.2.5-r24 \
-      musl-utils=1.2.5-r24 \
-      poppler-utils=25.12.0-r0 \
-      python3=3.12.16-r0 \
-      ssl_client=1.37.0-r31 \
-      tesseract-ocr=5.5.1-r0 \
-      tesseract-ocr-data-chi_sim=5.5.1-r0 \
-      tesseract-ocr-data-eng=5.5.1-r0 \
-      vips-tools=8.17.3-r1 \
-      gzip=1.14-r3 \
-      xz=5.8.5-r0 \
-      zlib=1.4-r0 \
-      zstd=1.6.0-r1; do
+	    for package in "$@"; do
       apk info -e "$package" >/dev/null
     done
     for executable in \
@@ -1003,7 +950,7 @@ EOF
 	    # ASSET_TOOL_SMOKE_INVOCATIONS_END
 	    cmp "$job/archive.tar" "$job/zstd.tar"
 	  cat "$media_probe_stdout"
-	  ')
+	  ' worker-smoke "${runtime_packages[@]}")
 
 rm -f -- "$IMAGE_RUNTIME_CLOSURE"
 "$DOCKER" cp "$container_id:/usr/local/share/xirang/runtime-closure.v1.json" "$IMAGE_RUNTIME_CLOSURE"

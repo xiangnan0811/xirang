@@ -62,3 +62,10 @@ apk --no-network --no-cache --repositories-file /dev/null add "$@"
 sh "$core/install.sh" --inventory >"$tmp/installed.unsorted"
 sort "$tmp/installed.unsorted" >"$tmp/installed.tsv"
 cmp -s "$tmp/installed.tsv" "$tmp/expected.tsv" || fail 'combined installed package inventory mismatch'
+# A root supplied by the standalone Worker base has no archived APK to
+# install over Core. It must still be present at the exact native version.
+awk -F '\t' '
+    FILENAME==ARGV[1] { installed[$1 "=" $2]=1; next }
+    { if (!($0 in installed)) { print "missing Worker root: " $0 > "/dev/stderr"; exit 1 } roots++ }
+    END { if (!roots) exit 1 }
+' "$tmp/installed.tsv" "$worker/roots.txt" || fail 'combined inventory does not satisfy Worker roots'
