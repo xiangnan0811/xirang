@@ -115,12 +115,25 @@ def source_fixture(profile, *, browser_count=87, workflow=b'fixture workflow\n')
     jobs = []
     logs = {}
     for index, name in enumerate(sorted(steps), 1):
+        job_steps = [{'name': step_name, 'status': 'completed', 'conclusion': conclusion,
+                      'completed_at': '2026-01-01T00:01:00Z'} for step_name, conclusion in steps[name].items()]
+        if source.workflow_has_image_security(workflow):
+            scan = ('Scan local Core image' if name.startswith('Docker Build (') else
+                    'Scan local Worker image' if name.startswith('Asset Worker Build & Scan (') else None)
+            if scan:
+                position = next(i for i, step in enumerate(job_steps) if step['name'] == scan) + 1
+                job_steps[position:position] = [
+                    {'name': step_name, 'status': 'completed', 'conclusion': conclusion,
+                     'completed_at': '2026-01-01T00:01:00Z'}
+                    for step_name, conclusion in (('Evaluate image security', 'success'),
+                                                  ('Record image security evidence', 'success'),
+                                                  ('Confirm strict image security', 'success'),
+                                                  ('Report upstream pending', 'skipped'))]
         jobs.append({'id': 1000 + index, 'name': name, 'run_id': 123, 'run_attempt': 1, 'head_sha': head,
                      'status': 'completed', 'conclusion': 'success', 'started_at': '2026-01-01T00:00:00Z',
                      'completed_at': '2026-01-01T00:10:00Z',
                      'check_run_url': f'https://api.github.com/repos/{repo}/check-runs/{4000 + index}',
-                     'steps': [{'name': name, 'status': 'completed', 'conclusion': conclusion,
-                                'completed_at': '2026-01-01T00:01:00Z'} for name, conclusion in steps[name].items()]})
+                     'steps': job_steps})
         logs[f'{index}_{name}.txt'] = ('[command]git log -1 --format=%H\n2026-01-01 ' + head + '\n').encode()
     record = {'schema_version': 1, 'repository': repo, 'repository_id': repo_id,
               'workflow_path': '.github/workflows/ci.yml', 'workflow_sha': head, 'run_id': 123,
@@ -806,6 +819,11 @@ raise SystemExit(cli.main(sys.argv[2:]))
                                               if item['job'] == f'Docker Build ({arch})')
                                 self.assertIn('Require shared scanner definition input', docker['steps'])
                                 self.assertIn('Smoke test bundled scanner', docker['steps'])
+                                if source.workflow_has_image_security(workflow):
+                                    worker = next(item for item in verification['architecture']
+                                                  if item['job'] == f'Asset Worker Build & Scan ({arch})')
+                                    self.assertEqual(docker['image_security'], 'strict')
+                                    self.assertEqual(worker['image_security'], 'strict')
                             observation = target / summary['observation']
                             jobs_path = observation / 'jobs.json'
                             original_jobs = jobs_path.read_bytes()
@@ -832,6 +850,40 @@ raise SystemExit(cli.main(sys.argv[2:]))
                                             jobs_path.write_bytes(context.canonical(pages))
                                             with self.assertRaises(RuntimeError):
                                                 source.verify_source(candidate_request, target, observation, verifier)
+                                if source.workflow_has_image_security(workflow):
+                                    security_names = ('Evaluate image security', 'Record image security evidence',
+                                                      'Confirm strict image security', 'Report upstream pending')
+                                    for job_name in (f'{kind} ({arch})' for arch in ('amd64', 'arm64')
+                                                     for kind in ('Docker Build', 'Asset Worker Build & Scan')):
+                                        for step_name in security_names:
+                                            for outcome in ('missing', 'duplicate', 'failure', 'in_progress'):
+                                                with self.subTest(job=job_name, step=step_name, outcome=outcome):
+                                                    pages = json.loads(original_jobs)
+                                                    job = next(job for page in pages for job in page['jobs']
+                                                               if job['name'] == job_name)
+                                                    step = next(step for step in job['steps'] if step['name'] == step_name)
+                                                    if outcome == 'missing':
+                                                        job['steps'].remove(step)
+                                                    elif outcome == 'duplicate':
+                                                        job['steps'].append(dict(step))
+                                                    elif outcome == 'in_progress':
+                                                        step.update(status='in_progress', conclusion=None)
+                                                    else:
+                                                        step['conclusion'] = 'failure'
+                                                    jobs_path.write_bytes(context.canonical(pages))
+                                                    with self.assertRaises(RuntimeError):
+                                                        source.verify_source(candidate_request, target, observation, verifier)
+                                    pages = json.loads(original_jobs)
+                                    job = next(job for page in pages for job in page['jobs']
+                                               if job['name'] == 'Docker Build (amd64)')
+                                    next(step for step in job['steps'] if step['name'] ==
+                                         'Confirm strict image security')['conclusion'] = 'skipped'
+                                    next(step for step in job['steps'] if step['name'] ==
+                                         'Report upstream pending')['conclusion'] = 'success'
+                                    jobs_path.write_bytes(context.canonical(pages))
+                                    replayed = source.verify_source(candidate_request, target, observation, verifier)
+                                    decision = next(item for item in replayed['architecture'] if item['job'] == job['name'])
+                                    self.assertEqual(decision['image_security'], 'development_pending')
                             finally:
                                 jobs_path.write_bytes(original_jobs)
                         else:
@@ -3940,6 +3992,128 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
                 client.artifact_stream(7)
         self.assertEqual(cli.error_details(raised.exception)[0], 3)
         self.assertNotIn('private', cli.error_details(raised.exception)[1])
+
+
+class ImageSecurityEvidenceTests(unittest.TestCase):
+    workflow = (b'jobs:\n'
+                b'  docker-build:\n'
+                b'      - name: Scan local Core image\n'
+                b'      - name: Evaluate image security\n'
+                b'      - name: Record image security evidence\n'
+                b'      - name: Confirm strict image security\n'
+                b'      - name: Report upstream pending\n'
+                b'  asset-worker:\n'
+                b'      - name: Scan local Worker image\n'
+                b'      - name: Evaluate image security\n'
+                b'      - name: Record image security evidence\n'
+                b'      - name: Confirm strict image security\n'
+                b'      - name: Report upstream pending\n')
+
+    def jobs(self, security=True):
+        jobs = {}
+        for arch in ('amd64', 'arm64'):
+            for kind, names in (
+                ('Docker Build', ['Run asset-content Nginx live gateway probe', 'Build Docker image',
+                                  'Inspect local Core image', 'Scan local Core image', 'Run core-only Compose smoke']),
+                ('Asset Worker Runtime Closure', ['Build native Worker closure image',
+                                                 'Extract and validate native runtime closure',
+                                                 'Upload native runtime closure']),
+                ('Asset Worker Build & Scan', ['Download amd64 runtime closure', 'Download arm64 runtime closure',
+                                               'Run malicious fixture and sandbox unit tests', 'Build local Worker image',
+                                               'Inspect and smoke native Worker image', 'Scan local Worker image',
+                                               'Build local Core image for Worker profile smoke',
+                                               'Run complete Worker Compose profile smoke'])):
+                job_name = f'{kind} ({arch})'
+                steps = [{'name': name, 'status': 'completed',
+                          'conclusion': 'skipped' if arch == 'arm64' and name in (
+                              'Build local Core image for Worker profile smoke',
+                              'Run complete Worker Compose profile smoke') else 'success'} for name in names]
+                if security and kind != 'Asset Worker Runtime Closure':
+                    index = next(i for i, step in enumerate(steps) if step['name'].startswith('Scan local ')) + 1
+                    steps[index:index] = [{'name': name, 'status': 'completed', 'conclusion': conclusion}
+                                          for name, conclusion in (
+                                              ('Evaluate image security', 'success'),
+                                              ('Record image security evidence', 'success'),
+                                              ('Confirm strict image security', 'success'),
+                                              ('Report upstream pending', 'skipped'))]
+                jobs[job_name] = {'id': len(jobs) + 1, 'name': job_name, 'steps': steps}
+        return jobs
+
+    def test_strict_and_legacy_architecture(self):
+        result = source.check_architecture(self.jobs(), self.workflow)
+        images = [item for item in result if 'image_security' in item]
+        self.assertEqual(len(images), 4)
+        self.assertEqual({item['image_security'] for item in images}, {'strict'})
+        legacy = source.check_architecture(self.jobs(security=False), b'jobs:\n')
+        self.assertTrue(all('image_security' not in item for item in legacy))
+        with self.assertRaises(RuntimeError):
+            source.check_architecture(self.jobs(security=False), self.workflow)
+
+    def test_workflow_partial_security_is_not_legacy(self):
+        for name in (b'Evaluate image security', b'Record image security evidence',
+                     b'Confirm strict image security', b'Report upstream pending'):
+            for invalid in (self.workflow.replace(name, b'Unrelated step', 1),
+                            self.workflow + b'      - name: ' + name + b'\n'):
+                with self.subTest(name=name), self.assertRaises(RuntimeError):
+                    source.check_architecture(self.jobs(), invalid)
+        with self.assertRaises(RuntimeError):
+            source.check_architecture(self.jobs(security=False), b'jobs:\n  test:\n    run: python3 scripts/image-security.py\n')
+
+    def test_pending_is_limited_to_development_source_identity(self):
+        jobs = self.jobs()
+        job = jobs['Docker Build (amd64)']
+        next(step for step in job['steps'] if step['name'] == 'Confirm strict image security')['conclusion'] = 'skipped'
+        next(step for step in job['steps'] if step['name'] == 'Report upstream pending')['conclusion'] = 'success'
+        cases = (
+            ({'source': {'event': 'push', 'branch': 'main'}, 'pr': None}, True),
+            ({'source': {'event': 'push', 'branch': 'other'}, 'pr': None}, False),
+            ({'source': {'event': 'pull_request', 'branch': 'feature'},
+              'pr': {'head_ref': 'feature', 'base_ref': 'main'}}, True),
+            ({'source': {'event': 'pull_request', 'branch': 'feature'},
+              'pr': {'head_ref': 'feature', 'base_ref': 'other'}}, False),
+            ({'source': {'event': 'pull_request', 'branch': 'release-please--branches--main'},
+              'pr': {'head_ref': 'release-please--branches--main', 'base_ref': 'main'}}, False),
+            ({'source': {'event': 'pull_request', 'branch': 'feature'},
+              'pr': {'head_ref': 'release-please--branches--main', 'base_ref': 'main'}}, False),
+        )
+        for candidate, allowed in cases:
+            with self.subTest(source=candidate):
+                development = source.development_source(candidate)
+                self.assertEqual(development, allowed)
+                if allowed:
+                    result = source.check_architecture(jobs, self.workflow, development=development)
+                    self.assertEqual(next(item for item in result if item['job'] == job['name'])['image_security'],
+                                     'development_pending')
+                else:
+                    with self.assertRaises(RuntimeError):
+                        source.check_architecture(jobs, self.workflow, development=development)
+
+    def test_each_architecture_requires_one_ordered_security_decision(self):
+        for job_name in (f'{kind} ({arch})' for arch in ('amd64', 'arm64')
+                         for kind in ('Docker Build', 'Asset Worker Build & Scan')):
+            for outcome in ('both', 'neither', 'reordered'):
+                jobs = self.jobs()
+                steps = jobs[job_name]['steps']
+                strict = next(step for step in steps if step['name'] == 'Confirm strict image security')
+                pending = next(step for step in steps if step['name'] == 'Report upstream pending')
+                if outcome == 'both':
+                    pending['conclusion'] = 'success'
+                elif outcome == 'neither':
+                    strict['conclusion'] = 'skipped'
+                else:
+                    steps.remove(pending)
+                    steps.insert(0, pending)
+                with self.subTest(job=job_name, outcome=outcome), self.assertRaises(RuntimeError):
+                    source.check_architecture(jobs, self.workflow, development=True)
+            jobs = self.jobs()
+            steps = jobs[job_name]['steps']
+            next(step for step in steps if step['name'] == 'Confirm strict image security')['conclusion'] = 'skipped'
+            next(step for step in steps if step['name'] == 'Report upstream pending')['conclusion'] = 'success'
+            with self.assertRaises(RuntimeError):
+                source.check_architecture(jobs, self.workflow, development=False)
+            result = source.check_architecture(jobs, self.workflow, development=True)
+            decision = next(item for item in result if item['job'] == job_name)
+            self.assertEqual(decision['image_security'], 'development_pending')
 
 
 class ScannerJobEvidenceTests(unittest.TestCase):

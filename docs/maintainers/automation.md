@@ -663,7 +663,34 @@ Docker Hub、不读取发布凭据，也不创建远端 digest、manifest 或 pr
 attestation。
 
 每个矩阵任务都检查本地镜像的 `.Os`、`.Architecture` 与矩阵值匹配，并要求
-`.Id` 与 Buildx `imageid` 输出相等且非空。在默认 64 MiB `/dev/shm` 下，同一 image ID 的内置扫描器必须通过 `scripts/test-bundled-scanner.py`。大归档先放入 66 MiB 的数据，再放入嵌套 ZIP，分别验证清洁结果和 EICAR 测试特征检出。ARJ 用例验证普通数据误匹配时能完成扫描、有效嵌入归档可处理、损坏的顶层归档和已识别但截断的嵌入归档不能通过。Trivy 使用该 ID 并设置 `TRIVY_PLATFORM`、`HIGH,CRITICAL`、`exit-code: 1` 和 `ignore-unfixed: true`。随后以架构专属的 Compose tag/project 验证 Core 就绪。
+`.Id` 与 Buildx `imageid` 输出相等且非空。在默认 64 MiB `/dev/shm` 下，同一 image ID 的内置扫描器必须通过 `scripts/test-bundled-scanner.py`。大归档先放入 66 MiB 的数据，再放入嵌套 ZIP，分别验证清洁结果和 EICAR 测试特征检出。ARJ 用例验证普通数据误匹配时能完成扫描、有效嵌入归档可处理、损坏的顶层归档和已识别但截断的嵌入归档不能通过。Trivy 按本地镜像 ID 和 `TRIVY_PLATFORM` 执行下述判定。随后以架构专属的 Compose tag/project 验证 Core 就绪。
+
+#### 镜像安全判定
+
+两个架构的 Core 和 Worker 均必须扫描。源码 CI 保留 `HIGH,CRITICAL` 和 `ignore-unfixed: true`
+的原有报告范围。Trivy 输出 JSON 和软件包清单，`exit-code: 0` 只将发现项交给紧随其后的
+`Evaluate image security` 判定。扫描执行失败、报告不完整、证据上传失败均阻断。没有发现项时
+`Confirm strict image security` 才能成功。普通开发 PR 和普通 main push 还可以按下表处理。
+
+|发现项|开发资格|发行资格|
+|---|---|---|
+|所有发现均为继承的 Alpine HIGH 且 `UPSTREAM_PENDING`|告警通过|阻断|
+|`FIX_AVAILABLE`，该架构官方已提供达到或高于修复要求的版本|阻断并更新|阻断|
+|新增或变更包、CRITICAL、其他生态、秘密、未知或不受支持|阻断|阻断|
+
+PR 绑定合成提交的实际 base/head，main push 绑定事件 `before` 与 `after`。按镜像角色、架构、
+安装版本以及 APK 内容摘要或基础镜像平台摘要确认继承。Core 只叠加 Worker 实际归档安装的包。
+同版本重叠的 Core 与 Worker 包要求双方来源均未变化。这个判断证明同一依赖已在基线中，
+不代表当时安全库就已收录该公告。相同版本换字节也不能沿用。
+
+仅对 [Alpine 仍支持](https://alpinelinux.org/releases/) 的 3.23 main 使用该规则，截止 2027-11-01。
+用基线保留的原生 Alpine 镜像和其自带的公钥读取当次官方签名索引，按 `apk version` 比较各项修复
+门槛。目标包缺失、过旧或无法取得可信索引时按未知处理。上游发布后，在下一次源码扫描中重新判定，
+不能使用永久豁免或跨架构替代。metadata 只复用既有源码结果，不刷新上游。构建输入采集与审计维持严格扫描。
+
+在作业摘要、日志及 `image-security-<角色>-<架构>-<attempt>` 证据中查看结果。原始报告可能含有秘密，
+仅保留报告摘要和判定所需字段。`Report upstream pending` 与严格证明互斥。告警通过仍须按原要求完成
+所有其他作业。Release Please 分支或发行清单变化采用严格判定，GitHub Release 和镜像发布另核主干严格证明。
 
 正式发布所需的按 digest 推送、远端 digest 扫描、multi-arch manifest/tag 提升、
 凭据使用和 provenance attestation，仍只由[发布手册](release.md)规定的发布工作流

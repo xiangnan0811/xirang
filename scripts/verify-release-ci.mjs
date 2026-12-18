@@ -1,12 +1,80 @@
+import { createHash } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const DEFAULT_CI_WAIT_SECONDS = 5400;
 
-const BACKEND_JOBS = ['Backend Full Test & Build', 'Backend Race', 'Backend Backup Asset', 'Backend Test & Build'];
+export class ReleaseCIRejected extends Error {
+  constructor(sha, run, reason) {
+    super(`CI run ${run.id} for ${sha} concluded ${reason}; release denied`);
+    this.sha = sha;
+    this.runId = run.id;
+    this.attempt = run.run_attempt;
+    this.reason = reason;
+  }
+}
 
-async function verifyBackendAttempt(request, repository, sha, run) {
+const BACKEND_JOBS = ['Backend Full Test & Build', 'Backend Race', 'Backend Backup Asset', 'Backend Test & Build'];
+const IMAGE_JOBS = ['Docker Build (amd64)', 'Docker Build (arm64)',
+  'Asset Worker Build & Scan (amd64)', 'Asset Worker Build & Scan (arm64)'];
+const IMAGE_POLICY_NAMES = ['Evaluate image security', 'Record image security evidence',
+  'Confirm strict image security', 'Report upstream pending'];
+
+function completeRuns(response) {
+  if (!Array.isArray(response?.workflow_runs) || !Number.isSafeInteger(response.total_count)
+      || response.total_count !== response.workflow_runs.length || response.total_count > 100
+      || response.workflow_runs.some(run => !run || !Number.isSafeInteger(run.id) || run.id <= 0
+        || !Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0)
+      || new Set(response.workflow_runs.map(run => `${run.id}/${run.run_attempt}`)).size !== response.workflow_runs.length) {
+    throw new Error('Invalid CI response; release denied');
+  }
+  return response.workflow_runs;
+}
+
+function verifyImageJob(job, run, sha) {
+  if (job.run_id !== run.id || job.run_attempt !== run.run_attempt || job.head_sha !== sha
+      || job.status !== 'completed' || job.conclusion !== 'success') {
+    throw new Error(`Image job ${job.name} unsuccessful or mismatched; release denied`);
+  }
+  const runStart = Date.parse(run.run_started_at);
+  const jobStart = Date.parse(job.started_at);
+  const jobEnd = Date.parse(job.completed_at);
+  if (![runStart, jobStart, jobEnd].every(Number.isFinite) || jobStart < runStart || jobEnd < jobStart
+      || !Array.isArray(job.steps)) {
+    throw new Error(`Image job ${job.name} has invalid execution evidence; release denied`);
+  }
+  const scan = job.name.startsWith('Docker Build') ? 'Scan local Core image' : 'Scan local Worker image';
+  const names = [scan, ...IMAGE_POLICY_NAMES];
+  const steps = names.map(name => job.steps.filter(step => step?.name === name));
+  if (steps.some(matches => matches.length !== 1)) {
+    throw new Error(`Image job ${job.name} has incomplete or duplicate security steps; release denied`);
+  }
+  const [scanned, evaluated, recorded, strict, pending] = steps.map(matches => matches[0]);
+  const base = [scanned, evaluated, recorded];
+  const upstreamPending = strict.conclusion === 'skipped' && pending.conclusion === 'success';
+  const strictPass = strict.conclusion === 'success' && pending.conclusion === 'skipped';
+  const required = [...base, upstreamPending ? pending : strict];
+  if ([...base, strict, pending].some(step => !Number.isSafeInteger(step.number) || step.number <= 0 || step.status !== 'completed')
+      || !(scanned.number < evaluated.number && evaluated.number < recorded.number && recorded.number < strict.number)
+      || pending.number <= recorded.number || pending.number === strict.number
+      || (upstreamPending && pending.number < strict.number)
+      || base.some(step => step.conclusion !== 'success') || (!strictPass && !upstreamPending)) {
+    throw new Error(`Image job ${job.name} did not confirm strict security; release denied`);
+  }
+  let previousEnd = jobStart;
+  for (const step of required) {
+    const start = Date.parse(step.started_at);
+    const end = Date.parse(step.completed_at);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < previousEnd || end < start || end > jobEnd) {
+      throw new Error(`Image job ${job.name} has invalid step execution evidence; release denied`);
+    }
+    previousEnd = end;
+  }
+  return upstreamPending;
+}
+
+async function verifyReleaseAttempt(request, repository, sha, run, requireStrictImagePolicy) {
   const prefix = `/repos/${repository}`;
   const file = await request(`${prefix}/contents/.github/workflows/ci.yml?ref=${sha}`);
   if (file?.type !== 'file' || file.path !== '.github/workflows/ci.yml' || file.encoding !== 'base64'
@@ -17,38 +85,60 @@ async function verifyBackendAttempt(request, repository, sha, run) {
   }
   let workflow;
   try {
-    workflow = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(encoded, 'base64'));
+    const content = Buffer.from(encoded, 'base64');
+    const digest = createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
+    if (content.toString('base64') !== encoded || file.sha !== digest || file.size !== content.length) throw new Error();
+    workflow = new TextDecoder('utf-8', { fatal: true }).decode(content);
   } catch {
     throw new Error('Invalid CI workflow content; release denied');
   }
   const declarations = [...workflow.matchAll(/^  backend-([A-Za-z0-9_-]+):\s*$/gm)].map(match => match[1]).sort();
-  if (!declarations.length) return;
-  if (declarations.join(',') !== 'backupasset,full,race') {
+  if (declarations.length && declarations.join(',') !== 'backupasset,full,race') {
     throw new Error('Invalid backend workflow topology; release denied');
+  }
+  const policySignals = ['scripts/image-security.py', ...IMAGE_POLICY_NAMES];
+  const counts = policySignals.map(signal => workflow.split(signal).length - 1);
+  const imagePolicy = counts.some(Boolean) || /\bid:\s*image-policy\b|trivy-image\.json/.test(workflow);
+  if (imagePolicy && (counts.some(count => count !== 2)
+      || ['Scan local Core image', 'Scan local Worker image']
+        .some(name => workflow.split(name).length !== 2))) {
+    throw new Error('Invalid image security workflow topology; release denied');
+  }
+  if (requireStrictImagePolicy && (!imagePolicy || !declarations.length)) {
+    throw new Error('Strict image and backend policy is missing; release denied');
   }
   if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) {
     throw new Error('Invalid CI attempt identity; release denied');
   }
-  const response = await request(`${prefix}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
-  if (!Array.isArray(response?.jobs) || !Number.isSafeInteger(response.total_count)
-      || response.total_count !== response.jobs.length || response.total_count > 100
-      || response.jobs.some(job => !job || !Number.isSafeInteger(job.id) || job.id <= 0)
-      || new Set(response.jobs.map(job => job.id)).size !== response.jobs.length) {
-    throw new Error('Incomplete CI attempt jobs; release denied');
-  }
-  for (const name of BACKEND_JOBS) {
-    const matches = response.jobs.filter(job => job.name === name);
-    if (matches.length !== 1 || matches[0].run_id !== run.id || matches[0].run_attempt !== run.run_attempt
-        || matches[0].head_sha !== sha || matches[0].status !== 'completed' || matches[0].conclusion !== 'success') {
-      throw new Error(`Backend job ${name} missing, unsuccessful or mismatched in CI attempt; release denied`);
+  let upstreamPending = false;
+  if (declarations.length || imagePolicy) {
+    const response = await request(`${prefix}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
+    if (!Array.isArray(response?.jobs) || !Number.isSafeInteger(response.total_count)
+        || response.total_count !== response.jobs.length || response.total_count > 100
+        || response.jobs.some(job => !job || !Number.isSafeInteger(job.id) || job.id <= 0)
+        || new Set(response.jobs.map(job => job.id)).size !== response.jobs.length) {
+      throw new Error('Incomplete CI attempt jobs; release denied');
+    }
+    for (const name of declarations.length ? BACKEND_JOBS : []) {
+      const matches = response.jobs.filter(job => job.name === name);
+      if (matches.length !== 1 || matches[0].run_id !== run.id || matches[0].run_attempt !== run.run_attempt
+          || matches[0].head_sha !== sha || matches[0].status !== 'completed' || matches[0].conclusion !== 'success') {
+        throw new Error(`Backend job ${name} missing, unsuccessful or mismatched in CI attempt; release denied`);
+      }
+    }
+    for (const name of imagePolicy ? IMAGE_JOBS : []) {
+      const matches = response.jobs.filter(job => job.name === name);
+      if (matches.length !== 1) throw new Error(`Image job ${name} missing or duplicated; release denied`);
+      upstreamPending = verifyImageJob(matches[0], run, sha) || upstreamPending;
     }
   }
   const latest = await request(`${prefix}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=100`);
-  if (!Array.isArray(latest?.workflow_runs)) throw new Error('Invalid CI response; release denied');
-  const current = selectReleaseCI(latest.workflow_runs, repository, sha);
-  if (!current || current.id !== run.id || current.run_attempt !== run.run_attempt) {
+  const current = selectReleaseCI(completeRuns(latest), repository, sha);
+  if (!current || current.id !== run.id || current.run_attempt !== run.run_attempt
+      || (imagePolicy && current.run_started_at !== run.run_started_at)) {
     throw new Error('CI attempt changed during verification; release denied');
   }
+  if (upstreamPending) throw new ReleaseCIRejected(sha, run, 'upstream_pending');
 }
 
 // Only a complete CI push run in this repository's main branch is release evidence.
@@ -61,13 +151,18 @@ export function selectReleaseCI(runs, repository, sha) {
   const latest = matching[0];
   if (!latest || latest.status !== 'completed') return null;
   if (latest.conclusion !== 'success') {
+    if (latest.conclusion === 'failure' && Number.isSafeInteger(latest.id) && latest.id > 0
+        && Number.isSafeInteger(latest.run_attempt) && latest.run_attempt > 0) {
+      throw new ReleaseCIRejected(sha, latest, 'failure');
+    }
     throw new Error(`CI run ${latest.id} for ${sha} concluded ${latest.conclusion}; release denied`);
   }
   if (!Number.isSafeInteger(latest.id) || latest.id <= 0) throw new Error('Invalid CI run identity');
   return latest;
 }
 
-export async function verifyReleaseCI({ repository, sha, request, waitSeconds = 0, now = Date.now, sleep = delay }) {
+export async function verifyReleaseCI({ repository, sha, request, waitSeconds = 0, now = Date.now, sleep = delay,
+  requireStrictImagePolicy = false }) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[a-f0-9]{40}$/.test(sha)) {
     throw new Error('A repository and immutable 40-hex source SHA are required');
   }
@@ -75,10 +170,9 @@ export async function verifyReleaseCI({ repository, sha, request, waitSeconds = 
   const deadline = now() + waitSeconds * 1000;
   while (true) {
     const result = await request(`/repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=100`);
-    if (!Array.isArray(result.workflow_runs)) throw new Error('Invalid CI response; release denied');
-    const run = selectReleaseCI(result.workflow_runs, repository, sha);
+    const run = selectReleaseCI(completeRuns(result), repository, sha);
     if (run) {
-      await verifyBackendAttempt(request, repository, sha, run);
+      await verifyReleaseAttempt(request, repository, sha, run, requireStrictImagePolicy);
       return run;
     }
     if (now() >= deadline) throw new Error(`Complete successful CI for ${sha} is missing or pending; release denied`);

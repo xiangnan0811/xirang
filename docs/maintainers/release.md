@@ -39,6 +39,21 @@ GitHub 设置应保护 `main`、禁止直接 push、要求 CI 通过、使用 sq
 
 ## Release PR 与镜像发布
 
+[开发镜像安全判定](automation.md#镜像安全判定)允许的 `UPSTREAM_PENDING` 不能用于发行。
+包含新策略的源码须在最新 `main` push 的同一 attempt 中具备两架构 Core 和 Worker 全部四份
+成功的扫描、判定、证据上传和严格确认，等待上游的标记必须跳过。旧源码重发按其冻结工作流核验。
+镜像准备和公开标签提升前均复核该条件，正式平台 digest 的 Trivy 阻断规则不变。
+
+Release Please 继续创建和更新 PR。对于已合并且带 `autorelease: pending` 的 Release PR，
+工作流先按该 PR 的合并 SHA 核验严格 CI、版本和已审阅的发行说明，再创建对应标签与 GitHub Release，
+最后更新为 `autorelease: tagged`。后续主干推送可恢复未完成的流程。冲突标签、多个待发候选或说明与
+已提交 CHANGELOG 不一致时停止，核对目标后再处理，不能移动历史标签。
+
+如果已合并的发行候选在主干 CI 中明确失败，又没有创建标签或 Release，后续严格通过的主干修复
+可以接替该候选。工作流清除旧 PR 的待发标签，保留原 PR 和失败记录，继续由 Release Please
+准备后续 PR。旧提交不会因此获得发行资格。审阅后续发行说明时，按原有核对要求一并检查被接替
+版本的变更和手工升级提示。证据不可读或身份冲突时不自动接替。
+
 验证构建输入的 Registry 传输变更时，先运行 `python3 scripts/test-build-inputs.py`，再执行 `python3 scripts/select-scanner-definitions.py --dockerfile deploy/allinone/Dockerfile`。核对源码 CI 和正式发布两种架构的实际输入摘要、扫描结果和公开镜像。若 Registry 返回签名下载地址，客户端应只在原请求携带 Registry 授权，重定向后的内容仍须匹配声明摘要。已发布但没有对应镜像的旧版本保留原标签，通过新补丁版本交付修复。
 
 [0.80.1 发行说明](../../CHANGELOG.md#0801-2026-12-14)须说明 0.80.0 仅有源码发行及从 0.79.0 直接升级的条件。核对 `v0.80.1`、`0.80.1` 与 `latest` 的多架构摘要和构建证明，不移动 `v0.80.0` 或为其补打镜像。

@@ -112,6 +112,9 @@ git push origin <branch>
 1. 向 `main` 创建 PR，说明具体问题、最终行为、受影响合同、验证和未完成验收。
 2. 负责人持续监控全部 required checks；失败在同一工作分支修复、推送并继续监控，
    直到通过或记录真实外部阻塞。失败、pending 或缺失时不得合并。
+   普通开发候选仅在[镜像安全判定](docs/maintainers/automation.md#镜像安全判定)确认
+   已继承的 Alpine HIGH 暂无对应架构修复包时可带告警通过。查看作业摘要中的平台和包，
+   按现有要求附运行链接。`UPSTREAM_PENDING` 不授予发行资格。Release PR 必须严格通过。
    `PR Title` 独立读取并校验当前标题；标题或正文编辑只有在可证明源码候选未变时才
    使用轻量验证。`Backend Test & Build`、`Frontend Test & Build` 和
    `Doc Freshness Check` 保持固定 required 名称，metadata 运行产生新的同名 check ID，

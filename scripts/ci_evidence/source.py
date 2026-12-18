@@ -264,7 +264,43 @@ def required_step(job, name, expected='success'):
     require(step['status'] == 'completed' and step['conclusion'] == expected,
             f"{job['name']}: {name} is not {expected}")
 
-def check_architecture(jobs):
+def workflow_has_image_security(workflow):
+    names = (b'Evaluate image security', b'Record image security evidence',
+             b'Confirm strict image security', b'Report upstream pending')
+    declarations = re.findall(rb'(?m)^      - name: (.+)\s*$', workflow)
+    if not any(name in declarations for name in names):
+        require(b'scripts/image-security.py' not in workflow and
+                not re.search(rb'\bid:\s*image-policy\b|trivy-image\.json', workflow),
+                'incomplete image security workflow declarations')
+        return False
+    require(all(declarations.count(name) == 2 for name in names),
+            'invalid image security workflow declarations')
+    for job_name, scan_name in ((b'docker-build', b'Scan local Core image'),
+                                (b'asset-worker', b'Scan local Worker image')):
+        blocks = re.findall(rb'(?ms)^  ' + job_name + rb':\s*\n(.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)',
+                            workflow)
+        block = unique(blocks, 'image security workflow job')
+        steps = re.findall(rb'(?m)^      - name: (.+)\s*$', block)
+        for name in (scan_name, *names):
+            require(steps.count(name) == 1, 'image security workflow step mismatch')
+        scan, evaluate, record, strict, pending = (steps.index(name) for name in (scan_name, *names))
+        require(scan < evaluate < record < strict and record < pending,
+                'image security workflow step order mismatch')
+    return True
+
+
+def development_source(context):
+    source = context['source']
+    pr = context['pr']
+    if source['event'] == 'push':
+        return pr is None and source['branch'] == 'main'
+    return (source['event'] == 'pull_request' and pr is not None and pr['base_ref'] == 'main' and
+            pr['head_ref'] == source['branch'] and
+            not pr['head_ref'].startswith('release-please--'))
+
+
+def check_architecture(jobs, workflow, *, development=False):
+    image_security = workflow_has_image_security(workflow)
     result = []
     for arch in ('amd64', 'arm64'):
         matrix = {
@@ -277,9 +313,35 @@ def check_architecture(jobs):
                 'Inspect and smoke native Worker image', 'Scan local Worker image'],
         }
         for name, steps in matrix.items():
+            job = jobs[name]
             for step in steps:
-                required_step(jobs[name], step)
-            result.append({'job': name, 'id': jobs[name]['id'], 'steps': steps})
+                required_step(job, step)
+            item = {'job': name, 'id': job['id'], 'steps': steps}
+            if image_security and not name.startswith('Asset Worker Runtime Closure'):
+                scan = 'Scan local Core image' if name.startswith('Docker Build') else 'Scan local Worker image'
+                security_steps = ('Evaluate image security', 'Record image security evidence',
+                                  'Confirm strict image security', 'Report upstream pending')
+                for step in security_steps[:2]:
+                    required_step(job, step)
+                strict = unique([step for step in job['steps'] if step['name'] == security_steps[2]],
+                                name + ': strict security step')
+                pending = unique([step for step in job['steps'] if step['name'] == security_steps[3]],
+                                 name + ': pending security step')
+                outcomes = (strict.get('conclusion'), pending.get('conclusion'))
+                require(strict.get('status') == pending.get('status') == 'completed' and
+                        outcomes in (('success', 'skipped'), ('skipped', 'success')),
+                        name + ': invalid image security decision')
+                require(outcomes != ('skipped', 'success') or development,
+                        name + ': upstream pending is not authorized')
+                indexes = {step_name: next(i for i, step in enumerate(job['steps']) if step['name'] == step_name)
+                           for step_name in (scan, *security_steps)}
+                require(indexes[scan] < indexes[security_steps[0]] < indexes[security_steps[1]] <
+                        indexes[security_steps[2]] and indexes[security_steps[1]] < indexes[security_steps[3]],
+                        name + ': image security step order mismatch')
+                item['image_security'] = 'strict' if outcomes[0] == 'success' else 'development_pending'
+                steps.extend(security_steps[:2])
+                steps.append(security_steps[2] if outcomes[0] == 'success' else security_steps[3])
+            result.append(item)
         worker = jobs[f'Asset Worker Build & Scan ({arch})']
         for step in ('Build local Core image for Worker profile smoke', 'Run complete Worker Compose profile smoke'):
             required_step(worker, step, 'success' if arch == 'amd64' else 'skipped')
@@ -794,7 +856,7 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
     workflow = verify_saved_contents(observation, repo, context['workflow_head_sha'], '.github/workflows/ci.yml',
                                      'workflow.yml', expected_blob=context['workflow_blob'])
     validate_workflow_jobs(workflow, jobs)
-    architecture = check_architecture(by_name)
+    architecture = check_architecture(by_name, workflow, development=development_source(context))
     if workflow_has_scanner(workflow):
         for item in architecture:
             if item['job'].startswith('Docker Build ('):
