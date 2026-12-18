@@ -432,6 +432,15 @@ function inputSourceFixture(t, adopted = false) {
       mkdirSync(dirname(target), { recursive: true });
       cpSync(join(sourceRoot, relative), target, { recursive: true });
     }
+    // Maintenance branches propose a new spec before its matching lock exists.
+    // Recreate only the adopted fixture from the immutable lock under test.
+    const dir = join(root, 'deploy/build-inputs');
+    const { schema_version, registry, bases, profiles } = JSON.parse(readFileSync(join(dir, 'lock.json'), 'utf8'));
+    writeFileSync(join(dir, 'spec.json'), JSON.stringify({
+      schema_version, registry,
+      bases: Object.fromEntries(Object.entries(bases).map(([key, base]) => [key, base.source])),
+      profiles: Object.fromEntries(Object.entries(profiles).map(([role, { ref, platforms, ...profile }]) => [role, profile])),
+    }));
   } else {
     // Exact v0.73.4 Dockerfiles from 6f3de179da6b6aae4671ef2ef4830e7c3b27b526.
     const originalDigests = {
@@ -467,6 +476,18 @@ test('legacy source does not need the later Worker Dockerfile', t => {
   const result = runPublishInputGate(root);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Legacy source predates/);
+});
+
+test('an unadopted package version cannot be published with the prior lock', t => {
+  const root = inputSourceFixture(t, true);
+  const path = join(root, 'deploy/build-inputs/spec.json');
+  const spec = JSON.parse(readFileSync(path, 'utf8'));
+  const roots = spec.profiles['core-runtime'].roots;
+  roots[0] = roots[0].replace(/=.*/, '=999.0-r0');
+  writeFileSync(path, JSON.stringify(spec));
+  const result = runPublishInputGate(root);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /input requirements changed without a new verified snapshot/);
 });
 
 test('complete adopted source must pass the real input verifier', t => {

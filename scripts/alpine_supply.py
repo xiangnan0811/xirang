@@ -13,8 +13,8 @@ import subprocess
 
 
 # Restrict the exception to a qualified release and expire it conservatively.
-# Alpine 3.23 main: https://alpinelinux.org/releases/
-SUPPORTED_UNTIL = {"3.23": date(2027, 11, 1)}
+# Alpine main support dates: https://alpinelinux.org/releases/
+SUPPORTED_UNTIL = {"3.23": date(2027, 11, 1), "3.24": date(2028, 6, 1)}
 IMAGE = re.compile(r"docker\.io/linnea7171/xirang@sha256:(?!0{64}$)[a-f0-9]{64}\Z")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9+_.-]*\Z")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9+_.~-]*\Z")

@@ -60,10 +60,10 @@ def evaluate(report, evidence, manifest, record, spec, output, baseline):
                    'Alpine release differs from package inventory')
     if not rows:
         return 'PASS'
-    if version != '3.23' or any('status' in row for row in rows):
+    role, arch = evidence['role'], evidence['arch']
+    if (version == '3.24' and role not in ('cgo-builder', 'supercronic-builder')) or any('status' in row for row in rows):
         return 'BLOCKED'
 
-    role, arch = evidence['role'], evidence['arch']
     plan = baseline_plan(spec, baseline, record)
     previous = plan['roles'][role][arch]['manifest']
     entry = plan['lock']['profiles'][role]['platforms']['linux/' + arch]
@@ -73,9 +73,13 @@ def evaluate(report, evidence, manifest, record, spec, output, baseline):
     expected = {**inputs.selective_identity(plan), 'carrier': entry['ref'], 'manifest': previous,
                 'pins': plan['roles'][role][arch]['pins'], 'deltas': []}
     inputs.require(selective == expected, 'selective capture evidence mismatch')
-    alpine = plan['lock']['bases']['alpine']
-    inputs.require(alpine['source'].startswith('alpine:3.23@sha256:'), 'untrusted Alpine series')
-    trusted = inputs.REGISTRY + '@' + alpine['platforms']['linux/' + arch]['digest']
+    base = plan['lock']['bases']['go' if version == '3.24' else 'alpine']
+    if version == '3.24':
+        inputs.require(re.fullmatch(r'golang:\d+(?:\.\d+){1,2}-alpine3\.24@sha256:[a-f0-9]{64}', base['source']),
+                       'untrusted Alpine series')
+    else:
+        inputs.require(base['source'].startswith('alpine:3.23@sha256:'), 'untrusted Alpine series')
+    trusted = inputs.REGISTRY + '@' + base['platforms']['linux/' + arch]['digest']
     pending = {}
     for row in rows:
         inputs.require(installed.get(row['PkgName']) == row['InstalledVersion'], 'finding is not inherited')

@@ -40,7 +40,10 @@ def result():
 def plan(old=None):
     old = manifest() if old is None else old
     return {'lock': {'bases': {'alpine': {'source': 'alpine:3.23@sha256:' + 'c' * 64,
-                                           'platforms': {'linux/amd64': {'digest': 'sha256:' + 'd' * 64}}}},
+                                           'platforms': {'linux/amd64': {'digest': 'sha256:' + 'd' * 64}}},
+                               'go': {'source': 'golang:1.27.5-alpine3.24@sha256:' + 'e' * 64,
+                                      'platforms': {'linux/amd64': {'digest': 'sha256:' + 'f' * 64},
+                                                    'linux/arm64': {'digest': 'sha256:' + '1' * 64}}}},
                      'profiles': {ROLE: {'platforms': {'linux/amd64': {'manifest_sha256': DIGEST, 'ref': 'retained'}}}}},
             'roles': {ROLE: {ARCH: {'manifest': old, 'pins': ['musl=1.2.5-r20']}}}, 'updates': {}}
 
@@ -93,7 +96,7 @@ class EvaluationTests(unittest.TestCase):
             self.evaluate(report)
         self.mocks[3].assert_not_called()
 
-    def test_critical_unknown_non_alpine_and_324_findings_block(self):
+    def test_critical_unknown_non_alpine_and_324_other_role_findings_block(self):
         cases = [fixtures.vulnerability(Severity='CRITICAL'), fixtures.vulnerability(Status='unknown'),
                  fixtures.vulnerability(DataSource={'ID': 'other'})]
         for issue in cases:
@@ -108,6 +111,69 @@ class EvaluationTests(unittest.TestCase):
         report['Results'][0]['Packages'][0]['Version'] = '3.24.2-r0'
         self.manifest['installed'][0]['version'] = '3.24.2-r0'
         self.assertEqual(self.evaluate(report), 'BLOCKED')
+        self.mocks[3].assert_not_called()
+
+    def test_324_go_roles_use_retained_platform_digest(self):
+        for role in ('cgo-builder', 'supercronic-builder'):
+            for arch, digest in (('amd64', 'f'), ('arm64', '1')):
+                with self.subTest(role=role, arch=arch):
+                    report = fixtures.trivy_report(arch=arch, issues=[fixtures.vulnerability()])
+                    report['Metadata']['OS']['Name'] = '3.24.2'
+                    report['Results'][0]['Packages'][0]['Version'] = '3.24.2-r0'
+                    self.manifest['installed'][0]['version'] = '3.24.2-r0'
+                    self.evidence['role'] = role
+                    self.evidence['arch'] = arch
+                    self.plan['roles'][role] = {arch: self.plan['roles'][ROLE][ARCH]}
+                    self.plan['lock']['profiles'][role] = {'platforms': {'linux/' + arch: self.plan['lock']['profiles'][ROLE]['platforms']['linux/amd64']}}
+                    self.assertEqual(self.evaluate(report), 'UPSTREAM_PENDING')
+                    self.mocks[3].assert_called_with('docker.io/linnea7171/xirang@sha256:' + digest * 64,
+                                                     '3.24', arch, [('musl', '1.2.5-r20', '1.2.5-r21')])
+                    self.assertEqual(self.evidence['findings'][0]['index_sha256'], INDEX)
+
+    def test_324_requires_unchanged_manifest_and_pending_supply(self):
+        report = fixtures.trivy_report(issues=[fixtures.vulnerability()])
+        report['Metadata']['OS']['Name'] = '3.24.2'
+        report['Results'][0]['Packages'][0]['Version'] = '3.24.2-r0'
+        self.manifest['installed'][0]['version'] = '3.24.2-r0'
+        self.evidence['role'] = 'cgo-builder'
+        self.plan['roles']['cgo-builder'] = self.plan['roles'][ROLE]
+        self.plan['lock']['profiles']['cgo-builder'] = self.plan['lock']['profiles'][ROLE]
+        self.plan['roles']['cgo-builder'][ARCH]['manifest'] = {**self.manifest, 'changed': True}
+        with self.assertRaises(ValueError):
+            self.evaluate(report)
+        self.mocks[3].assert_not_called()
+        self.plan['roles']['cgo-builder'][ARCH]['manifest'] = self.manifest
+        for status in ('FIX_AVAILABLE', 'UNKNOWN'):
+            self.mocks[3].return_value = [{'status': status, 'available': '1.2.5-r21' if status == 'FIX_AVAILABLE' else '', 'index_sha256': INDEX}]
+            self.assertEqual(self.evaluate(report), 'BLOCKED')
+
+    def test_324_other_roles_block_without_supply_lookup(self):
+        report = fixtures.trivy_report(issues=[fixtures.vulnerability()])
+        report['Metadata']['OS']['Name'] = '3.24.2'
+        report['Results'][0]['Packages'][0]['Version'] = '3.24.2-r0'
+        self.manifest['installed'][0]['version'] = '3.24.2-r0'
+        for role in ('core-runtime', 'worker-runtime', 'clamav-builder'):
+            with self.subTest(role=role):
+                self.evidence['role'] = role
+                self.assertEqual(self.evaluate(report), 'BLOCKED')
+        self.mocks[3].assert_not_called()
+
+    def test_324_rejects_wrong_go_base_source(self):
+        report = fixtures.trivy_report(issues=[fixtures.vulnerability()])
+        report['Metadata']['OS']['Name'] = '3.24.2'
+        report['Results'][0]['Packages'][0]['Version'] = '3.24.2-r0'
+        self.manifest['installed'][0]['version'] = '3.24.2-r0'
+        self.evidence['role'] = 'cgo-builder'
+        self.plan['roles']['cgo-builder'] = self.plan['roles'][ROLE]
+        self.plan['lock']['profiles']['cgo-builder'] = self.plan['lock']['profiles'][ROLE]
+        for source in ('alpine:3.24@sha256:' + 'e' * 64,
+                       'golang:1.27.5-alpine3.23@sha256:' + 'e' * 64,
+                       'golang:1.27.5-alpine3.240@sha256:' + 'e' * 64,
+                       'golang:1.27.5-alpine3.24@sha256:' + 'x' * 64):
+            with self.subTest(source=source):
+                self.plan['lock']['bases']['go']['source'] = source
+                with self.assertRaises(ValueError):
+                    self.evaluate(report)
         self.mocks[3].assert_not_called()
 
     def test_signed_supply_requires_every_high_to_be_pending(self):

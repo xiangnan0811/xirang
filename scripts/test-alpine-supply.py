@@ -35,7 +35,7 @@ case "$1" in
     --repositories-file)
         [ "$3" = --cache-dir ] || exit 1
         [ "$5" = --update-cache ] && [ "$6" = update ] || exit 1
-        [ "$(cat "$2")" = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main" ] || exit 1
+        [ "$(cat "$2")" = "https://dl-cdn.alpinelinux.org/alpine/v$FAKE_SERIES/main" ] || exit 1
         [ "${FAKE_FAIL:-0}" = 0 ] || exit 1
         cp "$FAKE_INDEXES"/* "$4"/
         ;;
@@ -80,12 +80,13 @@ class SupplyTests(unittest.TestCase):
         script = command[9].replace("/etc/alpine-release", str(self.root / "alpine-release"))
         script = script.replace("/etc/apk/repositories.d", str(self.root / "base-repositories.d"))
         env = dict(os.environ, PATH=str(self.root) + ":" + os.environ["PATH"],
-                   FAKE_INDEXES=str(self.indexes), FAKE_ARCH="aarch64" if command[4].endswith("arm64") else "x86_64")
+                   FAKE_INDEXES=str(self.indexes), FAKE_SERIES=command[11],
+                   FAKE_ARCH=os.environ.get("FAKE_APK_ARCH", "aarch64" if command[4].endswith("arm64") else "x86_64"))
         return REAL_RUN(["sh", "-c", script, *command[10:]], env=env, **kwargs)
 
-    def check(self, requests, arch="amd64"):
+    def check(self, requests, arch="amd64", series="3.23"):
         with mock.patch.object(supply.subprocess, "run", side_effect=self.run_fake):
-            decisions = supply.check_supply(IMAGE, "3.23", arch, requests)
+            decisions = supply.check_supply(IMAGE, series, arch, requests)
         for decision in decisions:
             self.assertEqual(decision["index_sha256"], hashlib.sha256(
                 (self.indexes / "APKINDEX.main.tar.gz").read_bytes()).hexdigest())
@@ -121,6 +122,27 @@ class SupplyTests(unittest.TestCase):
         self.assertEqual(self.check([("base", "1.0-r0", "1.1-r0")], "arm64"), [
             {"status": "FIX_AVAILABLE", "available": "1.1-r0"},
         ])
+
+    def test_324_uses_matching_signed_index_and_checks_base_series(self):
+        (self.root / "alpine-release").write_text("3.24.1\n")
+        self.assertEqual(self.check([("base", "1.0-r0", "2.0-r0")], series="3.24"), [
+            {"status": "UPSTREAM_PENDING", "available": "1.0-r0"},
+        ])
+        (self.root / "alpine-release").write_text("3.23.5\n")
+        with self.assertRaises(ValueError):
+            self.check([("base", "1.0-r0", "2.0-r0")], series="3.24")
+
+    def test_324_rejects_wrong_index_architecture(self):
+        (self.root / "alpine-release").write_text("3.24.1\n")
+        self.write_index("main", record("base", "1.0-r0", "aarch64"))
+        with self.assertRaises(ValueError):
+            self.check([("base", "1.0-r0", "2.0-r0")], series="3.24")
+
+    def test_324_rejects_wrong_base_architecture(self):
+        (self.root / "alpine-release").write_text("3.24.1\n")
+        with mock.patch.dict(os.environ, {"FAKE_APK_ARCH": "aarch64"}):
+            with self.assertRaises(ValueError):
+                self.check([("base", "1.0-r0", "2.0-r0")], series="3.24")
 
     def test_wrong_index_architecture_and_invalid_index_versions_fail(self):
         for text in (record("base", "1.1-r0", "aarch64"), record("base", "invalid"), "P:base\nV:1.0-r0\n\n"):
@@ -176,10 +198,11 @@ class SupplyTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_expired_series_is_rejected(self):
-        with mock.patch.object(supply, "date") as clock:
-            clock.today.return_value = supply.SUPPORTED_UNTIL["3.23"]
-            with self.assertRaises(ValueError):
-                supply.check_supply(IMAGE, "3.23", "amd64", [])
+        for series in ("3.23", "3.24"):
+            with self.subTest(series=series), mock.patch.object(supply, "date") as clock:
+                clock.today.return_value = supply.SUPPORTED_UNTIL[series]
+                with self.assertRaises(ValueError):
+                    supply.check_supply(IMAGE, series, "amd64", [])
 
     def test_docker_failure_and_malformed_output_raise_value_error(self):
         for result in (OSError("no docker"), subprocess.CalledProcessError(1, "docker"),
