@@ -6,10 +6,18 @@ on:
       - 'build-inputs/**'
     paths:
       - 'deploy/build-inputs/spec.json'
+      - 'deploy/build-inputs/refresh.json'
       - 'scripts/build-inputs.py'
       - 'scripts/capture-apk-inputs.sh'
       - 'scripts/install-apk-inputs.sh'
       - 'scripts/test-build-inputs.py'
+      - 'scripts/test-build-input-consumers.py'
+      - 'scripts/input-security.py'
+      - 'scripts/image-security.py'
+      - 'scripts/image_baseline.py'
+      - 'scripts/alpine_supply.py'
+      - 'scripts/test-input-security.py'
+      - 'scripts/test-input-lock-security.py'
       - '.github/workflows/build-inputs.yml'
   workflow_dispatch:
 
@@ -21,8 +29,40 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Check APK availability on both architectures
+    if: github.repository == 'xiangnan0811/xirang'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      baseline: ${{ steps.baseline.outputs.commit }}
+    steps:
+      - name: Checkout exact input recipe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Freeze adopted inputs for selective updates
+        id: baseline
+        if: hashFiles('deploy/build-inputs/refresh.json') != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          path: .baseline
+          sparse-checkout: deploy/build-inputs
+          persist-credentials: false
+      - name: Check pinned packages before native capture
+        run: |
+          args=()
+          if [[ -e deploy/build-inputs/refresh.json ]]; then
+            test -n '${{ steps.baseline.outputs.commit }}'
+            args=(--baseline .baseline/deploy/build-inputs --updates deploy/build-inputs/refresh.json)
+          fi
+          python3 scripts/build-inputs.py preflight "${args[@]}"
+
   capture:
     name: Preserve and scan inputs (${{ matrix.arch }})
+    needs: preflight
     if: github.repository == 'xiangnan0811/xirang'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -41,8 +81,21 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Checkout frozen input baseline
+        if: needs.preflight.outputs.baseline != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.preflight.outputs.baseline }}
+          path: .baseline
+          sparse-checkout: deploy/build-inputs
+          persist-credentials: false
+
       - name: Test input capture and lock policy
-        run: python3 scripts/test-build-inputs.py
+        run: |
+          python3 scripts/test-build-inputs.py
+          python3 scripts/test-build-input-consumers.py
+          python3 scripts/test-input-security.py
+          python3 scripts/test-input-lock-security.py
 
       - name: Install registry copy client
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y skopeo
@@ -52,7 +105,11 @@ jobs:
 
       - name: Capture signed APK inputs and verify offline replay
         run: |
-          python3 scripts/build-inputs.py capture \
+          args=()
+          if [[ -e deploy/build-inputs/refresh.json ]]; then
+            args=(--baseline .baseline/deploy/build-inputs --updates deploy/build-inputs/refresh.json)
+          fi
+          python3 scripts/build-inputs.py capture "${args[@]}" \
             --arch '${{ matrix.arch }}' \
             --output '${{ runner.temp }}/build-inputs-${{ matrix.arch }}'
 
@@ -64,8 +121,10 @@ jobs:
           TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
           image-ref: xirang-build-inputs:cgo-builder-${{ matrix.arch }}
-          format: table
-          exit-code: '1'
+          format: json
+          output: ${{ runner.temp }}/cgo-builder.json
+          list-all-pkgs: true
+          exit-code: '0'
           severity: HIGH,CRITICAL
           ignore-unfixed: true
 
@@ -75,8 +134,10 @@ jobs:
           TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
           image-ref: xirang-build-inputs:supercronic-builder-${{ matrix.arch }}
-          format: table
-          exit-code: '1'
+          format: json
+          output: ${{ runner.temp }}/supercronic-builder.json
+          list-all-pkgs: true
+          exit-code: '0'
           severity: HIGH,CRITICAL
           ignore-unfixed: true
 
@@ -86,8 +147,10 @@ jobs:
           TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
           image-ref: xirang-build-inputs:clamav-builder-${{ matrix.arch }}
-          format: table
-          exit-code: '1'
+          format: json
+          output: ${{ runner.temp }}/clamav-builder.json
+          list-all-pkgs: true
+          exit-code: '0'
           severity: HIGH,CRITICAL
           ignore-unfixed: true
 
@@ -97,8 +160,10 @@ jobs:
           TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
           image-ref: xirang-build-inputs:core-runtime-${{ matrix.arch }}
-          format: table
-          exit-code: '1'
+          format: json
+          output: ${{ runner.temp }}/core-runtime.json
+          list-all-pkgs: true
+          exit-code: '0'
           severity: HIGH,CRITICAL
           ignore-unfixed: true
 
@@ -108,10 +173,22 @@ jobs:
           TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
           image-ref: xirang-build-inputs:worker-runtime-${{ matrix.arch }}
-          format: table
-          exit-code: '1'
+          format: json
+          output: ${{ runner.temp }}/worker-runtime.json
+          list-all-pkgs: true
+          exit-code: '0'
           severity: HIGH,CRITICAL
           ignore-unfixed: true
+
+      - name: Qualify all installed input images before registry access
+        run: |
+          args=()
+          if [[ -e deploy/build-inputs/refresh.json ]]; then
+            args=(--baseline .baseline/deploy/build-inputs)
+          fi
+          python3 scripts/input-security.py "${args[@]}" \
+            --arch '${{ matrix.arch }}' --reports "$RUNNER_TEMP" \
+            --output "$RUNNER_TEMP/build-inputs-${{ matrix.arch }}"
 
       - name: DockerHub login for preserved inputs
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -122,7 +199,11 @@ jobs:
 
       - name: Preserve platform inputs and original base manifests
         run: |
-          python3 scripts/build-inputs.py publish-platform \
+          args=()
+          if [[ -e deploy/build-inputs/refresh.json ]]; then
+            args=(--baseline .baseline/deploy/build-inputs --updates deploy/build-inputs/refresh.json)
+          fi
+          python3 scripts/build-inputs.py publish-platform "${args[@]}" \
             --output '${{ runner.temp }}/build-inputs-${{ matrix.arch }}'
 
       - name: Export platform evidence
@@ -132,12 +213,13 @@ jobs:
           path: |
             ${{ runner.temp }}/build-inputs-${{ matrix.arch }}/platform.json
             ${{ runner.temp }}/build-inputs-${{ matrix.arch }}/manifests/*.json
+            ${{ runner.temp }}/build-inputs-${{ matrix.arch }}/security/*.json
           if-no-files-found: error
           retention-days: 30
 
   assemble:
     name: Assemble verified dual-architecture input lock
-    needs: capture
+    needs: [preflight, capture]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -153,6 +235,15 @@ jobs:
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Checkout frozen input baseline
+        if: needs.preflight.outputs.baseline != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.preflight.outputs.baseline }}
+          path: .baseline
+          sparse-checkout: deploy/build-inputs
+          persist-credentials: false
 
       - name: Download amd64 evidence
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -175,7 +266,11 @@ jobs:
 
       - name: Assemble matching platforms and verify retained public inputs
         run: |
-          python3 scripts/build-inputs.py assemble \
+          args=()
+          if [[ -e deploy/build-inputs/refresh.json ]]; then
+            args=(--baseline .baseline/deploy/build-inputs --updates deploy/build-inputs/refresh.json)
+          fi
+          python3 scripts/build-inputs.py assemble "${args[@]}" \
             --input-dir '${{ runner.temp }}/build-input-evidence' \
             --output '${{ runner.temp }}/build-input-candidate'
 
@@ -199,7 +294,12 @@ jobs:
           {
             echo '### Preserved build input candidate'
             echo '- Source recipe: `${{ github.sha }}`'
-            echo '- Native amd64 and arm64 capture, offline replay and dependency scans passed.'
+            echo '- Both architectures completed native capture, offline replay and input qualification.'
+            if jq -e 'has("development_only")' "$RUNNER_TEMP/build-input-candidate/lock.json" >/dev/null; then
+              echo '- **Development only**. Retained upstream-pending inputs block release until strict recapture.'
+            else
+              echo '- All ten installed input scans passed strictly.'
+            fi
             echo '- Download build-input-candidate and apply its lock through a reviewed PR.'
             echo '- Final Core/Worker builds, scans, runtime closures and signed bundle checks remain required.'
             echo '- No product version, stable image tag or latest tag was changed.'

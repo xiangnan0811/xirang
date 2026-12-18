@@ -101,7 +101,8 @@ jobs:
             scripts/build-inputs.py scripts/capture-apk-inputs.sh \
             scripts/install-apk-inputs.sh scripts/test-build-inputs.py \
             deploy/build-inputs \
-            backend/internal/backupasset/processing/capabilities/production_apk_inputs.json; do
+            backend/internal/backupasset/processing/capabilities/production_apk_inputs.json \
+            backend/internal/backupasset/processing/capabilities/production_apk_packages.json; do
             if [[ -e "$path" || -L "$path" ]]; then
               input_contract=true
             fi

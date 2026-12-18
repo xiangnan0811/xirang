@@ -185,9 +185,10 @@ type testAPKInputLock struct {
 		Ref    string `json:"ref"`
 	} `json:"bases"`
 	Profiles map[string]struct {
-		Base      string   `json:"base"`
-		Roots     []string `json:"roots"`
-		Platforms map[string]struct {
+		Base              string                       `json:"base"`
+		Roots             []string                     `json:"roots"`
+		PlatformOverrides map[string]map[string]string `json:"platform_overrides"`
+		Platforms         map[string]struct {
 			ManifestSHA256 string `json:"manifest_sha256"`
 		} `json:"platforms"`
 	} `json:"profiles"`
@@ -204,7 +205,7 @@ func readProductionAPKInputLock(t *testing.T) testAPKInputLock {
 	if err := json.Unmarshal(payload, &lock); err != nil {
 		t.Fatal(err)
 	}
-	if lock.SchemaVersion != 1 {
+	if lock.SchemaVersion != 1 && lock.SchemaVersion != 2 {
 		t.Fatalf("unknown build input lock schema %d", lock.SchemaVersion)
 	}
 	return lock

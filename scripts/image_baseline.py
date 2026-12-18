@@ -70,36 +70,68 @@ def _commits(event_name, event, checkout_sha):
     return base, strict or diff.returncode == 1
 
 
-def _snapshot(commit, arch, image):
+def _candidate_lock(commit):
     lock = _inputs.decode(_show(commit, _LOCK))
     spec = _inputs.validate_spec(_inputs.decode(_show(commit, _SPEC)))
     require = _inputs.require
-    require(lock["schema_version"] == 1 and lock["registry"] == _inputs.REGISTRY, "invalid input lock")
+    fields = {"schema_version", "registry", "spec_sha256", "bases", "profiles"}
+    require(isinstance(lock, dict) and set(lock) in (fields, fields | {"development_only"}) and type(lock["schema_version"]) is int and lock["schema_version"] in (1, 2) and lock["registry"] == _inputs.REGISTRY, "invalid input lock")
+    require(isinstance(lock["profiles"], dict), "invalid input lock profiles")
     roles = set(lock["profiles"])
-    require(roles in (set(_inputs.LEGACY_ROLES), set(_inputs.ROLES)), "incomplete input lock")
+    require(roles in (set(_inputs.LEGACY_ROLES), set(_inputs.ROLES)) and roles <= set(spec["profiles"]), "incomplete input lock")
     locked_spec = spec if roles == set(_inputs.ROLES) else {**spec, "profiles": {role: spec["profiles"][role] for role in _inputs.LEGACY_ROLES}}
-    require(lock["spec_sha256"] == _inputs.sha(_inputs.canonical(locked_spec)), "input spec digest mismatch")
-    alpine = lock["bases"]["alpine"]
-    require(alpine["source"] == spec["bases"]["alpine"] and alpine["source"].startswith("alpine:3.23@sha256:"), "unsupported Alpine release")
+    require(lock["schema_version"] == locked_spec["schema_version"] and lock["spec_sha256"] == _inputs.sha(_inputs.canonical(locked_spec)), "input spec digest mismatch")
+    require(isinstance(lock["bases"], dict) and set(lock["bases"]) == set(spec["bases"]), "incomplete input bases")
+    for name, base in lock["bases"].items():
+        require(isinstance(base, dict) and set(base) == {"source", "source_index", "ref", "platforms"} and isinstance(base["source_index"], str) and base["source"] == spec["bases"][name], "invalid input base")
+        _, source_hash = _inputs.pinned_ref(base["source"])
+        _inputs.retained_ref(base["ref"])
+        require(_inputs.sha(base["source_index"].encode()) == source_hash, "input index digest mismatch")
+        _inputs.platform_record(base["platforms"])
+        source_index = _inputs.decode(base["source_index"])
+        for native_arch in _inputs.ARCHES:
+            platform = base["platforms"]["linux/" + native_arch]
+            require(isinstance(platform, dict) and set(platform) == {"digest"} and platform["digest"] == _inputs.select_platform(source_index, native_arch), "input base platform mismatch")
+    for role, profile in lock["profiles"].items():
+        expected = spec["profiles"][role]
+        profile_fields = set(expected) | {"ref", "platforms"}
+        require(isinstance(profile, dict) and set(profile) == profile_fields and all(profile[key] == value for key, value in expected.items()), "input profile mismatch")
+        _inputs.effective_roots(profile, "amd64")
+        _inputs.retained_ref(profile["ref"])
+        _inputs.platform_record(profile["platforms"])
+        for entry in profile["platforms"].values():
+            require(isinstance(entry, dict) and set(entry) == {"ref", "manifest_sha256", "compressed_apk_bytes", "package_count"}, "invalid profile platform fields")
+            _inputs.retained_ref(entry["ref"])
+            require(_inputs.digest(entry["manifest_sha256"]) and type(entry["package_count"]) is int and entry["package_count"] >= 0 and type(entry["compressed_apk_bytes"]) is int and entry["compressed_apk_bytes"] >= 0, "invalid profile platform accounting")
+    _inputs.validate_development_only(lock)
+    return lock
+
+
+def clean_context(event_name, event, checkout_sha):
+    """Bind a clean scan to its event and candidate lock eligibility."""
+    try:
+        base, strict = _commits(event_name, event, checkout_sha)
+        lock = _candidate_lock(checkout_sha)
+        return {"base_sha": base, "strict": strict, "development_only": bool(lock.get("development_only"))}
+    except (KeyError, TypeError, AttributeError, UnicodeError, IndexError) as error:
+        raise ValueError("invalid or incomplete baseline evidence") from error
+
+
+def _snapshot(commit, arch, image):
+    lock = _candidate_lock(commit)
+    require = _inputs.require
+    require(lock["bases"]["alpine"]["source"].startswith("alpine:3.23@sha256:"), "unsupported Alpine release")
     manifests = {}
     base_digests = {}
     for role in (("core-runtime", "worker-runtime") if image == "core" else ("worker-runtime",)):
         profile = lock["profiles"][role]
         base_name = _inputs.BASES[role]
         base = lock["bases"][base_name]
-        require(profile["base"] == base_name and profile["roots"] == spec["profiles"][role]["roots"], "input profile mismatch")
-        require(base["source"] == spec["bases"][base_name], "input base mismatch")
-        _, source_hash = _inputs.pinned_ref(base["source"])
-        _inputs.retained_ref(base["ref"])
-        require(_inputs.sha(base["source_index"].encode()) == source_hash, "input index digest mismatch")
-        source_digest = _inputs.select_platform(_inputs.decode(base["source_index"]), arch)
-        require(base["platforms"]["linux/" + arch]["digest"] == source_digest, "input base platform mismatch")
+        source_digest = base["platforms"]["linux/" + arch]["digest"]
         entry = profile["platforms"]["linux/" + arch]
-        _inputs.retained_ref(profile["ref"])
-        _inputs.retained_ref(entry["ref"])
         manifest = _inputs.validate_manifest(_inputs.decode(_show(commit, f"deploy/build-inputs/manifests/{role}-{arch}.json")), role, arch)
         require(_inputs.sha(_inputs.canonical(manifest)) == entry["manifest_sha256"], "input manifest digest mismatch")
-        require(manifest["roots"] == profile["roots"] and manifest["base_source_digest"] == source_digest, "input manifest source mismatch")
+        require(manifest["roots"] == _inputs.effective_roots(profile, arch) and manifest["base_source_digest"] == source_digest, "input manifest source mismatch")
         require(manifest["installer_sha256"] == _inputs.sha(_show(commit, _INSTALLER)), "input installer mismatch")
         require(type(entry["package_count"]) is int and entry["package_count"] == len(manifest["apks"]) and type(entry["compressed_apk_bytes"]) is int and entry["compressed_apk_bytes"] == sum(p["size"] for p in manifest["apks"]), "input package accounting mismatch")
         manifests[role] = manifest
@@ -128,7 +160,7 @@ def _snapshot(commit, arch, image):
                 core_identity = result[name]
                 result[name] = (core_identity[0], core_identity[1],
                                 ("overlap", core_identity, worker[name]))
-    return result, "docker.io/linnea7171/xirang@" + base_digests["worker-runtime"]
+    return result, "docker.io/linnea7171/xirang@" + base_digests["worker-runtime"], bool(lock.get("development_only"))
 
 
 def baseline_context(event_name, event, checkout_sha, arch, image):
@@ -137,9 +169,9 @@ def baseline_context(event_name, event, checkout_sha, arch, image):
         if arch not in _inputs.ARCHES or image not in ("core", "worker"):
             raise ValueError("unsupported image or architecture")
         base, strict = _commits(event_name, event, checkout_sha)
-        old, trusted_image = _snapshot(base, arch, image)
-        new, _ = _snapshot(checkout_sha, arch, image)
+        old, trusted_image, _ = _snapshot(base, arch, image)
+        new, _, development_only = _snapshot(checkout_sha, arch, image)
         inherited = {name: identity[0] for name, identity in new.items() if old.get(name) == identity}
-        return {"base_sha": base, "strict": strict, "alpine": "3.23", "trusted_image": trusted_image, "inherited": inherited}
+        return {"base_sha": base, "strict": strict, "alpine": "3.23", "trusted_image": trusted_image, "inherited": inherited, "development_only": development_only}
     except (KeyError, TypeError, AttributeError, UnicodeError, IndexError) as error:
         raise ValueError("invalid or incomplete baseline evidence") from error

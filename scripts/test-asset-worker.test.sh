@@ -10,6 +10,8 @@ BASE_SECCOMP="$ROOT_DIR/deploy/worker/seccomp.json"
 BASE_CI="$ROOT_DIR/.github/workflows/ci.yml"
 BASE_INPUTS_LOCK="$ROOT_DIR/deploy/build-inputs/lock.json"
 TMP_DIR=$(mktemp -d)
+mkdir "$TMP_DIR/scripts"
+cp "$ROOT_DIR/scripts/build-inputs.py" "$TMP_DIR/scripts/"
 trap 'rm -rf -- "$TMP_DIR"' EXIT
 
 AMD64_CLOSURE="$TMP_DIR/runtime-closure-amd64.v1.json"
@@ -203,7 +205,7 @@ smoke_media_probe_host_boundary_contract() {
     inside {
       line = $0
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
-      if (line == "\047)") {
+      if (line == "\047 worker-smoke \"${runtime_packages[@]}\")") {
         ended = 1
         inside = 0
         next
@@ -577,6 +579,8 @@ run_fake_runtime() {
   local amd64_closure=$3
   local arm64_closure=$4
   local smoke=${5:-$SMOKE}
+  local BASE_DOCKERFILE=${6:-$BASE_DOCKERFILE}
+  local BASE_INPUTS_LOCK=${7:-$BASE_INPUTS_LOCK}
   local create_log="$TMP_DIR/fake-create-runtime-${expected_arch}-${RANDOM}.log"
   rm -f -- "$create_log"
   if ! \
@@ -604,6 +608,25 @@ run_fake_runtime() {
     echo "asset Worker smoke self-test: runtime smoke did not capture the exact ClamAV database tmpfs contract" >&2
     return 1
   fi
+  local expected_packages actual_packages
+  expected_packages=$(python3 - "$ROOT_DIR/scripts/build-inputs.py" "$BASE_INPUTS_LOCK" "$expected_arch" <<'PY'
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("build_inputs", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+profile = json.loads(Path(sys.argv[2]).read_text())["profiles"]["worker-runtime"]
+print("\n".join(module.effective_roots(profile, sys.argv[3])))
+PY
+  )
+  actual_packages=$(awk 'found { print } $0 == "worker-smoke" { found = 1 }' "$create_log" | LC_ALL=C sort)
+  if [[ "$actual_packages" != "$expected_packages" ]]; then
+    echo "asset Worker smoke self-test: runtime package arguments differ from the native lock" >&2
+    return 1
+  fi
 }
 
 expect_runtime_failure() {
@@ -618,7 +641,7 @@ expect_runtime_smoke_mutation_failure() {
   local name=$1
   local expression=$2
   local expected_reason=$3
-  local candidate="$TMP_DIR/$name-smoke.sh"
+  local candidate="$TMP_DIR/scripts/$name-smoke.sh"
   local output="$TMP_DIR/$name-smoke.log"
   sed "$expression" "$SMOKE" >"$candidate"
   if cmp -s "$SMOKE" "$candidate"; then
@@ -658,7 +681,7 @@ expect_mutation_failure() {
   local entrypoint="$BASE_ENTRYPOINT"
   local seccomp="$BASE_SECCOMP"
   local workflow="$BASE_CI"
-  local candidate="$TMP_DIR/$name"
+  local candidate="$TMP_DIR/scripts/$name"
   local output="$TMP_DIR/$name.log"
 
 	case "$kind" in
@@ -696,6 +719,40 @@ run_static "$SMOKE" "$BASE_DOCKERFILE" "$BASE_ENTRYPOINT" "$BASE_SECCOMP" "$BASE
 
 run_fake_runtime amd64 "$AMD64_CLOSURE" "$AMD64_CLOSURE" ""
 run_fake_runtime arm64 "$ARM64_CLOSURE" "" "$ARM64_CLOSURE"
+
+# Give one architecture a distinct version without changing the shared lock.
+SPLIT_LOCK="$TMP_DIR/split-lock.json"
+SPLIT_DOCKERFILE="$TMP_DIR/split-Dockerfile"
+python3 - "$ROOT_DIR/scripts/build-inputs.py" "$BASE_INPUTS_LOCK" "$BASE_DOCKERFILE" "$SPLIT_LOCK" "$SPLIT_DOCKERFILE" <<'PY'
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+module_path, lock_path, dockerfile_path, split_lock_path, split_dockerfile_path = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("build_inputs", module_path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+lock = json.loads(lock_path.read_text())
+previous = json.loads(json.dumps(lock))
+lock["schema_version"] = 2
+profile = lock["profiles"]["worker-runtime"]
+base_version = next(pin.split("=", 1)[1] for pin in profile["roots"] if pin.startswith("busybox="))
+override = "999999-r99" if base_version != "999999-r99" else "999998-r99"
+profile["platform_overrides"] = {"linux/arm64": {"busybox": override}}
+Path(split_lock_path).write_text(json.dumps(lock))
+Path(split_dockerfile_path).write_text(module.rewrite_dockerfile_roots(
+    dockerfile_path.read_text(), "worker", previous, lock))
+PY
+run_fake_runtime amd64 "$AMD64_CLOSURE" "$AMD64_CLOSURE" "" "$SMOKE" "$SPLIT_DOCKERFILE" "$SPLIT_LOCK"
+run_fake_runtime arm64 "$ARM64_CLOSURE" "" "$ARM64_CLOSURE" "$SMOKE" "$SPLIT_DOCKERFILE" "$SPLIT_LOCK"
+SPLIT_DRIFT_DOCKERFILE="$TMP_DIR/split-drift-Dockerfile"
+split_pin=$(jq -r '.profiles["worker-runtime"].platform_overrides["linux/arm64"].busybox' "$SPLIT_LOCK")
+sed "s/busybox=$split_pin/busybox=0-r0/" "$SPLIT_DOCKERFILE" >"$SPLIT_DRIFT_DOCKERFILE"
+cmp -s "$SPLIT_DOCKERFILE" "$SPLIT_DRIFT_DOCKERFILE" && fail "split runtime pin mutation did not change fixture"
+if run_fake_runtime arm64 "$ARM64_CLOSURE" "" "$ARM64_CLOSURE" "$SMOKE" "$SPLIT_DRIFT_DOCKERFILE" "$SPLIT_LOCK" >"$TMP_DIR/split-drift.log" 2>&1; then
+  fail "runtime smoke accepted a Dockerfile pin that differs from its native lock"
+fi
 expect_runtime_failure missing-amd64 amd64 "$AMD64_CLOSURE" "$TMP_DIR/missing-amd64.json" "$ARM64_CLOSURE"
 expect_runtime_failure swapped-architectures amd64 "$AMD64_CLOSURE" "$ARM64_CLOSURE" "$AMD64_CLOSURE"
 expect_runtime_failure wrong-architecture amd64 "$AMD64_CLOSURE" "$WRONG_ARCH_CLOSURE" "$ARM64_CLOSURE"

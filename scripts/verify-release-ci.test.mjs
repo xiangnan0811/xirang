@@ -14,9 +14,12 @@ const success = { id: 10, run_attempt: 1, head_sha: sha, event: 'push', head_bra
   head_repository: { full_name: repository }, path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success' };
 
 const workflowPath = `/repos/${repository}/contents/.github/workflows/ci.yml?ref=${sha}`;
-const workflowFile = content => ({ type: 'file', path: '.github/workflows/ci.yml', encoding: 'base64',
+const lockPath = `/repos/${repository}/contents/deploy/build-inputs/lock.json?ref=${sha}`;
+const blobFile = (path, content) => ({ type: 'file', path, encoding: 'base64',
   size: Buffer.byteLength(content), sha: createHash('sha1').update(`blob ${Buffer.byteLength(content)}\0`).update(content).digest('hex'),
   content: Buffer.from(content).toString('base64') });
+const workflowFile = content => blobFile('.github/workflows/ci.yml', content);
+const lockFile = content => blobFile('deploy/build-inputs/lock.json', content);
 const runs = workflow_runs => ({ total_count: workflow_runs.length, workflow_runs });
 const legacyRequest = request => async path => path === workflowPath
   ? workflowFile('jobs:\n  backend:\n    name: Backend Test & Build\n') : request(path);
@@ -46,6 +49,14 @@ const policyFragment = `
 `;
 const policyWorkflow = backendWorkflow + '\n    - name: Scan local Core image\n' + policyFragment
   + '\n    - name: Scan local Worker image\n' + policyFragment;
+const integratedWorkflow = policyWorkflow + '\n    - run: python3 scripts/test-input-lock-security.py\n';
+const strictLock = JSON.parse(readFileSync(new URL('../deploy/build-inputs/lock.json', import.meta.url), 'utf8'));
+// A development-only checkout still needs a positive strict-release fixture.
+delete strictLock.development_only;
+const integratedRequest = (lock, jobs = policyJobs(), workflow = integratedWorkflow) => {
+  const request = releaseRequest(imageRun, jobs, workflow);
+  return async path => path === lockPath ? lock : request(path);
+};
 const imageRun = { ...success, run_started_at: '2026-01-01T00:00:00Z' };
 const imageNames = ['Docker Build (amd64)', 'Docker Build (arm64)',
   'Asset Worker Build & Scan (amd64)', 'Asset Worker Build & Scan (arm64)'];
@@ -244,6 +255,73 @@ test('strict image security rejects pending, missing, duplicated and copied step
   }
 });
 
+test('integrated release authenticates a strict v1 or v2 input lock at the frozen SHA', async () => {
+  for (const version of [1, 2]) {
+    const lock = { ...strictLock, schema_version: version };
+    assert.deepEqual(await verifyReleaseCI({ repository, sha,
+      request: integratedRequest(lockFile(JSON.stringify(lock))) }), imageRun);
+  }
+  // Earlier image-policy workflows retain their original contract and never request a lock.
+  assert.deepEqual(await verifyReleaseCI({ repository, sha,
+    request: releaseRequest(imageRun, policyJobs(), policyWorkflow) }), imageRun);
+});
+
+test('integrated release rejects development-only or malformed input locks despite strict jobs', async () => {
+  const invalid = [
+    ...[{}, null, { 'linux/amd64': { 'core-runtime': { manifest_sha256: 'a'.repeat(64),
+      evidence_sha256: 'b'.repeat(64) } } }, { 'linux/arm64': {} },
+    { 'linux/amd64': { 'core-runtime': { manifest_sha256: 'a'.repeat(64), evidence_sha256: 'b'.repeat(64) } },
+      'linux/arm64': { 'worker-runtime': { manifest_sha256: 'c'.repeat(64), evidence_sha256: 'd'.repeat(64) } } }]
+      .map(development_only => ({ ...strictLock, development_only })),
+    null, [], {}, { ...strictLock, schema_version: 3 }, { ...strictLock, schema_version: '1' },
+    { ...strictLock, registry: 'other' }, { ...strictLock, spec_sha256: '0'.repeat(64) },
+    { ...strictLock, bases: {} }, { ...strictLock, profiles: [] },
+    { ...strictLock, bases: { ...strictLock.bases, alpine: {} } },
+    { ...strictLock, profiles: { ...strictLock.profiles, 'worker-runtime': null } },
+    { ...strictLock, profiles: { ...strictLock.profiles, 'worker-runtime': {} } },
+  ];
+  for (const value of invalid) {
+    await assert.rejects(verifyReleaseCI({ repository, sha,
+      request: integratedRequest(lockFile(JSON.stringify(value))) }), /build input lock.*release denied/);
+  }
+  await assert.rejects(verifyReleaseCI({ repository, sha,
+    request: integratedRequest(lockFile('{broken')) }), /build input lock.*release denied/);
+});
+
+test('integrated release rejects unauthenticated or missing lock blobs', async () => {
+  const file = lockFile(JSON.stringify(strictLock));
+  for (const altered of [undefined, { ...file, type: 'dir' }, { ...file, path: 'other' },
+    { ...file, encoding: 'utf-8' }, { ...file, content: 'invalid!' },
+    { ...file, sha: 'b'.repeat(40) }, { ...file, sha: undefined }, { ...file, size: file.size + 1 },
+    lockFile(Buffer.from([0xff]))]) {
+    await assert.rejects(verifyReleaseCI({ repository, sha, request: integratedRequest(altered) }),
+      /build input lock.*release denied/);
+  }
+});
+
+test('integrated release requires strict job evidence and rechecks the selected attempt', async () => {
+  const lock = lockFile(JSON.stringify(strictLock));
+  const jobs = policyJobs();
+  jobs[4].steps[3].conclusion = 'skipped';
+  jobs[4].steps[4].conclusion = 'success';
+  await assert.rejects(verifyReleaseCI({ repository, sha, request: integratedRequest(lock, jobs) }), error =>
+    error instanceof ReleaseCIRejected && error.reason === 'upstream_pending');
+  const pendingLock = lockFile(JSON.stringify({ ...strictLock, development_only: { 'linux/amd64': {} } }));
+  await assert.rejects(verifyReleaseCI({ repository, sha, request: integratedRequest(pendingLock, jobs) }),
+    /development-only build input lock/);
+  await assert.rejects(verifyReleaseCI({ repository, sha,
+    request: integratedRequest(lock, policyJobs(), backendWorkflow + 'scripts/test-input-lock-security.py') }),
+  /Strict image and backend policy is missing/);
+  const request = integratedRequest(lock);
+  let lists = 0;
+  await assert.rejects(verifyReleaseCI({ repository, sha, request: async path => {
+    if (path.includes('/actions/workflows/ci.yml/runs?') && ++lists === 2) {
+      return runs([{ ...imageRun, run_attempt: 2 }]);
+    }
+    return request(path);
+  } }), /attempt changed/);
+});
+
 test('partial policy declarations and changed workflow blobs cannot downgrade to legacy', async () => {
   const jobs = policyJobs();
   for (const workflow of [policyWorkflow.replace('Confirm strict image security', 'Removed strict marker'),
@@ -326,6 +404,7 @@ test('invalid wait bounds are rejected before querying CI', async () => {
 
 const sourceRoot = fileURLToPath(new URL('../', import.meta.url));
 const workerProjection = 'backend/internal/backupasset/processing/capabilities/production_apk_inputs.json';
+const workerPackages = 'backend/internal/backupasset/processing/capabilities/production_apk_packages.json';
 
 function publishInputGate() {
   const workflow = readFileSync(join(sourceRoot, '.github/workflows/publish-images.yml'), 'utf8');
@@ -347,7 +426,7 @@ function inputSourceFixture(t, adopted = false) {
     // Exercise the real verifier and committed lock, without registry/network access.
     for (const relative of ['scripts/build-inputs.py', 'scripts/capture-apk-inputs.sh',
       'scripts/install-apk-inputs.sh', 'scripts/install-bundled-worker-inputs.sh',
-      'scripts/test-build-inputs.py', 'deploy/build-inputs', workerProjection,
+      'scripts/test-build-inputs.py', 'deploy/build-inputs', workerProjection, workerPackages,
       'deploy/allinone/Dockerfile', 'deploy/worker/Dockerfile']) {
       const target = join(root, relative);
       mkdirSync(dirname(target), { recursive: true });
@@ -404,6 +483,7 @@ for (const [name, relative] of [
   ['bundled Worker installer', 'scripts/install-bundled-worker-inputs.sh'],
   ['platform manifests', 'deploy/build-inputs/manifests'],
   ['Worker projection', workerProjection],
+  ['Worker packages', workerPackages],
 ]) {
   test(`adopted source with missing ${name} fails closed`, t => {
     const root = inputSourceFixture(t, true);
@@ -415,7 +495,7 @@ for (const [name, relative] of [
 }
 
 for (const relative of ['scripts/build-inputs.py', 'scripts/capture-apk-inputs.sh',
-  'scripts/install-apk-inputs.sh', 'scripts/test-build-inputs.py', workerProjection]) {
+  'scripts/install-apk-inputs.sh', 'scripts/test-build-inputs.py', workerProjection, workerPackages]) {
   test(`an isolated ${relative} is not classified as legacy`, t => {
     const root = inputSourceFixture(t);
     const target = join(root, relative);

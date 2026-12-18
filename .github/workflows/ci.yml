@@ -747,6 +747,10 @@ jobs:
           python3 scripts/test-image-baseline.py
           python3 scripts/test-alpine-supply.py
           python3 scripts/test-image-security.py
+          python3 scripts/test-input-security.py
+          python3 scripts/test-input-lock-security.py
+          python3 scripts/test-build-input-consumers.py
+          python3 scripts/test-watch-build-inputs.py
 
       - name: Verify preserved build input contract
         run: python3 scripts/build-inputs.py verify --lock deploy/build-inputs/lock.json

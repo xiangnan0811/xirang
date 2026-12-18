@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from alpine_supply import check_supply
-from image_baseline import baseline_context
+from image_baseline import baseline_context, clean_context
 
 
 def require(condition, message):
@@ -75,11 +75,15 @@ def findings(report, image_id, arch):
 def evaluate(report, evidence, event_name, event):
     version, rows = findings(report, evidence['image_id'], evidence['arch'])
     evidence.update(alpine=version, findings=rows)
+    context = (baseline_context(event_name, event, evidence['sha'], evidence['arch'], evidence['image'])
+               if rows else clean_context(event_name, event, evidence['sha']))
+    evidence.update(base_sha=context['base_sha'], release=context['strict'],
+                    development_only=context['development_only'])
     if not rows:
+        if context['development_only']:
+            return 'BLOCKED' if context['strict'] else 'UPSTREAM_PENDING'
         return 'PASS'
     if any('status' not in row for row in rows):
-        context = baseline_context(event_name, event, evidence['sha'], evidence['arch'], evidence['image'])
-        evidence.update(base_sha=context['base_sha'], release=context['strict'])
         require(version == context['alpine'], 'Alpine series mismatch')
         pending = {}
         for row in rows:
@@ -125,6 +129,8 @@ def main():
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
         print(f'### {args.image} / {args.arch} — {decision}\n', file=summary)
         print(f"Image `{args.image_id}` · baseline `{evidence.get('base_sha', 'n/a')}`\n", file=summary)
+        if evidence.get('development_only'):
+            print('Development-only input lock. Release requires a fresh strict capture.', file=summary)
         for row in evidence.get('findings', []):
             line = (f"{row['VulnerabilityID']} {row['Severity']} {row['PkgName']} {row['InstalledVersion']} "
                     f"fixed={row['FixedVersion']} available={row.get('available', '?')} {row.get('status', 'UNKNOWN')}")

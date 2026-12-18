@@ -46,6 +46,12 @@ Core 与 Worker 共用 `capabilities` 中的生产工具链 inventory，schema �
 
 输入 manifest 的稳定内容身份覆盖相应 base 平台摘要、完整 APK 字节及安装语义；存储地址、tag、采集时间和 workflow provenance 不进入该内容身份。`core-runtime` 和 `supercronic-builder` 不进入 Worker 投影；只改这两组或归档位置元数据，不得改变 Worker 投影字节或 toolchain fingerprint。共用 `cgo-builder` 或 `worker-runtime` 任一架构的输入内容变化，则推进 toolchain 及依赖它的 pipeline 指纹。
 
+`production_apk_packages.json` 由同一输入锁的 `cgo-builder`、`worker-runtime` 直接依赖生成。
+共同版本沿用既有 inventory 表示，两个版本不同时同一条目显式记录 `linux/amd64` 和
+`linux/arm64` 两项精确版本。两端仍对完整清单计算同一指纹，只有实际检查本机安装包时才选择
+当前架构。缺失、未知平台或错误版本不能回退到另一架构。架构差异不改变派生资产失效规则、
+原生闭包证明和签名要求。采用新的输入前应检查同一提交的 Core 与 Worker 跨架构握手及真实处理结果。
+
 inventory 的 `BuilderBase`、`RuntimeBase` 保留原始上游的版本与 digest 身份，对应根 lock 的 `bases.go.source`、`bases.alpine.source`；Docker `FROM` 使用各自 `ref` 中按 digest 固定的保留镜像。来源身份与实际取得位置必须校验对应，不能因移动归档地址改变工具链语义，也不能用地址相同替代内容相同的验证。输入归档按精确 root pins 保存完整安装事务，构建时离线验证并安装；这使已归档输入不再依赖上游保留旧 APK，但不补回归档机制引入前缺失的历史输入。归档、更新、安全扫描与保留流程见[发布手册](../../maintainers/release.md)。
 
 安全更新若将传递包提升为显式 root，输入规格、Dockerfile 与生产 inventory 必须同步。完整事务中同源子包的修复须由各架构的真实 APK、安装清单及最终镜像扫描证明；仅更新 root 版本不足以证明全部子包修复。Worker Python 更新与对应四个包的验收要求见[自动化维护](../../maintainers/automation.md#worker-python-传递依赖安全更新)。

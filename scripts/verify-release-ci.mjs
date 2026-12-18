@@ -74,24 +74,53 @@ function verifyImageJob(job, run, sha) {
   return upstreamPending;
 }
 
-async function verifyReleaseAttempt(request, repository, sha, run, requireStrictImagePolicy) {
-  const prefix = `/repos/${repository}`;
-  const file = await request(`${prefix}/contents/.github/workflows/ci.yml?ref=${sha}`);
-  if (file?.type !== 'file' || file.path !== '.github/workflows/ci.yml' || file.encoding !== 'base64'
-      || typeof file.content !== 'string') throw new Error('Invalid CI workflow response; release denied');
+async function authenticatedFile(request, prefix, sha, path, label) {
+  const file = await request(`${prefix}/contents/${path}?ref=${sha}`);
+  if (file?.type !== 'file' || file.path !== path || file.encoding !== 'base64'
+      || typeof file.content !== 'string') throw new Error(`Invalid ${label} response; release denied`);
   const encoded = file.content.replace(/\s/g, '');
   if (!encoded || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
-    throw new Error('Invalid CI workflow content; release denied');
+    throw new Error(`Invalid ${label} content; release denied`);
   }
-  let workflow;
   try {
     const content = Buffer.from(encoded, 'base64');
     const digest = createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
     if (content.toString('base64') !== encoded || file.sha !== digest || file.size !== content.length) throw new Error();
-    workflow = new TextDecoder('utf-8', { fatal: true }).decode(content);
+    return new TextDecoder('utf-8', { fatal: true }).decode(content);
   } catch {
-    throw new Error('Invalid CI workflow content; release denied');
+    throw new Error(`Invalid ${label} content; release denied`);
   }
+}
+
+function verifyStrictInputLock(content) {
+  let lock;
+  try {
+    lock = JSON.parse(content);
+  } catch {
+    throw new Error('Invalid build input lock; release denied');
+  }
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (!object(lock) || Object.hasOwn(lock, 'development_only')
+      || Object.keys(lock).sort().join(',') !== 'bases,profiles,registry,schema_version,spec_sha256'
+      || ![1, 2].includes(lock.schema_version) || lock.registry !== 'docker.io/linnea7171/xirang'
+      || typeof lock.spec_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(lock.spec_sha256)
+      || /^0{64}$/.test(lock.spec_sha256)
+      || !object(lock.bases) || !object(lock.profiles)
+      || Object.keys(lock.bases).sort().join(',') !== 'alpine,go,nginx,node'
+      || !['cgo-builder,core-runtime,supercronic-builder,worker-runtime',
+        'cgo-builder,clamav-builder,core-runtime,supercronic-builder,worker-runtime']
+        .includes(Object.keys(lock.profiles).sort().join(','))
+      || Object.values(lock.bases).some(value => !object(value) || typeof value.source !== 'string'
+        || typeof value.source_index !== 'string' || typeof value.ref !== 'string' || !object(value.platforms))
+      || Object.values(lock.profiles).some(value => !object(value) || typeof value.base !== 'string'
+        || !Array.isArray(value.roots) || typeof value.ref !== 'string' || !object(value.platforms))) {
+    throw new Error('Invalid or development-only build input lock; release denied');
+  }
+}
+
+async function verifyReleaseAttempt(request, repository, sha, run, requireStrictImagePolicy) {
+  const prefix = `/repos/${repository}`;
+  const workflow = await authenticatedFile(request, prefix, sha, '.github/workflows/ci.yml', 'CI workflow');
   const declarations = [...workflow.matchAll(/^  backend-([A-Za-z0-9_-]+):\s*$/gm)].map(match => match[1]).sort();
   if (declarations.length && declarations.join(',') !== 'backupasset,full,race') {
     throw new Error('Invalid backend workflow topology; release denied');
@@ -104,8 +133,13 @@ async function verifyReleaseAttempt(request, repository, sha, run, requireStrict
         .some(name => workflow.split(name).length !== 2))) {
     throw new Error('Invalid image security workflow topology; release denied');
   }
-  if (requireStrictImagePolicy && (!imagePolicy || !declarations.length)) {
+  const inputSecurity = workflow.includes('scripts/test-input-lock-security.py');
+  if ((requireStrictImagePolicy || inputSecurity) && (!imagePolicy || !declarations.length)) {
     throw new Error('Strict image and backend policy is missing; release denied');
+  }
+  if (inputSecurity) {
+    const lock = await authenticatedFile(request, prefix, sha, 'deploy/build-inputs/lock.json', 'build input lock');
+    verifyStrictInputLock(lock);
   }
   if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) {
     throw new Error('Invalid CI attempt identity; release denied');

@@ -75,6 +75,7 @@ def trivy_report(arch="amd64", issues=()):
 def context(strict=False, inherited=None):
     return {
         "base_sha": BASE_SHA,
+        "development_only": False,
         "strict": strict,
         "alpine": "3.23",
         "trusted_image": TRUSTED_IMAGE,
@@ -93,17 +94,30 @@ def evidence(arch="amd64"):
 class DecisionTests(unittest.TestCase):
     def evaluate(self, report, baseline=None, decisions=None, arch="amd64", event_name="push"):
         result = evidence(arch)
-        with mock.patch.object(policy, "baseline_context", return_value=baseline or context()) as baseline_api, \
+        with mock.patch.object(policy, "clean_context", return_value=baseline or context()), \
+             mock.patch.object(policy, "baseline_context", return_value=baseline or context()) as baseline_api, \
              mock.patch.object(policy, "check_supply", return_value=decisions or [supply()]) as supply_api:
             decision = policy.evaluate(report, result, event_name, EVENT)
         return decision, result, baseline_api, supply_api
 
     def test_strict_clean_image_passes_without_supply(self):
-        decision, result, _, supply_api = self.evaluate(trivy_report(), context(strict=True), event_name="release")
+        report = trivy_report()
+        report['Metadata']['OS']['Name'] = '3.24.4'
+        decision, result, inheritance, supply_api = self.evaluate(report, context(strict=True), event_name="release")
+        inheritance.assert_not_called()
         self.assertEqual(decision, "PASS")
-        self.assertEqual(result["alpine"], "3.23")
+        self.assertEqual(result["alpine"], "3.24")
         self.assertEqual(result["findings"], [])
         supply_api.assert_not_called()
+
+    def test_clean_product_cannot_clear_pending_input_restriction(self):
+        for strict, expected in [(True, "BLOCKED"), (False, "UPSTREAM_PENDING")]:
+            with self.subTest(strict=strict):
+                candidate = dict(context(strict=strict), development_only=True)
+                result, proof, _, supply_api = self.evaluate(trivy_report(), candidate)
+                self.assertEqual(result, expected)
+                self.assertTrue(proof["development_only"])
+                supply_api.assert_not_called()
 
     def test_inherited_pending_with_authenticated_index(self):
         decision, result, baseline_api, supply_api = self.evaluate(trivy_report(issues=[vulnerability()]))
@@ -208,6 +222,7 @@ class CLIEvidenceTests(unittest.TestCase):
             stdout, stderr = io.StringIO(), io.StringIO()
             with mock.patch.dict(os.environ, env), \
                  mock.patch.object(sys, "argv", ["image-security.py", "core", "amd64", IMAGE_ID]), \
+                 mock.patch.object(policy, "clean_context", return_value=baseline or context(), side_effect=baseline_error), \
                  mock.patch.object(policy, "baseline_context", return_value=baseline or context(), side_effect=baseline_error), \
                  mock.patch.object(policy, "check_supply", return_value=decisions if decisions is not None else [supply()],
                                    side_effect=supply_error), \
