@@ -1,0 +1,13 @@
+{
+  "worker-runtime": {
+    "linux/amd64": [
+      "cups-libs=2.4.21-r0",
+      "sqlite-libs=3.54.1-r1"
+    ]
+  },
+  "clamav-builder": {
+    "linux/amd64": [
+      "sqlite-libs=3.54.1-r1"
+    ]
+  }
+}
