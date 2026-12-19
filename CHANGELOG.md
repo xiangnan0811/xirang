@@ -7,6 +7,13 @@
 - amd64 更新 SQLite、BusyBox 和 CUPS 运行库相关依赖。arm64 仍保留原有软件包，等待上游修复包供应。当前输入仅供开发验证，尚不具备正式发行资格。
 - 使用独立 Worker 时，新旧工具链指纹不同。升级或回退前应等待在途任务结束，配套更换同源 Core、Worker 与对应架构的签名运行包。无需新增配置或迁移数据库。
 
+## [0.80.3](https://github.com/xiangnan0811/xirang/compare/v0.80.2...v0.80.3) (2026-12-19)
+
+
+### 🐛 Bug Fixes
+
+* 升级 amd64 镜像依赖并隔离开发与正式发行资格 ([#814](https://github.com/xiangnan0811/xirang/issues/814)) ([ebd0177](https://github.com/xiangnan0811/xirang/commit/ebd017780f3166bb82c333f8aa2276f1accaedbf))
+
 ## [0.80.2](https://github.com/xiangnan0811/xirang/compare/v0.80.1...v0.80.2) (2026-12-15)
 
 ### 备份与恢复
