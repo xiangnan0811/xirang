@@ -12,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -60,23 +62,40 @@ func ValidateNative(inv Inventory) error {
 		packages = append(packages, pkg)
 	}
 	sort.Strings(packages)
-	for _, pkg := range packages {
-		cmd := exec.Command("go", "test", pkg, "-list", "^Test", "-count=1")
-		cmd.Env = commandEnv()
-		output, err := cmd.Output()
-		if err != nil {
-			return fmt.Errorf("native test listing failed for %s", pkg)
+	for batch := range slices.Chunk(packages, 2) {
+		var wg sync.WaitGroup
+		var errs [2]error
+		for i, pkg := range batch {
+			wg.Go(func() {
+				errs[i] = validateNativePackage(pkg, declarations[pkg])
+			})
 		}
-		names := map[string]bool{}
-		for _, line := range strings.Split(string(output), "\n") {
-			if testName.MatchString(line) {
-				names[line] = true
+		wg.Wait()
+		for _, err := range errs[:len(batch)] {
+			if err != nil {
+				return err
 			}
 		}
-		for _, name := range declarations[pkg] {
-			if !names[name] {
-				return fmt.Errorf("native test missing: %s/%s", pkg, name)
-			}
+	}
+	return nil
+}
+
+func validateNativePackage(pkg string, declarations []string) error {
+	cmd := exec.Command("go", "test", pkg, "-list", "^Test", "-count=1")
+	cmd.Env = commandEnv()
+	output, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("native test listing failed for %s", pkg)
+	}
+	names := map[string]bool{}
+	for _, line := range strings.Split(string(output), "\n") {
+		if testName.MatchString(line) {
+			names[line] = true
+		}
+	}
+	for _, name := range declarations {
+		if !names[name] {
+			return fmt.Errorf("native test missing: %s/%s", pkg, name)
 		}
 	}
 	return nil
