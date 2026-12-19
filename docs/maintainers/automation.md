@@ -356,6 +356,30 @@ CI 将 push 与 PR 的并发组分开：同一 PR 的 opened／synchronize／reo
 的 main push。PR Metadata 使用独立的 PR 并发组，只取消其自身较旧的标题运行。
 合并后的正文仍可用于 Release Please override 和发行说明审阅，规则见[发布手册](release.md)。
 
+### 核对当前候选的五项检查
+
+`main` 已启用下节所述五项保护。日常核对可运行 `gh pr checks "$PR" --required`，
+同时在 Checks 中确认整个 CI 已结束。若列表缺项，先查保护和作业登记状态。`CI Complete`
+直接等待所有依赖，在最后一项依赖结束前可能尚未出现在 PR 的检查列表中。
+
+验证平台是否实际执行保护时，按同一 PR 的 head、base 和合成提交留存以下观察。
+
+1. 读取 `branches/main/protection`，确认 `strict` 和管理员约束开启，五个名称均绑定
+   GitHub Actions（App ID `15368`）。在来源任务尚未全部结束时核对 `mergeStateStatus`。
+   如果前四项已成功而 `CI Complete` 尚未登记或仍在运行，PR 应保持 `BLOCKED`。
+   若有冲突、未解决讨论等其他阻断，不能只凭 `BLOCKED` 推断原因。
+2. 完整运行结束后，按 run、attempt 和 check suite 对照 PR 的 GraphQL `statusCheckRollup`。
+   对每个当前 check 核对 `isRequired(pullRequestNumber: …)`、App、ID、`COMPLETED` 与
+   `SUCCESS`，确认 PR 为 `OPEN`、`MERGEABLE`、`CLEAN`。先完成源码取证，再冻结
+   `summary.json`，以备核验下一次编辑。
+3. 验证仅编辑标题或正文的路径时，确认提交身份不变，分类产物指向原始源码 attempt。
+   使用[可恢复 CI 取证](#可恢复-ci-取证)中的 `--observation` 核对编辑后的有效检查。
+   旧结果可能仍在同一 head 的列表中，按新 CI 和标题运行的 suite 区分五个新 ID，
+   不能拿旧的汇总成功替代新一轮结果。若在来源尚未结束时仅编辑正文，且满足快照采集条件，
+   则使用 pending 和终态快照。仅编辑标题不适用这组快照。
+
+此流程用于验证保护和保留交付证据，不要求为每个 PR 额外编辑正文或重跑 CI。
+
 ### 启用完整合并检查
 
 1. 在改动进入 `main` 前人工核对完整运行和 `CI Complete`。确认该名称在最近七天内
@@ -556,8 +580,8 @@ REST GET（含 `filter=latest`、`filter=all` 与 `actions/runs` 完整分页及
 和固定只读 `POST /graphql` PR rollup 查询（禁止 GraphQL mutation），核对受保护名称／App
 15368 在两份 REST 集合中均恰为“基线旧 check + 声明当前 check”、相关工作流运行集合
 恰为基线与当前声明的并集，且当前必需检查在 `OPEN`／`MERGEABLE`／`CLEAN` 的 PR rollup
-中均为 `COMPLETED`／`SUCCESS`／`isRequired=true`。新工作流在原四项保护的过渡期也须
-核对 `CI Complete` 成功，只有追加第五项后才能声明平台强制。额外运行或 check、未知 suite、将基线当当前
+中均为 `COMPLETED`／`SUCCESS`／`isRequired=true`。回放启用前的四项保护证据时，仍须按当时
+工作流核对汇总成功，但不能推断当时已强制第五项。额外运行或 check、未知 suite、将基线当当前
 或第二轮编辑观察均返回 `blocked`；声明身份、attempt、PR 或指针漂移返回 `state=stale`、
 `live_eligibility=blocked`。
 

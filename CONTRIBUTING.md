@@ -113,15 +113,16 @@ git push origin <branch>
 1. 向 `main` 创建 PR，说明具体问题、最终行为、受影响合同、验证和未完成验收。
 2. 负责人持续监控全部 required checks；失败在同一工作分支修复、推送并继续监控，
    直到通过或记录真实外部阻塞。失败、pending 或缺失时不得合并。
-   普通 PR 和 Release PR 均须确认当前候选的 `CI Complete` 和整个 CI 明确成功，
-   包括平台尚未将该汇总设为 required 的过渡期。取消、异常跳过、neutral 或证据不完整
-   均不得当作成功。重跑完整验证时选择 **Re-run all jobs**。
+   `main` 要求 GitHub Actions 的五项检查 `PR Title`、`Backend Test & Build`、
+   `Frontend Test & Build`、`Doc Freshness Check` 和 `CI Complete`。普通 PR 与
+   Release PR 均须核对[当前候选的五项结果](docs/maintainers/automation.md#核对当前候选的五项检查)
+   和整个 CI 明确成功。取消、异常跳过、neutral 或证据不完整均不得当作成功。
+   重跑完整验证时选择 **Re-run all jobs**。
    普通开发候选可按[镜像安全判定](docs/maintainers/automation.md#镜像安全判定)带上游等待告警通过。
    查看作业摘要中的平台和包，按现有要求附运行链接。`UPSTREAM_PENDING` 不授予发行资格。
    Release PR 必须严格通过。
    `PR Title` 独立读取并校验当前标题；标题或正文编辑只有在可证明源码候选未变时才
-   使用轻量验证。`Backend Test & Build`、`Frontend Test & Build` 和
-   `Doc Freshness Check` 保持固定 required 名称，metadata 运行产生新的同名 check ID，
+   使用轻量验证。标题检查与 metadata CI 仍须报告五项同名检查，各自产生新的 check ID，
    原源码 check ID 和结论保留。对应来源 job、check 和整个来源 workflow 均须成功；
    pending 会等待，失败、取消或证据不可读等情况阻断。分类时缺少证据则运行完整源码
    检查，分类后证据失效则验证失败，不以局部源码作业替代完整检查。事件及并发规则见
