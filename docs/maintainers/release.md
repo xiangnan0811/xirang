@@ -46,6 +46,8 @@ GitHub 设置应保护 `main`、禁止直接 push、要求 CI 通过、使用 sq
 ## Release PR 与镜像发布
 
 [开发镜像安全判定](automation.md#镜像安全判定)允许的 `UPSTREAM_PENDING` 不能用于发行。
+即使 `CI Complete` 和整个开发 workflow 均成功，仍要验证原始源码 attempt 的四项严格
+镜像证明和冻结输入锁。metadata 汇总只用于 PR 编辑，不能作为发行来源。
 [双架构开发输入基线](automation.md#双架构开发输入基线)保留五个 arm64 角色的等待回执。
 不得将 amd64 扫描通过写成全平台修复。正式发行前须替换为已证明的严格输入；发行说明按平台
 核对 SQLite、CUPS 与 BusyBox 的实际版本及生效范围。切换前排空旧 Worker 在途处理，
@@ -192,7 +194,7 @@ Rsync 和 Restic 任务目标提示随 Core 镜像中的前端资源更新。浏
 
 PR 标题／正文编辑的轻量分类及并发隔离见[仓库自动化](automation.md#actions-与-ci)。
 正文仍是已合并 PR 的 Release Please override 输入，也是 Release PR 发行说明审阅的载体；
-编辑后应核对当前标题和有效 required checks。metadata 的三个固定同名检查产生新的
+编辑后应核对当前标题、`CI Complete` 和有效 required checks。metadata 的三个来源验证者产生新的
 check ID，保留原源码检查结果；只有对应来源 job、check 与整个来源 workflow 均成功，
 验证者才通过，pending 等待，失败或证据不可读则阻断。metadata 验证不运行源码测试，
 也不能替代发布要求的同 SHA `main` push 完整 CI；合并后正文编辑同样须核对原 push
@@ -436,9 +438,9 @@ Core curl `8.22.0-r0` → `8.23.0-r0` 同样保留不可安装旧锁定、同版
 [Publish Docker Images](../../.github/workflows/publish-images.yml)监听 `release.published`，按以下顺序发布：
 
 1. 从发布工作流自身的不可变提交加载验证策略，一次解析并冻结源码 SHA。
-2. 等待同仓库 `main` 的同 SHA、`push` 事件、完整 `ci.yml` 成功，默认最多 90 分钟；验证任务超时为 95 分钟，预留 checkout 和 API 调用开销。缺失、未完成、失败、取消或超时均拒绝发布，新的失败运行不能被旧成功掩盖。`PostgreSQL Migration Parity` 核验同一次 attempt 的全部三个分片，发行取证仍使用该作业产生的[完整归档](automation.md#可恢复-ci-取证)。对声明三个后端执行作业的源码工作流，发布验证还读取所选 attempt 的完整作业清单，确认三个执行作业和 `Backend Test & Build` 汇总各自成功并匹配 run、attempt 和 SHA；缺失、重复或身份不符即拒绝，不能用先前 attempt 的成功补全。历史未拆分工作流沿用原有完整 CI 判断。完整取证按已认证工作流核验对应作业集合。单个执行作业、分片、PR 或 metadata 成功均不能替代 main 的完整结果。需要重跑时选择 **Re-run all jobs**。
+2. 等待同仓库 `main` 同 SHA 的最新 `push` CI 成功，默认最多 90 分钟。准备作业超时为 120 分钟，包含检出和扫描器选种。按冻结源码的 `ci.yml` 核对当前 attempt 的完整作业、关键步骤、身份和执行时间，包括该版声明的分片、汇总、浏览器、构建、扫描与 `CI Complete`。历史版本按当时工作流核验。缺项、重复、异常跳过、失败、取消、读取不完整或核验期间运行变化均阻断。较早成功、PR 或 metadata 不能替代最新主干结果。重跑选择 **Re-run all jobs**，发行取证仍保留 PostgreSQL [完整归档](automation.md#可恢复-ci-取证)。
 3. 在原生 amd64/arm64 runner 分别构建并按 digest 推送。对内置 Worker 镜像，各平台按 digest 拉取刚构建的镜像，运行大归档扫描验收，并用显式 `TRIVY_PLATFORM` 扫描同一 digest。重发早于内置 Worker 的历史源码时继续执行平台漏洞扫描。
-4. 提升 multi-arch manifest/tag 前再次验证同 SHA CI；只有全部平台任务成功才发布正式标签。清单作业使用 Docker 内置驱动，通过 `buildx imagetools` 合并已扫描的平台 digest 并读取发布摘要，无需另起 BuildKit 容器。
+4. 提升 multi-arch manifest/tag 前按相同规则再次验证冻结 SHA 的最新 CI，此时不等待 pending。只有全部平台任务成功才发布正式标签。清单作业使用 Docker 内置驱动，通过 `buildx imagetools` 合并已扫描的平台 digest 并读取发布摘要，无需另起 BuildKit 容器。
 5. 发布后生成 provenance attestation 和摘要，记录源码 SHA、CI run、平台 digest 与扫描结论。
 
 发布工作流使用 Docker Hub 凭据登录；各平台将 digest 作为短期 Actions 制品传给
@@ -697,6 +699,12 @@ Release PR 与最终 GitHub Release 须完整保留 CHANGELOG `0.73.0` 的七项
 ## 手动重发与私有部署
 
 `publish-images.yml` 的 `workflow_dispatch` 仅用于已有稳定版本的推送故障恢复、重建或补发证明。填写 `version` 和 `source_ref`，人工确认二者对应同一正式代码；脚本验证来源 SHA 的主干 CI，但不会替代版本与源码对应关系的审阅。手动重发仅写版本标签，不移动 `latest`，也不替代 GitHub Release。
+
+早期尚无 Docker CI 作业的工作流只要求当时声明的后端、前端、文档和适用的迁移检查，
+主干 push 跳过 PR 标题检查。若这些工作流的必跑步骤均无条件执行且失败会阻断作业，
+而 GitHub 作业清单和逐项详情均明确返回空步骤列表，则按同次完整作业身份、执行时间和
+结论核验。这种历史记录不能独立证明每一步。步骤字段缺失、部分作业丢失步骤、详情冲突
+或后续工作流缺失必跑步骤均阻断重发。正式发布的双架构构建和扫描要求不变。
 
 当前工作流兼容完全未采用构建输入归档合同的旧源码，只跳过该新增输入锁检查。
 源码中只要出现归档脚本、输入目录、Worker 投影或 Dockerfile 归档消费痕迹，就必须

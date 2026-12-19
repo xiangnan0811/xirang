@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Behavioral regressions for candidate evidence and the classifier CLI."""
+import base64
 import copy
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -63,6 +66,7 @@ def run_record(merged=False, run_id=200):
     return {'id': run_id, 'run_attempt': 1, 'path': ci.WORKFLOW, 'repository': REPOSITORY,
             'head_repository': REPOSITORY, 'head_sha': C if merged else B,
             'head_branch': 'main' if merged else 'feature', 'event': 'push' if merged else 'pull_request',
+            'run_started_at': '2026-01-01T00:00:00Z',
             'pull_requests': [] if merged else [{'number': 7}], 'status': 'completed', 'conclusion': 'success'}
 
 
@@ -115,9 +119,16 @@ class FakeAPI:
                                          'head_sha': run['head_sha'], 'head_branch': run['head_branch']}}
             return {'total_count': 1, 'artifacts': [artifact]}
         if '/jobs?' in path:
-            job = {'name': 'CI Event Classification', 'status': self.producer_status,
+            run_id = int(path.split('/runs/')[1].split('/')[0])
+            run = self.run_objects[run_id]
+            job = {'id': 500 + run_id, 'run_id': run_id, 'run_attempt': run['run_attempt'],
+                   'head_sha': run['head_sha'], 'name': 'CI Event Classification', 'status': self.producer_status,
                    'conclusion': self.producer_conclusion, 'started_at': '2026-01-01T00:00:00Z',
-                   'completed_at': '2026-01-01T00:00:02Z' if self.producer_status == 'completed' else None}
+                   'completed_at': '2026-01-01T00:00:02Z' if self.producer_status == 'completed' else None,
+                   'steps': [{'name': 'Checkout', 'status': 'completed', 'conclusion': 'success'},
+                             {'name': 'Classify CI event', 'status': 'completed', 'conclusion': 'success'},
+                             {'name': 'Upload CI event record', 'status': 'completed', 'conclusion': 'success',
+                              'completed_at': '2026-01-01T00:00:02Z'}]}
             return {'total_count': 1, 'jobs': [job]}
         if '/actions/runs/' in path:
             run_id = int(path.rsplit('/', 1)[1])
@@ -153,7 +164,10 @@ class VerifyAPI(FakeAPI):
         self.run['check_suite_id'] = 900
         self.job = {'id': 501, 'run_id': 200, 'run_attempt': 1, 'name': name,
                     'head_sha': self.run['head_sha'], 'status': 'completed', 'conclusion': 'success',
+                    'started_at': '2026-01-01T00:00:00Z', 'completed_at': '2026-01-01T00:10:00Z',
                     'check_run_url': 'https://api.github.com/repos/owner/project/check-runs/601'}
+        self.workflow = (ROOT / ci.WORKFLOW).read_bytes()
+        self.extra_jobs = self.source_jobs()
         self.check = {'id': 601, 'name': name, 'head_sha': self.run['head_sha'],
                       'app': {'id': 15368}, 'check_suite': {'id': 900},
                       'status': 'completed', 'conclusion': 'success'}
@@ -162,14 +176,50 @@ class VerifyAPI(FakeAPI):
         self.truncated = False
         self.calls = []
 
+    def source_jobs(self):
+        jobs = []
+        for key, (names, steps, _) in ci.ci_attempt._workflow(self.workflow).items():
+            for name in names:
+                if name == 'CI Event Classification':
+                    continue
+                job = {'id': 1000 + len(jobs), 'run_id': 200, 'run_attempt': 1, 'head_sha': self.run['head_sha'],
+                       'name': name, 'status': 'completed', 'conclusion': 'success',
+                       'started_at': '2026-01-01T00:00:00Z', 'completed_at': '2026-01-01T00:10:00Z',
+                        'steps': [{'name': step, 'status': 'completed', 'conclusion': 'success'} for step in steps]}
+                skipped = {'Checkout metadata verifier', 'Verify source check',
+                           'Reject cancelled backend gate', 'Reject cancelled CI gate'}
+                if key in ('postgres-shard-2', 'postgres-shard-3'):
+                    skipped.update(('Test required PostgreSQL runner protocol',
+                                    'Run PostgreSQL backup and restore round-trip'))
+                if key == 'asset-worker' and name.endswith('(arm64)'):
+                    skipped.update(('Build local Core image for Worker profile smoke',
+                                    'Run complete Worker Compose profile smoke',
+                                    'Upload Worker profile signing evidence'))
+                if key in ('docker-build', 'asset-worker'):
+                    skipped.add('Report upstream pending')
+                for step in job['steps']:
+                    if step['name'] in skipped:
+                        step['conclusion'] = 'skipped'
+                if key == 'pr-title' and self.merged:
+                    job['conclusion'] = 'skipped'
+                if name == self.job['name']:
+                    self.job['steps'] = job['steps']
+                else:
+                    jobs.append(job)
+        return jobs
+
     def get_json(self, path):
         self.calls.append(path)
+        if path == PREFIX + '/contents/' + ci.WORKFLOW + '?ref=' + self.record['workflow_sha']:
+            blob = hashlib.sha1(b'blob ' + str(len(self.workflow)).encode() + b'\0' + self.workflow).hexdigest()
+            return {'encoding': 'base64', 'content': base64.b64encode(self.workflow).decode(), 'sha': blob}
         if path == PREFIX + '/actions/jobs/501':
             return copy.deepcopy(self.job)
         if path == PREFIX + '/check-runs/601':
             return copy.deepcopy(self.check)
         result = super().get_json(path)
         if '/runs/200/attempts/1/jobs?' in path:
+            result['jobs'].extend(copy.deepcopy(self.extra_jobs))
             if self.registered:
                 result['jobs'].append(copy.deepcopy(self.job))
             if self.duplicate:
@@ -317,6 +367,62 @@ class SourceVerificationTest(unittest.TestCase):
         clock = Clock(lambda: api.check.update(status='completed', conclusion='success'))
         self.verify(api, record, clock)
         self.assertEqual(clock.sleeps, [60])
+
+    def test_successful_run_requires_complete_authenticated_attempt(self):
+        api = VerifyAPI()
+        record = api.metadata()
+        copied = copy.deepcopy(api.extra_jobs[0])
+        copied['run_attempt'] = 2
+        api.extra_jobs[0] = copied
+        with self.assertRaises(ci.EvidenceError):
+            self.verify(api, record)
+
+        api = VerifyAPI()
+        record = api.metadata()
+        gate = next(job for job in api.extra_jobs if job['name'] == ci.ci_attempt.GATE)
+        api.extra_jobs.remove(gate)
+        with self.assertRaises(ci.EvidenceError):
+            self.verify(api, record)
+
+    def test_legacy_source_without_gate_still_verifies(self):
+        api = VerifyAPI()
+        api.workflow = re.sub(rb'(?ms)^  ci-complete:\s*\n.*?(?=^  [A-Za-z0-9_-]+:\s*\n|\Z)', b'', api.workflow)
+        self.assertFalse(ci.ci_attempt.has_gate(api.workflow))
+        api.extra_jobs = [job for job in api.extra_jobs if job['name'] != ci.ci_attempt.GATE]
+        result = self.verify(api)
+        self.assertEqual(result['source_conclusion'], 'success')
+
+    def test_workflow_content_is_pinned_and_blob_checked(self):
+        api = VerifyAPI()
+        record = api.metadata()
+        original = api.get_json
+        def corrupt(path):
+            result = original(path)
+            if '/contents/' in path:
+                result['sha'] = '0' * 40
+            return result
+        api.get_json = corrupt
+        with self.assertRaises(ci.EvidenceError):
+            self.verify(api, record)
+        self.assertIn(PREFIX + '/contents/' + ci.WORKFLOW + '?ref=' + api.record['workflow_sha'], api.calls)
+
+    def test_artifact_producer_identity_and_upload_are_bound(self):
+        mutations = [lambda job: job.update(run_id=201), lambda job: job.update(run_attempt=2),
+                     lambda job: job.update(head_sha=D), lambda job: job.update(id=0),
+                     lambda job: job['steps'][-1].update(conclusion='failure'),
+                     lambda job: job['steps'][-1].update(completed_at='2025-12-31T23:59:59Z')]
+        for mutate in mutations:
+            api = VerifyAPI()
+            record = api.metadata()
+            original = api.get_json
+            def altered(path):
+                result = original(path)
+                if '/jobs?' in path:
+                    mutate(result['jobs'][0])
+                return result
+            api.get_json = altered
+            with self.subTest(mutation=mutate), self.assertRaises(ci.EvidenceError):
+                self.verify(api, record)
 
     def test_final_job_and_attempt_drift_rejected(self):
         for drift in ('job', 'attempt', 'artifact'):

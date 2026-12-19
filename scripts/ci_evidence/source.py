@@ -10,6 +10,8 @@ import base64
 import stat
 import subprocess
 
+import ci_attempt
+
 from .capture import get_artifact
 from .context import StaleError, canonical
 from .store import IntegrityError, _fsync_dir, publish_bytes
@@ -58,6 +60,33 @@ def _select_window_artifact(artifacts, run, name, repository_id, start, end):
     return artifact, excluded
 
 
+def validate_attempt_window(run, job):
+    # Historical captures can lack run_started_at; current attempts must not reuse
+    # execution or uploads from an earlier attempt of the same run.
+    if 'run_started_at' not in run:
+        return
+    if job.get('status') == 'completed' and job.get('conclusion') == 'success':
+        ci_attempt.validate_execution(run, job)
+    elif job.get('started_at'):
+        if _time(job['started_at']) < _time(run['run_started_at']):
+            raise ValueError('job predates current attempt')
+
+
+def protection_gate(workflow, protection):
+    base = {(name, 15368) for name in ('Backend Test & Build', 'Frontend Test & Build',
+                                       'Doc Freshness Check', 'PR Title')}
+    try:
+        checks = protection['required_status_checks']
+        actual = [(item['context'], item['app_id']) for item in checks['checks']]
+        allowed = [base, base | {(ci_attempt.GATE, 15368)}] if ci_attempt.has_gate(workflow) else [base]
+        if (checks['strict'] is not True or protection['enforce_admins']['enabled'] is not True or
+                len(actual) != len(set(actual)) or set(actual) not in allowed):
+            raise ValueError('branch protection mismatch')
+    except (KeyError, TypeError) as exc:
+        raise ValueError('branch protection mismatch') from exc
+    return (ci_attempt.GATE, 15368) in actual
+
+
 def select_attempt_artifact(artifacts, jobs, run, expected_attempt, name, producer, upload_step, *, repository_id):
     if type(expected_attempt) is not int or expected_attempt <= 0 or run['run_attempt'] != expected_attempt:
         raise ValueError('current attempt mismatch')
@@ -65,6 +94,7 @@ def select_attempt_artifact(artifacts, jobs, run, expected_attempt, name, produc
     if len(matching_jobs) != 1:
         raise ValueError('producer missing or ambiguous')
     job = matching_jobs[0]
+    validate_attempt_window(run, job)
     if (job['run_id'] != run['id'] or job['run_attempt'] != expected_attempt or
             job['head_sha'] != run['head_sha'] or
             not (job['status'] == 'in_progress' or
@@ -421,9 +451,10 @@ def verify_postgres(inventory, archive_raw):
 
 def validate_job_inventory(jobs):
     names = {job['name'] for job in jobs}
-    allowed = (JOB_NAMES, JOB_NAMES | {'Scanner Definitions'},
-               JOB_NAMES | {'Scanner Definitions'} | SHARD_NAMES,
-               JOB_NAMES | {'Scanner Definitions'} | SHARD_NAMES | BACKEND_NAMES)
+    historical = (JOB_NAMES, JOB_NAMES | {'Scanner Definitions'},
+                  JOB_NAMES | {'Scanner Definitions'} | SHARD_NAMES,
+                  JOB_NAMES | {'Scanner Definitions'} | SHARD_NAMES | BACKEND_NAMES)
+    allowed = historical + tuple(names | {ci_attempt.GATE} for names in historical)
     require(names in allowed and len(jobs) == len(names) == len({job['id'] for job in jobs}),
             'source job inventory mismatch')
     validate_successful_postgres_jobs(jobs)
@@ -491,6 +522,8 @@ def validate_workflow_jobs(workflow, jobs):
         expected |= SHARD_NAMES
     if workflow_has_backend_shards(workflow):
         expected |= BACKEND_NAMES
+    if ci_attempt.has_gate(workflow):
+        expected.add(ci_attempt.GATE)
     require({job['name'] for job in jobs} == expected, 'source jobs differ from authenticated workflow')
 
 
@@ -532,6 +565,7 @@ def validate_run_jobs(context, run, jobs):
     require(run['status'] == 'completed' and run['conclusion'] == 'success', 'source run unsuccessful')
     validate_job_inventory(jobs)
     for job in jobs:
+        validate_attempt_window(run, job)
         require(job['run_id'] == source['run_id'] and job['run_attempt'] == source['attempt'] and
                 job['head_sha'] == source['head_sha'] and job['status'] == 'completed' and
                 job['conclusion'] == 'success', 'source job identity or outcome mismatch')
@@ -560,13 +594,15 @@ def validate_live_run(context, run):
         raise IntegrityError('invalid source run status')
 
 
-def validate_live_jobs(context, run, jobs, artifacts):
+def validate_live_jobs(context, run, jobs, artifacts, *, workflow=None):
     """Classify live status without changing the strict offline selector."""
     try:
         validate_job_inventory(jobs)
         by_name = {job['name']: job for job in jobs}
         pending_jobs = set()
+        gate_pending = workflow is not None and ci_attempt.has_gate(workflow) and ci_attempt.GATE not in by_name
         for job in jobs:
+            validate_attempt_window(run, job)
             require(type(job['id']) is int and job['id'] > 0 and type(job['run_id']) is int and
                     type(job['run_attempt']) is int and job['run_id'] == run['id'] and
                     job['run_attempt'] == run['run_attempt'] and job['head_sha'] == run['head_sha'],
@@ -608,6 +644,10 @@ def validate_live_jobs(context, run, jobs, artifacts):
             if producer in pending_jobs:
                 pending = True
                 pending_jobs.remove(producer)
+        if ci_attempt.GATE in pending_jobs:
+            pending_jobs.remove(ci_attempt.GATE)
+            pending = True
+        pending = pending or gate_pending
         if 'Scanner Definitions' in pending_jobs:
             pending_jobs.remove('Scanner Definitions')
             pending_jobs.difference_update({'Docker Build (amd64)', 'Docker Build (arm64)'})
@@ -730,7 +770,10 @@ def collect_source(context, case, client, profile_verifier, *, imported_logs=Non
     validate_checkout_commit(context, commit)
     require(contents('.github/workflows/ci.yml', context['workflow_head_sha'], 'workflow.yml') == context['workflow_blob'],
             'workflow input mismatch')
-    validate_workflow_jobs((observation / 'workflow.yml').read_bytes(), jobs)
+    workflow = (observation / 'workflow.yml').read_bytes()
+    validate_workflow_jobs(workflow, jobs)
+    if ci_attempt.has_gate(workflow):
+        ci_attempt.validate_source(workflow, run, jobs)
     require(contents('.github/workflows/ci.yml', record['workflow_sha'], 'record-workflow.yml') == context['workflow_blob'],
             'record workflow mismatch')
     contents('scripts/required-postgres-tests.json', source['checkout_sha'], 'inventory.json')
@@ -785,8 +828,9 @@ def collect_source(context, case, client, profile_verifier, *, imported_logs=Non
             client.close()
         publish_bytes(observation / 'attempt-logs-import.json', canonical(record))
     final = api('final-run.json', f'actions/runs/{run_id}')
-    if any(final.get(key) != run[key] for key in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event',
-                                                   'path', 'status', 'conclusion', 'repository', 'head_repository')):
+    if (any(final.get(key) != run[key] for key in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event',
+                                                   'path', 'status', 'conclusion', 'repository', 'head_repository')) or
+            final.get('run_started_at') != run.get('run_started_at')):
         raise StaleError('source run changed during capture')
     client.save_links()
     return observation
@@ -830,8 +874,8 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
     artifacts = pages('artifacts.json', f'actions/runs/{run_id}/artifacts?per_page=100', 'artifacts')
     by_name = validate_run_jobs(context, run, jobs)
     require(all(final[key] == run[key] for key in ('id', 'run_attempt', 'head_sha', 'head_branch', 'event',
-                                                   'path', 'status', 'conclusion', 'repository', 'head_repository')),
-            'final source authority mismatch')
+                                                   'path', 'status', 'conclusion', 'repository', 'head_repository')) and
+            final.get('run_started_at') == run.get('run_started_at'), 'final source authority mismatch')
 
     def artifact(name, producer, step):
         selected, provenance = select_attempt_artifact(artifacts, jobs, run, attempt, name, producer, step,
@@ -863,6 +907,8 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
                 for step in ('Require shared scanner definition input', 'Smoke test bundled scanner'):
                     required_step(by_name[item['job']], step)
                     item['steps'].append(step)
+    if ci_attempt.has_gate(workflow):
+        ci_attempt.validate_source(workflow, run, jobs)
     verify_saved_contents(observation, repo, record['workflow_sha'], '.github/workflows/ci.yml',
                           'record-workflow.yml', expected_blob=context['workflow_blob'])
     # The authenticated workflow actually used by this run owns the browser

@@ -328,6 +328,7 @@ def require_clean_adoption(root):
     except InputError as exc:
         raise StaleError('adoption build inputs unavailable') from exc
     required = ('scripts/ci-evidence.py', 'scripts/classify-ci-event.py',
+                'scripts/ci_attempt.py', 'scripts/ci-complete.py',
                 'scripts/verify-release-ci.mjs', 'scripts/required-postgres-tests.json',
                 '.github/workflows/ci.yml', '.github/workflows/pr-metadata.yml')
     if any(not (Path(root) / name).is_file() or (Path(root) / name).is_symlink() for name in required):
