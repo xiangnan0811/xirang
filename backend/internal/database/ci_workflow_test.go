@@ -67,6 +67,52 @@ func loadCIWorkflow(t *testing.T) ciWorkflow {
 	return workflow
 }
 
+func TestCICompleteWorkflow(t *testing.T) {
+	workflow := loadCIWorkflow(t)
+	job, ok := workflow.Jobs["ci-complete"]
+	if !ok || job.Name != "CI Complete" || job.If != "${{ always() }}" {
+		t.Fatal("missing or incorrectly gated CI Complete job")
+	}
+	dependencies := make(map[string]bool, len(job.Needs))
+	for _, need := range job.Needs {
+		if need == "ci-complete" || dependencies[need] {
+			t.Fatalf("invalid CI Complete dependency %q", need)
+		}
+		dependencies[need] = true
+	}
+	if len(dependencies) != len(workflow.Jobs)-1 {
+		t.Fatal("CI Complete must directly depend on every other job")
+	}
+	for id := range workflow.Jobs {
+		if id != "ci-complete" && !dependencies[id] {
+			t.Fatalf("CI Complete missing dependency %q", id)
+		}
+	}
+	if !maps.Equal(job.Permissions, map[string]string{"contents": "read", "actions": "read"}) || len(job.Steps) != 3 {
+		t.Fatal("invalid CI Complete permissions or steps")
+	}
+	checkout, verify, cancel := job.Steps[0], job.Steps[1], job.Steps[2]
+	if checkout.Name != "Checkout" || !checkoutFullSHAReference.MatchString(checkout.Uses) || checkout.If != "" ||
+		!maps.Equal(checkout.With, map[string]string{
+			"ref": "${{ github.sha }}", "fetch-depth": "2", "persist-credentials": "false",
+			"sparse-checkout-cone-mode": "false", "sparse-checkout": ".github/workflows/ci.yml\nscripts/classify-ci-event.py\nscripts/ci_attempt.py\nscripts/ci-complete.py\n",
+		}) {
+		t.Fatal("invalid CI Complete checkout")
+	}
+	if verify.Name != "Verify CI completion" || verify.Run != "python3 scripts/ci-complete.py" || verify.If != "" ||
+		!maps.Equal(verify.Env, map[string]string{"GH_TOKEN": "${{ github.token }}", "CI_WORKFLOW_SHA": "${{ github.workflow_sha }}", "CI_NEEDS": "${{ toJSON(needs) }}"}) {
+		t.Fatal("invalid CI Complete verifier")
+	}
+	if cancel.Name != "Reject cancelled CI gate" || cancel.If != "${{ cancelled() }}" || cancel.Run != "exit 1" {
+		t.Fatal("invalid CI Complete cancellation guard")
+	}
+	frontend := workflow.Jobs["frontend"]
+	step := slices.IndexFunc(frontend.Steps, func(step ciWorkflowStep) bool { return step.Name == "Test CI event classification" })
+	if step < 0 || frontend.Steps[step].Run != "python3 ../scripts/classify-ci-event.test.py\npython3 ../scripts/ci-complete.test.py\n" {
+		t.Fatal("CI gate regression tests must run with classifier tests")
+	}
+}
+
 func TestBackendCIRaceGateIncludesConcurrentStatePackages(t *testing.T) {
 	workflow := loadCIWorkflow(t)
 	if err := validateProtectedSourceWorkflow(workflow); err != nil {
@@ -170,6 +216,9 @@ func TestBackendCIRaceGateIncludesConcurrentStatePackages(t *testing.T) {
 					job.Steps[metadataCheckout].Uses = "actions/checkout@" + strings.Repeat("a", 41)
 				}},
 				{"metadata-sparse", func(job *ciWorkflowJob) { delete(job.Steps[metadataCheckout].With, "sparse-checkout") }},
+				{"metadata-missing-attempt-helper", func(job *ciWorkflowJob) {
+					job.Steps[metadataCheckout].With["sparse-checkout"] = "scripts/classify-ci-event.py\n"
+				}},
 				{"metadata-checkout-missing", func(job *ciWorkflowJob) { job.Steps = slices.Delete(job.Steps, metadataCheckout, metadataCheckout+1) }},
 				{"metadata-checkout-duplicate", func(job *ciWorkflowJob) { job.Steps = append(job.Steps, job.Steps[metadataCheckout]) }},
 			}
@@ -363,7 +412,7 @@ func validateProtectedSourceWorkflow(workflow ciWorkflow) error {
 				if step.If != metadataStepGate || !checkoutFullSHAReference.MatchString(step.Uses) ||
 					!maps.Equal(step.With, map[string]string{
 						"ref": "${{ github.sha }}", "fetch-depth": "2", "persist-credentials": "false",
-						"sparse-checkout-cone-mode": "false", "sparse-checkout": "scripts/classify-ci-event.py",
+						"sparse-checkout-cone-mode": "false", "sparse-checkout": "scripts/classify-ci-event.py\nscripts/ci_attempt.py\n",
 					}) || step.Run != "" || step.WorkingDirectory != "" || len(step.Env) != 0 {
 					return fmt.Errorf("%s invalid metadata checkout", protected.id)
 				}

@@ -478,31 +478,199 @@ func TestProductionToolchainInventoryFingerprintAndPartialPreflight(t *testing.T
 	}
 }
 
+func TestSplitToolchainPackagesBindBothPlatformsAndCheckNativeVersion(t *testing.T) {
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skip("production Worker supports amd64 and arm64")
+	}
+	inventory := productionToolchainInventory()
+	for index := range inventory.Packages {
+		pkg := &inventory.Packages[index]
+		if pkg.Runtime && (pkg.Name == "tesseract-ocr" || pkg.Name == "busybox") {
+			pkg.Version = ""
+			pkg.PlatformVersions = map[string]string{"linux/amd64": "1-r0", "linux/arm64": "2-r0"}
+		}
+	}
+	fingerprint, err := toolchainFingerprint(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, platform := range []string{"linux/amd64", "linux/arm64"} {
+		changed := cloneToolchainInventory(inventory)
+		for index := range changed.Packages {
+			if changed.Packages[index].Runtime && changed.Packages[index].Name == "tesseract-ocr" {
+				changed.Packages[index].PlatformVersions[platform] += "-changed"
+			}
+		}
+		got, err := toolchainFingerprint(changed)
+		if err != nil || got == fingerprint {
+			t.Fatalf("fingerprint did not bind %s: %q %v", platform, got, err)
+		}
+	}
+	reordered := cloneToolchainInventory(inventory)
+	for index := range reordered.Packages {
+		pkg := &reordered.Packages[index]
+		if pkg.PlatformVersions != nil {
+			amd64, arm64 := pkg.PlatformVersions["linux/amd64"], pkg.PlatformVersions["linux/arm64"]
+			pkg.PlatformVersions = map[string]string{"linux/arm64": arm64, "linux/amd64": amd64}
+		}
+	}
+	got, err := toolchainFingerprint(reordered)
+	if err != nil || got != fingerprint {
+		t.Fatalf("platform order changed fingerprint: %q %v", got, err)
+	}
+	inspection := matchingToolchainInspection(inventory)
+	ready := evaluateToolchainPreflight(context.Background(), inventory, inspection)
+	if !ready[capabilityspec.CapabilityImageOCR] || !ready[capabilityspec.CapabilityImageThumbnail] {
+		t.Fatalf("native versions rejected: %v", ready)
+	}
+	opposite := "linux/amd64"
+	if runtime.GOARCH == "amd64" {
+		opposite = "linux/arm64"
+	}
+	for _, pkg := range inventory.Packages {
+		if pkg.Runtime && pkg.Name == "tesseract-ocr" {
+			inspection.Packages[pkg.Name] = pkg.versionForPlatform(opposite)
+		}
+	}
+	ready = evaluateToolchainPreflight(context.Background(), inventory, inspection)
+	if ready[capabilityspec.CapabilityImageOCR] || !ready[capabilityspec.CapabilityImageThumbnail] {
+		t.Fatalf("opposite component version was not locally rejected: %v", ready)
+	}
+	inspection = matchingToolchainInspection(inventory)
+	inspection.Packages["tesseract-ocr"] = "stale-r0"
+	ready = evaluateToolchainPreflight(context.Background(), inventory, inspection)
+	if ready[capabilityspec.CapabilityImageOCR] || !ready[capabilityspec.CapabilityImageThumbnail] {
+		t.Fatalf("stale component version was not locally rejected: %v", ready)
+	}
+	inspection = matchingToolchainInspection(inventory)
+	for _, pkg := range inventory.Packages {
+		if pkg.Runtime && pkg.Name == "busybox" {
+			inspection.Packages[pkg.Name] = pkg.versionForPlatform(opposite)
+		}
+	}
+	for capability, available := range evaluateToolchainPreflight(context.Background(), inventory, inspection) {
+		if available {
+			t.Fatalf("opposite unowned runtime pin left %s available", capability)
+		}
+	}
+}
+
+func TestToolchainPackageCanonicalForms(t *testing.T) {
+	shared := toolchainPackage{Name: "bash", Version: "5.3.3-r1", Runtime: true}
+	payload, err := json.Marshal(shared)
+	if err != nil || string(payload) != `{"name":"bash","version":"5.3.3-r1","runtime":true}` {
+		t.Fatalf("shared package changed v3 canonical identity: %s %v", payload, err)
+	}
+	inventory := productionToolchainInventory()
+	for index := range inventory.Packages {
+		pkg := &inventory.Packages[index]
+		if pkg.PlatformVersions != nil {
+			pkg.Version = pkg.PlatformVersions["linux/amd64"]
+			pkg.PlatformVersions = nil
+		}
+	}
+	canonical, err := canonicalToolchainInventory(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type legacyPackage struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+		Runtime bool   `json:"runtime"`
+	}
+	legacy := struct {
+		SchemaVersion string               `json:"schema_version"`
+		BuilderBase   string               `json:"builder_base"`
+		RuntimeBase   string               `json:"runtime_base"`
+		APKInputs     []toolchainAPKInput  `json:"apk_inputs"`
+		Packages      []legacyPackage      `json:"packages"`
+		Components    []toolchainComponent `json:"components"`
+		Profiles      []toolchainProfile   `json:"profiles"`
+		Policies      []string             `json:"policies"`
+	}{canonical.SchemaVersion, canonical.BuilderBase, canonical.RuntimeBase, canonical.APKInputs, nil, canonical.Components, canonical.Profiles, canonical.Policies}
+	for _, pkg := range canonical.Packages {
+		legacy.Packages = append(legacy.Packages, legacyPackage{pkg.Name, pkg.Version, pkg.Runtime})
+	}
+	legacyPayload, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(productionToolchainSchemaVersion + "\x00"))
+	_, _ = hash.Write(legacyPayload)
+	fingerprint, err := toolchainFingerprint(inventory)
+	if err != nil || fingerprint != hex.EncodeToString(hash.Sum(nil)) {
+		t.Fatalf("legacy shared fingerprint changed: %q %v", fingerprint, err)
+	}
+	inspection := matchingToolchainInspection(inventory)
+	inspection.Packages["busybox"] = "different-shared-version"
+	for capability, available := range evaluateToolchainPreflight(context.Background(), inventory, inspection) {
+		if !available {
+			t.Fatalf("shared unowned runtime pin unexpectedly disabled %s", capability)
+		}
+	}
+	for _, invalid := range []toolchainPackage{
+		{Name: "bash", Runtime: true},
+		{Name: "bash", Version: "1-r0", Runtime: true, PlatformVersions: map[string]string{"linux/amd64": "1-r0", "linux/arm64": "2-r0"}},
+		{Name: "bash", Runtime: true, PlatformVersions: map[string]string{"linux/amd64": "1-r0"}},
+		{Name: "bash", Runtime: true, PlatformVersions: map[string]string{"linux/amd64": "1-r0", "linux/arm64": "1-r0"}},
+	} {
+		changed := cloneToolchainInventory(inventory)
+		for index := range changed.Packages {
+			if changed.Packages[index].Runtime && changed.Packages[index].Name == "bash" {
+				changed.Packages[index] = invalid
+			}
+		}
+		if _, err := toolchainFingerprint(changed); !errors.Is(err, ErrInvalidInvocation) {
+			t.Fatalf("accepted invalid package %+v: %v", invalid, err)
+		}
+	}
+}
+
 func TestProductionToolchainPackagePinsMatchAPKInputLock(t *testing.T) {
 	lock := readProductionAPKInputLock(t)
-	expected := map[string]map[string]bool{
-		"cgo-builder":    {},
-		"worker-runtime": {},
+	inventory := productionToolchainInventory()
+	canonical, err := canonicalToolchainInventory(inventory)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, packageValue := range productionToolchainInventory().Packages {
-		role := "cgo-builder"
-		if packageValue.Runtime {
-			role = "worker-runtime"
+	for index, packageValue := range inventory.Packages {
+		if packageValue.Name != canonical.Packages[index].Name || packageValue.Runtime != canonical.Packages[index].Runtime {
+			t.Fatal("embedded package inventory is not sorted")
 		}
-		pin := packageValue.Name + "=" + packageValue.Version
-		expected[role][pin] = true
 	}
-	for role, pins := range expected {
-		roots := lock.Profiles[role].Roots
-		if len(roots) != len(pins) {
-			t.Errorf("%s input lock has %d roots, want %d inventory pins", role, len(roots), len(pins))
+	for _, platform := range []string{"linux/amd64", "linux/arm64"} {
+		expected := map[string]map[string]bool{
+			"cgo-builder":    {},
+			"worker-runtime": {},
 		}
-		seen := make(map[string]bool, len(roots))
-		for _, pin := range roots {
-			if !pins[pin] || seen[pin] {
-				t.Errorf("%s input lock has unknown or duplicate inventory pin %q", role, pin)
+		for _, packageValue := range inventory.Packages {
+			role := "cgo-builder"
+			if packageValue.Runtime {
+				role = "worker-runtime"
 			}
-			seen[pin] = true
+			expected[role][packageValue.Name+"="+packageValue.versionForPlatform(platform)] = true
+		}
+		for role, pins := range expected {
+			profile := lock.Profiles[role]
+			if len(profile.Roots) != len(pins) {
+				t.Errorf("%s/%s input lock has %d roots, want %d inventory pins", role, platform, len(profile.Roots), len(pins))
+			}
+			seen := make(map[string]bool, len(profile.Roots))
+			for _, root := range profile.Roots {
+				name, _, ok := strings.Cut(root, "=")
+				if !ok {
+					t.Fatalf("invalid root %q", root)
+				}
+				pin := root
+				if version, ok := profile.PlatformOverrides[platform][name]; ok {
+					pin = name + "=" + version
+				}
+				if !pins[pin] || seen[pin] {
+					t.Errorf("%s/%s input lock has unknown or duplicate inventory pin %q", role, platform, pin)
+				}
+				seen[pin] = true
+			}
 		}
 	}
 }
@@ -582,7 +750,7 @@ func matchingToolchainInspection(inventory toolchainInventory) toolchainInspecti
 	}
 	for _, packageValue := range inventory.Packages {
 		if packageValue.Runtime {
-			inspection.Packages[packageValue.Name] = packageValue.Version
+			inspection.Packages[packageValue.Name] = packageValue.versionForPlatform(runtime.GOOS + "/" + runtime.GOARCH)
 		}
 	}
 	for _, component := range inventory.Components {

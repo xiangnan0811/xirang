@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "registry": "docker.io/linnea7171/xirang",
   "bases": {
     "go": "golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968",
@@ -9,6 +9,13 @@
   },
   "profiles": {
     "cgo-builder": {
+      "platform_overrides": {
+        "linux/amd64": {
+          "busybox": "1.37.0-r35",
+          "busybox-binsh": "1.37.0-r35",
+          "ssl_client": "1.37.0-r35"
+        }
+      },
       "base": "go",
       "roots": [
         "busybox-binsh=1.37.0-r32",
@@ -24,6 +31,13 @@
       ]
     },
     "clamav-builder": {
+      "platform_overrides": {
+        "linux/amd64": {
+          "busybox": "1.37.0-r34",
+          "busybox-binsh": "1.37.0-r34",
+          "ssl_client": "1.37.0-r34"
+        }
+      },
       "base": "alpine",
       "roots": [
         "build-base=0.5-r3",
@@ -54,6 +68,13 @@
       }
     },
     "supercronic-builder": {
+      "platform_overrides": {
+        "linux/amd64": {
+          "busybox": "1.37.0-r35",
+          "busybox-binsh": "1.37.0-r35",
+          "ssl_client": "1.37.0-r35"
+        }
+      },
       "base": "go",
       "roots": [
         "busybox-binsh=1.37.0-r32",
@@ -68,6 +89,14 @@
       ]
     },
     "core-runtime": {
+      "platform_overrides": {
+        "linux/amd64": {
+          "busybox": "1.37.0-r34",
+          "busybox-binsh": "1.37.0-r34",
+          "ssl_client": "1.37.0-r34",
+          "sqlite": "3.54.1-r1"
+        }
+      },
       "base": "nginx",
       "roots": [
         "bash=5.3.3-r1",
@@ -99,6 +128,13 @@
       ]
     },
     "worker-runtime": {
+      "platform_overrides": {
+        "linux/amd64": {
+          "busybox": "1.37.0-r34",
+          "busybox-binsh": "1.37.0-r34",
+          "ssl_client": "1.37.0-r34"
+        }
+      },
       "base": "alpine",
       "roots": [
         "bash=5.3.3-r1",

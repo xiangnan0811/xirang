@@ -1,6 +1,6 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:cc2245a8c89e61fda1a32adbf884c244bae6983dd099a283ad51e3f6bdadc8dd AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:80a4ce3a77a332ab111dba55a4150b25c903d883c141a5e88b30cfaacb114a27 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:d6a12939babbd8b3366d5b08bd54d24ed08a61e6119d98c56c90e36c6abc3357 AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:0bbae070fe99776637bb0297dabc2c5e01b07d968cb543c5595a0da6f85de2d2 AS worker-runtime-inputs
 
 # Retained golang:1.27.5-alpine3.24 platform images; upstream identities are in the lock.
 FROM docker.io/linnea7171/xirang@sha256:a9170311b242da49b47c49bb92271436e180db03ce3d14c606a3226092e7291b AS worker-builder
@@ -11,17 +11,12 @@ ARG TARGETARCH
 
 COPY backend/go.mod backend/go.sum ./
 RUN --network=none --mount=from=cgo-builder-inputs,source=/inputs,target=/build-inputs \
-    sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- \
-      busybox-binsh=1.37.0-r32 \
-      busybox=1.37.0-r32 \
-      gcc=15.2.0-r5 \
-      libcrypto3=3.5.10-r0 \
-      libssl3=3.5.10-r0 \
-      musl-dev=1.2.6-r3 \
-      musl-utils=1.2.6-r3 \
-      musl=1.2.6-r3 \
-      ssl_client=1.37.0-r32 \
-      zlib=1.4-r0
+    case "$TARGETARCH" in \
+      amd64) set -- busybox-binsh=1.37.0-r35 busybox=1.37.0-r35 gcc=15.2.0-r5 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-dev=1.2.6-r3 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r35 zlib=1.4-r0 ;; \
+      arm64) set -- busybox-binsh=1.37.0-r32 busybox=1.37.0-r32 gcc=15.2.0-r5 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-dev=1.2.6-r3 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r32 zlib=1.4-r0 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- "$@"
 RUN go mod download
 
 COPY backend/ ./
@@ -42,31 +37,12 @@ ARG TARGETARCH
 # Keep the complete APK transaction outside the final filesystem. Its retained
 # manifest and explicit roots are checked before an offline installation.
 RUN --network=none --mount=from=worker-runtime-inputs,source=/inputs,target=/build-inputs \
-    sh /build-inputs/install.sh worker-runtime "$TARGETARCH" -- \
-      bash=5.3.3-r1 \
-      busybox-binsh=1.37.0-r31 \
-      busybox=1.37.0-r31 \
-      clamav=1.4.4-r0 \
-      ffmpeg=8.0.1-r1 \
-      font-noto-cjk=0_git20220127-r1 \
-      font-noto=2026.11.01-r0 \
-      gzip=1.14-r3 \
-      libcrypto3=3.5.10-r0 \
-      libexpat=2.11.0-r0 \
-      libreoffice=25.8.1.1-r5 \
-      libssl3=3.5.10-r0 \
-      musl-utils=1.2.5-r24 \
-      musl=1.2.5-r24 \
-      poppler-utils=25.12.0-r0 \
-      python3=3.12.16-r0 \
-      ssl_client=1.37.0-r31 \
-      tesseract-ocr-data-chi_sim=5.5.1-r0 \
-      tesseract-ocr-data-eng=5.5.1-r0 \
-      tesseract-ocr=5.5.1-r0 \
-      vips-tools=8.17.3-r1 \
-      xz=5.8.5-r0 \
-      zlib=1.4-r0 \
-      zstd=1.6.0-r1
+    case "$TARGETARCH" in \
+      amd64) set -- bash=5.3.3-r1 busybox-binsh=1.37.0-r34 busybox=1.37.0-r34 clamav=1.4.4-r0 ffmpeg=8.0.1-r1 font-noto-cjk=0_git20220127-r1 font-noto=2026.11.01-r0 gzip=1.14-r3 libcrypto3=3.5.10-r0 libexpat=2.11.0-r0 libreoffice=25.8.1.1-r5 libssl3=3.5.10-r0 musl-utils=1.2.5-r24 musl=1.2.5-r24 poppler-utils=25.12.0-r0 python3=3.12.16-r0 ssl_client=1.37.0-r34 tesseract-ocr-data-chi_sim=5.5.1-r0 tesseract-ocr-data-eng=5.5.1-r0 tesseract-ocr=5.5.1-r0 vips-tools=8.17.3-r1 xz=5.8.5-r0 zlib=1.4-r0 zstd=1.6.0-r1 ;; \
+      arm64) set -- bash=5.3.3-r1 busybox-binsh=1.37.0-r31 busybox=1.37.0-r31 clamav=1.4.4-r0 ffmpeg=8.0.1-r1 font-noto-cjk=0_git20220127-r1 font-noto=2026.11.01-r0 gzip=1.14-r3 libcrypto3=3.5.10-r0 libexpat=2.11.0-r0 libreoffice=25.8.1.1-r5 libssl3=3.5.10-r0 musl-utils=1.2.5-r24 musl=1.2.5-r24 poppler-utils=25.12.0-r0 python3=3.12.16-r0 ssl_client=1.37.0-r31 tesseract-ocr-data-chi_sim=5.5.1-r0 tesseract-ocr-data-eng=5.5.1-r0 tesseract-ocr=5.5.1-r0 vips-tools=8.17.3-r1 xz=5.8.5-r0 zlib=1.4-r0 zstd=1.6.0-r1 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    sh /build-inputs/install.sh worker-runtime "$TARGETARCH" -- "$@"
 
 RUN addgroup -S -g 10000 asset-worker && \
 	    adduser -S -D -H -u 10000 -G asset-worker -s /sbin/nologin asset-worker && \

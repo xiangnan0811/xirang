@@ -1,0 +1,72 @@
+{
+  "arch": "arm64",
+  "attempt": "1",
+  "decision": "UPSTREAM_PENDING",
+  "findings": [
+    {
+      "FixedVersion": "1.37.0-r35",
+      "InstalledVersion": "1.37.0-r32",
+      "PkgName": "busybox",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r32",
+      "index_sha256": "805741d8c4a72840dbcf6eff6da92bb8db5050841beb46fdfc2816d857a73ae2",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r33",
+      "InstalledVersion": "1.37.0-r32",
+      "PkgName": "busybox",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r32",
+      "index_sha256": "805741d8c4a72840dbcf6eff6da92bb8db5050841beb46fdfc2816d857a73ae2",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r35",
+      "InstalledVersion": "1.37.0-r32",
+      "PkgName": "busybox-binsh",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r32",
+      "index_sha256": "805741d8c4a72840dbcf6eff6da92bb8db5050841beb46fdfc2816d857a73ae2",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r33",
+      "InstalledVersion": "1.37.0-r32",
+      "PkgName": "busybox-binsh",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r32",
+      "index_sha256": "805741d8c4a72840dbcf6eff6da92bb8db5050841beb46fdfc2816d857a73ae2",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r35",
+      "InstalledVersion": "1.37.0-r32",
+      "PkgName": "ssl_client",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r32",
+      "index_sha256": "805741d8c4a72840dbcf6eff6da92bb8db5050841beb46fdfc2816d857a73ae2",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r33",
+      "InstalledVersion": "1.37.0-r32",
+      "PkgName": "ssl_client",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r32",
+      "index_sha256": "805741d8c4a72840dbcf6eff6da92bb8db5050841beb46fdfc2816d857a73ae2",
+      "status": "UPSTREAM_PENDING"
+    }
+  ],
+  "image_id": "sha256:7a7d38b7dfe242fc91f2887c678ba30f854276a678d397daed4cfd35f41f8579",
+  "manifest_sha256": "f4a226846fa676ab3ee99a4455457b45f9b47a267b72a839b5d10506555294f5",
+  "report_sha256": "de62bd42c92c0d58915b8acd5c151f59971093fc81bf2a6859fab48590a92428",
+  "role": "cgo-builder",
+  "run_id": "50300244501"
+}

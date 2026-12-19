@@ -294,6 +294,24 @@ PR 打开、更新提交、重新打开及编辑均触发 CI 和独立的
 通过 GitHub API 读取当前 PR 标题并复用标题校验脚本；API 失败或标题为空即失败。
 旧工作流定义的历史运行重跑仍使用其原始行为，应核对当前标题对应的有效检查结果。
 
+`CI Complete` 直接等待全部 CI 作业，按 `always()` 进入汇总并拒绝取消。普通 PR、
+Release PR 和 `main` push 的源码路径要求分类及所有依赖成功，并从当前 attempt 的
+jobs 清单逐项核对实际执行，包括 PostgreSQL 分片与汇总、后端各路与汇总、前端、
+浏览器、定时备份、迁移、文档、扫描器及两个架构的 Core、Worker 闭包与构建扫描。
+仅检查矩阵的整体结果无法发现缺少某个架构。汇总不重复执行测试，也不等待自身的终态。
+下游取证、源码复用和发布还要核对该版本工作流声明的汇总本身已执行成功。
+
+对于含镜像安全判定的工作流，四个镜像作业均须成功执行扫描、判定及证据上传。
+严格确认与上游等待两步必须恰好一项成功、另一项明确跳过。普通开发 CI 允许
+[符合条件的上游等待结果](#镜像安全判定)，Release PR 只能严格通过。metadata 复用
+原始整次源码判定，不能将告警变成发行资格。审阅时分别核对完整门禁与发行条件。
+
+完整重跑选择 **Re-run all jobs**。失败作业重跑或指定作业重跑可能为未执行的成功作业
+分配新 ID 和新 `run_attempt`。除核对仓库、run、attempt、head SHA、作业和关键步骤，
+还须将执行时间与本次 `run_started_at` 比较，排除沿用的旧执行。PR jobs 的 head SHA
+与实际检出的合并候选 SHA 分别核对。后端完成证明和 PostgreSQL 分片制品仍独立绑定
+本次执行。保留原始证据的步骤见[可恢复 CI 取证](#可恢复-ci-取证)。
+
 CI 的 `CI Event Classification` 记录事件、实际 checkout 和来源身份。只有 `edited`
 事件的变化明确仅含标题或正文，且权威 PR 状态、候选源码和可用来源记录均匹配，
 才归类为 metadata；未知变化、身份漂移或证据缺失／不可读取均保守运行完整源码检查。
@@ -325,6 +343,10 @@ neutral 等非成功终态，或证据不可读取、身份不匹配、验证超
 其余源码作业仍在作业级排除 metadata。metadata 的实际步骤状态、来源及新 check 身份
 和有效保护状态须在 GitHub 上逐项验证，不能仅凭配置推断通过。
 
+metadata 路径的 `CI Complete` 在三个验证者结束后运行。仅分类和三个验证者应当成功，
+其余源码依赖必须明确跳过。验证者在来源完成后核对整套源码作业，不能仅依赖来源
+workflow 的结论。汇总再次读取固定来源，若等待期间来源已重跑或不再成功，立即阻断。
+
 使用新版 PR Overview 时，可从页首 `Merge status` 查看 required、等待及实际结论，
 在 `Checks` 按提交、workflow 和运行查看步骤与日志；同时核对当前候选的有效合并状态。
 metadata 验证成功不能代替合并后同 SHA `main` push 的完整 CI 或发布证明。
@@ -333,6 +355,28 @@ CI 将 push 与 PR 的并发组分开：同一 PR 的 opened／synchronize／reo
 可替代较旧的同组源码运行，每次 edited 使用独立运行组，不取消其他源码运行或同 SHA
 的 main push。PR Metadata 使用独立的 PR 并发组，只取消其自身较旧的标题运行。
 合并后的正文仍可用于 Release Please override 和发行说明审阅，规则见[发布手册](release.md)。
+
+### 启用完整合并检查
+
+1. 在改动进入 `main` 前人工核对完整运行和 `CI Complete`。确认该名称在最近七天内
+   由本仓库 GitHub Actions 成功报告。先让仍需合并的旧 PR 更新到包含该工作流的基线，
+   确认当前候选均已产生同名检查。旧定义的重跑不会新增作业。
+2. 保存 `gh api repos/{owner}/{repo}/branches/main/protection` 的当前配置，核对
+   `gh api repos/{owner}/{repo}/rules/branches/main`。在 Settings → Branches 编辑
+   `main` 的现有保护规则，在 required status checks 中追加 `CI Complete`，来源选择
+   GitHub Actions（App ID `15368`）。保留 `PR Title`、`Backend Test & Build`、
+   `Frontend Test & Build`、`Doc Freshness Check` 的原应用绑定、严格同步、管理员约束、
+   会话解决要求及其余设置。不要以同名任意来源检查替代。
+3. 再读保护配置，确认 `required_status_checks.checks` 包含全部五项且 `strict=true`。
+   在当前 PR 的合并框及 GraphQL `statusCheckRollup` 核对当前 suite 的 `CI Complete`
+   为 `isRequired=true`，确认等待期间阻断、完成后明确成功。分别观察完整 PR 与仅编辑
+   标题或正文的 PR。合并后另核同 SHA 的 `main` push。未看到实际保护前仍按过渡期处理。
+4. 若需回滚，先仅移除新增的 required 项，复核原四项和其它设置，再按 PR 流程回退
+   工作流和配套验证策略。回滚期间人工等待全部必跑作业和整个 CI 成功。
+
+[GitHub 对 required checks 的处理](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+接受 `skipped` 和 `neutral`。保护设置本身无法区分这些结论和明确成功，不能为汇总添加
+会跳过整个作业的条件，也不能以合并按钮可用代替当前候选取证。
 
 ### 可恢复 CI 取证
 
@@ -388,13 +432,17 @@ workflow，相关 source job 和 check 已成功。当前 snapshot verifier 要�
 变化，保留实际可得的部分证据并明确记录缺口，不能事后补造 pending 或以其他运行
 代替；失败终态也不能记为成功。
 
+pending 时允许 `CI Complete` 尚未登记。已登记的汇总须保留 job 和 check ID，
+终态逐一核对。成功终态不能缺少源码或 metadata 汇总。收尾复核期间若保护要求变化，
+本次观察失效，不能把之后启用的保护记作本次已验证的状态。
+
 私有 case 连同原始 request、各阶段 receipt、原始 ZIP、实际 Go verifier 和命令输出
 一并保留。完成后执行离线 `verify`，确认 `state=complete`、`verification=passed`；
 需要当前采用或 PR 保护结论时另核 `live_eligibility` 和有效 required checks，分别
 记录观察时间与结果。部分或未完成的 case 如实报告，不能称为完整四阶段证明。
 
-源码取证按已认证的执行工作流精确匹配作业身份。原有流程为 15 项，增加 `Scanner Definitions`
-后为 16 项，再增加三个 PostgreSQL 分片后为 19 项，加入三个后端执行作业后为 22 项。
+源码取证按已认证的执行工作流精确匹配作业身份，包括该版声明的 `Scanner Definitions`、
+PostgreSQL 分片、后端执行作业和 `CI Complete`。矩阵按架构逐项验证。
 不同版本的作业集合不能互换。保留旧流程的原始记录和不可变 receipt；复验须使用与
 证据身份相符的工具和工作区，不能把历史结论作为新的实时资格。
 
@@ -505,10 +553,11 @@ PR 源码完成证明后若因标题或正文 `edited` 产生新一轮检查，�
 前端和文档分别为 `2/17/6`，共 25 项；历史工作流为 `14/17/6`，共 37 项），或在编辑触发
 新完整源码证明时等于当前新 source case 的 tuple。该路径仍保持无写入只读，网络操作仅限认证
 REST GET（含 `filter=latest`、`filter=all` 与 `actions/runs` 完整分页及返回前二次复核）
-和固定只读 `POST /graphql` PR rollup 查询（禁止 GraphQL mutation），核对四个 required
-名称／App 15368 在两份 REST 集合中均恰为“基线旧 check + 声明当前 check”、相关工作流运行集合
-恰为基线与当前声明的并集，且四个当前 check 在 `OPEN`／`MERGEABLE`／`CLEAN` 的 PR rollup
-中均为 `COMPLETED`／`SUCCESS`／`isRequired=true`。额外运行或 check、未知 suite、将基线当当前
+和固定只读 `POST /graphql` PR rollup 查询（禁止 GraphQL mutation），核对受保护名称／App
+15368 在两份 REST 集合中均恰为“基线旧 check + 声明当前 check”、相关工作流运行集合
+恰为基线与当前声明的并集，且当前必需检查在 `OPEN`／`MERGEABLE`／`CLEAN` 的 PR rollup
+中均为 `COMPLETED`／`SUCCESS`／`isRequired=true`。新工作流在原四项保护的过渡期也须
+核对 `CI Complete` 成功，只有追加第五项后才能声明平台强制。额外运行或 check、未知 suite、将基线当当前
 或第二轮编辑观察均返回 `blocked`；声明身份、attempt、PR 或指针漂移返回 `state=stale`、
 `live_eligibility=blocked`。
 
@@ -663,7 +712,35 @@ Docker Hub、不读取发布凭据，也不创建远端 digest、manifest 或 pr
 attestation。
 
 每个矩阵任务都检查本地镜像的 `.Os`、`.Architecture` 与矩阵值匹配，并要求
-`.Id` 与 Buildx `imageid` 输出相等且非空。在默认 64 MiB `/dev/shm` 下，同一 image ID 的内置扫描器必须通过 `scripts/test-bundled-scanner.py`。大归档先放入 66 MiB 的数据，再放入嵌套 ZIP，分别验证清洁结果和 EICAR 测试特征检出。ARJ 用例验证普通数据误匹配时能完成扫描、有效嵌入归档可处理、损坏的顶层归档和已识别但截断的嵌入归档不能通过。Trivy 使用该 ID 并设置 `TRIVY_PLATFORM`、`HIGH,CRITICAL`、`exit-code: 1` 和 `ignore-unfixed: true`。随后以架构专属的 Compose tag/project 验证 Core 就绪。
+`.Id` 与 Buildx `imageid` 输出相等且非空。在默认 64 MiB `/dev/shm` 下，同一 image ID 的内置扫描器必须通过 `scripts/test-bundled-scanner.py`。大归档先放入 66 MiB 的数据，再放入嵌套 ZIP，分别验证清洁结果和 EICAR 测试特征检出。ARJ 用例验证普通数据误匹配时能完成扫描、有效嵌入归档可处理、损坏的顶层归档和已识别但截断的嵌入归档不能通过。Trivy 按本地镜像 ID 和 `TRIVY_PLATFORM` 执行下述判定。随后以架构专属的 Compose tag/project 验证 Core 就绪。
+
+#### 镜像安全判定
+
+两个架构的 Core 和 Worker 均必须扫描。源码 CI 保留 `HIGH,CRITICAL` 和 `ignore-unfixed: true`
+的原有报告范围。Trivy 输出 JSON 和软件包清单，`exit-code: 0` 只将发现项交给紧随其后的
+`Evaluate image security` 判定。扫描执行失败、报告不完整、证据上传失败均阻断。没有发现项时
+`Confirm strict image security` 才能成功。普通开发 PR 和普通 main push 还可以按下表处理。
+
+|发现项|开发资格|发行资格|
+|---|---|---|
+|所有发现均为继承的 Alpine HIGH 且 `UPSTREAM_PENDING`|告警通过|阻断|
+|`FIX_AVAILABLE`，该架构官方已提供达到或高于修复要求的版本|阻断并更新|阻断|
+|新增或变更包、CRITICAL、其他生态、秘密、未知或不受支持|阻断|阻断|
+
+PR 绑定合成提交的实际 base/head，main push 绑定事件 `before` 与 `after`。按镜像角色、架构、
+安装版本以及 APK 内容摘要或基础镜像平台摘要确认继承。Core 只叠加 Worker 实际归档安装的包。
+同版本重叠的 Core 与 Worker 包要求双方来源均未变化。这个判断证明同一依赖已在基线中，
+不代表当时安全库就已收录该公告。相同版本换字节也不能沿用。
+
+仅对 [Alpine 仍支持](https://alpinelinux.org/releases/) 的 3.23 main 使用该规则，截止 2027-11-01。
+用基线保留的原生 Alpine 镜像和其自带的公钥读取当次官方签名索引，按 `apk version` 比较各项修复
+门槛。目标包缺失、过旧或无法取得可信索引时按未知处理。上游发布后，在下一次源码扫描中重新判定，
+不能使用永久豁免或跨架构替代。metadata 只复用既有源码结果，不刷新上游。构建输入按下文的
+[输入扫描与发行资格](#输入扫描与发行资格)判定，定期审计仍执行严格扫描。
+
+在作业摘要、日志及 `image-security-<角色>-<架构>-<attempt>` 证据中查看结果。原始报告可能含有秘密，
+仅保留报告摘要和判定所需字段。`Report upstream pending` 与严格证明互斥。告警通过仍须按原要求完成
+所有其他作业。Release Please 分支或发行清单变化采用严格判定，GitHub Release 和镜像发布另核主干严格证明。
 
 正式发布所需的按 digest 推送、远端 digest 扫描、multi-arch manifest/tag 提升、
 凭据使用和 provenance attestation，仍只由[发布手册](release.md)规定的发布工作流
@@ -720,13 +797,138 @@ worktree，不按工具名称维护清单；Docker 自身所需的构建控制�
 
 ### 构建输入保留与更新
 
+#### 版本策略与上游异常处置
+
+默认沿用已验证且仍受支持的精确版本。安全修复、支持期结束、兼容性或明确的功能需求才触发更新。
+PR 说明升级原因、所需的最低版本、两个架构的实际差异和回滚目标。同一稳定分支中优先选满足要求、
+改动最少的版本。上游出现更新版本本身不触发采用。历史归档仍须接受当前扫描，扫描失败不能以
+过去的成功抵消。默认共享直接依赖版本，需要差异时按平台分别锁定，两个架构执行相同的验签、
+断网重放、功能验证及安全扫描。仓库最新可用版本仍可能缺少必要修复，不能据此豁免扫描。
+
+出现缺包时先区分上游未发布、镜像分发延迟、索引读取失败与已替换的旧版本。记录架构、稳定分支、
+所需及可用版本、时间和官方构建记录。以下时间是维护建议，不是上游承诺，也不是自动重试策略。
+
+|持续时间|维护动作|
+|---|---|
+|0～3 小时|保留候选，按需观察，避免重复启动采集|
+|3～6 小时|比较官方构建日志与多个镜像，同一 Alpine 分支逐架构核实|
+|6～12 小时|检查历史输入能否保留无关版本，缩小更新范围|
+|12～24 小时|确认基础设施状态，核对已有工单并向上游提供可复现的版本差异|
+|24～48 小时|评估同一稳定分支的其他可信归档，仍须核实原始签名与完整性|
+|超过 48 小时|按实际交付紧迫性复核替代基线或应急构建成本，变更信任边界需单独决策|
+
+等待期间保持完整 CI 和发布门禁。不要混装不同 Alpine 分支，也不要为赶进度放松签名、扫描或跨架构约束。
+
+#### 分架构固定版本
+
+仅使用共同版本时继续使用规格与锁的 `schema_version: 1`。需要在某个角色中固定不同的直接依赖
+版本时，将 `spec.json` 的 `schema_version` 设为 `2`，保留默认 `roots`，在对应角色内增加
+`platform_overrides`。例如，下面的局部示例表示只替换 amd64 的 BusyBox 系列，arm64 沿用
+`roots` 中的精确版本。示例仅说明结构，采用前逐个平台确认修复要求和实际供应。
+
+```json
+{
+  "platform_overrides": {
+    "linux/amd64": {
+      "busybox": "1.37.0-r34",
+      "busybox-binsh": "1.37.0-r34",
+      "ssl_client": "1.37.0-r34"
+    }
+  }
+}
+```
+
+只允许 `linux/amd64`、`linux/arm64`。覆盖只能替换已有包的版本，不得删除或增加包、写入范围、
+重复默认版本或同时覆盖同一个包的两端。两端版本收敛后改回共同默认值并移除冗余覆盖，
+所有角色均无差异时回到 v1。基础镜像来源和 ClamAV 源码仍共享。新锁保留配方声明，原生
+manifest 和安装器使用解析后的本机精确列表。按同一架构检查共享组件的兼容性与配套子包，
+尤其注意内置 Worker 不能降级 Core 已安装的包。扫描器、文档转换工具、编译器等影响处理行为的
+依赖优先同版，产生差异须在 PR 说明两端版本、变更依据和功能兼容性证据。
+
+#### 选择性更新
+
+原有完整采集流程继续可用。若仅需修改少数包，在维护分支修改 `deploy/build-inputs/spec.json`
+中的直接依赖，同时加入仅供本次采集使用的 `deploy/build-inputs/refresh.json`。只修改直接依赖时
+该文件内容为 `{}`。需要联动升级的传递包按角色明确列出目标版本。例如，Core 的 `sqlite` 在
+配方中更新，另两个角色需要同步升级已安装的运行库时，可使用以下结构，具体版本以核对结果为准。
+
+```json
+{
+  "clamav-builder": ["sqlite-libs=3.54.1-r1"],
+  "worker-runtime": ["sqlite-libs=3.54.1-r1"]
+}
+```
+
+传递依赖也可以按平台单独选择。下面仅展示 `refresh.json` 的写法，正式版本须满足当时的门禁。
+
+```json
+{
+  "worker-runtime": {
+    "linux/amd64": ["cups-libs=2.4.21-r0"],
+    "linux/arm64": ["cups-libs=2.4.20-r0"]
+  }
+}
+```
+
+只更新一个架构时省略另一个键。两端共同的联动项可放进同级 `common` 数组，不能再在平台数组
+重复指定该包。旧式角色数组继续表示共同选择。平台专属项必须存在于该平台原有事务，不能用来
+覆盖直接依赖。仅传递依赖有差异时，无需升级规格版本。未指定的部分仍按各自的历史输入冻结。
+
+本地可从未修改的已采用基线目录进行预检。以下示例在 `main` 检出目录执行，候选文件位于另一个目录。
+
+```bash
+python3 scripts/build-inputs.py preflight --baseline deploy/build-inputs \
+  --spec "$CANDIDATE/spec.json" --updates "$CANDIDATE/refresh.json"
+```
+
+维护工作流在预检时固定一次 `main` 提交。两个原生采集任务与汇总均读取该提交的配方、锁和
+清单。预检只计算哪些精确包能由已有输入提供。两个架构可从不同的旧传递版本更新到同一指定版本，
+仅单一架构原有的传递包只在该架构处理。正式采集从保留仓库按平台摘要拉取基础镜像与角色归档，
+核对内容身份，并以基础镜像自带密钥验证 APK。未解冻的包以本地文件参与安装，求解冲突时
+先查明必须联动的包，再逐项修改候选。不会自动解冻同名系列或扩大升级范围。
+
+更换基础镜像、移除直接依赖或改变安装器时，应移除维护分支的 `refresh.json` 并按完整采集流程
+重建。没有这个文件时，预检和采集始终走完整路径。不要把临时选择文件带进采用 PR。
+采用前逐角色比较两架构 `installed` 与 `apks` 的增删、版本、摘要和 Worker 投影，复核联动原因，
+特别检查 Core 与 Worker 共用的包在组合安装时没有降级。候选必须自包含，保留所有复用的实际 APK，
+并通过原有断网重放、扫描、证明与整体验收。需要回退时使用此前已采用且仍符合当前安全门槛的整套输入。
+
+#### 按需监测上游版本
+
+[Watch APK Build Inputs](../../.github/workflows/watch-build-inputs.yml) 在工作流进入默认分支后
+每 6 小时检查一次，也可从 `main` 手动触发。需要等待上游时，把候选配方提交推到单独的
+`watch-apk` 分支。这个名字不匹配正式采集的 `build-inputs/**`。结束观察时移除该观察分支。
+没有观察分支时跳过预检。每次只能观察一套候选，更新前先确认不会覆盖其他维护者的观察。
+
+工作流只运行 `main` 上的代码，按观察分支同一提交读取 `spec.json` 和可选的 `refresh.json`，
+基础镜像需与 `main` 一致。仅使用已有 GitHub 只读权限，不登录 Docker Hub，不执行候选脚本，
+也不触发采集、采用或发布。每次有效观察都在 Actions 摘要显示当前状态，首次观察或状态变化时
+添加 notice 或 warning。所需精确版本仍不可用时，其他可选版本的变化只更新摘要。工作流
+不会主动发邮件、创建工单或发送聊天消息。状态制品保留 30 天，
+没有可用历史时按首次观察处理。工作流执行成功只表示完成观察，是否缺包以摘要为准。
+
+#### 双架构开发输入基线
+
+[采集运行 50300244501](https://github.com/xiangnan0811/xirang/actions/runs/50300244501/attempts/1)
+的配方提交为 `2123c55954bc0cd5cae4550569fbb77a79aab206`，已验证的 lock SHA-256 为
+`55515fda0646069f3bbf85fa1a7409dba3e55951015f80de8bb7dd5c9f8b984a`。
+四个基础镜像保持原平台摘要。amd64 的两个 Go 构建角色升级 BusyBox 系列至 `1.37.0-r35`，
+三个 Alpine 3.23 角色升级至 `1.37.0-r34`，按角色更新 SQLite 或其运行库至 `3.54.1-r1`，
+Worker 更新 `cups-libs` 至 `2.4.21-r0`。五个 amd64 事务严格通过。
+
+arm64 五个事务保留已采用的原始归档，逐角色的 `UPSTREAM_PENDING` 回执在
+`deploy/build-inputs/security/arm64/`。整份锁仅供开发，不可用于正式发行。重新采集时核对最新
+官方供应和扫描结果，逐项处理仍然存在的报告。只有全部角色严格通过，才能采用不含此限制的新锁。
+
+#### 原生采集与证明
+
 精确版本更新仍负责安全维护；历史可重建性还需要保存原始输入。
 本仓库采用完整 APK 输入归档，并保留它们安装所依赖的原始基础镜像：
 
 | 路径 | 能保证的范围 | 维护与存储取舍 |
 | --- | --- | --- |
 | 持续更新精确版本 | 及时修复当前分支的兼容性与安全问题 | 仍需双架构验证；不保留已消失的旧版本，单独采用无法保证历史构建 |
-| 完整 APK 集合＋基础镜像保留（采用） | 保存过的精确安装事务可验签、核对内容并断网重放 | 当前四种事务各两份清单；新增 ClamAV 构建事务后为五种，保存原始压缩 APK 和必要的基础层，复用共享 CGO 输入 |
+| 完整 APK 集合＋基础镜像保留（采用） | 保存过的精确安装事务可验签、核对内容并断网重放 | 五种事务各两份清单，保存原始压缩 APK 和必要的基础层，复用共享 CGO 输入 |
 | 另外保留已安装的工具链／运行依赖镜像 | 可直接复用安装结果，减少重复安装时间 | 仍需双架构构建、扫描、来源证明和保留策略；若还保留 APK，会增加安装结果层的存储与维护对象 |
 
 已安装依赖镜像目前只用于采集验收与扫描，不另外长期发布。后续若安装时间成为
@@ -747,7 +949,7 @@ roots 固定具体包名和版本，不使用可由多个包满足的虚拟名�
 明确选择 `openssh-client-default`，避免 `openssh-client` 在 default 与 krb5 provider
 之间重新选择；当前精确版本以输入规格和 lock 为准。
 
-当前输入采用提交 `ab2c21109ab69668fa0cc85d88ba86fd16210d3b` 的[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/48725813528)。同次运行的 lock、十份 manifest 和 Worker 投影均经来源绑定的签名证明及内容核验。Go 来源为 `golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968`。双架构 Core 同步采用 OpenSSH 10.2_p1-r2，Worker 的传递依赖 `dbus-libs` 更新为 1.16.6-r0。
+[双架构开发输入基线](#双架构开发输入基线)沿用的上一版归档来自提交 `ab2c21109ab69668fa0cc85d88ba86fd16210d3b` 的[原生双架构采集](https://github.com/xiangnan0811/xirang/actions/runs/48725813528)。当时的 lock、十份 manifest 和 Worker 投影均经来源绑定的签名证明及内容核验。Go 来源为 `golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968`。双架构 Core 同步采用 OpenSSH 10.2_p1-r2，Worker 的传递依赖 `dbus-libs` 更新为 1.16.6-r0。
 
 先前提交 `f2eb82e7aff90b3b00da64655e09f2d5ef755bd4` 的[原生采集 Q2](https://github.com/xiangnan0811/xirang/actions/runs/42972630089)使用 Go 1.27.4。
 Core 保留 Nginx 基础镜像，并以 `libxslt=1.1.43-r4` 直接 root 将基础镜像内 r3 升级为 r4，
@@ -767,7 +969,17 @@ libxslt r3 → r4。必须审阅完整八事务及其生成投影，不能只核
 输入采集成功不代表最终产品镜像、正式发行或生产部署已完成。
 
 [Preserve Build Inputs](../../.github/workflows/build-inputs.yml)在 `build-inputs/**`
-维护分支的相关文件 push 或手动执行时，分别使用原生 amd64 与 arm64 runner。
+维护分支的相关文件 push 或手动执行时，先检查 amd64 和 arm64 两端的精确包版本。
+任一架构缺包或索引无法核实时，两端都不启动采集，避免在已知另一端无法安装时写入单架构归档。
+维护者也可在推送前运行 `python3 scripts/build-inputs.py preflight`，用 `--spec <路径>` 检查候选配方。
+
+预检读取固定基础镜像安装前的包清单，按其 Alpine 分支检查官方 main 和 community 索引。
+基础镜像已提供的同版本包可直接满足要求。更换基础镜像时，工具通过 Docker 读取对应平台的
+安装数据库。缺包时按架构、角色和版本核对上游供应情况，下载或解析失败时先排查索引读取问题。
+预检只判断当时的直接依赖可用性，不能证明传递依赖可解、APK 可下载或来源可信。
+推送前后仓库内容可能变化，采集开始后的单架构失败仍可能留下独立的输入归档。
+
+预检通过后，原生 amd64 与 arm64 runner 分别执行正式采集。
 采集保留一次真实安装事务下载的全部原始 APK、包名/版本/架构/大小/SHA-256、
 安装前后完整 inventory、原始可信密钥和已验证索引证据。基础镜像已提供且未改变的
 包由该镜像承载；新增或升级的每个传递包必须有归档 APK。两个架构独立解析、验证、
@@ -778,9 +990,9 @@ Alpine 索引可能将 `noarch` 改写成仓库架构；归档保留在线安装
 离线目标清单采用已验签 APK 自身的 `noarch` 声明，仍逐项精确比较包名、版本和
 安装后架构，不能因此接受来自另一原生架构的包。
 
-`clamav-builder` 的两架构使用同一组精确 root，包括构建所需的
+`clamav-builder` 的 BusyBox 系列版本见[双架构开发输入基线](#双架构开发输入基线)。两架构都需要
 `linux-headers=6.16.12-r0`；每个架构仍独立保存并验签完整解析结果。采集时从
-上游下载 ClamAV 1.4.4 源码归档，核对 SHA-256
+上游下载或从已验证的相同归档复用 ClamAV 1.4.4 源码，核对 SHA-256
 `1f3c2401af7b388a13ffed7e6f72b5e70f1bed7c82c34c218379d0ee45595616`，
 源码身份进入事务 manifest 和 lock，原始字节随该角色 carrier 长期保留。正式构建从
 固定 digest 的 `clamav-builder-inputs` 挂载 `/inputs`，以离线安装器验证角色、架构、
@@ -796,12 +1008,31 @@ roots 和全部字节，再从挂载内 `source/clamav-1.4.4.tar.gz` 读取源�
 
 流程先在原始基础镜像中安装，并在禁网的新构建中重放，验证缺包、字节篡改、
 无可信签名、错架构及额外包都会失败。APK 签名使用安装起点内的可信密钥；归档
-附带密钥仅供审计，不能成为独立信任根。各角色安装后的镜像均按现有 Trivy
-`HIGH,CRITICAL`、`exit-code: 1`、`ignore-unfixed: true` 扫描，成功后才推送输入。
-两平台全部成功才生成和 attest candidate lock；不能用存放压缩 APK 的 scratch
-carrier 扫描替代安装后扫描。最终 Core/Worker 的漏洞与运行时检查仍独立执行。
+附带密钥仅供审计，不能成为独立信任根。
 
-candidate artifact 仅传递 lock、完整包 manifest 和 Worker 投影，Actions artifact
+#### 输入扫描与发行资格
+
+两个架构各自扫描五个安装后镜像，保留 Trivy 的 `HIGH,CRITICAL` 和 `ignore-unfixed: true`。
+扫描输出 JSON，工具在登录保留仓库前核对本机镜像 ID、完整 APK 清单和发现项。
+不能用仅存放压缩 APK 的 scratch carrier 扫描替代安装后扫描。完整采集和变更过的事务必须严格通过。
+
+选择性采集时，只有与固定主干基线清单完全相同、重新验签并断网重放的事务，才可按
+[镜像安全判定](#镜像安全判定)接受全部为 `UPSTREAM_PENDING` 的发现。只复用已核对的原 carrier
+摘要，不发布带告警的替换包。新增或变更包、可用修复、未知结果以及任一缺失或跨 attempt 的
+回执都会阻断。需要重跑时整次执行，不能拼接两个架构的历史结果。
+
+`cgo-builder` 和 `supercronic-builder` 使用 Go 基础镜像，按原生平台从主干锁定位保留的
+Go 镜像，用它自带的可信公钥核验 Alpine 3.24 main 索引。只在[官方支持期](https://alpinelinux.org/releases/)
+内（2028-06-01 前）允许这两个角色以完全未变化的输入申请上游等待资格。不得借用 3.23 的索引或
+另一架构的结果。产品镜像和其他角色的适用范围不变。扫描告警仍会阻断整份输入的正式发行。
+
+两平台均完成判定后才生成并证明候选锁。任一角色存在上游等待时，锁中的 `development_only`
+按平台与角色绑定 manifest 和安全回执摘要。采用时一并提交 `deploy/build-inputs/security/` 下
+对应回执。即使最终产品只包含构建器输出，没有直接包含该包，整份锁也只允许开发使用。
+不得手改锁或删除回执来解除限制。上游恢复后按平台选择修复版本，重新采集并核对十份严格结果，
+再从同次已证明候选采用。产品扫描和运行时闭包仍独立执行。回退时保持锁、回执与消费文件匹配。
+
+candidate artifact 传递 lock、完整包 manifest、必要的安全回执和 Worker 投影，Actions artifact
 保留期不承担长期 APK 保存。维护者下载同一成功 run 的 `build-input-candidate`，
 先核对来源 SHA 与 attestation，再验证和采用真实消费锁定：
 
@@ -816,7 +1047,8 @@ python3 scripts/build-inputs.py adopt --candidate <目录>
 python3 scripts/build-inputs.py verify
 ```
 
-包版本更新时同步 Dockerfile 的显式 roots；涉及 Worker 时同步生产 inventory。
+`adopt` 按锁生成 Dockerfile 离线安装参数和 Worker 包版本清单。逐项审阅生成结果，确认
+共享角色保留显式 roots，差异角色按 `TARGETARCH` 选择正确版本，未知架构直接退出。
 新输入不会在采集后自动成为产品构建输入，lock 的变更仍需 PR 审查和完整 CI。
 安装器或需求变更必须重新采集、验证和审查，不能手工伪造真实制品 digest。
 

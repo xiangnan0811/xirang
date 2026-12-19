@@ -1,9 +1,9 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:cc2245a8c89e61fda1a32adbf884c244bae6983dd099a283ad51e3f6bdadc8dd AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:5cf113c68081547eda9f4998c841be727418dae43de780bded6a740b54e25654 AS clamav-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:3b699216d60fb77a3d33a78d77f5040ca543a311ee7fb04ed0ca1117b9d4ec89 AS supercronic-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:b0bb6e50c4f6088db49ea24d1ca96863f19517062c26cd7218951feac459f6c2 AS core-runtime-inputs
-FROM docker.io/linnea7171/xirang@sha256:80a4ce3a77a332ab111dba55a4150b25c903d883c141a5e88b30cfaacb114a27 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:d6a12939babbd8b3366d5b08bd54d24ed08a61e6119d98c56c90e36c6abc3357 AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:60018dbb33bcbdfaa6889a29deb6142fa1973f85182cdd30ab16ff475dfc98a8 AS clamav-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:f439a8dd9b63910c8e79254cd60781a6e266fbbd105c698771289681d551ebd9 AS supercronic-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:0c652067ba0af220c50e269ebd2db3d380c0afe94bf8bda0263b06cd452bdfd0 AS core-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:0bbae070fe99776637bb0297dabc2c5e01b07d968cb543c5595a0da6f85de2d2 AS worker-runtime-inputs
 
 # The signed CVD archives are architecture-independent. Only the archive
 # files are consumed from this vendor image, including on arm64 builds. CI and
@@ -29,17 +29,12 @@ ARG TARGETARCH
 
 COPY backend/go.mod backend/go.sum ./
 RUN --network=none --mount=from=cgo-builder-inputs,source=/inputs,target=/build-inputs \
-    sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- \
-      busybox-binsh=1.37.0-r32 \
-      busybox=1.37.0-r32 \
-      gcc=15.2.0-r5 \
-      libcrypto3=3.5.10-r0 \
-      libssl3=3.5.10-r0 \
-      musl-dev=1.2.6-r3 \
-      musl-utils=1.2.6-r3 \
-      musl=1.2.6-r3 \
-      ssl_client=1.37.0-r32 \
-      zlib=1.4-r0
+    case "$TARGETARCH" in \
+      amd64) set -- busybox-binsh=1.37.0-r35 busybox=1.37.0-r35 gcc=15.2.0-r5 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-dev=1.2.6-r3 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r35 zlib=1.4-r0 ;; \
+      arm64) set -- busybox-binsh=1.37.0-r32 busybox=1.37.0-r32 gcc=15.2.0-r5 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-dev=1.2.6-r3 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r32 zlib=1.4-r0 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- "$@"
 
 RUN go mod download
 
@@ -74,16 +69,12 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG SUPERCRONIC_COMMIT=c14d35dd8bb0d34e984097d5613cef2eea4a675f
 RUN --network=none --mount=from=supercronic-builder-inputs,source=/inputs,target=/build-inputs \
-    sh /build-inputs/install.sh supercronic-builder "$TARGETARCH" -- \
-      busybox-binsh=1.37.0-r32 \
-      busybox=1.37.0-r32 \
-      git=2.54.1-r0 \
-      libcrypto3=3.5.10-r0 \
-      libssl3=3.5.10-r0 \
-      musl-utils=1.2.6-r3 \
-      musl=1.2.6-r3 \
-      ssl_client=1.37.0-r32 \
-      zlib=1.4-r0
+    case "$TARGETARCH" in \
+      amd64) set -- busybox-binsh=1.37.0-r35 busybox=1.37.0-r35 git=2.54.1-r0 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r35 zlib=1.4-r0 ;; \
+      arm64) set -- busybox-binsh=1.37.0-r32 busybox=1.37.0-r32 git=2.54.1-r0 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r32 zlib=1.4-r0 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    sh /build-inputs/install.sh supercronic-builder "$TARGETARCH" -- "$@"
 RUN set -eux; \
     git init /src; \
     git -C /src remote add origin https://github.com/aptible/supercronic.git; \
@@ -95,7 +86,13 @@ RUN set -eux; \
 # Build the bundled scanner from verified source and the retained native APK transaction.
 FROM docker.io/linnea7171/xirang@sha256:f918df6f5dc296d250d2f59bfb8a40ec16933df94c6894a91085f4ad7added8d AS clamav-native
 ARG TARGETARCH
-RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs,target=/build-inputs sh /build-inputs/install.sh clamav-builder "$TARGETARCH" -- build-base=0.5-r3 busybox-binsh=1.37.0-r31 busybox=1.37.0-r31 bzip2-dev=1.0.8-r6 cargo=1.91.1-r2 cmake=4.1.3-r0 curl-dev=8.23.0-r0 json-c-dev=0.18-r1 libmspack-dev=0.11_alpha-r1 libxml2-dev=2.13.9-r2 linux-headers=6.16.12-r0 musl-dev=1.2.5-r24 musl-fts-dev=1.2.7-r7 musl-utils=1.2.5-r24 musl=1.2.5-r24 openssl-dev=3.5.10-r0 pcre2-dev=10.49-r0 samurai=1.2-r7 ssl_client=1.37.0-r31 zlib-dev=1.4-r0
+RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs,target=/build-inputs \
+    case "$TARGETARCH" in \
+      amd64) set -- build-base=0.5-r3 busybox-binsh=1.37.0-r34 busybox=1.37.0-r34 bzip2-dev=1.0.8-r6 cargo=1.91.1-r2 cmake=4.1.3-r0 curl-dev=8.23.0-r0 json-c-dev=0.18-r1 libmspack-dev=0.11_alpha-r1 libxml2-dev=2.13.9-r2 linux-headers=6.16.12-r0 musl-dev=1.2.5-r24 musl-fts-dev=1.2.7-r7 musl-utils=1.2.5-r24 musl=1.2.5-r24 openssl-dev=3.5.10-r0 pcre2-dev=10.49-r0 samurai=1.2-r7 ssl_client=1.37.0-r34 zlib-dev=1.4-r0 ;; \
+      arm64) set -- build-base=0.5-r3 busybox-binsh=1.37.0-r31 busybox=1.37.0-r31 bzip2-dev=1.0.8-r6 cargo=1.91.1-r2 cmake=4.1.3-r0 curl-dev=8.23.0-r0 json-c-dev=0.18-r1 libmspack-dev=0.11_alpha-r1 libxml2-dev=2.13.9-r2 linux-headers=6.16.12-r0 musl-dev=1.2.5-r24 musl-fts-dev=1.2.7-r7 musl-utils=1.2.5-r24 musl=1.2.5-r24 openssl-dev=3.5.10-r0 pcre2-dev=10.49-r0 samurai=1.2-r7 ssl_client=1.37.0-r31 zlib-dev=1.4-r0 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    sh /build-inputs/install.sh clamav-builder "$TARGETARCH" -- "$@"
 COPY deploy/worker/clamav/ /clamav-adapter/
 RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs/source,target=/source \
     CARGO_BUILD_JOBS=4 sh /clamav-adapter/build-native.sh /source/clamav-1.4.4.tar.gz /clamav-native
@@ -108,33 +105,12 @@ ARG TARGETARCH
 # Security-fixed transitive libraries remain direct pins.
 # PostgreSQL client utilities provide pg_dump/pg_restore for DB_TYPE=postgres.
 RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/build-inputs \
-    sh /build-inputs/install.sh core-runtime "$TARGETARCH" -- \
-      bash=5.3.3-r1 \
-      brotli-libs=1.2.1-r0 \
-      busybox-binsh=1.37.0-r31 \
-      busybox=1.37.0-r31 \
-      c-ares=1.34.9-r0 \
-      curl=8.23.0-r0 \
-      libcrypto3=3.5.10-r0 \
-      libexpat=2.11.0-r0 \
-      libssl3=3.5.10-r0 \
-      libuuid=2.41.6-r1 \
-      libxml2=2.13.9-r2 \
-      libxslt=1.1.43-r4 \
-      mount=2.41.6-r1 \
-      musl-utils=1.2.5-r24 \
-      musl=1.2.5-r24 \
-      nghttp2-libs=1.69.0-r0 \
-      openssh-client-default=10.2_p1-r2 \
-      pcre2=10.49-r0 \
-      postgresql18-client=18.7-r0 \
-      rsync=3.5.2-r1 \
-      sqlite=3.53.4-r0 \
-      ssl_client=1.37.0-r31 \
-      tiff=4.7.2-r0 \
-      tzdata=2026f-r0 \
-      util-linux-misc=2.41.6-r1 \
-      zlib=1.4-r0
+    case "$TARGETARCH" in \
+      amd64) set -- bash=5.3.3-r1 brotli-libs=1.2.1-r0 busybox-binsh=1.37.0-r34 busybox=1.37.0-r34 c-ares=1.34.9-r0 curl=8.23.0-r0 libcrypto3=3.5.10-r0 libexpat=2.11.0-r0 libssl3=3.5.10-r0 libuuid=2.41.6-r1 libxml2=2.13.9-r2 libxslt=1.1.43-r4 mount=2.41.6-r1 musl-utils=1.2.5-r24 musl=1.2.5-r24 nghttp2-libs=1.69.0-r0 openssh-client-default=10.2_p1-r2 pcre2=10.49-r0 postgresql18-client=18.7-r0 rsync=3.5.2-r1 sqlite=3.54.1-r1 ssl_client=1.37.0-r34 tiff=4.7.2-r0 tzdata=2026f-r0 util-linux-misc=2.41.6-r1 zlib=1.4-r0 ;; \
+      arm64) set -- bash=5.3.3-r1 brotli-libs=1.2.1-r0 busybox-binsh=1.37.0-r31 busybox=1.37.0-r31 c-ares=1.34.9-r0 curl=8.23.0-r0 libcrypto3=3.5.10-r0 libexpat=2.11.0-r0 libssl3=3.5.10-r0 libuuid=2.41.6-r1 libxml2=2.13.9-r2 libxslt=1.1.43-r4 mount=2.41.6-r1 musl-utils=1.2.5-r24 musl=1.2.5-r24 nghttp2-libs=1.69.0-r0 openssh-client-default=10.2_p1-r2 pcre2=10.49-r0 postgresql18-client=18.7-r0 rsync=3.5.2-r1 sqlite=3.53.4-r0 ssl_client=1.37.0-r31 tiff=4.7.2-r0 tzdata=2026f-r0 util-linux-misc=2.41.6-r1 zlib=1.4-r0 ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    sh /build-inputs/install.sh core-runtime "$TARGETARCH" -- "$@"
 
 # Extend the verified Core inventory with the retained Worker APK transaction.
 RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs \

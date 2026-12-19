@@ -28,19 +28,19 @@
     },
     {
       "arch": "x86_64",
-      "file": "busybox-1.37.0-r31.apk",
+      "file": "busybox-1.37.0-r34.apk",
       "name": "busybox",
-      "sha256": "7e668f45921f4924b1501ecd4a80bdac49e82b091bb88f012c3066dcc9325429",
-      "size": 504729,
-      "version": "1.37.0-r31"
+      "sha256": "fa7fad070289ba79cc3c776f0f4155213a9dc004832ffea9bb8a780ca37ed163",
+      "size": 505124,
+      "version": "1.37.0-r34"
     },
     {
       "arch": "noarch",
-      "file": "busybox-binsh-1.37.0-r31.apk",
+      "file": "busybox-binsh-1.37.0-r34.apk",
       "name": "busybox-binsh",
-      "sha256": "33c47576eb08bf356bf933648585b06adcb03007d276e8b6afdd163fd860d966",
-      "size": 1568,
-      "version": "1.37.0-r31"
+      "sha256": "c05e9ff1e83dcaafa69e8b2cddd20d14333efd261b21942cd25eae91b73c6ec4",
+      "size": 1565,
+      "version": "1.37.0-r34"
     },
     {
       "arch": "x86_64",
@@ -300,19 +300,19 @@
     },
     {
       "arch": "x86_64",
-      "file": "sqlite-3.53.4-r0.apk",
+      "file": "sqlite-3.54.1-r1.apk",
       "name": "sqlite",
-      "sha256": "64a66b08f2e5d6bb5c4c2f3a1dd53725b8564d481fc322f11249b54690f4e9ad",
-      "size": 1094275,
-      "version": "3.53.4-r0"
+      "sha256": "1956b709a3e001062d01cc52e55f885ab5c96da58e9f8f47d44090a0c2351896",
+      "size": 1121047,
+      "version": "3.54.1-r1"
     },
     {
       "arch": "x86_64",
-      "file": "ssl_client-1.37.0-r31.apk",
+      "file": "ssl_client-1.37.0-r34.apk",
       "name": "ssl_client",
-      "sha256": "513ea9666801e180dbdd0027c35c8815256e15209032088ad0c85643a2ad5f85",
-      "size": 4683,
-      "version": "1.37.0-r31"
+      "sha256": "3b9f089cdf83b7191dd3f78ddfdc164d9e2f877df08948b712d91a95c2badc26",
+      "size": 4681,
+      "version": "1.37.0-r34"
     },
     {
       "arch": "x86_64",
@@ -767,12 +767,12 @@
     {
       "arch": "x86_64",
       "name": "busybox",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r34"
     },
     {
       "arch": "noarch",
       "name": "busybox-binsh",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r34"
     },
     {
       "arch": "x86_64",
@@ -1152,12 +1152,12 @@
     {
       "arch": "x86_64",
       "name": "sqlite",
-      "version": "3.53.4-r0"
+      "version": "3.54.1-r1"
     },
     {
       "arch": "x86_64",
       "name": "ssl_client",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r34"
     },
     {
       "arch": "x86_64",
@@ -1201,8 +1201,8 @@
   "roots": [
     "bash=5.3.3-r1",
     "brotli-libs=1.2.1-r0",
-    "busybox-binsh=1.37.0-r31",
-    "busybox=1.37.0-r31",
+    "busybox-binsh=1.37.0-r34",
+    "busybox=1.37.0-r34",
     "c-ares=1.34.9-r0",
     "curl=8.23.0-r0",
     "libcrypto3=3.5.10-r0",
@@ -1219,8 +1219,8 @@
     "pcre2=10.49-r0",
     "postgresql18-client=18.7-r0",
     "rsync=3.5.2-r1",
-    "sqlite=3.53.4-r0",
-    "ssl_client=1.37.0-r31",
+    "sqlite=3.54.1-r1",
+    "ssl_client=1.37.0-r34",
     "tiff=4.7.2-r0",
     "tzdata=2026f-r0",
     "util-linux-misc=2.41.6-r1",

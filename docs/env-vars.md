@@ -11,6 +11,7 @@
 - `backup_assets.*` 的环境变量映射、默认值和范围列于下表；一般可经 Settings API 调整，重启项单独标记。合法的单项值仍须通过关联校验，不能用环境变量绕过领域安全约束。
 - `backup_assets.*` 更新或重置后的运行时补偿若发现本次写入的设置已变更，将保留当前数据库设置并阻断该运行时的后续备份资产操作。重启前核对数据库覆盖值和环境变量，再按[运行时补偿合同](spec/domains/backup-enablement.md#精确回滚与失败围栏)恢复。
 - `VITE_*` 在开发服务器或前端构建时读取；修改已经构建好的容器运行时环境不会重写前端静态资源。`CSP_CONNECT_SRC_EXTRA` 则由容器启动时的 Nginx 模板读取。
+- Docker 构建时按 `TARGETARCH` 自动选择 [amd64 或 arm64 的精确安装清单](maintainers/automation.md#分架构固定版本)。无需在 `.env` 设置架构；运行时环境变量不能替换镜像内的包或解除开发专用输入的发行限制。
 - lint 父包的本地 minimatch 修补产物由源码清单和锁文件固定，Docker 前端构建阶段校验其完整性；不新增运行时环境变量或 Settings 覆盖项。修改容器环境或重启旧镜像不会替换这些构建输入，维护方式见[本地 lint 依赖修补](maintainers/automation.md#lint-依赖的本地可重复修补)。
 - 镜像内 Alpine 依赖（包括 Nginx 使用的 PCRE2）的精确版本由构建输入规格、已验证 lock 和 Dockerfile 共同固定；安装从固定 digest 的 APK 归档断网完成，不由 `.env` 或系统设置覆盖。没有切回在线软件源、忽略签名或放宽版本的运行时选项。共享加密库补丁仍需重建 Core 与可选 Worker，维护流程见[镜像构建依赖](maintainers/automation.md#镜像构建依赖)。
 - Core、Worker 及两个构建阶段的 OpenSSL 共享库固定为 `3.5.10-r0`。按新版构建输入重建并替换镜像后生效。启用了 Worker 的部署须配套更新对应架构的闭包及授权签名制品。此次无需新环境变量或数据库迁移，详见[运行时合同](spec/backend/deployment-runtime.md#内容网关与可选-worker)。

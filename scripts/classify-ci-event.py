@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Classify CI inputs; metadata is an optimization, never a test result."""
 import argparse
+import base64
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -15,6 +17,12 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
+
+# The classifier is also loaded by file path from the evidence tools.
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import ci_attempt
 
 WORKFLOW = ".github/workflows/ci.yml"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -284,16 +292,24 @@ def read_candidate_record(run, api):
     producers = [j for j in jobs['jobs'] if isinstance(j, dict) and j.get('name') == 'CI Event Classification']
     require(len(producers) == 1, "missing or ambiguous producer")
     job = producers[0]
+    require(positive(job.get('id')) and job.get('run_id') == run_id and job.get('run_attempt') == attempt
+            and job.get('head_sha') == run['head_sha'], "producer identity mismatch")
     status = job.get('status')
     require(status in ('in_progress', 'completed'), "invalid producer status")
+    steps = job.get('steps')
+    require(isinstance(steps, list), "missing producer steps")
+    uploads = [step for step in steps if isinstance(step, dict) and step.get('name') == 'Upload CI event record']
+    require(len(uploads) == 1 and uploads[0].get('status') == 'completed'
+            and uploads[0].get('conclusion') == 'success', "record upload did not succeed")
     created = timestamp(artifact.get('created_at'))
     start = timestamp(job.get('started_at'))
+    uploaded = timestamp(uploads[0].get('completed_at'))
     if status == 'completed':
         end = timestamp(job.get('completed_at'))
     else:
         require(job.get('completed_at') is None, "invalid producer completion time")
-        end = datetime.datetime.now(datetime.timezone.utc)
-    require(start <= created <= end, "artifact outside producer attempt")
+        end = uploaded
+    require(start <= created <= uploaded <= end, "artifact outside producer attempt")
     record = validate_record(archive_record(api.get_artifact(artifact['id'])))
     current = api.get_json(prefix + '/actions/runs/%d' % run_id)
     run_identity(current, repository, repository_id)
@@ -511,7 +527,7 @@ def verify_source_check(event, context, metadata_record, job_name, api, *,
         else:
             require(run.get('event') == 'pull_request', 'wrong PR source')
         require(positive(run.get('check_suite_id')), 'invalid check suite')
-        return run
+        return run, record
 
     def state(obj, kind):
         require(isinstance(obj, dict), 'invalid ' + kind)
@@ -523,15 +539,28 @@ def verify_source_check(event, context, metadata_record, job_name, api, *,
         require(conclusion is None, 'invalid ' + kind + ' conclusion')
         return False
 
-    def list_job(run_done):
+    def list_jobs():
         data = api.get_json(prefix + '/actions/runs/%d/attempts/%d/jobs?per_page=100'
                             % (pointer['run_id'], pointer['run_attempt']))
         require(isinstance(data, dict) and isinstance(data.get('jobs'), list)
                 and type(data.get('total_count')) is int and data['total_count'] == len(data['jobs'])
                 and all(isinstance(j, dict) and isinstance(j.get('name'), str) for j in data['jobs']), 'ambiguous jobs listing')
-        jobs = [j for j in data['jobs'] if j['name'] == job_name]
-        require(len(jobs) <= 1 and (jobs or not run_done), 'missing or ambiguous source job')
-        return jobs[0] if jobs else None
+        return data['jobs']
+
+    def list_job(jobs, run_done):
+        matches = [j for j in jobs if j['name'] == job_name]
+        require(len(matches) <= 1 and (matches or not run_done), 'missing or ambiguous source job')
+        return matches[0] if matches else None
+
+    def source_workflow(record):
+        path = prefix + '/contents/' + WORKFLOW + '?ref=' + record['workflow_sha']
+        obj = api.get_json(path)
+        require(isinstance(obj, dict) and obj.get('encoding') == 'base64'
+                and isinstance(obj.get('content'), str), 'source workflow unavailable')
+        raw = base64.b64decode(''.join(obj['content'].split()), validate=True)
+        blob = hashlib.sha1(b'blob ' + str(len(raw)).encode('ascii') + b'\0' + raw).hexdigest()
+        require(blob == obj.get('sha'), 'source workflow blob mismatch')
+        return raw
 
     def job_identity(job, run, fixed_id=None):
         require(isinstance(job, dict) and positive(job.get('id')) and (fixed_id is None or job['id'] == fixed_id)
@@ -551,7 +580,7 @@ def verify_source_check(event, context, metadata_record, job_name, api, *,
 
     try:
         remaining()
-        initial = source_identity()
+        initial, _ = source_identity()
         fixed_run = {k: initial.get(k) for k in ('id', 'run_attempt', 'event', 'head_sha', 'head_branch', 'path', 'head_repository', 'check_suite_id')}
         job_id = check_id = None
         last_status = None
@@ -561,7 +590,7 @@ def verify_source_check(event, context, metadata_record, job_name, api, *,
             run_identity(run, context['repository'], context['repository_id'])
             require(all(run.get(k) == v for k, v in fixed_run.items()), 'source run changed')
             run_done = state(run, 'source run')
-            job = list_job(run_done) if job_id is None else api.get_json(prefix + '/actions/jobs/%d' % job_id)
+            job = list_job(list_jobs(), run_done) if job_id is None else api.get_json(prefix + '/actions/jobs/%d' % job_id)
             first_seen = job is not None and job_id is None
             if job is None:
                 job_done = False
@@ -581,11 +610,13 @@ def verify_source_check(event, context, metadata_record, job_name, api, *,
                 check_done = check_identity(api.get_json(prefix + '/check-runs/%d' % check_id), run, check_id)
             if job_done and run_done and check_done:
                 remaining()
-                final_run = source_identity()
+                final_run, source_record = source_identity()
                 require(all(final_run.get(k) == v for k, v in fixed_run.items()) and state(final_run, 'source run'), 'source run changed')
-                final_job = list_job(True)
+                final_jobs = list_jobs()
+                final_job = list_job(final_jobs, True)
                 require(job_identity(final_job, final_run, job_id) == check_id and state(final_job, 'source job'), 'source job changed')
                 require(check_identity(api.get_json(prefix + '/check-runs/%d' % check_id), final_run, check_id), 'source check changed')
+                ci_attempt.validate_source(source_workflow(source_record), final_run, final_jobs)
                 final_run = api.get_json(prefix + '/actions/runs/%d' % pointer['run_id'])
                 run_identity(final_run, context['repository'], context['repository_id'])
                 require(all(final_run.get(k) == v for k, v in fixed_run.items()) and state(final_run, 'source run'), 'source run changed')

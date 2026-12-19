@@ -237,7 +237,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: scripts/classify-ci-event.py
+          sparse-checkout: |
+            scripts/classify-ci-event.py
+            scripts/ci_attempt.py
       - name: Verify source check
         if: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' }}
         working-directory: ${{ github.workspace }}
@@ -471,7 +473,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: scripts/classify-ci-event.py
+          sparse-checkout: |
+            scripts/classify-ci-event.py
+            scripts/ci_attempt.py
       - name: Verify source check
         if: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' }}
         working-directory: ${{ github.workspace }}
@@ -499,11 +503,13 @@ jobs:
 
       - name: Test immutable release CI gate
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: node --test ../scripts/verify-release-ci.test.mjs
+        run: node --test ../scripts/verify-release-ci.test.mjs ../scripts/release-security.test.mjs
 
       - name: Test CI event classification
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: python3 ../scripts/classify-ci-event.test.py
+        run: |
+          python3 ../scripts/classify-ci-event.test.py
+          python3 ../scripts/ci-complete.test.py
 
       - name: Install dependencies
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
@@ -733,6 +739,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Require shared scanner definition input
         env:
@@ -740,7 +748,15 @@ jobs:
         run: test -n "$SCANNER_CONTEXT"
 
       - name: Test preserved build input policy
-        run: python3 scripts/test-build-inputs.py
+        run: |
+          python3 scripts/test-build-inputs.py
+          python3 scripts/test-image-baseline.py
+          python3 scripts/test-alpine-supply.py
+          python3 scripts/test-image-security.py
+          python3 scripts/test-input-security.py
+          python3 scripts/test-input-lock-security.py
+          python3 scripts/test-build-input-consumers.py
+          python3 scripts/test-watch-build-inputs.py
 
       - name: Verify preserved build input contract
         run: python3 scripts/build-inputs.py verify --lock deploy/build-inputs/lock.json
@@ -816,10 +832,35 @@ jobs:
           TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
           image-ref: ${{ steps.build.outputs.imageid }}
-          format: table
-          exit-code: '1'
+          format: json
+          output: ${{ runner.temp }}/trivy-image.json
+          list-all-pkgs: true
+          exit-code: '0'
           severity: HIGH,CRITICAL
           ignore-unfixed: true
+
+      - name: Evaluate image security
+        id: image-policy
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        run: python3 -B scripts/image-security.py core ${{ matrix.arch }} "$IMAGE_ID"
+
+      - name: Record image security evidence
+        if: ${{ !cancelled() && (steps.image-policy.outcome == 'success' || steps.image-policy.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-security-core-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image-security.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Confirm strict image security
+        if: steps.image-policy.outputs.decision != 'UPSTREAM_PENDING'
+        run: test "${{ steps.image-policy.outputs.decision }}" = PASS
+
+      - name: Report upstream pending
+        if: steps.image-policy.outputs.decision == 'UPSTREAM_PENDING'
+        run: echo '::warning::Inherited Alpine HIGH awaiting upstream package. Development only. Release blocked.'
 
       - name: Self-test core-only Compose smoke
         run: bash scripts/test-core-compose.test.sh
@@ -904,6 +945,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
@@ -978,14 +1021,47 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Bind native Worker image
+        id: build
+        run: |
+          python3 scripts/build-inputs.py verify --lock deploy/build-inputs/lock.json
+          echo "imageid=$(docker image inspect --format '{{.Id}}' xirang-asset-worker:ci-${{ matrix.arch }})" >> "$GITHUB_OUTPUT"
+
       - name: Scan local Worker image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/${{ matrix.arch }}
         with:
-          image-ref: xirang-asset-worker:ci-${{ matrix.arch }}
-          format: table
-          exit-code: '1'
+          image-ref: ${{ steps.build.outputs.imageid }}
+          format: json
+          output: ${{ runner.temp }}/trivy-image.json
+          list-all-pkgs: true
+          exit-code: '0'
           severity: HIGH,CRITICAL
           ignore-unfixed: true
+
+      - name: Evaluate image security
+        id: image-policy
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        run: python3 -B scripts/image-security.py worker ${{ matrix.arch }} "$IMAGE_ID"
+
+      - name: Record image security evidence
+        if: ${{ !cancelled() && (steps.image-policy.outcome == 'success' || steps.image-policy.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-security-worker-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image-security.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Confirm strict image security
+        if: steps.image-policy.outputs.decision != 'UPSTREAM_PENDING'
+        run: test "${{ steps.image-policy.outputs.decision }}" = PASS
+
+      - name: Report upstream pending
+        if: steps.image-policy.outputs.decision == 'UPSTREAM_PENDING'
+        run: echo '::warning::Inherited Alpine HIGH awaiting upstream package. Development only. Release blocked.'
 
   doc-freshness:
     name: Doc Freshness Check
@@ -1014,7 +1090,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: scripts/classify-ci-event.py
+          sparse-checkout: |
+            scripts/classify-ci-event.py
+            scripts/ci_attempt.py
       - name: Verify source check
         if: ${{ needs.classify.result == 'success' && needs.classify.outputs.mode == 'metadata' }}
         working-directory: ${{ github.workspace }}
@@ -1060,3 +1138,34 @@ jobs:
 
       - name: Self-test the lint script
         run: bash scripts/check-migration-utc-safety.test.sh
+
+  ci-complete:
+    name: CI Complete
+    needs: [classify, backend-full, backend-race, backend-backupasset, backend, postgres-shard-1, postgres-shard-2, postgres-shard-3, postgres-migration, cron-backup, frontend, account-recovery, walkthrough, scanner-definitions, docker-build, asset-worker-closure, asset-worker, doc-freshness, migration-utc-safety]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/workflows/ci.yml
+            scripts/classify-ci-event.py
+            scripts/ci_attempt.py
+            scripts/ci-complete.py
+      - name: Verify CI completion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-complete.py
+      - name: Reject cancelled CI gate
+        if: ${{ cancelled() }}
+        run: exit 1

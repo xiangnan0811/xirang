@@ -57,7 +57,8 @@ npm run dev
 | 前端逐项检查 | 在 `web/` 执行 `npm run check:dependency-patches`、`npm run check:i18n`、`npm run typecheck`、`npm run lint`、`npm run test`、`npm run build` |
 | 项目 lint、测试和构建 | `make check` |
 | 仅 lint、覆盖率 | `make lint`、`make coverage` |
-| 单架构、多架构镜像 | `make docker-build`、`make docker-buildx` |
+| 本地单架构构建 | `make docker-build` |
+| 镜像推送、多架构构建并推送 | `make docker-push`、`make docker-buildx` 会写入 Docker Hub，开发专用输入锁禁止推送 |
 | 文档新鲜度及结构 | `bash scripts/check-doc-freshness.sh` |
 | 文档检查回归 | `bash scripts/check-doc-freshness.test.sh`、`python3 scripts/check-doc-structure.test.py` |
 | 迁移版本及回归 | `bash scripts/check-migration-version.sh`、`bash scripts/check-migration-version.test.sh` |
@@ -112,6 +113,12 @@ git push origin <branch>
 1. 向 `main` 创建 PR，说明具体问题、最终行为、受影响合同、验证和未完成验收。
 2. 负责人持续监控全部 required checks；失败在同一工作分支修复、推送并继续监控，
    直到通过或记录真实外部阻塞。失败、pending 或缺失时不得合并。
+   普通 PR 和 Release PR 均须确认当前候选的 `CI Complete` 和整个 CI 明确成功，
+   包括平台尚未将该汇总设为 required 的过渡期。取消、异常跳过、neutral 或证据不完整
+   均不得当作成功。重跑完整验证时选择 **Re-run all jobs**。
+   普通开发候选可按[镜像安全判定](docs/maintainers/automation.md#镜像安全判定)带上游等待告警通过。
+   查看作业摘要中的平台和包，按现有要求附运行链接。`UPSTREAM_PENDING` 不授予发行资格。
+   Release PR 必须严格通过。
    `PR Title` 独立读取并校验当前标题；标题或正文编辑只有在可证明源码候选未变时才
    使用轻量验证。`Backend Test & Build`、`Frontend Test & Build` 和
    `Doc Freshness Check` 保持固定 required 名称，metadata 运行产生新的同名 check ID，

@@ -1,0 +1,122 @@
+{
+  "arch": "arm64",
+  "attempt": "1",
+  "decision": "UPSTREAM_PENDING",
+  "findings": [
+    {
+      "FixedVersion": "1.37.0-r34",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r32",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r34",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox-binsh",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r32",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "busybox-binsh",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "2.4.20-r0",
+      "InstalledVersion": "2.4.18-r0",
+      "PkgName": "cups-libs",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-55453",
+      "available": "2.4.18-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r0",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite-libs",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119373",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r0",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite-libs",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119374",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r0",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite-libs",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119379",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "3.54.1-r1",
+      "InstalledVersion": "3.53.4-r0",
+      "PkgName": "sqlite-libs",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-119586",
+      "available": "3.53.4-r0",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r34",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "ssl_client",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-124747",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    },
+    {
+      "FixedVersion": "1.37.0-r32",
+      "InstalledVersion": "1.37.0-r31",
+      "PkgName": "ssl_client",
+      "Severity": "HIGH",
+      "VulnerabilityID": "CVE-2026-38754",
+      "available": "1.37.0-r31",
+      "index_sha256": "8050626d8fc91c18d03fae38b5d101eeaadc1a6172d1cce056f1dbf4c185b84e",
+      "status": "UPSTREAM_PENDING"
+    }
+  ],
+  "image_id": "sha256:651b1839922940836cfd2e321173592105dbc0470cffa3df271ca0147fb07915",
+  "manifest_sha256": "126750c51e62e234bfbd3c5a8bb84c4f4c64fc228e3336af5570ecc2151cf79f",
+  "report_sha256": "c59eed1291d1b21a96cedbcfc14fb74641495cd0b20e25f3e96fe7cb56b97aa5",
+  "role": "worker-runtime",
+  "run_id": "50300244501"
+}
