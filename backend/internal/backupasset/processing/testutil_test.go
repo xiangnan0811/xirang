@@ -3,6 +3,7 @@ package processing
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -10,7 +11,12 @@ import (
 
 	"gorm.io/gorm"
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/database/pgfixture"
 )
+
+func TestMain(m *testing.M) {
+	os.Exit(pgfixture.Finish(m.Run()))
+}
 
 var processingTestDBSequence atomic.Uint64
 

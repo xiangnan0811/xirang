@@ -30,7 +30,7 @@ func testComposedSourcesMigration(t *testing.T, f migrationFixture) {
 		assertMigrationVersion(t, m, 102)
 	})
 	t.Run("namespace evidence is write once", func(t *testing.T) {
-		_, db := f.openAt(t, 103)
+		_, db := f.openStateAt(t, 103)
 		now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
 		repositoryID, pointID := strings.Repeat("a", 32), strings.Repeat("b", 32)
 		f.insertRepository(t, db, repositoryID, "rsync", now)
@@ -62,7 +62,7 @@ func testComposedSourcesMigration(t *testing.T, f migrationFixture) {
 		}
 	})
 	t.Run("guard drift", func(t *testing.T) {
-		_, db := f.openAt(t, 103)
+		_, db := f.openStateAt(t, 103)
 		if f.engine == "sqlite" {
 			f.mustExec(t, db, `DROP TRIGGER trg_composed_sources_downgrade_insert`)
 			f.mustExec(t, db, `CREATE TRIGGER trg_composed_sources_downgrade_insert BEFORE INSERT ON schema_migrations BEGIN SELECT 1; END`)
@@ -74,7 +74,7 @@ func testComposedSourcesMigration(t *testing.T, f migrationFixture) {
 		}
 	})
 	t.Run("namespace guard drift", func(t *testing.T) {
-		_, db := f.openAt(t, 103)
+		_, db := f.openStateAt(t, 103)
 		if f.engine == "sqlite" {
 			f.mustExec(t, db, `DROP TRIGGER trg_composed_namespace_immutable`)
 		} else {

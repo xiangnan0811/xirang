@@ -83,7 +83,7 @@ func quotaRequireWork(t *testing.T, f processingBehaviorFixture, d WorkDescripto
 func quotaDifferentDescriptor(d WorkDescriptorV1) WorkDescriptorV1 { d.Parameters.Quality++; return d }
 
 func TestProcessingBackfillQuotaSQLite(t *testing.T) {
-	runProcessingBackfillQuota(t, openProcessingBehaviorSQLite)
+	runProcessingBackfillQuota(t, openProcessingBehaviorSQLite, openProcessingBehaviorSQLite)
 }
 
 func TestProcessingBackfillQuotaPostgres(t *testing.T) {
@@ -94,10 +94,13 @@ func TestProcessingBackfillQuotaPostgres(t *testing.T) {
 		}
 		t.Skip("TEST_POSTGRES_DSN is not configured")
 	}
-	runProcessingBackfillQuota(t, func(t *testing.T) processingBehaviorFixture { return openProcessingBehaviorPostgres(t, dsn) })
+	runProcessingBackfillQuota(t,
+		func(t *testing.T) processingBehaviorFixture { return openProcessingBehaviorPostgres(t, dsn) },
+		func(t *testing.T) processingBehaviorFixture { return openProcessingBehaviorPostgresClone(t, dsn) },
+	)
 }
 
-func runProcessingBackfillQuota(t *testing.T, open func(*testing.T) processingBehaviorFixture) {
+func runProcessingBackfillQuota(t *testing.T, open, openState func(*testing.T) processingBehaviorFixture) {
 	t.Helper()
 	t.Run("HourlyCreationAndCoalescing", func(t *testing.T) {
 		f, p := quotaBehaviorFixture(t, open)
@@ -237,7 +240,7 @@ func runProcessingBackfillQuota(t *testing.T, open func(*testing.T) processingBe
 		quotaLedger(t, f, 1, 32)
 	})
 	t.Run("RetryCancelReplacement", func(t *testing.T) {
-		f, _ := quotaBehaviorFixture(t, open)
+		f, _ := quotaBehaviorFixture(t, openState)
 		d := validWorkDescriptor()
 		quotaSize(t, f, d, 32)
 		work := quotaRequireWork(t, f, d, "retry", PriorityBackground)
@@ -314,7 +317,7 @@ func runProcessingBackfillQuota(t *testing.T, open func(*testing.T) processingBe
 		t.Run("Capability", func(t *testing.T) { quotaLastSlot(t, open, false) })
 	})
 	t.Run("InteractivePromotionSlots", func(t *testing.T) {
-		f, p := quotaBehaviorFixture(t, open)
+		f, p := quotaBehaviorFixture(t, openState)
 		p.change(func(v *BackfillPolicy) { v.ProviderConcurrency = 1; v.CapabilityConcurrency = 1 })
 		d := validWorkDescriptor()
 		other := quotaSecondPoint(t, f)
@@ -348,11 +351,11 @@ func runProcessingBackfillQuota(t *testing.T, open func(*testing.T) processingBe
 		}
 		quotaLedger(t, f, 2, 2048)
 	})
-	t.Run("SkipSaturatedBucket", func(t *testing.T) { quotaSkipSaturatedBucket(t, open) })
-	t.Run("LifecycleRelease", func(t *testing.T) { quotaLifecycleRelease(t, open) })
+	t.Run("SkipSaturatedBucket", func(t *testing.T) { quotaSkipSaturatedBucket(t, openState) })
+	t.Run("LifecycleRelease", func(t *testing.T) { quotaLifecycleRelease(t, open, openState) })
 	t.Run("InvalidationBatchAtomicity", func(t *testing.T) { quotaInvalidationBatchAtomicity(t, open) })
 	t.Run("SourceMetadata", func(t *testing.T) {
-		f, _ := quotaBehaviorFixture(t, open)
+		f, _ := quotaBehaviorFixture(t, openState)
 		d := validWorkDescriptor()
 		quotaSize(t, f, d, 0)
 		first := quotaRequireWork(t, f, d, "zero", PriorityBackground)

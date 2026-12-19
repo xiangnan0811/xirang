@@ -115,7 +115,7 @@ func testProcessingSharedDerivedBlobsMigration(t *testing.T, fixture migrationFi
 			{"manifest_unique", `CREATE UNIQUE INDEX drift_manifest_unique ON backup_asset_derived_artifact_sets(manifest_digest)`, `CREATE UNIQUE INDEX drift_manifest_unique ON backup_asset_derived_artifact_sets(manifest_digest)`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				migrator, db := fixture.openAt(t, uint(latestMigrationVersion))
+				migrator, db := fixture.openStateAt(t, uint(latestMigrationVersion))
 				query := tc.sqlite
 				if fixture.engine == "postgres" {
 					query = tc.postgres

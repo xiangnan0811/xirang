@@ -19,6 +19,7 @@ import (
 	"xirang/backend/internal/backupasset/retention"
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/database"
+	"xirang/backend/internal/database/pgfixture"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
 
@@ -462,6 +463,29 @@ func openProcessingBehaviorPostgres(t *testing.T, dsn string) processingBehavior
 		_ = base.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE").Error
 		if sqlDB, dbErr := base.DB(); dbErr == nil {
 			_ = sqlDB.Close()
+		}
+	})
+	return prepareProcessingBehaviorFixture(t, db, "postgres")
+}
+
+func openProcessingBehaviorPostgresClone(t *testing.T, dsn string) processingBehaviorFixture {
+	t.Helper()
+	cloneDSN, ok := pgfixture.Latest(t, dsn, database.RunMigrations)
+	if !ok {
+		return openProcessingBehaviorPostgres(t, dsn)
+	}
+	configureProcessingBehaviorEnvironment(t)
+	db, err := database.Open(config.Config{DBType: "postgres", PostgresDSN: cloneDSN})
+	if err != nil {
+		t.Fatalf("open PostgreSQL behavior clone: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get PostgreSQL behavior clone pool: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("close PostgreSQL behavior clone: %v", err)
 		}
 	})
 	return prepareProcessingBehaviorFixture(t, db, "postgres")

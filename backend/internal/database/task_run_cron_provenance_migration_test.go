@@ -157,7 +157,7 @@ func testRunMigrations082SchemaContract(t *testing.T, fixture migrationFixture) 
 	})
 
 	t.Run("same-name no-op immutable trigger", func(t *testing.T) {
-		migrator, db := fixture.openAt(t, latestMigrationVersion)
+		migrator, db := fixture.openStateAt(t, latestMigrationVersion)
 		if fixture.engine == "postgres" {
 			fixture.mustExec(t, db, `CREATE OR REPLACE FUNCTION task_runs_cron_provenance_immutable_guard()
 				RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$`)
@@ -171,7 +171,7 @@ func testRunMigrations082SchemaContract(t *testing.T, fixture migrationFixture) 
 	})
 
 	t.Run("same-name no-op admission trigger", func(t *testing.T) {
-		migrator, db := fixture.openAt(t, latestMigrationVersion)
+		migrator, db := fixture.openStateAt(t, latestMigrationVersion)
 		if fixture.engine == "postgres" {
 			fixture.mustExec(t, db, `CREATE OR REPLACE FUNCTION task_runs_cron_provenance_downgrade_admission()
 				RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$`)

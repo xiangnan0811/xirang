@@ -360,7 +360,7 @@ func testAccountRecoveryMigrationSchemaDrift(t *testing.T, fixture migrationFixt
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			migrator, db := fixture.openAt(t, uint(latestMigrationVersion))
+			migrator, db := fixture.openStateAt(t, uint(latestMigrationVersion))
 			tc.mutate(t, db)
 			gormDB := fixture.recoveryWorkerGorm(t, db)
 			if err := VerifyCurrentSchema(gormDB, fixture.engine); !errors.Is(err, ErrMigrationSchemaDrift) {
