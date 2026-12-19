@@ -344,7 +344,7 @@ func testBatchCommandRetryMigration(t *testing.T, fixture migrationFixture) {
 	})
 
 	t.Run("same-name semantic no-op guard is schema drift", func(t *testing.T) {
-		migrator, db := fixture.openAt(t, uint(batchCommandRetrySchemaVersion))
+		migrator, db := fixture.openStateAt(t, uint(batchCommandRetrySchemaVersion))
 		if fixture.engine == "postgres" {
 			fixture.mustExec(t, db, `CREATE OR REPLACE FUNCTION batch_command_retry_batch_guard()
 				RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$`)
@@ -360,7 +360,7 @@ func testBatchCommandRetryMigration(t *testing.T, fixture migrationFixture) {
 		assertMigrationVersion(t, migrator, uint(batchCommandRetrySchemaVersion))
 	})
 	t.Run("fragment-preserving guard bypass is schema drift", func(t *testing.T) {
-		migrator, db := fixture.openAt(t, uint(batchCommandRetrySchemaVersion))
+		migrator, db := fixture.openStateAt(t, uint(batchCommandRetrySchemaVersion))
 		if fixture.engine == "postgres" {
 			definition, err := migrationTriggerFunctionDefinition(db, "batch_commands", "trg_batch_command_retry_batch_insert")
 			if err != nil {
@@ -397,7 +397,7 @@ func testBatchCommandRetryMigration(t *testing.T, fixture migrationFixture) {
 	})
 
 	t.Run("same-name no-op downgrade admission is schema drift", func(t *testing.T) {
-		migrator, db := fixture.openAt(t, uint(batchCommandRetrySchemaVersion))
+		migrator, db := fixture.openStateAt(t, uint(batchCommandRetrySchemaVersion))
 		if fixture.engine == "postgres" {
 			fixture.mustExec(t, db, `CREATE OR REPLACE FUNCTION batch_command_retry_downgrade_admission()
 				RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$`)
@@ -414,7 +414,7 @@ func testBatchCommandRetryMigration(t *testing.T, fixture migrationFixture) {
 	})
 
 	t.Run("missing retry source index is schema drift", func(t *testing.T) {
-		migrator, db := fixture.openAt(t, uint(batchCommandRetrySchemaVersion))
+		migrator, db := fixture.openStateAt(t, uint(batchCommandRetrySchemaVersion))
 		fixture.mustExec(t, db, `DROP INDEX idx_batch_command_dispatches_retry_source`)
 		err := RunMigrations(fixture.recoveryWorkerGorm(t, db), fixture.engine)
 		if !errors.Is(err, ErrMigrationSchemaDrift) {

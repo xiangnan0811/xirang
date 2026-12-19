@@ -146,7 +146,7 @@ func TestConfigImportRollbackProjectedAssetLinksMigrated(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			retryTransactionForEachEngine(t, func(t *testing.T, engine string) {
 				setConfigHandlerTestEncryption(t)
-				db := openMigratedRetryTransactionDB(t, engine)
+				db := openPristineMigratedRetryTransactionDB(t, engine)
 				now := time.Now().UTC()
 				node := model.Node{Name: "asset-node", Host: "127.0.0.1", Username: "root", BackupDir: "asset-node"}
 				if err := db.Create(&node).Error; err != nil {

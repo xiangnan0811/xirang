@@ -18,17 +18,17 @@ import (
 
 // Each case creates real attempts and grants, then proves the next job can
 // acquire the same provider and capability bucket after authority is retired.
-func quotaLifecycleRelease(t *testing.T, open func(*testing.T) processingBehaviorFixture) {
+func quotaLifecycleRelease(t *testing.T, open, openState func(*testing.T) processingBehaviorFixture) {
 	t.Run("Success", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "Success") })
-	t.Run("FailureRetry", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "FailureRetry") })
-	t.Run("TerminalFailure", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "TerminalFailure") })
-	t.Run("CancelRequested", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "CancelRequested") })
-	t.Run("TerminalCancellation", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "TerminalCancellation") })
-	t.Run("ExpiryBeforeReconcile", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "ExpiryBeforeReconcile") })
-	t.Run("Takeover", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "Takeover") })
-	t.Run("Supersede", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "Supersede") })
-	t.Run("SourceInvalidation", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "SourceInvalidation") })
-	t.Run("Shutdown", func(t *testing.T) { quotaLifecycleReleaseCase(t, open, "Shutdown") })
+	t.Run("FailureRetry", func(t *testing.T) { quotaLifecycleReleaseCase(t, openState, "FailureRetry") })
+	t.Run("TerminalFailure", func(t *testing.T) { quotaLifecycleReleaseCase(t, openState, "TerminalFailure") })
+	t.Run("CancelRequested", func(t *testing.T) { quotaLifecycleReleaseCase(t, openState, "CancelRequested") })
+	t.Run("TerminalCancellation", func(t *testing.T) { quotaLifecycleReleaseCase(t, openState, "TerminalCancellation") })
+	t.Run("ExpiryBeforeReconcile", func(t *testing.T) { quotaLifecycleReleaseCase(t, openState, "ExpiryBeforeReconcile") })
+	t.Run("Takeover", func(t *testing.T) { quotaLifecycleReleaseCase(t, openState, "Takeover") })
+	t.Run("Supersede", func(t *testing.T) { quotaLifecycleReleaseCase(t, openState, "Supersede") })
+	t.Run("SourceInvalidation", func(t *testing.T) { quotaLifecycleReleaseCase(t, openState, "SourceInvalidation") })
+	t.Run("Shutdown", func(t *testing.T) { quotaLifecycleReleaseCase(t, openState, "Shutdown") })
 }
 
 func quotaLifecycleReleaseCase(t *testing.T, open func(*testing.T) processingBehaviorFixture, scenario string) {

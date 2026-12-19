@@ -2,6 +2,7 @@ package database
 
 import (
 	"testing"
+	"xirang/backend/internal/database/pgfixture"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -16,7 +17,7 @@ func TestStateFixtureDSNSelectsRequestedDatabase(t *testing.T) {
 	}
 	for name, dsn := range cases {
 		t.Run(name, func(t *testing.T) {
-			config, err := pgx.ParseConfig(postgresStateDSN(t, dsn, "clone_db", "fixture_schema"))
+			config, err := pgx.ParseConfig(pgfixture.StateDSN(t, dsn, "clone_db", "fixture_schema"))
 			if err != nil {
 				t.Fatal(err)
 			}

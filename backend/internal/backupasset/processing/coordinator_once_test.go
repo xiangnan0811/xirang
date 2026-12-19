@@ -13,7 +13,7 @@ import (
 )
 
 func TestCoordinatorRequestWorkOnceSQLite(t *testing.T) {
-	runCoordinatorRequestWorkOnce(t, openProcessingBehaviorSQLite)
+	runCoordinatorRequestWorkOnce(t, openProcessingBehaviorSQLite, openProcessingBehaviorSQLite)
 }
 
 func TestCoordinatorRequestWorkOncePostgres(t *testing.T) {
@@ -26,6 +26,8 @@ func TestCoordinatorRequestWorkOncePostgres(t *testing.T) {
 	}
 	runCoordinatorRequestWorkOnce(t, func(t *testing.T) processingBehaviorFixture {
 		return openProcessingBehaviorPostgres(t, dsn)
+	}, func(t *testing.T) processingBehaviorFixture {
+		return openProcessingBehaviorPostgresClone(t, dsn)
 	})
 }
 
@@ -35,7 +37,7 @@ func onceRequest() WorkRequest {
 	}}
 }
 
-func runCoordinatorRequestWorkOnce(t *testing.T, open func(*testing.T) processingBehaviorFixture) {
+func runCoordinatorRequestWorkOnce(t *testing.T, openOriginal, open func(*testing.T) processingBehaviorFixture) {
 	t.Helper()
 	ctx := context.Background()
 	t.Run("PromoteAndRepeat", func(t *testing.T) {
@@ -69,7 +71,7 @@ func runCoordinatorRequestWorkOnce(t *testing.T, open func(*testing.T) processin
 		}
 	})
 	t.Run("ConcurrentSameOwner", func(t *testing.T) {
-		f := open(t)
+		f := openOriginal(t)
 		const callers = 6
 		results := make(chan WorkResult, callers)
 		errs := make(chan error, callers)
