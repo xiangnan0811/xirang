@@ -369,7 +369,7 @@ func TestDispatch_FailedSendIsMarkedRetrying(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// raiseAndDispatch 内部以 wg.Wait() 同步，无需额外等待
+	// The fast path waits for the delivery attempt, but the final notification update remains asynchronous.
 
 	var d model.AlertDelivery
 	if err := db.Where("alert_id = ?", alert.ID).First(&d).Error; err != nil {
@@ -400,7 +400,16 @@ func openAlertingTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("获取测试数据库连接失败: %v", err)
 	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
+	t.Cleanup(func() {
+		// Close prevents new work, but an in-flight connection can still own
+		// SQLite WAL files until its last query returns, even for failed sends.
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("close alert database: %v", err)
+		}
+		waitForDispatchDB(t, "connection drain", func() bool {
+			return sqlDB.Stats().OpenConnections == 0
+		})
+	})
 	if err := db.AutoMigrate(&model.AlertEscalationEvent{}); err != nil {
 		t.Fatalf("初始化告警升级事件表失败: %v", err)
 	}
@@ -421,6 +430,34 @@ func setupTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("初始化测试表失败: %v", err)
 	}
 	return db
+}
+
+// waitForLastNotification waits for the dispatcher's final asynchronous DB write.
+// A delivery row alone is not sufficient: its intent is committed before sending.
+func waitForLastNotification(t *testing.T, db *gorm.DB, alertID uint) {
+	t.Helper()
+	waitForDispatchDB(t, fmt.Sprintf("alert %d notification update", alertID), func() bool {
+		var alert model.Alert
+		if err := db.First(&alert, alertID).Error; err != nil {
+			t.Fatalf("load alert %d: %v", alertID, err)
+		}
+		return alert.LastNotifiedAt != nil
+	})
+}
+
+func waitForDispatchDB(t *testing.T, operation string, done func() bool) {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for !done() {
+		select {
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %s", operation)
+		case <-ticker.C:
+		}
+	}
 }
 
 func TestDispatch_SilencedAlertIsNotDelivered(t *testing.T) {
@@ -614,6 +651,7 @@ func TestRaiseAndDispatch_BelowMinSeverity_UsesLegacyPath(t *testing.T) {
 	if err := raiseAndDispatch(db, alert); err != nil {
 		t.Fatalf("raiseAndDispatch failed: %v", err)
 	}
+	waitForLastNotification(t, db, alert.ID)
 
 	var count int64
 	db.Model(&model.AlertDelivery{}).Count(&count)
@@ -651,6 +689,7 @@ func TestRaiseAndDispatch_DisabledPolicy_UsesLegacyPath(t *testing.T) {
 	if err := raiseAndDispatch(db, alert); err != nil {
 		t.Fatalf("raiseAndDispatch failed: %v", err)
 	}
+	waitForLastNotification(t, db, alert.ID)
 
 	var count int64
 	db.Model(&model.AlertDelivery{}).Count(&count)
@@ -802,7 +841,10 @@ func TestDispatch_NonMatchingSilenceDoesNotBlock(t *testing.T) {
 		Status:      "open",
 		TriggeredAt: now,
 	}
-	_ = raiseAndDispatch(db, &alert)
+	if err := raiseAndDispatch(db, &alert); err != nil {
+		t.Fatalf("raiseAndDispatch failed: %v", err)
+	}
+	waitForLastNotification(t, db, alert.ID)
 
 	var count int64
 	db.Model(&model.AlertDelivery{}).Count(&count)
@@ -857,6 +899,9 @@ func TestDispatch_SlowChannelDoesNotBlockMainPath(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 
+	// Wait before assertions so the background updater finishes even if timing fails.
+	waitForLastNotification(t, db, alert.ID)
+
 	// 主路径不应等满慢通道的 1s；上限 = fastWaitTimeout + 调度开销
 	if elapsed > 600*time.Millisecond {
 		t.Fatalf("raiseAndDispatch 被慢通道阻塞，耗时 %v（应 < 600ms）", elapsed)
@@ -866,11 +911,6 @@ func TestDispatch_SlowChannelDoesNotBlockMainPath(t *testing.T) {
 		t.Logf("warn: 调度耗时 %v 异常快，请检查测试 fixture", elapsed)
 	}
 
-	// 给后台 goroutine 1.5s 跑完慢通道 send → 应有 1 条 sent 投递记录。
-	// 这里等待的是一个独立后台 goroutine 完成 HTTP send（包含 1s 模拟延迟），
-	// 没有 done channel 可订阅，需要 time.Sleep 等待。慢通道本身是测试目标，
-	// 用 channel 同步会改变被测代码的行为路径。
-	time.Sleep(1500 * time.Millisecond)
 	var count int64
 	db.Model(&model.AlertDelivery{}).Where("alert_id = ?", alert.ID).Count(&count)
 	if count != 1 {
