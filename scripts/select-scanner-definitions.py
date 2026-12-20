@@ -134,7 +134,7 @@ def select(dockerfile):
         now = dt.datetime.now(dt.timezone.utc)
         candidates = [(baseline_image, baseline)]
         seen = {baseline_image}
-        for tag in ("1.4", "stable", "latest", "unstable"):
+        for tag in ("1.4", "stable", "latest", "unstable", "unstable-debian", "stable-debian"):
             try:
                 ref = image_digest(registry, REPOSITORY + ":" + tag)
                 if ref in seen:
