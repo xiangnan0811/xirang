@@ -16,12 +16,17 @@ import (
 	"xirang/backend/internal/backupasset/publication"
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/database"
+	"xirang/backend/internal/database/pgfixture"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
 	"xirang/backend/internal/settings"
 
 	"gorm.io/gorm"
 )
+
+func TestMain(m *testing.M) {
+	os.Exit(pgfixture.Finish(m.Run()))
+}
 
 type authorizationReceiptServiceFixture struct {
 	db           *gorm.DB
@@ -518,9 +523,17 @@ func newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCount(
 	)
 }
 
+type postgresFixtureSetup uint8
+
+const (
+	freshMigration postgresFixtureSetup = iota
+	clonedState
+)
+
 type authorizationReceiptMigrationOptions struct {
-	interleaved bool
-	rsync       bool
+	postgresSetup postgresFixtureSetup
+	interleaved   bool
+	rsync         bool
 }
 
 func newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCountAndKinds(
@@ -544,10 +557,7 @@ func newAuthorizationReceiptPostgresMigrationFixtureWithOptions(
 	if (!exactMirror && deleteCount != 0) || (exactMirror && deleteCount < 1) {
 		t.Fatal("authorization migration fixture has invalid exact-mirror delete count")
 	}
-	db := newAuthorizationReceiptPostgresScopedDB(t)
-	if err := database.RunMigrations(db, "postgres"); err != nil {
-		t.Fatalf("apply paired production PostgreSQL migrations through 000069: %v", err)
-	}
+	db := migratedAuthorizationReceiptDB(t, options.postgresSetup)
 	fixture := newAuthorizationReceiptServiceFixtureOnDBWithOptions(
 		t, db, operation, exactMirror, prepareOperation, false, deleteCount, nonDeleteKinds, options,
 	)
@@ -563,7 +573,27 @@ func newAuthorizationReceiptPostgresMigrationFixtureWithOptions(
 	return fixture
 }
 
-func newAuthorizationReceiptPostgresScopedDB(t *testing.T) *gorm.DB {
+func migratedAuthorizationReceiptDB(t *testing.T, setup postgresFixtureSetup) *gorm.DB {
+	t.Helper()
+	dsn := authorizationReceiptPostgresURL(t)
+	if setup == clonedState {
+		if clone, ok := pgfixture.Latest(t, dsn.String(), database.RunMigrations); ok {
+			db, err := database.Open(config.Config{DBType: "postgres", PostgresDSN: clone})
+			if err != nil {
+				t.Fatalf("open recovery PostgreSQL clone: %v", err)
+			}
+			t.Cleanup(func() { closeAuthorizationReceiptDB(t, db) })
+			return db
+		}
+	}
+	db := openAuthorizationReceiptSchema(t, dsn)
+	if err := database.RunMigrations(db, "postgres"); err != nil {
+		t.Fatalf("apply paired production PostgreSQL migrations through 000069: %v", err)
+	}
+	return db
+}
+
+func authorizationReceiptPostgresURL(t *testing.T) *url.URL {
 	t.Helper()
 	dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
 	if dsn == "" {
@@ -576,7 +606,17 @@ func newAuthorizationReceiptPostgresScopedDB(t *testing.T) *gorm.DB {
 	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") {
 		t.Fatalf("TEST_POSTGRES_DSN must be a PostgreSQL URL: %v", err)
 	}
-	base, err := database.Open(config.Config{DBType: "postgres", PostgresDSN: dsn})
+	return parsed
+}
+
+func newAuthorizationReceiptPostgresScopedDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	return openAuthorizationReceiptSchema(t, authorizationReceiptPostgresURL(t))
+}
+
+func openAuthorizationReceiptSchema(t *testing.T, parsed *url.URL) *gorm.DB {
+	t.Helper()
+	base, err := database.Open(config.Config{DBType: "postgres", PostgresDSN: parsed.String()})
 	if err != nil {
 		t.Fatalf("open authorization-receipt PostgreSQL base: %v", err)
 	}

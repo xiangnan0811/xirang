@@ -84,4 +84,4 @@ PostgreSQL DSN 未指定 timezone 时补 UTC；显式时区保留，并加载为
 
 database 包的 PostgreSQL 迁移回归默认用 `openAt` 在共享库中新建 schema 并真实迁移到目标版本。只需要“全新、已真实迁移的 schema”的状态类用例（drift、约束、触发器与状态转换）可在调用处改用 `openStateAt`：每个版本先经同一嵌入迁移路径构建一次模板库，每次调用 `CREATE DATABASE … TEMPLATE` 得到独立克隆，结束时删除克隆与模板。改写 DSN 时同时移除查询中的 `dbname`／`database` 选择器。角色缺少 `CREATEDB` 或设置 `XIRANG_TEST_PG_TEMPLATE=0` 时回退 `openAt`。迁移升降级、已使用 down、dirty、逐步构造的 preflight 起点、并发会话及提交敏感用例必须保留 `openAt`。
 
-handlers 和 processing 中只依赖全新已迁移状态的用例可在调用处显式选择 `pgfixture.Latest`。模板须用 `RunMigrations` 完成实际启动迁移及校验，业务数据、连接池和时钟由每个用例在独立克隆中建立。并发、跨会话提交、锁竞争和迁移行为用例仍逐例建 schema 并迁移。禁用模板或角色缺少 `CREATEDB` 时沿用原有逐例迁移路径。模板构建、克隆或清理失败须报告测试失败。
+handlers、processing 和 recovery 中只依赖全新已迁移状态的用例可在调用处显式选择 `pgfixture.Latest`。模板须用 `RunMigrations` 完成实际启动迁移及校验，业务数据、连接池和时钟由每个用例在独立克隆中建立。Recovery 夹具播种后仍按调度行时间校准测试时钟，不重写迁移生成的时间戳。并发、跨会话提交、锁竞争和迁移行为用例仍逐例建 schema 并迁移。禁用模板或角色缺少 `CREATEDB` 时沿用原有逐例迁移路径。模板构建、克隆或清理失败须报告测试失败。

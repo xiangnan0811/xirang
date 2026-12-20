@@ -28,11 +28,24 @@ func TestRecoveryAuthorityTargetDurablePostgres(t *testing.T) {
 func newRecoveryAuthorityTargetFixture(
 	t *testing.T, postgres bool, kind RecoveryOperationKind,
 ) exactMirrorOrdinaryExecutionFixture {
+	return newRecoveryAuthorityTargetFixtureWithSetup(t, postgres, kind, freshMigration)
+}
+
+func newRecoveryAuthorityTargetStateFixture(
+	t *testing.T, postgres bool, kind RecoveryOperationKind,
+) exactMirrorOrdinaryExecutionFixture {
+	return newRecoveryAuthorityTargetFixtureWithSetup(t, postgres, kind, clonedState)
+}
+
+func newRecoveryAuthorityTargetFixtureWithSetup(
+	t *testing.T, postgres bool, kind RecoveryOperationKind, setup postgresFixtureSetup,
+) exactMirrorOrdinaryExecutionFixture {
 	t.Helper()
 	var fixture *authorizationReceiptServiceFixture
 	if postgres {
-		fixture = newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCountAndKinds(
+		fixture = newAuthorizationReceiptPostgresMigrationFixtureWithOptions(
 			t, AuthorizationReceiptWriteAuthorize, true, false, 1, []RecoveryOperationKind{kind},
+			authorizationReceiptMigrationOptions{postgresSetup: setup},
 		)
 	} else {
 		fixture = newAuthorizationReceiptSQLiteMigrationServiceFixtureWithDeleteCountAndKinds(
@@ -92,7 +105,7 @@ func captureRecoveryAuthorityTargetForTest(
 
 func testRecoveryAuthorityTargetDurable(t *testing.T, postgres bool) {
 	t.Run("fresh_and_fences", func(t *testing.T) {
-		fixture := newRecoveryAuthorityTargetFixture(t, postgres, RecoveryOperationCreate)
+		fixture := newRecoveryAuthorityTargetStateFixture(t, postgres, RecoveryOperationCreate)
 		plan, preflight, job, items := recoveryAuthorityTargetRowsForTest(t, fixture)
 		intent := recoveryAuthorityTargetIntent{phase: recoveryAuthorityTargetFreshFirstWrite}
 		fresh := captureRecoveryAuthorityTargetForTest(t, fixture, intent)
@@ -181,7 +194,7 @@ func testRecoveryAuthorityTargetDurable(t *testing.T, postgres bool) {
 
 	for _, kind := range []RecoveryOperationKind{RecoveryOperationCreate, RecoveryOperationOverwrite, RecoveryOperationSkip} {
 		t.Run("anchor_"+string(kind), func(t *testing.T) {
-			fixture := newRecoveryAuthorityTargetFixture(t, postgres, kind)
+			fixture := newRecoveryAuthorityTargetStateFixture(t, postgres, kind)
 			_, preflight, beforeJob, items := recoveryAuthorityTargetRowsForTest(t, fixture)
 			if _, err := fixture.coordinator.PrepareFirstWrite(context.Background(), fixture.claim); err != nil {
 				t.Fatalf("arm anchor: %v", err)
@@ -239,7 +252,7 @@ func testRecoveryAuthorityTargetDurable(t *testing.T, postgres bool) {
 	}
 
 	t.Run("job_bound_seal", func(t *testing.T) {
-		fixture := newRecoveryAuthorityTargetFixture(t, postgres, RecoveryOperationCreate)
+		fixture := newRecoveryAuthorityTargetStateFixture(t, postgres, RecoveryOperationCreate)
 		_, _, _, items := recoveryAuthorityTargetRowsForTest(t, fixture)
 		if _, err := fixture.coordinator.PrepareFirstWrite(context.Background(), fixture.claim); err != nil {
 			t.Fatal(err)
@@ -302,7 +315,7 @@ func testRecoveryAuthorityTargetDurable(t *testing.T, postgres bool) {
 	})
 
 	t.Run("verification_evidence_replay", func(t *testing.T) {
-		fixture := newRecoveryAuthorityTargetFixture(t, postgres, RecoveryOperationCreate)
+		fixture := newRecoveryAuthorityTargetStateFixture(t, postgres, RecoveryOperationCreate)
 		_, _, beforeJob, items := recoveryAuthorityTargetRowsForTest(t, fixture)
 		primeRecoveryOrdinaryCompletedItem(t, fixture.coordinator, fixture.claim, items[0].ID)
 		_, _, completedJob, completedItems := recoveryAuthorityTargetRowsForTest(t, fixture)
@@ -566,7 +579,7 @@ func testRecoveryAuthorityTargetDurable(t *testing.T, postgres bool) {
 	})
 
 	t.Run("isolated_completed_history", func(t *testing.T) {
-		fixture, item, checkpoint := newCompletedIsolatedRecoveryAuthorityFixture(t, postgres)
+		fixture, item, checkpoint := newCompletedIsolatedRecoveryAuthorityFixture(t, postgres, clonedState)
 		intent := recoveryAuthorityTargetIntent{phase: recoveryAuthorityTargetCheckpointed, itemID: item.ID}
 		expectation := captureRecoveryAuthorityTargetForTest(t, fixture, intent)
 		if expectation.currentItemID != item.ID || expectation.anchorItemID != "" ||
@@ -680,13 +693,14 @@ func testRecoveryAuthorityTargetDurable(t *testing.T, postgres bool) {
 // checkpoint are already complete. Production completion normally follows in
 // the same transaction; this exercises the supported persisted-history seam.
 func newCompletedIsolatedRecoveryAuthorityFixture(
-	t *testing.T, postgres bool,
+	t *testing.T, postgres bool, setup postgresFixtureSetup,
 ) (exactMirrorOrdinaryExecutionFixture, model.BackupAssetRecoveryJobItem, model.BackupAssetRecoveryCheckpoint) {
 	t.Helper()
 	var base *authorizationReceiptServiceFixture
 	if postgres {
-		base = newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCountAndKinds(
+		base = newAuthorizationReceiptPostgresMigrationFixtureWithOptions(
 			t, AuthorizationReceiptWriteAuthorize, false, false, 0, []RecoveryOperationKind{RecoveryOperationCreate},
+			authorizationReceiptMigrationOptions{postgresSetup: setup},
 		)
 	} else {
 		base = newAuthorizationReceiptSQLiteMigrationServiceFixtureWithDeleteCountAndKinds(

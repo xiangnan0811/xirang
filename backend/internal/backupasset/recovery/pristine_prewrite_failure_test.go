@@ -25,7 +25,17 @@ func TestRecoveryPristinePrewriteFailurePostgres(t *testing.T) {
 
 func newPristinePrewriteMigrationFixture(t *testing.T, postgres bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryExecutionTargetFake) {
 	t.Helper()
-	options := authorizationReceiptMigrationOptions{rsync: true}
+	return newPristinePrewriteMigrationFixtureWithSetup(t, postgres, freshMigration)
+}
+
+func newClonedPristinePrewriteMigrationFixture(t *testing.T, postgres bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryExecutionTargetFake) {
+	t.Helper()
+	return newPristinePrewriteMigrationFixtureWithSetup(t, postgres, clonedState)
+}
+
+func newPristinePrewriteMigrationFixtureWithSetup(t *testing.T, postgres bool, setup postgresFixtureSetup) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryExecutionTargetFake) {
+	t.Helper()
+	options := authorizationReceiptMigrationOptions{rsync: true, postgresSetup: setup}
 	var fixture *authorizationReceiptServiceFixture
 	if postgres {
 		fixture = newAuthorizationReceiptPostgresMigrationFixtureWithOptions(t, AuthorizationReceiptExecute, false, true, 0, nil, options)
@@ -98,7 +108,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	})
 
 	t.Run("materialization_error", func(t *testing.T) {
-		fixture, coordinator, claim, target := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, target := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 		source := newRecoveryRepositoryContractSource(t, fixture.db, claim.JobID)
 		source.materializeErr = errors.New("private credential and /private/source must remain redacted")
@@ -110,7 +120,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	})
 
 	t.Run("wrapped_cancellation_redacted", func(t *testing.T) {
-		fixture, coordinator, claim, target := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, target := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 		source := newRecoveryRepositoryContractSource(t, fixture.db, claim.JobID)
 		source.materializeErr = errors.Join(context.Canceled, errors.New("private /hidden/source"))
@@ -122,7 +132,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	})
 
 	t.Run("snapshot_error", func(t *testing.T) {
-		fixture, coordinator, claim, target := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, target := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 		source := newRecoveryRepositoryContractSource(t, fixture.db, claim.JobID)
 		callback := "test:pristine-snapshot-error:" + t.Name()
@@ -144,7 +154,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	})
 
 	t.Run("source_revalidation_error", func(t *testing.T) {
-		fixture, coordinator, claim, target := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, target := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 		source := newRecoveryRepositoryContractSource(t, fixture.db, claim.JobID)
 		source.revalidate = func(int) error { return errors.New("private source revalidation failure") }
@@ -156,7 +166,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	})
 
 	t.Run("canceled_entry", func(t *testing.T) {
-		fixture, coordinator, claim, target := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, target := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 		source := newRecoveryRepositoryContractSource(t, fixture.db, claim.JobID)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -177,7 +187,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 		{name: "expired_exact_owner", context: context.Background, expire: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture, coordinator, claim, _ := newPristinePrewriteMigrationFixture(t, postgres)
+			fixture, coordinator, claim, _ := newClonedPristinePrewriteMigrationFixture(t, postgres)
 			before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 			if tc.expire {
 				fixture.advanceTo(claim.AbsoluteDeadline)
@@ -190,7 +200,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	}
 
 	t.Run("unconsumed_grant_revoked", func(t *testing.T) {
-		fixture, coordinator, claim, _ := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, _ := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 		unused := model.BackupAssetRecoveryGrant{
 			ID: strings.Repeat("9", 32), PlanID: before.job.PlanID, AuthorityCategory: string(AuthorityWrite),
@@ -215,7 +225,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	})
 
 	t.Run("lease_expiry_equality", func(t *testing.T) {
-		fixture, coordinator, claim, _ := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, _ := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 		fixture.advanceTo(claim.LeaseExpiresAt)
 		if err := coordinator.FailPristinePrewrite(context.Background(), claim); err != nil {
@@ -266,7 +276,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	})
 
 	t.Run("stale_revision", func(t *testing.T) {
-		fixture, coordinator, claim, _ := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, _ := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 		stale := claim
 		stale.TransitionRevision++
@@ -278,7 +288,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 		}
 	})
 	t.Run("stale_source_fence", func(t *testing.T) {
-		fixture, coordinator, claim, _ := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, _ := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.db, claim)
 		stale := claim
 		stale.SourceFence.FenceToken = claim.SourceFence.FenceToken + "x"
@@ -292,7 +302,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	})
 
 	t.Run("revision_limit", func(t *testing.T) {
-		fixture, coordinator, claim, _ := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, _ := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		if err := fixture.db.Model(&model.BackupAssetRecoveryJob{}).Where("id = ?", claim.JobID).
 			Update("transition_revision", uint64(math.MaxInt64)).Error; err != nil {
 			t.Fatal(err)
@@ -339,7 +349,7 @@ func testRecoveryPristinePrewriteFailure(t *testing.T, postgres bool) {
 	})
 
 	t.Run("armed_attempt", func(t *testing.T) {
-		fixture, coordinator, claim, _ := newPristinePrewriteMigrationFixture(t, postgres)
+		fixture, coordinator, claim, _ := newClonedPristinePrewriteMigrationFixture(t, postgres)
 		if _, err := coordinator.PrepareFirstWrite(context.Background(), claim); err != nil {
 			t.Fatalf("arm control attempt: %v", err)
 		}

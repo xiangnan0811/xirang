@@ -32,8 +32,16 @@ type sealedPublicationMigrationFixture struct {
 // Complete through the worker's real terminal transition, rather than assigning
 // a sealed state directly in a migration-backed test.
 func newSealedPublicationMigrationFixture(t *testing.T, postgres bool) *sealedPublicationMigrationFixture {
+	return newSealedPublicationMigrationFixtureWithSetup(t, postgres, freshMigration)
+}
+
+func newSealedPublicationStateFixture(t *testing.T, postgres bool) *sealedPublicationMigrationFixture {
+	return newSealedPublicationMigrationFixtureWithSetup(t, postgres, clonedState)
+}
+
+func newSealedPublicationMigrationFixtureWithSetup(t *testing.T, postgres bool, setup postgresFixtureSetup) *sealedPublicationMigrationFixture {
 	t.Helper()
-	execution, _, _ := newCompletedIsolatedRecoveryAuthorityFixture(t, postgres)
+	execution, _, _ := newCompletedIsolatedRecoveryAuthorityFixture(t, postgres, setup)
 	base := execution.serviceFixture
 	var running model.BackupAssetRecoveryJob
 	if err := base.db.Where("id = ?", execution.jobID).Take(&running).Error; err != nil {
@@ -316,7 +324,7 @@ func testRecoverySealedPublicationLifecycle(t *testing.T, postgres bool) {
 	t.Run("ReadbackRejectsCorruption", func(t *testing.T) {
 		for _, corruption := range []string{"missing", "extra", "digest"} {
 			t.Run(corruption, func(t *testing.T) {
-				fixture := newSealedPublicationMigrationFixture(t, postgres)
+				fixture := newSealedPublicationStateFixture(t, postgres)
 				published, err := fixture.service.publishTerminalSealed(context.Background(), fixture.job.ID, fixture.job.TransitionRevision)
 				if err != nil || len(published.Results) != 1 {
 					t.Fatalf("publish fixture: %+v error=%v", published, err)
@@ -561,7 +569,7 @@ func testRecoverySealedPublicationLifecycle(t *testing.T, postgres bool) {
 	})
 
 	t.Run("StaleRevision", func(t *testing.T) {
-		fixture := newSealedPublicationMigrationFixture(t, postgres)
+		fixture := newSealedPublicationStateFixture(t, postgres)
 		if _, err := fixture.service.publishTerminalSealed(context.Background(), fixture.job.ID, fixture.job.TransitionRevision+1); err == nil {
 			t.Fatal("stale publication revision succeeded")
 		}
@@ -661,7 +669,7 @@ func testRecoverySealedPublicationLifecycle(t *testing.T, postgres bool) {
 	})
 
 	t.Run("MarkerAndCleanupShapeGuards", func(t *testing.T) {
-		fixture := newSealedPublicationMigrationFixture(t, postgres)
+		fixture := newSealedPublicationStateFixture(t, postgres)
 		db := fixture.execution.serviceFixture.db
 		wrongMarker := strings.Repeat("a", 64)
 		if wrongMarker == fixture.job.WorkspaceMarkerBindingDigest {
@@ -715,7 +723,7 @@ func testRecoverySealedPublicationLifecycle(t *testing.T, postgres bool) {
 	})
 
 	t.Run("CleanedWorkspaceRejectsPublication", func(t *testing.T) {
-		fixture := newSealedPublicationMigrationFixture(t, postgres)
+		fixture := newSealedPublicationStateFixture(t, postgres)
 		base := fixture.execution.serviceFixture
 		base.advanceTo(*fixture.job.PlaintextDeadline)
 		if err := fixture.service.expireTerminalSealed(context.Background(), fixture.job.ID, fixture.job.TransitionRevision); err != nil {
@@ -837,7 +845,7 @@ func testRecoverySealedPublicationLifecycle(t *testing.T, postgres bool) {
 
 	t.Run("RevisionCeiling", func(t *testing.T) {
 		t.Run("exhausted", func(t *testing.T) {
-			fixture := newSealedPublicationMigrationFixture(t, postgres)
+			fixture := newSealedPublicationStateFixture(t, postgres)
 			if err := fixture.execution.serviceFixture.db.Model(&model.BackupAssetRecoveryJob{}).Where("id = ?", fixture.job.ID).
 				UpdateColumn("transition_revision", int64(math.MaxInt64)).Error; err != nil {
 				t.Fatal(err)
@@ -853,7 +861,7 @@ func testRecoverySealedPublicationLifecycle(t *testing.T, postgres bool) {
 			assertSealedPublicationAbsent(t, fixture)
 		})
 		t.Run("last_publish_revision", func(t *testing.T) {
-			fixture := newSealedPublicationMigrationFixture(t, postgres)
+			fixture := newSealedPublicationStateFixture(t, postgres)
 			if err := fixture.execution.serviceFixture.db.Model(&model.BackupAssetRecoveryJob{}).Where("id = ?", fixture.job.ID).
 				UpdateColumn("transition_revision", int64(math.MaxInt64-1)).Error; err != nil {
 				t.Fatal(err)
@@ -864,7 +872,7 @@ func testRecoverySealedPublicationLifecycle(t *testing.T, postgres bool) {
 			}
 		})
 		t.Run("last_expiry_revision", func(t *testing.T) {
-			fixture := newSealedPublicationMigrationFixture(t, postgres)
+			fixture := newSealedPublicationStateFixture(t, postgres)
 			if err := fixture.execution.serviceFixture.db.Model(&model.BackupAssetRecoveryJob{}).Where("id = ?", fixture.job.ID).
 				UpdateColumn("transition_revision", int64(math.MaxInt64-1)).Error; err != nil {
 				t.Fatal(err)

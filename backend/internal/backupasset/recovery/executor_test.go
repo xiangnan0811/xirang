@@ -7435,9 +7435,17 @@ func TestGuidedDirectExecutionCrossesPreflightExpiry(t *testing.T) {
 	})
 }
 
+func newGuidedDirectPostgresState(t *testing.T) *authorizationReceiptServiceFixture {
+	t.Helper()
+	return newAuthorizationReceiptPostgresMigrationFixtureWithOptions(
+		t, AuthorizationReceiptWriteAuthorize, false, false, 0, nil,
+		authorizationReceiptMigrationOptions{postgresSetup: clonedState},
+	)
+}
+
 func TestGuidedDirectExecutionCrossesPreflightExpiryPostgres(t *testing.T) {
 	testGuidedDirectExecutionCrossesPreflightExpiry(t, func(t *testing.T, launch bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *directLatencyTarget) {
-		base := newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCount(t, AuthorizationReceiptWriteAuthorize, false, false, 0)
+		base := newGuidedDirectPostgresState(t)
 		// Exercise Go nanoseconds across PostgreSQL's microsecond precision.
 		base.advanceTo(base.now.Truncate(time.Microsecond).Add(time.Microsecond + 123*time.Nanosecond))
 		base, request := guidedStartFixtureFromService(t, base)
@@ -7659,7 +7667,7 @@ func TestGuidedDirectQueuedAcrossAdmissionExpiry(t *testing.T) {
 			var fixture *authorizationReceiptServiceFixture
 			var request GuidedStartRequest
 			if postgres {
-				fixture = newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCount(t, AuthorizationReceiptWriteAuthorize, false, false, 0)
+				fixture = newGuidedDirectPostgresState(t)
 				fixture, request = guidedStartFixtureFromService(t, fixture)
 			} else {
 				fixture, request = guidedStartFixture(t)
@@ -7699,7 +7707,7 @@ func TestGuidedDirectExecutionAfterLogoutAndReceiptReaping(t *testing.T) {
 			var fixture *authorizationReceiptServiceFixture
 			var request GuidedStartRequest
 			if postgres {
-				fixture = newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCount(t, AuthorizationReceiptWriteAuthorize, false, false, 0)
+				fixture = newGuidedDirectPostgresState(t)
 				fixture, request = guidedStartFixtureFromService(t, fixture)
 			} else {
 				fixture, request = guidedStartFixture(t)
