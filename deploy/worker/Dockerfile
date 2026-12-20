@@ -1,6 +1,6 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:1bb10b77187ba24ab2976ea9944d21e3696616d4eece95980c3e0f5078cffe9e AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:8f5f152d3194a80fbe355eee3f21fbc9e672d373f3ee7ea5154d7e2ac9393a4a AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:31a232f998a66e6cb2e53bb4d7d1b12ed7cd6f0417cf970711914dfadd5c1da0 AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:fb4e24fd9e0b336389cd86ae7cbfa2d68e3bee281f86254e9d52516b7e9e0b41 AS worker-runtime-inputs
 
 # Retained golang:1.27.5-alpine3.24 platform images; upstream identities are in the lock.
 FROM docker.io/linnea7171/xirang@sha256:a9170311b242da49b47c49bb92271436e180db03ce3d14c606a3226092e7291b AS worker-builder
@@ -11,12 +11,17 @@ ARG TARGETARCH
 
 COPY backend/go.mod backend/go.sum ./
 RUN --network=none --mount=from=cgo-builder-inputs,source=/inputs,target=/build-inputs \
-    case "$TARGETARCH" in \
-      amd64) set -- busybox-binsh=1.37.0-r35 busybox=1.37.0-r35 gcc=15.2.0-r5 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-dev=1.2.6-r3 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r35 zlib=1.4-r0 ;; \
-      arm64) set -- busybox-binsh=1.37.0-r32 busybox=1.37.0-r32 gcc=15.2.0-r5 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-dev=1.2.6-r3 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r32 zlib=1.4-r0 ;; \
-      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac; \
-    sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- "$@"
+    sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- \
+      busybox-binsh=1.37.0-r35 \
+      busybox=1.37.0-r35 \
+      gcc=15.2.0-r5 \
+      libcrypto3=3.5.10-r0 \
+      libssl3=3.5.10-r0 \
+      musl-dev=1.2.6-r3 \
+      musl-utils=1.2.6-r3 \
+      musl=1.2.6-r3 \
+      ssl_client=1.37.0-r35 \
+      zlib=1.4-r0
 RUN go mod download
 
 COPY backend/ ./

@@ -1,9 +1,9 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:1bb10b77187ba24ab2976ea9944d21e3696616d4eece95980c3e0f5078cffe9e AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:e97ee2c94a356a072da26eda68643b17bbe0873df6de3e87f8adf5e77f832743 AS clamav-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:0b3e02a043d06ea926af1cca8d117446ca7e4de541ada57170b5d3852b190dc4 AS supercronic-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:0652db0b1e9900464cbf37792ffd7c71292dbefa46b3ac627fd22e083de9ffdc AS core-runtime-inputs
-FROM docker.io/linnea7171/xirang@sha256:8f5f152d3194a80fbe355eee3f21fbc9e672d373f3ee7ea5154d7e2ac9393a4a AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:31a232f998a66e6cb2e53bb4d7d1b12ed7cd6f0417cf970711914dfadd5c1da0 AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:4473637b8ea288a34213d7788a43b55a436e4de9d7b56b40235ca8008a75cb1e AS clamav-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:fee39ec2092a2d16d11331d384d1e877bce3f8d6f023e0a1c1b5edab8a3f64ec AS supercronic-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:6bcc6ce7ee7b3b201f836725b0dbe37135c6775237aa8da645cb7411603626bb AS core-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:fb4e24fd9e0b336389cd86ae7cbfa2d68e3bee281f86254e9d52516b7e9e0b41 AS worker-runtime-inputs
 
 # The signed CVD archives are architecture-independent. Only the archive
 # files are consumed from this vendor image, including on arm64 builds. CI and
@@ -29,12 +29,17 @@ ARG TARGETARCH
 
 COPY backend/go.mod backend/go.sum ./
 RUN --network=none --mount=from=cgo-builder-inputs,source=/inputs,target=/build-inputs \
-    case "$TARGETARCH" in \
-      amd64) set -- busybox-binsh=1.37.0-r35 busybox=1.37.0-r35 gcc=15.2.0-r5 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-dev=1.2.6-r3 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r35 zlib=1.4-r0 ;; \
-      arm64) set -- busybox-binsh=1.37.0-r32 busybox=1.37.0-r32 gcc=15.2.0-r5 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-dev=1.2.6-r3 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r32 zlib=1.4-r0 ;; \
-      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac; \
-    sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- "$@"
+    sh /build-inputs/install.sh cgo-builder "$TARGETARCH" -- \
+      busybox-binsh=1.37.0-r35 \
+      busybox=1.37.0-r35 \
+      gcc=15.2.0-r5 \
+      libcrypto3=3.5.10-r0 \
+      libssl3=3.5.10-r0 \
+      musl-dev=1.2.6-r3 \
+      musl-utils=1.2.6-r3 \
+      musl=1.2.6-r3 \
+      ssl_client=1.37.0-r35 \
+      zlib=1.4-r0
 
 RUN go mod download
 
@@ -69,12 +74,16 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG SUPERCRONIC_COMMIT=c14d35dd8bb0d34e984097d5613cef2eea4a675f
 RUN --network=none --mount=from=supercronic-builder-inputs,source=/inputs,target=/build-inputs \
-    case "$TARGETARCH" in \
-      amd64) set -- busybox-binsh=1.37.0-r35 busybox=1.37.0-r35 git=2.54.1-r0 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r35 zlib=1.4-r0 ;; \
-      arm64) set -- busybox-binsh=1.37.0-r32 busybox=1.37.0-r32 git=2.54.1-r0 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 musl-utils=1.2.6-r3 musl=1.2.6-r3 ssl_client=1.37.0-r32 zlib=1.4-r0 ;; \
-      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac; \
-    sh /build-inputs/install.sh supercronic-builder "$TARGETARCH" -- "$@"
+    sh /build-inputs/install.sh supercronic-builder "$TARGETARCH" -- \
+      busybox-binsh=1.37.0-r35 \
+      busybox=1.37.0-r35 \
+      git=2.54.1-r0 \
+      libcrypto3=3.5.10-r0 \
+      libssl3=3.5.10-r0 \
+      musl-utils=1.2.6-r3 \
+      musl=1.2.6-r3 \
+      ssl_client=1.37.0-r35 \
+      zlib=1.4-r0
 RUN set -eux; \
     git init /src; \
     git -C /src remote add origin https://github.com/aptible/supercronic.git; \
