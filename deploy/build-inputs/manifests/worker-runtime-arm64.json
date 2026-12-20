@@ -116,19 +116,19 @@
     },
     {
       "arch": "aarch64",
-      "file": "busybox-1.37.0-r31.apk",
+      "file": "busybox-1.37.0-r34.apk",
       "name": "busybox",
-      "sha256": "9bb7137e44588e72c42c8e2d013b940b0a6148fad06f17d1b22c5069ec689db4",
-      "size": 521876,
-      "version": "1.37.0-r31"
+      "sha256": "1bb067732f47015db667dea7150e42e2162d8310151331e45d2f869ed56b8752",
+      "size": 522503,
+      "version": "1.37.0-r34"
     },
     {
       "arch": "noarch",
-      "file": "busybox-binsh-1.37.0-r31.apk",
+      "file": "busybox-binsh-1.37.0-r34.apk",
       "name": "busybox-binsh",
-      "sha256": "c2397c728822433cea79c986f68486147740b21ea7136da541b3dfc68829b9ea",
+      "sha256": "ecc2e1a7b5f84718d6dd61f15d67f10cf01ab744d97372500dc74931e88f07b8",
       "size": 1543,
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r34"
     },
     {
       "arch": "aarch64",
@@ -252,11 +252,11 @@
     },
     {
       "arch": "aarch64",
-      "file": "cups-libs-2.4.18-r0.apk",
+      "file": "cups-libs-2.4.21-r0.apk",
       "name": "cups-libs",
-      "sha256": "650edfb33a911b59d54495a7a79706306f4f3ac2226cf82c2fa8977ee4c0a571",
-      "size": 239190,
-      "version": "2.4.18-r0"
+      "sha256": "bf912fb7666503782ae8d85cbe5ab2db2a5c9abf64160dbde2808784227dad05",
+      "size": 240880,
+      "version": "2.4.21-r0"
     },
     {
       "arch": "aarch64",
@@ -2588,11 +2588,11 @@
     },
     {
       "arch": "aarch64",
-      "file": "sqlite-libs-3.53.4-r0.apk",
+      "file": "sqlite-libs-3.54.1-r1.apk",
       "name": "sqlite-libs",
-      "sha256": "badbc86e4586a716f98a1da9087a694a276a002e3c9f73d4a8efd14f3a9881e2",
-      "size": 852534,
-      "version": "3.53.4-r0"
+      "sha256": "217638b6da77881b75870a2358d49d0ec1f328989e8577416861a8309b84c06f",
+      "size": 866474,
+      "version": "3.54.1-r1"
     },
     {
       "arch": "aarch64",
@@ -2604,11 +2604,11 @@
     },
     {
       "arch": "aarch64",
-      "file": "ssl_client-1.37.0-r31.apk",
+      "file": "ssl_client-1.37.0-r34.apk",
       "name": "ssl_client",
-      "sha256": "de5747b3f3193501d1ca7a52e7d1660543203da6cc107e76fac9c9cc7d85f0c4",
-      "size": 5077,
-      "version": "1.37.0-r31"
+      "sha256": "882c7a4eb35c98871f40844d44968e25d9a39118f87c5d061aad99d9e472af04",
+      "size": 5073,
+      "version": "1.37.0-r34"
     },
     {
       "arch": "aarch64",
@@ -3129,12 +3129,12 @@
     {
       "arch": "aarch64",
       "name": "busybox",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r34"
     },
     {
       "arch": "noarch",
       "name": "busybox-binsh",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r34"
     },
     {
       "arch": "aarch64",
@@ -3219,7 +3219,7 @@
     {
       "arch": "aarch64",
       "name": "cups-libs",
-      "version": "2.4.18-r0"
+      "version": "2.4.21-r0"
     },
     {
       "arch": "aarch64",
@@ -4689,7 +4689,7 @@
     {
       "arch": "aarch64",
       "name": "sqlite-libs",
-      "version": "3.53.4-r0"
+      "version": "3.54.1-r1"
     },
     {
       "arch": "aarch64",
@@ -4699,7 +4699,7 @@
     {
       "arch": "aarch64",
       "name": "ssl_client",
-      "version": "1.37.0-r31"
+      "version": "1.37.0-r34"
     },
     {
       "arch": "aarch64",
@@ -4917,8 +4917,8 @@
   "role": "worker-runtime",
   "roots": [
     "bash=5.3.3-r1",
-    "busybox-binsh=1.37.0-r31",
-    "busybox=1.37.0-r31",
+    "busybox-binsh=1.37.0-r34",
+    "busybox=1.37.0-r34",
     "clamav=1.4.4-r0",
     "ffmpeg=8.0.1-r1",
     "font-noto-cjk=0_git20220127-r1",
@@ -4932,7 +4932,7 @@
     "musl=1.2.5-r24",
     "poppler-utils=25.12.0-r0",
     "python3=3.12.16-r0",
-    "ssl_client=1.37.0-r31",
+    "ssl_client=1.37.0-r34",
     "tesseract-ocr-data-chi_sim=5.5.1-r0",
     "tesseract-ocr-data-eng=5.5.1-r0",
     "tesseract-ocr=5.5.1-r0",
