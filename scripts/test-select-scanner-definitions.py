@@ -82,6 +82,38 @@ class SelectorTests(unittest.TestCase):
                 clock.now.return_value = self.now
                 self.assertEqual(selector.select(path), "scanner-definitions=docker-image://fresh")
 
+    def test_debian_fallback_requires_verified_fresh_non_downgraded_data(self):
+        stale = dict(self.baseline, daily=(1, self.now - dt.timedelta(days=8), "daily"))
+        fresh = dict(stale, daily=(2, self.now - dt.timedelta(hours=1), "new"))
+        downgraded = dict(fresh, bytecode=(0, self.now, "old"))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "Dockerfile"
+            path.write_text("FROM --platform=linux/amd64 " + selector.VERIFIER + " AS scanner-definitions\n")
+            refs = {selector.REPOSITORY + ":unstable-debian": "first",
+                    selector.REPOSITORY + ":stable-debian": "second"}
+            for first, second, expected in (
+                (fresh, fresh, "first"),
+                (ValueError("bad signature"), fresh, "second"),
+                (downgraded, stale, None),
+            ):
+                def inspect(ref, directory):
+                    result = {"first": first, "second": second, "base": stale}[ref]
+                    if isinstance(result, ValueError):
+                        raise result
+                    return result
+
+                with self.subTest(expected=expected), \
+                     mock.patch.object(selector, "image_digest", side_effect=lambda registry, ref: refs.get(ref, "base")), \
+                     mock.patch.object(selector, "inspect", side_effect=inspect), \
+                     mock.patch.object(selector, "run"), \
+                     mock.patch.object(selector.dt, "datetime", wraps=dt.datetime) as clock:
+                    clock.now.return_value = self.now
+                    if expected is None:
+                        with self.assertRaisesRegex(ValueError, "no fresh signed official CVD set"):
+                            selector.select(path)
+                    else:
+                        self.assertEqual(selector.select(path), "scanner-definitions=docker-image://" + expected)
+
     def test_external_command_has_deadline(self):
         with mock.patch.object(selector.subprocess, "run") as command:
             selector.run("docker", "pull", "pinned")
