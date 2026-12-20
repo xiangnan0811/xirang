@@ -1,6 +1,6 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:d6a12939babbd8b3366d5b08bd54d24ed08a61e6119d98c56c90e36c6abc3357 AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:0bbae070fe99776637bb0297dabc2c5e01b07d968cb543c5595a0da6f85de2d2 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:1bb10b77187ba24ab2976ea9944d21e3696616d4eece95980c3e0f5078cffe9e AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:8f5f152d3194a80fbe355eee3f21fbc9e672d373f3ee7ea5154d7e2ac9393a4a AS worker-runtime-inputs
 
 # Retained golang:1.27.5-alpine3.24 platform images; upstream identities are in the lock.
 FROM docker.io/linnea7171/xirang@sha256:a9170311b242da49b47c49bb92271436e180db03ce3d14c606a3226092e7291b AS worker-builder
@@ -37,12 +37,31 @@ ARG TARGETARCH
 # Keep the complete APK transaction outside the final filesystem. Its retained
 # manifest and explicit roots are checked before an offline installation.
 RUN --network=none --mount=from=worker-runtime-inputs,source=/inputs,target=/build-inputs \
-    case "$TARGETARCH" in \
-      amd64) set -- bash=5.3.3-r1 busybox-binsh=1.37.0-r34 busybox=1.37.0-r34 clamav=1.4.4-r0 ffmpeg=8.0.1-r1 font-noto-cjk=0_git20220127-r1 font-noto=2026.11.01-r0 gzip=1.14-r3 libcrypto3=3.5.10-r0 libexpat=2.11.0-r0 libreoffice=25.8.1.1-r5 libssl3=3.5.10-r0 musl-utils=1.2.5-r24 musl=1.2.5-r24 poppler-utils=25.12.0-r0 python3=3.12.16-r0 ssl_client=1.37.0-r34 tesseract-ocr-data-chi_sim=5.5.1-r0 tesseract-ocr-data-eng=5.5.1-r0 tesseract-ocr=5.5.1-r0 vips-tools=8.17.3-r1 xz=5.8.5-r0 zlib=1.4-r0 zstd=1.6.0-r1 ;; \
-      arm64) set -- bash=5.3.3-r1 busybox-binsh=1.37.0-r31 busybox=1.37.0-r31 clamav=1.4.4-r0 ffmpeg=8.0.1-r1 font-noto-cjk=0_git20220127-r1 font-noto=2026.11.01-r0 gzip=1.14-r3 libcrypto3=3.5.10-r0 libexpat=2.11.0-r0 libreoffice=25.8.1.1-r5 libssl3=3.5.10-r0 musl-utils=1.2.5-r24 musl=1.2.5-r24 poppler-utils=25.12.0-r0 python3=3.12.16-r0 ssl_client=1.37.0-r31 tesseract-ocr-data-chi_sim=5.5.1-r0 tesseract-ocr-data-eng=5.5.1-r0 tesseract-ocr=5.5.1-r0 vips-tools=8.17.3-r1 xz=5.8.5-r0 zlib=1.4-r0 zstd=1.6.0-r1 ;; \
-      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac; \
-    sh /build-inputs/install.sh worker-runtime "$TARGETARCH" -- "$@"
+    sh /build-inputs/install.sh worker-runtime "$TARGETARCH" -- \
+      bash=5.3.3-r1 \
+      busybox-binsh=1.37.0-r34 \
+      busybox=1.37.0-r34 \
+      clamav=1.4.4-r0 \
+      ffmpeg=8.0.1-r1 \
+      font-noto-cjk=0_git20220127-r1 \
+      font-noto=2026.11.01-r0 \
+      gzip=1.14-r3 \
+      libcrypto3=3.5.10-r0 \
+      libexpat=2.11.0-r0 \
+      libreoffice=25.8.1.1-r5 \
+      libssl3=3.5.10-r0 \
+      musl-utils=1.2.5-r24 \
+      musl=1.2.5-r24 \
+      poppler-utils=25.12.0-r0 \
+      python3=3.12.16-r0 \
+      ssl_client=1.37.0-r34 \
+      tesseract-ocr-data-chi_sim=5.5.1-r0 \
+      tesseract-ocr-data-eng=5.5.1-r0 \
+      tesseract-ocr=5.5.1-r0 \
+      vips-tools=8.17.3-r1 \
+      xz=5.8.5-r0 \
+      zlib=1.4-r0 \
+      zstd=1.6.0-r1
 
 RUN addgroup -S -g 10000 asset-worker && \
 	    adduser -S -D -H -u 10000 -G asset-worker -s /sbin/nologin asset-worker && \

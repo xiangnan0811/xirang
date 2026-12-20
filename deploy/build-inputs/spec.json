@@ -31,18 +31,11 @@
       ]
     },
     "clamav-builder": {
-      "platform_overrides": {
-        "linux/amd64": {
-          "busybox": "1.37.0-r34",
-          "busybox-binsh": "1.37.0-r34",
-          "ssl_client": "1.37.0-r34"
-        }
-      },
       "base": "alpine",
       "roots": [
         "build-base=0.5-r3",
-        "busybox-binsh=1.37.0-r31",
-        "busybox=1.37.0-r31",
+        "busybox-binsh=1.37.0-r34",
+        "busybox=1.37.0-r34",
         "bzip2-dev=1.0.8-r6",
         "cargo=1.91.1-r2",
         "cmake=4.1.3-r0",
@@ -58,7 +51,7 @@
         "openssl-dev=3.5.10-r0",
         "pcre2-dev=10.49-r0",
         "samurai=1.2-r7",
-        "ssl_client=1.37.0-r31",
+        "ssl_client=1.37.0-r34",
         "zlib-dev=1.4-r0"
       ],
       "source": {
@@ -89,20 +82,12 @@
       ]
     },
     "core-runtime": {
-      "platform_overrides": {
-        "linux/amd64": {
-          "busybox": "1.37.0-r34",
-          "busybox-binsh": "1.37.0-r34",
-          "ssl_client": "1.37.0-r34",
-          "sqlite": "3.54.1-r1"
-        }
-      },
       "base": "nginx",
       "roots": [
         "bash=5.3.3-r1",
         "brotli-libs=1.2.1-r0",
-        "busybox-binsh=1.37.0-r31",
-        "busybox=1.37.0-r31",
+        "busybox-binsh=1.37.0-r34",
+        "busybox=1.37.0-r34",
         "c-ares=1.34.9-r0",
         "curl=8.23.0-r0",
         "libcrypto3=3.5.10-r0",
@@ -119,8 +104,8 @@
         "pcre2=10.49-r0",
         "postgresql18-client=18.7-r0",
         "rsync=3.5.2-r1",
-        "sqlite=3.53.4-r0",
-        "ssl_client=1.37.0-r31",
+        "sqlite=3.54.1-r1",
+        "ssl_client=1.37.0-r34",
         "tiff=4.7.2-r0",
         "tzdata=2026f-r0",
         "util-linux-misc=2.41.6-r1",
@@ -128,18 +113,11 @@
       ]
     },
     "worker-runtime": {
-      "platform_overrides": {
-        "linux/amd64": {
-          "busybox": "1.37.0-r34",
-          "busybox-binsh": "1.37.0-r34",
-          "ssl_client": "1.37.0-r34"
-        }
-      },
       "base": "alpine",
       "roots": [
         "bash=5.3.3-r1",
-        "busybox-binsh=1.37.0-r31",
-        "busybox=1.37.0-r31",
+        "busybox-binsh=1.37.0-r34",
+        "busybox=1.37.0-r34",
         "clamav=1.4.4-r0",
         "ffmpeg=8.0.1-r1",
         "font-noto-cjk=0_git20220127-r1",
@@ -153,7 +131,7 @@
         "musl=1.2.5-r24",
         "poppler-utils=25.12.0-r0",
         "python3=3.12.16-r0",
-        "ssl_client=1.37.0-r31",
+        "ssl_client=1.37.0-r34",
         "tesseract-ocr-data-chi_sim=5.5.1-r0",
         "tesseract-ocr-data-eng=5.5.1-r0",
         "tesseract-ocr=5.5.1-r0",
