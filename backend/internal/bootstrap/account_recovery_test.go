@@ -46,19 +46,25 @@ func openAccountRecoverySQLite(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatal("open isolated SQLite recovery database")
 	}
-	finishAccountRecoveryFixture(t, db)
+	finishAccountRecoveryFixture(t, db, false)
 	return db
 }
 
-func finishAccountRecoveryFixture(t *testing.T, db *gorm.DB) {
+func finishAccountRecoveryFixture(t *testing.T, db *gorm.DB, migrated bool) {
 	t.Helper()
 	sqlDB, err := db.DB()
 	if err != nil {
 		t.Fatal("get recovery fixture connection")
 	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	if err := database.RunMigrations(db, db.Name()); err != nil {
-		t.Fatalf("migrate isolated recovery fixture: %v", err)
+	t.Cleanup(func() {
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("close recovery fixture: %v", err)
+		}
+	})
+	if !migrated {
+		if err := database.RunMigrations(db, db.Name()); err != nil {
+			t.Fatalf("migrate isolated recovery fixture: %v", err)
+		}
 	}
 	t.Setenv("XIRANG_BREAK_GLASS_CONFIRMATION", accountRecoveryTestConfirmation)
 	t.Setenv("APP_ENV", "development")
@@ -126,10 +132,10 @@ func assertAccountRecoveryUnchanged(t *testing.T, db *gorm.DB, before accountRec
 }
 
 func TestAccountRecoverySQLite(t *testing.T) {
-	testAccountRecovery(t, openAccountRecoverySQLite)
+	testAccountRecovery(t, openAccountRecoverySQLite, openAccountRecoverySQLite)
 }
 
-func testAccountRecovery(t *testing.T, open accountRecoveryOpen) {
+func testAccountRecovery(t *testing.T, open, openState accountRecoveryOpen) {
 	t.Helper()
 	for _, mode := range []string{"password", "factor", "both"} {
 		for _, role := range []string{"admin", "operator", "viewer"} {
@@ -211,14 +217,14 @@ func testAccountRecovery(t *testing.T, open accountRecoveryOpen) {
 			}
 		})
 	}
-	testAccountRecoveryRejections(t, open)
+	testAccountRecoveryRejections(t, open, openState)
 	testAccountRecoveryGrants(t, open)
 	testAccountRecoveryRollback(t, open)
 	testAccountRecoveryCommit(t, open)
 	testAccountRecoverySecurity(t, open)
 }
 
-func testAccountRecoveryRejections(t *testing.T, open accountRecoveryOpen) {
+func testAccountRecoveryRejections(t *testing.T, openFresh, open accountRecoveryOpen) {
 	t.Helper()
 	cases := []struct {
 		name   string
@@ -276,7 +282,7 @@ func testAccountRecoveryRejections(t *testing.T, open accountRecoveryOpen) {
 	}
 	for _, state := range []string{"dirty", "old", "future", "missing identity column"} {
 		t.Run("schema "+state, func(t *testing.T) {
-			db := open(t)
+			db := openFresh(t)
 			user := seedAccountRecoveryTarget(t, db, "operator", true, false)
 			var err error
 			switch state {
