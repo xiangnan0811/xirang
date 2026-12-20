@@ -24,7 +24,17 @@ func TestRecoveryExactMirrorInterleavedExecutionPostgres(t *testing.T) {
 
 func newInterleavedExecutionFixture(t *testing.T, postgres bool) exactMirrorOrdinaryExecutionFixture {
 	t.Helper()
-	options := authorizationReceiptMigrationOptions{interleaved: true, rsync: true}
+	return newInterleavedExecutionFixtureWithSetup(t, postgres, freshMigration)
+}
+
+func newClonedInterleavedExecutionFixture(t *testing.T, postgres bool) exactMirrorOrdinaryExecutionFixture {
+	t.Helper()
+	return newInterleavedExecutionFixtureWithSetup(t, postgres, clonedState)
+}
+
+func newInterleavedExecutionFixtureWithSetup(t *testing.T, postgres bool, setup postgresFixtureSetup) exactMirrorOrdinaryExecutionFixture {
+	t.Helper()
+	options := authorizationReceiptMigrationOptions{interleaved: true, rsync: true, postgresSetup: setup}
 	kinds := []RecoveryOperationKind{RecoveryOperationOverwrite, RecoveryOperationCreate}
 	var fixture *authorizationReceiptServiceFixture
 	if postgres {
@@ -68,7 +78,7 @@ func interleavedRows(t *testing.T, fixture exactMirrorOrdinaryExecutionFixture) 
 
 func testRecoveryExactMirrorInterleavedExecution(t *testing.T, postgres bool) {
 	t.Run("execution_and_builder", func(t *testing.T) {
-		fixture := newInterleavedExecutionFixture(t, postgres)
+		fixture := newClonedInterleavedExecutionFixture(t, postgres)
 		planBefore, preflightBefore, jobBefore, itemsBefore := interleavedRows(t, fixture)
 		ctx := context.Background()
 		request, err := fixture.coordinator.BuildRsyncRestoreRequest(ctx, fixture.claim)
@@ -187,7 +197,7 @@ func testRecoveryExactMirrorInterleavedExecution(t *testing.T, postgres bool) {
 	})
 
 	testGrantBindingUTC := func(t *testing.T, shortTTL bool) {
-		fixture := newInterleavedExecutionFixture(t, postgres)
+		fixture := newClonedInterleavedExecutionFixture(t, postgres)
 		fixture.serviceFixture.advanceTo(fixture.serviceFixture.now.Add(123456 * time.Microsecond))
 		if shortTTL {
 			fixture.serviceFixture.service.deleteGrantTTL = time.Minute
@@ -411,7 +421,7 @@ func testRecoveryExactMirrorInterleavedExecution(t *testing.T, postgres bool) {
 	}
 
 	t.Run("builder_then_source_drift", func(t *testing.T) {
-		fixture := newInterleavedExecutionFixture(t, postgres)
+		fixture := newClonedInterleavedExecutionFixture(t, postgres)
 		if _, err := fixture.coordinator.BuildRsyncRestoreRequest(context.Background(), fixture.claim); err != nil {
 			t.Fatalf("build before source drift: %v", err)
 		}
@@ -434,7 +444,7 @@ func testRecoveryExactMirrorInterleavedExecution(t *testing.T, postgres bool) {
 	})
 
 	t.Run("wrong_source_declaration", func(t *testing.T) {
-		fixture := newInterleavedExecutionFixture(t, postgres)
+		fixture := newClonedInterleavedExecutionFixture(t, postgres)
 		before := captureRecoveryBeforeFirstWriteProjection(t, fixture.serviceFixture.db, fixture.claim)
 		source := newRecoveryRepositoryContractSource(t, fixture.serviceFixture.db, fixture.jobID)
 		source.materialize = func(entries []provider.RestoreEntry) []provider.RestoreEntry {
