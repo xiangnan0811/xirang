@@ -7,6 +7,16 @@
 - amd64 和 arm64 均已更新 BusyBox 系列，Alpine 3.23 使用 `1.37.0-r34`，Alpine 3.24 的 Go 构建阶段使用 `1.37.0-r35`。两架构的 SQLite 及运行库均为 `3.54.1-r1`，Worker 的 CUPS 运行库为 `2.4.21-r0`。需替换镜像才能生效。
 - 使用独立 Worker 时，新旧工具链指纹不同。升级或回退前应等待在途任务结束，配套更换同源 Core、Worker 与对应架构的签名运行包。无需新增配置或迁移数据库。
 
+## [0.80.3](https://github.com/xiangnan0811/xirang/compare/v0.80.2...v0.80.3) (2026-12-20)
+
+
+### 🐛 Bug Fixes
+
+* **ci:** 从官方 ClamAV Debian 镜像补选签名病毒库 ([#820](https://github.com/xiangnan0811/xirang/issues/820)) ([ca285dd](https://github.com/xiangnan0811/xirang/commit/ca285ddb3bc5c888c5b460bd25cf2d94b4423de5))
+* **deps:** 统一双架构 BusyBox 构建输入并恢复严格资格 ([#823](https://github.com/xiangnan0811/xirang/issues/823)) ([782eea9](https://github.com/xiangnan0811/xirang/commit/782eea9685ff90f71e540323992dd4425d6cabbc))
+* **deps:** 采用 arm64 的 Alpine 3.23 安全修复输入 ([#822](https://github.com/xiangnan0811/xirang/issues/822)) ([71eca56](https://github.com/xiangnan0811/xirang/commit/71eca5691350e1479efa78fdead9f20cfcf0611f))
+* 升级 amd64 镜像依赖并隔离开发与正式发行资格 ([#814](https://github.com/xiangnan0811/xirang/issues/814)) ([ebd0177](https://github.com/xiangnan0811/xirang/commit/ebd017780f3166bb82c333f8aa2276f1accaedbf))
+
 ## [0.80.2](https://github.com/xiangnan0811/xirang/compare/v0.80.1...v0.80.2) (2026-12-15)
 
 ### 备份与恢复
