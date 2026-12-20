@@ -2385,7 +2385,7 @@ func wholeTask6SourceFailureEvidenceInsert() string {
 
 func (fixture migrationFixture) test069WholeTask6WorkspacePhases(t *testing.T) {
 	t.Helper()
-	_, contractDB := fixture.openAt(t, backupAssetRecoveryVersion)
+	_, contractDB := fixture.openStateAt(t, backupAssetRecoveryVersion)
 	for _, column := range []string{
 		"workspace_marker_validation_attempt_id",
 		"workspace_marker_validation_attempt_fence",
@@ -2401,7 +2401,7 @@ func (fixture migrationFixture) test069WholeTask6WorkspacePhases(t *testing.T) {
 
 	seedAt := func(t *testing.T, phase string, sequence int) (*sql.DB, recoveryMigrationAggregate, time.Time) {
 		t.Helper()
-		_, db := fixture.openAt(t, backupAssetRecoveryVersion)
+		_, db := fixture.openStateAt(t, backupAssetRecoveryVersion)
 		now := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
 		aggregate := fixture.seedRecoveryMigrationAggregateWithOptions(
 			t, db, fmt.Sprintf("%x", sequence%16), sequence, now,
@@ -2444,7 +2444,7 @@ func (fixture migrationFixture) test069WholeTask6WorkspacePhases(t *testing.T) {
 	}
 
 	t.Run("allows none to reserved with the frozen identity", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetRecoveryVersion)
+		_, db := fixture.openStateAt(t, backupAssetRecoveryVersion)
 		now := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
 		aggregate := fixture.seedRecoveryMigrationAggregateWithOptions(
 			t, db, "e", 238, now, recoveryMigrationSeedOptions{claimableAttempt: true},
@@ -10074,7 +10074,7 @@ func (fixture migrationFixture) test069ResultClassification(t *testing.T) {
 func (fixture migrationFixture) test069RecoveryResultContentAuthorization(t *testing.T) {
 	for index, classification := range []string{"non_secret", "secret", "unknown"} {
 		t.Run("matching "+classification, func(t *testing.T) {
-			_, db := fixture.openAt(t, backupAssetRecoveryVersion)
+			_, db := fixture.openStateAt(t, backupAssetRecoveryVersion)
 			now := time.Now().UTC().Truncate(time.Second)
 			aggregate := fixture.seedRecoveryMigrationAggregate(t, db, fmt.Sprintf("%x", index+1), 120+index, now)
 			aggregate.ResultID = fixture.insertRecoveryMigrationResult(t, db, aggregate, 120+index, classification, 2, 3, now)
@@ -10100,7 +10100,7 @@ func (fixture migrationFixture) test069RecoveryResultContentAuthorization(t *tes
 	}
 
 	t.Run("published binding is immutable", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetRecoveryVersion)
+		_, db := fixture.openStateAt(t, backupAssetRecoveryVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		aggregate := fixture.seedRecoveryMigrationAggregate(t, db, "d", 123, now)
 		grantID := fixture.insertRecoveryMigrationContentGrant(t, db, aggregate, 123, now)
@@ -10156,7 +10156,7 @@ func (fixture migrationFixture) test069RecoveryResultContentAuthorization(t *tes
 	})
 
 	t.Run("nonready result set rejects a new binding", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetRecoveryVersion)
+		_, db := fixture.openStateAt(t, backupAssetRecoveryVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		aggregate := fixture.seedRecoveryMigrationAggregate(t, db, "f", 126, now)
 		fixture.mustExec(t, db, `UPDATE backup_asset_recovery_result_sets
@@ -12339,7 +12339,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("LifecycleSchedulerColumnsIndexesDefaultsAndChecks", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		var bucketCount int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM backup_asset_export_quota_buckets`).Scan(&bucketCount); err != nil {
 			t.Fatalf("count pristine %s lifecycle scheduler buckets: %v", fixture.engine, err)
@@ -12511,7 +12511,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("ReaderSchedulerColumnsIndexesDefaultsAndChecks", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		globalID := strings.Repeat("c", 32)
 		userID := strings.Repeat("d", 32)
@@ -12729,7 +12729,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 			strings.Repeat("4", 32), globalID, now.Add(time.Hour), now, now)
 	})
 	t.Run("FrozenJobLimitSnapshotChecksAreClosed", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.seed068CryptographicRows(t, db, now)
 		jobID := strings.Repeat("1", 32)
@@ -12784,7 +12784,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("LifecycleMaintenanceIndexesCoverBoundedQueries", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		for indexName, fragments := range map[string][]string{
 			"idx_backup_asset_archive_member_requests_state_id": {
 				"backup_asset_archive_member_requests", "state", "id",
@@ -12828,7 +12828,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("ArchiveFormatProfilePairIsClosed", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.insertSearchMigrationUser(t, db, 6683, "export-archive-pair-user", now)
 		const insertJob = `INSERT INTO backup_asset_export_jobs
@@ -12874,7 +12874,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("ReadyLifecycleTimestampProductIsClosed", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.insertSearchMigrationUser(t, db, 6684, "export-ready-timestamp-user", now)
 		const insertJob = `INSERT INTO backup_asset_export_jobs
@@ -12962,7 +12962,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("IdempotencyReceiptCreatedAtPrecedesExpiry", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.seed068ParityRows(t, db, now)
 		fixture.expectExecRejectedInRollback(t, db,
@@ -13012,7 +13012,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("ArchiveMemberTerminalCleanupMayAdvanceAfterAbsoluteExpiry", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.insertSearchMigrationUser(t, db, 6681, "archive-member-expiry-user", now)
 		expiresAt := now.Add(time.Minute)
@@ -13034,7 +13034,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 			WHERE id = ?`, cleanupAt, cleanupAt, strings.Repeat("1", 32))
 	})
 	t.Run("CleanupMayAdvanceAfterExecutionDeadlineAndRetentionCapsLease", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.insertSearchMigrationUser(t, db, 6680, "export-cleanup-user", now)
 
@@ -13071,7 +13071,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 	})
 	t.Run("CryptographicTombstonesAreCompletePairs", func(t *testing.T) {
 		t.Run("Key", func(t *testing.T) {
-			_, db := fixture.openAt(t, backupAssetExportVersion)
+			_, db := fixture.openStateAt(t, backupAssetExportVersion)
 			now := time.Now().UTC().Truncate(time.Second)
 			fixture.seed068CryptographicRows(t, db, now)
 			fixture.mustExec(t, db, `UPDATE backup_asset_export_keys
@@ -13079,7 +13079,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 				WHERE id = ?`, []byte{}, []byte{}, now.Add(time.Second), strings.Repeat("2", 32))
 		})
 		t.Run("LostKey", func(t *testing.T) {
-			_, db := fixture.openAt(t, backupAssetExportVersion)
+			_, db := fixture.openStateAt(t, backupAssetExportVersion)
 			now := time.Now().UTC().Truncate(time.Second)
 			fixture.seed068CryptographicRows(t, db, now)
 			fixture.mustExec(t, db, `UPDATE backup_asset_export_keys
@@ -13087,7 +13087,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 				WHERE id = ?`, []byte{}, []byte{}, now.Add(time.Second), strings.Repeat("2", 32))
 		})
 		t.Run("Item", func(t *testing.T) {
-			_, db := fixture.openAt(t, backupAssetExportVersion)
+			_, db := fixture.openStateAt(t, backupAssetExportVersion)
 			now := time.Now().UTC().Truncate(time.Second)
 			fixture.seed068CryptographicRows(t, db, now)
 			fixture.mustExec(t, db, `UPDATE backup_asset_export_items
@@ -13095,7 +13095,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 				[]byte{}, []byte{}, strings.Repeat("3", 32))
 		})
 		t.Run("RejectsHalfWipes", func(t *testing.T) {
-			_, db := fixture.openAt(t, backupAssetExportVersion)
+			_, db := fixture.openStateAt(t, backupAssetExportVersion)
 			now := time.Now().UTC().Truncate(time.Second)
 			fixture.seed068CryptographicRows(t, db, now)
 			for _, testCase := range []struct {
@@ -13115,7 +13115,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		})
 	})
 	t.Run("ReservationLiveSlotIsUnique", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		bucketID := strings.Repeat("b", 32)
 		fixture.mustExec(t, db, `INSERT INTO backup_asset_export_quota_buckets
@@ -13151,7 +13151,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("DeliveryActionAndRangeMatchResourceArm", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.seed068DeliveryRows(t, db, now)
 		for _, testCase := range []struct {
@@ -13170,7 +13170,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("KeyStatePayloadAndTimestampProductIsClosed", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.seed068CryptographicRows(t, db, now)
 		for _, testCase := range []struct {
@@ -13196,7 +13196,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("RequiredStringsRejectEmptyAcrossEngines", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.seed068ParityRows(t, db, now)
 		for _, testCase := range []struct {
@@ -13244,7 +13244,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("ArchiveMemberOpaqueIDsAreCanonical", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.seed068DeliveryRows(t, db, now)
 		for _, column := range []string{
@@ -13267,7 +13267,7 @@ func runBackupAssetMigration068Contract(t *testing.T, fixture migrationFixture) 
 		}
 	})
 	t.Run("FixedWidthFieldsRejectAdjacentLengths", func(t *testing.T) {
-		_, db := fixture.openAt(t, backupAssetExportVersion)
+		_, db := fixture.openStateAt(t, backupAssetExportVersion)
 		now := time.Now().UTC().Truncate(time.Second)
 		fixture.seed068ParityRows(t, db, now)
 		for _, testCase := range []struct {
