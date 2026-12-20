@@ -1,9 +1,9 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:d6a12939babbd8b3366d5b08bd54d24ed08a61e6119d98c56c90e36c6abc3357 AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:60018dbb33bcbdfaa6889a29deb6142fa1973f85182cdd30ab16ff475dfc98a8 AS clamav-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:f439a8dd9b63910c8e79254cd60781a6e266fbbd105c698771289681d551ebd9 AS supercronic-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:0c652067ba0af220c50e269ebd2db3d380c0afe94bf8bda0263b06cd452bdfd0 AS core-runtime-inputs
-FROM docker.io/linnea7171/xirang@sha256:0bbae070fe99776637bb0297dabc2c5e01b07d968cb543c5595a0da6f85de2d2 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:1bb10b77187ba24ab2976ea9944d21e3696616d4eece95980c3e0f5078cffe9e AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:e97ee2c94a356a072da26eda68643b17bbe0873df6de3e87f8adf5e77f832743 AS clamav-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:0b3e02a043d06ea926af1cca8d117446ca7e4de541ada57170b5d3852b190dc4 AS supercronic-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:0652db0b1e9900464cbf37792ffd7c71292dbefa46b3ac627fd22e083de9ffdc AS core-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:8f5f152d3194a80fbe355eee3f21fbc9e672d373f3ee7ea5154d7e2ac9393a4a AS worker-runtime-inputs
 
 # The signed CVD archives are architecture-independent. Only the archive
 # files are consumed from this vendor image, including on arm64 builds. CI and
@@ -86,13 +86,7 @@ RUN set -eux; \
 # Build the bundled scanner from verified source and the retained native APK transaction.
 FROM docker.io/linnea7171/xirang@sha256:f918df6f5dc296d250d2f59bfb8a40ec16933df94c6894a91085f4ad7added8d AS clamav-native
 ARG TARGETARCH
-RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs,target=/build-inputs \
-    case "$TARGETARCH" in \
-      amd64) set -- build-base=0.5-r3 busybox-binsh=1.37.0-r34 busybox=1.37.0-r34 bzip2-dev=1.0.8-r6 cargo=1.91.1-r2 cmake=4.1.3-r0 curl-dev=8.23.0-r0 json-c-dev=0.18-r1 libmspack-dev=0.11_alpha-r1 libxml2-dev=2.13.9-r2 linux-headers=6.16.12-r0 musl-dev=1.2.5-r24 musl-fts-dev=1.2.7-r7 musl-utils=1.2.5-r24 musl=1.2.5-r24 openssl-dev=3.5.10-r0 pcre2-dev=10.49-r0 samurai=1.2-r7 ssl_client=1.37.0-r34 zlib-dev=1.4-r0 ;; \
-      arm64) set -- build-base=0.5-r3 busybox-binsh=1.37.0-r31 busybox=1.37.0-r31 bzip2-dev=1.0.8-r6 cargo=1.91.1-r2 cmake=4.1.3-r0 curl-dev=8.23.0-r0 json-c-dev=0.18-r1 libmspack-dev=0.11_alpha-r1 libxml2-dev=2.13.9-r2 linux-headers=6.16.12-r0 musl-dev=1.2.5-r24 musl-fts-dev=1.2.7-r7 musl-utils=1.2.5-r24 musl=1.2.5-r24 openssl-dev=3.5.10-r0 pcre2-dev=10.49-r0 samurai=1.2-r7 ssl_client=1.37.0-r31 zlib-dev=1.4-r0 ;; \
-      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac; \
-    sh /build-inputs/install.sh clamav-builder "$TARGETARCH" -- "$@"
+RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs,target=/build-inputs sh /build-inputs/install.sh clamav-builder "$TARGETARCH" -- build-base=0.5-r3 busybox-binsh=1.37.0-r34 busybox=1.37.0-r34 bzip2-dev=1.0.8-r6 cargo=1.91.1-r2 cmake=4.1.3-r0 curl-dev=8.23.0-r0 json-c-dev=0.18-r1 libmspack-dev=0.11_alpha-r1 libxml2-dev=2.13.9-r2 linux-headers=6.16.12-r0 musl-dev=1.2.5-r24 musl-fts-dev=1.2.7-r7 musl-utils=1.2.5-r24 musl=1.2.5-r24 openssl-dev=3.5.10-r0 pcre2-dev=10.49-r0 samurai=1.2-r7 ssl_client=1.37.0-r34 zlib-dev=1.4-r0
 COPY deploy/worker/clamav/ /clamav-adapter/
 RUN --network=none --mount=from=clamav-builder-inputs,source=/inputs/source,target=/source \
     CARGO_BUILD_JOBS=4 sh /clamav-adapter/build-native.sh /source/clamav-1.4.4.tar.gz /clamav-native
@@ -105,12 +99,33 @@ ARG TARGETARCH
 # Security-fixed transitive libraries remain direct pins.
 # PostgreSQL client utilities provide pg_dump/pg_restore for DB_TYPE=postgres.
 RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/build-inputs \
-    case "$TARGETARCH" in \
-      amd64) set -- bash=5.3.3-r1 brotli-libs=1.2.1-r0 busybox-binsh=1.37.0-r34 busybox=1.37.0-r34 c-ares=1.34.9-r0 curl=8.23.0-r0 libcrypto3=3.5.10-r0 libexpat=2.11.0-r0 libssl3=3.5.10-r0 libuuid=2.41.6-r1 libxml2=2.13.9-r2 libxslt=1.1.43-r4 mount=2.41.6-r1 musl-utils=1.2.5-r24 musl=1.2.5-r24 nghttp2-libs=1.69.0-r0 openssh-client-default=10.2_p1-r2 pcre2=10.49-r0 postgresql18-client=18.7-r0 rsync=3.5.2-r1 sqlite=3.54.1-r1 ssl_client=1.37.0-r34 tiff=4.7.2-r0 tzdata=2026f-r0 util-linux-misc=2.41.6-r1 zlib=1.4-r0 ;; \
-      arm64) set -- bash=5.3.3-r1 brotli-libs=1.2.1-r0 busybox-binsh=1.37.0-r31 busybox=1.37.0-r31 c-ares=1.34.9-r0 curl=8.23.0-r0 libcrypto3=3.5.10-r0 libexpat=2.11.0-r0 libssl3=3.5.10-r0 libuuid=2.41.6-r1 libxml2=2.13.9-r2 libxslt=1.1.43-r4 mount=2.41.6-r1 musl-utils=1.2.5-r24 musl=1.2.5-r24 nghttp2-libs=1.69.0-r0 openssh-client-default=10.2_p1-r2 pcre2=10.49-r0 postgresql18-client=18.7-r0 rsync=3.5.2-r1 sqlite=3.53.4-r0 ssl_client=1.37.0-r31 tiff=4.7.2-r0 tzdata=2026f-r0 util-linux-misc=2.41.6-r1 zlib=1.4-r0 ;; \
-      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac; \
-    sh /build-inputs/install.sh core-runtime "$TARGETARCH" -- "$@"
+    sh /build-inputs/install.sh core-runtime "$TARGETARCH" -- \
+      bash=5.3.3-r1 \
+      brotli-libs=1.2.1-r0 \
+      busybox-binsh=1.37.0-r34 \
+      busybox=1.37.0-r34 \
+      c-ares=1.34.9-r0 \
+      curl=8.23.0-r0 \
+      libcrypto3=3.5.10-r0 \
+      libexpat=2.11.0-r0 \
+      libssl3=3.5.10-r0 \
+      libuuid=2.41.6-r1 \
+      libxml2=2.13.9-r2 \
+      libxslt=1.1.43-r4 \
+      mount=2.41.6-r1 \
+      musl-utils=1.2.5-r24 \
+      musl=1.2.5-r24 \
+      nghttp2-libs=1.69.0-r0 \
+      openssh-client-default=10.2_p1-r2 \
+      pcre2=10.49-r0 \
+      postgresql18-client=18.7-r0 \
+      rsync=3.5.2-r1 \
+      sqlite=3.54.1-r1 \
+      ssl_client=1.37.0-r34 \
+      tiff=4.7.2-r0 \
+      tzdata=2026f-r0 \
+      util-linux-misc=2.41.6-r1 \
+      zlib=1.4-r0
 
 # Extend the verified Core inventory with the retained Worker APK transaction.
 RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs \

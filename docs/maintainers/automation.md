@@ -933,16 +933,17 @@ python3 scripts/build-inputs.py preflight --baseline deploy/build-inputs \
 
 #### 双架构开发输入基线
 
-[采集运行 50300244501](https://github.com/xiangnan0811/xirang/actions/runs/50300244501/attempts/1)
-的配方提交为 `2123c55954bc0cd5cae4550569fbb77a79aab206`，已验证的 lock SHA-256 为
-`55515fda0646069f3bbf85fa1a7409dba3e55951015f80de8bb7dd5c9f8b984a`。
-四个基础镜像保持原平台摘要。amd64 的两个 Go 构建角色升级 BusyBox 系列至 `1.37.0-r35`，
-三个 Alpine 3.23 角色升级至 `1.37.0-r34`，按角色更新 SQLite 或其运行库至 `3.54.1-r1`，
-Worker 更新 `cups-libs` 至 `2.4.21-r0`。五个 amd64 事务严格通过。
+[采集运行 50623193803](https://github.com/xiangnan0811/xirang/actions/runs/50623193803/attempts/1)
+的配方提交为 `51c2438ec70cc9f55bf8864b681a4fef03c58838`，已验证的 lock SHA-256 为
+`921290cfe51a984aa86569e37d884b5182b3973cbc22a3d5e8e53ae17aa57291`。
+相对[上一基线](https://github.com/xiangnan0811/xirang/actions/runs/50300244501/attempts/1)，
+四个基础镜像及五个 amd64 安装清单保持不变。三个 Alpine 3.23 角色的 arm64 输入已与 amd64 对齐，
+BusyBox 系列为 `1.37.0-r34`，SQLite 或其运行库为 `3.54.1-r1`，Worker 的 `cups-libs` 为 `2.4.21-r0`。
 
-arm64 五个事务保留已采用的原始归档，逐角色的 `UPSTREAM_PENDING` 回执在
-`deploy/build-inputs/security/arm64/`。整份锁仅供开发，不可用于正式发行。重新采集时核对最新
-官方供应和扫描结果，逐项处理仍然存在的报告。只有全部角色严格通过，才能采用不含此限制的新锁。
+Alpine 3.24 的 `cgo-builder`、`supercronic-builder` 仍分别使用 amd64 的 BusyBox `1.37.0-r35`
+和 arm64 的 `1.37.0-r32`。仅这两个 arm64 事务保留 `UPSTREAM_PENDING` 回执，见
+`deploy/build-inputs/security/arm64/`。整份锁仅供开发。只有全部角色重新采集并严格通过后，
+才能采用不含此限制的新锁并申请正式发行。
 
 #### 原生采集与证明
 
