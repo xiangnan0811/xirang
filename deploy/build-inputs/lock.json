@@ -53,53 +53,34 @@
       "source_index": "{\"manifests\":[{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"amd64\",\"org.opencontainers.image.base.digest\":\"sha256:4d889c14e7d5a73929ab00be2ef8ff22437e7cbc545931e52554a7b00e123d8b\",\"org.opencontainers.image.base.name\":\"alpine:3.23\",\"org.opencontainers.image.created\":\"2026-04-15T20:46:38Z\",\"org.opencontainers.image.revision\":\"0001669cfeee81ddd41a0a16be9321e8a1bf2354\",\"org.opencontainers.image.source\":\"https:\\/\\/github.com\\/nodejs\\/docker-node.git#0001669cfeee81ddd41a0a16be9321e8a1bf2354:20\\/alpine3.23\",\"org.opencontainers.image.url\":\"https:\\/\\/hub.docker.com\\/_\\/node\",\"org.opencontainers.image.version\":\"20-alpine\"},\"digest\":\"sha256:afdf98210b07b586eb71fa22ba2e432e058e4cd1304d31ed60888755b8c865fb\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"},\"size\":1720},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"amd64\",\"vnd.docker.reference.digest\":\"sha256:afdf98210b07b586eb71fa22ba2e432e058e4cd1304d31ed60888755b8c865fb\",\"vnd.docker.reference.type\":\"attestation-manifest\"},\"digest\":\"sha256:8f551ab9046640bd2bb9ae20265ce02d3e57b55b96ae7650555d23209b351ce9\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"unknown\",\"os\":\"unknown\"},\"size\":840},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"arm32v6\",\"org.opencontainers.image.base.digest\":\"sha256:9f806c580b6a59b5f64bce6cefc061709a910008d527659d8293ef67bae44270\",\"org.opencontainers.image.base.name\":\"alpine:3.23\",\"org.opencontainers.image.created\":\"2026-04-15T20:32:00Z\",\"org.opencontainers.image.revision\":\"0001669cfeee81ddd41a0a16be9321e8a1bf2354\",\"org.opencontainers.image.source\":\"https:\\/\\/github.com\\/nodejs\\/docker-node.git#0001669cfeee81ddd41a0a16be9321e8a1bf2354:20\\/alpine3.23\",\"org.opencontainers.image.url\":\"https:\\/\\/hub.docker.com\\/_\\/node\",\"org.opencontainers.image.version\":\"20-alpine\"},\"digest\":\"sha256:593a7606a5cea934edc750960b892578a346beb34ab86e380ec752a9c1a6bb60\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"arm\",\"os\":\"linux\",\"variant\":\"v6\"},\"size\":1722},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"arm32v6\",\"vnd.docker.reference.digest\":\"sha256:593a7606a5cea934edc750960b892578a346beb34ab86e380ec752a9c1a6bb60\",\"vnd.docker.reference.type\":\"attestation-manifest\"},\"digest\":\"sha256:b9f43a052c109ffd95bf3f11863bc5ec7cf8db4aed2bc5024b4961755bef2726\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"unknown\",\"os\":\"unknown\"},\"size\":567},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"arm32v7\",\"org.opencontainers.image.base.digest\":\"sha256:0be3c29c7b8d475f38f71ac3d25eb5eb673c68cc673576996cb2afd7a536829a\",\"org.opencontainers.image.base.name\":\"alpine:3.23\",\"org.opencontainers.image.created\":\"2026-04-15T20:40:21Z\",\"org.opencontainers.image.revision\":\"0001669cfeee81ddd41a0a16be9321e8a1bf2354\",\"org.opencontainers.image.source\":\"https:\\/\\/github.com\\/nodejs\\/docker-node.git#0001669cfeee81ddd41a0a16be9321e8a1bf2354:20\\/alpine3.23\",\"org.opencontainers.image.url\":\"https:\\/\\/hub.docker.com\\/_\\/node\",\"org.opencontainers.image.version\":\"20-alpine\"},\"digest\":\"sha256:49d490a8c5216d5e9938193e39806088aa416231b3ccf0ed5ff037e6cbc91fb0\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"arm\",\"os\":\"linux\",\"variant\":\"v7\"},\"size\":1722},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"arm32v7\",\"vnd.docker.reference.digest\":\"sha256:49d490a8c5216d5e9938193e39806088aa416231b3ccf0ed5ff037e6cbc91fb0\",\"vnd.docker.reference.type\":\"attestation-manifest\"},\"digest\":\"sha256:7d2a4b556bda10b171e7ee4b3bb111133e7e7b39104016ad9452eb259d3c24f4\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"unknown\",\"os\":\"unknown\"},\"size\":840},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"arm64v8\",\"org.opencontainers.image.base.digest\":\"sha256:378c4c5418f7493bd500ad21ffb43818d0689daaad43e3261859fb417d1481a0\",\"org.opencontainers.image.base.name\":\"alpine:3.23\",\"org.opencontainers.image.created\":\"2026-04-15T20:46:43Z\",\"org.opencontainers.image.revision\":\"0001669cfeee81ddd41a0a16be9321e8a1bf2354\",\"org.opencontainers.image.source\":\"https:\\/\\/github.com\\/nodejs\\/docker-node.git#0001669cfeee81ddd41a0a16be9321e8a1bf2354:20\\/alpine3.23\",\"org.opencontainers.image.url\":\"https:\\/\\/hub.docker.com\\/_\\/node\",\"org.opencontainers.image.version\":\"20-alpine\"},\"digest\":\"sha256:d63c387675b0ec5d7ef0c15b03691ac9f82803a8b30c87de3ce8a16960831cbc\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"arm64\",\"os\":\"linux\",\"variant\":\"v8\"},\"size\":1722},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"arm64v8\",\"vnd.docker.reference.digest\":\"sha256:d63c387675b0ec5d7ef0c15b03691ac9f82803a8b30c87de3ce8a16960831cbc\",\"vnd.docker.reference.type\":\"attestation-manifest\"},\"digest\":\"sha256:ca9b60dd47dabbe55a61f3d02b71d350196b9da92125d5d510ddfffeac9afdcc\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"unknown\",\"os\":\"unknown\"},\"size\":840},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"ppc64le\",\"org.opencontainers.image.base.digest\":\"sha256:721eb42dc505c68b5a5a4823b9faace5db351f04f688fb95c8be33c61680608d\",\"org.opencontainers.image.base.name\":\"alpine:3.23\",\"org.opencontainers.image.created\":\"2026-04-15T22:02:29Z\",\"org.opencontainers.image.revision\":\"0001669cfeee81ddd41a0a16be9321e8a1bf2354\",\"org.opencontainers.image.source\":\"https:\\/\\/github.com\\/nodejs\\/docker-node.git#0001669cfeee81ddd41a0a16be9321e8a1bf2354:20\\/alpine3.23\",\"org.opencontainers.image.url\":\"https:\\/\\/hub.docker.com\\/_\\/node\",\"org.opencontainers.image.version\":\"20-alpine\"},\"digest\":\"sha256:bdc75b437061df9f89e23452a7ab2554b1f3b81d354b3f4cbb972c11674ac189\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"ppc64le\",\"os\":\"linux\"},\"size\":1722},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"ppc64le\",\"vnd.docker.reference.digest\":\"sha256:bdc75b437061df9f89e23452a7ab2554b1f3b81d354b3f4cbb972c11674ac189\",\"vnd.docker.reference.type\":\"attestation-manifest\"},\"digest\":\"sha256:217437cf24609cc93c6e7196c298edda192473ddfc859c171c248e108d68f193\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"unknown\",\"os\":\"unknown\"},\"size\":840},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"s390x\",\"org.opencontainers.image.base.digest\":\"sha256:0791b04ae8a9ddcb3d5ffa6740f0b12574a101a086eb747dd78bf6d9063ded87\",\"org.opencontainers.image.base.name\":\"alpine:3.23\",\"org.opencontainers.image.created\":\"2026-04-15T21:03:38Z\",\"org.opencontainers.image.revision\":\"0001669cfeee81ddd41a0a16be9321e8a1bf2354\",\"org.opencontainers.image.source\":\"https:\\/\\/github.com\\/nodejs\\/docker-node.git#0001669cfeee81ddd41a0a16be9321e8a1bf2354:20\\/alpine3.23\",\"org.opencontainers.image.url\":\"https:\\/\\/hub.docker.com\\/_\\/node\",\"org.opencontainers.image.version\":\"20-alpine\"},\"digest\":\"sha256:afa0a2a9265cc7b85d008ae15dbc9423ffd855c1cf4ce75b3ebec7412084749d\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"s390x\",\"os\":\"linux\"},\"size\":1720},{\"annotations\":{\"com.docker.official-images.bashbrew.arch\":\"s390x\",\"vnd.docker.reference.digest\":\"sha256:afa0a2a9265cc7b85d008ae15dbc9423ffd855c1cf4ce75b3ebec7412084749d\",\"vnd.docker.reference.type\":\"attestation-manifest\"},\"digest\":\"sha256:9d3576e0c3ed2538f103893876944d637a957e3775525e12d8e39c9ecb1df70e\",\"mediaType\":\"application\\/vnd.oci.image.manifest.v1+json\",\"platform\":{\"architecture\":\"unknown\",\"os\":\"unknown\"},\"size\":840}],\"mediaType\":\"application\\/vnd.oci.image.index.v1+json\",\"schemaVersion\":2}"
     }
   },
-  "development_only": {
-    "linux/arm64": {
-      "cgo-builder": {
-        "evidence_sha256": "d6bfe4dd870c4265b6cd2ab31d0c2b7042a21bb385337581a147230c5fa3eee4",
-        "manifest_sha256": "f4a226846fa676ab3ee99a4455457b45f9b47a267b72a839b5d10506555294f5"
-      },
-      "supercronic-builder": {
-        "evidence_sha256": "bf9158b950384fe709bb5828d19c151eb75afa6f1b2ae43203fb88f6e617bbc8",
-        "manifest_sha256": "a0a39469d5101eb7aa8715296df074c1de74a82780e7f49410e850f2e6975870"
-      }
-    }
-  },
   "profiles": {
     "cgo-builder": {
       "base": "go",
-      "platform_overrides": {
-        "linux/amd64": {
-          "busybox": "1.37.0-r35",
-          "busybox-binsh": "1.37.0-r35",
-          "ssl_client": "1.37.0-r35"
-        }
-      },
       "platforms": {
         "linux/amd64": {
           "compressed_apk_bytes": 75430998,
           "manifest_sha256": "5896c892dc35ece499d0c1793ff58e2b60facdcfabab49cf915007015229d38d",
           "package_count": 20,
-          "ref": "docker.io/linnea7171/xirang@sha256:f459c6962c4982eec6a9888713b5026e5270fc72e41ef084659065db44963222"
+          "ref": "docker.io/linnea7171/xirang@sha256:18437900ffd4246a25a9f12329b27151a6bf8bb3b123d289fe3ce7c9a3a6967b"
         },
         "linux/arm64": {
-          "compressed_apk_bytes": 66757301,
-          "manifest_sha256": "f4a226846fa676ab3ee99a4455457b45f9b47a267b72a839b5d10506555294f5",
+          "compressed_apk_bytes": 66757867,
+          "manifest_sha256": "14b29d71da42b531648f74461f668cccb2d6901ff36300e36dfcda246fbc7592",
           "package_count": 20,
-          "ref": "docker.io/linnea7171/xirang@sha256:0c1bc602855fd7db516c74e626c3873add305fef5692f247776a1857e85ca270"
+          "ref": "docker.io/linnea7171/xirang@sha256:aef0b0b3e22116e3000ac2dedd9b43fab1fd4f602a4ca659904586dd63dee2fa"
         }
       },
-      "ref": "docker.io/linnea7171/xirang@sha256:1bb10b77187ba24ab2976ea9944d21e3696616d4eece95980c3e0f5078cffe9e",
+      "ref": "docker.io/linnea7171/xirang@sha256:31a232f998a66e6cb2e53bb4d7d1b12ed7cd6f0417cf970711914dfadd5c1da0",
       "roots": [
-        "busybox-binsh=1.37.0-r32",
-        "busybox=1.37.0-r32",
+        "busybox-binsh=1.37.0-r35",
+        "busybox=1.37.0-r35",
         "gcc=15.2.0-r5",
         "libcrypto3=3.5.10-r0",
         "libssl3=3.5.10-r0",
         "musl-dev=1.2.6-r3",
         "musl-utils=1.2.6-r3",
         "musl=1.2.6-r3",
-        "ssl_client=1.37.0-r32",
+        "ssl_client=1.37.0-r35",
         "zlib=1.4-r0"
       ]
     },
@@ -110,16 +91,16 @@
           "compressed_apk_bytes": 283906663,
           "manifest_sha256": "72d911e2c0e37ead88eaf04e6a5497f03b413c47386402dc1d3faa34aab34b68",
           "package_count": 92,
-          "ref": "docker.io/linnea7171/xirang@sha256:ddbf8d809f39a56c3e6020f6be37e27161ac96c51d480c13e5dcad7b9c915341"
+          "ref": "docker.io/linnea7171/xirang@sha256:52318a334fffeb5e98bc7a31433331b876fb17893837a6b911c729173482daab"
         },
         "linux/arm64": {
           "compressed_apk_bytes": 262203239,
           "manifest_sha256": "9bb6bc27b8dfea9cb8899f1586132ec2dcfdf1ef1797bf7bd803b3d884a87faa",
           "package_count": 92,
-          "ref": "docker.io/linnea7171/xirang@sha256:41ba281d59e178cf85e7821467188236a89af15f8ce27f3bcca6d3d0a77c2fc5"
+          "ref": "docker.io/linnea7171/xirang@sha256:552f317316528be4f64ea3490f96fd5602a582b07869ae89c0050b9ebeae4379"
         }
       },
-      "ref": "docker.io/linnea7171/xirang@sha256:e97ee2c94a356a072da26eda68643b17bbe0873df6de3e87f8adf5e77f832743",
+      "ref": "docker.io/linnea7171/xirang@sha256:4473637b8ea288a34213d7788a43b55a436e4de9d7b56b40235ca8008a75cb1e",
       "roots": [
         "build-base=0.5-r3",
         "busybox-binsh=1.37.0-r34",
@@ -155,16 +136,16 @@
           "compressed_apk_bytes": 12255918,
           "manifest_sha256": "60d98f7f4b06f3d899dd1b17f0719d0f04d9d30d0b3f00ce9db0c4cd340118ae",
           "package_count": 44,
-          "ref": "docker.io/linnea7171/xirang@sha256:d2a3f6952ead457bc58bb3ff488af499d2d28478e3234ed0a8a8dd7333dd0a5b"
+          "ref": "docker.io/linnea7171/xirang@sha256:02efcc53f74768a7e7f9c60c4e59fcc3c5d15253bbcc73f1c681857ddc7d57ff"
         },
         "linux/arm64": {
           "compressed_apk_bytes": 12724004,
           "manifest_sha256": "dc15b4923cc7e1022f3e4ec9bcc9cf8409d033bb22faf76d6fc86316f3ea8da8",
           "package_count": 44,
-          "ref": "docker.io/linnea7171/xirang@sha256:8297a3e015f0ab184d078c84ec5d2b180af792944aea4055da73b62b07fe32d2"
+          "ref": "docker.io/linnea7171/xirang@sha256:1c9c1ddeec85c7f02398f1db183940d23f388c7b2a8abd5b2c78faa546f4a718"
         }
       },
-      "ref": "docker.io/linnea7171/xirang@sha256:0652db0b1e9900464cbf37792ffd7c71292dbefa46b3ac627fd22e083de9ffdc",
+      "ref": "docker.io/linnea7171/xirang@sha256:6bcc6ce7ee7b3b201f836725b0dbe37135c6775237aa8da645cb7411603626bb",
       "roots": [
         "bash=5.3.3-r1",
         "brotli-libs=1.2.1-r0",
@@ -196,37 +177,30 @@
     },
     "supercronic-builder": {
       "base": "go",
-      "platform_overrides": {
-        "linux/amd64": {
-          "busybox": "1.37.0-r35",
-          "busybox-binsh": "1.37.0-r35",
-          "ssl_client": "1.37.0-r35"
-        }
-      },
       "platforms": {
         "linux/amd64": {
           "compressed_apk_bytes": 9101319,
           "manifest_sha256": "e269d27b1bac2e960b033895d26374cf2dc534b915b628d1b9d28c9b4900243a",
           "package_count": 18,
-          "ref": "docker.io/linnea7171/xirang@sha256:dedabead562db1816650f5e8f84f7ba25f4aab7d60929c3c6c8ed6ba7919b02c"
+          "ref": "docker.io/linnea7171/xirang@sha256:a89bdb1a64d3bb05fd0e4f9e5baeb55045177e68de9cc34c68498053d24ca5e3"
         },
         "linux/arm64": {
-          "compressed_apk_bytes": 9449258,
-          "manifest_sha256": "a0a39469d5101eb7aa8715296df074c1de74a82780e7f49410e850f2e6975870",
+          "compressed_apk_bytes": 9449824,
+          "manifest_sha256": "d4472afae4576bb8f15028a0644d95d7371b516b6836688ba9835b0a151272d7",
           "package_count": 18,
-          "ref": "docker.io/linnea7171/xirang@sha256:e6d90175e2ec1a0dbdeca14d4426a2c25eb05b4cc8c5935a43a0277a07dcd325"
+          "ref": "docker.io/linnea7171/xirang@sha256:86be974d4c52fcd00316d386381b5b86886e8606b9799306258de49be3c70a99"
         }
       },
-      "ref": "docker.io/linnea7171/xirang@sha256:0b3e02a043d06ea926af1cca8d117446ca7e4de541ada57170b5d3852b190dc4",
+      "ref": "docker.io/linnea7171/xirang@sha256:fee39ec2092a2d16d11331d384d1e877bce3f8d6f023e0a1c1b5edab8a3f64ec",
       "roots": [
-        "busybox-binsh=1.37.0-r32",
-        "busybox=1.37.0-r32",
+        "busybox-binsh=1.37.0-r35",
+        "busybox=1.37.0-r35",
         "git=2.54.1-r0",
         "libcrypto3=3.5.10-r0",
         "libssl3=3.5.10-r0",
         "musl-utils=1.2.6-r3",
         "musl=1.2.6-r3",
-        "ssl_client=1.37.0-r32",
+        "ssl_client=1.37.0-r35",
         "zlib=1.4-r0"
       ]
     },
@@ -237,16 +211,16 @@
           "compressed_apk_bytes": 574872556,
           "manifest_sha256": "ac0dfebc9565edba70858178fd01e41ce03685f13503bc75999e93ba2a7049eb",
           "package_count": 369,
-          "ref": "docker.io/linnea7171/xirang@sha256:fe8579e78c4982b2209e70f6f894f10d732598d8bc03ce3d74aad9397bb3be58"
+          "ref": "docker.io/linnea7171/xirang@sha256:4489683764bdac50bde387ffbaaf288ec5c36ea7905247e5c748a171473fde7c"
         },
         "linux/arm64": {
           "compressed_apk_bytes": 549608391,
           "manifest_sha256": "a8db901ef8fd63f3b00d048641ebf1420e360d47288459427817707094af63d9",
           "package_count": 368,
-          "ref": "docker.io/linnea7171/xirang@sha256:9409b3e2bbc273adfeb51ad4548d09b6f4d81aa5c4a52b67060467436f60518b"
+          "ref": "docker.io/linnea7171/xirang@sha256:52de0d2abd088bb8d89c3439465ab78c41eaf0c83020cbbaff3b0e7f54b2a412"
         }
       },
-      "ref": "docker.io/linnea7171/xirang@sha256:8f5f152d3194a80fbe355eee3f21fbc9e672d373f3ee7ea5154d7e2ac9393a4a",
+      "ref": "docker.io/linnea7171/xirang@sha256:fb4e24fd9e0b336389cd86ae7cbfa2d68e3bee281f86254e9d52516b7e9e0b41",
       "roots": [
         "bash=5.3.3-r1",
         "busybox-binsh=1.37.0-r34",
@@ -276,6 +250,6 @@
     }
   },
   "registry": "docker.io/linnea7171/xirang",
-  "schema_version": 2,
-  "spec_sha256": "a534c02827bd89c84ece149f6ebc718ff617f79a60767c8b8d7ccaafc5ed5b62"
+  "schema_version": 1,
+  "spec_sha256": "98d899a7ce6339261af3b22494caaeb0de6f4e53cd387642ebe401a87028d602"
 }
