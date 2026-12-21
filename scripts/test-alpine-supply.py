@@ -32,6 +32,10 @@ FAKE_APK = r'''#!/bin/sh
 set -eu
 case "$1" in
     --print-arch) printf '%s\n' "$FAKE_ARCH" ;;
+    --arch)
+        [ "$2" = "$FAKE_TARGET" ] && [ "$3" = --keys-dir ] && [ "$4" = "/usr/share/apk/keys/$2" ] || exit 1
+        shift 4
+        exec apk "$@" ;;
     --repositories-file)
         [ "$3" = --cache-dir ] || exit 1
         [ "$5" = --update-cache ] && [ "$6" = update ] || exit 1
@@ -99,6 +103,15 @@ class SupplyTests(unittest.TestCase):
             {"status": "FIX_AVAILABLE", "available": "2.1-r0"},
         ])
         self.assertEqual(len(self.calls), 1)
+
+    def test_monitor_uses_target_keys_and_compares_all_thresholds_on_host(self):
+        self.write_index('main', record('base', '1.0-r10', 'aarch64'))
+        with mock.patch.dict(os.environ, FAKE_TARGET='aarch64'), \
+             mock.patch.object(supply.subprocess, 'run', side_effect=self.run_fake):
+            rows = supply.monitor_supply(IMAGE, '3.24', 'arm64', [
+                ('base', '1.0-r1', '1.0-r9'), ('base', '1.0-r1', '1.0-r11')])
+        self.assertEqual(self.calls[0][4], 'linux/amd64')
+        self.assertEqual([r['status'] for r in rows], ['FIX_AVAILABLE', 'UPSTREAM_PENDING'])
 
     def test_newer_fixed_package_is_found_when_installed_version_was_removed(self):
         self.write_index("main", record("base", "2.1-r0"))

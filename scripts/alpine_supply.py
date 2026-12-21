@@ -22,21 +22,21 @@ VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9+_.~-]*\Z")
 # One container and one fresh signed index update serve all the requests. The
 # installed database is never queried: package versions come only from the
 # verified main APKINDEX archive downloaded in this invocation.
-_LOOKUP = r'''
+_HEADER = r'''
 set -eu
 export LC_ALL=C
 series=$1
 expected_arch=$2
 shift 2
-case "$(cat /etc/alpine-release)" in "$series"|"$series".*) ;; *) exit 10 ;; esac
-[ "$(apk --print-arch)" = "$expected_arch" ] || exit 11
+'''
+_LOOKUP = r'''
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir "$tmp/cache"
 printf '%s\n' "https://dl-cdn.alpinelinux.org/alpine/v$series/main" > "$tmp/repositories"
 # Ignore any extra repositories configured in the retained base.
 if [ -d /etc/apk/repositories.d ]; then mv /etc/apk/repositories.d "$tmp/base-repositories.d"; fi
-apk --repositories-file "$tmp/repositories" --cache-dir "$tmp/cache" \
+update_index --repositories-file "$tmp/repositories" --cache-dir "$tmp/cache" \
     --update-cache update >&2
 set -- "$@" # Preserve all requested triples while checking the cache separately.
 count=0
@@ -102,12 +102,36 @@ done
 '''
 
 
+_NATIVE = r'''
+case "$(cat /etc/alpine-release)" in "$series"|"$series".*) ;; *) exit 10 ;; esac
+[ "$(apk --print-arch)" = "$expected_arch" ] || exit 11
+update_index() { apk "$@"; }
+'''
+
+# The read-only watcher runs on one x86 runner. Fetch metadata with the target
+# architecture's Alpine keys. Never install or execute target packages here.
+_MONITOR = r'''
+update_index() {
+    apk --arch "$expected_arch" --keys-dir "/usr/share/apk/keys/$expected_arch" "$@"
+}
+'''
+
+
+def monitor_supply(trusted_image, alpine, arch, requests):
+    """Advisory supply only. Native qualification must use check_supply."""
+    return _lookup(trusted_image, alpine, arch, requests, 'amd64', _MONITOR)
+
+
 def check_supply(trusted_image, alpine, arch, requests):
     """Return one supply decision per (package, installed, fixed) request.
 
     Docker may pull the retained digest. An inaccessible, incomplete or
     unverifiable source is an error, never evidence that a fix is pending.
     """
+    return _lookup(trusted_image, alpine, arch, requests, arch, _NATIVE)
+
+
+def _lookup(trusted_image, alpine, arch, requests, runner, setup):
     if not isinstance(trusted_image, str) or not IMAGE.fullmatch(trusted_image):
         raise ValueError("invalid retained baseline image")
     if not isinstance(alpine, str) or alpine not in SUPPORTED_UNTIL or date.today() >= SUPPORTED_UNTIL[alpine]:
@@ -129,8 +153,8 @@ def check_supply(trusted_image, alpine, arch, requests):
         args.extend(request)
     if not args:
         return []
-    command = ["docker", "run", "--rm", "--platform", "linux/" + arch,
-               "--entrypoint", "sh", trusted_image, "-c", _LOOKUP, "supply",
+    command = ["docker", "run", "--rm", "--platform", "linux/" + runner,
+               "--entrypoint", "sh", trusted_image, "-c", _HEADER + setup + _LOOKUP, "supply",
                alpine, arches[arch], *args]
     try:
         result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=120)
