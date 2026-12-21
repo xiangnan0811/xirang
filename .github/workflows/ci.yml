@@ -716,6 +716,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/test-select-scanner-definitions.py
+          python3 scripts/test-watch-scanner-definitions.py
           context="$(python3 scripts/select-scanner-definitions.py --dockerfile deploy/allinone/Dockerfile)"
           test -n "$context"
           echo "context=$context" >> "$GITHUB_OUTPUT"
