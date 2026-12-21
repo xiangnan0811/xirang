@@ -7,6 +7,7 @@ never started; the three architecture-independent CVDs are copied out.
 import argparse
 import datetime as dt
 import hashlib
+import http.client
 import importlib.util
 import os
 from pathlib import Path
@@ -23,11 +24,13 @@ VERIFIER = REPOSITORY + "@sha256:da28621f5977713cba8a53d0e06e7dd53320a06fa9532d9
 NAMES = ("main", "daily", "bytecode")
 STAGE = re.compile(r"^FROM --platform=linux/amd64 (docker\.io/clamav/clamav@sha256:[a-f0-9]{64}) AS scanner-definitions\s*$", re.M)
 MAX_AGE = dt.timedelta(days=7)
+TAGS = ("1.4", "stable", "latest", "unstable", "unstable-debian", "stable-debian")
 
 
 def run(*args, capture=False):
     return subprocess.run(args, check=True, text=True, timeout=300,
-                          stdout=subprocess.PIPE if capture else sys.stderr).stdout
+                          stdout=subprocess.PIPE if capture else sys.stderr,
+                          stderr=subprocess.PIPE if capture else sys.stderr).stdout
 
 
 def baseline_ref(dockerfile):
@@ -40,6 +43,10 @@ def baseline_ref(dockerfile):
     return matches[0]
 
 
+class InvalidCandidate(ValueError):
+    pass
+
+
 def image_digest(registry, ref):
     image = registry.get(ref)
     value = image["value"]
@@ -50,10 +57,10 @@ def image_digest(registry, ref):
         digest = image["digest"]
     config_digest = value.get("config", {}).get("digest", "")
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", config_digest):
-        raise ValueError("invalid image configuration digest")
+        raise InvalidCandidate("invalid image configuration digest")
     config = registry.get(REPOSITORY + "@" + config_digest, blob=True)["value"]
     if config.get("os") != "linux" or config.get("architecture") != "amd64":
-        raise ValueError("scanner image is not linux/amd64")
+        raise InvalidCandidate("scanner image is not linux/amd64")
     return REPOSITORY + "@" + digest
 
 
@@ -78,7 +85,21 @@ def header(path):
 
 def require_verified(output, name):
     if not re.search(r"(?m)^Verification OK\.\s*$", output):
-        raise ValueError(f"{name} CVD signature verification failed")
+        raise InvalidCandidate(f"{name} CVD signature verification failed")
+
+
+def verify_file(directory, name):
+    try:
+        output = run("docker", "run", "--rm", "--network=none", "--read-only", "--platform=linux/amd64",
+                     "--user=65534:65534", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                     "--entrypoint=/usr/bin/sigtool", "--mount", f"type=bind,src={directory},dst=/cvd,readonly",
+                     VERIFIER, "--info=/cvd/" + name + ".cvd", capture=True)
+    except subprocess.CalledProcessError as error:
+        diagnostic = "ERROR: cvdinfo: Verification: Can't verify database integrity"
+        if error.returncode == 1 and diagnostic in (error.stderr or '').splitlines():
+            raise InvalidCandidate(f"{name} CVD signature rejected") from error
+        raise
+    require_verified(output, name)
 
 
 def inspect(ref, directory):
@@ -93,14 +114,13 @@ def inspect(ref, directory):
     for name in NAMES:
         path = directory / f"{name}.cvd"
         if not path.is_file() or path.is_symlink() or path.stat().st_size <= 512:
-            raise ValueError(f"invalid {name} CVD")
+            raise InvalidCandidate(f"invalid {name} CVD")
         path.chmod(0o644)
-        output = run("docker", "run", "--rm", "--network=none", "--read-only", "--platform=linux/amd64",
-                     "--user=65534:65534", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                     "--entrypoint=/usr/bin/sigtool", "--mount", f"type=bind,src={directory},dst=/cvd,readonly",
-                     VERIFIER, "--info=/cvd/" + name + ".cvd", capture=True)
-        require_verified(output, name)
-        result[name] = header(path)
+        verify_file(directory, name)
+        try:
+            result[name] = header(path)
+        except (ValueError, OverflowError) as error:
+            raise InvalidCandidate(f"invalid {name} CVD header") from error
     return result
 
 
@@ -117,45 +137,62 @@ def eligible(candidate, baseline, now):
     return now - candidate["daily"][1] < MAX_AGE
 
 
+def candidates(registry, baseline_image, root):
+    """Yield verified sets once per digest, in the official selection order."""
+    seen = {baseline_image}
+    for tag in TAGS:
+        ref = None
+        try:
+            ref = image_digest(registry, REPOSITORY + ":" + tag)
+            if ref in seen:
+                yield tag, ref, None, "duplicate"
+                continue
+            seen.add(ref)
+            directory = root / tag
+            directory.mkdir()
+            directory.chmod(0o755)
+            value = inspect(ref, directory)
+        except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException) as error:
+            reason = "invalid" if isinstance(error, InvalidCandidate) else "error"
+            print(f"Ignoring unavailable or invalid official tag {tag}: {reason}", file=sys.stderr)
+            yield tag, ref, None, reason
+        else:
+            yield tag, ref, value, None
+
+
+def choose(source, root, observed):
+    registry = bi.Registry()
+    baseline_image = image_digest(registry, source)
+    run("docker", "pull", "--platform", "linux/amd64", VERIFIER)
+    baseline_dir = root / "baseline"
+    baseline_dir.mkdir()
+    baseline_dir.chmod(0o755)
+    baseline = inspect(baseline_image, baseline_dir)
+    observed.append(("baseline", baseline_image, baseline, None))
+    now = dt.datetime.now(dt.timezone.utc)
+    remaining = candidates(registry, baseline_image, root)
+    for row in remaining:
+        observed.append(row)
+        value = row[2]
+        if value and eligible(value, baseline, now) and any(value[name][0] > baseline[name][0] for name in NAMES):
+            break
+    now = dt.datetime.now(dt.timezone.utc)
+    valid = [(ref, value) for _, ref, value, _ in observed if value and eligible(value, baseline, now)]
+    selected = max(valid, key=lambda pair: pair[1]["daily"][:2], default=None)
+    return selected, remaining
+
+
 def select(dockerfile):
     source = baseline_ref(dockerfile)
     if source is None:
         return ""
-    registry = bi.Registry()
-    baseline_image = image_digest(registry, source)
-    run("docker", "pull", "--platform", "linux/amd64", VERIFIER)
     with tempfile.TemporaryDirectory(prefix="scanner-definitions-") as temp:
         root = Path(temp)
-        os.chmod(root, 0o755)
-        baseline_dir = root / "baseline"
-        baseline_dir.mkdir()
-        baseline_dir.chmod(0o755)
-        baseline = inspect(baseline_image, baseline_dir)
-        now = dt.datetime.now(dt.timezone.utc)
-        candidates = [(baseline_image, baseline)]
-        seen = {baseline_image}
-        for tag in ("1.4", "stable", "latest", "unstable", "unstable-debian", "stable-debian"):
-            try:
-                ref = image_digest(registry, REPOSITORY + ":" + tag)
-                if ref in seen:
-                    continue
-                seen.add(ref)
-                directory = root / tag
-                directory.mkdir()
-                directory.chmod(0o755)
-                value = inspect(ref, directory)
-                candidates.append((ref, value))
-                # Stop after the first fresh, non-downgraded newer set. Most
-                # runs therefore download at most one distinct upstream image.
-                if eligible(value, baseline, now) and any(value[name][0] > baseline[name][0] for name in NAMES):
-                    break
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f"Ignoring unavailable or invalid official tag {tag}: {error}", file=sys.stderr)
-        now = dt.datetime.now(dt.timezone.utc)
-        valid = [(ref, value) for ref, value in candidates if eligible(value, baseline, now)]
-        if not valid:
+        root.chmod(0o755)
+        selected, _ = choose(source, root, [])
+        if not selected:
             raise ValueError("no fresh signed official CVD set is available")
-        ref, value = max(valid, key=lambda pair: (pair[1]["daily"][0], pair[1]["daily"][1]))
+        ref, value = selected
         print(f"Selected daily version {value['daily'][0]}, built {value['daily'][1].isoformat()}: {ref}", file=sys.stderr)
         return "scanner-definitions=docker-image://" + ref
 

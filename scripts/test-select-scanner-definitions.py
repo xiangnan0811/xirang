@@ -50,7 +50,7 @@ class SelectorTests(unittest.TestCase):
             {"digest": "sha256:" + "b" * 64, "value": {"config": {"digest": config}}},
             {"value": {"os": "linux", "architecture": "arm64"}},
         ]
-        with self.assertRaises(ValueError):
+        with self.assertRaises(selector.InvalidCandidate):
             selector.image_digest(registry, selector.VERIFIER)
 
     def test_signature_verification_must_report_success(self):

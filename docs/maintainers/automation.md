@@ -942,6 +942,28 @@ python3 scripts/build-inputs.py preflight --baseline deploy/build-inputs \
 作业失败，检查基线回执、索引验签和候选配置。有效观察和错误状态制品保留 30 天，含运行身份和
 生产修复查询的索引摘要。无法验证历史制品时保留失败摘要，不覆盖历史。无历史时按首次观察处理。
 
+#### ClamAV 构建病毒库预警
+
+[Watch Scanner Definitions](../../.github/workflows/watch-scanner-definitions.yml) 每天 13:37 UTC
+（北京时间 21:37）在 `main` 运行，允许从 Actions 选择 `main` 手动复核。单个 amd64 runner
+按[正式选种规则](release.md)拉取官方镜像、提取三份 CVD 并用固定验证器验签，不启动候选镜像，
+不构建或推送产品。读取镜像会消耗带宽和匿名拉取额度，同一摘要只检查一次。
+
+| 状态 | 实际含义与处理 |
+| --- | --- |
+| `healthy` | 所选日库剩余超过 48 小时。提前结束后 `unchecked` 的来源未核对。 |
+| `expiring` | 剩余 24 至 48 小时（不含 24）。查看是否有已验证、有效期更长的 `alternative`。 |
+| `critical` | 尚未过期且剩余不超过 24 小时。计划发行前复核上游更新和正式选种结果。 |
+| `unavailable` | 已检查的官方来源没有符合要求的组合。核查日库是否满七天、签名和防回退约束。 |
+| `error` | 无法确认供应。核查基线、网络、Registry 及验证器，再从 `main` 手动复核。 |
+
+临期时才追加检查剩余标签，替代结果不改变 `selected`。部分来源不可读时仍可使用已验证的合格组合。
+前两级预警不阻断普通 CI，后两种故障使观察作业失败。Summary 与日志列出来源结果，
+`watch-scanner-definitions-state` 保留 30 天，含运行、镜像和所选三份库的身份及时间。
+首次或等级、替代供应有无变化时产生 Actions 提示，恢复正常时发出 notice。请查看 Actions，
+成功作业的 warning 不保证主动送达。历史制品校验失败时观察作业失败，不覆盖状态或宣告恢复。
+此检查不反映部署实例的实际库龄，不能替代 CI、正式发行选种或成品验证。
+
 #### 双架构开发输入基线
 
 [采集运行 50651712030](https://github.com/xiangnan0811/xirang/actions/runs/50651712030/attempts/1)
