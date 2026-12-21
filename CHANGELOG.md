@@ -2,10 +2,26 @@
 
 ## Unreleased
 
+## [0.80.3](https://github.com/xiangnan0811/xirang/compare/v0.80.2...v0.80.3) (2026-12-20)
+
 ### 构建与安全
 
-- amd64 和 arm64 均已更新 BusyBox 系列，Alpine 3.23 使用 `1.37.0-r34`，Alpine 3.24 的 Go 构建阶段使用 `1.37.0-r35`。两架构的 SQLite 及运行库均为 `3.54.1-r1`，Worker 的 CUPS 运行库为 `2.4.21-r0`。需替换镜像才能生效。
-- 使用独立 Worker 时，新旧工具链指纹不同。升级或回退前应等待在途任务结束，配套更换同源 Core、Worker 与对应架构的签名运行包。无需新增配置或迁移数据库。
+- amd64 和 arm64 均已更新 BusyBox 系列，Alpine 3.23 使用 `1.37.0-r34`，Alpine 3.24 的 Go 构建阶段使用 `1.37.0-r35`。两架构的 SQLite 及运行库均为 `3.54.1-r1`，Worker 的 CUPS 运行库为 `2.4.21-r0`。
+- 构建时可从 ClamAV 官方 Debian 镜像补选签名病毒库，仍检查签名、版本和库龄。产品基础镜像和扫描引擎保持不变。
+- 前端开发工具 `@typescript-eslint/typescript-estree` 和 `make-dir` 使用的 `semver` 已更新至 `7.8.6`，修复 [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)。按新锁文件重新安装开发依赖后生效，回退旧锁文件会恢复两处受影响的版本。
+
+### 升级与回退
+
+- 升级前保全数据库、配置、密钥和备份，等待在途任务结束。更换镜像并重启后修复生效。无需新增配置或迁移数据库。
+- 删除并重建容器会丢弃可写层中下载的病毒库。离线升级或回退前，确认目标镜像内的 ClamAV 日库仍有效。日库自构建起满七天后，依赖有效扫描证据的预览和受管恢复会暂停放行。
+- 独立 Worker 的工具链指纹已变化。升级或回退时配套更换同源 Core、Worker、对应架构的运行时闭包和签名运行包。回退旧镜像会恢复旧依赖及其已知风险。
+
+### 🐛 Bug Fixes
+
+* **ci:** 从官方 ClamAV Debian 镜像补选签名病毒库 ([#820](https://github.com/xiangnan0811/xirang/issues/820)) ([ca285dd](https://github.com/xiangnan0811/xirang/commit/ca285ddb3bc5c888c5b460bd25cf2d94b4423de5))
+* **deps:** 统一双架构 BusyBox 构建输入并恢复严格资格 ([#823](https://github.com/xiangnan0811/xirang/issues/823)) ([782eea9](https://github.com/xiangnan0811/xirang/commit/782eea9685ff90f71e540323992dd4425d6cabbc))
+* **deps:** 采用 arm64 的 Alpine 3.23 安全修复输入 ([#822](https://github.com/xiangnan0811/xirang/issues/822)) ([71eca56](https://github.com/xiangnan0811/xirang/commit/71eca5691350e1479efa78fdead9f20cfcf0611f))
+* 升级 amd64 镜像依赖并隔离开发与正式发行资格 ([#814](https://github.com/xiangnan0811/xirang/issues/814)) ([ebd0177](https://github.com/xiangnan0811/xirang/commit/ebd017780f3166bb82c333f8aa2276f1accaedbf))
 
 ## [0.80.2](https://github.com/xiangnan0811/xirang/compare/v0.80.1...v0.80.2) (2026-12-15)
 
