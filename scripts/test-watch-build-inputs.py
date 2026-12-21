@@ -5,7 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
-import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -70,11 +70,14 @@ class MonitorTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         baseline = self.root / 'deploy/build-inputs'
-        baseline.mkdir(parents=True)
+        shutil.copytree(watch.bi.LOCK.parent, baseline)
         self.baseline = baseline
-        self.spec = {'bases': {'alpine': 'same'}, 'profiles': {'worker-runtime': {'roots': ['curl=1-r0']}}}
-        (baseline / 'spec.json').write_text(json.dumps(self.spec))
-        self.env = {'GITHUB_RUN_ID': '8', 'GITHUB_STEP_SUMMARY': str(self.root / 'summary'), 'GITHUB_OUTPUT': str(self.root / 'output'), 'RUNNER_TEMP': str(self.root)}
+        self.lock = watch.bi.read_json(baseline / 'lock.json')
+        self.lock.pop('development_only', None)
+        watch.bi.write_json(baseline / 'lock.json', self.lock)
+        self.spec = {'bases': watch.bi.read_json(baseline / 'spec.json')['bases'],
+                     'profiles': {'worker-runtime': {'roots': ['curl=1-r0']}}}
+        self.env = {'GITHUB_SHA': 'c' * 40, 'GITHUB_RUN_ID': '8', 'GITHUB_STEP_SUMMARY': str(self.root / 'summary'), 'GITHUB_OUTPUT': str(self.root / 'output'), 'RUNNER_TEMP': str(self.root)}
         self.patch = mock.patch.object(watch, 'ROOT', self.root)
         self.patch.start()
         self.addCleanup(self.patch.stop)
@@ -90,7 +93,7 @@ class MonitorTests(unittest.TestCase):
             return result
         output = io.StringIO()
         with mock.patch('sys.stdout', output):
-            watch.execute(api, self.env, run)
+            self.success = watch.execute(api, self.env, run)
         return calls, output.getvalue()
 
     def state(self):
@@ -104,6 +107,105 @@ class MonitorTests(unittest.TestCase):
         self.assertIn('skipped', output)
         self.assertTrue(api.missing_response.closed)
         self.assertFalse((self.root / 'watch-build-inputs-state.json').exists())
+
+        self.assertIn('inactive', (self.root / 'summary').read_text())
+
+    def restrict(self, arch, role, *thresholds):
+        platform = 'linux/' + arch
+        entry = self.lock['profiles'][role]['platforms'][platform]
+        manifest = watch.bi.read_json(self.baseline / 'manifests' / watch.bi.manifest_name(role, arch))
+        installed = next(p['version'] for p in manifest['installed'] if p['name'] == 'busybox')
+        findings = [dict(PkgName='busybox', InstalledVersion=installed, FixedVersion=v,
+                         VulnerabilityID=f'CVE-2026-{10000+i}', Severity='HIGH', available=installed,
+                         status='UPSTREAM_PENDING', index_sha256='a' * 64) for i, v in enumerate(thresholds)]
+        path = self.baseline / 'security' / arch / (role + '.json')
+        watch.bi.write_json(path, dict(role=role, arch=arch, image_id='sha256:' + 'b' * 64,
+                            manifest_sha256=entry['manifest_sha256'], report_sha256='c' * 64,
+                            decision='UPSTREAM_PENDING', findings=findings, run_id='123', attempt='1'))
+        self.lock.setdefault('development_only', {}).setdefault(platform, {})[role] = {
+            'manifest_sha256': entry['manifest_sha256'], 'evidence_sha256': watch.bi.sha(path.read_bytes())}
+        watch.bi.write_json(self.baseline / 'lock.json', self.lock)
+        return path
+
+    def test_automatic_partial_shared_thresholds_and_recovery(self):
+        self.restrict('arm64', 'cgo-builder', '1.37.0-r40', '1.37.0-r42')
+        self.restrict('arm64', 'supercronic-builder', '1.37.0-r40')
+        self.restrict('amd64', 'worker-runtime', '1.37.0-r40')
+        def supply(image, series, arch, requests):
+            self.assertEqual((series, arch), ('3.24', 'arm64') if arch == 'arm64' else ('3.23', 'amd64'))
+            self.assertEqual([r[2] for r in requests], ['1.37.0-r40', '1.37.0-r42'] if arch == 'arm64' else ['1.37.0-r40'])
+            return [dict(status='FIX_AVAILABLE' if fixed <= current else 'UPSTREAM_PENDING',
+                         available=current, index_sha256=index) for _, _, fixed in requests]
+        current, index = '1.37.0-r41', 'a' * 64
+        with mock.patch.object(watch, 'monitor_supply', side_effect=supply) as lookup:
+            calls, output = self.execute(FakeAPI(None, absent=True), None)
+            self.assertEqual(calls, [])
+            self.assertEqual(lookup.call_count, 2)
+            self.assertIn('::warning::', output)
+            state = self.state()
+            self.assertEqual(state['kind'], 'partial')
+            self.assertEqual(state['main_sha'], self.env['GITHUB_SHA'])
+            self.assertEqual(state['lock_sha256'], watch.bi.sha((self.baseline / 'lock.json').read_bytes()))
+            summary = (self.root / 'summary').read_text()
+            self.assertIn('arm64 cgo-builder: **partial**', summary)
+            self.assertIn('arm64 supercronic-builder: **available**', summary)
+            self.assertIn('amd64 worker-runtime: **available**', summary)
+            index = 'b' * 64
+            self.env['GITHUB_SHA'] = 'd' * 40
+            _, output = self.execute(FakeAPI(None, absent=True, previous=state), None)
+            self.assertEqual(output, '')
+            current = '1.37.0-r43'
+            _, output = self.execute(FakeAPI(None, absent=True, previous=state), None)
+            self.assertIn('::notice::', output)
+            self.assertEqual(self.state()['kind'], 'available')
+            self.assertTrue(self.success)
+
+    def test_exact_candidate_does_not_hide_pending_or_unknown_supply(self):
+        self.restrict('arm64', 'worker-runtime', '1.37.0-r42')
+        api = FakeAPI(self.candidate)
+        with mock.patch.object(watch, 'monitor_supply') as lookup:
+            lookup.return_value = [dict(status='UPSTREAM_PENDING', available='1.37.0-r41', index_sha256='b'*64)]
+            self.execute(api, self.process())
+            self.assertEqual(self.state()['kind'], 'partial')
+            self.assertEqual(self.state()['watch_sha'], api.sha)
+            self.assertIn('worker-runtime: **missing**', (self.root / 'summary').read_text())
+            lookup.return_value = [dict(status='UNKNOWN', available='', index_sha256='b'*64)]
+            self.execute(api, self.process())
+            self.assertFalse(self.success)
+            self.assertEqual(self.state()['kind'], 'error')
+            lookup.side_effect = ValueError('untrusted raw input')
+            self.execute(api, self.process())
+            self.assertFalse(self.success)
+            self.assertIn('Alpine 3.23 main for arm64', self.state()['reason'])
+            self.assertNotIn('untrusted raw input', (self.root / 'summary').read_text())
+
+    def test_index_failure_keeps_other_series_and_exact_observation(self):
+        self.restrict('arm64', 'worker-runtime', '1.37.0-r40')
+        self.restrict('arm64', 'cgo-builder', '1.37.0-r42')
+        ready = [dict(status='FIX_AVAILABLE', available='1.37.0-r43', index_sha256='d'*64)]
+        for outcomes in ([ValueError(), ready], [ready, ValueError()]):
+            with self.subTest(first_failed=isinstance(outcomes[0], ValueError)), \
+                 mock.patch.object(watch, 'monitor_supply', side_effect=outcomes):
+                self.execute(FakeAPI(self.candidate), self.process())
+                state = self.state()
+                self.assertFalse(self.success)
+                self.assertEqual(state['kind'], 'error')
+                self.assertEqual(state['missing'], [])
+                self.assertEqual(state['recipe'][0]['pin'], 'curl=1-r0')
+                self.assertCountEqual([r['status'] for r in state['fixes']], ['INDEX_ERROR', 'FIX_AVAILABLE'])
+                summary = (self.root / 'summary').read_text()
+                self.assertIn('INDEX_ERROR', summary)
+                self.assertIn('1.37.0-r43', summary)
+                self.assertIn('All applicable exact pins are available', summary)
+
+    def test_invalid_receipt_fails_before_lookup(self):
+        path = self.restrict('arm64', 'worker-runtime', '1.37.0-r42')
+        path.write_bytes(path.read_bytes() + b' ')
+        with mock.patch.object(watch, 'monitor_supply') as lookup:
+            self.execute(FakeAPI(None, absent=True), None)
+            self.assertFalse(self.success)
+            self.assertEqual(self.state()['kind'], 'error')
+            lookup.assert_not_called()
 
     def test_first_ready_then_unchanged_and_recovered(self):
         first = FakeAPI(self.candidate)
@@ -232,6 +334,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_inaccessible_preflight_is_not_missing(self):
         _, output = self.execute(FakeAPI(self.candidate), self.process('build-inputs: APKINDEX lookup failure\n', 1))
+        self.assertFalse(self.success)
         self.assertEqual(self.state()['kind'], 'error')
         self.assertIn('::warning::', output)
 
