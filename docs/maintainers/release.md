@@ -449,6 +449,8 @@ Core curl `8.22.0-r0` → `8.23.0-r0` 同样保留不可安装旧锁定、同版
 4. 提升 multi-arch manifest/tag 前按相同规则再次验证冻结 SHA 的最新 CI，此时不等待 pending。只有全部平台任务成功才发布正式标签。清单作业使用 Docker 内置驱动，通过 `buildx imagetools` 合并已扫描的平台 digest 并读取发布摘要，无需另起 BuildKit 容器。
 5. 发布后生成 provenance attestation 和摘要，记录源码 SHA、CI run、平台 digest 与扫描结论。
 
+正式发布和手动重发均按架构读取可用的 GitHub Actions 构建缓存，不再向该缓存导出构建层。不同发行标签无法直接复用彼此写入的缓存。同一标签完整重跑时，若没有可读缓存，两个平台会重新构建。仅重跑清单作业时仍使用已上传的平台 digest。
+
 发布工作流使用 Docker Hub 凭据登录；各平台将 digest 作为短期 Actions 制品传给
 manifest 作业，制品传递成功本身不证明正式标签已发布。相关 action 固定完整 SHA，
 版本和运行时维护规则见[仓库自动化](automation.md#actions-与-ci)。
