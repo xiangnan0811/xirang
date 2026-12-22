@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.80.4](https://github.com/xiangnan0811/xirang/compare/v0.80.3...v0.80.4) (2026-12-22)
+
+
+### 🐛 Bug Fixes
+
+* **ci:** 绑定推送制品并复核病毒库时效与五项合并保护 ([#828](https://github.com/xiangnan0811/xirang/issues/828)) ([5b98af8](https://github.com/xiangnan0811/xirang/commit/5b98af8e1df335030f898e18ca2378b66ca484b7))
+
 ## [0.80.3](https://github.com/xiangnan0811/xirang/compare/v0.80.2...v0.80.3) (2026-12-20)
 
 ### 构建与安全
