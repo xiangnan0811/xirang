@@ -4,7 +4,7 @@
 
 ## 质量门禁与测试范围
 
-完整前端门禁是 `npm run check`（依赖补丁完整性、中英文 key 对齐、typecheck、lint、带覆盖率的测试、build），执行位置和交付流程见[贡献指南](../../../CONTRIBUTING.md)。行为变更在合并前通过完整门禁；跨模块类型或时间夹具变更也适用。依赖 audit、Node 版本、lockfile 结构比较与 jsdom selector override 见[仓库自动化](../../maintainers/automation.md)。
+完整前端门禁是 `npm run check`（依赖补丁完整性、中英文 key 对齐、typecheck、lint、带覆盖率的测试、build），执行位置和交付流程见[贡献指南](../../../CONTRIBUTING.md)。行为变更在合并前通过完整门禁；跨模块类型或时间夹具变更也适用。依赖 audit、Node 版本、lockfile 结构比较与 jsdom 选择器兼容性见[仓库自动化](../../maintainers/automation.md)。
 
 - 页面测试就近放置；API mapper、工具函数和 Hook 测试放在对应模块旁；UI 原语可使用 `components/ui/__tests__/`。
 - 按变化的行为更新测试，包含加载、成功、空、失败以及用户可见的过期/刷新状态。

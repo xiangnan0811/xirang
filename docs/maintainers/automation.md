@@ -283,7 +283,9 @@ python3 -B scripts/build-picomatch-dependency-patch.py \
 
 ### jsdom 选择器兼容性
 
-[package.json](../../web/package.json)中的 jsdom 专属 override 将 `nwsapi` 固定为已验证的 2.2.25。既有回归记录表明 jsdom 26 下 2.2.26/2.2.27 的 `:modal` 匹配会递归进入原生匹配适配器，导致下拉交互超时。调整 override 前，在 CI Node 版本下同时验证独立选择器匹配、节点和通知下拉确认测试，保留完整审计及前端门禁；不得通过增加超时或修改产品交互掩盖问题。
+针对 [GHSA-wp8c-jm64-5g84](https://github.com/advisories/GHSA-wp8c-jm64-5g84)，前端测试环境使用 jsdom 27.4.0，锁定 `parse5` 8.1.1。按锁文件重新安装开发依赖后生效，回退旧锁和清单会恢复受影响的 `parse5` 7.3.0。
+
+jsdom 27 改用 `@asamuzakjp/dom-selector`，已移除 jsdom 26 专用的 `nwsapi` 2.2.25 固定项。此前 `nwsapi` 2.2.26/2.2.27 的 `:modal` 匹配会递归进入原生匹配适配器，导致下拉交互超时。更新选择器时，在 CI Node 版本下验证独立选择器匹配、节点和通知下拉确认测试，保留完整审计及前端门禁，不得通过增加超时或修改产品交互掩盖问题。
 
 ## Actions 与 CI
 

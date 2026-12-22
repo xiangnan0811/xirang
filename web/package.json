@@ -67,7 +67,7 @@
     "eslint-plugin-jsx-a11y": "file:dependency-patches/eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r2.tgz",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
-    "jsdom": "^26.1.0",
+    "jsdom": "^27.4.0",
     "msw": "^2.15.0",
     "picomatch": "file:dependency-patches/picomatch/picomatch-4.0.7-xirang-1.tgz",
     "postcss": "^8.5.34",
@@ -85,9 +85,6 @@
     "@typescript-eslint/typescript-estree": "$@typescript-eslint/typescript-estree",
     "picomatch": "$picomatch",
     "nanoid": "3.3.18",
-    "browserslist": "4.28.7",
-    "jsdom": {
-      "nwsapi": "2.2.25"
-    }
+    "browserslist": "4.28.7"
   }
 }
