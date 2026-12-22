@@ -1299,12 +1299,14 @@ describe("silence panel ownership", () => {
     view.rerender(<SilencesPanel />)
   }
 
-  // 名称以当时可见文字（立即结束或加载中）开头，再接 sr-only 的目标规则名
+  // jsdom 27 下内联 sr-only 的前导空格会被可访问名称算法去掉，另核对 DOM 中的分隔。
   function revokeButton(name: string) {
     const target = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    return screen.getByRole("button", {
-      name: new RegExp(`^(silences\\.revoke|common\\.loading) silences\\.revokeTarget\\|${target}$`),
+    const button = screen.getByRole("button", {
+      name: new RegExp(`^(silences\\.revoke|common\\.loading)silences\\.revokeTarget\\|${target}$`),
     })
+    expect(button.textContent).toMatch(new RegExp(`^(silences\\.revoke|common\\.loading) silences\\.revokeTarget\\|${target}$`))
+    return button
   }
 
   it("shows no rules only after the same admin read succeeds", async () => {
@@ -1588,10 +1590,10 @@ describe("silence panel ownership", () => {
     expect(deleteMock()).toHaveBeenCalledWith("test-token", 1)
     expect(revokeButton("one")).toBeDisabled()
     expect(revokeButton("one")).toHaveTextContent("common.loading")
-    expect(revokeButton("one")).toHaveAccessibleName("common.loading silences.revokeTarget|one")
+    expect(revokeButton("one")).toHaveAccessibleName("common.loadingsilences.revokeTarget|one")
     expect(revokeButton("two")).toBeDisabled()
     expect(revokeButton("two")).toHaveTextContent("silences.revoke")
-    expect(revokeButton("two")).toHaveAccessibleName("silences.revoke silences.revokeTarget|two")
+    expect(revokeButton("two")).toHaveAccessibleName("silences.revokesilences.revokeTarget|two")
     expect(revokeButton("two")).not.toHaveAttribute("aria-label")
     fireEvent.click(revokeButton("one"))
     fireEvent.click(revokeButton("two"))
