@@ -4,10 +4,23 @@
 
 ## [0.80.4](https://github.com/xiangnan0811/xirang/compare/v0.80.3...v0.80.4) (2026-12-22)
 
+本次维护更新修复了前端测试依赖的安全问题，并加强了镜像构建和发行检查。现有部署无需新增配置或迁移数据库，公开 API 保持不变。
 
-### 🐛 Bug Fixes
+### 构建与安全
 
-* **ci:** 绑定推送制品并复核病毒库时效与五项合并保护 ([#828](https://github.com/xiangnan0811/xirang/issues/828)) ([5b98af8](https://github.com/xiangnan0811/xirang/commit/5b98af8e1df335030f898e18ca2378b66ca484b7))
+- 前端测试环境升级至 jsdom `27.4.0` 和 parse5 `8.1.1`，修复 [GHSA-wp8c-jm64-5g84](https://github.com/advisories/GHSA-wp8c-jm64-5g84)。开发和构建环境按新锁文件重新安装依赖、重启相关工具后生效。回退旧锁文件会重新引入受影响的 parse5 `7.3.0`。（[#826](https://github.com/xiangnan0811/xirang/pull/826)）
+- 新增 APK 上游恢复监控，区分部分恢复、仍待修复和索引异常。ClamAV 官方签名病毒库在剩余有效期进入 48 小时和 24 小时窗口时发出预警。正式构建仍独立核验输入资格、病毒库来源、签名和有效期。（[#824](https://github.com/xiangnan0811/xirang/pull/824)、[#825](https://github.com/xiangnan0811/xirang/pull/825)）
+
+### 镜像发布
+
+- 正式发布和手动重发保留按架构读取 GitHub Actions 构建缓存的能力，停止导出不同发行标签无法直接复用的缓存。同一标签完整重跑时可能需要重新编译。（[#827](https://github.com/xiangnan0811/xirang/pull/827)）
+- 本地 `make docker-push` 先验证正式构建输入，再使用 Buildx 从当前工作区构建并直接推送，避免误推已有的同名开发镜像。无需预先构建。冷构建会增加耗时和下载量，推送后不保证更新本地标签。单架构和多架构推送 `latest` 均须显式设置 `TAG_LATEST=1`。（[#828](https://github.com/xiangnan0811/xirang/pull/828)）
+- 公开多架构镜像标签前再次核对本次选中的 ClamAV 日库。日库自构建起满七天即停止发布，须重新选种并重建两个架构的镜像。实时合并资格检查要求包括 `CI Complete` 在内的五项保护全部生效，历史证据仍可离线复验。
+
+### 升级与回退
+
+- 已运行的实例不会自动换版。升级前保全数据库、配置、匹配密钥和备份，等待在途任务结束。使用独立 Worker 时，升级和回退均须配套使用同源 Core、Worker、对应架构的运行时闭包和签名运行包。既有数据库降级限制仍然适用。
+- 重建容器会丢弃可写层中下载的病毒库。离线升级或回退前，确认目标镜像内的日库仍有效。回退旧版维护工具会失去本次新增的推送和发行检查。
 
 ## [0.80.3](https://github.com/xiangnan0811/xirang/compare/v0.80.2...v0.80.3) (2026-12-20)
 
