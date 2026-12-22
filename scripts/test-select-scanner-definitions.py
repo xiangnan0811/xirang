@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Regression tests for the immutable scanner definition selector."""
+import contextlib
 import datetime as dt
 import importlib.util
+import io
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -113,6 +116,46 @@ class SelectorTests(unittest.TestCase):
                             selector.select(path)
                     else:
                         self.assertEqual(selector.select(path), "scanner-definitions=docker-image://" + expected)
+
+    def test_selected_candidate_supplies_expiry_and_default_context(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "Dockerfile"
+            path.write_text("FROM --platform=linux/amd64 " + selector.VERIFIER + " AS scanner-definitions\n")
+            fresh = dict(self.baseline, daily=(2, self.now - dt.timedelta(hours=1), "new"))
+            selected_ref = selector.REPOSITORY + "@sha256:" + "a" * 64
+            with mock.patch.object(selector, "choose", return_value=((selected_ref, fresh), iter(()))):
+                context, expiry = selector.select_details(path)
+                self.assertEqual(context, "scanner-definitions=docker-image://" + selected_ref)
+                self.assertEqual(expiry, str(int((fresh["daily"][1] + selector.MAX_AGE).timestamp())))
+                self.assertEqual(selector.select(path), context)
+                output = io.StringIO()
+                with mock.patch.object(sys, "argv", ["selector", "--dockerfile", str(path), "--actions-output"]), \
+                     contextlib.redirect_stdout(output):
+                    self.assertEqual(selector.main(), 0)
+                fields = dict(line.split("=", 1) for line in output.getvalue().splitlines())
+                self.assertEqual(fields, {"context": context, "expires_at": expiry})
+                self.assertEqual(selector.choose.call_count, 3)  # One selection per invocation.
+
+    def test_freshness_requires_valid_evidence_and_strict_deadline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "Dockerfile"
+            path.write_text("FROM --platform=linux/amd64 " + selector.VERIFIER + " AS scanner-definitions\n")
+            context = "scanner-definitions=docker-image://" + selector.VERIFIER
+            now = int(self.now.timestamp())
+            selector.check_freshness(path, context, str(now + 1), now)
+            for bad_context, expiry in (("", str(now + 1)), (context + "x", str(now + 1)),
+                                        (context, ""), (context, "01"), (context, "invalid"),
+                                        (context, str(now)), (context, str(now - 1)),
+                                        (context, str(now + int(selector.MAX_AGE.total_seconds()) + 1))):
+                with self.subTest(context=bad_context, expiry=expiry), self.assertRaises(ValueError):
+                    selector.check_freshness(path, bad_context, expiry, now)
+            path.write_text("FROM alpine\n")
+            selector.check_freshness(path, "", "", now)
+            with self.assertRaises(ValueError):
+                selector.check_freshness(path, context, str(now + 1), now)
+            path.write_text("FROM docker.io/clamav/clamav:latest AS scanner-definitions\n")
+            with self.assertRaises(ValueError):
+                selector.check_freshness(path, "", "", now)
 
     def test_external_command_has_deadline(self):
         with mock.patch.object(selector.subprocess, "run") as command:

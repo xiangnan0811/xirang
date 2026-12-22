@@ -94,9 +94,11 @@ swag-init: ## Regenerate OpenAPI docs from handler annotations
 DOCKER_TAG ?= $(VERSION)
 TAG_LATEST ?= 0
 DOCKER_FULL_IMAGE = docker.io/linnea7171/xirang
-DOCKER_TAG_ARGS = -t $(DOCKER_FULL_IMAGE):$(DOCKER_TAG)
+DOCKER_TAG_ARGS = -t "$(DOCKER_FULL_IMAGE):$(DOCKER_TAG)"
 ifeq ($(TAG_LATEST),1)
+ifneq ($(DOCKER_TAG),latest)
 DOCKER_TAG_ARGS += -t $(DOCKER_FULL_IMAGE):latest
+endif
 endif
 
 docker-build:
@@ -106,15 +108,13 @@ docker-build:
 
 .PHONY: verify-release-inputs
 verify-release-inputs:
+	@test "$(DOCKER_TAG)" != latest || test "$(TAG_LATEST)" = 1 || { echo 'Publishing latest requires TAG_LATEST=1' >&2; exit 1; }
 	python3 scripts/build-inputs.py verify --for-release
 
 docker-push: verify-release-inputs
-	docker push $(DOCKER_FULL_IMAGE):$(DOCKER_TAG)
-	@if [ "$(TAG_LATEST)" = "1" ]; then \
-		docker push $(DOCKER_FULL_IMAGE):latest; \
-	else \
-		echo "Skipping latest push. Set TAG_LATEST=1 only for intentional stable release recovery."; \
-	fi
+	arch="$$(docker version --format '{{.Server.Arch}}')" && \
+	docker buildx build --platform "linux/$$arch" -f deploy/allinone/Dockerfile \
+		$(DOCKER_TAG_ARGS) --push .
 
 docker-buildx: verify-release-inputs
 	docker buildx build --platform linux/amd64,linux/arm64 \

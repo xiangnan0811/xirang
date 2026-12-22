@@ -20,6 +20,70 @@ bi = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bi)
 
 
+class PublishTests(unittest.TestCase):
+    def test_push_exports_only_the_verified_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # A pre-existing tag points at a development build. No real daemon or credentials.
+            (root / "python3").write_text('''#!/bin/sh
+[ "$*" = 'scripts/build-inputs.py verify --for-release' ] && [ "$STRICT" = yes ] || exit 1
+touch verified
+''')
+            (root / "docker").write_text('''#!/bin/sh
+case "$1" in
+    version) echo arm64 ;;
+    build) echo development > local ;;
+    push) echo "$(cat local) $2" >> published ;;
+    buildx)
+        test -f verified && test "$2" = build && test "$BUILD" = ok || exit 1
+        shift 2
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --platform) platform=$2; shift 2 ;;
+                -t) tags="$tags $2"; shift 2 ;;
+                -f) file=$2; shift 2 ;;
+                --push) push=yes; shift ;;
+                .) break ;;
+                *) exit 1 ;;
+            esac
+        done
+        test "$push" = yes && test "$file" = deploy/allinone/Dockerfile && test "$1" = . || exit 1
+        for tag in $tags; do echo "$platform $tag" >> published; done ;;
+    *) exit 1 ;;
+esac
+''')
+            for program in ("python3", "docker"):
+                (root / program).chmod(0o755)
+            published = root / "published"
+            image = "docker.io/linnea7171/xirang:"
+
+            def invoke(target, *, tag="v1", latest=0, strict="yes", build="ok", success=True):
+                (root / "verified").unlink(missing_ok=True)
+                published.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["make", "-f", bi.ROOT / "Makefile", target, f"DOCKER_TAG={tag}", f"TAG_LATEST={latest}"],
+                    cwd=root, env={"PATH": temp + os.pathsep + os.defpath, "STRICT": strict, "BUILD": build},
+                    capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                if not success or target == "docker-build":
+                    self.assertFalse(published.exists())
+                else:
+                    return published.read_text().splitlines()
+
+            invoke("docker-build", strict="no", latest=1)
+            self.assertEqual((root / "local").read_text().strip(), "development")
+            for target, platform in (("docker-push", "linux/arm64"), ("docker-buildx", "linux/amd64,linux/arm64")):
+                with self.subTest(target=target):
+                    invoke(target, strict="no", success=False)
+                    invoke(target, build="failed", success=False)
+                    invoke(target, tag="latest", success=False)
+                    version = f"{platform} {image}v1"
+                    latest = f"{platform} {image}latest"
+                    self.assertEqual(invoke(target), [version])
+                    self.assertEqual(invoke(target, latest=1), [version, latest])
+                    self.assertEqual(invoke(target, tag="latest", latest=1), [latest])
+
+
 class ConsumerTests(unittest.TestCase):
     def setUp(self):
         # Keep real lock identities and projection records, but make root policy

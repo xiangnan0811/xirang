@@ -87,6 +87,12 @@ def protection_gate(workflow, protection):
     return (ci_attempt.GATE, 15368) in actual
 
 
+def live_protection_gate(workflow, protection):
+    if not protection_gate(workflow, protection):
+        raise ValueError('branch protection mismatch')
+    return True
+
+
 def select_attempt_artifact(artifacts, jobs, run, expected_attempt, name, producer, upload_step, *, repository_id):
     if type(expected_attempt) is not int or expected_attempt <= 0 or run['run_attempt'] != expected_attempt:
         raise ValueError('current attempt mismatch')
