@@ -894,10 +894,10 @@ const sourceRoot = fileURLToPath(new URL('../', import.meta.url));
 const workerProjection = 'backend/internal/backupasset/processing/capabilities/production_apk_inputs.json';
 const workerPackages = 'backend/internal/backupasset/processing/capabilities/production_apk_packages.json';
 
-function publishInputGate() {
+function publishScript(name) {
   const workflow = readFileSync(join(sourceRoot, '.github/workflows/publish-images.yml'), 'utf8');
-  const marker = '      - name: Verify preserved build input contract\n';
-  assert.equal(workflow.split(marker).length, 2, 'publish workflow must have one preserved-input gate');
+  const marker = `      - name: ${name}\n`;
+  assert.equal(workflow.split(marker).length, 2, `expected one ${name} step`);
   const lines = workflow.split(marker)[1].split('\n      - name:')[0].split('\n');
   const start = lines.indexOf('        run: |');
   assert.notEqual(start, -1, 'input adoption policy must live in the current workflow');
@@ -947,10 +947,47 @@ function inputSourceFixture(t, adopted = false) {
 }
 
 function runPublishInputGate(root) {
-  const result = spawnSync('bash', ['-c', publishInputGate()], { cwd: root, encoding: 'utf8', timeout: 30_000 });
+  const result = spawnSync('bash', ['-c', publishScript('Verify preserved build input contract')], {
+    cwd: root, encoding: 'utf8', timeout: 30_000,
+  });
   assert.ifError(result.error);
   return result;
 }
+
+test('manifest promotion rejects expired or missing scanner evidence before invoking Docker', t => {
+  const script = publishScript('Create and push manifest');
+  const context = `scanner-definitions=docker-image://docker.io/clamav/clamav@sha256:${'a'.repeat(64)}`;
+  const now = Math.floor(Date.now() / 1000);
+  for (const [adopted, selected, expiry, allowed] of [
+    [true, context, now + 3600, true], [true, context, now - 1, false],
+    [true, context, '', false], [true, '', '', false], [false, '', '', true],
+  ]) {
+    const root = inputSourceFixture(t, adopted);
+    const policy = join(root, '.release-policy/scripts');
+    mkdirSync(policy, { recursive: true });
+    for (const file of ['build-inputs.py', 'select-scanner-definitions.py']) {
+      copyFileSync(join(sourceRoot, 'scripts', file), join(policy, file));
+    }
+    mkdirSync(join(root, 'digests'));
+    for (const digit of ['1', '2']) writeFileSync(join(root, 'digests', digit.repeat(64)), '');
+    writeFileSync(join(root, 'docker'), '#!/bin/sh\necho "$*" >> calls\n', { mode: 0o755 });
+    writeFileSync(join(root, 'calls'), '');
+    const result = spawnSync('bash', ['-c', script], { cwd: root, encoding: 'utf8', timeout: 30_000,
+      env: { PATH: `${root}:${process.env.PATH}`, TAGS: 'example.invalid/image:v1',
+        RUNNER_TEMP: root, GITHUB_OUTPUT: join(root, 'output'), REGISTRY_IMAGE: 'example.invalid/image',
+        SCANNER_CONTEXT: selected, SCANNER_EXPIRES_AT: String(expiry) } });
+    assert.ifError(result.error);
+    const calls = readFileSync(join(root, 'calls'), 'utf8');
+    if (allowed) {
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(calls, /^buildx imagetools create .*@sha256:1{64} .*@sha256:2{64}/);
+    } else {
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /scanner definition selection failed/);
+      assert.equal(calls, '');
+    }
+  }
+});
 
 test('real v0.73.4 source may reach the original build path without an input contract', t => {
   const result = runPublishInputGate(inputSourceFixture(t));

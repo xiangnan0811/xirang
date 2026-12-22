@@ -57,6 +57,8 @@ def policy(stage, kind):
     if stage in ('verify', 'finalize'):
         rules.update(completion_gate='authenticated-workflow-execution-and-effective-check',
                      protection='historical-four-or-gate-transition-four-or-five')
+        if stage == 'finalize':
+            rules.update(live_protection='authenticated-gate-and-strict-five')
         if kind == 'source':
             rules.update(jobs=(sorted(source.JOB_NAMES), sorted(source.JOB_NAMES | {'Scanner Definitions'}),
                                sorted(source.JOB_NAMES | {'Scanner Definitions'} | source.SHARD_NAMES),
@@ -823,7 +825,7 @@ def refresh(obj, case, summary, *, client=None, observation=None, evidence=None)
             source.validate_run_jobs(obj, source_run, source_jobs)
             source_artifact, _, source_record, source_workflow = record_for(source_run, source_jobs, details=True)
             source_id = source_artifact['id']
-            gate_required = source.protection_gate(source_workflow, protection)
+            gate_required = source.live_protection_gate(source_workflow, protection)
             gate_present = ci_attempt.has_gate(source_workflow)
             if evidence is not None and gate_present:
                 if obj['kind'] == 'snapshot' and evidence.get('completion_gate_required') is not gate_required:
@@ -993,7 +995,6 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
     head = obj['source']['head_sha']
     ci_names = (*snapshot.NAMES, ci_attempt.GATE) if ci_attempt.GATE in source_checks else snapshot.NAMES
     names = (*ci_names, 'PR Title')
-    gate_required = any(check['context'] == ci_attempt.GATE for check in protection['required_status_checks']['checks'])
     request, baseline = observation['request'], observation['baseline']
     ci_spec, title_spec = request['ci'], request['title']
     old_runs = baseline['runs']
@@ -1192,8 +1193,7 @@ def refresh_explicit_observation(obj, client, authority, protection, observation
     checks = [node for node in direct if node.get('__typename') == 'CheckRun']
     for name in names:
         matches = [node for node in checks if node.get('databaseId') == current_ids[name]]
-        required = gate_required if name == ci_attempt.GATE else True
-        if (len(matches) != 1 or matches[0].get('name') != name or matches[0].get('isRequired') is not required or
+        if (len(matches) != 1 or matches[0].get('name') != name or matches[0].get('isRequired') is not True or
                 matches[0]['checkSuite']['databaseId'] != current_suites[name] or
                 matches[0]['checkSuite']['app']['databaseId'] != 15368 or matches[0].get('status') != 'COMPLETED' or
                 matches[0].get('conclusion') != 'SUCCESS'):
@@ -1406,7 +1406,7 @@ def final_authority(client, obj, observation, verified):
     authority['protection'] = protection
     workflow = (observation / 'workflow.yml').read_bytes()
     try:
-        gate_required = source.protection_gate(workflow, protection)
+        gate_required = source.live_protection_gate(workflow, protection)
     except ValueError as exc:
         raise context.StaleError('branch protection changed') from exc
     gate_present = ci_attempt.has_gate(workflow)

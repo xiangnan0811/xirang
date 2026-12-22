@@ -35,6 +35,7 @@ jobs:
       source_sha: ${{ steps.source.outputs.source_sha }}
       ci_run_id: ${{ steps.source.outputs.ci_run_id }}
       scanner_context: ${{ steps.scanner.outputs.context }}
+      scanner_expires_at: ${{ steps.scanner.outputs.expires_at }}
     steps:
       - name: Reject prerelease releases
         if: github.event_name == 'release' && github.event.release.prerelease
@@ -59,8 +60,7 @@ jobs:
         id: scanner
         run: |
           set -euo pipefail
-          context="$(python3 scripts/select-scanner-definitions.py --dockerfile .release-source/deploy/allinone/Dockerfile)"
-          echo "context=$context" >> "$GITHUB_OUTPUT"
+          python3 scripts/select-scanner-definitions.py --dockerfile .release-source/deploy/allinone/Dockerfile --actions-output >> "$GITHUB_OUTPUT"
 
   build:
     name: Build & Scan (${{ matrix.platform }})
@@ -91,6 +91,23 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
+
+      - name: Checkout verification policy for scanner validation
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-policy
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/build-inputs.py
+            scripts/select-scanner-definitions.py
+
+      - name: Validate selected scanner definitions
+        env:
+          SCANNER_CONTEXT: ${{ needs.prepare.outputs.scanner_context }}
+          SCANNER_EXPIRES_AT: ${{ needs.prepare.outputs.scanner_expires_at }}
+        run: python3 .release-policy/scripts/select-scanner-definitions.py --dockerfile deploy/allinone/Dockerfile --check-freshness
 
       - name: Verify preserved build input contract
         shell: bash
@@ -333,6 +350,8 @@ jobs:
         id: manifest
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
+          SCANNER_CONTEXT: ${{ needs.prepare.outputs.scanner_context }}
+          SCANNER_EXPIRES_AT: ${{ needs.prepare.outputs.scanner_expires_at }}
         shell: bash
         run: |
           set -euo pipefail
@@ -369,6 +388,8 @@ jobs:
             echo "expected at least 2 platform digests, got ${#sources[@]}" >&2
             exit 1
           fi
+
+          python3 .release-policy/scripts/select-scanner-definitions.py --dockerfile deploy/allinone/Dockerfile --check-freshness
 
           docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
           digest="$(docker buildx imagetools inspect "${first_tag}" --format '{{.Manifest.Digest}}')"

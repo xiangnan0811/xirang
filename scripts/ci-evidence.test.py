@@ -228,7 +228,8 @@ def source_fixture(profile, *, browser_count=87, workflow=b'fixture workflow\n',
     routes[prefix + 'branches/main'] = context.canonical({'commit': {'sha': head}})
     routes[prefix + 'branches/main/protection'] = context.canonical({
         'required_status_checks': {'strict': True, 'checks': [{'context': name, 'app_id': 15368}
-                                                             for name in (*snapshot.NAMES, 'PR Title')]},
+                                                             for name in (*snapshot.NAMES, 'PR Title',
+                                                                          *((source.ci_attempt.GATE,) if source.ci_attempt.has_gate(topology) else ()))]},
         'enforce_admins': {'enabled': True}})
     for job in jobs:
         check_id = int(job['check_run_url'].rsplit('/', 1)[1])
@@ -811,6 +812,8 @@ raise SystemExit(cli.main(sys.argv[2:]))
                             profile, browser_count=browser_count, workflow=candidate_workflow,
                             fixture_workflow=workflow if label == 'invalid-3' else None,
                             security_pending=label == 'new-99-pending')
+                        if label == 'new-99':
+                            modern_routes, modern_request = dict(candidate_routes), candidate_request
                         routes.clear()
                         routes.update(candidate_routes)
                         request_path.write_bytes(context.canonical(candidate_request))
@@ -1127,6 +1130,19 @@ raise SystemExit(cli.main(sys.argv[2:]))
             finally:
                 module.write_bytes(original_module)
                 commit_module('restore fixture tool')
+            # Keep the historical source case above for offline replay; use the
+            # separately captured current topology for live eligibility checks.
+            self.assertEqual(json.loads(completed.stdout)['verification'], 'passed')
+            self.assertEqual(json.loads(completed.stdout)['live_eligibility'], 'blocked')
+            routes.clear()
+            routes.update(modern_routes)
+            request_path.write_bytes(context.canonical(modern_request))
+            case = agent / 'cases/new-99'
+            command = ['source', '--context', str(request_path), '--case', str(case),
+                       '--profile-verifier', str(verifier)]
+            completed = subprocess.run(common + command + ['--resume'], cwd=root, env=env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, close_fds=True)
+            self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors='replace'))
             protected = '/repos/fixture/example/branches/main/protection'
             branch = '/repos/fixture/example/branches/main'
             self.ignored_nested_checkout(root)
@@ -1188,6 +1204,12 @@ raise SystemExit(cli.main(sys.argv[2:]))
                 self.assertEqual(json.loads(drift.stdout)['state'], 'stale')
             finally:
                 routes[branch] = original_branch
+            routes.clear()
+            routes.update(original_routes)
+            request_path.write_bytes(original_request)
+            case = agent / 'cases/source'
+            command = ['source', '--context', str(request_path), '--case', str(case),
+                       '--profile-verifier', str(verifier)]
             summary_before = json.loads((case / 'summary.json').read_bytes())
             old_receipts = set((case / 'receipts').iterdir())
             with verifier.open('ab') as binary:
@@ -1523,120 +1545,49 @@ raise SystemExit(cli.main(sys.argv[2:]))
             server.server_close()
             thread.join(timeout=10)
 
-    def test_snapshot_pending_terminal_and_integrity_boundaries(self):
-        fixture = ROOT / 'scripts/testdata/ci-evidence/snapshots.zip'
+    def modern_snapshot_files(self, sets):
         root = self.directory()
-        observations = {}
         contexts = {}
-        with zipfile.ZipFile(fixture) as archive:
-            for label in ('pending', 'terminal'):
-                case = root / label
-                observation = case / 'raw' / 'observation'
-                observation.mkdir(parents=True)
-                (case / 'artifacts').mkdir()
-                for info in archive.infolist():
-                    if not info.filename.startswith(label + '/'):
-                        continue
-                    name = info.filename.split('/', 1)[1]
-                    if name.startswith('candidate-'):
-                        artifact_id = name.rsplit('-', 1)[1].removesuffix('.zip')
-                        (case / 'artifacts' / (artifact_id + '.zip')).write_bytes(archive.read(info))
-                    else:
-                        (observation / name).write_bytes(archive.read(info))
-                records = [json.loads(path.read_bytes()) for path in observation.glob('record-*.json')]
-                source_record = next(item for item in records if item['mode'] == 'source')
-                metadata = next(item for item in records if item['mode'] == 'metadata')
-                runs = [json.loads(path.read_bytes()) for path in observation.glob('run-*.json')
-                        if not path.name.startswith('run-final-')]
-                title = next(item for item in runs if item['path'] == '.github/workflows/pr-metadata.yml')
-                pr = source_record['pull_request']
-                workflow = (observation / 'workflow.yml').read_bytes()
-                blob = hashlib.sha1(b'blob ' + str(len(workflow)).encode() + b'\0' + workflow).hexdigest()
-                contents = {'encoding': 'base64', 'content': base64.b64encode(workflow).decode(), 'sha': blob}
-                refs = [(pr['head_sha'], 'workflow.yml')]
-                refs += [(sha, 'workflow-record-' + sha + '.yml') for sha in sorted({record['workflow_sha'] for record in records})]
-                request_entries = []
-                for index, (ref, name) in enumerate(refs):
-                    (observation / name).write_bytes(workflow)
-                    (observation / (name + '.api.json')).write_bytes(context.canonical(contents))
-                    response = 'response-' + format(index, '032x') + '.json'
-                    (observation / response).write_bytes(context.canonical(contents))
-                    request_entries.append({'method': 'GET', 'path': '/repos/' + source_record['repository'] +
-                                            '/contents/.github/workflows/ci.yml?ref=' + ref, 'raw': response, 'link': None})
-                (observation / 'requests.json').write_bytes(context.canonical(request_entries))
-                contexts[label] = {'repository': source_record['repository'], 'repository_id': source_record['repository_id'],
-                    'workflow_head_sha': pr['head_sha'], 'workflow_blob': blob, 'expected': 'pending' if label == 'pending' else 'success',
-                    'source': {'run_id': source_record['run_id'], 'attempt': source_record['run_attempt'],
-                               'event': 'pull_request', 'head_sha': pr['head_sha'], 'branch': pr['head_ref'],
-                               'checkout_sha': source_record['checkout_sha'], 'checkout_tree': source_record['checkout_tree']},
-                    'pr': {'number': pr['number'], 'head_ref': pr['head_ref'], 'head_sha': pr['head_sha'],
-                           'base_ref': pr['base_ref'], 'base_sha': pr['base_sha'], 'merge_sha': pr['merge_sha']},
-                    'metadata': {'run_id': metadata['run_id'], 'attempt': metadata['run_attempt']},
-                    'title': {'run_id': title['id'], 'attempt': title['run_attempt']}}
-                observations[label] = observation
-        classifier = cli.classifier()
-        pending = snapshot.verify_snapshot(contexts['pending'], observations['pending'], classifier)
-        self.assertEqual(pending['effective_state'], 'BLOCKED')
-        self.assertTrue(pending['waiting_on_whole_run'])
-        terminal = snapshot.verify_snapshot(contexts['terminal'], observations['terminal'], classifier, predecessor=pending)
-        self.assertEqual((terminal['effective_state'], terminal['skipped']), ('CLEAN', 37))
-        failure_case = root / 'failure'
-        shutil.copytree(root / 'terminal', failure_case)
-        failed = failure_case / 'raw/observation'
-        failure_context = dict(contexts['terminal'], expected='failure')
-        failing_ids = {terminal['groups'][0]['source_check_id']}
-        failing_ids.update(group['metadata_check_id'] for group in terminal['groups'])
-        for spec in (failure_context['source'], failure_context['metadata']):
-            rid, attempt = spec['run_id'], spec['attempt']
-            for name in (f'run-{rid}.json', f'run-final-{rid}.json'):
-                path = failed / name
-                run = json.loads(path.read_bytes())
-                run['status'], run['conclusion'] = 'completed', 'failure'
-                path.write_bytes(context.canonical(run))
-            path = failed / f'jobs-{rid}-{attempt}.json'
-            pages = json.loads(path.read_bytes())
-            for page in pages:
-                for job in page['jobs']:
-                    check_id = int(job['check_run_url'].rsplit('/', 1)[1])
-                    if check_id in failing_ids:
-                        job['status'], job['conclusion'] = 'completed', 'failure'
-                        for step in job['steps']:
-                            if step['name'] == 'Verify source check':
-                                step['status'], step['conclusion'] = 'completed', 'failure'
-            path.write_bytes(context.canonical(pages))
-        for path in list(failed.glob('checks-*.json')) + list(failed.glob('suite-*.json')):
-            pages = json.loads(path.read_bytes())
-            for page in pages:
-                for check in page['check_runs']:
-                    if check['id'] in failing_ids:
-                        check['status'], check['conclusion'] = 'completed', 'failure'
-            path.write_bytes(context.canonical(pages))
-        graph_path = failed / 'graphql.json'
-        graph = json.loads(graph_path.read_bytes())
-        def mark_failure(value):
-            if isinstance(value, dict):
-                if value.get('__typename') == 'CheckRun' and value.get('databaseId') in failing_ids:
-                    value['status'], value['conclusion'] = 'COMPLETED', 'FAILURE'
-                for child in value.values():
-                    mark_failure(child)
-            elif isinstance(value, list):
-                for child in value:
-                    mark_failure(child)
-        for page in graph:
-            node = page['response']['data']['repository']['pullRequest']
-            node['mergeStateStatus'] = 'BLOCKED'
-            mark_failure(node)
-        graph_path.write_bytes(context.canonical(graph))
-        failure = snapshot.verify_snapshot(failure_context, failed, classifier, predecessor=pending)
-        self.assertEqual((failure['mode'], failure['effective_state'], failure['skipped']), ('failure', 'BLOCKED', 37))
+        for label, files in sets.items():
+            obs = root / label / 'raw/observation'
+            obs.mkdir(parents=True)
+            for name, raw in files.items():
+                (obs / name).write_bytes(raw)
+            records = [json.loads(raw) for name, raw in files.items() if name.startswith('record-')]
+            src = next(record for record in records if record['mode'] == 'source')
+            meta = next(record for record in records if record['mode'] == 'metadata')
+            contexts[label] = {'source': {'run_id': src['run_id'], 'attempt': src['run_attempt']},
+                               'metadata': {'run_id': meta['run_id'], 'attempt': meta['run_attempt']},
+                               'repository': src['repository']}
+        observations, _ = self.modern_snapshots(root, contexts)
+        result = {}
+        for label, obs in observations.items():
+            protection_path = obs / 'protection.json'
+            protection = json.loads(protection_path.read_bytes())
+            protection['required_status_checks']['checks'].append({'context': source.ci_attempt.GATE, 'app_id': 15368})
+            protection_path.write_bytes(context.canonical(protection))
+            graph_path = obs / 'graphql.json'
+            graph = json.loads(graph_path.read_bytes())
+            def require_gate(value):
+                if isinstance(value, dict):
+                    if value.get('__typename') == 'CheckRun' and value.get('name') == source.ci_attempt.GATE:
+                        value['isRequired'] = True
+                    for item in value.values():
+                        require_gate(item)
+                elif isinstance(value, list):
+                    for item in value:
+                        require_gate(item)
+            require_gate(graph)
+            graph_path.write_bytes(context.canonical(graph))
+            result[label] = {path.name: path.read_bytes() for path in obs.iterdir() if path.is_file()}
+        return result
 
-        # Reuse the recorded check/run identities while exercising the current workflow topology.
+    def modern_snapshots(self, root, contexts):
         current_workflow = (ROOT / '.github/workflows/ci.yml').read_bytes()
         current_blob = hashlib.sha1(b'blob ' + str(len(current_workflow)).encode() + b'\0' + current_workflow).hexdigest()
         content = {'encoding': 'base64', 'content': base64.b64encode(current_workflow).decode(), 'sha': current_blob}
         current_observations, current_contexts = {}, {}
-        for label, original_context in (('pending', contexts['pending']), ('terminal', contexts['terminal']),
-                                        ('failure', failure_context)):
+        for label, original_context in contexts.items():
             copied = root / ('current-' + label)
             shutil.copytree(root / label, copied)
             obs = copied / 'raw/observation'
@@ -1769,6 +1720,117 @@ raise SystemExit(cli.main(sys.argv[2:]))
                             graph_path.write_bytes(context.canonical(graph))
                 pages[0]['total_count'] = len(jobs)
                 path.write_bytes(context.canonical(pages))
+        return current_observations, current_contexts
+
+    def test_snapshot_pending_terminal_and_integrity_boundaries(self):
+        fixture = ROOT / 'scripts/testdata/ci-evidence/snapshots.zip'
+        root = self.directory()
+        observations = {}
+        contexts = {}
+        with zipfile.ZipFile(fixture) as archive:
+            for label in ('pending', 'terminal'):
+                case = root / label
+                observation = case / 'raw' / 'observation'
+                observation.mkdir(parents=True)
+                (case / 'artifacts').mkdir()
+                for info in archive.infolist():
+                    if not info.filename.startswith(label + '/'):
+                        continue
+                    name = info.filename.split('/', 1)[1]
+                    if name.startswith('candidate-'):
+                        artifact_id = name.rsplit('-', 1)[1].removesuffix('.zip')
+                        (case / 'artifacts' / (artifact_id + '.zip')).write_bytes(archive.read(info))
+                    else:
+                        (observation / name).write_bytes(archive.read(info))
+                records = [json.loads(path.read_bytes()) for path in observation.glob('record-*.json')]
+                source_record = next(item for item in records if item['mode'] == 'source')
+                metadata = next(item for item in records if item['mode'] == 'metadata')
+                runs = [json.loads(path.read_bytes()) for path in observation.glob('run-*.json')
+                        if not path.name.startswith('run-final-')]
+                title = next(item for item in runs if item['path'] == '.github/workflows/pr-metadata.yml')
+                pr = source_record['pull_request']
+                workflow = (observation / 'workflow.yml').read_bytes()
+                blob = hashlib.sha1(b'blob ' + str(len(workflow)).encode() + b'\0' + workflow).hexdigest()
+                contents = {'encoding': 'base64', 'content': base64.b64encode(workflow).decode(), 'sha': blob}
+                refs = [(pr['head_sha'], 'workflow.yml')]
+                refs += [(sha, 'workflow-record-' + sha + '.yml') for sha in sorted({record['workflow_sha'] for record in records})]
+                request_entries = []
+                for index, (ref, name) in enumerate(refs):
+                    (observation / name).write_bytes(workflow)
+                    (observation / (name + '.api.json')).write_bytes(context.canonical(contents))
+                    response = 'response-' + format(index, '032x') + '.json'
+                    (observation / response).write_bytes(context.canonical(contents))
+                    request_entries.append({'method': 'GET', 'path': '/repos/' + source_record['repository'] +
+                                            '/contents/.github/workflows/ci.yml?ref=' + ref, 'raw': response, 'link': None})
+                (observation / 'requests.json').write_bytes(context.canonical(request_entries))
+                contexts[label] = {'repository': source_record['repository'], 'repository_id': source_record['repository_id'],
+                    'workflow_head_sha': pr['head_sha'], 'workflow_blob': blob, 'expected': 'pending' if label == 'pending' else 'success',
+                    'source': {'run_id': source_record['run_id'], 'attempt': source_record['run_attempt'],
+                               'event': 'pull_request', 'head_sha': pr['head_sha'], 'branch': pr['head_ref'],
+                               'checkout_sha': source_record['checkout_sha'], 'checkout_tree': source_record['checkout_tree']},
+                    'pr': {'number': pr['number'], 'head_ref': pr['head_ref'], 'head_sha': pr['head_sha'],
+                           'base_ref': pr['base_ref'], 'base_sha': pr['base_sha'], 'merge_sha': pr['merge_sha']},
+                    'metadata': {'run_id': metadata['run_id'], 'attempt': metadata['run_attempt']},
+                    'title': {'run_id': title['id'], 'attempt': title['run_attempt']}}
+                observations[label] = observation
+        classifier = cli.classifier()
+        pending = snapshot.verify_snapshot(contexts['pending'], observations['pending'], classifier)
+        self.assertEqual(pending['effective_state'], 'BLOCKED')
+        self.assertTrue(pending['waiting_on_whole_run'])
+        terminal = snapshot.verify_snapshot(contexts['terminal'], observations['terminal'], classifier, predecessor=pending)
+        self.assertEqual((terminal['effective_state'], terminal['skipped']), ('CLEAN', 37))
+        failure_case = root / 'failure'
+        shutil.copytree(root / 'terminal', failure_case)
+        failed = failure_case / 'raw/observation'
+        failure_context = dict(contexts['terminal'], expected='failure')
+        failing_ids = {terminal['groups'][0]['source_check_id']}
+        failing_ids.update(group['metadata_check_id'] for group in terminal['groups'])
+        for spec in (failure_context['source'], failure_context['metadata']):
+            rid, attempt = spec['run_id'], spec['attempt']
+            for name in (f'run-{rid}.json', f'run-final-{rid}.json'):
+                path = failed / name
+                run = json.loads(path.read_bytes())
+                run['status'], run['conclusion'] = 'completed', 'failure'
+                path.write_bytes(context.canonical(run))
+            path = failed / f'jobs-{rid}-{attempt}.json'
+            pages = json.loads(path.read_bytes())
+            for page in pages:
+                for job in page['jobs']:
+                    check_id = int(job['check_run_url'].rsplit('/', 1)[1])
+                    if check_id in failing_ids:
+                        job['status'], job['conclusion'] = 'completed', 'failure'
+                        for step in job['steps']:
+                            if step['name'] == 'Verify source check':
+                                step['status'], step['conclusion'] = 'completed', 'failure'
+            path.write_bytes(context.canonical(pages))
+        for path in list(failed.glob('checks-*.json')) + list(failed.glob('suite-*.json')):
+            pages = json.loads(path.read_bytes())
+            for page in pages:
+                for check in page['check_runs']:
+                    if check['id'] in failing_ids:
+                        check['status'], check['conclusion'] = 'completed', 'failure'
+            path.write_bytes(context.canonical(pages))
+        graph_path = failed / 'graphql.json'
+        graph = json.loads(graph_path.read_bytes())
+        def mark_failure(value):
+            if isinstance(value, dict):
+                if value.get('__typename') == 'CheckRun' and value.get('databaseId') in failing_ids:
+                    value['status'], value['conclusion'] = 'COMPLETED', 'FAILURE'
+                for child in value.values():
+                    mark_failure(child)
+            elif isinstance(value, list):
+                for child in value:
+                    mark_failure(child)
+        for page in graph:
+            node = page['response']['data']['repository']['pullRequest']
+            node['mergeStateStatus'] = 'BLOCKED'
+            mark_failure(node)
+        graph_path.write_bytes(context.canonical(graph))
+        failure = snapshot.verify_snapshot(failure_context, failed, classifier, predecessor=pending)
+        self.assertEqual((failure['mode'], failure['effective_state'], failure['skipped']), ('failure', 'BLOCKED', 37))
+
+        current_workflow = (ROOT / ".github/workflows/ci.yml").read_bytes()
+        current_observations, current_contexts = self.modern_snapshots(root, {"pending": contexts["pending"], "terminal": contexts["terminal"], "failure": failure_context})
         current_pending = snapshot.verify_snapshot(current_contexts['pending'], current_observations['pending'], classifier)
         current_terminal = snapshot.verify_snapshot(current_contexts['terminal'], current_observations['terminal'], classifier,
                                                     predecessor=current_pending)
@@ -1848,6 +1910,9 @@ raise SystemExit(cli.main(sys.argv[2:]))
                     for role in ('source', 'metadata', 'title')]
             authority = {'runs': runs, 'pr': {'mergeable_state': 'blocked'}}
             protection = json.loads((pending_obs / 'protection.json').read_bytes())
+            protection['required_status_checks']['checks'].append({'context': source.ci_attempt.GATE, 'app_id': 15368})
+            pending_with_gates = dict(pending_with_gates, gate_enforced=True)
+            live_pending = dict(current_pending, gate_enforced=True)
             class PendingClient:
                 def __init__(self):
                     self.jobs = {run['id']: json.loads((pending_obs / f"jobs-{run['id']}-{run['run_attempt']}.json").read_bytes())[0]
@@ -1861,10 +1926,14 @@ raise SystemExit(cli.main(sys.argv[2:]))
                         return self.jobs[int(path.split('/actions/runs/')[1].split('/')[0])], None
                     return self.checks[int(path.rsplit('/', 1)[1])], None
             with mock.patch.object(cli, 'observe_authority', side_effect=lambda *args, **kwargs: json.loads(json.dumps(authority))):
+                gate_check = protection['required_status_checks']['checks'].pop()
+                with self.assertRaises(context.StaleError):
+                    cli.final_authority(PendingClient(), obj, pending_obs, live_pending)
+                protection['required_status_checks']['checks'].append(gate_check)
                 cli.final_authority(PendingClient(), obj, pending_obs, pending_with_gates)
                 # Neither gate was in the captured pending snapshot, but both appeared
                 # by final authority. Their authenticated IDs remain predecessor evidence.
-                final, _ = cli.final_authority(PendingClient(), obj, pending_obs, current_pending)
+                final, _ = cli.final_authority(PendingClient(), obj, pending_obs, live_pending)
                 previous = dict(obj, task_id='fixture', repository_key='repo', workspace_key='workspace')
                 terminal_request = dict(previous, predecessor={'case': 'pending', 'context_sha256': 'case-id'})
                 authority_path = root / 'late-authority.json'
@@ -1895,7 +1964,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
                     listing = no_gates.jobs[obj[role]['run_id']]
                     listing['jobs'] = [job for job in listing['jobs'] if job['name'] != source.ci_attempt.GATE]
                     listing['total_count'] = len(listing['jobs'])
-                absent, _ = cli.final_authority(no_gates, obj, pending_obs, current_pending)
+                absent, _ = cli.final_authority(no_gates, obj, pending_obs, live_pending)
                 authority_path.write_bytes(context.canonical(absent))
                 with mock.patch.object(cli, 'read_case', return_value=(root, previous, summary, 'case-id')), \
                      mock.patch.object(cli, 'validate_receipts', return_value=({stage: 'bound' for stage in cli.STAGES}, False)), \
@@ -2034,6 +2103,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
             for label in ('pending', 'terminal'):
                 sets[label] = {info.filename.split('/', 1)[1]: archive.read(info) for info in archive.infolist()
                                if info.filename.startswith(label + '/')}
+        sets = self.modern_snapshot_files(sets)
         phase = {'name': 'pending'}
         counts = collections.Counter()
 
@@ -2092,8 +2162,10 @@ raise SystemExit(cli.main(sys.argv[2:]))
                     artifact_id = name.rsplit('-', 1)[1].removesuffix('.zip')
                     routes[prefix + 'actions/artifacts/' + artifact_id + '/zip'] = data
             latest = []
-            for run, names in ((next(item for item in runs if item['id'] == src['run_id']), snapshot.NAMES),
-                               (next(item for item in runs if item['id'] == meta['run_id']), snapshot.NAMES),
+            for run, names in ((next(item for item in runs if item['id'] == src['run_id']),
+                                (*snapshot.NAMES, *((source.ci_attempt.GATE,) if label != 'pending' else ()))),
+                               (next(item for item in runs if item['id'] == meta['run_id']),
+                                (*snapshot.NAMES, *((source.ci_attempt.GATE,) if label != 'pending' else ()))),
                                (title, ('PR Title',))):
                 jobs = read(f"jobs-{run['id']}-{run['run_attempt']}.json")[0]['jobs']
                 checks = read(f"suite-{run['check_suite_id']}.json")[0]['check_runs']
@@ -2719,6 +2791,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
         with zipfile.ZipFile(fixture) as archive:
             files = {info.filename.split('/', 1)[1]: archive.read(info) for info in archive.infolist()
                      if info.filename.startswith('terminal/')}
+        files = self.modern_snapshot_files({'terminal': files})['terminal']
         def read(name):
             return json.loads(files[name])
         records = [json.loads(raw) for name, raw in files.items() if name.startswith('record-')]
@@ -2760,7 +2833,8 @@ with store.open_case(root, case, request, resume=False, make_current=False):
         jobs[old_title['id']] = old_title_jobs
         all_checks[old_title_check['id']] = old_title_check
         old_source = source_run
-        old_source_checks = {name: check_for(source_run, name) for name in snapshot.NAMES}
+        ci_names = (*snapshot.NAMES, source.ci_attempt.GATE)
+        old_source_checks = {name: check_for(source_run, name) for name in ci_names}
         if fallback:
             old_source = json.loads(json.dumps(source_run))
             old_source['id'] += 10000000000
@@ -2768,7 +2842,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
             old_jobs = json.loads(json.dumps(jobs[source_run['id']]))
             for job in old_jobs:
                 job['run_id'] = old_source['id']
-                if job['name'] in snapshot.NAMES:
+                if job['name'] in ci_names:
                     old_check = json.loads(json.dumps(old_source_checks[job['name']]))
                     old_check['id'] += 10000000000
                     old_check['check_suite']['id'] = old_source['check_suite_id']
@@ -2782,7 +2856,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
         request = {'ci': {'run_id': declared_ci['id'], 'attempt': declared_ci['run_attempt']},
                    'title': {'run_id': title_run['id'], 'attempt': title_run['run_attempt']}}
         relevant_runs = [old_source, old_title, declared_ci, title_run]
-        required = list(old_source_checks.values()) + [old_title_check] + [check_for(declared_ci, name) for name in snapshot.NAMES] + [check_for(title_run, 'PR Title')]
+        required = list(old_source_checks.values()) + [old_title_check] + [check_for(declared_ci, name) for name in ci_names] + [check_for(title_run, 'PR Title')]
         protection = read('protection.json')
         case = self.directory()
         (case / 'raw/observation').mkdir(parents=True)
@@ -2802,6 +2876,8 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                 self.runs = relevant_runs
                 self.pr = pr
                 self.protection = protection
+                self.protection_reads = 0
+                self.drift_second_protection = False
                 self.jobs = jobs
                 self.base_ref = {'ref': 'refs/heads/' + obj['pr']['base_ref'],
                                  'object': {'type': 'commit', 'sha': obj['pr']['base_sha']}}
@@ -2816,6 +2892,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                 self.graphql_broken_cursor = False
                 self.graphql_paginated = False
                 self.graphql_merge_state = 'CLEAN'
+                self.graphql_gate_required = True
                 self.graphql_base_oid = obj['pr']['base_sha']
                 self.graphql_base_target = obj['pr']['base_sha']
                 self.pr_reads = 0
@@ -2845,7 +2922,8 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                     query = payload['query']
                     surface = 'head' if 'commits(last: 1)' in query else 'merge' if 'potentialMergeCommit' in query else 'direct'
                     nodes = [{'__typename': 'CheckRun', 'databaseId': check['id'], 'name': check['name'],
-                              'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'isRequired': True,
+                              'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+                              'isRequired': self.graphql_gate_required if check['name'] == source.ci_attempt.GATE else True,
                               'checkSuite': {'databaseId': check['check_suite']['id'], 'app': {'databaseId': 15368}}}
                              for check in self.required]
                     if self.graphql_duplicate or self.graphql_duplicate_surface == surface:
@@ -2882,6 +2960,13 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                 if path == prefix + 'git/commits/' + obj['pr']['merge_sha']:
                     return self.commit, None
                 if '/protection' in path:
+                    self.protection_reads += 1
+                    if self.drift_second_protection and self.protection_reads > 1:
+                        changed = json.loads(json.dumps(self.protection))
+                        changed['required_status_checks']['checks'] = [
+                            check for check in changed['required_status_checks']['checks']
+                            if check['context'] != source.ci_attempt.GATE]
+                        return changed, None
                     return self.protection, None
                 if '/contents/.github/workflows/ci.yml?' in path:
                     return {'encoding': 'base64', 'content': base64.b64encode(workflow).decode(), 'sha': blob}, None
@@ -3082,7 +3167,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
             prefix = '/repos/' + target_obj['repository'] + '/'
             head = target_obj['source']['head_sha']
             base_runs = [source_run_obj, title_run_obj]
-            base_checks = [checks_map[name] for name in (*snapshot.NAMES, 'PR Title')]
+            base_checks = [checks_map[name] for name in (*snapshot.NAMES, source.ci_attempt.GATE, 'PR Title')]
             log = []
 
             def response(path, value, link=None):
@@ -3144,7 +3229,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
             base_id, base_raw_summary, authority_dir = populate_case(
                 base_case, base_obj, baseline['runs']['source'], baseline['runs']['title'], baseline['checks'])
             current_checks = {name: next(c for c in api.required if c['name'] == name and c['id'] != baseline['checks'][name]['id'])
-                              for name in (*snapshot.NAMES, 'PR Title')}
+                              for name in (*snapshot.NAMES, source.ci_attempt.GATE, 'PR Title')}
             current_source_run = next(r for r in api.runs if r['id'] == obj['source']['run_id'])
             current_title_run = next(r for r in api.runs if r['id'] == declared['request']['title']['run_id'])
             case_id, _, _ = populate_case(case, obj, current_source_run, current_title_run, current_checks)
@@ -3234,6 +3319,17 @@ with store.open_case(root, case, request, resume=False, make_current=False):
         self.assertEqual(cli.refresh(item, target, saved, client=api, observation=explicit), ('blocked', True))
         item, target, saved, explicit, api = self.refresh_observation_fixture()
         api.protection['required_status_checks']['strict'] = False
+        self.assertEqual(cli.refresh(item, target, saved, client=api, observation=explicit), ('blocked', False))
+        item, target, saved, explicit, api = self.refresh_observation_fixture()
+        api.graphql_gate_required = False
+        self.assertEqual(cli.refresh(item, target, saved, client=api, observation=explicit), ('blocked', False))
+        item, target, saved, explicit, api = self.refresh_observation_fixture()
+        api.drift_second_protection = True
+        self.assertEqual(cli.refresh(item, target, saved, client=api, observation=explicit), ('blocked', True))
+        item, target, saved, explicit, api = self.refresh_observation_fixture()
+        api.protection['required_status_checks']['checks'] = [
+            check for check in api.protection['required_status_checks']['checks']
+            if check['context'] != source.ci_attempt.GATE]
         self.assertEqual(cli.refresh(item, target, saved, client=api, observation=explicit), ('blocked', False))
         item, target, saved, explicit, api = self.refresh_observation_fixture()
         with zipfile.ZipFile(ROOT / 'scripts/testdata/ci-evidence/snapshots.zip') as archive:
@@ -3590,7 +3686,7 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
 
         obj, case, request, verifier, authority_dir, _ = self.frozen_refresh_baseline_fixture()
         baseline = cli.load_refresh_baseline(obj, case, request, verifier=verifier)
-        self.assertEqual(set(baseline['checks']), set((*snapshot.NAMES, 'PR Title')))
+        self.assertEqual(set(baseline['checks']), set((*snapshot.NAMES, source.ci_attempt.GATE, 'PR Title')))
         self.assertEqual(baseline['runs']['source']['id'], obj['source']['run_id'])
         frozen = ROOT / request['baseline']['summary']
         receipt_path = next((case / 'receipts').glob('finalize-*.json'))
@@ -4563,8 +4659,13 @@ class ScannerJobEvidenceTests(unittest.TestCase):
         protection = {'required_status_checks': {'strict': True, 'checks': checks},
                       'enforce_admins': {'enabled': True}}
         self.assertFalse(source.protection_gate(workflow, protection))
+        with self.assertRaises(ValueError):
+            source.live_protection_gate(workflow, protection)
+        with self.assertRaises(ValueError):
+            source.live_protection_gate(b'fixture workflow\n', protection)
         protection['required_status_checks']['checks'].append({'context': source.ci_attempt.GATE, 'app_id': 15368})
         self.assertTrue(source.protection_gate(workflow, protection))
+        self.assertTrue(source.live_protection_gate(workflow, protection))
         with self.assertRaises(ValueError):
             source.protection_gate(b'fixture workflow\n', protection)
         for mutate in (lambda p: p['required_status_checks']['checks'].append(dict(checks[0])),
@@ -4575,6 +4676,8 @@ class ScannerJobEvidenceTests(unittest.TestCase):
             mutate(candidate)
             with self.assertRaises(ValueError):
                 source.protection_gate(workflow, candidate)
+            with self.assertRaises(ValueError):
+                source.live_protection_gate(workflow, candidate)
         head = 'a' * 40
         run = {'id': 123, 'run_attempt': 2, 'head_sha': head,
                'run_started_at': '2026-01-02T00:00:00Z'}

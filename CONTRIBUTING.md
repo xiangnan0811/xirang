@@ -58,7 +58,7 @@ npm run dev
 | 项目 lint、测试和构建 | `make check` |
 | 仅 lint、覆盖率 | `make lint`、`make coverage` |
 | 本地单架构构建 | `make docker-build` |
-| 镜像推送、多架构构建并推送 | `make docker-push`、`make docker-buildx` 会写入 Docker Hub，开发专用输入锁禁止推送 |
+| 单架构、多架构构建并推送 | `make docker-push` 按 Docker 服务端架构构建 Linux 镜像，`make docker-buildx` 构建 amd64 和 arm64。两者均先检查正式输入锁，再由 Buildx 直接推送本次构建结果到 Docker Hub。开发专用输入锁禁止推送，发布 `latest` 必须显式设置 `TAG_LATEST=1`。 |
 | 文档新鲜度及结构 | `bash scripts/check-doc-freshness.sh` |
 | 文档检查回归 | `bash scripts/check-doc-freshness.test.sh`、`python3 scripts/check-doc-structure.test.py` |
 | 迁移版本及回归 | `bash scripts/check-migration-version.sh`、`bash scripts/check-migration-version.test.sh` |

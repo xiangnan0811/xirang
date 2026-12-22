@@ -182,10 +182,10 @@ def choose(source, root, observed):
     return selected, remaining
 
 
-def select(dockerfile):
+def select_details(dockerfile):
     source = baseline_ref(dockerfile)
     if source is None:
-        return ""
+        return "", ""
     with tempfile.TemporaryDirectory(prefix="scanner-definitions-") as temp:
         root = Path(temp)
         root.chmod(0o755)
@@ -194,15 +194,45 @@ def select(dockerfile):
             raise ValueError("no fresh signed official CVD set is available")
         ref, value = selected
         print(f"Selected daily version {value['daily'][0]}, built {value['daily'][1].isoformat()}: {ref}", file=sys.stderr)
-        return "scanner-definitions=docker-image://" + ref
+        return "scanner-definitions=docker-image://" + ref, str(int((value["daily"][1] + MAX_AGE).timestamp()))
+
+
+def select(dockerfile):
+    return select_details(dockerfile)[0]
+
+
+def check_freshness(dockerfile, context, expires_at, now):
+    source = baseline_ref(dockerfile)
+    if source is None:
+        if context or expires_at:
+            raise ValueError("historical source has unexpected scanner evidence")
+        return
+    pattern = r"scanner-definitions=docker-image://docker\.io/clamav/clamav@sha256:[a-f0-9]{64}"
+    if not re.fullmatch(pattern, context):
+        raise ValueError("missing or invalid scanner context")
+    if not re.fullmatch(r"[1-9][0-9]*", expires_at):
+        raise ValueError("missing or invalid scanner expiry")
+    expiry = int(expires_at)
+    if not now < expiry <= now + int(MAX_AGE.total_seconds()):
+        raise ValueError("scanner definitions expired or have a future build time")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dockerfile", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--actions-output", action="store_true")
+    mode.add_argument("--check-freshness", action="store_true")
     args = parser.parse_args()
     try:
-        print(select(args.dockerfile))
+        if args.check_freshness:
+            check_freshness(args.dockerfile, os.environ.get("SCANNER_CONTEXT", ""),
+                            os.environ.get("SCANNER_EXPIRES_AT", ""), dt.datetime.now(dt.timezone.utc).timestamp())
+        elif args.actions_output:
+            context, expires_at = select_details(args.dockerfile)
+            print(f"context={context}\nexpires_at={expires_at}")
+        else:
+            print(select(args.dockerfile))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"scanner definition selection failed: {error}", file=sys.stderr)
         return 1
