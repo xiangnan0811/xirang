@@ -455,6 +455,30 @@ func TestRsyncTreePreflightKeepsExplicitFullCopyModeWhenHardlinksUnavailable(t *
 	}
 }
 
+func TestRsyncTreePreflightBindsRemoteSourceDigest(t *testing.T) {
+	tree := newRsyncManagedTreeForTest(t, t.TempDir())
+	request, _ := rsyncTreePreflightRequestForTest(t, tree, backupasset.PublicationVersionedFullCopy)
+	request.LocalSourceRoot = ""
+	request.RemoteSourceDigest = strings.Repeat("a", 64)
+	preflighter, err := NewRsyncTreePreflighter(time.Now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := preflighter.Preflight(context.Background(), tree, request)
+	if err != nil || evidence.SourceIdentityDigest != request.RemoteSourceDigest {
+		t.Fatalf("remote source evidence=%+v err=%v", evidence, err)
+	}
+	request.LocalSourceRoot = t.TempDir()
+	if _, err := preflighter.Preflight(context.Background(), tree, request); err == nil {
+		t.Fatal("preflight accepted both local and remote source identities")
+	}
+	request.LocalSourceRoot = ""
+	request.RemoteSourceDigest = "invalid"
+	if _, err := preflighter.Preflight(context.Background(), tree, request); err == nil {
+		t.Fatal("preflight accepted invalid remote source digest")
+	}
+}
+
 func rsyncTreePreflightRequestForTest(t *testing.T, tree *rsyncManagedTree, mode backupasset.TaskPublicationMode) (RsyncTreePreflightRequest, string) {
 	t.Helper()
 	marker := []byte(`{"layout_version":1,"repository":"opaque"}`)

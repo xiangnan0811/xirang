@@ -82,6 +82,7 @@ export type RawRsyncPublicationSummary = {
   task_revision?: unknown;
   seed_full_copy_required?: unknown;
   local_versioning_supported?: unknown;
+  remote_versioning_supported?: unknown;
   preview_recovery_point_id?: unknown;
   preview_browse_state?: unknown;
 };
@@ -347,9 +348,10 @@ export function mapRsyncPublicationSummary(raw: unknown, fallbackToLegacy = fals
     ? rawPreviewPointId
     : undefined;
   const previewBrowseState = previewRecoveryPointId !== undefined ? rawPreviewBrowseState : undefined;
-  const localVersioningSupported = typeof source.local_versioning_supported === "boolean"
-    ? source.local_versioning_supported
-    : undefined;
+  const {
+    local_versioning_supported: localVersioningSupported,
+    remote_versioning_supported: remoteVersioningSupported,
+  } = source;
   return {
     mode,
     state,
@@ -357,7 +359,8 @@ export function mapRsyncPublicationSummary(raw: unknown, fallbackToLegacy = fals
     capabilityRevision: safePositiveInteger(source.capability_revision, 1),
     taskRevision: safeTaskRevision(source.task_revision),
     seedFullCopyRequired: source.seed_full_copy_required === true,
-    ...(localVersioningSupported !== undefined ? { localVersioningSupported } : {}),
+    ...(typeof localVersioningSupported === "boolean" ? { localVersioningSupported } : {}),
+    ...(typeof remoteVersioningSupported === "boolean" ? { remoteVersioningSupported } : {}),
     ...(previewRecoveryPointId !== undefined ? { previewRecoveryPointId } : {}),
     ...(previewBrowseState !== undefined ? { previewBrowseState } : {}),
   };

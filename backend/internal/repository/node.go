@@ -13,6 +13,17 @@ var ErrNodeSSHKeyNotFound = errors.New("node SSH key reference not found")
 // ErrNodeDrillTargetInUse reports a node targeted by an enabled drill.
 var ErrNodeDrillTargetInUse = errors.New("node is an enabled drill target")
 
+// NodeDeletionDependency identifies a durable or active reference preventing deletion.
+// Details are for authorized callers only.
+type NodeDeletionDependency struct {
+	NodeID  uint
+	TaskID  uint
+	PointID string
+	Kind    string
+}
+
+func (e *NodeDeletionDependency) Error() string { return "node has dependent backup or recovery work" }
+
 // ErrNodeRevisionConflict reports that the node changed since it was read.
 var ErrNodeRevisionConflict = errors.New("node revision conflict")
 

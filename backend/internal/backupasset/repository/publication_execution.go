@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -311,6 +312,37 @@ func (service *PublicationService) prepareResticEvidence(ctx context.Context, ru
 func (service *PublicationService) preparePoint(ctx context.Context, run publication.Run, runtime publicationRepositoryRuntime, link model.TaskRepositoryLink, observation provider.RepositoryObservation, leaseConfig backupasset.LeaseConfig, preparedAt time.Time) (provider.ResticAttemptV1, error) {
 	var attempt provider.ResticAttemptV1
 	err := service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Match lifecycle's repository -> Task -> run -> link -> binding order.
+		// Node deletion locks its Tasks with NOWAIT, so it cannot wait here
+		// while holding a Node lock and leave a stale binding owner behind.
+		var repository model.BackupRepository
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&repository, "id = ?", runtime.repository.ID).Error; err != nil {
+			return fmt.Errorf("lock Restic publication repository: %w", err)
+		}
+		if repository.ProviderKind != runtime.repository.ProviderKind || repository.VersionMode != runtime.repository.VersionMode ||
+			repository.CapabilityRevision != runtime.repository.CapabilityRevision || repository.CapabilitiesJSON != runtime.repository.CapabilitiesJSON ||
+			!reflect.DeepEqual(repository.RepositoryIdentity, runtime.repository.RepositoryIdentity) {
+			return fmt.Errorf("%w: Restic publication repository changed", backupasset.ErrConflict)
+		}
+		var tasks []model.Task
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id IN ? AND archived_at IS NULL", []uint{runtime.task.ID, runtime.document.TaskID}).Order("id").Find(&tasks).Error; err != nil {
+			return fmt.Errorf("lock Restic publication Tasks: %w", err)
+		}
+		var producer, owner *model.Task
+		for i := range tasks {
+			if tasks[i].ID == runtime.task.ID {
+				producer = &tasks[i]
+			}
+			if tasks[i].ID == runtime.document.TaskID {
+				owner = &tasks[i]
+			}
+		}
+		if producer == nil || owner == nil || owner.NodeID != runtime.document.NodeID || bindingProviderForTask(*owner) != backupasset.ProviderRestic ||
+			producer.NodeID != runtime.task.NodeID || producer.Name != runtime.task.Name ||
+			producer.ExecutorType != runtime.task.ExecutorType || producer.ExecutorConfig != runtime.task.ExecutorConfig ||
+			producer.RsyncTarget != runtime.task.RsyncTarget || producer.RsyncSource != runtime.task.RsyncSource {
+			return fmt.Errorf("%w: Restic publication Task or binding owner changed", backupasset.ErrConflict)
+		}
 		var taskRun model.TaskRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&taskRun, run.TaskRunID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -318,8 +350,26 @@ func (service *PublicationService) preparePoint(ctx context.Context, run publica
 			}
 			return fmt.Errorf("lock publication TaskRun: %w", err)
 		}
-		if !authoritativeTaskRunForTask(taskRun, runtime.task) || !activeTaskRunStatus(taskRun.Status) {
+		if !authoritativeTaskRunForTask(taskRun, *producer) || !activeTaskRunStatus(taskRun.Status) {
 			return fmt.Errorf("%w: TaskRun is not active for publication", backupasset.ErrConflict)
+		}
+		var lockedLink model.TaskRepositoryLink
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND task_id = ? AND repository_id = ? AND unlinked_at IS NULL", link.ID, producer.ID, repository.ID).First(&lockedLink).Error; err != nil {
+			return fmt.Errorf("lock Restic publication link: %w", err)
+		}
+		if lockedLink.PublicationMode != link.PublicationMode || lockedLink.NodeIDSnapshot != link.NodeIDSnapshot || lockedLink.TaskNameSnapshot != link.TaskNameSnapshot || lockedLink.NodeNameSnapshot != link.NodeNameSnapshot {
+			return fmt.Errorf("%w: Restic publication link changed", backupasset.ErrConflict)
+		}
+		var binding model.RepositoryAccessBinding
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("repository_id = ? AND status = ?", repository.ID, bindingStatusActive).First(&binding).Error; err != nil {
+			return fmt.Errorf("lock Restic publication binding: %w", err)
+		}
+		document, err := decodeBindingDocument(binding.EncryptedConfig)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(document, runtime.document) {
+			return fmt.Errorf("%w: Restic publication binding changed", backupasset.ErrConflict)
 		}
 		pointID, err := deriveRecoveryPointID(link.ID, taskRun.ID)
 		if err != nil {

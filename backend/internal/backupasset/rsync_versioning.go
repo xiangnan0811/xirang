@@ -140,11 +140,12 @@ type RsyncVersioningSummary struct {
 	CapabilityRevision uint64                    `json:"capability_revision"`
 	// TaskRevision is an exact decimal CAS token, intentionally represented as
 	// a string so JavaScript clients cannot lose nanosecond precision.
-	TaskRevision             string `json:"task_revision"`
-	SeedFullCopyRequired     bool   `json:"seed_full_copy_required"`
-	LocalVersioningSupported bool   `json:"local_versioning_supported" binding:"required"`
-	PreviewRecoveryPointID   string `json:"preview_recovery_point_id,omitempty"`
-	PreviewBrowseState       string `json:"preview_browse_state,omitempty" enums:"browsable,indexing"`
+	TaskRevision              string `json:"task_revision"`
+	SeedFullCopyRequired      bool   `json:"seed_full_copy_required"`
+	LocalVersioningSupported  bool   `json:"local_versioning_supported" binding:"required"`
+	RemoteVersioningSupported bool   `json:"remote_versioning_supported" binding:"required"`
+	PreviewRecoveryPointID    string `json:"preview_recovery_point_id,omitempty"`
+	PreviewBrowseState        string `json:"preview_browse_state,omitempty" enums:"browsable,indexing"`
 }
 
 func (summary RsyncVersioningSummary) Validate() error {

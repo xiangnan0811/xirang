@@ -443,6 +443,8 @@ func (handler *BackupRecoveryHandler) preflight(c *gin.Context, workTimeout, wri
 			stage, reason := recovery.PreflightFailureDetail(err)
 			if errors.Is(err, recovery.ErrComposedSourceNamespaceMissing) {
 				reason = "composed_source_namespace_missing"
+			} else if errors.Is(err, recovery.ErrRsyncSourceNamespaceMissing) {
+				reason = "rsync_source_namespace_missing"
 			}
 			logRecoveryPreflightFailure(c, status, stage, reason)
 		}
@@ -1964,6 +1966,10 @@ func respondBackupRecoverySanitizedInternalError(c *gin.Context) {
 
 func respondBackupRecoveryLifecycleError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, recovery.ErrRsyncSourceNamespaceMissing):
+		respondConflictData(c, "此备份缺少恢复所需的来源信息，无法向其他节点执行引导恢复", map[string]any{
+			"reason": map[string]any{"code": "rsync_source_namespace_missing", "params": map[string]string{}},
+		})
 	case errors.Is(err, recovery.ErrComposedSourceNamespaceMissing):
 		respondConflictData(c, "此备份缺少恢复所需的来源信息，无法执行引导恢复", map[string]any{
 			"reason": map[string]any{"code": "composed_source_namespace_missing", "params": map[string]string{}},

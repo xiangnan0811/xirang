@@ -1104,6 +1104,11 @@ func newManagedRsyncCatalogFixture(t *testing.T) managedRsyncCatalogFixture {
 
 func managedRsyncCatalogFixtureFromPublication(t *testing.T, publicationFixture *rsyncPublicationFixture, sourceModifiedAt *time.Time) managedRsyncCatalogFixture {
 	t.Helper()
+	return managedRsyncCatalogFixtureFromRun(t, publicationFixture, sourceModifiedAt, false)
+}
+
+func managedRsyncCatalogFixtureFromRun(t *testing.T, publicationFixture *rsyncPublicationFixture, sourceModifiedAt *time.Time, imported bool) managedRsyncCatalogFixture {
+	t.Helper()
 	markerKey, err := publicationFixture.service.rsyncMarkerKey(context.Background(), publicationFixture.repository.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -1141,7 +1146,9 @@ func managedRsyncCatalogFixtureFromPublication(t *testing.T, publicationFixture 
 	}
 	publicationFixture.repository.RepositoryIdentity = &identity
 
-	execution, err := publicationFixture.service.Prepare(context.Background(), publicationFixture.run())
+	run := publicationFixture.run()
+	run.ImportedBaseline = imported
+	execution, err := publicationFixture.service.Prepare(context.Background(), run)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1398,7 +1405,8 @@ func TestRecoveryRsyncSourceAuthorityTransfersOwnershipThenRevalidates(t *testin
 	phases := make([]string, 0, 4)
 	snapshot := recoveryRsyncAuthoritySnapshot{
 		producingTaskID:           42,
-		composedSource:            true,
+		composedSource:            false,
+		offlineRsync:              true,
 		repositoryBindingRevision: strings.Repeat("9", 64),
 		provenanceRevision:        strings.Repeat("a", 64),
 	}
@@ -1421,7 +1429,7 @@ func TestRecoveryRsyncSourceAuthorityTransfersOwnershipThenRevalidates(t *testin
 					t.Fatalf("pinned revalidate calls before namespace transfer=%d, want 1", pinned.revalidateCalls.Load())
 				}
 				if transferred != pinned || request.SourceRef != ref || request.ProducingTaskID != snapshot.producingTaskID ||
-					request.ComposedSource != snapshot.composedSource || request.RepositoryBindingRevision != snapshot.repositoryBindingRevision ||
+					request.ComposedSource != snapshot.composedSource || request.OfflineRsync != snapshot.offlineRsync || request.RepositoryBindingRevision != snapshot.repositoryBindingRevision ||
 					request.ProvenanceRevision != snapshot.provenanceRevision {
 					t.Fatalf("observer request=%+v transferred=%T", request, transferred)
 				}

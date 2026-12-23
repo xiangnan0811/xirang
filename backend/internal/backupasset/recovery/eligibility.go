@@ -383,7 +383,7 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 
 	sourceProof := sourceNamespace.observation.proof
 	overlapsSourceRoot := false
-	if isComposedRecoverySource(sourceNamespace.observation.captured) {
+	if usesCapturedNamespace(sourceNamespace.observation.captured) {
 		envelope, decodeErr := backupsource.DecodeNamespaceEnvelope(sourceNamespace.observation.captured.namespaceEnvelope)
 		if decodeErr != nil || targetObservation.targetFilesystemID == 0 {
 			return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_source_overlap", "source_evidence", decodeErr, ErrRecoveryTargetUnavailable)
@@ -640,8 +640,8 @@ func validRecoveryEligibilitySource(
 		proof.producingTaskID == 0 || proof.observationRevision == "" || proof.observedAt.IsZero() || proof.observedAt.UTC().After(now) {
 		return false
 	}
-	if isComposedRecoverySource(source.observation.captured) {
-		return binding.TargetMode == TargetModeIsolated && proof.composedSource && proof.pointRevision > 0 &&
+	if usesCapturedNamespace(source.observation.captured) {
+		return binding.TargetMode == TargetModeIsolated && proof.composedSource == source.observation.captured.composedSource && proof.pointRevision > 0 &&
 			proof.producingTaskRunID > 0 && proof.authenticatedNodeIdentity == "" && proof.nodeID == 0 &&
 			proof.nodeRevision == "" && proof.credentialRevision == "" && proof.taskRevision == "" && proof.canonicalPath == ""
 	}
@@ -667,7 +667,7 @@ func validRecoveryEligibilitySourceNamespaceBinding(binding recoveryEligibilityB
 		proof.composedSource != captured.composedSource {
 		return false
 	}
-	if isComposedRecoverySource(captured) {
+	if usesCapturedNamespace(captured) {
 		return binding.authority.TargetMode == TargetModeIsolated && proof.pointRevision == captured.pointRevision &&
 			proof.producingTaskRunID == captured.producingTaskRunID && proof.namespaceDigest == captured.namespaceDigest && proof.namespaceDigest != "" && proof.authenticatedNodeIdentity == "" &&
 			proof.canonicalPath == "" && proof.nodeID == 0 && proof.nodeRevision == "" &&

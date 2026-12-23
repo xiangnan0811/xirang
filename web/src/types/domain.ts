@@ -475,6 +475,7 @@ export interface RsyncPublicationSummary {
   taskRevision: string;
   seedFullCopyRequired: boolean;
   localVersioningSupported?: boolean;
+  remoteVersioningSupported?: boolean;
   previewRecoveryPointId?: string;
   previewBrowseState?: "browsable" | "indexing";
 }

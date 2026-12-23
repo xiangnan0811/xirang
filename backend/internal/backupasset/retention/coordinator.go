@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/internal/rsyncparent"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/model"
 
@@ -1779,6 +1780,11 @@ func (coordinator *Coordinator) claimInRepositoryTx(ctx context.Context, tx *gor
 		}
 		if err != nil {
 			return err
+		}
+		if request.Operation == backupasset.LifecycleRetentionExpire || request.Operation == backupasset.LifecycleExplicitPurge {
+			if err := rsyncparent.CheckTx(ctx, tx, point); err != nil {
+				return err
+			}
 		}
 		var activeHolds int64
 		if err := tx.WithContext(ctx).Model(&model.RecoveryPointHold{}).

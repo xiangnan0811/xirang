@@ -24,7 +24,10 @@ export function canManageTaskRsyncVersioning(
   if (task.rsyncPublication.mode !== "legacy_mutable") {
     return true;
   }
-  return task.rsyncPublication.localVersioningSupported === true && !task.isRemoteNode;
+  // Both capabilities require a local target. Only the server can qualify the registered SSH source.
+  return task.isRemoteNode
+    ? task.rsyncPublication.remoteVersioningSupported === true
+    : task.rsyncPublication.localVersioningSupported === true;
 }
 
 export function canManageTaskRcloneVersioning(

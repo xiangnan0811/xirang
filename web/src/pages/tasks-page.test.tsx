@@ -1315,70 +1315,43 @@ describe("TasksPage", () => {
     expect(refreshTasksMock).not.toHaveBeenCalled();
   });
 
-  it("管理员可从本地 Rsync 任务更多菜单打开版本化迁移，远端节点任务隐藏该入口", async () => {
+  it.each([
+    { name: "本地来源", isRemoteNode: false, localVersioningSupported: true, remoteVersioningSupported: undefined },
+    { name: "已支持的 SSH 来源", isRemoteNode: true, localVersioningSupported: false, remoteVersioningSupported: true },
+  ])("管理员可从 $name 的 Rsync 任务菜单打开版本化迁移", async ({ name, isRemoteNode, ...capabilities }) => {
     const user = userEvent.setup();
-    createContext({
-      tasks: [
-        {
-          id: 601,
-          name: "Rsync 迁移任务",
-          policyName: "Rsync 迁移任务",
-          nodeId: 1,
-          nodeName: "node-prod-1",
-          status: "success" as const,
-          progress: 100,
-          startedAt: "2026-02-24 10:00:00",
-          executorType: "rsync",
-          isRemoteNode: false,
-          rsyncPublication: {
-            mode: "legacy_mutable",
-            state: "legacy",
-            reasonCode: "legacy",
-            capabilityRevision: 1,
-            taskRevision: "9007199254740993",
-            seedFullCopyRequired: false,
-            localVersioningSupported: true,
-          },
-          speedMbps: 0,
-        },
-        {
-          id: 604,
-          name: "远端 Rsync 任务",
-          policyName: "远端 Rsync 任务",
-          nodeId: 2,
-          nodeName: "hostcram",
-          status: "success" as const,
-          progress: 100,
-          startedAt: "2026-02-24 10:00:00",
-          executorType: "rsync",
-          isRemoteNode: true,
-          rsyncPublication: {
-            mode: "legacy_mutable",
-            state: "legacy",
-            reasonCode: "legacy",
-            capabilityRevision: 1,
-            taskRevision: "9007199254740994",
-            seedFullCopyRequired: false,
-            localVersioningSupported: false,
-          },
-          speedMbps: 0,
-        },
-      ] as unknown as Record<string, unknown>[],
-    });
+    const task = legacyRsyncTask(601, name);
+    createContext({ tasks: [{
+      ...task,
+      isRemoteNode,
+      rsyncTarget: "/backups/data",
+      rsyncPublication: { ...task.rsyncPublication, ...capabilities },
+    }] });
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
 
-    render(
-      <MemoryRouter>
-        <TasksPage />
-      </MemoryRouter>
-    );
-
-    await openTaskMoreMenu(user, "远端 Rsync 任务");
-    expect(screen.queryByRole("menuitem", { name: "多版本恢复点…" })).not.toBeInTheDocument();
-    await user.keyboard("{Escape}");
-
-    await openTaskMoreMenu(user, "Rsync 迁移任务");
+    await openTaskMoreMenu(user, name);
     await user.click(await screen.findByRole("menuitem", { name: "多版本恢复点…" }));
     expect(screen.getByTestId("rsync-versioning-dialog")).toHaveTextContent("601");
+  });
+
+  it("Rsync 版本化入口不混用本地与 SSH 来源能力，也不开放远端目标", async () => {
+    const user = userEvent.setup();
+    const remote = legacyRsyncTask(604, "仅有本地能力的 SSH 来源", { isRemoteNode: true });
+    const local = legacyRsyncTask(605, "仅有 SSH 能力的本地来源");
+    const remoteTarget = legacyRsyncTask(606, "远端目标", { isRemoteNode: true, rsyncTarget: "host:/backups" });
+    createContext({ tasks: [
+      remote,
+      { ...local, rsyncPublication: { ...local.rsyncPublication, localVersioningSupported: false, remoteVersioningSupported: true } },
+      { ...remoteTarget, rsyncPublication: { ...remoteTarget.rsyncPublication, localVersioningSupported: false, remoteVersioningSupported: false } },
+    ] });
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+
+    for (const task of [remote, local, remoteTarget]) {
+      await openTaskMoreMenu(user, task.name);
+      expect(await screen.findByRole("menuitem", { name: "查看备份文件" })).toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "多版本恢复点…" })).not.toBeInTheDocument();
+      await user.keyboard("{Escape}");
+    }
   });
 
   it("管理员可在卡片视图查看 Rclone publication 状态并打开版本化管理", async () => {

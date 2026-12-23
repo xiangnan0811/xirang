@@ -41,6 +41,15 @@ type RsyncCommittedPointReadRequest struct {
 	CapturedAtPrecision time.Duration                     `json:"-"`
 	Semantics           backupasset.PointVersionSemantics `json:"-"`
 	ManifestLimits      ManifestLimits                    `json:"-"`
+	HardlinkRepository  bool                              `json:"-"`
+	PurgedParent        *RsyncParentPurgeProof            `json:"-"`
+}
+
+// RsyncParentPurgeProof is repository-owned evidence of a completed exact deletion.
+type RsyncParentPurgeProof struct {
+	OperationID   string             `json:"-"`
+	Outcome       DeletePointOutcome `json:"-"`
+	ReceiptDigest string             `json:"-"`
 }
 
 type rsyncCommittedTreeProof struct {
@@ -150,6 +159,10 @@ func validateRsyncCommittedPointReadRequest(request RsyncCommittedPointReadReque
 
 func cloneRsyncCommittedPointReadRequest(request RsyncCommittedPointReadRequest) RsyncCommittedPointReadRequest {
 	request.MarkerKey = append([]byte(nil), request.MarkerKey...)
+	if request.PurgedParent != nil {
+		proof := *request.PurgedParent
+		request.PurgedParent = &proof
+	}
 	return request
 }
 
@@ -185,7 +198,7 @@ func validateRsyncCommittedPointTree(ctx context.Context, request RsyncCommitted
 	if manifest.Digest != commit.ManifestDigest || manifest.EntryCount != commit.ManifestEntryCount || manifest.LogicalBytes != commit.LogicalBytes {
 		return rsyncCommittedTreeProof{}, fmt.Errorf("%w: committed Rsync point manifest changed", backupasset.ErrConflict)
 	}
-	if err := validateRsyncTreeReconcileFidelity(ctx, tree, request.Attempt, input, manifest); err != nil {
+	if err := validateRsyncCommittedReadFidelity(ctx, tree, request, input, manifest); err != nil {
 		return rsyncCommittedTreeProof{}, err
 	}
 	root, err := tree.finalTreePath(request.Attempt.FinalComponent)

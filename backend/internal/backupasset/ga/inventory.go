@@ -293,6 +293,11 @@ func classifyInventory(facts InventoryFacts, persisted InstallationClass) (Inven
 	mismatchTasks := make([]uint, 0)
 	mismatchRepos := make(map[string]struct{})
 	for _, task := range facts.Tasks {
+		// Archive intentionally unlinks writers. Keep them in installation
+		// classification, but do not ask an operator to reconnect them.
+		if task.Archived {
+			continue
+		}
 		kind := providerKindForExecutor(task.ExecutorType)
 		switch kind {
 		case backupasset.ProviderCommand:
@@ -630,6 +635,7 @@ func (inventory *databaseInventory) LoadFacts(ctx context.Context) (InventoryFac
 			mode = ""
 		}
 		taskFacts = append(taskFacts, TaskFact{
+			Archived:     task.ArchivedAt != nil,
 			TaskID:       task.ID,
 			ExecutorType: task.ExecutorType,
 			IdentityKey:  identity,

@@ -504,23 +504,28 @@ test("remote Rsync preflight opens a usable mobile preview dialog without connec
   await seedSession(page, "en");
   await page.addInitScript(() => localStorage.setItem("xirang.tasks.view", JSON.stringify("list")));
   const longTaskName = `legacy-rsync-${"longtaskname".repeat(6)}`;
-  const localLegacyBase = tooltipTask(905, "legacy-rsync");
+  const supportedLegacyBase = tooltipTask(905, "legacy-rsync");
   const remoteLegacyBase = tooltipTask(906, "remote-rsync");
   await mockEmptyFileSources(page, "admin", {
     tasks: [
       {
-        ...localLegacyBase,
+        ...supportedLegacyBase,
         status: "success",
         enabled: false,
+        node: { id: 17, name: "SSH source", host: "10.0.0.7" },
+        rsync_source: "/data",
+        rsync_target: "/backups/data",
         rsync_publication: {
-          ...localLegacyBase.rsync_publication,
-          local_versioning_supported: true,
+          ...supportedLegacyBase.rsync_publication,
+          local_versioning_supported: false,
+          remote_versioning_supported: true,
         },
       },
       {
         ...remoteLegacyBase,
         status: "success",
         enabled: false,
+        node_id: 18,
         node: { id: 18, name: "Remote node", host: "10.0.0.8" },
         rsync_publication: {
           ...remoteLegacyBase.rsync_publication,
@@ -557,7 +562,7 @@ test("remote Rsync preflight opens a usable mobile preview dialog without connec
   await page.getByRole("menuitem", { name: "Versioned recovery points…", exact: true }).click();
   const versioning = page.getByRole("dialog", { name: /Rsync version history/ });
   await versioning.getByRole("button", { name: "Run preflight" }).press("Enter");
-  await expect(versioning.getByText(/This task reads from a remote node/)).toBeVisible();
+  await expect(versioning.getByText(en.rsyncVersioning.notice.local_source_required)).toBeVisible();
   await expect(versioning.getByRole("button", { name: "Enable versioning" })).toBeDisabled();
   await versioning.getByRole("button", { name: "Open file preview scan" }).press("Enter");
 

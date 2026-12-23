@@ -1549,6 +1549,33 @@ describe("NodesPage", () => {
     );
   });
 
+  it.each(["单删", "批删"])("%s 遇到 409 时显示被阻止的节点与恢复点，并保留选择", async (action) => {
+    const user = userEvent.setup();
+    const message = "节点 node-prod-1 仍有关联恢复点 point-123，无法删除";
+    const conflict = new ApiError(409, message, { code: 409, message });
+    createContext({
+      deleteNode: vi.fn().mockRejectedValue(conflict),
+      deleteNodes: vi.fn().mockRejectedValue(conflict),
+    });
+    renderNodesPage();
+    const card = screen.getByLabelText("节点卡片 node-prod-1");
+    const selected = within(card).getByRole("checkbox", { name: "选择节点 node-prod-1" });
+    const other = within(screen.getByLabelText("节点卡片 node-dr-2")).getByRole("checkbox", { name: "选择节点 node-dr-2" });
+    await user.click(selected);
+    if (action === "单删") {
+      await clickNodeMenuItem(user, card, "node-prod-1", /删除节点/);
+    } else {
+      await user.click(other);
+      await user.click(screen.getByRole("button", { name: /批量/ }));
+      await user.click(await screen.findByRole("menuitem", { name: "删除 (2)" }));
+    }
+
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith(message));
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    expect(selected).toBeChecked();
+    if (action === "批删") expect(other).toBeChecked();
+  });
+
   it("桌面行更多菜单的 Web 终端、文件浏览、编辑菜单项分别打开对应对话框", async () => {
     const user = userEvent.setup();
     window.localStorage.setItem("xirang.nodes.view", JSON.stringify("list"));

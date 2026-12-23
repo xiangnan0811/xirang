@@ -2,11 +2,13 @@ package retention
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/internal/rsyncparent"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/task"
 
@@ -123,6 +125,9 @@ func (facade *ManagedTaskRetentionFacade) EnforceManagedRetention(
 				Operation:       backupasset.LifecycleRetentionExpire,
 				PolicySelection: &selection,
 			}, request.RepositoryID); err != nil {
+				if errors.Is(err, rsyncparent.ErrInUse) {
+					continue
+				}
 				return err
 			}
 		}

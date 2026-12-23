@@ -26,7 +26,6 @@ import (
 	"xirang/backend/internal/backupasset/recovery"
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/model"
-	gormrepo "xirang/backend/internal/repository/gorm"
 	"xirang/backend/internal/secure"
 	"xirang/backend/internal/settings"
 
@@ -57,7 +56,7 @@ const (
 	backupAssetPlainTextContentVersion          = 73
 	drillDurableRecoveryVersion                 = 74
 	rcloneNativeVersionEvidenceMigrationVersion = 75
-	latestMigrationVersion                      = 105
+	latestMigrationVersion                      = 106
 	recoveryEmptyDeleteSetDigest                = "3f5a5d5213612b170da6ce2f2f90775a31d4e40269bb785042589af64011b7cf"
 	recoveryClaimSchedulerRowID                 = "0000000000000000000000000000006a"
 	recoveryTakeoverSchedulerRowID              = "0000000000000000000000000000006b"
@@ -4742,10 +4741,7 @@ func (fixture migrationFixture) testNodeDeletePreservesPre69TerminalRun(t *testi
 		(id, task_id, trigger_type, status, created_at, updated_at)
 		VALUES (?, ?, 'scheduled', 'success', ?, ?)`, runID, taskID, now, now)
 
-	repository := gormrepo.NewNodeRepository(fixture.recoveryWorkerGorm(t, db))
-	if err := repository.DeleteWithAssociations(context.Background(), uint(nodeID)); err != nil {
-		t.Fatalf("delete %s pre-69 node with associations: %v", fixture.engine, err)
-	}
+	fixture.deleteHistoricalNodes(t, db, nodeID)
 	fixture.assertTaskDeletedRunRetained(t, db, taskID, runID)
 
 	migrateToBackupAssetVersion(t, migrator, backupAssetTaskRunCompatVersion)
@@ -4776,14 +4772,7 @@ func (fixture migrationFixture) testBatchNodeDeletePreservesPositiveSnapshots(t 
 			VALUES (?, ?, ?, 'scheduled', 'success', ?, ?)`, runID, taskID, nodeID, now, now)
 	}
 
-	repository := gormrepo.NewNodeRepository(fixture.recoveryWorkerGorm(t, db))
-	deleted, notFound, err := repository.BatchDeleteWithAssociations(context.Background(), []uint{772401, 772402, 772499})
-	if err != nil {
-		t.Fatalf("batch delete %s nodes with associations: %v", fixture.engine, err)
-	}
-	if deleted != 2 || !reflect.DeepEqual(notFound, []uint{772499}) {
-		t.Fatalf("%s batch node delete result deleted=%d notFound=%v", fixture.engine, deleted, notFound)
-	}
+	fixture.deleteHistoricalNodes(t, db, 772401, 772402)
 	for offset := int64(0); offset < 2; offset++ {
 		taskID := int64(772411) + offset
 		runID := int64(772421) + offset
@@ -4795,6 +4784,36 @@ func (fixture migrationFixture) testBatchNodeDeletePreservesPositiveSnapshots(t 
 		if snapshot != int64(772401)+offset {
 			t.Fatalf("%s retained post-69 TaskRun snapshot=%d, want %d", fixture.engine, snapshot, int64(772401)+offset)
 		}
+	}
+}
+
+// These tests exercise migrations of historical state, using the delete sequence
+// available before the current repository's dependency guards existed.
+func (fixture migrationFixture) deleteHistoricalNodes(t *testing.T, db *sql.DB, ids ...int64) {
+	t.Helper()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("roll back historical node deletion: %v", err)
+		}
+	}()
+	for _, id := range ids {
+		for _, query := range []string{
+			`DELETE FROM policy_nodes WHERE node_id = ?`,
+			`DELETE FROM tasks WHERE node_id = ?`,
+			`DELETE FROM alerts WHERE node_id = ?`,
+			`DELETE FROM nodes WHERE id = ?`,
+		} {
+			if _, err := tx.Exec(fixture.bind(query), id); err != nil {
+				t.Fatalf("delete historical %s node: %v", fixture.engine, err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -5746,7 +5765,7 @@ func assertBackupAssetLifecyclePointRevision(t *testing.T, fixture migrationFixt
 	if !containsString(gormColumnNames(t, model.RecoveryPoint{}), "point_revision") {
 		t.Fatal("RecoveryPoint model lacks point_revision")
 	}
-	wantColumns := filterStrings(gormColumnNames(t, model.RecoveryPoint{}), "composed_source", "encrypted_source_namespace")
+	wantColumns := filterStrings(gormColumnNames(t, model.RecoveryPoint{}), "composed_source", "encrypted_source_namespace", "encrypted_rsync_namespace")
 	sort.Strings(columns)
 	sort.Strings(wantColumns)
 	if !reflect.DeepEqual(columns, wantColumns) {
@@ -15793,7 +15812,7 @@ func assertFoundationModelParity(t *testing.T, db *sql.DB, engine string) {
 	for table, persistentModel := range foundationModels() {
 		want := gormColumnNames(t, persistentModel)
 		if table == "recovery_points" {
-			want = filterStrings(want, "point_revision", "composed_source", "encrypted_source_namespace")
+			want = filterStrings(want, "point_revision", "composed_source", "encrypted_source_namespace", "encrypted_rsync_namespace")
 		}
 		var got []string
 		if engine == "sqlite" {

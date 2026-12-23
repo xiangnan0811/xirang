@@ -129,7 +129,8 @@ func TestGuidedPlanFrozenPathsAndPreflightUseEndpointProvenance(t *testing.T) {
 				t.Fatalf("create materialization: %v", err)
 			}
 			if !evidence.request.RequestMissingScans || (evidence.request.GuidedScanOwnerKey != "") != (tc.endpoint == GuidedPlanEndpoint) ||
-				evidence.request.RequireComposedNamespaceProof != (tc.endpoint == GuidedPlanEndpoint) {
+				evidence.request.RequireComposedNamespaceProof != (tc.endpoint == GuidedPlanEndpoint) ||
+				evidence.request.TargetMode != intent.TargetMode || evidence.request.TargetNodeID != intent.TargetNodeID {
 				t.Fatalf("wrong create scan authority: %+v", evidence.request)
 			}
 			if tc.endpoint == GuidedPlanEndpoint {
@@ -163,7 +164,8 @@ func TestGuidedPlanFrozenPathsAndPreflightUseEndpointProvenance(t *testing.T) {
 				t.Fatalf("preflight materialization: %v", err)
 			}
 			if evidence.request.RequestMissingScans || evidence.request.GuidedScanOwnerKey != "" ||
-				evidence.request.RequireComposedNamespaceProof != (tc.endpoint == GuidedPlanEndpoint) {
+				evidence.request.RequireComposedNamespaceProof != (tc.endpoint == GuidedPlanEndpoint) ||
+				evidence.request.TargetMode != intent.TargetMode || evidence.request.TargetNodeID != intent.TargetNodeID {
 				t.Fatal("wrong preflight security authority")
 			}
 			calls := evidence.calls

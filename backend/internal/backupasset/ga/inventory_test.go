@@ -528,6 +528,10 @@ func seedPersistedInventoryFacts(t *testing.T, db *gorm.DB, now time.Time) persi
 	rcloneTask := createTask("rclone-head", "rclone", fixture.rsyncTarget, "")
 	_ = createTask("command-task", "command", "", "echo secret")
 	fixture.unlinkedTask = createTask("unlinked-restic", "restic", fixture.rsyncTarget, "")
+	archived := createTask("archived-rsync", "rsync", fixture.rsyncTarget, "")
+	if err := db.Model(&model.Task{}).Where("id = ?", archived).Update("archived_at", now).Error; err != nil {
+		t.Fatal(err)
+	}
 	fixture.mismatchTask = createTask("mismatched-restic", "restic", fixture.rsyncTarget, "")
 
 	createRepo := func(id, kind, identity, mode string) {

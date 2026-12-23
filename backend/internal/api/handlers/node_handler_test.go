@@ -65,6 +65,15 @@ func TestNodeBatchDeleteAssociationsSQLitePostgres(t *testing.T) {
 			secure.ResetForTesting()
 			t.Cleanup(secure.ResetForTesting)
 			db := openMigratedRetryTransactionDB(t, engine)
+			if engine == "sqlite" {
+				if err := db.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+					t.Fatalf("enable SQLite foreign keys: %v", err)
+				}
+				var enabled int
+				if err := db.Raw("PRAGMA foreign_keys").Scan(&enabled).Error; err != nil || enabled != 1 {
+					t.Fatalf("SQLite foreign keys enabled=%d err=%v", enabled, err)
+				}
+			}
 
 			selected := seedBatchNodes(t, db)
 			control := model.Node{Name: "control-node", Host: "10.0.0.3", Port: 22, Username: "reader", AuthType: "key", BackupDir: "control-node"}
@@ -162,6 +171,109 @@ func TestNodeBatchDeleteAssociationsSQLitePostgres(t *testing.T) {
 				}
 			})
 
+			// A frozen source node is provenance. Deleting it must remain possible
+			// after the producing task has moved to another node.
+			now := time.Now().UTC()
+			assetRepo := model.BackupRepository{ID: strings.Repeat("a", 32), ProviderKind: "rsync", DisplayName: "retained", VersionMode: "full_copy_tree", Status: "offline", CapabilityRevision: 1, CapabilitiesJSON: "{}", ImmutabilityLevel: "xirang_managed"}
+			if err := db.Create(&assetRepo).Error; err != nil {
+				t.Fatalf("create asset repository: %v", err)
+			}
+			makePoint := func(id string, taskID, snapshotNode uint, state string) model.RecoveryPoint {
+				t.Helper()
+				point := model.RecoveryPoint{ID: id, RepositoryID: assetRepo.ID, ProducingTaskID: &taskID, ProducingNodeIDSnapshot: snapshotNode, LineageJSON: "{}", Semantics: "xirang_manifest", State: state, ConsistencyJSON: "{}", FidelityJSON: "{}", CapabilityRevision: 1, CapabilitiesJSON: "{}", ImmutabilityLevel: "xirang_managed", PhysicalAvailability: "offline", HoldState: "none"}
+				if err := db.Create(&point).Error; err != nil {
+					t.Fatalf("create point: %v", err)
+				}
+				return point
+			}
+			moved := makePoint(strings.Repeat("b", 32), tasks[2].ID, nodeIDs[0], "committed")
+			retained := makePoint(strings.Repeat("c", 32), tasks[1].ID, nodeIDs[1], "committed")
+			if err := db.Model(&model.Task{}).Where("id = ?", tasks[1].ID).Update("archived_at", now).Error; err != nil {
+				t.Fatalf("archive task: %v", err)
+			}
+			blocked := request()
+			if blocked.Code != http.StatusConflict || !strings.Contains(blocked.Body.String(), retained.ID) || !strings.Contains(blocked.Body.String(), fmt.Sprintf(`"task_id":%d`, tasks[1].ID)) || !strings.Contains(blocked.Body.String(), fmt.Sprintf(`"node_id":%d`, nodeIDs[1])) {
+				t.Fatalf("retained point batch conflict: %d %s", blocked.Code, blocked.Body.String())
+			}
+			assertIdentities(nodeIDs, links, tasks, alerts)
+			var unchanged model.RecoveryPoint
+			if err := db.First(&unchanged, "id = ?", retained.ID).Error; err != nil || unchanged.PointRevision != retained.PointRevision || unchanged.ProducingTaskID == nil || *unchanged.ProducingTaskID != tasks[1].ID {
+				t.Fatalf("conflict changed point: %+v, %v", unchanged, err)
+			}
+			adminSingle := gin.New()
+			adminSingle.DELETE("/nodes/:id", func(c *gin.Context) { c.Set("role", "admin"); c.Next() }, handler.Delete)
+			adminResponse := httptest.NewRecorder()
+			adminSingle.ServeHTTP(adminResponse, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/nodes/%d", nodeIDs[1]), nil))
+			if adminResponse.Code != http.StatusConflict || !strings.Contains(adminResponse.Body.String(), retained.ID) {
+				t.Fatalf("single retained point conflict: %d %s", adminResponse.Code, adminResponse.Body.String())
+			}
+			single := gin.New()
+			single.DELETE("/nodes/:id", func(c *gin.Context) { c.Set("role", "operator"); c.Next() }, handler.Delete)
+			operatorResponse := httptest.NewRecorder()
+			single.ServeHTTP(operatorResponse, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/nodes/%d", nodeIDs[1]), nil))
+			if operatorResponse.Code != http.StatusConflict || strings.Contains(operatorResponse.Body.String(), retained.ID) || strings.Contains(operatorResponse.Body.String(), "task_id") {
+				t.Fatalf("operator conflict disclosure: %d %s", operatorResponse.Code, operatorResponse.Body.String())
+			}
+			if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", retained.ID).Update("state", "failed").Error; err != nil {
+				t.Fatalf("finish point: %v", err)
+			}
+			activeRun := model.TaskRun{TaskID: tasks[1].ID, NodeIDSnapshot: nodeIDs[1], TriggerType: "manual", Status: model.TaskRunStatusRunning}
+			if err := db.Create(&activeRun).Error; err != nil {
+				t.Fatalf("create active run: %v", err)
+			}
+			blocked = request()
+			if blocked.Code != http.StatusConflict || !strings.Contains(blocked.Body.String(), "active_task_run") {
+				t.Fatalf("active run batch conflict: %d %s", blocked.Code, blocked.Body.String())
+			}
+			assertIdentities(nodeIDs, links, tasks, alerts)
+			if err := db.Model(&model.TaskRun{}).Where("id = ?", activeRun.ID).Update("status", model.TaskRunStatusFailed).Error; err != nil {
+				t.Fatalf("finish run: %v", err)
+			}
+			drillRun := model.TaskRun{TaskID: tasks[2].ID, NodeIDSnapshot: nodeIDs[2], TriggerType: "drill", Status: model.TaskRunStatusRunning}
+			if err := db.Create(&drillRun).Error; err != nil {
+				t.Fatalf("create drill run: %v", err)
+			}
+			drill := model.RestoreDrillEvidence{PolicyID: policy.ID, TaskID: tasks[2].ID, TaskRunID: drillRun.ID, SandboxNodeID: nodeIDs[1], SandboxPath: "/tmp/drill", Status: model.TaskRunStatusRunning}
+			if err := db.Create(&drill).Error; err != nil {
+				t.Fatalf("create drill evidence: %v", err)
+			}
+			blocked = request()
+			if blocked.Code != http.StatusConflict || !strings.Contains(blocked.Body.String(), "active_drill") {
+				t.Fatalf("active drill batch conflict: %d %s", blocked.Code, blocked.Body.String())
+			}
+			assertIdentities(nodeIDs, links, tasks, alerts)
+			if err := db.Model(&model.RestoreDrillEvidence{}).Where("id = ?", drill.ID).Update("status", model.TaskRunStatusFailed).Error; err != nil {
+				t.Fatalf("finish drill evidence: %v", err)
+			}
+			if err := db.Model(&model.TaskRun{}).Where("id = ?", drillRun.ID).Update("status", model.TaskRunStatusFailed).Error; err != nil {
+				t.Fatalf("finish drill run: %v", err)
+			}
+			requester := seedStepUpUser(t, db, "node-delete-plan-requester", "admin")
+			digest := strings.Repeat("d", 64)
+			plan := model.BackupAssetRecoveryPlan{
+				ID: strings.Repeat("d", 32), RequesterID: requester.ID, Endpoint: "recovery", IdempotencyKeyDigest: digest,
+				RepositoryID: assetRepo.ID, RecoveryPointID: moved.ID, SourceRevisionDigest: digest, SourceRevisionKind: "immutable",
+				ImmutableLocatorDigest: digest, ImmutableManifestDigest: digest, CatalogGenerationID: strings.Repeat("e", 32),
+				TargetMode: "isolated", TargetNodeID: nodeIDs[1], TargetRootID: "root", RootLocatorDigest: digest, PathDigest: digest,
+				TargetBaseRevision: "1", CredentialScopeRevision: "1", RootRevision: "1", FilesystemRevision: "1",
+				SelectionDigest: digest, BindingDigest: digest, CapabilityRevision: "1", ConflictPolicy: "fail_on_conflict",
+				OperationSetDigest: digest, DeleteSetDigest: "3f5a5d5213612b170da6ce2f2f90775a31d4e40269bb785042589af64011b7cf",
+				SecurityDecision: "allow_clean", SecurityDecisionDigest: digest, SecurityFindingSetDigest: digest,
+				SecurityPolicyRevision: "1", PreflightRevision: "1", PreflightExpiresAt: now.Add(time.Hour), State: "expired",
+				CreatedAt: now, UpdatedAt: now,
+			}
+			if err := db.Create(&plan).Error; err != nil {
+				t.Fatalf("create expired recovery plan: %v", err)
+			}
+			blocked = request()
+			if blocked.Code != http.StatusConflict || !strings.Contains(blocked.Body.String(), "recovery_plan") {
+				t.Fatalf("recovery plan batch conflict: %d %s", blocked.Code, blocked.Body.String())
+			}
+			assertIdentities(nodeIDs, links, tasks, alerts)
+			if err := db.Delete(&plan).Error; err != nil {
+				t.Fatalf("remove recovery plan: %v", err)
+			}
+
 			resp := request()
 			if !observedDelete {
 				t.Fatal("node delete callback did not observe successful SQL affecting two rows")
@@ -197,6 +309,10 @@ func TestNodeBatchDeleteAssociationsSQLitePostgres(t *testing.T) {
 				t.Fatalf("unexpected success response: status=%d body=%s", resp.Code, resp.Body.String())
 			}
 			assertIdentities(nodeIDs[2:], links[2:], tasks[2:], alerts[2:])
+			var movedAfter model.RecoveryPoint
+			if err := db.First(&movedAfter, "id = ?", moved.ID).Error; err != nil || movedAfter.ProducingTaskID == nil || *movedAfter.ProducingTaskID != tasks[2].ID || movedAfter.PointRevision != moved.PointRevision {
+				t.Fatalf("moved task point changed after source node deletion: %+v, %v", movedAfter, err)
+			}
 		})
 	}
 }

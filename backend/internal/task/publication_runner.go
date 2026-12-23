@@ -258,6 +258,13 @@ func (m *Manager) executeProviderWithCapture(
 		if err := m.validateReservedRuntimeOperand(commandCtx, input.ManagedRoot, "备份目标路径"); err != nil {
 			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: err, Managed: true})
 		}
+		if !composed {
+			if recorder, ok := session.(interface {
+				RecordRsyncNamespace(context.Context, backupsource.NamespaceEvidence) error
+			}); ok {
+				request.RecordRsyncNamespace = recorder.RecordRsyncNamespace
+			}
+		}
 		if !composed && input.Source.Remote == nil {
 			if err := m.validateReservedRuntimeOperand(commandCtx, input.Source.LocalPath, "备份源路径"); err != nil {
 				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: err, Managed: true})

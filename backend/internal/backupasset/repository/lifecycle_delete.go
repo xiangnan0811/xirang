@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/internal/rsyncparent"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
@@ -371,6 +372,11 @@ func (service *Service) rsyncLifecycleDeleteAccessTx(
 		attempt.RecoveryPointID != point.ID || decoded.FinalComponent != point.ID {
 		return provider.AccessBinding{}, lifecycleDeleteIdentityConflict("Rsync locator identity changed")
 	}
+	// The lifecycle resolver already holds the parent row and repository
+	// authority locks. Recheck attempts admitted before this guard existed.
+	if err := rsyncparent.CheckTx(ctx, tx, point); err != nil {
+		return provider.AccessBinding{}, err
+	}
 	var lockedRepository model.BackupRepository
 	if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("id = ?", repository.ID).First(&lockedRepository).Error; err != nil {
@@ -434,7 +440,7 @@ func (service *Service) rsyncLifecycleDeleteAccessTx(
 		!lifecycleLinkTaskIDMatches(link, attempt.TaskID) ||
 		link.ID != attempt.TaskRepositoryLinkID || link.RepositoryID != attempt.RepositoryID ||
 		link.NodeIDSnapshot != task.NodeID ||
-		link.PublicationMode != string(binding.PublicationMode) || link.PublicationMode != string(attempt.PublicationMode) ||
+		link.PublicationMode != string(binding.PublicationMode) ||
 		binding.TaskID != task.ID || binding.NodeID != task.NodeID ||
 		binding.RepositoryID != repository.ID || binding.TaskRepositoryLinkID != link.ID ||
 		!lifecycleRsyncSnapshotsMatch(point, link, task, binding) {

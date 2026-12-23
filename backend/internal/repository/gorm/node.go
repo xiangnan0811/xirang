@@ -240,6 +240,9 @@ func (r *NodeRepository) DeleteWithAssociations(ctx context.Context, id uint) er
 		if err := lockNodeDeletionTasks(tx, []uint{id}); err != nil {
 			return err
 		}
+		if err := checkNodeDeletionDependencies(tx, []uint{id}); err != nil {
+			return err
+		}
 		if err := tx.Where("node_id = ?", id).Delete(&model.PolicyNode{}).Error; err != nil {
 			return err
 		}
@@ -284,6 +287,82 @@ func checkNodeDrillTargets(tx *gorm.DB, ids []uint) error {
 	}
 	if count != 0 {
 		return repository.ErrNodeDrillTargetInUse
+	}
+	return nil
+}
+
+// checkNodeDeletionDependencies runs after the node and task locks and before
+// any mutation. A point's frozen node is provenance, not a deletion reference:
+// its producing task may have moved while the point remains readable.
+func checkNodeDeletionDependencies(tx *gorm.DB, ids []uint) error {
+	var point struct {
+		ID     string
+		NodeID uint
+		TaskID uint
+	}
+	now := time.Now().UTC()
+	result := tx.Table("recovery_points AS p").
+		Select("p.id, t.id AS task_id, t.node_id").
+		Joins("LEFT JOIN task_runs AS r ON r.id = p.producing_task_run_id").
+		Joins("JOIN tasks AS t ON t.id = p.producing_task_id OR t.id = r.task_id").
+		Where("t.node_id IN ?", ids).
+		Where(`(p.state IN ? OR EXISTS (SELECT 1 FROM recovery_point_lifecycle_attempts a WHERE a.recovery_point_id = p.id AND a.phase <> ?) OR EXISTS (SELECT 1 FROM recovery_point_leases l WHERE l.recovery_point_id = p.id AND l.status = ? AND l.lease_expires_at > ? AND l.absolute_deadline > ?))`,
+			[]string{"observed", "preparing", "verifying", "committed", "degraded", "expiring", "purge_blocked"}, "complete", "active", now, now).
+		Order("t.node_id, p.id").Limit(1).Scan(&point)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 0 {
+		return &repository.NodeDeletionDependency{NodeID: point.NodeID, TaskID: point.TaskID, PointID: point.ID, Kind: "recovery_point"}
+	}
+
+	binding, err := retainedBindingDependency(tx, ids)
+	if err != nil {
+		return err
+	}
+	if binding != nil {
+		return binding
+	}
+
+	var run struct{ NodeID, TaskID uint }
+	result = tx.Table("task_runs AS r").
+		Select("CASE WHEN t.node_id IN ? THEN t.node_id ELSE r.node_id_snapshot END AS node_id, r.task_id", ids).
+		Joins("JOIN tasks AS t ON t.id = r.task_id").
+		Where("(t.node_id IN ? OR r.node_id_snapshot IN ?) AND r.status IN ?", ids, ids, model.TaskRunActiveStatuses()).
+		Order("r.id").Limit(1).Scan(&run)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 0 {
+		return &repository.NodeDeletionDependency{NodeID: run.NodeID, TaskID: run.TaskID, Kind: "active_task_run"}
+	}
+
+	var drill struct{ NodeID, TaskID uint }
+	result = tx.Table("restore_drill_evidences AS e").Select("e.sandbox_node_id AS node_id, e.task_id").
+		Joins("LEFT JOIN task_runs AS r ON r.id = e.task_run_id").
+		Where("e.sandbox_node_id IN ? AND (e.status IN ? OR r.status IN ?)", ids, model.TaskRunActiveStatuses(), model.TaskRunActiveStatuses()).
+		Order("e.id").Limit(1).Scan(&drill)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 0 {
+		return &repository.NodeDeletionDependency{NodeID: drill.NodeID, TaskID: drill.TaskID, Kind: "active_drill"}
+	}
+
+	for _, ref := range []struct{ table, column, kind string }{
+		{"backup_asset_recovery_plans", "target_node_id", "recovery_plan"},
+		{"backup_asset_recovery_preflights", "target_node_id", "recovery_preflight"},
+		{"backup_asset_recovery_jobs", "target_node_id", "recovery_job"},
+		{"backup_asset_recovery_node_leases", "node_id", "recovery_node_lease"},
+	} {
+		var node struct{ NodeID uint }
+		result := tx.Table(ref.table).Select(ref.column+" AS node_id").Where(ref.column+" IN ?", ids).Order(ref.column).Limit(1).Scan(&node)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 0 {
+			return &repository.NodeDeletionDependency{NodeID: node.NodeID, Kind: ref.kind}
+		}
 	}
 	return nil
 }
@@ -337,6 +416,9 @@ func (r *NodeRepository) BatchDeleteWithAssociations(ctx context.Context, ids []
 			return err
 		}
 		if err := lockNodeDeletionTasks(tx, existingIDs); err != nil {
+			return err
+		}
+		if err := checkNodeDeletionDependencies(tx, existingIDs); err != nil {
 			return err
 		}
 

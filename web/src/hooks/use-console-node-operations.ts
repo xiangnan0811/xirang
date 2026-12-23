@@ -382,25 +382,27 @@ export function useNodeOperations({
       && getAuthSessionGeneration() === session && (!isCurrent || isCurrent());
     if (!current()) return;
     advanceNodeFences(nodeFencesRef.current, [nodeID]);
-    const result = await exec(i18n.t("nodes.actions.deleteNode"), async (t) => {
+    const label = i18n.t("nodes.actions.deleteNode");
+    if (token) {
       try {
-        await apiClient.deleteNode(t, nodeID);
+        await apiClient.deleteNode(token, nodeID);
       } catch (error) {
-        // 身份已失效时在共享错误处理前结束；已提交的删除不回滚。
-        if (!current()) {
-          return;
-        }
+        if (!current()) return;
+        handleWriteApiError(label, error);
+        // With demo mode enabled the shared warning handler returns, but the page still needs the rejection.
         throw error;
       }
-    }, current);
-    if (!current() || (result && !result.ok)) return;
+    } else {
+      ensureDemoWriteAllowed(label);
+    }
+    if (!current()) return;
     advanceNodeFences(nodeFencesRef.current, [nodeID]);
     markInventoryMutated();
     markTasksMutated();
     setNodes((prev) => prev.filter((node) => node.id !== nodeID));
     setTasks((prev) => prev.filter((task) => task.nodeId !== nodeID));
     setAlerts((prev) => prev.filter((alert) => alert.nodeId !== nodeID));
-  }, [exec, markInventoryMutated, markTasksMutated, setAlerts, setNodes, setTasks]);
+  }, [ensureDemoWriteAllowed, handleWriteApiError, markInventoryMutated, markTasksMutated, setAlerts, setNodes, setTasks, token]);
 
   const deleteNodes = useCallback(async (nodeIDs: number[], isCurrent?: () => boolean): Promise<{ deleted: number; notFoundIds: number[] }> => {
     const lifetime = lifetimeRef.current;
@@ -414,48 +416,30 @@ export function useNodeOperations({
     }
     advanceNodeFences(nodeFencesRef.current, normalized);
 
-    const result = await exec<{ deleted: number; notFoundIds: number[] } | null>(
-      i18n.t("nodes.actions.deleteNodes"),
-      async (t) => {
-        try {
-          return await apiClient.deleteNodes(t, normalized);
-        } catch (error) {
-          // 身份已失效时在共享错误处理前结束；已提交的删除不回滚。
-          if (!current()) {
-            return null;
-          }
-          throw error;
-        }
-      },
-      current,
-    );
-    if (!current()) {
-      return { deleted: 0, notFoundIds: [] };
-    }
-    if (result) {
-      if (result.ok && result.data) {
-        const data = result.data;
-        const deletedSet = new Set(normalized.filter((id) => !data.notFoundIds.includes(id)));
-        advanceNodeFences(nodeFencesRef.current, normalized);
-        markInventoryMutated();
-        markTasksMutated();
-        setNodes((prev) => prev.filter((node) => !deletedSet.has(node.id)));
-        setTasks((prev) => prev.filter((task) => !deletedSet.has(task.nodeId)));
-        setAlerts((prev) => prev.filter((alert) => !deletedSet.has(alert.nodeId)));
-        return data;
+    const label = i18n.t("nodes.actions.deleteNodes");
+    let result: { deleted: number; notFoundIds: number[] };
+    if (token) {
+      try {
+        result = await apiClient.deleteNodes(token, normalized);
+      } catch (error) {
+        if (!current()) return { deleted: 0, notFoundIds: [] };
+        handleWriteApiError(label, error);
+        throw error;
       }
-      return { deleted: 0, notFoundIds: normalized };
+    } else {
+      ensureDemoWriteAllowed(label);
+      result = { deleted: normalized.length, notFoundIds: [] };
     }
-
-    const deletedSet = new Set(normalized);
+    if (!current()) return { deleted: 0, notFoundIds: [] };
+    const deletedSet = new Set(normalized.filter((id) => !result.notFoundIds.includes(id)));
     advanceNodeFences(nodeFencesRef.current, normalized);
     markInventoryMutated();
     markTasksMutated();
     setNodes((prev) => prev.filter((node) => !deletedSet.has(node.id)));
     setTasks((prev) => prev.filter((task) => !deletedSet.has(task.nodeId)));
     setAlerts((prev) => prev.filter((alert) => !deletedSet.has(alert.nodeId)));
-    return { deleted: normalized.length, notFoundIds: [] };
-  }, [exec, markInventoryMutated, markTasksMutated, setAlerts, setNodes, setTasks]);
+    return result;
+  }, [ensureDemoWriteAllowed, handleWriteApiError, markInventoryMutated, markTasksMutated, setAlerts, setNodes, setTasks, token]);
 
   // One reconciliation path for every connection-test trigger (row/card, editor, post-save, post-trust).
   // Results never patch health locally: the server persists the applied result and the shared

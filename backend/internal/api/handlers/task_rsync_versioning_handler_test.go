@@ -273,9 +273,10 @@ func TestTaskHandlerProjectsRsyncPreviewAndHandlesMissingNodeWithoutPanic(t *tes
 	service := &taskRsyncVersioningServiceStub{summaryResult: backupasset.RsyncVersioningSummary{
 		Mode: backupasset.PublicationLegacyMutable, State: backupasset.RsyncVersioningLegacy,
 		ReasonCode: backupasset.RsyncVersioningReasonLegacy, CapabilityRevision: 2, TaskRevision: "9007199254740995",
-		LocalVersioningSupported: false,
-		PreviewRecoveryPointID:   strings.Repeat("a", 32),
-		PreviewBrowseState:       "browsable",
+		LocalVersioningSupported:  false,
+		RemoteVersioningSupported: true,
+		PreviewRecoveryPointID:    strings.Repeat("a", 32),
+		PreviewBrowseState:        "browsable",
 	}}
 	handler := NewTaskHandler(db, nil).WithRsyncVersioningService(service).WithPreviewFeatureLive(func() (bool, error) { return true, nil })
 	router := withAdminRole(gin.New())
@@ -289,7 +290,8 @@ func TestTaskHandlerProjectsRsyncPreviewAndHandlesMissingNodeWithoutPanic(t *tes
 			t.Fatalf("path=%s status=%d body=%s", path, response.Code, response.Body.String())
 		}
 		if !strings.Contains(response.Body.String(), `"preview_browse_state":"browsable"`) ||
-			!strings.Contains(response.Body.String(), `"local_versioning_supported":false`) {
+			!strings.Contains(response.Body.String(), `"local_versioning_supported":false`) ||
+			!strings.Contains(response.Body.String(), `"remote_versioning_supported":true`) {
 			t.Fatalf("path=%s missing preview fields in body=%s", path, response.Body.String())
 		}
 	}

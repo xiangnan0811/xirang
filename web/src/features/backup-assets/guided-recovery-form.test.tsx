@@ -278,8 +278,9 @@ describe("GuidedRecoveryForm", () => {
 
   describe("for a recovery point without its source proof", () => {
     const serverMessage = "此备份缺少恢复所需的来源信息，无法执行引导恢复";
-    const proofMissing = (params: unknown = {}, status = 409) => HttpResponse.json(
-      { code: status, message: serverMessage, data: { reason: { code: "composed_source_namespace_missing", params } } },
+    const missingProofCodes = ["composed_source_namespace_missing", "rsync_source_namespace_missing"];
+    const proofMissing = (code: string, params: unknown = {}, status = 409) => HttpResponse.json(
+      { code: status, message: serverMessage, data: { reason: { code, params } } },
       { status },
     );
     const expectProofMissingAlert = async () => {
@@ -289,10 +290,10 @@ describe("GuidedRecoveryForm", () => {
       expect(alert).not.toHaveTextContent(serverMessage);
     };
 
-    it("names the missing proof when planning is refused, before any preflight, verification or Start", async () => {
+    it.each(missingProofCodes)("explains %s at planning before preflight, verification or Start", async (code) => {
       const user = userEvent.setup();
       const log: string[] = [];
-      serveWire(log, { create: () => proofMissing() });
+      serveWire(log, { create: () => proofMissing(code) });
       const { ensureStepUpProof, onRouteChange } = renderForm(log);
 
       await user.click(await readyToCheck());
@@ -304,9 +305,10 @@ describe("GuidedRecoveryForm", () => {
     });
 
     it.each([
-      ["with unexpected params", () => proofMissing({ point: "x" }), "backupAssets.guided.error.conflict"],
+      ["with unexpected params", () => proofMissing("composed_source_namespace_missing", { point: "x" }), "backupAssets.guided.error.conflict"],
+      ["with unexpected Rsync params", () => proofMissing("rsync_source_namespace_missing", { point: "x" }), "backupAssets.guided.error.conflict"],
       ["without the reason", () => failure(409), "backupAssets.guided.error.conflict"],
-      ["on a 503", () => proofMissing({}, 503), "backupAssets.guided.error.unavailable"],
+      ["on a 503", () => proofMissing("composed_source_namespace_missing", {}, 503), "backupAssets.guided.error.unavailable"],
     ])("keeps the generic message for a refusal %s", async (_label, create, key) => {
       const user = userEvent.setup();
       const log: string[] = [];
@@ -320,10 +322,10 @@ describe("GuidedRecoveryForm", () => {
       expect(screen.queryByText(serverMessage)).not.toBeInTheDocument();
     });
 
-    it("stops at a reused plan's preflight instead of planning again, while another conflict still replans once", async () => {
+    it.each(missingProofCodes)("stops at a reused plan's preflight on %s without replanning", async (code) => {
       const user = userEvent.setup();
       const log: string[] = [];
-      const preflights = [() => failure(503), () => proofMissing()];
+      const preflights = [() => failure(503), () => proofMissing(code)];
       serveWire(log, { preflight: () => preflights.shift()?.() ?? ok(rawPreflight()) });
       const { ensureStepUpProof, onRouteChange } = renderForm(log);
 

@@ -69,6 +69,7 @@ type RsyncTreeSSHTransport struct {
 	HostKeyMode    RsyncTreeHostKeyMode
 	KnownHostsFile string `json:"-"`
 	IdentityFile   string `json:"-"`
+	Pinned         bool
 }
 
 // RsyncTreeRemoteSource is constructed by the task-execution boundary from a
@@ -96,11 +97,13 @@ type RsyncTreeCommand struct {
 	Binary string   `json:"-"`
 	Args   []string `json:"-"`
 
-	localSource      string
-	localTarget      string
-	runtimeReadPaths []string
-	trustedSource    bool
-	trustedTarget    bool
+	localSource         string
+	localTarget         string
+	runtimeReadPaths    []string
+	trustedSource       bool
+	trustedTarget       bool
+	namespaceProofNonce string
+	proofOutput         func(io.Writer) io.Writer
 }
 
 // RsyncTreePublicationInput is process-local strategy input. It carries no
@@ -116,7 +119,10 @@ type RsyncTreePublicationInput struct {
 	ChildFenceDigest      string `json:"-"`
 	ManifestLimits        ManifestLimits
 	MaxCommandOutputBytes int64
-	DatabaseExport        *RsyncDatabaseExport `json:"-"`
+	DatabaseExport        *RsyncDatabaseExport        `json:"-"`
+	NamespaceProof        *RsyncTreeNamespaceProof    `json:"-"`
+	BeforeTransfer        func(context.Context) error `json:"-"`
+	BeforeCommit          func(context.Context) error `json:"-"`
 }
 
 // RsyncDatabaseExport streams a database artifact into the owned staging tree.
@@ -188,13 +194,14 @@ func (runner *localRsyncTreeProcessRunner) RunWithProgress(ctx context.Context, 
 	defer cancel()
 	limiter := &rsyncTreeOutputLimiter{maximum: maxOutputBytes, cancel: cancel}
 	process, cleanup, err := rsyncconfinement.NewCommand(runContext, rsyncconfinement.CommandRequest{
-		Binary:             command.Binary,
-		Args:               command.Args,
-		LocalSource:        command.localSource,
-		LocalTarget:        command.localTarget,
-		RuntimeReadPaths:   append([]string(nil), command.runtimeReadPaths...),
-		TrustedLocalSource: command.trustedSource,
-		TrustedLocalTarget: command.trustedTarget,
+		Binary:              command.Binary,
+		Args:                command.Args,
+		LocalSource:         command.localSource,
+		LocalTarget:         command.localTarget,
+		RuntimeReadPaths:    append([]string(nil), command.runtimeReadPaths...),
+		TrustedLocalSource:  command.trustedSource,
+		TrustedLocalTarget:  command.trustedTarget,
+		NamespaceProofNonce: command.namespaceProofNonce,
 	})
 	if err != nil {
 		return unknown, err
@@ -219,6 +226,9 @@ func (runner *localRsyncTreeProcessRunner) RunWithProgress(ctx context.Context, 
 		process.Stdout = limiter
 	}
 	process.Stderr = limiter
+	if command.proofOutput != nil {
+		process.Stderr = command.proofOutput(limiter)
+	}
 	err = process.Run()
 	if progressWriter != nil {
 		progressWriter.Flush()
@@ -587,7 +597,14 @@ func (source RsyncTreeCommandSource) operand() (string, *RsyncTreeRemoteSource, 
 	if parsedIP := net.ParseIP(host); parsedIP != nil && strings.Contains(host, ":") {
 		host = "[" + parsedIP.String() + "]"
 	}
-	return user + "@" + host + ":" + remotePath, source.Remote, nil
+	var escaped strings.Builder
+	for _, character := range remotePath {
+		if character == '\\' || character == '*' || character == '?' || character == '[' {
+			escaped.WriteByte('\\')
+		}
+		escaped.WriteRune(character)
+	}
+	return user + "@" + host + ":" + escaped.String(), source.Remote, nil
 }
 
 func (transport RsyncTreeSSHTransport) commandWithConfinement(disableUserConfig bool) (string, error) {
@@ -605,7 +622,11 @@ func (transport RsyncTreeSSHTransport) commandWithConfinement(disableUserConfig 
 	// UpdateHostKeys=no: even under strict checking OpenSSH may otherwise append
 	// server-announced keys after authentication; known_hosts is written only by
 	// Xirang's locked registration path.
-	arguments := append(transport.OpenSSHBase(disableUserConfig), "-o", "StrictHostKeyChecking="+hostKeyValue, "-o", "UpdateHostKeys=no", "-o", "UserKnownHostsFile="+knownHosts)
+	arguments := transport.OpenSSHBase(disableUserConfig)
+	if transport.Pinned {
+		arguments = append(arguments, "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes")
+	}
+	arguments = append(arguments, "-o", "StrictHostKeyChecking="+hostKeyValue, "-o", "UpdateHostKeys=no", "-o", "UserKnownHostsFile="+knownHosts)
 	if transport.IdentityFile != "" {
 		identityFile, err := normalizedRsyncTreeDirectory(transport.IdentityFile, false)
 		if err != nil {
@@ -804,6 +825,11 @@ func (strategy *rsyncTreePublicationStrategy) Prepare(ctx context.Context, reque
 	if err != nil {
 		return PreparedPublication{}, err
 	}
+	if input.NamespaceProof != nil {
+		if err := configureRsyncTreeProof(&command, input.Source, *input.NamespaceProof); err != nil {
+			return PreparedPublication{}, err
+		}
+	}
 	state := &rsyncTreePreparedPublication{input: input, command: command, parentBefore: parentBefore}
 	if input.DatabaseExport != nil {
 		export := *input.DatabaseExport
@@ -846,6 +872,11 @@ func (strategy *rsyncTreePublicationStrategy) Execute(ctx context.Context, prepa
 	if err != nil {
 		return ProviderExecutionResult{}, err
 	}
+	if state.input.BeforeTransfer != nil {
+		if err := state.input.BeforeTransfer(ctx); err != nil {
+			return ProviderExecutionResult{ExitCode: UnknownProviderExitCode, Completion: backupasset.CompletionOutcomeUnknown}, err
+		}
+	}
 	var result rsyncTreeProcessResult
 	if progressRunner, ok := strategy.runner.(rsyncTreeProgressProcessRunner); ok && progress.OnRsyncProgress != nil {
 		result, err = progressRunner.RunWithProgress(ctx, state.command, state.input.MaxCommandOutputBytes, progress.OnRsyncProgress)
@@ -867,6 +898,11 @@ func (strategy *rsyncTreePublicationStrategy) Execute(ctx context.Context, prepa
 	}
 	if attempt.PublicationMode == backupasset.PublicationVersionedHardlink {
 		if err := repairRsyncHardlinkPublication(ctx, attempt, state); err != nil {
+			return ProviderExecutionResult{ExitCode: 0, Completion: backupasset.CompletionKnownExitZero, EvidenceCode: backupasset.FailureManifestUnavailable}, err
+		}
+	}
+	if state.input.BeforeCommit != nil {
+		if err := state.input.BeforeCommit(ctx); err != nil {
 			return ProviderExecutionResult{ExitCode: 0, Completion: backupasset.CompletionKnownExitZero, EvidenceCode: backupasset.FailureManifestUnavailable}, err
 		}
 	}
