@@ -1,5 +1,6 @@
 import React, { useId } from "react";
 import { useTranslation } from "react-i18next";
+import { redisBackupError } from "@/lib/redis-backup-error";
 import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
@@ -79,6 +80,7 @@ const TaskCard = React.memo(function TaskCard({
 }: TaskCardProps) {
   const { t } = useTranslation();
   const headingId = useId();
+  const lastError = redisBackupError(task.lastError, t);
   const taskTitle = task.name || task.policyName;
   const status = getTaskStatusMeta(task.status);
   const primaryStatusLabel = task.status === "warning"
@@ -317,9 +319,9 @@ const TaskCard = React.memo(function TaskCard({
         </div>
       ) : null}
 
-      {task.lastError ? (
-        <p className="truncate text-xs text-destructive" title={task.lastError}>
-          {t("tasks.errorLabel", { error: task.lastError })}
+      {lastError ? (
+        <p className="truncate text-xs text-destructive" title={lastError}>
+          {t("tasks.errorLabel", { error: lastError })}
         </p>
       ) : null}
 

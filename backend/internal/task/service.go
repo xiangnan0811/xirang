@@ -420,6 +420,11 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 		if input.PolicyIDSet || input.PolicyID != nil {
 			candidate.PolicyID = input.PolicyID
 		}
+		// A manual relink cannot inherit the original policy's generated-task
+		// authority, even when the new policy also includes this node.
+		if fresh.Source == "policy" && (fresh.PolicyID == nil || candidate.PolicyID == nil || *candidate.PolicyID != *fresh.PolicyID) {
+			candidate.Source = "manual"
+		}
 		if candidate.PolicyID != nil && (fresh.PolicyID == nil || *candidate.PolicyID != *fresh.PolicyID) {
 			if err := validateNewTaskPolicyLink(ctx, txRepo, candidate.PolicyID); err != nil {
 				return err

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -115,6 +116,19 @@ type RsyncTreePublicationInput struct {
 	ChildFenceDigest      string `json:"-"`
 	ManifestLimits        ManifestLimits
 	MaxCommandOutputBytes int64
+	DatabaseExport        *RsyncDatabaseExport `json:"-"`
+}
+
+// RsyncDatabaseExport streams a database artifact into the owned staging tree.
+type RsyncDatabaseExport struct {
+	Filename string
+	Write    func(context.Context, io.Writer) error
+}
+
+type rsyncTreeDatabaseExportEvidence struct {
+	filename string
+	size     uint64
+	digest   string
 }
 
 type rsyncTreePreparedPublication struct {
@@ -122,6 +136,8 @@ type rsyncTreePreparedPublication struct {
 	command            RsyncTreeCommand
 	parentBefore       *rsyncTreeManifest
 	stagedBeforeRepair *rsyncTreeManifest
+	databaseExport     *RsyncDatabaseExport
+	exportEvidence     *rsyncTreeDatabaseExportEvidence
 }
 
 type rsyncTreeProcessResult struct {
@@ -789,6 +805,10 @@ func (strategy *rsyncTreePublicationStrategy) Prepare(ctx context.Context, reque
 		return PreparedPublication{}, err
 	}
 	state := &rsyncTreePreparedPublication{input: input, command: command, parentBefore: parentBefore}
+	if input.DatabaseExport != nil {
+		export := *input.DatabaseExport
+		state.databaseExport = &export
+	}
 	return PreparedPublication{Attempt: request.Attempt, RsyncTreeInput: &input, rsyncTree: state}, nil
 }
 func repairRsyncHardlinkPublication(ctx context.Context, attempt RsyncTreeAttemptV1, state *rsyncTreePreparedPublication) error {
@@ -837,6 +857,13 @@ func (strategy *rsyncTreePublicationStrategy) Execute(ctx context.Context, prepa
 	}
 	if result.ExitCode != 0 {
 		return ProviderExecutionResult{ExitCode: result.ExitCode, Completion: backupasset.CompletionKnownNonzero, EvidenceCode: backupasset.FailureProviderNonzeroExit}, nil
+	}
+	if state.databaseExport != nil {
+		evidence, err := writeRsyncTreeDatabaseExport(ctx, attempt, state.input.ManagedRoot, *state.databaseExport)
+		if err != nil {
+			return ProviderExecutionResult{ExitCode: 0, Completion: backupasset.CompletionKnownExitZero, EvidenceCode: backupasset.FailureManifestUnavailable}, err
+		}
+		state.exportEvidence = &evidence
 	}
 	if attempt.PublicationMode == backupasset.PublicationVersionedHardlink {
 		if err := repairRsyncHardlinkPublication(ctx, attempt, state); err != nil {
@@ -1113,7 +1140,9 @@ func (strategy *rsyncTreePublicationStrategy) prepared(prepared PreparedPublicat
 	if err != nil {
 		return RsyncTreeAttemptV1{}, nil, err
 	}
-	if !equalRsyncTreePublicationInput(*prepared.RsyncTreeInput, prepared.rsyncTree.input) {
+	if !equalRsyncTreePublicationInput(*prepared.RsyncTreeInput, prepared.rsyncTree.input) ||
+		(prepared.rsyncTree.databaseExport == nil) != (prepared.RsyncTreeInput.DatabaseExport == nil) ||
+		(prepared.rsyncTree.databaseExport != nil && (prepared.RsyncTreeInput.DatabaseExport != prepared.rsyncTree.input.DatabaseExport || prepared.RsyncTreeInput.DatabaseExport.Filename != prepared.rsyncTree.databaseExport.Filename)) {
 		return RsyncTreeAttemptV1{}, nil, fmt.Errorf("%w: managed Rsync prepared input drift", backupasset.ErrInvalidState)
 	}
 	return attempt, prepared.rsyncTree, nil
@@ -1146,6 +1175,11 @@ func (strategy *rsyncTreePublicationStrategy) commit(ctx context.Context, attemp
 	}
 	if closeErr != nil {
 		return RsyncTreeCommitV1{}, closeErr
+	}
+	if state.databaseExport != nil {
+		if state.exportEvidence == nil || !rsyncTreeManifestContainsExport(manifest, *state.exportEvidence) {
+			return RsyncTreeCommitV1{}, fmt.Errorf("%w: managed Rsync database export manifest mismatch", errRsyncManagedTreeUnsafe)
+		}
 	}
 	if attempt.PublicationMode == backupasset.PublicationVersionedFullCopy {
 		if err := validateRsyncTreeFullCopyFidelity(manifest); err != nil {
@@ -1212,6 +1246,13 @@ func cloneAndValidateRsyncTreePublicationInput(input RsyncTreePublicationInput) 
 	if _, err := normalizeRsyncManagedRoot(input.ManagedRoot); err != nil || !validRsyncTreeMarkerKey(input.MarkerKey) || !validRsyncTreeDigest(input.SourceFingerprint) ||
 		!validRsyncTreeDigest(input.ChildFenceDigest) || !validRsyncTreeManifestLimits(input.ManifestLimits) || input.ManifestLimits.MaxBytes > maxRsyncManagedTreeMetadataBytes || input.MaxCommandOutputBytes <= 0 {
 		return RsyncTreePublicationInput{}, fmt.Errorf("%w: invalid managed Rsync publication input", backupasset.ErrInvalidState)
+	}
+	if input.DatabaseExport != nil {
+		if !validRsyncDatabaseExportFilename(input.DatabaseExport.Filename) || input.DatabaseExport.Write == nil {
+			return RsyncTreePublicationInput{}, fmt.Errorf("%w: invalid managed Rsync database export", backupasset.ErrInvalidState)
+		}
+		export := *input.DatabaseExport
+		input.DatabaseExport = &export
 	}
 	if input.Source.Remote != nil {
 		remote := *input.Source.Remote

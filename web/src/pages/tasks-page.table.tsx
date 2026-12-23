@@ -1,5 +1,6 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
+import { redisBackupError } from "@/lib/redis-backup-error";
 import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
@@ -94,6 +95,7 @@ export const TasksTable = React.memo(function TasksTable({
           {visibleTasks.length ? (
             visibleTasks.map((task) => {
               const taskTitle = task.name || task.policyName;
+              const lastError = redisBackupError(task.lastError, t);
               const status = getTaskStatusMeta(task.status);
               const primaryStatusLabel = task.status === "warning"
                 ? t("tasks.statusCompletedWithWarnings")
@@ -233,12 +235,12 @@ export const TasksTable = React.memo(function TasksTable({
                         </Badge>
                       ) : null}
                     </div>
-                    {task.lastError ? (
+                    {lastError ? (
                       <p
                         className="mt-1 max-w-[220px] truncate text-xs text-destructive"
-                        title={task.lastError}
+                        title={lastError}
                       >
-                        {task.lastError}
+                        {lastError}
                       </p>
                     ) : null}
                   </td>

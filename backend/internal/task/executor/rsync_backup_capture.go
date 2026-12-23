@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -64,7 +65,19 @@ func PrepareRsyncBackupCapture(ctx context.Context, task model.Task, logf LogFun
 
 // PrepareRsyncBackupCaptureWithProgress runs PrepareRsyncBackupCapture while
 // also reporting safe byte-rate progress samples derived from received tree bytes.
-func PrepareRsyncBackupCaptureWithProgress(ctx context.Context, task model.Task, logf LogFunc, progressf ProgressFunc) (_ *RsyncBackupCapture, err error) {
+func PrepareRsyncBackupCaptureWithProgress(ctx context.Context, task model.Task, logf LogFunc, progressf ProgressFunc) (*RsyncBackupCapture, error) {
+	return PrepareRsyncBackupCaptureWithExport(ctx, task, logf, progressf, nil)
+}
+
+// RsyncExport describes an additional file owned by a single capture.
+type RsyncExport struct {
+	Filename string
+	Write    func(context.Context, io.Writer) error
+}
+
+// PrepareRsyncBackupCaptureWithExport adds an optional verified export to the
+// logical directory selected by the capture, without changing the live source.
+func PrepareRsyncBackupCaptureWithExport(ctx context.Context, task model.Task, logf LogFunc, progressf ProgressFunc, export *RsyncExport) (_ *RsyncBackupCapture, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -77,6 +90,14 @@ func PrepareRsyncBackupCaptureWithProgress(ctx context.Context, task model.Task,
 	layout, root, err := inferRsyncCaptureLayout(ctx, task, task.RsyncSource, RsyncCaptureSourceRole)
 	if err != nil {
 		return nil, err
+	}
+	if export != nil {
+		if layout == model.TaskRunCaptureLayoutSingleFile {
+			return nil, fmt.Errorf("rsync export requires a directory source")
+		}
+		if err := validateRsyncCaptureRoot(export.Filename); err != nil || export.Write == nil {
+			return nil, fmt.Errorf("invalid rsync export")
+		}
 	}
 	rules, err := parseRsyncExcludeRules(task.Policy)
 	if err != nil {
@@ -197,6 +218,15 @@ func PrepareRsyncBackupCaptureWithProgress(ctx context.Context, task model.Task,
 	if !hasRoot && layout != model.TaskRunCaptureLayoutSingleFile {
 		entries = append(entries, model.RsyncCaptureManifestEntry{Path: "", Kind: "directory"})
 	}
+	var exportSize int64
+	var exportHash string
+	if export != nil {
+		exportSize, exportHash, err = writeRsyncCaptureExport(ctx, tree, task.RsyncSource, layout, root, export)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, model.RsyncCaptureManifestEntry{Path: export.Filename, Kind: "file"})
+	}
 	// rsync treats one empty source directory and an absent unslashed target as
 	// a rename. Other directory-root transfers retain the source basename.
 	if layout == model.TaskRunCaptureLayoutDirectoryRoot && len(entries) == 1 &&
@@ -210,6 +240,12 @@ func PrepareRsyncBackupCaptureWithProgress(ctx context.Context, task model.Task,
 	}
 	if err := populateBackupCaptureTree(ctx, tree, task.RsyncSource, layout, root, entries); err != nil {
 		return nil, err
+	}
+	if export != nil {
+		entry := entries[len(entries)-1]
+		if entry.Size != exportSize || entry.SHA256 != exportHash {
+			return nil, fmt.Errorf("rsync export differs from captured stream")
+		}
 	}
 	manifest := model.RsyncCaptureManifest{Version: 1, Layout: layout, Root: root, Entries: entries}
 	// Directory-root and single-file transfers must not leave siblings outside
@@ -235,6 +271,85 @@ func PrepareRsyncBackupCaptureWithProgress(ctx context.Context, task model.Task,
 		return nil, fmt.Errorf("rsync capture evidence exceeds size limit")
 	}
 	return capture, nil
+}
+
+// writeRsyncCaptureExport creates the export exclusively inside the owned
+// logical root. Temporarily add owner write permission only when necessary and
+// restore the captured directory mode before producing the stream.
+func writeRsyncCaptureExport(ctx context.Context, tree, source, layout, root string, export *RsyncExport) (size int64, digest string, err error) {
+	logicalRoot := rsyncCaptureStagedPath(tree, source, layout, root, "")
+	relative, err := filepath.Rel(tree, logicalRoot)
+	if err != nil {
+		return 0, "", err
+	}
+	bounded, err := os.OpenRoot(tree)
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() { err = errors.Join(err, bounded.Close()) }()
+	directory, err := bounded.OpenFile(relative, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return 0, "", fmt.Errorf("open rsync export directory: %w", err)
+	}
+	defer func() { err = errors.Join(err, directory.Close()) }()
+	info, err := directory.Stat()
+	if err != nil {
+		return 0, "", err
+	}
+	if info.Mode().Perm()&0200 == 0 {
+		if err := directory.Chmod(info.Mode() | 0200); err != nil {
+			return 0, "", err
+		}
+	}
+	file, openErr := bounded.OpenFile(filepath.Join(relative, export.Filename), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
+	if info.Mode().Perm()&0200 == 0 {
+		openErr = errors.Join(openErr, directory.Chmod(info.Mode()))
+	}
+	if openErr != nil {
+		if file != nil {
+			openErr = errors.Join(openErr, file.Close())
+		}
+		return 0, "", fmt.Errorf("create rsync export: %w", openErr)
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	if err := file.Chmod(0600); err != nil {
+		return 0, "", err
+	}
+	writer := &rsyncExportWriter{ctx: ctx, file: file, hash: sha256.New()}
+	writeErr := export.Write(ctx, writer)
+	if err := errors.Join(writeErr, writer.err, ctx.Err()); err != nil {
+		return 0, "", fmt.Errorf("write rsync export: %w", err)
+	}
+	if writer.size == 0 {
+		return 0, "", fmt.Errorf("rsync export is empty")
+	}
+	return writer.size, hex.EncodeToString(writer.hash.Sum(nil)), nil
+}
+
+type rsyncExportWriter struct {
+	ctx  context.Context
+	file *os.File
+	hash hash.Hash
+	size int64
+	err  error
+}
+
+func (w *rsyncExportWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if err := w.ctx.Err(); err != nil {
+		w.err = err
+		return 0, err
+	}
+	n, err := w.file.Write(p)
+	_, _ = w.hash.Write(p[:n])
+	w.size += int64(n)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	w.err = err
+	return n, err
 }
 
 // Only an existing real directory can serve as basis; a missing target, a

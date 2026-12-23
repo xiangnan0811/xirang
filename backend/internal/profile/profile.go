@@ -8,12 +8,12 @@ import (
 
 // ProfileDefinition 定义了一个应用感知备份 profile 的完整信息。
 type ProfileDefinition struct {
-	ID              string        `json:"id"`
-	Name            string        `json:"name"`
-	Description     string        `json:"description"`
-	CredentialType  string        `json:"credential_type"` // 期望的 AppCredential.Type
-	IsDocker        bool          `json:"is_docker"`
-	ConfigSchema    []ConfigField `json:"config_schema"`
+	ID             string        `json:"id"`
+	Name           string        `json:"name"`
+	Description    string        `json:"description"`
+	CredentialType string        `json:"credential_type"` // 期望的 AppCredential.Type
+	IsDocker       bool          `json:"is_docker"`
+	ConfigSchema   []ConfigField `json:"config_schema"`
 	// 模板字段不暴露给 API（安全预防）
 	PreHookTemplate  string `json:"-"`
 	PostHookTemplate string `json:"-"`
@@ -46,83 +46,83 @@ var dockerConfigSchema = []ConfigField{
 // BuiltinProfiles 包含所有 8 个内置 profile（4 主机 + 4 容器化）。
 var BuiltinProfiles = []ProfileDefinition{
 	{
-		ID:             "mysql",
-		Name:           "MySQL 全量 Dump",
-		Description:    "mysqldump --single-transaction 导出所有数据库",
-		CredentialType: "mysql",
-		IsDocker:       false,
-		ConfigSchema:   hostConfigSchema,
-		PreHookTemplate: `mysqldump{{if .user}} -u {{.user}}{{end}}{{if .password}} -p'{{.password}}'{{end}}{{if .host}} -h {{.host}}{{end}}{{if .port}} -P {{.port}}{{end}} --all-databases --single-transaction --routines --triggers > /tmp/xirang-mysql-backup.sql`,
+		ID:               "mysql",
+		Name:             "MySQL 全量 Dump",
+		Description:      "mysqldump --single-transaction 导出所有数据库；启用内置前置钩子时自动包含已验证导出",
+		CredentialType:   "mysql",
+		IsDocker:         false,
+		ConfigSchema:     hostConfigSchema,
+		PreHookTemplate:  `mysqldump{{if .user}} -u {{.user}}{{end}}{{if .password}} -p'{{.password}}'{{end}}{{if .host}} -h {{.host}}{{end}}{{if .port}} -P {{.port}}{{end}} --all-databases --single-transaction --routines --triggers > /tmp/xirang-mysql-backup.sql`,
 		PostHookTemplate: `rm -f /tmp/xirang-mysql-backup.sql`,
 	},
 	{
-		ID:             "postgres",
-		Name:           "PostgreSQL 全量 Dump",
-		Description:    "pg_dumpall 导出所有数据库（su to postgres）",
-		CredentialType: "postgres",
-		IsDocker:       false,
-		ConfigSchema:   hostConfigSchema,
-		PreHookTemplate: `{{if .password}}PGPASSWORD='{{.password}}' {{end}}su - postgres -c 'pg_dumpall{{if .host}} -h {{.host}}{{end}}{{if .port}} -p {{.port}}{{end}}{{if .user}} -U {{.user}}{{end}} > /tmp/xirang-pg-backup.sql'`,
+		ID:               "postgres",
+		Name:             "PostgreSQL 全量 Dump",
+		Description:      "pg_dumpall 导出所有数据库（su to postgres）；启用内置前置钩子时自动包含已验证导出",
+		CredentialType:   "postgres",
+		IsDocker:         false,
+		ConfigSchema:     hostConfigSchema,
+		PreHookTemplate:  `{{if .password}}PGPASSWORD='{{.password}}' {{end}}su - postgres -c 'pg_dumpall{{if .host}} -h {{.host}}{{end}}{{if .port}} -p {{.port}}{{end}}{{if .user}} -U {{.user}}{{end}} > /tmp/xirang-pg-backup.sql'`,
 		PostHookTemplate: `rm -f /tmp/xirang-pg-backup.sql`,
 	},
 	{
-		ID:             "mongodb",
-		Name:           "MongoDB Dump",
-		Description:    "mongodump 导出所有集合",
-		CredentialType: "mongodb",
-		IsDocker:       false,
-		ConfigSchema:   hostConfigSchema,
-		PreHookTemplate: `mongodump{{if .host}} --host {{.host}}{{end}}{{if .port}} --port {{.port}}{{end}}{{if .user}} --username {{.user}}{{end}}{{if .password}} --password '{{.password}}'{{end}} --out /tmp/xirang-mongo-backup`,
+		ID:               "mongodb",
+		Name:             "MongoDB Dump",
+		Description:      "mongodump 导出所有集合；启用内置前置钩子时自动包含已验证导出",
+		CredentialType:   "mongodb",
+		IsDocker:         false,
+		ConfigSchema:     hostConfigSchema,
+		PreHookTemplate:  `mongodump{{if .host}} --host {{.host}}{{end}}{{if .port}} --port {{.port}}{{end}}{{if .user}} --username {{.user}}{{end}}{{if .password}} --password '{{.password}}'{{end}} --out /tmp/xirang-mongo-backup`,
 		PostHookTemplate: `rm -rf /tmp/xirang-mongo-backup`,
 	},
 	{
-		ID:             "redis",
-		Name:           "Redis RDB 快照",
-		Description:    "BGSAVE + 复制 RDB 文件",
-		CredentialType: "redis",
-		IsDocker:       false,
-		ConfigSchema:   hostConfigSchema,
-		PreHookTemplate: `redis-cli{{if .host}} -h {{.host}}{{end}}{{if .port}} -p {{.port}}{{end}}{{if .password}} -a '{{.password}}'{{end}} BGSAVE && sleep 2 && cp /var/lib/redis/dump.rdb /tmp/xirang-redis-backup.rdb`,
+		ID:               "redis",
+		Name:             "Redis RDB 快照",
+		Description:      "BGSAVE 导出本机默认路径的 RDB；启用内置前置钩子时自动包含已验证导出",
+		CredentialType:   "redis",
+		IsDocker:         false,
+		ConfigSchema:     hostConfigSchema,
+		PreHookTemplate:  `redis-cli{{if .host}} -h {{.host}}{{end}}{{if .port}} -p {{.port}}{{end}}{{if .password}} -a '{{.password}}'{{end}} BGSAVE && sleep 2 && cp /var/lib/redis/dump.rdb /tmp/xirang-redis-backup.rdb`,
 		PostHookTemplate: `rm -f /tmp/xirang-redis-backup.rdb`,
 	},
 	{
-		ID:             "docker-mysql",
-		Name:           "Docker MySQL Dump",
-		Description:    "docker exec mysqldump --single-transaction 导出所有数据库",
-		CredentialType: "docker-mysql",
-		IsDocker:       true,
-		ConfigSchema:   dockerConfigSchema,
-		PreHookTemplate: `docker inspect {{.container_name}} >/dev/null 2>&1 || { echo "容器 {{.container_name}} 不存在或未运行"; exit 1; } && docker exec {{.container_name}} mysqldump{{if .user}} -u {{.user}}{{end}}{{if .password}} -p'{{.password}}'{{end}} --all-databases --single-transaction --routines --triggers > /tmp/xirang-docker-mysql-backup.sql`,
+		ID:               "docker-mysql",
+		Name:             "Docker MySQL Dump",
+		Description:      "docker exec mysqldump --single-transaction 导出所有数据库；启用内置前置钩子时自动包含已验证导出",
+		CredentialType:   "docker-mysql",
+		IsDocker:         true,
+		ConfigSchema:     dockerConfigSchema,
+		PreHookTemplate:  `docker inspect {{.container_name}} >/dev/null 2>&1 || { echo "容器 {{.container_name}} 不存在或未运行"; exit 1; } && docker exec {{.container_name}} mysqldump{{if .user}} -u {{.user}}{{end}}{{if .password}} -p'{{.password}}'{{end}} --all-databases --single-transaction --routines --triggers > /tmp/xirang-docker-mysql-backup.sql`,
 		PostHookTemplate: `rm -f /tmp/xirang-docker-mysql-backup.sql`,
 	},
 	{
-		ID:             "docker-postgres",
-		Name:           "Docker PostgreSQL Dump",
-		Description:    "docker exec pg_dumpall 导出所有数据库",
-		CredentialType: "docker-postgres",
-		IsDocker:       true,
-		ConfigSchema:   dockerConfigSchema,
-		PreHookTemplate: `docker inspect {{.container_name}} >/dev/null 2>&1 || { echo "容器 {{.container_name}} 不存在或未运行"; exit 1; } && docker exec {{.container_name}} pg_dumpall{{if .user}} -U {{.user}}{{end}} > /tmp/xirang-docker-pg-backup.sql`,
+		ID:               "docker-postgres",
+		Name:             "Docker PostgreSQL Dump",
+		Description:      "docker exec pg_dumpall 导出所有数据库；启用内置前置钩子时自动包含已验证导出",
+		CredentialType:   "docker-postgres",
+		IsDocker:         true,
+		ConfigSchema:     dockerConfigSchema,
+		PreHookTemplate:  `docker inspect {{.container_name}} >/dev/null 2>&1 || { echo "容器 {{.container_name}} 不存在或未运行"; exit 1; } && docker exec {{.container_name}} pg_dumpall{{if .user}} -U {{.user}}{{end}} > /tmp/xirang-docker-pg-backup.sql`,
 		PostHookTemplate: `rm -f /tmp/xirang-docker-pg-backup.sql`,
 	},
 	{
-		ID:             "docker-mongodb",
-		Name:           "Docker MongoDB Dump",
-		Description:    "docker exec mongodump 导出所有集合",
-		CredentialType: "docker-mongodb",
-		IsDocker:       true,
-		ConfigSchema:   dockerConfigSchema,
-		PreHookTemplate: `docker inspect {{.container_name}} >/dev/null 2>&1 || { echo "容器 {{.container_name}} 不存在或未运行"; exit 1; } && docker exec {{.container_name}} mongodump{{if .user}} --username {{.user}}{{end}}{{if .password}} --password '{{.password}}'{{end}} --out /tmp/xirang-docker-mongo-backup`,
+		ID:               "docker-mongodb",
+		Name:             "Docker MongoDB Dump",
+		Description:      "docker exec mongodump 导出所有集合；启用内置前置钩子时自动包含已验证导出",
+		CredentialType:   "docker-mongodb",
+		IsDocker:         true,
+		ConfigSchema:     dockerConfigSchema,
+		PreHookTemplate:  `docker inspect {{.container_name}} >/dev/null 2>&1 || { echo "容器 {{.container_name}} 不存在或未运行"; exit 1; } && docker exec {{.container_name}} mongodump{{if .user}} --username {{.user}}{{end}}{{if .password}} --password '{{.password}}'{{end}} --out /tmp/xirang-docker-mongo-backup`,
 		PostHookTemplate: `rm -rf /tmp/xirang-docker-mongo-backup`,
 	},
 	{
-		ID:             "docker-redis",
-		Name:           "Docker Redis RDB 快照",
-		Description:    "docker exec redis-cli BGSAVE + docker cp RDB 文件",
-		CredentialType: "docker-redis",
-		IsDocker:       true,
-		ConfigSchema:   dockerConfigSchema,
-		PreHookTemplate: `docker inspect {{.container_name}} >/dev/null 2>&1 || { echo "容器 {{.container_name}} 不存在或未运行"; exit 1; } && docker exec {{.container_name}} redis-cli{{if .password}} -a '{{.password}}'{{end}} BGSAVE && sleep 2 && docker cp {{.container_name}}:/data/dump.rdb /tmp/xirang-docker-redis-backup.rdb`,
+		ID:               "docker-redis",
+		Name:             "Docker Redis RDB 快照",
+		Description:      "在容器内通过 BGSAVE 导出默认路径的 RDB；启用内置前置钩子时自动包含已验证导出",
+		CredentialType:   "docker-redis",
+		IsDocker:         true,
+		ConfigSchema:     dockerConfigSchema,
+		PreHookTemplate:  `docker inspect {{.container_name}} >/dev/null 2>&1 || { echo "容器 {{.container_name}} 不存在或未运行"; exit 1; } && docker exec {{.container_name}} redis-cli{{if .password}} -a '{{.password}}'{{end}} BGSAVE && sleep 2 && docker cp {{.container_name}}:/data/dump.rdb /tmp/xirang-docker-redis-backup.rdb`,
 		PostHookTemplate: `rm -f /tmp/xirang-docker-redis-backup.rdb`,
 	},
 }
@@ -142,8 +142,8 @@ func ListProfiles() []ProfileDefinition {
 	return BuiltinProfiles
 }
 
-// RenderHooks 根据 profile ID 和 credential config 渲染 pre-hook / post-hook。
-// config 应为已解密的 AppCredential.Config JSON map，包含 host/port/user/password/container_name 等键。
+// RenderHooks 保留旧版 pre-hook / post-hook 的字节内容，供识别历史配置使用。
+// 新的内置导出应使用 ExportScript；config 为已解密的凭据配置。
 func RenderHooks(profileID string, config map[string]interface{}) (preHook string, postHook string, err error) {
 	p, ok := GetProfile(profileID)
 	if !ok {

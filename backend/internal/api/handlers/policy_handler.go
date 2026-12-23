@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,6 +23,49 @@ import (
 )
 
 var errPolicyHasLinkedTasks = errors.New("存在关联任务，无法转换为模板")
+var errStaleProfileHook = errors.New("应用凭据或自动钩子已变化，请刷新策略后重试")
+
+// Only these optional arguments, in this order, were emitted by the old
+// host template. A database selector or another option is a custom command.
+var legacyMongoDump = regexp.MustCompile(`^mongodump( --host [^[:space:]]+)?( --port [^[:space:]]+)?( --username [^[:space:]]+)?( --password '[^']*')? --out /tmp/xirang-mongo-backup$`)
+
+// The editor may echo a historical command when changing the profile or
+// credential. Only remove exact matches against the previous locked binding.
+func normalizeProfileHookUpdate(tx *gorm.DB, current model.Policy, next *model.Policy) error {
+	if current.AppProfile == "" && next.AppProfile == "" {
+		return nil
+	}
+	if current.AppCredentialID != nil && current.AppProfile != "" && (current.PreHook != "" || current.PostHook != "") {
+		access, err := profile.ResolveAppProfileAccess(tx, *current.AppCredentialID)
+		if err != nil {
+			return errStaleProfileHook
+		}
+		pre, post, err := profile.RenderHooks(current.AppProfile, access.Config())
+		if err != nil {
+			return errStaleProfileHook
+		}
+		if next.PreHook == current.PreHook && current.PreHook == pre {
+			next.PreHook = ""
+		}
+		if next.PostHook == current.PostHook && current.PostHook == post {
+			next.PostHook = ""
+		}
+	}
+	// A stale tab can resubmit cleared commands after rotation. The historical
+	// MongoDB dump has no shell metacharacters, so ordinary hook validation
+	// alone cannot reject it. Never silently discard a possible custom edit.
+	if next.PreHook != current.PreHook && legacyMongoDump.MatchString(next.PreHook) {
+		return errStaleProfileHook
+	}
+	if next.PostHook != "" && next.PostHook != current.PostHook {
+		for _, builtin := range profile.BuiltinProfiles {
+			if next.PostHook == builtin.PostHookTemplate {
+				return errStaleProfileHook
+			}
+		}
+	}
+	return nil
+}
 
 func referenceWriteTransaction(db *gorm.DB, body func(*gorm.DB) error) error {
 	if db.Name() == "postgres" {
@@ -632,19 +676,6 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 			return
 		}
 	}
-	if req.PreHook != "" {
-		if err := policy.ValidateHookCommand(req.PreHook); err != nil {
-			respondBadRequest(c, err.Error())
-			return
-		}
-	}
-	if req.PostHook != "" {
-		if err := policy.ValidateHookCommand(req.PostHook); err != nil {
-			respondBadRequest(c, err.Error())
-			return
-		}
-	}
-
 	if req.MaxConcurrent == 0 {
 		req.MaxConcurrent = p.MaxConcurrent
 		if req.MaxConcurrent == 0 {
@@ -896,6 +927,16 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, p.ID).Error; err != nil {
 			return err
 		}
+		if err := normalizeProfileHookUpdate(tx, current, &p); err != nil {
+			return err
+		}
+		if canManageHooks {
+			for _, cmd := range []string{p.PreHook, p.PostHook} {
+				if err := policy.ValidateHookCommand(cmd); err != nil {
+					return err
+				}
+			}
+		}
 		previousEnabled = current.Enabled
 		if req.Enabled == nil {
 			p.Enabled = current.Enabled
@@ -968,7 +1009,7 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, errPolicyHasLinkedTasks) {
+		if errors.Is(err, errPolicyHasLinkedTasks) || errors.Is(err, errStaleProfileHook) {
 			respondConflict(c, err.Error())
 			return
 		}
