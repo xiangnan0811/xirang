@@ -39,6 +39,20 @@ describe("TaskRunDetail", () => {
     getTaskRunLogsMock.mockResolvedValue([]);
   });
 
+  it.each([
+    ["001", "Redis 备份账号权限不足", "CONFIG GET"],
+    ["002", "Redis 后台保存失败", "快照目录的写入权限"],
+    ["003", "无法确认原因", "Redis 日志"],
+  ])("shows the Redis backup outcome and next step for %s", async (code, outcome, advice) => {
+    const run: TaskRunRecord = { ...baseRun, triggerType: "manual", lastError: `[XR-REDIS-${code}] server diagnostic` };
+    getTaskRunMock.mockResolvedValue(run);
+    render(<MemoryRouter><TaskRunDetail run={run} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
+    const message = await screen.findByText(new RegExp(outcome));
+    expect(message).toHaveTextContent(advice);
+    expect(message).toHaveTextContent("本次备份未发布");
+    expect(message).not.toHaveTextContent(/磁盘已满|server diagnostic/);
+  });
+
   it("fetches full run detail and renders drill evidence from task-run detail API", async () => {
     const detailedRun: TaskRunRecord = {
       ...baseRun,

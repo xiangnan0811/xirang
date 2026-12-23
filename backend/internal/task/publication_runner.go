@@ -92,13 +92,13 @@ func (m *Manager) executeProvider(
 	logf executor.LogFunc,
 	progressf executor.ProgressFunc,
 ) (providerResult providerRunResult) {
-	return m.executeProviderWithCapture(ctx, taskEntity, runID, reason, chainRunID, beforeExecutor, logf, progressf, nil)
+	return m.executeProviderWithCapture(ctx, taskEntity, runID, reason, chainRunID, beforeExecutor, logf, progressf, nil, nil)
 }
 
 func (m *Manager) executeProviderWithCapture(
 	ctx context.Context, taskEntity model.Task, runID uint, reason, chainRunID string,
 	beforeExecutor func() error, logf executor.LogFunc, progressf executor.ProgressFunc,
-	capture *executor.RsyncBackupCapture,
+	capture *executor.RsyncBackupCapture, export *executor.RsyncExport,
 ) (providerResult providerRunResult) {
 	if m == nil || m.executorFactory == nil {
 		return providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: task executor factory unavailable", backupasset.ErrInvalidState), ExecutorNotInvoked: true}
@@ -183,6 +183,9 @@ func (m *Manager) executeProviderWithCapture(
 		return rejectPrecondition(providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: publication execution context unavailable", backupasset.ErrInvalidState), Managed: true})
 	}
 	if session.Mode() == publication.ModeCompatibility {
+		if export != nil && capture == nil {
+			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: errors.New("数据库备份缺少捕获副本"), Managed: true})
+		}
 		if composed {
 			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: backupasset.ErrCapabilityUnavailable, Managed: true})
 		}
@@ -259,6 +262,12 @@ func (m *Manager) executeProviderWithCapture(
 			if err := m.validateReservedRuntimeOperand(commandCtx, input.Source.LocalPath, "备份源路径"); err != nil {
 				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: err, Managed: true})
 			}
+		}
+		if export != nil {
+			if capture != nil || composed {
+				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: errors.New("数据库备份发布模式不匹配"), Managed: true})
+			}
+			input.DatabaseExport = &provider.RsyncDatabaseExport{Filename: export.Filename, Write: export.Write}
 		}
 		request.RsyncTreeInput = &input
 		recoveryPointID = rsyncAttempt.RecoveryPointID

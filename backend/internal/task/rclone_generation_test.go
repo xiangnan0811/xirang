@@ -289,6 +289,31 @@ func TestLegacyRclonePrepareNoStartPreservesVerifiedGeneration(t *testing.T) {
 }
 
 func TestLegacyRclonePreProviderFailuresPreserveVerifiedGeneration(t *testing.T) {
+	// A custom pre-hook explicitly replaces the built-in export. This lets
+	// Rclone establish a verified generation before either preflight fails.
+	withProfile := func(t *testing.T, db *gorm.DB, taskEntity model.Task) {
+		t.Helper()
+		if err := db.AutoMigrate(&model.AppCredential{}); err != nil {
+			t.Fatal(err)
+		}
+		credential := model.AppCredential{Name: "rclone-app-profile-credential", Type: "mysql", Config: `{"host":"127.0.0.1","user":"root"}`}
+		if err := db.Create(&credential).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Model(&model.Policy{}).Where("id = ?", *taskEntity.PolicyID).Updates(map[string]interface{}{
+			"app_profile": "mysql", "app_credential_id": credential.ID, "pre_hook": "echo custom",
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	customHook := func(manager *Manager) {
+		manager.hookRunFunc = func(_ context.Context, _ model.Task, command string) error {
+			if command != "echo custom" {
+				return errors.New("unexpected automatic database hook")
+			}
+			return nil
+		}
+	}
 	for _, testCase := range []struct {
 		name          string
 		before        func(t *testing.T, db *gorm.DB, taskEntity model.Task)
@@ -330,28 +355,8 @@ func TestLegacyRclonePreProviderFailuresPreserveVerifiedGeneration(t *testing.T)
 			wantStatus: model.TaskRunStatusFailed,
 		},
 		{
-			name: "app_profile_render",
-			before: func(t *testing.T, db *gorm.DB, taskEntity model.Task) {
-				t.Helper()
-				if err := db.AutoMigrate(&model.AppCredential{}); err != nil {
-					t.Fatalf("migrate application credential table: %v", err)
-				}
-				credential := model.AppCredential{
-					Name:   "rclone-app-profile-credential",
-					Type:   "mysql",
-					Config: `{"host":"127.0.0.1","user":"root"}`,
-				}
-				if err := db.Create(&credential).Error; err != nil {
-					t.Fatalf("create application credential: %v", err)
-				}
-				if err := db.Model(&model.Policy{}).Where("id = ?", *taskEntity.PolicyID).
-					Updates(map[string]interface{}{
-						"app_profile":       "mysql",
-						"app_credential_id": credential.ID,
-					}).Error; err != nil {
-					t.Fatalf("configure application profile: %v", err)
-				}
-			},
+			name:   "app_profile_render",
+			before: withProfile,
 			after: func(t *testing.T, db *gorm.DB, _ model.Task) {
 				t.Helper()
 				if err := db.Model(&model.AppCredential{}).Where("name = ?", "rclone-app-profile-credential").
@@ -359,12 +364,20 @@ func TestLegacyRclonePreProviderFailuresPreserveVerifiedGeneration(t *testing.T)
 					t.Fatalf("corrupt application profile credential: %v", err)
 				}
 			},
-			configureHook: func(manager *Manager) {
-				manager.hookRunFunc = func(context.Context, model.Task, string) error {
-					return nil
+			configureHook: customHook,
+			wantStatus:    model.TaskRunStatusFailed,
+		},
+		{
+			name:   "unsupported_builtin_export",
+			before: withProfile,
+			after: func(t *testing.T, db *gorm.DB, taskEntity model.Task) {
+				t.Helper()
+				if err := db.Model(&model.Policy{}).Where("id = ?", *taskEntity.PolicyID).Update("pre_hook", "").Error; err != nil {
+					t.Fatal(err)
 				}
 			},
-			wantStatus: model.TaskRunStatusFailed,
+			configureHook: customHook,
+			wantStatus:    model.TaskRunStatusFailed,
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -396,9 +409,25 @@ func TestLegacyRclonePreProviderFailuresPreserveVerifiedGeneration(t *testing.T)
 			if invocation.calls.Load() != 0 {
 				t.Fatalf("Rclone %s invoked executor %d time(s)", testCase.name, invocation.calls.Load())
 			}
+			if testCase.name == "unsupported_builtin_export" && !strings.Contains(secondRun.LastError, "Rsync") {
+				t.Fatalf("missing unsupported export diagnostic: %s", secondRun.LastError)
+			}
+			if testCase.name == "app_profile_render" && !strings.Contains(secondRun.LastError, "invalid app profile access") {
+				t.Fatalf("missing invalid credential diagnostic: %s", secondRun.LastError)
+			}
 			if secondRun.Status != testCase.wantStatus || secondRun.BackupGenerationState != model.TaskRunGenerationStateNoStart {
 				t.Fatalf("Rclone %s status=%q state=%q error=%q, want %q/no_start",
 					testCase.name, secondRun.Status, secondRun.BackupGenerationState, secondRun.LastError, testCase.wantStatus)
+			}
+			if testCase.name == "unsupported_builtin_export" {
+				// Hook changes affect restore provenance. Check both the mismatch
+				// fence and recovery of the original generation under its own policy.
+				if _, err := manager.loadRestoreTaskWithProvenance(context.Background(), taskEntity.ID); !errors.Is(err, ErrRestoreRequiresNewBackup) {
+					t.Fatalf("restore after hook change: %v, want ErrRestoreRequiresNewBackup", err)
+				}
+				if err := db.Model(&model.Policy{}).Where("id = ?", *taskEntity.PolicyID).Update("pre_hook", "echo custom").Error; err != nil {
+					t.Fatal(err)
+				}
 			}
 			loaded, err := manager.loadRestoreTaskWithProvenance(context.Background(), taskEntity.ID)
 			if err != nil {

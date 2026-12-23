@@ -441,27 +441,30 @@ Worker、沙箱或匹配运行证据不可用，以及增强处理失败时，Ca
 
 ## 应用感知备份
 
-应用感知备份会根据业务应用类型，在备份前自动执行数据库 dump，降低直接备份数据目录造成不一致的风险。
+在「凭据管理」建立应用凭据，在策略中选择内置模板、对应凭据和 SSH 节点。策略生成的 Rsync 目录任务会把本次数据库导出物放进备份的逻辑根目录并核验内容。无需把 `/tmp` 加入来源。仅复制运行中数据库的普通目录不能保证一致性。
 
-支持的 profile：
+**升级影响**　已有内置策略从下一次运行起自动生效，历史备份不会补写。备份可能更大、更慢，并包含数据库内容、角色或其他敏感信息。请按数据库数据的敏感程度保护仓库、恢复目录和读取权限。任务日志会提示本次导出文件名，查看隐藏文件时可见。
 
-| Profile | 部署类型 | Pre-hook 行为 | Post-hook 行为 |
-|---|---|---|---|
-| `mysql` | 主机 | `mysqldump --all-databases --single-transaction` | 清理临时文件 |
-| `postgres` | 主机 | `pg_dumpall` | 清理临时文件 |
-| `mongodb` | 主机 | `mongodump` | 清理临时文件 |
-| `redis` | 主机 | `BGSAVE` + 复制 RDB | 清理临时文件 |
-| `docker-mysql` | 容器 | `docker inspect` + `docker exec mysqldump` | 清理临时文件 |
-| `docker-postgres` | 容器 | `docker inspect` + `docker exec pg_dumpall` | 清理临时文件 |
-| `docker-mongodb` | 容器 | `docker inspect` + `docker exec mongodump` | 清理临时文件 |
-| `docker-redis` | 容器 | `docker inspect` + `BGSAVE` + `docker cp` | 清理临时文件 |
+| 主机模板 | Docker 模板 | 文件与恢复方法 |
+|---|---|---|
+| `mysql` | `docker-mysql` | `.xirang-<模板ID>.sql`，用 `mysql` 导入 `mysqldump --all-databases --single-transaction` 的输出 |
+| `postgres` | `docker-postgres` | `.xirang-<模板ID>.sql`，用 `psql` 导入 `pg_dumpall` 的集群逻辑导出，主机沿用 `postgres` 系统用户 |
+| `mongodb` | `docker-mongodb` | `.xirang-<模板ID>.archive`，用 `mongorestore --archive` 恢复集合及元数据 |
+| `redis` | `docker-redis` | `.xirang-<模板ID>.rdb`，在空实例启动前放到其 RDB 位置，避免已有 AOF 覆盖加载结果 |
 
-使用步骤：
+**Redis 升级影响**　主机和 Docker 内置模板都需要备份账号有 `INFO`、`CONFIG GET` 和 `BGSAVE` 权限。仅允许 `BGSAVE` 的旧账号在升级后会失败。息壤不会自动提权或使用旧快照。模板通过 `INFO` 确认实例及后台保存结果，通过 `CONFIG GET dir` 和 `CONFIG GET dbfilename` 核对路径，并检查快照文件已替换。只从节点本机回环地址或指定容器内读取原模板路径（主机 `/var/lib/redis/dump.rdb`，容器 `/data/dump.rdb`）。
 
-1. 在「凭据管理」创建应用凭据。
-2. 在策略编辑页选择应用类型和对应凭据。
-3. Xirang 会注入相应 pre-hook / post-hook。
-4. 触发一次备份任务，在任务日志中确认 dump 成功。
+任务失败时可在运行详情中查看原因。本次备份不会发布。
+
+- **备份账号权限不足**。Redis 明确拒绝了命令。请核对该账号对上述三项命令的访问权限。
+- **后台保存失败**。请先看 Redis 日志，再检查磁盘可用空间和 Redis 进程对快照目录的写入权限。仅凭保存失败无法判断磁盘是否已满。
+- **快照导出失败，无法确认原因**。请核对 Redis 日志和实例配置。并发保存、路径不匹配等情况也可能阻止导出。
+
+自定义前置钩子优先，任务日志会提示未自动导出数据库。自定义后置钩子仍在成功后执行。已移除的节点、单独手动绑定策略的任务、非 SSH 节点、单文件来源或来源中的同名文件无法安全纳入内置导出时，任务明确失败。版本化激活仍要求本地来源，不会为数据库模板开放远端激活。
+
+在任务编辑页手动改绑或解除策略会使原策略生成的任务转为手动任务，不继承自动导出授权。切换应用凭据时，策略编辑器保留的历史自动命令会按原凭据识别。若保存时提示自动钩子已变化，请刷新后核对自定义内容。
+
+任务成功证明本次内置导出物已进入备份并通过内容核验。建议在独立空环境实际导入并查询业务记录。目录与数据库没有统一的事务时间点，文件恢复本身不会自动导入数据库。
 
 管理员可在应用凭据清单点击引用数量（包括零）打开只读策略列表，按每页 20 条查看策略
 名称和 ID。点击策略链接会通过 `/app/policies?policyId=<策略ID>` 精确定位，不会自动

@@ -370,51 +370,29 @@ func (h *AppCredentialHandler) Update(c *gin.Context) {
 
 	db := h.db.WithContext(c.Request.Context())
 	var item model.AppCredential
-	if err := db.First(&item, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			respondNotFound(c, "凭据不存在")
-		} else {
-			respondInternalError(c, err)
-		}
-		return
-	}
-
-	setHasPassword(&item)
-	hadPassword := item.HasPassword
-
-	oldAccess, err := profile.ResolveAppProfileAccessFromRaw(item.Config)
-	if err != nil {
-		respondInternalError(c, err)
-		return
-	}
-	oldConfigMap := oldAccess.Config()
-
-	newCfg := buildConfigJSON(req)
-	newAccess, err := profile.ResolveAppProfileAccessFromRaw(newCfg)
-	if err != nil {
-		respondInternalError(c, err)
-		return
-	}
-	newConfigMap := newAccess.Config()
-	if req.Password == "" && hadPassword {
-		if pw, ok := oldAccess.Value("password"); ok {
-			newConfigMap["password"] = pw
-			b, _ := json.Marshal(newConfigMap)
-			newCfg = string(b)
-		}
-	}
-
-	item.Name = req.Name
-	item.Type = req.Type
-	item.Description = strings.TrimSpace(req.Description)
-	item.Config = newCfg
-
 	var refCount, composedCount int64
-	err = referenceWriteTransaction(db, func(tx *gorm.DB) error {
-		var locked model.AppCredential
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&locked, id).Error; err != nil {
+	err := referenceWriteTransaction(db, func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&item, id).Error; err != nil {
 			return err
 		}
+		// Password retention and historical hook matching must both use the
+		// version locked by this update, even during concurrent rotations.
+		oldAccess, err := profile.ResolveAppProfileAccessFromRaw(item.Config)
+		if err != nil {
+			return err
+		}
+		if req.Password == "" && oldAccess.HasPassword() {
+			value, _ := oldAccess.Value("password")
+			password, ok := value.(string)
+			if !ok {
+				return profile.ErrInvalidAppProfileAccess
+			}
+			req.Password = password
+		}
+		item.Name = req.Name
+		item.Type = req.Type
+		item.Description = strings.TrimSpace(req.Description)
+		item.Config = buildConfigJSON(req)
 		composedCount, err = countComposedCredentialReferences(tx, id)
 		if err != nil {
 			return err
@@ -426,13 +404,17 @@ func (h *AppCredentialHandler) Update(c *gin.Context) {
 			return err
 		}
 		// 清理旧版已持久化的自动生成 hook；当前版本在任务运行时即时渲染。
-		if err := cascadePolicyHooks(tx, id, oldConfigMap, newConfigMap); err != nil {
+		if err := cascadePolicyHooks(tx, id, oldAccess.Config()); err != nil {
 			return err
 		}
 		refCount, err = countCredentialReferences(tx, id)
 		return err
 	})
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			respondNotFound(c, "凭据不存在")
+			return
+		}
 		if errors.Is(err, errSourceCredentialTypeInUse) {
 			respondConflict(c, "该凭据被组合备份引用，不能更改为此类型")
 			return
@@ -440,7 +422,7 @@ func (h *AppCredentialHandler) Update(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	item.HasPassword = hadPassword || req.Password != ""
+	item.HasPassword = req.Password != ""
 	respondOK(c, sanitizeAppCredential(&item, refCount, composedCount))
 }
 
@@ -448,9 +430,9 @@ func (h *AppCredentialHandler) Update(c *gin.Context) {
 // 用旧 config 重新渲染 hook 并与当前存储的 hook 比对。若当前 hook 与旧渲染值一致（说明
 // 是历史版本自动持久化的 hook），则清空该字段，后续由任务运行时按最新凭据即时渲染；
 // 否则保留管理员手动编辑的内容。
-func cascadePolicyHooks(db *gorm.DB, credentialID uint, oldConfig, _ map[string]interface{}) error {
+func cascadePolicyHooks(db *gorm.DB, credentialID uint, oldConfig map[string]interface{}) error {
 	var policies []model.Policy
-	if err := db.Where("app_credential_id = ? AND app_profile != ''", credentialID).Find(&policies).Error; err != nil {
+	if err := db.Clauses(clause.Locking{Strength: "UPDATE"}).Where("app_credential_id = ? AND app_profile != ''", credentialID).Order("id").Find(&policies).Error; err != nil {
 		return err
 	}
 	for _, p := range policies {
@@ -459,17 +441,15 @@ func cascadePolicyHooks(db *gorm.DB, credentialID uint, oldConfig, _ map[string]
 		if err != nil {
 			continue // 渲染失败跳过，不阻塞 credential 更新
 		}
-		needsSave := false
+		updates := map[string]interface{}{}
 		if p.PreHook == oldPre {
-			p.PreHook = ""
-			needsSave = true
+			updates["pre_hook"] = ""
 		}
 		if p.PostHook == oldPost {
-			p.PostHook = ""
-			needsSave = true
+			updates["post_hook"] = ""
 		}
-		if needsSave {
-			if err := db.Save(&p).Error; err != nil {
+		if len(updates) != 0 {
+			if err := db.Model(&model.Policy{}).Where("id = ?", p.ID).Updates(updates).Error; err != nil {
 				return err
 			}
 		}

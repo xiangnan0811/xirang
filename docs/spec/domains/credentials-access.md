@@ -665,7 +665,7 @@ page/pageSize/total，不表示系统有效授权总数。时间范围按创建�
 
 ## 敏感存储与设置风险摘要
 
-`policies.pre_hook/post_hook` 含秘密，模型 hook 保存时加密、读取时解密。非管理员响应为空，非管理员非空输入 403，更新空/隐藏字段保留原 hook；管理员可按命令验证规则设置或清空。应用 profile 自动 hook 仅在执行时由加密 app credential 渲染，创建/更新只保存 profile 和 credential ID，不持久化生成的含密码命令。
+`policies.pre_hook/post_hook` 含秘密，模型 hook 保存时加密、读取时解密。非管理员响应为空，非管理员非空输入 403，更新空/隐藏字段保留原 hook；管理员可按命令验证规则设置或清空。内置应用导出仅在执行时从加密应用凭据生成，创建/更新只保存 profile 和 credential ID，不持久化生成的含密码命令。脚本通过 SSH 的标准输入交付，输出不得进入日志。旧钩子识别、节点授权与入备要求见[传统应用感知备份](task-execution-recovery.md#传统应用感知备份)。
 
 敏感 setting（如 `smtp.password`）注册 `Sensitive: true` 并加入 v1→v2 迁移 allowlist；Update/UpdateWithTx 入库前加密，空值可为空，在服务边界解密。GetEffective 数据库读取失败时保留已有过期缓存，不能用 env/default 覆盖缓存。迁移计数覆盖 policy、app credential、integration proxy 和全部现存敏感 setting。环境覆盖和当前实现例外见[环境变量](../../env-vars.md)。
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { redisBackupError } from "@/lib/redis-backup-error";
 import { ArrowRightLeft, Clock, GitBranch, History, Play, RotateCcw, Timer, ChevronLeft, ChevronRight, ShieldCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -256,7 +257,7 @@ function TaskRunHistoryContent({
                 {run.throughputMbps > 0 && <span>{t('taskRunHistory.speed', { value: run.throughputMbps.toFixed(1) })}</span>}
               </div>
               {run.lastError && (
-                <p className="mt-1 truncate text-xs text-destructive">{run.lastError}</p>
+                <p className="mt-1 truncate text-xs text-destructive">{redisBackupError(run.lastError, t)}</p>
               )}
             </button>
           );

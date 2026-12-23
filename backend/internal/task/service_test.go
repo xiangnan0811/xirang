@@ -781,6 +781,38 @@ func runTaskUpdateCorruptRetryCronProvenance(t *testing.T, db *gorm.DB) {
 	}
 }
 
+func TestTaskUpdateProfileRelink(t *testing.T) {
+	db := openManagerTestDB(t)
+	task := profileTaskFixture(t, db, model.Node{Host: "127.0.0.1", Username: "root", AuthType: "key"}, "mysql", `{"host":"127.0.0.1"}`, "", "")
+	other := model.Policy{Name: "other", SourcePath: task.RsyncSource, TargetPath: t.TempDir(), CronSpec: "0 4 * * *", AppProfile: "mysql", AppCredentialID: task.Policy.AppCredentialID}
+	if err := db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.PolicyNode{NodeID: task.NodeID, PolicyID: other.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	api := NewTaskApiService(gormrepo.NewTaskRepository(db), gormrepo.NewNodeRepository(db), gormrepo.NewPolicyRepository(db), nil)
+	for _, id := range []uint{*task.PolicyID, other.ID} {
+		updated, err := api.UpdateTask(context.Background(), task.ID, UpdateTaskInput{ExpectedRevision: TaskRevision(task), PolicyIDSet: true, PolicyID: &id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stored model.Task
+		if err := db.Preload("Node").Preload("Policy").First(&stored, updated.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		export, err := (&Manager{db: db}).prepareProfileExport(context.Background(), &stored)
+		if id == other.ID {
+			if stored.Source != "manual" || err == nil || export != nil {
+				t.Fatal("manual relink inherited automatic export authority")
+			}
+		} else if stored.Source != "policy" || err != nil || export == nil {
+			t.Fatalf("same policy lost automatic export: %v", err)
+		}
+		task = updated
+	}
+}
+
 func TestTaskTemplatePolicyAttachment(t *testing.T) {
 	db := openManagerTestDB(t)
 	node := model.Node{Name: "template-attachment-node", Host: "127.0.0.1", BackupDir: "template-node"}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { redisBackupError } from "@/lib/redis-backup-error";
 import { Link, useInRouterContext } from "react-router-dom";
 import { ArrowLeft, ArrowRightLeft, Clock, ExternalLink, FileText, GitBranch, Play, RotateCcw, ShieldCheck, Timer } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -242,7 +243,7 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
         {detailRun.lastError && (
           <div className="rounded border border-destructive/30 bg-destructive/5 p-2">
             <p className="text-xs font-medium text-destructive">{t('taskRunDetail.errorInfo')}</p>
-            <p className="mt-1 text-sm text-destructive/90 break-all">{detailRun.lastError}</p>
+            <p className="mt-1 text-sm text-destructive/90 break-all">{redisBackupError(detailRun.lastError, t)}</p>
           </div>
         )}
       </div>

@@ -19,7 +19,6 @@ import (
 	"xirang/backend/internal/cronutil"
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
-	"xirang/backend/internal/profile"
 	"xirang/backend/internal/secure"
 	"xirang/backend/internal/task/executor"
 	"xirang/backend/internal/task/verifier"
@@ -847,8 +846,9 @@ func (m *Manager) runTaskWithContext(
 		}
 	}
 
-	if err := m.renderPolicyProfileHooks(&taskEntity); err != nil {
-		errorMsg := sanitizeTaskLastError(fmt.Sprintf("渲染应用感知 hook 失败: %v", err))
+	export, err := m.prepareProfileExport(execCtx, &taskEntity)
+	if err != nil {
+		errorMsg := sanitizeTaskLastError(fmt.Sprintf("准备应用感知备份失败: %v", err))
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", errorMsg, taskEntity.Status)
 		failedAt := time.Now().UTC()
 		if terminalErr := m.failTaskExecutionBeforeExecutor(runCtx, taskID, runID,
@@ -861,6 +861,18 @@ func (m *Manager) runTaskWithContext(
 		taskEntity.LastError = errorMsg
 		runCompleted = true
 		return
+	}
+
+	// Generation admission reloads the persisted policy. Never resurrect an
+	// obsolete generated cleanup command after classifying this run's hooks.
+	postHook := ""
+	if taskEntity.Policy != nil {
+		postHook = taskEntity.Policy.PostHook
+		if export != nil {
+			m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "本次备份将纳入并核验数据库导出物 "+export.Filename, taskEntity.Status)
+		} else if taskEntity.Policy.AppProfile != "" {
+			m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", "自定义前置钩子覆盖内置导出，文件备份成功不证明数据库已入备", taskEntity.Status)
+		}
 	}
 
 	// Pre-hook 执行
@@ -951,9 +963,9 @@ func (m *Manager) runTaskWithContext(
 	captureError := ""
 	if captureAttempted {
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "开始生成 Rsync 备份捕获副本", taskEntity.Status)
-		backupCapture, err = executor.PrepareRsyncBackupCaptureWithProgress(execCtx, taskEntity, func(level, message string) {
+		backupCapture, err = executor.PrepareRsyncBackupCaptureWithExport(execCtx, taskEntity, func(level, message string) {
 			m.logDispatcher.Dispatch(taskID, runIDPtr, level, message, taskEntity.Status)
-		}, reportProgress)
+		}, reportProgress, export)
 		if backupCapture != nil {
 			defer func() {
 				if cleanupErr := backupCapture.Close(); cleanupErr != nil {
@@ -1005,6 +1017,27 @@ func (m *Manager) runTaskWithContext(
 			}
 			return
 		}
+	}
+	if export != nil && captureAttempted && captureError != "" {
+		message := "数据库导出物未能纳入备份，已停止传输。" + captureError
+		// These are allowlisted user messages. Never expose SSH diagnostics,
+		// server replies or capture paths alongside them.
+		for _, diagnostic := range []error{executor.ErrRedisDenied, executor.ErrRedisSaveFailed, executor.ErrRedisExport} {
+			if errors.Is(err, diagnostic) {
+				message = diagnostic.Error()
+				break
+			}
+		}
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", message, taskEntity.Status)
+		failedAt := time.Now().UTC()
+		if terminalErr := m.failTaskExecutionBeforeExecutor(runCtx, taskID, runID,
+			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
+			map[string]interface{}{"finished_at": &failedAt, "last_error": message}); terminalErr != nil {
+			logger.Module("task").Warn().Uint("task_run_id", runID).Err(terminalErr).Msg("profile capture failure persistence failed")
+			return
+		}
+		runCompleted = true
+		return
 	}
 	if mutableWriterAttempted && !captureAttempted && (execCtx.Err() != nil || runCtx.Err() != nil) {
 		if cancelErr := m.cancelTaskExecutionBeforeExecutor(
@@ -1062,11 +1095,26 @@ func (m *Manager) runTaskWithContext(
 	}
 	providerResult := m.executeProviderWithCapture(execCtx, taskEntity, runID, reason, chainRunID, armMutableGeneration, func(level, message string) {
 		m.logDispatcher.Dispatch(taskID, runIDPtr, level, message, string(StatusRunning))
-	}, reportProgress, backupCapture)
+	}, reportProgress, backupCapture, export)
 	exitCode, err := providerResult.ExitCode, providerResult.Err
 	suppressRetry := providerResult.SuppressRetry
+	// A database export is mandatory even with sampling disabled. Verify it
+	// before post-hooks, catalog notifications or a verified generation.
+	if export != nil && err == nil && exitCode == 0 {
+		if providerResult.WarningCode != "" || providerResult.Managed == captureAttempted {
+			err = errors.New("未能确认数据库导出物已发布")
+			suppressRetry = true
+		} else if captureAttempted {
+			if verifyErr := executor.VerifyRsyncCaptureManifestTarget(execCtx, taskEntity, captureManifest); verifyErr != nil {
+				err = fmt.Errorf("数据库备份目标校验失败: %w", verifyErr)
+			}
+		}
+	}
 	var remoteUnknownErr *executor.RemoteExecutionUnknownError
 	remoteExecutionUnknown := errors.As(err, &remoteUnknownErr)
+	if export != nil && remoteExecutionUnknown {
+		suppressRetry = true
+	}
 	// ExecutorNotInvoked and NoProcessStartError are explicit pre-start
 	// evidence. They are the only outcomes allowed to clear the pre-provider
 	// generation hold, even when another result flag suppresses retries.
@@ -1081,7 +1129,7 @@ func (m *Manager) runTaskWithContext(
 	// task's own cancellation or deadline. Keep that terminal status while
 	// suppressing retries for the uncertain remote cleanup.
 	composedUnknown := taskEntity.ExecutorType == "composed" && remoteExecutionUnknown
-	interruptionAllowed := !suppressRetry || (composedUnknown &&
+	interruptionAllowed := !suppressRetry || ((composedUnknown || export != nil) &&
 		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || context.Cause(execCtx) != nil))
 	wasTimeout := interruptionAllowed && (errors.Is(err, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded))
 	if wasTimeout {
@@ -1128,14 +1176,14 @@ func (m *Manager) runTaskWithContext(
 	}
 	if err == nil && exitCode == 0 {
 		// Post-hook 执行
-		if taskEntity.Policy != nil && taskEntity.Policy.PostHook != "" {
+		if taskEntity.Policy != nil && postHook != "" {
 			hookTimeout := time.Duration(taskEntity.Policy.HookTimeoutSeconds) * time.Second
 			if hookTimeout <= 0 {
 				hookTimeout = 5 * time.Minute
 			}
 			hookCtx, hookCancel := context.WithTimeout(execCtx, hookTimeout)
 			m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "执行 post-hook", taskEntity.Status)
-			hookErr := m.hookRunFunc(hookCtx, taskEntity, taskEntity.Policy.PostHook)
+			hookErr := m.hookRunFunc(hookCtx, taskEntity, postHook)
 			hookCancel()
 			if hookErr != nil {
 				m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", sanitizeTaskLastError("post-hook 失败（不影响备份结果）: "+hookErr.Error()), taskEntity.Status)
@@ -1190,7 +1238,9 @@ func (m *Manager) runTaskWithContext(
 		}
 
 		verifyStatus := "none"
-		if captureManifest != "" {
+		if export != nil {
+			verifyStatus = "passed"
+		} else if captureManifest != "" {
 			if verifyErr := executor.VerifyRsyncCaptureManifestTarget(execCtx, taskEntity, captureManifest); verifyErr != nil {
 				verifyMessage := sanitizeTaskLastError("Rsync 捕获目标校验失败: " + verifyErr.Error())
 				warningStatus := StatusWarning
@@ -1951,30 +2001,6 @@ func (m *Manager) withTaskCredentialAuditContext(ctx context.Context, taskEntity
 		PolicyID:  taskEntity.PolicyID,
 		Metadata:  baseMetadata,
 	})
-}
-
-func (m *Manager) renderPolicyProfileHooks(taskEntity *model.Task) error {
-	if taskEntity.Policy == nil || strings.TrimSpace(taskEntity.Policy.AppProfile) == "" {
-		return nil
-	}
-	if taskEntity.Policy.AppCredentialID == nil || *taskEntity.Policy.AppCredentialID == 0 {
-		return fmt.Errorf("应用感知备份缺少凭据")
-	}
-	access, err := profile.ResolveAppProfileAccess(m.db, *taskEntity.Policy.AppCredentialID)
-	if err != nil {
-		return err
-	}
-	renderedPreHook, renderedPostHook, err := profile.RenderHooks(taskEntity.Policy.AppProfile, access.Config())
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(taskEntity.Policy.PreHook) == "" {
-		taskEntity.Policy.PreHook = renderedPreHook
-	}
-	if strings.TrimSpace(taskEntity.Policy.PostHook) == "" {
-		taskEntity.Policy.PostHook = renderedPostHook
-	}
-	return nil
 }
 
 func (m *Manager) updateStatus(taskEntity *model.Task, to TaskStatus, updates map[string]interface{}) error {
