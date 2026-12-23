@@ -20,6 +20,19 @@ import (
 	gormrepo "xirang/backend/internal/repository/gorm"
 )
 
+func migrateNodeDeletionDependencies(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	if err := db.AutoMigrate(
+		&model.PolicyNode{}, &model.TaskRun{}, &model.RestoreDrillEvidence{},
+		&model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{},
+		&model.RecoveryPointLease{}, &model.RecoveryPointLifecycleAttempt{},
+		&model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryPreflight{},
+		&model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryNodeLease{},
+	); err != nil {
+		t.Fatalf("migrate node deletion dependencies: %v", err)
+	}
+}
+
 // Exercise the real compensation journal while its parent locks are still held
 // by the surrounding transaction. The delete must observe the restored child.
 func TestConfigImportRestoredReferencesAgainstDeletion(t *testing.T) {
@@ -34,6 +47,7 @@ func TestConfigImportRestoredReferencesAgainstDeletion(t *testing.T) {
 					holderDB, deleteDB = openConfigHandlerTestDBPairForEngine(t, engine)
 				}
 				migrateConfigAssetGraphDB(t, holderDB)
+				migrateNodeDeletionDependencies(t, holderDB)
 				if err := holderDB.AutoMigrate(&model.AppCredential{}, &model.Alert{}); err != nil {
 					t.Fatal(err)
 				}
@@ -187,7 +201,11 @@ func TestConfigImportRestoredReferencesAgainstDeletion(t *testing.T) {
 				var response *httptest.ResponseRecorder
 				if engine == "sqlite" {
 					busy := request(deleteDB)
-					if busy.Code != http.StatusInternalServerError {
+					want := http.StatusInternalServerError
+					if strings.HasPrefix(kind, "node-") || strings.HasPrefix(kind, "drill-") {
+						want = http.StatusConflict
+					}
+					if busy.Code != want {
 						t.Fatalf("delete while SQLite writer held: status=%d body=%s", busy.Code, busy.Body.String())
 					}
 					if err := holder.Commit().Error; err != nil {
@@ -415,6 +433,7 @@ func TestNodeDeletionAllowsDisabledDrillTarget(t *testing.T) {
 				setConfigHandlerTestEncryption(t)
 				db, _ := openConfigHandlerTestDBPairForEngine(t, engine)
 				migrateConfigAssetGraphDB(t, db)
+				migrateNodeDeletionDependencies(t, db)
 				if err := db.AutoMigrate(&model.Alert{}); err != nil {
 					t.Fatal(err)
 				}
@@ -473,6 +492,7 @@ func TestNodeDeletionTaskLockDoesNotDeadlockRetry(t *testing.T) {
 					holderDB, deleteDB = openConfigHandlerTestDBPairForEngine(t, engine)
 				}
 				migrateP1ConfigImport(t, holderDB)
+				migrateNodeDeletionDependencies(t, holderDB)
 				if err := holderDB.AutoMigrate(&model.Alert{}); err != nil {
 					t.Fatal(err)
 				}

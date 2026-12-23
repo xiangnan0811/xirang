@@ -1124,9 +1124,9 @@ func (source *statefulRecoveryEligibilitySource) ObserveRecoveryEligibilitySourc
 		canonicalPath: source.canonicalPath, observationRevision: "source-observation-v1",
 		observedAt: time.Date(2026, 8, 15, 8, 0, 0, 0, time.UTC),
 	}
-	if isComposedRecoverySource(source.namespaceCaptured) {
+	if usesCapturedNamespace(source.namespaceCaptured) {
 		proof = &recoverySourceNamespaceProof{
-			composedSource: true, pointRevision: source.namespaceCaptured.pointRevision,
+			composedSource: source.namespaceCaptured.composedSource, pointRevision: source.namespaceCaptured.pointRevision,
 			producingTaskRunID:        source.namespaceCaptured.producingTaskRunID,
 			namespaceDigest:           source.namespaceCaptured.namespaceDigest,
 			producingTaskID:           source.namespaceCaptured.producingTaskID,
@@ -1144,6 +1144,7 @@ func (source *statefulRecoveryEligibilitySource) ObserveRecoveryEligibilitySourc
 		request: recoverySourceNamespaceRequest{
 			sourceRef: ref, producingTaskID: source.namespaceCaptured.producingTaskID,
 			composedSource:            source.namespaceCaptured.composedSource,
+			offlineRsync:              source.namespaceCaptured.offlineRsync,
 			repositoryBindingRevision: observed.RepositoryBindingRevision,
 			provenanceRevision:        observed.ProvenanceRevision,
 		},

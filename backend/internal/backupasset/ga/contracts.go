@@ -70,6 +70,7 @@ type InventoryFacts struct {
 }
 
 type TaskFact struct {
+	Archived     bool
 	TaskID       uint
 	ExecutorType string
 	IdentityKey  string

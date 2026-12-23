@@ -13,7 +13,10 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/secure"
+	"xirang/backend/internal/task"
 
 	"gorm.io/gorm"
 )
@@ -63,6 +66,42 @@ func TestPrepareManagedRsyncCreatesVersionedAttemptAndChildLease(t *testing.T) {
 	}
 	if len(leases) != 1 || leases[0].HolderType != string(backupasset.LeaseHolderPointPublication) {
 		t.Fatalf("managed Rsync child leases=%+v", leases)
+	}
+}
+
+func TestManagedRsyncNamespaceSealedOnceAgainstChildFence(t *testing.T) {
+	fixture := newRsyncPublicationFixture(t)
+	ctx := context.Background()
+	session, err := fixture.service.Prepare(ctx, fixture.run())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = session.Abandon(backupasset.ErrPublicationSessionAbandoned) }()
+	execution := session.(*rsyncPublicationExecution)
+	if err := execution.RecordRsyncNamespace(ctx, backupsource.NamespaceEvidence{Operands: []backupsource.NamespaceOperand{}}); err == nil {
+		t.Fatal("empty ordinary namespace accepted")
+	}
+	evidence := backupsource.NamespaceEvidence{Operands: []backupsource.NamespaceOperand{{Kind: backupsource.KindFiles, Path: "/source", FilesystemIDs: []uint64{11}}}}
+	if err := execution.RecordRsyncNamespace(ctx, evidence); err != nil {
+		t.Fatal(err)
+	}
+	evidence.Operands[0].Path = "/replacement"
+	if err := execution.RecordRsyncNamespace(ctx, evidence); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("replaced evidence: %v", err)
+	}
+	var point model.RecoveryPoint
+	if err := fixture.db.First(&point, "id = ?", execution.attempt.RecoveryPointID).Error; err != nil || point.EncryptedRsyncNamespace == nil || !secure.IsEncrypted(*point.EncryptedRsyncNamespace) {
+		t.Fatalf("no sealed source proof: %v", err)
+	}
+	plain, err := secure.DecryptString(*point.EncryptedRsyncNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := backupsource.DecodeNamespaceEnvelope(plain)
+	if err != nil || envelope.RecoveryPointID != point.ID || envelope.TaskRunID != fixture.taskRun.ID ||
+		envelope.FenceDigest != rsyncChildFenceDigest(execution.markerKey, execution.childFence) ||
+		len(envelope.Evidence.Operands) != 1 || envelope.Evidence.Operands[0].Path != "/source" {
+		t.Fatalf("incorrect capture binding: %v", err)
 	}
 }
 
@@ -359,7 +398,7 @@ func TestPrepareManagedHardlinkRsyncLeasesExactCommittedParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if attempt.PublicationMode != backupasset.PublicationVersionedHardlink || attempt.ParentRecoveryPointID != parentID ||
-		attempt.ParentCommitDigest != strings.Repeat("a", 64) || attempt.ParentManifestDigest != strings.Repeat("d", 64) {
+		attempt.ParentCommitDigest != strings.Repeat("b", 64) || attempt.ParentManifestDigest != strings.Repeat("d", 64) {
 		t.Fatalf("managed Rsync hardlink attempt=%+v", attempt)
 	}
 	state, ok := execution.(*rsyncPublicationExecution)
@@ -744,6 +783,14 @@ func TestListCandidatesIncludesExpiredManagedRsyncPreparingPoint(t *testing.T) {
 }
 
 func TestProcessPointReconcilesExactManagedRsyncFinalCommitIntoVerifying(t *testing.T) {
+	testRsyncPreparingReconciliation(t, false)
+}
+
+func TestProcessPointReconcilesArchivedPreparingRsync(t *testing.T) {
+	testRsyncPreparingReconciliation(t, true)
+}
+
+func testRsyncPreparingReconciliation(t *testing.T, archive bool) {
 	fixture := newRsyncPublicationFixture(t)
 	execution, err := fixture.service.Prepare(context.Background(), fixture.run())
 	if err != nil {
@@ -787,6 +834,11 @@ func TestProcessPointReconcilesExactManagedRsyncFinalCommitIntoVerifying(t *test
 		t.Fatal(err)
 	}
 
+	if archive {
+		if _, err := task.NewArchiveService(task.ArchiveDependencies{DB: fixture.db}).Archive(context.Background(), fixture.task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	outcome, err := fixture.service.ProcessPoint(context.Background(), state.attempt.RecoveryPointID)
 	if err != nil {
 		t.Fatal(err)
@@ -884,6 +936,42 @@ func TestManagedRsyncPublicationPhysicalAvailability(t *testing.T) {
 		t.Skip("managed Rsync publication requires Linux tree primitives")
 	}
 	ctx := context.Background()
+
+	for _, drift := range []bool{false, true} {
+		name := "archived_before_verification"
+		if drift {
+			name = "archived_with_replaced_link"
+		}
+		t.Run(name, func(t *testing.T) {
+			fixture, _, pointID := prepareRealRsyncAvailabilityFixture(t)
+			if _, err := task.NewArchiveService(task.ArchiveDependencies{DB: fixture.db}).Archive(ctx, fixture.task.ID); err != nil {
+				t.Fatal(err)
+			}
+			if drift {
+				if err := fixture.db.Model(&model.TaskRepositoryLink{}).Where("id = ?", fixture.link.ID).Update("node_id_snapshot", fixture.task.NodeID+1).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			outcome, err := fixture.service.ProcessPoint(ctx, pointID)
+			if drift {
+				if !errors.Is(err, backupasset.ErrConflict) {
+					t.Fatalf("archived link drift accepted: %v", err)
+				}
+				requireNoActiveRsyncPublicationManifest(t, fixture, pointID)
+				return
+			}
+			if err != nil || outcome.State != backupasset.RecoveryPointCommitted {
+				t.Fatalf("settle archived transfer: %+v %v", outcome, err)
+			}
+			point := requireManagedRsyncAvailability(t, fixture, pointID, backupasset.RecoveryPointCommitted, backupasset.PhysicalOnline)
+			if _, err := loadManagedRsyncPointRuntimeForSource(ctx, fixture.db, point, repositorySourceReadSnapshot); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fixture.service.loadExactManagedRsyncPublicationRuntime(ctx, fixture.task.ID); !errors.Is(err, backupasset.ErrNotFound) {
+				t.Fatalf("archive reopened publication: %v", err)
+			}
+		})
+	}
 
 	t.Run("complete_manifest", func(t *testing.T) {
 		fixture, _, pointID := prepareRealRsyncAvailabilityFixture(t)

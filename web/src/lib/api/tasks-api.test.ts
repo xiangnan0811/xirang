@@ -1146,6 +1146,7 @@ describe("task mapping and batch trigger contract", () => {
             task_revision: "100",
             seed_full_copy_required: false,
             local_versioning_supported: true,
+            remote_versioning_supported: false,
             preview_recovery_point_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             preview_browse_state: "browsable",
           },
@@ -1159,6 +1160,7 @@ describe("task mapping and batch trigger contract", () => {
           name: "rsync-unknown-browse",
           status: "success",
           node_id: 1,
+          node: { id: 1, host: "backup.example.com" },
           executor_type: "rsync",
           rsync_publication: {
             mode: "legacy_mutable",
@@ -1168,6 +1170,7 @@ describe("task mapping and batch trigger contract", () => {
             task_revision: "101",
             seed_full_copy_required: false,
             local_versioning_supported: false,
+            remote_versioning_supported: true,
             preview_recovery_point_id: "not-a-valid-32-hex-id",
             preview_browse_state: "browsable",
           },
@@ -1190,6 +1193,7 @@ describe("task mapping and batch trigger contract", () => {
             task_revision: "102",
             seed_full_copy_required: false,
             local_versioning_supported: true,
+            remote_versioning_supported: "true",
             preview_recovery_point_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             preview_browse_state: "corrupted_unknown",
           },
@@ -1205,16 +1209,20 @@ describe("task mapping and batch trigger contract", () => {
       taskRevision: "100",
       seedFullCopyRequired: false,
       localVersioningSupported: true,
+      remoteVersioningSupported: false,
       previewRecoveryPointId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       previewBrowseState: "browsable",
     });
 
     const second = await api.getTask("token", 202);
     expect(second.rsyncPublication?.localVersioningSupported).toBe(false);
+    expect(second.isRemoteNode).toBe(true);
+    expect(second.rsyncPublication?.remoteVersioningSupported).toBe(true);
     expect(second.rsyncPublication?.previewRecoveryPointId).toBeUndefined();
     expect(second.rsyncPublication?.previewBrowseState).toBeUndefined();
 
     const third = await api.getTask("token", 205);
+    expect(third.rsyncPublication?.remoteVersioningSupported).toBeUndefined();
     expect(third.rsyncPublication?.previewRecoveryPointId).toBeUndefined();
     expect(third.rsyncPublication?.previewBrowseState).toBeUndefined();
   });

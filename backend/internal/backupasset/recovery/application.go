@@ -21,6 +21,9 @@ var ErrGuidedScanFailed = errors.New("guided recovery scan failed")
 // ErrComposedSourceNamespaceMissing indicates that a committed composed point lacks its source namespace proof.
 var ErrComposedSourceNamespaceMissing = errors.New("composed source namespace missing")
 
+// ErrRsyncSourceNamespaceMissing indicates that an ordinary point lacks its source namespace proof.
+var ErrRsyncSourceNamespaceMissing = errors.New("rsync source namespace missing")
+
 // RecoveryApplicationMaterializer is the private authority boundary that turns
 // public intent into already-frozen Task 2/3 products. Its production
 // implementation must own source freezing, target observation/enumeration,
@@ -56,9 +59,11 @@ type RecoveryPlanSecurityRequest struct {
 	MaxItems    int            `json:"-"`
 	MaxBytes    int64          `json:"-"`
 	// RequestMissingScans is set only during plan creation, after selection freezing.
-	RequestMissingScans           bool   `json:"-"`
-	GuidedScanOwnerKey            string `json:"-"`
-	RequireComposedNamespaceProof bool   `json:"-"`
+	RequestMissingScans           bool       `json:"-"`
+	GuidedScanOwnerKey            string     `json:"-"`
+	RequireComposedNamespaceProof bool       `json:"-"`
+	TargetMode                    TargetMode `json:"-"`
+	TargetNodeID                  uint       `json:"-"`
 }
 
 func (RecoveryPlanSecurityRequest) String() string   { return "[recovery security request]" }
@@ -271,6 +276,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 		MaxItems: materializer.policy.MaxSelectionItems, MaxBytes: materializer.policy.MaxLogicalBytes,
 		RequestMissingScans: true, GuidedScanOwnerKey: guidedScanOwnerKey,
 		RequireComposedNamespaceProof: intent.Endpoint == GuidedPlanEndpoint,
+		TargetMode:                    intent.TargetMode, TargetNodeID: intent.TargetNodeID,
 	})
 	if err != nil {
 		return CreatePlanRequest{}, err
@@ -480,6 +486,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializePreflight(
 		RequesterID: request.RequesterID, Selection: plan.Selection,
 		MaxItems: materializer.policy.MaxSelectionItems, MaxBytes: materializer.policy.MaxLogicalBytes,
 		RequireComposedNamespaceProof: plan.Endpoint == GuidedPlanEndpoint,
+		TargetMode:                    plan.Target.Mode, TargetNodeID: plan.Target.NodeID,
 	})
 	if err != nil {
 		return PreflightPersistenceRequest{}, preflightBudgetError(parentCtx, observeCtx, "plan_security", diagnosePreflightFailure(observeCtx, "plan_security", "", err, err))

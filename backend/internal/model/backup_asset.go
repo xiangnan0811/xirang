@@ -86,6 +86,7 @@ type RecoveryPoint struct {
 	LineageJSON               string     `gorm:"type:text;not null;default:'{}'" json:"-"`
 	EncryptedProviderLocator  string     `gorm:"type:text;not null;default:''" json:"-"`
 	EncryptedSourceNamespace  string     `gorm:"type:text;not null;default:''" json:"-"`
+	EncryptedRsyncNamespace   *string    `gorm:"type:text" json:"-"`
 	EncryptedRollbackLocator  string     `gorm:"type:text;not null;default:''" json:"-"`
 	Semantics                 string     `gorm:"size:32;not null" json:"semantics"`
 	State                     string     `gorm:"size:32;not null" json:"state"`

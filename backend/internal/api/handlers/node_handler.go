@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 	"xirang/backend/internal/apperr"
 	"xirang/backend/internal/credentialaudit"
@@ -291,6 +292,51 @@ func handleNodeServiceError(c *gin.Context, err error, backupDir string) {
 	respondInternalError(c, err)
 }
 
+func handleNodeDeleteConflict(c *gin.Context, err error) bool {
+	if errors.Is(err, repository.ErrNodeDrillTargetInUse) {
+		respondConflict(c, "节点正被已启用的恢复演练使用")
+		return true
+	}
+	var dependency *repository.NodeDeletionDependency
+	if errors.As(err, &dependency) {
+		if middleware.CurrentRole(c) != "admin" {
+			respondConflict(c, "节点存在备份或恢复依赖，请联系管理员处理后重试")
+			return true
+		}
+		data := gin.H{"node_id": dependency.NodeID, "kind": dependency.Kind}
+		reason := "仍有关联的恢复记录"
+		switch dependency.Kind {
+		case "recovery_point":
+			reason = "仍有备份依赖此节点的任务记录"
+		case "repository_binding":
+			reason = "仍为保留的备份提供仓库访问权限"
+		case "active_task_run", "active_drill":
+			reason = "仍有任务或恢复演练正在执行"
+		}
+		message := fmt.Sprintf("无法删除节点 %d，%s", dependency.NodeID, reason)
+		if dependency.TaskID != 0 {
+			data["task_id"] = dependency.TaskID
+			message += fmt.Sprintf("，任务 %d", dependency.TaskID)
+		}
+		if dependency.PointID != "" {
+			data["recovery_point_id"] = dependency.PointID
+			message += fmt.Sprintf("，恢复点 %s", dependency.PointID)
+		}
+		respondConflictData(c, message, data)
+		return true
+	}
+	var state interface{ SQLState() string }
+	var sqliteErr sqlite3.Error
+	var sqliteCode sqlite3.ErrNo
+	if (errors.As(err, &state) && state.SQLState() == "55P03") ||
+		(errors.As(err, &sqliteErr) && (sqliteErr.Code == sqlite3.ErrBusy || sqliteErr.Code == sqlite3.ErrLocked)) ||
+		(errors.As(err, &sqliteCode) && (sqliteCode == sqlite3.ErrBusy || sqliteCode == sqlite3.ErrLocked)) {
+		respondConflict(c, "节点关联任务正在变更，请稍后重试")
+		return true
+	}
+	return false
+}
+
 // BatchDelete godoc
 // @Summary      批量删除节点
 // @Description  批量删除多个节点及其策略关联、任务、告警；有启用的演练引用时拒绝整批删除。
@@ -359,8 +405,7 @@ func (h *NodeHandler) BatchDelete(c *gin.Context) {
 
 	deleted, notFoundIDs, err := h.svc.BatchDelete(c.Request.Context(), nodeIDs)
 	if err != nil {
-		if errors.Is(err, repository.ErrNodeDrillTargetInUse) {
-			respondConflict(c, "节点正被已启用的恢复演练使用")
+		if handleNodeDeleteConflict(c, err) {
 			return
 		}
 		respondInternalError(c, err)
@@ -406,8 +451,7 @@ func (h *NodeHandler) Delete(c *gin.Context) {
 			respondNotFound(c, "节点不存在")
 			return
 		}
-		if errors.Is(err, repository.ErrNodeDrillTargetInUse) {
-			respondConflict(c, "节点正被已启用的恢复演练使用")
+		if handleNodeDeleteConflict(c, err) {
 			return
 		}
 		respondInternalError(c, err)

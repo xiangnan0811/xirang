@@ -5,6 +5,7 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
 )
 
@@ -18,12 +19,13 @@ const (
 // publication attempt into a provider executor. Repository access and secrets
 // are intentionally absent: they belong to the validated Provider binding.
 type PublicationExecutionRequest struct {
-	Task            model.Task
-	TaskRunID       uint
-	Attempt         provider.TaggedPublicationAttempt
-	RsyncTreeInput  *provider.RsyncTreePublicationInput
-	RcloneInput     *provider.RclonePublicationInput
-	ComposedCapture *ComposedBackupCapture
+	Task                 model.Task
+	TaskRunID            uint
+	Attempt              provider.TaggedPublicationAttempt
+	RsyncTreeInput       *provider.RsyncTreePublicationInput
+	RcloneInput          *provider.RclonePublicationInput
+	ComposedCapture      *ComposedBackupCapture
+	RecordRsyncNamespace func(context.Context, backupsource.NamespaceEvidence) error
 }
 
 // PublicationExecutionResult deliberately preserves the transfer outcome

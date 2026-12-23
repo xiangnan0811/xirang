@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"xirang/backend/internal/backupasset/publication"
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/task/executor"
 	"xirang/backend/internal/util"
 
 	"gorm.io/gorm"
@@ -201,8 +203,27 @@ func (service *Service) CreateRsyncVersioningPreflight(ctx context.Context, requ
 	if err := provider.ValidateRsyncManagedRootBootstrapSeparation(ctx, plan.managedRoot, plan.link.EncryptedLegacyLocator); err != nil {
 		return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(err)
 	}
-	if err := provider.ValidateRsyncManagedRootBootstrapSeparation(ctx, plan.managedRoot, plan.task.RsyncSource); err != nil {
-		return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(err)
+	sourceRequest := provider.RsyncTreePreflightRequest{}
+	if strings.TrimSpace(plan.task.Node.Host) == "" {
+		if err := provider.ValidateRsyncManagedRootBootstrapSeparation(ctx, plan.managedRoot, plan.task.RsyncSource); err != nil {
+			return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(err)
+		}
+		sourceRequest.LocalSourceRoot = plan.task.RsyncSource
+	} else {
+		config, configErr := service.foundation.PublicationConfig()
+		if configErr != nil {
+			return backupasset.RsyncVersioningPreflightResult{}, configErr
+		}
+		sourceRequest.RemoteSourceDigest, err = executor.ProbeManagedRsyncSource(ctx, plan.task, plan.managedRoot, config.ManifestMaxEntries)
+		if err != nil {
+			return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(err)
+		}
+		if len(sourceRequest.RemoteSourceDigest) != 64 || strings.ToLower(sourceRequest.RemoteSourceDigest) != sourceRequest.RemoteSourceDigest {
+			return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(backupasset.ErrInvalidState)
+		}
+		if _, err := hex.DecodeString(sourceRequest.RemoteSourceDigest); err != nil {
+			return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(err)
+		}
 	}
 
 	bootstrap, err := provider.BootstrapRsyncManagedRoot(ctx, provider.RsyncManagedRootBootstrapRequest{
@@ -215,18 +236,33 @@ func (service *Service) CreateRsyncVersioningPreflight(ctx context.Context, requ
 	if err := provider.ValidateRsyncManagedRootSeparation(ctx, plan.managedRoot, plan.link.EncryptedLegacyLocator); err != nil {
 		return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(err)
 	}
-	if err := provider.ValidateRsyncManagedRootSeparation(ctx, plan.managedRoot, plan.task.RsyncSource); err != nil {
-		return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(err)
+	if sourceRequest.LocalSourceRoot != "" {
+		if err := provider.ValidateRsyncManagedRootSeparation(ctx, plan.managedRoot, sourceRequest.LocalSourceRoot); err != nil {
+			return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(err)
+		}
+	} else {
+		config, configErr := service.foundation.PublicationConfig()
+		if configErr != nil {
+			return backupasset.RsyncVersioningPreflightResult{}, configErr
+		}
+		currentDigest, err := executor.ProbeManagedRsyncSource(ctx, plan.task, plan.managedRoot, config.ManifestMaxEntries)
+		if err != nil {
+			return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(err)
+		}
+		if currentDigest != sourceRequest.RemoteSourceDigest {
+			return backupasset.RsyncVersioningPreflightResult{}, rsyncVersioningFilesystemPreflightError(backupasset.ErrConflict)
+		}
 	}
 	preflighter, err := provider.NewRsyncTreePreflighter(service.now, defaultRsyncVersioningPreflightTTL)
 	if err != nil {
 		return backupasset.RsyncVersioningPreflightResult{}, err
 	}
-	evidence, err := preflighter.PreflightManagedRoot(ctx, plan.managedRoot, provider.RsyncTreePreflightRequest{
-		TaskID: request.TaskID, ExpectedTaskRevision: request.ExpectedTaskRevision, Mode: request.RequestedMode,
-		LocalSourceRoot: plan.task.RsyncSource, RepositoryMarkerDigest: bootstrap.RepositoryMarkerDigest,
-		CapabilityRevision: uint64(plan.repository.CapabilityRevision),
-	})
+	sourceRequest.TaskID = request.TaskID
+	sourceRequest.ExpectedTaskRevision = request.ExpectedTaskRevision
+	sourceRequest.Mode = request.RequestedMode
+	sourceRequest.RepositoryMarkerDigest = bootstrap.RepositoryMarkerDigest
+	sourceRequest.CapabilityRevision = uint64(plan.repository.CapabilityRevision)
+	evidence, err := preflighter.PreflightManagedRoot(ctx, plan.managedRoot, sourceRequest)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return backupasset.RsyncVersioningPreflightResult{}, err
@@ -497,8 +533,9 @@ func (service *Service) RsyncVersioningSummaryTx(ctx context.Context, db *gorm.D
 		return backupasset.RsyncVersioningSummary{}, err
 	}
 	localVersioningSupported := false
+	remoteVersioningSupported := false
 	var node model.Node
-	nodeResult := db.WithContext(ctx).Select("id", "host").Where("id = ?", taskEntity.NodeID).Limit(1).Find(&node)
+	nodeResult := db.WithContext(ctx).Select("id", "host", "auth_type", "archived").Where("id = ?", taskEntity.NodeID).Limit(1).Find(&node)
 	if nodeResult.Error != nil {
 		return backupasset.RsyncVersioningSummary{}, fmt.Errorf("load Rsync versioning summary node: %w", nodeResult.Error)
 	}
@@ -506,11 +543,16 @@ func (service *Service) RsyncVersioningSummaryTx(ctx context.Context, db *gorm.D
 		localVersioningSupported = strings.TrimSpace(node.Host) == "" &&
 			!util.IsRemotePathSpec(taskEntity.RsyncSource) &&
 			!util.IsRemotePathSpec(taskEntity.RsyncTarget)
+		_, targetErr := deriveRsyncManagedRoot(taskEntity.RsyncTarget)
+		remoteVersioningSupported = strings.TrimSpace(node.Host) != "" && !node.Archived &&
+			strings.EqualFold(strings.TrimSpace(node.AuthType), "key") &&
+			validManagedRsyncRemoteSource(taskEntity.RsyncSource) && targetErr == nil
 	}
 	withTaskRevision := func(summary backupasset.RsyncVersioningSummary) backupasset.RsyncVersioningSummary {
 		summary.TaskRevision = strconv.FormatUint(taskRevision, 10)
 		if summary.State != backupasset.RsyncVersioningBlocked {
 			summary.LocalVersioningSupported = localVersioningSupported
+			summary.RemoteVersioningSupported = remoteVersioningSupported
 		}
 		return summary
 	}
@@ -925,8 +967,9 @@ func (service *Service) activateRsyncVersioningWithPreflight(ctx context.Context
 		IdentityClass: provider.IdentityXirangManagedRepository, TaskID: plan.task.ID, NodeID: plan.task.NodeID,
 		RepositoryID: plan.repository.ID, TaskRepositoryLinkID: plan.link.ID, LayoutRevision: managedRsyncLayoutRevisionV1,
 		ManagedRootLocator: plan.managedRoot, RootMarkerDigest: record.evidence.RepositoryMarkerDigest,
-		ManagedRootIdentityDigest: record.evidence.ManagedRootIdentityDigest, PublicationMode: record.evidence.Mode,
-		PreflightID: record.evidence.ID, PreflightDigest: record.evidence.Digest,
+		ManagedRootIdentityDigest: record.evidence.DurableRootIdentityDigest, RootIdentityScheme: provider.RsyncRootIdentityDurableV1,
+		PublicationMode: record.evidence.Mode,
+		PreflightID:     record.evidence.ID, PreflightDigest: record.evidence.Digest,
 		SeedFullCopyRequired: record.evidence.Mode == backupasset.PublicationVersionedHardlink && request.MigrationChoice == backupasset.RsyncVersioningFirstNewPoint,
 		IdentitySalt:         plan.binding.IdentitySalt,
 	}
@@ -1053,19 +1096,34 @@ func (service *Service) revalidateRsyncVersioningPreflight(ctx context.Context, 
 	if err := provider.ValidateRsyncManagedRootSeparation(ctx, plan.managedRoot, plan.link.EncryptedLegacyLocator); err != nil {
 		return fmt.Errorf("%w: Rsync versioning legacy target overlap", backupasset.ErrConflict)
 	}
-	if err := provider.ValidateRsyncManagedRootSeparation(ctx, plan.managedRoot, plan.task.RsyncSource); err != nil {
-		return fmt.Errorf("%w: Rsync versioning source overlap", backupasset.ErrConflict)
+	sourceRequest := provider.RsyncTreePreflightRequest{}
+	if strings.TrimSpace(plan.task.Node.Host) == "" {
+		if err := provider.ValidateRsyncManagedRootSeparation(ctx, plan.managedRoot, plan.task.RsyncSource); err != nil {
+			return fmt.Errorf("%w: Rsync versioning source overlap", backupasset.ErrConflict)
+		}
+		sourceRequest.LocalSourceRoot = plan.task.RsyncSource
+	} else {
+		config, configErr := service.foundation.PublicationConfig()
+		if configErr != nil {
+			return configErr
+		}
+		sourceRequest.RemoteSourceDigest, err = executor.ProbeManagedRsyncSource(ctx, plan.task, plan.managedRoot, config.ManifestMaxEntries)
+		if err != nil {
+			return rsyncVersioningFilesystemPreflightError(err)
+		}
 	}
 	preflighter, err := provider.NewRsyncTreePreflighter(service.now, defaultRsyncVersioningPreflightTTL)
 	if err != nil {
 		return err
 	}
-	current, err := preflighter.PreflightManagedRoot(ctx, plan.managedRoot, provider.RsyncTreePreflightRequest{
-		TaskID: record.evidence.TaskID, ExpectedTaskRevision: record.evidence.ExpectedTaskRevision, Mode: record.evidence.Mode,
-		LocalSourceRoot: plan.task.RsyncSource, RepositoryMarkerDigest: record.evidence.RepositoryMarkerDigest,
-		CapabilityRevision: record.evidence.CapabilityRevision,
-	})
+	sourceRequest.TaskID = record.evidence.TaskID
+	sourceRequest.ExpectedTaskRevision = record.evidence.ExpectedTaskRevision
+	sourceRequest.Mode = record.evidence.Mode
+	sourceRequest.RepositoryMarkerDigest = record.evidence.RepositoryMarkerDigest
+	sourceRequest.CapabilityRevision = record.evidence.CapabilityRevision
+	current, err := preflighter.PreflightManagedRoot(ctx, plan.managedRoot, sourceRequest)
 	if err != nil || current.ManagedRootIdentityDigest != record.evidence.ManagedRootIdentityDigest ||
+		current.DurableRootIdentityDigest != record.evidence.DurableRootIdentityDigest ||
 		current.SourceIdentityDigest != record.evidence.SourceIdentityDigest || current.HardlinkVerified != record.evidence.HardlinkVerified ||
 		current.RenameNoReplaceVerified != record.evidence.RenameNoReplaceVerified || current.DirectoryFsyncVerified != record.evidence.DirectoryFsyncVerified {
 		return fmt.Errorf("%w: Rsync versioning preflight drift", backupasset.ErrConflict)
@@ -1127,11 +1185,31 @@ func lockAndVerifyRsyncLegacyAuthorityTx(
 	}
 	if revision != expectedTaskRevision ||
 		bindingProviderForTask(taskEntity) != backupasset.ProviderRsync ||
-		strings.TrimSpace(taskEntity.Node.Host) != "" ||
 		util.IsRemotePathSpec(taskEntity.RsyncSource) ||
 		util.IsRemotePathSpec(taskEntity.RsyncTarget) ||
 		taskEntity.Enabled {
 		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, fmt.Errorf("%w: Rsync versioning Task preconditions changed", backupasset.ErrConflict)
+	}
+	if taskEntity.NodeID != plan.task.NodeID || taskEntity.RsyncSource != plan.task.RsyncSource || taskEntity.Node.Host != plan.task.Node.Host {
+		return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, fmt.Errorf("%w: Rsync versioning source changed", backupasset.ErrConflict)
+	}
+	if strings.TrimSpace(plan.task.Node.Host) != "" {
+		if !sameConnectNodeLineage(plan.task.Node, taskEntity.Node) || plan.task.Node.Tags != taskEntity.Node.Tags ||
+			plan.task.Node.UseSudo != taskEntity.Node.UseSudo || !validManagedRsyncRemoteSource(taskEntity.RsyncSource) {
+			return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, fmt.Errorf("%w: Rsync versioning source Node changed", backupasset.ErrConflict)
+		}
+		if taskEntity.Node.SSHKeyID != nil {
+			var key model.SSHKey
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&key, *taskEntity.Node.SSHKeyID).Error; err != nil {
+				if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, fmt.Errorf("load Rsync versioning source credential: %w", err)
+				}
+				return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, fmt.Errorf("%w: Rsync versioning source credential changed", backupasset.ErrConflict)
+			}
+			if plan.task.Node.SSHKey == nil || !sameConnectSSHCredentialLineage(*plan.task.Node.SSHKey, key) {
+				return model.BackupRepository{}, model.Task{}, model.TaskRepositoryLink{}, model.RepositoryAccessBinding{}, fmt.Errorf("%w: Rsync versioning source credential changed", backupasset.ErrConflict)
+			}
+		}
 	}
 	activeRuns, err := countAuthoritativeActiveTaskRuns(tx, taskEntity)
 	if err != nil {
@@ -1196,7 +1274,7 @@ func (service *Service) loadRsyncVersioningPreflightPlan(ctx context.Context, re
 func (service *Service) loadRsyncVersioningPreflightPlanTx(ctx context.Context, tx *gorm.DB, request backupasset.RsyncVersioningPreflightRequest, classifyPreflight bool) (rsyncVersioningPreflightPlan, error) {
 	var plan rsyncVersioningPreflightPlan
 	var taskEntity model.Task
-	if err := tx.Preload("Node").Where("id = ? AND archived_at IS NULL", request.TaskID).First(&taskEntity).Error; err != nil {
+	if err := tx.Preload("Node.SSHKey").Where("id = ? AND archived_at IS NULL", request.TaskID).First(&taskEntity).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return plan, fmt.Errorf("%w: Rsync versioning Task", backupasset.ErrNotFound)
 		}
@@ -1208,11 +1286,12 @@ func (service *Service) loadRsyncVersioningPreflightPlanTx(ctx context.Context, 
 	if bindingProviderForTask(taskEntity) != backupasset.ProviderRsync {
 		return plan, fmt.Errorf("%w: Rsync versioning preflight is unavailable", backupasset.ErrCapabilityUnavailable)
 	}
-	if strings.TrimSpace(taskEntity.Node.Host) != "" {
+	if util.IsRemotePathSpec(taskEntity.RsyncSource) ||
+		(strings.TrimSpace(taskEntity.Node.Host) != "" && !validManagedRsyncRemoteSource(taskEntity.RsyncSource)) {
 		if classifyPreflight {
 			return plan, &backupasset.RsyncVersioningPreflightError{Code: backupasset.RsyncPreflightLocalSourceRequired, Err: backupasset.ErrCapabilityUnavailable}
 		}
-		return plan, fmt.Errorf("%w: Rsync versioning preflight is unavailable", backupasset.ErrCapabilityUnavailable)
+		return plan, fmt.Errorf("%w: Rsync versioning source is unavailable", backupasset.ErrCapabilityUnavailable)
 	}
 	revision, err := managedRsyncTaskRevision(taskEntity)
 	if err != nil {
@@ -1221,11 +1300,11 @@ func (service *Service) loadRsyncVersioningPreflightPlanTx(ctx context.Context, 
 	if revision != request.ExpectedTaskRevision {
 		return plan, fmt.Errorf("%w: Rsync versioning Task revision changed", backupasset.ErrConflict)
 	}
-	if classifyPreflight && util.IsRemotePathSpec(taskEntity.RsyncSource) {
-		return plan, &backupasset.RsyncVersioningPreflightError{Code: backupasset.RsyncPreflightLocalSourceRequired, Err: backupasset.ErrCapabilityUnavailable}
-	}
-	if classifyPreflight && util.IsRemotePathSpec(taskEntity.RsyncTarget) {
-		return plan, &backupasset.RsyncVersioningPreflightError{Code: backupasset.RsyncPreflightLocalTargetRequired, Err: backupasset.ErrCapabilityUnavailable}
+	if util.IsRemotePathSpec(taskEntity.RsyncTarget) {
+		if classifyPreflight {
+			return plan, &backupasset.RsyncVersioningPreflightError{Code: backupasset.RsyncPreflightLocalTargetRequired, Err: backupasset.ErrCapabilityUnavailable}
+		}
+		return plan, fmt.Errorf("%w: Rsync versioning target is unavailable", backupasset.ErrCapabilityUnavailable)
 	}
 
 	var link model.TaskRepositoryLink
@@ -1287,6 +1366,11 @@ func (service *Service) loadRsyncVersioningPreflightPlanTx(ctx context.Context, 
 		rawBindingID: binding.ID, managedRoot: managedRoot,
 	}
 	return plan, nil
+}
+
+func validManagedRsyncRemoteSource(source string) bool {
+	source = strings.TrimSpace(source)
+	return source != "" && !strings.ContainsRune(source, '\x00') && filepath.IsAbs(source) && !util.IsRemotePathSpec(source)
 }
 
 func deriveRsyncManagedRoot(legacyLocator string) (string, error) {

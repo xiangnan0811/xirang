@@ -19,6 +19,14 @@ import (
 )
 
 func TestComposedNamespaceRequiresExactCommittedEvidence(t *testing.T) {
+	testCommittedNamespace(t, true)
+}
+
+func TestRsyncNamespaceRequiresExactCommittedEvidence(t *testing.T) {
+	testCommittedNamespace(t, false)
+}
+
+func testCommittedNamespace(t *testing.T, composed bool) {
 	t.Setenv("APP_ENV", "development")
 	t.Setenv("DATA_ENCRYPTION_KEY", "composed-namespace-test-key")
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "points.sqlite")), &gorm.Config{})
@@ -49,10 +57,19 @@ func TestComposedNamespaceRequiresExactCommittedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	point := model.RecoveryPoint{ID: pointID, RepositoryID: repo, ProducingTaskID: &taskID, ProducingTaskRunID: &runID, ComposedSource: true, State: "committed", PointRevision: 1, EncryptedProviderLocator: string(locator), EncryptedSourceNamespace: sealed, Semantics: "snapshot", ImmutabilityLevel: "xirang_managed", PhysicalAvailability: "available", HoldState: "none"}
+	column := "encrypted_source_namespace"
+	if !composed {
+		point.ComposedSource = false
+		point.Semantics = string(backupasset.PointXirangManifest)
+		point.EncryptedSourceNamespace = ""
+		point.EncryptedRsyncNamespace = &sealed
+		column = "encrypted_rsync_namespace"
+	}
 	if err := db.Create(&point).Error; err != nil {
 		t.Fatal(err)
 	}
 	request := recoverySourceNamespaceRequest{sourceRef: provider.RsyncRestoreSourceRef{RepositoryID: repo, RecoveryPointID: pointID}, producingTaskID: taskID, composedSource: true, repositoryBindingRevision: "binding", provenanceRevision: "provenance"}
+	request.composedSource, request.offlineRsync = composed, !composed
 	durable := newRecoverySourceNamespaceGORMDurable(time.Now)
 	var captured recoverySourceNamespaceSnapshot
 	load := func() error {
@@ -71,7 +88,8 @@ func TestComposedNamespaceRequiresExactCommittedEvidence(t *testing.T) {
 		name, column      string
 		invalid, original any
 	}{
-		{"wrong classification", "composed_source", false, true},
+		{"wrong classification", "composed_source", !composed, composed},
+		{"missing evidence", column, "", sealed},
 		{"uncommitted", "state", "verifying", "committed"},
 		{"wrong task", "producing_task_id", uint(9), taskID},
 		{"missing run", "producing_task_run_id", uint(0), runID},
@@ -93,7 +111,7 @@ func TestComposedNamespaceRequiresExactCommittedEvidence(t *testing.T) {
 			}
 		})
 	}
-	if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", pointID).UpdateColumn("encrypted_source_namespace", sealed[:len(sealed)-1]+"!").Error; err != nil {
+	if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", pointID).UpdateColumn(column, sealed[:len(sealed)-1]+"!").Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := load(); err == nil {
@@ -107,7 +125,7 @@ func TestComposedNamespaceRequiresExactCommittedEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", pointID).UpdateColumn("encrypted_source_namespace", swapped).Error; err != nil {
+	if err := db.Model(&model.RecoveryPoint{}).Where("id = ?", pointID).UpdateColumn(column, swapped).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := load(); err == nil {

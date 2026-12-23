@@ -37,6 +37,50 @@ type rsyncVerifyingClaim struct {
 	attempt     provider.RsyncTreeAttemptV1
 }
 
+// Archive detaches a writer, but cannot revoke an already fenced transfer.
+// Serialize with archive on the Task before choosing the live or detached link.
+func loadRsyncReconciliationRuntimeTx(ctx context.Context, tx *gorm.DB, point model.RecoveryPoint, attempt provider.RsyncTreeAttemptV1) (managedRsyncPublicationRuntime, error) {
+	var repo model.BackupRepository
+	var task model.Task
+	locked := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"})
+	if err := locked.Session(&gorm.Session{}).First(&repo, "id = ?", attempt.RepositoryID).Error; err != nil {
+		return managedRsyncPublicationRuntime{}, err
+	}
+	if err := locked.Session(&gorm.Session{}).First(&task, attempt.TaskID).Error; err != nil {
+		return managedRsyncPublicationRuntime{}, err
+	}
+	if task.ArchivedAt == nil {
+		return loadExactManagedRsyncPublicationRuntimeForSource(ctx, tx, task.ID, repositorySourceReadLocked)
+	}
+	runtime, err := loadRetainedRsyncLineage(ctx, tx, point, repositorySourceReadLocked, &repo)
+	if err != nil || runtime.link.TaskID != nil || runtime.link.UnlinkedAt == nil || runtime.task.NodeID != point.ProducingNodeIDSnapshot ||
+		isComposedTask(runtime.task) != point.ComposedSource {
+		return managedRsyncPublicationRuntime{}, fmt.Errorf("%w: archived Rsync publication lineage changed", backupasset.ErrConflict)
+	}
+	return runtime, nil
+}
+
+func (service *PublicationService) rsyncReconciliationRuntime(ctx context.Context, point model.RecoveryPoint, attempt provider.RsyncTreeAttemptV1) (managedRsyncPublicationRuntime, error) {
+	var runtime managedRsyncPublicationRuntime
+	err := service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		runtime, err = loadRsyncReconciliationRuntimeTx(ctx, tx, point, attempt)
+		return err
+	})
+	return runtime, err
+}
+
+func revalidateRsyncReconciliationTx(ctx context.Context, tx *gorm.DB, point model.RecoveryPoint, attempt provider.RsyncTreeAttemptV1, binding managedRsyncBindingDocumentV2) error {
+	runtime, err := loadRsyncReconciliationRuntimeTx(ctx, tx, point, attempt)
+	if err != nil {
+		return err
+	}
+	if runtime.binding != binding || runtime.link.ID != attempt.TaskRepositoryLinkID || runtime.repository.ID != attempt.RepositoryID {
+		return fmt.Errorf("%w: Rsync reconciliation binding changed", backupasset.ErrConflict)
+	}
+	return nil
+}
+
 func (service *PublicationService) processRsyncPreparingPoint(ctx context.Context, pointID string) (publication.Outcome, error) {
 	token, err := service.admission.Acquire(ctx, publication.OperationReconcile)
 	if err != nil {
@@ -54,7 +98,7 @@ func (service *PublicationService) processRsyncPreparingPoint(ctx context.Contex
 	if err != nil {
 		return publication.Outcome{}, err
 	}
-	runtime, err := service.loadExactManagedRsyncPublicationRuntime(ctx, claim.lineage.TaskID)
+	runtime, err := service.rsyncReconciliationRuntime(ctx, claim.point, claim.attempt)
 	if err != nil {
 		return publication.Outcome{}, err
 	}
@@ -172,7 +216,7 @@ func (service *PublicationService) processRsyncVerifyingPoint(ctx context.Contex
 	if err != nil {
 		return publication.Outcome{}, err
 	}
-	runtime, err := service.loadExactManagedRsyncPublicationRuntime(ctx, claim.lineage.TaskID)
+	runtime, err := service.rsyncReconciliationRuntime(ctx, claim.point, claim.attempt)
 	if err != nil {
 		return publication.Outcome{}, err
 	}
@@ -429,11 +473,17 @@ func (service *PublicationService) recordReconciledRsyncProviderCommit(ctx conte
 	}
 	var outcome publication.Outcome
 	err := service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := revalidateRsyncReconciliationTx(ctx, tx, claim.point, claim.attempt, binding); err != nil {
+			return err
+		}
 		var point model.RecoveryPoint
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&point, "id = ?", claim.point.ID).Error; err != nil {
 			return fmt.Errorf("lock reconciled managed Rsync point: %w", err)
 		}
-		if point.State != string(backupasset.RecoveryPointPreparing) || point.ConsistencyJSON != claim.point.ConsistencyJSON {
+		prepared, fence, err := decodeManagedRsyncPreparedAttemptRecord(point.EncryptedProviderLocator)
+		if err != nil || prepared != claim.attempt || fence != claim.childFenceDigest ||
+			point.State != string(backupasset.RecoveryPointPreparing) || point.ConsistencyJSON != claim.point.ConsistencyJSON ||
+			point.LineageJSON != claim.point.LineageJSON || point.ProducingNodeIDSnapshot != claim.point.ProducingNodeIDSnapshot {
 			return fmt.Errorf("%w: reconciled managed Rsync point changed", backupasset.ErrLeaseFenceLost)
 		}
 		if err := service.lease.ValidateFenceTx(ctx, tx, claim.lease.Fence); err != nil {
@@ -566,13 +616,18 @@ func (service *PublicationService) commitReconciledRsyncManifest(ctx context.Con
 		return publication.Outcome{}, err
 	}
 	var outcome publication.Outcome
-	var missingComposedNamespace bool
+	var missingNamespaceReason string
 	err = service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := revalidateRsyncReconciliationTx(ctx, tx, claim.point, claim.attempt, binding); err != nil {
+			return err
+		}
 		var point model.RecoveryPoint
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&point, "id = ?", claim.point.ID).Error; err != nil {
 			return fmt.Errorf("lock committed managed Rsync point: %w", err)
 		}
-		if point.State != string(backupasset.RecoveryPointVerifying) || point.ConsistencyJSON != claim.point.ConsistencyJSON {
+		if point.State != string(backupasset.RecoveryPointVerifying) || point.ConsistencyJSON != claim.point.ConsistencyJSON ||
+			point.LineageJSON != claim.point.LineageJSON || point.ProducingNodeIDSnapshot != claim.point.ProducingNodeIDSnapshot ||
+			validateRsyncPreparingClaim(point, claim.lineage, claim.attempt, claim.locator.ChildFenceDigest) != nil {
 			return fmt.Errorf("%w: managed Rsync verifying point changed", backupasset.ErrLeaseFenceLost)
 		}
 		if err := service.lease.ValidateFenceTx(ctx, tx, claim.lease.Fence); err != nil {
@@ -627,19 +682,24 @@ func (service *PublicationService) commitReconciledRsyncManifest(ctx context.Con
 		if err := service.lease.ReleaseTx(ctx, tx, claim.lease.Fence); err != nil {
 			return err
 		}
-		missingComposedNamespace = point.ComposedSource && point.EncryptedSourceNamespace == ""
+		switch {
+		case point.ComposedSource && point.EncryptedSourceNamespace == "":
+			missingNamespaceReason = "composed_source_namespace_missing"
+		case !point.ComposedSource && point.EncryptedRsyncNamespace != nil && *point.EncryptedRsyncNamespace == "":
+			missingNamespaceReason = "rsync_source_namespace_missing"
+		}
 		outcome = publication.Outcome{
 			RepositoryID: point.RepositoryID, RecoveryPointID: point.ID, TaskID: claim.attempt.TaskID, TaskRunID: claim.attempt.TaskRunID,
 			State: backupasset.RecoveryPointCommitted, CapturedAt: capturedAt, ProviderCommitRecorded: true,
 		}
 		return nil
 	})
-	if err == nil && missingComposedNamespace {
+	if err == nil && missingNamespaceReason != "" {
 		logger.Module("backup_repository").Warn().
-			Str("reason", "composed_source_namespace_missing").
+			Str("reason", missingNamespaceReason).
 			Str("point_id", outcome.RecoveryPointID).
 			Uint("task_run_id", outcome.TaskRunID).
-			Msg("组合备份恢复点已提交，但缺少采集时的源命名空间凭证")
+			Msg("恢复点已提交，但缺少采集时的来源证明，断源恢复受限")
 	}
 	return outcome, err
 }

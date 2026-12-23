@@ -848,8 +848,11 @@ func (service *Service) openManagedRsyncContentSession(
 			if loadErr != nil || current.point.State != string(backupasset.RecoveryPointCommitted) && current.point.State != string(backupasset.RecoveryPointDegraded) {
 				return fmt.Errorf("%w: immutable Rsync content source changed", backupasset.ErrConflict)
 			}
-			if !sameContentPhysicalModTime(current.entry.ModifiedAt, record.entry.ModifiedAt) {
+			if !sameManagedRsyncContentPoint(current.point, record.point) || !sameContentPhysicalModTime(current.entry.ModifiedAt, record.entry.ModifiedAt) {
 				return contentSourceChangedError(false)
+			}
+			if _, _, _, _, err := service.loadAdmittedManagedRsyncPointReadRequest(validateCtx, *current.point.ProducingTaskID, current.point.ID, session.token); err != nil {
+				return immutableRsyncValidationError(validateCtx, err)
 			}
 			current.physicalModTime = record.physicalModTime
 			current.exactModTime = true
@@ -1063,6 +1066,8 @@ func sameManagedRsyncContentPoint(left, right model.RecoveryPoint) bool {
 		left.ProducingTaskID != nil && right.ProducingTaskID != nil && *left.ProducingTaskID == *right.ProducingTaskID &&
 		left.ProducingTaskRunID != nil && right.ProducingTaskRunID != nil && *left.ProducingTaskRunID == *right.ProducingTaskRunID &&
 		left.ProducingNodeIDSnapshot == right.ProducingNodeIDSnapshot && left.ComposedSource == right.ComposedSource &&
+		(left.EncryptedRsyncNamespace == nil) == (right.EncryptedRsyncNamespace == nil) &&
+		repositoryAuthorityString(left.EncryptedRsyncNamespace) == repositoryAuthorityString(right.EncryptedRsyncNamespace) &&
 		left.State == right.State && left.PhysicalAvailability == right.PhysicalAvailability && left.Semantics == right.Semantics &&
 		left.CapabilityRevision == right.CapabilityRevision && left.CapabilitiesJSON == right.CapabilitiesJSON && left.SourceFingerprint == right.SourceFingerprint &&
 		left.ManifestDigestAlgorithm == right.ManifestDigestAlgorithm && left.ManifestDigest == right.ManifestDigest &&

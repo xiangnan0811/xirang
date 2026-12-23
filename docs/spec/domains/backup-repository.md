@@ -59,12 +59,20 @@ Task executor 到 Provider 的映射只能在 `backupasset/repository/binding.go
 
 ## Rsync 版本化
 
-legacy mutable 不自动升级；管理员暂停任务后显式选择 `versioned_hardlink` 或 `versioned_full_copy` 并运行预检。仓库写路径遵循仓库优先锁序：`CreateRsyncVersioningPreflight`、`ActivateRsyncVersioning` 与 `PrepareRsyncVersioningRollback` 先取 `authoritylock.LockRepository`，再按 `BackupRepository` → `Task`（`lockAndVerifyRsyncLegacyAuthorityTx` 在此步后锁 `Node`）→ `TaskRepositoryLink` → `RepositoryAccessBinding` 加行锁；Rclone 写路径 `lockRcloneWorkflowPlanTx`、`restoreRcloneLegacyState` 与 `prepareRcloneRollbackAfterDrain`（共用 `lockRcloneRollbackAuthorityTx`）同样按仓库、任务、链接、绑定顺序加行锁。上述加锁查询显式使用 `tx.Clauses(clause.Locking{Strength: "UPDATE"})`。`Connect` 对所有 Provider 先通过 `lockConnectRepository` 加锁 `BackupRepository`（新收敛仓库触发 `errConnectRepositoryPrelockRetry` 重试）再锁 `Task` / `TaskRepositoryLink`；`Reconcile`（`lockAndRevalidateReconcileAuthority`、`PrepareMutablePreviewSource`、`invalidateBackupSourceCatalog`）同样先锁 `BackupRepository` 再锁 `Task` / `TaskRepositoryLink` / `RepositoryAccessBinding`。`CreateRsyncVersioningPreflight` 按任务加锁串行化，在创建任何受管目录或写入预检记录前校验任务暂停且无活动 `TaskRun`，阶段二提交事务内通过 `lockAndVerifyRsyncLegacyAuthorityTx` 重核 `CapabilityRevision`（含 `evidence.CapabilityRevision`）、`Node.Host`/本地路径及 `binding.ID` 与配置，再于同一锁内事务存入绑定 `rawBindingID` 的票据；`ActivateRsyncVersioning` 亦核验 `rawBindingID` 与锁定 `Task.Node.Host` 的本地前提。预检在创建或重验 `<target>.xirang-rsync-v1` 受管根（`repository.json`、`staging`、`points`）前，必须先只读校验旧目标与来源路径均存在且与候选受管根词法及 VFS 树分离；重叠或已移走的来源直接返回 409 且不得重建原路径或写入控制文件。合法分离后才创建或重验独立受管根，并验证挂载、硬链接、原子提交、容量、inode 和路径安全；硬链接不满足时不得自动降级。激活重验只读打开既有受管根与控制目录，受管根或控制目录缺失、移走或标记漂移均返回 409 且不得重建目录或修改持久状态。
+legacy mutable 不自动升级；管理员暂停任务后显式选择 `versioned_hardlink` 或 `versioned_full_copy` 并运行预检。仓库写路径遵循仓库优先锁序：`CreateRsyncVersioningPreflight`、`ActivateRsyncVersioning` 与 `PrepareRsyncVersioningRollback` 先取 `authoritylock.LockRepository`，再按 `BackupRepository` → `Task`（`lockAndVerifyRsyncLegacyAuthorityTx` 在此步后锁 `Node`）→ `TaskRepositoryLink` → `RepositoryAccessBinding` 加行锁；Rclone 写路径 `lockRcloneWorkflowPlanTx`、`restoreRcloneLegacyState` 与 `prepareRcloneRollbackAfterDrain`（共用 `lockRcloneRollbackAuthorityTx`）同样按仓库、任务、链接、绑定顺序加行锁。上述加锁查询显式使用 `tx.Clauses(clause.Locking{Strength: "UPDATE"})`。`Connect` 对所有 Provider 先通过 `lockConnectRepository` 加锁 `BackupRepository`（新收敛仓库触发 `errConnectRepositoryPrelockRetry` 重试）再锁 `Task` / `TaskRepositoryLink`；`Reconcile`（`lockAndRevalidateReconcileAuthority`、`PrepareMutablePreviewSource`、`invalidateBackupSourceCatalog`）同样先锁 `BackupRepository` 再锁 `Task` / `TaskRepositoryLink` / `RepositoryAccessBinding`。`CreateRsyncVersioningPreflight` 按任务加锁串行化，在创建任何受管目录或写入预检记录前校验任务暂停且无活动 `TaskRun`，阶段二提交事务内通过 `lockAndVerifyRsyncLegacyAuthorityTx` 重核 `CapabilityRevision`（含 `evidence.CapabilityRevision`）、节点、凭据和路径及 `binding.ID` 与配置，再于同一锁内事务存入绑定 `rawBindingID` 的票据；`ActivateRsyncVersioning` 亦核验 `rawBindingID` 与锁定的来源身份。预检在创建或重验 `<target>.xirang-rsync-v1` 受管根（`repository.json`、`staging`、`points`）前，必须先只读校验旧目标和来源均存在，本地路径与候选受管根词法及 VFS 树分离，远程来源按下述文件系统检查确认隔离；重叠或已移走的来源直接返回 409 且不得重建原路径或写入控制文件。合法分离后才创建或重验独立受管根，并验证挂载、硬链接、原子提交、容量、inode 和路径安全；硬链接不满足时不得自动降级。激活重验只读打开既有受管根与控制目录，受管根或控制目录缺失、移走或标记漂移均返回 409 且不得重建目录或修改持久状态。
 
-两种模式均要求源和目标在 Core 的本地文件系统。预检失败的可选 `data.reason.code` 按 HTTP 状态闭合。501 为 `local_source_required` 或 `local_target_required`，404 中的 `repository_connection_required` 表示任务存在但尚未关联旧仓库，409 可含 `hardlink_unavailable` 或 `filesystem_preflight_failed`。原因参数为空，不回显底层错误、路径、命令或凭据。仅明确的硬链接检查失败引导用户显式选择完整副本并重新预检。
+两种模式均要求 Core 本地目标。来源可为 Core 本地目录或已登记的 SSH 节点目录。`remote_versioning_supported` 表示任务满足远程来源的静态条件，客户端缺字段按不支持处理。`local_versioning_supported` 仍仅表示本地条件。禁止直接传远端路径规格。SSH 来源须使用备份用途的密钥、严格信任已登记主机并关闭自动接受。远程预检、激活及传输检查真实来源身份和文件系统，不能证明与受管根隔离时拒绝。现有来源白名单 helper 无法在发送前执行该检查，故不开放该模式的远程版本化。保留本地目录的分离检查。
+
+预检失败的可选 `data.reason.code` 按 HTTP 状态闭合。501 为 `local_source_required` 或 `local_target_required`，404 中的 `repository_connection_required` 表示任务存在但尚未关联旧仓库，409 可含 `hardlink_unavailable` 或 `filesystem_preflight_failed`。原因参数为空，不回显底层错误、路径、命令或凭据。仅明确的硬链接检查失败引导用户显式选择完整副本并重新预检。
 预检可能先建立受管仓库根，再因票据提交、取消或并发变化而失败。根目录只有在完整初始化并认证后才作为最终根发布；发布后的完整根即使本次票据失败也保留，供之后重试重新验证。采用已有根或并发发布胜出的根时，必须认证完整根并同步与该根身份对应的实际父目录，成功后才返回证据，不能依赖发布者的同步。预检只撤销本次拥有的票据，不删除最终根或其他并发操作的资源。遇到不完整、身份不匹配或无法认证的已有根应停止并调查，不能删除证据或自动接管。
 
+新激活的两种模式均使用 `durable_v1`，持久化仓库标记、设备与根目录 inode 的身份摘要，允许重启时挂载编号改变。单次操作内仍检查挂载编号、目录句柄与路径身份。已有绑定按原有身份方案验证，不重写或尝试其他方案。
+
+普通 SSH 来源的文件树观察与本次发布使用相同的清单条目上限。远程预检和传输前后均须证明来源目录及所含文件系统身份。普通本地来源按实际规范化后的传输路径采集证明。已进入 preparing 或 verifying 的发布可在任务归档后按原任务、执行、节点快照、已解绑链接及有效仓库绑定完成调和。归档不允许另行发布，任务和链接的归档状态不一致时不接受普通点的历史授权。
+
 硬链接模式先传输保持源硬链接分组的完整 staging 树，再按内容、元数据和 inode 分组兼容性复用上一 committed 点，不能用 `--link-dest` 把旧链接关系带入新点。新建/断开硬链接关系必须准确保留；不兼容组用独立文件，前一点不能被修改。容量和流量按完整 staging 计算。
+
+读取硬链接仓库的种子和后续点时，共享 inode 的链接数须能由同仓库、同任务关联下已认证的版本及兼容路径组完整解释。父点仍存在时校验其标记和清单。父点已清除时，仅接受匹配该父点和提交标记的已完成生命周期删除回执。丢失目录、无法解释的外部链接和不匹配的回执均拒绝读取。发布及调和仍要求真实父点。
 
 迁移显式选择新完整 baseline 或从下次成功运行开始。baseline 复制旧目标到新受管树，不原地标记、移动或硬链接旧数据；后者不追认历史，首个硬链接点仍为完整种子。激活后保持暂停，传输、目录提交、发布分别取证。受管目录不是 WORM，也不是源端时间点快照。
 
@@ -270,6 +278,10 @@ enabled Recovery 仅当 Repository、target 和真正 ready 的 Processing malwa
 SFTP v3 的合法 NAME 包可以仅含 `.` 与 `..`；有界读取器最多连续跨过两个这种无实际子项的包，再要求真实子项或协议 EOF。第三个无进展包、零条目的 NAME、坏包、overflow、传输或关闭失败继续拒绝；空包不能伪造 EOF，非空目录与前后身份校验不变。
 
 取消先独立中断本次SSH transport，使目录通道打开、握手、读取或关闭不依赖同一资源锁才能退出；正常关闭仍先释放SFTP，再关闭SSH，并join在途目录初始化和tracked files。目录状态锁不跨网络初始化，同次初始化调用共享结果；关闭后拒绝新打开，晚到session/reader由取得它的调用关闭。文件目录读取与关闭状态串行，普通文件句柄可由关闭路径中断；重复关闭不重复释放，正常关闭完成前保持取消watcher有效。释放失败沿现有安全错误合同返回，不跳过后续资源清理，也不把本地join等同于远端未知写入已停止。
+
+普通版本化 Rsync 的采集证明由 `000106` 的 `encrypted_rsync_namespace` 保存。旧点与导入基线为 NULL，禁止回填。新普通点在 preparing 初始化为空，仅能在该阶段写入一次密文，使用后禁止降级。证明须精确匹配仓库、点、任务、执行、发布尝试和子租约围栏，且包含唯一文件树来源。完整副本、硬链接的完整种子和后续硬链接点均以实际尝试验证。归档后的读取仍核对冻结关联及当前有效绑定，不恢复写入资格。
+
+隔离恢复到不同节点时，有证明的普通点沿用多来源点的文件系统隔离和事务内重验，禁止访问原机或在证明错误后退回实时检查。普通点只交付原有支持的文件。保留同节点、原位和历史点原有的非快捷实时验证。异机快捷恢复缺少证明时，在授权及选区检查后、提交扫描前返回 409 `rsync_source_namespace_missing`。新点提交时缺证明记录同名警告。合法浏览、下载和导出不受此限制。普通点快捷恢复也须取得当前扫描证据，扫描等待及失败按组合点约定处理。
 
 ### 快捷恢复交付
 

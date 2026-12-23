@@ -38,6 +38,7 @@ type RsyncTreePreflightRequest struct {
 	ExpectedTaskRevision   uint64
 	Mode                   backupasset.TaskPublicationMode
 	LocalSourceRoot        string
+	RemoteSourceDigest     string
 	RepositoryMarkerDigest string
 	CapabilityRevision     uint64
 	Capacity               RsyncTreeCapacityRequirement
@@ -127,9 +128,12 @@ func (preflighter *RsyncTreePreflighter) Preflight(ctx context.Context, tree *rs
 		return RsyncTreePreflightEvidence{}, fmt.Errorf("%w: managed repository marker changed", errRsyncManagedTreeUnsafe)
 	}
 	rootIdentityDigest := tree.identityDigest(markerDigest)
-	sourceIdentityDigest, err := tree.validateLocalSourceRoot(request.LocalSourceRoot)
-	if err != nil {
-		return RsyncTreePreflightEvidence{}, err
+	sourceIdentityDigest := request.RemoteSourceDigest
+	if sourceIdentityDigest == "" {
+		sourceIdentityDigest, err = tree.validateLocalSourceRoot(request.LocalSourceRoot)
+		if err != nil {
+			return RsyncTreePreflightEvidence{}, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return RsyncTreePreflightEvidence{}, err
@@ -187,7 +191,9 @@ func (preflighter *RsyncTreePreflighter) Preflight(ctx context.Context, tree *rs
 
 func validateRsyncTreePreflightRequest(request RsyncTreePreflightRequest) error {
 	if request.TaskID == 0 || request.ExpectedTaskRevision == 0 || request.CapabilityRevision == 0 ||
-		!validRsyncTreeDigest(request.RepositoryMarkerDigest) || strings.TrimSpace(request.LocalSourceRoot) == "" {
+		!validRsyncTreeDigest(request.RepositoryMarkerDigest) ||
+		((strings.TrimSpace(request.LocalSourceRoot) == "") == (request.RemoteSourceDigest == "")) ||
+		(request.RemoteSourceDigest != "" && !validRsyncTreeDigest(request.RemoteSourceDigest)) {
 		return fmt.Errorf("%w: invalid Rsync tree preflight request", backupasset.ErrInvalidState)
 	}
 	switch request.Mode {

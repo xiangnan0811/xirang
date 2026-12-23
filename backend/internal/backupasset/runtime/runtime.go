@@ -280,6 +280,7 @@ func (adapter *managedRecoverySourceNamespaceAdapter) ObserveRecoverySourceNames
 		SourceRef:                 request.SourceRef,
 		ProducingTaskID:           request.ProducingTaskID,
 		ComposedSource:            request.ComposedSource,
+		OfflineRsync:              request.OfflineRsync,
 		RepositoryBindingRevision: request.RepositoryBindingRevision,
 		ProvenanceRevision:        request.ProvenanceRevision,
 	}, pinned)

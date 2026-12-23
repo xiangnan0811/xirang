@@ -265,6 +265,9 @@ func TestGeneratedSwaggerIncludesSafeRsyncVersioningSummaryContract(t *testing.T
 	if !ok || localProp.Type != "boolean" {
 		t.Fatalf("%s.local_versioning_supported = %+v, want boolean", summaryDefKey, localProp)
 	}
+	if prop, ok := def.Properties["remote_versioning_supported"]; !ok || prop.Type != "boolean" {
+		t.Errorf("%s.remote_versioning_supported must be boolean", summaryDefKey)
+	}
 	if !slices.Contains(def.Required, "local_versioning_supported") {
 		t.Error("local_versioning_supported must always be present")
 	}

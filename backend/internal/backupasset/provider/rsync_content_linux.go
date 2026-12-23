@@ -112,7 +112,7 @@ func (s *RsyncContentSession) prove(ctx context.Context) (rsyncTreeManifest, err
 	if manifest.Digest != commit.ManifestDigest || manifest.EntryCount != commit.ManifestEntryCount || manifest.LogicalBytes != commit.LogicalBytes {
 		return rsyncTreeManifest{}, backupasset.ErrConflict
 	}
-	if err = validateRsyncTreeReconcileFidelity(ctx, s.tree, s.request.Attempt, input, manifest); err != nil {
+	if err = validateRsyncCommittedReadFidelity(ctx, s.tree, s.request, input, manifest); err != nil {
 		return rsyncTreeManifest{}, err
 	}
 	if _, _, err = validateRsyncCommittedPointMarkers(ctx, s.tree, s.request); err != nil {

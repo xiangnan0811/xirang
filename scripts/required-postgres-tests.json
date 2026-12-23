@@ -2446,6 +2446,27 @@
           ]
         },
         {
+          "name": "TestRsyncParentRetentionPostgres",
+          "required_paths": [
+            "TestRsyncParentRetentionPostgres",
+            "TestRsyncParentRetentionPostgres/deletion-first",
+            "TestRsyncParentRetentionPostgres/corrupt-child",
+            "TestRsyncParentRetentionPostgres/preexisting-attempt",
+            "TestRsyncParentRetentionPostgres/unrelated-parent",
+            "TestRsyncParentRetentionPostgres/preparing-expired-lease",
+            "TestRsyncParentRetentionPostgres/verifying-committed",
+            "TestRsyncParentRetentionPostgres/verifying-failed"
+          ]
+        },
+        {
+          "name": "TestRsyncParentRetentionContentionPostgres",
+          "required_paths": [
+            "TestRsyncParentRetentionContentionPostgres",
+            "TestRsyncParentRetentionContentionPostgres/publication-first",
+            "TestRsyncParentRetentionContentionPostgres/deletion-first"
+          ]
+        },
+        {
           "name": "TestPublicationLeaseDeadlinePrecisionPostgres",
           "required_paths": [
             "TestPublicationLeaseDeadlinePrecisionPostgres",
@@ -2467,6 +2488,14 @@
           "name": "TestRecoveryPointProducerRetentionPublicationPostgres",
           "required_paths": [
             "TestRecoveryPointProducerRetentionPublicationPostgres"
+          ]
+        },
+        {
+          "name": "TestResticSharedOwnerPublicationDeletionRacePostgres",
+          "required_paths": [
+            "TestResticSharedOwnerPublicationDeletionRacePostgres",
+            "TestResticSharedOwnerPublicationDeletionRacePostgres/publication",
+            "TestResticSharedOwnerPublicationDeletionRacePostgres/deletion"
           ]
         },
         {
@@ -3057,6 +3086,19 @@
             "TestGuidedTargetMigrationPostgres/AuthorityAndDowngrade",
             "TestGuidedTargetMigrationPostgres/SchemaDrift"
           ]
+        },
+        {
+          "name": "TestRsyncNamespaceMigrationPostgres",
+          "required_paths": [
+            "TestRsyncNamespaceMigrationPostgres/UpgradeAndUnusedDown",
+            "TestRsyncNamespaceMigrationPostgres/PointGuards",
+            "TestRsyncNamespaceMigrationPostgres/UsedDown",
+            "TestRsyncNamespaceMigrationPostgres/SchemaDrift"
+          ]
+        },
+        {
+          "name": "TestRsyncNamespaceMigrationSQLite",
+          "required_paths": []
         },
         {
           "name": "TestGuidedTargetMigrationSQLite",
@@ -4784,6 +4826,11 @@
       "package": "./internal/backupasset/repository",
       "name": "TestRecoveryPointProducerRetentionConsumersSQLite",
       "reason": "backend/internal/backupasset/repository/producer_retention_integration_test.go:31 calls runRecoveryPointProducerRetentionConsumers with the literal SQLite engine; no PostgreSQL engine is selected in this test."
+    },
+    {
+      "package": "./internal/backupasset/repository",
+      "name": "TestRsyncParentRetentionSQLite",
+      "reason": "backend/internal/backupasset/repository/rsync_parent_retention_test.go:26 calls runRsyncParentRetention with the literal SQLite engine. The PostgreSQL cases run separately in TestRsyncParentRetentionPostgres."
     },
     {
       "package": "./internal/backupasset/repository",

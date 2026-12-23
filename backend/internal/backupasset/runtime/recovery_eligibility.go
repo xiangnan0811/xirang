@@ -238,7 +238,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 	if err := ctx.Err(); err != nil {
 		return recovery.RecoveryPlanSecurityEvidence{}, err
 	}
-	if adapter == nil || adapter.runtime == nil || !adapter.runtime.bundledScannerAvailable() || adapter.runtime.db == nil ||
+	if adapter == nil || adapter.runtime == nil || adapter.runtime.db == nil ||
 		adapter.runtime.authorize == nil || adapter.runtime.now == nil ||
 		request.RequesterID == 0 || request.Selection.Validate() != nil || request.MaxItems <= 0 ||
 		request.MaxBytes < 0 || len(request.Selection.AssetRefs) == 0 || len(request.Selection.AssetRefs) > request.MaxItems {
@@ -257,6 +257,9 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
 	if point.composed {
+		if !adapter.runtime.bundledScannerAvailable() {
+			return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
+		}
 		if request.Selection.SourceRevision.Immutable == nil {
 			return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
 		}
@@ -267,17 +270,11 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 			ManifestDigest: request.Selection.SourceRevision.Immutable.ManifestDigest, AssetRefs: request.Selection.AssetRefs,
 		}, nil, request.MaxBytes, request.RequestMissingScans, request.GuidedScanOwnerKey, request.RequireComposedNamespaceProof && point.namespaceMissing)
 	}
-	if adapter.runtime.malwareEvidence == nil {
-		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
-	}
-	observedPipeline, observedBundle, err := adapter.runtime.currentMalwareIdentity(ctx)
-	if err != nil || observedPipeline == "" || observedBundle == "" {
-		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
-	}
-
 	assets := make([]content.AuthorizedAsset, len(request.Selection.AssetRefs))
 	items := make([]model.BackupAssetRecoveryPlanItem, len(request.Selection.AssetRefs))
 	states := make([]capabilityspec.ScanState, len(request.Selection.AssetRefs))
+	guidedDifferentNode := request.RequireComposedNamespaceProof && request.TargetMode == recovery.TargetModeIsolated &&
+		request.TargetNodeID != 0 && request.TargetNodeID != point.producingNodeID
 	var totalBytes int64
 	for index, ref := range request.Selection.AssetRefs {
 		asset, err := adapter.runtime.authorize.Authorize(ctx, actor, ref, content.DeliveryPreview)
@@ -288,18 +285,51 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 			return recovery.RecoveryPlanSecurityEvidence{}, recovery.ErrExactSelectionLimit
 		}
 		totalBytes += asset.Size
-		observation, err := adapter.runtime.recoverySecurityObservation(ctx, asset)
-		if err != nil || !observation.Complete || observation.PolicyRevision != processingSecurityPolicyRevision ||
-			(observation.ScanState != capabilityspec.ScanNoFinding && observation.ScanState != capabilityspec.ScanFinding) {
-			return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
-		}
 		assets[index] = asset
-		states[index] = observation.ScanState
 		items[index] = model.BackupAssetRecoveryPlanItem{
 			Ordinal: index, RecoveryPointID: ref.RecoveryPointID,
 			CatalogGenerationID: request.Selection.CatalogGenerationID, EntryID: ref.EntryID,
 			EntryType: string(backupasset.CatalogEntryFile), SourceFingerprint: asset.SourceFingerprint,
 		}
+	}
+	if guidedDifferentNode && point.rsyncNamespaceMissing {
+		return recovery.RecoveryPlanSecurityEvidence{}, recovery.ErrRsyncSourceNamespaceMissing
+	}
+	if !adapter.runtime.bundledScannerAvailable() || adapter.runtime.malwareEvidence == nil {
+		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityUnavailable()
+	}
+	observedPipeline, observedBundle, err := adapter.runtime.currentMalwareIdentity(ctx)
+	if err != nil || observedPipeline == "" || observedBundle == "" {
+		return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	// Authorize the whole selection before admitting any scan work.
+	if guidedDifferentNode && request.RequestMissingScans && request.GuidedScanOwnerKey != "" {
+		var pending bool
+		var admissionErr error
+		for _, asset := range assets {
+			waiting, err := adapter.runtime.guidedMalwareAdmission(ctx, asset, request.GuidedScanOwnerKey)
+			if err != nil && admissionErr == nil {
+				admissionErr = err
+			}
+			pending = pending || waiting
+		}
+		if admissionErr != nil {
+			if errors.Is(admissionErr, recovery.ErrGuidedScanFailed) && ctx.Err() == nil {
+				return recovery.RecoveryPlanSecurityEvidence{}, recovery.ErrGuidedScanFailed
+			}
+			return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, admissionErr)
+		}
+		if pending {
+			return recovery.RecoveryPlanSecurityEvidence{}, recovery.ErrGuidedScanPending
+		}
+	}
+	for index, asset := range assets {
+		observation, err := adapter.runtime.recoverySecurityObservation(ctx, asset)
+		if err != nil || !observation.Complete || observation.PolicyRevision != processingSecurityPolicyRevision ||
+			(observation.ScanState != capabilityspec.ScanNoFinding && observation.ScanState != capabilityspec.ScanFinding) {
+			return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
+		}
+		states[index] = observation.ScanState
 	}
 
 	var rows []managedRecoveryEligibilitySecurityEvidenceRow
@@ -802,8 +832,10 @@ func (writer *managedComposedSecurityArtifactWriter) Write(p []byte) (int, error
 }
 
 type managedRecoveryPointProjection struct {
-	composed         bool
-	namespaceMissing bool
+	composed              bool
+	namespaceMissing      bool
+	rsyncNamespaceMissing bool
+	producingNodeID       uint
 }
 
 func (adapter *managedRecoveryEligibilitySecurityAdapter) composedRecoveryPoint(
@@ -821,18 +853,22 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) composedRecoveryPoint(
 		return managedRecoveryPointProjection{}, managedRecoveryEligibilityDependencyError(ctx, err)
 	}
 	var point struct {
-		ID               string
-		RepositoryID     string
-		ComposedSource   bool
-		NamespaceMissing bool
+		ID                      string
+		RepositoryID            string
+		ComposedSource          bool
+		NamespaceMissing        bool
+		EncryptedRsyncNamespace *string
+		ProducingNodeIDSnapshot uint
 	}
 	result := adapter.runtime.db.WithContext(ctx).Table("recovery_points").
-		Select("id, repository_id, composed_source, CASE WHEN composed_source = ? AND state = ? AND encrypted_source_namespace = '' THEN TRUE ELSE FALSE END AS namespace_missing", true, "committed").
+		Select("id, repository_id, composed_source, encrypted_rsync_namespace, producing_node_id_snapshot, CASE WHEN composed_source = ? AND state = ? AND encrypted_source_namespace = '' THEN TRUE ELSE FALSE END AS namespace_missing", true, "committed").
 		Where("id = ? AND repository_id = ?", pointID, repositoryID).Limit(1).Scan(&point)
 	if result.Error != nil || result.RowsAffected != 1 || point.ID != pointID || point.RepositoryID != repositoryID {
 		return managedRecoveryPointProjection{}, managedRecoveryEligibilityUnavailable()
 	}
-	return managedRecoveryPointProjection{composed: point.ComposedSource, namespaceMissing: point.NamespaceMissing}, nil
+	return managedRecoveryPointProjection{composed: point.ComposedSource, namespaceMissing: point.NamespaceMissing,
+		rsyncNamespaceMissing: point.EncryptedRsyncNamespace == nil || *point.EncryptedRsyncNamespace == "",
+		producingNodeID:       point.ProducingNodeIDSnapshot}, nil
 }
 
 func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedPlanSecurity(

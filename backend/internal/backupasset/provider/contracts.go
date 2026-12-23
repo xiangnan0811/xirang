@@ -600,7 +600,7 @@ func (value RsyncTreeAttemptV1) Validate() error {
 		value.StagingComponent != value.RecoveryPointID+"."+value.AttemptID || value.FinalComponent != value.RecoveryPointID {
 		return fmt.Errorf("%w: invalid Rsync tree publication attempt", backupasset.ErrInvalidState)
 	}
-	if !value.RootIdentityScheme.Valid() || (value.RootIdentityScheme != "" && value.PublicationMode != backupasset.PublicationVersionedFullCopy) {
+	if !value.RootIdentityScheme.Valid() {
 		return fmt.Errorf("%w: invalid Rsync root identity scheme", backupasset.ErrInvalidState)
 	}
 	switch value.PublicationMode {

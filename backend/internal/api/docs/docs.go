@@ -24689,7 +24689,8 @@ const docTemplate = `{
         "xirang_backend_internal_backupasset.RsyncVersioningSummary": {
             "type": "object",
             "required": [
-                "local_versioning_supported"
+                "local_versioning_supported",
+                "remote_versioning_supported"
             ],
             "properties": {
                 "capability_revision": {
@@ -24713,6 +24714,9 @@ const docTemplate = `{
                 },
                 "reason_code": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset.RsyncVersioningReasonCode"
+                },
+                "remote_versioning_supported": {
+                    "type": "boolean"
                 },
                 "seed_full_copy_required": {
                     "type": "boolean"

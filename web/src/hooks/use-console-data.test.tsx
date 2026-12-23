@@ -2,7 +2,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AlertRecord, NewTaskInput, NodeRecord, OverviewTrafficSeries, TaskRecord } from "@/types/domain";
-import { beginAuthTransitionBarrier, bumpAuthSessionGeneration, clearAuthTransitionBarrier } from "@/lib/api/core";
+import { ApiError, beginAuthTransitionBarrier, bumpAuthSessionGeneration, clearAuthTransitionBarrier } from "@/lib/api/core";
 import { AuthProvider } from "@/context/auth-context";
 import { useConsoleData } from "./use-console-data";
 import { useRefreshInterval } from "./use-user-preferences";
@@ -440,6 +440,24 @@ describe("useConsoleData", () => {
     expect(updatedTask?.cronSpec).not.toBe(targetPolicy.cron);
 
     vi.unstubAllEnvs();
+  });
+
+  it("启用 demo 时，已登录用户单删和批删节点遇到 409 仍会收到具体阻断原因", async () => {
+    vi.stubEnv("VITE_ENABLE_DEMO_MODE", "true");
+    try {
+      const message = "节点 node-prod-1 仍有关联恢复点 point-123，无法删除";
+      const conflict = new ApiError(409, message, { code: 409, message });
+      apiClientMock.deleteNode.mockRejectedValueOnce(conflict);
+      apiClientMock.deleteNodes.mockRejectedValueOnce(conflict);
+      const { result } = renderHook(() => useConsoleData("token-1"), { wrapper: ConsoleAuth });
+
+      await act(async () => {
+        await expect(result.current.deleteNode(1)).rejects.toThrow(message);
+        await expect(result.current.deleteNodes([1, 2])).rejects.toThrow(message);
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("demo 模式下带 token 且 API 更新失败时，updateTask 会抛错", async () => {

@@ -33,8 +33,10 @@ func TestRsyncVersioningPreflightClassifiesTaskPrerequisites(t *testing.T) {
 			missing                          bool
 			want                             error
 		}{
-			{"ssh_source", "example.invalid", "/source", "/local/target", "local_source_required", false, backupasset.ErrCapabilityUnavailable},
-			{"source_before_target", "example.invalid", "/source", "remote:/target", "local_source_required", false, backupasset.ErrCapabilityUnavailable},
+			{"ssh_source", "example.invalid", "/source", "/local/target", "repository_connection_required", false, backupasset.ErrNotFound},
+			{"source_before_target", "example.invalid", "/source", "remote:/target", "local_target_required", false, backupasset.ErrCapabilityUnavailable},
+			{"ssh_relative_source", "example.invalid", "relative/source", "/local/target", "local_source_required", false, backupasset.ErrCapabilityUnavailable},
+			{"ssh_raw_source", "example.invalid", "backup@example.invalid:/source", "/local/target", "local_source_required", false, backupasset.ErrCapabilityUnavailable},
 			{"remote_source", "", "backup@example.invalid:/source", "/local/target", "local_source_required", false, backupasset.ErrCapabilityUnavailable},
 			{"remote_source_before_target", "", "backup@example.invalid:/source", "remote:/target", "local_source_required", false, backupasset.ErrCapabilityUnavailable},
 			{"remote_target", "", "/source", "remote:/target", "local_target_required", false, backupasset.ErrCapabilityUnavailable},
@@ -54,7 +56,11 @@ func TestRsyncVersioningPreflightClassifiesTaskPrerequisites(t *testing.T) {
 				}
 				service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
 				service.keyring = backupasset.NewKeyring(db, nil)
-				revision, err := managedRsyncTaskRevision(task)
+				var current model.Task
+				if err := db.First(&current, task.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				revision, err := managedRsyncTaskRevision(current)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -72,12 +78,47 @@ func TestRsyncVersioningPreflightClassifiesTaskPrerequisites(t *testing.T) {
 				}
 				if tc.name == "remote_source" {
 					_, err := service.loadRsyncVersioningPreflightPlan(context.Background(), backupasset.RsyncVersioningPreflightRequest{TaskID: id, ExpectedTaskRevision: revision, RequestedMode: mode}, false)
-					if !errors.Is(err, backupasset.ErrNotFound) || errors.As(err, &reason) {
-						t.Fatalf("activation loader error=%v, want unclassified missing legacy link", err)
+					if !errors.Is(err, backupasset.ErrCapabilityUnavailable) || errors.As(err, &reason) {
+						t.Fatalf("activation loader error=%v, want unclassified rejected remote path", err)
 					}
 				}
 			})
 		}
+	}
+}
+
+func TestRsyncVersioningRemotePreflightRejectsUnprovedSourceBeforeBootstrap(t *testing.T) {
+	db := newRepositoryTestDB(t)
+	root := t.TempDir()
+	legacy := filepath.Join(root, "legacy")
+	if err := os.Mkdir(legacy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := seedTask(t, db, "rsync", legacy, "")
+	if err := db.Model(&model.Task{}).Where("id = ?", task.ID).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+	service.keyring = backupasset.NewKeyring(db, nil)
+	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: task.ID}, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	var current model.Task
+	if err := db.First(&current, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	revision, err := managedRsyncTaskRevision(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.CreateRsyncVersioningPreflight(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+		TaskID: task.ID, ExpectedTaskRevision: revision, RequestedMode: backupasset.PublicationVersionedFullCopy,
+	})
+	if !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("password-only remote source preflight err=%v", err)
+	}
+	if _, err := os.Stat(legacy + ".xirang-rsync-v1"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unproved remote source created a managed root: %v", err)
 	}
 }
 
@@ -301,6 +342,7 @@ func TestActivateRsyncVersioningFirstNewPointSwitchesOnlyAfterExactPreflight(t *
 		t.Fatal(err)
 	}
 	if stored.V1 != nil || stored.ManagedRsyncV2 == nil || stored.ManagedRsyncV2.PublicationMode != backupasset.PublicationVersionedFullCopy ||
+		stored.ManagedRsyncV2.RootIdentityScheme != provider.RsyncRootIdentityDurableV1 ||
 		stored.ManagedRsyncV2.PreflightID != preflight.PreflightID || stored.ManagedRsyncV2.TaskRepositoryLinkID != link.ID {
 		t.Fatalf("activated binding=%+v", stored)
 	}
@@ -1791,6 +1833,9 @@ func TestRsyncVersioningSummaryRemoteLegacyAndPreviewReadiness(t *testing.T) {
 	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: remoteTask.ID}, RequestContext{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Model(&model.Node{}).Where("id = ?", remoteTask.NodeID).Update("auth_type", "key").Error; err != nil {
+		t.Fatal(err)
+	}
 	remoteSummary, err := service.RsyncVersioningSummary(context.Background(), remoteTask.ID)
 	if err != nil {
 		t.Fatalf("remote legacy summary err=%v", err)
@@ -1798,8 +1843,8 @@ func TestRsyncVersioningSummaryRemoteLegacyAndPreviewReadiness(t *testing.T) {
 	if remoteSummary.Mode != backupasset.PublicationLegacyMutable ||
 		remoteSummary.State != backupasset.RsyncVersioningLegacy ||
 		remoteSummary.ReasonCode != backupasset.RsyncVersioningReasonLegacy ||
-		remoteSummary.LocalVersioningSupported {
-		t.Fatalf("remote legacy summary=%+v, want legacy/legacy with local_versioning_supported=false", remoteSummary)
+		remoteSummary.LocalVersioningSupported || !remoteSummary.RemoteVersioningSupported {
+		t.Fatalf("remote legacy summary=%+v, want remote versioning eligibility", remoteSummary)
 	}
 	var mutablePoint model.RecoveryPoint
 	if err := db.Where("producing_task_id = ? AND semantics = ?", remoteTask.ID, backupasset.PointMutableHead).First(&mutablePoint).Error; err != nil {
@@ -1821,6 +1866,35 @@ func TestRsyncVersioningSummaryRemoteLegacyAndPreviewReadiness(t *testing.T) {
 	}
 	if remoteSummary.PreviewRecoveryPointID != mutablePoint.ID || remoteSummary.PreviewBrowseState != "browsable" {
 		t.Fatalf("remote legacy browsable preview summary=%+v, want point=%s browsable", remoteSummary, mutablePoint.ID)
+	}
+	for _, tc := range []struct {
+		column, value, restore string
+	}{
+		{"rsync_source", "reader@example.invalid:/source", "/source"},
+		{"rsync_source", "relative/source", "/source"},
+		{"rsync_target", "reader@example.invalid:/target", legacyTarget},
+		{"rsync_target", "relative/target", legacyTarget},
+	} {
+		if err := db.Model(&model.Task{}).Where("id = ?", remoteTask.ID).UpdateColumn(tc.column, tc.value).Error; err != nil {
+			t.Fatal(err)
+		}
+		summary, err := service.RsyncVersioningSummary(context.Background(), remoteTask.ID)
+		if err != nil || summary.RemoteVersioningSupported {
+			t.Fatalf("remote summary accepted %s=%q: summary=%+v err=%v", tc.column, tc.value, summary, err)
+		}
+		if err := db.Model(&model.Task{}).Where("id = ?", remoteTask.ID).UpdateColumn(tc.column, tc.restore).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Model(&model.Node{}).Where("id = ?", remoteTask.NodeID).Update("auth_type", "password").Error; err != nil {
+		t.Fatal(err)
+	}
+	passwordSummary, err := service.RsyncVersioningSummary(context.Background(), remoteTask.ID)
+	if err != nil || passwordSummary.RemoteVersioningSupported {
+		t.Fatalf("password remote summary=%+v err=%v", passwordSummary, err)
+	}
+	if err := db.Model(&model.Node{}).Where("id = ?", remoteTask.NodeID).Update("auth_type", "key").Error; err != nil {
+		t.Fatal(err)
 	}
 	if err := db.Model(&model.Task{}).Where("id = ?", remoteTask.ID).Update("rsync_target", legacyTarget+"-changed").Error; err != nil {
 		t.Fatal(err)
@@ -1845,7 +1919,7 @@ func TestRsyncVersioningSummaryRemoteLegacyAndPreviewReadiness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !localSummary.LocalVersioningSupported || localSummary.Mode != backupasset.PublicationLegacyMutable ||
+	if !localSummary.LocalVersioningSupported || localSummary.RemoteVersioningSupported || localSummary.Mode != backupasset.PublicationLegacyMutable ||
 		localSummary.State != backupasset.RsyncVersioningLegacy || localSummary.PreviewRecoveryPointID != "" || localSummary.PreviewBrowseState != "" {
 		t.Fatalf("local unlinked summary=%+v", localSummary)
 	}
@@ -1864,7 +1938,7 @@ func TestRsyncVersioningSummaryRemoteLegacyAndPreviewReadiness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing node summary err=%v", err)
 	}
-	if missingNodeSummary.LocalVersioningSupported || missingNodeSummary.Mode != backupasset.PublicationLegacyMutable ||
+	if missingNodeSummary.LocalVersioningSupported || missingNodeSummary.RemoteVersioningSupported || missingNodeSummary.Mode != backupasset.PublicationLegacyMutable ||
 		missingNodeSummary.State != backupasset.RsyncVersioningLegacy {
 		t.Fatalf("missing node summary=%+v", missingNodeSummary)
 	}
@@ -2478,6 +2552,66 @@ func TestRsyncAuthorityOperationsLockBackupRepositoriesBeforeTasks(t *testing.T)
 		t.Fatalf("PrepareRsyncVersioningRollback: %v", err)
 	}
 	assertRepoBeforeTask("PrepareRsyncVersioningRollback", resetLocked())
+}
+
+func TestRsyncVersioningRemoteAuthorityRejectsNodeAndCredentialDrift(t *testing.T) {
+	for _, change := range []string{"node", "key", "source"} {
+		t.Run(change, func(t *testing.T) {
+			db := newRepositoryTestDB(t)
+			task := seedTask(t, db, "rsync", filepath.Join(t.TempDir(), "legacy"), "")
+			key := model.SSHKey{Name: "versioning-key", Username: "reader", KeyType: "auto", PrivateKey: "test-private-key", Fingerprint: "test-fingerprint", AllowedPurposes: "task_backup"}
+			if err := db.Create(&key).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Model(&model.Node{}).Where("id = ?", task.NodeID).Updates(map[string]any{"auth_type": "key", "ssh_key_id": key.ID}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Model(&model.Task{}).Where("id = ?", task.ID).Update("enabled", false).Error; err != nil {
+				t.Fatal(err)
+			}
+			service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, scopedObservationProber(backupasset.ProviderRsync))
+			if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: task.ID}, RequestContext{}); err != nil {
+				t.Fatal(err)
+			}
+			var current model.Task
+			if err := db.First(&current, task.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			revision, err := managedRsyncTaskRevision(current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := service.loadRsyncVersioningPreflightPlan(context.Background(), backupasset.RsyncVersioningPreflightRequest{
+				TaskID: task.ID, ExpectedTaskRevision: revision, RequestedMode: backupasset.PublicationVersionedFullCopy,
+			}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verify := func() error {
+				return db.Transaction(func(tx *gorm.DB) error {
+					_, _, _, _, err := lockAndVerifyRsyncLegacyAuthorityTx(context.Background(), tx, task.ID, revision, plan, 0)
+					return err
+				})
+			}
+			if err := verify(); err != nil {
+				t.Fatalf("unchanged authority rejected: %v", err)
+			}
+			switch change {
+			case "node":
+				err = db.Model(&model.Node{}).Where("id = ?", task.NodeID).Update("tags", "changed").Error
+			case "key":
+				err = db.Model(&model.SSHKey{}).Where("id = ?", key.ID).Update("disabled", true).Error
+			case "source":
+				err = db.Model(&model.Task{}).Where("id = ?", task.ID).UpdateColumn("rsync_source", "/other-source").Error
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := verify(); !errors.Is(err, backupasset.ErrConflict) {
+				t.Fatalf("changed %s accepted: %v", change, err)
+			}
+		})
+	}
 }
 
 func TestRsyncVersioningActivationRejectsReplacedAccessBindingAndNodeHostDrift(t *testing.T) {

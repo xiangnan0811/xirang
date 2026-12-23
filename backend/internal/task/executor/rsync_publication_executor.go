@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"xirang/backend/internal/backupasset"
@@ -52,6 +53,9 @@ func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context
 		return PublicationExecutionResult{}, fmt.Errorf("%w: managed Rsync publication executor unavailable", backupasset.ErrInvalidState)
 	}
 	input := cloneRsyncTreePublicationInput(*request.RsyncTreeInput)
+	if input.NamespaceProof != nil || input.BeforeTransfer != nil || input.BeforeCommit != nil {
+		return PublicationExecutionResult{}, fmt.Errorf("%w: managed Rsync proof must be executor-derived", backupasset.ErrInvalidState)
+	}
 	if input.Source.LocalPath != "" || input.Source.Remote != nil {
 		return PublicationExecutionResult{}, fmt.Errorf("%w: managed Rsync source must be executor-derived", backupasset.ErrInvalidState)
 	}
@@ -61,12 +65,36 @@ func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context
 		if request.ComposedCapture != nil {
 			return PublicationExecutionResult{}, fmt.Errorf("%w: unexpected composed capture", backupasset.ErrInvalidState)
 		}
-		resolved, cleanup, resolveErr := managedRsyncSourceForTask(ctx, request.Task)
-		if resolveErr != nil {
-			return PublicationExecutionResult{}, resolveErr
+		if strings.TrimSpace(request.Task.Node.Host) != "" {
+			pinned := prepareComposedPinnedHosts()
+			if pinned == nil {
+				return PublicationExecutionResult{}, fmt.Errorf("managed remote sender requires strictly pinned hosts without auto-accept")
+			}
+			defer pinned.cleanup()
+			identity, fsid, probeErr := probeManagedRsyncSender(ctx, request.Task, input.ManagedRoot, pinned, input.ManifestLimits.MaxEntries)
+			if probeErr != nil {
+				return PublicationExecutionResult{}, probeErr
+			}
+			resolved, cleanup, resolveErr := managedRsyncSourceForTask(ctx, request.Task)
+			if resolveErr != nil {
+				return PublicationExecutionResult{}, resolveErr
+			}
+			defer cleanup()
+			resolved.Remote.Transport.KnownHostsFile = pinned.file
+			resolved.Remote.Transport.Pinned = true
+			source = resolved
+			if err := configureManagedRemoteCapture(&input, request, identity, fsid); err != nil {
+				return PublicationExecutionResult{}, err
+			}
+		} else {
+			resolved, cleanup, resolveErr := managedRsyncSourceForTask(ctx, request.Task)
+			if resolveErr != nil {
+				return PublicationExecutionResult{}, resolveErr
+			}
+			defer cleanup()
+			source = resolved
+			configureManagedLocalCapture(ctx, &input, request, source.LocalPath)
 		}
-		defer cleanup()
-		source = resolved
 	case "composed":
 		if request.ComposedCapture == nil || attempt.PublicationMode != backupasset.PublicationVersionedFullCopy {
 			return PublicationExecutionResult{}, fmt.Errorf("%w: composed backup requires its prepared full-copy source", backupasset.ErrInvalidState)
@@ -226,7 +254,7 @@ func managedRsyncRemoteSource(ctx context.Context, node model.Node, source strin
 	}
 	writeRsyncCredentialAudit(ctx, node, credential, credentialaudit.OutcomeSuccess, "managed_rsync_key_prepare", nil)
 	return provider.RsyncTreeRemoteSource{
-		User: user, Host: strings.TrimSpace(node.Host), Path: source, UseSudoRsync: NeedsSudo(node),
+		User: user, Host: strings.TrimSpace(node.Host), Path: filepath.Clean(source), UseSudoRsync: NeedsSudo(node),
 		Transport: transport,
 	}, cleanup, nil
 }

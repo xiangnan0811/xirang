@@ -101,10 +101,10 @@ func TestActivateComposedBackupCreatesManagedBindingWithoutBaseline(t *testing.T
 	if _, err := encodeManagedRsyncBindingDocumentV2(unknown); err == nil {
 		t.Fatal("unknown root identity scheme accepted")
 	}
-	nonComposed := document
-	nonComposed.SourceKind = ""
-	if _, err := encodeManagedRsyncBindingDocumentV2(nonComposed); err == nil {
-		t.Fatal("durable root identity accepted for non-composed binding")
+	wrongMode := document
+	wrongMode.PublicationMode = backupasset.PublicationVersionedHardlink
+	if _, err := encodeManagedRsyncBindingDocumentV2(wrongMode); err == nil {
+		t.Fatal("hardlink mode accepted for composed binding")
 	}
 	var current model.Task
 	if err := db.First(&current, task.ID).Error; err != nil {

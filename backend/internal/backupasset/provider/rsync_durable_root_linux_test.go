@@ -177,6 +177,16 @@ func TestRsyncRootIdentitySelectorCodec(t *testing.T) {
 	attempt.RootIdentityScheme = RsyncRootIdentityDurableV1
 	attempt.PublicationMode = backupasset.PublicationVersionedHardlink
 	if err := attempt.Validate(); err == nil {
-		t.Fatal("durable hardlink attempt accepted")
+		t.Fatal("hardlink attempt without a parent accepted")
+	}
+	attempt.ParentRecoveryPointID = strings.Repeat("4", 32)
+	attempt.ParentCommitDigest = strings.Repeat("5", 64)
+	attempt.ParentManifestDigest = strings.Repeat("6", 64)
+	marker, err = encodeRsyncTreeAttemptMarkerV1(attempt, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded, err := decodeRsyncTreeAttemptMarkerV1(marker, key); err != nil || decoded != attempt {
+		t.Fatalf("durable hardlink marker round trip: %+v %v", decoded, err)
 	}
 }

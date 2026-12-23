@@ -47,6 +47,34 @@ func TestComposedNamespaceUsesCommittedPointWithoutSourceNode(t *testing.T) {
 	}
 }
 
+func TestOfflineRsyncNeverOpensSource(t *testing.T) {
+	fixture := newRecoverySourceNamespaceAuthorityFixture(t)
+	fixture.request.offlineRsync = true
+	fixture.snapshot = recoverySourceNamespaceSnapshot{
+		sourceRef: fixture.request.sourceRef, producingTaskID: fixture.request.producingTaskID,
+		offlineRsync: true, pointRevision: 2, producingTaskRunID: 99,
+		namespaceEnvelope: "private-evidence", namespaceDigest: "sealed",
+		repositoryBindingRevision: fixture.request.repositoryBindingRevision, provenanceRevision: fixture.request.provenanceRevision,
+	}
+	fixture.durable.captured, fixture.durable.revalidated = fixture.snapshot, fixture.snapshot
+	observation, err := fixture.authority.observe(context.Background(), fixture.request, fixture.pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fixture.opener.calls != 0 || observation.proof.composedSource || observation.proof.namespaceDigest != "sealed" {
+		t.Fatal("ordinary capture used a live source or changed classification")
+	}
+	if err := observation.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fixture.durable.revalidated.namespaceDigest = "swapped"
+	if err := fixture.authority.db.Transaction(func(tx *gorm.DB) error {
+		return observation.revalidateTx(context.Background(), tx)
+	}); !errors.Is(err, backupasset.ErrConflict) || fixture.opener.calls != 0 {
+		t.Fatalf("proof changed after observation: %v", err)
+	}
+}
+
 func TestComposedNamespaceRejectsInvalidPointIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -103,6 +131,14 @@ func newComposedEligibilityHarness(t *testing.T) *recoveryEligibilityHarness {
 }
 
 func TestComposedEligibilityUsesFilesystemEvidenceAcrossNamespaces(t *testing.T) {
+	testCapturedFilesystemIsolation(t, true)
+}
+
+func TestOfflineRsyncEligibilityUsesFilesystemEvidence(t *testing.T) {
+	testCapturedFilesystemIsolation(t, false)
+}
+
+func testCapturedFilesystemIsolation(t *testing.T, composed bool) {
 	for _, tc := range []struct {
 		name    string
 		path    string
@@ -116,6 +152,9 @@ func TestComposedEligibilityUsesFilesystemEvidenceAcrossNamespaces(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newComposedEligibilityHarness(t)
+			h.source.namespaceCaptured.composedSource = composed
+			h.source.namespaceCaptured.offlineRsync = !composed
+			h.source.namespaceDurable = &lateRecoverySourceNamespaceDurable{current: h.source.namespaceCaptured}
 			h.root.current.Locator = tc.path
 			h.target.current.CanonicalRoot = tc.path
 			h.target.current.targetFilesystemID = tc.fsid

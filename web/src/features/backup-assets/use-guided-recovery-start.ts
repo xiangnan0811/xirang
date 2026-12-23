@@ -226,15 +226,24 @@ interface PlanCache {
 }
 
 /** Only an exact closed 409 reason with no parameters gets a specialized message. */
-function isClosedConflictReason(error: unknown, expectedCode: string): boolean {
-  if (!(error instanceof ApiError) || error.status !== 409) return false;
-  if (error.httpStatus !== undefined && error.httpStatus !== 409) return false;
+function classifyConflict(error: ApiError): GuidedStartError {
+  if (error.httpStatus !== undefined && error.httpStatus !== 409) return "conflict";
   const reason: unknown = (error.detail as { data?: { reason?: unknown } | null } | null | undefined)?.data?.reason;
-  if (typeof reason !== "object" || reason === null || Array.isArray(reason)) return false;
+  if (typeof reason !== "object" || reason === null || Array.isArray(reason)) return "conflict";
   const { code, params, ...rest } = reason as { code?: unknown; params?: unknown };
-  if (code !== expectedCode || Object.keys(rest).length > 0) return false;
-  return params === undefined ||
-    (typeof params === "object" && params !== null && !Array.isArray(params) && Object.keys(params).length === 0);
+  if (Object.keys(rest).length > 0 || (params !== undefined &&
+    (typeof params !== "object" || params === null || Array.isArray(params) || Object.keys(params).length > 0))) {
+    return "conflict";
+  }
+  switch (code) {
+    case "composed_source_namespace_missing":
+    case "rsync_source_namespace_missing":
+      return "source_proof_missing";
+    case "guided_scan_failed":
+      return "guided_scan_failed";
+    default:
+      return "conflict";
+  }
 }
 
 function classify(error: unknown): GuidedStartError {
@@ -244,9 +253,7 @@ function classify(error: unknown): GuidedStartError {
     if (error.status === 400) return "invalid";
     if (error.status === 401 || error.status === 403) return "forbidden";
     if (error.status === 404) return "not_found";
-    if (isClosedConflictReason(error, "composed_source_namespace_missing")) return "source_proof_missing";
-    if (isClosedConflictReason(error, "guided_scan_failed")) return "guided_scan_failed";
-    if (error.status === 409) return "conflict";
+    if (error.status === 409) return classifyConflict(error);
     if (error.status === 429) return "rate_limited";
   }
   return "unavailable";
@@ -529,7 +536,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         } catch (error) {
           // A missing source proof is a property of the recovery point: a fresh plan would only fail again.
           if (!reused || !(error instanceof ApiError) || (error.status !== 404 && error.status !== 409) ||
-            isClosedConflictReason(error, "composed_source_namespace_missing")) throw error;
+            (error.status === 409 && classifyConflict(error) === "source_proof_missing")) throw error;
           if (!live()) return;
           cache = { binding, idempotencyKey: newKey("guided-plan"), plan: null };
           planCacheRef.current = cache;

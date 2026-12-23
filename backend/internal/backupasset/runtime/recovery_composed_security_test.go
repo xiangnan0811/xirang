@@ -192,7 +192,7 @@ func TestComposedRecoveryPointProjectionPostgres(t *testing.T) {
 			id text PRIMARY KEY, repository_id text NOT NULL, producing_task_id bigint,
 			producing_task_run_id bigint, producing_node_id_snapshot bigint NOT NULL DEFAULT 0,
 			semantics text NOT NULL, state text NOT NULL, lineage_json text NOT NULL,
-			composed_source boolean NOT NULL, encrypted_source_namespace text NOT NULL
+			composed_source boolean NOT NULL, encrypted_source_namespace text NOT NULL, encrypted_rsync_namespace text
 		) ON COMMIT DROP`).Error; err != nil {
 			return err
 		}

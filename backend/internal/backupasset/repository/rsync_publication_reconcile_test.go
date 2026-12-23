@@ -25,7 +25,7 @@ func TestRsyncCommittedComposedNamespaceWarning(t *testing.T) {
 	}{
 		{name: "missing composed proof", composed: true, wantWarn: true},
 		{name: "composed proof present", composed: true, proof: "sealed-proof"},
-		{name: "ordinary point", composed: false},
+		{name: "ordinary point without proof", wantWarn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture, claim, markerKey, fact := namespaceWarningFixture(t, tc.composed, tc.proof)
@@ -51,7 +51,11 @@ func TestRsyncCommittedComposedNamespaceWarning(t *testing.T) {
 			if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &event); err != nil {
 				t.Fatalf("expected exactly one JSON warning: %s: %v", output.String(), err)
 			}
-			if event["level"] != "warn" || event["module"] != "backup_repository" || event["reason"] != "composed_source_namespace_missing" ||
+			reason := "composed_source_namespace_missing"
+			if !tc.composed {
+				reason = "rsync_source_namespace_missing"
+			}
+			if event["level"] != "warn" || event["module"] != "backup_repository" || event["reason"] != reason ||
 				event["point_id"] != claim.point.ID || event["task_run_id"] != float64(claim.attempt.TaskRunID) {
 				t.Fatalf("unexpected warning fields: %v", event)
 			}
