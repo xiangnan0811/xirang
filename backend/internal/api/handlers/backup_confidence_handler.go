@@ -387,7 +387,7 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 		}
 	}
 	if ctx.LatestDrill == nil {
-		item.addFinding("drill_missing", "warning", "缺少恢复演练证据", 20, "run_restore_drill", "执行一次完整恢复演练")
+		item.addFinding("drill_missing", "warning", "缺少恢复演练证据", 20, "inspect_recovery_point", "生产演练未开放，请在备份文件中检查具体恢复点的限制")
 		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "drill", Status: "missing", Message: buildDrillEvidenceMessage(nil)})
 	} else {
 		item.Evidence = append(item.Evidence, backupConfidenceEvidence{
@@ -400,9 +400,9 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 		})
 		if !ctx.LatestDrill.ConfidenceEligible {
 			if ctx.LatestDrill.Status == "failed" {
-				item.addFinding("drill_failed", "critical", drillFailureMessage(ctx.LatestDrill), 35, "rerun_restore_drill", "修复恢复演练失败原因后重新执行")
+				item.addFinding("drill_failed", "critical", drillFailureMessage(ctx.LatestDrill), 35, "inspect_recovery_point", "查看历史失败原因并核对恢复点，生产演练未开放")
 			} else {
-				item.addFinding("drill_not_confident", "warning", "最近恢复演练不能作为可信恢复证据", 24, "rerun_restore_drill", "重新执行一次完整恢复演练")
+				item.addFinding("drill_not_confident", "warning", "最近恢复演练不能作为可信恢复证据", 24, "inspect_recovery_point", "在备份文件中核对恢复点，生产演练未开放")
 			}
 		}
 	}
@@ -421,7 +421,7 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 		} else if strings.HasPrefix(alert.ErrorCode, "XR-VRFY-") {
 			item.addFinding("verification_alert", "warning", "存在未解决的备份校验告警", 16, "resolve_verify_alert", "查看校验告警并修复差异")
 		} else if strings.HasPrefix(alert.ErrorCode, "XR-DRILL-") {
-			item.addFinding("drill_alert", "critical", "存在未解决的恢复演练告警", 24, "resolve_drill_alert", "处理恢复演练告警并重新演练")
+			item.addFinding("drill_alert", "critical", "存在未解决的恢复演练告警", 24, "resolve_drill_alert", "查看历史演练证据并处理告警，生产演练未开放")
 		}
 	}
 

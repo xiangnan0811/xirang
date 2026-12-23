@@ -69,7 +69,7 @@ check_ancestry() {
   done
 }
 check_ancestry
-[ -w "$parent" ] && [ -x "$parent" ] || exit 1
+[ -w "$parent" ] && [ -x "$parent" ] && [ -r "$parent" ] || exit 43
 exec 3< "$parent"
 held=$(stat -Lc '%d %i' /proc/self/fd/3) || exit 1
 mount=$(awk '$1 == "mnt_id:" { print $2; found=1 } END { if (!found) exit 1 }' /proc/self/fdinfo/3) || exit 1
@@ -261,6 +261,9 @@ func observeGuidedDirectPhysicalWithContinue(ctx context.Context, client *ssh.Cl
 			var exitErr *ssh.ExitError
 			if errors.As(waitErr, &exitErr) && exitErr.ExitStatus() == 42 {
 				return zero, zero, 0, 0, ErrRecoveryTargetChanged
+			}
+			if exitErr != nil && exitErr.ExitStatus() == 43 {
+				return zero, zero, 0, 0, diagnosePreflightFailure(ctx, "", "target_permission", waitErr, ErrRecoveryTargetUnavailable)
 			}
 			return zero, zero, 0, 0, diagnosePreflightFailure(ctx, "", "target_probe", waitErr, ErrRecoveryTargetUnavailable)
 		}
@@ -470,7 +473,7 @@ func observeGuidedDirectTargetWithLeafPolicy(ctx context.Context, candidate guid
 	protectedPaths := []string{protectedBase, backup}
 	for _, protected := range protectedPaths {
 		if protected != "" && (fileaccess.Contains(protected, parent) || fileaccess.Contains(parent, protected)) {
-			return zero, diagnosePreflightFailure(ctx, "", "target_state", nil, ErrRecoveryTargetUnavailable)
+			return zero, diagnosePreflightFailure(ctx, "", "target_protected", nil, ErrRecoveryTargetUnavailable)
 		}
 	}
 	var observedAt time.Time

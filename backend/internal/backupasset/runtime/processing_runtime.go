@@ -685,6 +685,9 @@ func (runtime *managedProcessingRuntime) recoverySecurityObservation(
 		return managedProcessingRecoverySecurityObservation{}, fmt.Errorf("%w: Processing signature bundle unavailable", backupasset.ErrCapabilityUnavailable)
 	}
 	evidence, found, err := runtime.currentMalwareEvidence(nonNilRuntimeContext(ctx), asset, profile, pipeline)
+	if err == nil && !found && asset.Size > profile.Limits.MaxInputBytes {
+		return managedProcessingRecoverySecurityObservation{}, recovery.ErrGuidedScanLimit
+	}
 	if err != nil || !found || evidence.PlaintextSize <= 0 {
 		return managedProcessingRecoverySecurityObservation{}, fmt.Errorf("%w: current malware evidence unavailable", backupasset.ErrCapabilityUnavailable)
 	}
@@ -850,7 +853,7 @@ func (runtime *managedProcessingRuntime) guidedMalwareAdmission(ctx context.Cont
 		return false, err
 	}
 	if asset.Size > profile.Limits.MaxInputBytes {
-		return false, managedRecoveryEligibilityUnavailable()
+		return false, recovery.ErrGuidedScanLimit
 	}
 	requester, ok := runtime.malwareWork.(processingMalwareWorkOnceRequester)
 	if !ok {

@@ -97,6 +97,40 @@ func TestCatalogDiffIsExactCompositePagedAndOfflineMetadataOnly(t *testing.T) {
 	}
 }
 
+func TestCatalogDiffResticWeakUpgradeDoesNotClaimContentChanges(t *testing.T) {
+	db, _ := openCatalogBehaviorSQLite(t)
+	now := time.Date(2026, 7, 17, 17, 0, 0, 0, time.UTC)
+	fixture := seedCatalogOwnershipFixture(t, db, now)
+	if err := db.Model(&model.BackupRepository{}).Where("id = ?", strings.Repeat("1", 32)).Update("provider_kind", backupasset.ProviderRestic).Error; err != nil {
+		t.Fatal(err)
+	}
+	base := seedCatalogServiceGeneration(t, db, fixture.ownedPointID, 1, true, GenerationComplete, now)
+	compare := seedCatalogServiceGeneration(t, db, fixture.unlinkedPointID, 1, true, GenerationComplete, now)
+	for i, gen := range []model.CatalogGeneration{base, compare} {
+		entry := seedCatalogServiceEntry(t, db, gen, strings.Repeat("a", 64), nil, "a.txt", "a.txt", backupasset.CatalogEntryFile, 8, now)
+		fingerprint, strength := "", "none"
+		if i == 1 {
+			fingerprint, strength = strings.Repeat("b", 64), "weak"
+		}
+		if err := db.Model(&model.CatalogEntry{}).Where("generation_id = ? AND entry_id = ?", gen.ID, entry.EntryID).Updates(map[string]any{"fingerprint": fingerprint, "fingerprint_strength": strength}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := newCatalogServiceForTest(t, db, now)
+	scope := AuthorizationScope{Role: "operator", UserID: fixture.operatorID}
+	request := DiffRequest{BaseRecoveryPointID: base.RecoveryPointID, CompareRecoveryPointID: compare.RecoveryPointID}
+	if page, err := service.Diff(context.Background(), scope, request); err != nil || len(page.Items) != 0 {
+		t.Fatalf("upgrade-only change: %+v %v", page, err)
+	}
+	if err := db.Model(&model.CatalogEntry{}).Where("generation_id = ?", compare.ID).Update("size", 9).Error; err != nil {
+		t.Fatal(err)
+	}
+	page, err := service.Diff(context.Background(), scope, request)
+	if err != nil || len(page.Items) != 1 || strings.Join(page.Items[0].ChangedFields, ",") != "size" || page.Items[0].ContentEquality != ContentUnknown {
+		t.Fatalf("metadata change: %+v %v", page, err)
+	}
+}
+
 func TestCatalogDiffRejectsUnownedSamePointAndStaleGenerationCursor(t *testing.T) {
 	db, _ := openCatalogBehaviorSQLite(t)
 	now := time.Date(2026, 7, 17, 18, 0, 0, 0, time.UTC)

@@ -38,6 +38,18 @@ func TestGuidedDirectProbeScriptPinsParentWithoutWriting(t *testing.T) {
 		output, err := exec.Command("sh", "-c", command).Output()
 		return strings.Fields(string(output)), err
 	}
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(parent, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		_, err := run("denied")
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 43 {
+			t.Fatalf("unwritable parent: %v", err)
+		}
+		if err := os.Chmod(parent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	fields, err := run("fresh ' ; touch injected")
 	if err != nil || len(fields) != 10 || fields[7] != "0" || fields[8] != "0" || fields[9] != "0" {
 		t.Fatalf("probe failed: %v, %v", fields, err)

@@ -11,12 +11,28 @@ import (
 	"xirang/backend/internal/backupasset"
 )
 
+func TestResticManifestPreservesPublicationV1TagDigest(t *testing.T) {
+	valid := readResticPublicationFixture(t, "manifest-valid.ndjson")
+	// Historical request/commit evidence uses link + NUL + point.
+	const want = "6b283be7e8dc4b7365628f3ec2eb691e91e6770b7cc081ab751f8957912f3b98"
+	for _, tags := range []string{`"xirang.link.v1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","xirang.point.v1.cccccccccccccccccccccccccccccccc"`, `"xirang.point.v1.cccccccccccccccccccccccccccccccc","xirang.link.v1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"`} {
+		body := bytes.Replace(valid, []byte(`"xirang.link.v1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","xirang.point.v1.cccccccccccccccccccccccccccccccc"`), []byte(tags), 1)
+		manifest, err := buildResticManifestForTest(t, body, manifestLimitsForTest())
+		if err != nil || manifest.Completeness != backupasset.ManifestComplete || manifest.ObservedTagDigest != want {
+			t.Fatalf("tags=%s evidence=%+v err=%v", tags, manifest, err)
+		}
+	}
+}
+
 func TestResticManifestRequiresExactIdentityIDTagsOriginalAndTime(t *testing.T) {
 	valid := readResticPublicationFixture(t, "manifest-valid.ndjson")
 	for _, test := range []struct {
 		name string
 		body []byte
 	}{
+		{"duplicate tag", bytes.Replace(valid, []byte("xirang.point.v1.cccccccccccccccccccccccccccccccc"), []byte("xirang.link.v1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), 1)},
+		{"missing tag", bytes.Replace(valid, []byte(`,"xirang.point.v1.cccccccccccccccccccccccccccccccc"`), nil, 1)},
+		{"substituted point", bytes.Replace(valid, []byte("xirang.point.v1.cccccccccccccccccccccccccccccccc"), []byte("xirang.point.v1.dddddddddddddddddddddddddddddddd"), 1)},
 		{"wrong full ID", bytes.Replace(valid, []byte(strings.Repeat("a", 64)), []byte(strings.Repeat("d", 64)), 1)},
 		{"extra tag", bytes.Replace(valid, []byte(`"tags":["xirang.link.v1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","xirang.point.v1.cccccccccccccccccccccccccccccccc"]`), []byte(`"tags":["xirang.link.v1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","xirang.point.v1.cccccccccccccccccccccccccccccccc","extra"]`), 1)},
 		{"rewritten", readResticPublicationFixture(t, "manifest-rewritten.ndjson")},

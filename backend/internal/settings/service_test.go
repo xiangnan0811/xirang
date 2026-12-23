@@ -1854,6 +1854,17 @@ func TestBackupAssetProcessingCrossSettingBoundaries(t *testing.T) {
 	}
 }
 
+func TestRecoverySelectionWriteLimit(t *testing.T) {
+	service := NewService(setupTestDB(t))
+	const key = "backup_assets.recovery.max_selection_items"
+	if err := service.Validate(key, "10000"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Validate(key, "10001"); err == nil {
+		t.Fatal("accepted a selection larger than the executor supports")
+	}
+}
+
 func TestMaxDurationValidation(t *testing.T) {
 	service := NewService(setupTestDB(t))
 	if err := service.Validate("backup_assets.catalog_build_timeout", "24h"); err != nil {

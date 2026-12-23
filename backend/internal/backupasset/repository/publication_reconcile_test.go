@@ -68,7 +68,7 @@ func TestProcessVerifyingPointOutcomeSelectsImmutableSameTaskPreviousCommittedPo
 		return provider.ResticManifestV1{
 			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestComplete, EntryCount: 1, LogicalBytes: 1, Fidelity: provider.ResticManifestFidelityV1(),
-			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 		}, nil
 	}
 
@@ -103,7 +103,7 @@ func TestProcessVerifyingPointUsesFreshFenceAndOriginalDeadline(t *testing.T) {
 		return provider.ResticManifestV1{
 			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestComplete, EntryCount: 2, LogicalBytes: 3456, Fidelity: provider.ResticManifestFidelityV1(),
-			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 		}, nil
 	}
 
@@ -119,7 +119,8 @@ func TestProcessVerifyingPointUsesFreshFenceAndOriginalDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	if point.State != string(backupasset.RecoveryPointCommitted) || point.CommittedAt == nil || point.CapturedAt == nil || !point.CapturedAt.Equal(commit.CaptureStartedAt) ||
-		point.ManifestDigest != strings.Repeat("d", 64) || point.EntryCount != 2 || point.LogicalBytes != 3456 {
+		point.ManifestDigest != strings.Repeat("d", 64) || point.EntryCount != 2 || point.LogicalBytes != 3456 ||
+		point.PhysicalAvailability != string(backupasset.PhysicalOnline) || point.ObservedAt != nil {
 		t.Fatalf("committed point=%+v", point)
 	}
 	var manifests []model.RecoveryPointManifest
@@ -139,6 +140,78 @@ func TestProcessVerifyingPointUsesFreshFenceAndOriginalDeadline(t *testing.T) {
 	var active int64
 	if err := fixture.db.Model(&model.RecoveryPointLease{}).Where("recovery_point_id = ? AND status = ?", point.ID, backupasset.LeaseActive).Count(&active).Error; err != nil || active != 0 {
 		t.Fatalf("active manifest lease=%d err=%v", active, err)
+	}
+	for _, state := range []backupasset.PhysicalAvailability{backupasset.PhysicalOffline, backupasset.PhysicalMissing, backupasset.PhysicalUnknown} {
+		if err := fixture.db.Model(&model.RecoveryPoint{}).Where("id = ?", point.ID).Update("physical_availability", state).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := execution.RecordProviderCommit(context.Background(), resticProviderCommit(commit)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.service.ProcessPoint(context.Background(), point.ID); !errors.Is(err, backupasset.ErrConflict) {
+			t.Fatalf("terminal replay: %v", err)
+		}
+		var historical model.RecoveryPoint
+		if err := fixture.db.First(&historical, "id = ?", point.ID).Error; err != nil || historical.PhysicalAvailability != string(state) {
+			t.Fatalf("replay overwrote %s: %s err=%v", state, historical.PhysicalAvailability, err)
+		}
+	}
+}
+
+func TestProcessVerifyingPointPreservesCurrentResticAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		repositoryStatus backupasset.RepositoryStatus
+		pointStatus      backupasset.PhysicalAvailability
+		changeRevision   bool
+	}{
+		{name: "offline repository", repositoryStatus: backupasset.RepositoryOffline, pointStatus: backupasset.PhysicalUnknown},
+		{name: "offline point", pointStatus: backupasset.PhysicalOffline},
+		{name: "missing point", pointStatus: backupasset.PhysicalMissing},
+		{name: "changed capability revision", changeRevision: true, pointStatus: backupasset.PhysicalUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newPublicationFixture(t, true, publication.AdmissionManaged)
+			fixture.connectExactResticBinding(t)
+			execution, err := fixture.service.Prepare(context.Background(), fixture.run())
+			if err != nil {
+				t.Fatal(err)
+			}
+			evidence := resticProviderCommit(fixture.commitEvidence())
+			start, err := execution.RecordProviderCommit(context.Background(), evidence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pointID := start.RecoveryPointID
+			fixture.manifest.build = func(_ context.Context, attempt provider.ResticAttemptV1, commit provider.ResticCommitV1, _ provider.ManifestLimits) (provider.ResticManifestV1, error) {
+				switch {
+				case tc.changeRevision:
+					err = fixture.db.Model(&model.BackupRepository{}).Where("id = ?", attempt.RepositoryID).Update("capability_revision", attempt.CapabilityRevision+1).Error
+				case tc.repositoryStatus != "":
+					err = fixture.db.Model(&model.BackupRepository{}).Where("id = ?", attempt.RepositoryID).Update("status", tc.repositoryStatus).Error
+				default:
+					err = fixture.db.Model(&model.RecoveryPoint{}).Where("id = ?", pointID).Update("physical_availability", tc.pointStatus).Error
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				return provider.ResticManifestV1{DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
+					Completeness: backupasset.ManifestComplete, EntryCount: 1, LogicalBytes: 16, Fidelity: provider.ResticManifestFidelityV1(),
+					HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags)}, nil
+			}
+			_, err = fixture.service.ProcessPoint(context.Background(), pointID)
+			if tc.changeRevision {
+				if !errors.Is(err, backupasset.ErrConflict) {
+					t.Fatalf("capability drift: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			var stored model.RecoveryPoint
+			if err := fixture.db.First(&stored, "id = ?", pointID).Error; err != nil || stored.PhysicalAvailability != string(tc.pointStatus) {
+				t.Fatalf("stale online promotion: %s, %v", stored.PhysicalAvailability, err)
+			}
+		})
 	}
 }
 
@@ -160,7 +233,7 @@ func TestProcessVerifyingPointRejectsLateManifestAfterTakeover(t *testing.T) {
 		return provider.ResticManifestV1{
 			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestComplete, EntryCount: 1, LogicalBytes: 1, Fidelity: provider.ResticManifestFidelityV1(),
-			HeaderCapturedAt: fixture.commitEvidence().CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			HeaderCapturedAt: fixture.commitEvidence().CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 		}, nil
 	}
 	result := make(chan error, 1)
@@ -237,7 +310,7 @@ func TestProcessVerifyingPointPersistsInactivePartialDiagnosticAndFailsResourceL
 		return provider.ResticManifestV1{
 			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestPartial, EntryCount: 1, LogicalBytes: 1, Fidelity: provider.ResticManifestFidelityV1(),
-			HeaderCapturedAt: fixture.commitEvidence().CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			HeaderCapturedAt: fixture.commitEvidence().CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 			FailureCode: backupasset.FailureProviderResourceLimit,
 		}, nil
 	}
@@ -288,6 +361,12 @@ func TestReconcilePreparingKnownExitZeroRebuildsFromValidStoredSummary(t *testin
 	fixture.publisher.lookup = func(_ context.Context, recovered provider.ResticAttemptV1) ([]provider.ResticSnapshotObservation, error) {
 		if recovered.RequiredTags != attempt.RequiredTags || recovered.RecoveryPointID != attempt.RecoveryPointID {
 			t.Fatalf("reconcile attempt=%+v want tags/point from %+v", recovered, attempt)
+		}
+		audit := recovered.Access.AdapterData.(provider.ResticRuntimeAccess).Command.Audit
+		actor := recovered.Audit.Actor
+		if audit.TaskID == nil || *audit.TaskID != attempt.TaskID || audit.TaskRunID == nil || *audit.TaskRunID != attempt.TaskRunID ||
+			audit.CorrelationID != recovered.Audit.CorrelationID || audit.UserID != actor.UserID || audit.Username != actor.Username || audit.Role != actor.Role {
+			t.Fatal("Restic lookup lost the producing run or reconciliation actor")
 		}
 		return []provider.ResticSnapshotObservation{{
 			RepositoryIdentity: fixture.attemptIdentity(), NativePointID: commit.NativePointID, SnapshotTime: commit.CaptureStartedAt,
@@ -520,6 +599,36 @@ func TestHasUnresolvedPublicationRejectsInvalidLaterPointInsteadOfReportingReady
 	}
 }
 
+func TestProcessVerifyingPointRejectsSubstitutedTagDigest(t *testing.T) {
+	fixture := newPublicationFixture(t, true, publication.AdmissionManaged)
+	fixture.connectExactResticBinding(t)
+	execution, err := fixture.service.Prepare(context.Background(), fixture.run())
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := fixture.commitEvidence()
+	if _, err := execution.RecordProviderCommit(context.Background(), resticProviderCommit(commit)); err != nil {
+		t.Fatal(err)
+	}
+	fixture.manifest.build = func(_ context.Context, attempt provider.ResticAttemptV1, _ provider.ResticCommitV1, _ provider.ManifestLimits) (provider.ResticManifestV1, error) {
+		tags := attempt.RequiredTags
+		tags[1] = "xirang.point.v1." + strings.Repeat("f", 32)
+		return provider.ResticManifestV1{
+			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
+			Completeness: backupasset.ManifestComplete, EntryCount: 1, LogicalBytes: 1, Fidelity: provider.ResticManifestFidelityV1(),
+			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(tags),
+		}, nil
+	}
+	pointID := resticAttemptForExecution(t, execution).RecoveryPointID
+	if _, err := fixture.service.ProcessPoint(context.Background(), pointID); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("substituted tag digest: %v", err)
+	}
+	var stored model.RecoveryPoint
+	if err := fixture.db.First(&stored, "id = ?", pointID).Error; err != nil || stored.State != string(backupasset.RecoveryPointVerifying) {
+		t.Fatalf("tampered manifest changed point state to %q: %v", stored.State, err)
+	}
+}
+
 func TestProcessVerifyingPointTakesOverExpiredPublicationLease(t *testing.T) {
 	fixture := newPublicationFixture(t, true, publication.AdmissionManaged)
 	fixture.connectExactResticBinding(t)
@@ -543,7 +652,7 @@ func TestProcessVerifyingPointTakesOverExpiredPublicationLease(t *testing.T) {
 		return provider.ResticManifestV1{
 			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestComplete, EntryCount: 1, LogicalBytes: 1, Fidelity: provider.ResticManifestFidelityV1(),
-			HeaderCapturedAt: fixture.commitEvidence().CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			HeaderCapturedAt: fixture.commitEvidence().CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 		}, nil
 	}
 	if _, err := fixture.service.ProcessPoint(context.Background(), resticAttemptForExecution(t, execution).RecoveryPointID); err != nil {
@@ -933,7 +1042,7 @@ func TestProcessVerifyingPointTransientManifestErrorRemainsVerifying(t *testing.
 	if err := fixture.db.First(&point, "id = ?", pointID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if point.State != string(backupasset.RecoveryPointVerifying) {
+	if point.State != string(backupasset.RecoveryPointVerifying) || point.PhysicalAvailability != string(backupasset.PhysicalUnknown) {
 		t.Fatalf("transient manifest changed point=%+v", point)
 	}
 	var active int64
@@ -964,7 +1073,7 @@ func TestProcessVerifyingPointFailsDeterministicManifestRewrite(t *testing.T) {
 		return provider.ResticManifestV1{
 			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestPartial, EntryCount: 1, LogicalBytes: 1, Fidelity: provider.ResticManifestFidelityV1(),
-			HeaderCapturedAt: fixture.commitEvidence().CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			HeaderCapturedAt: fixture.commitEvidence().CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 			FailureCode: backupasset.FailureProviderSnapshotRewritten,
 		}, nil
 	}
@@ -984,7 +1093,7 @@ func TestProcessVerifyingPointFailsDeterministicManifestRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if point.State != string(backupasset.RecoveryPointFailed) || consistency.Code != backupasset.FailureProviderSnapshotRewritten || consistency.Completion != "" {
+	if point.State != string(backupasset.RecoveryPointFailed) || consistency.Code != backupasset.FailureProviderSnapshotRewritten || consistency.Completion != "" || point.PhysicalAvailability != string(backupasset.PhysicalUnknown) {
 		t.Fatalf("manifest rewrite point=%+v consistency=%+v", point, consistency)
 	}
 	var active int64
@@ -1023,7 +1132,7 @@ func runPublicationLeaseDeadlinePrecision(t *testing.T, engine string) {
 			return provider.ResticManifestV1{
 				DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 				Completeness: backupasset.ManifestComplete, EntryCount: 1, LogicalBytes: 1, Fidelity: provider.ResticManifestFidelityV1(),
-				HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+				HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 			}, nil
 		}
 		outcome, err := fixture.publication.service.ProcessPoint(ctx, fixture.attempt.RecoveryPointID)

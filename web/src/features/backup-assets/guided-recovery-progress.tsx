@@ -318,6 +318,16 @@ export function GuidedRecoveryProgress({
         />
       ) : null}
 
+      {view.filesPublished && view.terminal ? (
+        <InlineAlert tone="info" live={false}>
+          <p>{t(`${P}.verifyBusiness`)}</p>
+          <details className="mt-2">
+            <summary className="cursor-pointer">{t(`${P}.takeoverTitle`)}</summary>
+            <p>{t(`${P}.handover`)}</p>
+            <p>{t(`${P}.accessHelp`)}</p>
+          </details>
+        </InlineAlert>
+      ) : null}
       {failureKey !== null ? (
         <InlineAlert tone={view.summary === "failed" ? "critical" : "warning"}>
           <span className="block">{t(failureKey)}</span>

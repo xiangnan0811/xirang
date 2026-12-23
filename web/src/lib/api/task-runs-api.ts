@@ -62,6 +62,7 @@ type TaskRunResponse = {
   };
   drill_evidence?: RestoreDrillEvidenceResponse | null;
   composed_recovery_point_id?: unknown;
+  rsync_recovery_point_id?: unknown;
 };
 
 type TaskRunLogResponse = {
@@ -174,6 +175,7 @@ function mapLogLevel(raw?: string): LogEvent["level"] {
 
 function mapTaskRun(row: TaskRunResponse): TaskRunRecord {
   const composedRecoveryPointId = mapOpaqueBackupAssetId(row.composed_recovery_point_id);
+  const rsyncRecoveryPointId = mapOpaqueBackupAssetId(row.rsync_recovery_point_id);
   return {
     id: finiteNumber(row.id),
     taskId: finiteNumber(row.task_id),
@@ -189,6 +191,7 @@ function mapTaskRun(row: TaskRunResponse): TaskRunRecord {
     createdAt: formatTime(row.created_at),
     drillEvidence: mapDrillEvidence(row.drill_evidence),
     ...(composedRecoveryPointId === null ? {} : { composedRecoveryPointId }),
+    ...(rsyncRecoveryPointId === null ? {} : { rsyncRecoveryPointId }),
   };
 }
 

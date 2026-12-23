@@ -1096,13 +1096,13 @@ func (indexer *Indexer) RevokeActiveBuilds(ctx context.Context) error {
 }
 
 type catalogCandidatePoint struct {
-	ID                     string
-	RepositoryID           string
-	Semantics              string
-	SourceFingerprint      string
-	ManifestDigest         string
-	EntryCount             int64
-	NeedsStrongFingerprint bool
+	ID                      string
+	RepositoryID            string
+	Semantics               string
+	SourceFingerprint       string
+	ManifestDigest          string
+	EntryCount              int64
+	NeedsFingerprintRefresh bool
 }
 
 // catalogCandidateBaseQuery includes every point whose eligibility must be
@@ -1217,15 +1217,19 @@ func (indexer *Indexer) ListCandidates(
 		var points []catalogCandidatePoint
 		page := catalogCandidatePageQuery(tx, initialHighWaterID, limit).Select(`points.id, points.repository_id, points.semantics, points.source_fingerprint,
 			points.manifest_digest, points.entry_count,
-			(repositories.provider_kind = ? AND points.semantics IN ? AND EXISTS (
+			EXISTS (
 				SELECT 1 FROM catalog_generations AS generations
 				JOIN catalog_entries AS entries ON entries.generation_id = generations.id
 					AND entries.recovery_point_id = points.id
 				WHERE generations.recovery_point_id = points.id AND generations.is_active = ?
-					AND generations.state = ? AND entries.entry_type = ? AND entries.fingerprint_strength <> ?
-			)) AS needs_strong_fingerprint`,
-			backupasset.ProviderRsync, []string{string(backupasset.PointXirangManifest), string(backupasset.PointImportedBaseline)},
-			true, string(GenerationComplete), string(backupasset.CatalogEntryFile), string(FingerprintStrong)).Find(&points)
+					AND generations.state = ? AND entries.entry_type = ? AND (
+						(repositories.provider_kind = ? AND points.semantics IN ? AND entries.fingerprint_strength <> ?)
+						OR (repositories.provider_kind = ? AND points.semantics = ? AND entries.fingerprint_strength = ? AND entries.fingerprint = '')
+					)
+			) AS needs_fingerprint_refresh`,
+			true, string(GenerationComplete), string(backupasset.CatalogEntryFile),
+			backupasset.ProviderRsync, []string{string(backupasset.PointXirangManifest), string(backupasset.PointImportedBaseline)}, string(FingerprintStrong),
+			backupasset.ProviderRestic, backupasset.PointNativeSnapshot, string(FingerprintNone)).Find(&points)
 		if page.Error != nil {
 			return fmt.Errorf("list Catalog candidate points: %w", page.Error)
 		}
@@ -1311,7 +1315,7 @@ func catalogCandidateEligibleAt(point catalogCandidatePoint, generations []model
 			if active.ExpectedDigest != point.ManifestDigest || active.ExpectedEntryCount != point.EntryCount {
 				return true
 			}
-			if !point.NeedsStrongFingerprint {
+			if !point.NeedsFingerprintRefresh {
 				return false
 			}
 		}
@@ -1336,7 +1340,7 @@ func catalogCandidateEligibleAt(point catalogCandidatePoint, generations []model
 				return !now.Before(nextAt)
 			}
 		}
-		return point.NeedsStrongFingerprint
+		return point.NeedsFingerprintRefresh
 	}
 	if len(generations) == 0 {
 		return true

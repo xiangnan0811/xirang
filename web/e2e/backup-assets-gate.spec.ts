@@ -95,7 +95,20 @@ async function mockClosedFeature(page: Page) {
   });
 }
 
-async function mockLiveFeature(page: Page) {
+const guidedRepo = {
+  ...fixture.repositories[0], provider_kind: "rsync", version_mode: "full_copy_tree", immutability_level: "xirang_managed",
+  capabilities: { ...fixture.repositories[0].capabilities, native_history: false },
+};
+
+async function mockLiveFeature(page: Page, mode: "default" | "guided" | "composed" | "unknown-proof" = "default") {
+  const guided = mode !== "default";
+  const composed = mode === "composed" || mode === "unknown-proof";
+  const onlinePoints = guided ? fixture.recoveryPoints.online.map((point) => ({
+    ...point, semantics: "xirang_manifest", immutability_level: "xirang_managed", capabilities: guidedRepo.capabilities,
+    // A legacy response without a proof flag must still handle a refusal from the server.
+    composed_source: composed,
+    ...(mode === "unknown-proof" ? {} : { source_proof_stored: true }),
+  })) : fixture.recoveryPoints.online;
   await page.route("**/api/v1/**", async (route) => {
     const url = route.request().url();
     const method = route.request().method();
@@ -110,6 +123,21 @@ async function mockLiveFeature(page: Page) {
     }
     if (url.includes("/auth/me") || url.includes("/auth/captcha")) {
       await route.fulfill(envelope({ id: 1, username: "admin", role: "admin", totp_enabled: true, onboarded: true }));
+      return;
+    }
+    if (composed && method === "POST" && url.endsWith(`/recovery-points/${fixture.ids.onlineRecoveryPoint}/composed-sources`)) {
+      const point = onlinePoints[0];
+      const output = fixture.entries[2];
+      const catalog_generation_id = point.catalog.generation.id;
+      expect(route.request().postDataJSON()).toEqual({ schema_version: 1, catalog_generation_id });
+      await route.fulfill(envelope({
+        schema_version: 1, recovery_point_id: point.id, catalog_generation_id,
+        sources: [{
+          id: "project", kind: "files", output: output.name, output_type: output.entry_type,
+          captured_at: point.captured_at, verified: true, parent_ref: null,
+          output_ref: { recovery_point_id: point.id, entry_id: output.entry_id },
+        }],
+      }));
       return;
     }
     if (url.includes(`/backup-file-sources/nodes/${fileSourceNodeId}/sets`)) {
@@ -233,11 +261,11 @@ async function mockLiveFeature(page: Page) {
       return;
     }
     if (url.includes("/backup-repositories/") && url.includes("/recovery-points")) {
-      await route.fulfill(envelope({ items: fixture.recoveryPoints.online, next_cursor: null }));
+      await route.fulfill(envelope({ items: onlinePoints, next_cursor: null }));
       return;
     }
     if (url.includes("/backup-repositories")) {
-      await route.fulfill(envelope({ items: fixture.repositories, next_cursor: null }));
+      await route.fulfill(envelope({ items: guided ? [guidedRepo] : fixture.repositories, next_cursor: null }));
       return;
     }
     if (url.includes("/recovery-points/") && url.includes("/catalog-status")) {
@@ -282,7 +310,7 @@ async function mockLiveFeature(page: Page) {
       return;
     }
     if (/\/recovery-points\/[0-9a-f]{32}$/.test(url)) {
-      await route.fulfill(envelope(fixture.recoveryPoints.online[0]));
+      await route.fulfill(envelope(onlinePoints[0]));
       return;
     }
     if (
@@ -694,7 +722,7 @@ test("directory Up navigation restores origin focus on mobile at 200% text zoom"
 test("long backup actions stay readable at 200% mobile text zoom", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await seedSession(page, "en");
-  await mockLiveFeature(page);
+  await mockLiveFeature(page, "guided");
   await page.goto(liveRoute);
   await expect(page.getByRole("list", { name: "File list" })).toBeVisible();
   const checkbox = page.getByRole("checkbox", { name: /Select file or directory.*synthetic-audit/ });
@@ -727,17 +755,18 @@ test("long backup actions stay readable at 200% mobile text zoom", async ({ page
 test("restore opens from a labeled action and uses registered destination names", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await seedSession(page, "en");
-  await mockLiveFeature(page);
+  await mockLiveFeature(page, "guided");
   await page.route((url) => url.pathname === "/api/v1/nodes", (route) =>
-    route.fulfill(envelope([{ id: 9, name: "Test destination", host: "target.example.test" }])),
+    route.fulfill(envelope([{ id: 9, name: "Test destination", host: "target.example.test" }, { id: 10, name: "Other destination", host: "other.example.test" }])),
   );
   await page.route((url) => url.pathname === "/api/v1/settings/backup-assets/recovery/target-roots", async (route) => {
     expect(new URL(route.request().url()).searchParams.get("node_id")).toBe("9");
     await route.fulfill(envelope({ schema_version: 1, items: [{ node_id: 9, root_id: "test-root", safe_label: "Test restore area" }] }));
   });
+  await page.route("**/recovery-plans/guided/launch-options", (route) => route.fulfill(envelope(null, 503)));
   const planRequests: string[] = [];
   page.on("request", (request) => {
-    if (request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/recovery-plans") {
+    if (request.method() === "POST" && ["/api/v1/recovery-plans", "/api/v1/recovery-plans/guided"].includes(new URL(request.url()).pathname)) {
       planRequests.push(request.url());
     }
   });
@@ -745,12 +774,12 @@ test("restore opens from a labeled action and uses registered destination names"
   await page.getByRole("checkbox", { name: /Select file or directory.*synthetic-audit/ }).press("Space");
   await page.getByRole("button", { name: "Recover selected" }).click();
 
-  const dialog = page.getByRole("dialog", { name: "Recover backup assets" });
+  const dialog = page.getByRole("dialog", { name: en.backupAssets.guided.formTitle });
   await expect(dialog).toBeVisible();
-  await expect(dialog.getByLabel("Restore destination")).toBeDisabled();
-  await dialog.getByLabel("Target node").selectOption({ label: "Test destination" });
-  await dialog.getByLabel("Restore destination").selectOption({ label: "Test restore area" });
-  await expect(dialog.getByRole("button", { name: "Create recovery plan" })).toBeEnabled();
+  await expect(dialog.getByLabel(en.backupAssets.recovery.target.root)).toBeDisabled();
+  await dialog.getByLabel(en.backupAssets.recovery.target.node).selectOption({ label: "Test destination" });
+  await dialog.getByLabel(en.backupAssets.recovery.target.root).selectOption({ label: "Test restore area" });
+  await expect(dialog.getByRole("button", { name: en.guidedPreflight.form.submitCheck })).toBeEnabled();
   expect(planRequests).toEqual([]);
 });
 
@@ -758,8 +787,8 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
   const reloadDuringStart = scenario === "refresh during submission";
   await page.setViewportSize({ width: 390, height: 844 });
   await seedSession(page, "en");
-  await mockLiveFeature(page);
-  const repo = { ...fixture.repositories[0], provider_kind: "rsync", version_mode: "full_copy_tree" };
+  await mockLiveFeature(page, scenario === "a recovery point without source proof" ? "unknown-proof" : "composed");
+  const repo = guidedRepo;
   const planId = "a".repeat(32);
   const preflightId = "b".repeat(32);
   const jobId = "c".repeat(32);
@@ -939,7 +968,7 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
  * kept so the chosen finish can be checked on the wire.
  */
 async function mockGuidedReview(page: Page, previews: Array<Record<string, unknown> | number>) {
-  const repo = { ...fixture.repositories[0], provider_kind: "rsync", version_mode: "full_copy_tree" };
+  const repo = guidedRepo;
   const planId = "2".repeat(32);
   const jobId = "4".repeat(32);
   const digest = "7".repeat(64);
@@ -1023,7 +1052,7 @@ async function mockGuidedReview(page: Page, previews: Array<Record<string, unkno
 test("guided review with a taken port offers files only until a recheck finds the port free, on a narrow screen", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 780 });
   await seedSession(page, "en");
-  await mockLiveFeature(page);
+  await mockLiveFeature(page, "composed");
   const { calls } = await mockGuidedReview(page, [
     { compose_available: true, ports_available: false, images_cached: true, services: ["uptime-kuma"] },
     { compose_available: true, ports_available: true, images_cached: true, services: ["uptime-kuma"] },
@@ -1064,7 +1093,7 @@ test("guided review with a taken port offers files only until a recheck finds th
 test("guided review whose start conditions can't be read defaults to files and starts with Engine only by choice, on a narrow screen", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 780 });
   await seedSession(page, "zh");
-  await mockLiveFeature(page);
+  await mockLiveFeature(page, "composed");
   const { calls, bodies } = await mockGuidedReview(page, [503]);
   const copy = zh.backupAssets.guided;
   const review = zh.guidedPreflight;
@@ -1110,8 +1139,8 @@ test("guided review whose start conditions can't be read defaults to files and s
 test("guided restore on a node without registered destinations restores to a full path by keyboard on a narrow screen", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 720 });
   await seedSession(page, "en");
-  await mockLiveFeature(page);
-  const repo = { ...fixture.repositories[0], provider_kind: "rsync", version_mode: "full_copy_tree" };
+  await mockLiveFeature(page, "guided");
+  const repo = guidedRepo;
   const planId = "d".repeat(32);
   const preflightId = "e".repeat(32);
   const jobId = "f".repeat(32);

@@ -361,6 +361,14 @@ func (handler *GuidedRecoveryHandler) CreatePlan(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		// Only disclose closed target checks during authorized plan creation.
+		_, reason := recovery.PreflightFailureDetail(err)
+		if errors.Is(err, recovery.ErrRecoveryTargetUnavailable) && (reason == "target_permission" || reason == "target_protected") {
+			respondConflictData(c, "目标目录不符合恢复条件", map[string]any{
+				"reason": map[string]any{"code": reason, "params": map[string]string{}},
+			})
+			return
+		}
 		respondGuidedRecoveryError(c, err)
 		return
 	}
@@ -661,8 +669,12 @@ func guidedRecoveryFailure(code string) bool {
 
 func respondGuidedRecoveryError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, recovery.ErrGuidedScanLimit):
+		respondConflictData(c, "文件超过内置安全扫描上限，请调整选择。", map[string]any{
+			"reason": map[string]any{"code": "guided_scan_limit", "params": map[string]string{}},
+		})
 	case errors.Is(err, recovery.ErrGuidedScanFailed):
-		respondConflictData(c, "安全扫描未完成。请重试，或选择其他恢复点。", map[string]any{
+		respondConflictData(c, "安全扫描未完成。请检查扫描服务和文件大小，超限时缩小范围。", map[string]any{
 			"reason": map[string]any{"code": "guided_scan_failed", "params": map[string]string{}},
 		})
 	case errors.Is(err, catalog.ErrCatalogSourceChanged):

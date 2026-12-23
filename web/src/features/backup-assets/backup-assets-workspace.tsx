@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
+import { formatBytes } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -35,7 +36,7 @@ import {
 } from "./backup-assets-route-state";
 import type { GuidedRecoveryRoute } from "./guided-recovery-model";
 import type { BackupAssetsController } from "./use-backup-assets-state";
-import { useBackupRecovery } from "./use-backup-recovery";
+
 import { AssetBrowser } from "./asset-browser";
 import { AssetEvidence } from "./asset-evidence";
 import { AssetInspector } from "./asset-inspector";
@@ -58,11 +59,7 @@ const LazyExportJobPanel = lazy(() =>
     default: module.ExportJobPanel,
   }))
 );
-const LazyRecoveryPlanWizard = lazy(() =>
-  import("./recovery-plan-wizard").then((module) => ({
-    default: module.RecoveryPlanWizard,
-  }))
-);
+
 const LazyGuidedRecoveryForm = lazy(() =>
   import("./guided-recovery-form").then((module) => ({ default: module.GuidedRecoveryForm }))
 );
@@ -124,7 +121,7 @@ export function BackupAssetsWorkspace({
   const online = useBackupAssetsOnline();
   const [overlaySection, setOverlaySection] = useState<BackupAssetsOverlaySection | null>(null);
   const [exportReviewSnapshot, setExportReviewSnapshot] = useState<ExportReviewSnapshot | null>(null);
-  const [recoveryDialogOpen, setRecoveryDialogOpen] = useState(false);
+
   const [guidedSelection, setGuidedSelection] = useState<{ entryIds?: readonly string[] } | null>(null);
   const [sequentialLayout, setSequentialLayout] = useState(false);
   const overlayTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -150,26 +147,10 @@ export function BackupAssetsWorkspace({
   if (reviewScope !== composedSources.scopeKey) {
     setReviewScope(composedSources.scopeKey);
     setExportReviewSnapshot(null);
-    setRecoveryDialogOpen(false);
+
     setGuidedSelection(null);
   }
-  const recovery = useBackupRecovery({
-    token: processingRuntime?.token ?? null,
-    role: processingRuntime?.role ?? null,
-    sessionKey: processingRuntime?.userId === null || processingRuntime?.userId === undefined
-      ? null
-      : String(processingRuntime.userId),
-    contextKey: `${controller.state.route.repositoryId ?? ""}:${controller.state.route.recoveryPointId ?? ""}:${composedSources.scopeKey}`,
-    ensureStepUpProof: processingRuntime?.ensureStepUpProof,
-    onRouteChange: (handles, options) => {
-      onRoutePatch({
-        page: "recovery",
-        recoveryPointId: controller.state.route.recoveryPointId,
-        planId: handles.planId ?? undefined,
-        jobId: handles.jobId ?? undefined,
-      }, options);
-    },
-  });
+
   if (restorationRegistryRef.current === null) {
     restorationRegistryRef.current = createBackupAssetsRestorationRegistry();
   }
@@ -202,10 +183,17 @@ export function BackupAssetsWorkspace({
       controller.selectedRecoveryPoint &&
       controller.selectedRecoveryPoint.capabilities.openSequential
   );
+  // Catalog permissions are list-only. The original ticket still requires
+  // a fresh asset.download proof and current server-side authorization.
   const canDownload = Boolean(
-    selectedCatalog?.permissions.download &&
-      selectedCatalog.contentAvailability.available &&
-      controller.selectedRecoveryPoint?.capabilities.download
+    canPreview &&
+      processingRuntime?.role === "admin" &&
+      (selectedCatalog?.permissions.download || selectedRepository?.providerKind === "restic" || selectedRepository?.providerKind === "rclone") &&
+      controller.selectedRecoveryPoint?.capabilities.download &&
+      selectedAsset?.entryType === "file" &&
+      selectedAsset.ref.recoveryPointId === controller.selectedRecoveryPoint.id &&
+      selectedAsset.ref.recoveryPointId === controller.state.route.recoveryPointId &&
+      selectedAsset.ref.entryId === controller.state.route.entryId
   );
   const canManageFavorite = Boolean(selectedCatalog?.permissions.list);
   const exportSelection = useMemo(() => {
@@ -223,11 +211,21 @@ export function BackupAssetsWorkspace({
   const recoveryGenerationId = selectedCatalog?.generation?.state === "complete"
     ? selectedCatalog.generation.id
     : null;
+  const point = controller.selectedRecoveryPoint;
+  const rsync = selectedRepository?.providerKind === "rsync";
+  const limited = point?.semantics === "xirang_manifest" && point.sourceProofStored === false;
+  const sourceOnly = rsync && point && !point.composedSource && (point.semantics !== "xirang_manifest" || limited);
+  const overLimit = point?.semantics === "xirang_manifest" && (
+    (point.recoveryMaxItems !== undefined && point.entryCount > point.recoveryMaxItems) ||
+    (point.recoveryMaxBytes !== undefined && point.logicalBytes > point.recoveryMaxBytes)
+  );
   const canRecoverPoint = Boolean(
+    (!sourceOnly || point.producingNodeId > 0) &&
+    rsync && point?.recoveryEnabled !== false && !(limited && point?.composedSource) &&
     processingRuntime?.token && !processingRuntime.authTransitioning &&
       processingRuntime.role === "admin" &&
       selectedRepository?.accessActive &&
-      selectedRepository.capabilities.restore &&
+      selectedRepository.capabilities.restore && point?.capabilities.restore &&
       controller.selectedRecoveryPoint?.state === "committed" &&
       controller.selectedRecoveryPoint.physicalAvailability === "online" &&
       recoveryGenerationId
@@ -239,7 +237,7 @@ export function BackupAssetsWorkspace({
       )
   );
   const canRecoverSelection = canRecoverRefs([...controller.state.selection.values()]);
-  const canUseGuided = canRecoverPoint && selectedRepository?.providerKind === "rsync";
+
   // Restore history is an admin read of their own restores; it keeps the exact point (and its task) as filters.
   const historyPoint = processingRuntime?.token && !processingRuntime.authTransitioning &&
     processingRuntime.role === "admin"
@@ -322,19 +320,11 @@ export function BackupAssetsWorkspace({
     }, { replace: true });
   };
   const openRecovery = (refs: readonly AssetRef[]) => {
-    if (!canRecoverRefs(refs) || selectedRepository === null || recoveryGenerationId === null) return;
-    if (canUseGuided) {
-      openGuided(
-        { entryIds: refs.map((ref) => ref.entryId) },
-        document.activeElement instanceof HTMLElement ? document.activeElement : null,
-      );
-      return;
-    }
-    recovery.open(
-      refs.map((ref) => ({ recoveryPointId: ref.recoveryPointId, entryId: ref.entryId })),
-      { repositoryId: selectedRepository.id, catalogGenerationId: recoveryGenerationId },
+    if (!canRecoverRefs(refs)) return;
+    openGuided(
+      { entryIds: refs.map((ref) => ref.entryId) },
+      document.activeElement instanceof HTMLElement ? document.activeElement : null,
     );
-    setRecoveryDialogOpen(true);
   };
   const exportDialogOpen = exportReviewSnapshot !== null || Boolean(controller.state.route.exportJobId);
   const favoriteMembershipComplete =
@@ -703,6 +693,53 @@ export function BackupAssetsWorkspace({
 
   return (
     <>
+      {point && selectedRepository ? (
+        <section aria-label={t("backupAssets.pointFacts.details")} className="flex flex-wrap items-center gap-x-3 border-b border-border px-3 py-1.5 text-sm">
+          <div className="min-w-0 flex-1 basis-80">
+            <span className="font-medium">{rsync ? "Rsync" : selectedRepository.providerKind} · {t(point.semantics === "mutable_head" ? "backupAssets.pointFacts.current" : "backupAssets.pointFacts.history")}</span>
+            {point.semantics === "xirang_manifest" ? (
+              <> · {t("backupAssets.pointFacts.size", { count: point.entryCount, size: formatBytes(point.logicalBytes) })}</>
+            ) : null}
+            <p className={limited && rsync ? "text-warning" : "text-muted-foreground"}>
+              {!rsync ? t("backupAssets.pointFacts.native") : point.semantics !== "xirang_manifest"
+                ? t("backupAssets.pointFacts.online") : limited ? t("backupAssets.pointFacts.missing")
+                : t(point.sourceProofStored ? "backupAssets.pointFacts.stored" : "backupAssets.pointFacts.unknown")}
+              {limited && sourceOnly ? t("backupAssets.pointFacts.sameNode") : null}
+            </p>
+            {point.composedSource && composedSources.status === "ready" && composedSources.sources.length > 0 ? (
+              <p>{t("backupAssets.pointFacts.inventory", { sources: [...new Set(composedSources.sources.map((s) => t(`composedSources.kind.${s.kind}`)))].join(", ") })}</p>
+            ) : null}
+            {rsync && point.recoveryEnabled === false ? <p>{t("backupAssets.pointFacts.disabled")}</p> : null}
+            {rsync && overLimit ? <p className="text-warning">{t("backupAssets.pointFacts.reduce")}</p> : null}
+            <details key={point.id} open={overLimit || undefined} className="text-xs text-muted-foreground">
+              <summary className="cursor-pointer py-1">{t("backupAssets.pointFacts.details")}</summary>
+              {rsync && point.recoveryMaxItems && point.recoveryMaxBytes ? (
+                <p>{t("backupAssets.pointFacts.limits", { items: point.recoveryMaxItems, size: point.recoveryMaxBytes % (2 ** 30) === 0
+                  ? `${point.recoveryMaxBytes / (2 ** 30)} GiB` : formatBytes(point.recoveryMaxBytes) })}</p>
+              ) : null}
+              <p>{t("backupAssets.pointFacts.access")}</p>
+            </details>
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            {canRecoverPoint ? <Button
+              type="button"
+              className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left sm:min-h-9"
+              onClick={(event) => openGuided({}, event.currentTarget)}
+            >
+              <ArchiveRestore className="size-4 shrink-0" aria-hidden />
+              {t("backupAssets.guided.restorePoint")}
+            </Button> : null}
+          {pointHistoryHref !== null ? (
+            <Button variant="ghost" size="sm" className="touch-target min-h-11 shrink-0 lg:min-h-8" asChild>
+              <Link to={pointHistoryHref}>
+                <History className="size-4 shrink-0" aria-hidden />
+                {t("recoveryHistory.pointHistory")}
+              </Link>
+            </Button>
+          ) : null}
+          </div>
+        </section>
+      ) : null}
       <div
         data-testid="backup-assets-workspace"
         data-viewport={viewport}
@@ -715,18 +752,7 @@ export function BackupAssetsWorkspace({
             : "calc(100dvh - 14.25rem)",
         }}
       >
-        {canUseGuided ? (
-          <div className="flex shrink-0 border-b border-border px-3 py-2">
-            <Button
-              type="button"
-              className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left sm:min-h-9"
-              onClick={(event) => openGuided({}, event.currentTarget)}
-            >
-              <ArchiveRestore className="size-4 shrink-0" aria-hidden />
-              {t("backupAssets.guided.restorePoint")}
-            </Button>
-          </div>
-        ) : null}
+
         <div className="flex min-h-11 shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-2 lg:min-h-10">
           <ContextDialog triggerLabel={t("backupAssets.actions.openContext")} title={t("backupAssets.regions.context")}>
             {contextPanel}
@@ -763,14 +789,7 @@ export function BackupAssetsWorkspace({
               />
             </>
           ) : null}
-          {pointHistoryHref !== null ? (
-            <Button variant="ghost" size="sm" className="touch-target min-h-11 shrink-0 lg:min-h-8" asChild>
-              <Link to={pointHistoryHref}>
-                <History className="size-4 shrink-0" aria-hidden />
-                {t("recoveryHistory.pointHistory")}
-              </Link>
-            </Button>
-          ) : null}
+
           {controller.selectedRecoveryPoint?.producingNodeName ? (
             <span
               className="ml-auto hidden min-w-0 truncate px-2 text-xs text-muted-foreground sm:inline"
@@ -792,7 +811,7 @@ export function BackupAssetsWorkspace({
                 composedSources.select(sourceId);
               },
             }}
-            canRecover={processingRuntime?.role === "admin" && controller.selectedRecoveryPoint?.capabilities.restore === true}
+            canRecover={canRecoverPoint && point?.capabilities.restore === true}
           />
         ) : null}
         <div
@@ -870,16 +889,8 @@ export function BackupAssetsWorkspace({
           });
         }}
       />
-      {processingRuntime?.role === "admin" && recoveryDialogOpen ? (
-        <Suspense fallback={<LoadingState title={t("backupAssets.recovery.title")} rows={6} />}>
-          <LazyRecoveryPlanWizard
-            open={recoveryDialogOpen}
-            recovery={recovery}
-            onOpenChange={setRecoveryDialogOpen}
-          />
-        </Suspense>
-      ) : null}
-      {canUseGuided && guidedSelection !== null && controller.selectedRecoveryPoint && selectedRepository && recoveryGenerationId ? (
+
+      {canRecoverPoint && guidedSelection !== null && controller.selectedRecoveryPoint && selectedRepository && recoveryGenerationId ? (
         <Dialog open onOpenChange={(open) => { if (!open) closeGuided(); }}>
           <DialogContent
             size="lg"
@@ -909,7 +920,8 @@ export function BackupAssetsWorkspace({
                     name: controller.selectedRecoveryPoint.producingTaskName || selectedRepository.displayName,
                     date: new Date(controller.selectedRecoveryPoint.capturedAt ?? controller.selectedRecoveryPoint.createdAt).toLocaleString(),
                   })}
-                  entryIds={guidedSelection.entryIds}
+                  sourceOnlyNodeId={sourceOnly ? point.producingNodeId : undefined}
+                entryIds={guidedSelection.entryIds}
                   onCancel={closeGuided}
                   onBeforeDispatch={recordGuidedDispatch}
                   onDispatchRejected={releaseGuidedDispatch}

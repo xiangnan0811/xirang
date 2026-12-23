@@ -1116,7 +1116,7 @@ func (service *Service) resolveResticContentBinding(
 		lineage.PublicationMode != string(backupasset.PublicationNativeSnapshot) {
 		return provider.ReadSnapshot{}, provider.PointLocator{}, fmt.Errorf("%w: immutable Restic content lineage changed", backupasset.ErrConflict)
 	}
-	runtime, link, err := service.publication.loadExactPublicationRuntime(ctx, lineage.TaskID, backupasset.PublicationAuditContext{})
+	runtime, link, err := service.publication.loadExactPublicationRuntime(ctx, lineage.TaskID, lineage.TaskRunID, backupasset.PublicationAuditContext{})
 	if err != nil {
 		return provider.ReadSnapshot{}, provider.PointLocator{}, err
 	}
@@ -1184,6 +1184,11 @@ func (service *Service) openResolvedProviderContentSource(
 	entryStat, err := statter.StatEntry(ctx, snapshot, point, record.locator)
 	if err != nil {
 		return nil, err
+	}
+	if kind == backupasset.ProviderRestic && record.entry.FingerprintStrength == string(catalog.FingerprintWeak) {
+		if err := bindResticStat(&record, entryStat, rsyncPersistedTimePrecision(service.db)); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateContentEntryStat(record, entryStat, mutable); err != nil {
 		return nil, err
@@ -1274,7 +1279,26 @@ func resolveMutableContentPoint(ctx context.Context, lister provider.PointLister
 	return points.Items[0].Locator, nil
 }
 
+// Match the database projection once. Retain the full physical timestamp for
+// open and close checks, and the original Catalog time for downstream consumers.
+func bindResticStat(record *exactContentRecord, stat provider.Entry, precision time.Duration) error {
+	if record.entry.ModifiedAt == nil {
+		return nil
+	}
+	physical := stat.ModTime.UTC()
+	if !physical.Truncate(precision).Equal(*record.entry.ModifiedAt) {
+		return contentSourceChangedError(false)
+	}
+	record.physicalModTime = &physical
+	record.exactModTime = true
+	return nil
+}
+
 func validateContentEntryStat(record exactContentRecord, stat provider.Entry, mutable bool) error {
+	if record.repository.ProviderKind == string(backupasset.ProviderRestic) && record.entry.FingerprintStrength == string(catalog.FingerprintWeak) &&
+		record.entry.Fingerprint != stat.SourceRevision {
+		return contentSourceChangedError(mutable)
+	}
 	if stat.Type != backupasset.CatalogEntryFile || stat.Size != record.entry.Size || strings.TrimSpace(stat.SourceRevision) == "" {
 		return contentSourceChangedError(mutable)
 	}

@@ -787,7 +787,7 @@ func (service *PublicationService) claimPreparingPoint(ctx context.Context, poin
 }
 
 func (service *PublicationService) rebuildPreparingAttempt(ctx context.Context, claim publicationPreparingClaim, audit backupasset.PublicationAuditContext) (provider.ResticAttemptV1, error) {
-	runtime, link, err := service.loadExactPublicationRuntime(ctx, claim.lineage.TaskID, audit)
+	runtime, link, err := service.loadExactPublicationRuntime(ctx, claim.lineage.TaskID, claim.lineage.TaskRunID, audit)
 	if err != nil {
 		return provider.ResticAttemptV1{}, err
 	}
@@ -1193,7 +1193,7 @@ func (service *PublicationService) acquireOrTakeoverPublicationLeaseTx(ctx conte
 }
 
 func (service *PublicationService) rebuildManifestAttempt(ctx context.Context, claim publicationManifestClaim, audit backupasset.PublicationAuditContext) (provider.ResticAttemptV1, provider.ResticCommitV1, error) {
-	runtime, link, err := service.loadExactPublicationRuntime(ctx, claim.lineage.TaskID, audit)
+	runtime, link, err := service.loadExactPublicationRuntime(ctx, claim.lineage.TaskID, claim.lineage.TaskRunID, audit)
 	if err != nil {
 		return provider.ResticAttemptV1{}, provider.ResticCommitV1{}, err
 	}
@@ -1224,7 +1224,7 @@ func (service *PublicationService) rebuildManifestAttempt(ctx context.Context, c
 	if err != nil {
 		return provider.ResticAttemptV1{}, provider.ResticCommitV1{}, err
 	}
-	if claim.consistency.RequestedTagDigest != publicationTagDigest(tags) || claim.consistency.RepositoryIdentityDigest != digestText(observation.RepositoryIdentity) {
+	if claim.consistency.RequestedTagDigest != provider.ResticPublicationTagDigest(tags) || claim.consistency.RepositoryIdentityDigest != digestText(observation.RepositoryIdentity) {
 		return provider.ResticAttemptV1{}, provider.ResticCommitV1{}, fmt.Errorf("%w: manifest provider evidence drift", backupasset.ErrConflict)
 	}
 	attempt := provider.ResticAttemptV1{
@@ -1249,8 +1249,8 @@ func (service *PublicationService) rebuildManifestAttempt(ctx context.Context, c
 }
 
 func (service *PublicationService) commitCompleteManifest(ctx context.Context, claim publicationManifestClaim, attempt provider.ResticAttemptV1, evidence provider.ResticCommitV1, manifest provider.ResticManifestV1) (publication.Outcome, error) {
-	if manifest.DigestAlgorithm != "sha256" || !isLowerHex64(manifest.Digest) || manifest.EntryCount < 0 || manifest.LogicalBytes < 0 ||
-		manifest.HeaderCapturedAt.IsZero() || !manifest.HeaderCapturedAt.UTC().Equal(evidence.CaptureStartedAt.UTC()) || manifest.ObservedTagDigest != publicationTagDigest(attempt.RequiredTags) {
+	if manifest.FailureCode != "" || manifest.DigestAlgorithm != "sha256" || !isLowerHex64(manifest.Digest) || manifest.EntryCount < 0 || manifest.LogicalBytes < 0 ||
+		manifest.HeaderCapturedAt.IsZero() || !manifest.HeaderCapturedAt.UTC().Equal(evidence.CaptureStartedAt.UTC()) || manifest.ObservedTagDigest != provider.ResticPublicationTagDigest(attempt.RequiredTags) {
 		return publication.Outcome{}, fmt.Errorf("%w: invalid complete manifest evidence", backupasset.ErrConflict)
 	}
 	fidelityJSON, err := json.Marshal(manifest.Fidelity)
@@ -1268,11 +1268,25 @@ func (service *PublicationService) commitCompleteManifest(ctx context.Context, c
 
 	var outcome publication.Outcome
 	err = service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Match prepare's lock order. The probe and manifest ran outside this transaction.
+		var repository model.BackupRepository
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&repository, "id = ?", attempt.RepositoryID).Error; err != nil {
+			return fmt.Errorf("lock Restic manifest repository: %w", err)
+		}
+		if repository.ProviderKind != string(backupasset.ProviderRestic) || repository.VersionMode != string(backupasset.VersionNativeSnapshot) ||
+			repository.RepositoryIdentity == nil || *repository.RepositoryIdentity != evidence.RepositoryIdentity ||
+			repository.CapabilityRevision != attempt.CapabilityRevision {
+			return fmt.Errorf("%w: Restic manifest repository changed", backupasset.ErrConflict)
+		}
 		var point model.RecoveryPoint
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&point, "id = ?", claim.point.ID).Error; err != nil {
 			return fmt.Errorf("lock manifest commit point: %w", err)
 		}
-		if point.State != string(backupasset.RecoveryPointVerifying) || point.ConsistencyJSON != claim.point.ConsistencyJSON || point.SourceFingerprint != claim.point.SourceFingerprint {
+		locator, err := decodeResticPointLocator(point.EncryptedProviderLocator)
+		if err != nil || locator.FullSnapshotID != evidence.NativePointID || point.RepositoryID != repository.ID ||
+			point.Semantics != string(backupasset.PointNativeSnapshot) || point.LineageJSON != claim.point.LineageJSON ||
+			point.CapabilityRevision != attempt.CapabilityRevision || point.State != string(backupasset.RecoveryPointVerifying) ||
+			point.ConsistencyJSON != claim.point.ConsistencyJSON || point.SourceFingerprint != claim.point.SourceFingerprint {
 			return fmt.Errorf("%w: manifest point changed during enumeration", backupasset.ErrLeaseFenceLost)
 		}
 		if err := service.lease.ValidateFenceTx(ctx, tx, attempt.Fence); err != nil {
@@ -1314,6 +1328,12 @@ func (service *PublicationService) commitCompleteManifest(ctx context.Context, c
 		point.EntryCount = manifest.EntryCount
 		point.LogicalBytes = manifest.LogicalBytes
 		point.FidelityJSON = string(fidelityJSON)
+		// Record only this first exact online observation. Later reads still probe
+		// the repository and stat the requested object in this immutable snapshot.
+		if repository.Status == string(backupasset.RepositoryOnline) && repository.CapabilitiesJSON == point.CapabilitiesJSON &&
+			claim.point.PhysicalAvailability == string(backupasset.PhysicalUnknown) && point.PhysicalAvailability == string(backupasset.PhysicalUnknown) {
+			point.PhysicalAvailability = string(backupasset.PhysicalOnline)
+		}
 		point.State = string(backupasset.RecoveryPointCommitted)
 		point.UpdatedAt = now
 		if err := tx.Save(&point).Error; err != nil {

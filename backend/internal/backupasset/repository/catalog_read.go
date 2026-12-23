@@ -376,7 +376,7 @@ func (service *Service) openResticCatalogRead(
 		}
 	}()
 
-	runtime, link, err := service.publication.loadExactPublicationRuntime(ctx, lineage.TaskID, backupasset.PublicationAuditContext{})
+	runtime, link, err := service.publication.loadExactPublicationRuntime(ctx, lineage.TaskID, lineage.TaskRunID, backupasset.PublicationAuditContext{})
 	if err != nil {
 		return nil, err
 	}
@@ -399,7 +399,7 @@ func (service *Service) openResticCatalogRead(
 		return nil, err
 	}
 	if evidence.Version != 1 || evidence.Provider != backupasset.ProviderRestic || evidence.RepositoryIdentity != *repository.RepositoryIdentity ||
-		evidence.NativePointID != locator.FullSnapshotID || evidence.ObservedTags != tags || evidence.ObservedTagDigest != publicationTagDigest(tags) ||
+		evidence.NativePointID != locator.FullSnapshotID || evidence.ObservedTags != tags || evidence.ObservedTagDigest != provider.ResticPublicationTagDigest(tags) ||
 		evidence.CaptureStartedAt.IsZero() || evidence.CaptureFinishedAt.IsZero() ||
 		evidence.CaptureFinishedAt.Before(evidence.CaptureStartedAt) {
 		return nil, fmt.Errorf("%w: immutable Restic Catalog evidence changed", backupasset.ErrConflict)

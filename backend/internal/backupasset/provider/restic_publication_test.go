@@ -21,6 +21,7 @@ func TestResticBackupParsesFinalSummaryAndSafeProgress(t *testing.T) {
 		payload []byte
 	}{
 		{name: "offset timestamps", payload: payload},
+		{name: "Restic 0.19.1 omits false dry_run", payload: bytes.Replace(payload, []byte(`,"dry_run":false`), nil, 1)},
 		{name: "UTC timestamps", payload: bytes.ReplaceAll(bytes.ReplaceAll(payload, []byte("2026-07-14T11:00:00+08:00"), []byte("2026-07-14T03:00:00Z")), []byte("2026-07-14T11:00:02.123456789+08:00"), []byte("2026-07-14T03:00:02.123456789Z"))},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -72,6 +73,8 @@ func TestResticBackupEvidenceDefectsDrainBeforeJoinedExitZero(t *testing.T) {
 		{"invalid verbose action", append([]byte(`{"message_type":"verbose_status","action":"unknown"}`+"\n"), success...), backupasset.FailureEvidenceMalformedStream, testOperationLimits()},
 		{"oversized bounded record", tooLarge, backupasset.FailureEvidenceMalformedStream, OperationLimits{Timeout: time.Minute, MaxMetadataBytes: 1 << 20, MaxStderrBytes: 64 << 10, MaxRecordBytes: 64, MaxItems: 1000}},
 		{"dry run", bytes.ReplaceAll(success, []byte(`"dry_run":false`), []byte(`"dry_run":true`)), backupasset.FailureEvidenceInvalidNativeID, testOperationLimits()},
+		{"null dry run", bytes.Replace(success, []byte(`"dry_run":false`), []byte(`"dry_run":null`), 1), backupasset.FailureEvidenceInvalidNativeID, testOperationLimits()},
+		{"string dry run", bytes.Replace(success, []byte(`"dry_run":false`), []byte(`"dry_run":"false"`), 1), backupasset.FailureEvidenceInvalidNativeID, testOperationLimits()},
 		{"uppercase ID", bytes.ReplaceAll(success, []byte(strings.Repeat("a", 64)), []byte(strings.Repeat("A", 64))), backupasset.FailureEvidenceInvalidNativeID, testOperationLimits()},
 		{"short ID", bytes.ReplaceAll(success, []byte(strings.Repeat("a", 64)), []byte("abc")), backupasset.FailureEvidenceInvalidNativeID, testOperationLimits()},
 	}

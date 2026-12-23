@@ -347,7 +347,7 @@ func TestCatalogPointReadFactoryReconstructsExactResticPublicationProof(t *testi
 		return provider.ResticManifestV1{
 			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestComplete, EntryCount: 0, LogicalBytes: 0, Fidelity: provider.ResticManifestFidelityV1(),
-			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 		}, nil
 	}
 	pointID := resticAttemptForExecution(t, execution).RecoveryPointID
@@ -1409,7 +1409,7 @@ func newResticCatalogReadFixture(t *testing.T) (*publicationFixture, string) {
 		return provider.ResticManifestV1{
 			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestComplete, EntryCount: 0, LogicalBytes: 0, Fidelity: provider.ResticManifestFidelityV1(),
-			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 		}, nil
 	}
 	pointID := resticAttemptForExecution(t, execution).RecoveryPointID

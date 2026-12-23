@@ -476,6 +476,13 @@ func (session *catalogReadSession) acceptEntry(parent catalogDirectory, entry En
 		Type: entry.Type, Size: entry.Size, ModifiedAt: modifiedAt,
 		Fingerprint: "", FingerprintStrength: "none", ProviderLocator: entry.Locator,
 	}
+	if session.request.Provider == backupasset.ProviderRestic && session.request.Mode == CatalogProofPublicationManifest && entry.Type == backupasset.CatalogEntryFile {
+		// Restic list and stat share a path/size/mtime revision, not a content hash.
+		if !lowerHex(entry.SourceRevision, 64) {
+			return CatalogRecord{}, fmt.Errorf("%w: missing Restic file revision", ErrCatalogProtocol)
+		}
+		record.Fingerprint, record.FingerprintStrength = entry.SourceRevision, "weak"
+	}
 	if session.committed != nil {
 		entries := session.committed.entries
 		index := sort.Search(len(entries), func(index int) bool { return entries[index].RelativePath >= normalizedPath })

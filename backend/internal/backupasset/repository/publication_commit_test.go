@@ -31,8 +31,8 @@ func TestRecordProviderCommitAdvancesOnlyPreparingToVerifying(t *testing.T) {
 	if err := fixture.db.First(&point, "id = ?", outcome.RecoveryPointID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if point.State != string(backupasset.RecoveryPointVerifying) {
-		t.Fatalf("point state=%q, want verifying", point.State)
+	if point.State != string(backupasset.RecoveryPointVerifying) || point.PhysicalAvailability != string(backupasset.PhysicalUnknown) {
+		t.Fatalf("before manifest verification: %s / %s", point.State, point.PhysicalAvailability)
 	}
 	var activeLeases int64
 	if err := fixture.db.Model(&model.RecoveryPointLease{}).Where("recovery_point_id = ? AND status = ?", point.ID, backupasset.LeaseActive).Count(&activeLeases).Error; err != nil || activeLeases != 0 {

@@ -93,7 +93,7 @@ describe("GuidedRecoveryNotificationsCard", () => {
     expect(await within(card).findByText("文件已恢复，启动未完成")).toBeInTheDocument();
     outcome = "success";
     act(() => announceGuidedRecoveryChange());
-    expect(await within(card).findByText("恢复完成，应用已启动")).toBeInTheDocument();
+    expect(await within(card).findByText("文件已交付 · 应用就绪 · 业务数据待核实")).toBeInTheDocument();
     expect(within(card).queryByText("文件已恢复，启动未完成")).not.toBeInTheDocument();
     expect(within(card).getByText("1 条恢复结果未读")).toBeInTheDocument();
     expect(card.querySelector("time")).toHaveAttribute("dateTime", created);

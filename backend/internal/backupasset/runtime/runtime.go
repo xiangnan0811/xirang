@@ -582,6 +582,7 @@ func New(dependencies Dependencies) (*Runtime, error) {
 		DB: dependencies.DB, Ownership: catalogOwnership,
 		Cursor: catalog.NewCursorCodec(keyring, dependencies.Now, runtimeProviderCursorTTL), IdentityKeys: keyring, Now: dependencies.Now,
 		ReconcileInterval: catalogConfig.ReconcileInterval, FeatureEnabled: liveFeature, ComparisonFeatureEnabled: comparisonFeature,
+		RecoveryConfig: foundation.RecoveryConfig,
 	})
 	if err != nil {
 		return nil, err

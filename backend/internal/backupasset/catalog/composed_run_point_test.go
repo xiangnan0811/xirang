@@ -106,6 +106,38 @@ func TestBrowsableComposedPointForRun(t *testing.T) {
 	newRun := seedCatalogOwnershipRun(t, db, *owned.ProducingTaskID, now.Add(time.Minute))
 	lookup(admin, *owned.ProducingTaskID, newRun.ID, "")
 
+	// An ordinary version is bound to the exact run and cannot be returned as composed.
+	ordinaryRun := seedCatalogOwnershipRun(t, db, *owned.ProducingTaskID, now.Add(2*time.Minute))
+	if err := db.Model(&ordinaryRun).Update("node_id_snapshot", owned.ProducingNodeIDSnapshot).Error; err != nil {
+		t.Fatal(err)
+	}
+	lineage, err := backupasset.DecodePublicationLineage(owned.LineageJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinary := owned
+	ordinary.ProducingTaskRunID = &ordinaryRun.ID
+	ordinary.LineageJSON = composedRunTestLineage(t, *owned.ProducingTaskID, ordinaryRun.ID, lineage.TaskRepositoryLinkID, now)
+	ordinary.ID = strings.Repeat("9", 32)
+	ordinary.ComposedSource = false
+	ordinary.SourceFingerprint = strings.Repeat("9", 64)
+	if err := db.Create(&ordinary).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedCatalogServiceGeneration(t, db, ordinary.ID, 1, true, GenerationComplete, now)
+	if err := db.Model(&model.TaskRepositoryLink{}).Where("id = ?", lineage.TaskRepositoryLinkID).Update("publication_mode", backupasset.PublicationVersionedHardlink).Error; err != nil {
+		t.Fatal(err)
+	}
+	if id, err := service.BrowsableRsyncPointForRun(context.Background(), operator, *owned.ProducingTaskID, ordinaryRun.ID); err != nil || id != ordinary.ID {
+		t.Fatalf("ordinary exact run: %q, %v", id, err)
+	}
+	if id, err := service.BrowsableRsyncPointForRun(context.Background(), admin, *owned.ProducingTaskID, newRun.ID); err != nil || id != "" {
+		t.Fatalf("substituted another run: %q, %v", id, err)
+	}
+
+	if err := db.Model(&model.TaskRepositoryLink{}).Where("id = ?", lineage.TaskRepositoryLinkID).Update("publication_mode", backupasset.PublicationVersionedFullCopy).Error; err != nil {
+		t.Fatal(err)
+	}
 	// A composed point without an active complete Catalog is not yet browsable.
 	pending := owned
 	pending.ProducingTaskRunID = &newRun.ID

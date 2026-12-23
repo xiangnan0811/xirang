@@ -775,6 +775,7 @@ export interface TaskRunRecord {
   createdAt: string;
   drillEvidence?: RestoreDrillEvidence | null;
   composedRecoveryPointId?: string;
+  rsyncRecoveryPointId?: string;
 }
 
 export interface LogEvent {
@@ -1902,6 +1903,10 @@ export interface BackupRecoveryPoint extends BackupRecoveryPointSnapshot {
   catalog: CatalogProjection<CatalogStatus>;
   /** Identifies a committed point produced by a composed task. */
   composedSource?: true;
+  sourceProofStored?: boolean;
+  recoveryEnabled?: boolean;
+  recoveryMaxItems?: number;
+  recoveryMaxBytes?: number;
 }
 
 export type ComposedRecoveryPointSourceKind = "files" | "sqlite" | "postgres";

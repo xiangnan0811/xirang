@@ -402,8 +402,9 @@ func validateResticVerboseStatus(object map[string]json.RawMessage) error {
 }
 
 func parseResticBackupSummary(object map[string]json.RawMessage) (resticBackupSummary, backupasset.PublicationFailureCode) {
-	dryRun, err := requiredJSONBool(object, "dry_run")
-	if err != nil || dryRun {
+	// Restic 0.19.1 omits false on real backups. A dry run may also
+	// return a full snapshot ID, so reject any present value except false.
+	if raw, present := object["dry_run"]; present && !bytes.Equal(raw, []byte("false")) {
 		return resticBackupSummary{}, backupasset.FailureEvidenceInvalidNativeID
 	}
 	nativePointID, err := requiredJSONString(object, "snapshot_id")
@@ -558,18 +559,6 @@ func decodeJSONString(raw json.RawMessage) (string, error) {
 	var value string
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return "", err
-	}
-	return value, nil
-}
-
-func requiredJSONBool(object map[string]json.RawMessage, key string) (bool, error) {
-	raw, exists := object[key]
-	if !exists {
-		return false, errors.New("missing JSON bool")
-	}
-	var value bool
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return false, err
 	}
 	return value, nil
 }

@@ -111,6 +111,24 @@ func TestCatalogServiceFiltersBeforePaginationAndBrowsesOfflineCommittedCatalog(
 	}
 }
 
+func TestRecoveryPointLimitsAreAdminOnly(t *testing.T) {
+	db, _ := openCatalogBehaviorSQLite(t)
+	now := time.Date(2026, 7, 17, 13, 0, 0, 0, time.UTC)
+	fixture := seedCatalogOwnershipFixture(t, db, now)
+	service := newCatalogServiceForTest(t, db, now)
+	service.recoveryConfig = func() (backupasset.RecoveryConfig, error) {
+		return backupasset.RecoveryConfig{Enabled: true, MaxSelectionItems: 42, MaxLogicalBytes: 1 << 20}, nil
+	}
+	user, err := service.GetRecoveryPoint(context.Background(), fixture.ownedPointID, AuthorizationScope{Role: "operator", UserID: fixture.operatorID})
+	if err != nil || user.RecoveryEnabled != nil || user.RecoveryMaxItems != 0 || user.RecoveryMaxBytes != 0 || user.SourceProofStored {
+		t.Fatalf("operator limits or fabricated proof: %+v err=%v", user, err)
+	}
+	admin, err := service.GetRecoveryPoint(context.Background(), fixture.ownedPointID, AuthorizationScope{Role: "admin", UserID: 1})
+	if err != nil || admin.RecoveryEnabled == nil || !*admin.RecoveryEnabled || admin.RecoveryMaxItems != 42 || admin.RecoveryMaxBytes != 1<<20 {
+		t.Fatalf("admin limits: %+v err=%v", admin, err)
+	}
+}
+
 func TestCatalogGenerationDTORejectsUnknownErrorCodeWithoutEcho(t *testing.T) {
 	t.Parallel()
 

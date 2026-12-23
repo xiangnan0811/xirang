@@ -22,12 +22,14 @@ type TaskRunHandler struct {
 }
 
 type ComposedPointLookup interface {
+	BrowsableRsyncPointForRun(context.Context, catalog.AuthorizationScope, uint, uint) (string, error)
 	BrowsableComposedPointForRun(context.Context, catalog.AuthorizationScope, uint, uint) (string, error)
 }
 
 type taskRunDetailResponse struct {
 	model.TaskRun
 	DrillEvidence           *model.RestoreDrillEvidence `json:"drill_evidence,omitempty"`
+	RsyncRecoveryPointID    string                      `json:"rsync_recovery_point_id,omitempty"`
 	ComposedRecoveryPointID string                      `json:"composed_recovery_point_id,omitempty"`
 }
 
@@ -186,12 +188,19 @@ func (h *TaskRunHandler) Get(c *gin.Context) {
 	}
 
 	response := taskRunDetailResponse{TaskRun: sanitizeTaskRunForResponse(run), DrillEvidence: evidencePtr}
-	if h.composedPointLookup != nil && run.Task.ID != 0 && run.Task.ExecutorType == backupsource.ExecutorType {
+	composed := run.ExecutorTypeSnapshot == backupsource.ExecutorType || (run.ExecutorTypeSnapshot == "" && run.Task.ExecutorType == backupsource.ExecutorType)
+	if h.composedPointLookup != nil && run.Task.ID != 0 && (composed || run.ExecutorTypeSnapshot == "rsync" || (run.ExecutorTypeSnapshot == "" && run.Task.ExecutorType == "rsync")) {
 		scope := backupAssetAuthorizationScope(c)
 		if catalog.ValidateAuthorizationScope(scope) == nil {
-			pointID, err := h.composedPointLookup.BrowsableComposedPointForRun(c.Request.Context(), scope, run.TaskID, run.ID)
+			lookup := h.composedPointLookup.BrowsableRsyncPointForRun
+			if composed {
+				lookup = h.composedPointLookup.BrowsableComposedPointForRun
+			}
+			pointID, err := lookup(c.Request.Context(), scope, run.TaskID, run.ID)
 			if err != nil {
-				logger.Module("task_run_handler").Warn().Str("path", c.FullPath()).Uint("task_id", run.TaskID).Uint("task_run_id", run.ID).Msg("组合备份恢复点查询失败")
+				logger.Module("task_run_handler").Warn().Str("path", c.FullPath()).Uint("task_id", run.TaskID).Uint("task_run_id", run.ID).Msg("备份恢复点查询失败")
+			} else if !composed {
+				response.RsyncRecoveryPointID = pointID
 			} else {
 				response.ComposedRecoveryPointID = pointID
 			}

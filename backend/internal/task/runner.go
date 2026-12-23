@@ -1110,6 +1110,9 @@ func (m *Manager) runTaskWithContext(
 			}
 		}
 	}
+	if export != nil && err == nil && exitCode == 0 {
+		m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "已核验本次数据库导出物入备："+export.Filename, taskEntity.Status)
+	}
 	var remoteUnknownErr *executor.RemoteExecutionUnknownError
 	remoteExecutionUnknown := errors.As(err, &remoteUnknownErr)
 	if export != nil && remoteExecutionUnknown {

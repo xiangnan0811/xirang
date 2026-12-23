@@ -111,6 +111,18 @@ func TestStageLocalBackupDataMigrationRejectsSharedLegacySource(t *testing.T) {
 	}
 }
 
+func TestMigrationPlanRejectsReservedUncreatedDestination(t *testing.T) {
+	task, target, owners, _ := migrationStageFixture(t)
+	destination := policy.PolicyNodeTargetPath(task.Policy.TargetPath, task.Policy.ID, target.ID)
+	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+		t.Fatal("expected uncreated destination")
+	}
+	owners = append(owners, policy.TargetOwner{TaskID: task.ID + 1, NodeID: target.ID, Target: destination})
+	if _, _, err := planMigrationTargets([]model.Task{task}, target, owners); err == nil {
+		t.Fatal("accepted another task's reserved destination")
+	}
+}
+
 func TestStageLocalBackupDataMigrationRejectsExistingDestination(t *testing.T) {
 	task, targetNode, owners, _ := migrationStageFixture(t)
 	wantTarget := policy.PolicyNodeTargetPath(task.Policy.TargetPath, task.Policy.ID, targetNode.ID)

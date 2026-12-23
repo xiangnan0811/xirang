@@ -31,6 +31,7 @@ type ServiceDependencies struct {
 	ReconcileInterval        time.Duration
 	FeatureEnabled           func() (bool, error)
 	ComparisonFeatureEnabled func(context.Context) (bool, error)
+	RecoveryConfig           func() (backupasset.RecoveryConfig, error)
 }
 
 type Service struct {
@@ -41,6 +42,7 @@ type Service struct {
 	now                      func() time.Time
 	featureEnabled           func() (bool, error)
 	comparisonFeatureEnabled func(context.Context) (bool, error)
+	recoveryConfig           func() (backupasset.RecoveryConfig, error)
 }
 
 type RecoveryPointListRequest struct {
@@ -61,6 +63,10 @@ type RecoveryPointView struct {
 	ProducingNodeName string    `json:"producing_node_name"`
 	Catalog           StatusDTO `json:"catalog"`
 	ComposedSource    bool      `json:"composed_source,omitempty"`
+	SourceProofStored bool      `json:"source_proof_stored"`
+	RecoveryMaxItems  int       `json:"recovery_max_items,omitempty"`
+	RecoveryMaxBytes  int64     `json:"recovery_max_bytes,omitempty"`
+	RecoveryEnabled   *bool     `json:"recovery_enabled,omitempty"`
 }
 
 type RepositorySummaryDTO struct {
@@ -107,6 +113,7 @@ func NewService(dependencies ServiceDependencies) (*Service, error) {
 	return &Service{
 		db: dependencies.DB, ownership: dependencies.Ownership, cursor: dependencies.Cursor, identityKeys: dependencies.IdentityKeys,
 		now: dependencies.Now, featureEnabled: dependencies.FeatureEnabled, comparisonFeatureEnabled: dependencies.ComparisonFeatureEnabled,
+		recoveryConfig: dependencies.RecoveryConfig,
 	}, nil
 }
 
@@ -299,7 +306,16 @@ func (service *Service) GetRecoveryPoint(ctx context.Context, pointID string, sc
 	if len(visible) != 1 {
 		return RecoveryPointView{}, fmt.Errorf("%w: recovery point", backupasset.ErrNotFound)
 	}
-	return service.loadAuthorizedRecoveryPoint(ctx, pointID)
+	point, err := service.loadAuthorizedRecoveryPoint(ctx, pointID)
+	if err == nil && service.recoveryConfig != nil && scope.Role == "admin" {
+		// A settings outage must not hide browsable files or imply readiness.
+		if config, configErr := service.recoveryConfig(); configErr == nil {
+			point.RecoveryEnabled = &config.Enabled
+			point.RecoveryMaxItems = config.MaxSelectionItems
+			point.RecoveryMaxBytes = config.MaxLogicalBytes
+		}
+	}
+	return point, err
 }
 
 func (service *Service) GetCatalogStatus(ctx context.Context, pointID string, scope AuthorizationScope) (StatusDTO, error) {
@@ -581,10 +597,14 @@ func (service *Service) loadAuthorizedRecoveryPoint(ctx context.Context, pointID
 	if err != nil {
 		return RecoveryPointView{}, err
 	}
+	dto.Capabilities.Restore = dto.Capabilities.Restore && repository.ProviderKind == string(backupasset.ProviderRsync)
 	return RecoveryPointView{
 		RecoveryPointDTO: dto, ProducingTaskName: point.ProducingTaskNameSnapshot,
 		ProducingNodeID: point.ProducingNodeIDSnapshot, ProducingNodeName: point.ProducingNodeNameSnapshot,
 		Catalog: status, ComposedSource: point.ComposedSource,
+		// Presence only. Decryption, binding and eligibility remain recovery checks.
+		SourceProofStored: (point.ComposedSource && point.EncryptedSourceNamespace != "") ||
+			(!point.ComposedSource && point.EncryptedRsyncNamespace != nil && *point.EncryptedRsyncNamespace != ""),
 	}, nil
 }
 

@@ -91,7 +91,7 @@ export function BackupFileSourceControls({
           control={(
             <Select
               aria-label={t("backupAssets.sources.node")}
-              className="touch-target h-11 lg:h-9"
+              className="touch-target h-11 truncate lg:h-9"
               containerClassName={SELECT_CONTAINER}
               value={selectedNodeId === undefined ? "" : String(selectedNodeId)}
               disabled={controlsBlocked}
@@ -119,7 +119,7 @@ export function BackupFileSourceControls({
             control={(
               <Select
                 aria-label={t("backupAssets.sources.set")}
-                className="touch-target h-11 lg:h-9"
+                className="touch-target h-11 truncate lg:h-9"
                 containerClassName={SELECT_CONTAINER}
                 value={selectedBackupSetId ?? ""}
                 disabled={controlsBlocked || selectedNodeId === undefined}
@@ -163,7 +163,7 @@ export function BackupFileSourceControls({
           control={(
             <Select
               aria-label={t("backupAssets.sources.version")}
-              className="touch-target h-11 lg:h-9"
+              className="touch-target h-11 truncate lg:h-9"
               containerClassName={cn(SELECT_CONTAINER, "sm:w-64")}
               value={selectedRecoveryPointId ?? ""}
               disabled={controlsBlocked || selectedSet === null || versions.length === 0}
