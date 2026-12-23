@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.80.5](https://github.com/xiangnan0811/xirang/compare/v0.80.4...v0.80.5) (2026-12-23)
+
 ### 数据库备份
 
 - 修复 MySQL、PostgreSQL、Redis、MongoDB 的主机与 Docker 内置模板可能显示备份成功却遗漏数据库导出物的问题。已有策略从升级后的下一次运行起自动纳入并核验本次导出，失败时停止发布。自定义前置钩子仍会替代内置导出，自定义后置钩子保留。
@@ -13,12 +15,7 @@
 - 自动导出适用于策略生成、仍关联该 SSH 节点的 Rsync 目录任务。手动改绑或解绑会转为手动任务，不继承原策略的导出授权。请留意新增的备份耗时、空间和敏感数据，限制备份及恢复目录的访问。
 - 升级前保全数据库、配置、匹配密钥和备份副本，排空旧 Core 在途任务后替换 Core 和配套前端。无新增环境变量或数据库迁移。回退旧版会失去导出核验，并重新面临漏备风险。已写入的导出物不会因回退而自动删除。
 
-## [0.80.5](https://github.com/xiangnan0811/xirang/compare/v0.80.4...v0.80.5) (2026-12-23)
-
-
-### 🐛 Bug Fixes
-
-* **backup:** 将本次数据库导出纳入备份并核验最终产物 ([#830](https://github.com/xiangnan0811/xirang/issues/830)) ([5d5b056](https://github.com/xiangnan0811/xirang/commit/5d5b056b41fc3ff25f60bb9a6d5c17db880e78e3))
+相关改动见 [#830](https://github.com/xiangnan0811/xirang/pull/830)。
 
 ## [0.80.4](https://github.com/xiangnan0811/xirang/compare/v0.80.3...v0.80.4) (2026-12-22)
 
