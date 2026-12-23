@@ -252,6 +252,14 @@ describe("recovery points API boundary", () => {
     }
   });
 
+  it("does not infer stored source proof from absent or ill-typed evidence", () => {
+    for (const value of [undefined, "true", 1, false, true]) {
+      const point = mapRecoveryPoint({ ...rawRecoveryPoint(), source_proof_stored: value });
+      if (point.status !== "available") throw new Error("point unexpectedly blocked");
+      expect(point.value.sourceProofStored).toBe(typeof value === "boolean" ? value : undefined);
+    }
+  });
+
   it("shares strict recovery-point snapshot parsing with the full projection", () => {
     const raw = rawRecoveryPoint();
     const snapshot = mapRecoveryPointSnapshot(raw);

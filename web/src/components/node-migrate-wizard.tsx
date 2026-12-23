@@ -71,6 +71,7 @@ function NodeMigrateSession({ open, onOpenChange, sourceNode, nodes, token, onSu
     setPreflight(null);
     try {
       const result = await apiClient.migrateNodePreflight(token, sourceNode.id, targetNodeId);
+      if (!result.dataMigratable) setMigrateData(false);
       setPreflight(result);
     } catch (err) {
       setPreflightError(getErrorMessage(err));
@@ -236,7 +237,7 @@ function NodeMigrateSession({ open, onOpenChange, sourceNode, nodes, token, onSu
 
               <div className="space-y-2">
                 <label htmlFor="migrate-opt-data" className="flex items-center gap-2 text-sm">
-                  <input id="migrate-opt-data" type="checkbox" checked={migrateData} onChange={(e) => setMigrateData(e.target.checked)} className="rounded" />
+                  <input id="migrate-opt-data" type="checkbox" disabled={!preflight.dataMigratable} checked={migrateData} onChange={(e) => setMigrateData(e.target.checked)} className="rounded" />
                   {t("nodes.migrateOptData")}
                   {preflight.dataMigratable && preflight.dataSizeMb > 0 && (
                     <span className="text-xs text-muted-foreground">
@@ -247,7 +248,7 @@ function NodeMigrateSession({ open, onOpenChange, sourceNode, nodes, token, onSu
                 {migrateData && (
                   <p className="ml-6 text-xs text-muted-foreground">{t("nodes.migrateOptDataDesc")}</p>
                 )}
-                {!preflight.dataMigratable && migrateData && (
+                {!preflight.dataMigratable && (
                   <p className="ml-6 text-xs text-warning">{t("nodes.migrateNoLocalData")}</p>
                 )}
                 <label htmlFor="migrate-opt-archive" className="flex items-center gap-2 text-sm">

@@ -1160,6 +1160,17 @@ func TestRecoveryPolicyConfigOwnsEveryParsedValue(t *testing.T) {
 	}
 }
 
+func TestRecoveryLegacySelectionCeiling(t *testing.T) {
+	values := cloneFoundationTestValues(staticFoundationDefaults)
+	for _, limit := range []string{"10000", "10001", "100000"} {
+		values["backup_assets.recovery.max_selection_items"] = limit
+		config, err := RecoveryConfigFromValues(values)
+		if err != nil || config.MaxSelectionItems != 10000 {
+			t.Fatalf("limit %s: effective %d, error %v", limit, config.MaxSelectionItems, err)
+		}
+	}
+}
+
 func TestRecoveryConfigFromValuesRequiresCompleteProspectiveSnapshot(t *testing.T) {
 	values := cloneFoundationTestValues(staticFoundationDefaults)
 	values["backup_assets.recovery.enabled"] = "true"

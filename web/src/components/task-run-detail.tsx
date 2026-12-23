@@ -76,6 +76,26 @@ export function TaskRunDetail(props: Props) {
   return <TaskRunDetailContent key={JSON.stringify([props.run.id, props.token, i18n.language])} {...props} />;
 }
 
+function RunPointEvidence({ token, pointId, runId, taskId }: { token: string; pointId: string; runId: number; taskId: number }) {
+  const { t } = useTranslation();
+  const [proof, setProof] = useState<boolean>();
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiClient.getRecoveryPoint(token, pointId, controller.signal).then((result) => {
+      if (controller.signal.aborted || result.status !== "available") return;
+      const point = result.value;
+      if (point.id === pointId && point.semantics === "xirang_manifest" && point.lineage.producingTaskId === taskId &&
+          point.lineage.producingTaskRunId === runId) setProof(point.sourceProofStored);
+    }, () => {
+      if (!controller.signal.aborted) setProof(undefined);
+    });
+    return () => controller.abort();
+  }, [token, pointId, taskId, runId]);
+  return <p className={proof === false ? "text-sm text-warning" : "text-sm text-muted-foreground"}>
+    {t(proof === undefined ? "backupAssets.pointFacts.unknown" : proof ? "backupAssets.pointFacts.stored" : "backupAssets.pointFacts.missing")}
+  </p>;
+}
+
 function TaskRunDetailContent({ run, token, onBack }: Props) {
   const { t } = useTranslation();
   const inRouter = useInRouterContext();
@@ -138,6 +158,7 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
     : statusMeta.label;
   const fullLogsHref = `/app/logs?task=${detailRun.taskId}&run=${detailRun.id}`;
   const fullLogsLabel = t('taskRunDetail.viewFullRunLogs');
+  const pointId = detailRun.composedRecoveryPointId ?? detailRun.rsyncRecoveryPointId;
   const drillEvidence = detailRun.drillEvidence;
   const drillPhases = drillEvidence ? [
     {
@@ -178,10 +199,21 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
         <span className="text-sm font-medium">{t('taskRunDetail.recordTitle', { id: detailRun.id })}</span>
         <BackupAssetsTaskContextLink
           taskId={detailRun.taskId}
-          recoveryPointId={detailRun.composedRecoveryPointId}
+          recoveryPointId={pointId}
           className="ml-auto"
         />
       </div>
+
+      {detailRun.status === "success" && !["restore", "drill", "migration"].includes(detailRun.triggerType) ? (
+        <div className="space-y-1">
+          <p className="text-sm text-muted-foreground">{t("taskRunDetail.checkPoint")}</p>
+          {pointId ? (
+            <RunPointEvidence key={pointId} token={token} pointId={pointId}
+              runId={detailRun.id} taskId={detailRun.taskId} />
+          ) : <p className="text-sm">{t("taskRunDetail.noPoint")}</p>}
+          {!detailRun.composedRecoveryPointId ? <p className="text-xs text-muted-foreground">{t("taskRunDetail.exportProof")}</p> : null}
+        </div>
+      ) : null}
 
       {detailError ? (
         <InlineAlert tone="warning" title={t('taskRunDetail.loadDetailFailed')}>

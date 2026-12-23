@@ -52,9 +52,7 @@ const { exportPanelRenderMock, exportPanelGate } = vi.hoisted(() => {
 const { archivePanelRenderMock } = vi.hoisted(() => ({
   archivePanelRenderMock: vi.fn(),
 }));
-const { recoveryWizardRenderMock } = vi.hoisted(() => ({
-  recoveryWizardRenderMock: vi.fn(),
-}));
+
 const { guidedForm } = vi.hoisted(() => ({
   guidedForm: { props: null as GuidedRecoveryFormProps | null },
 }));
@@ -88,12 +86,7 @@ vi.mock("./archive-member-panel", () => ({
   },
 }));
 
-vi.mock("./recovery-plan-wizard", () => ({
-  RecoveryPlanWizard: (props: unknown) => {
-    recoveryWizardRenderMock(props);
-    return <section data-testid="synthetic-recovery-wizard">Synthetic recovery wizard</section>;
-  },
-}));
+
 
 vi.mock("./guided-recovery-form", () => ({
   GuidedRecoveryForm: (props: GuidedRecoveryFormProps) => {
@@ -191,6 +184,7 @@ function setElementRect(width: number) {
 
 function productionListOnlyRecoveryPoint(overrides: {
   list?: boolean;
+  download?: boolean;
   contentAvailable?: boolean;
   openSequential?: boolean;
   openRange?: boolean;
@@ -203,6 +197,7 @@ function productionListOnlyRecoveryPoint(overrides: {
     capabilities: {
       ...recoveryPoint.capabilities,
       openSequential: overrides.openSequential ?? true,
+      download: overrides.download ?? true,
       openRange: overrides.openRange ?? false,
     },
     catalog: {
@@ -299,9 +294,9 @@ afterEach(() => {
 });
 
 describe("BackupAssetsWorkspace", () => {
-  it("freezes explicit recovery refs in memory before opening the lazy wizard", async () => {
+  it("keeps selected Rsync entries in memory when opening guided recovery", async () => {
     setViewport(1440);
-    recoveryWizardRenderMock.mockClear();
+    guidedForm.props = null;
     const user = userEvent.setup();
     const rows = buildAssetRows(2);
     const selectedPoint = {
@@ -327,7 +322,7 @@ describe("BackupAssetsWorkspace", () => {
     state.selection = new Map(rows.map((row) => [`${row.ref.recoveryPointId}:${row.ref.entryId}`, row.ref]));
     render(
       <BackupAssetsWorkspace
-        controller={controller({ state, selectedRecoveryPoint: selectedPoint })}
+        controller={controller({ state, selectedRecoveryPoint: selectedPoint, repositories: { status: "ready", items: [{ status: "available", value: { ...repository, providerKind: "rsync" } }], nextCursor: null } })}
         processingRuntime={{ token: "admin-token", role: "admin", userId: 17, ensureStepUpProof: vi.fn() }}
         onRoutePatch={vi.fn()}
         onReturnOverview={vi.fn()}
@@ -335,23 +330,19 @@ describe("BackupAssetsWorkspace", () => {
     );
 
     await user.click(screen.getByRole("button", { name: /Recover selected|恢复所选/ }));
-    expect(await screen.findByTestId("synthetic-recovery-wizard")).toBeInTheDocument();
-    expect(recoveryWizardRenderMock).toHaveBeenCalledWith(expect.objectContaining({
-      open: true,
-      recovery: expect.objectContaining({
-        state: expect.objectContaining({ selection: rows.map((row) => row.ref) }),
-      }),
-    }));
+    await screen.findByTestId("synthetic-guided-form");
+    expect(guidedForm.props).toMatchObject({ entryIds: rows.map((row) => row.ref.entryId) });
     expect(window.location.search).not.toMatch(/entry|selection|secret|proof|reason/i);
   });
 
-  it("recovers one inspected item without requiring it to be bulk-selected", async () => {
+  it.each(["restic", "rclone", "rsync"] as const)("shows original-node restrictions only for applicable %s points", (providerKind) => {
     setViewport(1440);
-    recoveryWizardRenderMock.mockClear();
-    const user = userEvent.setup();
+    guidedForm.props = null;
     const row = buildAssetRows(1)[0];
     const selectedPoint = {
       ...recoveryPoint,
+      semantics: providerKind === "restic" ? "native_snapshot" as const : "xirang_manifest" as const,
+      sourceProofStored: false,
       catalog: recoveryPoint.catalog.status === "available" ? {
         status: "available" as const,
         value: {
@@ -373,18 +364,21 @@ describe("BackupAssetsWorkspace", () => {
     state.result = { status: "ready", requestKey: "inspected-recovery", generation: 1, rows: [row], nextCursor: null, coverage: "complete", authoritativeEmpty: false, directory: null };
     render(
       <BackupAssetsWorkspace
-        controller={controller({ state, selectedRecoveryPoint: selectedPoint, selectedEntry: { status: "ready", value: row.asset } })}
+        controller={controller({ state, repositories: { status: "ready", items: [{ status: "available", value: { ...repository, providerKind } }], nextCursor: null }, selectedRecoveryPoint: selectedPoint, selectedEntry: { status: "ready", value: row.asset } })}
         processingRuntime={{ token: "admin-token", role: "admin", userId: 17, ensureStepUpProof: vi.fn() }}
         onRoutePatch={vi.fn()}
         onReturnOverview={vi.fn()}
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: /Recover this item|恢复此项/ }));
-    expect(await screen.findByTestId("synthetic-recovery-wizard")).toBeInTheDocument();
-    expect(recoveryWizardRenderMock).toHaveBeenCalledWith(expect.objectContaining({
-      recovery: expect.objectContaining({ state: expect.objectContaining({ selection: [row.ref] }) }),
-    }));
+    const sameNode = /Only the original node|只能选择原节点/;
+    if (providerKind === "rsync") {
+      expect(screen.getByText(sameNode)).toBeVisible();
+      return;
+    }
+    expect(screen.queryByText(sameNode)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Recover this item|恢复此项/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/native repository tools|原生工具/)).toBeVisible();
   });
 
   it("opens the lazy export dialog only from an Admin explicit selection", async () => {
@@ -1992,6 +1986,20 @@ describe("BackupAssetsWorkspace", () => {
     }
   );
 
+  it.each([
+    ["operator", "operator", "token", {}],
+    ["viewer", "viewer", "token", {}],
+    ["unknown role", null, "token", {}],
+    ["no login", "admin", null, {}],
+    ["no list", "admin", "token", { list: false }],
+    ["offline", "admin", "token", { contentAvailable: false }],
+    ["no download capability", "admin", "token", { download: false }],
+    ["no sequential reader", "admin", "token", { openSequential: false }],
+  ] as const)("does not offer an original download for %s", (_, role, token, options) => {
+    renderPreviewEligibility({ role, token, recoveryPoint: productionListOnlyRecoveryPoint(options) });
+    expect(screen.queryByRole("button", { name: /Prepare download|准备下载/ })).not.toBeInTheDocument();
+  });
+
   it("fails closed when safe automatic preview lacks sequential-read capability", () => {
     const { loadExactPreview } = renderPreviewEligibility({
       token: "operator-token",
@@ -2240,10 +2248,15 @@ describe("BackupAssetsWorkspace", () => {
     expect(screen.queryByRole("button", { name: new RegExp(rows[2].asset.name) })).not.toBeInTheDocument();
   });
 
-  it("keeps ordinary preview away from exact actions while preserving download and detach", async () => {
+  it("keeps the original attachment action off directories", () => {
+    renderPreviewEligibility({ token: "admin-token", role: "admin", asset: { entryType: "directory" } });
+    expect(screen.queryByRole("button", { name: /Prepare download|准备下载/ })).not.toBeInTheDocument();
+  });
+
+  it.each(["restic", "rclone"] as const)("offers the selected %s file through a list-only Catalog and detaches the preview", async (providerKind) => {
     setViewport(1440);
     const user = userEvent.setup();
-    const row = buildAssetRows(1)[0];
+    const row = buildAssetRows(2)[1];
     const route = {
       ...defaultBackupAssetsRouteState("data"),
       repositoryId: repository.id,
@@ -2257,7 +2270,8 @@ describe("BackupAssetsWorkspace", () => {
       <BackupAssetsWorkspace
         controller={controller({
           state: createInitialBackupAssetsState(route),
-          selectedRecoveryPoint: recoveryPoint,
+          repositories: { status: "ready", items: [{ status: "available", value: { ...repository, providerKind } }], nextCursor: null },
+          selectedRecoveryPoint: productionListOnlyRecoveryPoint(),
           selectedEntry: { status: "ready", value: row.asset },
           actions: {
             ...controller().actions,

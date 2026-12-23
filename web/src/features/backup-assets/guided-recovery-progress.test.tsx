@@ -130,6 +130,7 @@ describe("GuidedRecoveryProgress", () => {
     expect(stepStatuses().slice(0, 4)).toEqual(["done", "done", "done", "done"]);
     step();
     await showsStatus("running");
+    expect(screen.getByText(i18n.t(`${P}.verifyBusiness`))).toBeVisible();
     // The badge already says it; no app row repeats it.
     expect(screen.queryByText(i18n.t(`${P}.app`))).not.toBeInTheDocument();
     expect(screen.getByText(/Restore staging \/ apps\/kuma-restored/)).toBeInTheDocument();

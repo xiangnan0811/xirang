@@ -14,6 +14,7 @@ vi.mock("@/lib/api/client", () => ({
   apiClient: {
     getTaskRun: getTaskRunMock,
     getTaskRunLogs: getTaskRunLogsMock,
+    getRecoveryPoint: vi.fn().mockResolvedValue({ status: "available", value: { id: "b".repeat(32), semantics: "xirang_manifest", lineage: { producingTaskId: 7, producingTaskRunId: 42 }, sourceProofStored: false } }),
   },
 }));
 
@@ -114,6 +115,14 @@ describe("TaskRunDetail", () => {
     expect(screen.getByText("#40")).toBeInTheDocument();
     expect(screen.getByText("task_run:40")).toBeInTheDocument();
     expect(screen.getByText("post verify token=***")).toBeInTheDocument();
+  });
+
+  it("warns on the exact ordinary run when proof is missing", async () => {
+    const run: TaskRunRecord = { ...baseRun, triggerType: "manual", status: "success", rsyncRecoveryPointId: "b".repeat(32) };
+    getTaskRunMock.mockResolvedValue(run);
+    render(<MemoryRouter><TaskRunDetail run={run} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
+    expect(await screen.findByText(/缺少来源证明/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "查看备份文件" })).toHaveAttribute("href", `/app/backups/data?taskId=7&recoveryPointId=${run.rsyncRecoveryPointId}`);
   });
 
   it("opens the recovery point produced by the selected run", async () => {

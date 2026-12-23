@@ -144,21 +144,10 @@ func (h *NodeHandler) Migrate(c *gin.Context) {
 	// Inventory all local targets before any cancellation or DB mutation. A
 	// migration is rejected if legacy paths overlap or if a local source cannot
 	// be copied into a fresh policy-ID/node-ID destination.
-	var targetInventory []model.Task
-	if err := h.db.Select("id", "node_id", "policy_id", "executor_type", "rsync_target").Find(&targetInventory).Error; err != nil {
-		respondInternalError(c, err)
+	targetOwners, inventoryErr := migrationTargetOwners(h.db)
+	if inventoryErr != nil {
+		respondInternalError(c, inventoryErr)
 		return
-	}
-	targetOwners := make([]policy.TargetOwner, 0, len(targetInventory))
-	for _, task := range targetInventory {
-		if !policy.IsCoreLocalTarget(task.ExecutorType, task.RsyncTarget) {
-			continue
-		}
-		owner := policy.TargetOwner{NodeID: task.NodeID, TaskID: task.ID, Target: task.RsyncTarget}
-		if task.PolicyID != nil {
-			owner.PolicyID = *task.PolicyID
-		}
-		targetOwners = append(targetOwners, owner)
 	}
 	if err := policy.ValidateTargetOwners(targetOwners); err != nil {
 		respondBadRequest(c, "本地备份目标存在重复或重叠，已拒绝迁移")
@@ -467,24 +456,31 @@ func originalPolicyID(task model.Task) uint {
 	return 0
 }
 
-func stageLocalBackupDataMigrationWithClaims(
-	ctx context.Context,
-	tasks []model.Task,
-	targetNode model.Node,
-	existingOwners []policy.TargetOwner,
-) (results []DataMigrateItem, targets map[uint]string, claims map[uint]migrationDestinationClaim, retErr error) {
+func migrationTargetOwners(db *gorm.DB) ([]policy.TargetOwner, error) {
+	var targetInventory []model.Task
+	if err := db.Select("id", "node_id", "policy_id", "executor_type", "rsync_target").Find(&targetInventory).Error; err != nil {
+		return nil, err
+	}
+	targetOwners := make([]policy.TargetOwner, 0, len(targetInventory))
+	for _, task := range targetInventory {
+		if !policy.IsCoreLocalTarget(task.ExecutorType, task.RsyncTarget) {
+			continue
+		}
+		owner := policy.TargetOwner{NodeID: task.NodeID, TaskID: task.ID, Target: task.RsyncTarget}
+		if task.PolicyID != nil {
+			owner.PolicyID = *task.PolicyID
+		}
+		targetOwners = append(targetOwners, owner)
+	}
+	return targetOwners, nil
+}
+
+func planMigrationTargets(tasks []model.Task, targetNode model.Node, existingOwners []policy.TargetOwner) (results []DataMigrateItem, targets map[uint]string, err error) {
 	results = make([]DataMigrateItem, 0, len(tasks))
 	targets = make(map[uint]string, len(tasks))
-	ownedClaims := make(map[uint]migrationDestinationClaim, len(tasks))
-	claims = ownedClaims
 	proposedOwners := make([]policy.TargetOwner, 0, len(tasks))
 	processed := make(map[string]struct{}, len(tasks))
 	destinationTasks := make(map[string]uint, len(tasks))
-	defer func() {
-		if retErr != nil {
-			cleanupOwnedMigrationDestinations(ownedClaims)
-		}
-	}()
 
 	for _, task := range tasks {
 		oldDir := strings.TrimSpace(task.RsyncTarget)
@@ -504,29 +500,29 @@ func stageLocalBackupDataMigrationWithClaims(
 			continue
 		}
 		if task.Policy == nil || task.Policy.ID == 0 || strings.TrimSpace(task.Policy.TargetPath) == "" {
-			return nil, nil, nil, fmt.Errorf("任务 %d 的本地备份目标缺少策略隔离信息，已拒绝迁移", task.ID)
+			return nil, nil, fmt.Errorf("任务 %d 的本地备份目标缺少策略隔离信息，已拒绝迁移", task.ID)
 		}
 		newDir := policy.PolicyNodeTargetPath(task.Policy.TargetPath, task.Policy.ID, targetNode.ID)
 		if newDir == "" {
-			return nil, nil, nil, fmt.Errorf("策略 %d 的目标路径无效，已拒绝迁移", task.Policy.ID)
+			return nil, nil, fmt.Errorf("策略 %d 的目标路径无效，已拒绝迁移", task.Policy.ID)
 		}
 		canonicalOld, err := policy.CanonicalTargetPath(oldDir)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("任务 %d 的源目标路径无效: %w", task.ID, err)
+			return nil, nil, fmt.Errorf("任务 %d 的源目标路径无效: %w", task.ID, err)
 		}
 		sourceOwner := policy.TargetOwner{NodeID: task.NodeID, TaskID: task.ID, Target: canonicalOld}
 		if task.PolicyID != nil {
 			sourceOwner.PolicyID = *task.PolicyID
 		}
 		if _, err := policy.ValidateTargetOwnership(canonicalOld, sourceOwner, existingOwners); err != nil {
-			return nil, nil, nil, fmt.Errorf("任务 %d 的历史源目标归属无法证明，已拒绝复制: %w", task.ID, err)
+			return nil, nil, fmt.Errorf("任务 %d 的历史源目标归属无法证明，已拒绝复制: %w", task.ID, err)
 		}
 		canonicalNew, err := policy.CanonicalTargetPath(newDir)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("策略 %d 的新目标路径无效: %w", task.Policy.ID, err)
+			return nil, nil, fmt.Errorf("策略 %d 的新目标路径无效: %w", task.Policy.ID, err)
 		}
 		if previousTaskID, exists := destinationTasks[canonicalNew]; exists && previousTaskID != task.ID {
-			return nil, nil, nil, fmt.Errorf("迁移目标 %s 被多个任务占用，已拒绝合并", canonicalNew)
+			return nil, nil, fmt.Errorf("迁移目标 %s 被多个任务占用，已拒绝合并", canonicalNew)
 		}
 		destinationTasks[canonicalNew] = task.ID
 		targets[task.ID] = canonicalNew
@@ -548,12 +544,31 @@ func stageLocalBackupDataMigrationWithClaims(
 	targetClaims = append(targetClaims, existingOwners...)
 	for _, proposed := range proposedOwners {
 		if _, err := policy.ValidateTargetOwnership(proposed.Target, proposed, targetClaims); err != nil {
-			return nil, nil, nil, fmt.Errorf("迁移目标路径存在重叠，已拒绝数据库切换: %w", err)
+			return nil, nil, fmt.Errorf("迁移目标路径存在重叠，已拒绝数据库切换: %w", err)
 		}
 		targetClaims = append(targetClaims, proposed)
 	}
+	return results, targets, nil
+}
 
-	if len(processed) == 0 {
+func stageLocalBackupDataMigrationWithClaims(
+	ctx context.Context,
+	tasks []model.Task,
+	targetNode model.Node,
+	existingOwners []policy.TargetOwner,
+) (results []DataMigrateItem, targets map[uint]string, claims map[uint]migrationDestinationClaim, retErr error) {
+	results, targets, err := planMigrationTargets(tasks, targetNode, existingOwners)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ownedClaims := make(map[uint]migrationDestinationClaim, len(tasks))
+	claims = ownedClaims
+	defer func() {
+		if retErr != nil {
+			cleanupOwnedMigrationDestinations(ownedClaims)
+		}
+	}()
+	if len(targets) == 0 {
 		return results, targets, claims, nil
 	}
 	if _, err := exec.LookPath("rsync"); err != nil {

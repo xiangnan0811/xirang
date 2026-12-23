@@ -260,6 +260,10 @@ func TestPrepareCreatesOneDeterministicPointAndExecutionLease(t *testing.T) {
 		attempt.RepositoryID != fixture.repository.ID || attempt.RequiredTags[0] != "xirang.link.v1."+fixture.link.ID || attempt.Fence.HolderType != backupasset.LeaseHolderPointPublication {
 		t.Fatalf("invalid publication attempt: %+v", attempt)
 	}
+	audit := attempt.Access.AdapterData.(provider.ResticRuntimeAccess).Command.Audit
+	if audit.TaskRunID == nil || *audit.TaskRunID != fixture.taskRun.ID || audit.TaskID == nil || *audit.TaskID != fixture.task.ID || audit.CorrelationID != attempt.Audit.CorrelationID {
+		t.Fatal("Restic command lost its producing run audit context")
+	}
 	fixture.requirePublicationCounts(t, 1, 1)
 	var point model.RecoveryPoint
 	if err := fixture.db.First(&point, "id = ?", attempt.RecoveryPointID).Error; err != nil {

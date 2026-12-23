@@ -314,6 +314,9 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 			pending = pending || waiting
 		}
 		if admissionErr != nil {
+			if errors.Is(admissionErr, recovery.ErrGuidedScanLimit) && ctx.Err() == nil {
+				return recovery.RecoveryPlanSecurityEvidence{}, recovery.ErrGuidedScanLimit
+			}
 			if errors.Is(admissionErr, recovery.ErrGuidedScanFailed) && ctx.Err() == nil {
 				return recovery.RecoveryPlanSecurityEvidence{}, recovery.ErrGuidedScanFailed
 			}
@@ -325,6 +328,9 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 	}
 	for index, asset := range assets {
 		observation, err := adapter.runtime.recoverySecurityObservation(ctx, asset)
+		if request.GuidedScanOwnerKey != "" && ctx.Err() == nil && errors.Is(err, recovery.ErrGuidedScanLimit) {
+			return recovery.RecoveryPlanSecurityEvidence{}, recovery.ErrGuidedScanLimit
+		}
 		if err != nil || !observation.Complete || observation.PolicyRevision != processingSecurityPolicyRevision ||
 			(observation.ScanState != capabilityspec.ScanNoFinding && observation.ScanState != capabilityspec.ScanFinding) {
 			return recovery.RecoveryPlanSecurityEvidence{}, managedRecoveryEligibilityDependencyError(ctx, err)
@@ -990,6 +996,9 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 			verifiedAssets = append(verifiedAssets, asset)
 		}
 		if admissionErr != nil {
+			if errors.Is(admissionErr, recovery.ErrGuidedScanLimit) && ctx.Err() == nil {
+				return recovery.RecoveryPlanSecurityEvidence{}, nil, recovery.ErrGuidedScanLimit
+			}
 			if errors.Is(admissionErr, recovery.ErrGuidedScanFailed) && ctx.Err() == nil {
 				return recovery.RecoveryPlanSecurityEvidence{}, nil, recovery.ErrGuidedScanFailed
 			}

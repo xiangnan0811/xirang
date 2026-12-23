@@ -49,7 +49,7 @@ func TestResticPreparePointRevalidatesSharedOwnerAfterProbe(t *testing.T) {
 			if err := fixture.db.Save(&binding).Error; err != nil {
 				t.Fatal(err)
 			}
-			runtime, link, err := fixture.service.loadExactPublicationRuntime(context.Background(), fixture.task.ID, fixture.run().Audit)
+			runtime, link, err := fixture.service.loadExactPublicationRuntime(context.Background(), fixture.task.ID, fixture.taskRun.ID, fixture.run().Audit)
 			if err != nil {
 				t.Fatal(err)
 			}

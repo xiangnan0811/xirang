@@ -157,6 +157,10 @@ export type GuidedStartError =
   /** The recovery point was committed without the source proof guided restore requires; terminal for it. */
   | "source_proof_missing"
   | "guided_scan_failed"
+  | "target_permission"
+  | "target_protected"
+  | "selection_limit"
+  | "guided_scan_limit"
   | BackupSensitiveDenial;
 
 export type GuidedStartState =
@@ -239,6 +243,10 @@ function classifyConflict(error: ApiError): GuidedStartError {
     case "composed_source_namespace_missing":
     case "rsync_source_namespace_missing":
       return "source_proof_missing";
+    case "guided_scan_limit":
+    case "target_permission":
+    case "target_protected":
+      return code;
     case "guided_scan_failed":
       return "guided_scan_failed";
     default:
@@ -254,6 +262,7 @@ function classify(error: unknown): GuidedStartError {
     if (error.status === 401 || error.status === 403) return "forbidden";
     if (error.status === 404) return "not_found";
     if (error.status === 409) return classifyConflict(error);
+    if (error.status === 413) return "selection_limit";
     if (error.status === 429) return "rate_limited";
   }
   return "unavailable";

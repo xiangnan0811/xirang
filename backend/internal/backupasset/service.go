@@ -946,6 +946,7 @@ func recoveryConfigFromValidatedValues(values map[string]string) (RecoveryConfig
 			return RecoveryConfig{}, err
 		}
 	}
+	config.MaxSelectionItems = min(config.MaxSelectionItems, 10_000)
 	if config.MaxLogicalBytes, err = parseFoundationInt64(values, "backup_assets.recovery.max_logical_bytes"); err != nil {
 		return RecoveryConfig{}, err
 	}
@@ -1438,6 +1439,8 @@ func ToRepositoryDTO(record model.BackupRepository) (RepositoryDTO, error) {
 	if err != nil {
 		return RepositoryDTO{}, err
 	}
+	// Older observations included native tool support in the managed restore flag.
+	capabilities.Restore = capabilities.Restore && provider == ProviderRsync
 	return RepositoryDTO{
 		ID:                 record.ID,
 		Provider:           provider,

@@ -115,7 +115,7 @@ func (adapter *RcloneAdapter) Probe(ctx context.Context, binding AccessBinding, 
 		return RepositoryObservation{}, newCapabilityError(backupasset.CapabilityRepositoryIdentityUnavailable)
 	}
 	rangeProven := adapter.proveRange(ctx, binding, rootEntries, limits, CommandPurposeProbe)
-	capabilities := backupasset.CapabilitySet{List: true, SearchPath: true, OpenSequential: true, OpenRange: rangeProven, Download: true, Restore: true}
+	capabilities := backupasset.CapabilitySet{List: true, SearchPath: true, OpenSequential: true, OpenRange: rangeProven, Download: true}
 	fingerprintMaterial := binding.Secret
 	if rcloneConfigSource(binding) == RcloneConfigNodeDefault {
 		fingerprintMaterial = []byte("rclone-config-source:node_default")

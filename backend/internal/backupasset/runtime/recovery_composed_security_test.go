@@ -611,9 +611,12 @@ func TestGuidedMalwareAdmissionRespectsScannerInputLimit(t *testing.T) {
 		}
 	}
 	asset.Size = profile.Limits.MaxInputBytes + 1
+	if _, err := adapter.runtime.recoverySecurityObservation(context.Background(), asset); !errors.Is(err, recovery.ErrGuidedScanLimit) {
+		t.Fatalf("same-node oversized file with missing scan: %v", err)
+	}
 	work.onceRequests = nil
 	pending, err := adapter.runtime.guidedMalwareAdmission(context.Background(), asset, ownerKey)
-	if pending || !errors.Is(err, backupasset.ErrCapabilityUnavailable) || len(work.onceRequests) != 0 || len(work.requests) != 0 {
+	if pending || !errors.Is(err, recovery.ErrGuidedScanLimit) || len(work.onceRequests) != 0 || len(work.requests) != 0 {
 		t.Fatalf("oversized missing scan: pending=%t guided=%d background=%d err=%v", pending, len(work.onceRequests), len(work.requests), err)
 	}
 	pipeline, err := adapter.runtime.activePipelineFingerprint(context.Background(), profile.Capability, profile.OutputProfile)

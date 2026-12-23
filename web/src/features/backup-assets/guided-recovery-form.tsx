@@ -35,6 +35,7 @@ import { useRecoveryTargetOptions } from "./use-recovery-target-options";
 export type { GuidedRecoveryRoute } from "./guided-recovery-model";
 
 export interface GuidedRecoveryFormProps {
+  sourceOnlyNodeId?: number;
   repositoryId: string;
   recoveryPointId: string;
   generationId: string;
@@ -97,6 +98,7 @@ function OptionsNotice({ message, onRetry, focusTarget }: {
  * then shows a review; only its explicit confirmation asks for one authenticator code and starts.
  */
 export function GuidedRecoveryForm({
+  sourceOnlyNodeId,
   repositoryId,
   recoveryPointId,
   generationId,
@@ -122,7 +124,10 @@ export function GuidedRecoveryForm({
   // Kept in memory only: never written to the route or browser storage.
   const [absoluteDestination, setAbsoluteDestination] = useState("");
   const [finishChoice, setFinishChoice] = useState<{ planId: string; finish: GuidedFinish } | null>(null);
-  const { nodes, roots, retryNodes, retryRoots } = useRecoveryTargetOptions(nodeId);
+  const { nodes: targets, roots, retryNodes, retryRoots } = useRecoveryTargetOptions(nodeId);
+  const nodes = sourceOnlyNodeId !== undefined && targets.status === "ready"
+    ? { ...targets, items: targets.items.filter((node) => node.id === sourceOnlyNodeId) }
+    : targets;
   const launch = useGuidedLaunchOptions(source, isAdmin && sourceValid);
   const { state, check, confirm, retryPreview, edit, checkOutcome, dismiss } = useGuidedRecoveryStart(source, {
     onRouteChange, onBeforeDispatch, onDispatchRejected,
@@ -236,6 +241,7 @@ export function GuidedRecoveryForm({
         </div>
         {!sourceValid ? <InlineAlert tone="critical">{t("backupAssets.guided.form.invalidSource")}</InlineAlert> : null}
         <StepUpPrerequisiteNotice />
+        {sourceOnlyNodeId !== undefined ? <p className="text-sm text-warning">{t("backupAssets.pointFacts.sameNode")}</p> : null}
 
         <fieldset ref={targetRef} tabIndex={-1} className="grid min-w-0 scroll-mt-16 gap-3 outline-none" disabled={locked}>
           <legend className="mb-1 text-sm font-semibold">{t("backupAssets.guided.form.targetLegend")}</legend>

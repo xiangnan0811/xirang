@@ -138,7 +138,7 @@ function serveWire(log: string[], options: WireOptions = {}) {
   return calls;
 }
 
-type DispatchProps = Pick<GuidedRecoveryFormProps, "onBeforeDispatch" | "onDispatchRejected" | "onCancel">;
+type DispatchProps = Pick<GuidedRecoveryFormProps, "sourceOnlyNodeId" | "onBeforeDispatch" | "onDispatchRejected" | "onCancel">;
 
 function renderForm(log: string[], entryIds?: string[], dispatch: DispatchProps = {}) {
   const onRouteChange = vi.fn();
@@ -274,6 +274,15 @@ describe("GuidedRecoveryForm", () => {
     expect(log).toEqual(["launch-options", "create", "preflight"]);
     expect(ensureStepUpProof).not.toHaveBeenCalled();
     expect(onRouteChange).not.toHaveBeenCalled();
+  });
+
+  it("only offers the producing node for ordinary points without offline proof", async () => {
+    const log: string[] = [];
+    serveWire(log, { nodes: [{ id: 9, name: "source" }, { id: 12, name: "other node" }] });
+    renderForm(log, undefined, { sourceOnlyNodeId: 9 });
+    expect(await screen.findByRole("option", { name: "source" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "other node" })).not.toBeInTheDocument();
+    expect(screen.getByText(i18n.t("backupAssets.pointFacts.sameNode"))).toBeVisible();
   });
 
   describe("for a recovery point without its source proof", () => {
@@ -655,10 +664,14 @@ describe("GuidedRecoveryForm", () => {
     });
 
     it.each([
+      ["scan limit", 409, { code: "guided_scan_limit", params: {} }, "guided_scan_limit"],
+      ["permission denied", 409, { code: "target_permission", params: {} }, "target_permission"],
+      ["protected directory", 409, { code: "target_protected", params: {} }, "target_protected"],
+      ["selection size", 413, {}, "selection_limit"],
       ["unexpected parameters", 409, { code: "guided_scan_failed", params: { file: "private" } }, "conflict"],
       ["an unexpected reason field", 409, { code: "guided_scan_failed", params: {}, detail: "private" }, "conflict"],
       ["a dependency failure", 503, { code: "guided_scan_failed", params: {} }, "unavailable"],
-    ])("keeps the generic error for %s", async (_label, status, reason, expected) => {
+    ])("shows only the allowed guidance for %s", async (_label, status, reason, expected) => {
       const user = scanClock();
       const log: string[] = [];
       serveWire(log, { create: () => HttpResponse.json({ code: status, message: "private", data: { reason } }, { status }) });

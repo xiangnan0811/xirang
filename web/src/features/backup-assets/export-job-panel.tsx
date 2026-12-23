@@ -143,7 +143,7 @@ export function ExportJobPanel({
         ) : (
           <section className="grid gap-3 rounded-md border border-border bg-muted/50 p-3" data-testid="export-authoritative" aria-label={t("backupAssets.export.authoritative")}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <Badge tone={job.executionState === "ready" ? "success" : job.executionState === "failed" ? "destructive" : "info"}>
+              <Badge tone={job.resultKind === "partial" ? "warning" : job.executionState === "ready" ? "success" : job.executionState === "failed" ? "destructive" : "info"}>
                 {t(`backupAssets.export.status.${job.executionState}`)}
               </Badge>
               {job.resultKind ? (

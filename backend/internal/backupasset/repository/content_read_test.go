@@ -955,6 +955,45 @@ func TestContentSourceCancellationReachesReaderAndCloseJoinsExactlyOnce(t *testi
 	}
 }
 
+func TestResticWeakRevisionRetainsPhysicalPrecision(t *testing.T) {
+	physical := time.Unix(1700000000, 123456789).UTC()
+	stored := physical.Truncate(time.Microsecond)
+	record := exactContentRecord{repository: model.BackupRepository{ProviderKind: string(backupasset.ProviderRestic)},
+		entry: model.CatalogEntry{ModifiedAt: &stored, FingerprintStrength: "weak", Fingerprint: strings.Repeat("a", 64)}}
+	stat := provider.Entry{Type: backupasset.CatalogEntryFile, ModTime: physical, SourceRevision: record.entry.Fingerprint}
+	if err := bindResticStat(&record, stat, 0); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("unexpected precision loss outside PostgreSQL: %v", err)
+	}
+	if err := bindResticStat(&record, stat, time.Microsecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateContentEntryStat(record, stat, false); err != nil {
+		t.Fatal(err)
+	}
+	opened := provider.ContentStat{SourceRevision: stat.SourceRevision, ModTime: physical.Add(time.Nanosecond)}
+	if err := validateContentOpenStat(record, stat, opened, false); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("sub-microsecond drift at open accepted: %v", err)
+	}
+	stat.ModTime = physical.Add(time.Microsecond)
+	if err := bindResticStat(&record, stat, time.Microsecond); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("accepted changed projected time: %v", err)
+	}
+}
+
+func TestResticWeakCatalogRevisionMustMatchLiveStat(t *testing.T) {
+	mtime := time.Unix(1700000000, 123456789).UTC()
+	record := exactContentRecord{repository: model.BackupRepository{ProviderKind: string(backupasset.ProviderRestic)},
+		entry: model.CatalogEntry{Size: 8, ModifiedAt: &mtime, FingerprintStrength: "weak", Fingerprint: strings.Repeat("a", 64)}}
+	stat := provider.Entry{Type: backupasset.CatalogEntryFile, Size: 8, ModTime: mtime, SourceRevision: record.entry.Fingerprint}
+	if err := validateContentEntryStat(record, stat, false); err != nil {
+		t.Fatal(err)
+	}
+	stat.SourceRevision = strings.Repeat("b", 64)
+	if err := validateContentEntryStat(record, stat, false); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("accepted changed revision with matching size and time: %v", err)
+	}
+}
+
 func TestContentSourceReadsExactImmutableResticPublicationWithoutFakeRange(t *testing.T) {
 	fixture := newPublicationFixture(t, true, publication.AdmissionManaged)
 	fixture.connectExactResticBinding(t)
@@ -970,7 +1009,7 @@ func TestContentSourceReadsExactImmutableResticPublicationWithoutFakeRange(t *te
 		return provider.ResticManifestV1{
 			DigestAlgorithm: "sha256", Digest: strings.Repeat("d", 64), Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestComplete, EntryCount: 1, LogicalBytes: 16, Fidelity: provider.ResticManifestFidelityV1(),
-			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			HeaderCapturedAt: commit.CaptureStartedAt, ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 		}, nil
 	}
 	pointID := resticAttemptForExecution(t, execution).RecoveryPointID
@@ -1255,7 +1294,7 @@ func TestContentSourceSharedResticRepositoryUsesImmutablePublicationLineage(t *t
 			DigestAlgorithm: "sha256", Digest: digest, Generator: "xirang-restic-ls", GeneratorVersion: "1",
 			Completeness: backupasset.ManifestComplete, EntryCount: 1, LogicalBytes: int64(commit.LogicalBytes),
 			Fidelity: provider.ResticManifestFidelityV1(), HeaderCapturedAt: commit.CaptureStartedAt,
-			ObservedTagDigest: publicationTagDigest(attempt.RequiredTags),
+			ObservedTagDigest: provider.ResticPublicationTagDigest(attempt.RequiredTags),
 		}, nil
 	}
 

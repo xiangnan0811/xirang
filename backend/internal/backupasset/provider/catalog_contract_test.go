@@ -122,7 +122,7 @@ func catalogContractTree() map[string][]Entry {
 			{OpaqueDigest: strings.Repeat("1", 64), Name: "docs", Type: backupasset.CatalogEntryDirectory, ModTime: time.Unix(10, 0).UTC(), Locator: EntryLocator{Native: "docs"}},
 		},
 		"docs": {
-			{OpaqueDigest: strings.Repeat("2", 64), Name: "report.txt", Type: backupasset.CatalogEntryFile, Size: 42, ModTime: time.Unix(20, 0).UTC(), Locator: EntryLocator{Native: "docs/report.txt"}},
+			{OpaqueDigest: strings.Repeat("2", 64), Name: "report.txt", Type: backupasset.CatalogEntryFile, Size: 42, SourceRevision: strings.Repeat("3", 64), ModTime: time.Unix(20, 0).UTC(), Locator: EntryLocator{Native: "docs/report.txt"}},
 		},
 	}
 }
@@ -174,6 +174,31 @@ func runCatalogProviderContract(t *testing.T, kind backupasset.ProviderKind) {
 	}
 	if reader.mutations != 0 {
 		t.Fatalf("Catalog session performed %d mutations", reader.mutations)
+	}
+}
+
+func TestResticCatalogFileRevision(t *testing.T) {
+	for _, revision := range []string{"", "invalid", strings.Repeat("3", 64)} {
+		tree := catalogContractTree()
+		tree["docs"][0].Size = 0
+		tree["docs"][0].SourceRevision = revision
+		reader := &catalogTreeReaderFake{provider: backupasset.ProviderRestic, tree: tree}
+		session, err := NewCatalogReadSession(reader, catalogContractRequest(backupasset.ProviderRestic))
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, err := session.ListCanonical(context.Background(), PageRequest{Limit: 10})
+		_ = session.Close()
+		if len(revision) != 64 {
+			if !errors.Is(err, ErrCatalogProtocol) {
+				t.Fatalf("invalid revision accepted: %v", err)
+			}
+			continue
+		}
+		if err != nil || len(page.Items) != 2 || page.Items[0].Fingerprint != "" || page.Items[0].FingerprintStrength != "none" ||
+			page.Items[1].Fingerprint != revision || page.Items[1].FingerprintStrength != "weak" {
+			t.Fatalf("file and directory evidence: %+v, %v", page, err)
+		}
 	}
 }
 

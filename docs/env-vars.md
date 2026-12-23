@@ -326,7 +326,7 @@ Backfill 每小时任务／字节上限由共享数据库的持久 UTC 整点账
 | `BACKUP_ASSETS_RECOVERY_RECEIPT_REAPER_BATCH_SIZE`<br>`backup_assets.recovery.receipt_reaper_batch_size` | int | `100` | 恢复授权回执单次清理批次；范围 `1..1000` |
 | `BACKUP_ASSETS_RECOVERY_ENABLED`<br>`backup_assets.recovery.enabled` | bool | `false` | 启用受控恢复；同时受总开关和恢复准入条件约束 |
 | `BACKUP_ASSETS_RECOVERY_PREFLIGHT_TTL`<br>`backup_assets.recovery.preflight_ttl` | duration | `10m` | 受控恢复预检有效期；范围 `1m..1h` |
-| `BACKUP_ASSETS_RECOVERY_MAX_SELECTION_ITEMS`<br>`backup_assets.recovery.max_selection_items` | int | `10000` | 单次受控恢复条目上限；范围 `1..100000` |
+| `BACKUP_ASSETS_RECOVERY_MAX_SELECTION_ITEMS`<br>`backup_assets.recovery.max_selection_items` | int | `10000` | 单次受控恢复条目上限，范围 `1..10000`。旧值 10001–100000 按 10000 执行 |
 | `BACKUP_ASSETS_RECOVERY_MAX_LOGICAL_BYTES`<br>`backup_assets.recovery.max_logical_bytes` | int | `10737418240` | 单次受控恢复逻辑字节上限；范围 `65536..1099511627776` |
 | `BACKUP_ASSETS_RECOVERY_WORKER_CONCURRENCY`<br>`backup_assets.recovery.worker_concurrency` | int | `2` | 受控恢复 Worker 并发上限；范围 `1..16` |
 | `BACKUP_ASSETS_RECOVERY_LEASE_TTL`<br>`backup_assets.recovery.lease_ttl` | duration | `90s` | 受控恢复尝试租约时长；范围 `30s..10m` |

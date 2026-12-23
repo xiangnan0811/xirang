@@ -469,7 +469,7 @@ var registry = []SettingDef{
 	{Key: "backup_assets.recovery.receipt_reaper_batch_size", EnvVar: "BACKUP_ASSETS_RECOVERY_RECEIPT_REAPER_BATCH_SIZE", CodeDefault: "100", Type: TypeInt, Category: "backup_assets", Description: "恢复授权回执单次清理批次", Min: "1", Max: "1000"},
 	{Key: "backup_assets.recovery.enabled", EnvVar: "BACKUP_ASSETS_RECOVERY_ENABLED", CodeDefault: "false", Type: TypeBool, Category: "backup_assets", Description: "启用受控恢复"},
 	{Key: "backup_assets.recovery.preflight_ttl", EnvVar: "BACKUP_ASSETS_RECOVERY_PREFLIGHT_TTL", CodeDefault: "10m", Type: TypeDuration, Category: "backup_assets", Description: "受控恢复预检有效期", MinDuration: "1m", MaxDuration: "1h"},
-	{Key: "backup_assets.recovery.max_selection_items", EnvVar: "BACKUP_ASSETS_RECOVERY_MAX_SELECTION_ITEMS", CodeDefault: "10000", Type: TypeInt, Category: "backup_assets", Description: "单次受控恢复条目上限", Min: "1", Max: "100000"},
+	{Key: "backup_assets.recovery.max_selection_items", EnvVar: "BACKUP_ASSETS_RECOVERY_MAX_SELECTION_ITEMS", CodeDefault: "10000", Type: TypeInt, Category: "backup_assets", Description: "单次受控恢复条目上限", Min: "1", Max: "10000"},
 	{Key: "backup_assets.recovery.max_logical_bytes", EnvVar: "BACKUP_ASSETS_RECOVERY_MAX_LOGICAL_BYTES", CodeDefault: "10737418240", Type: TypeInt, Category: "backup_assets", Description: "单次受控恢复逻辑字节上限", Min: "65536", Max: "1099511627776"},
 	{Key: "backup_assets.recovery.worker_concurrency", EnvVar: "BACKUP_ASSETS_RECOVERY_WORKER_CONCURRENCY", CodeDefault: "2", Type: TypeInt, Category: "backup_assets", Description: "受控恢复 Worker 并发上限", Min: "1", Max: "16"},
 	{Key: "backup_assets.recovery.lease_ttl", EnvVar: "BACKUP_ASSETS_RECOVERY_LEASE_TTL", CodeDefault: "90s", Type: TypeDuration, Category: "backup_assets", Description: "受控恢复尝试租约时长", MinDuration: "30s", MaxDuration: "10m"},
@@ -1435,7 +1435,7 @@ func (s *Service) ValidateBackupAssetEffectiveUpdate(current, overrides map[stri
 		if def == nil {
 			return fmt.Errorf("缺少备份资产设置定义: %s", key)
 		}
-		if err := validateValue(def, value); err != nil {
+		if err := validateStoredValue(def, value); err != nil {
 			return err
 		}
 		resolved[key] = value
@@ -1854,6 +1854,17 @@ func findDef(key string) *SettingDef {
 }
 
 // validateValue 校验设置值（含安全下限）
+// Existing deployments accepted up to 100000. Keep those snapshots readable,
+// but validate new writes against the actual exact-selection ceiling.
+func validateStoredValue(def *SettingDef, value string) error {
+	if def.Key == "backup_assets.recovery.max_selection_items" {
+		legacy := *def
+		legacy.Max = "100000"
+		return validateValue(&legacy, value)
+	}
+	return validateValue(def, value)
+}
+
 func validateValue(def *SettingDef, value string) error {
 	switch def.Type {
 	case TypeInt:
@@ -2190,7 +2201,7 @@ func validateBackupAssetFoundationConfig(values map[string]string, requireComple
 			}
 			value = def.CodeDefault
 		}
-		if err := validateValue(def, value); err != nil {
+		if err := validateStoredValue(def, value); err != nil {
 			return err
 		}
 		resolved[key] = value

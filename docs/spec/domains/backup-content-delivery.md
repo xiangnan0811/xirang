@@ -62,6 +62,8 @@ Rclone bound-config 内容命令的临时配置、远端退出证明和清理遵
 
 ## 前端激活、proof 与布局
 
+Restic 和 Rclone 原件下载沿用 Catalog 的 list-only 投影。仅已登录 Admin 对当前精确选中的普通文件，在允许浏览、内容可用、支持顺序读取及下载时显示「准备下载」。点击后仍须取得当前会话的新 `asset.download` proof，经正式票据和内容检查。此判断不授予归档成员下载或其他权限。
+
 authenticated Admin/Operator + list permission + available content + 精确 selected point/file + preview tab + openSequential 才 advisory eligible。上游 Catalog list-only，不能要求/伪造 `permissions.preview=true`。选文件自动恰一次 safe intent，StrictMode/无关 rerender 不重复；不先要求 Load Preview，不按 MIME/扩展名选 renderer。
 
 file/node/version/directory/auth/tab 变化 abort/detach 旧 ticket/content，latest selection wins。Admin secret-required 最多一次 prompt/同 intent retry；cached proof 被拒清除后最多一次新 prompt/retry；Operator 不调用 ensureStepUpProof。proof 中央生命周期见[凭据与访问](credentials-access.md)，ticket 永远只内存。renewal 使用当前 exact resolved product/ref，不重猜 MIME；download/export/recover/archive/显式处理独立。

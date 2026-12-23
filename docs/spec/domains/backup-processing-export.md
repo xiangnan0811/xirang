@@ -134,6 +134,8 @@ Export 管理自己的持久任务、attempt/fence、加密产物、quota 和交
 
 创建 Export 和签发下载票据分别要求 `asset.export_create` 和 `asset.export_download` proof，均须绑定当前请求的有效主登录会话并检查该会话未撤销；下载票据使用同一会话绑定。归档成员的 `asset.download` 合同不变。
 
+Restic 普通文件冻结 Catalog 中的 weak 指纹。读取时必须同时核对仓库身份、精确快照及实时文件版本。旧代次缺失文件指纹时需等待目录重新核验，不能由导出端补造。
+
 冻结选择保留 Catalog 的原始 entry fingerprint：仅 `none` 强度的 directory、symlink、hardlink、special、unknown 可为空；普通文件及 strong/weak 必须非空。原值参与 canonical digest 和后续重验，空值变为非空同样属于漂移。非文件继续按现有归档策略处理，不打开 Provider 内容读取。
 
 源的 MIME 元数据允许为空，AttemptBroker 保留原值，不据此判定 source drift；Export 仍核对冻结 MIME、大小及 source/entry fingerprint。空文件只做 stat 与重验，不进行顺序内容读取，也不把零字节 stat reservation 记作内容读取。

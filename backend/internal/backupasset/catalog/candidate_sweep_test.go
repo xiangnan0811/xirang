@@ -37,6 +37,38 @@ func TestCatalogCandidateSweepPostgres(t *testing.T) {
 
 func runCatalogCandidateSweep(t *testing.T, postgres bool, dsn string) {
 	t.Helper()
+	t.Run("restic_legacy_file", func(t *testing.T) {
+		db, _ := openSweepTestDB(t, postgres, dsn)
+		now := time.Date(2026, 7, 17, 11, 0, 0, 0, time.UTC)
+		fixture := seedCatalogBehaviorFixture(t, db, now, 9200, backupasset.ProviderRestic)
+		point := fixture.point
+		point.Semantics = string(backupasset.PointNativeSnapshot)
+		point.EntryCount = 1
+		if err := db.Save(&point).Error; err != nil {
+			t.Fatal(err)
+		}
+		gen := seedSweepGeneration(t, db, point, 1, 1, GenerationComplete, true)
+		entry := model.CatalogEntry{GenerationID: gen.ID, RecoveryPointID: point.ID, EntryID: strings.Repeat("c", 64),
+			NormalizedPath: "empty", Name: "empty", EntryType: string(backupasset.CatalogEntryFile), FingerprintStrength: "none", SecurityState: "sealed", CreatedAt: now}
+		if err := db.Create(&entry).Error; err != nil {
+			t.Fatal(err)
+		}
+		idx := fixture.newIndexer(t, fixture.factory())
+		if got := sweepIDs(sweepPage(t, idx, 10, now)); !slices.Equal(got, []string{point.ID}) {
+			t.Fatalf("legacy point: %v", got)
+		}
+		if err := db.Model(&gen).Update("is_active", false).Error; err != nil {
+			t.Fatal(err)
+		}
+		entry.GenerationID = seedSweepGeneration(t, db, point, 2, 2, GenerationComplete, true).ID
+		entry.FingerprintStrength, entry.Fingerprint = "weak", strings.Repeat("d", 64)
+		if err := db.Create(&entry).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got := sweepPage(t, idx, 10, now); len(got) != 0 {
+			t.Fatalf("already refreshed: %v", got)
+		}
+	})
 	t.Run("starved_prefix", func(t *testing.T) { testSweepStarvedPrefix(t, postgres, dsn) })
 	t.Run("page_bounds_and_wrap", func(t *testing.T) { testSweepPageBounds(t, postgres, dsn) })
 	t.Run("empty_eligible_page", func(t *testing.T) { testSweepEmptyEligiblePage(t, postgres, dsn) })

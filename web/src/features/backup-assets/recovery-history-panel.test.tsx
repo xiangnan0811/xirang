@@ -113,7 +113,7 @@ describe("RecoveryHistoryPanel", () => {
     render(<RecoveryHistoryPanel token="token" refreshMs={0} />);
 
     const row = within(await screen.findByRole("list", { name: /Restores|恢复列表/ })).getByRole("listitem");
-    expect(within(row).getByText(/^(Restore successful|恢复成功)$/)).toBeInTheDocument();
+    expect(within(row).getByText(/^(Files delivered · App ready · Verify your data|文件已交付 · 应用就绪 · 业务数据待核实)$/)).toBeInTheDocument();
     expect(row).toHaveTextContent(new RegExp(`(Rechecked|复查于) ${formatTime("2026-12-12T15:50:50Z")}`));
     expect(row).not.toHaveTextContent(/Last update|最后更新/);
     expect(within(row).queryByText(/timed out|超时|Restore failed|恢复失败|unconfirmed|未确认/)).not.toBeInTheDocument();

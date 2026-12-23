@@ -540,6 +540,10 @@ export function mapRecoveryPoint(value: unknown): CatalogProjection<BackupRecove
     producingNodeName: stringValue(value.producing_node_name),
     catalog,
     ...(composedSource ? { composedSource: true } : {}),
+    ...(typeof value.source_proof_stored === "boolean" ? { sourceProofStored: value.source_proof_stored } : {}),
+    ...(typeof value.recovery_enabled === "boolean" ? { recoveryEnabled: value.recovery_enabled } : {}),
+    recoveryMaxItems: finiteInteger(value.recovery_max_items) ?? undefined,
+    recoveryMaxBytes: finiteInteger(value.recovery_max_bytes) ?? undefined,
   });
 }
 

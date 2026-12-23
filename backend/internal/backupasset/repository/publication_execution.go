@@ -256,7 +256,7 @@ func (service *PublicationService) prepareResticEvidence(ctx context.Context, ru
 		_ = token.Close()
 		return nil, err
 	}
-	runtime, link, err := service.loadExactPublicationRuntime(ctx, run.Task.ID, run.Audit)
+	runtime, link, err := service.loadExactPublicationRuntime(ctx, run.Task.ID, run.TaskRunID, run.Audit)
 	if err != nil {
 		_ = token.Close()
 		return nil, err
@@ -457,7 +457,7 @@ type publicationRepositoryRuntime struct {
 	node       model.Node
 }
 
-func (service *PublicationService) loadExactPublicationRuntime(ctx context.Context, taskID uint, audit backupasset.PublicationAuditContext) (publicationRepositoryRuntime, model.TaskRepositoryLink, error) {
+func (service *PublicationService) loadExactPublicationRuntime(ctx context.Context, taskID, taskRunID uint, audit backupasset.PublicationAuditContext) (publicationRepositoryRuntime, model.TaskRepositoryLink, error) {
 	var taskEntity model.Task
 	if err := service.db.WithContext(ctx).Where("archived_at IS NULL").Preload("Node.SSHKey").First(&taskEntity, taskID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -509,6 +509,9 @@ func (service *PublicationService) loadExactPublicationRuntime(ctx context.Conte
 		return publicationRepositoryRuntime{}, model.TaskRepositoryLink{}, err
 	}
 	access = withRemoteAuditContext(access, RequestContext{Actor: audit.Actor, CorrelationID: audit.CorrelationID}, taskID)
+	// Publication and its replay must carry the same run as the provider attempt.
+	// The access above was built for this task and validated as a Restic command.
+	access.AdapterData.(provider.ResticRuntimeAccess).Command.Audit.TaskRunID = &taskRunID
 	return publicationRepositoryRuntime{repository: repository, task: taskEntity, document: document, access: access, node: taskEntity.Node}, link, nil
 }
 
@@ -688,7 +691,7 @@ func (service *PublicationService) recordProviderCommit(ctx context.Context, att
 		if err != nil {
 			return fmt.Errorf("encode provider commit locator: %w", err)
 		}
-		requestedTagDigest := publicationTagDigest(attempt.RequiredTags)
+		requestedTagDigest := provider.ResticPublicationTagDigest(attempt.RequiredTags)
 		commitDigest, err := canonicalProviderCommitDigest(attempt, evidence, requestedTagDigest)
 		if err != nil {
 			return err
@@ -749,11 +752,6 @@ func validateCommitEvidence(attempt provider.ResticAttemptV1, evidence provider.
 
 func resticSourceFingerprint(identity, fullID string) string {
 	sum := sha256.Sum256([]byte("xirang.restic.native-point.v1\x00" + identity + "\x00" + fullID))
-	return hex.EncodeToString(sum[:])
-}
-
-func publicationTagDigest(tags [2]string) string {
-	sum := sha256.Sum256([]byte(tags[0] + "\x00" + tags[1]))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -818,7 +816,7 @@ func providerCommitReplayMatches(point model.RecoveryPoint, attempt provider.Res
 	if err != nil {
 		return false, publication.Outcome{}, err
 	}
-	requestedTagDigest := publicationTagDigest(attempt.RequiredTags)
+	requestedTagDigest := provider.ResticPublicationTagDigest(attempt.RequiredTags)
 	commitDigest, err := canonicalProviderCommitDigest(attempt, evidence, requestedTagDigest)
 	if err != nil {
 		return false, publication.Outcome{}, err

@@ -604,6 +604,10 @@ func (spy *taskRunComposedLookupSpy) BrowsableComposedPointForRun(_ context.Cont
 	return spy.pointID, spy.err
 }
 
+func (spy *taskRunComposedLookupSpy) BrowsableRsyncPointForRun(ctx context.Context, scope catalog.AuthorizationScope, taskID, runID uint) (string, error) {
+	return spy.BrowsableComposedPointForRun(ctx, scope, taskID, runID)
+}
+
 func TestTaskRunHandlerComposedPointDetail(t *testing.T) {
 	db := openTaskHandlerTestDB(t)
 	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}, &model.NodeOwner{}, &model.RestoreDrillEvidence{}); err != nil {
@@ -652,7 +656,7 @@ func TestTaskRunHandlerComposedPointDetail(t *testing.T) {
 		{name: "missing catalog scope retains detail", role: "admin", point: pointID, wantStatus: 200},
 		{name: "lookup unavailable retains detail", role: "admin", userID: 77, without: true, wantStatus: 200},
 		{name: "list unchanged", role: "admin", userID: 77, point: pointID, list: true, wantStatus: 200},
-		{name: "ordinary task has no catalog dependency", role: "admin", userID: 77, point: pointID, lookupErr: errors.New("FAKE_LOOKUP_ERROR_FOR_TEST_ONLY"), ordinary: true, wantStatus: 200},
+		{name: "ordinary exact point", role: "admin", userID: 77, point: pointID, ordinary: true, wantStatus: 200, wantCalls: 1, wantPoint: pointID},
 		{name: "ownership checked first", role: "operator", userID: 78, point: pointID, wantStatus: 403},
 		{name: "lookup failure retains admin detail", role: "admin", userID: 77, point: pointID, lookupErr: errors.New("FAKE_LOOKUP_ERROR_FOR_TEST_ONLY"), wantStatus: 200, wantCalls: 1},
 		{name: "lookup failure retains operator detail", role: "operator", userID: 77, point: pointID, lookupErr: errors.New("FAKE_LOOKUP_ERROR_FOR_TEST_ONLY"), wantStatus: 200, wantCalls: 1},
@@ -688,7 +692,7 @@ func TestTaskRunHandlerComposedPointDetail(t *testing.T) {
 			if response.Code != tc.wantStatus || spy.calls != tc.wantCalls {
 				t.Fatalf("status=%d calls=%d body=%s", response.Code, spy.calls, response.Body.String())
 			}
-			if tc.wantCalls != 0 && (spy.scope != (catalog.AuthorizationScope{Role: tc.role, UserID: tc.userID}) || spy.taskID != taskEntity.ID || spy.runID != run.ID) {
+			if tc.wantCalls != 0 && (spy.scope != (catalog.AuthorizationScope{Role: tc.role, UserID: tc.userID}) || spy.taskID != selectedRun.TaskID || spy.runID != selectedRun.ID) {
 				t.Fatalf("lookup scope=%+v task=%d run=%d", spy.scope, spy.taskID, spy.runID)
 			}
 			if strings.Contains(response.Body.String(), "FAKE_LOOKUP_ERROR_FOR_TEST_ONLY") {
@@ -713,7 +717,11 @@ func TestTaskRunHandlerComposedPointDetail(t *testing.T) {
 			if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
 				t.Fatal(err)
 			}
-			value, present := envelope.Data["composed_recovery_point_id"]
+			key := "composed_recovery_point_id"
+			if tc.ordinary {
+				key = "rsync_recovery_point_id"
+			}
+			value, present := envelope.Data[key]
 			if envelope.Code != 200 || envelope.Data["id"] != float64(selectedRun.ID) || (tc.wantPoint == "" && present) || (tc.wantPoint != "" && value != tc.wantPoint) {
 				t.Fatalf("unexpected detail response: %s", response.Body.String())
 			}

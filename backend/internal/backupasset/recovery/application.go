@@ -15,6 +15,9 @@ import (
 // ErrGuidedScanPending indicates that all missing guided scan evidence has live work.
 var ErrGuidedScanPending = errors.New("guided recovery scan pending")
 
+// ErrGuidedScanLimit means a missing scan cannot be requested for this file size.
+var ErrGuidedScanLimit = errors.New("guided recovery scan input too large")
+
 // ErrGuidedScanFailed indicates that an exact guided scan finished without a result.
 var ErrGuidedScanFailed = errors.New("guided recovery scan failed")
 

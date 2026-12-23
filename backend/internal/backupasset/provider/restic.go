@@ -110,7 +110,7 @@ func (adapter *ResticAdapter) Probe(ctx context.Context, binding AccessBinding, 
 		return RepositoryObservation{}, newCapabilityError(backupasset.CapabilityRepositoryIdentityUnavailable)
 	}
 	capabilities := backupasset.CapabilitySet{
-		List: true, SearchPath: true, OpenSequential: true, Download: true, Restore: true,
+		List: true, SearchPath: true, OpenSequential: true, Download: true,
 		Diff: true, NativeHistory: true,
 	}
 	return RepositoryObservation{

@@ -223,7 +223,10 @@ func (service *Service) Diff(ctx context.Context, scope AuthorizationScope, requ
 		}
 		anchor = &loaded
 	}
-	rows, err := service.queryDiffRows(ctx, basePoint, comparePoint, baseGeneration, compareGeneration, basePrefix, comparePrefix, anchor, limit+1, false, false)
+	// Restic's per-file stat revision is metadata, not proof of file content.
+	// A generation upgrade alone must not introduce a change in the inspector.
+	restic := baseRepository.ProviderKind == string(backupasset.ProviderRestic)
+	rows, err := service.queryDiffRows(ctx, basePoint, comparePoint, baseGeneration, compareGeneration, basePrefix, comparePrefix, anchor, limit+1, restic, restic)
 	if err != nil {
 		return DiffPage{}, err
 	}
@@ -239,6 +242,9 @@ func (service *Service) Diff(ctx context.Context, scope AuthorizationScope, requ
 		item, mapErr := diffItemFromRow(basePoint.ID, comparePoint.ID, row)
 		if mapErr != nil {
 			return DiffPage{}, mapErr
+		}
+		if restic {
+			item.ChangedFields = comparisonChangedFields(row, true)
 		}
 		page.Items = append(page.Items, item)
 	}

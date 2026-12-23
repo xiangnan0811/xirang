@@ -288,7 +288,7 @@ func TestGuidedCreateScanFailedIsSanitized(t *testing.T) {
 		err: errors.Join(errors.New("PRIVATE_FILENAME_TOOL_OUTPUT_SECRET"), recovery.ErrGuidedScanFailed)}
 	router := guidedHandlerRouter(service, operations, "admin")
 	response := guidedHandlerRequest(router, http.MethodPost, "/api/v1/recovery-plans/guided", guidedHandlerSource(`,"target_node_id":3,"target_root_id":"root"`), false)
-	const expected = `{"code":409,"message":"安全扫描未完成。请重试，或选择其他恢复点。","data":{"reason":{"code":"guided_scan_failed","params":{}}}}`
+	const expected = `{"code":409,"message":"安全扫描未完成。请检查扫描服务和文件大小，超限时缩小范围。","data":{"reason":{"code":"guided_scan_failed","params":{}}}}`
 	if response.Code != http.StatusConflict || response.Body.String() != expected || response.Header().Get("Retry-After") != "" || len(operations.planReads) != 0 {
 		t.Fatalf("status=%d body=%s reads=%d", response.Code, response.Body.String(), len(operations.planReads))
 	}

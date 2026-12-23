@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +24,7 @@ const resticManifestTraversalProfile = "restic_depth_first_name_v1"
 type manifestHeader struct {
 	NativePointID string
 	CapturedAt    time.Time
-	Tags          []string
+	TagDigest     string
 }
 
 type manifestNode struct {
@@ -336,22 +338,14 @@ func (state *resticManifestState) acceptHeader(object map[string]json.RawMessage
 		state.fail(backupasset.FailureProviderSnapshotRewritten)
 		return
 	}
-	state.header = &manifestHeader{NativePointID: nativePointID, CapturedAt: capturedAt.UTC(), Tags: append([]string(nil), tags...)}
+	state.header = &manifestHeader{NativePointID: nativePointID, CapturedAt: capturedAt.UTC(), TagDigest: ResticPublicationTagDigest(state.attempt.RequiredTags)}
 	state.hasher = newManifestCanonicalizer(nativePointID)
 }
 
 func matchesExactTags(actual []string, expected [2]string) bool {
-	if len(actual) != 2 {
-		return false
-	}
-	seen := map[string]int{expected[0]: 0, expected[1]: 0}
-	for _, tag := range actual {
-		if _, exists := seen[tag]; !exists {
-			return false
-		}
-		seen[tag]++
-	}
-	return seen[expected[0]] == 1 && seen[expected[1]] == 1
+	return len(actual) == 2 && expected[0] != expected[1] &&
+		((actual[0] == expected[0] && actual[1] == expected[1]) ||
+			(actual[0] == expected[1] && actual[1] == expected[0]))
 }
 
 func (state *resticManifestState) acceptNode(object map[string]json.RawMessage) {
@@ -598,7 +592,7 @@ func (state *resticManifestState) completeEvidence() ResticManifestV1 {
 	return ResticManifestV1{
 		DigestAlgorithm: "sha256", Digest: digest, Generator: "xirang-restic-ls", GeneratorVersion: "1",
 		Completeness: backupasset.ManifestComplete, EntryCount: int64(state.entryCount), LogicalBytes: int64(state.logical),
-		Fidelity: ResticManifestFidelityV1(), HeaderCapturedAt: state.header.CapturedAt.UTC(), ObservedTagDigest: digestExactTags(state.header.Tags),
+		Fidelity: ResticManifestFidelityV1(), HeaderCapturedAt: state.header.CapturedAt.UTC(), ObservedTagDigest: state.header.TagDigest,
 	}
 }
 
@@ -620,7 +614,7 @@ func (state *resticManifestState) evidence() ResticManifestV1 {
 	return ResticManifestV1{
 		DigestAlgorithm: "sha256", Digest: digest, Generator: "xirang-restic-ls", GeneratorVersion: "1",
 		Completeness: backupasset.ManifestPartial, EntryCount: int64(state.entryCount), LogicalBytes: int64(state.logical),
-		Fidelity: ResticManifestFidelityV1(), HeaderCapturedAt: state.header.CapturedAt.UTC(), ObservedTagDigest: digestExactTags(state.header.Tags), FailureCode: state.failure,
+		Fidelity: ResticManifestFidelityV1(), HeaderCapturedAt: state.header.CapturedAt.UTC(), ObservedTagDigest: state.header.TagDigest, FailureCode: state.failure,
 	}
 }
 
@@ -634,17 +628,11 @@ func (state *resticManifestState) fail(code backupasset.PublicationFailureCode) 
 	}
 }
 
-func digestExactTags(tags []string) string {
-	writer := backupasset.NewCanonicalSHA256()
-	writer.String("xirang.restic.tags.v1")
-	for _, tag := range tags {
-		writer.String(tag)
-	}
-	digest, err := writer.HexDigest()
-	if err != nil {
-		return ""
-	}
-	return digest
+// ResticPublicationTagDigest preserves the persisted v1 encoding. The pair is
+// always link then point, regardless of the order in the verified native header.
+func ResticPublicationTagDigest(tags [2]string) string {
+	sum := sha256.Sum256([]byte(tags[0] + "\x00" + tags[1]))
+	return hex.EncodeToString(sum[:])
 }
 
 var _ ManifestBuilder = (*ResticAdapter)(nil)

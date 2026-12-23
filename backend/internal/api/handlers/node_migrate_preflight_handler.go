@@ -13,9 +13,9 @@ import (
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/policy"
 	"xirang/backend/internal/sshutil"
 	"xirang/backend/internal/task/executor"
-	"xirang/backend/internal/util"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -153,7 +153,7 @@ func (h *NodeHandler) MigratePreflight(c *gin.Context) {
 
 	var tasks []model.Task
 	if len(policyIDs) > 0 {
-		if err := h.db.Where("node_id = ? AND source = ? AND policy_id IN ?", sourceID, "policy", policyIDs).Find(&tasks).Error; err != nil {
+		if err := h.db.Preload("Policy").Where("node_id = ? AND source = ? AND policy_id IN ?", sourceID, "policy", policyIDs).Find(&tasks).Error; err != nil {
 			respondInternalError(c, err)
 			return
 		}
@@ -330,53 +330,56 @@ func (h *NodeHandler) MigratePreflight(c *gin.Context) {
 		}
 	}
 
-	// === 检查 5: 运行中的任务 ===
-	var runningCount int64
-	if err := h.db.Model(&model.Task{}).
-		Where("node_id = ? AND status IN ?", sourceID, []string{"running", "retrying"}).
-		Count(&runningCount).Error; err != nil {
-		respondInternalError(c, err)
-		return
-	}
-	if runningCount > 0 {
-		checks = append(checks, PreflightCheckItem{
-			Name: "running_tasks", Status: "warn",
-			Message: fmt.Sprintf("源节点有 %d 个运行中的任务，迁移时将被取消", runningCount),
-		})
+	// Match execution scope: only the policy tasks being moved.
+	if err := requireMigrationQuiescence(h.db, tasks); err != nil {
+		resp.CanProceed = false
+		checks = append(checks, PreflightCheckItem{Name: "running_tasks", Status: "fail",
+			Message: "未确认任务已停用并排空。请禁用源策略任务、清空 Cron，等待排队、运行和重试结束后重新检查。"})
 	} else {
-		checks = append(checks, PreflightCheckItem{
-			Name: "running_tasks", Status: "pass",
-			Message: "无运行中的任务",
-		})
+		checks = append(checks, PreflightCheckItem{Name: "running_tasks", Status: "pass", Message: "策略任务已停用，无活动执行"})
 	}
 
 	// === 检查 6: 本地备份数据可迁移性（基于任务的实际 rsync_target 路径） ===
 	var totalDataSizeMB int64
 	dataMigratableCount := 0
-	checkedDataPaths := make(map[string]struct{})
+	owners, err := migrationTargetOwners(h.db)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if policy.ValidateTargetOwners(owners) != nil {
+		resp.CanProceed = false
+		checks = append(checks, PreflightCheckItem{Name: "target_ownership", Status: "fail", Message: "本地备份目标重复或重叠，请先核对任务目录归属。"})
+	}
+	_, destinations, planErr := planMigrationTargets(tasks, targetNode, owners)
+	blockedData := planErr != nil
 	for _, t := range tasks {
-		oldDir := t.RsyncTarget
-		if oldDir == "" || util.IsRemotePathSpec(oldDir) {
+		destination, ok := destinations[t.ID]
+		if !ok {
 			continue
 		}
-		if _, done := checkedDataPaths[oldDir]; done {
+		oldDir := strings.TrimSpace(t.RsyncTarget)
+		if _, err := os.Lstat(destination); destination == "" || !os.IsNotExist(err) {
+			blockedData = true
 			continue
 		}
-		checkedDataPaths[oldDir] = struct{}{}
-
-		info, statErr := os.Stat(oldDir)
+		info, statErr := os.Lstat(oldDir)
 		if statErr != nil || !info.IsDir() {
+			blockedData = true
 			continue
 		}
 		dataMigratableCount++
 		totalDataSizeMB += estimateDirSizeMB(c.Request.Context(), oldDir)
 	}
-	if dataMigratableCount > 0 {
+	if blockedData {
+		checks = append(checks, PreflightCheckItem{Name: "backup_data", Status: "warn",
+			Message: "无法确认可复制全部本地备份。检查策略源目录和新目标，目标须不存在且路径互不重叠。仅迁移配置不会复制数据。"})
+	} else if dataMigratableCount > 0 {
 		resp.DataMigratable = true
 		resp.DataSizeMB = totalDataSizeMB
 		checks = append(checks, PreflightCheckItem{
 			Name: "backup_data", Status: "pass",
-			Message: fmt.Sprintf("发现 %d 个本地备份目录可迁移，约 %dMB", dataMigratableCount, totalDataSizeMB),
+			Message: fmt.Sprintf("发现 %d 个本地备份目录，复制前还需检查路径归属和隔离，约 %dMB", dataMigratableCount, totalDataSizeMB),
 		})
 	} else {
 		checks = append(checks, PreflightCheckItem{

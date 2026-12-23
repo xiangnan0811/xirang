@@ -46,13 +46,17 @@ Task executor 到 Provider 的映射只能在 `backupasset/repository/binding.go
 
 ## Restic 精确发布
 
+Restic 0.19.1 的正常备份 summary 可省略 `dry_run`。该字段存在时仅接受布尔值 `false`，即使演练返回完整快照 ID 也不得作为发布证据。
+
 - `publication.Coordinator.Prepare` 先产生已准入 execution；只有 `RecordProviderCommit` 可把 `preparing` 变为 `verifying`，`Defer/Reject/Fail` 不得代替提交证据。
+- Restic 只在首次完整清单验证并提交时，将仍为未知的物理状态记为在线。必须有本次精确仓库在线探测、完整快照和标签验证，提交时仓库仍在线且身份和能力一致。离线或缺失状态、已提交旧点及后续健康状态不由发布重放改写。在线不替代下载时的当前授权、精确身份和实时对象检查。
+- Restic v1 的请求、清单和历史读取统一使用 link 标签、单个 NUL 字节、point 标签依次拼接的 SHA-256 摘要。原生返回次序可交换，两个精确标签必须各出现一次。历史记录不重写，诊断摘要不能作为完整清单证据。
 - 自动恢复点只来自最终成功 summary 的完整 snapshot ID 和精确 Task/TaskRun 两个 tag。禁止 `latest`、前缀、时间窗口、仓库 diff、legacy index 推断。检查 `original`、原生身份、时间和 capability 漂移；已经记录的 locator 不被替换。
 - TaskRun 传输成功、Provider 提交和数据库发布是独立事实。已知 exit zero 但 summary 缺失/重复/非最终/坏格式时保留传输成功，按稳定原因延迟发布；仅可从唯一有效存储 summary 恢复。
 - 有界异步 reconciler 校验完整 Manifest 和最低验证后才进入 `committed`。Manifest 激活与所有状态写入在同一事务检查当前 lease fence；点的绝对 deadline 不可延长。部分/不可用清单仅为 inactive 诊断，不可浏览，也不投影 count/digest。
 - publication/lease 交界按数据库实际表示继承绝对期限：PostgreSQL 将原 UTC 期限向下截到微秒再作精确比较，SQLite 保留纳秒。原签名 lineage/attempt/marker 不改写，既有 stored deadline 不延长，接管只旋转 fence；原 point 到期判断仍使用原签名期限。真实跨微秒漂移（SQLite 任一纳秒漂移）拒绝，不使用容差。
 - publication 的显式期限历史只比较同一恢复点的 publication holder，跨发布阶段仍不可改变；其他显式消费者按恢复点、holder 与 owner 比较自身历史，已释放的其他作业不限制新 Recovery job 的独立短期限。同一 scope 的历史期限、takeover 围栏与到期拒绝保持不变，零期限请求继续采用既有服务配置预算。
-- 共享 Restic 仓库保留 Repository 范围绑定，但执行访问必须来自当前链接 Task 的 Node/config；不得借另一个 Task 的 node、secret、locator、ID 或审计上下文。
+- Restic 发布及按运行重建的 SSH 审计必须绑定本次 TaskRun，任务和运行信息不一致时仍拒绝执行。共享 Restic 仓库保留 Repository 范围绑定，但执行访问必须来自当前链接 Task 的 Node/config；不得借另一个 Task 的 node、secret、locator、ID 或审计上下文。
 - 每条 Restic 命令在凭据/SSH/stream/handle 前取得 generation admission token，直到 join/close 和响应或状态投影结束才释放。切换开关须排空后持久化。
 - managed history 是永久保护：安装级或任一当前 Task 活跃 Repository link 的 tombstone 均阻止关闭模式下 `legacy_backup`。禁止无 tag fallback、`restore latest`、仓库级 anomaly selector 和无 tag `forget --prune`。回退和调和不删除 Provider snapshot。
 - 配对迁移 `000063` 保护 native snapshot、publication、producing-run/native-source 唯一性；有 durable history、tombstone 或 active publication lease 时不能破坏性降级。

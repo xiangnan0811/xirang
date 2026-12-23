@@ -300,7 +300,7 @@ describe("NotificationBell 恢复结果通知", () => {
 
     failing = false;
     await user.click(retry);
-    expect(await screen.findByRole("menuitem", { name: "查看恢复结果：恢复完成，应用已启动，作业 bbbbbbbb" })).toBeInTheDocument();
+    expect(await screen.findByRole("menuitem", { name: "查看恢复结果：文件已交付 · 应用就绪 · 业务数据待核实，作业 bbbbbbbb" })).toBeInTheDocument();
   });
 
   it("身份切换后立即隐藏上一身份的恢复结果", async () => {
