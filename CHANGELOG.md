@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.81.1](https://github.com/xiangnan0811/xirang/compare/v0.81.0...v0.81.1) (2026-12-23)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 区分恢复交付与业务验证，修复历史备份浏览和取回 ([#834](https://github.com/xiangnan0811/xirang/issues/834)) ([b90700f](https://github.com/xiangnan0811/xirang/commit/b90700f946d9b8c16e068e19a8f57de62451226e))
+
 ## [0.81.0](https://github.com/xiangnan0811/xirang/compare/v0.80.5...v0.81.0) (2026-12-23)
 
 ### 历史备份保护与断源恢复
