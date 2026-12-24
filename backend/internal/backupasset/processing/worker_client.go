@@ -37,6 +37,8 @@ var ErrWorkerTemporarilyUnavailable = errors.New("worker protocol service tempor
 
 var errWorkerSessionClosed = errors.New("bundled worker session closed")
 
+var errLocalPullUnavailable = fmt.Errorf("local pull: %w", ErrWorkerTemporarilyUnavailable)
+
 type WorkerClientConfig struct {
 	LocalSocketPath      string
 	RemoteEndpoint       string
@@ -50,6 +52,7 @@ type WorkerClientConfig struct {
 }
 
 type WorkerClient struct {
+	localSocket      bool
 	httpClient       *http.Client
 	baseURL          string
 	jsonMaxBytes     int64
@@ -97,6 +100,7 @@ func NewWorkerClient(config WorkerClientConfig) (*WorkerClient, error) {
 	if err != nil {
 		return nil, err
 	}
+	client.localSocket = local != ""
 	client.artifactMaxBytes = config.ArtifactMaxBytes
 	return client, nil
 }
@@ -458,6 +462,13 @@ func (client *WorkerClient) decodeJSONResponse(response *http.Response, result a
 	if response.StatusCode < 200 || response.StatusCode >= 300 || envelope.Code != "ok" {
 		if envelope.Code == "ok" || response.StatusCode >= 200 && response.StatusCode < 300 {
 			return ErrProtocolInvalid
+		}
+		// A clean Core shutdown leaves the old local instance draining. Only
+		// re-register on a service-unavailable pull, never on rate limiting
+		// or mTLS, where a handshake could displace an idle successor.
+		if _, pull := result.(*WorkerJobEnvelope); pull && client.localSocket &&
+			response.StatusCode == http.StatusServiceUnavailable && envelope.Code == "temporarily_unavailable" {
+			return errLocalPullUnavailable
 		}
 		return workerClientError(envelope.Code)
 	}
@@ -2211,10 +2222,14 @@ func (runner *WorkerRunner) Run(ctx context.Context) error {
 					needsHandshake = false
 				}
 			}
+		} else if needsHandshake {
+			err = runner.handshake(ctx)
+			needsHandshake = err != nil
 		}
 		if err == nil {
 			err = runner.runOnce(ctx)
-			if runner.config.RefreshCapabilities != nil && errors.Is(err, ErrWorkerTemporarilyUnavailable) {
+			if errors.Is(err, errLocalPullUnavailable) ||
+				(runner.config.RefreshCapabilities != nil && errors.Is(err, ErrWorkerTemporarilyUnavailable)) {
 				needsHandshake = true
 			}
 		}

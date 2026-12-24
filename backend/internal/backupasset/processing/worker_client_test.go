@@ -2579,6 +2579,90 @@ func TestWorkerRehandshakesAfterTemporarilyUnavailablePull(t *testing.T) {
 	}
 }
 
+func TestStandalonePullRecoveryKeepsLocalIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		local      bool
+		denied     bool
+		limited    bool
+		handshakes int32
+	}{
+		{"local restart", true, false, false, 3},
+		{"local rejected", true, true, false, 2},
+		{"local rate limited", true, false, true, 1},
+		{"remote cannot reclaim successor", false, false, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var handshakes, pulls atomic.Int32
+			var first []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/internal/v1/asset-worker/handshake":
+					body, _ := io.ReadAll(r.Body)
+					n := handshakes.Add(1)
+					if n == 1 {
+						first = body
+					} else if !bytes.Equal(first, body) {
+						t.Error("reconnect changed identity or capabilities")
+					}
+					if n == 2 && tc.denied {
+						w.WriteHeader(http.StatusForbidden)
+						fmt.Fprint(w, `{"schema_version":1,"code":"forbidden"}`)
+						return
+					}
+					if n != 2 {
+						fmt.Fprintf(w, `{"schema_version":1,"code":"ok","data":{"worker_id":"%s","trust_state":"active","health_state":"ready","capability_count":1}}`, strings.Repeat("1", 32))
+						return
+					}
+				case "/internal/v1/asset-worker/leases/pull":
+					if pulls.Add(1) > 1 {
+						w.WriteHeader(http.StatusUnauthorized)
+						fmt.Fprint(w, `{"schema_version":1,"code":"unauthenticated"}`)
+						return
+					}
+					if tc.limited {
+						w.WriteHeader(http.StatusTooManyRequests)
+						fmt.Fprint(w, `{"schema_version":1,"code":"rate_limited"}`)
+						return
+					}
+				default:
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, `{"schema_version":1,"code":"temporarily_unavailable"}`)
+			}))
+			defer server.Close()
+			client, err := newWorkerClient(server.Client(), server.URL, 64<<10, 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.localSocket = tc.local
+			set, err := NewWorkerCapabilitySet([]WorkerCapability{&workerNoopCapabilityFake{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runner, err := NewWorkerRunner(client, set, WorkerRunnerConfig{
+				InstanceID: strings.Repeat("2", 32), IdentityRevision: 1, InteractiveSlots: 1,
+				HeartbeatInterval: time.Second, PullBackoff: time.Millisecond, GracePeriod: time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			want := ErrWorkerUnauthenticated
+			if tc.denied {
+				want = ErrWorkerQuarantined
+			}
+			if err := runner.Run(ctx); !errors.Is(err, want) || handshakes.Load() != tc.handshakes {
+				t.Fatalf("handshakes=%d pulls=%d error=%v", handshakes.Load(), pulls.Load(), err)
+			}
+		})
+	}
+}
+
 func TestWorkerRunnerPullFenceLossContinuesToSuccessor(t *testing.T) {
 	client := &workerPullRecoveryFake{
 		workerRunnerClientFake: newWorkerRunnerClientFake(),
