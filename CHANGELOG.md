@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.81.2](https://github.com/xiangnan0811/xirang/compare/v0.81.1...v0.81.2) (2026-12-24)
+
+
+### 🐛 Bug Fixes
+
+* **deploy:** 复用镜像依赖和病毒库，修复空闲容器停止超时 ([#836](https://github.com/xiangnan0811/xirang/issues/836)) ([f6a45e5](https://github.com/xiangnan0811/xirang/commit/f6a45e59a41aa54ad36880dffbf717097d8a9097))
+
 ## [0.81.1](https://github.com/xiangnan0811/xirang/compare/v0.81.0...v0.81.1) (2026-12-23)
 
 ### 恢复结果与人工接管
