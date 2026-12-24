@@ -142,6 +142,8 @@ curl -fsS http://127.0.0.1:10761/healthz
 
 仓库根 Compose 还提供 `asset-worker` 可选 profile，供本机从源码构建和验证独立 parser Worker 与 updater；这条路径非 GA，没有稳定公共 Worker 镜像。它使用本地镜像名 `xirang-asset-worker:${ASSET_WORKER_IMAGE_TAG:-local}`；普通 `docker compose up -d` 不启动这些服务，官方镜像中的内置 Worker 不依赖该 profile。公开端口仍只有 `10761`。
 
+升级这个可选 profile 时，请让部署目录中的 `deploy/worker/seccomp.json` 与镜像源码版本一致，并重新创建初始化、parser 和 updater 容器。若新版 runc 提示 `defaultErrnoRet` 与默认动作不兼容，请核对宿主机上的该文件，不要关闭 seccomp。只重启 Core 后，本地 parser 会使用已有身份和能力重新握手，可在管理页确认处理能力恢复就绪。激活新签名包后仍须重启 parser 才会加载新包。
+
 以下签名包、独立进程和运维步骤只适用于该可选 profile。共享运行时包补丁会改变 Core/Worker 的生产工具链指纹；使用该 profile 时须同时重建同源 Core 与可选 Worker，并重新生成匹配当前源码和架构的运行时闭包及签名运行包，不得复用旧指纹或绕过就绪检查。包版本不通过 `.env` 覆盖，维护步骤见[镜像构建依赖](maintainers/automation.md#镜像构建依赖)。
 
 源码构建从固定 digest 的保留基础镜像与完整 APK 输入安装依赖，APK 安装步骤禁网，
