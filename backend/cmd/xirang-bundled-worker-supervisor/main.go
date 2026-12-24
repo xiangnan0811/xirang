@@ -5,7 +5,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -26,12 +25,11 @@ import (
 )
 
 const (
-	workerLauncher  = "/usr/local/libexec/xirang/bundled-worker-launcher"
-	workspaceRoot   = "/dev/shm/xirang-asset-jobs"
-	fingerprintPath = "/usr/local/share/xirang/bundled-processing-fingerprint"
-	coreBinary      = "/usr/local/bin/xirang"
-	bundleRoot      = "/var/lib/xirang/asset-worker-bundles"
-	fingerprintEnv  = "XIRANG_BUNDLED_PROCESSING_FINGERPRINT"
+	workerLauncher = "/usr/local/libexec/xirang/bundled-worker-launcher"
+	workspaceRoot  = "/dev/shm/xirang-asset-jobs"
+	coreBinary     = "/usr/local/bin/xirang"
+	bundleRoot     = "/var/lib/xirang/asset-worker-bundles"
+	fingerprintEnv = "XIRANG_BUNDLED_PROCESSING_FINGERPRINT"
 )
 
 func main() {
@@ -197,8 +195,7 @@ func withoutFingerprint(env []string) []string {
 }
 
 // verifiedBundleFingerprint checks both the image-owned activation and the
-// runtime closure. The bundle name is content addressed, not a trust anchor
-// by itself: every path component and bundle member must be root controlled.
+// runtime closure. Every path component and bundle member must be root controlled.
 func verifiedBundleFingerprint() (string, error) {
 	for _, path := range []string{"/", "/var", "/var/lib", "/var/lib/xirang", bundleRoot, filepath.Join(bundleRoot, "bundles")} {
 		if err := rootOwnedNonwritable(path, true); err != nil {
@@ -211,11 +208,7 @@ func verifiedBundleFingerprint() (string, error) {
 		return "", errors.New("invalid activation")
 	}
 	target, err := os.Readlink(active)
-	if err != nil || !strings.HasPrefix(target, "bundles/") {
-		return "", errors.New("invalid activation")
-	}
-	fingerprint := strings.TrimPrefix(target, "bundles/")
-	if !lowerHex(fingerprint) || target != "bundles/"+fingerprint {
+	if err != nil || target != "bundles/seed" {
 		return "", errors.New("invalid activation")
 	}
 	for _, path := range []string{"/usr", "/usr/local", "/usr/local/share", "/usr/local/share/xirang"} {
@@ -223,12 +216,9 @@ func verifiedBundleFingerprint() (string, error) {
 			return "", err
 		}
 	}
-	if err := rootOwnedNonwritable(fingerprintPath, false); err != nil {
-		return "", err
-	}
-	pin, err := os.ReadFile(fingerprintPath)
-	if err != nil || !bytes.Equal(pin, []byte(fingerprint+"\n")) {
-		return "", errors.New("packaged fingerprint mismatch")
+	fingerprint, err := capabilities.ImageSeedFingerprint()
+	if err != nil {
+		return "", errors.New("invalid packaged fingerprint")
 	}
 	root := filepath.Join(bundleRoot, target)
 	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {

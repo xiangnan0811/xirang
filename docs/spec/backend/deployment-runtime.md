@@ -44,6 +44,8 @@ root；采用同一次原生采集的完整八事务，其他包版本、固定�
 
 制品须同源重建 Core／Worker，重新生成架构匹配的最终闭包、attestations 和适用的授权签名 bundle／proof。使用独立 profile 的部署须配套切换其 Worker 与签名制品；官方内置路径随镜像标签整体更新。保全数据库、匹配密钥、配置与备份副本；跨数据合同迁移仍按原排空和恢复规则执行。输入锁不会修补已启动进程或外部 PostgreSQL 服务。不新增运行时配置或 schema migration；备份资产全局开关及独立 profile 默认值不变。回退须恢复匹配旧版本并遵守数据库降级限制，旧镜像会恢复上述漏洞；输入采集、CI 临时签名 fixture 和最终 CI 分别取证，均不表示生产部署。
 
+镜像将 `SIGTERM` 交给 PID 1 的入口脚本，由脚本转发给各服务。Core 停止接单并排空 HTTP 请求后，先通知后台循环退出，再逆序等待它们结束。任务管理器先于备份资产运行时关闭，期间保留恢复服务和消息中心。空闲循环不应耗尽共享的 30 秒关闭宽限期。Docker 的停止宽限期仍由运行环境决定，超时后可能强制终止。升级前仍须按下述规则排空任务。
+
 后端、supercronic、Nginx 任一关键子进程退出，容器退出并向其他子进程发 TERM 后等待，避免只剩 Nginx 对外提供 502。默认入口以 root 启动 supervisor，Core 及定时器使用 UID/GID `10000:10000`；内置 Worker 使用 `10003:10003`。入口仍可先修复 bind mount 权限，挂载权限应在部署验证中实际检查。内置 Worker 无法安全启动时 Core 继续运行，健康探针不证明处理可用。
 
 回归入口为 `scripts/test-core-compose.sh` 及其自测、入口脚本相关测试、`internal/api/router_test.go` 中 readyz 的健康/数据库关闭/nil DB 案例。Compose 渲染在临时环境使用示例 env，不能覆盖操作者现有 `.env`。

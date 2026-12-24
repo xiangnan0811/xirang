@@ -35,7 +35,7 @@ func runBundledWorker(ctx context.Context) error {
 	}
 
 	toolRunner, toolErr := capabilities.NewBundledRunner(options.tools)
-	bundle, bundleErr := loadActiveBundleEvidence(options.bundleRoot)
+	bundle, bundleErr := loadImageSeedEvidence(options.bundleRoot, capabilities.ImageSeedFingerprint)
 	preflight := capabilities.ToolchainPreflight{}
 	if bundleErr == nil {
 		preflight = capabilities.PreflightBundledToolchain(ctx, bundle.Root, bundle.ToolchainAttestationSHA256)

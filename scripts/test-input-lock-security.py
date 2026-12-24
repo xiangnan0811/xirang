@@ -300,9 +300,9 @@ class InputSecurityTests(unittest.TestCase):
             return candidate_spec if path in (bi.SPEC, candidate_spec_path) else actual_load_spec(path)
         def index(_transport, category, name, children):
             return bi.REGISTRY + "@sha256:" + bi.sha(bi.canonical([category, name, children]))
-        helper = Path("scripts/install-bundled-worker-inputs.sh")
-        (root_dir / helper.parent).mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(bi.ROOT / helper, root_dir / helper)
+        for helper in (Path("scripts/install-bundled-worker-inputs.sh"), Path("scripts/normalize-runtime.sh")):
+            (root_dir / helper.parent).mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(bi.ROOT / helper, root_dir / helper)
         candidate = self.directory / "candidate"
         args = types.SimpleNamespace(input_dir=inputs, output=candidate, baseline=baseline, updates=None)
         with mock.patch.object(bi, "ROOT", root_dir), mock.patch.object(bi, "LOCK", lock_path), \

@@ -757,6 +757,7 @@ jobs:
           python3 scripts/test-input-security.py
           python3 scripts/test-input-lock-security.py
           python3 scripts/test-build-input-consumers.py
+          python3 scripts/test-image-delta.py
           python3 scripts/test-watch-build-inputs.py
 
       - name: Verify preserved build input contract
@@ -821,6 +822,20 @@ jobs:
           fi
           printf 'Verified Core image: os=%s arch=%s imageid=%s\n' \
             "${actual_os}" "${actual_arch}" "${actual_image_id}"
+
+      - name: Check cold runtime layer reuse
+        env:
+          BUILD_IMAGE_ID: ${{ steps.build.outputs.imageid }}
+          SCANNER_CONTEXT: ${{ needs.scanner-definitions.outputs.context }}
+          PLATFORM: linux/${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker buildx build --target bundled-runtime --no-cache --load --provenance=false \
+            --platform "$PLATFORM" --build-context "$SCANNER_CONTEXT" \
+            --iidfile "$RUNNER_TEMP/replay.id" -f deploy/allinone/Dockerfile .
+          replay=$(docker image inspect --format '{{json .RootFS.Layers}}' "$(cat "$RUNNER_TEMP/replay.id")")
+          docker image inspect --format '{{json .RootFS.Layers}}' "$BUILD_IMAGE_ID" | \
+            jq -e --argjson replay "$replay" '($replay | length) > 0 and .[:($replay | length)] == $replay'
 
       - name: Smoke test bundled scanner
         env:

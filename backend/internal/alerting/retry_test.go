@@ -62,6 +62,64 @@ func TestRetryWorker_MarksFailedAfterMaxAttempts(t *testing.T) {
 	}
 }
 
+func TestShutdownRecordsInFlightDelivery(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(map[bool]string{false: "retry", true: "background"}[async], func(t *testing.T) {
+			db := setupTestDB(t)
+			db.Create(&model.Integration{Name: "wh", Type: "webhook", Enabled: true})
+			alert := model.Alert{NodeID: 1, ErrorCode: "probe_down"}
+			db.Create(&alert)
+			row := model.AlertDelivery{Status: "pending", IntegrationID: 1, AlertID: alert.ID}
+			db.Create(&row)
+			loop, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			deadline, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			started, release := make(chan struct{}), make(chan struct{})
+			worker := NewRetryWorker(db)
+			worker.sendFn = func(model.Integration, model.Alert) error {
+				close(started)
+				select {
+				case <-release:
+					return nil
+				case <-deadline.Done():
+					return deadline.Err()
+				}
+			}
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				if async {
+					_ = worker.dispatcher.dispatchDeliveryCandidates(loop, alert, []model.AlertDelivery{row}, worker.sendFn)
+				} else {
+					worker.attempt(loop, row)
+				}
+			}()
+			select {
+			case <-started:
+			case <-deadline.Done():
+				t.Fatal("delivery did not start")
+			}
+			cancel()
+			if async {
+				<-finished // the fast path returned while the sender was blocked
+				if err := worker.dispatcher.DrainDeliveries(loop); !errors.Is(err, context.Canceled) {
+					t.Fatalf("drain lost the pending sender: %v", err)
+				}
+			}
+			close(release)
+			<-finished
+			if err := worker.dispatcher.DrainDeliveries(deadline); err != nil {
+				t.Fatal(err)
+			}
+			var got model.AlertDelivery
+			if err := db.First(&got, row.ID).Error; err != nil || got.Status != model.AlertDeliveryStatusSent {
+				t.Fatalf("acknowledgement not recorded: status=%q err=%v", got.Status, err)
+			}
+		})
+	}
+}
+
 func TestRetryWorker_SanitizesPersistedSenderErrors(t *testing.T) {
 	db := setupTestDB(t)
 	db.Create(&model.Integration{Name: "wh", Type: "webhook", Enabled: true, Endpoint: "https://hooks.example.test/services/FAKE_RETRY_ENDPOINT_TOKEN?secret=FAKE_RETRY_QUERY"})

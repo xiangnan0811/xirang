@@ -124,6 +124,10 @@ func parseSandboxEnvironmentInt64(name string) int64 {
 }
 
 func parseSandboxInvocation(args []string, environment sandboxEnvironment) (sandboxInvocation, error) {
+	return parseSandboxInvocationWithResolver(args, environment, capabilities.DefinitionDirectory)
+}
+
+func parseSandboxInvocationWithResolver(args []string, environment sandboxEnvironment, resolve func(string) (string, error)) (sandboxInvocation, error) {
 	if !validSandboxEnvironment(environment) {
 		return sandboxInvocation{}, errSandboxContract
 	}
@@ -220,7 +224,7 @@ func parseSandboxInvocation(args []string, environment sandboxEnvironment) (sand
 		database := "/var/lib/xirang/asset-worker-bundles/active/clamav"
 		if environment.BundledWorkspace {
 			var err error
-			database, err = capabilities.DefinitionDirectory(environment.DefinitionFingerprint)
+			database, err = resolve(environment.DefinitionFingerprint)
 			if err != nil {
 				return sandboxInvocation{}, errSandboxContract
 			}

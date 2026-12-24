@@ -33,7 +33,7 @@ locked_ref() {
   ' "$BUILD_INPUTS_LOCK" || fail "invalid retained input reference: $1/$2"
 }
 
-grep -Fqx -- "FROM $(locked_ref bases nginx)" "$DOCKERFILE" || fail "Core runtime base differs from the retained lock"
+grep -Fqx -- "FROM $(locked_ref bases nginx) AS runtime-installed" "$DOCKERFILE" || fail "Core runtime base differs from the retained lock"
 
 for role in cgo-builder supercronic-builder clamav-builder core-runtime; do
   grep -Fqx -- "FROM $(locked_ref profiles "$role") AS $role-inputs" "$DOCKERFILE" ||
@@ -52,7 +52,7 @@ awk '
     sub(/ $/, "", instruction)
     if (instruction ~ /^FROM /) target_arch = 0
     if (instruction == "ARG TARGETARCH") target_arch = 1
-    expected = "RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs --mount=from=worker-runtime-inputs,source=/inputs,target=/worker-inputs --mount=type=bind,source=scripts/install-bundled-worker-inputs.sh,target=/tmp/install-bundled-worker-inputs.sh sh /tmp/install-bundled-worker-inputs.sh \"$TARGETARCH\" /core-inputs /worker-inputs"
+    expected = "RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs --mount=from=worker-runtime-inputs,source=/inputs,target=/worker-inputs --mount=type=bind,source=scripts/install-bundled-worker-inputs.sh,target=/tmp/install-bundled-worker-inputs.sh --mount=type=bind,source=scripts/normalize-runtime.sh,target=/tmp/normalize-runtime.sh sh /tmp/normalize-runtime.sh begin && sh /tmp/install-bundled-worker-inputs.sh \"$TARGETARCH\" /core-inputs /worker-inputs && sh /tmp/normalize-runtime.sh worker"
     if (instruction == expected) {
       installs++
       if (!target_arch) invalid = 1
@@ -155,7 +155,7 @@ if [[ "${CORE_COMPOSE_RUNTIME_PIN_MUTATION_CHILD:-0}" != "1" ]]; then
     "ClamAV package guard accepted an undeclared stage architecture"
   assert_runtime_pin_mutation_rejected \
     missing-core-stage-architecture \
-    '/^FROM [^[:space:]]*$/,/^VOLUME /{/^ARG TARGETARCH$/d;}' \
+    '/^FROM .* AS runtime-installed$/,/^FROM /{/^ARG TARGETARCH$/d;}' \
     "Core and bundled Worker package guard accepted an undeclared stage architecture"
   assert_runtime_pin_mutation_rejected \
     changed-clamav-apk-root \
@@ -225,6 +225,7 @@ case "$*" in
     fi
     ;;
   *" ps -q xirang") echo core-smoke-container ;;
+  "inspect --format {{.State.ExitCode}} core-smoke-container") echo "${MOCK_EXIT_CODE:-143}" ;;
 	  "inspect --format {{.State.Health.Status}} core-smoke-container") echo healthy ;;
 	  "logs core-smoke-container")
 	    if [[ "${MOCK_PROCESSING_WARNING:-0}" == "1" ]]; then
@@ -278,6 +279,10 @@ if ! grep -Fq -- 'logs core-smoke-container' "$DOCKER_LOG"; then
 fi
 
 : >"$DOCKER_LOG"
+if MOCK_EXIT_CODE=137 run_smoke >"$TMP_DIR/forced-stop.log" 2>&1; then
+  fail "smoke accepted a forced kill during shutdown"
+fi
+
 if MOCK_PROCESSING_WARNING=1 run_smoke >"$TMP_DIR/processing-warning.log" 2>&1; then
   fail "smoke accepted disabled processing startup warning noise"
 fi

@@ -50,22 +50,40 @@ type definitionDiskStatus struct {
 }
 
 type definitionStore struct {
-	root            string
-	pin             string
-	verifySignature func(string) error
-	now             func() time.Time
-	owner           uint32
+	root              string
+	pin               string
+	verifySignature   func(string) error
+	now               func() time.Time
+	owner             uint32
+	checkPinAncestors bool
 }
 
 func productionDefinitionStore() definitionStore {
-	return definitionStore{root: bundledStoreRoot, pin: bundledFingerprintPath, verifySignature: verifyDefinitionSignature, now: time.Now}
+	return definitionStore{root: bundledStoreRoot, pin: bundledFingerprintPath, verifySignature: verifyDefinitionSignature, now: time.Now, checkPinAncestors: true}
+}
+
+// ImageSeedFingerprint reads the canonical, image-owned seed pin.
+func ImageSeedFingerprint() (string, error) {
+	return productionDefinitionStore().seed()
 }
 
 func DefinitionDirectory(fingerprint string) (string, error) {
-	if !lowerHexToolchain(fingerprint, 64) {
+	return productionDefinitionStore().directory(fingerprint)
+}
+
+func (s definitionStore) directory(fingerprint string) (string, error) {
+	seed, err := s.seed()
+	if err != nil || !lowerHexToolchain(fingerprint, 64) {
 		return "", ErrInvalidInvocation
 	}
-	return filepath.Join(bundledStoreRoot, "bundles", fingerprint, "clamav"), nil
+	return filepath.Join(s.resolvedBundle(fingerprint, seed), "clamav"), nil
+}
+
+func (s definitionStore) resolvedBundle(fingerprint, seed string) string {
+	if fingerprint == seed {
+		return filepath.Join(s.root, "bundles", "seed")
+	}
+	return s.bundle(fingerprint)
 }
 
 func (s definitionStore) bundle(fingerprint string) string {
@@ -73,6 +91,16 @@ func (s definitionStore) bundle(fingerprint string) string {
 }
 
 func (s definitionStore) seed() (string, error) {
+	if s.checkPinAncestors {
+		for path := filepath.Dir(s.pin); ; path = filepath.Dir(path) {
+			if err := trustedDefinitionPath(path, true, s.owner); err != nil {
+				return "", err
+			}
+			if path == string(os.PathSeparator) {
+				break
+			}
+		}
+	}
 	if err := trustedDefinitionPath(s.pin, false, s.owner); err != nil {
 		return "", err
 	}
@@ -80,11 +108,19 @@ func (s definitionStore) seed() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	fingerprint := strings.TrimSuffix(string(payload), "\n")
+	if len(payload) != 65 || payload[64] != '\n' {
+		return "", ErrInvalidInvocation
+	}
+	fingerprint := string(payload[:64])
 	if !lowerHexToolchain(fingerprint, 64) {
 		return "", ErrInvalidInvocation
 	}
 	return fingerprint, nil
+}
+
+func rootGroup(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Gid == 0
 }
 
 func trustedDefinitionPath(path string, directory bool, owner uint32) error {
@@ -210,7 +246,11 @@ func (s definitionStore) inspect(fingerprint, seedFingerprint string) (Definitio
 	if err := s.roots(); err != nil {
 		return DefinitionSet{}, nil, err
 	}
-	seedRoot, root := s.bundle(seedFingerprint), s.bundle(fingerprint)
+	pin, err := s.seed()
+	if err != nil || pin != seedFingerprint {
+		return DefinitionSet{}, nil, ErrInvalidInvocation
+	}
+	seedRoot, root := s.resolvedBundle(seedFingerprint, pin), s.resolvedBundle(fingerprint, pin)
 	dirs := []string{seedRoot}
 	if root != seedRoot {
 		dirs = append(dirs, root)
@@ -513,7 +553,11 @@ func (s definitionStore) unchangedDefinitionSource(sourceDir string, status defi
 	if status.ActiveInvalid || !status.Active.Fresh(s.now()) {
 		return false
 	}
-	root := s.bundle(status.Active.Fingerprint)
+	seed, err := s.seed()
+	if err != nil || !lowerHexToolchain(status.Active.Fingerprint, 64) {
+		return false
+	}
+	root := s.resolvedBundle(status.Active.Fingerprint, seed)
 	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -649,7 +693,7 @@ func (s definitionStore) stage(sourceDir, seedFingerprint string, verify func(De
 		headers[name] = header
 		files = append(files, file)
 	}
-	attestation, err := copyBundledFile(filepath.Join(s.bundle(seed), filepath.FromSlash(ToolchainAttestationsBundlePath)), filepath.Join(stage, filepath.FromSlash(ToolchainAttestationsBundlePath)), ToolchainAttestationsBundlePath)
+	attestation, err := copyBundledFile(filepath.Join(s.resolvedBundle(seed, seed), filepath.FromSlash(ToolchainAttestationsBundlePath)), filepath.Join(stage, filepath.FromSlash(ToolchainAttestationsBundlePath)), ToolchainAttestationsBundlePath)
 	if err != nil {
 		return DefinitionStatus{}, err
 	}
@@ -706,6 +750,9 @@ func (s definitionStore) stage(sourceDir, seedFingerprint string, verify func(De
 		if inspectErr == nil && sameDefinition(actual, status.Active) {
 			return status.DefinitionStatus, nil
 		}
+		return DefinitionStatus{}, ErrInvalidInvocation
+	}
+	if set.Fingerprint == seed {
 		return DefinitionStatus{}, ErrInvalidInvocation
 	}
 	destination := s.bundle(set.Fingerprint)

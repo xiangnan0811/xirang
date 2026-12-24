@@ -1148,16 +1148,22 @@ def render_root_instruction(role, profile):
     roots = {arch: effective_roots(profile, arch) for arch in ARCHES}
     mount = f"RUN --network=none --mount=from={role}-inputs,source=/inputs,target=/build-inputs"
     install = f'sh /build-inputs/install.sh {role} "$TARGETARCH" --'
+    normalize = role == "core-runtime"
+    if normalize:
+        mount += ' \\\n    --mount=type=bind,source=scripts/normalize-runtime.sh,target=/tmp/normalize-runtime.sh'
+    begin = 'sh /tmp/normalize-runtime.sh begin && \\\n    ' if normalize else ''
+    end = ' && \\\n    sh /tmp/normalize-runtime.sh core' if normalize else ''
     if roots["amd64"] == roots["arm64"]:
         if role == "clamav-builder":
             return f'{mount} {install} ' + " ".join(roots["amd64"])
-        return f'{mount} \\\n    {install} \\\n' + " \\\n".join(f"      {pin}" for pin in roots["amd64"])
+        return f'{mount} \\\n    {begin}{install} \\\n' + " \\\n".join(f"      {pin}" for pin in roots["amd64"]) + end
     branches = []
     for arch in ARCHES:
         branches.append(f'      {arch}) set -- ' + " ".join(roots[arch]) + ' ;; \\\n')
-    return (f'{mount} \\\n    case "$TARGETARCH" in \\\n' + "".join(branches)
+    branch_end = ' &&' if normalize else ';'
+    return (f'{mount} \\\n    {begin}case "$TARGETARCH" in \\\n' + "".join(branches)
             + '      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \\\n'
-            + f'    esac; \\\n    {install} "$@"')
+            + f'    esac{branch_end} \\\n    {install} "$@"' + end)
 
 
 def docker_instructions(text):
@@ -1260,9 +1266,14 @@ def verify_bundled_consumer(text):
     instruction = ('RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs \\\n'
                    '    --mount=from=worker-runtime-inputs,source=/inputs,target=/worker-inputs \\\n'
                    '    --mount=type=bind,source=scripts/install-bundled-worker-inputs.sh,target=/tmp/install-bundled-worker-inputs.sh \\\n'
-                   '    sh /tmp/install-bundled-worker-inputs.sh "$TARGETARCH" /core-inputs /worker-inputs')
+                   '    --mount=type=bind,source=scripts/normalize-runtime.sh,target=/tmp/normalize-runtime.sh \\\n'
+                   '    sh /tmp/normalize-runtime.sh begin && \\\n'
+                   '    sh /tmp/install-bundled-worker-inputs.sh "$TARGETARCH" /core-inputs /worker-inputs && \\\n'
+                   '    sh /tmp/normalize-runtime.sh worker')
     helper = ROOT / "scripts/install-bundled-worker-inputs.sh"
     require(helper.is_file() and not helper.is_symlink(), "missing bundled Worker input helper")
+    normalizer = ROOT / "scripts/normalize-runtime.sh"
+    require(normalizer.is_file() and not normalizer.is_symlink(), "missing runtime normalization helper")
     require(re.search(r"^" + re.escape(instruction) + r"$", text, re.M) is not None, "Dockerfile does not replay the locked bundled Worker inputs offline")
 
 
@@ -1276,6 +1287,29 @@ def verify_clamav_consumer(text, lock, *, required=False):
         require("clamav-builder" in lock["profiles"], "Dockerfile consumes an unlocked clamav-builder input")
         profile = lock["profiles"]["clamav-builder"]
         require(re.search(r"^FROM " + re.escape(profile["ref"]) + r" AS clamav-builder-inputs$", instructions, re.M), "Dockerfile does not consume locked clamav-builder input")
+
+
+def verify_runtime_stages(text, lock):
+    # The verified transactions must feed the published image, not an unused stage.
+    stages = []
+    for _, _, _, line in docker_instructions(text):
+        if line.upper().startswith('FROM '):
+            stages.append([])
+        if stages:
+            stages[-1].append(line)
+    bases = lock['bases']
+    expected = [f"FROM {bases['nginx']['ref']} AS runtime-installed",
+                f"FROM {bases['alpine']['ref']} AS runtime-normalized",
+                'FROM scratch AS bundled-runtime', 'FROM bundled-runtime']
+    require([s[0] for s in stages[-4:]] == expected, 'unexpected runtime stage chain')
+    installed, normalized, runtime, _ = stages[-4:]
+    require(len(installed) == 4 and 'sh /build-inputs/install.sh core-runtime ' in installed[2]
+            and 'sh /tmp/install-bundled-worker-inputs.sh ' in installed[3], 'missing ordered runtime transactions')
+    require(normalized[1:2] == ['COPY --from=runtime-installed / /rootfs/'], 'missing installed runtime tree')
+    copies = ['COPY --from=runtime-normalized /rootfs/ /']
+    copies.extend(f'COPY --link --from=runtime-normalized /{name}/ /' for name in ('fonts', 'tessdata', 'office'))
+    copies.extend(f'COPY --link --from=scanner-seed /{name}/ /' for name in ('main', 'bytecode', 'daily'))
+    require(runtime[-len(copies):] == copies, 'missing normalized runtime or scanner layers')
 
 
 def verify_scanner_consumer(text):
@@ -1307,6 +1341,7 @@ def verify(args):
                 require(re.search(r"^FROM " + re.escape(lock["profiles"][role]["ref"]) + r" AS " + re.escape(role + "-inputs") + r"$", text, re.M), f"Dockerfile does not consume locked {role} input")
             verify_dockerfile_roots(text, "core" if text is core else "worker", lock)
         verify_bundled_consumer(core)
+        verify_runtime_stages(core, lock)
         verify_scanner_consumer(core)
     print("Build input lock, full transaction manifests and consumer identities verified")
 

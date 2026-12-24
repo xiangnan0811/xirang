@@ -115,6 +115,55 @@ func TestLoadActiveBundleFingerprintAcceptsOnlyContainedImmutableTarget(t *testi
 	}
 }
 
+func TestImageSeedEvidenceRequiresPinAndExactTarget(t *testing.T) {
+	root := t.TempDir()
+	makeAssetWorkerTestTreeRemovable(t, root)
+	bundle := filepath.Join(root, "bundles", "seed")
+	model := []byte("image seed")
+	receipt, fingerprint := makeAssetWorkerBundleReceipt(t, map[string][]byte{"model.dat": model})
+	if err := os.MkdirAll(bundle, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundle, "model.dat"), model, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	writeAssetWorkerBundleReceipt(t, bundle, receipt)
+	active := filepath.Join(root, "active")
+	if err := os.Symlink("bundles/seed", active); err != nil {
+		t.Fatal(err)
+	}
+	pin := func() (string, error) { return fingerprint, nil }
+	got, err := loadImageSeedEvidence(root, pin)
+	if err != nil || got.Fingerprint != fingerprint || got.Root != bundle {
+		t.Fatalf("seed evidence = %+v, %v", got, err)
+	}
+	if _, err := loadActiveBundleEvidence(root); err == nil {
+		t.Fatal("standalone accepted image seed alias")
+	}
+	if _, err := loadImageSeedEvidence(root, func() (string, error) { return strings.Repeat("b", 64), nil }); err == nil {
+		t.Fatal("accepted mismatched seed pin")
+	}
+	reads := 0
+	if _, err := loadImageSeedEvidence(root, func() (string, error) {
+		reads++
+		if reads == 1 {
+			return fingerprint, nil
+		}
+		return strings.Repeat("b", 64), nil
+	}); err == nil {
+		t.Fatal("accepted changed seed pin")
+	}
+	if err := os.Remove(active); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("bundles/"+fingerprint, active); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadImageSeedEvidence(root, pin); err == nil {
+		t.Fatal("accepted content-addressed image target")
+	}
+}
+
 func TestLoadActiveBundleFingerprintRejectsReceiptAndTreeTampering(t *testing.T) {
 	root := t.TempDir()
 	makeAssetWorkerTestTreeRemovable(t, root)
