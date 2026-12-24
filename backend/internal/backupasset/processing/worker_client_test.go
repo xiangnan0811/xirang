@@ -2608,22 +2608,22 @@ func TestStandalonePullRecoveryKeepsLocalIdentity(t *testing.T) {
 					}
 					if n == 2 && tc.denied {
 						w.WriteHeader(http.StatusForbidden)
-						fmt.Fprint(w, `{"schema_version":1,"code":"forbidden"}`)
+						_, _ = fmt.Fprint(w, `{"schema_version":1,"code":"forbidden"}`)
 						return
 					}
 					if n != 2 {
-						fmt.Fprintf(w, `{"schema_version":1,"code":"ok","data":{"worker_id":"%s","trust_state":"active","health_state":"ready","capability_count":1}}`, strings.Repeat("1", 32))
+						_, _ = fmt.Fprintf(w, `{"schema_version":1,"code":"ok","data":{"worker_id":"%s","trust_state":"active","health_state":"ready","capability_count":1}}`, strings.Repeat("1", 32))
 						return
 					}
 				case "/internal/v1/asset-worker/leases/pull":
 					if pulls.Add(1) > 1 {
 						w.WriteHeader(http.StatusUnauthorized)
-						fmt.Fprint(w, `{"schema_version":1,"code":"unauthenticated"}`)
+						_, _ = fmt.Fprint(w, `{"schema_version":1,"code":"unauthenticated"}`)
 						return
 					}
 					if tc.limited {
 						w.WriteHeader(http.StatusTooManyRequests)
-						fmt.Fprint(w, `{"schema_version":1,"code":"rate_limited"}`)
+						_, _ = fmt.Fprint(w, `{"schema_version":1,"code":"rate_limited"}`)
 						return
 					}
 				default:
@@ -2631,7 +2631,7 @@ func TestStandalonePullRecoveryKeepsLocalIdentity(t *testing.T) {
 					return
 				}
 				w.WriteHeader(http.StatusServiceUnavailable)
-				fmt.Fprint(w, `{"schema_version":1,"code":"temporarily_unavailable"}`)
+				_, _ = fmt.Fprint(w, `{"schema_version":1,"code":"temporarily_unavailable"}`)
 			}))
 			defer server.Close()
 			client, err := newWorkerClient(server.Client(), server.URL, 64<<10, 1<<20)
