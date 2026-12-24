@@ -199,6 +199,17 @@ func loadActiveBundleFingerprint(root string) (string, error) {
 }
 
 func loadActiveBundleEvidence(root string) (activeBundleEvidence, error) {
+	return loadBundleEvidence(root, nil)
+}
+
+func loadImageSeedEvidence(root string, pin func() (string, error)) (activeBundleEvidence, error) {
+	if pin == nil {
+		return activeBundleEvidence{}, errInvalidAssetWorkerConfig
+	}
+	return loadBundleEvidence(root, pin)
+}
+
+func loadBundleEvidence(root string, pin func() (string, error)) (activeBundleEvidence, error) {
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == string(os.PathSeparator) ||
 		strings.ContainsAny(root, "\x00\r\n") {
 		return activeBundleEvidence{}, errInvalidAssetWorkerConfig
@@ -222,11 +233,21 @@ func loadActiveBundleEvidence(root string) (activeBundleEvidence, error) {
 	if err != nil || filepath.IsAbs(target) || filepath.Clean(target) != target || !strings.HasPrefix(target, prefix) {
 		return activeBundleEvidence{}, errInvalidAssetWorkerConfig
 	}
-	fingerprint := strings.TrimPrefix(target, prefix)
-	if strings.Contains(fingerprint, string(os.PathSeparator)) || !lowerHexAssetWorker(fingerprint, 64) {
+	name := strings.TrimPrefix(target, prefix)
+	fingerprint := name
+	if pin != nil {
+		if target != "bundles/seed" {
+			return activeBundleEvidence{}, errInvalidAssetWorkerConfig
+		}
+		fingerprint, err = pin()
+		if err != nil {
+			return activeBundleEvidence{}, errInvalidAssetWorkerConfig
+		}
+	}
+	if strings.Contains(name, string(os.PathSeparator)) || !lowerHexAssetWorker(fingerprint, 64) {
 		return activeBundleEvidence{}, errInvalidAssetWorkerConfig
 	}
-	bundleRoot := filepath.Join(bundlesRoot, fingerprint)
+	bundleRoot := filepath.Join(bundlesRoot, name)
 	bundleInfo, err := os.Lstat(bundleRoot)
 	if err != nil || !bundleInfo.IsDir() || bundleInfo.Mode()&os.ModeSymlink != 0 || bundleInfo.Mode().Perm() != 0o555 {
 		return activeBundleEvidence{}, errInvalidAssetWorkerConfig
@@ -242,6 +263,13 @@ func loadActiveBundleEvidence(root string) (activeBundleEvidence, error) {
 	if rootErr != nil || bundlesErr != nil || activeErr != nil || readErr != nil || targetAfter != target ||
 		!os.SameFile(rootInfo, rootAfter) || !os.SameFile(bundlesInfo, bundlesAfter) || !os.SameFile(activeInfo, activeAfter) {
 		return activeBundleEvidence{}, errInvalidAssetWorkerConfig
+	}
+	if pin != nil {
+		bundleAfter, bundleErr := os.Lstat(bundleRoot)
+		after, err := pin()
+		if bundleErr != nil || !os.SameFile(bundleInfo, bundleAfter) || err != nil || after != fingerprint {
+			return activeBundleEvidence{}, errInvalidAssetWorkerConfig
+		}
 	}
 	return activeBundleEvidence{
 		Fingerprint: fingerprint, Root: bundleRoot,

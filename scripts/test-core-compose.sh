@@ -101,4 +101,12 @@ fi
 "$CURL" -fsS --max-time 5 http://127.0.0.1:10761/readyz >/dev/null
 "$CURL" -fsS --max-time 5 http://127.0.0.1:10761/healthz >/dev/null
 
+IMAGE_TAG="$IMAGE_TAG" "$DOCKER" compose -p "$PROJECT" -f "$TMP_DIR/docker-compose.yml" stop xirang
+exit_code=$("$DOCKER" inspect --format '{{.State.ExitCode}}' "$container_id")
+[[ "$exit_code" == 143 ]] || fail "expected TERM shutdown, exit=$exit_code"
+core_logs=$("$DOCKER" logs "$container_id" 2>&1)
+if grep -Eq 'shutdown worker failed|未在宽限期内|优雅关闭失败' <<<"$core_logs"; then
+  fail "Core did not finish draining before shutdown"
+fi
+
 echo "core-only Compose smoke: PASS"

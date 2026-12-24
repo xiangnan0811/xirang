@@ -66,7 +66,8 @@ for (const arch of ['amd64', 'arm64']) {
     'Test preserved build input policy', 'Verify preserved build input contract', 'Check asset-content Nginx policy',
     'Self-test asset-content Nginx checker', 'Run asset-content Nginx live gateway probe', 'Check Compose configuration',
     'Self-test database backup and restore scripts', 'Self-test predeploy backup state handling', 'Setup Docker Buildx',
-    'Build Docker image', 'Inspect local Core image', 'Smoke test bundled scanner', 'Scan local Core image',
+    'Build Docker image', 'Inspect local Core image', 'Check cold runtime layer reuse',
+    'Smoke test bundled scanner', 'Scan local Core image',
     'Evaluate image security', 'Record image security evidence', 'Confirm strict image security', 'Report upstream pending',
     'Self-test core-only Compose smoke', 'Run core-only Compose smoke'];
   baseSteps[`Asset Worker Runtime Closure (${arch})`] = ['Checkout', 'Verify preserved build input contract',
@@ -914,7 +915,7 @@ function inputSourceFixture(t, adopted = false) {
     // Exercise the real verifier and committed lock, without registry/network access.
     for (const relative of ['scripts/build-inputs.py', 'scripts/capture-apk-inputs.sh',
       'scripts/install-apk-inputs.sh', 'scripts/install-bundled-worker-inputs.sh',
-      'scripts/test-build-inputs.py', 'deploy/build-inputs', workerProjection, workerPackages,
+      'scripts/normalize-runtime.sh', 'scripts/test-build-inputs.py', 'deploy/build-inputs', workerProjection, workerPackages,
       'deploy/allinone/Dockerfile', 'deploy/worker/Dockerfile']) {
       const target = join(root, relative);
       mkdirSync(dirname(target), { recursive: true });
@@ -1027,6 +1028,7 @@ for (const [name, relative] of [
   ['lock', 'deploy/build-inputs/lock.json'],
   ['installer', 'scripts/install-apk-inputs.sh'],
   ['bundled Worker installer', 'scripts/install-bundled-worker-inputs.sh'],
+  ['runtime normalizer', 'scripts/normalize-runtime.sh'],
   ['platform manifests', 'deploy/build-inputs/manifests'],
   ['Worker projection', workerProjection],
   ['Worker packages', workerPackages],

@@ -44,6 +44,8 @@ root；采用同一次原生采集的完整八事务，其他包版本、固定�
 
 制品须同源重建 Core／Worker，重新生成架构匹配的最终闭包、attestations 和适用的授权签名 bundle／proof。使用独立 profile 的部署须配套切换其 Worker 与签名制品；官方内置路径随镜像标签整体更新。保全数据库、匹配密钥、配置与备份副本；跨数据合同迁移仍按原排空和恢复规则执行。输入锁不会修补已启动进程或外部 PostgreSQL 服务。不新增运行时配置或 schema migration；备份资产全局开关及独立 profile 默认值不变。回退须恢复匹配旧版本并遵守数据库降级限制，旧镜像会恢复上述漏洞；输入采集、CI 临时签名 fixture 和最终 CI 分别取证，均不表示生产部署。
 
+镜像将 `SIGTERM` 交给 PID 1 的入口脚本，由脚本转发给各服务。Core 停止接单并排空 HTTP 请求后，先通知后台循环退出，再逆序等待它们结束。任务管理器先于备份资产运行时关闭，期间保留恢复服务和消息中心。空闲循环不应耗尽共享的 30 秒关闭宽限期。Docker 的停止宽限期仍由运行环境决定，超时后可能强制终止。升级前仍须按下述规则排空任务。
+
 后端、supercronic、Nginx 任一关键子进程退出，容器退出并向其他子进程发 TERM 后等待，避免只剩 Nginx 对外提供 502。默认入口以 root 启动 supervisor，Core 及定时器使用 UID/GID `10000:10000`；内置 Worker 使用 `10003:10003`。入口仍可先修复 bind mount 权限，挂载权限应在部署验证中实际检查。内置 Worker 无法安全启动时 Core 继续运行，健康探针不证明处理可用。
 
 回归入口为 `scripts/test-core-compose.sh` 及其自测、入口脚本相关测试、`internal/api/router_test.go` 中 readyz 的健康/数据库关闭/nil DB 案例。Compose 渲染在临时环境使用示例 env，不能覆盖操作者现有 `.env`。
@@ -265,6 +267,8 @@ overdue_running；锁已释放但没有完成记录则只读推导 interrupted�
 官方镜像内置 Worker 使用独立身份、私有继承通道、Landlock 与 seccomp。镜像闭包、病毒库自动更新、`/dev/shm` tmpfs、内核隔离等前提及宿主 swap 策略见[处理与导出合同](../domains/backup-processing-export.md)。扫描定义失效时拒绝依赖它的处理，Core 保持可用。已有安装按原标签升级流程替换整个镜像，不需要额外 Docker 参数、挂载、sidecar、密钥或签名包操作。现有备份资产和恢复准入仍生效。独立 Worker profile 仍仅供本地构建验证。Compose 改动须通过 `check-compose-config.sh` 及自测。涉及独立 Worker 的静态检查使用 `ASSET_WORKER_STATIC_ONLY=1 scripts/test-asset-worker.sh`，静态通过不代表实际沙箱或容器验收完成。
 
 依赖固定、镜像发布、版本来源与部署文档同步归维护者主文。[Go 工具链升级](../../maintainers/automation.md#go-工具链升级)须同时覆盖模块声明、Core/Worker/supercronic 构建和 Worker 指纹，保持 CGO 与运行镜像的 libc 兼容。Alpine 软件源移除已锁定版本时，按[镜像构建依赖](../../maintainers/automation.md#镜像构建依赖)核对两个架构的可安装版本；包解析错误中出现的基础镜像已安装旧版本不是降级依据，安全修复库仍须保留精确锁定。修改镜像/配置后按贡献指南执行对应 backend、frontend、YAML、Nginx、文档及 CI 门禁；本篇不以文档检查代替真实容器运行证据。
+
+独立 Worker 通过本地 Unix 套接字拉取任务收到 `503 temporarily_unavailable` 时，按已有退避间隔以原实例和原能力重新握手，成功后才恢复拉取。Core 正常重启后可由此恢复已排空的能力。拉取限流和连接中断沿用拉取退避。身份拒绝、隔离和无效请求仍会终止会话，握手时返回的暂不可用状态仍会重试。此规则不适用于远端 mTLS 实例替换，也不代替新签名包激活后的 Worker 重启。
 
 下列依赖更新中的闭包和签名包是制品构建及独立 profile 的要求；官方内置路径由镜像携带配套制品，不要求部署者另行重建或导入。既有跨数据合同迁移、备份和恢复门禁不因此改变。
 

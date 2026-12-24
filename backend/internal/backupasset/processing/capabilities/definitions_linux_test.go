@@ -114,7 +114,7 @@ func definitionFixtureStore(t *testing.T, now time.Time) (definitionStore, strin
 			t.Fatal(err)
 		}
 	}
-	if err := os.Rename(stage, filepath.Join(bundles, receipt.BundleFingerprint)); err != nil {
+	if err := os.Rename(stage, filepath.Join(bundles, "seed")); err != nil {
 		t.Fatal(err)
 	}
 	pin := filepath.Join(root, "pin")
@@ -129,6 +129,84 @@ func definitionFixtureStore(t *testing.T, now time.Time) (definitionStore, strin
 		return nil
 	}}
 	return store, receipt.BundleFingerprint
+}
+
+func TestImageSeedPinResolutionAndCleanup(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	store, seed := definitionFixtureStore(t, now)
+	seedDir := filepath.Join(store.root, "bundles", "seed", "clamav")
+	other := strings.Repeat("b", 64)
+	for _, tc := range []struct{ fingerprint, want string }{
+		{seed, seedDir},
+		{other, filepath.Join(store.root, "bundles", other, "clamav")},
+	} {
+		got, err := store.directory(tc.fingerprint)
+		if err != nil || got != tc.want {
+			t.Fatalf("directory(%q) = %q, %v", tc.fingerprint, got, err)
+		}
+	}
+	if _, _, err := store.inspect(seed, other); err == nil {
+		t.Fatal("accepted seed identity different from the pin")
+	}
+	if err := store.clean(definitionDiskStatus{}, seed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(seedDir); err != nil {
+		t.Fatalf("cleanup removed seed: %v", err)
+	}
+	if err := os.Chmod(store.pin, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range []string{seed, seed + "\n\n", strings.ToUpper(seed) + "\n", seed + "\r\n"} {
+		if err := os.WriteFile(store.pin, []byte(payload), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.directory(other); err == nil {
+			t.Fatalf("accepted malformed pin %q", payload)
+		}
+	}
+	if err := os.WriteFile(store.pin, []byte(seed+"\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(store.pin, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.directory(seed); err == nil {
+		t.Fatal("accepted writable pin")
+	}
+	if err := os.Remove(store.pin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.directory(seed); err == nil {
+		t.Fatal("accepted missing pin")
+	}
+	if err := os.Symlink(filepath.Join(store.root, "bundles", "seed", StoredBundleReceiptPath), store.pin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.directory(seed); err == nil {
+		t.Fatal("accepted symlink pin")
+	}
+}
+
+func TestDefinitionFreshSeedUnchangedDoesNotStage(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	store, seed := definitionFixtureStore(t, now)
+	store.now = func() time.Time { return now.Add(-2 * 24 * time.Hour) }
+	if _, err := store.initialize(seed, func(DefinitionSet) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	store.verifySignature = func(string) error {
+		t.Fatal("unchanged seed verified again")
+		return nil
+	}
+	source := filepath.Join(store.root, "source-1-seed")
+	status, err := store.stage(source, seed, func(DefinitionSet) error {
+		t.Fatal("unchanged seed trial scan")
+		return nil
+	})
+	if err != nil || status.Active.Fingerprint != seed || status.Candidate.Fingerprint != "" {
+		t.Fatalf("unchanged seed: %+v %v", status, err)
+	}
 }
 
 func TestDefinitionFreshBoundaries(t *testing.T) {

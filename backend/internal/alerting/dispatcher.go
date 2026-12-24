@@ -55,6 +55,10 @@ type Dispatcher struct {
 	DB                 *gorm.DB
 	Settings           *settings.Service
 	EscalationResolver EscalationResolverFn
+
+	deliveryMu sync.Mutex
+	batches    int
+	drained    chan struct{}
 }
 
 // NewDispatcher creates a Dispatcher with all required dependencies.
@@ -952,6 +956,26 @@ func (d *Dispatcher) dispatchDeliveryRows(alert model.Alert, sendFn func(model.I
 	return d.dispatchDeliveryCandidates(context.Background(), alert, rows, sendFn)
 }
 
+// DrainDeliveries seals the asynchronous handoff after the producers stop.
+// Later intents remain durable and unclaimed for the next startup.
+func (d *Dispatcher) DrainDeliveries(ctx context.Context) error {
+	d.deliveryMu.Lock()
+	if d.drained == nil {
+		d.drained = make(chan struct{})
+		if d.batches == 0 {
+			close(d.drained)
+		}
+	}
+	done := d.drained
+	d.deliveryMu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (d *Dispatcher) dispatchDeliveryCandidates(
 	ctx context.Context,
 	alert model.Alert,
@@ -961,6 +985,13 @@ func (d *Dispatcher) dispatchDeliveryCandidates(
 	if len(rows) == 0 {
 		return nil
 	}
+	d.deliveryMu.Lock()
+	if d.drained != nil {
+		d.deliveryMu.Unlock()
+		return nil
+	}
+	d.batches++
+	d.deliveryMu.Unlock()
 	var wg sync.WaitGroup
 	deliveryDone := make(chan struct{})
 	for _, row := range rows {
@@ -980,6 +1011,12 @@ func (d *Dispatcher) dispatchDeliveryCandidates(
 		wg.Wait()
 		close(deliveryDone)
 		d.updateLastNotifiedAt(&alert)
+		d.deliveryMu.Lock()
+		d.batches--
+		if d.batches == 0 && d.drained != nil {
+			close(d.drained)
+		}
+		d.deliveryMu.Unlock()
 	}()
 	select {
 	case <-deliveryDone:

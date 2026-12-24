@@ -211,6 +211,10 @@ func runDeliveryAttempt(
 	if !ok {
 		return nil
 	}
+	// A committed lease owns this attempt. Stopping the scan loop must not
+	// discard a provider's acknowledgement and leave a retryable sending row.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryLeaseDuration)
+	defer cancel()
 	if sendFn == nil {
 		sendFn = dispatchSingle
 	}

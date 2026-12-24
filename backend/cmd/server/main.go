@@ -297,10 +297,10 @@ func main() {
 
 	sloEvaluator := slo.NewEvaluator(db, raiser)
 
-	// LIFECYCLE PHASE: assemble workers in startup order, then start all.
-	workers := []lifecycle.Worker{
+	stopWorkers := startWorkers(hubCtx, []lifecycle.Worker{
 		assetRuntime,
 		taskManager,
+	}, []lifecycle.Worker{
 		taskRetention,
 		reportScheduler,
 		retryWorker,
@@ -310,10 +310,7 @@ func main() {
 		sloEvaluator,
 		anomalyRetention,
 		escEngine,
-	}
-	for _, w := range workers {
-		go w.Run(hubCtx)
-	}
+	})
 
 	authService := auth.NewService(db, jwtManager, settingsSvc, auth.LoginSecurityConfig{
 		FailLockThreshold:       cfg.LoginFailLockThreshold,
@@ -402,18 +399,37 @@ func main() {
 		log.Error().Err(err).Msg("优雅关闭失败，强制退出")
 	}
 
-	// LIFO drain: workers started last finish first to invert the dependency
-	// stack. Errors are logged but never abort -- we want every worker to
-	// receive a shutdown signal even if one fails.
-	for i := len(workers) - 1; i >= 0; i-- {
-		if err := workers[i].Shutdown(shutdownCtx); err != nil {
-			log.Warn().Err(err).Int("index", i).Str("worker", fmt.Sprintf("%T", workers[i])).Msg("shutdown worker failed")
-		}
+	stopWorkers(shutdownCtx)
+	if err := alertDispatcher.DrainDeliveries(shutdownCtx); err != nil {
+		log.Warn().Err(err).Msg("告警投递未在宽限期内结束")
 	}
-	// All task/provider workers have joined, so no command can still need a
-	// temporary SSH key file. Cleanup remains after the bounded runtime drain.
+	// Temporary keys remain available through the bounded task/provider drain.
 	executor.CleanupTempKeyDir()
 	hubCancel()
+}
+
+// Background loops need cancellation before Shutdown can join them. The task
+// and asset owners drive their own shutdown and still need the live hub and
+// recovery graph while draining admitted work.
+func startWorkers(parent context.Context, owners, loops []lifecycle.Worker) func(context.Context) {
+	for _, owner := range owners {
+		go owner.Run(parent)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	for _, loop := range loops {
+		go loop.Run(ctx)
+	}
+	return func(deadline context.Context) {
+		cancel()
+		log := logger.Module("main")
+		for _, group := range [][]lifecycle.Worker{loops, owners} {
+			for i := len(group) - 1; i >= 0; i-- {
+				if err := group[i].Shutdown(deadline); err != nil {
+					log.Warn().Err(err).Str("worker", fmt.Sprintf("%T", group[i])).Msg("shutdown worker failed")
+				}
+			}
+		}
+	}
 }
 
 type workerHTTPServerSet struct {

@@ -488,7 +488,7 @@ metrics.remote_bearer_token
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `IMAGE_TAG` | `latest` | 镜像标签；官方镜像固定为 `docker.io/linnea7171/xirang`，`latest` 仅代表最新稳定版，生产环境建议固定为 `vX.Y.Z` |
+| `IMAGE_TAG` | `latest` | 官方镜像固定为 `docker.io/linnea7171/xirang`，`latest` 仅代表最新稳定版，生产环境建议固定为 `vX.Y.Z`。运行依赖与初始病毒库随同一镜像交付，[升级](deployment.md#升级到稳定版)时无需另设标签或调整停止超时。 |
 | `ASSET_WORKER_IMAGE_TAG` | `local` | 仅可选 `asset-worker` profile 的本地构建标签；不是稳定公共镜像标签 |
 | `ASSET_WORKER_INBOX_DIR` | `./asset-worker-inbox` | updater-only 固定 inbox bind source；目录必须由 UID/GID `10002:10002` 拥有、mode `0555` 且不是符号链接 |
 | `ASSET_WORKER_UPDATER_TRUST_FILE` | `./asset-worker-updater-trust.json` | updater-only Ed25519 trust 文档；文件必须由 UID/GID `10002:10002` 拥有、mode `0440` 且不是符号链接 |

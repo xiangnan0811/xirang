@@ -22,62 +22,59 @@ const (
 	bundledSigtool         = "/usr/bin/sigtool"
 )
 
-// BuildImageProcessingBundle is run once as root in the final image filesystem.
-// cvdDir must be supplied from the digest-pinned vendor image; the image itself
-// is the trust anchor for this bundle, independently of the signed inbox path.
-func BuildImageProcessingBundle(cvdDir string) error {
-	if os.Geteuid() != 0 || runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") || !filepath.IsAbs(cvdDir) || filepath.Clean(cvdDir) != cvdDir {
+// BuildImageProcessingBundle seals the image-owned databases already installed
+// at the fixed seed path, independently of the standalone signed inbox.
+func BuildImageProcessingBundle() error {
+	if os.Geteuid() != 0 || runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
 		return fmt.Errorf("invalid bundle build environment")
 	}
-	if err := os.MkdirAll(filepath.Join(bundledStoreRoot, "bundles"), 0o755); err != nil {
-		return err
+	staging := filepath.Join(bundledStoreRoot, "bundles", "seed")
+	for _, path := range []string{staging, filepath.Join(staging, "clamav")} {
+		if err := trustedDefinitionPath(path, true, 0); err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !rootGroup(info) || info.Mode().Perm() != 0o555 {
+			return fmt.Errorf("invalid seed directory")
+		}
 	}
-	staging, err := os.MkdirTemp(filepath.Join(bundledStoreRoot, "bundles"), ".build-")
-	if err != nil {
-		return err
+	files := make([]StoredBundleFile, 0, 4)
+	var total int64
+	for _, name := range definitionNames {
+		path := filepath.Join(staging, "clamav", name)
+		info, err := os.Lstat(path)
+		if err != nil || trustedDefinitionPath(path, false, 0) != nil || !rootGroup(info) || info.Mode().Perm() != 0o444 || info.Size() <= 512 || info.Size() > maximumStoredBundleBytes-total {
+			return fmt.Errorf("invalid vendor database %s", name)
+		}
+		input, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		digest := sha256.New()
+		size, readErr := io.Copy(digest, io.LimitReader(input, info.Size()+1))
+		closeErr := input.Close()
+		if readErr != nil || closeErr != nil || size != info.Size() {
+			return fmt.Errorf("read vendor database %s", name)
+		}
+		total += size
+		if err := verifyDefinitionSignature(path); err != nil {
+			return fmt.Errorf("verify vendor database %s: %w", name, err)
+		}
+		header, err := parseDefinitionHeader(path)
+		if err != nil {
+			return fmt.Errorf("invalid vendor database header %s: %w", name, err)
+		}
+		if err := verifyDefinitionInfo(path, name, header); err != nil {
+			return fmt.Errorf("invalid vendor database identity %s: %w", name, err)
+		}
+		files = append(files, StoredBundleFile{Path: "clamav/" + name, Mode: int64(info.Mode().Perm()), Size: size, SHA256: hex.EncodeToString(digest.Sum(nil))})
 	}
-	defer func() {
-		_ = filepath.Walk(staging, func(path string, info os.FileInfo, err error) error {
-			if err == nil && info.IsDir() {
-				_ = os.Chmod(path, 0o700)
-			}
-			return nil
-		})
-		_ = os.RemoveAll(staging)
-	}()
+	// Only metadata is added to the seed; the installed CVDs are never modified.
 	if err := os.Chmod(staging, 0o755); err != nil {
-		return err
-	}
-	if err := os.Mkdir(filepath.Join(staging, "clamav"), 0o755); err != nil {
 		return err
 	}
 	if err := os.Mkdir(filepath.Join(staging, "toolchain"), 0o755); err != nil {
 		return err
-	}
-	files := make([]StoredBundleFile, 0, 4)
-	for _, name := range []string{"bytecode.cvd", "daily.cvd", "main.cvd"} {
-		source := filepath.Join(cvdDir, name)
-		info, err := os.Lstat(source)
-		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() <= 0 {
-			return fmt.Errorf("invalid vendor database %s", name)
-		}
-		relative := "clamav/" + name
-		destination := filepath.Join(staging, filepath.FromSlash(relative))
-		file, err := copyBundledFile(source, destination, relative)
-		if err != nil {
-			return fmt.Errorf("copy %s: %w", name, err)
-		}
-		if err := verifyDefinitionSignature(destination); err != nil {
-			return fmt.Errorf("verify vendor database %s: %w", name, err)
-		}
-		header, err := parseDefinitionHeader(destination)
-		if err != nil {
-			return fmt.Errorf("invalid vendor database header %s: %w", name, err)
-		}
-		if err := verifyDefinitionInfo(destination, name, header); err != nil {
-			return fmt.Errorf("invalid vendor database identity %s: %w", name, err)
-		}
-		files = append(files, file)
 	}
 	if err := os.MkdirAll(filepath.Dir(ProductionRuntimeClosureManifestPath), 0o755); err != nil {
 		return err
@@ -136,10 +133,7 @@ func BuildImageProcessingBundle(cvdDir string) error {
 	if err := VerifyBundledRuntimeClosure(ProductionRuntimeClosureManifestPath, staging, runtime.GOOS, runtime.GOARCH, SHA256Hex(attestation)); err != nil {
 		return fmt.Errorf("verify generated closure: %w", err)
 	}
-	if err := os.Rename(staging, filepath.Join(bundledStoreRoot, "bundles", receipt.BundleFingerprint)); err != nil {
-		return err
-	}
-	if err := os.Symlink("bundles/"+receipt.BundleFingerprint, filepath.Join(bundledStoreRoot, "active")); err != nil {
+	if err := os.Symlink("bundles/seed", filepath.Join(bundledStoreRoot, "active")); err != nil {
 		return err
 	}
 	if err := os.WriteFile(bundledFingerprintPath, []byte(receipt.BundleFingerprint+"\n"), 0o444); err != nil {

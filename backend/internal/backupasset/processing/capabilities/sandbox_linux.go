@@ -347,7 +347,11 @@ func applyLandlock(request SandboxExecution) error {
 	}
 	rulesetFD := int(fd)
 	defer func() { _ = unix.Close(rulesetFD) }()
-	for _, root := range sandboxLandlockRoots(request, int(abi)) {
+	roots, err := sandboxLandlockRoots(request, int(abi), DefinitionDirectory)
+	if err != nil {
+		return err
+	}
+	for _, root := range roots {
 		if root.path == "" {
 			continue
 		}
@@ -402,7 +406,7 @@ func sandboxLandlockAccess(abi int) (readFile, readTree, executeFile, writableTr
 	return readFile, readTree, executeFile, writableTree
 }
 
-func sandboxLandlockRoots(request SandboxExecution, abi int) []landlockRoot {
+func sandboxLandlockRoots(request SandboxExecution, abi int, resolve func(string) (string, error)) ([]landlockRoot, error) {
 	readFile, readTree, executeFile, writableTree := sandboxLandlockAccess(abi)
 	roots := []landlockRoot{
 		{path: request.Executable, access: executeFile},
@@ -426,7 +430,11 @@ func sandboxLandlockRoots(request SandboxExecution, abi int) []landlockRoot {
 	if request.Executable == "/usr/bin/clamscan" {
 		directory := "/var/lib/xirang/asset-worker-bundles/active/clamav"
 		if request.BundledWorkspace {
-			directory, _ = DefinitionDirectory(request.DefinitionFingerprint)
+			var err error
+			directory, err = resolve(request.DefinitionFingerprint)
+			if err != nil || directory == "" {
+				return nil, ErrInvalidInvocation
+			}
 		}
 		roots = append(roots, landlockRoot{path: directory, access: readTree})
 	}
@@ -443,7 +451,7 @@ func sandboxLandlockRoots(request SandboxExecution, abi int) []landlockRoot {
 			landlockRoot{path: "/etc/fonts", access: readTree},
 		)
 	}
-	return roots
+	return roots, nil
 }
 
 func validateBundledWorkspaceMount(path string) error {

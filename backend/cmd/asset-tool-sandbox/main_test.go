@@ -376,6 +376,17 @@ func containsSandboxArgument(arguments []string, expected string) bool {
 	return false
 }
 
+func fixtureDefinitionDirectory(fingerprint string) (string, error) {
+	if len(fingerprint) != 64 || strings.Trim(fingerprint, "0123456789abcdef") != "" {
+		return "", errSandboxContract
+	}
+	name := fingerprint
+	if fingerprint == strings.Repeat("a", 64) {
+		name = "seed"
+	}
+	return filepath.Join("/var/lib/xirang/asset-worker-bundles/bundles", name, "clamav"), nil
+}
+
 func TestSandboxInvocationAcceptsOnlyFixedAnonymousInputAlias(t *testing.T) {
 	workspace := "/dev/shm/xirang-asset-jobs/job-anonymous"
 	environment := sandboxEnvironment{
@@ -384,7 +395,7 @@ func TestSandboxInvocationAcceptsOnlyFixedAnonymousInputAlias(t *testing.T) {
 		OutputDir: filepath.Join(workspace, "output"), HomeDir: filepath.Join(workspace, "home"),
 		CPUSeconds: 600, MemoryBytes: 2 << 30, FileBytes: 64 << 10, MaxProcesses: 16,
 	}
-	invocation, err := parseSandboxInvocation([]string{"--executable-id=clamscan", "--arg-profile=clam_scan_v1"}, environment)
+	invocation, err := parseSandboxInvocationWithResolver([]string{"--executable-id=clamscan", "--arg-profile=clam_scan_v1"}, environment, fixtureDefinitionDirectory)
 	if err != nil || !containsSandboxArgument(invocation.Args, "/proc/self/fd/3") {
 		t.Fatalf("anonymous ClamAV invocation=%+v err=%v", invocation, err)
 	}
@@ -412,11 +423,15 @@ func TestBundledClamUsesOnlySelectedDefinition(t *testing.T) {
 	}
 	for _, fingerprint := range []string{strings.Repeat("a", 64), strings.Repeat("b", 64)} {
 		environment.DefinitionFingerprint = fingerprint
-		invocation, err := parseSandboxInvocation(args, environment)
+		invocation, err := parseSandboxInvocationWithResolver(args, environment, fixtureDefinitionDirectory)
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := "--database=/var/lib/xirang/asset-worker-bundles/bundles/" + fingerprint + "/clamav"
+		directory, err := fixtureDefinitionDirectory(fingerprint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "--database=" + directory
 		if !containsSandboxArgument(invocation.Args, want) || containsSandboxArgument(invocation.Args, "--database=/var/lib/xirang/asset-worker-bundles/active/clamav") {
 			t.Fatalf("scanner did not bind selected generation: %v", invocation.Args)
 		}

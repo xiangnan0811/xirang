@@ -2,7 +2,10 @@
 
 package capabilities
 
-import "time"
+import (
+	"os"
+	"time"
+)
 
 func verifyDefinitionSignature(string) error { return ErrSecureWorkspaceUnavailable }
 
@@ -18,8 +21,13 @@ func verifyDefinitionInfo(string, string, definitionHeader) error {
 	return ErrSecureWorkspaceUnavailable
 }
 
-func DefinitionDirectory(string) (string, error)      { return "", ErrSecureWorkspaceUnavailable }
-func VerifyDefinitionSet(DefinitionSet, string) error { return ErrSecureWorkspaceUnavailable }
+var definitionNames = []string{"bytecode.cvd", "daily.cvd", "main.cvd"}
+
+func rootGroup(os.FileInfo) bool                       { return false }
+func trustedDefinitionPath(string, bool, uint32) error { return ErrSecureWorkspaceUnavailable }
+func ImageSeedFingerprint() (string, error)            { return "", ErrSecureWorkspaceUnavailable }
+func DefinitionDirectory(string) (string, error)       { return "", ErrSecureWorkspaceUnavailable }
+func VerifyDefinitionSet(DefinitionSet, string) error  { return ErrSecureWorkspaceUnavailable }
 func ReadDefinitionStatus() (DefinitionStatus, error) {
 	return DefinitionStatus{}, ErrSecureWorkspaceUnavailable
 }

@@ -204,7 +204,6 @@ jobs:
           build-contexts: ${{ needs.prepare.outputs.scanner_context }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=xirang-${{ matrix.platform_key }}
 
       - name: Smoke test bundled scanner
         shell: bash
@@ -339,6 +338,17 @@ jobs:
           pattern: digests-*
           merge-multiple: true
 
+      - name: Record previous stable image for download comparison
+        id: baseline
+        shell: bash
+        run: |
+          if digest=$(timeout 45s docker buildx imagetools inspect "${REGISTRY_IMAGE}:latest" --format '{{.Manifest.Digest}}') &&
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::Previous stable image unavailable. Skipping download estimate.'
+          fi
+
       - name: Recheck matching CI before public tag promotion
         env:
           GH_TOKEN: ${{ github.token }}
@@ -430,3 +440,12 @@ jobs:
             echo "- Platform digests:"
             echo "${{ steps.manifest.outputs.platform_sources_summary }}"
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Estimate incremental download by platform
+        env:
+          PREVIOUS: ${{ steps.baseline.outputs.digest }}
+          CURRENT: ${{ steps.manifest.outputs.digest }}
+        run: |
+          if [[ -z "$PREVIOUS" ]] || ! timeout 90s python3 .release-policy/scripts/image-delta.py "$PREVIOUS" "$CURRENT" >> "$GITHUB_STEP_SUMMARY"; then
+            echo '未取得完整的双架构清单，本次升级下载量未知。' >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -1031,6 +1031,17 @@ func TestLinuxSandboxMemoryLimitAllowsHelperToInstallSeccomp(t *testing.T) {
 	}
 }
 
+func testSandboxLandlockRoots(t *testing.T, request SandboxExecution) []landlockRoot {
+	t.Helper()
+	roots, err := sandboxLandlockRoots(request, 3, func(fingerprint string) (string, error) {
+		return filepath.Join("/var/lib/xirang/asset-worker-bundles/bundles", fingerprint, "clamav"), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return roots
+}
+
 func TestLinuxLandlockExecutesOnlySelectedBinaryAndReadsFixedBundle(t *testing.T) {
 	workspace := filepath.Join(string(os.PathSeparator), "run", "xirang", "asset-jobs", "job-opaque")
 	request := SandboxExecution{
@@ -1041,7 +1052,7 @@ func TestLinuxLandlockExecutesOnlySelectedBinaryAndReadsFixedBundle(t *testing.T
 		OutputDir: filepath.Join(workspace, "output"), HomeDir: filepath.Join(workspace, "home"),
 		CPUTime: 10 * time.Minute, MaxMemoryBytes: 2 << 30, MaxFileBytes: 64 << 10, MaxProcesses: 16,
 	}
-	roots := sandboxLandlockRoots(request, 3)
+	roots := testSandboxLandlockRoots(t, request)
 	access := make(map[string]uint64, len(roots))
 	for _, root := range roots {
 		access[root.path] = root.access
@@ -1061,26 +1072,35 @@ func TestLinuxLandlockExecutesOnlySelectedBinaryAndReadsFixedBundle(t *testing.T
 }
 
 func TestLinuxBundledClamLandlockReadsOnlySelectedGeneration(t *testing.T) {
-	fingerprint := strings.Repeat("a", 64)
+	store, seed := definitionFixtureStore(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
 	request := SandboxExecution{Executable: "/usr/bin/clamscan", Profile: ArgsClamScan,
-		BundledWorkspace: true, DefinitionFingerprint: fingerprint, InputPath: sandboxInputFDPath,
+		BundledWorkspace: true, InputPath: sandboxInputFDPath,
 		HomeDir: "/dev/shm/xirang-asset-jobs/job-x/home", OutputDir: "/dev/shm/xirang-asset-jobs/job-x/output"}
-	selected, err := DefinitionDirectory(fingerprint)
-	if err != nil {
-		t.Fatal(err)
-	}
-	roots := sandboxLandlockRoots(request, 3)
-	var found bool
-	for _, root := range roots {
-		if root.path == selected {
-			found = root.access&unix.LANDLOCK_ACCESS_FS_READ_FILE != 0 && root.access&unix.LANDLOCK_ACCESS_FS_WRITE_FILE == 0
+	for _, fingerprint := range []string{seed, strings.Repeat("a", 64)} {
+		request.DefinitionFingerprint = fingerprint
+		selected, err := store.directory(fingerprint)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if root.path == "/var/lib/xirang/asset-worker-bundles/active/clamav" || root.path == "/var/lib/xirang/asset-worker-bundles/bundles" {
-			t.Fatalf("unexpected broad definition access: %q", root.path)
+		roots, err := sandboxLandlockRoots(request, 3, store.directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found bool
+		for _, root := range roots {
+			if root.path == selected {
+				found = root.access&unix.LANDLOCK_ACCESS_FS_READ_FILE != 0 && root.access&unix.LANDLOCK_ACCESS_FS_WRITE_FILE == 0
+			}
+			if root.path == filepath.Join(store.root, "bundles") || root.path == filepath.Join(store.root, "active", "clamav") {
+				t.Fatalf("unexpected broad definition access: %q", root.path)
+			}
+		}
+		if !found {
+			t.Fatal("selected definition not readable")
 		}
 	}
-	if !found {
-		t.Fatal("selected definition not readable")
+	if _, err := sandboxLandlockRoots(request, 3, func(string) (string, error) { return "", ErrInvalidInvocation }); err == nil {
+		t.Fatal("accepted unavailable seed pin")
 	}
 }
 
@@ -1161,7 +1181,7 @@ func TestLinuxOfficePolicyAndLandlockContract(t *testing.T) {
 	tmpRoots := 0
 	urandomRoots := 0
 	fontsRoots := 0
-	for _, root := range sandboxLandlockRoots(request, 3) {
+	for _, root := range testSandboxLandlockRoots(t, request) {
 		switch root.path {
 		case "/tmp":
 			tmpRoots++
@@ -1211,7 +1231,7 @@ func TestLinuxOfficePolicyAndLandlockContract(t *testing.T) {
 	request.OutputDir = "/dev/shm/xirang-asset-jobs/job-office/output"
 	request.InputPath = sandboxInputFDPath
 	bundledRoots := make(map[string]uint64)
-	for _, root := range sandboxLandlockRoots(request, 3) {
+	for _, root := range testSandboxLandlockRoots(t, request) {
 		bundledRoots[root.path] = root.access
 	}
 	for _, path := range []string{"/tmp", "/etc/ld.so.cache", sandboxInputFDPath} {

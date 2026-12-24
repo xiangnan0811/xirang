@@ -1304,6 +1304,97 @@ class ProjectionTests(unittest.TestCase):
         self.assertNotIn(b" ", raw)
 
 
+class RuntimeNormalizationTests(unittest.TestCase):
+    def test_core_adoption_preserves_normalization_for_platform_specific_roots(self):
+        previous = bi.read_json(bi.LOCK)
+        candidate = copy.deepcopy(previous)
+        candidate["schema_version"] = 2
+        profile = candidate["profiles"]["core-runtime"]
+        name, version = profile["roots"][0].split("=", 1)
+        profile["platform_overrides"] = {"linux/arm64": {name: version + ".1"}}
+        original = (bi.ROOT / "deploy/allinone/Dockerfile").read_text()
+        updated = bi.rewrite_dockerfile_roots(original, "core", previous, candidate)
+        bi.verify_dockerfile_roots(updated, "core", candidate)
+        self.assertIn('sh /tmp/normalize-runtime.sh begin &&', updated)
+        self.assertIn('sh /tmp/normalize-runtime.sh core', updated)
+        self.assertEqual(bi.rewrite_dockerfile_roots(updated, "core", candidate, previous), original)
+
+    def test_transactions_preserve_accounts_and_normalize_inert_tree(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("tmp", "etc", "usr/share/fonts", "var/log", "var/cache/fontconfig", "bin"):
+                (root / name).mkdir(parents=True, exist_ok=True)
+            shadow = root / "etc/shadow"
+            shadow.write_text("root:!:18000:0:99999:7:::\nexisting:*:17000:1:2:3:4:5:6\n")
+            shadow.chmod(0o640)
+            inherited_fonts = root / "usr/share/fonts/inherited"
+            inherited_fonts.mkdir()
+            os.utime(inherited_fonts, (1000000000, 1000000000))
+            old = root / "usr/share/fonts/unchanged"
+            old.write_text("original")
+            os.utime(old, (1000000000, 1000000000))
+            old_stat = old.stat()
+            script = bi.ROOT / "scripts/normalize-runtime.sh"
+            subprocess.run(["sh", str(script), "begin", str(root)], check=True)
+            with shadow.open("a") as output:
+                output.write("newlocked:!:20000:1:2:3:4:5:6\nnewopen:hash:20000:1:2:3:4:5:6\n")
+            (root / "etc/shadow-").write_text("backup")
+            (root / "var/log/apk.log").write_text("variable log")
+            (root / "var/cache/fontconfig/old.cache-9").write_text("old cache")
+            target = root / "usr/share/fonts/target"
+            target.write_text("new font")
+            link = root / "usr/share/fonts/link"
+            link.symlink_to("unchanged")
+            mounted = root / "etc/resolv.conf"
+            mounted.write_text("injected mount")
+            mounted_mtime = mounted.stat().st_mtime_ns
+            fc_cache = root / "bin/fc-cache"
+            fc_cache.write_text('#!/bin/sh\nset -eu\ntest "$(stat -c %Y "$FIXTURE_ROOT/usr/share/fonts")" = 946684800\nprintf cache > "$FIXTURE_ROOT/var/cache/fontconfig/new.cache-9"\n')
+            fc_cache.chmod(0o755)
+            env = {**os.environ, "PATH": str(root / "bin") + os.pathsep + os.environ["PATH"], "FIXTURE_ROOT": str(root)}
+            subprocess.run(["sh", str(script), "worker", str(root)], env=env, check=True)
+            self.assertEqual(shadow.read_text(), "root:!:18000:0:99999:7:::\nexisting:*:17000:1:2:3:4:5:6\nnewlocked:!::1:2:3:4:5:6\nnewopen:hash:20000:1:2:3:4:5:6\n")
+            self.assertEqual(shadow.stat().st_mode & 0o777, 0o640)
+            self.assertEqual((old.stat().st_mtime_ns, old.stat().st_ctime_ns), (old_stat.st_mtime_ns, old_stat.st_ctime_ns))
+            self.assertEqual(mounted.stat().st_mtime_ns, mounted_mtime)
+            dangling = root / "dangling"
+            dangling.symlink_to("missing")
+            hidden = root / ".hidden"
+            hidden.touch()
+            os.utime(hidden, (2200000000, 2200000000))
+            zone = root / "zone"
+            zone.write_text("tzdata")
+            os.utime(zone, (1000000000, 1000000000))
+            os.link(zone, root / "alias")
+            with tempfile.NamedTemporaryFile() as external:
+                outside = Path(external.name)
+                before = outside.stat().st_mtime_ns
+                (root / "external").symlink_to(outside)
+                subprocess.run(["sh", str(script), "tree", str(root)], check=True)
+                self.assertEqual(outside.stat().st_mtime_ns, before)
+            self.assertTrue(zone.samefile(root / "alias"))
+            self.assertEqual(zone.stat().st_mtime, 946684800)
+            for path in (root, hidden, mounted, old, target, link, dangling, inherited_fonts, root / "usr/share/fonts", root / "var/cache/fontconfig/new.cache-9", root / "tmp"):
+                self.assertEqual(path.lstat().st_mtime_ns, 946684800_000000000, str(path))
+            self.assertFalse((root / "etc/shadow-").exists())
+            self.assertFalse((root / "var/log/apk.log").exists())
+            self.assertFalse((root / "var/cache/fontconfig/old.cache-9").exists())
+
+    def test_user_normalization_leaves_other_accounts_and_unlocked_user_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("tmp", "etc", "home/xirang"):
+                (root / name).mkdir(parents=True, exist_ok=True)
+            shadow = root / "etc/shadow"
+            shadow.write_text("root:!:111:0:99999:7:::\nxirang:!:222:0:99999:7:::\n")
+            script = bi.ROOT / "scripts/normalize-runtime.sh"
+            subprocess.run(["sh", str(script), "user", str(root)], check=True)
+            self.assertEqual(shadow.read_text(), "root:!:111:0:99999:7:::\nxirang:!::0:99999:7:::\n")
+            shadow.write_text("root:!:111:0:99999:7:::\nxirang:hash:222:0:99999:7:::\n")
+            subprocess.run(["sh", str(script), "user", str(root)], check=True)
+            self.assertIn("xirang:hash:222:", shadow.read_text())
+
+
 class BundledTransactionTests(unittest.TestCase):
     def run_merge(self, *, initial=None, result=None, worker_version="2-r0", worker_arch="x86_64", bad_signature=False, role="worker-runtime", base_pin="base=1-r0"):
         with tempfile.TemporaryDirectory() as temp:
@@ -1388,12 +1479,37 @@ esac
 
 
 class ArchiveBoundaryTests(unittest.TestCase):
+    def test_runtime_cannot_bypass_the_verified_installation(self):
+        text = (bi.ROOT / 'deploy/allinone/Dockerfile').read_text()
+        lock = bi.read_json(bi.LOCK)
+        bi.verify_runtime_stages(text, lock)
+        for old, new in [('FROM bundled-runtime\n', 'FROM runtime-installed\n'),
+                         ('COPY --from=runtime-installed / /rootfs/', 'COPY --from=web-builder / /rootfs/'),
+                         ('COPY --link --from=scanner-seed /daily/ /', 'COPY --link --from=scanner-seed /main/ /')]:
+            with self.subTest(old=old), self.assertRaises(bi.InvalidInput):
+                bi.verify_runtime_stages(text.replace(old, new), lock)
+
+    def test_bundled_consumer_requires_a_regular_normalizer(self):
+        text = (bi.ROOT / "deploy/allinone/Dockerfile").read_text()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "scripts").mkdir()
+            shutil.copyfile(bi.ROOT / "scripts/install-bundled-worker-inputs.sh", root / "scripts/install-bundled-worker-inputs.sh")
+            with mock.patch.object(bi, "ROOT", root):
+                with self.assertRaises(bi.InvalidInput):
+                    bi.verify_bundled_consumer(text)
+                (root / "scripts/normalize-runtime.sh").symlink_to(root / "scripts/install-bundled-worker-inputs.sh")
+                with self.assertRaises(bi.InvalidInput):
+                    bi.verify_bundled_consumer(text)
+
     def test_bundled_consumer_binds_both_locked_inputs_and_helper(self):
         text = (bi.ROOT / "deploy/allinone/Dockerfile").read_text()
         bi.verify_bundled_consumer(text)
         for old, new in (("--network=none --mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs", "--mount=from=core-runtime-inputs,source=/inputs,target=/core-inputs"),
                          ("from=worker-runtime-inputs,source=/inputs,target=/worker-inputs", "from=core-runtime-inputs,source=/inputs,target=/worker-inputs"),
                          ("source=scripts/install-bundled-worker-inputs.sh", "source=scripts/install-apk-inputs.sh"),
+                         ("source=scripts/normalize-runtime.sh", "source=scripts/install-apk-inputs.sh"),
+                         ("sh /tmp/normalize-runtime.sh worker", "true"),
                          ('sh /tmp/install-bundled-worker-inputs.sh "$TARGETARCH" /core-inputs /worker-inputs', 'sh /tmp/install-bundled-worker-inputs.sh "$TARGETARCH" /worker-inputs /core-inputs')):
             with self.subTest(old=old), self.assertRaises(bi.InvalidInput):
                 bi.verify_bundled_consumer(text.replace(old, new))

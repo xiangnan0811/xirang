@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"xirang/backend/internal/escalation"
+	"xirang/backend/internal/lifecycle"
 )
 
 func TestRecoveryRuntimeMainDefersRecoveryAuthorizationRoutingToTaskNine(t *testing.T) {
@@ -111,7 +115,7 @@ func TestMainShutdownStopsResticAdmissionBeforeHTTPAndCleansUpAfterWorkers(t *te
 		"assetRuntime.StopAccepting()",
 		"workerServers.Shutdown(shutdownCtx)",
 		"server.Shutdown(shutdownCtx)",
-		"workers[i].Shutdown(shutdownCtx)",
+		"stopWorkers(shutdownCtx)",
 		"executor.CleanupTempKeyDir()",
 	}
 	previous := -1
@@ -129,6 +133,45 @@ func TestMainShutdownStopsResticAdmissionBeforeHTTPAndCleansUpAfterWorkers(t *te
 	workerManager := strings.Index(source, "\t\ttaskManager,")
 	if workerRuntime < 0 || workerManager < 0 || workerRuntime >= workerManager {
 		t.Fatal("asset runtime must start before Task Manager so reverse shutdown drains consumers first")
+	}
+}
+
+type drainOwner struct {
+	started chan context.Context
+	drain   func(context.Context, context.Context) error
+}
+
+func (o drainOwner) Run(ctx context.Context) { o.started <- ctx }
+
+func (o drainOwner) Shutdown(stop context.Context) error { return o.drain(<-o.started, stop) }
+
+func TestShutdownCancelsIdleLoopsBeforeDrainingLiveOwners(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop, done := context.WithTimeout(context.Background(), 3*time.Second)
+	defer done()
+	engine := escalation.NewEngine(nil, nil, nil, nil)
+	engine.SetTickInterval(time.Hour)
+	taskDrained := false
+	assetDrained := false
+	assets := drainOwner{make(chan context.Context, 1), func(run, deadline context.Context) error {
+		if !taskDrained || run.Err() != nil {
+			t.Error("asset owner must stay live through task drain")
+		}
+		assetDrained = true
+		return nil
+	}}
+	tasks := drainOwner{make(chan context.Context, 1), func(run, deadline context.Context) error {
+		if run.Err() != nil || deadline.Err() != nil || engine.Shutdown(deadline) != nil {
+			t.Error("idle loop consumed the drain budget or cancelled task ownership")
+		}
+		taskDrained = true
+		return nil
+	}}
+	shutdown := startWorkers(parent, []lifecycle.Worker{assets, tasks}, []lifecycle.Worker{engine})
+	shutdown(stop)
+	if !assetDrained || stop.Err() != nil || parent.Err() != nil {
+		t.Fatal("shutdown did not finish with a live hub and remaining drain budget")
 	}
 }
 
