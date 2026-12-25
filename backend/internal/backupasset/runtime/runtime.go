@@ -1199,6 +1199,7 @@ func New(dependencies Dependencies) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	contentAuthorizer.historicalScan = processingManager.requireHistoricalCleanScan
 	exportManager, err := newManagedExportRuntime(managedExportRuntimeDependencies{
 		DB: dependencies.DB, Foundation: foundation, Keyring: keyring,
 		ValidateRoot: repositoryService.ValidateExportRuntimeRoot,
@@ -1633,8 +1634,15 @@ func runtimeDerivedSourceAssetResolver(db *gorm.DB) content.DerivedSourceAssetRe
 			strings.TrimSpace(sourceFingerprint) == "" || len(sourceFingerprint) > 128 {
 			return content.AuthorizedAsset{}, content.ErrDerivedRepresentationUnavailable
 		}
+		protected, err := historicalProtectedPoint(ctx, db, ref.RecoveryPointID)
+		if err != nil {
+			return content.AuthorizedAsset{}, err
+		}
+		if protected {
+			return content.AuthorizedAsset{}, content.ErrDerivedRepresentationUnavailable
+		}
 		var rows []runtimeContentAssetRecord
-		err := db.WithContext(nonNilRuntimeContext(ctx)).Table("catalog_entries AS entries").
+		err = db.WithContext(nonNilRuntimeContext(ctx)).Table("catalog_entries AS entries").
 			Select(`entries.generation_id AS catalog_generation_id,
 				generations.source_fingerprint AS generation_source_fingerprint,
 				points.repository_id AS repository_id,
@@ -3712,8 +3720,9 @@ func (validator *runtimeContentSessionValidator) Validate(ctx context.Context, s
 }
 
 type runtimeContentAuthorizer struct {
-	db        *gorm.DB
-	ownership *catalog.Ownership
+	db             *gorm.DB
+	ownership      *catalog.Ownership
+	historicalScan func(context.Context, content.AuthorizedAsset) error
 }
 
 type runtimeContentAssetRecord struct {
@@ -3759,7 +3768,26 @@ func (authorizer *runtimeContentAuthorizer) Authorize(
 	if !runtimeContentActionAllowed(actor, action) || backupasset.ValidateAssetRef(ref) != nil {
 		return content.AuthorizedAsset{}, fmt.Errorf("%w: Content action", backupasset.ErrForbidden)
 	}
-	return authorizer.load(ctx, actor, ref, "")
+	protected, err := historicalProtectedPoint(ctx, authorizer.db, ref.RecoveryPointID)
+	if err != nil {
+		return content.AuthorizedAsset{}, err
+	}
+	if protected && (actor.Role != "admin" || action != content.DeliveryDownload || !historicalIssueAllowed(ctx, ref.RecoveryPointID)) {
+		return content.AuthorizedAsset{}, backupasset.ErrForbidden
+	}
+	asset, err := authorizer.load(ctx, actor, ref, "")
+	if err != nil {
+		return content.AuthorizedAsset{}, err
+	}
+	if protected {
+		if authorizer.historicalScan == nil {
+			return content.AuthorizedAsset{}, backupasset.ErrCapabilityUnavailable
+		}
+		if err := authorizer.historicalScan(ctx, asset); err != nil {
+			return content.AuthorizedAsset{}, err
+		}
+	}
+	return asset, nil
 }
 
 func (authorizer *runtimeContentAuthorizer) Reauthorize(
@@ -3775,6 +3803,18 @@ func (authorizer *runtimeContentAuthorizer) Reauthorize(
 	current, err := authorizer.load(ctx, actor, expected.Ref, expected.CatalogGenerationID)
 	if err != nil {
 		return err
+	}
+	protected, err := historicalProtectedPoint(ctx, authorizer.db, expected.Ref.RecoveryPointID)
+	if err != nil {
+		return err
+	}
+	if protected {
+		if actor.Role != "admin" || action != content.DeliveryDownload || authorizer.historicalScan == nil {
+			return backupasset.ErrForbidden
+		}
+		if err := authorizer.historicalScan(ctx, current); err != nil {
+			return err
+		}
 	}
 	if current.Ref != expected.Ref || current.CatalogGenerationID != expected.CatalogGenerationID ||
 		current.RepositoryID != expected.RepositoryID || current.Provider != expected.Provider ||

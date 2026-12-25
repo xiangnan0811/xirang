@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { useLocation, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Copy, Plus, ShieldCheck, Trash2, Wrench } from "lucide-react";
 import { useSharedContext } from "@/context/shared-context.hooks";
 import { useNodesContext } from "@/context/nodes-context.hooks";
@@ -34,11 +34,14 @@ import { useConfirm } from "@/hooks/use-confirm";
 import { useClientPagination } from "@/hooks/use-client-pagination";
 import { usePageFilters } from "@/hooks/use-page-filters";
 import { apiClient } from "@/lib/api/client";
+import { policySaveConflict } from "@/lib/api/policies-api";
+import { policyRelatedTasksHref } from "@/lib/policy-related-tasks";
 import { getErrorMessage } from "@/lib/utils";
 import type { NewPolicyInput, PolicyRecord } from "@/types/domain";
 import { useAuth } from "@/context/auth-context.hooks";
 import { PolicyCard } from "@/pages/policies-page.card";
 import { PoliciesFilters } from "@/pages/policies-page.filters";
+import { PolicySource } from "@/pages/policies-page.source";
 
 const keywordStorageKey = "xirang.policies.keyword";
 const policyIdPattern = /^[1-9]\d*$/;
@@ -101,6 +104,7 @@ export function PoliciesPage() {
   const canManagePolicies = role === "admin";
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
+  const navigate = useNavigate();
   const policyIdValues = searchParams.getAll("policyId");
   const policyIdTarget = parseUniquePolicyId(policyIdValues);
   const targeting = policyIdTarget !== null;
@@ -294,7 +298,9 @@ export function PoliciesPage() {
   const handleSave = async (draft: PolicyDraft) => {
     if (authIdentityRef.current.role !== "admin") return;
     // Dialog validates required fields before calling this handler; early-return silently if bypassed
-    if (!draft.name.trim() || !draft.sourcePath.trim() || !draft.cron.trim()) return;
+    const sourcePath = draft.backupScope === "database_only" ? "" : draft.sourcePath.trim();
+    if (!draft.name.trim() || !draft.cron.trim()) return;
+    if (!sourcePath && draft.backupScope !== "database_only") return;
     const generation = sessionGenerationRef.current;
     if (!isCurrentSession(generation)) return;
     const controller = new AbortController();
@@ -302,7 +308,8 @@ export function PoliciesPage() {
 
     const input: NewPolicyInput = {
       name: draft.name.trim(),
-      sourcePath: draft.sourcePath.trim(),
+      sourcePath,
+      backupScope: draft.backupScope,
       targetPath: (draft.targetPath || "/backup").trim(),
       cron: draft.cron.trim(),
       criticalThreshold: Math.max(1, Number(draft.criticalThreshold || 1)),
@@ -351,6 +358,21 @@ export function PoliciesPage() {
       setEditingPolicy(null);
     } catch (error) {
       if (controller.signal.aborted || !isCurrentSession(generation)) return;
+      const policyId = draft.id;
+      const conflict = policySaveConflict(error);
+      if (conflict === "backup_scope_change_blocked") {
+        toast.error(t("policies.scopeChangeBlocked"));
+        return;
+      }
+      if (policyId && conflict === "database_repair_required") {
+        toast.error(t("policies.legacySource"), {
+          action: {
+            label: t("policies.legacySourceAction"),
+            onClick: () => navigate(policyRelatedTasksHref(policyId)),
+          },
+        });
+        return;
+      }
       toast.error(getErrorMessage(error));
     } finally {
       operationAbortsRef.current.delete(controller);
@@ -651,7 +673,9 @@ export function PoliciesPage() {
                         <p className="font-mono text-xs">{policy.cron}</p>
                         <p className="text-xs text-muted-foreground">{policy.naturalLanguage}</p>
                       </td>
-                      <td className="px-3 py-2.5 text-muted-foreground">{policy.sourcePath}</td>
+                      <td className="px-3 py-2.5 text-muted-foreground">
+                        <PolicySource policy={policy} pathText={policy.sourcePath} />
+                      </td>
                       <td className="px-3 py-2.5 text-muted-foreground">{policy.targetPath}</td>
                       <td className="px-3 py-2.5 text-muted-foreground">
                         {t('policies.nodeCount', { selected: policy.nodeIds?.length ?? 0, total: nodes?.length ?? 0 })}

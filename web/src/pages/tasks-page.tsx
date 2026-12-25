@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useSharedContext } from "@/context/shared-context.hooks";
 import { useNodesContext } from "@/context/nodes-context.hooks";
 import { useTasksContext } from "@/context/tasks-context.hooks";
 import { usePoliciesContext } from "@/context/policies-context.hooks";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { DataSurface, DataSurfaceContent, DataSurfaceToolbar } from "@/components/ui/data-surface";
+import { InlineAlert } from "@/components/ui/inline-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import { Pagination } from "@/components/ui/pagination";
 import { StatCardsSection } from "@/components/ui/stat-cards-section";
@@ -23,6 +25,7 @@ import {
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { useClientPagination } from "@/hooks/use-client-pagination";
 import { useConfirm } from "@/hooks/use-confirm";
+import { databaseRepairTargets, useDatabaseRepairPreviews } from "@/hooks/use-database-repair-previews";
 import { usePageFilters } from "@/hooks/use-page-filters";
 import { usePersistentState } from "@/hooks/use-persistent-state";
 import { useStepUpAction } from "@/hooks/use-step-up-action";
@@ -86,6 +89,11 @@ function isTaskTriggerRole(role: AuthRole | null): boolean {
 export function TasksPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const policyParam = searchParams.get("policyId") ?? "";
+  const policyScope = /^[1-9]\d*$/.test(policyParam) && Number.isSafeInteger(Number(policyParam))
+    ? Number(policyParam)
+    : null;
   const {
     globalSearch,
     setGlobalSearch,
@@ -177,6 +185,7 @@ export function TasksPage() {
   const versioningPreviewOpenerRef = useRef<HTMLElement | null>(null);
   const rcloneVersioningOpenerRef = useRef<HTMLElement | null>(null);
   const composedSetupOpenerRef = useRef<HTMLElement | null>(null);
+  const databaseRepairOpenerRef = useRef<HTMLElement | null>(null);
   const inFlightTaskIdsRef = useRef<Set<number>>(new Set());
   const tokenRef = useRef<string | null>(null);
   const roleRef = useRef<AuthRole | null>(null);
@@ -222,6 +231,9 @@ export function TasksPage() {
   const restoreRcloneVersioningOpener: DialogCloseAutoFocus = (event) => {
     restoreTaskDialogFocus(event, rcloneVersioningOpenerRef.current ?? taskActionsOpenerRef.current);
   };
+  const restoreDatabaseRepairOpener: DialogCloseAutoFocus = (event) => {
+    restoreTaskDialogFocus(event, databaseRepairOpenerRef.current ?? taskActionsOpenerRef.current);
+  };
   const restorePauseOpener: DialogCloseAutoFocus = (event) => {
     restoreTaskDialogFocus(event, pauseOpenerRef.current ?? taskActionsOpenerRef.current);
   };
@@ -257,6 +269,7 @@ export function TasksPage() {
   const [rcloneVersioningTask, setRcloneVersioningTask] = useState<TaskRecord | null>(null);
   const [composedSetup, setComposedSetup] = useState<{ taskId: number; justCreated: boolean } | null>(null);
   const [previewConnectTask, setPreviewConnectTask] = useState<TaskRecord | null>(null);
+  const [databaseRepairTask, setDatabaseRepairTask] = useState<TaskRecord | null>(null);
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchDefaultNodeIds, setBatchDefaultNodeIds] = useState<number[] | undefined>();
   const [batchResult, setBatchResult] = useState<{ batchId: string; retain: boolean } | null>(null);
@@ -312,6 +325,7 @@ export function TasksPage() {
       if (previewConnectTask) setPreviewConnectTask(null);
     }
     if (tokenChanged && batchResult) setBatchResult(null);
+    if (databaseRepairTask) setDatabaseRepairTask(null);
   }
 
   const writeStillCurrent = (generation: number, sessionGeneration: number) =>
@@ -345,6 +359,8 @@ export function TasksPage() {
     const effectiveKeyword = deferredKeyword.trim().toLowerCase();
 
     const filtered = tasks.filter((task) => {
+      // A policy link must reach every task of that policy, so saved filters cannot hide one.
+      if (policyScope !== null) return task.policyId === policyScope;
       if (!matchesTaskStatusFilter(task, statusFilter)) {
         return false;
       }
@@ -364,7 +380,7 @@ export function TasksPage() {
 
     const sorted = sortTasks(filtered, sortBy);
     return orderTasksWithDependencyChains(sorted);
-  }, [deferredKeyword, nodeFilter, sortBy, statusFilter, tasks]);
+  }, [deferredKeyword, nodeFilter, policyScope, sortBy, statusFilter, tasks]);
 
   const visibleTasksBeforePagination = useMemo(
     () => getVisibleChainTasks(filteredTasks, collapsedChains),
@@ -373,7 +389,7 @@ export function TasksPage() {
 
   const { pagedItems: pagedTasks, page, pageSize, total: filteredTotal, setPage, setPageSize } = useClientPagination(visibleTasksBeforePagination);
 
-  const filterKey = `${keyword}\0${statusFilter}\0${nodeFilter}\0${sortBy}`;
+  const filterKey = `${keyword}\0${statusFilter}\0${nodeFilter}\0${sortBy}\0${policyScope ?? ""}`;
   const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
   if (prevFilterKey !== filterKey) {
     setPrevFilterKey(filterKey);
@@ -383,6 +399,14 @@ export function TasksPage() {
   }
 
   const visiblePagedTasks = pagedTasks;
+
+  // Ask before the first failure only for policies that export a database; a failure is always worth asking about.
+  const databasePolicyIds = new Set(policies.filter((policy) => policy.appProfile).map((policy) => policy.id));
+  const { previews: databaseRepairs, applyPreview: applyDatabaseRepair } = useDatabaseRepairPreviews(
+    authToken,
+    databaseRepairTargets(visiblePagedTasks.filter((task) =>
+      task.status === "failed" || (typeof task.policyId === "number" && databasePolicyIds.has(task.policyId)))),
+  );
 
   const selectedTaskSet = useMemo(() => new Set(selectedTaskIds), [selectedTaskIds]);
   const visiblePagedIdSet = useMemo(
@@ -448,15 +472,25 @@ export function TasksPage() {
 
   const taskStats = useMemo(() => computeTaskStats(tasks), [tasks]);
 
+  // Choosing any filter leaves the policy link's scope, so the visible controls always describe the list.
+  const clearPolicyScope = () => {
+    if (!searchParams.has("policyId")) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("policyId");
+    setSearchParams(next, { replace: true });
+  };
   const setKeyword = (value: string) => {
+    clearPolicyScope();
     setKeywordRaw(value);
     setPage(1);
   };
   const setStatusFilter = (value: string) => {
+    clearPolicyScope();
     setStatusFilterRaw(value);
     setPage(1);
   };
   const setNodeFilter = (value: string) => {
+    clearPolicyScope();
     setNodeFilterRaw(value);
     setPage(1);
   };
@@ -465,6 +499,7 @@ export function TasksPage() {
     setPage(1);
   };
   const resetFilters = () => {
+    clearPolicyScope();
     resetPageFilters();
     setSortByRaw("attention_recent");
     setPage(1);
@@ -473,7 +508,8 @@ export function TasksPage() {
     keyword.trim() !== ""
     || statusFilter !== "all"
     || nodeFilter !== "all"
-    || sortBy !== "attention_recent";
+    || sortBy !== "attention_recent"
+    || policyScope !== null;
 
   const toggleStatFilter = (target: TaskStatusFilter) => {
     setStatusFilter(statusFilter === target ? "all" : target);
@@ -543,6 +579,11 @@ export function TasksPage() {
     if (!canSetupComposedSources(task, roleRef.current === "admin")) return;
     composedSetupOpenerRef.current = resolveMenuOpener(opener);
     setComposedSetup({ taskId: task.id, justCreated: false });
+  };
+
+  const handleOpenDatabaseRepair = (task: TaskRecord, opener?: EventTarget | null) => {
+    databaseRepairOpenerRef.current = resolveMenuOpener(opener);
+    setDatabaseRepairTask(task);
   };
 
   const handleReloadTask = async (taskId: number): Promise<TaskRecord | null> => {
@@ -950,6 +991,9 @@ export function TasksPage() {
     onManageRcloneVersioning: handleManageRcloneVersioning,
     canManageComposedSetup,
     onSetupComposedSources: handleSetupComposedSources,
+    databaseRepairs,
+    canManageDatabaseRepair: role === "admin",
+    onOpenDatabaseRepair: handleOpenDatabaseRepair,
     canWriteTasks,
     canTriggerTasks,
     selectedTaskSet,
@@ -1103,6 +1147,20 @@ export function TasksPage() {
           </DataSurfaceToolbar>
 
           <DataSurfaceContent className="space-y-4">
+            {policyScope !== null ? (
+              <InlineAlert tone="info">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                  <span>
+                    {t("databaseRepair.policyScope", {
+                      name: policies.find((policy) => policy.id === policyScope)?.name ?? `#${policyScope}`,
+                    })}
+                  </span>
+                  <Button type="button" size="sm" variant="outline" onClick={clearPolicyScope}>
+                    {t("databaseRepair.showAllTasks")}
+                  </Button>
+                </div>
+              </InlineAlert>
+            ) : null}
             {tasksError ? (
               <InventoryRetryAlert error={tasksError} onRetry={() => { void refreshTasks(); }} />
             ) : null}
@@ -1154,6 +1212,16 @@ export function TasksPage() {
         setPreviewConnectTask={setPreviewConnectTask}
         previewConnectOnCloseAutoFocus={restoreVersioningPreviewOpener}
         onPreviewConnected={refreshTasks}
+        databaseRepairTask={databaseRepairTask}
+        setDatabaseRepairTask={(task) => {
+          if (task) handleOpenDatabaseRepair(task, historyTaskOpenerRef.current);
+          else setDatabaseRepairTask(null);
+        }}
+        databaseRepairOnCloseAutoFocus={restoreDatabaseRepairOpener}
+        onDatabaseRepairUpdated={(preview) => {
+          applyDatabaseRepair(preview);
+          void refreshTasks();
+        }}
         canConnectTaskPreview={canConnectTaskPreview}
         rcloneVersioningTask={rcloneVersioningTask}
         setRcloneVersioningTask={setRcloneVersioningTask}

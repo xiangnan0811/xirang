@@ -891,6 +891,21 @@ func TestProcessingRuntimeRecoverySecurityObservationBindsCanonicalEvidence(t *t
 		t.Fatalf("observation=%+v, want complete canonical security evidence", observation)
 	}
 
+	asset.Name, asset.Path = "database-backup.sql", "database-backup.sql"
+	if err := runtime.requireHistoricalCleanScan(context.Background(), asset); err != nil {
+		t.Fatalf("complete clean scan rejected: %v", err)
+	}
+	finding := result
+	finding.Result, finding.FindingCategory = capabilityspec.ScanFinding, "malware"
+	findingPayload, err := json.Marshal(finding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.malwareEvidence = &processingRuntimeMalwareEvidenceReaderFake{payload: findingPayload}
+	if err := runtime.requireHistoricalCleanScan(context.Background(), asset); !errors.Is(err, backupasset.ErrForbidden) {
+		t.Fatalf("malware finding accepted: %v", err)
+	}
+
 	mutated := result
 	mutated.ScannedAt = now.Add(time.Second).UTC().Format(time.RFC3339)
 	mutatedPayload, err := json.Marshal(mutated)

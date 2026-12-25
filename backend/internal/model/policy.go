@@ -13,6 +13,7 @@ type Policy struct {
 	Name          string `gorm:"size:128;not null;uniqueIndex" json:"name"`
 	Description   string `gorm:"size:255" json:"description"`
 	SourcePath    string `gorm:"size:512;not null" json:"source_path"`
+	BackupScope   string `gorm:"size:32;not null;default:''" json:"backup_scope"`
 	TargetPath    string `gorm:"size:512;not null" json:"target_path"`
 	CronSpec      string `gorm:"size:128;not null" json:"cron_spec"`
 	ExcludeRules  string `gorm:"type:text" json:"exclude_rules"`
@@ -65,7 +66,7 @@ type Policy struct {
 // transaction so model encryption hooks remain active.
 func PolicyCreateExplicitColumns() []string {
 	return []string{
-		"name", "description", "source_path", "target_path", "cron_spec",
+		"name", "description", "source_path", "backup_scope", "target_path", "cron_spec",
 		"exclude_rules", "bwlimit", "retention_days", "rpo_minutes",
 		"rto_minutes", "retention_mode", "keep_daily", "keep_weekly",
 		"keep_monthly", "keep_yearly", "max_concurrent", "enabled",

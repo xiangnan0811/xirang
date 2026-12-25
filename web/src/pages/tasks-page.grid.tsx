@@ -17,6 +17,7 @@ import {
   rclonePublicationStateTone,
   taskExecutorLabelKey,
 } from "@/pages/tasks-page.utils";
+import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import type { TaskRecord } from "@/types/domain";
 
 type TaskCardProps = {
@@ -33,6 +34,9 @@ type TaskCardProps = {
   canManageRsyncVersioning: boolean;
   canManageRcloneVersioning: boolean;
   canManageComposedSetup?: boolean;
+  databaseRepair?: DatabaseRepairLookup;
+  canManageDatabaseRepair?: boolean;
+  onOpenDatabaseRepair?: TasksViewProps["onOpenDatabaseRepair"];
   toggleTaskSelection: (id: number, checked: boolean) => void;
   onToggleChain: (parentTaskId: number) => void;
   onViewHistory: TasksViewProps["onViewHistory"];
@@ -63,6 +67,9 @@ const TaskCard = React.memo(function TaskCard({
   canManageRsyncVersioning,
   canManageRcloneVersioning,
   canManageComposedSetup,
+  databaseRepair,
+  canManageDatabaseRepair,
+  onOpenDatabaseRepair,
   toggleTaskSelection,
   onToggleChain,
   onViewHistory,
@@ -337,6 +344,9 @@ const TaskCard = React.memo(function TaskCard({
           canManageRsyncVersioning={canManageRsyncVersioning}
           canManageRcloneVersioning={canManageRcloneVersioning}
           canManageComposedSetup={canManageComposedSetup}
+          databaseRepair={databaseRepair}
+          canManageDatabaseRepair={canManageDatabaseRepair}
+          onOpenDatabaseRepair={onOpenDatabaseRepair}
           onOpenHistory={onViewHistory}
           onTrigger={handleTrigger}
           onCancel={handleCancel}
@@ -381,6 +391,9 @@ export const TasksGrid = React.memo(function TasksGrid({
   onManageRcloneVersioning,
   canManageComposedSetup,
   onSetupComposedSources,
+  databaseRepairs,
+  canManageDatabaseRepair,
+  onOpenDatabaseRepair,
   canWriteTasks,
   canTriggerTasks,
   selectedTaskSet,
@@ -432,6 +445,9 @@ export const TasksGrid = React.memo(function TasksGrid({
             canManageRsyncVersioning={canManageRsyncVersioning}
             canManageRcloneVersioning={canManageRcloneVersioning}
             canManageComposedSetup={canManageComposedSetup}
+            databaseRepair={databaseRepairs?.get(task.id)}
+            canManageDatabaseRepair={canManageDatabaseRepair}
+            onOpenDatabaseRepair={onOpenDatabaseRepair}
             toggleTaskSelection={toggleTaskSelection}
             onToggleChain={onToggleChain}
             onViewHistory={onViewHistory}

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -24,6 +25,7 @@ import (
 
 var errPolicyHasLinkedTasks = errors.New("存在关联任务，无法转换为模板")
 var errStaleProfileHook = errors.New("应用凭据或自动钩子已变化，请刷新策略后重试")
+var errLegacyPolicyRepairRequired = errors.New("旧版单文件数据库备份必须通过修复操作更改来源或范围")
 
 // Only these optional arguments, in this order, were emitted by the old
 // host template. A database selector or another option is a custom command.
@@ -152,45 +154,72 @@ func (h *PolicyHandler) service() *policy.PolicyService {
 }
 
 type policyRequest struct {
-	Name                string `json:"name" binding:"required"`
-	Description         string `json:"description"`
-	SourcePath          string `json:"source_path" binding:"required"`
-	TargetPath          string `json:"target_path"`
-	CronSpec            string `json:"cron_spec" binding:"required"`
-	ExcludeRules        string `json:"exclude_rules"`
-	BwLimit             int    `json:"bwlimit"`
-	RetentionDays       int    `json:"retention_days"`
-	MaxConcurrent       int    `json:"max_concurrent"`
-	Enabled             *bool  `json:"enabled"`
-	VerifyEnabled       *bool  `json:"verify_enabled"`
-	VerifySampleRate    *int   `json:"verify_sample_rate"`
-	IsTemplate          *bool  `json:"is_template"`
-	PreHook             string `json:"pre_hook"`
-	PostHook            string `json:"post_hook"`
-	HookTimeoutSeconds  *int   `json:"hook_timeout_seconds"`
-	MaxExecutionSeconds *int   `json:"max_execution_seconds"`
-	MaxRetries          *int   `json:"max_retries"`
-	RetryBaseSeconds    *int   `json:"retry_base_seconds"`
-	BandwidthSchedule   string `json:"bandwidth_schedule"`
-	AppProfile          string `json:"app_profile"`
-	AppCredentialID     *uint  `json:"app_credential_id"`
-	EscalationPolicyID  *uint  `json:"escalation_policy_id"`
-	DrillEnabled        *bool  `json:"drill_enabled"`
-	DrillCron           string `json:"drill_cron"`
-	DrillTargetNodeID   *uint  `json:"drill_target_node_id"`
-	DrillRestorePath    string `json:"drill_restore_path"`
-	DrillPreVerify      string `json:"drill_pre_verify"`
-	DrillVerify         string `json:"drill_verify"`
-	DrillPostVerify     string `json:"drill_post_verify"`
-	DrillAutoCleanup    *bool  `json:"drill_auto_cleanup"`
-	RPOMinutes          *int   `json:"rpo_minutes"`
-	RTOMinutes          *int   `json:"rto_minutes"`
-	RetentionMode       string `json:"retention_mode"`
-	KeepDaily           *int   `json:"keep_daily"`
-	KeepWeekly          *int   `json:"keep_weekly"`
-	KeepMonthly         *int   `json:"keep_monthly"`
-	KeepYearly          *int   `json:"keep_yearly"`
-	NodeIDs             []uint `json:"node_ids"`
+	Name                                                                    string `json:"name" binding:"required"`
+	Description                                                             string `json:"description"`
+	SourcePath                                                              string `json:"source_path"`
+	BackupScope                                                             string `json:"backup_scope"`
+	TargetPath                                                              string `json:"target_path"`
+	CronSpec                                                                string `json:"cron_spec" binding:"required"`
+	ExcludeRules                                                            string `json:"exclude_rules"`
+	BwLimit                                                                 int    `json:"bwlimit"`
+	RetentionDays                                                           int    `json:"retention_days"`
+	MaxConcurrent                                                           int    `json:"max_concurrent"`
+	Enabled                                                                 *bool  `json:"enabled"`
+	VerifyEnabled                                                           *bool  `json:"verify_enabled"`
+	VerifySampleRate                                                        *int   `json:"verify_sample_rate"`
+	IsTemplate                                                              *bool  `json:"is_template"`
+	PreHook                                                                 string `json:"pre_hook"`
+	PostHook                                                                string `json:"post_hook"`
+	HookTimeoutSeconds                                                      *int   `json:"hook_timeout_seconds"`
+	MaxExecutionSeconds                                                     *int   `json:"max_execution_seconds"`
+	MaxRetries                                                              *int   `json:"max_retries"`
+	RetryBaseSeconds                                                        *int   `json:"retry_base_seconds"`
+	BandwidthSchedule                                                       string `json:"bandwidth_schedule"`
+	AppProfile                                                              string `json:"app_profile"`
+	AppCredentialID                                                         *uint  `json:"app_credential_id"`
+	EscalationPolicyID                                                      *uint  `json:"escalation_policy_id"`
+	DrillEnabled                                                            *bool  `json:"drill_enabled"`
+	DrillCron                                                               string `json:"drill_cron"`
+	DrillTargetNodeID                                                       *uint  `json:"drill_target_node_id"`
+	DrillRestorePath                                                        string `json:"drill_restore_path"`
+	DrillPreVerify                                                          string `json:"drill_pre_verify"`
+	DrillVerify                                                             string `json:"drill_verify"`
+	DrillPostVerify                                                         string `json:"drill_post_verify"`
+	DrillAutoCleanup                                                        *bool  `json:"drill_auto_cleanup"`
+	RPOMinutes                                                              *int   `json:"rpo_minutes"`
+	RTOMinutes                                                              *int   `json:"rto_minutes"`
+	RetentionMode                                                           string `json:"retention_mode"`
+	KeepDaily                                                               *int   `json:"keep_daily"`
+	KeepWeekly                                                              *int   `json:"keep_weekly"`
+	KeepMonthly                                                             *int   `json:"keep_monthly"`
+	KeepYearly                                                              *int   `json:"keep_yearly"`
+	NodeIDs                                                                 []uint `json:"node_ids"`
+	sourceSet, scopeSet, profileSet, credentialSet, preHookSet, postHookSet bool
+}
+
+func (r *policyRequest) UnmarshalJSON(data []byte) error {
+	type plain policyRequest
+	var value plain
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for _, key := range []string{"source_path", "backup_scope", "app_profile", "pre_hook", "post_hook"} {
+		if raw, ok := fields[key]; ok && string(raw) == "null" {
+			return fmt.Errorf("%s cannot be null", key)
+		}
+	}
+	*r = policyRequest(value)
+	_, r.sourceSet = fields["source_path"]
+	_, r.scopeSet = fields["backup_scope"]
+	_, r.profileSet = fields["app_profile"]
+	_, r.credentialSet = fields["app_credential_id"]
+	_, r.preHookSet = fields["pre_hook"]
+	_, r.postHookSet = fields["post_hook"]
+	return nil
 }
 
 // List godoc
@@ -305,7 +334,7 @@ func (h *PolicyHandler) Create(c *gin.Context) {
 	req.CronSpec = strings.TrimSpace(req.CronSpec)
 	req.TargetPath = config.BackupRoot
 
-	if req.Name == "" || req.SourcePath == "" || req.CronSpec == "" {
+	if req.Name == "" || req.CronSpec == "" {
 		respondBadRequest(c, "请求参数不合法")
 		return
 	}
@@ -492,6 +521,7 @@ func (h *PolicyHandler) Create(c *gin.Context) {
 		Name:               req.Name,
 		Description:        strings.TrimSpace(req.Description),
 		SourcePath:         req.SourcePath,
+		BackupScope:        strings.TrimSpace(req.BackupScope),
 		TargetPath:         req.TargetPath,
 		CronSpec:           req.CronSpec,
 		ExcludeRules:       strings.TrimSpace(req.ExcludeRules),
@@ -523,6 +553,10 @@ func (h *PolicyHandler) Create(c *gin.Context) {
 		KeepWeekly:         keepWeekly,
 		KeepMonthly:        keepMonthly,
 		KeepYearly:         keepYearly,
+	}
+	if err := policy.ValidateBackupScope(p); err != nil {
+		respondBadRequest(c, err.Error())
+		return
 	}
 	// Materialize model defaults before the shared struct-create boundary so
 	// omitted request fields retain their historical defaults while explicit
@@ -570,6 +604,9 @@ func (h *PolicyHandler) Create(c *gin.Context) {
 			return err
 		}
 		if err := lockPolicyReferences(tx, req.NodeIDs, p.DrillTargetNodeID, false); err != nil {
+			return err
+		}
+		if err := policy.ValidateBackupScopeCredential(tx, p); err != nil {
 			return err
 		}
 		if err := model.CreatePolicyWithExplicitValues(tx, &p, model.PolicyCreateExplicitColumns()...); err != nil {
@@ -642,18 +679,21 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 	req.SourcePath = strings.TrimSpace(req.SourcePath)
 	req.TargetPath = strings.TrimSpace(req.TargetPath)
 	req.CronSpec = strings.TrimSpace(req.CronSpec)
-	oldTargetPath := p.TargetPath
-
 	if req.Name == "" {
 		req.Name = p.Name
 	}
-	if req.SourcePath == "" {
+	if !req.sourceSet {
 		req.SourcePath = p.SourcePath
+	}
+	if !req.scopeSet {
+		req.BackupScope = p.BackupScope
+	}
+	if !req.profileSet {
+		req.AppProfile = p.AppProfile
 	}
 	if req.TargetPath == "" {
 		req.TargetPath = p.TargetPath
 	}
-	req.TargetPath = config.BackupRoot
 	if req.CronSpec == "" {
 		req.CronSpec = p.CronSpec
 	}
@@ -693,6 +733,12 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 	appProfile := strings.TrimSpace(req.AppProfile)
 	updatePreHook := strings.TrimSpace(req.PreHook)
 	updatePostHook := strings.TrimSpace(req.PostHook)
+	if !req.preHookSet {
+		updatePreHook = p.PreHook
+	}
+	if !req.postHookSet {
+		updatePostHook = p.PostHook
+	}
 	if !canManageHooks {
 		updatePreHook = p.PreHook
 		updatePostHook = p.PostHook
@@ -704,7 +750,7 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 			return
 		}
 		appCredentialID := req.AppCredentialID
-		if appCredentialID == nil {
+		if appCredentialID == nil && !req.credentialSet {
 			appCredentialID = p.AppCredentialID
 		}
 		if appCredentialID == nil || *appCredentialID == 0 {
@@ -849,6 +895,7 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 	p.Name = req.Name
 	p.Description = strings.TrimSpace(req.Description)
 	p.SourcePath = req.SourcePath
+	p.BackupScope = strings.TrimSpace(req.BackupScope)
 	p.TargetPath = req.TargetPath
 	p.CronSpec = req.CronSpec
 	p.ExcludeRules = strings.TrimSpace(req.ExcludeRules)
@@ -927,7 +974,45 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, p.ID).Error; err != nil {
 			return err
 		}
+		p.TargetPath = current.TargetPath
+		if !req.sourceSet {
+			p.SourcePath = current.SourcePath
+		}
+		if !req.scopeSet {
+			p.BackupScope = current.BackupScope
+		}
+		if !req.profileSet {
+			p.AppProfile = current.AppProfile
+		}
+		if !req.credentialSet && p.AppProfile != "" {
+			p.AppCredentialID = current.AppCredentialID
+		}
+		if !req.preHookSet || !canManageHooks {
+			p.PreHook = current.PreHook
+		}
+		if !req.postHookSet || !canManageHooks {
+			p.PostHook = current.PostHook
+		}
+		if current.BackupScope == "" && profile.LegacyExportSource(current.AppProfile, current.SourcePath) &&
+			(current.SourcePath != p.SourcePath || current.BackupScope != p.BackupScope || current.AppProfile != p.AppProfile) {
+			if !current.IsTemplate {
+				return errLegacyPolicyRepairRequired
+			}
+			var count int64
+			if err := tx.Model(&model.Task{}).Where("policy_id = ? AND source = ?", current.ID, "policy").Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				return errLegacyPolicyRepairRequired
+			}
+		}
+		if err := policy.ValidateBackupScopeTransition(tx, current, p); err != nil {
+			return err
+		}
 		if err := normalizeProfileHookUpdate(tx, current, &p); err != nil {
+			return err
+		}
+		if err := policy.ValidateBackupScopeCredential(tx, p); err != nil {
 			return err
 		}
 		if canManageHooks {
@@ -956,7 +1041,7 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 		// SyncPolicyTasks validates the targets of every task; schedule changes
 		// lock this policy's tasks. Take those rows before node references so
 		// compensation and retry writers cannot form a Task/Node lock cycle.
-		if req.NodeIDs != nil && !p.IsTemplate {
+		if (req.NodeIDs != nil || current.SourcePath != p.SourcePath || current.BackupScope != p.BackupScope) && !p.IsTemplate {
 			var tasks []model.Task
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Order("id").Find(&tasks).Error; err != nil {
 				return err
@@ -994,6 +1079,15 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 				}
 			}
 		}
+		if req.NodeIDs == nil && !p.IsTemplate && (current.SourcePath != p.SourcePath || current.BackupScope != p.BackupScope) {
+			var nodeIDs []uint
+			if err := tx.Model(&model.PolicyNode{}).Where("policy_id = ?", p.ID).Pluck("node_id", &nodeIDs).Error; err != nil {
+				return err
+			}
+			if err := policy.SyncPolicyTasks(tx, h.runner, p, nodeIDs); err != nil {
+				return err
+			}
+		}
 		// 策略从启用变为禁用时，暂停所有关联任务的调度
 		if previousEnabled && !p.Enabled {
 			if err := policy.PauseTasksForPolicy(tx, h.runner, p.ID); err != nil {
@@ -1009,6 +1103,14 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errLegacyPolicyRepairRequired) {
+			respondConflictData(c, err.Error(), gin.H{"error_code": "database_repair_required"})
+			return
+		}
+		if errors.Is(err, policy.ErrBackupScopeChangeBlocked) {
+			respondConflictData(c, err.Error(), gin.H{"error_code": "backup_scope_change_blocked"})
+			return
+		}
 		if errors.Is(err, errPolicyHasLinkedTasks) || errors.Is(err, errStaleProfileHook) {
 			respondConflict(c, err.Error())
 			return
@@ -1024,17 +1126,6 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 	}
 
 	h.db.Preload("Nodes").First(&p, p.ID)
-	if oldTargetPath != "" && oldTargetPath != config.BackupRoot {
-		// 警告信息走标准信封的 message 字段，避免破坏前端 request() 的自动解包；
-		// 旧的 {data, warning} 顶层结构会让 mapPolicy 收到嵌套对象、字段全部 undefined，
-		// 进而触发 describeCron(undefined) 崩溃。
-		respondOKWithMessage(
-			c,
-			fmt.Sprintf("策略备份目标路径已从 %s 统一为 /backup，旧路径下的备份数据不会自动迁移", oldTargetPath),
-			buildPolicyResponse(p, policyNodeIDsFromLoadedNodes(p), nil, policyResponseIncludesHooks(c)),
-		)
-		return
-	}
 	respondOK(c, buildPolicyResponse(p, policyNodeIDsFromLoadedNodes(p), nil, policyResponseIncludesHooks(c)))
 }
 
@@ -1381,6 +1472,8 @@ func buildPolicyResponse(p model.Policy, nodeIDs []uint, latestDrill *latestDril
 		"name":                  p.Name,
 		"description":           p.Description,
 		"source_path":           p.SourcePath,
+		"backup_scope":          p.BackupScope,
+		"legacy_export_source":  !p.IsTemplate && p.BackupScope == "" && profile.LegacyExportSource(p.AppProfile, p.SourcePath),
 		"target_path":           p.TargetPath,
 		"cron_spec":             p.CronSpec,
 		"exclude_rules":         p.ExcludeRules,

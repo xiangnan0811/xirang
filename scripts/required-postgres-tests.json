@@ -3088,6 +3088,24 @@
           ]
         },
         {
+          "name": "TestDatabaseBackupMigrationPostgres",
+          "required_paths": [
+            "TestDatabaseBackupMigrationPostgres/UpgradeUnusedDown",
+            "TestDatabaseBackupMigrationPostgres/RepairConstraints",
+            "TestDatabaseBackupMigrationPostgres/UsedDown/policy",
+            "TestDatabaseBackupMigrationPostgres/UsedDown/diagnostic",
+            "TestDatabaseBackupMigrationPostgres/UsedDown/repair",
+            "TestDatabaseBackupMigrationPostgres/UsedDown/artifact",
+            "TestDatabaseBackupMigrationPostgres/SchemaDrift/index",
+            "TestDatabaseBackupMigrationPostgres/SchemaDrift/guard",
+            "TestDatabaseBackupMigrationPostgres/SchemaDrift/marker"
+          ]
+        },
+        {
+          "name": "TestDatabaseBackupMigrationSQLite",
+          "required_paths": []
+        },
+        {
           "name": "TestRsyncNamespaceMigrationPostgres",
           "required_paths": [
             "TestRsyncNamespaceMigrationPostgres/UpgradeAndUnusedDown",

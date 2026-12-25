@@ -182,6 +182,13 @@ func (runtime *managedProcessingRuntime) RequestWork(
 	if runtime == nil {
 		return processing.WorkResult{}, processing.ErrNotDeployed
 	}
+	protected, err := historicalProtectedPoint(ctx, runtime.db, request.Descriptor.Source.RecoveryPointID)
+	if err != nil {
+		return processing.WorkResult{}, err
+	}
+	if protected {
+		return processing.WorkResult{}, backupasset.ErrForbidden
+	}
 	runtime.mu.RLock()
 	coordinator := runtime.coordinator
 	runtime.mu.RUnlock()
@@ -302,6 +309,13 @@ func (runtime *managedProcessingRuntime) collectRebuildDerivedDescriptors(
 		return derivedBackfillCollectResult{}, fmt.Errorf("%w: derived backfill database unavailable", backupasset.ErrInvalidState)
 	}
 	ctx = nonNilRuntimeContext(ctx)
+	protected, err := historicalProtectedPoint(ctx, runtime.db, request.RecoveryPointID)
+	if err != nil {
+		return derivedBackfillCollectResult{}, err
+	}
+	if protected {
+		return derivedBackfillCollectResult{}, nil
+	}
 	runtime.mu.RLock()
 	coordinator := runtime.coordinator
 	secretEnabled := runtime.config.SecretClassify

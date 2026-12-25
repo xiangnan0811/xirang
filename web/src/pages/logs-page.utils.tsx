@@ -1,5 +1,5 @@
 import type { LogEvent, TaskStatus } from "@/types/domain";
-import { formatTime } from "@/lib/api/core";
+import { ApiError, formatTime, getAuthIdentitySnapshot } from "@/lib/api/core";
 
 export const selectedNodeStorageKey = "xirang.logs.selected-node";
 export const selectedTaskStorageKey = "xirang.logs.selected-task";
@@ -53,6 +53,36 @@ export function parseToMillis(log: LogEvent) {
 }
 
 export const formatLogTime = formatTime;
+
+export type HistoryFailureKind = "forbidden" | "unavailable" | "mismatch" | "failed";
+
+export function classifyHistoryFailure(error: unknown): HistoryFailureKind {
+  if (error instanceof ApiError) {
+    const status = error.httpStatus ?? error.status;
+    if (status === 403) return "forbidden";
+    if (status === 404) return "unavailable";
+  }
+  return "failed";
+}
+
+export function authIdentityMatches(token: string | null, role: unknown): boolean {
+  const snapshot = getAuthIdentitySnapshot();
+  return snapshot.token === token && snapshot.role === role;
+}
+
+export function downloadTextFile(content: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
+  }
+}
 
 export function minLogId(logs: LogEvent[]) {
   let min = Number.MAX_SAFE_INTEGER;

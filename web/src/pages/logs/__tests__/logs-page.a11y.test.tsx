@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import type { LogEvent } from "@/types/domain";
 import type * as ApiClientModule from "@/lib/api/client";
@@ -96,6 +97,10 @@ vi.mock("@/lib/api/client", async (importOriginal) => {
     },
   };
 });
+
+vi.mock("@/lib/api/database-repair", () => ({
+  createDatabaseRepairApi: () => ({ getDatabaseRepair: () => Promise.reject(new Error("unavailable")) }),
+}));
 
 vi.mock("@/hooks/use-live-logs", () => ({
   useLiveLogs: () => liveLogsRef.current,
@@ -268,6 +273,20 @@ describe("LogsPage a11y smoke", () => {
       expect(await screen.findByText("exact run snapshot row")).toBeInTheDocument();
       const results = await runAxe(container);
       expect(results).toHaveNoViolations();
+    });
+
+    it("诊断报告弹窗无 axe violations", async () => {
+      searchParamsRef.current = new URLSearchParams("task=1001&run=77");
+      render(
+        <MemoryRouter>
+          <LogsPage />
+        </MemoryRouter>,
+      );
+
+      await screen.findByText("exact run snapshot row");
+      await userEvent.click(screen.getByRole("button", { name: i18n.t("logs.diagnostic.title") }));
+      await screen.findByRole("textbox", { name: i18n.t("logs.diagnostic.previewLabel") });
+      expect(await runAxe(screen.getByRole("dialog"))).toHaveNoViolations();
     });
 
     it("非法 Run 链接提示无 axe violations", async () => {

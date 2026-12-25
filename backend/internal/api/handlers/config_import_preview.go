@@ -367,6 +367,7 @@ func validConfigImportPreviewWarning(warning configImportWarning) bool {
 	switch warning.Code {
 	case configImportWarningInvalidInput,
 		configImportWarningInvalidScope,
+		configImportWarningBackupScopeChangeBlocked,
 		configImportWarningUnresolvedNodeScope,
 		configImportWarningInvalidPrivateKey,
 		configImportWarningMissingPrivateKey,

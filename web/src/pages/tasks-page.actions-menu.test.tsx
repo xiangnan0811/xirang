@@ -1,0 +1,119 @@
+import "@testing-library/jest-dom/vitest";
+import { describe, expect, it, vi } from "vitest";
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import i18n from "@/i18n";
+import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
+import type { DatabaseRepairPreview, TaskRecord } from "@/types/domain";
+import { TaskActionsMenu } from "./tasks-page.actions-menu";
+
+const failedTask: TaskRecord = {
+  id: 2, name: "pgdb", policyName: "pgdb", policyId: 5, nodeId: 2, nodeName: "node", status: "failed",
+  progress: 0, startedAt: "-", speedMbps: 0, enabled: true, executorType: "rsync",
+};
+
+function preview(overrides: Partial<DatabaseRepairPreview>): DatabaseRepairPreview {
+  return {
+    taskId: 2, revision: "r", state: "available", reason: "legacy_export_source",
+    affectedTaskIds: [2], canRepair: true, canResume: false, ...overrides,
+  };
+}
+
+function renderMenu(databaseRepair: DatabaseRepairLookup | undefined, options: { task?: TaskRecord; role?: "admin" | "operator" | "viewer" } = {}) {
+  const role = options.role ?? "admin";
+  const canAct = role !== "viewer";
+  const handlers = { onRetry: vi.fn(), onTrigger: vi.fn(), onOpenDatabaseRepair: vi.fn() };
+  const unused = vi.fn();
+  render(
+    <MemoryRouter>
+      <TaskActionsMenu
+        layout="card"
+        task={options.task ?? failedTask}
+        canWriteTasks={canAct}
+        canTriggerTasks={canAct}
+        canConnectTaskPreview={false}
+        canBrowseBackupData={canAct}
+        canManageRsyncVersioning={false}
+        canManageRcloneVersioning={false}
+        databaseRepair={databaseRepair}
+        canManageDatabaseRepair={role === "admin"}
+        onOpenHistory={unused}
+        onCancel={unused}
+        onResume={unused}
+        onEdit={unused}
+        onPause={unused}
+        onConnectTaskPreview={unused}
+        onManageRsyncVersioning={unused}
+        onManageRcloneVersioning={unused}
+        onDelete={unused}
+        {...handlers}
+      />
+    </MemoryRouter>,
+  );
+  return handlers;
+}
+
+const actionName = (key: string) => i18n.t("databaseRepair.action.ariaLabel", { action: i18n.t(`databaseRepair.action.${key}`), name: "pgdb" });
+const retryButton = () => screen.queryByRole("button", { name: i18n.t("tasks.retry") });
+const triggerButton = () => screen.queryByRole("button", { name: i18n.t("tasks.trigger") });
+
+describe("TaskActionsMenu database repair", () => {
+  it("replaces retry and trigger with the repair for a target that cannot work", async () => {
+    const handlers = renderMenu(preview({}));
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(triggerButton()).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: actionName("repair") }));
+    expect(handlers.onOpenDatabaseRepair).toHaveBeenCalledTimes(1);
+    expect(handlers.onRetry).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, DatabaseRepairLookup | undefined]>([
+    ["the repair does not apply", preview({ state: "not_applicable", reason: "", canRepair: false })],
+    ["the check failed", "error"],
+    ["the task was not asked about", undefined],
+  ])("keeps retry when %s", (_name, lookup) => {
+    renderMenu(lookup);
+    expect(retryButton()).toBeEnabled();
+  });
+
+  it("does not offer retry before the server has answered", () => {
+    renderMenu("loading");
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: i18n.t("databaseRepair.action.checking") })).toBeDisabled();
+  });
+
+  it("puts the reason first when blocked but still allows an explicit run", () => {
+    renderMenu(preview({ state: "blocked", reason: "manual_review", canRepair: false }));
+    expect(screen.getByRole("button", { name: actionName("reason") })).toBeEnabled();
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(triggerButton()).toBeEnabled();
+  });
+
+  it("keeps the normal actions of a succeeding task when its check is blocked", () => {
+    renderMenu(preview({ state: "blocked", reason: "manual_review", canRepair: false }), { task: { ...failedTask, status: "success" } });
+    expect(triggerButton()).toBeEnabled();
+    expect(screen.queryByRole("button", { name: actionName("reason") })).not.toBeInTheDocument();
+  });
+
+  it("shows the reason before a retry that protected backups would block again", () => {
+    renderMenu(preview({ state: "not_applicable", reason: "", canRepair: false }), {
+      task: { ...failedTask, lastError: "backup asset operation forbidden: legacy_fallback_blocked" },
+    });
+    expect(screen.getByRole("button", { name: actionName("reason") })).toBeEnabled();
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(triggerButton()).toBeEnabled();
+  });
+
+  it("offers preparation before the first run and ahead of resuming a paused task", () => {
+    renderMenu(preview({ reason: "unlinked_target" }), { task: { ...failedTask, status: "pending", enabled: false } });
+    expect(screen.getByRole("button", { name: actionName("prepare") })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: i18n.t("tasks.resume") })).not.toBeInTheDocument();
+  });
+
+  it.each(["operator", "viewer"] as const)("shows %s the reason, not a repair they cannot confirm", (role) => {
+    renderMenu(preview({}), { role });
+    expect(screen.getByRole("button", { name: actionName("reason") })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: actionName("repair") })).not.toBeInTheDocument();
+  });
+});

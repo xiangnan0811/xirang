@@ -567,6 +567,9 @@ func (service *WorkerProtocolService) ActivateInput(ctx context.Context, identit
 		if err != nil {
 			return errors.Join(ErrProtocolInvalid, err)
 		}
+		if err := authorizeProtectedDatabaseInput(tx, descriptor, job.ID); err != nil {
+			return err
+		}
 		modes, err := service.inputModesTx(ctx, tx, request.WorkerID, descriptor)
 		if err != nil {
 			return err

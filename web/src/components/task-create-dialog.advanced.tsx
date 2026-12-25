@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import { Input } from "@/components/ui/input";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Select } from "@/components/ui/select";
-import type { TaskDraft } from "@/components/task-create-dialog";
+import type { PolicyManagedSource, TaskDraft } from "@/components/task-create-dialog";
 
 type TaskAdvancedProps = {
   draft: TaskDraft;
@@ -13,6 +13,9 @@ type TaskAdvancedProps = {
   savedTarget?: string;
   managedRclone: boolean;
   rsyncSourceOptional?: boolean;
+  /** Set when the generating policy owns the source, which is then shown but not editable. */
+  managedSource?: PolicyManagedSource | null;
+  savedSource?: string;
   errors?: { rsyncSource?: string | null };
 };
 
@@ -24,6 +27,8 @@ export function TaskAdvanced({
   savedTarget,
   managedRclone,
   rsyncSourceOptional = false,
+  managedSource = null,
+  savedSource,
   errors,
 }: TaskAdvancedProps) {
   const { t } = useTranslation();
@@ -52,29 +57,45 @@ export function TaskAdvanced({
 
       {(draft.executorType === "rsync" || draft.executorType === "restic") && (
         <>
-          <div>
-            <label htmlFor="task-editor-rsync-source" className="mb-1 block text-sm font-medium">
-              {draft.executorType === "rsync"
-                ? (rsyncSourceOptional ? t("taskCreate.rsyncSourcePath") : t("taskCreate.rsyncSourcePathRequired"))
-                : t("taskCreate.sourcePath")}
-            </label>
-            <Input
-              id="task-editor-rsync-source"
-              placeholder="/data/source"
-              value={draft.rsyncSource}
-              disabled={saving}
-              onChange={(event) =>
-                setDraft((prev) => ({ ...prev, rsyncSource: event.target.value }))
-              }
-              aria-invalid={draft.executorType === "rsync" && errors?.rsyncSource ? true : undefined}
-              aria-describedby={draft.executorType === "rsync" && errors?.rsyncSource ? "task-editor-rsync-source-error" : undefined}
-            />
-            {draft.executorType === "rsync" && errors?.rsyncSource ? (
-              <p id="task-editor-rsync-source-error" role="alert" className="mt-1 text-xs text-destructive">
-                {errors.rsyncSource}
-              </p>
-            ) : null}
-          </div>
+          {managedSource ? (
+            <div>
+              <div className="glass-panel rounded-md px-3 py-2 text-sm">
+                <span className="font-medium text-muted-foreground">
+                  {t("taskCreate.rsyncSourcePathRequired")}:
+                </span>{" "}
+                {managedSource === "database_only" ? (
+                  <span className="text-xs text-muted-foreground">{t("taskCreate.policyManagedNoSource")}</span>
+                ) : (
+                  <span className="whitespace-pre-wrap break-all font-mono text-xs">{savedSource}</span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">{t("taskCreate.policyManagedSourceHint")}</p>
+            </div>
+          ) : (
+            <div>
+              <label htmlFor="task-editor-rsync-source" className="mb-1 block text-sm font-medium">
+                {draft.executorType === "rsync"
+                  ? (rsyncSourceOptional ? t("taskCreate.rsyncSourcePath") : t("taskCreate.rsyncSourcePathRequired"))
+                  : t("taskCreate.sourcePath")}
+              </label>
+              <Input
+                id="task-editor-rsync-source"
+                placeholder="/data/source"
+                value={draft.rsyncSource}
+                disabled={saving}
+                onChange={(event) =>
+                  setDraft((prev) => ({ ...prev, rsyncSource: event.target.value }))
+                }
+                aria-invalid={draft.executorType === "rsync" && errors?.rsyncSource ? true : undefined}
+                aria-describedby={draft.executorType === "rsync" && errors?.rsyncSource ? "task-editor-rsync-source-error" : undefined}
+              />
+              {draft.executorType === "rsync" && errors?.rsyncSource ? (
+                <p id="task-editor-rsync-source-error" role="alert" className="mt-1 text-xs text-destructive">
+                  {errors.rsyncSource}
+                </p>
+              ) : null}
+            </div>
+          )}
           <div className="glass-panel rounded-md px-3 py-2 text-sm">
             <span className="font-medium text-muted-foreground">
               {t("taskCreate.autoTargetPath")}:

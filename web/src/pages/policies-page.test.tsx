@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { ApiError } from "@/lib/api/core";
 import { PoliciesPage } from "./policies-page";
 
 const {
@@ -276,6 +277,7 @@ function PoliciesTargetHarness({ initialEntry }: { initialEntry: string }) {
     <MemoryRouter initialEntries={[initialEntry]}>
       <Routes>
         <Route path="/from" element={<Link to="/app/policies?policyId=21&view=archive">打开策略定位</Link>} />
+        <Route path="/app/tasks" element={<LocationProbe />} />
         <Route
           path="/app/policies"
           element={(
@@ -448,6 +450,85 @@ describe("PoliciesPage", () => {
       }));
     });
     expect(toastSuccessMock).toHaveBeenCalled();
+  });
+
+  it("仅数据库策略保存时清除已隐藏的源路径", async () => {
+    const createPolicy = vi.fn().mockResolvedValue(undefined);
+    createContext({ createPolicy });
+    renderPolicies();
+
+    const { onSave } = policyEditorMock.mock.lastCall![0];
+    await act(async () => {
+      await onSave({
+        name: "数据库",
+        sourcePath: "/typed/then/hidden",
+        cron: "0 2 * * *",
+        criticalThreshold: 1,
+        enabled: true,
+        appProfile: "mysql",
+        appCredentialId: 4,
+        backupScope: "database_only",
+      });
+    });
+
+    expect(createPolicy).toHaveBeenCalledWith(expect.objectContaining({
+      sourcePath: "",
+      backupScope: "database_only",
+    }));
+  });
+
+  it("保存被旧单文件保护拒绝时提供关联任务入口", async () => {
+    const updatePolicy = vi.fn().mockRejectedValue(new ApiError(409, "conflict", {
+      code: 409,
+      message: "conflict",
+      data: { error_code: "database_repair_required" },
+    }));
+    createContext({ updatePolicy });
+    render(<PoliciesTargetHarness initialEntry="/app/policies" />);
+
+    const { onSave } = policyEditorMock.mock.lastCall![0];
+    await act(async () => {
+      await onSave({ id: 2, name: "旧策略", sourcePath: "/data", cron: "0 2 * * *", criticalThreshold: 1, enabled: true });
+    });
+
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    const options = toastErrorMock.mock.calls[0][1] as { action: { label: string; onClick: () => void } };
+    expect(options.action.label).toBe("查看关联任务");
+    await act(async () => options.action.onClick());
+    expect(screen.getByTestId("location")).toHaveTextContent("/app/tasks?policyId=2");
+  });
+
+  it("服务端拒绝切换备份范围时说明原因并保留编辑窗口", async () => {
+    const user = userEvent.setup();
+    const updatePolicy = vi.fn().mockRejectedValue(new ApiError(409, "conflict", {
+      code: 409,
+      message: "conflict",
+      data: { error_code: "backup_scope_change_blocked" },
+    }));
+    createContext({ updatePolicy });
+    renderPolicies();
+
+    await user.click(screen.getAllByRole("button", { name: "编辑策略" })[0]);
+    await user.click(screen.getByRole("button", { name: "保存策略" }));
+
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith(expect.stringContaining("请新建策略")));
+    expect(screen.getByRole("dialog", { name: "策略编辑器" })).toBeInTheDocument();
+  });
+
+  it("列表说明数据库备份范围，并把旧单文件策略引导到关联任务", () => {
+    const [first, second] = policiesRef.current.policies as PolicyFixture[];
+    createContext({
+      policies: [
+        { ...first, sourcePath: "", backupScope: "database_only" },
+        { ...second, sourcePath: "/tmp/xirang-mysql-backup.sql", backupScope: "", legacyExportSource: true },
+      ],
+    });
+    renderPolicies();
+
+    expect(screen.getAllByText("仅数据库，不备份文件")).toHaveLength(2);
+    const links = screen.getAllByRole("link", { name: "查看关联任务 每小时备份" });
+    expect(links).toHaveLength(2);
+    for (const link of links) expect(link).toHaveAttribute("href", "/app/tasks?policyId=2");
   });
 
   it.each([

@@ -436,6 +436,13 @@ func NewRouter(dep Dependencies) *gin.Engine {
 		rsyncVersioningService = dep.BackupAssets.RepositoryService()
 	}
 	rsyncVersioningHandler := handlers.NewTaskRsyncVersioningHandler(rsyncVersioningService)
+	databaseRepair := &handlers.DatabaseRepairHandler{DB: dep.DB, Repositories: backupRepositoryService}
+	if dep.TaskManager != nil {
+		databaseRepair.Runner = dep.TaskManager
+	}
+	if dep.BackupAssets != nil {
+		databaseRepair.Live = dep.BackupAssets.FeatureLive
+	}
 	taskHandler.WithRsyncVersioningService(rsyncVersioningService)
 	var composedActivator handlers.ComposedBackupActivator
 	var composedFeatureLive func() (bool, error)
@@ -536,6 +543,11 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	secured.POST("/recovery-points/:id/composed-sources", middleware.RBAC(backupasset.PermissionBackupAssetsList), middleware.RBAC(backupasset.PermissionBackupAssetsPreview), middleware.APIRateLimit(30, time.Minute), middleware.MaxBodySize(4<<10), backupContentHandler.ComposedSources)
 	secured.POST("/recovery-points/:id/entries/:entryId/preview-source", middleware.RBAC(backupasset.PermissionBackupAssetsList), middleware.RBAC(backupasset.PermissionBackupAssetsPreview), middleware.APIRateLimit(30, time.Minute), backupContentHandler.PreparePreviewSource)
 	secured.POST("/recovery-points/:id/entries/:entryId/delivery-tickets", middleware.RBAC(backupasset.PermissionBackupAssetsPreview), backupContentHandler.Issue)
+	databaseDownload := &handlers.DatabaseBackupDownloadHandler{Content: backupContentHandler}
+	if dep.BackupAssets != nil {
+		databaseDownload.Issuer = dep.BackupAssets
+	}
+	secured.POST("/database-backup-artifacts/:artifactId/delivery-ticket", middleware.RBAC(backupasset.PermissionBackupAssetsPreview), middleware.RequireRole("admin"), middleware.APIRateLimit(30, time.Minute), databaseDownload.Issue)
 	recoveryRouteHandlers := []gin.HandlerFunc{
 		middleware.RBAC(backupasset.PermissionBackupAssetsRecover), middleware.RequireRole("admin"),
 		middleware.APIRateLimit(30, time.Minute),
@@ -813,6 +825,10 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	secured.GET("/tasks/:id/backup-files", middleware.RequireRole("admin"), fileHandler.ListTaskBackupFiles)
 	secured.POST("/tasks/composed/preflight", middleware.RequireRole("admin"), composedBackupHandler.Preflight)
 	secured.POST("/tasks/:id/composed/activate", middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), composedBackupHandler.Activate)
+	secured.GET("/tasks/:id/database-repair", middleware.RBAC("tasks:read"), middleware.OwnershipTaskCheck(dep.DB), databaseRepair.Preview)
+	secured.POST("/tasks/:id/database-repair/artifact", middleware.RBAC(backupasset.PermissionBackupRepositoriesManage), middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), databaseRepair.RegisterArtifact)
+	secured.POST("/tasks/:id/database-repair/verify", middleware.RBAC("tasks:read"), middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), databaseRepair.Verify)
+	secured.POST("/tasks/:id/database-repair", middleware.RBAC("tasks:write"), middleware.RBAC("policies:write"), middleware.RBAC(backupasset.PermissionBackupRepositoriesManage), middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), databaseRepair.Apply)
 	secured.POST("/tasks/:id/rsync-versioning/preflights", middleware.RBAC("tasks:write"), middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), rsyncVersioningHandler.CreatePreflight)
 	secured.POST("/tasks/:id/rsync-versioning/activate", middleware.RBAC("tasks:write"), middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), rsyncVersioningHandler.Activate)
 	secured.POST("/tasks/:id/rsync-versioning/rollback-preparations", middleware.RBAC("tasks:write"), middleware.RequireRole("admin"), middleware.OwnershipTaskCheck(dep.DB), rsyncVersioningHandler.PrepareRollback)

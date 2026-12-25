@@ -26,14 +26,12 @@ import { PageHero } from "@/components/ui/page-hero";
 import { Badge } from "@/components/ui/badge";
 import { apiClient } from "@/lib/api/client";
 import {
-  ApiError,
-  getAuthIdentitySnapshot,
   getAuthSessionGeneration,
   isAuthTransitionActive,
   subscribeAuthSessionGeneration,
   subscribeAuthTransition,
 } from "@/lib/api/core";
-import type { LogEvent } from "@/types/domain";
+import type { LogEvent, TaskRunRecord } from "@/types/domain";
 import {
   selectedNodeStorageKey,
   selectedTaskStorageKey,
@@ -44,11 +42,18 @@ import {
   formatLogTime,
   minLogId,
   parseLogsRunScope,
+  authIdentityMatches,
+  classifyHistoryFailure,
+  downloadTextFile,
+  type HistoryFailureKind,
 } from "../logs-page.utils";
 import { LogsFullscreenDialog } from "../logs-page.fullscreen-dialog";
 import { LogsFilterBar } from "./logs-filter-bar";
 import { LogsViewer } from "./logs-viewer";
 import { LogsHistory } from "./logs-history";
+import { LogsDiagnosticDialog } from "./logs-diagnostic-dialog";
+import { captureLogsDiagnostic } from "./logs-diagnostic.utils";
+import { useLogsDiagnostic } from "./use-logs-diagnostic";
 
 const RSYNC_PROGRESS_RE = /^\s*[\d,]+\s+(\d+)%\s+[\d.]+[KMGT]?i?B\/s/i;
 const RUN_INITIAL_LIMIT = 200;
@@ -56,22 +61,8 @@ const OLDER_PAGE_LIMIT = 120;
 
 type HistoryFailure = {
   phase: "initial" | "older";
-  kind: "forbidden" | "unavailable" | "mismatch" | "failed";
+  kind: HistoryFailureKind;
 };
-
-function classifyHistoryFailure(error: unknown): HistoryFailure["kind"] {
-  if (error instanceof ApiError) {
-    const status = error.httpStatus ?? error.status;
-    if (status === 403) return "forbidden";
-    if (status === 404) return "unavailable";
-  }
-  return "failed";
-}
-
-function authIdentityMatches(token: string | null, role: unknown): boolean {
-  const snapshot = getAuthIdentitySnapshot();
-  return snapshot.token === token && snapshot.role === role;
-}
 
 export function LogsPage() {
   const { token, role } = useAuth();
@@ -156,7 +147,8 @@ function LogsPageSession({
   const [historyRevision, setHistoryRevision] = useState(0);
   const [historyBlocked, setHistoryBlocked] = useState(false);
   // Run rows/actions are shown only after a paired detail and the first exact log page both succeed.
-  const [runVerified, setRunVerified] = useState(false);
+  const [verifiedRun, setVerifiedRun] = useState<{ record: TaskRunRecord; readAt: Date } | null>(null);
+  const runVerified = verifiedRun !== null;
   const [fullScreen, setFullScreen] = useState(false);
   const [wsProgress, setWsProgress] = useState<Record<number, number>>({});
   const [progressInput, setProgressInput] = useState<{ logs: string; tasks: string; watermark: number; runs: Record<number, number>; running: Set<number> }>({ logs: "", tasks: "", watermark: 0, runs: {}, running: new Set() });
@@ -179,7 +171,7 @@ function LogsPageSession({
   const lastHandledTerminalLogKeyRef = useRef<string | null>(null);
   const initialAlignmentTaskIdRef = useRef<number | null>(null);
   const refreshInFlightTaskIdRef = useRef<number | null>(null);
-  const fullscreenOpenerRef = useRef<HTMLElement | null>(null);
+  const dialogOpenerRef = useRef<HTMLElement | null>(null);
 
   // Task mode keeps its original scope; run/invalid-run also bind the auth generation and barrier.
   const historyScope = JSON.stringify(
@@ -198,16 +190,23 @@ function LogsPageSession({
     setHistoryLoaded(false);
     setHistoryFailure(null);
     setHistoryBlocked(false);
-    setRunVerified(false);
+    setVerifiedRun(null);
     setFullScreen(false);
   }
+  // Unlike task logs, reports are always bound to the auth generation and barrier; denied history drops them too.
+  const diagnostic = useLogsDiagnostic({
+    token,
+    role,
+    authGeneration,
+    scopeKey: JSON.stringify([historyScope, authGeneration, authTransitioning, historyBlocked]),
+  });
   useLayoutEffect(() => () => {
     historyRequestIdRef.current += 1;
     olderFlightRef.current = 0;
     olderAbortRef.current?.abort();
     olderAbortRef.current = null;
     // A new scope must not send focus back to an opener captured for the previous view.
-    fullscreenOpenerRef.current = null;
+    dialogOpenerRef.current = null;
     runLoadInFlightRef.current = false;
   }, [historyScope]);
 
@@ -283,7 +282,7 @@ function LogsPageSession({
       setHistoryLogs([]);
       setHistoryCursor(null);
       setHistoryLoaded(false);
-      setRunVerified(false);
+      setVerifiedRun(null);
       setFullScreen(false);
       setHistoryFailure({ phase: "initial", kind });
       setHistoryBlocked(kind !== "failed");
@@ -298,6 +297,7 @@ function LogsPageSession({
           block("mismatch");
           return;
         }
+        const readAt = new Date();
         const rows = await apiClient.getTaskRunLogs(requestToken, runRunId, {
           limit: RUN_INITIAL_LIMIT,
           signal: controller.signal,
@@ -308,7 +308,7 @@ function LogsPageSession({
         setHistoryLogs(rows);
         setHistoryCursor(minLogId(rows));
         setHistoryLoaded(true);
-        setRunVerified(true);
+        setVerifiedRun({ record: detail, readAt });
         settle();
       } catch (error: unknown) {
         if (!isCurrent()) return;
@@ -632,23 +632,53 @@ function LogsPageSession({
       ? `${runIdentityLabel}\n${t("logs.runSnapshot")}\n${body}`
       : body;
 
-    const blob = new Blob([content], {
-      type: "text/plain;charset=utf-8",
-    });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
     const suffix = new Date().toISOString().replace(/[:.]/g, "-");
-    anchor.href = url;
-    anchor.download = isRunMode
+    downloadTextFile(content, isRunMode
       ? `xirang-task-${runTaskId}-run-${runRunId}-${suffix}.txt`
-      : `xirang-logs-${suffix}.txt`;
-    document.body.appendChild(anchor);
-    try {
-      anchor.click();
-    } finally {
-      document.body.removeChild(anchor);
-      URL.revokeObjectURL(url);
+      : `xirang-logs-${suffix}.txt`);
+  };
+
+  // Run facts stay readable after an ordinary log failure; the report then states that history was not read.
+  const diagnosticDisabled = historyLoading || authTransitioning || !authIdentityReady
+    || (isTaskMode ? !focusedTaskNumber || historyBlocked : !runDataVisible);
+
+  const rememberDialogOpener = () => {
+    const opener = document.activeElement;
+    dialogOpenerRef.current = opener instanceof HTMLElement && opener !== document.body ? opener : null;
+  };
+
+  const restoreDialogOpener = (event: Event) => {
+    const opener = dialogOpenerRef.current;
+    dialogOpenerRef.current = null;
+    // Removed or disabled openers (scope change, denial, reload) keep the default behavior.
+    if (
+      !opener
+      || !opener.isConnected
+      || opener.matches(":disabled")
+      || opener.getAttribute("aria-disabled") === "true"
+    ) {
+      return;
     }
+    event.preventDefault();
+    opener.focus();
+  };
+
+  const openDiagnostic = () => {
+    if (diagnosticDisabled) return;
+    const taskId = isRunMode ? runTaskId : focusedTaskNumber;
+    if (!taskId) return;
+    rememberDialogOpener();
+    diagnostic.start(captureLogsDiagnostic({
+      taskId,
+      run: verifiedRun,
+      task: isTaskMode ? focusedTask : null,
+      taskListReady,
+      loadedCount: isTaskMode ? mergedLogs.filter((log) => log.taskId === taskId).length : mergedLogs.length,
+      matchedLogs: displayLogs,
+      olderLogs: !historyLoaded ? "unread" : historyCursor === null ? "exhausted" : "available",
+      nodeFiltered: selectedNode !== "all",
+      keywordFiltered: keyword.trim() !== "",
+    }));
   };
 
   const loadMoreHistory = () => {
@@ -759,7 +789,7 @@ function LogsPageSession({
           setHistoryLogs([]);
           setHistoryCursor(null);
           setHistoryLoaded(false);
-          setRunVerified(false);
+          setVerifiedRun(null);
           setHistoryBlocked(true);
           setFullScreen(false);
         }
@@ -797,7 +827,7 @@ function LogsPageSession({
     setFullScreen(false);
     setHistoryLogs([]);
     setHistoryCursor(null);
-    setRunVerified(false);
+    setVerifiedRun(null);
     setHistoryLoaded(false);
     setHistoryBlocked(false);
     setHistoryFailure(null);
@@ -892,6 +922,7 @@ function LogsPageSession({
             errorCode={isTaskMode ? focusedTask?.errorCode : undefined}
             taskListReady={taskListReady}
             logActionsDisabled={logActionsDisabled}
+            diagnosticDisabled={diagnosticDisabled}
             onNodeChange={(value) => {
               if (!isTaskMode) return;
               setSelectedNode(value);
@@ -908,13 +939,16 @@ function LogsPageSession({
             }}
             onReset={resetFilters}
             onExport={exportAsText}
+            onDiagnostic={openDiagnostic}
             onFullscreen={() => {
               if (logActionsDisabled) return;
-              const opener = document.activeElement;
-              fullscreenOpenerRef.current = opener instanceof HTMLElement && opener !== document.body ? opener : null;
+              rememberDialogOpener();
               setFullScreen(true);
             }}
           />
+          {isTaskMode && selectedTask === "all" ? (
+            <p className="text-sm text-muted-foreground">{t("logs.diagnostic.selectTask")}</p>
+          ) : null}
           {isTaskMode && selectedTask !== "all" && tasksError ? (
             <InlineAlert tone="warning">{t("logs.taskListUnavailable")}</InlineAlert>
           ) : isTaskMode && selectedTask !== "all" && taskListReady && !selectedTaskInList ? (
@@ -989,21 +1023,12 @@ function LogsPageSession({
         filteredLogs={displayLogs}
         mode={isRunMode ? "run" : "task"}
         scopeLabel={runIdentityLabel}
-        onCloseAutoFocus={(event) => {
-          const opener = fullscreenOpenerRef.current;
-          fullscreenOpenerRef.current = null;
-          // Removed or disabled openers (scope change, denial, reload) keep the default behavior.
-          if (
-            !opener
-            || !opener.isConnected
-            || opener.matches(":disabled")
-            || opener.getAttribute("aria-disabled") === "true"
-          ) {
-            return;
-          }
-          event.preventDefault();
-          opener.focus();
-        }}
+        onCloseAutoFocus={restoreDialogOpener}
+      />
+      <LogsDiagnosticDialog
+        diagnostic={diagnostic}
+        scopeLabel={runIdentityLabel ?? (focusedTaskNumber ? t("logs.taskIdLabel", { id: focusedTaskNumber }) : undefined)}
+        onCloseAutoFocus={restoreDialogOpener}
       />
     </div>
   );

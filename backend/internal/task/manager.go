@@ -57,7 +57,7 @@ func isBackupTaskRunTrigger(triggerType string) bool {
 // lane: legacy Rclone also writes a mutable remote, but has no source-side
 // capture manifest.
 func isLegacyMutableTask(task model.Task) bool {
-	if strings.TrimSpace(task.RsyncSource) == "" || strings.TrimSpace(task.RsyncTarget) == "" {
+	if strings.TrimSpace(task.RsyncTarget) == "" || (strings.TrimSpace(task.RsyncSource) == "" && !databaseOnlyWriter(task)) {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(task.ExecutorType)) {
@@ -460,6 +460,9 @@ func validateTaskTargetOwnershipTx(tx *gorm.DB, taskEntity *model.Task) error {
 			persistedOwner.PolicyID = *persistedTask.PolicyID
 		}
 		existing = append(existing, persistedOwner)
+	}
+	if err := validateDatabaseWriter(tx, *taskEntity, owner); err != nil {
+		return err
 	}
 	if _, err := policy.ValidateTargetOwnership(owner.Target, owner, existing); err != nil {
 		return fmt.Errorf("任务目标路径冲突: %w", err)
@@ -3142,6 +3145,9 @@ func (m *Manager) TriggerRestore(taskID uint, targetPath string) (uint, error) {
 
 	// 确定恢复目标路径
 	restoreTo := strings.TrimSpace(targetPath)
+	if restoreTo == "" && databaseOnlyWriter(taskEntity) {
+		return 0, fmt.Errorf("仅数据库备份需要指定独立的文件交付目录，不会自动导入数据库")
+	}
 	if restoreTo == "" {
 		restoreTo = taskEntity.RsyncSource // 默认恢复到原始源路径
 	}
@@ -4250,6 +4256,12 @@ func (m *Manager) cleanupExpiredTaskRuns() {
 }
 
 func expiredTaskRunCleanupQuery(tx *gorm.DB, cutoff time.Time) *gorm.DB {
+	if tx.Migrator().HasTable(&model.DatabaseBackupRepair{}) || tx.Migrator().HasTable("schema_migrations") {
+		tx = tx.Where("NOT EXISTS (SELECT 1 FROM database_backup_repairs AS old_copy WHERE old_copy.run_id = task_runs.id)")
+		if tx.Migrator().HasTable(&model.DatabaseBackupArtifact{}) || tx.Migrator().HasTable("schema_migrations") {
+			tx = tx.Where("NOT EXISTS (SELECT 1 FROM database_backup_artifacts AS artifact WHERE artifact.run_id = task_runs.id)")
+		}
+	}
 	return tx.Model(&model.TaskRun{}).
 		Where("task_runs.created_at < ? AND task_runs.status NOT IN ?", cutoff, model.TaskRunActiveStatuses()).
 		Where("NOT EXISTS (SELECT 1 FROM task_run_effects AS effect WHERE effect.task_run_id = task_runs.id AND effect.status <> ?)", model.TaskRunEffectStatusSucceeded).

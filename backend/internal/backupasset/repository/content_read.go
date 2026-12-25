@@ -230,6 +230,13 @@ func (service *Service) openMutableContentSource(
 	if record.point.PhysicalAvailability != string(backupasset.PhysicalOnline) {
 		return nil, capabilityError(backupasset.CapabilityRepositoryOffline, "")
 	}
+	artifact, protected, err := service.protectedDatabaseBinding(ctx, record.repository.ID, record.point.ID)
+	if err != nil {
+		return nil, err
+	}
+	if protected {
+		return service.openProtectedContent(ctx, request, record, artifact, token)
+	}
 	runtime, err := service.loadRepositoryRuntime(ctx, record.repository.ID)
 	if err != nil {
 		return nil, err

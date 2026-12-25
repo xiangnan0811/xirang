@@ -139,16 +139,21 @@ type backupHealthResponse struct {
 		} `json:"stale_nodes"`
 		StaleNodeCount   int `json:"stale_node_count"`
 		DegradedPolicies []struct {
-			ID   uint   `json:"id"`
-			Name string `json:"name"`
+			ID                  uint       `json:"id"`
+			Name                string     `json:"name"`
+			ConsecutiveFailures int        `json:"consecutive_failures"`
+			LastFailedAt        *time.Time `json:"last_failed_at"`
 		} `json:"degraded_policies"`
 		DegradedCount int `json:"degraded_count"`
 		Trend         []struct {
-			Date    string `json:"date"`
-			Total   int    `json:"total"`
-			Success int    `json:"success"`
+			Date        string   `json:"date"`
+			Total       int      `json:"total"`
+			Success     int      `json:"success"`
+			Failed      int      `json:"failed"`
+			SuccessRate *float64 `json:"success_rate"`
 		} `json:"trend"`
-		Summary struct {
+		RecentRuns []backupHealthRecentRun `json:"recent_runs"`
+		Summary    struct {
 			TotalNodes    int64 `json:"total_nodes"`
 			TotalPolicies int64 `json:"total_policies"`
 			HealthyNodes  int64 `json:"healthy_nodes"`

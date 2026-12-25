@@ -51,6 +51,9 @@ type TaskRepository interface {
 	// LockTargetOwnership serializes all local target ownership decisions for
 	// the duration of the surrounding transaction, including absent targets.
 	LockTargetOwnership(ctx context.Context) error
+	ValidateProtectedTaskTarget(ctx context.Context, nodeID, taskID, policyID uint, target string) error
+	FindTaskPolicy(ctx context.Context, id uint) (*model.Policy, error)
+	ValidateGeneratedDatabasePolicy(ctx context.Context, policy model.Policy, nodeID uint) error
 	RunInTransaction(ctx context.Context, fn func(ctx context.Context, txRepo TaskRepository) error) error
 
 	// FindByIDsFields returns tasks matching the given IDs, selecting only the

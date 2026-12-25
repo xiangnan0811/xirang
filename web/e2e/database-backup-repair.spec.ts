@@ -1,0 +1,109 @@
+import { expect, test } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import zh from "../src/i18n/locales/zh";
+import { installWalkthroughEnvironment } from "./walkthrough/helpers";
+import { installWalkthroughMocks } from "./walkthrough/mock-handlers";
+import { standardTasks } from "./walkthrough/mock-fixtures";
+import { SCENARIOS } from "./walkthrough/scenarios.mjs";
+
+for (const width of [390, 1440]) {
+  test(`historical database backup, explicit confirmation and diagnostic report at ${width}`, async ({ page }, info) => {
+    const scenario = SCENARIOS.find((s) => s.path === "/app/tasks" && s.role === "admin" && s.language === "zh" && s.viewport.width === width && s.theme === (width === 390 ? "dark" : "light"));
+    if (!scenario) throw new Error("Missing task scenario");
+    await installWalkthroughEnvironment(page, scenario);
+    await installWalkthroughMocks(page, scenario);
+    const task = { ...standardTasks[0], name: "PostgreSQL", status: "failed", rsync_source: "/tmp/xirang-docker-pg-backup.sql", last_error: "legacy_fallback_blocked" };
+    const writes: string[] = [];
+    let ready = false;
+    await page.route(/\/api\/v1\/tasks(?:\/1\/(?:database-repair|runs))?(?:\?.*)?$/, async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      if (request.method() === "POST") {
+        writes.push(path);
+        expect(request.postDataJSON()).toEqual({ revision: "r1", resume_schedule: false });
+        ready = true;
+      }
+      const success = { id: 6, task_id: 1, trigger_type: "manual", status: "success", created_at: "2026-11-30T13:22:33Z" };
+      const failure = { id: 24, task_id: 1, trigger_type: "manual", status: "failed", legacy_reason: "rsync_export_requires_directory", created_at: "2026-12-24T12:00:00Z" };
+      const runs = new URL(request.url()).searchParams.get("status") === "success" ? [success] : [failure, success];
+      const data = path.endsWith("/database-repair") ? {
+        task_id: 1, revision: "r1", state: ready ? "ready" : "available", reason: ready ? "" : "legacy_export_source",
+        old_copy: { status: "present", run_id: 6, size: 90674951, location: "/backup/old", integrity: "unchecked" },
+        new_location: "/backup/new", can_repair: !ready, can_resume: !ready, affected_task_ids: [1],
+      } : path.endsWith("/runs") ? runs : [task];
+      await route.fulfill({ json: Array.isArray(data)
+        ? { code: 200, data, total: data.length, page: 1, page_size: 100 }
+        : { code: 200, data } });
+    });
+    await page.route("**/api/v1/tasks/1/trigger", (route) => { writes.push("trigger"); return route.abort(); });
+    await page.goto("/app/tasks");
+    await page.getByRole("button", { name: /处理备份问题.*PostgreSQL/ }).first().click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText("/backup/old", { exact: true })).toBeVisible();
+    await expect(dialog).toContainText(/最近一次执行.{0,20}失败\s*2026-12-24/);
+    await expect(dialog).toContainText(/最近一次成功.{0,20}成功\s*2026-11-30/);
+    expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await page.screenshot({ path: info.outputPath("repair.png") });
+    expect(writes).toEqual([]);
+    if (width === 1440) {
+      // Match the incident's size and the default gateway byte budget. The
+      // browser must save exactly two parts as a single original attachment.
+      const size = 90_674_951;
+      const ranges: string[] = [];
+      const digest = createHash("sha256");
+      const etag = `"${"e".repeat(64)}"`;
+      const url = `/api/v1/asset-content/${"d".repeat(32)}`;
+      await page.route("**/api/v1/tasks/1/database-repair/verify", (route) => route.fulfill({ json: { code: 200, data: {
+        task_id: 1, revision: "r1", state: "available", reason: "legacy_export_source", can_repair: true, can_resume: true,
+        affected_task_ids: [1], old_copy: { status: "present", size, run_id: 6, integrity: "passed", location: "/backup/old" },
+      } } }));
+      await page.route("**/api/v1/tasks/1/database-repair/artifact", (route) => route.fulfill({ json: { code: 200, data: { artifact_id: "a".repeat(32) } } }));
+      await page.route("**/api/v1/auth/step-up", (route) => route.fulfill({ json: { code: 200, data: {
+        proof: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", expires_at: new Date(Date.now() + 300_000).toISOString(), proof_ttl_seconds: 300,
+      } } }));
+      await page.route("**/api/v1/database-backup-artifacts/*/delivery-ticket", (route) => route.fulfill({ json: { code: 200, data: {
+        state: "ready", max_request_bytes: 67108864, max_cumulative_bytes: 536870912, max_requests: 256, filename: "database-backup.sql",
+        ticket: { schema_version: 1, action: "download", content_url: url, renderer: "attachment", profile: "original_v1",
+          content_type: "application/octet-stream", content_length: size, truncated: false, etag, last_modified: null,
+          range: "single", classification: "unknown", expires_at: new Date(Date.now() + 120_000).toISOString(),
+          idle_expires_at: new Date(Date.now() + 60_000).toISOString(), capability_reason: null, fallback_actions: [] },
+      } } }));
+      await page.route(`**${url}`, (route) => {
+        const range = route.request().headers().range;
+        ranges.push(range);
+        const [start, end] = range.slice(6).split("-").map(Number);
+        const body = Buffer.alloc(end - start + 1, ranges.length);
+        digest.update(body);
+        return route.fulfill({ status: 206, contentType: "application/octet-stream", body, headers: { etag,
+          "content-range": `bytes ${start}-${end}/${size}`, "content-length": String(body.length) } });
+      });
+      await dialog.getByRole("button", { name: zh.databaseRepair.oldCopy.verify }).click();
+      await dialog.getByRole("button", { name: zh.databaseRepair.oldCopy.download }).click();
+      await page.getByLabel(zh.stepUp.codeLabel).fill("123456");
+      const saved = page.waitForEvent("download");
+      await page.getByRole("button", { name: zh.stepUp.verify }).click();
+      const file = await saved;
+      expect(file.suggestedFilename()).toBe("database-backup.sql");
+      expect(ranges).toEqual(["bytes=0-67108863", "bytes=67108864-90674950"]);
+      expect(createHash("sha256").update(await readFile(await file.path())).digest("hex")).toBe(digest.digest("hex"));
+    }
+    const confirm = dialog.getByRole("button", { name: "准备新备份目录", exact: true });
+    await confirm.scrollIntoViewIfNeeded();
+    await expect(dialog.getByRole("checkbox", { name: zh.databaseRepair.plan.resume })).toBeInViewport();
+    await page.screenshot({ path: info.outputPath("schedule.png") });
+    await confirm.click();
+    await expect(dialog.getByText(/备份目录已准备好/)).toBeVisible();
+    expect(writes).toEqual(["/api/v1/tasks/1/database-repair"]);
+    await page.goto("/app/logs?task=1");
+    await page.getByRole("button", { name: "诊断报告" }).click();
+    const report = page.getByRole("textbox", { name: "诊断报告预览" });
+    await expect(report).toHaveValue(/息壤任务诊断报告/);
+    const text = await report.inputValue();
+    expect(text).not.toContain("/backup/old");
+    await page.screenshot({ path: info.outputPath("report.png") });
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "下载 TXT" }).click();
+    expect(await readFile(await (await download).path(), "utf8")).toBe(text);
+  });
+}

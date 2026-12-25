@@ -11,7 +11,7 @@ import { LoadingState } from "@/components/ui/loading-state";
 import { apiClient } from "@/lib/api/client";
 import { formatTaskDuration } from "@/lib/date-utils";
 import { getTaskStatusMeta } from "@/lib/status";
-import type { LogEvent, RestoreDrillStatus, TaskRunRecord } from "@/types/domain";
+import type { LogEvent, RestoreDrillStatus, TaskRunDiagnostic, TaskRunRecord } from "@/types/domain";
 import { BackupAssetsTaskContextLink } from "@/features/backup-assets/backup-assets-task-context-link";
 
 function getTriggerIcon(type: TaskRunRecord["triggerType"]) {
@@ -94,6 +94,39 @@ function RunPointEvidence({ token, pointId, runId, taskId }: { token: string; po
   return <p className={proof === false ? "text-sm text-warning" : "text-sm text-muted-foreground"}>
     {t(proof === undefined ? "backupAssets.pointFacts.unknown" : proof ? "backupAssets.pointFacts.stored" : "backupAssets.pointFacts.missing")}
   </p>;
+}
+
+/** Facts recorded by this run. A missing fact is shown as not recorded, never as a negative result. */
+function RunDiagnostic({ diagnostic }: { diagnostic: TaskRunDiagnostic }) {
+  const { t } = useTranslation();
+  const facts: [label: string, value: string | undefined][] = [
+    ["stageLabel", diagnostic.stage && `stage.${diagnostic.stage}`],
+    ["reasonLabel", diagnostic.reason && `reason.${diagnostic.reason}`],
+    ["writeLabel", diagnostic.writeStarted === undefined
+      ? undefined
+      : diagnostic.writeStarted ? "writeStarted" : "writeNotStarted"],
+    ["verifiedLabel", diagnostic.verified === undefined ? undefined : diagnostic.verified ? "verified" : "notVerified"],
+  ];
+  if (diagnostic.protectionReason) facts.push(["protectionLabel", `protection.${diagnostic.protectionReason}`]);
+  return (
+    <section className="rounded border border-border p-3">
+      <h4 className="text-sm font-medium">{t("databaseRepair.diagnostic.title")}</h4>
+      <dl className="mt-2 grid grid-cols-1 gap-x-4 gap-y-2 text-sm sm:grid-cols-2">
+        {facts.map(([label, value]) => (
+          <div key={label}>
+            <dt className="text-muted-foreground">{t(`databaseRepair.diagnostic.${label}`)}</dt>
+            <dd>{t(`databaseRepair.diagnostic.${value ?? "notRecorded"}`)}</dd>
+          </div>
+        ))}
+        {diagnostic.backupScope ? (
+          <div>
+            <dt className="text-muted-foreground">{t("databaseRepair.diagnostic.scopeLabel")}</dt>
+            <dd>{t(`databaseRepair.scope.${diagnostic.backupScope}`)}</dd>
+          </div>
+        ) : null}
+      </dl>
+    </section>
+  );
 }
 
 function TaskRunDetailContent({ run, token, onBack }: Props) {
@@ -278,6 +311,15 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
             <p className="mt-1 text-sm text-destructive/90 break-all">{redisBackupError(detailRun.lastError, t)}</p>
           </div>
         )}
+
+        {!detailRun.diagnostic && detailRun.legacyReason ? (
+          <p className="text-sm text-muted-foreground">
+            {t(`databaseRepair.diagnostic.legacy.${detailRun.legacyReason}`)}
+          </p>
+        ) : null}
+        {detailRun.diagnostic && ["failed", "canceled", "warning"].includes(detailRun.status) ? (
+          <RunDiagnostic diagnostic={detailRun.diagnostic} />
+        ) : null}
       </div>
 
       {drillEvidence ? (

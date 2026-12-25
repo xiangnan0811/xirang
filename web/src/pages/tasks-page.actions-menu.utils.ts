@@ -1,13 +1,31 @@
 import type { TaskRecord } from "@/types/domain";
+import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import { composedSetupPhase } from "@/components/task-create-dialog.composed.utils";
 import { isTaskActivelyRunning, taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
 
-export type TaskPrimaryActionKind = "stop" | "composed_setup" | "resume" | "retry" | "waiting_upstream" | "trigger";
+export type TaskPrimaryActionKind =
+  | "stop"
+  | "composed_setup"
+  | "repair_checking"
+  | "repair"
+  | "repair_reason"
+  | "resume"
+  | "retry"
+  | "waiting_upstream"
+  | "trigger";
 
-export function resolveTaskPrimaryAction(task: TaskRecord): TaskPrimaryActionKind {
+export function resolveTaskPrimaryAction(task: TaskRecord, repair?: DatabaseRepairLookup): TaskPrimaryActionKind {
   if (isTaskActivelyRunning(task)) return "stop";
   // Before activation neither resume nor trigger can run a composed task; the next step is setup.
   if (needsComposedSetup(task)) return "composed_setup";
+  // Running, retrying or resuming cannot fix a target the server says must be prepared first.
+  if (typeof repair === "object" && (repair.state === "available" || repair.state === "preparing")) return "repair";
+  if (task.enabled !== false && task.status === "failed") {
+    if (repair === "loading") return "repair_checking";
+    if (typeof repair === "object" && repair.state === "blocked") return "repair_reason";
+    // Protected backups stopped this write. Retrying repeats it, so the recorded reason comes first.
+    if (task.lastError?.includes("legacy_fallback_blocked")) return "repair_reason";
+  }
   if (task.enabled === false) return "resume";
   if (task.dependsOnTaskId) return "waiting_upstream";
   if (task.status === "failed") return "retry";

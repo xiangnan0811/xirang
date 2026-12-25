@@ -44,6 +44,9 @@ export const TasksTable = React.memo(function TasksTable({
   onManageRcloneVersioning,
   canManageComposedSetup,
   onSetupComposedSources,
+  databaseRepairs,
+  canManageDatabaseRepair,
+  onOpenDatabaseRepair,
   canWriteTasks,
   canTriggerTasks,
   selectedTaskSet,
@@ -354,6 +357,9 @@ export const TasksTable = React.memo(function TasksTable({
                       canManageRsyncVersioning={canManageRsyncVersioning}
                       canManageRcloneVersioning={canManageRcloneVersioning}
                       canManageComposedSetup={canManageComposedSetup}
+                      databaseRepair={databaseRepairs?.get(task.id)}
+                      canManageDatabaseRepair={canManageDatabaseRepair}
+                      onOpenDatabaseRepair={onOpenDatabaseRepair}
                       onOpenHistory={onViewHistory}
                       onTrigger={handleTrigger}
                       onCancel={handleCancel}

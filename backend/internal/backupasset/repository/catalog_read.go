@@ -466,6 +466,13 @@ func (service *Service) openMutableCatalogRead(
 	if kind != backupasset.ProviderRsync && kind != backupasset.ProviderRclone {
 		return nil, capabilityError(backupasset.CapabilityCatalogUnavailable, "")
 	}
+	artifact, protected, err := service.protectedDatabaseBinding(ctx, repository.ID, point.ID)
+	if err != nil {
+		return nil, err
+	}
+	if protected {
+		return service.openProtectedCatalog(ctx, artifact, point)
+	}
 	runtime, err := service.loadRepositoryRuntime(ctx, repository.ID)
 	if err != nil {
 		return nil, err

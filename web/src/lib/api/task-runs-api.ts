@@ -1,4 +1,11 @@
-import type { LogEvent, RestoreDrillEvidence, RestoreDrillStatus, TaskRunRecord, TaskStatus } from "@/types/domain";
+import type {
+  LogEvent,
+  RestoreDrillEvidence,
+  RestoreDrillStatus,
+  TaskRunDiagnostic,
+  TaskRunRecord,
+  TaskStatus,
+} from "@/types/domain";
 import { mapOpaqueBackupAssetId } from "./backup-assets-boundary";
 import { extractErrorCode, formatTime, request, type PaginatedEnvelope, unwrapPaginated } from "./core";
 import { finiteNumber, nullableFiniteNumber } from "./number-utils";
@@ -63,6 +70,8 @@ type TaskRunResponse = {
   drill_evidence?: RestoreDrillEvidenceResponse | null;
   composed_recovery_point_id?: unknown;
   rsync_recovery_point_id?: unknown;
+  diagnostic?: unknown;
+  legacy_reason?: unknown;
 };
 
 type TaskRunLogResponse = {
@@ -167,6 +176,69 @@ function mapDrillEvidence(row?: RestoreDrillEvidenceResponse | null): RestoreDri
   };
 }
 
+const DIAGNOSTIC_STAGES = ["preparation", "capture", "admission", "transfer", "verification", "completed"] as const;
+const DIAGNOSTIC_REASONS = [
+  "legacy_fallback_blocked",
+  "preparation_failed",
+  "capture_failed",
+  "admission_failed",
+  "transfer_failed",
+  "verification_failed",
+  "canceled",
+  "timeout",
+  "success",
+  "warning",
+] as const;
+const DIAGNOSTIC_PROTECTION_REASONS = [
+  "active_publication_lease",
+  "installation_managed_history",
+  "repository_managed_history",
+  "ambiguous_binding",
+  "binding_mismatch",
+  "managed_link",
+] as const;
+const DIAGNOSTIC_SCOPES = ["database_only", "database_and_files"] as const;
+const DIAGNOSTIC_SOURCE_TYPES = ["local", "ssh"] as const;
+const DIAGNOSTIC_TARGET_TYPES = ["local", "ssh", "rsync", "restic", "rclone"] as const;
+const DIAGNOSTIC_APP_PROFILES = [
+  "mysql",
+  "postgres",
+  "mongodb",
+  "redis",
+  "docker-mysql",
+  "docker-postgres",
+  "docker-mongodb",
+  "docker-redis",
+] as const;
+
+const LEGACY_REASONS = ["legacy_fallback_blocked", "rsync_export_requires_directory"] as const;
+
+function knownValue<T extends string>(allowed: readonly T[], raw: unknown): T | undefined {
+  return allowed.find((value) => value === raw);
+}
+
+/** Unknown or missing facts stay absent, so the UI reports them as not recorded. */
+function mapDiagnostic(raw: unknown): TaskRunDiagnostic | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const source = raw as Record<string, unknown>;
+  const reason = knownValue(DIAGNOSTIC_REASONS, source.reason);
+  const diagnostic: TaskRunDiagnostic = {
+    stage: knownValue(DIAGNOSTIC_STAGES, source.stage),
+    reason,
+    // A protection reason only qualifies a blocked legacy write; alone it proves nothing.
+    protectionReason: reason === "legacy_fallback_blocked"
+      ? knownValue(DIAGNOSTIC_PROTECTION_REASONS, source.protection_reason)
+      : undefined,
+    backupScope: knownValue(DIAGNOSTIC_SCOPES, source.backup_scope),
+    sourceType: knownValue(DIAGNOSTIC_SOURCE_TYPES, source.source_type),
+    targetType: knownValue(DIAGNOSTIC_TARGET_TYPES, source.target_type),
+    appProfile: knownValue(DIAGNOSTIC_APP_PROFILES, source.app_profile),
+    writeStarted: typeof source.write_started === "boolean" ? source.write_started : undefined,
+    verified: typeof source.verified === "boolean" ? source.verified : undefined,
+  };
+  return Object.values(diagnostic).some((value) => value !== undefined) ? diagnostic : undefined;
+}
+
 function mapLogLevel(raw?: string): LogEvent["level"] {
   if (raw === "error") return "error";
   if (raw === "warn" || raw === "warning") return "warn";
@@ -176,6 +248,9 @@ function mapLogLevel(raw?: string): LogEvent["level"] {
 function mapTaskRun(row: TaskRunResponse): TaskRunRecord {
   const composedRecoveryPointId = mapOpaqueBackupAssetId(row.composed_recovery_point_id);
   const rsyncRecoveryPointId = mapOpaqueBackupAssetId(row.rsync_recovery_point_id);
+  const diagnostic = mapDiagnostic(row.diagnostic);
+  // A recorded snapshot always wins over a cause recognised from the old error text.
+  const legacyReason = diagnostic ? undefined : knownValue(LEGACY_REASONS, row.legacy_reason);
   return {
     id: finiteNumber(row.id),
     taskId: finiteNumber(row.task_id),
@@ -192,6 +267,8 @@ function mapTaskRun(row: TaskRunResponse): TaskRunRecord {
     drillEvidence: mapDrillEvidence(row.drill_evidence),
     ...(composedRecoveryPointId === null ? {} : { composedRecoveryPointId }),
     ...(rsyncRecoveryPointId === null ? {} : { rsyncRecoveryPointId }),
+    ...(diagnostic === undefined ? {} : { diagnostic }),
+    ...(legacyReason === undefined ? {} : { legacyReason }),
   };
 }
 

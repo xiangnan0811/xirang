@@ -28,6 +28,7 @@ const { authRef, policyRequests, apiClientMock, refreshNodesMock, setGlobalSearc
     getPolicies: vi.fn((token: string, options?: { signal?: AbortSignal }) => new Promise<PolicyRecord[]>((resolve, reject) => {
       policyRequests.push({ token, signal: options?.signal, resolve, reject });
     })),
+    updatePolicy: vi.fn(),
   },
   refreshNodesMock: vi.fn().mockResolvedValue(undefined),
   setGlobalSearchMock: vi.fn(),
@@ -292,6 +293,38 @@ describe("usePoliciesDomain identity readiness", () => {
     expect(result.current.policiesError).toBeNull();
     await flushDomain();
     expect(result.current.policies.map((policy) => policy.name)).toEqual(["账户A策略"]);
+  });
+});
+
+describe("usePoliciesDomain backup scope", () => {
+  beforeEach(() => {
+    policyRequests.splice(0);
+    apiClientMock.updatePolicy.mockReset();
+  });
+
+  it("启停策略时保留明确的备份范围，未指定的历史策略省略该字段", async () => {
+    const databaseOnly: PolicyRecord = {
+      ...createPolicy(1, "仅数据库"),
+      sourcePath: "",
+      appProfile: "mysql",
+      appCredentialId: 4,
+      backupScope: "database_only",
+    };
+    const legacy: PolicyRecord = { ...createPolicy(2, "历史"), appProfile: "mysql", appCredentialId: 4, backupScope: "" };
+    apiClientMock.updatePolicy.mockImplementation(async (_token: string, id: number) => (id === 1 ? databaseOnly : legacy));
+    const { result } = renderHook(useDomainHarness, { initialProps: { token: "token-a" } });
+    await act(async () => {
+      const refresh = result.current.refreshPolicies();
+      requestFor("token-a").resolve([databaseOnly, legacy]);
+      await refresh;
+    });
+
+    await act(async () => { await result.current.togglePolicy(1); });
+    await act(async () => { await result.current.togglePolicy(2); });
+
+    const inputs = apiClientMock.updatePolicy.mock.calls.map((call) => call[2]);
+    expect(inputs[0]).toMatchObject({ backupScope: "database_only", sourcePath: "", enabled: false });
+    expect(inputs[1].backupScope).toBeUndefined();
   });
 });
 

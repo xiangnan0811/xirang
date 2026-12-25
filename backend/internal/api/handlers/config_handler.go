@@ -69,6 +69,8 @@ type configImportTaskCandidate struct {
 	managedRsync            bool
 	managedRclone           bool
 	managedComposed         bool
+	generatedDatabaseOnly   bool
+	databasePolicy          model.Policy
 	hasExplicitEnabled      bool
 	requestedEnabled        bool
 	previousCronSpec        string
@@ -88,17 +90,18 @@ const (
 	configImportEntityTasks          = "tasks"
 	configImportEntitySystemSettings = "system_settings"
 
-	configImportWarningInvalidInput        = "invalid_input"
-	configImportWarningInvalidScope        = "invalid_scope"
-	configImportWarningUnresolvedNodeScope = "unresolved_node_scope"
-	configImportWarningInvalidPrivateKey   = "invalid_private_key"
-	configImportWarningMissingPrivateKey   = "missing_private_key"
-	configImportWarningMissingPassword     = "missing_password"
-	configImportWarningMissingInlineKey    = "missing_inline_private_key"
-	configImportWarningUnresolvedSSHKey    = "unresolved_ssh_key"
-	configImportWarningDuplicateName       = "duplicate_name"
-	configImportWarningInvalidReference    = "invalid_reference"
-	configImportWarningReferenceConflict   = "reference_conflict"
+	configImportWarningInvalidInput             = "invalid_input"
+	configImportWarningInvalidScope             = "invalid_scope"
+	configImportWarningBackupScopeChangeBlocked = "backup_scope_change_blocked"
+	configImportWarningUnresolvedNodeScope      = "unresolved_node_scope"
+	configImportWarningInvalidPrivateKey        = "invalid_private_key"
+	configImportWarningMissingPrivateKey        = "missing_private_key"
+	configImportWarningMissingPassword          = "missing_password"
+	configImportWarningMissingInlineKey         = "missing_inline_private_key"
+	configImportWarningUnresolvedSSHKey         = "unresolved_ssh_key"
+	configImportWarningDuplicateName            = "duplicate_name"
+	configImportWarningInvalidReference         = "invalid_reference"
+	configImportWarningReferenceConflict        = "reference_conflict"
 )
 
 // configImportWarning is the intentionally small, stable public warning
@@ -452,6 +455,7 @@ func (h *ConfigHandler) buildConfigExportSnapshot(tx *gorm.DB, includeSecrets bo
 			"name":                  p.Name,
 			"description":           p.Description,
 			"source_path":           p.SourcePath,
+			"backup_scope":          p.BackupScope,
 			"target_path":           p.TargetPath,
 			"cron_spec":             p.CronSpec,
 			"exclude_rules":         p.ExcludeRules,
@@ -809,9 +813,17 @@ func applyImportedPolicyFields(target *model.Policy, data map[string]interface{}
 	if target == nil {
 		return fmt.Errorf("import policy target is required")
 	}
+	for _, key := range []string{"source_path", "backup_scope"} {
+		if raw, exists := data[key]; exists {
+			if _, ok := raw.(string); !ok {
+				return fmt.Errorf("%s must be a string", key)
+			}
+		}
+	}
 	for key, dst := range map[string]*string{
 		"description":        &target.Description,
 		"source_path":        &target.SourcePath,
+		"backup_scope":       &target.BackupScope,
 		"target_path":        &target.TargetPath,
 		"exclude_rules":      &target.ExcludeRules,
 		"bandwidth_schedule": &target.BandwidthSchedule,

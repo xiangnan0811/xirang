@@ -242,6 +242,26 @@ func (r *TaskRepository) LockIDsForUpdate(ctx context.Context, ids []uint) error
 	return LockTaskIDsForUpdate(r.db.WithContext(ctx), ids)
 }
 
+func (r *TaskRepository) ValidateProtectedTaskTarget(ctx context.Context, nodeID, taskID, policyID uint, target string) error {
+	return policy.ValidateProtectedTargets(r.db.WithContext(ctx), []policy.TargetOwner{{NodeID: nodeID, TaskID: taskID, PolicyID: policyID, Target: target}})
+}
+
+func (r *TaskRepository) ValidateGeneratedDatabasePolicy(ctx context.Context, p model.Policy, nodeID uint) error {
+	if err := policy.ValidateBackupScopeCredential(r.db.WithContext(ctx), p); err != nil {
+		return err
+	}
+	var link model.PolicyNode
+	return r.db.WithContext(ctx).Where("policy_id = ? AND node_id = ?", p.ID, nodeID).First(&link).Error
+}
+
+func (r *TaskRepository) FindTaskPolicy(ctx context.Context, id uint) (*model.Policy, error) {
+	var p model.Policy
+	if err := r.db.WithContext(ctx).First(&p, id).Error; err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
 func (r *TaskRepository) LockTargetOwnership(ctx context.Context) error {
 	if r == nil || r.db == nil {
 		return apperr.WrapDBError(gorm.ErrInvalidDB)

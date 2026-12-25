@@ -2,6 +2,7 @@ import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Cloud,
+  DatabaseBackup,
   FolderOpen,
   FolderSearch,
   GitBranch,
@@ -27,6 +28,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { backupAssetsRecoveryPointHref } from "@/features/backup-assets/backup-assets-route-state";
+import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import { cn } from "@/lib/utils";
 import {
   canManageTaskRcloneVersioning,
@@ -50,6 +52,10 @@ export type TaskActionsMenuProps = {
   canManageRsyncVersioning: boolean;
   canManageRcloneVersioning: boolean;
   canManageComposedSetup?: boolean;
+  /** Server answer about this task's database backup target; absent when it was not asked. */
+  databaseRepair?: DatabaseRepairLookup;
+  canManageDatabaseRepair?: boolean;
+  onOpenDatabaseRepair?: (task: TaskRecord, opener?: EventTarget | null) => void;
   onOpenHistory: (task: TaskRecord, opener?: EventTarget | null) => void;
   onTrigger: (taskId: number) => Promise<void>;
   onCancel: (taskId: number) => Promise<void>;
@@ -75,6 +81,9 @@ export function TaskActionsMenu({
   canManageRsyncVersioning,
   canManageRcloneVersioning,
   canManageComposedSetup = false,
+  databaseRepair,
+  canManageDatabaseRepair = false,
+  onOpenDatabaseRepair,
   onOpenHistory,
   onTrigger,
   onCancel,
@@ -95,7 +104,7 @@ export function TaskActionsMenu({
   const isPending = Boolean(pendingAction);
   const iconButtonClass = "size-8 text-muted-foreground hover:bg-accent hover:text-foreground";
 
-  const primaryAction = resolveTaskPrimaryAction(task);
+  const primaryAction = resolveTaskPrimaryAction(task, onOpenDatabaseRepair ? databaseRepair : undefined);
   const showPrimaryAction = canWriteTasks || canTriggerTasks;
   const previewConnect = taskPreviewConnectEligibility(task, canConnectTaskPreview);
   const browsablePreview = hasBrowsableRsyncPreview(task);
@@ -103,7 +112,12 @@ export function TaskActionsMenu({
   const showRsyncVersioning = canManageTaskRsyncVersioning(task, canManageRsyncVersioning);
   const showRcloneVersioning = canManageTaskRcloneVersioning(task, canManageRcloneVersioning);
   const showComposedSetup = Boolean(onSetupComposedSources) && canSetupComposedSources(task, canManageComposedSetup);
-  const showOverflow = hasTaskOverflowActions({
+  const showRepairDetails = Boolean(onOpenDatabaseRepair)
+    && typeof databaseRepair === "object"
+    && databaseRepair.state !== "not_applicable"
+    && primaryAction !== "repair"
+    && primaryAction !== "repair_reason";
+  const showOverflow = showRepairDetails || hasTaskOverflowActions({
     task,
     canWriteTasks,
     canConnectTaskPreview,
@@ -113,6 +127,24 @@ export function TaskActionsMenu({
   });
 
   const renderPrimaryButton = () => {
+    // Reading the diagnosis needs no write permission, so this precedes the write gate.
+    if (primaryAction === "repair" || primaryAction === "repair_reason") {
+      const label = primaryAction === "repair" && canManageDatabaseRepair
+        ? t(task.status === "failed" ? "databaseRepair.action.repair" : "databaseRepair.action.prepare")
+        : t("databaseRepair.action.reason");
+      return (
+        <Button
+          type="button"
+          size="sm"
+          disabled={isPending}
+          aria-label={t("databaseRepair.action.ariaLabel", { action: label, name: taskName })}
+          onClick={(event) => onOpenDatabaseRepair?.(task, event.currentTarget)}
+        >
+          <DatabaseBackup className="mr-1 size-3.5" aria-hidden />
+          {label}
+        </Button>
+      );
+    }
     if (!showPrimaryAction) return null;
 
     switch (primaryAction) {
@@ -129,6 +161,13 @@ export function TaskActionsMenu({
           >
             <Layers className="mr-1 size-3.5" aria-hidden />
             {t("composedSources.setup.primaryAction")}
+          </Button>
+        );
+      case "repair_checking":
+        return (
+          <Button type="button" size="sm" variant="outline" disabled>
+            <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden />
+            {t("databaseRepair.action.checking")}
           </Button>
         );
       case "stop":
@@ -240,7 +279,7 @@ export function TaskActionsMenu({
 
       <div className="flex items-center gap-1">
         {renderPrimaryButton()}
-        {primaryAction === "retry" && canTriggerTasks ? (
+        {(primaryAction === "retry" || primaryAction === "repair_reason") && canTriggerTasks ? (
           <Button type="button" size="sm" variant="outline" disabled={isPending} onClick={() => void onTrigger(task.id)}>
             {pendingAction === "trigger" ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden /> : <Play className="mr-1 size-3.5" aria-hidden />}
             {t("tasks.trigger")}
@@ -266,6 +305,15 @@ export function TaskActionsMenu({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-56">
+              {showRepairDetails ? (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  onClick={() => onOpenDatabaseRepair?.(task, triggerRef.current)}
+                >
+                  <DatabaseBackup className="mr-2 size-4" aria-hidden />
+                  {t("databaseRepair.action.details")}
+                </DropdownMenuItem>
+              ) : null}
               {composedBrowsePointId ? (
                 <DropdownMenuItem asChild>
                   <Link to={backupAssetsRecoveryPointHref(task.id, composedBrowsePointId)}>

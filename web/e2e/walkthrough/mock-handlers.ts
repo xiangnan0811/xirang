@@ -231,6 +231,13 @@ async function replyFor(
     const taskId = Number(taskRunsMatch[1]);
     return paginated(url, taskRuns.filter((run) => run.task_id === taskId));
   }
+  const databaseRepair = method === "GET" ? /^\/tasks\/(\d+)\/database-repair$/.exec(apiPath) : null;
+  if (databaseRepair) {
+    return ok({
+      task_id: Number(databaseRepair[1]), revision: "walkthrough", state: "not_applicable", reason: "",
+      backup_scope: "", source_type: "", target_type: "", can_repair: false, can_resume: false,
+    });
+  }
   const taskLogs = method === "GET" ? /^\/tasks\/(\d+)\/logs$/.exec(apiPath) : null;
   if (taskLogs) return ok([]);
   const taskItem = method === "GET" ? /^\/tasks\/(\d+)$/.exec(apiPath) : null;

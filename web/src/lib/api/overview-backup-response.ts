@@ -4,20 +4,36 @@ import type {
   BackupConfidenceSeverity,
   BackupConfidenceStatus,
   BackupHealthData,
+  BackupHealthRecentRun,
   HealthTrendPoint,
   StaleNode,
   StorageUsageData,
+  TaskStatus,
 } from "@/types/domain";
-import { finiteNumber, positiveNumberOrUndefined } from "./number-utils";
+import { finiteNumber, nullableFiniteNumber, positiveNumberOrUndefined } from "./number-utils";
 
 export type BackupHealthRaw = {
   generated_at?: string;
   stale_threshold_hours?: number;
   latest_verified_backup_at?: string | null;
   stale_nodes?: { id: number; name: string; last_backup_at: string | null }[];
-  degraded_policies?: { id: number; name: string; consecutive_failures?: number; last_failed_at?: string }[];
-  trend?: { date: string; total: number; success: number }[];
+  degraded_policies?: { id: number; name: string; consecutive_failures: number; last_failed_at: string | null }[];
+  trend?: { date: string; total: number; success: number; failed: number; success_rate: number | null }[];
+  recent_runs?: BackupHealthRecentRunRaw[];
   summary?: { total_nodes: number; total_policies: number; healthy_nodes: number };
+};
+
+type BackupHealthRecentRunRaw = {
+  id: number;
+  task_id: number;
+  task_name: string;
+  node_id: number;
+  node_name: string;
+  status: string;
+  trigger_type: string;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
 };
 
 export type StorageUsageRaw = {
@@ -62,6 +78,42 @@ type BackupConfidenceItemRaw = {
   targets?: { node_id?: number | string; node_name?: string; last_backup_at?: string | null }[];
 };
 
+const RUN_STATUSES: readonly TaskStatus[] = [
+  "running",
+  "pending",
+  "failed",
+  "success",
+  "retrying",
+  "canceled",
+  "warning",
+  "skipped",
+];
+const RUN_TRIGGERS: readonly NonNullable<BackupHealthRecentRun["triggerType"]>[] = [
+  "manual",
+  "cron",
+  "retry",
+  "restore",
+  "chain",
+  "migration",
+  "drill",
+  "auto",
+];
+
+function mapRecentRun(raw: BackupHealthRecentRunRaw): BackupHealthRecentRun {
+  return {
+    id: finiteNumber(raw.id),
+    taskId: finiteNumber(raw.task_id),
+    taskName: String(raw.task_name || ""),
+    nodeId: finiteNumber(raw.node_id),
+    nodeName: String(raw.node_name || ""),
+    status: RUN_STATUSES.find((status) => status === raw.status) ?? "pending",
+    triggerType: RUN_TRIGGERS.find((trigger) => trigger === raw.trigger_type) ?? null,
+    startedAt: raw.started_at || null,
+    finishedAt: raw.finished_at || null,
+    durationMs: nullableFiniteNumber(raw.duration_ms),
+  };
+}
+
 export function mapBackupHealth(raw: BackupHealthRaw | null | undefined): BackupHealthData {
   const staleNodes = Array.isArray(raw?.stale_nodes)
     ? raw.stale_nodes.map((n) => {
@@ -80,18 +132,22 @@ export function mapBackupHealth(raw: BackupHealthRaw | null | undefined): Backup
     ? raw.degraded_policies.map((p) => ({
         policyId: Number(p.id || 0),
         policyName: String(p.name || ""),
-        consecutiveFailures: Number(p.consecutive_failures ?? 0),
-        lastFailedAt: String(p.last_failed_at || ""),
+        consecutiveFailures: finiteNumber(p.consecutive_failures),
+        lastFailedAt: p.last_failed_at || null,
       }))
     : [];
 
   const healthTrend = Array.isArray(raw?.trend)
-    ? raw.trend.map((t) => ({
-        date: String(t.date || ""),
-        total: Number(t.total || 0),
-        success: Number(t.success || 0),
-        rate: t.total > 0 ? Math.round((t.success / t.total) * 1000) / 10 : 0,
-      }))
+    ? raw.trend.map((t) => {
+        const rate = nullableFiniteNumber(t.success_rate);
+        return {
+          date: String(t.date || ""),
+          total: finiteNumber(t.total),
+          success: finiteNumber(t.success),
+          failed: finiteNumber(t.failed),
+          rate: rate === null ? null : Math.round(rate * 10) / 10,
+        };
+      })
     : [];
 
   const totalNodes = Number(raw?.summary?.total_nodes || 0);
@@ -117,6 +173,7 @@ export function mapBackupHealth(raw: BackupHealthRaw | null | undefined): Backup
     staleNodes,
     degradedPolicies,
     healthTrend,
+    recentRuns: Array.isArray(raw?.recent_runs) ? raw.recent_runs.map(mapRecentRun) : [],
     summary: {
       totalNodes,
       neverBackedUp,

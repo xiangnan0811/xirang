@@ -369,6 +369,10 @@ export interface PolicyRecord {
   escalationPolicyId?: number | null;
   appProfile?: string;
   appCredentialId?: number | null;
+  /** Empty: a files-only policy, or a database policy saved before scopes existed. */
+  backupScope?: DatabaseBackupScope | "";
+  /** The source is the single file an old built-in export wrote; only task repair may change it. */
+  legacyExportSource?: boolean;
 
   // Retention & SLA
   retentionDays?: number;
@@ -411,6 +415,8 @@ export interface NewPolicyInput {
   escalationPolicyId?: number | null;
   appProfile?: string;
   appCredentialId?: number | null;
+  /** `undefined` keeps the stored scope; an empty string clears it. */
+  backupScope?: DatabaseBackupScope | "";
 
   // Retention & SLA
   retentionDays?: number;
@@ -757,6 +763,82 @@ export interface RestoreDrillEvidence {
   updatedAt?: string;
 }
 
+/** Facts recorded while the run executed. Absent fields were not recorded; never infer them. */
+export interface TaskRunDiagnostic {
+  stage?: "preparation" | "capture" | "admission" | "transfer" | "verification" | "completed";
+  reason?:
+    | "legacy_fallback_blocked"
+    | "preparation_failed"
+    | "capture_failed"
+    | "admission_failed"
+    | "transfer_failed"
+    | "verification_failed"
+    | "canceled"
+    | "timeout"
+    | "success"
+    | "warning";
+  protectionReason?:
+    | "active_publication_lease"
+    | "installation_managed_history"
+    | "repository_managed_history"
+    | "ambiguous_binding"
+    | "binding_mismatch"
+    | "managed_link";
+  backupScope?: DatabaseBackupScope;
+  sourceType?: "local" | "ssh";
+  targetType?: "local" | "ssh" | "rsync" | "restic" | "rclone";
+  appProfile?: string;
+  writeStarted?: boolean;
+  verified?: boolean;
+}
+
+/**
+ * Cause the server recognised in the stored error of a run that predates diagnostics.
+ * It says nothing about the protection reason, write progress or verification of that run.
+ */
+export type TaskRunLegacyReason = "legacy_fallback_blocked" | "rsync_export_requires_directory";
+
+export type DatabaseBackupScope = "database_only" | "database_and_files";
+export type DatabaseRepairState = "not_applicable" | "available" | "blocked" | "preparing" | "ready";
+export type DatabaseRepairReason =
+  | ""
+  | "legacy_export_source"
+  | "manual_review"
+  | "unlinked_target"
+  | "busy"
+  | "binding_required"
+  | "invalid_target"
+  | "evidence_missing"
+  | "target_conflict"
+  | "config_changed";
+export type DatabaseRepairOldCopyStatus = "present" | "missing" | "unavailable" | "changed" | "unchecked";
+export type DatabaseRepairOldCopyIntegrity = "unchecked" | "passed" | "failed";
+
+/** Backup file written before the repair. It is preserved and never linked to a browsable version. */
+export interface DatabaseRepairOldCopy {
+  status: DatabaseRepairOldCopyStatus;
+  size: number;
+  runId?: number;
+  location?: string;
+  checkedAt?: string;
+  integrity: DatabaseRepairOldCopyIntegrity;
+}
+
+export interface DatabaseRepairPreview {
+  taskId: number;
+  /** Opaque compare-and-set token for the previewed configuration. */
+  revision: string;
+  /** `ready` means the new target is prepared, not that a backup has succeeded. */
+  state: DatabaseRepairState;
+  reason: DatabaseRepairReason;
+  backupScope?: DatabaseBackupScope;
+  oldCopy?: DatabaseRepairOldCopy;
+  affectedTaskIds: number[];
+  newLocation?: string;
+  canRepair: boolean;
+  canResume: boolean;
+}
+
 export interface TaskRunRecord {
   id: number;
   taskId: number;
@@ -776,6 +858,8 @@ export interface TaskRunRecord {
   drillEvidence?: RestoreDrillEvidence | null;
   composedRecoveryPointId?: string;
   rsyncRecoveryPointId?: string;
+  diagnostic?: TaskRunDiagnostic;
+  legacyReason?: TaskRunLegacyReason;
 }
 
 export interface LogEvent {
@@ -1110,18 +1194,38 @@ export interface StaleNode {
   hoursSince: number;
 }
 
+/** Enabled policy whose latest backup runs failed at least three times in a row. */
 export interface DegradedPolicy {
   policyId: number;
   policyName: string;
   consecutiveFailures: number;
-  lastFailedAt: string;
+  lastFailedAt: string | null;
 }
 
 export interface HealthTrendPoint {
   date: string;
+  /** Backup runs of any outcome. */
   total: number;
+  /** Runs with a verified backup completion; a successful run without one is not counted. */
   success: number;
-  rate: number;
+  failed: number;
+  /** Percentage 0..100; null when the day has no runs. */
+  rate: number | null;
+}
+
+export interface BackupHealthRecentRun {
+  id: number;
+  taskId: number;
+  taskName: string;
+  nodeId: number;
+  nodeName: string;
+  status: TaskStatus;
+  /** `auto` is an automation rule; null when the server reports an unknown trigger. */
+  triggerType: TaskRunTriggerType | "auto" | null;
+  startedAt: string | null;
+  /** Null until the run finishes, as is `durationMs`. */
+  finishedAt: string | null;
+  durationMs: number | null;
 }
 
 export interface BackupHealthData {
@@ -1131,6 +1235,8 @@ export interface BackupHealthData {
   staleNodes: StaleNode[];
   degradedPolicies: DegradedPolicy[];
   healthTrend: HealthTrendPoint[];
+  /** Latest backup runs, newest first, at most eight. */
+  recentRuns: BackupHealthRecentRun[];
   summary: {
     totalNodes: number;
     neverBackedUp: number;
@@ -2601,6 +2707,7 @@ export type ConfigImportEntity = "nodes" | "ssh_keys" | "policies" | "tasks" | "
 export type ConfigImportWarningCode =
   | "invalid_input"
   | "invalid_scope"
+  | "backup_scope_change_blocked"
   | "unresolved_node_scope"
   | "invalid_private_key"
   | "missing_private_key"

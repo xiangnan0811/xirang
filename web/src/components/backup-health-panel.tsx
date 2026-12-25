@@ -19,8 +19,10 @@ import {
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import { StatCardsSection } from "@/components/ui/stat-cards-section";
+import { BackupHealthRecentRuns } from "@/components/backup-health-panel.recent-runs";
 import { useAuth } from "@/context/auth-context.hooks";
 import { apiClient } from "@/lib/api/client";
+import { formatTime } from "@/lib/date-utils";
 import { getErrorMessage } from "@/lib/utils";
 import type { BackupHealthData } from "@/types/domain";
 
@@ -116,8 +118,10 @@ function BackupHealthPanelContent() {
     );
   }
 
-  const { summary, staleNodes, degradedPolicies, healthTrend } = data;
+  const { summary, staleNodes, degradedPolicies, healthTrend, recentRuns } = data;
   const policyTotal = summary.policiesHealthy + summary.policiesDegraded;
+  const staleHours = data.staleThresholdHours ?? 48;
+  const hasTrendRuns = healthTrend.some((point) => point.total > 0);
 
   const problems = [
     ...staleNodes.map((n) => ({
@@ -131,7 +135,10 @@ function BackupHealthPanelContent() {
     ...degradedPolicies.map((p) => ({
       key: `policy-${p.policyId}`,
       label: p.policyName,
-      detail: t("backupHealth.consecutiveFailures", { count: p.consecutiveFailures }),
+      detail: [
+        t("backupHealth.consecutiveFailures", { count: p.consecutiveFailures }),
+        p.lastFailedAt ? t("backupHealth.lastFailedAt", { time: formatTime(p.lastFailedAt) }) : null,
+      ].filter(Boolean).join(" · "),
       severity: "critical" as const,
     })),
   ];
@@ -148,7 +155,7 @@ function BackupHealthPanelContent() {
             tone: summary.neverBackedUp > 0 ? "destructive" : "success",
           },
           {
-            title: t("backupHealth.stale48h"),
+            title: t("backupHealth.staleOverHours", { hours: staleHours }),
             value: summary.stale48h,
             icon: <History className="size-4" aria-hidden />,
             tone: summary.stale48h > 0 ? "warning" : "success",
@@ -190,63 +197,118 @@ function BackupHealthPanelContent() {
                 {t("backupHealth.trend7d")}
               </span>
             }
+            description={t("backupHealth.trendNote")}
           />
           <DataSurfaceContent className="min-h-[220px] p-4 pt-2">
-            <div className="h-[220px] w-full" role="img" aria-label={t("backupHealth.trendAriaLabel")}>
-              {healthTrend.length > 0 ? (
-                <ResponsiveContainer width="100%" height="100%">
-                  <ComposedChart data={healthTrend} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="4 4" stroke="hsl(var(--border))" strokeOpacity={0.4} vertical={false} />
-                    <XAxis
-                      dataKey="date"
-                      tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))", opacity: 0.8 }}
-                      stroke="transparent"
-                      tickLine={false}
-                      minTickGap={20}
-                      dy={5}
-                    />
-                    <YAxis
-                      tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))", opacity: 0.8 }}
-                      stroke="transparent"
-                      tickLine={false}
-                      axisLine={false}
-                    />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: "hsl(var(--card))",
-                        border: "1px solid hsl(var(--border))",
-                        fontSize: 12,
-                        borderRadius: 8,
-                        boxShadow: "var(--shadow-md)",
-                      }}
-                      labelStyle={{ color: "hsl(var(--muted-foreground))", fontWeight: 600, marginBottom: 4 }}
-                    />
-                    <Bar dataKey="total" name={t("backupHealth.totalRuns")} fill="hsl(var(--chart-egress))" opacity={0.3} maxBarSize={32} radius={[4, 4, 0, 0]} isAnimationActive={false} />
-                    <Area
-                      type="monotone"
-                      dataKey="rate"
-                      name={t("backupHealth.successRatePercent")}
-                      stroke="hsl(var(--chart-ingress))"
-                      strokeWidth={3}
-                      fill={`url(#${gradientId})`}
-                      dot={{ fill: "hsl(var(--chart-ingress))", r: 4, strokeWidth: 0, opacity: 0.8 }}
-                      activeDot={{ r: 6, strokeWidth: 0 }}
-                      isAnimationActive={false}
-                    />
-                    <defs>
-                      <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="hsl(var(--chart-ingress))" stopOpacity={0.2} />
-                        <stop offset="95%" stopColor="hsl(var(--chart-ingress))" stopOpacity={0} />
-                      </linearGradient>
-                    </defs>
-                  </ComposedChart>
-                </ResponsiveContainer>
-              ) : (
-                <div className="flex h-full w-full items-center justify-center text-sm text-muted-foreground">
-                  {t("common.noData")}
+            {hasTrendRuns ? (
+              <div className="relative">
+                <div className="h-[220px] w-full" role="img" aria-label={t("backupHealth.trendAriaLabel")}>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <ComposedChart data={healthTrend} margin={{ top: 10, right: -10, left: -20, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="4 4" stroke="hsl(var(--border))" strokeOpacity={0.4} vertical={false} />
+                      <XAxis
+                        dataKey="date"
+                        tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))", opacity: 0.8 }}
+                        stroke="transparent"
+                        tickLine={false}
+                        minTickGap={20}
+                        dy={5}
+                      />
+                      <YAxis
+                        yAxisId="runs"
+                        allowDecimals={false}
+                        tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))", opacity: 0.8 }}
+                        stroke="transparent"
+                        tickLine={false}
+                        axisLine={false}
+                      />
+                      <YAxis
+                        yAxisId="rate"
+                        orientation="right"
+                        domain={[0, 100]}
+                        tickFormatter={(value: number) => `${value}%`}
+                        tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))", opacity: 0.8 }}
+                        stroke="transparent"
+                        tickLine={false}
+                        axisLine={false}
+                      />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: "hsl(var(--card))",
+                          border: "1px solid hsl(var(--border))",
+                          fontSize: 12,
+                          borderRadius: 8,
+                          boxShadow: "var(--shadow-md)",
+                        }}
+                        labelStyle={{ color: "hsl(var(--muted-foreground))", fontWeight: 600, marginBottom: 4 }}
+                      />
+                      <Bar yAxisId="runs" dataKey="total" name={t("backupHealth.totalRuns")} fill="hsl(var(--chart-egress))" opacity={0.3} maxBarSize={32} radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                      <Bar yAxisId="runs" dataKey="failed" name={t("backupHealth.failedRuns")} fill="hsl(var(--destructive))" opacity={0.72} maxBarSize={32} radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                      {/* A null rate breaks the area, so days without runs stay blank. */}
+                      <Area
+                        yAxisId="rate"
+                        type="monotone"
+                        dataKey="rate"
+                        name={t("backupHealth.successRatePercent")}
+                        stroke="hsl(var(--chart-ingress))"
+                        strokeWidth={3}
+                        fill={`url(#${gradientId})`}
+                        dot={{ fill: "hsl(var(--chart-ingress))", r: 4, strokeWidth: 0, opacity: 0.8 }}
+                        activeDot={{ r: 6, strokeWidth: 0 }}
+                        isAnimationActive={false}
+                      />
+                      <defs>
+                        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="hsl(var(--chart-ingress))" stopOpacity={0.2} />
+                          <stop offset="95%" stopColor="hsl(var(--chart-ingress))" stopOpacity={0} />
+                        </linearGradient>
+                      </defs>
+                    </ComposedChart>
+                  </ResponsiveContainer>
                 </div>
-              )}
-            </div>
+                <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground" aria-hidden>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="size-2 rounded-sm bg-[hsl(var(--chart-egress)/0.3)]" />
+                    {t("backupHealth.totalRuns")}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="size-2 rounded-sm bg-destructive/70" />
+                    {t("backupHealth.failedRuns")}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="size-2 rounded-full bg-[hsl(var(--chart-ingress))]" />
+                    {t("backupHealth.successRatePercent")}
+                  </span>
+                </div>
+                <table className="sr-only">
+                  <caption>{t("backupHealth.trend7d")}</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">{t("backupHealth.colDate")}</th>
+                      <th scope="col">{t("backupHealth.totalRuns")}</th>
+                      <th scope="col">{t("backupHealth.verifiedRuns")}</th>
+                      <th scope="col">{t("backupHealth.failedRuns")}</th>
+                      <th scope="col">{t("backupHealth.successRatePercent")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {healthTrend.map((point) => (
+                      <tr key={point.date}>
+                        <th scope="row">{point.date}</th>
+                        <td>{point.total}</td>
+                        <td>{point.success}</td>
+                        <td>{point.failed}</td>
+                        <td>{point.rate === null ? t("backupHealth.noRunsThatDay") : `${point.rate}%`}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="flex h-[220px] w-full items-center justify-center text-sm text-muted-foreground">
+                {t("backupHealth.trendEmpty")}
+              </div>
+            )}
           </DataSurfaceContent>
         </DataSurface>
 
@@ -258,6 +320,7 @@ function BackupHealthPanelContent() {
                 {t("backupHealth.problemsTitle", { count: problems.length })}
               </span>
             }
+            description={t("backupHealth.staleRule", { hours: staleHours })}
           />
           <DataSurfaceContent className="space-y-2 overflow-y-auto thin-scrollbar">
             {problems.length > 0 ? (
@@ -295,6 +358,8 @@ function BackupHealthPanelContent() {
           </DataSurfaceContent>
         </DataSurface>
       </div>
+
+      <BackupHealthRecentRuns runs={recentRuns} />
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import React, { Suspense, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Info, RotateCcw, SearchCode } from "lucide-react";
+import { DatabaseBackup, Info, RotateCcw, SearchCode } from "lucide-react";
+import { DatabaseRepairDialog } from "@/components/database-repair-dialog";
 import { TaskRcloneVersioningDialog } from "@/components/task-rclone-versioning-dialog";
 import { TaskRsyncVersioningDialog } from "@/components/task-rsync-versioning-dialog";
 import { TaskPreviewConnectDialog } from "@/components/task-preview-connect-dialog";
@@ -10,6 +11,7 @@ import {
   backupAssetsRestoreHref,
   backupAssetsSearchHref,
 } from "@/features/backup-assets/backup-assets-route-state";
+import { databaseRepairTargets, useDatabaseRepairPreviews } from "@/hooks/use-database-repair-previews";
 import { isTaskActivelyRunning, taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
 
 const TaskEditorDialog = React.lazy(() =>
@@ -43,6 +45,7 @@ import {
 } from "@/components/ui/dialog";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import type {
+  DatabaseRepairPreview,
   NewTaskInput,
   NodeRecord,
   PolicyRecord,
@@ -78,6 +81,12 @@ export interface TasksPageDialogsProps {
   previewConnectOnCloseAutoFocus?: DialogCloseAutoFocus;
   onPreviewConnected?: () => void | Promise<void>;
   canConnectTaskPreview: boolean;
+  databaseRepairTask?: TaskRecord | null;
+  /** Called with a task only when the history dialog hands off to the repair. */
+  setDatabaseRepairTask?: (task: TaskRecord | null) => void;
+  /** Restores focus to the control that opened the repair, or to the history opener after a handoff. */
+  databaseRepairOnCloseAutoFocus?: DialogCloseAutoFocus;
+  onDatabaseRepairUpdated?: (preview: DatabaseRepairPreview) => void;
   rcloneVersioningTask: TaskRecord | null;
   setRcloneVersioningTask: (task: TaskRecord | null) => void;
   rcloneVersioningOnCloseAutoFocus?: DialogCloseAutoFocus;
@@ -134,6 +143,10 @@ export function TasksPageDialogs({
   previewConnectOnCloseAutoFocus,
   onPreviewConnected,
   canConnectTaskPreview,
+  databaseRepairTask = null,
+  setDatabaseRepairTask,
+  databaseRepairOnCloseAutoFocus,
+  onDatabaseRepairUpdated,
   rcloneVersioningTask,
   setRcloneVersioningTask,
   rcloneVersioningOnCloseAutoFocus,
@@ -179,6 +192,17 @@ export function TasksPageDialogs({
     }
   }
 
+  const { previews: historyRepairs } = useDatabaseRepairPreviews(
+    authToken,
+    databaseRepairTargets(historyTask ? [historyTask] : []),
+  );
+  const historyRepair = historyTask ? historyRepairs.get(historyTask.id) : undefined;
+  const historyRepairKnown = typeof historyRepair === "object" && historyRepair.state !== "not_applicable";
+  // An unlinked old file cannot be opened by the recovery page. Offer recovery once no repair applies, or
+  // after the prepared target has received a successful backup.
+  const historyRestoreMisleading = historyRepair === "loading"
+    || (historyRepairKnown && !(historyRepair.state === "ready" && historyTask?.status === "success"));
+
   // Resolve live task objects from the current inventory instead of relying on stale open-time snapshots.
   const currentRsyncVersioningTask = rsyncVersioningTask
     ? tasks.find((candidate) => candidate.id === rsyncVersioningTask.id) ?? null
@@ -206,6 +230,10 @@ export function TasksPageDialogs({
     setPreviewConnectTask(currentRsyncVersioningTask);
     return true;
   };
+
+  const liveDatabaseRepairTask = databaseRepairTask
+    ? tasks.find((candidate) => candidate.id === databaseRepairTask.id) ?? databaseRepairTask
+    : null;
 
   const deleteTaskName = deleteConfirmTask
     ? deleteConfirmTask.name || deleteConfirmTask.policyName
@@ -257,6 +285,20 @@ export function TasksPageDialogs({
           token={authToken}
           onCloseAutoFocus={previewConnectOnCloseAutoFocus}
           onConnected={onPreviewConnected}
+        />
+      ) : null}
+
+      {liveDatabaseRepairTask && setDatabaseRepairTask ? (
+        <DatabaseRepairDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setDatabaseRepairTask(null);
+          }}
+          taskId={liveDatabaseRepairTask.id}
+          taskName={liveDatabaseRepairTask.name || liveDatabaseRepairTask.policyName}
+          token={authToken}
+          onUpdated={onDatabaseRepairUpdated}
+          onCloseAutoFocus={databaseRepairOnCloseAutoFocus}
         />
       ) : null}
 
@@ -350,7 +392,22 @@ export function TasksPageDialogs({
                   </Button>
                 </>
               )}
-              {historyTask?.executorType === "rsync" && historyTask.rsyncPublication?.mode === "legacy_mutable" && (
+              {historyTask && historyRepairKnown && setDatabaseRepairTask ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setHistoryTask(null);
+                    setSelectedRun(null);
+                    setDatabaseRepairTask(historyTask);
+                  }}
+                >
+                  <DatabaseBackup className="mr-1 size-3.5" aria-hidden="true" />
+                  {t(historyRepair.oldCopy ? "databaseRepair.action.oldCopy" : "databaseRepair.action.details")}
+                </Button>
+              ) : null}
+              {historyTask?.executorType === "rsync" && historyTask.rsyncPublication?.mode === "legacy_mutable" && !historyRestoreMisleading && (
                 <Button size="sm" variant="outline" asChild>
                   <a href={backupAssetsRestoreHref(historyTask.id)}>
                     <RotateCcw className="mr-1 size-3.5" aria-hidden="true" />

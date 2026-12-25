@@ -448,6 +448,9 @@ func (service *ContentIngestService) lockAndValidate(
 	sourceFingerprint, catalogGenerationID, searchGenerationID, leaseID, attemptID, fenceToken string,
 	expectedClassificationRevision, keyVersion int,
 ) (contentProjectionControl, error) {
+	if model.IsProtectedDatabasePoint(tx.WithContext(ctx), ref.RecoveryPointID) {
+		return contentProjectionControl{}, ErrSearchSourceChanged
+	}
 	if err := backupasset.ValidateRecoveryPointWriteAdmissionTx(ctx, tx, ref.RecoveryPointID); err != nil {
 		return contentProjectionControl{}, err
 	}

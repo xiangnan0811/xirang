@@ -19,6 +19,7 @@ import (
 	"xirang/backend/internal/model"
 	nodePkg "xirang/backend/internal/node"
 	policyPkg "xirang/backend/internal/policy"
+	"xirang/backend/internal/profile"
 	"xirang/backend/internal/settings"
 	taskPkg "xirang/backend/internal/task"
 )
@@ -112,6 +113,7 @@ type configImportSnapshot struct {
 	settings              map[string]bool
 	sourceCredentialTypes map[uint]string
 	targetClaims          []policyPkg.TargetOwner
+	db                    *gorm.DB
 }
 
 type configImportDecision struct {
@@ -279,10 +281,11 @@ func loadConfigImportSnapshot(ctx context.Context, db *gorm.DB, input configImpo
 	snapshot.settings = make(map[string]bool)
 	snapshot.linkedPolicies = make(map[uint]bool)
 
+	snapshot.db = db.WithContext(ctx)
 	if len(input.envelope.Classic.Policies) > 0 || len(input.envelope.Classic.Tasks) > 0 {
 		var policies []model.Policy
 		query := db.WithContext(ctx).Session(&gorm.Session{SkipHooks: true}).Model(&model.Policy{})
-		if err := query.Select("id", "name", "source_path", "target_path", "cron_spec", "is_template").Order("id").Find(&policies).Error; err != nil {
+		if err := query.Select("id", "name", "source_path", "backup_scope", "target_path", "cron_spec", "is_template", "app_profile", "app_credential_id", "pre_hook").Order("id").Find(&policies).Error; err != nil {
 			return snapshot, fmt.Errorf("读取导入策略快照失败: %w", err)
 		}
 		snapshot.policies = policies
@@ -421,6 +424,7 @@ func cloneConfigImportSnapshotContext(ctx context.Context, source configImportSn
 	}
 	clone := configImportSnapshot{
 		credentials:           credentials,
+		db:                    source.db,
 		policies:              append([]model.Policy(nil), source.policies...),
 		linkedPolicies:        source.linkedPolicies,
 		tasks:                 append([]model.Task(nil), source.tasks...),
@@ -1054,6 +1058,31 @@ func evaluateConfigImportPolicies(ctx context.Context, decision *configImportDec
 			decision.policyCandidates = append(decision.policyCandidates, candidate)
 			continue
 		}
+		if candidate.existing {
+			if err := policyPkg.ValidateBackupScopeTransition(decision.snapshot.db, targetRows[0], candidate.row); err != nil {
+				if !errors.Is(err, policyPkg.ErrBackupScopeChangeBlocked) {
+					return err
+				}
+				candidate.rejected = true
+				candidate.action = configImportActionReject
+				accumulator.rejected(configImportEntityPolicies, index, name, configImportWarningBackupScopeChangeBlocked)
+				setConfigImportItemDecision(decision, configImportEntityPolicies, index, name, configImportActionReject, "", false)
+				decision.policyCandidates = append(decision.policyCandidates, candidate)
+				continue
+			}
+		}
+		legacyChange := candidate.existing && targetRows[0].BackupScope == "" &&
+			profile.LegacyExportSource(targetRows[0].AppProfile, targetRows[0].SourcePath) &&
+			(!targetRows[0].IsTemplate || decision.snapshot.linkedPolicies[targetRows[0].ID]) &&
+			(targetRows[0].SourcePath != candidate.row.SourcePath || targetRows[0].BackupScope != candidate.row.BackupScope || targetRows[0].AppProfile != candidate.row.AppProfile)
+		if legacyChange || policyPkg.ValidateBackupScopeCredential(decision.snapshot.db, candidate.row) != nil {
+			candidate.rejected = true
+			candidate.action = configImportActionReject
+			accumulator.rejected(configImportEntityPolicies, index, name, configImportWarningInvalidInput)
+			setConfigImportItemDecision(decision, configImportEntityPolicies, index, name, configImportActionReject, "", false)
+			decision.policyCandidates = append(decision.policyCandidates, candidate)
+			continue
+		}
 		if candidate.existing && !targetRows[0].IsTemplate && candidate.row.IsTemplate && decision.snapshot.linkedPolicies[candidate.row.ID] {
 			candidate.rejected = true
 			candidate.action = configImportActionReject
@@ -1215,6 +1244,15 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 				req.RsyncSource = policy.SourcePath
 			}
 			if strings.TrimSpace(req.RsyncTarget) == "" {
+				prior := existingTask
+				if previous != nil {
+					prior = previous.task
+				}
+				if prior.PolicyID != nil && *prior.PolicyID == policyID && strings.TrimSpace(prior.RsyncTarget) != "" {
+					req.RsyncTarget = prior.RsyncTarget
+				}
+			}
+			if strings.TrimSpace(req.RsyncTarget) == "" {
 				targetSource = configImportTargetPolicyDefault
 				if configImportIdentityProvisionalPolicy(policyID, decision.policyCandidates) || configImportIdentityProvisional(nodeID, decision.nodeCandidates) {
 					pendingCode = configImportPendingAllocatedID
@@ -1289,8 +1327,24 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 		if hasDependency && strings.TrimSpace(explicitCronSpec) == "" {
 			req.CronSpec = ""
 		}
+		generatedDatabaseOnly := false
+		var databasePolicy model.Policy
+		if existingFound && existingTask.Source == "policy" && existingTask.PolicyID != nil && req.PolicyID != nil &&
+			*existingTask.PolicyID == *req.PolicyID && existingTask.NodeID == req.NodeID && readStringField(data, "source") == "policy" {
+			databasePolicy = decision.snapshot.policiesByID[*req.PolicyID]
+			if databasePolicy.BackupScope == policyPkg.BackupScopeDatabaseOnly && req.RsyncSource == "" &&
+				policyPkg.ValidateBackupScopeCredential(decision.snapshot.db, databasePolicy) == nil {
+				var count int64
+				if err := decision.snapshot.db.Model(&model.PolicyNode{}).Where("policy_id = ? AND node_id = ?", *req.PolicyID, req.NodeID).Count(&count).Error; err != nil {
+					return err
+				}
+				generatedDatabaseOnly = count == 1
+			}
+		}
 		var validationErr error
-		if composed {
+		if generatedDatabaseOnly {
+			validationErr = taskPkg.ValidateGeneratedDatabaseTaskInput(req, databasePolicy, pendingCode == "")
+		} else if composed {
 			validationErr = validateDisconnectedComposedImport(req)
 		} else if managedRsync {
 			validationErr = taskPkg.ValidateDisconnectedImportedRsyncTask(req)
@@ -1313,6 +1367,30 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 		if previous != nil {
 			baseTask = previous.task
 			existing = previous.existing
+		}
+		if existing && baseTask.Source == "policy" && baseTask.PolicyID != nil {
+			oldPolicy, ok := decision.snapshot.policiesByID[*baseTask.PolicyID]
+			policySourceChanged := false
+			if ok {
+				for _, original := range decision.snapshot.policies {
+					if original.ID == oldPolicy.ID {
+						policySourceChanged = original.SourcePath != oldPolicy.SourcePath
+						break
+					}
+				}
+			}
+			if ok && (oldPolicy.BackupScope != "" || policySourceChanged) && readStringField(data, "source") == "policy" && req.RsyncSource != oldPolicy.SourcePath {
+				accumulator.rejected(configImportEntityTasks, index, name, configImportWarningInvalidInput)
+				setConfigImportItemDecision(decision, configImportEntityTasks, index, name, configImportActionReject, "", false)
+				continue
+			}
+			if ok && oldPolicy.BackupScope == "" && profile.LegacyExportSource(oldPolicy.AppProfile, baseTask.RsyncSource) &&
+				(req.RsyncSource != baseTask.RsyncSource || req.RsyncTarget != baseTask.RsyncTarget || req.NodeID != baseTask.NodeID ||
+					req.PolicyID == nil || *req.PolicyID != *baseTask.PolicyID || readStringField(data, "source") != "policy") {
+				accumulator.rejected(configImportEntityTasks, index, name, configImportWarningInvalidInput)
+				setConfigImportItemDecision(decision, configImportEntityTasks, index, name, configImportActionReject, "", false)
+				continue
+			}
 		}
 		candidateTask := baseTask
 		var provisional uint
@@ -1356,6 +1434,7 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 			taskIndex: index, name: name, existing: existing, action: configImportActionCreate,
 			pendingCode: pendingCode, targetSource: targetSource, hasImportedCronOverride: hasImportedCronOverride,
 			importedCronOverride: importedCronOverride, managedRsync: managedRsync, managedRclone: managedRclone, managedComposed: composed,
+			generatedDatabaseOnly: generatedDatabaseOnly, databasePolicy: databasePolicy,
 			hasExplicitEnabled: hasExplicitEnabled, requestedEnabled: candidateTask.Enabled,
 			previousCronSpec: strings.TrimSpace(baseTask.CronSpec),
 		}
@@ -1628,6 +1707,18 @@ func validateConfigImportTaskGraph(ctx context.Context, decision *configImportDe
 		}
 		if candidate == nil || candidate.rejected || candidate.pendingCode != "" {
 			continue
+		}
+		if policyPkg.IsCoreLocalTarget(candidate.req.ExecutorType, candidate.req.RsyncTarget) {
+			owner := policyPkg.TargetOwner{NodeID: candidate.req.NodeID, TaskID: candidate.task.ID, Target: candidate.req.RsyncTarget}
+			if !candidate.existing {
+				owner.TaskID = 0
+			}
+			if candidate.req.PolicyID != nil {
+				owner.PolicyID = *candidate.req.PolicyID
+			}
+			if err := policyPkg.ValidateProtectedTargets(decision.snapshot.db, []policyPkg.TargetOwner{owner}); err != nil {
+				return fmt.Errorf("%w: %v", errConfigImportTargetConflict, err)
+			}
 		}
 		targetClaims := &claims
 		var defaultClaims []policyPkg.TargetOwner
@@ -1948,9 +2039,45 @@ func persistConfigImportPolicies(ctx context.Context, tx *gorm.DB, decision *con
 		if err := tx.WithContext(ctx).First(&row, policyID).Error; err != nil {
 			return fmt.Errorf("读取导入策略失败: %w", err)
 		}
+		original := row
 		if err := applyImportedPolicyFields(&row, candidate.source); err != nil {
 			accumulator.rejected(configImportEntityPolicies, candidate.index, candidate.name, configImportWarningInvalidInput)
 			continue
+		}
+		if err := policyPkg.ValidateBackupScopeTransition(tx.WithContext(ctx), original, row); err != nil {
+			if !errors.Is(err, policyPkg.ErrBackupScopeChangeBlocked) {
+				return err
+			}
+			accumulator.rejected(configImportEntityPolicies, candidate.index, candidate.name, configImportWarningBackupScopeChangeBlocked)
+			continue
+		}
+		if err := policyPkg.ValidateBackupScopeCredential(tx.WithContext(ctx), row); err != nil {
+			accumulator.rejected(configImportEntityPolicies, candidate.index, candidate.name, configImportWarningInvalidInput)
+			continue
+		}
+		if row.SourcePath != original.SourcePath {
+			var tasks []model.Task
+			if err := tx.WithContext(ctx).Where("policy_id = ? AND source = ?", row.ID, "policy").Order("id").Find(&tasks).Error; err != nil {
+				return err
+			}
+			var owners []policyPkg.TargetOwner
+			for _, task := range tasks {
+				if original.BackupScope == "" && profile.LegacyExportSource(original.AppProfile, task.RsyncSource) {
+					return errLegacyPolicyRepairRequired
+				}
+				if policyPkg.IsCoreLocalTarget(task.ExecutorType, task.RsyncTarget) {
+					owners = append(owners, policyPkg.TargetOwner{TaskID: task.ID, NodeID: task.NodeID, PolicyID: row.ID, Target: task.RsyncTarget})
+				}
+			}
+			if err := policyPkg.ValidateProtectedTargets(tx.WithContext(ctx), owners); err != nil {
+				return fmt.Errorf("%w: %v", errConfigImportTargetConflict, err)
+			}
+			for _, task := range tasks {
+				if err := tx.WithContext(ctx).Model(&model.Task{}).Where("id = ?", task.ID).Update("rsync_source", row.SourcePath).Error; err != nil {
+					return err
+				}
+				accumulator.recordWrite(configImportEntityTasks, task.ID)
+			}
 		}
 		if err := tx.WithContext(ctx).Save(&row).Error; err != nil {
 			return fmt.Errorf("保存导入策略失败: %w", err)
@@ -2042,6 +2169,18 @@ func persistConfigImportTasks(ctx context.Context, tx *gorm.DB, decision *config
 				continue
 			}
 			return err
+		}
+		if policyPkg.IsCoreLocalTarget(candidate.req.ExecutorType, candidate.req.RsyncTarget) {
+			owner := policyPkg.TargetOwner{NodeID: candidate.req.NodeID, Target: candidate.req.RsyncTarget}
+			if candidate.existing {
+				owner.TaskID = candidate.task.ID
+			}
+			if candidate.req.PolicyID != nil {
+				owner.PolicyID = *candidate.req.PolicyID
+			}
+			if err := policyPkg.ValidateProtectedTargets(tx.WithContext(ctx), []policyPkg.TargetOwner{owner}); err != nil {
+				return fmt.Errorf("%w: %v", errConfigImportTargetConflict, err)
+			}
 		}
 		candidate.req.DependsOnTaskID = candidate.dependencyID
 		candidate.task.NodeID = candidate.req.NodeID
@@ -2205,6 +2344,8 @@ func validateConfigImportTaskCandidateRequest(candidate *configImportTaskCandida
 		return fmt.Errorf("config import task candidate is unavailable")
 	}
 	switch {
+	case candidate.generatedDatabaseOnly:
+		return taskPkg.ValidateGeneratedDatabaseTaskInput(candidate.req, candidate.databasePolicy, true)
 	case candidate.managedComposed:
 		return validateDisconnectedComposedImport(candidate.req)
 	case candidate.managedRsync:
@@ -2613,7 +2754,7 @@ func lockConfigImportPolicyTaskInventory(tx *gorm.DB, input configImportInput) e
 			return fmt.Errorf("锁定导入策略失败: %w", err)
 		}
 	}
-	if len(input.envelope.Classic.Tasks) > 0 {
+	if len(input.envelope.Classic.Tasks) > 0 || len(input.envelope.Classic.Policies) > 0 {
 		var taskRows []model.Task
 		if err := query.Session(&gorm.Session{}).Model(&model.Task{}).Select("id").Order("id").Find(&taskRows).Error; err != nil {
 			return fmt.Errorf("锁定导入任务依赖失败: %w", err)

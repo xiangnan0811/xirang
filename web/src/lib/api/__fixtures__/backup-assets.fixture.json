@@ -18,7 +18,22 @@
       "stale_nodes": [],
       "degraded_policies": [],
       "trend": [
-        { "date": "2026-07-18", "total": 2, "success": 2 }
+        { "date": "2026-07-17", "total": 0, "success": 0, "failed": 0, "success_rate": null },
+        { "date": "2026-07-18", "total": 2, "success": 2, "failed": 0, "success_rate": 100 }
+      ],
+      "recent_runs": [
+        {
+          "id": 802,
+          "task_id": 81,
+          "task_name": "合成夜间备份任务",
+          "node_id": 7,
+          "node_name": "合成节点 A",
+          "status": "success",
+          "trigger_type": "cron",
+          "started_at": "2026-07-18T01:00:00Z",
+          "finished_at": "2026-07-18T01:03:05Z",
+          "duration_ms": 185000
+        }
       ],
       "summary": { "total_nodes": 2, "total_policies": 2, "healthy_nodes": 2 }
     },

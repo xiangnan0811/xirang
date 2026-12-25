@@ -71,8 +71,9 @@ func PrepareRsyncBackupCaptureWithProgress(ctx context.Context, task model.Task,
 
 // RsyncExport describes an additional file owned by a single capture.
 type RsyncExport struct {
-	Filename string
-	Write    func(context.Context, io.Writer) error
+	Filename     string
+	DatabaseOnly bool
+	Write        func(context.Context, io.Writer) error
 }
 
 // PrepareRsyncBackupCaptureWithExport adds an optional verified export to the
@@ -81,11 +82,17 @@ func PrepareRsyncBackupCaptureWithExport(ctx context.Context, task model.Task, l
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.TrimSpace(task.RsyncSource) == "" {
-		return nil, fmt.Errorf("rsync capture source is empty")
-	}
 	if !filepath.IsAbs(task.RsyncTarget) || util.IsRemotePathSpec(task.RsyncTarget) {
 		return nil, fmt.Errorf("rsync capture target is not a Core-local absolute path")
+	}
+	if strings.TrimSpace(task.RsyncSource) == "" {
+		if export == nil || !export.DatabaseOnly {
+			return nil, fmt.Errorf("rsync capture source is empty")
+		}
+		return prepareDatabaseOnlyRsyncCapture(ctx, task, export)
+	}
+	if export != nil && export.DatabaseOnly {
+		return nil, fmt.Errorf("database-only capture must have an empty source")
 	}
 	layout, root, err := inferRsyncCaptureLayout(ctx, task, task.RsyncSource, RsyncCaptureSourceRole)
 	if err != nil {
@@ -269,6 +276,57 @@ func PrepareRsyncBackupCaptureWithExport(ctx context.Context, task model.Task, l
 	}
 	if len(capture.manifest) > maxRsyncCaptureManifestLen {
 		return nil, fmt.Errorf("rsync capture evidence exceeds size limit")
+	}
+	return capture, nil
+}
+
+// prepareDatabaseOnlyRsyncCapture never inspects or transfers a source path.
+// It creates the same private capture and manifest used by directory backups.
+func prepareDatabaseOnlyRsyncCapture(ctx context.Context, task model.Task, export *RsyncExport) (_ *RsyncBackupCapture, err error) {
+	if err := validateRsyncCaptureRoot(export.Filename); err != nil || export.Write == nil {
+		return nil, fmt.Errorf("invalid rsync export")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	directory, err := os.MkdirTemp("", "xirang-rsync-backup-capture-*")
+	if err != nil {
+		return nil, fmt.Errorf("create rsync capture evidence tree: %w", err)
+	}
+	capture := &RsyncBackupCapture{directory: directory, target: task.RsyncTarget, binary: rsyncCommandBinary(task)}
+	defer func() {
+		if err != nil {
+			if cleanupErr := capture.Close(); cleanupErr != nil {
+				err = errors.Join(err, newRsyncCaptureFailure("rsync capture cleanup failed", cleanupErr))
+			}
+		}
+	}()
+	tree := filepath.Join(directory, "tree")
+	if err := os.Mkdir(tree, 0700); err != nil {
+		return nil, err
+	}
+	capture.source = tree + string(filepath.Separator)
+	layout := model.TaskRunCaptureLayoutDirectoryContents
+	size, digest, err := writeRsyncCaptureExport(ctx, tree, "", layout, "", export)
+	if err != nil {
+		return nil, err
+	}
+	entries := []model.RsyncCaptureManifestEntry{{Path: "", Kind: "directory"}, {Path: export.Filename, Kind: "file"}}
+	if err := validateRsyncCaptureEntries(entries, layout, "", false); err != nil {
+		return nil, err
+	}
+	if err := populateBackupCaptureTree(ctx, tree, "", layout, "", entries); err != nil {
+		return nil, err
+	}
+	if entries[1].Size != size || entries[1].SHA256 != digest {
+		return nil, fmt.Errorf("rsync export differs from captured stream")
+	}
+	if err := validateRsyncCaptureEntries(entries, layout, "", true); err != nil {
+		return nil, err
+	}
+	capture.manifest, err = model.EncodeRsyncCaptureManifest(model.RsyncCaptureManifest{Version: 1, Layout: layout, Entries: entries})
+	if err != nil {
+		return nil, err
 	}
 	return capture, nil
 }

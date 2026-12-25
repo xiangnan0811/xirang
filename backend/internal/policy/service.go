@@ -10,8 +10,104 @@ import (
 	"xirang/backend/internal/apperr"
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/profile"
 	"xirang/backend/internal/repository"
+
+	"gorm.io/gorm"
 )
+
+const (
+	BackupScopeDatabaseOnly     = "database_only"
+	BackupScopeDatabaseAndFiles = "database_and_files"
+)
+
+// ErrBackupScopeChangeBlocked prevents reusing an established destination for
+// a different capture layout. The dedicated legacy repair path owns its own
+// explicitly confirmed target transition.
+var ErrBackupScopeChangeBlocked = errors.New("已有备份使用此策略，不能直接切换仅数据库范围；请新建策略并确认新备份后再停用旧策略")
+
+// ValidateBackupScopeTransition is called under the target ownership lock by
+// writers and against the read snapshot by import preview.
+func ValidateBackupScopeTransition(db *gorm.DB, current, next model.Policy) error {
+	if (current.BackupScope == BackupScopeDatabaseOnly) == (next.BackupScope == BackupScopeDatabaseOnly) {
+		return nil
+	}
+	if current.ID == 0 {
+		return nil
+	}
+	var count int64
+	if err := db.Model(&model.Task{}).Where("policy_id = ?", current.ID).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrBackupScopeChangeBlocked
+	}
+	if db.Migrator().HasTable(&model.DatabaseBackupRepair{}) || db.Migrator().HasTable("schema_migrations") {
+		if err := db.Model(&model.DatabaseBackupRepair{}).Where("policy_id = ?", current.ID).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrBackupScopeChangeBlocked
+		}
+	}
+	if !current.IsTemplate {
+		if err := db.Model(&model.PolicyNode{}).Where("policy_id = ?", current.ID).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrBackupScopeChangeBlocked
+		}
+	}
+	return nil
+}
+
+// ValidateBackupScope validates explicit database capture semantics. The empty
+// scope retains legacy behavior and does not claim database-only authority.
+func ValidateBackupScope(p model.Policy) error {
+	source := strings.TrimSpace(p.SourcePath)
+	switch p.BackupScope {
+	case "":
+		if source == "" {
+			return fmt.Errorf("策略源路径不能为空")
+		}
+		return nil
+	case BackupScopeDatabaseOnly, BackupScopeDatabaseAndFiles:
+		if _, ok := profile.GetProfile(p.AppProfile); !ok || p.AppCredentialID == nil || *p.AppCredentialID == 0 {
+			return fmt.Errorf("数据库备份范围需要内置数据库类型和凭据")
+		}
+		if strings.TrimSpace(p.PreHook) != "" {
+			return fmt.Errorf("数据库备份范围不能与自定义前置钩子同时使用")
+		}
+		if p.BackupScope == BackupScopeDatabaseOnly && source != "" {
+			return fmt.Errorf("仅数据库备份不能指定文件源路径")
+		}
+		if p.BackupScope == BackupScopeDatabaseAndFiles && source == "" {
+			return fmt.Errorf("数据库和文件备份需要文件源路径")
+		}
+		return nil
+	default:
+		return fmt.Errorf("不支持的备份范围")
+	}
+}
+
+// ValidateBackupScopeCredential confirms that an explicit database scope can
+// use the selected credential for its built-in exporter.
+func ValidateBackupScopeCredential(db *gorm.DB, p model.Policy) error {
+	if err := ValidateBackupScope(p); err != nil {
+		return err
+	}
+	if p.BackupScope == "" {
+		return nil
+	}
+	var credential model.AppCredential
+	if err := db.First(&credential, *p.AppCredentialID).Error; err != nil {
+		return fmt.Errorf("无法读取数据库凭据: %w", err)
+	}
+	if credential.Type != p.AppProfile {
+		return fmt.Errorf("内置数据库类型与凭据类型不匹配")
+	}
+	return nil
+}
 
 // ErrTemplateNotFound is returned when a template policy is not found by ID.
 var ErrTemplateNotFound = errors.New("模板策略不存在")
@@ -71,6 +167,7 @@ func (s *PolicyService) CloneFromTemplate(ctx context.Context, templateID uint) 
 			Name:                tmpl.Name + " (副本)",
 			Description:         tmpl.Description,
 			SourcePath:          tmpl.SourcePath,
+			BackupScope:         tmpl.BackupScope,
 			TargetPath:          config.BackupRoot,
 			CronSpec:            tmpl.CronSpec,
 			ExcludeRules:        tmpl.ExcludeRules,

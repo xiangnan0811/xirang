@@ -1,3 +1,4 @@
+import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import type { RclonePublicationState, TaskExecutorType, TaskRecord, TaskStatus } from "@/types/domain";
 export { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 
@@ -368,6 +369,9 @@ export type TasksViewProps = {
   onManageRcloneVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
   canManageComposedSetup?: boolean;
   onSetupComposedSources?: (task: TaskRecord, opener?: EventTarget | null) => void;
+  databaseRepairs?: ReadonlyMap<number, DatabaseRepairLookup>;
+  canManageDatabaseRepair?: boolean;
+  onOpenDatabaseRepair?: (task: TaskRecord, opener?: EventTarget | null) => void;
   canWriteTasks: boolean;
   canTriggerTasks: boolean;
   selectedTaskSet: Set<number>;

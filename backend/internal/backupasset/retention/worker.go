@@ -884,6 +884,9 @@ func (service *PurgeService) lockPurgeImpactTx(
 			}
 			return purgeImpactSnapshot{}, fmt.Errorf("%w: recovery point is not explicit-purge eligible", backupasset.ErrConflict)
 		}
+		if model.IsProtectedDatabasePoint(tx.WithContext(ctx), point.ID) {
+			return purgeImpactSnapshot{}, fmt.Errorf("%w: recovery point", backupasset.ErrNotFound)
+		}
 		if !explicitPurgeEligible(point) || (revisionMode != purgeCurrentRevisions &&
 			(item.PointRevision < 1 || item.CapabilityRevision < 1 || point.PointRevision != item.PointRevision ||
 				point.CapabilityRevision != item.CapabilityRevision)) {

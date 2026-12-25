@@ -270,6 +270,7 @@ type TaskRun struct {
 	ResourceLocator         string `gorm:"column:resource_locator;size:512;not null;default:''" json:"-"`
 	ResourceEvidence        string `gorm:"column:resource_evidence;type:text;not null;default:''" json:"-"`
 	BackupConfigFingerprint string `gorm:"column:backup_config_fingerprint;size:64" json:"-"`
+	DiagnosticJSON          string `gorm:"type:text;not null;default:''" json:"-"`
 	// ManualBackupOnly records session-only backup admission across retries.
 	ManualBackupOnly      bool       `gorm:"column:manual_backup_only;not null;default:false" json:"-"`
 	BackupCaptureLayout   string     `gorm:"column:backup_capture_layout;size:32" json:"-"`
@@ -724,6 +725,7 @@ func TaskRunBackupConfigFingerprint(task Task) string {
 		PolicyMaxExecutionSeconds int    `json:"policy_max_execution_seconds"`
 		PolicyAppProfile          string `json:"policy_app_profile"`
 		PolicyAppCredentialID     uint   `json:"policy_app_credential_id"`
+		PolicyBackupScope         string `json:"policy_backup_scope,omitempty"`
 	}
 
 	executorConfigDigest, ok := taskRunFingerprintDigest(task.ExecutorConfig)
@@ -798,6 +800,9 @@ func TaskRunBackupConfigFingerprint(task Task) string {
 		PolicyMaxExecutionSeconds: policyMaxExecutionSeconds,
 		PolicyAppProfile:          policyAppProfile,
 		PolicyAppCredentialID:     policyAppCredentialID,
+	}
+	if policyBound {
+		payload.PolicyBackupScope = task.Policy.BackupScope
 	}
 	if strings.EqualFold(strings.TrimSpace(task.ExecutorType), "composed") {
 		if strings.TrimSpace(task.BackupSourcesJSON) == "" {
