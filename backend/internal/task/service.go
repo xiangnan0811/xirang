@@ -22,6 +22,7 @@ import (
 	"xirang/backend/internal/cronutil"
 	"xirang/backend/internal/model"
 	policyPkg "xirang/backend/internal/policy"
+	"xirang/backend/internal/profile"
 	"xirang/backend/internal/repository"
 	"xirang/backend/internal/rsyncconfinement"
 	"xirang/backend/internal/util"
@@ -501,7 +502,28 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 			BackupSourcesJSON: candidate.BackupSourcesJSON,
 			CronSpec:          candidate.CronSpec,
 		}
-		if err := ValidateTaskInput(candidateInput); err != nil {
+		allowEmptySource := false
+		if fresh.Source == "policy" && fresh.PolicyID != nil {
+			p, err := txRepo.FindTaskPolicy(ctx, *fresh.PolicyID)
+			if err != nil {
+				return fmt.Errorf("读取策略失败: %w", err)
+			}
+			if p.BackupScope == "" && profile.LegacyExportSource(p.AppProfile, fresh.RsyncSource) &&
+				(candidate.RsyncSource != fresh.RsyncSource || candidate.RsyncTarget != fresh.RsyncTarget || candidate.NodeID != fresh.NodeID || candidate.Source != fresh.Source || candidate.ExecutorType != fresh.ExecutorType) {
+				return newValidationError("旧版单文件数据库备份必须通过修复操作更改")
+			}
+			if candidate.Source == "policy" && p.BackupScope != "" && candidate.RsyncSource != p.SourcePath {
+				return newValidationError("策略任务源路径必须与数据库备份范围一致")
+			}
+			if candidate.Source == "policy" && p.BackupScope == policyPkg.BackupScopeDatabaseOnly &&
+				candidate.ExecutorType == "rsync" && candidate.RsyncSource == "" && policyPkg.ValidateBackupScope(*p) == nil {
+				if err := txRepo.ValidateGeneratedDatabasePolicy(ctx, *p, candidate.NodeID); err != nil {
+					return newValidationError("无法确认数据库策略任务与节点凭据")
+				}
+				allowEmptySource = true
+			}
+		}
+		if err := validateTaskInput(candidateInput, true, allowEmptySource); err != nil {
 			return err
 		}
 		if candidate.DependsOnTaskID != nil {
@@ -787,6 +809,9 @@ func (s *TaskApiService) validateTargetOwnership(ctx context.Context, taskRepo r
 	}
 	if _, err := policyPkg.ValidateTargetOwnership(target, owner, claims); err != nil {
 		return newValidationError("备份目标路径与已有任务重叠或无法证明归属: " + err.Error())
+	}
+	if err := taskRepo.ValidateProtectedTaskTarget(ctx, owner.NodeID, owner.TaskID, owner.PolicyID, owner.Target); err != nil {
+		return newValidationError("备份目标路径受修复保护: " + err.Error())
 	}
 	return nil
 }
@@ -1100,17 +1125,27 @@ func ProjectExecutorSecretsConfigured(raw string) (ExecutorSecretsConfiguredResp
 
 // ValidateTaskInput validates all fields of a CreateTaskInput.
 func ValidateTaskInput(req CreateTaskInput) error {
-	return validateTaskInput(req, true)
+	return validateTaskInput(req, true, false)
+}
+
+// ValidateGeneratedDatabaseTaskInput validates a policy-owned database-only
+// task after its caller has verified the persisted task and node association.
+func ValidateGeneratedDatabaseTaskInput(req CreateTaskInput, p model.Policy, requireTarget bool) error {
+	if req.PolicyID == nil || *req.PolicyID != p.ID || p.BackupScope != policyPkg.BackupScopeDatabaseOnly ||
+		req.ExecutorType != "rsync" || req.RsyncSource != "" || policyPkg.ValidateBackupScope(p) != nil {
+		return newValidationError("无效的数据库策略任务")
+	}
+	return validateTaskInput(req, requireTarget, true)
 }
 
 // ValidateTaskInputWithoutTarget validates every target-independent field of a
 // CreateTaskInput. Import evaluation uses this only while a real node/policy
 // identity is not yet available; it never invents a target path.
 func ValidateTaskInputWithoutTarget(req CreateTaskInput) error {
-	return validateTaskInput(req, false)
+	return validateTaskInput(req, false, false)
 }
 
-func validateTaskInput(req CreateTaskInput, requireTarget bool) error {
+func validateTaskInput(req CreateTaskInput, requireTarget, allowEmptySource bool) error {
 	if err := validateTaskIdentityAndSchedule(req); err != nil {
 		return err
 	}
@@ -1135,7 +1170,7 @@ func validateTaskInput(req CreateTaskInput, requireTarget bool) error {
 	} else {
 		source := strings.TrimSpace(req.RsyncSource)
 		target := strings.TrimSpace(req.RsyncTarget)
-		if source == "" || (requireTarget && target == "") {
+		if (source == "" && !allowEmptySource) || (requireTarget && target == "") {
 			return newValidationError("同步任务必须填写源路径和目标路径")
 		}
 		// Reject known shell injection characters (NUL/CR/LF/backtick/$(...)).
@@ -1180,7 +1215,7 @@ func validateTaskInput(req CreateTaskInput, requireTarget bool) error {
 		if err != nil {
 			return newValidationError("Rsync 路径策略配置无效: " + err.Error())
 		}
-		if !util.IsRemotePathSpec(req.RsyncSource) {
+		if strings.TrimSpace(req.RsyncSource) != "" && !util.IsRemotePathSpec(req.RsyncSource) {
 			if err := pathPolicy.ValidateSource(req.RsyncSource, "rsync_source"); err != nil {
 				return newValidationError(err.Error())
 			}

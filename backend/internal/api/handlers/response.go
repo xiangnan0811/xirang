@@ -31,10 +31,6 @@ func respondOK(c *gin.Context, data interface{}) {
 	c.JSON(http.StatusOK, Response{Code: http.StatusOK, Message: "ok", Data: data})
 }
 
-func respondOKWithMessage(c *gin.Context, msg string, data interface{}) {
-	c.JSON(http.StatusOK, Response{Code: http.StatusOK, Message: msg, Data: data})
-}
-
 func respondCreated(c *gin.Context, data interface{}) {
 	c.JSON(http.StatusCreated, Response{Code: http.StatusCreated, Message: "ok", Data: data})
 }

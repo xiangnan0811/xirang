@@ -120,6 +120,8 @@ export function usePolicyOperations({
   const buildPolicyUpdateInput = useCallback((policy: PolicyRecord, overrides: Partial<NewPolicyInput> = {}): NewPolicyInput => ({
     name: policy.name,
     sourcePath: policy.sourcePath,
+    // 未声明范围的历史策略省略该字段，由服务端保留原值。
+    backupScope: policy.backupScope || undefined,
     targetPath: policy.targetPath,
     cron: policy.cron,
     criticalThreshold: policy.criticalThreshold,

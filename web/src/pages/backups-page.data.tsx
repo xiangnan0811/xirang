@@ -21,6 +21,7 @@ import {
   type ProcessingCoverageRuntime,
 } from "@/features/backup-assets/processing-coverage-dialog";
 import { BackupFileSourceControls } from "@/features/backup-assets/backup-file-source-controls";
+import { UnlinkedDatabaseCopyNotice } from "@/features/backup-assets/unlinked-database-copy-notice";
 import { useBackupFileSources } from "@/features/backup-assets/use-backup-file-sources";
 import {
   useBackupAssetsState,
@@ -127,6 +128,9 @@ function BackupsDataWorkspace({
         {t("backups.dataTitle")}
       </h2>
       {role === "admin" || role === "operator" ? <StepUpPrerequisiteNotice className="m-3" /> : null}
+      {showOnboarding || resolvedRoute.nodeId !== undefined ? (
+        <UnlinkedDatabaseCopyNotice token={token} nodeId={resolvedRoute.nodeId} />
+      ) : null}
       {showOnboarding ? (
         <BackupFilesOnboarding
           canManage={role === "admin" && !authTransitioning}

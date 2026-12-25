@@ -478,6 +478,8 @@ PostgreSQL 取证以该次 checkout 的已认证必跑清单为准。离线复�
 
 必跑清单步骤通过步骤环境变量 `TEST_COMPOSED_POSTGRES_CONTAINER` 使用 GitHub Actions 当前作业的 PostgreSQL 服务容器。`job.services.postgres.id` 在步骤执行时可用，不能放在作业级 `env`。
 
+仅数据库的全实例导出回归 `TestDatabaseOnlyPostgresArtifactRestore` 只从服务容器读取镜像 ID，在该镜像上启动两个无外网的独立实例，分别导出和导入。这样 `pg_dumpall` 不会采集同分片其他测试的角色与库。两个实例在测试结束时自动移除。
+
 在已有权限移除证据工作区前，保留原 checkout 和规范 Git common-directory 身份，
 以及离线重放所需的工作区内容、工具与依赖（包括必要的未跟踪或忽略文件）；
 对私有归档计算校验和，读回并核对归档及内容，再以保留的实际 verifier 验证可重放性。
@@ -678,7 +680,7 @@ Firefox/WebKit下载项目不扩大。业务边界见
 保留 action 的缓存与注解处理；源码安装不依赖 GitHub Release 二进制资产，但仍依赖 Go
 模块获取渠道，不能保证 Go Proxy 始终可用。升级 linter 后执行配置校验、全仓库 lint 和本地完整门禁。
 
-默认浏览器矩阵由实际执行的 `ci.yml` 中 `Run backup-asset Playwright matrix` 步骤声明 `XIRANG_DEFAULT_BROWSER_CASES`，当前要求 99 项。更新场景时同步修改该计数，核对原生收集、选择和首次通过数。离线复验从已认证的工作流读取期望值，不接受制品自报的期望数。沿用旧流程且没有这项声明的历史记录仍按 87 项验证。更新计数不要求重新采集已通过认证的原件。
+默认浏览器矩阵由实际执行的 `ci.yml` 中 `Run backup-asset Playwright matrix` 步骤声明 `XIRANG_DEFAULT_BROWSER_CASES`，当前要求 105 项，包含数据库备份修复在三种浏览器下的桌面和手机场景。更新场景时同步修改该计数，核对原生收集、选择和首次通过数。离线复验从已认证的工作流读取期望值，不接受制品自报的期望数。沿用旧流程且没有这项声明的历史记录仍按 87 项验证。更新计数不要求重新采集已通过认证的原件。
 
 浏览器 CI 将 mock 三浏览器矩阵与真实后端场景分开：默认配置排除
 `real-backend-smoke.spec.ts` 和 `lifecycle-p1.spec.ts`；真实配置的 `chromium`

@@ -255,7 +255,7 @@ func (indexer *Indexer) ListCandidates(ctx context.Context, limit int) ([]BuildC
 		return nil, err
 	}
 	var candidates []BuildCandidate
-	err = indexer.db.WithContext(ctx).Table("catalog_generations AS catalogs").
+	err = model.WithoutProtectedDatabasePoints(indexer.db.WithContext(ctx).Table("catalog_generations AS catalogs"), "points.id").
 		Select("points.repository_id, points.id AS recovery_point_id, catalogs.id AS catalog_generation_id").
 		Joins("JOIN recovery_points AS points ON points.id = catalogs.recovery_point_id").
 		Where("catalogs.is_active = ? AND catalogs.state = ?", true, "complete").
@@ -313,6 +313,9 @@ func (indexer *Indexer) ObserveStorageFacts(ctx context.Context) (int64, error) 
 }
 
 func (indexer *Indexer) loadFrozenProjection(ctx context.Context, request BuildRequest) (frozenProjection, error) {
+	if model.IsProtectedDatabasePoint(indexer.db.WithContext(ctx), request.RecoveryPointID) {
+		return frozenProjection{}, backupasset.ErrNotFound
+	}
 	var point model.RecoveryPoint
 	if err := indexer.db.WithContext(ctx).Where("id = ?", request.RecoveryPointID).Take(&point).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 		return frozenProjection{}, backupasset.ErrNotFound

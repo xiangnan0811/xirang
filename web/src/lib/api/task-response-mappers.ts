@@ -38,6 +38,7 @@ export class TaskStatisticPayloadError extends Error {
 export type TaskLogResponse = {
   id: number;
   task_id: number;
+  task_run_id?: number;
   level: string;
   message: string;
   created_at: string;
@@ -60,6 +61,7 @@ export function mapTaskLog(row: TaskLogResponse): LogEvent {
     level: mapLogLevel(row.level),
     message: row.message,
     taskId: row.task_id,
+    taskRunId: row.task_run_id,
     errorCode: extractErrorCode(row.message)
   };
 }

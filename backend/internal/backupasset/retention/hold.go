@@ -322,6 +322,9 @@ func validateHoldReason(value string) (string, error) {
 }
 
 func lockHoldPoint(tx *gorm.DB, pointID string) (model.RecoveryPoint, error) {
+	if model.IsProtectedDatabasePoint(tx, pointID) {
+		return model.RecoveryPoint{}, fmt.Errorf("%w: recovery point hold target", backupasset.ErrNotFound)
+	}
 	var point model.RecoveryPoint
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&point, "id = ?", pointID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

@@ -129,8 +129,13 @@ func seedConfidencePolicy(t *testing.T, db *gorm.DB, name string, opts ...func(*
 func addRun(t *testing.T, db *gorm.DB, taskID uint, status string, trigger string, finishedAt time.Time, verifyStatus string) model.TaskRun {
 	t.Helper()
 	startedAt := finishedAt.Add(-5 * time.Minute)
+	var task model.Task
+	if err := db.Select("id", "node_id", "executor_type").First(&task, taskID).Error; err != nil {
+		t.Fatalf("读取执行任务失败: %v", err)
+	}
 	run := model.TaskRun{
 		TaskID:               taskID,
+		NodeIDSnapshot:       task.NodeID,
 		ExecutorTypeSnapshot: "rsync",
 		TriggerType:          trigger,
 		Status:               status,
@@ -145,10 +150,6 @@ func addRun(t *testing.T, db *gorm.DB, taskID uint, status string, trigger strin
 		t.Fatalf("创建执行记录失败: %v", err)
 	}
 	if status == "success" && trigger != "restore" && trigger != "drill" {
-		var task model.Task
-		if err := db.Select("id", "node_id", "executor_type").First(&task, taskID).Error; err != nil {
-			t.Fatalf("读取执行任务失败: %v", err)
-		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
 			return backuphealth.RecordLegacyTransferTx(context.Background(), tx, backuphealth.LegacyTransferInput{
 				TaskID:       task.ID,

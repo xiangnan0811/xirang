@@ -61,11 +61,21 @@ func captureConfigImportRollbackSnapshot(
 	if tx == nil {
 		return nil, fmt.Errorf("config import rollback snapshot transaction is unavailable")
 	}
+	taskNames := importRecordNames(data.Tasks)
+	policyNames := importRecordNames(data.Policies)
+	tasks := newConfigImportTableSnapshot("tasks", "id", "name IN ?", taskNames)
+	if len(policyNames) > 0 {
+		if len(taskNames) > 0 {
+			tasks = newConfigImportTableSnapshot("tasks", "id", "name IN ? OR policy_id IN (SELECT id FROM policies WHERE name IN ?)", taskNames, policyNames)
+		} else {
+			tasks = newConfigImportTableSnapshot("tasks", "id", "policy_id IN (SELECT id FROM policies WHERE name IN ?)", policyNames)
+		}
+	}
 	snapshot := &configImportRollbackSnapshot{
 		sshKeys:  newConfigImportTableSnapshot("ssh_keys", "id", "name IN ?", importRecordNames(data.SSHKeys)),
 		nodes:    newConfigImportTableSnapshot("nodes", "id", "name IN ?", importRecordNames(data.Nodes)),
-		policies: newConfigImportTableSnapshot("policies", "id", "name IN ?", importRecordNames(data.Policies)),
-		tasks:    newConfigImportTableSnapshot("tasks", "id", "name IN ?", importRecordNames(data.Tasks)),
+		policies: newConfigImportTableSnapshot("policies", "id", "name IN ?", policyNames),
+		tasks:    tasks,
 	}
 	settingKeys := make([]string, 0, len(settingsPlan))
 	for _, setting := range settingsPlan {

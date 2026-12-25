@@ -368,6 +368,14 @@ func (service *Service) CommitCreate(ctx context.Context, request CommitCreateRe
 	if err != nil || frozen.Digest != request.Selection.Digest {
 		return CommitCreateResult{}, ErrInvalidSelection
 	}
+	for i, item := range frozen.Items {
+		if i > 0 && frozen.Items[i-1].Ref.RecoveryPointID == item.Ref.RecoveryPointID {
+			continue
+		}
+		if model.IsProtectedDatabasePoint(service.db.WithContext(ctx), item.Ref.RecoveryPointID) {
+			return CommitCreateResult{}, ErrInvalidSelection
+		}
+	}
 	minimumCiphertextBytes, err := minimumArchiveCiphertextBytesV1(
 		service.config.Selection.MaxLogicalBytes, service.config.Selection.MaxItems, service.config.ChunkBytes,
 	)

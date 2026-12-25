@@ -63,6 +63,7 @@ const IMPORT_ENTITIES: Record<ConfigImportEntity, true> = {
 const IMPORT_WARNING_CODES: Record<ConfigImportWarningCode, true> = {
   invalid_input: true,
   invalid_scope: true,
+  backup_scope_change_blocked: true,
   unresolved_node_scope: true,
   invalid_private_key: true,
   missing_private_key: true,
@@ -92,7 +93,9 @@ const NAME_REFERENCE_CODES: Record<string, true> = {
   invalid_reference: true,
   reference_conflict: true,
 };
+/** Rejections that key and node repair steps cannot fix. */
 const IMPORT_NAME_WARNING_CODES: Record<string, true> = {
+  backup_scope_change_blocked: true,
   duplicate_name: true,
   invalid_reference: true,
   reference_conflict: true,

@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { Download, Maximize2 } from "lucide-react";
+import { Download, FileText, Maximize2 } from "lucide-react";
 import type { NodeRecord, TaskRecord } from "@/types/domain";
 import { Select } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
@@ -30,11 +30,13 @@ export interface LogsFilterBarProps {
   errorCode: string | undefined;
   taskListReady: boolean;
   logActionsDisabled: boolean;
+  diagnosticDisabled: boolean;
   onNodeChange: (value: string) => void;
   onTaskChange: (value: string) => void;
   onKeywordChange: (value: string) => void;
   onReset: () => void;
   onExport: () => void;
+  onDiagnostic: () => void;
   onFullscreen: () => void;
 }
 
@@ -55,11 +57,13 @@ export function LogsFilterBar({
   errorCode,
   taskListReady,
   logActionsDisabled,
+  diagnosticDisabled,
   onNodeChange,
   onTaskChange,
   onKeywordChange,
   onReset,
   onExport,
+  onDiagnostic,
   onFullscreen,
 }: LogsFilterBarProps) {
   const { t } = useTranslation();
@@ -178,6 +182,16 @@ export function LogsFilterBar({
           >
             <Download className="mr-1 size-3.5" aria-hidden="true" />
             {t("common.export")}
+          </Button>
+
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={diagnosticDisabled}
+            onClick={onDiagnostic}
+          >
+            <FileText className="mr-1 size-3.5" aria-hidden="true" />
+            {t("logs.diagnostic.title")}
           </Button>
 
           <Button

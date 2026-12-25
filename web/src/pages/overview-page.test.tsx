@@ -118,7 +118,8 @@ const defaultHealth: BackupHealthData = {
   latestVerifiedBackupAt: "2026-05-17T00:30:00Z",
   staleNodes: [{ nodeId: 2, nodeName: "Node-002", lastBackupAt: null, hoursSince: 0 }],
   degradedPolicies: [{ policyId: 2, policyName: "failing-policy", consecutiveFailures: 3, lastFailedAt: "2026-05-17T00:10:00Z" }],
-  healthTrend: [{ date: "2026-05-17", total: 5, success: 4, rate: 80 }],
+  healthTrend: [{ date: "2026-05-17", total: 5, success: 4, failed: 1, rate: 80 }],
+  recentRuns: [],
   summary: {
     totalNodes: 2,
     neverBackedUp: 1,

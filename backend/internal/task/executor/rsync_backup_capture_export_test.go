@@ -16,6 +16,95 @@ import (
 	"xirang/backend/internal/model"
 )
 
+func TestDatabaseOnlyRsyncCapture(t *testing.T) {
+	task := model.Task{ExecutorType: "rsync", RsyncTarget: filepath.Join(t.TempDir(), "target"), RsyncBinary: backupCaptureBinary(t)}
+	payload := "database dump\n"
+	export := &RsyncExport{Filename: ".xirang-postgres.sql", DatabaseOnly: true, Write: func(_ context.Context, w io.Writer) error {
+		_, err := io.WriteString(w, payload)
+		return err
+	}}
+	capture, err := PrepareRsyncBackupCaptureWithExport(context.Background(), task, nil, nil, export)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = capture.Close() })
+	manifest, err := model.DecodeRsyncCaptureManifest(capture.Manifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte(payload))
+	if manifest.Layout != model.TaskRunCaptureLayoutDirectoryContents || manifest.Root != "" || len(manifest.Entries) != 2 ||
+		manifest.Entries[1].Path != export.Filename || manifest.Entries[1].SHA256 != hex.EncodeToString(hash[:]) {
+		t.Fatalf("invalid database-only evidence: %+v", manifest)
+	}
+	if code, err := capture.Run(context.Background(), task, nil, nil); code != 0 || err != nil {
+		t.Fatalf("run=%d err=%v", code, err)
+	}
+	if err := VerifyRsyncCaptureManifestTarget(context.Background(), task, capture.Manifest()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(task.RsyncTarget, export.Filename), []byte("tampered"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyRsyncCaptureManifestTarget(context.Background(), task, capture.Manifest()); err == nil {
+		t.Fatal("modified target accepted")
+	}
+}
+
+func TestDatabaseOnlyCaptureRejectsInvalidOrFailedExport(t *testing.T) {
+	for _, mode := range []string{"missing", "not-database-only", "unexpected-source", "invalid-name", "empty", "failure", "modified", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+			task := model.Task{RsyncTarget: t.TempDir()}
+			failure := errors.New("dump failure")
+			export := &RsyncExport{Filename: ".xirang-postgres.sql", DatabaseOnly: true, Write: func(_ context.Context, w io.Writer) error {
+				if mode == "empty" {
+					return nil
+				}
+				if _, err := io.WriteString(w, "dump"); err != nil {
+					return err
+				}
+				if mode == "failure" {
+					return failure
+				}
+				if mode == "modified" {
+					_, err := w.(*rsyncExportWriter).file.WriteAt([]byte("evil"), 0)
+					return err
+				}
+				return nil
+			}}
+			switch mode {
+			case "missing":
+				export = nil
+			case "not-database-only":
+				export.DatabaseOnly = false
+			case "unexpected-source":
+				task.RsyncSource = "/must-not-be-read"
+			case "invalid-name":
+				export.Filename = "../escape"
+			}
+			ctx := context.Background()
+			if mode == "canceled" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			capture, err := PrepareRsyncBackupCaptureWithExport(ctx, task, nil, nil, export)
+			if err == nil || capture != nil {
+				t.Fatalf("failure accepted: capture=%v err=%v", capture, err)
+			}
+			if mode == "failure" && !errors.Is(err, failure) {
+				t.Fatalf("lost export error: %v", err)
+			}
+			files, err := filepath.Glob(filepath.Join(tmp, "xirang-rsync-backup-capture-*"))
+			if err != nil || len(files) != 0 {
+				t.Fatalf("capture leaked: %v, %v", files, err)
+			}
+		})
+	}
+}
+
 func TestRsyncBackupCaptureExportDirectoryLayouts(t *testing.T) {
 	for _, contents := range []bool{false, true} {
 		t.Run(fmt.Sprintf("contents=%t", contents), func(t *testing.T) {

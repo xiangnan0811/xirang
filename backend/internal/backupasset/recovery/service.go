@@ -2350,6 +2350,12 @@ func loadValidatedSource(ctx context.Context, tx *gorm.DB, repositoryID, recover
 		return validatedSource{}, ErrRecoverySourceUnavailable
 	}
 
+	// A protected historic dump is available only through the audited,
+	// scan-gated download flow, never as a recovery workload.
+	if model.IsProtectedDatabasePoint(tx.WithContext(ctx), recoveryPointID) {
+		return validatedSource{}, ErrRecoverySourceUnavailable
+	}
+
 	var point recoveryPointSourceRow
 	result = tx.WithContext(ctx).Table("recovery_points").Clauses(recoverySourceRowLock()).
 		Select("id, repository_id, encrypted_provider_locator, semantics, state, observed_at, source_fingerprint, manifest_digest_algorithm, manifest_digest, physical_availability, composed_source").

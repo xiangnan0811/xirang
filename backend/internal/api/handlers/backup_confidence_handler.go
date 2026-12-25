@@ -169,6 +169,10 @@ func (h *BackupConfidenceHandler) loadVisiblePolicies(c *gin.Context) ([]model.P
 }
 func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model.Policy) (confidencePolicyContext, error) {
 	ctx := confidencePolicyContext{Policy: policy}
+	ownedIDs, needFilter, err := ownershipNodeFilter(c, h.db)
+	if err != nil {
+		return ctx, err
+	}
 	targetNodeIDs := make([]uint, 0, len(policy.Nodes))
 	for _, node := range policy.Nodes {
 		targetNodeIDs = append(targetNodeIDs, node.ID)
@@ -207,41 +211,49 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 		taskIDs = append(taskIDs, task.ID)
 	}
 	if len(taskIDs) > 0 {
-		latestRun, err := h.loadLatestRun(c, taskIDs, "")
+		latestRun, err := h.loadLatestRun(c, taskIDs, ownedIDs, needFilter, "")
 		if err != nil {
 			return ctx, err
 		}
 		ctx.LatestRun = latestRun
 
 		backupPredicate := backuphealth.ClassifiedAttemptPredicate("")
-		latestBackupRun, err := h.loadLatestRun(c, taskIDs, backupPredicate)
+		latestBackupRun, err := h.loadLatestRun(c, taskIDs, ownedIDs, needFilter, backupPredicate)
 		if err != nil {
 			return ctx, err
 		}
 		ctx.LatestBackupRun = latestBackupRun
 
-		latestCompletion, err := backuphealth.LatestVerifiedForTasks(c.Request.Context(), h.db, taskIDs)
-		if err != nil {
-			return ctx, err
+		if needFilter {
+			var completion model.BackupCompletion
+			err := h.db.WithContext(c.Request.Context()).Where("task_id IN ? AND node_id IN ? AND evidence_status = ?", taskIDs, ownedIDs, model.BackupCompletionEvidenceVerified).
+				Order("completed_at desc, id desc").First(&completion).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return ctx, err
+			}
+			if err == nil {
+				ctx.LatestCompletion = &completion
+			}
+		} else {
+			latestCompletion, err := backuphealth.LatestVerifiedForTasks(c.Request.Context(), h.db, taskIDs)
+			if err != nil {
+				return ctx, err
+			}
+			ctx.LatestCompletion = latestCompletion
 		}
-		ctx.LatestCompletion = latestCompletion
 	}
 
 	// Only attach drill evidence when the operator can see both ends:
 	// source task (via visible taskIDs) AND sandbox node (owned set).
 	// No visible tasks → no policy-wide fallback (would leak unowned drills).
 	if len(taskIDs) > 0 {
-		ownedIDs, needFilter, ownErr := ownershipNodeFilter(c, h.db)
-		if ownErr != nil {
-			return ctx, ownErr
-		}
 		drillQuery := h.db.WithContext(c.Request.Context()).
 			Where("policy_id = ? AND task_id IN ?", policy.ID, taskIDs)
 		if needFilter {
 			if len(ownedIDs) == 0 {
 				// No owned nodes → no sandbox authorization.
 			} else {
-				drillQuery = drillQuery.Where("sandbox_node_id IN ?", ownedIDs)
+				drillQuery = drillQuery.Where("sandbox_node_id IN ? AND task_run_id IN (SELECT id FROM task_runs WHERE node_id_snapshot IN ?)", ownedIDs, ownedIDs)
 			}
 		}
 		if !needFilter || len(ownedIDs) > 0 {
@@ -265,9 +277,12 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 	return ctx, nil
 }
 
-func (h *BackupConfidenceHandler) loadLatestRun(c *gin.Context, taskIDs []uint, extraWhere string, args ...interface{}) (*model.TaskRun, error) {
+func (h *BackupConfidenceHandler) loadLatestRun(c *gin.Context, taskIDs, ownedIDs []uint, needFilter bool, extraWhere string, args ...interface{}) (*model.TaskRun, error) {
 	var run model.TaskRun
 	query := h.db.WithContext(c.Request.Context()).Where("task_id IN ?", taskIDs)
+	if needFilter {
+		query = query.Where("node_id_snapshot IN ?", ownedIDs)
+	}
 	if strings.TrimSpace(extraWhere) != "" {
 		query = query.Where(extraWhere, args...)
 	}
@@ -358,6 +373,11 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 	}
 
 	if ctx.LatestRun != nil && (ctx.LatestBackupRun == nil || ctx.LatestRun.ID != ctx.LatestBackupRun.ID) && (ctx.LatestRun.Status == "failed" || ctx.LatestRun.Status == "canceled") {
+		item.Evidence = append(item.Evidence, backupConfidenceEvidence{
+			Type: "task_attempt", Status: ctx.LatestRun.Status,
+			Message:    buildRunEvidenceMessage(ctx.LatestRun, "最近任务执行"),
+			ObservedAt: preferredRunTime(ctx.LatestRun), TaskID: ctx.LatestRun.TaskID, TaskRunID: ctx.LatestRun.ID,
+		})
 		severity := "warning"
 		penalty := 12
 		if ctx.LatestRun.TriggerType == "drill" {
@@ -387,7 +407,7 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 		}
 	}
 	if ctx.LatestDrill == nil {
-		item.addFinding("drill_missing", "warning", "缺少恢复演练证据", 20, "inspect_recovery_point", "生产演练未开放，请在备份文件中检查具体恢复点的限制")
+		item.addFinding("drill_missing", "warning", "缺少恢复演练证据，生产演练未开放", 20, "inspect_recovery_point", "生产演练未开放，请在备份文件中检查具体恢复点的限制")
 		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "drill", Status: "missing", Message: buildDrillEvidenceMessage(nil)})
 	} else {
 		item.Evidence = append(item.Evidence, backupConfidenceEvidence{
@@ -492,7 +512,7 @@ func buildRunEvidenceMessage(run *model.TaskRun, prefix string) string {
 
 func buildDrillEvidenceMessage(e *model.RestoreDrillEvidence) string {
 	if e == nil {
-		return "没有恢复演练证据"
+		return "没有恢复演练证据；生产演练未开放"
 	}
 	parts := []string{"恢复演练状态 " + e.Status}
 	if e.FailedStep != "" {

@@ -27,6 +27,7 @@ type backupHealthData struct {
 	DegradedPolicies       []backupHealthDegradedPolicy `json:"degraded_policies"`
 	DegradedCount          int                          `json:"degraded_count"`
 	Trend                  []backupHealthTrendPoint     `json:"trend"`
+	RecentRuns             []backupHealthRecentRun      `json:"recent_runs"`
 	Summary                backupHealthSummary          `json:"summary"`
 	GeneratedAt            string                       `json:"generated_at"`
 }
@@ -38,14 +39,31 @@ type backupHealthStaleNode struct {
 }
 
 type backupHealthDegradedPolicy struct {
-	ID   uint   `json:"id"`
-	Name string `json:"name"`
+	ID                  uint       `json:"id"`
+	Name                string     `json:"name"`
+	ConsecutiveFailures int        `json:"consecutive_failures"`
+	LastFailedAt        *time.Time `json:"last_failed_at" extensions:"x-nullable"`
 }
 
 type backupHealthTrendPoint struct {
-	Date    string `json:"date"`
-	Total   int    `json:"total"`
-	Success int    `json:"success"`
+	Date        string   `json:"date"`
+	Total       int      `json:"total"`
+	Success     int      `json:"success"`
+	Failed      int      `json:"failed"`
+	SuccessRate *float64 `json:"success_rate" extensions:"x-nullable"`
+}
+
+type backupHealthRecentRun struct {
+	ID          uint       `json:"id"`
+	TaskID      uint       `json:"task_id"`
+	TaskName    string     `json:"task_name"`
+	NodeID      uint       `json:"node_id"`
+	NodeName    string     `json:"node_name"`
+	Status      string     `json:"status"`
+	TriggerType string     `json:"trigger_type"`
+	StartedAt   *time.Time `json:"started_at"`
+	FinishedAt  *time.Time `json:"finished_at" extensions:"x-nullable"`
+	DurationMs  *int64     `json:"duration_ms" extensions:"x-nullable"`
 }
 
 type backupHealthSummary struct {
@@ -131,16 +149,18 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 	// 2. 降级策略：最近 3 次 task_run 全部失败的策略
 	// Operator: require current policy ownership and owned-node run snapshots.
 	type policyRunInfo struct {
-		PolicyID   uint   `gorm:"column:policy_id"`
-		PolicyName string `gorm:"column:policy_name"`
-		Status     string `gorm:"column:status"`
+		PolicyID   uint       `gorm:"column:policy_id"`
+		PolicyName string     `gorm:"column:policy_name"`
+		Status     string     `gorm:"column:status"`
+		FinishedAt *time.Time `gorm:"column:finished_at"`
+		CreatedAt  time.Time  `gorm:"column:created_at"`
 	}
 	var runInfos []policyRunInfo
 	// Attempts remain classified from immutable TaskRun snapshots for the
 	// denominator. A verified completion fact is the only success signal; this
 	// also handles a managed commit becoming durable before its TaskRun settles.
 	degradedSQL := `
-		SELECT t.policy_id AS policy_id, p.name AS policy_name,
+		SELECT t.policy_id AS policy_id, p.name AS policy_name, tr.finished_at, tr.created_at,
 			CASE
 				WHEN EXISTS (
 					SELECT 1 FROM backup_completions bc
@@ -160,34 +180,37 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 		degradedArgs = append([]any{middleware.CurrentUserID(c)}, degradedArgs...)
 	}
 	degradedSQL += `
-		ORDER BY t.policy_id, tr.created_at DESC`
+		ORDER BY t.policy_id, tr.created_at DESC, tr.id DESC`
 	if err := h.db.WithContext(ctx).Raw(degradedSQL, degradedArgs...).Scan(&runInfos).Error; err != nil {
 		respondInternalError(c, err)
 		return
 	}
 
 	degradedPolicies := make([]backupHealthDegradedPolicy, 0)
-	policyRuns := make(map[uint][]string)
-	policyNames := make(map[uint]string)
+	policyFailures := make(map[uint]*backupHealthDegradedPolicy)
+	stoppedPolicies := make(map[uint]bool)
 	for _, ri := range runInfos {
-		if len(policyRuns[ri.PolicyID]) < 3 {
-			policyRuns[ri.PolicyID] = append(policyRuns[ri.PolicyID], ri.Status)
-			policyNames[ri.PolicyID] = ri.PolicyName
-		}
-	}
-	for pid, statuses := range policyRuns {
-		if len(statuses) < 3 {
+		if stoppedPolicies[ri.PolicyID] {
 			continue
 		}
-		allFailed := true
-		for _, s := range statuses {
-			if s != "failed" {
-				allFailed = false
-				break
-			}
+		if ri.Status != "failed" {
+			stoppedPolicies[ri.PolicyID] = true
+			continue
 		}
-		if allFailed {
-			degradedPolicies = append(degradedPolicies, backupHealthDegradedPolicy{ID: pid, Name: policyNames[pid]})
+		entry := policyFailures[ri.PolicyID]
+		if entry == nil {
+			failedAt := ri.FinishedAt
+			if failedAt == nil {
+				failedAt = &ri.CreatedAt
+			}
+			entry = &backupHealthDegradedPolicy{ID: ri.PolicyID, Name: ri.PolicyName, LastFailedAt: failedAt}
+			policyFailures[ri.PolicyID] = entry
+		}
+		entry.ConsecutiveFailures++
+	}
+	for _, policy := range policyFailures {
+		if policy.ConsecutiveFailures >= 3 {
+			degradedPolicies = append(degradedPolicies, *policy)
 		}
 	}
 
@@ -205,9 +228,10 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 		trendMap[day] = &trend[i]
 	}
 	type trendRow struct {
-		Day    string `gorm:"column:day"`
-		Status string `gorm:"column:status"`
-		Cnt    int    `gorm:"column:cnt"`
+		Day       string `gorm:"column:day"`
+		Status    string `gorm:"column:status"`
+		RunStatus string `gorm:"column:run_status"`
+		Cnt       int    `gorm:"column:cnt"`
 	}
 	// SQLite's UTC cutover stored whole-second text without an offset, while
 	// current writes include one. A whole-second bound compares correctly to both.
@@ -229,9 +253,9 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 	caseExpr := "CASE " + strings.Join(caseBranches, " ") + " END"
 	args = append(args, boundary(trendStart), boundary(trendEnd))
 	trendSQL := fmt.Sprintf(`
-		SELECT classified.day, classified.status, COUNT(*) AS cnt
+		SELECT classified.day, classified.status, classified.run_status, COUNT(*) AS cnt
 		FROM (
-			SELECT %s AS day,
+			SELECT %s AS day, tr.status AS run_status,
 				CASE
 					WHEN EXISTS (
 						SELECT 1 FROM backup_completions bc
@@ -249,7 +273,7 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 	}
 	trendSQL += `
 		) AS classified
-		GROUP BY classified.day, classified.status`
+		GROUP BY classified.day, classified.status, classified.run_status`
 	var rows []trendRow
 	if err := h.db.WithContext(ctx).Raw(trendSQL, args...).Scan(&rows).Error; err != nil {
 		respondInternalError(c, err)
@@ -264,6 +288,40 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 		if item.Status == "success" {
 			tp.Success += item.Cnt
 		}
+		if item.RunStatus == "failed" {
+			tp.Failed += item.Cnt
+		}
+	}
+	for i := range trend {
+		if trend[i].Total > 0 {
+			rate := 100 * float64(trend[i].Success) / float64(trend[i].Total)
+			trend[i].SuccessRate = &rate
+		}
+	}
+
+	// The recent list shows executions, not the mutable Task status. Both
+	// snapshot and current task ownership are needed for safe task links.
+	var recentRuns []backupHealthRecentRun
+	recentSQL := `SELECT tr.id, tr.task_id, t.name AS task_name,
+		tr.node_id_snapshot AS node_id, COALESCE(n.name, '') AS node_name,
+		tr.status, tr.trigger_type, tr.started_at, tr.finished_at,
+		CASE WHEN tr.finished_at IS NOT NULL THEN tr.duration_ms ELSE NULL END AS duration_ms
+		FROM task_runs tr JOIN tasks t ON t.id = tr.task_id
+		LEFT JOIN nodes n ON n.id = tr.node_id_snapshot
+		WHERE tr.started_at IS NOT NULL AND ` + backuphealth.ClassifiedAttemptPredicate("tr")
+	var recentArgs []any
+	if needFilter {
+		recentSQL = `WITH owned_nodes AS (SELECT node_id FROM node_owners WHERE user_id = ?) ` + recentSQL
+		recentSQL += ` AND tr.node_id_snapshot IN (SELECT node_id FROM owned_nodes) AND t.node_id IN (SELECT node_id FROM owned_nodes)`
+		recentArgs = append(recentArgs, middleware.CurrentUserID(c))
+	}
+	recentSQL += ` ORDER BY tr.started_at DESC, tr.id DESC LIMIT 8`
+	if err := h.db.WithContext(ctx).Raw(recentSQL, recentArgs...).Scan(&recentRuns).Error; err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if recentRuns == nil {
+		recentRuns = []backupHealthRecentRun{}
 	}
 	// 4. 汇总统计（scoped）
 	var totalNodes int64
@@ -304,6 +362,7 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 		DegradedPolicies:       degradedPolicies,
 		DegradedCount:          len(degradedPolicies),
 		Trend:                  trend,
+		RecentRuns:             recentRuns,
 		Summary: backupHealthSummary{
 			TotalNodes:    totalNodes,
 			TotalPolicies: totalPolicies,
@@ -323,6 +382,7 @@ func emptyBackupHealth(now time.Time, staleHours int) backupHealthData {
 		StaleThresholdHours: staleHours,
 		DegradedPolicies:    []backupHealthDegradedPolicy{},
 		Trend:               trend,
+		RecentRuns:          []backupHealthRecentRun{},
 		GeneratedAt:         now.Format(time.RFC3339),
 	}
 }

@@ -178,6 +178,28 @@ function toNumberOrNull(value: string): number | null {
   return parsed;
 }
 
+export type PolicyManagedSource = "database_only" | "directory";
+
+/** The bound policy owns the source of a task it generated; a manual or relinked task owns its own. */
+function policyManagedSource(
+  task: TaskRecord | null,
+  draft: TaskDraft,
+  policies: PolicyRecord[],
+): PolicyManagedSource | null {
+  if (
+    task?.source !== "policy"
+    || !task.policyId
+    || draft.policyId !== String(task.policyId)
+    || draft.executorType !== "rsync"
+  ) {
+    return null;
+  }
+  const policy = policies.find((item) => item.id === task.policyId);
+  // Only a database-only policy generates an Rsync task without a source, even while policies are unavailable.
+  if (policy ? policy.backupScope === "database_only" : !task.rsyncSource?.trim()) return "database_only";
+  return policy?.backupScope === "database_and_files" || policy?.legacyExportSource ? "directory" : null;
+}
+
 function parseTransfersField(value: string): number {
   const trimmed = value.trim();
   if (trimmed === "") {
@@ -448,6 +470,12 @@ export function TaskEditorDialog({
 
   const selectedPolicy = policies.find((policy) => String(policy.id) === draft.policyId);
   const rsyncSourceOptional = !isEditing && Boolean(selectedPolicy?.sourcePath?.trim());
+  const managedSource = policyManagedSource(effectiveEditingTask, draft, policies);
+  const boundPolicyId = effectiveEditingTask?.policyId ? String(effectiveEditingTask.policyId) : "";
+  // Relinking turns a generated task into a manual one, which never exports the database.
+  const losesDatabaseExport = effectiveEditingTask?.source === "policy"
+    && draft.policyId !== boundPolicyId
+    && Boolean(policies.find((policy) => String(policy.id) === boundPolicyId)?.appProfile);
 
   // Load app credentials only while editable composed sources are shown (reading them needs
   // app_credentials:read, which read-only roles lack); the request key also tracks retries.
@@ -542,7 +570,11 @@ export function TaskEditorDialog({
 
   const handleSave = async () => {
     if (saveInFlightRef.current || saving || reloading || needsReload || conflict || archived || effectiveEditingTask?.archived) return;
-    const currentDraft = draftRef.current;
+    const sourceManaged = policyManagedSource(effectiveEditingTask, draftRef.current, policies) !== null;
+    // A source typed while another executor was selected must not override the policy's.
+    const currentDraft = sourceManaged
+      ? { ...draftRef.current, rsyncSource: effectiveEditingTask?.rsyncSource ?? "" }
+      : draftRef.current;
     const dependsOnTaskId = toNumberOrNull(currentDraft.dependsOnTaskId);
     const nextErrors: {
       name?: string | null;
@@ -557,7 +589,7 @@ export function TaskEditorDialog({
     if (!currentDraft.name.trim()) {
       nextErrors.name = t("taskCreate.errorNameRequired");
     }
-    if (currentDraft.executorType === "rsync" && !rsyncSourceOptional && !currentDraft.rsyncSource.trim()) {
+    if (currentDraft.executorType === "rsync" && !rsyncSourceOptional && !sourceManaged && !currentDraft.rsyncSource.trim()) {
       nextErrors.rsyncSource = t("taskCreate.errorRsyncSourceRequired");
     }
     if (!dependsOnTaskId && !cronBuilderValid) {
@@ -737,9 +769,14 @@ export function TaskEditorDialog({
         tasks={tasks}
         editingTask={effectiveEditingTask}
         allowComposedExecutor={isEditing ? editingComposed : canEditComposedSources}
+        lockedByPolicy={managedSource === "database_only"}
         saving={fieldsDisabled}
         errors={errors}
       />
+
+      {losesDatabaseExport ? (
+        <InlineAlert tone="warning">{t("taskCreate.policyDetachWarning")}</InlineAlert>
+      ) : null}
 
       <TaskSchedule
         draft={draft}
@@ -757,6 +794,8 @@ export function TaskEditorDialog({
         savedTarget={effectiveEditingTask?.rsyncTarget}
         managedRclone={managedRclone}
         rsyncSourceOptional={rsyncSourceOptional}
+        managedSource={managedSource}
+        savedSource={effectiveEditingTask?.rsyncSource}
         errors={errors}
       />
 

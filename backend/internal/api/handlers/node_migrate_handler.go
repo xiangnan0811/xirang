@@ -216,6 +216,9 @@ func (h *NodeHandler) Migrate(c *gin.Context) {
 				return fmt.Errorf("任务 %d 未保持暂停状态，拒绝数据库切换", current.ID)
 			}
 		}
+		if err := rejectProtectedNodeMigration(tx, taskSnapshotsIDs(taskSnapshots)); err != nil {
+			return err
+		}
 		var activeRuns int64
 		if err := tx.Model(&model.TaskRun{}).
 			Where("task_id IN ? AND status IN ?", taskSnapshotsIDs(taskSnapshots), model.TaskRunActiveStatuses()).
@@ -358,6 +361,27 @@ func (h *NodeHandler) Migrate(c *gin.Context) {
 
 // requireMigrationQuiescence fails closed unless every source task is already
 // paused/disabled and has no durable pending, running, or retrying execution.
+var errProtectedNodeMigration = errors.New("源节点包含绑定到原节点的数据库副本，不能迁移这些任务。请在目标节点新建独立策略并保留原任务。")
+
+func rejectProtectedNodeMigration(db *gorm.DB, ids []uint) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	for _, table := range []any{&model.DatabaseBackupRepair{}, &model.DatabaseBackupArtifact{}} {
+		if !db.Migrator().HasTable(table) && !db.Migrator().HasTable("schema_migrations") {
+			continue
+		}
+		var count int64
+		if err := db.Model(table).Where("task_id IN ?", ids).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			return errProtectedNodeMigration
+		}
+	}
+	return nil
+}
+
 func requireMigrationQuiescence(db *gorm.DB, tasks []model.Task) error {
 	if db == nil {
 		return fmt.Errorf("迁移数据库不可用")
@@ -374,6 +398,9 @@ func requireMigrationQuiescence(db *gorm.DB, tasks []model.Task) error {
 		if task.Status == model.TaskRunStatusRunning || task.Status == model.TaskRunStatusRetrying {
 			return fmt.Errorf("源节点任务仍在运行（task_id=%d），已拒绝迁移", task.ID)
 		}
+	}
+	if err := rejectProtectedNodeMigration(db, taskIDs); err != nil {
+		return err
 	}
 	var activeRuns int64
 
@@ -472,7 +499,11 @@ func migrationTargetOwners(db *gorm.DB) ([]policy.TargetOwner, error) {
 		}
 		targetOwners = append(targetOwners, owner)
 	}
-	return targetOwners, nil
+	protected, err := policy.ProtectedTargets(db)
+	if err != nil {
+		return nil, err
+	}
+	return append(targetOwners, protected...), nil
 }
 
 func planMigrationTargets(tasks []model.Task, targetNode model.Node, existingOwners []policy.TargetOwner) (results []DataMigrateItem, targets map[uint]string, err error) {

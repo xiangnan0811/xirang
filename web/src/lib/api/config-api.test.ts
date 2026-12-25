@@ -323,6 +323,23 @@ describe("config api", () => {
     };
   }
 
+  it("keeps a blocked backup scope change in the preview warnings", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: {
+        ...completePreviewFixture("overwrite"),
+        warnings: [{ entity: "policies", index: 0, name: "nightly", code: "backup_scope_change_blocked" }],
+      },
+    })));
+
+    const result = await api.previewConfig("auth-marker", { policies: [{ name: "nightly" }] }, "overwrite");
+
+    expect(result.warnings).toEqual([
+      { entity: "policies", index: 0, name: "nightly", code: "backup_scope_change_blocked" },
+    ]);
+  });
+
   it("maps a complete backend preview without proof, grant, or unknown fields", async () => {
     fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
       code: 0,

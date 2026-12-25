@@ -832,6 +832,31 @@ func (m *Manager) runTaskWithContext(
 		return
 	}
 	nLock.Unlock()
+	noWrite := false
+	diagnostic := model.TaskRunDiagnostic{Stage: "preparation", WriteStarted: &noWrite}
+	if taskEntity.Policy != nil {
+		diagnostic.BackupScope = taskEntity.Policy.BackupScope
+		diagnostic.AppProfile = taskEntity.Policy.AppProfile
+	}
+	if taskEntity.ExecutorType == "rsync" {
+		diagnostic.TargetType = "local"
+		if strings.TrimSpace(taskEntity.Node.Host) != "" {
+			diagnostic.SourceType = "ssh"
+		} else {
+			diagnostic.SourceType = "local"
+		}
+	} else {
+		diagnostic.TargetType = strings.ToLower(strings.TrimSpace(taskEntity.ExecutorType))
+	}
+	persistDiagnostic := func(stage, reason string) {
+		diagnostic.Stage, diagnostic.Reason = stage, reason
+		if err := m.db.WithContext(context.WithoutCancel(runCtx)).Model(&model.TaskRun{}).
+			Where("id = ? AND task_id = ? AND status = ?", runID, taskID, model.TaskRunStatusRunning).
+			Update("diagnostic_json", model.EncodeTaskRunDiagnostic(diagnostic)).Error; err != nil {
+			logger.Module("task").Warn().Uint("task_run_id", runID).Err(err).Msg("保存任务诊断失败")
+		}
+	}
+	persistDiagnostic("preparation", "")
 	tasksActive.Inc()
 	defer tasksActive.Dec()
 
@@ -848,12 +873,13 @@ func (m *Manager) runTaskWithContext(
 
 	export, err := m.prepareProfileExport(execCtx, &taskEntity)
 	if err != nil {
+		persistDiagnostic("preparation", "preparation_failed")
 		errorMsg := sanitizeTaskLastError(fmt.Sprintf("准备应用感知备份失败: %v", err))
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", errorMsg, taskEntity.Status)
 		failedAt := time.Now().UTC()
 		if terminalErr := m.failTaskExecutionBeforeExecutor(runCtx, taskID, runID,
 			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": errorMsg},
-			map[string]interface{}{"finished_at": &failedAt, "last_error": errorMsg}); terminalErr != nil {
+			map[string]interface{}{"finished_at": &failedAt, "last_error": errorMsg, "diagnostic_json": model.EncodeTaskRunDiagnostic(diagnostic)}); terminalErr != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("app-profile hook render terminal persistence failed")
 			return
 		}
@@ -900,6 +926,7 @@ func (m *Manager) runTaskWithContext(
 		hookErr := m.hookRunFunc(hookCtx, taskEntity, taskEntity.Policy.PreHook)
 		hookCancel()
 		if hookErr != nil {
+			persistDiagnostic("preparation", "preparation_failed")
 			errorMsg := sanitizeTaskLastError(fmt.Sprintf("pre-hook 执行失败: %v", hookErr))
 			m.logDispatcher.Dispatch(taskID, runIDPtr, "error", errorMsg, taskEntity.Status)
 			failedAt := time.Now().UTC()
@@ -932,6 +959,7 @@ func (m *Manager) runTaskWithContext(
 		return
 	}
 	if err := m.validateReservedRuntimeTaskPaths(execCtx, taskEntity); err != nil {
+		persistDiagnostic("preparation", "preparation_failed")
 		message := err.Error()
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", message, taskEntity.Status)
 		failedAt := time.Now().UTC()
@@ -962,6 +990,7 @@ func (m *Manager) runTaskWithContext(
 	captureAttempted := isLegacyMutableRsyncTask(taskEntity)
 	captureError := ""
 	if captureAttempted {
+		persistDiagnostic("capture", "")
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "开始生成 Rsync 备份捕获副本", taskEntity.Status)
 		backupCapture, err = executor.PrepareRsyncBackupCaptureWithExport(execCtx, taskEntity, func(level, message string) {
 			m.logDispatcher.Dispatch(taskID, runIDPtr, level, message, taskEntity.Status)
@@ -992,6 +1021,11 @@ func (m *Manager) runTaskWithContext(
 			}
 		}
 		if execCtx.Err() != nil || runCtx.Err() != nil {
+			interruptReason := "canceled"
+			if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+				interruptReason = "timeout"
+			}
+			persistDiagnostic("capture", interruptReason)
 			captureContextErr := execCtx.Err()
 			if captureContextErr == nil {
 				captureContextErr = runCtx.Err()
@@ -1019,6 +1053,7 @@ func (m *Manager) runTaskWithContext(
 		}
 	}
 	if export != nil && captureAttempted && captureError != "" {
+		persistDiagnostic("capture", "capture_failed")
 		message := "数据库导出物未能纳入备份，已停止传输。" + captureError
 		// These are allowlisted user messages. Never expose SSH diagnostics,
 		// server replies or capture paths alongside them.
@@ -1032,7 +1067,7 @@ func (m *Manager) runTaskWithContext(
 		failedAt := time.Now().UTC()
 		if terminalErr := m.failTaskExecutionBeforeExecutor(runCtx, taskID, runID,
 			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
-			map[string]interface{}{"finished_at": &failedAt, "last_error": message}); terminalErr != nil {
+			map[string]interface{}{"finished_at": &failedAt, "last_error": message, "diagnostic_json": model.EncodeTaskRunDiagnostic(diagnostic)}); terminalErr != nil {
 			logger.Module("task").Warn().Uint("task_run_id", runID).Err(terminalErr).Msg("profile capture failure persistence failed")
 			return
 		}
@@ -1058,6 +1093,7 @@ func (m *Manager) runTaskWithContext(
 			return &executor.NoProcessStartError{Err: err}
 		}
 		if !mutableWriterAttempted {
+			persistDiagnostic("transfer", "")
 			return nil
 		}
 		generationState := model.TaskRunGenerationStateDirty
@@ -1074,6 +1110,7 @@ func (m *Manager) runTaskWithContext(
 		if m.afterLegacyRsyncGenerationArm != nil {
 			m.afterLegacyRsyncGenerationArm()
 		}
+		persistDiagnostic("transfer", "")
 		return nil
 	}
 	if ownership != nil && !ownership.beginProvider() {
@@ -1093,24 +1130,47 @@ func (m *Manager) runTaskWithContext(
 	if captureAttempted && captureError != "" && backupCapture == nil && execCtx.Err() == nil && runCtx.Err() == nil {
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", "备份捕获证据不可用，将重新读取源进行普通传输: "+captureError, taskEntity.Status)
 	}
+	diagnostic.WriteStarted = nil // A crash or uncertain provider result cannot prove whether a write began.
+	persistDiagnostic("admission", "")
 	providerResult := m.executeProviderWithCapture(execCtx, taskEntity, runID, reason, chainRunID, armMutableGeneration, func(level, message string) {
 		m.logDispatcher.Dispatch(taskID, runIDPtr, level, message, string(StatusRunning))
 	}, reportProgress, backupCapture, export)
 	exitCode, err := providerResult.ExitCode, providerResult.Err
 	suppressRetry := providerResult.SuppressRetry
+	if providerResult.ExecutorNotInvoked || isNoProcessStartGenerationError(err) {
+		diagnostic.WriteStarted = &noWrite
+	}
+	var legacyBlocked *backupasset.LegacyFallbackBlockedError
+	if errors.As(err, &legacyBlocked) {
+		diagnostic.ProtectionReason = legacyBlocked.Reason
+		persistDiagnostic("admission", "legacy_fallback_blocked")
+	} else if err != nil || exitCode != 0 {
+		stage, why := "transfer", "transfer_failed"
+		if providerResult.ExecutorNotInvoked {
+			stage, why = "admission", "admission_failed"
+		}
+		persistDiagnostic(stage, why)
+	} else {
+		persistDiagnostic("verification", "")
+	}
 	// A database export is mandatory even with sampling disabled. Verify it
 	// before post-hooks, catalog notifications or a verified generation.
 	if export != nil && err == nil && exitCode == 0 {
 		if providerResult.WarningCode != "" || providerResult.Managed == captureAttempted {
 			err = errors.New("未能确认数据库导出物已发布")
 			suppressRetry = true
+			persistDiagnostic("verification", "verification_failed")
 		} else if captureAttempted {
 			if verifyErr := executor.VerifyRsyncCaptureManifestTarget(execCtx, taskEntity, captureManifest); verifyErr != nil {
 				err = fmt.Errorf("数据库备份目标校验失败: %w", verifyErr)
+				persistDiagnostic("verification", "verification_failed")
 			}
 		}
 	}
 	if export != nil && err == nil && exitCode == 0 {
+		verified := true
+		diagnostic.Verified = &verified
+		persistDiagnostic("verification", "")
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "已核验本次数据库导出物入备："+export.Filename, taskEntity.Status)
 	}
 	var remoteUnknownErr *executor.RemoteExecutionUnknownError
@@ -1136,6 +1196,7 @@ func (m *Manager) runTaskWithContext(
 		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || context.Cause(execCtx) != nil))
 	wasTimeout := interruptionAllowed && (errors.Is(err, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded))
 	if wasTimeout {
+		persistDiagnostic(diagnostic.Stage, "timeout")
 		errorMsg := fmt.Sprintf("任务执行超时（>%s），已强制中止", execTimeout)
 		if taskEntity.ExecutorType == "composed" && remoteExecutionUnknown {
 			errorMsg = fmt.Sprintf("任务执行超时（>%s），远端数据库进程及暂存清理未确认", execTimeout)
@@ -1145,7 +1206,7 @@ func (m *Manager) runTaskWithContext(
 		failedStatus := StatusFailed
 		if terminalErr := m.terminalizeTaskRun(runCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &failedStatus,
 			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": errorMsg},
-			StatusFailed, map[string]interface{}{"finished_at": &failedAt, "last_error": errorMsg}); terminalErr != nil {
+			StatusFailed, map[string]interface{}{"finished_at": &failedAt, "last_error": errorMsg, "diagnostic_json": model.EncodeTaskRunDiagnostic(diagnostic)}); terminalErr != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("timeout terminal persistence failed")
 			return
 		}
@@ -1157,6 +1218,7 @@ func (m *Manager) runTaskWithContext(
 
 	wasCanceled := interruptionAllowed && (errors.Is(err, context.Canceled) || errors.Is(execCtx.Err(), context.Canceled) || m.isCanceled(taskID))
 	if wasCanceled {
+		persistDiagnostic(diagnostic.Stage, "canceled")
 		message := "任务已取消"
 		logMessage := "任务执行已取消，进程已中断"
 		if taskEntity.ExecutorType == "composed" && remoteExecutionUnknown {
@@ -1167,7 +1229,7 @@ func (m *Manager) runTaskWithContext(
 		finishedAt := time.Now().UTC()
 		if terminalErr := m.terminalizeTaskRun(runCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &canceledStatus,
 			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
-			StatusCanceled, map[string]interface{}{"finished_at": &finishedAt, "last_error": message}); terminalErr != nil {
+			StatusCanceled, map[string]interface{}{"finished_at": &finishedAt, "last_error": message, "diagnostic_json": model.EncodeTaskRunDiagnostic(diagnostic)}); terminalErr != nil {
 			m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "保存取消状态失败", taskEntity.Status)
 			return
 		}
@@ -1210,6 +1272,7 @@ func (m *Manager) runTaskWithContext(
 		}
 
 		if captureAttempted && captureError != "" {
+			persistDiagnostic("capture", "warning")
 			warningStatus := StatusWarning
 			finishedAt := time.Now().UTC()
 			duration := finishedAt.Sub(now).Milliseconds()
@@ -1245,6 +1308,7 @@ func (m *Manager) runTaskWithContext(
 			verifyStatus = "passed"
 		} else if captureManifest != "" {
 			if verifyErr := executor.VerifyRsyncCaptureManifestTarget(execCtx, taskEntity, captureManifest); verifyErr != nil {
+				persistDiagnostic("verification", "verification_failed")
 				verifyMessage := sanitizeTaskLastError("Rsync 捕获目标校验失败: " + verifyErr.Error())
 				warningStatus := StatusWarning
 				finishedAt := time.Now().UTC()
@@ -1299,6 +1363,7 @@ func (m *Manager) runTaskWithContext(
 			verifyStatus = result.Status
 
 			if result.Status == "warning" || result.Status == "failed" {
+				persistDiagnostic("verification", "warning")
 				verifyMessage := sanitizeTaskLastError(result.Message)
 				warningStatus := StatusWarning
 				finishedAt := time.Now().UTC()
@@ -1343,9 +1408,19 @@ func (m *Manager) runTaskWithContext(
 		terminalCtx := terminalContextAfterWork(execCtx, runCtx)
 		avgThroughput := m.computeRunAverageThroughput(runCtx, taskID, runStartedAt, finishedAt)
 
+		diagnostic.Stage, diagnostic.Reason = "completed", "success"
+		if captureAttempted && backupCapture != nil && verifyStatus == "passed" {
+			started := true
+			diagnostic.WriteStarted = &started
+		}
+		if verifyStatus == "passed" {
+			verified := true
+			diagnostic.Verified = &verified
+		}
 		successStatus := StatusSuccess
 		successRunUpdates := map[string]interface{}{
-			"finished_at": &finishedAt, "duration_ms": duration,
+			"diagnostic_json": model.EncodeTaskRunDiagnostic(diagnostic),
+			"finished_at":     &finishedAt, "duration_ms": duration,
 			"verify_status": verifyStatus, "throughput_mbps": avgThroughput,
 			"last_error": "", "progress": 100,
 		}
@@ -1445,6 +1520,7 @@ func (m *Manager) runTaskWithContext(
 	}
 	runUpdates := map[string]interface{}{
 		"finished_at": &failedAt, "duration_ms": failDuration, "last_error": errorMsg,
+		"diagnostic_json": model.EncodeTaskRunDiagnostic(diagnostic),
 	}
 	if isLegacyMutableRcloneTask(taskEntity) && !noProcessStart {
 		if remoteExecutionUnknown {

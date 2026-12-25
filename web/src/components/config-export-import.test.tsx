@@ -661,6 +661,18 @@ describe("config import outcomes", () => {
     expect(screen.queryByRole("link", { name: "打开节点" })).not.toBeInTheDocument();
   });
 
+  it("explains a blocked backup scope change without key or node repair steps", async () => {
+    const user = userEvent.setup();
+    await settleNameImport(user, [
+      { entity: "policies", index: 0, name: "nightly", code: "backup_scope_change_blocked", message: "RAW_SCOPE" },
+    ], 1);
+
+    await waitFor(() => expect(document.body).toHaveTextContent("请新建策略，确认新备份成功后再停用旧策略。"));
+    expect(document.body).not.toHaveTextContent("修复导入的密钥和节点");
+    expect(screen.queryByRole("link", { name: "打开 SSH 密钥" })).not.toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent("RAW_SCOPE");
+  });
+
   it("shows file correction together with the entity route for each name warning", async () => {
     const user = userEvent.setup();
     await settleNameImport(user, [

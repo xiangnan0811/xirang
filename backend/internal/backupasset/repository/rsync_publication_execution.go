@@ -307,15 +307,15 @@ func (service *PublicationService) prepareRsyncCompatibility(ctx context.Context
 		_ = token.Close()
 		return nil, fmt.Errorf("%w: composed Tasks require managed publication", backupasset.ErrForbidden)
 	}
-	allowed, err := service.history.legacyFallbackAllowed(ctx, taskEntity)
+	protectionReason, err := service.history.legacyFallbackDecision(ctx, taskEntity)
 	if err != nil {
 		_ = token.Close()
 		return nil, err
 	}
-	if !allowed {
+	if protectionReason != "" {
 		service.metrics.ObserveLegacyBlocked(publication.OperationLegacyBackup)
 		_ = token.Close()
-		return nil, fmt.Errorf("%w: %s", backupasset.ErrForbidden, backupasset.FailureLegacyFallbackBlocked)
+		return nil, newLegacyFallbackBlocked(protectionReason)
 	}
 	return newPublicationExecution(service, publication.ModeCompatibility, token, nil, nil, ctx), nil
 }

@@ -150,6 +150,7 @@ describe("OverviewPage a11y smoke", () => {
       staleNodes: [],
       degradedPolicies: [],
       healthTrend: [],
+      recentRuns: [],
       summary: {
         totalNodes: 1,
         neverBackedUp: 0,

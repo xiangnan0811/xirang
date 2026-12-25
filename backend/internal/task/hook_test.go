@@ -13,8 +13,7 @@ import (
 )
 
 // createPolicyForHookTest 创建策略。
-// 注意：不设置 RsyncSource/RsyncTarget 可使校验器快速返回 passed，
-// 因此测试中任务的 RsyncSource/RsyncTarget 留空以避免 SSH 校验。
+// 保留普通 Rsync 来源，留空目标避免钩子夹具进行 SSH 校验。
 func createPolicyForHookTest(t *testing.T, db *gorm.DB, policy model.Policy) model.Policy {
 	t.Helper()
 	if err := db.Create(&policy).Error; err != nil {
@@ -53,6 +52,7 @@ func TestPreHookSuccess(t *testing.T) {
 		Name:         "task-hook-pre-ok",
 		NodeID:       node.ID,
 		ExecutorType: "rsync",
+		RsyncSource:  policy.SourcePath,
 		Status:       string(StatusPending),
 		PolicyID:     &policy.ID,
 	}
@@ -119,6 +119,7 @@ func TestPreHookFailure(t *testing.T) {
 		Name:         "task-hook-pre-fail",
 		NodeID:       node.ID,
 		ExecutorType: "rsync",
+		RsyncSource:  policy.SourcePath,
 		Status:       string(StatusPending),
 		PolicyID:     &policy.ID,
 	}
@@ -204,6 +205,7 @@ func TestPreHookTimeout(t *testing.T) {
 		Name:         "task-hook-pre-timeout",
 		NodeID:       node.ID,
 		ExecutorType: "rsync",
+		RsyncSource:  policy.SourcePath,
 		Status:       string(StatusPending),
 		PolicyID:     &policy.ID,
 	}
@@ -275,6 +277,7 @@ func TestPostHookFailureDoesNotAffectTaskStatus(t *testing.T) {
 		Name:         "task-hook-post-fail",
 		NodeID:       node.ID,
 		ExecutorType: "rsync",
+		RsyncSource:  policy.SourcePath,
 		Status:       string(StatusPending),
 		PolicyID:     &policy.ID,
 	}
@@ -352,6 +355,7 @@ func TestEmptyHookIsNoOp(t *testing.T) {
 		Name:         "task-hook-empty",
 		NodeID:       node.ID,
 		ExecutorType: "rsync",
+		RsyncSource:  policy.SourcePath,
 		Status:       string(StatusPending),
 		PolicyID:     &policy.ID,
 	}
@@ -448,6 +452,7 @@ func TestPreHookDefaultTimeout(t *testing.T) {
 		Name:         "task-hook-default-timeout",
 		NodeID:       node.ID,
 		ExecutorType: "rsync",
+		RsyncSource:  policy.SourcePath,
 		Status:       string(StatusPending),
 		PolicyID:     &policy.ID,
 	}
@@ -504,6 +509,7 @@ func TestBothPreAndPostHooksExecuted(t *testing.T) {
 		Name:         "task-hook-both",
 		NodeID:       node.ID,
 		ExecutorType: "rsync",
+		RsyncSource:  policy.SourcePath,
 		Status:       string(StatusPending),
 		PolicyID:     &policy.ID,
 	}

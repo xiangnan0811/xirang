@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { useEffect } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import type { NavigateFunction } from "react-router-dom";
 import { LogsPage } from "./logs-page";
@@ -72,7 +72,9 @@ const nodesRef: { current: Record<string, unknown> } = { current: {} };
 const tasksRef: { current: Record<string, unknown> } = { current: {} };
 const liveTaskIds: Array<number | undefined> = [];
 const liveOptions: Array<{ taskId?: number; enabled?: boolean }> = [];
-const { getTaskRunMock, getTaskRunLogsMock } = vi.hoisted(() => ({
+const { getTaskRunMock, getTaskRunLogsMock, getTaskRunsMock, getDatabaseRepairMock } = vi.hoisted(() => ({
+  getDatabaseRepairMock: vi.fn(),
+  getTaskRunsMock: vi.fn(),
   getTaskRunMock: vi.fn(),
   getTaskRunLogsMock: vi.fn(),
 }));
@@ -116,9 +118,14 @@ vi.mock("@/lib/api/client", async (importOriginal) => {
       ...actual.apiClient,
       getTaskRun: getTaskRunMock,
       getTaskRunLogs: getTaskRunLogsMock,
+      getTaskRuns: getTaskRunsMock,
     },
   };
 });
+
+vi.mock("@/lib/api/database-repair", () => ({
+  createDatabaseRepairApi: () => ({ getDatabaseRepair: getDatabaseRepairMock }),
+}));
 
 vi.mock("@/context/nodes-context.hooks", () => ({
   useNodesContext: () => nodesRef.current,
@@ -1170,6 +1177,13 @@ const navigateRef: { current: NavigateFunction | null } = { current: null };
 
 type TestIdentity = typeof authRef.current;
 
+interface RunsPage {
+  items: TaskRunRecord[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
 function NavigationProbe() {
   const navigate = useNavigate();
   useEffect(() => {
@@ -2182,5 +2196,162 @@ describe("LogsPage exact run", () => {
     });
     expect(currentSearch().get("task")).toBe(String(TASK_ID));
     expect(screen.getByRole("combobox", { name: i18n.t("logs.taskFilter") })).toHaveValue(String(TASK_ID));
+  });
+});
+
+describe("LogsPage diagnostic report", () => {
+  const TASK_URL = `/app/logs?task=${TASK_ID}`;
+  let originalIdentity = getAuthIdentitySnapshot();
+
+  const runsPage = (items: TaskRunRecord[]): RunsPage => ({ items, total: items.length, page: 1, pageSize: 100 });
+  const diagnosticButton = () => screen.getByRole("button", { name: i18n.t("logs.diagnostic.title") });
+  const findPreview = () =>
+    screen.findByRole<HTMLTextAreaElement>("textbox", { name: i18n.t("logs.diagnostic.previewLabel") });
+  const openReport = async (user: UserEvent) => {
+    await waitFor(() => expect(diagnosticButton()).toBeEnabled());
+    await user.click(diagnosticButton());
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    refreshTaskMock.mockReset();
+    refreshTaskMock.mockResolvedValue(undefined);
+    authRef.current = { token: "test-token", role: "admin" };
+    liveLogsRef.current = { connected: true, logs: [], connectionWarning: null, cursorLogId: null };
+    createContext([{ id: TASK_ID, progress: 0, status: "success" }]);
+    taskLogsMock().mockResolvedValue([runLog(12, "DIAG_RAW_MESSAGE")]);
+    getTaskRunMock.mockReset();
+    getTaskRunMock.mockResolvedValue(runRecord());
+    getTaskRunLogsMock.mockReset();
+    getTaskRunLogsMock.mockResolvedValue([runLog(12, "DIAG_RAW_MESSAGE")]);
+    getDatabaseRepairMock.mockReset();
+    getDatabaseRepairMock.mockImplementation((_token: string, taskId: number) => Promise.resolve({
+      taskId, revision: "", state: "not_applicable", reason: "", affectedTaskIds: [], canRepair: false, canResume: false,
+    }));
+    getTaskRunsMock.mockReset();
+    getTaskRunsMock.mockResolvedValue(runsPage([runRecord()]));
+    originalIdentity = getAuthIdentitySnapshot();
+    rememberAuthIdentity("test-token", "admin");
+  });
+
+  afterEach(() => {
+    clearAuthTransitionBarrier();
+    rememberAuthIdentity(originalIdentity.token, originalIdentity.role);
+  });
+
+  it("预览、复制和下载使用同一份文本，之后的实时日志不改写，关闭后焦点返回", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    const view = renderRunLogs(TASK_URL);
+    await openReport(user);
+    const preview = await findPreview();
+    const text = preview.value;
+
+    expect(getTaskRunsMock).toHaveBeenCalledTimes(1);
+    expect(getTaskRunsMock).toHaveBeenCalledWith("test-token", TASK_ID, expect.objectContaining({ page: 1, pageSize: 100 }));
+    expect(text).toContain(i18n.t("logs.diagnostic.runHeading", { id: RUN_A }));
+    expect(text).not.toMatch(/DIAG_RAW_MESSAGE|R16_RUN_DETAIL_ERROR_SECRET|node-1/);
+
+    liveLogsRef.current = { ...liveLogsRef.current, logs: [runLog(13, "XR-LATE-1 arrived later")] };
+    view.rerenderLogs();
+    expect(preview.value).toBe(text);
+
+    await user.click(screen.getByRole("button", { name: i18n.t("common.copy") }));
+    expect(writeText).toHaveBeenCalledWith(text);
+    const { blobs, names } = await captureExport(() =>
+      user.click(screen.getByRole("button", { name: i18n.t("logs.diagnostic.download") })));
+    expect(await readBlobText(blobs[0])).toBe(text);
+    expect(names[0]).toMatch(/^xirang-diagnostic-task-1001-.+\.txt$/);
+    expect(getTaskRunsMock).toHaveBeenCalledTimes(1);
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(diagnosticButton()).toHaveFocus());
+  });
+
+  it("剪贴板不可用时选中全文供手动复制", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("denied"));
+    renderRunLogs(TASK_URL);
+    await openReport(user);
+    const preview = await findPreview();
+    await user.click(screen.getByRole("button", { name: i18n.t("common.copy") }));
+    await waitFor(() => expect(preview).toHaveFocus());
+    expect(preview.selectionEnd - preview.selectionStart).toBe(preview.value.length);
+  });
+
+  it("精确运行只用已核对的详情，不读取任务运行列表", async () => {
+    const user = userEvent.setup();
+    renderRunLogs(RUN_URL);
+    await openReport(user);
+    const text = (await findPreview()).value;
+    expect(text).toContain(runIdentity());
+    expect(text).toContain(i18n.t("logs.diagnostic.exactRunOnly"));
+    expect(getTaskRunsMock).not.toHaveBeenCalled();
+    expect(getTaskRunMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("当前备份检查读取失败不阻止报告，也不显示原始错误", async () => {
+    const user = userEvent.setup();
+    getDatabaseRepairMock.mockImplementation(() => asRejected(apiFailure(503)));
+    renderRunLogs(TASK_URL);
+    await openReport(user);
+    const text = (await findPreview()).value;
+    expect(text).toContain(i18n.t("logs.diagnostic.repairUnavailable"));
+    expect(text).toContain(i18n.t("logs.diagnostic.runHeading", { id: RUN_A }));
+    expect(text).not.toMatch(/RAW_503|DETAIL_SECRET/);
+  });
+
+  it("未选择单个任务时不能生成报告，并说明原因", () => {
+    renderRunLogs("/app/logs");
+    expect(diagnosticButton()).toBeDisabled();
+    expect(screen.getByText(i18n.t("logs.diagnostic.selectTask"))).toBeInTheDocument();
+  });
+
+  it("返回其他任务的运行时拒绝生成报告", async () => {
+    const user = userEvent.setup();
+    getTaskRunsMock.mockResolvedValue(runsPage([runRecord(), runRecord({ id: RUN_B, taskId: 1002 })]));
+    renderRunLogs(TASK_URL);
+    await openReport(user);
+    expect(await screen.findByText(i18n.t("logs.diagnostic.loadFailed.mismatch"))).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: i18n.t("logs.diagnostic.download") })).not.toBeInTheDocument();
+  });
+
+  it("读取失败显示安全提示，重试沿用点击时的日志统计", async () => {
+    const user = userEvent.setup();
+    getTaskRunsMock.mockImplementationOnce(() => asRejected(apiFailure(500)));
+    const view = renderRunLogs(TASK_URL);
+    await openReport(user);
+    expect(await screen.findByText(i18n.t("logs.diagnostic.loadFailed.failed"))).toBeInTheDocument();
+    expect(pageText()).not.toMatch(/RAW_500|DETAIL_SECRET/);
+
+    liveLogsRef.current = { ...liveLogsRef.current, logs: [runLog(13, "XR-LATE-1 arrived later")] };
+    view.rerenderLogs();
+    await user.click(screen.getByRole("button", { name: i18n.t("common.retry") }));
+    expect((await findPreview()).value).not.toContain("XR-LATE-1");
+  });
+
+  it("读取期间认证代次变化会关闭报告并丢弃迟到结果", async () => {
+    const user = userEvent.setup();
+    const pending = createDeferred<RunsPage>();
+    getTaskRunsMock.mockImplementationOnce(() => pending.promise);
+    renderRunLogs(TASK_URL);
+    await openReport(user);
+    expect(await screen.findByText(i18n.t("logs.diagnostic.loading"))).toBeInTheDocument();
+    const { signal } = getTaskRunsMock.mock.calls[0][2] as { signal: AbortSignal };
+
+    act(() => { bumpAuthSessionGeneration(); });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(signal.aborted).toBe(true);
+    await act(async () => { pending.resolve(runsPage([runRecord()])); });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("身份变化后清除已生成的报告", async () => {
+    const user = userEvent.setup();
+    const view = renderRunLogs(TASK_URL);
+    await openReport(user);
+    await findPreview();
+    switchIdentity(view, { token: "next-token", role: "viewer" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 });

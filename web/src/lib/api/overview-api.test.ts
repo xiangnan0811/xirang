@@ -634,8 +634,8 @@ describe("overview api", () => {
           stale_nodes: [{ id: 1, name: "node-a", last_backup_at: null }],
           degraded_policies: [],
           trend: [
-            { date: "2026-05-16", total: 0, success: 0 },
-            { date: "2026-05-17", total: 0, success: 0 }
+            { date: "2026-05-16", total: 0, success: 0, failed: 0, success_rate: null },
+            { date: "2026-05-17", total: 0, success: 0, failed: 0, success_rate: null }
           ],
           summary: { total_nodes: 1, total_policies: 0, healthy_nodes: 0 }
         }
@@ -662,8 +662,8 @@ describe("overview api", () => {
           stale_nodes: [],
           degraded_policies: [],
           trend: [
-            { date: "2026-05-16", total: 4, success: 3 },
-            { date: "2026-05-17", total: 6, success: 6 }
+            { date: "2026-05-16", total: 4, success: 3, failed: 1, success_rate: 75 },
+            { date: "2026-05-17", total: 6, success: 6, failed: 0, success_rate: 100 }
           ],
           summary: { total_nodes: 1, total_policies: 1, healthy_nodes: 1 }
         }
@@ -675,6 +675,53 @@ describe("overview api", () => {
     expect(result.summary.successRate7d).toBe(90);
     expect(result.staleThresholdHours).toBe(24);
     expect(result.latestVerifiedBackupAt).toBe("2026-05-17T00:45:00Z");
+  });
+
+  it("getBackupHealth keeps no-run days distinct from a 0% day and maps recent runs", async () => {
+    fetchMock.mockResolvedValueOnce(
+      createMockResponse(200, JSON.stringify({
+        code: 0,
+        message: "ok",
+        data: {
+          degraded_policies: [
+            { id: 4, name: "nightly-db", consecutive_failures: 5, last_failed_at: "2026-05-17T00:10:00Z" },
+          ],
+          trend: [
+            { date: "2026-05-15", total: 0, success: 0, failed: 0, success_rate: null },
+            { date: "2026-05-16", total: 2, success: 0, failed: 1, success_rate: 0 },
+            { date: "2026-05-17", total: 3, success: 2, failed: 1, success_rate: 66.66666666666667 },
+          ],
+          recent_runs: [
+            {
+              id: 12, task_id: 3, task_name: "nightly", node_id: 7, node_name: "node-a", status: "running",
+              trigger_type: "auto", started_at: "2026-05-17T00:50:00Z", finished_at: null, duration_ms: null,
+            },
+            {
+              id: 11, task_id: 3, task_name: "nightly", node_id: 7, node_name: "node-a", status: "future_status",
+              trigger_type: "future_trigger", started_at: "2026-05-16T00:50:00Z", finished_at: "2026-05-16T00:50:00Z", duration_ms: 0,
+            },
+          ],
+        },
+      }))
+    );
+
+    const result = await api.getBackupHealth("token-1");
+
+    expect(result.degradedPolicies).toEqual([
+      { policyId: 4, policyName: "nightly-db", consecutiveFailures: 5, lastFailedAt: "2026-05-17T00:10:00Z" },
+    ]);
+    expect(result.healthTrend.map((point) => point.rate)).toEqual([null, 0, 66.7]);
+    expect(result.healthTrend.map((point) => point.failed)).toEqual([0, 1, 1]);
+    expect(result.recentRuns).toEqual([
+      {
+        id: 12, taskId: 3, taskName: "nightly", nodeId: 7, nodeName: "node-a", status: "running",
+        triggerType: "auto", startedAt: "2026-05-17T00:50:00Z", finishedAt: null, durationMs: null,
+      },
+      {
+        id: 11, taskId: 3, taskName: "nightly", nodeId: 7, nodeName: "node-a", status: "pending",
+        triggerType: null, startedAt: "2026-05-16T00:50:00Z", finishedAt: "2026-05-16T00:50:00Z", durationMs: 0,
+      },
+    ]);
   });
 
   it("getStorageUsage preserves incomplete and mountPointsIncomplete flags from timed-out scans", async () => {

@@ -534,7 +534,7 @@ jobs:
       - name: Run backup-asset Playwright matrix
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
         env:
-          XIRANG_DEFAULT_BROWSER_CASES: '99'
+          XIRANG_DEFAULT_BROWSER_CASES: '105'
         run: |
           env -u NODE_ENV npm run e2e:evidence -- --config=playwright.config.ts --output=.tmp/agent/e2e-default
           node --input-type=module <<'NODE'

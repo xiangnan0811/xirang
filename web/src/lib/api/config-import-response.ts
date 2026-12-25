@@ -29,6 +29,7 @@ const CONFIG_IMPORT_ENTITIES: Record<ConfigImportEntity, true> = {
 const CONFIG_IMPORT_WARNING_CODES: Record<ConfigImportWarningCode, true> = {
   invalid_input: true,
   invalid_scope: true,
+  backup_scope_change_blocked: true,
   unresolved_node_scope: true,
   invalid_private_key: true,
   missing_private_key: true,

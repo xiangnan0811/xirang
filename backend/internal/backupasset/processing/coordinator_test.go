@@ -1146,7 +1146,7 @@ func newCoordinatorHarness(t *testing.T) *coordinatorHarness {
 		&model.BackupAssetProcessingAttempt{}, &model.BackupAssetProcessingGrant{},
 		&model.BackupAssetProcessingBackfillLedger{},
 		&model.BackupAssetProcessingGrantRequest{},
-		&model.RecoveryPointLease{},
+		&model.RecoveryPointLease{}, &model.DatabaseBackupArtifact{},
 	); err != nil {
 		t.Fatalf("migrate coordinator harness: %v", err)
 	}

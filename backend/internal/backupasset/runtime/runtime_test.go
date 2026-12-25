@@ -142,7 +142,7 @@ func openRuntimeTestDB(t *testing.T) *gorm.DB {
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(
 		&model.SystemSetting{}, &model.BackupAssetDeliveryGrant{}, &model.BackupAssetDeliveryRequest{},
-		&model.BackupAssetDeliveryUsage{}, &model.RecoveryPointLease{},
+		&model.BackupAssetDeliveryUsage{}, &model.RecoveryPointLease{}, &model.DatabaseBackupArtifact{},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -2048,6 +2048,33 @@ func TestRuntimeContentAuthorizerBindsExactActiveCatalogAndCurrentOwnership(t *t
 		asset.SearchClassification != content.ClassificationSecret || asset.SearchClassificationRevision != 7 {
 		t.Fatalf("authorized asset binding=%+v", asset)
 	}
+	t.Run("protected historical point requires its own scanned ticket", func(t *testing.T) {
+		artifact := model.DatabaseBackupArtifact{ID: strings.Repeat("a", 32), TaskID: 1, RunID: 1, NodeID: 1, RepositoryID: repositoryID, PointID: pointID, CreatedAt: now}
+		if err := db.Create(&artifact).Error; err != nil {
+			t.Fatal(err)
+		}
+		defer db.Delete(&artifact)
+		authorizer.historicalScan = func(context.Context, content.AuthorizedAsset) error { return nil }
+		defer func() { authorizer.historicalScan = nil }()
+		if _, err := authorizer.Authorize(context.Background(), actor, ref, content.DeliveryPreview); !errors.Is(err, backupasset.ErrForbidden) {
+			t.Fatalf("protected preview: %v", err)
+		}
+		if _, err := authorizer.Authorize(context.Background(), actor, ref, content.DeliveryDownload); !errors.Is(err, backupasset.ErrForbidden) {
+			t.Fatalf("generic download bypass: %v", err)
+		}
+		issueCtx := context.WithValue(context.Background(), historicalIssueContextKey{}, pointID)
+		protectedAsset, err := authorizer.Authorize(issueCtx, actor, ref, content.DeliveryDownload)
+		if err != nil {
+			t.Fatalf("protected issuance: %v", err)
+		}
+		authorizer.historicalScan = func(context.Context, content.AuthorizedAsset) error { return backupasset.ErrForbidden }
+		if err := authorizer.Reauthorize(context.Background(), actor, protectedAsset, content.DeliveryDownload); !errors.Is(err, backupasset.ErrForbidden) {
+			t.Fatalf("changed scan evidence: %v", err)
+		}
+		if _, err := authorizer.Authorize(issueCtx, actor, ref, content.DeliveryDownload); !errors.Is(err, backupasset.ErrForbidden) {
+			t.Fatalf("unclean issuance: %v", err)
+		}
+	})
 	assertNoSearchEvidence := func(t *testing.T) {
 		t.Helper()
 		current, err := authorizer.Authorize(context.Background(), actor, ref, content.DeliveryPreview)

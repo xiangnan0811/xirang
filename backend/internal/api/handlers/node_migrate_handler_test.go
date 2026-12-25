@@ -21,6 +21,26 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestDatabaseRepairRejectsNodeMigrationEvenWithoutCopy(t *testing.T) {
+	db := openPolicyHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.DatabaseBackupRepair{}); err != nil {
+		t.Fatal(err)
+	}
+	record := model.DatabaseBackupRepair{TaskID: 2, NodeID: 1, PolicyID: 5, OldTarget: "/backup/old", NewTarget: "/backup/new", State: "ready"}
+	if err := db.Create(&record).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := requireMigrationQuiescence(db, []model.Task{{ID: 2, NodeID: 1, Enabled: false}}); err != errProtectedNodeMigration {
+		t.Fatalf("preflight: %v", err)
+	}
+	if err := rejectProtectedNodeMigration(db, []uint{2}); err != errProtectedNodeMigration {
+		t.Fatalf("cutover: %v", err)
+	}
+	if err := rejectProtectedNodeMigration(db, []uint{3}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRequireMigrationQuiescenceRejectsEnabledAndActiveTasks(t *testing.T) {
 	db := openPolicyHandlerTestDB(t)
 	enabled := model.Task{ID: 1, NodeID: 1, ExecutorType: "rsync", Enabled: true, CronSpec: "*/5 * * * *"}

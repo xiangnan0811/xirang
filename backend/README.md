@@ -33,14 +33,14 @@ Worker 工具链 v3 的输入身份、保留镜像引用及 v1 签名闭包的�
 
 ## 数据库迁移版本
 
-当前迁移版本：`000106_rsync_namespace`。
+当前迁移版本：`000107_database_backup`。
 
 该迁移的 SQLite/PostgreSQL 配对文件为：
 
-- `internal/database/migrations/sqlite/000106_rsync_namespace.up.sql`
-- `internal/database/migrations/sqlite/000106_rsync_namespace.down.sql`
-- `internal/database/migrations/postgres/000106_rsync_namespace.up.sql`
-- `internal/database/migrations/postgres/000106_rsync_namespace.down.sql`
+- `internal/database/migrations/sqlite/000107_database_backup.up.sql`
+- `internal/database/migrations/sqlite/000107_database_backup.down.sql`
+- `internal/database/migrations/postgres/000107_database_backup.up.sql`
+- `internal/database/migrations/postgres/000107_database_backup.down.sql`
 
 升级前必须停止并排空旧版写入者；降级前必须停止并排空新版写入者。会话授权的手动备份及其重试尚可执行时拒绝降级，完成后的历史记录允许降级，但会丢弃该授权来源标记。
 
@@ -51,6 +51,8 @@ Worker 工具链 v3 的输入身份、保留镜像引用及 v1 签名闭包的�
 创建过直接目标的引导恢复计划后，`000105` 保留目标证据并阻止降级；未使用时可正常降级。回退旧版须使用升级前备份。
 
 创建过带来源身份记录的普通 Rsync 版本化恢复点后，`000106` 会阻止降级，即使该点后来被删除；未使用时可正常降级。回退旧版须使用升级前备份。
+
+使用过数据库备份范围、诊断记录、修复记录或历史数据库备份目录后，`000107` 会阻止降级，即使记录后来被清空；未使用时可正常降级。回退旧版须使用升级前备份。
 
 `000098_processing_shared_derived_blobs` 保留独立上传／产物集共享物理 blob 的关系、迁移与历史；出现重复 staging ID 或 manifest 摘要后，该版本的降级保护仍独立生效，不因配额迁移可回退而解除。
 

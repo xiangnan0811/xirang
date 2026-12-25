@@ -35,6 +35,7 @@ const backupHealth: BackupHealthData = {
   staleNodes: [],
   degradedPolicies: [],
   healthTrend: [],
+  recentRuns: [],
 };
 
 const storageUsage: StorageUsageData = {

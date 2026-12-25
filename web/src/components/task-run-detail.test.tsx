@@ -117,6 +117,21 @@ describe("TaskRunDetail", () => {
     expect(screen.getByText("post verify token=***")).toBeInTheDocument();
   });
 
+  it("reports recorded facts and never turns a missing one into a negative result", async () => {
+    const run: TaskRunRecord = {
+      ...baseRun,
+      triggerType: "manual",
+      diagnostic: { stage: "admission", reason: "legacy_fallback_blocked", protectionReason: "active_publication_lease", writeStarted: false },
+    };
+    getTaskRunMock.mockResolvedValue(run);
+    render(<MemoryRouter><TaskRunDetail run={run} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
+    expect(await screen.findByText("写入前检查")).toBeInTheDocument();
+    expect(screen.getByText("另一项备份正在写入仓库")).toBeInTheDocument();
+    expect(screen.getByText("未开始写入")).toBeInTheDocument();
+    expect(screen.getByText("未记录")).toBeInTheDocument();
+    expect(screen.queryByText("未通过")).not.toBeInTheDocument();
+  });
+
   it("warns on the exact ordinary run when proof is missing", async () => {
     const run: TaskRunRecord = { ...baseRun, triggerType: "manual", status: "success", rsyncRecoveryPointId: "b".repeat(32) };
     getTaskRunMock.mockResolvedValue(run);

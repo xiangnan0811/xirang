@@ -331,7 +331,10 @@ func (h *NodeHandler) MigratePreflight(c *gin.Context) {
 	}
 
 	// Match execution scope: only the policy tasks being moved.
-	if err := requireMigrationQuiescence(h.db, tasks); err != nil {
+	if err := requireMigrationQuiescence(h.db, tasks); err == errProtectedNodeMigration {
+		resp.CanProceed = false
+		checks = append(checks, PreflightCheckItem{Name: "target_ownership", Status: "fail", Message: err.Error()})
+	} else if err != nil {
 		resp.CanProceed = false
 		checks = append(checks, PreflightCheckItem{Name: "running_tasks", Status: "fail",
 			Message: "未确认任务已停用并排空。请禁用源策略任务、清空 Cron，等待排队、运行和重试结束后重新检查。"})

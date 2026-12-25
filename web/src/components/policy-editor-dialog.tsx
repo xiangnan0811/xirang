@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import { ChevronDown, Clock3 } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { FormDialog, type DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -14,8 +16,9 @@ import { apiClient } from "@/lib/api/client";
 import { createEscalationApi } from "@/lib/api/escalation";
 import { getAuthSessionGeneration } from "@/lib/api/core";
 import { useAuth } from "@/context/auth-context.hooks";
+import { policyRelatedTasksHref } from "@/lib/policy-related-tasks";
 import type { AppCredential, ProfileSchema } from "@/lib/api/credentials";
-import type { EscalationPolicy, NewPolicyInput, NodeRecord, PolicyRecord } from "@/types/domain";
+import type { DatabaseBackupScope, EscalationPolicy, NewPolicyInput, NodeRecord, PolicyRecord } from "@/types/domain";
 
 const escalationApi = createEscalationApi();
 
@@ -50,6 +53,7 @@ const emptyDraft: PolicyDraft = {
   escalationPolicyId: null,
   appProfile: "",
   appCredentialId: null,
+  backupScope: "",
   drillEnabled: false,
   drillCron: "",
   drillTargetNodeId: null,
@@ -97,6 +101,8 @@ function toDraft(policy: PolicyRecord): PolicyDraft {
     escalationPolicyId: policy.escalationPolicyId ?? null,
     appProfile: policy.appProfile ?? "",
     appCredentialId: policy.appCredentialId ?? null,
+    // 历史数据库策略没有声明范围：保持未定义，未经用户选择不改写。
+    backupScope: policy.backupScope || (policy.appProfile ? undefined : ""),
     drillEnabled: false,
     drillCron: policy.drillCron ?? "",
     drillTargetNodeId: policy.drillTargetNodeId ?? null,
@@ -136,6 +142,11 @@ export function PolicyEditorDialog({
   const [escalationPolicies, setEscalationPolicies] = useState<EscalationPolicy[]>([]);
   const [profiles, setProfiles] = useState<ProfileSchema[]>([]);
   const [credentials, setCredentials] = useState<AppCredential[]>([]);
+  const [showErrors, setShowErrors] = useState(false);
+  const fieldId = useId();
+  const sourceRef = useRef<HTMLInputElement>(null);
+  const credentialRef = useRef<HTMLSelectElement>(null);
+  const removePreHookRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open || !token) return;
@@ -164,8 +175,54 @@ export function PolicyEditorDialog({
       ? "policyEditor.targetGuidance.template"
       : "policyEditor.targetGuidance.edit";
 
+  const databaseOnly = draft.backupScope === "database_only";
+  const builtinExport = databaseOnly || draft.backupScope === "database_and_files";
+  const hasPreHook = Boolean(draft.preHook?.trim());
+  // 旧版单文件策略只能通过关联任务的处理流程切换，避免覆盖旧文件。
+  const legacyLocked = Boolean(editingPolicy?.legacyExportSource);
+  const canKeepScope = Boolean(editingPolicy?.appProfile && !editingPolicy.backupScope);
+  // 已有任务的目标目录不能在仅数据库与文件备份之间原地切换，否则现有备份会停止更新。
+  const storedDatabaseOnly = editingPolicy?.backupScope === "database_only";
+  const scopeFixed = !legacyLocked && !editingPolicy?.isTemplate && (editingPolicy?.nodeIds?.length ?? 0) > 0;
+  const droppedSource = databaseOnly && isEditing ? editingPolicy?.sourcePath : "";
+  const scopeOptions: { value: DatabaseBackupScope | undefined; key: string }[] = [
+    ...(canKeepScope ? [{ value: undefined, key: "keep" }] : []),
+    { value: "database_only", key: "databaseOnly" },
+    { value: "database_and_files", key: "databaseAndFiles" },
+  ];
+
+  const credentialMissing = Boolean(draft.appProfile) && draft.appCredentialId == null;
+  const sourceMissing = !databaseOnly && !draft.sourcePath.trim();
+  const preHookConflict = builtinExport && hasPreHook;
+
+  const handleOpenChange = (next: boolean) => {
+    if (!next) setShowErrors(false);
+    onOpenChange(next);
+  };
+
+  const handleProfileChange = (profileId: string) => {
+    setDraft((prev) => {
+      if (profileId === prev.appProfile) return prev;
+      let backupScope: PolicyDraft["backupScope"] = "";
+      if (profileId) {
+        if (prev.appProfile) backupScope = prev.backupScope;
+        // 已有文件策略加上数据库时继续备份原目录，不静默丢掉文件。
+        else backupScope = scopeFixed || (prev.id && prev.sourcePath.trim()) ? "database_and_files" : "database_only";
+      }
+      return { ...prev, appProfile: profileId, appCredentialId: null, backupScope };
+    });
+  };
+
   const handleSave = async () => {
     if (!cronBuilderValid) return;
+    if (credentialMissing || preHookConflict || sourceMissing) {
+      setShowErrors(true);
+      if (credentialMissing) credentialRef.current?.focus();
+      else if (preHookConflict) removePreHookRef.current?.focus();
+      else sourceRef.current?.focus();
+      return;
+    }
+    setShowErrors(false);
     setSaving(true);
     try {
       await onSave(draft);
@@ -191,7 +248,7 @@ export function PolicyEditorDialog({
   return (
     <FormDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={handleOpenChange}
       onCloseAutoFocus={onCloseAutoFocus}
       icon={<Clock3 className="size-5 text-primary" />}
       title={isEditing ? t('policyEditor.titleEdit', { name: draft.name }) : t('policyEditor.titleCreate')}
@@ -226,18 +283,206 @@ export function PolicyEditorDialog({
         />
       </div>
 
-      <div>
-        <label htmlFor="policy-edit-source" className="mb-1 block text-sm font-medium">{t('policyEditor.sourcePath')}</label>
-        <Input id="policy-edit-source" placeholder={t('policyEditor.sourcePathPlaceholder')}
-          value={draft.sourcePath}
-          onChange={(event) =>
-            setDraft((prev) => ({
-              ...prev,
-              sourcePath: event.target.value,
-            }))
-          }
-        />
-      </div>
+      {legacyLocked && editingPolicy ? (
+        <InlineAlert tone="warning" title={t("policyEditor.legacySource.title")}>
+          <p>{t("policyEditor.legacySource.desc")}</p>
+          <Link
+            to={policyRelatedTasksHref(editingPolicy.id)}
+            className="mt-1 inline-block font-medium text-primary underline underline-offset-2"
+          >
+            {t("policyEditor.legacySource.action")}
+          </Link>
+        </InlineAlert>
+      ) : null}
+
+      {/* 应用感知备份：先决定备份什么，再决定是否需要源路径 */}
+      {(profiles.length > 0 || draft.appProfile) && (
+        <div className="rounded-md border border-border/60 p-3 space-y-3">
+          <div className="text-sm font-medium">{t('policyEditor.appAwareBackup')}</div>
+
+          <div>
+            <label htmlFor="policy-edit-app-profile" className="mb-1 block text-sm font-medium">
+              {t('policyEditor.selectProfile')}
+            </label>
+            <Select
+              id="policy-edit-app-profile"
+              value={draft.appProfile ?? ""}
+              disabled={legacyLocked}
+              onChange={(e) => handleProfileChange(e.target.value)}
+            >
+              <option value="" disabled={scopeFixed && storedDatabaseOnly}>{t('policyEditor.appProfileNone')}</option>
+              {draft.appProfile && !selectedProfileMeta ? (
+                <option value={draft.appProfile}>{draft.appProfile}</option>
+              ) : null}
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </Select>
+          </div>
+
+          {selectedProfileMeta && (
+            <p className="text-xs text-muted-foreground">{selectedProfileMeta.description}</p>
+          )}
+
+          {draft.appProfile && (
+            <>
+              <div>
+                <label htmlFor="policy-edit-app-credential" className="mb-1 block text-sm font-medium">
+                  {t('policyEditor.selectCredential')}
+                </label>
+                <Select
+                  ref={credentialRef}
+                  id="policy-edit-app-credential"
+                  value={draft.appCredentialId == null ? "" : String(draft.appCredentialId)}
+                  aria-invalid={showErrors && credentialMissing}
+                  aria-describedby={showErrors && credentialMissing ? `${fieldId}-credential-error` : undefined}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      appCredentialId: e.target.value === "" ? null : Number(e.target.value),
+                    }))
+                  }
+                >
+                  <option value="">{t('policyEditor.appCredentialNone')}</option>
+                  {draft.appCredentialId != null && !filteredCredentials.some((c) => c.id === draft.appCredentialId) ? (
+                    <option value={String(draft.appCredentialId)}>
+                      {t('policyEditor.appCredentialCurrent', { id: draft.appCredentialId })}
+                    </option>
+                  ) : null}
+                  {filteredCredentials.map((c) => (
+                    <option key={c.id} value={String(c.id)}>
+                      {c.name} ({c.type})
+                    </option>
+                  ))}
+                </Select>
+                {showErrors && credentialMissing ? (
+                  <p id={`${fieldId}-credential-error`} className="mt-1 text-xs text-[hsl(var(--destructive-text))]">
+                    {t('policyEditor.credentialRequired')}
+                  </p>
+                ) : null}
+              </div>
+
+              {!legacyLocked ? (
+                <fieldset
+                  className="grid min-w-0 gap-2"
+                  aria-describedby={scopeFixed ? `${fieldId}-scope-fixed` : undefined}
+                >
+                  <legend className="mb-1 text-sm font-medium">{t('policyEditor.scope.legend')}</legend>
+                  {scopeOptions.map((option) => (
+                    <label
+                      key={option.key}
+                      className="flex min-w-0 cursor-pointer items-start gap-2.5 rounded-md border border-border/70 bg-background p-3 transition-colors has-[:checked]:border-primary/50 has-[:checked]:bg-primary/5 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-80"
+                    >
+                      <input
+                        type="radio"
+                        name={`${fieldId}-scope`}
+                        value={option.key}
+                        checked={draft.backupScope === option.value}
+                        disabled={scopeFixed && (option.value === "database_only") !== storedDatabaseOnly}
+                        onChange={() => setDraft((prev) => ({ ...prev, backupScope: option.value }))}
+                        aria-label={t(`policyEditor.scope.${option.key}`)}
+                        aria-describedby={`${fieldId}-scope-${option.key}`}
+                        className="mt-0.5 shrink-0"
+                      />
+                      <span className="grid min-w-0 gap-0.5">
+                        <span className="text-sm font-medium">{t(`policyEditor.scope.${option.key}`)}</span>
+                        <span id={`${fieldId}-scope-${option.key}`} className="text-xs text-muted-foreground">
+                          {t(`policyEditor.scope.${option.key}Hint`)}
+                        </span>
+                      </span>
+                    </label>
+                  ))}
+                  {scopeFixed ? (
+                    <p id={`${fieldId}-scope-fixed`} className="text-xs text-muted-foreground">
+                      {t(storedDatabaseOnly
+                        ? 'policyEditor.scope.fixedDatabaseOnly'
+                        : 'policyEditor.scope.fixedFiles')}
+                    </p>
+                  ) : null}
+                </fieldset>
+              ) : null}
+
+              {droppedSource ? (
+                <InlineAlert tone="warning">
+                  <span className="[overflow-wrap:anywhere]">
+                    {t('policyEditor.scope.filesDropped', { path: droppedSource })}
+                  </span>
+                </InlineAlert>
+              ) : null}
+
+              {hasPreHook ? (
+                <InlineAlert tone="warning" title={t('policyEditor.preHookOverride.title')}>
+                  <p>
+                    {t(preHookConflict
+                      ? 'policyEditor.preHookOverride.conflict'
+                      : 'policyEditor.preHookOverride.existing')}
+                  </p>
+                  {preHookConflict ? (
+                    <Button
+                      ref={removePreHookRef}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="mt-2"
+                      onClick={() => {
+                        setDraft((prev) => ({ ...prev, preHook: "" }));
+                        credentialRef.current?.focus();
+                      }}
+                    >
+                      {t('policyEditor.preHookOverride.remove')}
+                    </Button>
+                  ) : null}
+                </InlineAlert>
+              ) : null}
+
+              <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                <li>{t('policyEditor.scope.singleCopy')}</li>
+                {databaseOnly ? <li>{t('policyEditor.scope.noVersioning')}</li> : null}
+                <li>{t('policyEditor.scope.ownership')}</li>
+                <li>{t('policyEditor.appAwareHint')}</li>
+              </ul>
+            </>
+          )}
+        </div>
+      )}
+
+      {!databaseOnly ? (
+        <div>
+          <label htmlFor="policy-edit-source" className="mb-1 block text-sm font-medium">
+            {t(builtinExport ? 'policyEditor.scope.directory' : 'policyEditor.sourcePath')}
+          </label>
+          <Input
+            ref={sourceRef}
+            id="policy-edit-source"
+            placeholder={t('policyEditor.sourcePathPlaceholder')}
+            value={draft.sourcePath}
+            readOnly={legacyLocked}
+            aria-invalid={showErrors && sourceMissing}
+            aria-describedby={[
+              builtinExport ? `${fieldId}-source-hint` : "",
+              showErrors && sourceMissing ? `${fieldId}-source-error` : "",
+            ].filter(Boolean).join(" ") || undefined}
+            onChange={(event) =>
+              setDraft((prev) => ({
+                ...prev,
+                sourcePath: event.target.value,
+              }))
+            }
+          />
+          {builtinExport ? (
+            <p id={`${fieldId}-source-hint`} className="mt-1 text-xs text-muted-foreground">
+              {t('policyEditor.scope.directoryHint')}
+            </p>
+          ) : null}
+          {showErrors && sourceMissing ? (
+            <p id={`${fieldId}-source-error`} className="mt-1 text-xs text-[hsl(var(--destructive-text))]">
+              {t('policyEditor.sourceRequired')}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="grid gap-3 md:grid-cols-2">
         <div>
@@ -312,71 +557,6 @@ export function PolicyEditorDialog({
       {isEditing || draft.nodeIds.length > 0 ? (
         <p className="text-xs text-muted-foreground">{t(targetGuidanceKey)}</p>
       ) : null}
-
-      {/* 应用感知备份 */}
-      {profiles.length > 0 && (
-        <div className="rounded-md border border-border/60 p-3 space-y-3">
-          <div className="text-sm font-medium">{t('policyEditor.appAwareBackup')}</div>
-
-          <div>
-            <label htmlFor="policy-edit-app-profile" className="mb-1 block text-sm font-medium">
-              {t('policyEditor.selectProfile')}
-            </label>
-            <Select
-              id="policy-edit-app-profile"
-              value={draft.appProfile ?? ""}
-              onChange={(e) => {
-                const profileId = e.target.value;
-                setDraft((prev) => ({
-                  ...prev,
-                  appProfile: profileId,
-                  appCredentialId: profileId === "" || profileId !== prev.appProfile ? null : prev.appCredentialId,
-                }));
-              }}
-            >
-              <option value="">{t('policyEditor.appProfileNone')}</option>
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </Select>
-          </div>
-
-          {selectedProfileMeta && (
-            <p className="text-xs text-muted-foreground">{selectedProfileMeta.description}</p>
-          )}
-
-          {draft.appProfile && (
-            <div>
-              <label htmlFor="policy-edit-app-credential" className="mb-1 block text-sm font-medium">
-                {t('policyEditor.selectCredential')}
-              </label>
-              <Select
-                id="policy-edit-app-credential"
-                value={draft.appCredentialId == null ? "" : String(draft.appCredentialId)}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    appCredentialId: e.target.value === "" ? null : Number(e.target.value),
-                  }))
-                }
-              >
-                <option value="">{t('policyEditor.appCredentialNone')}</option>
-                {filteredCredentials.map((c) => (
-                  <option key={c.id} value={String(c.id)}>
-                    {c.name} ({c.type})
-                  </option>
-                ))}
-              </Select>
-            </div>
-          )}
-
-          {draft.appProfile && draft.appCredentialId != null && (
-            <p className="text-xs text-muted-foreground">{t('policyEditor.appAwareHint')}</p>
-          )}
-        </div>
-      )}
 
       {/* 校验配置 */}
       <div className="grid gap-3 md:grid-cols-2">
@@ -506,7 +686,9 @@ export function PolicyEditorDialog({
                     }))
                   }
                 />
-                <p className="mt-1 text-xs text-muted-foreground">{t('policyEditor.retentionDaysHint')}</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {t('policyEditor.retentionDaysHint', { days: draft.retentionDays ?? 7 })}
+                </p>
               </div>
             )}
 
@@ -660,12 +842,19 @@ export function PolicyEditorDialog({
               <Textarea
                 id="policy-edit-pre-hook"
                 className="min-h-16 text-xs font-mono"
-                placeholder={t('policyEditor.preHookPlaceholder')}
+                placeholder={builtinExport ? undefined : t('policyEditor.preHookPlaceholder')}
                 value={draft.preHook ?? ""}
+                readOnly={builtinExport}
+                aria-describedby={builtinExport ? `${fieldId}-pre-hook-hint` : undefined}
                 onChange={(e) =>
                   setDraft((prev) => ({ ...prev, preHook: e.target.value }))
                 }
               />
+              {builtinExport ? (
+                <p id={`${fieldId}-pre-hook-hint`} className="mt-1 text-xs text-muted-foreground">
+                  {t('policyEditor.preHookBuiltinHint')}
+                </p>
+              ) : null}
             </div>
 
             <div>
@@ -677,10 +866,16 @@ export function PolicyEditorDialog({
                 className="min-h-16 text-xs font-mono"
                 placeholder={t('policyEditor.postHookPlaceholder')}
                 value={draft.postHook ?? ""}
+                aria-describedby={builtinExport ? `${fieldId}-post-hook-hint` : undefined}
                 onChange={(e) =>
                   setDraft((prev) => ({ ...prev, postHook: e.target.value }))
                 }
               />
+              {builtinExport ? (
+                <p id={`${fieldId}-post-hook-hint`} className="mt-1 text-xs text-muted-foreground">
+                  {t('policyEditor.postHookBuiltinHint')}
+                </p>
+              ) : null}
             </div>
 
             <div>

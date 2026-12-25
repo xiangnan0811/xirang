@@ -3,6 +3,7 @@ import { Copy, ShieldCheck, Trash2, Wrench } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { PolicySource } from "@/pages/policies-page.source";
 import type { NodeRecord, PolicyRecord } from "@/types/domain";
 
 function formatDuration(ms: number): string {
@@ -77,7 +78,7 @@ export function PolicyCard({
       </div>
 
       <div className="mt-3 grid gap-2 text-sm text-muted-foreground flex-1">
-        <p className="break-all">{t('policies.sourcePath', { path: policy.sourcePath })}</p>
+        <PolicySource policy={policy} pathText={t('policies.sourcePath', { path: policy.sourcePath })} />
         <p className="break-all">{t('policies.targetPath', { path: policy.targetPath })}</p>
       </div>
 

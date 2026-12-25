@@ -25,6 +25,7 @@ const sampleHealth: BackupHealthData = {
   staleNodes: [],
   degradedPolicies: [],
   healthTrend: [],
+  recentRuns: [],
   summary: {
     totalNodes: 2,
     neverBackedUp: 0,

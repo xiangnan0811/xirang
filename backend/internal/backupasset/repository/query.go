@@ -112,7 +112,8 @@ func (service *Service) List(ctx context.Context, request RepositoryListRequest,
 			return RepositoryPage{}, err
 		}
 	} else {
-		query := service.db.WithContext(ctx).Model(&model.BackupRepository{})
+		query := service.db.WithContext(ctx).Model(&model.BackupRepository{}).
+			Where("NOT EXISTS (SELECT 1 FROM database_backup_artifacts AS protected WHERE protected.repository_id = backup_repositories.id)")
 		if cursor != nil {
 			query = query.Where(`backup_repositories.created_at < ? OR
 				(backup_repositories.created_at = ? AND backup_repositories.id < ?)`, cursor.CreatedAt, cursor.CreatedAt, cursor.RepositoryID)
@@ -167,7 +168,7 @@ func (service *Service) Detail(ctx context.Context, repositoryID string, scope V
 		}
 	}
 	var repository model.BackupRepository
-	if err := service.db.WithContext(ctx).Where("id = ?", repositoryID).First(&repository).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := service.db.WithContext(ctx).Where("id = ? AND NOT EXISTS (SELECT 1 FROM database_backup_artifacts AS protected WHERE protected.repository_id = backup_repositories.id)", repositoryID).First(&repository).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 		return RepositoryView{}, fmt.Errorf("%w: repository", backupasset.ErrNotFound)
 	} else if err != nil {
 		return RepositoryView{}, fmt.Errorf("load visible backup repository: %w", err)
@@ -324,7 +325,8 @@ func (service *Service) listOperatorRepositories(
 			return nil, false, fmt.Errorf("%w: repository ownership scan budget", catalog.ErrOwnershipProjectionLimit)
 		}
 		chunkSize := min(remaining, max(50, limit*2))
-		query := service.db.WithContext(ctx).Table("backup_repositories").Select("id", "created_at")
+		query := service.db.WithContext(ctx).Table("backup_repositories").Select("id", "created_at").
+			Where("NOT EXISTS (SELECT 1 FROM database_backup_artifacts AS protected WHERE protected.repository_id = backup_repositories.id)")
 		if anchor != nil {
 			query = query.Where("created_at < ? OR (created_at = ? AND id < ?)", anchor.CreatedAt, anchor.CreatedAt, anchor.ID)
 		}

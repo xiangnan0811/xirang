@@ -195,6 +195,10 @@ func TestManagedHistoryResolverRecognizesRsyncManagedStatesAndParentLease(t *tes
 	if got, err := resolver.HasActivePublicationLease(context.Background()); err != nil || !got {
 		t.Fatalf("active rsync parent lease=%t err=%v, want true/nil", got, err)
 	}
+	taskEntity := seedTask(t, db, "rsync", t.TempDir(), "")
+	if reason, err := resolver.legacyFallbackDecision(context.Background(), taskEntity); err != nil || reason != "active_publication_lease" {
+		t.Fatalf("active lease reason=%q err=%v", reason, err)
+	}
 }
 
 func TestManagedHistoryResolverBlocksActiveRcloneManagedLinkBeforeFirstPoint(t *testing.T) {
@@ -229,6 +233,9 @@ func TestManagedHistoryResolverBlocksActiveRcloneManagedLinkBeforeFirstPoint(t *
 	allowed, err := resolver.legacyFallbackAllowed(context.Background(), task)
 	if err != nil || allowed {
 		t.Fatalf("active managed Rclone link fallback allowed=%t err=%v", allowed, err)
+	}
+	if reason, err := resolver.legacyFallbackDecision(context.Background(), task); err != nil || reason != "managed_link" {
+		t.Fatalf("managed link reason=%q err=%v", reason, err)
 	}
 }
 
@@ -341,10 +348,24 @@ func TestManagedHistoryInstallationLatchAllowsOnlyExactPristineLegacyBinding(t *
 	if allowed, err := resolver.legacyFallbackAllowed(context.Background(), exactTask); err != nil || !allowed {
 		t.Fatalf("exact pristine legacy binding allowed=%t err=%v, want true/nil", allowed, err)
 	}
+	if reason, err := resolver.legacyFallbackDecision(context.Background(), exactTask); err != nil || reason != "" {
+		t.Fatalf("exact binding reason=%q err=%v", reason, err)
+	}
 
 	ambiguousTask := seedTask(t, db, "rsync", t.TempDir(), "")
 	if allowed, err := resolver.legacyFallbackAllowed(context.Background(), ambiguousTask); err != nil || allowed {
 		t.Fatalf("unlinked Task fallback allowed=%t err=%v, want false/nil", allowed, err)
+	}
+	if reason, err := resolver.legacyFallbackDecision(context.Background(), ambiguousTask); err != nil || reason != "installation_managed_history" {
+		t.Fatalf("unlinked Task reason=%q err=%v", reason, err)
+	}
+	var link model.TaskRepositoryLink
+	if err := db.Where("task_id = ? AND unlinked_at IS NULL", exactTask.ID).First(&link).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedManagedHistoryPoint(t, db, strings.Repeat("8", 32), link.RepositoryID, backupasset.PointXirangManifest, backupasset.RecoveryPointFailed, now)
+	if reason, err := resolver.legacyFallbackDecision(context.Background(), exactTask); err != nil || reason != "repository_managed_history" {
+		t.Fatalf("repository history reason=%q err=%v", reason, err)
 	}
 }
 
@@ -396,6 +417,9 @@ func TestManagedHistoryResolverBlocksManagedBindingWhenLegacyLinkDrifts(t *testi
 	}
 	if allowed, err := resolver.legacyFallbackAllowed(context.Background(), taskEntity); err != nil || allowed {
 		t.Fatalf("managed binding fallback allowed=%t err=%v, want false/nil", allowed, err)
+	}
+	if reason, err := resolver.legacyFallbackDecision(context.Background(), taskEntity); err != nil || reason != "binding_mismatch" {
+		t.Fatalf("drifted binding reason=%q err=%v", reason, err)
 	}
 }
 

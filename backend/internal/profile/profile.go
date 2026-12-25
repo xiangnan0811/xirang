@@ -127,6 +127,27 @@ var BuiltinProfiles = []ProfileDefinition{
 	},
 }
 
+// LegacyExportSource identifies only the exact single-file paths emitted by
+// historical builtin hooks. MongoDB's historical output is a directory.
+func LegacyExportSource(profileID, source string) bool {
+	switch profileID {
+	case "mysql":
+		return source == "/tmp/xirang-mysql-backup.sql"
+	case "postgres":
+		return source == "/tmp/xirang-pg-backup.sql"
+	case "redis":
+		return source == "/tmp/xirang-redis-backup.rdb"
+	case "docker-mysql":
+		return source == "/tmp/xirang-docker-mysql-backup.sql"
+	case "docker-postgres":
+		return source == "/tmp/xirang-docker-pg-backup.sql"
+	case "docker-redis":
+		return source == "/tmp/xirang-docker-redis-backup.rdb"
+	default:
+		return false
+	}
+}
+
 // GetProfile 按 ID 查找 profile 定义。
 func GetProfile(id string) (*ProfileDefinition, bool) {
 	for i := range BuiltinProfiles {

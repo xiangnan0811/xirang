@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PolicyEditorDialog } from "@/components/policy-editor-dialog";
@@ -332,6 +333,7 @@ describe("PolicyEditorDialog", () => {
     const user = userEvent.setup();
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(<PolicyEditorDialog open onOpenChange={vi.fn()} onSave={onSave} />);
+    await user.type(screen.getByLabelText("Source Path"), "/data/app");
     await user.click(screen.getByRole("button", { name: "cron.toggleBuilder" }));
     await user.selectOptions(screen.getByLabelText("cron.executionFrequency"), "minutes");
     const interval = screen.getByLabelText("cron.minuteInterval");
@@ -345,4 +347,219 @@ describe("PolicyEditorDialog", () => {
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ cron: "@daily" }));
   });
 
+  it("points at a missing source path instead of ignoring the save", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<PolicyEditorDialog open onOpenChange={vi.fn()} onSave={onSave} />);
+
+    await user.click(screen.getByRole("button", { name: "Create" }));
+
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Source Path")).toHaveFocus();
+    expect(screen.getByLabelText("Source Path")).toHaveAccessibleDescription("policyEditor.sourceRequired");
+  });
+});
+
+describe("PolicyEditorDialog database scope", () => {
+  const databasePolicy: PolicyRecord = {
+    ...existingPolicy,
+    appProfile: "mysql",
+    appCredentialId: 4,
+    backupScope: "",
+  };
+  const keep = "policyEditor.scope.keep";
+  const databaseOnly = "policyEditor.scope.databaseOnly";
+  const databaseAndFiles = "policyEditor.scope.databaseAndFiles";
+  const directory = "policyEditor.scope.directory";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    apiMocks.listEscalationPolicies.mockResolvedValue([]);
+    apiMocks.getProfiles.mockResolvedValue([
+      { id: "mysql", name: "MySQL", credentialType: "mysql" },
+      { id: "postgres", name: "PostgreSQL", credentialType: "postgres" },
+    ]);
+    apiMocks.getCredentials.mockResolvedValue([{ id: 4, name: "main", type: "mysql" }]);
+  });
+
+  function renderEditor(editingPolicy?: PolicyRecord) {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(
+      <MemoryRouter>
+        <PolicyEditorDialog open onOpenChange={vi.fn()} onSave={onSave} editingPolicy={editingPolicy} />
+      </MemoryRouter>,
+    );
+    return onSave;
+  }
+
+  it("defaults a new database policy to database only and requires a credential, not a path", async () => {
+    const user = userEvent.setup();
+    const onSave = renderEditor();
+    await screen.findByRole("option", { name: "MySQL" });
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
+
+    expect(screen.getByRole("radio", { name: databaseOnly })).toBeChecked();
+    expect(screen.queryByRole("radio", { name: keep })).not.toBeInTheDocument();
+    expect(document.querySelector("#policy-edit-source")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Select Credential")).toHaveFocus();
+
+    await user.selectOptions(screen.getByLabelText("Select Credential"), "4");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      appProfile: "mysql",
+      appCredentialId: 4,
+      backupScope: "database_only",
+    }));
+  });
+
+  it("requires a directory for database and directory backups", async () => {
+    const user = userEvent.setup();
+    const onSave = renderEditor();
+    await screen.findByRole("option", { name: "MySQL" });
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
+    await user.selectOptions(screen.getByLabelText("Select Credential"), "4");
+    await user.click(screen.getByRole("radio", { name: databaseAndFiles }));
+
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(directory)).toHaveFocus();
+
+    await user.type(screen.getByLabelText(directory), "/srv/app");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      backupScope: "database_and_files",
+      sourcePath: "/srv/app",
+    }));
+  });
+
+  it("leaves an unspecified existing scope unspecified unless the user picks one", async () => {
+    const user = userEvent.setup();
+    const onSave = renderEditor(databasePolicy);
+
+    expect(screen.getByRole("radio", { name: keep })).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Update" }));
+
+    const saved = onSave.mock.calls[0][0];
+    expect(saved.backupScope).toBeUndefined();
+    expect(saved.sourcePath).toBe("/data/app");
+    expect(saved.appCredentialId).toBe(4);
+  });
+
+  it.each([
+    ["an unspecified scope", ""],
+    ["database and directory", "database_and_files"],
+  ] as const)("does not let a policy in use switch from %s to database only", async (_label, backupScope) => {
+    const user = userEvent.setup();
+    const onSave = renderEditor({ ...databasePolicy, backupScope });
+
+    expect(screen.getByRole("radio", { name: databaseOnly })).toBeDisabled();
+    expect(screen.getByRole("group", { name: "policyEditor.scope.legend" }))
+      .toHaveAccessibleDescription("policyEditor.scope.fixedFiles");
+    await user.click(screen.getByRole("radio", { name: databaseOnly }));
+    await user.click(screen.getByRole("button", { name: "Update" }));
+
+    expect(onSave.mock.calls[0][0].backupScope).toBe(backupScope || undefined);
+    expect(onSave.mock.calls[0][0].sourcePath).toBe("/data/app");
+  });
+
+  it("does not let a database-only policy in use add files or drop its database", () => {
+    renderEditor({ ...databasePolicy, backupScope: "database_only", sourcePath: "" });
+
+    expect(screen.getByRole("radio", { name: databaseOnly })).toBeChecked();
+    expect(screen.getByRole("radio", { name: databaseAndFiles })).toBeDisabled();
+    expect(screen.getByRole("option", { name: "No profile" })).toBeDisabled();
+    expect(screen.getByText("policyEditor.scope.fixedDatabaseOnly")).toBeInTheDocument();
+  });
+
+  it("warns that switching an unassigned policy to database only stops backing up its files", async () => {
+    const user = userEvent.setup();
+    renderEditor({ ...databasePolicy, nodeIds: [] });
+
+    expect(screen.queryByText("policyEditor.scope.filesDropped")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: databaseOnly }));
+    expect(screen.getByText("policyEditor.scope.filesDropped")).toBeInTheDocument();
+  });
+
+  it("keeps backing up the directory when a database is added to a files policy", async () => {
+    const user = userEvent.setup();
+    renderEditor(existingPolicy);
+    await screen.findByRole("option", { name: "MySQL" });
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
+
+    expect(screen.getByRole("radio", { name: databaseAndFiles })).toBeChecked();
+    expect(screen.getByLabelText(directory)).toHaveValue("/data/app");
+  });
+
+  it("clears the scope and asks for a path when the database is turned off", async () => {
+    const user = userEvent.setup();
+    const onSave = renderEditor({ ...databasePolicy, nodeIds: [], backupScope: "database_only", sourcePath: "" });
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "");
+
+    await user.click(screen.getByRole("button", { name: "Update" }));
+    expect(onSave).not.toHaveBeenCalled();
+
+    await user.type(screen.getByLabelText("Source Path"), "/data/new");
+    await user.click(screen.getByRole("button", { name: "Update" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      appProfile: "",
+      appCredentialId: null,
+      backupScope: "",
+      sourcePath: "/data/new",
+    }));
+  });
+
+  it("blocks an explicit scope until the overriding pre-hook is removed", async () => {
+    const user = userEvent.setup();
+    const onSave = renderEditor({ ...databasePolicy, preHook: "/usr/local/bin/dump" });
+
+    expect(screen.getByText("policyEditor.preHookOverride.existing")).toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: databaseAndFiles }));
+    await user.click(screen.getByRole("button", { name: "Update" }));
+    expect(onSave).not.toHaveBeenCalled();
+
+    const remove = screen.getByRole("button", { name: "policyEditor.preHookOverride.remove" });
+    expect(remove).toHaveFocus();
+    await user.click(remove);
+    await user.click(screen.getByRole("button", { name: "Update" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      backupScope: "database_and_files",
+      preHook: "",
+    }));
+  });
+
+  it("sends an old single-file policy to its tasks and does not let the form change its source", async () => {
+    const user = userEvent.setup();
+    const source = "/tmp/xirang-mysql-backup.sql";
+    const onSave = renderEditor({ ...databasePolicy, sourcePath: source, legacyExportSource: true });
+
+    expect(screen.getByRole("link", { name: "policyEditor.legacySource.action" }))
+      .toHaveAttribute("href", "/app/tasks?policyId=7");
+    expect(screen.getByLabelText("Select Profile")).toBeDisabled();
+    expect(screen.queryByRole("radio", { name: databaseOnly })).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("Source Path"), "/changed");
+
+    await user.click(screen.getByRole("button", { name: "Update" }));
+    const saved = onSave.mock.calls[0][0];
+    expect(saved.sourcePath).toBe(source);
+    expect(saved.backupScope).toBeUndefined();
+  });
+
+  it("keeps the stored database settings visible when option lists fail to load", async () => {
+    apiMocks.getProfiles.mockRejectedValue(new Error("offline"));
+    apiMocks.getCredentials.mockRejectedValue(new Error("offline"));
+    const user = userEvent.setup();
+    const onSave = renderEditor({ ...databasePolicy, backupScope: "database_only", sourcePath: "" });
+
+    expect(screen.getByLabelText("Select Profile")).toHaveValue("mysql");
+    expect(screen.getByLabelText("Select Credential")).toHaveValue("4");
+    await user.click(screen.getByRole("button", { name: "Update" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      appProfile: "mysql",
+      appCredentialId: 4,
+      backupScope: "database_only",
+    }));
+  });
 });

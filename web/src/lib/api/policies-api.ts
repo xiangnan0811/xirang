@@ -1,6 +1,6 @@
 import type { NewPolicyInput, PolicyLatestDrillSummary, PolicyRecord, RestoreDrillStatus } from "@/types/domain";
 import i18n from "@/i18n";
-import { request } from "./core";
+import { ApiError, request } from "./core";
 import { finiteNumber } from "./number-utils";
 
 type LatestDrillSummaryResponse = {
@@ -33,6 +33,8 @@ type PolicyResponse = {
   escalation_policy_id?: number | null;
   app_profile?: string;
   app_credential_id?: number | null;
+  backup_scope?: string;
+  legacy_export_source?: boolean;
   // Retention & SLA
   retention_days?: number;
   retention_mode?: string;
@@ -105,6 +107,10 @@ function mapPolicy(row: PolicyResponse): PolicyRecord {
     escalationPolicyId: row.escalation_policy_id ?? null,
     appProfile: row.app_profile ?? "",
     appCredentialId: row.app_credential_id ?? null,
+    backupScope: row.backup_scope === "database_only" || row.backup_scope === "database_and_files"
+      ? row.backup_scope
+      : "",
+    legacyExportSource: row.legacy_export_source ?? false,
     retentionDays: row.retention_days ?? 7,
     retentionMode: row.retention_mode ?? "simple",
     keepDaily: row.keep_daily ?? 0,
@@ -144,6 +150,7 @@ function toPolicyRequestBody(input: NewPolicyInput) {
     escalation_policy_id: input.escalationPolicyId ?? undefined,
     app_profile: input.appProfile ?? undefined,
     app_credential_id: input.appCredentialId ?? undefined,
+    backup_scope: input.backupScope,
     retention_days: input.retentionDays ?? undefined,
     retention_mode: input.retentionMode ?? undefined,
     keep_daily: input.keepDaily ?? undefined,
@@ -161,6 +168,22 @@ function toPolicyRequestBody(input: NewPolicyInput) {
     drill_post_verify: input.drillPostVerify ?? undefined,
     drill_auto_cleanup: input.drillAutoCleanup ?? undefined,
   };
+}
+
+/**
+ * `database_repair_required`: only the task's repair may redirect an old single-file backup.
+ * `backup_scope_change_blocked`: existing tasks can't switch between database-only and file backups in place.
+ */
+export type PolicySaveConflict = "database_repair_required" | "backup_scope_change_blocked";
+
+export function policySaveConflict(error: unknown): PolicySaveConflict | null {
+  if (!(error instanceof ApiError)) return null;
+  const { detail } = error;
+  if (!detail || typeof detail !== "object" || !("data" in detail)) return null;
+  const { data } = detail;
+  if (!data || typeof data !== "object" || !("error_code" in data)) return null;
+  const code = data.error_code;
+  return code === "database_repair_required" || code === "backup_scope_change_blocked" ? code : null;
 }
 
 export function createPoliciesApi() {

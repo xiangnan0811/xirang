@@ -557,6 +557,92 @@ describe("TaskEditorDialog", () => {
     }));
   });
 
+  describe("数据库策略的任务", () => {
+    const databaseOnlyPolicy: PolicyRecord = {
+      ...createPolicy(1, "仅数据库策略"),
+      sourcePath: "",
+      appProfile: "mysql",
+      backupScope: "database_only",
+    };
+    const generatedTask: TaskRecord = { ...createTask(), source: "policy", rsyncSource: "" };
+
+    function renderEdit(policies: PolicyRecord[], editingTask: TaskRecord) {
+      const onUpdate = vi.fn().mockResolvedValue(undefined);
+      render(
+        <TaskEditorDialog
+          open
+          onOpenChange={vi.fn()}
+          nodes={[createNode(1, "node-1"), createNode(2, "node-2")]}
+          policies={policies}
+          onUpdate={onUpdate}
+          editingTask={editingTask}
+        />
+      );
+      return onUpdate;
+    }
+
+    it.each([
+      ["策略已加载", [databaseOnlyPolicy]],
+      ["策略不可用", []],
+    ])("%s时，仅数据库策略生成的任务可以改名而无需源路径", async (_label, policies) => {
+      const user = userEvent.setup();
+      const onUpdate = renderEdit(policies, generatedTask);
+
+      expect(screen.queryByLabelText("Rsync 源路径")).not.toBeInTheDocument();
+      expect(screen.getByText("仅备份数据库，无需源路径")).toBeInTheDocument();
+      expect(screen.getByLabelText("目标节点")).toBeDisabled();
+      expect(screen.getByLabelText("关联策略（可选）")).toBeDisabled();
+      expect(screen.getByLabelText("执行器类型")).toBeDisabled();
+
+      await user.clear(screen.getByLabelText("任务名称"));
+      await user.type(screen.getByLabelText("任务名称"), "新名称");
+      await user.click(screen.getByRole("button", { name: "保存修改" }));
+
+      expect(onUpdate).toHaveBeenCalledWith({ expectedRevision: "9007199254740993", name: "新名称" });
+    });
+
+    it("手动关联到仅数据库策略的任务仍须填写源路径", async () => {
+      const user = userEvent.setup();
+      const onUpdate = renderEdit([databaseOnlyPolicy], { ...generatedTask, source: "manual" });
+
+      expect(screen.getByLabelText("Rsync 源路径")).toBeEnabled();
+      await user.click(screen.getByRole("button", { name: "保存修改" }));
+
+      expect(onUpdate).not.toHaveBeenCalled();
+      expect(screen.getByText("保存失败：请输入 Rsync 源路径。")).toBeInTheDocument();
+    });
+
+    it("不能把其他任务手动关联到仅数据库策略", () => {
+      renderEdit([databaseOnlyPolicy, createPolicy(2, "文件策略")], { ...createTask(), policyId: 2 });
+
+      expect(screen.getByRole("option", { name: "仅数据库策略（仅限策略生成的任务）" })).toBeDisabled();
+      expect(screen.getByRole("option", { name: "文件策略" })).toBeEnabled();
+    });
+
+    it("数据库和目录任务的源路径只读，换绑时提示不再导出数据库", async () => {
+      const user = userEvent.setup();
+      const policy: PolicyRecord = {
+        ...createPolicy(1, "数据库和目录"),
+        sourcePath: "/old/source",
+        appProfile: "mysql",
+        backupScope: "database_and_files",
+      };
+      const onUpdate = renderEdit([policy, createPolicy(2, "文件策略")], { ...createTask(), source: "policy" });
+
+      expect(screen.queryByLabelText("Rsync 源路径")).not.toBeInTheDocument();
+      expect(screen.getByText("/old/source")).toBeInTheDocument();
+      expect(screen.queryByText("更换或取消策略后，此任务不再自动导出数据库。")).not.toBeInTheDocument();
+
+      await user.selectOptions(screen.getByLabelText("关联策略（可选）"), "2");
+      expect(screen.getByText("更换或取消策略后，此任务不再自动导出数据库。")).toBeInTheDocument();
+      await user.type(screen.getByLabelText("Rsync 源路径"), "/typed");
+
+      await user.selectOptions(screen.getByLabelText("关联策略（可选）"), "1");
+      await user.click(screen.getByRole("button", { name: "保存修改" }));
+      expect(onUpdate).toHaveBeenCalledWith({ expectedRevision: "9007199254740993" });
+    });
+  });
+
   it("409 冲突时原地重新加载最新配置执行 3-way merge 并更新 expectedRevision", async () => {
     const user = userEvent.setup();
     const onUpdate = vi.fn().mockRejectedValueOnce(new ApiError(409, "conflict")).mockResolvedValueOnce(undefined);

@@ -129,7 +129,7 @@ func (service *Service) RepositorySummary(
 		ctx = context.Background()
 	}
 	var candidateIDs []string
-	if err := service.db.WithContext(ctx).Table("recovery_points AS points").Select("points.id").
+	if err := model.WithoutProtectedDatabasePoints(service.db.WithContext(ctx).Table("recovery_points AS points"), "points.id").Select("points.id").
 		Where("points.repository_id = ?", repositoryID).
 		Where(`((points.semantics = ? AND points.state = ?) OR
 			(points.semantics IN ? AND points.state IN ?))`,
@@ -486,8 +486,8 @@ func (service *Service) ListEntryVersions(ctx context.Context, pointID, entryID 
 	if err != nil {
 		return EntryVersionPage{}, fmt.Errorf("%w: Catalog entry", backupasset.ErrNotFound)
 	}
-	query := service.db.WithContext(ctx).
-		Table("catalog_entries AS entries").
+	query := model.WithoutProtectedDatabasePoints(service.db.WithContext(ctx).
+		Table("catalog_entries AS entries"), "points.id").
 		Select("entries.recovery_point_id AS recovery_point_id, entries.entry_id AS entry_id, points.captured_at AS captured_at, entries.size AS size, entries.entry_type AS entry_type").
 		Joins("JOIN catalog_generations AS gens ON gens.id = entries.generation_id AND gens.is_active = ? AND gens.state = ?", true, GenerationComplete).
 		Joins("JOIN recovery_points AS points ON points.id = entries.recovery_point_id").
@@ -543,6 +543,9 @@ func (service *Service) authorizedPublicPoint(
 	if err := service.validatePointScope(pointID, scope); err != nil {
 		return model.RecoveryPoint{}, model.BackupRepository{}, err
 	}
+	if model.IsProtectedDatabasePoint(service.db.WithContext(ctx), pointID) {
+		return model.RecoveryPoint{}, model.BackupRepository{}, fmt.Errorf("%w: recovery point", backupasset.ErrNotFound)
+	}
 	visible, err := service.ownership.AuthorizedPointIDs(ctx, scope, []string{pointID})
 	if err != nil {
 		return model.RecoveryPoint{}, model.BackupRepository{}, err
@@ -582,6 +585,9 @@ func (service *Service) authorizedActivePoint(
 }
 
 func (service *Service) loadAuthorizedRecoveryPoint(ctx context.Context, pointID string) (RecoveryPointView, error) {
+	if model.IsProtectedDatabasePoint(service.db.WithContext(ctx), pointID) {
+		return RecoveryPointView{}, fmt.Errorf("%w: recovery point", backupasset.ErrNotFound)
+	}
 	point, repository, err := service.loadPointAndRepository(ctx, pointID)
 	if err != nil {
 		return RecoveryPointView{}, err
@@ -768,7 +774,7 @@ func (service *Service) listRecoveryPointControls(
 	anchor *recoveryPointSortControl,
 	limit int,
 ) ([]recoveryPointSortControl, bool, error) {
-	query := service.db.WithContext(ctx).Table("recovery_points AS points").
+	query := model.WithoutProtectedDatabasePoints(service.db.WithContext(ctx).Table("recovery_points AS points"), "points.id").
 		Select("points.id", "points.captured_at", "points.committed_at", "points.created_at").
 		Where("points.repository_id = ?", repositoryID).
 		Where(`((points.semantics = ? AND points.state = ?) OR
@@ -809,6 +815,9 @@ func (service *Service) listRecoveryPointControls(
 }
 
 func (service *Service) loadRecoveryPointSortControl(ctx context.Context, repositoryID, pointID string) (recoveryPointSortControl, error) {
+	if model.IsProtectedDatabasePoint(service.db.WithContext(ctx), pointID) {
+		return recoveryPointSortControl{}, fmt.Errorf("%w: recovery point cursor anchor", ErrStaleCursor)
+	}
 	var control recoveryPointSortControl
 	if err := service.db.WithContext(ctx).Table("recovery_points AS points").
 		Select("points.id", "points.captured_at", "points.committed_at", "points.created_at").

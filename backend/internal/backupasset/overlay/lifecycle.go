@@ -42,6 +42,9 @@ func validatePointLifecycleAdmissionTx(ctx context.Context, tx *gorm.DB, pointID
 	}
 	sort.Strings(ordered)
 	for _, pointID := range ordered {
+		if model.IsProtectedDatabasePoint(tx.WithContext(ctx), pointID) {
+			return fmt.Errorf("%w: recovery point", backupasset.ErrNotFound)
+		}
 		if err := backupasset.ValidateRecoveryPointWriteAdmissionTx(ctx, tx, pointID); err != nil {
 			return err
 		}

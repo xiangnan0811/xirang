@@ -1753,6 +1753,9 @@ func (coordinator *Coordinator) claimInRepositoryTx(ctx context.Context, tx *gor
 			}
 			return fmt.Errorf("load lifecycle recovery point: %w", err)
 		}
+		if model.IsProtectedDatabasePoint(tx.WithContext(ctx), point.ID) {
+			return fmt.Errorf("%w: recovery point", backupasset.ErrNotFound)
+		}
 		var existing model.RecoveryPointLifecycleAttempt
 		loaded := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("recovery_point_id = ? AND phase <> ?", point.ID, backupasset.LifecyclePhaseComplete).

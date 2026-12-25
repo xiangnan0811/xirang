@@ -318,6 +318,8 @@ RPO/RTO，移除 DiskTrend。到期提醒和维护窗口保持原有边界。
 
 operator 的降级策略必须仍关联其当前拥有的节点，评估连续失败时只读取归属其当前可见节点快照的运行。七天趋势按服务端时区的本地日历日分桶，各日使用相邻两个午夜作为半开区间。
 
+`/overview/backup-health` 的 `trend` 固定 7 天，每天返回 `total`、`success`（有已验证完成事实的运行数）、`failed`（运行状态为 `failed`）和 `success_rate`（0–100）。当天没有运行时 `success_rate` 为 `null`。`recent_runs` 按开始时间从新到旧返回当前身份可见的最近 8 次备份运行，不含恢复和演练。未结束的运行 `finished_at` 与 `duration_ms` 为 `null`。`degraded_policies` 列出至少连续失败 3 次的策略，附带实际次数 `consecutive_failures` 和最近失败时间 `last_failed_at`。节点过期只比较最近一次已验证备份的时长与 `stale_threshold_hours`，不参考策略的执行计划。
+
 `/overview/storage-usage` 先读取数据库元数据，再在独立超时预算内执行文件系统扫描。`mount_points` 在 Linux 上通过 `STATX_MNT_ID` 关联 `/proc/self/mountinfo` 超级块 `major:minor`（旧内核按解析路径匹配，其他平台回退 `st_dev`）去重，避免同卷子目录和 Btrfs 子卷重复展示整卷容量。任务目录统计覆盖 Core 本地 Rsync 目标，包括禁用策略下保留的目标。Restic 和 Rclone 的目标由远端节点或存储解释。
 
 扫描超时或读取出错时返回 `incomplete: true`。挂载点扫描中断或出错时附加 `mount_points_incomplete: true`，未完成的 `per_node` 条目标记 `incomplete: true`。当前目标根路径返回 `ENOENT` 时，只有保留的普通 Rsync 备份运行同时匹配任务、执行节点快照和当前配置指纹，并已开始、结束且记录为 `success`/`verified` 或 `warning`/`dirty`，才把目录消失标为不完整。其他 `ENOENT` 按空目录处理，包括首次运行前取消、仅在写入前登记 `dirty`、改址后缺少当前目标证据，以及历史指纹缺失或已不匹配的情况。前端 `StorageUsagePanel` 单独提示和列出未完成目录，部分用量向下截断至两位小数作为 `≥` 下界。
@@ -341,6 +343,8 @@ operator 的降级策略必须仍关联其当前拥有的节点，评估连续�
 定时轮询跳过同范围内尚未完成的请求，手动刷新、切换范围和卸载仍可取消请求。备份可信度与健康各自准备就绪后即可显示。两项同时失败时，仍展示已知的启用策略数和策略入口。
 
 趋势图已有数据且在同一时间窗口刷新时，标题图标显示更新状态并保持尺寸，读屏状态提示独立于标题。切换时间窗口时仍显示目标窗口的文字提示，标题和图表读屏名称继续对应当前显示的数据。
+
+`BackupHealthPanel` 在趋势图中让 `success_rate` 为 `null` 的日期断开成功率曲线，7 天均无运行时显示空状态。次数与成功率使用独立纵轴，并向读屏器提供同内容的数据表。近期执行表展示 `recent_runs` 的实际状态，每行链接到对应运行的日志，未结束的时间和耗时显示 `—`。面板说明过期判断采用固定时长，与执行计划无关。降级策略显示服务端返回的连续失败次数和最近失败时间。
 
 ## 备份可信度
 

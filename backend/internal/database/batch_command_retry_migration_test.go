@@ -37,8 +37,8 @@ func testBatchCommandRetryMigration(t *testing.T, fixture migrationFixture) {
 		}
 		db := fixture.recoveryWorkerGorm(t, sqlDB)
 		run := model.TaskRun{TaskID: 1, TriggerType: "manual", Status: model.TaskRunStatusPending}
-		// This fixture exercises schema 93, before manual backup admission was recorded.
-		if err := db.Omit("ManualBackupOnly").Create(&run).Error; err != nil {
+		// Schema 93 predates manual backup admission and per-run diagnostics.
+		if err := db.Omit("ManualBackupOnly", "DiagnosticJSON").Create(&run).Error; err != nil {
 			t.Fatalf("reserve upgraded historical task on %s: %v", fixture.engine, err)
 		}
 		if run.ID == 0 || run.NodeIDSnapshot != 1 || run.ExecutorTypeSnapshot != "command" {
@@ -319,7 +319,7 @@ func testBatchCommandRetryMigration(t *testing.T, fixture migrationFixture) {
 				}
 				currentFingerprint := model.BatchCommandTaskFingerprint(currentTask)
 				run := model.TaskRun{TaskID: task.ID, TriggerType: "manual", Status: "pending"}
-				if err := db.Omit("ManualBackupOnly").Create(&run).Error; err != nil {
+				if err := db.Omit("ManualBackupOnly", "DiagnosticJSON").Create(&run).Error; err != nil {
 					t.Fatalf("create edited root TaskRun on %s: %v", fixture.engine, err)
 				}
 				if run.BatchCommandEvidence == nil {

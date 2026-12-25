@@ -1583,6 +1583,36 @@ describe("TasksPage", () => {
     expect(screen.queryByRole("button", { name: "从此备份恢复" })).not.toBeInTheDocument();
   });
 
+  it("策略链接不受已保存筛选影响，并可返回全部任务", async () => {
+    window.localStorage.setItem("xirang.tasks.status", "success");
+    createContext();
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/app/tasks?policyId=1"]}>
+        <TasksPage />
+      </MemoryRouter>
+    );
+
+    // 任务 101 属于策略 1 且已失败，保存的“成功”筛选原本会把它隐藏。
+    expect(screen.getByRole("article", { name: "每日备份任务" })).toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "手动同步" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "显示全部任务" }));
+    expect(await screen.findByRole("article", { name: "手动同步" })).toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "每日备份任务" })).not.toBeInTheDocument();
+  });
+
+  it("忽略无效的策略链接参数", () => {
+    createContext();
+    render(
+      <MemoryRouter initialEntries={["/app/tasks?policyId=1abc"]}>
+        <TasksPage />
+      </MemoryRouter>
+    );
+    expect(screen.getByRole("article", { name: "每日备份任务" })).toBeInTheDocument();
+    expect(screen.getByRole("article", { name: "手动同步" })).toBeInTheDocument();
+  });
+
   it("updateTask 失败时不关闭弹窗且显示错误 toast", async () => {
     const { toast } = await import("@/components/ui/toast-sonner");
     vi.mocked(toast.success).mockClear();

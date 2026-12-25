@@ -23,6 +23,9 @@ const (
 	legacyFallbackUnlinked legacyFallbackBindingState = iota
 	legacyFallbackExactPristine
 	legacyFallbackBlocked
+	legacyFallbackAmbiguous
+	legacyFallbackManagedLink
+	legacyFallbackRepositoryHistory
 )
 
 // ManagedHistoryTombstoneSource is a narrow future port for lifecycle facts
@@ -261,32 +264,52 @@ func (resolver *ManagedHistoryResolver) rcloneCleanRollbackAvailableTx(ctx conte
 // but it does not retroactively disable a separately verified pristine mutable
 // binding. Any active publication lease remains globally unsafe.
 func (resolver *ManagedHistoryResolver) legacyFallbackAllowed(ctx context.Context, taskEntity model.Task) (bool, error) {
+	reason, err := resolver.legacyFallbackDecision(ctx, taskEntity)
+	return reason == "" && err == nil, err
+}
+
+// legacyFallbackDecision returns only the first fact that caused the existing
+// protection to reject this run. An empty reason means fallback is allowed.
+func (resolver *ManagedHistoryResolver) legacyFallbackDecision(ctx context.Context, taskEntity model.Task) (string, error) {
 	if resolver == nil || resolver.db == nil || taskEntity.ID == 0 {
-		return false, fmt.Errorf("%w: invalid legacy fallback query", backupasset.ErrInvalidState)
+		return "", fmt.Errorf("%w: invalid legacy fallback query", backupasset.ErrInvalidState)
 	}
 	installationHistory, err := resolver.HasInstallationManagedHistory(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	activeLease, err := resolver.HasActivePublicationLease(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if activeLease {
-		return false, nil
+		return "active_publication_lease", nil
 	}
 	state, err := resolver.legacyFallbackBindingState(ctx, taskEntity)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	switch state {
 	case legacyFallbackExactPristine:
-		return true, nil
+		return "", nil
 	case legacyFallbackUnlinked:
-		return !installationHistory, nil
+		if installationHistory {
+			return "installation_managed_history", nil
+		}
+		return "", nil
+	case legacyFallbackAmbiguous:
+		return "ambiguous_binding", nil
+	case legacyFallbackManagedLink:
+		return "managed_link", nil
+	case legacyFallbackRepositoryHistory:
+		return "repository_managed_history", nil
 	default:
-		return false, nil
+		return "binding_mismatch", nil
 	}
+}
+
+func newLegacyFallbackBlocked(reason string) error {
+	return &backupasset.LegacyFallbackBlockedError{Reason: reason}
 }
 
 func (resolver *ManagedHistoryResolver) legacyFallbackBindingState(ctx context.Context, taskEntity model.Task) (legacyFallbackBindingState, error) {
@@ -298,9 +321,14 @@ func (resolver *ManagedHistoryResolver) legacyFallbackBindingState(ctx context.C
 		return legacyFallbackUnlinked, nil
 	}
 	if len(links) != 1 {
-		return legacyFallbackBlocked, nil
+		return legacyFallbackAmbiguous, nil
 	}
 	link := links[0]
+	for _, mode := range managedHistoryPublicationModes() {
+		if link.PublicationMode == mode {
+			return legacyFallbackManagedLink, nil
+		}
+	}
 	if link.TaskID == nil || *link.TaskID != taskEntity.ID || backupasset.ValidateOpaqueID(link.ID) != nil ||
 		backupasset.ValidateOpaqueID(link.RepositoryID) != nil || link.PublicationMode != string(backupasset.PublicationLegacyMutable) ||
 		strings.TrimSpace(link.EncryptedLegacyLocator) == "" {
@@ -322,7 +350,7 @@ func (resolver *ManagedHistoryResolver) legacyFallbackBindingState(ctx context.C
 		return legacyFallbackBlocked, err
 	}
 	if repositoryHistory {
-		return legacyFallbackBlocked, nil
+		return legacyFallbackRepositoryHistory, nil
 	}
 
 	var binding model.RepositoryAccessBinding

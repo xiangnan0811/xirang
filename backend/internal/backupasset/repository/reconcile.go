@@ -31,6 +31,13 @@ func (service *Service) Reconcile(ctx context.Context, repositoryID string, requ
 	if err := service.requireRuntime(); err != nil {
 		return ConnectResult{}, err
 	}
+	var protected int64
+	if err := service.db.WithContext(ctx).Model(&model.DatabaseBackupArtifact{}).Where("repository_id = ?", repositoryID).Count(&protected).Error; err != nil {
+		return ConnectResult{}, err
+	}
+	if protected != 0 {
+		return ConnectResult{}, fmt.Errorf("%w: repository", backupasset.ErrNotFound)
+	}
 	return service.reconcileLoaded(ctx, repositoryID, requestContext, "", true)
 }
 
@@ -52,7 +59,14 @@ func (service *Service) RefreshMutableObservation(ctx context.Context, request c
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, err := service.reconcileLoaded(ctx, request.RepositoryID, RequestContext{}, request.RecoveryPointID, false)
+	artifact, protected, err := service.protectedDatabaseBinding(ctx, request.RepositoryID, request.RecoveryPointID)
+	if err != nil {
+		return err
+	}
+	if protected {
+		return service.refreshProtectedDatabase(ctx, artifact)
+	}
+	_, err = service.reconcileLoaded(ctx, request.RepositoryID, RequestContext{}, request.RecoveryPointID, false)
 	return err
 }
 

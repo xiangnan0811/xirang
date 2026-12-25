@@ -6,6 +6,7 @@ import (
 
 	"xirang/backend/internal/cronutil"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/profile"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -201,8 +202,13 @@ func SyncPolicyTasks(db *gorm.DB, runner TaskRunner, policy model.Policy, nodeID
 	if err != nil {
 		return fmt.Errorf("加载 Rsync 隔离策略失败: %w", err)
 	}
-	if err := confinementPolicy.ValidateSource(policy.SourcePath, "policy source"); err != nil {
-		return fmt.Errorf("策略源路径不符合 Rsync 隔离策略: %w", err)
+	if err := ValidateBackupScopeCredential(db, policy); err != nil {
+		return err
+	}
+	if policy.SourcePath != "" {
+		if err := confinementPolicy.ValidateSource(policy.SourcePath, "policy source"); err != nil {
+			return fmt.Errorf("策略源路径不符合 Rsync 隔离策略: %w", err)
+		}
 	}
 
 	// 加载关联节点信息（用于拼接任务名称）
@@ -243,6 +249,9 @@ func SyncPolicyTasks(db *gorm.DB, runner TaskRunner, policy model.Policy, nodeID
 	// any row is changed. This fails closed on legacy shared paths, aliases, and
 	// ancestor/descendant targets discoverable in the task inventory.
 	for _, task := range existingTasks {
+		if policy.BackupScope == "" && profile.LegacyExportSource(policy.AppProfile, task.RsyncSource) && task.RsyncSource != policy.SourcePath {
+			return fmt.Errorf("旧版单文件数据库备份必须通过修复操作更改来源")
+		}
 		if err := confinementPolicy.ValidateTarget(task.RsyncTarget, "policy task target"); err != nil {
 			return fmt.Errorf("已有策略任务目标不符合 Rsync 隔离策略: %w", err)
 		}
@@ -265,6 +274,15 @@ func SyncPolicyTasks(db *gorm.DB, runner TaskRunner, policy model.Policy, nodeID
 		proposed = append(proposed, TargetOwner{PolicyID: policy.ID, NodeID: nid, Target: target})
 	}
 	if err := validateTaskTargets(db, proposed); err != nil {
+		return err
+	}
+	protectedClaims := append([]TargetOwner(nil), proposed...)
+	for _, task := range existingTasks {
+		if owner, ok := localTargetOwner(task); ok {
+			protectedClaims = append(protectedClaims, owner)
+		}
+	}
+	if err := ValidateProtectedTargets(db, protectedClaims); err != nil {
 		return err
 	}
 

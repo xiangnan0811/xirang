@@ -396,7 +396,7 @@ func (service *Service) fileSourceProjection(
 
 func (service *Service) loadFileSourcePoints(ctx context.Context, scope AuthorizationScope) ([]model.RecoveryPoint, error) {
 	var candidateIDs []string
-	query := service.db.WithContext(ctx).Table("recovery_points AS points").Select("points.id").
+	query := model.WithoutProtectedDatabasePoints(service.db.WithContext(ctx).Table("recovery_points AS points"), "points.id").Select("points.id").
 		Where(`((points.semantics = ? AND points.state = ?) OR
 				(points.semantics IN ? AND points.state IN ?) OR
 				(points.semantics = ? AND points.state IN ?))`,

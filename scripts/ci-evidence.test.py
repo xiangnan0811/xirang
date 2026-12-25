@@ -789,30 +789,31 @@ raise SystemExit(cli.main(sys.argv[2:]))
             # The run's authenticated workflow, not its uploaded summary, sets the count.
             workflow = (ROOT / '.github/workflows/ci.yml').read_bytes()
             bad_workflows = (
-                workflow.replace(b"'99'", b'99'),
-                workflow.replace(b"          XIRANG_DEFAULT_BROWSER_CASES: '99'\n",
-                                 b"          XIRANG_DEFAULT_BROWSER_CASES: '99'\n" * 2),
-                workflow.replace(b"        env:\n          XIRANG_DEFAULT_BROWSER_CASES: '99'\n",
-                                 b"        run: echo misplaced\n          XIRANG_DEFAULT_BROWSER_CASES: '99'\n"),
+                workflow.replace(b"'105'", b'105'),
+                workflow.replace(b"          XIRANG_DEFAULT_BROWSER_CASES: '105'\n",
+                                 b"          XIRANG_DEFAULT_BROWSER_CASES: '105'\n" * 2),
+                workflow.replace(b"        env:\n          XIRANG_DEFAULT_BROWSER_CASES: '105'\n",
+                                 b"        run: echo misplaced\n          XIRANG_DEFAULT_BROWSER_CASES: '105'\n"),
                 workflow.replace(b'  frontend:\n', b'  backend:\n'),
             )
             original_routes, original_request, original_counts = dict(routes), request_path.read_bytes(), counts.copy()
             try:
                 for label, browser_count, candidate_workflow, accepted in (
-                    ('new-99', 99, workflow, True),
-                    ('new-99-pending', 99, workflow, True),
+                    ('new-105', 105, workflow, True),
+                    ('new-105-pending', 105, workflow, True),
+                    ('new-99', 99, workflow, False),
                     ('new-88', 88, workflow, False),
                     ('new-87', 87, workflow, False),
                     ('old-88', 88, b'fixture workflow\n', False),
-                    *((f'invalid-{index}', 99, invalid, False)
+                    *((f'invalid-{index}', 105, invalid, False)
                       for index, invalid in enumerate(bad_workflows)),
                 ):
                     with self.subTest(browser_inventory=label):
                         candidate_routes, candidate_request, _ = source_fixture(
                             profile, browser_count=browser_count, workflow=candidate_workflow,
                             fixture_workflow=workflow if label == 'invalid-3' else None,
-                            security_pending=label == 'new-99-pending')
-                        if label == 'new-99':
+                            security_pending=label == 'new-105-pending')
+                        if label == 'new-105':
                             modern_routes, modern_request = dict(candidate_routes), candidate_request
                         routes.clear()
                         routes.update(candidate_routes)
@@ -846,10 +847,10 @@ raise SystemExit(cli.main(sys.argv[2:]))
                                 if source.workflow_has_image_security(workflow):
                                     worker = next(item for item in verification['architecture']
                                                   if item['job'] == f'Asset Worker Build & Scan ({arch})')
-                                    expected_security = 'development_pending' if label == 'new-99-pending' else 'strict'
+                                    expected_security = 'development_pending' if label == 'new-105-pending' else 'strict'
                                     self.assertEqual(docker['image_security'], expected_security)
                                     self.assertEqual(worker['image_security'], expected_security)
-                            if label == 'new-99-pending':
+                            if label == 'new-105-pending':
                                 self.assertTrue(source.workflow_has_image_security(workflow))
                                 self.assertTrue(source.ci_attempt.has_gate(workflow))
                                 self.assertIn(source.ci_attempt.GATE,
@@ -1137,7 +1138,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
             routes.clear()
             routes.update(modern_routes)
             request_path.write_bytes(context.canonical(modern_request))
-            case = agent / 'cases/new-99'
+            case = agent / 'cases/new-105'
             command = ['source', '--context', str(request_path), '--case', str(case),
                        '--profile-verifier', str(verifier)]
             completed = subprocess.run(common + command + ['--resume'], cwd=root, env=env,

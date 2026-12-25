@@ -14,6 +14,7 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/catalog"
+	"xirang/backend/internal/model"
 
 	"gorm.io/gorm"
 )
@@ -126,21 +127,21 @@ func (resolver *ScopeResolver) Resolve(
 }
 
 func (resolver *ScopeResolver) loadCandidateIDs(ctx context.Context, scope SearchScope) ([]string, error) {
-	query := resolver.db.WithContext(ctx).Table("recovery_points").Select("id")
+	query := model.WithoutProtectedDatabasePoints(resolver.db.WithContext(ctx).Table("recovery_points"), "recovery_points.id").Select("id")
 	switch scope.Mode {
 	case SearchScopeCurrent:
-		query = query.Where(`(semantics = ? AND state = ?) OR (semantics IN ? AND state IN ?)`,
+		query = query.Where(`((semantics = ? AND state = ?) OR (semantics IN ? AND state IN ?))`,
 			backupasset.PointMutableHead, backupasset.RecoveryPointObserved,
 			[]string{string(backupasset.PointNativeSnapshot), string(backupasset.PointXirangManifest)},
 			[]string{string(backupasset.RecoveryPointCommitted), string(backupasset.RecoveryPointDegraded)})
 	case SearchScopeAllRetained:
-		query = query.Where(`(semantics = ? AND state = ?) OR (semantics IN ? AND state IN ?)`,
+		query = query.Where(`((semantics = ? AND state = ?) OR (semantics IN ? AND state IN ?))`,
 			backupasset.PointMutableHead, backupasset.RecoveryPointObserved,
 			[]string{string(backupasset.PointNativeSnapshot), string(backupasset.PointXirangManifest), string(backupasset.PointImportedBaseline)},
 			[]string{string(backupasset.RecoveryPointCommitted), string(backupasset.RecoveryPointDegraded)})
 	case SearchScopeExactPoints:
 		query = query.Where("id IN ?", scope.RecoveryPointIDs).
-			Where(`(semantics = ? AND state = ?) OR (semantics IN ? AND state IN ?)`,
+			Where(`((semantics = ? AND state = ?) OR (semantics IN ? AND state IN ?))`,
 				backupasset.PointMutableHead, backupasset.RecoveryPointObserved,
 				[]string{string(backupasset.PointNativeSnapshot), string(backupasset.PointXirangManifest), string(backupasset.PointImportedBaseline)},
 				[]string{string(backupasset.RecoveryPointCommitted), string(backupasset.RecoveryPointDegraded)})

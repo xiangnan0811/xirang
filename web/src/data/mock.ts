@@ -694,7 +694,7 @@ export function buildMockBackupHealth(): BackupHealthData {
       { nodeId: 24, nodeName: "天津网关-2", lastBackupAt: formatDate(60 * 54), hoursSince: 54 }
     ],
     degradedPolicies: [
-      { policyId: 11, policyName: "消息队列快照（演示故障）", consecutiveFailures: 2, lastFailedAt: formatDate(9) }
+      { policyId: 11, policyName: "消息队列快照（演示故障）", consecutiveFailures: 3, lastFailedAt: formatDate(9) }
     ],
     healthTrend: Array.from({ length: 7 }, (_, index) => {
       const total = 18 + index;
@@ -703,9 +703,16 @@ export function buildMockBackupHealth(): BackupHealthData {
         date: formatDate((6 - index) * 24 * 60).slice(5, 10),
         total,
         success,
+        failed: total - success,
         rate: Math.round((success / total) * 1000) / 10
       };
     }),
+    recentRuns: [
+      { id: 9014, taskId: 3014, taskName: "消息队列快照（演示故障）", nodeId: 24, nodeName: "天津网关-2", status: "failed", triggerType: "retry", startedAt: formatDate(10), finishedAt: formatDate(9), durationMs: 42_000 },
+      { id: 9013, taskId: 3014, taskName: "消息队列快照（演示故障）", nodeId: 24, nodeName: "天津网关-2", status: "failed", triggerType: "cron", startedAt: formatDate(16), finishedAt: formatDate(15), durationMs: 41_000 },
+      { id: 9012, taskId: 3014, taskName: "消息队列快照（演示故障）", nodeId: 24, nodeName: "天津网关-2", status: "failed", triggerType: "cron", startedAt: formatDate(17), finishedAt: formatDate(16), durationMs: 43_000 },
+      { id: 9001, taskId: 3001, taskName: "核心 MySQL 增量（演示）", nodeId: 1, nodeName: "北京主库-1", status: "success", triggerType: "cron", startedAt: formatDate(21), finishedAt: formatDate(18), durationMs: 185_000 }
+    ],
     summary: {
       totalNodes: mockNodes.length,
       neverBackedUp: 0,

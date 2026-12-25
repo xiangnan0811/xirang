@@ -3088,6 +3088,20 @@
           ]
         },
         {
+          "name": "TestDatabaseBackupMigrationPostgres",
+          "required_paths": [
+            "TestDatabaseBackupMigrationPostgres/UpgradeUnusedDown",
+            "TestDatabaseBackupMigrationPostgres/RepairConstraints",
+            "TestDatabaseBackupMigrationPostgres/UsedDown/policy",
+            "TestDatabaseBackupMigrationPostgres/UsedDown/diagnostic",
+            "TestDatabaseBackupMigrationPostgres/UsedDown/repair",
+            "TestDatabaseBackupMigrationPostgres/UsedDown/artifact",
+            "TestDatabaseBackupMigrationPostgres/SchemaDrift/index",
+            "TestDatabaseBackupMigrationPostgres/SchemaDrift/guard",
+            "TestDatabaseBackupMigrationPostgres/SchemaDrift/marker"
+          ]
+        },
+        {
           "name": "TestRsyncNamespaceMigrationPostgres",
           "required_paths": [
             "TestRsyncNamespaceMigrationPostgres/UpgradeAndUnusedDown",
@@ -3800,6 +3814,10 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestDatabaseOnlyPostgresArtifactRestore",
+          "required_paths": ["TestDatabaseOnlyPostgresArtifactRestore"]
+        },
+        {
           "name": "TestComposedTaskUpdateProtectsRepositoryIdentity",
           "required_paths": ["TestComposedTaskUpdateProtectsRepositoryIdentity/postgres"]
         },
@@ -4467,6 +4485,31 @@
     }
   ],
   "exclusions": [
+    {
+      "package": "./internal/database",
+      "name": "TestDatabaseBackupMigrationSQLite",
+      "reason": "The SQLite root uses newSQLiteMigrationFixture. TestDatabaseBackupMigrationPostgres runs the same cases on PostgreSQL."
+    },
+    {
+      "package": "./internal/api/handlers",
+      "name": "TestPolicyTaskImportRetainsExistingTarget",
+      "reason": "config_import_scope_rollback_test.go selects the literal sqlite engine in openMigratedRetryTransactionDB."
+    },
+    {
+      "package": "./internal/api/handlers",
+      "name": "TestPolicySourceImportRestoresGeneratedTaskOnCompensation",
+      "reason": "config_import_scope_rollback_test.go selects the literal sqlite engine in openMigratedRetryTransactionDB."
+    },
+    {
+      "package": "./internal/api/handlers",
+      "name": "TestPolicySourceImportRollbackSnapshotSelectsAllNamedInputs",
+      "reason": "config_import_scope_rollback_test.go selects the literal sqlite engine in openMigratedRetryTransactionDB."
+    },
+    {
+      "package": "./internal/api/handlers",
+      "name": "TestConfigImportRejectsUnsafePolicyScopeTransitions",
+      "reason": "config_import_scope_transition_test.go selects the literal sqlite engine in openMigratedRetryTransactionDB."
+    },
     {
       "package": "./internal/backupsource",
       "name": "TestRootAndPostgresShapes",

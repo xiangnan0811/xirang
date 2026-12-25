@@ -153,7 +153,7 @@ func (service *PublicationService) prepareDisabled(ctx context.Context, run publ
 		_ = token.Close()
 		return nil, fmt.Errorf("%w: composed backup requires managed publication", backupasset.ErrCapabilityUnavailable)
 	}
-	legacyAllowed, err := service.history.legacyFallbackAllowed(ctx, run.Task)
+	protectionReason, err := service.history.legacyFallbackDecision(ctx, run.Task)
 	if err != nil {
 		_ = token.Close()
 		return nil, err
@@ -162,9 +162,12 @@ func (service *PublicationService) prepareDisabled(ctx context.Context, run publ
 		_ = token.Close()
 		return nil, err
 	}
-	if token.Mode() == publication.AdmissionManaged || !legacyAllowed {
+	if token.Mode() == publication.AdmissionManaged || protectionReason != "" {
 		service.metrics.ObserveLegacyBlocked(publication.OperationLegacyBackup)
 		_ = token.Close()
+		if protectionReason != "" {
+			return nil, newLegacyFallbackBlocked(protectionReason)
+		}
 		return nil, fmt.Errorf("%w: %s", backupasset.ErrForbidden, backupasset.FailureLegacyFallbackBlocked)
 	}
 	return newPublicationExecution(service, publication.ModeCompatibility, token, nil, nil, ctx), nil

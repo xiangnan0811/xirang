@@ -26,23 +26,48 @@ type ComposedPointLookup interface {
 	BrowsableComposedPointForRun(context.Context, catalog.AuthorizationScope, uint, uint) (string, error)
 }
 
-type taskRunDetailResponse struct {
+type taskRunResponse struct {
 	model.TaskRun
+	Diagnostic   *model.TaskRunDiagnostic `json:"diagnostic,omitempty"`
+	LegacyReason string                   `json:"legacy_reason,omitempty"`
+}
+
+type taskRunDetailResponse struct {
+	taskRunResponse
 	DrillEvidence           *model.RestoreDrillEvidence `json:"drill_evidence,omitempty"`
 	RsyncRecoveryPointID    string                      `json:"rsync_recovery_point_id,omitempty"`
 	ComposedRecoveryPointID string                      `json:"composed_recovery_point_id,omitempty"`
 }
 
-func sanitizeTaskRunForResponse(run model.TaskRun) model.TaskRun {
-	run.LastError = task.SanitizeRuntimeEvidenceForRead(run.LastError)
-	return run
+// historicalTaskRunReason classifies only fixed, previously persisted errors.
+// It does not reconstruct execution stages or persist inferred history.
+func historicalTaskRunReason(run model.TaskRun) string {
+	if run.DiagnosticJSON != "" {
+		return ""
+	}
+	switch run.LastError {
+	case "backup asset operation forbidden: legacy_fallback_blocked":
+		return "legacy_fallback_blocked"
+	case "rsync export requires a directory source",
+		"Rsync 捕获证据生成失败: rsync export requires a directory source",
+		"数据库导出物未能纳入备份，已停止传输。Rsync 捕获证据生成失败: rsync export requires a directory source":
+		return "rsync_export_requires_directory"
+	default:
+		return ""
+	}
 }
 
-func sanitizeTaskRunsForResponse(runs []model.TaskRun) []model.TaskRun {
-	if len(runs) == 0 {
-		return runs
+func sanitizeTaskRunForResponse(run model.TaskRun) taskRunResponse {
+	legacyReason := historicalTaskRunReason(run)
+	run.LastError = task.SanitizeRuntimeEvidenceForRead(run.LastError)
+	return taskRunResponse{TaskRun: run, Diagnostic: model.DecodeTaskRunDiagnostic(run.DiagnosticJSON), LegacyReason: legacyReason}
+}
+
+func sanitizeTaskRunsForResponse(runs []model.TaskRun) []taskRunResponse {
+	if runs == nil {
+		return nil
 	}
-	sanitized := make([]model.TaskRun, len(runs))
+	sanitized := make([]taskRunResponse, len(runs))
 	for i, run := range runs {
 		sanitized[i] = sanitizeTaskRunForResponse(run)
 	}
@@ -95,7 +120,7 @@ func canReadOrphanedTaskRun(role string) bool {
 // @Param        page       query     int     false  "页码（默认 1）"
 // @Param        page_size  query     int     false  "每页条数（默认 20，最大 100）"
 // @Param        status     query     string  false  "状态过滤"
-// @Success      200  {object}  handlers.PaginatedResponse{data=[]model.TaskRun}
+// @Success      200  {object}  handlers.PaginatedResponse{data=[]taskRunResponse}
 // @Failure      401  {object}  handlers.Response
 // @Failure      404  {object}  handlers.Response
 // @Router       /tasks/{id}/runs [get]
@@ -187,7 +212,7 @@ func (h *TaskRunHandler) Get(c *gin.Context) {
 		evidencePtr = &sanitizedEvidence
 	}
 
-	response := taskRunDetailResponse{TaskRun: sanitizeTaskRunForResponse(run), DrillEvidence: evidencePtr}
+	response := taskRunDetailResponse{taskRunResponse: sanitizeTaskRunForResponse(run), DrillEvidence: evidencePtr}
 	composed := run.ExecutorTypeSnapshot == backupsource.ExecutorType || (run.ExecutorTypeSnapshot == "" && run.Task.ExecutorType == backupsource.ExecutorType)
 	if h.composedPointLookup != nil && run.Task.ID != 0 && (composed || run.ExecutorTypeSnapshot == "rsync" || (run.ExecutorTypeSnapshot == "" && run.Task.ExecutorType == "rsync")) {
 		scope := backupAssetAuthorizationScope(c)

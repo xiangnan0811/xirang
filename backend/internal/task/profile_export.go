@@ -21,8 +21,22 @@ import (
 // A stale hook must never become a custom command by comparison with a new key.
 func (m *Manager) prepareProfileExport(ctx context.Context, task *model.Task) (*executor.RsyncExport, error) {
 	p := task.Policy
+	emptySource := strings.TrimSpace(task.RsyncSource) == ""
 	if p == nil || strings.TrimSpace(p.AppProfile) == "" {
+		if p != nil && p.BackupScope != "" {
+			return nil, errors.New("数据库备份范围缺少内置数据库模板")
+		}
+		if task.ExecutorType == "rsync" && emptySource {
+			return nil, errors.New("空备份源仅适用于策略内置数据库导出")
+		}
 		return nil, nil
+	}
+	databaseOnly := p.BackupScope == "database_only"
+	if (p.BackupScope != "" && !databaseOnly && p.BackupScope != "database_and_files") ||
+		(databaseOnly && (!emptySource || strings.TrimSpace(p.SourcePath) != "")) ||
+		(!databaseOnly && task.ExecutorType == "rsync" && emptySource) ||
+		(p.BackupScope == "database_and_files" && strings.TrimSpace(p.SourcePath) == "") {
+		return nil, errors.New("数据库备份范围与备份源不匹配")
 	}
 	if p.AppCredentialID == nil || *p.AppCredentialID == 0 {
 		return nil, errors.New("应用感知备份缺少凭据")
@@ -33,7 +47,7 @@ func (m *Manager) prepareProfileExport(ctx context.Context, task *model.Task) (*
 			return errors.New("无法读取应用凭据")
 		}
 		var current model.Policy
-		if err := tx.First(&current, p.ID).Error; err != nil || current.AppProfile != p.AppProfile || current.AppCredentialID == nil ||
+		if err := tx.First(&current, p.ID).Error; err != nil || current.AppProfile != p.AppProfile || current.BackupScope != p.BackupScope || current.SourcePath != p.SourcePath || current.AppCredentialID == nil ||
 			*current.AppCredentialID != credential.ID || current.PreHook != p.PreHook || current.PostHook != p.PostHook {
 			return errors.New("应用策略或凭据已变化，无法确认本次导出配置")
 		}
@@ -55,14 +69,20 @@ func (m *Manager) prepareProfileExport(ctx context.Context, task *model.Task) (*
 		p.PostHook = ""
 	}
 	if strings.TrimSpace(p.PreHook) != "" && p.PreHook != pre {
+		if p.BackupScope != "" {
+			return nil, errors.New("数据库备份范围不能使用自定义前置钩子")
+		}
 		return nil, nil
 	}
 	p.PreHook = ""
 	if credential.Type != p.AppProfile {
 		return nil, errors.New("内置数据库模板与凭据类型不匹配")
 	}
-	if task.ExecutorType != "rsync" || strings.TrimSpace(task.Node.Host) == "" || task.RsyncSource == "" || task.RsyncTarget == "" {
-		return nil, errors.New("内置数据库导出需要 SSH 节点和 Rsync 目录备份")
+	if task.ExecutorType != "rsync" || strings.TrimSpace(task.Node.Host) == "" || strings.TrimSpace(task.RsyncTarget) == "" {
+		return nil, errors.New("内置数据库导出需要 SSH 节点和 Rsync 备份目标")
+	}
+	if databaseOnly && !isLegacyMutableRsyncTask(*task) {
+		return nil, errors.New("仅数据库备份不支持版本化仓库")
 	}
 	if _, err := ParseRsyncPublicationConfigV1(task.ExecutorConfig); err != nil {
 		return nil, err
@@ -86,7 +106,7 @@ func (m *Manager) prepareProfileExport(ctx context.Context, task *model.Task) (*
 		timeout = 5 * time.Minute
 	}
 	bound := *task
-	return &executor.RsyncExport{Filename: name, Write: func(ctx context.Context, dst io.Writer) error {
+	return &executor.RsyncExport{Filename: name, DatabaseOnly: databaseOnly, Write: func(ctx context.Context, dst io.Writer) error {
 		hookCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		if err := executor.StreamProfileExport(hookCtx, bound, script, dst); err != nil {

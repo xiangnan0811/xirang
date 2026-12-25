@@ -1382,6 +1382,18 @@ func (r *archiveRaceTaskRepository) LockIDsForUpdate(ctx context.Context, ids []
 	return r.inner.LockIDsForUpdate(ctx, ids)
 }
 
+func (r *archiveRaceTaskRepository) ValidateProtectedTaskTarget(ctx context.Context, nodeID, taskID, policyID uint, target string) error {
+	return r.inner.ValidateProtectedTaskTarget(ctx, nodeID, taskID, policyID, target)
+}
+
+func (r *archiveRaceTaskRepository) ValidateGeneratedDatabasePolicy(ctx context.Context, policy model.Policy, nodeID uint) error {
+	return r.inner.ValidateGeneratedDatabasePolicy(ctx, policy, nodeID)
+}
+
+func (r *archiveRaceTaskRepository) FindTaskPolicy(ctx context.Context, id uint) (*model.Policy, error) {
+	return r.inner.FindTaskPolicy(ctx, id)
+}
+
 func (r *archiveRaceTaskRepository) LockTargetOwnership(ctx context.Context) error {
 	return r.inner.LockTargetOwnership(ctx)
 }

@@ -6515,6 +6515,45 @@ const docTemplate = `{
                 }
             }
         },
+        "/database-backup-artifacts/{artifactId}/delivery-ticket": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "为核验并通过扫描的旧数据库副本申请下载",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "副本标识",
+                        "name": "artifactId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "请求版本",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.databaseBackupTicketPayload"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/integrations": {
             "get": {
                 "security": [
@@ -17035,6 +17074,181 @@ const docTemplate = `{
                 }
             }
         },
+        "/tasks/{id}/database-repair": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "查看数据库备份修复建议和旧副本状态",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "任务 ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.repairView"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "确认修复数据库备份并保留原文件",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "任务 ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "修复预览标识及调度选择",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.databaseRepairRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.repairView"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/tasks/{id}/database-repair/artifact": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "核实并接入旧版数据库副本供安全下载",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "任务 ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/tasks/{id}/database-repair/verify": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "按原始清单核验旧数据库文件",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "任务 ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.repairView"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        },
         "/tasks/{id}/logs": {
             "get": {
                 "security": [
@@ -18251,7 +18465,7 @@ const docTemplate = `{
                                         "data": {
                                             "type": "array",
                                             "items": {
-                                                "$ref": "#/definitions/xirang_backend_internal_model.TaskRun"
+                                                "$ref": "#/definitions/internal_api_handlers.taskRunResponse"
                                             }
                                         }
                                     }
@@ -20082,6 +20296,12 @@ const docTemplate = `{
                     "type": "string",
                     "x-nullable": true
                 },
+                "recent_runs": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_api_handlers.backupHealthRecentRun"
+                    }
+                },
                 "stale_node_count": {
                     "type": "integer"
                 },
@@ -20108,10 +20328,54 @@ const docTemplate = `{
         "internal_api_handlers.backupHealthDegradedPolicy": {
             "type": "object",
             "properties": {
+                "consecutive_failures": {
+                    "type": "integer"
+                },
                 "id": {
                     "type": "integer"
                 },
+                "last_failed_at": {
+                    "type": "string",
+                    "x-nullable": true
+                },
                 "name": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.backupHealthRecentRun": {
+            "type": "object",
+            "properties": {
+                "duration_ms": {
+                    "type": "integer",
+                    "x-nullable": true
+                },
+                "finished_at": {
+                    "type": "string",
+                    "x-nullable": true
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "node_id": {
+                    "type": "integer"
+                },
+                "node_name": {
+                    "type": "string"
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "integer"
+                },
+                "task_name": {
+                    "type": "string"
+                },
+                "trigger_type": {
                     "type": "string"
                 }
             }
@@ -20151,8 +20415,15 @@ const docTemplate = `{
                 "date": {
                     "type": "string"
                 },
+                "failed": {
+                    "type": "integer"
+                },
                 "success": {
                     "type": "integer"
+                },
+                "success_rate": {
+                    "type": "number",
+                    "x-nullable": true
                 },
                 "total": {
                     "type": "integer"
@@ -21570,6 +21841,48 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_api_handlers.databaseBackupTicketPayload": {
+            "type": "object",
+            "properties": {
+                "schema_version": {
+                    "type": "integer"
+                }
+            }
+        },
+        "internal_api_handlers.databaseCopyStatus": {
+            "type": "object",
+            "properties": {
+                "checked_at": {
+                    "type": "string"
+                },
+                "integrity": {
+                    "type": "string"
+                },
+                "location": {
+                    "type": "string"
+                },
+                "run_id": {
+                    "type": "integer"
+                },
+                "size": {
+                    "type": "integer"
+                },
+                "status": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.databaseRepairRequest": {
+            "type": "object",
+            "properties": {
+                "resume_schedule": {
+                    "type": "boolean"
+                },
+                "revision": {
+                    "type": "string"
+                }
+            }
+        },
         "internal_api_handlers.deliveryStatsByIntegration": {
             "type": "object",
             "properties": {
@@ -22641,14 +22954,16 @@ const docTemplate = `{
             "type": "object",
             "required": [
                 "cron_spec",
-                "name",
-                "source_path"
+                "name"
             ],
             "properties": {
                 "app_credential_id": {
                     "type": "integer"
                 },
                 "app_profile": {
+                    "type": "string"
+                },
+                "backup_scope": {
                     "type": "string"
                 },
                 "bandwidth_schedule": {
@@ -22810,6 +23125,50 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
+                }
+            }
+        },
+        "internal_api_handlers.repairView": {
+            "type": "object",
+            "properties": {
+                "affected_task_ids": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "backup_scope": {
+                    "type": "string"
+                },
+                "can_repair": {
+                    "type": "boolean"
+                },
+                "can_resume": {
+                    "type": "boolean"
+                },
+                "new_location": {
+                    "type": "string"
+                },
+                "old_copy": {
+                    "$ref": "#/definitions/internal_api_handlers.databaseCopyStatus"
+                },
+                "reason": {
+                    "type": "string"
+                },
+                "revision": {
+                    "type": "string"
+                },
+                "source_type": {
+                    "type": "string"
+                },
+                "state": {
+                    "type": "string"
+                },
+                "target_type": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "integer"
                 }
             }
         },
@@ -23462,6 +23821,9 @@ const docTemplate = `{
                 "created_at": {
                     "type": "string"
                 },
+                "diagnostic": {
+                    "$ref": "#/definitions/xirang_backend_internal_model.TaskRunDiagnostic"
+                },
                 "drill_evidence": {
                     "$ref": "#/definitions/xirang_backend_internal_model.RestoreDrillEvidence"
                 },
@@ -23475,6 +23837,71 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "last_error": {
+                    "type": "string"
+                },
+                "legacy_reason": {
+                    "type": "string"
+                },
+                "progress": {
+                    "type": "integer"
+                },
+                "rsync_recovery_point_id": {
+                    "type": "string"
+                },
+                "skip_reason": {
+                    "type": "string"
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "integer"
+                },
+                "throughput_mbps": {
+                    "type": "number"
+                },
+                "trigger_type": {
+                    "type": "string"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "upstream_task_run_id": {
+                    "type": "integer"
+                },
+                "verify_status": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.taskRunResponse": {
+            "type": "object",
+            "properties": {
+                "chain_run_id": {
+                    "type": "string"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "diagnostic": {
+                    "$ref": "#/definitions/xirang_backend_internal_model.TaskRunDiagnostic"
+                },
+                "duration_ms": {
+                    "type": "integer"
+                },
+                "finished_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "last_error": {
+                    "type": "string"
+                },
+                "legacy_reason": {
                     "type": "string"
                 },
                 "progress": {
@@ -25884,11 +26311,23 @@ const docTemplate = `{
                 "producing_task_name": {
                     "type": "string"
                 },
+                "recovery_enabled": {
+                    "type": "boolean"
+                },
+                "recovery_max_bytes": {
+                    "type": "integer"
+                },
+                "recovery_max_items": {
+                    "type": "integer"
+                },
                 "repository_id": {
                     "type": "string"
                 },
                 "semantics": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset.PointVersionSemantics"
+                },
+                "source_proof_stored": {
+                    "type": "boolean"
                 },
                 "state": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset.RecoveryPointState"
@@ -29447,6 +29886,9 @@ const docTemplate = `{
                 "app_profile": {
                     "type": "string"
                 },
+                "backup_scope": {
+                    "type": "string"
+                },
                 "bandwidth_schedule": {
                     "type": "string"
                 },
@@ -29840,56 +30282,35 @@ const docTemplate = `{
                 }
             }
         },
-        "xirang_backend_internal_model.TaskRun": {
+        "xirang_backend_internal_model.TaskRunDiagnostic": {
             "type": "object",
             "properties": {
-                "chain_run_id": {
+                "app_profile": {
                     "type": "string"
                 },
-                "created_at": {
+                "backup_scope": {
                     "type": "string"
                 },
-                "duration_ms": {
-                    "type": "integer"
-                },
-                "finished_at": {
+                "protection_reason": {
                     "type": "string"
                 },
-                "id": {
-                    "type": "integer"
-                },
-                "last_error": {
+                "reason": {
                     "type": "string"
                 },
-                "progress": {
-                    "type": "integer"
-                },
-                "skip_reason": {
+                "source_type": {
                     "type": "string"
                 },
-                "started_at": {
+                "stage": {
                     "type": "string"
                 },
-                "status": {
+                "target_type": {
                     "type": "string"
                 },
-                "task_id": {
-                    "type": "integer"
+                "verified": {
+                    "type": "boolean"
                 },
-                "throughput_mbps": {
-                    "type": "number"
-                },
-                "trigger_type": {
-                    "type": "string"
-                },
-                "updated_at": {
-                    "type": "string"
-                },
-                "upstream_task_run_id": {
-                    "type": "integer"
-                },
-                "verify_status": {
-                    "type": "string"
+                "write_started": {
+                    "type": "boolean"
                 }
             }
         },

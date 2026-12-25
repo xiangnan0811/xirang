@@ -59,6 +59,7 @@ func TestRuntimeRsyncCompletionRefreshesCatalogBeforeFirstColdPreview(t *testing
 		&model.BackupAssetDeliveryUsage{}, &model.RecoveryPointLease{},
 		&model.User{}, &model.Node{}, &model.Task{},
 		&model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{},
+		&model.DatabaseBackupArtifact{},
 		&model.RecoveryPoint{}, &model.RecoveryPointLifecycleAttempt{}, &model.RecoveryPointManifest{},
 		&model.CatalogGeneration{}, &model.CatalogEntry{}, &model.WrappedDomainKey{},
 		&model.CatalogCandidateSweep{},

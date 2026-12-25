@@ -211,6 +211,11 @@ func (service *Service) DiffFileSource(ctx context.Context, setID string, scope 
 
 func (service *Service) diffFileSourceSnapshot(ctx context.Context, setID string, scope AuthorizationScope, request FileSourceDiffRequest, limit int, key []byte, claims *CursorScope, nextScope **CursorScope) (FileSourceDiffPage, error) {
 	ids := []string{request.BaseRecoveryPointID, request.CompareRecoveryPointID}
+	for _, pointID := range ids {
+		if model.IsProtectedDatabasePoint(service.db.WithContext(ctx), pointID) {
+			return FileSourceDiffPage{}, fmt.Errorf("%w: comparison points", backupasset.ErrNotFound)
+		}
+	}
 	visible, err := service.ownership.AuthorizedPointIDs(ctx, scope, ids)
 	if err != nil {
 		return FileSourceDiffPage{}, err

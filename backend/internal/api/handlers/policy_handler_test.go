@@ -228,14 +228,8 @@ func TestPolicyGetNodeIDsUseJoinTableWithoutLoadingNodes(t *testing.T) {
 	}
 }
 
-// TestPolicyUpdateWarningUsesEnvelope reproduces the regression where toggling a
-// policy whose stored target_path differs from /backup returned a raw
-// {"data": ..., "warning": ...} payload instead of the standard
-// {"code", "message", "data"} envelope. The frontend's auto-unwrap relies on
-// the "code" field, so the raw shape leaked the wrapper into PolicyResponse,
-// surfacing as `Cannot read properties of undefined (reading 'trim')` inside
-// describeCron when naturalLanguage was rebuilt.
-func TestPolicyUpdateWarningUsesEnvelope(t *testing.T) {
+// Policy updates keep historical targets and use the standard response envelope.
+func TestPolicyUpdatePreservesTargetAndUsesEnvelope(t *testing.T) {
 	db := openPolicyHandlerTestDB(t)
 
 	legacy := model.Policy{
@@ -305,13 +299,8 @@ func TestPolicyUpdateWarningUsesEnvelope(t *testing.T) {
 	if cron, ok := envelope.Data["cron_spec"].(string); !ok || cron != legacy.CronSpec {
 		t.Fatalf("期望 data.cron_spec=%q，实际: %v", legacy.CronSpec, envelope.Data["cron_spec"])
 	}
-	if target, ok := envelope.Data["target_path"].(string); !ok || target != config.BackupRoot {
-		t.Fatalf("期望 data.target_path=%q，实际: %v", config.BackupRoot, envelope.Data["target_path"])
-	}
-
-	// 警告信息必须保留，建议放进 envelope.message，便于前端用 toast 提示。
-	if !strings.Contains(envelope.Message, "/legacy/backup") {
-		t.Fatalf("期望 envelope.message 包含旧路径 '/legacy/backup'，实际: %q", envelope.Message)
+	if target, ok := envelope.Data["target_path"].(string); !ok || target != legacy.TargetPath {
+		t.Fatalf("期望保留 data.target_path=%q，实际: %v", legacy.TargetPath, envelope.Data["target_path"])
 	}
 }
 func TestPolicyUpdatePersistsTaskScheduleTransitionsWithoutRunner(t *testing.T) {

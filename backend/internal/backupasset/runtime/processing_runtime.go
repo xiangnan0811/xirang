@@ -955,6 +955,9 @@ func (runtime *managedProcessingRuntime) scheduleSecretContinuationsWithConfig(c
 			AND refs.entry_id = sets.entry_id
 			AND refs.source_fingerprint = sets.source_fingerprint`).
 		Joins("JOIN backup_asset_derived_blobs AS blobs ON blobs.id = artifacts.blob_id").
+		Scopes(func(query *gorm.DB) *gorm.DB {
+			return model.WithoutProtectedDatabasePoints(query, "sets.recovery_point_id")
+		}).
 		Where(`sets.state = ? AND sets.completeness = ?
 			AND sets.projection_required = ? AND sets.projection_published = ?
 			AND sets.security_policy_revision = ?
