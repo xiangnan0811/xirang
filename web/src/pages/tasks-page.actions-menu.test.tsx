@@ -16,14 +16,14 @@ const failedTask: TaskRecord = {
 function preview(overrides: Partial<DatabaseRepairPreview>): DatabaseRepairPreview {
   return {
     taskId: 2, revision: "r", state: "available", reason: "legacy_export_source",
-    affectedTaskIds: [2], canRepair: true, canResume: false, ...overrides,
+    affectedTaskIds: [2], configurationChanged: false, canRepair: true, canResume: false, ...overrides,
   };
 }
 
 function renderMenu(databaseRepair: DatabaseRepairLookup | undefined, options: { task?: TaskRecord; role?: "admin" | "operator" | "viewer" } = {}) {
   const role = options.role ?? "admin";
   const canAct = role !== "viewer";
-  const handlers = { onRetry: vi.fn(), onTrigger: vi.fn(), onOpenDatabaseRepair: vi.fn() };
+  const handlers = { onRetry: vi.fn(), onTrigger: vi.fn(), onResume: vi.fn(), onOpenDatabaseRepair: vi.fn() };
   const unused = vi.fn();
   render(
     <MemoryRouter>
@@ -40,7 +40,6 @@ function renderMenu(databaseRepair: DatabaseRepairLookup | undefined, options: {
         canManageDatabaseRepair={role === "admin"}
         onOpenHistory={unused}
         onCancel={unused}
-        onResume={unused}
         onEdit={unused}
         onPause={unused}
         onConnectTaskPreview={unused}
@@ -81,6 +80,32 @@ describe("TaskActionsMenu database repair", () => {
     renderMenu("loading");
     expect(retryButton()).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: i18n.t("databaseRepair.action.checking") })).toBeDisabled();
+  });
+
+  it.each<[DatabaseRepairPreview["reason"], Partial<TaskRecord>]>([
+    ["evidence_missing", {}],
+    ["evidence_conflict", { enabled: false }],
+    ["copy_unavailable", { enabled: false, status: "pending" }],
+    ["config_changed", { status: "success" }],
+  ])("offers only the reason, no run or resume, for a target known not to work: %s", (reason, overrides) => {
+    renderMenu(preview({ state: "blocked", reason, canRepair: false }), { task: { ...failedTask, ...overrides } });
+    expect(screen.getByRole("button", { name: actionName("reason") })).toBeEnabled();
+    expect(retryButton()).not.toBeInTheDocument();
+    expect(triggerButton()).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: i18n.t("tasks.resume") })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: i18n.t("tasks.moreActionsAriaLabel", { name: "pgdb" }) })).toBeEnabled();
+  });
+
+  it("still lets a running task be stopped while its check is blocked", () => {
+    renderMenu(preview({ state: "blocked", reason: "busy", canRepair: false }), { task: { ...failedTask, status: "running" } });
+    expect(screen.getByRole("button", { name: i18n.t("tasks.stop") })).toBeEnabled();
+  });
+
+  it("returns to the normal actions once the new target is ready, whatever the old failure was", () => {
+    const task = { ...failedTask, lastError: "backup asset operation forbidden: legacy_fallback_blocked" };
+    renderMenu(preview({ state: "ready", reason: "", canRepair: false }), { task });
+    expect(retryButton()).toBeEnabled();
+    expect(screen.queryByRole("button", { name: actionName("reason") })).not.toBeInTheDocument();
   });
 
   it("puts the reason first when blocked but still allows an explicit run", () => {

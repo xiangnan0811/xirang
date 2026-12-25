@@ -13,6 +13,7 @@ import { TaskLatestCompletion } from "@/pages/tasks-page.timing";
 import type { TasksViewProps } from "@/pages/tasks-page.utils";
 import {
   buildChainParentMap,
+  distinctVerifyStatus,
   isTaskActivelyRunning,
   rclonePublicationStateTone,
   taskExecutorLabelKey,
@@ -93,11 +94,7 @@ const TaskCard = React.memo(function TaskCard({
   const primaryStatusLabel = task.status === "warning"
     ? t("tasks.statusCompletedWithWarnings")
     : status.label;
-  const showDistinctVerifyBadge = Boolean(
-    task.verifyStatus
-    && task.verifyStatus !== "none"
-    && !(task.status === "warning" && task.verifyStatus === "warning"),
-  );
+  const verifyStatus = distinctVerifyStatus(task);
   const activelyRunning = isTaskActivelyRunning(task);
   const startedDisplay = task.startedAt && task.startedAt !== "-" ? task.startedAt : "—";
   const hasStarted = startedDisplay !== "—";
@@ -184,14 +181,14 @@ const TaskCard = React.memo(function TaskCard({
           <Badge tone={task.status === "warning" ? "warning" : status.variant} className="whitespace-nowrap shrink-0">
             {primaryStatusLabel}
           </Badge>
-          {showDistinctVerifyBadge ? (
+          {verifyStatus ? (
             <Badge
-              tone={task.verifyStatus === "passed" ? "success" : "warning"}
+              tone={verifyStatus === "passed" ? "success" : "warning"}
               className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0"
             >
-              {task.verifyStatus === "passed"
+              {verifyStatus === "passed"
                 ? t("tasks.verifyPassed")
-                : task.verifyStatus === "warning"
+                : verifyStatus === "warning"
                   ? t("tasks.verifyWarning")
                   : t("tasks.verifyFailed")}
             </Badge>

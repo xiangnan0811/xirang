@@ -8,7 +8,7 @@ import { standardTasks } from "./walkthrough/mock-fixtures";
 import { SCENARIOS } from "./walkthrough/scenarios.mjs";
 
 for (const width of [390, 1440]) {
-  test(`historical database backup, explicit confirmation and diagnostic report at ${width}`, async ({ page }, info) => {
+  test(`historical database backup after a node address change, explicit confirmation and diagnostic report at ${width}`, async ({ page }, info) => {
     const scenario = SCENARIOS.find((s) => s.path === "/app/tasks" && s.role === "admin" && s.language === "zh" && s.viewport.width === width && s.theme === (width === 390 ? "dark" : "light"));
     if (!scenario) throw new Error("Missing task scenario");
     await installWalkthroughEnvironment(page, scenario);
@@ -16,7 +16,7 @@ for (const width of [390, 1440]) {
     const task = { ...standardTasks[0], name: "PostgreSQL", status: "failed", rsync_source: "/tmp/xirang-docker-pg-backup.sql", last_error: "legacy_fallback_blocked" };
     const writes: string[] = [];
     let ready = false;
-    await page.route(/\/api\/v1\/tasks(?:\/1\/(?:database-repair|runs))?(?:\?.*)?$/, async (route) => {
+    await page.route(/\/api\/v1\/tasks(?:\/1(?:\/(?:database-repair|runs))?)?(?:\?.*)?$/, async (route) => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
       if (request.method() === "POST") {
@@ -29,18 +29,31 @@ for (const width of [390, 1440]) {
       const runs = new URL(request.url()).searchParams.get("status") === "success" ? [success] : [failure, success];
       const data = path.endsWith("/database-repair") ? {
         task_id: 1, revision: "r1", state: ready ? "ready" : "available", reason: ready ? "" : "legacy_export_source",
-        old_copy: { status: "present", run_id: 6, size: 90674951, location: "/backup/old", integrity: "unchecked" },
+        configuration_changed: !ready,
+        current_hosts: { 1: "192.0.2.20" },
+        old_copy: { status: "present", run_id: 6, size: 90674951, location: "/backup/old", integrity: "unchecked", configuration_changed: !ready },
         new_location: "/backup/new", can_repair: !ready, can_resume: !ready, affected_task_ids: [1],
-      } : path.endsWith("/runs") ? runs : [task];
+      } : path.endsWith("/runs") ? runs : path.endsWith("/tasks/1") ? task : [task];
       await route.fulfill({ json: Array.isArray(data)
         ? { code: 200, data, total: data.length, page: 1, page_size: 100 }
         : { code: 200, data } });
     });
     await page.route("**/api/v1/tasks/1/trigger", (route) => { writes.push("trigger"); return route.abort(); });
     await page.goto("/app/tasks");
-    await page.getByRole("button", { name: /处理备份问题.*PostgreSQL/ }).first().click();
+    const card = page.getByRole("article", { name: "PostgreSQL" });
+    const repair = card.getByRole("button", { name: /处理备份问题.*PostgreSQL/ });
+    await expect(repair).toBeVisible();
+    // The task row still carries the pass of run #6, which must not be shown as the result of the failure.
+    await expect(card.getByText(zh.tasks.verifyPassed, { exact: true })).toHaveCount(0);
+    for (const name of [zh.tasks.trigger, zh.tasks.retry, zh.tasks.resume]) {
+      await expect(card.getByRole("button", { name, exact: true })).toHaveCount(0);
+    }
+    await repair.click();
     const dialog = page.getByRole("dialog");
     await expect(dialog.getByText("/backup/old", { exact: true })).toBeVisible();
+    await expect(dialog.getByText(zh.databaseRepair.configurationChanged.title, { exact: true })).toBeVisible();
+    await expect(dialog).toContainText(zh.databaseRepair.configurationChanged.thisTask.replace("{{id}}", "6"));
+    await expect(dialog).toContainText(`#1 PostgreSQL，当前节点：${task.node.name}`);
     await expect(dialog).toContainText(/最近一次执行.{0,20}失败\s*2026-12-24/);
     await expect(dialog).toContainText(/最近一次成功.{0,20}成功\s*2026-11-30/);
     expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
@@ -56,7 +69,9 @@ for (const width of [390, 1440]) {
       const url = `/api/v1/asset-content/${"d".repeat(32)}`;
       await page.route("**/api/v1/tasks/1/database-repair/verify", (route) => route.fulfill({ json: { code: 200, data: {
         task_id: 1, revision: "r1", state: "available", reason: "legacy_export_source", can_repair: true, can_resume: true,
-        affected_task_ids: [1], old_copy: { status: "present", size, run_id: 6, integrity: "passed", location: "/backup/old" },
+        affected_task_ids: [1], configuration_changed: true,
+        current_hosts: { 1: "192.0.2.20" }, new_location: "/backup/new",
+        old_copy: { status: "present", size, run_id: 6, integrity: "passed", location: "/backup/old", configuration_changed: true },
       } } }));
       await page.route("**/api/v1/tasks/1/database-repair/artifact", (route) => route.fulfill({ json: { code: 200, data: { artifact_id: "a".repeat(32) } } }));
       await page.route("**/api/v1/auth/step-up", (route) => route.fulfill({ json: { code: 200, data: {
@@ -89,12 +104,19 @@ for (const width of [390, 1440]) {
       expect(createHash("sha256").update(await readFile(await file.path())).digest("hex")).toBe(digest.digest("hex"));
     }
     const confirm = dialog.getByRole("button", { name: "准备新备份目录", exact: true });
+    await expect(dialog.getByText("/backup/new", { exact: true })).toBeVisible();
+    await expect(dialog).toContainText("192.0.2.20");
     await confirm.scrollIntoViewIfNeeded();
     await expect(dialog.getByRole("checkbox", { name: zh.databaseRepair.plan.resume })).toBeInViewport();
     await page.screenshot({ path: info.outputPath("schedule.png") });
     await confirm.click();
     await expect(dialog.getByText(/备份目录已准备好/)).toBeVisible();
     expect(writes).toEqual(["/api/v1/tasks/1/database-repair"]);
+    await expect(dialog.getByText(zh.databaseRepair.configurationChanged.title, { exact: true })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    // The old failure stays on record but no longer decides the next action.
+    await expect(repair).toHaveCount(0);
+    await expect(card.getByRole("button", { name: zh.tasks.retry, exact: true })).toBeVisible();
     await page.goto("/app/logs?task=1");
     await page.getByRole("button", { name: "诊断报告" }).click();
     const report = page.getByRole("textbox", { name: "诊断报告预览" });

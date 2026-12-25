@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { TaskRecord } from "@/types/domain";
 import { getTaskStatusMeta } from "@/lib/status";
-import { getVisibleChainTasks, orderTasksWithDependencyChains, taskExecutorLabelKey } from "./tasks-page.utils";
+import {
+  distinctVerifyStatus,
+  getVisibleChainTasks,
+  orderTasksWithDependencyChains,
+  taskExecutorLabelKey,
+} from "./tasks-page.utils";
 
 function task(id: number, dependsOnTaskId?: number): TaskRecord {
   return { id, dependsOnTaskId, name: String(id), policyName: String(id), nodeId: 1, nodeName: "node", status: "pending", progress: 0, startedAt: "-", speedMbps: 0, enabled: true };
@@ -20,6 +25,16 @@ describe("task inventory utilities", () => {
     expect(orderTasksWithDependencyChains(cycle)).toHaveLength(3);
     expect(getVisibleChainTasks(cycle, new Set([1])).map((item) => item.id)).toEqual([1]);
     expect(getVisibleChainTasks(cycle, new Set([1, 2]))).toEqual([]);
+  });
+
+  it("never shows an earlier pass beside an attempt that did not complete", () => {
+    for (const status of ["failed", "retrying", "canceled"] as const) {
+      expect(distinctVerifyStatus({ status, verifyStatus: "passed" })).toBeNull();
+      expect(distinctVerifyStatus({ status, verifyStatus: "failed" })).toBe("failed");
+    }
+    expect(distinctVerifyStatus({ status: "success", verifyStatus: "passed" })).toBe("passed");
+    expect(distinctVerifyStatus({ status: "success", verifyStatus: "none" })).toBeNull();
+    expect(distinctVerifyStatus({ status: "warning", verifyStatus: "warning" })).toBeNull();
   });
 
   it("labels skipped and unknown executors explicitly", () => {

@@ -22,15 +22,29 @@ func databaseOnlyWriter(t model.Task) bool {
 
 // Both reservation and worker admission pass this gate. A paused task can be
 // re-enabled by policy synchronization, so Enabled alone is not a repair lock.
-func validateDatabaseWriter(tx *gorm.DB, t model.Task, owner policy.TargetOwner) error {
+func validateDatabaseWriter(tx *gorm.DB, t model.Task, owner policy.TargetOwner, writingBackup bool) error {
 	if err := policy.ValidateProtectedTargets(tx, []policy.TargetOwner{owner}); err != nil {
 		return err
 	}
 	if t.ExecutorType != "rsync" {
 		return nil
 	}
-	if t.Policy != nil && t.Source == "policy" && profile.LegacyExportSource(t.Policy.AppProfile, t.RsyncSource) && strings.TrimSpace(t.Policy.PreHook) == "" {
-		return errors.New("旧版数据库单文件备份需要先检查配置，原文件已保留")
+	if writingBackup && t.Policy != nil && t.Source == "policy" && profile.LegacyExportSource(t.Policy.AppProfile, t.RsyncSource) {
+		builtin := strings.TrimSpace(t.Policy.PreHook) == ""
+		if !builtin && t.Policy.AppCredentialID != nil {
+			access, err := profile.ResolveAppProfileAccess(tx, *t.Policy.AppCredentialID)
+			if err != nil {
+				return err
+			}
+			pre, _, err := profile.RenderHooks(t.Policy.AppProfile, access.Config())
+			if err != nil {
+				return err
+			}
+			builtin = t.Policy.PreHook == pre
+		}
+		if builtin {
+			return errors.New("旧版数据库单文件备份需要先检查配置，原文件已保留")
+		}
 	}
 	if !tx.Migrator().HasTable(&model.DatabaseBackupRepair{}) && !tx.Migrator().HasTable("schema_migrations") {
 		return nil

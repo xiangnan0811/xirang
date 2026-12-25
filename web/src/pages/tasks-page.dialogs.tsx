@@ -86,7 +86,7 @@ export interface TasksPageDialogsProps {
   setDatabaseRepairTask?: (task: TaskRecord | null) => void;
   /** Restores focus to the control that opened the repair, or to the history opener after a handoff. */
   databaseRepairOnCloseAutoFocus?: DialogCloseAutoFocus;
-  onDatabaseRepairUpdated?: (preview: DatabaseRepairPreview) => void;
+  onDatabaseRepairUpdated?: (preview: DatabaseRepairPreview, relatedTaskIds: readonly number[]) => void;
   rcloneVersioningTask: TaskRecord | null;
   setRcloneVersioningTask: (task: TaskRecord | null) => void;
   rcloneVersioningOnCloseAutoFocus?: DialogCloseAutoFocus;

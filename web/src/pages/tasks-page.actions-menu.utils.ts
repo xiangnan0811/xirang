@@ -14,17 +14,32 @@ export type TaskPrimaryActionKind =
   | "waiting_upstream"
   | "trigger";
 
+/**
+ * True when the server is known to refuse every run of this task until its backup target is fixed.
+ * `manual_review` is excluded: a policy with its own hooks can still back up, so its actions stay.
+ */
+export function databaseRepairBlocksRun(repair: DatabaseRepairLookup | undefined): boolean {
+  if (typeof repair !== "object") return false;
+  return repair.state === "available"
+    || repair.state === "preparing"
+    || (repair.state === "blocked" && repair.reason !== "manual_review");
+}
+
 export function resolveTaskPrimaryAction(task: TaskRecord, repair?: DatabaseRepairLookup): TaskPrimaryActionKind {
   if (isTaskActivelyRunning(task)) return "stop";
   // Before activation neither resume nor trigger can run a composed task; the next step is setup.
   if (needsComposedSetup(task)) return "composed_setup";
   // Running, retrying or resuming cannot fix a target the server says must be prepared first.
-  if (typeof repair === "object" && (repair.state === "available" || repair.state === "preparing")) return "repair";
+  if (databaseRepairBlocksRun(repair)) {
+    return typeof repair === "object" && repair.state === "blocked" ? "repair_reason" : "repair";
+  }
   if (task.enabled !== false && task.status === "failed") {
     if (repair === "loading") return "repair_checking";
     if (typeof repair === "object" && repair.state === "blocked") return "repair_reason";
     // Protected backups stopped this write. Retrying repeats it, so the recorded reason comes first.
-    if (task.lastError?.includes("legacy_fallback_blocked")) return "repair_reason";
+    // A prepared target replaces the one that failed, so the old failure no longer decides.
+    const prepared = typeof repair === "object" && repair.state === "ready";
+    if (!prepared && task.lastError?.includes("legacy_fallback_blocked")) return "repair_reason";
   }
   if (task.enabled === false) return "resume";
   if (task.dependsOnTaskId) return "waiting_upstream";

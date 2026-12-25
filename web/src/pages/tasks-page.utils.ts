@@ -71,6 +71,20 @@ export function canCancel(task: Pick<TaskRecord, "hasActiveRun" | "status"> | Ta
   return isTaskActivelyRunning(task);
 }
 
+/**
+ * Verification result worth its own badge, or null. A pass never sits beside an attempt that did not
+ * complete: it belongs to an earlier backup and would read as a result of the failure.
+ */
+export function distinctVerifyStatus(
+  task: Pick<TaskRecord, "status" | "verifyStatus">,
+): "passed" | "warning" | "failed" | null {
+  const { status, verifyStatus } = task;
+  if (!verifyStatus || verifyStatus === "none") return null;
+  if (status === "warning" && verifyStatus === "warning") return null;
+  if (verifyStatus === "passed" && (status === "failed" || status === "retrying" || status === "canceled")) return null;
+  return verifyStatus;
+}
+
 export function taskPreviewConnectEligibility(
   task: TaskRecord,
   isAdmin: boolean,

@@ -15,7 +15,7 @@ import { TasksPage } from "./tasks-page";
 const confirmMock = vi.fn().mockResolvedValue(true);
 const cancelPendingMock = vi.fn();
 const navigateMock = vi.fn();
-const { apiClientMock, batchTriggerMock, authRef, withStepUpMock, useStepUpActionMock, clearStepUpProofMock, oneShotStepUpOptions } = vi.hoisted(() => {
+const { getDatabaseRepairMock, apiClientMock, batchTriggerMock, authRef, withStepUpMock, useStepUpActionMock, clearStepUpProofMock, oneShotStepUpOptions } = vi.hoisted(() => {
   const clearStepUpProofMock = vi.fn();
   const withStepUpMock = vi.fn((action: (proof?: string) => Promise<unknown>) => action("step-up-marker"));
   const stepUpHookMock = vi.fn((stepUpAction?: unknown, options?: unknown) => {
@@ -25,6 +25,7 @@ const { apiClientMock, batchTriggerMock, authRef, withStepUpMock, useStepUpActio
   }) as ReturnType<typeof vi.fn> & { lastAction?: unknown; lastOptions?: unknown };
 
   return {
+    getDatabaseRepairMock: vi.fn(),
     apiClientMock: {
       requestTaskBatchTriggerCredentialGrant: vi.fn(),
       getTask: vi.fn(),
@@ -369,6 +370,9 @@ vi.mock("@/components/ui/toast-sonner", () => ({
 vi.mock("@/lib/api/client", () => ({
   apiClient: apiClientMock,
 }));
+vi.mock("@/lib/api/database-repair", () => ({
+  createDatabaseRepairApi: () => ({ getDatabaseRepair: getDatabaseRepairMock }),
+}));
 vi.mock("@/lib/api/task-batch-trigger-api", () => ({
   createTaskBatchTriggerApi: () => ({ batchTriggerTasks: batchTriggerMock }),
 }));
@@ -504,6 +508,8 @@ describe("TasksPage", () => {
     apiClientMock.requestTaskBatchTriggerCredentialGrant.mockReset();
     batchTriggerMock.mockReset();
     apiClientMock.getTask.mockReset();
+    getDatabaseRepairMock.mockReset();
+    getDatabaseRepairMock.mockRejectedValue(new Error("no repair preview"));
     apiClientMock.requestTaskBatchTriggerCredentialGrant.mockResolvedValue([{ id: 1, status: "active" }]);
     batchTriggerMock.mockResolvedValue({
       total: 2,
@@ -2454,6 +2460,41 @@ describe("TasksPage", () => {
     expect(screen.getByRole("checkbox", { name: "选择任务 任务丙" })).not.toBeChecked();
     expect(screen.getByRole("checkbox", { name: "选择任务 任务甲" })).toBeChecked();
     expect(screen.getByText("已选 1")).toBeInTheDocument();
+  });
+
+  it("leaves tasks whose database backup must be fixed out of a batch trigger and says so", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.error).mockClear();
+    getDatabaseRepairMock.mockImplementation((_token: string, taskId: number) => Promise.resolve({
+      taskId, revision: "r", state: "blocked", reason: "evidence_missing", affectedTaskIds: [],
+      configurationChanged: false, canRepair: false, canResume: false,
+    }));
+    createContext({
+      tasks: [
+        taskFixture({ id: 401, name: "普通任务" }),
+        taskFixture({ id: 402, name: "旧数据库", status: "failed", executorType: "rsync" }),
+      ],
+    });
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    expect(await screen.findByRole("button", {
+      name: i18n.t("databaseRepair.action.ariaLabel", { action: i18n.t("databaseRepair.action.reason"), name: "旧数据库" }),
+    })).toBeEnabled();
+
+    await user.click(screen.getByRole("checkbox", { name: "选择任务 旧数据库" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (1)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 1 个任务" }));
+    expect(toast.error).toHaveBeenCalledWith(i18n.t("databaseRepair.batchAllBlocked"));
+    expect(confirmMock).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("checkbox", { name: "选择任务 普通任务" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (2)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 2 个任务" }));
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({
+      description: expect.stringContaining(i18n.t("databaseRepair.batchSkipped", { names: "旧数据库 (#402)" })),
+      confirmText: "触发 1 个任务",
+    }));
+    await waitFor(() => expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [401], "step-up-marker"));
+    expect(screen.getByRole("checkbox", { name: "选择任务 旧数据库" })).toBeChecked();
   });
 
   it("keeps stat card counts 100% consistent with clickable status filter results", async () => {

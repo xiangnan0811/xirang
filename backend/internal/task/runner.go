@@ -878,7 +878,7 @@ func (m *Manager) runTaskWithContext(
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", errorMsg, taskEntity.Status)
 		failedAt := time.Now().UTC()
 		if terminalErr := m.failTaskExecutionBeforeExecutor(runCtx, taskID, runID,
-			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": errorMsg},
+			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": errorMsg, "verify_status": "none"},
 			map[string]interface{}{"finished_at": &failedAt, "last_error": errorMsg, "diagnostic_json": model.EncodeTaskRunDiagnostic(diagnostic)}); terminalErr != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("app-profile hook render terminal persistence failed")
 			return
@@ -931,7 +931,7 @@ func (m *Manager) runTaskWithContext(
 			m.logDispatcher.Dispatch(taskID, runIDPtr, "error", errorMsg, taskEntity.Status)
 			failedAt := time.Now().UTC()
 			if terminalErr := m.failTaskExecutionBeforeExecutor(runCtx, taskID, runID,
-				map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": errorMsg},
+				map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": errorMsg, "verify_status": "none"},
 				map[string]interface{}{"finished_at": &failedAt, "last_error": errorMsg}); terminalErr != nil {
 				logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("pre-hook terminal persistence failed")
 				return
@@ -964,7 +964,7 @@ func (m *Manager) runTaskWithContext(
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", message, taskEntity.Status)
 		failedAt := time.Now().UTC()
 		if terminalErr := m.failTaskExecutionBeforeExecutor(runCtx, taskID, runID,
-			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
+			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message, "verify_status": "none"},
 			map[string]interface{}{"finished_at": &failedAt, "last_error": message}); terminalErr != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("reserved runtime path rejection persistence failed")
 			return
@@ -1066,7 +1066,7 @@ func (m *Manager) runTaskWithContext(
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", message, taskEntity.Status)
 		failedAt := time.Now().UTC()
 		if terminalErr := m.failTaskExecutionBeforeExecutor(runCtx, taskID, runID,
-			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
+			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message, "verify_status": "none"},
 			map[string]interface{}{"finished_at": &failedAt, "last_error": message, "diagnostic_json": model.EncodeTaskRunDiagnostic(diagnostic)}); terminalErr != nil {
 			logger.Module("task").Warn().Uint("task_run_id", runID).Err(terminalErr).Msg("profile capture failure persistence failed")
 			return
@@ -1205,7 +1205,7 @@ func (m *Manager) runTaskWithContext(
 		failedAt := time.Now().UTC()
 		failedStatus := StatusFailed
 		if terminalErr := m.terminalizeTaskRun(runCtx, taskID, runID, []string{model.TaskRunStatusRunning}, &failedStatus,
-			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": errorMsg},
+			map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": errorMsg, "verify_status": "none"},
 			StatusFailed, map[string]interface{}{"finished_at": &failedAt, "last_error": errorMsg, "diagnostic_json": model.EncodeTaskRunDiagnostic(diagnostic)}); terminalErr != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(terminalErr).Msg("timeout terminal persistence failed")
 			return
@@ -1541,7 +1541,8 @@ func (m *Manager) runTaskWithContext(
 				}
 				return cronutil.Next(taskEntity.CronSpec)
 			}(),
-			"last_error": errorMsg,
+			"last_error":    errorMsg,
+			"verify_status": "none",
 		},
 		StatusFailed, runUpdates, taskRunTerminalOptions{CommandOutcome: batchOutcome}); terminalErr != nil {
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "保存任务失败终态失败", taskEntity.Status)
@@ -1609,9 +1610,12 @@ func (m *Manager) terminalizeSuccessfulTaskRun(
 		message = "任务执行超时"
 	}
 	finishedAt := time.Now().UTC()
+	taskUpdates = map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message}
+	if statusAfterCancel == StatusFailed {
+		taskUpdates["verify_status"] = "none"
+	}
 	err := m.terminalizeTaskRun(context.Background(), taskID, runID, []string{model.TaskRunStatusRunning}, &statusAfterCancel,
-		map[string]interface{}{"next_run_at": cronutil.Next(taskEntity.CronSpec), "last_error": message},
-		statusAfterCancel, map[string]interface{}{"finished_at": &finishedAt, "last_error": message})
+		taskUpdates, statusAfterCancel, map[string]interface{}{"finished_at": &finishedAt, "last_error": message})
 	return false, err
 }
 

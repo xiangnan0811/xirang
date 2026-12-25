@@ -479,10 +479,26 @@ func (h *TaskHandler) taskResponseWithMetaTx(ctx context.Context, tx *gorm.DB, t
 }
 
 type taskReadRow struct {
-	model.Task     `gorm:"embedded"`
-	LastFinishedAt *time.Time `gorm:"column:last_finished_at"`
-	LastDurationMs *int64     `gorm:"column:last_duration_ms"`
-	HasActiveRun   bool       `gorm:"-"`
+	model.Task         `gorm:"embedded"`
+	LastFinishedAt     *time.Time `gorm:"column:last_finished_at"`
+	LastDurationMs     *int64     `gorm:"column:last_duration_ms"`
+	LatestVerifyStatus *string    `gorm:"column:latest_verify_status"`
+	LatestRunStatus    *string    `gorm:"column:latest_run_status"`
+	HasActiveRun       bool       `gorm:"-"`
+}
+
+func (row *taskReadRow) projectVerification() {
+	if row.LatestVerifyStatus == nil {
+		if row.Status == model.TaskRunStatusFailed || row.Status == model.TaskRunStatusRetrying {
+			row.VerifyStatus = "none"
+		}
+		return
+	}
+	row.VerifyStatus = *row.LatestVerifyStatus
+	if row.VerifyStatus == "passed" && row.LatestRunStatus != nil &&
+		(*row.LatestRunStatus == model.TaskRunStatusFailed || *row.LatestRunStatus == model.TaskRunStatusCanceled) {
+		row.VerifyStatus = "none"
+	}
 }
 
 func (row taskReadRow) latestTerminalMeta() *taskLatestTerminalMeta {
@@ -496,6 +512,7 @@ func (row taskReadRow) latestTerminalMeta() *taskLatestTerminalMeta {
 func (h *TaskHandler) taskResponsesTx(ctx context.Context, tx *gorm.DB, tasks []taskReadRow) []taskResponse {
 	responses := make([]taskResponse, 0, len(tasks))
 	for _, row := range tasks {
+		row.projectVerification()
 		response := h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
 		response.HasActiveRun = &row.HasActiveRun
 		responses = append(responses, response)
@@ -580,7 +597,7 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 	if db.Name() == "sqlite" {
 		finishedOrder = sqliteTaskTimeOrder(finishedOrder)
 	}
-	return query.Select("tasks.*, latest_finished_runs.finished_at AS last_finished_at, latest_finished_runs.duration_ms AS last_duration_ms").Joins(
+	return query.Select("tasks.*, latest_finished_runs.finished_at AS last_finished_at, latest_finished_runs.duration_ms AS last_duration_ms, latest_backup_run.verify_status AS latest_verify_status, latest_backup_run.status AS latest_run_status").Joins(
 		`LEFT JOIN task_runs AS latest_finished_runs ON latest_finished_runs.id = (
 			SELECT candidate.id FROM task_runs AS candidate
 			WHERE candidate.task_id = tasks.id
@@ -588,9 +605,17 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 			  AND candidate.node_id_snapshot > ?
 			  AND candidate.finished_at IS NOT NULL
 			  AND candidate.status IN ?
-			  AND LOWER(COALESCE(candidate.trigger_type, '')) NOT IN ('restore', 'drill')
+			  AND LOWER(COALESCE(candidate.trigger_type, '')) NOT IN ('restore', 'drill', 'migration')
 			ORDER BY `+finishedOrder+` DESC, candidate.id DESC LIMIT 1
-		)`, model.TaskRunNodeIDLegacyUnknown, model.TaskRunTerminalStatuses())
+		)`, model.TaskRunNodeIDLegacyUnknown, model.TaskRunTerminalStatuses()).Joins(
+		`LEFT JOIN task_runs AS latest_backup_run ON latest_backup_run.id = (
+			SELECT candidate.id FROM task_runs AS candidate
+			WHERE candidate.task_id = tasks.id
+			  AND candidate.node_id_snapshot = tasks.node_id
+			  AND candidate.node_id_snapshot > ?
+			  AND LOWER(TRIM(COALESCE(candidate.trigger_type, ''))) NOT IN ('restore', 'drill', 'migration')
+			ORDER BY candidate.id DESC LIMIT 1
+		)`, model.TaskRunNodeIDLegacyUnknown)
 }
 
 // List godoc
@@ -761,6 +786,7 @@ func (h *TaskHandler) Get(c *gin.Context) {
 			return err
 		}
 		row = rows[0]
+		row.projectVerification()
 		row.Node = row.Node.Sanitized()
 		response = h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
 		response.HasActiveRun = &row.HasActiveRun

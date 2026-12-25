@@ -7,10 +7,10 @@ import i18n from "@/i18n";
 import { ApiError } from "@/lib/api/core";
 import { DatabaseBackupDownloadError, type DatabaseBackupDownloadOptions } from "@/lib/database-backup-download";
 import { runAxe } from "@/test/a11y-helpers";
-import type { DatabaseRepairPreview, TaskRunRecord } from "@/types/domain";
+import type { DatabaseRepairOldCopy, DatabaseRepairPreview, TaskRunRecord } from "@/types/domain";
 import { DatabaseRepairDialog } from "./database-repair-dialog";
 
-const { repairApi, getTaskRunsMock, ensureStepUpProofMock, downloadMock, authRef } = vi.hoisted(() => ({
+const { repairApi, getTaskRunsMock, getTaskMock, ensureStepUpProofMock, downloadMock, authRef } = vi.hoisted(() => ({
   repairApi: {
     getDatabaseRepair: vi.fn(),
     repairDatabaseBackup: vi.fn(),
@@ -19,13 +19,14 @@ const { repairApi, getTaskRunsMock, ensureStepUpProofMock, downloadMock, authRef
     issueDatabaseOldCopyTicket: vi.fn(),
   },
   getTaskRunsMock: vi.fn(),
+  getTaskMock: vi.fn(),
   ensureStepUpProofMock: vi.fn(),
   downloadMock: vi.fn(),
   authRef: { role: "admin" },
 }));
 
 vi.mock("@/lib/api/database-repair", () => ({ createDatabaseRepairApi: () => repairApi }));
-vi.mock("@/lib/api/client", () => ({ apiClient: { getTaskRuns: getTaskRunsMock } }));
+vi.mock("@/lib/api/client", () => ({ apiClient: { getTaskRuns: getTaskRunsMock, getTask: getTaskMock } }));
 vi.mock("@/lib/database-backup-download", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/database-backup-download")>(),
   downloadDatabaseBackup: downloadMock,
@@ -34,14 +35,18 @@ vi.mock("@/context/auth-context.hooks", () => ({
   useAuth: () => ({ token: "token", role: authRef.role, totpEnabled: true, ensureStepUpProof: ensureStepUpProofMock }),
 }));
 
+const oldCopy: DatabaseRepairOldCopy = {
+  status: "present", size: 90674951, runId: 6, location: "/backup/old", integrity: "unchecked", configurationChanged: false,
+};
 const available: DatabaseRepairPreview = {
   taskId: 2,
   revision: "rev-1",
   state: "available",
   reason: "legacy_export_source",
-  oldCopy: { status: "present", size: 90674951, runId: 6, location: "/backup/old", integrity: "unchecked" },
+  oldCopy,
   affectedTaskIds: [2],
   newLocation: "/backup/new",
+  configurationChanged: false,
   canRepair: true,
   canResume: true,
 };
@@ -75,6 +80,8 @@ describe("DatabaseRepairDialog", () => {
     vi.resetAllMocks();
     authRef.role = "admin";
     repairApi.getDatabaseRepair.mockResolvedValue(available);
+    getTaskMock.mockImplementation((_token: string, id: number) =>
+      Promise.resolve({ id, name: `pgdb-${id}`, policyName: "pgdb", nodeName: `node-${id}` }));
     getTaskRunsMock.mockImplementation((_token: string, _taskId: number, options: { status?: string }) =>
       Promise.resolve(page(options.status === "success"
         ? [run({ id: 30, status: "success", triggerType: "drill" }), run({ id: 6, status: "success" })]
@@ -96,6 +103,54 @@ describe("DatabaseRepairDialog", () => {
     expect(await runAxe(document.body)).toHaveNoViolations();
   });
 
+  it("explains a configuration change without blocking the check or the single confirmation", async () => {
+    repairApi.getDatabaseRepair.mockResolvedValue({
+      ...available, configurationChanged: true, affectedTaskIds: [2, 3], oldCopy: { ...oldCopy, configurationChanged: true },
+    });
+    getTaskMock.mockImplementation((_token: string, id: number) => id === 3
+      ? Promise.reject(new Error("offline"))
+      : Promise.resolve({ id, name: "pgdb", policyName: "pgdb", nodeName: "nas-1" }));
+    renderDialog();
+
+    expect(await screen.findByText(i18n.t("databaseRepair.configurationChanged.thisTask", { id: 6 }))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("databaseRepair.configurationChanged.effect"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("databaseRepair.plan.currentConfiguration"))).toBeInTheDocument();
+    expect(await screen.findByText(i18n.t("databaseRepair.plan.affectedTask", { id: 2, name: "pgdb", node: "nas-1" })))
+      .toBeInTheDocument();
+    expect(await screen.findByText(i18n.t("databaseRepair.plan.affectedUnread", { id: 3 }))).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: i18n.t("databaseRepair.oldCopy.verify") })).toBeEnabled();
+    expect(screen.getByRole("button", { name: confirmName() })).toBeEnabled();
+    expect(await runAxe(document.body)).toHaveNoViolations();
+  });
+
+  it("does not attribute another task's configuration change to this task's file", async () => {
+    repairApi.getDatabaseRepair.mockResolvedValue({ ...available, configurationChanged: true });
+    renderDialog();
+    expect(await screen.findByText(i18n.t("databaseRepair.configurationChanged.otherTask"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("databaseRepair.configurationChanged.thisTask", { id: 6 }))).not.toBeInTheDocument();
+  });
+
+  it.each(["evidence_missing", "evidence_conflict", "copy_unavailable"] as const)(
+    "explains %s and can check again after it is corrected",
+    async (reason) => {
+      repairApi.getDatabaseRepair.mockResolvedValueOnce({
+        ...available, state: "blocked", reason, canRepair: false, oldCopy: { ...oldCopy, runId: undefined },
+      });
+      const { onUpdated, user } = renderDialog();
+
+      expect(await screen.findByText(i18n.t(`databaseRepair.reason.${reason}`))).toBeInTheDocument();
+      expect(screen.getByText(i18n.t(reason === "evidence_conflict"
+        ? "databaseRepair.oldCopy.conflictingRecord"
+        : "databaseRepair.oldCopy.noRecord"))).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: confirmName() })).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: i18n.t("databaseRepair.recheck") }));
+      expect(await screen.findByRole("button", { name: confirmName() })).toBeEnabled();
+      expect(onUpdated).toHaveBeenCalledWith(available, [2]);
+      expect(repairApi.repairDatabaseBackup).not.toHaveBeenCalled();
+    },
+  );
+
   it("prepares once without resuming the schedule unless the admin chose to", async () => {
     repairApi.repairDatabaseBackup.mockResolvedValue({ ...available, state: "ready", reason: "", canRepair: false });
     const { onUpdated, user } = renderDialog();
@@ -108,7 +163,7 @@ describe("DatabaseRepairDialog", () => {
     expect(screen.getByText(i18n.t("databaseRepair.schedulePaused"))).toBeInTheDocument();
     expect(repairApi.repairDatabaseBackup).toHaveBeenCalledTimes(1);
     expect(repairApi.repairDatabaseBackup).toHaveBeenCalledWith("token", 2, { revision: "rev-1", resumeSchedule: false });
-    expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ state: "ready" }));
+    expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ state: "ready" }), [2]);
     expect(screen.queryByRole("button", { name: confirmName() })).not.toBeInTheDocument();
   });
 
@@ -123,7 +178,7 @@ describe("DatabaseRepairDialog", () => {
 
     expect(await screen.findByText(/备份目录身份已变化，任务保持暂停/)).toBeInTheDocument();
     const confirm = await screen.findByRole("button", { name: i18n.t("databaseRepair.continue") });
-    expect(onUpdated).toHaveBeenCalledWith(partial);
+    expect(onUpdated).toHaveBeenCalledWith(partial, [2]);
     expect(repairApi.repairDatabaseBackup).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("checkbox")).not.toBeChecked();
 
@@ -132,6 +187,19 @@ describe("DatabaseRepairDialog", () => {
     expect(repairApi.repairDatabaseBackup).toHaveBeenLastCalledWith("token", 2, { revision: "rev-2", resumeSchedule: false });
   });
 
+  it("rechecks the digest after a failed check instead of trusting the same file size", async () => {
+    const mismatch = { ...available, state: "blocked", reason: "copy_unavailable", canRepair: false,
+      oldCopy: { ...oldCopy, integrity: "failed" } };
+    repairApi.getDatabaseRepair.mockResolvedValueOnce(mismatch);
+    repairApi.verifyDatabaseOldCopy.mockResolvedValueOnce(mismatch).mockResolvedValueOnce({ ...available, oldCopy: { ...oldCopy, integrity: "passed" } });
+    const { user } = renderDialog();
+    const recheck = () => screen.findByRole("button", { name: i18n.t("databaseRepair.recheck") });
+    await user.click(await recheck());
+    expect(repairApi.verifyDatabaseOldCopy).toHaveBeenCalledWith("token", 2);
+    expect(screen.queryByRole("button", { name: confirmName() })).not.toBeInTheDocument();
+    await user.click(await recheck());
+    expect(await screen.findByRole("button", { name: confirmName() })).toBeEnabled();
+  });
   it("lets an operator read the reason but not repair, check or download", async () => {
     authRef.role = "operator";
     repairApi.getDatabaseRepair.mockResolvedValue({

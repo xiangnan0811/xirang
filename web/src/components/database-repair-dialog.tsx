@@ -28,7 +28,7 @@ import { formatTime } from "@/lib/date-utils";
 import { assertSensitiveStepUpCurrent, assertSensitiveStepUpReady } from "@/lib/sensitive-step-up";
 import { getTaskStatusMeta } from "@/lib/status";
 import { formatBytes, getErrorMessage } from "@/lib/utils";
-import type { DatabaseRepairOldCopy, DatabaseRepairPreview, TaskRunRecord } from "@/types/domain";
+import type { DatabaseRepairOldCopy, DatabaseRepairPreview, TaskRecord, TaskRunRecord } from "@/types/domain";
 
 const databaseRepairApi = createDatabaseRepairApi();
 const RECENT_RUNS = 20;
@@ -39,8 +39,11 @@ type DatabaseRepairDialogProps = {
   taskId: number;
   taskName: string;
   token: string | null;
-  /** Called with the current state after a repair or a check of the old file, including a failed one. */
-  onUpdated?: (preview: DatabaseRepairPreview) => void;
+  /**
+   * Called with the current state after a repair or a check, including a failed one. `relatedTaskIds` are
+   * the tasks whose state may have changed with it.
+   */
+  onUpdated?: (preview: DatabaseRepairPreview, relatedTaskIds: readonly number[]) => void;
   onCloseAutoFocus?: DialogCloseAutoFocus;
 };
 
@@ -51,6 +54,8 @@ type PreviewLoad =
 
 /** `undefined` while loading, `null` when the run history could not be read. */
 type RunFacts = { latest?: TaskRunRecord; lastSuccess?: TaskRunRecord } | null | undefined;
+
+type RepairAction = "repair" | "verify" | "check";
 
 export function DatabaseRepairDialog(props: DatabaseRepairDialogProps) {
   const { role } = useAuth();
@@ -79,7 +84,9 @@ function DatabaseRepairDialogContent({
   const [load, setLoad] = useState<PreviewLoad>({ status: "loading" });
   const [runs, setRuns] = useState<RunFacts>(undefined);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [pending, setPending] = useState<"repair" | "verify" | null>(null);
+  // `null` when a task could not be read; a missing entry is still loading.
+  const [affectedTasks, setAffectedTasks] = useState<ReadonlyMap<number, TaskRecord | null>>(() => new Map());
+  const [pending, setPending] = useState<RepairAction | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [resumeSchedule, setResumeSchedule] = useState(false);
   const [prepared, setPrepared] = useState<{ resumed: boolean } | null>(null);
@@ -135,6 +142,26 @@ function DatabaseRepairDialogContent({
 
   const preview = load.status === "loaded" ? load.preview : null;
   const canRepair = isAdmin && preview?.canRepair === true;
+  const revision = preview?.revision;
+  const affectedKey = canRepair ? preview.affectedTaskIds.join(",") : "";
+  // The confirmation names the node each task uses now, read together with the revision being confirmed.
+  useEffect(() => {
+    if (!token || affectedKey === "") return;
+    let current = true;
+    const settle = (id: number, task: TaskRecord | null) => {
+      if (current) setAffectedTasks((tasks) => new Map(tasks).set(id, task));
+    };
+    for (const id of affectedKey.split(",").map(Number)) {
+      apiClient.getTask(token, id).then((task) => settle(id, task), () => settle(id, null));
+    }
+    return () => {
+      current = false;
+    };
+  }, [affectedKey, revision, token]);
+
+  // Not an obstacle by itself, so it is explained only where a repair is the next step.
+  const configurationChanged = preview?.configurationChanged === true
+    && (preview.state === "available" || preview.state === "preparing");
   // When blocked, this reason means the backup service is down. Whether a directory already exists is then unknown.
   const serviceNotReady = preview?.state === "blocked" && preview.reason === "binding_required";
   const latestCause = runs?.latest?.status === "failed" ? recordedCause(runs.latest) : null;
@@ -144,15 +171,16 @@ function DatabaseRepairDialogContent({
   const plannedScope = preview?.backupScope
     ?? (preview?.reason === "legacy_export_source" ? "database_only" : undefined);
 
-  const run = async (action: "repair" | "verify", request: (token: string) => Promise<DatabaseRepairPreview>) => {
+  const run = async (action: RepairAction, request: (token: string) => Promise<DatabaseRepairPreview>) => {
     if (pending || !token) return;
+    const relatedTaskIds = action === "verify" ? [] : preview?.affectedTaskIds ?? [];
     // The submitted button can disappear with the result, so focus moves to a control that stays.
     closeRef.current?.focus({ preventScroll: true });
     setPending(action);
     setNotice(null);
     try {
       const next = await request(token);
-      onUpdated?.(next);
+      onUpdated?.(next, relatedTaskIds);
       if (!mountedRef.current) return;
       setLoad({ status: "loaded", preview: next });
       if (action === "repair" && next.state === "ready") setPrepared({ resumed: resumeSchedule });
@@ -165,8 +193,12 @@ function DatabaseRepairDialogContent({
       // A failed repair can already have prepared the directory and paused the task, so the earlier preview
       // is never shown again and the caller learns the current state too.
       try {
+        if (preview?.oldCopy?.integrity === "failed") {
+          setLoad({ status: "loaded", preview });
+          return;
+        }
         const current = await databaseRepairApi.getDatabaseRepair(token, taskId);
-        onUpdated?.(current);
+        onUpdated?.(current, relatedTaskIds);
         if (mountedRef.current) setLoad({ status: "loaded", preview: current });
       } catch (reloadError) {
         if (mountedRef.current) {
@@ -190,7 +222,7 @@ function DatabaseRepairDialogContent({
           <DialogCloseButton className="right-2 top-2 p-2" />
         </DialogHeader>
 
-        <DialogBody className="min-h-24 flex-1 space-y-5 overflow-y-auto thin-scrollbar">
+        <DialogBody className="min-h-24 flex-1 space-y-5 overflow-y-auto border-t border-border pt-3">
           {notice ? <InlineAlert tone="warning">{notice}</InlineAlert> : null}
 
           {load.status === "loading" ? <LoadingState title={t("databaseRepair.loading")} rows={3} /> : null}
@@ -213,7 +245,7 @@ function DatabaseRepairDialogContent({
           ) : null}
 
           {preview ? (
-            <div role="status">
+            <div role="status" className="space-y-3">
               <InlineAlert
                 live={false}
                 tone={preview.state === "available" || preview.state === "blocked" ? "warning" : "info"}
@@ -235,10 +267,36 @@ function DatabaseRepairDialogContent({
                     {t("databaseRepair.openReadiness")}
                   </Link>
                 ) : null}
+                {preview.state === "blocked" ? (
+                  <div className="mt-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pending !== null}
+                      onClick={() => void run("check", (sessionToken) => isAdmin && preview.oldCopy?.integrity === "failed"
+                        ? databaseRepairApi.verifyDatabaseOldCopy(sessionToken, taskId)
+                        : databaseRepairApi.getDatabaseRepair(sessionToken, taskId))}
+                    >
+                      {pending === "check" ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden /> : null}
+                      {t("databaseRepair.recheck")}
+                    </Button>
+                  </div>
+                ) : null}
                 {prepared ? (
                   <p className="mt-1">{t(prepared.resumed ? "databaseRepair.scheduleResumed" : "databaseRepair.schedulePaused")}</p>
                 ) : null}
               </InlineAlert>
+              {configurationChanged ? (
+                <InlineAlert live={false} tone="info" title={t("databaseRepair.configurationChanged.title")}>
+                  <p>
+                    {preview.oldCopy?.configurationChanged && preview.oldCopy.runId !== undefined
+                      ? t("databaseRepair.configurationChanged.thisTask", { id: preview.oldCopy.runId })
+                      : t("databaseRepair.configurationChanged.otherTask")}
+                  </p>
+                  <p className="mt-1">{t("databaseRepair.configurationChanged.effect")}</p>
+                </InlineAlert>
+              ) : null}
             </div>
           ) : null}
 
@@ -257,6 +315,7 @@ function DatabaseRepairDialogContent({
                 ? () => void run("verify", (sessionToken) => databaseRepairApi.verifyDatabaseOldCopy(sessionToken, taskId))
                 : undefined}
               canVerify={canVerify}
+              conflict={preview.state === "blocked" && preview.reason === "evidence_conflict"}
               download={canVerify && token && preview.oldCopy.status === "present" ? (
                 preview.oldCopy.integrity === "passed"
                   ? <OldCopyDownload token={token} taskId={taskId} disabled={pending !== null} />
@@ -277,10 +336,25 @@ function DatabaseRepairDialogContent({
               ) : null}
               {preview.affectedTaskIds.length > 0 ? (
                 <Fact label={t("databaseRepair.plan.affected")}>
-                  {preview.affectedTaskIds.map((id) => `#${id}`).join(", ")}
+                  <ul className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
+                    {preview.affectedTaskIds.map((id) => {
+                      const task = affectedTasks.get(id);
+                      return (
+                        <li key={id}>
+                          {task
+                            ? t("databaseRepair.plan.affectedTask", {
+                                id, name: task.name || task.policyName, node: task.nodeName,
+                              })
+                            : task === null ? t("databaseRepair.plan.affectedUnread", { id }) : `#${id}`}
+                          {preview.currentHosts?.[id] && <span className="ml-1 font-mono">({preview.currentHosts[id]})</span>}
+                        </li>
+                      );
+                    })}
+                  </ul>
                 </Fact>
               ) : null}
               <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+                {preview.configurationChanged ? <li>{t("databaseRepair.plan.currentConfiguration")}</li> : null}
                 <li>{t("databaseRepair.plan.sameTask")}</li>
                 {preview.oldCopy ? <li>{t("databaseRepair.plan.keepsOld")}</li> : null}
                 <li>{t("databaseRepair.plan.singleCopy")}</li>
@@ -291,7 +365,7 @@ function DatabaseRepairDialogContent({
                 <div className="flex items-start gap-2 rounded-md border border-border p-3">
                   <Checkbox
                     id={resumeId}
-                    className="mt-0.5"
+                    className="mt-0.5 border-muted-foreground"
                     checked={resumeSchedule}
                     disabled={pending !== null}
                     aria-describedby={`${resumeId}-hint`}
@@ -375,7 +449,7 @@ function RunLogsLink({ taskId, runId }: { taskId: number; runId: number }) {
   return (
     <Link
       to={`/app/logs?task=${taskId}&run=${runId}`}
-      className="inline-flex items-center gap-1 rounded-sm text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="inline-flex items-center gap-1 rounded-sm text-sm font-medium text-foreground underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
       <Terminal className="size-3.5" aria-hidden />
       {t("databaseRepair.runs.viewLogs", { id: runId })}
@@ -512,10 +586,12 @@ function OldCopyDownload({ token, taskId, disabled }: { token: string; taskId: n
   );
 }
 
-function OldCopySection({ copy, taskId, canVerify, verifying, onVerify, download }: {
+function OldCopySection({ copy, taskId, canVerify, conflict, verifying, onVerify, download }: {
   copy: DatabaseRepairOldCopy;
   taskId: number;
   canVerify: boolean;
+  /** Records exist but contradict the current task, which is not the same as having none. */
+  conflict: boolean;
   verifying: boolean;
   onVerify?: () => void;
   download: ReactNode;
@@ -542,7 +618,9 @@ function OldCopySection({ copy, taskId, canVerify, verifying, onVerify, download
       ) : null}
       <Fact label={t("databaseRepair.oldCopy.integrity")}>
         <Badge tone={integrityTone}>{t(`databaseRepair.oldCopy.integrityStatus.${copy.integrity}`)}</Badge>
-        {copy.runId === undefined ? <span>{t("databaseRepair.oldCopy.noRecord")}</span> : null}
+        {copy.runId === undefined ? (
+          <span>{t(conflict ? "databaseRepair.oldCopy.conflictingRecord" : "databaseRepair.oldCopy.noRecord")}</span>
+        ) : null}
         {canVerify ? (
           <Button type="button" variant="outline" size="sm" disabled={!onVerify} onClick={onVerify}>
             {verifying

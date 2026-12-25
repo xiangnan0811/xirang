@@ -61,10 +61,13 @@ RUN --network=none --mount=from=cgo-builder-inputs,source=/inputs,target=/build-
 RUN go mod download
 
 COPY backend/ ./
+ARG XIRANG_BUILD_VERSION=dev
+ARG XIRANG_BUILD_COMMIT=unknown
+ARG XIRANG_BUILD_TIME=unknown
 RUN set -eux; \
     target_os="${TARGETOS:-$(go env GOOS)}"; \
     target_arch="${TARGETARCH:-$(go env GOARCH)}"; \
-    CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/xirang ./cmd/server; \
+    CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags="-s -w -X xirang/backend/internal/version.Version=${XIRANG_BUILD_VERSION} -X xirang/backend/internal/version.GitCommit=${XIRANG_BUILD_COMMIT} -X xirang/backend/internal/version.BuildTime=${XIRANG_BUILD_TIME}" -o /out/xirang ./cmd/server; \
     CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/xirang-recover-admin ./cmd/recover-admin; \
     CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/xirang-recover-account ./cmd/recover-account; \
     CGO_ENABLED=1 GOOS="${target_os}" GOARCH="${target_arch}" go build -trimpath -ldflags='-s -w' -o /out/xirang-rsync-confined ./cmd/rsync-confined; \

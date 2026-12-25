@@ -34,6 +34,7 @@ jobs:
     outputs:
       source_sha: ${{ steps.source.outputs.source_sha }}
       ci_run_id: ${{ steps.source.outputs.ci_run_id }}
+      build_time: ${{ steps.build_time.outputs.value }}
       scanner_context: ${{ steps.scanner.outputs.context }}
       scanner_expires_at: ${{ steps.scanner.outputs.expires_at }}
     steps:
@@ -50,6 +51,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_REF: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.source_ref }}
         run: node scripts/verify-release-ci.mjs --ref "${SOURCE_REF}"
+      - name: Freeze build time
+        id: build_time
+        run: echo "value=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Checkout immutable release source for scanner selection
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -164,7 +169,7 @@ jobs:
             exit 1
           fi
 
-          if ! echo "${clean_version}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          if [[ ! $clean_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "invalid semver: ${clean_version}" >&2
             exit 1
           fi
@@ -202,6 +207,10 @@ jobs:
           file: deploy/allinone/Dockerfile
           platforms: ${{ matrix.platform }}
           build-contexts: ${{ needs.prepare.outputs.scanner_context }}
+          build-args: |
+            XIRANG_BUILD_VERSION=${{ steps.version.outputs.version }}
+            XIRANG_BUILD_COMMIT=${{ needs.prepare.outputs.source_sha }}
+            XIRANG_BUILD_TIME=${{ needs.prepare.outputs.build_time }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
 
@@ -220,6 +229,40 @@ jobs:
           else
             echo 'Historical source predates the bundled worker and scanner smoke; existing CI and image-scan gates remain required.'
           fi
+
+      - name: Verify image version endpoint
+        shell: bash
+        env:
+          IMAGE_REF: ${{ env.REGISTRY_IMAGE }}@${{ steps.build.outputs.digest }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.source_sha }}
+          EXPECTED_TIME: ${{ needs.prepare.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          if ! grep -Fq 'ARG XIRANG_BUILD_VERSION=dev' deploy/allinone/Dockerfile; then
+            echo 'Historical source predates embedded release metadata; its original version behavior is retained.'
+            exit 0
+          fi
+          docker pull --platform "$TARGET_PLATFORM" "$IMAGE_REF"
+          container=$(docker run -d --network none -e APP_ENV=development \
+            -e 'ADMIN_INITIAL_PASSWORD=VersionSmoke123!' \
+            -e 'DATA_ENCRYPTION_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' \
+            --entrypoint /usr/local/bin/xirang "$IMAGE_REF")
+          trap 'docker rm -fv "$container" >/dev/null' EXIT
+          response=''
+          for attempt in {1..60}; do
+            if response=$(docker exec "$container" curl -fsS http://127.0.0.1:3000/api/v1/version); then
+              break
+            fi
+            if [[ $(docker inspect --format '{{.State.Running}}' "$container") != true ]]; then
+              docker logs "$container" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          jq -e --arg version "$EXPECTED_VERSION" --arg commit "$EXPECTED_COMMIT" --arg time "$EXPECTED_TIME" \
+            '.code == 200 and .data.version == $version and .data.git_commit == $commit and .data.build_time == $time' <<< "$response" >/dev/null
 
       # Trivy 扫描平台 digest；HIGH/CRITICAL 漏洞会阻断 manifest/tag 发布。
       # 注：trivy-action 钉到 v0.36.0 tag 的解引用 commit，避免浮动 ref 供应链攻击窗口。
@@ -303,7 +346,7 @@ jobs:
             exit 1
           fi
 
-          if ! echo "${clean_version}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          if [[ ! $clean_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "invalid semver: ${clean_version}" >&2
             exit 1
           fi

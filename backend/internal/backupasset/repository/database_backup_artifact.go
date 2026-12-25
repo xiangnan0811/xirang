@@ -40,16 +40,25 @@ func (service *Service) RegisterDatabaseBackupArtifact(ctx context.Context, task
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	err := service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	// Do not hold the target ownership lock while hashing a potentially large
+	// dump. Re-read its generation under lock, and pin bytes again on delivery.
+	file, run, entry, err := policy.OpenVerifiedDatabaseCopy(ctx, service.db, taskID)
+	if err != nil {
+		return artifact, err
+	}
+	if err := file.Close(); err != nil {
+		return artifact, err
+	}
+	err = service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := policy.LockTargetOwnershipSpace(tx); err != nil {
+			return err
+		}
 		var task model.Task
 		if err := tx.Preload("Policy").Preload("Node").Clauses(clause.Locking{Strength: "UPDATE"}).First(&task, taskID).Error; err != nil {
 			return err
 		}
-		file, run, entry, err := policy.OpenVerifiedDatabaseCopy(ctx, tx, taskID)
+		name, err := protectedDatabaseFilename(tx, task, run)
 		if err != nil {
-			return err
-		}
-		if err := file.Close(); err != nil {
 			return err
 		}
 		found := tx.Where("run_id = ?", run.ID).Limit(1).Find(&artifact)
@@ -75,10 +84,6 @@ func (service *Service) RegisterDatabaseBackupArtifact(ctx context.Context, task
 			return err
 		}
 		artifact.TaskID, artifact.RunID, artifact.NodeID, artifact.CreatedAt = taskID, run.ID, run.NodeIDSnapshot, service.utcNow()
-		name, err := protectedDatabaseFilename(tx, task, run)
-		if err != nil {
-			return err
-		}
 		capabilities, err := json.Marshal(backupasset.CapabilitySet{List: true, OpenSequential: true, OpenRange: true, Download: true})
 		if err != nil {
 			return err
@@ -107,18 +112,12 @@ func protectedDatabaseFilename(tx *gorm.DB, task model.Task, run model.TaskRun) 
 	if result.Error != nil {
 		return "", result.Error
 	}
-	profile := ""
-	if result.RowsAffected == 1 {
-		if repair.RunID != run.ID {
-			return "", backupasset.ErrConflict
-		}
-		profile = repair.OriginalProfile
-	} else if task.Policy != nil {
-		// Bind the exact policy snapshot used here to the original run as well
-		// as the independently loaded snapshot used by OpenVerifiedDatabaseCopy.
-		if model.TaskRunBackupConfigFingerprint(task) != run.BackupConfigFingerprint {
-			return "", backupasset.ErrConflict
-		}
+	bound, _, err := policy.DatabaseCopyEvidence(tx, task, repair)
+	if err != nil || bound.ID != run.ID || bound.BackupCaptureManifest != run.BackupCaptureManifest || bound.BackupConfigFingerprint != run.BackupConfigFingerprint {
+		return "", backupasset.ErrConflict
+	}
+	profile := repair.OriginalProfile
+	if result.RowsAffected == 0 && task.Policy != nil {
 		profile = task.Policy.AppProfile
 	}
 	if profile == "" {
