@@ -27,6 +27,7 @@ export function databaseRepairTargets(tasks: readonly TaskRecord[]): DatabaseRep
  */
 export function useDatabaseRepairPreviews(token: string | null, targets: readonly DatabaseRepairTarget[]) {
   const [results, setResults] = useState<ReadonlyMap<string, DatabaseRepairPreview | "error">>(() => new Map());
+  const [reloadNonce, setReloadNonce] = useState(0);
   const settledRef = useRef(new Set<string>());
   // Polling recreates equal targets, so requests follow their serialized value.
   const requestKey = token && targets.length > 0
@@ -36,8 +37,11 @@ export function useDatabaseRepairPreviews(token: string | null, targets: readonl
     () => (requestKey === "" ? [] : (JSON.parse(requestKey) as [taskId: number, key: string][])),
     [requestKey],
   );
+  // A repair can finish after polling has replaced the requests it started from.
+  const requestsRef = useRef(requests);
 
   useEffect(() => {
+    requestsRef.current = requests;
     if (!token) return;
     const controller = new AbortController();
     const settled = settledRef.current;
@@ -55,7 +59,7 @@ export function useDatabaseRepairPreviews(token: string | null, targets: readonl
       );
     }
     return () => controller.abort();
-  }, [requests, token]);
+  }, [reloadNonce, requests, token]);
 
   const previews = useMemo(() => {
     const byTaskId = new Map<number, DatabaseRepairLookup>();
@@ -63,11 +67,18 @@ export function useDatabaseRepairPreviews(token: string | null, targets: readonl
     return byTaskId;
   }, [requests, results]);
 
-  /** Applies a preview returned by the repair dialog without waiting for the next request. */
-  const applyPreview = useCallback((preview: DatabaseRepairPreview) => {
-    const request = requests.find(([taskId]) => taskId === preview.taskId);
+  /**
+   * Applies a preview returned by the repair dialog without waiting for the next request. A repair changes
+   * every task of its policy, so the related tasks are asked again; their last answer stays until then.
+   */
+  const applyPreview = useCallback((preview: DatabaseRepairPreview, relatedTaskIds: readonly number[] = []) => {
+    const request = requestsRef.current.find(([taskId]) => taskId === preview.taskId);
     if (request) setResults((current) => new Map(current).set(request[1], preview));
-  }, [requests]);
+    const related = requestsRef.current.filter(([taskId]) => taskId !== preview.taskId && relatedTaskIds.includes(taskId));
+    if (related.length === 0) return;
+    for (const [, key] of related) settledRef.current.delete(key);
+    setReloadNonce((nonce) => nonce + 1);
+  }, []);
 
   return { previews, applyPreview };
 }

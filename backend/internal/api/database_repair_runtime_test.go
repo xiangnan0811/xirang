@@ -15,6 +15,191 @@ import (
 	"xirang/backend/internal/policy"
 )
 
+// seedDatabaseHostDrift models a legacy single-file export followed by failed
+// attempts that never began writing after the node's address changed.
+func seedDatabaseHostDrift(t *testing.T, fx *rcloneHTTPFixture, root string, payload []byte) (model.Task, model.TaskRun, string) {
+	t.Helper()
+	t.Setenv("RSYNC_ALLOWED_TARGET_PREFIXES", root)
+	node := model.Node{Name: "drift-node", Host: "192.0.2.10", Port: 22, AuthType: "key", Username: "backup", BackupDir: "database"}
+	cred := model.AppCredential{Name: "drift-credential", Type: "docker-postgres", Config: `{"container_name":"database","user":"postgres"}`}
+	for _, row := range []any{&node, &cred} {
+		if err := fx.db.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := model.Policy{Name: "drift-policy", SourcePath: "/tmp/xirang-docker-pg-backup.sql", TargetPath: root, AppProfile: cred.Type, AppCredentialID: &cred.ID, CronSpec: "0 2 29 * *"}
+	if err := fx.db.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.db.Create(&model.PolicyNode{PolicyID: p.ID, NodeID: node.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := policy.PolicyNodeTargetPath(p.TargetPath, p.ID, node.ID)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	task := model.Task{ID: 2, Name: "drift-task", Source: "policy", NodeID: node.ID, PolicyID: &p.ID, RsyncTarget: path, RsyncSource: p.SourcePath, CronSpec: p.CronSpec, ExecutorType: "rsync", Status: "failed"}
+	if err := fx.db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.db.Preload("Node").Preload("Policy").First(&task, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := model.EncodeRsyncCaptureManifest(model.RsyncCaptureManifest{Layout: "single_file", Entries: []model.RsyncCaptureManifestEntry{{Kind: "file", Size: int64(len(payload)), SHA256: fmt.Sprintf("%x", sha256.Sum256(payload))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidecar, err := model.EncodeRsyncCaptureRootSidecar("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := model.TaskRun{ID: 6, TaskID: task.ID, NodeIDSnapshot: node.ID, TriggerType: "manual", Status: "success", VerifyStatus: "passed", BackupGenerationState: model.TaskRunGenerationStateVerified, BackupCaptureLayout: "single_file", BackupCaptureRoot: sidecar, BackupCaptureManifest: manifest, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(task)}
+	if err := fx.db.Create(&run).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.db.Model(&node).Update("host", "192.0.2.20").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.db.Preload("Node").Preload("Policy").First(&task, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := model.TaskRunBackupConfigFingerprint(task)
+	if fingerprint == run.BackupConfigFingerprint {
+		t.Fatal("host change did not change fingerprint")
+	}
+	for _, id := range []uint{15, 16, 17, 23, 24} {
+		attempt := model.TaskRun{ID: id, TaskID: task.ID, NodeIDSnapshot: node.ID, TriggerType: "manual", Status: "failed", BackupGenerationState: model.TaskRunGenerationStateNoStart, BackupConfigFingerprint: fingerprint}
+		if err := fx.db.Create(&attempt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	return task, run, path
+}
+
+type databaseDriftRepairView struct {
+	State, Reason, Revision string
+	CanRepair               bool   `json:"can_repair"`
+	ConfigurationChanged    bool   `json:"configuration_changed"`
+	NewLocation             string `json:"new_location"`
+	OldCopy                 *struct {
+		RunID                uint   `json:"run_id"`
+		Integrity            string `json:"integrity"`
+		ConfigurationChanged bool   `json:"configuration_changed"`
+	} `json:"old_copy"`
+}
+
+func TestDatabaseRepairHostDriftRejectsUnsafeEvidence(t *testing.T) {
+	for _, scenario := range []string{"same-size-corruption", "changed-size", "missing-file", "later-uncertain-write", "missing-record", "missing-manifest", "retarget", "shared-target", "different-node", "revoked-binding", "custom-hook"} {
+		t.Run(scenario, func(t *testing.T) {
+			fx := newRcloneHTTPFixture(t, "", nil)
+			payload := []byte("SELECT 'old database';\n")
+			task, run, path := seedDatabaseHostDrift(t, fx, t.TempDir(), payload)
+			endpoint := fmt.Sprintf("/api/v1/tasks/%d/database-repair", task.ID)
+			var before databaseDriftRepairView
+			fx.request("GET", endpoint, nil, 200, &before)
+			if !before.CanRepair || !before.ConfigurationChanged || before.OldCopy == nil || !before.OldCopy.ConfigurationChanged || before.OldCopy.RunID != run.ID {
+				t.Fatalf("drift preview: %+v", before)
+			}
+			expectedTarget := path
+			expectedReason := ""
+			switch scenario {
+			case "same-size-corruption":
+				if err := os.WriteFile(path, bytes.Repeat([]byte{'x'}, len(payload)), 0600); err != nil {
+					t.Fatal(err)
+				}
+				var verified databaseDriftRepairView
+				fx.request("POST", endpoint+"/verify", map[string]any{}, 200, &verified)
+				if verified.OldCopy == nil || verified.OldCopy.Integrity != "failed" {
+					t.Fatalf("corrupt copy verified: %+v", verified)
+				}
+				fx.request("GET", endpoint, nil, 200, &before)
+			case "changed-size":
+				expectedReason = "copy_unavailable"
+				if err := os.WriteFile(path, append(payload, 'x'), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "missing-file":
+				expectedReason = "copy_unavailable"
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "later-uncertain-write":
+				expectedReason = "evidence_conflict"
+				attempt := model.TaskRun{ID: 25, TaskID: task.ID, NodeIDSnapshot: task.NodeID, TriggerType: "manual", Status: "failed", BackupGenerationState: model.TaskRunGenerationStateUnknown}
+				if err := fx.db.Create(&attempt).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "missing-record":
+				expectedReason = "evidence_missing"
+				if err := fx.db.Delete(&run).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "missing-manifest":
+				expectedReason = "evidence_missing"
+				if err := fx.db.Model(&run).Update("backup_capture_manifest", "").Error; err != nil {
+					t.Fatal(err)
+				}
+			case "shared-target":
+				expectedReason = "evidence_conflict"
+				other := model.Task{Name: "different writer", NodeID: task.NodeID, ExecutorType: "rsync", RsyncSource: "/srv/other", RsyncTarget: filepath.Dir(path), Status: "success"}
+				if err := fx.db.Create(&other).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "different-node":
+				expectedReason = "evidence_conflict"
+				other := model.Node{Name: "unrelated-node", Host: "192.0.2.50", Port: 22, AuthType: "key", Username: "backup", BackupDir: "other"}
+				if err := fx.db.Create(&other).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := fx.db.Create(&model.PolicyNode{PolicyID: *task.PolicyID, NodeID: other.ID}).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := fx.db.Model(&model.Task{}).Where("id = ?", task.ID).Update("node_id", other.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "revoked-binding":
+				expectedReason = "manual_review"
+				if err := fx.db.Where("policy_id = ?", *task.PolicyID).Delete(&model.PolicyNode{}).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "custom-hook":
+				expectedReason = "manual_review"
+				if err := fx.db.Model(&model.Policy{}).Where("id = ?", *task.PolicyID).Update("pre_hook", "echo custom").Error; err != nil {
+					t.Fatal(err)
+				}
+			case "retarget":
+				expectedReason = "evidence_conflict"
+				expectedTarget = filepath.Join(filepath.Dir(path), "different-target")
+				if err := os.WriteFile(expectedTarget, payload, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := fx.db.Model(&task).Update("rsync_target", expectedTarget).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			fx.request("POST", endpoint+"/artifact", map[string]any{}, 409, nil)
+			fx.request("POST", endpoint, map[string]any{"revision": before.Revision, "resume_schedule": false}, 409, nil)
+			var after model.Task
+			if err := fx.db.First(&after, task.ID).Error; err != nil || after.RsyncTarget != expectedTarget {
+				t.Fatalf("unsafe repair changed target: %+v err=%v", after, err)
+			}
+			if _, err := os.Stat(before.NewLocation); !os.IsNotExist(err) {
+				t.Fatalf("unsafe repair created destination: %v", err)
+			}
+			if scenario != "same-size-corruption" {
+				var blocked databaseDriftRepairView
+				fx.request("GET", endpoint, nil, 200, &blocked)
+				if blocked.CanRepair || blocked.State != "blocked" || blocked.Reason != expectedReason {
+					t.Fatalf("unsafe evidence accepted: %+v", blocked)
+				}
+			}
+		})
+	}
+}
+
 func TestDatabaseRepairWithoutManagedAssets(t *testing.T) {
 	fx := newRcloneHTTPFixture(t, "", nil)
 	db := fx.db
@@ -143,6 +328,8 @@ func TestDatabaseRepairRuntimePreservesOriginal(t *testing.T) {
 	if verified.Old == nil || verified.Old.Integrity != "passed" {
 		t.Fatal("original proof mismatch")
 	}
+	fx.request("GET", path, nil, 200, &preview)
+	confirm["revision"] = preview.Revision
 	// An orphaned directory after a failed commit must not be reused or removed.
 	orphan := preview.New
 	if err := os.Mkdir(orphan, 0700); err != nil {

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
 	"xirang/backend/internal/alerting"
@@ -48,6 +49,14 @@ import (
 	"xirang/backend/internal/ws"
 )
 
+// configureGinMode keeps Gin's explicit mode and development defaults while
+// avoiding debug mode for an otherwise hardened production startup.
+func configureGinMode() {
+	if os.Getenv("GIN_MODE") == "" && util.IsProductionEnv() {
+		gin.SetMode(gin.ReleaseMode)
+	}
+}
+
 // @title           Xirang API
 // @version         1.0
 // @description     息壤 — 服务器运维管理平台 API
@@ -58,6 +67,7 @@ import (
 // @name Authorization
 // @description JWT Bearer token (格式: Bearer <token>)
 func main() {
+	configureGinMode()
 	bundled := newBundledWorkerStartup(os.Args[1:])
 	defer bundled.close()
 	logger.Init(os.Getenv("LOG_LEVEL"))

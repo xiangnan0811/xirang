@@ -899,7 +899,7 @@ function publishScript(name) {
   const workflow = readFileSync(join(sourceRoot, '.github/workflows/publish-images.yml'), 'utf8');
   const marker = `      - name: ${name}\n`;
   assert.equal(workflow.split(marker).length, 2, `expected one ${name} step`);
-  const lines = workflow.split(marker)[1].split('\n      - name:')[0].split('\n');
+  const lines = workflow.split(marker)[1].split(/\n      (?:- name:|#)/)[0].split('\n');
   const start = lines.indexOf('        run: |');
   assert.notEqual(start, -1, 'input adoption policy must live in the current workflow');
   return lines.slice(start + 1).map(line => {
@@ -907,6 +907,89 @@ function publishScript(name) {
     return line.slice(10);
   }).join('\n');
 }
+
+test('build and manifest accept only one complete numeric release version', t => {
+  const root = mkdtempSync(join(tmpdir(), 'xirang-build-version-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const steps = readFileSync(join(sourceRoot, '.github/workflows/publish-images.yml'), 'utf8')
+    .split('      - name: Resolve release version\n').slice(1);
+  assert.equal(steps.length, 2);
+  for (const step of steps) {
+    const script = step.split('        run: |\n')[1].split(/\n      (?:- name:|#)/)[0];
+    for (const tag of ['v0.81.4', 'refs/tags/v0.81.4', '0.81.4\nextra', '0.81.4-beta']) {
+      const output = join(root, 'output');
+      writeFileSync(output, '');
+      const result = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: {
+        GITHUB_EVENT_NAME: 'release', RELEASE_TAG: tag, GITHUB_OUTPUT: output,
+      } });
+      if (tag.endsWith('v0.81.4')) {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(readFileSync(output, 'utf8').trim(), 'version=0.81.4');
+      } else {
+        assert.equal(result.status, 1);
+      }
+    }
+  }
+});
+
+function runVersionSmoke(t, { adopted = true, response, running = true } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'xirang-publish-version-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'deploy/allinone'), { recursive: true });
+  writeFileSync(join(root, 'deploy/allinone/Dockerfile'), adopted ? 'ARG XIRANG_BUILD_VERSION=dev\n' : 'FROM scratch\n');
+  writeFileSync(join(root, 'docker'), `#!/bin/sh
+printf '%s\\n' "$*" >> "$CALLS"
+case "$1" in
+  pull) exit 0 ;;
+  run) echo container-id ;;
+  exec) if [ "$RUNNING" = false ]; then exit 1; fi; printf '%s\\n' "$RESPONSE" ;;
+  inspect) echo "$RUNNING" ;;
+  logs|rm) exit 0 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const expected = { code: 200, data: { version: '0.81.4', git_commit: sha, build_time: '2026-12-25T12:00:00Z' } };
+  const calls = join(root, 'calls');
+  const result = spawnSync('bash', ['-c', publishScript('Verify image version endpoint')], {
+    cwd: root, encoding: 'utf8', timeout: 30_000,
+    env: { ...process.env, PATH: `${root}:${process.env.PATH}`, CALLS: calls,
+      IMAGE_REF: 'example.invalid/image@sha256:123', TARGET_PLATFORM: 'linux/amd64',
+      EXPECTED_VERSION: expected.data.version, EXPECTED_COMMIT: sha, EXPECTED_TIME: expected.data.build_time,
+      RESPONSE: JSON.stringify(response ?? expected), RUNNING: String(running) },
+  });
+  assert.ifError(result.error);
+  return { ...result, calls: readFileSync(calls, { encoding: 'utf8', flag: 'a+' }) };
+}
+
+test('release version smoke accepts matching endpoint metadata and removes its isolated container', t => {
+  const result = runVersionSmoke(t);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.calls, /exec container-id curl .*\/api\/v1\/version/);
+  assert.match(result.calls, /rm -fv container-id/);
+});
+
+test('release version smoke rejects mismatched endpoint metadata and stopped servers', t => {
+  for (const response of [
+    { code: 200, data: { version: 'dev', git_commit: sha, build_time: '2026-12-25T12:00:00Z' } },
+    { code: 200, data: { version: '0.81.4', git_commit: 'unknown', build_time: '2026-12-25T12:00:00Z' } },
+    { code: 200, data: { version: '0.81.4', git_commit: sha, build_time: 'unknown' } },
+  ]) {
+    const result = runVersionSmoke(t, { response });
+    assert.notEqual(result.status, 0);
+    assert.match(result.calls, /rm -fv container-id/);
+  }
+  const stopped = runVersionSmoke(t, { running: false });
+  assert.notEqual(stopped.status, 0);
+  assert.match(stopped.calls, /logs container-id/);
+  assert.match(stopped.calls, /rm -fv container-id/);
+});
+
+test('release version smoke retains historical source behavior', t => {
+  const result = runVersionSmoke(t, { adopted: false });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Historical source predates embedded release metadata/);
+  assert.equal(result.calls, '');
+});
 
 function inputSourceFixture(t, adopted = false) {
   const root = mkdtempSync(join(tmpdir(), 'xirang-publish-inputs-'));

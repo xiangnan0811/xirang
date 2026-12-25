@@ -74,7 +74,7 @@ finished_at 非空运行，分子为 status=success，不按当前 Task 状态�
 普通备份执行通过 `SampleWriter.BeginRun` / `RetireRun` 维护 `activeRuns` 显式运行级失败账本（配合有界 FIFO `unownedFailures` 与有界 `lastPersistErr`，`Stop` 支持 nil 安全退出）；在 `TaskRun` 终结写入 `success` 与各 `warning` 终态（含捕获警告、捕获目标校验警告与旧版校验警告）前，`computeRunAverageThroughput` 以脱离父级取消的有界 5 秒超时上下文（`context.WithoutCancel(ctx)`）调用 `SampleWriter.FlushRun(flushCtx, taskID, runStartedAt)` 同步排空队列并收集该次运行（含此前后台批量刷新）的持久化错误，再计算并记录 `throughput_mbps`；若刷新或平均吞吐查询失败，记录告警日志并安全降级为 `0`，不得阻断或失败化运行终结。
 任务日志仅属于任务领域：`GET /api/v1/tasks/:id/logs`、`GET /api/v1/task-runs/:id/logs` 和 `/api/v1/ws/logs` 提供任务/运行日志，并继续使用 `tasks:read` 授权；安全审计日志由独立审计领域保留，不能用任务日志替代。
 
-`GET /api/v1/tasks` 与 `GET /api/v1/tasks/:id` 从任务当前节点对应的普通终态 `TaskRun` 只读投影可选的 `last_finished_at`（UTC）与 `last_duration_ms`（毫秒）。运行必须有正数且匹配任务当前节点的 `node_id_snapshot`、非空 `finished_at`，并处于 `success`、`failed`、`canceled`、`warning` 或 `skipped`。排除恢复和演练后，按 `finished_at DESC, id DESC` 取首条。没有符合条件的运行时省略这两个字段。PostgreSQL 使用 `pg_catalog.to_regclass('task_runs')` 按 `search_path` 探测表，数据库或表探测错误返回 500。
+`GET /api/v1/tasks` 与 `GET /api/v1/tasks/:id` 从任务当前节点对应的普通终态 `TaskRun` 只读投影可选的 `last_finished_at`（UTC）与 `last_duration_ms`（毫秒）。运行必须有正数且匹配任务当前节点的 `node_id_snapshot`、非空 `finished_at`，并处于 `success`、`failed`、`canceled`、`warning` 或 `skipped`。排除恢复、演练和版本化基线迁移后，按 `finished_at DESC, id DESC` 取首条。校验状态来自当前节点最近一次普通执行，失败或取消不能沿用旧的通过徽标。没有符合条件的运行时省略这两个字段。PostgreSQL 使用 `pg_catalog.to_regclass('task_runs')` 按 `search_path` 探测表，数据库或表探测错误返回 500。
 
 `GET /api/v1/tasks` 保留默认 `created_at desc, id desc` 和单独传入 `sort_order=asc` 时的 `created_at asc, id desc` 排序。支持显式 `sort`（优先于 `sort_order`）或 `sort_by` 使用 `recent_activity`（取 `last_finished_at` 与 `last_run_at` 较新者）、`last_finished_at` 与 `last_run_at`。排序与响应元数据使用同一条运行记录，SQLite 和 PostgreSQL 上的空时间戳均固定排在末尾。
 
@@ -303,6 +303,8 @@ admin/viewer 查看全部合格的现存历史，包含 `node_id_snapshot=0` 的
 管理员经 `GET /tasks/:id/database-repair` 预览后，以修订及调度选择提交同路径 POST。按策略逐节点核对旧模板精确路径、钩子、绑定、历史运行及清单；任何冲突均禁止整组切换。新目录必须独占并核验身份，原目标保留独立归属和原运行引用。普通编辑、导入、调度、重试与归档清理不允许绕过。正式接入未完成时保持暂停，允许按真实状态继续。恢复调度不重放旧执行。已使用备份范围、旧副本记录或运行诊断的安装禁止直接降级。
 
 新运行的安全诊断区分执行阶段、导出核验、写入事实和旧模式保护子原因。旧版只有固定可识别错误可返回 `legacy_reason`，不回填历史诊断。保护记录不能推断成可恢复性。
+
+旧版单文件任务的修复预览在 `old_copy.configuration_changed` 和整组 `configuration_changed` 标识配置指纹变化，不能据此推断具体变化字段。原运行必须为最后实际写入的同任务、同节点、已核验单文件代次；后续未开始写入的失败不掩盖它。仅限仍具备内置模板、策略节点授权和独占规范目标的原任务，可以对已有的本地文件按原清单重新核验。修复确认再次核验所有受影响文件，并在锁内重读当前配置和清单，拒绝过期预览。`evidence_missing`、`evidence_conflict`、`copy_unavailable` 分别表示缺少有效清单、归属或写入状态冲突、原文件不可用。不得放宽普通恢复或远端执行授权。
 
 同一策略存在任务或绑定后，普通编辑和配置导入不能直接跨越仅数据库与文件采集的边界。已修复文件的查看资格不依赖当前策略范围。节点迁移预检、暂存前和切换事务拒绝迁走已绑定受保护副本的任务。确认时只取消尚未派发的旧定时意图，活跃执行仍阻止切换。资产功能关闭时仍须按原准入检查实例历史和租约；不允许未关联写入时禁止跳过接入。
 

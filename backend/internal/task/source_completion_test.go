@@ -330,7 +330,11 @@ func TestRunTaskDoesNotObserveNonRsyncManagedOrFailedExecutions(t *testing.T) {
 		if err := db.Model(&model.Policy{}).Where("id = ?", policy.ID).UpdateColumn("max_retries", 1).Error; err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).UpdateColumn("retry_count", 1).Error; err != nil {
+		if err := db.Model(&model.Task{}).Where("id = ?", taskEntity.ID).Updates(map[string]interface{}{"retry_count": 1, "verify_status": "passed"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		priorRun := model.TaskRun{TaskID: taskEntity.ID, NodeIDSnapshot: taskEntity.NodeID, TriggerType: "manual", Status: model.TaskRunStatusSuccess, VerifyStatus: "passed"}
+		if err := db.Create(&priorRun).Error; err != nil {
 			t.Fatal(err)
 		}
 		manager := NewManager(db, stubExecutorFactory{executor: &sourceCompletionFailExecutor{}}, nil, nil, nil, nil, 8, 90)
@@ -345,6 +349,12 @@ func TestRunTaskDoesNotObserveNonRsyncManagedOrFailedExecutions(t *testing.T) {
 		}
 		if storedTask.Status != string(StatusFailed) || storedRun.Status != model.TaskRunStatusFailed {
 			t.Fatalf("failed transfer state Task=%q TaskRun=%q task_error=%q run_error=%q retries=%d", storedTask.Status, storedRun.Status, storedTask.LastError, storedRun.LastError, storedTask.RetryCount)
+		}
+		if storedTask.VerifyStatus != "none" || storedRun.VerifyStatus != "none" {
+			t.Fatalf("failed transfer verification Task=%q TaskRun=%q", storedTask.VerifyStatus, storedRun.VerifyStatus)
+		}
+		if err := db.First(&priorRun, priorRun.ID).Error; err != nil || priorRun.Status != model.TaskRunStatusSuccess || priorRun.VerifyStatus != "passed" {
+			t.Fatalf("prior successful run changed: run=%+v err=%v", priorRun, err)
 		}
 	})
 }

@@ -48,6 +48,7 @@ import {
   canManageTaskRcloneVersioning,
   canManageTaskRsyncVersioning,
   canSetupComposedSources,
+  databaseRepairBlocksRun,
 } from "@/pages/tasks-page.actions-menu.utils";
 import {
   computeTaskStats,
@@ -402,16 +403,17 @@ export function TasksPage() {
 
   // Ask before the first failure only for policies that export a database; a failure is always worth asking about.
   const databasePolicyIds = new Set(policies.filter((policy) => policy.appProfile).map((policy) => policy.id));
-  const { previews: databaseRepairs, applyPreview: applyDatabaseRepair } = useDatabaseRepairPreviews(
-    authToken,
-    databaseRepairTargets(visiblePagedTasks.filter((task) =>
-      task.status === "failed" || (typeof task.policyId === "number" && databasePolicyIds.has(task.policyId)))),
-  );
-
   const selectedTaskSet = useMemo(() => new Set(selectedTaskIds), [selectedTaskIds]);
   const visiblePagedIdSet = useMemo(
     () => new Set(visiblePagedTasks.map((t) => t.id)),
     [visiblePagedTasks],
+  );
+  // A batch can include selected tasks of other pages, so those are asked about too.
+  const { previews: databaseRepairs, applyPreview: applyDatabaseRepair } = useDatabaseRepairPreviews(
+    authToken,
+    databaseRepairTargets(tasks.filter((task) =>
+      (visiblePagedIdSet.has(task.id) || selectedTaskSet.has(task.id))
+      && (task.status === "failed" || (typeof task.policyId === "number" && databasePolicyIds.has(task.policyId))))),
   );
   const allVisibleSelected = visiblePagedTasks.length > 0
     && visiblePagedTasks.every((t) => selectedTaskSet.has(t.id));
@@ -855,9 +857,11 @@ export function TasksPage() {
       toast.error(t("tasks.selectAtLeastOne"));
       return;
     }
-    const candidateIds = selectedTaskIds.filter((id) => !inFlightTaskIdsRef.current.has(id));
+    // The server refuses these until their backup target is fixed, so they are left out by name.
+    const blockedIds = selectedTaskIds.filter((id) => databaseRepairBlocksRun(databaseRepairs.get(id)));
+    const candidateIds = selectedTaskIds.filter((id) => !inFlightTaskIdsRef.current.has(id) && !blockedIds.includes(id));
     if (candidateIds.length === 0) {
-      toast.error(t("tasks.batchTriggerAllInFlight"));
+      toast.error(t(blockedIds.length > 0 ? "databaseRepair.batchAllBlocked" : "tasks.batchTriggerAllInFlight"));
       return;
     }
     if (protectedTaskBlocked()) return;
@@ -865,19 +869,21 @@ export function TasksPage() {
     if (!capturedToken) return;
 
     const taskById = new Map(tasks.map((task) => [task.id, task]));
-    const selectedNames = candidateIds.slice(0, 5).map((id) => {
+    const summarizeNames = (ids: readonly number[]) => ids.slice(0, 5).map((id) => {
       const task = taskById.get(id);
       return task ? `${task.name || task.policyName} (#${id})` : `#${id}`;
-    });
-    const namesSummary = selectedNames.join("、")
-      + (candidateIds.length > 5 ? t("tasks.batchTriggerMoreNames", { count: candidateIds.length - 5 }) : "");
+    }).join("、") + (ids.length > 5 ? t("tasks.batchTriggerMoreNames", { count: ids.length - 5 }) : "");
+    const namesSummary = summarizeNames(candidateIds);
+    const blockedNote = blockedIds.length > 0
+      ? t("databaseRepair.batchSkipped", { names: summarizeNames(blockedIds) })
+      : "";
     const hiddenNote = hiddenSelectedCount > 0
       ? t("tasks.batchTriggerHiddenWarning", { count: hiddenSelectedCount })
       : "";
 
     const ok = await confirm({
       title: t("tasks.batchTriggerTitle"),
-      description: `${t("tasks.batchTriggerConfirmWithNames", { names: namesSummary })}${hiddenNote}`,
+      description: `${t("tasks.batchTriggerConfirmWithNames", { names: namesSummary })}${blockedNote}${hiddenNote}`,
       confirmText: t("tasks.triggerCount", { count: candidateIds.length }),
     });
     if (!ok || !batchStillCurrent()) return;
@@ -1218,8 +1224,8 @@ export function TasksPage() {
           else setDatabaseRepairTask(null);
         }}
         databaseRepairOnCloseAutoFocus={restoreDatabaseRepairOpener}
-        onDatabaseRepairUpdated={(preview) => {
-          applyDatabaseRepair(preview);
+        onDatabaseRepairUpdated={(preview, relatedTaskIds) => {
+          applyDatabaseRepair(preview, relatedTaskIds);
           void refreshTasks();
         }}
         canConnectTaskPreview={canConnectTaskPreview}

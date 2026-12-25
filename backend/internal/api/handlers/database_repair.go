@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -31,27 +30,30 @@ type DatabaseRepairHandler struct {
 }
 
 type databaseCopyStatus struct {
-	Status    string    `json:"status"`
-	Size      int64     `json:"size"`
-	RunID     uint      `json:"run_id,omitempty"`
-	Location  string    `json:"location,omitempty"`
-	CheckedAt time.Time `json:"checked_at"`
-	Integrity string    `json:"integrity"`
+	Status               string    `json:"status"`
+	Size                 int64     `json:"size"`
+	RunID                uint      `json:"run_id,omitempty"`
+	Location             string    `json:"location,omitempty"`
+	CheckedAt            time.Time `json:"checked_at"`
+	Integrity            string    `json:"integrity"`
+	ConfigurationChanged bool      `json:"configuration_changed"`
 }
 
 type repairView struct {
-	TaskID      uint                `json:"task_id"`
-	Revision    string              `json:"revision"`
-	State       string              `json:"state"`
-	Reason      string              `json:"reason"`
-	BackupScope string              `json:"backup_scope"`
-	SourceType  string              `json:"source_type"`
-	TargetType  string              `json:"target_type"`
-	OldCopy     *databaseCopyStatus `json:"old_copy,omitempty"`
-	NewLocation string              `json:"new_location,omitempty"`
-	CanRepair   bool                `json:"can_repair"`
-	CanResume   bool                `json:"can_resume"`
-	Affected    []uint              `json:"affected_task_ids,omitempty"`
+	CurrentHosts         map[uint]string     `json:"current_hosts,omitempty"`
+	TaskID               uint                `json:"task_id"`
+	Revision             string              `json:"revision"`
+	State                string              `json:"state"`
+	Reason               string              `json:"reason"`
+	BackupScope          string              `json:"backup_scope"`
+	SourceType           string              `json:"source_type"`
+	TargetType           string              `json:"target_type"`
+	OldCopy              *databaseCopyStatus `json:"old_copy,omitempty"`
+	NewLocation          string              `json:"new_location,omitempty"`
+	CanRepair            bool                `json:"can_repair"`
+	ConfigurationChanged bool                `json:"configuration_changed"`
+	CanResume            bool                `json:"can_resume"`
+	Affected             []uint              `json:"affected_task_ids,omitempty"`
 }
 
 type databaseChange struct {
@@ -153,6 +155,11 @@ func (h *DatabaseRepairHandler) read(c *gin.Context, verify bool) {
 			view.OldCopy.Integrity = "passed"
 		} else if view.OldCopy.RunID != 0 {
 			view.OldCopy.Integrity = "failed"
+			if view.CanRepair {
+				view.CanRepair = false
+				view.State = "blocked"
+				view.Reason = "copy_unavailable"
+			}
 		}
 	}
 	respondOK(c, view)
@@ -187,7 +194,8 @@ func inspectOldCopy(db *gorm.DB, t model.Task, r model.DatabaseBackupRepair, adm
 	run, e, err := policy.DatabaseCopyEvidence(db, t, r)
 	if err == nil {
 		copy.RunID = run.ID
-	} else if !errors.Is(err, policy.ErrDatabaseCopyEvidence) {
+		copy.ConfigurationChanged = r.TaskID == 0 && run.BackupConfigFingerprint != model.TaskRunBackupConfigFingerprint(t)
+	} else if !errors.Is(err, policy.ErrDatabaseCopyEvidence) && !errors.Is(err, policy.ErrDatabaseCopyConflict) {
 		return nil, err
 	}
 	if admin {
@@ -215,29 +223,6 @@ func inspectOldCopy(db *gorm.DB, t model.Task, r model.DatabaseBackupRepair, adm
 		copy.Status = "changed"
 	}
 	return copy, nil
-}
-
-func eligibleProfile(db *gorm.DB, p model.Policy) bool {
-	if p.AppCredentialID == nil || *p.AppCredentialID == 0 {
-		return false
-	}
-	var credential model.AppCredential
-	if db.First(&credential, *p.AppCredentialID).Error != nil || credential.Type != p.AppProfile {
-		return false
-	}
-	access, err := profile.ResolveAppProfileAccessFromRaw(credential.Config)
-	if err != nil {
-		return false
-	}
-	pre, post, err := profile.RenderHooks(p.AppProfile, access.Config())
-	if err != nil {
-		return false
-	}
-	if strings.TrimSpace(p.PreHook) != "" && p.PreHook != pre || p.BackupScope == "" && strings.TrimSpace(p.PostHook) != "" && p.PostHook != post {
-		return false
-	}
-	_, _, err = profile.ExportScript(p.AppProfile, access.Config())
-	return err == nil
 }
 
 // A policy is the unit of scope change. Never apply one node's evidence to
@@ -360,11 +345,27 @@ func loadRepairPlan(db *gorm.DB, id uint, admin, lock bool) (repairPlan, error) 
 			}
 			r = model.DatabaseBackupRepair{TaskID: t.ID, PolicyID: p.ID, NodeID: t.NodeID, WasEnabled: t.Enabled, NewTarget: t.RsyncTarget, State: "reserved"}
 			if legacy {
-				run, _, err := policy.DatabaseCopyEvidence(db, t, model.DatabaseBackupRepair{})
+				run, entry, err := policy.DatabaseCopyEvidence(db, t, model.DatabaseBackupRepair{})
 				if err != nil {
-					plan.block("evidence_missing")
+					switch {
+					case errors.Is(err, policy.ErrDatabaseCopyEvidence):
+						plan.block("evidence_missing")
+					case errors.Is(err, policy.ErrDatabaseCopyConflict):
+						plan.block("evidence_conflict")
+					default:
+						return plan, err
+					}
 					continue
 				}
+				if run.BackupConfigFingerprint != model.TaskRunBackupConfigFingerprint(t) {
+					v.ConfigurationChanged = true
+				}
+				info, err := os.Lstat(t.RsyncTarget)
+				if err != nil || !info.Mode().IsRegular() || info.Size() != entry.Size {
+					plan.block("copy_unavailable")
+					continue
+				}
+				_, _ = fmt.Fprintf(hash, "/original:%d:%s:%s:%d:%d", run.ID, run.BackupConfigFingerprint, entry.SHA256, entry.Size, info.ModTime().UnixNano())
 				r.OldTarget = t.RsyncTarget
 				r.OriginalProfile = p.AppProfile
 				r.RunID = run.ID
@@ -398,6 +399,10 @@ func loadRepairPlan(db *gorm.DB, id uint, admin, lock bool) (repairPlan, error) 
 		}
 		if admin {
 			v.Affected = append(v.Affected, t.ID)
+			if v.CurrentHosts == nil {
+				v.CurrentHosts = make(map[uint]string)
+			}
+			v.CurrentHosts[t.ID] = t.Node.Host
 		}
 		if r.WasEnabled && t.CronSpec != "" && p.Enabled {
 			v.CanResume = true
@@ -405,7 +410,11 @@ func loadRepairPlan(db *gorm.DB, id uint, admin, lock bool) (repairPlan, error) 
 		_, _ = fmt.Fprintf(hash, "/%d:%d:%s:%d:%s:%s", t.ID, t.UpdatedAt.UnixNano(), model.TaskRunBackupConfigFingerprint(t), r.RunID, r.NewTarget, r.State)
 		plan.changes = append(plan.changes, databaseChange{task: t, record: r})
 	}
-	if !found || !eligibleProfile(db, p) {
+	eligible, err := policy.DatabaseExportEligible(db, p)
+	if err != nil {
+		return plan, err
+	}
+	if !found || !eligible {
 		plan.block("manual_review")
 	}
 	v.Revision = fmt.Sprintf("%x", hash.Sum(nil))

@@ -1945,7 +1945,7 @@ func (m *Manager) executeRetryTaskRunEffect(ctx context.Context, effect model.Ta
 		}
 
 		chainRunID := payload.ChainRunID
-		if err := validateTaskTargetOwnershipTx(tx, &taskEntity); err != nil {
+		if err := validateTaskTargetOwnershipTx(tx, &taskEntity, true); err != nil {
 			return err
 		}
 		if err := reservePolicySlot(tx, policySnapshot); err != nil {

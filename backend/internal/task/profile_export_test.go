@@ -59,6 +59,28 @@ func profileTaskFixture(t *testing.T, db *gorm.DB, node model.Node, id, config, 
 	return task
 }
 
+func TestDatabaseWriterSeparatesGeneratedAndCustomHooks(t *testing.T) {
+	db := openManagerTestDB(t)
+	pre, post, err := profile.RenderHooks("mysql", map[string]any{"host": "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsk := profileTaskFixture(t, db, model.Node{Host: "192.0.2.10", AuthType: "key"}, "mysql", `{"host":"127.0.0.1"}`, pre, post)
+	tsk.RsyncSource = "/tmp/xirang-mysql-backup.sql"
+	tsk.Policy.SourcePath = tsk.RsyncSource
+	owner := policy.TargetOwner{TaskID: tsk.ID, PolicyID: tsk.Policy.ID, NodeID: tsk.NodeID, Target: tsk.RsyncTarget}
+	if err := validateDatabaseWriter(db, tsk, owner, true); err == nil || !strings.Contains(err.Error(), "旧版数据库") {
+		t.Fatalf("generated hook was not protected: %v", err)
+	}
+	if err := validateTaskTargetOwnershipTx(db, &tsk, isBackupTaskRunTrigger("restore")); err != nil {
+		t.Fatalf("restore read blocked by backup-only check: %v", err)
+	}
+	tsk.Policy.PreHook = "echo custom"
+	if err := validateDatabaseWriter(db, tsk, owner, true); err != nil {
+		t.Fatalf("custom hook blocked: %v", err)
+	}
+}
+
 func TestProfileExportPolicyBinding(t *testing.T) {
 	db := openManagerTestDB(t)
 	pre, post, err := profile.RenderHooks("mysql", map[string]any{"host": "127.0.0.1"})

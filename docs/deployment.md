@@ -312,6 +312,14 @@ DB_DSN=postgresql://user:pass@host:5432/xirang?sslmode=require
 
 后端会在 PostgreSQL DSN 未显式设置 `timezone` / `TimeZone` 时追加 `timezone=UTC`，确保时间戳按 UTC 读写。
 
+## 如何判断启动状态
+
+容器刚启动时，代理可能还在等待 Core 完成迁移。以 `/readyz` 恢复、容器持续健康和启动日志中数据库迁移完成为准。正式发布的新镜像可通过 `/api/v1/version` 核对版本、源码提交和构建时间。0.81.3 等旧镜像可能显示 `dev` 和 `unknown`，此时请核对容器实际镜像摘要和 OCI 标签。
+
+- 未显式配置 `GIN_MODE` 时，生产环境默认使用 `release`，开发环境保持调试模式。
+- `CORS_ALLOWED_ORIGINS` 为空时，同主机不同端口或协议的来源仍可能被允许。这条提示说明浏览器访问边界。显式列表还可以放行额外来源，请勿将同一主机上的所有服务视为相互隔离。
+- `process reaping disabled, not pid 1` 来自定时调度器。它由入口脚本启动，不承担 PID 1 的孤儿进程回收职责。仅凭这条提示无法判断任务失败，需结合调度器是否提前退出和容器重启情况排查。
+
 ## 升级与回滚
 
 ### 升级到稳定版

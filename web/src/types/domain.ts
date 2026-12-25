@@ -809,6 +809,8 @@ export type DatabaseRepairReason =
   | "binding_required"
   | "invalid_target"
   | "evidence_missing"
+  | "evidence_conflict"
+  | "copy_unavailable"
   | "target_conflict"
   | "config_changed";
 export type DatabaseRepairOldCopyStatus = "present" | "missing" | "unavailable" | "changed" | "unchecked";
@@ -822,9 +824,12 @@ export interface DatabaseRepairOldCopy {
   location?: string;
   checkedAt?: string;
   integrity: DatabaseRepairOldCopyIntegrity;
+  /** The configuration differs from the one that wrote this file. Which setting changed is unknown. */
+  configurationChanged: boolean;
 }
 
 export interface DatabaseRepairPreview {
+  currentHosts?: Record<number, string>;
   taskId: number;
   /** Opaque compare-and-set token for the previewed configuration. */
   revision: string;
@@ -835,6 +840,8 @@ export interface DatabaseRepairPreview {
   oldCopy?: DatabaseRepairOldCopy;
   affectedTaskIds: number[];
   newLocation?: string;
+  /** True when any affected task's configuration differs from the one that wrote its old file. */
+  configurationChanged: boolean;
   canRepair: boolean;
   canResume: boolean;
 }

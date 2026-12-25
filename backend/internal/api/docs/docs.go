@@ -21855,6 +21855,9 @@ const docTemplate = `{
                 "checked_at": {
                     "type": "string"
                 },
+                "configuration_changed": {
+                    "type": "boolean"
+                },
                 "integrity": {
                     "type": "string"
                 },
@@ -23145,6 +23148,15 @@ const docTemplate = `{
                 },
                 "can_resume": {
                     "type": "boolean"
+                },
+                "configuration_changed": {
+                    "type": "boolean"
+                },
+                "current_hosts": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
                 },
                 "new_location": {
                     "type": "string"

@@ -302,6 +302,8 @@ export function buildLogsDiagnosticText(
       ...(serviceNotReady ? [] : [fact("next", t(`databaseRepair.stateHelp.${repair.state}`))]),
       fact("backupScope", coded("backupScope", repair.backupScope)),
       fact("affectedTasks", String(repair.affectedTaskIds.length)),
+      // Only a detected difference is evidence; its absence can also mean the old record was unusable.
+      ...(repair.configurationChanged ? [fact("configurationChanged", t("logs.diagnostic.configurationChanged"))] : []),
       ...(oldCopy
         ? [
             fact("oldCopy", `${t(`databaseRepair.oldCopy.status.${oldCopy.status}`)} (${oldCopy.status})`),

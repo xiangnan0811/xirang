@@ -427,7 +427,7 @@ func taskPolicySnapshotMatches(task model.Task, policyEntity *model.Policy) bool
 // validateTaskTargetOwnershipTx is the final durable target gate. It runs
 // before node-write admission and provider invocation, and deliberately reads
 // every persisted local Rsync claim, including manual tasks without a Policy.
-func validateTaskTargetOwnershipTx(tx *gorm.DB, taskEntity *model.Task) error {
+func validateTaskTargetOwnershipTx(tx *gorm.DB, taskEntity *model.Task, writingBackup bool) error {
 	if tx == nil || taskEntity == nil ||
 		!policy.IsCoreLocalTarget(taskEntity.ExecutorType, taskEntity.RsyncTarget) {
 		return nil
@@ -461,7 +461,7 @@ func validateTaskTargetOwnershipTx(tx *gorm.DB, taskEntity *model.Task) error {
 		}
 		existing = append(existing, persistedOwner)
 	}
-	if err := validateDatabaseWriter(tx, *taskEntity, owner); err != nil {
+	if err := validateDatabaseWriter(tx, *taskEntity, owner, writingBackup); err != nil {
 		return err
 	}
 	if _, err := policy.ValidateTargetOwnership(owner.Target, owner, existing); err != nil {
@@ -1584,7 +1584,7 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 			if err := loadTaskNodeForFingerprint(tx, &locked); err != nil {
 				return err
 			}
-			if err := validateTaskTargetOwnershipTx(tx, &locked); err != nil {
+			if err := validateTaskTargetOwnershipTx(tx, &locked, isBackupTaskRunTrigger(requested.TriggerType)); err != nil {
 				return err
 			}
 			if isBackupTaskRunTrigger(requested.TriggerType) {
@@ -1789,7 +1789,7 @@ func (m *Manager) ReserveAutomationRunTx(
 	if err := loadTaskNodeForFingerprint(tx, &taskEntity); err != nil {
 		return 0, err
 	}
-	if err := validateTaskTargetOwnershipTx(tx, &taskEntity); err != nil {
+	if err := validateTaskTargetOwnershipTx(tx, &taskEntity, true); err != nil {
 		return 0, err
 	}
 	if err := rejectUnresolvedMutableGenerationTx(tx, &taskEntity); err != nil {
@@ -2058,7 +2058,7 @@ func (m *Manager) enterTaskExecutionForReason(
 				// advanced by its scheduler callback or by reconciliation.
 				delete(taskPayload, "next_run_at")
 			}
-			if err := validateTaskTargetOwnershipTx(tx, &lockedTask); err != nil {
+			if err := validateTaskTargetOwnershipTx(tx, &lockedTask, isBackupTaskRunTrigger(reason)); err != nil {
 				return err
 			}
 			if isBackupTaskRunTrigger(reason) {

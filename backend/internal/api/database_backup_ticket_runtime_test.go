@@ -109,11 +109,12 @@ func seedHistoricalScannerEvidence(t *testing.T, base *rcloneHTTPFixture, artifa
 }
 
 func TestDatabaseBackupHistoricalTicketRuntime(t *testing.T) {
-	t.Run("postgres-default", func(t *testing.T) { testHistoricalDatabaseTicketRuntime(t, false) })
-	t.Run("redis-chunked", func(t *testing.T) { testHistoricalDatabaseTicketRuntime(t, true) })
+	t.Run("postgres-default", func(t *testing.T) { testHistoricalDatabaseTicketRuntime(t, false, false) })
+	t.Run("redis-chunked", func(t *testing.T) { testHistoricalDatabaseTicketRuntime(t, true, false) })
+	t.Run("postgres-host-drift", func(t *testing.T) { testHistoricalDatabaseTicketRuntime(t, false, true) })
 }
 
-func testHistoricalDatabaseTicketRuntime(t *testing.T, redis bool) {
+func testHistoricalDatabaseTicketRuntime(t *testing.T, redis, drift bool) {
 	derived := filepath.Join(t.TempDir(), "derived")
 	base := newRcloneHTTPFixtureWithRuntimeSetup(t, "", nil, func(runtime *backupruntime.Runtime, _ *gorm.DB, setting *settings.Service) {
 		if err := runtime.SetInterruptedRunReadiness(rcloneHTTPReadiness{}); err != nil {
@@ -138,52 +139,76 @@ func testHistoricalDatabaseTicketRuntime(t *testing.T, redis bool) {
 	if redis {
 		payload = bytes.Repeat([]byte("historical redis bytes\n"), 7000)
 	}
-	if err := os.WriteFile(path, payload, 0600); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(root, "sibling.secret"), []byte("must not escape"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	node := model.Node{Name: "historical-node", Host: "127.0.0.1", Port: 22, AuthType: "key", Username: "backup", BackupDir: "historical"}
-	cred := model.AppCredential{Name: "historical-credential", Type: "docker-postgres", Config: `{"container_name":"database","user":"postgres"}`}
-	source, expectedName := "/tmp/xirang-docker-pg-backup.sql", "database-backup.sql"
-	if redis {
-		cred.Type, cred.Config = "docker-redis", `{"container_name":"database"}`
-		source, expectedName = "/tmp/xirang-docker-redis-backup.rdb", "database-backup.rdb"
-	}
-	for _, row := range []any{&node, &cred} {
-		if err := base.db.Create(row).Error; err != nil {
+	var task model.Task
+	var run model.TaskRun
+	expectedName := "database-backup.sql"
+	if drift {
+		task, run, path = seedDatabaseHostDrift(t, base, root, payload)
+	} else {
+		if err := os.WriteFile(path, payload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		node := model.Node{Name: "historical-node", Host: "127.0.0.1", Port: 22, AuthType: "key", Username: "backup", BackupDir: "historical"}
+		cred := model.AppCredential{Name: "historical-credential", Type: "docker-postgres", Config: `{"container_name":"database","user":"postgres"}`}
+		source := "/tmp/xirang-docker-pg-backup.sql"
+		if redis {
+			cred.Type, cred.Config = "docker-redis", `{"container_name":"database"}`
+			source, expectedName = "/tmp/xirang-docker-redis-backup.rdb", "database-backup.rdb"
+		}
+		for _, row := range []any{&node, &cred} {
+			if err := base.db.Create(row).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		policy := model.Policy{Name: "historical-policy", SourcePath: source, TargetPath: root, AppProfile: cred.Type, AppCredentialID: &cred.ID, CronSpec: "0 2 29 * *"}
+		if err := base.db.Create(&policy).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := base.db.Create(&model.PolicyNode{PolicyID: policy.ID, NodeID: node.ID}).Error; err != nil {
+			t.Fatal(err)
+		}
+		task = model.Task{Name: "historical-task", Source: "policy", NodeID: node.ID, PolicyID: &policy.ID, RsyncTarget: path, RsyncSource: policy.SourcePath, CronSpec: policy.CronSpec, ExecutorType: "rsync", Status: "failed"}
+		if err := base.db.Create(&task).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := base.db.Preload("Node").Preload("Policy").First(&task, task.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		manifest, err := model.EncodeRsyncCaptureManifest(model.RsyncCaptureManifest{Layout: "single_file", Entries: []model.RsyncCaptureManifestEntry{{Kind: "file", Size: int64(len(payload)), SHA256: fmt.Sprintf("%x", sha256.Sum256(payload))}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sidecar, err := model.EncodeRsyncCaptureRootSidecar("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		run = model.TaskRun{TaskID: task.ID, NodeIDSnapshot: node.ID, TriggerType: "manual", Status: "success", VerifyStatus: "passed", BackupGenerationState: "verified", BackupCaptureLayout: "single_file", BackupCaptureRoot: sidecar, BackupCaptureManifest: manifest, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(task)}
+		if err := base.db.Create(&run).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
-	policy := model.Policy{Name: "historical-policy", SourcePath: source, TargetPath: root, AppProfile: cred.Type, AppCredentialID: &cred.ID, CronSpec: "0 2 29 * *"}
-	if err := base.db.Create(&policy).Error; err != nil {
-		t.Fatal(err)
+	repairURL := fmt.Sprintf("/api/v1/tasks/%d/database-repair", task.ID)
+	var preview databaseDriftRepairView
+	if drift {
+		base.request(http.MethodGet, repairURL, nil, http.StatusOK, &preview)
+		if preview.State != "available" || !preview.CanRepair || !preview.ConfigurationChanged || preview.OldCopy == nil || !preview.OldCopy.ConfigurationChanged || preview.OldCopy.RunID != run.ID {
+			t.Fatalf("drift preview: %+v", preview)
+		}
+		var verified databaseDriftRepairView
+		base.request(http.MethodPost, repairURL+"/verify", map[string]any{}, http.StatusOK, &verified)
+		if verified.OldCopy == nil || verified.OldCopy.RunID != run.ID || verified.OldCopy.Integrity != "passed" || !verified.OldCopy.ConfigurationChanged {
+			t.Fatalf("drift verification: %+v", verified)
+		}
 	}
-	if err := base.db.Create(&model.PolicyNode{PolicyID: policy.ID, NodeID: node.ID}).Error; err != nil {
-		t.Fatal(err)
+	var registration struct {
+		ID string `json:"artifact_id"`
 	}
-	task := model.Task{Name: "historical-task", Source: "policy", NodeID: node.ID, PolicyID: &policy.ID, RsyncTarget: path, RsyncSource: policy.SourcePath, CronSpec: policy.CronSpec, ExecutorType: "rsync", Status: "failed"}
-	if err := base.db.Create(&task).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := base.db.Preload("Node").Preload("Policy").First(&task, task.ID).Error; err != nil {
-		t.Fatal(err)
-	}
-	manifest, err := model.EncodeRsyncCaptureManifest(model.RsyncCaptureManifest{Layout: "single_file", Entries: []model.RsyncCaptureManifestEntry{{Kind: "file", Size: int64(len(payload)), SHA256: fmt.Sprintf("%x", sha256.Sum256(payload))}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sidecar, err := model.EncodeRsyncCaptureRootSidecar("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	run := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: node.ID, TriggerType: "manual", Status: "success", VerifyStatus: "passed", BackupGenerationState: "verified", BackupCaptureLayout: "single_file", BackupCaptureRoot: sidecar, BackupCaptureManifest: manifest, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(task)}
-	if err := base.db.Create(&run).Error; err != nil {
-		t.Fatal(err)
-	}
-	artifact, err := base.runtime.RepositoryService().RegisterDatabaseBackupArtifact(context.Background(), task.ID)
-	if err != nil {
+	base.request(http.MethodPost, repairURL+"/artifact", map[string]any{}, http.StatusOK, &registration)
+	var artifact model.DatabaseBackupArtifact
+	if err := base.db.Where("id = ?", registration.ID).Take(&artifact).Error; err != nil {
 		t.Fatal(err)
 	}
 	server, completions := base.newPortableHTTPContentServer()
@@ -298,19 +323,53 @@ func testHistoricalDatabaseTicketRuntime(t *testing.T, redis bool) {
 	}
 	serveAll(ticket)
 	fixture.serve(ticket, http.MethodGet, "bytes=0-6", http.StatusPartialContent, string(payload[:7]))
-	repairURL := fmt.Sprintf("/api/v1/tasks/%d/database-repair", task.ID)
-	var repair struct {
-		State       string `json:"state"`
-		Revision    string `json:"revision"`
-		NewLocation string `json:"new_location"`
-	}
+	var repair databaseDriftRepairView
 	base.request(http.MethodGet, repairURL, nil, http.StatusOK, &repair)
 	if repair.State != "available" || repair.NewLocation == "" || repair.NewLocation == path {
 		t.Fatalf("unexpected repair preview: %+v", repair)
 	}
+	if drift {
+		if err := base.db.Model(&model.Node{}).Where("id = ?", task.NodeID).Update("host", "192.0.2.30").Error; err != nil {
+			t.Fatal(err)
+		}
+		base.request(http.MethodPost, repairURL, map[string]any{"revision": repair.Revision, "resume_schedule": false}, http.StatusConflict, nil)
+		base.request(http.MethodGet, repairURL, nil, http.StatusOK, &repair)
+		if !repair.CanRepair || !repair.ConfigurationChanged || repair.OldCopy == nil || !repair.OldCopy.ConfigurationChanged || repair.OldCopy.RunID != run.ID {
+			t.Fatalf("refreshed drift preview: %+v", repair)
+		}
+	}
 	base.request(http.MethodPost, repairURL, map[string]any{"revision": repair.Revision, "resume_schedule": false}, http.StatusOK, &repair)
-	if repair.State != "ready" {
+	if repair.State != "ready" || repair.OldCopy == nil || repair.OldCopy.RunID != run.ID {
 		t.Fatalf("repair did not complete: %+v", repair)
+	}
+	if drift {
+		var repairedTask model.Task
+		if err := base.db.First(&repairedTask, task.ID).Error; err != nil || repairedTask.RsyncTarget != repair.NewLocation || repairedTask.RsyncTarget == path || repairedTask.RsyncSource != "" || repairedTask.Enabled {
+			t.Fatalf("unsafe repaired task: %+v err=%v", repairedTask, err)
+		}
+		if info, err := os.Stat(repair.NewLocation); err != nil || !info.IsDir() {
+			t.Fatalf("new destination is not a directory: %v", err)
+		}
+		var verified databaseDriftRepairView
+		base.request(http.MethodPost, repairURL+"/verify", map[string]any{}, http.StatusOK, &verified)
+		if verified.OldCopy == nil || verified.OldCopy.RunID != run.ID || verified.OldCopy.Integrity != "passed" {
+			t.Fatalf("after repair verification: %+v", verified)
+		}
+		var again struct {
+			ID string `json:"artifact_id"`
+		}
+		base.request(http.MethodPost, repairURL+"/artifact", map[string]any{}, http.StatusOK, &again)
+		if again.ID != artifact.ID {
+			t.Fatalf("artifact identity changed after repair: %q != %q", again.ID, artifact.ID)
+		}
+		var count int64
+		if err := base.db.Model(&model.TaskRun{}).Where("task_id = ?", task.ID).Count(&count).Error; err != nil || count != 6 {
+			t.Fatalf("repair started a backup: count=%d err=%v", count, err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(data, payload) {
+			t.Fatalf("repair changed original bytes: %v", err)
+		}
 	}
 	secondToken, err := base.jwt.GenerateToken(user)
 	if err != nil {

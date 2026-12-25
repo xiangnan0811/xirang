@@ -71,12 +71,29 @@ describe("database repair API", () => {
       backupScope: undefined,
       oldCopy: {
         status: "present", size: 90674951, runId: 6, location: "/backup/old", checkedAt: undefined, integrity: "unchecked",
+        configurationChanged: false,
       },
       affectedTaskIds: [2],
       newLocation: "/backup/new",
+      configurationChanged: false,
       canRepair: true,
       canResume: true,
     });
+  });
+
+  it("keeps a repair available when the configuration changed after the old backup", async () => {
+    const raw = rawPreview();
+    requestMock.mockResolvedValue({
+      ...raw, configuration_changed: true, old_copy: { ...raw.old_copy, configuration_changed: true },
+    });
+    await expect(api.getDatabaseRepair("token", 2)).resolves.toMatchObject({
+      canRepair: true, configurationChanged: true, oldCopy: { runId: 6, configurationChanged: true },
+    });
+  });
+
+  it.each(["evidence_missing", "evidence_conflict", "copy_unavailable"])("keeps the blocked reason %s", async (reason) => {
+    requestMock.mockResolvedValue(rawPreview({ state: "blocked", reason }));
+    await expect(api.getDatabaseRepair("token", 2)).resolves.toMatchObject({ state: "blocked", reason, canRepair: false });
   });
 
   it.each<[string, Record<string, unknown>]>([

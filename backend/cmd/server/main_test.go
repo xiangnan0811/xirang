@@ -8,9 +8,40 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"xirang/backend/internal/escalation"
 	"xirang/backend/internal/lifecycle"
 )
+
+func TestConfigureGinMode(t *testing.T) {
+	originalMode := gin.Mode()
+	t.Cleanup(func() { gin.SetMode(originalMode) })
+
+	for _, tc := range []struct {
+		name, appEnv, environment, ginEnv, initialMode, want string
+	}{
+		{"production default", "production", "", "", gin.DebugMode, gin.ReleaseMode},
+		{"undeclared environment", "", "", "", gin.DebugMode, gin.ReleaseMode},
+		{"development default", "development", "", "", gin.DebugMode, gin.DebugMode},
+		{"development alias", "", "development", "", gin.DebugMode, gin.DebugMode},
+		{"app environment precedence", "production", "development", "", gin.DebugMode, gin.ReleaseMode},
+		{"explicit production debug", "production", "", "debug", gin.DebugMode, gin.DebugMode},
+		{"explicit development release", "development", "", "release", gin.ReleaseMode, gin.ReleaseMode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("APP_ENV", tc.appEnv)
+			t.Setenv("ENVIRONMENT", tc.environment)
+			t.Setenv("GIN_MODE", tc.ginEnv)
+			// Gin reads GIN_MODE during package initialization, before main.
+			gin.SetMode(tc.initialMode)
+			configureGinMode()
+			if got := gin.Mode(); got != tc.want {
+				t.Errorf("Gin mode = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestRecoveryRuntimeMainDefersRecoveryAuthorizationRoutingToTaskNine(t *testing.T) {
 	sourceBytes, err := os.ReadFile("main.go")

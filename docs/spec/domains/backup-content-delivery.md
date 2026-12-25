@@ -4,6 +4,8 @@
 
 ## 资源、票据与闭合表示
 
+旧数据库副本在配置变化后仍可按原运行的清单独立核验。注册时复查当前授权、原始运行身份及清单，不能根据新地址重新采集或推测历史地址。切换完成后使用冻结的任务、策略、节点、旧位置及原运行。配置变化不豁免授权、原始字节校验、扫描或交付预算。
+
 历史数据库单文件通过管理员的任务级 `database-repair/artifact` 注册，客户端不得指定文件路径。独立身份精确绑定原任务、节点、运行、仓库与单文件目录条目，不修改活动任务关联，不提供普通浏览、预览、搜索、归档导出或受管恢复。`POST /database-backup-artifacts/:artifactId/delivery-ticket` 复用 `asset.download`、内容会话及附件票据。索引或扫描未完成不得交付，只有当前精确内容的完整无发现证据允许签发和后续读取。独占快照需预留与文件大小相当的临时空间。源变化或无法再核验时拒绝继续交付。
 
 历史数据库 ready 响应在 `ticket` 同级返回该 grant 的 `max_request_bytes`、`max_cumulative_bytes`、`max_requests`，以及闭合文件名 `database-backup.sql` 或 `database-backup.rdb`；缺失、非正安全整数或其他文件名时前端整体拒绝。原件可能大于单次请求上限，前端 `web/src/lib/database-backup-download.ts` 逐个发出不超过该上限的 closed Range，不并发、不重试，也不放宽任何预算。总长度超过累计上限或所需请求数超限时，不发出内容请求。请求仅同源携带票据 Cookie，禁止 Authorization 和重定向。每段须为 206，且 `Content-Range`、`Content-Length`、`Content-Type`、ETag 与实际字节数均与票据精确一致；ETag 可为弱标识，因此逐段比较而不使用 `If-Range`。服务端在每次读取时重新核对原件摘要。全部字节到齐且会话仍有效后才交给浏览器保存；失败、取消、会话变化或关闭弹窗均不保存部分文件，重新下载需要新票据和新的 `asset.download` proof。

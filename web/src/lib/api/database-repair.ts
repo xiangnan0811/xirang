@@ -18,6 +18,7 @@ type OldCopyResponse = {
   location?: unknown;
   checked_at?: unknown;
   integrity?: unknown;
+  configuration_changed?: unknown;
 };
 
 type DatabaseRepairResponse = {
@@ -30,7 +31,9 @@ type DatabaseRepairResponse = {
   target_type?: unknown;
   old_copy?: OldCopyResponse | null;
   affected_task_ids?: unknown;
+  current_hosts?: unknown;
   new_location?: unknown;
+  configuration_changed?: unknown;
   can_repair?: unknown;
   can_resume?: unknown;
 };
@@ -59,6 +62,8 @@ function mapReason(raw: unknown): DatabaseRepairReason {
     case "binding_required":
     case "invalid_target":
     case "evidence_missing":
+    case "evidence_conflict":
+    case "copy_unavailable":
     case "target_conflict":
     case "config_changed":
       return raw;
@@ -92,6 +97,7 @@ function mapOldCopy(raw: OldCopyResponse): DatabaseRepairOldCopy {
     location: optionalText(raw.location),
     checkedAt: checkedAt !== undefined && Number.isFinite(Date.parse(checkedAt)) ? checkedAt : undefined,
     integrity: raw.integrity === "passed" || raw.integrity === "failed" ? raw.integrity : "unchecked",
+    configurationChanged: raw.configuration_changed === true,
   };
 }
 
@@ -110,7 +116,11 @@ function mapDatabaseRepair(raw: DatabaseRepairResponse, taskId: number): Databas
     affectedTaskIds: Array.isArray(raw.affected_task_ids)
       ? raw.affected_task_ids.filter((id): id is number => Number.isSafeInteger(id) && id > 0)
       : [],
+    currentHosts: raw.current_hosts && typeof raw.current_hosts === "object"
+      ? Object.fromEntries(Object.entries(raw.current_hosts).filter(([id, host]) => /^\d+$/.test(id) && typeof host === "string"))
+      : undefined,
     newLocation: optionalText(raw.new_location),
+    configurationChanged: raw.configuration_changed === true,
     canRepair: raw.can_repair === true && revision !== "" && (
       (state === "available" && (raw.reason === "legacy_export_source" || raw.reason === "unlinked_target")) ||
       (state === "preparing" && raw.reason === "binding_required")

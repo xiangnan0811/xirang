@@ -83,8 +83,8 @@ export function UnlinkedDatabaseCopyNotice({ token, nodeId }: UnlinkedDatabaseCo
           taskId={openCopy.id}
           taskName={openCopy.name}
           token={token}
-          onUpdated={(preview) => {
-            applyPreview(preview);
+          onUpdated={(preview, relatedTaskIds) => {
+            applyPreview(preview, relatedTaskIds);
             void refreshTasks?.();
           }}
           onCloseAutoFocus={(event) => restoreConnectedDialogOpener(event, openerRef.current)}

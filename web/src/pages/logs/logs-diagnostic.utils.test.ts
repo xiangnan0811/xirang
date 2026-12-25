@@ -243,15 +243,19 @@ describe("logs diagnostic report", () => {
       state: "available",
       reason: "legacy_export_source",
       backupScope: "database_only",
-      oldCopy: { status: "present", size: 10, runId: 9, location: "/secret/old.sql", integrity: "passed" },
+      oldCopy: {
+        status: "present", size: 10, runId: 9, location: "/secret/old.sql", integrity: "passed", configurationChanged: true,
+      },
       affectedTaskIds: [TASK_ID],
       newLocation: "/secret/new",
+      configurationChanged: true,
       canRepair: true,
       canResume: false,
     });
     const repairStart = text.indexOf(`== ${i18n.t("logs.diagnostic.section.repair")} ==`);
     expect(text.slice(repairStart)).toContain(i18n.t("databaseRepair.reason.legacy_export_source"));
     expect(text.slice(repairStart)).toContain(fact("oldCopyRun", "#9"));
+    expect(text.slice(repairStart)).toContain(fact("configurationChanged", i18n.t("logs.diagnostic.configurationChanged")));
     expect(text.slice(0, repairStart)).not.toContain("legacy_export_source");
     expect(runBlock(text, 77)).not.toContain("database_only");
     expect(text).not.toMatch(/secret/i);
@@ -269,11 +273,13 @@ describe("logs diagnostic report", () => {
       state,
       reason: "binding_required",
       affectedTaskIds: [TASK_ID],
+      configurationChanged: false,
       canRepair: false,
       canResume: false,
     });
     expect(text).toContain(i18n.t(shown));
     expect(text).not.toContain(i18n.t(hidden));
+    expect(text).not.toContain(i18n.t("logs.diagnostic.label.configurationChanged"));
   });
 
   it("未结束的运行不按已记录原因下结论", () => {

@@ -35,6 +35,7 @@ import {
   canSetupComposedSources,
   canManageTaskRsyncVersioning,
   composedBrowseRecoveryPointId,
+  databaseRepairBlocksRun,
   hasBrowsableRsyncPreview,
   hasTaskOverflowActions,
   resolveTaskPrimaryAction,
@@ -279,7 +280,8 @@ export function TaskActionsMenu({
 
       <div className="flex items-center gap-1">
         {renderPrimaryButton()}
-        {(primaryAction === "retry" || primaryAction === "repair_reason") && canTriggerTasks ? (
+        {(primaryAction === "retry" || (primaryAction === "repair_reason" && !databaseRepairBlocksRun(databaseRepair)))
+          && canTriggerTasks ? (
           <Button type="button" size="sm" variant="outline" disabled={isPending} onClick={() => void onTrigger(task.id)}>
             {pendingAction === "trigger" ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden /> : <Play className="mr-1 size-3.5" aria-hidden />}
             {t("tasks.trigger")}

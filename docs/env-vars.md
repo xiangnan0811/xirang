@@ -40,7 +40,7 @@
 | `SERVER_ADDR` | string | `:8080` | 否 | 源码运行的后端监听地址；All-in-One 镜像默认为 `:3000`，入口就绪探测和 Nginx 上游固定使用 `127.0.0.1:3000`，不要单独覆盖该值 |
 | `APP_ENV` | string | — | 否 | 应用环境。**优先**于 `ENVIRONMENT`。仅 `development` 放宽弱密钥/默认 JWT 与 METRICS/Swagger；**未设置**、`production`/`prod`/`staging` 及其它未知值一律按生产硬化（METRICS_TOKEN、CORS 禁止 `*`、Swagger 默认关） |
 | `ENVIRONMENT` | string | — | 否 | 仅当 `APP_ENV` 未设置或去除空白后为空时作为回退；若 `APP_ENV=production`（或 prod/staging）则忽略 `ENVIRONMENT=development`（不会放宽密钥策略） |
-| `GIN_MODE` | string | — | 否 | Gin 运行模式（`debug` / `release`）。`debug` **不会**放宽密钥策略。生产硬化不依赖 `GIN_MODE`（未声明 APP_ENV 也 hardened）；`APP_ENV=development` 始终优先于 `GIN_MODE=release` |
+| `GIN_MODE` | string | 生产 `release`，开发 `debug` | 否 | 显式设置优先，仅控制 Gin 日志模式。`debug` **不会**放宽密钥策略。未声明开发环境时默认生产硬化。 |
 | `LOG_LEVEL` | string | 空（info） | 否 | 日志级别：`debug` / `info` / `warn` / `error` |
 
 **读取位置**：`SERVER_ADDR` → `backend/internal/config/config.go` 的 `Load`；`APP_ENV` / `ENVIRONMENT` → `backend/internal/util/env.go` 的 `IsDevelopmentEnv` / `IsProductionEnv`；`GIN_MODE` 仅影响 Gin 框架运行模式（`debug`/`release`），**不**决定开发/生产 CSP 或密钥策略——CSP 放宽分支只检查 `IsDevelopmentEnv()`（即 `APP_ENV`/`ENVIRONMENT`），见 `backend/internal/api/router.go`；`LOG_LEVEL` → `backend/cmd/server/main.go`。
