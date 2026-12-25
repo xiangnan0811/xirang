@@ -192,6 +192,7 @@ func seedEmergencyBackupTask(t *testing.T, db *gorm.DB, id, nodeID uint, enabled
 	taskEntity := model.Task{
 		ID:           id,
 		Name:         fmt.Sprintf("emergency-task-%d", id),
+		RsyncSource:  "/data",
 		NodeID:       nodeID,
 		ExecutorType: "rsync",
 		Status:       model.TaskRunStatusPending,

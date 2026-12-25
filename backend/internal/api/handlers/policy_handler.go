@@ -975,6 +975,9 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 			return err
 		}
 		p.TargetPath = current.TargetPath
+		if strings.TrimSpace(p.TargetPath) == "" {
+			p.TargetPath = config.BackupRoot
+		}
 		if !req.sourceSet {
 			p.SourcePath = current.SourcePath
 		}

@@ -1180,6 +1180,7 @@ func newPreviewSourcePreparationFixture(t *testing.T, payloads ...[]byte) *previ
 		&model.SystemSetting{}, &model.BackupAssetDeliveryGrant{}, &model.BackupAssetDeliveryRequest{},
 		&model.BackupAssetDeliveryUsage{}, &model.RecoveryPointLease{}, &model.User{}, &model.Node{}, &model.Task{},
 		&model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{},
+		&model.DatabaseBackupArtifact{},
 		&model.RecoveryPointLifecycleAttempt{}, &model.CatalogGeneration{}, &model.CatalogEntry{}, &model.WrappedDomainKey{},
 		&model.CatalogCandidateSweep{},
 		&model.BackupAssetSearchGeneration{}, &model.BackupAssetSearchDocument{}, &model.BackupAssetAuditCheckpoint{},

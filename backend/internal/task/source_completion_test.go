@@ -455,6 +455,7 @@ func TestRunTaskRealRepositoryObserverInvalidatesCatalogAfterPostHook(t *testing
 	db := openManagerTestDB(t)
 	if err := db.AutoMigrate(
 		&model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{},
+		&model.DatabaseBackupArtifact{},
 		&model.RecoveryPointLifecycleAttempt{}, &model.RecoveryPointManifest{}, &model.CatalogGeneration{}, &model.CatalogEntry{},
 	); err != nil {
 		t.Fatalf("migrate source completion repository tables: %v", err)

@@ -188,6 +188,7 @@ func newWorkerInputHTTPFixture(t *testing.T, payload []byte, rangeProven bool, f
 		&model.BackupAssetWorkerIdentity{}, &model.BackupAssetWorkerCapability{}, &model.BackupAssetProcessingJob{},
 		&model.BackupAssetProcessingInterest{}, &model.BackupAssetProcessingAttempt{}, &model.BackupAssetProcessingGrant{}, &model.BackupAssetProcessingGrantRequest{},
 		&model.BackupRepository{}, &model.CatalogGeneration{}, &model.CatalogEntry{}, &model.BackupAssetProcessingBackfillLedger{},
+		&model.DatabaseBackupArtifact{},
 	); err != nil {
 		t.Fatal(err)
 	}
