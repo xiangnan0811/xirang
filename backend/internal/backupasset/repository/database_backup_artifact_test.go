@@ -28,14 +28,14 @@ func TestProtectedDatabaseSnapshotPinsVerifiedBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	digest := sha256.Sum256(original)
 	entry := model.RsyncCaptureManifestEntry{Size: int64(len(original)), SHA256: hex.EncodeToString(digest[:])}
 	snapshot, err := snapshotProtectedDatabase(context.Background(), file, entry)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer snapshot.Close()
+	defer func() { _ = snapshot.Close() }()
 	if err := os.WriteFile(path, []byte(strings.Repeat("x", len(original))), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestProtectedDatabaseSnapshotPinsVerifiedBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if changed, err := snapshotProtectedDatabase(context.Background(), file, entry); err == nil {
-		changed.Close()
+		_ = changed.Close()
 		t.Fatal("same-size replacement accepted")
 	}
 }

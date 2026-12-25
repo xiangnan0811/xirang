@@ -201,9 +201,8 @@ func inspectOldCopy(db *gorm.DB, t model.Task, r model.DatabaseBackupRepair, adm
 	if err != nil {
 		return copy, nil
 	}
-	defer f.Close()
 	info, err := f.Stat()
-	if err != nil {
+	if closeErr := f.Close(); err != nil || closeErr != nil {
 		return copy, nil
 	}
 	if !info.Mode().IsRegular() {
@@ -307,7 +306,7 @@ func loadRepairPlan(db *gorm.DB, id uint, admin, lock bool) (repairPlan, error) 
 		return plan, err
 	}
 	hash := sha256.New()
-	fmt.Fprintf(hash, "%d:%d:%d", id, p.ID, p.UpdatedAt.UnixNano())
+	_, _ = fmt.Fprintf(hash, "%d:%d:%d", id, p.ID, p.UpdatedAt.UnixNano())
 	found := false
 	for _, t := range tasks {
 		t.Policy = &p
@@ -403,7 +402,7 @@ func loadRepairPlan(db *gorm.DB, id uint, admin, lock bool) (repairPlan, error) 
 		if r.WasEnabled && t.CronSpec != "" && p.Enabled {
 			v.CanResume = true
 		}
-		fmt.Fprintf(hash, "/%d:%d:%s:%d:%s:%s", t.ID, t.UpdatedAt.UnixNano(), model.TaskRunBackupConfigFingerprint(t), r.RunID, r.NewTarget, r.State)
+		_, _ = fmt.Fprintf(hash, "/%d:%d:%s:%d:%s:%s", t.ID, t.UpdatedAt.UnixNano(), model.TaskRunBackupConfigFingerprint(t), r.RunID, r.NewTarget, r.State)
 		plan.changes = append(plan.changes, databaseChange{task: t, record: r})
 	}
 	if !found || !eligibleProfile(db, p) {

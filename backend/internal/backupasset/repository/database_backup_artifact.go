@@ -296,7 +296,7 @@ func (service *Service) openProtectedContent(ctx context.Context, request conten
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	if entry.Size != record.entry.Size || entry.SHA256 != request.ExpectedEntry {
 		return nil, fmt.Errorf("%w: protected database entry changed", backupasset.ErrConflict)
 	}
