@@ -292,11 +292,43 @@ func TestDatabaseOnlyProfileManager(t *testing.T) {
 	}
 }
 
+// Reuse only the CI service's pinned image. Its databases and roles belong to
+// other tests and must never become part of the cluster dump or restore.
+func isolatedProfileCluster(t *testing.T, image, user string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "run", "--pull=never", "--rm", "-d", "--network=none",
+		"-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_USER="+user, image).Output()
+	if err != nil {
+		t.Fatalf("start isolated profile cluster: %v", err)
+	}
+	id := strings.TrimSpace(string(out))
+	t.Cleanup(func() {
+		if err := exec.Command("docker", "stop", "-t", "5", id).Run(); err != nil {
+			t.Errorf("stop isolated profile cluster: %v", err)
+		}
+	})
+	if err := exec.CommandContext(ctx, "docker", "exec", id, "sh", "-ec", `until pg_isready -q -h 127.0.0.1 -U "$POSTGRES_USER" -d postgres; do sleep 1; done`).Run(); err != nil {
+		t.Fatalf("wait for isolated profile cluster: %v", err)
+	}
+	return id
+}
+
 // Both containers are disposable: the source is initialized as postgres and
 // the fresh target as xr_restore, so every statement must import successfully.
 func TestDatabaseOnlyPostgresArtifactRestore(t *testing.T) {
 	source := strings.TrimSpace(os.Getenv("TEST_COMPOSED_POSTGRES_CONTAINER"))
 	target := strings.TrimSpace(os.Getenv("TEST_PROFILE_RESTORE_POSTGRES_CONTAINER"))
+	if target == "" && source != "" && !strings.HasPrefix(source, "-") {
+		out, err := exec.CommandContext(t.Context(), "docker", "container", "inspect", "--format={{.Image}}", source).Output()
+		if err != nil {
+			t.Fatalf("identify PostgreSQL service image: %v", err)
+		}
+		image := strings.TrimSpace(string(out))
+		source = isolatedProfileCluster(t, image, "postgres")
+		target = isolatedProfileCluster(t, image, "xr_restore")
+	}
 	if source == "" || target == "" {
 		t.Skip("two disposable PostgreSQL container fixtures are not configured")
 	}

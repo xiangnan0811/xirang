@@ -478,6 +478,8 @@ PostgreSQL 取证以该次 checkout 的已认证必跑清单为准。离线复�
 
 必跑清单步骤通过步骤环境变量 `TEST_COMPOSED_POSTGRES_CONTAINER` 使用 GitHub Actions 当前作业的 PostgreSQL 服务容器。`job.services.postgres.id` 在步骤执行时可用，不能放在作业级 `env`。
 
+仅数据库的全实例导出回归 `TestDatabaseOnlyPostgresArtifactRestore` 只从服务容器读取镜像 ID，在该镜像上启动两个无外网的独立实例，分别导出和导入。这样 `pg_dumpall` 不会采集同分片其他测试的角色与库。两个实例在测试结束时自动移除。
+
 在已有权限移除证据工作区前，保留原 checkout 和规范 Git common-directory 身份，
 以及离线重放所需的工作区内容、工具与依赖（包括必要的未跟踪或忽略文件）；
 对私有归档计算校验和，读回并核对归档及内容，再以保留的实际 verifier 验证可重放性。
