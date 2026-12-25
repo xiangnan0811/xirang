@@ -6,6 +6,13 @@
 - 区分最近执行失败与历史校验结果，避免在必须先修复的任务上提示重复触发。
 - 正式发布镜像会在版本接口中返回版本号、源码提交和构建时间。生产环境未设置 Gin 模式时默认使用 `release`。
 
+## [0.81.4](https://github.com/xiangnan0811/xirang/compare/v0.81.3...v0.81.4) (2026-12-25)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复节点换址后的历史副本核验与任务操作并补齐发行版本信息 ([d771afa](https://github.com/xiangnan0811/xirang/commit/d771afa887b05408b57badbe5fc88b073e5bf5de))
+
 ## [0.81.3](https://github.com/xiangnan0811/xirang/compare/v0.81.2...v0.81.3) (2026-12-25)
 
 ### 数据库备份与故障处理
