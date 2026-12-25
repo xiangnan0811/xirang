@@ -58,7 +58,7 @@ export function BackupHealthRecentRuns({ runs }: { runs: BackupHealthRecentRun[]
                   const statusMeta = getTaskStatusMeta(run.status);
                   return (
                     <tr key={run.id} className="transition-colors hover:bg-muted/30">
-                      <td className="max-w-[280px] px-4 py-2.5">
+                      <td className="max-w-64 px-4 py-2.5">
                         <Link
                           to={`/app/logs?task=${run.taskId}&run=${run.id}`}
                           title={run.taskName}
@@ -68,7 +68,7 @@ export function BackupHealthRecentRuns({ runs }: { runs: BackupHealthRecentRun[]
                           <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">#{run.id}</span>
                         </Link>
                       </td>
-                      <td className="max-w-[180px] truncate px-4 py-2.5" title={run.nodeName}>
+                      <td className="max-w-44 truncate px-4 py-2.5" title={run.nodeName}>
                         {run.nodeName || "—"}
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">

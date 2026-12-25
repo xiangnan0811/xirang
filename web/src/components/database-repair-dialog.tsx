@@ -363,7 +363,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="grid gap-x-3 gap-y-0.5 text-sm sm:grid-cols-[8rem_1fr]">
+    <div className="grid gap-x-3 gap-y-0.5 text-sm sm:grid-cols-[8rem_minmax(0,1fr)]">
       <span className="text-muted-foreground">{label}</span>
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">{children}</div>
     </div>

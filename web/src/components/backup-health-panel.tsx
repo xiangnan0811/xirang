@@ -268,15 +268,15 @@ function BackupHealthPanelContent() {
                 </div>
                 <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground" aria-hidden>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="size-2 rounded-sm bg-[hsl(var(--chart-egress)/0.3)]" />
+                    <span className="size-2 rounded-sm" style={{ backgroundColor: "hsl(var(--chart-egress))", opacity: 0.3 }} />
                     {t("backupHealth.totalRuns")}
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="size-2 rounded-sm bg-destructive/70" />
+                    <span className="size-2 rounded-sm bg-destructive" style={{ opacity: 0.72 }} />
                     {t("backupHealth.failedRuns")}
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="size-2 rounded-full bg-[hsl(var(--chart-ingress))]" />
+                    <span className="size-2 rounded-full" style={{ backgroundColor: "hsl(var(--chart-ingress))" }} />
                     {t("backupHealth.successRatePercent")}
                   </span>
                 </div>

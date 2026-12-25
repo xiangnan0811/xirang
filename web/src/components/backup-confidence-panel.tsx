@@ -235,7 +235,7 @@ function SummaryBadge({ label, value, tone }: { label: string; value: number; to
 
 function AttemptFact({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="grid gap-x-3 gap-y-0.5 sm:grid-cols-[7rem_1fr]">
+    <div className="grid gap-x-3 gap-y-0.5 sm:grid-cols-[8rem_minmax(0,1fr)]">
       <dt className="text-muted-foreground">{label}</dt>
       <dd className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-foreground/90">{children}</dd>
     </div>
