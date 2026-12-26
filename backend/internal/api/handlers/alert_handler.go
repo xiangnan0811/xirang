@@ -10,6 +10,7 @@ import (
 
 	"xirang/backend/internal/alerting"
 	"xirang/backend/internal/logger"
+	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 
 	"github.com/gin-gonic/gin"
@@ -82,6 +83,20 @@ func (h *AlertHandler) getAlertDispatcher() *alerting.Dispatcher {
 	return alerting.NewDispatcher(h.db, nil, nil)
 }
 
+func authorizeAlertOwnership(c *gin.Context, db *gorm.DB, alert model.Alert) (bool, error) {
+	allowed, err := authorizeNodeOwnership(c, db, alert.NodeID)
+	if err != nil || !allowed || middleware.CurrentRole(c) != "operator" {
+		return allowed, err
+	}
+	if alert.TaskRunID == nil && !strings.HasPrefix(alert.ErrorCode, "XR-DRILL-") {
+		return true, nil
+	}
+	var count int64
+	query := db.Model(&model.Alert{}).Where("alerts.id = ?", alert.ID)
+	err = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c)).Count(&count).Error
+	return count > 0, err
+}
+
 // List godoc
 // @Summary      列出告警
 // @Description  返回告警列表（分页），支持按状态、节点、任务、严重级别、关键字过滤
@@ -106,6 +121,7 @@ func (h *AlertHandler) List(c *gin.Context) {
 		return
 	} else if needFilter {
 		query = query.Where("node_id IN ?", nodeIDs)
+		query = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c))
 	}
 
 	status := strings.TrimSpace(c.Query("status"))
@@ -184,7 +200,7 @@ func (h *AlertHandler) Get(c *gin.Context) {
 		respondNotFound(c, "告警不存在")
 		return
 	}
-	if allowed, err := authorizeNodeOwnership(c, h.db, a.NodeID); err != nil {
+	if allowed, err := authorizeAlertOwnership(c, h.db, a); err != nil {
 		respondInternalError(c, err)
 		return
 	} else if !allowed {
@@ -216,7 +232,7 @@ func (h *AlertHandler) GroupInfo(c *gin.Context) {
 		respondNotFound(c, "告警不存在")
 		return
 	}
-	if allowed, err := authorizeNodeOwnership(c, h.db, a.NodeID); err != nil {
+	if allowed, err := authorizeAlertOwnership(c, h.db, a); err != nil {
 		respondInternalError(c, err)
 		return
 	} else if !allowed {
@@ -269,7 +285,7 @@ func (h *AlertHandler) Ack(c *gin.Context) {
 		respondNotFound(c, "告警不存在")
 		return
 	}
-	if allowed, err := authorizeNodeOwnership(c, h.db, alert.NodeID); err != nil {
+	if allowed, err := authorizeAlertOwnership(c, h.db, alert); err != nil {
 		respondInternalError(c, err)
 		return
 	} else if !allowed {
@@ -319,7 +335,7 @@ func (h *AlertHandler) Resolve(c *gin.Context) {
 		respondNotFound(c, "告警不存在")
 		return
 	}
-	if allowed, err := authorizeNodeOwnership(c, h.db, alert.NodeID); err != nil {
+	if allowed, err := authorizeAlertOwnership(c, h.db, alert); err != nil {
 		respondInternalError(c, err)
 		return
 	} else if !allowed {
@@ -374,6 +390,9 @@ func (h *AlertHandler) BulkResolve(c *gin.Context) {
 	var response bulkResolveAlertsResponse
 	if err := h.db.Transaction(func(tx *gorm.DB) error {
 		query := tx.Model(&model.Alert{}).Where("status != ? AND COALESCE(error_code, '') NOT LIKE ?", "resolved", alerting.GuidedRecoveryNotificationPrefix+"%")
+		if middleware.CurrentRole(c) == "operator" {
+			query = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c))
+		}
 		var totalTarget int64
 		if req.NodeID != nil {
 			if *req.NodeID == 0 {
@@ -385,7 +404,11 @@ func (h *AlertHandler) BulkResolve(c *gin.Context) {
 				return bulkResolveForbiddenError{message: "无权操作该节点告警"}
 			}
 			query = query.Where("node_id = ?", *req.NodeID)
-			if err := tx.Model(&model.Alert{}).Where("node_id = ? AND status != ?", *req.NodeID, "resolved").Count(&totalTarget).Error; err != nil {
+			countQuery := tx.Model(&model.Alert{}).Where("node_id = ? AND status != ?", *req.NodeID, "resolved")
+			if middleware.CurrentRole(c) == "operator" {
+				countQuery = middleware.DrillAlertVisibility(countQuery, "alerts", middleware.CurrentUserID(c))
+			}
+			if err := countQuery.Count(&totalTarget).Error; err != nil {
 				return err
 			}
 		} else {
@@ -394,7 +417,7 @@ func (h *AlertHandler) BulkResolve(c *gin.Context) {
 				return bulkResolveBadRequestError{message: "告警 ID 无效"}
 			}
 			var alerts []model.Alert
-			if err := tx.Select("id", "node_id", "status").Where("id IN ? AND COALESCE(error_code, '') NOT LIKE ?", ids, alerting.GuidedRecoveryNotificationPrefix+"%").Find(&alerts).Error; err != nil {
+			if err := tx.Select("id", "node_id", "status", "task_id", "task_run_id", "error_code").Where("id IN ? AND COALESCE(error_code, '') NOT LIKE ?", ids, alerting.GuidedRecoveryNotificationPrefix+"%").Find(&alerts).Error; err != nil {
 				return err
 			}
 			if len(alerts) != len(ids) {
@@ -410,6 +433,13 @@ func (h *AlertHandler) BulkResolve(c *gin.Context) {
 			}
 			for _, alert := range alerts {
 				if _, ok := allowedNodes[alert.NodeID]; !ok {
+					return bulkResolveForbiddenError{message: "无权操作部分告警"}
+				}
+				allowed, err := authorizeAlertOwnership(c, tx, alert)
+				if err != nil {
+					return err
+				}
+				if !allowed {
 					return bulkResolveForbiddenError{message: "无权操作部分告警"}
 				}
 			}
@@ -510,11 +540,11 @@ func (h *AlertHandler) Deliveries(c *gin.Context) {
 	}
 
 	var alert model.Alert
-	if err := h.db.Select("id", "node_id").Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
+	if err := h.db.Select("id", "node_id", "task_id", "task_run_id", "error_code").Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
 		respondNotFound(c, "告警不存在")
 		return
 	}
-	if allowed, err := authorizeNodeOwnership(c, h.db, alert.NodeID); err != nil {
+	if allowed, err := authorizeAlertOwnership(c, h.db, alert); err != nil {
 		respondInternalError(c, err)
 		return
 	} else if !allowed {
@@ -563,7 +593,7 @@ func (h *AlertHandler) RetryDelivery(c *gin.Context) {
 		respondNotFound(c, "告警不存在")
 		return
 	}
-	if allowed, err := authorizeNodeOwnership(c, h.db, alert.NodeID); err != nil {
+	if allowed, err := authorizeAlertOwnership(c, h.db, alert); err != nil {
 		respondInternalError(c, err)
 		return
 	} else if !allowed {
@@ -626,7 +656,7 @@ func (h *AlertHandler) RetryFailedDeliveries(c *gin.Context) {
 		respondNotFound(c, "告警不存在")
 		return
 	}
-	if allowed, err := authorizeNodeOwnership(c, h.db, alert.NodeID); err != nil {
+	if allowed, err := authorizeAlertOwnership(c, h.db, alert); err != nil {
 		respondInternalError(c, err)
 		return
 	} else if !allowed {
@@ -721,7 +751,9 @@ func (h *AlertHandler) DeliveryStats(c *gin.Context) {
 			Where("NOT EXISTS (SELECT 1 FROM alerts AS private_alert WHERE private_alert.id = ad.alert_id AND private_alert.error_code LIKE ?)", alerting.GuidedRecoveryNotificationPrefix+"%").
 			Where("(ad.status = 'sent' OR NOT EXISTS (SELECT 1 FROM alerts AS retired_alert WHERE retired_alert.id = ad.alert_id AND retired_alert.delivery_reason = ?))", "feature_retired")
 		if needFilter {
-			query = query.Where("ad.alert_id IN (SELECT id FROM alerts WHERE node_id IN ?)", nodeIDs)
+			visibleAlerts := h.db.Model(&model.Alert{}).Select("id").Where("node_id IN ?", nodeIDs)
+			visibleAlerts = middleware.DrillAlertVisibility(visibleAlerts, "alerts", middleware.CurrentUserID(c))
+			query = query.Where("ad.alert_id IN (?)", visibleAlerts)
 		}
 		return query
 	}
@@ -789,6 +821,7 @@ func (h *AlertHandler) UnreadCount(c *gin.Context) {
 		return
 	} else if needFilter {
 		query = query.Where("node_id IN ?", nodeIDs)
+		query = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c))
 	}
 
 	var counts struct {
@@ -820,7 +853,7 @@ func (h *AlertHandler) EscalationEvents(c *gin.Context) {
 		respondNotFound(c, "告警不存在")
 		return
 	}
-	if allowed, err := authorizeNodeOwnership(c, h.db, a.NodeID); err != nil {
+	if allowed, err := authorizeAlertOwnership(c, h.db, a); err != nil {
 		respondInternalError(c, err)
 		return
 	} else if !allowed {

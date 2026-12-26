@@ -2278,6 +2278,7 @@ func TestOverviewAndTaskSortRoutesThroughRealRouter(t *testing.T) {
 		&model.PolicyNode{},
 		&model.Task{},
 		&model.TaskRun{},
+		&model.RestoreDrillEvidence{},
 		&model.BackupCompletion{},
 		&model.TaskTrafficSample{},
 		&model.AuditLog{},

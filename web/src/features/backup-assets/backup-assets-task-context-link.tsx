@@ -16,7 +16,7 @@ export interface BackupAssetsTaskContextLinkProps {
 export function BackupAssetsTaskContextLink({ taskId, recoveryPointId, className }: BackupAssetsTaskContextLinkProps) {
   const { t } = useTranslation();
   const inRouter = useInRouterContext();
-  const label = t(recoveryPointId ? "tasks.viewBackupFiles" : "backupAssets.actions.openTaskContext");
+  const label = t(recoveryPointId ? "taskRunDetail.viewRunBackup" : "backupAssets.actions.openTaskContext");
   const href = recoveryPointId
     ? backupAssetsRecoveryPointHref(taskId, recoveryPointId)
     : backupAssetsTaskContextHref(taskId);

@@ -1041,6 +1041,17 @@ func (m *Manager) terminalizeTaskRunTx(
 			taskEntity.NodeID != run.NodeIDSnapshot {
 			return errTaskRunCASLost
 		}
+		// Only fill omitted timing for an attempt that actually entered running.
+		// Explicit timing (including zero and pre-start cancellation) remains authoritative.
+		if _, hasDuration := runUpdates["duration_ms"]; !hasDuration && run.Status == model.TaskRunStatusRunning && run.StartedAt != nil && !run.StartedAt.IsZero() {
+			if _, changesStart := runUpdates["started_at"]; !changesStart {
+				duration := terminalCompletionTime(runUpdates, finishedAt).Sub(*run.StartedAt).Milliseconds()
+				if duration < 0 {
+					duration = 0
+				}
+				runUpdates["duration_ms"] = duration
+			}
+		}
 		// A non-empty execution owner is a capability, not merely a lease
 		// hint. Even after its lease expires, a stale runner cannot terminalize
 		// after another process has (or may have) claimed the row. Historical

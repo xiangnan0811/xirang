@@ -69,10 +69,10 @@ test("publishes real SSH sources, browses their point, and filters by source", a
   const setup = page.getByRole("dialog", { name: `Set up sources: ${taskName}` });
   await setup.getByRole("button", { name: "Check sources" }).click();
   await setup.getByRole("button", { name: "Activate", exact: true }).click();
-  await setup.getByRole("button", { name: "Resume", exact: true }).click();
+  await setup.getByRole("button", { name: "Enable task", exact: true }).click();
   await expect(setup).toBeHidden();
 
-  const trigger = page.getByRole("button", { name: "Trigger", exact: true }).first();
+  const trigger = page.getByRole("button", { name: "Back up now", exact: true }).first();
   const started = page.waitForResponse((res) => /\/tasks\/\d+\/trigger(?:\?|$)/.test(res.url()) && res.request().method() === "POST");
   await trigger.click();
   expect((await started).status()).toBeLessThan(300);

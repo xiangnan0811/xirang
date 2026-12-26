@@ -5,12 +5,38 @@ import {
   deriveTaskProgress,
   isMultiPageTaskSnapshot,
   isSavedScheduleSyncUnavailableError,
+  mapTaskResponse,
 } from "./tasks-api";
 import { getRsyncVersioningErrorCode, mapRclonePreflightResult } from "./task-response-mappers";
 import { createTaskVersioningApi } from "./task-versioning-api";
 import { createTaskBatchTriggerApi } from "./task-batch-trigger-api";
 import { queryTaskStatistics } from "./task-statistics-api";
 import { getTaskFailureSummary } from "./task-failure-summary-api";
+
+describe("repair evidence in the tasks response", () => {
+  const task = { id: 2, name: "pg", status: "failed", policy: { id: 5, enabled: false }, last_finished_run_id: 24,
+    last_finished_status: "failed", last_finished_at: "2026-12-24T12:33:56Z", last_duration_ms: 0 };
+
+  it("keeps the previous failed attempt separate from a repaired target", () => {
+    expect(mapTaskResponse({ ...task, database_repair: { state: "ready", last_finished_relation: "before_repair", ready_at: "2026-12-26T00:27:00Z" } })).toMatchObject({
+      policyEnabled: false, lastFinishedRunId: 24, lastFinishedStatus: "failed", lastDurationMs: 0,
+      databaseRepair: { state: "ready", lastFinishedRelation: "before_repair" },
+    });
+  });
+  it("distinguishes the active reservation from the failed task aggregate", () => {
+    expect(mapTaskResponse({ ...task, has_active_run: true, active_run_status: "pending" })).toMatchObject({
+      activeRunStatus: "pending", activeStartedAt: undefined, lastFinishedStatus: "failed",
+    });
+    const start = "2026-12-26T00:27:19Z";
+    expect(mapTaskResponse({ ...task, has_active_run: true, active_run_status: "running", active_started_at: start }).activeStartedAtIso).toBe(start);
+    expect(mapTaskResponse({ ...task, has_active_run: false, active_run_status: "running", active_started_at: start }).activeStartedAt).toBeUndefined();
+  });
+
+  it("does not infer a repaired failure from incomplete or future fields", () => {
+    expect(mapTaskResponse({ ...task, database_repair: { state: "ready", last_finished_relation: "later" } }).databaseRepair?.lastFinishedRelation).toBe("unknown");
+    expect(mapTaskResponse({ ...task, database_repair: { state: "done" } }).databaseRepair).toBeUndefined();
+  });
+});
 
 function createMockResponse(status = 200, body = "") {
   return {

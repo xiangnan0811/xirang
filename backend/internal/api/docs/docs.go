@@ -23140,6 +23140,9 @@ const docTemplate = `{
                         "type": "integer"
                     }
                 },
+                "app_profile": {
+                    "type": "string"
+                },
                 "backup_scope": {
                     "type": "string"
                 },
@@ -23166,6 +23169,12 @@ const docTemplate = `{
                 },
                 "reason": {
                     "type": "string"
+                },
+                "resumable_task_ids": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
                 },
                 "revision": {
                     "type": "string"
@@ -23491,6 +23500,20 @@ const docTemplate = `{
                 "systemBackupSourceCron"
             ]
         },
+        "internal_api_handlers.taskDatabaseRepairSummary": {
+            "type": "object",
+            "properties": {
+                "last_finished_relation": {
+                    "type": "string"
+                },
+                "ready_at": {
+                    "type": "string"
+                },
+                "state": {
+                    "type": "string"
+                }
+            }
+        },
         "internal_api_handlers.taskFailureSummaryResponse": {
             "type": "object",
             "properties": {
@@ -23505,6 +23528,9 @@ const docTemplate = `{
         "internal_api_handlers.taskPolicyResponse": {
             "type": "object",
             "properties": {
+                "enabled": {
+                    "type": "boolean"
+                },
                 "id": {
                     "type": "integer"
                 },
@@ -23681,6 +23707,12 @@ const docTemplate = `{
         "internal_api_handlers.taskResponse": {
             "type": "object",
             "properties": {
+                "active_run_status": {
+                    "type": "string"
+                },
+                "active_started_at": {
+                    "type": "string"
+                },
                 "archived_at": {
                     "type": "string"
                 },
@@ -23698,6 +23730,9 @@ const docTemplate = `{
                 },
                 "cron_spec": {
                     "type": "string"
+                },
+                "database_repair": {
+                    "$ref": "#/definitions/internal_api_handlers.taskDatabaseRepairSummary"
                 },
                 "depends_on_task_id": {
                     "type": "integer"
@@ -23727,6 +23762,12 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "last_finished_at": {
+                    "type": "string"
+                },
+                "last_finished_run_id": {
+                    "type": "integer"
+                },
+                "last_finished_status": {
                     "type": "string"
                 },
                 "last_run_at": {

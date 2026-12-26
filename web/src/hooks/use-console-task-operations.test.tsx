@@ -1,4 +1,5 @@
 import { StrictMode, useState, type PropsWithChildren } from "react";
+import i18n from "@/i18n";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { AuthContext, type AuthContextValue } from "@/context/auth-context.shared";
@@ -140,6 +141,7 @@ describe("useTaskOperations trigger lifetime", () => {
     apiClientMock.requestTaskManualTriggerCredentialGrant.mockReset();
     apiClientMock.triggerTask.mockReset();
     apiClientMock.triggerTaskBackup.mockReset();
+    apiClientMock.resumeTask.mockReset();
     apiClientMock.getTask.mockReset();
     apiClientMock.getAlerts.mockReset();
     apiClientMock.getTaskLogs.mockReset();
@@ -171,6 +173,23 @@ describe("useTaskOperations trigger lifetime", () => {
     expect(markTasksMutated).toHaveBeenCalledTimes(1);
     const updated = setTasks.mock.calls[0]?.[0](tasks);
     expect(updated[0]).toMatchObject({ id: 7, status: "running", progress: 40 });
+  });
+
+  it("keeps the admitted run ID on refresh failure without synthesizing progress or resubmitting", async () => {
+    const { result, setTasks } = renderOperations();
+    apiClientMock.getTask.mockRejectedValueOnce(new Error("read down"));
+    await act(async () => { expect(await result.current.triggerTask(7)).toBe(9); });
+    expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledTimes(1);
+    expect(setTasks).not.toHaveBeenCalled();
+  });
+
+  it("does not report an unconfirmed enable or launch a backup after enabling", async () => {
+    const { result, setTasks } = renderOperations();
+    apiClientMock.getTask.mockRejectedValueOnce(new Error("read down"));
+    await act(async () => { await expect(result.current.resumeTask(7)).rejects.toThrow(); });
+    expect(setTasks).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTaskBackup).not.toHaveBeenCalled();
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
   });
 
   it("triggers an ordinary backup without two-factor authentication", async () => {
@@ -248,11 +267,28 @@ describe("useTaskOperations trigger lifetime", () => {
     expect(setTasks).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["an ordinary HTTP 403", () => Object.assign(new ApiError(403, "forbidden"), { httpStatus: 403 })],
-    ["a network failure", () => new Error("network down")],
-  ])("stops on %s without proof or grant", async (_label, makeError) => {
-    const failure = makeError();
+  it("re-reads the task after a lost trigger response, with no second POST", async () => {
+    apiClientMock.triggerTaskBackup.mockRejectedValueOnce(new Error("network down"));
+    const { result, setTasks, tasks } = renderOperations();
+    await expect(result.current.triggerTask(7)).rejects.toThrow(i18n.t("tasks.unconfirmedRun"));
+    expect(apiClientMock.triggerTaskBackup).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.getTask).toHaveBeenCalledWith("token-1", 7);
+    expect(setTasks.mock.calls[0][0](tasks)[0]).toMatchObject({ status: "running", progress: 40 });
+    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+  });
+
+  it("keeps the server's enabled state when scheduler sync fails, without triggering", async () => {
+    apiClientMock.resumeTask.mockRejectedValueOnce(new ApiError(400, "scheduler unavailable"));
+    apiClientMock.getTask.mockResolvedValueOnce({ ...createTask(7), enabled: true, cronSpec: "0 2 * * *" });
+    const { result, setTasks, tasks } = renderOperations({ tasks: [{ ...createTask(7), enabled: false }] });
+    await expect(result.current.resumeTask(7)).rejects.toThrow(i18n.t("tasks.enableScheduleUnknown"));
+    expect(setTasks.mock.calls[0][0](tasks)[0].enabled).toBe(true);
+    expect(apiClientMock.resumeTask).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.triggerTaskBackup).not.toHaveBeenCalled();
+  });
+
+  it("stops on an ordinary HTTP 403 without proof or grant", async () => {
+    const failure = Object.assign(new ApiError(403, "forbidden"), { httpStatus: 403 });
     apiClientMock.triggerTaskBackup.mockRejectedValueOnce(failure);
     const { result, ensureStepUpProof, setTasks } = renderOperations();
 
@@ -287,7 +323,7 @@ describe("useTaskOperations trigger lifetime", () => {
     apiClientMock.triggerTaskBackup.mockReturnValueOnce(backup.promise);
     let current = true;
     const { result, ensureStepUpProof, clearStepUpProof, setTasks, handleWriteApiError } = renderOperations();
-    let pending!: Promise<void>;
+    let pending!: Promise<number | undefined>;
     act(() => {
       pending = result.current.triggerTask(7, () => current);
     });
@@ -406,7 +442,7 @@ describe("useTaskOperations trigger lifetime", () => {
     apiClientMock.requestTaskManualTriggerCredentialGrant.mockReturnValueOnce(grant.promise);
     let current = true;
     const { result, ensureStepUpProof, setTasks, clearStepUpProof } = renderOperations();
-    let pending!: Promise<void>;
+    let pending!: Promise<number | undefined>;
     act(() => {
       pending = result.current.retryTask(7, () => current);
     });
@@ -1668,7 +1704,7 @@ describe("useTasksDomain causal start-order monotonicity", () => {
 
   it.each(["pauseTask", "resumeTask", "skipNextTask"] as const)("accepts %s readback after a backward revision", async (action) => {
     const initial = { ...createTask(7), revision: "200" };
-    const latest = { ...initial, revision: "100", enabled: false, skipNext: true };
+    const latest = { ...initial, revision: "100", enabled: action === "resumeTask", skipNext: true };
     apiClientMock[action].mockResolvedValueOnce(undefined);
     apiClientMock.getTask.mockResolvedValueOnce(latest);
     const { result } = renderDomain([initial]);

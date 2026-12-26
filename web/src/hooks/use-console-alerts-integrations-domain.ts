@@ -27,7 +27,7 @@ export type UseAlertsIntegrationsDomainParams = {
   setWarning: Dispatch<SetStateAction<string | null>>;
   ensureDemoWriteAllowed: (action: string) => void;
   handleWriteApiError: (action: string, error: unknown) => void;
-  retryTask: (taskId: number, isCurrent?: () => boolean) => Promise<void>;
+  retryTask: (taskId: number, isCurrent?: () => boolean) => Promise<number | void>;
 };
 
 const NO_INTEGRATIONS: IntegrationChannel[] = [];

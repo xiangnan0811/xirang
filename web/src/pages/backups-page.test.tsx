@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Navigate, NavLink, Outlet, Route, Routes, createMemoryRouter, RouterProvider, useLocation, useNavigate } from "react-router-dom";
+import { ApiError } from "@/lib/api/core";
 import { canonicalizeBackupLocation } from "@/lib/backup-navigation";
 
 import { BackupsPage } from "./backups-page";
@@ -978,6 +979,23 @@ describe("BackupsPage", () => {
     expect(screen.getByTestId("backups-location")).not.toHaveTextContent("entryId");
     expect(listBackupAssetsMock).not.toHaveBeenCalled();
     expect(resolveBackupFileSourceRecoveryPointMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an expired run link in the route until another version is chosen", async () => {
+    getBackupHealthMock.mockResolvedValue(backupHealth);
+    getRecoveryPointMock.mockRejectedValue(new ApiError(404, "private detail", null));
+    resolveBackupFileSourceRecoveryPointMock.mockRejectedValue(new ApiError(404, "private detail", null));
+    const user = userEvent.setup();
+
+    renderBackups(`/app/backups/data?taskId=7&recoveryPointId=${recoveryPoint.id}`);
+
+    const choose = await screen.findByRole("button", { name: /Choose another version|选择其他版本/ });
+    expect(screen.getByTestId("backups-location")).toHaveTextContent(`/app/backups/data?taskId=7&recoveryPointId=${recoveryPoint.id}`);
+    expect(screen.queryByRole("region", { name: /File results|文件结果/ })).not.toBeInTheDocument();
+
+    await user.click(choose);
+    expect(screen.getByTestId("backups-location")).not.toHaveTextContent("recoveryPointId");
+    expect(screen.queryByRole("button", { name: /Choose another version|选择其他版本/ })).not.toBeInTheDocument();
   });
 
   it("opens the exact recovery point in Files without preparing or starting a restore", async () => {

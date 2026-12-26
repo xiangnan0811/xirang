@@ -14,6 +14,7 @@ import { restoreConnectedDialogOpener } from "@/components/ui/dialog-opener";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import { useAuth } from "@/context/auth-context.hooks";
+import { useTasksContextOptional } from "@/context/tasks-context.hooks";
 import { useDatabaseRepairPreviews, type DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import { apiClient } from "@/lib/api/client";
 import { formatTime } from "@/lib/date-utils";
@@ -64,7 +65,10 @@ export function BackupConfidencePanel() {
 
 function BackupConfidencePanelContent() {
   const { t } = useTranslation();
-  const { token } = useAuth();
+  const { token, role } = useAuth();
+  const context = useTasksContextOptional();
+  const operations = role === "admin" || role === "operator" ? context : null;
+  const [revision, setRevision] = useState(0);
   const [data, setData] = useState<BackupConfidenceData | null>(null);
   const [loading, setLoading] = useState(Boolean(token) || import.meta.env.VITE_ENABLE_DEMO_MODE === "true");
   const [error, setError] = useState<string | null>(null);
@@ -100,6 +104,7 @@ function BackupConfidencePanelContent() {
       .getBackupConfidence(token, { signal: controller.signal })
       .then((result) => {
         if (!controller.signal.aborted) {
+          setError(null);
           setData(result);
         }
       })
@@ -114,10 +119,10 @@ function BackupConfidencePanelContent() {
         }
       });
     return () => controller.abort();
-  }, [token, t]);
+  }, [token, t, revision]);
 
   const visibleItems = useMemo(() => data?.items.slice(0, 6) ?? [], [data?.items]);
-  const { previews, applyPreview } = useDatabaseRepairPreviews(token, visibleItems.flatMap((item) => {
+  const { previews, refreshPreviews } = useDatabaseRepairPreviews(token, visibleItems.flatMap((item) => {
     const attempt = failedAttempt(item);
     return attempt?.taskId ? [{ taskId: attempt.taskId, version: String(attempt.taskRunId ?? "") }] : [];
   }));
@@ -142,7 +147,7 @@ function BackupConfidencePanelContent() {
     );
   }
 
-  if (error || !data) {
+  if ((error && !repairTarget) || !data) {
     return (
       <DataSurface>
         <DataSurfaceHeader
@@ -216,7 +221,13 @@ function BackupConfidencePanelContent() {
           taskId={repairTarget.taskId}
           taskName={repairTarget.name}
           token={token}
-          onUpdated={applyPreview}
+          onEnableTask={operations?.resumeTask}
+          onBackupNow={operations ? async (id) => (await operations.triggerTask(id)) || undefined : undefined}
+          onUpdated={(affected) => {
+            refreshPreviews(affected);
+            void context?.refreshTasks({ force: true });
+            setRevision((value) => value + 1);
+          }}
           onCloseAutoFocus={(event) => restoreConnectedDialogOpener(event, repairOpenerRef.current)}
         />
       ) : null}

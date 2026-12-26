@@ -22,6 +22,9 @@ export interface BackupFileSourceControlsProps {
   selectedNodeId?: number;
   selectedBackupSetId?: string;
   selectedRecoveryPointId?: string;
+  /** The selected version was requested by a link but is gone or not visible to this user. */
+  requestedPointUnavailable?: boolean;
+  onLeaveRequestedPoint?: () => void;
   onSelectNode: (nodeId: number | undefined) => void;
   onSelectSet: (backupSetId: string | undefined) => void;
   onSelectVersion: (version: BackupFileSourceVersion, backupSetId: string) => void;
@@ -44,6 +47,7 @@ export interface BackupFileSourceControlsProps {
 
 export function BackupFileSourceControls({
   status, nodes, sets, versions, selectedNodeId, selectedBackupSetId, selectedRecoveryPointId,
+  requestedPointUnavailable = false, onLeaveRequestedPoint,
   onSelectNode, onSelectSet, onSelectVersion,
   hasMoreNodes, hasMoreSets, hasMoreVersions, loadingMoreNodes, loadingMoreSets, loadingMoreVersions,
   onLoadMoreNodes, onLoadMoreSets, onLoadMoreVersions,
@@ -78,6 +82,12 @@ export function BackupFileSourceControls({
   const unavailableSetDetail = selectedSet?.browseState === "unavailable"
     ? specificUnavailableReason(t, selectedSet.unavailableReason)
       ?? (unbrowsableVersions.some((item) => item.browseState === "unavailable") ? t("backupAssets.sources.unavailableSeeVersions") : null)
+    : null;
+  const selectedVersion = versions.find((item) => item.recoveryPointId === selectedRecoveryPointId);
+  // The set notice already covers a version that shares its state.
+  const selectedVersionNotice = selectedVersion && selectedVersion.browseState !== "browsable" &&
+    selectedVersion.browseState !== selectedSet?.browseState
+    ? describeVersion(selectedVersion)
     : null;
   // Visual path step between source levels; hidden when the levels stack on narrow screens.
   const sourceStep = <ChevronRight className="mt-3.5 hidden size-3.5 shrink-0 text-muted-foreground opacity-60 sm:block lg:mt-2.5" aria-hidden />;
@@ -173,6 +183,11 @@ export function BackupFileSourceControls({
               }}
             >
               <option value="">{t("backupAssets.sources.selectVersion")}</option>
+              {requestedPointUnavailable && selectedRecoveryPointId !== undefined ? (
+                <option value={selectedRecoveryPointId} disabled>
+                  {t("backupAssets.sources.requestedVersion", { id: selectedRecoveryPointId.slice(0, 8) })}
+                </option>
+              ) : null}
               {versions.map((version) => {
                 const { date, detail } = describeVersion(version);
                 return (
@@ -218,6 +233,23 @@ export function BackupFileSourceControls({
         </SourceSelect>
         {versionAction ? <div className="w-full sm:ml-auto sm:w-auto">{versionAction}</div> : null}
       </div>
+      {requestedPointUnavailable && selectedRecoveryPointId !== undefined ? (
+        <InlineAlert tone="warning" className="mt-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span>{t("backupAssets.sources.requestedVersionUnavailable", { id: selectedRecoveryPointId.slice(0, 8) })}</span>
+            {onLeaveRequestedPoint ? (
+              <Button type="button" variant="outline" size="sm" className="touch-target min-h-11 lg:min-h-8" onClick={onLeaveRequestedPoint}>
+                {t("backupAssets.sources.chooseAnotherVersion")}
+              </Button>
+            ) : null}
+          </div>
+        </InlineAlert>
+      ) : null}
+      {selectedVersionNotice ? (
+        <InlineAlert tone="warning" className="mt-2">
+          {t("backupAssets.sources.selectedVersionUnavailable", { date: selectedVersionNotice.date, detail: selectedVersionNotice.detail })}
+        </InlineAlert>
+      ) : null}
       {status === "loading" ? <p role="status" className="mt-1.5 text-xs text-muted-foreground">{t("backupAssets.sources.loading")}</p> : null}
       {status === "empty" ? <p role="status" className="mt-1.5 text-xs text-muted-foreground">{t("backupAssets.sources.emptyNodes")}</p> : null}
       {status === "ready" && selectedNodeId !== undefined && sets.length === 0 && !hasMoreSets ? (

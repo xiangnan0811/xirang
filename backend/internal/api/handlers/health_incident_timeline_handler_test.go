@@ -31,6 +31,48 @@ func openHealthIncidentTimelineTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+func TestHealthIncidentTimelineDrillRequiresBothOwnedNodes(t *testing.T) {
+	db := openHealthIncidentTimelineTestDB(t)
+	migrateHealthIncidentTimelineTables(t, db)
+	source := model.Node{Name: "drill-source", Host: "source", Username: "root", AuthType: "key", BackupDir: "source"}
+	sandbox := model.Node{Name: "drill-sandbox", Host: "sandbox", Username: "root", AuthType: "key", BackupDir: "sandbox"}
+	for _, node := range []*model.Node{&source, &sandbox} {
+		if err := db.Create(node).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := model.Task{Name: "drill-task", NodeID: source.ID, ExecutorType: "rsync"}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	run := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: source.ID, Status: "failed", TriggerType: "drill", LastError: "sandbox failure"}
+	if err := db.Create(&run).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.NodeOwner{UserID: 42, NodeID: source.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHealthIncidentTimelineHandler(db)
+	check := func(owned []uint, filter bool, want int) {
+		t.Helper()
+		rows, err := handler.recentTaskFailures(db, time.Now().Add(-time.Hour), owned, filter, 42)
+		if err != nil || len(rows) != want {
+			t.Fatalf("rows=%+v err=%v want=%d", rows, err, want)
+		}
+	}
+	check([]uint{source.ID}, true, 0)
+	evidence := model.RestoreDrillEvidence{TaskID: task.ID, TaskRunID: run.ID, SandboxNodeID: sandbox.ID}
+	if err := db.Create(&evidence).Error; err != nil {
+		t.Fatal(err)
+	}
+	check([]uint{source.ID}, true, 0)
+	check(nil, false, 1)
+	if err := db.Create(&model.NodeOwner{UserID: 42, NodeID: sandbox.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	check([]uint{source.ID, sandbox.ID}, true, 1)
+}
+
 func migrateHealthIncidentTimelineTables(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.AutoMigrate(
@@ -39,6 +81,7 @@ func migrateHealthIncidentTimelineTables(t *testing.T, db *gorm.DB) {
 		&model.Policy{},
 		&model.Task{},
 		&model.TaskRun{},
+		&model.RestoreDrillEvidence{},
 		&model.BackupCompletion{},
 		&model.Alert{},
 		&model.AlertDelivery{},

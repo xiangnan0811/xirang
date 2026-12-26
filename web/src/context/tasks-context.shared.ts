@@ -7,13 +7,13 @@ export interface TasksContextValue {
   tasksError: string | null;
   tasksLoaded: boolean;
   tasksInventoryComplete?: boolean;
-  refreshTasks: (options?: { limit?: number; offset?: number }) => Promise<void>;
+  refreshTasks: (options?: { limit?: number; offset?: number; force?: boolean }) => Promise<void>;
   createTask: (input: NewTaskInput) => Promise<number>;
   updateTask: (taskId: number, input: UpdateTaskInput) => Promise<void>;
   deleteTask: (taskId: number) => Promise<boolean>;
-  triggerTask: (taskId: number, isCurrent?: () => boolean) => Promise<void>;
+  triggerTask: (taskId: number, isCurrent?: () => boolean) => Promise<number | void>;
   cancelTask: (taskId: number) => Promise<void>;
-  retryTask: (taskId: number, isCurrent?: () => boolean) => Promise<void>;
+  retryTask: (taskId: number, isCurrent?: () => boolean) => Promise<number | void>;
   pauseTask: (taskId: number, cancelRunning?: boolean) => Promise<void>;
   resumeTask: (taskId: number) => Promise<void>;
   skipNextTask: (taskId: number) => Promise<void>;

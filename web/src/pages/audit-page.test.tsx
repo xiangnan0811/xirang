@@ -202,6 +202,72 @@ describe("AuditPage", () => {
     );
   });
 
+  it.each([
+    ["/database-repair", "数据库修复请求"],
+    ["/database-repair/verify", "核验旧数据库副本请求"],
+    ["/database-repair/artifact", "注册旧数据库副本请求"],
+    ["/resume", "启用任务请求"],
+    ["/pause", "暂停任务请求"],
+    ["/trigger", "触发任务请求"],
+  ])("labels POST task route %s without hiding its path or response", async (suffix, label) => {
+    const route = `/api/v1/tasks/:id${suffix}`;
+    getAuditLogsMock.mockResolvedValue({
+      items: [{ ...createAuditLogRecord(1, "POST"), path: route, statusCode: 503 }],
+      total: 1,
+      page: 1,
+      pageSize: 30,
+    });
+    render(<AuditPage />);
+
+    const table = await screen.findByRole("table");
+    await waitFor(() => expect(within(table).getByText(label)).toBeInTheDocument());
+    expect(within(table).getByText(route)).toBeInTheDocument();
+    expect(within(table).getByText("503")).toBeInTheDocument();
+    expect(screen.getByText(/不能证明修复的最终结果/)).toBeInTheDocument();
+  });
+
+  it("recognizes historical numeric task paths but does not label previews or unrelated routes", async () => {
+    getAuditLogsMock.mockResolvedValue({
+      items: [
+        { ...createAuditLogRecord(1, "POST"), path: "/api/v1/tasks/24/database-repair" },
+        { ...createAuditLogRecord(2, "GET"), path: "/api/v1/tasks/:id/database-repair" },
+        { ...createAuditLogRecord(3, "POST"), path: "/api/v1/tasks/:id/database-repair/verify/other" },
+      ],
+      total: 3,
+      page: 1,
+      pageSize: 30,
+    });
+    render(<AuditPage />);
+
+    const table = await screen.findByRole("table");
+    await waitFor(() => expect(within(table).getByText("/api/v1/tasks/24/database-repair")).toBeInTheDocument());
+    expect(within(table).getAllByText("数据库修复请求")).toHaveLength(1);
+    expect(within(table).queryByText("核验旧数据库副本请求")).not.toBeInTheDocument();
+    expect(within(table).getByText("/api/v1/tasks/:id/database-repair")).toBeInTheDocument();
+    expect(within(table).getByText("/api/v1/tasks/:id/database-repair/verify/other")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["数据库修复请求", "/database-repair"],
+    ["核验旧数据库副本请求", "/database-repair/verify"],
+    ["注册旧数据库副本请求", "/database-repair/artifact"],
+    ["启用任务请求", "/resume"],
+    ["暂停任务请求", "/pause"],
+    ["触发任务请求", "/trigger"],
+  ])("applies shortcut %s to the existing request filters", async (label, path) => {
+    const user = userEvent.setup();
+    render(<AuditPage />);
+    await waitFor(() => expect(getAuditLogsMock).toHaveBeenCalledTimes(1));
+
+    await user.click(within(screen.getByRole("group", { name: "任务请求筛选" })).getByRole("button", { name: label }));
+    await waitFor(() => expect(getAuditLogsMock).toHaveBeenLastCalledWith(
+      "test-token",
+      expect.objectContaining({ path, method: "POST", page: 1 }),
+    ));
+    expect(screen.getByRole("combobox", { name: "按请求方法过滤" })).toHaveValue("POST");
+    expect(screen.getByRole("textbox", { name: "按路径关键字过滤" })).toHaveValue(path);
+  });
+
   it("支持分页操作", async () => {
     const user = userEvent.setup();
 

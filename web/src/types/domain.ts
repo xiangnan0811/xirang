@@ -648,6 +648,7 @@ export interface TaskRecord {
   id: number;
   name?: string;
   policyName: string;
+  policyEnabled?: boolean;
   policyId?: number | null;
   nodeName: string;
   nodeId: number;
@@ -658,6 +659,9 @@ export interface TaskRecord {
   progress: number;
   activeProgress?: number;
   hasActiveRun?: boolean;
+  activeRunStatus?: "pending" | "running" | "retrying";
+  activeStartedAt?: string;
+  activeStartedAtIso?: string;
   archived?: boolean;
   isRemoteNode?: boolean;
   startedAt: string;
@@ -665,6 +669,13 @@ export interface TaskRecord {
   lastRunAtIso?: string;
   lastFinishedAt?: string;
   lastFinishedAtIso?: string;
+  lastFinishedRunId?: number;
+  lastFinishedStatus?: TaskStatus;
+  databaseRepair?: {
+    state: "reserved" | "connecting" | "ready";
+    readyAt?: string;
+    lastFinishedRelation: "before_repair" | "after_repair" | "unknown";
+  };
   lastDurationMs?: number;
   lastActivityMs?: number;
   nextRunAt?: string;
@@ -726,7 +737,7 @@ export interface UpdateTaskInput {
   backupSources?: BackupSourcesConfig;
 }
 
-export type TaskRunTriggerType = "manual" | "cron" | "retry" | "restore" | "chain" | "migration" | "drill";
+export type TaskRunTriggerType = "manual" | "auto" | "unknown" | "cron" | "retry" | "restore" | "chain" | "migration" | "drill";
 
 export interface RestoreDrillEvidence {
   id: number;
@@ -829,6 +840,8 @@ export interface DatabaseRepairOldCopy {
 }
 
 export interface DatabaseRepairPreview {
+  resumableTaskIds?: number[];
+  appProfile?: string;
   currentHosts?: Record<number, string>;
   taskId: number;
   /** Opaque compare-and-set token for the previewed configuration. */
@@ -856,7 +869,10 @@ export interface TaskRunRecord {
   skipReason?: string;
   startedAt?: string;
   finishedAt?: string;
-  durationMs: number;
+  durationMs?: number;
+  startedAtIso?: string;
+  finishedAtIso?: string;
+  createdAtIso?: string;
   verifyStatus: "none" | "passed" | "warning" | "failed";
   throughputMbps: number;
   progress: number;

@@ -6,6 +6,7 @@ import (
 
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/runtimeevidence"
 	"xirang/backend/internal/ws"
 
 	"gorm.io/gorm"
@@ -46,11 +47,20 @@ func (ld *LogDispatcher) Start(parentCtx context.Context, cleanupFunc func()) {
 
 // Dispatch enqueues a task log entry for asynchronous persistence.
 func (ld *LogDispatcher) Dispatch(taskID uint, runID *uint, level, message, status string) {
+	ld.dispatchSanitized(taskID, runID, level, sanitizeTaskLogMessage(message), status)
+}
+
+// dispatchExportEvent is reserved for the two fixed runner-generated messages.
+func (ld *LogDispatcher) dispatchExportEvent(taskID uint, runID *uint, message, status string) {
+	ld.dispatchSanitized(taskID, runID, "info", runtimeevidence.SanitizeTaskLogEvent(message), status)
+}
+
+func (ld *LogDispatcher) dispatchSanitized(taskID uint, runID *uint, level, message, status string) {
 	entry := queuedTaskLog{
 		taskID:    taskID,
 		taskRunID: runID,
 		level:     level,
-		message:   sanitizeTaskLogMessage(message),
+		message:   message,
 		status:    status,
 	}
 

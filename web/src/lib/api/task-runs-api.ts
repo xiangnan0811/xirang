@@ -52,7 +52,7 @@ type TaskRunResponse = {
   status: string;
   started_at?: string | null;
   finished_at?: string | null;
-  duration_ms: number;
+  duration_ms?: number | null;
   verify_status: string;
   throughput_mbps: number;
   progress?: number;
@@ -108,10 +108,23 @@ function mapTriggerType(raw: string): TaskRunRecord["triggerType"] {
     case "chain":
     case "migration":
     case "drill":
+    case "auto":
       return raw;
     default:
-      return "manual";
+      return "unknown";
   }
+}
+
+/** The original instant; its formatted local text is ambiguous when clocks go back. */
+function validInstant(value: string | null | undefined): string | undefined {
+  return value && !Number.isNaN(Date.parse(value)) ? value : undefined;
+}
+
+/** A duration exists only once the run finished. A finished 0 ms run is a fact; a missing value is not zero. */
+function mapRunDuration(row: TaskRunResponse): number | undefined {
+  if (validInstant(row.finished_at) === undefined) return undefined;
+  const duration = nullableFiniteNumber(row.duration_ms);
+  return duration === null || duration < 0 ? undefined : duration;
 }
 
 function mapVerifyStatus(raw?: string): TaskRunRecord["verifyStatus"] {
@@ -251,19 +264,23 @@ function mapTaskRun(row: TaskRunResponse): TaskRunRecord {
   const diagnostic = mapDiagnostic(row.diagnostic);
   // A recorded snapshot always wins over a cause recognised from the old error text.
   const legacyReason = diagnostic ? undefined : knownValue(LEGACY_REASONS, row.legacy_reason);
+  const durationMs = mapRunDuration(row);
   return {
     id: finiteNumber(row.id),
     taskId: finiteNumber(row.task_id),
     triggerType: mapTriggerType(row.trigger_type),
     status: mapRunStatus(row.status),
     startedAt: formatTime(row.started_at),
+    startedAtIso: validInstant(row.started_at),
     finishedAt: formatTime(row.finished_at),
-    durationMs: finiteNumber(row.duration_ms),
+    finishedAtIso: validInstant(row.finished_at),
+    ...(durationMs === undefined ? {} : { durationMs }),
     verifyStatus: mapVerifyStatus(row.verify_status),
     throughputMbps: finiteNumber(row.throughput_mbps),
     progress: finiteNumber(row.progress),
     lastError: row.last_error ?? undefined,
     createdAt: formatTime(row.created_at),
+    createdAtIso: validInstant(row.created_at),
     drillEvidence: mapDrillEvidence(row.drill_evidence),
     ...(composedRecoveryPointId === null ? {} : { composedRecoveryPointId }),
     ...(rsyncRecoveryPointId === null ? {} : { rsyncRecoveryPointId }),

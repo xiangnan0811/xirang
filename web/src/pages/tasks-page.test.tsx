@@ -29,6 +29,7 @@ const { getDatabaseRepairMock, apiClientMock, batchTriggerMock, authRef, withSte
     apiClientMock: {
       requestTaskBatchTriggerCredentialGrant: vi.fn(),
       getTask: vi.fn(),
+      getTasks: vi.fn(),
     },
     batchTriggerMock: vi.fn(),
     authRef: {
@@ -508,6 +509,7 @@ describe("TasksPage", () => {
     apiClientMock.requestTaskBatchTriggerCredentialGrant.mockReset();
     batchTriggerMock.mockReset();
     apiClientMock.getTask.mockReset();
+    apiClientMock.getTasks.mockReset().mockImplementation(async () => tasksRef.current.tasks);
     getDatabaseRepairMock.mockReset();
     getDatabaseRepairMock.mockRejectedValue(new Error("no repair preview"));
     apiClientMock.requestTaskBatchTriggerCredentialGrant.mockResolvedValue([{ id: 1, status: "active" }]);
@@ -884,10 +886,11 @@ describe("TasksPage", () => {
       expect(scope.getByText("每天 02:00 执行")).toBeInTheDocument();
       // DOM 与 DOW 同时受限：不得解释成“每周一 02:00”，只展示原表达式。
       expect(scope.getByText("0 2 1 * 1")).toBeInTheDocument();
-      expect(scope.getByText(i18n.t("cron.byCronExpression", { cron: "0 2 1 * 1" }))).toBeInTheDocument();
+      expect(scope.getAllByText(/0 2 1 \* 1/)).toHaveLength(1);
       expect(scope.queryByText(i18n.t("cron.weeklyDaysAtTime", { days: i18n.t("cron.weekdayNames.1"), time: "02:00" }))).not.toBeInTheDocument();
-      expect(scope.getAllByText("任务调度使用 UTC；以下次服务端运行时间为准。")).toHaveLength(2);
-      expect(scope.getAllByText("时区由表达式指定；以下次服务端运行时间为准。")).toHaveLength(1);
+      const explicitZone = i18n.t("tasks.scheduleTimezoneExplicit");
+      expect(scope.getAllByText(i18n.t("tasks.scheduleTimezoneUtc"))).toHaveLength(2);
+      expect(scope.getByText(explicitZone)).toBeInTheDocument();
       // 服务端 nextRunAt 原样展示，不被前端估算覆盖。
       expect(scope.getByText(/2026-03-01 02:00:00/)).toBeInTheDocument();
 
@@ -895,9 +898,9 @@ describe("TasksPage", () => {
         await i18n.changeLanguage("en");
       });
       expect(scope.getByText("Daily at 02:00")).toBeInTheDocument();
-      expect(scope.getAllByText("Task schedules use UTC; the server-reported next run is authoritative.")).toHaveLength(2);
-      expect(scope.getAllByText("The expression specifies its timezone; the server-reported next run is authoritative.")).toHaveLength(1);
-      expect(scope.queryByText("任务调度使用 UTC；以下次服务端运行时间为准。")).not.toBeInTheDocument();
+      expect(scope.getAllByText(i18n.t("tasks.scheduleTimezoneUtc"))).toHaveLength(2);
+      expect(scope.getByText(i18n.t("tasks.scheduleTimezoneExplicit"))).toBeInTheDocument();
+      expect(scope.queryByText(explicitZone)).not.toBeInTheDocument();
     } finally {
       await act(async () => {
         await i18n.changeLanguage("zh");
@@ -1033,7 +1036,7 @@ describe("TasksPage", () => {
     );
 
     const card = screen.getByRole("article", { name: "手动同步" });
-    await user.click(within(card).getByRole("button", { name: "触发" }));
+    await user.click(within(card).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
 
     expect(triggerTaskMock).toHaveBeenCalledWith(102, expect.any(Function));
     expect((triggerTaskMock.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
@@ -1042,7 +1045,7 @@ describe("TasksPage", () => {
   it("triggers an ordinary backup without two-factor authentication and scopes the enrollment notice", async () => {
     authRef.current.totpEnabled = false;
     authRef.current.role = "operator";
-    const triggerTaskMock = vi.fn().mockResolvedValue(undefined);
+    const triggerTaskMock = vi.fn().mockResolvedValue(26);
     const retryTaskMock = vi.fn().mockResolvedValue(undefined);
     createContext({ triggerTask: triggerTaskMock, retryTask: retryTaskMock });
     vi.mocked(toast.success).mockClear();
@@ -1054,11 +1057,11 @@ describe("TasksPage", () => {
       </MemoryRouter>,
     );
 
-    await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: "触发" }));
+    await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
 
     expect(triggerTaskMock).toHaveBeenCalledWith(102, expect.any(Function));
     expect((triggerTaskMock.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
-    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(i18n.t("tasks.triggerSuccess", { id: 102 })));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(i18n.t("tasks.admittedRun", { id: 102, runId: 26 }), expect.objectContaining({ action: expect.anything() })));
     expect(screen.getByText(i18n.t("tasks.triggerPrerequisiteNotice"))).toBeInTheDocument();
     expect(screen.queryByText(i18n.t("stepUp.prerequisiteNotice"))).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /stepUp.enableTOTP|启用两步验证|Enable two-factor/ })).toHaveAttribute(
@@ -1085,7 +1088,7 @@ describe("TasksPage", () => {
       </MemoryRouter>,
     );
 
-    await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: "触发" }));
+    await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
 
     await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
     const [message, options] = vi.mocked(toast.error).mock.calls[0] as unknown as [string, { action: { label: string; onClick: () => void } }];
@@ -1149,6 +1152,44 @@ describe("TasksPage", () => {
     }, "step-up-marker");
     expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [102, 101], "step-up-marker");
     expect(apiClientMock.requestTaskBatchTriggerCredentialGrant.mock.invocationCallOrder[0]).toBeLessThan(batchTriggerMock.mock.invocationCallOrder[0]);
+  });
+
+  it.each(["paused", "edited"])("rejects the entire batch if a task was %s remotely during the grant", async (change) => {
+    const user = userEvent.setup();
+    const tasks = [taskFixture({ id: 301, name: "甲", revision: "101" }), taskFixture({ id: 302, name: "乙", revision: "102" })];
+    createContext({ tasks });
+    apiClientMock.getTasks.mockResolvedValueOnce(tasks).mockResolvedValueOnce([
+      tasks[0], { ...tasks[1], ...(change === "edited" ? { revision: "103" } : { enabled: false }) },
+    ]);
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    for (const name of ["甲", "乙"]) await user.click(screen.getByRole("checkbox", { name: `选择任务 ${name}` }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (2)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 2 个任务" }));
+    await waitFor(() => expect(apiClientMock.getTasks).toHaveBeenCalledTimes(2));
+    expect(apiClientMock.requestTaskBatchTriggerCredentialGrant).toHaveBeenCalledTimes(1);
+    expect(batchTriggerMock).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining(i18n.t("tasks.actionChanged")));
+  });
+
+  it("freezes batch membership through step-up and refuses a task paused before admission", async () => {
+    const user = userEvent.setup();
+    const tasks = [{ id: 102, name: "手动同步", policyName: "手动同步", nodeId: 2, nodeName: "node-dr-2", status: "success", enabled: true, progress: 100, speedMbps: 0, startedAt: "—" }];
+    createContext({ tasks });
+    const proof = createDeferred<void>();
+    withStepUpMock.mockImplementationOnce(async (fn: (proof: string) => Promise<unknown>) => {
+      await proof.promise;
+      return fn("proof");
+    });
+    const page = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await user.click(screen.getByRole("checkbox", { name: "选择任务 手动同步" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (1)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 1 个任务" }));
+    await waitFor(() => expect(withStepUpMock).toHaveBeenCalled());
+    tasksRef.current.tasks = [{ ...tasks[0], enabled: false }];
+    page.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await act(async () => proof.resolve());
+    expect(apiClientMock.requestTaskBatchTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(batchTriggerMock).not.toHaveBeenCalled();
   });
 
   it("hasActiveRun 为 true 时启动 5 秒轮询（覆盖 restore 场景）", async () => {
@@ -1257,11 +1298,11 @@ describe("TasksPage", () => {
 
     await user.click(screen.getByRole("button", { name: "查看 Restic 备份任务 (#401) 执行历史" }));
 
-    expect(screen.getByRole("link", { name: /文件工作区任务上下文|file workspace task context/i }))
+    expect(screen.getByRole("link", { name: /查看此任务的备份|view this task’s backups/i }))
       .toHaveAttribute("href", "/app/backups/data?taskId=401");
     expect(screen.getByRole("link", { name: "搜索文件" }))
       .toHaveAttribute("href", "/app/backups/data?view=search&taskId=401");
-    expect(screen.getByRole("link", { name: "从此备份恢复" }))
+    expect(screen.getByRole("link", { name: "选择恢复点" }))
       .toHaveAttribute("href", "/app/backups/recovery?taskId=401");
     expect(screen.queryByRole("button", { name: "浏览快照" })).not.toBeInTheDocument();
     // Snapshot comparison is retired: the history dialog offers no compare toggle.
@@ -1314,10 +1355,10 @@ describe("TasksPage", () => {
 
     await user.click(screen.getByRole("button", { name: "查看 rsync 备份任务 (#501) 执行历史" }));
 
-    const restoreLink = screen.getByRole("link", { name: "从此备份恢复" });
+    const restoreLink = screen.getByRole("link", { name: "选择恢复点" });
     expect(restoreLink).toHaveAttribute("href", "/app/backups/recovery?taskId=501");
     expect(restoreLink.getAttribute("href")).not.toMatch(/snapshot|path|query/);
-    expect(screen.queryByRole("button", { name: "从此备份恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "选择恢复点" })).not.toBeInTheDocument();
     expect(refreshTasksMock).not.toHaveBeenCalled();
   });
 
@@ -1586,7 +1627,7 @@ describe("TasksPage", () => {
     );
 
     await user.click(screen.getByRole("button", { name: "查看 未分类 Rsync 任务 (#603) 执行历史" }));
-    expect(screen.queryByRole("button", { name: "从此备份恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "选择恢复点" })).not.toBeInTheDocument();
   });
 
   it("策略链接不受已保存筛选影响，并可返回全部任务", async () => {
@@ -1667,9 +1708,9 @@ describe("TasksPage", () => {
     expect(screen.queryByRole("button", { name: "新建任务" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /更多操作/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "停止" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "启用任务" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "触发" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(立即备份|立即执行)$/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: "全选当前可见" })).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: /选择任务/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /批量操作/ })).not.toBeInTheDocument();
@@ -1699,7 +1740,7 @@ describe("TasksPage", () => {
     expect(retryTask).toHaveBeenCalledWith(101, expect.any(Function));
     expect((retryTask.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
 
-    await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: "触发" }));
+    await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
     expect(triggerTask).toHaveBeenCalledWith(102, expect.any(Function));
     expect((triggerTask.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
     expect(apiClientMock.requestTaskBatchTriggerCredentialGrant).not.toHaveBeenCalled();
@@ -1911,7 +1952,7 @@ describe("TasksPage", () => {
     const view = render(<MemoryRouter><TasksPage /></MemoryRouter>);
 
     await openTaskMoreMenu(user, "每日备份任务");
-    await user.click(await screen.findByRole("menuitem", { name: "暂停调度…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "暂停任务…" }));
     expect(screen.getByRole("radiogroup", { name: "暂停定时任务" })).toBeInTheDocument();
 
     authRef.current.role = "viewer";
@@ -2032,7 +2073,7 @@ describe("TasksPage", () => {
       </StrictMode>,
     );
 
-    await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: "触发" }));
+    await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
     expect(triggerTask).toHaveBeenCalledTimes(1);
     expect(triggerTask).toHaveBeenCalledWith(102, expect.any(Function));
     const triggerIsCurrent = triggerTask.mock.calls[0]?.[1] as () => boolean;
@@ -2248,7 +2289,7 @@ describe("TasksPage", () => {
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "42");
 
     // Triggering Task 201 only locks Task 201, leaving Task 202 enabled
-    const triggerButtons = screen.getAllByRole("button", { name: "触发" });
+    const triggerButtons = screen.getAllByRole("button", { name: /^(立即备份|立即执行)$/ });
     await user.click(triggerButtons[1]); // Task 201
     expect(triggerButtons[1]).toBeDisabled();
     expect(triggerButtons[0]).toBeEnabled();
@@ -2291,7 +2332,7 @@ describe("TasksPage", () => {
     await user.keyboard("{Escape}");
 
     await openTaskMoreMenu(user, "可浏览Rsync");
-    await user.click(await screen.findByRole("menuitem", { name: "暂停调度…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "暂停任务…" }));
     const pauseDialog = screen.getByRole("dialog");
     expect(within(pauseDialog).getByText(/2026-04-01 02:00:00/)).toBeInTheDocument();
     expect(within(pauseDialog).getByRole("button", { name: "跳过下次运行" })).toBeInTheDocument();
@@ -2410,7 +2451,7 @@ describe("TasksPage", () => {
     render(<MemoryRouter><TasksPage /></MemoryRouter>);
 
     // Synchronous double-click on single-task Trigger invokes triggerTask only once
-    const triggerButtons = screen.getAllByRole("button", { name: "触发" });
+    const triggerButtons = screen.getAllByRole("button", { name: /^(立即备份|立即执行)$/ });
     fireEvent.click(triggerButtons[0]); // Task 303
     fireEvent.click(triggerButtons[0]); // Task 303 same tick
     expect(triggerTask).toHaveBeenCalledTimes(1);
@@ -2723,7 +2764,8 @@ describe("TasksPage", () => {
     ] });
     const user = userEvent.setup();
     render(<MemoryRouter><TasksPage /></MemoryRouter>);
-    await user.click(screen.getByRole("button", { name: "触发" }));
+    await openTaskMoreMenu(user, "失败备份");
+    await user.click(await screen.findByRole("menuitem", { name: i18n.t("tasks.runCurrentConfiguration") }));
     expect(triggerTask).toHaveBeenCalledWith(301, expect.any(Function));
     expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "等待前置" })).toBeDisabled();
@@ -2941,8 +2983,8 @@ describe("TasksPage", () => {
       const { unmount } = render(<MemoryRouter><TasksPage /></MemoryRouter>);
 
       expect(screen.getByText("待设置")).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "触发" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "启用任务" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^(立即备份|立即执行)$/ })).not.toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: "为任务 组合任务 设置来源" }));
       expect(await screen.findByRole("dialog", { name: "设置来源：组合任务" })).toBeInTheDocument();
       unmount();
@@ -2952,8 +2994,8 @@ describe("TasksPage", () => {
       render(<MemoryRouter><TasksPage /></MemoryRouter>);
       expect(screen.getByText("待设置")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "为任务 组合任务 设置来源" })).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "触发" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "启用任务" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^(立即备份|立即执行)$/ })).not.toBeInTheDocument();
     });
 
     it.each([
@@ -2965,7 +3007,7 @@ describe("TasksPage", () => {
       render(<MemoryRouter><TasksPage /></MemoryRouter>);
       expect(screen.getByText("待设置")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "为任务 组合任务 设置来源" })).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "触发" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^(立即备份|立即执行)$/ })).not.toBeInTheDocument();
     });
 
     it("keeps Resume for an activated paused task and drops setup", () => {
@@ -2973,7 +3015,7 @@ describe("TasksPage", () => {
       render(<MemoryRouter><TasksPage /></MemoryRouter>);
       expect(screen.queryByText("待设置")).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "为任务 组合任务 设置来源" })).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "恢复" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "启用任务" })).toBeInTheDocument();
     });
 
     it("browses the latest committed point with the composed task context", async () => {
@@ -3049,9 +3091,9 @@ describe("TasksPage", () => {
 
       await user.click(screen.getByRole("button", { name: "查看 组合任务 (#301) 执行历史" }));
 
-      expect(screen.getByRole("link", { name: /文件工作区任务上下文|file workspace task context/i }))
+      expect(screen.getByRole("link", { name: /查看此任务的备份|view this task’s backups/i }))
         .toHaveAttribute("href", "/app/backups/data?taskId=301");
-      expect(screen.getByRole("link", { name: "从此备份恢复" }))
+      expect(screen.getByRole("link", { name: "选择恢复点" }))
         .toHaveAttribute("href", "/app/backups/recovery?taskId=301");
       expect(screen.getByText(/\.xirang-sources\.json/)).toBeInTheDocument();
       expect(screen.getByTestId("task-run-history")).toBeInTheDocument();

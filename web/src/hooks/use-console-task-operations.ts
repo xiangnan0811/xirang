@@ -4,7 +4,7 @@ import i18n from "@/i18n";
 import { assertSensitiveStepUpReady } from "@/lib/sensitive-step-up";
 import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import { apiClient } from "@/lib/api/client";
-import { formatTime, getAuthSessionGeneration, isAuthTransitionActive, isStepUpRequiredError } from "@/lib/api/core";
+import { ApiError, formatTime, getAuthSessionGeneration, isAuthTransitionActive, isStepUpRequiredError } from "@/lib/api/core";
 import { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 import { useApiAction } from "@/hooks/use-api-action";
 import { useStepUpAction } from "@/hooks/use-step-up-action";
@@ -54,10 +54,16 @@ function retainLoadedCompletion(previous: TaskRecord, updated: TaskRecord): Task
     ...(keepCompletion ? {
       lastFinishedAt: previous.lastFinishedAt,
       lastFinishedAtIso: previous.lastFinishedAtIso,
+      lastFinishedRunId: previous.lastFinishedRunId,
+      lastFinishedStatus: previous.lastFinishedStatus,
+      databaseRepair: updated.databaseRepair ?? previous.databaseRepair,
       lastDurationMs: previous.lastDurationMs,
       lastActivityMs: latestActivityMs(previous.lastActivityMs, updated.lastActivityMs),
     } : {}),
-    ...(keepActive ? { hasActiveRun: previous.hasActiveRun, activeProgress: previous.activeProgress } : {}),
+    ...(keepActive ? {
+      hasActiveRun: previous.hasActiveRun, activeProgress: previous.activeProgress, activeRunStatus: previous.activeRunStatus,
+      activeStartedAt: previous.activeStartedAt, activeStartedAtIso: previous.activeStartedAtIso,
+    } : {}),
   };
 }
 
@@ -344,9 +350,15 @@ export function useTaskOperations({
                     ...task,
                     hasActiveRun: latest.hasActiveRun,
                     activeProgress: latest.activeProgress,
+                    activeRunStatus: latest.activeRunStatus,
+                    activeStartedAt: latest.activeStartedAt,
+                    activeStartedAtIso: latest.activeStartedAtIso,
+                    databaseRepair: latest.databaseRepair,
                     ...(latest.lastFinishedAt !== undefined ? {
                       lastFinishedAt: latest.lastFinishedAt,
                       lastFinishedAtIso: latest.lastFinishedAtIso,
+                      lastFinishedRunId: latest.lastFinishedRunId,
+                      lastFinishedStatus: latest.lastFinishedStatus,
                       lastDurationMs: latest.lastDurationMs,
                       lastActivityMs: latestActivityMs(task.lastActivityMs, latest.lastActivityMs),
                     } : {}),
@@ -374,6 +386,10 @@ export function useTaskOperations({
           const node = nodes.find((item) => item.id === input.nodeId);
           if (input.nodeId !== task.nodeId) {
             next.lastFinishedAt = undefined;
+            next.lastFinishedAtIso = undefined;
+            next.lastFinishedRunId = undefined;
+            next.lastFinishedStatus = undefined;
+            next.databaseRepair = undefined;
             next.lastDurationMs = undefined;
           }
           next.nodeId = input.nodeId;
@@ -442,6 +458,21 @@ export function useTaskOperations({
     return true;
   }, [commitTasksUpdate, exec, markTasksMutated, sessionGuard, setAlerts]);
 
+  // A lost POST response cannot prove whether a run was reserved. Reconcile
+  // the task, but never infer a run ID from a concurrently updated task.
+  const reconcileWrite = useCallback(async (t: string, id: number, current: () => boolean) => {
+    if (!current()) return null;
+    markTasksMutated();
+    const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
+    const readStart = ++state.clock;
+    state.appliedTaskPoint.set(id, readStart);
+    const latest = await apiClient.getTask(t, id).catch(() => null);
+    if (!current()) return null;
+    if (latest) return applyAuthoritativeTaskRead(id, latest, readStart);
+    void refreshTasks?.({ force: true });
+    return null;
+  }, [applyAuthoritativeTaskRead, causalOrderRef, markTasksMutated, refreshTasks]);
+
   // One manual-trigger workflow. Retry (failed task, alert) is protected first: the Task-ID grant,
   // then the default-mode trigger. The Tasks-page Trigger is an ordinary backup with the session
   // alone; only a real protected challenge continues, once, with a fresh unpersisted proof, the
@@ -458,7 +489,18 @@ export function useTaskOperations({
       && sessionCurrent()
       && getAuthSessionGeneration() === sessionGeneration;
     let prerequisite = false;
+    let admittedRunId: number | undefined;
     const result = await exec(i18n.t("tasks.actions.triggerTask"), async (t) => {
+      const submit = async (protectedRoute: boolean, proof?: string) => {
+        try {
+          const receipt = protectedRoute ? await apiClient.triggerTask(t, taskID, proof) : await apiClient.triggerTaskBackup(t, taskID);
+          admittedRunId = receipt?.runId;
+        } catch (error) {
+          if (isStepUpRequiredError(error) || (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408)) throw error;
+          await reconcileWrite(t, taskID, producerCurrent);
+          throw new Error(i18n.t("tasks.unconfirmedRun"), { cause: error });
+        }
+      };
       // A failure after the attempt went stale belongs to no current view.
       const admitProtected = async (proof?: string) => {
         try {
@@ -467,7 +509,7 @@ export function useTaskOperations({
             reason: i18n.t("tasks.manualTriggerGrantReason", { id: taskID }),
             requestedTtlSeconds: 600,
           }, proof);
-          if (producerCurrent()) await apiClient.triggerTask(t, taskID, proof);
+          if (producerCurrent()) await submit(true, proof);
         } catch (error) {
           if (producerCurrent()) throw error;
         }
@@ -479,7 +521,7 @@ export function useTaskOperations({
         });
       } else {
         try {
-          await apiClient.triggerTaskBackup(t, taskID);
+          await submit(false);
         } catch (error) {
           if (!producerCurrent()) return null;
           // Only a real HTTP 403 refusal sends this Trigger to the protected route;
@@ -512,19 +554,20 @@ export function useTaskOperations({
     // Reported after the attempt settles, so no shared warning is written for a missing enrollment.
     if (prerequisite) throw new StepUpPrerequisiteError();
     const readback = result?.ok ? result.data : null;
-    if (readback?.latest) {
-      applyAuthoritativeTaskRead(taskID, readback.latest, readback.readStart);
-      return;
+    if (token) {
+      if (readback?.latest) applyAuthoritativeTaskRead(taskID, readback.latest, readback.readStart);
+      else void refreshTasks?.({ force: true });
+      return admittedRunId;
     }
-    if (readback && (causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current).appliedTaskPoint.get(taskID) !== readback.readStart) return;
-    if (!readback) markTasksMutated();
+    // In demo mode no server task exists to read back.
+    markTasksMutated();
     commitTasksUpdate(taskID, (prev) =>
       prev.map((task) =>
         task.id === taskID
           ? {
               ...task,
               status: "running",
-              progress: 12,
+              progress: 0,
               errorCode: undefined,
               lastError: undefined,
               startedAt: formatTime(new Date().toISOString())
@@ -533,7 +576,7 @@ export function useTaskOperations({
       ),
       !readback,
     );
-  }, [applyAuthoritativeTaskRead, causalOrderRef, clearStepUpProof, commitTasksUpdate, ensureStepUpProof, exec, markTasksMutated, sessionGuard, token, totpEnabled, withStepUp]);
+  }, [applyAuthoritativeTaskRead, causalOrderRef, clearStepUpProof, commitTasksUpdate, ensureStepUpProof, exec, markTasksMutated, reconcileWrite, refreshTasks, sessionGuard, token, totpEnabled, withStepUp]);
 
   const triggerTask = useCallback(
     (taskID: number, isCurrent?: () => boolean) => runTrigger(taskID, isCurrent, false),
@@ -576,7 +619,7 @@ export function useTaskOperations({
 
   const retryTask = useCallback(async (taskID: number, isCurrent?: () => boolean) => {
     const sessionCurrent = sessionGuard();
-    await runTrigger(taskID, isCurrent, true);
+    const runId = await runTrigger(taskID, isCurrent, true);
     if (!sessionCurrent() || !token || !attemptIsCurrent(isCurrent)) {
       return;
     }
@@ -587,6 +630,7 @@ export function useTaskOperations({
     } catch {
       // Keep last known open/acked alerts. Retry must not invent resolved.
     }
+    if (sessionCurrent() && attemptIsCurrent(isCurrent)) return runId;
   }, [runTrigger, sessionGuard, setAlerts, token]);
 
   const pauseTask = useCallback(async (taskID: number, cancelRunning?: boolean) => {
@@ -639,7 +683,15 @@ export function useTaskOperations({
     const sessionCurrent = sessionGuard();
     if (!sessionCurrent()) return;
     const result = await exec(i18n.t("tasks.actions.resumeTask"), async (t) => {
-      await apiClient.resumeTask(t, taskID);
+      try {
+        await apiClient.resumeTask(t, taskID);
+      } catch (error) {
+        // Enabling can commit before synchronizing the scheduler fails.
+        const latest = await reconcileWrite(t, taskID, sessionCurrent);
+        if (latest?.enabled) throw new Error(i18n.t(latest.cronSpec ? "tasks.enableScheduleUnknown" : "tasks.enabledAfterError"), { cause: error });
+        if (!latest) throw new Error(i18n.t("tasks.enableUnconfirmed"), { cause: error });
+        throw error;
+      }
       if (!sessionCurrent()) return null;
       markTasksMutated();
       const state = causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current;
@@ -652,9 +704,12 @@ export function useTaskOperations({
     const readback = result?.ok ? result.data : null;
     if (readback?.latest) {
       applyAuthoritativeTaskRead(taskID, readback.latest, readback.readStart);
+      if (!readback.latest.enabled) throw new Error(i18n.t("tasks.enableUnconfirmed"));
+    } else if (token) {
+      void refreshTasks?.({ force: true });
+      throw new Error(i18n.t("tasks.enableUnconfirmed"));
     } else {
-      if (readback && (causalOrderRef ? causalOrderRef.current : defaultCausalOrderRef.current).appliedTaskPoint.get(taskID) !== readback.readStart) return;
-      if (!readback) markTasksMutated();
+      markTasksMutated();
       commitTasksUpdate(taskID, (prev) =>
         prev.map((task) =>
           task.id === taskID
@@ -664,7 +719,7 @@ export function useTaskOperations({
         !readback,
       );
     }
-  }, [applyAuthoritativeTaskRead, causalOrderRef, commitTasksUpdate, exec, markTasksMutated, sessionGuard]);
+  }, [applyAuthoritativeTaskRead, causalOrderRef, commitTasksUpdate, exec, markTasksMutated, reconcileWrite, refreshTasks, sessionGuard, token]);
 
   const skipNextTask = useCallback(async (taskID: number) => {
     const sessionCurrent = sessionGuard();

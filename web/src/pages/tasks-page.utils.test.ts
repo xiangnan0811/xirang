@@ -2,10 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { TaskRecord } from "@/types/domain";
 import { getTaskStatusMeta } from "@/lib/status";
 import {
+  computeTaskStats,
   distinctVerifyStatus,
   getVisibleChainTasks,
+  hasCurrentTaskError,
+  matchesTaskStatusFilter,
   orderTasksWithDependencyChains,
+  sortTasks,
   taskExecutorLabelKey,
+  type TaskStatusFilter,
 } from "./tasks-page.utils";
 
 function task(id: number, dependsOnTaskId?: number): TaskRecord {
@@ -35,6 +40,58 @@ describe("task inventory utilities", () => {
     expect(distinctVerifyStatus({ status: "success", verifyStatus: "passed" })).toBe("passed");
     expect(distinctVerifyStatus({ status: "success", verifyStatus: "none" })).toBeNull();
     expect(distinctVerifyStatus({ status: "warning", verifyStatus: "warning" })).toBeNull();
+  });
+
+  it("drops a verification result that checked the target a repair replaced", () => {
+    const databaseRepair = { state: "ready" as const, lastFinishedRelation: "before_repair" as const };
+    expect(distinctVerifyStatus({ status: "success", verifyStatus: "passed", databaseRepair })).toBeNull();
+    expect(distinctVerifyStatus({
+      status: "success", verifyStatus: "passed", databaseRepair: { ...databaseRepair, lastFinishedRelation: "after_repair" },
+    })).toBe("passed");
+  });
+
+  it("counts, filters and sorts a pre-repair failure as history and keeps every other failure current", () => {
+    const failed = (id: number, overrides: Partial<TaskRecord>): TaskRecord => ({ ...task(id), status: "failed", ...overrides });
+    const ready = (lastFinishedRelation: "before_repair" | "after_repair" | "unknown") => ({ state: "ready" as const, lastFinishedRelation });
+    const tasks = [
+      failed(1, { databaseRepair: ready("before_repair") }),
+      failed(2, { databaseRepair: ready("before_repair"), enabled: false }),
+      failed(3, { databaseRepair: ready("after_repair") }),
+      failed(4, { databaseRepair: ready("unknown") }),
+      { ...task(5), status: "success" as const, enabled: false, databaseRepair: { state: "connecting" as const, lastFinishedRelation: "unknown" as const } },
+    ];
+    const ids = (filter: TaskStatusFilter) =>
+      tasks.filter((item) => matchesTaskStatusFilter(item, filter)).map((item) => item.id);
+
+    expect(computeTaskStats(tasks)).toEqual({ pending: 1, running: 0, success: 0, attention: 3, paused: 2 });
+    expect(ids("attention")).toEqual([3, 4, 5]);
+    expect(ids("failed")).toEqual([3, 4]);
+    expect(ids("pending")).toEqual([1]);
+    expect(ids("paused")).toEqual([2, 5]);
+    expect(sortTasks(tasks, "attention_recent").map((item) => item.id)).toEqual([5, 4, 3, 2, 1]);
+  });
+
+  it.each<[NonNullable<TaskRecord["activeRunStatus"]>, TaskStatusFilter[]]>([
+    ["pending", ["all", "active"]],
+    ["running", ["all", "active", "running"]],
+    ["retrying", ["all", "active", "retrying"]],
+  ])("counts and filters a %s run instead of the failure the task still records", (activeRunStatus, expected) => {
+    const active: TaskRecord = {
+      ...task(1), status: "failed", lastError: "old", hasActiveRun: true, activeRunStatus,
+      databaseRepair: { state: "ready", lastFinishedRelation: "unknown" },
+    };
+    const filters: TaskStatusFilter[] = ["all", "attention", "active", "paused", "pending", "running", "retrying", "failed", "success"];
+    expect(computeTaskStats([active])).toEqual({ pending: 0, running: 1, success: 0, attention: 0, paused: 0 });
+    expect(filters.filter((filter) => matchesTaskStatusFilter(active, filter))).toEqual(expected);
+    expect(hasCurrentTaskError(active)).toBe(false);
+    // A current failure stays ahead of it, and the recorded one returns if the run ends without replacing it.
+    expect(sortTasks([active, { ...task(2), status: "failed" }], "attention_recent").map((item) => item.id)).toEqual([2, 1]);
+    expect(computeTaskStats([{ ...active, hasActiveRun: false, activeRunStatus: undefined }])).toMatchObject({ running: 0, attention: 1 });
+  });
+
+  it("treats a disabled policy as paused only when the server says so", () => {
+    const tasks = [{ ...task(1), policyEnabled: false }, { ...task(2), policyEnabled: undefined }];
+    expect(computeTaskStats(tasks)).toMatchObject({ pending: 1, paused: 1 });
   });
 
   it("labels skipped and unknown executors explicitly", () => {

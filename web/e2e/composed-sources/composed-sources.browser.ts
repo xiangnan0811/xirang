@@ -236,13 +236,13 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
     expect(backend.requests.some((entry) => entry.pathname.endsWith("/resume"))).toBe(false);
     expect((await checkHorizontalOverflow(page)).isOverflow).toBe(false);
 
-    await setup.getByRole("button", { name: "Resume" }).click();
+    await setup.getByRole("button", { name: "Enable task" }).click();
     await expect(setup).toBeHidden();
 
     // Activated and resumed: setup guidance is gone and the ordinary primary action returns.
     await expect(page.getByText("Setup required")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Set up sources for task app-composed" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Trigger", exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "Back up now", exact: true }).first()).toBeVisible();
 
     // A committed managed point is browsable from the task menu with its own task and point context.
     backend.task = {
@@ -302,8 +302,8 @@ test("composed sources: unavailable activation keeps the saved task paused and r
   await page.goto("/app/tasks");
   // Reentry from the inventory DTO: an unbound task is guided to setup, never to resume or trigger.
   await expect(page.getByText("Setup required").first()).toBeVisible();
-  await expect(page.getByRole("button", { name: "Resume", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Trigger", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Enable task", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Back up now", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Set up sources for task app-composed" }).first().click();
   const setup = page.getByRole("dialog", { name: "Set up sources: app-composed" });
   await setup.getByRole("button", { name: "Check sources" }).click();

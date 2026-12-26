@@ -236,8 +236,11 @@ func TestLoadBackfillEventsAllowsViewerToSeeExistingTaskLogs(t *testing.T) {
 
 func TestLoadBackfillEventsAppliesTaskAccessChecker(t *testing.T) {
 	db := openHubTestDB(t)
-	if err := db.AutoMigrate(&model.Task{}, &model.TaskLog{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.TaskLog{}, &model.TaskRun{}, &model.RestoreDrillEvidence{}, &model.NodeOwner{}); err != nil {
 		t.Fatalf("初始化任务/任务日志表失败: %v", err)
+	}
+	if err := db.Create(&model.NodeOwner{NodeID: 1, UserID: 77}).Error; err != nil {
+		t.Fatal(err)
 	}
 
 	task1 := model.Task{Name: "task-1", NodeID: 1, ExecutorType: "rsync", Status: "success"}
@@ -260,7 +263,7 @@ func TestLoadBackfillEventsAppliesTaskAccessChecker(t *testing.T) {
 
 	hub := NewHub(db, nil, false)
 	events, err := hub.loadBackfillEvents(0, nil, AccessScope{
-		Role: "operator",
+		Role: "operator", UserID: 77,
 		AllowedNodeIDs: map[uint]struct{}{
 			task1.NodeID: {},
 		},
@@ -294,8 +297,11 @@ func TestHubCheckOriginRejectsEmptyOriginByDefault(t *testing.T) {
 
 func TestLoadBackfillEventsFiltersOperatorScope(t *testing.T) {
 	db := openHubTestDB(t)
-	if err := db.AutoMigrate(&model.Task{}, &model.TaskLog{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.TaskLog{}, &model.TaskRun{}, &model.RestoreDrillEvidence{}, &model.NodeOwner{}); err != nil {
 		t.Fatalf("初始化任务/任务日志表失败: %v", err)
+	}
+	if err := db.Create(&model.NodeOwner{NodeID: 1, UserID: 77}).Error; err != nil {
+		t.Fatal(err)
 	}
 
 	task1 := model.Task{Name: "task-1", NodeID: 1, ExecutorType: "rsync", Status: "running"}
@@ -315,7 +321,7 @@ func TestLoadBackfillEventsFiltersOperatorScope(t *testing.T) {
 
 	hub := NewHub(db, nil, false)
 	events, err := hub.loadBackfillEvents(0, nil, AccessScope{
-		Role: "operator",
+		Role: "operator", UserID: 77,
 		AllowedNodeIDs: map[uint]struct{}{
 			1: {},
 		},

@@ -74,7 +74,7 @@ describe("taskRunsApi", () => {
     });
   });
 
-  it("degrades unknown status to pending and unknown trigger_type to manual", async () => {
+  it("degrades unknown status to pending and never presents an unknown trigger as manual", async () => {
     fetchMock.mockResolvedValueOnce(
       createMockResponse(200, JSON.stringify({
         code: 200,
@@ -95,8 +95,34 @@ describe("taskRunsApi", () => {
 
     const run = await api.getTaskRun("token", 9);
     expect(run.status).toBe("pending");
-    expect(run.triggerType).toBe("manual");
+    expect(run.triggerType).toBe("unknown");
+    expect(run).not.toHaveProperty("durationMs");
     expect(run.composedRecoveryPointId).toBe("a".repeat(32));
+  });
+
+  it.each([
+    ["a finished 0 ms run", "2026-06-01T00:00:00Z", 0, 0],
+    ["a finished run", "2026-06-01T00:00:15Z", 15_000, 15_000],
+    ["an unfinished run stored as 0", null, 0, undefined],
+    ["an invalid finish time", "not-a-time", 5, undefined],
+    ["a missing duration", "2026-06-01T00:00:00Z", undefined, undefined],
+    ["a null duration", "2026-06-01T00:00:00Z", null, undefined],
+    ["a negative duration", "2026-06-01T00:00:00Z", -1, undefined],
+  ])("maps the duration of %s", async (_name, finishedAt, durationMs, expected) => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 200,
+      message: "ok",
+      data: {
+        id: 9, task_id: 7, trigger_type: "auto", status: "failed", finished_at: finishedAt, duration_ms: durationMs,
+        verify_status: "none", throughput_mbps: 0, created_at: "2026-06-01T00:00:00Z",
+      },
+    })));
+    const run = await api.getTaskRun("token", 9);
+    expect(run.durationMs).toBe(expected);
+    expect(run.triggerType).toBe("auto");
+    expect(run.createdAtIso).toBe("2026-06-01T00:00:00Z");
+    expect(run.finishedAtIso).toBe(finishedAt === "not-a-time" ? undefined : finishedAt ?? undefined);
+    expect(run.startedAtIso).toBeUndefined();
   });
 
   it("maps a legacy reason only for runs without a recorded diagnostic", async () => {

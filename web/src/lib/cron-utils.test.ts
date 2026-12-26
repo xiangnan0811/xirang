@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getLanguage, setLanguage, type SupportedLanguage } from "@/i18n";
-import { buildCronExpression, cronTimezoneNoteKey, cronToNatural, nextRunPreview, parseCronBuilderState } from "./cron-utils";
+import { buildCronExpression, cronTimezoneNoteKey, cronToNatural, describeCron, nextRunPreview, parseCronBuilderState } from "./cron-utils";
 
 const fallback = (cron: string) => `By expression ${cron}`;
 
@@ -71,6 +71,7 @@ describe("cronToNatural", () => {
     "0 2 * *",
   ])("shows the raw expression for undetermined pattern %s", (cron) => {
     expect(cronToNatural(cron)).toBe(fallback(cron));
+    expect(describeCron(cron)).toBeNull();
   });
 
   it.each([undefined, null, "", "   "])("returns the not-configured label for %j", (cron) => {
@@ -119,10 +120,10 @@ describe("parseCronBuilderState", () => {
 
 describe("cronTimezoneNoteKey", () => {
   it.each([
-    ["0 2 * * *", "cron.taskTimezoneUTC"],
-    ["@daily", "cron.taskTimezoneUTC"],
-    ["CRON_TZ=Asia/Shanghai 0 2 * * *", "cron.taskTimezoneExplicit"],
-    ["  TZ=UTC 0 2 * * *", "cron.taskTimezoneExplicit"],
+    ["0 2 * * *", "tasks.scheduleTimezoneUtc"],
+    ["@daily", "tasks.scheduleTimezoneUtc"],
+    ["CRON_TZ=Asia/Shanghai 0 2 * * *", "tasks.scheduleTimezoneExplicit"],
+    ["  TZ=UTC 0 2 * * *", "tasks.scheduleTimezoneExplicit"],
   ])("selects the timezone note for %s", (cron, expected) => {
     expect(cronTimezoneNoteKey(cron)).toBe(expected);
   });

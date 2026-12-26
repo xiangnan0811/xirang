@@ -648,6 +648,21 @@ test("empty operator Files entry offers only the overview", async ({ page }) => 
   await expect(page.getByRole("link", { name: "前往任务" })).toHaveCount(0);
   await expect(page.getByRole("link", { name: "查看备份资产就绪状态" })).toHaveCount(0);
   await expect(page.locator('a[href="/app/backups/overview#backup-assets-ga"]')).toHaveCount(0);
+
+  const missing = "f".repeat(32);
+  await page.route(`**/backup-file-sources/recovery-points/${missing}/source`, (route) => route.fulfill(envelope(null, 404)));
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(`/app/backups/data?taskId=71&recoveryPointId=${missing}`);
+    const choose = page.getByRole("button", { name: "选择其他版本" });
+    await expect(choose).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`recoveryPointId=${missing}`));
+    await expect(page.getByRole("list", { name: "文件列表" })).toHaveCount(0);
+    await choose.press("Enter");
+    await expect(page).not.toHaveURL(/recoveryPointId=/);
+    await page.goBack();
+    await expect(choose).toBeVisible();
+  }
 });
 
 test("live FeatureLive can browse, search, and preview fixtures at a usable height", async ({ page }) => {

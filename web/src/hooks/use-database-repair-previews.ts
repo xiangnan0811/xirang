@@ -17,7 +17,10 @@ export function databaseRepairTargets(tasks: readonly TaskRecord[]): DatabaseRep
     .filter((task) => task.executorType === "rsync" && typeof task.policyId === "number" && task.archived !== true)
     .map((task) => ({
       taskId: task.id,
-      version: [task.revision, task.status, task.enabled, task.lastFinishedAtIso].join("/"),
+      version: [
+        task.revision, task.status, task.enabled, task.lastFinishedAtIso, task.lastFinishedRunId,
+        task.databaseRepair?.state, task.databaseRepair?.readyAt,
+      ].join("/"),
     }));
 }
 
@@ -28,25 +31,23 @@ export function databaseRepairTargets(tasks: readonly TaskRecord[]): DatabaseRep
 export function useDatabaseRepairPreviews(token: string | null, targets: readonly DatabaseRepairTarget[]) {
   const [results, setResults] = useState<ReadonlyMap<string, DatabaseRepairPreview | "error">>(() => new Map());
   const [reloadNonce, setReloadNonce] = useState(0);
+  const requestedReload = useRef(0);
   const settledRef = useRef(new Set<string>());
   // Polling recreates equal targets, so requests follow their serialized value.
   const requestKey = token && targets.length > 0
-    ? JSON.stringify(targets.map(({ taskId, version }) => [taskId, `${token}/${taskId}/${version}`]))
+    ? JSON.stringify(targets.map(({ taskId, version }) => [taskId, `${taskId}/${token}/${version}`]))
     : "";
   const requests = useMemo(
     () => (requestKey === "" ? [] : (JSON.parse(requestKey) as [taskId: number, key: string][])),
     [requestKey],
   );
-  // A repair can finish after polling has replaced the requests it started from.
-  const requestsRef = useRef(requests);
 
   useEffect(() => {
-    requestsRef.current = requests;
-    if (!token) return;
+    if (!token || requestedReload.current !== reloadNonce) return;
     const controller = new AbortController();
     const settled = settledRef.current;
     const settle = (key: string, result: DatabaseRepairPreview | "error") => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || requestedReload.current !== reloadNonce) return;
       // A failed lookup stays retryable the next time the targets change.
       if (result !== "error") settled.add(key);
       setResults((current) => new Map(current).set(key, result));
@@ -68,17 +69,19 @@ export function useDatabaseRepairPreviews(token: string | null, targets: readonl
   }, [requests, results]);
 
   /**
-   * Applies a preview returned by the repair dialog without waiting for the next request. A repair changes
-   * every task of its policy, so the related tasks are asked again; their last answer stays until then.
+   * Reads these tasks again after something may have changed them. Their last answer stays until the new one
+   * arrives; requests already on their way are dropped, so only a read that starts now can replace it.
    */
-  const applyPreview = useCallback((preview: DatabaseRepairPreview, relatedTaskIds: readonly number[] = []) => {
-    const request = requestsRef.current.find(([taskId]) => taskId === preview.taskId);
-    if (request) setResults((current) => new Map(current).set(request[1], preview));
-    const related = requestsRef.current.filter(([taskId]) => taskId !== preview.taskId && relatedTaskIds.includes(taskId));
-    if (related.length === 0) return;
-    for (const [, key] of related) settledRef.current.delete(key);
-    setReloadNonce((nonce) => nonce + 1);
+  const refreshPreviews = useCallback((taskIds: readonly number[]) => {
+    const settled = settledRef.current;
+    for (const key of settled) {
+      if (taskIds.some((taskId) => key.startsWith(`${taskId}/`))) settled.delete(key);
+    }
+    // A pending GET can settle before React runs the previous effect's cleanup.
+    // Invalidate it in this turn, before it can mark a removed key settled again.
+    requestedReload.current += 1;
+    setReloadNonce(requestedReload.current);
   }, []);
 
-  return { previews, applyPreview };
+  return { previews, refreshPreviews };
 }

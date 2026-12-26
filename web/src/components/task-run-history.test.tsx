@@ -17,6 +17,29 @@ function run(id: number): TaskRunRecord {
 }
 
 describe("task run history", () => {
+  it("separates a finished 0 ms run, an unfinished run and one canceled before it started", async () => {
+    getTaskRuns.mockReset();
+    getTaskRuns.mockResolvedValueOnce({
+      items: [
+        { ...run(3), status: "running", triggerType: "auto", durationMs: undefined },
+        { ...run(2), status: "canceled", startedAt: "-", finishedAt: "2026-02-24 10:00:00", createdAt: "2026-02-24 09:59:00", lastError: "任务已取消" },
+        { ...run(1), status: "failed", finishedAt: "2026-02-24 10:00:00", lastError: "/private/path exploded" },
+      ],
+      total: 3,
+    });
+    render(<TaskRunHistory taskId={7} token="token" />);
+    const row = async (id: number) => (await screen.findByText(`#${id}`)).closest("button")!;
+
+    expect(await row(3)).toHaveTextContent("耗时：—");
+    expect(await row(3)).toHaveTextContent("自动化");
+    expect(await row(2)).toHaveTextContent("创建：2026-02-24 09:59:00");
+    expect(await row(2)).toHaveTextContent("耗时：0ms");
+    expect(await row(2)).toHaveTextContent("执行前已取消");
+    expect(await row(1)).toHaveTextContent("耗时：0ms");
+    expect(await row(1)).toHaveTextContent("具体原因见执行日志");
+    expect(await row(1)).not.toHaveTextContent("/private/path");
+  });
+
   it("keeps pagination focus while fetching and returns focus to the selected run", async () => {
     let resolvePage!: (result: { items: TaskRunRecord[]; total: number }) => void;
     getTaskRuns.mockReset();

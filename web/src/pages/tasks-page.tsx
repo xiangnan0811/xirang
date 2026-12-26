@@ -48,7 +48,7 @@ import {
   canManageTaskRcloneVersioning,
   canManageTaskRsyncVersioning,
   canSetupComposedSources,
-  databaseRepairBlocksRun,
+  taskRunBlock,
 } from "@/pages/tasks-page.actions-menu.utils";
 import {
   computeTaskStats,
@@ -409,7 +409,7 @@ export function TasksPage() {
     [visiblePagedTasks],
   );
   // A batch can include selected tasks of other pages, so those are asked about too.
-  const { previews: databaseRepairs, applyPreview: applyDatabaseRepair } = useDatabaseRepairPreviews(
+  const { previews: databaseRepairs, refreshPreviews } = useDatabaseRepairPreviews(
     authToken,
     databaseRepairTargets(tasks.filter((task) =>
       (visiblePagedIdSet.has(task.id) || selectedTaskSet.has(task.id))
@@ -638,6 +638,38 @@ export function TasksPage() {
     }) !== "ready";
   };
 
+  const afterRepair = async (taskId: number, operation: "resume" | "trigger") => {
+    const generation = identityGenerationRef.current;
+    const session = getAuthSessionGeneration();
+    const current = () => writeStillCurrent(generation, session) && triggerStillCurrent(generation, session);
+    if (!current() || inFlightTaskIdsRef.current.has(taskId)) throw new Error(t("tasks.actionChanged"));
+    inFlightTaskIdsRef.current.add(taskId);
+    setTaskPending(taskId, operation);
+    try {
+      const id = operation === "resume" ? await resumeTask(taskId) : await triggerTask(taskId, current);
+      if (!current()) throw new Error(t("tasks.actionChanged"));
+      return typeof id === "number" ? id : undefined;
+    } finally {
+      if (identityGenerationRef.current === generation) inFlightTaskIdsRef.current.delete(taskId);
+      if (current()) clearTaskPending(taskId);
+    }
+  };
+
+  const showTriggerError = (taskId: number, error: unknown) => {
+    const task = tasks.find((row) => row.id === taskId);
+    toast.error(getErrorMessage(error), task ? {
+      action: { label: t("tasks.runRecords"), onClick: () => handleViewHistory(task) },
+    } : undefined);
+  };
+
+  const showSubmission = (id: number, runId: number | void, retry = false) => {
+    if (!authToken) toast.success(t(retry ? "tasks.retrySuccess" : "tasks.triggerSuccess", { id }));
+    else if (typeof runId === "number") toast.success(t("tasks.admittedRun", { id, runId }), {
+      action: { label: t("tasks.viewAdmittedRun"), onClick: () => navigate(`/app/logs?task=${id}&run=${runId}`) },
+    });
+    else toast.warning(t("tasks.unconfirmedRun"));
+  };
+
   const handleTrigger = async (taskId: number) => {
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
@@ -646,9 +678,9 @@ export function TasksPage() {
     inFlightTaskIdsRef.current.add(taskId);
     setTaskPending(taskId, "trigger");
     try {
-      await triggerTask(taskId, isCurrent);
+      const runId = await triggerTask(taskId, isCurrent);
       if (!isCurrent()) return;
-      toast.success(t("tasks.triggerSuccess", { id: taskId }));
+      showSubmission(taskId, runId);
     } catch (error) {
       if (!isCurrent()) return;
       if (error instanceof StepUpPrerequisiteError) {
@@ -660,7 +692,7 @@ export function TasksPage() {
         });
         return;
       }
-      toast.error(getErrorMessage(error));
+      showTriggerError(taskId, error);
     } finally {
       if (identityGenerationRef.current === generation) {
         inFlightTaskIdsRef.current.delete(taskId);
@@ -703,12 +735,12 @@ export function TasksPage() {
     inFlightTaskIdsRef.current.add(taskId);
     setTaskPending(taskId, "retry");
     try {
-      await retryTask(taskId, isCurrent);
+      const runId = await retryTask(taskId, isCurrent);
       if (!isCurrent()) return;
-      toast.success(t("tasks.retrySuccess", { id: taskId }));
+      showSubmission(taskId, runId, true);
     } catch (error) {
       if (!isCurrent()) return;
-      toast.error(getErrorMessage(error));
+      showTriggerError(taskId, error);
     } finally {
       if (identityGenerationRef.current === generation) {
         inFlightTaskIdsRef.current.delete(taskId);
@@ -847,6 +879,22 @@ export function TasksPage() {
   };
 
 
+  // The confirmation and step-up dialogs outlive the render that opened them.
+  const batchScope = useRef({ tasks, selectedTaskSet, databaseRepairs, policies, currentNodeIds });
+  useLayoutEffect(() => {
+    batchScope.current = { tasks, selectedTaskSet, databaseRepairs, policies, currentNodeIds };
+  });
+
+  function batchExclusion(id: number) {
+    const scope = batchScope.current;
+    const task = scope.tasks.find((candidate) => candidate.id === id);
+    if (!scope.selectedTaskSet.has(id) || !task || task.archived || !scope.currentNodeIds.has(task.nodeId)) return "unavailable";
+    const block = taskRunBlock(task, scope.databaseRepairs.get(id));
+    if (block === "paused" || block === "repair") return block;
+    if (block === "policy_disabled" || (task.source === "policy" && scope.policies.some((policy) => policy.id === task.policyId && policy.enabled === false))) return "disabledPolicy";
+    return block ? "unavailable" : undefined;
+  }
+
   const handleBatchTrigger = async () => {
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
@@ -857,11 +905,16 @@ export function TasksPage() {
       toast.error(t("tasks.selectAtLeastOne"));
       return;
     }
-    // The server refuses these until their backup target is fixed, so they are left out by name.
-    const blockedIds = selectedTaskIds.filter((id) => databaseRepairBlocksRun(databaseRepairs.get(id)));
-    const candidateIds = selectedTaskIds.filter((id) => !inFlightTaskIdsRef.current.has(id) && !blockedIds.includes(id));
+    const exclusions = new Map<number, string>();
+    for (const id of selectedTaskIds) {
+      const reason = inFlightTaskIdsRef.current.has(id) ? "busy" : batchExclusion(id);
+      if (reason) exclusions.set(id, reason);
+    }
+    const candidateIds = selectedTaskIds.filter((id) => !exclusions.has(id));
     if (candidateIds.length === 0) {
-      toast.error(t(blockedIds.length > 0 ? "databaseRepair.batchAllBlocked" : "tasks.batchTriggerAllInFlight"));
+      const reasons = new Set(exclusions.values());
+      toast.error(t(reasons.size === 1 && reasons.has("repair") ? "databaseRepair.batchAllBlocked"
+        : reasons.size === 1 && reasons.has("busy") ? "tasks.batchTriggerAllInFlight" : "tasks.noEligibleTasks"));
       return;
     }
     if (protectedTaskBlocked()) return;
@@ -874,9 +927,36 @@ export function TasksPage() {
       return task ? `${task.name || task.policyName} (#${id})` : `#${id}`;
     }).join("、") + (ids.length > 5 ? t("tasks.batchTriggerMoreNames", { count: ids.length - 5 }) : "");
     const namesSummary = summarizeNames(candidateIds);
-    const blockedNote = blockedIds.length > 0
-      ? t("databaseRepair.batchSkipped", { names: summarizeNames(blockedIds) })
-      : "";
+    const blockedNote = [...new Set(exclusions.values())].map((reason) => {
+      const ids = selectedTaskIds.filter((id) => exclusions.get(id) === reason);
+      const names = summarizeNames(ids);
+      return reason === "repair" ? t("databaseRepair.batchSkipped", { names }) : t(`tasks.batchSkip.${reason}`, { names });
+    }).join("\n");
+    const unchanged = () => candidateIds.every((id) => {
+      const previous = taskById.get(id);
+      const current = batchScope.current.tasks.find((task) => task.id === id);
+      return current && previous && previous.nodeId === current.nodeId && previous.revision === current.revision
+        && previous.policyId === current.policyId && !batchExclusion(id);
+    });
+    // A grant can take long enough for a different operator to edit the tasks.
+    // Do not silently shrink or expand a selection after confirmation.
+    const validateConfirmedTasks = async () => {
+      if (!unchanged()) throw new Error(t("tasks.actionChanged"));
+      const inventory = await apiClient.getTasks(capturedToken);
+      if (!batchStillCurrent()) return false;
+      const byId = new Map(inventory.map((task) => [task.id, task]));
+      if (!unchanged() || candidateIds.some((id) => {
+        const previous = taskById.get(id);
+        const current = byId.get(id);
+        return !previous || !current || previous.revision !== current.revision || previous.nodeId !== current.nodeId
+          || previous.policyId !== current.policyId || previous.databaseRepair?.state !== current.databaseRepair?.state
+          || taskRunBlock(current) !== null;
+      })) {
+        void refreshTasks();
+        throw new Error(t("tasks.actionChanged"));
+      }
+      return true;
+    };
     const hiddenNote = hiddenSelectedCount > 0
       ? t("tasks.batchTriggerHiddenWarning", { count: hiddenSelectedCount })
       : "";
@@ -888,11 +968,11 @@ export function TasksPage() {
     });
     if (!ok || !batchStillCurrent()) return;
 
-    const taskIds = candidateIds.filter((id) => !inFlightTaskIdsRef.current.has(id));
-    if (taskIds.length === 0) {
-      toast.error(t("tasks.batchTriggerAllInFlight"));
+    if (!unchanged() || candidateIds.some((id) => inFlightTaskIdsRef.current.has(id))) {
+      toast.error(t("tasks.actionChanged"));
       return;
     }
+    const taskIds = candidateIds;
 
     for (const id of taskIds) {
       inFlightTaskIdsRef.current.add(id);
@@ -909,12 +989,14 @@ export function TasksPage() {
       const result = await withStepUp(async (proof) => {
         if (!batchStillCurrent()) return null;
         try {
+          if (!await validateConfirmedTasks()) return null;
           await apiClient.requestTaskBatchTriggerCredentialGrant(capturedToken, {
             taskIds,
             reason: t("tasks.batchTriggerGrantReason", { count: taskIds.length }),
             requestedTtlSeconds: 600,
           }, proof);
           if (!batchStillCurrent()) return null;
+          if (!await validateConfirmedTasks()) return null;
           return await taskBatchTriggerApi.batchTriggerTasks(capturedToken, taskIds, proof);
         } catch (error) {
           if (!batchStillCurrent()) return null;
@@ -1224,9 +1306,9 @@ export function TasksPage() {
           else setDatabaseRepairTask(null);
         }}
         databaseRepairOnCloseAutoFocus={restoreDatabaseRepairOpener}
-        onDatabaseRepairUpdated={(preview, relatedTaskIds) => {
-          applyDatabaseRepair(preview, relatedTaskIds);
-          void refreshTasks();
+        onDatabaseRepairUpdated={(relatedTaskIds) => {
+          refreshPreviews(relatedTaskIds);
+          void refreshTasks({ force: true });
         }}
         canConnectTaskPreview={canConnectTaskPreview}
         rcloneVersioningTask={rcloneVersioningTask}
@@ -1240,6 +1322,8 @@ export function TasksPage() {
         canManageComposedSetup={canManageComposedSetup}
         onComposedActivated={refreshTasks}
         onResumeTask={handleResume}
+        onEnableRepairedTask={async (id) => { await afterRepair(id, "resume"); }}
+        onBackupRepairedTask={(id) => afterRepair(id, "trigger")}
         nodes={nodes}
         policies={policies}
         tasks={tasks}

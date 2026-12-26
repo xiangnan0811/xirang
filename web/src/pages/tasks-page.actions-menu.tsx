@@ -14,6 +14,7 @@ import {
   Pencil,
   Play,
   RotateCcw,
+  ScrollText,
   Square,
   Terminal,
   Trash2,
@@ -35,10 +36,11 @@ import {
   canSetupComposedSources,
   canManageTaskRsyncVersioning,
   composedBrowseRecoveryPointId,
-  databaseRepairBlocksRun,
   hasBrowsableRsyncPreview,
   hasTaskOverflowActions,
+  offersSecondaryRun,
   resolveTaskPrimaryAction,
+  taskRunLabelKey,
 } from "@/pages/tasks-page.actions-menu.utils";
 import { taskPreviewConnectEligibility, type TaskPendingAction } from "@/pages/tasks-page.utils";
 import type { TaskRecord } from "@/types/domain";
@@ -105,7 +107,9 @@ export function TaskActionsMenu({
   const isPending = Boolean(pendingAction);
   const iconButtonClass = "size-8 text-muted-foreground hover:bg-accent hover:text-foreground";
 
-  const primaryAction = resolveTaskPrimaryAction(task, onOpenDatabaseRepair ? databaseRepair : undefined);
+  const repair = onOpenDatabaseRepair ? databaseRepair : undefined;
+  const primaryAction = resolveTaskPrimaryAction(task, repair);
+  const showSecondaryRun = canTriggerTasks && offersSecondaryRun(task, repair);
   const showPrimaryAction = canWriteTasks || canTriggerTasks;
   const previewConnect = taskPreviewConnectEligibility(task, canConnectTaskPreview);
   const browsablePreview = hasBrowsableRsyncPreview(task);
@@ -118,7 +122,9 @@ export function TaskActionsMenu({
     && databaseRepair.state !== "not_applicable"
     && primaryAction !== "repair"
     && primaryAction !== "repair_reason";
-  const showOverflow = showRepairDetails || hasTaskOverflowActions({
+  // A failed check proves nothing about the target, so it is offered again without blocking other actions.
+  const showRepairRecheck = repair === "error" && primaryAction !== "repair" && primaryAction !== "repair_reason";
+  const showOverflow = showRepairDetails || showRepairRecheck || showSecondaryRun || hasTaskOverflowActions({
     task,
     canWriteTasks,
     canConnectTaskPreview,
@@ -130,8 +136,13 @@ export function TaskActionsMenu({
   const renderPrimaryButton = () => {
     // Reading the diagnosis needs no write permission, so this precedes the write gate.
     if (primaryAction === "repair" || primaryAction === "repair_reason") {
+      if (!onOpenDatabaseRepair) return null;
+      // Without a loaded preview, only an unfinished repair in the list summary leads here.
+      const unfinished = typeof repair !== "object" || repair.state === "preparing";
       const label = primaryAction === "repair" && canManageDatabaseRepair
-        ? t(task.status === "failed" ? "databaseRepair.action.repair" : "databaseRepair.action.prepare")
+        ? unfinished
+          ? t("tasks.continueRepair")
+          : t(task.status === "failed" ? "databaseRepair.action.repair" : "databaseRepair.action.prepare")
         : t("databaseRepair.action.reason");
       return (
         <Button
@@ -139,14 +150,24 @@ export function TaskActionsMenu({
           size="sm"
           disabled={isPending}
           aria-label={t("databaseRepair.action.ariaLabel", { action: label, name: taskName })}
-          onClick={(event) => onOpenDatabaseRepair?.(task, event.currentTarget)}
+          onClick={(event) => onOpenDatabaseRepair(task, event.currentTarget)}
         >
           <DatabaseBackup className="mr-1 size-3.5" aria-hidden />
           {label}
         </Button>
       );
     }
-    if (!showPrimaryAction) return null;
+    if (primaryAction === "view_policy") {
+      return task.policyId ? (
+        <Button size="sm" variant="outline" asChild>
+          <Link to={`/app/policies?policyId=${task.policyId}`} aria-label={t("tasks.viewPolicyAriaLabel", { name: taskName })}>
+            <ScrollText className="mr-1 size-3.5" aria-hidden />
+            {t("tasks.viewPolicy")}
+          </Link>
+        </Button>
+      ) : null;
+    }
+    if (!showPrimaryAction || primaryAction === null) return null;
 
     switch (primaryAction) {
       case "composed_setup":
@@ -191,7 +212,6 @@ export function TaskActionsMenu({
           <Button
             type="button"
             size="sm"
-            variant="outline"
             disabled={!canWriteTasks || isPending}
             onClick={() => void onResume(task.id)}
           >
@@ -239,7 +259,7 @@ export function TaskActionsMenu({
             {pendingAction === "trigger"
               ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden />
               : <Play className="mr-1 size-3.5" aria-hidden />}
-            {t("tasks.trigger")}
+            {t(taskRunLabelKey(task))}
           </Button>
         );
     }
@@ -280,13 +300,6 @@ export function TaskActionsMenu({
 
       <div className="flex items-center gap-1">
         {renderPrimaryButton()}
-        {(primaryAction === "retry" || (primaryAction === "repair_reason" && !databaseRepairBlocksRun(databaseRepair)))
-          && canTriggerTasks ? (
-          <Button type="button" size="sm" variant="outline" disabled={isPending} onClick={() => void onTrigger(task.id)}>
-            {pendingAction === "trigger" ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden /> : <Play className="mr-1 size-3.5" aria-hidden />}
-            {t("tasks.trigger")}
-          </Button>
-        ) : null}
         {showOverflow ? (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -302,11 +315,27 @@ export function TaskActionsMenu({
                 disabled={isPending}
               >
                 {pendingAction === "delete" || pendingAction === "pause" || pendingAction === "skip-next"
+                  || (pendingAction === "trigger" && showSecondaryRun)
                   ? <Loader2 className="size-4 animate-spin" aria-hidden />
                   : <MoreHorizontal className="size-4" aria-hidden />}
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-56">
+              {showSecondaryRun ? (
+                <DropdownMenuItem disabled={isPending} onClick={() => void onTrigger(task.id)}>
+                  <Play className="mr-2 size-4" aria-hidden />
+                  {t("tasks.runCurrentConfiguration")}
+                </DropdownMenuItem>
+              ) : null}
+              {showRepairRecheck ? (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  onClick={() => onOpenDatabaseRepair?.(task, triggerRef.current)}
+                >
+                  <DatabaseBackup className="mr-2 size-4" aria-hidden />
+                  {t("tasks.repairCheckIncomplete")}
+                </DropdownMenuItem>
+              ) : null}
               {showRepairDetails ? (
                 <DropdownMenuItem
                   disabled={isPending}

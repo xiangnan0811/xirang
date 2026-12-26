@@ -895,7 +895,7 @@ func (m *Manager) runTaskWithContext(
 	if taskEntity.Policy != nil {
 		postHook = taskEntity.Policy.PostHook
 		if export != nil {
-			m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "本次备份将纳入并核验数据库导出物 "+export.Filename, taskEntity.Status)
+			m.logDispatcher.dispatchExportEvent(taskID, runIDPtr, "本次备份将纳入并核验数据库导出物 "+export.Filename, taskEntity.Status)
 		} else if taskEntity.Policy.AppProfile != "" {
 			m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", "自定义前置钩子覆盖内置导出，文件备份成功不证明数据库已入备", taskEntity.Status)
 		}
@@ -1171,7 +1171,7 @@ func (m *Manager) runTaskWithContext(
 		verified := true
 		diagnostic.Verified = &verified
 		persistDiagnostic("verification", "")
-		m.logDispatcher.Dispatch(taskID, runIDPtr, "info", "已核验本次数据库导出物入备："+export.Filename, taskEntity.Status)
+		m.logDispatcher.dispatchExportEvent(taskID, runIDPtr, "已核验本次数据库导出物入备："+export.Filename, taskEntity.Status)
 	}
 	var remoteUnknownErr *executor.RemoteExecutionUnknownError
 	remoteExecutionUnknown := errors.As(err, &remoteUnknownErr)

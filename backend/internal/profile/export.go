@@ -21,6 +21,33 @@ func frameExport(command string) string {
 	return "printf '%s' " + shellQuote(ExportStart) + " || exit 1\n(\n" + command + "\n) || exit 1\nprintf '%s' " + shellQuote(ExportEnd) + "\n"
 }
 
+// ExportFilename returns the fixed export name for a supported built-in profile.
+func ExportFilename(id string) (string, bool) {
+	base := strings.TrimPrefix(id, "docker-")
+	var extension string
+	switch base {
+	case "mysql", "postgres":
+		extension = ".sql"
+	case "mongodb":
+		extension = ".archive"
+	case "redis":
+		extension = ".rdb"
+	default:
+		return "", false
+	}
+	return ".xirang-" + id + extension, true
+}
+
+// IsBuiltinExportFilename accepts only names produced by ExportFilename.
+func IsBuiltinExportFilename(name string) bool {
+	for _, id := range [...]string{"mysql", "postgres", "mongodb", "redis", "docker-mysql", "docker-postgres", "docker-mongodb", "docker-redis"} {
+		if expected, ok := ExportFilename(id); ok && name == expected {
+			return true
+		}
+	}
+	return false
+}
+
 // ExportScript returns a POSIX shell script that frames the export on stdout.
 // The caller supplies the script on stdin to a non-PTY SSH session and must discard
 // all output if the script or its transport fails.
@@ -51,7 +78,7 @@ func ExportScript(id string, config map[string]interface{}) (script, filename st
 		return "", "", fmt.Errorf("invalid profile container name")
 	}
 	base := strings.TrimPrefix(id, "docker-")
-	filename = ".xirang-" + id
+	filename, _ = ExportFilename(id)
 	args := []string{}
 	add := func(flag, key string) {
 		if values[key] != "" {
@@ -76,7 +103,6 @@ func ExportScript(id string, config map[string]interface{}) (script, filename st
 		}
 		args = append(args, "--all-databases", "--single-transaction", "--routines", "--triggers")
 		command = shellCommand("mysqldump", args)
-		filename += ".sql"
 	case "postgres":
 		if !isDocker {
 			add("-h", "host")
@@ -90,9 +116,8 @@ func ExportScript(id string, config map[string]interface{}) (script, filename st
 			}
 			// Login profiles run before this command. Any banner must appear
 			// outside the frame so it cannot silently corrupt the SQL.
-			return "exec su - postgres -c " + shellQuote(frameExport(command)) + "\n", filename + ".sql", nil
+			return "exec su - postgres -c " + shellQuote(frameExport(command)) + "\n", filename, nil
 		}
-		filename += ".sql"
 	case "mongodb":
 		if !isDocker {
 			add("--host", "host")
@@ -102,7 +127,6 @@ func ExportScript(id string, config map[string]interface{}) (script, filename st
 		add("--password", "password")
 		args = append(args, "--archive")
 		command = shellCommand("mongodump", args)
-		filename += ".archive"
 	case "redis":
 		if !isDocker {
 			host := values["host"]
@@ -123,7 +147,6 @@ func ExportScript(id string, config map[string]interface{}) (script, filename st
 			path = "/data/dump.rdb"
 		}
 		command = redisExportScript(shellCommand("redis-cli", append([]string{"--raw"}, args...)), path)
-		filename += ".rdb"
 	}
 	if isDocker {
 		if base == "redis" || (base == "postgres" && values["password"] != "") {

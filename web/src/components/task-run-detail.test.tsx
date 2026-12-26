@@ -97,10 +97,6 @@ describe("TaskRunDetail", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByRole("link", { name: /file workspace task context|文件工作区任务上下文/i })).toHaveAttribute(
-      "href",
-      "/app/backups/data?taskId=7"
-    );
     expect(screen.getByRole("link", { name: "查看本次完整日志" })).toHaveAttribute(
       "href",
       "/app/logs?task=7&run=42",
@@ -115,6 +111,7 @@ describe("TaskRunDetail", () => {
     expect(screen.getByText("#40")).toBeInTheDocument();
     expect(screen.getByText("task_run:40")).toBeInTheDocument();
     expect(screen.getByText("post verify token=***")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /备份/ })).not.toBeInTheDocument();
   });
 
   it("reports recorded facts and never turns a missing one into a negative result", async () => {
@@ -137,20 +134,79 @@ describe("TaskRunDetail", () => {
     getTaskRunMock.mockResolvedValue(run);
     render(<MemoryRouter><TaskRunDetail run={run} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
     expect(await screen.findByText(/缺少来源证明/)).toBeVisible();
-    expect(screen.getByRole("link", { name: "查看备份文件" })).toHaveAttribute("href", `/app/backups/data?taskId=7&recoveryPointId=${run.rsyncRecoveryPointId}`);
+    expect(screen.getByRole("link", { name: "查看本次备份" })).toHaveAttribute("href", `/app/backups/data?taskId=7&recoveryPointId=${run.rsyncRecoveryPointId}`);
+  });
+
+  it.each<[string, Partial<TaskRunRecord>]>([
+    ["no exact version", {}],
+    ["conflicting versions", { composedRecoveryPointId: "a".repeat(32), rsyncRecoveryPointId: "b".repeat(32) }],
+  ])("states that a successful run has no backup of its own with %s", async (_name, points) => {
+    const run: TaskRunRecord = { ...baseRun, triggerType: "manual", status: "success", lastError: undefined };
+    getTaskRunMock.mockResolvedValue({ ...run, ...points });
+    render(<MemoryRouter><TaskRunDetail run={run} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
+    expect(await screen.findByText(/最新副本不代表本次内容/)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /备份/ })).not.toBeInTheDocument();
+  });
+
+  it("offers no backup link for a restore even if a version is returned", async () => {
+    const run: TaskRunRecord = { ...baseRun, triggerType: "restore", status: "success", lastError: undefined };
+    getTaskRunMock.mockResolvedValue({ ...run, throughputMbps: 3, rsyncRecoveryPointId: "b".repeat(32) });
+    render(<MemoryRouter><TaskRunDetail run={run} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
+    expect(await screen.findByText("3.00 Mbps")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看本次备份" })).not.toBeInTheDocument();
+  });
+
+  it("rejects a detail that belongs to another task", async () => {
+    getTaskRunMock.mockResolvedValue({
+      ...baseRun, triggerType: "manual", taskId: 8, lastError: "other task failure", rsyncRecoveryPointId: "b".repeat(32),
+    });
+    render(<MemoryRouter><TaskRunDetail run={{ ...baseRun, triggerType: "manual" }} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
+    expect(await screen.findByText(/与所选记录不一致/)).toBeInTheDocument();
+    expect(screen.queryByText("other task failure")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看本次备份" })).not.toBeInTheDocument();
+  });
+
+  it("takes the UTC offset from the original instant when the local hour repeats", async () => {
+    const secondHour = "2026-11-01T06:30:00Z";
+    const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockImplementation(function (this: Date) {
+      return this.getTime() === Date.parse(secondHour) ? 300 : 240;
+    });
+    try {
+      const run: TaskRunRecord = {
+        ...baseRun, triggerType: "manual",
+        startedAt: "2026-11-01 01:30:00", startedAtIso: secondHour,
+        finishedAt: "2026-11-01 01:45:00", finishedAtIso: undefined,
+      };
+      getTaskRunMock.mockResolvedValue(run);
+      render(<MemoryRouter><TaskRunDetail run={run} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
+      expect(await screen.findByText("2026-11-01 01:30:00 UTC-05:00")).toBeInTheDocument();
+      // Without the original instant no offset is guessed.
+      expect(screen.getByText("2026-11-01 01:45:00")).toBeInTheDocument();
+    } finally {
+      offset.mockRestore();
+    }
+  });
+
+  it("keeps the raw error in collapsed details and shows a readable cause", async () => {
+    const run: TaskRunRecord = { ...baseRun, triggerType: "manual", lastError: "SSH 连接失败: dial tcp: i/o timeout" };
+    getTaskRunMock.mockResolvedValue(run);
+    render(<MemoryRouter><TaskRunDetail run={run} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
+    expect(await screen.findByText(/无法通过 SSH 连接节点/)).toBeVisible();
+    expect(screen.getByText(/dial tcp/).closest("details")).not.toHaveAttribute("open");
   });
 
   it("opens the recovery point produced by the selected run", async () => {
     const pointId = "a".repeat(32);
-    getTaskRunMock.mockResolvedValue({ ...baseRun, composedRecoveryPointId: pointId });
+    const run: TaskRunRecord = { ...baseRun, triggerType: "manual" };
+    getTaskRunMock.mockResolvedValue({ ...run, composedRecoveryPointId: pointId });
 
     render(
       <MemoryRouter>
-        <TaskRunDetail run={baseRun} token="token-task" onBack={vi.fn()} />
+        <TaskRunDetail run={run} token="token-task" onBack={vi.fn()} />
       </MemoryRouter>,
     );
 
-    const link = await screen.findByRole("link", { name: /View backup files|查看备份文件/i });
+    const link = await screen.findByRole("link", { name: "查看本次备份" });
     expect(link).toHaveAttribute("href", `/app/backups/data?taskId=7&recoveryPointId=${pointId}`);
   });
 

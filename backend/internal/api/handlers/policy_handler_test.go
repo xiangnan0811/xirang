@@ -1365,7 +1365,7 @@ func TestPolicyLatestDrillRequiresBothSourceAndSandboxOwnership(t *testing.T) {
 	if err := db.Create(&taskEntity).Error; err != nil {
 		t.Fatalf("创建任务失败: %v", err)
 	}
-	run := model.TaskRun{TaskID: taskEntity.ID, TriggerType: "drill", Status: "failed"}
+	run := model.TaskRun{TaskID: taskEntity.ID, NodeIDSnapshot: source.ID, TriggerType: "drill", Status: "failed"}
 	if err := db.Create(&run).Error; err != nil {
 		t.Fatalf("创建 drill run 失败: %v", err)
 	}
@@ -1377,6 +1377,7 @@ func TestPolicyLatestDrillRequiresBothSourceAndSandboxOwnership(t *testing.T) {
 		SandboxNodeID:      sandbox.ID,
 		SandboxNodeName:    "drill-sbx",
 		SandboxPath:        "/tmp/drill-both",
+		CreatedAt:          started,
 		Status:             "failed",
 		FailedStep:         "verify",
 		ConfidenceEligible: false,
@@ -1438,6 +1439,70 @@ func TestPolicyLatestDrillRequiresBothSourceAndSandboxOwnership(t *testing.T) {
 	}
 	if both["task_run_id"] != float64(run.ID) || both["status"] != "failed" || both["failed_step"] != "verify" {
 		t.Fatalf("双端归属应返回完整摘要，实际: %#v", both)
+	}
+
+	// The task was moved to the owned node after a drill on an unowned source.
+	formerSource := model.Node{Name: "former-source", Host: "10.3.0.3", BackupDir: "/backup/former-source"}
+	if err := db.Create(&formerSource).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&taskEntity).Update("node_id", formerSource.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	migratedRun := model.TaskRun{TaskID: taskEntity.ID, NodeIDSnapshot: formerSource.ID, TriggerType: "drill", Status: "failed"}
+	if err := db.Create(&migratedRun).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&taskEntity).Update("node_id", source.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	newer := started.Add(time.Hour)
+	if err := db.Create(&model.RestoreDrillEvidence{PolicyID: policyEntity.ID, TaskID: taskEntity.ID, TaskRunID: migratedRun.ID, SandboxNodeID: sandbox.ID, SandboxPath: "/tmp/drill-migrated", Status: "failed", CreatedAt: newer}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if visible := getLatest(bothOp); visible == nil || visible["task_run_id"] != float64(run.ID) {
+		t.Fatalf("unowned former source must not replace visible evidence: %#v", visible)
+	}
+	listRouter := gin.New()
+	listRouter.Use(func(c *gin.Context) { c.Set("role", "operator"); c.Set("userID", bothOp); c.Next() })
+	listRouter.GET("/policies", handler.List)
+	listResponse := httptest.NewRecorder()
+	listRouter.ServeHTTP(listResponse, httptest.NewRequest(http.MethodGet, "/policies", nil))
+	var listEnvelope struct {
+		Data []struct {
+			LatestDrill map[string]any `json:"latest_drill"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(listResponse.Body.Bytes(), &listEnvelope); err != nil || listResponse.Code != http.StatusOK || len(listEnvelope.Data) != 1 || listEnvelope.Data[0].LatestDrill["task_run_id"] != float64(run.ID) {
+		t.Fatalf("policy list exposed former source: %d %s err=%v", listResponse.Code, listResponse.Body.String(), err)
+	}
+	if err := db.Create(&model.NodeOwner{NodeID: formerSource.ID, UserID: bothOp}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if visible := getLatest(bothOp); visible == nil || visible["task_run_id"] != float64(migratedRun.ID) {
+		t.Fatalf("owned historical source must expose its drill: %#v", visible)
+	}
+
+	// A missing source snapshot and mismatched evidence/run task identity
+	// must not expose a newer summary or hide the authorized older one.
+	otherTask := model.Task{Name: "other-task", PolicyID: &policyEntity.ID, NodeID: source.ID, ExecutorType: "rsync"}
+	if err := db.Create(&otherTask).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i, candidate := range []model.TaskRun{
+		{TaskID: taskEntity.ID, TriggerType: "drill", Status: "failed"},
+		{TaskID: otherTask.ID, NodeIDSnapshot: source.ID, TriggerType: "drill", Status: "failed"},
+	} {
+		// Historical rows predate the current mandatory BeforeCreate snapshot.
+		if err := db.Session(&gorm.Session{SkipHooks: i == 0}).Create(&candidate).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.RestoreDrillEvidence{PolicyID: policyEntity.ID, TaskID: taskEntity.ID, TaskRunID: candidate.ID, SandboxNodeID: sandbox.ID, SandboxPath: "/tmp/drill-unproven", Status: "failed", CreatedAt: newer.Add(time.Duration(i+1) * time.Hour)}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if visible := getLatest(bothOp); visible == nil || visible["task_run_id"] != float64(migratedRun.ID) {
+		t.Fatalf("unproven evidence must not replace visible evidence: %#v", visible)
 	}
 }
 

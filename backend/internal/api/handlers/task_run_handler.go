@@ -10,6 +10,7 @@ import (
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/runtimeevidence"
 	"xirang/backend/internal/task"
 
 	"github.com/gin-gonic/gin"
@@ -60,6 +61,7 @@ func historicalTaskRunReason(run model.TaskRun) string {
 func sanitizeTaskRunForResponse(run model.TaskRun) taskRunResponse {
 	legacyReason := historicalTaskRunReason(run)
 	run.LastError = task.SanitizeRuntimeEvidenceForRead(run.LastError)
+	run.SkipReason = task.SanitizeRuntimeEvidenceForRead(run.SkipReason)
 	return taskRunResponse{TaskRun: run, Diagnostic: model.DecodeTaskRunDiagnostic(run.DiagnosticJSON), LegacyReason: legacyReason}
 }
 
@@ -75,7 +77,7 @@ func sanitizeTaskRunsForResponse(runs []model.TaskRun) []taskRunResponse {
 }
 
 func sanitizeTaskLogForResponse(logEntry model.TaskLog) model.TaskLog {
-	logEntry.Message = task.SanitizeRuntimeEvidenceForRead(logEntry.Message)
+	logEntry.Message = runtimeevidence.SanitizeTaskLogEvent(logEntry.Message)
 	return logEntry
 }
 
@@ -138,6 +140,9 @@ func (h *TaskRunHandler) ListByTask(c *gin.Context) {
 	}
 
 	query := h.db.Model(&model.TaskRun{}).Where("task_id = ?", taskID)
+	if middleware.CurrentRole(c) == "operator" {
+		query = middleware.DrillRunVisibility(query, "task_runs", middleware.CurrentUserID(c))
+	}
 	if status := c.Query("status"); status != "" {
 		query = query.Where("status = ?", status)
 	}
@@ -206,6 +211,23 @@ func (h *TaskRunHandler) Get(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	if role == "operator" && (run.TriggerType == "drill" || err == nil) {
+		if err != nil || evidence.TaskID != run.TaskID || run.NodeIDSnapshot == 0 || evidence.SandboxNodeID == 0 {
+			respondForbidden(c, "无权访问该执行记录")
+			return
+		}
+		for _, nodeID := range []uint{run.NodeIDSnapshot, evidence.SandboxNodeID} {
+			allowed, authErr := authorizeNodeOwnership(c, h.db, nodeID)
+			if authErr != nil {
+				respondInternalError(c, authErr)
+				return
+			}
+			if !allowed {
+				respondForbidden(c, "无权访问该执行记录")
+				return
+			}
+		}
+	}
 	var evidencePtr *model.RestoreDrillEvidence
 	if err == nil {
 		sanitizedEvidence := sanitizeRestoreDrillEvidenceForResponse(evidence)
@@ -214,7 +236,8 @@ func (h *TaskRunHandler) Get(c *gin.Context) {
 
 	response := taskRunDetailResponse{taskRunResponse: sanitizeTaskRunForResponse(run), DrillEvidence: evidencePtr}
 	composed := run.ExecutorTypeSnapshot == backupsource.ExecutorType || (run.ExecutorTypeSnapshot == "" && run.Task.ExecutorType == backupsource.ExecutorType)
-	if h.composedPointLookup != nil && run.Task.ID != 0 && (composed || run.ExecutorTypeSnapshot == "rsync" || (run.ExecutorTypeSnapshot == "" && run.Task.ExecutorType == "rsync")) {
+	ordinaryBackup := run.TriggerType != "restore" && run.TriggerType != "drill" && run.TriggerType != "migration"
+	if ordinaryBackup && h.composedPointLookup != nil && run.Task.ID != 0 && (composed || run.ExecutorTypeSnapshot == "rsync" || (run.ExecutorTypeSnapshot == "" && run.Task.ExecutorType == "rsync")) {
 		scope := backupAssetAuthorizationScope(c)
 		if catalog.ValidateAuthorizationScope(scope) == nil {
 			lookup := h.composedPointLookup.BrowsableRsyncPointForRun
@@ -257,7 +280,7 @@ func (h *TaskRunHandler) Logs(c *gin.Context) {
 	role := middleware.CurrentRole(c)
 	// ownership 校验：通过 task_run → task → node 链查
 	var taskRun model.TaskRun
-	if err := h.db.Select("id", "task_id").First(&taskRun, runID).Error; err != nil {
+	if err := h.db.Select("id", "task_id", "trigger_type").First(&taskRun, runID).Error; err != nil {
 		respondNotFound(c, "执行记录不存在")
 		return
 	}
@@ -278,6 +301,19 @@ func (h *TaskRunHandler) Logs(c *gin.Context) {
 	} else if !canReadOrphanedTaskRun(role) {
 		respondForbidden(c, "无权访问该执行记录")
 		return
+	}
+
+	if role == "operator" && taskRun.TriggerType == "drill" {
+		var count int64
+		query := h.db.Model(&model.TaskRun{}).Where("id = ?", runID)
+		if err := middleware.DrillRunVisibility(query, "task_runs", middleware.CurrentUserID(c)).Count(&count).Error; err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		if count == 0 {
+			respondForbidden(c, "无权访问该执行记录")
+			return
+		}
 	}
 
 	limit := 200

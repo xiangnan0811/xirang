@@ -43,7 +43,7 @@ func setupNodeSummaryRouterRBACFixture(t *testing.T) nodeSummaryRouterRBACFixtur
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(
 		&model.User{}, &model.TokenRevocation{}, &model.AuditLog{},
-		&model.Node{}, &model.NodeOwner{}, &model.Alert{}, &model.Task{}, &model.TaskRun{},
+		&model.Node{}, &model.NodeOwner{}, &model.Alert{}, &model.Task{}, &model.TaskRun{}, &model.RestoreDrillEvidence{},
 	); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}

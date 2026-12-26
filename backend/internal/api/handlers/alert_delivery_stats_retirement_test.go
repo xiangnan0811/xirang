@@ -57,7 +57,7 @@ func TestAlertDeliveryStatsPostgres(t *testing.T) {
 
 func seedAlertDeliveryStatsFixture(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	if err := db.AutoMigrate(&model.User{}, &model.Alert{}, &model.AlertDelivery{}, &model.Integration{}, &model.NodeOwner{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Alert{}, &model.AlertDelivery{}, &model.Integration{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}, &model.RestoreDrillEvidence{}); err != nil {
 		t.Fatalf("migrate alert delivery stats fixture: %v", err)
 	}
 	users := []model.User{

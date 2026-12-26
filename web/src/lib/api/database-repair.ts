@@ -36,6 +36,8 @@ type DatabaseRepairResponse = {
   configuration_changed?: unknown;
   can_repair?: unknown;
   can_resume?: unknown;
+  resumable_task_ids?: unknown;
+  app_profile?: unknown;
 };
 
 /** An unrecognized state must never look repairable or already repaired. */
@@ -88,6 +90,10 @@ function optionalText(raw: unknown): string | undefined {
   return typeof raw === "string" && raw !== "" ? raw : undefined;
 }
 
+function mapTaskIds(raw: unknown): number[] {
+  return Array.isArray(raw) ? raw.filter((id): id is number => Number.isSafeInteger(id) && id > 0) : [];
+}
+
 function mapOldCopy(raw: OldCopyResponse): DatabaseRepairOldCopy {
   const checkedAt = optionalText(raw.checked_at);
   return {
@@ -113,9 +119,10 @@ function mapDatabaseRepair(raw: DatabaseRepairResponse, taskId: number): Databas
     reason: mapReason(raw.reason),
     backupScope: scope === "database_only" || scope === "database_and_files" ? scope : undefined,
     oldCopy: raw.old_copy ? mapOldCopy(raw.old_copy) : undefined,
-    affectedTaskIds: Array.isArray(raw.affected_task_ids)
-      ? raw.affected_task_ids.filter((id): id is number => Number.isSafeInteger(id) && id > 0)
-      : [],
+    affectedTaskIds: mapTaskIds(raw.affected_task_ids),
+    // An older server omits the list, which is not the same as an empty one.
+    resumableTaskIds: Array.isArray(raw.resumable_task_ids) ? mapTaskIds(raw.resumable_task_ids) : undefined,
+    appProfile: optionalText(raw.app_profile),
     currentHosts: raw.current_hosts && typeof raw.current_hosts === "object"
       ? Object.fromEntries(Object.entries(raw.current_hosts).filter(([id, host]) => /^\d+$/.test(id) && typeof host === "string"))
       : undefined,

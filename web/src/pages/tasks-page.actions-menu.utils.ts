@@ -1,7 +1,15 @@
 import type { TaskRecord } from "@/types/domain";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import { composedSetupPhase } from "@/components/task-create-dialog.composed.utils";
-import { isTaskActivelyRunning, taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
+import { awaitingBackupAfterRepair } from "@/lib/task-repair-state";
+import {
+  currentTaskStatus,
+  isDatabaseRepairIncomplete,
+  isTaskActivelyRunning,
+  taskActivity,
+  taskPreviewConnectEligibility,
+  type TaskActivity,
+} from "@/pages/tasks-page.utils";
 
 export type TaskPrimaryActionKind =
   | "stop"
@@ -9,6 +17,7 @@ export type TaskPrimaryActionKind =
   | "repair_checking"
   | "repair"
   | "repair_reason"
+  | "view_policy"
   | "resume"
   | "retry"
   | "waiting_upstream"
@@ -25,15 +34,38 @@ export function databaseRepairBlocksRun(repair: DatabaseRepairLookup | undefined
     || (repair.state === "blocked" && repair.reason !== "manual_review");
 }
 
-export function resolveTaskPrimaryAction(task: TaskRecord, repair?: DatabaseRepairLookup): TaskPrimaryActionKind {
-  if (isTaskActivelyRunning(task)) return "stop";
+export type TaskRunBlock = "active" | "archived" | "setup" | "repair" | "policy_disabled" | "paused" | "upstream";
+
+/**
+ * Why a new run cannot be requested for this task, most decisive reason first, or null when it can.
+ * Shared by the single-task actions and the batch trigger. A loaded preview is newer than the list
+ * summary, so it decides whether the backup target is ready.
+ */
+export function taskRunBlock(task: TaskRecord, repair?: DatabaseRepairLookup): TaskRunBlock | null {
+  if (isTaskActivelyRunning(task)) return "active";
+  if (task.archived === true) return "archived";
   // Before activation neither resume nor trigger can run a composed task; the next step is setup.
-  if (needsComposedSetup(task)) return "composed_setup";
+  if (needsComposedSetup(task)) return "setup";
   // Running, retrying or resuming cannot fix a target the server says must be prepared first.
-  if (databaseRepairBlocksRun(repair)) {
-    return typeof repair === "object" && repair.state === "blocked" ? "repair_reason" : "repair";
-  }
-  if (task.enabled !== false && task.status === "failed") {
+  if (typeof repair === "object" ? databaseRepairBlocksRun(repair) : isDatabaseRepairIncomplete(task)) return "repair";
+  // Enabling the task cannot help while its policy is off.
+  if (task.policyEnabled === false) return "policy_disabled";
+  if (task.enabled === false) return "paused";
+  if (task.dependsOnTaskId) return "upstream";
+  return null;
+}
+
+/** The one prominent next step, or null when the task has none. */
+export function resolveTaskPrimaryAction(task: TaskRecord, repair?: DatabaseRepairLookup): TaskPrimaryActionKind | null {
+  const block = taskRunBlock(task, repair);
+  if (block === "active") return "stop";
+  if (block === "archived") return null;
+  if (block === "setup") return "composed_setup";
+  if (block === "repair") return typeof repair === "object" && repair.state === "blocked" ? "repair_reason" : "repair";
+  if (block === "policy_disabled") return "view_policy";
+  if (block === "paused") return "resume";
+  const failed = currentTaskStatus(task) === "failed";
+  if (failed) {
     if (repair === "loading") return "repair_checking";
     if (typeof repair === "object" && repair.state === "blocked") return "repair_reason";
     // Protected backups stopped this write. Retrying repeats it, so the recorded reason comes first.
@@ -41,10 +73,58 @@ export function resolveTaskPrimaryAction(task: TaskRecord, repair?: DatabaseRepa
     const prepared = typeof repair === "object" && repair.state === "ready";
     if (!prepared && task.lastError?.includes("legacy_fallback_blocked")) return "repair_reason";
   }
-  if (task.enabled === false) return "resume";
-  if (task.dependsOnTaskId) return "waiting_upstream";
-  if (task.status === "failed") return "retry";
-  return "trigger";
+  if (block === "upstream") return "waiting_upstream";
+  return failed ? "retry" : "trigger";
+}
+
+/** A failed task keeps its protected retry prominent; an ordinary new run stays reachable from the menu. */
+export function offersSecondaryRun(task: TaskRecord, repair?: DatabaseRepairLookup): boolean {
+  if (taskRunBlock(task, repair) !== null) return false;
+  const primary = resolveTaskPrimaryAction(task, repair);
+  return primary === "retry" || primary === "repair_reason";
+}
+
+export type TaskDisplayState =
+  | TaskActivity
+  | "setup_required"
+  | "repair_required"
+  | "repair_incomplete"
+  | "repair_blocked"
+  | "policy_disabled"
+  | "paused"
+  | "awaiting_backup"
+  | "result";
+
+/** The single leading status of a card or row. It follows the same order as the primary action. */
+export function resolveTaskDisplayState(task: TaskRecord, repair?: DatabaseRepairLookup): TaskDisplayState {
+  switch (taskRunBlock(task, repair)) {
+    case "active":
+      return taskActivity(task) ?? "running";
+    case "setup":
+      return "setup_required";
+    case "repair":
+      if (typeof repair !== "object" || repair.state === "preparing") return "repair_incomplete";
+      return repair.state === "blocked" ? "repair_blocked" : "repair_required";
+    case "policy_disabled":
+      return "policy_disabled";
+    case "archived":
+    case "paused":
+      return "paused";
+    default:
+      return awaitingBackupAfterRepair(task) ? "awaiting_backup" : "result";
+  }
+}
+
+export function taskRunLabelKey(task: TaskRecord): "tasks.triggerBackup" | "tasks.trigger" {
+  switch (task.executorType) {
+    case "rsync":
+    case "restic":
+    case "rclone":
+    case "composed":
+      return "tasks.triggerBackup";
+    default:
+      return "tasks.trigger";
+  }
 }
 
 export function canManageTaskRsyncVersioning(
