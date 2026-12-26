@@ -7,6 +7,10 @@ import { installWalkthroughMocks } from "./walkthrough/mock-handlers";
 import { standardTasks } from "./walkthrough/mock-fixtures";
 import { SCENARIOS } from "./walkthrough/scenarios.mjs";
 
+// Avoid running both screenshot-heavy viewports in parallel in the same
+// browser project. Each case still has its own context and retry outcome.
+test.describe.configure({ mode: "default" });
+
 for (const width of [390, 1440]) {
   test(`historical database backup after a node address change, explicit confirmation and diagnostic report at ${width}`, async ({ page }, info) => {
     const scenario = SCENARIOS.find((s) => s.path === "/app/tasks" && s.role === "admin" && s.language === "zh" && s.viewport.width === width && s.theme === (width === 390 ? "dark" : "light"));
@@ -83,9 +87,8 @@ for (const width of [390, 1440]) {
       // browser must save exactly two parts as a single original attachment.
       const size = 90_674_951;
       const ranges: string[] = [];
-      const digest = createHash("sha256");
       const etag = `"${"e".repeat(64)}"`;
-      const url = `/api/v1/asset-content/${"d".repeat(32)}`;
+      const url = "/api/v1/asset-content/dbc0ffee000000000000000000000006";
       await page.route("**/api/v1/tasks/1/database-repair/verify", (route) => route.fulfill({ json: { code: 200, data: {
         task_id: 1, revision: "r1", state: "available", reason: "legacy_export_source", can_repair: true, can_resume: true,
         affected_task_ids: [1], configuration_changed: true, resumable_task_ids: [1], app_profile: "docker-postgres",
@@ -104,13 +107,8 @@ for (const width of [390, 1440]) {
           idle_expires_at: new Date(Date.now() + 60_000).toISOString(), capability_reason: null, fallback_actions: [] },
       } } }));
       await page.route(`**${url}`, (route) => {
-        const range = route.request().headers().range;
-        ranges.push(range);
-        const [start, end] = range.slice(6).split("-").map(Number);
-        const body = Buffer.alloc(end - start + 1, ranges.length);
-        digest.update(body);
-        return route.fulfill({ status: 206, contentType: "application/octet-stream", body, headers: { etag,
-          "content-range": `bytes ${start}-${end}/${size}`, "content-length": String(body.length) } });
+        ranges.push(route.request().headers().range);
+        return route.continue();
       });
       await dialog.getByRole("button", { name: zh.databaseRepair.oldCopy.verify }).click();
       await dialog.getByRole("button", { name: zh.databaseRepair.oldCopy.download }).click();
@@ -120,7 +118,9 @@ for (const width of [390, 1440]) {
       const file = await saved;
       expect(file.suggestedFilename()).toBe("database-backup.sql");
       expect(ranges).toEqual(["bytes=0-67108863", "bytes=67108864-90674950"]);
-      expect(createHash("sha256").update(await readFile(await file.path())).digest("hex")).toBe(digest.digest("hex"));
+      // SHA-256 of 67,108,864 bytes of 0x01 followed by 23,566,087 bytes of 0x02.
+      expect(createHash("sha256").update(await readFile(await file.path())).digest("hex"))
+        .toBe("579b42eb8c128aa0f36f019cdebc8a17936081eddc1c92001e6003fa98ce2470");
     }
     const confirm = dialog.getByRole("button", { name: zh.databaseRepair.confirm, exact: true });
     await expect(dialog).toContainText("192.0.2.20");

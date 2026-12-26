@@ -17,9 +17,10 @@ export default defineConfig({
     trace: "on-first-retry",
   },
   webServer: {
-    command: "npx vite --host 127.0.0.1 --port 4177 --strictPort",
+    command: "npx vite --config e2e/database-repair.vite.ts --host 127.0.0.1 --port 4177 --strictPort",
     url: "http://127.0.0.1:4177/login",
-    reuseExistingServer: !process.env.CI && !process.env[evidenceFileVariable],
+    // An ordinary Vite instance would proxy the fixture to a real backend.
+    reuseExistingServer: false,
     timeout: 120_000,
   },
   projects: [
