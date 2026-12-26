@@ -428,7 +428,7 @@ describe("composed setup dialog", () => {
     expect(screen.getByText(/\.xirang-sources\.json/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /隔离恢复/ })).toHaveAttribute("href", "/app/backups/recovery?taskId=77");
 
-    await user.click(screen.getByRole("button", { name: "恢复" }));
+    await user.click(screen.getByRole("button", { name: "启用任务" }));
     expect(onResume).toHaveBeenCalledWith(77);
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
