@@ -6,6 +6,13 @@
 - 补齐新运行在准备阶段失败时的耗时，保留可信数据库导出事件的标准文件名。审计页支持按相关操作筛选。
 - 收紧操作员查看恢复演练记录和日志的权限，须同时具备源节点与沙箱权限。
 
+## [0.82.0](https://github.com/xiangnan0811/xirang/compare/v0.81.4...v0.82.0) (2026-12-26)
+
+
+### ✨ Features
+
+* **tasks:** 精简备份修复流程并区分当前任务状态与历史执行结果 ([1c09cfe](https://github.com/xiangnan0811/xirang/commit/1c09cfe11dbce5f529e8e0eaffd442b3ba3b84c3))
+
 ## [0.81.4](https://github.com/xiangnan0811/xirang/compare/v0.81.3...v0.81.4) (2026-12-25)
 
 ### 节点换址后的数据库备份
