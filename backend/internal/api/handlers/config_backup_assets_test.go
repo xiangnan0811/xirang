@@ -83,6 +83,11 @@ func migrateConfigAssetGraphDB(t *testing.T, db *gorm.DB) {
 	); err != nil {
 		t.Fatalf("migrate config asset graph: %v", err)
 	}
+	migrateAutoLinkGrants(t, db)
+}
+
+func migrateAutoLinkGrants(t *testing.T, db *gorm.DB) {
+	t.Helper()
 	if err := db.Exec("CREATE TABLE IF NOT EXISTS backup_asset_auto_links (task_id BIGINT PRIMARY KEY, fingerprint VARCHAR(64) NOT NULL, actor_id BIGINT NOT NULL, target_identity TEXT NOT NULL DEFAULT '')").Error; err != nil {
 		t.Fatalf("migrate auto-link grants: %v", err)
 	}
@@ -900,6 +905,7 @@ func TestConfigImportV2RejectsArchivedTaskActiveLinkAndProviderDrift(t *testing.
 
 	archivedTarget := openConfigHandlerTestDB(t)
 	migrateConfigAssetGraphDB(t, archivedTarget)
+	seedConfigV2PriorManagedHistory(t, archivedTarget)
 	node := model.Node{Name: "asset-node", Host: "10.80.0.99", Port: 22, Username: "root", AuthType: "key", BackupDir: "asset-node"}
 	if err := archivedTarget.Create(&node).Error; err != nil {
 		t.Fatalf("create archived target node: %v", err)
@@ -921,6 +927,7 @@ func TestConfigImportV2RejectsArchivedTaskActiveLinkAndProviderDrift(t *testing.
 
 	liveTarget := openConfigHandlerTestDB(t)
 	migrateConfigAssetGraphDB(t, liveTarget)
+	seedConfigV2PriorManagedHistory(t, liveTarget)
 	liveNode := model.Node{Name: "asset-node", Host: "10.80.0.88", Port: 22, Username: "root", AuthType: "key", BackupDir: "asset-node"}
 	if err := liveTarget.Create(&liveNode).Error; err != nil {
 		t.Fatalf("create live target node: %v", err)

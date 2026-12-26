@@ -29,7 +29,7 @@ func setupIntegrationAppAwareTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("failed to get sql db: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&model.AppCredential{}, &model.Policy{}, &model.RestoreDrillEvidence{}); err != nil {
+	if err := db.AutoMigrate(&model.AppCredential{}, &model.Policy{}, &model.Task{}, &model.PolicyNode{}, &model.RestoreDrillEvidence{}); err != nil {
 		t.Fatalf("failed to migrate: %v", err)
 	}
 	return db

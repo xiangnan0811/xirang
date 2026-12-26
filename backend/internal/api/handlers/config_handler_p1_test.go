@@ -70,6 +70,7 @@ func migrateP1ConfigImport(t *testing.T, db *gorm.DB) {
 	); err != nil {
 		t.Fatalf("migrate config import P1 tables: %v", err)
 	}
+	migrateAutoLinkGrants(t, db)
 }
 
 func warningCodes(result configImportResult) map[string]bool {

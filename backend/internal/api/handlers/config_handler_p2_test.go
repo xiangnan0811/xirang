@@ -2000,7 +2000,7 @@ func runConfigNameMappingConcurrentMissingNameSQLite(t *testing.T) {
 	rawCallback := fmt.Sprintf("test:name-mapping-missing-name-sqlite-reservation-%d", handlerTestDBSequence.Add(1))
 	if err := second.Callback().Raw().After("gorm:raw").Register(rawCallback, func(tx *gorm.DB) {
 		querySQL := strings.ToLower(tx.Statement.SQL.String())
-		if !strings.Contains(querySQL, "update system_settings set key = key where 1 = 0") {
+		if !strings.Contains(querySQL, "update tasks set id = id where 0") {
 			return
 		}
 		reservationErrorOnce.Do(func() { reservationError <- tx.Error })
@@ -2070,7 +2070,12 @@ func runConfigNameMappingConcurrentMissingNamePostgres(t *testing.T) {
 	first, second := openConfigHandlerTestDBPairForEngine(t, "postgres")
 	migrateP1ConfigImport(t, first)
 
-	ready := make(chan struct{}, 2)
+	observer, err := first.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := make(chan int, 1)
+	waiter := make(chan int, 1)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseAll := func() {
@@ -2082,64 +2087,73 @@ func runConfigNameMappingConcurrentMissingNamePostgres(t *testing.T) {
 		importWG.Wait()
 	}()
 
-	for index, db := range []*gorm.DB{first, second} {
-		db := db
-		var reachedOnce sync.Once
-		callback := fmt.Sprintf("test:name-mapping-missing-name-postgres-%d", index)
-		if err := db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
-			if configNameMappingTable(tx) != "nodes" {
-				return
-			}
-			reachedOnce.Do(func() {
-				ready <- struct{}{}
+	// The automation lock serializes importers before inventory. Hold the
+	// first inventory open and prove the second transaction waits on it.
+	const callback = "test:name-mapping-missing-name-postgres"
+	var firstOnce, secondOnce sync.Once
+	if err := first.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if configNameMappingTable(tx) == "nodes" {
+			firstOnce.Do(func() {
+				pid, err := configNameMappingBackendPID(tx.Statement.ConnPool)
+				if err != nil {
+					t.Errorf("holder PID: %v", err)
+				}
+				holder <- pid
 				<-release
 			})
-		}); err != nil {
-			t.Fatalf("register PostgreSQL missing-name barrier: %v", err)
 		}
-		t.Cleanup(func() { _ = db.Callback().Query().Remove(callback) })
+	}); err != nil {
+		t.Fatal(err)
 	}
-
+	t.Cleanup(func() { _ = first.Callback().Query().Remove(callback) })
+	if err := second.Callback().Raw().Before("gorm:raw").Register(callback, func(tx *gorm.DB) {
+		if strings.Contains(tx.Statement.SQL.String(), "pg_advisory_xact_lock") {
+			secondOnce.Do(func() {
+				pid, err := configNameMappingBackendPID(tx.Statement.ConnPool)
+				if err != nil {
+					t.Errorf("waiter PID: %v", err)
+				}
+				waiter <- pid
+			})
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = second.Callback().Raw().Remove(callback) })
 	payload := configNameMappingConcurrentMissingNamePayload(t)
-	outcomes := make(chan configNameMappingImportOutcome, 2)
-	for _, db := range []*gorm.DB{first, second} {
-		db := db
+	start := func(db *gorm.DB, ready <-chan int) (int, <-chan configNameMappingImportOutcome) {
+		done := make(chan configNameMappingImportOutcome, 1)
 		importWG.Add(1)
 		go func() {
 			defer importWG.Done()
 			response, result, requestErr := configNameMappingImportRequest(NewConfigHandler(db, settings.NewService(db)), "overwrite", payload)
-			outcomes <- configNameMappingImportOutcome{response: response, result: result, err: requestErr}
+			done <- configNameMappingImportOutcome{response: response, result: result, err: requestErr}
 		}()
-	}
-	for range 2 {
-		waitConfigNameMappingChannel(t, ready, "PostgreSQL concurrent missing-name inventory reads")
-	}
-	releaseAll()
-
-	successes := 0
-	rejections := 0
-	for range 2 {
 		select {
-		case got := <-outcomes:
-			if got.err != nil {
-				t.Fatalf("PostgreSQL concurrent missing-name response decode: %v", got.err)
+		case pid := <-ready:
+			return pid, done
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for PostgreSQL importer PID")
+			return 0, nil
+		}
+	}
+	holderPID, created := start(first, holder)
+	waiterPID, updated := start(second, waiter)
+	waitConfigNameMappingPostgresBlock(t, observer, waiterPID, holderPID, "concurrent missing-name import")
+	releaseAll()
+	assertImport := func(done <-chan configNameMappingImportOutcome, wantCreated, wantUpdated int) {
+		t.Helper()
+		select {
+		case got := <-done:
+			if got.err != nil || got.response.Code != http.StatusOK || got.result.Imported != 2 || got.result.Created != wantCreated || got.result.Updated != wantUpdated {
+				t.Fatalf("PostgreSQL import: want created=%d updated=%d, error=%v result=%+v", wantCreated, wantUpdated, got.err, got.result)
 			}
-			if got.response.Code == http.StatusOK && got.result.Imported == 2 && got.result.Created == 2 {
-				successes++
-				continue
-			}
-			if got.response.Code != http.StatusOK || (got.result.Imported == 0 && got.result.Rejected > 0) {
-				rejections++
-				continue
-			}
-			t.Fatalf("PostgreSQL concurrent missing-name result was neither a unique success nor an explicit rejection: status=%d result=%+v body=%s", got.response.Code, got.result, got.response.Body.String())
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for PostgreSQL concurrent missing-name import")
 		}
 	}
-	if successes != 1 || rejections != 1 {
-		t.Fatalf("PostgreSQL concurrent missing-name imports successes=%d rejections=%d, want one of each", successes, rejections)
-	}
+	assertImport(created, 2, 0)
+	assertImport(updated, 0, 2)
 	assertConfigNameMappingConcurrentMissingNamePair(t, first, "postgres")
 }
 

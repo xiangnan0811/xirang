@@ -34,7 +34,7 @@ func setupCredentialTestDB(t *testing.T) *gorm.DB {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	// 创建 app_credentials 表 + policies 表（Policy 模型用）
-	if err := db.AutoMigrate(&model.AppCredential{}, &model.Policy{}); err != nil {
+	if err := db.AutoMigrate(&model.AppCredential{}, &model.Policy{}, &model.Task{}); err != nil {
 		t.Fatalf("failed to migrate: %v", err)
 	}
 	// This reference table is created by the composed-sources SQL migration.
