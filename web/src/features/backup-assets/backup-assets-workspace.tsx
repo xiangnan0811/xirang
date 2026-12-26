@@ -24,6 +24,7 @@ import { getAuthSessionGeneration, type SessionExpiryReturn } from "@/lib/api/co
 import type { AssetRef, CatalogProjection } from "@/types/domain";
 
 import { AssetContextPanel } from "./asset-context-panel";
+import { BACKUP_ASSETS_STATUS_HREF } from "./backup-assets-status-model";
 import {
   type BackupAssetsPreferencesV1,
 } from "./backup-assets-preferences";
@@ -437,8 +438,8 @@ export function BackupAssetsWorkspace({
             ) : null}
             {controller.repositories.error?.code === "feature_disabled" && processingRuntime?.role === "admin" ? (
               <Button variant="outline" size="sm" asChild>
-                <Link to="/app/backups/overview#backup-assets-ga">
-                  {t("backupAssets.ga.openPanel")}
+                <Link to={BACKUP_ASSETS_STATUS_HREF}>
+                  {t("backupAssets.service.open")}
                 </Link>
               </Button>
             ) : null}

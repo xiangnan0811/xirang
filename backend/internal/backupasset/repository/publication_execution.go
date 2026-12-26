@@ -72,6 +72,12 @@ type PublicationService struct {
 	tryWake                    func(string) bool
 	rcloneNativeFactoryBuilder RcloneNativeFactoryBuilder
 	rcloneNativeHealthCheck    func(context.Context, string) (provider.RcloneNativeHealthResult, error)
+	bootstrapRepository        *Service
+}
+
+// SetBootstrapRepository installs the repository service before admission starts.
+func (service *PublicationService) SetBootstrapRepository(repository *Service) {
+	service.bootstrapRepository = repository
 }
 
 func NewPublicationService(dependencies PublicationDependencies) (*PublicationService, error) {
@@ -162,6 +168,11 @@ func (service *PublicationService) prepareDisabled(ctx context.Context, run publ
 		_ = token.Close()
 		return nil, err
 	}
+	if token.Mode() != publication.AdmissionManaged && protectionReason == "installation_managed_history" && bindingProviderForTask(run.Task) == backupasset.ProviderRsync && service.bootstrapRepository != nil {
+		if err := service.authorizeIsolatedRsyncBackup(ctx, run); err == nil {
+			return newPublicationExecution(service, publication.ModeCompatibility, token, nil, nil, ctx), nil
+		}
+	}
 	if token.Mode() == publication.AdmissionManaged || protectionReason != "" {
 		service.metrics.ObserveLegacyBlocked(publication.OperationLegacyBackup)
 		_ = token.Close()
@@ -198,6 +209,22 @@ func (service *PublicationService) prepareEvidence(ctx context.Context, run publ
 	}
 	switch bindingProviderForTask(taskEntity) {
 	case backupasset.ProviderRestic:
+		var links int64
+		if err := service.db.WithContext(ctx).Model(&model.TaskRepositoryLink{}).Where("task_id = ? AND unlinked_at IS NULL", run.Task.ID).Count(&links).Error; err != nil {
+			_ = token.Close()
+			return nil, err
+		}
+		if links == 0 {
+			grant, err := service.authorizePristineResticBackup(ctx, run, nil, "")
+			if err != nil {
+				_ = token.Close()
+				return nil, err
+			}
+			execution := newPublicationExecution(service, publication.ModeResticBootstrap, token, nil, nil, ctx)
+			execution.resticBootstrapGrant = &grant
+			execution.resticBootstrapRun = run
+			return execution, nil
+		}
 		return service.prepareResticEvidence(ctx, run, manualRun, token)
 	case backupasset.ProviderRsync:
 		return service.prepareRsyncPublication(ctx, run, token)
@@ -840,16 +867,18 @@ func providerCommitReplayMatches(point model.RecoveryPoint, attempt provider.Res
 }
 
 type publicationExecution struct {
-	service    *PublicationService
-	mode       publication.ExecutionMode
-	token      publication.AdmissionToken
-	attempt    *provider.ResticAttemptV1
-	context    context.Context
-	cancel     context.CancelCauseFunc
-	heartbeat  chan struct{}
-	heartbeatW sync.WaitGroup
-	stopOnce   sync.Once
-	closeOnce  sync.Once
+	service              *PublicationService
+	mode                 publication.ExecutionMode
+	token                publication.AdmissionToken
+	attempt              *provider.ResticAttemptV1
+	context              context.Context
+	cancel               context.CancelCauseFunc
+	heartbeat            chan struct{}
+	heartbeatW           sync.WaitGroup
+	stopOnce             sync.Once
+	closeOnce            sync.Once
+	resticBootstrapGrant *autoLinkGrant
+	resticBootstrapRun   publication.Run
 }
 
 func newPublicationExecution(service *PublicationService, mode publication.ExecutionMode, token publication.AdmissionToken, attempt *provider.ResticAttemptV1, config *backupasset.LeaseConfig, parent context.Context) *publicationExecution {
@@ -866,6 +895,24 @@ func newPublicationExecution(service *PublicationService, mode publication.Execu
 }
 
 func (execution *publicationExecution) Mode() publication.ExecutionMode { return execution.mode }
+func (execution *publicationExecution) ResticBootstrapIdentity() string {
+	if execution == nil || execution.mode != publication.ModeResticBootstrap || execution.resticBootstrapGrant == nil {
+		return ""
+	}
+	return execution.resticBootstrapGrant.TargetIdentity
+}
+
+func (execution *publicationExecution) ConfirmResticBootstrap(ctx context.Context, identity string) error {
+	if execution == nil || execution.mode != publication.ModeResticBootstrap || execution.resticBootstrapGrant == nil {
+		return fmt.Errorf("%w: Restic bootstrap authorization unavailable", backupasset.ErrInvalidState)
+	}
+	grant, err := execution.service.authorizePristineResticBackup(ctx, execution.resticBootstrapRun, execution.resticBootstrapGrant, identity)
+	if err == nil {
+		execution.resticBootstrapGrant = &grant
+	}
+	return err
+}
+
 func (execution *publicationExecution) Attempt() *provider.TaggedPublicationAttempt {
 	if execution == nil || execution.attempt == nil {
 		return nil
@@ -939,7 +986,7 @@ func (execution *publicationExecution) abandonAfterFinalizationFailure(err error
 }
 
 func (execution *publicationExecution) CompleteCompatibility(_ context.Context) error {
-	if execution == nil || execution.mode != publication.ModeCompatibility {
+	if execution == nil || (execution.mode != publication.ModeCompatibility && execution.mode != publication.ModeResticBootstrap) {
 		return fmt.Errorf("%w: compatibility completion is unavailable", backupasset.ErrInvalidState)
 	}
 	execution.closeAdmission()

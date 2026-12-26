@@ -83,6 +83,23 @@ func migrateConfigAssetGraphDB(t *testing.T, db *gorm.DB) {
 	); err != nil {
 		t.Fatalf("migrate config asset graph: %v", err)
 	}
+	migrateAutoLinkGrants(t, db)
+}
+
+func migrateAutoLinkGrants(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	if err := db.Exec("CREATE TABLE IF NOT EXISTS backup_asset_auto_links (task_id BIGINT PRIMARY KEY, fingerprint VARCHAR(64) NOT NULL, actor_id BIGINT NOT NULL, target_identity TEXT NOT NULL DEFAULT '')").Error; err != nil {
+		t.Fatalf("migrate auto-link grants: %v", err)
+	}
+}
+
+func seedConfigV2PriorManagedHistory(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	now := time.Now().UTC()
+	latch := model.BackupAssetManagedHistoryLatch{ID: "installation", Scope: "installation", FirstSemantics: "native_snapshot", FirstOrigin: "publication", FirstSeenAt: now, CreatedAt: now, UpdatedAt: now}
+	if err := db.Create(&latch).Error; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func seedConfigV2SharedAssetGraph(t *testing.T, db *gorm.DB) (model.Task, model.Task) {
@@ -445,6 +462,7 @@ func TestConfigImportV2SharedRepositoryRemapAndRepeatIdempotency(t *testing.T) {
 			t.Fatalf("create target task %s: %v", name, err)
 		}
 	}
+	seedConfigV2PriorManagedHistory(t, target)
 
 	first := serveConfigImport(t, target, exported)
 	if first.Code != http.StatusOK {
@@ -809,6 +827,7 @@ func TestConfigImportV2DuplicateActiveLinkConflicts(t *testing.T) {
 			t.Fatalf("create target task %s: %v", name, err)
 		}
 	}
+	seedConfigV2PriorManagedHistory(t, target)
 	if response := serveConfigImport(t, target, firstBody); response.Code != http.StatusOK {
 		t.Fatalf("first import status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -886,6 +905,7 @@ func TestConfigImportV2RejectsArchivedTaskActiveLinkAndProviderDrift(t *testing.
 
 	archivedTarget := openConfigHandlerTestDB(t)
 	migrateConfigAssetGraphDB(t, archivedTarget)
+	seedConfigV2PriorManagedHistory(t, archivedTarget)
 	node := model.Node{Name: "asset-node", Host: "10.80.0.99", Port: 22, Username: "root", AuthType: "key", BackupDir: "asset-node"}
 	if err := archivedTarget.Create(&node).Error; err != nil {
 		t.Fatalf("create archived target node: %v", err)
@@ -907,6 +927,7 @@ func TestConfigImportV2RejectsArchivedTaskActiveLinkAndProviderDrift(t *testing.
 
 	liveTarget := openConfigHandlerTestDB(t)
 	migrateConfigAssetGraphDB(t, liveTarget)
+	seedConfigV2PriorManagedHistory(t, liveTarget)
 	liveNode := model.Node{Name: "asset-node", Host: "10.80.0.88", Port: 22, Username: "root", AuthType: "key", BackupDir: "asset-node"}
 	if err := liveTarget.Create(&liveNode).Error; err != nil {
 		t.Fatalf("create live target node: %v", err)
@@ -941,6 +962,7 @@ func TestConfigImportV2RejectsArchivedTaskActiveLinkAndProviderDrift(t *testing.
 
 func seedConfigV2ImportTarget(t *testing.T, db *gorm.DB) {
 	t.Helper()
+	seedConfigV2PriorManagedHistory(t, db)
 	node := model.Node{Name: "asset-node", Host: "10.80.0.40", Port: 22, Username: "root", AuthType: "key", BackupDir: "asset-node"}
 	if err := db.Create(&node).Error; err != nil {
 		t.Fatalf("create target node: %v", err)
@@ -1236,6 +1258,7 @@ func TestConfigImportV2RejectsIllegalRetentionPolicyRevisionAndStatus(t *testing
 		mutate(policy)
 		policies[0] = policy
 		data["backup_retention_policies"] = policies
+		data["task_repository_links"] = []any{}
 		payload["data"] = data
 		body, err := json.Marshal(payload)
 		if err != nil {

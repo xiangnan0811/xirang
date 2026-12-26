@@ -83,7 +83,7 @@ type LineageSummary struct {
 }
 
 func (service *Service) List(ctx context.Context, request RepositoryListRequest, scope VisibilityScope, requestContext RequestContext) (RepositoryPage, error) {
-	if err := service.ensureEnabled(requestContext.CorrelationID); err != nil {
+	if err := service.ensureBusinessLive(requestContext.CorrelationID); err != nil {
 		return RepositoryPage{}, err
 	}
 	if service.db == nil {
@@ -146,7 +146,7 @@ func (service *Service) List(ctx context.Context, request RepositoryListRequest,
 }
 
 func (service *Service) Detail(ctx context.Context, repositoryID string, scope VisibilityScope, requestContext RequestContext) (RepositoryView, error) {
-	if err := service.ensureEnabled(requestContext.CorrelationID); err != nil {
+	if err := service.ensureBusinessLive(requestContext.CorrelationID); err != nil {
 		return RepositoryView{}, err
 	}
 	if service.db == nil {

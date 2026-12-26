@@ -1,13 +1,17 @@
 import React, { Suspense, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { DatabaseBackup, Info, RotateCcw, SearchCode } from "lucide-react";
+import { DatabaseBackup, FolderOpen, Info, RotateCcw, SearchCode } from "lucide-react";
 import { DatabaseRepairDialog } from "@/components/database-repair-dialog";
 import { TaskRcloneVersioningDialog } from "@/components/task-rclone-versioning-dialog";
 import { TaskRsyncVersioningDialog } from "@/components/task-rsync-versioning-dialog";
 import { TaskPreviewConnectDialog } from "@/components/task-preview-connect-dialog";
+import { Link } from "react-router-dom";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { BackupAssetsTaskContextLink } from "@/features/backup-assets/backup-assets-task-context-link";
+import type { BackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
+import { TaskBackupFilesImpact } from "@/features/backup-assets/task-backup-files-impact";
 import {
+  backupAssetsRecoveryPointHref,
   backupAssetsRestoreHref,
   backupAssetsSearchHref,
 } from "@/features/backup-assets/backup-assets-route-state";
@@ -20,6 +24,8 @@ const TaskEditorDialog = React.lazy(() =>
 const TaskComposedSetupDialog = React.lazy(() =>
   import("@/components/task-composed-setup-dialog").then((m) => ({ default: m.TaskComposedSetupDialog }))
 );
+import type { BackupGaReadiness } from "@/lib/api/backup-ga-api";
+import { taskFilesEntry } from "@/pages/tasks-page.actions-menu.utils";
 import { TaskRunDetail } from "@/components/task-run-detail";
 import { TaskRunHistory } from "@/components/task-run-history";
 import { Button } from "@/components/ui/button";
@@ -76,6 +82,13 @@ export interface TasksPageDialogsProps {
   onRsyncVersioningUpdated: () => void | Promise<void>;
   previewConnectTask: TaskRecord | null;
   setPreviewConnectTask: (task: TaskRecord | null) => void;
+  /** Set when the user asked to view files, so linking and indexing start without another step. */
+  previewConnectAutoStart?: boolean;
+  /** Execution history: view the task's current backup files, linking them first when needed. */
+  onViewHistoryTaskFiles?: (task: TaskRecord) => void;
+  canBrowseBackupData?: boolean;
+  assetIssues?: BackupAssetsTaskIssues;
+  assetsStatus?: BackupGaReadiness | null;
   /** Restores focus to the preview opener, or to the versioning opener after a handoff. */
   previewConnectOnCloseAutoFocus?: DialogCloseAutoFocus;
   onPreviewConnected?: () => void | Promise<void>;
@@ -141,6 +154,11 @@ export function TasksPageDialogs({
   onRsyncVersioningUpdated,
   previewConnectTask,
   setPreviewConnectTask,
+  previewConnectAutoStart = false,
+  onViewHistoryTaskFiles,
+  canBrowseBackupData = false,
+  assetIssues,
+  assetsStatus = null,
   previewConnectOnCloseAutoFocus,
   onPreviewConnected,
   canConnectTaskPreview,
@@ -238,6 +256,12 @@ export function TasksPageDialogs({
     ? tasks.find((candidate) => candidate.id === databaseRepairTask.id) ?? databaseRepairTask
     : null;
 
+  const liveHistoryTask = historyTask ? tasks.find((candidate) => candidate.id === historyTask.id) ?? historyTask : null;
+  // Composed tasks already have their own entry below.
+  const historyFiles = liveHistoryTask && liveHistoryTask.executorType === "rsync"
+    ? taskFilesEntry(liveHistoryTask, { canConnectTaskPreview, canBrowseBackupData })
+    : null;
+
   const deleteTaskName = deleteConfirmTask
     ? deleteConfirmTask.name || deleteConfirmTask.policyName
     : "";
@@ -285,6 +309,7 @@ export function TasksPageDialogs({
             if (!nextOpen) setPreviewConnectTask(null);
           }}
           task={livePreviewConnectTask}
+          autoStart={previewConnectAutoStart}
           token={authToken}
           onCloseAutoFocus={previewConnectOnCloseAutoFocus}
           onConnected={onPreviewConnected}
@@ -379,7 +404,43 @@ export function TasksPageDialogs({
             <DialogDescription>
               {t("tasks.executionRecord", { id: historyTask?.id })}
             </DialogDescription>
-            {!selectedRun && <div className="mr-8 flex flex-wrap gap-2">
+            {liveHistoryTask ? (
+              <TaskBackupFilesImpact
+                detailed
+                className="mr-8"
+                codes={assetIssues?.get(liveHistoryTask.id)}
+                status={assetsStatus}
+              />
+            ) : null}
+            <div className="mr-8 flex flex-wrap items-center gap-2 empty:hidden">
+              {liveHistoryTask && historyFiles?.kind === "open" ? (
+                <Button size="sm" variant="outline" asChild>
+                  <Link to={backupAssetsRecoveryPointHref(liveHistoryTask.id, historyFiles.recoveryPointId)}>
+                    <FolderOpen className="mr-1 size-3.5" aria-hidden="true" />
+                    {t("backupAssets.actions.openTaskContext")}
+                  </Link>
+                </Button>
+              ) : null}
+              {liveHistoryTask && historyFiles?.kind === "connect" && onViewHistoryTaskFiles ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={historyFiles.disabled}
+                  onClick={() => {
+                    setHistoryTask(null);
+                    setSelectedRun(null);
+                    onViewHistoryTaskFiles(liveHistoryTask);
+                  }}
+                >
+                  <FolderOpen className="mr-1 size-3.5" aria-hidden="true" />
+                  {t("backupAssets.actions.openTaskContext")}
+                </Button>
+              ) : null}
+              {historyFiles?.kind === "connect" && historyFiles.disabled ? (
+                <span className="text-xs text-muted-foreground">{t("tasks.previewConnectDisabledActive")}</span>
+              ) : null}
+              {!selectedRun ? <>
               {historyTask?.executorType === "restic" && (
                 <>
                   <BackupAssetsTaskContextLink taskId={historyTask.id} />
@@ -431,7 +492,8 @@ export function TasksPageDialogs({
                   </Button>
                 </>
               )}
-            </div>}
+              </> : null}
+            </div>
             {!selectedRun && historyTask?.executorType === "composed" ? (
               <p className="mr-8 flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground">
                 <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />

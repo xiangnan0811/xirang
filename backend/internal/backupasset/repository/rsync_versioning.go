@@ -337,7 +337,7 @@ func (service *Service) ActivateRsyncVersioning(ctx context.Context, request bac
 	if service == nil || service.db == nil || service.keyring == nil || service.preflights == nil {
 		return backupasset.RsyncVersioningActivationResult{}, fmt.Errorf("%w: Rsync versioning activation dependencies are unavailable", backupasset.ErrInvalidState)
 	}
-	transitioner, ok := service.admission.(publication.FeatureTransitioner)
+	transitioner, ok := service.admission.(managedDrainer)
 	if !ok || transitioner == nil {
 		return backupasset.RsyncVersioningActivationResult{}, fmt.Errorf("%w: Rsync versioning activation admission transition is unavailable", backupasset.ErrInvalidState)
 	}
@@ -357,8 +357,11 @@ func (service *Service) ActivateRsyncVersioning(ctx context.Context, request bac
 	if record.evidence.TaskID != request.TaskID || record.evidence.ExpectedTaskRevision != request.ExpectedTaskRevision {
 		return backupasset.RsyncVersioningActivationResult{}, fmt.Errorf("%w: Rsync versioning preflight does not match Task revision", backupasset.ErrConflict)
 	}
+	if err := guardAutomationRisk(ctx, service.db, request.TaskID); err != nil {
+		return backupasset.RsyncVersioningActivationResult{}, err
+	}
 	var activation rsyncVersioningActivationState
-	if err := transitioner.TransitionFeature(ctx, true, func() error {
+	if err := transitioner.DrainManaged(ctx, func() error {
 		current, ok := service.preflights.get(request.PreflightID)
 		if !ok || current.evidence.Digest != record.evidence.Digest || current.repositoryID != record.repositoryID ||
 			current.linkID != record.linkID || current.rawBindingID != record.rawBindingID {
@@ -987,6 +990,9 @@ func (service *Service) activateRsyncVersioningWithPreflight(ctx context.Context
 
 	var activation rsyncVersioningActivationState
 	err = service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockAndGuardAutomation(ctx, tx, request.TaskID); err != nil {
+			return err
+		}
 		lockedPlan := plan
 		lockedPlan.rawBindingID = record.rawBindingID
 		repository, taskEntity, link, binding, lockErr := lockAndVerifyRsyncLegacyAuthorityTx(

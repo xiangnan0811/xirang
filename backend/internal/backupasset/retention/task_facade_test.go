@@ -42,6 +42,7 @@ func TestLifecycleManagedTaskFacadeSelectsOnlyExactHandoffRecoveryPointIDs(t *te
 	for index, pointID := range handoffIDs {
 		capturedAt := now.Add(time.Duration(index) * time.Minute)
 		point := newSelectionPoint(pointID, repositoryID, &taskID, capturedAt, 2)
+		point.LineageJSON = testRetentionLineage(t, taskID, linkID, now)
 		point.PointRevision = int64(index + 4)
 		if err := db.Create(&point).Error; err != nil {
 			t.Fatalf("seed handoff point %d: %v", index, err)
@@ -52,6 +53,7 @@ func TestLifecycleManagedTaskFacadeSelectsOnlyExactHandoffRecoveryPointIDs(t *te
 	outsideID := testOpaqueID(806)
 	outsideCapturedAt := now.Add(-24 * time.Hour)
 	outsidePoint := newSelectionPoint(outsideID, repositoryID, &taskID, outsideCapturedAt, 2)
+	outsidePoint.LineageJSON = testRetentionLineage(t, taskID, linkID, now)
 	outsidePoint.PointRevision = 8
 	if err := db.Create(&outsidePoint).Error; err != nil {
 		t.Fatalf("seed outside handoff point: %v", err)
@@ -82,9 +84,26 @@ func TestLifecycleManagedTaskFacadeSelectsOnlyExactHandoffRecoveryPointIDs(t *te
 	if err != nil {
 		t.Fatalf("NewManagedTaskRetentionFacade: %v", err)
 	}
-	if err := facade.EnforceManagedRetention(context.Background(), task.ManagedRecoveryPointRetentionRequest{
+	request := task.ManagedRecoveryPointRetentionRequest{
 		TaskID: taskID, PolicyID: 91, RepositoryID: repositoryID, RecoveryPointIDs: handoffIDs,
-	}); err != nil {
+	}
+	denied := errors.New("retention admission denied")
+	worker := &Worker{coordinator: coordinator}
+	worker.SetClaimAdmission(func(_ context.Context, tx *gorm.DB, gotRepository string) error {
+		if tx == nil || gotRepository != repositoryID {
+			t.Fatalf("claim admission transaction/repository mismatch: %q", gotRepository)
+		}
+		return denied
+	})
+	if err := facade.EnforceManagedRetention(context.Background(), request); !errors.Is(err, denied) {
+		t.Fatalf("facade admission error=%v, want denial", err)
+	}
+	var deniedCount int64
+	if err := db.Model(&model.RecoveryPointLifecycleAttempt{}).Count(&deniedCount).Error; err != nil || deniedCount != 0 {
+		t.Fatalf("denied claims=%d err=%v", deniedCount, err)
+	}
+	worker.SetClaimAdmission(nil)
+	if err := facade.EnforceManagedRetention(context.Background(), request); err != nil {
 		t.Fatalf("EnforceManagedRetention: %v", err)
 	}
 	var attempts []model.RecoveryPointLifecycleAttempt
@@ -151,6 +170,7 @@ func TestLifecycleManagedTaskFacadeRollsBackAllClaimsOnTaskPolicyOrLaterPointDri
 			}
 			for pointIndex, pointID := range pointIDs {
 				point := newSelectionPoint(pointID, repositoryID, &taskID, now.Add(time.Duration(pointIndex)*time.Minute), 2)
+				point.LineageJSON = testRetentionLineage(t, taskID, linkID, now)
 				point.PointRevision = int64(pointIndex + 1)
 				if err := db.Create(&point).Error; err != nil {
 					t.Fatalf("seed managed point %d: %v", pointIndex, err)

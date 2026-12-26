@@ -236,6 +236,9 @@ func TestTaskWritesRedactPreviewAndOmitActivity(t *testing.T) {
 			if err := db.AutoMigrate(&model.Node{}, &model.NodeOwner{}, &model.Task{}); err != nil {
 				t.Fatal(err)
 			}
+			if err := db.Create(&model.User{ID: 42, Username: "write-preview-user", Role: tc.role, PasswordHash: "fixture"}).Error; err != nil {
+				t.Fatal(err)
+			}
 			node := model.Node{Name: "write-preview", Host: "write-preview", Username: "root", AuthType: "key", BackupDir: "write-preview"}
 			if err := db.Create(&node).Error; err != nil {
 				t.Fatal(err)

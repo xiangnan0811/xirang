@@ -29,7 +29,7 @@ Catalog `security_state=sealed` 证明 locator 已认证加密，不是非秘密
 ## API、审计与 overlay
 
 - 查询使用 `POST /api/v1/asset-search`，AST/scope/cursor 在 body；不放 GET URL。未知 schema/op/field、坏 exact scope、任一限额超限拒绝整个查询。
-- `backup_assets.enabled` 默认 false；所有请求使用 `FeatureLive`，关闭时在 Search key/projection/proof lookup、audit mutation 或 Provider access 前返回。metadata maintenance 的显式生命周期例外见各 owner 合同。
+- `backup_assets.enabled` 默认请求启用。搜索请求使用 `FeatureLive`，关闭时在 Search key/projection/proof lookup、audit mutation 或 Provider access 前返回。metadata maintenance 的显式生命周期例外见各 owner 合同。
 - ticket issue/search verify 的 `asset.secret_reveal` 只允许 Admin，Operator 有有效 proof 也拒绝。step-up 发行路由不是该角色边界的替代。
 - 成功查询后的必要 Search audit 写失败必须使 HTTP 请求失败，不能返回 hits。503 也可由其他 unavailable 原因产生，不能仅凭状态码宣称审计故障。
 - 收藏、批量收藏、标签 assignment、recent mutation 必须在同一事务中先 `AuthorizeAsset(ctx, tx, actor, ref)`，然后 idempotency replay/write；事务外授权不够。overlay 不创建 hold、不改 retention、不复制 source metadata、不写 Provider bytes。

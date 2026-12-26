@@ -94,7 +94,7 @@ func (service *Service) createIdempotency(
 }
 
 func (service *Service) CleanupIdempotency(ctx context.Context, limit int) (int64, error) {
-	if err := service.ensureFeatureEnabled(); err != nil {
+	if err := service.ensureMaintenanceEnabled(ctx); err != nil {
 		return 0, err
 	}
 	if limit <= 0 || limit > 100000 {

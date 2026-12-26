@@ -994,12 +994,16 @@ func TestResolveLifecycleDeletePointSharedResticProducerUsesDurableBindingOwnerP
 		RemoveSchedule: func(uint) error { return nil },
 		Now:            func() time.Time { return ownerUnlinkedAt },
 	})
-	archiveResult, err := archiveService.Archive(context.Background(), fixture.task.ID)
-	if err != nil {
-		t.Fatalf("archive Restic binding owner task: %v", err)
+	if _, err := archiveService.Archive(context.Background(), fixture.task.ID); !errors.Is(err, taskservice.ErrTaskArchiveSharedBinding) {
+		t.Fatalf("archive of active shared owner: %v", err)
 	}
-	if !archiveResult.Archived || !archiveResult.Unlinked || archiveResult.ProviderBytesDeleted {
-		t.Fatalf("archive Restic binding owner result=%+v, want archived/unlinked and provider_bytes_deleted=false", archiveResult)
+	// Before the archive guard was introduced a shared owner could already
+	// have been archived. Retain that historical deletion-proof regression.
+	if err := fixture.db.Model(&fixture.task).Updates(map[string]any{"archived_at": ownerUnlinkedAt, "enabled": false}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Model(&fixture.link).Update("unlinked_at", ownerUnlinkedAt).Error; err != nil {
+		t.Fatal(err)
 	}
 	var ownerLink model.TaskRepositoryLink
 	if err := fixture.db.First(&ownerLink, "id = ?", fixture.link.ID).Error; err != nil {

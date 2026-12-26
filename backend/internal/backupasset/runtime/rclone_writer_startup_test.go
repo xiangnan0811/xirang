@@ -18,6 +18,7 @@ import (
 func TestRcloneHistoricalWriterBlocksStartupAndReenable(t *testing.T) {
 	t.Run("sqlite", func(t *testing.T) {
 		db := openRuntimeTestDB(t)
+		seedAutomationState(t, db)
 		prepareRuntimeIdentityFixture(t, db)
 		if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{},
 			&model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.RecoveryPointLease{},

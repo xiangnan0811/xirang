@@ -1026,7 +1026,7 @@ func newRclonePortableVersioningWorkflowFixtureWithDB(t *testing.T, db *gorm.DB)
 		t.Fatal(err)
 	}
 	admission := &rsyncVersioningManagedAdmission{publicationAdmission: &publicationAdmission{
-		mode: publication.AdmissionPristineLegacy, generation: 1,
+		mode: publication.AdmissionManaged, generation: 1,
 	}}
 	lease, err := backupasset.NewLeaseService(db, func() time.Time { return now }, backupasset.LeaseConfig{
 		Duration: 5 * time.Minute, Heartbeat: time.Minute, AbsoluteDeadline: 168 * time.Hour,
@@ -1113,7 +1113,7 @@ func newRcloneNativeVersioningWorkflowFixture(t *testing.T) *rcloneNativeVersion
 		t.Fatal(err)
 	}
 	admission := &rsyncVersioningManagedAdmission{publicationAdmission: &publicationAdmission{
-		mode: publication.AdmissionPristineLegacy, generation: 1,
+		mode: publication.AdmissionManaged, generation: 1,
 	}}
 	lease, err := backupasset.NewLeaseService(db, func() time.Time { return now }, backupasset.LeaseConfig{
 		Duration: 5 * time.Minute, Heartbeat: time.Minute, AbsoluteDeadline: 168 * time.Hour,

@@ -675,12 +675,13 @@ func assertRcloneUnknownRestart(t *testing.T, fixture *rcloneHTTPFixture, binary
 	startupClass, readinessClass := "blocked", "ready"
 	if startupErr == nil {
 		startupClass = "core_started_feature_disabled"
-		if live || (!errors.Is(gateErr, ga.ErrEnablementBlocked) && !errors.Is(gateErr, ga.ErrEnablementAckRequired)) {
-			t.Fatalf("restart reported success with managed feature ready: requested=%t live=%t readiness=%s/%s", requested, live, report.Snapshot.Class, report.Snapshot.Status)
+		if live {
+			t.Fatalf("restart reported success with managed feature live: requested=%t readiness=%s/%s", requested, report.Snapshot.Class, report.Snapshot.Status)
 		}
-		if errors.Is(gateErr, ga.ErrEnablementAckRequired) {
-			readinessClass = "ack_required"
-		} else {
+		if gateErr != nil {
+			if !errors.Is(gateErr, ga.ErrEnablementBlocked) {
+				t.Fatalf("unexpected readiness error: %v", gateErr)
+			}
 			readinessClass = "blocked"
 		}
 	} else if gateErr != nil {

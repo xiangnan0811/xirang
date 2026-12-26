@@ -1430,14 +1430,33 @@ func TestLifecycleClaimMovesCommittedPointToExpiringWithLeaseFence(t *testing.T)
 		RulesJSON: `{"version":1,"count":{"keep_latest":1}}`, RuleDigest: strings.Repeat("a", 64), EvaluatedAt: now,
 		Points: []SelectedPoint{{RecoveryPointID: pointID, PointRevision: 7, CapabilityRevision: 11}},
 	}
-	attempt, err := coordinator.Claim(context.Background(), ClaimRequest{
-		RecoveryPointID: pointID,
-		Operation:       backupasset.LifecycleRetentionExpire,
-		PolicySelection: &selection,
+	claimRequest := ClaimRequest{RecoveryPointID: pointID, Operation: backupasset.LifecycleRetentionExpire, PolicySelection: &selection}
+	if err := db.Model(&model.BackupRetentionPolicy{}).Where("id = ?", policyID).Update("revision", 4).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.Claim(context.Background(), claimRequest); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("stale selection error=%v", err)
+	}
+	if err := db.Model(&model.BackupRetentionPolicy{}).Where("id = ?", policyID).Update("revision", 3).Error; err != nil {
+		t.Fatal(err)
+	}
+	denied := errors.New("claim denied")
+	coordinator.SetClaimAdmission(func(_ context.Context, tx *gorm.DB, got string) error {
+		if tx == nil || got != repositoryID {
+			t.Fatalf("admission transaction/repository mismatch: %q", got)
+		}
+		return denied
 	})
+	if _, err := coordinator.Claim(context.Background(), claimRequest); !errors.Is(err, denied) {
+		t.Fatalf("denied selection error=%v", err)
+	}
+	assertLifecyclePointState(t, db, pointID, backupasset.RecoveryPointCommitted)
+	coordinator.SetClaimAdmission(nil)
+	attempt, err := coordinator.Claim(context.Background(), claimRequest)
 	if err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
+	coordinator.SetClaimAdmission(func(context.Context, *gorm.DB, string) error { return denied })
 	if attempt.ID != testOpaqueID(603) || attempt.RecoveryPointID != pointID ||
 		attempt.Operation != backupasset.LifecycleRetentionExpire || attempt.Phase != backupasset.LifecyclePhaseSelected ||
 		attempt.TransitionRevision != 1 || attempt.LeaseID == "" || attempt.LeaseFenceTokenHash == "" {

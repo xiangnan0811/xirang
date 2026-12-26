@@ -628,23 +628,16 @@ func TestRclonePreflightRealSSHPortable(t *testing.T) {
 	// Restart before advancing the application clock so the Broker's default
 	// ticket deadline remains a real 20-second wall-clock budget.
 	contentServer.Close()
-	// This is now an existing installation. Complete its real admin inventory
-	// acknowledgment before restart; startup must retain the production gate.
+	// Restart an existing installation after a complete inventory.
 	var readiness struct {
-		Class              string `json:"class"`
-		Status             string `json:"status"`
-		InventoryComplete  bool   `json:"inventory_complete"`
-		InventoryDigest    string `json:"inventory_digest"`
-		AcknowledgedDigest string `json:"acknowledged_digest"`
+		Class             string `json:"class"`
+		Status            string `json:"status"`
+		InventoryComplete bool   `json:"inventory_complete"`
+		InventoryDigest   string `json:"inventory_digest"`
 	}
 	fixture.request(http.MethodPost, "/api/v1/settings/backup-assets/ga/inventory", nil, http.StatusOK, &readiness)
-	if readiness.Class != "existing" || readiness.Status != "ready" || !readiness.InventoryComplete || len(readiness.InventoryDigest) != 64 || readiness.AcknowledgedDigest != "" {
-		t.Fatal("historical installation did not require current inventory acknowledgment")
-	}
-	digest := readiness.InventoryDigest
-	fixture.request(http.MethodPost, "/api/v1/settings/backup-assets/ga/acknowledge", map[string]any{"digest": digest}, http.StatusOK, &readiness)
-	if readiness.Status != "acknowledged" || readiness.InventoryDigest != digest || readiness.AcknowledgedDigest != digest {
-		t.Fatal("admin acknowledgment did not bind the current installation inventory")
+	if readiness.Class != "existing" || readiness.Status != "ready" || !readiness.InventoryComplete || len(readiness.InventoryDigest) != 64 {
+		t.Fatal("historical installation inventory was not ready")
 	}
 	fixture.restart()
 	restartedContentServer, restartedServed := fixture.newPortableHTTPContentServer()

@@ -121,6 +121,7 @@ func TestR306PolicyCreateValuesAndSchedulesAcrossDatabases(t *testing.T) {
 	for _, engine := range []string{"sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
 			db := openR306DB(t, engine, &model.Node{}, &model.Policy{}, &model.PolicyNode{}, &model.Task{})
+			migrateAutoLinkGrants(t, db)
 			node := model.Node{
 				Name: fmt.Sprintf("r306-node-%s", engine), Host: "127.0.0.1", Port: 22,
 				Username: "root", AuthType: "key", BackupDir: "r306-node-" + engine,

@@ -321,8 +321,8 @@ func exerciseTaskUpdateScheduleFailurePreservesConcurrentState(t *testing.T, db 
 	t.Helper()
 	t.Setenv("RSYNC_ALLOWED_SOURCE_PREFIXES", "/data")
 	t.Setenv("RSYNC_ALLOWED_TARGET_PREFIXES", "/backup")
-	if err := db.AutoMigrate(&model.TaskRepositoryLink{}); err != nil {
-		t.Fatalf("migrate task repository links: %v", err)
+	if err := db.AutoMigrate(&model.BackupRepository{}, &model.TaskRepositoryLink{}, &model.RepositoryAccessBinding{}); err != nil {
+		t.Fatalf("migrate task repository assets: %v", err)
 	}
 
 	node := model.Node{

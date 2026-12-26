@@ -89,6 +89,7 @@ func (s *TaskApiService) ArchiveTask(ctx context.Context, taskID uint) (ArchiveR
 // keeps the historical raw executor_config boundary because imports and
 // policy hydration still construct complete configurations.
 type CreateTaskInput struct {
+	AutoLinkGrant     func(context.Context, repository.TaskRepository, uint) error
 	Name              string
 	NodeID            uint
 	PolicyID          *uint
@@ -111,6 +112,7 @@ type CreateTaskInput struct {
 // configuration: settings are a closed non-secret patch and secrets are
 // write-only values.
 type UpdateTaskInput struct {
+	AutoLinkGrant    func(context.Context, repository.TaskRepository, uint) error
 	ExpectedRevision string
 
 	Name               *string
@@ -314,7 +316,12 @@ func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) 
 			taskEntity.Enabled = *input.Enabled
 		}
 		if input.ExecutorType == backupsource.ExecutorType {
-			return syncSourceRefs(ctx, repo, taskEntity.ID, input.BackupSourcesJSON)
+			if err := syncSourceRefs(ctx, repo, taskEntity.ID, input.BackupSourcesJSON); err != nil {
+				return err
+			}
+		}
+		if input.AutoLinkGrant != nil {
+			return input.AutoLinkGrant(ctx, repo, taskEntity.ID)
 		}
 		return nil
 	}
@@ -332,7 +339,24 @@ func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) 
 	if s.runner != nil {
 		if err := s.runner.SyncSchedule(taskEntity); err != nil {
 			s.runner.RemoveSchedule(taskEntity.ID)
-			if rollbackErr := s.taskRepo.Delete(ctx, taskEntity.ID); rollbackErr != nil {
+			var rollbackErr error
+			if input.AutoLinkGrant != nil {
+				rollbackErr = s.taskRepo.RunInTransaction(ctx, func(ctx context.Context, repo repository.TaskRepository) error {
+					revoker, ok := repo.(interface {
+						RevokeAutoLink(context.Context, uint) error
+					})
+					if !ok {
+						return fmt.Errorf("task authorization revocation unavailable")
+					}
+					if err := revoker.RevokeAutoLink(ctx, taskEntity.ID); err != nil {
+						return err
+					}
+					return repo.Delete(ctx, taskEntity.ID)
+				})
+			} else {
+				rollbackErr = s.taskRepo.Delete(ctx, taskEntity.ID)
+			}
+			if rollbackErr != nil {
 				return model.Task{}, fmt.Errorf("任务调度同步失败且补偿删除失败: %w", rollbackErr)
 			}
 			return model.Task{}, newValidationError("任务调度失败，请检查 Cron 表达式是否正确")
@@ -586,6 +610,9 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 			return apperr.WrapDBError(err)
 		}
 		updated = *persisted
+		if input.AutoLinkGrant != nil {
+			return input.AutoLinkGrant(ctx, txRepo, id)
+		}
 		return nil
 	})
 	if err != nil {

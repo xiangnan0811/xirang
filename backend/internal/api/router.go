@@ -499,6 +499,21 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	secured.Use(middleware.AuditLogger(dep.DB))
 	secured.Use(middleware.APIRateLimit(200, time.Minute))
 	secured.Use(middleware.MaxBodySize(20 << 20)) // 20 MB
+	if dep.SettingsService != nil && dep.BackupAssets != nil {
+		secured.Use(func(c *gin.Context) {
+			c.Next()
+			if c.Request.Method == http.MethodGet || c.Writer.Status() < 200 || c.Writer.Status() >= 300 {
+				return
+			}
+			switch strings.TrimPrefix(c.FullPath(), "/api/v1") {
+			case "/tasks", "/tasks/:id", "/tasks/:id/database-repair", "/tasks/:id/composed/activate",
+				"/tasks/:id/rsync-versioning/activate", "/tasks/:id/rclone-versioning/activate",
+				"/policies", "/policies/:id", "/policies/from-template/:id", "/policies/batch-toggle",
+				"/backup-repositories/connect", "/backup-repositories/:id/disconnect", "/backup-repositories/:id/reconcile":
+				dep.SettingsService.NotifyBackupAssetChange()
+			}
+		})
+	}
 	secured.GET("/me", authHandler.Me)
 	secured.POST("/me/onboarded", authHandler.CompleteOnboarding)
 	secured.POST("/auth/change-password", authHandler.ChangePassword)
@@ -593,7 +608,6 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	}
 	secured.POST("/settings/backup-assets/ga/inventory", append(gaRouteHandlers, backupGAHandler.Inventory)...)
 	secured.GET("/settings/backup-assets/ga/readiness", append(gaRouteHandlers, backupGAHandler.Readiness)...)
-	secured.POST("/settings/backup-assets/ga/acknowledge", append(gaRouteHandlers, backupGAHandler.Acknowledge)...)
 	secured.POST("/recovery-points/:id/entries/:entryId/preview-jobs",
 		middleware.RBAC(backupasset.PermissionBackupAssetsPreview), middleware.APIRateLimit(30, time.Minute),
 		middleware.MaxBodySize(4<<10), backupProcessingHandler.CreatePreview)

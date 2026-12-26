@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/authoritylock"
+	"xirang/backend/internal/backupasset/repository/bindingcodec"
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
 	gormrepo "xirang/backend/internal/repository/gorm"
@@ -20,6 +22,7 @@ import (
 var (
 	ErrTaskArchiveNotFound      = errors.New("task not found")
 	ErrTaskArchiveHasDependents = errors.New("task has live dependents")
+	ErrTaskArchiveSharedBinding = errors.New("task owns a Restic binding used by other live tasks")
 	ErrTaskArchived             = errors.New("task archived")
 )
 
@@ -67,6 +70,9 @@ func (s *ArchiveService) Archive(ctx context.Context, taskID uint) (ArchiveResul
 	}
 	var unlinked bool
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := authoritylock.LockAutomation(ctx, tx); err != nil {
+			return err
+		}
 		// Write-lock the target and current dependents in one statement so
 		// SQLite does not upgrade a shared SELECT into a reserved lock while
 		// create/update already holds the parent row.
@@ -100,6 +106,12 @@ func (s *ArchiveService) Archive(ctx context.Context, taskID uint) (ArchiveResul
 		for i := range dependents {
 			if dependents[i].ArchivedAt == nil {
 				return ErrTaskArchiveHasDependents
+			}
+		}
+
+		if taskEntity.ArchivedAt == nil {
+			if err := protectSharedResticBindingOwner(tx, taskID); err != nil {
+				return err
 			}
 		}
 
@@ -173,6 +185,42 @@ func (s *ArchiveService) Archive(ctx context.Context, taskID uint) (ArchiveResul
 		ScheduleRemoved:      scheduleRemoved,
 		ProviderBytesDeleted: false,
 	}, nil
+}
+
+// protectSharedResticBindingOwner runs under the automation lock, which also
+// serializes repository connections and task archives. The owner's native link
+// may be historical: archive retains its task ID, and the binding can still
+// serve another live link. Read bindings through the model to decrypt them.
+func protectSharedResticBindingOwner(tx *gorm.DB, taskID uint) error {
+	var repositoryIDs []string
+	err := tx.Table("task_repository_links AS owner_link").Distinct("owner_link.repository_id").
+		Joins("JOIN backup_repositories AS r ON r.id = owner_link.repository_id").
+		Joins("JOIN task_repository_links AS other_link ON other_link.repository_id = owner_link.repository_id").
+		Joins("JOIN tasks AS other_task ON other_task.id = other_link.task_id").
+		Where("owner_link.task_id = ? AND owner_link.publication_mode = ?", taskID, backupasset.PublicationNativeSnapshot).
+		Where("r.provider_kind = ? AND r.version_mode = ?", backupasset.ProviderRestic, backupasset.VersionNativeSnapshot).
+		Where("other_link.task_id <> ? AND other_link.unlinked_at IS NULL AND other_link.publication_mode = ? AND other_task.archived_at IS NULL", taskID, backupasset.PublicationNativeSnapshot).
+		Pluck("owner_link.repository_id", &repositoryIDs).Error
+	if err != nil {
+		return fmt.Errorf("load shared Restic repositories: %w", err)
+	}
+	if len(repositoryIDs) == 0 {
+		return nil
+	}
+	var bindings []model.RepositoryAccessBinding
+	if err := tx.Where("repository_id IN ? AND status = ?", repositoryIDs, "active").Find(&bindings).Error; err != nil {
+		return fmt.Errorf("load shared Restic bindings: %w", err)
+	}
+	for _, binding := range bindings {
+		document, err := bindingcodec.Decode(binding.EncryptedConfig)
+		if err != nil {
+			return fmt.Errorf("decode shared Restic binding: %w", err)
+		}
+		if document.Provider == backupasset.ProviderRestic && document.TaskID == taskID {
+			return ErrTaskArchiveSharedBinding
+		}
+	}
+	return nil
 }
 
 type archiveActorContextKey struct{}

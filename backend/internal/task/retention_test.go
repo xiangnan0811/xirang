@@ -140,10 +140,6 @@ func TestManagedTaskRetentionRejectsUnsafeExactAuthorityInputs(t *testing.T) {
 			manager.SetLineageGuard(guard)
 			manager.SetLegacyBlockRecorder(recorder)
 			manager.SetManagedRecoveryPointRetention(authority)
-			var legacyCalls int32
-			manager.resticRetentionFunc = func(context.Context, model.Policy, model.Task) {
-				atomic.AddInt32(&legacyCalls, 1)
-			}
 
 			manager.enforceResticRetention(model.Policy{ID: 72, RetentionDays: 7}, taskEntity)
 
@@ -158,9 +154,6 @@ func TestManagedTaskRetentionRejectsUnsafeExactAuthorityInputs(t *testing.T) {
 				if block.TaskID != taskEntity.ID || block.TaskRunID != nil || block.Operation != publication.OperationLegacyRetention {
 					t.Fatalf("unsafe legacy block=%+v", block)
 				}
-			}
-			if got := atomic.LoadInt32(&legacyCalls); got != 0 {
-				t.Fatalf("unsafe managed input fell through to legacy retention %d time(s)", got)
 			}
 			if got := atomic.LoadInt32(&session.closed); got != 1 {
 				t.Fatalf("session close count=%d, want 1", got)
@@ -276,10 +269,6 @@ func TestManagedTaskRetentionDelegatesExactRecoveryPointIDs(t *testing.T) {
 	if err := os.Chtimes(stale, staleAt, staleAt); err != nil {
 		t.Fatal(err)
 	}
-	var legacyResticCalls int32
-	manager.resticRetentionFunc = func(context.Context, model.Policy, model.Task) {
-		atomic.AddInt32(&legacyResticCalls, 1)
-	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -326,9 +315,6 @@ func TestManagedTaskRetentionDelegatesExactRecoveryPointIDs(t *testing.T) {
 	if _, err := os.Stat(stale); err != nil {
 		t.Fatalf("managed retention reached legacy directory mtime/RemoveAll path: %v", err)
 	}
-	if got := atomic.LoadInt32(&legacyResticCalls); got != 0 {
-		t.Fatalf("managed retention reached legacy credential/SSH or Restic age/GFS path %d time(s)", got)
-	}
 	select {
 	case <-sshAttempted:
 		t.Fatal("managed retention reached legacy Rclone SSH/--min-age path")
@@ -368,18 +354,11 @@ func TestManagedResticRetentionBlocksForgetPruneBeforeCredentialAndSSH(t *testin
 	recorder := &legacyBlockRecorderFake{}
 	manager.SetLineageGuard(guard)
 	manager.SetLegacyBlockRecorder(recorder)
-	var legacyCalls int32
-	manager.resticRetentionFunc = func(context.Context, model.Policy, model.Task) {
-		atomic.AddInt32(&legacyCalls, 1)
-	}
 
 	manager.enforceResticRetention(policy, taskEntity)
 
 	if guard.calls != 1 || guard.operation != publication.OperationLegacyRetention {
 		t.Fatalf("guard calls=%d operation=%q", guard.calls, guard.operation)
-	}
-	if got := atomic.LoadInt32(&legacyCalls); got != 0 {
-		t.Fatalf("managed retention reached legacy credential/SSH path %d time(s)", got)
 	}
 	if len(recorder.blocks) != 1 || recorder.blocks[0].Operation != publication.OperationLegacyRetention || recorder.blocks[0].TaskID != taskEntity.ID || recorder.blocks[0].TaskRunID != nil {
 		t.Fatalf("unexpected retention blocks: %+v", recorder.blocks)
@@ -493,9 +472,6 @@ func TestRollbackSafeDisabledRetentionRemainsBlocked(t *testing.T) {
 	session := &legacyLineageSessionFake{mode: publication.LineageExact}
 	guard := &legacyLineageGuardFake{session: session}
 	manager.SetLineageGuard(guard)
-	manager.resticRetentionFunc = func(context.Context, model.Policy, model.Task) {
-		t.Fatal("rollback-safe retention must not reach legacy path")
-	}
 
 	manager.enforceResticRetention(policy, taskEntity)
 
@@ -511,7 +487,7 @@ func TestRollbackSafeDisabledRetentionRemainsBlocked(t *testing.T) {
 	_ = manager.Shutdown(shutdownCtx)
 }
 
-func TestPristineResticRetentionRetainsCompatibility(t *testing.T) {
+func TestPristineResticRetentionPausesUnprovenRepository(t *testing.T) {
 	db := openManagerTestDB(t)
 	manager := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
 	shutdownManagerOnCleanup(t, manager)
@@ -521,18 +497,11 @@ func TestPristineResticRetentionRetainsCompatibility(t *testing.T) {
 	session := &legacyLineageSessionFake{mode: publication.LineageCompatibility}
 	guard := &legacyLineageGuardFake{session: session}
 	manager.SetLineageGuard(guard)
-	var legacyCalls int32
-	manager.resticRetentionFunc = func(context.Context, model.Policy, model.Task) {
-		atomic.AddInt32(&legacyCalls, 1)
-	}
 
 	manager.enforceResticRetention(policy, taskEntity)
 
 	if guard.calls != 1 || guard.operation != publication.OperationLegacyRetention {
 		t.Fatalf("guard calls=%d operation=%q", guard.calls, guard.operation)
-	}
-	if got := atomic.LoadInt32(&legacyCalls); got != 1 {
-		t.Fatalf("pristine retention legacy calls=%d, want 1", got)
 	}
 	if got := atomic.LoadInt32(&session.closed); got != 1 {
 		t.Fatalf("session close count=%d, want 1", got)
@@ -543,48 +512,20 @@ func TestPristineResticRetentionRetainsCompatibility(t *testing.T) {
 	_ = manager.Shutdown(shutdownCtx)
 }
 
-func TestResticRetentionAdmissionDrainsThroughCommandAndConnectionClose(t *testing.T) {
+func TestLegacyRetentionPauseAlertsOnce(t *testing.T) {
 	db := openManagerTestDB(t)
 	manager := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
 	shutdownManagerOnCleanup(t, manager)
 	taskEntity := seedTaskForManagerTest(t, db)
 	taskEntity.ExecutorType = "restic"
 	policy := model.Policy{ID: 20, RetentionDays: 7}
-	session := &legacyLineageSessionFake{mode: publication.LineageCompatibility}
-	manager.SetLineageGuard(&legacyLineageGuardFake{session: session})
-	started := make(chan struct{})
-	release := make(chan struct{})
-	manager.resticRetentionFunc = func(context.Context, model.Policy, model.Task) {
-		close(started)
-		<-release
+	manager.SetLineageGuard(&legacyLineageGuardFake{session: &legacyLineageSessionFake{mode: publication.LineageCompatibility}})
+	manager.enforceResticRetention(policy, taskEntity)
+	manager.enforceResticRetention(policy, taskEntity)
+	var count int64
+	if err := db.Model(&model.Alert{}).Where("task_id = ? AND error_code LIKE ? AND status = ?", taskEntity.ID, "XR-RETN-LEGACY-%", "open").Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("paused alerts=%d err=%v, want one", count, err)
 	}
-	finished := make(chan struct{})
-	go func() {
-		manager.enforceResticRetention(policy, taskEntity)
-		close(finished)
-	}()
-
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("legacy retention path did not begin")
-	}
-	if got := atomic.LoadInt32(&session.closed); got != 0 {
-		t.Fatalf("admission closed before command/connection returned: %d", got)
-	}
-	close(release)
-	select {
-	case <-finished:
-	case <-time.After(3 * time.Second):
-		t.Fatal("legacy retention path did not finish")
-	}
-	if got := atomic.LoadInt32(&session.closed); got != 1 {
-		t.Fatalf("admission close count=%d, want 1", got)
-	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_ = manager.Shutdown(shutdownCtx)
 }
 
 func TestManagedRestoreAndRetentionRecordTypedLegacyBlockAuditAndMetric(t *testing.T) {
@@ -601,9 +542,6 @@ func TestManagedRestoreAndRetentionRecordTypedLegacyBlockAuditAndMetric(t *testi
 	manager.ensureRemoteTargetReadyFunc = func(context.Context, model.Node, string) error {
 		t.Fatal("managed restore must not precheck")
 		return nil
-	}
-	manager.resticRetentionFunc = func(context.Context, model.Policy, model.Task) {
-		t.Fatal("managed retention must not touch its legacy path")
 	}
 
 	manager.runRestoreTask(taskEntity.ID, restoreRunID, taskEntity)

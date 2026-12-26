@@ -14,6 +14,8 @@ import { BackupsRecoveryPage } from "./backups-page.recovery";
 import type { BackupConfidenceData, BackupHealthData, StorageUsageData } from "@/types/domain";
 import { buildAssetRows, recoveryPoint, repository } from "@/features/backup-assets/__tests__/test-utils";
 import { BACKUP_ASSETS_PREFERENCES_KEY } from "@/features/backup-assets/backup-assets-preferences";
+import { backupGaReadiness } from "@/test/backup-ga-fixtures";
+import { NO_CAPABILITIES } from "@/test/mocks/backup-ga-readiness";
 import { parseBackupAssetsRoute } from "@/features/backup-assets/backup-assets-route-state";
 
 const filesSavedSearchId = "e".repeat(32);
@@ -99,7 +101,9 @@ const {
   verifyMountMock,
   listGuidedJobsMock,
   listGuidedNodesMock,
+  assetsApi,
 } = vi.hoisted(() => ({
+  assetsApi: { getReadiness: vi.fn(), runInventory: vi.fn(), setEnabled: vi.fn() },
   authRef: {
     current: {
       token: "test-token" as string | null,
@@ -175,25 +179,9 @@ vi.mock("@/features/backup-assets/private-network-content-transport-panel", () =
   ),
 }));
 
-vi.mock("@/lib/api/backup-ga-api", () => ({
-  createBackupGaApi: () => ({
-    getReadiness: vi.fn().mockResolvedValue({
-      schemaVersion: 1,
-      class: "fresh",
-      status: "blocked",
-      inventoryComplete: false,
-      inventoryDigest: "",
-      acknowledgedDigest: "",
-      exportRootValid: false,
-      keyDomainsReady: true,
-      workerOptional: true,
-      counts: { candidates: 0, conflicts: 0, unsupported: 0, capabilityGaps: 0 },
-      conflicts: [],
-    }),
-    runInventory: vi.fn(),
-    acknowledge: vi.fn(),
-    enable: vi.fn(),
-  }),
+vi.mock("@/lib/api/backup-ga-api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/api/backup-ga-api")>(),
+  createBackupGaApi: () => assetsApi,
 }));
 
 vi.mock("@/lib/api/client", () => ({
@@ -254,6 +242,8 @@ describe("BackupsPage", () => {
     vi.unstubAllEnvs();
     window.localStorage.clear();
     authRef.current = { token: "test-token", role: "admin", userId: 7, totpEnabled: true, authTransitioning: false, ensureStepUpProof: vi.fn(), clearStepUpProof: vi.fn() };
+    for (const mock of Object.values(assetsApi)) mock.mockReset();
+    assetsApi.getReadiness.mockResolvedValue(backupGaReadiness());
     getBackupConfidenceMock.mockReset();
     getBackupHealthMock.mockReset();
     getStorageUsageMock.mockReset();
@@ -351,19 +341,45 @@ describe("BackupsPage", () => {
       .toHaveAttribute("href", "/app/backups/recovery");
 
     const confidence = await screen.findByText(/Backup Confidence|备份可信度/);
-    const settings = screen.getByRole("region", { name: /Backup asset settings|备份资产设置/ });
+    const settings = screen.getByRole("region", { name: /Advanced settings|高级设置/ });
     const disclosure = settings.querySelector("details") as HTMLDetailsElement;
     expect(disclosure.open).toBe(false);
     expect(nextSteps.compareDocumentPosition(confidence) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(confidence.compareDocumentPosition(settings) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(settings).getByRole("heading", { level: 2, name: /Advanced settings|高级设置/ })).toBeInTheDocument();
     expect(within(settings).getByTestId("private-network-content-transport")).toHaveTextContent("test-token");
-    await waitFor(() => expect(settings.querySelector("#backup-assets-ga")).not.toBeNull());
+    await waitFor(() => expect(within(settings).getByRole("switch", { hidden: true })).toBeChecked());
+    // The state itself is outside the closed disclosure and shares its single read.
+    const service = screen.getByRole("region", { name: /Backup file service|备份文件服务/ });
+    expect(settings).not.toContainElement(service);
+    expect(service).toHaveTextContent(/Running|运行正常/);
+    expect(assetsApi.getReadiness).toHaveBeenCalledTimes(1);
 
-    await user.click(within(settings).getByText(/Backup asset settings|备份资产设置/));
+    await user.click(within(settings).getByText(/Advanced settings|高级设置/));
     expect(disclosure.open).toBe(true);
     expect(listGuidedJobsMock).toHaveBeenCalledWith("test-token", expect.objectContaining({ status: "active", limit: 1 }));
     expectNoBackupDataRequests();
     expectNoRecoveryWrites();
+  });
+
+  it.each([
+    ["configured off", ["recovery"]],
+    ["not working", []],
+  ])("asks for no restores while recovery is %s, but keeps the Recovery entry", async (_label, optionalDisabled) => {
+    getBackupConfidenceMock.mockResolvedValue(backupConfidence);
+    getBackupHealthMock.mockResolvedValue(backupHealth);
+    getStorageUsageMock.mockResolvedValue(storageUsage);
+    assetsApi.getReadiness.mockResolvedValue(backupGaReadiness({
+      capabilities: { ...backupGaReadiness().capabilities, recovery: false }, optional_disabled: optionalDisabled,
+    }));
+
+    renderBackups("/app/backups/overview");
+
+    const nextSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    expect(await within(nextSteps).findByText(/New restores cannot be started|目前不能开始新的恢复/)).toBeInTheDocument();
+    expect(within(nextSteps).getByRole("link", { name: /Open Recovery|打开恢复/ }))
+      .toHaveAttribute("href", "/app/backups/recovery");
+    expect(listGuidedJobsMock).not.toHaveBeenCalled();
   });
 
   it("counts the admin's in-progress restores on the overview Recovery entry", async () => {
@@ -427,7 +443,7 @@ describe("BackupsPage", () => {
   });
 
   it.each([
-    ["#backup-assets-ga"],
+    ["#backup-assets-settings"],
     ["#backup-assets-content-transport"],
   ])("opens the admin settings disclosure for the %s deep link", async (hash) => {
     getBackupConfidenceMock.mockResolvedValue(backupConfidence);
@@ -436,7 +452,7 @@ describe("BackupsPage", () => {
 
     renderBackups(`/app/backups/overview${hash}`);
 
-    const settings = await screen.findByRole("region", { name: /Backup asset settings|备份资产设置/ });
+    const settings = await screen.findByRole("region", { name: /Advanced settings|高级设置/ });
     expect((settings.querySelector("details") as HTMLDetailsElement).open).toBe(true);
   });
 
@@ -451,7 +467,7 @@ describe("BackupsPage", () => {
     expect(within(operatorSteps).getAllByRole("link").map((link) => link.getAttribute("href")))
       .toEqual(["/app/backups/data"]);
     expect(within(operatorSteps).getByText(/administrator|管理员/)).toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: /Backup asset settings|备份资产设置/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /Advanced settings|高级设置/ })).not.toBeInTheDocument();
     operator.unmount();
 
     authRef.current = { ...authRef.current, token: "viewer-token", role: "viewer" };
@@ -463,7 +479,7 @@ describe("BackupsPage", () => {
       const href = link.getAttribute("href") ?? "";
       return !href.startsWith("/app/backups/data") && !href.startsWith("/app/backups/recovery?");
     })).toBe(true);
-    expect(screen.queryByRole("region", { name: /Backup asset settings|备份资产设置/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /Advanced settings|高级设置/ })).not.toBeInTheDocument();
     expectNoBackupDataRequests();
   });
 
@@ -536,6 +552,41 @@ describe("BackupsPage", () => {
     expect(screen.queryByRole("heading", { name: onboardingTitle })).not.toBeInTheDocument();
   });
 
+  it("explains to an administrator why files cannot be browsed and reloads the sources once they can", async () => {
+    const user = userEvent.setup();
+    listBackupFileSourceNodesMock.mockRejectedValueOnce(new ApiError(503, "unavailable", {
+      data: { reason: { code: "feature_disabled", params: {} } },
+    }));
+    assetsApi.getReadiness.mockResolvedValueOnce(backupGaReadiness({
+      state: "disabled", requested: false, source: "db", capabilities: NO_CAPABILITIES, actions: ["enable"],
+    }));
+    assetsApi.setEnabled.mockResolvedValue(undefined);
+    renderBackups("/app/backups/data");
+
+    const notice = await screen.findByTestId("backup-assets-status-notice");
+    expect(notice).toHaveAttribute("data-state", "disabled");
+    expect(screen.queryByRole("region", { name: /^(File source|文件来源)$/ })).not.toBeInTheDocument();
+    listBackupFileSourceNodesMock.mockResolvedValue({ status: "available", value: { items: [browsableSourceNode], nextCursor: null } });
+    await user.click(within(notice).getByRole("button", { name: /Turn on|开启/ }));
+
+    expect(assetsApi.setEnabled).toHaveBeenCalledWith("test-token", true);
+    expect(await screen.findByRole("region", { name: /^(File source|文件来源)$/ })).toBeInTheDocument();
+    expect(screen.queryByTestId("backup-assets-status-notice")).not.toBeInTheDocument();
+  });
+
+  it("tells an operator to ask an administrator without reading or offering the service controls", async () => {
+    authRef.current = { ...authRef.current, token: "operator-token", role: "operator" };
+    listBackupFileSourceNodesMock.mockRejectedValue(new ApiError(503, "unavailable", {
+      data: { reason: { code: "feature_disabled", params: {} } },
+    }));
+    renderBackups("/app/backups/data");
+
+    expect(await screen.findByText(/Contact an administrator|请联系管理员/)).toBeInTheDocument();
+    expect(assetsApi.getReadiness).not.toHaveBeenCalled();
+    expect(screen.queryByRole("link", { name: /View service status|查看服务状态/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Turn on|开启|Check again|重新检查/ })).not.toBeInTheDocument();
+  });
+
   it("replaces an empty ordinary Files entry with admin onboarding links", async () => {
     getBackupHealthMock.mockResolvedValue(backupHealth);
     const user = userEvent.setup();
@@ -543,8 +594,8 @@ describe("BackupsPage", () => {
 
     const heading = await screen.findByRole("heading", { name: onboardingTitle });
     const onboarding = heading.parentElement as HTMLElement;
-    expect(within(onboarding).getByText(/File preview|「文件预览」/)).toBeInTheDocument();
-    expect(within(onboarding).getByRole("link", { name: /Check backup asset readiness|查看备份资产就绪状态/ }))
+    expect(within(onboarding).getByText(/View backup files|「查看备份文件」/)).toBeInTheDocument();
+    expect(within(onboarding).getByRole("link", { name: /View service status|查看服务状态/ }))
       .toHaveAttribute("href", "/app/backups/overview#backup-assets-ga");
     expect(within(onboarding).queryByRole("link", { name: /Return to overview|返回概览/ })).not.toBeInTheDocument();
     expect(within(onboarding).getByRole("button", { name: /Processing coverage|处理覆盖/ })).toBeEnabled();
@@ -575,7 +626,7 @@ describe("BackupsPage", () => {
     expect(within(onboarding).getAllByRole("link")).toHaveLength(1);
     expect(screen.queryByRole("button", { name: /Processing coverage|处理覆盖/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Go to Tasks|前往任务/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /Check backup asset readiness|查看备份资产就绪状态/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /View service status|查看服务状态/ })).not.toBeInTheDocument();
   });
 
   it("waits for a conclusive source list before offering onboarding", async () => {

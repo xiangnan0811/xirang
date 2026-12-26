@@ -28,6 +28,36 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestRepositoryPublicReadsFollowBusinessLive(t *testing.T) {
+	db := newRepositoryTestDB(t)
+	now := time.Date(2026, 7, 13, 10, 0, 0, 0, time.UTC)
+	repository := seedVisibilityRepository(t, db, strings.Repeat("1", 32), "visible", now)
+	service := newVisibilityServiceForTest(t, db, now)
+	live := false
+	var liveErr error
+	service.SetBusinessAdmission(func() (bool, error) { return live, liveErr }, func(context.Context, *gorm.DB) error { return nil })
+	scope := VisibilityScope{Role: "admin", UserID: 1}
+	read := func() (error, error) {
+		_, listErr := service.List(context.Background(), RepositoryListRequest{}, scope, RequestContext{})
+		_, detailErr := service.Detail(context.Background(), repository.ID, scope, RequestContext{})
+		return listErr, detailErr
+	}
+	listErr, detailErr := read()
+	if !errors.Is(listErr, backupasset.ErrCapabilityUnavailable) || !errors.Is(detailErr, backupasset.ErrCapabilityUnavailable) {
+		t.Fatalf("non-live list=%v detail=%v", listErr, detailErr)
+	}
+	liveErr = backupasset.ErrConflict
+	listErr, detailErr = read()
+	if !errors.Is(listErr, liveErr) || !errors.Is(detailErr, liveErr) {
+		t.Fatalf("live failure list=%v detail=%v", listErr, detailErr)
+	}
+	liveErr, live = nil, true
+	listErr, detailErr = read()
+	if listErr != nil || detailErr != nil {
+		t.Fatalf("live list=%v detail=%v", listErr, detailErr)
+	}
+}
+
 func TestVisibilityFiltersSharedRepositoryByLiveCurrentTaskOwnership(t *testing.T) {
 	db := newRepositoryTestDB(t)
 	now := time.Date(2026, 7, 13, 10, 0, 0, 0, time.UTC)

@@ -59,6 +59,8 @@ Restic 0.19.1 的正常备份 summary 可省略 `dry_run`。该字段存在时�
 - Restic 发布及按运行重建的 SSH 审计必须绑定本次 TaskRun，任务和运行信息不一致时仍拒绝执行。共享 Restic 仓库保留 Repository 范围绑定，但执行访问必须来自当前链接 Task 的 Node/config；不得借另一个 Task 的 node、secret、locator、ID 或审计上下文。
 - 每条 Restic 命令在凭据/SSH/stream/handle 前取得 generation admission token，直到 join/close 和响应或状态投影结束才释放。切换开关须排空后持久化。
 - managed history 是永久保护：安装级或任一当前 Task 活跃 Repository link 的 tombstone 均阻止关闭模式下 `legacy_backup`。禁止无 tag fallback、`restore latest`、仓库级 anomaly selector 和无 tag `forget --prune`。回退和调和不删除 Provider snapshot。
+- 首次建立受保护链接或激活受管版本前，以事务锁串行检查其他任务当前仍安全的传统备份；未关联任务（包括暂停任务）会受首次受管历史影响，精确绑定且无仓库历史的 Rsync/Rclone 不受影响。被本次原子关联或显式激活的任务不计入其他任务风险。多个任务的自动关联须先完成探测，再统一重验并在一个事务提交；失败时全部回滚。风险清单只读持久事实，不访问 Provider。版本化操作只排空现有准入，不修改功能开关或其他运行时配置。
+- 自动关联复用共享 Restic 仓库时，PostgreSQL 的仓库行锁与导入候选的仓库外键检查串行，SQLite 沿用写事务串行；配置导入引用的创建和自动关联使用同一安装级事务锁。Provider 探测在锁外完成，已有导入事实不能与自动关联提交并发错过彼此。
 - 配对迁移 `000063` 保护 native snapshot、publication、producing-run/native-source 唯一性；有 durable history、tombstone 或 active publication lease 时不能破坏性降级。
 
 ## Rsync 版本化

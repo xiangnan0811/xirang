@@ -1,5 +1,7 @@
 import { http, HttpResponse } from "msw";
 
+import { rawBackupGaReadiness } from "./backup-ga-readiness";
+
 const API_BASE = "/api/v1";
 
 // Shared mock user for auth responses
@@ -77,6 +79,10 @@ export const handlers = [
       message: "ok",
       data: { schema_version: 1, unread_count: 0, items: [] },
     });
+  }),
+  // GET /settings/backup-assets/ga/readiness — backup file service running, nothing to review
+  http.get(`${API_BASE}/settings/backup-assets/ga/readiness`, () => {
+    return HttpResponse.json({ code: 200, message: "ok", data: rawBackupGaReadiness() });
   }),
   // GET /nodes/:id/summary — open alerts and running tasks
   http.get(`${API_BASE}/nodes/:id/summary`, () => {

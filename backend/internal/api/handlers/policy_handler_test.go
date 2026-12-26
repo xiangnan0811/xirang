@@ -31,6 +31,12 @@ func openPolicyHandlerTestDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(&model.User{}, &model.Policy{}, &model.Node{}, &model.PolicyNode{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}, &model.RestoreDrillEvidence{}); err != nil {
 		t.Fatalf("迁移测试表失败: %v", err)
 	}
+	if err := db.Create(&model.User{ID: 1, Username: "fixture-admin", Role: "admin", PasswordHash: "fixture"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TABLE IF NOT EXISTS backup_asset_auto_links (task_id BIGINT PRIMARY KEY, fingerprint VARCHAR(64) NOT NULL, actor_id BIGINT NOT NULL, target_identity TEXT NOT NULL DEFAULT '')`).Error; err != nil {
+		t.Fatal(err)
+	}
 	return db
 }
 

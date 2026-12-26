@@ -129,7 +129,7 @@ func newLegacyRestoreRouter(t *testing.T, live bool) legacyRestoreRouterFixture 
 	if err := settingsService.Update("backup_assets.enabled", "true"); err != nil {
 		t.Fatal(err)
 	}
-	readiness := backupruntime.ExistingInstallReadyUnacked()
+	readiness := backupruntime.ExistingInstallBlocked()
 	if live {
 		readiness = backupruntime.FreshInstallReady()
 	}

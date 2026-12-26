@@ -106,6 +106,12 @@ func (facade *ManagedTaskRetentionFacade) EnforceManagedRetention(
 		if len(exactPoints) != len(pointIDs) {
 			return fmt.Errorf("%w: managed Task retention point scope", backupasset.ErrConflict)
 		}
+		for _, point := range exactPoints {
+			lineage, err := backupasset.DecodePublicationLineage(point.LineageJSON)
+			if err != nil || lineage.TaskID != request.TaskID || lineage.TaskRepositoryLinkID != link.ID {
+				return fmt.Errorf("%w: managed Task retention point lineage", backupasset.ErrConflict)
+			}
+		}
 		selection, err := facade.policies.selectInLockedRepositoryTx(ctx, tx, SelectionRequest{
 			PolicyID: policy.ID, ExpectedRevision: policy.Revision, EvaluatedAt: facade.now().UTC(),
 		}, request.RepositoryID)

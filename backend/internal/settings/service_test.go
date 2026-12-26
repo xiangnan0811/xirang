@@ -1117,7 +1117,7 @@ func TestBackupAssetSearchConfigAndOverlayConfigDefinitionsAndSafeDefaults(t *te
 		maxDuration  string
 	}
 	want := map[string]expectedDefinition{
-		"backup_assets.enabled":                                {"BACKUP_ASSETS_ENABLED", "false", TypeBool, "", "", "", ""},
+		"backup_assets.enabled":                                {"BACKUP_ASSETS_ENABLED", "true", TypeBool, "", "", "", ""},
 		"backup_assets.retention_reconcile_interval":           {"BACKUP_ASSETS_RETENTION_RECONCILE_INTERVAL", "5m", TypeDuration, "", "", "30s", "24h"},
 		"backup_assets.retention_batch_size":                   {"BACKUP_ASSETS_RETENTION_BATCH_SIZE", "100", TypeInt, "1", "1000", "", ""},
 		"backup_assets.retention_drain_timeout":                {"BACKUP_ASSETS_RETENTION_DRAIN_TIMEOUT", "30s", TypeDuration, "", "", "5s", "30m"},
@@ -1256,8 +1256,8 @@ func TestBackupAssetSearchConfigAndOverlayConfigDefinitionsAndSafeDefaults(t *te
 
 	t.Setenv("BACKUP_ASSETS_ENABLED", "")
 	service := NewService(setupTestDB(t))
-	if got := service.GetEffective("backup_assets.enabled"); got != "false" {
-		t.Fatalf("backup assets default=%q, want false", got)
+	if got := service.GetEffective("backup_assets.enabled"); got != "true" {
+		t.Fatalf("backup assets default=%q, want true", got)
 	}
 }
 
@@ -1298,8 +1298,8 @@ func TestRetentionSettingsDefinitionsAndSafeDefaults(t *testing.T) {
 	}
 
 	t.Setenv("BACKUP_ASSETS_ENABLED", "")
-	if got := NewService(setupTestDB(t)).GetEffective("backup_assets.enabled"); got != "false" {
-		t.Fatalf("backup assets default=%q, want false", got)
+	if got := NewService(setupTestDB(t)).GetEffective("backup_assets.enabled"); got != "true" {
+		t.Fatalf("backup assets default=%q, want true", got)
 	}
 }
 
@@ -1328,7 +1328,7 @@ func TestBackupAssetProcessingDefinitionsAndSafeDefaults(t *testing.T) {
 	}
 	service := NewService(setupTestDB(t))
 	for _, key := range []string{
-		"backup_assets.enabled", "backup_assets.worker_local_enabled", "backup_assets.worker_remote_enabled",
+		"backup_assets.worker_local_enabled", "backup_assets.worker_remote_enabled",
 		"backup_assets.worker_updater_enabled", "backup_assets.worker_updater_online_enabled", "backup_assets.processing_secret_classify",
 	} {
 		if value := service.GetEffective(key); value != "false" {
@@ -2206,6 +2206,7 @@ func TestBackupAssetContentValidationDoesNotInventLegacyCoreOverrides(t *testing
 }
 
 func TestBackupAssetContentSettingsUseDBEnvDefaultPrecedenceInAtomicSnapshot(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "")
 	t.Setenv("BACKUP_ASSETS_CONTENT_PREVIEW_TTL", "3m")
 	service := NewService(setupTestDB(t))
 	if err := service.Update("backup_assets.content_preview_ttl", "4m"); err != nil {
@@ -2215,7 +2216,7 @@ func TestBackupAssetContentSettingsUseDBEnvDefaultPrecedenceInAtomicSnapshot(t *
 	if err != nil {
 		t.Fatalf("BackupAssetSettingsSnapshot: %v", err)
 	}
-	if values["backup_assets.enabled"] != "false" {
+	if values["backup_assets.enabled"] != "true" {
 		t.Fatalf("content settings changed feature default: %q", values["backup_assets.enabled"])
 	}
 	if values["backup_assets.content_preview_ttl"] != "4m" {

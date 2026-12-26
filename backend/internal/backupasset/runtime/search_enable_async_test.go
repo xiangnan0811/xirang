@@ -36,6 +36,9 @@ func TestFeatureTransitionHotEnableDoesNotOwnSearchCandidateBuild(t *testing.T) 
 		t.Fatal(err)
 	}
 	settingsService := settings.NewService(db)
+	if err := settingsService.Update("backup_assets.enabled", "false"); err != nil {
+		t.Fatal(err)
+	}
 	backend := newSearchWorkerBackendFake()
 	backend.candidates = oneSearchBuildCandidate()
 	configReads := make(chan struct{}, 8)

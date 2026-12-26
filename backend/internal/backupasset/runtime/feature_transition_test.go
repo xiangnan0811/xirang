@@ -94,6 +94,9 @@ func TestFeatureTransitionSearchFailureRestoresExactPriorSettingAndEmptyStamp(t 
 	}
 
 	settingsService := settings.NewService(db)
+	if err := settingsService.Update("backup_assets.enabled", "false"); err != nil {
+		t.Fatal(err)
+	}
 	backend := newSearchWorkerBackendFake()
 	searchErr := errors.New("FAKE_PHASE3_SEARCH_FAILURE_FOR_TEST_ONLY")
 	backend.overlayErr = searchErr
@@ -880,7 +883,7 @@ func TestRuntimeCompensationFenceClosesComposedCatalogAndPublication(t *testing.
 		t.Fatal(err)
 	}
 	if err := db.Create(&model.BackupAssetInventoryRun{
-		ID: "fence-run", Digest: digest, Status: ga.InventoryRunComplete, CountsJSON: "{}", CreatedAt: now, UpdatedAt: now,
+		ID: "fence-run", Digest: digest, Status: ga.InventoryRunComplete, CountsJSON: `{"candidates":0,"conflicts":0,"unsupported":0,"capability_gaps":0}`, CreatedAt: now, UpdatedAt: now,
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -1494,9 +1497,6 @@ func TestFeatureDisableCompensationFailureForcesSearchAndContentNotReadyAndFence
 	}
 	if _, err := runtime.RunInventory(context.Background()); !errors.Is(err, backupasset.ErrInvalidState) {
 		t.Fatalf("RunInventory on fenced runtime err=%v, want ErrInvalidState", err)
-	}
-	if _, err := runtime.Acknowledge(context.Background(), 1, strings.Repeat("a", 64)); !errors.Is(err, backupasset.ErrInvalidState) {
-		t.Fatalf("Acknowledge on fenced runtime err=%v, want ErrInvalidState", err)
 	}
 	if err := runtime.PrepareApplicationDowngrade(context.Background(), func() error { return nil }); !errors.Is(err, backupasset.ErrInvalidState) {
 		t.Fatalf("PrepareApplicationDowngrade on fenced runtime err=%v, want ErrInvalidState", err)

@@ -169,23 +169,86 @@ func (e *ResticExecutor) Run(ctx context.Context, task model.Task, logf LogFunc,
 	repoArg := ShellEscape(repo)
 	cmdPrefix := e.buildCommandPrefix(task.Node, pwFilePath)
 
-	// 初始化仓库（若不存在）
-	checkCmd := fmt.Sprintf("%s snapshots -r %s --json 2>&1", cmdPrefix, repoArg)
-	checkOut, _ := RunSSHCommandOutput(ctx, client, checkCmd)
-	if strings.Contains(checkOut, "Is there a repository at the following location") ||
-		strings.Contains(checkOut, "repository does not exist") ||
-		strings.Contains(checkOut, "no such file or directory") {
+	// Restic exit status 10 specifically means that the repository does not
+	// exist. Text matching also catches missing files and transport failures,
+	// neither of which authorizes initializing a repository.
+	checkFlags := ""
+	if task.ResticBootstrapOnly {
+		// A probe of an unrelated existing repository must not create locks.
+		checkFlags = " --no-lock"
+	}
+	checkCmd := fmt.Sprintf("%s snapshots -r %s --json%s 2>&1", cmdPrefix, repoArg, checkFlags)
+	checkOut, checkErr := RunSSHCommandOutput(ctx, client, checkCmd)
+	if checkErr != nil && !resticRepositoryMissing(checkErr) {
+		return -1, fmt.Errorf("检查 restic 仓库失败: %s: %w", sanitizeExecutorRuntimeEvidence(checkOut), checkErr)
+	}
+	if task.ResticBootstrapOnly && task.ConfirmResticBootstrap == nil {
+		return -1, fmt.Errorf("受管 restic 首次备份缺少授权")
+	}
+	expectedIdentity := task.ResticBootstrapIdentity
+	if resticRepositoryMissing(checkErr) {
+		if task.ResticBootstrapOnly && task.ResticBootstrapIdentity != "" {
+			return -1, fmt.Errorf("受管 restic 仓库身份已变化")
+		}
 		logf("info", "初始化 restic 仓库")
 		initFlags := ""
 		if cfg.RepositoryVersion != nil {
 			initFlags = fmt.Sprintf(" --repository-version %d", *cfg.RepositoryVersion)
+		}
+		if task.ResticBootstrapOnly {
+			initFlags += " --json"
 		}
 		initCmd := fmt.Sprintf("%s init%s -r %s 2>&1", cmdPrefix, initFlags, repoArg)
 		initOut, initErr := RunSSHCommandOutput(ctx, client, initCmd)
 		if initErr != nil {
 			return -1, fmt.Errorf("初始化 restic 仓库失败: %s", sanitizeExecutorRuntimeEvidence(initOut))
 		}
+		if task.ResticBootstrapOnly {
+			var initialized struct {
+				MessageType string `json:"message_type"`
+				ID          string `json:"id"`
+			}
+			if err := json.Unmarshal([]byte(initOut), &initialized); err != nil || initialized.MessageType != "initialized" || !validResticBootstrapID(initialized.ID) {
+				return -1, fmt.Errorf("初始化 restic 仓库身份无法确认")
+			}
+			// Save the completed init before another SSH round trip. This only
+			// identifies the expected repository, never authorizes a write.
+			expectedIdentity = "restic:" + initialized.ID
+			proofCtx, cancelProof := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			proofErr := task.ConfirmResticBootstrap(proofCtx, expectedIdentity)
+			cancelProof()
+			if proofErr != nil {
+				return -1, fmt.Errorf("受管 restic 初始化记录失败: %w", proofErr)
+			}
+		}
 		logf("info", "restic 仓库初始化成功")
+	} else if task.ResticBootstrapOnly && task.ResticBootstrapIdentity == "" {
+		return -1, fmt.Errorf("受管 restic 首次备份要求新仓库，目标已存在")
+	}
+
+	if task.ResticBootstrapOnly {
+		if err := ctx.Err(); err != nil {
+			return -1, err
+		}
+		configCmd := fmt.Sprintf("%s cat config -r %s --no-lock 2>&1", cmdPrefix, repoArg)
+		configOut, configErr := RunSSHCommandOutput(ctx, client, configCmd)
+		var config struct {
+			Version int    `json:"version"`
+			ID      string `json:"id"`
+		}
+		if configErr != nil || json.Unmarshal([]byte(configOut), &config) != nil || config.Version <= 0 || !validResticBootstrapID(config.ID) {
+			return -1, fmt.Errorf("受管 restic 仓库身份无法确认")
+		}
+		identity := "restic:" + config.ID
+		if expectedIdentity != identity {
+			return -1, fmt.Errorf("受管 restic 仓库身份已变化")
+		}
+		if err := task.ConfirmResticBootstrap(ctx, identity); err != nil {
+			return -1, fmt.Errorf("受管 restic 首次备份授权已变化: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return -1, err
+		}
 	}
 
 	// 构造 backup 命令
@@ -204,6 +267,30 @@ func (e *ResticExecutor) Run(ctx context.Context, task model.Task, logf LogFunc,
 	}
 	logf("info", "restic 备份完成")
 	return 0, nil
+}
+
+func validResticBootstrapID(id string) bool {
+	if len(id) != 64 {
+		return false
+	}
+	for _, ch := range id {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// resticRepositoryMissing accepts only a normal SSH exit with Restic's
+// documented repository-not-found status; signals and connection failures do
+// not establish that initializing the target is safe.
+func resticRepositoryMissing(err error) bool {
+	var exit interface {
+		error
+		ExitStatus() int
+		Signal() string
+	}
+	return errors.As(err, &exit) && exit.Signal() == "" && exit.ExitStatus() == 10
 }
 
 // RunRestore 在远程节点上执行 restic 恢复操作。

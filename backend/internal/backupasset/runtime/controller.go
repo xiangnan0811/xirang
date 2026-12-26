@@ -22,9 +22,10 @@ type AdmissionControllerDependencies struct {
 // command-drain mechanics, while ManagedHistoryResolver remains the lower
 // persisted fact source so neither package depends on the other cyclically.
 type AdmissionController struct {
-	foundation *backupasset.FoundationService
-	history    *repository.ManagedHistoryResolver
-	barrier    *admissionBarrier
+	foundation     *backupasset.FoundationService
+	history        *repository.ManagedHistoryResolver
+	barrier        *admissionBarrier
+	managedAllowed func() bool
 
 	mu          sync.RWMutex
 	initialized bool
@@ -111,7 +112,17 @@ func (controller *AdmissionController) Acquire(ctx context.Context, operation pu
 	if err := controller.requireInitialized(); err != nil {
 		return nil, err
 	}
-	return controller.barrier.Acquire(ctx, operation)
+	if operation == publication.OperationReconcile || operation == publication.OperationManifest {
+		if pass := publicationResume(ctx); pass != nil && pass.owner.admission == controller {
+			return controller.barrier.acquire(ctx, operation, true)
+		}
+	}
+	token, err := controller.barrier.Acquire(ctx, operation)
+	if err == nil && token.Mode() == publication.AdmissionManaged && controller.managedAllowed != nil && !controller.managedAllowed() {
+		_ = token.Close()
+		return nil, backupasset.ErrCapabilityUnavailable
+	}
+	return token, err
 }
 
 func (controller *AdmissionController) TransitionFeature(ctx context.Context, enabled bool, persist func() error) error {
@@ -126,6 +137,20 @@ func (controller *AdmissionController) TransitionFeature(ctx context.Context, en
 			return publication.AdmissionManaged, nil
 		}
 		return controller.disabledMode(ctx)
+	}, persist)
+}
+
+// DrainManaged serializes repository changes without implicitly enabling the installation.
+func (controller *AdmissionController) DrainManaged(ctx context.Context, persist func() error) error {
+	if err := controller.requireInitialized(); err != nil {
+		return err
+	}
+	return controller.barrier.transitionResolve(ctx, func() (publication.AdmissionMode, error) {
+		mode, _ := controller.barrier.current()
+		if mode != publication.AdmissionManaged || controller.managedAllowed != nil && !controller.managedAllowed() {
+			return "", backupasset.ErrCapabilityUnavailable
+		}
+		return mode, nil
 	}, persist)
 }
 

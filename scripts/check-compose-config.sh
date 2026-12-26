@@ -27,7 +27,6 @@ APP_ENV=production
 JWT_SECRET=compose-check-jwt-secret-at-least-32-bytes
 DATA_ENCRYPTION_KEY=compose-check-encryption-key
 METRICS_TOKEN=compose-check-metrics-token
-BACKUP_ASSETS_ENABLED=false
 BACKUP_ASSETS_WORKER_LOCAL_ENABLED=false
 BACKUP_ASSETS_WORKER_UPDATER_ENABLED=false
 ENV
@@ -50,6 +49,7 @@ fi
 
 jq -e '
   .services.xirang.image == "linnea7171/xirang:compose-check" and
+  (.services.xirang.environment | has("BACKUP_ASSETS_ENABLED") | not) and
   (.services.xirang.ports | length) == 1 and
   .services.xirang.ports[0].target == 10761 and
   .services.xirang.ports[0].published == "10761" and

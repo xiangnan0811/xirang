@@ -2,6 +2,7 @@ package model
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -218,6 +219,10 @@ type Task struct {
 	// executor factory. It is transient so capture/verification cannot silently
 	// diverge from the configured transfer executable.
 	RsyncBinary string `gorm:"-" json:"-"`
+	// ResticBootstrapOnly is set for an admitted, managed first execution only.
+	ResticBootstrapOnly     bool                                `gorm:"-" json:"-"`
+	ResticBootstrapIdentity string                              `gorm:"-" json:"-"`
+	ConfirmResticBootstrap  func(context.Context, string) error `gorm:"-" json:"-"`
 }
 
 func (t *Task) BeforeSave(_ *gorm.DB) error {

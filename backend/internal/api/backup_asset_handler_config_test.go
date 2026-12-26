@@ -119,7 +119,7 @@ func TestRequestedTrueFeatureLiveFalseClosesCatalogSearchOverlayContentHTTP(t *t
 }
 
 func TestRequestedTrueFeatureLiveFalseClosesProductionCatalogAndContentHTTP(t *testing.T) {
-	closedRouter, closedToken := newFeatureLiveHTTPRouter(t, "closed", backupruntime.ExistingInstallReadyUnacked(), true)
+	closedRouter, closedToken := newFeatureLiveHTTPRouter(t, "closed", backupruntime.ExistingInstallBlocked(), true)
 	liveRouter, liveToken := newFeatureLiveHTTPRouter(t, "live", backupruntime.FreshInstallReady(), true)
 	pointID := strings.Repeat("3", 32)
 	entryID := strings.Repeat("a", 64)
@@ -347,6 +347,6 @@ func requestedClosedBackupAssetRuntime(t *testing.T) *backupruntime.Runtime {
 	if err := settingsService.Update("backup_assets.enabled", "true"); err != nil {
 		t.Fatal(err)
 	}
-	return backupruntime.EnablementRuntime(backupruntime.ExistingInstallReadyUnacked(), nil).
+	return backupruntime.EnablementRuntime(backupruntime.ExistingInstallBlocked(), nil).
 		WithFoundation(backupasset.NewFoundationService(settingsService))
 }

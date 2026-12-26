@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"xirang/backend/internal/backupasset"
@@ -36,7 +37,7 @@ func TestStartupInventoryFailureBlocksStaleReadinessUntilSuccessfulInventory(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot := ga.ReadinessSnapshot{Class: ga.InstallationExisting, Status: ga.ReadinessReady, InventoryComplete: true, InventoryDigest: document.Digest, ExportRootValid: true, KeyDomainsReady: true, PriorEmptyEnablement: true}
+	snapshot := ga.ReadinessSnapshot{Class: ga.InstallationExisting, Status: ga.ReadinessReady, InventoryComplete: true, InventoryDigest: document.Digest, ExportRootValid: true, KeyDomainsReady: true}
 	runtime := EnablementRuntime(gaStaticReadiness{snapshot: snapshot}, nil).
 		WithFoundation(backupasset.NewFoundationService(runtimeFoundationSettings(true))).WithInventory(inventory)
 	source.fail = true
@@ -52,25 +53,21 @@ func TestStartupInventoryFailureBlocksStaleReadinessUntilSuccessfulInventory(t *
 	if err := runtime.authorizeEnablement(ctx); !errors.Is(err, ga.ErrEnablementBlocked) {
 		t.Fatalf("stale enablement=%v", err)
 	}
-	if _, err := runtime.Acknowledge(ctx, 7, document.Digest); !errors.Is(err, ga.ErrEnablementBlocked) {
-		t.Fatalf("stale acknowledgment=%v", err)
-	}
 	// This fixture's inventory has no database; omit it only while reading the report.
-	staleAck := snapshot
-	staleAck.Status = ga.ReadinessAcknowledged
-	staleAck.AcknowledgedDigest = snapshot.InventoryDigest
-	runtime.enablement = gaStaticReadiness{snapshot: staleAck}
+	runtime.enablement = gaStaticReadiness{snapshot: snapshot}
 	runtime.inventory = nil
 	report, err := runtime.Readiness(ctx)
 	runtime.inventory = inventory
-	if err != nil || report.Snapshot.InventoryComplete || report.Snapshot.AcknowledgedDigest != "" || ga.EvaluateEnablement(report.Snapshot) == nil {
+	if err != nil || report.Snapshot.InventoryComplete || ga.EvaluateEnablement(report.Snapshot) == nil {
 		t.Fatalf("stale report=%+v err=%v", report, err)
 	}
 	if _, err := runtime.RunInventory(ctx); err == nil || !runtime.startupInventoryUnobserved.Load() {
 		t.Fatalf("failed retry cleared observation: %v", err)
 	}
 	source.fail = false
-	runtime.enablement = gaStaticReadiness{snapshot: ga.ReadinessSnapshot{Class: ga.InstallationExisting, Status: ga.ReadinessReady, InventoryComplete: true, InventoryDigest: "different", ExportRootValid: true, KeyDomainsReady: true, PriorEmptyEnablement: true}}
+	mismatched := snapshot
+	mismatched.InventoryDigest = strings.Repeat("b", 64)
+	runtime.enablement = gaStaticReadiness{snapshot: mismatched}
 	report, err = runtime.RunInventory(ctx)
 	if err != nil || ga.EvaluateEnablement(report.Snapshot) == nil || !runtime.startupInventoryUnobserved.Load() {
 		t.Fatalf("mismatched retry=%+v err=%v", report, err)

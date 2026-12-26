@@ -966,7 +966,7 @@ describe("BackupAssetsWorkspace", () => {
     );
 
     expect(screen.getByRole("alert")).toHaveTextContent(/not enabled|未启用/);
-    expect(screen.queryByRole("link", { name: /readiness panel|就绪面板/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /View service status|查看服务状态/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: /File results|文件结果/ })).not.toBeInTheDocument();
     expect(screen.queryByText(repository.displayName)).not.toBeInTheDocument();
   });
@@ -997,7 +997,7 @@ describe("BackupAssetsWorkspace", () => {
       />,
     );
 
-    const cta = screen.getByRole("link", { name: /readiness panel|就绪面板/ });
+    const cta = screen.getByRole("link", { name: /View service status|查看服务状态/ });
     expect(cta).toHaveAttribute("href", "/app/backups/overview#backup-assets-ga");
     expect(screen.queryByText(/command_unsupported|shared_restic_identity/)).not.toBeInTheDocument();
   });

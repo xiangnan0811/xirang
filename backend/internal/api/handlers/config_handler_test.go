@@ -314,6 +314,7 @@ func TestConfigExportAndImportExcludeRecoveryTargetRootRegistry(t *testing.T) {
 }
 
 func TestConfigImportBlockedBackupAssetsEnabledDoesNotPersist(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	db := openConfigHandlerTestDB(t)
 	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)
@@ -347,7 +348,9 @@ func TestConfigImportBlockedBackupAssetsEnabledDoesNotPersist(t *testing.T) {
 }
 
 func TestConfigImportTransitionsBackupAssetEnableBeforePersistingSettings(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	db := openConfigHandlerTestDB(t)
+	migrateConfigAssetGraphDB(t, db)
 	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)
 	}
@@ -378,7 +381,7 @@ func TestConfigImportTransitionsBackupAssetEnableBeforePersistingSettings(t *tes
 
 func TestConfigImportDynamicExportMutationUsesRuntimeSettingsTransition(t *testing.T) {
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)
 	}
 	svc := settings.NewService(db)
@@ -703,7 +706,7 @@ func TestConfigImportPostPersistRuntimeFailureRestoresOverwritesAndCompleteAsset
 
 func TestConfigImportUsesOneProspectiveContentSearchPersistenceBoundary(t *testing.T) {
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.Node{}, &model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
+	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate prospective import fixtures: %v", err)
 	}
 	svc := settings.NewService(db)
@@ -752,7 +755,7 @@ func TestConfigImportUsesOneProspectiveContentSearchPersistenceBoundary(t *testi
 
 func TestConfigImportSharedIdempotencySettingsUsesRuntimeSettingsTransition(t *testing.T) {
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)
 	}
 	svc := settings.NewService(db)
@@ -780,6 +783,7 @@ func TestConfigImportSharedIdempotencySettingsUsesRuntimeSettingsTransition(t *t
 }
 
 func TestConfigImportFailedBackupAssetTransitionDoesNotPersistSettings(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	db := openConfigHandlerTestDB(t)
 	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)
@@ -869,9 +873,7 @@ func TestConfigImportTaskCreateFailureReturnsGenericInternalErrorAndRollsBack(t 
 func TestConfigImportManagedRsyncTaskPausesAndDisconnectsForeignPublicationConfig(t *testing.T) {
 	setConfigHandlerTestEncryption(t)
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.SystemSetting{}, &model.SSHKey{}, &model.CredentialAuditEvent{}); err != nil {
-		t.Fatal(err)
-	}
+	migrateP1ConfigImport(t, db)
 	handler := NewConfigHandler(db, nil)
 	router := gin.New()
 	router.POST("/config/import", handler.Import)
@@ -904,9 +906,7 @@ func TestConfigImportManagedRsyncTaskPausesAndDisconnectsForeignPublicationConfi
 func TestConfigImportManagedRsyncTaskDiscardsForeignPathsBeforeValidation(t *testing.T) {
 	setConfigHandlerTestEncryption(t)
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.SystemSetting{}, &model.SSHKey{}, &model.CredentialAuditEvent{}); err != nil {
-		t.Fatal(err)
-	}
+	migrateP1ConfigImport(t, db)
 	handler := NewConfigHandler(db, nil)
 	router := gin.New()
 	router.POST("/config/import", handler.Import)
@@ -941,9 +941,7 @@ func TestConfigImportManagedRcloneTasksPauseAndDisconnectForeignPublicationConfi
 		t.Run(mode, func(t *testing.T) {
 			setConfigHandlerTestEncryption(t)
 			db := openConfigHandlerTestDB(t)
-			if err := db.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.SystemSetting{}, &model.SSHKey{}, &model.CredentialAuditEvent{}); err != nil {
-				t.Fatal(err)
-			}
+			migrateP1ConfigImport(t, db)
 			handler := NewConfigHandler(db, nil)
 			router := gin.New()
 			router.POST("/config/import", handler.Import)
@@ -1082,9 +1080,7 @@ func TestConfigExportedDataCanBeImportedBackAsDownloadedFile(t *testing.T) {
 	}
 
 	targetDB := openConfigHandlerTestDB(t)
-	if err := targetDB.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.SystemSetting{}, &model.SSHKey{}, &model.CredentialAuditEvent{}); err != nil {
-		t.Fatalf("初始化目标数据库失败: %v", err)
-	}
+	migrateP1ConfigImport(t, targetDB)
 	targetNode := model.Node{Name: "node-a", Host: "10.0.0.9", Port: 22, Username: "root", AuthType: "key", BackupDir: "node-a"}
 	if err := targetDB.Create(&targetNode).Error; err != nil {
 		t.Fatalf("创建目标节点失败: %v", err)
@@ -1482,6 +1478,7 @@ func runConfigImportRetryCronCursorModes(t *testing.T, engine string) {
 	); err != nil {
 		t.Fatalf("migrate config import retry cursor tables: %v", err)
 	}
+	migrateAutoLinkGrants(t, target)
 	node := model.Node{
 		Name: "config-import-cursor-node", Host: "10.0.0.8", Port: 22,
 		Username: "root", AuthType: "key",

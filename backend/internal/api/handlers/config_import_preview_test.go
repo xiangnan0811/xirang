@@ -1098,6 +1098,9 @@ func assertConfigImportPreviewTaskWrites(t *testing.T, probe *configImportPrevie
 		normalized := strings.ToLower(strings.Join(strings.Fields(statement), " "))
 		normalized = strings.ReplaceAll(normalized, `"`, "")
 		normalized = strings.ReplaceAll(normalized, "`", "")
+		if normalized == "update tasks set id = id where 0" {
+			continue // SQLite write reservation cannot modify any rows.
+		}
 		if strings.HasPrefix(normalized, "insert into tasks ") ||
 			strings.HasPrefix(normalized, "update tasks ") {
 			count++

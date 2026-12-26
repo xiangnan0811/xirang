@@ -112,6 +112,30 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestNodeOwnerWritesWaitForAutomationPostgres",
+          "required_paths": ["TestNodeOwnerWritesWaitForAutomationPostgres/add", "TestNodeOwnerWritesWaitForAutomationPostgres/remove"]
+        },
+        {
+          "name": "TestConfigImportProtectsLegacyTasksWithoutSettingImport",
+          "required_paths": ["TestConfigImportProtectsLegacyTasksWithoutSettingImport/postgres"]
+        },
+        {
+          "name": "TestConfigImportSettingsActivationProtectsLegacyTasks",
+          "required_paths": ["TestConfigImportSettingsActivationProtectsLegacyTasks/postgres"]
+        },
+        {
+          "name": "TestConfigImportRevokesAffectedTaskGrant",
+          "required_paths": ["TestConfigImportRevokesAffectedTaskGrant/postgres"]
+        },
+        {
+          "name": "TestConfigImportRevokesSSHKeyTaskGrant",
+          "required_paths": ["TestConfigImportRevokesSSHKeyTaskGrant/postgres"]
+        },
+        {
+          "name": "TestConfigImportCompensatesRevokedGrant",
+          "required_paths": ["TestConfigImportCompensatesRevokedGrant/postgres/restore", "TestConfigImportCompensatesRevokedGrant/postgres/restore_empty", "TestConfigImportCompensatesRevokedGrant/postgres/already_revoked", "TestConfigImportCompensatesRevokedGrant/postgres/concurrent_grant", "TestConfigImportCompensatesRevokedGrant/postgres/concurrent_insert", "TestConfigImportCompensatesRevokedGrant/postgres/issuer_demoted"]
+        },
+        {
           "name": "TestConfigComposedCredentialUnavailablePreviewApplyBothEngines",
           "required_paths": ["TestConfigComposedCredentialUnavailablePreviewApplyBothEngines/postgres"]
         },
@@ -2424,6 +2448,26 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestAutoLinkGrantRsyncIdentityRefreshPostgres",
+          "required_paths": ["TestAutoLinkGrantRsyncIdentityRefreshPostgres"]
+        },
+        {
+          "name": "TestPristineResticFirstBackupPostgres",
+          "required_paths": ["TestPristineResticFirstBackupPostgres"]
+        },
+        {
+          "name": "TestBlockedBackupTasksReportsUnavailableSharedResticOwnerPostgres",
+          "required_paths": ["TestBlockedBackupTasksReportsUnavailableSharedResticOwnerPostgres"]
+        },
+        {
+          "name": "TestImportDiscoverySerializesWithSharedResticFencePostgres",
+          "required_paths": ["TestImportDiscoverySerializesWithSharedResticFencePostgres"]
+        },
+        {
+          "name": "TestAutomationLockSerializesTaskEditPostgres",
+          "required_paths": ["TestAutomationLockSerializesTaskEditPostgres"]
+        },
+        {
           "name": "TestComposedPostgresRotationAndCronPublication",
           "required_paths": ["TestComposedPostgresRotationAndCronPublication"]
         },
@@ -2633,6 +2677,10 @@
       "package": "./internal/backupasset/retention",
       "timeout": "20m",
       "tests": [
+        {
+          "name": "TestRetentionWorkerClaimLeaseDrainPostgres",
+          "required_paths": ["TestRetentionWorkerClaimLeaseDrainPostgres"]
+        },
         {
           "name": "TestLifecycleBlockedAttemptHasExactlyOnePostgresFenceAdopter",
           "required_paths": [
@@ -2948,6 +2996,14 @@
           ]
         },
         {
+          "name": "TestAutomaticAssetInterruptedPublicationAndShutdownPostgres",
+          "required_paths": ["TestAutomaticAssetInterruptedPublicationAndShutdownPostgres"]
+        },
+        {
+          "name": "TestAutomaticAssetRecoveryPostgres",
+          "required_paths": ["TestAutomaticAssetRecoveryPostgres"]
+        },
+        {
           "name": "TestLifecycleSettledAuditDetailPurgePostgres",
           "required_paths": [
             "TestLifecycleSettledAuditDetailPurgePostgres"
@@ -3089,6 +3145,18 @@
             "TestGuidedTargetMigrationPostgres/UnusedDownAndReupgrade",
             "TestGuidedTargetMigrationPostgres/AuthorityAndDowngrade",
             "TestGuidedTargetMigrationPostgres/SchemaDrift"
+          ]
+        },
+        {
+          "name": "TestBackupAssetAutomationMigrationPostgres",
+          "required_paths": [
+            "TestBackupAssetAutomationMigrationPostgres/UnusedDownAndReupgrade",
+            "TestBackupAssetAutomationMigrationPostgres/UsedDown/runtime",
+            "TestBackupAssetAutomationMigrationPostgres/UsedDown/approval",
+            "TestBackupAssetAutomationMigrationPostgres/SchemaDrift/guard",
+            "TestBackupAssetAutomationMigrationPostgres/SchemaDrift/marker",
+            "TestBackupAssetAutomationMigrationPostgres/SchemaDrift/seed",
+            "TestBackupAssetAutomationMigrationPostgres/NewerVersionBeforeFixup"
           ]
         },
         {
@@ -3818,6 +3886,10 @@
       "timeout": "20m",
       "tests": [
         {
+          "name": "TestTaskArchiveSharedResticBindingPostgres",
+          "required_paths": ["TestTaskArchiveSharedResticBindingPostgres/active_owner_link", "TestTaskArchiveSharedResticBindingPostgres/historical_owner_link"]
+        },
+        {
           "name": "TestDatabaseOnlyPostgresArtifactRestore",
           "required_paths": ["TestDatabaseOnlyPostgresArtifactRestore"]
         },
@@ -4489,6 +4561,11 @@
     }
   ],
   "exclusions": [
+    {
+      "package": "./internal/database",
+      "name": "TestBackupAssetAutomationMigrationSQLite",
+      "reason": "The SQLite root uses newSQLiteMigrationFixture. TestBackupAssetAutomationMigrationPostgres runs the same cases on PostgreSQL."
+    },
     {
       "package": "./internal/database",
       "name": "TestDatabaseBackupMigrationSQLite",

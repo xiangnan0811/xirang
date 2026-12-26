@@ -100,6 +100,7 @@ type InventoryDocument struct {
 	Conflicts            []InventoryConflict
 	Counts               InventoryCounts
 	Digest               string
+	CheckedAt            *time.Time
 	TrustedSnapshotIndex bool
 }
 
@@ -127,6 +128,31 @@ type InventoryCounts struct {
 }
 
 type AdminReport struct {
-	Snapshot  ReadinessSnapshot
-	Inventory InventoryDocument
+	Snapshot         ReadinessSnapshot
+	Inventory        InventoryDocument
+	Requested        bool
+	Source           string
+	State            string
+	Capabilities     Capabilities
+	OptionalDisabled []string
+	Issues           []Issue
+	LastCheckedAt    *time.Time
+	Retrying         bool
+	Actions          []string
+}
+
+type Capabilities struct {
+	Browse      bool `json:"browse"`
+	Search      bool `json:"search"`
+	Content     bool `json:"content"`
+	Publication bool `json:"publication"`
+	Recovery    bool `json:"recovery"`
+	Export      bool `json:"export"`
+	Retention   bool `json:"retention"`
+}
+
+type Issue struct {
+	Code    string `json:"code"`
+	TaskIDs []uint `json:"task_ids"`
+	Action  string `json:"action"`
 }

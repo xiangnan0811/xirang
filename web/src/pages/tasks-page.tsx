@@ -23,6 +23,8 @@ import {
   restoreDialogOpenerOrFallback,
 } from "@/components/ui/dialog-opener";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
+import { indexBackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
+import { useBackupAssetsStatus } from "@/features/backup-assets/use-backup-assets-status";
 import { useClientPagination } from "@/hooks/use-client-pagination";
 import { useConfirm } from "@/hooks/use-confirm";
 import { databaseRepairTargets, useDatabaseRepairPreviews } from "@/hooks/use-database-repair-previews";
@@ -62,6 +64,7 @@ import {
   sortTasks,
   taskPreviewConnectEligibility,
   type PendingByTaskId,
+  type TaskFilesOpenMode,
   type TaskPendingAction,
   type TaskSortBy,
   type TaskStatusFilter,
@@ -87,6 +90,12 @@ function isTaskTriggerRole(role: AuthRole | null): boolean {
   return role === "admin" || role === "operator";
 }
 
+/** Null when the parameter is absent or names no task, so a damaged link shows the ordinary list. */
+function parseTaskScope(value: string): ReadonlySet<number> | null {
+  const ids = value.split(",").filter((part) => /^[1-9]\d*$/.test(part)).map(Number).filter(Number.isSafeInteger);
+  return ids.length > 0 ? new Set(ids) : null;
+}
+
 export function TasksPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -95,6 +104,9 @@ export function TasksPage() {
   const policyScope = /^[1-9]\d*$/.test(policyParam) && Number.isSafeInteger(Number(policyParam))
     ? Number(policyParam)
     : null;
+  // Links from a reported problem name the exact tasks it concerns.
+  const taskIdsParam = searchParams.get("taskIds") ?? "";
+  const taskScope = useMemo(() => parseTaskScope(taskIdsParam), [taskIdsParam]);
   const {
     globalSearch,
     setGlobalSearch,
@@ -248,7 +260,10 @@ export function TasksPage() {
     setCreateDialogOpen(open);
   };
 
-  const { token: authToken, role, totpEnabled } = useAuth();
+  const { token: authToken, role, totpEnabled, authTransitioning } = useAuth();
+  // One request for the whole page. The list never waits for it, and other roles cannot read it.
+  const assetsStatus = useBackupAssetsStatus(role === "admin" && !authTransitioning ? authToken : null);
+  const assetIssues = useMemo(() => indexBackupAssetsTaskIssues(assetsStatus.value), [assetsStatus.value]);
   const canWriteTasks = isTaskWriteRole(role);
   const canTriggerTasks = isTaskTriggerRole(role);
   const canManageRsyncVersioning = role === "admin";
@@ -270,6 +285,7 @@ export function TasksPage() {
   const [rcloneVersioningTask, setRcloneVersioningTask] = useState<TaskRecord | null>(null);
   const [composedSetup, setComposedSetup] = useState<{ taskId: number; justCreated: boolean } | null>(null);
   const [previewConnectTask, setPreviewConnectTask] = useState<TaskRecord | null>(null);
+  const [previewAutoStart, setPreviewAutoStart] = useState(false);
   const [databaseRepairTask, setDatabaseRepairTask] = useState<TaskRecord | null>(null);
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchDefaultNodeIds, setBatchDefaultNodeIds] = useState<number[] | undefined>();
@@ -362,6 +378,7 @@ export function TasksPage() {
     const filtered = tasks.filter((task) => {
       // A policy link must reach every task of that policy, so saved filters cannot hide one.
       if (policyScope !== null) return task.policyId === policyScope;
+      if (taskScope !== null) return taskScope.has(task.id);
       if (!matchesTaskStatusFilter(task, statusFilter)) {
         return false;
       }
@@ -381,7 +398,7 @@ export function TasksPage() {
 
     const sorted = sortTasks(filtered, sortBy);
     return orderTasksWithDependencyChains(sorted);
-  }, [deferredKeyword, nodeFilter, policyScope, sortBy, statusFilter, tasks]);
+  }, [deferredKeyword, nodeFilter, policyScope, sortBy, statusFilter, taskScope, tasks]);
 
   const visibleTasksBeforePagination = useMemo(
     () => getVisibleChainTasks(filteredTasks, collapsedChains),
@@ -390,7 +407,7 @@ export function TasksPage() {
 
   const { pagedItems: pagedTasks, page, pageSize, total: filteredTotal, setPage, setPageSize } = useClientPagination(visibleTasksBeforePagination);
 
-  const filterKey = `${keyword}\0${statusFilter}\0${nodeFilter}\0${sortBy}\0${policyScope ?? ""}`;
+  const filterKey = `${keyword}\0${statusFilter}\0${nodeFilter}\0${sortBy}\0${policyScope ?? ""}\0${taskIdsParam}`;
   const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
   if (prevFilterKey !== filterKey) {
     setPrevFilterKey(filterKey);
@@ -474,25 +491,26 @@ export function TasksPage() {
 
   const taskStats = useMemo(() => computeTaskStats(tasks), [tasks]);
 
-  // Choosing any filter leaves the policy link's scope, so the visible controls always describe the list.
-  const clearPolicyScope = () => {
-    if (!searchParams.has("policyId")) return;
+  // Choosing any filter leaves the scope of a policy or task link, so the visible controls always describe the list.
+  const clearLinkScope = () => {
+    if (!searchParams.has("policyId") && !searchParams.has("taskIds")) return;
     const next = new URLSearchParams(searchParams);
     next.delete("policyId");
+    next.delete("taskIds");
     setSearchParams(next, { replace: true });
   };
   const setKeyword = (value: string) => {
-    clearPolicyScope();
+    clearLinkScope();
     setKeywordRaw(value);
     setPage(1);
   };
   const setStatusFilter = (value: string) => {
-    clearPolicyScope();
+    clearLinkScope();
     setStatusFilterRaw(value);
     setPage(1);
   };
   const setNodeFilter = (value: string) => {
-    clearPolicyScope();
+    clearLinkScope();
     setNodeFilterRaw(value);
     setPage(1);
   };
@@ -501,7 +519,7 @@ export function TasksPage() {
     setPage(1);
   };
   const resetFilters = () => {
-    clearPolicyScope();
+    clearLinkScope();
     resetPageFilters();
     setSortByRaw("attention_recent");
     setPage(1);
@@ -511,7 +529,8 @@ export function TasksPage() {
     || statusFilter !== "all"
     || nodeFilter !== "all"
     || sortBy !== "attention_recent"
-    || policyScope !== null;
+    || policyScope !== null
+    || taskScope !== null;
 
   const toggleStatFilter = (target: TaskStatusFilter) => {
     setStatusFilter(statusFilter === target ? "all" : target);
@@ -553,11 +572,13 @@ export function TasksPage() {
     setHistoryTask(task);
   };
 
-  const handleConnectTaskPreview = (task: TaskRecord, opener?: EventTarget | null) => {
+  const handleConnectTaskPreview = (task: TaskRecord, opener: EventTarget | null, mode: TaskFilesOpenMode) => {
     if (roleRef.current !== "admin") return;
     const eligibility = taskPreviewConnectEligibility(task, canConnectTaskPreview);
     if (!eligibility.visible || eligibility.disabled) return;
     versioningPreviewOpenerRef.current = resolveMenuOpener(opener);
+    // A target that no longer matches its repository is looked at before anything is linked.
+    setPreviewAutoStart(mode === "view" && !assetIssues.get(task.id)?.includes("repository_mismatch"));
     setPreviewConnectTask(task);
   };
 
@@ -1080,6 +1101,7 @@ export function TasksPage() {
     canManageComposedSetup,
     onSetupComposedSources: handleSetupComposedSources,
     databaseRepairs,
+    assetIssues,
     canManageDatabaseRepair: role === "admin",
     onOpenDatabaseRepair: handleOpenDatabaseRepair,
     canWriteTasks,
@@ -1243,7 +1265,17 @@ export function TasksPage() {
                       name: policies.find((policy) => policy.id === policyScope)?.name ?? `#${policyScope}`,
                     })}
                   </span>
-                  <Button type="button" size="sm" variant="outline" onClick={clearPolicyScope}>
+                  <Button type="button" size="sm" variant="outline" onClick={clearLinkScope}>
+                    {t("databaseRepair.showAllTasks")}
+                  </Button>
+                </div>
+              </InlineAlert>
+            ) : null}
+            {policyScope === null && taskScope !== null ? (
+              <InlineAlert tone="info">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                  <span>{t("tasks.linkedScope", { count: filteredTasks.length })}</span>
+                  <Button type="button" size="sm" variant="outline" onClick={clearLinkScope}>
                     {t("databaseRepair.showAllTasks")}
                   </Button>
                 </div>
@@ -1297,9 +1329,20 @@ export function TasksPage() {
         canManageRsyncVersioning={canManageRsyncVersioning}
         onRsyncVersioningUpdated={refreshTasks}
         previewConnectTask={previewConnectTask}
-        setPreviewConnectTask={setPreviewConnectTask}
+        setPreviewConnectTask={(task) => {
+          setPreviewAutoStart(false);
+          setPreviewConnectTask(task);
+        }}
+        previewConnectAutoStart={previewAutoStart}
+        onViewHistoryTaskFiles={(task) => handleConnectTaskPreview(task, historyTaskOpenerRef.current, "view")}
+        canBrowseBackupData={canBrowseBackupData}
+        assetIssues={assetIssues}
+        assetsStatus={assetsStatus.value}
         previewConnectOnCloseAutoFocus={restoreVersioningPreviewOpener}
-        onPreviewConnected={refreshTasks}
+        onPreviewConnected={() => {
+          assetsStatus.refresh();
+          return refreshTasks();
+        }}
         databaseRepairTask={databaseRepairTask}
         setDatabaseRepairTask={(task) => {
           if (task) handleOpenDatabaseRepair(task, historyTaskOpenerRef.current);

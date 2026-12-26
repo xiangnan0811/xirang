@@ -64,6 +64,7 @@ type Worker struct {
 	attemptAfterID     string
 	policyAfterID      string
 	policyPointCursors map[string]string
+	claimLease         func(context.Context) (func(), error)
 }
 
 func NewWorker(dependencies WorkerDependencies) (*Worker, error) {
@@ -82,6 +83,34 @@ func NewWorker(dependencies WorkerDependencies) (*Worker, error) {
 		now: dependencies.Now, after: dependencies.After, stop: make(chan struct{}),
 		policyPointCursors: map[string]string{},
 	}, nil
+}
+
+// SetClaimAdmission applies to both worker and Task-facade claims through their
+// shared coordinator; already claimed work remains eligible for settlement.
+func (worker *Worker) SetClaimAdmission(admission func(context.Context, *gorm.DB, string) error) {
+	worker.coordinator.SetClaimAdmission(admission)
+}
+
+// SetClaimLease sets admission for worker claims. The lease covers the claim
+// transaction through commit; settlement and task-facade claims use their own admission.
+func (worker *Worker) SetClaimLease(acquire func(context.Context) (func(), error)) {
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	worker.claimLease = acquire
+}
+
+func (worker *Worker) claim(ctx context.Context, request ClaimRequest) (LifecycleAttempt, error) {
+	worker.mu.Lock()
+	acquire := worker.claimLease
+	worker.mu.Unlock()
+	if acquire != nil {
+		release, err := acquire(ctx)
+		if err != nil {
+			return LifecycleAttempt{}, err
+		}
+		defer release()
+	}
+	return worker.coordinator.Claim(ctx, request)
 }
 
 func (worker *Worker) StartupPass(ctx context.Context) error {
@@ -178,16 +207,18 @@ func (worker *Worker) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var selectionErr error
 	if config.Enabled {
 		if _, err := worker.holds.ExpireOperationalMaintenance(ctx, config.BatchSize); err != nil {
 			return err
 		}
-		if err := worker.selectAndClaim(ctx, config.BatchSize); err != nil {
-			return err
-		}
+		selectionErr = worker.selectAndClaim(ctx, config.BatchSize)
 	}
 	if err := worker.settleClaimed(ctx, config.BatchSize); err != nil {
 		return err
+	}
+	if selectionErr != nil {
+		return selectionErr
 	}
 	if !config.Enabled {
 		return nil
@@ -263,7 +294,7 @@ func (worker *Worker) selectAndClaim(ctx context.Context, limit int) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				claimed, err := worker.coordinator.Claim(ctx, ClaimRequest{
+				claimed, err := worker.claim(ctx, ClaimRequest{
 					RecoveryPointID: point.RecoveryPointID,
 					Operation:       backupasset.LifecycleRetentionExpire,
 					PolicySelection: &selection,

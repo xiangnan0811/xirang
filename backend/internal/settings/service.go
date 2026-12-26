@@ -236,6 +236,7 @@ type Service struct {
 	db                      *gorm.DB
 	mu                      sync.RWMutex
 	backupAssetMutationGate exclusiveMutationGate
+	backupAssetChanges      chan struct{}
 	cache                   map[string]cachedValue
 	cacheGeneration         map[string]uint64
 }
@@ -253,6 +254,7 @@ func NewService(db *gorm.DB) *Service {
 	return &Service{
 		db:                      db,
 		backupAssetMutationGate: newExclusiveMutationGate(),
+		backupAssetChanges:      make(chan struct{}, 1),
 		cache:                   make(map[string]cachedValue),
 		cacheGeneration:         make(map[string]uint64),
 	}
@@ -309,7 +311,7 @@ var registry = []SettingDef{
 	{Key: "smtp.password", EnvVar: "SMTP_PASS", CodeDefault: "", Type: TypeString, Category: "alerting", Description: "SMTP 密码（生产环境建议通过环境变量注入而非入库）", Sensitive: true},
 	{Key: "smtp.from", EnvVar: "SMTP_FROM", CodeDefault: "", Type: TypeString, Category: "alerting", Description: "发件人地址；为空时回退到 smtp.user"},
 	{Key: "smtp.require_tls", EnvVar: "SMTP_REQUIRE_TLS", CodeDefault: "true", Type: TypeBool, Category: "alerting", Description: "强制 TLS 连接（465 隐式 / 587 STARTTLS）；false 回退明文"},
-	{Key: "backup_assets.enabled", EnvVar: "BACKUP_ASSETS_ENABLED", CodeDefault: "false", Type: TypeBool, Category: "backup_assets", Description: "启用备份资产领域功能"},
+	{Key: "backup_assets.enabled", EnvVar: "BACKUP_ASSETS_ENABLED", CodeDefault: "true", Type: TypeBool, Category: "backup_assets", Description: "启用备份资产领域功能"},
 	{Key: "backup_assets.retention_reconcile_interval", EnvVar: "BACKUP_ASSETS_RETENTION_RECONCILE_INTERVAL", CodeDefault: "5m", Type: TypeDuration, Category: "backup_assets", Description: "备份资产保留策略协调间隔", MinDuration: "30s", MaxDuration: "24h"},
 	{Key: "backup_assets.retention_batch_size", EnvVar: "BACKUP_ASSETS_RETENTION_BATCH_SIZE", CodeDefault: "100", Type: TypeInt, Category: "backup_assets", Description: "备份资产保留策略单批处理上限", Min: "1", Max: "1000"},
 	{Key: "backup_assets.retention_drain_timeout", EnvVar: "BACKUP_ASSETS_RETENTION_DRAIN_TIMEOUT", CodeDefault: "30s", Type: TypeDuration, Category: "backup_assets", Description: "备份资产保留策略读取排空超时", MinDuration: "5s", MaxDuration: "30m"},

@@ -119,7 +119,7 @@
 
 官方镜像自带初始 ClamAV 病毒库。启用内置处理时，息壤通过 FreshClam 自动更新，沿用原有启用门禁，不需要新增环境变量、挂载、更新地址或下载凭据。网络与离线行为见[部署指南](deployment.md#运行架构)。
 
-本节默认值、范围和重启标记对应 [Settings 注册表](../backend/internal/settings/service.go)。类型为整数的字节配额单位均为字节。启用开关默认关闭，填写 `true` 只是请求启用，实际仍须满足[备份资产启用合同](spec/domains/backup-enablement.md)。
+本节默认值、范围和重启标记对应 [Settings 注册表](../backend/internal/settings/service.go)。类型为整数的字节配额单位均为字节。全局开关默认请求启用，实际能力仍须满足[备份资产启用合同](spec/domains/backup-enablement.md)中的库存、配置和安全检查；其他能力以各自默认值和准入条件为准。
 
 快捷恢复沿用现有备份资产与恢复准入设置。目标端工具随 Core 镜像打包，路径在构建时确定。直接启动容器需要目标节点的 SSH 用户能够访问 Docker socket。选择原生 Compose 管理还需要目标节点已有兼容的 Docker Compose v2 或更高版本，见[备份恢复操作](admin/backup-recovery.md#从恢复页开始)。
 
@@ -133,13 +133,13 @@
 
 Rclone 预检在提交复验时通过调用者事务读取有效的 Foundation 设置，并重新执行关联校验；数据库覆盖及环境回退的优先级不变，不新增环境变量或修改默认值。稳定的 `rclone_preflight_identity` 由数据库密钥域维护，不能通过更换环境变量重新生成。bound config 的每命令临时文件由 Provider 管理，要求执行节点提供 SFTP 和私有可写 home，不提供调用者指定配置路径或自动清理未知残留的开关；部署及恢复边界见[部署指南](deployment.md)。
 
-下表列出代码默认值。官方 All-in-One 镜像将 `BACKUP_ASSETS_RECOVERY_ENABLED` 和 `BACKUP_ASSETS_EXPORT_ENABLED` 的环境默认值设为 `true`，生效仍取决于备份资产总开关和各自的准入检查。全局 `BACKUP_ASSETS_ENABLED` 默认 `false`。未设置派生和导出根时，镜像沿用存在的对应旧挂载，否则分别使用 `/data/.xirang-asset-runtime/derived` 和 `/data/.xirang-asset-runtime/export`。显式设置仍按数据库、环境变量和默认值的既有优先级生效。内置 Worker 的运行前提见[部署指南](deployment.md#运行架构)。
+下表列出代码默认值。官方 All-in-One 镜像将 `BACKUP_ASSETS_RECOVERY_ENABLED` 和 `BACKUP_ASSETS_EXPORT_ENABLED` 的环境默认值设为 `true`，生效仍取决于备份资产总开关和各自的准入检查。全局 `BACKUP_ASSETS_ENABLED` 默认 `true`；数据库覆盖优先于环境变量，再优先于代码默认值。已有数据库或环境变量中的显式 `false` 保持关闭，删除数据库覆盖后才回退到环境变量或默认值。未设置派生和导出根时，镜像沿用存在的对应旧挂载，否则分别使用 `/data/.xirang-asset-runtime/derived` 和 `/data/.xirang-asset-runtime/export`。内置 Worker 的运行前提见[部署指南](deployment.md#运行架构)。
 
 ### 基础、目录与发布
 
 | 环境变量 / Settings 键 | 类型 | 代码默认值 | 范围与用途 |
 |---|---|---|---|
-| `BACKUP_ASSETS_ENABLED`<br>`backup_assets.enabled` | bool | `false` | 启用备份资产领域功能 |
+| `BACKUP_ASSETS_ENABLED`<br>`backup_assets.enabled` | bool | `true` | 请求启用备份资产领域功能，实际能力须通过就绪检查 |
 | `BACKUP_ASSETS_CATALOG_BATCH_SIZE`<br>`backup_assets.catalog_batch_size` | int | `2000` | 目录构建批次大小；范围 `1..100000` |
 | `BACKUP_ASSETS_CATALOG_BUILD_TIMEOUT`<br>`backup_assets.catalog_build_timeout` | duration | `30m` | 目录构建超时；范围 `1m..24h` |
 | `BACKUP_ASSETS_REPOSITORY_RECONCILE_INTERVAL`<br>`backup_assets.repository_reconcile_interval` | duration | `15m` | 备份仓库对账间隔；范围 `1m..24h` |

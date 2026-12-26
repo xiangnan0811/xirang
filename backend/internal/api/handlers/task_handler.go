@@ -15,10 +15,12 @@ import (
 	"xirang/backend/internal/apperr"
 	"xirang/backend/internal/auth"
 	"xirang/backend/internal/backupasset"
+	backuprepository "xirang/backend/internal/backupasset/repository"
 	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/repository"
 	gormrepo "xirang/backend/internal/repository/gorm"
 	"xirang/backend/internal/sshutil"
 	"xirang/backend/internal/task"
@@ -981,6 +983,7 @@ func (h *TaskHandler) Create(c *gin.Context) {
 	}
 
 	taskEntity, err := h.service().CreateTask(c.Request.Context(), task.CreateTaskInput{
+		AutoLinkGrant:     taskAutoLinkGrant(c),
 		Name:              req.Name,
 		NodeID:            req.NodeID,
 		PolicyID:          req.PolicyID,
@@ -1079,6 +1082,7 @@ func (h *TaskHandler) Update(c *gin.Context) {
 		return
 	}
 
+	input.AutoLinkGrant = taskAutoLinkGrant(c)
 	taskEntity, err := h.service().UpdateTask(c.Request.Context(), id, input)
 	if err != nil {
 		if errors.Is(err, task.ErrTaskArchived) {
@@ -1105,9 +1109,23 @@ func (h *TaskHandler) Update(c *gin.Context) {
 	respondOK(c, response)
 }
 
+func taskAutoLinkGrant(c *gin.Context) func(context.Context, repository.TaskRepository, uint) error {
+	actorID := uint(0)
+	if middleware.CurrentRole(c) == "admin" {
+		actorID = middleware.CurrentUserID(c)
+	}
+	return func(ctx context.Context, repo repository.TaskRepository, taskID uint) error {
+		transaction, ok := repo.(interface{ TransactionDB() *gorm.DB })
+		if !ok {
+			return fmt.Errorf("task transaction authorization unavailable")
+		}
+		return backuprepository.SetAutoLinkGrantTx(ctx, transaction.TransactionDB(), taskID, actorID)
+	}
+}
+
 // Delete godoc
 // @Summary      归档任务
-// @Description  归档指定任务并解除仓库链接（有活依赖时拒绝）；不删除 Provider 字节
+// @Description  归档指定任务并解除仓库链接（有活依赖或共享 Restic 仓库绑定依赖时拒绝）；不删除 Provider 字节
 // @Tags         tasks
 // @Security     Bearer
 // @Produce      json
@@ -1131,6 +1149,10 @@ func (h *TaskHandler) Delete(c *gin.Context) {
 		}
 		if errors.Is(err, task.ErrTaskArchiveHasDependents) {
 			respondConflict(c, "该任务被其他任务依赖，请先解除依赖关系再删除")
+			return
+		}
+		if errors.Is(err, task.ErrTaskArchiveSharedBinding) {
+			respondConflict(c, "其他活动任务仍通过此任务访问共享 Restic 仓库，暂不能归档。只需停止定时备份时，请暂停此任务。")
 			return
 		}
 		respondInternalError(c, err)

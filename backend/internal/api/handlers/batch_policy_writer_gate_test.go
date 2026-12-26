@@ -160,6 +160,9 @@ func TestPolicyUpdateLocksTaskInventoryBeforeNodesPostgres(t *testing.T) {
 	if err := fx.db.AutoMigrate(&model.Policy{}, &model.PolicyNode{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := fx.db.Exec(`CREATE TABLE backup_asset_auto_links (task_id BIGINT PRIMARY KEY, fingerprint VARCHAR(64) NOT NULL, actor_id BIGINT NOT NULL, target_identity TEXT NOT NULL DEFAULT '')`).Error; err != nil {
+		t.Fatal(err)
+	}
 	p := model.Policy{Name: "lock-order-policy", SourcePath: "/data/source", TargetPath: config.BackupRoot, CronSpec: "0 * * * *", Enabled: true}
 	if err := fx.db.Create(&p).Error; err != nil {
 		t.Fatal(err)

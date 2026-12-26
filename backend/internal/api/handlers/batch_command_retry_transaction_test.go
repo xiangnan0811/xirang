@@ -69,7 +69,7 @@ func newRetryTransactionFixture(t *testing.T, engine string) *retryTransactionFi
 		&model.Alert{}, &model.AlertDelivery{}, &model.Integration{}, &model.AlertEscalationEvent{},
 		&model.RestoreDrillEvidence{},
 		&model.TaskLog{}, &model.TaskTrafficSample{},
-		&model.TaskCronOccurrence{}, &model.TaskRepositoryLink{},
+		&model.TaskCronOccurrence{}, &model.BackupRepository{}, &model.TaskRepositoryLink{}, &model.RepositoryAccessBinding{},
 	); err != nil {
 		t.Fatalf("migrate retry transaction auth tables: %v", err)
 	}

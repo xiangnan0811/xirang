@@ -13,29 +13,39 @@ import { DataSurface, DataSurfaceHeader } from "@/components/ui/data-surface";
 import { Reveal, Stagger } from "@/components/ui/reveal";
 import { useAuth } from "@/context/auth-context.hooks";
 import type { AuthRole } from "@/context/auth-context.shared";
-import { GaReadinessPanel } from "@/features/backup-assets/ga-readiness-panel";
+import { BackupAssetsSettingsPanel } from "@/features/backup-assets/backup-assets-settings-panel";
+import { BackupAssetsStatusPanel } from "@/features/backup-assets/backup-assets-status-panel";
 import { PrivateNetworkContentTransportPanel } from "@/features/backup-assets/private-network-content-transport-panel";
 import { recoveryHistoryActiveHref, recoveryHistoryDetailHref } from "@/features/backup-assets/recovery-history-model";
+import { useBackupAssetsStatus, type BackupAssetsStatus } from "@/features/backup-assets/use-backup-assets-status";
 import { useRecoveryActiveSummary } from "@/features/backup-assets/use-recovery-history";
 import { BACKUP_FILES_PATH, canAccessBackupData } from "@/lib/backup-navigation";
 import { cn } from "@/lib/utils";
 
 /** Deep-link targets owned by the admin settings panels; either one opens the disclosure. */
 const SETTINGS_HASHES: Record<string, true> = {
-  "#backup-assets-ga": true,
+  "#backup-assets-settings": true,
   "#backup-assets-content-transport": true,
 };
 
 export function BackupsOverviewPage() {
   const { t } = useTranslation();
   const { token, role, authTransitioning } = useAuth();
+  const adminToken = role === "admin" && !authTransitioning ? token : null;
+  // One read serves both the visible status and the advanced settings.
+  const assetsStatus = useBackupAssetsStatus(adminToken);
 
   return (
     <Stagger className="flex min-h-0 flex-col space-y-5">
       <h2 className="sr-only">{t("backups.tabs.overview")}</h2>
       <Reveal>
-        <OverviewNextSteps token={role === "admin" && !authTransitioning ? token : null} role={role} />
+        <OverviewNextSteps token={adminToken} role={role} recovery={assetsStatus.value?.capabilities.recovery ?? null} />
       </Reveal>
+      {role === "admin" && token ? (
+        <Reveal>
+          <BackupAssetsStatusPanel status={assetsStatus} />
+        </Reveal>
+      ) : null}
       <Reveal>
         <BackupConfidencePanel />
       </Reveal>
@@ -54,22 +64,30 @@ export function BackupsOverviewPage() {
       </Reveal>
       {role === "admin" && token ? (
         <Reveal>
-          <AdminSettingsDisclosure token={token} role={role} />
+          <AdminSettingsDisclosure token={token} status={assetsStatus} />
         </Reveal>
       ) : null}
     </Stagger>
   );
 }
 
-/** `token` is passed only for an admin whose session is settled; it reads their in-progress restore count. */
-function OverviewNextSteps({ token, role }: { token: string | null; role: AuthRole | null }) {
+/**
+ * `token` is passed only for an admin whose session is settled; it reads their in-progress restore count.
+ * `recovery` is whether restores work now, null until known. Only then is that count requested: the server refuses
+ * it otherwise. The Recovery entry stays either way.
+ */
+function OverviewNextSteps({ token, role, recovery }: {
+  token: string | null;
+  role: AuthRole | null;
+  recovery: boolean | null;
+}) {
   const { t } = useTranslation();
   const canBrowse = canAccessBackupData(role);
   const filesHref = useOutletContext<string | null>() ?? BACKUP_FILES_PATH;
   const canRecover = role === "admin";
-  const activeRestores = useRecoveryActiveSummary(token, canRecover);
+  const activeRestores = useRecoveryActiveSummary(token, canRecover && recovery === true);
   const description = canRecover
-    ? "backups.overview.nextAdmin"
+    ? recovery === false ? "backups.overview.nextAdminNoRecovery" : "backups.overview.nextAdmin"
     : canBrowse
       ? "backups.overview.nextOperator"
       : "backups.overview.nextViewer";
@@ -117,14 +135,15 @@ function OverviewNextSteps({ token, role }: { token: string | null; role: AuthRo
   );
 }
 
-function AdminSettingsDisclosure({ token, role }: { token: string; role: AuthRole }) {
+function AdminSettingsDisclosure({ token, status }: { token: string; status: BackupAssetsStatus }) {
   const { t } = useTranslation();
-  const { hash } = useLocation();
+  const { hash, key: locationKey } = useLocation();
   const targeted = SETTINGS_HASHES[hash] === true;
   const [open, setOpen] = useState(targeted);
-  const [lastHash, setLastHash] = useState(hash);
-  if (lastHash !== hash) {
-    setLastHash(hash);
+  // Following the same link again must reopen a disclosure that was closed in between.
+  const [lastLocation, setLastLocation] = useState(locationKey);
+  if (lastLocation !== locationKey) {
+    setLastLocation(locationKey);
     if (targeted) setOpen(true);
   }
 
@@ -133,7 +152,7 @@ function AdminSettingsDisclosure({ token, role }: { token: string; role: AuthRol
       <details
         open={open}
         onToggle={(event) => setOpen(event.currentTarget.open)}
-        className="group"
+        className="group/settings"
       >
         <summary
           className={cn(
@@ -142,21 +161,21 @@ function AdminSettingsDisclosure({ token, role }: { token: string; role: AuthRol
           )}
         >
           <ChevronRight
-            className="size-4 shrink-0 text-muted-foreground group-open:rotate-90 !transition-none"
+            className="size-4 shrink-0 text-muted-foreground group-open/settings:rotate-90 !transition-none"
             aria-hidden
           />
           <Settings2 className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-          <span className="min-w-0">
-            <span id="backups-overview-settings-title" className="block text-sm font-semibold text-foreground">
+          <div className="min-w-0">
+            <h2 id="backups-overview-settings-title" className="text-sm font-semibold text-foreground">
               {t("backups.overview.settingsTitle")}
-            </span>
-            <span className="mt-0.5 block text-xs text-muted-foreground">
+            </h2>
+            <p className="mt-0.5 text-xs text-muted-foreground">
               {t("backups.overview.settingsDescription")}
-            </span>
-          </span>
+            </p>
+          </div>
         </summary>
         <div className="mt-5 space-y-5">
-          <GaReadinessPanel token={token} role={role} />
+          <BackupAssetsSettingsPanel status={status} />
           <PrivateNetworkContentTransportPanel token={token} />
         </div>
       </details>

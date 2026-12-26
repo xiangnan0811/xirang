@@ -13,6 +13,7 @@ import (
 	"github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 	"xirang/backend/internal/apperr"
+	"xirang/backend/internal/backupasset/authoritylock"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/database"
 	"xirang/backend/internal/middleware"
@@ -779,7 +780,12 @@ func (h *NodeHandler) AddOwner(c *gin.Context) {
 		return
 	}
 	owner := model.NodeOwner{NodeID: nodeID, UserID: req.UserID}
-	if err := h.db.Where(owner).FirstOrCreate(&owner).Error; err != nil {
+	if err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := authoritylock.LockAutomation(c.Request.Context(), tx); err != nil {
+			return err
+		}
+		return tx.Where(owner).FirstOrCreate(&owner).Error
+	}); err != nil {
 		respondInternalError(c, err)
 		return
 	}
@@ -810,8 +816,12 @@ func (h *NodeHandler) RemoveOwner(c *gin.Context) {
 		respondBadRequest(c, "无效的用户 ID")
 		return
 	}
-	if err := h.db.Where("node_id = ? AND user_id = ?", nodeID, uint(userID)).
-		Delete(&model.NodeOwner{}).Error; err != nil {
+	if err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := authoritylock.LockAutomation(c.Request.Context(), tx); err != nil {
+			return err
+		}
+		return tx.Where("node_id = ? AND user_id = ?", nodeID, uint(userID)).Delete(&model.NodeOwner{}).Error
+	}); err != nil {
 		respondInternalError(c, err)
 		return
 	}

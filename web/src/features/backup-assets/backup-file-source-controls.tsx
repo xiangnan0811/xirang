@@ -16,6 +16,8 @@ import type {
 
 export interface BackupFileSourceControlsProps {
   status: "loading" | "ready" | "empty" | "partial" | "blocked" | "permission_denied";
+  /** Why `status` is blocked when the backup file service itself is not running. */
+  unavailableReason?: "service" | "service_ask_admin";
   nodes: readonly BackupFileSourceNode[];
   sets: readonly BackupFileSourceSet[];
   versions: readonly BackupFileSourceVersion[];
@@ -46,7 +48,7 @@ export interface BackupFileSourceControlsProps {
 }
 
 export function BackupFileSourceControls({
-  status, nodes, sets, versions, selectedNodeId, selectedBackupSetId, selectedRecoveryPointId,
+  status, unavailableReason, nodes, sets, versions, selectedNodeId, selectedBackupSetId, selectedRecoveryPointId,
   requestedPointUnavailable = false, onLeaveRequestedPoint,
   onSelectNode, onSelectSet, onSelectVersion,
   hasMoreNodes, hasMoreSets, hasMoreVersions, loadingMoreNodes, loadingMoreSets, loadingMoreVersions,
@@ -270,7 +272,13 @@ export function BackupFileSourceControls({
       {status === "blocked" ? (
         <InlineAlert tone="warning" className="mt-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <span>{t("backupAssets.sources.blocked")}</span>
+            <span>
+              {t(unavailableReason === undefined
+                ? "backupAssets.sources.blocked"
+                : unavailableReason === "service"
+                  ? "backupAssets.sources.serviceUnavailable"
+                  : "backupAssets.sources.serviceUnavailableAskAdmin")}
+            </span>
             {canRetry && onRetry ? (
               <Button type="button" variant="outline" size="sm" className="touch-target min-h-11 lg:min-h-8" onClick={onRetry}>
                 {t("common.retry")}

@@ -4,7 +4,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
+import { http, HttpResponse } from "msw";
 import i18n from "@/i18n";
+import { rawBackupGaReadiness } from "@/test/mocks/backup-ga-readiness";
+import { server } from "@/test/mocks/server";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import { ApiError } from "@/lib/api/core";
 import { toast } from "@/components/ui/toast-sonner";
@@ -271,6 +274,7 @@ vi.mock("@/components/task-create-dialog", () => ({
 
 type MockDialogProps = {
   open: boolean;
+  autoStart?: boolean;
   task: { id: number; enabled?: boolean; hasActiveRun?: boolean } | null;
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus?: (event: Event) => void;
@@ -317,6 +321,7 @@ vi.mock("@/components/task-preview-connect-dialog", () => ({
     props.open ? (
       <div data-testid="task-preview-connect-dialog">
         {props.task?.id}
+        <span data-testid="preview-auto-start">{String(Boolean(props.autoStart))}</span>
         <span data-testid="preview-live-enabled">{String(props.task?.enabled)}</span>
         <button type="button" onClick={() => closeMockDialog(props)}>mock close preview</button>
       </div>
@@ -614,7 +619,7 @@ describe("TasksPage", () => {
     await openTaskMoreMenu(user, "运行中的旧 Rsync");
     const activeItem = await screen.findByRole("menuitem", { name: /查看备份文件/ });
     expect(activeItem).toHaveAttribute("aria-disabled", "true");
-    expect(activeItem).toHaveTextContent(/当前任务运行结束.*接入文件预览/);
+    expect(activeItem).toHaveTextContent(/当前任务运行结束.*查看备份文件/);
     await user.keyboard("{Escape}");
 
     await openTaskMoreMenu(user, "受管 Rsync");
@@ -646,7 +651,7 @@ describe("TasksPage", () => {
     await openTaskMoreMenu(user, "列表重试 Rsync", table);
     const retryingItem = await screen.findByRole("menuitem", { name: /查看备份文件/ });
     expect(retryingItem).toHaveAttribute("aria-disabled", "true");
-    expect(retryingItem).toHaveTextContent(/当前任务运行结束.*接入文件预览/);
+    expect(retryingItem).toHaveTextContent(/当前任务运行结束.*查看备份文件/);
     await user.keyboard("{Escape}");
 
     await openTaskMoreMenu(user, "列表旧 Rsync", table);
@@ -687,6 +692,119 @@ describe("TasksPage", () => {
     expect(screen.getByTestId("task-preview-connect-dialog")).toHaveTextContent("741");
     fireEvent.click(screen.getByRole("button", { name: "mock close preview" }));
     expect(moreTrigger).toHaveFocus();
+  });
+
+  describe("backup file status", () => {
+    const pointId = "0123456789abcdef0123456789abcdef";
+    const issues = [
+      { code: "unlinked", task_ids: [751], action: "tasks" },
+      { code: "backup_blocked", task_ids: [751], action: "tasks" },
+      { code: "repository_mismatch", task_ids: [752], action: "repositories" },
+      { code: "retention_paused", task_ids: [753], action: "repositories" },
+      { code: "unsupported", task_ids: [754], action: "none" },
+    ];
+    const serveStatus = () => {
+      const read = vi.fn();
+      server.use(http.get("/api/v1/settings/backup-assets/ga/readiness", () => {
+        read();
+        // Export is configured off, which is not a problem of any task.
+        const healthy = rawBackupGaReadiness();
+        return HttpResponse.json({ code: 200, message: "ok", data: {
+          ...healthy, state: "partial", issues,
+          capabilities: { ...healthy.capabilities, export: false }, optional_disabled: ["export"],
+        } });
+      }));
+      return read;
+    };
+    const issueTasks = () => [
+      legacyRsyncTask(751, "未接入任务"),
+      legacyRsyncTask(752, "仓库不符任务"),
+      legacyRsyncTask(753, "清理暂停任务", {
+        rsyncPublication: {
+          ...legacyRsyncTask(753, "").rsyncPublication, previewRecoveryPointId: pointId, previewBrowseState: "browsable",
+        },
+      }),
+      { ...legacyRsyncTask(754, "命令任务"), executorType: "command", rsyncPublication: undefined },
+      legacyRsyncTask(755, "正常任务"),
+    ];
+    const card = (name: string) => screen.getByRole("article", { name });
+
+    it("shows each task's impact beside, not instead of, its backup result with one read for the page", async () => {
+      const read = serveStatus();
+      createContext({ tasks: issueTasks() });
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      // The list does not wait for the status.
+      expect(card("未接入任务")).toBeInTheDocument();
+
+      expect(await within(card("未接入任务")).findByText("下一次备份可能被阻止，请核对备份存储")).toBeInTheDocument();
+      expect(within(card("未接入任务")).getByText("成功")).toBeInTheDocument();
+      expect(within(card("清理暂停任务")).getByText("旧备份的自动清理已暂停")).toBeInTheDocument();
+      for (const name of ["命令任务", "正常任务"]) {
+        expect(within(card(name)).queryByTestId("task-backup-files-impact")).not.toBeInTheDocument();
+      }
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts at once for View files, and waits when refreshing a link or when the repository differs", async () => {
+      serveStatus();
+      createContext({ tasks: issueTasks() });
+      const user = userEvent.setup();
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      await within(card("仓库不符任务")).findByText("备份目标与已关联的仓库不一致");
+      for (const [name, item, starts] of [
+        ["未接入任务", "查看备份文件", "true"],
+        ["仓库不符任务", "查看备份文件", "false"],
+        ["清理暂停任务", "刷新备份存储关联…", "false"],
+      ]) {
+        await openTaskMoreMenu(user, name);
+        await user.click(await screen.findByRole("menuitem", { name: item }));
+        expect(screen.getByTestId("preview-auto-start")).toHaveTextContent(starts);
+        await user.click(screen.getByRole("button", { name: "mock close preview" }));
+      }
+    });
+
+    it("explains the impact in the execution history and opens the files from there", async () => {
+      serveStatus();
+      createContext({ tasks: issueTasks() });
+      const user = userEvent.setup();
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      await within(card("未接入任务")).findByText("尚未接入文件浏览");
+
+      await user.click(screen.getByRole("button", { name: "查看 清理暂停任务 (#753) 执行历史" }));
+      const history = screen.getByRole("dialog");
+      expect(within(history).getByText("暂不可用：自动清理过期备份")).toBeInTheDocument();
+      expect(within(history).getByRole("link", { name: "查看此任务的备份" }))
+        .toHaveAttribute("href", `/app/backups/data?taskId=753&recoveryPointId=${pointId}`);
+      await user.keyboard("{Escape}");
+
+      await user.click(screen.getByRole("button", { name: "查看 未接入任务 (#751) 执行历史" }));
+      await user.click(screen.getByRole("button", { name: "查看此任务的备份" }));
+      expect(screen.queryByTestId("task-run-history")).not.toBeInTheDocument();
+      expect(screen.getByTestId("task-preview-connect-dialog")).toHaveTextContent("751");
+      expect(screen.getByTestId("preview-auto-start")).toHaveTextContent("true");
+    });
+
+    it("limits the list to the tasks a problem names until the user leaves that scope", async () => {
+      createContext({ tasks: issueTasks() });
+      const user = userEvent.setup();
+      render(<MemoryRouter initialEntries={["/app/tasks?taskIds=751,753,abc"]}><TasksPage /></MemoryRouter>);
+      expect(screen.getAllByRole("article")).toHaveLength(2);
+      expect(screen.getByText("只显示相关的 2 个任务。")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "显示全部任务" }));
+      expect(screen.getAllByRole("article")).toHaveLength(5);
+    });
+
+    it("neither reads the status nor offers its actions to an operator", async () => {
+      const read = serveStatus();
+      authRef.current = { ...authRef.current, role: "operator" };
+      createContext({ tasks: issueTasks() });
+      const user = userEvent.setup();
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      await user.click(screen.getByRole("button", { name: "查看 未接入任务 (#751) 执行历史" }));
+      expect(screen.queryByRole("button", { name: "查看此任务的备份" })).not.toBeInTheDocument();
+      expect(screen.queryByTestId("task-backup-files-impact")).not.toBeInTheDocument();
+      expect(read).not.toHaveBeenCalled();
+    });
   });
 
   it("hides preview-connect actions from non-admin roles", async () => {

@@ -25,7 +25,7 @@ func TestSettingsPrivateNetworkContentTransportTransitionRollbackAndValueFreeAud
 	t.Setenv(envVar, "false")
 	gin.SetMode(gin.TestMode)
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)

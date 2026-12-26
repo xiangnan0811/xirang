@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"xirang/backend/internal/backupasset"
@@ -54,6 +55,8 @@ type Coordinator struct {
 	effectClaimAfter func(time.Duration) <-chan time.Time
 	retryDelay       time.Duration
 	audit            AssetAuditSink
+	claimAdmissionMu sync.RWMutex
+	claimAdmission   func(context.Context, *gorm.DB, string) error
 }
 
 type LifecyclePointRequest struct {
@@ -278,6 +281,14 @@ func NewCoordinator(dependencies CoordinatorDependencies) (*Coordinator, error) 
 	dependencies.Leases.SetLifecycleLeaseAdmission(coordinator)
 	dependencies.Holds.SetLifecycleHoldAdmission(coordinator)
 	return coordinator, nil
+}
+
+// SetClaimAdmission configures admission for new automatic retention claims.
+// Existing attempts continue through the normal settlement path.
+func (coordinator *Coordinator) SetClaimAdmission(admission func(context.Context, *gorm.DB, string) error) {
+	coordinator.claimAdmissionMu.Lock()
+	defer coordinator.claimAdmissionMu.Unlock()
+	coordinator.claimAdmission = admission
 }
 
 func (coordinator *Coordinator) ListIncompleteAttempts(ctx context.Context, limit int) ([]LifecycleAttempt, error) {
@@ -1721,7 +1732,7 @@ func (coordinator *Coordinator) claimInRepositoryTx(ctx context.Context, tx *gor
 	if tx == nil {
 		return LifecycleAttempt{}, fmt.Errorf("%w: lifecycle claim transaction is unavailable", backupasset.ErrInvalidState)
 	}
-	if request.Operation == backupasset.LifecycleExplicitPurge {
+	if request.Operation == backupasset.LifecycleExplicitPurge || request.Operation == backupasset.LifecycleRetentionExpire {
 		if _, err := coordinator.lockLifecycleRepositoryTx(ctx, tx, repositoryID); err != nil {
 			return LifecycleAttempt{}, err
 		}
@@ -1769,6 +1780,19 @@ func (coordinator *Coordinator) claimInRepositoryTx(ctx context.Context, tx *gor
 			}
 			claimed = lifecycleAttemptFromModel(existing)
 			return nil
+		}
+		if request.Operation == backupasset.LifecycleRetentionExpire {
+			coordinator.claimAdmissionMu.RLock()
+			admission := coordinator.claimAdmission
+			coordinator.claimAdmissionMu.RUnlock()
+			if admission != nil {
+				if err := admission(ctx, tx, repositoryID); err != nil {
+					return err
+				}
+			}
+			if err := validateRetentionSelectionTx(ctx, tx, request.PolicySelection, point, repositoryID); err != nil {
+				return err
+			}
 		}
 		var selected SelectedPoint
 		switch request.Operation {
@@ -2318,6 +2342,50 @@ func sameLifecycleClaim(attempt model.RecoveryPointLifecycleAttempt, request Cla
 	default:
 		return false
 	}
+}
+
+func validateRetentionSelectionTx(ctx context.Context, tx *gorm.DB, selection *Selection, point model.RecoveryPoint, repositoryID string) error {
+	var policy model.BackupRetentionPolicy
+	if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).First(&policy, "id = ?", selection.PolicyID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("%w: retention policy changed", backupasset.ErrConflict)
+		}
+		return err
+	}
+	if policy.Status != string(backupasset.RetentionPolicyActive) || policy.Revision != selection.PolicyRevision ||
+		policy.ScopeKind != string(selection.ScopeKind) || policy.ScopeID != selection.ScopeID {
+		return fmt.Errorf("%w: retention policy changed", backupasset.ErrConflict)
+	}
+	if policy.RulesJSON != selection.RulesJSON {
+		return fmt.Errorf("%w: retention policy rules changed", backupasset.ErrConflict)
+	}
+	if _, err := ParsePolicyRules(policy.RulesJSON); err != nil {
+		return err
+	}
+	scopeRepository, taskID, err := resolveSelectionScope(tx.WithContext(ctx), policy, true)
+	if err != nil {
+		return err
+	}
+	if scopeRepository != repositoryID || point.RepositoryID != repositoryID ||
+		(taskID != nil && (point.ProducingTaskID == nil || *point.ProducingTaskID != *taskID)) {
+		return fmt.Errorf("%w: retention policy scope changed", backupasset.ErrConflict)
+	}
+	if taskID != nil {
+		lineage, err := backupasset.DecodePublicationLineage(point.LineageJSON)
+		if err != nil || lineage.TaskID != *taskID || lineage.TaskRepositoryLinkID != policy.ScopeID {
+			return fmt.Errorf("%w: retention point lineage changed", backupasset.ErrConflict)
+		}
+		var currentTask model.Task
+		result := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").
+			Where("id = ? AND archived_at IS NULL", *taskID).Limit(1).Find(&currentTask)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return fmt.Errorf("%w: retention task changed", backupasset.ErrConflict)
+		}
+	}
+	return nil
 }
 
 func validateRetentionClaimPoint(request ClaimRequest, point model.RecoveryPoint) (SelectedPoint, error) {

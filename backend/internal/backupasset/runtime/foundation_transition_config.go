@@ -5,6 +5,7 @@ import "xirang/backend/internal/backupasset"
 type foundationTransitionConfigs struct {
 	Prior       backupasset.FoundationTransitionConfig
 	Prospective backupasset.FoundationTransitionConfig
+	Publication backupasset.PublicationConfig
 }
 
 func foundationTransitionConfigsFromValues(priorValues, prospectiveValues map[string]string) (foundationTransitionConfigs, error) {

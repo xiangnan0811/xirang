@@ -71,14 +71,15 @@ func DefaultConfig() Config {
 }
 
 type ServiceDependencies struct {
-	DB             *gorm.DB
-	Keys           KeySource
-	Assets         AssetAuthorizer
-	Points         PointAuthorizer
-	Audit          AuditSink
-	Now            func() time.Time
-	Config         Config
-	FeatureEnabled func() (bool, error)
+	DB              *gorm.DB
+	Keys            KeySource
+	Assets          AssetAuthorizer
+	Points          PointAuthorizer
+	Audit           AuditSink
+	Now             func() time.Time
+	Config          Config
+	FeatureEnabled  func() (bool, error)
+	PreparingSearch func(context.Context) bool
 }
 
 type Service struct {
@@ -90,6 +91,7 @@ type Service struct {
 	now                     func() time.Time
 	config                  Config
 	featureEnabled          func() (bool, error)
+	preparingSearch         func(context.Context) bool
 	idempotencyMu           sync.RWMutex
 	idempotencyTransitionMu sync.Mutex
 	idempotencySettings     overlayIdempotencySettings
@@ -151,6 +153,7 @@ func NewService(dependencies ServiceDependencies) (*Service, error) {
 	return &Service{
 		db: dependencies.DB, keys: dependencies.Keys, assets: dependencies.Assets, points: dependencies.Points,
 		audit: dependencies.Audit, now: dependencies.Now, config: config, featureEnabled: dependencies.FeatureEnabled,
+		preparingSearch:     dependencies.PreparingSearch,
 		idempotencySettings: overlayIdempotencySettings{ttl: config.IdempotencyTTL, keyMaxBytes: config.IdempotencyKeyMaxBytes},
 	}, nil
 }
@@ -1355,7 +1358,7 @@ func (service *Service) InvalidateSearchKey(ctx context.Context, tx *gorm.DB, tr
 }
 
 func (service *Service) ReconcileTagKeys(ctx context.Context, limit int) (int64, error) {
-	if err := service.ensureFeatureEnabled(); err != nil {
+	if err := service.ensureMaintenanceEnabled(ctx); err != nil {
 		return 0, err
 	}
 	if limit <= 0 || limit > 100000 {
@@ -1690,6 +1693,15 @@ func utcPointer(value *time.Time) *time.Time {
 }
 
 func (service *Service) utcNow() time.Time { return service.now().UTC() }
+
+// Only the lifecycle-owned search preparation has a prospective authorization.
+// User reads and writes must always use the published gate.
+func (service *Service) ensureMaintenanceEnabled(ctx context.Context) error {
+	if service != nil && service.preparingSearch != nil && ctx != nil && service.preparingSearch(ctx) {
+		return nil
+	}
+	return service.ensureFeatureEnabled()
+}
 
 func (service *Service) ensureFeatureEnabled() error {
 	if service == nil || service.featureEnabled == nil {

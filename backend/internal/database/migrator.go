@@ -62,6 +62,13 @@ func RunMigrations(db *gorm.DB, dbType string) error {
 		log.Printf("FATAL: schema_migrations.dirty=1, version=%d. 拒绝启动；请从校验备份恢复或执行离线核验", version)
 		return fmt.Errorf("%w (version=%d)", ErrMigrationDirty, version)
 	}
+	head, err := currentCompiledSchemaVersion(dbType)
+	if err != nil {
+		return migrationSchemaDriftError(version, "compiled_schema_unavailable")
+	}
+	if version > head {
+		return migrationSchemaDriftError(version, "newer_than_compiled_version")
+	}
 	if err := validateMinimumRecoverySchema(sqlDB, dbType, version); err != nil {
 		return err
 	}

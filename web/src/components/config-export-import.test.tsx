@@ -726,6 +726,23 @@ describe("config import outcomes", () => {
     expect(screen.queryByRole("button", { name: /^(重试|Retry)$/ })).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["task_impact", { reason: "task_impact", task_ids: [4, 12, 4, "x"] }, "部分任务的备份可能被阻止", "/app/tasks?taskIds=4,12"],
+    ["task_impact without task IDs", { reason: "task_impact", task_ids: [] }, "部分任务的备份可能被阻止", "/app/backups/overview#backup-assets-ga"],
+    ["readiness", { reason: "readiness", task_ids: [] }, "没有通过备份文件服务的安全检查", "/app/backups/overview#backup-assets-ga"],
+    ["an unspecified conflict", null, "与导入内容冲突", "/app/backups/overview#backup-assets-ga"],
+  ])("names the cause of a rolled back import for %s", async (_label, data, message, href) => {
+    const user = userEvent.setup();
+    importConfigMock.mockRejectedValueOnce(new ApiError(409, "RAW_CONFLICT", { code: 409, message: "RAW_CONFLICT", data }));
+    render(panel());
+    await submitImport(user, createImportFile({ ssh_keys: [] }));
+    expect(await screen.findByText("导入与当前配置冲突")).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(message))).toHaveTextContent("整个文件都没有导入");
+    expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toContain(href);
+    expect(document.body).not.toHaveTextContent("RAW_CONFLICT");
+    expect(importConfigMock).toHaveBeenCalledTimes(1);
+  });
+
   it("shows an unknown result after a network failure and does not submit again", async () => {
     const user = userEvent.setup();
     importConfigMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));

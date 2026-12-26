@@ -357,13 +357,10 @@ func TestRsyncParentRetentionContentionPostgres(t *testing.T) {
 			queryAfter := "parent-test-after-" + ordering
 			updateAfter := "parent-test-update-" + ordering
 			if err := fixture.db.Callback().Query().Before("gorm:query").Register(queryBefore, func(tx *gorm.DB) {
-				if tx.Statement.Table != "recovery_points" || !armed.Load() {
+				if tx.Statement.Table != "backup_repositories" || !armed.Load() {
 					return
 				}
-				_, hasLock := tx.Statement.Clauses["FOR"]
-				order := tx.Statement.Clauses["ORDER BY"]
-				parentQuery := strings.Contains(fmt.Sprint(order.Expression), "committed_at")
-				if hasLock && ((ordering == "publication-first" && !parentQuery) || (ordering == "deletion-first" && parentQuery)) {
+				if _, hasLock := tx.Statement.Clauses["FOR"]; hasLock {
 					competingOnce.Do(func() { close(competing) })
 				}
 			}); err != nil {
@@ -399,18 +396,32 @@ func TestRsyncParentRetentionContentionPostgres(t *testing.T) {
 			}
 			prepareDone := make(chan prepareResult, 1)
 			claimDone := make(chan error, 1)
+			var workers sync.WaitGroup
+			t.Cleanup(func() {
+				cancel()
+				releaseOnce.Do(func() { close(release) })
+				workers.Wait()
+			})
 			prepare := func() {
+				workers.Add(1)
 				go func() {
+					defer workers.Done()
 					execution, err := fixture.service.Prepare(ctx, fixture.run())
 					if err != nil {
 						prepareDone <- prepareResult{err: err}
 						return
 					}
-					prepareDone <- prepareResult{execution: execution.(*rsyncPublicationExecution)}
+					state := execution.(*rsyncPublicationExecution)
+					if ctx.Err() != nil {
+						_ = state.Abandon(backupasset.ErrPublicationSessionAbandoned)
+					}
+					prepareDone <- prepareResult{execution: state}
 				}()
 			}
 			claim := func() {
+				workers.Add(1)
 				go func() {
+					defer workers.Done()
 					_, err := coordinator.Claim(ctx, retention.ClaimRequest{RecoveryPointID: parent.ID, Operation: backupasset.LifecycleRetentionExpire, PolicySelection: &selection})
 					claimDone <- err
 				}()

@@ -29,11 +29,12 @@ const (
 var errConnectRepositoryPrelockRetry = errors.New("repository prelock retry")
 
 type ConnectRequest struct {
-	TaskID        uint
-	RepositoryID  string
-	DisplayName   string
-	Description   string
-	ReplaceAccess bool
+	TaskID              uint
+	RepositoryID        string
+	DisplayName         string
+	Description         string
+	ReplaceAccess       bool
+	autoLinkFingerprint string
 }
 
 type ConnectResult struct {
@@ -52,17 +53,35 @@ type connectProbeLineage struct {
 }
 
 func (service *Service) Connect(ctx context.Context, request ConnectRequest, requestContext RequestContext) (ConnectResult, error) {
-	if err := service.ensureEnabled(requestContext.CorrelationID); err != nil {
-		return ConnectResult{}, err
+	if service == nil {
+		return ConnectResult{}, capabilityError(backupasset.CapabilityFeatureDisabled, requestContext.CorrelationID)
+	}
+	if request.autoLinkFingerprint == "" && service.connectAdmission == nil {
+		if err := service.ensureEnabled(requestContext.CorrelationID); err != nil {
+			return ConnectResult{}, err
+		}
 	}
 	if err := service.requireRuntime(); err != nil {
 		return ConnectResult{}, err
+	}
+	if request.autoLinkFingerprint == "" && service.connectAdmission != nil {
+		if err := service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			return service.admitManualConnect(ctx, tx)
+		}); err != nil {
+			return ConnectResult{}, err
+		}
 	}
 	if request.TaskID == 0 || (request.RepositoryID != "" && backupasset.ValidateOpaqueID(request.RepositoryID) != nil) {
 		return ConnectResult{}, fmt.Errorf("%w: invalid connect request", backupasset.ErrInvalidState)
 	}
 	var taskEntity model.Task
-	if err := service.db.WithContext(ctx).Where("archived_at IS NULL").Preload("Node.SSHKey").First(&taskEntity, request.TaskID).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+	if request.autoLinkFingerprint != "" {
+		var err error
+		taskEntity, err = service.loadAutoLinkTaskSnapshot(ctx, request)
+		if err != nil {
+			return ConnectResult{}, err
+		}
+	} else if err := service.db.WithContext(ctx).Where("archived_at IS NULL").Preload("Node.SSHKey").First(&taskEntity, request.TaskID).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 		return ConnectResult{}, fmt.Errorf("%w: Task", backupasset.ErrNotFound)
 	} else if err != nil {
 		return ConnectResult{}, fmt.Errorf("load Task for repository connect: %w", err)
@@ -70,6 +89,11 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 	linkSnapshot, err := service.connectTaskLinkSnapshot(ctx, taskEntity.ID)
 	if err != nil {
 		return ConnectResult{}, err
+	}
+	if _, preparingBatch := ctx.Value(connectPreparationKey{}).(**connectPrepared); !preparingBatch && linkSnapshot.active == nil && bindingProviderForTask(taskEntity) == backupasset.ProviderRestic {
+		if err := guardAutomationRisk(ctx, service.db, taskEntity.ID); err != nil {
+			return ConnectResult{}, err
+		}
 	}
 
 	document, access, probeLineage, retainedAccess, err := service.connectAccess(ctx, taskEntity, request)
@@ -117,103 +141,123 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 
 	var repository model.BackupRepository
 	var mutablePoint *model.RecoveryPoint
-	runTransaction := func() error {
+	commit := func(tx *gorm.DB) error {
 		repository = model.BackupRepository{}
 		mutablePoint = nil
-		return service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			prelockedRepository, repositoryPrelocked, err := lockConnectRepository(
-				tx, request, linkSnapshot, probeLineage, observation,
-			)
-			if err != nil {
+		prelockedRepository, repositoryPrelocked, err := lockConnectRepository(
+			tx, request, linkSnapshot, probeLineage, observation,
+		)
+		if err != nil {
+			return err
+		}
+		currentTask, err := lockAndRevalidateConnectTask(tx, taskEntity)
+		if err != nil {
+			return err
+		}
+		if err := lockAndRevalidateConnectTaskLink(tx, currentTask.ID, linkSnapshot); err != nil {
+			return err
+		}
+		if probeLineage.task.ID != currentTask.ID {
+			if _, err := lockAndRevalidateConnectTask(tx, probeLineage.task); err != nil {
 				return err
 			}
-			currentTask, err := lockAndRevalidateConnectTask(tx, taskEntity)
-			if err != nil {
+		}
+		if probeLineage.binding != nil {
+			if !repositoryPrelocked || prelockedRepository.ID != probeLineage.binding.RepositoryID {
+				return fmt.Errorf("%w: retained probe repository changed during Provider probe", backupasset.ErrConflict)
+			}
+			if err := revalidateRetainedProbeBinding(tx, *probeLineage.binding, observation, prelockedRepository); err != nil {
 				return err
 			}
-			if err := lockAndRevalidateConnectTaskLink(tx, currentTask.ID, linkSnapshot); err != nil {
+		}
+		resolved, created, err := service.resolveRepositoryForConnect(tx, request, currentTask, observation)
+		if err != nil {
+			return err
+		}
+		if !created {
+			if !repositoryPrelocked || resolved.ID != prelockedRepository.ID {
+				return errConnectRepositoryPrelockRetry
+			}
+			resolved = prelockedRepository
+		}
+		if request.autoLinkFingerprint != "" {
+			if err := validateAutoLinkCommit(tx, request, currentTask, resolved, created); err != nil {
 				return err
 			}
-			if probeLineage.task.ID != currentTask.ID {
-				if _, err := lockAndRevalidateConnectTask(tx, probeLineage.task); err != nil {
+		}
+		repository = resolved
+		capabilitiesJSON, err := json.Marshal(observation.Capabilities)
+		if err != nil {
+			return fmt.Errorf("marshal repository capabilities: %w", err)
+		}
+		now := service.utcNow()
+		if created {
+			repository.CapabilitiesJSON = string(capabilitiesJSON)
+			repository.LastSeenAt = &now
+			repository.LastReconciledAt = &now
+			if err := tx.Create(&repository).Error; err != nil {
+				return fmt.Errorf("create backup repository: %w", err)
+			}
+		} else {
+			boundIdentity, bindErr := backupasset.BindImportedRepositoryIdentity(repository.RepositoryIdentity, observation.RepositoryIdentity)
+			if bindErr != nil || repository.ProviderKind != string(observation.Provider) {
+				return fmt.Errorf("%w: repository identity mismatch", backupasset.ErrConflict)
+			}
+			repository.RepositoryIdentity = &boundIdentity
+			if repository.CapabilitiesJSON != string(capabilitiesJSON) || (retainedAccess && previousAdapterRevision != observation.AdapterRevision) {
+				repository.CapabilityRevision++
+			}
+			if backupasset.RepositoryStatus(repository.Status) == backupasset.RepositoryDisconnected {
+				if err := backupasset.ValidateRepositoryTransition(backupasset.RepositoryDisconnected, backupasset.RepositoryConnecting); err != nil {
 					return err
 				}
-			}
-			if probeLineage.binding != nil {
-				if !repositoryPrelocked || prelockedRepository.ID != probeLineage.binding.RepositoryID {
-					return fmt.Errorf("%w: retained probe repository changed during Provider probe", backupasset.ErrConflict)
-				}
-				if err := revalidateRetainedProbeBinding(tx, *probeLineage.binding, observation, prelockedRepository); err != nil {
-					return err
-				}
-			}
-			resolved, created, err := service.resolveRepositoryForConnect(tx, request, currentTask, observation)
-			if err != nil {
-				return err
-			}
-			if !created {
-				if !repositoryPrelocked || resolved.ID != prelockedRepository.ID {
-					return errConnectRepositoryPrelockRetry
-				}
-				resolved = prelockedRepository
-			}
-			repository = resolved
-			capabilitiesJSON, err := json.Marshal(observation.Capabilities)
-			if err != nil {
-				return fmt.Errorf("marshal repository capabilities: %w", err)
-			}
-			now := service.utcNow()
-			if created {
-				repository.CapabilitiesJSON = string(capabilitiesJSON)
-				repository.LastSeenAt = &now
-				repository.LastReconciledAt = &now
-				if err := tx.Create(&repository).Error; err != nil {
-					return fmt.Errorf("create backup repository: %w", err)
-				}
-			} else {
-				boundIdentity, bindErr := backupasset.BindImportedRepositoryIdentity(repository.RepositoryIdentity, observation.RepositoryIdentity)
-				if bindErr != nil || repository.ProviderKind != string(observation.Provider) {
-					return fmt.Errorf("%w: repository identity mismatch", backupasset.ErrConflict)
-				}
-				repository.RepositoryIdentity = &boundIdentity
-				if repository.CapabilitiesJSON != string(capabilitiesJSON) || (retainedAccess && previousAdapterRevision != observation.AdapterRevision) {
-					repository.CapabilityRevision++
-				}
-				if backupasset.RepositoryStatus(repository.Status) == backupasset.RepositoryDisconnected {
-					if err := backupasset.ValidateRepositoryTransition(backupasset.RepositoryDisconnected, backupasset.RepositoryConnecting); err != nil {
-						return err
-					}
-					repository.Status = string(backupasset.RepositoryConnecting)
-					if err := tx.Save(&repository).Error; err != nil {
-						return err
-					}
-				}
-				if err := backupasset.ValidateRepositoryTransition(backupasset.RepositoryStatus(repository.Status), backupasset.RepositoryOnline); err != nil {
-					return err
-				}
-				repository.Status = string(backupasset.RepositoryOnline)
-				repository.CapabilitiesJSON = string(capabilitiesJSON)
-				repository.LastSeenAt = &now
-				repository.LastReconciledAt = &now
-				repository.UpdatedAt = now
+				repository.Status = string(backupasset.RepositoryConnecting)
 				if err := tx.Save(&repository).Error; err != nil {
-					return fmt.Errorf("update backup repository: %w", err)
-				}
-			}
-			if err := ensureLegacyTaskLink(tx, repository, currentTask, document, now); err != nil {
-				return err
-			}
-			if err := ensureAccessBinding(tx, repository.ID, bindingPayload, fingerprint, request, retainedAccess, probeLineage.allowRetainedOwnerUnavailable, now); err != nil {
-				return err
-			}
-			if observation.VersionMode == backupasset.VersionMutableHead {
-				point, err := ensureMutablePoint(tx, repository, currentTask, observation, now)
-				if err != nil {
 					return err
 				}
-				mutablePoint = point
 			}
-			return nil
+			if err := backupasset.ValidateRepositoryTransition(backupasset.RepositoryStatus(repository.Status), backupasset.RepositoryOnline); err != nil {
+				return err
+			}
+			repository.Status = string(backupasset.RepositoryOnline)
+			repository.CapabilitiesJSON = string(capabilitiesJSON)
+			repository.LastSeenAt = &now
+			repository.LastReconciledAt = &now
+			repository.UpdatedAt = now
+			if err := tx.Save(&repository).Error; err != nil {
+				return fmt.Errorf("update backup repository: %w", err)
+			}
+		}
+		if err := ensureLegacyTaskLink(tx, repository, currentTask, document, now); err != nil {
+			return err
+		}
+		if err := ensureAccessBinding(tx, repository.ID, bindingPayload, fingerprint, request, retainedAccess, probeLineage.allowRetainedOwnerUnavailable, now); err != nil {
+			return err
+		}
+		if observation.VersionMode == backupasset.VersionMutableHead {
+			point, err := ensureMutablePoint(tx, repository, currentTask, observation, now)
+			if err != nil {
+				return err
+			}
+			mutablePoint = point
+		}
+		return nil
+	}
+	if slot, ok := ctx.Value(connectPreparationKey{}).(**connectPrepared); ok {
+		*slot = &connectPrepared{commit: commit, finish: func() {
+			if mutablePointCatalogWakeable(mutablePoint) {
+				service.requestCatalogWake()
+			}
+			service.writeAudit(ctx, requestContext, backupasset.AuditActionRepositoryConnect, backupasset.AuditOutcomeSuccess, repository.ID, &taskEntity.ID, "commit", nil)
+		}}
+		return ConnectResult{}, nil
+	}
+	runTransaction := func() error {
+		return service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := service.lockAutomationConnect(ctx, tx, taskEntity.ID, access.Provider == backupasset.ProviderRestic && linkSnapshot.active == nil); err != nil {
+				return err
+			}
+			return commit(tx)
 		})
 	}
 	err = runTransaction()

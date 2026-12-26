@@ -12,6 +12,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"xirang/backend/internal/backupasset/ga"
+	"xirang/backend/internal/backupasset/repository"
+	assetruntime "xirang/backend/internal/backupasset/runtime"
 	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/cronutil"
@@ -23,6 +26,67 @@ import (
 	"xirang/backend/internal/settings"
 	taskPkg "xirang/backend/internal/task"
 )
+
+type configImportTaskImpactError struct {
+	taskIDs []uint
+}
+
+func (e *configImportTaskImpactError) Error() string { return ga.ErrEnablementBlocked.Error() }
+func (e *configImportTaskImpactError) Unwrap() error { return ga.ErrEnablementBlocked }
+
+func revokeConfigImportAutoLinks(ctx context.Context, tx *gorm.DB, accumulator *configImportAccumulator, snapshot *configImportRollbackSnapshot) error {
+	tasks := accumulator.rollbackIDs(configImportEntityTasks)
+	nodes := accumulator.rollbackIDs(configImportEntityNodes)
+	policies := accumulator.rollbackIDs(configImportEntityPolicies)
+	keys := accumulator.rollbackIDs(configImportEntitySSHKeys)
+	if len(tasks) == 0 && len(nodes) == 0 && len(policies) == 0 && len(keys) == 0 {
+		return nil
+	}
+	query := tx.WithContext(ctx).Model(&model.Task{}).Select("id")
+	if tx.Name() == "postgres" {
+		query = query.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"})
+	}
+	condition := tx.Where("1 = 0")
+	if len(tasks) > 0 {
+		condition = condition.Or("id IN ?", tasks)
+	}
+	if len(nodes) > 0 {
+		condition = condition.Or("node_id IN ?", nodes)
+	}
+	if len(policies) > 0 {
+		condition = condition.Or("policy_id IN ?", policies)
+	}
+	if len(keys) > 0 {
+		condition = condition.Or("node_id IN (SELECT id FROM nodes WHERE ssh_key_id IN ?)", keys)
+	}
+	var ids []uint
+	if err := query.Where(condition).Order("id").Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	// Capture the complete grant row, including target identity evidence, so
+	// compensation restores the same authorization after its scope is checked.
+	snapshot.autoLinks = newConfigImportTableSnapshot("backup_asset_auto_links", "task_id", "task_id IN ?", ids)
+	if err := snapshot.autoLinks.capture(ctx, tx); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := repository.SetAutoLinkGrantTx(ctx, tx, id, 0); err != nil {
+			return err
+		}
+	}
+	rows, err := snapshot.autoLinks.load(ctx, tx, false)
+	if err != nil {
+		return err
+	}
+	snapshot.autoLinks.current = make(map[string]map[string]any, len(rows))
+	for _, row := range rows {
+		snapshot.autoLinks.current[rawConfigImportKey(row["task_id"])] = row
+	}
+	return nil
+}
 
 func configImportContextErr(ctx context.Context) error {
 	if ctx == nil {
@@ -2806,6 +2870,7 @@ func (h *ConfigHandler) Import(c *gin.Context) {
 	}
 	accumulator := newConfigImportAccumulator()
 	rollbackJournal := newConfigImportRollbackJournal(h.db, h.settingsSvc)
+	committedImport := false
 	persistImport := func(persistCtx context.Context, validate func(context.Context, *gorm.DB) error) error {
 		var rollbackSnapshot *configImportRollbackSnapshot
 		err := configImportTransaction(persistCtx, h.db, func(tx *gorm.DB) error {
@@ -2843,12 +2908,51 @@ func (h *ConfigHandler) Import(c *gin.Context) {
 			if err != nil {
 				return err
 			}
+			var priorRisk []uint
+			if len(input.envelope.Graph.TaskRepositoryLinks) > 0 {
+				priorRisk, err = repository.AutomationRisk(persistCtx, tx)
+				if err != nil {
+					return err
+				}
+			}
 			if err := persistConfigImportDecision(persistCtx, tx, &decision, accumulator); err != nil {
+				return err
+			}
+			if err := revokeConfigImportAutoLinks(persistCtx, tx, accumulator, rollbackSnapshot); err != nil {
 				return err
 			}
 			if input.envelope.Version == configExportVersion2 || input.envelope.Version == configExportVersion3 {
 				if err := h.importBackupAssetGraph(tx, input.envelope, configImportActorID(c), &rollbackSnapshot.graph); err != nil {
 					return err
+				}
+			}
+			enabled := strings.EqualFold(strings.TrimSpace(input.foundationSettings["backup_assets.enabled"]), "true")
+			if len(priorRisk) > 0 {
+				afterRisk, err := repository.AutomationRisk(persistCtx, tx)
+				if err != nil {
+					return err
+				}
+				after := make(map[uint]struct{}, len(afterRisk))
+				for _, id := range afterRisk {
+					after[id] = struct{}{}
+				}
+				var impacted []uint
+				for _, id := range priorRisk {
+					if _, ok := after[id]; !ok {
+						impacted = append(impacted, id)
+					}
+				}
+				if len(impacted) > 0 {
+					return &configImportTaskImpactError{taskIDs: impacted}
+				}
+			}
+			if enabled {
+				ids, err := repository.ActivationRisk(persistCtx, tx)
+				if err != nil {
+					return err
+				}
+				if len(ids) > 0 {
+					return &configImportTaskImpactError{taskIDs: ids}
 				}
 			}
 			if validate != nil {
@@ -2859,22 +2963,36 @@ func (h *ConfigHandler) Import(c *gin.Context) {
 			return rollbackSnapshot.seal(persistCtx, tx, accumulator)
 		})
 		if err == nil {
+			committedImport = true
 			rollbackJournal.install(rollbackSnapshot)
 			rollbackSnapshot.invalidateSettingsCache(h.settingsSvc)
 		}
 		return err
 	}
 	importErr := h.persistConfigImport(c.Request.Context(), input.foundationSettings, persistImport, rollbackJournal.Restore)
+	if committedImport && h.settingsSvc != nil {
+		h.settingsSvc.NotifyBackupAssetChange()
+	}
 	if importErr != nil {
+		if errors.Is(importErr, assetruntime.ErrFeatureTransitionCompensation) {
+			respondInternalError(c, importErr)
+			return
+		}
 		if errors.Is(importErr, errConfigImportTargetConflict) {
 			respondBadRequest(c, "导入任务的备份目标存在重叠或归属不明")
 			return
 		}
 		if errors.Is(importErr, errConfigAssetGraphConflict) {
-			respondConflict(c, "导入的备份资产图与本地身份冲突")
+			respondConflictData(c, "导入的备份资产图与本地身份冲突", gin.H{"reason": "identity", "task_ids": []uint{}})
 			return
 		}
-		if respondBackupAssetEnablementConflict(c, importErr) {
+		var impact *configImportTaskImpactError
+		if errors.As(importErr, &impact) {
+			respondConflictData(c, "导入会影响现有备份任务", gin.H{"reason": "task_impact", "task_ids": impact.taskIDs})
+			return
+		}
+		if errors.Is(importErr, ga.ErrEnablementBlocked) {
+			respondConflictData(c, "就绪检查未完成", gin.H{"reason": "readiness", "task_ids": []uint{}})
 			return
 		}
 		if errors.Is(importErr, errConfigAssetGraphInvalid) {

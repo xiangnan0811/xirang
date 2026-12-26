@@ -76,24 +76,21 @@ func TestFailedInventoryRefreshInvalidatesOldEvidenceUntilMatchingRetry(t *testi
 	if err != nil || blocked.Snapshot.InventoryComplete || ga.EvaluateEnablement(blocked.Snapshot) == nil {
 		t.Fatalf("stale readiness=%+v err=%v", blocked, err)
 	}
-	if _, err := runtime.Acknowledge(ctx, 7, old.Snapshot.InventoryDigest); !errors.Is(err, ga.ErrEnablementBlocked) {
-		t.Fatalf("stale acknowledgment=%v", err)
-	}
 	if err := runtime.authorizeEnablement(ctx); !errors.Is(err, ga.ErrEnablementBlocked) {
 		t.Fatalf("stale enablement=%v", err)
 	}
 	retry, err := runtime.RunInventory(ctx)
-	if err != nil || !retry.Snapshot.InventoryComplete || !errors.Is(ga.EvaluateEnablement(retry.Snapshot), ga.ErrEnablementAckRequired) {
+	if err != nil || !retry.Snapshot.InventoryComplete || ga.EvaluateEnablement(retry.Snapshot) != nil || retry.Snapshot.InventoryDigest == old.Snapshot.InventoryDigest {
 		t.Fatalf("retry=%+v err=%v", retry, err)
 	}
-	if _, err := runtime.Acknowledge(ctx, 7, old.Snapshot.InventoryDigest); !errors.Is(err, ga.ErrInventoryDigestMismatch) {
-		t.Fatalf("old digest acknowledged: %v", err)
+	if err := ga.ValidateInventoryForEnablement(ctx, db, old.Snapshot); !errors.Is(err, ga.ErrEnablementBlocked) {
+		t.Fatalf("stale inventory accepted for import: %v", err)
 	}
-	if _, err := runtime.Acknowledge(ctx, 7, retry.Snapshot.InventoryDigest); err != nil {
-		t.Fatal(err)
+	if err := ga.ValidateInventoryForEnablement(ctx, db, retry.Snapshot); err != nil {
+		t.Fatalf("current inventory rejected for import: %v", err)
 	}
 	if err := runtime.authorizeEnablement(ctx); err != nil {
-		t.Fatalf("current acknowledgment: %v", err)
+		t.Fatalf("current enablement: %v", err)
 	}
 }
 

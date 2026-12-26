@@ -791,6 +791,18 @@ func openTaskHandlerTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("打开测试数据库失败: %v", err)
 	}
+	if err := db.AutoMigrate(&model.User{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.User{ID: 1, Username: "fixture-admin", Role: "admin", PasswordHash: "fixture"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TABLE IF NOT EXISTS backup_asset_auto_links (task_id BIGINT PRIMARY KEY, fingerprint VARCHAR(64) NOT NULL, actor_id BIGINT NOT NULL, target_identity TEXT NOT NULL DEFAULT '')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TABLE IF NOT EXISTS node_owners (node_id BIGINT NOT NULL, user_id BIGINT NOT NULL, created_at DATETIME, PRIMARY KEY (node_id, user_id))`).Error; err != nil {
+		t.Fatal(err)
+	}
 	return db
 }
 
@@ -1078,6 +1090,9 @@ func TestTaskCreateSyncFailureCompensatesByDeletingTask(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("期望补偿后不保留任务记录，实际数量: %d", count)
+	}
+	if err := db.Table("backup_asset_auto_links").Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("补偿后授权未清除: count=%d err=%v", count, err)
 	}
 	if len(runner.removeCalls) != 1 {
 		t.Fatalf("期望同步失败后调用 RemoveSchedule 一次，实际: %d", len(runner.removeCalls))

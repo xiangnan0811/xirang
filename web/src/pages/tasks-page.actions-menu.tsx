@@ -35,14 +35,13 @@ import {
   canManageTaskRcloneVersioning,
   canSetupComposedSources,
   canManageTaskRsyncVersioning,
-  composedBrowseRecoveryPointId,
-  hasBrowsableRsyncPreview,
   hasTaskOverflowActions,
   offersSecondaryRun,
   resolveTaskPrimaryAction,
+  taskFilesEntry,
   taskRunLabelKey,
 } from "@/pages/tasks-page.actions-menu.utils";
-import { taskPreviewConnectEligibility, type TaskPendingAction } from "@/pages/tasks-page.utils";
+import type { TaskFilesOpenMode, TaskPendingAction } from "@/pages/tasks-page.utils";
 import type { TaskRecord } from "@/types/domain";
 
 export type TaskActionsMenuProps = {
@@ -66,7 +65,7 @@ export type TaskActionsMenuProps = {
   onResume: (taskId: number) => Promise<void>;
   onEdit: (task: TaskRecord, opener?: EventTarget | null) => void;
   onPause: (taskId: number, opener?: EventTarget | null) => Promise<void>;
-  onConnectTaskPreview: (task: TaskRecord, opener?: EventTarget | null) => void;
+  onConnectTaskPreview: (task: TaskRecord, opener: EventTarget | null, mode: TaskFilesOpenMode) => void;
   onManageRsyncVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
   onManageRcloneVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
   onSetupComposedSources?: (task: TaskRecord, opener?: EventTarget | null) => void;
@@ -111,9 +110,7 @@ export function TaskActionsMenu({
   const primaryAction = resolveTaskPrimaryAction(task, repair);
   const showSecondaryRun = canTriggerTasks && offersSecondaryRun(task, repair);
   const showPrimaryAction = canWriteTasks || canTriggerTasks;
-  const previewConnect = taskPreviewConnectEligibility(task, canConnectTaskPreview);
-  const browsablePreview = hasBrowsableRsyncPreview(task);
-  const composedBrowsePointId = composedBrowseRecoveryPointId(task, canBrowseBackupData);
+  const files = taskFilesEntry(task, { canConnectTaskPreview, canBrowseBackupData });
   const showRsyncVersioning = canManageTaskRsyncVersioning(task, canManageRsyncVersioning);
   const showRcloneVersioning = canManageTaskRcloneVersioning(task, canManageRcloneVersioning);
   const showComposedSetup = Boolean(onSetupComposedSources) && canSetupComposedSources(task, canManageComposedSetup);
@@ -345,58 +342,43 @@ export function TaskActionsMenu({
                   {t("databaseRepair.action.details")}
                 </DropdownMenuItem>
               ) : null}
-              {composedBrowsePointId ? (
+              {files?.kind === "open" ? (
                 <DropdownMenuItem asChild>
-                  <Link to={backupAssetsRecoveryPointHref(task.id, composedBrowsePointId)}>
+                  <Link to={backupAssetsRecoveryPointHref(task.id, files.recoveryPointId)}>
                     <FolderOpen className="mr-2 size-4" aria-hidden />
                     {t("tasks.viewBackupFiles")}
                   </Link>
                 </DropdownMenuItem>
               ) : null}
-
-              {previewConnect.visible ? (
-                browsablePreview && task.rsyncPublication?.previewRecoveryPointId ? (
-                  <>
-                    <DropdownMenuItem asChild>
-                      <Link
-                        to={backupAssetsRecoveryPointHref(
-                          task.id,
-                          task.rsyncPublication.previewRecoveryPointId,
-                        )}
-                      >
-                        <FolderOpen className="mr-2 size-4" aria-hidden />
-                        {t("tasks.viewBackupFiles")}
-                      </Link>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      disabled={isPending}
-                      onClick={() => onConnectTaskPreview(task, triggerRef.current)}
-                    >
-                      <FolderSearch className="mr-2 size-4" aria-hidden />
-                      {t("tasks.rescanBackupDirectory")}
-                    </DropdownMenuItem>
-                  </>
-                ) : (
-                  <DropdownMenuItem
-                    disabled={isPending}
-                    aria-disabled={previewConnect.disabled || undefined}
-                    className={previewConnect.disabled ? "flex-col items-start gap-0.5 opacity-50" : undefined}
-                    onSelect={(event) => {
-                      if (previewConnect.disabled) event.preventDefault();
-                      else onConnectTaskPreview(task, triggerRef.current);
-                    }}
-                  >
-                    <span className="inline-flex items-center">
-                      <FolderSearch className="mr-2 size-4" aria-hidden />
-                      {t("tasks.viewBackupFiles")}
+              {files?.kind === "open" && files.canReconnect ? (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  onClick={() => onConnectTaskPreview(task, triggerRef.current, "reconnect")}
+                >
+                  <FolderSearch className="mr-2 size-4" aria-hidden />
+                  {t("tasks.rescanBackupDirectory")}
+                </DropdownMenuItem>
+              ) : null}
+              {files?.kind === "connect" ? (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  aria-disabled={files.disabled || undefined}
+                  className={files.disabled ? "flex-col items-start gap-0.5 opacity-50" : undefined}
+                  onSelect={(event) => {
+                    if (files.disabled) event.preventDefault();
+                    else onConnectTaskPreview(task, triggerRef.current, "view");
+                  }}
+                >
+                  <span className="inline-flex items-center">
+                    <FolderOpen className="mr-2 size-4" aria-hidden />
+                    {t("tasks.viewBackupFiles")}
+                  </span>
+                  {files.disabled ? (
+                    <span className="pl-6 text-[11px] text-muted-foreground">
+                      {t("tasks.previewConnectDisabledActive")}
                     </span>
-                    {previewConnect.disabled ? (
-                      <span className="pl-6 text-[11px] text-muted-foreground">
-                        {t("tasks.previewConnectDisabledActive")}
-                      </span>
-                    ) : null}
-                  </DropdownMenuItem>
-                )
+                  ) : null}
+                </DropdownMenuItem>
               ) : null}
 
               {canWriteTasks ? (

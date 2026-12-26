@@ -73,8 +73,14 @@ func TestDispatcherBackupAssetSLORulesFollowSettings(t *testing.T) {
 	}
 	svc := settings.NewService(db)
 	dispatcher := NewDispatcher(db, svc, nil)
+	if rules := dispatcher.BackupAssetSLORules(); len(rules) != 3 {
+		t.Fatalf("automatic request rules=%+v", rules)
+	}
+	if err := svc.Update("backup_assets.enabled", "false"); err != nil {
+		t.Fatal(err)
+	}
 	if rules := dispatcher.BackupAssetSLORules(); len(rules) != 0 {
-		t.Fatalf("default-off leaked rules=%+v", rules)
+		t.Fatalf("explicitly disabled rules=%+v", rules)
 	}
 	if err := svc.Update("backup_assets.enabled", "true"); err != nil {
 		t.Fatal(err)

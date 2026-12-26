@@ -293,6 +293,9 @@ func (worker *PublicationWorker) StartupPass(ctx context.Context) error {
 	if err := worker.requireRunning(); err != nil {
 		return err
 	}
+	if pass := publicationResume(ctx); pass != nil && pass.owner.worker == worker {
+		return worker.runStartupBatch(ctx, pass.config)
+	}
 	enabled, err := worker.foundation.FeatureEnabled()
 	if err != nil {
 		return err
@@ -304,6 +307,10 @@ func (worker *PublicationWorker) StartupPass(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return worker.runStartupBatch(ctx, config)
+}
+
+func (worker *PublicationWorker) runStartupBatch(ctx context.Context, config backupasset.PublicationConfig) error {
 	var replayErr error
 	if err := worker.completion.ReplayManagedCommitted(ctx, config.ReconcileBatchSize); err != nil {
 		replayErr = err
@@ -423,12 +430,19 @@ func (worker *PublicationWorker) Shutdown(ctx context.Context) error {
 	}
 }
 
+func (worker *PublicationWorker) canProcess(ctx context.Context) bool {
+	if pass := publicationResume(ctx); pass != nil && pass.owner.worker == worker {
+		return true
+	}
+	enabled, err := worker.foundation.FeatureEnabled()
+	return err == nil && enabled
+}
+
 func (worker *PublicationWorker) process(parent context.Context, pointID string) {
 	if backupasset.ValidateOpaqueID(pointID) != nil {
 		return
 	}
-	enabled, err := worker.foundation.FeatureEnabled()
-	if err != nil || !enabled {
+	if !worker.canProcess(parent) {
 		return
 	}
 	workCtx, cancel, ok := worker.beginPoint(parent, pointID)
@@ -446,8 +460,7 @@ func (worker *PublicationWorker) process(parent context.Context, pointID string)
 	// Re-read the dynamic switch after waiting for a concurrency slot. A
 	// feature transition may have drained another command while this candidate
 	// was queued; it must not begin a new claim after disable.
-	enabled, err = worker.foundation.FeatureEnabled()
-	if err != nil || !enabled {
+	if !worker.canProcess(workCtx) {
 		return
 	}
 	outcome, err := worker.reconciler.ProcessPoint(workCtx, pointID)
@@ -508,9 +521,15 @@ func (worker *PublicationWorker) endPoint(pointID string, cancel context.CancelF
 
 func (worker *PublicationWorker) acquireSlot(ctx context.Context) bool {
 	for {
-		config, err := worker.foundation.PublicationConfig()
-		if err != nil {
-			return false
+		var config backupasset.PublicationConfig
+		if pass := publicationResume(ctx); pass != nil && pass.owner.worker == worker {
+			config = pass.config
+		} else {
+			var err error
+			config, err = worker.foundation.PublicationConfig()
+			if err != nil {
+				return false
+			}
 		}
 		worker.mu.Lock()
 		if worker.stopping {

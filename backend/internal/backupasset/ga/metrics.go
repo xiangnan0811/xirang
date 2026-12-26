@@ -1,7 +1,6 @@
 package ga
 
 import (
-	"errors"
 	"fmt"
 
 	"xirang/backend/internal/backupasset"
@@ -22,7 +21,6 @@ const (
 	RejectInventoryIncomplete  EnablementRejectReason = "inventory_incomplete"
 	RejectExportRootInvalid    EnablementRejectReason = "export_root_invalid"
 	RejectKeysUnready          EnablementRejectReason = "keys_unready"
-	RejectAckRequired          EnablementRejectReason = "ack_required"
 	RejectClassUnknown         EnablementRejectReason = "class_unknown"
 	RejectReadinessUnavailable EnablementRejectReason = "readiness_unavailable"
 )
@@ -194,9 +192,6 @@ func ObserveInventory(metrics Metrics, document InventoryDocument, result Invent
 }
 
 func ClassifyEnablementReject(snapshot ReadinessSnapshot, err error) EnablementRejectReason {
-	if errors.Is(err, ErrEnablementAckRequired) {
-		return RejectAckRequired
-	}
 	if snapshot.Class != "" && snapshot.Class != InstallationFresh && snapshot.Class != InstallationExisting {
 		return RejectClassUnknown
 	}
@@ -264,7 +259,7 @@ func metricConflictKind(kind ConflictKind) string {
 func metricEnablementReject(reason EnablementRejectReason) string {
 	switch reason {
 	case RejectInventoryIncomplete, RejectExportRootInvalid, RejectKeysUnready,
-		RejectAckRequired, RejectClassUnknown, RejectReadinessUnavailable:
+		RejectClassUnknown, RejectReadinessUnavailable:
 		return string(reason)
 	default:
 		return "unknown"

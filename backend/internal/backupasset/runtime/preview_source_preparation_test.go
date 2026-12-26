@@ -1213,7 +1213,7 @@ func newPreviewSourcePreparationFixture(t *testing.T, payloads ...[]byte) *previ
 	}
 	if err := db.Create(&model.BackupAssetInventoryRun{
 		ID: "preview-preparation-inventory-run", Digest: readinessDigest, Status: ga.InventoryRunComplete,
-		CountsJSON: "{}", CreatedAt: clock, UpdatedAt: clock,
+		CountsJSON: `{"candidates":0,"conflicts":0,"unsupported":0,"capability_gaps":0}`, CreatedAt: clock, UpdatedAt: clock,
 	}).Error; err != nil {
 		t.Fatalf("seed backup asset inventory readiness: %v", err)
 	}

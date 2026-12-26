@@ -917,19 +917,19 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
         ci_attempt.validate_source(workflow, run, jobs)
     verify_saved_contents(observation, repo, record['workflow_sha'], '.github/workflows/ci.yml',
                           'record-workflow.yml', expected_blob=context['workflow_blob'])
-    # The authenticated workflow actually used by this run owns the browser
-    # inventory. Older workflows predate the declaration and used 87.
+    # The authenticated workflow owns each inventory; absent declarations retain
+    # the fixed counts used by historical workflows.
     lines = workflow.decode('utf-8').splitlines()
-    declarations = [i for i, line in enumerate(lines)
-                    if re.match(r'^\s*XIRANG_DEFAULT_BROWSER_CASES\b', line)]
-    default_browser_count = 87
-    if declarations:
+    def browser_count(variable, step_name, legacy_count):
+        declarations = [i for i, line in enumerate(lines)
+                        if re.match(r'^\s*' + variable + r'\b', line)]
+        if not declarations:
+            return legacy_count
         require(len(declarations) == 1, 'duplicate browser inventory declaration')
         index = declarations[0]
-        match = re.fullmatch(r"          XIRANG_DEFAULT_BROWSER_CASES: '([1-9][0-9]*)'", lines[index])
+        match = re.fullmatch(r"          " + variable + r": '([1-9][0-9]*)'", lines[index])
         require(match is not None, 'invalid browser inventory declaration')
-        steps = [i for i, line in enumerate(lines)
-                 if line == '      - name: Run backup-asset Playwright matrix']
+        steps = [i for i, line in enumerate(lines) if line == '      - name: ' + step_name]
         require(len(steps) == 1, 'browser inventory step mismatch')
         step = steps[0]
         job_lines = [i for i, line in enumerate(lines[:step]) if re.match(r'^  [A-Za-z0-9_-]+:\s*$', line)]
@@ -940,7 +940,9 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
         require(len(envs) == 1 and not any(re.match(r'^ {0,8}\S', line)
                                             for line in lines[envs[0] + 1:index]),
                 'browser inventory env mismatch')
-        default_browser_count = int(match.group(1))
+        return int(match.group(1))
+    default_browser_count = browser_count('XIRANG_DEFAULT_BROWSER_CASES', 'Run backup-asset Playwright matrix', 87)
+    real_browser_count = browser_count('XIRANG_REAL_BROWSER_CASES', 'Run real-backend Playwright lifecycle', 31)
     inventory = json.loads(verify_saved_contents(observation, repo, source['checkout_sha'],
                                                'scripts/required-postgres-tests.json', 'inventory.json'))
     pg_raw = artifact('required-postgres-evidence', 'PostgreSQL Migration Parity', 'Upload required PostgreSQL evidence')
@@ -1013,8 +1015,11 @@ def verify_source(context, case, observation, profile_verifier, *, closure_cache
         with archive_members(raw) as archive:
             for member, (config, count, nested) in members.items():
                 require(member in archive.namelist(), 'browser evidence member missing')
-                if name == 'browser-execution-evidence' and member == 'e2e-default/summary.json':
-                    count = default_browser_count
+                if name == 'browser-execution-evidence':
+                    if member == 'e2e-default/summary.json':
+                        count = default_browser_count
+                    elif member == 'e2e-real-backend/summary.json':
+                        count = real_browser_count
                 result = assert_summary(json.loads(archive.read(member)), config, count, nested, source['checkout_sha'])
                 result.update(artifact=name, member=member)
                 browsers.append(result)

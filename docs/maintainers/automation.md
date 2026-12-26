@@ -680,7 +680,7 @@ Firefox/WebKit下载项目不扩大。业务边界见
 保留 action 的缓存与注解处理；源码安装不依赖 GitHub Release 二进制资产，但仍依赖 Go
 模块获取渠道，不能保证 Go Proxy 始终可用。升级 linter 后执行配置校验、全仓库 lint 和本地完整门禁。
 
-默认浏览器矩阵由实际执行的 `ci.yml` 中 `Run backup-asset Playwright matrix` 步骤声明 `XIRANG_DEFAULT_BROWSER_CASES`，当前要求 105 项，包含数据库备份修复在三种浏览器下的桌面和手机场景。更新场景时同步修改该计数，核对原生收集、选择和首次通过数。离线复验从已认证的工作流读取期望值，不接受制品自报的期望数。沿用旧流程且没有这项声明的历史记录仍按 87 项验证。更新计数不要求重新采集已通过认证的原件。
+默认浏览器矩阵由实际执行的 `ci.yml` 中 `Run backup-asset Playwright matrix` 步骤声明 `XIRANG_DEFAULT_BROWSER_CASES`，当前要求 111 项；真实后端矩阵由 `Run real-backend Playwright lifecycle` 步骤声明 `XIRANG_REAL_BROWSER_CASES`，当前要求 32 项。更新场景时同步修改对应计数，核对原生收集、选择和首次通过数；runner 与离线复验仍拒绝重试、跳过和缺失。离线复验从已认证的工作流读取期望值，不接受制品自报的期望数。历史工作流没有对应声明时，默认矩阵按 87 项、真实后端矩阵按 31 项验证；已有默认计数声明的工作流仍使用其声明值。更新计数不要求重新采集已通过认证的原件。
 
 浏览器 CI 将 mock 三浏览器矩阵与真实后端场景分开：默认配置排除
 `real-backend-smoke.spec.ts` 和 `lifecycle-p1.spec.ts`；真实配置的 `chromium`

@@ -32,7 +32,7 @@ func setupAppCredentialRBACFixture(t *testing.T) appCredentialRBACTestFixture {
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}
-	if err := db.AutoMigrate(&model.User{}, &model.AppCredential{}, &model.Policy{}, &model.AuditLog{}, &model.TokenRevocation{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.AppCredential{}, &model.Policy{}, &model.Task{}, &model.AuditLog{}, &model.TokenRevocation{}); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	// This reference table is created by the composed-sources SQL migration.

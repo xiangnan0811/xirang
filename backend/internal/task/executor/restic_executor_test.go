@@ -16,6 +16,36 @@ import (
 	"xirang/backend/internal/util"
 )
 
+type resticTestExit struct {
+	status int
+	signal string
+}
+
+func (err resticTestExit) Error() string   { return "remote exit" }
+func (err resticTestExit) ExitStatus() int { return err.status }
+func (err resticTestExit) Signal() string  { return err.signal }
+
+func TestResticRepositoryMissingRequiresExitTen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"missing", resticTestExit{status: 10}, true},
+		{"wrapped missing", fmt.Errorf("ssh: %w", resticTestExit{status: 10}), true},
+		{"signal", resticTestExit{status: 10, signal: "TERM"}, false},
+		{"other status", resticTestExit{status: 1}, false},
+		{"misleading text", fmt.Errorf("repository does not exist: no such file or directory"), false},
+		{"success", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resticRepositoryMissing(tc.err); got != tc.want {
+				t.Fatalf("missing=%t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 // =============================================================================
 // ResticConfig — repository_version 解析测试
 // =============================================================================

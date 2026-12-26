@@ -470,6 +470,10 @@ func newAdmissionBarrier(mode publication.AdmissionMode) (*admissionBarrier, err
 }
 
 func (barrier *admissionBarrier) Acquire(ctx context.Context, operation publication.ResticOperation) (publication.AdmissionToken, error) {
+	return barrier.acquire(ctx, operation, false)
+}
+
+func (barrier *admissionBarrier) acquire(ctx context.Context, operation publication.ResticOperation, settling bool) (publication.AdmissionToken, error) {
 	if barrier == nil {
 		return nil, fmt.Errorf("%w: admission barrier is unavailable", backupasset.ErrInvalidState)
 	}
@@ -486,10 +490,17 @@ func (barrier *admissionBarrier) Acquire(ctx context.Context, operation publicat
 	if barrier.stopping {
 		return nil, fmt.Errorf("%w: new %s token rejected", ErrAdmissionStopped, operation)
 	}
+	mode := barrier.mode
+	if settling {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		mode = publication.AdmissionManaged
+	}
 	barrier.active++
 	return &admissionToken{
 		barrier:    barrier,
-		mode:       barrier.mode,
+		mode:       mode,
 		generation: barrier.generation,
 		operation:  operation,
 	}, nil
