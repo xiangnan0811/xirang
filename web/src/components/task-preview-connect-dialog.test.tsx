@@ -1,9 +1,11 @@
 import "@testing-library/jest-dom/vitest";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { setLanguage } from "@/i18n";
+import { ApiError } from "@/lib/api/core";
 import { runAxe } from "@/test/a11y-helpers";
 import type { CatalogStatus, TaskRecord } from "@/types/domain";
 import { TaskPreviewConnectDialog } from "./task-preview-connect-dialog";
@@ -481,4 +483,59 @@ describe("TaskPreviewConnectDialog", () => {
     await expect(runAxe(document.body)).resolves.toHaveNoViolations();
   });
 
+  describe("opened by View backup files", () => {
+    const renderView = (props: Partial<React.ComponentProps<typeof TaskPreviewConnectDialog>> = {}) => render(
+      <StrictMode>
+        <MemoryRouter initialEntries={["/app/tasks"]}>
+          <LocationDisplay />
+          <TaskPreviewConnectDialog open autoStart onOpenChange={vi.fn()} task={task} token="token" {...props} />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    it("links, indexes and opens the files in one action with a single request", async () => {
+      apiClientMock.connectBackupRepository.mockResolvedValue(mutationResult());
+      apiClientMock.getRecoveryPointCatalogStatus.mockResolvedValue(catalogStatus());
+      renderView();
+      expect(screen.queryByRole("button", { name: "开始扫描" })).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.getByTestId("router-location"))
+        .toHaveTextContent(`/app/backups/data?taskId=7&recoveryPointId=${pointId}`));
+      expect(apiClientMock.connectBackupRepository).toHaveBeenCalledTimes(1);
+      expect(apiClientMock.connectBackupRepository).toHaveBeenCalledWith("token", { taskId: 7 }, expect.any(AbortSignal));
+    });
+
+    it("waits for a copy that is already linked instead of linking it again", async () => {
+      apiClientMock.getRecoveryPointCatalogStatus.mockResolvedValue(catalogStatus());
+      renderView({
+        task: { ...task, rsyncPublication: { ...task.rsyncPublication!, previewRecoveryPointId: pointId, previewBrowseState: "indexing" } },
+      });
+      await waitFor(() => expect(screen.getByTestId("router-location")).toHaveTextContent("/app/backups/data"));
+      expect(apiClientMock.connectBackupRepository).not.toHaveBeenCalled();
+    });
+
+    it("does not start while the task is running or without a session", async () => {
+      const running = renderView({ task: { ...task, hasActiveRun: true } });
+      expect(await screen.findByRole("button", { name: "开始扫描" })).toBeDisabled();
+      running.unmount();
+      renderView({ token: null });
+      expect(await screen.findByRole("button", { name: "开始扫描" })).toBeDisabled();
+      expect(apiClientMock.connectBackupRepository).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [503, { data: { reason: { code: "feature_disabled", params: {} } } }, "备份文件服务当前没有运行，暂时不能查看文件。"],
+      [409, null, "此任务的备份存储关联存在冲突，未作更改。请先核对备份文件服务中的问题。"],
+    ])("explains HTTP %i, links to the service status and retries on request", async (code, detail, message) => {
+      apiClientMock.connectBackupRepository.mockRejectedValueOnce(new ApiError(code, "PRIVATE", detail));
+      renderView();
+      expect(await screen.findByText(message)).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "查看服务状态" })).toHaveAttribute("href", "/app/backups/overview#backup-assets-ga");
+      expect(document.body).not.toHaveTextContent("PRIVATE");
+
+      apiClientMock.connectBackupRepository.mockResolvedValue(mutationResult());
+      apiClientMock.getRecoveryPointCatalogStatus.mockResolvedValue(catalogStatus());
+      await userEvent.click(screen.getByRole("button", { name: "重试" }));
+      await waitFor(() => expect(screen.getByTestId("router-location")).toHaveTextContent("/app/backups/data"));
+    });
+  });
 });

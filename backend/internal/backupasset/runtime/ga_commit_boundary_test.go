@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/gorm"
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/ga"
 	"xirang/backend/internal/backupasset/publication"
@@ -69,10 +70,10 @@ func TestFoundationEditPreservesDisabledAdmissionAfterInventoryFailure(t *testin
 }
 
 func TestEnableRechecksCommittedInventoryAfterDrain(t *testing.T) {
-	for _, acknowledge := range []bool{false, true} {
-		name := "changed_requires_ack"
-		if acknowledge {
-			name = "current_ack_succeeds"
+	for _, failRefresh := range []bool{false, true} {
+		name := "complete_changed_inventory_succeeds"
+		if failRefresh {
+			name = "failed_refresh_blocks"
 		}
 		t.Run(name, func(t *testing.T) {
 			fixture := newAdmissionControllerFixture(t, false, nil)
@@ -131,14 +132,27 @@ func TestEnableRechecksCommittedInventoryAfterDrain(t *testing.T) {
 			if err := db.Create(&model.Task{Name: "ga-change", NodeID: 1, ExecutorType: "command"}).Error; err != nil {
 				t.Fatal(err)
 			}
-			report, err := runtime.RunInventory(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if acknowledge {
-				if _, err := runtime.Acknowledge(ctx, 7, report.Snapshot.InventoryDigest); err != nil {
+			refreshErr := errors.New("inventory refresh failed")
+			const callback = "test:reject_inventory_during_enable"
+			if failRefresh {
+				if err := db.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
+					if tx.Statement.Table == "backup_asset_inventory_runs" {
+						_ = tx.AddError(refreshErr)
+					}
+				}); err != nil {
 					t.Fatal(err)
 				}
+			}
+			_, err = runtime.RunInventory(ctx)
+			if failRefresh {
+				if !errors.Is(err, refreshErr) {
+					t.Fatalf("refresh error=%v", err)
+				}
+				if err := db.Callback().Create().Remove(callback); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
 			}
 			if err := token.Close(); err != nil {
 				t.Fatal(err)
@@ -148,12 +162,12 @@ func TestEnableRechecksCommittedInventoryAfterDrain(t *testing.T) {
 			if modeErr != nil {
 				t.Fatal(modeErr)
 			}
-			if acknowledge {
+			if !failRefresh {
 				if err != nil || !persisted || mode != publication.AdmissionManaged {
-					t.Fatalf("ack transition err=%v persisted=%t mode=%s", err, persisted, mode)
+					t.Fatalf("complete refresh transition err=%v persisted=%t mode=%s", err, persisted, mode)
 				}
-			} else if !errors.Is(err, ga.ErrEnablementAckRequired) || persisted || mode != prior {
-				t.Fatalf("changed transition err=%v persisted=%t mode=%s prior=%s", err, persisted, mode, prior)
+			} else if !errors.Is(err, ga.ErrEnablementBlocked) || persisted || mode != prior {
+				t.Fatalf("failed refresh transition err=%v persisted=%t mode=%s prior=%s", err, persisted, mode, prior)
 			} else if len(worker.wake) != 0 {
 				t.Fatal("rejected enable queued a search wake")
 			}

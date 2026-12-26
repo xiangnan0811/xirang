@@ -47,6 +47,7 @@ func (spy *settingsTransitionSpy) TransitionFeature(_ context.Context, enabled b
 }
 
 func TestSettingsFailedTransitionLeavesEnabledOverrideUnchanged(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	_, svc, _, spy, router := setupSettingsTransitionHandler(t)
 	spy.err = errors.New("FAKE_TRANSITION_DRAIN_FAILURE_FOR_TEST_ONLY")
 
@@ -183,7 +184,7 @@ func TestSettingsPUTPersistenceHonorsRuntimeOperationCancellation(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -223,7 +224,7 @@ func TestSettingsPUTPersistenceHonorsRuntimeOperationCancellation(t *testing.T) 
 func TestSettingsPUTUsesProspectiveContentAndSearchBundleBeforePersistence(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -260,7 +261,7 @@ func TestSettingsPUTUsesProspectiveContentAndSearchBundleBeforePersistence(t *te
 func TestSettingsMixedPUTPostPersistFailureRestoresEveryExactOverride(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	priorUpdatedAt := time.Date(2026, 8, 24, 9, 30, 0, 0, time.UTC)
@@ -334,7 +335,7 @@ func TestSettingsDELETEPersistenceHonorsRuntimeOperationCancellation(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -389,7 +390,7 @@ func TestSettingsDELETEEnabledFallbackUsesProspectiveBundleAndRemovesExactOverri
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+			if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 				t.Fatal(err)
 			}
 			svc := settings.NewService(db)
@@ -508,7 +509,7 @@ func TestSettingsDynamicExportMutationUsesRuntimeSettingsTransition(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -545,7 +546,7 @@ func TestSettingsDynamicExportResetUsesRuntimeSettingsTransition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -584,7 +585,7 @@ func TestSettingsSharedIdempotencyMutationUsesRuntimeSettingsTransition(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -617,7 +618,7 @@ func TestSettingsSharedIdempotencyResetUsesRuntimeSettingsTransition(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -677,7 +678,7 @@ func TestSettingsRootOnlyExportMutationUsesRuntimeContractAndPersists(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -716,7 +717,7 @@ func TestRecoveryAuthorizationReceiptSettingsTransitions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+		if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 			t.Fatal(err)
 		}
 		svc := settings.NewService(db)
@@ -759,7 +760,7 @@ func TestRecoveryAuthorizationReceiptSettingsTransitions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+		if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 			t.Fatal(err)
 		}
 		svc := settings.NewService(db)
@@ -797,7 +798,7 @@ func TestRecoveryAuthorizationReceiptSettingsTransitions(t *testing.T) {
 	t.Run("config import", func(t *testing.T) {
 		gin.SetMode(gin.TestMode)
 		db := openConfigHandlerTestDB(t)
-		if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
+		if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 			t.Fatal(err)
 		}
 		svc := settings.NewService(db)
@@ -839,7 +840,7 @@ func setupSettingsTransitionHandler(t *testing.T) (*gorm.DB, *settings.Service, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -878,6 +879,7 @@ func TestSettingsNonFoundationMutationsBypassBackupAssetTransitioner(t *testing.
 }
 
 func TestSettingsEnablementBlockedKeepsBackupAssetsDisabled(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	_, svc, _, spy, router := setupSettingsEnablementHandler(t, ga.ReadinessSnapshot{
 		Class:             ga.InstallationFresh,
 		Status:            ga.ReadinessBlocked,
@@ -896,6 +898,7 @@ func TestSettingsEnablementBlockedKeepsBackupAssetsDisabled(t *testing.T) {
 }
 
 func TestSettingsEnablementFreshReadyWithoutAckMayEnable(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	_, svc, _, spy, router := setupSettingsEnablementHandler(t, ga.ReadinessSnapshot{
 		Class:             ga.InstallationFresh,
 		Status:            ga.ReadinessReady,
@@ -918,7 +921,8 @@ func TestSettingsEnablementFreshReadyWithoutAckMayEnable(t *testing.T) {
 	}
 }
 
-func TestSettingsEnablementExistingInstallRequiresAck(t *testing.T) {
+func TestSettingsEnablementExistingInstallReadyMayEnable(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	_, svc, _, spy, router := setupSettingsEnablementHandler(t, ga.ReadinessSnapshot{
 		Class:             ga.InstallationExisting,
 		Status:            ga.ReadinessReady,
@@ -933,9 +937,8 @@ func TestSettingsEnablementExistingInstallRequiresAck(t *testing.T) {
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
 
-	assertBackupAssetEnablementBlockedConflict(t, response)
-	if len(spy.targets) != 0 || svc.GetEffective("backup_assets.enabled") != "false" {
-		t.Fatalf("existing without ack became managed targets=%v effective=%q", spy.targets, svc.GetEffective("backup_assets.enabled"))
+	if response.Code != http.StatusOK || len(spy.targets) != 1 || !spy.targets[0] || svc.GetEffective("backup_assets.enabled") != "true" {
+		t.Fatalf("existing ready status=%d targets=%v effective=%q", response.Code, spy.targets, svc.GetEffective("backup_assets.enabled"))
 	}
 }
 
@@ -967,7 +970,7 @@ func setupSettingsEnablementHandler(t *testing.T, snapshot ga.ReadinessSnapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.Task{}, &model.BackupAssetManagedHistoryLatch{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := settings.NewService(db)
@@ -1003,6 +1006,7 @@ func assertBackupAssetEnablementBlockedConflict(t *testing.T, response *httptest
 }
 
 func TestSettingsEnabledTransitionDrainsBeforePersistingDatabaseValue(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	_, svc, _, spy, router := setupSettingsTransitionHandler(t)
 	spy.beforePersist = func() error {
 		if got := svc.GetEffective("backup_assets.enabled"); got != "false" {
@@ -1025,6 +1029,7 @@ func TestSettingsEnabledTransitionDrainsBeforePersistingDatabaseValue(t *testing
 }
 
 func TestSettingsEnabledDeleteTransitionsToFallbackBeforeRemovingOverride(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	_, svc, _, spy, router := setupSettingsTransitionHandler(t)
 	if err := svc.Update("backup_assets.enabled", "true"); err != nil {
 		t.Fatal(err)
@@ -1245,7 +1250,7 @@ func TestBackupAssetEnablementThreeEntrypointsEnforceSameGateAndProtectedRoute(t
 			wantAllow: false,
 		},
 		{
-			name: "existing_unacked",
+			name: "existing_ready",
 			snapshot: ga.ReadinessSnapshot{
 				Class:             ga.InstallationExisting,
 				Status:            ga.ReadinessReady,
@@ -1254,33 +1259,7 @@ func TestBackupAssetEnablementThreeEntrypointsEnforceSameGateAndProtectedRoute(t
 				ExportRootValid:   true,
 				KeyDomainsReady:   true,
 			},
-			wantAllow: false,
-		},
-		{
-			name: "existing_prior_empty_enablement",
-			snapshot: ga.ReadinessSnapshot{
-				Class:                ga.InstallationExisting,
-				Status:               ga.ReadinessReady,
-				InventoryComplete:    true,
-				InventoryDigest:      "current-digest",
-				ExportRootValid:      true,
-				KeyDomainsReady:      true,
-				PriorEmptyEnablement: true,
-			},
 			wantAllow: true,
-		},
-		{
-			name: "existing_stale_ack",
-			snapshot: ga.ReadinessSnapshot{
-				Class:              ga.InstallationExisting,
-				Status:             ga.ReadinessAcknowledged,
-				InventoryComplete:  true,
-				InventoryDigest:    "current-digest",
-				AcknowledgedDigest: "old-digest",
-				ExportRootValid:    true,
-				KeyDomainsReady:    true,
-			},
-			wantAllow: false,
 		},
 		{
 			name: "fresh_ready_without_ack",
@@ -1297,13 +1276,12 @@ func TestBackupAssetEnablementThreeEntrypointsEnforceSameGateAndProtectedRoute(t
 		{
 			name: "existing_acked_current_digest",
 			snapshot: ga.ReadinessSnapshot{
-				Class:              ga.InstallationExisting,
-				Status:             ga.ReadinessAcknowledged,
-				InventoryComplete:  true,
-				InventoryDigest:    "current-digest",
-				AcknowledgedDigest: "current-digest",
-				ExportRootValid:    true,
-				KeyDomainsReady:    true,
+				Class:             ga.InstallationExisting,
+				Status:            ga.ReadinessAcknowledged,
+				InventoryComplete: true,
+				InventoryDigest:   "current-digest",
+				ExportRootValid:   true,
+				KeyDomainsReady:   true,
 			},
 			wantAllow: true,
 		},
@@ -1312,9 +1290,11 @@ func TestBackupAssetEnablementThreeEntrypointsEnforceSameGateAndProtectedRoute(t
 	for _, entrypoint := range entrypoints {
 		for _, tc := range cases {
 			t.Run(entrypoint+"/"+tc.name, func(t *testing.T) {
+				fallback := "false"
 				if entrypoint == "delete_override" {
-					t.Setenv("BACKUP_ASSETS_ENABLED", "true")
+					fallback = "true"
 				}
+				t.Setenv("BACKUP_ASSETS_ENABLED", fallback)
 				harness := setupThreeEntrypointEnablementHarness(t, tc.snapshot)
 				if entrypoint == "delete_override" {
 					if err := harness.svc.Update("backup_assets.enabled", "false"); err != nil {
@@ -1406,9 +1386,11 @@ func TestBackupAssetEnablementThreeEntrypointsPostPersistFailureCompensationSucc
 
 	for _, entrypoint := range entrypoints {
 		t.Run(entrypoint+"/compensation_succeeds_restores_prior_state_and_allows_online_retry", func(t *testing.T) {
+			fallback := "false"
 			if entrypoint == "delete_override" {
-				t.Setenv("BACKUP_ASSETS_ENABLED", "true")
+				fallback = "true"
 			}
+			t.Setenv("BACKUP_ASSETS_ENABLED", fallback)
 			harness := setupThreeEntrypointEnablementHarness(t, readySnapshot)
 			if entrypoint == "delete_override" {
 				if err := harness.svc.Update("backup_assets.enabled", "false"); err != nil {
@@ -1484,9 +1466,11 @@ func TestBackupAssetEnablementThreeEntrypointsPostPersistFailureCompensationSucc
 		})
 
 		t.Run(entrypoint+"/compensation_fails_fences_runtime_closed_until_restart", func(t *testing.T) {
+			fallback := "false"
 			if entrypoint == "delete_override" {
-				t.Setenv("BACKUP_ASSETS_ENABLED", "true")
+				fallback = "true"
 			}
+			t.Setenv("BACKUP_ASSETS_ENABLED", fallback)
 			harness := setupThreeEntrypointEnablementHarness(t, readySnapshot)
 			if entrypoint == "delete_override" {
 				if err := harness.svc.Update("backup_assets.enabled", "false"); err != nil {

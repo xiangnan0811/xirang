@@ -53,13 +53,18 @@ func (worker *RcloneHealthWorker) StartupPass(ctx context.Context) error {
 	if worker.isStopping() {
 		return ErrAdmissionStopped
 	}
-	enabled, err := worker.foundation.FeatureEnabled()
-	if err != nil || !enabled {
-		return err
-	}
-	config, err := worker.foundation.PublicationConfig()
-	if err != nil {
-		return err
+	var config backupasset.PublicationConfig
+	if pass := publicationResume(ctx); pass != nil && pass.owner.healthWorker == worker {
+		config = pass.config
+	} else {
+		enabled, err := worker.foundation.FeatureEnabled()
+		if err != nil || !enabled {
+			return err
+		}
+		config, err = worker.foundation.PublicationConfig()
+		if err != nil {
+			return err
+		}
 	}
 	candidates, err := worker.health.ListRcloneNativeHealthCandidates(ctx, config.Rclone.HealthBatchSize)
 	if err != nil {

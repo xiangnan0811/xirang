@@ -11,6 +11,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"xirang/backend/internal/apperr"
+	"xirang/backend/internal/backupasset/authoritylock"
 	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/policy"
@@ -278,8 +279,19 @@ func (r *TaskRepository) RunInTransaction(ctx context.Context, fn func(ctx conte
 		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := authoritylock.LockAutomation(ctx, tx); err != nil {
+			return err
+		}
 		return fn(ctx, NewTaskRepository(tx))
 	}, options)
+}
+
+// TransactionDB exposes the caller-owned transaction to transaction-scoped
+// authorization hooks. It must not be retained after the callback returns.
+func (r *TaskRepository) TransactionDB() *gorm.DB { return r.db }
+
+func (r *TaskRepository) RevokeAutoLink(ctx context.Context, taskID uint) error {
+	return r.db.WithContext(ctx).Exec("DELETE FROM backup_asset_auto_links WHERE task_id = ?", taskID).Error
 }
 
 // LockTaskIDsForUpdate locks task rows in ascending ID order. SQLite treats

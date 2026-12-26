@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"xirang/backend/internal/backupasset/authoritylock"
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/middleware"
@@ -71,10 +72,16 @@ func normalizeProfileHookUpdate(tx *gorm.DB, current model.Policy, next *model.P
 }
 
 func referenceWriteTransaction(db *gorm.DB, body func(*gorm.DB) error) error {
-	if db.Name() == "postgres" {
-		return db.Transaction(body, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	guarded := func(tx *gorm.DB) error {
+		if err := authoritylock.LockAutomation(tx.Statement.Context, tx); err != nil {
+			return err
+		}
+		return body(tx)
 	}
-	return db.Transaction(body)
+	if db.Name() == "postgres" {
+		return db.Transaction(guarded, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	}
+	return db.Transaction(guarded)
 }
 
 func lockPolicyReferences(tx *gorm.DB, nodeIDs []uint, drillTarget *uint, allowMissingDrill bool) error {
@@ -626,7 +633,11 @@ func (h *PolicyHandler) Create(c *gin.Context) {
 				}
 			}
 		}
-		return nil
+		actorID := uint(0)
+		if middleware.CurrentRole(c) == "admin" {
+			actorID = middleware.CurrentUserID(c)
+		}
+		return recordPolicyAutoLinks(c.Request.Context(), tx, p, actorID)
 	})
 	if err != nil {
 		respondBadRequest(c, err.Error())
@@ -1104,7 +1115,11 @@ func (h *PolicyHandler) Update(c *gin.Context) {
 				return err
 			}
 		}
-		return nil
+		actorID := uint(0)
+		if middleware.CurrentRole(c) == "admin" {
+			actorID = middleware.CurrentUserID(c)
+		}
+		return recordPolicyAutoLinks(c.Request.Context(), tx, p, actorID)
 	})
 	if err != nil {
 		if errors.Is(err, errLegacyPolicyRepairRequired) {

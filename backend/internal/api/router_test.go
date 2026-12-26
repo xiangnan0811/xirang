@@ -480,11 +480,13 @@ func TestBackupGARouterRegistersAdminManageRoutes(t *testing.T) {
 	}{
 		{http.MethodPost, "/api/v1/settings/backup-assets/ga/inventory"},
 		{http.MethodGet, "/api/v1/settings/backup-assets/ga/readiness"},
-		{http.MethodPost, "/api/v1/settings/backup-assets/ga/acknowledge"},
 	} {
 		if !hasRoute(routes, route.method, route.path) {
 			t.Errorf("GA route missing: %s %s", route.method, route.path)
 		}
+	}
+	if hasRoute(routes, http.MethodPost, "/api/v1/settings/backup-assets/ga/acknowledge") {
+		t.Fatal("obsolete GA acknowledgment route must not be registered")
 	}
 }
 

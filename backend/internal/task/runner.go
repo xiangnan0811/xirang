@@ -1132,6 +1132,12 @@ func (m *Manager) runTaskWithContext(
 	}
 	diagnostic.WriteStarted = nil // A crash or uncertain provider result cannot prove whether a write began.
 	persistDiagnostic("admission", "")
+	// Only a verified capture for this invocation can authorize creating a
+	// directory. The configured source string cannot distinguish a file.
+	taskEntity.RsyncCaptureLayout = ""
+	if backupCapture != nil && captureManifest != "" && captureError == "" {
+		taskEntity.RsyncCaptureLayout = captureLayout
+	}
 	providerResult := m.executeProviderWithCapture(execCtx, taskEntity, runID, reason, chainRunID, armMutableGeneration, func(level, message string) {
 		m.logDispatcher.Dispatch(taskID, runIDPtr, level, message, string(StatusRunning))
 	}, reportProgress, backupCapture, export)
@@ -1592,6 +1598,9 @@ func (m *Manager) terminalizeSuccessfulTaskRun(
 	if claimed {
 		err := m.terminalizeTaskRun(context.WithoutCancel(ctx), taskID, runID, []string{model.TaskRunStatusRunning}, status, taskUpdates, runStatus, runUpdates, options...)
 		if err == nil {
+			if runStatus == StatusSuccess && m.settingsSvc != nil {
+				m.settingsSvc.NotifyBackupAssetChange()
+			}
 			return true, nil
 		}
 		if ownership != nil {

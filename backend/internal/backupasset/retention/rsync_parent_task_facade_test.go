@@ -32,6 +32,7 @@ func TestManagedTaskRetentionSkipsOnlyUnsettledRsyncParent(t *testing.T) {
 	pointIDs := []string{testOpaqueID(953), testOpaqueID(954), testOpaqueID(955)}
 	for index, id := range pointIDs {
 		point := newSelectionPoint(id, repositoryID, &taskID, now.Add(time.Duration(index)*time.Minute), 2)
+		point.LineageJSON = testRetentionLineage(t, taskID, linkID, now)
 		if err := db.Create(&point).Error; err != nil {
 			t.Fatal(err)
 		}

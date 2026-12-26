@@ -296,7 +296,7 @@ func TestSettingsCompensationOwnershipRealRuntimeMigrated(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, engine := range []string{"sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
-			t.Setenv("BACKUP_ASSETS_ENABLED", "")
+			t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 			t.Setenv("LOGIN_CAPTCHA_ENABLED", "")
 			db := openMigratedRetryTransactionDB(t, engine)
 			now := time.Date(2026, 8, 24, 18, 0, 0, 0, time.UTC)

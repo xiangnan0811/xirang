@@ -776,8 +776,8 @@ func TestRuntimeSearchExposesOneRepositoryPublicationLineageAndWorkerGraph(t *te
 	if contentBrokerValue.FieldByName("recoveryAuthorize").IsNil() || contentBrokerValue.FieldByName("recoverySource").IsNil() {
 		t.Fatal("Content Broker omitted the managed Recovery result facade")
 	}
-	if config, configErr := runtime.ContentConfig(); configErr != nil || config.Enabled {
-		t.Fatalf("default Content config=%+v err=%v, want disabled", config, configErr)
+	if config, configErr := runtime.ContentConfig(); configErr != nil || !config.Enabled {
+		t.Fatalf("default Content config=%+v err=%v, want requested", config, configErr)
 	}
 	if runtime.processingManager == nil {
 		t.Fatal("runtime omitted the shared Processing manager")
@@ -811,8 +811,8 @@ func TestRuntimeSearchExposesOneRepositoryPublicationLineageAndWorkerGraph(t *te
 	if _, ok := runtime.processingManager.source.(*content.DerivedAttemptSourceResolver); !ok {
 		t.Fatalf("Processing Worker Input source=%T, want Derived-first closed resolver", runtime.processingManager.source)
 	}
-	if config, configErr := runtime.ProcessingConfig(); configErr != nil || config.Enabled || config.LocalWorker.Enabled || config.RemoteWorker.Enabled {
-		t.Fatalf("default Processing config=%+v err=%v, want disabled and unconfigured", config, configErr)
+	if config, configErr := runtime.ProcessingConfig(); configErr != nil || !config.Enabled || config.LocalWorker.Enabled || config.RemoteWorker.Enabled {
+		t.Fatalf("default Processing config=%+v err=%v, want requested without independent workers", config, configErr)
 	}
 	if runtime.WorkerProtocol() != nil {
 		t.Fatal("default-disabled runtime exposed the Worker protocol")
@@ -1577,8 +1577,16 @@ func TestRuntimeDerivedSourceAssetResolverRequiresCurrentBoundSource(t *testing.
 	}
 }
 
+func seedAutomationState(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	if err := db.Exec("CREATE TABLE backup_asset_automation (slot INTEGER PRIMARY KEY, used INTEGER NOT NULL); INSERT INTO backup_asset_automation VALUES (1,0)").Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRuntimeStartupManagedModeRequiresInterruptedRunReadiness(t *testing.T) {
 	db := openRuntimeTestDB(t)
+	seedAutomationState(t, db)
 	prepareRuntimeIdentityFixture(t, db)
 	if err := db.AutoMigrate(
 		&model.Node{}, &model.Task{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{},
@@ -1767,6 +1775,7 @@ func TestFeatureEnableContentPrepareFailureRunsBoundedCleanupAndFencesFailedComp
 	runtime.transitioner = &runtimeFeatureTransitionerFake{events: &[]string{}}
 	runtime.enablement = readyGAEnablement()
 	runtime.inventory = nil
+	runtime.automation = nil
 	persistCalled := false
 	err = runtime.transitionFeatureWithConfigs(
 		context.Background(), testFoundationTransitionConfigs(t, false, true),
@@ -2436,6 +2445,7 @@ func (fake *runtimeRecoveryManagerFake) PrepareSchemaDown(_ context.Context, cal
 }
 
 func TestRuntimeRecoveryLifecycleAndProspectiveSettingsAreCoordinated(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	events := []string{}
 	recoveryManager := &runtimeRecoveryManagerFake{events: &events}
 	exportManager := &runtimeExportSettingsManagerFake{events: &events}
@@ -3419,7 +3429,9 @@ func (*shutdownOrderReconciler) HasUnresolvedPublication(context.Context) (bool,
 }
 
 func TestRuntimeConstructsAndJoinsRetentionWorker(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	db := openRuntimeTestDB(t)
+	seedAutomationState(t, db)
 	prepareRuntimeIdentityFixture(t, db)
 	if err := db.AutoMigrate(
 		&model.BackupRepository{}, &model.RecoveryPoint{}, &model.TaskRepositoryLink{},
@@ -3473,6 +3485,7 @@ func TestRuntimeConstructsAndJoinsRetentionWorker(t *testing.T) {
 
 func TestRuntimeRetentionStartupPassUsesConstructedWorker(t *testing.T) {
 	db := openRuntimeTestDB(t)
+	seedAutomationState(t, db)
 	prepareRuntimeIdentityFixture(t, db)
 	if err := db.AutoMigrate(
 		&model.User{}, &model.BackupRepository{}, &model.RecoveryPoint{},

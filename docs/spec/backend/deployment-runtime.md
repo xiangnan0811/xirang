@@ -65,7 +65,7 @@ root；采用同一次原生采集的完整八事务，其他包版本、固定�
 
 入口在未显式指定根时分别检查两个旧挂载；有对应挂载则继续使用，无挂载则使用 `/data/.xirang-asset-runtime/derived` 或 `/data/.xirang-asset-runtime/export`。Core 校验角色路径、来源及物理别名分离和已有活动密文，不安全时失败关闭；不得删除已有卷或把缺失密文视为空存储。详细边界见[处理与导出合同](../domains/backup-processing-export.md)，缓存根身份校验见[内容交付合同](../domains/backup-content-delivery.md)。
 
-官方镜像的 `BACKUP_ASSETS_RECOVERY_ENABLED` 和 `BACKUP_ASSETS_EXPORT_ENABLED` 默认均为 `true`；环境变量及 Settings 数据库覆盖仍生效，代码默认值和 `backup_assets.enabled` 全局门禁不变。这些默认请求值不替代库存就绪、恢复授权或安全证据。
+`backup_assets.enabled` 代码默认请求启用，Settings 数据库覆盖优先于环境变量和代码默认值；既有显式 `false` 保持关闭。库存、配置及安全检查决定实际可用能力，无法证明安全的历史备份保留清理即使在全局功能关闭时也须暂停并告警。官方镜像的 `BACKUP_ASSETS_RECOVERY_ENABLED` 和 `BACKUP_ASSETS_EXPORT_ENABLED` 环境默认均为 `true`；这些默认请求值不替代库存就绪、恢复授权或安全证据。
 
 All-in-One 镜像默认写 `/logs/xirang.log` 并启用 Core 文件轮转。Compose 的 Docker `json-file` 按 `max-size=10m`、`max-file=3` 轮转 stdout/stderr；Nginx 文件日志仍由宿主机轮转。Core 文件上限、兼容开关和故障行为见[日志合同](logging-guidelines.md)及[部署指南](../../deployment.md#轮转宿主机日志文件)。
 

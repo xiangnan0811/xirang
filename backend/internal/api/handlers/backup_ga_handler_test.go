@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/ga"
@@ -21,11 +22,8 @@ const backupGATestDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123
 type backupGAServiceFake struct {
 	report       ga.AdminReport
 	err          error
-	actorID      uint
-	digest       string
 	inventory    int
 	readiness    int
-	acknowledge  int
 	importCalls  int
 	rebuildCalls int
 	purgeCalls   int
@@ -38,13 +36,6 @@ func (service *backupGAServiceFake) RunInventory(context.Context) (ga.AdminRepor
 
 func (service *backupGAServiceFake) Readiness(context.Context) (ga.AdminReport, error) {
 	service.readiness++
-	return service.report, service.err
-}
-
-func (service *backupGAServiceFake) Acknowledge(_ context.Context, actorID uint, digest string) (ga.AdminReport, error) {
-	service.acknowledge++
-	service.actorID = actorID
-	service.digest = digest
 	return service.report, service.err
 }
 
@@ -70,7 +61,7 @@ func TestBackupGAHandlerInventoryReturnsOpaquePublicDocument(t *testing.T) {
 		t.Fatalf("status=%d calls=%d body=%s", response.Code, service.inventory, response.Body.String())
 	}
 	payload := decodeBackupGAEnvelope(t, response)
-	if payload["schema_version"] != float64(1) || payload["class"] != "existing" || payload["inventory_digest"] != backupGATestDigest {
+	if payload["schema_version"] != float64(2) || payload["class"] != "existing" || payload["inventory_digest"] != backupGATestDigest {
 		t.Fatalf("inventory payload=%v", payload)
 	}
 	counts, _ := payload["counts"].(map[string]any)
@@ -134,21 +125,30 @@ func TestGaReadinessHandlerReturnsSnapshotWithoutSecrets(t *testing.T) {
 	}
 }
 
-func TestBackupGAHandlerAcknowledgeExistingDigest(t *testing.T) {
-	acked := existingGAReport()
-	acked.Snapshot.Status = ga.ReadinessAcknowledged
-	acked.Snapshot.AcknowledgedDigest = backupGATestDigest
-	service := &backupGAServiceFake{report: acked}
-	response := performBackupGAHandlerRequest(t, service, "admin", http.MethodPost, "/api/v1/settings/backup-assets/ga/acknowledge", `{"digest":"`+backupGATestDigest+`"}`)
-	if response.Code != http.StatusOK || service.acknowledge != 1 {
-		t.Fatalf("status=%d calls=%d body=%s", response.Code, service.acknowledge, response.Body.String())
-	}
-	if service.actorID != 7 || service.digest != backupGATestDigest {
-		t.Fatalf("ack actor=%d digest=%s", service.actorID, service.digest)
-	}
+func TestBackupGAHandlerSchemaTwoReportsRuntimeState(t *testing.T) {
+	checkedAt := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	report := existingGAReport()
+	report.Requested, report.Source, report.State = true, "db", "partial"
+	report.Capabilities = ga.Capabilities{Browse: true, Publication: true, Retention: true}
+	report.Issues = []ga.Issue{{Code: "unlinked", TaskIDs: []uint{9}, Action: "tasks"}, {Code: "inventory_failed", Action: "retry"}}
+	report.LastCheckedAt, report.Retrying, report.Actions = &checkedAt, true, []string{"disable", "retry"}
+	response := performBackupGAHandlerRequest(t, &backupGAServiceFake{report: report}, "admin", http.MethodGet, "/api/v1/settings/backup-assets/ga/readiness", "")
 	payload := decodeBackupGAEnvelope(t, response)
-	if payload["status"] != "acknowledged" || payload["acknowledged_digest"] != backupGATestDigest {
-		t.Fatalf("ack payload=%v", payload)
+	if payload["requested"] != true || payload["source"] != "db" || payload["state"] != "partial" || payload["last_checked_at"] != "2026-08-20T12:00:00Z" || payload["retrying"] != true {
+		t.Fatalf("runtime state=%v", payload)
+	}
+	capabilities := payload["capabilities"].(map[string]any)
+	if capabilities["browse"] != true || capabilities["search"] != false || capabilities["retention"] != true {
+		t.Fatalf("capabilities=%v", capabilities)
+	}
+	issues := payload["issues"].([]any)
+	if len(issues) != 2 || issues[0].(map[string]any)["code"] != "unlinked" || len(issues[1].(map[string]any)["task_ids"].([]any)) != 0 || len(payload["actions"].([]any)) != 2 {
+		t.Fatalf("issues/actions=%v/%v", issues, payload["actions"])
+	}
+	for _, key := range []string{"can_enable", "acknowledged_digest"} {
+		if _, ok := payload[key]; ok {
+			t.Fatalf("obsolete field %s in payload", key)
+		}
 	}
 }
 
@@ -162,7 +162,6 @@ func TestBackupGAHandlerOperatorAndViewerDeniedWithoutServiceCall(t *testing.T) 
 		}{
 			{http.MethodPost, "/api/v1/settings/backup-assets/ga/inventory", ""},
 			{http.MethodGet, "/api/v1/settings/backup-assets/ga/readiness", ""},
-			{http.MethodPost, "/api/v1/settings/backup-assets/ga/acknowledge", `{"digest":"` + backupGATestDigest + `"}`},
 		} {
 			response := performBackupGAHandlerRequest(t, service, role, route.method, route.path, route.body)
 			if response.Code != http.StatusForbidden {
@@ -172,8 +171,8 @@ func TestBackupGAHandlerOperatorAndViewerDeniedWithoutServiceCall(t *testing.T) 
 				t.Fatalf("role=%s received conflict payload body=%s", role, response.Body.String())
 			}
 		}
-		if service.inventory != 0 || service.readiness != 0 || service.acknowledge != 0 {
-			t.Fatalf("role=%s invoked service inventory=%d readiness=%d ack=%d", role, service.inventory, service.readiness, service.acknowledge)
+		if service.inventory != 0 || service.readiness != 0 {
+			t.Fatalf("role=%s invoked service inventory=%d readiness=%d", role, service.inventory, service.readiness)
 		}
 	}
 }
@@ -252,7 +251,6 @@ func performBackupGAHandlerRequest(t *testing.T, service *backupGAServiceFake, r
 	}
 	router.POST("/api/v1/settings/backup-assets/ga/inventory", append(guards, handler.Inventory)...)
 	router.GET("/api/v1/settings/backup-assets/ga/readiness", append(guards, handler.Readiness)...)
-	router.POST("/api/v1/settings/backup-assets/ga/acknowledge", append(guards, handler.Acknowledge)...)
 	request := httptest.NewRequest(method, path, strings.NewReader(body))
 	if body != "" {
 		request.Header.Set("Content-Type", "application/json")

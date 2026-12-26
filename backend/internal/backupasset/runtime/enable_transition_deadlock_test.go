@@ -198,6 +198,7 @@ func runContentConfigDeadlockHelper(t *testing.T) {
 	runtime.exportManager = &runtimeExportSettingsManagerFake{events: &events}
 	runtime.recoveryManager = nil
 	runtime.inventory = nil
+	runtime.automation = nil
 	runtime.keyring = nil
 	runtime.searchWorker = nil
 	runtime.enablement = readyGAEnablement()
@@ -262,6 +263,7 @@ func runSearchConfigDeadlockHelper(t *testing.T) {
 	runtime.exportManager = &runtimeExportSettingsManagerFake{events: &events}
 	runtime.recoveryManager = nil
 	runtime.inventory = nil
+	runtime.automation = nil
 	runtime.enablement = readyGAEnablement()
 	if err := runtime.admission.InitializeManaged(context.Background()); err != nil {
 		t.Fatalf("initialize managed admission: %v", err)

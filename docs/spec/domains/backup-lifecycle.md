@@ -4,6 +4,8 @@
 
 ## 控制面归档与策略
 
+共享 Restic 仓库的访问绑定仍有其他未归档任务使用时，拒绝归档绑定所有者，保留链接、保留策略和历史。该约束也适用于所有者链接已解除但仓库仍使用其访问绑定的情况。
+
 硬链接发布尚处于准备或验证阶段时，保留其精确父点。传输租约结束或服务重启不会解除这项保护。正常过期和显式清除均须检查这项依赖。发布提交或失败后才按原有保留与清除条件处理父点。
 
 - `ArchiveService.Archive(ctx,taskID)` 始终在线，不读取 feature flag。`ExistsLiveByID` 明确 `id=? AND archived_at IS NULL`；需要查看归档行的调用保留不筛选的 `ExistsByID`。
@@ -26,7 +28,9 @@
 - PostgreSQL 上，Rsync 物理删除的准备和回执核验分别在锁定业务行前取得受控恢复使用的同一来源仓库事务锁。两个事务各自重验恢复点、仓库与 Provider 身份，实际 Provider 删除在两者之间的事务外执行。等待取消或数据库锁失败发生在准备阶段时保留原尝试，发生在 Provider 调用后时沿用未确认结果的收敛流程。已持久化的删除证明仍优先于过期租约。SQLite 沿用现有写事务串行化。
 - 源生命周期先 revoke/drain Content、撤 Catalog、撤 Search、撤 Processing、expire Export、cancel Recovery interest，再完成各自 cleanup 与 Overlay reconcile。Overlay 有界 pass 必须证明 zero-result 完成，预算耗尽是 unproven，不是 success。Processing 删除衍生内容前调用 Search exact revocation proof。
 - 缺 owner wiring、lease live/drain unproven、owner cleanup unproven、fence lost、Provider unavailable/identity conflict/unproven delete 失败关闭并保留重试事实。rollback/reconcile 不凭清门禁而任意 delete/prune；真实 provider delete 只能由 admitted lifecycle 拥有。
-- legacy Rsync/Rclone mutable bytes 不是历史快照，禁止按 age 的破坏性 Simple cleanup。pristine legacy Restic 可用自己的 bounded retention；managed-history latch 阻 untagged forget/prune，必须经过受控生命周期。
+- legacy Rsync/Rclone mutable bytes 不是历史快照，禁止按 age 的破坏性 Simple cleanup。无标签 Restic forget/prune 不能证明仓库内所有历史快照归属，不能仅凭 pristine 或功能关闭执行；在 SSH 前暂停并按 Task 产生去重告警。精确托管清理仍按受控生命周期运行，成功恢复后解除对应告警。
+- 自动 retention 的新声明在 Coordinator 的仓库事务内重新检查准入、策略修订、规则及仓库／Task-link／Task／恢复点范围；Task facade 与 worker 共用该入口。拒绝新声明不取消已声明 attempt 的结算，也不改变 hold、lease 与 rollback 的保护。
+- 缺少精确保留策略时不猜测历史归属或扩大删除范围。旧 Restic 的分组、时间和日历语义须有等价证据才能继承（包括 GFS）；不能把 mutable 目录的年龄清理当成历史版本授权。
 
 ## Rclone Native 版本依赖与 reservation
 

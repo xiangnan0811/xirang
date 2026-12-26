@@ -27,20 +27,20 @@
 | [internal/backupasset/processing/capabilities/apk_inputs.go](internal/backupasset/processing/capabilities/apk_inputs.go) | Worker 构建输入投影、双架构内容摘要与严格校验 |
 | [internal/backupasset/processing/capabilities/sandbox.go](internal/backupasset/processing/capabilities/sandbox.go) | Core/Worker 共用工具链指纹、运行时闭包及能力就绪校验 |
 
-API 以 Router 和生成的 OpenAPI 为准，本页不手工维护接口或模型全集。备份资产默认关闭，是否能够启用遵循领域就绪合同；可选 Worker 的缺席不等同于 Core 故障。
+API 以 Router 和生成的 OpenAPI 为准，本页不手工维护接口或模型全集。备份资产自动启用和安全边界遵循领域就绪合同；可选 Worker 的缺席不等同于 Core 故障。
 
 Worker 工具链 v3 的输入身份、保留镜像引用及 v1 签名闭包的兼容边界见[工具链身份与构建输入](../docs/spec/domains/backup-processing-export.md#工具链身份与构建输入)；归档与更新操作见[发布手册](../docs/maintainers/release.md)。
 
 ## 数据库迁移版本
 
-当前迁移版本：`000107_database_backup`。
+当前迁移版本：`000108_backup_asset_automation`。
 
 该迁移的 SQLite/PostgreSQL 配对文件为：
 
-- `internal/database/migrations/sqlite/000107_database_backup.up.sql`
-- `internal/database/migrations/sqlite/000107_database_backup.down.sql`
-- `internal/database/migrations/postgres/000107_database_backup.up.sql`
-- `internal/database/migrations/postgres/000107_database_backup.down.sql`
+- `internal/database/migrations/sqlite/000108_backup_asset_automation.up.sql`
+- `internal/database/migrations/sqlite/000108_backup_asset_automation.down.sql`
+- `internal/database/migrations/postgres/000108_backup_asset_automation.up.sql`
+- `internal/database/migrations/postgres/000108_backup_asset_automation.down.sql`
 
 升级前必须停止并排空旧版写入者；降级前必须停止并排空新版写入者。会话授权的手动备份及其重试尚可执行时拒绝降级，完成后的历史记录允许降级，但会丢弃该授权来源标记。
 
@@ -53,6 +53,8 @@ Worker 工具链 v3 的输入身份、保留镜像引用及 v1 签名闭包的�
 创建过带来源身份记录的普通 Rsync 版本化恢复点后，`000106` 会阻止降级，即使该点后来被删除；未使用时可正常降级。回退旧版须使用升级前备份。
 
 使用过数据库备份范围、诊断记录、修复记录或历史数据库备份目录后，`000107` 会阻止降级，即使记录后来被清空；未使用时可正常降级。回退旧版须使用升级前备份。
+
+使用过备份资产自动化或保存过自动关联授权后，`000108` 永久阻止降级，即使授权后来被删除；未使用时可正常降级。不要让旧版程序直接连接升级后的数据库：旧版 v0.82.0 最终会因迁移版本未知拒绝启动，但在拒绝前可能执行历史 schema 修复。回退旧版须先停止并排空写入者，使用升级前数据库备份及匹配密钥和备份数据恢复旧环境。
 
 `000098_processing_shared_derived_blobs` 保留独立上传／产物集共享物理 blob 的关系、迁移与历史；出现重复 staging ID 或 manifest 摘要后，该版本的降级保护仍独立生效，不因配额迁移可回退而解除。
 

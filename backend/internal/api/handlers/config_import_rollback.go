@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"xirang/backend/internal/backupasset/authoritylock"
+	"xirang/backend/internal/backupasset/repository"
 	"xirang/backend/internal/model"
 	policyPkg "xirang/backend/internal/policy"
 	"xirang/backend/internal/settings"
@@ -32,6 +34,7 @@ type configImportRollbackSnapshot struct {
 	policies                 configImportTableSnapshot
 	tasks                    configImportTableSnapshot
 	settings                 configImportTableSnapshot
+	autoLinks                configImportTableSnapshot
 	graph                    configImportGraphRollback
 	priorTemplateLinks       map[uint]map[uint]bool
 	priorMissingDrillTargets map[uint]bool
@@ -188,18 +191,16 @@ func (journal *configImportRollbackJournal) install(snapshot *configImportRollba
 }
 
 func configImportTransaction(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
-	if db.Name() == "postgres" {
-		return db.WithContext(ctx).Transaction(fn, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	}
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if tx.Name() == "sqlite" {
-			// Reserve the writer before taking any snapshots, including on deferred DSNs.
-			if err := tx.Exec("UPDATE system_settings SET key = key WHERE 1 = 0").Error; err != nil {
-				return fmt.Errorf("reserve config import writer: %w", err)
-			}
+	locked := func(tx *gorm.DB) error {
+		if err := authoritylock.LockAutomation(ctx, tx); err != nil {
+			return err
 		}
 		return fn(tx)
-	})
+	}
+	if db.Name() == "postgres" {
+		return db.WithContext(ctx).Transaction(locked, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	}
+	return db.WithContext(ctx).Transaction(locked)
 }
 
 func (journal *configImportRollbackJournal) Restore(ctx context.Context) error {
@@ -222,6 +223,16 @@ func (journal *configImportRollbackJournal) Restore(ctx context.Context) error {
 		if err := snapshot.lockTaskRollbackPolicies(ctx, tx); err != nil {
 			return err
 		}
+		if len(snapshot.autoLinks.args) > 0 && !configImportEmptyTarget(snapshot.autoLinks.args) {
+			var ids []uint
+			query := tx.WithContext(ctx).Model(&model.Task{}).Where("id IN ?", snapshot.autoLinks.args[0]).Order("id")
+			if tx.Name() == "postgres" {
+				query = query.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"})
+			}
+			if err := query.Pluck("id", &ids).Error; err != nil {
+				return err
+			}
+		}
 		tables := []*configImportTableSnapshot{
 			&snapshot.tasks, &snapshot.policies, &snapshot.nodes, &snapshot.sshKeys, &snapshot.settings,
 		}
@@ -241,6 +252,9 @@ func (journal *configImportRollbackJournal) Restore(ctx context.Context) error {
 			if err := table.verifyCurrent(ctx, tx); err != nil {
 				return err
 			}
+		}
+		if err := snapshot.autoLinks.verifyCurrent(ctx, tx); err != nil {
+			return err
 		}
 		if err := snapshot.graph.verifyCurrent(ctx, tx); err != nil {
 			return err
@@ -273,12 +287,60 @@ func (journal *configImportRollbackJournal) Restore(ctx context.Context) error {
 				return err
 			}
 		}
+		if err := snapshot.restoreAutoLinks(ctx, tx); err != nil {
+			return err
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
 	journal.restored = true
 	snapshot.invalidateSettingsCache(journal.settingsSvc)
+	return nil
+}
+
+func (snapshot *configImportRollbackSnapshot) restoreAutoLinks(ctx context.Context, tx *gorm.DB) error {
+	keys := make([]string, 0, len(snapshot.autoLinks.prior))
+	for key := range snapshot.autoLinks.prior {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		row := snapshot.autoLinks.prior[key]
+		current, retained := snapshot.autoLinks.current[key]
+		if retained && configImportRowsEqual(current, row) {
+			continue // Already revoked before this import.
+		}
+		taskID, validTask := configImportRollbackUint(row["task_id"])
+		actorID, validActor := configImportRollbackUint(row["actor_id"])
+		fingerprint := rawConfigImportString(row["fingerprint"])
+		if !validTask || !validActor || taskID == 0 || actorID == 0 || fingerprint == "" {
+			return fmt.Errorf("config import rollback grant identity is unavailable")
+		}
+		var actor model.User
+		if err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "role").First(&actor, actorID).Error; err != nil {
+			return fmt.Errorf("config import rollback grant issuer unavailable: %w", err)
+		}
+		if actor.Role != "admin" {
+			return fmt.Errorf("config import rollback grant issuer is no longer an administrator")
+		}
+		if err := repository.ValidateAutoLinkScopeTx(ctx, tx, taskID, fingerprint); err != nil {
+			return fmt.Errorf("config import rollback grant scope changed: %w", err)
+		}
+		if retained {
+			result := tx.WithContext(ctx).Table("backup_asset_auto_links").Where("task_id = ? AND actor_id = 0", taskID).Update("actor_id", actorID)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return fmt.Errorf("config import rollback grant changed")
+			}
+			continue
+		}
+		if err := tx.WithContext(ctx).Table("backup_asset_auto_links").Create(row).Error; err != nil {
+			return fmt.Errorf("config import rollback grant restoration failed: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -465,7 +527,8 @@ func (snapshot *configImportTableSnapshot) sealIDs(ctx context.Context, tx *gorm
 }
 
 func (snapshot *configImportTableSnapshot) verifyCurrent(ctx context.Context, tx *gorm.DB) error {
-	if snapshot == nil || len(snapshot.current) == 0 {
+	// An explicitly captured empty set still needs protection against inserts.
+	if snapshot == nil || snapshot.current == nil {
 		return nil
 	}
 	rows, err := snapshot.load(ctx, tx, true)

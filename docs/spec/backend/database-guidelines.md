@@ -23,6 +23,8 @@ Overview 流量窗口查询依赖 `task_runs` 上的两个物理索引：`idx_ta
 
 `RunMigrations` 在任何前置修复之前拒绝 dirty version，返回 `ErrMigrationDirty`；无论旧环境变量如何设置，都不能调用 `Force`、自动清理元数据或越过 dirty 重试。首次检查之后发生的 dirty 也必须在 `Up` 处拒绝。
 
+完成 dirty 检查后，若无法确定当前引擎的内嵌迁移头，或数据库版本高于该迁移头，`RunMigrations` 在前置修复和 `Up` 前返回 `ErrMigrationSchemaDrift`。备份资产自动管理的使用标记只能从未使用变为已使用。撤销授权或关闭服务不得重置标记，已使用时须同时阻止降级元数据写入及直接执行 down，详见[备份资产迁移与观测](../domains/backup-enablement.md#迁移与观测)。
+
 干净版本先执行适用版本的最小 schema 验证，再进行前置检查/修复和 `Up`，随后再次验证。必须检查列、约束、索引、触发器/函数的真实语义；同名空操作对象是 `ErrMigrationSchemaDrift`，不是写入许可。Recovery、TaskRun、grant、drill 以及后续领域版本的具体检查和升级数据条件见[领域合同](../domains/README.md)。
 
 离线 `recover-account` 使用只读 `VerifyCurrentSchema`：要求迁移元数据恰有一条、

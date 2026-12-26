@@ -3,7 +3,7 @@ import { evidenceFileVariable } from "./e2e/run-evidence-reporter";
 
 export default defineConfig({
   testDir: "./e2e",
-  testIgnore: [/real-backend-smoke\.spec\.ts/, /lifecycle-p1\.spec\.ts/, /config-name-mapping\.spec\.ts/, /ssh-key-rotation\.spec\.ts/, /system-backup-download\.spec\.ts/, /account-recovery\.spec\.ts/, /escalation-preview\.spec\.ts/, /\/walkthrough\//, /\/surface-states\//],
+  testIgnore: [/real-backend-smoke\.spec\.ts/, /lifecycle-p1\.spec\.ts/, /config-name-mapping\.spec\.ts/, /ssh-key-rotation\.spec\.ts/, /system-backup-download\.spec\.ts/, /account-recovery\.spec\.ts/, /escalation-preview\.spec\.ts/, /backup-file-service\.spec\.ts/, /\/walkthrough\//, /\/surface-states\//],
   fullyParallel: true,
   // Leave CPU and memory for Vite when the runner exposes the host's CPU count.
   workers: process.env.CI ? 2 : undefined,

@@ -2,6 +2,7 @@ import React from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
+import { TaskBackupFilesImpact } from "@/features/backup-assets/task-backup-files-impact";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
 import {
@@ -42,6 +43,7 @@ export const TasksTable = React.memo(function TasksTable({
   canManageComposedSetup,
   onSetupComposedSources,
   databaseRepairs,
+  assetIssues,
   canManageDatabaseRepair,
   onOpenDatabaseRepair,
   canWriteTasks,
@@ -156,6 +158,7 @@ export const TasksTable = React.memo(function TasksTable({
                   <td className="min-w-[165px] max-w-[240px] space-y-1 px-3 py-2.5 align-top">
                     <TaskStatusSummary task={task} databaseRepair={databaseRepair} />
                     <TaskStatusNote task={task} />
+                    <TaskBackupFilesImpact codes={assetIssues?.get(task.id)} />
                   </td>
 
                   <td className="min-w-[195px] px-3 py-2.5 align-top">

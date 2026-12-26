@@ -902,7 +902,6 @@ type Manager struct {
 	reservedRuntimeSourceValidator func(context.Context, string) error
 	legacyBlockRecorder            publication.LegacyBlockRecorder
 	managedRetention               ManagedRecoveryPointRetention
-	resticRetentionFunc            func(context.Context, model.Policy, model.Task)
 	rootCtx                        context.Context    // worker goroutines 的父级 context
 	rootCancel                     context.CancelFunc // 由 Shutdown 调用，通知所有 worker 退出
 

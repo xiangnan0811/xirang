@@ -19,7 +19,10 @@ Catalog 是可浏览事实的数据库投影，Provider 观察由有界后台协
 - 完整 sweep 跨重启／实例共享推进，旧前缀、backoff 或失败 Build 不能永久阻挡后方候选。晚插入到 cursor 之前、后来 eligible 或排序键被维护移动的点在下轮重新访问；不承诺无限回填或持续改变排序键时无条件公平。提交后未派发或提交确认丢失的 point 可在后续完整 sweep 重访，这不是持久投递队列或自动 crash replay。
 - eligibility 保持现有 active／来源／digest／count 优先级、building 阻挡、不可重试失败和确定性退避；只考虑最新十二代内首个 active。扫描进度不替代 Build 的 lease、fence、来源观察或激活事务。lease、attempt、backoff 仍是跨重启／实例共享 DB 事实；周期 timer 仅在周期 pass 后 reset，不被 wake 延期。同一调度边界 timer 到期与 scan 完成时，优先周期 pass。
 - `TryWake` 为 capacity-one 合并信号，send 必须 `select/default`；scan 期间 wake 留给后续 pass，Run 前 wake 由 initial pass 吸收。shutdown cancel/join 后拒绝 wake。active-build gauge 使用独立串行发布，所有 build join 后准确为 0。
-- connect 是管理员显式动作：`POST /api/v1/backup-repositories/connect` 的 Task 入口仅 `{task_id}`，不接受 locator、credential、replacement flag、display name 或 proof。服务从 Task/Node/credential 推导访问，事务外 probe，再锁定重验证后提交；不启用 versioning、不改 Provider bytes。
+- 手动 connect 是管理员显式动作：`POST /api/v1/backup-repositories/connect` 的 Task 入口仅 `{task_id}`，不接受 locator、credential、replacement flag、display name 或 proof。服务从 Task/Node/credential 推导访问，事务外 probe，再锁定重验证后提交；不启用 versioning、不改 Provider bytes。
+- 管理员创建或修改任务时，在同一事务记录其批准的任务、节点、凭据、目标及节点负责人范围；操作员修改撤销该批准。写入和使用批准时均核对批准人当前仍为管理员，节点负责人变更与自动接入串行。仅策略生成且目标与策略、节点的隔离规则一致的任务可由管理员策略变更批准。后台只处理范围仍完全一致的批准，先于 probe 和提交重验，不接受操作员指定任意路径，不自动重连曾断开或导入的历史关联。活动执行期间不接入；可变 Rsync 只接入具有匹配配置和节点的成功执行的本地目录，Restic 须通过现有身份探测，Rclone 仅在安全证据充分时接入。自动接入不启用版本化、不修改 Provider 数据。
+- 共享 Restic 仅在任务自己的凭据探测到相同原生身份、现有仓库在线且绑定和任务关联有效、没有导入、断连或替换访问历史时自动复用；继续按各任务的节点、凭据与来源血缘授权，禁止借用另一任务的访问权限。
+- 新的受保护连接不能使其他仍可执行的旧备份失去准入。首次保护涉及多个任务时先有界探测，完整覆盖风险集合后在同一受锁事务内重验并提交；未获批准、正在执行、来源不明或探测失败的任务保留原状。仅在请求启用且库存检查完整时可预激活接入，显式关闭或事务提交前准入变化时不提交。
 - 仅 commit 成功且存在有效 observed、未 retired mutable 点时，锁外请求一次 best-effort wake。nil/typed-nil/重复 wiring 拒绝并保留原 requester；生产只注入已有生命周期 CatalogWorker。失败、rollback、nil/retired 点不 wake；满队列/停止不能逆转 connect 成功。
 
 ## 可变源刷新与首次预览

@@ -1073,7 +1073,7 @@ func (service *Service) ActivateRcloneVersioning(ctx context.Context, request ba
 	if service.rclonePreflights == nil || service.db == nil || service.history == nil {
 		return backupasset.RcloneVersioningActivationResult{}, fmt.Errorf("%w: Rclone activation dependencies are unavailable", backupasset.ErrInvalidState)
 	}
-	transitioner, ok := service.admission.(publication.FeatureTransitioner)
+	transitioner, ok := service.admission.(managedDrainer)
 	if !ok || transitioner == nil {
 		return backupasset.RcloneVersioningActivationResult{}, fmt.Errorf("%w: Rclone activation admission transition is unavailable", backupasset.ErrInvalidState)
 	}
@@ -1090,7 +1090,7 @@ func (service *Service) ActivateRcloneVersioning(ctx context.Context, request ba
 		if request.MigrationChoice != backupasset.RcloneFirstNewPoint {
 			return backupasset.RcloneVersioningActivationResult{}, fmt.Errorf("%w: Rclone renewal does not import a baseline", backupasset.ErrConflict)
 		}
-		if err := transitioner.TransitionFeature(ctx, true, func() error {
+		if err := transitioner.DrainManaged(ctx, func() error {
 			current, err := service.foundation.PublicationConfig()
 			if err != nil {
 				return err
@@ -1115,6 +1115,9 @@ func (service *Service) ActivateRcloneVersioning(ctx context.Context, request ba
 	if request.MigrationChoice == backupasset.RcloneImportedBaseline && service.publication == nil {
 		return backupasset.RcloneVersioningActivationResult{}, fmt.Errorf("%w: imported Rclone baseline publication is unavailable", backupasset.ErrInvalidState)
 	}
+	if err := guardAutomationRisk(ctx, service.db, request.TaskID); err != nil {
+		return backupasset.RcloneVersioningActivationResult{}, err
+	}
 	document, encodedBinding, managedIdentity, taskConfig, err := buildManagedRcloneActivation(record)
 	if err != nil {
 		return backupasset.RcloneVersioningActivationResult{}, err
@@ -1128,7 +1131,7 @@ func (service *Service) ActivateRcloneVersioning(ctx context.Context, request ba
 		baselinePreparation = &prepared
 	}
 	var activation rcloneVersioningActivationState
-	if err := transitioner.TransitionFeature(ctx, true, func() error {
+	if err := transitioner.DrainManaged(ctx, func() error {
 		currentConfig, configErr := service.foundation.PublicationConfig()
 		if configErr != nil {
 			return configErr
@@ -1386,6 +1389,9 @@ func (service *Service) activateRcloneVersioning(
 ) (rcloneVersioningActivationState, error) {
 	var activation rcloneVersioningActivationState
 	err := service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockAndGuardAutomation(ctx, tx, request.TaskID); err != nil {
+			return err
+		}
 		locked, err := lockRcloneWorkflowPlanTx(ctx, tx, record.candidate.plan, true)
 		if err != nil {
 			return err

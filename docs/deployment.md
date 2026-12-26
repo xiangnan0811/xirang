@@ -220,10 +220,9 @@ sudo chmod 0555 asset-worker-inbox
 sudo chmod 0440 asset-worker-updater-trust.json
 ```
 
-在 `.env` 中显式启用全局 feature、本机 UDS 和独立 updater，并让加密 Derived / Export Store 使用 Compose 提供的专用 volume 与路径。`BACKUP_ASSETS_ENABLED=true` 仍须通过就绪门禁：全新安装在库存盘点、导出根和密钥域就绪后即可启用；已有安装还须管理员确认当前库存摘要。该全局开关的 CodeDefault 与官方 `.env.deploy` 仍是 `false`。一般不能将 `/data`、`/backup` 和 `/logs` 及其子路径用作 Derived 或 Export Store；官方内置路径仅允许各角色对应的 `/data/.xirang-asset-runtime/derived` 或 `/data/.xirang-asset-runtime/export`，仍须通过私有存储校验。Settings 数据库覆盖优先于环境变量；若已有同名 DB override，必须在设置界面同步更新或删除旧覆盖值：
+在 `.env` 中启用本机 UDS 和独立 updater，并让加密 Derived / Export Store 使用 Compose 提供的专用 volume 与路径。全局备份资产默认请求启用，库存、导出根和密钥域等检查决定实际可用能力；已有安装无需统一确认库存摘要。Settings 数据库覆盖优先于环境变量，已有显式 `false` 保持关闭；如需启用，须更新数据库覆盖或移除覆盖后调整环境值。一般不能将 `/data`、`/backup` 和 `/logs` 及其子路径用作 Derived 或 Export Store；官方内置路径仅允许各角色对应的 `/data/.xirang-asset-runtime/derived` 或 `/data/.xirang-asset-runtime/export`，仍须通过私有存储校验：
 
 ```env
-BACKUP_ASSETS_ENABLED=true
 BACKUP_ASSETS_WORKER_LOCAL_ENABLED=true
 BACKUP_ASSETS_WORKER_LOCAL_SOCKET=/run/xirang/worker/asset-worker.sock
 BACKUP_ASSETS_WORKER_UPDATER_ENABLED=true

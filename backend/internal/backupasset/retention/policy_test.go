@@ -206,6 +206,11 @@ func TestPolicySelectionDeterministicExactScopesAndExclusions(t *testing.T) {
 		newSelectionPoint(testOpaqueID(8), repositoryID, &taskID, evaluatedAt.Add(-120*24*time.Hour), 18),
 		newSelectionPoint(testOpaqueID(9), repositoryID, &taskID, evaluatedAt.Add(-120*24*time.Hour), 19),
 	}
+	for i := range points {
+		if points[i].ProducingTaskID != nil && *points[i].ProducingTaskID == taskID {
+			points[i].LineageJSON = testRetentionLineage(t, taskID, linkID, evaluatedAt)
+		}
+	}
 	points[3].HoldState = string(backupasset.HoldActive)
 	points[6].PhysicalAvailability = string(backupasset.PhysicalOffline)
 	points[7].State = string(backupasset.RecoveryPointExpired)
@@ -249,6 +254,14 @@ func TestPolicySelectionDeterministicExactScopesAndExclusions(t *testing.T) {
 		repositorySelection.RulesJSON != repositoryPolicy.RulesJSON || repositorySelection.RuleDigest != repositoryPolicy.RuleDigest ||
 		!repositorySelection.EvaluatedAt.Equal(evaluatedAt) {
 		t.Fatalf("repository selection snapshot mismatch: %+v", repositorySelection)
+	}
+
+	// A newer point from a previous link of the same Task must neither be
+	// selected nor consume this link's keep-latest slot.
+	foreign := newSelectionPoint(testOpaqueID(104), repositoryID, &taskID, evaluatedAt.Add(-time.Hour), 12)
+	foreign.LineageJSON = testRetentionLineage(t, taskID, testOpaqueID(105), evaluatedAt)
+	if err := db.Create(&foreign).Error; err != nil {
+		t.Fatalf("seed previous-link point: %v", err)
 	}
 
 	taskPolicy, err := service.Create(context.Background(), CreatePolicyRequest{
@@ -725,6 +738,8 @@ func TestPolicySelectionPostgresLocksTaskLinkDrift(t *testing.T) {
 	}
 	selectedPoint := newSelectionPoint(testOpaqueID(463), repositoryID, &taskID, evaluatedAt.Add(-48*time.Hour), 21)
 	recentPoint := newSelectionPoint(testOpaqueID(464), repositoryID, &taskID, evaluatedAt.Add(-time.Hour), 22)
+	selectedPoint.LineageJSON = testRetentionLineage(t, taskID, linkID, evaluatedAt)
+	recentPoint.LineageJSON = selectedPoint.LineageJSON
 	if err := db.Create(&[]model.RecoveryPoint{selectedPoint, recentPoint}).Error; err != nil {
 		t.Fatalf("seed PostgreSQL Task-link points: %v", err)
 	}
@@ -911,6 +926,19 @@ func TestPolicyConcurrentCreatePostgresMapsActiveScopeConflict(t *testing.T) {
 	if mapped := mapPolicyCreateError(db, request.ScopeKind, request.ScopeID, unrelatedConflict); errors.Is(mapped, backupasset.ErrConflict) || !errors.Is(mapped, unrelatedConflict) {
 		t.Fatalf("unrelated PostgreSQL unique mapping=%v, want preserved source error without ErrConflict", mapped)
 	}
+}
+
+func testRetentionLineage(t *testing.T, taskID uint, linkID string, now time.Time) string {
+	t.Helper()
+	lineage, err := backupasset.EncodePublicationLineage(backupasset.PublicationLineageV1{
+		Version: 1, TaskRepositoryLinkID: linkID, TaskID: taskID, TaskRunID: 1,
+		Trigger: "schedule", PublicationMode: string(backupasset.PublicationNativeSnapshot),
+		PointCodecVersion: 1, TagCodecVersion: 1, StartedAt: now, PreparedAt: now, PointDeadlineAt: now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lineage
 }
 
 func newSelectionPoint(id, repositoryID string, taskID *uint, capturedAt time.Time, capabilityRevision int) model.RecoveryPoint {

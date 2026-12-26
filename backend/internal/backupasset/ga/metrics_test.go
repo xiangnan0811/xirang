@@ -21,7 +21,7 @@ func TestGAMetricsExposeOnlyFrozenLowCardinalityLabels(t *testing.T) {
 	metrics.SetReadinessState(ReadinessReady)
 	metrics.SetLastInventoryResult(InventoryResultComplete)
 	metrics.SetConflictCount(ConflictSharedResticIdentity, 2)
-	metrics.ObserveEnablementReject(RejectAckRequired)
+	metrics.ObserveEnablementReject(RejectInventoryIncomplete)
 	metrics.SetExportRootProbe(true)
 	metrics.SetFeatureGates(true, false)
 

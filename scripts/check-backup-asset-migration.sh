@@ -3,7 +3,8 @@
 #
 # Fast schema contract for paired 000071_backup_asset_ga,
 # 000072_task_run_snapshot_compatibility, 000073_backup_asset_plain_text_content,
-# and 000077_lifecycle_effect_claim_audit_slot files plus their fail-closed
+# 000077_lifecycle_effect_claim_audit_slot, and 000108_backup_asset_automation
+# files plus their fail-closed
 # used-down admission. This checker inspects SQL/triggers and reuses the
 # existing SQLite used-down owners. It does not apply unbounded datasets.
 # Million-row / bomb / restart soaks stay local-only comments in
@@ -26,6 +27,8 @@ PLAIN_TEXT_VERSION=000073
 PLAIN_TEXT_NAME=backup_asset_plain_text_content
 LIFECYCLE_EFFECT_VERSION=000077
 LIFECYCLE_EFFECT_NAME=lifecycle_effect_claim_audit_slot
+AUTOMATION_VERSION=000108
+AUTOMATION_NAME=backup_asset_automation
 
 fail() {
   echo "backup-asset migration check: $*" >&2
@@ -65,6 +68,10 @@ SQLITE_LIFECYCLE_EFFECT_UP="$SQLITE_DIR/${LIFECYCLE_EFFECT_VERSION}_${LIFECYCLE_
 SQLITE_LIFECYCLE_EFFECT_DOWN="$SQLITE_DIR/${LIFECYCLE_EFFECT_VERSION}_${LIFECYCLE_EFFECT_NAME}.down.sql"
 POSTGRES_LIFECYCLE_EFFECT_UP="$POSTGRES_DIR/${LIFECYCLE_EFFECT_VERSION}_${LIFECYCLE_EFFECT_NAME}.up.sql"
 POSTGRES_LIFECYCLE_EFFECT_DOWN="$POSTGRES_DIR/${LIFECYCLE_EFFECT_VERSION}_${LIFECYCLE_EFFECT_NAME}.down.sql"
+SQLITE_AUTOMATION_UP="$SQLITE_DIR/${AUTOMATION_VERSION}_${AUTOMATION_NAME}.up.sql"
+SQLITE_AUTOMATION_DOWN="$SQLITE_DIR/${AUTOMATION_VERSION}_${AUTOMATION_NAME}.down.sql"
+POSTGRES_AUTOMATION_UP="$POSTGRES_DIR/${AUTOMATION_VERSION}_${AUTOMATION_NAME}.up.sql"
+POSTGRES_AUTOMATION_DOWN="$POSTGRES_DIR/${AUTOMATION_VERSION}_${AUTOMATION_NAME}.down.sql"
 
 for path in \
   "$SQLITE_UP" "$SQLITE_DOWN" "$POSTGRES_UP" "$POSTGRES_DOWN" \
@@ -72,7 +79,9 @@ for path in \
   "$SQLITE_PLAIN_TEXT_UP" "$SQLITE_PLAIN_TEXT_DOWN" \
   "$POSTGRES_PLAIN_TEXT_UP" "$POSTGRES_PLAIN_TEXT_DOWN" \
   "$SQLITE_LIFECYCLE_EFFECT_UP" "$SQLITE_LIFECYCLE_EFFECT_DOWN" \
-  "$POSTGRES_LIFECYCLE_EFFECT_UP" "$POSTGRES_LIFECYCLE_EFFECT_DOWN"; do
+  "$POSTGRES_LIFECYCLE_EFFECT_UP" "$POSTGRES_LIFECYCLE_EFFECT_DOWN" \
+  "$SQLITE_AUTOMATION_UP" "$SQLITE_AUTOMATION_DOWN" \
+  "$POSTGRES_AUTOMATION_UP" "$POSTGRES_AUTOMATION_DOWN"; do
   require_file "$path"
 done
 
@@ -219,6 +228,19 @@ require_text "$SQLITE_LIFECYCLE_EFFECT_DOWN" "lifecycle_effect_audit_slots_00007
 require_text "$POSTGRES_LIFECYCLE_EFFECT_DOWN" "000077 downgrade blocked: lifecycle effect claim exists"
 require_text "$POSTGRES_LIFECYCLE_EFFECT_DOWN" "000077 downgrade blocked: lifecycle audit slot exists"
 
+for dir in "$SQLITE_DIR" "$POSTGRES_DIR"; do
+  count=$(find "$dir" -maxdepth 1 -type f -name "${AUTOMATION_VERSION}_*" | wc -l)
+  [[ "$count" -eq 2 ]] || fail "$dir must have exactly two ${AUTOMATION_VERSION}_* files"
+done
+for path in "$SQLITE_AUTOMATION_UP" "$POSTGRES_AUTOMATION_UP"; do
+  require_text "$path" "CREATE TABLE backup_asset_automation"
+  require_text "$path" "CREATE TABLE backup_asset_auto_links"
+  require_text "$path" "backup_asset_automation_downgrade"
+done
+for path in "$SQLITE_AUTOMATION_DOWN" "$POSTGRES_AUTOMATION_DOWN"; do
+  require_text "$path" "COALESCE((SELECT used FROM backup_asset_automation WHERE slot = 1), 1) <> 0"
+done
+
 bash "$ROOT_DIR/scripts/check-migration-version.sh" || fail "backend README migration version is stale"
 if ! command -v go >/dev/null 2>&1; then
   echo "backup-asset migration check: go is required for the used-down owner" >&2
@@ -228,8 +250,8 @@ fi
 (
   cd "$ROOT_DIR/backend"
   go test ./internal/database \
-    -run '^(TestBackupAssetMigration071PairedFiles|TestBackupAssetMigration071UsedDownAdmissionSQLite|TestBackupAssetMigration072PairedFiles|TestBackupAssetMigration072SQLite|TestBackupAssetMigration073PairedFiles|TestBackupAssetMigration073SQLite|TestRunMigrationsClean072Applies073SQLite|TestLifecycleEffectClaimAuditSlotMigrationSQLite(PristineDown|ClaimUsedDown|SlotUsedDown|Constraints|ClaimTransitionRebinding|UpgradeCutover))$' \
+    -run '^(TestBackupAssetAutomationMigrationSQLite|TestBackupAssetMigration071PairedFiles|TestBackupAssetMigration071UsedDownAdmissionSQLite|TestBackupAssetMigration072PairedFiles|TestBackupAssetMigration072SQLite|TestBackupAssetMigration073PairedFiles|TestBackupAssetMigration073SQLite|TestRunMigrationsClean072Applies073SQLite|TestLifecycleEffectClaimAuditSlotMigrationSQLite(PristineDown|ClaimUsedDown|SlotUsedDown|Constraints|ClaimTransitionRebinding|UpgradeCutover))$' \
     -count=1
 ) || fail "paired-file, freshness, or SQLite used-down owner failed"
 echo "backup-asset migration check: PASS"
-echo "backup-asset migration check: paired ${GA_VERSION}_${GA_NAME}, ${COMPAT_VERSION}_${COMPAT_NAME}, ${PLAIN_TEXT_VERSION}_${PLAIN_TEXT_NAME}, and ${LIFECYCLE_EFFECT_VERSION}_${LIFECYCLE_EFFECT_NAME} files exist; used-down admission is fail-closed"
+echo "backup-asset migration check: paired ${GA_VERSION}_${GA_NAME}, ${COMPAT_VERSION}_${COMPAT_NAME}, ${PLAIN_TEXT_VERSION}_${PLAIN_TEXT_NAME}, ${LIFECYCLE_EFFECT_VERSION}_${LIFECYCLE_EFFECT_NAME}, and ${AUTOMATION_VERSION}_${AUTOMATION_NAME} files exist; used-down admission is fail-closed"

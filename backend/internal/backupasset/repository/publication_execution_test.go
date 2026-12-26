@@ -146,8 +146,8 @@ func TestPrepareDisabledAllowsExactPristineLegacyBindingDespiteOtherManagedHisto
 
 func TestPrepareEnabledRequiresExactActiveResticBindingBeforeMutation(t *testing.T) {
 	fixture := newPublicationFixture(t, true, publication.AdmissionManaged)
-	if _, err := fixture.service.Prepare(context.Background(), fixture.run()); !errors.Is(err, backupasset.ErrForbidden) {
-		t.Fatalf("enabled no-binding prepare error=%v, want forbidden", err)
+	if _, err := fixture.service.Prepare(context.Background(), fixture.run()); !errors.Is(err, backupasset.ErrConflict) {
+		t.Fatalf("enabled no-binding prepare error=%v, want conflict for unbound run", err)
 	}
 	if fixture.prober.calls != 0 {
 		t.Fatalf("enabled no-binding reached provider probe %d times", fixture.prober.calls)

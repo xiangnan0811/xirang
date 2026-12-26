@@ -53,7 +53,7 @@ func validatePointLifecycleAdmissionTx(ctx context.Context, tx *gorm.DB, pointID
 }
 
 func (service *Service) ReconcileSource(ctx context.Context, source SourceLifecycle, limit int) (LifecycleResult, error) {
-	if err := service.ensureFeatureEnabled(); err != nil {
+	if err := service.ensureMaintenanceEnabled(ctx); err != nil {
 		return LifecycleResult{}, err
 	}
 	return service.reconcileSource(ctx, source, limit, nil)
@@ -229,7 +229,7 @@ func (service *Service) reconcileSource(
 }
 
 func (service *Service) ReconcileInvalidSources(ctx context.Context, limit int) (int64, error) {
-	if err := service.ensureFeatureEnabled(); err != nil {
+	if err := service.ensureMaintenanceEnabled(ctx); err != nil {
 		return 0, err
 	}
 	if limit <= 0 || limit > 100000 {
@@ -283,7 +283,7 @@ func (service *Service) ReconcileInvalidSources(ctx context.Context, limit int) 
 }
 
 func (service *Service) CleanupExpiredRecent(ctx context.Context, limit int) (int64, error) {
-	if err := service.ensureFeatureEnabled(); err != nil {
+	if err := service.ensureMaintenanceEnabled(ctx); err != nil {
 		return 0, err
 	}
 	if limit <= 0 || limit > 100000 {

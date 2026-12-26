@@ -42,14 +42,14 @@ func TestTransitionFeatureBlockedReadinessDoesNotBecomeManaged(t *testing.T) {
 	}
 }
 
-func TestTransitionFeatureFreshReadyWithoutAckEnables(t *testing.T) {
+func TestTransitionFeatureFreshReadyEnables(t *testing.T) {
 	events := []string{}
 	persisted := false
 	runtime := EnablementRuntime(gaStaticReadiness{snapshot: ga.ReadinessSnapshot{
 		Class:             ga.InstallationFresh,
 		Status:            ga.ReadinessReady,
 		InventoryComplete: true,
-		InventoryDigest:   "fresh-digest",
+		InventoryDigest:   strings.Repeat("a", 64),
 		ExportRootValid:   true,
 		KeyDomainsReady:   true,
 	}}, &runtimeFeatureTransitionerFake{events: &events})
@@ -66,61 +66,20 @@ func TestTransitionFeatureFreshReadyWithoutAckEnables(t *testing.T) {
 	}
 }
 
-func TestTransitionFeatureExistingInstallRequiresCurrentAck(t *testing.T) {
+func TestTransitionFeatureExistingInstallReadyEnables(t *testing.T) {
 	events := []string{}
+	persisted := false
 	runtime := EnablementRuntime(gaStaticReadiness{snapshot: ga.ReadinessSnapshot{
-		Class:             ga.InstallationExisting,
-		Status:            ga.ReadinessReady,
-		InventoryComplete: true,
-		InventoryDigest:   "current-digest",
-		ExportRootValid:   true,
-		KeyDomainsReady:   true,
+		Class: ga.InstallationExisting, Status: ga.ReadinessReady,
+		InventoryComplete: true, InventoryDigest: strings.Repeat("b", 64),
+		ExportRootValid: true, KeyDomainsReady: true,
 	}}, &runtimeFeatureTransitionerFake{events: &events})
 	runtime.contentManager = &runtimeContentManagerFake{events: &events}
-
-	err := runtime.TransitionFeature(context.Background(), true, func() error { return nil })
-	if !errors.Is(err, ga.ErrEnablementAckRequired) {
-		t.Fatalf("error=%v, want ErrEnablementAckRequired", err)
+	if err := runtime.TransitionFeature(context.Background(), true, func() error { persisted = true; return nil }); err != nil {
+		t.Fatalf("existing ready enablement: %v", err)
 	}
-	if stringsContain(events, "admission-transition-true") {
-		t.Fatalf("existing without ack became managed events=%v", events)
-	}
-
-	events = events[:0]
-	acked := EnablementRuntime(gaStaticReadiness{snapshot: ga.ReadinessSnapshot{
-		Class:              ga.InstallationExisting,
-		Status:             ga.ReadinessAcknowledged,
-		InventoryComplete:  true,
-		InventoryDigest:    "current-digest",
-		AcknowledgedDigest: "current-digest",
-		ExportRootValid:    true,
-		KeyDomainsReady:    true,
-	}}, &runtimeFeatureTransitionerFake{events: &events})
-	acked.contentManager = &runtimeContentManagerFake{events: &events}
-	if err := acked.TransitionFeature(context.Background(), true, func() error { return nil }); err != nil {
-		t.Fatalf("acked existing enablement: %v", err)
-	}
-	if !stringsContain(events, "admission-transition-true") {
-		t.Fatalf("acked existing events=%v", events)
-	}
-
-	events = events[:0]
-	staleAcked := EnablementRuntime(gaStaticReadiness{snapshot: ga.ReadinessSnapshot{
-		Class:              ga.InstallationExisting,
-		Status:             ga.ReadinessAcknowledged,
-		InventoryComplete:  true,
-		InventoryDigest:    "current-digest",
-		AcknowledgedDigest: "old-digest",
-		ExportRootValid:    true,
-		KeyDomainsReady:    true,
-	}}, &runtimeFeatureTransitionerFake{events: &events})
-	staleAcked.contentManager = &runtimeContentManagerFake{events: &events}
-	err = staleAcked.TransitionFeature(context.Background(), true, func() error { return nil })
-	if !errors.Is(err, ga.ErrEnablementAckRequired) {
-		t.Fatalf("stale ack error=%v, want ErrEnablementAckRequired", err)
-	}
-	if stringsContain(events, "admission-transition-true") {
-		t.Fatalf("stale ack became managed events=%v", events)
+	if !persisted || !stringsContain(events, "admission-transition-true") {
+		t.Fatalf("existing ready persist=%t events=%v", persisted, events)
 	}
 }
 
@@ -140,12 +99,12 @@ func TestTransitionFeatureDisablementUsesExistingDrain(t *testing.T) {
 	}
 }
 
-func TestFeatureLiveRequestedTrueWithoutAckIsClosed(t *testing.T) {
+func TestFeatureLiveRequestedTrueExistingReadyIsLive(t *testing.T) {
 	runtime := EnablementRuntime(gaStaticReadiness{snapshot: ga.ReadinessSnapshot{
 		Class:             ga.InstallationExisting,
 		Status:            ga.ReadinessReady,
 		InventoryComplete: true,
-		InventoryDigest:   "current-digest",
+		InventoryDigest:   strings.Repeat("b", 64),
 		ExportRootValid:   true,
 		KeyDomainsReady:   true,
 	}}, nil)
@@ -155,8 +114,8 @@ func TestFeatureLiveRequestedTrueWithoutAckIsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FeatureLive: %v", err)
 	}
-	if live {
-		t.Fatal("requested true without ack must not be live")
+	if !live {
+		t.Fatal("requested true with complete existing inventory must be live")
 	}
 	requested, err := runtime.foundation.FeatureEnabled()
 	if err != nil || !requested {
@@ -164,7 +123,7 @@ func TestFeatureLiveRequestedTrueWithoutAckIsClosed(t *testing.T) {
 	}
 }
 
-func TestRequestedSearchConfigEnabledStaysClosedWithoutAck(t *testing.T) {
+func TestRequestedSearchConfigEnabledWhenReady(t *testing.T) {
 	t.Setenv("APP_ENV", "development")
 	db := openRuntimeTestDB(t)
 	settingsService := settings.NewService(db)
@@ -175,7 +134,7 @@ func TestRequestedSearchConfigEnabledStaysClosedWithoutAck(t *testing.T) {
 		Class:             ga.InstallationExisting,
 		Status:            ga.ReadinessReady,
 		InventoryComplete: true,
-		InventoryDigest:   "current-digest",
+		InventoryDigest:   strings.Repeat("b", 64),
 		ExportRootValid:   true,
 		KeyDomainsReady:   true,
 	}}, nil)
@@ -185,15 +144,15 @@ func TestRequestedSearchConfigEnabledStaysClosedWithoutAck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FeatureLive: %v", err)
 	}
-	if live {
-		t.Fatal("requested search config must not open FeatureLive without ack")
+	if !live {
+		t.Fatal("requested search config should open FeatureLive when ready")
 	}
 	searchConfig, overlayConfig, err := runtime.foundation.SearchOverlayConfig()
 	if err != nil {
 		t.Fatalf("SearchOverlayConfig: %v", err)
 	}
 	if !searchConfig.Enabled || !overlayConfig.Enabled {
-		t.Fatalf("requested search/overlay enabled=%t/%t, want true while FeatureLive is false", searchConfig.Enabled, overlayConfig.Enabled)
+		t.Fatalf("requested search/overlay enabled=%t/%t, want true", searchConfig.Enabled, overlayConfig.Enabled)
 	}
 }
 
@@ -249,23 +208,23 @@ func TestComparisonFeatureLiveReadOnlyAndContextBound(t *testing.T) {
 	if err := db.Create(&model.BackupAssetInstallation{ID: "comparison-install", Slot: 1, Class: string(ga.InstallationExisting), Readiness: string(ga.ReadinessReady), InventoryDigest: digest, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Create(&model.BackupAssetInventoryRun{ID: "comparison-run", Digest: digest, Status: ga.InventoryRunComplete, CountsJSON: "{}", CreatedAt: now, UpdatedAt: now}).Error; err != nil {
-		t.Fatal(err)
-	}
-	if live, err := comparisonFeatureLive(context.Background(), db, settingsService, ring); err != nil || live {
-		t.Fatalf("unacknowledged readiness: live=%t err=%v", live, err)
-	}
-	if err := db.Model(&model.BackupAssetInstallation{}).Where("slot = ?", 1).Update("readiness", ga.ReadinessAcknowledged).Error; err != nil {
+	if err := db.Create(&model.BackupAssetInventoryRun{ID: "comparison-run", Digest: digest, Status: ga.InventoryRunComplete, CountsJSON: `{"candidates":0,"conflicts":0,"unsupported":0,"capability_gaps":0}`, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if live, err := comparisonFeatureLive(context.Background(), db, settingsService, ring); err != nil || !live {
-		t.Fatalf("acknowledged readiness: live=%t err=%v", live, err)
+		t.Fatalf("complete existing readiness: live=%t err=%v", live, err)
 	}
 }
 
 func TestStartupRequestedEnablementWithoutReadinessDoesNotBecomeManaged(t *testing.T) {
 	db := openRuntimeTestDB(t)
 	prepareRuntimeIdentityFixture(t, db)
+	if err := db.Exec("CREATE TABLE backup_asset_automation (slot INTEGER PRIMARY KEY, used INTEGER NOT NULL)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO backup_asset_automation (slot, used) VALUES (1, 0)").Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := db.AutoMigrate(
 		&model.Node{}, &model.Task{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{},
 		&model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.RecoveryPointLease{},
@@ -290,6 +249,7 @@ func TestStartupRequestedEnablementWithoutReadinessDoesNotBecomeManaged(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	runtime.enablement = ExistingInstallBlocked()
 	err = runtime.StartupPass(context.Background())
 	if err != nil {
 		t.Fatalf("blocked requested enablement must still boot: %v", err)
@@ -304,6 +264,75 @@ func TestStartupRequestedEnablementWithoutReadinessDoesNotBecomeManaged(t *testi
 	live, liveErr := runtime.FeatureLive()
 	if liveErr != nil || live {
 		t.Fatalf("blocked requested enablement FeatureLive=%t err=%v", live, liveErr)
+	}
+}
+
+func TestStartupRequestedReadyEnablementStampsSuccess(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	db := openRuntimeTestDB(t)
+	prepareRuntimeIdentityFixture(t, db)
+	if err := db.AutoMigrate(
+		&model.Node{}, &model.Task{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{},
+		&model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.RecoveryPointLease{}, &model.RecoveryPointLifecycleTombstone{},
+		&model.BackupAssetManagedHistoryLatch{}, &model.BackupAssetInstallation{}, &model.WrappedDomainKey{},
+		&model.BackupAssetInventoryRun{}, &model.BackupAssetRepositoryConflict{}, &model.BackupCompletion{},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE TABLE backup_asset_automation (slot INTEGER PRIMARY KEY, used INTEGER NOT NULL)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO backup_asset_automation (slot, used) VALUES (1, 0)").Error; err != nil {
+		t.Fatal(err)
+	}
+	settingsService := settings.NewService(db)
+	if err := settingsService.Update("backup_assets.enabled", "true"); err != nil {
+		t.Fatal(err)
+	}
+	transport := &runtimeTransportFake{}
+	runtime, err := New(Dependencies{
+		DB: db, Settings: settingsService, Transport: transport, StreamTransport: transport,
+		StagedPayload: &runtimeStagedPayloadFake{}, Metrics: publication.NoopMetrics{},
+		ContentMetrics: content.NoopMetrics{}, SessionRevocations: &runtimeSessionRevocationsFake{},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := runtime.inventory.DryRun(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.enablement = gaStaticReadiness{snapshot: ga.ReadinessSnapshot{
+		Class: document.Class, Status: ga.ReadinessReady, InventoryComplete: true,
+		InventoryDigest: document.Digest, ExportRootValid: true, KeyDomainsReady: true,
+	}}
+	runtime.contentManager = gaSilentContentManager{}
+	runtime.processingManager = nil
+	runtime.exportManager = nil
+	runtime.recoveryManager = nil
+	runtime.retentionWorker = nil
+	runtime.readiness = &runtimeReadinessRetentionInstaller{}
+	runtime.searchWorker, err = NewSearchWorker(SearchWorkerDependencies{
+		Config:  func() (SearchWorkerConfig, error) { return validAsyncSearchWorkerConfig(true), nil },
+		Backend: newSearchWorkerBackendFake(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.StartupPass(context.Background()); err != nil {
+		t.Fatalf("ready startup: %v", err)
+	}
+	if mode, err := runtime.admission.CurrentMode(); err != nil || mode != publication.AdmissionManaged {
+		t.Fatalf("startup admission mode=%s err=%v", mode, err)
+	}
+	var installation model.BackupAssetInstallation
+	if err := db.Where("slot = ?", 1).First(&installation).Error; err != nil {
+		t.Fatal(err)
+	}
+	if installation.EnablementSucceededAt == nil || !installation.EnablementSucceededAt.Equal(now) {
+		t.Fatalf("startup enablement_succeeded_at=%v, want %s", installation.EnablementSucceededAt, now)
 	}
 }
 
@@ -345,6 +374,9 @@ func TestTransitionFeatureStartsSearchWithoutStartupPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	settingsService := settings.NewService(db)
+	if err := settingsService.Update("backup_assets.enabled", "false"); err != nil {
+		t.Fatal(err)
+	}
 	backend := newSearchWorkerBackendFake()
 	worker, err := NewSearchWorker(SearchWorkerDependencies{
 		Config: func() (SearchWorkerConfig, error) {
@@ -390,6 +422,9 @@ func TestTransitionFeatureSearchFailureDoesNotPersist(t *testing.T) {
 		t.Fatal(err)
 	}
 	settingsService := settings.NewService(db)
+	if err := settingsService.Update("backup_assets.enabled", "false"); err != nil {
+		t.Fatal(err)
+	}
 	backend := newSearchWorkerBackendFake()
 	backend.overlayErr = errors.New("search overlay reconcile failed")
 	worker, err := NewSearchWorker(SearchWorkerDependencies{
@@ -579,7 +614,7 @@ func readyGAEnablement() ga.ReadinessSource {
 		Class:             ga.InstallationFresh,
 		Status:            ga.ReadinessReady,
 		InventoryComplete: true,
-		InventoryDigest:   "test-enablement-digest",
+		InventoryDigest:   strings.Repeat("a", 64),
 		ExportRootValid:   true,
 		KeyDomainsReady:   true,
 	}}
@@ -600,12 +635,12 @@ func TestFeatureLiveObservesRequestedAndLiveGauges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime := EnablementRuntime(ExistingInstallReadyUnacked(), nil).
+	runtime := EnablementRuntime(ExistingInstallBlocked(), nil).
 		WithFoundation(backupasset.NewFoundationService(settingsService))
 	runtime.gaMetrics = metrics
 	live, err := runtime.FeatureLive()
 	if err != nil || live {
-		t.Fatalf("requested existing-unacked must stay closed live=%t err=%v", live, err)
+		t.Fatalf("requested existing installation with incomplete inventory must stay closed live=%t err=%v", live, err)
 	}
 	requested := gaugeValue(t, registry, ga.FeatureRequestedMetric)
 	liveValue := gaugeValue(t, registry, ga.FeatureLiveMetric)

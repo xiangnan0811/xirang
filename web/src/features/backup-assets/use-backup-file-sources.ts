@@ -10,7 +10,7 @@ import {
 } from "react";
 
 import { apiClient } from "@/lib/api/client";
-import { mapBackupAssetsError, type BackupAssetsErrorContext } from "@/lib/api/backup-assets-error";
+import { mapBackupAssetsError } from "@/lib/api/backup-assets-error";
 import { SharedContext } from "@/context/shared-context.shared";
 import type {
   BackupFileSourceNode,
@@ -39,6 +39,8 @@ interface SourceResource<T> {
   items: T[];
   nextCursor: string | null;
   pageError: "retryable" | "permission_denied" | null;
+  /** The server refused because the backup file service is not running. */
+  featureDisabled?: boolean;
 }
 interface LegacyResolutionResource { key: string; status: PointResolutionStatus }
 interface LegacyResolutionRequest {
@@ -224,7 +226,7 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
     apiClient.listBackupFileSourceNodes(token, { limit: 100, signal: abort.signal })
       .then((page) => { if (!abort.signal.aborted) setNodes(resourceFrom(page, nodesKey)); })
       .catch((error: unknown) => {
-        if (!abort.signal.aborted && !isAbort(error)) setNodes(emptyResource(nodesKey, sourceErrorStatus(error, "repositories")));
+        if (!abort.signal.aborted && !isAbort(error)) setNodes(failedResource(nodesKey, error));
       });
     return () => abort.abort();
   }, [nodesKey, token]);
@@ -237,7 +239,7 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
     apiClient.listBackupFileSourceSets(token, route.nodeId, { limit: 100, signal: abort.signal })
       .then((page) => { if (!abort.signal.aborted) setSets(resourceFrom(page, setsKey)); })
       .catch((error: unknown) => {
-        if (!abort.signal.aborted && !isAbort(error)) setSets(emptyResource(setsKey, sourceErrorStatus(error, "repositories")));
+        if (!abort.signal.aborted && !isAbort(error)) setSets(failedResource(setsKey, error));
       });
     return () => abort.abort();
   }, [awaitingHierarchy, route.nodeId, setsKey, token]);
@@ -250,7 +252,7 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
     apiClient.listBackupFileSourceVersions(token, selectedSetId, { limit: 100, signal: abort.signal })
       .then((page) => { if (!abort.signal.aborted) setVersions(resourceFrom(page, versionsKey)); })
       .catch((error: unknown) => {
-        if (!abort.signal.aborted && !isAbort(error)) setVersions(emptyResource(versionsKey, sourceErrorStatus(error, "repositories")));
+        if (!abort.signal.aborted && !isAbort(error)) setVersions(failedResource(versionsKey, error));
       });
     return () => abort.abort();
   }, [selectedSetId, token, versionsKey]);
@@ -490,6 +492,7 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
       activeNodes.pageError === "permission_denied" ||
       activeSets.pageError === "permission_denied" ||
       activeVersions.pageError === "permission_denied",
+    featureDisabled: [activeNodes, activeSets, activeVersions].some((resource) => resource.featureDisabled === true),
     canRetry: !permissionDenied && !loading && sourceStatus === "blocked",
     retry: () => setListGeneration((generation) => generation + 1),
     /** Why the selected set's version list is incomplete, for surfaces that offer their own retry. */
@@ -554,8 +557,12 @@ function isBlocked(status: ResourceStatus): boolean {
   return status === "blocked" || status === "permission_denied" || status === "error";
 }
 
-function sourceErrorStatus(error: unknown, context: BackupAssetsErrorContext): ResourceStatus {
-  return mapBackupAssetsError(error, context).code === "permission_denied" ? "permission_denied" : "error";
+function failedResource<T>(key: string, error: unknown): SourceResource<T> {
+  const { code } = mapBackupAssetsError(error, "repositories");
+  return {
+    ...emptyResource<T>(key, code === "permission_denied" ? "permission_denied" : "error"),
+    featureDisabled: code === "feature_disabled",
+  };
 }
 
 function appendUnique<T>(current: readonly T[], next: readonly T[], identity: (item: T) => string): T[] | null {

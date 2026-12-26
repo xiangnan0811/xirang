@@ -302,7 +302,10 @@ type ExecutionMode string
 
 const (
 	ModeCompatibility ExecutionMode = "compatibility"
-	ModeEvidence      ExecutionMode = "evidence"
+	// ModeResticBootstrap authorizes only initialization of a missing repository
+	// before an untagged first backup, never writing to an existing repository.
+	ModeResticBootstrap ExecutionMode = "restic_bootstrap"
+	ModeEvidence        ExecutionMode = "evidence"
 )
 
 type Run struct {
@@ -339,6 +342,13 @@ type Outcome struct {
 
 type Coordinator interface {
 	Prepare(context.Context, Run) (Execution, error)
+}
+
+// ResticBootstrapExecution binds an untagged bootstrap to its approved grant.
+// ConfirmResticBootstrap revalidates the grant before admitting the write.
+type ResticBootstrapExecution interface {
+	ResticBootstrapIdentity() string
+	ConfirmResticBootstrap(context.Context, string) error
 }
 
 type Execution interface {

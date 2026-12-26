@@ -171,7 +171,7 @@ func TestBackupAssetModelHooksEncryptLocators(t *testing.T) {
 	}
 }
 
-func TestBackupAssetSettingsFoundationServiceIsDisabledByDefault(t *testing.T) {
+func TestBackupAssetSettingsFoundationServiceHonorsExplicitDisable(t *testing.T) {
 	reader := staticSettingsReader{
 		"backup_assets.enabled":                 "false",
 		"backup_assets.lease_duration":          "5m",
@@ -324,7 +324,7 @@ func TestFoundationConfigGettersAcceptCompleteShortDeadlineSettings(t *testing.T
 	}{
 		{
 			name:                   "defaults",
-			wantEnabled:            false,
+			wantEnabled:            true,
 			wantLeaseDuration:      5 * time.Minute,
 			wantLeaseHeartbeat:     time.Minute,
 			wantLeaseDeadline:      168 * time.Hour,

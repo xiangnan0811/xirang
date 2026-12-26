@@ -7,13 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"xirang/backend/internal/alerting"
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/publication"
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
-	"xirang/backend/internal/sshutil"
 	"xirang/backend/internal/task/executor"
-	"xirang/backend/internal/util"
 )
 
 // ManagedRecoveryPointRetentionRequest is the private, exact handoff from the
@@ -51,7 +50,7 @@ func (m *Manager) enforceRetentionForPolicy(policy model.Policy) {
 	log := logger.Module("task")
 
 	var tasks []model.Task
-	if err := m.db.Where("policy_id = ? AND source = ?", policy.ID, "policy").
+	if err := m.db.Where("policy_id = ? AND source = ? AND archived_at IS NULL", policy.ID, "policy").
 		Preload("Node").Preload("Node.SSHKey").Find(&tasks).Error; err != nil {
 		log.Warn().Uint("policy_id", policy.ID).Err(err).Msg("查询策略关联任务失败")
 		return
@@ -93,66 +92,11 @@ func (m *Manager) enforceResticRetention(policy model.Policy, task model.Task) {
 		defer func() { _ = session.Close() }()
 	}
 
-	legacyRetention := m.resticRetentionFunc
-	if legacyRetention == nil {
-		legacyRetention = m.enforceLegacyResticRetention
-	}
-	legacyRetention(ctx, policy, task)
+	// The compatibility admission proves only that managed history is absent;
+	// untagged forget still cannot prove ownership of every repository snapshot.
+	m.pauseLegacyRetention(ctx, task)
 }
 
-func (m *Manager) enforceLegacyResticRetention(ctx context.Context, policy model.Policy, task model.Task) {
-	log := logger.Module("task")
-
-	client, err := executor.DialSSHForNodePurpose(ctx, task.Node, sshutil.PurposeRetention)
-	if err != nil {
-		log.Warn().Uint("task_id", task.ID).Err(err).Msg("restic 保留清理: SSH 连接失败")
-		return
-	}
-	defer client.Close() //nolint:errcheck // close error not actionable on deferred cleanup
-
-	repo := strings.TrimSpace(task.RsyncTarget)
-	if repo == "" {
-		return
-	}
-
-	access := executor.ResolveResticRepositoryAccessOrEmpty(task.ExecutorConfig)
-
-	// 生成唯一的密码临时文件路径，并在远程节点上创建
-	pwFilePath := executor.BuildResticPasswordFilePath()
-	defer func() {
-		if cleanupErr := executor.CleanupResticPasswordFile(task.Node, pwFilePath, sshutil.PurposeRetention); cleanupErr != nil {
-			log.Warn().Uint("task_id", task.ID).Err(cleanupErr).Msg("restic 保留清理: 密码临时文件清理失败（保留业务结果保持原状态）")
-		}
-	}()
-	if err := executor.CreateResticPasswordFile(ctx, client, pwFilePath, access); err != nil {
-		log.Warn().Uint("task_id", task.ID).Err(err).Msg("restic 保留清理: 创建密码临时文件失败")
-		return
-	}
-
-	resticBin := util.GetEnvOrDefault("RESTIC_BINARY", "restic")
-	var keepArgs string
-	if policy.RetentionMode == "gfs" {
-		keepArgs = buildGFSKeepArgs(policy)
-	} else {
-		keepArgs = fmt.Sprintf("--keep-within %dd", policy.RetentionDays)
-	}
-	cmd := buildLegacyResticRetentionCommand(resticBin, pwFilePath, repo, keepArgs)
-
-	output, err := executor.RunSSHCommandOutput(ctx, client, cmd)
-	if err != nil {
-		errMsg := sanitizeTaskLastError(fmt.Sprintf("restic 保留清理失败: %v, 输出: %s", err, output))
-		log.Error().Uint("task_id", task.ID).Str("error", sanitizeTaskRuntimeError(err)).Str("output", sanitizeTaskRuntimeOutput(output)).Msg("restic forget 执行失败")
-		m.logDispatcher.Dispatch(0, nil, "error", errMsg, "")
-		_ = m.alertDispatcher.RaiseRetentionFailure(policy.ID, policy.Name, task.Node.Name, task.NodeID, errMsg)
-	} else {
-		m.logDispatcher.Dispatch(0, nil, "info", fmt.Sprintf("restic 保留清理完成 (保留: %s)", keepArgs), "")
-	}
-}
-
-func buildLegacyResticRetentionCommand(resticBin, passwordFilePath, repository, keepArgs string) string {
-	return fmt.Sprintf("%s forget -r %s %s --prune 2>&1",
-		executor.BuildResticCommandPrefix(resticBin, passwordFilePath), shellEscape(repository), keepArgs)
-}
 func (m *Manager) enforceRcloneRetention(policy model.Policy, task model.Task) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
@@ -175,7 +119,7 @@ func (m *Manager) beginRetentionAuthority(ctx context.Context, policy model.Poli
 		if session != nil {
 			_ = session.Close()
 		}
-		m.blockLegacyRetention(ctx, task.ID)
+		m.pauseLegacyRetention(ctx, task)
 		return nil, false
 	}
 	switch session.Mode() {
@@ -184,12 +128,16 @@ func (m *Manager) beginRetentionAuthority(ctx context.Context, policy model.Poli
 	case publication.LineageExact:
 		defer func() { _ = session.Close() }()
 		if err := m.delegateManagedRetention(ctx, policy, task, session); err != nil {
-			m.blockLegacyRetention(ctx, task.ID)
+			m.pauseLegacyRetention(ctx, task)
+		} else if m.alertDispatcher != nil && len(session.CommittedPoints()) > 0 {
+			if err := m.alertDispatcher.ResolveAlertsByErrorCode(alerting.LegacyRetentionPausedCode(task.ID), "保留清理的精确归属与策略已确认"); err != nil {
+				logger.Module("task").Warn().Uint("task_id", task.ID).Err(err).Msg("无法恢复保留清理告警")
+			}
 		}
 		return nil, false
 	default:
 		_ = session.Close()
-		m.blockLegacyRetention(ctx, task.ID)
+		m.pauseLegacyRetention(ctx, task)
 		return nil, false
 	}
 }
@@ -232,9 +180,18 @@ func (m *Manager) blockLegacyRetention(ctx context.Context, taskID uint) {
 	logger.Module("task").Warn().Uint("task_id", taskID).Msg("保留清理已被安全边界阻止")
 }
 
+func (m *Manager) pauseLegacyRetention(ctx context.Context, task model.Task) {
+	m.blockLegacyRetention(ctx, task.ID)
+	if m.alertDispatcher != nil {
+		if err := m.alertDispatcher.RaiseLegacyRetentionPaused(task); err != nil {
+			logger.Module("task").Warn().Uint("task_id", task.ID).Err(err).Msg("无法记录保留清理暂停告警")
+		}
+	}
+}
+
 func (m *Manager) rejectLegacyMutableRetention(ctx context.Context, task model.Task) {
 	const reason = "旧版可变备份树没有版本年龄证据，已拒绝破坏性保留清理"
-	m.blockLegacyRetention(ctx, task.ID)
+	m.pauseLegacyRetention(ctx, task)
 	if m.logDispatcher != nil {
 		m.logDispatcher.Dispatch(task.ID, nil, "warn", reason, task.Status)
 	}
@@ -244,28 +201,4 @@ func (m *Manager) rejectLegacyMutableRetention(ctx context.Context, task model.T
 // shellEscape delegates to executor.ShellEscape for consistency.
 func shellEscape(s string) string {
 	return executor.ShellEscape(s)
-}
-
-// buildGFSKeepArgs 根据 Policy 的 GFS 保留设置构建 restic forget 参数。
-// GFS 模式下忽略 retention_days，使用 --keep-daily/--keep-weekly/--keep-monthly/--keep-yearly。
-// 若 GFS 模式但所有 keep 字段均为 0，回退到 --keep-within 7d（安全兜底）。
-func buildGFSKeepArgs(policy model.Policy) string {
-	var parts []string
-	if policy.KeepDaily > 0 {
-		parts = append(parts, fmt.Sprintf("--keep-daily %d", policy.KeepDaily))
-	}
-	if policy.KeepWeekly > 0 {
-		parts = append(parts, fmt.Sprintf("--keep-weekly %d", policy.KeepWeekly))
-	}
-	if policy.KeepMonthly > 0 {
-		parts = append(parts, fmt.Sprintf("--keep-monthly %d", policy.KeepMonthly))
-	}
-	if policy.KeepYearly > 0 {
-		parts = append(parts, fmt.Sprintf("--keep-yearly %d", policy.KeepYearly))
-	}
-	if len(parts) == 0 {
-		// GFS mode but no keep values → fallback to keep-within 7d
-		return "--keep-within 7d"
-	}
-	return strings.Join(parts, " ")
 }

@@ -59,6 +59,8 @@ func TestRetentionRepositoryGatePostgresSerializesPreviewAndRetention(t *testing
 			older := newSelectionPoint(testOpaqueID(3106), repositoryID, &taskID, now.Add(-3*time.Hour), 2)
 			middle := newSelectionPoint(testOpaqueID(3107), repositoryID, &taskID, now.Add(-2*time.Hour), 3)
 			newer := newSelectionPoint(testOpaqueID(3108), repositoryID, &taskID, now.Add(-time.Hour), 4)
+			lineage := testRetentionLineage(t, taskID, linkID, now)
+			older.LineageJSON, middle.LineageJSON, newer.LineageJSON = lineage, lineage, lineage
 			if err := db.Create(&[]model.RecoveryPoint{older, middle, newer}).Error; err != nil {
 				t.Fatalf("seed recovery points: %v", err)
 			}

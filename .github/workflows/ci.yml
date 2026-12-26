@@ -534,7 +534,7 @@ jobs:
       - name: Run backup-asset Playwright matrix
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
         env:
-          XIRANG_DEFAULT_BROWSER_CASES: '105'
+          XIRANG_DEFAULT_BROWSER_CASES: '111'
         run: |
           env -u NODE_ENV npm run e2e:evidence -- --config=playwright.config.ts --output=.tmp/agent/e2e-default
           node --input-type=module <<'NODE'
@@ -557,7 +557,19 @@ jobs:
 
       - name: Run real-backend Playwright lifecycle
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
-        run: env -u NODE_ENV npm run e2e:evidence -- --config=playwright.real-backend.config.ts --output=.tmp/agent/e2e-real-backend
+        env:
+          XIRANG_REAL_BROWSER_CASES: '32'
+        run: |
+          env -u NODE_ENV npm run e2e:evidence -- --config=playwright.real-backend.config.ts --output=.tmp/agent/e2e-real-backend
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const { evidence } = JSON.parse(readFileSync('../.tmp/agent/e2e-real-backend/summary.json', 'utf8'));
+          const expected = Number(process.env.XIRANG_REAL_BROWSER_CASES);
+          assert.equal(evidence.collected.total, expected);
+          assert.equal(evidence.selected.total, expected);
+          assert.equal(evidence.first.passed, expected);
+          NODE
 
       - name: Upload browser execution evidence
         if: ${{ always() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata') }}

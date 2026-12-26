@@ -71,6 +71,8 @@ func (service *InventoryService) DryRun(ctx context.Context) (InventoryDocument,
 		return InventoryDocument{}, service.failClosed(ctx, InventoryErrorFailed, err)
 	}
 	if service.store != nil {
+		checkedAt := service.now().UTC()
+		document.CheckedAt = &checkedAt
 		if err := service.store.PersistRun(ctx, document); err != nil {
 			return InventoryDocument{}, err
 		}
@@ -92,7 +94,7 @@ func (service *InventoryService) Latest(ctx context.Context) (InventoryDocument,
 		return InventoryDocument{}, installationResult.Error
 	}
 	var run model.BackupAssetInventoryRun
-	runResult := service.db.WithContext(ctx).Where("status = ?", InventoryRunComplete).
+	runResult := service.db.WithContext(ctx).Where("status = ? AND error_category = ?", InventoryRunComplete, "").
 		Order("created_at DESC, id DESC").Limit(1).Find(&run)
 	if runResult.Error != nil {
 		return InventoryDocument{}, runResult.Error
@@ -105,6 +107,8 @@ func (service *InventoryService) Latest(ctx context.Context) (InventoryDocument,
 		return document, nil
 	}
 	document.Digest = strings.TrimSpace(run.Digest)
+	checkedAt := run.UpdatedAt.UTC()
+	document.CheckedAt = &checkedAt
 	if err := json.Unmarshal([]byte(run.CountsJSON), &document.Counts); err != nil {
 		return InventoryDocument{}, err
 	}
@@ -179,63 +183,6 @@ func (service *InventoryService) RecordEnablementSucceeded(ctx context.Context) 
 			"updated_at":              now,
 		}).Error
 	})
-}
-
-func (service *InventoryService) Acknowledge(ctx context.Context, actorID uint, digest string) error {
-	if service == nil || service.db == nil {
-		return fmt.Errorf("inventory source unavailable")
-	}
-	digest = strings.ToLower(strings.TrimSpace(digest))
-	if actorID == 0 || !validInventoryDigest(digest) {
-		return ErrInvalidInventoryDigest
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	now := service.now().UTC()
-	return service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		installation, ok, err := (&databaseInventory{db: service.db}).loadInstallation(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("%w: installation missing", ErrEnablementBlocked)
-		}
-		if installation.Class == string(InstallationFresh) {
-			return ErrAcknowledgeNotRequired
-		}
-		if strings.TrimSpace(installation.InventoryDigest) != digest {
-			return ErrInventoryDigestMismatch
-		}
-		var run model.BackupAssetInventoryRun
-		runResult := tx.Where("status = ? AND digest = ?", InventoryRunComplete, digest).
-			Order("created_at DESC, id DESC").Limit(1).Find(&run)
-		if runResult.Error != nil {
-			return runResult.Error
-		}
-		if runResult.RowsAffected == 0 {
-			return fmt.Errorf("%w: inventory incomplete", ErrEnablementBlocked)
-		}
-		logger.Module("backup_asset_ga").Info().
-			Uint("actor_id", actorID).
-			Str("class", installation.Class).
-			Int("conflicts", inventoryConflictCount(run.CountsJSON)).
-			Msg("备份资产清单已确认")
-		return tx.Model(&model.BackupAssetInstallation{}).Where("id = ?", installation.ID).Updates(map[string]any{
-			"readiness":    string(ReadinessAcknowledged),
-			"ack_actor_id": actorID,
-			"ack_at":       now,
-			"updated_at":   now,
-		}).Error
-	})
-}
-
-func inventoryConflictCount(countsJSON string) int {
-	var counts InventoryCounts
-	if json.Unmarshal([]byte(countsJSON), &counts) != nil || counts.Conflicts < 0 {
-		return 0
-	}
-	return counts.Conflicts
 }
 
 func validInventoryDigest(value string) bool {
@@ -669,7 +616,7 @@ func ValidateInventoryForEnablement(ctx context.Context, tx *gorm.DB, accepted R
 		return err
 	}
 	if document.Class != accepted.Class || document.Digest != accepted.InventoryDigest {
-		return ErrEnablementAckRequired
+		return ErrEnablementBlocked
 	}
 	return nil
 }
@@ -686,7 +633,12 @@ func (inventory *databaseInventory) PersistRun(ctx context.Context, document Inv
 	if inventory == nil || inventory.db == nil {
 		return fmt.Errorf("inventory database unavailable")
 	}
-	now := inventory.now().UTC()
+	var now time.Time
+	if document.CheckedAt != nil {
+		now = document.CheckedAt.UTC()
+	} else {
+		now = inventory.now().UTC()
+	}
 	return inventory.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		installation, ok, err := inventory.loadInstallation(ctx, tx)
 		if err != nil {
@@ -695,6 +647,18 @@ func (inventory *databaseInventory) PersistRun(ctx context.Context, document Inv
 		class := lockInstallationClass(document.Class, InstallationClass(installation.Class))
 		if class == "" {
 			class = document.Class
+		}
+		// Identical automatic checks can be frequent. Retain the original
+		// observation and conflicts, advancing only the last successful check.
+		if ok && installation.InventoryDigest == document.Digest && installation.Class == string(class) {
+			var latest model.BackupAssetInventoryRun
+			result := tx.Order("created_at DESC, id DESC").Limit(1).Find(&latest)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 1 && latest.Status == InventoryRunComplete && latest.ErrorCategory == "" && latest.Digest == document.Digest && validInventoryCounts(latest.CountsJSON) {
+				return tx.Model(&latest).UpdateColumn("updated_at", now).Error
+			}
 		}
 		if !ok {
 			id, err := backupasset.NewOpaqueID()
@@ -713,11 +677,6 @@ func (inventory *databaseInventory) PersistRun(ctx context.Context, document Inv
 				"class":            string(class),
 				"inventory_digest": document.Digest,
 				"updated_at":       now,
-			}
-			if installation.Readiness == string(ReadinessAcknowledged) && installation.InventoryDigest != document.Digest {
-				updates["readiness"] = string(ReadinessBlocked)
-				updates["ack_actor_id"] = nil
-				updates["ack_at"] = nil
 			}
 			if err := tx.Model(&model.BackupAssetInstallation{}).Where("id = ?", installation.ID).Updates(updates).Error; err != nil {
 				return err

@@ -64,8 +64,12 @@ func (runtime *Runtime) FeatureLive() (bool, error) {
 	if runtime == nil {
 		return false, fmt.Errorf("%w: backup asset runtime unavailable", backupasset.ErrInvalidState)
 	}
+	if !runtime.businessReady() {
+		observeFeatureGates(runtime, false)
+		return false, nil
+	}
 	live, err := featureLive(runtime.foundation, runtime.enablement)
-	if runtime.featureTransitionFenced.Load() || runtime.startupInventoryUnobserved.Load() {
+	if !runtime.businessReady() {
 		live = false
 	}
 	observeFeatureGates(runtime, live && err == nil)
@@ -186,6 +190,15 @@ func (runtime *Runtime) acquireGAGate(ctx context.Context) (func(), error) {
 }
 
 func (runtime *Runtime) RunInventory(ctx context.Context) (ga.AdminReport, error) {
+	if runtime != nil && runtime.automation != nil {
+		if _, err := runtime.admission.CurrentMode(); err == nil {
+			return runtime.reconcileAssets(ctx, true)
+		}
+	}
+	return runtime.refreshInventory(ctx)
+}
+
+func (runtime *Runtime) refreshInventory(ctx context.Context) (ga.AdminReport, error) {
 	if runtime == nil || runtime.inventory == nil || runtime.enablement == nil || runtime.featureTransitionFenced.Load() {
 		return ga.AdminReport{}, fmt.Errorf("%w: backup asset GA runtime unavailable", backupasset.ErrInvalidState)
 	}
@@ -219,7 +232,9 @@ func (runtime *Runtime) RunInventory(ctx context.Context) (ga.AdminReport, error
 	if runtime.startupInventoryUnobserved.Load() {
 		snapshot.Status = ga.ReadinessBlocked
 		snapshot.InventoryComplete = false
-		snapshot.AcknowledgedDigest = ""
+	}
+	if runtime.automation != nil {
+		runtime.automation.unavailable.Store(ga.EvaluateEnablement(snapshot) != nil)
 	}
 	ga.ObserveInventory(runtime.gaMetrics, document, ga.InventoryResultComplete)
 	ga.ObserveReadiness(runtime.gaMetrics, snapshot)
@@ -244,31 +259,12 @@ func (runtime *Runtime) Readiness(ctx context.Context) (ga.AdminReport, error) {
 	if runtime.startupInventoryUnobserved.Load() {
 		snapshot.Status = ga.ReadinessBlocked
 		snapshot.InventoryComplete = false
-		snapshot.AcknowledgedDigest = ""
 	}
 	if document.Digest != "" {
 		ga.ObserveInventory(runtime.gaMetrics, document, ga.InventoryResultComplete)
 	}
 	ga.ObserveReadiness(runtime.gaMetrics, snapshot)
-	return ga.AdminReport{Snapshot: snapshot, Inventory: document}, nil
-}
-
-func (runtime *Runtime) Acknowledge(ctx context.Context, actorID uint, digest string) (ga.AdminReport, error) {
-	if runtime == nil || runtime.inventory == nil || runtime.enablement == nil || runtime.featureTransitionFenced.Load() {
-		return ga.AdminReport{}, fmt.Errorf("%w: backup asset GA runtime unavailable", backupasset.ErrInvalidState)
-	}
-	release, err := runtime.acquireGAGate(ctx)
-	if err != nil {
-		return ga.AdminReport{}, err
-	}
-	defer release()
-	if runtime.startupInventoryUnobserved.Load() {
-		return ga.AdminReport{}, fmt.Errorf("%w: startup inventory observation unavailable", ga.ErrEnablementBlocked)
-	}
-	if err := runtime.inventory.Acknowledge(ctx, actorID, digest); err != nil {
-		return ga.AdminReport{}, err
-	}
-	return runtime.Readiness(ctx)
+	return runtime.describeAssets(ctx, ga.AdminReport{Snapshot: snapshot, Inventory: document})
 }
 
 func EnablementRuntime(readiness ga.ReadinessSource, inner publication.FeatureTransitioner) *Runtime {
@@ -332,14 +328,12 @@ func (source staticReadiness) CurrentReadiness(context.Context) (ga.ReadinessSna
 	return source.snapshot, nil
 }
 
-// ExistingInstallReadyUnacked is an existing install that is inventory-ready
-// but has no Admin ack. FeatureLive stays false even when the setting is on.
-func ExistingInstallReadyUnacked() ga.ReadinessSource {
+// ExistingInstallBlocked describes an installation with an incomplete inventory.
+func ExistingInstallBlocked() ga.ReadinessSource {
 	return staticReadiness{snapshot: ga.ReadinessSnapshot{
 		Class:             ga.InstallationExisting,
-		Status:            ga.ReadinessReady,
-		InventoryComplete: true,
-		InventoryDigest:   "current-digest",
+		Status:            ga.ReadinessBlocked,
+		InventoryComplete: false,
 		ExportRootValid:   true,
 		KeyDomainsReady:   true,
 	}}

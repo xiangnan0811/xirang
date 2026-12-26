@@ -88,6 +88,28 @@ fi
 
 run_checker "$BASE_COMPOSE"
 
+# A newly copied template must leave the setting to the code default, while an
+# operator's existing explicit false must survive Compose rendering.
+mkdir -p "$TMP_DIR/template"
+cp "$BASE_COMPOSE" "$TMP_DIR/template/docker-compose.yml"
+for template in "$ROOT_DIR/.env.deploy" "$ROOT_DIR/backend/.env.example" "$ROOT_DIR/backend/.env.production.example"; do
+  cp "$template" "$TMP_DIR/template/.env"
+  (
+    cd "$TMP_DIR/template"
+    docker compose -f docker-compose.yml config --format json >rendered.json
+  )
+  jq -e '(.services.xirang.environment | has("BACKUP_ASSETS_ENABLED") | not)' \
+    "$TMP_DIR/template/rendered.json" >/dev/null || fail "template sets backup assets intent: $template"
+
+  printf '\nBACKUP_ASSETS_ENABLED=false\n' >>"$TMP_DIR/template/.env"
+  (
+    cd "$TMP_DIR/template"
+    docker compose -f docker-compose.yml config --format json >rendered.json
+  )
+  jq -e '.services.xirang.environment.BACKUP_ASSETS_ENABLED == "false"' \
+    "$TMP_DIR/template/rendered.json" >/dev/null || fail "explicit false was not preserved: $template"
+done
+
 expect_mutation_failure core-image-selector 's#linnea7171/xirang:${IMAGE_TAG:-latest}#example.invalid/xirang:latest#'
 expect_mutation_failure core-port 's/"10761:10761"/"10762:10761"/'
 expect_mutation_failure core-fsetid-drop '/^  xirang:$/,/^  asset-worker-init:$/ {/      - FSETID/d;}'

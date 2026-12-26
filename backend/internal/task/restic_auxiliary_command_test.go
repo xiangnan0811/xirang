@@ -17,11 +17,6 @@ func TestLegacyResticAuxiliaryCommandsInvokeBinaryFirst(t *testing.T) {
 		want    []string
 	}{
 		{
-			name:    "retention",
-			command: buildLegacyResticRetentionCommand("restic-recorder", "/tmp/restic pw", "/repo path", "--keep-within 7d"),
-			want:    []string{"--password-file", "/tmp/restic pw", "forget", "-r", "/repo path", "--keep-within", "7d", "--prune"},
-		},
-		{
 			name:    "integrity",
 			command: buildLegacyResticIntegrityCommand("restic-recorder", "/tmp/restic pw", "/repo path"),
 			want:    []string{"--password-file", "/tmp/restic pw", "check", "-r", "/repo path", "--json"},

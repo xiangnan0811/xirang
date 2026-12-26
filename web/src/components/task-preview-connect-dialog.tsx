@@ -15,7 +15,9 @@ import {
 } from "@/components/ui/dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { backupAssetsRecoveryPointHref } from "@/features/backup-assets/backup-assets-route-state";
+import { BACKUP_ASSETS_STATUS_HREF } from "@/features/backup-assets/backup-assets-status-model";
 import { waitForRecoveryPointCatalogReady } from "@/lib/recovery-point-catalog-readiness";
+import { mapBackupAssetsError } from "@/lib/api/backup-assets-error";
 import { apiClient } from "@/lib/api/client";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
@@ -26,6 +28,11 @@ export interface TaskPreviewConnectDialogProps {
   onOpenChange: (open: boolean) => void;
   task: TaskRecord | null;
   token: string | null;
+  /**
+   * Opened by "View backup files": connect and index at once, then open the files. Without it the dialog waits for
+   * an explicit start, as refreshing an existing link or a hand-off from another dialog requires.
+   */
+  autoStart?: boolean;
   onCloseAutoFocus?: DialogCloseAutoFocus;
   onConnected?: () => void | Promise<void>;
 }
@@ -52,6 +59,8 @@ type SafeNotice =
   | "catalogPartial"
   | "catalogUnavailable"
   | "requestFailed"
+  | "featureDisabled"
+  | "conflict"
   | "singleFileUnsupported";
 
 function RouterNavigateBridge({ target }: { target: string | null }) {
@@ -71,6 +80,7 @@ export function TaskPreviewConnectDialog({
   onOpenChange,
   task,
   token,
+  autoStart = false,
   onCloseAutoFocus,
   onConnected,
 }: TaskPreviewConnectDialogProps) {
@@ -84,6 +94,7 @@ export function TaskPreviewConnectDialog({
       onOpenChange={onOpenChange}
       task={task}
       token={token}
+      autoStart={autoStart}
       onCloseAutoFocus={onCloseAutoFocus}
       onConnected={onConnected}
     />
@@ -95,12 +106,22 @@ function TaskPreviewConnectDialogContent({
   onOpenChange,
   task,
   token,
+  autoStart,
   onCloseAutoFocus,
   onConnected,
 }: TaskPreviewConnectDialogContentProps) {
   const { t } = useTranslation();
   const inRouter = useInRouterContext();
-  const [phase, setPhase] = useState<PreviewPhase>("idle");
+  const eligibility = taskPreviewConnectEligibility(task, true);
+  const canConnect = eligibility.visible && !eligibility.disabled && task.archived !== true;
+  const [startsAtOnce] = useState(autoStart === true && open && Boolean(token) && canConnect);
+  // A linked copy whose list is still being built only needs waiting for; linking again stays an explicit choice.
+  const [indexingPointId] = useState(
+    task.rsyncPublication?.previewBrowseState === "indexing" ? task.rsyncPublication.previewRecoveryPointId ?? null : null,
+  );
+  const [phase, setPhase] = useState<PreviewPhase>(
+    !startsAtOnce ? "idle" : indexingPointId !== null ? "indexing" : "connecting",
+  );
   const [notice, setNotice] = useState<SafeNotice | null>(null);
   const [pointId, setPointId] = useState<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
@@ -115,49 +136,46 @@ function TaskPreviewConnectDialogContent({
   }, []);
 
   const busy = phase === "connecting" || phase === "indexing";
-  const eligibility = taskPreviewConnectEligibility(task, true);
-  const canConnect = eligibility.visible && !eligibility.disabled && task.archived !== true;
 
-  const connect = async () => {
-    if (!open || !token || busy || !canConnect) {
-      return;
-    }
+  const start = async (sessionToken: string, linkedPointId: string | null) => {
     controllerRef.current?.abort();
-    if (document.activeElement === scanRef.current) closeRef.current?.focus({ preventScroll: true });
     const controller = new AbortController();
     controllerRef.current = controller;
-    setPhase("connecting");
+    setPhase(linkedPointId === null ? "connecting" : "indexing");
     setNotice(null);
-    setPointId(null);
+    setPointId(linkedPointId);
     try {
-      const result = await apiClient.connectBackupRepository(
-        token,
-        { taskId: task.id },
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      if (result.status !== "available") {
-        if (result.reason.code === "rsync_single_file_target_unsupported") {
-          setNotice("singleFileUnsupported");
-          setPhase("single_file");
+      let catalogPointId = linkedPointId;
+      if (catalogPointId === null) {
+        const result = await apiClient.connectBackupRepository(
+          sessionToken,
+          { taskId: task.id },
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+        if (result.status !== "available") {
+          if (result.reason.code === "rsync_single_file_target_unsupported") {
+            setNotice("singleFileUnsupported");
+            setPhase("single_file");
+            return;
+          }
+          setNotice("connectBlocked");
+          setPhase("blocked");
           return;
         }
-        setNotice("connectBlocked");
-        setPhase("blocked");
-        return;
+        const mutablePoint = result.value.mutablePoint;
+        if (!mutablePoint) {
+          setNotice("missingPoint");
+          setPhase("failed");
+          return;
+        }
+        catalogPointId = mutablePoint.id;
+        setPointId(catalogPointId);
+        setPhase("indexing");
       }
-      const mutablePoint = result.value.mutablePoint;
-      if (!mutablePoint) {
-        setNotice("missingPoint");
-        setPhase("failed");
-        return;
-      }
-
-      setPointId(mutablePoint.id);
-      setPhase("indexing");
       const readiness = await waitForRecoveryPointCatalogReady({
-        token,
-        recoveryPointId: mutablePoint.id,
+        token: sessionToken,
+        recoveryPointId: catalogPointId,
         signal: controller.signal,
         waitForInitialGeneration: true,
       });
@@ -178,12 +196,29 @@ function TaskPreviewConnectDialogContent({
         return;
       }
       setPhase("timed_out_background");
-    } catch {
+    } catch (error) {
       if (controller.signal.aborted) return;
-      setNotice("requestFailed");
+      const { code } = mapBackupAssetsError(error, "repositories");
+      setNotice(code === "feature_disabled" ? "featureDisabled" : code === "conflict" ? "conflict" : "requestFailed");
       setPhase("failed");
     }
   };
+
+  const connect = () => {
+    if (!open || !token || busy || !canConnect) return;
+    if (document.activeElement === scanRef.current) closeRef.current?.focus({ preventScroll: true });
+    void start(token, null);
+  };
+
+  const startRef = useRef(start);
+  useEffect(() => { startRef.current = start; });
+  useEffect(() => {
+    if (!startsAtOnce || !token) return;
+    // Deferred so an effect that is set up and torn down again, as in StrictMode, sends nothing.
+    const timer = window.setTimeout(() => void startRef.current(token, indexingPointId), 0);
+    return () => window.clearTimeout(timer);
+    // The dialog remounts for every other task, token or opening.
+  }, [indexingPointId, startsAtOnce, token]);
 
   const readyHref = phase === "ready" && pointId ? backupAssetsRecoveryPointHref(task.id, pointId) : null;
 
@@ -208,11 +243,13 @@ function TaskPreviewConnectDialogContent({
         <DialogHeader className="max-h-[30dvh] shrink-0 overflow-y-auto thin-scrollbar pr-10">
           <DialogTitle className="flex min-w-0 items-center gap-2 [overflow-wrap:anywhere]">
             <FolderSearch className="size-5 shrink-0 text-primary" aria-hidden />
-            {t(phase === "single_file" ? "taskPreviewConnect.singleFileTitle" : "taskPreviewConnect.title", { name: task.name || task.policyName })}
+            {t(phase === "single_file"
+              ? "taskPreviewConnect.singleFileTitle"
+              : startsAtOnce ? "taskPreviewConnect.viewTitle" : "taskPreviewConnect.title", { name: task.name || task.policyName })}
           </DialogTitle>
           {phase !== "single_file" ? (
             <DialogDescription className="[overflow-wrap:anywhere]">
-              {t("taskPreviewConnect.description")}
+              {t(startsAtOnce ? "taskPreviewConnect.viewDescription" : "taskPreviewConnect.description")}
             </DialogDescription>
           ) : null}
           <DialogCloseButton aria-label={t("common.close")} />
@@ -236,6 +273,11 @@ function TaskPreviewConnectDialogContent({
               )}
             </div>
           </div>
+          {inRouter && (notice === "featureDisabled" || notice === "conflict") ? (
+            <Link to={BACKUP_ASSETS_STATUS_HREF} className="text-sm font-medium text-primary underline underline-offset-4">
+              {t("backupAssets.service.open")}
+            </Link>
+          ) : null}
         </DialogBody>
         <DialogFooter className="flex-wrap">
           <Button ref={closeRef} type="button" variant="outline" onClick={() => onOpenChange(false)}>
@@ -254,9 +296,9 @@ function TaskPreviewConnectDialogContent({
               )}
             </Button>
           ) : phase === "single_file" ? null : (
-            <Button ref={scanRef} type="button" className="h-auto min-h-9 max-w-full whitespace-normal" onClick={() => void connect()} disabled={busy || !token || !canConnect}>
+            <Button ref={scanRef} type="button" className="h-auto min-h-9 max-w-full whitespace-normal" onClick={connect} disabled={busy || !token || !canConnect}>
               {busy ? <Loader2 className="mr-1.5 size-4 animate-spin" aria-hidden /> : <FolderSearch className="mr-1.5 size-4" aria-hidden />}
-              {busy ? t("taskPreviewConnect.working") : t("taskPreviewConnect.confirm")}
+              {busy ? t("taskPreviewConnect.working") : t(phase === "idle" ? "taskPreviewConnect.confirm" : "common.retry")}
             </Button>
           )}
         </DialogFooter>

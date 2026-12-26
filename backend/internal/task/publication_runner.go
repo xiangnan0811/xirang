@@ -182,7 +182,19 @@ func (m *Manager) executeProviderWithCapture(
 	if commandCtx == nil {
 		return rejectPrecondition(providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: publication execution context unavailable", backupasset.ErrInvalidState), Managed: true})
 	}
-	if session.Mode() == publication.ModeCompatibility {
+	if session.Mode() == publication.ModeCompatibility || session.Mode() == publication.ModeResticBootstrap {
+		if session.Mode() == publication.ModeResticBootstrap && providerKind != "restic" {
+			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: Restic bootstrap requires Restic executor", backupasset.ErrInvalidState), Managed: true})
+		}
+		taskEntity.ResticBootstrapOnly = session.Mode() == publication.ModeResticBootstrap
+		if taskEntity.ResticBootstrapOnly {
+			bootstrap, ok := session.(publication.ResticBootstrapExecution)
+			if !ok {
+				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: Restic bootstrap authorization unavailable", backupasset.ErrInvalidState), Managed: true})
+			}
+			taskEntity.ResticBootstrapIdentity = bootstrap.ResticBootstrapIdentity()
+			taskEntity.ConfirmResticBootstrap = bootstrap.ConfirmResticBootstrap
+		}
 		if export != nil && capture == nil {
 			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: errors.New("数据库备份缺少捕获副本"), Managed: true})
 		}

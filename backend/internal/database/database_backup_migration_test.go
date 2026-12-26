@@ -144,7 +144,7 @@ func testDatabaseBackupMigration(t *testing.T, f migrationFixture) {
 	t.Run("SchemaDrift", func(t *testing.T) {
 		for _, kind := range []string{"index", "guard", "marker"} {
 			t.Run(kind, func(t *testing.T) {
-				m, db := f.openStateAt(t, 107)
+				m, db := f.openStateAt(t, latestMigrationVersion)
 				switch kind {
 				case "index":
 					f.mustExec(t, db, `DROP INDEX idx_database_backup_repairs_old_target`)
@@ -169,7 +169,7 @@ func testDatabaseBackupMigration(t *testing.T, f migrationFixture) {
 				if err := RunMigrations(gormDB, f.engine); !errors.Is(err, ErrMigrationSchemaDrift) {
 					t.Fatalf("startup accepted drift: %v", err)
 				}
-				assertMigrationVersion(t, m, 107)
+				assertMigrationVersion(t, m, latestMigrationVersion)
 			})
 		}
 	})

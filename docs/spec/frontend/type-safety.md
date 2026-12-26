@@ -65,7 +65,7 @@ e2e specs、fixtures、reporters 和 Playwright configs，使用 ES2023、DOM �
 | 目录 current/parent/breadcrumb、分页拼接的原子边界 | [Catalog](../domains/backup-catalog.md) |
 | AST、覆盖率、命中、overlay、保存搜索与证明 | [搜索](../domains/backup-search.md) |
 | safePreviewV1、内容票据及传输配置 | [内容交付](../domains/backup-content-delivery.md) |
-| GA readiness、inventory、ack 的闭合 DTO | [启用条件](../domains/backup-enablement.md) |
+| 备份文件服务的实际状态、任务影响和允许操作（schema 2） | [启用条件](../domains/backup-enablement.md) |
 
 变更后执行[质量回归](quality-guidelines.md)；具体命令和交付门禁见[贡献指南](../../../CONTRIBUTING.md)。
 

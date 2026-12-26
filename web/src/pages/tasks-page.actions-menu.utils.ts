@@ -159,24 +159,41 @@ export function canSetupComposedSources(task: TaskRecord, canManageComposedSetup
   return canManageComposedSetup && needsComposedSetup(task) && !isTaskActivelyRunning(task);
 }
 
-export function hasBrowsableRsyncPreview(task: TaskRecord): boolean {
-  return Boolean(
-    task.rsyncPublication?.previewRecoveryPointId
-    && task.rsyncPublication?.previewBrowseState === "browsable"
-    && !isTaskActivelyRunning(task),
-  );
-}
-
 /**
  * Latest committed managed point of an activated composed task. Browsing it is
  * a read of Backup Assets, independent of the legacy Rsync preview connection,
  * so it is offered only to roles that can open backup data.
  */
-export function composedBrowseRecoveryPointId(task: TaskRecord, canBrowseBackupData: boolean): string | null {
+function composedBrowseRecoveryPointId(task: TaskRecord, canBrowseBackupData: boolean): string | null {
   if (!canBrowseBackupData || task.archived === true || composedSetupPhase(task) !== "activated") return null;
   const summary = task.rsyncPublication;
   if (summary?.previewBrowseState !== "browsable" || !summary.previewRecoveryPointId) return null;
   return summary.previewRecoveryPointId;
+}
+
+/**
+ * How this user reaches the task's backup files: open a listed copy, or link and index it first. Null when neither
+ * applies. The task menu and the execution history share it.
+ */
+export type TaskFilesEntry =
+  | { kind: "open"; recoveryPointId: string; canReconnect: boolean }
+  | { kind: "connect"; disabled: boolean };
+
+export function taskFilesEntry(
+  task: TaskRecord,
+  access: { canConnectTaskPreview: boolean; canBrowseBackupData: boolean },
+): TaskFilesEntry | null {
+  const composedPointId = composedBrowseRecoveryPointId(task, access.canBrowseBackupData);
+  if (composedPointId) return { kind: "open", recoveryPointId: composedPointId, canReconnect: false };
+  if (task.archived === true || task.executorType !== "rsync" || !task.rsyncPublication) return null;
+  const { mode, previewBrowseState, previewRecoveryPointId } = task.rsyncPublication;
+  const connect = taskPreviewConnectEligibility(task, access.canConnectTaskPreview);
+  // A run rewrites the legacy copy in place; a committed version stays readable while the next one is written.
+  const readable = connect.visible ? !connect.disabled : mode !== "legacy_mutable";
+  if (previewRecoveryPointId && previewBrowseState === "browsable" && access.canBrowseBackupData && readable) {
+    return { kind: "open", recoveryPointId: previewRecoveryPointId, canReconnect: connect.visible };
+  }
+  return connect.visible ? { kind: "connect", disabled: connect.disabled } : null;
 }
 
 export function hasTaskOverflowActions(params: {
@@ -195,11 +212,9 @@ export function hasTaskOverflowActions(params: {
     canManageRsyncVersioning,
     canManageRcloneVersioning,
   } = params;
-  const preview = taskPreviewConnectEligibility(task, canConnectTaskPreview);
   return (
     canWriteTasks
-    || preview.visible
-    || composedBrowseRecoveryPointId(task, canBrowseBackupData) !== null
+    || taskFilesEntry(task, { canConnectTaskPreview, canBrowseBackupData }) !== null
     || canManageTaskRsyncVersioning(task, canManageRsyncVersioning)
     || canManageTaskRcloneVersioning(task, canManageRcloneVersioning)
   );

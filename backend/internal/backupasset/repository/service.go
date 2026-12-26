@@ -82,6 +82,12 @@ type Service struct {
 	derivedBackfill         DerivedBackfillQueuer
 	derivedExpectations     DerivedExpectationSource
 	manifestProof           ManagedManifestProofVerifier
+	businessLive            func() (bool, error)
+	connectAdmission        func(context.Context, *gorm.DB) error
+	autoConnectAdmission    func(context.Context, *gorm.DB) error
+	autoConnectWake         func()
+	autoConnectMu           sync.Mutex
+	autoConnectAfter        uint
 
 	importListingMu        sync.Mutex
 	importListingCursors   map[string]string
@@ -198,6 +204,29 @@ func derivedExpectationSource(explicit DerivedExpectationSource, queuer DerivedB
 	}
 	if source, ok := queuer.(DerivedExpectationSource); ok {
 		return source
+	}
+	return nil
+}
+
+// SetBusinessAdmission installs the runtime authorities before the service is
+// exposed. live is for public reads; admitConnect authorizes maintenance under
+// the caller's transaction and the automation lock. Neither callback may call
+// back into repository admission or acquire the settings transition barrier.
+func (service *Service) SetBusinessAdmission(live func() (bool, error), admitConnect func(context.Context, *gorm.DB) error) {
+	service.businessLive = live
+	service.connectAdmission = admitConnect
+}
+
+func (service *Service) ensureBusinessLive(correlationID string) error {
+	if service == nil || service.businessLive == nil {
+		return service.ensureEnabled(correlationID)
+	}
+	live, err := service.businessLive()
+	if err != nil {
+		return err
+	}
+	if !live {
+		return capabilityError(backupasset.CapabilityFeatureDisabled, correlationID)
 	}
 	return nil
 }

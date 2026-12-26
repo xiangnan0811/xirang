@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/ga"
 	backuprepository "xirang/backend/internal/backupasset/repository"
 	"xirang/backend/internal/middleware"
 
@@ -502,6 +503,10 @@ func backupRepositoryVisibilityScope(c *gin.Context) backuprepository.Visibility
 }
 
 func respondBackupRepositoryError(c *gin.Context, err error, correlationID string) {
+	if errors.Is(err, ga.ErrEnablementBlocked) {
+		respondBackupCapabilityError(c, http.StatusServiceUnavailable, backupasset.CapabilityReason{Code: backupasset.CapabilityFeatureDisabled}, correlationID)
+		return
+	}
 	if reason, errorCorrelationID, ok := backuprepository.CapabilityFromError(err); ok {
 		if errorCorrelationID != "" {
 			correlationID = errorCorrelationID

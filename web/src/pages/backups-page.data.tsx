@@ -14,6 +14,9 @@ import {
   updateBackupAssetsRoute,
   type BackupAssetsRouteState,
 } from "@/features/backup-assets/backup-assets-route-state";
+import { BackupAssetsIssueList } from "@/features/backup-assets/backup-assets-issue-list";
+import { BACKUP_ASSETS_STATUS_HREF } from "@/features/backup-assets/backup-assets-status-model";
+import { BackupAssetsStatusNotice } from "@/features/backup-assets/backup-assets-status-panel";
 import { BackupAssetsWorkspace } from "@/features/backup-assets/backup-assets-workspace";
 import { BackupFileSourceCompare } from "@/features/backup-assets/backup-file-source-compare";
 import {
@@ -23,11 +26,13 @@ import {
 import { BackupFileSourceControls } from "@/features/backup-assets/backup-file-source-controls";
 import { UnlinkedDatabaseCopyNotice } from "@/features/backup-assets/unlinked-database-copy-notice";
 import { useBackupFileSources } from "@/features/backup-assets/use-backup-file-sources";
+import { useBackupAssetsStatus, type BackupAssetsStatus } from "@/features/backup-assets/use-backup-assets-status";
 import {
   useBackupAssetsState,
   type BackupAssetsSemanticIssue,
 } from "@/features/backup-assets/use-backup-assets-state";
 import { useAuth } from "@/context/auth-context.hooks";
+import type { BackupGaIssue, BackupGaIssueCode } from "@/lib/api/backup-ga-api";
 import { canAccessBackupData, normalizeAppPathname } from "@/lib/backup-navigation";
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 import { Button } from "@/components/ui/button";
@@ -35,7 +40,14 @@ import { EmptyState } from "@/components/ui/empty-state";
 
 export function BackupsDataPage() {
   const location = useLocation();
-  const { token, role } = useAuth();
+  const { token, role, authTransitioning } = useAuth();
+  const assetsStatus = useBackupAssetsStatus(role === "admin" && !authTransitioning ? token : null);
+  // Everything requested while browsing was off failed; start over once the service reports it works again.
+  const canBrowse = assetsStatus.value?.capabilities.browse ?? null;
+  const [browseGate, setBrowseGate] = useState({ canBrowse, epoch: 0 });
+  if (canBrowse !== null && browseGate.canBrowse !== canBrowse) {
+    setBrowseGate({ canBrowse, epoch: browseGate.epoch + (browseGate.canBrowse === false ? 1 : 0) });
+  }
   if (normalizeAppPathname(location.pathname) !== "/app/backups/data") {
     return null;
   }
@@ -51,7 +63,8 @@ export function BackupsDataPage() {
 
   return (
     <BackupsDataWorkspace
-      key={`${token ?? ""}:${role ?? ""}`}
+      key={`${token ?? ""}:${role ?? ""}:${browseGate.epoch}`}
+      assetsStatus={assetsStatus}
       route={route.state}
       routeHasExplicitLayout={new URLSearchParams(location.search).has("layout")}
     />
@@ -61,7 +74,9 @@ export function BackupsDataPage() {
 function BackupsDataWorkspace({
   route,
   routeHasExplicitLayout,
+  assetsStatus,
 }: {
+  assetsStatus: BackupAssetsStatus;
   route: BackupAssetsRouteState;
   routeHasExplicitLayout: boolean;
 }) {
@@ -122,12 +137,27 @@ function BackupsDataWorkspace({
     !fileSources.paginationPermissionDenied &&
     isOrdinaryBrowseRoute(resolvedRoute);
 
+  const statusExplainsBlock = fileSources.status === "blocked" && fileSources.featureDisabled &&
+    assetsStatus.value?.capabilities.browse === false;
+  const repositoryIssues = resolvedRoute.view === "repositories"
+    ? (assetsStatus.value?.issues ?? []).flatMap((issue): BackupGaIssue[] => !REPOSITORY_ISSUES[issue.code]
+      ? []
+      // This page is where that link would lead.
+      : [issue.action === "repositories" ? { ...issue, action: "none" } : issue])
+    : [];
+
   return (
     <div className="flex min-h-[32rem] flex-col" aria-labelledby="backup-assets-data-title">
       <h2 id="backup-assets-data-title" className="sr-only">
         {t("backups.dataTitle")}
       </h2>
       {role === "admin" || role === "operator" ? <StepUpPrerequisiteNotice className="m-3" /> : null}
+      <BackupAssetsStatusNotice status={assetsStatus} className="m-3" />
+      {repositoryIssues.length > 0 ? (
+        <div className="border-b border-border px-3 py-3">
+          <BackupAssetsIssueList issues={repositoryIssues} label={t("backupAssets.service.issues")} />
+        </div>
+      ) : null}
       {showOnboarding || resolvedRoute.nodeId !== undefined ? (
         <UnlinkedDatabaseCopyNotice token={token} nodeId={resolvedRoute.nodeId} />
       ) : null}
@@ -138,8 +168,9 @@ function BackupsDataWorkspace({
         />
       ) : (
         <>
-          <BackupFileSourceControls
+          {statusExplainsBlock ? null : <BackupFileSourceControls
             status={fileSources.status}
+            unavailableReason={!fileSources.featureDisabled ? undefined : role === "admin" ? "service" : "service_ask_admin"}
             nodes={fileSources.nodes}
             sets={fileSources.sets}
             versions={fileSources.versions}
@@ -180,7 +211,7 @@ function BackupsDataWorkspace({
                 onRetryVersions={fileSources.retryVersions}
               />
             )}
-          />
+          />}
           {sourceWorkspaceUnavailable ? null : (
             <BackupAssetsWorkspace
               controller={controller}
@@ -195,6 +226,15 @@ function BackupsDataWorkspace({
     </div>
   );
 }
+
+/** Problems that concern repository ownership or cleanup, repeated where repositories are managed. */
+const REPOSITORY_ISSUES: Partial<Record<BackupGaIssueCode, true>> = {
+  backup_blocked: true,
+  repository_mismatch: true,
+  legacy_backup_at_risk: true,
+  retention_paused: true,
+  shared_repository: true,
+};
 
 /**
  * Plain Files entry: browse view with no source, repository, point, entry, search,
@@ -245,7 +285,7 @@ function BackupFilesOnboarding({
                 </Link>
               </Button>
               <Button size="sm" variant="outline" className={linkClassName} asChild>
-                <Link to="/app/backups/overview#backup-assets-ga">
+                <Link to={BACKUP_ASSETS_STATUS_HREF}>
                   {t("backupAssets.sources.onboarding.openReadiness")}
                 </Link>
               </Button>

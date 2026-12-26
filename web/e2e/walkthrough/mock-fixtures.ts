@@ -625,12 +625,22 @@ export const securityRiskSummary = {
 };
 
 export const gaReadiness = {
-  schema_version: 1,
+  schema_version: 2,
+  requested: true,
+  source: "default",
+  state: "partial",
+  capabilities: {
+    browse: true, search: true, content: true, publication: true, recovery: true, export: true, retention: false,
+  },
+  optional_disabled: [],
+  issues: [{ code: "retention_paused", task_ids: [], action: "repositories" }],
+  last_checked_at: AT,
+  retrying: false,
+  actions: ["disable", "retry"],
   class: "existing",
   status: "ready",
   inventory_complete: true,
   inventory_digest: "a".repeat(64),
-  acknowledged_digest: "b".repeat(64),
   export_root_valid: true,
   key_domains_ready: true,
   worker_optional: true,

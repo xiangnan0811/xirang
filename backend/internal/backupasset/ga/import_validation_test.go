@@ -46,7 +46,7 @@ func TestImportInventoryValidationUsesTransactionFactsAndRollsBack(t *testing.T)
 			if changed == "none" && err != nil {
 				t.Fatal(err)
 			}
-			if changed != "none" && !errors.Is(err, ErrEnablementAckRequired) {
+			if changed != "none" && !errors.Is(err, ErrEnablementBlocked) {
 				t.Fatalf("validation error=%v", err)
 			}
 			var tasks, latches int64

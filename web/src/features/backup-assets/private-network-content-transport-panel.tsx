@@ -13,11 +13,13 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/confirm-dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
-import { Switch } from "@/components/ui/switch";
 import {
   createBackupContentTransportApi,
   type BackupContentTransportSetting,
 } from "@/lib/api/backup-content-transport-api";
+
+import { ServiceSettingSwitch } from "./service-setting-switch";
+import { useHashFocus } from "./use-hash-focus";
 
 const TARGET_ID = "backup-assets-content-transport";
 
@@ -45,7 +47,7 @@ function PrivateNetworkContentTransportSession({
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState(false);
   const savePendingRef = useRef(false);
-  const headingRef = useRef<HTMLHeadingElement>(null);
+  const headingRef = useHashFocus<HTMLHeadingElement>(TARGET_ID, setting !== null || error);
   const [previousApi, setPreviousApi] = useState(transportApi);
   if (previousApi !== transportApi) {
     setPreviousApi(transportApi);
@@ -64,12 +66,6 @@ function PrivateNetworkContentTransportSession({
       });
     return () => controller.abort();
   }, [token, transportApi]);
-
-  useEffect(() => {
-    if (setting === null || window.location.hash !== `#${TARGET_ID}`) return;
-    const frame = window.requestAnimationFrame(() => headingRef.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
-  }, [setting]);
 
   const save = useCallback(async (enabled: boolean) => {
     if (setting === null || savePendingRef.current) return;
@@ -97,7 +93,7 @@ function PrivateNetworkContentTransportSession({
   };
 
   return (
-    <section id={TARGET_ID} aria-labelledby={`${TARGET_ID}-heading`}>
+    <section id={TARGET_ID} aria-labelledby={`${TARGET_ID}-heading`} className="scroll-mt-20">
       <Card>
         <CardHeader>
           <CardTitle
@@ -119,22 +115,15 @@ function PrivateNetworkContentTransportSession({
           ) : null}
 
           {setting ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border p-3">
-              <div>
-                <p className="text-sm font-medium">{t("backupAssets.transport.switchLabel")}</p>
-                <p className="text-xs text-muted-foreground">
-                  {t("backupAssets.transport.source", {
-                    source: t(`backupAssets.transport.sources.${setting.source}`),
-                  })}
-                </p>
-              </div>
-              <Switch
-                aria-label={t("backupAssets.transport.switchLabel")}
-                checked={setting.enabled}
-                disabled={pending}
-                onCheckedChange={toggle}
-              />
-            </div>
+            <ServiceSettingSwitch
+              label={t("backupAssets.transport.switchLabel")}
+              hint={t("backupAssets.transport.source", {
+                source: t(`backupAssets.transport.sources.${setting.source}`),
+              })}
+              checked={setting.enabled}
+              disabled={pending}
+              onCheckedChange={toggle}
+            />
           ) : null}
 
           {setting?.enabled ? (

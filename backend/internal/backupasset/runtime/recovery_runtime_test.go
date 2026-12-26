@@ -2693,7 +2693,8 @@ func TestRecoveryProductionAuthorityRuntimeStartsMaintenanceWithoutReadyProcessi
 				t.Fatal(err)
 			}
 			settingsService := settings.NewService(db)
-			updates := map[string]string{"backup_assets.recovery.enabled": "true"}
+			seedAutomationState(t, db)
+			updates := map[string]string{"backup_assets.enabled": "false", "backup_assets.recovery.enabled": "true"}
 			if testCase.processingMode != "" {
 				updates["backup_assets.enabled"] = "true"
 			}

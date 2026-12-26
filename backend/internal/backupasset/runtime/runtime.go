@@ -241,6 +241,7 @@ type Runtime struct {
 	managedTaskRetention          task.ManagedRecoveryPointRetention
 	inventory                     *ga.InventoryService
 	enablement                    ga.ReadinessSource
+	automation                    *assetAutomation
 	transitioner                  publication.FeatureTransitioner
 	metrics                       publication.Metrics
 	gaMetrics                     ga.Metrics
@@ -550,11 +551,11 @@ func New(dependencies Dependencies) (*Runtime, error) {
 	enablement := composeGAReadiness(dependencies.DB, dependencies.Settings, keyring)
 	var result *Runtime
 	comparisonFeature := func(ctx context.Context) (bool, error) {
-		if result == nil || result.featureTransitionFenced.Load() || result.startupInventoryUnobserved.Load() {
+		if result == nil || !result.businessReady() {
 			return false, nil
 		}
 		live, err := comparisonFeatureLive(ctx, dependencies.DB, dependencies.Settings, keyring)
-		if result.featureTransitionFenced.Load() || result.startupInventoryUnobserved.Load() {
+		if !result.businessReady() {
 			return false, err
 		}
 		return live, err
@@ -739,6 +740,9 @@ func New(dependencies Dependencies) (*Runtime, error) {
 	overlayService, err := overlay.NewService(overlay.ServiceDependencies{
 		DB: dependencies.DB, Keys: keyring, Assets: overlayAuthorizer, Points: overlayAuthorizer, Now: dependencies.Now,
 		Audit: auditSink, FeatureEnabled: liveFeature,
+		PreparingSearch: func(ctx context.Context) bool {
+			return result != nil && ctx.Err() == nil && ctx.Value(searchPreparationKey{}) == result && !result.featureTransitionFenced.Load()
+		},
 		Config: overlay.Config{
 			SavedSearchQuota: overlayConfig.SavedSearchQuota, FavoriteQuota: overlayConfig.FavoriteQuota,
 			TagDefinitionQuota: overlayConfig.TagDefinitionQuota, TagAssignmentQuota: overlayConfig.TagAssignmentQuota,
@@ -1361,7 +1365,15 @@ func New(dependencies Dependencies) (*Runtime, error) {
 		transitioner:         admission,
 		metrics:              metricsSink,
 		gaMetrics:            gaMetrics,
+		automation:           &assetAutomation{db: dependencies.DB, dispatcher: dependencies.AlertDispatcher},
 	}
+	retentionWorker.SetClaimAdmission(result.allowRetentionClaim)
+	retentionWorker.SetClaimLease(result.acquireClaimLease)
+	publicationService.SetBootstrapRepository(repositoryService)
+	repositoryService.SetBusinessAdmission(result.FeatureLive, result.allowAutoConnect)
+	repositoryService.SetAutoConnectAdmission(result.allowAutoConnect)
+	repositoryService.SetAutoConnectWake(dependencies.Settings.NotifyBackupAssetChange)
+	admission.managedAllowed = result.businessReady
 	return result, nil
 }
 
@@ -2205,6 +2217,10 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 	if runtime == nil || runtime.transitioner == nil || runtime.contentManager == nil {
 		return fmt.Errorf("%w: backup asset feature transition unavailable", backupasset.ErrInvalidState)
 	}
+	if runtime.automation != nil {
+		runtime.automation.changing.Add(1)
+		defer runtime.automation.changing.Add(-1)
+	}
 	if runtime.featureTransitionFenced.Load() {
 		return fmt.Errorf("%w: backup asset feature transition is compensation-fenced", backupasset.ErrInvalidState)
 	}
@@ -2224,8 +2240,31 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 		} else if runtime.rcloneWriterInventoryRequired {
 			return fmt.Errorf("%w: Rclone writer inventory unavailable", backupasset.ErrInvalidState)
 		}
+		if runtime.automation != nil && !runtime.automation.checking() {
+			if _, err := runtime.refreshInventory(ctx); err != nil {
+				return err
+			}
+		}
 		if err := runtime.authorizeEnablement(ctx); err != nil {
 			return err
+		}
+		if runtime.automation != nil && runtime.automation.pendingStartup.Load() {
+			if err := runtime.checkActivation(ctx); err != nil {
+				return err
+			}
+			// Content, export and recovery use the prospective configurations
+			// below. Calling their cold-start getters while the settings gate is
+			// held would wait on our own mutation.
+			if err := runtime.resumePublications(ctx, configs.Publication); err != nil {
+				runtime.automation.pendingPublication.Store(errors.Is(err, errStartupPublicationPending))
+				return err
+			}
+			runtime.automation.pendingPublication.Store(false)
+			if manager := runtime.processingManager; manager != nil && manager.bundledProcessingFingerprint == "" {
+				if err := manager.startupWithConfig(ctx, configs.Prospective.Processing, configs.Prior.Processing); err != nil {
+					return err
+				}
+			}
 		}
 		priorPull := false
 		committedPull := false
@@ -2271,7 +2310,34 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 			if accepted != nil {
 				*accepted = snapshot
 			}
-			return persist()
+			if err := runtime.checkActivation(ctx); err != nil {
+				return err
+			}
+			if err := persist(); err != nil {
+				return err
+			}
+			// Keep the admission barrier closed until all fallible work has
+			// finished. The target mode is not yet visible to CurrentMode.
+			if runtime.keyring != nil && runtime.searchWorker != nil {
+				prepareCtx, revoke := context.WithCancel(context.WithValue(ctx, searchPreparationKey{}, runtime))
+				prepareErr := runtime.startupSearchWithConfig(prepareCtx, configs.Prospective, true)
+				revoke()
+				if prepareErr != nil {
+					return prepareErr
+				}
+				if runtime.searchReady != nil && !runtime.searchReady.Load() {
+					return fmt.Errorf("%w: search did not become ready after enablement", backupasset.ErrInvalidState)
+				}
+			}
+			if err := runtime.recordEnablementSucceeded(ctx); err != nil {
+				runtime.setSearchReady(false)
+				return err
+			}
+			runtime.contentManager.SetReady(true)
+			if runtime.automation != nil {
+				runtime.automation.pendingStartup.Store(false)
+			}
+			return nil
 		})
 		if err != nil {
 			unlockGA()
@@ -2282,30 +2348,10 @@ func (runtime *Runtime) transitionFeatureWithOperationContextAndRestore(
 			disableErr := runtime.contentManager.PrepareDisable(cleanupCtx)
 			return runtime.joinFeatureTransitionFailure(err, restoreErr, disableErr)
 		}
-		if err := runtime.startSearchAfterEnableWithConfig(ctx, configs.Prospective, true); err != nil {
-			unlockGA()
-			runtime.contentManager.SetReady(false)
-			cleanupCtx, cancelCleanup := newFeatureTransitionCleanupContext(ctx)
-			defer cancelCleanup()
-			revertErr := restore(cleanupCtx)
-			disableErr := runtime.contentManager.PrepareDisable(cleanupCtx)
-			return runtime.joinFeatureTransitionFailure(err, revertErr, disableErr)
-		}
-		if err := runtime.recordEnablementSucceeded(ctx); err != nil {
-			unlockGA()
-			runtime.setSearchReady(false)
-			runtime.contentManager.SetReady(false)
-			cleanupCtx, cancelCleanup := newFeatureTransitionCleanupContext(ctx)
-			defer cancelCleanup()
-			revertErr := restore(cleanupCtx)
-			disableErr := runtime.contentManager.PrepareDisable(cleanupCtx)
-			return runtime.joinFeatureTransitionFailure(err, revertErr, disableErr)
-		}
 		if runtime.processingManager != nil {
 			runtime.processingManager.setBundledPull(true)
 		}
 		committedPull = true
-		runtime.contentManager.SetReady(true)
 		if runtime.searchWorker != nil {
 			runtime.searchWorker.TryWake()
 		}
@@ -2408,7 +2454,7 @@ func (runtime *Runtime) authorizeRequestedStartupEnablement(ctx context.Context)
 }
 
 func startupEnablementBlocked(err error) bool {
-	return errors.Is(err, ga.ErrEnablementBlocked) || errors.Is(err, ga.ErrEnablementAckRequired)
+	return errors.Is(err, ga.ErrEnablementBlocked)
 }
 
 func (runtime *Runtime) TransitionBackupAssetSettings(
@@ -2501,6 +2547,11 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 	if runtime == nil || runtime.exportManager == nil || runtime.transitioner == nil || persist == nil {
 		return fmt.Errorf("%w: backup asset settings transition unavailable", backupasset.ErrInvalidState)
 	}
+	if runtime.automation != nil {
+		// Includes post-commit preparation and the entire compensation path.
+		runtime.automation.changing.Add(1)
+		defer runtime.automation.changing.Add(-1)
+	}
 	if runtime.featureTransitionFenced.Load() {
 		return fmt.Errorf("%w: backup asset feature transition is compensation-fenced", backupasset.ErrInvalidState)
 	}
@@ -2559,6 +2610,12 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 		hasPriorAdmissionMode = true
 	}
 	_, changesGlobalEnabled := overlay["backup_assets.enabled"]
+	if changesGlobalEnabled && configs.Prospective.Enabled && runtime.automation != nil && runtime.automation.pendingStartup.Load() {
+		configs.Publication, err = backupasset.PublicationConfigFromValues(effective)
+		if err != nil {
+			return err
+		}
+	}
 	if hasPriorAdmissionMode {
 		configs.Prior.Enabled = priorAdmissionMode == publication.AdmissionManaged
 		if !changesGlobalEnabled {
@@ -2716,6 +2773,9 @@ func (runtime *Runtime) transitionBackupAssetSettingsContextWithRestore(
 		return transitionErr
 	}
 	transitionCommitted = true
+	if changesGlobalEnabled && runtime.automation != nil && !runtime.automation.checking() {
+		runtime.settings.NotifyBackupAssetChange()
+	}
 	return nil
 }
 
@@ -2831,13 +2891,21 @@ func (runtime *Runtime) StartupPass(ctx context.Context) error {
 	if err := runtime.publication.CheckFailedRcloneWriters(ctx); err != nil {
 		return err
 	}
-	if err := runtime.authorizeRequestedStartupEnablement(ctx); err != nil {
+	if runtime.automation != nil {
+		if err := runtime.markAutomationUsed(ctx); err != nil {
+			return err
+		}
+	}
+	if err := runtime.prepareStartup(ctx); err != nil {
 		if !startupEnablementBlocked(err) {
 			return err
 		}
 		logger.Module("backup_asset_ga").Warn().Err(err).Msg("请求启用备份资产但就绪检查未完成，核心服务继续启动")
 		if err := runtime.admission.InitializeDisabled(ctx); err != nil {
 			return err
+		}
+		if runtime.automation != nil {
+			runtime.automation.pendingStartup.Store(true)
 		}
 		if err := runtime.startupRecovery(ctx, false); err != nil {
 			return err
@@ -2859,9 +2927,56 @@ func (runtime *Runtime) StartupPass(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := runtime.completeStartup(ctx, readiness, mode); err != nil {
+		if runtime.automation == nil || !errors.Is(err, errStartupPublicationPending) {
+			return err
+		}
+		// Only unresolved, retryable publication work is recoverable here.
+		// A failed safety check or missing callback still fails startup.
+		runtime.automation.pendingStartup.Store(true)
+		runtime.automation.pendingPublication.Store(true)
+		runtime.contentManager.SetReady(false)
+		if err := runtime.admission.TransitionFeature(ctx, false, func() error {
+			return runtime.startupRecovery(ctx, false)
+		}); err != nil {
+			return err
+		}
+		logger.Module("backup_asset_ga").Warn().Msg("仍有备份发布待核对，核心服务继续启动")
+		return nil
+	}
+	if err := runtime.startupSearch(ctx); err != nil {
+		return err
+	}
+	if err := runtime.startupRecovery(ctx, requested); err != nil {
+		return err
+	}
+	if requested {
+		if err := runtime.recordEnablementSucceeded(ctx); err != nil {
+			return err
+		}
+	}
+	if runtime.retentionWorker != nil {
+		if err := runtime.retentionWorker.StartupPass(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (runtime *Runtime) completeStartup(ctx context.Context, readiness publication.InterruptedRunReadiness, mode publication.AdmissionMode) error {
+	requested := mode == publication.AdmissionManaged
 	if err := runtime.contentManager.Startup(ctx); err != nil {
 		return err
 	}
+	if err := runtime.reconcileStartupPublications(ctx, readiness, mode); err != nil {
+		return err
+	}
+	return runtime.startProcessingAndExport(ctx, requested)
+}
+
+var errStartupPublicationPending = fmt.Errorf("%w: unresolved backup publication", backupasset.ErrConflict)
+
+func (runtime *Runtime) reconcileStartupPublications(ctx context.Context, readiness publication.InterruptedRunReadiness, mode publication.AdmissionMode) error {
 	if err := runtime.worker.StartupPass(ctx); err != nil {
 		return err
 	}
@@ -2873,23 +2988,30 @@ func (runtime *Runtime) StartupPass(ctx context.Context) error {
 		return err
 	}
 	if unresolved {
-		return fmt.Errorf("%w: unresolved backup asset publication", backupasset.ErrConflict)
+		return errStartupPublicationPending
 	}
 	if mode != publication.AdmissionPristineLegacy {
 		if readiness == nil {
 			return fmt.Errorf("%w: managed backup asset runtime requires interrupted TaskRun readiness", backupasset.ErrInvalidState)
 		}
-		unresolved, err := readiness.ReconcileInterruptedRuns(ctx, publicationStartupBatchSize(runtime.foundation))
+		var batch int
+		if pass := publicationResume(ctx); pass != nil {
+			batch = pass.config.ReconcileBatchSize
+		} else {
+			batch = publicationStartupBatchSize(runtime.foundation)
+		}
+		unresolved, err := readiness.ReconcileInterruptedRuns(ctx, batch)
 		if err != nil {
 			return err
 		}
 		if unresolved {
-			return fmt.Errorf("%w: unresolved backup publication TaskRun", backupasset.ErrConflict)
+			return errStartupPublicationPending
 		}
 	}
-	if err := runtime.startupSearch(ctx); err != nil {
-		return err
-	}
+	return nil
+}
+
+func (runtime *Runtime) startProcessingAndExport(ctx context.Context, requested bool) error {
 	if runtime.processingManager != nil {
 		if err := runtime.processingManager.Startup(ctx); err != nil {
 			logger.Module("backup_asset_processing").Warn().Str("stage", "startup").Msg("备份资产处理运行时不可用，核心服务继续启动")
@@ -2908,14 +3030,6 @@ func (runtime *Runtime) StartupPass(ctx context.Context) error {
 	if runtime.exportManager != nil {
 		if err := runtime.exportManager.Startup(ctx); err != nil {
 			logger.Module("backup_asset_export").Warn().Str("stage", "startup").Msg("备份资产导出运行时不可用，核心服务继续启动")
-		}
-	}
-	if err := runtime.startupRecovery(ctx, requested); err != nil {
-		return err
-	}
-	if runtime.retentionWorker != nil {
-		if err := runtime.retentionWorker.StartupPass(ctx); err != nil {
-			return err
 		}
 	}
 	return nil
@@ -3024,6 +3138,8 @@ func (runtime *Runtime) prospectiveFeatureLive(prospectiveEnabled, readinessAuth
 	mode, err := runtime.admission.CurrentMode()
 	return err == nil && mode == publication.AdmissionManaged
 }
+
+type searchPreparationKey struct{}
 
 func (runtime *Runtime) startupSearchWithConfig(
 	ctx context.Context,
@@ -3138,6 +3254,9 @@ func publicationStartupBatchSize(foundation *backupasset.FoundationService) int 
 }
 
 func (runtime *Runtime) StopAccepting() {
+	if runtime != nil && runtime.automation != nil {
+		runtime.automation.stop()
+	}
 	if runtime == nil {
 		return
 	}
@@ -3171,6 +3290,13 @@ func (runtime *Runtime) Run(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var health sync.WaitGroup
+	if runtime.automation != nil {
+		health.Add(1)
+		go func() {
+			defer health.Done()
+			runtime.runAutomation(runCtx)
+		}()
+	}
 	if runtime.recoveryManager != nil {
 		health.Add(1)
 		go func() {
@@ -3245,6 +3371,11 @@ func (runtime *Runtime) Shutdown(ctx context.Context) error {
 	}
 	var shutdownErrors []error
 	runtime.StopAccepting()
+	if runtime.automation != nil {
+		if err := runtime.automation.join(ctx); err != nil {
+			shutdownErrors = append(shutdownErrors, err)
+		}
+	}
 	if runtime.retentionWorker != nil {
 		if err := runtime.retentionWorker.Shutdown(ctx); err != nil {
 			shutdownErrors = append(shutdownErrors, err)

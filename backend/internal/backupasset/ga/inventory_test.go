@@ -284,8 +284,8 @@ func TestInventoryDryRunPersistsClassificationFromDatabase(t *testing.T) {
 		if err := db.Order("created_at, id").Find(&runs).Error; err != nil {
 			t.Fatalf("load inventory runs: %v", err)
 		}
-		if len(runs) != 2 {
-			t.Fatalf("inventory runs=%d, want 2", len(runs))
+		if len(runs) != 1 {
+			t.Fatalf("identical inventory duplicated history: %d runs", len(runs))
 		}
 		for _, run := range runs {
 			if run.Status != InventoryRunComplete || run.Digest != first.Digest || run.ErrorCategory != "" {
@@ -626,11 +626,26 @@ func assertInventoryCountsJSON(t *testing.T, raw string, want InventoryCounts) {
 	}
 }
 
-func TestInventoryConflictCountFromCountsJSON(t *testing.T) {
-	if got := inventoryConflictCount(`{"candidates":4,"conflicts":2,"unsupported":0,"capability_gaps":0}`); got != 2 {
-		t.Fatalf("conflicts=%d, want 2", got)
+func TestInventoryCheckedAtTracksLatestSuccessfulRun(t *testing.T) {
+	db := openInventoryTestDB(t)
+	now := time.Date(2026, 8, 20, 10, 15, 0, 0, time.UTC)
+	service := NewInventoryService(InventoryDependencies{DB: db, Now: func() time.Time { return now }})
+	ctx := context.Background()
+	initial, err := service.Latest(ctx)
+	if err != nil || initial.CheckedAt != nil {
+		t.Fatalf("empty inventory=%+v err=%v", initial, err)
 	}
-	if got := inventoryConflictCount(`not-json`); got != 0 {
-		t.Fatalf("invalid counts=%d, want 0", got)
+	document, err := service.DryRun(ctx)
+	if err != nil || document.CheckedAt == nil || !document.CheckedAt.Equal(now) {
+		t.Fatalf("dry run=%+v err=%v", document, err)
+	}
+	now = now.Add(time.Minute)
+	failed := NewInventoryService(InventoryDependencies{DB: db, Source: failingInventorySource{err: errors.New("inventory failed")}, Now: func() time.Time { return now }})
+	if _, err := failed.DryRun(ctx); err == nil {
+		t.Fatal("expected failed run")
+	}
+	latest, err := service.Latest(ctx)
+	if err != nil || latest.CheckedAt == nil || !latest.CheckedAt.Equal(*document.CheckedAt) {
+		t.Fatalf("latest inventory=%+v err=%v", latest, err)
 	}
 }

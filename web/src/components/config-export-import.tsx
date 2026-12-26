@@ -9,6 +9,7 @@ import { InlineAlert, type InlineAlertTone } from "@/components/ui/inline-alert"
 import { Textarea } from "@/components/ui/textarea";
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 import { useAuth } from "@/context/auth-context.hooks";
+import { BACKUP_ASSETS_STATUS_HREF, backupAssetsTasksHref } from "@/features/backup-assets/backup-assets-status-model";
 import { apiClient } from "@/lib/api/client";
 import { ConfigImportPreviewError } from "@/lib/api/config-import-response";
 import {
@@ -150,8 +151,26 @@ type DisplayImportResult = {
 
 type ImportPresentation =
   | { status: "success" | "warnings" | "rejected"; result: DisplayImportResult }
-  | { status: "failure" }
+  | { status: "failure"; conflict?: ImportConflict }
   | { status: "unknown" };
+
+const IMPORT_CONFLICT_REASONS = ["readiness", "task_impact", "identity"] as const;
+
+/** Why the server refused a whole import with 409; every such import is rolled back completely. */
+type ImportConflict = { reason: (typeof IMPORT_CONFLICT_REASONS)[number] | "generic"; taskIds: number[] };
+
+function importConflict(error: unknown): ImportConflict | undefined {
+  if (!(error instanceof ApiError) || error.status !== 409) return undefined;
+  const { detail } = error;
+  const data = detail !== null && typeof detail === "object" && "data" in detail ? detail.data : null;
+  const fields = data !== null && typeof data === "object" ? data as { reason?: unknown; task_ids?: unknown } : {};
+  return {
+    reason: IMPORT_CONFLICT_REASONS.find((reason) => reason === fields.reason) ?? "generic",
+    taskIds: Array.isArray(fields.task_ids)
+      ? [...new Set(fields.task_ids.filter((id): id is number => Number.isSafeInteger(id) && id > 0))]
+      : [],
+  };
+}
 
 class StaleOperationError extends Error {
   readonly code = "STALE_OPERATION" as const;
@@ -365,6 +384,27 @@ function ConfigImportOutcomePanel({ presentation }: { presentation: ImportPresen
   const { t } = useTranslation();
   if (presentation.status === "failure" || presentation.status === "unknown") {
     const unknown = presentation.status === "unknown";
+    const conflict = presentation.status === "failure" ? presentation.conflict : undefined;
+    if (conflict) {
+      return (
+        <InlineAlert className="mt-3" tone="critical" title={t("configExport.result.conflictTitle")}>
+          <p>{t(`configExport.result.conflict.${conflict.reason}`)}</p>
+          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs font-medium">
+            {conflict.taskIds.length > 0 ? (
+              <Link className="text-primary underline underline-offset-4" to={backupAssetsTasksHref(conflict.taskIds)}>
+                {t("backupAssets.service.openTasks")}
+                {` ${conflict.taskIds.map((id) => `#${id}`).join(" ")}`}
+              </Link>
+            ) : null}
+            {conflict.reason === "identity" ? null : (
+              <Link className="text-primary underline underline-offset-4" to={BACKUP_ASSETS_STATUS_HREF}>
+                {t("backupAssets.service.open")}
+              </Link>
+            )}
+          </div>
+        </InlineAlert>
+      );
+    }
     return (
       <InlineAlert
         className="mt-3"
@@ -957,8 +997,9 @@ function ConfigExportImportSession() {
         return;
       }
       if (isDefiniteImportFailure(error) && current(scope) && !binding.signal.aborted) {
-        setImportPresentation({ status: "failure" });
-        toast.error(t("configExport.result.failureTitle"));
+        const conflict = importConflict(error);
+        setImportPresentation({ status: "failure", conflict });
+        toast.error(t(conflict ? "configExport.result.conflictTitle" : "configExport.result.failureTitle"));
         resetGrantPromptState();
         return;
       }

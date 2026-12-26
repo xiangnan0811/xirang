@@ -440,17 +440,139 @@ test("closed FeatureLive does not open a searchable workspace", async ({ page })
   await seedSession(page);
   await mockClosedFeature(page);
   await page.goto("/app/backups/data");
-  await expect(page.getByText(/文件来源当前不可用|The file source is currently unavailable/)).toBeVisible();
+  await expect(page.getByText(zh.backupAssets.sources.serviceUnavailable)).toBeVisible();
   await expect(page.getByRole("searchbox")).toHaveCount(0);
 });
 
-test("empty admin Files entry leads to the visible Tasks file preview action", async ({ page }) => {
+const transportKey = "backup_assets.content_allow_insecure_private_network";
+const serviceCapabilities = {
+  browse: false, search: false, content: false, publication: false, recovery: false, export: false, retention: false,
+};
+function serviceStatus(overrides: Record<string, unknown>) {
+  return {
+    schema_version: 2, requested: true, source: "default", state: "running",
+    capabilities: Object.fromEntries(Object.keys(serviceCapabilities).map((name) => [name, true])),
+    optional_disabled: [], issues: [], last_checked_at: "2026-12-26T08:00:00Z", retrying: false, actions: ["disable", "retry"],
+    class: "existing", status: "ready", inventory_complete: true, inventory_digest: "a".repeat(64),
+    export_root_valid: true, key_domains_ready: true, worker_optional: true,
+    counts: { candidates: 1, conflicts: 0, unsupported: 0, capability_gaps: 1 }, conflicts: [], ...overrides,
+  };
+}
+
+for (const scenario of [
+  { language: "zh" as const, copy: zh, width: 1280 },
+  { language: "en" as const, copy: en, width: 390 },
+]) {
+  test(`backup file service explains, links and recovers without a confirmation step in ${scenario.language} at ${scenario.width}px`, async ({ page }) => {
+    const service = scenario.copy.backupAssets.service;
+    await page.setViewportSize({ width: scenario.width, height: 844 });
+    await seedSession(page, scenario.language);
+    await mockEmptyFileSources(page, "admin");
+    let requested = true;
+    let refuse = true;
+    const writes: unknown[] = [];
+    let activeRestoreReads = 0;
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/v1/recovery-jobs") activeRestoreReads += 1;
+    });
+    await page.route("**/settings/backup-assets/ga/**", (route) => route.fulfill(envelope(requested
+      ? serviceStatus({
+        state: "partial",
+        capabilities: { ...serviceStatus({}).capabilities, recovery: false, export: false },
+        optional_disabled: ["recovery", "export"],
+        issues: [
+          { code: "unsupported", task_ids: [906], action: "none" },
+          { code: "backup_blocked", task_ids: [905], action: "tasks" },
+        ],
+      })
+      : serviceStatus({ state: "disabled", requested: false, source: "db", capabilities: serviceCapabilities, actions: ["enable"] }))));
+    await page.route("**/api/v1/settings", (route) => {
+      if (route.request().method() !== "PUT") {
+        return route.fulfill(envelope({
+          definitions: [{
+            key: transportKey, env_var: "BACKUP_ASSETS_CONTENT_ALLOW_INSECURE_PRIVATE_NETWORK", code_default: "false",
+            type: "bool", category: "backup_assets",
+          }],
+          values: { [transportKey]: { value: "false", source: "default", updated_at: null } },
+        }));
+      }
+      const body = route.request().postDataJSON() as Record<string, string>;
+      writes.push(body);
+      const enable = body["backup_assets.enabled"] === "true";
+      if (enable && refuse) {
+        refuse = false;
+        return route.fulfill(envelope(null, 409));
+      }
+      requested = enable;
+      return route.fulfill(envelope(null));
+    });
+
+    await page.goto("/app/backups/overview#backup-assets-ga");
+    const panel = page.locator("#backup-assets-ga");
+    await expect(panel).toHaveAttribute("data-state", "partial");
+    await expect(panel.getByText(service.title, { exact: true })).toBeFocused();
+    await expect(panel.locator("[data-issue]").first()).toHaveAttribute("data-issue", "backup_blocked");
+    await expect(page.getByRole("button", { name: /确认清单|Acknowledge/ })).toHaveCount(0);
+    // Features left off are not reported as failing, and nothing asks for restores the server would refuse.
+    await expect(panel.getByText(service.turnedOff, { exact: true })).toBeVisible();
+    await expect(panel.getByText(service.unavailable, { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: scenario.copy.backups.overview.openRecovery })).toBeVisible();
+    expect(activeRestoreReads).toBe(0);
+
+    const settings = page.locator("details").filter({ has: page.locator("#backup-assets-settings") }).first();
+    await expect(settings).not.toHaveAttribute("open", "");
+    await settings.locator("summary").first().press("Enter");
+    const toggle = page.getByRole("switch", { name: service.settings.switchLabel });
+    // The closed inner disclosure must not look open because the outer one is.
+    const details = settings.locator("details");
+    const arrow = details.locator("summary svg");
+    await expect(arrow).toHaveCSS("rotate", "none");
+    await details.locator("summary").press("Enter");
+    await expect(arrow).toHaveCSS("rotate", "90deg");
+    // The drawn track is 22px high; 20px from its centre still belongs to the switch.
+    expect(await toggle.evaluate((element) => {
+      element.scrollIntoView({ block: "center" });
+      const box = element.getBoundingClientRect();
+      return [-20, 20].every((offset) =>
+        document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2 + offset) === element);
+    })).toBe(true);
+    await toggle.focus();
+    await toggle.press("Space");
+    await page.getByRole("alertdialog").getByRole("button", { name: service.settings.disable, exact: true }).click();
+    await expect(panel).toHaveAttribute("data-state", "disabled");
+    await expect(toggle).not.toBeChecked();
+
+    await panel.getByRole("button", { name: service.enable, exact: true }).click();
+    await expect(panel.getByText(service.outcome.setting.conflict)).toBeVisible();
+    await expect(panel).toHaveAttribute("data-state", "disabled");
+    await panel.getByRole("button", { name: service.enable, exact: true }).click();
+    await expect(panel).toHaveAttribute("data-state", "partial");
+    expect(writes).toEqual(["false", "true", "true"].map((value) => ({ "backup_assets.enabled": value })));
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    // A link to the last setting lands on it, both within the page and after a reload.
+    const transportHeading = page.locator("#backup-assets-content-transport").getByRole("heading");
+    await page.evaluate(() => { window.location.hash = "backup-assets-content-transport"; });
+    await expect(transportHeading).toBeFocused();
+    await expect(transportHeading).toBeInViewport();
+    await page.reload();
+    await expect(transportHeading).toBeFocused();
+    await expect(page.getByRole("switch", { name: scenario.copy.backupAssets.transport.switchLabel })).toBeInViewport();
+
+    await panel.getByRole("link", { name: new RegExp(service.openTasks) }).click();
+    await expect(page).toHaveURL(/\/app\/tasks\?taskIds=905$/);
+    await expect(page.getByTestId("task-backup-files-impact").filter({ visible: true })).toContainText(service.taskIssue.backup_blocked);
+  });
+}
+
+test("empty admin Files entry leads to viewing a task's files in one action", async ({ page }) => {
   await seedSession(page);
   await page.addInitScript(() => {
     localStorage.setItem("xirang.tasks.view", JSON.stringify("list"));
   });
   await mockEmptyFileSources(page, "admin");
   let catalogRequests = 0;
+  let connectRequests = 0;
   const mutableCapabilities = { ...fixture.repositories[0].capabilities, diff: false, native_history: false };
   const mutableRepository = {
     ...fixture.repositories[0], provider_kind: "rsync", version_mode: "mutable_head",
@@ -465,6 +587,7 @@ test("empty admin Files entry leads to the visible Tasks file preview action", a
     producing_task_name: "legacy-rsync",
   };
   await page.route("**/backup-repositories/connect", async (route) => {
+    connectRequests += 1;
     expect(route.request().postDataJSON()).toEqual({ task_id: 905 });
     await route.fulfill(envelope({ repository: mutableRepository, mutable_point: mutablePoint }));
   });
@@ -489,10 +612,9 @@ test("empty admin Files entry leads to the visible Tasks file preview action", a
   await expect(heading).toBeVisible();
   const onboarding = heading.locator("xpath=..");
   await expect(onboarding).toContainText("「查看备份文件」");
-  await expect(onboarding).toContainText("「文件预览」");
   await expect(page.getByRole("combobox", { name: "节点", exact: true })).toHaveCount(0);
   await expect(page.getByRole("searchbox")).toHaveCount(0);
-  await expect(onboarding.getByRole("link", { name: "查看备份资产就绪状态" }))
+  await expect(onboarding.getByRole("link", { name: zh.backupAssets.sources.onboarding.openReadiness }))
     .toHaveAttribute("href", "/app/backups/overview#backup-assets-ga");
 
   await onboarding.getByRole("link", { name: "前往任务" }).click();
@@ -503,28 +625,25 @@ test("empty admin Files entry leads to the visible Tasks file preview action", a
   const previewAction = page.getByRole("menuitem", { name: "查看备份文件", exact: true });
   await expect(previewAction).toBeVisible();
   await expect(previewAction).not.toHaveAttribute("aria-disabled", "true");
-  await previewAction.click();
   const dialog = page.getByRole("dialog");
   let observedCatalogRequests = 0;
   const secondCatalogRequest = page.waitForRequest((request) =>
     request.url().includes("/catalog-status") && ++observedCatalogRequests === 2,
   );
   const firstCatalogResponse = page.waitForResponse((response) => response.url().includes("/catalog-status"));
-  const start = dialog.getByRole("button", { name: "开始扫描", exact: true });
-  const close = dialog.getByRole("button", { name: "关闭", exact: true }).last();
-  await start.focus();
-  await start.press("Enter");
-  await expect(close).toBeFocused();
+  // Choosing the files is the whole action: no separate scan step follows.
+  await previewAction.click();
   await firstCatalogResponse;
   await secondCatalogRequest;
   await expect(dialog.getByText("已连接存储，目录扫描正在排队或进行中，可能需要一些时间。可关闭并稍后从任务重新打开。", { exact: true })).toBeVisible();
-  await expect(close).toBeFocused();
+  await expect(dialog.getByRole("button", { name: "开始扫描", exact: true })).toHaveCount(0);
   expect(catalogRequests).toBeGreaterThanOrEqual(1);
   for (const error of ["当前备份暂不可浏览，请稍后重试。", "扫描文件目录失败，请稍后重试。", "文件目录扫描未完整完成，请稍后重试。", "文件目录当前暂不可用，请稍后重试。", "扫描备份目录失败，请稍后重试。"]) {
     await expect(dialog.getByText(error, { exact: true })).toHaveCount(0);
   }
   await expect(page).toHaveURL(new RegExp(`/app/backups/data\\?taskId=905&recoveryPointId=${fixture.ids.onlineRecoveryPoint}`));
   expect(catalogRequests).toBeGreaterThanOrEqual(2);
+  expect(connectRequests).toBe(1);
 });
 
 test("remote Rsync preflight opens a usable mobile preview dialog without connecting", async ({ page }) => {
@@ -612,20 +731,16 @@ test("remote Rsync preflight opens a usable mobile preview dialog without connec
   await singleOpener.click();
   await page.getByRole("menuitem", { name: "View backup files", exact: true }).click();
   const singleDialog = page.getByRole("dialog");
-  const singleStart = singleDialog.getByRole("button", { name: "Start scan", exact: true });
-  const singleClose = singleDialog.getByRole("button", { name: "Close", exact: true }).last();
   const titleBounds = (await singleDialog.getByRole("heading").boundingBox())!;
   const closeBounds = (await singleDialog.getByRole("button", { name: "Close", exact: true }).first().boundingBox())!;
   expect(titleBounds.x + titleBounds.width).toBeLessThanOrEqual(closeBounds.x);
   expect(titleBounds.height).toBeGreaterThan(30);
-  await singleStart.focus();
-  await singleStart.press("Enter");
-  await expect(singleClose).toBeFocused();
   await expect(singleDialog.getByText("This backup contains a single file. This view lists directories, so it cannot browse this backup.", { exact: true })).toBeVisible();
   await expect(singleDialog.getByRole("button", { name: "Close", exact: true })).toHaveCount(2);
   await expect(singleDialog.getByRole("button")).toHaveCount(2);
   await expect(singleDialog.getByRole("button", { name: "Start scan", exact: true })).toHaveCount(0);
   await expect(singleDialog.getByRole("link")).toHaveCount(0);
+  expect(connectionRequests).toBe(1);
   expect(catalogRequests).toBe(0);
   await page.keyboard.press("Escape");
   await expect(singleDialog).toBeHidden();
@@ -646,7 +761,7 @@ test("empty operator Files entry offers only the overview", async ({ page }) => 
   await expect(onboarding.getByRole("link")).toHaveCount(1);
   await expect(onboarding.getByRole("link", { name: "返回概览" })).toHaveAttribute("href", "/app/backups/overview");
   await expect(page.getByRole("link", { name: "前往任务" })).toHaveCount(0);
-  await expect(page.getByRole("link", { name: "查看备份资产就绪状态" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: zh.backupAssets.sources.onboarding.openReadiness })).toHaveCount(0);
   await expect(page.locator('a[href="/app/backups/overview#backup-assets-ga"]')).toHaveCount(0);
 
   const missing = "f".repeat(32);
@@ -1843,14 +1958,14 @@ for (const scenario of [
     firstTrigger: "任务 tooltip-first 更多操作",
     lastTrigger: "任务 tooltip-last 更多操作",
     itemLabel: "查看备份文件",
-    disabledReason: "请等当前任务运行结束后再接入文件预览。",
+    disabledReason: zh.tasks.previewConnectDisabledActive,
   },
   {
     language: "en" as const,
     firstTrigger: "More actions for task tooltip-first",
     lastTrigger: "More actions for task tooltip-last",
     itemLabel: "View backup files",
-    disabledReason: "Wait for the current run to finish to connect file preview.",
+    disabledReason: en.tasks.previewConnectDisabledActive,
   },
 ]) {
   test(`task table keeps first and last disabled preview menu items inside viewport without horizontal overflow in ${scenario.language}`, async ({ page }) => {

@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/ga"
 	"xirang/backend/internal/backupasset/publication"
+	"xirang/backend/internal/backupasset/repository"
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/logger"
 	"xirang/backend/internal/middleware"
@@ -381,6 +383,24 @@ func (h *SettingsHandler) Delete(c *gin.Context) {
 	respondMessage(c, "设置已重置")
 }
 
+func validateBackupAssetAutomation(ctx context.Context, tx *gorm.DB) error {
+	ids, err := repository.ActivationRisk(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if len(ids) > 0 {
+		return ga.ErrEnablementBlocked
+	}
+	return nil
+}
+
+func backupAssetActivationValidator(value string) func(context.Context, *gorm.DB) error {
+	if strings.EqualFold(strings.TrimSpace(value), "true") {
+		return validateBackupAssetAutomation
+	}
+	return nil
+}
+
 func (h *SettingsHandler) persistSettingsMutation(ctx context.Context, values map[string]string) error {
 	if h == nil || h.db == nil || h.svc == nil {
 		return fmt.Errorf("settings handler is unavailable")
@@ -412,7 +432,7 @@ func (h *SettingsHandler) persistSettingsMutation(ctx context.Context, values ma
 	}
 	return h.svc.WithBackupAssetMutation(ctx, func(current map[string]string) error {
 		persist, restore := settingReceiptCallbacks(h.svc, func(persistCtx context.Context) (*settings.SettingOverrideReceipt, error) {
-			return h.svc.UpdateTransitionOverridesContext(persistCtx, current, values)
+			return h.svc.UpdateTransitionOverridesContext(persistCtx, current, values, backupAssetActivationValidator(foundationOverlay["backup_assets.enabled"]))
 		})
 		return transitionBackupAssetSettingsMutationWithRestore(
 			ctx, h.svc, h.transitioner, current, foundationOverlay, persist, restore,
@@ -434,7 +454,11 @@ func (h *SettingsHandler) deleteSettingOverride(ctx context.Context, key string)
 		}
 		override := map[string]string{key: fallback}
 		persist, restore := settingReceiptCallbacks(h.svc, func(persistCtx context.Context) (*settings.SettingOverrideReceipt, error) {
-			return h.svc.DeleteTransitionOverrideContext(persistCtx, current, key)
+			var validate func(context.Context, *gorm.DB) error
+			if key == "backup_assets.enabled" {
+				validate = backupAssetActivationValidator(fallback)
+			}
+			return h.svc.DeleteTransitionOverrideContext(persistCtx, current, key, validate)
 		})
 		return transitionBackupAssetSettingsMutationWithRestore(ctx, h.svc, h.transitioner, current, override, persist, restore)
 	})

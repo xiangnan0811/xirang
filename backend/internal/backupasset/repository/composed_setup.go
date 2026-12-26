@@ -15,7 +15,6 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/internal/authoritylock"
 	"xirang/backend/internal/backupasset/provider"
-	"xirang/backend/internal/backupasset/publication"
 	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/model"
@@ -41,7 +40,7 @@ func (service *Service) ActivateComposedBackup(ctx context.Context, taskID uint,
 	if err != nil || expected <= 0 || strconv.FormatInt(expected, 10) != revision {
 		return fmt.Errorf("%w: invalid Task revision", backupasset.ErrInvalidState)
 	}
-	transitioner, ok := service.admission.(publication.FeatureTransitioner)
+	transitioner, ok := service.admission.(managedDrainer)
 	if !ok || transitioner == nil {
 		return fmt.Errorf("%w: composed setup admission unavailable", backupasset.ErrInvalidState)
 	}
@@ -72,6 +71,9 @@ func (service *Service) ActivateComposedBackup(ctx context.Context, taskID uint,
 		return err
 	}
 	if err := verifyFreshComposedHistory(service.db.WithContext(ctx), taskID); err != nil {
+		return err
+	}
+	if err := guardAutomationRisk(ctx, service.db, taskID); err != nil {
 		return err
 	}
 	root := filepath.Clean(taskEntity.RsyncTarget)
@@ -165,7 +167,7 @@ func (service *Service) ActivateComposedBackup(ctx context.Context, taskID uint,
 	if err != nil {
 		return err
 	}
-	return transitioner.TransitionFeature(ctx, true, func() error {
+	return transitioner.DrainManaged(ctx, func() error {
 		if !evidence.ExpiresAt.After(service.utcNow()) {
 			return fmt.Errorf("%w: composed preflight expired", backupasset.ErrConflict)
 		}
@@ -195,6 +197,9 @@ func (service *Service) ActivateComposedBackup(ctx context.Context, taskID uint,
 			service.beforePreflightCommit()
 		}
 		return service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := lockAndGuardAutomation(ctx, tx, taskID); err != nil {
+				return err
+			}
 			if err := authoritylock.LockRepository(ctx, tx, repositoryID); err != nil {
 				return err
 			}

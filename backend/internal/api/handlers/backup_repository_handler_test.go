@@ -13,6 +13,7 @@ import (
 
 	"xirang/backend/internal/api/docs"
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/ga"
 	backuprepository "xirang/backend/internal/backupasset/repository"
 	"xirang/backend/internal/middleware"
 
@@ -93,6 +94,16 @@ func (service *fakeBackupRepositoryService) RebuildAcceptedImports(_ context.Con
 	service.calls++
 	service.rebuildID, service.rebuildRequest, service.requestContext = id, request, requestContext
 	return service.rebuildResult, service.err
+}
+
+func TestBackupRepositoryConnectClosedDuringPreparation(t *testing.T) {
+	for _, err := range []error{ga.ErrEnablementBlocked, errors.Join(errors.New("private probe detail"), ga.ErrEnablementBlocked)} {
+		service := &fakeBackupRepositoryService{err: err}
+		response := performBackupRepositoryHandlerRequest(t, newBackupRepositoryHandlerTestRouter(service), http.MethodPost, "/backup-repositories/connect", `{"task_id":42}`)
+		if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"code":"feature_disabled"`) || strings.Contains(response.Body.String(), "private probe detail") {
+			t.Fatalf("closed connect: %d %s", response.Code, response.Body.String())
+		}
+	}
 }
 
 func TestBackupRepositoryConnectStrictlyAcceptsOnlyTaskDerivedInput(t *testing.T) {

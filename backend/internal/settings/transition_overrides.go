@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	"xirang/backend/internal/backupasset/authoritylock"
 	"xirang/backend/internal/dbtx"
 
 	"github.com/jackc/pgx/v5"
@@ -62,7 +63,7 @@ func (err *uncertainSettingCommitError) Is(target error) bool {
 // UpdateTransitionOverridesContext persists the supplied registered settings
 // and returns the exact images needed to conditionally compensate the write.
 // The caller owns the Foundation mutation gate.
-func (s *Service) UpdateTransitionOverridesContext(ctx context.Context, current, values map[string]string) (*SettingOverrideReceipt, error) {
+func (s *Service) UpdateTransitionOverridesContext(ctx context.Context, current, values map[string]string, validate func(context.Context, *gorm.DB) error) (*SettingOverrideReceipt, error) {
 	if s == nil || s.db == nil || len(values) == 0 || len(values) > len(registry) {
 		return nil, errors.New("settings transition is unavailable")
 	}
@@ -74,7 +75,7 @@ func (s *Service) UpdateTransitionOverridesContext(ctx context.Context, current,
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	return s.persistTransitionOverrides(ctx, current, keys, func(ctx context.Context, tx *gorm.DB) error {
+	return s.persistTransitionOverrides(ctx, current, keys, validate, func(ctx context.Context, tx *gorm.DB) error {
 		for _, key := range keys {
 			if err := s.UpdateWithTxContext(ctx, tx, key, values[key]); err != nil {
 				return err
@@ -86,16 +87,16 @@ func (s *Service) UpdateTransitionOverridesContext(ctx context.Context, current,
 
 // DeleteTransitionOverrideContext deletes a Foundation override with the same
 // guarded compensation semantics as UpdateTransitionOverridesContext.
-func (s *Service) DeleteTransitionOverrideContext(ctx context.Context, current map[string]string, key string) (*SettingOverrideReceipt, error) {
+func (s *Service) DeleteTransitionOverrideContext(ctx context.Context, current map[string]string, key string, validate func(context.Context, *gorm.DB) error) (*SettingOverrideReceipt, error) {
 	if s == nil || s.db == nil || !IsBackupAssetFoundationSetting(key) {
 		return nil, errors.New("settings transition is unavailable")
 	}
-	return s.persistTransitionOverrides(ctx, current, []string{key}, func(ctx context.Context, tx *gorm.DB) error {
+	return s.persistTransitionOverrides(ctx, current, []string{key}, validate, func(ctx context.Context, tx *gorm.DB) error {
 		return s.DeleteWithTxContext(ctx, tx, key)
 	})
 }
 
-func (s *Service) persistTransitionOverrides(ctx context.Context, current map[string]string, keys []string, persist func(context.Context, *gorm.DB) error) (*SettingOverrideReceipt, error) {
+func (s *Service) persistTransitionOverrides(ctx context.Context, current map[string]string, keys []string, validate, persist func(context.Context, *gorm.DB) error) (*SettingOverrideReceipt, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -107,6 +108,11 @@ func (s *Service) persistTransitionOverrides(ctx context.Context, current map[st
 		}
 		if !maps.Equal(current, actual) {
 			return ErrSettingOverrideConflict
+		}
+		if validate != nil {
+			if err := validate(ctx, tx); err != nil {
+				return err
+			}
 		}
 		receipt.before, err = readTransitionRows(tx, keys)
 		if err != nil {
@@ -238,6 +244,9 @@ func (s *Service) withTransitionTransaction(ctx context.Context, body func(*gorm
 	}
 	completed := false
 	wrapped := func(tx *gorm.DB) error {
+		if err := authoritylock.LockAutomation(ctx, tx); err != nil {
+			return err
+		}
 		var err error
 		if tx.Name() == "sqlite" {
 			err = tx.Exec("UPDATE system_settings SET key = key WHERE 1 = 0").Error

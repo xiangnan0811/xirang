@@ -1,3 +1,4 @@
+import type { BackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import { awaitingBackupAfterRepair } from "@/lib/task-repair-state";
 import type { RclonePublicationState, TaskExecutorType, TaskRecord, TaskStatus } from "@/types/domain";
@@ -6,6 +7,8 @@ export { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 export type TaskStatusFilter = "all" | "attention" | "active" | "paused" | TaskStatus;
 export type TaskSortBy = "attention_recent" | "id_desc" | "next_run_asc" | "name_asc";
 export type TaskPendingAction = "retry" | "cancel" | "delete" | "trigger" | "pause" | "resume" | "skip-next";
+/** `view` links, indexes and opens at once; `reconnect` repeats the link of a task that already has one. */
+export type TaskFilesOpenMode = "view" | "reconnect";
 export type PendingByTaskId = Record<number, TaskPendingAction>;
 
 export type TaskStatsSummary = {
@@ -412,7 +415,9 @@ export type TasksViewProps = {
   onEdit: (task: TaskRecord, opener?: EventTarget | null) => void;
   onViewHistory: (task: TaskRecord, opener?: EventTarget | null) => void;
   canConnectTaskPreview: boolean;
-  onConnectTaskPreview: (task: TaskRecord, opener?: EventTarget | null) => void;
+  onConnectTaskPreview: (task: TaskRecord, opener: EventTarget | null, mode: TaskFilesOpenMode) => void;
+  /** Backup file problems by task, from the page's single status read; empty for other roles. */
+  assetIssues?: BackupAssetsTaskIssues;
   canBrowseBackupData: boolean;
   canManageRsyncVersioning: boolean;
   onManageRsyncVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;

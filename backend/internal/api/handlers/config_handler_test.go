@@ -314,6 +314,7 @@ func TestConfigExportAndImportExcludeRecoveryTargetRootRegistry(t *testing.T) {
 }
 
 func TestConfigImportBlockedBackupAssetsEnabledDoesNotPersist(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	db := openConfigHandlerTestDB(t)
 	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)
@@ -347,7 +348,9 @@ func TestConfigImportBlockedBackupAssetsEnabledDoesNotPersist(t *testing.T) {
 }
 
 func TestConfigImportTransitionsBackupAssetEnableBeforePersistingSettings(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	db := openConfigHandlerTestDB(t)
+	migrateConfigAssetGraphDB(t, db)
 	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)
 	}
@@ -378,7 +381,7 @@ func TestConfigImportTransitionsBackupAssetEnableBeforePersistingSettings(t *tes
 
 func TestConfigImportDynamicExportMutationUsesRuntimeSettingsTransition(t *testing.T) {
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)
 	}
 	svc := settings.NewService(db)
@@ -752,7 +755,7 @@ func TestConfigImportUsesOneProspectiveContentSearchPersistenceBoundary(t *testi
 
 func TestConfigImportSharedIdempotencySettingsUsesRuntimeSettingsTransition(t *testing.T) {
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)
 	}
 	svc := settings.NewService(db)
@@ -780,6 +783,7 @@ func TestConfigImportSharedIdempotencySettingsUsesRuntimeSettingsTransition(t *t
 }
 
 func TestConfigImportFailedBackupAssetTransitionDoesNotPersistSettings(t *testing.T) {
+	t.Setenv("BACKUP_ASSETS_ENABLED", "false")
 	db := openConfigHandlerTestDB(t)
 	if err := db.AutoMigrate(&model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate import settings: %v", err)

@@ -91,6 +91,84 @@ func TestConnectFeatureDisabledTouchesNoDependencies(t *testing.T) {
 	}
 }
 
+func TestManualConnectAdmissionBeforeProbeAndAtCommit(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		denyBefore  bool
+		denyOnProbe bool
+		wantProbes  int
+		wantRows    int64
+	}{
+		{name: "blocked before probe", denyBefore: true},
+		{name: "blocked during probe", denyOnProbe: true, wantProbes: 1},
+		{name: "pending compatible maintenance", wantProbes: 1, wantRows: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := newRepositoryTestDB(t)
+			task := seedTask(t, db, "rsync", t.TempDir(), "")
+			prober := scopedObservationProber(backupasset.ProviderRsync)
+			probe := prober.probe
+			denied := test.denyBefore
+			prober.probe = func(binding provider.AccessBinding) (provider.RepositoryObservation, error) {
+				observation, err := probe(binding)
+				denied = test.denyOnProbe
+				return observation, err
+			}
+			service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, prober)
+			service.SetBusinessAdmission(func() (bool, error) { return false, nil }, func(_ context.Context, tx *gorm.DB) error {
+				if tx == nil {
+					t.Fatal("admission did not receive transaction")
+				}
+				if denied {
+					return backupasset.ErrConflict
+				}
+				return nil
+			})
+			_, err := service.Connect(context.Background(), ConnectRequest{TaskID: task.ID}, RequestContext{})
+			if test.wantRows == 0 && !errors.Is(err, backupasset.ErrConflict) {
+				t.Fatalf("connect error=%v, want conflict", err)
+			}
+			if test.wantRows != 0 && err != nil {
+				t.Fatalf("maintenance connect: %v", err)
+			}
+			if prober.calls != test.wantProbes {
+				t.Fatalf("probe calls=%d want=%d", prober.calls, test.wantProbes)
+			}
+			for modelType := range map[any]struct{}{
+				&model.BackupRepository{}: {}, &model.RepositoryAccessBinding{}: {}, &model.TaskRepositoryLink{}: {}, &model.RecoveryPoint{}: {},
+			} {
+				var count int64
+				if err := db.Model(modelType).Count(&count).Error; err != nil || count != test.wantRows {
+					t.Fatalf("%T count=%d want=%d err=%v", modelType, count, test.wantRows, err)
+				}
+			}
+		})
+	}
+}
+
+func TestAutoConnectUsesOwnAdmissionWhenBusinessIsUnavailable(t *testing.T) {
+	db := autoLinkIntegrationDB(t)
+	task := seedTask(t, db, "rsync", t.TempDir(), "")
+	if err := db.Preload("Node").First(&task, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	run := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: task.NodeID, Status: model.TaskRunStatusSuccess, BackupGenerationState: model.TaskRunGenerationStateVerified, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(task)}
+	if err := db.Create(&run).Error; err != nil {
+		t.Fatal(err)
+	}
+	autoLinkIntegrationGrant(t, db, task.ID, 1)
+	prober := scopedObservationProber(backupasset.ProviderRsync)
+	service, _ := autoLinkIntegrationService(t, db, backupasset.ProviderRsync, prober)
+	service.SetBusinessAdmission(func() (bool, error) { return false, nil }, func(context.Context, *gorm.DB) error { return backupasset.ErrForbidden })
+	if err := service.AutoConnect(context.Background()); err != nil {
+		t.Fatalf("automatic connection: %v", err)
+	}
+	var count int64
+	if err := db.Model(&model.TaskRepositoryLink{}).Where("task_id = ? AND unlinked_at IS NULL", task.ID).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("automatic links=%d err=%v", count, err)
+	}
+}
+
 func TestConnectRejectsArchivedTaskBeforeProviderProbe(t *testing.T) {
 	db := newRepositoryTestDB(t)
 	taskEntity := seedTask(t, db, "rsync", t.TempDir(), "")
@@ -234,6 +312,20 @@ func TestConnectRejectsProviderAndNodeDriftDuringProbeWithoutMutation(t *testing
 	}
 }
 
+// These tests exercise an existing shared repository: the second task becomes
+// eligible only after the first protected link has already been established.
+func connectFirstBeforeFixtureTask(t *testing.T, service *Service, first, second model.Task, requestContext RequestContext) (ConnectResult, error) {
+	t.Helper()
+	if err := service.db.Model(&model.Task{}).Where("id = ?", second.ID).Update("archived_at", time.Now().UTC()).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.Connect(context.Background(), ConnectRequest{TaskID: first.ID}, requestContext)
+	if restoreErr := service.db.Model(&model.Task{}).Where("id = ?", second.ID).Update("archived_at", nil).Error; restoreErr != nil {
+		t.Fatal(restoreErr)
+	}
+	return result, err
+}
+
 func TestConnectResticRetainedReconnectUsesRequestedTaskAfterOwnerArchived(t *testing.T) {
 	db := newRepositoryTestDB(t)
 	firstSecret := "FAKE_RESTIC_PASSWORD_FOR_TEST_ONLY"
@@ -292,7 +384,7 @@ func TestConnectResticRetainedReconnectUsesRequestedTaskAfterOwnerArchived(t *te
 	}}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, prober)
 
-	first, err := service.Connect(context.Background(), ConnectRequest{TaskID: firstTask.ID}, RequestContext{CorrelationID: "connect-restic-first"})
+	first, err := connectFirstBeforeFixtureTask(t, service, firstTask, secondTask, RequestContext{CorrelationID: "connect-restic-first"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,7 +534,7 @@ func TestConnectResticRetainedReconnectIgnoresOwnerAccessDrift(t *testing.T) {
 				return testObservation(backupasset.ProviderRestic, identity), nil
 			}}
 			service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, prober)
-			first, err := service.Connect(context.Background(), ConnectRequest{TaskID: firstTask.ID}, RequestContext{})
+			first, err := connectFirstBeforeFixtureTask(t, service, firstTask, secondTask, RequestContext{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -510,7 +602,7 @@ func TestConnectRetainedProbeOwnerAllowsSSHUsageMetadataAdvance(t *testing.T) {
 		return testObservation(backupasset.ProviderRestic, identity), nil
 	}}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, prober)
-	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: firstTask.ID}, RequestContext{}); err != nil {
+	if _, err := connectFirstBeforeFixtureTask(t, service, firstTask, secondTask, RequestContext{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: secondTask.ID}, RequestContext{}); err != nil {
@@ -566,7 +658,7 @@ func TestConnectRejectsActiveBindingReplacementDuringRetainedProbeWithoutMutatio
 		return testObservation(backupasset.ProviderRestic, identity), nil
 	}}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, prober)
-	first, err := service.Connect(context.Background(), ConnectRequest{TaskID: firstTask.ID}, RequestContext{})
+	first, err := connectFirstBeforeFixtureTask(t, service, firstTask, secondTask, RequestContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -918,7 +1010,7 @@ func TestConnectSharedResticIdentityReusesRepositoryWithoutLineageExpansion(t *t
 	identity := "restic-native:v1:" + strings.Repeat("c", 64)
 	prober := &scriptedProber{observation: testObservation(backupasset.ProviderRestic, identity)}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, prober)
-	first, err := service.Connect(context.Background(), ConnectRequest{TaskID: firstTask.ID}, RequestContext{})
+	first, err := connectFirstBeforeFixtureTask(t, service, firstTask, secondTask, RequestContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -953,7 +1045,7 @@ func TestConnectSharedResticRejectsArchivedRetainedBindingWithoutReplacement(t *
 	secondTask := seedTask(t, db, "restic", "sftp:user@example.invalid:/repo-b", `{"repository_password":"FAKE_RESTIC_PASSWORD_FOR_TEST_ONLY"}`)
 	identity := provider.NativeResticIdentityPrefix + strings.Repeat("8", 64)
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, &scriptedProber{observation: testObservation(backupasset.ProviderRestic, identity)})
-	connected, err := service.Connect(context.Background(), ConnectRequest{TaskID: firstTask.ID}, RequestContext{})
+	connected, err := connectFirstBeforeFixtureTask(t, service, firstTask, secondTask, RequestContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -998,7 +1090,7 @@ func TestConnectSharedResticRejectsProviderDriftedRetainedBinding(t *testing.T) 
 	secondTask := seedTask(t, db, "restic", "sftp:user@example.invalid:/repo-b", `{"repository_password":"FAKE_RESTIC_PASSWORD_FOR_TEST_ONLY"}`)
 	identity := provider.NativeResticIdentityPrefix + strings.Repeat("7", 64)
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, &scriptedProber{observation: testObservation(backupasset.ProviderRestic, identity)})
-	connected, err := service.Connect(context.Background(), ConnectRequest{TaskID: firstTask.ID}, RequestContext{})
+	connected, err := connectFirstBeforeFixtureTask(t, service, firstTask, secondTask, RequestContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1021,7 +1113,7 @@ func TestConnectSharedResticRejectsNodeDriftedRetainedBinding(t *testing.T) {
 	secondTask := seedTask(t, db, "restic", "sftp:user@example.invalid:/repo-b", `{"repository_password":"FAKE_RESTIC_PASSWORD_FOR_TEST_ONLY"}`)
 	identity := provider.NativeResticIdentityPrefix + strings.Repeat("5", 64)
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, &scriptedProber{observation: testObservation(backupasset.ProviderRestic, identity)})
-	connected, err := service.Connect(context.Background(), ConnectRequest{TaskID: firstTask.ID}, RequestContext{})
+	connected, err := connectFirstBeforeFixtureTask(t, service, firstTask, secondTask, RequestContext{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1382,7 +1474,7 @@ func TestConnectResticExistingRepositoryLocksRepositoryBeforeTaskLineage(t *test
 	identity := provider.NativeResticIdentityPrefix + strings.Repeat("a", 64)
 	prober := &scriptedProber{observation: testObservation(backupasset.ProviderRestic, identity)}
 	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRestic, prober)
-	if _, err := service.Connect(context.Background(), ConnectRequest{TaskID: firstTask.ID}, RequestContext{}); err != nil {
+	if _, err := connectFirstBeforeFixtureTask(t, service, firstTask, secondTask, RequestContext{}); err != nil {
 		t.Fatal(err)
 	}
 

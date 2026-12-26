@@ -1,7 +1,9 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render as renderElement, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ReactElement } from "react";
+import { Link, MemoryRouter } from "react-router-dom";
+import { describe, expect, it, vi } from "vitest";
 
 import { runAxe } from "@/test/a11y-helpers";
 
@@ -17,9 +19,11 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-afterEach(() => {
-  window.history.replaceState(null, "", "/");
-});
+const TARGET = "/app/backups/overview#backup-assets-content-transport";
+
+function render(ui: ReactElement, entry = "/app/backups/overview") {
+  return renderElement(<MemoryRouter initialEntries={[entry]}><Link to={TARGET}>Open target</Link>{ui}</MemoryRouter>);
+}
 
 describe("PrivateNetworkContentTransportPanel", () => {
   it("loads an inherited source and keeps the labelled control axe-clean", async () => {
@@ -29,7 +33,7 @@ describe("PrivateNetworkContentTransportPanel", () => {
     expect(screen.getByRole("status")).toHaveTextContent(/Loading|加载/);
     const toggle = await screen.findByRole("switch", { name: /private network HTTP|私有网络 HTTP/i });
     expect(toggle).not.toBeChecked();
-    expect(screen.getByText(/Environment|环境变量/)).toBeInTheDocument();
+    expect(toggle).toHaveAccessibleDescription(/Environment|环境变量/);
     expect(await runAxe(container)).toHaveNoViolations();
   });
 
@@ -82,12 +86,21 @@ describe("PrivateNetworkContentTransportPanel", () => {
   });
 
   it("focuses the stable heading for the approved static hash target", async () => {
-    window.history.replaceState(null, "", "/app/backups/overview#backup-assets-content-transport");
-    const api = { get: vi.fn().mockResolvedValue({ enabled: false, source: "default" }), update: vi.fn() };
-    render(<PrivateNetworkContentTransportPanel token="admin-token" api={api} />);
+    const user = userEvent.setup();
+    const api = { get: vi.fn().mockResolvedValue({ enabled: true, source: "db" }), update: vi.fn().mockResolvedValue(undefined) };
+    render(<PrivateNetworkContentTransportPanel token="admin-token" api={api} />, TARGET);
 
     const heading = await screen.findByRole("heading", { name: /private network HTTP|私有网络 HTTP/i });
     await waitFor(() => expect(heading).toHaveFocus());
     expect(heading.closest("section")).toHaveAttribute("id", "backup-assets-content-transport");
+
+    // Saving must not pull focus back to the heading; following the link again must.
+    const toggle = screen.getByRole("switch");
+    await user.click(toggle);
+    expect(await screen.findByText(/Saved|已保存/)).toBeInTheDocument();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    expect(heading).not.toHaveFocus();
+    await user.click(screen.getByRole("link", { name: "Open target" }));
+    await waitFor(() => expect(heading).toHaveFocus());
   });
 });

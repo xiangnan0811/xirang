@@ -480,7 +480,7 @@ func (service *PolicyService) selectValidatedInLockedRepositoryTx(ctx context.Co
 		if remainingInspected < queryLimit {
 			queryLimit = remainingInspected
 		}
-		pageQuery := query.Session(&gorm.Session{}).Select("id", "point_revision", "capability_revision", "captured_at")
+		pageQuery := query.Session(&gorm.Session{}).Select("id", "point_revision", "capability_revision", "captured_at", "lineage_json")
 		if afterID != "" && afterCapturedAt != nil {
 			pageQuery = pageQuery.Where(
 				"captured_at < ? OR (captured_at = ? AND id < ?)",
@@ -502,9 +502,17 @@ func (service *PolicyService) selectValidatedInLockedRepositoryTx(ctx context.Co
 			}
 			inspected++
 			capturedAt := point.CapturedAt.UTC()
-			kept := state.keep(capturedAt)
 			afterCapturedAt = &capturedAt
 			afterID = point.ID
+			inScope := true
+			if taskID != nil {
+				lineage, lineageErr := backupasset.DecodePublicationLineage(point.LineageJSON)
+				inScope = lineageErr == nil && lineage.TaskID == *taskID && lineage.TaskRepositoryLinkID == policy.ScopeID
+			}
+			kept := true
+			if inScope {
+				kept = state.keep(capturedAt)
+			}
 			if !kept {
 				selected = append(selected, SelectedPoint{
 					RecoveryPointID: point.ID, PointRevision: point.PointRevision,

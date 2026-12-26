@@ -469,7 +469,7 @@ func TestActivateRsyncVersioningImportedBaselinePublishesFullCopyAndCommitsMigra
 		t.Fatal(err)
 	}
 	admission := &rsyncVersioningManagedAdmission{publicationAdmission: &publicationAdmission{
-		mode: publication.AdmissionPristineLegacy, generation: 1,
+		mode: publication.AdmissionManaged, generation: 1,
 	}}
 	lease, err := backupasset.NewLeaseService(db, func() time.Time { return now }, backupasset.LeaseConfig{
 		Duration: 5 * time.Minute, Heartbeat: time.Minute, AbsoluteDeadline: 168 * time.Hour,
@@ -812,6 +812,11 @@ func (admission *rsyncVersioningManagedAdmission) TransitionFeature(_ context.Co
 	return nil
 }
 
+func (admission *rsyncVersioningManagedAdmission) DrainManaged(_ context.Context, persist func() error) error {
+	admission.calls++
+	return persist()
+}
+
 func (*rsyncVersioningManagedAdmission) PrepareApplicationDowngrade(context.Context, func() error) error {
 	return errors.New("test admission does not prepare application downgrade")
 }
@@ -827,6 +832,17 @@ func (*rsyncVersioningTransitioner) Acquire(context.Context, publication.ResticO
 func (transitioner *rsyncVersioningTransitioner) TransitionFeature(_ context.Context, enabled bool, persist func() error) error {
 	transitioner.calls++
 	transitioner.enabled = enabled
+	if transitioner.beforePersist != nil {
+		if err := transitioner.beforePersist(); err != nil {
+			return err
+		}
+	}
+	return persist()
+}
+
+func (transitioner *rsyncVersioningTransitioner) DrainManaged(_ context.Context, persist func() error) error {
+	transitioner.calls++
+	transitioner.enabled = true
 	if transitioner.beforePersist != nil {
 		if err := transitioner.beforePersist(); err != nil {
 			return err
@@ -1941,6 +1957,12 @@ func TestRsyncVersioningSummaryRemoteLegacyAndPreviewReadiness(t *testing.T) {
 	if missingNodeSummary.LocalVersioningSupported || missingNodeSummary.RemoteVersioningSupported || missingNodeSummary.Mode != backupasset.PublicationLegacyMutable ||
 		missingNodeSummary.State != backupasset.RsyncVersioningLegacy {
 		t.Fatalf("missing node summary=%+v", missingNodeSummary)
+	}
+
+	// The unlinked fixture has finished its summary checks; it cannot safely
+	// remain eligible when the following task creates protected history.
+	if err := db.Model(&model.Task{}).Where("id = ?", localTask.ID).Update("archived_at", now).Error; err != nil {
+		t.Fatal(err)
 	}
 
 	// 4. Versioned task picks latest committed point (ignoring newer preparing point) and tracks catalog readiness.

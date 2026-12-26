@@ -2,6 +2,8 @@ import React, { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
+import { TaskBackupFilesImpact } from "@/features/backup-assets/task-backup-files-impact";
+import type { BackupGaIssueCode } from "@/lib/api/backup-ga-api";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
 import {
@@ -38,6 +40,7 @@ type TaskCardProps = {
   canManageRcloneVersioning: boolean;
   canManageComposedSetup?: boolean;
   databaseRepair?: DatabaseRepairLookup;
+  assetIssues?: readonly BackupGaIssueCode[];
   canManageDatabaseRepair?: boolean;
   onOpenDatabaseRepair?: TasksViewProps["onOpenDatabaseRepair"];
   toggleTaskSelection: (id: number, checked: boolean) => void;
@@ -71,6 +74,7 @@ const TaskCard = React.memo(function TaskCard({
   canManageRcloneVersioning,
   canManageComposedSetup,
   databaseRepair,
+  assetIssues,
   canManageDatabaseRepair,
   onOpenDatabaseRepair,
   toggleTaskSelection,
@@ -149,6 +153,7 @@ const TaskCard = React.memo(function TaskCard({
       </div>
 
       <TaskStatusNote task={task} />
+      <TaskBackupFilesImpact codes={assetIssues} />
       <TaskActiveProgress task={task} name={taskTitle} />
       <TaskLatestRun task={task} databaseRepair={databaseRepair} />
       <TaskScheduleSummary task={task} databaseRepair={databaseRepair} />
@@ -213,6 +218,7 @@ export const TasksGrid = React.memo(function TasksGrid({
   canManageComposedSetup,
   onSetupComposedSources,
   databaseRepairs,
+  assetIssues,
   canManageDatabaseRepair,
   onOpenDatabaseRepair,
   canWriteTasks,
@@ -267,6 +273,7 @@ export const TasksGrid = React.memo(function TasksGrid({
             canManageRcloneVersioning={canManageRcloneVersioning}
             canManageComposedSetup={canManageComposedSetup}
             databaseRepair={databaseRepairs?.get(task.id)}
+            assetIssues={assetIssues?.get(task.id)}
             canManageDatabaseRepair={canManageDatabaseRepair}
             onOpenDatabaseRepair={onOpenDatabaseRepair}
             toggleTaskSelection={toggleTaskSelection}
