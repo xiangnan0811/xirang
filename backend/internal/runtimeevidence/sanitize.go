@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 
+	"xirang/backend/internal/profile"
 	"xirang/backend/internal/util"
 )
 
@@ -20,6 +21,17 @@ var (
 	taskHostnamePattern         = regexp.MustCompile(`\b(?:[a-zA-Z0-9._%+-]+@)?(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d{1,5})?\b`)
 	taskHostSensitivePattern    = regexp.MustCompile(`(?i)\b[^\s"'，,;。]*(?:host|node|sandbox|backup|restore|server|tenant|internal|prod|private|secret|token)[^\s"'，,;。]*\b`)
 )
+
+// SanitizeTaskLogEvent preserves only the two complete built-in export events.
+// It is used for generated events at write time and for logs at read time.
+func SanitizeTaskLogEvent(message string) string {
+	for _, prefix := range [...]string{"本次备份将纳入并核验数据库导出物 ", "已核验本次数据库导出物入备："} {
+		if name, ok := strings.CutPrefix(message, prefix); ok && profile.IsBuiltinExportFilename(name) {
+			return util.SanitizeMessage(message)
+		}
+	}
+	return SanitizeTaskRuntimeEvidence(message)
+}
 
 // SanitizeTaskRuntimeEvidence sanitizes task runtime evidence at write/read boundaries.
 func SanitizeTaskRuntimeEvidence(message string) string {

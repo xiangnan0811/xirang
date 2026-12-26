@@ -45,7 +45,6 @@ import {
 } from "@/components/ui/dialog";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import type {
-  DatabaseRepairPreview,
   NewTaskInput,
   NodeRecord,
   PolicyRecord,
@@ -86,7 +85,7 @@ export interface TasksPageDialogsProps {
   setDatabaseRepairTask?: (task: TaskRecord | null) => void;
   /** Restores focus to the control that opened the repair, or to the history opener after a handoff. */
   databaseRepairOnCloseAutoFocus?: DialogCloseAutoFocus;
-  onDatabaseRepairUpdated?: (preview: DatabaseRepairPreview, relatedTaskIds: readonly number[]) => void;
+  onDatabaseRepairUpdated?: (relatedTaskIds: readonly number[]) => void;
   rcloneVersioningTask: TaskRecord | null;
   setRcloneVersioningTask: (task: TaskRecord | null) => void;
   rcloneVersioningOnCloseAutoFocus?: DialogCloseAutoFocus;
@@ -116,6 +115,8 @@ export interface TasksPageDialogsProps {
   onComposedActivated?: () => void | Promise<void>;
   /** Existing resume action, offered after activation on the user's explicit choice. */
   onResumeTask?: (taskId: number) => Promise<void>;
+  onEnableRepairedTask?: (taskId: number) => Promise<void>;
+  onBackupRepairedTask?: (taskId: number) => Promise<number | undefined>;
 }
 
 export function TasksPageDialogs({
@@ -175,6 +176,8 @@ export function TasksPageDialogs({
   canManageComposedSetup = false,
   onComposedActivated,
   onResumeTask,
+  onEnableRepairedTask,
+  onBackupRepairedTask,
 }: TasksPageDialogsProps) {
   const { t } = useTranslation();
   const [historyPage, setHistoryPage] = useState(1);
@@ -298,6 +301,8 @@ export function TasksPageDialogs({
           taskName={liveDatabaseRepairTask.name || liveDatabaseRepairTask.policyName}
           token={authToken}
           onUpdated={onDatabaseRepairUpdated}
+          onEnableTask={canWriteTasks ? onEnableRepairedTask : undefined}
+          onBackupNow={canWriteTasks ? onBackupRepairedTask : undefined}
           onCloseAutoFocus={databaseRepairOnCloseAutoFocus}
         />
       ) : null}
@@ -374,7 +379,7 @@ export function TasksPageDialogs({
             <DialogDescription>
               {t("tasks.executionRecord", { id: historyTask?.id })}
             </DialogDescription>
-            <div className="mr-8 flex flex-wrap gap-2">
+            {!selectedRun && <div className="mr-8 flex flex-wrap gap-2">
               {historyTask?.executorType === "restic" && (
                 <>
                   <BackupAssetsTaskContextLink taskId={historyTask.id} />
@@ -387,7 +392,7 @@ export function TasksPageDialogs({
                   <Button size="sm" variant="outline" asChild>
                     <a href={backupAssetsRestoreHref(historyTask.id)}>
                       <RotateCcw className="mr-1 size-3.5" aria-hidden="true" />
-                      {t("tasks.restoreFromBackup")}
+                      {t("tasks.chooseRecoveryPoint")}
                     </a>
                   </Button>
                 </>
@@ -411,7 +416,7 @@ export function TasksPageDialogs({
                 <Button size="sm" variant="outline" asChild>
                   <a href={backupAssetsRestoreHref(historyTask.id)}>
                     <RotateCcw className="mr-1 size-3.5" aria-hidden="true" />
-                    {t("tasks.restoreFromBackup")}
+                    {t("tasks.chooseRecoveryPoint")}
                   </a>
                 </Button>
               )}
@@ -421,13 +426,13 @@ export function TasksPageDialogs({
                   <Button size="sm" variant="outline" asChild>
                     <a href={backupAssetsRestoreHref(historyTask.id)}>
                       <RotateCcw className="mr-1 size-3.5" aria-hidden="true" />
-                      {t("tasks.restoreFromBackup")}
+                      {t("tasks.chooseRecoveryPoint")}
                     </a>
                   </Button>
                 </>
               )}
-            </div>
-            {historyTask?.executorType === "composed" ? (
+            </div>}
+            {!selectedRun && historyTask?.executorType === "composed" ? (
               <p className="mr-8 flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground">
                 <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
                 {t("composedSources.inventoryNote", { inventory: ".xirang-sources.json" })}

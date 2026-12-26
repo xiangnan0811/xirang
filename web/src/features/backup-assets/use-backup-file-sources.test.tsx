@@ -174,7 +174,7 @@ describe("useBackupFileSources", () => {
     expect(composed.mock.calls[0]?.[1]).toEqual({ replace: true });
   });
 
-  it("keeps a retained non-browsable legacy resolution out of active browsing context", async () => {
+  it("keeps a retained non-browsable version selected but drops its browsing descendants", async () => {
     mocks.resolve.mockResolvedValue({
       status: "available",
       value: {
@@ -195,9 +195,9 @@ describe("useBackupFileSources", () => {
     await waitFor(() => expect(onRoutePatch).toHaveBeenCalledWith({
       nodeId: resolution.nodeId,
       backupSetId: resolution.backupSetId,
-      repositoryId: undefined,
-      taskId: undefined,
-      recoveryPointId: undefined,
+      repositoryId: resolution.repositoryId,
+      taskId: resolution.producingTaskId,
+      recoveryPointId: resolution.recoveryPointId,
       parentEntryId: undefined,
       entryId: undefined,
       exportJobId: undefined,
@@ -370,20 +370,91 @@ describe("useBackupFileSources", () => {
     expect(mocks.resolve).toHaveBeenCalledTimes(1);
   });
 
-  it.each([403, 404])("clears a stale or unauthorized legacy resolution after HTTP %s", async (status) => {
+  it.each([403, 404])("keeps the requested point and reports it unavailable after HTTP %s", async (status) => {
     mocks.resolve.mockRejectedValue(new ApiError(status, "private detail", null));
     const onRoutePatch = vi.fn();
     const route = { ...defaultBackupAssetsRouteState("data"), recoveryPointId: version.recoveryPointId, entryId: "e".repeat(64) };
 
-    renderHook(() => useBackupFileSources({ token: "token", route, onRoutePatch }));
+    const { result } = renderHook(() => useBackupFileSources({ token: "token", route, onRoutePatch }));
 
-    await waitFor(() => expect(onRoutePatch).toHaveBeenCalledWith({
+    await waitFor(() => expect(result.current.requestedPointUnavailable).toBe(true));
+    expect(result.current.status).toBe("ready");
+    expect(result.current.nodes).toEqual([node]);
+    expect(onRoutePatch).not.toHaveBeenCalled();
+    expect(mocks.resolve).toHaveBeenCalledTimes(1);
+
+    act(() => result.current.leaveRequestedPoint());
+    expect(onRoutePatch).toHaveBeenCalledExactlyOnceWith({
       recoveryPointId: undefined,
       parentEntryId: undefined,
       entryId: undefined,
       exportJobId: undefined,
-    }, { replace: true }));
+    });
+  });
+
+  it.each([
+    ["version", () => mocks.versions.mockResolvedValue({ status: "available", value: { items: [], nextCursor: null } })],
+    ["backup set", () => mocks.sets.mockResolvedValue({ status: "available", value: { items: [], nextCursor: null } })],
+    ["node", () => mocks.nodes.mockResolvedValue({ status: "available", value: { items: [secondNode], nextCursor: null } })],
+  ])("keeps a removed point when its %s is no longer listed", async (_level, removeLevel) => {
+    removeLevel();
+    mocks.resolve.mockRejectedValue(new ApiError(404, "private detail", null));
+    const onRoutePatch = vi.fn();
+    const route = {
+      ...defaultBackupAssetsRouteState("data"),
+      nodeId: node.nodeId,
+      backupSetId: set.backupSetId,
+      repositoryId: version.repositoryId,
+      taskId: version.producingTaskId,
+      recoveryPointId: version.recoveryPointId,
+    };
+
+    const { result } = renderHook(() => useBackupFileSources({ token: "token", route, onRoutePatch }));
+
+    await waitFor(() => expect(result.current.requestedPointUnavailable).toBe(true));
+    expect(result.current.status).toBe("ready");
+    expect(result.current.selectedVersion).toBeNull();
+    expect(onRoutePatch).not.toHaveBeenCalled();
     expect(mocks.resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("still clears a link whose backup set does not hold the point", async () => {
+    mocks.sets.mockResolvedValue({
+      status: "available",
+      value: { items: [{ ...set, backupSetId: "9".repeat(32) }], nextCursor: null },
+    });
+    const onRoutePatch = vi.fn();
+    const route = {
+      ...defaultBackupAssetsRouteState("data"),
+      nodeId: node.nodeId,
+      backupSetId: "8".repeat(32),
+      recoveryPointId: version.recoveryPointId,
+    };
+
+    renderHook(() => useBackupFileSources({ token: "token", route, onRoutePatch }));
+
+    await waitFor(() => expect(onRoutePatch).toHaveBeenCalledWith(
+      expect.objectContaining({ backupSetId: undefined, recoveryPointId: undefined }),
+      { replace: true },
+    ));
+  });
+
+  it("does not loop when the server still knows a point the lists omit", async () => {
+    mocks.versions.mockResolvedValue({ status: "available", value: { items: [], nextCursor: null } });
+    const onRoutePatch = vi.fn();
+    const route = {
+      ...defaultBackupAssetsRouteState("data"),
+      nodeId: node.nodeId,
+      backupSetId: set.backupSetId,
+      recoveryPointId: version.recoveryPointId,
+    };
+
+    const { result } = renderHook(() => useBackupFileSources({ token: "token", route, onRoutePatch }));
+
+    await waitFor(() => expect(result.current.requestedPointUnavailable).toBe(true));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+    expect(mocks.resolve).toHaveBeenCalledTimes(1);
+    expect(onRoutePatch).not.toHaveBeenCalled();
   });
 
   it("blocks malformed resolver data without patching an unverified hierarchy", async () => {

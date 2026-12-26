@@ -207,10 +207,10 @@ describe("drill evidence API mapping", () => {
       taskId: 0,
       triggerType: "drill",
       status: "pending",
-      durationMs: 0,
       throughputMbps: 0,
       progress: 0,
     });
+    expect(run.durationMs).toBeUndefined();
     expect(run.drillEvidence).toMatchObject({
       id: 0,
       policyId: 0,

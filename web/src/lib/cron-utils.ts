@@ -30,18 +30,15 @@ function formatTime(hour: number, minute: number): string {
 }
 
 /**
- * 将 cron 表达式转为自然语言说明。只解释能确定语义的有限模式，
+ * cron 表达式的自然语言说明。只解释能确定语义的有限模式，
  * 其余（日期/月份限制、范围、名称、列表、descriptor、时区前缀、六段、越界等）
- * 一律原样展示表达式，避免把后端可解析的表达式误读成别的调度。
+ * 返回 null，由调用方展示原表达式，避免把后端可解析的表达式误读成别的调度。
  */
-export function cronToNatural(cron: string | null | undefined): string {
-  if (typeof cron !== "string" || cron.trim() === "") return i18n.t("cron.notConfigured");
-  const trimmed = cron.trim();
-  const fallback = () => i18n.t("cron.byCronExpression", { cron: trimmed });
-  const parts = trimmed.split(/\s+/);
-  if (parts.length !== 5) return fallback();
+export function describeCron(cron: string): string | null {
+  const parts = cron.trim().split(/\s+/);
+  if (parts.length !== 5) return null;
   const [minute, hour, dayOfMonth, month, dayOfWeek] = parts;
-  if (dayOfMonth !== ANY || month !== ANY) return fallback();
+  if (dayOfMonth !== ANY || month !== ANY) return null;
 
   if (dayOfWeek === ANY) {
     if (minute === ANY && hour === ANY) return i18n.t("cron.everyMinute");
@@ -50,10 +47,10 @@ export function cronToNatural(cron: string | null | undefined): string {
       if (step !== null) return i18n.t("cron.everyNMinutes", { n: step });
       const fixedMinute = parseBoundedInt(minute, 0, 59);
       if (fixedMinute !== null) return i18n.t("cron.hourlyAtMinute", { minute: fixedMinute });
-      return fallback();
+      return null;
     }
     const fixedMinute = parseBoundedInt(minute, 0, 59);
-    if (fixedMinute === null) return fallback();
+    if (fixedMinute === null) return null;
     const hourStep = parseStep(hour, 1, 23);
     if (hourStep !== null) {
       return fixedMinute === 0
@@ -61,30 +58,36 @@ export function cronToNatural(cron: string | null | undefined): string {
         : i18n.t("cron.everyNHoursAtMinute", { n: hourStep, minute: fixedMinute });
     }
     const fixedHour = parseBoundedInt(hour, 0, 23);
-    if (fixedHour === null) return fallback();
+    if (fixedHour === null) return null;
     return i18n.t("cron.dailyAtTime", { time: formatTime(fixedHour, fixedMinute) });
   }
 
   const weekdays = parseWeekdayList(dayOfWeek);
-  if (weekdays === null) return fallback();
+  if (weekdays === null) return null;
   const days = weekdays.map((d) => getWeekdayName(d)).join(i18n.t("cron.weekdaySeparator"));
   if (hour === ANY) {
     const step = parseStep(minute, 1, 59);
-    if (step === null) return fallback();
+    if (step === null) return null;
     return i18n.t("cron.weeklyDaysEveryNMinutes", { days, n: step });
   }
   const fixedMinute = parseBoundedInt(minute, 0, 59);
   const fixedHour = parseBoundedInt(hour, 0, 23);
-  if (fixedMinute === null || fixedHour === null) return fallback();
+  if (fixedMinute === null || fixedHour === null) return null;
   return i18n.t("cron.weeklyDaysAtTime", { days, time: formatTime(fixedHour, fixedMinute) });
 }
 
+/** 单独展示时使用的说明：未配置有固定文案，无法解释的表达式原样嵌入文案。 */
+export function cronToNatural(cron: string | null | undefined): string {
+  if (typeof cron !== "string" || cron.trim() === "") return i18n.t("cron.notConfigured");
+  return describeCron(cron) ?? i18n.t("cron.byCronExpression", { cron: cron.trim() });
+}
+
 /** 任务调度时间基准提示 key：带 TZ=/CRON_TZ= 前缀时由表达式指定，否则后端按 UTC 调度。 */
-export function cronTimezoneNoteKey(cron: string): "cron.taskTimezoneExplicit" | "cron.taskTimezoneUTC" {
+export function cronTimezoneNoteKey(cron: string): "tasks.scheduleTimezoneExplicit" | "tasks.scheduleTimezoneUtc" {
   const trimmed = cron.trim();
   return trimmed.startsWith("TZ=") || trimmed.startsWith("CRON_TZ=")
-    ? "cron.taskTimezoneExplicit"
-    : "cron.taskTimezoneUTC";
+    ? "tasks.scheduleTimezoneExplicit"
+    : "tasks.scheduleTimezoneUtc";
 }
 
 export type CronPreviewResult =

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/logger"
+	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/runtimeevidence"
 	"xirang/backend/internal/util"
@@ -49,6 +50,7 @@ type taskAccessEntry struct {
 
 type AccessScope struct {
 	Role           string
+	UserID         uint
 	AllowedNodeIDs map[uint]struct{}
 }
 
@@ -130,7 +132,7 @@ func (h *Hub) Run(ctx context.Context) {
 				if c.filterTaskID != nil && event.TaskID != *c.filterTaskID {
 					continue
 				}
-				if !h.clientCanAccessTask(c, event.TaskID) {
+				if !h.clientCanAccessTask(c, event.TaskID) || !h.canAccessEvent(c.access, event) {
 					continue
 				}
 				if c.isClosed() {
@@ -377,6 +379,12 @@ func (h *Hub) loadBackfillEvents(sinceID uint, taskID *uint, access AccessScope)
 	}
 
 	query := h.db.Model(&model.TaskLog{}).Where("id > ?", sinceID)
+	if access.Role == "operator" {
+		visibleTasks := h.db.Model(&model.Task{}).Select("id").Where("node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?)", access.UserID)
+		visibleRuns := h.db.Model(&model.TaskRun{}).Select("task_runs.id").Where("task_runs.task_id = task_logs.task_id")
+		visibleRuns = middleware.DrillRunVisibility(visibleRuns, "task_runs", access.UserID)
+		query = query.Where("task_id IN (?) AND (task_run_id IS NULL OR task_run_id IN (?))", visibleTasks, visibleRuns)
+	}
 	if taskID != nil {
 		query = query.Where("task_id = ?", *taskID)
 	}
@@ -414,13 +422,28 @@ func (h *Hub) loadBackfillEvents(sinceID uint, taskID *uint, access AccessScope)
 		events = append(events, LogEvent{
 			LogID:     item.ID,
 			TaskID:    item.TaskID,
+			TaskRunID: item.TaskRunID,
 			Level:     item.Level,
-			Message:   runtimeevidence.SanitizeTaskRuntimeEvidence(item.Message),
+			Message:   runtimeevidence.SanitizeTaskLogEvent(item.Message),
 			Status:    taskStatusByID[item.TaskID],
 			Timestamp: item.CreatedAt,
 		})
 	}
 	return h.filterEventsByAccess(events, access), nil
+}
+
+// A run-bound live event must be checked independently of its task: a drill
+// may involve a sandbox that the owner of the source task cannot access.
+func (h *Hub) canAccessEvent(access AccessScope, event LogEvent) bool {
+	if access.Role != "operator" || event.TaskRunID == nil {
+		return true
+	}
+	if h.db == nil {
+		return false
+	}
+	var count int64
+	query := h.db.Model(&model.TaskRun{}).Where("task_runs.id = ? AND task_runs.task_id = ?", *event.TaskRunID, event.TaskID)
+	return middleware.DrillRunVisibility(query, "task_runs", access.UserID).Count(&count).Error == nil && count > 0
 }
 
 func (h *Hub) canAccessTask(access AccessScope, taskID uint) bool {

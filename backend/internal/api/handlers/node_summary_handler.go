@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 
 	"github.com/gin-gonic/gin"
@@ -47,16 +48,20 @@ func (h *NodeSummaryHandler) Get(c *gin.Context) {
 
 	var response nodeSummaryResponse
 	db := h.db.WithContext(c.Request.Context())
-	if err := db.Model(&model.Alert{}).
-		Where("node_id = ? AND status = ?", nodeID, "open").
-		Count(&response.OpenAlerts).Error; err != nil {
+	alertQuery := db.Model(&model.Alert{}).Where("node_id = ? AND status = ?", nodeID, "open")
+	if middleware.CurrentRole(c) == "operator" {
+		alertQuery = middleware.DrillAlertVisibility(alertQuery, "alerts", middleware.CurrentUserID(c))
+	}
+	if err := alertQuery.Count(&response.OpenAlerts).Error; err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	if err := db.Table("task_runs").
-		Where("node_id_snapshot = ? AND node_id_snapshot > ? AND status = ?",
-			nodeID, model.TaskRunNodeIDLegacyUnknown, model.TaskRunStatusRunning).
-		Count(&response.RunningTasks).Error; err != nil {
+	runQuery := db.Table("task_runs").Where("node_id_snapshot = ? AND node_id_snapshot > ? AND status = ?",
+		nodeID, model.TaskRunNodeIDLegacyUnknown, model.TaskRunStatusRunning)
+	if middleware.CurrentRole(c) == "operator" {
+		runQuery = middleware.DrillRunVisibility(runQuery, "task_runs", middleware.CurrentUserID(c))
+	}
+	if err := runQuery.Count(&response.RunningTasks).Error; err != nil {
 		respondInternalError(c, err)
 		return
 	}

@@ -11,6 +11,7 @@ import (
 
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/credentialaudit"
+	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/policy"
 	"xirang/backend/internal/profile"
@@ -1368,14 +1369,17 @@ func (h *PolicyHandler) latestDrillSummaries(c *gin.Context, policies []model.Po
 		return result, nil
 	}
 
-	query := h.db.WithContext(c.Request.Context()).Where("policy_id IN ?", policyIDs)
+	query := h.db.WithContext(c.Request.Context()).Model(&model.RestoreDrillEvidence{}).Where("policy_id IN ?", policyIDs)
 	if needFilter {
-		// Align with TriggerDrill: both the source-task node AND the sandbox
-		// must be owned. Owning only one end must not reveal task_run_id,
-		// status, failed_step, or timestamps from the other end.
+		// A migrated task's current node does not prove ownership of the
+		// source node captured when the drill was run.
+		userID := middleware.CurrentUserID(c)
+		visibleRuns := h.db.Model(&model.TaskRun{}).Select("task_runs.id").
+			Where("task_runs.id = restore_drill_evidences.task_run_id AND task_runs.task_id = restore_drill_evidences.task_id AND task_runs.trigger_type = ?", "drill")
+		visibleRuns = middleware.DrillRunVisibility(visibleRuns, "task_runs", userID)
 		query = query.Where(
-			"task_id IN (SELECT id FROM tasks WHERE node_id IN ?) AND sandbox_node_id IN ?",
-			ownedIDs, ownedIDs,
+			"task_id IN (SELECT id FROM tasks WHERE node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?)) AND sandbox_node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?) AND EXISTS (?)",
+			userID, userID, visibleRuns,
 		)
 	}
 

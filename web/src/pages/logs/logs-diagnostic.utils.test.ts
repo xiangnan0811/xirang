@@ -94,6 +94,12 @@ function fact(key: string, value: string) {
 describe("logs diagnostic report", () => {
   afterEach(() => setLanguage("zh"));
 
+  it("reports a missing duration as not recorded and keeps a finished 0 ms run", () => {
+    const text = build([run({ id: 78, durationMs: undefined }), run({ id: 77, durationMs: 0 })]);
+    expect(runBlock(text, 78)).toContain(fact("duration", i18n.t("logs.diagnostic.notRecorded")));
+    expect(runBlock(text, 77)).toContain(fact("duration", "0ms"));
+  });
+
   it("只写入错误码和统计，不写入日志正文、错误原文、名称、路径、账号或地址", () => {
     const text = build(
       [run({ lastError: "[XR-SSH-12] secretuser@secret.example /secret/run token=SECRET", createdAt: "SECRET-TIME" })],

@@ -106,6 +106,15 @@ describe("database repair API", () => {
     expect((await api.getDatabaseRepair("token", 2)).canRepair).toBe(false);
   });
 
+  it("keeps the resumable tasks of the policy, and an omitted list apart from an empty one", async () => {
+    requestMock.mockResolvedValue(rawPreview({ resumable_task_ids: [2, "3", 0], app_profile: "docker-postgres" }));
+    await expect(api.getDatabaseRepair("token", 2)).resolves.toMatchObject({
+      resumableTaskIds: [2], appProfile: "docker-postgres",
+    });
+    requestMock.mockResolvedValue(rawPreview());
+    expect((await api.getDatabaseRepair("token", 2)).resumableTaskIds).toBeUndefined();
+  });
+
   it("rejects a preview belonging to another task", async () => {
     requestMock.mockResolvedValue(rawPreview({ task_id: 9 }));
     await expect(api.getDatabaseRepair("token", 2)).rejects.toThrow();

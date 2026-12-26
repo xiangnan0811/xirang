@@ -640,8 +640,8 @@ export function useBackupAssetsState({
               entryId: undefined,
             },
           };
+          // The route keeps naming the missing point; leaving it is an explicit action in the workspace.
           setSemanticIssue(issue);
-          routeRepairRef.current?.(issue);
         }
       }
     );

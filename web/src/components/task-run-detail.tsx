@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { redisBackupError } from "@/lib/redis-backup-error";
 import { Link, useInRouterContext } from "react-router-dom";
-import { ArrowLeft, ArrowRightLeft, Clock, ExternalLink, FileText, GitBranch, Play, RotateCcw, ShieldCheck, Timer } from "lucide-react";
+import { ArrowLeft, ArrowRightLeft, Clock, ExternalLink, FileText, GitBranch, HelpCircle, Play, RotateCcw, ShieldCheck, Timer, Zap } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import { apiClient } from "@/lib/api/client";
-import { formatTaskDuration } from "@/lib/date-utils";
+import { formatTaskDuration, formatUtcOffset } from "@/lib/date-utils";
 import { getTaskStatusMeta } from "@/lib/status";
+import { taskRunErrorSummary } from "@/lib/task-error-summary";
+import { cn } from "@/lib/utils";
 import type { LogEvent, RestoreDrillStatus, TaskRunDiagnostic, TaskRunRecord } from "@/types/domain";
 import { BackupAssetsTaskContextLink } from "@/features/backup-assets/backup-assets-task-context-link";
+import { canceledBeforeStart, hasRunTime, isBackupRun, runRecoveryPointId } from "@/components/task-run.utils";
 
 function getTriggerIcon(type: TaskRunRecord["triggerType"]) {
   switch (type) {
@@ -28,23 +30,19 @@ function getTriggerIcon(type: TaskRunRecord["triggerType"]) {
       return <ArrowRightLeft className="size-4" aria-hidden="true" />;
     case "drill":
       return <ShieldCheck className="size-4" aria-hidden="true" />;
+    case "auto":
+      return <Zap className="size-4" aria-hidden="true" />;
+    case "unknown":
+      return <HelpCircle className="size-4" aria-hidden="true" />;
     default:
       return <Play className="size-4" aria-hidden="true" />;
   }
 }
 
-function getTriggerDetailKey(type: TaskRunRecord["triggerType"]): string {
-  switch (type) {
-    case "cron":
-    case "retry":
-    case "restore":
-    case "chain":
-    case "migration":
-    case "drill":
-      return `tasks.triggerTypeDetail.${type}`;
-    default:
-      return "tasks.triggerTypeDetail.manual";
-  }
+/** The offset comes from the original instant only: the local text repeats when clocks go back. */
+function localTime(value: string | undefined, instant: string | undefined): string {
+  if (!hasRunTime(value)) return "—";
+  return instant ? `${value} ${formatUtcOffset(new Date(instant))}` : value;
 }
 
 function drillStatusTone(status: RestoreDrillStatus): "success" | "destructive" | "warning" | "neutral" {
@@ -109,7 +107,7 @@ function RunDiagnostic({ diagnostic }: { diagnostic: TaskRunDiagnostic }) {
   ];
   if (diagnostic.protectionReason) facts.push(["protectionLabel", `protection.${diagnostic.protectionReason}`]);
   return (
-    <section className="rounded border border-border p-3">
+    <section>
       <h4 className="text-sm font-medium">{t("databaseRepair.diagnostic.title")}</h4>
       <dl className="mt-2 grid grid-cols-1 gap-x-4 gap-y-2 text-sm sm:grid-cols-2">
         {facts.map(([label, value]) => (
@@ -132,7 +130,8 @@ function RunDiagnostic({ diagnostic }: { diagnostic: TaskRunDiagnostic }) {
 function TaskRunDetailContent({ run, token, onBack }: Props) {
   const { t } = useTranslation();
   const inRouter = useInRouterContext();
-  const [detailRun, setDetailRun] = useState<TaskRunRecord>(run);
+  // Null until the server returned this exact run; the list row carries no backup or drill evidence.
+  const [detail, setDetail] = useState<TaskRunRecord | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailRetryNonce, setDetailRetryNonce] = useState(0);
   const [logs, setLogs] = useState<LogEvent[]>([]);
@@ -140,25 +139,21 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
   const [logsError, setLogsError] = useState<string | null>(null);
   const [logsRetryNonce, setLogsRetryNonce] = useState(0);
 
-  const [previousRun, setPreviousRun] = useState(run);
-  if (previousRun !== run) {
-    setPreviousRun(run);
-    setDetailRun(run);
-    setDetailError(null);
-  }
-
   const fetchDetail = useCallback((signal?: AbortSignal) => {
     return apiClient.getTaskRun(token, run.id, { signal }).then((result) => {
-      if (!signal?.aborted) {
-        setDetailRun(result);
-        setDetailError(null);
+      if (signal?.aborted) return;
+      if (result.id !== run.id || result.taskId !== run.taskId) {
+        setDetailError(t('taskRunDetail.identityMismatch'));
+        return;
       }
+      setDetail(result);
+      setDetailError(null);
     }).catch((err) => {
       if (!signal?.aborted) {
         setDetailError(err instanceof Error ? err.message : t('taskRunDetail.loadDetailFailed'));
       }
     });
-  }, [token, run.id, t]);
+  }, [token, run.id, run.taskId, t]);
 
   const fetchLogs = useCallback((signal?: AbortSignal) => {
     return apiClient.getTaskRunLogs(token, run.id, { limit: 500, signal }).then((result) => {
@@ -185,14 +180,27 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
     return () => controller.abort();
   }, [fetchLogs, logsRetryNonce]);
 
+  const detailRun = detail ?? run;
   const statusMeta = getTaskStatusMeta(detailRun.status);
   const statusLabel = detailRun.status === "warning"
     ? t('taskRunHistory.statusCompletedWithWarnings')
     : statusMeta.label;
   const fullLogsHref = `/app/logs?task=${detailRun.taskId}&run=${detailRun.id}`;
   const fullLogsLabel = t('taskRunDetail.viewFullRunLogs');
-  const pointId = detailRun.composedRecoveryPointId ?? detailRun.rsyncRecoveryPointId;
-  const drillEvidence = detailRun.drillEvidence;
+  const pointId = detail ? runRecoveryPointId(detail) : undefined;
+  const succeededBackup = detail?.status === "success" && isBackupRun(detail);
+  // Runs recorded with a diagnostic name their database template; older runs cannot tell.
+  const needsExportProof = succeededBackup && !detail.composedRecoveryPointId
+    && (!detail.diagnostic || Boolean(detail.diagnostic.appProfile));
+  const reason = taskRunErrorSummary(detailRun);
+  const failed = detailRun.status === "failed";
+  const diagnostic = failed || detailRun.status === "canceled" || detailRun.status === "warning"
+    ? detailRun.diagnostic
+    : undefined;
+  const recordedDrill = detail?.triggerType === "drill" ? detail.drillEvidence : null;
+  const drillEvidence = recordedDrill?.taskRunId === run.id && recordedDrill.taskId === run.taskId
+    ? recordedDrill
+    : null;
   const drillPhases = drillEvidence ? [
     {
       key: "restore",
@@ -230,21 +238,17 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
           <ArrowLeft className="size-4" aria-hidden="true" />
         </Button>
         <span className="text-sm font-medium">{t('taskRunDetail.recordTitle', { id: detailRun.id })}</span>
-        <BackupAssetsTaskContextLink
-          taskId={detailRun.taskId}
-          recoveryPointId={pointId}
-          className="ml-auto"
-        />
+        {pointId ? (
+          <BackupAssetsTaskContextLink taskId={run.taskId} recoveryPointId={pointId} className="ml-auto" />
+        ) : null}
       </div>
 
-      {detailRun.status === "success" && !["restore", "drill", "migration"].includes(detailRun.triggerType) ? (
+      {succeededBackup ? (
         <div className="space-y-1">
-          <p className="text-sm text-muted-foreground">{t("taskRunDetail.checkPoint")}</p>
           {pointId ? (
-            <RunPointEvidence key={pointId} token={token} pointId={pointId}
-              runId={detailRun.id} taskId={detailRun.taskId} />
-          ) : <p className="text-sm">{t("taskRunDetail.noPoint")}</p>}
-          {!detailRun.composedRecoveryPointId ? <p className="text-xs text-muted-foreground">{t("taskRunDetail.exportProof")}</p> : null}
+            <RunPointEvidence key={pointId} token={token} pointId={pointId} runId={run.id} taskId={run.taskId} />
+          ) : <p className="text-sm text-muted-foreground">{t("taskRunDetail.noPoint")}</p>}
+          {needsExportProof ? <p className="text-xs text-muted-foreground">{t("taskRunDetail.exportProof")}</p> : null}
         </div>
       ) : null}
 
@@ -270,7 +274,7 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
         <div className="flex flex-wrap items-center gap-2">
           <span className="flex items-center gap-1.5 text-sm">
             {getTriggerIcon(detailRun.triggerType)}
-            {t(getTriggerDetailKey(detailRun.triggerType))}
+            {t(`tasks.triggerTypeDetail.${detailRun.triggerType}`)}
           </span>
           <Badge tone={statusMeta.variant}>{statusLabel}</Badge>
           {detailRun.verifyStatus !== "none" && !(detailRun.status === "warning" && detailRun.verifyStatus === "warning") && (
@@ -280,22 +284,32 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+        {reason ? (
+          <div className={cn("rounded border p-2", failed ? "border-destructive/30 bg-destructive/5" : "border-border")}>
+            <p className="text-xs font-medium text-muted-foreground">{t('taskRunDetail.errorInfo')}</p>
+            <p className={cn("mt-1 text-sm", failed && "text-destructive")}>{reason}</p>
+          </div>
+        ) : null}
+
+        <div className="grid grid-cols-1 gap-x-4 gap-y-2 text-sm sm:grid-cols-2">
           <div>
             <span className="text-muted-foreground">{t('taskRunDetail.createdAt')}</span>
-            <p>{detailRun.createdAt}</p>
+            <p>{localTime(detailRun.createdAt, detailRun.createdAtIso)}</p>
           </div>
           <div>
             <span className="text-muted-foreground">{t('taskRunDetail.startedAt')}</span>
-            <p>{detailRun.startedAt}</p>
+            <p>{localTime(detailRun.startedAt, detailRun.startedAtIso)}</p>
           </div>
           <div>
             <span className="text-muted-foreground">{t('taskRunDetail.finishedAt')}</span>
-            <p>{detailRun.finishedAt}</p>
+            <p>{localTime(detailRun.finishedAt, detailRun.finishedAtIso)}</p>
           </div>
           <div>
             <span className="text-muted-foreground">{t('taskRunDetail.duration')}</span>
-            <p>{detailRun.durationMs > 0 || (detailRun.finishedAt && detailRun.finishedAt !== "-") ? formatTaskDuration(detailRun.durationMs) : "—"}</p>
+            <p>{formatTaskDuration(detailRun.durationMs)}</p>
+            {canceledBeforeStart(detailRun) ? (
+              <p className="text-xs text-muted-foreground">{t('taskRunHistory.canceledBeforeStart')}</p>
+            ) : null}
           </div>
           {detailRun.throughputMbps > 0 && (
             <div>
@@ -305,22 +319,25 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
           )}
         </div>
 
-        {detailRun.lastError && (
-          <div className="rounded border border-destructive/30 bg-destructive/5 p-2">
-            <p className="text-xs font-medium text-destructive">{t('taskRunDetail.errorInfo')}</p>
-            <p className="mt-1 text-sm text-destructive/90 break-all">{redisBackupError(detailRun.lastError, t)}</p>
-          </div>
-        )}
-
-        {!detailRun.diagnostic && detailRun.legacyReason ? (
-          <p className="text-sm text-muted-foreground">
-            {t(`databaseRepair.diagnostic.legacy.${detailRun.legacyReason}`)}
-          </p>
-        ) : null}
-        {detailRun.diagnostic && ["failed", "canceled", "warning"].includes(detailRun.status) ? (
-          <RunDiagnostic diagnostic={detailRun.diagnostic} />
+        {detailRun.lastError || diagnostic ? (
+          <details>
+            <summary className="cursor-pointer text-sm text-muted-foreground">{t('taskRunDetail.technicalDetails')}</summary>
+            <div className="mt-2 space-y-3">
+              {diagnostic ? <RunDiagnostic diagnostic={diagnostic} /> : null}
+              {detailRun.lastError ? (
+                <div>
+                  <p className="text-xs text-muted-foreground">{t('taskRunDetail.rawError')}</p>
+                  <p className="mt-1 break-all font-mono text-xs">{detailRun.lastError}</p>
+                </div>
+              ) : null}
+            </div>
+          </details>
         ) : null}
       </div>
+
+      {detail?.triggerType === "drill" && !drillEvidence ? (
+        <p className="text-sm text-muted-foreground">{t('taskRunDetail.noDrillEvidence')}</p>
+      ) : null}
 
       {drillEvidence ? (
         <div className="glass-panel p-5 space-y-4">
@@ -371,8 +388,8 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
                   </Badge>
                 </div>
                 <div className="mt-2 space-y-1 text-muted-foreground">
-                  {phase.startedAt ? <p>{t('taskRunDetail.startedAt')}: {phase.startedAt}</p> : null}
-                  {phase.finishedAt ? <p>{t('taskRunDetail.finishedAt')}: {phase.finishedAt}</p> : null}
+                  {hasRunTime(phase.startedAt) ? <p>{t('taskRunDetail.startedAt')}: {phase.startedAt}</p> : null}
+                  {hasRunTime(phase.finishedAt) ? <p>{t('taskRunDetail.finishedAt')}: {phase.finishedAt}</p> : null}
                   {phase.error ? <p className="break-all text-destructive">{phase.error}</p> : null}
                 </div>
               </div>

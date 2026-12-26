@@ -26,7 +26,7 @@ type UseIntegrationAlertOperationsParams = {
   setWarning: Dispatch<SetStateAction<string | null>>;
   ensureDemoWriteAllowed: (action: string) => void;
   handleWriteApiError: (action: string, error: unknown) => void;
-  retryTask: (taskID: number, isCurrent?: () => boolean) => Promise<void>;
+  retryTask: (taskID: number, isCurrent?: () => boolean) => Promise<number | void>;
   /** 渠道配置操作所属身份仍有效（真实 token 还要求 admin）；告警操作不使用此判定。 */
   isCurrentIntegrationOwner: () => boolean;
 };

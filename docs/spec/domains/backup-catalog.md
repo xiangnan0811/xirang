@@ -57,6 +57,8 @@ Catalog 是可浏览事实的数据库投影，Provider 观察由有界后台协
 
 ## 目录 API 与前端
 
+从执行记录打开精确恢复点后，若版本已失效、不可见或仍在索引，保留请求的版本身份并说明状态，由用户明确改选其他版本。未经授权不得加载文件内容；链接中的节点、任务、仓库或备份集与解析结果不一致时清除错误定位。
+
 - 成功页（含 root、empty、cursor）必须有自身 `directory.current/parent/breadcrumb`。root 严格 `null/null/[]`；非 root 来自精确 active point generation 的目录项，1..256 个唯一祖先，末项为 current，前一项给 parent。
 - cursor 绑定 user/role/direction/sort/repository/point/generation/requested parent 和完整 canonical directory digest。tamper 400，合法 token scope/context 漂移 409；持久 ancestry/DTO 违约为通用 500，禁止原始 path/locator/cursor。Swagger 必填 directory 与 breadcrumb 的 `recovery_point_id/entry_id/name`。
 - 前端原子验证页面：缺成员、空/坏 ref、跨点、环、>256、parent/name/crumb 矛盾、跨目录 item 均拒整页。cursor append 仅完整 context 完全相等；否则清 rows/selection/context 并 failed。额外 raw path/locator/proof/ticket 字段丢弃。

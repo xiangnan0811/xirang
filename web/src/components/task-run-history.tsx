@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { redisBackupError } from "@/lib/redis-backup-error";
-import { ArrowRightLeft, Clock, GitBranch, History, Play, RotateCcw, Timer, ChevronLeft, ChevronRight, ShieldCheck } from "lucide-react";
+import { ArrowRightLeft, Clock, GitBranch, HelpCircle, History, Play, RotateCcw, Timer, ChevronLeft, ChevronRight, ShieldCheck, Zap } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -10,9 +9,11 @@ import { LoadingState } from "@/components/ui/loading-state";
 import { apiClient } from "@/lib/api/client";
 import { formatTaskDuration } from "@/lib/date-utils";
 import { getTaskStatusMeta } from "@/lib/status";
+import { taskRunErrorSummary } from "@/lib/task-error-summary";
 import { cn } from "@/lib/utils";
 import type { TaskRunRecord } from "@/types/domain";
 import { TaskRunDetail } from "@/components/task-run-detail";
+import { canceledBeforeStart, hasRunTime } from "@/components/task-run.utils";
 
 const PAGE_SIZE = 10;
 
@@ -30,22 +31,12 @@ function getTriggerIcon(type: TaskRunRecord["triggerType"]) {
       return <ArrowRightLeft className="size-3.5" aria-hidden="true" />;
     case "drill":
       return <ShieldCheck className="size-3.5" aria-hidden="true" />;
+    case "auto":
+      return <Zap className="size-3.5" aria-hidden="true" />;
+    case "unknown":
+      return <HelpCircle className="size-3.5" aria-hidden="true" />;
     default:
       return <Play className="size-3.5" aria-hidden="true" />;
-  }
-}
-
-function getTriggerLabelKey(type: TaskRunRecord["triggerType"]): string {
-  switch (type) {
-    case "cron":
-    case "retry":
-    case "restore":
-    case "chain":
-    case "migration":
-    case "drill":
-      return `tasks.triggerType.${type}`;
-    default:
-      return "tasks.triggerType.manual";
   }
 }
 
@@ -207,12 +198,16 @@ function TaskRunHistoryContent({
   return (
     <div ref={listRef} tabIndex={-1} className="space-y-3">
       {loading ? <LoadingState title={t('taskRunHistory.loadingTitle')} description={t('taskRunHistory.loadingDesc')} rows={3} /> : null}
-      <div className="space-y-2">
+      <p className="text-xs text-muted-foreground">{t('taskRunHistory.localTime')}</p>
+      <div className="divide-y divide-border overflow-hidden rounded-lg border border-border">
         {runs.map((run) => {
           const statusMeta = getTaskStatusMeta(run.status);
           const statusLabel = run.status === "warning"
             ? t('taskRunHistory.statusCompletedWithWarnings')
             : statusMeta.label;
+          const reason = canceledBeforeStart(run)
+            ? taskRunErrorSummary(run) ?? t('taskRunHistory.canceledBeforeStart')
+            : taskRunErrorSummary(run);
           return (
             <button
               key={run.id}
@@ -226,17 +221,14 @@ function TaskRunHistoryContent({
               type="button"
               disabled={loading}
               className={cn(
-                "w-full rounded-lg border border-border/60 bg-card/50 p-3 text-left transition-colors hover:bg-accent/50",
-                "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                "w-full px-3 py-2 text-left transition-colors hover:bg-accent/50",
+                "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               )}
               onClick={() => handleSelectRun(run)}
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                    {getTriggerIcon(run.triggerType)}
-                    {t(getTriggerLabelKey(run.triggerType))}
-                  </span>
+                  <span className="text-sm font-medium">#{run.id}</span>
                   <Badge tone={statusMeta.variant} className="text-micro px-1.5 py-0">
                     {statusLabel}
                   </Badge>
@@ -248,17 +240,23 @@ function TaskRunHistoryContent({
                       {run.verifyStatus === "passed" ? t('taskRunHistory.verifyPassed') : run.verifyStatus === "warning" ? t('taskRunHistory.verifyWarning') : t('taskRunHistory.verifyFailed')}
                     </Badge>
                   )}
+                  <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                    {getTriggerIcon(run.triggerType)}
+                    {t(`tasks.triggerType.${run.triggerType}`)}
+                  </span>
                 </div>
-                <span className="text-xs text-muted-foreground">#{run.id}</span>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                  {hasRunTime(run.startedAt) ? (
+                    <span>{t('taskRunHistory.startedAt', { time: run.startedAt })}</span>
+                  ) : hasRunTime(run.createdAt) ? (
+                    <span>{t('taskRunHistory.notStarted', { time: run.createdAt })}</span>
+                  ) : null}
+                  <span>{t('taskRunHistory.duration', { value: formatTaskDuration(run.durationMs) })}</span>
+                </div>
               </div>
-              <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                <span>{t('taskRunHistory.startedAt', { time: run.startedAt })}</span>
-                {run.durationMs > 0 && <span>{t('taskRunHistory.duration', { value: formatTaskDuration(run.durationMs) })}</span>}
-                {run.throughputMbps > 0 && <span>{t('taskRunHistory.speed', { value: run.throughputMbps.toFixed(1) })}</span>}
-              </div>
-              {run.lastError && (
-                <p className="mt-1 truncate text-xs text-destructive">{redisBackupError(run.lastError, t)}</p>
-              )}
+              {reason ? (
+                <p className={cn("mt-1 text-xs", run.status === "failed" ? "text-destructive" : "text-muted-foreground")}>{reason}</p>
+              ) : null}
             </button>
           );
         })}

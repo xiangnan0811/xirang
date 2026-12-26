@@ -56,9 +56,15 @@ export type TaskResponse = {
   policy?: {
     id?: number;
     name?: string;
+    enabled?: boolean;
   };
   last_run_at?: string | null;
   last_finished_at?: string | null;
+  last_finished_run_id?: number;
+  last_finished_status?: string;
+  active_run_status?: string;
+  active_started_at?: string | null;
+  database_repair?: { state?: string; ready_at?: string; last_finished_relation?: string } | null;
   last_duration_ms?: number | null;
   next_run_at?: string | null;
   created_at?: string;
@@ -685,6 +691,16 @@ function mapTaskNode(row: TaskResponse): Pick<TaskRecord, "nodeId" | "nodeName" 
   };
 }
 
+function mapRepair(row: TaskResponse["database_repair"]): TaskRecord["databaseRepair"] {
+  if (!row || (row.state !== "ready" && row.state !== "reserved" && row.state !== "connecting")) return undefined;
+  const relation = row.last_finished_relation;
+  return {
+    state: row.state,
+    readyAt: row.state === "ready" ? optionalIsoTime(row.ready_at) : undefined,
+    lastFinishedRelation: relation === "before_repair" || relation === "after_repair" ? relation : "unknown",
+  };
+}
+
 function mapTask(row: TaskResponse, index: number, readProjection = false): TaskRecord {
   const status = mapTaskStatus(row.status);
   const retryCount = row.retry_count ?? 0;
@@ -696,6 +712,7 @@ function mapTask(row: TaskResponse, index: number, readProjection = false): Task
     id: row.id,
     name: row.name,
     policyName: row.policy?.name ?? row.name,
+    policyEnabled: typeof row.policy?.enabled === "boolean" ? row.policy.enabled : undefined,
     policyId: row.policy?.id ?? row.policy_id ?? null,
     nodeName: node.nodeName,
     nodeId: node.nodeId,
@@ -705,6 +722,9 @@ function mapTask(row: TaskResponse, index: number, readProjection = false): Task
     status,
     progress: deriveTaskProgress(status, retryCount, index, activeProgress),
     activeProgress,
+    activeRunStatus: row.has_active_run === true && (row.active_run_status === "pending" || row.active_run_status === "running" || row.active_run_status === "retrying") ? row.active_run_status : undefined,
+    activeStartedAt: row.has_active_run === true ? optionalFormattedTime(row.active_started_at) : undefined,
+    activeStartedAtIso: row.has_active_run === true ? optionalIsoTime(row.active_started_at) : undefined,
     hasActiveRun: typeof row.has_active_run === "boolean"
       ? row.has_active_run
       : readProjection && activeProgress !== undefined ? true : undefined,
@@ -715,6 +735,10 @@ function mapTask(row: TaskResponse, index: number, readProjection = false): Task
     lastRunAtIso: optionalIsoTime(row.last_run_at),
     lastFinishedAt: optionalFormattedTime(row.last_finished_at),
     lastFinishedAtIso: optionalIsoTime(row.last_finished_at),
+    lastFinishedRunId: Number.isSafeInteger(row.last_finished_run_id) && (row.last_finished_run_id ?? 0) > 0 ? row.last_finished_run_id : undefined,
+    lastFinishedStatus: row.last_finished_status && ["success", "failed", "warning", "canceled", "skipped"].includes(row.last_finished_status)
+      ? mapTaskStatus(row.last_finished_status) : undefined,
+    databaseRepair: mapRepair(row.database_repair),
     lastDurationMs: optionalDurationMs(row.last_duration_ms),
     lastActivityMs: deriveLastActivityMs(row.last_finished_at, row.last_run_at),
     nextRunAt: optionalFormattedTime(row.next_run_at),
@@ -822,7 +846,7 @@ export function isSavedScheduleSyncUnavailableError(error: unknown): boolean {
 // Run admissions (trigger, backup trigger, restore) share one POST and its run_id answer.
 async function requestTaskRun(path: string, token: string, stepUpProof?: string, body?: unknown): Promise<{ runId?: number }> {
   const payload = await request<{ run_id?: number }>(path, { method: "POST", token, stepUpProof, body });
-  return { runId: payload.run_id };
+  return { runId: Number.isSafeInteger(payload?.run_id) && (payload?.run_id ?? 0) > 0 ? payload.run_id : undefined };
 }
 
 

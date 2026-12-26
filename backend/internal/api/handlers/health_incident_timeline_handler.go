@@ -12,6 +12,7 @@ import (
 
 	"xirang/backend/internal/alerting"
 	"xirang/backend/internal/backuphealth"
+	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/util"
 
@@ -226,19 +227,19 @@ func (h *HealthIncidentTimelineHandler) Get(c *gin.Context) {
 		return
 	}
 
-	alerts, err := h.recentAlerts(db, since, ownedIDs, needOwnerFilter)
+	alerts, err := h.recentAlerts(db, since, ownedIDs, needOwnerFilter, middleware.CurrentUserID(c))
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	alerts = trimHealthIncidentSourceRows(acc, alerts)
-	failures, err := h.recentTaskFailures(db, since, ownedIDs, needOwnerFilter)
+	failures, err := h.recentTaskFailures(db, since, ownedIDs, needOwnerFilter, middleware.CurrentUserID(c))
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
 	failures = trimHealthIncidentSourceRows(acc, failures)
-	deliveries, err := h.recentDeliveryFailures(db, since, ownedIDs, needOwnerFilter)
+	deliveries, err := h.recentDeliveryFailures(db, since, ownedIDs, needOwnerFilter, middleware.CurrentUserID(c))
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -512,19 +513,20 @@ func trimHealthIncidentSourceRows[T any](acc *healthIncidentAccumulator, rows []
 	return rows
 }
 
-func (h *HealthIncidentTimelineHandler) recentAlerts(db *gorm.DB, since time.Time, ownedIDs []uint, needOwnerFilter bool) ([]model.Alert, error) {
+func (h *HealthIncidentTimelineHandler) recentAlerts(db *gorm.DB, since time.Time, ownedIDs []uint, needOwnerFilter bool, userID uint) ([]model.Alert, error) {
 	query := db.Model(&model.Alert{}).
 		Where("triggered_at >= ?", since).
 		Where("status <> ?", "resolved")
 	if needOwnerFilter {
 		query = query.Where("node_id IN ?", ownedIDs)
+		query = middleware.DrillAlertVisibility(query, "alerts", userID)
 	}
 	var alerts []model.Alert
 	err := query.Order("triggered_at DESC").Order("id DESC").Limit(maxHealthIncidentSourceRows + 1).Find(&alerts).Error
 	return alerts, err
 }
 
-func (h *HealthIncidentTimelineHandler) recentTaskFailures(db *gorm.DB, since time.Time, ownedIDs []uint, needOwnerFilter bool) ([]healthIncidentTaskFailureRow, error) {
+func (h *HealthIncidentTimelineHandler) recentTaskFailures(db *gorm.DB, since time.Time, ownedIDs []uint, needOwnerFilter bool, userID uint) ([]healthIncidentTaskFailureRow, error) {
 	query := db.Table("task_runs AS tr").
 		Select(`tr.id AS task_run_id, tr.task_id AS task_id, tasks.name AS task_name, tr.node_id_snapshot AS node_id,
 			COALESCE(nodes.name, '') AS node_name, tasks.policy_id AS policy_id, COALESCE(policies.name, '') AS policy_name,
@@ -536,13 +538,14 @@ func (h *HealthIncidentTimelineHandler) recentTaskFailures(db *gorm.DB, since ti
 		Where("tr.status = ? AND tr.created_at >= ?", "failed", since)
 	if needOwnerFilter {
 		query = query.Where("tr.node_id_snapshot IN ?", ownedIDs)
+		query = middleware.DrillRunVisibility(query, "tr", userID)
 	}
 	var rows []healthIncidentTaskFailureRow
 	err := query.Order("tr.created_at DESC").Order("tr.id DESC").Limit(maxHealthIncidentSourceRows + 1).Scan(&rows).Error
 	return rows, err
 }
 
-func (h *HealthIncidentTimelineHandler) recentDeliveryFailures(db *gorm.DB, since time.Time, ownedIDs []uint, needOwnerFilter bool) ([]healthIncidentDeliveryRow, error) {
+func (h *HealthIncidentTimelineHandler) recentDeliveryFailures(db *gorm.DB, since time.Time, ownedIDs []uint, needOwnerFilter bool, userID uint) ([]healthIncidentDeliveryRow, error) {
 	query := db.Table("alert_deliveries AS ad").
 		Select(`ad.id AS delivery_id, ad.alert_id AS alert_id, ad.status AS status, ad.attempt_count AS attempt_count,
 			ad.next_retry_at AS next_retry_at, ad.last_error AS last_error, ad.created_at AS created_at,
@@ -554,6 +557,7 @@ func (h *HealthIncidentTimelineHandler) recentDeliveryFailures(db *gorm.DB, sinc
 		Where("(a.delivery_reason IS NULL OR a.delivery_reason <> ?)", "feature_retired")
 	if needOwnerFilter {
 		query = query.Where("a.node_id IN ?", ownedIDs)
+		query = middleware.DrillAlertVisibility(query, "a", userID)
 	}
 	var rows []healthIncidentDeliveryRow
 	err := query.Order("ad.created_at DESC").Order("ad.id DESC").Limit(maxHealthIncidentSourceRows + 1).Scan(&rows).Error

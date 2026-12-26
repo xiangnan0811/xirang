@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/middleware"
@@ -39,9 +40,10 @@ func TestTaskActivityProjectionUsesCurrentNodeAndAllActiveStatuses(t *testing.T)
 			t.Fatal(err)
 		}
 	}
+	started := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	runs := []model.TaskRun{
-		{TaskID: tasks[0].ID, Status: model.TaskRunStatusPending, TriggerType: "restore"},
-		{TaskID: tasks[1].ID, Status: model.TaskRunStatusRunning, TriggerType: "restore", Progress: 0},
+		{TaskID: tasks[0].ID, Status: model.TaskRunStatusPending, TriggerType: "restore", Progress: 77},
+		{TaskID: tasks[1].ID, Status: model.TaskRunStatusRunning, TriggerType: "restore", Progress: 0, StartedAt: &started},
 		{TaskID: tasks[2].ID, Status: model.TaskRunStatusRetrying, TriggerType: "manual"},
 		{TaskID: tasks[3].ID, Status: model.TaskRunStatusRunning, TriggerType: "manual", Progress: 99},
 	}
@@ -53,14 +55,26 @@ func TestTaskActivityProjectionUsesCurrentNodeAndAllActiveStatuses(t *testing.T)
 	if err := db.Model(&model.TaskRun{}).Where("id = ?", runs[3].ID).UpdateColumn("node_id_snapshot", node.ID+1).Error; err != nil {
 		t.Fatal(err)
 	}
+	// A later queued attempt must not steal the running attempt's status or progress.
+	if err := db.Create(&model.TaskRun{TaskID: tasks[1].ID, Status: model.TaskRunStatusPending, TriggerType: "manual", Progress: 90}).Error; err != nil {
+		t.Fatal(err)
+	}
 	handler := NewTaskHandler(db, nil)
 	router := withAdminRole(gin.New())
 	router.GET("/tasks", handler.List)
 	router.GET("/tasks/:id", handler.Get)
-	check := func(data map[string]json.RawMessage, active bool, progress string) {
+	check := func(data map[string]json.RawMessage, active bool, progress, status string, hasStarted bool) {
 		t.Helper()
-		if string(data["has_active_run"]) != fmt.Sprint(active) || string(data["progress"]) != progress {
-			t.Fatalf("activity=%s progress=%s, want %v %s", data["has_active_run"], data["progress"], active, progress)
+		if string(data["has_active_run"]) != fmt.Sprint(active) || string(data["progress"]) != progress || string(data["active_run_status"]) != status {
+			t.Fatalf("activity=%s progress=%s status=%s, want %v %s %s", data["has_active_run"], data["progress"], data["active_run_status"], active, progress, status)
+		}
+		var got time.Time
+		if hasStarted {
+			if err := json.Unmarshal(data["active_started_at"], &got); err != nil || !got.Equal(started) {
+				t.Fatalf("start=%s err=%v", data["active_started_at"], err)
+			}
+		} else if len(data["active_started_at"]) != 0 {
+			t.Fatalf("unexpected start=%s", data["active_started_at"])
 		}
 	}
 	response := httptest.NewRecorder()
@@ -84,7 +98,8 @@ func TestTaskActivityProjectionUsesCurrentNodeAndAllActiveStatuses(t *testing.T)
 		if i == 1 {
 			wantProgress = "0"
 		}
-		check(byID[entity.ID], i < 3, wantProgress)
+		statuses := []string{`"pending"`, `"running"`, `"retrying"`, ""}
+		check(byID[entity.ID], i < 3, wantProgress, statuses[i], i == 1)
 		response = httptest.NewRecorder()
 		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks/%d", entity.ID), nil))
 		var detail struct {
@@ -93,14 +108,14 @@ func TestTaskActivityProjectionUsesCurrentNodeAndAllActiveStatuses(t *testing.T)
 		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &detail) != nil {
 			t.Fatalf("detail status=%d body=%s", response.Code, response.Body.String())
 		}
-		check(detail.Data, i < 3, wantProgress)
+		check(detail.Data, i < 3, wantProgress, statuses[i], i == 1)
 	}
 }
 
 func TestTaskPreviewRequiresAdminAndLiveFeature(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := openTaskHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.Node{}, &model.NodeOwner{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}); err != nil {
+	if err := db.AutoMigrate(&model.Node{}, &model.NodeOwner{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}, &model.RestoreDrillEvidence{}); err != nil {
 		t.Fatal(err)
 	}
 	node := model.Node{Name: "preview-node", Host: "preview", Username: "root", AuthType: "key", BackupDir: "preview"}

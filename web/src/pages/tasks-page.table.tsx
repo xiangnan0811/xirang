@@ -1,23 +1,19 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
-import { redisBackupError } from "@/lib/redis-backup-error";
 import { ChevronDown, ChevronRight, Plus } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
-import { getTaskStatusMeta } from "@/lib/status";
-import { cronTimezoneNoteKey, cronToNatural } from "@/lib/cron-utils";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
-import { needsComposedSetup } from "@/pages/tasks-page.actions-menu.utils";
-import { TaskLatestCompletion } from "@/pages/tasks-page.timing";
-import type { TasksViewProps } from "@/pages/tasks-page.utils";
 import {
-  buildChainParentMap,
-  distinctVerifyStatus,
-  isTaskActivelyRunning,
-  rclonePublicationStateTone,
-  taskExecutorLabelKey,
-} from "@/pages/tasks-page.utils";
+  TaskActiveProgress,
+  TaskIdentity,
+  TaskLatestRun,
+  TaskScheduleSummary,
+  TaskStatusNote,
+  TaskStatusSummary,
+} from "@/pages/tasks-page.summary";
+import type { TasksViewProps } from "@/pages/tasks-page.utils";
+import { buildChainParentMap, isTaskPausedStat, taskExecutorLabelKey } from "@/pages/tasks-page.utils";
 
 export const TasksTable = React.memo(function TasksTable({
   loading,
@@ -89,7 +85,7 @@ export const TasksTable = React.memo(function TasksTable({
             ) : null}
             <th scope="col" className="min-w-[165px] px-3 py-2.5">{t("tasks.columnTask")}</th>
             <th scope="col" className="min-w-[88px] whitespace-nowrap px-3 py-2.5">{t("tasks.columnNode")}</th>
-            <th scope="col" className="min-w-[120px] px-3 py-2.5">{t("tasks.columnStatus")}</th>
+            <th scope="col" className="min-w-[165px] px-3 py-2.5">{t("tasks.columnStatus")}</th>
             <th scope="col" className="min-w-[195px] px-3 py-2.5">{t("tasks.columnSchedule")}</th>
             <th scope="col" className="min-w-[195px] px-3 py-2.5">{t("tasks.columnLatestRun")}</th>
             <th scope="col" className="w-[1%] whitespace-nowrap px-3 py-2.5 text-right">{t("tasks.columnActions")}</th>
@@ -99,18 +95,10 @@ export const TasksTable = React.memo(function TasksTable({
           {visibleTasks.length ? (
             visibleTasks.map((task) => {
               const taskTitle = task.name || task.policyName;
-              const lastError = redisBackupError(task.lastError, t);
-              const status = getTaskStatusMeta(task.status);
-              const primaryStatusLabel = task.status === "warning"
-                ? t("tasks.statusCompletedWithWarnings")
-                : status.label;
-              const verifyStatus = distinctVerifyStatus(task);
               const isParent = chainParentMap.has(task.id);
               const isExpanded = !collapsedChains.has(task.id);
               const isIndentedChild = Boolean(task.dependsOnTaskId && pageTaskIdSet.has(task.dependsOnTaskId));
-              const activelyRunning = isTaskActivelyRunning(task);
-              const startedDisplay = task.startedAt && task.startedAt !== "-" ? task.startedAt : "—";
-              const hasStarted = startedDisplay !== "—";
+              const databaseRepair = databaseRepairs?.get(task.id);
 
               return (
                 <tr
@@ -118,8 +106,7 @@ export const TasksTable = React.memo(function TasksTable({
                   data-selected={selectedTaskSet.has(task.id) ? "true" : undefined}
                   className={cn(
                     "border-b border-border transition-colors duration-200 ease-out hover:bg-muted/40 data-[selected=true]:bg-primary/5",
-                    task.enabled === false && "bg-muted/20",
-                    isIndentedChild && "bg-muted/20",
+                    (isTaskPausedStat(task) || isIndentedChild) && "bg-muted/20",
                   )}
                 >
                   {canWriteTasks ? (
@@ -136,12 +123,6 @@ export const TasksTable = React.memo(function TasksTable({
 
                   <td className="min-w-[165px] px-3 py-2.5 align-top">
                     <div className={cn("flex items-start gap-1.5", isIndentedChild && "pl-6")}>
-                      {activelyRunning ? (
-                        <span
-                          className="pulse-online mt-1.5 size-2 shrink-0 rounded-full"
-                          aria-hidden="true"
-                        />
-                      ) : null}
                       {isParent ? (
                         <button
                           type="button"
@@ -158,33 +139,12 @@ export const TasksTable = React.memo(function TasksTable({
                         </button>
                       ) : null}
                       <div className="min-w-0">
-                        <button
-                          type="button"
-                          onClick={(event) => onViewHistory(task, event.currentTarget)}
-                          className="rounded-sm text-left font-medium text-foreground hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        >
-                          {taskTitle}
-                        </button>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                          <span className="tabular-nums">{t("tasks.taskIdShort", { id: task.id })}</span>
-                          <span>·</span>
-                          <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
-                            {t(taskExecutorLabelKey(task.executorType))}
-                          </Badge>
-                          {task.policyName && task.policyName !== taskTitle ? (
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <span aria-hidden="true">·</span>
-                              <span className="truncate max-w-[160px]" title={task.policyName}>
-                                {task.policyName}
-                              </span>
-                            </span>
-                          ) : null}
-                          {task.dependsOnTaskId ? (
-                            <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
-                              {t("tasks.dependsOnBadge", { id: task.dependsOnTaskId })}
-                            </Badge>
-                          ) : null}
-                        </div>
+                        <p className="break-words font-medium text-foreground">{taskTitle}</p>
+                        <TaskIdentity
+                          task={task}
+                          title={taskTitle}
+                          executorLabel={t(taskExecutorLabelKey(task.executorType))}
+                        />
                       </div>
                     </div>
                   </td>
@@ -193,153 +153,18 @@ export const TasksTable = React.memo(function TasksTable({
                     {task.nodeName}
                   </td>
 
-                  <td className="min-w-[120px] px-3 py-2.5 align-top">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <Badge tone={task.status === "warning" ? "warning" : status.variant} className="whitespace-nowrap shrink-0">
-                        {primaryStatusLabel}
-                      </Badge>
-                      {verifyStatus ? (
-                        <Badge
-                          tone={verifyStatus === "passed" ? "success" : "warning"}
-                          className="text-micro whitespace-nowrap shrink-0"
-                        >
-                          {verifyStatus === "passed"
-                            ? t("tasks.verifyPassed")
-                            : verifyStatus === "warning"
-                              ? t("tasks.verifyWarning")
-                              : t("tasks.verifyFailed")}
-                        </Badge>
-                      ) : null}
-                      {task.enabled === false ? (
-                        <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0">
-                          {t("tasks.paused")}
-                        </Badge>
-                      ) : null}
-                      {task.skipNext ? (
-                        <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0">
-                          {t("tasks.skipNextBadge")}
-                        </Badge>
-                      ) : null}
-                      {task.executorType === "rclone" && task.rclonePublication ? (
-                        <Badge
-                          tone={rclonePublicationStateTone(task.rclonePublication.state)}
-                          className="text-micro whitespace-nowrap shrink-0"
-                          title={t(`rcloneVersioning.reason.${task.rclonePublication.reasonCode}`)}
-                        >
-                          {t(`rcloneVersioning.state.${task.rclonePublication.state}`)}
-                        </Badge>
-                      ) : null}
-                      {needsComposedSetup(task) ? (
-                        <Badge tone="warning" className="text-micro whitespace-nowrap shrink-0">
-                          {t("composedSources.setup.requiredBadge")}
-                        </Badge>
-                      ) : null}
-                    </div>
-                    {lastError ? (
-                      <p
-                        className="mt-1 max-w-[220px] truncate text-xs text-destructive"
-                        title={lastError}
-                      >
-                        {lastError}
-                      </p>
-                    ) : null}
+                  <td className="min-w-[165px] max-w-[240px] space-y-1 px-3 py-2.5 align-top">
+                    <TaskStatusSummary task={task} databaseRepair={databaseRepair} />
+                    <TaskStatusNote task={task} />
                   </td>
 
                   <td className="min-w-[195px] px-3 py-2.5 align-top">
-                    {task.cronSpec ? (
-                      <div className="space-y-0.5 text-xs text-muted-foreground">
-                        <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0">
-                          {t("tasks.typeCron")}
-                        </Badge>
-                        <p className="break-all font-mono text-foreground/90">{task.cronSpec}</p>
-                        <p className="break-words">{cronToNatural(task.cronSpec)}</p>
-                        <p className="break-words">{t(cronTimezoneNoteKey(task.cronSpec))}</p>
-                        <p className="whitespace-nowrap tabular-nums">
-                          {task.enabled === false ? (
-                            t("tasks.nextRunAtLabel", { time: t("tasks.paused") })
-                          ) : task.nextRunAt ? (
-                            <>
-                              {t("tasks.nextRunPrefix")}
-                              <time
-                                dateTime={task.nextRunAtIso}
-                                title={task.nextRunAtIso ?? task.nextRunAt}
-                              >
-                                {task.nextRunAt}
-                              </time>
-                            </>
-                          ) : (
-                            t("tasks.nextRunAtLabel", { time: "—" })
-                          )}
-                        </p>
-                      </div>
-                    ) : (
-                      <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0">
-                        {t("tasks.typeManual")}
-                      </Badge>
-                    )}
+                    <TaskScheduleSummary task={task} databaseRepair={databaseRepair} />
                   </td>
 
-                  <td className="min-w-[195px] px-3 py-2.5 align-top text-xs tabular-nums text-muted-foreground">
-                    <div className="space-y-1">
-                      {task.hasActiveRun ? (
-                        <div className="space-y-1">
-                          {task.activeProgress !== undefined ? (
-                            <>
-                              <div className="flex items-center justify-between">
-                                <span>{t("tasks.columnProgress")}</span>
-                                <span>{task.activeProgress}%</span>
-                              </div>
-                              <div
-                                className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
-                                role="progressbar"
-                                aria-valuenow={task.activeProgress}
-                                aria-valuemin={0}
-                                aria-valuemax={100}
-                                aria-label={t("tasks.progressAriaLabel", {
-                                  name: taskTitle,
-                                  progress: task.activeProgress,
-                                })}
-                              >
-                                <div
-                                  className={cn(
-                                    "h-1.5 rounded-full transition-[width]",
-                                    task.status === "retrying" ? "bg-warning" : "bg-info",
-                                  )}
-                                  style={{ width: `${task.activeProgress}%` }}
-                                />
-                              </div>
-                            </>
-                          ) : (
-                            <div
-                              className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
-                              role="progressbar"
-                              aria-label={t("tasks.progressIndeterminateAriaLabel", { name: taskTitle })}
-                            >
-                              <div className="h-1.5 w-1/2 animate-pulse rounded-full bg-info" />
-                            </div>
-                          )}
-                        </div>
-                      ) : null}
-                      <p className="whitespace-nowrap tabular-nums">
-                        {hasStarted && task.lastRunAtIso ? (
-                          <>
-                            {t("tasks.startedAtLabel", { time: "" })}
-                            <time dateTime={task.lastRunAtIso} title={task.lastRunAtIso}>
-                              {startedDisplay}
-                            </time>
-                          </>
-                        ) : (
-                          t("tasks.startedAtLabel", { time: startedDisplay })
-                        )}
-                      </p>
-                      <TaskLatestCompletion
-                        lastFinishedAt={task.lastFinishedAt}
-                        lastFinishedAtIso={task.lastFinishedAtIso}
-                        lastDurationMs={task.lastDurationMs}
-                        startedAt={task.startedAt}
-                        hasActiveRun={task.hasActiveRun}
-                      />
-                    </div>
+                  <td className="min-w-[195px] space-y-1 px-3 py-2.5 align-top">
+                    <TaskActiveProgress task={task} name={taskTitle} />
+                    <TaskLatestRun task={task} databaseRepair={databaseRepair} />
                   </td>
 
                   <td className="w-[1%] whitespace-nowrap px-3 py-2.5 text-right align-top">
@@ -354,7 +179,7 @@ export const TasksTable = React.memo(function TasksTable({
                       canManageRsyncVersioning={canManageRsyncVersioning}
                       canManageRcloneVersioning={canManageRcloneVersioning}
                       canManageComposedSetup={canManageComposedSetup}
-                      databaseRepair={databaseRepairs?.get(task.id)}
+                      databaseRepair={databaseRepair}
                       canManageDatabaseRepair={canManageDatabaseRepair}
                       onOpenDatabaseRepair={onOpenDatabaseRepair}
                       onOpenHistory={onViewHistory}

@@ -342,15 +342,16 @@ func parseNullableTaskUint(raw json.RawMessage, field string) (*uint, bool, erro
 }
 
 type taskPolicyResponse struct {
-	ID   uint   `json:"id"`
-	Name string `json:"name"`
+	ID      uint   `json:"id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
 }
 
 func taskPolicyResponseFor(policy *model.Policy) *taskPolicyResponse {
 	if policy == nil {
 		return nil
 	}
-	return &taskPolicyResponse{ID: policy.ID, Name: policy.Name}
+	return &taskPolicyResponse{ID: policy.ID, Name: policy.Name, Enabled: policy.Enabled}
 }
 
 func sanitizeTaskForResponse(taskEntity model.Task) model.Task {
@@ -362,8 +363,16 @@ func sanitizeTaskForResponse(taskEntity model.Task) model.Task {
 }
 
 type taskLatestTerminalMeta struct {
+	ID         *uint
+	Status     *string
 	FinishedAt *time.Time
 	DurationMs *int64
+}
+
+type taskDatabaseRepairSummary struct {
+	State                string     `json:"state"`
+	ReadyAt              *time.Time `json:"ready_at,omitempty"`
+	LastFinishedRelation string     `json:"last_finished_relation"`
 }
 
 // taskResponse embeds the stable Task JSON shape and adds only explicit safe
@@ -374,6 +383,8 @@ type taskResponse struct {
 	model.Task
 	// Authoritative on list and detail reads; omitted from partial write responses.
 	HasActiveRun              *bool                                 `json:"has_active_run,omitempty"`
+	ActiveRunStatus           *string                               `json:"active_run_status,omitempty"`
+	ActiveStartedAt           *time.Time                            `json:"active_started_at,omitempty"`
 	Policy                    *taskPolicyResponse                   `json:"policy,omitempty"`
 	Revision                  string                                `json:"revision"`
 	ExecutorSettings          any                                   `json:"executor_settings"`
@@ -381,6 +392,9 @@ type taskResponse struct {
 	ExecutorSecretsConfigured any                                   `json:"executor_secrets_configured"`
 	LastFinishedAt            *time.Time                            `json:"last_finished_at,omitempty"`
 	LastDurationMs            *int64                                `json:"last_duration_ms,omitempty"`
+	LastFinishedRunID         *uint                                 `json:"last_finished_run_id,omitempty"`
+	LastFinishedStatus        *string                               `json:"last_finished_status,omitempty"`
+	DatabaseRepair            *taskDatabaseRepairSummary            `json:"database_repair,omitempty"`
 	RsyncPublication          *backupasset.RsyncVersioningSummary   `json:"rsync_publication,omitempty"`
 	RclonePublication         *backupasset.RclonePublicationSummary `json:"rclone_publication,omitempty"`
 }
@@ -415,6 +429,8 @@ func (h *TaskHandler) taskResponseWithMetaTx(ctx context.Context, tx *gorm.DB, t
 	if meta != nil {
 		response.LastFinishedAt = meta.FinishedAt
 		response.LastDurationMs = meta.DurationMs
+		response.LastFinishedRunID = meta.ID
+		response.LastFinishedStatus = meta.Status
 	}
 	if taskEntity.ExecutorType == backupsource.ExecutorType {
 		if cfg, err := backupsource.Decode(taskEntity.BackupSourcesJSON); err == nil {
@@ -479,15 +495,27 @@ func (h *TaskHandler) taskResponseWithMetaTx(ctx context.Context, tx *gorm.DB, t
 }
 
 type taskReadRow struct {
-	model.Task         `gorm:"embedded"`
-	LastFinishedAt     *time.Time `gorm:"column:last_finished_at"`
-	LastDurationMs     *int64     `gorm:"column:last_duration_ms"`
-	LatestVerifyStatus *string    `gorm:"column:latest_verify_status"`
-	LatestRunStatus    *string    `gorm:"column:latest_run_status"`
-	HasActiveRun       bool       `gorm:"-"`
+	model.Task            `gorm:"embedded"`
+	LastFinishedAt        *time.Time                 `gorm:"column:last_finished_at"`
+	LastFinishedCreatedAt *time.Time                 `gorm:"column:last_finished_created_at"`
+	LastFinishedRunID     *uint                      `gorm:"column:last_finished_run_id"`
+	LastFinishedStatus    *string                    `gorm:"column:last_finished_status"`
+	LastDurationMs        *int64                     `gorm:"column:last_duration_ms"`
+	LatestVerifyStatus    *string                    `gorm:"column:latest_verify_status"`
+	LatestRunStatus       *string                    `gorm:"column:latest_run_status"`
+	LatestRunID           *uint                      `gorm:"column:latest_run_id"`
+	LatestAnyRunID        *uint                      `gorm:"column:latest_any_run_id"`
+	HasActiveRun          bool                       `gorm:"-"`
+	ActiveRunStatus       *string                    `gorm:"-"`
+	ActiveStartedAt       *time.Time                 `gorm:"-"`
+	DatabaseRepair        *taskDatabaseRepairSummary `gorm:"-"`
 }
 
 func (row *taskReadRow) projectVerification() {
+	if row.DatabaseRepair != nil && row.DatabaseRepair.State == "ready" && (row.DatabaseRepair.LastFinishedRelation == "before_repair" || row.DatabaseRepair.LastFinishedRelation == "unknown" && row.LatestVerifyStatus != nil && *row.LatestVerifyStatus == "passed") {
+		row.VerifyStatus = "none"
+		return
+	}
 	if row.LatestVerifyStatus == nil {
 		if row.Status == model.TaskRunStatusFailed || row.Status == model.TaskRunStatusRetrying {
 			row.VerifyStatus = "none"
@@ -506,7 +534,7 @@ func (row taskReadRow) latestTerminalMeta() *taskLatestTerminalMeta {
 		return nil
 	}
 	finishedUTC := row.LastFinishedAt.UTC()
-	return &taskLatestTerminalMeta{FinishedAt: &finishedUTC, DurationMs: row.LastDurationMs}
+	return &taskLatestTerminalMeta{ID: row.LastFinishedRunID, Status: row.LastFinishedStatus, FinishedAt: &finishedUTC, DurationMs: row.LastDurationMs}
 }
 
 func (h *TaskHandler) taskResponsesTx(ctx context.Context, tx *gorm.DB, tasks []taskReadRow) []taskResponse {
@@ -515,37 +543,109 @@ func (h *TaskHandler) taskResponsesTx(ctx context.Context, tx *gorm.DB, tasks []
 		row.projectVerification()
 		response := h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
 		response.HasActiveRun = &row.HasActiveRun
+		response.ActiveRunStatus = row.ActiveRunStatus
+		response.ActiveStartedAt = row.ActiveStartedAt
+		response.DatabaseRepair = row.DatabaseRepair
 		responses = append(responses, response)
 	}
 	return responses
 }
 
+// projectTaskDatabaseRepairs only uses records still bound to the current task,
+// node, policy and target. UpdatedAt is the connecting-to-ready transition time.
+func projectTaskDatabaseRepairs(ctx context.Context, tx *gorm.DB, rows []taskReadRow) error {
+	if len(rows) == 0 || !tx.Migrator().HasTable(&model.DatabaseBackupRepair{}) {
+		return nil
+	}
+	ids := make([]uint, len(rows))
+	for i := range rows {
+		ids[i] = rows[i].ID
+	}
+	var repairs []model.DatabaseBackupRepair
+	if err := tx.WithContext(ctx).Where("task_id IN ?", ids).Find(&repairs).Error; err != nil {
+		return err
+	}
+	byID := make(map[uint]model.DatabaseBackupRepair, len(repairs))
+	for _, repair := range repairs {
+		byID[repair.TaskID] = repair
+	}
+	// Hidden or cross-node activity must not make an old terminal run look current.
+	active := make(map[uint]bool)
+	if len(repairs) > 0 {
+		hasRuns, err := hasTaskRunTable(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if hasRuns {
+			var activeIDs []uint
+			if err := tx.WithContext(ctx).Model(&model.TaskRun{}).Distinct("task_id").Where("task_id IN ? AND status IN ?", ids, model.TaskRunActiveStatuses()).Pluck("task_id", &activeIDs).Error; err != nil {
+				return err
+			}
+			for _, id := range activeIDs {
+				active[id] = true
+			}
+		}
+	}
+	for i := range rows {
+		row := &rows[i]
+		r, ok := byID[row.ID]
+		if !ok || row.Source != "policy" || row.ExecutorType != "rsync" || row.PolicyID == nil || *row.PolicyID != r.PolicyID || row.NodeID == 0 || row.NodeID != r.NodeID || row.RsyncTarget != r.NewTarget || (r.State != "ready" && r.State != "connecting" && r.State != "reserved") {
+			continue
+		}
+		summary := &taskDatabaseRepairSummary{State: r.State, LastFinishedRelation: "unknown"}
+		if r.State == "ready" && !r.UpdatedAt.IsZero() {
+			ready := r.UpdatedAt.UTC()
+			summary.ReadyAt = &ready
+			if !active[row.ID] && row.Status != model.TaskRunStatusRunning && row.Status != model.TaskRunStatusRetrying && row.LastFinishedRunID != nil && row.LatestRunID != nil && row.LatestAnyRunID != nil && *row.LastFinishedRunID == *row.LatestRunID && *row.LastFinishedRunID == *row.LatestAnyRunID && row.LastFinishedAt != nil && row.LastFinishedCreatedAt != nil && !row.LastFinishedCreatedAt.IsZero() && !row.LastFinishedAt.Before(*row.LastFinishedCreatedAt) && (row.LastRunAt == nil || !row.LastRunAt.After(*row.LastFinishedAt)) {
+				if row.LastFinishedAt.Before(ready) {
+					summary.LastFinishedRelation = "before_repair"
+				} else if row.LastFinishedCreatedAt.After(ready) {
+					summary.LastFinishedRelation = "after_repair"
+				}
+			}
+		}
+		row.DatabaseRepair = summary
+	}
+	return nil
+}
+
 // projectTaskActivity reads at most one row per task in the task snapshot.
-// The latest running progress is independent of pending or retrying activity.
-func projectTaskActivity(ctx context.Context, tx *gorm.DB, tasks []taskReadRow, hasRuns bool) error {
+// A running attempt takes precedence, otherwise use the newest active attempt.
+// Status, started time and progress always describe the same authorized row.
+func projectTaskActivity(ctx context.Context, tx *gorm.DB, tasks []taskReadRow, hasRuns, needOwnerFilter bool, userID uint) error {
 	ids := make([]uint, len(tasks))
 	for i := range tasks {
 		ids[i] = tasks[i].ID
 		tasks[i].Progress = nil
+		tasks[i].HasActiveRun = false
+		tasks[i].ActiveRunStatus = nil
+		tasks[i].ActiveStartedAt = nil
 	}
 	if !hasRuns || len(ids) == 0 {
 		return nil
 	}
 	var runs []struct {
-		TaskID   uint
-		Progress *int
+		TaskID    uint
+		Status    string
+		StartedAt *time.Time
+		Progress  *int
+	}
+	candidates := tx.WithContext(ctx).Table("task_runs AS visible_candidate").Select("visible_candidate.*")
+	if needOwnerFilter {
+		candidates = middleware.DrillRunVisibility(candidates, "visible_candidate", userID)
 	}
 	if err := tx.WithContext(ctx).Raw(`
-		SELECT active.task_id, running.progress
+		SELECT active.task_id, selected.status, selected.started_at,
+		  CASE WHEN selected.status = ? THEN selected.progress ELSE NULL END AS progress
 		FROM (
-		  SELECT candidate.task_id, MAX(CASE WHEN candidate.status = ? THEN candidate.id ELSE NULL END) AS running_id
-		  FROM task_runs AS candidate
+		  SELECT candidate.task_id, COALESCE(MAX(CASE WHEN candidate.status = ? THEN candidate.id ELSE NULL END), MAX(candidate.id)) AS selected_id
+		  FROM (?) AS candidate
 		  JOIN tasks AS task_entity ON task_entity.id = candidate.task_id
 		    AND task_entity.node_id = candidate.node_id_snapshot
 		  WHERE candidate.task_id IN ? AND candidate.node_id_snapshot > ? AND candidate.status IN ?
 		  GROUP BY candidate.task_id
-		) AS active LEFT JOIN task_runs AS running ON running.id = active.running_id`,
-		model.TaskRunStatusRunning, ids, model.TaskRunNodeIDLegacyUnknown, model.TaskRunActiveStatuses()).Scan(&runs).Error; err != nil {
+		) AS active JOIN task_runs AS selected ON selected.id = active.selected_id`,
+		model.TaskRunStatusRunning, model.TaskRunStatusRunning, candidates, ids, model.TaskRunNodeIDLegacyUnknown, model.TaskRunActiveStatuses()).Scan(&runs).Error; err != nil {
 		return err
 	}
 	byID := make(map[uint]*taskReadRow, len(tasks))
@@ -555,6 +655,11 @@ func projectTaskActivity(ctx context.Context, tx *gorm.DB, tasks []taskReadRow, 
 	for _, run := range runs {
 		row := byID[run.TaskID]
 		row.HasActiveRun = true
+		row.ActiveRunStatus = &run.Status
+		if run.StartedAt != nil {
+			started := run.StartedAt.UTC()
+			row.ActiveStartedAt = &started
+		}
 		row.Progress = run.Progress
 	}
 	return nil
@@ -597,7 +702,7 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 	if db.Name() == "sqlite" {
 		finishedOrder = sqliteTaskTimeOrder(finishedOrder)
 	}
-	return query.Select("tasks.*, latest_finished_runs.finished_at AS last_finished_at, latest_finished_runs.duration_ms AS last_duration_ms, latest_backup_run.verify_status AS latest_verify_status, latest_backup_run.status AS latest_run_status").Joins(
+	return query.Select("tasks.*, latest_finished_runs.id AS last_finished_run_id, latest_finished_runs.status AS last_finished_status, latest_finished_runs.created_at AS last_finished_created_at, latest_finished_runs.finished_at AS last_finished_at, latest_finished_runs.duration_ms AS last_duration_ms, latest_backup_run.id AS latest_run_id, latest_any_run.id AS latest_any_run_id, latest_backup_run.verify_status AS latest_verify_status, latest_backup_run.status AS latest_run_status").Joins(
 		`LEFT JOIN task_runs AS latest_finished_runs ON latest_finished_runs.id = (
 			SELECT candidate.id FROM task_runs AS candidate
 			WHERE candidate.task_id = tasks.id
@@ -605,7 +710,7 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 			  AND candidate.node_id_snapshot > ?
 			  AND candidate.finished_at IS NOT NULL
 			  AND candidate.status IN ?
-			  AND LOWER(COALESCE(candidate.trigger_type, '')) NOT IN ('restore', 'drill', 'migration')
+			  AND LOWER(TRIM(COALESCE(candidate.trigger_type, ''))) NOT IN ('restore', 'drill', 'migration')
 			ORDER BY `+finishedOrder+` DESC, candidate.id DESC LIMIT 1
 		)`, model.TaskRunNodeIDLegacyUnknown, model.TaskRunTerminalStatuses()).Joins(
 		`LEFT JOIN task_runs AS latest_backup_run ON latest_backup_run.id = (
@@ -615,7 +720,13 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 			  AND candidate.node_id_snapshot > ?
 			  AND LOWER(TRIM(COALESCE(candidate.trigger_type, ''))) NOT IN ('restore', 'drill', 'migration')
 			ORDER BY candidate.id DESC LIMIT 1
-		)`, model.TaskRunNodeIDLegacyUnknown)
+		)`, model.TaskRunNodeIDLegacyUnknown).Joins(
+		`LEFT JOIN task_runs AS latest_any_run ON latest_any_run.id = (
+			SELECT candidate.id FROM task_runs AS candidate
+			WHERE candidate.task_id = tasks.id
+			  AND LOWER(TRIM(COALESCE(candidate.trigger_type, ''))) NOT IN ('restore', 'drill', 'migration')
+			ORDER BY candidate.id DESC LIMIT 1
+		)`)
 }
 
 // List godoc
@@ -706,7 +817,10 @@ func (h *TaskHandler) List(c *gin.Context) {
 			return err
 		}
 
-		if err := projectTaskActivity(ctx, tx, tasks, hasRuns); err != nil {
+		if err := projectTaskActivity(ctx, tx, tasks, hasRuns, needFilter, middleware.CurrentUserID(c)); err != nil {
+			return err
+		}
+		if err := projectTaskDatabaseRepairs(ctx, tx, tasks); err != nil {
 			return err
 		}
 		for i := range tasks {
@@ -782,7 +896,10 @@ func (h *TaskHandler) Get(c *gin.Context) {
 			}
 		}
 		rows := []taskReadRow{row}
-		if err := projectTaskActivity(ctx, tx, rows, hasRuns); err != nil {
+		if err := projectTaskActivity(ctx, tx, rows, hasRuns, needFilter, middleware.CurrentUserID(c)); err != nil {
+			return err
+		}
+		if err := projectTaskDatabaseRepairs(ctx, tx, rows); err != nil {
 			return err
 		}
 		row = rows[0]
@@ -790,6 +907,9 @@ func (h *TaskHandler) Get(c *gin.Context) {
 		row.Node = row.Node.Sanitized()
 		response = h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
 		response.HasActiveRun = &row.HasActiveRun
+		response.ActiveRunStatus = row.ActiveRunStatus
+		response.ActiveStartedAt = row.ActiveStartedAt
+		response.DatabaseRepair = row.DatabaseRepair
 		redactTaskPreview(&response, allowPreview)
 		return nil
 	})
@@ -1586,6 +1706,11 @@ func (h *TaskHandler) Logs(c *gin.Context) {
 		return
 	}
 	query := h.db.Where("task_id = ?", id)
+	if middleware.CurrentRole(c) == "operator" {
+		visibleRuns := h.db.Model(&model.TaskRun{}).Select("task_runs.id").Where("task_runs.task_id = ?", id)
+		visibleRuns = middleware.DrillRunVisibility(visibleRuns, "task_runs", middleware.CurrentUserID(c))
+		query = query.Where("task_run_id IS NULL OR task_run_id IN (?)", visibleRuns)
+	}
 
 	if level := strings.TrimSpace(c.Query("level")); level != "" {
 		query = query.Where("LOWER(level) = LOWER(?)", level)

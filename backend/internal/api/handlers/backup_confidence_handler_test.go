@@ -232,6 +232,173 @@ func reasonCodes(item struct {
 	return codes
 }
 
+func TestBackupConfidenceRepairKeepsFailureHistoricalUntilNewFailure(t *testing.T) {
+	db := openBackupConfidenceTestDB(t)
+	if err := db.AutoMigrate(&model.DatabaseBackupRepair{}); err != nil {
+		t.Fatal(err)
+	}
+	policy, node, task := seedConfidencePolicy(t, db, "repair-confidence")
+	target := "/backup/repaired"
+	if err := db.Model(&task).Updates(map[string]any{"source": "policy", "rsync_target": target, "status": "failed"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	ready := time.Now().UTC().Add(-time.Hour)
+	old := addRun(t, db, task.ID, "failed", "manual", ready.Add(-time.Minute), "failed")
+	repair := model.DatabaseBackupRepair{TaskID: task.ID, NodeID: node.ID, PolicyID: policy.ID, NewTarget: target, State: "ready", CreatedAt: ready.Add(-time.Minute), UpdatedAt: ready}
+	if err := db.Create(&repair).Error; err != nil {
+		t.Fatal(err)
+	}
+	alert := model.Alert{NodeID: node.ID, NodeName: node.Name, TaskID: &task.ID, TaskRunID: &old.ID, PolicyName: policy.Name, Severity: "warning", Status: "open", ErrorCode: "XR-VRFY-001", Message: "old verification failure", TriggeredAt: ready.Add(-time.Minute)}
+	if err := db.Create(&alert).Error; err != nil {
+		t.Fatal(err)
+	}
+	resp, result := callBackupConfidence(t, db)
+	if resp.Code != 200 || len(result.Data.Items) != 1 {
+		t.Fatalf("response=%d %s", resp.Code, resp.Body.String())
+	}
+	item := result.Data.Items[0]
+	if codes := reasonCodes(item); codes["recent_backup_failed"] || codes["verify_failed"] || codes["verification_alert"] || !codes["no_successful_backup"] {
+		t.Fatalf("historical failure treated as current: %v", codes)
+	}
+	found := false
+	alertFound := false
+	for _, evidence := range item.Evidence {
+		if evidence.TaskRunID == old.ID && strings.Contains(evidence.Message, "修复前") {
+			found = true
+		}
+		if evidence.AlertID == alert.ID && strings.Contains(evidence.Message, "修复前") {
+			alertFound = true
+		}
+	}
+	if !alertFound {
+		t.Fatalf("historical alert missing: %+v", item.Evidence)
+	}
+	if !found {
+		t.Fatalf("historical failure missing: %+v", item.Evidence)
+	}
+	if err := db.Model(&old).UpdateColumn("executor_type_snapshot", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	resp, result = callBackupConfidence(t, db)
+	if resp.Code != 200 || len(result.Data.Items) != 1 || reasonCodes(result.Data.Items[0])["recent_run_failed"] {
+		t.Fatalf("legacy failure treated as current: %d %s", resp.Code, resp.Body.String())
+	}
+	addRun(t, db, task.ID, "failed", "manual", ready.Add(time.Minute), "failed")
+	resp, result = callBackupConfidence(t, db)
+	if resp.Code != 200 || len(result.Data.Items) != 1 || !reasonCodes(result.Data.Items[0])["recent_backup_failed"] || !reasonCodes(result.Data.Items[0])["verify_failed"] {
+		t.Fatalf("new failure omitted: %d %s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestBackupConfidenceVerificationAlertsRespectRepairBoundary(t *testing.T) {
+	db := openBackupConfidenceTestDB(t)
+	if err := db.AutoMigrate(&model.DatabaseBackupRepair{}); err != nil {
+		t.Fatal(err)
+	}
+	policy, node, task := seedConfidencePolicy(t, db, "repair-alert")
+	target := "/backup/repair-alert"
+	if err := db.Model(&task).Updates(map[string]any{"source": "policy", "rsync_target": target}).Error; err != nil {
+		t.Fatal(err)
+	}
+	ready := time.Now().UTC().Add(-time.Hour)
+	old := addRun(t, db, task.ID, "failed", "manual", ready.Add(-time.Minute), "failed")
+	tied := addRun(t, db, task.ID, "failed", "manual", ready, "failed")
+	newer := addRun(t, db, task.ID, "failed", "manual", ready.Add(time.Minute), "failed")
+	repair := model.DatabaseBackupRepair{TaskID: task.ID, NodeID: node.ID, PolicyID: policy.ID, NewTarget: target, State: "ready", CreatedAt: ready.Add(-time.Minute), UpdatedAt: ready}
+	if err := db.Create(&repair).Error; err != nil {
+		t.Fatal(err)
+	}
+	mkAlert := func(runID *uint, nodeID uint, code string) model.Alert {
+		t.Helper()
+		alert := model.Alert{NodeID: nodeID, NodeName: node.Name, TaskID: &task.ID, TaskRunID: runID, PolicyName: policy.Name, Severity: "warning", Status: "open", ErrorCode: code, Message: "verification failed", TriggeredAt: time.Now().UTC()}
+		if err := db.Create(&alert).Error; err != nil {
+			t.Fatal(err)
+		}
+		return alert
+	}
+	historical := mkAlert(&old.ID, node.ID, "XR-VRFY-001")
+	tie := mkAlert(&tied.ID, node.ID, "XR-VRFY-002")
+	newAlert := mkAlert(&newer.ID, node.ID, "XR-VRFY-003")
+	missing := mkAlert(nil, node.ID, "XR-VRFY-004")
+	wrongNode := mkAlert(&old.ID, node.ID+1, "XR-VRFY-005")
+	otherCode := mkAlert(&old.ID, node.ID, "XR-INTG-001")
+	alerts := []model.Alert{historical, tie, newAlert, missing, wrongNode, otherCode}
+	classified, err := historicalVerificationAlerts(db, alerts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, alert := range alerts {
+		if classified[alert.ID] != (alert.ID == historical.ID) {
+			t.Fatalf("unexpected historical classification for %+v: %v", alert, classified)
+		}
+	}
+	// The old alert remains visible as evidence but has no verification penalty.
+	item := buildBackupConfidenceItem(time.Now(), confidencePolicyContext{Policy: policy, OpenAlerts: []model.Alert{historical}, HistoricalVerifyAlerts: classified})
+	for _, reason := range item.Reasons {
+		if reason.Code == "verification_alert" {
+			t.Fatalf("historical verification penalized: %+v", item.Reasons)
+		}
+	}
+	found := false
+	for _, evidence := range item.Evidence {
+		if evidence.AlertID == historical.ID && strings.Contains(evidence.Message, "修复前") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("historical alert missing from evidence: %+v", item.Evidence)
+	}
+	item = buildBackupConfidenceItem(time.Now(), confidencePolicyContext{Policy: policy, OpenAlerts: []model.Alert{historical, tie}, HistoricalVerifyAlerts: classified})
+	found = false
+	for _, reason := range item.Reasons {
+		if reason.Code == "verification_alert" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("ambiguous alert must retain penalty: %+v", item.Reasons)
+	}
+	var unchanged model.Alert
+	if err := db.First(&unchanged, historical.ID).Error; err != nil || unchanged.Status != "open" {
+		t.Fatalf("alert mutated: %+v %v", unchanged, err)
+	}
+}
+
+func TestBackupConfidenceLatestDrillRequiresSandboxOwnership(t *testing.T) {
+	db := openBackupConfidenceTestDB(t)
+	policy, source, task := seedConfidencePolicy(t, db, "drill-visibility")
+	sandbox := model.Node{Name: "sandbox", Host: "sandbox", Username: "root", AuthType: "key", BackupDir: "sandbox"}
+	if err := db.Create(&sandbox).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.NodeOwner{UserID: 42, NodeID: source.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	backup := addRun(t, db, task.ID, "failed", "manual", time.Now().Add(-time.Hour), "none")
+	drill := addRun(t, db, task.ID, "failed", "drill", time.Now(), "none")
+	evidence := addDrillEvidence(t, db, policy, task, drill, "failed", false, "restore")
+	if err := db.Model(&evidence).Update("sandbox_node_id", sandbox.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	ctx.Set(middleware.CtxUserID, uint(42))
+	h := NewBackupConfidenceHandler(db)
+	check := func(owned []uint, filter bool, want uint) {
+		t.Helper()
+		run, err := h.loadLatestRun(ctx, []uint{task.ID}, owned, filter, "")
+		if err != nil || run == nil || run.ID != want {
+			t.Fatalf("latest=%+v err=%v want=%d", run, err, want)
+		}
+	}
+	check([]uint{source.ID}, true, backup.ID)
+	check(nil, false, drill.ID)
+	if err := db.Create(&model.NodeOwner{UserID: 42, NodeID: sandbox.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	check([]uint{source.ID, sandbox.ID}, true, drill.ID)
+}
+
 func TestBackupConfidenceHealthyWithBackupAndEligibleDrill(t *testing.T) {
 	db := openBackupConfidenceTestDB(t)
 	policy, _, task := seedConfidencePolicy(t, db, "policy-healthy", func(p *model.Policy) { p.RPOMinutes = 24 * 60 })

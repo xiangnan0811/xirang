@@ -40,7 +40,7 @@ func (h *WSHandler) ServeWS(c *gin.Context) {
 		if err != nil {
 			return ws.AccessScope{}, err
 		}
-		access := ws.AccessScope{Role: claims.Role}
+		access := ws.AccessScope{Role: claims.Role, UserID: claims.UserID}
 		if claims.Role != "operator" || h.db == nil {
 			return access, nil
 		}

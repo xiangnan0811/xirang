@@ -933,7 +933,7 @@ describe("useBackupAssetsState", () => {
     }
   );
 
-  it("repairs a missing exact recovery point without selecting a replacement", async () => {
+  it("reports a missing exact recovery point without dropping it from the route", async () => {
     listBackupRepositoriesMock.mockResolvedValue({
       items: [{ status: "available", value: repository }],
       nextCursor: null,
@@ -954,19 +954,9 @@ describe("useBackupAssetsState", () => {
       useBackupAssetsState({ token: "test-token", route, onRouteRepair })
     );
 
-    await waitFor(() =>
-      expect(onRouteRepair).toHaveBeenCalledWith({
-        reason: "recovery_point_missing",
-        translationKey: "backupAssets.errors.recoveryPointMissing",
-        patch: {
-          recoveryPointId: undefined,
-          parentEntryId: undefined,
-          entryId: undefined,
-        },
-      })
-    );
+    await waitFor(() => expect(result.current.semanticIssue?.reason).toBe("recovery_point_missing"));
+    expect(onRouteRepair).not.toHaveBeenCalled();
     expect(result.current.selectedRecoveryPoint).toBeNull();
-    expect(result.current.semanticIssue?.reason).toBe("recovery_point_missing");
     expect(getBackupAssetMock).not.toHaveBeenCalled();
     expect(listBackupAssetsMock).not.toHaveBeenCalled();
   });

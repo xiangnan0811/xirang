@@ -46,6 +46,7 @@ type repairView struct {
 	State                string              `json:"state"`
 	Reason               string              `json:"reason"`
 	BackupScope          string              `json:"backup_scope"`
+	AppProfile           string              `json:"app_profile"`
 	SourceType           string              `json:"source_type"`
 	TargetType           string              `json:"target_type"`
 	OldCopy              *databaseCopyStatus `json:"old_copy,omitempty"`
@@ -54,6 +55,7 @@ type repairView struct {
 	ConfigurationChanged bool                `json:"configuration_changed"`
 	CanResume            bool                `json:"can_resume"`
 	Affected             []uint              `json:"affected_task_ids,omitempty"`
+	ResumableTaskIDs     []uint              `json:"resumable_task_ids,omitempty"`
 }
 
 type databaseChange struct {
@@ -245,6 +247,7 @@ func loadRepairPlan(db *gorm.DB, id uint, admin, lock bool) (repairPlan, error) 
 	if err := query.First(&p, *selected.PolicyID).Error; err != nil {
 		return plan, err
 	}
+	v.AppProfile = p.AppProfile
 	legacy := p.BackupScope == "" && profile.LegacyExportSource(p.AppProfile, p.SourcePath)
 	var saved model.DatabaseBackupRepair
 	if err := query.Where("task_id = ?", id).Limit(1).Find(&saved).Error; err != nil {
@@ -406,6 +409,9 @@ func loadRepairPlan(db *gorm.DB, id uint, admin, lock bool) (repairPlan, error) 
 		}
 		if r.WasEnabled && t.CronSpec != "" && p.Enabled {
 			v.CanResume = true
+			if admin {
+				v.ResumableTaskIDs = append(v.ResumableTaskIDs, t.ID)
+			}
 		}
 		_, _ = fmt.Fprintf(hash, "/%d:%d:%s:%d:%s:%s", t.ID, t.UpdatedAt.UnixNano(), model.TaskRunBackupConfigFingerprint(t), r.RunID, r.NewTarget, r.State)
 		plan.changes = append(plan.changes, databaseChange{task: t, record: r})

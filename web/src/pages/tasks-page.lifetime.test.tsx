@@ -16,6 +16,7 @@ const { apiClientMock, batchTriggerMock, authRef, toastMock } = vi.hoisted(() =>
   },
   apiClientMock: {
     requestTaskBatchTriggerCredentialGrant: vi.fn(),
+    getTasks: vi.fn(),
   },
   batchTriggerMock: vi.fn(),
   authRef: {
@@ -186,6 +187,7 @@ describe("TasksPage confirm and batch lifetime", () => {
     authRef.current.ensureStepUpProof.mockReset();
     authRef.current.clearStepUpProof.mockReset();
     apiClientMock.requestTaskBatchTriggerCredentialGrant.mockReset();
+    apiClientMock.getTasks.mockReset().mockImplementation(async () => tasksRef.current.tasks);
     batchTriggerMock.mockReset();
     apiClientMock.requestTaskBatchTriggerCredentialGrant.mockResolvedValue([{ id: 1, status: "active" }]);
     batchTriggerMock.mockResolvedValue({
@@ -298,7 +300,7 @@ describe("TasksPage confirm and batch lifetime", () => {
   it("drops a Trigger settlement after a role A-B-A change", async () => {
     authRef.current.totpEnabled = false;
     const first = createDeferred<void>();
-    const second = createDeferred<void>();
+    const second = createDeferred<number>();
     const triggerTask = vi.fn()
       .mockReturnValueOnce(first.promise)
       .mockReturnValueOnce(second.promise);
@@ -306,7 +308,7 @@ describe("TasksPage confirm and batch lifetime", () => {
     const user = userEvent.setup();
     const view = render(pageTree(true));
 
-    await user.click(screen.getAllByRole("button", { name: "触发" })[0]);
+    await user.click(screen.getAllByRole("button", { name: /^(立即执行|立即备份)$/ })[0]);
     expect(triggerTask).toHaveBeenCalledTimes(1);
     const isCurrent = triggerTask.mock.calls[0]?.[1] as () => boolean;
     expect(isCurrent()).toBe(true);
@@ -323,10 +325,10 @@ describe("TasksPage confirm and batch lifetime", () => {
     expect(toastMock.error).not.toHaveBeenCalled();
     expect(toastMock.success).not.toHaveBeenCalled();
 
-    await user.click(screen.getAllByRole("button", { name: "触发" })[0]);
+    await user.click(screen.getAllByRole("button", { name: /^(立即执行|立即备份)$/ })[0]);
     expect(triggerTask).toHaveBeenCalledTimes(2);
     await act(async () => {
-      second.resolve();
+      second.resolve(26);
     });
     expect(toastMock.success).toHaveBeenCalledTimes(1);
   });
@@ -338,7 +340,7 @@ describe("TasksPage confirm and batch lifetime", () => {
     const user = userEvent.setup();
     const view = render(pageTree(false));
 
-    await user.click(screen.getAllByRole("button", { name: "触发" })[0]);
+    await user.click(screen.getAllByRole("button", { name: /^(立即执行|立即备份)$/ })[0]);
     const isCurrent = triggerTask.mock.calls[0]?.[1] as () => boolean;
     view.unmount();
     expect(isCurrent()).toBe(false);

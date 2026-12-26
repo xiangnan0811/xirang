@@ -7,6 +7,7 @@ import i18n from "@/i18n";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import type { DatabaseRepairPreview, TaskRecord } from "@/types/domain";
 import { TaskActionsMenu } from "./tasks-page.actions-menu";
+import { taskRunBlock, type TaskRunBlock } from "./tasks-page.actions-menu.utils";
 
 const failedTask: TaskRecord = {
   id: 2, name: "pgdb", policyName: "pgdb", policyId: 5, nodeId: 2, nodeName: "node", status: "failed",
@@ -55,7 +56,14 @@ function renderMenu(databaseRepair: DatabaseRepairLookup | undefined, options: {
 
 const actionName = (key: string) => i18n.t("databaseRepair.action.ariaLabel", { action: i18n.t(`databaseRepair.action.${key}`), name: "pgdb" });
 const retryButton = () => screen.queryByRole("button", { name: i18n.t("tasks.retry") });
-const triggerButton = () => screen.queryByRole("button", { name: i18n.t("tasks.trigger") });
+const triggerButton = () => screen.queryByRole("button", { name: i18n.t("tasks.triggerBackup") });
+const resumeButton = () => screen.queryByRole("button", { name: i18n.t("tasks.resume") });
+
+async function runFromMenu() {
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: i18n.t("tasks.moreActionsAriaLabel", { name: "pgdb" }) }));
+  await user.click(await screen.findByRole("menuitem", { name: i18n.t("tasks.runCurrentConfiguration") }));
+}
 
 describe("TaskActionsMenu database repair", () => {
   it("replaces retry and trigger with the repair for a target that cannot work", async () => {
@@ -108,11 +116,13 @@ describe("TaskActionsMenu database repair", () => {
     expect(screen.queryByRole("button", { name: actionName("reason") })).not.toBeInTheDocument();
   });
 
-  it("puts the reason first when blocked but still allows an explicit run", () => {
-    renderMenu(preview({ state: "blocked", reason: "manual_review", canRepair: false }));
+  it("puts the reason first when blocked but still allows an explicit run", async () => {
+    const handlers = renderMenu(preview({ state: "blocked", reason: "manual_review", canRepair: false }));
     expect(screen.getByRole("button", { name: actionName("reason") })).toBeEnabled();
     expect(retryButton()).not.toBeInTheDocument();
-    expect(triggerButton()).toBeEnabled();
+    expect(triggerButton()).not.toBeInTheDocument();
+    await runFromMenu();
+    expect(handlers.onTrigger).toHaveBeenCalledWith(2);
   });
 
   it("keeps the normal actions of a succeeding task when its check is blocked", () => {
@@ -121,13 +131,14 @@ describe("TaskActionsMenu database repair", () => {
     expect(screen.queryByRole("button", { name: actionName("reason") })).not.toBeInTheDocument();
   });
 
-  it("shows the reason before a retry that protected backups would block again", () => {
-    renderMenu(preview({ state: "not_applicable", reason: "", canRepair: false }), {
+  it("shows the reason before a retry that protected backups would block again", async () => {
+    const handlers = renderMenu(preview({ state: "not_applicable", reason: "", canRepair: false }), {
       task: { ...failedTask, lastError: "backup asset operation forbidden: legacy_fallback_blocked" },
     });
     expect(screen.getByRole("button", { name: actionName("reason") })).toBeEnabled();
     expect(retryButton()).not.toBeInTheDocument();
-    expect(triggerButton()).toBeEnabled();
+    await runFromMenu();
+    expect(handlers.onTrigger).toHaveBeenCalledWith(2);
   });
 
   it("offers preparation before the first run and ahead of resuming a paused task", () => {
@@ -140,5 +151,77 @@ describe("TaskActionsMenu database repair", () => {
     renderMenu(preview({}), { role });
     expect(screen.getByRole("button", { name: actionName("reason") })).toBeEnabled();
     expect(screen.queryByRole("button", { name: actionName("repair") })).not.toBeInTheDocument();
+  });
+});
+
+const repaired = (lastFinishedRelation: "before_repair" | "after_repair" | "unknown"): Partial<TaskRecord> => ({
+  databaseRepair: { state: "ready", lastFinishedRelation },
+  lastError: "backup asset operation forbidden: legacy_fallback_blocked",
+});
+
+describe("TaskActionsMenu next step", () => {
+  it("keeps the protected retry prominent and an ordinary run in the menu", async () => {
+    const handlers = renderMenu(undefined);
+    expect(retryButton()).toBeEnabled();
+    expect(triggerButton()).not.toBeInTheDocument();
+    await runFromMenu();
+    expect(handlers.onTrigger).toHaveBeenCalledWith(2);
+    expect(handlers.onRetry).not.toHaveBeenCalled();
+  });
+
+  it("asks for a new backup, not a retry, when the only failure predates the repair", async () => {
+    const handlers = renderMenu(preview({ state: "ready", reason: "", canRepair: false }), {
+      task: { ...failedTask, ...repaired("before_repair") },
+    });
+    expect(retryButton()).not.toBeInTheDocument();
+    await userEvent.setup().click(triggerButton()!);
+    expect(handlers.onTrigger).toHaveBeenCalledWith(2);
+  });
+
+  it("offers only enabling for a repaired task that is still paused", () => {
+    renderMenu(preview({ state: "ready", reason: "", canRepair: false }), {
+      task: { ...failedTask, ...repaired("before_repair"), enabled: false },
+    });
+    expect(resumeButton()).toBeEnabled();
+    expect(triggerButton()).not.toBeInTheDocument();
+    expect(retryButton()).not.toBeInTheDocument();
+  });
+
+  it("returns to retry when a run after the repair failed", () => {
+    renderMenu(preview({ state: "ready", reason: "", canRepair: false }), { task: { ...failedTask, ...repaired("after_repair") } });
+    expect(retryButton()).toBeEnabled();
+  });
+
+  it("continues an unfinished repair before its preview has loaded", () => {
+    renderMenu(undefined, {
+      task: { ...failedTask, enabled: false, databaseRepair: { state: "connecting", lastFinishedRelation: "unknown" } },
+    });
+    expect(screen.getByRole("button", {
+      name: i18n.t("databaseRepair.action.ariaLabel", { action: i18n.t("tasks.continueRepair"), name: "pgdb" }),
+    })).toBeEnabled();
+    expect(resumeButton()).not.toBeInTheDocument();
+  });
+
+  it("links to a disabled policy instead of enabling a task that still could not run", () => {
+    renderMenu(undefined, { task: { ...failedTask, enabled: false, policyEnabled: false }, role: "viewer" });
+    expect(screen.getByRole("link", { name: i18n.t("tasks.viewPolicyAriaLabel", { name: "pgdb" }) }))
+      .toHaveAttribute("href", "/app/policies?policyId=5");
+    expect(resumeButton()).not.toBeInTheDocument();
+  });
+});
+
+describe("taskRunBlock", () => {
+  it.each<[string, Partial<TaskRecord>, DatabaseRepairLookup | undefined, TaskRunBlock | null]>([
+    ["an active run on a paused task", { enabled: false, hasActiveRun: true }, undefined, "active"],
+    ["a paused task", { enabled: false }, undefined, "paused"],
+    ["a disabled policy on a paused task", { enabled: false, policyEnabled: false }, undefined, "policy_disabled"],
+    ["an unknown policy state", { policyEnabled: undefined }, undefined, null],
+    ["a chained task", { dependsOnTaskId: 1 }, undefined, "upstream"],
+    ["an unfinished repair without a preview", { databaseRepair: { state: "reserved", lastFinishedRelation: "unknown" } }, "error", "repair"],
+    ["a newer ready preview", { databaseRepair: { state: "connecting", lastFinishedRelation: "unknown" } }, preview({ state: "ready" }), null],
+    ["custom hooks awaiting manual review", {}, preview({ state: "blocked", reason: "manual_review" }), null],
+    ["a failed check", {}, "error", null],
+  ])("decides whether %s can run", (_name, overrides, repair, expected) => {
+    expect(taskRunBlock({ ...failedTask, ...overrides }, repair)).toBe(expected);
   });
 });

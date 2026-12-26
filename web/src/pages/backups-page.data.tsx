@@ -99,7 +99,7 @@ function BackupsDataWorkspace({
   };
 
   const fileSources = useBackupFileSources({ token, route: resolvedRoute, onRoutePatch: handleRoutePatch });
-  const browseState = fileSources.selectedVersion?.browseState ?? null;
+  const browseState = fileSources.requestedPointUnavailable ? "unavailable" : fileSources.selectedVersion?.browseState ?? null;
   const controllerRoute = gateBackupAssetsBrowseRoute(resolvedRoute, browseState);
   const controller = useBackupAssetsState({
     token,
@@ -146,6 +146,8 @@ function BackupsDataWorkspace({
             selectedNodeId={resolvedRoute.nodeId}
             selectedBackupSetId={resolvedRoute.backupSetId}
             selectedRecoveryPointId={resolvedRoute.recoveryPointId}
+            requestedPointUnavailable={fileSources.requestedPointUnavailable}
+            onLeaveRequestedPoint={fileSources.leaveRequestedPoint}
             onSelectNode={fileSources.selectNode}
             onSelectSet={fileSources.selectSet}
             onSelectVersion={fileSources.selectVersion}

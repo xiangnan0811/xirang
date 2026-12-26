@@ -119,7 +119,7 @@ func TestGuidedNotificationExcludedFromSharedTimeline(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rows, err := NewHealthIncidentTimelineHandler(db).recentDeliveryFailures(db, now.Add(-time.Hour), nil, false)
+	rows, err := NewHealthIncidentTimelineHandler(db).recentDeliveryFailures(db, now.Add(-time.Hour), nil, false, 0)
 	if err != nil || len(rows) != 1 || rows[0].AlertID != alerts[1].ID {
 		t.Fatalf("shared delivery failures: %+v, %v", rows, err)
 	}

@@ -31,6 +31,8 @@ import {
 
 type ResourceStatus = "idle" | "loading" | "loading_more" | "ready" | "blocked" | "permission_denied" | "error";
 type ResourceKind = "nodes" | "sets" | "versions";
+/** `not_found` is the server's answer for this exact point: it is gone or not visible to this user. */
+type PointResolutionStatus = "idle" | "loading" | "ready" | "blocked" | "error" | "not_found";
 interface SourceResource<T> {
   key: string;
   status: ResourceStatus;
@@ -38,7 +40,7 @@ interface SourceResource<T> {
   nextCursor: string | null;
   pageError: "retryable" | "permission_denied" | null;
 }
-interface LegacyResolutionResource { key: string; status: ResourceStatus }
+interface LegacyResolutionResource { key: string; status: PointResolutionStatus }
 interface LegacyResolutionRequest {
   key: string;
   controller: AbortController;
@@ -95,16 +97,42 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
     }));
   }
   const refreshGeneration = (refreshVersion ?? shared?.refreshVersion ?? 0) + listGeneration;
-  const legacyResolutionRequired = token !== null && token !== "" && route.recoveryPointId !== undefined &&
-    (route.nodeId === undefined || route.backupSetId === undefined);
-  const legacyResolutionKey = legacyResolutionRequired ? `recovery-point:${token}:${route.recoveryPointId}:${refreshGeneration}` : "idle";
-  const activeLegacyResolution = legacyResolution.key === legacyResolutionKey
-    ? legacyResolution
-    : { key: legacyResolutionKey, status: legacyResolutionRequired ? "loading" as const : "idle" as const };
+  const legacyResolutionKey = token && route.recoveryPointId !== undefined
+    ? `recovery-point:${token}:${route.recoveryPointId}:${refreshGeneration}`
+    : "idle";
+  const pointResolution = legacyResolution.key === legacyResolutionKey ? legacyResolution.status : null;
+  const hierarchyUnresolved = legacyResolutionKey !== "idle" && (route.nodeId === undefined || route.backupSetId === undefined);
+  // Once the point is known to be gone, the remaining source levels load normally so another version can be chosen.
+  const awaitingHierarchy = hierarchyUnresolved && pointResolution !== "not_found";
   const nodesKey = token ? `nodes:${token}:${refreshGeneration}` : "idle";
   const activeNodes = nodes.key === nodesKey
     ? nodes
     : emptyResource<BackupFileSourceNode>(nodesKey, token ? "loading" : "idle");
+  const setsKey = token && route.nodeId !== undefined && !awaitingHierarchy ? `sets:${token}:${route.nodeId}:${refreshGeneration}` : "idle";
+  const activeSets = sets.key === setsKey
+    ? sets
+    : emptyResource<BackupFileSourceSet>(setsKey, token && route.nodeId !== undefined && !awaitingHierarchy ? "loading" : "idle");
+  const selectedSet = route.backupSetId === undefined
+    ? activeSets.status === "ready" && activeSets.nextCursor === null && activeSets.items.length === 1
+      ? activeSets.items[0]
+      : null
+    : activeSets.items.find((item) => item.backupSetId === route.backupSetId) ?? null;
+  const selectedNodeId = route.nodeId;
+  const selectedSetId = selectedSet?.backupSetId ?? null;
+  const versionsKey = token && selectedSetId ? `versions:${token}:${selectedSetId}:${refreshGeneration}:${versionsGeneration}` : "idle";
+  const activeVersions = versions.key === versionsKey
+    ? versions
+    : emptyResource<BackupFileSourceVersion>(versionsKey, token && selectedSetId ? "loading" : "idle");
+  // The complete lists no longer contain the requested point. Only the server can tell a removed point from a
+  // link whose source coordinates never matched, so it is asked before anything is dropped from the route.
+  const requestedPointUnlisted = route.recoveryPointId !== undefined && (
+    (route.nodeId !== undefined && isComplete(activeNodes) && !activeNodes.items.some((item) => item.nodeId === route.nodeId)) ||
+    (route.backupSetId !== undefined && isComplete(activeSets) && selectedSet === null) ||
+    (selectedSet !== null && isComplete(activeVersions) &&
+      !activeVersions.items.some((item) => item.recoveryPointId === route.recoveryPointId))
+  );
+  const legacyResolutionRequired = legacyResolutionKey !== "idle" && (hierarchyUnresolved || requestedPointUnlisted);
+  const legacyResolutionStatus: PointResolutionStatus = legacyResolutionRequired ? pointResolution ?? "loading" : "idle";
 
   useEffect(() => {
     if (!legacyResolutionRequired || !token || route.recoveryPointId === undefined) return;
@@ -136,7 +164,7 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
           return;
         }
         setLegacyResolution({ key: legacyResolutionKey, status: "ready" });
-        const patch = resolveBackupAssetsLegacySourceRoute({
+        const patch: Partial<BackupAssetsRouteState> = resolveBackupAssetsLegacySourceRoute({
           nodeId: route.nodeId,
           backupSetId: route.backupSetId,
           repositoryId: route.repositoryId,
@@ -146,34 +174,24 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
           entryId: route.entryId,
         }, resolved.value);
         const exactResolvedPoint = patch.recoveryPointId === resolved.value.recoveryPointId;
+        // The route already names this exact source; the lists just do not show it.
+        if (exactResolvedPoint && route.nodeId === patch.nodeId && route.backupSetId === patch.backupSetId) return;
         onRoutePatchRef.current(
           resolved.value.browseState === "browsable" || !exactResolvedPoint
             ? patch
-            : {
-                nodeId: resolved.value.nodeId,
-                backupSetId: resolved.value.backupSetId,
-                repositoryId: undefined,
-                taskId: undefined,
-                recoveryPointId: undefined,
-                parentEntryId: undefined,
-                entryId: undefined,
-                exportJobId: undefined,
-              },
+            // Keep the requested version selected so its state is explained; only its contents are out of reach.
+            : { ...patch, parentEntryId: undefined, entryId: undefined, exportJobId: undefined },
           { replace: true },
         );
       })
       .catch((error: unknown) => {
         if (!active || activeRequest.controller.signal.aborted || legacyRequestRef.current !== activeRequest || isAbort(error)) return;
         const mapped = mapBackupAssetsError(error, "recovery_point");
-        if (mapped.code === "not_found" || mapped.code === "permission_denied") {
-          setLegacyResolution({
-            key: legacyResolutionKey,
-            status: mapped.code === "permission_denied" ? "permission_denied" : "error",
-          });
-          onRoutePatchRef.current(clearBackupAssetsLegacySourceRoute(), { replace: true });
-          return;
-        }
-        setLegacyResolution({ key: legacyResolutionKey, status: "error" });
+        // The route keeps the requested point; choosing another version is up to the user.
+        setLegacyResolution({
+          key: legacyResolutionKey,
+          status: mapped.code === "not_found" || mapped.code === "permission_denied" ? "not_found" : "error",
+        });
       });
     return () => {
       active = false;
@@ -211,15 +229,10 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
     return () => abort.abort();
   }, [nodesKey, token]);
 
-  const setsKey = token && route.nodeId !== undefined && !legacyResolutionRequired ? `sets:${token}:${route.nodeId}:${refreshGeneration}` : "idle";
-  const activeSets = sets.key === setsKey
-    ? sets
-    : emptyResource<BackupFileSourceSet>(setsKey, token && route.nodeId !== undefined && !legacyResolutionRequired ? "loading" : "idle");
-
   useEffect(() => {
     pageControllers.current.sets?.abort();
     pageControllers.current.sets = null;
-    if (!token || route.nodeId === undefined || legacyResolutionRequired) return;
+    if (!token || route.nodeId === undefined || awaitingHierarchy) return;
     const abort = new AbortController();
     apiClient.listBackupFileSourceSets(token, route.nodeId, { limit: 100, signal: abort.signal })
       .then((page) => { if (!abort.signal.aborted) setSets(resourceFrom(page, setsKey)); })
@@ -227,19 +240,8 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
         if (!abort.signal.aborted && !isAbort(error)) setSets(emptyResource(setsKey, sourceErrorStatus(error, "repositories")));
       });
     return () => abort.abort();
-  }, [legacyResolutionRequired, route.nodeId, setsKey, token]);
+  }, [awaitingHierarchy, route.nodeId, setsKey, token]);
 
-  const selectedSet = route.backupSetId === undefined
-    ? activeSets.status === "ready" && activeSets.nextCursor === null && activeSets.items.length === 1
-      ? activeSets.items[0]
-      : null
-    : activeSets.items.find((item) => item.backupSetId === route.backupSetId) ?? null;
-  const selectedNodeId = route.nodeId;
-  const selectedSetId = selectedSet?.backupSetId ?? null;
-  const versionsKey = token && selectedSetId ? `versions:${token}:${selectedSetId}:${refreshGeneration}:${versionsGeneration}` : "idle";
-  const activeVersions = versions.key === versionsKey
-    ? versions
-    : emptyResource<BackupFileSourceVersion>(versionsKey, token && selectedSetId ? "loading" : "idle");
   useEffect(() => {
     pageControllers.current.versions?.abort();
     pageControllers.current.versions = null;
@@ -422,6 +424,8 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
     }
   }, [activeVersions, autoPaginationPaused.versions, requestMoreVersions, route.recoveryPointId, selectedSet]);
 
+  const sourcesBlocked = legacyResolutionStatus === "blocked" || legacyResolutionStatus === "error" ||
+    isBlocked(activeNodes.status) || isBlocked(activeSets.status) || isBlocked(activeVersions.status);
   const projection = useMemo(() => projectBackupFileSourceSelection({
     nodes: activeNodes.items,
     sets: activeSets.items,
@@ -432,10 +436,14 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
     nodesComplete: activeNodes.nextCursor === null,
     setsComplete: activeSets.nextCursor === null,
     versionsComplete: activeVersions.nextCursor === null,
-    blocked: isBlocked(activeLegacyResolution.status) || isBlocked(activeNodes.status) || isBlocked(activeSets.status) || isBlocked(activeVersions.status),
-  }), [activeLegacyResolution.status, activeNodes, activeSets, activeVersions, route.backupSetId, route.nodeId, route.recoveryPointId, selectedSet]);
+    blocked: sourcesBlocked,
+  }), [activeNodes, activeSets, activeVersions, route.backupSetId, route.nodeId, route.recoveryPointId, selectedSet, sourcesBlocked]);
+  /** The exact version named by the route is gone or not visible. It stays in the route until the user leaves it. */
+  const requestedPointUnavailable = projection.selectedVersion === null &&
+    (legacyResolutionStatus === "not_found" || (legacyResolutionStatus === "ready" && requestedPointUnlisted));
 
   useEffect(() => {
+    if (requestedPointUnlisted) return;
     const nodeResolved = route.nodeId === undefined ||
       activeNodes.items.some((item) => item.nodeId === route.nodeId) || activeNodes.nextCursor === null;
     const setResolved = route.backupSetId === undefined ||
@@ -447,16 +455,20 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
     if (route.recoveryPointId !== undefined && selectedSet !== null && (activeVersions.status !== "ready" || !versionResolved)) return;
     const repair = reconcileBackupAssetsSourceRoute(route, activeNodes.items, activeSets.items, activeVersions.items);
     if (repair) onRoutePatch(repair, { replace: true });
-  }, [activeNodes, activeSets, activeVersions, onRoutePatch, route, selectedSet]);
+  }, [activeNodes, activeSets, activeVersions, onRoutePatch, requestedPointUnlisted, route, selectedSet]);
 
-  const loading = resolvingNode || resolvingSet || resolvingVersion || activeLegacyResolution.status === "loading" || activeNodes.status === "loading" || activeSets.status === "loading" || activeVersions.status === "loading" ||
+  const loading = resolvingNode || resolvingSet || resolvingVersion || legacyResolutionStatus === "loading" || activeNodes.status === "loading" || activeSets.status === "loading" || activeVersions.status === "loading" ||
     (activeNodes.status === "loading_more" && route.nodeId !== undefined && !activeNodes.items.some((item) => item.nodeId === route.nodeId)) ||
     (activeSets.status === "loading_more" && route.backupSetId !== undefined && !activeSets.items.some((item) => item.backupSetId === route.backupSetId)) ||
     (activeVersions.status === "loading_more" && route.recoveryPointId !== undefined && !activeVersions.items.some((item) => item.recoveryPointId === route.recoveryPointId));
-  const permissionDenied = activeLegacyResolution.status === "permission_denied" || activeNodes.status === "permission_denied" || activeSets.status === "permission_denied" ||
+  const permissionDenied = activeNodes.status === "permission_denied" || activeSets.status === "permission_denied" ||
     activeVersions.status === "permission_denied";
+  // An unavailable point does not block the sources themselves; they stay usable for choosing another version.
+  const sourceStatus = requestedPointUnavailable && !sourcesBlocked && projection.status === "blocked" ? "ready" as const : projection.status;
   return {
-    status: permissionDenied ? "permission_denied" as const : loading ? "loading" as const : projection.status,
+    status: permissionDenied ? "permission_denied" as const : loading ? "loading" as const : sourceStatus,
+    requestedPointUnavailable: requestedPointUnavailable && !loading,
+    leaveRequestedPoint: () => onRoutePatch(clearBackupAssetsLegacySourceRoute()),
     nodes: activeNodes.items,
     sets: projection.sets,
     versions: projection.versions,
@@ -478,7 +490,7 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
       activeNodes.pageError === "permission_denied" ||
       activeSets.pageError === "permission_denied" ||
       activeVersions.pageError === "permission_denied",
-    canRetry: !permissionDenied && !loading && projection.status === "blocked",
+    canRetry: !permissionDenied && !loading && sourceStatus === "blocked",
     retry: () => setListGeneration((generation) => generation + 1),
     /** Why the selected set's version list is incomplete, for surfaces that offer their own retry. */
     versionsFailure: versionsFailure(activeVersions),
@@ -528,6 +540,10 @@ function versionsFailure(resource: SourceResource<BackupFileSourceVersion>): Bac
   if (resource.status === "permission_denied" || resource.pageError === "permission_denied") return "permission_denied";
   if (resource.status === "error" || resource.status === "blocked") return "refresh";
   return resource.pageError === "retryable" ? "page" : null;
+}
+
+function isComplete<T>(resource: SourceResource<T>): boolean {
+  return resource.status === "ready" && resource.nextCursor === null;
 }
 
 function isAbort(error: unknown): boolean {

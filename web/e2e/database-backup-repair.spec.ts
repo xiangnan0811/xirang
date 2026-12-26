@@ -16,46 +16,65 @@ for (const width of [390, 1440]) {
     const task = { ...standardTasks[0], name: "PostgreSQL", status: "failed", rsync_source: "/tmp/xirang-docker-pg-backup.sql", last_error: "legacy_fallback_blocked" };
     const writes: string[] = [];
     let ready = false;
-    await page.route(/\/api\/v1\/tasks(?:\/1(?:\/(?:database-repair|runs))?)?(?:\?.*)?$/, async (route) => {
+    let enabled = true;
+    let submitted = false;
+    await page.route(/\/api\/v1\/tasks(?:\/1(?:\/(?:database-repair|runs|resume|trigger))?)?(?:\?.*)?$/, async (route) => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
       if (request.method() === "POST") {
         writes.push(path);
+        if (path.endsWith("/resume")) {
+          expect(ready && !enabled).toBe(true);
+          enabled = true;
+          return route.fulfill({ json: { code: 200, data: {} } });
+        }
+        if (path.endsWith("/trigger")) {
+          expect(ready && enabled && !submitted).toBe(true);
+          expect(new URL(request.url()).searchParams.get("mode")).toBe("backup");
+          submitted = true;
+          return route.fulfill({ status: 202, json: { code: 202, data: { run_id: 26 } } });
+        }
         expect(request.postDataJSON()).toEqual({ revision: "r1", resume_schedule: false });
         ready = true;
+        enabled = false;
       }
       const success = { id: 6, task_id: 1, trigger_type: "manual", status: "success", created_at: "2026-11-30T13:22:33Z" };
       const failure = { id: 24, task_id: 1, trigger_type: "manual", status: "failed", legacy_reason: "rsync_export_requires_directory", created_at: "2026-12-24T12:00:00Z" };
       const runs = new URL(request.url()).searchParams.get("status") === "success" ? [success] : [failure, success];
+      const current = { ...task, enabled, has_active_run: submitted, status: submitted ? "running" : "failed",
+        last_finished_run_id: 24, last_finished_status: "failed", last_finished_at: failure.created_at,
+        rsync_source: ready ? "" : task.rsync_source,
+        database_repair: ready ? { state: "ready", ready_at: "2026-12-26T00:27:00Z", last_finished_relation: "before_repair" } : undefined };
       const data = path.endsWith("/database-repair") ? {
         task_id: 1, revision: "r1", state: ready ? "ready" : "available", reason: ready ? "" : "legacy_export_source",
         configuration_changed: !ready,
         current_hosts: { 1: "192.0.2.20" },
         old_copy: { status: "present", run_id: 6, size: 90674951, location: "/backup/old", integrity: "unchecked", configuration_changed: !ready },
-        new_location: "/backup/new", can_repair: !ready, can_resume: !ready, affected_task_ids: [1],
-      } : path.endsWith("/runs") ? runs : path.endsWith("/tasks/1") ? task : [task];
+        new_location: "/backup/new", app_profile: "docker-postgres", can_repair: !ready, can_resume: !ready,
+        affected_task_ids: ready ? [] : [1], resumable_task_ids: ready ? [] : [1],
+      } : path.endsWith("/runs") ? runs : path.endsWith("/tasks/1") ? current : [current];
       await route.fulfill({ json: Array.isArray(data)
         ? { code: 200, data, total: data.length, page: 1, page_size: 100 }
         : { code: 200, data } });
     });
-    await page.route("**/api/v1/tasks/1/trigger", (route) => { writes.push("trigger"); return route.abort(); });
     await page.goto("/app/tasks");
     const card = page.getByRole("article", { name: "PostgreSQL" });
-    const repair = card.getByRole("button", { name: /处理备份问题.*PostgreSQL/ });
+    const repair = card.getByRole("button", { name: /修复配置/ });
     await expect(repair).toBeVisible();
     // The task row still carries the pass of run #6, which must not be shown as the result of the failure.
     await expect(card.getByText(zh.tasks.verifyPassed, { exact: true })).toHaveCount(0);
-    for (const name of [zh.tasks.trigger, zh.tasks.retry, zh.tasks.resume]) {
+    for (const name of [zh.tasks.trigger, zh.tasks.triggerBackup, zh.tasks.retry, zh.tasks.resume]) {
       await expect(card.getByRole("button", { name, exact: true })).toHaveCount(0);
     }
     await repair.click();
     const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("192.0.2.20");
+    await expect(dialog.getByText("/backup/old", { exact: true })).not.toBeVisible();
+    const details = dialog.locator("summary").filter({ hasText: zh.databaseRepair.details });
+    await details.click();
     await expect(dialog.getByText("/backup/old", { exact: true })).toBeVisible();
-    await expect(dialog.getByText(zh.databaseRepair.configurationChanged.title, { exact: true })).toBeVisible();
-    await expect(dialog).toContainText(zh.databaseRepair.configurationChanged.thisTask.replace("{{id}}", "6"));
-    await expect(dialog).toContainText(`#1 PostgreSQL，当前节点：${task.node.name}`);
-    await expect(dialog).toContainText(/最近一次执行.{0,20}失败\s*2026-12-24/);
-    await expect(dialog).toContainText(/最近一次成功.{0,20}成功\s*2026-11-30/);
+    await expect(dialog.getByText("/backup/new", { exact: true })).toBeVisible();
+    await details.click();
     expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
     await page.screenshot({ path: info.outputPath("repair.png") });
     expect(writes).toEqual([]);
@@ -69,7 +88,7 @@ for (const width of [390, 1440]) {
       const url = `/api/v1/asset-content/${"d".repeat(32)}`;
       await page.route("**/api/v1/tasks/1/database-repair/verify", (route) => route.fulfill({ json: { code: 200, data: {
         task_id: 1, revision: "r1", state: "available", reason: "legacy_export_source", can_repair: true, can_resume: true,
-        affected_task_ids: [1], configuration_changed: true,
+        affected_task_ids: [1], configuration_changed: true, resumable_task_ids: [1], app_profile: "docker-postgres",
         current_hosts: { 1: "192.0.2.20" }, new_location: "/backup/new",
         old_copy: { status: "present", size, run_id: 6, integrity: "passed", location: "/backup/old", configuration_changed: true },
       } } }));
@@ -103,20 +122,25 @@ for (const width of [390, 1440]) {
       expect(ranges).toEqual(["bytes=0-67108863", "bytes=67108864-90674950"]);
       expect(createHash("sha256").update(await readFile(await file.path())).digest("hex")).toBe(digest.digest("hex"));
     }
-    const confirm = dialog.getByRole("button", { name: "准备新备份目录", exact: true });
-    await expect(dialog.getByText("/backup/new", { exact: true })).toBeVisible();
+    const confirm = dialog.getByRole("button", { name: zh.databaseRepair.confirm, exact: true });
     await expect(dialog).toContainText("192.0.2.20");
     await confirm.scrollIntoViewIfNeeded();
     await expect(dialog.getByRole("checkbox", { name: zh.databaseRepair.plan.resume })).toBeInViewport();
     await page.screenshot({ path: info.outputPath("schedule.png") });
     await confirm.click();
-    await expect(dialog.getByText(/备份目录已准备好/)).toBeVisible();
+    await expect(dialog.getByRole("button", { name: zh.databaseRepair.enableTask })).toBeVisible();
     expect(writes).toEqual(["/api/v1/tasks/1/database-repair"]);
-    await expect(dialog.getByText(zh.databaseRepair.configurationChanged.title, { exact: true })).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("paused.png") });
+    await dialog.getByRole("button", { name: zh.databaseRepair.enableTask }).click();
+    await expect(dialog.getByRole("button", { name: zh.databaseRepair.backupNow })).toBeVisible();
+    expect(writes).toEqual(["/api/v1/tasks/1/database-repair", "/api/v1/tasks/1/resume"]);
+    await expect(card.getByRole("button", { name: zh.tasks.retry, exact: true })).toHaveCount(0);
+    await dialog.getByRole("button", { name: zh.databaseRepair.backupNow }).click();
+    await expect(dialog).toContainText("#26");
+    expect(writes).toEqual(["/api/v1/tasks/1/database-repair", "/api/v1/tasks/1/resume", "/api/v1/tasks/1/trigger"]);
     await page.keyboard.press("Escape");
-    // The old failure stays on record but no longer decides the next action.
+    await page.reload();
     await expect(repair).toHaveCount(0);
-    await expect(card.getByRole("button", { name: zh.tasks.retry, exact: true })).toBeVisible();
     await page.goto("/app/logs?task=1");
     await page.getByRole("button", { name: "诊断报告" }).click();
     const report = page.getByRole("textbox", { name: "诊断报告预览" });

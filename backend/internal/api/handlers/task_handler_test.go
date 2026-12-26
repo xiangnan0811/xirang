@@ -421,7 +421,7 @@ func assertTaskReadResponseDoesNotLeak(t *testing.T, body string, forbidden []st
 
 func TestTaskListPolicyProjectionIsSafeForEveryRole(t *testing.T) {
 	db := openTaskHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}, &model.RestoreDrillEvidence{}); err != nil {
 		t.Fatalf("初始化测试数据表失败: %v", err)
 	}
 
@@ -1963,7 +1963,7 @@ func TestTaskListAndGetIncludeLatestTerminalRunMetadata(t *testing.T) {
 
 func TestTaskListSortByRecentActivityLastFinishedAtAndLastRunAt(t *testing.T) {
 	db := openTaskHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}, &model.RestoreDrillEvidence{}); err != nil {
 		t.Fatalf("初始化测试表失败: %v", err)
 	}
 
@@ -2662,7 +2662,7 @@ func TestTaskHandlerListAndGetUseConsistentSnapshotTxForVersioningSummary(t *tes
 func TestTaskHandlerGetEnforcesSnapshotOwnershipInsideTransaction(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := openTaskHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.Node{}, &model.NodeOwner{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}); err != nil {
+	if err := db.AutoMigrate(&model.Node{}, &model.NodeOwner{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}, &model.RestoreDrillEvidence{}); err != nil {
 		t.Fatal(err)
 	}
 	ownedNode := model.Node{Name: "owned-node", Host: "", Username: "root", AuthType: "key", BackupDir: "/var/backups/owned"}

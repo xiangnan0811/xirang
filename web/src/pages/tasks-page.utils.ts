@@ -1,4 +1,5 @@
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
+import { awaitingBackupAfterRepair } from "@/lib/task-repair-state";
 import type { RclonePublicationState, TaskExecutorType, TaskRecord, TaskStatus } from "@/types/domain";
 export { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 
@@ -19,20 +20,65 @@ export function isTaskActivelyRunning(task: Pick<TaskRecord, "hasActiveRun" | "s
   return task.hasActiveRun === true || task.status === "running" || task.status === "retrying";
 }
 
-export function isTaskPendingStat(task: Pick<TaskRecord, "enabled" | "hasActiveRun" | "status">): boolean {
-  return task.enabled !== false && !isTaskActivelyRunning(task) && task.status === "pending";
+export type TaskActivity = "queued" | "running" | "retrying";
+
+/**
+ * What an active task is doing, or null when idle. The active run answers first: the task's own status
+ * keeps the previous result until a queued run starts, and throughout a restore. Servers that omit the
+ * run's status leave only the task's own.
+ */
+export function taskActivity(
+  task: Pick<TaskRecord, "activeProgress" | "activeRunStatus" | "hasActiveRun" | "status">,
+): TaskActivity | null {
+  if (!isTaskActivelyRunning(task)) return null;
+  if (task.activeRunStatus) return task.activeRunStatus === "pending" ? "queued" : task.activeRunStatus;
+  if (task.status === "retrying") return "retrying";
+  return task.status === "pending" && task.activeProgress === undefined ? "queued" : "running";
 }
 
-export function isTaskSuccessStat(task: Pick<TaskRecord, "enabled" | "hasActiveRun" | "status">): boolean {
-  return task.enabled !== false && !isTaskActivelyRunning(task) && task.status === "success";
+/** The latest finished run wrote to the target a completed repair replaced. Unproven order is never historical. */
+export function isLatestRunBeforeRepair(task: Pick<TaskRecord, "databaseRepair">): boolean {
+  return task.databaseRepair?.state === "ready" && task.databaseRepair.lastFinishedRelation === "before_repair";
 }
 
-export function isTaskAttentionStat(task: Pick<TaskRecord, "status">): boolean {
-  return task.status === "failed" || task.status === "warning";
+export function isDatabaseRepairIncomplete(task: Pick<TaskRecord, "databaseRepair">): boolean {
+  return task.databaseRepair?.state === "reserved" || task.databaseRepair?.state === "connecting";
 }
 
-export function isTaskPausedStat(task: Pick<TaskRecord, "enabled">): boolean {
-  return task.enabled === false;
+/**
+ * Status that describes the task now. An active run supersedes the previous result, and a result from
+ * before a completed repair says nothing about its new target; both stay in the latest-run summary.
+ */
+export function currentTaskStatus(task: TaskRecord): TaskStatus {
+  const activity = taskActivity(task);
+  if (activity) return activity === "queued" ? "pending" : activity;
+  return awaitingBackupAfterRepair(task) ? "pending" : task.status;
+}
+
+export function isTaskPendingStat(task: TaskRecord): boolean {
+  return !isTaskPausedStat(task) && !isTaskActivelyRunning(task) && currentTaskStatus(task) === "pending";
+}
+
+export function isTaskSuccessStat(task: TaskRecord): boolean {
+  return !isTaskPausedStat(task) && !isTaskActivelyRunning(task) && currentTaskStatus(task) === "success";
+}
+
+export function isTaskAttentionStat(task: TaskRecord): boolean {
+  const status = currentTaskStatus(task);
+  return status === "failed" || status === "warning" || isDatabaseRepairIncomplete(task);
+}
+
+/** Whether the recorded error describes a current problem rather than an earlier or superseded run. */
+export function hasCurrentTaskError(task: TaskRecord): boolean {
+  const status = currentTaskStatus(task);
+  if (status === "failed") return true;
+  // Until the task itself is retrying, its error still belongs to the previous run.
+  return (status === "warning" || (status === "retrying" && task.status === "retrying")) && Boolean(task.lastError);
+}
+
+/** Neither its schedule nor a manual request can start the task. A server that omits the policy state proves nothing. */
+export function isTaskPausedStat(task: Pick<TaskRecord, "enabled" | "policyEnabled">): boolean {
+  return task.enabled === false || task.policyEnabled === false;
 }
 
 export function rclonePublicationStateTone(
@@ -60,26 +106,16 @@ export function rclonePublicationStateTone(
   }
 }
 
-export function canTrigger(task: TaskRecord): boolean {
-  return task.enabled !== false && !isTaskActivelyRunning(task);
-}
-
-export function canCancel(task: Pick<TaskRecord, "hasActiveRun" | "status"> | TaskStatus): boolean {
-  if (typeof task === "string") {
-    return task === "running" || task === "retrying";
-  }
-  return isTaskActivelyRunning(task);
-}
-
 /**
  * Verification result worth its own badge, or null. A pass never sits beside an attempt that did not
- * complete: it belongs to an earlier backup and would read as a result of the failure.
+ * complete: it belongs to an earlier backup and would read as a result of the failure. No result from
+ * before a completed repair is shown, since it checked the replaced target.
  */
 export function distinctVerifyStatus(
-  task: Pick<TaskRecord, "status" | "verifyStatus">,
+  task: Pick<TaskRecord, "databaseRepair" | "status" | "verifyStatus">,
 ): "passed" | "warning" | "failed" | null {
   const { status, verifyStatus } = task;
-  if (!verifyStatus || verifyStatus === "none") return null;
+  if (!verifyStatus || verifyStatus === "none" || isLatestRunBeforeRepair(task)) return null;
   if (status === "warning" && verifyStatus === "warning") return null;
   if (verifyStatus === "passed" && (status === "failed" || status === "retrying" || status === "canceled")) return null;
   return verifyStatus;
@@ -165,7 +201,8 @@ export function matchesTaskStatusFilter(task: TaskRecord, statusFilter: TaskStat
   if (statusFilter === "attention") return isTaskAttentionStat(task);
   if (statusFilter === "pending") return isTaskPendingStat(task);
   if (statusFilter === "success") return isTaskSuccessStat(task);
-  return task.status === statusFilter;
+  if (statusFilter === "running" || statusFilter === "retrying") return taskActivity(task) === statusFilter;
+  return currentTaskStatus(task) === statusFilter;
 }
 
 function parseTimestampMs(iso?: string, formatted?: string): number {
@@ -197,7 +234,7 @@ function taskRecentActivityMs(task: TaskRecord): number {
 }
 
 function attentionRank(task: TaskRecord): number {
-  if (task.status === "failed" || task.status === "warning") return 3;
+  if (isTaskAttentionStat(task)) return 3;
   if (isTaskActivelyRunning(task)) return 2;
   return 1;
 }
@@ -209,8 +246,8 @@ export function sortTasks(tasks: readonly TaskRecord[], sortBy: TaskSortBy): Tas
       return copy.sort((a, b) => b.id - a.id);
     case "next_run_asc":
       return copy.sort((a, b) => {
-        const aTime = a.enabled !== false ? parseTimestampMs(a.nextRunAtIso, a.nextRunAt) : 0;
-        const bTime = b.enabled !== false ? parseTimestampMs(b.nextRunAtIso, b.nextRunAt) : 0;
+        const aTime = isTaskPausedStat(a) ? 0 : parseTimestampMs(a.nextRunAtIso, a.nextRunAt);
+        const bTime = isTaskPausedStat(b) ? 0 : parseTimestampMs(b.nextRunAtIso, b.nextRunAt);
         if (aTime > 0 && bTime > 0) {
           return aTime - bTime || b.id - a.id;
         }

@@ -20,6 +20,36 @@ import { toast } from "@/components/ui/toast-sonner";
 
 const pageSize = 30;
 
+const taskRequestFilters = [
+  { path: "/database-repair", label: "audit.actions.repair" },
+  { path: "/database-repair/verify", label: "audit.actions.verify" },
+  { path: "/database-repair/artifact", label: "audit.actions.artifact" },
+  { path: "/resume", label: "audit.actions.enable" },
+  { path: "/pause", label: "audit.actions.pause" },
+  { path: "/trigger", label: "audit.actions.trigger" },
+] as const;
+
+function taskRequestLabel(row: AuditLogRecord): string | undefined {
+  if (row.method.toUpperCase() !== "POST") return undefined;
+  const match = /^\/api\/v1\/tasks\/(?::id|[1-9]\d*)\/(database-repair(?:\/(?:verify|artifact))?|resume|pause|trigger)$/.exec(row.path);
+  switch (match?.[1]) {
+    case "database-repair":
+      return "audit.actions.repair";
+    case "database-repair/verify":
+      return "audit.actions.verify";
+    case "database-repair/artifact":
+      return "audit.actions.artifact";
+    case "resume":
+      return "audit.actions.enable";
+    case "pause":
+      return "audit.actions.pause";
+    case "trigger":
+      return "audit.actions.trigger";
+    default:
+      return undefined;
+  }
+}
+
 function methodBadge(method: string) {
   const normalized = method.toUpperCase();
   if (normalized === "DELETE") {
@@ -257,6 +287,26 @@ function AuditPageContent() {
             </Button>
           </div>
 
+          <div className="space-y-2">
+            <p className="text-sm text-muted-foreground">{t("audit.requestEvidence")}</p>
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("audit.quickFilters")}>
+              {taskRequestFilters.map((filter) => (
+                <Button
+                  key={filter.path}
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setKeyword(filter.path);
+                    setMethod("POST");
+                  }}
+                >
+                  {t(filter.label)}
+                </Button>
+              ))}
+            </div>
+            <p className="text-xs text-muted-foreground">{t("audit.filterScope")}</p>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
             {(
               [
@@ -293,6 +343,7 @@ function AuditPageContent() {
                   <p>
                     {t("audit.colRole")}：{row.role || "-"}
                   </p>
+                  {taskRequestLabel(row) ? <p>{t(taskRequestLabel(row)!)}</p> : null}
                   <p>
                     {t("audit.colPath")}：
                     <span className="break-all font-mono">{row.path}</span>
@@ -345,8 +396,9 @@ function AuditPageContent() {
                         {row.method}
                       </Badge>
                     </td>
-                    <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground">
-                      {row.path}
+                    <td className="px-3 py-2.5 text-xs text-muted-foreground">
+                      {taskRequestLabel(row) ? <div className="mb-1 font-sans">{t(taskRequestLabel(row)!)}</div> : null}
+                      <span className="font-mono">{row.path}</span>
                     </td>
                     <td className="px-3 py-2.5">{row.statusCode}</td>
                     <td className="px-3 py-2.5 text-muted-foreground">

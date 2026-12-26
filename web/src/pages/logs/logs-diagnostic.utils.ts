@@ -238,7 +238,7 @@ export function buildLogsDiagnosticText(
       fact("createdAt", time(run.createdAt)),
       fact("startedAt", time(run.startedAt)),
       fact("finishedAt", finishedAt),
-      fact("duration", finishedAt === missing ? missing : formatTaskDuration(run.durationMs)),
+      fact("duration", finishedAt === missing || run.durationMs === undefined ? missing : formatTaskDuration(run.durationMs)),
       fact("verifyStatus", coded("verify", run.verifyStatus)),
       fact("errorCode", errorCode ?? (lastError ? t("logs.diagnostic.errorOmitted") : missing)),
       ...(diagnostic

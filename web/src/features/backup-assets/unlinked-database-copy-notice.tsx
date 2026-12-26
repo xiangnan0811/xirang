@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { restoreConnectedDialogOpener } from "@/components/ui/dialog-opener";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { useTasksContextOptional } from "@/context/tasks-context.hooks";
+import { useAuth } from "@/context/auth-context.hooks";
 import { databaseRepairTargets, useDatabaseRepairPreviews } from "@/hooks/use-database-repair-previews";
 
 export interface UnlinkedDatabaseCopyNoticeProps {
@@ -22,7 +23,9 @@ export interface UnlinkedDatabaseCopyNoticeProps {
 export function UnlinkedDatabaseCopyNotice({ token, nodeId }: UnlinkedDatabaseCopyNoticeProps) {
   const { t } = useTranslation();
   const context = useTasksContextOptional();
-  const [openTaskId, setOpenTaskId] = useState<number | null>(null);
+  const { role } = useAuth();
+  const operations = role === "admin" || role === "operator" ? context : null;
+  const [openTask, setOpenTask] = useState<{ id: number; name: string } | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const tasksLoaded = context?.tasksLoaded;
   const refreshTasks = context?.refreshTasks;
@@ -33,19 +36,20 @@ export function UnlinkedDatabaseCopyNotice({ token, nodeId }: UnlinkedDatabaseCo
   }, [refreshTasks, tasksLoaded]);
 
   const tasks = (context?.tasks ?? []).filter((task) => nodeId === undefined || task.nodeId === nodeId);
-  const { previews, applyPreview } = useDatabaseRepairPreviews(token, databaseRepairTargets(tasks));
+  const { previews, refreshPreviews } = useDatabaseRepairPreviews(token, databaseRepairTargets(tasks));
   const copies = tasks.flatMap((task) => {
     const preview = previews.get(task.id);
     return typeof preview === "object" && preview.oldCopy
       ? [{ id: task.id, name: task.name || task.policyName, status: preview.oldCopy.status }]
       : [];
   });
-  const openCopy = copies.find((copy) => copy.id === openTaskId);
-
-  if (copies.length === 0) return null;
+  // Preview refreshes may remove a notice. Keep the result open only while
+  // this task is still in the authorized inventory for the selected node.
+  const openCopy = openTask && tasks.some((task) => task.id === openTask.id) ? openTask : null;
+  if (copies.length === 0 && !openCopy) return null;
   return (
     <>
-      <InlineAlert tone="info" title={t("databaseRepair.files.title")} className="m-3">
+      {copies.length > 0 && <InlineAlert tone="info" title={t("databaseRepair.files.title")} className="m-3">
         <p>{t("databaseRepair.files.description")}</p>
         <ul className="mt-2 space-y-2">
           {copies.map((copy) => (
@@ -63,7 +67,7 @@ export function UnlinkedDatabaseCopyNotice({ token, nodeId }: UnlinkedDatabaseCo
                 className="touch-target min-h-11 lg:min-h-8"
                 onClick={(event) => {
                   openerRef.current = event.currentTarget;
-                  setOpenTaskId(copy.id);
+                  setOpenTask({ id: copy.id, name: copy.name });
                 }}
               >
                 <DatabaseBackup className="mr-1 size-3.5" aria-hidden />
@@ -73,19 +77,21 @@ export function UnlinkedDatabaseCopyNotice({ token, nodeId }: UnlinkedDatabaseCo
             </li>
           ))}
         </ul>
-      </InlineAlert>
+      </InlineAlert>}
       {openCopy ? (
         <DatabaseRepairDialog
           open
           onOpenChange={(open) => {
-            if (!open) setOpenTaskId(null);
+            if (!open) setOpenTask(null);
           }}
           taskId={openCopy.id}
           taskName={openCopy.name}
+          onEnableTask={operations?.resumeTask}
+          onBackupNow={operations ? async (id) => (await operations.triggerTask(id)) || undefined : undefined}
           token={token}
-          onUpdated={(preview, relatedTaskIds) => {
-            applyPreview(preview, relatedTaskIds);
-            void refreshTasks?.();
+          onUpdated={(relatedTaskIds) => {
+            refreshPreviews(relatedTaskIds);
+            void refreshTasks?.({ force: true });
           }}
           onCloseAutoFocus={(event) => restoreConnectedDialogOpener(event, openerRef.current)}
         />

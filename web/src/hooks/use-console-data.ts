@@ -70,7 +70,7 @@ export interface ConsoleDataState {
   fetchHealthIncidentTimeline: (options?: { windowHours?: number; signal?: AbortSignal }) => Promise<HealthIncidentTimelineData>;
   refreshNodes: (options?: { limit?: number; offset?: number }) => Promise<void>;
   refreshPolicies: () => Promise<void>;
-  refreshTasks: (options?: { limit?: number; offset?: number }) => Promise<void>;
+  refreshTasks: (options?: { limit?: number; offset?: number; force?: boolean }) => Promise<void>;
   refreshSSHKeys: () => Promise<void>;
   refreshIntegrations: () => Promise<void>;
 
@@ -87,9 +87,9 @@ export interface ConsoleDataState {
   createTask: (input: NewTaskInput) => Promise<number>;
   updateTask: (taskId: number, input: UpdateTaskInput) => Promise<void>;
   deleteTask: (taskId: number) => Promise<boolean>;
-  triggerTask: (taskId: number, isCurrent?: () => boolean) => Promise<void>;
+  triggerTask: (taskId: number, isCurrent?: () => boolean) => Promise<number | void>;
   cancelTask: (taskId: number) => Promise<void>;
-  retryTask: (taskId: number, isCurrent?: () => boolean) => Promise<void>;
+  retryTask: (taskId: number, isCurrent?: () => boolean) => Promise<number | void>;
   pauseTask: (taskId: number, cancelRunning?: boolean) => Promise<void>;
   resumeTask: (taskId: number) => Promise<void>;
   skipNextTask: (taskId: number) => Promise<void>;

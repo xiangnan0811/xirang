@@ -56,6 +56,34 @@ describe("BackupFileSourceControls", () => {
     expect(onSelectVersion).toHaveBeenCalledWith(version, set.backupSetId);
   });
 
+  it("names a linked version that is gone and leaves it only on request", async () => {
+    const onLeaveRequestedPoint = vi.fn();
+    const missingId = "e".repeat(32);
+    const { container } = render(<BackupFileSourceControls
+      status="ready" nodes={[node]} sets={[set]} versions={[version]} selectedNodeId={7}
+      selectedBackupSetId={set.backupSetId} selectedRecoveryPointId={missingId}
+      requestedPointUnavailable onLeaveRequestedPoint={onLeaveRequestedPoint}
+      onSelectNode={vi.fn()} onSelectSet={vi.fn()} onSelectVersion={vi.fn()}
+      {...pagingProps}
+    />);
+    expect(screen.getByRole("alert")).toHaveTextContent("eeeeeeee");
+    expect(screen.getByLabelText("版本")).toHaveValue(missingId);
+    expect(screen.getByLabelText("版本")).toBeEnabled();
+    expect(await runAxe(container)).toHaveNoViolations();
+    await userEvent.click(screen.getByRole("button", { name: "选择其他版本" }));
+    expect(onLeaveRequestedPoint).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains a selected version that cannot be browsed while its set can", () => {
+    render(<BackupFileSourceControls
+      status="ready" nodes={[node]} sets={[set]} versions={[{ ...version, browseState: "indexing" }]} selectedNodeId={7}
+      selectedBackupSetId={set.backupSetId} selectedRecoveryPointId={version.recoveryPointId}
+      onSelectNode={vi.fn()} onSelectSet={vi.fn()} onSelectVersion={vi.fn()}
+      {...pagingProps}
+    />);
+    expect(screen.getByRole("alert")).toHaveTextContent("暂时不能浏览：索引中");
+  });
+
   it("shows distinct partial and blocked source states", () => {
     const props = { nodes: [node], sets: [set], versions: [], selectedNodeId: 7, selectedBackupSetId: undefined,
       selectedRecoveryPointId: undefined, onSelectNode: vi.fn(), onSelectSet: vi.fn(), onSelectVersion: vi.fn(), ...pagingProps };

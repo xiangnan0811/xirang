@@ -1,21 +1,23 @@
 import React, { useId } from "react";
 import { useTranslation } from "react-i18next";
-import { redisBackupError } from "@/lib/redis-backup-error";
 import { ChevronDown, ChevronRight, Plus } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
-import { getTaskStatusMeta } from "@/lib/status";
-import { cronTimezoneNoteKey, cronToNatural } from "@/lib/cron-utils";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
-import { needsComposedSetup } from "@/pages/tasks-page.actions-menu.utils";
-import { TaskLatestCompletion } from "@/pages/tasks-page.timing";
+import {
+  TaskActiveProgress,
+  TaskIdentity,
+  TaskLatestRun,
+  TaskScheduleSummary,
+  TaskStatusNote,
+  TaskStatusSummary,
+} from "@/pages/tasks-page.summary";
 import type { TasksViewProps } from "@/pages/tasks-page.utils";
 import {
   buildChainParentMap,
-  distinctVerifyStatus,
+  currentTaskStatus,
   isTaskActivelyRunning,
-  rclonePublicationStateTone,
+  isTaskPausedStat,
   taskExecutorLabelKey,
 } from "@/pages/tasks-page.utils";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
@@ -88,27 +90,20 @@ const TaskCard = React.memo(function TaskCard({
 }: TaskCardProps) {
   const { t } = useTranslation();
   const headingId = useId();
-  const lastError = redisBackupError(task.lastError, t);
   const taskTitle = task.name || task.policyName;
-  const status = getTaskStatusMeta(task.status);
-  const primaryStatusLabel = task.status === "warning"
-    ? t("tasks.statusCompletedWithWarnings")
-    : status.label;
-  const verifyStatus = distinctVerifyStatus(task);
+  const status = currentTaskStatus(task);
   const activelyRunning = isTaskActivelyRunning(task);
-  const startedDisplay = task.startedAt && task.startedAt !== "-" ? task.startedAt : "—";
-  const hasStarted = startedDisplay !== "—";
 
   return (
     <article
       aria-labelledby={headingId}
       className={cn(
         "flex h-full flex-col gap-3 rounded-lg border border-border bg-card p-4 shadow-sm transition-colors hover:bg-accent/40",
-        task.status === "failed" && "border-destructive/35 bg-destructive/5",
+        status === "failed" && "border-destructive/35 bg-destructive/5",
+        status === "warning" && "border-warning/35 bg-warning/5",
         activelyRunning && "border-info/35 bg-info/5",
-        task.status === "warning" && "border-warning/35 bg-warning/5",
         checked && "border-primary/45 ring-1 ring-primary/40",
-        task.enabled === false && "border-dashed bg-muted/25",
+        isTaskPausedStat(task) && "border-dashed bg-muted/25",
         isIndentedChild && "border-l-4 border-l-primary/40",
       )}
     >
@@ -117,16 +112,10 @@ const TaskCard = React.memo(function TaskCard({
           {canWriteTasks ? (
             <input
               type="checkbox"
-              className="mt-1 size-4 shrink-0 accent-primary rounded-sm"
+              className="mt-0.5 size-4 shrink-0 accent-primary rounded-sm"
               checked={checked}
               onChange={(e) => toggleTaskSelection(task.id, e.target.checked)}
               aria-label={t("tasks.selectTaskAriaLabel", { name: taskTitle })}
-            />
-          ) : null}
-          {activelyRunning ? (
-            <span
-              className="pulse-online mt-1.5 size-2 shrink-0 rounded-full"
-              aria-hidden="true"
             />
           ) : null}
           {isParent ? (
@@ -145,189 +134,24 @@ const TaskCard = React.memo(function TaskCard({
             </button>
           ) : null}
           <div className="min-w-0">
-            <h2 id={headingId} className="text-sm font-medium leading-snug">
-              <button
-                type="button"
-                onClick={(event) => onViewHistory(task, event.currentTarget)}
-                className="rounded-sm text-left font-medium text-foreground hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                {taskTitle}
-              </button>
+            <h2 id={headingId} className="break-words text-sm font-medium leading-snug text-foreground">
+              {taskTitle}
             </h2>
-            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-              <span className="tabular-nums">{t("tasks.taskIdShort", { id: task.id })}</span>
-              <span>·</span>
-              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
-                {t(taskExecutorLabelKey(task.executorType))}
-              </Badge>
-              {task.policyName && task.policyName !== taskTitle ? (
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span aria-hidden="true">·</span>
-                  <span className="truncate max-w-[160px]" title={task.policyName}>
-                    {task.policyName}
-                  </span>
-                </span>
-              ) : null}
-              {task.dependsOnTaskId ? (
-                <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
-                  {t("tasks.dependsOnBadge", { id: task.dependsOnTaskId })}
-                </Badge>
-              ) : null}
-            </div>
+            <TaskIdentity
+              task={task}
+              title={taskTitle}
+              executorLabel={t(taskExecutorLabelKey(task.executorType))}
+              nodeLabel={t("tasks.nodeLabel", { name: task.nodeName })}
+            />
           </div>
         </div>
-
-        <div className="flex flex-wrap items-center justify-end gap-1.5">
-          <Badge tone={task.status === "warning" ? "warning" : status.variant} className="whitespace-nowrap shrink-0">
-            {primaryStatusLabel}
-          </Badge>
-          {verifyStatus ? (
-            <Badge
-              tone={verifyStatus === "passed" ? "success" : "warning"}
-              className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0"
-            >
-              {verifyStatus === "passed"
-                ? t("tasks.verifyPassed")
-                : verifyStatus === "warning"
-                  ? t("tasks.verifyWarning")
-                  : t("tasks.verifyFailed")}
-            </Badge>
-          ) : null}
-          {task.enabled === false ? (
-            <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
-              {t("tasks.paused")}
-            </Badge>
-          ) : null}
-          {task.skipNext ? (
-            <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
-              {t("tasks.skipNextBadge")}
-            </Badge>
-          ) : null}
-          {task.executorType === "rclone" && task.rclonePublication ? (
-            <Badge
-              tone={rclonePublicationStateTone(task.rclonePublication.state)}
-              className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0"
-              title={t(`rcloneVersioning.reason.${task.rclonePublication.reasonCode}`)}
-            >
-              {t(`rcloneVersioning.state.${task.rclonePublication.state}`)}
-            </Badge>
-          ) : null}
-          {needsComposedSetup(task) ? (
-            <Badge tone="warning" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
-              {t("composedSources.setup.requiredBadge")}
-            </Badge>
-          ) : null}
-        </div>
+        <TaskStatusSummary task={task} databaseRepair={databaseRepair} />
       </div>
 
-      <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
-        <p className="truncate" title={task.nodeName}>
-          {t("tasks.nodeLabel", { name: task.nodeName })}
-        </p>
-        {task.cronSpec ? <p className="tabular-nums">
-          {task.enabled === false ? (
-            t("tasks.nextRunAtLabel", { time: t("tasks.paused") })
-          ) : task.nextRunAt ? (
-            <>
-              {t("tasks.nextRunPrefix")}
-              <time
-                dateTime={task.nextRunAtIso}
-                title={task.nextRunAtIso ?? task.nextRunAt}
-              >
-                {task.nextRunAt}
-              </time>
-            </>
-          ) : (
-            t("tasks.nextRunAtLabel", { time: "—" })
-          )}
-        </p> : null}
-        <p className="tabular-nums">
-          {hasStarted && task.lastRunAtIso ? (
-            <>
-              {t("tasks.startedAtLabel", { time: "" })}
-              <time dateTime={task.lastRunAtIso} title={task.lastRunAtIso}>
-                {startedDisplay}
-              </time>
-            </>
-          ) : (
-            t("tasks.startedAtLabel", { time: startedDisplay })
-          )}
-        </p>
-        <div className="col-span-2 space-y-0.5">
-          <TaskLatestCompletion
-            lastFinishedAt={task.lastFinishedAt}
-            lastFinishedAtIso={task.lastFinishedAtIso}
-            lastDurationMs={task.lastDurationMs}
-            startedAt={task.startedAt}
-            hasActiveRun={task.hasActiveRun}
-          />
-        </div>
-      </div>
-
-      {task.cronSpec ? (
-        <div className="space-y-0.5 rounded-md bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
-          <div className="flex items-center gap-1.5">
-            <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
-              {t("tasks.typeCron")}
-            </Badge>
-            <span className="break-all font-mono text-foreground/90">{task.cronSpec}</span>
-          </div>
-          <p className="break-words">{cronToNatural(task.cronSpec)}</p>
-          <p className="break-words">{t(cronTimezoneNoteKey(task.cronSpec))}</p>
-        </div>
-      ) : (
-        <div>
-          <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
-            {t("tasks.typeManual")}
-          </Badge>
-        </div>
-      )}
-
-      {task.hasActiveRun ? (
-        <div className="space-y-1">
-          {task.activeProgress !== undefined ? (
-            <>
-              <div className="flex items-center justify-between text-xs tabular-nums text-muted-foreground">
-                <span>{t("tasks.columnProgress")}</span>
-                <span>{task.activeProgress}%</span>
-              </div>
-              <div
-                className="h-2 overflow-hidden rounded-full bg-muted"
-                role="progressbar"
-                aria-valuenow={task.activeProgress}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-label={t("tasks.progressAriaLabel", {
-                  name: taskTitle,
-                  progress: task.activeProgress,
-                })}
-              >
-                <div
-                  className={cn(
-                    "h-2 rounded-full transition-[width]",
-                    task.status === "retrying" ? "bg-warning" : "bg-info",
-                  )}
-                  style={{ width: `${task.activeProgress}%` }}
-                />
-              </div>
-            </>
-          ) : (
-            <div
-              className="h-2 overflow-hidden rounded-full bg-muted"
-              role="progressbar"
-              aria-label={t("tasks.progressIndeterminateAriaLabel", { name: taskTitle })}
-            >
-              <div className="h-2 w-1/2 animate-pulse rounded-full bg-info" />
-            </div>
-          )}
-        </div>
-      ) : null}
-
-      {lastError ? (
-        <p className="truncate text-xs text-destructive" title={lastError}>
-          {t("tasks.errorLabel", { error: lastError })}
-        </p>
-      ) : null}
+      <TaskStatusNote task={task} />
+      <TaskActiveProgress task={task} name={taskTitle} />
+      <TaskLatestRun task={task} databaseRepair={databaseRepair} />
+      <TaskScheduleSummary task={task} databaseRepair={databaseRepair} />
 
       <div className="mt-auto border-t border-border/50 pt-3">
         <TaskActionsMenu
