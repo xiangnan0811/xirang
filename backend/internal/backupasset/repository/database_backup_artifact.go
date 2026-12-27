@@ -2,8 +2,6 @@ package repository
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -249,72 +247,49 @@ func (service *Service) openProtectedCatalog(ctx context.Context, artifact model
 	return &sealedCatalogReadSession{inner: &protectedCatalogSession{service: service, artifact: artifact, source: point.SourceFingerprint, entry: entry, name: repository.DisplayName, projection: acc}}, nil
 }
 
-// Snapshot into an unlinked private file and hash the copy itself. An open
-// descriptor alone does not prevent a writer from changing its inode.
-func snapshotProtectedDatabase(ctx context.Context, source *os.File, entry model.RsyncCaptureManifestEntry) (*os.File, error) {
-	f, err := os.CreateTemp("", "xirang-database-copy-*")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Remove(f.Name()); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = f.Close()
-		}
-	}()
-	hash := sha256.New()
-	for remaining := entry.Size; remaining > 0; {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		n, err := io.CopyN(io.MultiWriter(f, hash), source, min(remaining, 1<<20))
-		if err != nil {
-			return nil, err
-		}
-		remaining -= n
-	}
-	if hex.EncodeToString(hash.Sum(nil)) != entry.SHA256 {
-		return nil, fmt.Errorf("%w: protected database changed", backupasset.ErrConflict)
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	ok = true
-	return f, nil
-}
-
 func (service *Service) openProtectedContent(ctx context.Context, request content.SourceRequest, record exactContentRecord, artifact model.DatabaseBackupArtifact, token publication.AdmissionToken) (content.SourceSession, error) {
 	if record.locator.Native != protectedDatabaseLocator || !validProtectedDatabaseFilename(record.repository.DisplayName) || record.entry.NormalizedPath != record.repository.DisplayName || record.entry.Name != record.repository.DisplayName || record.entry.FingerprintStrength != "strong" || record.entry.Fingerprint != record.point.SourceFingerprint {
 		return nil, fmt.Errorf("%w: protected database entry", backupasset.ErrConflict)
 	}
-	file, entry, err := service.openProtectedDatabase(ctx, artifact, request.ExpectedSource)
+	var file *os.File
+	var entry model.RsyncCaptureManifestEntry
+	var err error
+	if request.Mode == content.SourceModeStat {
+		file, entry, err = service.openProtectedDatabase(ctx, artifact, request.ExpectedSource)
+	} else {
+		offset, length := int64(0), min(record.entry.Size, request.MaxBytes)
+		if request.Mode == content.SourceModeRange {
+			if request.Range == nil {
+				return nil, fmt.Errorf("%w: protected range", backupasset.ErrInvalidState)
+			}
+			offset, length = request.Range.Offset, request.Range.Length
+		}
+		if offset < 0 || length < 0 || offset > record.entry.Size || length > record.entry.Size-offset {
+			return nil, fmt.Errorf("%w: protected range", backupasset.ErrInvalidState)
+		}
+		var run model.TaskRun
+		file, run, entry, err = policy.OpenVerifiedDatabaseCopySnapshot(ctx, service.db, artifact.TaskID, offset, length)
+		if err == nil && (run.ID != artifact.RunID || run.TaskID != artifact.TaskID || run.NodeIDSnapshot != artifact.NodeID || entry.SHA256 != request.ExpectedSource) {
+			_ = file.Close()
+			return nil, fmt.Errorf("%w: protected database evidence changed", backupasset.ErrConflict)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = file.Close() }()
 	if entry.Size != record.entry.Size || entry.SHA256 != request.ExpectedEntry {
+		_ = file.Close()
 		return nil, fmt.Errorf("%w: protected database entry changed", backupasset.ErrConflict)
 	}
 	var snapshot *os.File
 	var reader *onceReadCloser
-	if request.Mode != content.SourceModeStat {
-		snapshot, err = snapshotProtectedDatabase(ctx, file, entry)
-		if err != nil {
+	if request.Mode == content.SourceModeStat {
+		if err := file.Close(); err != nil {
 			return nil, err
 		}
-		offset, length := int64(0), min(entry.Size, request.MaxBytes)
-		if request.Mode == content.SourceModeRange {
-			offset, length = request.Range.Offset, request.Range.Length
-			if offset > entry.Size || length > entry.Size-offset {
-				_ = snapshot.Close()
-				return nil, fmt.Errorf("%w: protected range", backupasset.ErrInvalidState)
-			}
-		}
-		reader = newOnceReadCloser(io.NopCloser(io.NewSectionReader(snapshot, offset, length)), false)
+	} else {
+		snapshot = file
+		reader = newOnceReadCloser(io.NopCloser(snapshot), false)
 	}
 	revalidate := func(c context.Context) error {
 		current, err := service.loadExactContentRecord(c, request)
