@@ -5539,6 +5539,7 @@ func TestManagedRecoveryWorkerRetriesWithIndependentBoundedBackoff(t *testing.T)
 	coordinator := &managedRecoveryRetryCoordinator{
 		calls: make(chan struct{}, 4),
 		errs: []error{
+			nil, // The startup scan finds an empty queue.
 			recovery.ErrRecoveryWorkerUnavailable,
 			recovery.ErrRecoveryWorkerUnavailable,
 			recovery.ErrRecoveryWorkerUnavailable,
@@ -5575,6 +5576,9 @@ func TestManagedRecoveryWorkerRetriesWithIndependentBoundedBackoff(t *testing.T)
 		}
 	}()
 
+	// Run checks the queue before selecting between wake and timer events.
+	// Start the failure sequence with the wake, so it cannot race the first retry tick.
+	waitManagedRecoveryWorkerCalls(t, coordinator.calls, 1)
 	if !worker.TryWake(strings.Repeat("a", 32)) {
 		t.Fatal("Recovery worker rejected retry wake")
 	}
