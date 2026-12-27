@@ -30,9 +30,39 @@ func serializeFirstBackupTestDB(t *testing.T, db *gorm.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Shared-memory SQLite returns SQLITE_LOCKED for simultaneous table
-	// access even in WAL mode. Match the existing Manager fixture's queue.
-	sqlDB.SetMaxOpenConns(1)
+	// Keep the shared-memory database alive if cancellation retires the worker
+	// connection. The anchor occupies one slot, leaving one serialized worker
+	// connection to avoid SQLITE_LOCKED on concurrent table access.
+	sqlDB.SetMaxOpenConns(2)
+	anchor, err := sqlDB.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = anchor.Close() })
+}
+
+func TestFirstBackupTestDBSurvivesConnectionRecycling(t *testing.T) {
+	db := autoLinkIntegrationDB(t)
+	serializeFirstBackupTestDB(t, db)
+	configured := seedTask(t, db, "rsync", "/target", "")
+	manager := task.NewManager(db, executor.NewFactory("rsync"), nil, nil, nil, nil, 2, 2)
+	if err := manager.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Retire the worker connection after the manager stops, as cancellation can.
+	sqlDB.SetMaxIdleConns(0)
+	var got model.Task
+	if err := db.First(&got, configured.ID).Error; err != nil {
+		t.Fatalf("task after connection recycling: %v", err)
+	}
+	if got.Name != configured.Name || got.RsyncTarget != configured.RsyncTarget {
+		t.Fatalf("task after connection recycling = %+v, want name %q and target %q", got, configured.Name, configured.RsyncTarget)
+	}
 }
 
 func awaitFirstBackup(t *testing.T, ctx context.Context, db *gorm.DB, id uint) model.TaskRun {
