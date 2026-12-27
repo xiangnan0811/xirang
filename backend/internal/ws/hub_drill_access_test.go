@@ -3,6 +3,7 @@ package ws
 import (
 	"testing"
 
+	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 )
 
@@ -41,19 +42,24 @@ func TestDrillLogsRequireBothOwnersLiveAndBackfill(t *testing.T) {
 		}
 	}
 	hub := NewHub(db, nil, false)
+	canAccessRun := func(access AccessScope, event LogEvent) bool {
+		var count int64
+		query := db.Model(&model.TaskRun{}).Where("task_runs.id = ? AND task_runs.task_id = ?", *event.TaskRunID, event.TaskID)
+		return middleware.DrillRunVisibility(query, "task_runs", access.UserID).Count(&count).Error == nil && count > 0
+	}
 	for _, tc := range []struct {
 		user      uint
 		wantDrill bool
 		wantCount int
 	}{{11, false, 1}, {12, true, 2}} {
 		access := AccessScope{Role: "operator", UserID: tc.user, AllowedNodeIDs: map[uint]struct{}{1: {}}}
-		if got := hub.canAccessEvent(access, LogEvent{TaskID: task.ID, TaskRunID: &drill.ID}); got != tc.wantDrill {
+		if got := canAccessRun(access, LogEvent{TaskID: task.ID, TaskRunID: &drill.ID}); got != tc.wantDrill {
 			t.Fatalf("user %d drill live=%v", tc.user, got)
 		}
-		if hub.canAccessEvent(access, LogEvent{TaskID: task.ID, TaskRunID: &missing.ID}) {
+		if canAccessRun(access, LogEvent{TaskID: task.ID, TaskRunID: &missing.ID}) {
 			t.Fatalf("user %d saw missing evidence", tc.user)
 		}
-		if !hub.canAccessEvent(access, LogEvent{TaskID: task.ID, TaskRunID: &ordinary.ID}) {
+		if !canAccessRun(access, LogEvent{TaskID: task.ID, TaskRunID: &ordinary.ID}) {
 			t.Fatalf("user %d lost ordinary log", tc.user)
 		}
 		events, err := hub.loadBackfillEvents(0, nil, access)

@@ -2,6 +2,17 @@
   "version": 1,
   "groups": [
     {
+      "shard": 1,
+      "package": "./internal/ws",
+      "timeout": "20m",
+      "tests": [
+        {
+          "name": "TestEventAuthorizationPostgres",
+          "required_paths": ["TestEventAuthorizationPostgres"]
+        }
+      ]
+    },
+    {
       "shard": 2,
       "package": "./internal/alerting",
       "timeout": "20m",
