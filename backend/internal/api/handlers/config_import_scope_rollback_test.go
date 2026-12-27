@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"xirang/backend/internal/model"
@@ -14,8 +15,14 @@ import (
 )
 
 func TestPolicyTaskImportRetainsExistingTarget(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) { testPolicyTaskImportRetainsExistingTarget(t, engine) })
+	}
+}
+
+func testPolicyTaskImportRetainsExistingTarget(t *testing.T, engine string) {
 	setConfigHandlerTestEncryption(t)
-	db := openMigratedRetryTransactionDB(t, "sqlite")
+	db := openMigratedRetryTransactionDB(t, engine)
 	node := model.Node{Name: "scope-import-node", Host: "127.0.0.1", Username: "root", BackupDir: "scope-import"}
 	if err := db.Create(&node).Error; err != nil {
 		t.Fatal(err)
@@ -45,8 +52,14 @@ func TestPolicyTaskImportRetainsExistingTarget(t *testing.T) {
 }
 
 func TestPolicySourceImportRollbackSnapshotSelectsAllNamedInputs(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) { testPolicySourceImportRollbackSnapshotSelectsAllNamedInputs(t, engine) })
+	}
+}
+
+func testPolicySourceImportRollbackSnapshotSelectsAllNamedInputs(t *testing.T, engine string) {
 	setConfigHandlerTestEncryption(t)
-	db := openMigratedRetryTransactionDB(t, "sqlite")
+	db := openMigratedRetryTransactionDB(t, engine)
 	node := model.Node{Name: "snapshot-node", Host: "127.0.0.1", Username: "root", BackupDir: "snapshot"}
 	if err := db.Create(&node).Error; err != nil {
 		t.Fatal(err)
@@ -87,9 +100,90 @@ func TestPolicySourceImportRollbackSnapshotSelectsAllNamedInputs(t *testing.T) {
 	}
 }
 
+func TestPolicySourceImportCompensationPreservesConcurrentChanges(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		for _, scenario := range []string{"source", "policy"} {
+			t.Run(engine+"/"+scenario, func(t *testing.T) {
+				setConfigHandlerTestEncryption(t)
+				db := openMigratedRetryTransactionDB(t, engine)
+				node := model.Node{Name: "scope-conflict-node", Host: "127.0.0.1", Username: "root", BackupDir: "scope-conflict"}
+				if err := db.Create(&node).Error; err != nil {
+					t.Fatal(err)
+				}
+				policy := model.Policy{Name: "scope-conflict-policy", SourcePath: "/original", TargetPath: "/backup", CronSpec: "0 2 * * *"}
+				otherPolicy := model.Policy{Name: "scope-conflict-other", SourcePath: "/other", TargetPath: "/backup-other", CronSpec: "0 2 * * *"}
+				for _, row := range []*model.Policy{&policy, &otherPolicy} {
+					if err := db.Create(row).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				task := model.Task{Name: "scope-conflict-task", NodeID: node.ID, PolicyID: &policy.ID, Source: "policy", ExecutorType: "rsync", RsyncSource: "/original", RsyncTarget: "/backup/history", Status: "pending"}
+				if err := db.Create(&task).Error; err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now().UTC()
+				repo := model.BackupRepository{ID: "11111111111111111111111111111111", ProviderKind: "rsync", VersionMode: "full_copy_tree", DisplayName: "scope-conflict-repository", Status: "online", ImmutabilityLevel: "xirang_managed", CreatedAt: now, UpdatedAt: now}
+				if err := db.Create(&repo).Error; err != nil {
+					t.Fatal(err)
+				}
+				link := model.TaskRepositoryLink{ID: "22222222222222222222222222222222", TaskID: &task.ID, RepositoryID: repo.ID, TaskNameSnapshot: task.Name, NodeIDSnapshot: node.ID, NodeNameSnapshot: node.Name, PublicationMode: "versioned_full_copy", LinkedAt: now, CreatedAt: now, UpdatedAt: now}
+				if err := db.Create(&link).Error; err != nil {
+					t.Fatal(err)
+				}
+				body := `{"policies":[{"name":"scope-conflict-policy","source_path":"/changed"}],"system_settings":[{"key":"backup_assets.content_preview_ttl","value":"3m"}]}`
+				serveClassicRollbackFailure(t, db, body, func() error {
+					var current model.Task
+					if err := db.First(&current, task.ID).Error; err != nil {
+						return err
+					}
+					if current.RsyncSource != "/changed" {
+						return errors.New("generated task source was not synchronized")
+					}
+					if scenario == "source" {
+						return db.Model(&model.Task{}).Where("id = ?", task.ID).Update("rsync_source", "/concurrent").Error
+					}
+					return db.Model(&model.Task{}).Where("id = ?", task.ID).Update("policy_id", otherPolicy.ID).Error
+				})
+				var storedTask model.Task
+				var storedPolicy model.Policy
+				var storedNode model.Node
+				var storedLink model.TaskRepositoryLink
+				if err := db.First(&storedTask, task.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := db.First(&storedPolicy, policy.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := db.First(&storedNode, node.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := db.First(&storedLink, "id = ?", link.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				wantSource, wantPolicyID := "/concurrent", policy.ID
+				if scenario == "policy" {
+					wantSource, wantPolicyID = "/changed", otherPolicy.ID
+				}
+				if storedPolicy.SourcePath != "/changed" || storedTask.RsyncSource != wantSource || storedTask.PolicyID == nil || *storedTask.PolicyID != wantPolicyID || storedTask.NodeID != node.ID || storedTask.RsyncTarget != "/backup/history" {
+					t.Fatalf("conflict failed to preserve committed state: policy=%+v task=%+v", storedPolicy, storedTask)
+				}
+				if storedNode.Name != node.Name || storedLink.TaskID == nil || *storedLink.TaskID != task.ID || storedLink.RepositoryID != repo.ID || storedLink.NodeIDSnapshot != node.ID || storedLink.UnlinkedAt != nil {
+					t.Fatalf("conflict changed node or repository link: node=%+v link=%+v", storedNode, storedLink)
+				}
+			})
+		}
+	}
+}
+
 func TestPolicySourceImportRestoresGeneratedTaskOnCompensation(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) { testPolicySourceImportRestoresGeneratedTaskOnCompensation(t, engine) })
+	}
+}
+
+func testPolicySourceImportRestoresGeneratedTaskOnCompensation(t *testing.T, engine string) {
 	setConfigHandlerTestEncryption(t)
-	db := openMigratedRetryTransactionDB(t, "sqlite")
+	db := openMigratedRetryTransactionDB(t, engine)
 	node := model.Node{Name: "scope-rollback-node", Host: "127.0.0.1", Username: "root", BackupDir: "scope-rollback"}
 	if err := db.Create(&node).Error; err != nil {
 		t.Fatal(err)
@@ -105,6 +199,15 @@ func TestPolicySourceImportRestoresGeneratedTaskOnCompensation(t *testing.T) {
 		if err := db.Create(row).Error; err != nil {
 			t.Fatal(err)
 		}
+	}
+	now := time.Now().UTC()
+	repo := model.BackupRepository{ID: "11111111111111111111111111111111", ProviderKind: "rsync", VersionMode: "full_copy_tree", DisplayName: "scope-rollback-repository", Status: "online", ImmutabilityLevel: "xirang_managed", CreatedAt: now, UpdatedAt: now}
+	if err := db.Create(&repo).Error; err != nil {
+		t.Fatal(err)
+	}
+	link := model.TaskRepositoryLink{ID: "22222222222222222222222222222222", TaskID: &task.ID, RepositoryID: repo.ID, TaskNameSnapshot: task.Name, NodeIDSnapshot: node.ID, NodeNameSnapshot: node.Name, PublicationMode: "versioned_full_copy", LinkedAt: now, CreatedAt: now, UpdatedAt: now}
+	if err := db.Create(&link).Error; err != nil {
+		t.Fatal(err)
 	}
 	body := `{"policies":[{"name":"scope-rollback-policy","source_path":"/changed"}],"system_settings":[{"key":"backup_assets.content_preview_ttl","value":"3m"}]}`
 	serveClassicRollbackFailure(t, db, body, func() error {
@@ -138,5 +241,12 @@ func TestPolicySourceImportRestoresGeneratedTaskOnCompensation(t *testing.T) {
 	}
 	if task.RsyncSource != "/original" || sibling.RsyncSource != "/original" || p.SourcePath != "/original" || unrelated.RsyncSource != "/unrelated" {
 		t.Fatalf("policy/task source not restored: policy=%q task=%q sibling=%q unrelated=%q", p.SourcePath, task.RsyncSource, sibling.RsyncSource, unrelated.RsyncSource)
+	}
+	var storedLink model.TaskRepositoryLink
+	if err := db.First(&storedLink, "id = ?", link.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if task.PolicyID == nil || *task.PolicyID != p.ID || task.NodeID != node.ID || storedLink.TaskID == nil || *storedLink.TaskID != task.ID || storedLink.RepositoryID != repo.ID || storedLink.NodeIDSnapshot != node.ID || storedLink.UnlinkedAt != nil {
+		t.Fatalf("restored task associations changed: task=%+v link=%+v", task, storedLink)
 	}
 }

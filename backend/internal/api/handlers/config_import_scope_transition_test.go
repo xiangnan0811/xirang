@@ -15,6 +15,12 @@ import (
 )
 
 func TestConfigImportRejectsUnsafePolicyScopeTransitions(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) { testConfigImportRejectsUnsafePolicyScopeTransitions(t, engine) })
+	}
+}
+
+func testConfigImportRejectsUnsafePolicyScopeTransitions(t *testing.T, engine string) {
 	for _, tc := range []struct{ name, from, to string }{
 		{"files to database", "database_and_files", "database_only"},
 		{"legacy directory to database", "", "database_only"},
@@ -23,7 +29,7 @@ func TestConfigImportRejectsUnsafePolicyScopeTransitions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setConfigHandlerTestEncryption(t)
-			db := openMigratedRetryTransactionDB(t, "sqlite")
+			db := openMigratedRetryTransactionDB(t, engine)
 			credential := model.AppCredential{Name: "import-scope-credential", Type: "postgres", Config: `{}`}
 			if err := db.Create(&credential).Error; err != nil {
 				t.Fatal(err)
