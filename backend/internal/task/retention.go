@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -119,65 +120,99 @@ func (m *Manager) beginRetentionAuthority(ctx context.Context, policy model.Poli
 		if session != nil {
 			_ = session.Close()
 		}
-		m.pauseLegacyRetention(ctx, task)
+		var denied *publication.LegacyFallbackDeniedError
+		if errors.As(err, &denied) {
+			m.pauseLegacyRetention(ctx, task)
+			m.resolveRetentionAdmission(ctx, task)
+		} else {
+			m.failRetentionAdmission(ctx, task)
+		}
 		return nil, false
 	}
 	switch session.Mode() {
 	case publication.LineageCompatibility:
+		m.resolveRetentionAdmission(ctx, task)
 		return session, true
 	case publication.LineageExact:
 		defer func() { _ = session.Close() }()
-		if err := m.delegateManagedRetention(ctx, policy, task, session); err != nil {
-			m.pauseLegacyRetention(ctx, task)
-		} else if m.alertDispatcher != nil && len(session.CommittedPoints()) > 0 {
-			if err := m.alertDispatcher.ResolveAlertsByErrorCode(alerting.LegacyRetentionPausedCode(task.ID), "保留清理的精确归属与策略已确认"); err != nil {
-				logger.Module("task").Warn().Uint("task_id", task.ID).Err(err).Msg("无法恢复保留清理告警")
+		m.resolveRetentionAdmission(ctx, task)
+		evaluated, err := m.delegateManagedRetention(ctx, policy, task, session)
+		if err != nil {
+			m.blockLegacyRetention(ctx, task.ID)
+			logger.Module("task").Warn().Uint("task_id", task.ID).Err(err).Msg("托管恢复点保留清理提交失败")
+			if m.alertDispatcher != nil {
+				if alertErr := m.alertDispatcher.RaiseManagedRetentionRequestFailed(task); alertErr != nil {
+					logger.Module("task").Warn().Uint("task_id", task.ID).Err(alertErr).Msg("无法记录托管保留请求失败告警")
+				}
+			}
+		} else if evaluated && ctx.Err() == nil && m.alertDispatcher != nil {
+			if alertErr := m.alertDispatcher.ResolveAlertsByErrorCode(alerting.ManagedRetentionRequestFailedCode(task.ID), "托管备份保留请求已受理并完成策略评估，清理结果仍取决于后续执行。"); alertErr != nil {
+				logger.Module("task").Warn().Uint("task_id", task.ID).Err(alertErr).Msg("无法恢复托管保留请求失败告警")
 			}
 		}
 		return nil, false
 	default:
 		_ = session.Close()
-		m.pauseLegacyRetention(ctx, task)
+		m.failRetentionAdmission(ctx, task)
 		return nil, false
 	}
 }
 
-func (m *Manager) delegateManagedRetention(ctx context.Context, policy model.Policy, task model.Task, session publication.LineageSession) error {
+func (m *Manager) delegateManagedRetention(ctx context.Context, policy model.Policy, task model.Task, session publication.LineageSession) (bool, error) {
 	if m.managedRetention == nil || task.ID == 0 || policy.ID == 0 || session == nil {
-		return fmt.Errorf("managed RecoveryPoint retention authority is unavailable")
+		return false, fmt.Errorf("managed RecoveryPoint retention authority is unavailable")
 	}
 	repositoryID := session.RepositoryID()
 	if backupasset.ValidateOpaqueID(repositoryID) != nil {
-		return fmt.Errorf("managed RecoveryPoint retention authority is unavailable")
+		return false, fmt.Errorf("managed RecoveryPoint retention authority is unavailable")
 	}
 	points := session.CommittedPoints()
 	pointIDs := make([]string, 0, len(points))
 	for _, point := range points {
 		if backupasset.ValidateOpaqueID(point.RecoveryPointID) != nil {
-			return fmt.Errorf("managed RecoveryPoint retention identity is invalid")
+			return false, fmt.Errorf("managed RecoveryPoint retention identity is invalid")
 		}
 		pointIDs = append(pointIDs, point.RecoveryPointID)
 	}
 	sort.Strings(pointIDs)
 	for index := 1; index < len(pointIDs); index++ {
 		if pointIDs[index] == pointIDs[index-1] {
-			return fmt.Errorf("managed RecoveryPoint retention identity is duplicated")
+			return false, fmt.Errorf("managed RecoveryPoint retention identity is duplicated")
 		}
 	}
 	if len(pointIDs) == 0 {
-		return nil
+		return false, nil
 	}
-	return m.managedRetention.EnforceManagedRetention(ctx, ManagedRecoveryPointRetentionRequest{
+	err := m.managedRetention.EnforceManagedRetention(ctx, ManagedRecoveryPointRetentionRequest{
 		TaskID:           task.ID,
 		PolicyID:         policy.ID,
 		RepositoryID:     repositoryID,
 		RecoveryPointIDs: pointIDs,
 	})
+	return err == nil, err
 }
 
 func (m *Manager) blockLegacyRetention(ctx context.Context, taskID uint) {
 	m.recordLegacyResticBlock(ctx, taskID, nil, publication.OperationLegacyRetention)
 	logger.Module("task").Warn().Uint("task_id", taskID).Msg("保留清理已被安全边界阻止")
+}
+
+func (m *Manager) failRetentionAdmission(ctx context.Context, task model.Task) {
+	m.blockLegacyRetention(ctx, task.ID)
+	if m.alertDispatcher != nil {
+		if err := m.alertDispatcher.RaiseRetentionAdmissionFailed(task); err != nil {
+			logger.Module("task").Warn().Uint("task_id", task.ID).Msg("无法记录保留清理准入失败告警")
+		}
+	}
+}
+
+func (m *Manager) resolveRetentionAdmission(ctx context.Context, task model.Task) {
+	if ctx.Err() != nil || m.alertDispatcher == nil {
+		return
+	}
+	if err := m.alertDispatcher.ResolveAlertsByErrorCode(alerting.RetentionAdmissionFailedCode(task.ID), "保留清理准入已恢复，后续处理仍依赖对应保留策略。"); err != nil {
+		logger.Module("task").Warn().Uint("task_id", task.ID).Msg("无法恢复保留清理准入失败告警")
+	}
 }
 
 func (m *Manager) pauseLegacyRetention(ctx context.Context, task model.Task) {

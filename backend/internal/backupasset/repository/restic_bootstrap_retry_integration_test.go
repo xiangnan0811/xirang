@@ -61,13 +61,19 @@ exec ` + executor.ShellEscape(binary) + ` "$@"
 		t.Fatal(err)
 	}
 	autoLinkIntegrationGrant(t, db, fixture.task.ID, 1)
-	manager := task.NewManager(db, executor.NewFactory("rsync"), nil, nil, nil, nil, 2, 2)
-	manager.SetPublicationCoordinator(fixture.service)
-	t.Cleanup(func() { _ = manager.Shutdown(context.Background()) })
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	run := func() model.TaskRun {
 		t.Helper()
+		// FinishedAt is durable before the worker releases its local claim.
+		// Join it and retry with a fresh manager using only persisted proof.
+		manager := task.NewManager(db, executor.NewFactory("rsync"), nil, nil, nil, nil, 2, 2)
+		manager.SetPublicationCoordinator(fixture.service)
+		defer func() {
+			if err := manager.Shutdown(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}()
 		id, err := manager.TriggerManualBackup(ctx, fixture.task.ID, 1, "admin")
 		if err != nil {
 			t.Fatal(err)

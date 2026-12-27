@@ -255,7 +255,7 @@ func (adapter *ResticAdapter) run(ctx context.Context, invocation CommandInvocat
 	if err := invocation.Validate(); err != nil {
 		return CommandOutput{}, err
 	}
-	return adapter.transport.Run(ctx, invocation, limits)
+	return runProbeCommand(ctx, adapter.transport, invocation, limits)
 }
 
 func (adapter *ResticAdapter) validateBinding(binding AccessBinding) error {

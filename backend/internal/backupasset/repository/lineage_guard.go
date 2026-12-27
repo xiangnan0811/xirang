@@ -277,7 +277,7 @@ func (service *Service) blockLegacy(operation publication.ResticOperation) error
 	if service.metrics != nil {
 		service.metrics.ObserveLegacyBlocked(operation)
 	}
-	return fmt.Errorf("%w: %s", backupasset.ErrForbidden, backupasset.FailureLegacyFallbackBlocked)
+	return &publication.LegacyFallbackDeniedError{}
 }
 
 type lineageSession struct {

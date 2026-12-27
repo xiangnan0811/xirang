@@ -397,6 +397,27 @@ type CommandTransport interface {
 	Open(context.Context, CommandInvocation, OperationLimits, int64) (ReadHandle, error)
 }
 
+type automaticProbeCommandLimitsKey struct{}
+
+// WithAutomaticProbeCommandLimits bounds each automatic association probe
+// command before transport acquisition, SSH setup, or bound-config staging.
+func WithAutomaticProbeCommandLimits(ctx context.Context) context.Context {
+	return context.WithValue(ctx, automaticProbeCommandLimitsKey{}, true)
+}
+
+func runProbeCommand(ctx context.Context, transport CommandTransport, invocation CommandInvocation, limits OperationLimits) (CommandOutput, error) {
+	if enabled, _ := ctx.Value(automaticProbeCommandLimitsKey{}).(bool); !enabled || invocation.Purpose != CommandPurposeProbe {
+		return transport.Run(ctx, invocation, limits)
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, limits.Timeout)
+	defer cancel()
+	output, err := transport.Run(commandCtx, invocation, limits)
+	if contextErr := commandCtx.Err(); contextErr != nil {
+		return CommandOutput{}, errors.Join(err, contextErr)
+	}
+	return output, err
+}
+
 type ToolBinaries struct {
 	Restic     string
 	Rclone     string

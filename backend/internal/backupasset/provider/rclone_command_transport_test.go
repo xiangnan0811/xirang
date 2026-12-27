@@ -242,6 +242,57 @@ func invokeConfiguredForTest(transport *SSHCommandTransport, mode string, ctx co
 	}
 }
 
+func TestAutomaticConfiguredRcloneProbeBoundsStaging(t *testing.T) {
+	for _, cancelParent := range []bool{false, true} {
+		t.Run(map[bool]string{false: "command_timeout", true: "parent_cancel"}[cancelParent], func(t *testing.T) {
+			entered := make(chan time.Duration, 1)
+			factory := func(ctx context.Context, _ RemoteCommandAccess, _ string) (stagedPayloadSession, error) {
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					entered <- 0
+				} else {
+					entered <- time.Until(deadline)
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			transport := configTransportForTest(t, configTransportHome(t), &configTransportRunner{}, factory)
+			adapter := newRcloneAdapterForTest(t, transport)
+			limits := testOperationLimits()
+			limits.Timeout = 150 * time.Millisecond
+			ctx, cancel := context.WithCancel(WithAutomaticProbeCommandLimits(context.Background()))
+			defer cancel()
+			invocation := CommandInvocation{Tool: ToolRclone, Operation: OperationRcloneFeatures, Purpose: CommandPurposeProbe,
+				Args: []string{"backend", "features", "--"}, PrivateLocator: "remote:root",
+				SecretStdin: []byte(configTransportCanary), Runtime: &RemoteCommandAccess{Node: model.Node{ID: 9}}}
+			result := make(chan error, 1)
+			go func() {
+				_, err := adapter.run(ctx, invocation, limits)
+				result <- err
+			}()
+			var remaining time.Duration
+			select {
+			case remaining = <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("configured staging did not start")
+			}
+			if remaining <= 0 || remaining > limits.Timeout {
+				t.Fatalf("configured staging deadline=%s", remaining)
+			}
+			if cancelParent {
+				cancel()
+			}
+			err := <-result
+			if cancelParent && !errors.Is(err, context.Canceled) {
+				t.Fatalf("configured staging ignored cancellation: %v", err)
+			}
+			if !cancelParent && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("configured staging ignored timeout: %v", err)
+			}
+		})
+	}
+}
+
 func TestRcloneCommandTransportBoundDeliveryAndCleanup(t *testing.T) {
 	for _, mode := range []string{"Run", "Open", "OpenExecution"} {
 		for _, managed := range []bool{false, true} {

@@ -256,9 +256,7 @@ func (r *Runtime) runAutomation(ctx context.Context) {
 		a.mu.Unlock()
 	}()
 	for ctx.Err() == nil && !r.automation.stopping.Load() {
-		pass, cancel := context.WithTimeout(ctx, time.Minute)
-		report, err := r.reconcileAssets(pass, false)
-		cancel()
+		report, err := r.reconcileAssets(ctx, false)
 		if ctx.Err() != nil || r.automation.stopping.Load() {
 			return
 		}
@@ -308,31 +306,51 @@ func (r *Runtime) reconcileAssets(ctx context.Context, manual bool) (ga.AdminRep
 		a.cancel, a.done = nil, nil
 		a.mu.Unlock()
 	}()
-	requested, _, err := r.settings.BackupAssetIntent(ctx)
+	// Background provider preparation has a separate finite budget. Manual
+	// reconciliation keeps the caller's deadline for every stage.
+	ordinaryCtx := ctx
+	if !manual {
+		var cancel context.CancelFunc
+		ordinaryCtx, cancel = context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+	}
+	requested, _, err := r.settings.BackupAssetIntent(ordinaryCtx)
 	if err != nil {
 		r.startupInventoryUnobserved.Store(true)
 		return ga.AdminReport{}, err
 	}
 	var passErr error
 	if requested || manual {
-		report, refreshErr := r.refreshInventory(ctx)
+		report, refreshErr := r.refreshInventory(ordinaryCtx)
 		passErr = refreshErr
 		if requested && refreshErr == nil && ga.EvaluateEnablement(report.Snapshot) == nil {
-			// A failed optional connection must not close unrelated repositories.
-			if connectErr := r.repository.AutoConnect(ctx); connectErr != nil {
-				logger.Module("backup_asset_ga").Warn().Msg("部分任务暂不能自动关联备份仓库")
+			// The repository extends only protected-group preparation; ordinary
+			// pages and manual calls keep the caller's original deadline.
+			var connectErr error
+			if manual {
+				connectErr = r.repository.AutoConnect(ordinaryCtx)
+			} else {
+				connectErr = r.repository.AutoConnectBackground(ctx, ordinaryCtx)
+			}
+			if connectErr != nil {
+				logger.Module("backup_asset_ga").Warn().Str("reason", repository.AutoConnectReason(connectErr)).Msg("部分任务暂不能自动关联备份仓库")
+			}
+			if !manual {
+				var cancel context.CancelFunc
+				ordinaryCtx, cancel = context.WithTimeout(ctx, time.Minute)
+				defer cancel()
 			}
 			if !r.businessReady() {
-				passErr = r.resumeAssets(ctx)
+				passErr = r.resumeAssets(ordinaryCtx)
 			}
 		}
 	}
-	report, err := r.Readiness(ctx)
+	report, err := r.Readiness(ordinaryCtx)
 	if err != nil {
 		return ga.AdminReport{}, err
 	}
-	if a.dispatcher != nil && ctx.Err() == nil {
-		if err := a.dispatcher.ReconcileAssetAlerts(ctx, report.State, report.Issues); err != nil {
+	if a.dispatcher != nil && ordinaryCtx.Err() == nil {
+		if err := a.dispatcher.ReconcileAssetAlerts(ordinaryCtx, report.State, report.Issues); err != nil {
 			logger.Module("backup_asset_ga").Warn().Msg("备份资产告警状态同步失败")
 		}
 	}

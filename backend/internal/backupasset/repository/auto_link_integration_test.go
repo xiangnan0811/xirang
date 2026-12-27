@@ -195,6 +195,160 @@ func TestAutoLinkIntegrationRsyncAfterSuccessfulBackup(t *testing.T) {
 	}
 }
 
+func TestAutoLinkRcloneReversedReservations(t *testing.T) {
+	db := autoLinkIntegrationDB(t)
+	task := seedTask(t, db, "rclone", "remote:shared", `{}`)
+	if err := db.Preload("Node").First(&task, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	autoLinkIntegrationGrant(t, db, task.ID, 1)
+	early := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+	late := early.Add(time.Second)
+	writer := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: task.NodeID, Status: model.TaskRunStatusSuccess, FinishedAt: &late, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(task), BackupGenerationState: model.TaskRunGenerationStateVerified}
+	model.SetTaskRunResourceIdentity(&writer, task)
+	if err := db.Create(&writer).Error; err != nil {
+		t.Fatal(err)
+	}
+	other := seedTask(t, db, "rclone", "remote:shared", `{}`)
+	if err := db.Model(&other).Update("node_id", task.NodeID).Error; err != nil {
+		t.Fatal(err)
+	}
+	prior := model.TaskRun{TaskID: other.ID, NodeIDSnapshot: other.NodeID, Status: model.TaskRunStatusSuccess, FinishedAt: &early, ResourceKey: writer.ResourceKey, BackupGenerationState: model.TaskRunGenerationStateVerified}
+	if err := db.Create(&prior).Error; err != nil {
+		t.Fatal(err)
+	}
+	probe := scopedObservationProber(backupasset.ProviderRclone)
+	service, wakes := autoLinkIntegrationService(t, db, backupasset.ProviderRclone, probe)
+	if err := service.AutoConnect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if probe.calls != 1 || *wakes != 1 {
+		t.Fatalf("last finisher not associated: probes=%d wakes=%d", probe.calls, *wakes)
+	}
+}
+
+func TestAutoLinkMutableWriterSQLite(t *testing.T) {
+	runAutoLinkMutableWriterCases(t, "sqlite")
+}
+
+func TestAutoLinkMutableWriterPostgres(t *testing.T) {
+	runAutoLinkMutableWriterCases(t, "postgres")
+}
+
+func runAutoLinkMutableWriterCases(t *testing.T, engine string) {
+	t.Helper()
+	db := openProducerRetentionIntegrationDB(t, engine)
+	if err := db.Create(&model.User{ID: 101, Username: "mutable-head-admin", Role: "admin", PasswordHash: "fixture"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name        string
+		otherState  string
+		otherStatus string
+		otherTime   int
+		sameTask    bool
+		unkeyed     bool
+		duringProbe bool
+		wantProbe   int
+		wantLink    bool
+	}{
+		{name: "reversed reservations", otherState: model.TaskRunGenerationStateVerified, otherStatus: model.TaskRunStatusSuccess, otherTime: -1, wantProbe: 1, wantLink: true},
+		{name: "later dirty writer", otherState: model.TaskRunGenerationStateDirty, otherStatus: model.TaskRunStatusFailed, otherTime: 1},
+		{name: "tied writers", otherState: model.TaskRunGenerationStateVerified, otherStatus: model.TaskRunStatusSuccess, otherTime: 0},
+		{name: "unfinished writer", otherState: model.TaskRunGenerationStateWriting, otherStatus: model.TaskRunStatusRunning, otherTime: 2},
+		{name: "other writer did not start", otherState: model.TaskRunGenerationStateNoStart, otherStatus: model.TaskRunStatusFailed, otherTime: 1, wantProbe: 1, wantLink: true},
+		{name: "legacy unkeyed attempt", otherState: model.TaskRunGenerationStateDirty, otherStatus: model.TaskRunStatusFailed, otherTime: 1, sameTask: true, unkeyed: true},
+		{name: "legacy unkeyed success", otherState: model.TaskRunGenerationStateVerified, otherStatus: model.TaskRunStatusSuccess, otherTime: 1, sameTask: true, unkeyed: true},
+		{name: "same task did not start", otherState: model.TaskRunGenerationStateNoStart, otherStatus: model.TaskRunStatusFailed, otherTime: 1, sameTask: true},
+		{name: "dirty overwrite during probe", otherState: model.TaskRunGenerationStateDirty, otherStatus: model.TaskRunStatusFailed, otherTime: 1, duringProbe: true, wantProbe: 1},
+		{name: "verified overwrite during probe", otherState: model.TaskRunGenerationStateVerified, otherStatus: model.TaskRunStatusSuccess, otherTime: 1, duringProbe: true, wantProbe: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task := seedTask(t, db, "rclone", "remote:"+tc.name, `{}`)
+			if err := db.Preload("Node").First(&task, task.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			other := seedTask(t, db, "rclone", "remote:"+tc.name, `{}`)
+			if err := db.Model(&other).Update("node_id", task.NodeID).Error; err != nil {
+				t.Fatal(err)
+			}
+			when := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+			writer := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: task.NodeID, Status: model.TaskRunStatusSuccess, FinishedAt: &when, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(task), BackupGenerationState: model.TaskRunGenerationStateVerified}
+			model.SetTaskRunResourceIdentity(&writer, task)
+			if err := db.Create(&writer).Error; err != nil {
+				t.Fatal(err)
+			}
+			finished := when.Add(time.Duration(tc.otherTime) * time.Second)
+			second := model.TaskRun{TaskID: other.ID, NodeIDSnapshot: other.NodeID, ResourceKey: writer.ResourceKey, Status: tc.otherStatus, BackupGenerationState: tc.otherState, FinishedAt: &finished}
+			if tc.otherTime == 2 {
+				second.FinishedAt = nil
+			}
+			if tc.sameTask {
+				second.TaskID = task.ID
+				second.NodeIDSnapshot = task.NodeID
+				second.BackupConfigFingerprint = writer.BackupConfigFingerprint
+			}
+			if tc.unkeyed {
+				second.ResourceKey = ""
+			}
+			insertSecond := func() {
+				t.Helper()
+				insert := db
+				if tc.unkeyed {
+					// Historical rows predate the current identity creation hook.
+					insert = db.Session(&gorm.Session{SkipHooks: true})
+				}
+				if err := insert.Create(&second).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.duringProbe {
+				insertSecond()
+			}
+			heads, err := VerifiedMutableRcloneHeads(context.Background(), db, []string{writer.ResourceKey, "missing-resource"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			head, found := heads[writer.ResourceKey]
+			wantHead := tc.duringProbe || tc.unkeyed || tc.otherTime < 0 || tc.otherState == model.TaskRunGenerationStateNoStart
+			if found != wantHead || len(heads) > 1 {
+				t.Fatalf("resource heads=%v, expected writer=%t", heads, wantHead)
+			}
+			if found && (head.ID != writer.ID || head.TaskID != writer.TaskID || head.NodeIDSnapshot != writer.NodeIDSnapshot || head.ResourceKey != writer.ResourceKey || head.BackupConfigFingerprint != writer.BackupConfigFingerprint || head.Status != writer.Status || head.BackupGenerationState != writer.BackupGenerationState || head.FinishedAt == nil || !head.FinishedAt.Equal(when)) {
+				t.Fatalf("incorrect resource head: %+v", head)
+			}
+			autoLinkIntegrationGrant(t, db, task.ID, 101)
+			probe := scopedObservationProber(backupasset.ProviderRclone)
+			if tc.duringProbe {
+				underlying := probe.probe
+				probe.probe = func(binding provider.AccessBinding) (provider.RepositoryObservation, error) {
+					insertSecond()
+					return underlying(binding)
+				}
+			}
+			service, wakes := autoLinkIntegrationService(t, db, backupasset.ProviderRclone, probe)
+			err = service.AutoConnect(context.Background())
+			if tc.duringProbe && !errors.Is(err, backupasset.ErrConflict) {
+				t.Fatalf("overwrite accepted: %v", err)
+			}
+			if !tc.duringProbe && err != nil {
+				t.Fatal(err)
+			}
+			var count int64
+			if err := db.Model(&model.TaskRepositoryLink{}).Where("task_id = ?", task.ID).Count(&count).Error; err != nil {
+				t.Fatal(err)
+			}
+			if probe.calls != tc.wantProbe || (count == 1) != tc.wantLink || (*wakes == 1) != tc.wantLink {
+				t.Fatalf("probes=%d links=%d wakes=%d", probe.calls, count, *wakes)
+			}
+			if err := db.Where("task_id = ?", task.ID).Delete(&autoLinkGrant{}).Error; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestAutoLinkRcloneOnlyLatestVerifiedGeneration(t *testing.T) {
 	db := autoLinkIntegrationDB(t)
 	configured := seedTask(t, db, "rclone", "remote:approved", `{}`)
@@ -208,7 +362,8 @@ func TestAutoLinkRcloneOnlyLatestVerifiedGeneration(t *testing.T) {
 	probe := scopedObservationProber(backupasset.ProviderRclone)
 	service, wakes := autoLinkIntegrationService(t, db, backupasset.ProviderRclone, probe)
 	for i, state := range []string{model.TaskRunGenerationStateVerified, model.TaskRunGenerationStateDirty, model.TaskRunGenerationStateVerified} {
-		run := model.TaskRun{TaskID: configured.ID, NodeIDSnapshot: configured.NodeID, Status: model.TaskRunStatusSuccess, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(configured), BackupGenerationState: state}
+		finished := time.Now().UTC().Add(time.Duration(i) * time.Second).Truncate(time.Microsecond)
+		run := model.TaskRun{TaskID: configured.ID, NodeIDSnapshot: configured.NodeID, Status: model.TaskRunStatusSuccess, FinishedAt: &finished, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(configured), BackupGenerationState: state}
 		model.SetTaskRunResourceIdentity(&run, configured)
 		if state == model.TaskRunGenerationStateDirty {
 			run.Status = model.TaskRunStatusFailed

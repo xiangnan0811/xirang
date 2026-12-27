@@ -12,6 +12,124 @@ import (
 	"xirang/backend/internal/sshutil"
 )
 
+type timedAutomaticProbeTransport struct {
+	inner     CommandTransport
+	delay     time.Duration
+	remaining []time.Duration
+	deadlines []time.Time
+}
+
+func (transport *timedAutomaticProbeTransport) Run(ctx context.Context, invocation CommandInvocation, limits OperationLimits) (CommandOutput, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return CommandOutput{}, errors.New("missing command deadline")
+	}
+	transport.remaining = append(transport.remaining, time.Until(deadline))
+	transport.deadlines = append(transport.deadlines, deadline)
+	timer := time.NewTimer(transport.delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return CommandOutput{}, ctx.Err()
+	case <-timer.C:
+		return transport.inner.Run(ctx, invocation, limits)
+	}
+}
+
+func (transport *timedAutomaticProbeTransport) Open(ctx context.Context, invocation CommandInvocation, limits OperationLimits, maxBytes int64) (ReadHandle, error) {
+	return transport.inner.Open(ctx, invocation, limits, maxBytes)
+}
+
+func TestAutomaticRcloneProbeUsesFreshCommandBudgets(t *testing.T) {
+	underlying := rcloneProbeTransport(true)
+	transport := &timedAutomaticProbeTransport{inner: underlying, delay: 30 * time.Millisecond}
+	adapter := newRcloneAdapterForTest(t, transport)
+	limits := testOperationLimits()
+	limits.Timeout = 120 * time.Millisecond
+	ctx, cancel := context.WithTimeout(WithAutomaticProbeCommandLimits(context.Background()), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	observation, err := adapter.Probe(ctx, rcloneBindingForTest(), limits)
+	if err != nil || !observation.Capabilities.OpenRange {
+		t.Fatalf("configured Rclone probe: observation=%+v error=%v", observation, err)
+	}
+	if time.Since(start) <= limits.Timeout || len(transport.remaining) != 7 {
+		t.Fatalf("probe duration=%s deadlines=%v", time.Since(start), transport.remaining)
+	}
+	for i, remaining := range transport.remaining {
+		if remaining <= 0 || remaining > limits.Timeout || (i > 0 && transport.deadlines[i].Sub(transport.deadlines[i-1]) < 20*time.Millisecond) {
+			t.Fatalf("command deadlines=%v", transport.remaining)
+		}
+		if i > 0 && len(underlying.requests[i].SecretStdin) == 0 {
+			t.Fatalf("configured command %d did not carry bound config", i)
+		}
+	}
+}
+
+func TestAutomaticProbeCommandTimeoutAndCallerDeadline(t *testing.T) {
+	for _, parentDeadline := range []bool{false, true} {
+		t.Run(map[bool]string{false: "command", true: "caller"}[parentDeadline], func(t *testing.T) {
+			transport := &timedAutomaticProbeTransport{inner: &fakeCommandTransport{}, delay: time.Second}
+			adapter := newResticAdapterForTest(t, transport)
+			limits := testOperationLimits()
+			limits.Timeout = 100 * time.Millisecond
+			ctx := WithAutomaticProbeCommandLimits(context.Background())
+			cancel := func() {}
+			if parentDeadline {
+				ctx, cancel = context.WithTimeout(ctx, 30*time.Millisecond)
+			}
+			defer cancel()
+			_, err := adapter.Probe(ctx, resticBindingForTest(), limits)
+			if parentDeadline {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("caller deadline: %v", err)
+				}
+			} else {
+				var capability *CapabilityError
+				if !errors.As(err, &capability) || capability.Reason.Code != backupasset.CapabilityProviderOperationTimeout {
+					t.Fatalf("command timeout: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestAutomaticProbeMarkerLeavesOtherOperationsUnchanged(t *testing.T) {
+	transport := &timedAutomaticProbeTransport{inner: &fakeCommandTransport{}}
+	adapter := newResticAdapterForTest(t, transport)
+	limits := testOperationLimits()
+	limits.Timeout = 100 * time.Millisecond
+	ctx, cancel := context.WithTimeout(WithAutomaticProbeCommandLimits(context.Background()), 3*time.Second)
+	defer cancel()
+	invocation := CommandInvocation{Tool: ToolRestic, Operation: OperationResticSnapshots, Purpose: CommandPurposeList,
+		Args: []string{"--password-file", "/dev/stdin", "snapshots", "--json"}, SecretStdin: []byte("fixture")}
+	if _, err := adapter.run(ctx, invocation, limits); err != nil {
+		t.Fatal(err)
+	}
+	if len(transport.remaining) != 1 || transport.remaining[0] < time.Second {
+		t.Fatalf("non-probe operation had its deadline changed: %v", transport.remaining)
+	}
+}
+
+func TestManualProbeRetainsCallerDeadline(t *testing.T) {
+	transport := &timedAutomaticProbeTransport{inner: &fakeCommandTransport{outputs: map[CommandOperation]CommandOutput{
+		OperationResticVersion: {Stdout: []byte("restic 0.18.0")},
+		OperationResticConfig:  {Stdout: []byte(`{"version":2,"id":"` + strings.Repeat("a", 64) + `"}`)},
+	}}}
+	limits := testOperationLimits()
+	limits.Timeout = 100 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := newResticAdapterForTest(t, transport).Probe(ctx, resticBindingForTest(), limits); err != nil {
+		t.Fatal(err)
+	}
+	for _, remaining := range transport.remaining {
+		if remaining < time.Second {
+			t.Fatalf("manual probe unexpectedly changed caller deadline: %v", transport.remaining)
+		}
+	}
+}
+
 func TestRcloneProbeUsesTaskScopedIdentityAndExecutableRangeProof(t *testing.T) {
 	transport := rcloneProbeTransport(true)
 	adapter := newRcloneAdapterForTest(t, transport)

@@ -16,6 +16,16 @@ import (
 	"xirang/backend/internal/model"
 )
 
+// LegacyFallbackDeniedError identifies a lineage decision that blocks legacy
+// fallback. It preserves the existing forbidden error and public failure code.
+type LegacyFallbackDeniedError struct{}
+
+func (*LegacyFallbackDeniedError) Error() string {
+	return fmt.Sprintf("%s: %s", backupasset.ErrForbidden, backupasset.FailureLegacyFallbackBlocked)
+}
+
+func (*LegacyFallbackDeniedError) Unwrap() error { return backupasset.ErrForbidden }
+
 // ResticOperation is the complete, bounded ledger of commands that must hold
 // a generation-admission token before touching credentials, SSH, or Provider
 // handles. New Restic paths must add a value here before they can be admitted.
