@@ -474,7 +474,7 @@ func (adapter *RcloneAdapter) run(ctx context.Context, invocation CommandInvocat
 	if err := invocation.Validate(); err != nil {
 		return CommandOutput{}, err
 	}
-	return adapter.transport.Run(ctx, invocation, limits)
+	return runProbeCommand(ctx, adapter.transport, invocation, limits)
 }
 
 func parseRcloneBackend(payload []byte) (string, error) {

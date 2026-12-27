@@ -32,6 +32,8 @@ func (autoLinkGrant) TableName() string { return "backup_asset_auto_links" }
 
 const unverifiedRsyncTarget = "rsync:unverified"
 
+var errAutoLinkTargetIdentity = errors.New("automatic link target identity changed")
+
 // Bind the recorded staging name to the intended path even while a volume
 // is offline. The directory identity still has to match on every use.
 func isolatedStagePrefix(root string) string {
@@ -228,7 +230,7 @@ func validateAutoLinkCommit(tx *gorm.DB, request ConnectRequest, task model.Task
 	if err != nil {
 		return err
 	}
-	if grant.ActorID == 0 || grant.Fingerprint != request.autoLinkFingerprint || current != grant.Fingerprint || task.ArchivedAt != nil || task.Node.Archived {
+	if grant.ActorID == 0 || (request.autoLinkActorID != 0 && (grant.ActorID != request.autoLinkActorID || grant.TargetIdentity != request.autoLinkTargetIdentity)) || grant.Fingerprint != request.autoLinkFingerprint || current != grant.Fingerprint || task.ArchivedAt != nil || task.Node.Archived {
 		return fmt.Errorf("%w: automatic link authorization changed", backupasset.ErrConflict)
 	}
 	var count int64
@@ -253,7 +255,7 @@ func validateAutoLinkCommit(tx *gorm.DB, request ConnectRequest, task model.Task
 		}
 	}
 	if kind == backupasset.ProviderRsync && grant.TargetIdentity != "" && !verifiedIsolatedRsyncTarget(task, grant.TargetIdentity) {
-		return fmt.Errorf("%w: automatic link target identity changed", backupasset.ErrConflict)
+		return fmt.Errorf("%w: %w", backupasset.ErrConflict, errAutoLinkTargetIdentity)
 	}
 	if kind == backupasset.ProviderRsync || kind == backupasset.ProviderRclone || kind == backupasset.ProviderRestic {
 		if task.PolicyID != nil {

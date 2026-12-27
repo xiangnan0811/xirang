@@ -79,6 +79,27 @@ func TestLineageDecisionMatrix(t *testing.T) {
 	}
 }
 
+func TestLineageMissingBindingIsTypedLegacySafetyDenial(t *testing.T) {
+	fixture := newLineageFixture(t, true, publication.AdmissionManaged)
+	metrics := &legacyBlockMetrics{}
+	fixture.service.metrics = metrics
+	session, err := fixture.service.Begin(context.Background(), fixture.task.ID, publication.OperationLegacyRetention)
+	if session != nil {
+		_ = session.Close()
+		t.Fatal("missing binding unexpectedly received a session")
+	}
+	if !errors.Is(err, backupasset.ErrForbidden) || err.Error() != fmt.Sprintf("%s: %s", backupasset.ErrForbidden, backupasset.FailureLegacyFallbackBlocked) {
+		t.Fatalf("legacy denial=%v, want existing forbidden failure", err)
+	}
+	var denial *publication.LegacyFallbackDeniedError
+	if !errors.As(err, &denial) {
+		t.Fatalf("legacy denial=%v does not carry a typed safety marker", err)
+	}
+	if len(metrics.operations) != 1 || metrics.operations[0] != publication.OperationLegacyRetention {
+		t.Fatalf("legacy block metrics=%v", metrics.operations)
+	}
+}
+
 func TestLineageExactUsesImmutableLineageAfterProducingFKsSetNull(t *testing.T) {
 	fixture := newLineageFixture(t, true, publication.AdmissionManaged)
 	fixture.link = fixture.createActiveLink(t, fixture.repository.ID)

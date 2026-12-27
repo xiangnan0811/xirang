@@ -29,12 +29,14 @@ const (
 var errConnectRepositoryPrelockRetry = errors.New("repository prelock retry")
 
 type ConnectRequest struct {
-	TaskID              uint
-	RepositoryID        string
-	DisplayName         string
-	Description         string
-	ReplaceAccess       bool
-	autoLinkFingerprint string
+	TaskID                 uint
+	RepositoryID           string
+	DisplayName            string
+	Description            string
+	ReplaceAccess          bool
+	autoLinkFingerprint    string
+	autoLinkActorID        uint
+	autoLinkTargetIdentity string
 }
 
 type ConnectResult struct {
@@ -109,7 +111,22 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 	if err != nil {
 		return ConnectResult{}, err
 	}
-	observation, err := prober.Probe(ctx, access, limits)
+	probeCtx := ctx
+	cancelProbe := func() {}
+	if _, preparingBatch := ctx.Value(connectPreparationKey{}).(**connectPrepared); preparingBatch {
+		probeBudget, err := autoConnectProbeBudget(access.Provider, limits.Timeout)
+		if err != nil {
+			return ConnectResult{}, err
+		}
+		probeCtx, cancelProbe = context.WithTimeout(ctx, probeBudget)
+		probeCtx = provider.WithAutomaticProbeCommandLimits(probeCtx)
+	}
+	observation, err := prober.Probe(probeCtx, access, limits)
+	probeContextErr := probeCtx.Err()
+	cancelProbe()
+	if probeContextErr != nil {
+		err = probeContextErr
+	}
 	if err != nil {
 		if request.RepositoryID == "" && access.Provider == backupasset.ProviderRsync && errors.Is(err, provider.ErrRsyncRegularRoot) && ctx.Err() == nil {
 			return ConnectResult{}, ErrRsyncSingleFileTarget
@@ -157,10 +174,15 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 		if err := lockAndRevalidateConnectTaskLink(tx, currentTask.ID, linkSnapshot); err != nil {
 			return err
 		}
+		probeTask := currentTask
 		if probeLineage.task.ID != currentTask.ID {
-			if _, err := lockAndRevalidateConnectTask(tx, probeLineage.task); err != nil {
+			probeTask, err = lockAndRevalidateConnectTask(tx, probeLineage.task)
+			if err != nil {
 				return err
 			}
+		}
+		if (access.Provider == backupasset.ProviderRestic || access.Provider == backupasset.ProviderRclone) && strings.EqualFold(strings.TrimSpace(probeTask.Node.AuthType), "key") && probeTask.Node.SSHKey != nil && probeTask.Node.SSHKey.ExpiresAt != nil && !probeTask.Node.SSHKey.ExpiresAt.After(service.utcNow()) {
+			return fmt.Errorf("%w: Provider probe SSH authorization expired", backupasset.ErrConflict)
 		}
 		if probeLineage.binding != nil {
 			if !repositoryPrelocked || prelockedRepository.ID != probeLineage.binding.RepositoryID {
@@ -244,7 +266,12 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 		return nil
 	}
 	if slot, ok := ctx.Value(connectPreparationKey{}).(**connectPrepared); ok {
-		*slot = &connectPrepared{commit: commit, finish: func() {
+		var credentialExpiry time.Time
+		node := probeLineage.task.Node
+		if (access.Provider == backupasset.ProviderRestic || access.Provider == backupasset.ProviderRclone) && strings.EqualFold(strings.TrimSpace(node.AuthType), "key") && node.SSHKey != nil && node.SSHKey.ExpiresAt != nil {
+			credentialExpiry = *node.SSHKey.ExpiresAt
+		}
+		*slot = &connectPrepared{provider: access.Provider, credentialExpiry: credentialExpiry, commit: commit, finish: func() {
 			if mutablePointCatalogWakeable(mutablePoint) {
 				service.requestCatalogWake()
 			}

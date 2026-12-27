@@ -28,6 +28,18 @@ func TestLegacyRetentionPauseAlertDeduplicatesAndReopens(t *testing.T) {
 	if err := db.Model(&model.Alert{}).Where("task_id = ? AND status = ?", task.ID, "open").Count(&count).Error; err != nil || count != 1 {
 		t.Fatalf("open alerts=%d err=%v", count, err)
 	}
+	if err := db.Model(&model.Alert{}).Where("task_id = ? AND status = ?", task.ID, "open").Update("status", "acked").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.RaiseLegacyRetentionPaused(task); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Alert{}).Where("task_id = ? AND status = ?", task.ID, "acked").Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("acknowledged alerts=%d err=%v", count, err)
+	}
+	if err := db.Model(&model.Alert{}).Where("task_id = ?", task.ID).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("alerts after acknowledged dedup=%d err=%v", count, err)
+	}
 	if err := dispatcher.ResolveAlertsByErrorCode(LegacyRetentionPausedCode(task.ID), "resolved"); err != nil {
 		t.Fatal(err)
 	}

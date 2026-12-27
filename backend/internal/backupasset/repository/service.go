@@ -86,7 +86,7 @@ type Service struct {
 	connectAdmission        func(context.Context, *gorm.DB) error
 	autoConnectAdmission    func(context.Context, *gorm.DB) error
 	autoConnectWake         func()
-	autoConnectMu           sync.Mutex
+	autoConnectToken        chan struct{}
 	autoConnectAfter        uint
 
 	importListingMu        sync.Mutex
@@ -129,6 +129,7 @@ func NewService(dependencies Dependencies) (*Service, error) {
 		derivedExpectations:     derivedExpectationSource(dependencies.DerivedExpectations, dependencies.DerivedBackfill),
 		manifestProof:           dependencies.ManifestProof,
 		preflights:              newRsyncVersioningPreflightStore(dependencies.Now),
+		autoConnectToken:        make(chan struct{}, 1),
 		importListingCursors:    map[string]string{},
 		importListingSeen:       map[string]map[string]normalizedImportCandidate{},
 		importListingFromEmpty:  map[string]bool{},

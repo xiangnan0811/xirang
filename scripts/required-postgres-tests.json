@@ -2468,6 +2468,14 @@
           "required_paths": ["TestAutomationLockSerializesTaskEditPostgres"]
         },
         {
+          "name": "TestAutoLinkRevalidatesGrantUnderPostgresAutomationLock",
+          "required_paths": ["TestAutoLinkRevalidatesGrantUnderPostgresAutomationLock"]
+        },
+        {
+          "name": "TestAutoConnectLargeRiskGroupPostgres",
+          "required_paths": ["TestAutoConnectLargeRiskGroupPostgres"]
+        },
+        {
           "name": "TestComposedPostgresRotationAndCronPublication",
           "required_paths": ["TestComposedPostgresRotationAndCronPublication"]
         },
