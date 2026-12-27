@@ -343,12 +343,13 @@ func (r *confidenceFactResolver) applicable(ctx context.Context, facts []model.B
 			if expected := r.resourceKeys[task.ID]; expected != "" && run.ResourceKey != expected {
 				continue
 			}
+			// Native Restic snapshots are not overwritten by subsequent attempts.
 			if run.ResourceKey != "" {
 				head, ok := r.resourceWriters[run.ResourceKey]
 				if !ok || head.ID != run.ID {
 					continue
 				}
-			} else if later, ok := r.writers[task.ID]; ok && confidenceRunAfter(later, run) {
+			} else if later, ok := r.writers[task.ID]; ok && !strings.EqualFold(strings.TrimSpace(fact.ExecutorType), string(backupasset.ProviderRestic)) && confidenceRunAfter(later, run) {
 				continue
 			}
 		}
