@@ -247,6 +247,50 @@
           ]
         },
         {
+          "name": "TestBackupConfidenceAlertScoringPostgres",
+          "required_paths": ["TestBackupConfidenceAlertScoringPostgres"]
+        },
+        {
+          "name": "TestBackupConfidenceABACredentialPostgres",
+          "required_paths": ["TestBackupConfidenceABACredentialPostgres"]
+        },
+        {
+          "name": "TestBackupConfidenceCurrentEvidencePostgres",
+          "required_paths": ["TestBackupConfidenceCurrentEvidencePostgres"]
+        },
+        {
+          "name": "TestBackupConfidenceMigratedEndpointPostgres",
+          "required_paths": ["TestBackupConfidenceMigratedEndpointPostgres"]
+        },
+        {
+          "name": "TestBackupConfidenceManagedHistoryPostgres",
+          "required_paths": ["TestBackupConfidenceManagedHistoryPostgres"]
+        },
+        {
+          "name": "TestBackupConfidenceObsoleteDrillAlertPostgres",
+          "required_paths": ["TestBackupConfidenceObsoleteDrillAlertPostgres"]
+        },
+        {
+          "name": "TestBackupConfidenceObsoleteDrillPagesPostgres",
+          "required_paths": ["TestBackupConfidenceObsoleteDrillPagesPostgres"]
+        },
+        {
+          "name": "TestBackupConfidenceRcloneUncertainHeadPostgres",
+          "required_paths": ["TestBackupConfidenceRcloneUncertainHeadPostgres/dirty", "TestBackupConfidenceRcloneUncertainHeadPostgres/unknown", "TestBackupConfidenceRcloneUncertainHeadPostgres/writing", "TestBackupConfidenceRcloneUncertainHeadPostgres/no_start"]
+        },
+        {
+          "name": "TestBackupConfidenceRestoreFallbackSettingsPostgres",
+          "required_paths": ["TestBackupConfidenceRestoreFallbackSettingsPostgres/older-restore-higher-id", "TestBackupConfidenceRestoreFallbackSettingsPostgres/newer-restore-lower-id", "TestBackupConfidenceRestoreFallbackSettingsPostgres/later-finish-earlier-reservation", "TestBackupConfidenceRestoreFallbackSettingsPostgres/tied-finish", "TestBackupConfidenceRestoreFallbackSettingsPostgres/per-task"]
+        },
+        {
+          "name": "TestBackupConfidenceSharedRcloneTerminalOrderPostgres",
+          "required_paths": ["TestBackupConfidenceSharedRcloneTerminalOrderPostgres/reversed-reservations", "TestBackupConfidenceSharedRcloneTerminalOrderPostgres/tied-terminals"]
+        },
+        {
+          "name": "TestBackupConfidenceMissingSchemaPostgres",
+          "required_paths": ["TestBackupConfidenceMissingSchemaPostgres/repairs", "TestBackupConfidenceMissingSchemaPostgres/links", "TestBackupConfidenceMissingSchemaPostgres/completions"]
+        },
+        {
           "name": "TestBackupHealth_TrendLocalCalendarBoundaries",
           "required_paths": [
             "TestBackupHealth_TrendLocalCalendarBoundaries/postgres/spring-forward",
@@ -4454,6 +4498,14 @@
           ]
         },
         {
+          "name": "TestTaskRunRetentionKeepsSharedRcloneResourceHeadPostgres",
+          "required_paths": ["TestTaskRunRetentionKeepsSharedRcloneResourceHeadPostgres"]
+        },
+        {
+          "name": "TestTaskRunRetentionSharedRclonePreHookOrderingPostgres",
+          "required_paths": ["TestTaskRunRetentionSharedRclonePreHookOrderingPostgres"]
+        },
+        {
           "name": "TestTaskRunRetentionKeepsRcloneVerifiedHeadAfterNoStartPostgres",
           "required_paths": [
             "TestTaskRunRetentionKeepsRcloneVerifiedHeadAfterNoStartPostgres"
@@ -4584,6 +4636,11 @@
     }
   ],
   "exclusions": [
+    {
+      "package": "./internal/api/handlers",
+      "name": "TestBackupConfidenceMigratedEndpointSQLite",
+      "reason": "This root passes the literal sqlite engine to the migrated fixture; TestBackupConfidenceMigratedEndpointPostgres exercises the same endpoint on PostgreSQL."
+    },
     {
       "package": "./internal/database",
       "name": "TestBackupAssetAutomationMigrationSQLite",

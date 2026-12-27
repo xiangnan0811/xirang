@@ -1,19 +1,19 @@
 package handlers
 
 import (
-	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
 
-	"xirang/backend/internal/backuphealth"
+	repositorypkg "xirang/backend/internal/backupasset/repository"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/util"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -90,14 +90,24 @@ type backupConfidenceNextStep struct {
 type confidencePolicyContext struct {
 	Policy                 model.Policy
 	Tasks                  []model.Task
-	LatestRun              *model.TaskRun
+	FallbackRuns           []model.TaskRun
+	FallbackBeforeRepair   map[uint]bool
 	LatestBackupRun        *model.TaskRun
+	OtherBackupRuns        []model.TaskRun
+	OldNodeRuns            []model.TaskRun
+	HistoricalBackupRuns   map[uint]bool
+	HistoricalMigrations   []model.TaskRun
+	HistoricalAttempts     []model.TaskRun
 	BackupBeforeRepair     bool
-	LatestRunBeforeRepair  bool
 	LatestCompletion       *model.BackupCompletion
 	LatestDrill            *model.RestoreDrillEvidence
+	DrillCoverageMissing   bool
+	OtherDrills            []model.RestoreDrillEvidence
+	HistoricalDrills       []model.RestoreDrillEvidence
 	OpenAlerts             []model.Alert
+	AlertFindings          map[string]bool
 	HistoricalVerifyAlerts map[uint]bool
+	HistoricalDrillAlerts  map[uint]bool
 	Targets                []backupConfidenceTarget
 }
 
@@ -187,58 +197,236 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 	for _, node := range policy.Nodes {
 		targetNodeIDs = append(targetNodeIDs, node.ID)
 	}
-	latestFacts, err := backuphealth.LatestVerifiedForNodes(c.Request.Context(), h.db, targetNodeIDs)
-	if err != nil {
-		return ctx, err
-	}
-	if len(policy.Nodes) > 0 {
-		ctx.Targets = make([]backupConfidenceTarget, 0, len(policy.Nodes))
-		for _, node := range policy.Nodes {
-			target := backupConfidenceTarget{NodeID: node.ID, NodeName: node.Name}
-			if fact, ok := latestFacts[node.ID]; ok {
-				completedAt := fact.CompletedAt.UTC()
-				target.LastBackupAt = &completedAt
-			}
-			ctx.Targets = append(ctx.Targets, target)
-		}
-	}
-
 	var tasks []model.Task
 	taskQuery := h.db.WithContext(c.Request.Context()).
-		Select("id", "name", "node_id", "policy_id", "status", "last_run_at", "last_error", "verify_status", "enabled").
-		Where("policy_id = ?", policy.ID).
+		Preload("Node").Preload("Policy").
+		Where("policy_id = ? AND archived_at IS NULL AND LOWER(TRIM(executor_type)) IN ?", policy.ID, []string{"rsync", "rclone", "restic", "composed"}).
 		Order("id asc")
 	if len(targetNodeIDs) > 0 {
 		taskQuery = taskQuery.Where("node_id IN ?", targetNodeIDs)
+	} else {
+		taskQuery = taskQuery.Where("1 = 0")
 	}
 	if err := taskQuery.Find(&tasks).Error; err != nil {
 		return ctx, err
 	}
 	ctx.Tasks = tasks
 
+	if len(policy.Nodes) > 0 {
+		ctx.Targets = make([]backupConfidenceTarget, 0, len(policy.Nodes))
+		for _, node := range policy.Nodes {
+			ctx.Targets = append(ctx.Targets, backupConfidenceTarget{NodeID: node.ID, NodeName: node.Name})
+		}
+	}
+
 	taskIDs := make([]uint, 0, len(tasks))
 	for _, task := range tasks {
 		taskIDs = append(taskIDs, task.ID)
 	}
+	applicableSources := make(map[uint]model.BackupCompletion)
+	fingerprints := make(map[uint]string, len(tasks))
+	obsoleteDrills := make(map[uint]bool)
+	visibleRuns := make(map[uint]model.TaskRun)
+	var drills []model.RestoreDrillEvidence
 	if len(taskIDs) > 0 {
-		latestRun, err := h.loadLatestRun(c, taskIDs, ownedIDs, needFilter, "")
+		taskByID := make(map[uint]model.Task, len(tasks))
+		taskResourceKeys := make(map[uint]string)
+		var resourceKeys []string
+		for _, task := range tasks {
+			taskByID[task.ID] = task
+			fingerprints[task.ID] = model.TaskRunBackupConfigFingerprint(task)
+			if resource, ok := model.TaskRunResourceIdentityForTask(task); ok {
+				taskResourceKeys[task.ID] = resource.Key
+				resourceKeys = append(resourceKeys, resource.Key)
+			}
+		}
+		var links []model.TaskRepositoryLink
+		if err := h.db.WithContext(c.Request.Context()).Select("id", "task_id", "node_id_snapshot", "repository_id", "publication_mode", "linked_at", "unlinked_at").Where("task_id IN ? AND unlinked_at IS NULL", taskIDs).Find(&links).Error; err != nil {
+			return ctx, err
+		}
+		linksByTask := make(map[uint]model.TaskRepositoryLink, len(links))
+		var repositoryIDs []string
+		for _, link := range links {
+			if link.TaskID != nil {
+				linksByTask[*link.TaskID] = link
+				repositoryIDs = append(repositoryIDs, link.RepositoryID)
+			}
+		}
+		var repairs []model.DatabaseBackupRepair
+		if err := h.db.WithContext(c.Request.Context()).Where("task_id IN ? AND state = ?", taskIDs, "ready").Find(&repairs).Error; err != nil {
+			return ctx, err
+		}
+		repairByTask := make(map[uint]model.DatabaseBackupRepair, len(repairs))
+		for _, repair := range repairs {
+			repairByTask[repair.TaskID] = repair
+		}
+		repositories := make(map[string]model.BackupRepository)
+		if len(repositoryIDs) > 0 {
+			var rows []model.BackupRepository
+			if err := h.db.WithContext(c.Request.Context()).Select("id", "provider_kind", "repository_identity").Where("id IN ?", repositoryIDs).Find(&rows).Error; err != nil {
+				return ctx, err
+			}
+			for _, row := range rows {
+				repositories[row.ID] = row
+			}
+		}
+		runs, err := confidenceRelevantRuns(c.Request.Context(), h.db, taskIDs, ownedIDs, needFilter, fingerprints)
 		if err != nil {
 			return ctx, err
 		}
-		ctx.LatestRun = latestRun
-
-		backupPredicate := backuphealth.ClassifiedAttemptPredicate("")
-		latestBackupRun, err := h.loadLatestRun(c, taskIDs, ownedIDs, needFilter, backupPredicate)
+		resourceWriters, err := confidenceResourceHeads(c.Request.Context(), h.db, resourceKeys)
 		if err != nil {
 			return ctx, err
+		}
+		if !needFilter || len(ownedIDs) > 0 {
+			drills, obsoleteDrills, err = confidenceVisibleDrills(c.Request.Context(), h.db, policy.ID, taskIDs, ownedIDs, needFilter, taskByID, fingerprints)
+			if err != nil {
+				return ctx, err
+			}
+		}
+		var drillRunIDs, sourceRunIDs []uint
+		for _, drill := range drills {
+			drillRunIDs = append(drillRunIDs, drill.TaskRunID)
+			if drill.SourceTaskRunID != nil {
+				sourceRunIDs = append(sourceRunIDs, *drill.SourceTaskRunID)
+				drillRunIDs = append(drillRunIDs, *drill.SourceTaskRunID)
+			}
+		}
+		drillRuns, err := confidenceRunIDs(h.db.WithContext(c.Request.Context()), drillRunIDs)
+		if err != nil {
+			return ctx, err
+		}
+		runs = append(runs, drillRuns...)
+		writers := make(map[uint]model.TaskRun)
+		for _, run := range runs {
+			visibleRuns[run.ID] = run
+			if !confidenceOrdinaryTrigger(run.TriggerType) || run.BackupGenerationState == model.TaskRunGenerationStateNoStart {
+				continue
+			}
+			if task, ok := taskByID[run.TaskID]; ok && task.NodeID == run.NodeIDSnapshot {
+				if prior, exists := writers[run.TaskID]; !exists || confidenceRunAfter(run, prior) {
+					writers[run.TaskID] = run
+				}
+			}
+		}
+		resolver := confidenceFactResolver{db: h.db, tasks: taskByID, fingerprints: fingerprints, resourceKeys: taskResourceKeys,
+			links: linksByTask, repairs: repairByTask, runs: visibleRuns, writers: writers, resourceWriters: resourceWriters,
+			repositories: repositories, bindings: make(map[uint]repositorypkg.ConfidenceManagedRsyncBinding),
+			bindingLoaded: make(map[uint]bool), bindingValid: make(map[uint]bool)}
+		latestByTask, err := resolver.latest(c.Request.Context(), taskIDs)
+		if err != nil {
+			return ctx, err
+		}
+		applicableSources, err = resolver.sources(c.Request.Context(), sourceRunIDs)
+		if err != nil {
+			return ctx, err
+		}
+		assignConfidenceCompletions(&ctx, latestByTask)
+		ctx.FallbackRuns, err = confidenceFallbackRuns(c.Request.Context(), h.db, taskIDs, fingerprints)
+		if err != nil {
+			return ctx, err
+		}
+
+		latestByTaskRun := make(map[uint]model.TaskRun)
+		historicalAttemptIDs := make(map[uint]bool)
+		oldNodeByTask := make(map[uint]model.TaskRun)
+		ownedNodes := make(map[uint]bool, len(ownedIDs))
+		for _, nodeID := range ownedIDs {
+			ownedNodes[nodeID] = true
+		}
+		for _, run := range runs {
+			task, ok := taskByID[run.TaskID]
+			if !ok {
+				continue
+			}
+			if run.NodeIDSnapshot != task.NodeID {
+				trigger := strings.ToLower(strings.TrimSpace(run.TriggerType))
+				if model.IsTaskRunNodeSnapshotAuthoritative(run.NodeIDSnapshot) && (!needFilter || ownedNodes[run.NodeIDSnapshot]) && trigger != "drill" && trigger != "restore" {
+					if prior, exists := oldNodeByTask[run.TaskID]; !exists || confidenceRunAfter(run, prior) {
+						oldNodeByTask[run.TaskID] = run
+					}
+				}
+				continue
+			}
+			executor := strings.ToLower(strings.TrimSpace(run.ExecutorTypeSnapshot))
+			trigger := strings.ToLower(strings.TrimSpace(run.TriggerType))
+			if trigger == "migration" {
+				if len(ctx.HistoricalMigrations) < 5 {
+					ctx.HistoricalMigrations = append(ctx.HistoricalMigrations, run)
+				}
+				continue
+			}
+			if confidenceOrdinaryTrigger(run.TriggerType) && strings.TrimSpace(run.BackupConfigFingerprint) != "" && fingerprints[task.ID] != "" && run.BackupConfigFingerprint != fingerprints[task.ID] {
+				if !historicalAttemptIDs[run.ID] && len(ctx.HistoricalAttempts) < 5 {
+					ctx.HistoricalAttempts = append(ctx.HistoricalAttempts, run)
+					historicalAttemptIDs[run.ID] = true
+				}
+				continue
+			}
+			if (executor != "rsync" && executor != "restic" && executor != "rclone") || trigger == "restore" || trigger == "drill" {
+				continue
+			}
+			previous, exists := latestByTaskRun[run.TaskID]
+			if !exists || run.CreatedAt.After(previous.CreatedAt) || (run.CreatedAt.Equal(previous.CreatedAt) && run.ID > previous.ID) {
+				latestByTaskRun[run.TaskID] = run
+			}
+		}
+		var latestBackupRun *model.TaskRun
+		for _, task := range tasks {
+			if run, ok := latestByTaskRun[task.ID]; ok && (latestBackupRun == nil || confidenceRunAfter(run, *latestBackupRun)) {
+				selected := run
+				latestBackupRun = &selected
+			}
 		}
 		ctx.LatestBackupRun = latestBackupRun
-		var projectionIDs []uint
-		if latestRun != nil {
-			projectionIDs = append(projectionIDs, latestRun.TaskID)
+		ctx.HistoricalBackupRuns = make(map[uint]bool)
+		for _, task := range tasks {
+			if historical, ok := oldNodeByTask[task.ID]; ok {
+				ctx.OldNodeRuns = append(ctx.OldNodeRuns, historical)
+			}
+			run, ok := latestByTaskRun[task.ID]
+			if !ok || (latestBackupRun != nil && run.ID == latestBackupRun.ID) {
+				continue
+			}
+			ctx.OtherBackupRuns = append(ctx.OtherBackupRuns, run)
+			if repair, ok := repairByTask[task.ID]; ok && task.PolicyID != nil && task.Source == "policy" && task.ExecutorType == "rsync" &&
+				repair.NodeID == task.NodeID && repair.PolicyID == *task.PolicyID && repair.NewTarget == task.RsyncTarget &&
+				!run.CreatedAt.IsZero() && run.FinishedAt != nil && !run.FinishedAt.Before(run.CreatedAt) && run.FinishedAt.Before(repair.UpdatedAt) {
+				ctx.HistoricalBackupRuns[run.ID] = true
+			}
 		}
-		if latestBackupRun != nil && (latestRun == nil || latestRun.TaskID != latestBackupRun.TaskID) {
+		projectionIDs := make([]uint, 0, len(ctx.FallbackRuns)+1)
+		projectionSeen := make(map[uint]bool, len(ctx.FallbackRuns)+1)
+		for _, run := range ctx.FallbackRuns {
+			projectionIDs = append(projectionIDs, run.TaskID)
+			projectionSeen[run.TaskID] = true
+		}
+		if latestBackupRun != nil && !projectionSeen[latestBackupRun.TaskID] {
 			projectionIDs = append(projectionIDs, latestBackupRun.TaskID)
+		}
+		ctx.FallbackBeforeRepair = make(map[uint]bool)
+		if len(repairByTask) > 0 && len(ctx.FallbackRuns) > 0 {
+			var activeIDs []uint
+			if err := h.db.WithContext(c.Request.Context()).Model(&model.TaskRun{}).Distinct("task_id").
+				Where("task_id IN ? AND status IN ?", projectionIDs, model.TaskRunActiveStatuses()).Pluck("task_id", &activeIDs).Error; err != nil {
+				return ctx, err
+			}
+			active := make(map[uint]bool, len(activeIDs))
+			for _, id := range activeIDs {
+				active[id] = true
+			}
+			for _, run := range ctx.FallbackRuns {
+				task := taskByID[run.TaskID]
+				repair, ok := repairByTask[run.TaskID]
+				if ok && task.PolicyID != nil && task.Source == "policy" && task.ExecutorType == "rsync" &&
+					repair.NodeID == task.NodeID && repair.PolicyID == *task.PolicyID && repair.NewTarget == task.RsyncTarget &&
+					!active[task.ID] && task.Status != model.TaskRunStatusRunning && task.Status != model.TaskRunStatusRetrying &&
+					!repair.UpdatedAt.IsZero() && !run.CreatedAt.IsZero() && run.FinishedAt != nil &&
+					!run.FinishedAt.Before(run.CreatedAt) && run.FinishedAt.Before(repair.UpdatedAt) &&
+					(task.LastRunAt == nil || !task.LastRunAt.After(*run.FinishedAt)) {
+					ctx.FallbackBeforeRepair[run.ID] = true
+				}
+			}
 		}
 		if len(projectionIDs) > 0 {
 			var rows []taskReadRow
@@ -256,67 +444,36 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 				if latestBackupRun != nil && row.ID == latestBackupRun.TaskID && *row.LastFinishedRunID == latestBackupRun.ID {
 					ctx.BackupBeforeRepair = true
 				}
-				if latestRun != nil && row.ID == latestRun.TaskID && *row.LastFinishedRunID == latestRun.ID {
-					ctx.LatestRunBeforeRepair = true
-				}
+				ctx.FallbackBeforeRepair[*row.LastFinishedRunID] = true
 			}
 		}
 
-		if needFilter {
-			var completion model.BackupCompletion
-			err := h.db.WithContext(c.Request.Context()).Where("task_id IN ? AND node_id IN ? AND evidence_status = ?", taskIDs, ownedIDs, model.BackupCompletionEvidenceVerified).
-				Order("completed_at desc, id desc").First(&completion).Error
-			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-				return ctx, err
-			}
-			if err == nil {
-				ctx.LatestCompletion = &completion
-			}
-		} else {
-			latestCompletion, err := backuphealth.LatestVerifiedForTasks(c.Request.Context(), h.db, taskIDs)
-			if err != nil {
-				return ctx, err
-			}
-			ctx.LatestCompletion = latestCompletion
-		}
 	}
 
 	// Only attach drill evidence when the operator can see both ends:
 	// source task (via visible taskIDs) AND sandbox node (owned set).
 	// No visible tasks → no policy-wide fallback (would leak unowned drills).
-	if len(taskIDs) > 0 {
-		drillQuery := h.db.WithContext(c.Request.Context()).
-			Where("policy_id = ? AND task_id IN ?", policy.ID, taskIDs)
-		if needFilter {
-			if len(ownedIDs) == 0 {
-				// No owned nodes → no sandbox authorization.
-			} else {
-				drillQuery = drillQuery.Where("sandbox_node_id IN ? AND task_run_id IN (SELECT id FROM task_runs WHERE node_id_snapshot IN ?)", ownedIDs, ownedIDs)
-			}
-		}
-		if !needFilter || len(ownedIDs) > 0 {
-			var latestDrill model.RestoreDrillEvidence
-			err := drillQuery.Order("created_at desc, id desc").First(&latestDrill).Error
-			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-				return ctx, err
-			}
-			if err == nil {
-				ctx.LatestDrill = &latestDrill
-			}
-		}
+	if len(taskIDs) > 0 && (!needFilter || len(ownedIDs) > 0) {
+		assignConfidenceDrills(&ctx, drills, visibleRuns, applicableSources, obsoleteDrills)
 	}
 
-	alerts, err := h.loadOpenAlerts(c, policy, taskIDs, targetNodeIDs)
+	alerts, findings, historicalDrillAlerts, err := h.loadOpenAlerts(c, policy, taskIDs, targetNodeIDs, fingerprints)
 	if err != nil {
 		return ctx, err
 	}
 	ctx.OpenAlerts = alerts
+	ctx.AlertFindings = findings
+	ctx.HistoricalDrillAlerts = historicalDrillAlerts
 	ctx.HistoricalVerifyAlerts, err = historicalVerificationAlerts(h.db.WithContext(c.Request.Context()), alerts)
 	if err != nil {
 		return ctx, err
 	}
 
 	return ctx, nil
+}
+
+func confidenceRunAfter(a, b model.TaskRun) bool {
+	return a.CreatedAt.After(b.CreatedAt) || (a.CreatedAt.Equal(b.CreatedAt) && a.ID > b.ID)
 }
 
 // Only a verification alert tied to the same task, node and completed ordinary
@@ -329,7 +486,7 @@ func historicalVerificationAlerts(db *gorm.DB, alerts []model.Alert) (map[uint]b
 			ids = append(ids, alert.ID)
 		}
 	}
-	if len(ids) == 0 || !db.Migrator().HasTable(&model.DatabaseBackupRepair{}) {
+	if len(ids) == 0 {
 		return result, nil
 	}
 	var rows []struct {
@@ -356,46 +513,84 @@ func historicalVerificationAlerts(db *gorm.DB, alerts []model.Alert) (map[uint]b
 	return result, nil
 }
 
-func (h *BackupConfidenceHandler) loadLatestRun(c *gin.Context, taskIDs, ownedIDs []uint, needFilter bool, extraWhere string, args ...interface{}) (*model.TaskRun, error) {
-	var run model.TaskRun
-	query := h.db.WithContext(c.Request.Context()).Where("task_id IN ?", taskIDs)
-	if needFilter {
-		query = query.Where("node_id_snapshot IN ?", ownedIDs)
-		query = middleware.DrillRunVisibility(query, "task_runs", middleware.CurrentUserID(c))
-	}
-	if strings.TrimSpace(extraWhere) != "" {
-		query = query.Where(extraWhere, args...)
-	}
-	err := query.Order("created_at desc, id desc").First(&run).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &run, nil
-}
-
-func (h *BackupConfidenceHandler) loadOpenAlerts(c *gin.Context, policy model.Policy, taskIDs []uint, targetNodeIDs []uint) ([]model.Alert, error) {
-	query := h.db.WithContext(c.Request.Context()).Model(&model.Alert{}).Where("status != ?", "resolved")
+func (h *BackupConfidenceHandler) loadOpenAlerts(c *gin.Context, policy model.Policy, taskIDs []uint, targetNodeIDs []uint, fingerprints map[uint]string) ([]model.Alert, map[string]bool, map[uint]bool, error) {
+	findings := make(map[string]bool)
+	historicalDrillAlerts := make(map[uint]bool)
 	if len(targetNodeIDs) == 0 {
-		return []model.Alert{}, nil
+		return []model.Alert{}, findings, historicalDrillAlerts, nil
 	}
-	query = query.Where("node_id IN ?", targetNodeIDs)
+	query := h.db.WithContext(c.Request.Context()).Model(&model.Alert{}).Where("status != ? AND node_id IN ?", "resolved", targetNodeIDs)
 	if middleware.CurrentRole(c) == "operator" {
 		query = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c))
+		ownedIDs, _, err := ownershipNodeFilter(c, h.db)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		query = query.Where(`NOT EXISTS (SELECT 1 FROM restore_drill_evidences AS source_evidence
+			WHERE source_evidence.task_run_id = alerts.task_run_id AND source_evidence.source_task_run_id IS NOT NULL
+			AND source_evidence.source_task_run_id NOT IN (SELECT id FROM task_runs WHERE node_id_snapshot IN ?))`, ownedIDs)
 	}
 	if len(taskIDs) > 0 {
 		query = query.Where("task_id IN ? OR policy_name = ? OR error_code = ?", taskIDs, policy.Name, fmt.Sprintf("XR-INTG-%d", policy.ID))
 	} else {
 		query = query.Where("policy_name = ? OR error_code = ?", policy.Name, fmt.Sprintf("XR-INTG-%d", policy.ID))
 	}
-	var alerts []model.Alert
-	if err := query.Order("triggered_at desc, id desc").Limit(5).Find(&alerts).Error; err != nil {
-		return nil, err
+	integrity := "SUBSTR(COALESCE(alerts.error_code, ''), 1, 8) = ?"
+	verification := "SUBSTR(COALESCE(alerts.error_code, ''), 1, 8) = ?"
+	drill := "SUBSTR(COALESCE(alerts.error_code, ''), 1, 9) = ?"
+	historical := confidenceHistoricalVerificationPredicate
+	historicalArgs := []any{"policy", "rsync", "ready", model.TaskRunNodeIDLegacyUnknown, model.TaskRunTerminalStatuses(), time.Time{}, time.Time{}}
+	historicalDrill, historicalDrillArgs := confidenceHistoricalDrillPredicate(taskIDs, fingerprints)
+	scoped := query.Session(&gorm.Session{}).Select("alerts.id, alerts.error_code, alerts.task_id, alerts.task_run_id, alerts.node_id")
+	summarySQL := "COALESCE(MAX(CASE WHEN " + integrity + " THEN 1 ELSE 0 END), 0) AS integrity, " +
+		"COALESCE(MAX(CASE WHEN " + verification + " AND NOT (" + historical + ") THEN 1 ELSE 0 END), 0) AS verification, " +
+		"COALESCE(MAX(CASE WHEN " + drill + " AND NOT (" + historicalDrill + ") THEN 1 ELSE 0 END), 0) AS drill"
+	summaryArgs := append([]any{"XR-INTG-", "XR-VRFY-"}, historicalArgs...)
+	summaryArgs = append(summaryArgs, "XR-DRILL-")
+	summaryArgs = append(summaryArgs, historicalDrillArgs...)
+	var summary struct{ Integrity, Verification, Drill int }
+	if err := h.db.WithContext(c.Request.Context()).Table("(?) AS alerts", scoped).Select(summarySQL, summaryArgs...).Scan(&summary).Error; err != nil {
+		return nil, nil, nil, err
 	}
-	return alerts, nil
+	findings["integrity_alert"] = summary.Integrity != 0
+	findings["verification_alert"] = summary.Verification != 0
+	findings["drill_alert"] = summary.Drill != 0
+	actionable := "(" + integrity + " OR (" + drill + " AND NOT (" + historicalDrill + ")) OR (" + verification + " AND NOT (" + historical + ")))"
+	args := append([]any{"XR-INTG-", "XR-DRILL-"}, historicalDrillArgs...)
+	args = append(args, "XR-VRFY-")
+	args = append(args, historicalArgs...)
+	order := clause.OrderBy{Expression: clause.Expr{SQL: "CASE WHEN " + actionable + " THEN 0 ELSE 1 END, alerts.triggered_at DESC, alerts.id DESC", Vars: args}}
+	var alerts []model.Alert
+	if err := query.Session(&gorm.Session{}).Order(order).Limit(5).Find(&alerts).Error; err != nil {
+		return nil, nil, nil, err
+	}
+	var drillAlertIDs []uint
+	for _, alert := range alerts {
+		if strings.HasPrefix(alert.ErrorCode, "XR-DRILL-") && alert.TaskID != nil && alert.TaskRunID != nil {
+			drillAlertIDs = append(drillAlertIDs, alert.ID)
+		}
+	}
+	if len(drillAlertIDs) > 0 {
+		var rows []struct{ ID uint }
+		if err := h.db.WithContext(c.Request.Context()).Model(&model.Alert{}).Select("alerts.id").Where("alerts.id IN ?", drillAlertIDs).Where(historicalDrill, historicalDrillArgs...).Find(&rows).Error; err != nil {
+			return nil, nil, nil, err
+		}
+		for _, row := range rows {
+			historicalDrillAlerts[row.ID] = true
+		}
+	}
+	return alerts, findings, historicalDrillAlerts, nil
 }
+
+const confidenceHistoricalVerificationPredicate = `EXISTS (
+	SELECT 1 FROM task_runs AS run
+	JOIN tasks AS task_entity ON task_entity.id = run.task_id AND task_entity.node_id = run.node_id_snapshot
+	JOIN database_backup_repairs AS repair ON repair.task_id = task_entity.id AND repair.node_id = task_entity.node_id AND repair.policy_id = task_entity.policy_id AND repair.new_target = task_entity.rsync_target
+	WHERE run.id = alerts.task_run_id AND run.task_id = alerts.task_id AND run.node_id_snapshot = alerts.node_id
+	AND task_entity.source = ? AND task_entity.executor_type = ? AND repair.state = ? AND run.node_id_snapshot > ?
+	AND run.status IN ? AND LOWER(TRIM(COALESCE(run.trigger_type, ''))) NOT IN ('restore', 'drill', 'migration')
+	AND run.created_at IS NOT NULL AND run.finished_at IS NOT NULL AND repair.updated_at IS NOT NULL
+	AND run.created_at > ? AND repair.updated_at > ? AND run.finished_at >= run.created_at AND run.finished_at < repair.updated_at)`
 
 func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backupConfidenceItem {
 	item := backupConfidenceItem{
@@ -418,27 +613,34 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 		item.addFinding("no_task", "critical", "策略尚未关联可执行任务", 35, "create_task", "为该策略创建或关联备份任务")
 	}
 
+	var attempts []model.TaskRun
 	if ctx.LatestBackupRun != nil {
+		attempts = append(attempts, *ctx.LatestBackupRun)
+	}
+	attempts = append(attempts, ctx.OtherBackupRuns...)
+	for i := range attempts {
+		run := &attempts[i]
+		beforeRepair := ctx.HistoricalBackupRuns[run.ID] || (ctx.LatestBackupRun != nil && run.ID == ctx.LatestBackupRun.ID && ctx.BackupBeforeRepair)
 		item.Evidence = append(item.Evidence, backupConfidenceEvidence{
 			Type:       "backup_attempt",
-			Status:     ctx.LatestBackupRun.Status,
-			Message:    buildRunEvidenceMessage(ctx.LatestBackupRun, "最近备份执行"),
-			ObservedAt: preferredRunTime(ctx.LatestBackupRun),
-			TaskID:     ctx.LatestBackupRun.TaskID,
-			TaskRunID:  ctx.LatestBackupRun.ID,
+			Status:     run.Status,
+			Message:    buildRunEvidenceMessage(run, "最近备份执行"),
+			ObservedAt: preferredRunTime(run),
+			TaskID:     run.TaskID,
+			TaskRunID:  run.ID,
 		})
-		if ctx.BackupBeforeRepair {
-			item.Evidence[len(item.Evidence)-1].Message = buildRunEvidenceMessage(ctx.LatestBackupRun, "修复前备份执行")
-		} else if ctx.LatestBackupRun.Status == "failed" || ctx.LatestBackupRun.Status == "canceled" {
+		if beforeRepair {
+			item.Evidence[len(item.Evidence)-1].Message = buildRunEvidenceMessage(run, "修复前备份执行")
+		} else if run.Status == "failed" || run.Status == "canceled" {
 			item.addFinding("recent_backup_failed", "critical", "最近一次备份未成功", 35, "rerun_backup", "修复失败原因后重新执行备份")
-		} else if ctx.LatestBackupRun.Status != "success" {
+		} else if run.Status != "success" {
 			item.addFinding("backup_not_completed", "warning", "最近一次备份尚未完成", 12, "check_running_backup", "确认备份任务是否仍在执行")
 		}
-		if !ctx.BackupBeforeRepair && ctx.LatestBackupRun.VerifyStatus == "failed" {
+		if !beforeRepair && run.VerifyStatus == "failed" {
 			item.addFinding("verify_failed", "critical", "最近备份校验失败", 25, "inspect_verify", "查看校验日志并修复源/目标差异")
-		} else if !ctx.BackupBeforeRepair && ctx.LatestBackupRun.VerifyStatus == "warning" {
+		} else if !beforeRepair && run.VerifyStatus == "warning" {
 			item.addFinding("verify_warning", "warning", "最近备份校验存在告警", 12, "inspect_verify", "查看校验告警并确认样本一致性")
-		} else if !ctx.BackupBeforeRepair && ctx.Policy.VerifyEnabled && ctx.LatestBackupRun.Status == "success" && ctx.LatestBackupRun.VerifyStatus == "none" {
+		} else if !beforeRepair && ctx.Policy.VerifyEnabled && run.Status == "success" && run.VerifyStatus == "none" {
 			item.addFinding("verify_missing", "warning", "策略已启用校验但最近备份没有校验证据", 8, "enable_verify", "确认备份校验配置与执行日志")
 		}
 	}
@@ -457,23 +659,27 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 		})
 	}
 
-	if ctx.LatestRun != nil && (ctx.LatestBackupRun == nil || ctx.LatestRun.ID != ctx.LatestBackupRun.ID) && (ctx.LatestRun.Status == "failed" || ctx.LatestRun.Status == "canceled") {
+	backupsByTask := make(map[uint]*model.TaskRun, len(attempts))
+	for i := range attempts {
+		backupsByTask[attempts[i].TaskID] = &attempts[i]
+	}
+	var historicalFallbacks []model.TaskRun
+	for i := range ctx.FallbackRuns {
+		run := &ctx.FallbackRuns[i]
+		if run.Status != "failed" && run.Status != "canceled" {
+			continue
+		}
+		if ctx.FallbackBeforeRepair[run.ID] || confidenceFallbackSuperseded(run, backupsByTask[run.TaskID]) {
+			if len(historicalFallbacks) < 5 {
+				historicalFallbacks = append(historicalFallbacks, *run)
+			}
+			continue
+		}
 		item.Evidence = append(item.Evidence, backupConfidenceEvidence{
-			Type: "task_attempt", Status: ctx.LatestRun.Status,
-			Message:    buildRunEvidenceMessage(ctx.LatestRun, "最近任务执行"),
-			ObservedAt: preferredRunTime(ctx.LatestRun), TaskID: ctx.LatestRun.TaskID, TaskRunID: ctx.LatestRun.ID,
+			Type: "task_attempt", Status: run.Status, Message: buildRunEvidenceMessage(run, "最近任务执行"),
+			ObservedAt: preferredRunTime(run), TaskID: run.TaskID, TaskRunID: run.ID,
 		})
-		severity := "warning"
-		penalty := 12
-		if ctx.LatestRun.TriggerType == "drill" {
-			severity = "critical"
-			penalty = 24
-		}
-		if ctx.LatestRunBeforeRepair {
-			item.Evidence[len(item.Evidence)-1].Message = buildRunEvidenceMessage(ctx.LatestRun, "修复前任务执行")
-		} else {
-			item.addFinding("recent_run_failed", severity, "最近一次任务执行未成功", penalty, "inspect_latest_run", "查看最近一次任务执行日志")
-		}
+		item.addFinding("recent_run_failed", "warning", "最近一次任务执行未成功", 12, "inspect_latest_run", "查看最近一次任务执行日志")
 	}
 
 	if ctx.Policy.RPOMinutes > 0 {
@@ -495,44 +701,98 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 			}
 		}
 	}
-	if ctx.LatestDrill == nil {
-		item.addFinding("drill_missing", "warning", "缺少恢复演练证据，生产演练未开放", 20, "inspect_recovery_point", "生产演练未开放，请在备份文件中检查具体恢复点的限制")
+	if ctx.LatestDrill == nil || ctx.DrillCoverageMissing {
+		item.addFinding("drill_missing", "warning", "部分任务缺少恢复演练证据，生产演练未开放", 20, "inspect_recovery_point", "生产演练未开放，请在备份文件中检查具体恢复点的限制")
 		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "drill", Status: "missing", Message: buildDrillEvidenceMessage(nil)})
-	} else {
-		item.Evidence = append(item.Evidence, backupConfidenceEvidence{
-			Type:       "drill",
-			Status:     ctx.LatestDrill.Status,
-			Message:    buildDrillEvidenceMessage(ctx.LatestDrill),
-			ObservedAt: preferredDrillTime(ctx.LatestDrill),
-			TaskID:     ctx.LatestDrill.TaskID,
-			TaskRunID:  ctx.LatestDrill.TaskRunID,
-		})
-		if !ctx.LatestDrill.ConfidenceEligible {
-			if ctx.LatestDrill.Status == "failed" {
-				item.addFinding("drill_failed", "critical", drillFailureMessage(ctx.LatestDrill), 35, "inspect_recovery_point", "查看历史失败原因并核对恢复点，生产演练未开放")
-			} else {
+	}
+	if ctx.LatestDrill != nil {
+		drills := append([]model.RestoreDrillEvidence{*ctx.LatestDrill}, ctx.OtherDrills...)
+		for i := range drills {
+			drill := &drills[i]
+			item.Evidence = append(item.Evidence, backupConfidenceEvidence{
+				Type:       "drill",
+				Status:     drill.Status,
+				Message:    buildDrillEvidenceMessage(drill),
+				ObservedAt: preferredDrillTime(drill),
+				TaskID:     drill.TaskID,
+				TaskRunID:  drill.TaskRunID,
+			})
+			if drill.Status == "failed" {
+				item.addFinding("drill_failed", "critical", drillFailureMessage(drill), 35, "inspect_recovery_point", "查看历史失败原因并核对恢复点，生产演练未开放")
+			} else if !drill.ConfidenceEligible {
 				item.addFinding("drill_not_confident", "warning", "最近恢复演练不能作为可信恢复证据", 24, "inspect_recovery_point", "在备份文件中核对恢复点，生产演练未开放")
 			}
 		}
 	}
+	for i := range historicalFallbacks {
+		run := &historicalFallbacks[i]
+		prefix := "历史任务执行"
+		if ctx.FallbackBeforeRepair[run.ID] {
+			prefix = "修复前任务执行"
+		}
+		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "task_attempt", Status: run.Status,
+			Message: buildRunEvidenceMessage(run, prefix), ObservedAt: preferredRunTime(run), TaskID: run.TaskID, TaskRunID: run.ID})
+	}
+	for i := range ctx.HistoricalAttempts {
+		run := &ctx.HistoricalAttempts[i]
+		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "task_attempt", Status: run.Status,
+			Message: buildRunEvidenceMessage(run, "历史配置备份执行"), ObservedAt: preferredRunTime(run), TaskID: run.TaskID, TaskRunID: run.ID})
+	}
+	for i := range ctx.HistoricalMigrations {
+		run := &ctx.HistoricalMigrations[i]
+		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "task_attempt", Status: run.Status,
+			Message: buildRunEvidenceMessage(run, "历史迁移执行"), ObservedAt: preferredRunTime(run), TaskID: run.TaskID, TaskRunID: run.ID})
+	}
+	for i := range ctx.OldNodeRuns {
+		run := &ctx.OldNodeRuns[i]
+		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "task_attempt", Status: run.Status,
+			Message: buildRunEvidenceMessage(run, "历史节点备份执行"), ObservedAt: preferredRunTime(run), TaskID: run.TaskID, TaskRunID: run.ID})
+	}
+	for i := range ctx.HistoricalDrills {
+		drill := &ctx.HistoricalDrills[i]
+		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "task_attempt", Status: drill.Status,
+			Message: "历史演练：" + buildDrillEvidenceMessage(drill), ObservedAt: preferredDrillTime(drill), TaskID: drill.TaskID, TaskRunID: drill.TaskRunID})
+	}
 
+	shownAlerts := 0
+	for pass := range 2 {
+		for _, alert := range ctx.OpenAlerts {
+			historicalVerify := ctx.HistoricalVerifyAlerts[alert.ID]
+			historicalDrill := ctx.HistoricalDrillAlerts[alert.ID]
+			historical := historicalVerify || historicalDrill
+			actionable := !historical && (strings.HasPrefix(alert.ErrorCode, "XR-INTG-") || strings.HasPrefix(alert.ErrorCode, "XR-VRFY-") || strings.HasPrefix(alert.ErrorCode, "XR-DRILL-"))
+			if shownAlerts == 5 || (pass == 0) != actionable {
+				continue
+			}
+			message := sanitizeConfidenceMessage(alert.Message)
+			if historicalVerify {
+				message = "修复前校验告警：" + message
+			} else if historicalDrill {
+				message = "历史演练告警：" + message
+			}
+			item.Evidence = append(item.Evidence, backupConfidenceEvidence{
+				Type: "alert", Status: alert.Severity, Message: message, ObservedAt: &alert.TriggeredAt,
+				TaskRunID: uintFromPtr(alert.TaskRunID), AlertID: alert.ID,
+			})
+			shownAlerts++
+		}
+	}
 	for _, alert := range ctx.OpenAlerts {
-		item.Evidence = append(item.Evidence, backupConfidenceEvidence{
-			Type:       "alert",
-			Status:     alert.Severity,
-			Message:    sanitizeConfidenceMessage(alert.Message),
-			ObservedAt: &alert.TriggeredAt,
-			TaskRunID:  uintFromPtr(alert.TaskRunID),
-			AlertID:    alert.ID,
-		})
-		if ctx.HistoricalVerifyAlerts[alert.ID] {
-			item.Evidence[len(item.Evidence)-1].Message = "修复前校验告警：" + sanitizeConfidenceMessage(alert.Message)
-		} else if strings.HasPrefix(alert.ErrorCode, "XR-INTG-") {
-			item.addFinding("integrity_alert", "critical", "存在未解决的完整性校验告警", 28, "resolve_integrity_alert", "处理完整性校验告警并重新校验")
-		} else if strings.HasPrefix(alert.ErrorCode, "XR-VRFY-") {
-			item.addFinding("verification_alert", "warning", "存在未解决的备份校验告警", 16, "resolve_verify_alert", "查看校验告警并修复差异")
-		} else if strings.HasPrefix(alert.ErrorCode, "XR-DRILL-") {
-			item.addFinding("drill_alert", "critical", "存在未解决的恢复演练告警", 24, "resolve_drill_alert", "查看历史演练证据并处理告警，生产演练未开放")
+		if ctx.HistoricalVerifyAlerts[alert.ID] || ctx.HistoricalDrillAlerts[alert.ID] {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(alert.ErrorCode, "XR-INTG-"):
+			item.addAlertFinding("integrity_alert")
+		case strings.HasPrefix(alert.ErrorCode, "XR-VRFY-"):
+			item.addAlertFinding("verification_alert")
+		case strings.HasPrefix(alert.ErrorCode, "XR-DRILL-"):
+			item.addAlertFinding("drill_alert")
+		}
+	}
+	for _, code := range []string{"integrity_alert", "verification_alert", "drill_alert"} {
+		if ctx.AlertFindings[code] {
+			item.addAlertFinding(code)
 		}
 	}
 
@@ -541,6 +801,27 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 		item.NextSteps = append(item.NextSteps, backupConfidenceNextStep{Code: "inspect_evidence", Label: "查看证据并处理异常项"})
 	}
 	return item
+}
+
+// A failure becomes historical only when a later ordinary attempt for the
+// same task is proven by its observed time. Unknown or tied times remain current.
+func confidenceFallbackSuperseded(failure, backup *model.TaskRun) bool {
+	if failure == nil || backup == nil || failure.TaskID != backup.TaskID {
+		return false
+	}
+	failureAt, backupAt := preferredRunTime(failure), preferredRunTime(backup)
+	return failureAt != nil && backupAt != nil && !failureAt.IsZero() && !backupAt.IsZero() && backupAt.After(*failureAt)
+}
+
+func (item *backupConfidenceItem) addAlertFinding(code string) {
+	switch code {
+	case "integrity_alert":
+		item.addFinding(code, "critical", "存在未解决的完整性校验告警", 28, "resolve_integrity_alert", "处理完整性校验告警并重新校验")
+	case "verification_alert":
+		item.addFinding(code, "warning", "存在未解决的备份校验告警", 16, "resolve_verify_alert", "查看校验告警并修复差异")
+	case "drill_alert":
+		item.addFinding(code, "critical", "存在未解决的恢复演练告警", 24, "resolve_drill_alert", "查看历史演练证据并处理告警，生产演练未开放")
+	}
 }
 
 func (item *backupConfidenceItem) addFinding(code string, severity string, message string, penalty int, nextCode string, nextLabel string) {

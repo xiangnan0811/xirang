@@ -4308,6 +4308,30 @@ func expiredTaskRunCleanupQuery(tx *gorm.DB, cutoff time.Time) *gorm.DB {
 			[]string{model.TaskRunGenerationStateWriting, model.TaskRunGenerationStateUnknown},
 			[]string{"restore", "drill"}, model.TaskRunGenerationStateNoStart,
 			model.TaskRunTerminalStatuses()).
+		// A task can move to a different remote while another task still has
+		// an older completion for its original remote. Keep the latest actual
+		// generation of each immutable Rclone resource as invalidation evidence.
+		// Reservation IDs do not order writes: a pre-hook can delay an earlier
+		// reservation. The keyed writing hold is released in the terminal
+		// transaction, after finished_at is captured. Equal or missing finish
+		// times cannot establish a later generation; no_start and ambiguous
+		// states are not proof of a later write.
+		Where(`(
+			TRIM(COALESCE(task_runs.resource_key, '')) = ''
+			OR lower(trim(COALESCE(task_runs.executor_type_snapshot, ''))) <> ?
+			OR lower(trim(COALESCE(task_runs.trigger_type, ''))) IN ?
+			OR TRIM(COALESCE(task_runs.backup_generation_state, '')) = ?
+			OR EXISTS (
+				SELECT 1 FROM task_runs AS later_resource_generation
+				WHERE later_resource_generation.resource_key = task_runs.resource_key
+					AND lower(trim(COALESCE(later_resource_generation.trigger_type, ''))) NOT IN ?
+					AND TRIM(COALESCE(later_resource_generation.backup_generation_state, '')) IN ?
+					AND later_resource_generation.status IN ?
+					AND later_resource_generation.finished_at > task_runs.finished_at
+			)
+		)`, model.TaskRunResourceProviderRclone, []string{"restore", "drill", "migration"},
+			model.TaskRunGenerationStateNoStart, []string{"restore", "drill", "migration"},
+			[]string{model.TaskRunGenerationStateVerified, model.TaskRunGenerationStateDirty}, model.TaskRunTerminalStatuses()).
 		// A restore run may still need the capture represented by this row.
 		// Keep the source for every durable binding, including terminal
 		// historical restore rows; it becomes eligible once that binding is

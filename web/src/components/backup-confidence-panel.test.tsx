@@ -85,3 +85,97 @@ describe("BackupConfidencePanel failed attempt", () => {
     expect(getDatabaseRepairMock).not.toHaveBeenCalled();
   });
 });
+
+describe("BackupConfidencePanel policy with three tasks", () => {
+  // Same order as the API: one attempt per task, then the policy-wide completion, RPO and drills.
+  const threeTaskItem: BackupConfidenceData["items"][number] = {
+    ...data.items[0],
+    status: "healthy",
+    score: 100,
+    reasons: [],
+    nextSteps: [],
+    evidence: [
+      { type: "backup_attempt", status: "success", message: "latest attempt, task 3", observedAt: failedAt, taskId: 3, taskRunId: 33 },
+      { type: "backup_attempt", status: "success", message: "attempt, task 1", observedAt: failedAt, taskId: 1, taskRunId: 31 },
+      { type: "backup_attempt", status: "success", message: "attempt, task 2", observedAt: failedAt, taskId: 2, taskRunId: 32 },
+      { type: "backup", status: "manifest", message: "policy completion", observedAt: succeededAt, taskId: 1, taskRunId: 31 },
+      { type: "rpo", status: "observed", message: "policy rpo", observedAt: succeededAt, taskId: 1, taskRunId: 31 },
+      { type: "drill", status: "success", message: "policy drill", observedAt: failedAt, taskId: 1, taskRunId: 41 },
+      { type: "drill", status: "success", message: "drill, task 2", observedAt: failedAt, taskId: 2, taskRunId: 42 },
+      { type: "drill", status: "success", message: "drill, task 3", observedAt: failedAt, taskId: 3, taskRunId: 43 },
+    ],
+  };
+
+  function mockItem(item: BackupConfidenceData["items"][number]) {
+    getBackupConfidenceMock.mockResolvedValue({ ...data, items: [item] });
+  }
+
+  async function previewRows() {
+    const list = await screen.findByLabelText(i18n.t("backupConfidence.evidenceLabel"));
+    return Array.from(list.children, (row) => row.textContent?.split(" · ")[1]);
+  }
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it("previews the latest attempt, current completion and current drill when every task succeeded", async () => {
+    mockItem(threeTaskItem);
+    render(<MemoryRouter><BackupConfidencePanel /></MemoryRouter>);
+    expect(await previewRows()).toEqual(["latest attempt, task 3", "policy completion", "policy drill"]);
+  });
+
+  it("keeps the API's order for a single task, where no other attempt displaces evidence", async () => {
+    mockItem({ ...threeTaskItem, evidence: threeTaskItem.evidence.filter(({ taskId }, index) => taskId === 1 || index === 0).slice(1) });
+    render(<MemoryRouter><BackupConfidencePanel /></MemoryRouter>);
+    expect(await previewRows()).toEqual(["attempt, task 1", "policy completion", "policy rpo"]);
+  });
+
+  describe("single task without an RPO target", () => {
+    const [, attempt, , completion, , drill] = threeTaskItem.evidence;
+    const migration = { type: "task_attempt", status: "success", message: "历史迁移执行状态 success", observedAt: succeededAt, taskId: 1, taskRunId: 20 };
+
+    it.each([
+      ["before", [attempt, migration, completion, drill]],
+      ["after", [attempt, completion, drill, migration]],
+    ])("previews current evidence when the API lists an earlier migration %s it", async (_position, evidence) => {
+      mockItem({ ...threeTaskItem, evidence });
+      render(<MemoryRouter><BackupConfidencePanel /></MemoryRouter>);
+      expect(await previewRows()).toEqual(["attempt, task 1", "policy completion", "policy drill"]);
+    });
+
+    it("keeps a current failed run, which the API lists after the completion, in its place", async () => {
+      const failedRun = { type: "task_attempt", status: "failed", message: "最近任务执行状态 failed", observedAt: failedAt, taskId: 1, taskRunId: 50 };
+      mockItem({ ...threeTaskItem, evidence: [attempt, migration, completion, failedRun, drill] });
+      render(<MemoryRouter><BackupConfidencePanel /></MemoryRouter>);
+      expect(await previewRows()).toEqual(["attempt, task 1", "policy completion", "最近任务执行状态 failed"]);
+    });
+  });
+
+  it("names the attempt types instead of showing their codes", async () => {
+    mockItem({
+      ...threeTaskItem,
+      evidence: [threeTaskItem.evidence[0], { type: "task_attempt", status: "failed", message: "older run", taskId: 1, taskRunId: 9 }],
+    });
+    render(<MemoryRouter><BackupConfidencePanel /></MemoryRouter>);
+    expect(await previewRows()).toEqual(["latest attempt, task 3", "older run"]);
+    expect(screen.queryByText(/backup_attempt|task_attempt/)).not.toBeInTheDocument();
+  });
+
+  it("keeps another task's failed attempt as its own fact and leaves the preview to the remaining evidence", async () => {
+    mockItem({
+      ...threeTaskItem,
+      status: "at_risk",
+      evidence: threeTaskItem.evidence.map((evidence) =>
+        evidence.taskRunId === 32 ? { ...evidence, status: "failed" } : evidence),
+    });
+    getDatabaseRepairMock.mockResolvedValue(preview);
+    render(<MemoryRouter><BackupConfidencePanel /></MemoryRouter>);
+
+    const card = await screen.findByRole("article");
+    expect(await within(card).findByRole("button", { name: new RegExp(i18n.t("databaseRepair.action.repair")) })).toBeEnabled();
+    expect(within(card).getByRole("link")).toHaveAttribute("href", "/app/logs?task=2&run=32");
+    expect(within(card).getByText(formatTime(succeededAt))).toBeInTheDocument();
+    expect(await previewRows()).toEqual(["policy rpo"]);
+  });
+});

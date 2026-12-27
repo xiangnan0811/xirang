@@ -611,6 +611,228 @@ func runTaskRunRetentionKeepsOlderUnresolvedGeneration(t *testing.T, db *gorm.DB
 	}
 }
 
+func TestTaskRunRetentionKeepsSharedRcloneResourceHead(t *testing.T) {
+	runTaskRunRetentionKeepsSharedRcloneResourceHead(t, openManagerTestDB(t))
+}
+
+func TestTaskRunRetentionKeepsSharedRcloneResourceHeadPostgres(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	runTaskRunRetentionKeepsSharedRcloneResourceHead(t, openTaskRetentionPostgresDB(t, dsn))
+}
+
+func runTaskRunRetentionKeepsSharedRcloneResourceHead(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	a := configureRetentionTaskExecutor(t, db, seedRetentionTask(t, db), "rclone")
+	b := configureRetentionTaskExecutor(t, db, seedRetentionTask(t, db), "rclone")
+	c := configureRetentionTaskExecutor(t, db, seedRetentionTask(t, db), "rclone")
+	for _, task := range []*model.Task{&a, &b, &c} {
+		if err := db.Model(&model.Task{}).Where("id = ?", task.ID).Updates(map[string]interface{}{
+			"node_id": a.NodeID, "rsync_target": "shared:backup",
+		}).Error; err != nil {
+			t.Fatalf("configure shared Rclone target: %v", err)
+		}
+		task.NodeID, task.RsyncTarget = a.NodeID, "shared:backup"
+	}
+	old := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Second)
+	makeRun := func(task model.Task, remote, state string, created time.Time, finished *time.Time) model.TaskRun {
+		t.Helper()
+		task.RsyncTarget = remote + ":backup"
+		run := model.TaskRun{
+			TaskID: task.ID, NodeIDSnapshot: task.NodeID, ExecutorTypeSnapshot: "rclone",
+			TriggerType: "manual", Status: model.TaskRunStatusSuccess,
+			BackupGenerationState: state, CreatedAt: created, UpdatedAt: created, FinishedAt: finished,
+		}
+		switch state {
+		case model.TaskRunGenerationStateDirty, model.TaskRunGenerationStateUnknown, "":
+			run.Status = model.TaskRunStatusFailed
+		case model.TaskRunGenerationStateNoStart:
+			run.Status = model.TaskRunStatusCanceled
+		case model.TaskRunGenerationStateWriting:
+			run.Status, run.FinishedAt = model.TaskRunStatusRunning, nil
+		}
+		model.SetTaskRunResourceIdentity(&run, task)
+		if run.ResourceKey == "" {
+			t.Fatal("Rclone resource identity was not populated")
+		}
+		if err := db.Create(&run).Error; err != nil {
+			t.Fatalf("create resource generation: %v", err)
+		}
+		return run
+	}
+	at := func(minutes int) *time.Time { value := old.Add(time.Duration(minutes) * time.Minute); return &value }
+	// B overwrites A, then switches to another remote. A is still the latest
+	// generation of its own task and remains eligible for confidence lookup.
+	aOld := makeRun(a, "shared", model.TaskRunGenerationStateVerified, old, at(1))
+	bOverwrite := makeRun(b, "shared", model.TaskRunGenerationStateVerified, old.Add(time.Minute), at(2))
+	if err := db.Model(&model.Task{}).Where("id = ?", b.ID).Update("rsync_target", "other:backup").Error; err != nil {
+		t.Fatalf("switch Rclone remote: %v", err)
+	}
+	b.RsyncTarget = "other:backup"
+	bNew := makeRun(b, "other", model.TaskRunGenerationStateVerified, old.Add(2*time.Minute), at(3))
+	// IDs and reservation times run opposite to actual completion order, as
+	// when the first reservation waits in a pre-hook before writing.
+	reversedLatest := makeRun(c, "reversed", model.TaskRunGenerationStateVerified, old.Add(3*time.Minute), at(7))
+	reversedOlder := makeRun(b, "reversed", model.TaskRunGenerationStateVerified, old.Add(4*time.Minute), at(6))
+	makeRun(b, "other", model.TaskRunGenerationStateVerified, old.Add(5*time.Minute), at(8))
+	// Equal and missing completion times cannot prove which generation wrote last.
+	tieA := makeRun(c, "tie", model.TaskRunGenerationStateVerified, old.Add(6*time.Minute), at(10))
+	tieB := makeRun(b, "tie", model.TaskRunGenerationStateDirty, old.Add(7*time.Minute), at(10))
+	uncertain := makeRun(c, "uncertain", model.TaskRunGenerationStateVerified, old.Add(8*time.Minute), nil)
+	makeRun(b, "uncertain", model.TaskRunGenerationStateVerified, old.Add(9*time.Minute), at(11))
+	// A proven no-start cannot replace the actual resource head.
+	noStartHead := makeRun(c, "no-start", model.TaskRunGenerationStateVerified, old.Add(10*time.Minute), at(12))
+	noStart := makeRun(b, "no-start", model.TaskRunGenerationStateNoStart, old.Add(11*time.Minute), at(13))
+	ambiguous := makeRun(c, "ambiguous", "", old.Add(11*time.Minute), at(13))
+	writing := makeRun(c, "writing", model.TaskRunGenerationStateWriting, old.Add(11*time.Minute), nil)
+	unknown := makeRun(b, "unknown", model.TaskRunGenerationStateUnknown, old.Add(11*time.Minute), at(13))
+	makeRun(c, "other-a", model.TaskRunGenerationStateVerified, old.Add(12*time.Minute), at(14))
+	makeRun(b, "other-b", model.TaskRunGenerationStateVerified, old.Add(13*time.Minute), at(15))
+
+	retentionManager(db).cleanupExpiredTaskRuns()
+	for _, tc := range []struct {
+		name string
+		run  model.TaskRun
+		want int64
+	}{
+		{"older shared generation still selected by task", aOld, 1},
+		{"shared overwrite", bOverwrite, 1},
+		{"superseded different remote", bNew, 0},
+		{"reversed latest completion", reversedLatest, 1},
+		{"reversed older completion", reversedOlder, 0},
+		{"tied completion A", tieA, 1},
+		{"tied completion B", tieB, 1},
+		{"missing completion", uncertain, 1},
+		{"head before no-start", noStartHead, 1},
+		{"superseded no-start", noStart, 0},
+		{"ambiguous resource head", ambiguous, 1},
+		{"active writer", writing, 1},
+		{"unknown writer", unknown, 1},
+	} {
+		if got := retentionTaskRunCount(t, db, tc.run.ID); got != tc.want {
+			t.Errorf("%s retained=%d, want %d", tc.name, got, tc.want)
+		}
+	}
+	// Once another actual write supersedes the resource head, retention can
+	// remove the old invalidation row and retains only the new head.
+	newHead := makeRun(b, "shared", model.TaskRunGenerationStateVerified, old.Add(14*time.Minute), at(16))
+	makeRun(b, "other-b", model.TaskRunGenerationStateVerified, old.Add(15*time.Minute), at(17))
+	retentionManager(db).cleanupExpiredTaskRuns()
+	if got := retentionTaskRunCount(t, db, bOverwrite.ID); got != 0 {
+		t.Errorf("superseded shared overwrite retained=%d, want 0", got)
+	}
+	if got := retentionTaskRunCount(t, db, newHead.ID); got != 1 {
+		t.Errorf("new shared head retained=%d, want 1", got)
+	}
+}
+
+func TestTaskRunRetentionSharedRclonePreHookOrdering(t *testing.T) {
+	runTaskRunRetentionSharedRclonePreHookOrdering(t, openConcurrentManagerTestDB(t))
+}
+
+func TestTaskRunRetentionSharedRclonePreHookOrderingPostgres(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db := openTaskRetentionPostgresDB(t, dsn)
+	if err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_task_runs_resource_active_unique
+		ON task_runs(resource_key) WHERE resource_key <> '' AND backup_generation_state IN ('writing', 'unknown')`).Error; err != nil {
+		t.Fatalf("install shared Rclone writer fence: %v", err)
+	}
+	runTaskRunRetentionSharedRclonePreHookOrdering(t, db)
+}
+
+func runTaskRunRetentionSharedRclonePreHookOrdering(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	a := configureLegacyRclonePolicy(t, db, seedLegacyRcloneTask(t, db), 0)
+	if err := db.Model(&model.Policy{}).Where("id = ?", *a.PolicyID).Update("pre_hook", "wait-for-peer").Error; err != nil {
+		t.Fatalf("configure pre-hook: %v", err)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", a.ID).Updates(map[string]interface{}{"rsync_target": "hook-shared:backup", "enabled": true}).Error; err != nil {
+		t.Fatalf("configure delayed task: %v", err)
+	}
+	b := model.Task{Name: "prehook-peer", NodeID: a.NodeID, ExecutorType: "rclone", Status: string(StatusPending), Enabled: true, RsyncSource: a.RsyncSource, RsyncTarget: "hook-shared:backup"}
+	if err := db.Create(&b).Error; err != nil {
+		t.Fatalf("create peer task: %v", err)
+	}
+	manager := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
+	shutdownManagerOnCleanup(t, manager)
+	hookEntered, releaseHook := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHook) }) }
+	t.Cleanup(release)
+	manager.hookRunFunc = func(ctx context.Context, _ model.Task, _ string) error {
+		close(hookEntered)
+		select {
+		case <-releaseHook:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	aID, err := manager.TriggerManual(a.ID)
+	if err != nil {
+		t.Fatalf("trigger delayed task: %v", err)
+	}
+	select {
+	case <-hookEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("delayed task did not enter pre-hook")
+	}
+	bID, err := manager.TriggerManual(b.ID)
+	if err != nil {
+		t.Fatalf("trigger peer task: %v", err)
+	}
+	bRun := waitTaskRunTerminal(t, db, bID)
+	if bRun.Status != model.TaskRunStatusSuccess || bRun.BackupGenerationState != model.TaskRunGenerationStateVerified {
+		t.Fatalf("peer outcome status=%q generation=%q error=%q", bRun.Status, bRun.BackupGenerationState, bRun.LastError)
+	}
+	release()
+	aRun := waitTaskRunTerminal(t, db, aID)
+	if aRun.Status != model.TaskRunStatusSuccess || aRun.BackupGenerationState != model.TaskRunGenerationStateVerified || aRun.ResourceKey == "" || aRun.ResourceKey != bRun.ResourceKey || aID >= bID || aRun.FinishedAt == nil || bRun.FinishedAt == nil || !aRun.FinishedAt.After(*bRun.FinishedAt) {
+		t.Fatalf("pre-hook reversal: delayed=%+v peer=%+v", aRun, bRun)
+	}
+	if err := db.Model(&model.Task{}).Where("id = ?", a.ID).Update("rsync_target", "hook-other:backup").Error; err != nil {
+		t.Fatalf("switch delayed task remote: %v", err)
+	}
+	if err := db.Model(&model.Policy{}).Where("id = ?", *a.PolicyID).Update("pre_hook", "").Error; err != nil {
+		t.Fatalf("remove pre-hook: %v", err)
+	}
+	// Terminal persistence can precede release of the first manager's local
+	// task lock. A separate Core can admit the successor at that point.
+	successorManager := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
+	shutdownManagerOnCleanup(t, successorManager)
+	successorID, err := successorManager.TriggerManual(a.ID)
+	if err != nil {
+		t.Fatalf("trigger successor: %v", err)
+	}
+	if successor := waitTaskRunTerminal(t, db, successorID); successor.Status != model.TaskRunStatusSuccess || successor.ResourceKey == aRun.ResourceKey {
+		t.Fatalf("successor outcome status=%q resource=%q error=%q", successor.Status, successor.ResourceKey, successor.LastError)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := manager.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("stop first manager: %v", err)
+	}
+	if err := successorManager.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("stop successor manager: %v", err)
+	}
+	// This test has no alert or automation dispatchers. Model their completed
+	// effects so the unrelated durable-effect veto does not mask cleanup.
+	if err := db.Model(&model.TaskRunEffect{}).Where("task_run_id IN ?", []uint{aID, bID, successorID}).Update("status", model.TaskRunEffectStatusSucceeded).Error; err != nil {
+		t.Fatalf("settle test effects: %v", err)
+	}
+	if _, err := manager.cleanupExpiredTaskRunBatch(time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("cleanup completed runs: %v", err)
+	}
+	if got := retentionTaskRunCount(t, db, aID); got != 1 {
+		t.Fatalf("last actual shared writer retained=%d, want 1", got)
+	}
+}
+
 func TestTaskRunRetentionKeepsRcloneVerifiedReferenceAndDirtyHead(t *testing.T) {
 	runTaskRunRetentionKeepsRcloneVerifiedReferenceAndDirtyHead(t, openManagerTestDB(t))
 }

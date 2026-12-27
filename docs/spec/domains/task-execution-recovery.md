@@ -293,6 +293,7 @@ admin/viewer 查看全部合格的现存历史，包含 `node_id_snapshot=0` 的
 - 优雅 shutdown 先封本地准入再等待，释放尚未启动 durable run 供重启；显式用户取消与停机释放分开。认领拒绝/启动前错误只释放当前 local owner。执行前拒绝、取消和普通终结均 Task→TaskRun 加锁并重新验证身份。
 - 下游任务忙时链式 effect 可重试，不确认不存在的 child；禁用/归档下游保留 skipped child，重试耗尽仍是 failed effect。重放不复制同一上下游边。
 - policy `max_concurrent` 在 DB policy lock 下跨节点/Core 统计普通 pending/running reservation，并在执行入口重核；全局 semaphore 独立。手动忙请求不生成延期 occurrence，Cron intent 不占配额但等待可用 slot；完成释放容量，禁用 policy 取消 pending 普通预约并记录 missed occurrence。旧非正限制保守按 1，API 拒绝负值；restore/drill 单独准入。
+- 执行历史清理保留每个不可变 Rclone 资源键的最新实际写入证据，即使写入任务后来改用其他远端；避免旧任务的完成证据因覆盖记录被清理而重新变为有效。按持久化 `finished_at` 比较已知实际写入，完成时间相等或缺失时保留不能确定先后的记录；`no_start` 不作为后继写入，空状态不证明后继写入，`writing`/`unknown` 保持原有未决保护。更晚的已知实际写入可替代旧证据，既有任务级、恢复和其他引用保留规则继续生效；这不补造已经清理的历史。时间排序依赖各 Core 时钟正常，无法从这些时间推断未记录的跨进程时钟回拨或偏斜。
 
 ## 恢复页空态与导航
 
