@@ -5962,6 +5962,8 @@ func TestPlanCreateRetryExhaustionResolvesDurableWinner(t *testing.T) {
 		err    error
 	}
 	var winner winnerOutcome
+	var winnerDone sync.WaitGroup
+	t.Cleanup(winnerDone.Wait)
 
 	if err := fixture.db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
 		if tx.Statement == nil || tx.Statement.Context.Value(contextKey) != true ||
@@ -5977,8 +5979,15 @@ func TestPlanCreateRetryExhaustionResolvesDurableWinner(t *testing.T) {
 			return
 		}
 		outcome := make(chan winnerOutcome, 1)
+		winnerDone.Add(1)
 		go func() {
-			result, err := fixture.service.CreatePlan(context.Background(), fixture.request)
+			defer winnerDone.Done()
+			var result CreatePlanResult
+			err := fixture.db.Transaction(func(tx *gorm.DB) error {
+				var createErr error
+				result, createErr = fixture.service.CreatePlanTx(context.Background(), tx, fixture.request)
+				return createErr
+			})
 			outcome <- winnerOutcome{result: result, err: err}
 		}()
 		select {
@@ -5989,7 +5998,10 @@ func TestPlanCreateRetryExhaustionResolvesDurableWinner(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = fixture.db.Callback().Query().Remove(callbackName) })
+	t.Cleanup(func() {
+		winnerDone.Wait()
+		_ = fixture.db.Callback().Query().Remove(callbackName)
+	})
 
 	_, err := fixture.service.CreatePlan(loserCtx, loserRequest)
 	if winner.err != nil || winner.result.PlanID == "" || winner.result.Replay {
@@ -6012,30 +6024,12 @@ func TestPlanCreateRetryExhaustionWaitsForCommittingWinner(t *testing.T) {
 	loserCtx := context.WithValue(context.Background(), contextKey, true)
 	callbackPrefix := "recovery:plan-committing-winner:" + strings.ReplaceAll(t.Name(), "/", "_")
 	var transactionReplayQueries atomic.Int32
-	var winnerCommitOnce sync.Once
 	var releaseWinnerOnce sync.Once
+	var winnerDone sync.WaitGroup
 	winnerCommitEntered := make(chan struct{})
 	releaseWinner := make(chan struct{})
 	replayObserved := make(chan struct{})
-	t.Cleanup(func() { releaseWinnerOnce.Do(func() { close(releaseWinner) }) })
-
-	winnerService, err := NewPlanService(PlanServiceDependencies{
-		DB: fixture.db, Now: func() time.Time { return fixture.now },
-		TargetRootResolver: fixture.resolver,
-		Policy:             PlanPolicy{MaxSelectionItems: exactSelectionMaxItems, MaxLogicalBytes: recoveryPlanMaxLogicalBytes},
-		PreflightPolicy:    PreflightPolicy{TTL: time.Hour},
-		beforePersist: func(stage planCreateStage, _ int) error {
-			if stage != planCreateBeforeCommit {
-				return nil
-			}
-			winnerCommitOnce.Do(func() { close(winnerCommitEntered) })
-			<-releaseWinner
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { releaseWinnerOnce.Do(func() { close(releaseWinner) }); winnerDone.Wait() })
 
 	type winnerOutcome struct {
 		result CreatePlanResult
@@ -6056,8 +6050,20 @@ func TestPlanCreateRetryExhaustionWaitsForCommittingWinner(t *testing.T) {
 		if attempt != planCreateRetryAttempts {
 			return
 		}
+		winnerDone.Add(1)
 		go func() {
-			result, err := winnerService.CreatePlan(context.Background(), fixture.request)
+			defer winnerDone.Done()
+			var result CreatePlanResult
+			err := fixture.db.Transaction(func(tx *gorm.DB) error {
+				var createErr error
+				result, createErr = fixture.service.CreatePlanTx(context.Background(), tx, fixture.request)
+				if createErr != nil {
+					return createErr
+				}
+				close(winnerCommitEntered)
+				<-releaseWinner
+				return nil
+			})
 			winner <- winnerOutcome{result: result, err: err}
 		}()
 		select {
@@ -6088,6 +6094,8 @@ func TestPlanCreateRetryExhaustionWaitsForCommittingWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		releaseWinnerOnce.Do(func() { close(releaseWinner) })
+		winnerDone.Wait()
 		_ = fixture.db.Callback().Query().Remove(beforeCallback)
 		_ = fixture.db.Callback().Query().Remove(afterCallback)
 	})
@@ -6716,8 +6724,17 @@ func newPlanServiceTestFixtureForSemanticsWithSQLiteOptions(
 	semantics backupasset.PointVersionSemantics,
 	sqliteOptions string,
 ) planServiceTestFixture {
+	return newPlanServiceTestFixtureWithSQLiteDSN(t, exactMirror, semantics, "", sqliteOptions)
+}
+
+func newPlanServiceTestFixtureWithSQLiteDSN(
+	t *testing.T,
+	exactMirror bool,
+	semantics backupasset.PointVersionSemantics,
+	dsn, sqliteOptions string,
+) planServiceTestFixture {
 	t.Helper()
-	source := seedRecoverySourceFixtureWithSQLiteOptions(t, semantics, sqliteOptions)
+	source := seedRecoverySourceFixtureWithSQLiteDSN(t, semantics, dsn, sqliteOptions)
 	if err := source.db.AutoMigrate(&model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryPlanItem{}); err != nil {
 		t.Fatal(err)
 	}
@@ -6805,16 +6822,26 @@ func seedRecoverySourceFixtureWithSQLiteOptions(
 	semantics backupasset.PointVersionSemantics,
 	sqliteOptions string,
 ) recoverySourceFixture {
+	return seedRecoverySourceFixtureWithSQLiteDSN(t, semantics, "", sqliteOptions)
+}
+
+func seedRecoverySourceFixtureWithSQLiteDSN(
+	t *testing.T,
+	semantics backupasset.PointVersionSemantics,
+	dsn, sqliteOptions string,
+) recoverySourceFixture {
 	t.Helper()
 	t.Setenv("APP_ENV", "development")
 	t.Setenv("DATA_ENCRYPTION_KEY", "FAKE_RECOVERY_SOURCE_VALIDATOR_KEY_FOR_TEST_ONLY")
 	secure.ResetForTesting()
 	t.Cleanup(secure.ResetForTesting)
 
-	dsn := fmt.Sprintf(
-		"file:%s-%d?mode=memory&cache=shared&_loc=UTC&_foreign_keys=1%s",
-		strings.ReplaceAll(t.Name(), "/", "_"), recoverySourceValidatorDBSequence.Add(1), sqliteOptions,
-	)
+	if dsn == "" {
+		dsn = fmt.Sprintf(
+			"file:%s-%d?mode=memory&cache=shared&_loc=UTC&_foreign_keys=1%s",
+			strings.ReplaceAll(t.Name(), "/", "_"), recoverySourceValidatorDBSequence.Add(1), sqliteOptions,
+		)
+	}
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		t.Fatal(err)

@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -36,6 +37,7 @@ const (
 	planIdempotencyKeyMinBytes = 16
 	planIdempotencyKeyMaxBytes = 256
 	planCreateRetryAttempts    = 8
+	planCreateSQLiteWait       = 5 * time.Second
 	directoryParentBatchSize   = 500
 )
 
@@ -46,7 +48,70 @@ var (
 	ErrTargetRootIdempotencyConflict = errors.New("recovery target root idempotency conflict")
 	ErrTargetRootMutationConflict    = errors.New("recovery target root mutation conflict")
 	planSavepointSequence            atomic.Uint64
+	planCreateSQLiteFlights          = struct {
+		sync.Mutex
+		entries map[planCreateSQLiteKey]chan struct{}
+	}{entries: make(map[planCreateSQLiteKey]chan struct{})}
 )
+
+type planCreateSQLiteKey struct {
+	pool   *sql.DB
+	digest string
+}
+
+// acquirePlanCreateSQLite serializes only in-process, service-owned writes for
+// the same pool and key. Durable replay and database constraints remain the
+// authority across pools, processes, and caller-owned transactions.
+func acquirePlanCreateSQLite(ctx context.Context, pool *sql.DB, digest string) (func(), bool, error) {
+	key := planCreateSQLiteKey{pool: pool, digest: digest}
+	var timer *time.Timer
+	var deadline <-chan time.Time
+	waited := false
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, waited, err
+		}
+		planCreateSQLiteFlights.Lock()
+		done, exists := planCreateSQLiteFlights.entries[key]
+		if !exists {
+			if waited {
+				select {
+				case <-deadline:
+					planCreateSQLiteFlights.Unlock()
+					return nil, true, ErrRecoveryPlanUnavailable
+				default:
+				}
+			}
+			done = make(chan struct{})
+			planCreateSQLiteFlights.entries[key] = done
+			planCreateSQLiteFlights.Unlock()
+			return func() {
+				planCreateSQLiteFlights.Lock()
+				delete(planCreateSQLiteFlights.entries, key)
+				close(done)
+				planCreateSQLiteFlights.Unlock()
+			}, waited, nil
+		}
+		planCreateSQLiteFlights.Unlock()
+		if !waited {
+			waited = true
+			timer = time.NewTimer(planCreateSQLiteWait)
+			deadline = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			return nil, true, ctx.Err()
+		case <-deadline:
+			return nil, true, ErrRecoveryPlanUnavailable
+		case <-done:
+		}
+	}
+}
 
 type planCreateStage uint8
 
@@ -1268,6 +1333,33 @@ func (service *PlanService) CreatePlan(ctx context.Context, request CreatePlanRe
 	}
 	keyDigest := planIdempotencyKeyDigest(normalized.RequesterID, normalized.Endpoint, normalized.IdempotencyKey)
 
+	var release func()
+	if service.db.Name() == "sqlite" {
+		pool, poolErr := service.db.DB()
+		if poolErr != nil {
+			return CreatePlanResult{}, publicPlanCreateError(ctx, poolErr)
+		}
+		var waited bool
+		release, waited, err = acquirePlanCreateSQLite(ctx, pool, keyDigest)
+		if err != nil {
+			return CreatePlanResult{}, err
+		}
+		defer func() {
+			if release != nil {
+				release()
+			}
+		}()
+		if waited {
+			replay, found, replayErr := loadPlanReplayTx(ctx, service.db, normalized.RequesterID, normalized.Endpoint, keyDigest)
+			if replayErr == nil && found {
+				return planCreateResultFromReplay(normalized, replay)
+			}
+			if replayErr != nil && !errors.Is(replayErr, errPlanIdempotencyRace) && !errors.Is(replayErr, errPlanDatabaseBusy) {
+				return CreatePlanResult{}, publicPlanCreateError(ctx, replayErr)
+			}
+		}
+	}
+
 	for attempt := 0; attempt < planCreateRetryAttempts; attempt++ {
 		var result CreatePlanResult
 		err = service.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -1280,6 +1372,10 @@ func (service *PlanService) CreatePlan(ctx context.Context, request CreatePlanRe
 		})
 		err = classifyPlanCreateError(ctx, err)
 		if err == nil {
+			if release != nil {
+				release()
+				release = nil
+			}
 			if !result.Replay {
 				service.writeCreatePlanAudit(ctx, normalized, result)
 			}

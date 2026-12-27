@@ -139,6 +139,26 @@
           "required_paths": ["TestConfigImportRevokesAffectedTaskGrant/postgres"]
         },
         {
+          "name": "TestPolicyTaskImportRetainsExistingTarget",
+          "required_paths": ["TestPolicyTaskImportRetainsExistingTarget/postgres"]
+        },
+        {
+          "name": "TestPolicySourceImportRollbackSnapshotSelectsAllNamedInputs",
+          "required_paths": ["TestPolicySourceImportRollbackSnapshotSelectsAllNamedInputs/postgres/policy_only", "TestPolicySourceImportRollbackSnapshotSelectsAllNamedInputs/postgres/task_only", "TestPolicySourceImportRollbackSnapshotSelectsAllNamedInputs/postgres/both", "TestPolicySourceImportRollbackSnapshotSelectsAllNamedInputs/postgres/neither"]
+        },
+        {
+          "name": "TestPolicySourceImportRestoresGeneratedTaskOnCompensation",
+          "required_paths": ["TestPolicySourceImportRestoresGeneratedTaskOnCompensation/postgres"]
+        },
+        {
+          "name": "TestPolicySourceImportCompensationPreservesConcurrentChanges",
+          "required_paths": ["TestPolicySourceImportCompensationPreservesConcurrentChanges/postgres/source", "TestPolicySourceImportCompensationPreservesConcurrentChanges/postgres/policy"]
+        },
+        {
+          "name": "TestConfigImportRejectsUnsafePolicyScopeTransitions",
+          "required_paths": ["TestConfigImportRejectsUnsafePolicyScopeTransitions/postgres/files_to_database", "TestConfigImportRejectsUnsafePolicyScopeTransitions/postgres/legacy_directory_to_database", "TestConfigImportRejectsUnsafePolicyScopeTransitions/postgres/database_to_files", "TestConfigImportRejectsUnsafePolicyScopeTransitions/postgres/database_to_legacy"]
+        },
+        {
           "name": "TestConfigImportRevokesSSHKeyTaskGrant",
           "required_paths": ["TestConfigImportRevokesSSHKeyTaskGrant/postgres"]
         },
@@ -4661,26 +4681,6 @@
       "package": "./internal/database",
       "name": "TestDatabaseBackupMigrationSQLite",
       "reason": "The SQLite root uses newSQLiteMigrationFixture. TestDatabaseBackupMigrationPostgres runs the same cases on PostgreSQL."
-    },
-    {
-      "package": "./internal/api/handlers",
-      "name": "TestPolicyTaskImportRetainsExistingTarget",
-      "reason": "config_import_scope_rollback_test.go selects the literal sqlite engine in openMigratedRetryTransactionDB."
-    },
-    {
-      "package": "./internal/api/handlers",
-      "name": "TestPolicySourceImportRestoresGeneratedTaskOnCompensation",
-      "reason": "config_import_scope_rollback_test.go selects the literal sqlite engine in openMigratedRetryTransactionDB."
-    },
-    {
-      "package": "./internal/api/handlers",
-      "name": "TestPolicySourceImportRollbackSnapshotSelectsAllNamedInputs",
-      "reason": "config_import_scope_rollback_test.go selects the literal sqlite engine in openMigratedRetryTransactionDB."
-    },
-    {
-      "package": "./internal/api/handlers",
-      "name": "TestConfigImportRejectsUnsafePolicyScopeTransitions",
-      "reason": "config_import_scope_transition_test.go selects the literal sqlite engine in openMigratedRetryTransactionDB."
     },
     {
       "package": "./internal/backupsource",
