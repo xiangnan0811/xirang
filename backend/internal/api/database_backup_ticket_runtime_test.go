@@ -116,11 +116,12 @@ func TestDatabaseBackupHistoricalTicketRuntime(t *testing.T) {
 
 func testHistoricalDatabaseTicketRuntime(t *testing.T, redis, drift bool) {
 	derived := filepath.Join(t.TempDir(), "derived")
+	exportRoot := filepath.Join(t.TempDir(), "export")
 	base := newRcloneHTTPFixtureWithRuntimeSetup(t, "", nil, func(runtime *backupruntime.Runtime, _ *gorm.DB, setting *settings.Service) {
 		if err := runtime.SetInterruptedRunReadiness(rcloneHTTPReadiness{}); err != nil {
 			t.Fatal(err)
 		}
-		values := map[string]string{"backup_assets.worker_local_enabled": "true", "backup_assets.derived_store_root": derived}
+		values := map[string]string{"backup_assets.worker_local_enabled": "true", "backup_assets.derived_store_root": derived, "backup_assets.export.enabled": "true", "backup_assets.export.root": exportRoot}
 		if redis {
 			values["backup_assets.content_request_max_bytes"] = "65536"
 		}
@@ -268,6 +269,23 @@ func testHistoricalDatabaseTicketRuntime(t *testing.T, redis, drift bool) {
 	if response.err != nil || response.status < 400 {
 		t.Fatalf("generic ticket bypass status=%d err=%v", response.status, response.err)
 	}
+	claims, err := base.jwt.ParseToken(base.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportProof, _, err := base.jwt.GenerateStepUpToken(user, auth.StepUpActionAssetExportCreate, claims.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportBody := fmt.Sprintf(`{"schema_version":1,"selection":{"schema_version":1,"kind":"explicit","refs":[{"recovery_point_id":%q,"entry_id":%q}]},"archive_format":"zip","archive_profile":"zip_deflate_v1"}`, artifact.PointID, entries[0].EntryID)
+	exported := fixture.request(http.MethodPost, "/api/v1/asset-exports", exportBody, base.token, "historical-export-0001", exportProof, "", nil)
+	if exported.err != nil || exported.status != http.StatusBadRequest {
+		t.Fatalf("protected export status=%d body=%s err=%v", exported.status, exported.body, exported.err)
+	}
+	var blockedExports int64
+	if err := base.db.Model(&model.BackupAssetAuditEvent{}).Where("action = ? AND outcome = ?", backupasset.AuditActionExportCreate, backupasset.AuditOutcomeBlocked).Count(&blockedExports).Error; err != nil || blockedExports != 1 {
+		t.Fatalf("export rejection audit count=%d err=%v", blockedExports, err)
+	}
 	seedHistoricalScannerEvidence(t, base, artifact, generation, entries[0])
 	response = fixture.request(http.MethodPost, url, `{"schema_version":1}`, base.token, "", proof, "", nil)
 	if response.err != nil || response.status != http.StatusOK {
@@ -314,7 +332,7 @@ func testHistoricalDatabaseTicketRuntime(t *testing.T, redis, drift bool) {
 			fixture.requireResponse(part, http.StatusPartialContent)
 			assembled = append(assembled, part.body...)
 		}
-		if !bytes.Equal(assembled, payload) {
+		if !bytes.Equal(assembled, payload) || sha256.Sum256(assembled) != sha256.Sum256(payload) {
 			t.Fatal("ranged download did not reproduce original bytes")
 		}
 	}
@@ -323,6 +341,27 @@ func testHistoricalDatabaseTicketRuntime(t *testing.T, redis, drift bool) {
 	}
 	serveAll(ticket)
 	fixture.serve(ticket, http.MethodGet, "bytes=0-6", http.StatusPartialContent, string(payload[:7]))
+	permissionTicketResponse := fixture.request(http.MethodPost, url, `{"schema_version":1}`, base.token, "", proof, "", nil)
+	fixture.requireResponse(permissionTicketResponse, http.StatusOK)
+	var permissionTicket struct {
+		Data struct {
+			State  string                   `json:"state"`
+			Ticket content.TicketDescriptor `json:"ticket"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(permissionTicketResponse.body, &permissionTicket) != nil || permissionTicket.Data.State != "ready" || len(permissionTicketResponse.cookies) != 1 {
+		t.Fatalf("permission ticket: %s", permissionTicketResponse.body)
+	}
+	if err := base.db.Model(&model.User{}).Where("id = ?", user.ID).Update("role", "viewer").Error; err != nil {
+		t.Fatal(err)
+	}
+	denied := fixture.request(http.MethodGet, permissionTicket.Data.Ticket.ContentURL, "", "", "", "", "bytes=0-6", permissionTicketResponse.cookies[0])
+	if err := base.db.Model(&model.User{}).Where("id = ?", user.ID).Update("role", "admin").Error; err != nil {
+		t.Fatal(err)
+	}
+	if denied.err != nil || denied.status < 400 || len(denied.body) != 0 {
+		t.Fatalf("revoked permission status=%d body=%q err=%v", denied.status, denied.body, denied.err)
+	}
 	var repair databaseDriftRepairView
 	base.request(http.MethodGet, repairURL, nil, http.StatusOK, &repair)
 	if repair.State != "available" || repair.NewLocation == "" || repair.NewLocation == path {
@@ -417,10 +456,12 @@ func testHistoricalDatabaseTicketRuntime(t *testing.T, redis, drift bool) {
 	if response.err != nil || response.status < 400 {
 		t.Fatalf("revoked session delivered status=%d err=%v", response.status, response.err)
 	}
-	if err := os.WriteFile(path, bytes.Repeat([]byte{'x'}, len(payload)), 0600); err != nil {
+	changed := append([]byte(nil), payload...)
+	changed[len(changed)-1] ^= 1
+	if err := os.WriteFile(path, changed, 0600); err != nil {
 		t.Fatal(err)
 	}
-	response = fixture.request(http.MethodGet, third.Data.Ticket.ContentURL, "", "", "", "", "", thirdCookie)
+	response = fixture.request(http.MethodGet, third.Data.Ticket.ContentURL, "", "", "", "", "bytes=0-6", thirdCookie)
 	if response.err != nil || response.status < 400 {
 		t.Fatalf("changed source delivered status=%d err=%v", response.status, response.err)
 	}

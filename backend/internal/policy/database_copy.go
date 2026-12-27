@@ -170,6 +170,18 @@ func OpenDatabaseTarget(path string, directory bool) (*os.File, error) {
 // OpenVerifiedDatabaseCopy never accepts a caller-provided path. Consumers
 // delivering content must pin the verified bytes throughout their read.
 func OpenVerifiedDatabaseCopy(ctx context.Context, db *gorm.DB, taskID uint) (*os.File, model.TaskRun, model.RsyncCaptureManifestEntry, error) {
+	return openVerifiedDatabaseCopy(ctx, db, taskID, nil)
+}
+
+// OpenVerifiedDatabaseCopySnapshot verifies the entire historical copy while
+// pinning only the requested range in an unlinked temporary file.
+func OpenVerifiedDatabaseCopySnapshot(ctx context.Context, db *gorm.DB, taskID uint, offset, length int64) (*os.File, model.TaskRun, model.RsyncCaptureManifestEntry, error) {
+	return openVerifiedDatabaseCopy(ctx, db, taskID, &databaseCopyRange{offset: offset, length: length})
+}
+
+type databaseCopyRange struct{ offset, length int64 }
+
+func openVerifiedDatabaseCopy(ctx context.Context, db *gorm.DB, taskID uint, requested *databaseCopyRange) (*os.File, model.TaskRun, model.RsyncCaptureManifestEntry, error) {
 	var t model.Task
 	var r model.DatabaseBackupRepair
 	var run model.TaskRun
@@ -209,24 +221,82 @@ func OpenVerifiedDatabaseCopy(ctx context.Context, db *gorm.DB, taskID uint) (*o
 	if stat, valid := info.Sys().(*syscall.Stat_t); !valid || stat.Nlink != 1 {
 		return nil, run, entry, ErrDatabaseCopyEvidence
 	}
-	hash := sha256.New()
-	for remaining := entry.Size; remaining > 0; {
-		if err := ctx.Err(); err != nil {
-			return nil, run, entry, err
+	var snapshot *os.File
+	if requested != nil {
+		if requested.offset < 0 || requested.length < 0 || requested.offset > entry.Size || requested.length > entry.Size-requested.offset {
+			return nil, run, entry, ErrDatabaseCopyEvidence
 		}
-		n, err := io.CopyN(hash, f, min(remaining, 1<<20))
+		snapshot, err = os.CreateTemp("", "xirang-database-copy-*")
 		if err != nil {
 			return nil, run, entry, err
 		}
-		remaining -= n
+		if err = os.Remove(snapshot.Name()); err != nil {
+			_ = snapshot.Close()
+			return nil, run, entry, err
+		}
+		defer func() {
+			if !ok {
+				_ = snapshot.Close()
+			}
+		}()
+	}
+	digest, err := hashDatabaseCopy(ctx, f, entry.Size, requested, snapshot)
+	if err != nil {
+		return nil, run, entry, err
 	}
 	after, err := f.Stat()
-	if err != nil || after.Size() != entry.Size || !after.ModTime().Equal(info.ModTime()) || hex.EncodeToString(hash.Sum(nil)) != entry.SHA256 {
+	if err != nil || after.Size() != entry.Size || !after.ModTime().Equal(info.ModTime()) || digest != entry.SHA256 {
 		return nil, run, entry, ErrDatabaseCopyEvidence
 	}
-	if _, err = f.Seek(0, io.SeekStart); err != nil {
+	result := f
+	if snapshot != nil {
+		if err = f.Close(); err != nil {
+			return nil, run, entry, err
+		}
+		result = snapshot
+	}
+	if _, err = result.Seek(0, io.SeekStart); err != nil {
 		return nil, run, entry, err
 	}
 	ok = true
-	return f, run, entry, nil
+	return result, run, entry, nil
+}
+
+func hashDatabaseCopy(ctx context.Context, source io.Reader, size int64, requested *databaseCopyRange, snapshot io.Writer) (string, error) {
+	hash := sha256.New()
+	buf := make([]byte, min(size, 1<<20))
+	var copied int64
+	for pos := int64(0); pos < size; {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, err := io.ReadFull(source, buf[:min(size-pos, int64(len(buf)))])
+		if err != nil {
+			return "", err
+		}
+		chunk := buf[:n]
+		_, _ = hash.Write(chunk)
+		if requested != nil {
+			start := max(pos, requested.offset)
+			end := min(pos+int64(n), requested.offset+requested.length)
+			if start < end {
+				written, writeErr := snapshot.Write(chunk[start-pos : end-pos])
+				copied += int64(written)
+				if writeErr != nil {
+					return "", writeErr
+				}
+				if written != int(end-start) {
+					return "", io.ErrShortWrite
+				}
+			}
+		}
+		pos += int64(n)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if requested != nil && copied != requested.length {
+		return "", ErrDatabaseCopyEvidence
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
