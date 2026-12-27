@@ -102,40 +102,6 @@ func confidenceRelevantRuns(ctx context.Context, db *gorm.DB, taskIDs, ownedIDs 
 	return append(result, runs...), nil
 }
 
-type confidenceResourceHead struct {
-	run   model.TaskRun
-	valid bool
-}
-
-// Resource reservations precede the pre-hook. Only a unique terminal writer
-// ordered by finished_at proves the mutable head; unfinished or tied writers
-// remain ambiguous and prevent selecting any older completion.
-func confidenceResourceHeads(ctx context.Context, db *gorm.DB, keys []string) (map[string]confidenceResourceHead, error) {
-	heads := make(map[string]confidenceResourceHead, len(keys))
-	if len(keys) == 0 {
-		return heads, nil
-	}
-	base := db.WithContext(ctx).Table("task_runs AS r").Where("r.resource_key IN ? AND LOWER(TRIM(COALESCE(r.trigger_type, ''))) NOT IN ? AND TRIM(COALESCE(r.backup_generation_state, '')) <> ?", keys, []string{"restore", "drill", "migration"}, model.TaskRunGenerationStateNoStart)
-	ranked := base.Select(confidenceRunColumns + `, ROW_NUMBER() OVER (PARTITION BY r.resource_key ORDER BY
-		CASE WHEN r.finished_at IS NULL THEN 0 ELSE 1 END, r.finished_at DESC, r.id DESC) AS confidence_rank`)
-	var runs []model.TaskRun
-	if err := db.WithContext(ctx).Table("(?) AS confidence_ranked", ranked).Where("confidence_rank <= 2").Order("resource_key, confidence_rank").Find(&runs).Error; err != nil {
-		return nil, err
-	}
-	for _, run := range runs {
-		head, exists := heads[run.ResourceKey]
-		if !exists {
-			heads[run.ResourceKey] = confidenceResourceHead{run: run, valid: run.FinishedAt != nil && !run.FinishedAt.IsZero() && run.Status == model.TaskRunStatusSuccess && run.BackupGenerationState == model.TaskRunGenerationStateVerified}
-			continue
-		}
-		if head.run.FinishedAt == nil || run.FinishedAt == nil || head.run.FinishedAt.Equal(*run.FinishedAt) {
-			head.valid = false
-			heads[run.ResourceKey] = head
-		}
-	}
-	return heads, nil
-}
-
 const confidenceDrillColumns = `d.id, d.policy_id, d.task_id, d.task_run_id, d.source_task_run_id, d.sandbox_node_id,
  d.status, d.failed_step, d.confidence_eligible, d.started_at, d.finished_at, d.created_at`
 
@@ -291,7 +257,7 @@ type confidenceFactResolver struct {
 	repairs         map[uint]model.DatabaseBackupRepair
 	runs            map[uint]model.TaskRun
 	writers         map[uint]model.TaskRun
-	resourceWriters map[string]confidenceResourceHead
+	resourceWriters map[string]model.TaskRun
 	repositories    map[string]model.BackupRepository
 	bindings        map[uint]repositorypkg.ConfidenceManagedRsyncBinding
 	bindingLoaded   map[uint]bool
@@ -379,7 +345,7 @@ func (r *confidenceFactResolver) applicable(ctx context.Context, facts []model.B
 			}
 			if run.ResourceKey != "" {
 				head, ok := r.resourceWriters[run.ResourceKey]
-				if !ok || !head.valid || head.run.ID != run.ID {
+				if !ok || head.ID != run.ID {
 					continue
 				}
 			} else if later, ok := r.writers[task.ID]; ok && confidenceRunAfter(later, run) {
@@ -411,7 +377,7 @@ func (r *confidenceFactResolver) managedPointMatches(fact model.BackupCompletion
 		return false
 	}
 	repository, exists := r.repositories[point.RepositoryID]
-	if !exists || !strings.EqualFold(repository.ProviderKind, fact.ExecutorType) || repository.RepositoryIdentity == nil || strings.TrimSpace(*repository.RepositoryIdentity) == "" {
+	if !exists || repository.Status != string(backupasset.RepositoryOnline) || !strings.EqualFold(repository.ProviderKind, fact.ExecutorType) || repository.RepositoryIdentity == nil || strings.TrimSpace(*repository.RepositoryIdentity) == "" {
 		return false
 	}
 	if repository.ProviderKind == string(backupasset.ProviderRestic) || repository.ProviderKind == string(backupasset.ProviderRclone) {

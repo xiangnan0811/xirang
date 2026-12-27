@@ -263,7 +263,7 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 		repositories := make(map[string]model.BackupRepository)
 		if len(repositoryIDs) > 0 {
 			var rows []model.BackupRepository
-			if err := h.db.WithContext(c.Request.Context()).Select("id", "provider_kind", "repository_identity").Where("id IN ?", repositoryIDs).Find(&rows).Error; err != nil {
+			if err := h.db.WithContext(c.Request.Context()).Select("id", "provider_kind", "repository_identity", "status").Where("id IN ?", repositoryIDs).Find(&rows).Error; err != nil {
 				return ctx, err
 			}
 			for _, row := range rows {
@@ -274,7 +274,7 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 		if err != nil {
 			return ctx, err
 		}
-		resourceWriters, err := confidenceResourceHeads(c.Request.Context(), h.db, resourceKeys)
+		resourceWriters, err := repositorypkg.VerifiedMutableRcloneHeads(c.Request.Context(), h.db, resourceKeys)
 		if err != nil {
 			return ctx, err
 		}

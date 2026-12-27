@@ -14,9 +14,11 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
+	repositorypkg "xirang/backend/internal/backupasset/repository"
 	"xirang/backend/internal/backuphealth"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/reporting"
 	"xirang/backend/internal/secure"
 	"xirang/backend/internal/settings"
 
@@ -384,6 +386,7 @@ func checkMigratedConfidenceEndpoint(t *testing.T, engine string) {
 	router := gin.New()
 	router.Use(middleware.AuthMiddleware(manager, db))
 	router.GET("/api/v1/overview/backup-confidence", middleware.RBAC("tasks:read"), NewBackupConfidenceHandler(db).Get)
+	router.GET("/api/v1/settings/security-risk-summary", middleware.RequireRole("admin"), NewSettingsHandler(db, settings.NewService(db)).SecurityRiskSummary)
 	for _, actor := range []struct {
 		user  model.User
 		items int
@@ -406,6 +409,131 @@ func checkMigratedConfidenceEndpoint(t *testing.T, engine string) {
 		if actor.user.ID == owner.ID && reasonCodes(result.Data.Items[0])["no_successful_backup"] {
 			t.Fatalf("owner did not receive verified current point: %s", resp.Body.String())
 		}
+	}
+	if err := db.Model(&model.Policy{}).Where("name = ?", "managed-point").Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	var policy model.Policy
+	if err := db.Where("name = ?", "native-identity").First(&policy).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&policy).Update("rpo_minutes", 60).Error; err != nil {
+		t.Fatal(err)
+	}
+	var fact model.BackupCompletion
+	if err := db.Where("evidence_ref = ?", strings.Repeat("f", 32)).First(&fact).Error; err != nil {
+		t.Fatal(err)
+	}
+	addRun(t, db, *fact.TaskID, "success", "manual", fact.CompletedAt.Add(-20*time.Minute), "passed")
+	reportConfig := model.ReportConfig{Name: "historical-rpo", ScopeType: "all", Period: "weekly", Cron: "0 0 * * *", IntegrationIDs: "[]", Enabled: true}
+	if err := db.Create(&reportConfig).Error; err != nil {
+		t.Fatal(err)
+	}
+	checkReport := func() {
+		t.Helper()
+		report, err := reporting.Generate(db, reportConfig, fact.CompletedAt.Add(-time.Hour), fact.CompletedAt.Add(time.Hour))
+		if err != nil || report.ActualRPOMinutes == nil || *report.ActualRPOMinutes != 20 || report.RPOCompliant == nil || !*report.RPOCompliant {
+			t.Fatalf("historical RPO report: %+v (%v)", report, err)
+		}
+	}
+	request := func(user model.User, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		token, err := manager.GenerateToken(user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		return resp
+	}
+	check := func(want bool) {
+		t.Helper()
+		for _, user := range []model.User{admin, owner} {
+			resp := request(user, "/api/v1/overview/backup-confidence")
+			var result backupConfidenceTestResponse
+			if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil || resp.Code != http.StatusOK {
+				t.Fatalf("%s confidence: %s (%v)", user.Username, resp.Body.String(), err)
+			}
+			found := false
+			for _, item := range result.Data.Items {
+				if item.PolicyID != policy.ID {
+					continue
+				}
+				found = true
+				codes := reasonCodes(item)
+				if codes["no_successful_backup"] == want || codes["rpo_unknown"] == want || len(item.Targets) != 1 || (item.Targets[0].LastBackupAt != nil) != want {
+					t.Fatalf("%s availability=%v: %s", user.Username, want, resp.Body.String())
+				}
+			}
+			if !found {
+				t.Fatalf("%s missing policy: %s", user.Username, resp.Body.String())
+			}
+		}
+		resp := request(admin, "/api/v1/settings/security-risk-summary")
+		var result struct {
+			Data securityRiskSummaryResponse `json:"data"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil || resp.Code != http.StatusOK {
+			t.Fatalf("settings: %s (%v)", resp.Body.String(), err)
+		}
+		found := false
+		for _, item := range result.Data.Items {
+			if item.Code == "backup_restore_posture" {
+				found = true
+				missing := strings.Contains(strings.Join(item.Examples, ","), "存在启用策略缺少成功备份证据")
+				if missing == want {
+					t.Fatalf("settings availability=%v: %s", want, resp.Body.String())
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("settings posture missing: %s", resp.Body.String())
+		}
+		var retained model.BackupCompletion
+		if err := db.First(&retained, fact.ID).Error; err != nil || retained.EvidenceRef != fact.EvidenceRef || retained.EvidenceStatus != fact.EvidenceStatus || !retained.CompletedAt.Equal(fact.CompletedAt) {
+			t.Fatalf("historical completion changed: %+v (%v)", retained, err)
+		}
+	}
+	updateRepository := func(values map[string]any) {
+		t.Helper()
+		if err := db.Model(&model.BackupRepository{}).Where("id = ?", strings.Repeat("d", 32)).Updates(values).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(true)
+	checkReport()
+	binding := model.RepositoryAccessBinding{ID: strings.Repeat("8", 32), RepositoryID: strings.Repeat("d", 32), BindingKind: "restic", EncryptedConfig: "fixture", ConfigFingerprint: strings.Repeat("a", 64), Status: "active"}
+	if err := db.Create(&binding).Error; err != nil {
+		t.Fatal(err)
+	}
+	service, err := repositorypkg.NewService(repositorypkg.Dependencies{DB: db, Foundation: backupasset.NewFoundationService(settings.NewService(db))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Disconnect(context.Background(), binding.RepositoryID, repositorypkg.RequestContext{}); err != nil {
+		t.Fatalf("disconnect repository: %v", err)
+	}
+	check(false)
+	checkReport()
+	var disconnectedPoint model.RecoveryPoint
+	if err := db.First(&disconnectedPoint, "id = ?", fact.EvidenceRef).Error; err != nil || disconnectedPoint.State != "committed" || disconnectedPoint.PhysicalAvailability != "online" {
+		t.Fatalf("disconnect changed historical native point: %+v (%v)", disconnectedPoint, err)
+	}
+	// Model the persisted state after reconnecting the same identity. Reconnect
+	// may increment the repository revision without changing the committed fact.
+	if err := db.Model(&binding).Updates(map[string]any{"status": "active", "revoked_at": nil}).Error; err != nil {
+		t.Fatal(err)
+	}
+	updateRepository(map[string]any{"status": "online", "capability_revision": gorm.Expr("capability_revision + 1")})
+	check(true)
+	updateRepository(map[string]any{"repository_identity": "native-repository-b"})
+	check(false)
+	updateRepository(map[string]any{"repository_identity": "native-repository-a"})
+	check(true)
+	if resp := request(outsider, "/api/v1/settings/security-risk-summary"); resp.Code != http.StatusForbidden {
+		t.Fatalf("operator settings response: %d", resp.Code)
 	}
 	unauthenticated := httptest.NewRecorder()
 	router.ServeHTTP(unauthenticated, httptest.NewRequest(http.MethodGet, "/api/v1/overview/backup-confidence", nil))
@@ -655,6 +783,16 @@ func checkManagedConfidencePoint(t *testing.T, db *gorm.DB) {
 			}
 		}
 		t.Fatalf("policy missing: %s", resp.Body.String())
+	}
+	check(true)
+	for _, status := range []string{"offline", "degraded", "connecting", "disconnected"} {
+		if err := db.Model(&repository).Update("status", status).Error; err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+	}
+	if err := db.Model(&repository).Update("status", "online").Error; err != nil {
+		t.Fatal(err)
 	}
 	check(true)
 	addRun(t, db, task.ID, "failed", "manual", now.Add(time.Minute), "failed")
