@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.83.1](https://github.com/xiangnan0811/xirang/compare/v0.83.0...v0.83.1) (2026-12-27)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 保留兼容模式下仍适用的 Restic 成功证据 ([#853](https://github.com/xiangnan0811/xirang/issues/853)) ([d0c5b22](https://github.com/xiangnan0811/xirang/commit/d0c5b225b42cfd9c7daf1a4224b67224703e8d64))
+* **backup:** 分批核验自动关联并独立保留旧历史清理告警 ([#847](https://github.com/xiangnan0811/xirang/issues/847)) ([e10fe3d](https://github.com/xiangnan0811/xirang/commit/e10fe3d12bf9ea18b1b2238825c4bcd932c1bf6b))
+* **backup:** 按当前任务和恢复点核对策略可信度 ([#849](https://github.com/xiangnan0811/xirang/issues/849)) ([39893ca](https://github.com/xiangnan0811/xirang/commit/39893ca6f5f3fbb1fdc86f251fe2fa5c2d7b0f83))
+* **backup:** 校验数据库历史副本时只暂存请求区间 ([#850](https://github.com/xiangnan0811/xirang/issues/850)) ([cc11c40](https://github.com/xiangnan0811/xirang/commit/cc11c40bc97b22c632c8f1fd0a1f37bb01aa4943))
+* **recovery:** 协调 SQLite 同键恢复计划创建并补齐 PostgreSQL 导入回归 ([#852](https://github.com/xiangnan0811/xirang/issues/852)) ([0d4a779](https://github.com/xiangnan0811/xirang/commit/0d4a7790a9879111802555cd1d88c8ac9077ed7b))
+* **ws:** 按日志事件合并授权查询并核对当前节点归属 ([#851](https://github.com/xiangnan0811/xirang/issues/851)) ([681c90f](https://github.com/xiangnan0811/xirang/commit/681c90f42cf5e32182c64583a73134bf3415f3bf))
+
 ## [0.83.0](https://github.com/xiangnan0811/xirang/compare/v0.82.0...v0.83.0) (2026-12-26)
 
 ### 备份文件与历史保留
