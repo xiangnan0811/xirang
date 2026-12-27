@@ -37,15 +37,8 @@ type client struct {
 	filterTaskID  *uint
 	authenticated bool
 	access        AccessScope
-	taskAccessMu  sync.RWMutex
-	taskAccess    map[uint]taskAccessEntry
 	closedMu      sync.Mutex
 	closed        bool
-}
-
-type taskAccessEntry struct {
-	allowed   bool
-	expiresAt time.Time
 }
 
 type AccessScope struct {
@@ -70,7 +63,6 @@ type Hub struct {
 }
 
 const (
-	taskAccessCacheTTL     = 30 * time.Second
 	maxWSAuthMessageBytes  = 4 << 10
 	maxWSLogMessageBytes   = 4 << 10
 	wsAuthReadTimeout      = 5 * time.Second
@@ -128,14 +120,43 @@ func (h *Hub) Run(ctx context.Context) {
 			}
 			h.mu.Unlock()
 		case event := <-h.broadcast:
-			for _, c := range h.snapshotClients() {
-				if c.filterTaskID != nil && event.TaskID != *c.filterTaskID {
+			clients := h.snapshotClients()
+			users := make(map[uint]struct{})
+			needViewer := false
+			for _, c := range clients {
+				if c.isClosed() || (c.filterTaskID != nil && event.TaskID != *c.filterTaskID) {
 					continue
 				}
-				if !h.clientCanAccessTask(c, event.TaskID) || !h.canAccessEvent(c.access, event) {
+				switch c.access.Role {
+				case "operator":
+					if len(c.access.AllowedNodeIDs) != 0 {
+						users[c.access.UserID] = struct{}{}
+					}
+				case "viewer":
+					needViewer = true
+				}
+			}
+			visible := h.visibleEventOwners(ctx, event, users)
+			viewerAllowed := needViewer && h.canAccessTaskContext(ctx, AccessScope{Role: "viewer"}, event.TaskID)
+			for _, c := range clients {
+				if c.isClosed() || (c.filterTaskID != nil && event.TaskID != *c.filterTaskID) {
 					continue
 				}
-				if c.isClosed() {
+				switch c.access.Role {
+				case "", "admin":
+				case "viewer":
+					if !viewerAllowed {
+						continue
+					}
+				case "operator":
+					node, ok := visible[c.access.UserID]
+					if !ok {
+						continue
+					}
+					if _, ok := c.access.AllowedNodeIDs[node]; !ok {
+						continue
+					}
+				default:
 					continue
 				}
 				select {
@@ -350,7 +371,6 @@ func (h *Hub) ServeWS(c *gin.Context, authorize func(string) (AccessScope, error
 		filterTaskID:  filterTaskID,
 		authenticated: true,
 		access:        access,
-		taskAccess:    make(map[uint]taskAccessEntry),
 	}
 	if !h.admitClient(cl) {
 		_ = conn.WriteMessage(websocket.CloseMessage,
@@ -402,6 +422,7 @@ func (h *Hub) loadBackfillEvents(sinceID uint, taskID *uint, access AccessScope)
 	}
 
 	taskStatusByID := make(map[uint]string, len(taskIDs))
+	taskNodeByID := make(map[uint]uint, len(taskIDs))
 	if len(taskIDs) > 0 {
 		ids := make([]uint, 0, len(taskIDs))
 		for id := range taskIDs {
@@ -409,16 +430,34 @@ func (h *Hub) loadBackfillEvents(sinceID uint, taskID *uint, access AccessScope)
 		}
 
 		var tasks []model.Task
-		if err := h.db.Model(&model.Task{}).Select("id", "status").Where("id IN ?", ids).Find(&tasks).Error; err != nil {
+		if err := h.db.Model(&model.Task{}).Select("id", "status", "node_id").Where("id IN ?", ids).Find(&tasks).Error; err != nil {
 			return nil, err
 		}
 		for _, item := range tasks {
 			taskStatusByID[item.ID] = item.Status
+			taskNodeByID[item.ID] = item.NodeID
 		}
 	}
 
 	events := make([]LogEvent, 0, len(logs))
 	for _, item := range logs {
+		node, exists := taskNodeByID[item.TaskID]
+		switch access.Role {
+		case "", "admin":
+		case "viewer":
+			if !exists {
+				continue
+			}
+		case "operator":
+			if !exists {
+				continue
+			}
+			if _, ok := access.AllowedNodeIDs[node]; !ok {
+				continue
+			}
+		default:
+			continue
+		}
 		events = append(events, LogEvent{
 			LogID:     item.ID,
 			TaskID:    item.TaskID,
@@ -429,24 +468,14 @@ func (h *Hub) loadBackfillEvents(sinceID uint, taskID *uint, access AccessScope)
 			Timestamp: item.CreatedAt,
 		})
 	}
-	return h.filterEventsByAccess(events, access), nil
-}
-
-// A run-bound live event must be checked independently of its task: a drill
-// may involve a sandbox that the owner of the source task cannot access.
-func (h *Hub) canAccessEvent(access AccessScope, event LogEvent) bool {
-	if access.Role != "operator" || event.TaskRunID == nil {
-		return true
-	}
-	if h.db == nil {
-		return false
-	}
-	var count int64
-	query := h.db.Model(&model.TaskRun{}).Where("task_runs.id = ? AND task_runs.task_id = ?", *event.TaskRunID, event.TaskID)
-	return middleware.DrillRunVisibility(query, "task_runs", access.UserID).Count(&count).Error == nil && count > 0
+	return events, nil
 }
 
 func (h *Hub) canAccessTask(access AccessScope, taskID uint) bool {
+	return h.canAccessTaskContext(context.Background(), access, taskID)
+}
+
+func (h *Hub) canAccessTaskContext(ctx context.Context, access AccessScope, taskID uint) bool {
 	if access.Role == "" || access.Role == "admin" {
 		return true
 	}
@@ -455,7 +484,7 @@ func (h *Hub) canAccessTask(access AccessScope, taskID uint) bool {
 	}
 	if access.Role == "viewer" {
 		var count int64
-		if err := h.db.Model(&model.Task{}).Where("id = ?", taskID).Count(&count).Error; err != nil {
+		if err := h.db.WithContext(ctx).Model(&model.Task{}).Where("id = ?", taskID).Count(&count).Error; err != nil {
 			return false
 		}
 		return count > 0
@@ -477,48 +506,35 @@ func (h *Hub) canAccessTask(access AccessScope, taskID uint) bool {
 	return allowed
 }
 
-func (h *Hub) filterEventsByAccess(events []LogEvent, access AccessScope) []LogEvent {
-	if access.Role == "" || access.Role == "admin" {
-		return events
+// visibleEventOwners evaluates all operator ownership in one statement. A failed
+// scan never yields partial authorization, and results live only for this event.
+func (h *Hub) visibleEventOwners(ctx context.Context, event LogEvent, users map[uint]struct{}) map[uint]uint {
+	if h.db == nil || len(users) == 0 {
+		return nil
 	}
-
-	filtered := make([]LogEvent, 0, len(events))
-	taskCache := make(map[uint]bool)
-	for _, event := range events {
-		allowed, ok := taskCache[event.TaskID]
-		if !ok {
-			allowed = h.canAccessTask(access, event.TaskID)
-			taskCache[event.TaskID] = allowed
-		}
-		if allowed {
-			filtered = append(filtered, event)
-		}
+	ids := make([]uint, 0, len(users))
+	for id := range users {
+		ids = append(ids, id)
 	}
-	return filtered
-}
-
-func (h *Hub) clientCanAccessTask(c *client, taskID uint) bool {
-	if c.access.Role == "" || c.access.Role == "admin" {
-		return true
+	query := h.db.WithContext(ctx).Table("tasks").Select("tasks.node_id, owner.user_id").
+		Joins("JOIN node_owners AS owner ON owner.node_id = tasks.node_id").
+		Where("tasks.id = ? AND owner.user_id IN ?", event.TaskID, ids)
+	if event.TaskRunID != nil {
+		query = query.Joins("JOIN task_runs ON task_runs.task_id = tasks.id AND task_runs.id = ?", *event.TaskRunID)
+		query = middleware.DrillRunVisibilityForOwner(query, "task_runs")
 	}
-
-	now := time.Now()
-	c.taskAccessMu.RLock()
-	entry, ok := c.taskAccess[taskID]
-	c.taskAccessMu.RUnlock()
-	if ok && entry.expiresAt.After(now) {
-		return entry.allowed
+	var rows []struct {
+		NodeID uint
+		UserID uint
 	}
-
-	allowed := h.canAccessTask(c.access, taskID)
-
-	c.taskAccessMu.Lock()
-	c.taskAccess[taskID] = taskAccessEntry{
-		allowed:   allowed,
-		expiresAt: now.Add(taskAccessCacheTTL),
+	if err := query.Find(&rows).Error; err != nil {
+		return nil
 	}
-	c.taskAccessMu.Unlock()
-	return allowed
+	result := make(map[uint]uint, len(rows))
+	for _, row := range rows {
+		result[row.UserID] = row.NodeID
+	}
+	return result
 }
 
 func parseUint(raw string) uint {

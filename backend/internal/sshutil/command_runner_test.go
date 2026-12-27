@@ -217,7 +217,6 @@ type interruptedPrefixCommandSession struct {
 
 type naturallyFailedPrefixCommandSession struct {
 	*fakeCommandSession
-	waited chan struct{}
 }
 
 func (session *interruptedPrefixCommandSession) Wait() error {
@@ -226,7 +225,6 @@ func (session *interruptedPrefixCommandSession) Wait() error {
 }
 
 func (session *naturallyFailedPrefixCommandSession) Wait() error {
-	close(session.waited)
 	return errors.New("FAKE_NATURAL_PREFIX_COMMAND_FAILURE_FOR_TEST_ONLY")
 }
 
@@ -669,7 +667,7 @@ func TestCommandRunnerOpenOrdinaryEarlyClosePreservesAbortedWaitFailure(t *testi
 func TestCommandRunnerOpenPrefixClosePreservesCompletedCommandFailure(t *testing.T) {
 	base := newFakeCommandSession()
 	base.stdout = []byte("prefix-and-more")
-	session := &naturallyFailedPrefixCommandSession{fakeCommandSession: base, waited: make(chan struct{})}
+	session := &naturallyFailedPrefixCommandSession{fakeCommandSession: base}
 	runner := NewCommandRunner(func(context.Context) (CommandSession, error) { return session, nil }, 1)
 	handle, err := runner.Open(context.Background(), CommandSpec{
 		Binary: "restic", Args: []string{"dump"}, MaxStdoutBytes: 8, Timeout: time.Second,
@@ -677,7 +675,9 @@ func TestCommandRunnerOpenPrefixClosePreservesCompletedCommandFailure(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	<-session.waited
+	// Wait for the runner to record the result. A signal inside Wait would
+	// still allow ClosePrefix to run before the failure was observable.
+	<-handle.(*commandStream).waitDone
 	prefix := make([]byte, 7)
 	if _, err := io.ReadFull(handle, prefix); err != nil || string(prefix) != "prefix-" {
 		t.Fatalf("prefix=%q err=%v", prefix, err)

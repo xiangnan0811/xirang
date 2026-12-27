@@ -129,9 +129,11 @@ func (fake *runtimeContentMetricsFake) ObserveCache(outcome content.MetricCacheO
 	fake.cache[outcome]++
 }
 
+var runtimeTestDBSequence atomic.Uint64
+
 func openRuntimeTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared&_loc=UTC", t.Name())), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared&_loc=UTC", t.Name(), runtimeTestDBSequence.Add(1))), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +150,36 @@ func openRuntimeTestDB(t *testing.T) *gorm.DB {
 	}
 	return db
 }
+
+func TestOpenRuntimeTestDBUsesIndependentDatabases(t *testing.T) {
+	first := openRuntimeTestDB(t)
+	second := openRuntimeTestDB(t)
+	if err := first.Exec("CREATE TABLE fixture_isolation (id INTEGER PRIMARY KEY)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if second.Migrator().HasTable("fixture_isolation") {
+		t.Fatal("separate fixture opens share a database")
+	}
+	if err := second.Exec("CREATE TABLE fixture_isolation (id INTEGER PRIMARY KEY)").Error; err != nil {
+		t.Fatal(err)
+	}
+	tx := first.Begin()
+	if tx.Error != nil {
+		t.Fatal(tx.Error)
+	}
+	defer tx.Rollback()
+	var count int64
+	if err := tx.Raw("SELECT COUNT(*) FROM fixture_isolation").Scan(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Exec("INSERT INTO fixture_isolation (id) VALUES (1)").Error; err != nil {
+		t.Fatalf("write to second fixture while first holds a read transaction: %v", err)
+	}
+	if err := tx.Raw("SELECT COUNT(*) FROM fixture_isolation").Scan(&count).Error; err != nil || count != 0 {
+		t.Fatalf("first fixture count=%d error=%v, want 0/nil", count, err)
+	}
+}
+
 func prepareRuntimeIdentityFixture(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	t.Setenv("APP_ENV", "development")
@@ -3600,23 +3632,47 @@ func TestRuntimeRetentionShutdownKeepsOwnersUpUntilWorkerReturns(t *testing.T) {
 	runtime.retentionWorker = worker
 
 	runCtx, cancelRun := context.WithCancel(context.Background())
+	passCtx, cancelPass := context.WithCancel(context.Background())
+	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
 	runDone := make(chan struct{})
+	passDone := make(chan struct{})
+	var passErr error
+	var shutdownDone chan struct{}
+	var shutdownErr error
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(hold.release) }) }
 	go func() {
 		defer close(runDone)
 		runtime.Run(runCtx)
 	}()
-
-	passDone := make(chan error, 1)
-	go func() { passDone <- worker.StartupPass(context.Background()) }()
+	go func() {
+		defer close(passDone)
+		passErr = worker.StartupPass(passCtx)
+	}()
+	t.Cleanup(func() {
+		cancelRun()
+		cancelPass()
+		cancelShutdown()
+		release()
+		<-passDone
+		if shutdownDone != nil {
+			<-shutdownDone
+		}
+		<-runDone
+	})
 	select {
 	case <-hold.started:
+	case <-passDone:
+		t.Fatalf("StartupPass returned before entering owner cleanup: %v", passErr)
 	case <-time.After(2 * time.Second):
-		cancelRun()
 		t.Fatal("retention worker did not enter in-flight owner cleanup")
 	}
 
-	shutdownDone := make(chan error, 1)
-	go func() { shutdownDone <- runtime.Shutdown(context.Background()) }()
+	shutdownDone = make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		shutdownErr = runtime.Shutdown(shutdownCtx)
+	}()
 
 	ownersDown := func() bool {
 		return contentDown.Load() || exportDown.Load() || recoveryDown.Load() ||
@@ -3625,24 +3681,26 @@ func TestRuntimeRetentionShutdownKeepsOwnersUpUntilWorkerReturns(t *testing.T) {
 	deadline := time.Now().Add(300 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if ownersDown() {
-			close(hold.release)
 			t.Fatal("owner runtimes shut down before the in-flight retention cleanup returned")
 		}
 		select {
-		case err := <-shutdownDone:
-			t.Fatalf("Shutdown returned while retention cleanup was still held: %v", err)
+		case <-shutdownDone:
+			t.Fatalf("Shutdown returned while retention cleanup was still held: %v", shutdownErr)
+		case <-passDone:
+			t.Fatalf("StartupPass returned while retention cleanup was still held: %v", passErr)
 		default:
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	close(hold.release)
-	if err := <-shutdownDone; err != nil {
-		t.Fatalf("Shutdown: %v", err)
+	release()
+	<-shutdownDone
+	if shutdownErr != nil {
+		t.Fatalf("Shutdown: %v", shutdownErr)
 	}
 	select {
-	case err := <-passDone:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("held StartupPass error=%v", err)
+	case <-passDone:
+		if passErr != nil && !errors.Is(passErr, context.Canceled) {
+			t.Fatalf("held StartupPass error=%v", passErr)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("StartupPass did not return after retention join")

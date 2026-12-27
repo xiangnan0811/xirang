@@ -45,6 +45,8 @@ Core 在 `LOG_FILE_ROTATION=auto` 且路径为 `/logs/xirang.log` 时管理该�
 
 ## WebSocket Hub 队列过载
 
+实时事件对 operator 按当前任务节点、运行和演练证据执行数据库授权，并与连接范围相交；查询失败不发送该角色的事件。回放查询失败不返回部分结果。认证、回放顺序和队列处理边界见[凭据与访问](../domains/credentials-access.md)。
+
 `ws.Hub.Publish` 对广播队列保持非阻塞。每次丢弃都原子递增累计计数；每个 Hub 独立维护下一次告警时刻，通过 CAS 保证首次溢出可告警，其后每 30 秒最多一次。输出模块 `ws`、Warn 与累计 `dropped_total`，不包含 event payload。
 
 握手读取诊断使用结构化 Debug，不能打印原始客户端错误。该规则不改变协议、连接上限、计数重置或配置。

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -360,55 +361,35 @@ func TestClientCanAccessTaskUsesOperatorScope(t *testing.T) {
 				1: {},
 			},
 		},
-		taskAccess: make(map[uint]taskAccessEntry),
 	}
 
-	if !hub.clientCanAccessTask(cl, task1.ID) {
+	if !hub.canAccessTask(cl.access, task1.ID) {
 		t.Fatalf("operator 应可访问所属节点任务")
 	}
-	if hub.clientCanAccessTask(cl, task2.ID) {
+	if hub.canAccessTask(cl.access, task2.ID) {
 		t.Fatalf("operator 不应可访问未授权节点任务")
 	}
 }
 
-func TestClientCanAccessTaskRechecksExpiredCache(t *testing.T) {
+func TestClientCanAccessTaskRechecksTaskNode(t *testing.T) {
 	db := openHubTestDB(t)
 	if err := db.AutoMigrate(&model.Task{}); err != nil {
-		t.Fatalf("初始化任务表失败: %v", err)
+		t.Fatal(err)
 	}
-
-	task := model.Task{Name: "task-ttl", NodeID: 1, ExecutorType: "rsync", Status: "running"}
+	task := model.Task{Name: "task-node", NodeID: 1, ExecutorType: "rsync"}
 	if err := db.Create(&task).Error; err != nil {
-		t.Fatalf("创建任务失败: %v", err)
+		t.Fatal(err)
 	}
-
 	hub := NewHub(db, nil, false)
-	cl := &client{
-		access: AccessScope{
-			Role: "operator",
-			AllowedNodeIDs: map[uint]struct{}{
-				1: {},
-			},
-		},
-		taskAccess: make(map[uint]taskAccessEntry),
+	access := AccessScope{Role: "operator", AllowedNodeIDs: map[uint]struct{}{1: {}}}
+	if !hub.canAccessTask(access, task.ID) {
+		t.Fatal("initial task access denied")
 	}
-
-	if !hub.clientCanAccessTask(cl, task.ID) {
-		t.Fatalf("初次检查应允许访问")
+	if err := db.Model(&task).Update("node_id", 2).Error; err != nil {
+		t.Fatal(err)
 	}
-
-	if err := db.Model(&model.Task{}).Where("id = ?", task.ID).Update("node_id", 2).Error; err != nil {
-		t.Fatalf("更新任务节点失败: %v", err)
-	}
-
-	cl.taskAccessMu.Lock()
-	entry := cl.taskAccess[task.ID]
-	entry.expiresAt = time.Now().Add(-time.Second)
-	cl.taskAccess[task.ID] = entry
-	cl.taskAccessMu.Unlock()
-
-	if hub.clientCanAccessTask(cl, task.ID) {
-		t.Fatalf("缓存过期后应重新鉴权并拒绝访问")
+	if hub.canAccessTask(access, task.ID) {
+		t.Fatal("moved task still accessible")
 	}
 }
 
@@ -455,13 +436,24 @@ func TestHubCheckOriginRejectsDifferentHost(t *testing.T) {
 	}
 }
 
+var hubTestDBSequence atomic.Uint64
+
 func openHubTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared&_loc=UTC", strings.ReplaceAll(t.Name(), "/", "_"))
+	dsn := fmt.Sprintf("file:%s_%d?mode=memory&cache=shared&_loc=UTC", strings.ReplaceAll(t.Name(), "/", "_"), hubTestDBSequence.Add(1))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("打开测试数据库失败: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("获取测试数据库连接池失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("关闭测试数据库连接池失败: %v", err)
+		}
+	})
 	return db
 }
 func newRawLogsServer(t *testing.T, hub *Hub, authorize func(string) (AccessScope, error)) *httptest.Server {
@@ -586,6 +578,40 @@ func TestServeWSReleasesCapacityAfterFailedAuthentication(t *testing.T) {
 	}
 	readRawLogsClose(t, second)
 	waitForPendingLogsConnections(t, hub, 0)
+}
+
+func TestServeWSDisconnectReconnectReleasesClients(t *testing.T) {
+	hub := NewHub(nil, nil, true)
+	hub.maxClients = 1
+	server := newRawLogsServer(t, hub, func(string) (AccessScope, error) { return AccessScope{Role: "admin"}, nil })
+	waitCount := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if hub.ClientCount() == want && pendingLogsConnections(hub) == 0 {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("clients=%d pending=%d, want %d", hub.ClientCount(), pendingLogsConnections(hub), want)
+	}
+	for i := range 10 {
+		conn := dialRawLogs(t, server)
+		if err := conn.WriteJSON(map[string]string{"type": "auth", "token": "valid"}); err != nil {
+			t.Fatal(err)
+		}
+		waitCount(1)
+		hub.Publish(LogEvent{LogID: uint(i + 1)})
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var event LogEvent
+		if err := conn.ReadJSON(&event); err != nil || event.LogID != uint(i+1) {
+			t.Fatalf("event=%+v err=%v", event, err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		waitCount(0)
+	}
 }
 
 func TestServeWSAuthenticatedFrameLimitIsApplied(t *testing.T) {

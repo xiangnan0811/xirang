@@ -4,12 +4,22 @@ import (
 	"fmt"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // DrillRunVisibility restricts drill runs to operators owning both the
 // current task node, immutable source node, and sandbox identified by matching evidence.
 // alias must be a fixed, caller-controlled SQL table alias.
 func DrillRunVisibility(query *gorm.DB, alias string, userID uint) *gorm.DB {
+	return drillRunVisibility(query, alias, userID)
+}
+
+// DrillRunVisibilityForOwner correlates the predicate with the fixed owner alias.
+func DrillRunVisibilityForOwner(query *gorm.DB, alias string) *gorm.DB {
+	return drillRunVisibility(query, alias, clause.Column{Table: "owner", Name: "user_id"})
+}
+
+func drillRunVisibility(query *gorm.DB, alias string, userID interface{}) *gorm.DB {
 	predicate := fmt.Sprintf(`(%[1]s.trigger_type <> 'drill' OR (%[1]s.node_id_snapshot IN (SELECT node_id FROM node_owners WHERE user_id = ?) AND EXISTS (
 		SELECT 1 FROM tasks AS drill_task WHERE drill_task.id = %[1]s.task_id
 		AND drill_task.node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?)
