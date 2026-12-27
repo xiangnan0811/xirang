@@ -57,6 +57,21 @@ function failedAttempt(item: BackupConfidenceItem): BackupConfidenceEvidence | u
     evidence.type === "backup_attempt" && (evidence.status === "failed" || evidence.status === "canceled"));
 }
 
+/**
+ * The API lists one attempt per task first and puts the current summary first within each type.
+ * Several attempts would fill the preview, so only then do completion and drill evidence get reserved rows.
+ * A task attempt listed ahead of the completion is history and goes last; one listed after it can be a current failure.
+ */
+function previewEvidence(evidence: BackupConfidenceEvidence[]): BackupConfidenceEvidence[] {
+  const completionIndex = evidence.findIndex(({ type }) => type === "backup");
+  const history = evidence.filter(({ type }, index) => type === "task_attempt" && index < completionIndex);
+  const reserved = evidence.filter(({ type }) => type === "backup_attempt").length < 2
+    ? []
+    : ["backup_attempt", "backup", "drill"].flatMap((type) => evidence.find((entry) => entry.type === type) ?? []);
+  const rest = evidence.filter((entry) => !reserved.includes(entry) && !history.includes(entry));
+  return [...reserved, ...rest, ...history].slice(0, 3);
+}
+
 export function BackupConfidencePanel() {
   const { token } = useAuth();
   const { i18n } = useTranslation();
@@ -334,7 +349,7 @@ function ConfidenceItemCard({ item, attempt, repair, onOpenRepair }: {
 
         {listedEvidence.length > 0 ? (
           <div className="space-y-1.5" aria-label={t("backupConfidence.evidenceLabel")}>
-            {listedEvidence.slice(0, 3).map((evidence, index) => (
+            {previewEvidence(listedEvidence).map((evidence, index) => (
               <div key={`${evidence.type}-${evidence.taskRunId ?? evidence.alertId ?? index}`} className="flex items-start gap-2 text-xs text-muted-foreground">
                 <span className="mt-1 size-1.5 rounded-full bg-primary/70" aria-hidden="true" />
                 <span className="line-clamp-2">

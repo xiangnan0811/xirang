@@ -4580,6 +4580,8 @@ const en = {
       insufficient: "Insufficient proof",
     },
     evidence: {
+      backup_attempt: "Backup run",
+      task_attempt: "Task run",
       backup: "Backup",
       drill: "Restore drill",
       rpo: "RPO",

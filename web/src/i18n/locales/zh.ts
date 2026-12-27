@@ -4577,6 +4577,8 @@ const zh = {
       insufficient: "证据不足",
     },
     evidence: {
+      backup_attempt: "备份执行",
+      task_attempt: "任务执行",
       backup: "备份",
       drill: "恢复演练",
       rpo: "RPO",

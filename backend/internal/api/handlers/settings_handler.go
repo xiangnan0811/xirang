@@ -1122,37 +1122,47 @@ func (h *SettingsHandler) backupRestorePostureRiskItem(c *gin.Context) (security
 		Description: "个人或小团队也应定期确认备份新鲜度、校验结果和恢复演练证据，避免只拥有不可恢复的备份。",
 	}
 
-	var policies []model.Policy
-	if err := h.db.Where("enabled = ? AND is_template = ?", true, false).Preload("Nodes").Order("id asc").Find(&policies).Error; err != nil {
+	aggregated := make(map[string]int64)
+	now := time.Now().UTC()
+	noPolicies := false
+	err := withReadonlySnapshot(c.Request.Context(), h.db, func(tx *gorm.DB) error {
+		var policies []model.Policy
+		if err := tx.Where("enabled = ? AND is_template = ?", true, false).Preload("Nodes").Order("id asc").Find(&policies).Error; err != nil {
+			return err
+		}
+		if len(policies) == 0 {
+			noPolicies = true
+			return nil
+		}
+		confidenceHandler := NewBackupConfidenceHandler(tx)
+		for _, policy := range policies {
+			ctx, err := confidenceHandler.loadPolicyContext(c, policy)
+			if err != nil {
+				return err
+			}
+			if len(ctx.Tasks) > 0 && !backupRestorePostureHasExecutableTask(ctx.Tasks) {
+				addBackupRestorePostureFinding(aggregated, "no_task")
+			}
+			// A successful TaskRun is only an attempt. Durable completion facts own
+			// the success signal, so a pending/warning or command run cannot hide
+			// the missing-backup finding.
+			if ctx.LatestBackupRun != nil && ctx.LatestCompletion == nil {
+				addBackupRestorePostureFinding(aggregated, "no_successful_backup")
+			}
+			confidence := buildBackupConfidenceItem(now, ctx)
+			for _, reason := range confidence.Reasons {
+				addBackupRestorePostureFinding(aggregated, reason.Code)
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return item, err
 	}
-	if len(policies) == 0 {
+	if noPolicies {
 		item.Count = 1
 		item.Examples = []string{"尚未配置启用中的备份策略"}
 		return item, nil
-	}
-
-	aggregated := make(map[string]int64)
-	confidenceHandler := NewBackupConfidenceHandler(h.db)
-	now := time.Now().UTC()
-	for _, policy := range policies {
-		ctx, err := confidenceHandler.loadPolicyContext(c, policy)
-		if err != nil {
-			return item, err
-		}
-		if len(ctx.Tasks) > 0 && !backupRestorePostureHasExecutableTask(ctx.Tasks) {
-			addBackupRestorePostureFinding(aggregated, "no_task")
-		}
-		// A successful TaskRun is only an attempt. Durable completion facts own
-		// the success signal, so a pending/warning or command run cannot hide
-		// the missing-backup finding.
-		if ctx.LatestBackupRun != nil && ctx.LatestCompletion == nil {
-			addBackupRestorePostureFinding(aggregated, "no_successful_backup")
-		}
-		confidence := buildBackupConfidenceItem(now, ctx)
-		for _, reason := range confidence.Reasons {
-			addBackupRestorePostureFinding(aggregated, reason.Code)
-		}
 	}
 
 	examples := make([]string, 0, maxSecurityRiskExamples)

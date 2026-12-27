@@ -132,7 +132,7 @@ func TestBackupConfidenceSeparatesAttemptAndCompletionTimes(t *testing.T) {
 	failed := now.Add(-time.Hour)
 	run := model.TaskRun{ID: 12, TaskID: 7, Status: "failed", FinishedAt: &failed}
 	completion := model.BackupCompletion{CompletedAt: completed, FactKind: model.BackupCompletionKindLegacyTransferCompleted}
-	item := buildBackupConfidenceItem(now, confidencePolicyContext{Policy: model.Policy{ID: 1, CronSpec: "0 0 1 * *"}, Tasks: []model.Task{{ID: 7}}, LatestRun: &run, LatestBackupRun: &run, LatestCompletion: &completion})
+	item := buildBackupConfidenceItem(now, confidencePolicyContext{Policy: model.Policy{ID: 1, CronSpec: "0 0 1 * *"}, Tasks: []model.Task{{ID: 7}}, LatestBackupRun: &run, LatestCompletion: &completion})
 	var attemptAt, backupAt *time.Time
 	for _, evidence := range item.Evidence {
 		switch evidence.Type {
