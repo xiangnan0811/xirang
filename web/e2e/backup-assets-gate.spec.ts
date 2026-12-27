@@ -1989,6 +1989,8 @@ for (const scenario of [
 
     for (const trigger of [firstTrigger, lastTrigger]) {
       await trigger.focus();
+      // WebKit scrolls a focused element into view in a later task and drops that scroll once the menu takes focus.
+      await expect(trigger).toBeInViewport({ ratio: 1 });
       await trigger.press("Enter");
       const menuItem = page.getByRole("menuitem", { name: new RegExp(scenario.itemLabel) });
       await expect(menuItem).toBeVisible();
