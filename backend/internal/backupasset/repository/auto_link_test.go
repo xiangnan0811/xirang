@@ -1019,7 +1019,8 @@ func TestAutoConnectOfflineProtectedGroupPreservesMutableProgress(t *testing.T) 
 		if err := db.Preload("Node").First(&task, task.ID).Error; err != nil {
 			t.Fatal(err)
 		}
-		run := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: task.NodeID, Status: model.TaskRunStatusSuccess, BackupGenerationState: model.TaskRunGenerationStateVerified, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(task)}
+		finished := time.Now().UTC().Truncate(time.Microsecond)
+		run := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: task.NodeID, Status: model.TaskRunStatusSuccess, FinishedAt: &finished, BackupGenerationState: model.TaskRunGenerationStateVerified, BackupConfigFingerprint: model.TaskRunBackupConfigFingerprint(task)}
 		model.SetTaskRunResourceIdentity(&run, task)
 		if err := db.Create(&run).Error; err != nil {
 			t.Fatal(err)

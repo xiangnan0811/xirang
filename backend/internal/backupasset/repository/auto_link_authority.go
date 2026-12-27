@@ -269,23 +269,13 @@ func validateAutoLinkCommit(tx *gorm.DB, request ConnectRequest, task model.Task
 		if fingerprint == "" {
 			return fmt.Errorf("%w: task execution provenance unavailable", backupasset.ErrConflict)
 		}
-		// A successful older copy cannot authorize an index of a later,
-		// partially overwritten tree. Rclone can share its write domain across tasks.
+		// Retain the task-specific fence, including older unkeyed attempts;
+		// shared Rclone writers are separately ordered by completion time.
 		query := tx.Model(&model.TaskRun{}).Where("LOWER(trigger_type) NOT IN ?", []string{"restore", "drill"})
-		var resourceKey string
-		switch kind {
-		case backupasset.ProviderRclone:
-			identity, ok := model.TaskRunResourceIdentityForTask(task)
-			if !ok {
-				return backupasset.ErrConflict
-			}
-			resourceKey = identity.Key
-			query = query.Where("(task_id = ? OR resource_key = ?)", task.ID, resourceKey)
-		case backupasset.ProviderRestic:
-			// A later failed Restic backup cannot overwrite a committed native
-			// snapshot, unlike a mutable Rsync or Rclone generation.
+		if kind == backupasset.ProviderRestic {
+			// A failed Restic backup cannot overwrite a committed native snapshot.
 			query = query.Where("task_id = ? AND node_id_snapshot = ? AND status = ? AND backup_config_fingerprint = ?", task.ID, task.NodeID, model.TaskRunStatusSuccess, fingerprint)
-		default:
+		} else {
 			query = query.Where("task_id = ?", task.ID)
 		}
 		var latest model.TaskRun
@@ -297,8 +287,19 @@ func validateAutoLinkCommit(tx *gorm.DB, request ConnectRequest, task model.Task
 			(kind != backupasset.ProviderRestic && latest.BackupGenerationState != model.TaskRunGenerationStateVerified) {
 			return fmt.Errorf("%w: no current verified backup", backupasset.ErrConflict)
 		}
-		if resourceKey != "" && latest.ResourceKey != resourceKey {
-			return backupasset.ErrConflict
+		if kind == backupasset.ProviderRclone {
+			identity, ok := model.TaskRunResourceIdentityForTask(task)
+			if !ok || latest.ResourceKey != identity.Key {
+				return backupasset.ErrConflict
+			}
+			heads, err := VerifiedMutableRcloneHeads(tx.Statement.Context, tx, []string{identity.Key})
+			if err != nil {
+				return err
+			}
+			head, ok := heads[identity.Key]
+			if !ok || head.TaskID != task.ID || head.NodeIDSnapshot != task.NodeID || head.BackupConfigFingerprint != fingerprint {
+				return fmt.Errorf("%w: no current verified backup", backupasset.ErrConflict)
+			}
 		}
 	}
 	return nil

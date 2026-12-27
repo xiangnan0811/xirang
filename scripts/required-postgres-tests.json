@@ -2476,6 +2476,21 @@
           "required_paths": ["TestAutoConnectLargeRiskGroupPostgres"]
         },
         {
+          "name": "TestAutoLinkMutableWriterPostgres",
+          "required_paths": [
+            "TestAutoLinkMutableWriterPostgres/reversed_reservations",
+            "TestAutoLinkMutableWriterPostgres/later_dirty_writer",
+            "TestAutoLinkMutableWriterPostgres/tied_writers",
+            "TestAutoLinkMutableWriterPostgres/unfinished_writer",
+            "TestAutoLinkMutableWriterPostgres/other_writer_did_not_start",
+            "TestAutoLinkMutableWriterPostgres/legacy_unkeyed_attempt",
+            "TestAutoLinkMutableWriterPostgres/legacy_unkeyed_success",
+            "TestAutoLinkMutableWriterPostgres/same_task_did_not_start",
+            "TestAutoLinkMutableWriterPostgres/dirty_overwrite_during_probe",
+            "TestAutoLinkMutableWriterPostgres/verified_overwrite_during_probe"
+          ]
+        },
+        {
           "name": "TestComposedPostgresRotationAndCronPublication",
           "required_paths": ["TestComposedPostgresRotationAndCronPublication"]
         },
@@ -4953,6 +4968,11 @@
       "package": "./internal/backupasset/repository",
       "name": "TestPublicationLeaseDeadlinePrecisionSQLite",
       "reason": "backend/internal/backupasset/repository/publication_reconcile_test.go:996 calls runPublicationLeaseDeadlinePrecision with the literal SQLite engine; the Postgres sibling is required."
+    },
+    {
+      "package": "./internal/backupasset/repository",
+      "name": "TestAutoLinkMutableWriterSQLite",
+      "reason": "This root passes the literal sqlite engine to runAutoLinkMutableWriterCases. TestAutoLinkMutableWriterPostgres runs the same cases on PostgreSQL."
     },
     {
       "package": "./internal/backupasset/repository",

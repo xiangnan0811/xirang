@@ -347,12 +347,12 @@ func testFirstIsolatedRsyncBackup(t *testing.T, enabled, remote, contents bool) 
 		if err := db.Transaction(func(tx *gorm.DB) error { return SetAutoLinkGrantTx(ctx, tx, configured.ID, 0) }); err != nil {
 			t.Fatal(err)
 		}
-		if err := repository.AutoConnect(ctx); err != nil || prober.calls != calls {
-			t.Fatalf("revoked task reached probe: %v", err)
+		if err := repository.AutoConnect(ctx); !errors.Is(err, backupasset.ErrConflict) || AutoConnectReason(err) != "authorization" || prober.calls != calls {
+			t.Fatalf("revoked task: expected authorization block without probing, got %v, calls=%d (was %d)", err, prober.calls, calls)
 		}
 		autoLinkIntegrationGrant(t, db, configured.ID, 1)
-		if err := repository.AutoConnect(ctx); err != nil {
-			t.Fatalf("replaced target should be skipped before probe: %v", err)
+		if err := repository.AutoConnect(ctx); !errors.Is(err, backupasset.ErrConflict) || AutoConnectReason(err) != "risk_or_identity_changed" {
+			t.Fatalf("replaced target: expected identity block before probe, got %v", err)
 		}
 		if prober.calls != calls {
 			t.Fatal("replaced target was probed")
@@ -439,8 +439,8 @@ func testFirstIsolatedRsyncBackup(t *testing.T, enabled, remote, contents bool) 
 			t.Fatalf("replacement was not fenced by new grant: %+v, %v", grant, err)
 		}
 		calls = prober.calls
-		if err := repository.AutoConnect(ctx); err != nil {
-			t.Fatalf("unverified target should be skipped: %v", err)
+		if err := repository.AutoConnect(ctx); !errors.Is(err, backupasset.ErrConflict) || AutoConnectReason(err) != "risk_or_identity_changed" {
+			t.Fatalf("unverified target: expected identity block before probe, got %v", err)
 		}
 		if prober.calls != calls {
 			t.Fatal("unverified reauthorized target was probed")
