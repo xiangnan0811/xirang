@@ -919,11 +919,85 @@ func TestBackupConfidenceEligibleDrillNeedsVerifiedSource(t *testing.T) {
 func TestBackupConfidenceRestoreFallbackChronologyAndSettings(t *testing.T) {
 	checkRestoreFallbackChronologyAndSettings(t, openBackupConfidenceTestDB)
 	t.Run("per-task", func(t *testing.T) { checkPerTaskConfidenceFallback(t, openBackupConfidenceTestDB(t)) })
+	t.Run("legacy-freshness", func(t *testing.T) { checkLegacyConfidenceFreshness(t, openBackupConfidenceTestDB) })
 }
 
 func TestBackupConfidenceRestoreFallbackSettingsPostgres(t *testing.T) {
 	checkRestoreFallbackChronologyAndSettings(t, openBackupConfidencePostgresTestDB)
 	t.Run("per-task", func(t *testing.T) { checkPerTaskConfidenceFallback(t, openBackupConfidencePostgresTestDB(t)) })
+	t.Run("legacy-freshness", func(t *testing.T) { checkLegacyConfidenceFreshness(t, openBackupConfidencePostgresTestDB) })
+}
+
+func checkLegacyConfidenceFreshness(t *testing.T, openDB func(*testing.T) *gorm.DB) {
+	t.Helper()
+	for _, executor := range []string{"restic", "rsync", "rclone"} {
+		t.Run(executor, func(t *testing.T) {
+			db := openDB(t)
+			if err := db.AutoMigrate(&model.SystemSetting{}, &model.SSHKey{}, &model.CredentialAuditEvent{}, &model.AuditLog{}); err != nil {
+				t.Fatal(err)
+			}
+			svc := settings.NewService(db)
+			if err := svc.Update("backup_assets.enabled", "false"); err != nil {
+				t.Fatal(err)
+			}
+			_, _, task := seedConfidencePolicy(t, db, "legacy-"+executor, func(p *model.Policy) { p.RPOMinutes = 60 })
+			if err := db.Model(&task).Updates(map[string]any{"executor_type": executor, "rsync_source": "/source", "rsync_target": "/target"}).Error; err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			success := addRun(t, db, task.ID, "success", "manual", now.Add(-10*time.Minute), "passed")
+			failed := addRun(t, db, task.ID, "failed", "manual", now.Add(-time.Minute), "none")
+			router := gin.New()
+			router.Use(injectAdminRole())
+			router.GET("/settings/security-risk-summary", NewSettingsHandler(db, svc).SecurityRiskSummary)
+			check := func(wantSuccess, wantFailure bool) {
+				t.Helper()
+				resp, result := callBackupConfidence(t, db)
+				if resp.Code != http.StatusOK || len(result.Data.Items) != 1 {
+					t.Fatalf("confidence: %s", resp.Body.String())
+				}
+				item := result.Data.Items[0]
+				codes := reasonCodes(item)
+				if codes["recent_backup_failed"] != wantFailure || codes["no_successful_backup"] == wantSuccess || codes["rpo_unknown"] == wantSuccess || len(item.Targets) != 1 || (item.Targets[0].LastBackupAt != nil) != wantSuccess {
+					t.Fatalf("confidence success=%v failure=%v: %s", wantSuccess, wantFailure, resp.Body.String())
+				}
+				if wantSuccess && !item.Targets[0].LastBackupAt.Equal(*success.FinishedAt) {
+					t.Fatalf("wrong completion time: %s", resp.Body.String())
+				}
+				var backup, rpo, failure bool
+				for _, evidence := range item.Evidence {
+					backup = backup || (evidence.Type == "backup" && evidence.TaskRunID == success.ID)
+					rpo = rpo || (evidence.Type == "rpo" && evidence.TaskRunID == success.ID && evidence.Status == "observed")
+					failure = failure || (evidence.Type == "backup_attempt" && evidence.TaskRunID == failed.ID && evidence.Status == "failed")
+				}
+				if backup != wantSuccess || rpo != wantSuccess || (wantFailure && !failure) {
+					t.Fatalf("confidence evidence: %s", resp.Body.String())
+				}
+				settingsResp := doSettingsAnomalySmoke(router, http.MethodGet, "/settings/security-risk-summary", "")
+				var envelope struct {
+					Data securityRiskSummaryResponse `json:"data"`
+				}
+				if err := json.Unmarshal(settingsResp.Body.Bytes(), &envelope); err != nil || settingsResp.Code != http.StatusOK {
+					t.Fatalf("settings: %s (%v)", settingsResp.Body.String(), err)
+				}
+				for _, posture := range envelope.Data.Items {
+					if posture.Code == "backup_restore_posture" {
+						examples := strings.Join(posture.Examples, ",")
+						if strings.Contains(examples, "存在启用策略缺少成功备份证据") == wantSuccess || strings.Contains(examples, "存在最近备份失败的策略") != wantFailure || (wantFailure && posture.Severity != "critical") {
+							t.Fatalf("settings success=%v failure=%v: %s", wantSuccess, wantFailure, settingsResp.Body.String())
+						}
+						return
+					}
+				}
+				t.Fatalf("settings posture missing: %s", settingsResp.Body.String())
+			}
+			check(executor == "restic", true)
+			if err := db.Model(&task).Update("rsync_target", "/changed-target").Error; err != nil {
+				t.Fatal(err)
+			}
+			check(false, false)
+		})
+	}
 }
 
 func checkPerTaskConfidenceFallback(t *testing.T, db *gorm.DB) {

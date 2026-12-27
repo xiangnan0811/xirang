@@ -311,7 +311,7 @@
         },
         {
           "name": "TestBackupConfidenceRestoreFallbackSettingsPostgres",
-          "required_paths": ["TestBackupConfidenceRestoreFallbackSettingsPostgres/older-restore-higher-id", "TestBackupConfidenceRestoreFallbackSettingsPostgres/newer-restore-lower-id", "TestBackupConfidenceRestoreFallbackSettingsPostgres/later-finish-earlier-reservation", "TestBackupConfidenceRestoreFallbackSettingsPostgres/tied-finish", "TestBackupConfidenceRestoreFallbackSettingsPostgres/per-task"]
+          "required_paths": ["TestBackupConfidenceRestoreFallbackSettingsPostgres/older-restore-higher-id", "TestBackupConfidenceRestoreFallbackSettingsPostgres/newer-restore-lower-id", "TestBackupConfidenceRestoreFallbackSettingsPostgres/later-finish-earlier-reservation", "TestBackupConfidenceRestoreFallbackSettingsPostgres/tied-finish", "TestBackupConfidenceRestoreFallbackSettingsPostgres/per-task", "TestBackupConfidenceRestoreFallbackSettingsPostgres/legacy-freshness/restic", "TestBackupConfidenceRestoreFallbackSettingsPostgres/legacy-freshness/rsync", "TestBackupConfidenceRestoreFallbackSettingsPostgres/legacy-freshness/rclone"]
         },
         {
           "name": "TestBackupConfidenceSharedRcloneTerminalOrderPostgres",
