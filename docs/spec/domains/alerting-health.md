@@ -342,7 +342,7 @@ operator 的降级策略必须仍关联其当前拥有的节点，评估连续�
 
 前端 `overview-api.ts` 映射 `/overview/backup-health` 时，将 7 天总运行数为 0 的 `summary.successRate7d` 保留为 `null`（`BackupHealthPanel` 渲染为中性 `—`，不伪造绿色 `100%`），并透传 `latestVerifiedBackupAt` 与 `staleThresholdHours`。`/app/overview` 路由页作为唯一认证与数据编排入口，通过 `useOverviewPosture` 并行读取 `/overview/backup-confidence` 与 `/overview/backup-health`（带 `AbortController`、请求序号守卫与 token 切换重置），同时响应手动刷新 `refreshVersion` 与概览专属定时轮询信号 `overviewPollVersion`（后台定时刷新不推进全局 `refreshVersion`，避免重置通知中心勾选状态或备份文件分页）；以 `StatCardsSection` 扁平 4 卡片展示保护态势（无外层套壳卡片，静态卡片不带悬停抬升误导；“最近已验证备份”仅以 `/overview/backup-health` 为唯一可见范围权威，不混入策略级可信度时间戳，健康接口失败时显示 `—`/暂不可用，显式返回 `null` 时显示暂无；“已启用策略”在未知状态 `null` 时显示 `—`/暂不可用而不伪造为 `0`；滞后阈值按服务端 `staleThresholdHours` 动态呈现，不将完整 `BackupHealthPanel`/`BackupConfidencePanel`/`StorageUsagePanel` 复制到概览页）；流量趋势图默认展示 `24h` 窗口，切窗加载期间保留上一响应对应的窗口标题与读屏名称并单独提示目标窗口加载中，纵轴事件计数使用整数刻度，无真实吞吐采样但存在开始/失败事件时仍保留活动与失败图层并标注进行中末尾桶，仅在采样、开始与失败均为 0 时渲染 `EmptyState`。
 
-页面底部展示最近同步任务（最多 8 条，按最近完成/运行时间排序，展示真实耗时、完成时间及全部 8 种 `TaskStatus`，不展示伪造的 `speedMbps` 或以 `updated_at` 冒充完成时间）。存在健康事件、来源截断或加载错误时显示健康事件面板（最多展示 3 组，顶部右上角统一提供前往 `/app/notifications` 的“全部告警”入口）。`xl` 及以上两面板等高并排，任务表切换为紧凑五列。低于 `xl` 时事件面板位于任务表下方，任务表始终显示六列（含下次运行），超宽时在表格区域内横向滚动。成功返回空结果且未报告截断时隐藏健康事件面板，最近同步任务占满全宽并显示下次运行时间。
+页面底部展示最近同步任务（最多 8 条，按最近完成/运行时间排序，展示真实耗时、完成时间及全部 8 种 `TaskStatus`，不展示伪造的 `speedMbps` 或以 `updated_at` 冒充完成时间）。存在健康事件、来源截断或加载错误时显示健康事件面板（默认预览 3 组，可在原处展开全部已返回分组，顶部右上角统一提供前往 `/app/notifications` 的“全部告警”入口）。`xl` 及以上两面板等高并排，任务表切换为紧凑五列。低于 `xl` 时事件面板位于任务表下方，任务表始终显示六列（含下次运行），超宽时在表格区域内横向滚动。成功返回空结果且未报告截断时隐藏健康事件面板，最近同步任务占满全宽并显示下次运行时间。
 
 定时轮询跳过同范围内尚未完成的请求，手动刷新、切换范围和卸载仍可取消请求。备份可信度与健康各自准备就绪后即可显示。两项同时失败时，仍展示已知的启用策略数和策略入口。
 
@@ -367,6 +367,12 @@ freshness 使用 verified completion，不把 command success、可变 Node 时�
 前端保留状态字符串 `at_risk`，只把 summary key 映射 `atRisk`；`nextSteps/observedAt/taskRunId/lastBackupAt` 等全部映射，items/reasons/evidence/targets 缺失为 []，ID/score/count 有限回退。原样呈现后端已脱敏理由，不解析补充主机/秘密。Backups 页面提供可见入口，回归覆盖健康/失败/RPO/缺 drill/无资格 drill/告警影响、下一步、权限及敏感字段排除。
 
 ## 健康事件时间线
+
+概览在备份保护态势下方集中展示需核查的影响。时间线顶层 `impacts` 为当前可见资源的只读快照，独立于事件窗口、`summary` 和 `groups`。旧响应可省略。每项含 `code` 和 `nodes[]`，节点项含 `id/name/task_ids` 及可选 `tested_at`。按 ID 取前 300 个可见未归档节点，再按节点 ID、任务 ID 取受影响节点的前 300 个未归档关联任务。关联资源超限单独标记 `impacts_truncated`，事件来源仍用 `truncated`。归属、节点、密钥元数据、连接测试和关联任务在同一只读快照内读取。只表示关联，不能据此认定任务已失败。
+
+- 仅按使用密钥认证的节点实际绑定的 `key_id` 合并，附 `key_name`。`key_disabled` 优先于 `key_expired`。合法共享本身不报错。`connection_failed` 仅取与当前配置一致的最近一次离线测试，不能读取旧 status 推断。已有密钥问题时在该节点上附测试时间，不归因为该密钥。独立连接失败按节点分列。不得按诊断文本合并。
+- 仅已确认的管理员会话调用现有备份服务 readiness 读取。按每项任务的 `backup_blocked/legacy_backup_at_risk/repository_mismatch/unlinked` 组合给出互不重叠的任务范围，单独未关联不推断写入受阻。自动检查或重试中等待更新，同时保留服务端明确报告的受影响任务和服务问题。刷新标明上次结果，读取失败时停用该来源的旧结果。身份切换不展示旧影响。
+- 仅生成只读入口。任务按正安全整数拼接现有 `/app/tasks?taskIds=…`，节点按 ID 打开详情，`/app/overview?sshKeyId=<id>` 仅按可见影响中的密钥 ID 定位，另提供密钥页名称搜索。事件组保留首个安全动作，另可展示白名单内的具体告警（超过两条额外告警时折叠）及明确含任务列表动作、当前任务列表已成功加载且可见的任务资源。`retrying_deliveries` 和 `failed_deliveries` 分别统计组内已读取投递，零可省略，不受主原因及五条信号预览影响。复查仅读取，不重新投递、不触发测试或任务。
 
 `GET /api/v1/overview/health-incident-timeline` 要求 `tasks:read`；`window_hours` 默认 72，缺失/非数/非正用默认，超过 168 截为 168。仅聚合安全 DTO，不创建 Incident、不改告警/任务/节点、不重试或补救，不返回原始日志或 integration config。
 

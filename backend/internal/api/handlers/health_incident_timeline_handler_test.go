@@ -14,6 +14,7 @@ import (
 	"xirang/backend/internal/backuphealth"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/nodeprobe"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/driver/sqlite"
@@ -77,6 +78,8 @@ func migrateHealthIncidentTimelineTables(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.AutoMigrate(
 		&model.Node{},
+		&model.SSHKey{},
+		&nodeprobe.State{},
 		&model.NodeOwner{},
 		&model.Policy{},
 		&model.Task{},
@@ -463,6 +466,13 @@ func TestHealthIncidentCauseWinnerIsAtomicBeyondSignalLimit(t *testing.T) {
 	if group.LikelyCause != "newer same severity" || group.CauseCode != healthIncidentCauseAlertTriggered || group.CauseParams != nil {
 		t.Fatalf("new winner must clear old params; empty/lower severity cannot replace it: %+v", group)
 	}
+	for _, status := range []string{"retrying", "failed", "retrying"} {
+		acc.addSignal(resource, healthIncidentSignal{Type: "notification_failure", Severity: "warning", OccurredAt: now},
+			healthIncidentCause{Code: healthIncidentCauseNotificationDeliveryIssue, Params: &healthIncidentCauseParams{Status: status}}, nil)
+	}
+	if mixed := acc.response(72).Groups[0]; mixed.Retrying != 2 || mixed.Failed != 1 || mixed.CauseCode != healthIncidentCauseAlertTriggered {
+		t.Fatalf("mixed delivery outcomes lost behind primary alert: %+v", mixed)
+	}
 	empty := newHealthIncidentAccumulator(now)
 	empty.addSignal(resource, healthIncidentSignal{Type: "alert"}, healthIncidentCause{}, nil)
 	if group := empty.response(72).Groups[0]; group.CauseCode != healthIncidentCauseHealthAttentionRequired || group.CauseParams != nil {
@@ -526,6 +536,9 @@ func TestHealthIncidentTimelineCauseProducers(t *testing.T) {
 				t.Fatalf("delivery missing: %s", resp.Body.String())
 			}
 			group := data.Groups[0]
+			if (group.Retrying == 1) != (status == "retrying") || (group.Failed == 1) != (status == "failed") {
+				t.Fatalf("wrong delivery counts: %+v", group)
+			}
 			if group.CauseCode != healthIncidentCauseNotificationDeliveryIssue || group.CauseParams == nil || group.CauseParams.Status != status {
 				t.Fatalf("wrong delivery classification: %+v", group)
 			}
@@ -1075,6 +1088,120 @@ func TestHealthIncidentTimelineNodeTruncation(t *testing.T) {
 			}
 			check(true, 0)
 		})
+	}
+}
+
+func TestHealthIncidentTimelineImpactFacts(t *testing.T) {
+	db := openHealthIncidentTimelineTestDB(t)
+	migrateHealthIncidentTimelineTables(t, db)
+	now := time.Now().UTC().Truncate(time.Second)
+	expired := now.Add(-time.Hour)
+	keys := []model.SSHKey{
+		{Name: "disabled", Username: "root", PrivateKey: "secret-key", Fingerprint: "a", Disabled: true, ExpiresAt: &expired},
+		{Name: "expired", Username: "root", PrivateKey: "other-secret", Fingerprint: "b", ExpiresAt: &expired},
+	}
+	for i := range keys {
+		if err := db.Create(&keys[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodes := []model.Node{
+		{Name: "disabled-a", Host: "a", Username: "root", AuthType: "key", SSHKeyID: &keys[0].ID, BackupDir: "a", LastSeenAt: &now},
+		{Name: "disabled-b", Host: "b", Username: "root", AuthType: "key", SSHKeyID: &keys[0].ID, BackupDir: "b"},
+		{Name: "expired", Host: "c", Username: "root", AuthType: "key", SSHKeyID: &keys[1].ID, BackupDir: "c"},
+		{Name: "failed", Host: "d", Username: "root", AuthType: "password", BackupDir: "d", LastSeenAt: &now},
+		{Name: "stale", Host: "e", Username: "root", AuthType: "password", BackupDir: "e", Status: "offline"},
+		{Name: "password-bound", Host: "f", Username: "root", AuthType: "password", SSHKeyID: &keys[0].ID, BackupDir: "f"},
+		{Name: "archived", Host: "g", Username: "root", AuthType: "key", SSHKeyID: &keys[0].ID, BackupDir: "g", Archived: true},
+		{Name: "unowned", Host: "h", Username: "root", AuthType: "key", SSHKeyID: &keys[0].ID, BackupDir: "h"},
+	}
+	for i := range nodes {
+		if err := db.Create(&nodes[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+		if i != len(nodes)-1 {
+			if err := db.Create(&model.NodeOwner{UserID: 42, NodeID: nodes[i].ID}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, i := range []int{0, 3, 4} {
+		node := nodes[i]
+		if i == 0 {
+			node.SSHKey = &keys[0]
+		}
+		token := nodeprobe.IdentityToken(node, 1, now)
+		if i == 4 {
+			token = "stale-token"
+		}
+		if err := db.Create(&nodeprobe.State{NodeID: node.ID, AppliedSeq: 1, AdmittedSeq: 1, AppliedToken: token, AppliedStatus: "offline"}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := model.Task{Name: "current", NodeID: nodes[0].ID, ExecutorType: "command"}
+	archivedTask := model.Task{Name: "old", NodeID: nodes[0].ID, ExecutorType: "command", ArchivedAt: &now}
+	for _, item := range []*model.Task{&task, &archivedTask} {
+		if err := db.Create(item).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, data := callHealthIncidentTimeline(t, db, "operator", 42)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	if strings.Contains(resp.Body.String(), "secret-key") || strings.Contains(resp.Body.String(), "other-secret") {
+		t.Fatalf("secret exposed: %s", resp.Body.String())
+	}
+	if len(data.Impacts) != 3 {
+		t.Fatalf("impacts=%+v", data.Impacts)
+	}
+	disabled, expiredImpact, failed := data.Impacts[0], data.Impacts[1], data.Impacts[2]
+	if disabled.Code != "key_disabled" || disabled.KeyID != keys[0].ID || disabled.KeyName != keys[0].Name || len(disabled.Nodes) != 2 {
+		t.Fatalf("disabled impact=%+v", disabled)
+	}
+	if disabled.Nodes[0].ID != nodes[0].ID || len(disabled.Nodes[0].TaskIDs) != 1 || disabled.Nodes[0].TaskIDs[0] != task.ID || disabled.Nodes[0].TestedAt == nil || !disabled.Nodes[0].TestedAt.Equal(now) || disabled.Nodes[1].ID != nodes[1].ID || disabled.Nodes[1].TaskIDs == nil || disabled.Nodes[1].TestedAt != nil {
+		t.Fatalf("disabled nodes=%+v", disabled.Nodes)
+	}
+	if expiredImpact.Code != "key_expired" || expiredImpact.KeyID != keys[1].ID || len(expiredImpact.Nodes) != 1 || expiredImpact.Nodes[0].ID != nodes[2].ID {
+		t.Fatalf("expired impact=%+v", expiredImpact)
+	}
+	if failed.Code != "connection_failed" || failed.KeyID != 0 || len(failed.Nodes) != 1 || failed.Nodes[0].ID != nodes[3].ID || failed.Nodes[0].TestedAt == nil || !failed.Nodes[0].TestedAt.Equal(now) {
+		t.Fatalf("connection impact=%+v", failed)
+	}
+	resp, data = callHealthIncidentTimeline(t, db, "operator", 1000)
+	if resp.Code != http.StatusOK || data.Impacts == nil || len(data.Impacts) != 0 || !strings.Contains(resp.Body.String(), `"impacts":[]`) {
+		t.Fatalf("empty impacts: %s", resp.Body.String())
+	}
+}
+
+func TestHealthIncidentTimelineImpactTaskTruncationAndFailure(t *testing.T) {
+	db := openHealthIncidentTimelineTestDB(t)
+	migrateHealthIncidentTimelineTables(t, db)
+	key := model.SSHKey{Name: "disabled-cap", Username: "root", PrivateKey: "secret", Fingerprint: "cap", Disabled: true}
+	if err := db.Create(&key).Error; err != nil {
+		t.Fatal(err)
+	}
+	node := model.Node{Name: "cap", Host: "cap", Username: "root", AuthType: "key", SSHKeyID: &key.ID, BackupDir: "cap"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	tasks := make([]model.Task, maxHealthIncidentSourceRows+1)
+	for i := range tasks {
+		tasks[i] = model.Task{Name: fmt.Sprintf("cap-%d", i), NodeID: node.ID, ExecutorType: "command"}
+	}
+	if err := db.CreateInBatches(tasks, 50).Error; err != nil {
+		t.Fatal(err)
+	}
+	resp, data := callHealthIncidentTimeline(t, db, "admin", 1)
+	if resp.Code != http.StatusOK || data.Truncated || !data.ImpactLimit || len(data.Impacts) != 1 || len(data.Impacts[0].Nodes[0].TaskIDs) != maxHealthIncidentSourceRows {
+		t.Fatalf("truncated impacts status=%d data=%+v", resp.Code, data)
+	}
+	if err := db.Migrator().DropTable(&nodeprobe.State{}); err != nil {
+		t.Fatal(err)
+	}
+	resp, _ = callHealthIncidentTimeline(t, db, "admin", 1)
+	if resp.Code != http.StatusInternalServerError {
+		t.Fatalf("missing probe evidence returned status=%d body=%s", resp.Code, resp.Body.String())
 	}
 }
 

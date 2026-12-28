@@ -12,8 +12,10 @@ import (
 
 	"xirang/backend/internal/alerting"
 	"xirang/backend/internal/backuphealth"
+	"xirang/backend/internal/database"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/nodeprobe"
 	"xirang/backend/internal/util"
 
 	"github.com/gin-gonic/gin"
@@ -40,7 +42,23 @@ type healthIncidentTimelineResponse struct {
 	WindowHours int                           `json:"window_hours"`
 	Summary     healthIncidentTimelineSummary `json:"summary"`
 	Truncated   bool                          `json:"truncated,omitempty"`
+	ImpactLimit bool                          `json:"impacts_truncated,omitempty"`
 	Groups      []healthIncidentGroup         `json:"groups"`
+	Impacts     []healthIncidentImpact        `json:"impacts"`
+}
+
+type healthIncidentImpact struct {
+	Code    string                     `json:"code" enums:"key_disabled,key_expired,connection_failed"`
+	KeyID   uint                       `json:"key_id,omitempty"`
+	KeyName string                     `json:"key_name,omitempty"`
+	Nodes   []healthIncidentImpactNode `json:"nodes"`
+}
+
+type healthIncidentImpactNode struct {
+	ID       uint       `json:"id"`
+	Name     string     `json:"name"`
+	TaskIDs  []uint     `json:"task_ids"`
+	TestedAt *time.Time `json:"tested_at,omitempty"`
 }
 
 type healthIncidentTimelineSummary struct {
@@ -115,6 +133,8 @@ type healthIncidentGroup struct {
 	Resource      healthIncidentResource     `json:"resource"`
 	LastSeenAt    time.Time                  `json:"last_seen_at"`
 	EventCount    int                        `json:"event_count"`
+	Retrying      int                        `json:"retrying_deliveries,omitempty"`
+	Failed        int                        `json:"failed_deliveries,omitempty"`
 	LikelyCause   string                     `json:"likely_cause"`
 	CauseCode     healthIncidentCauseCode    `json:"cause_code,omitempty" enums:"alert_triggered,task_execution_failed,notification_delivery_issue,snapshot_churn_anomaly,snapshot_ransomware_pattern,anomaly_detected,verified_backup_missing,verified_backup_stale,policy_backup_failures,health_attention_required"`
 	CauseParams   *healthIncidentCauseParams `json:"cause_params,omitempty"`
@@ -130,7 +150,9 @@ type healthIncidentGroup struct {
 type healthIncidentAccumulator struct {
 	now       time.Time
 	groups    map[string]*healthIncidentGroup
+	impacts   []healthIncidentImpact
 	truncated bool
+	impactCap bool
 }
 
 type healthIncidentTaskInfo struct {
@@ -199,7 +221,7 @@ type healthIncidentPolicyRunRow struct {
 
 // Get godoc
 // @Summary      获取健康事件时间线
-// @Description  只读聚合近期告警、任务失败、异常事件、通知失败和备份健康降级；truncated 为 true 表示部分符合条件的输入因来源上限被排除，计数基于保留的数据
+// @Description  只读聚合近期告警、任务失败、异常事件、通知失败和备份健康降级；impacts 是当前密钥和连接测试事实及关联任务，不表示因果关系；truncated 和 impacts_truncated 分别标记事件与关联资源扫描超限，计数基于保留的数据
 // @Tags         overview
 // @Security     Bearer
 // @Produce      json
@@ -232,19 +254,19 @@ func (h *HealthIncidentTimelineHandler) Get(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	alerts = trimHealthIncidentSourceRows(acc, alerts)
+	alerts = trimHealthIncidentSourceRows(&acc.truncated, alerts)
 	failures, err := h.recentTaskFailures(db, since, ownedIDs, needOwnerFilter, middleware.CurrentUserID(c))
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	failures = trimHealthIncidentSourceRows(acc, failures)
+	failures = trimHealthIncidentSourceRows(&acc.truncated, failures)
 	deliveries, err := h.recentDeliveryFailures(db, since, ownedIDs, needOwnerFilter, middleware.CurrentUserID(c))
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	deliveries = trimHealthIncidentSourceRows(acc, deliveries)
+	deliveries = trimHealthIncidentSourceRows(&acc.truncated, deliveries)
 
 	taskIDs := map[uint]struct{}{}
 	policyNames := map[string]struct{}{}
@@ -378,6 +400,12 @@ func (h *HealthIncidentTimelineHandler) Get(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
+	if err := database.WithReadonlySnapshot(c.Request.Context(), db, func(tx *gorm.DB) error {
+		return h.addImpactFacts(tx, acc, middleware.CurrentUserID(c), needOwnerFilter)
+	}); err != nil {
+		respondInternalError(c, err)
+		return
+	}
 
 	respondOK(c, acc.response(windowHours))
 }
@@ -397,7 +425,7 @@ func parseHealthIncidentWindowHours(raw string) int {
 }
 
 func newHealthIncidentAccumulator(now time.Time) *healthIncidentAccumulator {
-	return &healthIncidentAccumulator{now: now, groups: map[string]*healthIncidentGroup{}}
+	return &healthIncidentAccumulator{now: now, groups: map[string]*healthIncidentGroup{}, impacts: []healthIncidentImpact{}}
 }
 
 func (a *healthIncidentAccumulator) addSignal(resource healthIncidentResource, signal healthIncidentSignal, cause healthIncidentCause, actions []healthIncidentAction) {
@@ -429,6 +457,14 @@ func (a *healthIncidentAccumulator) addSignal(resource healthIncidentResource, s
 	}
 
 	group.EventCount++
+	if signal.Type == "notification_failure" && cause.Params != nil {
+		switch cause.Params.Status {
+		case "retrying":
+			group.Retrying++
+		case "failed":
+			group.Failed++
+		}
+	}
 	if signal.OccurredAt.After(group.LastSeenAt) {
 		group.LastSeenAt = signal.OccurredAt
 	}
@@ -501,16 +537,130 @@ func (a *healthIncidentAccumulator) response(windowHours int) healthIncidentTime
 		WindowHours: windowHours,
 		Summary:     summary,
 		Truncated:   a.truncated,
+		ImpactLimit: a.impactCap,
 		Groups:      groups,
+		Impacts:     a.impacts,
 	}
 }
 
-func trimHealthIncidentSourceRows[T any](acc *healthIncidentAccumulator, rows []T) []T {
+func trimHealthIncidentSourceRows[T any](truncated *bool, rows []T) []T {
 	if len(rows) > maxHealthIncidentSourceRows {
-		acc.truncated = true
+		*truncated = true
 		return rows[:maxHealthIncidentSourceRows]
 	}
 	return rows
+}
+
+// addImpactFacts projects current node and key state independently of historical
+// incident signals. Probe status is trusted only through nodeprobe's identity fence.
+func (h *HealthIncidentTimelineHandler) addImpactFacts(db *gorm.DB, acc *healthIncidentAccumulator, userID uint, needOwnerFilter bool) error {
+	query := db.Model(&model.Node{}).
+		Select("id", "name", "auth_type", "ssh_key_id", "probe_generation", "last_seen_at").
+		Where("archived = ?", false)
+	if needOwnerFilter {
+		owned := db.Model(&model.NodeOwner{}).Select("node_id").Where("user_id = ?", userID)
+		query = query.Where("id IN (?)", owned)
+	}
+	var nodes []model.Node
+	if err := query.Order("id ASC").Limit(maxHealthIncidentSourceRows + 1).Find(&nodes).Error; err != nil {
+		return err
+	}
+	nodes = trimHealthIncidentSourceRows(&acc.impactCap, nodes)
+	if len(nodes) == 0 {
+		return nil
+	}
+
+	keyIDs := make([]uint, 0, len(nodes))
+	for _, node := range nodes {
+		if node.AuthType == "key" && node.SSHKeyID != nil {
+			keyIDs = append(keyIDs, *node.SSHKeyID)
+		}
+	}
+	if len(keyIDs) > 0 {
+		var keys []model.SSHKey
+		if err := db.Model(&model.SSHKey{}).Select("id", "name", "disabled", "expires_at", "probe_generation").Where("id IN ?", keyIDs).Find(&keys).Error; err != nil {
+			return err
+		}
+		byID := make(map[uint]*model.SSHKey, len(keys))
+		for i := range keys {
+			byID[keys[i].ID] = &keys[i]
+		}
+		for i := range nodes {
+			if nodes[i].AuthType == "key" && nodes[i].SSHKeyID != nil {
+				nodes[i].SSHKey = byID[*nodes[i].SSHKeyID]
+			}
+		}
+	}
+	if _, err := nodeprobe.LoadEvidence(db, nodes); err != nil {
+		return err
+	}
+
+	// Construct the impacted node set before looking up associated live tasks.
+	type impactCandidate struct {
+		node model.Node
+		code string
+	}
+	candidates := make([]impactCandidate, 0, len(nodes))
+	impactedIDs := make([]uint, 0, len(nodes))
+	for _, node := range nodes {
+		code := ""
+		if node.AuthType == "key" && node.SSHKey != nil {
+			if node.SSHKey.Disabled {
+				code = "key_disabled"
+			} else if node.SSHKey.ExpiresAt != nil && !node.SSHKey.ExpiresAt.After(acc.now) {
+				code = "key_expired"
+			}
+		}
+		if code == "" && node.ConnectionTest != nil && node.ConnectionTest.Current && node.ConnectionTest.Status == "offline" {
+			code = "connection_failed"
+		}
+		if code != "" {
+			candidates = append(candidates, impactCandidate{node: node, code: code})
+			impactedIDs = append(impactedIDs, node.ID)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	var tasks []struct {
+		ID     uint
+		NodeID uint
+	}
+	if err := db.Table("tasks").Select("id", "node_id").
+		Where("node_id IN ? AND archived_at IS NULL", impactedIDs).
+		Order("node_id ASC").Order("id ASC").Limit(maxHealthIncidentSourceRows + 1).Scan(&tasks).Error; err != nil {
+		return err
+	}
+	tasks = trimHealthIncidentSourceRows(&acc.impactCap, tasks)
+	tasksByNode := make(map[uint][]uint, len(impactedIDs))
+	for _, task := range tasks {
+		tasksByNode[task.NodeID] = append(tasksByNode[task.NodeID], task.ID)
+	}
+	keyImpact := make(map[uint]int)
+	for _, candidate := range candidates {
+		node := candidate.node
+		item := healthIncidentImpactNode{ID: node.ID, Name: node.Name, TaskIDs: tasksByNode[node.ID]}
+		if item.TaskIDs == nil {
+			item.TaskIDs = []uint{}
+		}
+		if node.ConnectionTest != nil && node.ConnectionTest.Current && node.ConnectionTest.Status == "offline" && node.LastSeenAt != nil {
+			testedAt := node.LastSeenAt.UTC()
+			item.TestedAt = &testedAt
+		}
+		if candidate.code == "connection_failed" {
+			acc.impacts = append(acc.impacts, healthIncidentImpact{Code: candidate.code, Nodes: []healthIncidentImpactNode{item}})
+			continue
+		}
+		index, ok := keyImpact[node.SSHKey.ID]
+		if !ok {
+			index = len(acc.impacts)
+			keyImpact[node.SSHKey.ID] = index
+			acc.impacts = append(acc.impacts, healthIncidentImpact{Code: candidate.code, KeyID: node.SSHKey.ID, KeyName: node.SSHKey.Name, Nodes: []healthIncidentImpactNode{}})
+		}
+		acc.impacts[index].Nodes = append(acc.impacts[index].Nodes, item)
+	}
+	return nil
 }
 
 func (h *HealthIncidentTimelineHandler) recentAlerts(db *gorm.DB, since time.Time, ownedIDs []uint, needOwnerFilter bool, userID uint) ([]model.Alert, error) {
@@ -631,7 +781,7 @@ func (h *HealthIncidentTimelineHandler) addAnomalySignals(db *gorm.DB, acc *heal
 	if err := query.Order("ae.fired_at DESC").Order("ae.id DESC").Limit(maxHealthIncidentSourceRows + 1).Scan(&rows).Error; err != nil {
 		return err
 	}
-	rows = trimHealthIncidentSourceRows(acc, rows)
+	rows = trimHealthIncidentSourceRows(&acc.truncated, rows)
 	for _, row := range rows {
 		resource := nodeHealthIncidentResource(row.NodeID, row.NodeName)
 		message := fmt.Sprintf("%s/%s 异常事件：观测 %.1f，基线 %.1f", row.Detector, row.Metric, row.ObservedValue, row.BaselineValue)
@@ -690,7 +840,7 @@ func (h *HealthIncidentTimelineHandler) addBackupStaleSignals(db *gorm.DB, acc *
 	if err := query.Order("id ASC").Limit(maxHealthIncidentSourceRows + 1).Find(&nodes).Error; err != nil {
 		return err
 	}
-	nodes = trimHealthIncidentSourceRows(acc, nodes)
+	nodes = trimHealthIncidentSourceRows(&acc.truncated, nodes)
 	nodeIDs := make([]uint, 0, len(nodes))
 	for _, node := range nodes {
 		nodeIDs = append(nodeIDs, node.ID)

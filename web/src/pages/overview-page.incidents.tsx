@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { useTasksContext } from "@/context/tasks-context.hooks";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ArrowRight, Loader2, ShieldAlert } from "lucide-react";
@@ -6,10 +8,12 @@ import { Button } from "@/components/ui/button";
 import { DataSurface, DataSurfaceContent, DataSurfaceHeader } from "@/components/ui/data-surface";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { formatTime } from "@/lib/date-utils";
+import { backupAssetsTasksHref } from "@/features/backup-assets/backup-assets-status-model";
 import type { HealthIncidentTimelineData } from "@/types/domain";
 import {
   healthIncidentActionLabel,
   healthIncidentCauseSummary,
+  positiveIncidentID,
   relativeIncidentTime,
   resolveHealthIncidentAction,
   resourceLabel,
@@ -34,11 +38,13 @@ export function OverviewHealthIncidents({
 }: OverviewHealthIncidentsProps) {
   const { t } = useTranslation();
 
+  const { tasks, tasksLoaded, tasksError, tasksLoading } = useTasksContext();
   const groups = timeline?.groups ?? [];
   const windowHours = timeline?.windowHours ?? 72;
   const summary = timeline?.summary ?? { total: 0, critical: 0, warning: 0, info: 0 };
   const isRefreshing = loading && timeline !== null;
-  const visibleGroups = groups.slice(0, INCIDENT_PREVIEW_LIMIT);
+  const [expanded, setExpanded] = useState(false);
+  const visibleGroups = expanded ? groups : groups.slice(0, INCIDENT_PREVIEW_LIMIT);
   const truncated = !error && timeline?.truncated === true;
 
   return (
@@ -73,7 +79,7 @@ export function OverviewHealthIncidents({
                 aria-live="polite"
               >
                 <Loader2 className="size-3 animate-spin" aria-hidden />
-                {t("overview.refreshing")}
+                {t("overview.impact.previous")}
               </span>
             ) : null}
           </span>
@@ -92,7 +98,7 @@ export function OverviewHealthIncidents({
           <div className="p-4">
             <InlineAlert tone="warning" title={t("overview.healthIncidentErrorTitle")}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span>{error}</span>
+                <span>{error} {t("overview.impact.timelineError")}</span>
                 <Button type="button" size="sm" variant="outline" onClick={onRetry} disabled={loading}>
                   {t("common.refresh")}
                 </Button>
@@ -112,10 +118,19 @@ export function OverviewHealthIncidents({
         ) : null}
 
         {!error && groups.length > 0 ? (
+          <>
+          <p className="px-4 pt-3 text-xs text-muted-foreground">{t("overview.impact.history")}</p>
           <div className="divide-y divide-border" role="list" aria-label={t("overview.healthIncidentListAriaLabel")}>
             {visibleGroups.map((group) => {
               const primaryAction = resolveHealthIncidentAction(group);
               const resourceTitle = resourceLabel(t, group);
+              const taskId = group.resource.type === "task" && tasksLoaded && !tasksLoading && !tasksError &&
+                group.nextActions.some((action) => action.code === "view_tasks" && action.href === "/app/tasks") &&
+                tasks.some((task) => task.id === group.resource.id) ? group.resource.id : undefined;
+              const alerts = new Set(group.nextActions.flatMap(({ code, href }) => {
+                const match = code === "view_alert" && href !== primaryAction.href && /^\/app\/notifications\?alert=alert-(\d+)$/.exec(href);
+                return match && positiveIncidentID(Number(match[1])) ? [Number(match[1])] : [];
+              }));
               return (
                 <div key={group.id} role="listitem" className="space-y-1.5 px-4 py-3">
                   <div className="flex items-center justify-between gap-2">
@@ -148,6 +163,21 @@ export function OverviewHealthIncidents({
                   <p className="text-xs leading-relaxed text-muted-foreground">
                     {healthIncidentCauseSummary(group, t)}
                   </p>
+                  {group.retryingDeliveries && <p className="text-xs">{t("overview.impact.retrying", { count: group.retryingDeliveries })}</p>}
+                  {group.failedDeliveries && <p className="text-xs">{t("overview.impact.failed", { count: group.failedDeliveries })}</p>}
+                  {(positiveIncidentID(taskId) || alerts.size > 0) && (
+                    <div className="flex flex-wrap gap-2 text-xs text-primary">
+                      {positiveIncidentID(taskId) && <Link className="hover:underline" to={backupAssetsTasksHref([taskId])}>{t("overview.impact.task", { id: taskId })}</Link>}
+                      {alerts.size > 0 && (
+                        <details open={alerts.size <= 2}>
+                          <summary className="cursor-pointer">{t("overview.impact.otherAlerts", { count: alerts.size })}</summary>
+                          <div className="mt-1 flex flex-wrap gap-2">
+                            {Array.from(alerts, (id) => <Link className="hover:underline" key={id} to={`/app/notifications?alert=alert-${id}`}>{t("overview.impact.alert", { id })}</Link>)}
+                          </div>
+                        </details>
+                      )}
+                    </div>
+                  )}
                   {group.likelyCause.trim() ? (
                     <details className="text-xs text-muted-foreground">
                       <summary className="cursor-pointer hover:text-foreground">
@@ -162,6 +192,12 @@ export function OverviewHealthIncidents({
               );
             })}
           </div>
+          {groups.length > INCIDENT_PREVIEW_LIMIT && (
+            <Button className="mx-3 mb-2" variant="ghost" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              {expanded ? t("overview.impact.collapse") : t("overview.impact.expand", { count: groups.length })}
+            </Button>
+          )}
+          </>
         ) : null}
       </DataSurfaceContent>
     </DataSurface>

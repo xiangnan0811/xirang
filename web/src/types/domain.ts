@@ -210,6 +210,8 @@ export interface HealthIncidentSignal {
 }
 
 export interface HealthIncidentGroup {
+  retryingDeliveries?: number;
+  failedDeliveries?: number;
   id: string;
   severity: HealthIncidentSeverity;
   resource: HealthIncidentResource;
@@ -223,7 +225,21 @@ export interface HealthIncidentGroup {
   signals: HealthIncidentSignal[];
 }
 
+export interface HealthImpactNode {
+  id: number;
+  name: string;
+  taskIds: number[];
+  testedAt?: string;
+}
+
+export type HealthImpact = { nodes: HealthImpactNode[] } & (
+  | { code: "connection_failed" }
+  | { code: "key_disabled" | "key_expired"; keyId: number; keyName: string }
+);
+
 export interface HealthIncidentTimelineData {
+  impacts?: HealthImpact[];
+  impactsTruncated?: true;
   generatedAt: string;
   windowHours: number;
   summary: HealthIncidentTimelineSummary;

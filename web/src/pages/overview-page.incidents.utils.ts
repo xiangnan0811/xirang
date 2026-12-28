@@ -145,6 +145,8 @@ export function normalizeIncidentTimeline(raw: HealthIncidentTimelineData): Heal
     generatedAt: typeof raw.generatedAt === "string" ? raw.generatedAt : "",
     windowHours,
     summary,
+    impacts: raw.impacts,
+    impactsTruncated: raw.impactsTruncated,
     groups,
     ...(raw.truncated === true ? { truncated: true as const } : {}),
   };

@@ -8371,7 +8371,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "只读聚合近期告警、任务失败、异常事件、通知失败和备份健康降级；truncated 为 true 表示部分符合条件的输入因来源上限被排除，计数基于保留的数据",
+                "description": "只读聚合近期告警、任务失败、异常事件、通知失败和备份健康降级；impacts 是当前密钥和连接测试事实及关联任务，不表示因果关系；truncated 和 impacts_truncated 分别标记事件与关联资源扫描超限，计数基于保留的数据",
                 "produces": [
                     "application/json"
                 ],
@@ -22329,6 +22329,9 @@ const docTemplate = `{
                 "event_count": {
                     "type": "integer"
                 },
+                "failed_deliveries": {
+                    "type": "integer"
+                },
                 "id": {
                     "type": "string"
                 },
@@ -22347,6 +22350,9 @@ const docTemplate = `{
                 "resource": {
                     "$ref": "#/definitions/internal_api_handlers.healthIncidentResource"
                 },
+                "retrying_deliveries": {
+                    "type": "integer"
+                },
                 "severity": {
                     "type": "string"
                 },
@@ -22361,6 +22367,51 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
+                }
+            }
+        },
+        "internal_api_handlers.healthIncidentImpact": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "enum": [
+                        "key_disabled",
+                        "key_expired",
+                        "connection_failed"
+                    ]
+                },
+                "key_id": {
+                    "type": "integer"
+                },
+                "key_name": {
+                    "type": "string"
+                },
+                "nodes": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_api_handlers.healthIncidentImpactNode"
+                    }
+                }
+            }
+        },
+        "internal_api_handlers.healthIncidentImpactNode": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "task_ids": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "tested_at": {
+                    "type": "string"
                 }
             }
         },
@@ -22436,6 +22487,15 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/internal_api_handlers.healthIncidentGroup"
                     }
+                },
+                "impacts": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_api_handlers.healthIncidentImpact"
+                    }
+                },
+                "impacts_truncated": {
+                    "type": "boolean"
                 },
                 "summary": {
                     "$ref": "#/definitions/internal_api_handlers.healthIncidentTimelineSummary"
