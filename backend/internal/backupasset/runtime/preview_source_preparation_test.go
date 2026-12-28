@@ -1178,7 +1178,7 @@ func newPreviewSourcePreparationFixture(t *testing.T, payloads ...[]byte) *previ
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(
 		&model.SystemSetting{}, &model.BackupAssetDeliveryGrant{}, &model.BackupAssetDeliveryRequest{},
-		&model.BackupAssetDeliveryUsage{}, &model.RecoveryPointLease{}, &model.User{}, &model.Node{}, &model.Task{},
+		&model.BackupAssetDeliveryUsage{}, &model.RecoveryPointLease{}, &model.User{}, &model.Node{}, &model.Task{}, &model.TaskRun{},
 		&model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{},
 		&model.DatabaseBackupArtifact{},
 		&model.RecoveryPointLifecycleAttempt{}, &model.CatalogGeneration{}, &model.CatalogEntry{}, &model.WrappedDomainKey{},
