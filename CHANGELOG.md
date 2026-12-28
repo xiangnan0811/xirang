@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.84.0](https://github.com/xiangnan0811/xirang/compare/v0.83.2...v0.84.0) (2026-12-28)
+
+
+### ✨ Features
+
+* **console:** 汇总健康风险，支持原处排障、备份续接和恢复结果核实 ([#858](https://github.com/xiangnan0811/xirang/issues/858)) ([d5e742e](https://github.com/xiangnan0811/xirang/commit/d5e742ed0732b137f5eec25adf1c6c124019daca))
+
 ## [0.83.2](https://github.com/xiangnan0811/xirang/compare/v0.83.1...v0.83.2) (2026-12-28)
 
 ### 旧 Rsync 任务的备份目录
