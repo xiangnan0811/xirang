@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.83.2](https://github.com/xiangnan0811/xirang/compare/v0.83.1...v0.83.2) (2026-12-28)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 让管理员安全关联受写入保护的旧 Rsync 备份目录 ([#856](https://github.com/xiangnan0811/xirang/issues/856)) ([f720ebf](https://github.com/xiangnan0811/xirang/commit/f720ebfd67338d6afeb12d89d4dc2a7656860f33))
+
 ## [0.83.1](https://github.com/xiangnan0811/xirang/compare/v0.83.0...v0.83.1) (2026-12-27)
 
 ### 备份正确性与运行可靠性
