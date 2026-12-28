@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { StrictMode, useEffect, useRef, useState } from "react";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -132,6 +132,7 @@ function renderPreview(
     ticket?: Partial<BackupContentTicket>;
     onRenew?: () => void;
     onDetach?: () => void;
+    onPrepareDownload?: (asset: BackupAsset) => void;
   } = {}
 ) {
   return render(
@@ -143,7 +144,7 @@ function renderPreview(
       onLoadExactPreview={vi.fn()}
       onRetry={vi.fn()}
       onRenew={options.onRenew ?? vi.fn()}
-      onPrepareDownload={vi.fn()}
+      onPrepareDownload={options.onPrepareDownload ?? vi.fn()}
       onDetach={options.onDetach ?? vi.fn()}
     />
   );
@@ -1177,6 +1178,27 @@ describe("AssetPreview", () => {
     const link = screen.getByRole("link", { name: /Download evidence.bin|下载 evidence.bin/ });
     expect(link).toHaveAttribute("href", contentUrl);
     expect(link).toHaveAttribute("download", "evidence.bin");
+    expect(screen.getByText(/has not started|尚未开始下载/)).toBeVisible();
+    link.addEventListener("click", (event) => event.preventDefault());
+    fireEvent.click(link);
+    expect(screen.getByText(/browser.s downloads|浏览器下载列表/)).toBeVisible();
+  });
+
+  it.each(["idleExpiresAt", "expiresAt"])("requires explicit renewal of a download at %s", (field) => {
+    vi.useFakeTimers();
+    try {
+      const onPrepareDownload = vi.fn();
+      const original = asset({ name: "evidence.bin" });
+      renderPreview("attachment", { asset: original, ticket: { [field]: new Date(Date.now() + 500).toISOString() }, onPrepareDownload });
+      expect(screen.getByRole("link")).toHaveAttribute("download", original.name);
+      act(() => vi.advanceTimersByTime(500));
+      expect(screen.queryByRole("link")).toBeNull();
+      expect(onPrepareDownload).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: /Prepare download|准备下载/ }));
+      expect(onPrepareDownload).toHaveBeenCalledWith(original);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("clears and reloads native media while detaching its ticket URL", () => {

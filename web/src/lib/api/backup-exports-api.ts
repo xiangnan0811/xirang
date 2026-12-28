@@ -14,7 +14,7 @@ import type {
   BackupExportResultKind,
 } from "@/types/domain";
 
-import { request, type RequestOptions } from "./core";
+import { ApiError, request, type RequestOptions } from "./core";
 import {
 	mapBackupAssetEntryId,
 	mapOpaqueBackupAssetId,
@@ -230,9 +230,14 @@ function stepUpProof(value: unknown): string {
 }
 
 function mapItem(value: unknown, itemCount: number): BackupExportItemStatus {
-  const raw = object(value, ["id", "ordinal", "state", "logical_bytes", "provider_bytes"], ["error_category"]);
+  const raw = object(value, ["id", "ordinal", "state", "logical_bytes", "provider_bytes"], ["error_category", "ref"]);
+  const rawRef = raw.ref === undefined || raw.ref === null ? null : object(raw.ref, ["recovery_point_id", "entry_id"]);
+  const recoveryPointId = rawRef === null ? null : mapOpaqueBackupAssetId(rawRef.recovery_point_id);
+  const entryId = rawRef === null ? null : mapBackupAssetEntryId(rawRef.entry_id);
+  if (rawRef !== null && (recoveryPointId === null || entryId === null)) throw new Error("invalid backup export response");
   const item = {
     id: id(raw.id),
+    ...(recoveryPointId !== null && entryId !== null ? { ref: { recoveryPointId, entryId } } : {}),
     ordinal: safeInteger(raw.ordinal),
     state: closed(raw.state, ITEM_STATES),
     logicalBytes: safeInteger(raw.logical_bytes),
@@ -523,8 +528,12 @@ export function createBackupExportsApi(requester: BackupExportRequester = defaul
       if (options.cursor !== undefined && !CURSOR.test(options.cursor)) throw new Error("invalid backup export request");
       const query = new URLSearchParams({ items_limit: String(limit) });
       if (options.cursor) query.set("items_cursor", options.cursor);
-      const raw = await requester(`/asset-exports/${exportJobId}?${query.toString()}`, {
-        method: "GET", token, signal: options.signal,
+      const path = `/asset-exports/${exportJobId}?${query.toString()}`;
+      const read = (url: string) => requester(url, { method: "GET", token, signal: options.signal });
+      // Older cores reject unknown query parameters. Keep the same job and cursor.
+      const raw = await read(`${path}&include_refs=true`).catch((error: unknown) => {
+        if (!(error instanceof ApiError) || error.status !== 400 || options.signal?.aborted) throw error;
+        return read(path);
       });
       const job = mapBackupExportJob(raw, limit);
       if (job.id !== exportJobId) throw new Error("invalid backup export response");

@@ -55,6 +55,8 @@ import {
   type BackupAssetsRestorationRegistry,
 } from "./backup-assets-state";
 
+const LazyControlledReplacement = lazy(() => import("./controlled-replacement"));
+
 const LazyExportJobPanel = lazy(() =>
   import("./export-job-panel").then((module) => ({
     default: module.ExportJobPanel,
@@ -83,6 +85,7 @@ type BackupAssetsProcessingRuntime = Pick<
 export interface BackupAssetsWorkspaceProps {
   controller: BackupAssetsController;
   preferences?: BackupAssetsPreferencesV1;
+  retiredPlanId?: string;
   processingRuntime?: BackupAssetsProcessingRuntime;
   onRoutePatch: (patch: Partial<BackupAssetsRouteState>, options?: { replace?: boolean }) => void;
   onReturnOverview: () => void;
@@ -91,6 +94,7 @@ export interface BackupAssetsWorkspaceProps {
 type BackupAssetsViewport = "desktop" | "intermediate" | "mobile";
 
 type ExportReviewSnapshot = {
+  key: string;
   selection: Array<{ ref: AssetRef; logicalBytes: number }>;
 };
 
@@ -113,6 +117,7 @@ let guidedDispatchSerial = 0;
 
 export function BackupAssetsWorkspace({
   controller,
+  retiredPlanId,
   processingRuntime,
   onRoutePatch,
   onReturnOverview,
@@ -122,7 +127,7 @@ export function BackupAssetsWorkspace({
   const online = useBackupAssetsOnline();
   const [overlaySection, setOverlaySection] = useState<BackupAssetsOverlaySection | null>(null);
   const [exportReviewSnapshot, setExportReviewSnapshot] = useState<ExportReviewSnapshot | null>(null);
-
+  const [exportReceipts] = useState(() => new Map<string, Promise<string | null>>());
   const [guidedSelection, setGuidedSelection] = useState<{ entryIds?: readonly string[] } | null>(null);
   const [sequentialLayout, setSequentialLayout] = useState(false);
   const overlayTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -201,7 +206,7 @@ export function BackupAssetsWorkspace({
     const rowsByRef = new Map(controller.state.result.rows.map((row) => [assetRefKey(row.ref), row]));
     return [...controller.state.selection.values()].flatMap((ref) => {
       const row = rowsByRef.get(assetRefKey(ref));
-      return row ? [{ ref: { ...row.ref }, logicalBytes: row.asset.size }] : [];
+      return row ? [{ ref: { ...row.ref }, logicalBytes: row.asset.size, name: row.asset.name }] : [];
     });
   }, [controller.state.result.rows, controller.state.selection]);
   const canExport = Boolean(
@@ -514,7 +519,7 @@ export function BackupAssetsWorkspace({
         canManageFavorite={canManageFavorite}
         favoriteState={favoriteMembershipComplete ? selectedFavorite?.state ?? null : undefined}
         favoritePending={favoritePending}
-        canRecover={canRecoverRefs([selectedAsset.ref])}
+        canRecover={!retiredPlanId && canRecoverRefs([selectedAsset.ref])}
         focusTitle={sequentialLayout}
         onToggleFavorite={() => controller.actions.toggleFavorite(selectedAsset.ref, selectedAsset.name)}
         onRecover={() => openRecovery([selectedAsset.ref])}
@@ -567,11 +572,21 @@ export function BackupAssetsWorkspace({
         hasPrevious={selectedRowIndex > 0}
         hasNext={selectedRowIndex >= 0 && selectedRowIndex < controller.state.result.rows.length - 1}
         onClose={closeInspector}
-        token={processingRuntime?.token ?? null}
-        onOpenVersion={(ref) =>
+        token={processingRuntime && !processingRuntime.authTransitioning &&
+          (processingRuntime.role === "admin" || processingRuntime.role === "operator") ? processingRuntime.token : null}
+        versionOwnerKey={JSON.stringify([processingRuntime?.role, processingRuntime?.authTransitioning, controller.state.route])}
+        onOpenVersion={(version) =>
           onRoutePatch({
-            recoveryPointId: ref.recoveryPointId,
-            entryId: ref.entryId,
+            view: "browse",
+            scope: "current",
+            savedSearchId: undefined,
+            nodeId: undefined,
+            backupSetId: undefined,
+            repositoryId: undefined,
+            taskId: undefined,
+            recoveryPointId: version.ref.recoveryPointId,
+            parentEntryId: version.parentRef?.entryId,
+            entryId: version.ref.entryId,
             inspectorTab: "versions",
           })
         }
@@ -631,14 +646,15 @@ export function BackupAssetsWorkspace({
           onToggleSelection={controller.actions.toggleSelection}
           onClearSelection={controller.actions.clearSelection}
           canExport={canExport}
-          canRecover={canRecoverSelection}
+          canRecover={!retiredPlanId && canRecoverSelection}
           onExport={() => {
             const selection = exportSelection.map((item) => ({
               ref: { recoveryPointId: item.ref.recoveryPointId, entryId: item.ref.entryId },
               logicalBytes: Number.isSafeInteger(item.logicalBytes) && item.logicalBytes >= 0 ? item.logicalBytes : 0,
             }));
             exportTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-            setExportReviewSnapshot({ selection });
+            const key = `${getAuthSessionGeneration()}:${selection.map((item) => assetRefKey(item.ref)).sort().join(",")}`;
+            setExportReviewSnapshot({ key, selection });
           }}
           onRecover={() => openRecovery([...controller.state.selection.values()])}
           onOpen={(row, position) => {
@@ -696,7 +712,7 @@ export function BackupAssetsWorkspace({
     <>
       {point && selectedRepository ? (
         <section aria-label={t("backupAssets.pointFacts.details")} className="flex flex-wrap items-center gap-x-3 border-b border-border px-3 py-1.5 text-sm">
-          <div className="min-w-0 flex-1 basis-80">
+          <div className="min-w-0 w-80 flex-auto">
             <span className="font-medium">{rsync ? "Rsync" : selectedRepository.providerKind} · {t(point.semantics === "mutable_head" ? "backupAssets.pointFacts.current" : "backupAssets.pointFacts.history")}</span>
             {point.semantics === "xirang_manifest" ? (
               <> · {t("backupAssets.pointFacts.size", { count: point.entryCount, size: formatBytes(point.logicalBytes) })}</>
@@ -722,7 +738,13 @@ export function BackupAssetsWorkspace({
             </details>
           </div>
           <div className="flex flex-wrap items-center gap-1">
-            {canRecoverPoint ? <Button
+            {retiredPlanId && canRecoverPoint && recoveryGenerationId ? (
+              <Suspense fallback={<LoadingState title={t("backupAssets.recovery.replan.review")} rows={1} />}>
+                <LazyControlledReplacement key={`${retiredPlanId}:${point.id}:${recoveryGenerationId}`}
+                  planId={retiredPlanId} pointId={point.id} repositoryId={selectedRepository.id}
+                  generationId={recoveryGenerationId} selection={controller.state.selection} />
+              </Suspense>
+            ) : canRecoverPoint ? <Button
               type="button"
               className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left sm:min-h-9"
               onClick={(event) => openGuided({}, event.currentTarget)}
@@ -959,14 +981,20 @@ export function BackupAssetsWorkspace({
             <Suspense fallback={<LoadingState title={t("backupAssets.export.title")} rows={5} />}>
               <LazyExportJobPanel
                 open={exportDialogOpen}
-                selection={exportReviewSnapshot?.selection ?? []}
+                selection={exportReviewSnapshot?.selection ?? exportSelection}
+                currentSelection={exportSelection}
+                receiptKey={exportReviewSnapshot?.key}
+                receipts={exportReceipts}
                 exportJobId={controller.state.route.exportJobId}
                 runtime={processingRuntime}
                 onRouteChange={(exportJobId, options) => {
                   setExportReviewSnapshot(null);
                   onRoutePatch({ exportJobId: exportJobId ?? undefined }, options);
                 }}
-                onDismiss={() => setExportReviewSnapshot(null)}
+                onDismiss={() => {
+                  setExportReviewSnapshot(null);
+                  if (controller.state.route.exportJobId) onRoutePatch({ exportJobId: undefined }, { replace: true });
+                }}
               />
             </Suspense>
           </DialogContent>

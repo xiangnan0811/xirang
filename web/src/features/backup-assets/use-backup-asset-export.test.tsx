@@ -479,6 +479,7 @@ describe("useBackupAssetExport", () => {
     });
     expect(api.issueDownloadTicket).toHaveBeenCalledWith("token", jobId, "fresh-proof", expect.any(AbortSignal));
     expect(result.current.state.ticket).toBeNull();
+    expect(result.current.state.announcement).toBe("download_handoff");
   });
 
   it("replace-clears the job route when ticket issuance cannot find the artifact", async () => {
@@ -539,734 +540,106 @@ describe("useBackupAssetExport", () => {
     expect(clickedAnchor.download).toBe(`xirang-export-${jobId.slice(0, 16)}${suffix}`);
   });
 
-  it("retries a transient create with the same idempotency key", async () => {
+  it.each([
+    ["network failure", () => new TypeError("network unavailable")],
+    ["server failure", () => new ApiError(503, "unavailable", undefined, 1)],
+    ["aborted response", () => new DOMException("aborted", "AbortError")],
+  ])("keeps the original selection and reports an unknown outcome after %s without replay", async (_description, failure) => {
     vi.useFakeTimers();
     const api: BackupAssetExportApi = {
-      create: vi.fn()
-        .mockRejectedValueOnce(new ApiError(503, "unavailable", undefined, 1))
-        .mockResolvedValueOnce({ job: job(), replay: true }),
-      status: vi.fn(),
-      cancel: vi.fn(),
-      issueDownloadTicket: vi.fn(),
+      create: vi.fn().mockRejectedValue(failure()),
+      status: vi.fn(), cancel: vi.fn(), issueDownloadTicket: vi.fn(),
     };
     const onRouteChange = vi.fn();
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockResolvedValueOnce("retry-create-proof");
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api, onRouteChange),
-      ensureStepUpProof,
-    }));
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-    await act(async () => result.current.create(zipCreateOptions));
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_000);
-    });
+    const ensureStepUpProof = vi.fn().mockResolvedValue("fresh-proof");
+    const { result } = renderHook(() => useBackupAssetExport({ ...baseOptions(api, onRouteChange), ensureStepUpProof }));
+    const selection = [{ ...ref }];
+    act(() => result.current.open(selection, { count: 1, logicalBytes: 77 }));
+    selection[0].entryId = "9".repeat(64);
 
-    expect(api.create).toHaveBeenCalledTimes(2);
-    expect(ensureStepUpProof).toHaveBeenNthCalledWith(1, STEP_UP_ACTIONS.assetExportCreate, {
-      persist: false,
-      reuseCached: false,
-    });
-    expect(ensureStepUpProof).toHaveBeenNthCalledWith(2, STEP_UP_ACTIONS.assetExportCreate, {
-      persist: false,
-      reuseCached: false,
-    });
-    expect(vi.mocked(api.create).mock.calls[0]?.[2]).toBe("initial-create-proof");
-    expect(vi.mocked(api.create).mock.calls[1]?.[2]).toBe("retry-create-proof");
-    expect(vi.mocked(api.create).mock.calls[1]?.[1]).toBe(vi.mocked(api.create).mock.calls[0]?.[1]);
-    expect(vi.mocked(api.create).mock.calls[1]?.[1]?.idempotencyKey).toBe(
-      vi.mocked(api.create).mock.calls[0]?.[1]?.idempotencyKey,
-    );
-    const initialSignal = vi.mocked(api.create).mock.calls[0]?.[3];
-    const retrySignal = vi.mocked(api.create).mock.calls[1]?.[3];
-    expect(initialSignal).toBeInstanceOf(AbortSignal);
-    expect(retrySignal).toBe(initialSignal);
-    expect(initialSignal?.aborted).toBe(false);
-    expect(retrySignal?.aborted).toBe(false);
-    expect(onRouteChange).toHaveBeenCalledWith(jobId, { replace: false });
+    await act(async () => result.current.create(zipCreateOptions));
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    await act(async () => result.current.cancel());
+
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
+    expect(api.cancel).not.toHaveBeenCalled();
+    expect(onRouteChange).not.toHaveBeenCalled();
+    expect(result.current.state).toMatchObject({ phase: "error", error: "outcome_unknown", selection: [ref], job: null });
+    expect(vi.mocked(api.create).mock.calls[0]?.[1].selection).toEqual({ schemaVersion: 1, kind: "explicit", refs: [ref] });
   });
 
-  it.each([
-    ["a network failure", () => new TypeError("network unavailable")],
-    ["an ambiguous 500 response", () => new ApiError(500, "export create outcome unavailable")],
-  ])("automatically replays a live create with the same idempotency key after %s", async (_description, failure) => {
+  it("reports an unknown outcome when authentication changes after submission", async () => {
+    const pending = deferred<Awaited<ReturnType<BackupAssetExportApi["create"]>>>();
     const api: BackupAssetExportApi = {
-      create: vi.fn()
-        .mockRejectedValueOnce(failure())
-        .mockResolvedValueOnce({ job: job(), replay: true }),
-      status: vi.fn(),
-      cancel: vi.fn(),
-      issueDownloadTicket: vi.fn(),
+      create: vi.fn().mockReturnValue(pending.promise),
+      status: vi.fn(), cancel: vi.fn(), issueDownloadTicket: vi.fn(),
     };
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockResolvedValueOnce("replay-create-proof");
     const onRouteChange = vi.fn();
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api, onRouteChange),
-      ensureStepUpProof,
-    }));
+    const { result } = renderHook(() => useBackupAssetExport(baseOptions(api, onRouteChange)));
     act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-
-    await act(async () => result.current.create(zipCreateOptions));
-
-    expect(api.create).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(api.create).mock.calls[1]?.[1]).toBe(vi.mocked(api.create).mock.calls[0]?.[1]);
-    expect(vi.mocked(api.create).mock.calls[1]?.[1]?.idempotencyKey).toBe(
-      vi.mocked(api.create).mock.calls[0]?.[1]?.idempotencyKey,
-    );
-    expect(vi.mocked(api.create).mock.calls[1]?.[2]).toBe("replay-create-proof");
-    expect(result.current.state).toMatchObject({ phase: "active", error: null, job: { id: jobId } });
-    expect(onRouteChange).toHaveBeenCalledWith(jobId, { replace: false });
+    let creating: Promise<void> | undefined;
+    act(() => { creating = result.current.create(zipCreateOptions); });
+    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
+    bumpAuthSessionGeneration();
+    await act(async () => { pending.resolve({ job: job(), replay: false }); await creating; });
+    expect(result.current.state).toMatchObject({ phase: "error", error: "outcome_unknown", selection: [ref], job: null });
+    expect(onRouteChange).not.toHaveBeenCalled();
+    expect(api.cancel).not.toHaveBeenCalled();
   });
 
-  it("replays the original frozen export intent after ambiguous retries are exhausted", async () => {
-    const changedRef: AssetRef = { recoveryPointId: "6".repeat(32), entryId: "7".repeat(64) };
-    let attempts = 0;
+  it("does not repeat a rejected create on a timer", async () => {
+    vi.useFakeTimers();
     const api: BackupAssetExportApi = {
-      create: vi.fn(() => {
-        attempts += 1;
-        return attempts <= 4
-          ? Promise.reject(new ApiError(500, "export create outcome unavailable"))
-          : Promise.resolve({ job: job(), replay: true });
-      }),
-      status: vi.fn(),
-      cancel: vi.fn(),
-      issueDownloadTicket: vi.fn(),
+      create: vi.fn().mockRejectedValue(new ApiError(429, "rate limited", undefined, 1)),
+      status: vi.fn(), cancel: vi.fn(), issueDownloadTicket: vi.fn(),
     };
     const { result } = renderHook(() => useBackupAssetExport(baseOptions(api)));
-
     act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
     await act(async () => result.current.create(zipCreateOptions));
-
-    expect(api.create).toHaveBeenCalledTimes(4);
-    expect(result.current.state.error).toBe("unavailable");
-    const frozenInput = vi.mocked(api.create).mock.calls[0]?.[1];
-
-    act(() => result.current.open([changedRef], { count: 1, logicalBytes: 1 }));
-    await act(async () => result.current.create({ archiveFormat: "tar", archiveProfile: "tar_gzip_v1" }));
-
-    expect(api.create).toHaveBeenCalledTimes(5);
-    for (const [, input] of vi.mocked(api.create).mock.calls) {
-      expect(input).toBe(frozenInput);
-    }
-    expect(frozenInput).toMatchObject({
-      selection: { schemaVersion: 1, kind: "explicit", refs: [ref] },
-      archiveFormat: "zip",
-      archiveProfile: "zip_deflate_v1",
-    });
-    expect(result.current.state.job?.id).toBe(jobId);
-  });
-
-  it("uses a new intent when the first create proof fails before transport", async () => {
-    const changedRef: AssetRef = { recoveryPointId: "6".repeat(32), entryId: "7".repeat(64) };
-    const randomUUID = vi.spyOn(crypto, "randomUUID")
-      .mockReturnValueOnce("00000000-0000-4000-8000-000000000001")
-      .mockReturnValueOnce("00000000-0000-4000-8000-000000000002");
-    const api: BackupAssetExportApi = {
-      create: vi.fn().mockResolvedValue({ job: job(), replay: false }),
-      status: vi.fn(),
-      cancel: vi.fn(),
-      issueDownloadTicket: vi.fn(),
-    };
-    const ensureStepUpProof = vi.fn()
-      .mockRejectedValueOnce(new ApiError(403, "create proof rejected"))
-      .mockResolvedValueOnce("later-create-proof");
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api),
-      ensureStepUpProof,
-    }));
-
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-    await act(async () => result.current.create(zipCreateOptions));
-    expect(api.create).not.toHaveBeenCalled();
-
-    act(() => result.current.open([changedRef], { count: 1, logicalBytes: 1 }));
-    await act(async () => result.current.create({ archiveFormat: "tar", archiveProfile: "tar_gzip_v1" }));
-
-    expect(randomUUID).toHaveBeenCalledTimes(2);
-    expect(api.create).toHaveBeenCalledWith(
-      "token",
-      expect.objectContaining({
-        selection: { schemaVersion: 1, kind: "explicit", refs: [changedRef] },
-        archiveFormat: "tar",
-        archiveProfile: "tar_gzip_v1",
-        idempotencyKey: "export-00000000-0000-4000-8000-000000000002",
-      }),
-      "later-create-proof",
-      expect.any(AbortSignal),
-    );
-  });
-
-  it("uses a new intent when a definitive 429 retry loses its fresh proof", async () => {
-    vi.useFakeTimers();
-    const changedRef: AssetRef = { recoveryPointId: "6".repeat(32), entryId: "7".repeat(64) };
-    const randomUUID = vi.spyOn(crypto, "randomUUID")
-      .mockReturnValueOnce("00000000-0000-4000-8000-000000000003")
-      .mockReturnValueOnce("00000000-0000-4000-8000-000000000004");
-    const api: BackupAssetExportApi = {
-      create: vi.fn()
-        .mockRejectedValueOnce(new ApiError(429, "rate limited", undefined, 1))
-        .mockResolvedValueOnce({ job: job(), replay: false }),
-      status: vi.fn(),
-      cancel: vi.fn(),
-      issueDownloadTicket: vi.fn(),
-    };
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockRejectedValueOnce(new ApiError(403, "retry create proof rejected"))
-      .mockResolvedValueOnce("later-create-proof");
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api),
-      ensureStepUpProof,
-    }));
-
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-    await act(async () => result.current.create(zipCreateOptions));
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(api.create).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_000);
-    });
-    expect(api.create).toHaveBeenCalledTimes(1);
-
-    act(() => result.current.open([changedRef], { count: 1, logicalBytes: 1 }));
-    await act(async () => result.current.create({ archiveFormat: "tar", archiveProfile: "tar_gzip_v1" }));
-
-    expect(randomUUID).toHaveBeenCalledTimes(2);
-    expect(api.create).toHaveBeenCalledWith(
-      "token",
-      expect.objectContaining({
-        selection: { schemaVersion: 1, kind: "explicit", refs: [changedRef] },
-        archiveFormat: "tar",
-        archiveProfile: "tar_gzip_v1",
-        idempotencyKey: "export-00000000-0000-4000-8000-000000000004",
-      }),
-      "later-create-proof",
-      expect.any(AbortSignal),
-    );
+    expect(result.current.state).toMatchObject({ phase: "error", error: "unavailable" });
   });
 
-  it("does not reconcile a dismissed definitive 429 create backoff", async () => {
-    vi.useFakeTimers();
+  it.each([
+    ["dismiss", "resolve"], ["dismiss", "reject"], ["unmount", "resolve"], ["unmount", "reject"],
+  ] as const)("does not create or cancel after %s when the pending request will %s", async (action, outcome) => {
+    const pending = deferred<Awaited<ReturnType<BackupAssetExportApi["create"]>>>();
     const api: BackupAssetExportApi = {
-      create: vi.fn()
-        .mockRejectedValueOnce(new ApiError(429, "rate limited", undefined, 1))
-        .mockResolvedValueOnce({ job: job(), replay: false }),
-      status: vi.fn(),
-      cancel: vi.fn().mockResolvedValue(job({ executionState: "cancel_requested" })),
-      issueDownloadTicket: vi.fn(),
+      create: vi.fn().mockReturnValue(pending.promise),
+      status: vi.fn(), cancel: vi.fn(), issueDownloadTicket: vi.fn(),
     };
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockResolvedValueOnce("must-not-be-requested");
     const onRouteChange = vi.fn();
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api, onRouteChange),
-      ensureStepUpProof,
-    }));
-
+    const ensureStepUpProof = vi.fn().mockResolvedValue("fresh-proof");
+    const { result, unmount } = renderHook(() => useBackupAssetExport({ ...baseOptions(api, onRouteChange), ensureStepUpProof }));
     act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-    await act(async () => result.current.create(zipCreateOptions));
-    expect(api.create).toHaveBeenCalledTimes(1);
-
-    act(() => result.current.dismiss());
+    let creating: Promise<void> | undefined;
+    act(() => { creating = result.current.create(zipCreateOptions); });
+    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
+    const signal = vi.mocked(api.create).mock.calls[0]?.[3];
+    if (action === "dismiss") act(() => result.current.dismiss());
+    else unmount();
+    expect(signal?.aborted).toBe(true);
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_000);
+      if (outcome === "resolve") pending.resolve({ job: job(), replay: false });
+      else pending.reject(new TypeError("network unavailable"));
+      await creating;
     });
-
+    expect(api.create).toHaveBeenCalledTimes(1);
     expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
-    expect(api.create).toHaveBeenCalledTimes(1);
     expect(api.cancel).not.toHaveBeenCalled();
-    expect(result.current.state).toMatchObject({ phase: "closed", job: null });
-    expect(onRouteChange).toHaveBeenCalledWith(null, { replace: true });
+    expect(onRouteChange).not.toHaveBeenCalledWith(jobId, { replace: false });
+    if (action === "dismiss") expect(result.current.state.phase).toBe("closed");
   });
 
-  it("reconciles a dismissed ambiguous 503 create backoff with its frozen intent", async () => {
-    vi.useFakeTimers();
-    const api: BackupAssetExportApi = {
-      create: vi.fn()
-        .mockRejectedValueOnce(new ApiError(503, "export create outcome unavailable", undefined, 1))
-        .mockResolvedValueOnce({ job: job(), replay: true }),
-      status: vi.fn(),
-      cancel: vi.fn().mockResolvedValue(job({ executionState: "cancel_requested" })),
-      issueDownloadTicket: vi.fn(),
-    };
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockResolvedValueOnce("reconciliation-create-proof");
-    const onRouteChange = vi.fn();
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api, onRouteChange),
-      ensureStepUpProof,
-    }));
-
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-    await act(async () => result.current.create(zipCreateOptions));
-    const frozenInput = vi.mocked(api.create).mock.calls[0]?.[1];
-    expect(api.create).toHaveBeenCalledTimes(1);
-
-    act(() => result.current.dismiss());
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_000);
-    });
-
-    expect(ensureStepUpProof).toHaveBeenCalledTimes(2);
-    expect(api.create).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(api.create).mock.calls[1]?.[1]).toBe(frozenInput);
-    expect(vi.mocked(api.create).mock.calls[1]?.[1]?.idempotencyKey).toBe(frozenInput?.idempotencyKey);
-    expect(api.cancel).toHaveBeenCalledWith("token", jobId, expect.any(AbortSignal));
-    expect(result.current.state).toMatchObject({ phase: "closed", job: null });
-    expect(onRouteChange).toHaveBeenCalledWith(null, { replace: true });
-  });
-
-  it.each([
-    ["reconciles a 503 followed by a retry 429", true],
-    ["does not reconcile a plain 429", false],
-  ] as const)("%s create backoff after dismissal", async (_description, startedAmbiguous) => {
-    vi.useFakeTimers();
-    const api: BackupAssetExportApi = {
-      create: vi.fn()
-        .mockRejectedValueOnce(startedAmbiguous
-          ? new ApiError(503, "export create outcome unavailable", undefined, 1)
-          : new ApiError(429, "rate limited", undefined, 1))
-        .mockRejectedValueOnce(new ApiError(429, "rate limited", undefined, 1))
-        .mockResolvedValueOnce({ job: job(), replay: true }),
-      status: vi.fn(),
-      cancel: vi.fn().mockResolvedValue(job({ executionState: "cancel_requested" })),
-      issueDownloadTicket: vi.fn(),
-    };
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockResolvedValueOnce("retry-create-proof")
-      .mockResolvedValueOnce("reconciliation-create-proof");
-    const onRouteChange = vi.fn();
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api, onRouteChange),
-      ensureStepUpProof,
-    }));
-
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-    await act(async () => result.current.create(zipCreateOptions));
-    const frozenInput = vi.mocked(api.create).mock.calls[0]?.[1];
-
-    if (startedAmbiguous) {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1_000);
-      });
-      expect(api.create).toHaveBeenCalledTimes(2);
-      expect(vi.mocked(api.create).mock.calls[1]?.[1]).toBe(frozenInput);
-    } else {
-      expect(api.create).toHaveBeenCalledTimes(1);
-    }
-
-    act(() => result.current.dismiss());
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_000);
-    });
-
-    if (startedAmbiguous) {
-      expect(ensureStepUpProof).toHaveBeenCalledTimes(3);
-      expect(api.create).toHaveBeenCalledTimes(3);
-      expect(vi.mocked(api.create).mock.calls[2]?.[1]).toBe(frozenInput);
-      expect(vi.mocked(api.create).mock.calls[2]?.[1]?.idempotencyKey).toBe(frozenInput?.idempotencyKey);
-      expect(api.cancel).toHaveBeenCalledWith("token", jobId, expect.any(AbortSignal));
-    } else {
-      expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
-      expect(api.create).toHaveBeenCalledTimes(1);
-      expect(api.cancel).not.toHaveBeenCalled();
-    }
-    expect(result.current.state).toMatchObject({ phase: "closed", job: null });
-    expect(onRouteChange).toHaveBeenCalledWith(null, { replace: true });
-  });
-
-  it.each([
-    ["a definitive 429", "resolves", false],
-    ["a definitive 429", "rejects", false],
-    ["an ambiguous 503", "resolves", true],
-    ["an ambiguous 503", "rejects", true],
-  ] as const)(
-    "preserves %s cancellation provenance when its timer-fired retry proof %s",
-    async (_description, proofOutcome, ambiguous) => {
-      vi.useFakeTimers();
-      const retryProof = deferred<string>();
-      const api: BackupAssetExportApi = {
-        create: vi.fn()
-          .mockRejectedValueOnce(ambiguous
-            ? new ApiError(503, "export create outcome unavailable", undefined, 1)
-            : new ApiError(429, "rate limited", undefined, 1))
-          .mockResolvedValueOnce({ job: job(), replay: true }),
-        status: vi.fn(),
-        cancel: vi.fn().mockResolvedValue(job({ executionState: "cancel_requested" })),
-        issueDownloadTicket: vi.fn(),
-      };
-      const ensureStepUpProof = vi.fn()
-        .mockResolvedValueOnce("initial-create-proof")
-        .mockReturnValueOnce(retryProof.promise)
-        .mockResolvedValueOnce("reconciliation-create-proof");
-      const onRouteChange = vi.fn();
-      const { result } = renderHook(() => useBackupAssetExport({
-        ...baseOptions(api, onRouteChange),
-        ensureStepUpProof,
-      }));
-
-      act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-      await act(async () => result.current.create(zipCreateOptions));
-      const frozenInput = vi.mocked(api.create).mock.calls[0]?.[1];
-      expect(api.create).toHaveBeenCalledTimes(1);
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1_000);
-      });
-      expect(ensureStepUpProof).toHaveBeenCalledTimes(2);
-
-      act(() => result.current.dismiss());
-      await act(async () => {
-        if (proofOutcome === "resolves") retryProof.resolve("retry-create-proof");
-        else retryProof.reject(new ApiError(403, "retry create proof rejected"));
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-
-      if (ambiguous) {
-        expect(ensureStepUpProof).toHaveBeenCalledTimes(3);
-        expect(api.create).toHaveBeenCalledTimes(2);
-        expect(vi.mocked(api.create).mock.calls[1]?.[1]).toBe(frozenInput);
-        expect(vi.mocked(api.create).mock.calls[1]?.[1]?.idempotencyKey).toBe(frozenInput?.idempotencyKey);
-        expect(api.cancel).toHaveBeenCalledWith("token", jobId, expect.any(AbortSignal));
-      } else {
-        expect(ensureStepUpProof).toHaveBeenCalledTimes(2);
-        expect(api.create).toHaveBeenCalledTimes(1);
-        expect(api.cancel).not.toHaveBeenCalled();
-      }
-      expect(result.current.state).toMatchObject({ phase: "closed", job: null });
-      expect(onRouteChange).toHaveBeenCalledWith(null, { replace: true });
-    },
-  );
-
-  it("keeps the frozen intent after an ambiguous create is followed by a proof failure", async () => {
-    const changedRef: AssetRef = { recoveryPointId: "6".repeat(32), entryId: "7".repeat(64) };
-    let createCalls = 0;
-    const api: BackupAssetExportApi = {
-      create: vi.fn(() => {
-        createCalls += 1;
-        return createCalls === 1
-          ? Promise.reject(new ApiError(500, "export create outcome unavailable"))
-          : Promise.resolve({ job: job(), replay: true });
-      }),
-      status: vi.fn(),
-      cancel: vi.fn(),
-      issueDownloadTicket: vi.fn(),
-    };
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockRejectedValueOnce(new ApiError(403, "create proof rejected"))
-      .mockResolvedValueOnce("later-create-proof");
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api),
-      ensureStepUpProof,
-    }));
-
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-    await act(async () => result.current.create(zipCreateOptions));
-
-    expect(api.create).toHaveBeenCalledTimes(1);
-    const frozenInput = vi.mocked(api.create).mock.calls[0]?.[1];
-
-    act(() => result.current.open([changedRef], { count: 1, logicalBytes: 1 }));
-    await act(async () => result.current.create({ archiveFormat: "tar", archiveProfile: "tar_gzip_v1" }));
-
-    expect(api.create).toHaveBeenCalledTimes(2);
-    const replayInput = vi.mocked(api.create).mock.calls[1]?.[1];
-    expect(replayInput).toBe(frozenInput);
-    expect(replayInput).toMatchObject({
-      selection: { schemaVersion: 1, kind: "explicit", refs: [ref] },
-      archiveFormat: "zip",
-      archiveProfile: "zip_deflate_v1",
-    });
-    expect(replayInput?.idempotencyKey).toBe(frozenInput?.idempotencyKey);
-  });
-
-  it("reconciles the frozen ambiguous intent across an actual unmount and remount", async () => {
-    vi.useFakeTimers();
-    const changedRef: AssetRef = { recoveryPointId: "6".repeat(32), entryId: "7".repeat(64) };
-    const remountedJobId = "8".repeat(32);
-    const setItem = vi.spyOn(Storage.prototype, "setItem");
-    let createCalls = 0;
-    const api: BackupAssetExportApi = {
-      create: vi.fn(() => {
-        createCalls += 1;
-        if (createCalls === 1) {
-          return Promise.reject(new ApiError(500, "export create outcome unavailable"));
-        }
-        return Promise.resolve({
-          job: job({ id: createCalls === 2 ? jobId : remountedJobId }),
-          replay: createCalls === 2,
-        });
-      }),
-      status: vi.fn(),
-      cancel: vi.fn().mockResolvedValue(job({ executionState: "cancel_requested" })),
-      issueDownloadTicket: vi.fn(),
-    };
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockRejectedValueOnce(new ApiError(403, "ambiguous retry proof rejected"))
-      .mockResolvedValueOnce("teardown-reconciliation-proof")
-      .mockResolvedValueOnce("remounted-create-proof");
-    const onRouteChange = vi.fn();
-    const options = {
-      ...baseOptions(api, onRouteChange),
-      ensureStepUpProof,
-    };
-    const firstMount = renderHook(() => useBackupAssetExport(options));
-    act(() => firstMount.result.current.open([ref], { count: 1, logicalBytes: 77 }));
-
-    await act(async () => firstMount.result.current.create(zipCreateOptions));
-
-    expect(api.create).toHaveBeenCalledTimes(1);
-    const frozenInput = vi.mocked(api.create).mock.calls[0]?.[1];
-    firstMount.unmount();
-    const secondMount = renderHook(() => useBackupAssetExport(options));
-
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(api.create).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(api.create).mock.calls[1]?.[1]).toBe(frozenInput);
-    expect(vi.mocked(api.create).mock.calls[1]?.[1]?.idempotencyKey).toBe(frozenInput?.idempotencyKey);
-    expect(api.cancel).toHaveBeenCalledWith("token", jobId, expect.any(AbortSignal));
-    expect(onRouteChange).not.toHaveBeenCalled();
-    expect(setItem).not.toHaveBeenCalled();
-
-    act(() => secondMount.result.current.open([changedRef], { count: 1, logicalBytes: 1 }));
-    await act(async () => secondMount.result.current.create({ archiveFormat: "tar", archiveProfile: "tar_gzip_v1" }));
-
-    const remountedInput = vi.mocked(api.create).mock.calls[2]?.[1];
-    expect(remountedInput).not.toBe(frozenInput);
-    expect(remountedInput).toMatchObject({
-      selection: { schemaVersion: 1, kind: "explicit", refs: [changedRef] },
-      archiveFormat: "tar",
-      archiveProfile: "tar_gzip_v1",
-    });
-    expect(remountedInput?.idempotencyKey).not.toBe(frozenInput?.idempotencyKey);
-    expect(onRouteChange).toHaveBeenCalledWith(remountedJobId, { replace: false });
-    secondMount.unmount();
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("keeps the frozen intent when cancellation reconciliation cannot obtain a proof", async () => {
-    const changedRef: AssetRef = { recoveryPointId: "6".repeat(32), entryId: "7".repeat(64) };
-    const firstCreate = deferred<Awaited<ReturnType<BackupAssetExportApi["create"]>>>();
-    let createCalls = 0;
-    const api: BackupAssetExportApi = {
-      create: vi.fn(() => {
-        createCalls += 1;
-        return createCalls === 1
-          ? firstCreate.promise
-          : Promise.resolve({ job: job(), replay: true });
-      }),
-      status: vi.fn(),
-      cancel: vi.fn(),
-      issueDownloadTicket: vi.fn(),
-    };
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockRejectedValueOnce(new ApiError(403, "reconciliation proof rejected"))
-      .mockResolvedValueOnce("later-create-proof");
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api),
-      ensureStepUpProof,
-    }));
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(zipCreateOptions);
-    });
-    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
-    const frozenInput = vi.mocked(api.create).mock.calls[0]?.[1];
-
-    act(() => result.current.dismiss());
-    firstCreate.reject(new ApiError(500, "export create outcome unavailable"));
-    await act(async () => {
-      await creating;
-    });
-
-    expect(api.create).toHaveBeenCalledTimes(1);
-    act(() => result.current.open([changedRef], { count: 1, logicalBytes: 1 }));
-    await act(async () => result.current.create({ archiveFormat: "tar", archiveProfile: "tar_gzip_v1" }));
-
-    expect(api.create).toHaveBeenCalledTimes(2);
-    const replayInput = vi.mocked(api.create).mock.calls[1]?.[1];
-    expect(replayInput).toBe(frozenInput);
-    expect(replayInput).toMatchObject({
-      selection: { schemaVersion: 1, kind: "explicit", refs: [ref] },
-      archiveFormat: "zip",
-      archiveProfile: "zip_deflate_v1",
-    });
-    expect(replayInput?.idempotencyKey).toBe(frozenInput?.idempotencyKey);
-  });
-
-  it("cancels one late durable create after dismissal without restoring the export route", async () => {
-    const pendingCreate = deferred<Awaited<ReturnType<BackupAssetExportApi["create"]>>>();
-    let createSignal: AbortSignal | undefined;
-    const api: BackupAssetExportApi = {
-      create: vi.fn((_token, _input, _proof, signal) => {
-        createSignal = signal;
-        return pendingCreate.promise;
-      }),
-      status: vi.fn(),
-      cancel: vi.fn().mockResolvedValue(job({ executionState: "cancel_requested" })),
-      issueDownloadTicket: vi.fn(),
-    };
-    const onRouteChange = vi.fn();
-    const { result } = renderHook(() => useBackupAssetExport(baseOptions(api, onRouteChange)));
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(zipCreateOptions);
-    });
-    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
-
-    act(() => result.current.dismiss());
-    expect(createSignal?.aborted).toBe(true);
-
-    pendingCreate.resolve({ job: job(), replay: false });
-    await act(async () => {
-      await creating;
-    });
-
-    expect(api.cancel).toHaveBeenCalledTimes(1);
-    expect(api.cancel).toHaveBeenCalledWith("token", jobId, expect.any(AbortSignal));
-    expect(result.current.state).toMatchObject({ phase: "closed", job: null });
-    expect(onRouteChange).toHaveBeenCalledTimes(1);
-    expect(onRouteChange).toHaveBeenCalledWith(null, { replace: true });
-  });
-
-  it.each([
-    ["an abort", () => new DOMException("export create aborted", "AbortError")],
-    ["a 5xx response", () => new ApiError(503, "export create outcome unavailable")],
-  ])("replays a dismissed create with the same idempotency key after %s and cancels it", async (_description, error) => {
-    const pendingCreate = deferred<Awaited<ReturnType<BackupAssetExportApi["create"]>>>();
-    const idempotencyKeys: string[] = [];
-    const signals: AbortSignal[] = [];
-    let createCalls = 0;
-    const api: BackupAssetExportApi = {
-      create: vi.fn((_token, input, _proof, signal) => {
-        createCalls += 1;
-        idempotencyKeys.push(input.idempotencyKey);
-        if (signal) signals.push(signal);
-        return createCalls === 1
-          ? pendingCreate.promise
-          : Promise.resolve({ job: job(), replay: true });
-      }),
-      status: vi.fn(),
-      cancel: vi.fn().mockResolvedValue(job({ executionState: "cancel_requested" })),
-      issueDownloadTicket: vi.fn(),
-    };
-    const onRouteChange = vi.fn();
-    const ensureStepUpProof = vi.fn()
-      .mockResolvedValueOnce("initial-create-proof")
-      .mockResolvedValueOnce("reconciliation-create-proof");
-    const { result } = renderHook(() => useBackupAssetExport({
-      ...baseOptions(api, onRouteChange),
-      ensureStepUpProof,
-    }));
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(zipCreateOptions);
-    });
-    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
-
-    act(() => result.current.dismiss());
-    expect(signals[0]?.aborted).toBe(true);
-
-    pendingCreate.reject(error());
-    await act(async () => {
-      await creating;
-    });
-
-    expect(api.create).toHaveBeenCalledTimes(2);
-    expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
-    expect(ensureStepUpProof).toHaveBeenNthCalledWith(1, STEP_UP_ACTIONS.assetExportCreate, {
-      persist: false,
-      reuseCached: false,
-    });
-    expect(ensureStepUpProof).toHaveBeenNthCalledWith(2, STEP_UP_ACTIONS.assetExportCreate, {
-      persist: false,
-      reuseCached: false,
-    });
-    expect(vi.mocked(api.create).mock.calls[0]?.[2]).toBe("initial-create-proof");
-    expect(vi.mocked(api.create).mock.calls[1]?.[2]).toBe("reconciliation-create-proof");
-    expect(vi.mocked(api.create).mock.calls[1]?.[1]).toBe(vi.mocked(api.create).mock.calls[0]?.[1]);
-    expect(signals[1]?.aborted).toBe(false);
-    expect(api.cancel).toHaveBeenCalledTimes(1);
-    expect(api.cancel).toHaveBeenCalledWith("token", jobId, expect.any(AbortSignal));
-    expect(result.current.state).toMatchObject({ phase: "closed", job: null });
-    expect(onRouteChange).toHaveBeenCalledTimes(1);
-    expect(onRouteChange).toHaveBeenCalledWith(null, { replace: true });
-  });
-
-  it("does not replay a dismissed create after a definitive API rejection", async () => {
-    const pendingCreate = deferred<Awaited<ReturnType<BackupAssetExportApi["create"]>>>();
-    let createCalls = 0;
-    const api: BackupAssetExportApi = {
-      create: vi.fn(() => {
-        createCalls += 1;
-        return createCalls === 1
-          ? pendingCreate.promise
-          : Promise.resolve({ job: job(), replay: true });
-      }),
-      status: vi.fn(),
-      cancel: vi.fn(),
-      issueDownloadTicket: vi.fn(),
-    };
-    const onRouteChange = vi.fn();
-    const { result } = renderHook(() => useBackupAssetExport(baseOptions(api, onRouteChange)));
-    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(zipCreateOptions);
-    });
-    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
-
-    act(() => result.current.dismiss());
-    pendingCreate.reject(new ApiError(400, "invalid export request"));
-    await act(async () => {
-      await creating;
-    });
-
-    expect(api.create).toHaveBeenCalledTimes(1);
-    expect(api.cancel).not.toHaveBeenCalled();
-    expect(result.current.state).toMatchObject({ phase: "closed", job: null });
-    expect(onRouteChange).toHaveBeenCalledTimes(1);
-    expect(onRouteChange).toHaveBeenCalledWith(null, { replace: true });
-  });
-
-  it("reconciles a pending create before loading a replacement direct-route job", async () => {
-    const pendingCreate = deferred<Awaited<ReturnType<BackupAssetExportApi["create"]>>>();
+  it("loads a replacement route without canceling a late create", async () => {
+    const pending = deferred<Awaited<ReturnType<BackupAssetExportApi["create"]>>>();
     const replacementJobId = "6".repeat(32);
     const api: BackupAssetExportApi = {
-      create: vi.fn().mockReturnValue(pendingCreate.promise),
-      status: vi.fn().mockResolvedValue(job({
-        id: replacementJobId,
-        executionState: "canceled",
-        canCancel: false,
-        pollAfterSeconds: 0,
-      })),
-      cancel: vi.fn().mockResolvedValue(job({ executionState: "cancel_requested" })),
-      issueDownloadTicket: vi.fn(),
+      create: vi.fn().mockReturnValue(pending.promise),
+      status: vi.fn().mockResolvedValue(job({ id: replacementJobId, executionState: "canceled", canCancel: false, pollAfterSeconds: 0 })),
+      cancel: vi.fn(), issueDownloadTicket: vi.fn(),
     };
     const options = baseOptions(api);
     const { result, rerender } = renderHook(
@@ -1274,29 +647,14 @@ describe("useBackupAssetExport", () => {
       { initialProps: { exportJobId: undefined as string | undefined } },
     );
     act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
-
     let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(zipCreateOptions);
-    });
+    act(() => { creating = result.current.create(zipCreateOptions); });
     await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
-
-    try {
-      rerender({ exportJobId: replacementJobId });
-      await waitFor(() => expect(api.status).toHaveBeenCalledWith(
-        "token",
-        replacementJobId,
-        expect.objectContaining({ limit: 100, signal: expect.any(AbortSignal) }),
-      ));
-      expect(result.current.state.job?.id).toBe(replacementJobId);
-    } finally {
-      pendingCreate.resolve({ job: job(), replay: false });
-      await act(async () => {
-        await creating;
-      });
-    }
-
-    expect(api.cancel).toHaveBeenCalledWith("token", jobId, expect.any(AbortSignal));
+    rerender({ exportJobId: replacementJobId });
+    await waitFor(() => expect(result.current.state.job?.id).toBe(replacementJobId));
+    await act(async () => { pending.resolve({ job: job(), replay: false }); await creating; });
+    expect(api.cancel).not.toHaveBeenCalled();
+    expect(api.create).toHaveBeenCalledTimes(1);
     expect(result.current.state.job?.id).toBe(replacementJobId);
   });
 
@@ -1559,6 +917,62 @@ describe("useBackupAssetExport", () => {
     expect(result.current.state.job?.items[0]?.ordinal).toBe(50);
     expect(result.current.state.job?.items.at(-1)?.ordinal).toBe(249);
     expect(result.current.state.job?.nextCursor).toBeNull();
+  });
+
+  it("returns to the first item window on reload", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-07-23T00:00:00Z"));
+    const firstPage = pagedReadyJob(0, 100, "page-two");
+    const secondPage = pagedReadyJob(100, 100, "page-three");
+    const api: BackupAssetExportApi = {
+      create: vi.fn(), status: vi.fn().mockResolvedValueOnce(secondPage).mockResolvedValueOnce(firstPage),
+      cancel: vi.fn(), issueDownloadTicket: vi.fn(),
+    };
+    const { result } = renderHook(() => useBackupAssetExport(baseOptions(api)));
+    act(() => result.current.hydrate(firstPage));
+    await act(async () => result.current.loadMoreItems());
+    await act(async () => result.current.reload());
+    expect(result.current.state.job?.items).toHaveLength(100);
+    expect(result.current.state.job?.items[0].ordinal).toBe(0);
+    expect(result.current.state.job?.nextCursor).toBe("page-two");
+  });
+
+  it("does not apply an item page after the authenticated session changes", async () => {
+    const response = deferred<BackupExportJob>();
+    const api: BackupAssetExportApi = {
+      create: vi.fn(), status: vi.fn().mockReturnValue(response.promise),
+      cancel: vi.fn(), issueDownloadTicket: vi.fn(),
+    };
+    const { result } = renderHook(() => useBackupAssetExport(baseOptions(api)));
+    act(() => result.current.hydrate(pagedReadyJob(0, 100, "page-two")));
+    let request: Promise<void> | undefined;
+    act(() => { request = result.current.loadMoreItems(); });
+    await act(async () => {
+      await Promise.resolve();
+      expect(api.status).toHaveBeenCalled();
+      bumpAuthSessionGeneration();
+      response.resolve(pagedReadyJob(100, 100, "page-three"));
+      await request;
+    });
+    expect(result.current.state.job?.items).toHaveLength(100);
+    expect(result.current.state.job?.nextCursor).toBe("page-two");
+  });
+
+  it("rejects a cursor page that skips an ordinal", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-07-23T00:00:00Z"));
+    const firstPage = pagedReadyJob(0, 100, "page-two");
+    const api: BackupAssetExportApi = {
+      create: vi.fn(), status: vi.fn().mockResolvedValue(pagedReadyJob(101, 100, null)),
+      cancel: vi.fn(), issueDownloadTicket: vi.fn(),
+    };
+    const { result } = renderHook(() => useBackupAssetExport(baseOptions(api)));
+    act(() => result.current.hydrate(firstPage));
+
+    await act(async () => result.current.loadMoreItems());
+
+    expect(result.current.state.error).toBe("invalid");
+    expect(result.current.state.job?.items.at(-1)?.ordinal).toBe(99);
   });
 
   it("loads a cursor page for an active export and retains at most 200 items", async () => {

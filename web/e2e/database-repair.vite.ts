@@ -13,6 +13,12 @@ export default defineConfig((env) => mergeConfig(appConfig(env), defineConfig({
     name: "database-repair-range-fixture",
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
+        // Browser-managed attachment downloads can bypass page request interception.
+        if (req.method === "GET" && req.url === `/api/v1/asset-content/${"6".repeat(32)}`) {
+          res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Disposition": "attachment", "Cache-Control": "no-store" });
+          res.end(Buffer.alloc(8192));
+          return;
+        }
         if (req.url !== "/api/v1/asset-content/dbc0ffee000000000000000000000006") return next();
         const part = parts.find(({ start, end }) => req.headers.range === `bytes=${start}-${end}`);
         if (req.method !== "GET" || !part) {

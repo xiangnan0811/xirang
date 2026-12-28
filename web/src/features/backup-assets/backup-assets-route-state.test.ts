@@ -53,6 +53,16 @@ describe("backup assets route state", () => {
     }
   );
 
+  it.each(["scope=all_retained", `savedSearchId=${savedSearchId}`])("retains an accepted export in %s", (search) => {
+    const source = expectValid("/app/backups/data", `?view=search&${search}`);
+    const exportJobId = "f".repeat(32);
+    const result = updateBackupAssetsRoute(source, { exportJobId });
+    if (result.status !== "valid") throw new Error("export route rejected");
+    const restored = expectValid("/app/backups/data", new URL(result.href, "https://example.test").search);
+    expect(restored).toEqual({ ...source, exportJobId });
+    expect(updateBackupAssetsRoute(restored, { exportJobId: undefined })).toMatchObject({ state: source });
+  });
+
   it("marks an incompatible export handle cleared by a repository change for replacement", () => {
     const source = expectValid("/app/backups/data", `?repositoryId=${repositoryId}&exportJobId=${"f".repeat(32)}`);
     const result = updateBackupAssetsRoute(source, { repositoryId: "0".repeat(32) });

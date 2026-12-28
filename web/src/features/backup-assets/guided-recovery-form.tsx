@@ -159,7 +159,7 @@ export function GuidedRecoveryForm({
   // Leaving while the scan is awaited only stops this dialog's waiting; nothing has been planned or verified.
   const scanning = state.status === "running" && state.step === "scanning";
   const reviewing = state.status === "review";
-  const locked = running || reviewing || state.status === "accepted" || state.status === "unknown";
+  const locked = running || reviewing || state.status === "accepted" || state.status === "unknown" || state.status === "planning_unknown";
   const coolingDown = state.status === "error" && state.retryInSeconds !== undefined;
   // The reviewed summary stays visible, read-only, while its confirmation is verified and sent.
   const review = state.status === "review" ? state.review : state.status === "running" ? state.review ?? null : null;
@@ -659,16 +659,22 @@ function GuidedStartStatus({ state, onCheck }: {
           ) : null}
         </div>
       );
+    case "planning_unknown":
+      return <InlineAlert tone="warning" title={t("backupAssets.recovery.planningUnknown.title")}>{t("backupAssets.recovery.planningUnknown.body")}</InlineAlert>;
     case "blocked":
       return (
         <InlineAlert tone="critical" title={t("backupAssets.guided.blocked.title")}>
           <ul className="grid list-disc gap-1 pl-4">
-            {state.reasons.map((reason) => <li key={reason}>{t(`backupAssets.guided.blocked.${reason}`)}</li>)}
+            {state.reasons.map((reason) => <li key={reason}>{t(`backupAssets.recovery.preflight.reasons.${reason}`)}</li>)}
           </ul>
+          <p className="mt-2">{t("backupAssets.recovery.preflight.recheckHint")}</p>
           <p className="mt-2">{t("backupAssets.guided.nothingWritten")}</p>
         </InlineAlert>
       );
     case "error":
+      if (state.error === "preflight_unavailable") {
+        return <InlineAlert tone="critical">{t("backupAssets.recovery.preflight.unavailable")}</InlineAlert>;
+      }
       if (state.error === "source_proof_missing") {
         return (
           <InlineAlert tone="critical" title={t("backupAssets.guided.sourceProofMissing.title")}>

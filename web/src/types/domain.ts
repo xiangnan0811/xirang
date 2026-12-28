@@ -2314,6 +2314,7 @@ export type BackupExportErrorCategory =
 
 export interface BackupExportItemStatus {
   id: string;
+  ref?: AssetRef;
   ordinal: number;
   state: BackupExportItemState;
   logicalBytes: number;

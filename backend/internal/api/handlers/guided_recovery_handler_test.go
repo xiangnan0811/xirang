@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -22,34 +23,37 @@ import (
 )
 
 type guidedHandlerFake struct {
-	resolved      []string
-	resolveCalls  int
-	detectCalls   int
-	launchCalls   int
-	intentCalls   int
-	startCalls    int
-	lookupCalls   int
-	lookupFound   bool
-	lookupErr     error
-	launchErr     error
-	readCalls     int
-	scope         catalog.AuthorizationScope
-	actor         content.DeliveryActor
-	session       content.DeliverySession
-	selection     []string
-	detection     backupruntime.GuidedRecoveryLaunchDetection
-	launchDigest  string
-	lastRequest   recovery.GuidedStartRequest
-	startResult   recovery.GuidedStartResult
-	jobID         *string
-	delivery      backupruntime.GuidedRecoveryDeliveryView
-	err           error
-	historyCalls  int
-	historyOwner  uint
-	historyFilter backupruntime.GuidedJobFilter
-	probeCalls    int
-	probeOwner    uint
-	probeID       string
+	resolved        []string
+	resolveCalls    int
+	detectCalls     int
+	launchCalls     int
+	intentCalls     int
+	startCalls      int
+	lookupCalls     int
+	lookupFound     bool
+	lookupErr       error
+	launchErr       error
+	readCalls       int
+	controlledCalls int
+	controlledOwner uint
+	controlledPlan  string
+	scope           catalog.AuthorizationScope
+	actor           content.DeliveryActor
+	session         content.DeliverySession
+	selection       []string
+	detection       backupruntime.GuidedRecoveryLaunchDetection
+	launchDigest    string
+	lastRequest     recovery.GuidedStartRequest
+	startResult     recovery.GuidedStartResult
+	jobID           *string
+	delivery        backupruntime.GuidedRecoveryDeliveryView
+	err             error
+	historyCalls    int
+	historyOwner    uint
+	historyFilter   backupruntime.GuidedJobFilter
+	probeCalls      int
+	probeOwner      uint
+	probeID         string
 }
 
 func (f *guidedHandlerFake) RecheckGuidedRecovery(_ context.Context, owner uint, id string) (backupruntime.GuidedRecoveryCheckView, error) {
@@ -113,6 +117,12 @@ func (f *guidedHandlerFake) GetGuidedJob(_ context.Context, requesterID uint, _ 
 	}
 	return f.jobID, f.err
 }
+func (f *guidedHandlerFake) GetControlledJob(_ context.Context, requesterID uint, planID string) (*string, error) {
+	f.controlledCalls++
+	f.controlledOwner, f.controlledPlan = requesterID, planID
+	return f.jobID, f.err
+}
+
 func (f *guidedHandlerFake) GetGuidedDelivery(_ context.Context, requesterID uint, _ string) (backupruntime.GuidedRecoveryDeliveryView, error) {
 	f.readCalls++
 	if requesterID != 7 {
@@ -150,6 +160,7 @@ func guidedHandlerRouter(service *guidedHandlerFake, operations interface {
 	router.POST("/api/v1/recovery-plans/:id/guided-intent", handler.GuidedIntent)
 	router.POST("/api/v1/recovery-plans/:id/guided-start", handler.GuidedStart)
 	router.GET("/api/v1/recovery-plans/:id/guided-job", handler.GuidedJob)
+	router.GET("/api/v1/recovery-plans/:id/controlled-job", handler.ControlledJob)
 	router.GET("/api/v1/recovery-jobs/:id/delivery", handler.Delivery)
 	router.GET("/api/v1/recovery-jobs", handler.ListJobs)
 	router.POST("/api/v1/recovery-jobs/:id/recheck", handler.Recheck)
@@ -452,6 +463,57 @@ func TestGuidedDestinationComponentBoundsBeforeAuthorization(t *testing.T) {
 	response := guidedHandlerRequest(router, http.MethodPost, base+"/guided-intent", valid, false)
 	if response.Code != http.StatusOK || service.intentCalls != 1 {
 		t.Fatalf("255-byte destination status=%d", response.Code)
+	}
+}
+
+func TestControlledJobLookup(t *testing.T) {
+	planID, jobID := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	path := "/api/v1/recovery-plans/" + planID + "/controlled-job"
+	service := &guidedHandlerFake{}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	for _, expected := range []*string{nil, &jobID} {
+		service.jobID = expected
+		response := guidedHandlerRequest(router, http.MethodGet, path, "", false)
+		var envelope struct {
+			Data struct {
+				SchemaVersion int     `json:"schema_version"`
+				PlanID        string  `json:"plan_id"`
+				JobID         *string `json:"job_id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || response.Code != http.StatusOK || envelope.Data.SchemaVersion != 1 || envelope.Data.PlanID != planID || (expected == nil) != (envelope.Data.JobID == nil) || (expected != nil && (envelope.Data.JobID == nil || *envelope.Data.JobID != *expected)) {
+			t.Fatalf("status=%d body=%s err=%v", response.Code, response.Body.String(), err)
+		}
+		if expected == nil && !strings.Contains(response.Body.String(), `"job_id":null`) {
+			t.Fatalf("missing null job_id: %s", response.Body.String())
+		}
+	}
+	if service.controlledCalls != 2 || service.controlledOwner != 7 || service.controlledPlan != planID || service.readCalls != 0 {
+		t.Fatalf("incorrect service dispatch: %+v", service)
+	}
+	service.err = backupasset.ErrNotFound
+	response := guidedHandlerRequest(router, http.MethodGet, path, "", false)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("foreign plan status=%d", response.Code)
+	}
+	service.err = nil
+	invalid := "invalid"
+	service.jobID = &invalid
+	response = guidedHandlerRequest(router, http.MethodGet, path, "", false)
+	if response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), invalid) {
+		t.Fatalf("invalid job exposed status=%d body=%s", response.Code, response.Body.String())
+	}
+	calls := service.controlledCalls
+	for _, badPath := range []string{path + "?unexpected=1", "/api/v1/recovery-plans/invalid/controlled-job"} {
+		response = guidedHandlerRequest(router, http.MethodGet, badPath, "", false)
+		if response.Code != http.StatusBadRequest || service.controlledCalls != calls {
+			t.Fatalf("invalid request status=%d", response.Code)
+		}
+	}
+	operator := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "operator")
+	response = guidedHandlerRequest(operator, http.MethodGet, path, "", false)
+	if response.Code != http.StatusForbidden || service.controlledCalls != calls {
+		t.Fatalf("operator reached lookup status=%d", response.Code)
 	}
 }
 

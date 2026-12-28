@@ -578,6 +578,7 @@ func NewRouter(dep Dependencies) *gin.Engine {
 	secured.POST("/recovery-plans/:id/guided-start", append(recoveryRouteHandlers, guidedRecoveryHandler.GuidedStart)...)
 	secured.POST("/recovery-plans/:id/launch-preview", append(recoveryRouteHandlers, guidedRecoveryHandler.LaunchPreview)...)
 	secured.GET("/recovery-plans/:id/guided-job", append(recoveryRouteHandlers, guidedRecoveryHandler.GuidedJob)...)
+	secured.GET("/recovery-plans/:id/controlled-job", append(recoveryRouteHandlers, guidedRecoveryHandler.ControlledJob)...)
 	secured.GET("/recovery-plans/:id", append(recoveryRouteHandlers, backupRecoveryHandler.GetPlan)...)
 	secured.POST("/recovery-plans/:id/preflights", append(recoveryRouteHandlers, backupRecoveryHandler.Preflight)...)
 	secured.POST("/recovery-plans/:id/security-overrides", append(recoveryRouteHandlers, backupRecoveryHandler.SecurityOverride)...)

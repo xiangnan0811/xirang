@@ -408,7 +408,17 @@ export function RepositoryManagementPanel({
                   </div>
                 </div>
 
-                <div className="mt-4 grid gap-4 lg:grid-cols-[minmax(12rem,0.8fr)_minmax(18rem,1.1fr)_minmax(12rem,0.8fr)]">
+                {repository.status === "offline" ? (
+                  <div className="mt-3 flex flex-wrap items-center gap-2 rounded-md bg-muted p-3 text-sm">
+                    <p className="min-w-0 w-80 flex-auto">{t("backupAssets.repositories.offlineHelp")}</p>
+                    {onRefresh ? (
+                      <Button type="button" variant="outline" size="sm" onClick={onRefresh}>
+                        {t("backupAssets.repositories.refreshStatus", { name: repository.displayName })}
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
+                <div className="mt-4 grid gap-4 lg:grid-cols-3">
                   <RepositoryFactGroup
                     title={t("backupAssets.repositories.catalogFacts")}
                     facts={[

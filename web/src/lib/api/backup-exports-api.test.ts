@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { ApiError } from "./core";
 
 import {
   createBackupExportsApi,
@@ -157,8 +158,20 @@ function rawExportTicket(
   };
 }
 
-describe("backup export API boundary", () => {
-  it("maps one closed queued job atomically", () => {
+ describe("backup export API boundary", () => {
+   it("maps and validates the frozen source identity without accepting extra metadata", () => {
+     const raw = queuedJob();
+     const wireRef = { recovery_point_id: "a".repeat(32), entry_id: "b".repeat(64) };
+     const withRef = { ...raw, items: [{ ...raw.items[0], ref: wireRef }] };
+    expect(mapBackupExportJob(withRef).items[0].ref).toEqual({ recoveryPointId: wireRef.recovery_point_id, entryId: wireRef.entry_id });
+    expect(mapBackupExportJob(raw).items[0].ref).toBeUndefined();
+    expect(mapBackupExportJob({ ...raw, items: [{ ...raw.items[0], ref: null }] }).items[0].ref).toBeUndefined();
+    expect(() => mapBackupExportJob({ ...raw, items: [{ ...raw.items[0], ref: { ...wireRef, path: "/secret" } }] })).toThrow();
+    expect(() => mapBackupExportJob({ ...raw, items: [{ ...raw.items[0], ref: { ...wireRef, entry_id: null } }] })).toThrow();
+     expect(() => mapBackupExportJob({ ...raw, items: [{ ...raw.items[0], ref: { ...wireRef, entry_id: "invalid" } }] })).toThrow();
+   });
+
+   it("maps one closed queued job atomically", () => {
     const raw = queuedJob();
     expect(mapBackupExportJob(raw)).toEqual({
       schemaVersion: 1,
@@ -824,6 +837,16 @@ describe("backup export API boundary", () => {
     expect(calls[0]?.options.stepUpProof).toBe("fresh-export-create-proof");
   });
 
+  it("keeps the exact job and cursor when an older server rejects the ref projection", async () => {
+    const read = vi.fn().mockRejectedValueOnce(new ApiError(400, "unsupported")).mockResolvedValueOnce(queuedJob());
+    const job = await createBackupExportsApi(read).status("token", opaqueId, { cursor: "opaque" });
+    const page = `/asset-exports/${opaqueId}?items_limit=100&items_cursor=opaque`;
+    expect(read.mock.calls.map(([path, options]) => [path, options.method])).toEqual([
+      [`${page}&include_refs=true`, "GET"], [page, "GET"],
+    ]);
+    expect(job.items[0].ref).toBeUndefined();
+  });
+
   it("removes an inaccessible export job only from the 401 login return target", async () => {
     const originalSearch = `?repository=${"a".repeat(32)}&exportJobId=${opaqueId}&layout=table`;
     let loginRedirect = "";
@@ -852,7 +875,7 @@ describe("backup export API boundary", () => {
       await expect(createBackupExportsApi().status("token", opaqueId)).rejects.toMatchObject({ status: 401 });
 
       expect(fetchMock).toHaveBeenCalledWith(
-        `/api/v1/asset-exports/${opaqueId}?items_limit=100`,
+        `/api/v1/asset-exports/${opaqueId}?items_limit=100&include_refs=true`,
         expect.objectContaining({ method: "GET" }),
       );
       expect(loginRedirect).toBe(

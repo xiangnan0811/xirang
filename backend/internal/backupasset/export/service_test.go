@@ -1308,18 +1308,21 @@ func TestExportServiceStatusUsesOpaqueJobBoundItemCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	page, err := harness.service.Status(context.Background(), StatusRequest{Actor: actor, JobID: created.Job.ID, ItemsLimit: 1})
+	if len(created.Job.Items) == 0 || created.Job.Items[0].Ref != (backupasset.AssetRef{}) {
+		t.Fatal("create must keep the original status projection")
+	}
+	page, err := harness.service.Status(context.Background(), StatusRequest{Actor: actor, JobID: created.Job.ID, ItemsLimit: 1, IncludeRefs: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Items) != 1 || page.Items[0].Ordinal != 0 || page.NextCursor == "" ||
+	if len(page.Items) != 1 || page.Items[0].Ordinal != 0 || page.Items[0].Ref != selection.Items[0].Ref || page.NextCursor == "" ||
 		strings.Contains(page.NextCursor, created.Job.ID) || strings.Contains(page.NextCursor, first.Ref.EntryID) {
 		t.Fatalf("first page=%+v", page)
 	}
 	next, err := harness.service.Status(context.Background(), StatusRequest{
-		Actor: actor, JobID: created.Job.ID, ItemsLimit: 1, ItemsCursor: page.NextCursor,
+		Actor: actor, JobID: created.Job.ID, ItemsLimit: 1, ItemsCursor: page.NextCursor, IncludeRefs: true,
 	})
-	if err != nil || len(next.Items) != 1 || next.Items[0].Ordinal != 1 || next.NextCursor != "" {
+	if err != nil || len(next.Items) != 1 || next.Items[0].Ordinal != 1 || next.Items[0].Ref != selection.Items[1].Ref || next.NextCursor != "" {
 		t.Fatalf("next page=%+v err=%v", next, err)
 	}
 

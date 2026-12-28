@@ -233,6 +233,19 @@ describe("BackupFileSourceControls", () => {
     }
   });
 
+  it("explains offline storage and rechecks without changing the selected source", async () => {
+    const offline = { ...set, browseState: "unavailable" as const, unavailableReason: { code: "repository_offline" as const, params: {} } };
+    const onRecheck = vi.fn();
+    const onSelectSet = vi.fn();
+    render(<BackupFileSourceControls status="ready" nodes={[node]} sets={[offline]} versions={[]} selectedNodeId={7}
+      selectedBackupSetId={offline.backupSetId} onSelectNode={vi.fn()} onSelectSet={onSelectSet} onSelectVersion={vi.fn()}
+      onRecheck={onRecheck} {...pagingProps} />);
+    expect(screen.getByText(/检查备份存储连接|Check the backup storage connection/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /重新检查|Check again/ }));
+    expect(onRecheck).toHaveBeenCalledOnce();
+    expect(onSelectSet).not.toHaveBeenCalled();
+  });
+
   it("keeps every cursor chain reachable and does not infer a sole set from an incomplete page", async () => {
     const onLoadMoreNodes = vi.fn();
     const onLoadMoreSets = vi.fn();

@@ -125,6 +125,7 @@ function mockApi(overrides: Partial<BackupRecoveryApi> = {}): BackupRecoveryApi 
   return {
     createPlan: vi.fn(),
     getPlan: vi.fn().mockResolvedValue(available(plan())),
+    getControlledJob: vi.fn().mockResolvedValue(available({ planId, jobId: null })),
     preflight: vi.fn(),
     overrideSecurity: vi.fn(),
     authorizeWrite: vi.fn(),
@@ -261,7 +262,7 @@ describe("useBackupRecovery", () => {
     }
   });
 
-  it("reuses the exact write key, proof and secret after network ambiguity and clears them on session replacement", async () => {
+  it("does not resend an ambiguous write authorization and clears it on session replacement", async () => {
     const authorizeWrite = vi.fn()
       .mockRejectedValueOnce(new TypeError("ambiguous network failure"))
       .mockResolvedValueOnce(available(authorization({ replay: true })));
@@ -288,17 +289,11 @@ describe("useBackupRecovery", () => {
     await act(async () => result.current.runPreflight());
 
     await act(async () => result.current.authorizeWrite("same reason"));
-    expect(result.current.state).toMatchObject({ phase: "impact", error: "unavailable" });
-    await act(async () => result.current.authorizeWrite("same reason"));
-
-    const first = authorizeWrite.mock.calls[0]?.[1];
-    const replay = authorizeWrite.mock.calls[1]?.[1];
-    expect(replay).toMatchObject({
-      idempotencyKey: first?.idempotencyKey,
-      grantSecret: first?.grantSecret,
-      proof: first?.proof,
-      reason: "same reason",
-    });
+    expect(result.current.state).toMatchObject({ phase: "authority_unknown", error: null });
+    await expect(result.current.authorizeWrite("same reason")).rejects.toThrow("recovery preflight unavailable");
+    await act(async () => { result.current.checkSubmission(); await Promise.resolve(); });
+    expect(result.current.state).toMatchObject({ phase: "authority_unknown", announcement: "authority_unconfirmed" });
+    expect(authorizeWrite).toHaveBeenCalledTimes(1);
     expect(cryptoSource.getRandomValues).toHaveBeenCalledTimes(1);
     expect(hookOptions.ensureStepUpProof).toHaveBeenCalledTimes(1);
 
@@ -432,8 +427,8 @@ describe("useBackupRecovery", () => {
     await act(async () => result.current.authorizeWrite("write reason"));
     await act(async () => result.current.execute());
     await act(async () => result.current.authorizeExactMirrorDelete("delete reason", true));
-    expect(result.current.state).toMatchObject({ phase: "delete_authorization", error: "unavailable" });
-    await act(async () => result.current.authorizeExactMirrorDelete("delete reason", true));
+    expect(result.current.state).toMatchObject({ phase: "authority_unknown", error: null });
+    await expect(result.current.authorizeExactMirrorDelete("delete reason", true)).rejects.toThrow("delete confirmation unavailable");
 
     expect(api.authorizeExactMirrorDelete).toHaveBeenLastCalledWith("token", expect.objectContaining({
       jobId,
@@ -446,14 +441,9 @@ describe("useBackupRecovery", () => {
       idempotencyKey: "delete-stable-replay-key",
       grantSecret: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
     }));
-    const firstDelete = vi.mocked(api.authorizeExactMirrorDelete).mock.calls[0]?.[1];
-    const replayDelete = vi.mocked(api.authorizeExactMirrorDelete).mock.calls[1]?.[1];
-    expect(replayDelete).toMatchObject({
-      idempotencyKey: firstDelete?.idempotencyKey,
-      proof: firstDelete?.proof,
-      grantSecret: firstDelete?.grantSecret,
-    });
-    expect(result.current.state.phase).toBe("progress");
+    expect(api.authorizeExactMirrorDelete).toHaveBeenCalledTimes(1);
+    expect(api.getJob).toHaveBeenCalledTimes(2);
+    expect(result.current.state.phase).toBe("authority_unknown");
     expect(JSON.stringify(result.current.state)).not.toContain("delete reason");
     expect(JSON.stringify(result.current.state)).not.toContain("fresh-purpose-proof");
   });
@@ -626,6 +616,7 @@ describe("useBackupRecovery", () => {
     await act(async () => result.current.loadJobResults(1));
     await act(async () => result.current.retainResults("2026-08-17T12:00:00Z"));
     await act(async () => result.current.downloadResult(resultPage.items[0]!.id));
+    expect(result.current.state.announcement).toBe("download_handoff");
     expect(result.current.state.resultPage?.items).toHaveLength(1);
     await act(async () => result.current.cleanupResults());
 
@@ -648,7 +639,7 @@ describe("useBackupRecovery", () => {
     expect(result.current.state.ticket).toBeNull();
   });
 
-  it("replays ambiguous create with the same endpoint key instead of creating a second intent", async () => {
+  it("does not resend an ambiguous plan creation", async () => {
     const createPlan = vi.fn()
       .mockRejectedValueOnce(new TypeError("lost create response"))
       .mockResolvedValueOnce(available({ planId, state: "draft", replay: true }));
@@ -671,19 +662,17 @@ describe("useBackupRecovery", () => {
     }));
 
     await act(async () => result.current.createPlan());
-    expect(result.current.state).toMatchObject({ phase: "target", error: "unavailable" });
-    await act(async () => result.current.createPlan());
+    expect(result.current.state).toMatchObject({ phase: "planning_unknown", error: null });
+    await expect(result.current.createPlan()).rejects.toThrow("recovery unavailable");
 
-    expect(createPlan.mock.calls[1]?.[1].idempotencyKey).toBe(createPlan.mock.calls[0]?.[1].idempotencyKey);
+    expect(createPlan).toHaveBeenCalledTimes(1);
     expect(hookOptions.newIdempotencyKey).toHaveBeenCalledTimes(1);
-    expect(result.current.state.plan?.id).toBe(planId);
+    expect(result.current.state.plan).toBeNull();
   });
 
-  it("applies create retry and execute results after a StrictMode effect replay", async () => {
+  it("applies create and execute results after a StrictMode effect replay", async () => {
     const create = deferred<RecoveryProduct<RecoveryPlanReceipt>>();
-    const createPlan = vi.fn()
-      .mockRejectedValueOnce(new ApiError(503, "scans queued"))
-      .mockReturnValueOnce(create.promise);
+    const createPlan = vi.fn().mockReturnValueOnce(create.promise);
     const api = mockApi({
       createPlan,
       getPlan: vi.fn().mockResolvedValue(available(plan({ state: "draft", revision: "1" }))),
@@ -708,18 +697,15 @@ describe("useBackupRecovery", () => {
       targetMode: "in_place", targetNodeId: 4, targetRootId: "root-1", conflictPolicy: "exact_mirror",
     }));
 
-    await act(async () => result.current.createPlan());
-    expect(result.current.state).toMatchObject({ phase: "target", error: "unavailable", plan: null });
-
-    let retry!: Promise<void>;
-    act(() => { retry = result.current.createPlan(); });
+    let creating!: Promise<void>;
+    act(() => { creating = result.current.createPlan(); });
     expect(result.current.state.phase).toBe("creating");
     await act(async () => {
-      create.resolve(available({ planId, state: "draft", replay: true }));
-      await retry;
+      create.resolve(available({ planId, state: "draft", replay: false }));
+      await creating;
     });
     expect(result.current.state).toMatchObject({ phase: "target", error: null, plan: { id: planId } });
-    expect(createPlan.mock.calls[1]?.[1].idempotencyKey).toBe(createPlan.mock.calls[0]?.[1].idempotencyKey);
+    expect(createPlan).toHaveBeenCalledTimes(1);
 
     await act(async () => result.current.runPreflight());
     await act(async () => result.current.authorizeWrite("approved write"));
@@ -730,24 +716,20 @@ describe("useBackupRecovery", () => {
     expect(result.current.state.job?.id).toBe(jobId);
   });
 
-  it("replays ambiguous execute with the exact key, proof and secret and routes the durable job before reconciliation", async () => {
-    const execute = vi.fn()
-      .mockRejectedValueOnce(new ApiError(503, "ambiguous execute"))
-      .mockResolvedValueOnce(available(authorization({
-        grant: { id: grantId, category: "write", expiresAt: "2026-08-16T01:10:00.000Z", status: "consumed" },
-        jobId,
-        operation: "execute",
-        category: "execute",
-        planRevision: "10",
-        replay: true,
-      })));
+  it("reads the original job after an ambiguous execute without resending it", async () => {
+    const execute = vi.fn().mockRejectedValueOnce(new ApiError(503, "ambiguous execute"));
+    const getControlledJob = vi.fn()
+      .mockResolvedValueOnce(available({ planId, jobId: null }))
+      .mockResolvedValueOnce(available({ planId, jobId: null }))
+      .mockResolvedValueOnce(available({ planId, jobId }));
     const api = mockApi({
       createPlan: vi.fn().mockResolvedValue(available({ planId, state: "draft", replay: false })),
       getPlan: vi.fn().mockResolvedValue(available(plan({ state: "draft", revision: "1" }))),
       preflight: vi.fn().mockResolvedValue(available(preflight())),
       authorizeWrite: vi.fn().mockResolvedValue(available(authorization())),
       execute,
-      getJob: vi.fn().mockRejectedValue(new ApiError(503, "job read unavailable")),
+      getControlledJob,
+      getJob: vi.fn().mockResolvedValue(available(job())),
     });
     let keySequence = 0;
     const hookOptions = {
@@ -771,19 +753,15 @@ describe("useBackupRecovery", () => {
     await act(async () => result.current.authorizeWrite("write reason"));
 
     await act(async () => result.current.execute());
-    expect(result.current.state).toMatchObject({ phase: "impact", error: "unavailable" });
-    await act(async () => result.current.execute());
+    expect(result.current.state).toMatchObject({ phase: "submission_unknown", error: null });
+    await expect(result.current.execute()).rejects.toThrow("write authority unavailable");
+    await act(async () => { result.current.checkSubmission(); await Promise.resolve(); await Promise.resolve(); });
 
-    const first = execute.mock.calls[0]?.[1];
-    const replay = execute.mock.calls[1]?.[1];
-    expect(replay).toMatchObject({
-      idempotencyKey: first?.idempotencyKey,
-      proof: first?.proof,
-      grantSecret: first?.grantSecret,
-    });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(getControlledJob).toHaveBeenCalledTimes(3);
     expect(hookOptions.ensureStepUpProof).toHaveBeenCalledTimes(2);
-    expect(hookOptions.onRouteChange).toHaveBeenLastCalledWith({ planId, jobId }, { replace: false });
-    expect(result.current.state.phase).toBe("unavailable");
+    expect(hookOptions.onRouteChange).toHaveBeenLastCalledWith({ planId, jobId }, { replace: true });
+    expect(result.current.state.job?.id).toBe(jobId);
   });
 
   it("allows only an explicitly confirmed overridable security finding and keeps its authority separate", async () => {
@@ -826,8 +804,8 @@ describe("useBackupRecovery", () => {
     );
     expect(api.overrideSecurity).not.toHaveBeenCalled();
     await act(async () => result.current.overrideSecurity("suspicious", "override reason", true));
-    expect(result.current.state).toMatchObject({ phase: "security", error: "unavailable" });
-    await act(async () => result.current.overrideSecurity("suspicious", "override reason", true));
+    expect(result.current.state).toMatchObject({ phase: "authority_unknown", error: null });
+    await expect(result.current.overrideSecurity("suspicious", "override reason", true)).rejects.toThrow("security finding is not overridable");
 
     expect(api.overrideSecurity).toHaveBeenCalledWith("token", expect.objectContaining({
       findingCategory: "suspicious",
@@ -835,18 +813,9 @@ describe("useBackupRecovery", () => {
       proof: "override-proof",
       idempotencyKey: "override-stable-replay-key",
     }));
-    const firstOverride = vi.mocked(api.overrideSecurity).mock.calls[0]?.[1];
-    const replayOverride = vi.mocked(api.overrideSecurity).mock.calls[1]?.[1];
-    expect(replayOverride).toMatchObject({
-      idempotencyKey: firstOverride?.idempotencyKey,
-      proof: firstOverride?.proof,
-    });
+    expect(api.overrideSecurity).toHaveBeenCalledTimes(1);
     expect(hookOptions.ensureStepUpProof).toHaveBeenCalledTimes(1);
-    expect(result.current.state).toMatchObject({
-      phase: "impact",
-      plan: { revision: "9", securityDecision: "admin_override" },
-      preflight: { eligible: true, reasons: [], security: { decision: "admin_override" } },
-    });
+    expect(result.current.state).toMatchObject({ phase: "authority_unknown" });
     expect(JSON.stringify(result.current.state)).not.toContain("override reason");
     expect(JSON.stringify(result.current.state)).not.toContain("override-proof");
   });
@@ -962,6 +931,146 @@ describe("useBackupRecovery", () => {
     expect(getJob).toHaveBeenCalledTimes(3);
     expect(result.current.state.job).toMatchObject({ revision: "13", resultSet: { lifecycle: "revoking" } });
     expect(result.current.state.resultPage).toBeNull();
+  });
+
+  it("keeps an unpersisted external preflight denial on the same target and blocks authorization", async () => {
+    const draft = plan({ state: "draft", revision: "1" });
+    const rejected = preflight({ persisted: false, planRevision: null, preflightId: null,
+      targetMode: null, conflictPolicy: null, eligible: false, reasons: ["node_offline"] });
+    const api = mockApi({
+      createPlan: vi.fn().mockResolvedValue(available({ planId, state: "draft", replay: false })),
+      getPlan: vi.fn().mockResolvedValue(available(draft)),
+      preflight: vi.fn().mockResolvedValueOnce(available(rejected)).mockResolvedValueOnce(available(preflight())),
+    });
+    const hookOptions = options(api);
+    const { result } = renderHook(() => useBackupRecovery(hookOptions));
+    act(() => result.current.open([ref], { repositoryId: draft.repositoryId, catalogGenerationId: "b".repeat(32) }));
+    act(() => result.current.setTarget({ targetMode: "in_place", targetNodeId: 4, targetRootId: "root-1", conflictPolicy: "exact_mirror" }));
+    await act(async () => result.current.createPlan());
+    await act(async () => result.current.runPreflight());
+    expect(result.current.state).toMatchObject({ phase: "preflight_blocked", plan: { id: planId }, preflight: { reasons: ["node_offline"] } });
+    await expect(result.current.authorizeWrite("reason")).rejects.toThrow("recovery preflight unavailable");
+    expect(api.authorizeWrite).not.toHaveBeenCalled();
+    await act(async () => result.current.runPreflight());
+    expect(api.preflight).toHaveBeenLastCalledWith("token", expect.objectContaining({ planId, expectedRevision: "1" }));
+    expect(result.current.state.phase).toBe("impact");
+  });
+
+  it("treats an authorized plan with no confirmed job as unknown after reload", async () => {
+    const api = mockApi({ getPlan: vi.fn().mockResolvedValue(available(plan({ state: "authorized" }))) });
+    const { result } = renderHook(() => useBackupRecovery({ ...options(api), planId }));
+    await waitFor(() => expect(result.current.state.phase).toBe("submission_unknown"));
+    expect(api.getControlledJob).toHaveBeenCalledWith("token", planId, expect.any(AbortSignal));
+    expect(api.execute).not.toHaveBeenCalled();
+  });
+
+  it("retires a stale plan only after checking the original job and preserves the target for a fresh plan", async () => {
+    const draft = plan({ state: "draft", revision: "1" });
+    const canceled = plan({ state: "canceled", revision: "2" });
+    const api = mockApi({
+      createPlan: vi.fn().mockResolvedValue(available({ planId, state: "draft", replay: false })),
+      getPlan: vi.fn().mockResolvedValue(available(draft)),
+      preflight: vi.fn().mockRejectedValue(new ApiError(409, "target changed")),
+      cancelPlan: vi.fn().mockResolvedValue(available(canceled)),
+    });
+    const { result } = renderHook(() => useBackupRecovery(options(api)));
+    act(() => result.current.open([ref], { repositoryId: draft.repositoryId, catalogGenerationId: "b".repeat(32) }));
+    const target = { targetMode: "in_place" as const, targetNodeId: 4, targetRootId: "root-1", conflictPolicy: "exact_mirror" as const };
+    act(() => result.current.setTarget(target));
+    await act(async () => result.current.createPlan());
+    await act(async () => result.current.runPreflight());
+    expect(result.current.state.phase).toBe("plan_stale");
+    await act(async () => result.current.retirePlanForRecheck());
+    expect(api.getControlledJob).toHaveBeenCalledWith("token", planId, expect.any(AbortSignal));
+    expect(api.cancelPlan).toHaveBeenCalledWith("token", expect.objectContaining({ planId, expectedRevision: "1" }));
+    expect(result.current.state).toMatchObject({ phase: "replan_ready", target, plan: { state: "canceled" } });
+    act(() => result.current.beginReplacement());
+    expect(result.current.state).toMatchObject({ phase: "target", plan: null, target });
+    expect(api.createPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not replace a stale plan whose original job lookup fails or whose write authority exists", async () => {
+    const draft = plan({ state: "draft", revision: "1" });
+    const api = mockApi({
+      createPlan: vi.fn().mockResolvedValue(available({ planId, state: "draft", replay: false })),
+      getPlan: vi.fn().mockResolvedValueOnce(available(draft)).mockResolvedValueOnce(available(draft))
+        .mockResolvedValueOnce(available(plan({ state: "authorized", revision: "9" }))),
+      preflight: vi.fn().mockRejectedValue(new ApiError(409, "changed")),
+      getControlledJob: vi.fn().mockRejectedValueOnce(new ApiError(503, "unavailable"))
+        .mockResolvedValueOnce(available({ planId, jobId: null })),
+    });
+    const { result } = renderHook(() => useBackupRecovery(options(api)));
+    act(() => result.current.open([ref], { repositoryId: draft.repositoryId, catalogGenerationId: "b".repeat(32) }));
+    act(() => result.current.setTarget({ targetMode: "in_place", targetNodeId: 4, targetRootId: "root-1", conflictPolicy: "exact_mirror" }));
+    await act(async () => result.current.createPlan());
+    await act(async () => result.current.runPreflight());
+    await act(async () => result.current.retirePlanForRecheck());
+    expect(result.current.state).toMatchObject({ phase: "plan_stale", error: "unavailable" });
+    await act(async () => result.current.retirePlanForRecheck());
+    expect(result.current.state.phase).toBe("submission_unknown");
+    expect(api.cancelPlan).not.toHaveBeenCalled();
+    expect(api.createPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("routes to an existing job instead of retiring a stale plan", async () => {
+    const draft = plan({ state: "draft", revision: "1" });
+    const api = mockApi({
+      createPlan: vi.fn().mockResolvedValue(available({ planId, state: "draft", replay: false })),
+      getPlan: vi.fn().mockResolvedValue(available(draft)),
+      preflight: vi.fn().mockRejectedValue(new ApiError(409, "changed")),
+      getControlledJob: vi.fn().mockResolvedValue(available({ planId, jobId })),
+    });
+    const hookOptions = options(api);
+    const { result } = renderHook(() => useBackupRecovery(hookOptions));
+    act(() => result.current.open([ref], { repositoryId: draft.repositoryId, catalogGenerationId: "b".repeat(32) }));
+    act(() => result.current.setTarget({ targetMode: "in_place", targetNodeId: 4, targetRootId: "root-1", conflictPolicy: "exact_mirror" }));
+    await act(async () => result.current.createPlan());
+    await act(async () => result.current.runPreflight());
+    await act(async () => result.current.retirePlanForRecheck());
+    expect(hookOptions.onRouteChange).toHaveBeenLastCalledWith({ planId, jobId }, { replace: true });
+    expect(api.cancelPlan).not.toHaveBeenCalled();
+  });
+
+  it("reports a recorded write authorization after reading the original plan and job", async () => {
+    const draft = plan({ state: "draft", revision: "1" });
+    const api = mockApi({
+      createPlan: vi.fn().mockResolvedValue(available({ planId, state: "draft", replay: false })),
+      getPlan: vi.fn().mockResolvedValueOnce(available(draft)).mockResolvedValue(available(plan({ state: "authorized", revision: "9" }))),
+      preflight: vi.fn().mockResolvedValue(available(preflight())),
+      authorizeWrite: vi.fn().mockRejectedValue(new ApiError(503, "lost")),
+    });
+    const { result } = renderHook(() => useBackupRecovery(options(api)));
+    act(() => result.current.open([ref], { repositoryId: draft.repositoryId, catalogGenerationId: "b".repeat(32) }));
+    act(() => result.current.setTarget({ targetMode: "in_place", targetNodeId: 4, targetRootId: "root-1", conflictPolicy: "exact_mirror" }));
+    await act(async () => result.current.createPlan());
+    await act(async () => result.current.runPreflight());
+    await act(async () => result.current.authorizeWrite("reason"));
+    await act(async () => { result.current.checkSubmission(); await Promise.resolve(); await Promise.resolve(); });
+    expect(result.current.state).toMatchObject({ phase: "authority_unknown", announcement: "authority_recorded", plan: { state: "authorized", revision: "9" } });
+    expect(api.getControlledJob).toHaveBeenCalledWith("token", planId, expect.any(AbortSignal));
+    expect(api.authorizeWrite).toHaveBeenCalledTimes(1);
+  });
+
+  it("recognizes a recorded security override by its revised plan without replaying it", async () => {
+    const draft = plan({ state: "draft", revision: "1", securityDecision: "block" });
+    const api = mockApi({
+      createPlan: vi.fn().mockResolvedValue(available({ planId, state: "draft", replay: false })),
+      getPlan: vi.fn().mockResolvedValueOnce(available(draft))
+        .mockResolvedValue(available(plan({ state: "preflight_ready", revision: "9", securityDecision: "admin_override" }))),
+      preflight: vi.fn().mockResolvedValue(available(preflight({ eligible: false, reasons: ["security_blocked"],
+        security: { decision: "block", findingCount: 1, overridableCategories: ["suspicious"] } }))),
+      overrideSecurity: vi.fn().mockRejectedValue(new ApiError(503, "lost")),
+    });
+    const { result } = renderHook(() => useBackupRecovery({ ...options(api), ensureStepUpProof: vi.fn().mockResolvedValue("proof") }));
+    act(() => result.current.open([ref], { repositoryId: draft.repositoryId, catalogGenerationId: "b".repeat(32) }));
+    act(() => result.current.setTarget({ targetMode: "in_place", targetNodeId: 4, targetRootId: "root-1", conflictPolicy: "exact_mirror" }));
+    await act(async () => result.current.createPlan());
+    await act(async () => result.current.runPreflight());
+    await act(async () => result.current.overrideSecurity("suspicious", "reason", true));
+    await act(async () => { result.current.checkSubmission(); await Promise.resolve(); await Promise.resolve(); });
+    expect(result.current.state).toMatchObject({ phase: "authority_unknown", announcement: "authority_recorded" });
+    expect(api.getControlledJob).toHaveBeenCalledWith("token", planId, expect.any(AbortSignal));
+    expect(api.overrideSecurity).toHaveBeenCalledTimes(1);
   });
 
   it("reconciles an ambiguous preflight against the exact plan before allowing an explicit same-revision retry", async () => {

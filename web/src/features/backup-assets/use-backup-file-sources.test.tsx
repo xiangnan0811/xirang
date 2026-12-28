@@ -174,7 +174,7 @@ describe("useBackupFileSources", () => {
     expect(composed.mock.calls[0]?.[1]).toEqual({ replace: true });
   });
 
-  it("keeps a retained non-browsable version selected but drops its browsing descendants", async () => {
+  it("keeps the exact location while a retained version is indexing", async () => {
     mocks.resolve.mockResolvedValue({
       status: "available",
       value: {
@@ -198,9 +198,8 @@ describe("useBackupFileSources", () => {
       repositoryId: resolution.repositoryId,
       taskId: resolution.producingTaskId,
       recoveryPointId: resolution.recoveryPointId,
-      parentEntryId: undefined,
-      entryId: undefined,
-      exportJobId: undefined,
+      parentEntryId: route.parentEntryId,
+      entryId: route.entryId,
     }, { replace: true }));
   });
 
@@ -520,6 +519,22 @@ describe("useBackupFileSources", () => {
       parentEntryId: undefined,
       entryId: undefined,
     });
+  });
+
+  it("rechecks an indexed version without changing its requested location", async () => {
+    const indexing = { ...version, browseState: "indexing" as const, catalogCoverage: "building" as const };
+    mocks.versions.mockResolvedValueOnce({ status: "available", value: { items: [indexing], nextCursor: null } })
+      .mockResolvedValue({ status: "available", value: { items: [version], nextCursor: null } });
+    const onRoutePatch = vi.fn();
+    const route = { ...defaultBackupAssetsRouteState("data"), nodeId: node.nodeId, backupSetId: set.backupSetId,
+      repositoryId: version.repositoryId, taskId: version.producingTaskId, recoveryPointId: version.recoveryPointId,
+      parentEntryId: "d".repeat(64), entryId: "e".repeat(64) };
+    const { result } = renderHook(() => useBackupFileSources({ token: "token", route, onRoutePatch }));
+    await waitFor(() => expect(result.current.selectedVersion?.browseState).toBe("indexing"));
+    expect(onRoutePatch).not.toHaveBeenCalled();
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.selectedVersion?.browseState).toBe("browsable"));
+    expect(onRoutePatch).not.toHaveBeenCalled();
   });
 
   it("never patches a non-browsable retained version into active browsing context", async () => {

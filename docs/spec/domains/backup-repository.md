@@ -40,6 +40,8 @@ Task executor 到 Provider 的映射只能在 `backupasset/repository/binding.go
 
 ## API 能力错误
 
+仓库离线时，列表和目录记录不保证内容仍可读取。仓库管理说明挂载、网络和绑定凭据的检查责任；刷新状态只重读记录，重新探测或重连仍由管理员明确选择和确认。不得从最近成功记录推断当前在线。
+
 能力原因必须通过 `ValidateCapabilityReason`，禁止把任意 Provider 文本放入参数。未支持 Provider/端口或缺少 Task artifact 映射 501；关闭、离线、断连、超时、资源上限映射 503，并附安全 correlation ID。输入错误为 400，Operator 无权与不存在的仓库同为 404，身份/绑定/状态冲突为 409，其他 DB/crypto/SSH/protocol 错误为通用 500。
 
 内容 ticket 的更窄原因白名单见[内容交付](backup-content-delivery.md)。失败 probe 仅更新安全 offline/reason，保留最后成功身份、mutable observation、fingerprint 和时间。超预算不能返回部分成功；cursor 签名、范围、revision 或列表指纹漂移不得猜测续页。

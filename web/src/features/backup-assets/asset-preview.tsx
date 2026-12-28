@@ -17,6 +17,7 @@ import type { AuthContextValue } from "@/context/auth-context.shared";
 import type { AssetRef, BackupAsset, BackupContentTicket } from "@/types/domain";
 
 import { presentBackupAssetsCode } from "./backup-assets-presenters";
+import type { BackupArchiveReceipt } from "./use-backup-archive";
 import { selectProcessingRepresentation } from "./backup-assets-processing-state";
 import type { ProcessingPreviewSource } from "./backup-asset-processing-panel";
 import type { BackupAssetsValueResource } from "./use-backup-assets-state";
@@ -212,6 +213,7 @@ export function AssetPreview({
           role={processingRuntime?.role ?? null}
           rememberContentNode={rememberContentNode}
           onMediaError={handleMediaError}
+          onPrepareDownload={onPrepareDownload}
         />
       </div>
       {ticket?.action === "preview" && ticket.truncated ? (
@@ -283,6 +285,7 @@ function ArchiveProcessingSession({
   const archiveFocusFallbackRef = useRef<HTMLElement | null>(null);
   const archiveWorkspaceFocusFallbackRef = useRef<HTMLElement | null>(null);
   const archiveDismissRef = useRef<(() => void) | null>(null);
+  const archiveReceiptRef = useRef<BackupArchiveReceipt | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const archiveOpenRef = useRef(false);
 
@@ -358,6 +361,7 @@ function ArchiveProcessingSession({
                 downloadAllowed={downloadAllowed}
                 online={online}
                 onDismissHandlerRegister={registerArchiveDismissHandler}
+                receiptRef={archiveReceiptRef}
                 onPrepareDownload={onPrepareDownload}
               />
             </Suspense>
@@ -380,6 +384,49 @@ function assetForProcessingPreview(asset: BackupAsset, source: ProcessingPreview
   }
 }
 
+function AttachmentLink({ asset, ticket, onPrepareDownload }: {
+  asset: BackupAsset;
+  ticket: BackupContentTicket;
+  onPrepareDownload: AssetPreviewProps["onPrepareDownload"];
+}) {
+  const { t } = useTranslation();
+  const [requested, setRequested] = useState(false);
+  const deadline = Math.min(Date.parse(ticket.expiresAt), Date.parse(ticket.idleExpiresAt));
+  const [expired, setExpired] = useState(() => Date.now() >= deadline);
+  useEffect(() => {
+    const check = () => { if (Date.now() >= deadline) setExpired(true); };
+    const timer = window.setTimeout(check, Math.max(0, deadline - Date.now()));
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [deadline]);
+  if (expired) return (
+    <div className="max-w-sm space-y-2 text-center">
+      <p role="status" className="text-sm text-muted-foreground">{t("backupAssets.preview.downloadExpired")}</p>
+      <Button type="button" variant="outline" onClick={() => onPrepareDownload(asset)}>{t("backupAssets.preview.prepareDownload")}</Button>
+    </div>
+  );
+  return (
+    <div className="min-w-0 max-w-sm space-y-2 text-center">
+      <a href={ticket.contentUrl} download={asset.name} rel="noreferrer" onClick={(event) => {
+        if (Date.now() >= deadline) {
+          event.preventDefault();
+          setExpired(true);
+        } else setRequested(true);
+      }}
+        className="inline-flex min-h-11 max-w-full items-center gap-2 rounded-md border border-input bg-card px-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35">
+        <Download className="size-4 shrink-0" aria-hidden />
+        <span className="truncate">{t("backupAssets.preview.download", { name: asset.name })}</span>
+      </a>
+      <p className="text-sm text-muted-foreground" role="status">
+        {t(requested ? "backupAssets.preview.downloadRequested" : "backupAssets.preview.downloadReady")}
+      </p>
+    </div>
+  );
+}
+
 function PreviewBody({
   asset,
   resource,
@@ -389,7 +436,9 @@ function PreviewBody({
   role,
   rememberContentNode,
   onMediaError,
+  onPrepareDownload,
 }: {
+  onPrepareDownload: AssetPreviewProps["onPrepareDownload"];
   asset: BackupAsset;
   resource: BackupAssetsValueResource<BackupContentTicket>;
   ticket: BackupContentTicket | null;
@@ -433,15 +482,8 @@ function PreviewBody({
     );
   }
   if (ticket.action === "download" && ticket.renderer === "attachment") {
-    return (
-      <a
-        href={ticket.contentUrl}
-        download={asset.name}
-        className="inline-flex h-9 max-w-full items-center gap-2 rounded-md border border-input bg-card px-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35"
-      >
-        <Download className="size-4 shrink-0" aria-hidden />
-        <span className="truncate">{t("backupAssets.preview.download", { name: asset.name })}</span>
-      </a>
+    return canDownload ? <AttachmentLink key={ticket.contentUrl} asset={asset} ticket={ticket} onPrepareDownload={onPrepareDownload} /> : (
+      <InlineAlert tone="warning">{t("backupAssets.preview.actionsUnavailable")}</InlineAlert>
     );
   }
   if (ticket.action !== "preview") {

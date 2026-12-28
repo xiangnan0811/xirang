@@ -37,7 +37,13 @@ export type BackupRecoveryPhase =
   | "closed"
   | "target"
   | "creating"
+  | "planning_unknown"
   | "preflighting"
+  | "preflight_blocked"
+  | "plan_stale"
+  | "replan_ready"
+  | "submission_unknown"
+  | "authority_unknown"
   | "security"
   | "impact"
   | "authorizing_write"
@@ -209,9 +215,7 @@ function snapshotSelection(refs: readonly AssetRef[]): AssetRef[] {
 }
 
 function isAmbiguous(error: unknown): boolean {
-  if (error instanceof ApiError) return error.status >= 500 && error.status < 600;
-  return error instanceof TypeError ||
-    (error instanceof Error && error.name === "AbortError");
+  return !(error instanceof ApiError) || error.status === 408 || error.status >= 500;
 }
 
 function nextPhaseForJob(job: RecoveryJob): BackupRecoveryPhase {
@@ -251,6 +255,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
   const pendingCreateRef = useRef<PendingCreatePlan | null>(null);
   const pendingExecuteRef = useRef<PendingExecute | null>(null);
   const pendingOverrideRef = useRef<PendingSecurityOverride | null>(null);
+  const unknownAuthorityRef = useRef<{ kind: "write" | "override"; revision: string } | null>(null);
   const authorityProofRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -279,6 +284,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     pendingDeleteRef.current = null;
     pendingExecuteRef.current = null;
     pendingOverrideRef.current = null;
+    unknownAuthorityRef.current = null;
   }, []);
 
   const reset = useCallback(() => {
@@ -351,8 +357,82 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     return value;
   }, [cryptoSource, keyFactory]);
 
+  const reconcileUnknown = useCallback(async (planId: string) => {
+    if (authToken === null || authRole !== "admin" || authTransitioningRef.current) return;
+    const generation = backupAuthGeneration();
+    const { controller, operation } = begin();
+    update((value) => ({ ...value, phase: "submission_unknown", error: null, writeGrant: null }));
+    try {
+      const lookup = await getApi().getControlledJob(authToken, planId, controller.signal);
+      if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      if (lookup.status !== "available" || lookup.value.jobId === null) return;
+      const jobId = lookup.value.jobId;
+      routeChanged({ planId, jobId }, { replace: true });
+      const product = await getApi().getJob(authToken, jobId, controller.signal);
+      if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      if (product.status !== "available" || product.value.id !== jobId || product.value.planId !== planId) return;
+      update((value) => ({ ...value, phase: nextPhaseForJob(product.value), job: product.value, error: null,
+        announcement: `job:${product.value.outcome}` }));
+    } catch {
+      // An unavailable or absent lookup never proves the original submission had no effect.
+    }
+  }, [authRole, authToken, begin, current, getApi, routeChanged, update]);
+
+  const reconcileAuthorityUnknown = useCallback(async (planId: string) => {
+    const previous = stateRef.current.plan;
+    if (authToken === null || authRole !== "admin" || authTransitioningRef.current || previous?.id !== planId) return;
+    const generation = backupAuthGeneration();
+    const { controller, operation } = begin();
+    try {
+      const product = await getApi().getPlan(authToken, planId, controller.signal);
+      if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      if (product.status !== "available" || !samePlanIntent(previous, product.value)) throw new Error("unavailable");
+      const lookup = await getApi().getControlledJob(authToken, planId, controller.signal);
+      if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      if (lookup.status !== "available") throw new Error("unavailable");
+      if (lookup.value.jobId !== null) {
+        routeChanged({ planId, jobId: lookup.value.jobId }, { replace: true });
+        update((value) => ({ ...value, phase: "submission_unknown", plan: product.value, error: null }));
+        return;
+      }
+      if (product.value.state === "executed") {
+        update((value) => ({ ...value, phase: "submission_unknown", plan: product.value, error: null }));
+        return;
+      }
+      const attempt = unknownAuthorityRef.current;
+      const recorded = attempt?.kind === "write" ? product.value.state === "authorized" :
+        attempt?.kind === "override" && product.value.securityDecision === "admin_override" &&
+          BigInt(product.value.revision) > BigInt(attempt.revision);
+      update((value) => ({ ...value, plan: product.value,
+        announcement: recorded ? "authority_recorded" : "authority_unconfirmed", error: null }));
+    } catch {
+      if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      update((value) => ({ ...value, announcement: null, error: "unavailable" }));
+    }
+  }, [authRole, authToken, begin, current, getApi, routeChanged, update]);
+
+  const reconcileDeleteUnknown = useCallback(async (job: RecoveryJob) => {
+    if (authToken === null || authRole !== "admin" || authTransitioningRef.current) return;
+    const generation = backupAuthGeneration();
+    const { controller, operation } = begin();
+    update((value) => ({ ...value, phase: "authority_unknown", error: null }));
+    try {
+      const product = await getApi().getJob(authToken, job.id, controller.signal);
+      if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      if (product.status !== "available" || product.value.id !== job.id || product.value.planId !== job.planId) return;
+      const sameCheckpoint = product.value.deleteCheckpoint?.id === job.deleteCheckpoint?.id &&
+        product.value.deleteCheckpoint?.attemptId === job.deleteCheckpoint?.attemptId;
+      update((value) => ({ ...value, job: product.value,
+        phase: sameCheckpoint ? "authority_unknown" : nextPhaseForJob(product.value), error: null }));
+    } catch {
+      // A failed read cannot resolve whether the authorization took effect.
+    }
+  }, [authRole, authToken, begin, current, getApi, update]);
+
   const reconcilePlan = useCallback(async (planId: string) => {
-    if (authToken === null || authRole !== "admin" || !/^[0-9a-f]{32}$/.test(planId) || !pageVisible() || authTransitioningRef.current) return;
+    if (authToken === null || authRole !== "admin" || !/^[0-9a-f]{32}$/.test(planId) || !pageVisible() || authTransitioningRef.current ||
+      (["authority_unknown", "plan_stale", "replan_ready"].includes(stateRef.current.phase) && stateRef.current.plan?.id === planId) ||
+      (stateRef.current.phase === "target" && stateRef.current.plan === null && stateRef.current.selection.length > 0)) return;
     const generation = backupAuthGeneration();
     const { controller, operation } = begin();
     try {
@@ -362,7 +442,24 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
         return;
       }
-      update((value) => ({ ...value, phase: "target", plan: product.value, error: null }));
+      try {
+        const lookup = await getApi().getControlledJob(authToken, planId, controller.signal);
+        if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+        if (lookup.status !== "available") {
+          update((value) => ({ ...value, phase: "submission_unknown", plan: product.value, error: null }));
+          return;
+        }
+        if (lookup.value.jobId !== null) {
+          routeChanged({ planId, jobId: lookup.value.jobId }, { replace: true });
+          update((value) => ({ ...value, phase: "submission_unknown", plan: product.value, error: null }));
+          return;
+        }
+        update((value) => ({ ...value, phase: ["authorized", "executed"].includes(product.value.state)
+          ? "submission_unknown" : "target", plan: product.value, error: null }));
+      } catch {
+        if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+        update((value) => ({ ...value, phase: "submission_unknown", plan: product.value, error: null }));
+      }
     } catch (error) {
       if (!current(operation) || (error instanceof Error && error.name === "AbortError")) return;
       const classified = classifyError(error);
@@ -382,7 +479,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
         return;
       }
-      if (routePlanId !== undefined && product.value.planId !== routePlanId) {
+      if (product.value.id !== jobId || (routePlanId !== undefined && product.value.planId !== routePlanId)) {
         update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
         return;
       }
@@ -398,7 +495,9 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
       }
       update((value) => ({
         ...value,
-        phase: nextPhaseForJob(product.value),
+        phase: value.phase === "authority_unknown" && value.job?.deleteCheckpoint?.id === product.value.deleteCheckpoint?.id &&
+          value.job?.deleteCheckpoint?.attemptId === product.value.deleteCheckpoint?.attemptId
+          ? "authority_unknown" : nextPhaseForJob(product.value),
         plan: recoveredPlan,
         job: product.value,
         error: null,
@@ -419,13 +518,13 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     }
   }, [authRole, authToken, begin, current, getApi, pollIntervalMs, routeChanged, routePlanId, update]);
 
-  const open = useCallback((refs: readonly AssetRef[], source: RecoverySourceContext) => {
+  const open = useCallback((refs: readonly AssetRef[], source: RecoverySourceContext, target: RecoveryTargetDraft | null = null) => {
     const selection = snapshotSelection(refs);
     if (!/^[0-9a-f]{32}$/.test(source.repositoryId) || !/^[0-9a-f]{32}$/.test(source.catalogGenerationId)) {
       throw new Error("invalid recovery source");
     }
     reset();
-    update({ ...initialState(), phase: "target", selection, source: { ...source } });
+    update({ ...initialState(), phase: "target", selection, source: { ...source }, target });
   }, [reset, update]);
 
   const setTarget = useCallback((target: RecoveryTargetDraft) => {
@@ -434,13 +533,15 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
       (target.conflictPolicy === "exact_mirror" && target.targetMode !== "in_place")) {
       throw new Error("invalid recovery target");
     }
-    update((value) => ({ ...value, target: { ...target }, error: null }));
+    // The wizard submits the selected target in the same event as this update.
+    stateRef.current = { ...stateRef.current, target: { ...target }, error: null };
+    update(stateRef.current);
   }, [update]);
 
   const createPlan = useCallback(async () => {
     const before = stateRef.current;
-    if (options.token === null || options.role !== "admin" || before.source === null || before.target === null ||
-      before.selection.length === 0) throw new Error("recovery unavailable");
+    if (options.token === null || options.role !== "admin" || before.phase !== "target" || before.plan !== null ||
+      before.source === null || before.target === null || before.selection.length === 0) throw new Error("recovery unavailable");
     const { controller, operation } = begin();
     update((value) => ({ ...value, phase: "creating", error: null }));
     const binding = JSON.stringify({
@@ -453,6 +554,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
       pending = { binding, idempotencyKey: newKey("create") };
       pendingCreateRef.current = pending;
     }
+    let durablePlanId: string | null = null;
     try {
       const receipt = await getApi().createPlan(options.token, {
         repositoryId: before.source.repositoryId,
@@ -465,30 +567,33 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
       });
       if (!current(operation)) return;
       if (receipt.status !== "available") {
-        pendingCreateRef.current = null;
-        update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
+        update((value) => ({ ...value, phase: "planning_unknown", error: null }));
         return;
       }
+      durablePlanId = receipt.value.planId;
+      options.onRouteChange({ planId: durablePlanId, jobId: null }, { replace: false });
       pendingCreateRef.current = null;
-      const product = await getApi().getPlan(options.token, receipt.value.planId, controller.signal);
+      const product = await getApi().getPlan(options.token, durablePlanId, controller.signal);
       if (!current(operation)) return;
       if (product.status !== "available") {
         update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
         return;
       }
       update((value) => ({ ...value, phase: "target", plan: product.value, announcement: "plan_created" }));
-      options.onRouteChange({ planId: product.value.id, jobId: null }, { replace: false });
     } catch (error) {
       if (!current(operation)) return;
       const ambiguous = isAmbiguous(error);
       if (!ambiguous) pendingCreateRef.current = null;
-      update((value) => ({ ...value, phase: ambiguous ? "target" : "error", error: classifyError(error) }));
+      update((value) => ({ ...value, phase: ambiguous && durablePlanId === null ? "planning_unknown" : "error",
+        error: ambiguous && durablePlanId === null ? null : classifyError(error) }));
     }
   }, [begin, current, getApi, newKey, options, update]);
 
   const runPreflight = useCallback(async () => {
     const before = stateRef.current;
-    if (options.token === null || before.plan === null) throw new Error("recovery plan unavailable");
+    if (options.token === null || before.plan === null || !["target", "preflight_blocked"].includes(before.phase)) {
+      throw new Error("recovery plan unavailable");
+    }
     const { controller, operation } = begin();
     update((value) => ({ ...value, phase: "preflighting", error: null }));
     try {
@@ -496,21 +601,26 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         planId: before.plan.id, expectedRevision: before.plan.revision, signal: controller.signal,
       });
       if (!current(operation)) return;
-      if (product.status !== "available" || !product.value.persisted || product.value.planRevision === null) {
+      if (product.status !== "available" || product.value.planId !== before.plan.id) {
         update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
         return;
       }
       update((value) => ({
         ...value,
-        phase: product.value.security.decision === "block" ? "security" : "impact",
-        plan: value.plan === null ? null : { ...value.plan, revision: product.value.planRevision! },
+        phase: !product.value.persisted || (product.value.security.decision !== "block" && !product.value.eligible)
+          ? "preflight_blocked" : product.value.security.decision === "block" ? "security" : "impact",
+        plan: value.plan === null || product.value.planRevision === null ? value.plan : { ...value.plan, revision: product.value.planRevision },
         preflight: product.value,
         announcement: "preflight_complete",
       }));
     } catch (error) {
       if (!current(operation)) return;
       if (!isAmbiguous(error)) {
-        update((value) => ({ ...value, phase: "error", error: classifyError(error) }));
+        if (error instanceof ApiError && error.status === 409) {
+          update((value) => ({ ...value, phase: "plan_stale", error: null }));
+        } else {
+          update((value) => ({ ...value, phase: "error", error: classifyError(error) }));
+        }
         return;
       }
       try {
@@ -535,11 +645,63 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     }
   }, [begin, current, getApi, options.token, update]);
 
+  const retirePlanForRecheck = useCallback(async () => {
+    const before = stateRef.current;
+    if (authToken === null || authRole !== "admin" || authTransitioningRef.current || before.plan === null ||
+      !["plan_stale", "authority_unknown"].includes(before.phase) || before.job !== null) return;
+    const generation = backupAuthGeneration();
+    const { controller, operation } = begin();
+    try {
+      const product = await getApi().getPlan(authToken, before.plan.id, controller.signal);
+      if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      if (product.status !== "available" || !samePlanIntent(before.plan, product.value)) throw new Error("unavailable");
+      const original = product.value;
+      const lookup = await getApi().getControlledJob(authToken, original.id, controller.signal);
+      if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      if (lookup.status !== "available") throw new Error("unavailable");
+      if (lookup.value.jobId !== null) {
+        routeChanged({ planId: original.id, jobId: lookup.value.jobId }, { replace: true });
+        update((value) => ({ ...value, phase: "submission_unknown", plan: original, error: null }));
+        return;
+      }
+      if (original.state === "executed" || (before.phase === "plan_stale" && original.state === "authorized")) {
+        update((value) => ({ ...value, phase: "submission_unknown", plan: original, error: null }));
+        return;
+      }
+      let retired = original;
+      if (["draft", "preflight_ready", "authorized"].includes(original.state)) {
+        const canceled = await getApi().cancelPlan(authToken, {
+          planId: original.id, expectedRevision: original.revision, signal: controller.signal,
+        });
+        if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+        if (canceled.status !== "available" || !samePlanIntent(original, canceled.value) || canceled.value.state !== "canceled") {
+          throw new Error("unavailable");
+        }
+        retired = canceled.value;
+      } else if (!["canceled", "expired", "superseded"].includes(original.state)) {
+        throw new Error("unavailable");
+      }
+      clearSensitive();
+      update((value) => ({ ...value, phase: "replan_ready", plan: retired, preflight: null, writeGrant: null,
+        announcement: null, error: null }));
+    } catch {
+      if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      update((value) => ({ ...value, error: "unavailable" }));
+    }
+  }, [authRole, authToken, begin, clearSensitive, current, getApi, routeChanged, update]);
+
+  const beginReplacement = useCallback(() => {
+    const before = stateRef.current;
+    if (before.phase !== "replan_ready" || before.selection.length === 0 || before.source === null || before.target === null) return;
+    update((value) => ({ ...value, phase: "target", plan: null, preflight: null, error: null, announcement: null }));
+  }, [update]);
+
   const authorizeWrite = useCallback(async (reason: string) => {
     const before = stateRef.current;
     const preflight = before.preflight;
     if (options.token === null || options.ensureStepUpProof === undefined || before.plan === null ||
-      preflight?.preflightId === null || preflight?.preflightId === undefined || preflight.planRevision === null) {
+      preflight?.preflightId === null || preflight?.preflightId === undefined || preflight.planRevision === null ||
+      !preflight.eligible || before.phase !== "impact") {
       throw new Error("recovery preflight unavailable");
     }
     const generation = openSensitive();
@@ -569,9 +731,11 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     try {
       const product = await getApi().authorizeWrite(options.token, { ...pending, signal: controller.signal });
       if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
-      if (product.status !== "available" || product.value.grant === null || product.value.operation !== "write_authorize") {
+      if (product.status !== "available" || product.value.planId !== before.plan.id ||
+          product.value.grant === null || product.value.operation !== "write_authorize") {
         clearSensitive();
-        update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
+        unknownAuthorityRef.current = { kind: "write", revision: before.plan.revision };
+        update((value) => ({ ...value, phase: "authority_unknown", announcement: null, error: null }));
         return;
       }
       pending.grant = { ...product.value.grant };
@@ -591,8 +755,9 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         return;
       }
       const ambiguous = isAmbiguous(error);
-      if (!ambiguous) clearSensitive();
-      update((value) => ({ ...value, phase: ambiguous ? "impact" : "error", error: classifyError(error) }));
+      clearSensitive();
+      if (ambiguous) unknownAuthorityRef.current = { kind: "write", revision: before.plan.revision };
+      update((value) => ({ ...value, phase: ambiguous ? "authority_unknown" : "error", announcement: null, error: ambiguous ? null : classifyError(error) }));
     }
   }, [begin, clearSensitive, current, getApi, newKey, noteSensitiveDenial, openSensitive, options, update]);
 
@@ -604,7 +769,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     const before = stateRef.current;
     const preflight = before.preflight;
     if (!confirmed) throw new Error("security override confirmation required");
-    if (options.token === null || options.ensureStepUpProof === undefined || before.plan === null ||
+    if (options.token === null || options.ensureStepUpProof === undefined || before.plan === null || before.phase !== "security" ||
       preflight?.persisted !== true || preflight.preflightId === null || preflight.planRevision === null ||
       preflight.security.decision !== "block" ||
       !preflight.security.overridableCategories.includes(findingCategory)) {
@@ -640,7 +805,8 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
       if (product.status !== "available" || product.value.operation !== "security_override" ||
         product.value.planId !== before.plan.id || product.value.grant !== null) {
         pendingOverrideRef.current = null;
-        update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
+        unknownAuthorityRef.current = { kind: "override", revision: before.plan.revision };
+        update((value) => ({ ...value, phase: "authority_unknown", announcement: null, error: null }));
         return;
       }
       pendingOverrideRef.current = null;
@@ -648,7 +814,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
       const eligible = remainingReasons.length === 0;
       update((value) => ({
         ...value,
-        phase: eligible ? "impact" : "security",
+        phase: eligible ? "impact" : "preflight_blocked",
         plan: value.plan === null ? null : {
           ...value.plan, revision: product.value.planRevision, securityDecision: "admin_override",
         },
@@ -668,25 +834,55 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         return;
       }
       const ambiguous = isAmbiguous(error);
-      if (!ambiguous) pendingOverrideRef.current = null;
-      update((value) => ({ ...value, phase: ambiguous ? "security" : "error", error: classifyError(error) }));
+      pendingOverrideRef.current = null;
+      if (ambiguous) unknownAuthorityRef.current = { kind: "override", revision: before.plan.revision };
+      update((value) => ({ ...value, phase: ambiguous ? "authority_unknown" : "error", announcement: null, error: ambiguous ? null : classifyError(error) }));
     }
   }, [begin, current, getApi, newKey, noteSensitiveDenial, openSensitive, options, update]);
 
   const execute = useCallback(async () => {
     const before = stateRef.current;
     const pending = pendingWriteRef.current;
-    if (options.token === null || options.ensureStepUpProof === undefined || before.plan === null ||
+    if (options.token === null || options.ensureStepUpProof === undefined || before.plan === null || before.phase !== "impact" ||
       before.preflight?.preflightId === null || before.preflight?.preflightId === undefined || pending?.grant === null ||
       pending === null) throw new Error("write authority unavailable");
     const generation = openSensitive();
     if (generation === null) return;
+    const lookupRun = begin();
+    update((value) => ({ ...value, phase: "executing", error: null }));
+    try {
+      const lookup = await getApi().getControlledJob(options.token, before.plan.id, lookupRun.controller.signal);
+      if (!current(lookupRun.operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+      if (lookup.status !== "available") {
+        update((value) => ({ ...value, phase: "impact", error: "unavailable" }));
+        return;
+      }
+      if (lookup.value.jobId !== null) {
+        clearSensitive();
+        options.onRouteChange({ planId: before.plan.id, jobId: lookup.value.jobId }, { replace: true });
+        update((value) => ({ ...value, phase: "submission_unknown", writeGrant: null }));
+        return;
+      }
+    } catch {
+      if (current(lookupRun.operation) && backupSensitiveCurrent(generation) && !authTransitioningRef.current) {
+        update((value) => ({ ...value, phase: "impact", error: "unavailable" }));
+      }
+      return;
+    }
     let executePending = pendingExecuteRef.current;
     if (executePending === null || executePending.planId !== before.plan.id ||
       executePending.preflightId !== before.preflight.preflightId ||
       executePending.expectedRevision !== before.plan.revision || executePending.grantId !== pending.grant.id) {
       const proofOperation = ++authorityProofRef.current;
-      const proof = await options.ensureStepUpProof(STEP_UP_ACTIONS.assetRecover, { persist: false, reuseCached: false });
+      let proof: string;
+      try {
+        proof = await options.ensureStepUpProof(STEP_UP_ACTIONS.assetRecover, { persist: false, reuseCached: false });
+      } catch (error) {
+        if (current(lookupRun.operation) && backupSensitiveCurrent(generation) && !authTransitioningRef.current) {
+          update((value) => ({ ...value, phase: "impact" }));
+        }
+        throw error;
+      }
       if (!mountedRef.current || proofOperation !== authorityProofRef.current) return;
       if (!backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
       executePending = {
@@ -716,9 +912,10 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         signal: controller.signal,
       });
       if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
-      if (product.status !== "available" || product.value.operation !== "execute" || product.value.jobId === null) {
+      if (product.status !== "available" || product.value.planId !== before.plan.id ||
+          product.value.operation !== "execute" || product.value.jobId === null) {
         clearSensitive();
-        update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
+        await reconcileUnknown(before.plan.id);
         return;
       }
       durableJobId = product.value.jobId;
@@ -727,7 +924,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
       update((value) => ({ ...value, phase: "progress", writeGrant: null, announcement: "job_created" }));
       const loaded = await getApi().getJob(options.token, durableJobId, controller.signal);
       if (!current(operation)) return;
-      if (loaded.status !== "available") {
+      if (loaded.status !== "available" || loaded.value.id !== durableJobId || loaded.value.planId !== before.plan.id) {
         update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
         return;
       }
@@ -748,16 +945,17 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         return;
       }
       const ambiguous = isAmbiguous(error);
-      if (!ambiguous) clearSensitive();
-      update((value) => ({ ...value, phase: ambiguous ? "impact" : "error", error: classifyError(error) }));
+      clearSensitive();
+      if (ambiguous) await reconcileUnknown(before.plan.id);
+      else update((value) => ({ ...value, phase: "error", error: classifyError(error), writeGrant: null }));
     }
-  }, [begin, clearSensitive, current, getApi, newKey, noteSensitiveDenial, openSensitive, options, update]);
+  }, [begin, clearSensitive, current, getApi, newKey, noteSensitiveDenial, openSensitive, options, reconcileUnknown, update]);
 
   const authorizeExactMirrorDelete = useCallback(async (reason: string, confirmed: boolean) => {
     const before = stateRef.current;
     const checkpoint = before.job?.deleteCheckpoint;
     if (!confirmed || options.token === null || options.ensureStepUpProof === undefined || before.job === null ||
-      before.plan === null || checkpoint == null || before.job.targetMode !== "in_place") {
+      before.plan === null || before.phase !== "delete_authorization" || checkpoint == null || before.job.targetMode !== "in_place") {
       throw new Error("delete confirmation unavailable");
     }
     const generation = openSensitive();
@@ -792,7 +990,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
       if (product.status !== "available" || product.value.operation !== "exact_mirror_delete_authorize" ||
         product.value.jobId !== before.job.id) {
         pendingDeleteRef.current = null;
-        update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
+        await reconcileDeleteUnknown(before.job);
         return;
       }
       pendingDeleteRef.current = null;
@@ -810,14 +1008,11 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         return;
       }
       const ambiguous = isAmbiguous(error);
-      if (!ambiguous) pendingDeleteRef.current = null;
-      update((value) => ({
-        ...value,
-        phase: ambiguous ? "delete_authorization" : "error",
-        error: classifyError(error),
-      }));
+      pendingDeleteRef.current = null;
+      if (ambiguous) await reconcileDeleteUnknown(before.job);
+      else update((value) => ({ ...value, phase: "error", error: classifyError(error) }));
     }
-  }, [begin, current, getApi, newKey, noteSensitiveDenial, openSensitive, options, update]);
+  }, [begin, current, getApi, newKey, noteSensitiveDenial, openSensitive, options, reconcileDeleteUnknown, update]);
 
   const loadJobItems = useCallback(async (page: number, pageSize = 25) => {
     const job = stateRef.current.job;
@@ -958,7 +1153,10 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         return;
       }
       update((value) => ({ ...value, ticket: product.value, error: null }));
-      options.onDownloadTicket?.(product.value);
+      if (options.onDownloadTicket) {
+        options.onDownloadTicket(product.value);
+        update((value) => ({ ...value, announcement: "download_handoff" }));
+      }
     } catch (error) {
       if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
       const denial = backupSensitiveDenialFromError(error);
@@ -1166,9 +1364,20 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     setTarget,
     createPlan,
     runPreflight,
+    retirePlanForRecheck,
+    beginReplacement,
     overrideSecurity,
     authorizeWrite,
     execute,
+    checkSubmission: () => {
+      if (stateRef.current.phase === "submission_unknown" && stateRef.current.plan !== null) {
+        void reconcileUnknown(stateRef.current.plan.id);
+      } else if (stateRef.current.phase === "authority_unknown" && stateRef.current.job?.deleteCheckpoint) {
+        void reconcileDeleteUnknown(stateRef.current.job);
+      } else if (stateRef.current.phase === "authority_unknown" && stateRef.current.plan !== null) {
+        void reconcileAuthorityUnknown(stateRef.current.plan.id);
+      }
+    },
     authorizeExactMirrorDelete,
     loadJobItems,
     loadJobResults,

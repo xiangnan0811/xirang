@@ -189,15 +189,29 @@ export function AssetBrowser({
         />
       </div>
 
-      {state.result.status === "ready" && state.result.coverage === "partial" ? (
+      {state.result.status === "ready" && state.result.coverage !== "complete" ? (
         <InlineAlert tone="info" className="m-2 shrink-0">
-          {t("backupAssets.states.partialCoverage")}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span>{t(`backupAssets.states.${state.result.coverage}Coverage`)}</span>
+            {onRefreshResults ? (
+              <Button type="button" variant="outline" size="sm" onClick={onRefreshResults}>
+                {t("backupAssets.sources.recheck")}
+              </Button>
+            ) : null}
+          </div>
         </InlineAlert>
       ) : null}
 
       {state.result.status === "failed" && state.result.rows.length > 0 ? (
         <InlineAlert tone="critical" className="m-2 shrink-0">
-          {t(state.result.error?.translationKey ?? "backupAssets.errors.unknown")}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span>{t(state.result.error?.translationKey ?? "backupAssets.errors.unknown")}</span>
+            {state.result.nextCursor ? (
+              <Button type="button" variant="outline" size="sm" onClick={onLoadMore}>{t("common.retry")}</Button>
+            ) : onRefreshResults ? (
+              <Button type="button" variant="outline" size="sm" onClick={onRefreshResults}>{t("common.retry")}</Button>
+            ) : null}
+          </div>
         </InlineAlert>
       ) : null}
 
@@ -216,7 +230,7 @@ export function AssetBrowser({
 
       {state.result.nextCursor && (state.result.status !== "failed" || state.result.rows.length > 0) ? (
         <div className="flex h-11 shrink-0 items-center justify-center border-t border-border">
-          <Button type="button" variant="ghost" size="sm" className="touch-target min-h-11 lg:min-h-8" onClick={onLoadMore}>
+          <Button type="button" variant="ghost" size="sm" className="touch-target min-h-11 lg:min-h-8" disabled={state.result.status === "loading"} onClick={onLoadMore}>
             {state.result.status === "loading" ? (
               <LoaderCircle className="size-4 animate-spin" aria-hidden />
             ) : (

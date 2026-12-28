@@ -40,6 +40,8 @@ Catalog `security_state=sealed` 证明 locator 已认证加密，不是非秘密
 
 ## 前端闭合映射与隐私
 
+部分覆盖和索引中不能解释为无匹配。复查沿用已提交的查询与范围，保留未提交的输入；后续页失败保留已展示的行并按原游标重试。按版本打开文件须取得该版本准确条目的父目录，迟到响应不能改变新选择。离线或索引期间保留原恢复点和定位信息，复查不自动切换到最新版本。
+
 - Search response 作为完整产品原子校验：opaque 32-hex point/ID、64-hex entry、复合 AssetRef 一致、safe integer、UTC、schema/enums、hit field 不重复、generation/revision、coverage/total/authoritative-empty 耦合。坏字段不逐个默认修复，整投影 blocked。
 - content/OCR hit、snippet、suggestion 必须 `capabilities.content=true`；`permissions.secret_reveal=false` 不否认服务端已授权的 non-secret 内容命中，浏览器不猜 classification。
 - 出现 retained count 时必须整数 `>=1`，保留到 result-row 的 `retainedVersionCount`；0/负/小数/缺失成员阻整个响应。未知 overlay lifecycle/reason/version 同样 blocked。saved-search ID 不是 32-hex 则 request 前拒绝。

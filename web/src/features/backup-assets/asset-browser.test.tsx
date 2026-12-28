@@ -530,8 +530,22 @@ describe("AssetBrowser", () => {
 
     expect(screen.getByText("retained-page.yaml")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Load more|加载更多/ }));
+    await user.click(screen.getByRole("button", { name: /^(Retry|重试)$/ }));
     expect(onLoadMore).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks incomplete search results without changing the search scope", async () => {
+    const state = createInitialBackupAssetsState({
+      ...defaultBackupAssetsRouteState("data"), view: "search", scope: "all_retained", sort: "relevance", direction: "desc",
+    });
+    state.result = { ...state.result, status: "ready", requestKey: "search", coverage: "building" };
+    const onRefreshResults = vi.fn();
+    const onRoutePatch = vi.fn();
+    render(<AssetBrowser state={state} onRoutePatch={onRoutePatch} onSearch={vi.fn()} onSearchDraftChange={vi.fn()}
+      onToggleSelection={vi.fn()} onClearSelection={vi.fn()} onOpen={vi.fn()} onLoadMore={vi.fn()} onRefreshResults={onRefreshResults} />);
+    await userEvent.click(screen.getByRole("button", { name: /Check again|重新检查/ }));
+    expect(onRefreshResults).toHaveBeenCalledOnce();
+    expect(onRoutePatch).not.toHaveBeenCalled();
   });
 
   it("offers first-page Retry through refreshResults", async () => {

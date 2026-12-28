@@ -83,6 +83,10 @@ function BackupsDataWorkspace({
   const { t } = useTranslation();
   const { token, role, userId, ensureStepUpProof, clearStepUpProof, totpEnabled, authTransitioning } = useAuth();
   const navigate = useNavigate();
+  const { state: navigation } = useLocation();
+  const replacement = route.recoveryPointId && navigation?.originalPointId === route.recoveryPointId &&
+    typeof navigation.retiredPlanId === "string" && /^[0-9a-f]{32}$/.test(navigation.retiredPlanId)
+    ? { retiredPlanId: navigation.retiredPlanId as string, originalPointId: route.recoveryPointId } : null;
   const [preferences, setPreferences] = useState(readBackupAssetsPreferences);
   const layout = resolveBackupAssetsLayout(
     routeHasExplicitLayout ? route.layout : undefined,
@@ -93,8 +97,8 @@ function BackupsDataWorkspace({
   useEffect(() => {
     if (routeHasExplicitLayout || layout === route.layout) return;
     const result = updateBackupAssetsRoute(route, { layout });
-    navigate(result.status === "valid" ? result.href : result.safePath, { replace: true });
-  }, [layout, navigate, route, routeHasExplicitLayout]);
+    navigate(result.status === "valid" ? result.href : result.safePath, { replace: true, state: navigation });
+  }, [layout, navigate, navigation, route, routeHasExplicitLayout]);
 
   const handleRoutePatch = (patch: Partial<typeof resolvedRoute>, options?: { replace?: boolean }) => {
     const result = updateBackupAssetsRoute(resolvedRoute, patch);
@@ -105,6 +109,7 @@ function BackupsDataWorkspace({
     }
     navigate(result.status === "valid" ? result.href : result.safePath, {
       replace: options?.replace === true || (result.status === "valid" && result.replace === true),
+      state: result.status === "valid" && result.state.page === "data" && result.state.recoveryPointId === replacement?.originalPointId ? replacement : null,
     });
   };
 
@@ -114,8 +119,13 @@ function BackupsDataWorkspace({
   };
 
   const fileSources = useBackupFileSources({ token, route: resolvedRoute, onRoutePatch: handleRoutePatch });
-  const browseState = fileSources.requestedPointUnavailable ? "unavailable" : fileSources.selectedVersion?.browseState ?? null;
-  const controllerRoute = gateBackupAssetsBrowseRoute(resolvedRoute, browseState);
+  const browseState = fileSources.requestedPointUnavailable ||
+    (resolvedRoute.recoveryPointId !== undefined &&
+      (fileSources.status === "loading" || fileSources.status === "blocked" || fileSources.status === "permission_denied"))
+    ? "unavailable"
+    : fileSources.selectedVersion?.browseState ?? null;
+  const allRetainedSearch = resolvedRoute.view === "search" && resolvedRoute.scope === "all_retained";
+  const controllerRoute = allRetainedSearch ? resolvedRoute : gateBackupAssetsBrowseRoute(resolvedRoute, browseState);
   const controller = useBackupAssetsState({
     token,
     role,
@@ -129,7 +139,7 @@ function BackupsDataWorkspace({
   });
   const sourceWorkspaceUnavailable =
     fileSources.status === "blocked" || fileSources.status === "permission_denied" ||
-    (browseState !== null && browseState !== "browsable");
+    (browseState !== null && browseState !== "browsable" && !allRetainedSearch);
   const showOnboarding = Boolean(token) &&
     fileSources.status === "empty" &&
     !fileSources.hasMoreNodes &&
@@ -195,6 +205,7 @@ function BackupsDataWorkspace({
             paginationPermissionDenied={fileSources.paginationPermissionDenied}
             canRetry={fileSources.canRetry}
             onRetry={fileSources.retry}
+            onRecheck={fileSources.retry}
             versionAction={(
               <BackupFileSourceCompare
                 token={token}
@@ -216,6 +227,7 @@ function BackupsDataWorkspace({
             <BackupAssetsWorkspace
               controller={controller}
               preferences={preferences}
+              retiredPlanId={replacement?.retiredPlanId}
               processingRuntime={{ token, role, userId, ensureStepUpProof, totpEnabled, authTransitioning }}
               onRoutePatch={handleRoutePatch}
               onReturnOverview={() => navigate("/app/backups/overview")}

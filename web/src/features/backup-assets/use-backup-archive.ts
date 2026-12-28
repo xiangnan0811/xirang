@@ -19,12 +19,12 @@ import type {
   BackupArchiveMemberStatus,
   BackupExportDownloadTicket,
 } from "@/types/domain";
-import type { createBackupArchiveApi } from "@/lib/api/backup-archive-api";
+import type { BackupArchiveApi } from "@/lib/api/backup-archive-api";
 
-export type BackupArchiveApi = ReturnType<typeof createBackupArchiveApi>;
+export type { BackupArchiveApi } from "@/lib/api/backup-archive-api";
 
 export type BackupArchivePhase = "closed" | "indexing" | "review" | "creating" | "active" | "terminal" | "error";
-export type BackupArchiveError = "forbidden" | "not_found" | "unavailable" | "invalid" | "secure_transport_required" | "totp_required" | "auth_transitioning";
+export type BackupArchiveError = "forbidden" | "not_found" | "unavailable" | "invalid" | "secure_transport_required" | "totp_required" | "auth_transitioning" | "create_unknown" | "cancel_unknown";
 
 export interface BackupArchiveState {
   phase: BackupArchivePhase;
@@ -37,6 +37,17 @@ export interface BackupArchiveState {
   error: BackupArchiveError | null;
 }
 
+export interface BackupArchiveReceipt {
+  assetKey: string;
+  token: string;
+  generation: number;
+  index: BackupArchiveIndex;
+  memberId: string;
+  outcome: Promise<{ requestId: string } | { error: BackupArchiveError }>;
+  cancelPending?: Promise<void>;
+  cancelUnknown?: boolean;
+}
+
 export interface UseBackupArchiveOptions {
   token: string | null;
   role: AuthRole | null;
@@ -45,38 +56,12 @@ export interface UseBackupArchiveOptions {
   totpEnabled?: boolean;
   authTransitioning?: boolean;
   api?: BackupArchiveApi;
+  receiptRef?: { current: BackupArchiveReceipt | null };
   contentAvailable?: boolean;
   downloadAllowed?: boolean;
   online?: boolean;
   onPrepareDownload: (ref: AssetRef) => void | Promise<void>;
   onDownloadTicket?: (ticket: BackupExportDownloadTicket) => void;
-}
-
-interface ArchiveAssetBinding {
-  key: string | null;
-  ref: AssetRef | null;
-  token: string | null;
-}
-
-interface AbandonedRequestBinding {
-  ref: AssetRef;
-  token: string;
-  indexRevision: string;
-  requestId: string;
-}
-
-interface PendingArchiveCreate {
-  assetKey: string;
-  ref: AssetRef;
-  indexRevision: string;
-  memberId: string;
-  idempotencyKey: string;
-}
-
-interface PendingCreateTeardownReconciliation {
-  request: PendingArchiveCreate;
-  operation: number;
-  reconcile: () => void;
 }
 
 const OPAQUE_ID = /^[0-9a-f]{32}$/;
@@ -136,52 +121,6 @@ function sameFallback(left: BackupArchiveFallback, right: BackupArchiveFallback)
   return left.action === right.action && left.reason === right.reason;
 }
 
-function freezeAbandonedRequest(
-  state: BackupArchiveState,
-  asset: ArchiveAssetBinding,
-): AbandonedRequestBinding | null {
-  const requestId = state.requestId;
-  const indexRevision = state.index?.indexRevision;
-  if (
-    (state.phase !== "active" && state.phase !== "error") ||
-    !requestId ||
-    !indexRevision ||
-    !asset.token ||
-    !asset.ref
-  ) {
-    return null;
-  }
-  return {
-    ref: { ...asset.ref },
-    token: asset.token,
-    indexRevision,
-    requestId,
-  };
-}
-
-async function reconcileCanceledCreate(
-  api: BackupArchiveApi,
-  token: string,
-  ref: AssetRef,
-  indexRevision: string,
-  requestId: string,
-): Promise<void> {
-  try {
-    await api.cancel(token, ref, indexRevision, requestId, new AbortController().signal);
-  } catch {
-    // Do not resurrect the canceled UI operation when reconciliation cannot complete.
-  }
-}
-
-function isAmbiguousCreateFailure(error: unknown): boolean {
-  if (error instanceof ApiError) return error.status >= 500 && error.status < 600;
-  if (error instanceof TypeError) return true;
-  return (
-    (typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "AbortError") ||
-    (error instanceof Error && error.name === "AbortError")
-  );
-}
-
 export function useBackupArchive(options: UseBackupArchiveOptions) {
   const [state, setState] = useState<BackupArchiveState>(initialState);
   const { ensureStepUpProof, onDownloadTicket, role, token } = options;
@@ -199,15 +138,13 @@ export function useBackupArchive(options: UseBackupArchiveOptions) {
   );
   const assetKey = archiveRef === null ? null : `${archiveRef.recoveryPointId}:${archiveRef.entryId}`;
   const stateRef = useRef(state);
-  const assetBindingRef = useRef<ArchiveAssetBinding>({ key: assetKey, ref: archiveRef, token });
+  const localReceiptRef = useRef<BackupArchiveReceipt | null>(null);
+  const receiptRef = options.receiptRef ?? localReceiptRef;
+  const assetKeyRef = useRef(assetKey);
   const operationRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const createInFlightRef = useRef(false);
-  const createOperationRef = useRef<number | null>(null);
-  const pendingCreateRef = useRef<PendingArchiveCreate | null>(null);
-  const pendingCreateTeardownRef = useRef<PendingCreateTeardownReconciliation | null>(null);
-  const canceledCreateOperationsRef = useRef(new Set<number>());
   const cancelInFlightRef = useRef(new Set<string>());
   const downloadAllowedRef = useRef(options.downloadAllowed);
   downloadAllowedRef.current = options.downloadAllowed;
@@ -225,52 +162,15 @@ export function useBackupArchive(options: UseBackupArchiveOptions) {
     controllerRef.current?.abort();
     controllerRef.current = null;
     createInFlightRef.current = false;
-    createOperationRef.current = null;
     if (timerRef.current !== null) clearTimeout(timerRef.current);
     timerRef.current = null;
   }, []);
-
-  const cancelPendingCreate = useCallback((): boolean => {
-    const createOperation = createOperationRef.current;
-    if (createOperation === null || canceledCreateOperationsRef.current.has(createOperation)) return false;
-    canceledCreateOperationsRef.current.add(createOperation);
-    clear();
-    operationRef.current += 1;
-    return true;
-  }, [clear]);
-
-  const reconcilePendingCreateOnTeardown = useCallback((): boolean => {
-    const pending = pendingCreateTeardownRef.current;
-    if (pending === null || canceledCreateOperationsRef.current.has(pending.operation)) return false;
-    canceledCreateOperationsRef.current.add(pending.operation);
-    clear();
-    operationRef.current += 1;
-    pending.reconcile();
-    return true;
-  }, [clear]);
 
   const getApi = useCallback(async (): Promise<BackupArchiveApi> => {
     if (options.api) return options.api;
     const module = await import("@/lib/api/backup-archive-api");
     return module.createBackupArchiveApi();
   }, [options.api]);
-
-  const reconcileAbandonedRequest = useCallback((binding: AbandonedRequestBinding | null) => {
-    if (!binding || cancelInFlightRef.current.has(binding.requestId)) return;
-    cancelInFlightRef.current.add(binding.requestId);
-    void getApi()
-      .then((api) => reconcileCanceledCreate(
-        api,
-        binding.token,
-        binding.ref,
-        binding.indexRevision,
-        binding.requestId,
-      ))
-      .catch(() => undefined)
-      .finally(() => {
-        cancelInFlightRef.current.delete(binding.requestId);
-      });
-  }, [getApi]);
 
   const applyStatus = useCallback((status: BackupArchiveMemberStatus, operation: number) => {
     if (operation !== operationRef.current) return;
@@ -308,6 +208,7 @@ export function useBackupArchive(options: UseBackupArchiveOptions) {
         pausedPollRef.current = { requestId, indexRevision, operation, generation };
         return;
       }
+      if (receiptRef.current && !receiptRef.current.cancelPending) receiptRef.current.cancelUnknown = false;
       applyStatus(status, operation);
       if (!TERMINAL.has(status.state)) {
         timerRef.current = setTimeout(() => {
@@ -321,20 +222,57 @@ export function useBackupArchive(options: UseBackupArchiveOptions) {
     } catch (error) {
       if (controller.signal.aborted || operation !== operationRef.current) return;
       if (!backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
-      update((current) => ({ ...current, phase: "error", error: classify(error) }));
+      if (error instanceof ApiError && error.status === 404) {
+        receiptRef.current = null;
+        update({ ...initialState(), phase: "error", error: "not_found" });
+        return;
+      }
+      update((current) => ({ ...current, phase: "error", error: current.error === "cancel_unknown" ? "cancel_unknown" : classify(error) }));
     }
-  }, [applyStatus, archiveRef, getApi, options.token, update]);
+  }, [applyStatus, archiveRef, getApi, options.token, receiptRef, update]);
+
+  const resumeReceipt = useCallback(async (receipt: BackupArchiveReceipt, operation: number) => {
+    update((current) => ({
+      ...current,
+      phase: "creating",
+      index: receipt.index,
+      selectedMemberId: receipt.memberId,
+      requestId: null,
+      status: null,
+      fallback: { action: null, reason: null },
+      ticket: null,
+      error: null,
+    }));
+    const outcome = await receipt.outcome;
+    if (operation !== operationRef.current) return;
+    if ("error" in outcome) {
+      if (outcome.error !== "create_unknown" && receiptRef.current === receipt) receiptRef.current = null;
+      update((current) => ({ ...current, phase: "error", error: outcome.error }));
+      return;
+    }
+    if (receipt.cancelPending) await receipt.cancelPending;
+    if (operation !== operationRef.current) return;
+    if (authTransitioningRef.current || !backupSensitiveCurrent(receipt.generation)) {
+      update((current) => ({ ...current, phase: "error", requestId: outcome.requestId, error: "auth_transitioning" }));
+      return;
+    }
+    update((current) => ({ ...current, phase: receipt.cancelUnknown ? "error" : "active", requestId: outcome.requestId, error: receipt.cancelUnknown ? "cancel_unknown" : null }));
+    await poll(outcome.requestId, receipt.index.indexRevision, operation);
+  }, [poll, receiptRef, update]);
 
   const open = useCallback(async () => {
-    if (!cancelPendingCreate()) {
-      reconcileAbandonedRequest(freezeAbandonedRequest(stateRef.current, assetBindingRef.current));
-      clear();
-    }
+    clear();
     const operation = ++operationRef.current;
     if (!options.token || !archiveRoleAllowed(options.role) || !archiveRef) {
       update((current) => ({ ...current, phase: "error", error: archiveRoleAllowed(options.role) ? "unavailable" : "forbidden" }));
       return;
     }
+    const receipt = receiptRef.current;
+    if (receipt && receipt.assetKey === assetKey && receipt.token === options.token && backupSensitiveCurrent(receipt.generation)) {
+      await resumeReceipt(receipt, operation);
+      return;
+    }
+    receiptRef.current = null;
     const controller = new AbortController();
     controllerRef.current = controller;
     update((current) => ({
@@ -357,47 +295,27 @@ export function useBackupArchive(options: UseBackupArchiveOptions) {
       if (controller.signal.aborted || operation !== operationRef.current) return;
       update((current) => ({ ...current, phase: "error", error: classify(error) }));
     }
-  }, [archiveRef, cancelPendingCreate, clear, getApi, options.role, options.token, reconcileAbandonedRequest, update]);
+  }, [archiveRef, assetKey, clear, getApi, options.role, options.token, receiptRef, resumeReceipt, update]);
 
   const create = useCallback(async (memberId: string) => {
     if (createInFlightRef.current) return;
     const current = stateRef.current;
     const token = options.token;
-    const pendingCreate = pendingCreateRef.current;
-    const ref = archiveRef;
-    if (
-      !token ||
-      !archiveRoleAllowed(options.role) ||
-      (!pendingCreate && (
-        !ref ||
-        (current.phase !== "review" && current.phase !== "terminal") ||
-        !isValidMember(current.index, memberId)
-      )) ||
-      (pendingCreate && current.phase !== "review" && current.phase !== "error")
-    ) {
+    if (!token || !archiveRoleAllowed(options.role) || !archiveRef ||
+        (current.phase !== "review" && current.phase !== "terminal") || !isValidMember(current.index, memberId)) {
       update((value) => ({ ...value, phase: "error", error: archiveRoleAllowed(options.role) ? "invalid" : "forbidden" }));
       return;
     }
-    const request = pendingCreate ?? {
-      assetKey: assetKey ?? "",
-      ref: { recoveryPointId: ref!.recoveryPointId, entryId: ref!.entryId },
-      indexRevision: current.index?.indexRevision ?? "",
-      memberId,
-      idempotencyKey: `archive-${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
-    };
-    if (pendingCreate === null) pendingCreateRef.current = request;
-    const clearPendingCreate = () => {
-      if (pendingCreateRef.current === request) pendingCreateRef.current = null;
-      if (pendingCreateTeardownRef.current?.request === request) pendingCreateTeardownRef.current = null;
-    };
+    const index = current.index!;
+    const indexRevision = index.indexRevision;
+    const idempotencyKey = `archive-${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`;
     const operation = ++operationRef.current;
     clear();
     createInFlightRef.current = true;
-    createOperationRef.current = operation;
     update((value) => ({
       ...value,
       phase: "creating",
-      selectedMemberId: request.memberId,
+      selectedMemberId: memberId,
       requestId: null,
       status: null,
       fallback: { action: null, reason: null },
@@ -405,178 +323,67 @@ export function useBackupArchive(options: UseBackupArchiveOptions) {
       error: null,
     }));
     const controller = new AbortController();
-    controllerRef.current = controller;
-    let api: BackupArchiveApi | null = null;
-    let createStarted = false;
-    let reconcileAmbiguousCreate: (() => Promise<void>) | null = null;
+    const generation = backupAuthGeneration();
     try {
-      api = await getApi();
-      if (controller.signal.aborted || operation !== operationRef.current) {
-        canceledCreateOperationsRef.current.delete(operation);
-        return;
-      }
-      const reconciliationApi = api;
-      const createGeneration = backupAuthGeneration();
-      reconcileAmbiguousCreate = async () => {
-        if (authTransitioningRef.current || !backupSensitiveCurrent(createGeneration)) return;
-        try {
-          const replay = await reconciliationApi.create(
-            token,
-            request.ref,
-            request.indexRevision,
-            request.memberId,
-            request.idempotencyKey,
-            new AbortController().signal,
-          );
-          clearPendingCreate();
-          if (canceledCreateOperationsRef.current.delete(operation)) {
-            await reconcileCanceledCreate(reconciliationApi, token, request.ref, request.indexRevision, replay.requestId);
-          }
-        } catch (replayError) {
-          if (!isAmbiguousCreateFailure(replayError)) clearPendingCreate();
-          canceledCreateOperationsRef.current.delete(operation);
-        }
-      };
-      pendingCreateTeardownRef.current = {
-        request,
-        operation,
-        reconcile: () => { void reconcileAmbiguousCreate?.(); },
-      };
-      createStarted = true;
-      let createAttempt = 0;
-      let result: Awaited<ReturnType<BackupArchiveApi["create"]>>;
-      for (;;) {
-        if (authTransitioningRef.current || !backupSensitiveCurrent(createGeneration)) {
-          if (pendingCreateTeardownRef.current?.request === request) pendingCreateTeardownRef.current = null;
-          update((value) => ({
-            ...value,
-            phase: "error",
-            error: "auth_transitioning",
-            requestId: null,
-            status: null,
-          }));
-          return;
-        }
-        try {
-          result = await api.create(
-            token,
-            request.ref,
-            request.indexRevision,
-            request.memberId,
-            request.idempotencyKey,
-            controller.signal,
-          );
-          break;
-        } catch (error) {
-          if (
-            canceledCreateOperationsRef.current.has(operation) ||
-            controller.signal.aborted ||
-            operation !== operationRef.current ||
-            !isAmbiguousCreateFailure(error) ||
-            createAttempt >= 3
-          ) {
-            throw error;
-          }
-          createAttempt += 1;
-        }
-      }
-      clearPendingCreate();
-      if (canceledCreateOperationsRef.current.delete(operation)) {
-        // A durable create can win after the client aborts, so cancel it without restoring stale UI state.
-        await reconcileCanceledCreate(api, token, request.ref, request.indexRevision, result.requestId);
-        return;
-      }
+      const api = await getApi();
       if (controller.signal.aborted || operation !== operationRef.current) return;
-      if (request.assetKey !== assetBindingRef.current.key) {
-        await reconcileCanceledCreate(api, token, request.ref, request.indexRevision, result.requestId);
-        if (operation === operationRef.current && !controller.signal.aborted) {
-          update((value) => ({
-            ...value,
-            phase: "review",
-            selectedMemberId: null,
-            requestId: null,
-            status: null,
-            fallback: { action: null, reason: null },
-            ticket: null,
-            error: null,
-          }));
-        }
+      if (authTransitioningRef.current || !backupSensitiveCurrent(generation)) {
+        update((value) => ({ ...value, phase: "error", error: "auth_transitioning" }));
         return;
       }
-      createInFlightRef.current = false;
-      createOperationRef.current = null;
-      update((value) => ({ ...value, phase: "active", requestId: result.requestId, selectedMemberId: request.memberId }));
-      await poll(result.requestId, request.indexRevision, operation);
+      const outcome: BackupArchiveReceipt["outcome"] = api.create(token, archiveRef, indexRevision, memberId, idempotencyKey, controller.signal)
+        .then((result) => ({ requestId: result.requestId }), (error: unknown) => ({
+          error: !(error instanceof ApiError) || error.status === 408 || error.status >= 500 ? "create_unknown" as const : classify(error),
+        }));
+      const receipt: BackupArchiveReceipt = { assetKey: assetKey!, token, generation, index, memberId, outcome };
+      receiptRef.current = receipt;
+      await resumeReceipt(receipt, operation);
     } catch (error) {
-      if (canceledCreateOperationsRef.current.has(operation)) {
-        if (api !== null && createStarted && isAmbiguousCreateFailure(error) && reconcileAmbiguousCreate !== null) {
-          await reconcileAmbiguousCreate();
-        } else {
-          canceledCreateOperationsRef.current.delete(operation);
-          clearPendingCreate();
-        }
-        return;
-      }
-      if (controller.signal.aborted || operation !== operationRef.current) return;
-      if (!createStarted || !isAmbiguousCreateFailure(error)) clearPendingCreate();
-      update((value) => ({
-        ...value,
-        phase: "error",
-        selectedMemberId: null,
-        requestId: null,
-        status: null,
-        fallback: { action: null, reason: null },
-        ticket: null,
-        error: classify(error),
-      }));
+      if (operation !== operationRef.current) return;
+      update((value) => ({ ...value, phase: "error", error: classify(error) }));
     } finally {
       if (operation === operationRef.current) createInFlightRef.current = false;
-      if (createOperationRef.current === operation) createOperationRef.current = null;
     }
-  }, [archiveRef, assetKey, clear, getApi, options.role, options.token, poll, update]);
+  }, [archiveRef, assetKey, clear, getApi, options.role, options.token, receiptRef, resumeReceipt, update]);
 
   const cancel = useCallback(async () => {
     const current = stateRef.current;
     const requestId = current.requestId;
     const indexRevision = current.index?.indexRevision;
     if (!options.token || !archiveRef) return;
-    if (!requestId) {
-      if (!cancelPendingCreate()) return;
-      update((value) => ({ ...value, phase: "review", selectedMemberId: null, requestId: null, status: null, ticket: null, error: null }));
-      return;
-    }
+    if (!requestId || current.error === "cancel_unknown" || receiptRef.current?.cancelPending || receiptRef.current?.cancelUnknown) return;
     if (!indexRevision) {
       update((value) => ({ ...value, phase: "error", error: "invalid" }));
       return;
     }
     if (cancelInFlightRef.current.has(requestId)) return;
     cancelInFlightRef.current.add(requestId);
-    const abandoned: AbandonedRequestBinding = {
-      ref: { ...archiveRef },
-      token: options.token,
-      indexRevision,
-      requestId,
-    };
-    let reconcileAfterFailure = false;
     const operation = ++operationRef.current;
     clear();
     const controller = new AbortController();
+    const receipt = receiptRef.current;
+    let finishCancel: (() => void) | undefined;
+    if (receipt) receipt.cancelPending = new Promise<void>((resolve) => { finishCancel = resolve; });
+    let cancelStarted = false;
     try {
       const api = await getApi();
+      cancelStarted = true;
       const status = await api.cancel(options.token, archiveRef, indexRevision, requestId, controller.signal);
+      if (receipt) receipt.cancelUnknown = false;
       if (controller.signal.aborted || operation !== operationRef.current) return;
       applyStatus(status, operation);
+      if (!TERMINAL.has(status.state)) await poll(requestId, indexRevision, operation);
     } catch (error) {
-      if (controller.signal.aborted || operation !== operationRef.current) {
-        reconcileAfterFailure = true;
-        return;
-      }
-      update((value) => ({ ...value, phase: "error", error: classify(error) }));
+      const unknown = cancelStarted && (!(error instanceof ApiError) || error.status === 408 || error.status >= 500);
+      if (receipt) receipt.cancelUnknown = unknown;
+      if (controller.signal.aborted || operation !== operationRef.current) return;
+      update((value) => ({ ...value, phase: "error", error: unknown ? "cancel_unknown" : classify(error) }));
     } finally {
+      if (receipt) receipt.cancelPending = undefined;
+      finishCancel?.();
       cancelInFlightRef.current.delete(requestId);
-      if (reconcileAfterFailure) reconcileAbandonedRequest(abandoned);
     }
-  }, [applyStatus, archiveRef, cancelPendingCreate, clear, getApi, options.token, reconcileAbandonedRequest, update]);
+  }, [applyStatus, archiveRef, clear, getApi, options.token, poll, receiptRef, update]);
 
   const downloadOriginal = useCallback(async () => {
     const status = stateRef.current.status;
@@ -642,17 +449,14 @@ export function useBackupArchive(options: UseBackupArchiveOptions) {
     const requestId = stateRef.current.requestId;
     const indexRevision = stateRef.current.index?.indexRevision;
     if (requestId && indexRevision) await poll(requestId, indexRevision, operationRef.current);
-    else await open();
+    else if (stateRef.current.error !== "create_unknown") await open();
   }, [open, poll]);
 
   const dismiss = useCallback(() => {
-    if (!cancelPendingCreate() && !reconcilePendingCreateOnTeardown()) {
-      reconcileAbandonedRequest(freezeAbandonedRequest(stateRef.current, assetBindingRef.current));
-      clear();
-      operationRef.current += 1;
-    }
+    clear();
+    operationRef.current += 1;
     update(initialState());
-  }, [cancelPendingCreate, clear, reconcileAbandonedRequest, reconcilePendingCreateOnTeardown, update]);
+  }, [clear, update]);
 
   useEffect(() => {
     if (options.authTransitioning) return;
@@ -667,28 +471,17 @@ export function useBackupArchive(options: UseBackupArchiveOptions) {
   }, [options.authTransitioning, poll]);
 
   useEffect(() => {
-    const previousBinding = assetBindingRef.current;
-    const nextBinding: ArchiveAssetBinding = { key: assetKey, ref: archiveRef, token };
-    if (previousBinding.key === assetKey) {
-      assetBindingRef.current = nextBinding;
-      return;
-    }
-
-    reconcileAbandonedRequest(freezeAbandonedRequest(stateRef.current, previousBinding));
-    assetBindingRef.current = nextBinding;
-    if (!cancelPendingCreate()) {
-      clear();
-      operationRef.current += 1;
-    }
+    if (assetKeyRef.current === assetKey) return;
+    assetKeyRef.current = assetKey;
+    clear();
+    operationRef.current += 1;
     update(initialState());
-  }, [archiveRef, assetKey, cancelPendingCreate, clear, reconcileAbandonedRequest, token, update]);
+  }, [assetKey, clear, update]);
 
   const unmountCleanupRef = useRef<() => void>(() => undefined);
   unmountCleanupRef.current = () => {
-    if (!cancelPendingCreate() && !reconcilePendingCreateOnTeardown()) {
-      reconcileAbandonedRequest(freezeAbandonedRequest(stateRef.current, assetBindingRef.current));
-      clear();
-    }
+    clear();
+    operationRef.current += 1;
   };
   useEffect(() => () => unmountCleanupRef.current(), []);
 

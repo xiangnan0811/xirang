@@ -52,6 +52,17 @@ describe("RepositoryManagementPanel", () => {
     expect(screen.getByRole("button", { name: /Browse .*Synthetic Primary Repository|浏览.*Synthetic Primary Repository/ })).toBeInTheDocument();
   });
 
+  it("refreshes an offline repository without probing or changing its binding", async () => {
+    const onRefresh = vi.fn();
+    render(<RepositoryManagementPanel repositories={[available({ ...repository, status: "offline" })]}
+      viewport="mobile" onBrowse={vi.fn()} onRefresh={onRefresh}
+      runtime={{ token: "operator", role: "operator", ensureStepUpProof: vi.fn() }} />);
+    expect(screen.getByText(/mount|挂载/)).toBeVisible();
+    await userEvent.setup().click(screen.getByRole("button", { name: /Refresh status|刷新状态/ }));
+    expect(onRefresh).toHaveBeenCalledOnce();
+    expect(apiClientMock.reconcileBackupRepository).not.toHaveBeenCalled();
+  });
+
   it("lets Admin reconnect, reconcile, and refresh after success", async () => {
     const user = userEvent.setup();
     const onRefresh = vi.fn();

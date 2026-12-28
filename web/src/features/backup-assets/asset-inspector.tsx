@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, Heart, HeartOff, RotateCcw, X } from "lucide
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
-import type { AssetRef, BackupAsset, BackupAssetFavorite, BackupRecoveryPoint } from "@/types/domain";
+import type { BackupAsset, BackupAssetFavorite, BackupRecoveryPoint } from "@/types/domain";
 
 import type { BackupAssetsInspectorTab } from "./backup-assets-route-state";
 import { AssetVersions } from "./asset-versions";
@@ -38,7 +38,8 @@ export interface AssetInspectorProps {
   hasNext: boolean;
   onClose: () => void;
   token?: string | null;
-  onOpenVersion?: (ref: AssetRef) => void;
+  versionOwnerKey?: string;
+  onOpenVersion?: (asset: BackupAsset) => void;
 }
 
 export function AssetInspector({
@@ -62,6 +63,7 @@ export function AssetInspector({
   hasNext,
   onClose,
   token = null,
+  versionOwnerKey,
   onOpenVersion,
 }: AssetInspectorProps) {
   const { t } = useTranslation();
@@ -195,7 +197,7 @@ export function AssetInspector({
           className="min-h-0 flex-1 overflow-y-auto"
         >
           {activeTab === tab
-            ? panelFor(tab, asset, recoveryPoint, preview, evidence, diff, t, token, onOpenVersion)
+            ? panelFor(tab, asset, recoveryPoint, preview, evidence, diff, t, token, versionOwnerKey, onOpenVersion)
             : null}
         </section>
       ))}
@@ -234,7 +236,8 @@ function panelFor(
   diff: React.ReactNode,
   t: (key: string, options?: Record<string, unknown>) => string,
   token: string | null,
-  onOpenVersion?: (ref: AssetRef) => void
+  versionOwnerKey?: string,
+  onOpenVersion?: (asset: BackupAsset) => void
 ) {
   if (tab === "preview") return preview;
   if (tab === "versions") {
@@ -243,6 +246,7 @@ function panelFor(
         token={token}
         asset={asset}
         recoveryPoint={recoveryPoint}
+        ownerKey={versionOwnerKey}
         onOpenVersion={onOpenVersion ?? (() => undefined)}
       />
     );
