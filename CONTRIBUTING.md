@@ -224,6 +224,10 @@ test "$(git rev-parse "$source_ref")" = "$saved_tip" &&
 worktree，重新盘点。CI 原件归档及清理前重放仍按[可恢复 CI 取证](docs/maintainers/automation.md#可恢复-ci-取证)
 执行，bundle 不替代该证据。
 
+每次获准清理历史归档时，按[本地归档保留与淘汰](docs/maintainers/automation.md#本地归档保留与淘汰)
+核对最近三个正式版本、未发行变更、未结事项和独有历史。该窗口只适用于已归档的本地 CI 证据，
+不免除本次交付的取证与清理前复验，也不授权自动删除。
+
 完成盘点和保全后，在主 worktree 执行下列命令；任一步失败立即停止，不继续清理：
 
 ```bash
