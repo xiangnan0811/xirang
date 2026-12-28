@@ -21,6 +21,7 @@ import { EscalationLevelRow, type EscalationLevelRowErrors } from "./escalation-
 import { EscalationDraftPreview } from "./escalation-preview";
 import { createIntegrationsApi } from "@/lib/api/integrations-api";
 import {
+  ApiError,
   getAuthIdentitySnapshot,
   getAuthSessionGeneration,
   isAuthTransitionActive,
@@ -154,7 +155,7 @@ function EscalationPolicySession({
   );
   const [integrations, setIntegrations] = useState<IntegrationChannel[]>([]);
   const [integrationsLoading, setIntegrationsLoading] = useState(false);
-  const [integrationsError, setIntegrationsError] = useState(false);
+  const [integrationsError, setIntegrationsError] = useState<false | "failed" | "forbidden">(false);
   const [integrationsReady, setIntegrationsReady] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveStarted, setSaveStarted] = useState(false);
@@ -246,12 +247,13 @@ function EscalationPolicySession({
         setIntegrationsReady(true);
         setIntegrationsLoading(false);
       },
-      () => {
+      (error: unknown) => {
         if (!mountedRef.current || intAttemptRef.current !== attempt) return;
         intPendingRef.current = false;
         intControllerRef.current = null;
         if (!allowed()) return;
-        setIntegrationsError(true);
+        setIntegrationsReady(false);
+        setIntegrationsError(error instanceof ApiError && error.status === 403 ? "forbidden" : "failed");
         setIntegrationsLoading(false);
       }
     );
@@ -344,16 +346,20 @@ function EscalationPolicySession({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => {
+      if (!next && savePendingRef.current) return;
+      onOpenChange(next);
+    }}>
       <DialogContent size="lg" className="max-h-[90vh] overflow-y-auto" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle>
             {isEdit ? t("escalation.editTitle", { name: policy?.name ?? "" }) : t("escalation.newButton")}
           </DialogTitle>
-          <DialogCloseButton />
+          <DialogCloseButton disabled={saving || saveStarted} />
         </DialogHeader>
 
         <DialogBody className="space-y-4">
+          <fieldset className="min-w-0 space-y-4" disabled={saving || saveStarted}>
           {/* Name */}
           <div className="space-y-1">
             <label htmlFor="ep-name" className="text-sm font-medium">
@@ -429,7 +435,7 @@ function EscalationPolicySession({
           )}
           {integrationsError && (
             <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">
-              <span>{t("escalation.preview.integrationsFailed")}</span>
+              <span>{t(integrationsError === "forbidden" ? "policyRecovery.integrationsForbidden" : "escalation.preview.integrationsFailed")}</span>
               <Button
                 type="button"
                 size="sm"
@@ -471,18 +477,19 @@ function EscalationPolicySession({
             </Button>
           </div>
 
+          </fieldset>
           {/* Escalation Draft Preview */}
           <EscalationDraftPreview
             policy={draftPolicyForPreview}
             token={token ?? ""}
             active={open && !saving && !saveStarted}
-            disabled={saving || saveStarted || integrationsLoading || integrationsError}
-            integrationsFailed={integrationsError}
+            disabled={saving || saveStarted || integrationsLoading || Boolean(integrationsError)}
+            integrationsFailed={Boolean(integrationsError)}
           />
         </DialogBody>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" disabled={saving || saveStarted} onClick={() => onOpenChange(false)}>
             {t("escalation.actions.cancel")}
           </Button>
           <Button onClick={() => void handleSave()} disabled={!isValid || saving || saveStarted}>

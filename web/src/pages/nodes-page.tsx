@@ -2,6 +2,8 @@ import { useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Layers, ServerCog } from "lucide-react";
 import { NodesGrid } from "@/pages/nodes-page.grid";
+import { AccessReturn } from "@/components/access-return";
+import { NodeRecovery } from "./nodes-page.recovery";
 import { NodesTable } from "@/pages/nodes-page.table";
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 import { useNodesPageState } from "@/pages/nodes-page.state";
@@ -57,7 +59,7 @@ export function NodesPage() {
     allVisibleSelected,
     inventoryEmpty,
     selectedNodeIds,
-    testingNodeId,
+    pendingTests,
     doctorNodeId,
     triggeringNodeId,
     emergencyNodeId,
@@ -108,7 +110,7 @@ export function NodesPage() {
     selectedNodeSet,
     selectedNodeIds,
     allVisibleSelected: allSelectedIn(pagedNodes),
-    testingNodeId,
+    pendingTests,
     doctorNodeId,
     triggeringNodeId,
     toggleNodeSelection,
@@ -166,7 +168,7 @@ export function NodesPage() {
   const doctorNode = state.doctorNode;
   const connectionNavigationAvailable = canOperateNodes
     && doctorNode !== null
-    && testingNodeId !== doctorNode.id
+    && !pendingTests.has(doctorNode.id)
     && nodesViewProps.sortedNodes.some((node) => node.id === doctorNode.id);
 
   const navigateDoctorToConnection = (): boolean => {
@@ -268,6 +270,8 @@ export function NodesPage() {
         }
       />
 
+      <AccessReturn />
+      <NodeRecovery state={state} />
       {canOperateNodes && totpEnabled === false ? <StepUpPrerequisiteNotice /> : null}
 
       <StatCardsSection

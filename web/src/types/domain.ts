@@ -1032,6 +1032,8 @@ export interface SSHKeyScopeFields {
 }
 
 export interface SSHKeyRecord extends SSHKeyScopeFields {
+  /** Server instant, separate from the editor's minute-precision local time. */
+  expiresAtMs?: number;
   id: string;
   name: string;
   username: string;

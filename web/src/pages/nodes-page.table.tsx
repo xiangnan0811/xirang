@@ -23,7 +23,7 @@ export const NodesTable = React.memo(function NodesTable({
   sshKeys,
   selectedNodeSet,
   allVisibleSelected,
-  testingNodeId,
+  pendingTests,
   doctorNodeId,
   triggeringNodeId,
   emergencyNodeId,
@@ -182,7 +182,7 @@ export const NodesTable = React.memo(function NodesTable({
                     <NodeActionsMenu
                       layout="row"
                       node={node}
-                      testing={testingNodeId === node.id}
+                      testing={pendingTests.has(node.id)}
                       doctorRunning={doctorNodeId === node.id}
                       triggering={triggeringNodeId === node.id}
                       emergencyRunning={emergencyNodeId === node.id}

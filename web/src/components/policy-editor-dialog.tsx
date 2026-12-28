@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ChevronDown, Clock3 } from "lucide-react";
@@ -14,7 +14,7 @@ import { CronGenerator } from "@/components/cron-generator";
 import { BandwidthScheduleEditor } from "@/components/bandwidth-schedule-editor";
 import { apiClient } from "@/lib/api/client";
 import { createEscalationApi } from "@/lib/api/escalation";
-import { getAuthSessionGeneration } from "@/lib/api/core";
+import { ApiError, getAuthSessionGeneration } from "@/lib/api/core";
 import { useAuth } from "@/context/auth-context.hooks";
 import { policyRelatedTasksHref } from "@/lib/policy-related-tasks";
 import type { AppCredential, ProfileSchema } from "@/lib/api/credentials";
@@ -121,7 +121,11 @@ type PolicyEditorDialogProps = {
   onSave: (draft: PolicyDraft) => Promise<void>;
   nodes?: NodeRecord[];
   onCloseAutoFocus?: DialogCloseAutoFocus;
+  returnTask?: number | null;
+  verification?: ReactNode;
 };
+
+type InventoryState = "loading" | "ready" | "error" | "forbidden" | "unavailable";
 
 export function PolicyEditorDialog({
   open,
@@ -130,11 +134,14 @@ export function PolicyEditorDialog({
   onSave,
   nodes = [],
   onCloseAutoFocus,
+  returnTask,
+  verification,
 }: PolicyEditorDialogProps) {
   const { t } = useTranslation();
   const { token } = useAuth();
   const [draft, setDraft] = useDialogDraft<PolicyDraft, PolicyRecord>(open, emptyDraft, editingPolicy, toDraft);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [cronBuilderValid, setCronBuilderValid] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [retentionOpen, setRetentionOpen] = useState(false);
@@ -142,31 +149,83 @@ export function PolicyEditorDialog({
   const [escalationPolicies, setEscalationPolicies] = useState<EscalationPolicy[]>([]);
   const [profiles, setProfiles] = useState<ProfileSchema[]>([]);
   const [credentials, setCredentials] = useState<AppCredential[]>([]);
+  const initial = (): Record<"profiles" | "credentials" | "escalations", InventoryState> => {
+    const state = token ? "loading" : "unavailable";
+    return { profiles: state, credentials: state, escalations: state };
+  };
+  const [owner, setOwner] = useState({ open, token });
+  const [inventory, setInventory] = useState(initial);
+  const [retry, setRetry] = useState({ profiles: 0, credentials: 0, escalations: 0 });
   const [showErrors, setShowErrors] = useState(false);
   const fieldId = useId();
   const sourceRef = useRef<HTMLInputElement>(null);
   const credentialRef = useRef<HTMLSelectElement>(null);
   const removePreHookRef = useRef<HTMLButtonElement>(null);
 
+  if (owner.open !== open || owner.token !== token) {
+    setOwner({ open, token });
+    setProfiles([]);
+    setCredentials([]);
+    setEscalationPolicies([]);
+    setInventory(initial());
+  }
+
   useEffect(() => {
     if (!open || !token) return;
     const controller = new AbortController();
-    const { signal } = controller;
     const generation = getAuthSessionGeneration();
-    const isCurrent = () => !signal.aborted && generation === getAuthSessionGeneration();
-    escalationApi.listEscalationPolicies(token, { signal })
-      .then((list) => {
-        if (isCurrent()) setEscalationPolicies(list.filter((p) => p.enabled));
-      })
-      .catch(() => {});
-    apiClient.getProfiles(token, signal).then((list) => {
-      if (isCurrent()) setProfiles(list);
-    }).catch(() => {});
-    apiClient.getCredentials(token, signal).then((list) => {
-      if (isCurrent()) setCredentials(list);
-    }).catch(() => {});
+    const current = () => !controller.signal.aborted && generation === getAuthSessionGeneration();
+    apiClient.getProfiles(token, controller.signal).then((list) => {
+      if (current()) { setProfiles(list); setInventory((prev) => ({ ...prev, profiles: "ready" })); }
+    }, (error: unknown) => {
+      if (current()) setInventory((prev) => ({ ...prev, profiles: error instanceof ApiError && (error.httpStatus ?? error.status) === 403 ? "forbidden" : "error" }));
+    });
     return () => controller.abort();
-  }, [open, token]);
+  }, [open, token, retry.profiles]);
+
+  useEffect(() => {
+    if (!open || !token) return;
+    const controller = new AbortController();
+    const generation = getAuthSessionGeneration();
+    const current = () => !controller.signal.aborted && generation === getAuthSessionGeneration();
+    apiClient.getCredentials(token, controller.signal).then((list) => {
+      if (current()) { setCredentials(list); setInventory((prev) => ({ ...prev, credentials: "ready" })); }
+    }, (error: unknown) => {
+      if (current()) setInventory((prev) => ({ ...prev, credentials: error instanceof ApiError && (error.httpStatus ?? error.status) === 403 ? "forbidden" : "error" }));
+    });
+    return () => controller.abort();
+  }, [open, token, retry.credentials]);
+
+  useEffect(() => {
+    if (!open || !token) return;
+    const controller = new AbortController();
+    const generation = getAuthSessionGeneration();
+    const current = () => !controller.signal.aborted && generation === getAuthSessionGeneration();
+    escalationApi.listEscalationPolicies(token, { signal: controller.signal }).then((list) => {
+      if (current()) { setEscalationPolicies(list.filter((p) => p.enabled)); setInventory((prev) => ({ ...prev, escalations: "ready" })); }
+    }, (error: unknown) => {
+      if (current()) setInventory((prev) => ({ ...prev, escalations: error instanceof ApiError && (error.httpStatus ?? error.status) === 403 ? "forbidden" : "error" }));
+    });
+    return () => controller.abort();
+  }, [open, token, retry.escalations]);
+
+  const inventoryMessage = (kind: "profiles" | "credentials" | "escalations") => {
+    const state = inventory[kind];
+    if (state === "ready") return null;
+    if (state === "loading") return <p role="status" className="text-xs text-muted-foreground">{t(`policyRecovery.${kind}Loading`)}</p>;
+    if (state === "unavailable") return <p className="text-xs text-muted-foreground">{t(`policyRecovery.${kind}Unavailable`)}</p>;
+    return (
+      <InlineAlert tone="warning">
+        <p id={`${fieldId}-${kind}`}>{t(`policyRecovery.${kind}${state === "forbidden" ? "Forbidden" : "Failed"}`)}</p>
+        <Button type="button" size="sm" variant="outline" className="mt-2" aria-describedby={`${fieldId}-${kind}`} onClick={() => {
+          setInventory((prev) => ({ ...prev, [kind]: "loading" }));
+          setRetry((prev) => ({ ...prev, [kind]: prev[kind] + 1 }));
+        }}>
+          {t("policyRecovery.retry")}
+        </Button>
+      </InlineAlert>
+    );
+  };
 
   const isEditing = Boolean(draft.id);
   const targetGuidanceKey = !isEditing
@@ -214,7 +273,7 @@ export function PolicyEditorDialog({
   };
 
   const handleSave = async () => {
-    if (!cronBuilderValid) return;
+    if (!cronBuilderValid || savingRef.current) return;
     if (credentialMissing || preHookConflict || sourceMissing) {
       setShowErrors(true);
       if (credentialMissing) credentialRef.current?.focus();
@@ -223,10 +282,12 @@ export function PolicyEditorDialog({
       return;
     }
     setShowErrors(false);
+    savingRef.current = true;
     setSaving(true);
     try {
       await onSave(draft);
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -256,9 +317,12 @@ export function PolicyEditorDialog({
         ? t('policyEditor.descEdit', { name: draft.name })
         : t('policyEditor.descCreate')}
       saving={saving}
+      lockWhileSaving
+      extraFooter={verification}
       onSubmit={handleSave}
       submitLabel={isEditing ? t('policyEditor.submitEdit') : t('policyEditor.submitCreate')}
     >
+      <fieldset disabled={saving} className="relative min-w-0 space-y-3">
       <div>
         <label htmlFor="policy-edit-name" className="mb-1 block text-sm font-medium">{t('policyEditor.policyName')}</label>
         <Input id="policy-edit-name" placeholder={t('policyEditor.policyNamePlaceholder')}
@@ -296,6 +360,11 @@ export function PolicyEditorDialog({
       ) : null}
 
       {/* 应用感知备份：先决定备份什么，再决定是否需要源路径 */}
+      {inventoryMessage("profiles")}
+      {!draft.appProfile ? inventoryMessage("credentials") : null}
+      {inventory.profiles === "ready" && profiles.length === 0 && !draft.appProfile ? (
+        <p className="text-xs text-muted-foreground">{t("policyRecovery.profilesEmpty")}</p>
+      ) : null}
       {(profiles.length > 0 || draft.appProfile) && (
         <div className="rounded-md border border-border/60 p-3 space-y-3">
           <div className="text-sm font-medium">{t('policyEditor.appAwareBackup')}</div>
@@ -307,7 +376,7 @@ export function PolicyEditorDialog({
             <Select
               id="policy-edit-app-profile"
               value={draft.appProfile ?? ""}
-              disabled={legacyLocked}
+              disabled={legacyLocked || inventory.profiles !== "ready"}
               onChange={(e) => handleProfileChange(e.target.value)}
             >
               <option value="" disabled={scopeFixed && storedDatabaseOnly}>{t('policyEditor.appProfileNone')}</option>
@@ -332,9 +401,11 @@ export function PolicyEditorDialog({
                 <label htmlFor="policy-edit-app-credential" className="mb-1 block text-sm font-medium">
                   {t('policyEditor.selectCredential')}
                 </label>
+                {inventoryMessage("credentials")}
                 <Select
                   ref={credentialRef}
                   id="policy-edit-app-credential"
+                  disabled={inventory.credentials !== "ready" || inventory.profiles !== "ready"}
                   value={draft.appCredentialId == null ? "" : String(draft.appCredentialId)}
                   aria-invalid={showErrors && credentialMissing}
                   aria-describedby={showErrors && credentialMissing ? `${fieldId}-credential-error` : undefined}
@@ -357,6 +428,15 @@ export function PolicyEditorDialog({
                     </option>
                   ))}
                 </Select>
+                {inventory.credentials === "ready" && inventory.profiles === "ready" && filteredCredentials.length === 0 ? (
+                  <p className="mt-1 text-xs text-muted-foreground">{t("policyRecovery.credentialsEmpty")}</p>
+                ) : null}
+                <p className="mt-1 text-xs text-muted-foreground">{t("policyRecovery.credentialExpiry")}</p>
+                {!saving && draft.appCredentialId != null && Number.isSafeInteger(draft.appCredentialId) && draft.appCredentialId > 0 ? (
+                  <a href={`/app/credentials?credentialId=${draft.appCredentialId}${returnTask && Number.isSafeInteger(returnTask) && returnTask > 0 ? `&returnTask=${returnTask}` : ""}`} className="text-xs font-medium text-primary underline underline-offset-2">
+                    {t("policyRecovery.manageCredential")}
+                  </a>
+                ) : null}
                 {showErrors && credentialMissing ? (
                   <p id={`${fieldId}-credential-error`} className="mt-1 text-xs text-[hsl(var(--destructive-text))]">
                     {t('policyEditor.credentialRequired')}
@@ -600,8 +680,10 @@ export function PolicyEditorDialog({
         <label htmlFor="policy-edit-escalation" className="mb-1 block text-sm font-medium">
           {t("escalation.tabTitle")}
         </label>
+        {inventoryMessage("escalations")}
         <Select
           id="policy-edit-escalation"
+          disabled={inventory.escalations !== "ready"}
           value={draft.escalationPolicyId == null ? "" : String(draft.escalationPolicyId)}
           onChange={(e) =>
             setDraft((prev) => ({
@@ -610,13 +692,19 @@ export function PolicyEditorDialog({
             }))
           }
         >
-          <option value="">无升级策略 / None</option>
+          <option value="">{t("policyRecovery.escalationNone")}</option>
+          {draft.escalationPolicyId != null && !escalationPolicies.some((p) => p.id === draft.escalationPolicyId) ? (
+            <option value={String(draft.escalationPolicyId)}>{t("policyRecovery.currentEscalation", { id: draft.escalationPolicyId })}</option>
+          ) : null}
           {escalationPolicies.map((p) => (
             <option key={p.id} value={String(p.id)}>
               {p.name}
             </option>
           ))}
         </Select>
+        {inventory.escalations === "ready" && escalationPolicies.length === 0 ? (
+          <p className="mt-1 text-xs text-muted-foreground">{t("policyRecovery.escalationsEmpty")}</p>
+        ) : null}
       </div>
 
       {/* 保留策略与 SLA 目标 */}
@@ -976,6 +1064,7 @@ export function PolicyEditorDialog({
           </div>
         )}
       </div>
+      </fieldset>
     </FormDialog>
   );
 }

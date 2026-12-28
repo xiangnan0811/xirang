@@ -33,7 +33,7 @@ export type NodesViewProps = {
   selectedNodeSet: Set<number>;
   selectedNodeIds: number[];
   allVisibleSelected: boolean;
-  testingNodeId: number | null;
+  pendingTests: ReadonlyMap<number, symbol>;
   doctorNodeId?: number | null;
   triggeringNodeId: number | null;
   toggleNodeSelection: (id: number, checked: boolean) => void;

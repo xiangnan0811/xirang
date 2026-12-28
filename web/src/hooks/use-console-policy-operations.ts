@@ -54,9 +54,9 @@ export function usePolicyOperations({
     const lifetime = lifetimeRef.current;
     const session = getAuthSessionGeneration();
     const current = () => mountedRef.current && lifetimeRef.current === lifetime && !isAuthTransitionActive() && getAuthSessionGeneration() === session;
-    if (!current()) return;
+    if (!current()) throw new Error(i18n.t("policyRecovery.writeUnknown"));
     const result = await exec(i18n.t("policies.actions.createPolicy"), (t) => apiClient.createPolicy(t, input), current);
-    if (!current()) return;
+    if (!current() || (result && !result.ok)) throw new Error(i18n.t("policyRecovery.writeUnknown"));
     if (result) {
       if (result.ok) {
         setPolicies((prev) => [{
@@ -73,7 +73,7 @@ export function usePolicyOperations({
     }
     // Demo builders must not enter the production startup chunk (same as mock.ts).
     const { buildDemoPolicy } = await import("@/hooks/use-console-data.demo");
-    if (!current()) return;
+    if (!current()) throw new Error(i18n.t("policyRecovery.writeUnknown"));
     setPolicies((prev) => [buildDemoPolicy(input, policies), ...prev]);
   }, [exec, policies, refreshAfterWrite, setPolicies]);
 
@@ -81,9 +81,9 @@ export function usePolicyOperations({
     const lifetime = lifetimeRef.current;
     const session = getAuthSessionGeneration();
     const current = () => mountedRef.current && lifetimeRef.current === lifetime && !isAuthTransitionActive() && getAuthSessionGeneration() === session;
-    if (!current()) return;
+    if (!current()) throw new Error(i18n.t("policyRecovery.writeUnknown"));
     const result = await exec(i18n.t("policies.actions.updatePolicy"), (t) => apiClient.updatePolicy(t, policyID, input), current);
-    if (!current()) return;
+    if (!current() || (result && !result.ok)) throw new Error(i18n.t("policyRecovery.writeUnknown"));
     if (result) {
       if (result.ok) {
         setPolicies((prev) => prev.map((policy) => (policy.id === policyID ? {
@@ -161,9 +161,9 @@ export function usePolicyOperations({
     const lifetime = lifetimeRef.current;
     const session = getAuthSessionGeneration();
     const current = () => mountedRef.current && lifetimeRef.current === lifetime && !isAuthTransitionActive() && getAuthSessionGeneration() === session;
-    if (!current()) return;
+    if (!current()) throw new Error(i18n.t("policyRecovery.writeUnknown"));
     const result = await exec(i18n.t("policies.actions.deletePolicy"), (t) => apiClient.deletePolicy(t, policyID), current);
-    if (!current() || (result && !result.ok)) return;
+    if (!current() || (result && !result.ok)) throw new Error(i18n.t("policyRecovery.writeUnknown"));
     const policyName = policies.find((policy) => policy.id === policyID)?.name;
     setPolicies((prev) => prev.filter((policy) => policy.id !== policyID));
     markTasksMutated();
@@ -176,7 +176,7 @@ export function usePolicyOperations({
   const togglePolicy = useCallback(async (policyID: number) => {
     const current = policies.find((policy) => policy.id === policyID);
     if (!current) {
-      return;
+      throw new Error(i18n.t("policyRecovery.policyUnavailable"));
     }
     await updatePolicy(policyID, buildPolicyUpdateInput(current, { enabled: !current.enabled }));
   }, [buildPolicyUpdateInput, policies, updatePolicy]);
@@ -184,7 +184,7 @@ export function usePolicyOperations({
   const updatePolicySchedule = useCallback(async (policyID: number, cron: string, naturalLanguage: string) => {
     const current = policies.find((policy) => policy.id === policyID);
     if (!current) {
-      return;
+      throw new Error(i18n.t("policyRecovery.policyUnavailable"));
     }
     await updatePolicy(policyID, buildPolicyUpdateInput(current, { cron }));
     setPolicies((prev) =>

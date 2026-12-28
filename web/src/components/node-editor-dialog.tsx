@@ -12,6 +12,7 @@ import { useDialogDraft } from "@/hooks/use-dialog-draft";
 import { formatUtcOffset, parseDatetimeLocalValue, toDatetimeLocalValue } from "@/lib/date-utils";
 import { isNodeRevisionConflictError } from "@/lib/api/nodes-api";
 import { getErrorMessage } from "@/lib/utils";
+import { keyAccessLink } from "@/lib/access-links";
 import {
   parseSSHKeyType,
   type NewNodeInput,
@@ -185,6 +186,7 @@ function parseStoredInstant(raw: string): Instant | null {
 }
 
 function isSSHKeyExpired(key: SSHKeyRecord, nowMs: number): boolean {
+  if (key.expiresAtMs !== undefined) return key.expiresAtMs <= nowMs;
   if (!key.expiresAt) return false;
   const expiry = parseDatetimeLocalValue(key.expiresAt) ?? new Date(key.expiresAt);
   return !Number.isNaN(expiry.getTime()) && expiry.getTime() <= nowMs;
@@ -386,6 +388,7 @@ type NodeEditorDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editingNode?: NodeRecord | null;
+  returnTask?: number | null;
   sshKeys: SSHKeyRecord[];
   /**
    * onSave 在节点写入落定时结算（成功后的连接测试由页面另行发起）。
@@ -406,6 +409,7 @@ export function NodeEditorDialog({
   open,
   onOpenChange,
   editingNode,
+  returnTask,
   sshKeys,
   onSave,
   onReloadNode,
@@ -514,6 +518,7 @@ export function NodeEditorDialog({
       ? t("nodeEditor.sshKeyExpiredWarning")
       : null;
 
+  const keyLink = selectedKeyWarning && keyAccessLink(draft.keyId, draft.id, returnTask);
   const timeZoneName = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const timeZoneLabel = timeZoneName ? `${timeZoneName}, ${formatUtcOffset()}` : formatUtcOffset();
 
@@ -742,6 +747,7 @@ export function NodeEditorDialog({
             title={actionError.kind === "save" ? t('nodeEditor.saveErrorTitle') : t('nodeEditor.testErrorTitle')}
           >
             {actionError.message}
+            <p>{t(actionError.kind === "test" ? "accessRecovery.unknownTest" : "accessRecovery.checkWrite")}</p>
           </InlineAlert>
         </div>
       ) : null}
@@ -875,7 +881,10 @@ export function NodeEditorDialog({
             </Select>
             <FieldError id="node-edit-ssh-key-error" message={fieldErrors.keyId} />
             {selectedKeyWarning ? (
-              <p id="node-edit-ssh-key-warning" className={warningClass}>{selectedKeyWarning}</p>
+              <div id="node-edit-ssh-key-warning" className={warningClass}>
+                {selectedKeyWarning} {t("accessRecovery.keyImpact")}
+                {keyLink && !busy && <a className="ml-1 underline" href={keyLink}>{t("accessRecovery.leaveForKey")}</a>}
+              </div>
             ) : null}
           </div>
         ) : (

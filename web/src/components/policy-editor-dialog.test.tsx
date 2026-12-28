@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PolicyEditorDialog } from "@/components/policy-editor-dialog";
-import { bumpAuthSessionGeneration } from "@/lib/api/core";
+import { ApiError, bumpAuthSessionGeneration } from "@/lib/api/core";
 import type { NodeRecord, PolicyRecord } from "@/types/domain";
 
 const authFixture = vi.hoisted(() => ({ token: "FAKE_POLICY_EDITOR_TOKEN_FOR_TEST_ONLY" }));
@@ -157,6 +157,46 @@ describe("PolicyEditorDialog", () => {
     apiMocks.listEscalationPolicies.mockResolvedValue([]);
     apiMocks.getProfiles.mockResolvedValue([]);
     apiMocks.getCredentials.mockResolvedValue([]);
+  });
+
+  it("distinguishes failed and forbidden inventories and retries without losing the draft", async () => {
+    const user = userEvent.setup();
+    apiMocks.getProfiles.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([
+      { id: "mysql", name: "MySQL", credentialType: "mysql" },
+    ]);
+    apiMocks.getCredentials.mockRejectedValueOnce(new ApiError(403, "forbidden")).mockResolvedValueOnce([
+      { id: 4, name: "main", type: "mysql" },
+    ]);
+    apiMocks.listEscalationPolicies.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([]);
+    render(<PolicyEditorDialog open onOpenChange={vi.fn()} onSave={vi.fn()} returnTask={12} />);
+
+    await user.type(screen.getByLabelText("Policy Name"), "Draft retained");
+    expect(await screen.findByText("policyRecovery.profilesFailed")).toBeInTheDocument();
+    expect(screen.getByText("policyRecovery.credentialsForbidden")).toBeInTheDocument();
+    expect(screen.getByText("policyRecovery.escalationsFailed")).toBeInTheDocument();
+    const retries = screen.getAllByRole("button", { name: "policyRecovery.retry" });
+    for (const retryButton of retries) await user.click(retryButton);
+    await screen.findByRole("option", { name: "MySQL" });
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
+    await screen.findByRole("option", { name: "main (mysql)" });
+    await user.selectOptions(screen.getByLabelText("Select Credential"), "4");
+    expect(screen.getByLabelText("Policy Name")).toHaveValue("Draft retained");
+    expect(screen.getByText("policyRecovery.credentialExpiry")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "policyRecovery.manageCredential" }))
+      .toHaveAttribute("href", "/app/credentials?credentialId=4&returnTask=12");
+    expect(screen.getByText("policyRecovery.escalationsEmpty")).toBeInTheDocument();
+  });
+
+  it("keeps an existing escalation selection when its inventory fails", async () => {
+    apiMocks.listEscalationPolicies.mockRejectedValueOnce(new Error("offline"));
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    render(<PolicyEditorDialog open onOpenChange={vi.fn()} editingPolicy={{ ...existingPolicy, escalationPolicyId: 19 }} onSave={onSave} />);
+
+    expect(await screen.findByText("policyRecovery.escalationsFailed")).toBeInTheDocument();
+    expect(screen.getByLabelText("escalation.tabTitle")).toHaveValue("19");
+    await user.click(screen.getByRole("button", { name: "Update" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ escalationPolicyId: 19 }));
   });
 
   it("opens without requesting or rendering deprecated hook templates", async () => {
@@ -496,6 +536,7 @@ describe("PolicyEditorDialog database scope", () => {
   it("clears the scope and asks for a path when the database is turned off", async () => {
     const user = userEvent.setup();
     const onSave = renderEditor({ ...databasePolicy, nodeIds: [], backupScope: "database_only", sourcePath: "" });
+    await screen.findByRole("option", { name: "MySQL" });
     await user.selectOptions(screen.getByLabelText("Select Profile"), "");
 
     await user.click(screen.getByRole("button", { name: "Update" }));

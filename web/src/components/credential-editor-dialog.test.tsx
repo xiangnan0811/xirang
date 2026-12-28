@@ -1,10 +1,10 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { CredentialEditorDialog } from "./credential-editor-dialog";
 import { mapAppCredential } from "@/lib/api/credentials";
 
-const { updateMock } = vi.hoisted(() => ({ updateMock: vi.fn() }));
+const { updateMock, profileMock } = vi.hoisted(() => ({ updateMock: vi.fn(), profileMock: vi.fn() }));
 
 vi.mock("@/components/ui/toast-sonner", () => ({
   toast: { error: vi.fn(), success: vi.fn() },
@@ -13,11 +13,36 @@ vi.mock("@/context/auth-context.hooks", () => ({ useAuth: () => ({ token: "test-
 vi.mock("@/lib/api/credentials", async (original) => ({
   ...await original<typeof import("@/lib/api/credentials")>(),
   createCredentialsApi: () => ({
-    listProfiles: async () => [{ id: "db", name: "Database", credentialType: "db", isDocker: false,
+    listProfiles: async () => profileMock() ?? [{ id: "db", name: "Database", credentialType: "db", isDocker: false,
       configSchema: [{ key: "password", label: "Test password", type: "password", required: false }] }],
     update: (...args: unknown[]) => updateMock(...args),
   }),
 }));
+
+it("keeps the draft through profile retry and requires consent for a shared password change", async () => {
+  const user = userEvent.setup();
+  updateMock.mockReset().mockRejectedValueOnce(new Error("request interrupted"));
+  profileMock.mockRejectedValueOnce(new Error("unavailable"));
+  const credential = mapAppCredential({ id: 1, type: "db", name: "First", config: {}, reference_count: 2, composed_reference_count: 3 });
+  render(<CredentialEditorDialog open onOpenChange={vi.fn()} editingCredential={credential} onSaved={vi.fn()} />);
+  const retry = await screen.findByRole("button", { name: "重试" });
+  expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+  await user.type(screen.getByDisplayValue("First"), " draft");
+  await user.click(retry);
+  const password = await screen.findByLabelText("Test password");
+  expect(screen.getByDisplayValue("First draft")).toBeInTheDocument();
+  await user.type(password, "private");
+  await user.click(screen.getByRole("button", { name: "保存" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog).toHaveTextContent(/策略引用为 2，组合任务来源引用为 3/);
+  expect(dialog).not.toHaveTextContent("private");
+  await user.click(within(dialog).getByRole("button", { name: "取消" }));
+  expect(updateMock).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "保存" }));
+  await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "保存" }));
+  expect(await screen.findByText("request interrupted")).toBeInTheDocument();
+  expect(updateMock).toHaveBeenCalledTimes(1);
+});
 
 it("drops unsaved passwords on controlled reopen and loads a different credential's defaults", async () => {
   const user = userEvent.setup();

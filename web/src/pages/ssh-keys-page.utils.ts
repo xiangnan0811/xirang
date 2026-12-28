@@ -19,7 +19,10 @@ export function scopeBadges(key: SSHKeyRecord, t: (key: string) => string) {
     badges.push({ label: t("sshKeys.scopeDisabledBadge"), tone: "destructive" });
   }
   if (key.expiresAt) {
-    badges.push({ label: t("sshKeys.scopeExpiringBadge"), tone: "warning" });
+    const expiresAt = key.expiresAtMs ?? Date.parse(key.expiresAt);
+    badges.push(Number.isFinite(expiresAt) && expiresAt <= Date.now()
+      ? { label: t("sshRecovery.expiredBadge"), tone: "destructive" }
+      : { label: t("sshKeys.scopeExpiringBadge"), tone: "warning" });
   }
   if (key.broadScope) {
     badges.push({ label: t("sshKeys.scopeBroadBadge"), tone: "warning" });

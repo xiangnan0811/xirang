@@ -77,6 +77,14 @@ function renderEditor(props: Partial<Parameters<typeof NodeEditorDialog>[0]> = {
 const submitButton = () => screen.getByRole("button", { name: "保存并测试" });
 const testButton = () => screen.getByRole("button", { name: /测试连接|nodeEditor\.testingConnection|测试中/ });
 
+it("locates an expired managed key without saving or testing", () => {
+  const { onSave, onTestConnection } = renderEditor({ editingNode: makeNode(), returnTask: 8,
+    sshKeys: [{ ...sshKeys[0], expiresAt: "2000-01-01T00:00:00Z" }] });
+  expect(screen.getByRole("link", { name: /查看密钥/ })).toHaveAttribute("href", "/app/ssh-keys?keyId=1&returnNode=10&returnTask=8");
+  expect(onSave).not.toHaveBeenCalled();
+  expect(onTestConnection).not.toHaveBeenCalled();
+});
+
 const REVISION_OPENED = "0123456789abcdef0123456789abcdef";
 const REVISION_SAVED = "fedcba9876543210fedcba9876543210";
 const revisionConflict = () =>

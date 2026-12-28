@@ -1,10 +1,13 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useSearchParams, useNavigate } from "react-router-dom";
+import { accessId, nodeAccessLink } from "@/lib/access-links";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { ExternalLink, Server, Unplug, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { EmptyState } from "@/components/ui/empty-state";
+import { InlineAlert } from "@/components/ui/inline-alert";
+import { Button } from "@/components/ui/button";
 import type { NodeRecord, SSHKeyRecord } from "@/types/domain";
 
 interface SSHKeyAssociatedNodesSheetProps {
@@ -12,6 +15,8 @@ interface SSHKeyAssociatedNodesSheetProps {
   onOpenChange: (open: boolean) => void;
   sshKey: SSHKeyRecord | null;
   nodes: NodeRecord[];
+  inventoryReliable: boolean;
+  onRefresh: () => void;
 }
 
 /**
@@ -23,9 +28,12 @@ export function SSHKeyAssociatedNodesSheet({
   onOpenChange,
   sshKey,
   nodes,
+  inventoryReliable,
+  onRefresh,
 }: SSHKeyAssociatedNodesSheetProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const [params] = useSearchParams();
 
   // 过滤出使用此 SSH Key 的节点
   const associatedNodes = useMemo(() => {
@@ -33,9 +41,9 @@ export function SSHKeyAssociatedNodesSheet({
     return nodes.filter((node) => node.keyId === sshKey.id);
   }, [sshKey, nodes]);
 
-  const handleNodeClick = () => {
+  const handleNodeClick = (id: number) => {
     onOpenChange(false);
-    navigate("/app/nodes");
+    navigate(nodeAccessLink(id, accessId(params, "returnTask")));
   };
 
   if (!sshKey) return null;
@@ -68,10 +76,10 @@ export function SSHKeyAssociatedNodesSheet({
                 id="sheet-description"
                 className="mt-0.5 text-xs text-muted-foreground truncate"
               >
-                {t("sshKeys.associatedNodesDesc", {
+                {inventoryReliable ? t("sshKeys.associatedNodesDesc", {
                   name: sshKey.name,
                   count: associatedNodes.length,
-                })}
+                }) : t("sshRecovery.nodesUnknown")}
               </DialogPrimitive.Description>
             </div>
             <DialogPrimitive.Close
@@ -91,7 +99,8 @@ export function SSHKeyAssociatedNodesSheet({
 
           {/* 节点列表 */}
           <div className="flex-1 overflow-y-auto px-5 py-3 thin-scrollbar">
-            {associatedNodes.length === 0 ? (
+            {!inventoryReliable && <InlineAlert tone="warning">{t("sshRecovery.nodesUncertain")} <Button size="sm" variant="secondary" onClick={onRefresh}>{t("sshRecovery.refreshNodes")}</Button></InlineAlert>}
+            {associatedNodes.length === 0 && inventoryReliable ? (
               <EmptyState
                 icon={Unplug}
                 title={t("sshKeys.noAssociatedNodes")}
@@ -108,21 +117,11 @@ export function SSHKeyAssociatedNodesSheet({
                         "transition-colors hover:bg-accent/60",
                         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       )}
-                      onClick={handleNodeClick}
+                      onClick={() => handleNodeClick(node.id)}
                       aria-label={`${node.name} — ${node.host}:${node.port}`}
                     >
                       <div className="flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2.5 min-w-0">
-                          {/* 状态指示点 */}
-                          <span
-                            className={cn(
-                              "size-2 shrink-0 rounded-full",
-                              node.status === "online"
-                                ? "bg-success shadow-[0_0_6px_hsl(var(--success)/0.4)]"
-                                : "bg-destructive shadow-[0_0_6px_hsl(var(--destructive)/0.4)]"
-                            )}
-                            aria-label={node.status === "online" ? "online" : "offline"}
-                          />
                           {/* 节点名称 */}
                           <span className="truncate text-sm font-medium text-foreground">
                             {node.name}

@@ -132,6 +132,17 @@ describe("usePoliciesDomain identity readiness", () => {
     });
   });
 
+  it("does not report a failed update or schedule change as successful", async () => {
+    const { result } = renderHook(useDomainHarness, { initialProps: { token: "token-a" } });
+    await act(async () => { void result.current.refreshPolicies(); });
+    await act(async () => { requestFor("token-a").resolve([createPolicy(1, "existing")]); });
+    apiClientMock.updatePolicy.mockRejectedValueOnce(new Error("offline"));
+    await act(async () => {
+      await expect(result.current.updatePolicySchedule(1, "0 3 * * *", "changed")).rejects.toThrow();
+    });
+    expect(result.current.policies[0].naturalLanguage).toBe("每天凌晨 2 点");
+  });
+
   it("同令牌刷新保留已成功库存，失败也不把 loaded 打回未就绪", async () => {
     const { result } = renderHook(useDomainHarness, { initialProps: { token: "token-a" } });
     expect(result.current.policiesLoaded).toBe(false);

@@ -184,6 +184,17 @@ describe("SSHKeyEditorDialog behavior", () => {
     expect(screen.queryByTestId("ssh-key-replacement-policy")).not.toBeInTheDocument();
   });
 
+  it("preserves the server instant on an unrelated edit during a repeated hour", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(editor({ onSave, editingKey: { ...existingKey, expiresAt: "2026-11-01T01:30", expiresAtMs: Date.parse("2026-11-01T06:30:45Z") } }));
+    await user.click(submitButton());
+    expect(onSave.mock.calls[0][0].expiresAt).toBeUndefined();
+    await user.clear(screen.getByLabelText("过期时间"));
+    await user.click(submitButton());
+    expect(onSave.mock.calls[1][0].expiresAt).toBe("");
+  });
+
   it("首次保存成功无需二次验证", async () => {
     const user = userEvent.setup();
     const put = vi.fn().mockResolvedValue(undefined);

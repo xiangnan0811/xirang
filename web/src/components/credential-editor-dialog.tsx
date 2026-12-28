@@ -14,6 +14,9 @@ import {
   type ProfileSchema,
 } from "@/lib/api/credentials";
 import { getErrorMessage } from "@/lib/utils";
+import { useConfirm } from "@/hooks/use-confirm";
+import { InlineAlert } from "@/components/ui/inline-alert";
+import { Button } from "@/components/ui/button";
 
 type CredentialEditorDialogProps = {
   open: boolean;
@@ -41,6 +44,10 @@ function CredentialEditorSession({
   const [loadingProfiles, setLoadingProfiles] = useState(open && Boolean(token));
   const [selectedProfileId, setSelectedProfileId] = useState(editingCredential?.type ?? "");
   const [saving, setSaving] = useState(false);
+  const [profileError, setProfileError] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const { confirm, dialog } = useConfirm();
 
   const [name, setName] = useState(editingCredential?.name ?? "");
   const [description, setDescription] = useState(editingCredential?.description ?? "");
@@ -53,12 +60,14 @@ function CredentialEditorSession({
   // Fetch profiles when dialog opens
   useEffect(() => {
     if (!open || !token) return;
-    createCredentialsApi()
-      .listProfiles(token)
-      .then((data) => setProfiles(data))
-      .catch((err) => toast.error(getErrorMessage(err)))
-      .finally(() => setLoadingProfiles(false));
-  }, [open, token]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    createCredentialsApi().listProfiles(token, signal)
+      .then((data) => { if (!signal.aborted) setProfiles(data); })
+      .catch(() => { if (!signal.aborted) setProfileError(true); })
+      .finally(() => { if (!signal.aborted) setLoadingProfiles(false); });
+    return () => controller.abort();
+  }, [open, token, reload]);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.credentialType === selectedProfileId) ?? null,
@@ -117,6 +126,20 @@ function CredentialEditorSession({
       return;
     }
 
+    if (editingCredential && (fieldValues.password?.trim() || ["host", "port", "user", "container_name"].some(
+      (field) => (fieldValues[field]?.trim() ?? "") !== (editingCredential.config[field] ?? ""),
+    ))) {
+      const accepted = await confirm({
+        title: t("accessRecovery.confirmCredential", { name: editingCredential.name }),
+        description: t("accessRecovery.impact", {
+          policies: editingCredential.referenceCount,
+          sources: editingCredential.composedReferenceCount ?? t("common.unknown"),
+        }),
+        confirmText: t("common.save"),
+      });
+      if (!accepted) return;
+    }
+    setSaveError(null);
     setSaving(true);
     try {
       const api = createCredentialsApi();
@@ -144,7 +167,7 @@ function CredentialEditorSession({
       onSaved();
       onOpenChange(false);
     } catch (error) {
-      toast.error(getErrorMessage(error));
+      setSaveError(getErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -223,10 +246,24 @@ function CredentialEditorSession({
       description={
         isEditing ? t("credentials.editDesc") : t("credentials.createDesc")
       }
-      saving={saving}
+      saving={saving || Boolean(dialog)}
+      lockWhileSaving
+      submitDisabled={loadingProfiles || !selectedProfile}
       onSubmit={handleSubmit}
       submitLabel={isEditing ? t("common.save") : t("common.create")}
     >
+      {dialog}
+      {saveError && <InlineAlert tone="critical" title={saveError}>{t("accessRecovery.checkWrite")}</InlineAlert>}
+      {loadingProfiles ? <p role="status">{t("common.loading")}</p> : profileError || !profiles.length || (isEditing && !selectedProfile) ? (
+        <InlineAlert tone="warning" title={t(profileError ? "accessRecovery.profilesError" : "accessRecovery.noProfile")}>
+          <Button type="button" variant="outline" size="sm" onClick={() => {
+            setProfileError(false);
+            setLoadingProfiles(true);
+            setReload((value) => value + 1);
+          }}>{t("common.retry")}</Button>
+        </InlineAlert>
+      ) : null}
+      <fieldset disabled={saving} className="min-w-0 space-y-3">
       {/* Name */}
       <div>
         <label
@@ -313,6 +350,7 @@ function CredentialEditorSession({
           ? renderPasswordField(field)
           : renderField(field),
       )}
+      </fieldset>
     </FormDialog>
   );
 }

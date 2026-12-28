@@ -112,6 +112,7 @@ export function NodeHostKeyDialog({
             </dl>
           ) : null}
 
+          <p className="text-sm leading-relaxed">{t(mismatch ? "accessRecovery.mismatch" : "accessRecovery.trust")}</p>
           {mismatch && isAdmin ? (
             <a href={HOST_KEY_UPDATE_HREF} target="_blank" rel="noopener noreferrer" className="text-sm text-primary underline underline-offset-4">
               {t("nodes.hostKeyUpdateGuide")}

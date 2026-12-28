@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Pencil, Shield, Trash2 } from "lucide-react";
-import { Navigate } from "react-router-dom";
+import { Navigate, useSearchParams } from "react-router-dom";
+import { accessId } from "@/lib/access-links";
+import { AccessReturn } from "@/components/access-return";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -42,6 +44,9 @@ function CredentialsPageContent() {
   const { t } = useTranslation();
   const { token } = useAuth();
   const { confirm, dialog } = useConfirm();
+  const [params, setParams] = useSearchParams();
+  const targeted = params.has("credentialId");
+  const credentialId = accessId(params, "credentialId");
 
   const [credentials, setCredentials] = useState<AppCredential[]>([]);
   const [loading, setLoading] = useState(Boolean(token));
@@ -156,6 +161,7 @@ function CredentialsPageContent() {
     return "neutral" as const;
   };
 
+  const visible = targeted ? credentials.filter((cred) => cred.id === credentialId) : credentials;
   const totalCredentials = credentials.length;
   const passwordConfigured = credentials.filter((cred) => cred.hasPassword).length;
   const referencedCredentials = credentials.filter(
@@ -208,6 +214,22 @@ function CredentialsPageContent() {
         }
       />
 
+      <AccessReturn />
+      {targeted && (
+        <div className="space-y-2 rounded-lg border p-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-medium" role={!credentialId ? "alert" : undefined}>
+              {credentialId ? t("accessRecovery.credential", { id: credentialId }) : t("accessRecovery.invalidCredential")}
+            </h2>
+            <Button variant="outline" size="sm" onClick={() => {
+              const next = new URLSearchParams(params);
+              next.delete("credentialId");
+              setParams(next);
+            }}>{t("accessRecovery.allCredentials")}</Button>
+          </div>
+          {credentialId && !loading && !listError && <p role="status">{t(visible.length ? "accessRecovery.credentialHelp" : "accessRecovery.missingCredential")}</p>}
+        </div>
+      )}
       <DataSurface>
         <DataSurfaceHeader
           title={t("credentials.surfaceTitle")}
@@ -226,7 +248,7 @@ function CredentialsPageContent() {
             >
               <div className="size-6 animate-spin rounded-full border-2 border-muted-foreground border-t-transparent" />
             </div>
-          ) : credentials.length === 0 ? (
+          ) : targeted && !visible.length ? null : credentials.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16 text-muted-foreground">
               <Shield className="mb-3 size-10 opacity-30" aria-hidden="true" />
               <p className="text-sm">{t("credentials.empty")}</p>
@@ -268,7 +290,7 @@ function CredentialsPageContent() {
                   </tr>
                 </thead>
                 <tbody>
-                  {credentials.map((cred) => (
+                  {visible.map((cred) => (
                     <tr
                       key={cred.id}
                       className="border-b border-border transition-colors hover:bg-muted/30"

@@ -42,6 +42,8 @@ import { useAuth } from "@/context/auth-context.hooks";
 import { PolicyCard } from "@/pages/policies-page.card";
 import { PoliciesFilters } from "@/pages/policies-page.filters";
 import { PolicySource } from "@/pages/policies-page.source";
+import { AccessReturn } from "@/components/access-return";
+import { ApiError } from "@/lib/api/core";
 
 const keywordStorageKey = "xirang.policies.keyword";
 const policyIdPattern = /^[1-9]\d*$/;
@@ -109,6 +111,7 @@ export function PoliciesPage() {
   const policyIdTarget = parseUniquePolicyId(policyIdValues);
   const targeting = policyIdTarget !== null;
   const targetPolicyId = typeof policyIdTarget === "number" ? policyIdTarget : null;
+  const returnTaskTarget = parseUniquePolicyId(searchParams.getAll("returnTask"));
   const policyIdKey = policyIdValues.join("\0");
   const mountedRef = useRef(false);
   const authIdentityRef = useRef({ role, token });
@@ -151,6 +154,7 @@ export function PoliciesPage() {
   }, globalSearch, setGlobalSearch);
 
   const [editorOpen, setEditorOpen] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState<{ id?: number; name: string; checking: boolean } | null>(null);
   const [editingPolicy, setEditingPolicy] = useState<PolicyRecord | null>(null);
   const [selectedPolicyIds, setSelectedPolicyIds] = useState<number[]>([]);
   const confirmRef = useRef<PolicyConfirm>(async () => false);
@@ -285,6 +289,7 @@ export function PoliciesPage() {
     if (authIdentityRef.current.role !== "admin") return;
     editorOpenerRef.current = dialogOpenerFromTarget(event?.currentTarget);
     setEditingPolicy(null);
+    setUnconfirmed(null);
     setEditorOpen(true);
   };
 
@@ -292,6 +297,7 @@ export function PoliciesPage() {
     if (authIdentityRef.current.role !== "admin") return;
     editorOpenerRef.current = dialogOpenerFromTarget(opener);
     setEditingPolicy(policy);
+    setUnconfirmed(null);
     setEditorOpen(true);
   };
 
@@ -306,6 +312,7 @@ export function PoliciesPage() {
     const controller = new AbortController();
     operationAbortsRef.current.add(controller);
 
+    setUnconfirmed(null);
     const input: NewPolicyInput = {
       name: draft.name.trim(),
       sourcePath,
@@ -373,11 +380,45 @@ export function PoliciesPage() {
         });
         return;
       }
-      toast.error(getErrorMessage(error));
+      const status = error instanceof ApiError ? error.httpStatus ?? error.status : undefined;
+      if (typeof status !== "number" || status < 400 || status >= 500 || status === 408) {
+        setUnconfirmed({ id: draft.id, name: input.name, checking: false });
+      } else {
+        toast.error(getErrorMessage(error));
+      }
     } finally {
       operationAbortsRef.current.delete(controller);
     }
   };
+
+  const matches = unconfirmed?.checking && inventoryTrustworthy && !policiesLoading
+    ? policies.filter((item) => unconfirmed.id ? item.id === unconfirmed.id : item.name === unconfirmed.name)
+    : [];
+  const verification = unconfirmed && (
+    <div className="order-first max-h-[25dvh] basis-full space-y-1 overflow-y-auto text-left text-sm [overflow-wrap:anywhere]">
+      <p role="alert" className="text-destructive">{t("policyRecovery.writeUnknown")}</p>
+      <Button type="button" variant="outline" size="sm" disabled={policiesLoading} onClick={() => {
+        setUnconfirmed({ ...unconfirmed, checking: true });
+        void refreshPolicies();
+      }}>{t("policyRecovery.checkSaved")}</Button>
+      {unconfirmed.checking && <div role="status">
+        {policiesLoading ? t("common.loading") : !inventoryTrustworthy ? t("policies.loadFailed") : (
+          <>
+            <p>{t("policyRecovery.checkHint")}</p>
+            {!matches.length && <p>{t("policyRecovery.noMatch")}</p>}
+            {matches.map((item) => (
+              <div key={item.id}>
+                <p>#{item.id} · {item.name} · {item.cron} · {item.sourcePath || "—"} → {item.targetPath}</p>
+                <p>{t("policyRecovery.savedBindings", {
+                  profile: item.appProfile || "—", credential: item.appCredentialId ?? "—", escalation: item.escalationPolicyId ?? "—",
+                })}</p>
+              </div>
+            ))}
+          </>
+        )}
+      </div>}
+    </div>
+  );
 
   const onDelete = async (policy: PolicyRecord) => {
     if (authIdentityRef.current.role !== "admin") return;
@@ -449,6 +490,7 @@ export function PoliciesPage() {
 
   return (
     <div className="animate-fade-in space-y-5">
+      <AccessReturn />
       <PageHero
         title={t("policies.pageTitle")}
         subtitle={t("policies.pageDesc")}
@@ -801,6 +843,8 @@ export function PoliciesPage() {
           }}
           onCloseAutoFocus={editorOnCloseAutoFocus}
           editingPolicy={editingPolicy}
+          returnTask={typeof returnTaskTarget === "number" ? returnTaskTarget : null}
+          verification={verification}
           onSave={handleSave}
           nodes={nodes}
         />

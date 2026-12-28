@@ -508,6 +508,52 @@ describe("NodesPage", () => {
     createContext();
   });
 
+  it("keeps the requested node and task, tests only explicitly and distinguishes request failure from old health", async () => {
+    const user = userEvent.setup();
+    const testNodeConnection = vi.fn().mockRejectedValueOnce(new Error("transport"));
+    createContext({ testNodeConnection, nodes: [revisedNode(REVISION_A, { connectionTest: { current: false, status: "online" } })] });
+    searchParamsRef.current = new URLSearchParams("nodeId=1&returnTask=42");
+    renderNodesPage();
+    expect(screen.getByRole("link", { name: "返回任务 #42" })).toHaveAttribute("href", "/app/tasks?taskIds=42");
+    expect(screen.getByRole("link", { name: "查看绑定密钥及范围" })).toHaveAttribute("href", "/app/ssh-keys?keyId=1&returnNode=1&returnTask=42");
+    expect(screen.getByText(/没有可核实的当前配置/)).toBeInTheDocument();
+    expect(testNodeConnection).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "复测已保存的连接" }));
+    expect(await screen.findByText(/未取得本次测试结果/)).toBeInTheDocument();
+    expect(testNodeConnection).toHaveBeenCalledExactlyOnceWith(1);
+  });
+
+  it.each(["viewer", "operator"] as const)("limits targeted recovery to the %s role", (role) => {
+    authRef.current = { role, token: "test-token" };
+    searchParamsRef.current = new URLSearchParams("nodeId=1&returnTask=1&returnTask=2");
+    renderNodesPage();
+    expect(screen.queryByRole("button", { name: "编辑连接配置" })).toBeNull();
+    expect(screen.queryByRole("link", { name: /返回任务/ })).toBeNull();
+    expect(Boolean(screen.queryByRole("button", { name: "复测已保存的连接" }))).toBe(role === "operator");
+  });
+
+  it("keeps pending and unknown results on the targeted node when another node is tested", async () => {
+    const user = userEvent.setup();
+    const first = createDeferred<NodeConnectionProbeOutcome>();
+    createContext({
+      nodes: [revisedNode(REVISION_A, { connectionTest: { current: true, status: "online" } }),
+        revisedNode(REVISION_B, { id: 2, name: "other" })],
+      testNodeConnection: vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue({ ok: true, message: "ok" }),
+    });
+    searchParamsRef.current = new URLSearchParams("nodeId=1");
+    renderNodesPage();
+    const retest = screen.getByRole("button", { name: "复测已保存的连接" });
+    const other = screen.getAllByRole("button", { name: "测试节点 other 连接" })[0];
+    await user.click(retest);
+    await user.click(other);
+    expect(retest).toBeDisabled();
+    await act(async () => first.reject(new Error("interrupted")));
+    await user.click(other);
+    expect(screen.getByText(/未取得本次测试结果/)).toBeInTheDocument();
+    expect(screen.queryByText(/当前配置最近一次 SSH 测试通过/)).toBeNull();
+    expect(retest).toBeEnabled();
+  });
+
   it("视图切换具备语义角色并持久化选择", async () => {
     const user = userEvent.setup();
 

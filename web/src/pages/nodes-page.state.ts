@@ -154,9 +154,12 @@ export function useNodesPageState() {
   const fileBrowserOpenerRef = useRef<HTMLElement | null>(null);
   const [fileBrowserTab, setFileBrowserTab] = useState<"files" | "docker">("files");
   const [editingNode, setEditingNode] = useState<NodeRecord | null>(null);
-  const [testingNodeId, setTestingNodeId] = useState<number | null>(null);
-  // The latest test start owns the spinner, so an older completion cannot clear a newer test's state.
-  const testOperationRef = useRef(0);
+  const [pendingTests, setPendingTests] = useState<ReadonlyMap<number, symbol>>(() => new Map());
+  type Feedback = "unknown" | "stale" | "failed";
+  const [probeFeedback, setProbeFeedback] = useState<ReadonlyMap<number, Feedback>>(() => new Map());
+  const recordFeedback = (id: number, kind: Feedback) => {
+    setProbeFeedback((prev) => new Map(prev).set(id, kind));
+  };
   const [doctorNode, setDoctorNode] = useState<NodeRecord | null>(null);
   const [doctorResult, setDoctorResult] = useState<NodeDoctorResult | null>(null);
   const [doctorLoading, setDoctorLoading] = useState(false);
@@ -200,7 +203,8 @@ export function useNodesPageState() {
   if (authIdentity.token !== token || authIdentity.role !== role) {
     const tokenChanged = authIdentity.token !== token;
     setAuthIdentity({ token, role });
-    setTestingNodeId(null);
+    setPendingTests(new Map());
+    setProbeFeedback(new Map());
     setTriggeringNodeId(null);
     // 批量选择属于当前身份；切换账号或角色后不得沿用。
     setSelectedNodeIds([]);
@@ -425,15 +429,24 @@ export function useNodesPageState() {
 
   const startNodeTest = (nodeId: number) => {
     retireHostKeyIssue([nodeId]);
-    testOperationRef.current += 1;
-    setTestingNodeId(nodeId);
-    return testOperationRef.current;
+    const operation = { nodeId, owner: Symbol() };
+    setPendingTests((prev) => new Map(prev).set(nodeId, operation.owner));
+    setProbeFeedback((prev) => {
+      if (!prev.has(nodeId)) return prev;
+      const next = new Map(prev);
+      next.delete(nodeId);
+      return next;
+    });
+    return operation;
   };
 
-  const finishNodeTest = (operation: number) => {
-    if (testOperationRef.current === operation) {
-      setTestingNodeId(null);
-    }
+  const finishNodeTest = ({ nodeId, owner }: ReturnType<typeof startNodeTest>) => {
+    setPendingTests((prev) => {
+      if (prev.get(nodeId) !== owner) return prev;
+      const next = new Map(prev);
+      next.delete(nodeId);
+      return next;
+    });
   };
 
   const presentProbeResult = (
@@ -446,11 +459,13 @@ export function useNodesPageState() {
     // server no longer accepts gets retest guidance and never reaches the host key dialog.
     if (result.stale) {
       if (result.stale === "retest") {
+        recordFeedback(nodeId, "stale");
         retireHostKeyIssue([nodeId]);
         toast.info(t("nodes.connectionTestStale", { name: nodeName }));
       }
       return;
     }
+    if (!result.ok) recordFeedback(nodeId, "failed");
     const message = prefixName ? `${nodeName}：${result.message}` : result.message;
     if (!result.ok && result.errorCode && result.hostKey) {
       // While a trust request owns the dialog, a concurrent probe for another
@@ -546,6 +561,7 @@ export function useNodesPageState() {
       }
     }).catch((error: unknown) => {
       if (saveStillCurrent()) {
+        recordFeedback(savedNodeId, "unknown");
         toast.error(getErrorMessage(error));
       }
     }).finally(() => {
@@ -606,11 +622,7 @@ export function useNodesPageState() {
       toast.error(t("nodes.nodeChangedRetry"));
       return;
     }
-    try {
-      await onTestNode(existing);
-    } catch (error) {
-      toast.error(getErrorMessage(error));
-    }
+    await onTestNode(existing, true);
   };
 
   // Doctor 当前结果所有权：每次 open/run 递增代次并取消旧请求；只有同一代次、
@@ -796,7 +808,7 @@ export function useNodesPageState() {
     }
   };
 
-  const onTestNode = async (node: NodeRecord) => {
+  const onTestNode = async (node: NodeRecord, fromEditor = false) => {
     if (roleRef.current !== "admin" && roleRef.current !== "operator") {
       return;
     }
@@ -818,6 +830,8 @@ export function useNodesPageState() {
         return;
       }
       finishNodeTest(testOperation);
+      recordFeedback(node.id, "unknown");
+      if (fromEditor) throw error;
       toast.error(getErrorMessage(error));
     }
   };
@@ -893,6 +907,7 @@ export function useNodesPageState() {
         return;
       }
       // The dialog is already closed once trust succeeded; report retest failures as a toast.
+      recordFeedback(retestNodeId, "unknown");
       toast.error(`${issue.nodeName}：${getErrorMessage(error)}`);
     } finally {
       if (trustStillCurrent()) {
@@ -1179,7 +1194,8 @@ export function useNodesPageState() {
     selectedNodeIds,
     setSelectedNodeIds,
     // node ids for loading states
-    testingNodeId,
+    pendingTests,
+    probeFeedback,
     doctorNodeId: doctorLoading ? doctorNode?.id ?? null : null,
     triggeringNodeId,
     emergencyNodeId,

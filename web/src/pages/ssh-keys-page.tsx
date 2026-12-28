@@ -1,4 +1,8 @@
-import React, { Suspense } from "react";
+import React, { Suspense, useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { AccessReturn } from "@/components/access-return";
+import { accessId } from "@/lib/access-links";
+import { scopeBadges } from "./ssh-keys-page.utils";
 import { useTranslation } from "react-i18next";
 import { KeyRound } from "lucide-react";
 import { useSSHKeysPageState } from "@/pages/ssh-keys-page.state";
@@ -29,16 +33,68 @@ import { toast } from "@/components/ui/toast-sonner";
 import { useAuth } from "@/context/auth-context.hooks";
 import { createSSHKeysApi } from "@/lib/api/ssh-keys-api";
 import { getErrorMessage } from "@/lib/utils";
+import { InlineAlert } from "@/components/ui/inline-alert";
+import { getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
+import type { SSHKeyRecord } from "@/types/domain";
+
+function SSHKeyTarget({ id, token, canManage, onEdit, onNodes, onTest, listed }: {
+  listed?: SSHKeyRecord;
+  onTest: (key: SSHKeyRecord) => void;
+  id: number; token: string; canManage: boolean;
+  onEdit: (key: SSHKeyRecord) => void; onNodes: (key: SSHKeyRecord) => void;
+}) {
+  const { t } = useTranslation();
+  const [attempt, setAttempt] = useState(0);
+  const [source, setSource] = useState(listed);
+  const [result, setResult] = useState<{ key?: SSHKeyRecord; error?: boolean }>(() => token ? {} : { error: true });
+  // A refreshed inventory may have rotated, renamed or removed this key. Retire the
+  // previous detail before an edit can start and verify the replacement by ID.
+  if (listed !== source) {
+    setSource(listed);
+    setResult(token ? {} : { error: true });
+  }
+  useEffect(() => {
+    const controller = new AbortController();
+    const generation = getAuthSessionGeneration();
+    const current = () => !controller.signal.aborted && generation === getAuthSessionGeneration() && !isAuthTransitionActive();
+    if (token) {
+      void createSSHKeysApi().getSSHKey(token, `key-${id}`, { signal: controller.signal }).then((key) => {
+        if (current()) setResult(key.id === `key-${id}` ? { key } : { error: true });
+      }).catch(() => { if (current()) setResult({ error: true }); });
+    }
+    return () => controller.abort();
+  }, [id, token, attempt, listed]);
+  if (result.error) return <InlineAlert tone="warning">{t("sshRecovery.targetUnavailable")} {token && <Button variant="secondary" size="sm" onClick={() => { setResult({}); setAttempt((n) => n + 1); }}>{t("sshRecovery.reloadKey")}</Button>}</InlineAlert>;
+  if (!result.key) return <InlineAlert tone="info">{t("sshRecovery.loadingKey")}</InlineAlert>;
+  const key = result.key;
+  return <InlineAlert tone="info" title={t("sshRecovery.targetTitle", { name: key.name })}>
+    <p className="font-medium">#{id} · {scopeBadges(key, t).map(({ label }) => label).join(" · ")}</p>
+    {key.expiresAtMs !== undefined && (
+      <p>{t("sshKeys.scopeExpiresAt")} · {new Date(key.expiresAtMs).toISOString().replace("T", " ").replace("Z", " UTC")}</p>
+    )}
+    <p>{canManage ? t("sshRecovery.targetAdmin") : t("sshRecovery.targetReadOnly")}</p>
+    <div className="mt-2 flex flex-wrap gap-2">
+      {canManage && <Button size="sm" onClick={() => onEdit(key)}>{t("sshRecovery.editKey")}</Button>}
+      <Button size="sm" variant="secondary" onClick={() => onNodes(key)}>{t("sshRecovery.viewNodes")}</Button>
+      {canManage && <Button size="sm" variant="secondary" onClick={() => onTest(key)}>{t("sshKeys.testConnection")}</Button>}
+      <Button size="sm" variant="secondary" onClick={() => { setResult({}); setAttempt((n) => n + 1); }}>{t("sshRecovery.reloadKey")}</Button>
+    </div>
+  </InlineAlert>;
+}
 
 export function SSHKeysPage() {
   const { t } = useTranslation();
-  const { token } = useAuth();
+  const { token, authTransitioning } = useAuth();
   const state = useSSHKeysPageState();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [targetRevision, setTargetRevision] = useState(0);
+  const targetKeyId = accessId(searchParams, "keyId");
 
   const {
     // 数据
     sshKeys,
     nodes,
+    nodesInventoryReliable,
     loading,
     canManageSSHKeys,
     captureSessionGeneration,
@@ -115,6 +171,7 @@ export function SSHKeysPage() {
   const handleEditorSave = async (draft: SSHKeyDraft, options: SSHKeyReplacementOptions) => {
     const { id, ...input } = draft;
     await handleSave(input, id, options);
+    if (options.isCurrent()) setTargetRevision((revision) => revision + 1);
   };
 
   // 批量删除
@@ -143,6 +200,7 @@ export function SSHKeysPage() {
         toast.success(t("sshKeys.bulkDeleteSuccess", { count: result.deleted }));
       }
       state.clearSelection();
+      setTargetRevision((revision) => revision + 1);
       void refreshSSHKeys();
     } catch (error) {
       if (!isCurrentSession(generation)) return;
@@ -163,7 +221,10 @@ export function SSHKeysPage() {
     resetFilters,
     openCreateDialog,
     openEditDialog,
-    handleDelete,
+    handleDelete: async (key: SSHKeyRecord) => {
+      await handleDelete(key);
+      if (targetKeyId && key.id === `key-${targetKeyId}`) setTargetRevision((revision) => revision + 1);
+    },
     setTestConnectionKey,
     setAssociatedNodesKey,
     openRotationWizard,
@@ -177,6 +238,14 @@ export function SSHKeysPage() {
 
   return (
     <div className="animate-fade-in space-y-5">
+      <AccessReturn />
+      {!authTransitioning && searchParams.has("keyId") && (targetKeyId === null ?
+        <InlineAlert tone="warning">{t("sshRecovery.invalidKeyId")} <Button size="sm" variant="secondary" onClick={() => {
+          const next = new URLSearchParams(searchParams);
+          next.delete("keyId");
+          setSearchParams(next, { replace: true });
+        }}>{t("sshRecovery.clearTarget")}</Button></InlineAlert> :
+        <SSHKeyTarget key={`${targetKeyId}:${token ?? ""}:${targetRevision}`} id={targetKeyId} token={token ?? ""} canManage={canManageSSHKeys} onEdit={openEditDialog} onNodes={setAssociatedNodesKey} onTest={setTestConnectionKey} listed={sshKeys.find((key) => key.id === `key-${targetKeyId}`)} />)}
       <PageHero
         title={t("nav.sshKeys")}
         subtitle={t("sshKeys.statsTotalDesc")}
@@ -331,6 +400,7 @@ export function SSHKeysPage() {
           onOpenChange={handleEditorOpenChange}
           onCloseAutoFocus={editorOnCloseAutoFocus}
           editingKey={editingKey}
+          confirming={Boolean(dialog)}
           onSave={handleEditorSave}
         />
       ) : null}
@@ -343,6 +413,8 @@ export function SSHKeysPage() {
           }}
           sshKey={testConnectionKey}
           associatedNodes={testConnectionNodes}
+          onRefresh={() => void state.refreshNodes()}
+          inventoryReliable={nodesInventoryReliable}
           token={token ?? ""}
         />
       ) : null}
@@ -354,6 +426,8 @@ export function SSHKeysPage() {
         }}
         sshKey={associatedNodesKey}
         nodes={nodes}
+        inventoryReliable={nodesInventoryReliable}
+        onRefresh={() => void state.refreshNodes()}
       />
 
       {canManageSSHKeys ? (
@@ -387,7 +461,10 @@ export function SSHKeysPage() {
             keyUsageMap={keyUsageMap}
             preselectedKey={rotationKey}
             token={token ?? ""}
-            onComplete={() => void refreshSSHKeys()}
+            onComplete={() => {
+              setTargetRevision((revision) => revision + 1);
+              void refreshSSHKeys();
+            }}
           />
         </Suspense>
       ) : null}

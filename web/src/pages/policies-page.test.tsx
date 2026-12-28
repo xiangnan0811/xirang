@@ -104,12 +104,14 @@ vi.mock("@/components/policy-editor-dialog", () => ({
       verifySampleRate: number;
     }) => Promise<void> | void;
     editingPolicy?: { id?: number; name?: string } | null;
+    verification?: React.ReactNode;
   }) => {
     policyEditorMock(props);
     if (!props.open) return null;
     const editing = props.editingPolicy;
     return (
       <div role="dialog" aria-label="策略编辑器">
+        {props.verification}
         <button type="button" onClick={() => props.onOpenChange(false)}>
           关闭策略编辑器
         </button>
@@ -475,6 +477,24 @@ describe("PoliciesPage", () => {
       sourcePath: "",
       backupScope: "database_only",
     }));
+  });
+
+  it.each([new ApiError(500, "sync failed"), new TypeError("fetch failed")])("keeps the editor open for verification after an ambiguous save %s", async (error) => {
+    const user = userEvent.setup();
+    const updatePolicy = vi.fn().mockRejectedValue(error);
+    createContext({ updatePolicy });
+    renderPolicies();
+    await user.click(screen.getAllByRole("button", { name: "编辑策略" })[0]);
+    await user.click(screen.getByRole("button", { name: "保存策略" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("请先刷新策略列表");
+    const refresh = vi.mocked(policiesRef.current.refreshPolicies as () => Promise<void>);
+    const previous = refresh.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "核对已保存策略" }));
+    expect(refresh).toHaveBeenCalledTimes(previous + 1);
+    expect(screen.getByText(/同名记录不能证明/)).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "策略编辑器" })).toBeInTheDocument();
+    expect(updatePolicy).toHaveBeenCalledTimes(1);
+    expect(toastSuccessMock).not.toHaveBeenCalled();
   });
 
   it("保存被旧单文件保护拒绝时提供关联任务入口", async () => {
