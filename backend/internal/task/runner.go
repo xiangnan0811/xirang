@@ -1143,6 +1143,10 @@ func (m *Manager) runTaskWithContext(
 	}, reportProgress, backupCapture, export)
 	exitCode, err := providerResult.ExitCode, providerResult.Err
 	suppressRetry := providerResult.SuppressRetry
+	missingIsolatedGrant := errors.Is(err, backupasset.ErrIsolatedRsyncGrantMissing)
+	if missingIsolatedGrant {
+		suppressRetry = true
+	}
 	if providerResult.ExecutorNotInvoked || isNoProcessStartGenerationError(err) {
 		diagnostic.WriteStarted = &noWrite
 	}
@@ -1198,7 +1202,7 @@ func (m *Manager) runTaskWithContext(
 	// task's own cancellation or deadline. Keep that terminal status while
 	// suppressing retries for the uncertain remote cleanup.
 	composedUnknown := taskEntity.ExecutorType == "composed" && remoteExecutionUnknown
-	interruptionAllowed := !suppressRetry || ((composedUnknown || export != nil) &&
+	interruptionAllowed := !suppressRetry || missingIsolatedGrant || ((composedUnknown || export != nil) &&
 		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || context.Cause(execCtx) != nil))
 	wasTimeout := interruptionAllowed && (errors.Is(err, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded))
 	if wasTimeout {
@@ -1510,7 +1514,7 @@ func (m *Manager) runTaskWithContext(
 	}
 	if suppressRetry {
 		shouldRetry = false
-		if composedUnknown {
+		if composedUnknown || missingIsolatedGrant {
 			retryCount = taskEntity.RetryCount
 		}
 	}

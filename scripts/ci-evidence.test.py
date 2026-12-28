@@ -2755,8 +2755,12 @@ with store.open_case(root, case, request, resume=False, make_current=False):
         embedded = package / 'fixture-inputs'
         embedded.mkdir()
         (embedded / 'tracked.txt').write_text('embedded fixture\n')
+        (embedded / 'tracked_test.go').write_text('embedded fixture\n')
+        (package / 'source_test.go').write_text('package main\n')
+        (package / 'data_test.go').write_text('package main\n')
         source_file = package / 'main.go'
-        source_file.write_bytes(source_file.read_bytes() + b'\n//go:embed fixture-inputs\nvar fixtureInputs string\n')
+        source_file.write_bytes(source_file.read_bytes() +
+                                b'\n//go:embed fixture-inputs data_test.go\nvar fixtureInputs string\n')
         git_env = dict(env, GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
                        GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid',
                        GIT_AUTHOR_DATE='2026-01-01T00:00:00Z', GIT_COMMITTER_DATE='2026-01-01T00:00:00Z')
@@ -2766,9 +2770,11 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
         with (root / '.git/info/exclude').open('a') as exclude:
             exclude.write('\n/backend/cmd/verify-ci-profile/fixture-inputs/opaque/\n'
-                          '/backend/cmd/verify-ci-profile/fixture-inputs/opaque_test.go/\n')
+                          '/backend/cmd/verify-ci-profile/fixture-inputs/opaque_test.go/\n'
+                          '/backend/cmd/verify-ci-profile/fixture-inputs/ignored.txt\n'
+                          '/backend/cmd/verify-ci-profile/fixture-inputs/ignored_test.go\n')
         index_before = (root / '.git/index').read_bytes()
-        for name in ('opaque', 'opaque_test.go'):
+        for name in ('opaque', 'opaque_test.go', 'untracked', 'untracked_test.go'):
             with self.subTest(name=name):
                 directory = embedded / name
                 directory.mkdir()
@@ -2778,18 +2784,39 @@ with store.open_case(root, case, request, resume=False, make_current=False):
                 relative = directory.relative_to(root).as_posix() + '/'
                 ignored = subprocess.run(['git', 'check-ignore', '-q', '--', relative],
                                          cwd=root, env=env, close_fds=True)
-                self.assertEqual(ignored.returncode, 0)
-                _, specs = context.verifier_build_inputs(root)
-                reported = subprocess.run(['git', 'ls-files', '--others', '--ignored', '--exclude-standard', '-z',
-                                           '--', *specs], cwd=root, env=env, check=True, stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, close_fds=True).stdout.split(b'\0')
-                self.assertIn(os.fsencode(relative), reported)
+                self.assertEqual(ignored.returncode, 0 if name.startswith('opaque') else 1)
                 with self.assertRaises(context.StaleError):
                     context.require_clean_adoption(root)
                 self.assertEqual((root / '.git/index').read_bytes(), index_before)
                 shutil.rmtree(directory)
+        for tracked in (embedded / 'tracked.txt', embedded / 'tracked_test.go', package / 'data_test.go'):
+            with self.subTest(tracked=tracked.name):
+                original = tracked.read_bytes()
+                tracked.write_bytes(original + b'modified embedded content\n')
+                with self.assertRaises(context.StaleError):
+                    context.require_clean_adoption(root)
+                tracked.write_bytes(original)
+        source_test = package / 'source_test.go'
+        source_test.write_text('package main\n// modified test source\n')
+        context.require_clean_adoption(root)
+        source_test.write_text('package main\n')
+        for name in ('ignored.txt', 'untracked.txt', 'ignored_test.go', 'untracked_test.go'):
+            with self.subTest(name=name):
+                path = embedded / name
+                path.write_text('embedded content\n')
+                with self.assertRaises(context.StaleError):
+                    context.require_clean_adoption(root)
+                path.unlink()
         context.require_clean_adoption(root)
         self.assertEqual((root / '.git/index').read_bytes(), index_before)
+        tracked = embedded / 'tracked_test.go'
+        original = tracked.read_bytes()
+        tracked.write_bytes(original + b'staged embedded content\n')
+        subprocess.run(['git', 'add', '--', str(tracked.relative_to(root))], cwd=root, env=git_env,
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
+        tracked.write_bytes(original)
+        with self.assertRaises(context.StaleError):
+            context.require_clean_adoption(root)
 
     def test_make_current_rechecks_dirty_inputs_under_lock(self):
         root = self.directory()

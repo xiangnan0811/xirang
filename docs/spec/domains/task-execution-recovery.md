@@ -290,6 +290,7 @@ admin/viewer 查看全部合格的现存历史，包含 `node_id_snapshot=0` 的
 - `000086` 在本地、节点、资源、策略准入前先持久化唯一 `(task_id, scheduled_at)` occurrence；不同到期时间不合并。遇满额/busy 保留 queued intent，重启仍通过相同安全准入排空；在线调和和重启保留已知过期 `next_run_at`，不猜整个系统停机历史。
 - 仅有持久身份、仍安全 pending 且旧 lease 已过期的 occurrence 可重新认领。running 或未知远端结果不能盲目重放。skip-next 只在 cron 执行入口事务消费，包括入队前/排队中设置；手动不消费，各 policy task 独立。相同 occurrence 重放不能在消费 skip 后再创建一次执行。
 - 新 retry effect 的投递时刻用 `TaskRunEffect.NextAttemptAt`，普通 Cron 游标保持 `Task.NextRunAt`；旧未标记 effect 保持兼容解释。retry 拒绝也执行完整次数递增/耗尽逻辑，配置变化和取消不覆盖标记 retry 的普通游标。
+- 本地未关联 Rsync 受安装级受管历史保护，且已明确查证缺少隔离备份授权时，本次失败不创建自动重试 effect，也不增加重试计数；保留普通 Cron 和显式手动触发。活动发布租约、身份冲突、隔离探测或数据库等其他失败沿用原重试规则。
 - 优雅 shutdown 先封本地准入再等待，释放尚未启动 durable run 供重启；显式用户取消与停机释放分开。认领拒绝/启动前错误只释放当前 local owner。执行前拒绝、取消和普通终结均 Task→TaskRun 加锁并重新验证身份。
 - 下游任务忙时链式 effect 可重试，不确认不存在的 child；禁用/归档下游保留 skipped child，重试耗尽仍是 failed effect。重放不复制同一上下游边。
 - policy `max_concurrent` 在 DB policy lock 下跨节点/Core 统计普通 pending/running reservation，并在执行入口重核；全局 semaphore 独立。手动忙请求不生成延期 occurrence，Cron intent 不占配额但等待可用 slot；完成释放容量，禁用 policy 取消 pending 普通预约并记录 missed occurrence。旧非正限制保守按 1，API 拒绝负值；restore/drill 单独准入。

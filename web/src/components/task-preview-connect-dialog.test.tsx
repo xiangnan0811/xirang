@@ -488,7 +488,7 @@ describe("TaskPreviewConnectDialog", () => {
       <StrictMode>
         <MemoryRouter initialEntries={["/app/tasks"]}>
           <LocationDisplay />
-          <TaskPreviewConnectDialog open autoStart onOpenChange={vi.fn()} task={task} token="token" {...props} />
+          <TaskPreviewConnectDialog open mode="view" onOpenChange={vi.fn()} task={task} token="token" {...props} />
         </MemoryRouter>
       </StrictMode>,
     );
@@ -536,6 +536,190 @@ describe("TaskPreviewConnectDialog", () => {
       apiClientMock.getRecoveryPointCatalogStatus.mockResolvedValue(catalogStatus());
       await userEvent.click(screen.getByRole("button", { name: "重试" }));
       await waitFor(() => expect(screen.getByTestId("router-location")).toHaveTextContent("/app/backups/data"));
+    });
+  });
+
+  describe("opened to link a blocked task", () => {
+    const target = "/backup/.xirang/manual/tasks/0123456789abcdef0123456789abcdef";
+    const blocked: TaskRecord = { ...task, status: "failed", rsyncTarget: target, revision: "101" };
+    const linkDialog = (props: Partial<React.ComponentProps<typeof TaskPreviewConnectDialog>> = {}) => (
+      <StrictMode>
+        <MemoryRouter initialEntries={["/app/tasks"]}>
+          <LocationDisplay />
+          <TaskPreviewConnectDialog
+            open mode="link" canLink onOpenChange={vi.fn()} task={blocked} token="token"
+            onReloadTask={async () => blocked} {...props}
+          />
+        </MemoryRouter>
+      </StrictMode>
+    );
+    const confirmButton = () => screen.getByRole("button", { name: "确认关联" });
+
+    it("sends nothing until the re-read task and target are confirmed", async () => {
+      let answer!: (value: TaskRecord | null) => void;
+      const onReloadTask = vi.fn(() => new Promise<TaskRecord | null>((resolve) => { answer = resolve; }));
+      render(linkDialog({ onReloadTask }));
+      expect(confirmButton()).toBeDisabled();
+      expect(screen.queryByText(target)).not.toBeInTheDocument();
+      await waitFor(() => expect(onReloadTask).toHaveBeenCalledTimes(1));
+      expect(onReloadTask).toHaveBeenCalledWith(7);
+
+      await act(async () => answer(blocked));
+      const dialog = screen.getByRole("dialog", { name: "关联现有备份目录 — nightly-rsync" });
+      expect(dialog).toHaveTextContent("#7");
+      expect(dialog).toHaveTextContent("backup-node");
+      expect(screen.getByText(target)).toBeInTheDocument();
+      expect(confirmButton()).toBeEnabled();
+      expect(apiClientMock.connectBackupRepository).not.toHaveBeenCalled();
+      await expect(runAxe(document.body)).resolves.toHaveNoViolations();
+    });
+
+    it("reports the saved link before the file list exists, then stays on the page when it is ready", async () => {
+      apiClientMock.connectBackupRepository.mockResolvedValue(mutationResult());
+      let finishIndex!: (value: { status: "available"; value: CatalogStatus }) => void;
+      apiClientMock.getRecoveryPointCatalogStatus.mockImplementation(() => new Promise((resolve) => { finishIndex = resolve; }));
+      const onConnected = vi.fn();
+      render(linkDialog({ onConnected }));
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      await userEvent.click(confirmButton());
+
+      expect(await screen.findByText(/关联已保存/)).toBeInTheDocument();
+      expect(screen.getByText(/文件列表正在建立/)).toBeInTheDocument();
+      expect(onConnected).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("button", { name: /关联|重试/ })).not.toBeInTheDocument();
+      expect(apiClientMock.connectBackupRepository.mock.calls)
+        .toEqual([["token", { taskId: 7, expectedRevision: "101" }, expect.any(AbortSignal)]]);
+
+      await act(async () => finishIndex(catalogStatus()));
+      expect(await screen.findByRole("link", { name: "打开文件列表" })).toBeInTheDocument();
+      expect(onConnected).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("router-location")).toHaveTextContent(/^\/app\/tasks$/);
+    });
+
+    it("keeps the link reported as saved when the file list fails", async () => {
+      apiClientMock.connectBackupRepository.mockResolvedValue(mutationResult());
+      apiClientMock.getRecoveryPointCatalogStatus.mockRejectedValue(new ApiError(503, "PRIVATE", null));
+      render(linkDialog());
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      await userEvent.click(confirmButton());
+      expect(await screen.findByText(/不影响已保存的关联/)).toBeInTheDocument();
+      expect(screen.getByText(/关联已保存/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /关联|重试/ })).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["the task started running", { task: { ...blocked, hasActiveRun: true } }],
+      ["the problem no longer calls for it", { canLink: false }],
+    ])("refuses the confirmation once %s", async (_label, change) => {
+      const view = render(linkDialog());
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      view.rerender(linkDialog(change));
+      expect(confirmButton()).toBeDisabled();
+      expect(screen.getByText(/当前状态不再需要关联/)).toBeInTheDocument();
+    });
+
+    it("asks for another review after the task changed and then confirms the new revision", async () => {
+      const moved = { ...blocked, rsyncTarget: "/backup/other", revision: "102" };
+      const onReloadTask = vi.fn<(id: number) => Promise<TaskRecord | null>>().mockResolvedValueOnce(blocked).mockResolvedValue(moved);
+      apiClientMock.connectBackupRepository.mockImplementation(() => new Promise(() => undefined));
+      const view = render(linkDialog({ onReloadTask }));
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      view.rerender(linkDialog({ onReloadTask, task: moved }));
+      expect(screen.queryByRole("button", { name: "确认关联" })).not.toBeInTheDocument();
+      expect(screen.queryByText("/backup/other")).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("button", { name: "重新核对" }));
+      expect(await screen.findByText("/backup/other")).toBeInTheDocument();
+      expect(apiClientMock.connectBackupRepository).not.toHaveBeenCalled();
+      await userEvent.click(confirmButton());
+      expect(apiClientMock.connectBackupRepository)
+        .toHaveBeenCalledWith("token", { taskId: 7, expectedRevision: "102" }, expect.any(AbortSignal));
+    });
+
+    it("takes the revision from the task's detail when the list carries none", async () => {
+      apiClientMock.connectBackupRepository.mockImplementation(() => new Promise(() => undefined));
+      const listed = { ...blocked, revision: "" };
+      const view = render(linkDialog({ task: listed }));
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      view.rerender(linkDialog({ task: { ...listed, rsyncTarget: "/backup/other" } }));
+      expect(screen.queryByRole("button", { name: "确认关联" })).not.toBeInTheDocument();
+      view.rerender(linkDialog({ task: listed }));
+      await userEvent.click(confirmButton());
+      expect(apiClientMock.connectBackupRepository)
+        .toHaveBeenCalledWith("token", { taskId: 7, expectedRevision: "101" }, expect.any(AbortSignal));
+    });
+
+    it("cannot confirm a task whose revision is unknown", async () => {
+      const unversioned = { ...blocked, revision: "" };
+      render(linkDialog({ task: unversioned, onReloadTask: async () => unversioned }));
+      expect(await screen.findByRole("button", { name: "重新核对" })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "确认关联" })).not.toBeInTheDocument();
+    });
+
+    it("returns to the review instead of resending after the server reports a conflict", async () => {
+      apiClientMock.connectBackupRepository.mockRejectedValueOnce(new ApiError(409, "PRIVATE", null));
+      const onReloadTask = vi.fn(async () => blocked);
+      const onConnected = vi.fn();
+      render(linkDialog({ onReloadTask, onConnected }));
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      await userEvent.click(confirmButton());
+      expect(await screen.findByText(/没有保存关联/)).toBeInTheDocument();
+      expect(document.body).not.toHaveTextContent("PRIVATE");
+      expect(onConnected).not.toHaveBeenCalled();
+      // The reason precedes the target, which a phone would otherwise show in its place.
+      expect(screen.getByRole("status").compareDocumentPosition(screen.getByText(target)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+      const reads = onReloadTask.mock.calls.length;
+      await userEvent.click(screen.getByRole("button", { name: "重新核对" }));
+      expect(screen.getAllByRole("button", { name: "关闭" })[1]).toHaveFocus();
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      expect(onReloadTask).toHaveBeenCalledTimes(reads + 1);
+      expect(apiClientMock.connectBackupRepository).toHaveBeenCalledTimes(1);
+    });
+
+    it("ends the attempt when the review after a conflict finds the task already linked", async () => {
+      apiClientMock.connectBackupRepository.mockRejectedValueOnce(new ApiError(409, "PRIVATE", null));
+      const view = render(linkDialog());
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      await userEvent.click(confirmButton());
+      await userEvent.click(await screen.findByRole("button", { name: "重新核对" }));
+      // The page re-evaluates the re-read task, which now shows its link.
+      view.rerender(linkDialog({ canLink: false }));
+      await waitFor(() => expect(screen.getByText(/当前状态不再需要关联/)).toBeInTheDocument());
+      expect(confirmButton()).toBeDisabled();
+      expect(apiClientMock.connectBackupRepository).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads the task again when its settings could not be read", async () => {
+      const onReloadTask = vi.fn<(id: number) => Promise<TaskRecord | null>>().mockResolvedValueOnce(null).mockResolvedValue(blocked);
+      render(linkDialog({ onReloadTask }));
+      await userEvent.click(await screen.findByRole("button", { name: "重新核对" }));
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      expect(apiClientMock.connectBackupRepository).not.toHaveBeenCalled();
+    });
+
+    it("reads the state again and allows a retry when the outcome is unknown", async () => {
+      apiClientMock.connectBackupRepository.mockRejectedValueOnce(new ApiError(502, "PRIVATE", null));
+      const onConnected = vi.fn();
+      render(linkDialog({ onConnected }));
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      await userEvent.click(confirmButton());
+      expect(await screen.findByRole("button", { name: "重试" })).toBeEnabled();
+      expect(onConnected).toHaveBeenCalledTimes(1);
+      expect(document.body).not.toHaveTextContent("PRIVATE");
+      expect(screen.queryByText(/关联已保存/)).not.toBeInTheDocument();
+    });
+
+    it("reads the state again when closed before the answer arrived", async () => {
+      apiClientMock.connectBackupRepository.mockImplementation(() => new Promise(() => undefined));
+      const onConnected = vi.fn();
+      const onOpenChange = vi.fn();
+      render(linkDialog({ onConnected, onOpenChange }));
+      await waitFor(() => expect(confirmButton()).toBeEnabled());
+      await userEvent.click(confirmButton());
+      await userEvent.keyboard("{Escape}");
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+      expect(onConnected).toHaveBeenCalledTimes(1);
     });
   });
 });

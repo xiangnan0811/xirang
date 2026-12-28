@@ -2689,6 +2689,18 @@
           ]
         },
         {
+          "name": "TestManualRsyncFirstConnectRejectsActiveRunsPostgres",
+          "required_paths": [
+            "TestManualRsyncFirstConnectRejectsActiveRunsPostgres",
+            "TestManualRsyncFirstConnectRejectsActiveRunsPostgres/pending/during_probe_false",
+            "TestManualRsyncFirstConnectRejectsActiveRunsPostgres/pending/during_probe_true",
+            "TestManualRsyncFirstConnectRejectsActiveRunsPostgres/running/during_probe_false",
+            "TestManualRsyncFirstConnectRejectsActiveRunsPostgres/running/during_probe_true",
+            "TestManualRsyncFirstConnectRejectsActiveRunsPostgres/retrying/during_probe_false",
+            "TestManualRsyncFirstConnectRejectsActiveRunsPostgres/retrying/during_probe_true"
+          ]
+        },
+        {
           "name": "TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres",
           "required_paths": [
             "TestRsyncConnectAndVersioningPreflightConcurrentNoDeadlockPostgres",

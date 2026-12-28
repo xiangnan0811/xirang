@@ -703,6 +703,27 @@ func TestConnectRejectsActiveBindingReplacementDuringRetainedProbeWithoutMutatio
 	}
 }
 
+func TestReviewedRsyncConnectRefusesChangedTaskBeforeProbe(t *testing.T) {
+	db := newRepositoryTestDB(t)
+	task := seedTask(t, db, "rsync", t.TempDir(), "")
+	prober := scopedObservationProber(backupasset.ProviderRsync)
+	service := newRepositoryServiceForTest(t, db, backupasset.ProviderRsync, prober)
+	req := ConnectRequest{TaskID: task.ID, ExpectedRevision: uint64(task.UpdatedAt.UnixNano())}
+	if err := db.Model(&task).Updates(map[string]any{"rsync_target": t.TempDir(), "updated_at": task.UpdatedAt.Add(time.Second)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Connect(context.Background(), req, RequestContext{}); !errors.Is(err, backupasset.ErrConflict) || prober.calls != 0 {
+		t.Fatalf("changed target was not rejected before probe: calls=%d err=%v", prober.calls, err)
+	}
+	req.ExpectedRevision = uint64(task.UpdatedAt.UnixNano())
+	if _, err := service.Connect(context.Background(), req, RequestContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Connect(context.Background(), req, RequestContext{}); !errors.Is(err, backupasset.ErrConflict) || prober.calls != 1 {
+		t.Fatalf("first connection repeated: calls=%d err=%v", prober.calls, err)
+	}
+}
+
 func TestConnectRsyncIsProbeFirstIdempotentAndEncryptedAtRest(t *testing.T) {
 	db := newRepositoryTestDB(t)
 	taskEntity := seedTask(t, db, "rsync", t.TempDir(), "")

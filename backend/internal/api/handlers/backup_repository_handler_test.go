@@ -106,6 +106,22 @@ func TestBackupRepositoryConnectClosedDuringPreparation(t *testing.T) {
 	}
 }
 
+func TestBackupRepositoryConnectReviewedRsyncRevision(t *testing.T) {
+	service := &fakeBackupRepositoryService{}
+	router := newBackupRepositoryHandlerTestRouter(service)
+	for _, input := range []string{`null`, `""`, `"0"`, `42`, `"-1"`, `"01"`, `"9223372036854775808"`, `"42","replace_access":true`} {
+		response := performBackupRepositoryHandlerRequest(t, router, http.MethodPost, "/backup-repositories/connect", `{"task_id":42,"expected_revision":`+input+`}`)
+		if response.Code != http.StatusBadRequest || service.calls != 0 {
+			t.Fatalf("invalid revision %s: status=%d calls=%d", input, response.Code, service.calls)
+		}
+	}
+	service.err = backupasset.ErrConflict
+	response := performBackupRepositoryHandlerRequest(t, router, http.MethodPost, "/backup-repositories/connect", `{"task_id":42,"expected_revision":"1789344404185193005"}`)
+	if response.Code != http.StatusConflict || service.connectRequest.ExpectedRevision != 1789344404185193005 {
+		t.Fatalf("stale revision: status=%d revision=%d", response.Code, service.connectRequest.ExpectedRevision)
+	}
+}
+
 func TestBackupRepositoryConnectStrictlyAcceptsOnlyTaskDerivedInput(t *testing.T) {
 	service := &fakeBackupRepositoryService{}
 	router := newBackupRepositoryHandlerTestRouter(service)

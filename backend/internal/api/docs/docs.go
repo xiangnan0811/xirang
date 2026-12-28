@@ -4300,7 +4300,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "从现有 Task 派生只读访问并先探测后接入；不接受任意 Provider 路径或凭据\n单文件 Rsync 本地目标的仅 Task 请求返回 data={\"unavailable_reason\":{\"code\":\"rsync_single_file_target_unsupported\",\"params\":{}}}；成功接入时仅返回 Repository 和 MutablePoint，后者可为 null。两种结果互斥。",
+                "description": "从现有 Task 派生只读访问并先探测后接入；不接受任意 Provider 路径或凭据\n首次关联 Rsync 目录时可同时传 task_id 和已核对的 expected_revision。任务已变更或已有活动关联时返回 409。\n单文件 Rsync 本地目标的仅 Task 请求返回 data={\"unavailable_reason\":{\"code\":\"rsync_single_file_target_unsupported\",\"params\":{}}}；成功接入时仅返回 Repository 和 MutablePoint，后者可为 null。两种结果互斥。",
                 "consumes": [
                     "application/json"
                 ],
@@ -16856,7 +16856,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "归档指定任务并解除仓库链接（有活依赖时拒绝）；不删除 Provider 字节",
+                "description": "归档指定任务并解除仓库链接（有活依赖或共享 Restic 仓库绑定依赖时拒绝）；不删除 Provider 字节",
                 "produces": [
                     "application/json"
                 ],
@@ -21088,6 +21088,11 @@ const docTemplate = `{
                 },
                 "display_name": {
                     "type": "string"
+                },
+                "expected_revision": {
+                    "type": "string",
+                    "maxLength": 20,
+                    "minLength": 1
                 },
                 "replace_access": {
                     "type": "boolean"

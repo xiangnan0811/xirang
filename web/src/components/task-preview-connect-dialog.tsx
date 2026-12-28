@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useInRouterContext, useNavigate } from "react-router-dom";
-import { FolderSearch, Loader2 } from "lucide-react";
+import { CheckCircle2, FolderSearch, Link2, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -19,8 +19,9 @@ import { BACKUP_ASSETS_STATUS_HREF } from "@/features/backup-assets/backup-asset
 import { waitForRecoveryPointCatalogReady } from "@/lib/recovery-point-catalog-readiness";
 import { mapBackupAssetsError } from "@/lib/api/backup-assets-error";
 import { apiClient } from "@/lib/api/client";
+import { cn } from "@/lib/utils";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
-import { taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
+import { taskPreviewConnectEligibility, type TaskFilesOpenMode } from "@/pages/tasks-page.utils";
 import type { TaskRecord } from "@/types/domain";
 
 export interface TaskPreviewConnectDialogProps {
@@ -29,11 +30,20 @@ export interface TaskPreviewConnectDialogProps {
   task: TaskRecord | null;
   token: string | null;
   /**
-   * Opened by "View backup files": connect and index at once, then open the files. Without it the dialog waits for
-   * an explicit start, as refreshing an existing link or a hand-off from another dialog requires.
+   * `view` connects and indexes at once, then opens the files. `reconnect`, also used by a hand-off from another
+   * dialog, waits for an explicit start. `link` reads the task again, waits for the administrator to confirm its
+   * target, and reports the saved link without waiting for the index or leaving the page.
    */
-  autoStart?: boolean;
+  mode?: TaskFilesOpenMode;
+  /** `link` only: whether the task's reported problem still calls for it. */
+  canLink?: boolean;
+  /** `link` only: reads the task's saved settings, so the confirmed target is not an old one. Null when that failed. */
+  onReloadTask?: (taskId: number) => Promise<TaskRecord | null>;
   onCloseAutoFocus?: DialogCloseAutoFocus;
+  /**
+   * Read the task and the service status again. Called when the files are ready; `link` also calls it as soon as the
+   * link is saved, and when it cannot tell whether it was.
+   */
   onConnected?: () => void | Promise<void>;
 }
 
@@ -42,6 +52,8 @@ type TaskPreviewConnectDialogContentProps = Omit<TaskPreviewConnectDialogProps, 
 };
 
 type PreviewPhase =
+  | "reviewing"
+  | "review_failed"
   | "idle"
   | "connecting"
   | "indexing"
@@ -80,7 +92,9 @@ export function TaskPreviewConnectDialog({
   onOpenChange,
   task,
   token,
-  autoStart = false,
+  mode = "reconnect",
+  canLink = false,
+  onReloadTask,
   onCloseAutoFocus,
   onConnected,
 }: TaskPreviewConnectDialogProps) {
@@ -94,7 +108,9 @@ export function TaskPreviewConnectDialog({
       onOpenChange={onOpenChange}
       task={task}
       token={token}
-      autoStart={autoStart}
+      mode={mode}
+      canLink={canLink}
+      onReloadTask={onReloadTask}
       onCloseAutoFocus={onCloseAutoFocus}
       onConnected={onConnected}
     />
@@ -106,7 +122,9 @@ function TaskPreviewConnectDialogContent({
   onOpenChange,
   task,
   token,
-  autoStart,
+  mode,
+  canLink,
+  onReloadTask,
   onCloseAutoFocus,
   onConnected,
 }: TaskPreviewConnectDialogContentProps) {
@@ -114,19 +132,24 @@ function TaskPreviewConnectDialogContent({
   const inRouter = useInRouterContext();
   const eligibility = taskPreviewConnectEligibility(task, true);
   const canConnect = eligibility.visible && !eligibility.disabled && task.archived !== true;
-  const [startsAtOnce] = useState(autoStart === true && open && Boolean(token) && canConnect);
+  const [linking] = useState(mode === "link");
+  const [startsAtOnce] = useState(mode === "view" && open && Boolean(token) && canConnect);
   // A linked copy whose list is still being built only needs waiting for; linking again stays an explicit choice.
   const [indexingPointId] = useState(
     task.rsyncPublication?.previewBrowseState === "indexing" ? task.rsyncPublication.previewRecoveryPointId ?? null : null,
   );
   const [phase, setPhase] = useState<PreviewPhase>(
-    !startsAtOnce ? "idle" : indexingPointId !== null ? "indexing" : "connecting",
+    linking ? "reviewing" : !startsAtOnce ? "idle" : indexingPointId !== null ? "indexing" : "connecting",
   );
+  const [reviewed, setReviewed] = useState<TaskRecord | null>(null);
+  // The link is saved; whatever happens to the file list afterwards does not undo it.
+  const [linked, setLinked] = useState(false);
   const [notice, setNotice] = useState<SafeNotice | null>(null);
   const [pointId, setPointId] = useState<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const scanRef = useRef<HTMLButtonElement>(null);
+  const statusRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     return () => {
@@ -136,8 +159,35 @@ function TaskPreviewConnectDialogContent({
   }, []);
 
   const busy = phase === "connecting" || phase === "indexing";
+  // Only the settings the administrator was shown may be confirmed; the server checks the same revision again.
+  const linkAllowed = canConnect && canLink === true;
+  // An older task list carries no revision, so a list refresh is compared by what was shown.
+  const reviewCurrent = Boolean(reviewed?.revision && reviewed.rsyncTarget) && (task.revision
+    ? reviewed?.revision === task.revision
+    : reviewed?.rsyncTarget === task.rsyncTarget && reviewed?.nodeId === task.nodeId);
+  const linkReady = linkAllowed && reviewCurrent;
+  // A refused or outdated review is repeated rather than resent.
+  const reviewAgain = linkAllowed && !linked && (phase === "review_failed" ||
+    ((phase === "idle" || phase === "failed" || phase === "blocked") && (!reviewCurrent || notice === "conflict")));
 
-  const start = async (sessionToken: string, linkedPointId: string | null) => {
+  const reportConnected = () => {
+    void Promise.resolve(onConnected?.()).catch(() => undefined);
+  };
+
+  const review = async () => {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setPhase("reviewing");
+    setNotice(null);
+    setReviewed(null);
+    const latest = await onReloadTask?.(task.id).catch(() => null) ?? null;
+    if (controller.signal.aborted) return;
+    setReviewed(latest);
+    setPhase(latest === null ? "review_failed" : "idle");
+  };
+
+  const start = async (sessionToken: string, linkedPointId: string | null, expectedRevision?: string) => {
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -149,7 +199,7 @@ function TaskPreviewConnectDialogContent({
       if (catalogPointId === null) {
         const result = await apiClient.connectBackupRepository(
           sessionToken,
-          { taskId: task.id },
+          { taskId: task.id, ...(expectedRevision !== undefined ? { expectedRevision } : {}) },
           controller.signal,
         );
         if (controller.signal.aborted) return;
@@ -162,6 +212,10 @@ function TaskPreviewConnectDialogContent({
           setNotice("connectBlocked");
           setPhase("blocked");
           return;
+        }
+        if (linking) {
+          setLinked(true);
+          reportConnected();
         }
         const mutablePoint = result.value.mutablePoint;
         if (!mutablePoint) {
@@ -182,7 +236,7 @@ function TaskPreviewConnectDialogContent({
       if (controller.signal.aborted || readiness.status === "aborted") return;
       if (readiness.status === "ready") {
         setPhase("ready");
-        void Promise.resolve(onConnected?.()).catch(() => undefined);
+        reportConnected();
         return;
       }
       if (readiness.status === "blocked") {
@@ -199,19 +253,36 @@ function TaskPreviewConnectDialogContent({
     } catch (error) {
       if (controller.signal.aborted) return;
       const { code } = mapBackupAssetsError(error, "repositories");
-      setNotice(code === "feature_disabled" ? "featureDisabled" : code === "conflict" ? "conflict" : "requestFailed");
+      const reason = code === "feature_disabled" ? "featureDisabled" : code === "conflict" ? "conflict" : "requestFailed";
+      setNotice(reason);
       setPhase("failed");
+      if (linking && reason === "requestFailed") reportConnected();
     }
   };
 
-  const connect = () => {
-    if (!open || !token || busy || !canConnect) return;
+  const changeOpen = (next: boolean) => {
+    // Closing drops the answer to a link request the server may already have carried out.
+    if (!next && linking && phase === "connecting") reportConnected();
+    onOpenChange(next);
+  };
+
+  // The pressed button is about to be disabled, which would drop the keyboard focus out of the dialog.
+  const releaseActionFocus = () => {
     if (document.activeElement === scanRef.current) closeRef.current?.focus({ preventScroll: true });
-    void start(token, null);
+  };
+
+  const connect = () => {
+    if (!open || !token || busy || !canConnect || (linking && !linkReady)) return;
+    releaseActionFocus();
+    void start(token, null, linking ? reviewed?.revision : undefined);
   };
 
   const startRef = useRef(start);
-  useEffect(() => { startRef.current = start; });
+  const reviewRef = useRef(review);
+  useEffect(() => {
+    startRef.current = start;
+    reviewRef.current = review;
+  });
   useEffect(() => {
     if (!startsAtOnce || !token) return;
     // Deferred so an effect that is set up and torn down again, as in StrictMode, sends nothing.
@@ -219,6 +290,15 @@ function TaskPreviewConnectDialogContent({
     return () => window.clearTimeout(timer);
     // The dialog remounts for every other task, token or opening.
   }, [indexingPointId, startsAtOnce, token]);
+  useEffect(() => {
+    if (!linking || !open) return;
+    const timer = window.setTimeout(() => void reviewRef.current(), 0);
+    return () => window.clearTimeout(timer);
+  }, [linking, open]);
+  useEffect(() => {
+    // The administrator may have scrolled down to read the consequences before confirming.
+    if (linking) statusRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [linking, phase]);
 
   const readyHref = phase === "ready" && pointId ? backupAssetsRecoveryPointHref(task.id, pointId) : null;
 
@@ -236,55 +316,128 @@ function TaskPreviewConnectDialogContent({
               ? t("taskPreviewConnect.notice.singleFileUnsupported")
               : notice ? t(`taskPreviewConnect.notice.${notice}`) : t("taskPreviewConnect.notice.requestFailed");
 
+  const linkBlockedText = t(linkAllowed ? "taskPreviewConnect.link.status.changed" : "taskPreviewConnect.link.status.unavailable");
+  const linkText = linked
+    ? t("taskPreviewConnect.link.status.linked")
+    : phase === "reviewing"
+      ? t("taskPreviewConnect.link.status.reviewing")
+      : phase === "review_failed"
+        ? t("taskPreviewConnect.link.status.reviewFailed")
+        : phase === "connecting"
+          ? t("taskPreviewConnect.link.status.connecting")
+          : phase === "idle"
+            ? linkReady ? t("taskPreviewConnect.link.status.idle") : linkBlockedText
+            : notice === "featureDisabled" || notice === "conflict" || notice === "requestFailed" || notice === "singleFileUnsupported"
+              ? t(`taskPreviewConnect.link.notice.${notice}`)
+              : statusText;
+  const linkDetail = linked
+    ? t(phase === "indexing"
+      ? "taskPreviewConnect.link.files.indexing"
+      : phase === "ready"
+        ? "taskPreviewConnect.link.files.ready"
+        : phase === "timed_out_background"
+          ? "taskPreviewConnect.link.files.later"
+          : "taskPreviewConnect.link.files.failed")
+    : (phase === "failed" || phase === "blocked") && !linkReady
+      ? linkBlockedText
+      : null;
+  const singleFilePreview = phase === "single_file" && !linking;
+
+  const statusRegion = (
+    <>
+      <div ref={statusRef} className="rounded-lg border border-border/70 bg-muted/30 p-3" role="status" aria-live="polite" aria-atomic="true">
+        <div className="flex items-center gap-2">
+          {linked
+            ? <CheckCircle2 className="size-4 shrink-0 text-success" aria-hidden />
+            : busy || phase === "reviewing"
+              ? <Loader2 className="size-4 shrink-0 animate-spin text-primary" aria-hidden />
+              : null}
+          {singleFilePreview ? (
+            <DialogDescription className="text-sm font-medium text-foreground/90 [overflow-wrap:anywhere]">{statusText}</DialogDescription>
+          ) : (
+            <p className="font-medium">{linking ? linkText : statusText}</p>
+          )}
+        </div>
+        {linking && linkDetail ? <p className="mt-1.5 text-sm text-muted-foreground">{linkDetail}</p> : null}
+      </div>
+      {inRouter && (notice === "featureDisabled" || notice === "conflict") ? (
+        <Link to={BACKUP_ASSETS_STATUS_HREF} className="block w-fit text-sm font-medium text-primary underline underline-offset-4">
+          {t("backupAssets.service.open")}
+        </Link>
+      ) : null}
+    </>
+  );
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      {inRouter && readyHref ? <RouterNavigateBridge target={readyHref} /> : null}
+    <Dialog open={open} onOpenChange={changeOpen}>
+      {inRouter && readyHref && !linking ? <RouterNavigateBridge target={readyHref} /> : null}
       <DialogContent size="md" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader className="max-h-[30dvh] shrink-0 overflow-y-auto thin-scrollbar pr-10">
           <DialogTitle className="flex min-w-0 items-center gap-2 [overflow-wrap:anywhere]">
-            <FolderSearch className="size-5 shrink-0 text-primary" aria-hidden />
-            {t(phase === "single_file"
-              ? "taskPreviewConnect.singleFileTitle"
-              : startsAtOnce ? "taskPreviewConnect.viewTitle" : "taskPreviewConnect.title", { name: task.name || task.policyName })}
+            {linking
+              ? <Link2 className="size-5 shrink-0 text-primary" aria-hidden />
+              : <FolderSearch className="size-5 shrink-0 text-primary" aria-hidden />}
+            {t(linking
+              ? "taskPreviewConnect.link.title"
+              : phase === "single_file"
+                ? "taskPreviewConnect.singleFileTitle"
+                : startsAtOnce ? "taskPreviewConnect.viewTitle" : "taskPreviewConnect.title", { name: task.name || task.policyName })}
           </DialogTitle>
-          {phase !== "single_file" ? (
+          {!singleFilePreview ? (
             <DialogDescription className="[overflow-wrap:anywhere]">
-              {t(startsAtOnce ? "taskPreviewConnect.viewDescription" : "taskPreviewConnect.description")}
+              {t(linking
+                ? "taskPreviewConnect.link.description"
+                : startsAtOnce ? "taskPreviewConnect.viewDescription" : "taskPreviewConnect.description")}
             </DialogDescription>
           ) : null}
           <DialogCloseButton aria-label={t("common.close")} />
         </DialogHeader>
 
         <DialogBody className="space-y-4">
-          {phase !== "single_file" ? (
+          {linking ? (
+            <>
+              {/* Above the facts and consequences, so a refusal and its reason are seen without scrolling. */}
+              {statusRegion}
+              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-lg border border-border/70 p-3 text-sm">
+                <dt className="text-muted-foreground">{t("taskPreviewConnect.link.task")}</dt>
+                <dd className="font-medium [overflow-wrap:anywhere]">
+                  {task.name || task.policyName} <span className="font-normal text-muted-foreground">#{task.id}</span>
+                </dd>
+                <dt className="text-muted-foreground">{t("taskPreviewConnect.link.node")}</dt>
+                <dd className="[overflow-wrap:anywhere]">{task.nodeName}</dd>
+                <dt className="text-muted-foreground">{t("taskPreviewConnect.link.target")}</dt>
+                <dd>
+                  {reviewed?.rsyncTarget
+                    ? <code className="break-all font-mono text-xs leading-5" translate="no">{reviewed.rsyncTarget}</code>
+                    : "—"}
+                </dd>
+              </dl>
+              {!linked ? (
+                <InlineAlert tone="info" live={false} title={t("taskPreviewConnect.link.effectsTitle")}>
+                  <ul className="list-disc space-y-1 pl-4">
+                    <li>{t("taskPreviewConnect.link.effectSaved")}</li>
+                    <li>{t("taskPreviewConnect.link.effectNow")}</li>
+                    <li>{t("taskPreviewConnect.link.effectUnproven")}</li>
+                  </ul>
+                </InlineAlert>
+              ) : null}
+            </>
+          ) : phase !== "single_file" ? (
             <InlineAlert tone="info" live={false}>
               <p>{t("taskPreviewConnect.safetyProbe")}</p>
               <p className="mt-1">{t("taskPreviewConnect.safetyMutation")}</p>
             </InlineAlert>
           ) : null}
 
-          <div className="rounded-lg border border-border/70 bg-muted/30 p-3" role="status" aria-live="polite" aria-atomic="true">
-            <div className="flex items-center gap-2">
-              {busy ? <Loader2 className="size-4 animate-spin text-primary" aria-hidden /> : null}
-              {phase === "single_file" ? (
-                <DialogDescription className="text-sm font-medium text-foreground/90 [overflow-wrap:anywhere]">{statusText}</DialogDescription>
-              ) : (
-                <p className="font-medium">{statusText}</p>
-              )}
-            </div>
-          </div>
-          {inRouter && (notice === "featureDisabled" || notice === "conflict") ? (
-            <Link to={BACKUP_ASSETS_STATUS_HREF} className="text-sm font-medium text-primary underline underline-offset-4">
-              {t("backupAssets.service.open")}
-            </Link>
-          ) : null}
+          {!linking ? statusRegion : null}
         </DialogBody>
-        <DialogFooter className="flex-wrap">
-          <Button ref={closeRef} type="button" variant="outline" onClick={() => onOpenChange(false)}>
+        {/* The consequences fill a small phone; the confirmation must not hide below them. */}
+        <DialogFooter className={cn("flex-wrap", linking && "sticky bottom-0 bg-secondary")}>
+          <Button ref={closeRef} type="button" variant="outline" onClick={() => changeOpen(false)}>
             {t("common.close")}
           </Button>
           {readyHref ? (
-            <Button asChild>
+            <Button asChild variant={linking ? "outline" : "default"}>
               {inRouter ? (
                 <Link to={readyHref}>
                   {t("taskPreviewConnect.openPreview")}
@@ -295,7 +448,25 @@ function TaskPreviewConnectDialogContent({
                 </a>
               )}
             </Button>
-          ) : phase === "single_file" ? null : (
+          ) : phase === "single_file" || linked ? null : linking ? (
+            <Button
+              ref={scanRef}
+              type="button"
+              className="h-auto min-h-9 max-w-full whitespace-normal"
+              onClick={reviewAgain ? () => {
+                releaseActionFocus();
+                void review();
+              } : connect}
+              disabled={phase === "reviewing" || busy || !token || (!reviewAgain && !linkReady)}
+            >
+              {phase === "connecting" ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <Link2 className="size-4" aria-hidden />}
+              {t(phase === "connecting"
+                ? "taskPreviewConnect.link.working"
+                : reviewAgain
+                  ? "taskPreviewConnect.link.review"
+                  : phase === "idle" || phase === "reviewing" ? "taskPreviewConnect.link.confirm" : "common.retry")}
+            </Button>
+          ) : (
             <Button ref={scanRef} type="button" className="h-auto min-h-9 max-w-full whitespace-normal" onClick={connect} disabled={busy || !token || !canConnect}>
               {busy ? <Loader2 className="mr-1.5 size-4 animate-spin" aria-hidden /> : <FolderSearch className="mr-1.5 size-4" aria-hidden />}
               {busy ? t("taskPreviewConnect.working") : t(phase === "idle" ? "taskPreviewConnect.confirm" : "common.retry")}

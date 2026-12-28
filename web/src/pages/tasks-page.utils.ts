@@ -1,5 +1,6 @@
 import type { BackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
+import type { BackupGaIssueCode } from "@/lib/api/backup-ga-api";
 import { awaitingBackupAfterRepair } from "@/lib/task-repair-state";
 import type { RclonePublicationState, TaskExecutorType, TaskRecord, TaskStatus } from "@/types/domain";
 export { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
@@ -7,8 +8,11 @@ export { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 export type TaskStatusFilter = "all" | "attention" | "active" | "paused" | TaskStatus;
 export type TaskSortBy = "attention_recent" | "id_desc" | "next_run_asc" | "name_asc";
 export type TaskPendingAction = "retry" | "cancel" | "delete" | "trigger" | "pause" | "resume" | "skip-next";
-/** `view` links, indexes and opens at once; `reconnect` repeats the link of a task that already has one. */
-export type TaskFilesOpenMode = "view" | "reconnect";
+/**
+ * `view` links, indexes and opens at once; `reconnect` repeats the link of a task that already has one; `link` saves
+ * the link of a blocked task after the administrator confirmed its target, and leaves opening the files to them.
+ */
+export type TaskFilesOpenMode = "view" | "reconnect" | "link";
 export type PendingByTaskId = Record<number, TaskPendingAction>;
 
 export type TaskStatsSummary = {
@@ -137,6 +141,26 @@ export function taskPreviewConnectEligibility(
     visible,
     disabled: visible && isTaskActivelyRunning(task),
   };
+}
+
+/**
+ * Whether a task's reported problem can be resolved by linking the directory it already writes to. `settling`: the
+ * task list shows the link, and the service status, read separately, has not caught up yet.
+ */
+export function taskBackupLinkState(
+  task: TaskRecord,
+  codes: readonly BackupGaIssueCode[] | undefined,
+  isAdmin: boolean,
+): "available" | "settling" | null {
+  if (!codes?.includes("unlinked") || codes.includes("repository_mismatch")) return null;
+  const connect = taskPreviewConnectEligibility(task, isAdmin);
+  if (!connect.visible || connect.disabled) return null;
+  if (task.rsyncPublication?.previewRecoveryPointId) return "settling";
+  // A policy assigns and repairs the targets of its own tasks. Only a directory on the Xirang host can be linked; the
+  // source may be on any node.
+  return codes.includes("backup_blocked") && task.policyId == null && task.rsyncTarget?.trim().startsWith("/")
+    ? "available"
+    : null;
 }
 
 export function normalizeStatusFilter(value: string): TaskStatusFilter {

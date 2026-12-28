@@ -268,7 +268,7 @@ def parse_context(path, *, project_root, kind):
             _sha(predecessor["context_sha256"], SHA256)
     repository_key, workspace_key = workspace_identity(project_root)
     return dict(obj, repository_key=repository_key, workspace_key=workspace_key)
-def verifier_build_inputs(root):
+def verifier_build_inputs(root, *, separate_embeds=False):
     """Find local Go packages and embedded files used to build the verifier."""
     import re
     import shlex
@@ -277,7 +277,7 @@ def verifier_build_inputs(root):
     try:
         module = re.search(r'(?m)^module\s+(\S+)\s*$', (backend / 'go.mod').read_text()).group(1)
         pending = [backend / 'cmd/verify-ci-profile']
-        visited, files, specs = set(), {backend / 'go.mod', backend / 'go.sum'}, []
+        visited, files, specs, embed_specs = set(), {backend / 'go.mod', backend / 'go.sum'}, [], []
         while pending:
             directory = pending.pop()
             if directory in visited:
@@ -305,7 +305,7 @@ def verifier_build_inputs(root):
                         pattern = pattern.removeprefix('all:')
                         if Path(pattern).is_absolute() or '..' in Path(pattern).parts:
                             raise InputError('invalid embedded input')
-                        specs.append(':(glob)' + (directory / pattern).relative_to(root).as_posix())
+                        embed_specs.append(':(glob)' + (directory / pattern).relative_to(root).as_posix())
                         matches = list(directory.glob(pattern))
                         if not matches:
                             raise InputError('embedded verifier input unavailable')
@@ -316,7 +316,8 @@ def verifier_build_inputs(root):
                                 files.update(item for item in match.rglob('*') if item.is_file() and not item.is_symlink())
                             elif match.is_file():
                                 files.add(match)
-        return sorted(files), specs
+        return sorted(files), ([specs, *([spec] for spec in embed_specs)] if separate_embeds
+                               else specs + embed_specs)
     except (OSError, ValueError, AttributeError) as exc:
         raise InputError('cannot identify verifier build inputs') from exc
 
@@ -324,7 +325,7 @@ def verifier_build_inputs(root):
 def require_clean_adoption(root):
     """Reject relevant staged, unstaged, untracked or ignored build inputs."""
     try:
-        _, build_specs = verifier_build_inputs(root)
+        _, build_groups = verifier_build_inputs(root, separate_embeds=True)
     except InputError as exc:
         raise StaleError('adoption build inputs unavailable') from exc
     required = ('scripts/ci-evidence.py', 'scripts/classify-ci-event.py',
@@ -333,20 +334,25 @@ def require_clean_adoption(root):
                 '.github/workflows/ci.yml', '.github/workflows/pr-metadata.yml')
     if any(not (Path(root) / name).is_file() or (Path(root) / name).is_symlink() for name in required):
         raise StaleError('adoption input unavailable')
-    specs = list(required) + [':(glob)scripts/ci_evidence/*.py', 'backend/go.mod', 'backend/go.sum'] + build_specs
-    for args in (['status', '--porcelain=v1', '-z', '--untracked-files=all'],
-                 ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']):
-        pathspecs = specs + [':(exclude,glob)**/*_test.go'] if args[0] == 'status' else specs
-        try:
-            result = subprocess.run(['git', *args, '--', *pathspecs], cwd=root, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, check=True, close_fds=True,
-                                    env=git_env(GIT_OPTIONAL_LOCKS='0'))
-        except (OSError, subprocess.CalledProcessError) as exc:
-            raise InputError('cannot inspect adoption inputs') from exc
-        if args[0] == 'status':
-            dirty = bool(result.stdout)
-        else:
-            dirty = any(path and (path.endswith(b'/') or not path.rsplit(b'/', 1)[-1].endswith(b'_test.go'))
-                        for path in result.stdout.split(b'\0'))
-        if dirty:
-            raise StaleError('adoption inputs have local changes')
+    specs = list(required) + [':(glob)scripts/ci_evidence/*.py', 'backend/go.mod', 'backend/go.sum']
+    # Git can omit embedded directories when their pathspec is combined with a
+    # sibling *.go pathspec. Inspect each embed separately for both Git queries.
+    groups = [(specs, False), (build_groups[0], True)] + [(group, False) for group in build_groups[1:]]
+    for group, go_sources in groups:
+        for args in (['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+                     ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']):
+            pathspecs = group + [':(exclude,glob)**/*_test.go'] if go_sources and args[0] == 'status' else group
+            try:
+                result = subprocess.run(['git', *args, '--', *pathspecs], cwd=root, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, check=True, close_fds=True,
+                                        env=git_env(GIT_OPTIONAL_LOCKS='0'))
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise InputError('cannot inspect adoption inputs') from exc
+            if args[0] == 'status':
+                dirty = bool(result.stdout)
+            else:
+                dirty = any(path and (not go_sources or path.endswith(b'/') or
+                                      not path.rsplit(b'/', 1)[-1].endswith(b'_test.go'))
+                            for path in result.stdout.split(b'\0'))
+            if dirty:
+                raise StaleError('adoption inputs have local changes')

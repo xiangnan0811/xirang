@@ -559,6 +559,8 @@ export function createBackupRepositoriesApi() {
         displayName?: string;
         description?: string;
         replaceAccess?: boolean;
+        /** The task revision the caller reviewed; the server refuses with 409 when the task has changed since. */
+        expectedRevision?: string;
       },
       signal?: AbortSignal,
     ): Promise<CatalogProjection<BackupRepositoryMutationResult>> {
@@ -572,6 +574,7 @@ export function createBackupRepositoriesApi() {
           ...(input.displayName ? { display_name: input.displayName } : {}),
           ...(input.description ? { description: input.description } : {}),
           ...(input.replaceAccess ? { replace_access: true } : {}),
+          ...(input.expectedRevision !== undefined ? { expected_revision: input.expectedRevision } : {}),
         },
       });
       return mapBackupRepositoryConnectResult(raw, !input.repositoryId);

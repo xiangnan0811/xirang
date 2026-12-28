@@ -17,6 +17,10 @@ const (
 	CompletionOutcomeUnknown ProviderCompletionClass = "outcome_unknown"
 )
 
+// ErrIsolatedRsyncGrantMissing is an internal classification for an unlinked
+// local Rsync task whose isolated bootstrap grant does not exist.
+var ErrIsolatedRsyncGrantMissing = errors.New("isolated rsync bootstrap grant missing")
+
 type PublicationFailureCode string
 
 const (

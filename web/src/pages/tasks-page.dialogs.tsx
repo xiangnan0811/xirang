@@ -16,7 +16,13 @@ import {
   backupAssetsSearchHref,
 } from "@/features/backup-assets/backup-assets-route-state";
 import { databaseRepairTargets, useDatabaseRepairPreviews } from "@/hooks/use-database-repair-previews";
-import { isTaskActivelyRunning, taskPreviewConnectEligibility } from "@/pages/tasks-page.utils";
+import { TaskLinkBackupAction } from "@/pages/tasks-page.link-backup";
+import {
+  isTaskActivelyRunning,
+  taskBackupLinkState,
+  taskPreviewConnectEligibility,
+  type TaskFilesOpenMode,
+} from "@/pages/tasks-page.utils";
 
 const TaskEditorDialog = React.lazy(() =>
   import("@/components/task-create-dialog").then((m) => ({ default: m.TaskEditorDialog }))
@@ -82,10 +88,9 @@ export interface TasksPageDialogsProps {
   onRsyncVersioningUpdated: () => void | Promise<void>;
   previewConnectTask: TaskRecord | null;
   setPreviewConnectTask: (task: TaskRecord | null) => void;
-  /** Set when the user asked to view files, so linking and indexing start without another step. */
-  previewConnectAutoStart?: boolean;
-  /** Execution history: view the task's current backup files, linking them first when needed. */
-  onViewHistoryTaskFiles?: (task: TaskRecord) => void;
+  previewConnectMode?: TaskFilesOpenMode;
+  /** Execution history: view the task's current backup files, or link the directory of a blocked task. */
+  onOpenHistoryTaskFiles?: (task: TaskRecord, mode: TaskFilesOpenMode) => void;
   canBrowseBackupData?: boolean;
   assetIssues?: BackupAssetsTaskIssues;
   assetsStatus?: BackupGaReadiness | null;
@@ -154,8 +159,8 @@ export function TasksPageDialogs({
   onRsyncVersioningUpdated,
   previewConnectTask,
   setPreviewConnectTask,
-  previewConnectAutoStart = false,
-  onViewHistoryTaskFiles,
+  previewConnectMode = "reconnect",
+  onOpenHistoryTaskFiles,
   canBrowseBackupData = false,
   assetIssues,
   assetsStatus = null,
@@ -265,6 +270,11 @@ export function TasksPageDialogs({
   const deleteTaskName = deleteConfirmTask
     ? deleteConfirmTask.name || deleteConfirmTask.policyName
     : "";
+  const openHistoryTaskFiles = (task: TaskRecord, mode: TaskFilesOpenMode) => {
+    setHistoryTask(null);
+    setSelectedRun(null);
+    onOpenHistoryTaskFiles?.(task, mode);
+  };
   const isDeletingSelected = Boolean(deleteConfirmTask && deletingTaskId === deleteConfirmTask.id);
 
   return (
@@ -309,7 +319,10 @@ export function TasksPageDialogs({
             if (!nextOpen) setPreviewConnectTask(null);
           }}
           task={livePreviewConnectTask}
-          autoStart={previewConnectAutoStart}
+          mode={previewConnectMode}
+          canLink={livePreviewConnectTask !== null
+            && taskBackupLinkState(livePreviewConnectTask, assetIssues?.get(livePreviewConnectTask.id), true) === "available"}
+          onReloadTask={onReloadTask}
           token={authToken}
           onCloseAutoFocus={previewConnectOnCloseAutoFocus}
           onConnected={onPreviewConnected}
@@ -412,6 +425,15 @@ export function TasksPageDialogs({
                 status={assetsStatus}
               />
             ) : null}
+            {liveHistoryTask && onOpenHistoryTaskFiles ? (
+              <TaskLinkBackupAction
+                className="mr-8 py-1"
+                task={liveHistoryTask}
+                codes={assetIssues?.get(liveHistoryTask.id)}
+                canConnectTaskPreview={canConnectTaskPreview}
+                onLink={(target) => openHistoryTaskFiles(target, "link")}
+              />
+            ) : null}
             <div className="mr-8 flex flex-wrap items-center gap-2 empty:hidden">
               {liveHistoryTask && historyFiles?.kind === "open" ? (
                 <Button size="sm" variant="outline" asChild>
@@ -421,17 +443,13 @@ export function TasksPageDialogs({
                   </Link>
                 </Button>
               ) : null}
-              {liveHistoryTask && historyFiles?.kind === "connect" && onViewHistoryTaskFiles ? (
+              {liveHistoryTask && historyFiles?.kind === "connect" && onOpenHistoryTaskFiles ? (
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
                   disabled={historyFiles.disabled}
-                  onClick={() => {
-                    setHistoryTask(null);
-                    setSelectedRun(null);
-                    onViewHistoryTaskFiles(liveHistoryTask);
-                  }}
+                  onClick={() => openHistoryTaskFiles(liveHistoryTask, "view")}
                 >
                   <FolderOpen className="mr-1 size-3.5" aria-hidden="true" />
                   {t("backupAssets.actions.openTaskContext")}

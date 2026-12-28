@@ -6,6 +6,7 @@ import { TaskBackupFilesImpact } from "@/features/backup-assets/task-backup-file
 import type { BackupGaIssueCode } from "@/lib/api/backup-ga-api";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
+import { TaskLinkBackupAction } from "@/pages/tasks-page.link-backup";
 import {
   TaskActiveProgress,
   TaskIdentity,
@@ -154,6 +155,14 @@ const TaskCard = React.memo(function TaskCard({
 
       <TaskStatusNote task={task} />
       <TaskBackupFilesImpact codes={assetIssues} />
+      <TaskLinkBackupAction
+        className="-mt-1"
+        task={task}
+        codes={assetIssues}
+        canConnectTaskPreview={canConnectTaskPreview}
+        disabled={Boolean(pendingAction)}
+        onLink={(target, opener) => onConnectTaskPreview(target, opener, "link")}
+      />
       <TaskActiveProgress task={task} name={taskTitle} />
       <TaskLatestRun task={task} databaseRepair={databaseRepair} />
       <TaskScheduleSummary task={task} databaseRepair={databaseRepair} />
