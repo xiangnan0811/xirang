@@ -14,6 +14,7 @@ const {
   policyEditorMock,
   batchTogglePoliciesMock,
   clonePolicyFromTemplateMock,
+  getPoliciesMock,
 } = vi.hoisted(() => ({
   authRef: {
     current: {
@@ -28,6 +29,7 @@ const {
   policyEditorMock: vi.fn(),
   batchTogglePoliciesMock: vi.fn().mockResolvedValue(undefined),
   clonePolicyFromTemplateMock: vi.fn().mockResolvedValue({ id: 99 }),
+  getPoliciesMock: vi.fn(),
 }));
 
 function createDeferred<T>() {
@@ -104,17 +106,21 @@ vi.mock("@/components/policy-editor-dialog", () => ({
       verifySampleRate: number;
     }) => Promise<void> | void;
     editingPolicy?: { id?: number; name?: string } | null;
+    verification?: React.ReactNode;
+    writeBlocked?: boolean;
   }) => {
     policyEditorMock(props);
     if (!props.open) return null;
     const editing = props.editingPolicy;
     return (
       <div role="dialog" aria-label="策略编辑器">
+        {props.verification}
         <button type="button" onClick={() => props.onOpenChange(false)}>
           关闭策略编辑器
         </button>
         <button
           type="button"
+          disabled={props.writeBlocked}
           onClick={() => void props.onSave({
             id: editing?.id,
             name: editing?.name ?? "新建策略",
@@ -139,6 +145,7 @@ vi.mock("@/lib/api/client", () => ({
   apiClient: {
     batchTogglePolicies: (...args: unknown[]) => batchTogglePoliciesMock(...args),
     clonePolicyFromTemplate: (...args: unknown[]) => clonePolicyFromTemplateMock(...args),
+    getPolicies: (...args: unknown[]) => getPoliciesMock(...args),
   },
 }));
 
@@ -475,6 +482,86 @@ describe("PoliciesPage", () => {
       sourcePath: "",
       backupScope: "database_only",
     }));
+  });
+
+  it.each([new ApiError(500, "sync failed"), new TypeError("fetch failed")])("keeps the editor open for verification after an ambiguous save %s", async (error) => {
+    const user = userEvent.setup();
+    const updatePolicy = vi.fn().mockRejectedValue(error);
+    createContext({ updatePolicy });
+    renderPolicies();
+    await user.click(screen.getAllByRole("button", { name: "编辑策略" })[0]);
+    await user.click(screen.getByRole("button", { name: "保存策略" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("请先刷新策略列表");
+    expect(screen.getByRole("button", { name: "保存策略" })).toBeDisabled();
+    getPoliciesMock.mockReset().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(policiesRef.current.policies);
+    await user.click(screen.getByRole("button", { name: "核对已保存策略" }));
+    expect(await screen.findByText(/策略列表加载失败/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存策略" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "核对已保存策略" }));
+    expect(await screen.findByText(/同名记录不能证明/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存策略" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "继续编辑此草稿" }));
+    expect(screen.getByRole("button", { name: "保存策略" })).toBeEnabled();
+    expect(getPoliciesMock).toHaveBeenCalledWith("test-token", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(updatePolicy).toHaveBeenCalledTimes(1);
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+  });
+
+  it("checks the submitted name after an unconfirmed policy creation", async () => {
+    const user = userEvent.setup();
+    const createPolicy = vi.fn().mockRejectedValueOnce(new TypeError("offline"));
+    createContext({ createPolicy });
+    getPoliciesMock.mockReset().mockResolvedValueOnce([
+      { id: 3, name: "新建策略", cron: "@daily", sourcePath: "/data", targetPath: "/backup" },
+      { id: 4, name: "unrelated", cron: "@daily", sourcePath: "/data", targetPath: "/backup" },
+    ]);
+    renderPolicies();
+    await user.click(screen.getAllByRole("button", { name: "新增策略" })[0]);
+    await user.click(screen.getByRole("button", { name: "保存策略" }));
+    await user.click(screen.getByRole("button", { name: "核对已保存策略" }));
+    expect(await screen.findByText(/#3 · 新建策略/)).toBeInTheDocument();
+    expect(screen.queryByText(/#4 · unrelated/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存策略" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "继续编辑此草稿" }));
+    expect(screen.getByRole("button", { name: "保存策略" })).toBeEnabled();
+    expect(createPolicy).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows discarding an unconfirmed draft while a read is pending without affecting the next editor", async () => {
+    const user = userEvent.setup();
+    const pending = createDeferred<PolicyFixture[]>();
+    const updatePolicy = vi.fn().mockRejectedValueOnce(new TypeError("offline"));
+    createContext({ updatePolicy });
+    getPoliciesMock.mockReset().mockReturnValueOnce(pending.promise);
+    renderPolicies();
+    await user.click(screen.getAllByRole("button", { name: "编辑策略" })[0]);
+    await user.click(screen.getByRole("button", { name: "保存策略" }));
+    expect(screen.getByText(/关闭将放弃此草稿/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "核对已保存策略" }));
+    const signal = getPoliciesMock.mock.calls[0][1].signal as AbortSignal;
+    await user.click(screen.getByRole("button", { name: "关闭策略编辑器" }));
+    expect(screen.queryByRole("dialog", { name: "策略编辑器" })).not.toBeInTheDocument();
+    expect(signal.aborted).toBe(true);
+    await user.click(screen.getAllByRole("button", { name: "编辑策略" })[0]);
+    await act(async () => pending.resolve(policiesRef.current.policies as PolicyFixture[]));
+    expect(screen.queryByRole("button", { name: "继续编辑此草稿" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存策略" })).toBeEnabled();
+    expect(updatePolicy).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a pending policy readback when the role changes", async () => {
+    const user = userEvent.setup();
+    const pending = createDeferred<PolicyFixture[]>();
+    createContext({ updatePolicy: vi.fn().mockRejectedValueOnce(new TypeError("offline")) });
+    getPoliciesMock.mockReset().mockReturnValueOnce(pending.promise);
+    const view = renderPolicies();
+    await user.click(screen.getAllByRole("button", { name: "编辑策略" })[0]);
+    await user.click(screen.getByRole("button", { name: "保存策略" }));
+    await user.click(screen.getByRole("button", { name: "核对已保存策略" }));
+    authRef.current.role = "viewer";
+    view.rerender(<MemoryRouter initialEntries={["/app/policies"]}><PoliciesPage /></MemoryRouter>);
+    await act(async () => pending.resolve(policiesRef.current.policies as PolicyFixture[]));
+    expect(screen.queryByRole("button", { name: "继续编辑此草稿" })).not.toBeInTheDocument();
   });
 
   it("保存被旧单文件保护拒绝时提供关联任务入口", async () => {

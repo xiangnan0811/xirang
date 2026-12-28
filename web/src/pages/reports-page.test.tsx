@@ -1,11 +1,14 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { ReportsPage } from "./reports-page";
 import type { Report, ReportConfig } from "@/lib/api/reports-api";
 import i18n from "@/i18n";
+import { formatTime } from "@/lib/api/core";
+
+const confirm = vi.hoisted(() => vi.fn().mockResolvedValue(true));
 
 vi.mock("./reports-page.slo", () => ({
   SLOPanel: () => <div>SLO panel</div>,
@@ -17,7 +20,7 @@ vi.mock("@/context/auth-context.hooks", () => ({
 
 vi.mock("@/hooks/use-confirm", () => ({
   useConfirm: () => ({
-    confirm: vi.fn().mockResolvedValue(true),
+    confirm,
     dialog: null,
   }),
 }));
@@ -61,6 +64,8 @@ describe("ReportsPage", () => {
     deleteConfig.mockResolvedValue(undefined);
     generateNow.mockReset();
     generateNow.mockResolvedValue(undefined);
+    confirm.mockReset().mockResolvedValue(true);
+    getIntegrations.mockReset().mockResolvedValue([]);
   });
 
   afterEach(async () => {
@@ -97,6 +102,95 @@ describe("ReportsPage", () => {
     ).toBeInTheDocument();
     expect(await screen.findByText("暂无报告配置")).toBeInTheDocument();
     expect(screen.getByText("SLA 报告配置")).toBeInTheDocument();
+  });
+
+  it("retries a failed configuration read without showing an empty state", async () => {
+    listConfigs.mockRejectedValueOnce(new Error("secret server detail")).mockResolvedValueOnce([]);
+    const user = userEvent.setup();
+    renderReportsPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("reports.loadFailed"));
+    expect(screen.queryByText("secret server detail")).not.toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("reports.emptyTitle"))).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: i18n.t("common.retry") }));
+    expect(await screen.findByText(i18n.t("reports.emptyTitle"))).toBeInTheDocument();
+  });
+
+  it("retries history independently after a failed read without generating a report", async () => {
+    listConfigs.mockResolvedValueOnce([{ id: 1, name: "History config", scopeType: "all", scopeValue: "", period: "weekly", cron: "0 8 * * 1", integrationIds: [], enabled: true }]);
+    listReports.mockRejectedValueOnce(new Error("private detail")).mockResolvedValueOnce([]);
+    const user = userEvent.setup();
+    renderReportsPage();
+    await screen.findByText("History config");
+    await user.click(screen.getByRole("button", { name: i18n.t("reports.historyReports") }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("reports.loadFailed"));
+    expect(screen.queryByText(i18n.t("reports.noReportsHint"))).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: i18n.t("common.retry") }));
+    expect(await screen.findByText(i18n.t("reports.noReportsHint"))).toBeInTheDocument();
+    expect(generateNow).not.toHaveBeenCalled();
+  });
+
+  it("confirms the target and notification impact before generating", async () => {
+    listConfigs.mockResolvedValue([{ id: 1, name: "Daily backup", scopeType: "all", scopeValue: "", period: "weekly", cron: "0 8 * * 1", integrationIds: [], enabled: true }]);
+    confirm.mockResolvedValueOnce(false);
+    const user = userEvent.setup();
+    renderReportsPage();
+    await screen.findByText("Daily backup");
+    await user.click(screen.getByRole("button", { name: i18n.t("reports.generateNow") }));
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+      title: i18n.t("reports.generateConfirmTitle", { name: "Daily backup" }),
+      description: i18n.t("reports.generateConfirmDesc"),
+    }));
+    expect(generateNow).not.toHaveBeenCalled();
+  });
+
+  it("keeps a pending or unknown generation locked across configuration refresh until history is reviewed", async () => {
+    const cfg = { id: 1, name: "Daily backup", scopeType: "all", scopeValue: "", period: "weekly", cron: "0 8 * * 1", integrationIds: [], enabled: true };
+    const report: Report = { id: 101, configId: 1, periodStart: "2026-03-01T00:00:00Z", periodEnd: "2026-03-07T23:59:59Z", totalRuns: 1, successRuns: 1, failedRuns: 0, successRate: 100, avgDurationMs: 1, topFailures: [], generatedAt: "2026-03-08T12:34:56Z", createdAt: "2026-03-08T12:34:56Z" };
+    listConfigs.mockResolvedValue([cfg]);
+    listReports.mockRejectedValueOnce(new Error("history failed")).mockResolvedValue([report]);
+    let rejectGeneration!: (error: Error) => void;
+    generateNow.mockImplementationOnce(() => new Promise((_, reject) => { rejectGeneration = reject; }));
+    const user = userEvent.setup();
+    renderReportsPage();
+    await screen.findByText(cfg.name);
+    await user.click(screen.getByRole("button", { name: i18n.t("reports.generateNow") }));
+    await waitFor(() => expect(generateNow).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("tab", { name: i18n.t("slo.tabSLO") }));
+    await user.click(screen.getByRole("tab", { name: i18n.t("slo.tabSLA") }));
+    expect(screen.getByRole("button", { name: i18n.t("reports.generateNow") })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: i18n.t("common.refresh") }));
+    await screen.findByText(cfg.name);
+    expect(screen.getByRole("button", { name: i18n.t("reports.generateNow") })).toBeDisabled();
+    await act(async () => rejectGeneration(new Error("unknown")));
+    expect(await screen.findByText(i18n.t("reports.loadFailed"))).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: i18n.t("reports.generationAllowRetry") })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: i18n.t("common.refresh") }));
+    await screen.findByText(cfg.name);
+    expect(screen.getByRole("button", { name: i18n.t("reports.generateNow") })).toBeDisabled();
+    expect(await screen.findByText(i18n.t("reports.generatedAt", { date: formatTime(report.generatedAt) }))).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: i18n.t("reports.generationAllowRetry") }));
+    expect(screen.getByRole("button", { name: i18n.t("reports.generateNow") })).toBeEnabled();
+    expect(generateNow).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps expanded history and restores the edit opener after Escape", async () => {
+    const cfg = { id: 1, name: "Daily backup", scopeType: "all", scopeValue: "", period: "weekly", cron: "0 8 * * 1", integrationIds: [], enabled: true };
+    listConfigs.mockResolvedValue([cfg]);
+    const user = userEvent.setup();
+    renderReportsPage();
+    await screen.findByText(cfg.name);
+    const history = screen.getByRole("button", { name: i18n.t("reports.historyReports") });
+    await user.click(history);
+    await screen.findByText(i18n.t("reports.noReportsHint"));
+    const edit = screen.getByRole("button", { name: i18n.t("common.edit") });
+    await user.click(edit);
+    await screen.findByRole("dialog", { name: i18n.t("reportConfig.titleEdit") });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(edit).toHaveFocus());
+    expect(history).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(i18n.t("reports.noReportsHint"))).toBeInTheDocument();
+    expect(listConfigs).toHaveBeenCalledTimes(1);
+    expect(listReports).toHaveBeenCalledTimes(1);
   });
 
   it("switches to the SLO tab without losing tab semantics", async () => {

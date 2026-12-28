@@ -139,18 +139,38 @@ describe("CredentialsPage", () => {
     deleteMock.mockResolvedValue(undefined);
   });
 
+  it("targets one credential and carries task context through policy references", async () => {
+    listMock.mockResolvedValue(credentials);
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={["/app/credentials?credentialId=1&returnTask=17&returnNode=4"]}><CredentialsPage /></MemoryRouter>);
+    expect(await screen.findByText("Prod MySQL")).toBeInTheDocument();
+    expect(screen.queryByText("Docker Socket")).toBeNull();
+    expect(screen.getByRole("link", { name: "accessRecovery.returnTask" })).toHaveAttribute("href", "/app/tasks?taskIds=17");
+    expect(screen.getByRole("link", { name: "accessRecovery.returnNode" })).toHaveAttribute("href", "/app/nodes?nodeId=4&returnTask=17");
+    await user.click(screen.getByRole("button", { name: "credentials.referencesOpen:Prod MySQL:2" }));
+    expect(await screen.findByRole("link", { name: "credentials.referencesPolicyLink:Nightly:11" })).toHaveAttribute("href", "/app/policies?policyId=11&returnTask=17");
+  });
+
+  it.each(["01", "1&credentialId=2", "9007199254740992"])("never selects an ambiguous credential %s", async (value) => {
+    listMock.mockResolvedValue(credentials);
+    render(<MemoryRouter initialEntries={['/app/credentials?credentialId=' + value]}><CredentialsPage /></MemoryRouter>);
+    expect(await screen.findByText("common.all 2")).toBeInTheDocument();
+    expect(screen.getByText("accessRecovery.invalidCredential")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "common.edit" })).toBeNull();
+  });
+
   it("ignores an old token response and clears inventory on logout", async () => {
     let resolveOld!: (rows: AppCredential[]) => void;
     listMock.mockReturnValueOnce(new Promise<AppCredential[]>((resolve) => { resolveOld = resolve; }));
-    const { rerender } = render(<CredentialsPage />);
+    const { rerender } = render(pageSurface());
     listMock.mockResolvedValueOnce([{ ...credentials[1], name: "New account credential" }]);
     authState.token = "new-token";
-    rerender(<CredentialsPage />);
+    rerender(pageSurface());
     expect(await screen.findByText("New account credential")).toBeInTheDocument();
     await act(async () => { resolveOld(credentials); });
     expect(screen.queryByText("Prod MySQL")).not.toBeInTheDocument();
     authState.token = null;
-    rerender(<CredentialsPage />);
+    rerender(pageSurface());
     expect(screen.queryByText("New account credential")).not.toBeInTheDocument();
     expect(screen.queryByRole("status", { name: "common.loading" })).not.toBeInTheDocument();
     expect(listMock).toHaveBeenCalledTimes(2);
@@ -159,7 +179,7 @@ describe("CredentialsPage", () => {
   it("renders the loading workbench state before credentials resolve", () => {
     listMock.mockReturnValue(new Promise(() => undefined));
 
-    render(<CredentialsPage />);
+    render(pageSurface());
 
     expect(screen.getByRole("heading", { name: "credentials.pageTitle" })).toBeInTheDocument();
     expect(screen.getAllByText("credentials.pageDesc").length).toBe(2);
@@ -172,7 +192,7 @@ describe("CredentialsPage", () => {
     const user = userEvent.setup();
     listMock.mockResolvedValue([]);
 
-    render(<CredentialsPage />);
+    render(pageSurface());
 
     expect(await screen.findByText("credentials.empty")).toBeInTheDocument();
     expect(screen.getByText("credentials.emptyDesc")).toBeInTheDocument();
@@ -188,7 +208,7 @@ describe("CredentialsPage", () => {
     const user = userEvent.setup();
     listMock.mockResolvedValue(credentials);
 
-    render(<CredentialsPage />);
+    render(pageSurface());
 
     expect(await screen.findByText("Prod MySQL")).toBeInTheDocument();
     expect(screen.getByText("Docker Socket")).toBeInTheDocument();
@@ -210,7 +230,7 @@ describe("CredentialsPage", () => {
       credentials[1],
     ]);
 
-    render(<CredentialsPage />);
+    render(pageSurface());
 
     expect(await screen.findByText("credentials.composedReferences:3")).toBeInTheDocument();
     expect(screen.getByText("credentials.composedReferencesMeta:1")).toBeInTheDocument();
@@ -223,7 +243,7 @@ describe("CredentialsPage", () => {
     const user = userEvent.setup();
     listMock.mockResolvedValue(credentials);
 
-    render(<CredentialsPage />);
+    render(pageSurface());
 
     expect(await screen.findByText("Prod MySQL")).toBeInTheDocument();
 
@@ -276,12 +296,12 @@ describe("CredentialsPage", () => {
     listMock.mockReturnValueOnce(new Promise<AppCredential[]>((_resolve, reject) => {
       rejectOld = reject;
     }));
-    const view = render(<CredentialsPage />);
+    const view = render(pageSurface());
     await waitFor(() => expect(listMock).toHaveBeenCalledTimes(1));
 
     listMock.mockResolvedValueOnce([{ ...credentials[1], name: "Replacement credential" }]);
     authState.token = "replacement-token";
-    view.rerender(<CredentialsPage />);
+    view.rerender(pageSurface());
     expect(await screen.findByText("Replacement credential")).toBeInTheDocument();
 
     await act(async () => {
@@ -296,7 +316,7 @@ describe("CredentialsPage", () => {
     const user = userEvent.setup();
     listMock.mockRejectedValueOnce(new Error("list failed"));
 
-    render(<CredentialsPage />);
+    render(pageSurface());
 
     expect(await screen.findByRole("alert")).toHaveTextContent("list failed");
     expect(screen.queryByText("credentials.empty")).not.toBeInTheDocument();
@@ -315,7 +335,7 @@ describe("CredentialsPage", () => {
   it("does not present the previous reference count when a later reload fails", async () => {
     const user = userEvent.setup();
     listMock.mockResolvedValueOnce(credentials);
-    render(<CredentialsPage />);
+    render(pageSurface());
     expect(await screen.findByText("Prod MySQL")).toBeInTheDocument();
     expect(screen.getByText("credentials.references 1")).toBeInTheDocument();
 

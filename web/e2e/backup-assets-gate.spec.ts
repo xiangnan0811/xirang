@@ -100,7 +100,7 @@ const guidedRepo = {
   capabilities: { ...fixture.repositories[0].capabilities, native_history: false },
 };
 
-async function mockLiveFeature(page: Page, mode: "default" | "guided" | "composed" | "unknown-proof" = "default") {
+async function mockLiveFeature(page: Page, mode: "default" | "guided" | "composed" | "unknown-proof" = "default", partialSearch = false) {
   const guided = mode !== "default";
   const composed = mode === "composed" || mode === "unknown-proof";
   const onlinePoints = guided ? fixture.recoveryPoints.online.map((point) => ({
@@ -193,6 +193,8 @@ async function mockLiveFeature(page: Page, mode: "default" | "guided" | "compose
       return;
     }
     if (method === "POST" && url.includes("/asset-search")) {
+      const partial = partialSearch;
+      partialSearch = false;
       await route.fulfill(
         envelope({
           query_generation: "d".repeat(64),
@@ -202,7 +204,7 @@ async function mockLiveFeature(page: Page, mode: "default" | "guided" | "compose
               catalog_generation_id: "10101010101010101010101010101010",
               search_generation_id: "40404040404040404040404040404040",
               projection_revision: 1,
-              coverage: "complete",
+              coverage: partial ? "partial" : "complete",
               staleness: "fresh",
             },
           ],
@@ -214,10 +216,10 @@ async function mockLiveFeature(page: Page, mode: "default" | "guided" | "compose
             snippet: null,
           })),
           next_cursor: null,
-          total: 2,
-          total_relation: "exact",
+          total: partial ? null : 2,
+          total_relation: partial ? "unavailable" : "exact",
           authoritative_empty: false,
-          coverage: { status: "complete" },
+          coverage: { status: partial ? "partial" : "complete" },
           suggestions: [],
           capabilities: { metadata: true, content: false },
           permissions: { list: true, secret_reveal: false },
@@ -230,17 +232,18 @@ async function mockLiveFeature(page: Page, mode: "default" | "guided" | "compose
       return;
     }
     if (method === "POST" && url.includes("/delivery-tickets")) {
+      const download = route.request().postDataJSON().action === "download";
       await route.fulfill(
         envelope({
           schema_version: 1,
-          content_url: `/api/v1/asset-content/${"5".repeat(32)}`,
-          action: "preview",
-          renderer: "plain_text",
-          profile: "text_v2",
-          content_type: "text/plain; charset=utf-8",
-          content_length: 128,
+          content_url: `/api/v1/asset-content/${(download ? "6" : "5").repeat(32)}`,
+          action: download ? "download" : "preview",
+          renderer: download ? "attachment" : "plain_text",
+          profile: download ? "original_v1" : "text_v2",
+          content_type: download ? "application/octet-stream" : "text/plain; charset=utf-8",
+          content_length: download ? 8192 : 128,
           truncated: false,
-          etag: '"e2e-ticket-v1"',
+          etag: download ? `"${"f".repeat(64)}"` : '"e2e-ticket-v1"',
           last_modified: "2026-07-19T00:00:00Z",
           range: "none",
           classification: "non_secret",
@@ -253,6 +256,10 @@ async function mockLiveFeature(page: Page, mode: "default" | "guided" | "compose
       return;
     }
     if (url.includes("/asset-content/")) {
+      if (url.endsWith("6".repeat(32))) {
+        await route.continue();
+        return;
+      }
       await route.fulfill({
         status: 200,
         contentType: "text/plain; charset=utf-8",
@@ -565,6 +572,139 @@ for (const scenario of [
   });
 }
 
+test("full logs return to both batch receipts in the same session", async ({ page }) => {
+  await seedSession(page);
+  // Full run logs use a snapshot. Keep any live task stream during the route transition on the fixture origin.
+  await page.routeWebSocket(/\/api\/v1\/ws\/logs(?:\?.*)?$/, (socket) => {
+    socket.onMessage((message) => {
+      if (typeof message === "string" && JSON.parse(message).type === "ping") socket.send("pong");
+    });
+  });
+  const tasks = [905, 906].map((id) => ({ ...tooltipTask(id, "backup-" + id), status: "success", revision: "1" }));
+  await mockEmptyFileSources(page, "admin", { tasks });
+  await page.route(/\/api\/v1\/nodes(?:\?.*)?$/, (route) => route.fulfill(envelope([{ id: 17, name: "test-node", status: "online" }])));
+  await page.route("**/credential-access-grants/task-batch-trigger", (route) => route.fulfill(envelope([])));
+  await page.route("**/tasks/batch-trigger", (route) => route.fulfill(envelope({ total: 2, results: [
+    { task_id: 905, run_id: 77 }, { task_id: 906, error: "该任务正在执行中，请勿重复触发" },
+  ] })));
+  await page.route("**/task-runs/77", (route) => route.fulfill(envelope({ id: 77, task_id: 905, status: "success", trigger_type: "manual" })));
+  await page.route("**/task-runs/77/logs?*", (route) => route.fulfill(envelope([])));
+  await page.goto("/app/tasks");
+  for (const task of tasks) await page.getByRole("checkbox", { name: "选择任务 " + task.name }).check();
+  await page.getByRole("button", { name: /批量操作/ }).click();
+  await page.getByRole("menuitem", { name: "触发 2 个任务" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "触发 2 个任务" }).click();
+  const receipts = page.getByRole("region", { name: zh.tasks.runReceipts.title });
+  await receipts.getByRole("button", { name: zh.tasks.storageReview.logs }).click();
+  await page.getByRole("dialog").getByRole("link", { name: zh.taskRunDetail.viewFullRunLogs }).click();
+  await expect(page).toHaveURL(/logs\?task=905&run=77$/);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByText(zh.tasks.executionGuidance.logs)).toBeVisible();
+  await page.getByRole("link", { name: zh.tasks.executionGuidance.currentTask }).click();
+  await expect(receipts.getByText("运行 #77")).toBeVisible();
+  await expect(receipts.getByText(zh.taskErrors.alreadyRunning)).toBeVisible();
+});
+
+test("task creation and batch outages keep the goal and read back without replay", async ({ page }) => {
+  await seedSession(page);
+  const task = { ...tooltipTask(905, "RSSHub"), status: "success", revision: "1" };
+  await mockEmptyFileSources(page, "admin", { tasks: [task] });
+  const writes: string[] = [];
+  await page.route(/\/api\/v1\/nodes(?:\?.*)?$/, (route) => route.fulfill(envelope([{ id: 17, name: "test-node", status: "online" }])));
+  await page.route(/\/api\/v1\/tasks(?:\?.*)?$/, (route) => {
+    if (route.request().method() !== "POST") return route.fulfill(paginatedEnvelope([task]));
+    writes.push("create");
+    return route.abort("connectionreset");
+  });
+  await page.route("**/credential-access-grants/task-batch-trigger", (route) => route.fulfill(envelope([])));
+  await page.route("**/tasks/batch-trigger", (route) => {
+    writes.push("batch");
+    return route.abort("connectionreset");
+  });
+  await page.route("**/tasks/905/runs?*", (route) => route.fulfill(paginatedEnvelope([{ id: 99, task_id: 905, status: "success", trigger_type: "cron" }])));
+  await page.goto("/app/tasks");
+  await page.getByRole("button", { name: "新建任务" }).first().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("任务名称").fill("RSSHub");
+  await dialog.getByLabel("目标节点").selectOption("17");
+  await dialog.getByLabel("Rsync 源路径").fill("/data");
+  await dialog.getByRole("button", { name: "创建任务" }).click();
+  await expect(dialog.getByText(zh.tasks.createRecovery.matches)).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "创建任务" })).toBeDisabled();
+  await dialog.getByRole("button", { name: zh.tasks.createRecovery.continue }).click();
+  await expect(dialog.getByLabel("任务名称")).toHaveValue("RSSHub");
+  await page.keyboard.press("Escape");
+  await page.getByRole("checkbox", { name: "选择任务 RSSHub" }).check();
+  await page.getByRole("button", { name: /批量操作/ }).click();
+  await page.getByRole("menuitem", { name: "触发 1 个任务" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "触发 1 个任务" }).click();
+  const receipts = page.getByRole("region", { name: zh.tasks.runReceipts.title });
+  await expect(receipts.getByText(/最近的历史记录.*#99/)).toBeVisible();
+  await expect(receipts.getByText(zh.tasks.runReceipts.status.unknown, { exact: true })).toBeVisible();
+  expect(writes).toEqual(["create", "batch"]);
+});
+
+for (const language of ["zh", "en"] as const) {
+  test(`protected task continues only by explicit choice in ${language}`, async ({ page }) => {
+    const copy = language === "zh" ? zh : en;
+    const continueNow = language === "zh";
+    await page.setViewportSize({ width: continueNow ? 1280 : 390, height: 844 });
+    await seedSession(page, language);
+    const task = { ...tooltipTask(905, "RSSHub"), revision: "1", rsync_source: "/source", rsync_target: "/backup/rsshub",
+      status: "failed", last_error: "backup asset operation forbidden: legacy_fallback_blocked" };
+    const tasks = [task];
+    await mockEmptyFileSources(page, "admin", { tasks });
+    let linked = false;
+    const triggers: string[] = [];
+    const capabilities = { ...fixture.repositories[0].capabilities, diff: false, native_history: false };
+    const point = { ...fixture.recoveryPoints.online[0], lineage: { producing_task_id: 905 }, semantics: "mutable_head",
+      state: "observed", immutability_level: "mutable", manifest_digest: "", entry_count: 0, logical_bytes: 0,
+      captured_at: null, committed_at: null, capabilities, producing_task_name: "RSSHub" };
+    await page.route("**/settings/backup-assets/ga/readiness", (route) => route.fulfill(envelope(serviceStatus({
+      issues: linked ? [] : ["unlinked", "backup_blocked"].map((code) => ({ code, task_ids: [905], action: "tasks" })),
+    }))));
+    await page.route("**/tasks/905", (route) => route.fulfill(envelope(tasks[0])));
+    await page.route("**/backup-repositories/connect", async (route) => {
+      expect(route.request().postDataJSON()).toEqual({ task_id: 905, expected_revision: "1" });
+      linked = true;
+      const publication = { ...task.rsync_publication, preview_recovery_point_id: point.id, preview_browse_state: "indexing" };
+      tasks[0] = { ...task, rsync_publication: { ...task.rsync_publication!, ...publication } };
+      await route.fulfill(envelope({ repository: { ...fixture.repositories[0], provider_kind: "rsync", version_mode: "mutable_head",
+        immutability_level: "mutable", capabilities, lineages: [{ ...fixture.repositories[0].lineages[0], task_id: 905,
+          task_name: "RSSHub", publication_mode: "legacy_mutable" }] }, mutable_point: point }));
+    });
+    await page.route("**/recovery-points/*/catalog-status", (route) => route.fulfill(envelope(point.catalog)));
+    await page.route("**/tasks/905/trigger**", (route) => {
+      triggers.push(new URL(route.request().url()).search);
+      return route.fulfill(envelope({ run_id: 77 }, 202));
+    });
+    await page.route("**/task-runs/77", (route) => route.fulfill(envelope({ id: 77, task_id: 905, status: "success", trigger_type: "manual" })));
+    await page.goto("/app/tasks?taskIds=905");
+    const opener = page.getByRole("button", { name: new RegExp(copy.tasks.linkBackup) });
+    await opener.press("Enter");
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("radio", { name: copy.tasks.linkContinue.linkOnly })).toBeChecked();
+    const choice = dialog.getByRole("radio", { name: copy.tasks.linkContinue.linkAndBackup });
+    await expect(choice).toBeEnabled();
+    if (continueNow) await choice.check();
+    expect(triggers).toHaveLength(0);
+    await dialog.getByRole("button", { name: continueNow ? copy.tasks.linkContinue.confirm : copy.taskPreviewConnect.link.confirm, exact: true }).press("Enter");
+    await expect(dialog.getByText(copy.taskPreviewConnect.link.files.ready)).toBeVisible();
+    expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    expect(triggers).toEqual(continueNow ? ["?mode=backup&expected_linked_revision=1"] : []);
+    await dialog.getByRole("button", { name: copy.common.close, exact: true }).last().click();
+    if (continueNow) {
+      const receipts = page.getByRole("region", { name: copy.tasks.runReceipts.title });
+      await expect(receipts.getByText(copy.tasks.runReceipts.status.success)).toBeVisible();
+      await receipts.getByRole("button", { name: copy.tasks.storageReview.logs }).click();
+      await expect(page.getByRole("dialog").getByRole("link", { name: copy.taskRunDetail.viewFullRunLogs })).toHaveAttribute("href", "/app/logs?task=905&run=77");
+      await page.keyboard.press("Escape");
+      await expect(receipts.getByRole("button", { name: copy.tasks.storageReview.logs })).toBeFocused();
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  });
+}
+
 test("empty admin Files entry leads to viewing a task's files in one action", async ({ page }) => {
   await seedSession(page);
   await page.addInitScript(() => {
@@ -826,6 +966,266 @@ test("live FeatureLive can browse, search, and preview fixtures at a usable heig
   await page.getByRole("button", { name: /Focused reading|专注阅读/ }).click();
   await expect(page.getByRole("button", { name: /Exit focused reading|退出专注阅读/ })).toBeVisible();
   await expectPreviewFrameToFillViewport(viewport, "focused");
+});
+
+test("offline storage refresh reads the recorded status without reconnecting", async ({ page }) => {
+  await seedSession(page, "zh");
+  await mockLiveFeature(page);
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/backup-repositories") && request.method() !== "GET") writes.push(request.method());
+  });
+  await page.goto("/app/backups/data?view=repositories");
+  const refresh = page.getByRole("button", { name: /刷新状态.*Synthetic Offline Object Archive/ });
+  await expect(page.getByText(zh.backupAssets.repositories.offlineHelp)).toBeVisible();
+  const read = page.waitForRequest((req) => new URL(req.url()).pathname === "/api/v1/backup-repositories" && req.method() === "GET");
+  await refresh.click();
+  await read;
+  await expect(refresh).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+test("partial search can be checked again before requesting an original download", async ({ page }) => {
+  await seedSession(page, "en");
+  await mockLiveFeature(page, "default", true);
+  const searches: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/asset-search")) searches.push(request.postDataJSON());
+  });
+  await page.route("**/auth/step-up", (route) => route.fulfill(envelope({
+    proof: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", expires_at: new Date(Date.now() + 300_000).toISOString(), proof_ttl_seconds: 300,
+  })));
+  await page.goto(liveRoute);
+  const search = page.getByRole("searchbox", { name: /Search files/ });
+  await search.fill("partial-audit");
+  await search.press("Enter");
+  const notice = page.getByText(en.backupAssets.states.partialCoverage);
+  await expect(notice).toBeVisible();
+  await page.getByRole("button", { name: en.backupAssets.sources.recheck }).click();
+  await expect(notice).toHaveCount(0);
+  await expect.poll(() => searches.length).toBe(2);
+  expect(searches[1]).toEqual(searches[0]);
+  await page.getByRole("button", { name: /Open file or directory.*synthetic-audit/ }).click();
+  await page.getByRole("button", { name: en.backupAssets.preview.prepareDownload }).click();
+  await page.getByLabel(en.stepUp.codeLabel).fill("123456");
+  await page.getByRole("button", { name: en.stepUp.verify }).click();
+  await expect(page.getByText(en.backupAssets.preview.downloadReady)).toBeVisible();
+  const downloading = page.waitForEvent("download");
+  await page.getByRole("link", { name: /Download .*synthetic-audit/ }).click();
+  const file = await downloading;
+  expect(await file.failure()).toBeNull();
+  const stream = await file.createReadStream();
+  let size = 0;
+  for await (const chunk of stream) size += chunk.length;
+  expect(size).toBe(8192);
+  await expect(page.getByText(en.backupAssets.preview.downloadRequested)).toBeVisible();
+});
+
+for (const search of ["scope=all_retained", `savedSearchId=${"e".repeat(32)}`]) {
+  test(`search export retains its partial result in ${search.split("=")[0]}`, async ({ page }) => {
+    await seedSession(page, "en");
+    await mockLiveFeature(page);
+    const jobId = "9".repeat(32);
+    const time = Date.now();
+    const job = {
+      schema_version: 1, id: jobId, selection_digest: "a".repeat(64), archive_format: "zip", archive_profile: "zip_deflate_v1",
+      execution_state: "ready", cleanup_state: "none", result_kind: "partial", item_count: 2, packed_count: 1,
+      skipped_count: 0, failed_count: 1, logical_bytes: 1280, provider_bytes: 1280, artifact_bytes: 200,
+      created_at: new Date(time - 5000).toISOString(), ready_at: new Date(time).toISOString(),
+      expires_at: new Date(time + 300_000).toISOString(), absolute_deadline: new Date(time + 600_000).toISOString(),
+      poll_after_seconds: 0, can_cancel: true, can_download: true,
+      items: fixture.entries.slice(0, 2).reverse().map((entry, ordinal) => ({
+        id: String(ordinal + 1).repeat(32), ordinal, logical_bytes: ordinal ? 1280 : 0, provider_bytes: ordinal ? 1280 : 0,
+        state: ordinal ? "packed" : "failed", error_category: ordinal ? undefined : "source_changed",
+        ref: { recovery_point_id: entry.recovery_point_id, entry_id: entry.entry_id },
+      })),
+    };
+    let creates = 0;
+    await page.route("**/auth/step-up", (route) => route.fulfill(envelope({
+      proof: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", expires_at: new Date(time + 300_000).toISOString(), proof_ttl_seconds: 300,
+    })));
+    await page.route("**/asset-exports", (route) => {
+      creates++;
+      return route.fulfill(envelope({ job, replay: false }));
+    });
+    await page.route(`**/asset-exports/${jobId}?*`, (route) => route.fulfill(envelope(job)));
+    await page.goto(`/app/backups/data?view=search&${search}`);
+    if (search.startsWith("scope")) {
+      const input = page.getByRole("searchbox", { name: /Search files/ });
+      await input.fill("synthetic");
+      await input.press("Enter");
+    }
+    for (const entry of fixture.entries.slice(0, 2)) {
+      await page.getByRole("checkbox", { name: `Select file or directory ${entry.name}` }).click();
+    }
+    await page.getByRole("button", { name: en.backupAssets.actions.exportSelected }).click();
+    await page.getByRole("button", { name: en.backupAssets.export.create }).click();
+    await page.getByLabel(en.stepUp.codeLabel).fill("123456");
+    await page.getByRole("button", { name: en.stepUp.verify }).click();
+    await expect(page).toHaveURL(new RegExp(`exportJobId=${jobId}`));
+    expect(page.url()).toContain(search);
+    const panel = page.getByTestId("export-job-panel");
+    await expect(panel.getByText(en.backupAssets.export.partial)).toBeVisible();
+    const omitted = panel.getByRole("listitem").filter({ hasText: fixture.entries[1].entry_id });
+    await expect(omitted).toContainText(en.backupAssets.export.errorCategory.source_changed);
+    await expect(omitted).toContainText(fixture.entries[1].name);
+    await page.reload();
+    await expect(omitted).toBeVisible();
+    expect(creates).toBe(1);
+  });
+}
+
+test("controlled recovery rechecks the original plan after an uncertain submission without writing", async ({ page }) => {
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const planId = "a".repeat(32);
+  const jobId = "b".repeat(32);
+  const now = new Date().toISOString();
+  const facts = { schema_version: 1, target_mode: "isolated", target_node_id: 9, target_root_id: "safe-root",
+    estimated_items: 3, estimated_bytes: 4096, created_at: now, updated_at: now };
+  let visible = false;
+  const writes: string[] = [];
+  await page.route("**/api/v1/recovery-*/**", (route) => {
+    const request = route.request();
+    if (request.method() !== "GET") writes.push(request.method());
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith(`/recovery-plans/${planId}`)) return route.fulfill(envelope({
+      ...facts, id: planId, revision: "3", state: visible ? "executed" : "authorized", repository_id: fixture.ids.onlineRepository,
+      recovery_point_id: fixture.ids.onlineRecoveryPoint, conflict_policy: "fail_on_conflict", security_decision: "allow_clean",
+      selection_digest: "3".repeat(64), operation_set_digest: "1".repeat(64), delete_set_digest: "2".repeat(64),
+    }));
+    if (path.endsWith(`/${planId}/controlled-job`)) return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: visible ? jobId : null }));
+    if (path.endsWith(`/recovery-jobs/${jobId}`)) return route.fulfill(envelope({
+      ...facts, id: jobId, plan_id: planId, state: "succeeded", revision: "4",
+      progress: { total_items: 3, completed_items: 3, succeeded_items: 3, failed_items: 0, skipped_items: 0, bytes_written: 4096 },
+    }));
+    return route.fallback();
+  });
+  await page.goto(`/app/backups/recovery?planId=${planId}`);
+  await expect(page.getByRole("heading", { name: en.backupAssets.recovery.submissionUnknown.title })).toBeVisible();
+  visible = true;
+  await page.getByRole("button", { name: en.backupAssets.guided.unknown.check }).click();
+  await expect(page.getByTestId("recovery-job-outcome")).toContainText(en.backupAssets.recovery.job.outcome.succeeded);
+  await expect(page.getByRole("button", { name: en.backupAssets.recovery.cancel })).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`planId=${planId}&jobId=${jobId}`));
+  expect(writes).toEqual([]);
+});
+
+test("closing an unconfirmed controlled recovery keeps its exact handle and allows confirmed retirement", async ({ page }) => {
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const planId = "a".repeat(32);
+  const now = new Date().toISOString();
+  const plan = {
+    schema_version: 1, id: planId, revision: "9", state: "authorized", repository_id: fixture.ids.onlineRepository,
+    recovery_point_id: fixture.ids.onlineRecoveryPoint, target_mode: "in_place", target_node_id: 9, target_root_id: "test-root",
+    conflict_policy: "exact_mirror", security_decision: "allow_clean", selection_digest: "3".repeat(64),
+    operation_set_digest: "1".repeat(64), delete_set_digest: "2".repeat(64), estimated_items: 1, estimated_bytes: 1280,
+    created_at: now, updated_at: now,
+  };
+  const writes: string[] = [];
+  await page.route("**/api/v1/recovery-*/**", (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() !== "GET") writes.push(path);
+    if (path.endsWith(`/recovery-plans/${planId}`)) return route.fulfill(envelope(plan));
+    if (path.endsWith(`/${planId}/controlled-job`)) return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: null }));
+    if (path.endsWith(`/${planId}/cancel`)) {
+      expect(req.postDataJSON()).toMatchObject({ expected_revision: "9" });
+      plan.state = "canceled";
+      plan.revision = "10";
+      return route.fulfill(envelope(plan));
+    }
+    return route.fallback();
+  });
+  const copy = en.backupAssets.recovery;
+  await page.goto(`/app/backups/recovery?planId=${planId}`);
+  await expect(page.getByRole("heading", { name: copy.submissionUnknown.title })).toBeVisible();
+  await page.getByRole("button", { name: copy.close }).first().click();
+  await expect(page).toHaveURL(new RegExp(`planId=${planId}`));
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: copy.replan.viewRequest }).click();
+  await expect(page.getByRole("heading", { name: copy.submissionUnknown.title })).toBeVisible();
+  await page.getByRole("button", { name: copy.replan.retire }).click();
+  await expect(page.getByRole("alertdialog")).toBeVisible();
+  expect(writes).toEqual([]);
+  await page.getByRole("button", { name: copy.replan.confirmRetire }).click();
+  await expect(page.getByRole("heading", { name: copy.replan.readyTitle })).toBeVisible();
+  await expect(page.getByRole("link", { name: copy.replan.reselect })).toHaveAttribute("href", new RegExp(fixture.ids.onlineRecoveryPoint));
+  expect(writes).toEqual([`/api/v1/recovery-plans/${planId}/cancel`]);
+});
+
+for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controlled recovery preserves exact mirror through reselection and confirmation (${outcome})`, async ({ page }) => {
+  await seedSession(page, "en");
+  await mockLiveFeature(page, "guided");
+  const previous = "a".repeat(32);
+  const next = "b".repeat(32);
+  const point = fixture.ids.onlineRecoveryPoint;
+  const now = new Date().toISOString();
+  const plan = {
+    schema_version: 1, id: previous, revision: "1", state: "draft", repository_id: fixture.ids.onlineRepository,
+    recovery_point_id: point, target_mode: "in_place", target_node_id: 9, target_root_id: "test-root",
+    conflict_policy: "exact_mirror", security_decision: "allow_clean", selection_digest: "3".repeat(64),
+    operation_set_digest: "1".repeat(64), delete_set_digest: "2".repeat(64), estimated_items: 1, estimated_bytes: 1280,
+    created_at: now, updated_at: now,
+  };
+  const writes: string[] = [];
+  await page.route((url) => url.pathname.startsWith("/api/v1/"), async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname.slice("/api/v1".length);
+    if (req.method() === "POST" && path.startsWith("/recovery-")) writes.push(path);
+    if (path === `/recovery-plans/${previous}`) return route.fulfill(envelope(plan));
+    if (path === `/recovery-plans/${next}`) return route.fulfill(envelope({ ...plan, id: next, revision: "1", state: "draft" }));
+    if (path.endsWith("/controlled-job")) return route.fulfill(envelope({ schema_version: 1, plan_id: path.split("/")[2], job_id: null }));
+    if (path === `/recovery-plans/${previous}/preflights`) return route.fulfill(envelope(null, 409));
+    if (path === `/recovery-plans/${previous}/cancel`) {
+      expect(req.postDataJSON()).toMatchObject({ expected_revision: "1" });
+      plan.state = "canceled";
+      plan.revision = "2";
+      return route.fulfill(envelope(plan));
+    }
+    if (path === `/backup-file-sources/recovery-points/${point}/source`) return route.fulfill(envelope({
+      node_id: fileSourceNodeId, backup_set_id: fileSourceSetId, recovery_point_id: point,
+      repository_id: plan.repository_id, producing_task_id: 71, browse_state: "browsable",
+    }));
+    if (path === "/nodes") return route.fulfill(envelope([{ id: 9, name: "Original node", host: "target.example.test" }]));
+    if (path === "/settings/backup-assets/recovery/target-roots") return route.fulfill(envelope({
+      schema_version: 1, items: [{ node_id: 9, root_id: "test-root", safe_label: "Original directory" }],
+    }));
+    if (path === "/recovery-plans") {
+      expect(req.postDataJSON()).toMatchObject({ target_node_id: 9, target_root_id: "test-root", target_mode: "in_place",
+        recovery_point_id: point, conflict_policy: "exact_mirror", entry_ids: [fixture.entries[0].entry_id] });
+      if (outcome === "unconfirmed") return route.fulfill(envelope(null, 503));
+      return route.fulfill(envelope({ schema_version: 1, plan_id: next, state: "draft", replay: false }));
+    }
+    return route.fallback();
+  });
+  const copy = en.backupAssets.recovery;
+  await page.goto(`/app/backups/recovery?planId=${previous}`);
+  await page.getByRole("button", { name: copy.preflight.run }).click();
+  await page.getByRole("button", { name: copy.replan.retire }).click();
+  await page.getByRole("link", { name: copy.replan.reselect }).click();
+  await page.getByRole("checkbox", { name: `Select file or directory ${fixture.entries[0].name}` }).click();
+  await page.getByRole("button", { name: copy.replan.review }).click();
+  await expect(page.getByLabel(copy.target.mode)).toHaveValue("in_place");
+  await expect(page.getByLabel(copy.target.conflict)).toHaveValue("exact_mirror");
+  await expect(page.getByLabel(copy.target.root)).toHaveValue("test-root");
+  await page.getByRole("button", { name: copy.target.create }).click();
+  await expect(page.getByRole("alertdialog")).toBeVisible();
+  expect(writes).toEqual([`/recovery-plans/${previous}/preflights`, `/recovery-plans/${previous}/cancel`]);
+  await page.getByRole("button", { name: copy.target.inPlaceConfirm }).click();
+  if (outcome === "unconfirmed") {
+    const heading = page.getByRole("heading", { name: copy.planningUnknown.title });
+    await expect(heading).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: copy.replan.viewRequest }).click();
+    await expect(heading).toBeVisible();
+    await expect(page.getByRole("button", { name: copy.target.create })).toHaveCount(0);
+  } else {
+    await expect(page).toHaveURL(new RegExp(`planId=${next}`));
+    await expect(page.getByRole("button", { name: copy.preflight.run })).toBeVisible();
+  }
+  expect(writes.slice(2)).toEqual(["/recovery-plans"]);
 });
 
 test("directory Up navigation restores origin focus on mobile at 200% text zoom", async ({ page }) => {

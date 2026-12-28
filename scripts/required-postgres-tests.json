@@ -1565,6 +1565,19 @@
           "required_paths": [
             "TestTOTPActivationLogoutBeforeCommitHTTPPostgres"
           ]
+        },
+        {
+          "name": "TestSLOEscalationPolicySelection",
+          "required_paths": [
+            "TestSLOEscalationPolicySelection/postgres",
+            "TestSLOEscalationPolicySelection/postgres/omit",
+            "TestSLOEscalationPolicySelection/postgres/replace",
+            "TestSLOEscalationPolicySelection/postgres/missing",
+            "TestSLOEscalationPolicySelection/postgres/zero",
+            "TestSLOEscalationPolicySelection/postgres/negative",
+            "TestSLOEscalationPolicySelection/postgres/wrong_type",
+            "TestSLOEscalationPolicySelection/postgres/clear"
+          ]
         }
       ]
     },

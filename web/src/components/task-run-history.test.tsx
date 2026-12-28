@@ -30,6 +30,7 @@ describe("task run history", () => {
     render(<TaskRunHistory taskId={7} token="token" />);
     const row = async (id: number) => (await screen.findByText(`#${id}`)).closest("button")!;
 
+    expect(await screen.findByText(/这里是各次执行留下的记录/)).toBeInTheDocument();
     expect(await row(3)).toHaveTextContent("耗时：—");
     expect(await row(3)).toHaveTextContent("自动化");
     expect(await row(2)).toHaveTextContent("创建：2026-02-24 09:59:00");

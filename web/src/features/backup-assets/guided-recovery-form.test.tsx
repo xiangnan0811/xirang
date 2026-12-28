@@ -269,11 +269,38 @@ describe("GuidedRecoveryForm", () => {
 
     await user.click(await readyToCheck());
 
-    expect(await screen.findByText(i18n.t("backupAssets.guided.blocked.node"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("backupAssets.guided.blocked.space"))).toBeInTheDocument();
+    expect(await screen.findByText(i18n.t("backupAssets.recovery.preflight.reasons.node_offline"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("backupAssets.recovery.preflight.reasons.insufficient_bytes"))).toBeInTheDocument();
     expect(log).toEqual(["launch-options", "create", "preflight"]);
     expect(ensureStepUpProof).not.toHaveBeenCalled();
     expect(onRouteChange).not.toHaveBeenCalled();
+  });
+
+  it("rechecks an unpersisted external denial on the original target without authorizing", async () => {
+    const user = userEvent.setup();
+    const log: string[] = [];
+    const denied = {
+      schema_version: 1, plan_id: planId, persisted: false, eligible: false, preferred: false,
+      reasons: ["mount_invalid"],
+      impact: { create_count: 3, overwrite_count: 0, skip_count: 0, delete_count: 0, estimated_items: 3, estimated_bytes: 2048 },
+      security: { decision: "allow_clean", finding_count: 0, overridable_categories: [] },
+    };
+    const responses = [() => ok(denied), () => ok(rawPreflight())];
+    const calls = serveWire(log, { preflight: () => responses.shift()!() });
+    const { ensureStepUpProof } = renderForm(log);
+    const directory = await screen.findByLabelText(i18n.t("backupAssets.guided.form.directory"));
+    await user.clear(directory);
+    await user.type(directory, "apps/original");
+    await user.click(await readyToCheck());
+    expect(await screen.findByText(i18n.t("backupAssets.recovery.preflight.reasons.mount_invalid"))).toBeInTheDocument();
+    expect(directory).toHaveValue("apps/original");
+    expect(ensureStepUpProof).not.toHaveBeenCalled();
+    await user.click(await readyToCheck());
+    expect(await reviewRegion()).toHaveTextContent("apps/original");
+    expect(calls.filter((call) => call.name === "create")).toHaveLength(1);
+    expect(calls.filter((call) => call.name === "preflight").map((call) => call.body)).toEqual([
+      expect.objectContaining({ expected_revision: "1" }), expect.objectContaining({ expected_revision: "1" }),
+    ]);
   });
 
   it("only offers the producing node for ordinary points without offline proof", async () => {
@@ -317,7 +344,7 @@ describe("GuidedRecoveryForm", () => {
       ["with unexpected params", () => proofMissing("composed_source_namespace_missing", { point: "x" }), "backupAssets.guided.error.conflict"],
       ["with unexpected Rsync params", () => proofMissing("rsync_source_namespace_missing", { point: "x" }), "backupAssets.guided.error.conflict"],
       ["without the reason", () => failure(409), "backupAssets.guided.error.conflict"],
-      ["on a 503", () => proofMissing("composed_source_namespace_missing", {}, 503), "backupAssets.guided.error.unavailable"],
+      ["on a 503", () => proofMissing("composed_source_namespace_missing", {}, 503), "backupAssets.recovery.planningUnknown.body"],
     ])("keeps the generic message for a refusal %s", async (_label, create, key) => {
       const user = userEvent.setup();
       const log: string[] = [];
@@ -340,7 +367,7 @@ describe("GuidedRecoveryForm", () => {
 
       // An ambiguous preflight failure keeps the drafted plan for the next explicit check.
       await user.click(await readyToCheck());
-      expect(await screen.findByText(i18n.t("backupAssets.guided.error.unavailable"))).toBeInTheDocument();
+      expect(await screen.findByText(i18n.t("backupAssets.recovery.preflight.unavailable"))).toBeInTheDocument();
       await user.click(await readyToCheck());
 
       await expectProofMissingAlert();
@@ -357,7 +384,7 @@ describe("GuidedRecoveryForm", () => {
       const { onRouteChange } = renderForm(log);
 
       await user.click(await readyToCheck());
-      expect(await screen.findByText(i18n.t("backupAssets.guided.error.unavailable"))).toBeInTheDocument();
+      expect(await screen.findByText(i18n.t("backupAssets.recovery.preflight.unavailable"))).toBeInTheDocument();
       await checkAndConfirm(user);
 
       await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
@@ -670,7 +697,6 @@ describe("GuidedRecoveryForm", () => {
       ["selection size", 413, {}, "selection_limit"],
       ["unexpected parameters", 409, { code: "guided_scan_failed", params: { file: "private" } }, "conflict"],
       ["an unexpected reason field", 409, { code: "guided_scan_failed", params: {}, detail: "private" }, "conflict"],
-      ["a dependency failure", 503, { code: "guided_scan_failed", params: {} }, "unavailable"],
     ])("shows only the allowed guidance for %s", async (_label, status, reason, expected) => {
       const user = scanClock();
       const log: string[] = [];
@@ -718,10 +744,11 @@ describe("GuidedRecoveryForm", () => {
 
     it.each([
       ["a malformed pending product", () => ok({ schema_version: 1, status: "scan_pending", poll_after_seconds: 0 }, 202),
-        "backupAssets.guided.error.invalid_response"],
+        "backupAssets.recovery.planningUnknown.body"],
+      ["a 408 timeout", () => failure(408), "backupAssets.recovery.planningUnknown.body"],
       ["a legacy 503", () => HttpResponse.json(
         { code: 503, message: "unavailable" }, { status: 503, headers: { "Retry-After": "5" } },
-      ), "backupAssets.guided.error.unavailable"],
+      ), "backupAssets.recovery.planningUnknown.body"],
     ])("does not wait for a scan after %s", async (_label, create, message) => {
       const user = scanClock();
       const log: string[] = [];
@@ -731,6 +758,7 @@ describe("GuidedRecoveryForm", () => {
       await user.click(await readyToCheck());
 
       expect(await screen.findByText(i18n.t(message))).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: checkLabel() })).toBeDisabled();
       expect(screen.queryByText(scanningText())).not.toBeInTheDocument();
       await advance(60_000);
       expect(count(log, "create")).toBe(1);

@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useReadScope } from "@/hooks/use-read-scope";
+import { useAuth } from "@/context/auth-context.hooks";
 import i18n from "@/i18n";
 import { useRefreshInterval } from "@/hooks/use-user-preferences";
 import { useVisibilityPolling } from "@/hooks/use-visibility-polling";
 import { apiClient } from "@/lib/api/client";
 import { getErrorMessage } from "@/lib/utils";
-import { formatTimeOnly, getAuthSessionGeneration, isAuthTransitionActive, subscribeAuthTransition } from "@/lib/api/core";
+import { ApiError, formatTimeOnly, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import type { SSHKeyReplacementOptions } from "@/lib/ssh-key-replacement";
 import type { NodesContextValue } from "@/context/nodes-context.shared";
 
@@ -40,6 +42,8 @@ import type {
   TaskRecord
 } from "@/types/domain";
 
+type ReadErrors = Partial<Record<"failedAlerts" | "failedOverview", "readFailed" | "readDenied" | "retrying">>;
+
 export interface ConsoleDataState {
   overview: OverviewStats;
   nodes: NodeRecord[];
@@ -60,6 +64,9 @@ export interface ConsoleDataState {
   sshKeys: SSHKeyRecord[];
   loading: boolean;
   warning: string | null;
+  readErrors: ReadErrors;
+  retryReads: () => void;
+  retryingReads: boolean;
   lastSyncedAt: string;
   refreshVersion: number;
   overviewPollVersion: number;
@@ -121,12 +128,8 @@ export interface ConsoleDataState {
 
 export function useConsoleData(token: string | null): ConsoleDataState {
   const demoModeEnabled = import.meta.env.VITE_ENABLE_DEMO_MODE === "true";
-  const authTransitioning = useSyncExternalStore(subscribeAuthTransition, isAuthTransitionActive, () => false);
-  const generation = getAuthSessionGeneration();
-  const [seenGeneration, setSeenGeneration] = useState(generation);
-  if (seenGeneration !== generation) {
-    setSeenGeneration(generation);
-  }
+  const { generation, transitioning: authTransitioning } = useReadScope(token);
+  const { role } = useAuth();
 
   // 域数组与全局 UI 状态仍由协调者集中持有，避免引入注册式 setter 通道
   // （loadData 需直接写入各域 state，且需与 7 个 context 切片配合做重渲染隔离）。
@@ -140,9 +143,22 @@ export function useConsoleData(token: string | null): ConsoleDataState {
   const [loading, setLoading] = useState<boolean>(true);
   const [warning, setWarning] = useState<string | null>(null);
   const [globalSearch, setGlobalSearch] = useState("");
-  const [lastSyncedAt, setLastSyncedAt] = useState(() => formatTimeOnly(new Date().toISOString()));
+  const [lastSyncedAt, setLastSyncedAt] = useState("");
+  const [readErrors, setReadErrors] = useState<ReadErrors>({});
+  const [owner, setOwner] = useState({ token, generation, role, authTransitioning });
+  if (owner.token !== token || owner.generation !== generation || owner.role !== role || owner.authTransitioning !== authTransitioning) {
+    setOwner({ token, generation, role, authTransitioning });
+    setOverviewSummary(null);
+    setAlerts([]);
+    setLastSyncedAt("");
+    setReadErrors({});
+    setWarning(null);
+    setLoading(true);
+  }
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [overviewPollVersion, setOverviewPollVersion] = useState(0);
+  const retryingReads = readErrors.failedAlerts === "retrying" || readErrors.failedOverview === "retrying";
+  const canRetry = Object.values(readErrors).some(reason => reason !== "retrying");
   const loadAbortRef = useRef<AbortController | null>(null);
   const inventoryVersionRef = useRef(0);
   const taskVersionRef = useRef(0);
@@ -239,19 +255,32 @@ export function useConsoleData(token: string | null): ConsoleDataState {
     retryTask: tasksDomain.retryTask,
   });
 
-  const loadData = useCallback(async () => {
-    loadAbortRef.current?.abort();
-    const controller = new AbortController();
+  const loadData = useCallback(async (retry?: ReadErrors) => {
+    if (isAuthTransitionActive() || generation !== getAuthSessionGeneration()) return;
+    // Partial retries share the current batch's cancellation boundary, never its pending sibling.
+    if (!retry) loadAbortRef.current?.abort();
+    const controller = retry && loadAbortRef.current ? loadAbortRef.current : new AbortController();
     loadAbortRef.current = controller;
-    if (isAuthTransitionActive()) {
-      controller.abort();
-      return;
+    const { signal } = controller;
+    const current = () => !signal.aborted && !isAuthTransitionActive() && generation === getAuthSessionGeneration();
+    if (retry) {
+      setReadErrors(prev => ({ ...prev,
+        ...(retry.failedAlerts && { failedAlerts: "retrying" }),
+        ...(retry.failedOverview && { failedOverview: "retrying" }),
+      }));
+    } else {
+      setLoading(true);
+      setWarning(null);
+      setReadErrors({});
     }
-    const requestGeneration = getAuthSessionGeneration();
-
-    if (!token) {
-      if (demoModeEnabled) {
+    try {
+      if (!token) {
+        if (!demoModeEnabled) {
+          setWarning(i18n.t("console.notLoggedIn"));
+          return;
+        }
         const mocks = await loadMocks();
+        if (!current()) return;
         setNodes(mocks.mockNodes);
         setPolicies(mocks.mockPolicies);
         setTasks(mocks.mockTasks);
@@ -259,58 +288,39 @@ export function useConsoleData(token: string | null): ConsoleDataState {
         setIntegrations(mocks.mockIntegrations);
         setSSHKeys(mocks.mockSSHKeys);
         setOverviewSummary(mocks.mockOverviewSummary);
-        setWarning(null);
-        setLoading(false);
-        setLastSyncedAt(formatTimeOnly(new Date().toISOString()));
-        return;
-      }
-      setOverviewSummary(null);
-      setAlerts([]);
-      setWarning(i18n.t("console.notLoggedIn"));
-      setLoading(false);
-      setLastSyncedAt(formatTimeOnly(new Date().toISOString()));
-      return;
-    }
-
-    setLoading(true);
-    setWarning(null);
-
-    const [alertsResult, overviewResult] = await Promise.allSettled([
-      apiClient.getAlerts(token, { signal: controller.signal }),
-      apiClient.getOverviewSummary(token, { signal: controller.signal })
-    ]);
-
-    if (controller.signal.aborted || isAuthTransitionActive() || getAuthSessionGeneration() !== requestGeneration) {
-      return;
-    }
-
-    const failedInterfaces: string[] = [];
-
-    if (alertsResult.status === "fulfilled") {
-      setAlerts(alertsResult.value);
-    } else {
-      failedInterfaces.push(i18n.t("console.failedAlerts"));
-    }
-
-    if (overviewResult.status === "fulfilled") {
-      setOverviewSummary(overviewResult.value);
-    } else {
-      failedInterfaces.push(i18n.t("console.failedOverview"));
-    }
-
-    if (failedInterfaces.length > 0) {
-      if (failedInterfaces.length === 2) {
-        setWarning(i18n.t("console.allDataLoadFailed"));
       } else {
-        setWarning(
-          i18n.t("console.partialDataLoadFailed", { interfaces: failedInterfaces.join(i18n.t("console.separator")) })
-        );
+        // Publish each result independently. A slow sibling must not delay invalidation or recovery.
+        const read = async <T,>(key: keyof ReadErrors, request: Promise<T>, publish: (value: T) => void, clear: () => void) => {
+          try {
+            const value = await request;
+            if (!current()) return false;
+            publish(value);
+            setReadErrors(prev => {
+              if (!prev[key]) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+            return true;
+          } catch (error) {
+            if (!current()) return false;
+            clear();
+            const reason = error instanceof ApiError && error.status === 403 ? "readDenied" : "readFailed";
+            setReadErrors(prev => ({ ...prev, [key]: reason }));
+            return false;
+          }
+        };
+        const [alertsOK, overviewOK] = await Promise.all([
+          retry && !retry.failedAlerts ? true : read("failedAlerts", apiClient.getAlerts(token, { signal }), setAlerts, () => setAlerts([])),
+          retry && !retry.failedOverview ? true : read("failedOverview", apiClient.getOverviewSummary(token, { signal }), setOverviewSummary, () => setOverviewSummary(null)),
+        ]);
+        if (!alertsOK || !overviewOK || retry || !current()) return;
       }
+      setLastSyncedAt(formatTimeOnly(new Date().toISOString()));
+    } finally {
+      if (!retry && current()) setLoading(false);
     }
-
-    setLoading(false);
-    setLastSyncedAt(formatTimeOnly(new Date().toISOString()));
-  }, [token, demoModeEnabled]);
+  }, [token, demoModeEnabled, generation]);
 
   useEffect(() => {
     if (authTransitioning) {
@@ -322,7 +332,7 @@ export function useConsoleData(token: string | null): ConsoleDataState {
     return () => {
       loadAbortRef.current?.abort();
     };
-  }, [authTransitioning, loadData, seenGeneration]);
+  }, [authTransitioning, loadData, role]);
 
   // 稳定 refresh：避免在每次渲染时新建函数，从而破坏
   // app-shell.tsx 中 sharedContextValue 的 useMemo（其依赖项含 refresh）。
@@ -340,15 +350,15 @@ export function useConsoleData(token: string | null): ConsoleDataState {
   useVisibilityPolling(
     () => {
       setOverviewPollVersion((current) => current + 1);
-      void loadData();
+      if (!loading && !retryingReads) void loadData();
     },
     refreshIntervalSeconds > 0 ? refreshIntervalSeconds * 1000 : 0,
     { enabled: Boolean(token) && !authTransitioning, immediate: false }
   );
 
   const overview = useMemo(
-    () => deriveOverview(policies, overviewSummary, policiesDomain.policiesLoaded),
-    [overviewSummary, policies, policiesDomain.policiesLoaded]
+    () => deriveOverview(policiesDomain.policies, overviewSummary, policiesDomain.policiesLoaded && !policiesDomain.policiesError),
+    [overviewSummary, policiesDomain.policies, policiesDomain.policiesLoaded, policiesDomain.policiesError]
   );
 
   const fetchOverviewTraffic = useCallback(async (window: OverviewTrafficWindow, options?: { signal?: AbortSignal }): Promise<OverviewTrafficSeries> => {
@@ -404,6 +414,14 @@ export function useConsoleData(token: string | null): ConsoleDataState {
     sshKeys,
     loading,
     warning,
+    readErrors,
+    retryReads: () => {
+      if (canRetry) void loadData({
+        failedAlerts: readErrors.failedAlerts === "retrying" ? undefined : readErrors.failedAlerts,
+        failedOverview: readErrors.failedOverview === "retrying" ? undefined : readErrors.failedOverview,
+      });
+    },
+    retryingReads: retryingReads && !canRetry,
     lastSyncedAt,
     refreshVersion,
     overviewPollVersion,

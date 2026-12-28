@@ -42,6 +42,59 @@ func guidedReadinessReceipt(t *testing.T, jobID, status string, checked time.Tim
 	return sealed
 }
 
+func TestControlledJobLookupUsesOwnerAndOriginalPlanEndpoint(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	for _, statement := range []string{
+		`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id INTEGER, endpoint TEXT)`,
+		`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT)`,
+	} {
+		if err := db.Exec(statement).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan, empty, guided, other, job := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32), strings.Repeat("d", 32), strings.Repeat("e", 32)
+	for _, row := range []struct{ id, endpoint string }{{plan, "/api/v1/recovery-plans"}, {empty, "/api/v1/recovery-plans"}, {guided, recovery.GuidedPlanEndpoint}, {other, "/other"}} {
+		if err := db.Exec("INSERT INTO backup_asset_recovery_plans VALUES (?, ?, ?)", row.id, 7, row.endpoint).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec("INSERT INTO backup_asset_recovery_jobs VALUES (?, ?)", job, plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{contentAuthorizer: &runtimeContentAuthorizer{db: db}}
+	ctx := context.Background()
+	id, err := runtime.GetControlledJob(ctx, 7, plan)
+	if err != nil || id == nil || *id != job {
+		t.Fatalf("job=%v err=%v", id, err)
+	}
+	id, err = runtime.GetControlledJob(ctx, 7, empty)
+	if err != nil || id != nil {
+		t.Fatalf("empty job=%v err=%v", id, err)
+	}
+	for _, tc := range []struct {
+		owner uint
+		plan  string
+	}{{8, plan}, {0, plan}, {7, guided}, {7, other}, {7, strings.Repeat("f", 32)}, {7, "invalid"}} {
+		if _, err := runtime.GetControlledJob(ctx, tc.owner, tc.plan); !errors.Is(err, backupasset.ErrNotFound) {
+			t.Fatalf("owner=%d plan=%q err=%v", tc.owner, tc.plan, err)
+		}
+	}
+	if err := db.Exec("UPDATE backup_asset_recovery_jobs SET id = ? WHERE plan_id = ?", "invalid", plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.GetControlledJob(ctx, 7, plan); !errors.Is(err, recovery.ErrRecoveryAPIUnavailable) {
+		t.Fatalf("invalid stored job err=%v", err)
+	}
+}
+
 func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) {
 	t.Setenv("APP_ENV", "development")
 	t.Setenv("DATA_ENCRYPTION_KEY", "FAKE_GUIDED_VIEW_KEY_FOR_TEST_ONLY")

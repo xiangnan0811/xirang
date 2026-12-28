@@ -1153,6 +1153,16 @@ describe("task mapping and batch trigger contract", () => {
     vi.unstubAllGlobals();
   });
 
+  it("binds protected and linked admissions to the confirmed revision on their respective routes", async () => {
+    fetchMock.mockImplementation(async () => createMockResponse(202, JSON.stringify({ code: 202, data: { run_id: 42 } })));
+    await expect(api.triggerTask("token", 9, "proof", "123", "456")).resolves.toEqual({ runId: 42 });
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/tasks/9/trigger?expected_revision=123&expected_policy_revision=456", expect.objectContaining({
+      method: "POST", headers: expect.objectContaining({ "X-Xirang-Step-Up": "proof" }),
+    }));
+    await expect(api.triggerLinkedBackup("token", 9, "123")).resolves.toEqual({ runId: 42 });
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/tasks/9/trigger?mode=backup&expected_linked_revision=123", expect.objectContaining({ method: "POST" }));
+  });
+
   it("maps optional Rsync publication preview fields and degrades unknown browse_state", async () => {
     fetchMock
       .mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
@@ -1428,6 +1438,20 @@ describe("task mapping and batch trigger contract", () => {
         { taskId: 14 },
       ],
     });
+  });
+
+  it("sends the exact confirmed revisions with a conditional batch", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({ code: 200, message: "ok", data: { results: [] } })));
+    await createTaskBatchTriggerApi().batchTriggerTasks("token", [10, 11], "proof", [
+      { taskId: 10, expectedRevision: "9007199254740993", expectedPolicyRevision: "9007199254740995" },
+      { taskId: 11, expectedRevision: "17" },
+    ]);
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/tasks/batch-trigger", expect.objectContaining({
+      body: JSON.stringify({ task_ids: [10, 11], revisions: [
+        { task_id: 10, expected_revision: "9007199254740993", expected_policy_revision: "9007199254740995" },
+        { task_id: 11, expected_revision: "17" },
+      ] }),
+    }));
   });
 
   it("classifies 503 saved-but-schedule-sync-unavailable errors and rejects negative saved phrasing", () => {

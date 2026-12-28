@@ -14,6 +14,7 @@ vi.mock("react-router-dom", async () => {
   return {
     ...actual,
     useNavigate: () => mockNavigate,
+    useSearchParams: () => [new URLSearchParams()],
     Link: ({ to, children, ...props }: Record<string, unknown>) => (
       <a href={to as string} {...props}>
         {children as React.ReactNode}
@@ -36,7 +37,7 @@ vi.mock("@/context/tasks-context.hooks", () => ({
   useTasksContext: () => tasksRef.current,
 }));
 vi.mock("@/context/auth-context.hooks", () => ({
-  useAuth: () => ({ token: "test-token", username: "admin", role: "admin" }),
+  useAuth: () => ({ token: "test-token", username: "viewer", role: "viewer" }),
 }));
 
 const getBackupConfidenceMock = vi.fn();
@@ -201,6 +202,7 @@ describe("OverviewPage a11y smoke", () => {
 
   it("populated localized incident with native diagnostic disclosure has no axe violations", async () => {
     fetchHealthIncidentTimelineMock.mockResolvedValue({
+      impacts: [{ code: "connection_failed", nodes: [{ id: 2, name: "edge", taskIds: [1, 2], testedAt: "2026-10-15T12:00:00Z" }] }],
       groups: [{
         id: "task-1", severity: "critical",
         resource: { type: "task", id: 1, name: "<用户 backup>" },

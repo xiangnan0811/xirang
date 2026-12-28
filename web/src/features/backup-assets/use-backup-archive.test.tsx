@@ -5,11 +5,12 @@ import { ApiError, bumpAuthSessionGeneration } from "@/lib/api/core";
 import type {
   AssetRef,
   BackupArchiveIndex,
+  BackupArchiveMemberCreateResult,
   BackupArchiveMemberStatus,
   BackupExportDownloadTicket,
 } from "@/types/domain";
 
-import { useBackupArchive, type BackupArchiveApi } from "./use-backup-archive";
+import { useBackupArchive, type BackupArchiveApi, type BackupArchiveReceipt } from "./use-backup-archive";
 
 const ref: AssetRef = { recoveryPointId: "a".repeat(32), entryId: "b".repeat(64) };
 const replacementRef: AssetRef = { recoveryPointId: "1".repeat(32), entryId: "2".repeat(64) };
@@ -310,122 +311,22 @@ describe("useBackupArchive", () => {
     expect(indexSignal?.aborted).toBe(true);
   });
 
-  it("reconciles a late accepted create against the old asset after a semantic switch", async () => {
+  it("does not cancel a late create when the selected asset changes", async () => {
     const archiveApi = api();
-    let resolveCreate: (value: Awaited<ReturnType<BackupArchiveApi["create"]>>) => void = () => {
-      throw new Error("archive create did not begin");
-    };
-    const pendingCreate = new Promise<Awaited<ReturnType<BackupArchiveApi["create"]>>>((resolve) => {
-      resolveCreate = resolve;
-    });
-    let createSignal: AbortSignal | undefined;
-    vi.mocked(archiveApi.create).mockImplementation((_token, _ref, _revision, _memberId, _idempotencyKey, signal) => {
-      createSignal = signal;
-      return pendingCreate;
-    });
-    vi.mocked(archiveApi.cancel).mockResolvedValue(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    const oldRef = { ...ref };
-    const { result, rerender } = renderHook(
-      ({ refValue, tokenValue }) => useBackupArchive({
-        token: tokenValue,
-        role: "admin",
-        ref: refValue,
-        api: archiveApi,
-        onPrepareDownload: vi.fn(),
-      }),
-      { initialProps: { refValue: oldRef, tokenValue: "old-token" } },
-    );
-
+    let resolveCreate!: (value: BackupArchiveMemberCreateResult) => void;
+    vi.mocked(archiveApi.create).mockReturnValue(new Promise((resolve) => { resolveCreate = resolve; }));
+    const { result, rerender } = renderHook(({ refValue }) => useBackupArchive({
+      token: "token", role: "admin", ref: refValue, api: archiveApi, onPrepareDownload: vi.fn(),
+    }), { initialProps: { refValue: ref } });
     await act(async () => result.current.open());
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(memberId);
-    });
+    let creating!: Promise<void>;
+    act(() => { creating = result.current.create(memberId); });
     await waitFor(() => expect(archiveApi.create).toHaveBeenCalledTimes(1));
-
-    rerender({ refValue: replacementRef, tokenValue: "new-token" });
-    resolveCreate({ schemaVersion: 1, requestId, state: "queued" });
-    await act(async () => {
-      await creating;
-    });
-
-    expect(createSignal?.aborted).toBe(true);
-    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
-    expect(archiveApi.cancel).toHaveBeenCalledWith("old-token", oldRef, revision, requestId, expect.any(AbortSignal));
-    expect(archiveApi.status).not.toHaveBeenCalled();
-    expect(result.current.state).toMatchObject({ phase: "closed", index: null, requestId: null, status: null });
-  });
-
-  it("reconciles successive abandoned requests while an older cancellation is still pending", async () => {
-    const archiveApi = api();
-    const secondRequestId = "3".repeat(32);
-    const thirdRef: AssetRef = { recoveryPointId: "4".repeat(32), entryId: "5".repeat(64) };
-    vi.mocked(archiveApi.create)
-      .mockResolvedValueOnce({ schemaVersion: 1, requestId, state: "queued" })
-      .mockResolvedValueOnce({ schemaVersion: 1, requestId: secondRequestId, state: "queued" });
-    vi.mocked(archiveApi.status).mockImplementation(async (_token, _ref, _revision, currentRequestId) => status({
-      requestId: currentRequestId,
-      state: "queued",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      retryable: true,
-      terminal: false,
-    }));
-    let resolveFirstCancel: (value: BackupArchiveMemberStatus) => void = () => {
-      throw new Error("first abandoned cancellation did not begin");
-    };
-    const firstCancel = new Promise<BackupArchiveMemberStatus>((resolve) => {
-      resolveFirstCancel = resolve;
-    });
-    vi.mocked(archiveApi.cancel)
-      .mockImplementationOnce(() => firstCancel)
-      .mockResolvedValueOnce(status({
-        requestId: secondRequestId,
-        state: "canceled",
-        failureProduct: null,
-        fallback: { action: null, reason: null },
-        terminal: true,
-      }));
-    const { result, rerender } = renderHook(
-      ({ refValue }) => useBackupArchive({
-        token: "token",
-        role: "admin",
-        ref: refValue,
-        api: archiveApi,
-        onPrepareDownload: vi.fn(),
-      }),
-      { initialProps: { refValue: { ...ref } } },
-    );
-
-    await act(async () => result.current.open());
-    await act(async () => result.current.create(memberId));
     rerender({ refValue: replacementRef });
-    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(1));
-
-    await act(async () => result.current.open());
-    await act(async () => result.current.create(memberId));
-    rerender({ refValue: thirdRef });
-
-    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(2));
-    expect(archiveApi.cancel).toHaveBeenNthCalledWith(
-      2,
-      "token",
-      replacementRef,
-      revision,
-      secondRequestId,
-      expect.any(AbortSignal),
-    );
-    resolveFirstCancel(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
+    await act(async () => { resolveCreate({ schemaVersion: 1, requestId, state: "queued" }); await creating; });
+    expect(archiveApi.cancel).not.toHaveBeenCalled();
+    expect(archiveApi.status).not.toHaveBeenCalled();
+    expect(result.current.state.phase).toBe("closed");
   });
 
   it("drops a pending member status response when the semantic asset changes", async () => {
@@ -441,12 +342,6 @@ describe("useBackupArchive", () => {
       statusSignal = signal;
       return pendingStatus;
     });
-    vi.mocked(archiveApi.cancel).mockResolvedValue(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
     const oldRef = { ...ref };
     const { result, rerender } = renderHook(
       ({ refValue, tokenValue }) => useBackupArchive({
@@ -473,8 +368,7 @@ describe("useBackupArchive", () => {
     });
 
     expect(statusSignal?.aborted).toBe(true);
-    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(1));
-    expect(archiveApi.cancel).toHaveBeenCalledWith("old-token", oldRef, revision, requestId, expect.any(AbortSignal));
+    expect(archiveApi.cancel).not.toHaveBeenCalled();
     expect(result.current.state).toMatchObject({ phase: "closed", index: null, requestId: null, status: null });
   });
 
@@ -626,142 +520,20 @@ describe("useBackupArchive", () => {
   it.each([
     ["a network failure", () => new TypeError("network unavailable")],
     ["an ambiguous 500 response", () => new ApiError(500, "archive member create outcome unavailable")],
-  ])("automatically replays a live member create with the same idempotency key after %s", async (_description, failure) => {
+  ])("retains the selected member without replay after %s", async (_description, failure) => {
     const archiveApi = api();
-    vi.mocked(archiveApi.create)
-      .mockRejectedValueOnce(failure())
-      .mockResolvedValueOnce({ schemaVersion: 1, requestId, state: "queued" });
+    vi.mocked(archiveApi.create).mockRejectedValue(failure());
     const { result } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
+      token: "token", role: "admin", ref, api: archiveApi, onPrepareDownload: vi.fn(),
     }));
     await act(async () => result.current.open());
-
     await act(async () => result.current.create(memberId));
-
-    expect(archiveApi.create).toHaveBeenCalledTimes(2);
-    const firstCall = vi.mocked(archiveApi.create).mock.calls[0];
-    const replayCall = vi.mocked(archiveApi.create).mock.calls[1];
-    expect(replayCall?.[1]).toBe(firstCall?.[1]);
-    expect(replayCall?.[2]).toBe(firstCall?.[2]);
-    expect(replayCall?.[3]).toBe(firstCall?.[3]);
-    expect(replayCall?.[4]).toBe(firstCall?.[4]);
-    expect(result.current.state).toMatchObject({
-      phase: "terminal",
-      requestId,
-      error: null,
-    });
+    expect(result.current.state).toMatchObject({ phase: "error", error: "create_unknown", selectedMemberId: memberId, index, requestId: null });
+    await act(async () => result.current.reload());
+    expect(archiveApi.create).toHaveBeenCalledTimes(1);
+    expect(archiveApi.listIndex).toHaveBeenCalledTimes(1);
+    expect(archiveApi.cancel).not.toHaveBeenCalled();
   });
-
-  it("reconciles the original member binding after ambiguous retries are exhausted across an asset switch", async () => {
-    const archiveApi = api();
-    let attempts = 0;
-    vi.mocked(archiveApi.create).mockImplementation(() => {
-      attempts += 1;
-      return attempts <= 4
-        ? Promise.reject(new ApiError(500, "archive member create outcome unavailable"))
-        : Promise.resolve({ schemaVersion: 1, requestId, state: "queued" });
-    });
-    vi.mocked(archiveApi.cancel).mockResolvedValue(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-    }));
-    const { result, rerender } = renderHook(
-      ({ refValue }) => useBackupArchive({
-        token: "token",
-        role: "admin",
-        ref: refValue,
-        api: archiveApi,
-        onPrepareDownload: vi.fn(),
-      }),
-      { initialProps: { refValue: ref } },
-    );
-
-    await act(async () => result.current.open());
-    await act(async () => result.current.create(memberId));
-
-    expect(archiveApi.create).toHaveBeenCalledTimes(4);
-    expect(result.current.state.error).toBe("unavailable");
-    const initialKey = vi.mocked(archiveApi.create).mock.calls[0]?.[4];
-
-    await act(async () => {
-      rerender({ refValue: replacementRef });
-      await Promise.resolve();
-    });
-    await act(async () => result.current.open());
-    await act(async () => result.current.create(memberId));
-
-    expect(archiveApi.create).toHaveBeenCalledTimes(5);
-    for (const [callToken, callRef, callRevision, callMemberId, callKey] of vi.mocked(archiveApi.create).mock.calls) {
-      expect(callToken).toBe("token");
-      expect(callRef).toEqual(ref);
-      expect(callRevision).toBe(revision);
-      expect(callMemberId).toBe(memberId);
-      expect(callKey).toBe(initialKey);
-    }
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-    expect(result.current.state).toMatchObject({ phase: "review", requestId: null, error: null });
-  });
-
-  it.each(["dismiss", "unmount"] as const)(
-    "reconciles an exhausted ambiguous member create after later %s",
-    async (teardown) => {
-      const archiveApi = api();
-      let attempts = 0;
-      vi.mocked(archiveApi.create).mockImplementation(() => {
-        attempts += 1;
-        return attempts <= 4
-          ? Promise.reject(new ApiError(500, "archive member create outcome unavailable"))
-          : Promise.resolve({ schemaVersion: 1, requestId, state: "queued" });
-      });
-      vi.mocked(archiveApi.cancel).mockResolvedValue(status({
-        state: "canceled",
-        failureProduct: null,
-        fallback: { action: null, reason: null },
-      }));
-      const hook = renderHook(() => useBackupArchive({
-        token: "token",
-        role: "admin",
-        ref,
-        api: archiveApi,
-        onPrepareDownload: vi.fn(),
-      }));
-
-      await act(async () => hook.result.current.open());
-      await act(async () => hook.result.current.create(memberId));
-
-      expect(archiveApi.create).toHaveBeenCalledTimes(4);
-      expect(hook.result.current.state.error).toBe("unavailable");
-      const initialCall = vi.mocked(archiveApi.create).mock.calls[0];
-
-      if (teardown === "dismiss") {
-        act(() => hook.result.current.dismiss());
-      } else {
-        hook.unmount();
-      }
-
-      await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(1));
-      expect(archiveApi.create).toHaveBeenCalledTimes(5);
-      const replayCall = vi.mocked(archiveApi.create).mock.calls[4];
-      expect(replayCall?.slice(0, 5)).toEqual(initialCall?.slice(0, 5));
-      expect(replayCall?.[5]).not.toBe(initialCall?.[5]);
-      expect(replayCall?.[5]?.aborted).toBe(false);
-      expect(archiveApi.cancel).toHaveBeenCalledWith(
-        "token",
-        ref,
-        revision,
-        requestId,
-        expect.any(AbortSignal),
-      );
-      if (teardown === "dismiss") {
-        expect(hook.result.current.state).toMatchObject({ phase: "closed", requestId: null, status: null });
-      }
-    },
-  );
 
   it("does not request a member proof or ticket when download permission is known false", async () => {
     const archiveApi = api();
@@ -921,587 +693,146 @@ describe("useBackupArchive", () => {
     expect(result.current.state.ticket).toBeNull();
   });
 
-  it("reconciles an active member request when the archive is dismissed", async () => {
+  it.each(["dismiss", "unmount", "reopen"] as const)("does not cancel an active request on %s", async (action) => {
     const archiveApi = api();
-    vi.mocked(archiveApi.status).mockResolvedValue(status({
-      state: "queued",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: false,
+    vi.mocked(archiveApi.status).mockResolvedValue(status({ state: "queued", terminal: false }));
+    const hook = renderHook(() => useBackupArchive({
+      token: "token", role: "admin", ref, api: archiveApi, onPrepareDownload: vi.fn(),
     }));
-    let resolveCancel: (value: BackupArchiveMemberStatus) => void = () => {
-      throw new Error("archive dismissal cancellation did not begin");
-    };
-    const pendingCancel = new Promise<BackupArchiveMemberStatus>((resolve) => {
-      resolveCancel = resolve;
-    });
-    vi.mocked(archiveApi.cancel).mockImplementation(() => pendingCancel);
-    const { result } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    await act(async () => result.current.create(memberId));
-    expect(result.current.state).toMatchObject({ phase: "active", requestId });
-
-    act(() => result.current.dismiss());
-
-    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(1));
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-    expect(result.current.state).toMatchObject({ phase: "closed", requestId: null, status: null });
-
-    resolveCancel(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    await act(async () => {
-      await pendingCancel;
-    });
-
-    expect(result.current.state).toMatchObject({ phase: "closed", requestId: null, status: null, error: null });
-  });
-
-  it("reconciles an active member request when the archive hook unmounts", async () => {
-    const archiveApi = api();
-    vi.mocked(archiveApi.status).mockResolvedValue(status({
-      state: "queued",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: false,
-    }));
-    let resolveCancel: (value: BackupArchiveMemberStatus) => void = () => {
-      throw new Error("archive unmount cancellation did not begin");
-    };
-    const pendingCancel = new Promise<BackupArchiveMemberStatus>((resolve) => {
-      resolveCancel = resolve;
-    });
-    vi.mocked(archiveApi.cancel).mockImplementation(() => pendingCancel);
-    const { result, unmount } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    await act(async () => result.current.create(memberId));
-    expect(result.current.state).toMatchObject({ phase: "active", requestId });
-
-    unmount();
-
-    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(1));
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-    resolveCancel(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    await act(async () => {
-      await pendingCancel;
-    });
-  });
-
-  it("reconciles an active member request before opening a replacement archive", async () => {
-    const archiveApi = api();
-    vi.mocked(archiveApi.status).mockResolvedValue(status({
-      state: "queued",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: false,
-    }));
-    let resolveCancel: (value: BackupArchiveMemberStatus) => void = () => {
-      throw new Error("archive replacement cancellation did not begin");
-    };
-    const pendingCancel = new Promise<BackupArchiveMemberStatus>((resolve) => {
-      resolveCancel = resolve;
-    });
-    vi.mocked(archiveApi.cancel).mockImplementation(() => pendingCancel);
-    const { result } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    await act(async () => result.current.create(memberId));
-    expect(result.current.state).toMatchObject({ phase: "active", requestId });
-
-    await act(async () => result.current.open());
-
-    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(1));
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-    expect(result.current.state).toMatchObject({ phase: "review", requestId: null, status: null, error: null });
-
-    resolveCancel(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    await act(async () => {
-      await pendingCancel;
-    });
-
-    expect(result.current.state).toMatchObject({ phase: "review", requestId: null, status: null, error: null });
-  });
-
-  it("allows an active member cancellation to finish after the archive is dismissed", async () => {
-    const archiveApi = api();
-    vi.mocked(archiveApi.status).mockResolvedValue(status({
-      state: "queued",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: false,
-    }));
-    let resolveCancel: (value: BackupArchiveMemberStatus) => void = () => {
-      throw new Error("archive cancellation did not begin");
-    };
-    const pendingCancel = new Promise<BackupArchiveMemberStatus>((resolve) => {
-      resolveCancel = resolve;
-    });
-    vi.mocked(archiveApi.cancel).mockImplementation(() => pendingCancel);
-    const { result } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    await act(async () => result.current.create(memberId));
-    let canceling: Promise<void> | undefined;
-    act(() => {
-      canceling = result.current.cancel();
-    });
-    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(1));
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-    const cancelSignal = vi.mocked(archiveApi.cancel).mock.calls[0]?.[4];
-
-    act(() => result.current.dismiss());
-    expect(cancelSignal?.aborted).toBe(false);
-    resolveCancel(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    await act(async () => {
-      await canceling;
-    });
-
-    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
-    expect(result.current.state.phase).toBe("closed");
-    expect(result.current.state.error).toBeNull();
-  });
-
-  it("reconciles a stale cancel failure against the original archive binding", async () => {
-    const archiveApi = api();
-    vi.mocked(archiveApi.status).mockResolvedValue(status({
-      state: "queued",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: false,
-    }));
-    let rejectCancel: (reason?: unknown) => void = () => {
-      throw new Error("archive cancellation did not begin");
-    };
-    const failedCancel = new Promise<BackupArchiveMemberStatus>((_resolve, reject) => {
-      rejectCancel = reject;
-    });
-    vi.mocked(archiveApi.cancel)
-      .mockReturnValueOnce(failedCancel)
-      .mockResolvedValueOnce(status({
-        state: "canceled",
-        failureProduct: null,
-        fallback: { action: null, reason: null },
-        terminal: true,
-      }));
-    const { result, rerender } = renderHook(
-      ({ refValue }) => useBackupArchive({
-        token: "token",
-        role: "admin",
-        ref: refValue,
-        api: archiveApi,
-        onPrepareDownload: vi.fn(),
-      }),
-      { initialProps: { refValue: ref } },
-    );
-
-    await act(async () => result.current.open());
-    await act(async () => result.current.create(memberId));
-    let canceling: Promise<void> | undefined;
-    act(() => {
-      canceling = result.current.cancel();
-    });
-    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(1));
-
-    await act(async () => {
-      rerender({ refValue: replacementRef });
-      await Promise.resolve();
-    });
-    expect(result.current.state).toMatchObject({ phase: "closed", requestId: null, status: null });
-
-    rejectCancel(new ApiError(503, "archive cancellation failed"));
-    await act(async () => {
-      await canceling;
-    });
-
-    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(2));
-    expect(archiveApi.cancel).toHaveBeenNthCalledWith(
-      2,
-      "token",
-      ref,
-      revision,
-      requestId,
-      expect.any(AbortSignal),
-    );
-    expect(result.current.state).toMatchObject({ phase: "closed", requestId: null, status: null, error: null });
-  });
-
-  it("aborts a pending member create and cancels one late durable request", async () => {
-    const archiveApi = api();
-    let resolveCreate: (value: Awaited<ReturnType<BackupArchiveApi["create"]>>) => void = () => {
-      throw new Error("archive create did not begin");
-    };
-    const pendingCreate = new Promise<Awaited<ReturnType<BackupArchiveApi["create"]>>>((resolve) => {
-      resolveCreate = resolve;
-    });
-    let createSignal: AbortSignal | undefined;
-    vi.mocked(archiveApi.create).mockImplementation((_token, _ref, _revision, _memberId, _idempotencyKey, signal) => {
-      createSignal = signal;
-      return pendingCreate;
-    });
-    vi.mocked(archiveApi.cancel).mockResolvedValue(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    const { result } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(memberId);
-    });
-    await waitFor(() => expect(archiveApi.create).toHaveBeenCalledTimes(1));
-
-    act(() => {
-      void result.current.cancel();
-      void result.current.cancel();
-    });
-
-    expect(createSignal?.aborted).toBe(true);
-    expect(result.current.state.phase).toBe("review");
+    await act(async () => hook.result.current.open());
+    await act(async () => hook.result.current.create(memberId));
+    if (action === "dismiss") act(() => hook.result.current.dismiss());
+    if (action === "unmount") hook.unmount();
+    if (action === "reopen") await act(async () => hook.result.current.open());
     expect(archiveApi.cancel).not.toHaveBeenCalled();
-
-    resolveCreate({ schemaVersion: 1, requestId, state: "queued" });
-    await act(async () => {
-      await creating;
-    });
-
-    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-    expect(result.current.state.phase).toBe("review");
+    expect(archiveApi.create).toHaveBeenCalledTimes(1);
   });
 
-  it("reconciles a late accepted create when reopening supersedes the pending request", async () => {
+  it.each(["before", "after"] as const)("recovers a receipt resolved %s reopening without another create", async (timing) => {
     const archiveApi = api();
-    let resolveCreate: (value: Awaited<ReturnType<BackupArchiveApi["create"]>>) => void = () => {
-      throw new Error("archive create did not begin");
-    };
-    const pendingCreate = new Promise<Awaited<ReturnType<BackupArchiveApi["create"]>>>((resolve) => {
-      resolveCreate = resolve;
-    });
-    let createSignal: AbortSignal | undefined;
-    vi.mocked(archiveApi.create).mockImplementation((_token, _ref, _revision, _memberId, _idempotencyKey, signal) => {
-      createSignal = signal;
-      return pendingCreate;
-    });
-    vi.mocked(archiveApi.cancel).mockResolvedValue(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    const { result } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(memberId);
-    });
+    const receiptRef: { current: BackupArchiveReceipt | null } = { current: null };
+    let resolveCreate!: (value: BackupArchiveMemberCreateResult) => void;
+    vi.mocked(archiveApi.create).mockReturnValue(new Promise((resolve) => { resolveCreate = resolve; }));
+    const options = { token: "token", role: "admin" as const, ref, api: archiveApi, receiptRef, onPrepareDownload: vi.fn() };
+    const first = renderHook(() => useBackupArchive(options));
+    await act(async () => first.result.current.open());
+    let creating!: Promise<void>;
+    act(() => { creating = first.result.current.create(memberId); });
     await waitFor(() => expect(archiveApi.create).toHaveBeenCalledTimes(1));
-
-    await act(async () => result.current.open());
-    expect(createSignal?.aborted).toBe(true);
-
-    resolveCreate({ schemaVersion: 1, requestId, state: "queued" });
-    await act(async () => {
-      await creating;
-    });
-
-    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-    expect(result.current.state.requestId).toBeNull();
-    expect(result.current.state.phase).toBe("review");
-  });
-
-  it("reconciles a pending member create when the archive dialog unmounts", async () => {
-    const archiveApi = api();
-    let resolveCreate: (value: Awaited<ReturnType<BackupArchiveApi["create"]>>) => void = () => {
-      throw new Error("archive create did not begin");
-    };
-    const pendingCreate = new Promise<Awaited<ReturnType<BackupArchiveApi["create"]>>>((resolve) => {
-      resolveCreate = resolve;
-    });
-    let createSignal: AbortSignal | undefined;
-    vi.mocked(archiveApi.create).mockImplementation((_token, _ref, _revision, _memberId, _idempotencyKey, signal) => {
-      createSignal = signal;
-      return pendingCreate;
-    });
-    vi.mocked(archiveApi.cancel).mockResolvedValue(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    const { result, unmount } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(memberId);
-    });
-    await waitFor(() => expect(archiveApi.create).toHaveBeenCalledTimes(1));
-
-    unmount();
-    expect(createSignal?.aborted).toBe(true);
-
-    resolveCreate({ schemaVersion: 1, requestId, state: "queued" });
-    await act(async () => {
-      await creating;
-    });
-
-    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-  });
-
-  it("replays an aborted member create to cancel a server-accepted request", async () => {
-    const archiveApi = api();
-    let rejectCreate: (reason?: unknown) => void = () => {
-      throw new Error("archive create did not begin");
-    };
-    const abortedCreate = new Promise<Awaited<ReturnType<BackupArchiveApi["create"]>>>((_resolve, reject) => {
-      rejectCreate = reject;
-    });
-    let createCall = 0;
-    let initialKey: string | undefined;
-    let replayKey: string | undefined;
-    let initialSignal: AbortSignal | undefined;
-    let replaySignal: AbortSignal | undefined;
-    vi.mocked(archiveApi.create).mockImplementation((_token, _ref, _revision, _memberId, idempotencyKey, signal) => {
-      createCall += 1;
-      if (createCall === 1) {
-        initialKey = idempotencyKey;
-        initialSignal = signal;
-        return abortedCreate;
-      }
-      replayKey = idempotencyKey;
-      replaySignal = signal;
-      return Promise.resolve({ schemaVersion: 1, requestId, state: "queued" });
-    });
-    vi.mocked(archiveApi.cancel).mockResolvedValue(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    const { result } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(memberId);
-    });
-    await waitFor(() => expect(archiveApi.create).toHaveBeenCalledTimes(1));
-
-    act(() => {
-      void result.current.cancel();
-    });
-    expect(initialSignal?.aborted).toBe(true);
-
-    rejectCreate(new DOMException("request aborted", "AbortError"));
-    await act(async () => {
-      await creating;
-    });
-
-    expect(archiveApi.create).toHaveBeenCalledTimes(2);
-    expect(archiveApi.create).toHaveBeenNthCalledWith(
-      1,
-      "token",
-      ref,
-      revision,
-      memberId,
-      initialKey,
-      initialSignal,
-    );
-    expect(archiveApi.create).toHaveBeenNthCalledWith(
-      2,
-      "token",
-      ref,
-      revision,
-      memberId,
-      initialKey,
-      replaySignal,
-    );
-    expect(replayKey).toBe(initialKey);
-    expect(replaySignal?.aborted).toBe(false);
-    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-    expect(result.current.state.phase).toBe("review");
-  });
-
-  it("replays a canceled member create after an ambiguous server failure", async () => {
-    const archiveApi = api();
-    let rejectCreate: (reason?: unknown) => void = () => {
-      throw new Error("archive create did not begin");
-    };
-    const failedCreate = new Promise<Awaited<ReturnType<BackupArchiveApi["create"]>>>((_resolve, reject) => {
-      rejectCreate = reject;
-    });
-    const idempotencyKeys: string[] = [];
-    let createCall = 0;
-    vi.mocked(archiveApi.create).mockImplementation((_token, _ref, _revision, _memberId, idempotencyKey) => {
-      createCall += 1;
-      idempotencyKeys.push(idempotencyKey);
-      if (createCall === 1) return failedCreate;
-      return Promise.resolve({ schemaVersion: 1, requestId, state: "queued" });
-    });
-    vi.mocked(archiveApi.cancel).mockResolvedValue(status({
-      state: "canceled",
-      failureProduct: null,
-      fallback: { action: null, reason: null },
-      terminal: true,
-    }));
-    const { result } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(memberId);
-    });
-    await waitFor(() => expect(archiveApi.create).toHaveBeenCalledTimes(1));
-
-    act(() => {
-      void result.current.cancel();
-    });
-    rejectCreate(new ApiError(503, "archive member create outcome unavailable"));
-    await act(async () => {
-      await creating;
-    });
-
-    expect(archiveApi.create).toHaveBeenCalledTimes(2);
-    expect(idempotencyKeys[1]).toBe(idempotencyKeys[0]);
-    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
-    expect(archiveApi.cancel).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
-  });
-
-  it("does not replay a canceled member create after a definitive API rejection", async () => {
-    const archiveApi = api();
-    let rejectCreate: (reason?: unknown) => void = () => {
-      throw new Error("archive create did not begin");
-    };
-    const rejectedCreate = new Promise<Awaited<ReturnType<BackupArchiveApi["create"]>>>((_resolve, reject) => {
-      rejectCreate = reject;
-    });
-    let createCall = 0;
-    let createSignal: AbortSignal | undefined;
-    vi.mocked(archiveApi.create).mockImplementation((_token, _ref, _revision, _memberId, _idempotencyKey, signal) => {
-      createCall += 1;
-      if (createCall === 1) {
-        createSignal = signal;
-        return rejectedCreate;
-      }
-      return Promise.resolve({ schemaVersion: 1, requestId, state: "queued" });
-    });
-    const { result, unmount } = renderHook(() => useBackupArchive({
-      token: "token",
-      role: "admin",
-      ref,
-      api: archiveApi,
-      onPrepareDownload: vi.fn(),
-    }));
-
-    await act(async () => result.current.open());
-    let creating: Promise<void> | undefined;
-    act(() => {
-      creating = result.current.create(memberId);
-    });
-    await waitFor(() => expect(archiveApi.create).toHaveBeenCalledTimes(1));
-
-    act(() => {
-      void result.current.cancel();
-    });
-    expect(createSignal?.aborted).toBe(true);
-
-    rejectCreate(new ApiError(400, "invalid archive member request"));
-    await act(async () => {
-      await creating;
-    });
-
+    first.unmount();
+    if (timing === "before") {
+      await act(async () => { resolveCreate({ schemaVersion: 1, requestId, state: "queued" }); await creating; });
+    }
+    const reopened = renderHook(() => useBackupArchive(options));
+    let opening!: Promise<void>;
+    act(() => { opening = reopened.result.current.open(); });
+    if (timing === "after") {
+      expect(reopened.result.current.state).toMatchObject({ phase: "creating", selectedMemberId: memberId });
+      await act(async () => { resolveCreate({ schemaVersion: 1, requestId, state: "queued" }); await creating; });
+    }
+    await act(async () => { await opening; });
     expect(archiveApi.create).toHaveBeenCalledTimes(1);
     expect(archiveApi.cancel).not.toHaveBeenCalled();
-    expect(result.current.state.phase).toBe("review");
+    expect(archiveApi.status).toHaveBeenCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
+    expect(reopened.result.current.state).toMatchObject({ phase: "terminal", selectedMemberId: memberId, requestId });
+  });
 
-    unmount();
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+  it("reloads the current index when an old request no longer exists", async () => {
+    const archiveApi = api();
+    vi.mocked(archiveApi.status).mockRejectedValueOnce(new ApiError(404, "not found"));
+    vi.mocked(archiveApi.listIndex).mockResolvedValueOnce(index).mockResolvedValue({ ...index, indexRevision: "f".repeat(64) });
+    const { result } = renderHook(() => useBackupArchive({ token: "token", role: "admin", ref, api: archiveApi, onPrepareDownload: vi.fn() }));
+    await act(async () => result.current.open());
+    await act(async () => result.current.create(memberId));
+    expect(result.current.state).toMatchObject({ phase: "error", error: "not_found", requestId: null, index: null });
+    await act(async () => result.current.reload());
+    expect(result.current.state.index?.indexRevision).toBe("f".repeat(64));
+    expect(archiveApi.create).toHaveBeenCalledOnce();
+    expect(archiveApi.status).toHaveBeenCalledOnce();
+  });
+
+  it("retains an unknown create outcome when reopened", async () => {
+    const archiveApi = api();
+    const receiptRef: { current: BackupArchiveReceipt | null } = { current: null };
+    let rejectCreate!: (error: unknown) => void;
+    vi.mocked(archiveApi.create).mockReturnValue(new Promise((_resolve, reject) => { rejectCreate = reject; }));
+    const options = { token: "token", role: "admin" as const, ref, api: archiveApi, receiptRef, onPrepareDownload: vi.fn() };
+    const first = renderHook(() => useBackupArchive(options));
+    await act(async () => first.result.current.open());
+    let creating!: Promise<void>;
+    act(() => { creating = first.result.current.create(memberId); });
+    await waitFor(() => expect(archiveApi.create).toHaveBeenCalledTimes(1));
+    first.unmount();
+    await act(async () => { rejectCreate(new TypeError("connection lost")); await creating; });
+    const reopened = renderHook(() => useBackupArchive(options));
+    await act(async () => reopened.result.current.open());
+    expect(reopened.result.current.state).toMatchObject({ phase: "error", error: "create_unknown", selectedMemberId: memberId });
     expect(archiveApi.create).toHaveBeenCalledTimes(1);
     expect(archiveApi.cancel).not.toHaveBeenCalled();
+  });
+
+  it("waits for a pending cancel before checking the original request on reopen", async () => {
+    const archiveApi = api();
+    const receiptRef: { current: BackupArchiveReceipt | null } = { current: null };
+    vi.mocked(archiveApi.status).mockResolvedValue(status({ state: "queued", terminal: false }));
+    let rejectCancel!: (error: unknown) => void;
+    vi.mocked(archiveApi.cancel).mockReturnValue(new Promise((_resolve, reject) => { rejectCancel = reject; }));
+    const options = { token: "token", role: "admin" as const, ref, api: archiveApi, receiptRef, onPrepareDownload: vi.fn() };
+    const first = renderHook(() => useBackupArchive(options));
+    await act(async () => first.result.current.open());
+    await act(async () => first.result.current.create(memberId));
+    let canceling!: Promise<void>;
+    act(() => { canceling = first.result.current.cancel(); });
+    await waitFor(() => expect(archiveApi.cancel).toHaveBeenCalledTimes(1));
+    first.unmount();
+    vi.mocked(archiveApi.status).mockRejectedValueOnce(new TypeError("status unavailable"));
+    const reopened = renderHook(() => useBackupArchive(options));
+    let opening!: Promise<void>;
+    act(() => { opening = reopened.result.current.open(); });
+    await act(async () => { rejectCancel(new TypeError("connection lost")); await Promise.all([canceling, opening]); });
+    expect(reopened.result.current.state).toMatchObject({ phase: "error", error: "cancel_unknown", requestId });
+    await act(async () => reopened.result.current.cancel());
+    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not recover a receipt across authentication generations", async () => {
+    const archiveApi = api();
+    const receiptRef: { current: BackupArchiveReceipt | null } = { current: null };
+    const options = { token: "token", role: "admin" as const, ref, api: archiveApi, receiptRef, onPrepareDownload: vi.fn() };
+    const first = renderHook(() => useBackupArchive(options));
+    await act(async () => first.result.current.open());
+    await act(async () => first.result.current.create(memberId));
+    first.unmount();
+    vi.mocked(archiveApi.status).mockClear();
+    bumpAuthSessionGeneration();
+    const reopened = renderHook(() => useBackupArchive(options));
+    await act(async () => reopened.result.current.open());
+    expect(reopened.result.current.state).toMatchObject({ phase: "review", requestId: null });
+    expect(archiveApi.status).not.toHaveBeenCalled();
+    expect(archiveApi.cancel).not.toHaveBeenCalled();
+  });
+
+  it("checks status after an ambiguous cancellation without resending it", async () => {
+    const archiveApi = api();
+    vi.mocked(archiveApi.status).mockResolvedValue(status({ state: "queued", terminal: false }));
+    vi.mocked(archiveApi.cancel).mockRejectedValue(new TypeError("connection lost"));
+    const { result } = renderHook(() => useBackupArchive({
+      token: "token", role: "admin", ref, api: archiveApi, onPrepareDownload: vi.fn(),
+    }));
+    await act(async () => result.current.open());
+    await act(async () => result.current.create(memberId));
+    await act(async () => result.current.cancel());
+    expect(result.current.state).toMatchObject({ phase: "error", error: "cancel_unknown", requestId, selectedMemberId: memberId });
+    await act(async () => result.current.cancel());
+    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
+    vi.mocked(archiveApi.status).mockRejectedValueOnce(new TypeError("status unavailable"));
+    await act(async () => result.current.reload());
+    expect(result.current.state.error).toBe("cancel_unknown");
+    await act(async () => result.current.cancel());
+    expect(archiveApi.cancel).toHaveBeenCalledTimes(1);
+    await act(async () => result.current.reload());
+    expect(archiveApi.status).toHaveBeenLastCalledWith("token", ref, revision, requestId, expect.any(AbortSignal));
+    expect(result.current.state).toMatchObject({ phase: "active", error: null, requestId });
   });
 
   it("accepts one opaque child member without turning its hierarchy into a nested chain", async () => {

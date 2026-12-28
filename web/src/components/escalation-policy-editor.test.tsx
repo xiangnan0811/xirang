@@ -3,6 +3,7 @@ import { act, render, screen, fireEvent, waitFor } from "@testing-library/react"
 import { EscalationPolicyEditor } from "./escalation-policy-editor";
 import type { EscalationPolicy } from "@/types/domain";
 import {
+  ApiError,
   beginAuthTransitionBarrier,
   bumpAuthSessionGeneration,
   clearAuthTransitionBarrier,
@@ -248,6 +249,16 @@ describe("EscalationPolicyEditor", () => {
     });
   });
 
+  it("distinguishes forbidden channel inventory and retains edits when retry succeeds", async () => {
+    mockGetIntegrations.mockRejectedValueOnce(new ApiError(403, "forbidden"));
+    renderEditor({ policy: samplePolicy });
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "保留的草稿" } });
+    expect(await screen.findByText("policyRecovery.integrationsForbidden")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("重试"));
+    await screen.findAllByText("Email通道");
+    expect(screen.getByLabelText("名称")).toHaveValue("保留的草稿");
+  });
+
   it("closes dialog when auth transition is triggered (A-B-A fence)", async () => {
     const onOpenChange = vi.fn();
     renderEditor({ onOpenChange });
@@ -420,6 +431,9 @@ describe("EscalationPolicyEditor", () => {
       expect(screen.queryByText("Ops Webhook")).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: "预演升级" })).toBeDisabled();
       expect(mockCreate).toHaveBeenCalledOnce();
+      expect(screen.getByLabelText("名称")).toBeDisabled();
+      expect(document.querySelector("#ep-enabled")).toBeDisabled();
+      expect(document.querySelector("#ep-min-severity")).toBeDisabled();
     });
 
     it("aborts an in-flight preview when saving starts", async () => {
@@ -441,6 +455,7 @@ describe("EscalationPolicyEditor", () => {
       fireEvent.click(screen.getByText("保存"));
       await waitFor(() => expect(screen.getByText("升级策略名称已存在")).toBeInTheDocument());
 
+      expect(screen.getByLabelText("名称")).toBeEnabled();
       expect(screen.getByText("保存")).toBeDisabled();
       expect(screen.getByRole("button", { name: "预演升级" })).not.toBeDisabled();
       await previewToReady();

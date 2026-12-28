@@ -7,6 +7,18 @@ export { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 
 export type TaskStatusFilter = "all" | "attention" | "active" | "paused" | TaskStatus;
 export type TaskSortBy = "attention_recent" | "id_desc" | "next_run_asc" | "name_asc";
+
+/** Service inventory describes the next backup independently of the latest run. */
+export type BackupRisk = "mismatch" | "possible" | null;
+export function backupRisk(codes?: readonly BackupGaIssueCode[]): BackupRisk {
+  if (codes?.includes("repository_mismatch")) return "mismatch";
+  if (codes?.includes("backup_blocked") || codes?.includes("legacy_backup_at_risk")) return "possible";
+  return null;
+}
+
+export function needsDatabasePreview(task: TaskRecord, databasePolicies: ReadonlySet<number>): boolean {
+  return Boolean(task.databaseRepair || (task.policyId != null && databasePolicies.has(task.policyId)));
+}
 export type TaskPendingAction = "retry" | "cancel" | "delete" | "trigger" | "pause" | "resume" | "skip-next";
 /**
  * `view` links, indexes and opens at once; `reconnect` repeats the link of a task that already has one; `link` saves
@@ -442,6 +454,7 @@ export type TasksViewProps = {
   onConnectTaskPreview: (task: TaskRecord, opener: EventTarget | null, mode: TaskFilesOpenMode) => void;
   /** Backup file problems by task, from the page's single status read; empty for other roles. */
   assetIssues?: BackupAssetsTaskIssues;
+  accessLinks?: (task: TaskRecord) => React.ReactNode;
   canBrowseBackupData: boolean;
   canManageRsyncVersioning: boolean;
   onManageRsyncVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;

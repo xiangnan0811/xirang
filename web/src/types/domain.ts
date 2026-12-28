@@ -210,6 +210,8 @@ export interface HealthIncidentSignal {
 }
 
 export interface HealthIncidentGroup {
+  retryingDeliveries?: number;
+  failedDeliveries?: number;
   id: string;
   severity: HealthIncidentSeverity;
   resource: HealthIncidentResource;
@@ -223,7 +225,21 @@ export interface HealthIncidentGroup {
   signals: HealthIncidentSignal[];
 }
 
+export interface HealthImpactNode {
+  id: number;
+  name: string;
+  taskIds: number[];
+  testedAt?: string;
+}
+
+export type HealthImpact = { nodes: HealthImpactNode[] } & (
+  | { code: "connection_failed" }
+  | { code: "key_disabled" | "key_expired"; keyId: number; keyName: string }
+);
+
 export interface HealthIncidentTimelineData {
+  impacts?: HealthImpact[];
+  impactsTruncated?: true;
   generatedAt: string;
   windowHours: number;
   summary: HealthIncidentTimelineSummary;
@@ -650,6 +666,7 @@ export interface TaskRecord {
   policyName: string;
   policyEnabled?: boolean;
   policyId?: number | null;
+  policyRevision?: string;
   nodeName: string;
   nodeId: number;
   dependsOnTaskId?: number | null;
@@ -1016,6 +1033,8 @@ export interface SSHKeyScopeFields {
 }
 
 export interface SSHKeyRecord extends SSHKeyScopeFields {
+  /** Server instant, separate from the editor's minute-precision local time. */
+  expiresAtMs?: number;
   id: string;
   name: string;
   username: string;
@@ -2295,6 +2314,7 @@ export type BackupExportErrorCategory =
 
 export interface BackupExportItemStatus {
   id: string;
+  ref?: AssetRef;
   ordinal: number;
   state: BackupExportItemState;
   logicalBytes: number;

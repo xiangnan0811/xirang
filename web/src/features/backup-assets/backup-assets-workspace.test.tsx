@@ -7,6 +7,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { runAxe } from "@/test/a11y-helpers";
 import type { AuthRole } from "@/context/auth-context.shared";
 import { bumpAuthSessionGeneration, type SessionExpiryReturn } from "@/lib/api/core";
+import { apiClient } from "@/lib/api/client";
 import type { BackupAsset, BackupRecoveryPoint, SavedAssetSearch } from "@/types/domain";
 
 import { createInitialBackupAssetsState } from "./backup-assets-state";
@@ -1890,6 +1891,35 @@ describe("BackupAssetsWorkspace", () => {
     });
     await user.click(screen.getByRole("button", { name: /Close file inspector|关闭文件检查器/ }));
     expect(onRoutePatch).toHaveBeenCalledWith({ entryId: undefined });
+  });
+
+  it("opens another version at its own parent, resolving its source afresh", async () => {
+    setViewport(1440);
+    const row = buildAssetRows(1)[0];
+    const targetRef = { recoveryPointId: "c".repeat(32), entryId: "d".repeat(64) };
+    const parentRef = { recoveryPointId: targetRef.recoveryPointId, entryId: "e".repeat(64) };
+    const target = { ...row.asset, ref: targetRef, parentRef };
+    const versions = vi.spyOn(apiClient, "listAssetVersions").mockResolvedValue({ status: "available", value: { items: [
+      { ref: targetRef, capturedAt: recoveryPoint.capturedAt, size: 1, entryType: "file" },
+    ] } });
+    const lookup = vi.spyOn(apiClient, "getBackupAsset").mockResolvedValue({ status: "available", value: target });
+    const state = createInitialBackupAssetsState({
+      ...defaultBackupAssetsRouteState("data"), nodeId: 7, backupSetId: "a".repeat(32),
+      repositoryId: repository.id, recoveryPointId: recoveryPoint.id, entryId: row.ref.entryId, inspectorTab: "versions",
+    });
+    const onRoutePatch = vi.fn();
+    render(<BackupAssetsWorkspace controller={controller({ state, selectedRecoveryPoint: recoveryPoint,
+      selectedEntry: { status: "ready", value: row.asset } })}
+      processingRuntime={{ token: "token", role: "admin", ensureStepUpProof: vi.fn() }}
+      onRoutePatch={onRoutePatch} onReturnOverview={vi.fn()} />);
+    await userEvent.click(await screen.findByRole("button", { name: new RegExp(targetRef.recoveryPointId) }));
+    await waitFor(() => expect(onRoutePatch).toHaveBeenCalledWith(expect.objectContaining({
+      view: "browse", scope: "current", nodeId: undefined, backupSetId: undefined,
+      repositoryId: undefined, taskId: undefined, recoveryPointId: targetRef.recoveryPointId,
+      parentEntryId: parentRef.entryId, entryId: targetRef.entryId, inspectorTab: "versions",
+    })));
+    versions.mockRestore();
+    lookup.mockRestore();
   });
 
   it("loads favorite membership for a manageable exact asset and waits for a complete list", async () => {

@@ -310,7 +310,8 @@ export function createReportsApi() {
   return {
     listConfigs: async (token: string): Promise<ReportConfig[]> => {
       const rows = await request<RawReportConfig[]>("/report-configs", { method: "GET", token });
-      return Array.isArray(rows) ? rows.map(mapReportConfig) : [];
+      if (!Array.isArray(rows)) throw new Error("Invalid report configuration list");
+      return rows.map(mapReportConfig);
     },
 
     createConfig: async (token: string, input: NewReportConfigInput): Promise<ReportConfig> => {
@@ -345,7 +346,8 @@ export function createReportsApi() {
 
     listReports: async (token: string, configId: number): Promise<Report[]> => {
       const rows = await request<RawReport[]>(`/report-configs/${configId}/reports`, { method: "GET", token });
-      return Array.isArray(rows) ? rows.map(mapReport) : [];
+      if (!Array.isArray(rows)) throw new Error("Invalid report history");
+      return rows.map(mapReport);
     },
 
     getReport: async (token: string, id: number): Promise<Report> => {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -389,6 +390,7 @@ type taskResponse struct {
 	ActiveStartedAt           *time.Time                            `json:"active_started_at,omitempty"`
 	Policy                    *taskPolicyResponse                   `json:"policy,omitempty"`
 	Revision                  string                                `json:"revision"`
+	PolicyRevision            string                                `json:"policy_revision"`
 	ExecutorSettings          any                                   `json:"executor_settings"`
 	BackupSources             *backupsource.Config                  `json:"backup_sources,omitempty"`
 	ExecutorSecretsConfigured any                                   `json:"executor_secrets_configured"`
@@ -427,6 +429,9 @@ func (h *TaskHandler) taskResponseWithMetaTx(ctx context.Context, tx *gorm.DB, t
 		Task:     sanitizeTaskForResponse(taskEntity),
 		Policy:   policy,
 		Revision: task.TaskRevision(taskEntity),
+	}
+	if taskEntity.Policy != nil {
+		response.PolicyRevision = task.PolicyRevision(*taskEntity.Policy)
 	}
 	if meta != nil {
 		response.LastFinishedAt = meta.FinishedAt
@@ -1161,27 +1166,86 @@ func (h *TaskHandler) Delete(c *gin.Context) {
 	respondOK(c, result)
 }
 
-// IsManualBackupTrigger identifies the only mode eligible for backup admission.
+// ValidateTaskTriggerQuery rejects malformed and ambiguous conditional requests
+// before any trigger admission middleware can select an execution lane.
+func ValidateTaskTriggerQuery() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if _, err := parseTaskTriggerQuery(c.Request.URL.RawQuery); err != nil {
+			respondBadRequest(c, "请求参数不合法")
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+func parseTaskTriggerQuery(raw string) (url.Values, error) {
+	query, err := url.ParseQuery(raw)
+	if err != nil {
+		return nil, err
+	}
+	linked, hasLinked := query["expected_linked_revision"]
+	protected, hasProtected := query["expected_revision"]
+	policyRevision, hasPolicyRevision := query["expected_policy_revision"]
+	modes, hasMode := query["mode"]
+	if hasLinked && (hasProtected || hasPolicyRevision || len(modes) != 1 || modes[0] != "backup") || hasProtected && (hasMode || hasLinked) || hasPolicyRevision && (!hasProtected || hasMode || hasLinked) {
+		return nil, fmt.Errorf("incompatible trigger parameters")
+	}
+	for _, values := range [][]string{linked, protected, policyRevision} {
+		if values == nil {
+			continue
+		}
+		if len(values) != 1 {
+			return nil, fmt.Errorf("invalid revision")
+		}
+		revision, err := task.ParseTaskRevision(values[0])
+		if err != nil || revision.UnixNano() <= 0 {
+			return nil, fmt.Errorf("invalid revision")
+		}
+	}
+	return query, nil
+}
+
+// IsManualBackupTrigger also routes conditional requests to the handler for
+// validation, so a malformed continuation cannot enter the protected trigger.
 func IsManualBackupTrigger(c *gin.Context) bool {
-	return c.Query("mode") == "backup"
+	_, conditional := c.GetQuery("expected_linked_revision")
+	return c.Query("mode") == "backup" || conditional
 }
 
 // Trigger godoc
 // @Summary      手动触发任务
 // @Description  立即手动触发任务执行，返回新创建的 run_id。mode=backup 尝试普通备份；需要保护的任务返回 STEP_UP_REQUIRED，客户端应通过默认模式完成二次验证和授权后重试。
+// @Description  管理员可在 mode=backup 时传入关联后的任务版本，要求任务仍为已启用、空闲、无策略的普通旧版 Rsync 且存在活动仓库关联；版本或关联不再符合要求时返回 409。
+// @Description  受保护流程可传 expected_revision；任务关联策略时必须同时传 expected_policy_revision，任务及策略版本未改变且策略启用时才触发。保留二次验证和凭据授权，不可与 mode 或 expected_linked_revision 同时使用。
 // @Tags         tasks
 // @Security     Bearer
 // @Produce      json
 // @Param        id   path      int  true  "任务 ID"
 // @Param        mode query string false "使用 backup 尝试普通备份；省略或其他值使用受保护的触发流程"
+// @Param        expected_linked_revision query string false "仅 mode=backup：关联后任务的规范十进制 revision，仅管理员可用"
+// @Param        expected_revision query string false "仅受保护触发流程：任务的规范十进制 revision"
+// @Param        expected_policy_revision query string false "仅与 expected_revision 同时使用：关联策略的规范十进制 policy_revision"
 // @Success      202  {object}  handlers.Response
 // @Failure      400  {object}  handlers.Response
 // @Failure      401  {object}  handlers.Response
 // @Failure      403  {object}  handlers.Response  "权限拒绝，或 data.error_code=STEP_UP_REQUIRED 的条件验证挑战"
+// @Failure      409  {object}  handlers.Response  "任务版本、关联或状态已变化"
 // @Router       /tasks/{id}/trigger [post]
 func (h *TaskHandler) Trigger(c *gin.Context) {
 	id, ok := parseID(c, "id")
 	if !ok {
+		return
+	}
+	query, queryErr := parseTaskTriggerQuery(c.Request.URL.RawQuery)
+	if queryErr != nil {
+		respondBadRequest(c, "请求参数不合法")
+		return
+	}
+	revisions, conditional := query["expected_linked_revision"]
+	protectedRevisions, protectedConditional := query["expected_revision"]
+	if conditional && (middleware.CurrentRole(c) != "admin" || middleware.CurrentUserID(c) == 0) {
+		respondForbidden(c, "仅管理员可继续执行关联任务")
 		return
 	}
 	auditTask, hasAuditTask := h.loadTaskCredentialAuditContext(id)
@@ -1191,7 +1255,15 @@ func (h *TaskHandler) Trigger(c *gin.Context) {
 
 	var runID uint
 	var err error
-	if IsManualBackupTrigger(c) {
+	if conditional {
+		runID, err = h.service().TriggerLinkedManualBackup(c.Request.Context(), id, middleware.CurrentUserID(c), middleware.CurrentRole(c), revisions[0])
+	} else if protectedConditional {
+		policyRevision := ""
+		if values := query["expected_policy_revision"]; len(values) != 0 {
+			policyRevision = values[0]
+		}
+		runID, err = h.service().TriggerTaskAtRevision(c.Request.Context(), id, protectedRevisions[0], policyRevision)
+	} else if IsManualBackupTrigger(c) {
 		runID, err = h.service().TriggerManualBackup(c.Request.Context(), id, middleware.CurrentUserID(c), middleware.CurrentRole(c))
 	} else {
 		runID, err = h.service().TriggerTask(id)
@@ -1217,6 +1289,10 @@ func (h *TaskHandler) Trigger(c *gin.Context) {
 			respondStepUpRequired(c, auth.StepUpActionTaskManualTrigger)
 		case errors.Is(err, task.ErrManualBackupForbidden):
 			respondForbidden(c, "无权触发任务")
+		case errors.Is(err, task.ErrManualBackupLinkedConflict):
+			respondConflict(c, "关联任务版本或状态已变化，请刷新后重试")
+		case errors.Is(err, task.ErrTaskRevisionConflict):
+			respondConflict(c, "任务版本已变化，请刷新后重试")
 		default:
 			respondBadRequest(c, err.Error())
 		}
@@ -1578,25 +1654,80 @@ func (h *TaskHandler) Restore(c *gin.Context) {
 	})
 }
 
+// BatchTriggerRevision specifies the confirmed task and optional policy revision.
+type BatchTriggerRevision struct {
+	TaskID                 uint   `json:"task_id" binding:"required"`
+	ExpectedRevision       string `json:"expected_revision" binding:"required"`
+	ExpectedPolicyRevision string `json:"expected_policy_revision,omitempty"`
+}
+
+// BatchTriggerRequest preserves the legacy ID-only request; revisions, when supplied,
+// must describe exactly the same IDs and fence each reservation.
+type BatchTriggerRequest struct {
+	TaskIDs   []uint                 `json:"task_ids" binding:"required,min=1"`
+	Revisions []BatchTriggerRevision `json:"revisions,omitempty"`
+}
+
 // BatchTrigger 批量触发任务执行。
 // @Summary      批量触发任务
-// @Description  批量手动触发多个任务执行
+// @Description  批量手动触发多个任务执行。可选 revisions 为每个 task_id 提供 expected_revision 和关联策略的 expected_policy_revision；每项在运行预留时检查版本。省略 revisions 保留旧行为。
 // @Tags         tasks
 // @Security     Bearer
 // @Accept       json
 // @Produce      json
-// @Param        body  body      object  true  "task_ids 数组"
+// @Param        body  body      BatchTriggerRequest  true  "任务 ID 与可选版本数组"
 // @Success      200   {object}  handlers.Response
 // @Failure      400   {object}  handlers.Response
 // @Failure      401   {object}  handlers.Response
 // @Router       /tasks/batch-trigger [post]
 func (h *TaskHandler) BatchTrigger(c *gin.Context) {
 	var req struct {
-		TaskIDs []uint `json:"task_ids" binding:"required,min=1"`
+		TaskIDs   []uint          `json:"task_ids" binding:"required,min=1"`
+		Revisions json.RawMessage `json:"revisions"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		respondBadRequest(c, "请求参数不合法")
 		return
+	}
+	var revisions map[uint]task.BatchTriggerRevision
+	if len(req.Revisions) != 0 {
+		var items []BatchTriggerRevision
+		if json.Unmarshal(req.Revisions, &items) != nil || len(items) != len(req.TaskIDs) {
+			respondBadRequest(c, "请求参数不合法")
+			return
+		}
+		revisions = make(map[uint]task.BatchTriggerRevision, len(items))
+		for _, item := range items {
+			revision, err := task.ParseTaskRevision(item.ExpectedRevision)
+			if item.TaskID == 0 || err != nil || revision.UnixNano() <= 0 {
+				respondBadRequest(c, "请求参数不合法")
+				return
+			}
+			if item.ExpectedPolicyRevision != "" {
+				policyRevision, err := task.ParseTaskRevision(item.ExpectedPolicyRevision)
+				if err != nil || policyRevision.UnixNano() <= 0 {
+					respondBadRequest(c, "请求参数不合法")
+					return
+				}
+			}
+			if _, exists := revisions[item.TaskID]; exists {
+				respondBadRequest(c, "请求参数不合法")
+				return
+			}
+			revisions[item.TaskID] = task.BatchTriggerRevision{ExpectedRevision: item.ExpectedRevision, ExpectedPolicyRevision: item.ExpectedPolicyRevision}
+		}
+		seen := make(map[uint]struct{}, len(req.TaskIDs))
+		for _, id := range req.TaskIDs {
+			if _, exists := revisions[id]; !exists {
+				respondBadRequest(c, "请求参数不合法")
+				return
+			}
+			if _, exists := seen[id]; exists {
+				respondBadRequest(c, "请求参数不合法")
+				return
+			}
+			seen[id] = struct{}{}
+		}
 	}
 
 	// ownership 校验：operator 仅允许触发自己拥有的节点上的任务
@@ -1654,7 +1785,7 @@ func (h *TaskHandler) BatchTrigger(c *gin.Context) {
 	}
 
 	if len(tasksToTrigger) > 0 {
-		svcResults := h.service().BulkTriggerTasks(c.Request.Context(), tasksToTrigger)
+		svcResults := h.service().BulkTriggerTasks(c.Request.Context(), tasksToTrigger, revisions)
 		for _, r := range svcResults {
 			if r.Error != "" {
 				failureCount++

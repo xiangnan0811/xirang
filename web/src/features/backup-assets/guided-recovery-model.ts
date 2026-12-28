@@ -68,40 +68,15 @@ export function guidedDestinationIssue(value: string): GuidedDestinationIssue | 
   return isGuidedDestination(value) ? null : "invalid";
 }
 
-/** Actionable groups for preflight denials; several low-level reasons share one remedy. */
-export type GuidedBlockReason = "node" | "source" | "destination" | "space" | "busy" | "conflict" | "security" | "generic";
-
-const REASON_GROUP: Record<RecoveryPreflightReason, GuidedBlockReason> = {
-  node_unregistered: "node",
-  node_archived: "node",
-  node_offline: "node",
-  node_unauthorized: "node",
-  credential_purpose_invalid: "node",
-  tool_unavailable: "node",
-  source_unavailable: "source",
-  root_not_real: "destination",
-  root_noncanonical: "destination",
-  device_invalid: "destination",
-  mount_invalid: "destination",
-  owner_invalid: "destination",
-  mode_invalid: "destination",
-  symlink_component: "destination",
-  xirang_root_overlap: "destination",
-  source_root_overlap: "destination",
-  insufficient_bytes: "space",
-  insufficient_inodes: "space",
-  active_writer: "busy",
-  target_conflict: "conflict",
-  security_blocked: "security",
-};
+export type GuidedBlockReason = RecoveryPreflightReason | "generic";
 
 /**
  * Returns null only when the persisted preflight allows this exact isolated, fail-on-conflict plan to
  * start; otherwise the de-duplicated reasons to show. Missing checks are never treated as a pass.
  */
 export function guidedPreflightBlock(preflight: RecoveryPreflight): GuidedBlockReason[] | null {
-  const groups = [...new Set(preflight.reasons.map((reason) => REASON_GROUP[reason]))];
-  if (preflight.security.decision === "block" && !groups.includes("security")) groups.push("security");
+  const groups: GuidedBlockReason[] = [...new Set(preflight.reasons)];
+  if (preflight.security.decision === "block" && !groups.includes("security_blocked")) groups.push("security_blocked");
   const ready = preflight.persisted && preflight.eligible && preflight.preflightId !== null &&
     preflight.planRevision !== null && preflight.targetMode === "isolated" &&
     preflight.conflictPolicy === "fail_on_conflict" && preflight.security.decision !== "block" &&

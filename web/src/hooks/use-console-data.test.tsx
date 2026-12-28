@@ -520,6 +520,67 @@ describe("useConsoleData", () => {
     expect(result.current.overview.activePolicies).toBe(0);
   });
 
+  it("publishes partial data and retries only missing reads without resetting other pages", async () => {
+    apiClientMock.getAlerts.mockRejectedValueOnce(new ApiError(403, "private"));
+    apiClientMock.getOverviewSummary.mockResolvedValueOnce({ activePolicies: 4 });
+    const { result } = renderHook(() => useConsoleData("token-1"), { wrapper: ConsoleAuth });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.readErrors).toEqual({ failedAlerts: "readDenied" });
+    expect(result.current.lastSyncedAt).toBe("");
+    expect(result.current.overview.activePolicies).toBe(4);
+    apiClientMock.getAlerts.mockResolvedValueOnce([createAlert("new", 1, "open")]);
+    act(() => result.current.retryReads());
+    await waitFor(() => expect(result.current.readErrors).toEqual({}));
+    expect(result.current.alerts[0].id).toBe("new");
+    expect(result.current.refreshVersion).toBe(0);
+    expect(apiClientMock.getOverviewSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates failed snapshots while another read is pending and clears errors on identity change", async () => {
+    apiClientMock.getOverviewSummary.mockResolvedValueOnce({ activePolicies: 8 });
+    apiClientMock.getAlerts.mockResolvedValueOnce([createAlert("old", 1, "open")]);
+    const pending = createDeferred<AlertRecord[]>();
+    const { result, rerender } = renderHook((token: string) => useConsoleData(token), { initialProps: "token-1", wrapper: ConsoleAuth });
+    await waitFor(() => expect(result.current.overview.activePolicies).toBe(8));
+    apiClientMock.getOverviewSummary.mockRejectedValueOnce(new Error("down"));
+    apiClientMock.getAlerts.mockReturnValueOnce(pending.promise);
+    act(() => result.current.refresh());
+    await waitFor(() => expect(result.current.readErrors.failedOverview).toBe("readFailed"));
+    expect(result.current.overview.activePolicies).toBeNull();
+    expect(result.current.loading).toBe(true);
+    apiClientMock.getOverviewSummary.mockResolvedValueOnce({ activePolicies: 9 });
+    act(() => result.current.retryReads());
+    await waitFor(() => expect(result.current.overview.activePolicies).toBe(9));
+    expect(result.current.loading).toBe(true);
+    expect(result.current.readErrors).toEqual({});
+    expect(apiClientMock.getAlerts).toHaveBeenCalledTimes(2);
+    await act(async () => pending.reject(new Error("down")));
+    expect(result.current.alerts).toEqual([]);
+    expect(result.current.readErrors.failedAlerts).toBe("readFailed");
+    rerender("token-2");
+    expect(result.current.readErrors).toEqual({});
+    expect(result.current.lastSyncedAt).toBe("");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+  });
+
+  it("retries a later failure while the first retry is still pending", async () => {
+    const firstRetry = createDeferred<AlertRecord[]>();
+    const slowOverview = createDeferred<{ activePolicies: number }>();
+    apiClientMock.getAlerts.mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(firstRetry.promise);
+    apiClientMock.getOverviewSummary.mockReturnValueOnce(slowOverview.promise).mockResolvedValueOnce({ activePolicies: 5 });
+    const { result } = renderHook(() => useConsoleData("token-1"), { wrapper: ConsoleAuth });
+    await waitFor(() => expect(result.current.readErrors.failedAlerts).toBe("readFailed"));
+    act(() => result.current.retryReads());
+    await act(async () => slowOverview.reject(new Error("timeout")));
+    expect(result.current.retryingReads).toBe(false);
+    act(() => result.current.retryReads());
+    await waitFor(() => expect(result.current.overview.activePolicies).toBe(5));
+    expect(apiClientMock.getAlerts).toHaveBeenCalledTimes(2);
+    await act(async () => firstRetry.resolve([createAlert("recovered", 1, "open")]));
+    expect(result.current.alerts[0].id).toBe("recovered");
+    expect(result.current.readErrors).toEqual({});
+  });
+
   it("refresh 会推进 refreshVersion", async () => {
     const { result } = renderHook(() => useConsoleData("token-1"), { wrapper: ConsoleAuth });
 
@@ -968,6 +1029,17 @@ describe("useConsoleData", () => {
       localStorage.removeItem(REFRESH_INTERVAL_KEY);
       vi.useRealTimers();
       setHidden(false);
+    });
+
+    it("does not starve slow global reads with scheduled polls", async () => {
+      const pending = createDeferred<{ activePolicies: number }>();
+      apiClientMock.getOverviewSummary.mockReturnValueOnce(pending.promise);
+      await renderConsoleWithRefreshPreference("5");
+      await advance(12_000);
+      expect(overviewLoads()).toBe(1);
+      await act(async () => pending.resolve({ activePolicies: 3 }));
+      await advance(3_000);
+      expect(overviewLoads()).toBe(2);
     });
 
     it("persisted Off schedules no console polling until a non-zero interval is chosen", async () => {

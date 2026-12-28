@@ -1,8 +1,8 @@
 import { Navigate, createBrowserRouter } from "react-router-dom";
 import { canonicalizeBackupLocation } from "@/lib/backup-navigation";
-import { AppShell } from "@/components/layout/app-shell";
 import { ProtectedRoute } from "@/components/protected-route";
 import {
+  AppShell,
   AuditPage,
   AutomationRulesPage,
   CredentialAuditPage,
@@ -41,7 +41,7 @@ export const AppRouter = createBrowserRouter([
     path: "/app",
     element: (
       <ProtectedRoute>
-        <AppShell />
+        <LazyPage><AppShell /></LazyPage>
       </ProtectedRoute>
     ),
     children: [

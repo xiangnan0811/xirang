@@ -6,6 +6,7 @@ import { TaskBackupFilesImpact } from "@/features/backup-assets/task-backup-file
 import type { BackupGaIssueCode } from "@/lib/api/backup-ga-api";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
+import { backupRisk } from "@/pages/tasks-page.utils";
 import { TaskLinkBackupAction } from "@/pages/tasks-page.link-backup";
 import {
   TaskActiveProgress,
@@ -42,6 +43,7 @@ type TaskCardProps = {
   canManageComposedSetup?: boolean;
   databaseRepair?: DatabaseRepairLookup;
   assetIssues?: readonly BackupGaIssueCode[];
+  accessLinks?: TasksViewProps["accessLinks"];
   canManageDatabaseRepair?: boolean;
   onOpenDatabaseRepair?: TasksViewProps["onOpenDatabaseRepair"];
   toggleTaskSelection: (id: number, checked: boolean) => void;
@@ -76,6 +78,7 @@ const TaskCard = React.memo(function TaskCard({
   canManageComposedSetup,
   databaseRepair,
   assetIssues,
+  accessLinks,
   canManageDatabaseRepair,
   onOpenDatabaseRepair,
   toggleTaskSelection,
@@ -154,6 +157,7 @@ const TaskCard = React.memo(function TaskCard({
       </div>
 
       <TaskStatusNote task={task} />
+      {accessLinks?.(task)}
       <TaskBackupFilesImpact codes={assetIssues} />
       <TaskLinkBackupAction
         className="-mt-1"
@@ -170,6 +174,7 @@ const TaskCard = React.memo(function TaskCard({
       <div className="mt-auto border-t border-border/50 pt-3">
         <TaskActionsMenu
           layout="card"
+          reviewStorage={backupRisk(assetIssues) === "mismatch"}
           task={task}
           pendingAction={pendingAction}
           canWriteTasks={canWriteTasks}
@@ -228,6 +233,7 @@ export const TasksGrid = React.memo(function TasksGrid({
   onSetupComposedSources,
   databaseRepairs,
   assetIssues,
+  accessLinks,
   canManageDatabaseRepair,
   onOpenDatabaseRepair,
   canWriteTasks,
@@ -283,6 +289,7 @@ export const TasksGrid = React.memo(function TasksGrid({
             canManageComposedSetup={canManageComposedSetup}
             databaseRepair={databaseRepairs?.get(task.id)}
             assetIssues={assetIssues?.get(task.id)}
+            accessLinks={accessLinks}
             canManageDatabaseRepair={canManageDatabaseRepair}
             onOpenDatabaseRepair={onOpenDatabaseRepair}
             toggleTaskSelection={toggleTaskSelection}

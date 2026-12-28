@@ -309,6 +309,15 @@ func guidedReadError(ctx context.Context, err error) error {
 
 // GetGuidedJob uses only durable owner-scoped rows, even if the source is gone.
 func (runtime *Runtime) GetGuidedJob(ctx context.Context, requesterID uint, planID string) (*string, error) {
+	return runtime.getRecoveryPlanJob(ctx, requesterID, planID, recovery.GuidedPlanEndpoint)
+}
+
+// GetControlledJob reads the durable job for an original controlled plan.
+func (runtime *Runtime) GetControlledJob(ctx context.Context, requesterID uint, planID string) (*string, error) {
+	return runtime.getRecoveryPlanJob(ctx, requesterID, planID, "/api/v1/recovery-plans")
+}
+
+func (runtime *Runtime) getRecoveryPlanJob(ctx context.Context, requesterID uint, planID, endpoint string) (*string, error) {
 	ctx = nonNilRecoveryRuntimeContext(ctx)
 	db := runtime.guidedReadDB()
 	if db == nil {
@@ -321,7 +330,7 @@ func (runtime *Runtime) GetGuidedJob(ctx context.Context, requesterID uint, plan
 		ID    string
 		JobID *string
 	}
-	result := db.WithContext(ctx).Table("backup_asset_recovery_plans AS p").Select("p.id, j.id AS job_id").Joins("LEFT JOIN backup_asset_recovery_jobs AS j ON j.plan_id = p.id").Where("p.id = ? AND p.requester_id = ? AND p.endpoint = ?", planID, requesterID, recovery.GuidedPlanEndpoint).Limit(1).Scan(&row)
+	result := db.WithContext(ctx).Table("backup_asset_recovery_plans AS p").Select("p.id, j.id AS job_id").Joins("LEFT JOIN backup_asset_recovery_jobs AS j ON j.plan_id = p.id").Where("p.id = ? AND p.requester_id = ? AND p.endpoint = ?", planID, requesterID, endpoint).Limit(1).Scan(&row)
 	if result.Error != nil {
 		return nil, guidedReadError(ctx, result.Error)
 	}

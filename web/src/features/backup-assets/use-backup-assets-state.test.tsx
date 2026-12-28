@@ -1738,10 +1738,13 @@ describe("useBackupAssetsState", () => {
 
     act(() => result.current.actions.executeSearch("docker"));
     await waitFor(() => expect(result.current.state.result.status).toBe("failed"));
+    act(() => result.current.actions.setSearchDraft("unfinished edit"));
     act(() => result.current.actions.refreshResults());
     await waitFor(() => expect(result.current.state.result.status).toBe("ready"));
     expect(searchMock).toHaveBeenCalledTimes(2);
     expect(result.current.state.submittedSearchQuery).toBe("docker");
+    expect(result.current.state.searchDraft).toBe("unfinished edit");
+    expect(searchMock.mock.calls[1]?.[1]).toEqual(expect.objectContaining({ query: expect.objectContaining({ root: nameOrPathRoot("docker") }) }));
   });
   it("reloads the active result when the global refresh generation advances", async () => {
     listBackupRepositoriesMock.mockResolvedValue({

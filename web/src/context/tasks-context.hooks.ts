@@ -1,5 +1,11 @@
 import { useContext } from "react";
-import { TasksContext, type TasksContextValue } from "@/context/tasks-context.shared";
+import { TaskReceiptContext, TasksContext, type TasksContextValue } from "@/context/tasks-context.shared";
+
+export function useTaskReceipts() {
+  const receipts = useContext(TaskReceiptContext);
+  if (!receipts) throw new Error("useTaskReceipts must be used within TasksContextProvider");
+  return receipts;
+}
 
 export function useTasksContext(): TasksContextValue {
   const ctx = useContext(TasksContext);

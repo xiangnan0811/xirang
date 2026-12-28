@@ -71,7 +71,7 @@ describe("TasksTab", () => {
       </MemoryRouter>,
     );
 
-    expect(await screen.findByText("daily-backup")).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "daily-backup" })).toHaveAttribute("href", "/app/tasks?taskIds=10");
     expect(screen.queryByText("other-node-task")).not.toBeInTheDocument();
   });
 

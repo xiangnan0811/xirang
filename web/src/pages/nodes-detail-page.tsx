@@ -1,5 +1,7 @@
 import { useRef, type KeyboardEvent } from "react";
-import { useParams, useSearchParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+import { AccessReturn } from "@/components/access-return";
+import { accessId, nodeAccessLink } from "@/lib/access-links";
 import { useTranslation } from "react-i18next";
 import OverviewTab from "@/features/nodes-detail/overview-tab";
 import TasksTab from "@/features/nodes-detail/tasks-tab";
@@ -102,6 +104,12 @@ export function NodesDetailPage() {
         }
       />
 
+      <AccessReturn />
+      {node && node.id === nodeId && activeTab === "overview" && (
+        <Link className="self-start text-sm text-primary underline underline-offset-4" to={nodeAccessLink(node.id, accessId(params, "returnTask"))}>
+          {t("accessRecovery.troubleshoot")}
+        </Link>
+      )}
       <div
         role="tablist"
         aria-label={t("nodes.nodeDetail.tabsAriaLabel")}

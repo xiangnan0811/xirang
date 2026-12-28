@@ -215,11 +215,16 @@ export function createCredentialsApi() {
     async list(
       token: string,
       signal?: AbortSignal,
+      options?: { strict?: boolean },
     ): Promise<AppCredential[]> {
-      const rows = await request<RawAppCredential[]>("/app-credentials", {
+      const rows = await request<unknown>("/app-credentials", {
         token,
         signal,
       });
+      if (options?.strict && (!Array.isArray(rows) || rows.some((row: unknown) => {
+        if (!isObjectRecord(row)) return true;
+        return !isPositiveSafeInteger(row.id) || typeof row.name !== "string" || typeof row.type !== "string";
+      }))) throw new Error("Invalid credential inventory");
       return (Array.isArray(rows) ? rows : []).map(mapAppCredential);
     },
 
@@ -263,6 +268,7 @@ export function createCredentialsApi() {
         token,
         body: toWireCredentialInput(input),
       });
+      if (!row || !isPositiveSafeInteger(row.id)) throw new Error("Invalid credential save response");
       return mapAppCredential(row);
     },
 
@@ -276,6 +282,7 @@ export function createCredentialsApi() {
         token,
         body: toWireCredentialInput(input),
       });
+      if (!row || row.id !== id) throw new Error("Invalid credential save response");
       return mapAppCredential(row);
     },
 

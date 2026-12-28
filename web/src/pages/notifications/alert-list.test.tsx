@@ -158,6 +158,7 @@ function listUi(alerts: AlertRecord[], overrides: Partial<AlertListProps> = {}) 
     onResolve: vi.fn(),
     onResolveNodeAlerts: vi.fn(),
     onToggleDeliveries: vi.fn(),
+    onRecheckDeliveries: vi.fn(),
     onRetryDelivery: vi.fn(),
     onRetryAllFailed: vi.fn(),
     onSilence: vi.fn(),
@@ -184,6 +185,22 @@ describe("AlertList delivery panel escalation diagnosis", () => {
     cleanup();
     vi.unstubAllGlobals();
     vi.clearAllMocks();
+  });
+
+  it("localizes delivery attempts and scheduled retry details in English", async () => {
+    const alert = await loadMappedAlert();
+    await setLanguage("en");
+    try {
+      render(listUi([alert], { deliveryMap: { [alert.id]: [{
+        id: "delivery-1", alertId: alert.id, integrationId: "int-1", status: "retrying",
+        createdAt: "2026-10-18", attemptCount: 2, nextRetryAt: "2030-01-01T00:00:00Z",
+      }] } }));
+      expect(screen.getAllByText("Attempts 2/4")).toHaveLength(2);
+      expect(screen.getAllByText(/^Next retry /)).toHaveLength(2);
+      expect(screen.getAllByRole("button", { name: "Resend notification" }).every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
+    } finally {
+      await setLanguage("zh");
+    }
   });
 
   it("normalizes the mapped alert-123 ID and requests /alerts/123/escalation-preview only on click", async () => {
@@ -319,6 +336,45 @@ describe("AlertList delivery panel config links and timeline", () => {
     render(listUi([alert]));
     await flush();
     expect(configNavs()).toHaveLength(0);
+  });
+});
+
+describe("AlertList task guidance", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", fetchMock);
+    calls = [];
+    authState.token = "tok-admin";
+    authState.role = "admin";
+    rememberAuthIdentity("tok-admin", "admin");
+    clearAuthTransitionBarrier();
+    bumpAuthSessionGeneration();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it("links each task alert to its own task and explains that marking does not repair it", async () => {
+    const alert = await loadMappedAlert();
+    render(listUi([{ ...alert, taskId: 7 }, { ...alert, id: "alert-124", taskId: 9 }], { deliveryOpenAlertId: null }));
+    expect(screen.getByText(/告警状态只记录是否已读/)).toBeInTheDocument();
+    const links = screen.getAllByRole("link", { name: "查看任务当前状态并处理", hidden: true });
+    expect(links.map((link) => link.getAttribute("href"))).toEqual(["/app/tasks?taskIds=7", "/app/tasks?taskIds=9", "/app/tasks?taskIds=7", "/app/tasks?taskIds=9"]);
+  });
+
+  it("shows external recovery steps in the task alert details", async () => {
+    const alert = await loadMappedAlert();
+    render(listUi([{ ...alert, taskId: 7 }], { viewMode: "list" }));
+    expect(screen.getAllByText(/联系相应服务负责人处理/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/等待服务恢复后重新检查/).length).toBeGreaterThan(0);
+  });
+
+  it("does not invent a task link for a missing or invalid identity", async () => {
+    const alert = await loadMappedAlert();
+    render(listUi([{ ...alert, taskId: undefined }, { ...alert, id: "alert-124", taskId: -1 }], { deliveryOpenAlertId: null }));
+    expect(screen.queryAllByRole("link", { name: "查看任务当前状态并处理", hidden: true })).toHaveLength(0);
   });
 });
 

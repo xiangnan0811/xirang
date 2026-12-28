@@ -1,4 +1,5 @@
 import type { HealthIncidentAction, HealthIncidentCauseCode, HealthIncidentCauseParams, HealthIncidentGroup, HealthIncidentResource, HealthIncidentResourceType, HealthIncidentSeverity, HealthIncidentSignal, HealthIncidentSourceType, HealthIncidentTimelineData } from "@/types/domain";
+import type { HealthImpact, HealthImpactNode } from "@/types/domain";
 import { finiteNumber, positiveNumberOrUndefined } from "./number-utils";
 
 type HealthIncidentResourceRaw = {
@@ -31,6 +32,8 @@ type HealthIncidentSignalRaw = {
 };
 
 type HealthIncidentGroupRaw = {
+  retrying_deliveries?: unknown;
+  failed_deliveries?: unknown;
   id?: string;
   severity?: string;
   resource?: HealthIncidentResourceRaw;
@@ -45,6 +48,8 @@ type HealthIncidentGroupRaw = {
 };
 
 export type HealthIncidentTimelineRaw = {
+  impacts?: unknown;
+  impacts_truncated?: unknown;
   generated_at?: string;
   window_hours?: number | string;
   summary?: {
@@ -202,6 +207,8 @@ function mapHealthIncidentGroup(raw: HealthIncidentGroupRaw): HealthIncidentGrou
     resource: mapHealthIncidentResource(raw.resource),
     lastSeenAt: String(raw.last_seen_at || ""),
     eventCount: finiteNumber(raw.event_count),
+    retryingDeliveries: positiveInteger(raw.retrying_deliveries) ? raw.retrying_deliveries : undefined,
+    failedDeliveries: positiveInteger(raw.failed_deliveries) ? raw.failed_deliveries : undefined,
     likelyCause: String(raw.likely_cause || ""),
     causeCode,
     causeParams: mapHealthIncidentCauseParams(causeCode, raw.cause_params),
@@ -213,9 +220,38 @@ function mapHealthIncidentGroup(raw: HealthIncidentGroupRaw): HealthIncidentGrou
   };
 }
 
+function positiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function mapImpactNode(raw: unknown): HealthImpactNode[] {
+  if (!raw || typeof raw !== "object" || !("id" in raw) || !positiveInteger(raw.id)) return [];
+  const tasks: unknown[] = "task_ids" in raw && Array.isArray(raw.task_ids) ? raw.task_ids : [];
+  const testedAt = "tested_at" in raw && typeof raw.tested_at === "string" && Number.isFinite(Date.parse(raw.tested_at))
+    ? raw.tested_at : undefined;
+  return [{
+    id: raw.id,
+    name: "name" in raw && typeof raw.name === "string" ? raw.name : "",
+    taskIds: [...new Set(tasks.filter(positiveInteger))],
+    testedAt,
+  }];
+}
+
+function mapImpact(raw: unknown): HealthImpact[] {
+  if (!raw || typeof raw !== "object" || !("code" in raw) || !("nodes" in raw) || !Array.isArray(raw.nodes)) return [];
+  const nodes = raw.nodes.flatMap(mapImpactNode);
+  if (!nodes.length) return [];
+  if (raw.code === "connection_failed") return [{ code: raw.code, nodes }];
+  if ((raw.code !== "key_disabled" && raw.code !== "key_expired") || !("key_id" in raw) || !positiveInteger(raw.key_id)) return [];
+  const keyName = "key_name" in raw && typeof raw.key_name === "string" ? raw.key_name : "";
+  return [{ code: raw.code, keyId: raw.key_id, keyName, nodes }];
+}
+
 export function mapHealthIncidentTimeline(raw: HealthIncidentTimelineRaw | null | undefined): HealthIncidentTimelineData {
   return {
     generatedAt: raw?.generated_at ?? "",
+    ...(Array.isArray(raw?.impacts) ? { impacts: raw.impacts.flatMap(mapImpact) } : {}),
+    ...(raw?.impacts_truncated === true ? { impactsTruncated: true as const } : {}),
     windowHours: finiteNumber(raw?.window_hours),
     summary: {
       total: finiteNumber(raw?.summary?.total),

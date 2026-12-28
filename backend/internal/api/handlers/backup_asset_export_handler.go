@@ -179,6 +179,7 @@ func (handler *BackupAssetExportHandler) Create(c *gin.Context) {
 // @Param        id path string true "导出任务 opaque ID"
 // @Param        items_limit query int false "逐项状态页大小（最大 200）"
 // @Param        items_cursor query string false "签名游标"
+// @Param        include_refs query bool false "返回本作业冻结的恢复点和条目标识"
 // @Success      200 {object} handlers.Response{data=assetexport.JobStatus}
 // @Failure      400 {object} handlers.Response
 // @Failure      401 {object} handlers.Response
@@ -189,7 +190,12 @@ func (handler *BackupAssetExportHandler) Create(c *gin.Context) {
 func (handler *BackupAssetExportHandler) Status(c *gin.Context) {
 	actor, ok := backupAssetExportActor(c)
 	jobID, idOK := backupAssetOpaqueParam(c, "id")
-	values, queryOK := backupAssetQuery(c, "items_limit", "items_cursor")
+	values, queryOK := backupAssetQuery(c, "items_limit", "items_cursor", "include_refs")
+	refs, present := values["include_refs"]
+	if present && (len(refs) != 1 || (refs[0] != "true" && refs[0] != "false")) {
+		respondBadRequest(c, "请求参数不合法")
+		return
+	}
 	limit, limitOK := backupAssetExportItemsLimit(values)
 	cursor, cursorOK := backupAssetExportItemsCursor(values)
 	if !ok || !idOK || !queryOK || !limitOK || !cursorOK || !emptyBackupAssetExportReadRequest(c.Request) {
@@ -202,6 +208,7 @@ func (handler *BackupAssetExportHandler) Status(c *gin.Context) {
 	}
 	status, err := handler.service.Status(c.Request.Context(), assetexport.StatusRequest{
 		Actor: actor, JobID: jobID, ItemsCursor: cursor, ItemsLimit: limit,
+		IncludeRefs: present && refs[0] == "true",
 	})
 	if err != nil {
 		respondBackupAssetExportError(c, err)

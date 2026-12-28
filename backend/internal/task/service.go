@@ -180,6 +180,11 @@ func TaskRevision(task model.Task) string {
 	return strconv.FormatInt(task.UpdatedAt.UnixNano(), 10)
 }
 
+// PolicyRevision uses the same canonical timestamp representation as TaskRevision.
+func PolicyRevision(policy model.Policy) string {
+	return strconv.FormatInt(policy.UpdatedAt.UnixNano(), 10)
+}
+
 // ParseTaskRevision parses only the canonical decimal representation emitted
 // by TaskRevision. This prevents alternate spellings from becoming aliases
 // for the same optimistic-concurrency token.
@@ -658,6 +663,17 @@ func (s *TaskApiService) TriggerTask(id uint) (uint, error) {
 	return s.runner.TriggerManual(id)
 }
 
+// TriggerTaskAtRevision uses the protected manual trigger with a revision fence.
+func (s *TaskApiService) TriggerTaskAtRevision(ctx context.Context, id uint, revision, policyRevision string) (uint, error) {
+	runner, ok := s.runner.(interface {
+		TriggerManualAtRevision(context.Context, uint, string, string) (uint, error)
+	})
+	if !ok {
+		return 0, fmt.Errorf("任务执行器不支持版本校验")
+	}
+	return runner.TriggerManualAtRevision(ctx, id, revision, policyRevision)
+}
+
 // TriggerManualBackup admits only the restricted single-task backup lane.
 func (s *TaskApiService) TriggerManualBackup(ctx context.Context, taskID, userID uint, role string) (uint, error) {
 	runner, ok := s.runner.(interface {
@@ -669,13 +685,30 @@ func (s *TaskApiService) TriggerManualBackup(ctx context.Context, taskID, userID
 	return runner.TriggerManualBackup(ctx, taskID, userID, role)
 }
 
+// TriggerLinkedManualBackup preserves the revision through reservation.
+func (s *TaskApiService) TriggerLinkedManualBackup(ctx context.Context, taskID, userID uint, role, revision string) (uint, error) {
+	runner, ok := s.runner.(interface {
+		TriggerLinkedManualBackup(context.Context, uint, uint, string, string) (uint, error)
+	})
+	if !ok {
+		return 0, fmt.Errorf("任务执行器不支持手动备份")
+	}
+	return runner.TriggerLinkedManualBackup(ctx, taskID, userID, role, revision)
+}
+
 // ---------------------------------------------------------------------------
 // BulkTrigger
 // ---------------------------------------------------------------------------
 
+// BatchTriggerRevision holds the revisions confirmed for one batch item.
+type BatchTriggerRevision struct {
+	ExpectedRevision       string
+	ExpectedPolicyRevision string
+}
+
 // BulkTriggerTasks triggers multiple tasks by their IDs. It looks up tasks
 // from the DB, reports not-found errors, and triggers each one sequentially.
-func (s *TaskApiService) BulkTriggerTasks(ctx context.Context, taskIDs []uint) []BulkTriggerResult {
+func (s *TaskApiService) BulkTriggerTasks(ctx context.Context, taskIDs []uint, revisions map[uint]BatchTriggerRevision) []BulkTriggerResult {
 	results := make([]BulkTriggerResult, 0, len(taskIDs))
 
 	// Batch query to avoid N+1.
@@ -697,7 +730,18 @@ func (s *TaskApiService) BulkTriggerTasks(ctx context.Context, taskIDs []uint) [
 			results = append(results, BulkTriggerResult{TaskID: tid, Error: "任务不存在"})
 			continue
 		}
-		runID, err := s.runner.TriggerManual(tid)
+		var runID uint
+		var err error
+		if revisions != nil {
+			revision, ok := revisions[tid]
+			if !ok || revision.ExpectedRevision == "" {
+				results = append(results, BulkTriggerResult{TaskID: tid, Error: "任务版本缺失"})
+				continue
+			}
+			runID, err = s.TriggerTaskAtRevision(ctx, tid, revision.ExpectedRevision, revision.ExpectedPolicyRevision)
+		} else {
+			runID, err = s.runner.TriggerManual(tid)
+		}
 		if err != nil {
 			results = append(results, BulkTriggerResult{TaskID: tid, Error: err.Error()})
 			continue

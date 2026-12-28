@@ -44,7 +44,7 @@ const FILTER_CONFIG = {
 export function useSSHKeysPageState() {
   const { t } = useTranslation();
   const { loading, globalSearch, setGlobalSearch } = useSharedContext();
-  const { nodes, refreshNodes } = useNodesContext();
+  const { nodes, refreshNodes, nodesLoading, nodesLoaded, nodesError } = useNodesContext();
   const {
     sshKeys,
     createSSHKey,
@@ -361,6 +361,11 @@ export function useSSHKeysPageState() {
       if (!canManageSSHKeys) return;
       const generation = sessionGenerationRef.current;
       if (keyId) {
+        const ok = await confirm({
+          title: t("sshRecovery.confirmEditTitle"),
+          description: t("sshRecovery.confirmEditDesc", { name: draft.name }),
+        });
+        if (!ok || !options.isCurrent() || !isCurrentSession(generation)) return;
         await updateSSHKey(keyId, draft, options);
       } else {
         await createSSHKey(draft, options.isCurrent);
@@ -370,7 +375,7 @@ export function useSSHKeysPageState() {
       setEditorOpen(false);
       setEditingKey(null);
     },
-    [canManageSSHKeys, createSSHKey, isCurrentSession, updateSSHKey, t],
+    [canManageSSHKeys, confirm, createSSHKey, isCurrentSession, updateSSHKey, t],
   );
 
   const handleDelete = useCallback(
@@ -412,6 +417,7 @@ export function useSSHKeysPageState() {
     // 数据
     sshKeys,
     nodes,
+    nodesInventoryReliable: nodesLoaded && !nodesLoading && !nodesError,
     loading,
     canManageSSHKeys,
     captureSessionGeneration,

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 
-	"xirang/backend/internal/logger"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/slo"
@@ -22,12 +21,13 @@ type SLOHandler struct {
 func NewSLOHandler(db *gorm.DB) *SLOHandler { return &SLOHandler{db: db} }
 
 type sloCreateRequest struct {
-	Name       string   `json:"name" binding:"required"`
-	MetricType string   `json:"metric_type" binding:"required"`
-	MatchTags  []string `json:"match_tags"`
-	Threshold  float64  `json:"threshold" binding:"required"`
-	WindowDays int      `json:"window_days"`
-	Enabled    bool     `json:"enabled"`
+	Name               string          `json:"name" binding:"required"`
+	MetricType         string          `json:"metric_type" binding:"required"`
+	MatchTags          []string        `json:"match_tags"`
+	Threshold          float64         `json:"threshold" binding:"required"`
+	WindowDays         int             `json:"window_days"`
+	Enabled            bool            `json:"enabled"`
+	EscalationPolicyID json.RawMessage `json:"escalation_policy_id"`
 }
 
 func (req *sloCreateRequest) validate() error {
@@ -49,6 +49,39 @@ func (req *sloCreateRequest) validate() error {
 		req.WindowDays = 28
 	}
 	return nil
+}
+
+// Validate and write in the same transaction so a concurrent SQLite delete cannot leave a stale binding.
+func (h *SLOHandler) saveWithPolicy(c *gin.Context, raw json.RawMessage, save func(*gorm.DB, *uint) error) bool {
+	var id *uint
+	if raw != nil && (json.Unmarshal(raw, &id) != nil || (id != nil && *id == 0)) {
+		respondBadRequest(c, "无效的升级策略 ID")
+		return false
+	}
+	errMissingPolicy := errors.New("升级策略不存在")
+	err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if id != nil {
+			var policy model.EscalationPolicy
+			if err := tx.Select("id").First(&policy, *id).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errMissingPolicy
+				}
+				return err
+			}
+		}
+		return save(tx, id)
+	})
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, errMissingPolicy):
+		respondBadRequest(c, err.Error())
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		respondNotFound(c, "SLO 定义不存在")
+	default:
+		respondInternalError(c, err)
+	}
+	return false
 }
 
 // List 列出所有 SLO 定义（alerts:read）。
@@ -101,8 +134,10 @@ func (h *SLOHandler) Create(c *gin.Context) {
 		Enabled:    req.Enabled,
 		CreatedBy:  uid,
 	}
-	if err := h.db.Create(&s).Error; err != nil {
-		respondInternalError(c, err)
+	if !h.saveWithPolicy(c, req.EscalationPolicyID, func(tx *gorm.DB, policyID *uint) error {
+		s.EscalationPolicyID = policyID
+		return tx.Create(&s).Error
+	}) {
 		return
 	}
 	respondCreated(c, s)
@@ -141,17 +176,20 @@ func (h *SLOHandler) Update(c *gin.Context) {
 		"window_days": req.WindowDays,
 		"enabled":     req.Enabled,
 	}
-	if err := h.db.Model(&model.SLODefinition{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-		respondInternalError(c, err)
-		return
-	}
 	var updated model.SLODefinition
-	if err := h.db.First(&updated, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			respondNotFound(c, "SLO 定义不存在")
-			return
+	if !h.saveWithPolicy(c, req.EscalationPolicyID, func(tx *gorm.DB, policyID *uint) error {
+		if req.EscalationPolicyID != nil {
+			updates["escalation_policy_id"] = policyID
 		}
-		respondInternalError(c, err)
+		result := tx.Model(&model.SLODefinition{}).Where("id = ?", id).Updates(updates)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return tx.First(&updated, id).Error
+	}) {
 		return
 	}
 	respondOK(c, updated)
@@ -219,11 +257,8 @@ func (h *SLOHandler) ComplianceSummary(c *gin.Context) {
 	for i := range defs {
 		result, err := slo.Compute(h.db, &defs[i], now)
 		if err != nil {
-			logger.Module("slo").Warn().
-				Uint("slo_id", defs[i].ID).
-				Err(err).
-				Msg("SLO compliance summary: compute failed, row skipped")
-			continue
+			respondInternalError(c, err)
+			return
 		}
 		switch result.Status {
 		case slo.StatusHealthy:

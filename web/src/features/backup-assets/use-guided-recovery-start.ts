@@ -154,6 +154,7 @@ export type GuidedStartError =
   | "unavailable"
   | "invalid_response"
   | "verification_incomplete"
+  | "preflight_unavailable"
   /** The recovery point was committed without the source proof guided restore requires; terminal for it. */
   | "source_proof_missing"
   | "guided_scan_failed"
@@ -168,6 +169,7 @@ export type GuidedStartState =
   /** `review`/`finish`: the confirmed summary while that confirmation is being verified and sent. */
   | { status: "running"; step: GuidedStartStep; review?: GuidedReview; finish?: GuidedFinish }
   | { status: "blocked"; reasons: GuidedBlockReason[] }
+  | { status: "planning_unknown" }
   /** Checked and waiting for the owner's explicit choice; `expired` once the check window has passed. */
   | { status: "review"; review: GuidedReview; expired: boolean }
   /** `retryInSeconds` (rate limited only): Start stays unavailable until it passes, then the state returns to idle. */
@@ -283,7 +285,7 @@ function errorState(error: unknown): Extract<GuidedStartState, { status: "error"
 }
 
 function isAmbiguous(error: unknown): boolean {
-  if (error instanceof ApiError) return error.status >= 500;
+  if (error instanceof ApiError) return error.status === 408 || error.status >= 500;
   return error instanceof TypeError || (error instanceof Error && error.name === "AbortError");
 }
 
@@ -468,7 +470,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
 
   /** Read-only up to the review: plans, preflights and previews; never authorizes or starts anything. */
   const check = useCallback(async (request: GuidedStartRequest) => {
-    if (runRef.current !== null) return;
+    if (runRef.current !== null || state.status === "planning_unknown" || state.status === "unknown" || state.status === "accepted") return;
     pendingRef.current = null;
     const run = openRun();
     if (run === null) return;
@@ -510,7 +512,14 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
             signal,
           };
           let delaySeconds = 0;
-          let created = await guided.createPlan(runToken, planInput);
+          let created;
+          try {
+            created = await guided.createPlan(runToken, planInput);
+          } catch (error) {
+            if (!isAmbiguous(error)) throw error;
+            if (live()) setState({ status: "planning_unknown" });
+            return;
+          }
           while (created.status === "scan_pending") {
             if (!live()) return;
             delaySeconds = Math.min(SCAN_POLL_MAX_SECONDS,
@@ -518,12 +527,17 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
             setState({ status: "running", step: "scanning" });
             await pause(delaySeconds * 1000, signal);
             if (!live()) return;
-            created = await guided.createPlan(runToken, planInput);
+            try {
+              created = await guided.createPlan(runToken, planInput);
+            } catch (error) {
+              if (!isAmbiguous(error)) throw error;
+              if (live()) setState({ status: "planning_unknown" });
+              return;
+            }
           }
           if (!live()) return;
           if (created.status !== "available") {
-            planCacheRef.current = null;
-            setState({ status: "error", error: "invalid_response" });
+            setState({ status: "planning_unknown" });
             return;
           }
           current = created.value;
@@ -543,6 +557,10 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
           }
           preflight = product.value;
         } catch (error) {
+          if (isAmbiguous(error)) {
+            if (live()) setState({ status: "error", error: "preflight_unavailable" });
+            return;
+          }
           // A missing source proof is a property of the recovery point: a fresh plan would only fail again.
           if (!reused || !(error instanceof ApiError) || (error.status !== 404 && error.status !== 409) ||
             (error.status === 409 && classifyConflict(error) === "source_proof_missing")) throw error;
@@ -554,12 +572,14 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       if (plan === null || preflight === null) throw new ApiError(409, "guided plan changed");
       const receivedAt = Date.now();
 
+      if (preflight.persisted && preflight.planRevision !== null) {
+        planCacheRef.current = { ...cache, plan: { ...plan, revision: preflight.planRevision } };
+      }
       const block = guidedPreflightBlock(preflight);
       if (block !== null) {
         setState({ status: "blocked", reasons: block });
         return;
       }
-      planCacheRef.current = { ...cache, plan: { ...plan, revision: preflight.planRevision! } };
 
       let preview: GuidedPreviewLoad = { status: request.launch === "unknown" ? "not_checked" : "skipped" };
       if (request.launch === "supported") {
@@ -594,7 +614,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     } finally {
       run.close();
     }
-  }, [openRun]);
+  }, [openRun, state.status]);
 
   /** Re-reads an unknown launch preview for the current review. Read-only. */
   const retryPreview = useCallback(async () => {

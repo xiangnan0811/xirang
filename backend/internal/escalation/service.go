@@ -147,13 +147,22 @@ func (s *Service) Update(ctx context.Context, id uint, in PolicyInput) (*model.E
 	return s.Get(ctx, id)
 }
 
-// Delete removes a policy. FK ON DELETE SET NULL clears references on task/policy/slo/node.
+// Delete clears SLO bindings atomically, including on SQLite where the column has no FK.
 func (s *Service) Delete(ctx context.Context, id uint) error {
-	p, err := s.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	return s.db.WithContext(ctx).Delete(p).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Delete(&model.EscalationPolicy{}, id)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		if tx.Name() == "sqlite" {
+			return tx.Model(&model.SLODefinition{}).Where("escalation_policy_id = ?", id).
+				UpdateColumn("escalation_policy_id", nil).Error
+		}
+		return nil
+	})
 }
 
 // ResolvePolicyForAlert returns the first non-nil escalation_policy_id along the

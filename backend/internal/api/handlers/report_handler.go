@@ -117,7 +117,12 @@ func (h *ReportHandler) ListConfigs(c *gin.Context) {
 		respondInternalError(c, err)
 		return
 	}
-	if ownedIDs, needFilter := h.operatorOwnedNodeIDs(c); needFilter {
+	ownedIDs, needFilter, err := h.operatorOwnedNodeIDs(c)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if needFilter {
 		configs = filterConfigsByOwnedNodes(configs, ownedIDs)
 	}
 	respondOK(c, configs)
@@ -318,10 +323,19 @@ func (h *ReportHandler) ListReports(c *gin.Context) {
 	}
 	var cfg model.ReportConfig
 	if err := h.db.First(&cfg, id).Error; err != nil {
-		respondNotFound(c, "报告配置不存在")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			respondNotFound(c, "报告配置不存在")
+		} else {
+			respondInternalError(c, err)
+		}
 		return
 	}
-	if !h.checkConfigOwnership(c, cfg) {
+	allowed, err := h.checkConfigOwnership(c, cfg)
+	if err != nil {
+		respondInternalError(c, err)
+		return
+	}
+	if !allowed {
 		respondForbidden(c, "无权访问该报告配置")
 		return
 	}
@@ -353,7 +367,11 @@ func (h *ReportHandler) GetReport(c *gin.Context) {
 	}
 	var report model.Report
 	if err := h.db.Preload("Config").First(&report, id).Error; err != nil {
-		respondNotFound(c, "报告不存在")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			respondNotFound(c, "报告不存在")
+		} else {
+			respondInternalError(c, err)
+		}
 		return
 	}
 	role := middleware.CurrentRole(c)
@@ -362,7 +380,12 @@ func (h *ReportHandler) GetReport(c *gin.Context) {
 			respondForbidden(c, "无权访问该报告")
 			return
 		}
-		if !h.checkConfigOwnership(c, *report.Config) {
+		allowed, err := h.checkConfigOwnership(c, *report.Config)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		if !allowed {
 			respondForbidden(c, "无权访问该报告")
 			return
 		}
@@ -372,38 +395,41 @@ func (h *ReportHandler) GetReport(c *gin.Context) {
 
 // operatorOwnedNodeIDs 返回 operator 拥有的节点 ID 集合。
 // admin/viewer 返回 nil, false（无需过滤）。
-func (h *ReportHandler) operatorOwnedNodeIDs(c *gin.Context) (map[uint]struct{}, bool) {
+func (h *ReportHandler) operatorOwnedNodeIDs(c *gin.Context) (map[uint]struct{}, bool, error) {
 	role := middleware.CurrentRole(c)
 	if role == "admin" || role == "viewer" {
-		return nil, false
+		return nil, false, nil
 	}
 	userID := middleware.CurrentUserID(c)
 	ids, err := middleware.OwnedNodeIDs(h.db, userID)
-	if err != nil || len(ids) == 0 {
-		return map[uint]struct{}{}, true
+	if err != nil {
+		return nil, true, err
 	}
 	set := make(map[uint]struct{}, len(ids))
 	for _, id := range ids {
 		set[id] = struct{}{}
 	}
-	return set, true
+	return set, true, nil
 }
 
 // checkConfigOwnership 检查 operator 是否有权访问某报告配置。
-func (h *ReportHandler) checkConfigOwnership(c *gin.Context, cfg model.ReportConfig) bool {
+func (h *ReportHandler) checkConfigOwnership(c *gin.Context, cfg model.ReportConfig) (bool, error) {
 	role := middleware.CurrentRole(c)
 	if role == "admin" || role == "viewer" {
-		return true
+		return true, nil
 	}
 	// operator 仅可访问 scope_type=node_ids 且与自身节点有交集的配置
 	if cfg.ScopeType != "node_ids" {
-		return false
+		return false, nil
 	}
-	ownedIDs, needFilter := h.operatorOwnedNodeIDs(c)
+	ownedIDs, needFilter, err := h.operatorOwnedNodeIDs(c)
+	if err != nil {
+		return false, err
+	}
 	if !needFilter {
-		return true
+		return true, nil
 	}
-	return configOverlapsOwnedNodes(cfg, ownedIDs)
+	return configOverlapsOwnedNodes(cfg, ownedIDs), nil
 }
 
 // filterConfigsByOwnedNodes 过滤出与 operator 节点有交集的报告配置。

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
+import { accessId } from "@/lib/access-links";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
@@ -76,8 +77,9 @@ function isCredentialNotFound(error: unknown): boolean {
   return error.status === 404 || error.httpStatus === 404;
 }
 
-function policyReferenceHref(id: number): string {
+function policyReferenceHref(id: number, task: number | null): string {
   const params = new URLSearchParams({ policyId: String(id) });
+  if (task) params.set("returnTask", String(task));
   return `/app/policies?${params.toString()}`;
 }
 
@@ -107,6 +109,8 @@ function CredentialReferencesSession({
 }) {
   const { t } = useTranslation();
   const credentialId = credential.id;
+  const [params] = useSearchParams();
+  const returnTask = accessId(params, "returnTask");
   const [navigation, setNavigation] = useState({ page: 1, nonce: 0 });
   const [result, setResult] = useState<ReferenceResult | null>(null);
   const [establishedTotal, setEstablishedTotal] = useState<number | null>(null);
@@ -232,7 +236,7 @@ function CredentialReferencesSession({
             {visible.items.map((item) => (
               <li key={item.id} className="min-w-0 py-2">
                 <Link
-                  to={policyReferenceHref(item.id)}
+                  to={policyReferenceHref(item.id, returnTask)}
                   aria-label={t("credentials.referencesPolicyLink", { name: item.name, id: item.id })}
                   className="block min-w-0 rounded-sm break-words text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >

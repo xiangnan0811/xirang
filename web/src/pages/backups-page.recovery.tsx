@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ArrowLeft, CircleCheck, CircleDashed, ClipboardList, FolderSearch, History, LayoutDashboard } from "lucide-react";
@@ -89,6 +89,7 @@ function GuidedJobRoute({ route, planId }: { route: BackupAssetsRouteState; plan
 
 function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
   const { t } = useTranslation();
+  const [wizardOpen, setWizardOpen] = useState(true);
   const navigate = useNavigate();
   const { token, role, userId, ensureStepUpProof, totpEnabled, authTransitioning } = useAuth();
   const routeToRecovery = useCallback((planId: string | null, jobId: string | null, replace: boolean) => {
@@ -151,14 +152,13 @@ function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
       <div className="min-h-[24rem]" aria-labelledby="backup-assets-recovery-title">
         <h2 id="backup-assets-recovery-title" className="sr-only">{t("backups.recoveryTitle")}</h2>
         {role === "admin" ? <StepUpPrerequisiteNotice className="mb-3" /> : null}
+        {!wizardOpen ? <Button type="button" onClick={() => setWizardOpen(true)}>{t("backupAssets.recovery.replan.viewRequest")}</Button> : null}
         <RecoveryPlanWizard
-          open
+          open={wizardOpen}
           recovery={recovery}
           authRole={role}
-          onOpenChange={(open) => {
-            if (open) return;
-            routeToRecovery(null, null, true);
-          }}
+          preserveOnClose
+          onOpenChange={setWizardOpen}
         />
       </div>
     );

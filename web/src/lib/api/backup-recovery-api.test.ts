@@ -30,6 +30,22 @@ const resultId = "9".repeat(32);
 const grantId = "a".repeat(32);
 const receiptId = "b".repeat(32);
 
+describe("controlled recovery job lookup", () => {
+  it("accepts only a job lookup bound to the requested plan", async () => {
+    const requester = vi.fn()
+      .mockResolvedValueOnce({ schema_version: 1, plan_id: planId, job_id: null })
+      .mockResolvedValueOnce({ schema_version: 1, plan_id: planId, job_id: jobId })
+      .mockResolvedValueOnce({ schema_version: 1, plan_id: repositoryId, job_id: jobId })
+      .mockResolvedValueOnce({ schema_version: 1, plan_id: planId, job_id: jobId, private_path: "/secret" });
+    const api = createBackupRecoveryApi(requester);
+    expect(await api.getControlledJob("token", planId)).toEqual({ status: "available", value: { planId, jobId: null } });
+    expect(await api.getControlledJob("token", planId)).toEqual({ status: "available", value: { planId, jobId } });
+    expect(await api.getControlledJob("token", planId)).toEqual({ status: "unavailable", reason: "invalid_product" });
+    expect(await api.getControlledJob("token", planId)).toEqual({ status: "unavailable", reason: "invalid_product" });
+    expect(requester).toHaveBeenCalledWith(`/recovery-plans/${planId}/controlled-job`, { token: "token", signal: undefined });
+  });
+});
+
 function rawPlan() {
   return {
     schema_version: 1,

@@ -1390,6 +1390,14 @@ describe("LogsPage exact run", () => {
     rememberAuthIdentity(originalIdentity.token, originalIdentity.role);
   });
 
+  it("identifies the run logs as historical and links to the same current task", async () => {
+    renderRunLogs();
+    expect(screen.getByText(i18n.t("tasks.executionGuidance.logs"))).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: i18n.t("tasks.executionGuidance.currentTask") }))
+      .toHaveAttribute("href", `/app/tasks?taskIds=${TASK_ID}`);
+    await waitFor(() => expect(getTaskRunMock).toHaveBeenCalled());
+  });
+
   it.each([
     { label: "missing task", search: "run=77" },
     { label: "empty run", search: "task=1001&run=" },

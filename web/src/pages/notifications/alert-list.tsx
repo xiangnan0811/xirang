@@ -1,5 +1,6 @@
 import type { MutableRefObject, Ref } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import { ChevronDown, ChevronUp, Loader2 } from "lucide-react";
 import { alertStatusMeta } from "@/pages/notifications-page.utils";
 import { Badge } from "@/components/ui/badge";
@@ -32,11 +33,15 @@ export type AlertListProps = {
   groupInfoMap?: Record<string, { count: number }>;
   retryingDeliveryKey: string | null;
   retryingAllAlertId: string | null;
+  unknownDeliveryIds?: ReadonlySet<string>;
+  hasUnknownDeliveries?: boolean;
   integrationNameMap: Map<string, string>;
   selectedAlertIds: string[];
   bulkResolving: boolean;
   canWriteAlerts: boolean;
   canTriggerTasks: boolean;
+  retryBusy?: boolean;
+  unknownRetryTaskIds?: ReadonlySet<number>;
   canRetryDelivery: boolean;
   canManageSilences: boolean;
   onSelectionChange: (alertId: string, selected: boolean) => void;
@@ -46,6 +51,7 @@ export type AlertListProps = {
   onResolve: (alert: AlertRecord) => void;
   onResolveNodeAlerts: (alert: AlertRecord) => void;
   onToggleDeliveries: (alertId: string) => void;
+  onRecheckDeliveries: (alertId: string) => void;
   onRetryDelivery: (alertId: string, deliveryId: string) => void;
   onRetryAllFailed: (alertId: string) => void;
   onSilence: (alert: AlertRecord) => void;
@@ -68,11 +74,15 @@ export function AlertList({
   groupInfoMap,
   retryingDeliveryKey,
   retryingAllAlertId,
+  unknownDeliveryIds,
+  hasUnknownDeliveries,
   integrationNameMap,
   selectedAlertIds,
   bulkResolving,
   canWriteAlerts,
   canTriggerTasks,
+  retryBusy = false,
+  unknownRetryTaskIds,
   canRetryDelivery,
   canManageSilences,
   onSelectionChange,
@@ -82,6 +92,7 @@ export function AlertList({
   onResolve,
   onResolveNodeAlerts,
   onToggleDeliveries,
+  onRecheckDeliveries,
   onRetryDelivery,
   onRetryAllFailed,
   onSilence,
@@ -114,6 +125,19 @@ export function AlertList({
       }
     },
   });
+
+  const taskGuidance = (alert: AlertRecord) => {
+    const taskId = alert.taskId;
+    if (!Number.isSafeInteger(taskId) || !taskId || taskId <= 0) return null;
+    return (
+      <div className="mt-1 space-y-1 text-xs text-muted-foreground">
+        <p>{t("tasks.executionGuidance.alertHistory")}</p>
+        <Link className="text-primary underline" to={`/app/tasks?taskIds=${taskId}`}>
+          {t("tasks.executionGuidance.alertTask")}
+        </Link>
+      </div>
+    );
+  };
 
   // --- 投递记录面板 ---
   const getDeliveryStatusMeta = (status: AlertDeliveryRecord["status"]) => {
@@ -148,15 +172,23 @@ export function AlertList({
         aria-busy={deliveryLoadingAlertId === alert.id}
         className="mt-3 rounded-md border border-border bg-muted/25 p-2"
       >
+        {hasUnknownDeliveries ? (
+          <div className="mb-2 space-y-1">
+            <p role="status" className="text-xs text-warning">{t("notifications.resendOutcomeUnknown")}</p>
+            <Button size="sm" variant="outline" disabled={deliveryLoadingAlertId === alert.id || retryingAllAlertId !== null || retryingDeliveryKey !== null} onClick={() => onRecheckDeliveries(alert.id)}>
+              {t("notifications.recheckDeliveries")}
+            </Button>
+          </div>
+        ) : null}
         {deliveryLoadingAlertId === alert.id ? (
           <p className="text-xs text-muted-foreground">{t("notifications.deliveryLoading")}</p>
         ) : (deliveryMap[alert.id] ?? []).length ? (
           <div className="space-y-2">
-            {canRetryDelivery && (deliveryMap[alert.id] ?? []).some((d) => d.status === "failed" || d.status === "retrying") ? (
+            {canRetryDelivery && (deliveryMap[alert.id] ?? []).some((d) => d.status === "failed" && !d.nextRetryAt && !unknownDeliveryIds?.has(d.id)) ? (
               <Button
                 size="sm"
                 variant="outline"
-                disabled={retryingAllAlertId === alert.id}
+                disabled={retryingAllAlertId !== null || retryingDeliveryKey !== null}
                 onClick={() => onRetryAllFailed(alert.id)}
               >
                 {retryingAllAlertId === alert.id && <Loader2 className="mr-1 size-4 animate-spin" aria-hidden="true" />}
@@ -165,7 +197,7 @@ export function AlertList({
             ) : null}
             {(deliveryMap[alert.id] ?? []).map((delivery) => {
               const statusMeta = getDeliveryStatusMeta(delivery.status);
-              const isRetryable = delivery.status === "failed" || delivery.status === "retrying";
+              const isRetryable = delivery.status === "failed" && !delivery.nextRetryAt && !unknownDeliveryIds?.has(delivery.id);
               return (
                 <div key={delivery.id} className="rounded border border-border bg-card px-2 py-1.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -178,16 +210,11 @@ export function AlertList({
                   </div>
                   <p className="mt-1 text-muted-foreground">{t("notifications.deliveryTime", { time: delivery.createdAt })}</p>
                   {delivery.attemptCount != null && (
-                    <p className="mt-0.5 text-muted-foreground">尝试 {delivery.attemptCount}/4</p>
+                    <p className="mt-0.5 text-muted-foreground">{t("notifications.deliveryAttempts", { count: delivery.attemptCount })}</p>
                   )}
                   {delivery.nextRetryAt && (
                     <p className="mt-0.5 text-muted-foreground">
-                      下次重试 {(() => {
-                        const diff = new Date(delivery.nextRetryAt).getTime() - Date.now();
-                        if (diff <= 0) return "即将开始";
-                        const mins = Math.round(diff / 60_000);
-                        return mins < 1 ? "< 1 分钟后" : `${mins} 分钟后`;
-                      })()}
+                      {t("notifications.deliveryNextRetry", { time: new Date(delivery.nextRetryAt).toLocaleString() })}
                     </p>
                   )}
                   {delivery.lastError ? (
@@ -195,12 +222,12 @@ export function AlertList({
                       {delivery.lastError.length > 120 ? delivery.lastError.slice(0, 120) + "…" : delivery.lastError}
                     </p>
                   ) : null}
-                  {canRetryDelivery && isRetryable ? (
+                  {canRetryDelivery && (isRetryable || delivery.status === "retrying" || (delivery.status === "failed" && !!delivery.nextRetryAt) || unknownDeliveryIds?.has(delivery.id)) ? (
                     <Button
                       className="mt-2"
                       size="sm"
                       variant="outline"
-                      disabled={retryingDeliveryKey === delivery.id}
+                      disabled={!isRetryable || retryingDeliveryKey !== null || retryingAllAlertId !== null}
                       onClick={() => onRetryDelivery(alert.id, delivery.id)}
                     >
                       {retryingDeliveryKey === delivery.id && <Loader2 className="mr-1 size-4 animate-spin" aria-hidden="true" />}
@@ -215,6 +242,11 @@ export function AlertList({
           <p className="text-xs text-muted-foreground">{t("notifications.noDeliveryRecords")}</p>
         )}
         {numericId !== null ? <AlertEscalationTimeline token={token} alertId={numericId} /> : null}
+        <p className="mt-2 text-xs text-muted-foreground">{t("tasks.executionGuidance.alertMeaning")}</p>
+        {taskGuidance(alert)}
+        {Number.isSafeInteger(alert.taskId) && alert.taskId && alert.taskId > 0 ? (
+          <p className="mt-2 text-xs text-muted-foreground">{t("tasks.executionGuidance.nextSteps")}</p>
+        ) : null}
         <NotificationConfigLinks alertId={alert.id} />
         <AlertEscalationPreview
           token={token}
@@ -242,7 +274,7 @@ export function AlertList({
             className="rounded-lg border border-border bg-card shadow-sm overflow-hidden relative group p-4 transition-colors hover:bg-muted/10"
           >
             <div className={`absolute top-0 left-0 w-1.5 h-full ${toneClass} opacity-60 group-hover:opacity-100 transition-opacity`} />
-            <div className="flex flex-wrap items-start justify-between gap-2 pl-2">
+            <div className="flex flex-col flex-wrap items-start justify-between gap-2 pl-2 sm:flex-row">
               <div className="flex-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   {canWriteAlerts ? (
@@ -272,6 +304,7 @@ export function AlertList({
                   ) : null}
                 </div>
                 <p className="mt-1.5 text-sm">{alert.message}</p>
+                {taskGuidance(alert)}
                 <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                   {alert.taskId ? (
                     <span>{t("notifications.taskLabel", { id: alert.taskId })}{alert.taskRunId ? ` ${t("notifications.taskRunLabel", { id: alert.taskRunId })}` : ""}</span>
@@ -288,6 +321,8 @@ export function AlertList({
                   deliveryOpen={deliveryOpenAlertId === alert.id}
                   canWriteAlerts={canWriteAlerts}
                   canTriggerTasks={canTriggerTasks}
+                  retryBusy={retryBusy}
+                  retryDisabled={Boolean(alert.taskId && unknownRetryTaskIds?.has(alert.taskId))}
                   canManageSilences={canManageSilences}
                   onRetry={onRetry}
                   onAck={onAck}
@@ -382,6 +417,7 @@ export function AlertList({
                       </Badge>
                     ) : null}
                   </div>
+                  {taskGuidance(alert)}
                 </td>
                 <td className="px-3 py-2.5 text-muted-foreground text-xs">{alert.policyName}</td>
                 <td className="px-3 py-2.5 text-muted-foreground text-xs">{alert.triggeredAt}</td>
@@ -394,6 +430,8 @@ export function AlertList({
                     deliveryOpen={deliveryOpenAlertId === alert.id}
                     canWriteAlerts={canWriteAlerts}
                     canTriggerTasks={canTriggerTasks}
+                    retryBusy={retryBusy}
+                  retryDisabled={Boolean(alert.taskId && unknownRetryTaskIds?.has(alert.taskId))}
                     canManageSilences={canManageSilences}
                     onRetry={onRetry}
                     onAck={onAck}
@@ -419,6 +457,7 @@ export function AlertList({
 
   return (
     <div ref={silenceFocusScopeRef} data-silence-focus-scope="">
+      <p className="mb-2 text-xs text-muted-foreground">{t("tasks.executionGuidance.alertMeaning")}</p>
       {/* 移动端始终卡片，桌面端按 viewMode 切换 */}
       <div className="md:hidden">
         {renderCardView(alerts)}

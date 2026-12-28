@@ -163,6 +163,27 @@ describe("overview api", () => {
     expect(result.items[0].targets[0]).toEqual({ nodeId: 0, nodeName: "node-bad", lastBackupAt: undefined });
   });
 
+  it("keeps only typed resource associations, delivery counts and safe task destinations", async () => {
+    const node = { id: 3, name: "alpha", task_ids: [8, 8, 9, -2, 1.5, true, "7", 2 ** 53], tested_at: "invalid" };
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({ code: 0, data: {
+      impacts_truncated: true,
+      groups: [{ id: "a", source_types: ["alert"], retrying_deliveries: 2, failed_deliveries: -1 }],
+      impacts: [
+        { code: "key_disabled", key_id: 6, key_name: "shared", nodes: [node, null, { id: 0 }] },
+        { code: "connection_failed", nodes: [{ id: 4, tested_at: "2026-09-12T00:00:00Z" }] },
+        { code: "key_expired", key_id: true, nodes: [node] }, { code: "future", nodes: [node] }, null,
+      ],
+    } })));
+    const data = await api.getHealthIncidentTimeline("token-1");
+    expect(data.impacts).toEqual([
+      { code: "key_disabled", keyId: 6, keyName: "shared", nodes: [{ id: 3, name: "alpha", taskIds: [8, 9] }] },
+      { code: "connection_failed", nodes: [{ id: 4, name: "", taskIds: [], testedAt: "2026-09-12T00:00:00Z" }] },
+    ]);
+    expect(data.groups[0]).toMatchObject({ retryingDeliveries: 2, failedDeliveries: undefined });
+    expect(data.impactsTruncated).toBe(true);
+    expect(data.truncated).toBeUndefined();
+  });
+
   it("getHealthIncidentTimeline 请求健康事件时间线并映射 camelCase 字段", async () => {
     fetchMock.mockResolvedValueOnce(
       createMockResponse(200, JSON.stringify({

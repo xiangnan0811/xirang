@@ -43,6 +43,7 @@ function toRfc3339(value: string | undefined): string | null {
 }
 
 function mapSSHKey(row: SSHKeyResponse): SSHKeyRecord {
+  const expiresAtMs = row.expires_at ? Date.parse(row.expires_at) : NaN;
   const publicKeyFingerprint = mapPublicKeyFingerprint(row.public_key_fingerprint);
   return {
     id: `key-${finiteNumber(row.id)}`,
@@ -54,6 +55,7 @@ function mapSSHKey(row: SSHKeyResponse): SSHKeyRecord {
     ...(publicKeyFingerprint ? { publicKeyFingerprint } : {}),
     disabled: Boolean(row.disabled),
     expiresAt: normalizeDateTimeLocal(row.expires_at),
+    ...(Number.isFinite(expiresAtMs) ? { expiresAtMs } : {}),
     allowedPurposes: preserveSSHPurposeScope(row.allowed_purposes),
     allowedNodeIds: String(row.allowed_node_ids ?? ""),
     allowedNodeTags: String(row.allowed_node_tags ?? ""),
@@ -294,11 +296,17 @@ export function createSSHKeysApi() {
     async testConnection(token: string, keyId: string, nodeIds: string[]): Promise<TestConnectionResult[]> {
       const numericKeyId = parseNumericId(keyId, "key");
       const numericNodeIds = nodeIds.map((id) => parseNumericId(id, "node"));
-      const rows = (await request<TestConnectionResultRaw[]>(`/ssh-keys/${numericKeyId}/test-connection`, {
+      const rows = await request<TestConnectionResultRaw[]>(`/ssh-keys/${numericKeyId}/test-connection`, {
         method: "POST",
         token,
         body: { node_ids: numericNodeIds },
-      })) ?? [];
+      });
+      const remaining = new Set(numericNodeIds);
+      if (!Array.isArray(rows) || rows.some((row) => !row ||
+        !remaining.delete(row.node_id) || typeof row.success !== "boolean" ||
+        (row.error != null && typeof row.error !== "string"))) {
+        throw new ApiError(500, i18n.t("sshRecovery.invalidResults"));
+      }
       return rows.map((r) => ({
         nodeId: `node-${finiteNumber(r.node_id)}`,
         name: String(r.name ?? ""),

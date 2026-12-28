@@ -9,13 +9,14 @@ import { runAxe } from "@/test/a11y-helpers";
 import type {
   AssetRef,
   BackupArchiveIndex,
+  BackupArchiveMemberCreateResult,
   BackupArchiveMemberStatus,
   BackupExportDownloadTicket,
 } from "@/types/domain";
 
 import { renderBackupSurface as render } from "./__tests__/test-utils";
 import { ArchiveMemberPanel } from "./archive-member-panel";
-import type { BackupArchiveApi } from "./use-backup-archive";
+import type { BackupArchiveApi, BackupArchiveReceipt } from "./use-backup-archive";
 
 const ref: AssetRef = { recoveryPointId: "a".repeat(32), entryId: "b".repeat(64) };
 const parentId = "c".repeat(32);
@@ -284,7 +285,7 @@ describe("ArchiveMemberPanel", () => {
   it("clears the selected member after a failed create is reloaded", async () => {
     const user = userEvent.setup();
     const api = archiveApi();
-    vi.mocked(api.create).mockRejectedValue(new Error("archive member request unavailable"));
+    vi.mocked(api.create).mockRejectedValue(new ApiError(400, "archive member request unavailable"));
     render(
       <ArchiveMemberPanel
         refValue={ref}
@@ -389,7 +390,7 @@ describe("ArchiveMemberPanel", () => {
     expect(api.issueTicket).not.toHaveBeenCalled();
   });
 
-  it("keeps cancellation available while member creation is pending", async () => {
+  it("offers cancellation only after the request ID is received", async () => {
     const user = userEvent.setup();
     const api = archiveApi();
     let resolveCreate: (value: Awaited<ReturnType<BackupArchiveApi["create"]>>) => void = () => {
@@ -419,7 +420,8 @@ describe("ArchiveMemberPanel", () => {
     await user.click(await screen.findByRole("button", { name: /summary\.txt/ }));
     await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
 
-    expect(screen.getByRole("button", { name: /取消|Cancel/ })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /取消|Cancel/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/请求 ID|request ID/i)).toBeInTheDocument();
 
     resolveCreate({ schemaVersion: 1, requestId, state: "queued" });
     expect(await screen.findByRole("button", { name: /取消|Cancel/ })).toBeEnabled();
@@ -592,7 +594,7 @@ describe("ArchiveMemberPanel", () => {
     expect(api.cancel).not.toHaveBeenCalled();
   });
 
-  it("registers a dialog dismissal handler that reconciles a late accepted member create", async () => {
+  it("dismisses without canceling a late accepted member create", async () => {
     const user = userEvent.setup();
     const api = archiveApi();
     let resolveCreate: (value: Awaited<ReturnType<BackupArchiveApi["create"]>>) => void = () => {
@@ -633,13 +635,79 @@ describe("ArchiveMemberPanel", () => {
     await act(async () => {
       dismiss();
     });
-    expect(createSignal?.aborted).toBe(true);
+    expect(createSignal?.aborted).toBe(false);
 
     await act(async () => {
       resolveCreate({ schemaVersion: 1, requestId, state: "queued" });
     });
-    await waitFor(() => expect(api.cancel).toHaveBeenCalledTimes(1));
-    expect(api.cancel).toHaveBeenCalledWith("token", ref, indexRevision, requestId, expect.any(AbortSignal));
+    expect(api.cancel).not.toHaveBeenCalled();
+    expect(api.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("reopens a pending request and reads its eventual receipt", async () => {
+    const user = userEvent.setup();
+    const api = archiveApi();
+    const receiptRef: { current: BackupArchiveReceipt | null } = { current: null };
+    let resolveCreate!: (value: BackupArchiveMemberCreateResult) => void;
+    vi.mocked(api.create).mockReturnValue(new Promise((resolve) => { resolveCreate = resolve; }));
+    const props = {
+      refValue: ref,
+      runtime: { token: "token", role: "operator" as const, ensureStepUpProof: vi.fn() },
+      contentAvailable: true,
+      downloadAllowed: true,
+      onPrepareDownload: vi.fn(),
+      api,
+      receiptRef,
+    };
+    const first = render(<ArchiveMemberPanel {...props} />);
+    await user.click(await screen.findByRole("button", { name: /summary\.txt/ }));
+    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
+    first.unmount();
+    render(<ArchiveMemberPanel {...props} />);
+    expect(await screen.findByText(/请求 ID|request ID/i)).toBeInTheDocument();
+    await act(async () => { resolveCreate({ schemaVersion: 1, requestId, state: "queued" }); });
+    await waitFor(() => expect(api.status).toHaveBeenCalledWith("token", ref, indexRevision, requestId, expect.any(AbortSignal)));
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.cancel).not.toHaveBeenCalled();
+  });
+
+  it("shows an unknown create outcome with the original member and no replay action", async () => {
+    const user = userEvent.setup();
+    const api = archiveApi();
+    vi.mocked(api.create).mockRejectedValue(new TypeError("connection lost"));
+    render(
+      <ArchiveMemberPanel
+        refValue={ref}
+        runtime={{ token: "token", role: "operator", ensureStepUpProof: vi.fn() }}
+        contentAvailable downloadAllowed online onPrepareDownload={vi.fn()} api={api}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /summary\.txt/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/结果未知|result is unknown/i);
+    expect(screen.getByText(/summary\.txt/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /重新加载|Reload|查询请求状态|Check request status/ })).not.toBeInTheDocument();
+    expect(api.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks the original request after an unknown cancellation", async () => {
+    const user = userEvent.setup();
+    const api = archiveApi();
+    vi.mocked(api.status).mockResolvedValue({ ...readyStatus(), state: "queued", terminal: false });
+    vi.mocked(api.cancel).mockRejectedValue(new TypeError("connection lost"));
+    render(
+      <ArchiveMemberPanel
+        refValue={ref}
+        runtime={{ token: "token", role: "operator", ensureStepUpProof: vi.fn() }}
+        contentAvailable downloadAllowed online onPrepareDownload={vi.fn()} api={api}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: /summary\.txt/ }));
+    await user.click(await screen.findByRole("button", { name: /取消|Cancel/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/取消结果未知|cancellation result is unknown/i);
+    expect(screen.queryByRole("button", { name: /取消|Cancel/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /查询请求状态|Check request status/ }));
+    await waitFor(() => expect(api.status).toHaveBeenLastCalledWith("token", ref, indexRevision, requestId, expect.any(AbortSignal)));
+    expect(api.cancel).toHaveBeenCalledTimes(1);
   });
 
   it("opens a ready member ticket when no handoff callback is supplied", async () => {

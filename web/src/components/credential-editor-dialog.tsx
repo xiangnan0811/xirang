@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Shield } from "lucide-react";
 import { toast } from "@/components/ui/toast-sonner";
@@ -6,6 +6,7 @@ import { FormDialog, type DialogCloseAutoFocus } from "@/components/ui/form-dial
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { useAuth } from "@/context/auth-context.hooks";
+import { ApiError, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import {
   createCredentialsApi,
   type AppCredential,
@@ -14,6 +15,9 @@ import {
   type ProfileSchema,
 } from "@/lib/api/credentials";
 import { getErrorMessage } from "@/lib/utils";
+import { useConfirm } from "@/hooks/use-confirm";
+import { InlineAlert } from "@/components/ui/inline-alert";
+import { Button } from "@/components/ui/button";
 
 type CredentialEditorDialogProps = {
   open: boolean;
@@ -35,12 +39,25 @@ function CredentialEditorSession({
   onCloseAutoFocus,
 }: CredentialEditorDialogProps) {
   const { t } = useTranslation();
-  const { token } = useAuth();
+  const { token, role, authTransitioning } = useAuth();
+  const mountedRef = useRef(false);
+  const savingRef = useRef(false);
+  const unknownRef = useRef(false);
+  const recoveryReadRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; recoveryReadRef.current?.abort(); };
+  }, []);
 
   const [profiles, setProfiles] = useState<ProfileSchema[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(open && Boolean(token));
   const [selectedProfileId, setSelectedProfileId] = useState(editingCredential?.type ?? "");
   const [saving, setSaving] = useState(false);
+  const [profileError, setProfileError] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [unknown, setUnknown] = useState<{ id?: number; name: string; status: "idle" | "loading" | "error" | "ready"; matches: AppCredential[] } | null>(null);
+  const { confirm, dialog } = useConfirm();
 
   const [name, setName] = useState(editingCredential?.name ?? "");
   const [description, setDescription] = useState(editingCredential?.description ?? "");
@@ -53,12 +70,14 @@ function CredentialEditorSession({
   // Fetch profiles when dialog opens
   useEffect(() => {
     if (!open || !token) return;
-    createCredentialsApi()
-      .listProfiles(token)
-      .then((data) => setProfiles(data))
-      .catch((err) => toast.error(getErrorMessage(err)))
-      .finally(() => setLoadingProfiles(false));
-  }, [open, token]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    createCredentialsApi().listProfiles(token, signal)
+      .then((data) => { if (!signal.aborted) setProfiles(data); })
+      .catch(() => { if (!signal.aborted) setProfileError(true); })
+      .finally(() => { if (!signal.aborted) setLoadingProfiles(false); });
+    return () => controller.abort();
+  }, [open, token, reload]);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.credentialType === selectedProfileId) ?? null,
@@ -83,7 +102,7 @@ function CredentialEditorSession({
   };
 
   const handleSubmit = async () => {
-    if (!token) return;
+    if (!token || role !== "admin" || authTransitioning || isAuthTransitionActive() || savingRef.current || unknownRef.current) return;
     if (!name.trim()) {
       toast.error(t("credentials.validation.nameRequired"));
       return;
@@ -117,6 +136,23 @@ function CredentialEditorSession({
       return;
     }
 
+    const generation = getAuthSessionGeneration();
+    const current = () => mountedRef.current && generation === getAuthSessionGeneration() && !isAuthTransitionActive();
+    savingRef.current = true;
+    if (editingCredential && (fieldValues.password?.trim() || ["host", "port", "user", "container_name"].some(
+      (field) => (fieldValues[field]?.trim() ?? "") !== (editingCredential.config[field] ?? ""),
+    ))) {
+      const accepted = await confirm({
+        title: t("accessRecovery.confirmCredential", { name: editingCredential.name }),
+        description: t("accessRecovery.impact", {
+          policies: editingCredential.referenceCount,
+          sources: editingCredential.composedReferenceCount ?? t("common.unknown"),
+        }),
+        confirmText: t("common.save"),
+      });
+      if (!accepted || !current()) { savingRef.current = false; return; }
+    }
+    setSaveError(null);
     setSaving(true);
     try {
       const api = createCredentialsApi();
@@ -135,18 +171,44 @@ function CredentialEditorSession({
 
       if (isEditing && editingCredential) {
         await api.update(token, editingCredential.id, input);
-        toast.success(t("credentials.updated"));
       } else {
         await api.create(token, input);
-        toast.success(t("credentials.created"));
       }
-
+      if (!current()) return;
+      toast.success(t(isEditing ? "credentials.updated" : "credentials.created"));
       onSaved();
       onOpenChange(false);
     } catch (error) {
-      toast.error(getErrorMessage(error));
+      if (!current()) return;
+      const status = error instanceof ApiError ? error.httpStatus ?? error.status : undefined;
+      if (typeof status !== "number" || status < 400 || status >= 500 || status === 408) {
+        unknownRef.current = true;
+        setUnknown({ id: editingCredential?.id, name: name.trim(), status: "idle", matches: [] });
+      } else {
+        setSaveError(getErrorMessage(error));
+      }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (current()) setSaving(false);
+    }
+  };
+
+  const checkUnknown = async () => {
+    const target = unknown;
+    if (!target || target.status === "loading" || !token || role !== "admin" || authTransitioning || isAuthTransitionActive()) return;
+    const generation = getAuthSessionGeneration();
+    const controller = new AbortController();
+    recoveryReadRef.current = controller;
+    const current = () => mountedRef.current && !controller.signal.aborted && generation === getAuthSessionGeneration() && !isAuthTransitionActive();
+    setUnknown({ ...target, status: "loading", matches: [] });
+    try {
+      const rows = await createCredentialsApi().list(token, controller.signal, { strict: true });
+      if (!current()) return;
+      setUnknown({ ...target, status: "ready", matches: rows.filter((item) => target.id ? item.id === target.id : item.name === target.name) });
+    } catch {
+      if (current()) setUnknown({ ...target, status: "error", matches: [] });
+    } finally {
+      if (recoveryReadRef.current === controller) recoveryReadRef.current = null;
     }
   };
 
@@ -213,7 +275,10 @@ function CredentialEditorSession({
   return (
     <FormDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(next) => {
+        if (!next) recoveryReadRef.current?.abort();
+        onOpenChange(next);
+      }}
       onCloseAutoFocus={onCloseAutoFocus}
       size="sm"
       icon={<Shield className="size-5 text-primary" />}
@@ -223,10 +288,36 @@ function CredentialEditorSession({
       description={
         isEditing ? t("credentials.editDesc") : t("credentials.createDesc")
       }
-      saving={saving}
+      saving={saving || Boolean(dialog)}
+      lockWhileSaving
+      submitDisabled={loadingProfiles || !selectedProfile || Boolean(unknown)}
       onSubmit={handleSubmit}
       submitLabel={isEditing ? t("common.save") : t("common.create")}
     >
+      {dialog}
+      {saveError && <InlineAlert tone="critical">{saveError}</InlineAlert>}
+      {unknown && <InlineAlert tone="warning" title={t("accessRecovery.writeUnknown")}>
+        <p>{t("accessRecovery.credentialReadHint")}</p>
+        <p>{t("accessRecovery.discardUnknown")}</p>
+        <Button type="button" variant="outline" size="sm" disabled={unknown.status === "loading"} onClick={() => void checkUnknown()}>{t("accessRecovery.checkCredentials")}</Button>
+        {unknown.status === "loading" && <p role="status">{t("common.loading")}</p>}
+        {unknown.status === "error" && <p role="alert">{t("accessRecovery.readFailed")}</p>}
+        {unknown.status === "ready" && <div>
+          {!unknown.matches.length && <p>{t("accessRecovery.noCredentialMatch")}</p>}
+          {unknown.matches.map((item) => <p key={item.id}>#{item.id} · {item.name} · {item.type} · {item.description || "—"}</p>)}
+          <Button type="button" variant="outline" size="sm" onClick={() => { unknownRef.current = false; setUnknown(null); }}>{t("accessRecovery.resumeEditing")}</Button>
+        </div>}
+      </InlineAlert>}
+      {loadingProfiles ? <p role="status">{t("common.loading")}</p> : profileError || !profiles.length || (isEditing && !selectedProfile) ? (
+        <InlineAlert tone="warning" title={t(profileError ? "accessRecovery.profilesError" : "accessRecovery.noProfile")}>
+          <Button type="button" variant="outline" size="sm" onClick={() => {
+            setProfileError(false);
+            setLoadingProfiles(true);
+            setReload((value) => value + 1);
+          }}>{t("common.retry")}</Button>
+        </InlineAlert>
+      ) : null}
+      <fieldset disabled={saving} className="min-w-0 space-y-3">
       {/* Name */}
       <div>
         <label
@@ -313,6 +404,7 @@ function CredentialEditorSession({
           ? renderPasswordField(field)
           : renderField(field),
       )}
+      </fieldset>
     </FormDialog>
   );
 }

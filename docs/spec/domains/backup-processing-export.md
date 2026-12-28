@@ -132,6 +132,12 @@ Worker、沙箱或匹配运行证据不可用时，Catalog、metadata Search、w
 
 ## Export 与归档成员交付
 
+全部保留版本搜索与保存搜索都可携带已接受的 `exportJobId`，刷新按原作业重新鉴权读取。导出或提取成员期间关闭面板，在同一登录和原选择中重新打开时继续等待或读取已收到的作业回执；已接受的导出回执在同一页面会话中保留，重复关闭及重新打开均重新读取原作业。用户可在已知作业中明确选择新建导出，再确认创建；不会自动重发创建。回执、待定请求与选择仅保存在当前页面内存中，不能跨登录会话复用。
+
+`GET /asset-exports/{id}` 在原作业所有者校验下接受单个 `include_refs=true|false`。仅显式请求 `true` 时，逐项 `ref` 返回作业冻结的 `recovery_point_id` 和 `entry_id`。创建、取消及默认查询保持原格式。旧服务拒绝扩展参数时可原作业、原游标重读一次，缺失来源时只显示导出项标识并说明限制。文件名仅从当前有权查看且两个标识都匹配的选择项取得，禁止按序号推断，禁止添加路径、凭据、原始错误或 Provider 定位信息。部分结果须标明归档不完整、具体跳过和失败项、闭合原因及处理建议，翻页不得跨作业或会话合并。
+
+导出及归档成员创建结果不明时不重发创建。新导出请求结果不明时，即使通过历史记录或重新加载读取到先前作业，也不能将该先前作业当作新请求的结果或解除不明状态；同一页面内按原选择重新打开仍须保留该状态。关闭面板或离开页面不代表取消作业，只有用户明确取消已知作业才请求取消。下载沿用[内容交付](backup-content-delivery.md)的浏览器交付边界。
+
 Export 管理自己的持久任务、attempt/fence、加密产物、quota 和交付账本，不混入 backup_asset content grant 的资源 tuple。签发必须冻结 exact ready artifact、recorded KEK/job DEK envelope、attempt fence digest、session/cookie/action/path/subject；坏 metadata/伪造 fence 在账本副作用前拒绝。归档成员冻结 exact Derived tuple，独立 ledger 且 Range none，不能夹带 Export tuple，反之亦然。
 
 创建 Export 和签发下载票据分别要求 `asset.export_create` 和 `asset.export_download` proof，均须绑定当前请求的有效主登录会话并检查该会话未撤销；下载票据使用同一会话绑定。归档成员的 `asset.download` 合同不变。

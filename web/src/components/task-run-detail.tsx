@@ -67,6 +67,7 @@ type Props = {
   run: TaskRunRecord;
   token: string;
   onBack: () => void;
+  onOpenCurrentTask?: () => void;
 };
 
 export function TaskRunDetail(props: Props) {
@@ -127,7 +128,7 @@ function RunDiagnostic({ diagnostic }: { diagnostic: TaskRunDiagnostic }) {
   );
 }
 
-function TaskRunDetailContent({ run, token, onBack }: Props) {
+function TaskRunDetailContent({ run, token, onBack, onOpenCurrentTask }: Props) {
   const { t } = useTranslation();
   const inRouter = useInRouterContext();
   // Null until the server returned this exact run; the list row carries no backup or drill evidence.
@@ -242,6 +243,16 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
           <BackupAssetsTaskContextLink taskId={run.taskId} recoveryPointId={pointId} className="ml-auto" />
         ) : null}
       </div>
+
+      <p className="text-xs text-muted-foreground">{t('tasks.executionGuidance.detail')}</p>
+      {failed ? <p className="text-sm text-muted-foreground">{t('tasks.executionGuidance.nextSteps')}</p> : null}
+      {Number.isSafeInteger(run.taskId) && run.taskId > 0 ? (
+        inRouter ? (
+          <Link className="text-sm text-primary underline" to={`/app/tasks?taskIds=${run.taskId}`} onClick={onOpenCurrentTask}>{t('tasks.executionGuidance.currentTask')}</Link>
+        ) : (
+          <a className="text-sm text-primary underline" href={`/app/tasks?taskIds=${run.taskId}`}>{t('tasks.executionGuidance.currentTask')}</a>
+        )
+      ) : null}
 
       {succeededBackup ? (
         <div className="space-y-1">
@@ -415,6 +426,7 @@ function TaskRunDetailContent({ run, token, onBack }: Props) {
             )}
           </Button>
         </div>
+        <p className="mb-2 text-xs text-muted-foreground">{t('tasks.executionGuidance.logs')}</p>
         {logsLoading ? (
           <LoadingState title={t('taskRunDetail.loadingLogs')} description={t('taskRunDetail.loadingLogsDesc')} rows={3} />
         ) : logsError ? (

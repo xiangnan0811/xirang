@@ -349,7 +349,7 @@ export function updateBackupAssetsRoute(
       recoveryPointId: undefined,
       parentEntryId: undefined,
       entryId: undefined,
-      exportJobId: undefined,
+      exportJobId: source.scope === "all_retained" || hasOwn(patch, "exportJobId") ? state.exportJobId : undefined,
     };
   }
 
@@ -554,7 +554,6 @@ function isValidState(state: BackupAssetsRouteState): boolean {
       state.recoveryPointId !== undefined ||
       state.parentEntryId !== undefined ||
       state.entryId !== undefined ||
-      state.exportJobId !== undefined ||
       state.scope !== "current" ||
       state.types.length > 0 ||
       state.tagId !== undefined ||

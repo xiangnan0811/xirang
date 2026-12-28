@@ -25,6 +25,7 @@ import { buildTrafficChartMetrics, computeTrafficAxisMax } from "@/pages/overvie
 import { OverviewRecentTasks } from "@/pages/overview-page.recent-tasks";
 import { sortRecentTasks } from "@/pages/overview-page.recent-tasks.utils";
 import { OverviewHealthIncidents } from "@/pages/overview-page.incidents";
+import { OverviewImpacts } from "@/pages/overview-page.impacts";
 import { normalizeIncidentTimeline } from "@/pages/overview-page.incidents.utils";
 
 const RECENT_TASKS_LIMIT = 8;
@@ -164,8 +165,7 @@ export function OverviewPage() {
   );
 
   const scopeLabel = role === "operator" ? t("overview.scopeMyNodes") : t("overview.scopeAllNodes");
-  const incidentCount = incidentTimeline?.groups.length ?? 0;
-  const showIncidentPanel = Boolean(incidentError) || incidentCount > 0 || incidentTimeline?.truncated === true;
+  const showIncidentPanel = !auth.transitioning && (Boolean(incidentError) || Boolean(incidentTimeline?.groups.length) || incidentTimeline?.truncated === true);
 
   return (
     <Stagger className="space-y-5">
@@ -185,6 +185,16 @@ export function OverviewPage() {
           onRetry={posture.retry}
         />
       </Reveal>
+
+      {!auth.transitioning && (
+        <OverviewImpacts
+          key={getAuthSessionGeneration()}
+          adminToken={role === "admin" ? token : null}
+          timeline={incidentTimeline}
+          loading={incidentLoading}
+          onRefresh={() => setIncidentReloadKey((current) => current + 1)}
+        />
+      )}
 
       <Reveal>
         <OverviewTrafficChart

@@ -198,6 +198,7 @@ function TaskRunHistoryContent({
   return (
     <div ref={listRef} tabIndex={-1} className="space-y-3">
       {loading ? <LoadingState title={t('taskRunHistory.loadingTitle')} description={t('taskRunHistory.loadingDesc')} rows={3} /> : null}
+      <p className="text-xs text-muted-foreground">{t('tasks.executionGuidance.history')}</p>
       <p className="text-xs text-muted-foreground">{t('taskRunHistory.localTime')}</p>
       <div className="divide-y divide-border overflow-hidden rounded-lg border border-border">
         {runs.map((run) => {

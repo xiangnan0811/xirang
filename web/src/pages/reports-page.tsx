@@ -19,14 +19,14 @@ import {
   Zap,
 } from "lucide-react";
 import { useAuth } from "@/context/auth-context.hooks";
+import { useReadScope } from "@/hooks/use-read-scope";
 import { SLOPanel } from "./reports-page.slo";
-import { formatDateOnly } from "@/lib/api/core";
+import { formatDateOnly, formatTime } from "@/lib/api/core";
 import {
   createReportsApi,
   type Report,
   type ReportConfig,
 } from "@/lib/api/reports-api";
-import { getErrorMessage } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -41,7 +41,7 @@ import { PageHero } from "@/components/ui/page-hero";
 import { toast } from "@/components/ui/toast-sonner";
 import {
   dialogOpenerFromTarget,
-  restoreConnectedDialogOpener,
+  restoreDialogOpenerOrFallback,
 } from "@/components/ui/dialog-opener";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { useConfirm } from "@/hooks/use-confirm";
@@ -52,6 +52,7 @@ const ReportConfigDialog = React.lazy(() =>
 const reportsApi = createReportsApi();
 const REPORT_TABS = ["sla", "slo"] as const;
 type ReportTab = (typeof REPORT_TABS)[number];
+type GenerationState = "confirming" | "pending" | "unknown";
 
 function formatDate(iso: string) {
   return formatDateOnly(iso);
@@ -155,6 +156,9 @@ function ReportRow({ report }: { report: Report }) {
         <span className="flex-1 text-sm">
           {formatDate(report.periodStart)} — {formatDate(report.periodEnd)}
         </span>
+        <span className="text-xs tabular-nums text-muted-foreground">
+          {t("reports.generatedAt", { date: formatTime(report.generatedAt) })}
+        </span>
         <SuccessRateBadge rate={report.successRate} />
         <span className="ml-3 text-xs tabular-nums text-muted-foreground">
           {t("reports.successRuns", {
@@ -233,49 +237,45 @@ function ConfigCard({
   onEdit,
   onDelete,
   onGenerate,
+  generationState,
+  generationVersion,
+  onAllowGeneration,
 }: {
   cfg: ReportConfig;
   isAdmin: boolean;
   token: string;
   onEdit: (cfg: ReportConfig, opener?: EventTarget | null) => void;
   onDelete: (id: number) => void;
-  onGenerate: (id: number) => void;
+  onGenerate: (cfg: ReportConfig) => void;
+  generationState?: GenerationState;
+  generationVersion: number;
+  onAllowGeneration: (id: number) => void;
 }) {
   const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(generationVersion > 0);
+  const [revision, setRevision] = useState(0);
   const [reports, setReports] = useState<Report[] | null>(null);
-  const [loadingReports, setLoadingReports] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const [generating, setGenerating] = useState(false);
-
-  const loadReports = useCallback(async () => {
-    setLoadingReports(true);
-    try {
-      const data = await reportsApi.listReports(token, cfg.id);
-      setReports(data);
-    } catch (err) {
-      toast.error(t("reports.loadFailed") + ": " + getErrorMessage(err));
-      setReports([]);
-    } finally {
-      setLoadingReports(false);
-    }
-  }, [token, cfg.id, t]);
-
-  const handleExpand = () => {
-    if (!expanded && reports === null) {
-      void loadReports();
-    }
-    setExpanded((v) => !v);
+  const [reportsError, setReportsError] = useState(false);
+  const loadReports = () => {
+    setReports(null);
+    setReportsError(false);
+    setRevision(value => value + 1);
   };
-
-  const handleGenerate = async () => {
-    setGenerating(true);
-    try {
-      await onGenerate(cfg.id);
-      setExpanded(true);
-      void loadReports();
-    } finally {
-      setGenerating(false);
+  useEffect(() => {
+    if (!expanded) return;
+    let active = true;
+    void reportsApi.listReports(token, cfg.id).then(
+      data => { if (active) setReports(data); },
+      () => { if (active) setReportsError(true); },
+    );
+    return () => { active = false; };
+  }, [token, cfg.id, expanded, revision]);
+  const handleExpand = () => {
+    if (expanded) {
+      setReports(null);
+      setReportsError(false);
     }
+    setExpanded(!expanded);
   };
 
   const scopeLabel =
@@ -309,10 +309,10 @@ function ConfigCard({
                 className="size-8 text-muted-foreground hover:text-foreground"
                 title={t("reports.generateNow")}
                 aria-label={t("reports.generateNow")}
-                disabled={generating}
-                onClick={() => void handleGenerate()}
+                disabled={generationState !== undefined}
+                onClick={() => onGenerate(cfg)}
               >
-                {generating ? (
+                {generationState === "pending" ? (
                   <RefreshCw className="size-4 animate-spin" aria-hidden="true" />
                 ) : (
                   <Zap className="size-4" aria-hidden="true" />
@@ -344,6 +344,13 @@ function ConfigCard({
       </CardHeader>
 
       <CardContent className="pt-0">
+        {generationState === "unknown" && <p role="alert" className="mb-2 text-sm">{t("reports.generationUnknown")}</p>}
+        {generationState === "unknown" && reports && expanded && (
+          <div className="mb-2 text-sm">
+            <p>{t("reports.generationReview")}</p>
+            <Button variant="outline" size="sm" onClick={() => onAllowGeneration(cfg.id)}>{t("reports.generationAllowRetry")}</Button>
+          </div>
+        )}
         <button
           type="button"
           className="flex items-center gap-1.5 text-xs text-primary hover:underline"
@@ -357,18 +364,24 @@ function ConfigCard({
           )}
           {t("reports.historyReports")}
         </button>
+        {expanded && reports && <Button variant="outline" size="sm" className="mt-2" onClick={() => void loadReports()}>{t("reports.refreshHistory")}</Button>}
 
         {expanded && (
           <div className="mt-2 overflow-hidden rounded-lg border border-border/50 bg-muted/10">
-            {loadingReports ? (
+            {!reports && !reportsError ? (
               <LoadingState className="py-2" rows={2} title={t("common.loading")} />
-            ) : !reports?.length ? (
+            ) : reportsError ? (
+              <div role="alert" className="space-y-2 p-4 text-sm text-destructive">
+                <p>{t("reports.loadFailed")}</p>
+                <Button variant="outline" size="sm" onClick={() => void loadReports()}>{t("common.retry")}</Button>
+              </div>
+            ) : reports && reports.length === 0 ? (
               <EmptyState
                 className="rounded-none border-0 py-6"
                 title={t("reports.noReportsHint")}
               />
             ) : (
-              reports.map((r) => <ReportRow key={r.id} report={r} />)
+              reports?.map((r) => <ReportRow key={r.id} report={r} />)
             )}
           </div>
         )}
@@ -378,8 +391,10 @@ function ConfigCard({
 }
 
 function SLAContent() {
-  const { token } = useAuth();
-  return <SLAContentSession key={token ?? ""} />;
+  const { token, role } = useAuth();
+  const scope = useReadScope(token);
+  if (scope.transitioning) return <LoadingState />;
+  return <SLAContentSession key={`${scope.key}:${role}`} />;
 }
 
 function SLAContentSession() {
@@ -389,51 +404,86 @@ function SLAContentSession() {
   const { confirm, dialog: confirmDialog } = useConfirm();
   const [configs, setConfigs] = useState<ReportConfig[]>([]);
   const [loading, setLoading] = useState(Boolean(token));
+  const [loadError, setLoadError] = useState(false);
+  const [deleteUnknown, setDeleteUnknown] = useState<number[]>([]);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingConfig, setEditingConfig] = useState<ReportConfig | null>(null);
   const configOpenerRef = useRef<HTMLElement | null>(null);
+  const configFallbackRef = useRef<HTMLButtonElement | null>(null);
+  const generationRef = useRef<Record<number, GenerationState>>({});
+  const [generations, setGenerations] = useState<Record<number, GenerationState>>({});
+  const [generationVersions, setGenerationVersions] = useState<Record<number, number>>({});
+  const setGeneration = (id: number, value?: GenerationState) => {
+    const next = { ...generationRef.current };
+    if (value) next[id] = value;
+    else delete next[id];
+    generationRef.current = next;
+    setGenerations(next);
+  };
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const configOnCloseAutoFocus: DialogCloseAutoFocus = (event) => {
-    restoreConnectedDialogOpener(event, configOpenerRef.current);
+    restoreDialogOpenerOrFallback(event, configOpenerRef.current, () => configFallbackRef.current);
   };
 
   const [reload, setReload] = useState(0);
   const loadConfigs = useCallback(() => {
     setLoading(Boolean(token));
+    setLoadError(false);
+    setConfigs([]);
     setReload((value) => value + 1);
   }, [token]);
   useEffect(() => {
     if (!token) return;
     let active = true;
     void reportsApi.listConfigs(token)
-      .then((data) => { if (active) setConfigs(data); })
-      .catch((err) => { if (active) toast.error(t("reports.loadFailed") + ": " + getErrorMessage(err)); })
+      .then((data) => { if (active) { setConfigs(data); setDeleteUnknown([]); } })
+      .catch(() => { if (active) { setConfigs([]); setLoadError(true); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [token, t, reload]);
+  }, [token, reload]);
 
   const handleDelete = async (id: number) => {
-    if (!token) return;
+    if (!token || deleteUnknown.includes(id)) return;
     const ok = await confirm({ title: t("reports.deleteConfirm"), description: t("reports.deleteConfirmDesc") });
-    if (!ok) return;
+    if (!ok || !mountedRef.current) return;
     try {
       await reportsApi.deleteConfig(token, id);
+      if (!mountedRef.current) return;
       toast.success(t("reports.deletedSuccess"));
       setConfigs((prev) => prev.filter((c) => c.id !== id));
-    } catch (err) {
-      toast.error(t("reports.deleteFailed") + ": " + getErrorMessage(err));
+    } catch {
+      if (!mountedRef.current) return;
+      setDeleteUnknown((prev) => [...prev, id]);
+      toast.error(t("reports.writeUnknown"));
     }
   };
 
-  const handleGenerate = async (id: number) => {
-    if (!token) return;
-    try {
-      await reportsApi.generateNow(token, id);
-      toast.success(t("reports.generatedSuccess"));
-    } catch (err) {
-      toast.error(
-        t("reports.generateFailed") + ": " + getErrorMessage(err),
-      );
+  const handleGenerate = async (cfg: ReportConfig) => {
+    if (!token || generationRef.current[cfg.id]) return;
+    setGeneration(cfg.id, "confirming");
+    const ok = await confirm({
+      title: t("reports.generateConfirmTitle", { name: cfg.name }),
+      description: t("reports.generateConfirmDesc"),
+      confirmText: t("reports.generateNow"),
+    });
+    if (!mountedRef.current) return;
+    if (!ok) {
+      setGeneration(cfg.id);
+      return;
     }
+    setGeneration(cfg.id, "pending");
+    try {
+      await reportsApi.generateNow(token, cfg.id);
+      if (!mountedRef.current) return;
+      setGeneration(cfg.id);
+      toast.success(t("reports.generatedSuccess"));
+    } catch {
+      if (!mountedRef.current) return;
+      setGeneration(cfg.id, "unknown");
+      toast.error(t("reports.writeUnknown"));
+    }
+    setGenerationVersions((previous) => ({ ...previous, [cfg.id]: (previous[cfg.id] ?? 0) + 1 }));
   };
 
   return (
@@ -442,7 +492,7 @@ function SLAContentSession() {
       <DataSurface>
         <DataSurfaceHeader
           title={t("reports.slaSurfaceTitle")}
-          description={t("reports.slaSurfaceDesc", { total: configs.length })}
+          description={token && !loading && !loadError ? t("reports.slaSurfaceDesc", { total: configs.length }) : undefined}
           actions={
             <div className="flex items-center gap-2">
               <Button
@@ -458,7 +508,7 @@ function SLAContentSession() {
                 {t("common.refresh")}
               </Button>
               {isAdmin && (
-                <Button size="sm" onClick={(event) => {
+                <Button ref={configFallbackRef} size="sm" onClick={(event) => {
                   configOpenerRef.current = dialogOpenerFromTarget(event.currentTarget);
                   setEditingConfig(null);
                   setDialogOpen(true);
@@ -471,9 +521,15 @@ function SLAContentSession() {
           }
         />
         <DataSurfaceContent className="space-y-4">
+          {deleteUnknown.length > 0 && <p role="alert">{t("reports.writeUnknown")}</p>}
           {loading ? (
             <LoadingState title={t("reports.loading")} rows={3} />
-          ) : configs.length === 0 ? (
+          ) : loadError ? (
+            <div role="alert" className="space-y-2 text-sm text-destructive">
+              <p>{t("reports.loadFailed")}</p>
+              <Button variant="outline" size="sm" onClick={loadConfigs}>{t("common.retry")}</Button>
+            </div>
+          ) : !token ? null : configs.length === 0 ? (
             <EmptyState
               icon={BarChart3}
               title={t("reports.emptyTitle")}
@@ -487,9 +543,9 @@ function SLAContentSession() {
             <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
               {configs.map((cfg) => (
                 <ConfigCard
-                  key={cfg.id}
+                  key={`${cfg.id}:${generationVersions[cfg.id] ?? 0}`}
                   cfg={cfg}
-                  isAdmin={isAdmin}
+                  isAdmin={isAdmin && !deleteUnknown.includes(cfg.id)}
                   token={token ?? ""}
                   onEdit={(config, opener) => {
                     configOpenerRef.current = dialogOpenerFromTarget(opener);
@@ -497,7 +553,10 @@ function SLAContentSession() {
                     setDialogOpen(true);
                   }}
                   onDelete={(id) => void handleDelete(id)}
-                  onGenerate={handleGenerate}
+                  onGenerate={(config) => void handleGenerate(config)}
+                  generationState={generations[cfg.id]}
+                  generationVersion={generationVersions[cfg.id] ?? 0}
+                  onAllowGeneration={(id) => setGeneration(id)}
                 />
               ))}
             </div>
@@ -511,13 +570,8 @@ function SLAContentSession() {
             open={dialogOpen}
             onOpenChange={(v) => { setDialogOpen(v); if (!v) setEditingConfig(null); }}
             onCloseAutoFocus={configOnCloseAutoFocus}
-            onSaved={(cfg) =>
-              setConfigs((prev) =>
-                prev.some((c) => c.id === cfg.id)
-                  ? prev.map((c) => (c.id === cfg.id ? cfg : c))
-                  : [...prev, cfg]
-              )
-            }
+            onSaved={loadConfigs}
+            onUncertainClose={loadConfigs}
             token={token ?? ""}
             editingConfig={editingConfig}
           />
@@ -532,6 +586,8 @@ export function ReportsPage() {
   const [params, setParams] = useSearchParams();
   const tabRefs = useRef<Partial<Record<ReportTab, HTMLButtonElement | null>>>({});
   const tab = params.get("tab") === "slo" ? "slo" : "sla";
+  const [visitedSla, setVisitedSla] = useState(tab === "sla");
+  if (tab === "sla" && !visitedSla) setVisitedSla(true);
   const setTab = useCallback(
     (next: ReportTab) => {
       const nextParams = new URLSearchParams(params);
@@ -627,23 +683,23 @@ export function ReportsPage() {
         }
       />
 
-      {tab === "sla" ? (
-        <section
-          id="reports-panel-sla"
-          role="tabpanel"
-          aria-labelledby="reports-tab-sla"
-        >
-          <SLAContent />
-        </section>
-      ) : (
-        <section
-          id="reports-panel-slo"
-          role="tabpanel"
-          aria-labelledby="reports-tab-slo"
-        >
-          <SLOPanel />
-        </section>
-      )}
+      <section
+        id="reports-panel-sla"
+        role="tabpanel"
+        aria-labelledby="reports-tab-sla"
+        hidden={tab !== "sla"}
+      >
+        {(visitedSla || tab === "sla") && <SLAContent />}
+      </section>
+      <section
+        id="reports-panel-slo"
+        className="space-y-4"
+        role="tabpanel"
+        aria-labelledby="reports-tab-slo"
+        hidden={tab !== "slo"}
+      >
+        {tab === "slo" && <SLOPanel />}
+      </section>
     </div>
   );
 }

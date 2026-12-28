@@ -235,6 +235,50 @@ async function expectNoHorizontalOverflow(page: Page, card: Locator, width: numb
   expect(box!.x + box!.width).toBeLessThanOrEqual(width + 1);
 }
 
+test("an alert routes to the current task without retrying it on a phone", async ({ page }) => {
+  const unread = createSharedUnread();
+  unread.setMode("success");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedAdminSession(page, "zh");
+  await installNotificationsRoutes(page, unread);
+  await page.route(/\/api\/v1\/alerts(?:\?.*)?$/, (route) => route.fulfill(paginated([{
+    id: 9, task_id: 905, task_run_id: 22, node_id: 17, node_name: "test", policy_name: "RSSHub",
+    error_code: "E_BACKUP", severity: "critical", status: "open", message: "Backup failed",
+    triggered_at: new Date().toISOString(), retryable: true,
+  }])));
+  await page.route(/\/api\/v1\/tasks(?:\?.*)?$/, (route) => route.fulfill(paginated([{
+    id: 905, name: "RSSHub", node_id: 17, status: "failed", enabled: true, last_error: "connection failed",
+  }])));
+  await page.route(/\/api\/v1\/nodes(?:\?.*)?$/, (route) => route.fulfill(envelope([{
+    id: 17, name: "test", auth_type: "key", ssh_key_id: 3, host: "node.test", port: 22,
+  }])));
+  await page.route("**/api/v1/ssh-keys/3", (route) => route.fulfill(envelope({ id: 3, name: "team-key" })));
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() !== "GET" && /\/api\/v1\/(tasks|nodes|ssh-keys)\b/.test(request.url())) writes.push(request.url());
+  });
+  await page.goto("/app/notifications");
+  const link = page.getByRole("link", { name: "查看任务当前状态并处理" });
+  await expect(link).toBeVisible();
+  await expect(page.getByText(/告警状态只记录/).first()).toBeVisible();
+  expect(await link.evaluate((element) => element.parentElement!.clientWidth)).toBeGreaterThan(180);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await link.press("Enter");
+  await expect(page).toHaveURL(/\/app\/tasks\?taskIds=905$/);
+  const diagnose = page.getByRole("link", { name: "排查此节点的连接" });
+  await diagnose.press("Enter");
+  await expect(page).toHaveURL(/\/app\/nodes\?nodeId=17&returnTask=905$/);
+  await page.getByRole("link", { name: "查看绑定密钥及范围" }).press("Enter");
+  await expect(page).toHaveURL(/\/app\/ssh-keys\?keyId=3&returnNode=17&returnTask=905$/);
+  await expect(page.getByText("SSH 密钥：team-key")).toBeVisible();
+  await page.getByRole("link", { name: "返回节点 #17 复查" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "连接排查 · test #17" })).toBeVisible();
+  await page.getByRole("link", { name: "返回任务 #905" }).press("Enter");
+  await expect(page).toHaveURL(/\/app\/tasks\?taskIds=905$/);
+  await expect(diagnose).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
 for (const scenario of scenarios) {
   test(`unread counts show an error, then pending zero, without overflow in ${scenario.language} at ${scenario.width}x${scenario.height}`, async ({ page }) => {
     const unread = createSharedUnread();

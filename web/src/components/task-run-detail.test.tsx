@@ -114,6 +114,16 @@ describe("TaskRunDetail", () => {
     expect(screen.queryByRole("link", { name: /备份/ })).not.toBeInTheDocument();
   });
 
+  it("distinguishes run evidence from current status and links to its task", async () => {
+    getTaskRunMock.mockResolvedValue(baseRun);
+    render(<MemoryRouter><TaskRunDetail run={baseRun} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByText(/这是本次执行的记录/)).toBeInTheDocument();
+    expect(screen.getByText(/联系相应服务负责人处理/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "查看任务当前状态" })).toHaveAttribute("href", "/app/tasks?taskIds=7");
+    expect(screen.getByText(/这些日志记录的是该次执行/)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /数据库修复/ })).not.toBeInTheDocument();
+  });
+
   it("reports recorded facts and never turns a missing one into a negative result", async () => {
     const run: TaskRunRecord = {
       ...baseRun,
@@ -127,6 +137,7 @@ describe("TaskRunDetail", () => {
     expect(screen.getByText("未开始写入")).toBeInTheDocument();
     expect(screen.getByText("未记录")).toBeInTheDocument();
     expect(screen.queryByText("未通过")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /数据库修复/ })).not.toBeInTheDocument();
   });
 
   it("warns on the exact ordinary run when proof is missing", async () => {

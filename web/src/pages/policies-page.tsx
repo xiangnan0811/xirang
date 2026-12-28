@@ -42,6 +42,8 @@ import { useAuth } from "@/context/auth-context.hooks";
 import { PolicyCard } from "@/pages/policies-page.card";
 import { PoliciesFilters } from "@/pages/policies-page.filters";
 import { PolicySource } from "@/pages/policies-page.source";
+import { AccessReturn } from "@/components/access-return";
+import { ApiError, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 
 const keywordStorageKey = "xirang.policies.keyword";
 const policyIdPattern = /^[1-9]\d*$/;
@@ -109,6 +111,7 @@ export function PoliciesPage() {
   const policyIdTarget = parseUniquePolicyId(policyIdValues);
   const targeting = policyIdTarget !== null;
   const targetPolicyId = typeof policyIdTarget === "number" ? policyIdTarget : null;
+  const returnTaskTarget = parseUniquePolicyId(searchParams.getAll("returnTask"));
   const policyIdKey = policyIdValues.join("\0");
   const mountedRef = useRef(false);
   const authIdentityRef = useRef({ role, token });
@@ -151,6 +154,9 @@ export function PoliciesPage() {
   }, globalSearch, setGlobalSearch);
 
   const [editorOpen, setEditorOpen] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState<{ id?: number; name: string; status: "idle" | "loading" | "error" | "ready"; matches: PolicyRecord[] } | null>(null);
+  const unconfirmedRef = useRef(false);
+  const recoveryReadRef = useRef<AbortController | null>(null);
   const [editingPolicy, setEditingPolicy] = useState<PolicyRecord | null>(null);
   const [selectedPolicyIds, setSelectedPolicyIds] = useState<number[]>([]);
   const confirmRef = useRef<PolicyConfirm>(async () => false);
@@ -167,9 +173,11 @@ export function PoliciesPage() {
     sessionGenerationRef.current += 1;
     authIdentityRef.current = { role, token };
     mountedRef.current = true;
-    if (identityChanged) {
+    if (identityChanged || authTransitioning) {
       setEditorOpen(false);
       setEditingPolicy(null);
+      setUnconfirmed(null);
+      unconfirmedRef.current = false;
       setSelectedPolicyIds((current) => (current.length === 0 ? current : []));
     }
     return () => {
@@ -181,7 +189,7 @@ export function PoliciesPage() {
         controller.abort();
       }
     };
-  }, [token, role]);
+  }, [token, role, authTransitioning]);
 
   const togglePolicySelection = (id: number, checked: boolean) => {
     if (authIdentityRef.current.role !== "admin") return;
@@ -285,6 +293,7 @@ export function PoliciesPage() {
     if (authIdentityRef.current.role !== "admin") return;
     editorOpenerRef.current = dialogOpenerFromTarget(event?.currentTarget);
     setEditingPolicy(null);
+    setUnconfirmed(null);
     setEditorOpen(true);
   };
 
@@ -292,16 +301,18 @@ export function PoliciesPage() {
     if (authIdentityRef.current.role !== "admin") return;
     editorOpenerRef.current = dialogOpenerFromTarget(opener);
     setEditingPolicy(policy);
+    setUnconfirmed(null);
     setEditorOpen(true);
   };
 
   const handleSave = async (draft: PolicyDraft) => {
-    if (authIdentityRef.current.role !== "admin") return;
+    if (authIdentityRef.current.role !== "admin" || !authIdentityRef.current.token || isAuthTransitionActive() || unconfirmedRef.current) return;
     // Dialog validates required fields before calling this handler; early-return silently if bypassed
     const sourcePath = draft.backupScope === "database_only" ? "" : draft.sourcePath.trim();
     if (!draft.name.trim() || !draft.cron.trim()) return;
     if (!sourcePath && draft.backupScope !== "database_only") return;
     const generation = sessionGenerationRef.current;
+    const authGeneration = getAuthSessionGeneration();
     if (!isCurrentSession(generation)) return;
     const controller = new AbortController();
     operationAbortsRef.current.add(controller);
@@ -350,16 +361,17 @@ export function PoliciesPage() {
       } else {
         await createPolicy(input);
       }
-      if (controller.signal.aborted || !isCurrentSession(generation)) return;
+      if (controller.signal.aborted || !isCurrentSession(generation) || authGeneration !== getAuthSessionGeneration() || isAuthTransitionActive()) return;
       toast.success(draft.id
         ? t('policies.updateSuccess', { name: draft.name })
         : t('policies.createSuccess', { name: draft.name }));
       setEditorOpen(false);
       setEditingPolicy(null);
     } catch (error) {
-      if (controller.signal.aborted || !isCurrentSession(generation)) return;
+      if (controller.signal.aborted || !isCurrentSession(generation) || authGeneration !== getAuthSessionGeneration() || isAuthTransitionActive()) return;
       const policyId = draft.id;
-      const conflict = policySaveConflict(error);
+      const status = error instanceof ApiError ? error.httpStatus ?? error.status : undefined;
+      const conflict = status === 409 ? policySaveConflict(error) : null;
       if (conflict === "backup_scope_change_blocked") {
         toast.error(t("policies.scopeChangeBlocked"));
         return;
@@ -373,11 +385,62 @@ export function PoliciesPage() {
         });
         return;
       }
-      toast.error(getErrorMessage(error));
+      if (typeof status !== "number" || status < 400 || status >= 500 || status === 408) {
+        unconfirmedRef.current = true;
+        setUnconfirmed({ id: draft.id, name: input.name, status: "idle", matches: [] });
+      } else {
+        toast.error(getErrorMessage(error));
+      }
     } finally {
       operationAbortsRef.current.delete(controller);
     }
   };
+
+  const checkUnconfirmed = async () => {
+    const target = unconfirmed;
+    const requestToken = authIdentityRef.current.token;
+    if (!target || target.status === "loading" || !requestToken || isAuthTransitionActive()) return;
+    const generation = sessionGenerationRef.current;
+    const authGeneration = getAuthSessionGeneration();
+    const controller = new AbortController();
+    recoveryReadRef.current = controller;
+    operationAbortsRef.current.add(controller);
+    setUnconfirmed({ ...target, status: "loading", matches: [] });
+    try {
+      const rows = await apiClient.getPolicies(requestToken, { signal: controller.signal, strict: true });
+      if (controller.signal.aborted || !isCurrentSession(generation) || authGeneration !== getAuthSessionGeneration() || isAuthTransitionActive()) return;
+      setUnconfirmed({ ...target, status: "ready", matches: rows.filter((item) => target.id ? item.id === target.id : item.name === target.name) });
+    } catch {
+      if (controller.signal.aborted || !isCurrentSession(generation) || authGeneration !== getAuthSessionGeneration() || isAuthTransitionActive()) return;
+      setUnconfirmed({ ...target, status: "error", matches: [] });
+    } finally {
+      if (recoveryReadRef.current === controller) recoveryReadRef.current = null;
+      operationAbortsRef.current.delete(controller);
+    }
+  };
+  const verification = unconfirmed && (
+    <div className="order-first max-h-[25dvh] basis-full space-y-1 overflow-y-auto text-left text-sm [overflow-wrap:anywhere]">
+      <p role="alert" className="text-destructive">{t("policyRecovery.writeUnknown")}</p>
+      <p>{t("accessRecovery.readBeforeResume")}</p>
+      <p>{t("accessRecovery.discardUnknown")}</p>
+      <Button type="button" variant="outline" size="sm" disabled={unconfirmed.status === "loading"} onClick={() => void checkUnconfirmed()}>{t("policyRecovery.checkSaved")}</Button>
+      {unconfirmed.status === "loading" && <p role="status">{t("common.loading")}</p>}
+      {unconfirmed.status === "error" && <p role="alert">{t("policies.loadFailed")}</p>}
+      {unconfirmed.status === "ready" && <div>
+        <p>{t("policyRecovery.checkHint")}</p>
+        {!unconfirmed.matches.length && <p>{t("policyRecovery.noMatch")}</p>}
+        {unconfirmed.matches.map((item) => (
+          <div key={item.id}>
+            <p>#{item.id} · {item.name} · {item.cron} · {item.sourcePath || "—"} → {item.targetPath}</p>
+            <p>{t("policyRecovery.savedBindings", {
+              profile: item.appProfile || "—", credential: item.appCredentialId ?? "—", escalation: item.escalationPolicyId ?? "—",
+            })}</p>
+          </div>
+        ))}
+        <Button type="button" variant="outline" size="sm" onClick={() => { unconfirmedRef.current = false; setUnconfirmed(null); }}>{t("accessRecovery.resumeEditing")}</Button>
+      </div>}
+    </div>
+  );
 
   const onDelete = async (policy: PolicyRecord) => {
     if (authIdentityRef.current.role !== "admin") return;
@@ -449,6 +512,7 @@ export function PoliciesPage() {
 
   return (
     <div className="animate-fade-in space-y-5">
+      <AccessReturn />
       <PageHero
         title={t("policies.pageTitle")}
         subtitle={t("policies.pageDesc")}
@@ -796,11 +860,20 @@ export function PoliciesPage() {
           open={editorOpen}
           onOpenChange={(open) => {
             if (open && authIdentityRef.current.role !== "admin") return;
+            if (!open) {
+              recoveryReadRef.current?.abort();
+              recoveryReadRef.current = null;
+              unconfirmedRef.current = false;
+              setUnconfirmed(null);
+              setEditingPolicy(null);
+            }
             setEditorOpen(open);
-            if (!open) setEditingPolicy(null);
           }}
           onCloseAutoFocus={editorOnCloseAutoFocus}
           editingPolicy={editingPolicy}
+          returnTask={typeof returnTaskTarget === "number" ? returnTaskTarget : null}
+          verification={verification}
+          writeBlocked={Boolean(unconfirmed)}
           onSave={handleSave}
           nodes={nodes}
         />

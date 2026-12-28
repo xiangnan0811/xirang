@@ -252,19 +252,15 @@ describe("useTaskOperations trigger lifetime", () => {
     expect(setTasks).not.toHaveBeenCalled();
   });
 
-  it("treats a 2xx STEP_UP_REQUIRED envelope as an ordinary failure", async () => {
+  it.each(["triggerTask", "retryTask"] as const)("reconciles an ambiguous 2xx challenge without replaying %s", async (operation) => {
     const mimic = stepUpRequired(200);
-    apiClientMock.triggerTaskBackup.mockRejectedValueOnce(mimic);
-    const { result, ensureStepUpProof, setTasks } = renderOperations();
-
-    await expect(act(async () => {
-      await result.current.triggerTask(7, () => true);
-    })).rejects.toBe(mimic);
-
+    const submit = operation === "retryTask" ? apiClientMock.triggerTask : apiClientMock.triggerTaskBackup;
+    submit.mockRejectedValueOnce(mimic);
+    const { result, ensureStepUpProof } = renderOperations();
+    await expect(result.current[operation](7, () => true)).rejects.toThrow(i18n.t("tasks.unconfirmedRun"));
     expect(ensureStepUpProof).not.toHaveBeenCalled();
-    expect(apiClientMock.requestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
-    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
-    expect(setTasks).not.toHaveBeenCalled();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.getTask).toHaveBeenCalledWith("token-1", 7);
   });
 
   it("re-reads the task after a lost trigger response, with no second POST", async () => {

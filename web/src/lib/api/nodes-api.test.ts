@@ -283,6 +283,11 @@ describe("nodes api", () => {
     expect(cleared).not.toHaveProperty("expiry_date");
   });
 
+  it.each([null, { ok: "false" }, { ok: true, stale: "true" }])("rejects an unverifiable probe %j", async (data) => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({ code: 0, message: "ok", data })));
+    await expect(api.testNodeConnection("token-node", 7)).rejects.toThrow();
+  });
+
   it("maps test-connection and emergency-backup snake_case results", async () => {
     fetchMock
       .mockResolvedValueOnce(createMockResponse(200, JSON.stringify({

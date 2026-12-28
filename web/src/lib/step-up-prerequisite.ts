@@ -26,6 +26,8 @@ const SECURITY_RETURN_PATHS: Record<string, true> = {
 
 export function securityReturnPath(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
+  const task = /^\/app\/tasks\?taskIds=([1-9]\d*)$/.exec(value);
+  if (task && Number.isSafeInteger(Number(task[1]))) return value;
   const pathname = value.split(/[?#]/, 1)[0];
   return Object.hasOwn(SECURITY_RETURN_PATHS, pathname) ? pathname : undefined;
 }

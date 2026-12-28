@@ -44,7 +44,7 @@ const NodeCard = React.memo(function NodeCard({
   checked,
   labelledByName,
   sshKeys,
-  testingNodeId,
+  pendingTests,
   doctorNodeId,
   triggeringNodeId,
   emergencyNodeId,
@@ -136,7 +136,7 @@ const NodeCard = React.memo(function NodeCard({
         <NodeActionsMenu
           layout="card"
           node={node}
-          testing={testingNodeId === node.id}
+          testing={pendingTests.has(node.id)}
           doctorRunning={doctorNodeId === node.id}
           triggering={triggeringNodeId === node.id}
           emergencyRunning={emergencyNodeId === node.id}

@@ -111,6 +111,8 @@ describe("BackupAssetsStatusPanel", () => {
     show(<BackupAssetsStatusPanel status={stale} />);
     expect(screen.getByText(t("outcome.setting.conflict"))).toBeInTheDocument();
     expect(screen.getByText(t("stale"))).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: t("recheck") })).toBeDisabled();
+    expect(screen.getByText(t("recheckEffects"))).toBeVisible();
     await user.click(screen.getByRole("button", { name: i18n.t("common.retry") }));
     expect(stale.refresh).toHaveBeenCalledTimes(1);
   });

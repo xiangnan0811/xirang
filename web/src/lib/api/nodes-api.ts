@@ -1,6 +1,7 @@
 import type { NewNodeInput, NodeConnectionTest, NodeDoctorCheckStatus, NodeDoctorResult, NodeHostKeyInfo, NodeHostKeyIssueCode, NodeRecord, NodeStatus } from "@/types/domain";
 import { ApiError, parseNumericId, request, formatTime } from "./core";
 import { finiteNumber } from "./number-utils";
+import i18n from "@/i18n";
 
 type NodeResponse = {
   id: number;
@@ -392,10 +393,13 @@ export function createNodesApi() {
       if (row?.stale === true) {
         return { ok: false, stale: true, message: String(row.message ?? "") };
       }
+      if (typeof row?.ok !== "boolean" || (row.stale != null && row.stale !== false)) {
+        throw new Error(i18n.t("accessRecovery.unknownTest"));
+      }
       const testedAt = typeof row?.probe_at === "string" ? formatTime(row.probe_at) : "";
       const probeToken = typeof row?.probe_token === "string" && row.probe_token.length > 0 ? row.probe_token : "";
       return {
-        ok: Boolean(row?.ok),
+        ok: row.ok,
         message: String(row?.message ?? ""),
         latencyMs: row?.latency_ms,
         ...(testedAt && testedAt !== "-" ? { testedAt } : {}),

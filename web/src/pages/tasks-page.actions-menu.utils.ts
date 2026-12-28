@@ -68,10 +68,6 @@ export function resolveTaskPrimaryAction(task: TaskRecord, repair?: DatabaseRepa
   if (failed) {
     if (repair === "loading") return "repair_checking";
     if (typeof repair === "object" && repair.state === "blocked") return "repair_reason";
-    // Protected backups stopped this write. Retrying repeats it, so the recorded reason comes first.
-    // A prepared target replaces the one that failed, so the old failure no longer decides.
-    const prepared = typeof repair === "object" && repair.state === "ready";
-    if (!prepared && task.lastError?.includes("legacy_fallback_blocked")) return "repair_reason";
   }
   if (block === "upstream") return "waiting_upstream";
   return failed ? "retry" : "trigger";

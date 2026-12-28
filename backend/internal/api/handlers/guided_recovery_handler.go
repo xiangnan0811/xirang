@@ -32,6 +32,7 @@ type GuidedRecoveryHandlerService interface {
 	LookupGuidedStartReplay(context.Context, recovery.GuidedStartRequest, bool) (recovery.GuidedStartResult, bool, error)
 	StartGuidedRecovery(context.Context, recovery.GuidedStartRequest) (recovery.GuidedStartResult, error)
 	GetGuidedJob(context.Context, uint, string) (*string, error)
+	GetControlledJob(context.Context, uint, string) (*string, error)
 	GetGuidedDelivery(context.Context, uint, string) (backupruntime.GuidedRecoveryDeliveryView, error)
 }
 
@@ -566,7 +567,30 @@ func (handler *GuidedRecoveryHandler) GuidedStart(c *gin.Context) {
 // @Failure      503 {object} handlers.Response
 // @Router       /recovery-plans/{id}/guided-job [get]
 func (handler *GuidedRecoveryHandler) GuidedJob(c *gin.Context) {
-	if !guidedRecoveryRequest(c, http.MethodGet, "/api/v1/recovery-plans/:id/guided-job", false) {
+	handler.recoveryPlanJob(c, "/api/v1/recovery-plans/:id/guided-job", false)
+}
+
+// ControlledJob returns the owner's current controlled job without reading the source.
+// @Summary      查询受控恢复作业
+// @Tags         backup-assets-recovery
+// @Security     Bearer
+// @Produce      json
+// @Param        id path string true "plan ID"
+// @Success      200 {object} handlers.Response{data=guidedRecoveryJobResponse}
+// @Failure      400 {object} handlers.Response
+// @Failure      401 {object} handlers.Response
+// @Failure      403 {object} handlers.Response
+// @Failure      404 {object} handlers.Response
+// @Failure      429 {object} handlers.Response
+// @Failure      500 {object} handlers.Response
+// @Failure      503 {object} handlers.Response
+// @Router       /recovery-plans/{id}/controlled-job [get]
+func (handler *GuidedRecoveryHandler) ControlledJob(c *gin.Context) {
+	handler.recoveryPlanJob(c, "/api/v1/recovery-plans/:id/controlled-job", true)
+}
+
+func (handler *GuidedRecoveryHandler) recoveryPlanJob(c *gin.Context, template string, controlled bool) {
+	if !guidedRecoveryRequest(c, http.MethodGet, template, false) {
 		return
 	}
 	if handler == nil || handler.service == nil {
@@ -582,7 +606,11 @@ func (handler *GuidedRecoveryHandler) GuidedJob(c *gin.Context) {
 		respondBadRequest(c, "请求参数不合法")
 		return
 	}
-	jobID, err := handler.service.GetGuidedJob(c.Request.Context(), authority.actor.UserID, id)
+	lookup := handler.service.GetGuidedJob
+	if controlled {
+		lookup = handler.service.GetControlledJob
+	}
+	jobID, err := lookup(c.Request.Context(), authority.actor.UserID, id)
 	if err != nil {
 		respondGuidedRecoveryError(c, err)
 		return

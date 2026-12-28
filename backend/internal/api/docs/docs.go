@@ -2098,6 +2098,12 @@ const docTemplate = `{
                         "description": "签名游标",
                         "name": "items_cursor",
                         "in": "query"
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "返回本作业冻结的恢复点和条目标识",
+                        "name": "include_refs",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -8371,7 +8377,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "只读聚合近期告警、任务失败、异常事件、通知失败和备份健康降级；truncated 为 true 表示部分符合条件的输入因来源上限被排除，计数基于保留的数据",
+                "description": "只读聚合近期告警、任务失败、异常事件、通知失败和备份健康降级；impacts 是当前密钥和连接测试事实及关联任务，不表示因果关系；truncated 和 impacts_truncated 分别标记事件与关联资源扫描超限，计数基于保留的数据",
                 "produces": [
                     "application/json"
                 ],
@@ -10859,6 +10865,93 @@ const docTemplate = `{
                     },
                     "413": {
                         "description": "Request Entity Too Large",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/recovery-plans/{id}/controlled-job": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets-recovery"
+                ],
+                "summary": "查询受控恢复作业",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "plan ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.guidedRecoveryJobResponse"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
@@ -16484,7 +16577,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "批量手动触发多个任务执行",
+                "description": "批量手动触发多个任务执行。可选 revisions 为每个 task_id 提供 expected_revision 和关联策略的 expected_policy_revision；每项在运行预留时检查版本。省略 revisions 保留旧行为。",
                 "consumes": [
                     "application/json"
                 ],
@@ -16497,12 +16590,12 @@ const docTemplate = `{
                 "summary": "批量触发任务",
                 "parameters": [
                     {
-                        "description": "task_ids 数组",
+                        "description": "任务 ID 与可选版本数组",
                         "name": "body",
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "type": "object"
+                            "$ref": "#/definitions/internal_api_handlers.BatchTriggerRequest"
                         }
                     }
                 ],
@@ -18812,7 +18905,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "立即手动触发任务执行，返回新创建的 run_id。mode=backup 尝试普通备份；需要保护的任务返回 STEP_UP_REQUIRED，客户端应通过默认模式完成二次验证和授权后重试。",
+                "description": "立即手动触发任务执行，返回新创建的 run_id。mode=backup 尝试普通备份；需要保护的任务返回 STEP_UP_REQUIRED，客户端应通过默认模式完成二次验证和授权后重试。\n管理员可在 mode=backup 时传入关联后的任务版本，要求任务仍为已启用、空闲、无策略的普通旧版 Rsync 且存在活动仓库关联；版本或关联不再符合要求时返回 409。\n受保护流程可传 expected_revision；任务关联策略时必须同时传 expected_policy_revision，任务及策略版本未改变且策略启用时才触发。保留二次验证和凭据授权，不可与 mode 或 expected_linked_revision 同时使用。",
                 "produces": [
                     "application/json"
                 ],
@@ -18832,6 +18925,24 @@ const docTemplate = `{
                         "type": "string",
                         "description": "使用 backup 尝试普通备份；省略或其他值使用受保护的触发流程",
                         "name": "mode",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "仅 mode=backup：关联后任务的规范十进制 revision，仅管理员可用",
+                        "name": "expected_linked_revision",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "仅受保护触发流程：任务的规范十进制 revision",
+                        "name": "expected_revision",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "仅与 expected_revision 同时使用：关联策略的规范十进制 policy_revision",
+                        "name": "expected_policy_revision",
                         "in": "query"
                     }
                 ],
@@ -18856,6 +18967,12 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "权限拒绝，或 data.error_code=STEP_UP_REQUIRED 的条件验证挑战",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "任务版本、关联或状态已变化",
                         "schema": {
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
@@ -19464,6 +19581,45 @@ const docTemplate = `{
                 },
                 "plan_id": {
                     "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.BatchTriggerRequest": {
+            "type": "object",
+            "required": [
+                "task_ids"
+            ],
+            "properties": {
+                "revisions": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_api_handlers.BatchTriggerRevision"
+                    }
+                },
+                "task_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "integer"
+                    }
+                }
+            }
+        },
+        "internal_api_handlers.BatchTriggerRevision": {
+            "type": "object",
+            "required": [
+                "expected_revision",
+                "task_id"
+            ],
+            "properties": {
+                "expected_policy_revision": {
+                    "type": "string"
+                },
+                "expected_revision": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "integer"
                 }
             }
         },
@@ -22329,6 +22485,9 @@ const docTemplate = `{
                 "event_count": {
                     "type": "integer"
                 },
+                "failed_deliveries": {
+                    "type": "integer"
+                },
                 "id": {
                     "type": "string"
                 },
@@ -22347,6 +22506,9 @@ const docTemplate = `{
                 "resource": {
                     "$ref": "#/definitions/internal_api_handlers.healthIncidentResource"
                 },
+                "retrying_deliveries": {
+                    "type": "integer"
+                },
                 "severity": {
                     "type": "string"
                 },
@@ -22361,6 +22523,51 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
+                }
+            }
+        },
+        "internal_api_handlers.healthIncidentImpact": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "enum": [
+                        "key_disabled",
+                        "key_expired",
+                        "connection_failed"
+                    ]
+                },
+                "key_id": {
+                    "type": "integer"
+                },
+                "key_name": {
+                    "type": "string"
+                },
+                "nodes": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_api_handlers.healthIncidentImpactNode"
+                    }
+                }
+            }
+        },
+        "internal_api_handlers.healthIncidentImpactNode": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "task_ids": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "tested_at": {
+                    "type": "string"
                 }
             }
         },
@@ -22436,6 +22643,15 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/internal_api_handlers.healthIncidentGroup"
                     }
+                },
+                "impacts": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_api_handlers.healthIncidentImpact"
+                    }
+                },
+                "impacts_truncated": {
+                    "type": "boolean"
                 },
                 "summary": {
                     "$ref": "#/definitions/internal_api_handlers.healthIncidentTimelineSummary"
@@ -23795,6 +24011,9 @@ const docTemplate = `{
                 },
                 "policy_id": {
                     "type": "integer"
+                },
+                "policy_revision": {
+                    "type": "string"
                 },
                 "progress": {
                     "type": "integer"
@@ -26868,6 +27087,9 @@ const docTemplate = `{
                 },
                 "provider_bytes": {
                     "type": "integer"
+                },
+                "ref": {
+                    "$ref": "#/definitions/xirang_backend_internal_backupasset.AssetRef"
                 },
                 "state": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset_export.ItemState"

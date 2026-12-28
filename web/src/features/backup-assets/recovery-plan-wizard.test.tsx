@@ -55,9 +55,12 @@ function controller(state: BackupRecoveryState) {
     setTarget: vi.fn(),
     createPlan: vi.fn().mockResolvedValue(undefined),
     runPreflight: vi.fn().mockResolvedValue(undefined),
+    retirePlanForRecheck: vi.fn().mockResolvedValue(undefined),
+    beginReplacement: vi.fn(),
     overrideSecurity: vi.fn().mockResolvedValue(undefined),
     authorizeWrite: vi.fn().mockResolvedValue(undefined),
     execute: vi.fn().mockResolvedValue(undefined),
+    checkSubmission: vi.fn(),
     authorizeExactMirrorDelete: vi.fn().mockResolvedValue(undefined),
     loadJobItems: vi.fn().mockResolvedValue(undefined),
     loadJobResults: vi.fn().mockResolvedValue(undefined),
@@ -73,6 +76,7 @@ function recoveryApi(overrides: Partial<BackupRecoveryApi> = {}): BackupRecovery
   return {
     createPlan: vi.fn(),
     getPlan: vi.fn(),
+    getControlledJob: vi.fn().mockResolvedValue({ status: "available", value: { planId: plan.id, jobId: null } }),
     preflight: vi.fn(),
     overrideSecurity: vi.fn(),
     authorizeWrite: vi.fn(),
@@ -475,6 +479,62 @@ describe("RecoveryPlanWizard", () => {
     expect(screen.queryByRole("button", { name: /Cancel recovery|取消恢复/ })).not.toBeInTheDocument();
 
     act(() => result.current.dismiss());
+  });
+
+  it("explains a failed external preflight and rechecks the existing plan without offering writes", () => {
+    const recovery = controller(recoveryState({ phase: "preflight_blocked", plan,
+      preflight: { ...preflight, persisted: false, planRevision: null, preflightId: null, targetMode: null,
+        conflictPolicy: null, reasons: ["insufficient_inodes"], security: { decision: "allow_clean", findingCount: 0, overridableCategories: [] } } }));
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    expect(screen.getByText(/inodes|inode/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Authorize write|授权写入/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Check this target again|重新检查此目标/ }));
+    expect(recovery.runPreflight).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns a hydrated retired plan to its original recovery point for reselection", () => {
+    const recovery = controller(recoveryState({ phase: "replan_ready", selection: [], source: null, target: null, plan: { ...plan, state: "canceled" } }));
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    const link = screen.getByRole("link", { name: /Return to the original recovery point|返回原恢复点/ });
+    expect(link).toHaveAttribute("href", expect.stringContaining(plan.recoveryPointId));
+    expect(screen.queryByRole("button", { name: /Create recovery plan|创建恢复计划/ })).not.toBeInTheDocument();
+  });
+
+  it("offers a guarded replan when preflight finds a stale plan", () => {
+    const recovery = controller(recoveryState({ phase: "plan_stale", plan }));
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /Check and retire the original plan|检查并停用原计划/ }));
+    expect(recovery.retirePlanForRecheck).toHaveBeenCalledTimes(1);
+    expect(recovery.createPlan).not.toHaveBeenCalled();
+  });
+
+  it("offers only a read of the original job when submission is uncertain", () => {
+    const recovery = controller(recoveryState({ phase: "submission_unknown", plan }));
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /Execute recovery|执行恢复/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Cancel recovery|取消恢复/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Check status|检查状态/ }));
+    expect(recovery.checkSubmission).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires confirmation before retiring an authorized plan with an unknown submission", async () => {
+    const user = userEvent.setup();
+    const recovery = controller(recoveryState({ phase: "submission_unknown", plan: { ...plan, state: "authorized" } }));
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: /Check and retire the original plan|检查并停用原计划/ }));
+    expect(recovery.retirePlanForRecheck).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Check and cancel the plan|检查并取消计划/ }));
+    expect(recovery.retirePlanForRecheck).toHaveBeenCalledTimes(1);
+    expect(recovery.execute).not.toHaveBeenCalled();
+  });
+
+  it("keeps an executing plan available when the wizard closes", () => {
+    const recovery = controller(recoveryState({ phase: "executing", plan }));
+    const onOpenChange = vi.fn();
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={onOpenChange} />);
+    fireEvent.click(screen.getAllByRole("button", { name: /Close recovery|关闭恢复/ })[0]!);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(recovery.dismiss).not.toHaveBeenCalled();
   });
 
   it("uses a second independent confirmation at the exact-mirror delete checkpoint and transfers focus", async () => {

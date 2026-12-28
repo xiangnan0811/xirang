@@ -145,7 +145,7 @@ export const SSHKeysTable = React.memo(function SSHKeysTable({
                     </Badge>
                   </td>
                   <td className="px-3 py-2.5">
-                    <code className="max-w-[240px] break-all block font-mono text-xs">
+                    <code className="max-w-[240px] break-words block font-mono text-xs">
                       {key.publicKeyFingerprint?.trim() ? key.publicKeyFingerprint : t("sshKeys.publicKeyFingerprintUnknown")}
                     </code>
                     <p className="mt-1 text-xs text-muted-foreground">{t("sshKeys.privateKeyDigest")}</p>

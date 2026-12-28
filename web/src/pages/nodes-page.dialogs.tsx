@@ -1,5 +1,7 @@
 import React, { lazy, Suspense } from "react";
 import { useTranslation } from "react-i18next";
+import { useSearchParams } from "react-router-dom";
+import { accessId } from "@/lib/access-links";
 import { BatchCommandDialog } from "@/components/batch-command-dialog";
 import { BatchResultDialog } from "@/components/batch-result-dialog";
 import { ErrorBoundary } from "@/components/error-boundary";
@@ -135,6 +137,7 @@ export function NodesPageDialogs({
   handleHostKeyOpenChange,
 }: NodesPageDialogsProps) {
   const { t } = useTranslation();
+  const [params] = useSearchParams();
 
   return (
     <>
@@ -145,6 +148,7 @@ export function NodesPageDialogs({
             onOpenChange={handleEditorOpenChange}
             onCloseAutoFocus={nodeEditorOnCloseAutoFocus}
             editingNode={editingNode}
+            returnTask={accessId(params, "returnTask")}
             sshKeys={sshKeys}
             onSave={handleSaveNode}
             onReloadNode={reloadEditingNode}

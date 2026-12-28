@@ -178,13 +178,8 @@ export function useBackupFileSources({ token, route, refreshVersion, onRoutePatc
         const exactResolvedPoint = patch.recoveryPointId === resolved.value.recoveryPointId;
         // The route already names this exact source; the lists just do not show it.
         if (exactResolvedPoint && route.nodeId === patch.nodeId && route.backupSetId === patch.backupSetId) return;
-        onRoutePatchRef.current(
-          resolved.value.browseState === "browsable" || !exactResolvedPoint
-            ? patch
-            // Keep the requested version selected so its state is explained; only its contents are out of reach.
-            : { ...patch, parentEntryId: undefined, entryId: undefined, exportJobId: undefined },
-          { replace: true },
-        );
+        // Keep the exact requested location while the point is indexing or offline.
+        onRoutePatchRef.current(patch, { replace: true });
       })
       .catch((error: unknown) => {
         if (!active || activeRequest.controller.signal.aborted || legacyRequestRef.current !== activeRequest || isAbort(error)) return;

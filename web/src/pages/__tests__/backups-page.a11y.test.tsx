@@ -150,6 +150,9 @@ describe("Backups routes accessibility", () => {
       document.documentElement.style.fontSize = "200%";
       const user = userEvent.setup();
       const planId = "1".repeat(32);
+      server.use(http.get(`/api/v1/recovery-plans/${planId}/controlled-job`, () => HttpResponse.json({
+        code: 200, message: "ok", data: { schema_version: 1, plan_id: planId, job_id: null },
+      })));
       server.use(http.get(`/api/v1/recovery-plans/${planId}`, () => HttpResponse.json({
         code: 0,
         message: "ok",

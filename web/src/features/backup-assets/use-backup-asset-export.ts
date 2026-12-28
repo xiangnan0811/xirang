@@ -43,7 +43,7 @@ export interface BackupAssetExportCreateOptions {
   archiveProfile: BackupExportArchiveProfile;
 }
 
-export type BackupAssetExportError = "forbidden" | "not_found" | "unavailable" | "invalid" | "canceled" | "secure_transport_required" | "totp_required" | "auth_transitioning";
+export type BackupAssetExportError = "forbidden" | "not_found" | "unavailable" | "invalid" | "canceled" | "secure_transport_required" | "totp_required" | "auth_transitioning" | "outcome_unknown";
 
 export interface BackupAssetExportState {
   phase: BackupAssetExportPhase;
@@ -52,6 +52,7 @@ export interface BackupAssetExportState {
   job: BackupExportJob | null;
   ticket: BackupExportDownloadTicket | null;
   error: BackupAssetExportError | null;
+  unresolvedCreate: boolean;
   announcement: string | null;
 }
 
@@ -62,6 +63,8 @@ export interface UseBackupAssetExportOptions {
   totpEnabled?: boolean;
   authTransitioning?: boolean;
   exportJobId?: string;
+  receiptKey?: string;
+  receipts?: Map<string, Promise<string | null>>;
   onRouteChange: (exportJobId: string | null, options: { replace: boolean }) => void;
   onDownloadTicket?: (ticket: BackupExportDownloadTicket) => void;
   api?: BackupAssetExportApi;
@@ -81,24 +84,9 @@ const TTL_THRESHOLDS = [
 ] as const;
 const ITEM_PAGE_SIZE = 100;
 const MAX_RETAINED_ITEMS = 200;
+const receiptSessions = new WeakMap<Promise<string | null>, { generation: number; token: string; selectionKey: string }>();
 
 type BackupExportItem = BackupExportJob["items"][number];
-
-interface PendingExportCreate {
-  input: BackupExportCreateInput;
-}
-
-interface PendingCreateTeardownReconciliation {
-  input: BackupExportCreateInput;
-  operation: number;
-  reconcile: () => void;
-}
-
-type CreateRetryBackoff =
-  | { operation: number; ambiguity: "definitive" }
-  | { operation: number; ambiguity: "ambiguous"; reconcile: () => void };
-
-type CreateAttemptProvenance = "initial" | "definitive_retry" | "ambiguous_retry";
 
 function initialState(): BackupAssetExportState {
   return {
@@ -108,6 +96,7 @@ function initialState(): BackupAssetExportState {
     job: null,
     ticket: null,
     error: null,
+    unresolvedCreate: false,
     announcement: null,
   };
 }
@@ -172,23 +161,6 @@ function classifyError(error: unknown): BackupAssetExportError {
     if (error.status === 401) return "forbidden";
   }
   return "unavailable";
-}
-
-async function reconcileCanceledCreate(api: BackupAssetExportApi, token: string, jobId: string): Promise<void> {
-  try {
-    await api.cancel(token, jobId, new AbortController().signal);
-  } catch {
-    // A closed panel must not be restored when background cancellation fails.
-  }
-}
-
-function isAmbiguousCreateFailure(error: unknown): boolean {
-  if (error instanceof ApiError) return error.status >= 500 && error.status < 600;
-  if (error instanceof TypeError) return true;
-  return (
-    (typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "AbortError") ||
-    (error instanceof Error && error.name === "AbortError")
-  );
 }
 
 function retryDelay(error: unknown, retryCount: number): number | null {
@@ -272,7 +244,8 @@ function mergeItemWindows(
     const existingById = byId.get(item.id);
     const existingIdForOrdinal = idForOrdinal.get(item.ordinal);
     if (
-      (existingById !== undefined && existingById.ordinal !== item.ordinal) ||
+      (existingById !== undefined && (existingById.ordinal !== item.ordinal ||
+        existingById.ref?.recoveryPointId !== item.ref?.recoveryPointId || existingById.ref?.entryId !== item.ref?.entryId)) ||
       (existingIdForOrdinal !== undefined && existingIdForOrdinal !== item.id)
     ) {
       return null;
@@ -284,7 +257,9 @@ function mergeItemWindows(
 }
 
 function mergeStatusItemWindow(current: BackupExportJob | null, status: BackupExportJob): BackupExportJob {
-  if (!current || !hasSameJobIdentity(current, status) || current.items.length === 0 || status.items.length === 0) {
+  if (!current || !hasSameJobIdentity(current, status) || current.items.length === 0 || status.items.length === 0 ||
+      current.executionState !== status.executionState || current.attempt?.attemptNumber !== status.attempt?.attemptNumber ||
+      current.packedCount !== status.packedCount || current.skippedCount !== status.skippedCount || current.failedCount !== status.failedCount) {
     return status;
   }
   const highestStatusOrdinal = Math.max(...status.items.map((item) => item.ordinal));
@@ -301,7 +276,9 @@ function mergeStatusItemWindow(current: BackupExportJob | null, status: BackupEx
 function mergeItemPage(current: BackupExportJob, page: BackupExportJob): BackupExportJob | null {
   if (
     !hasSameJobIdentity(current, page) ||
-    page.items.length === 0
+    current.attempt?.attemptNumber !== page.attempt?.attemptNumber ||
+    page.items.length === 0 || current.items.length === 0 ||
+    page.items[0].ordinal !== current.items[current.items.length - 1].ordinal + 1
   ) {
     return null;
   }
@@ -332,15 +309,20 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
   const retryRef = useRef(0);
   const createInFlightRef = useRef(false);
   const createOperationRef = useRef<number | null>(null);
-  const pendingCreateRef = useRef<PendingExportCreate | null>(null);
-  const pendingCreateTeardownRef = useRef<PendingCreateTeardownReconciliation | null>(null);
+  const replacementSourceRef = useRef<string | null>(null);
   const itemRequestRef = useRef(0);
-  const canceledCreateOperationsRef = useRef(new Set<number>());
-  const createRetryRef = useRef<CreateRetryBackoff | null>(null);
   const loadedRouteRef = useRef<string | null>(null);
   const previousJobRef = useRef<BackupExportJob | null>(null);
   const announcementsRef = useRef(new Set<string>());
   const pendingResumeRef = useRef(false);
+  const selectionContextRef = useRef<{
+    key: string;
+    receipts: Map<string, Promise<string | null>>;
+    generation: number;
+    token: string | null;
+    selectionKey: string;
+    estimate: BackupAssetExportEstimate;
+  } | null>(null);
   const authTransitioningRef = useRef(options.authTransitioning === true);
   authTransitioningRef.current = options.authTransitioning === true;
   const now = options.now ?? Date.now;
@@ -377,32 +359,10 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
   }, [abortItemRequest, clearTimer]);
 
   const cancelPendingCreate = useCallback((): boolean => {
-    const createOperation = createOperationRef.current;
-    if (createOperation === null || canceledCreateOperationsRef.current.has(createOperation)) return false;
-    canceledCreateOperationsRef.current.add(createOperation);
-    const retry = createRetryRef.current;
+    if (createOperationRef.current === null) return false;
+    createOperationRef.current = null;
     abortCurrent();
     operationRef.current += 1;
-    if (retry?.operation === createOperation) {
-      createRetryRef.current = null;
-      if (retry.ambiguity === "ambiguous") {
-        retry.reconcile();
-      } else {
-        canceledCreateOperationsRef.current.delete(createOperation);
-        retryRef.current = 0;
-        if (createOperationRef.current === createOperation) createOperationRef.current = null;
-      }
-    }
-    return true;
-  }, [abortCurrent]);
-
-  const reconcilePendingCreateOnUnmount = useCallback((): boolean => {
-    const pending = pendingCreateTeardownRef.current;
-    if (pending === null || canceledCreateOperationsRef.current.has(pending.operation)) return false;
-    canceledCreateOperationsRef.current.add(pending.operation);
-    abortCurrent();
-    operationRef.current += 1;
-    pending.reconcile();
     return true;
   }, [abortCurrent]);
 
@@ -449,12 +409,12 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
     return module.createBackupExportsApi();
   }, [options.api]);
 
-  const applyJob = useCallback((job: BackupExportJob, operation: number) => {
+  const applyJob = useCallback((job: BackupExportJob, operation: number, resetItems = false) => {
     if (operation !== operationRef.current) return;
     const authoritativeJob = locallyExpiredReadyJob(job, now())
       ? { ...job, canDownload: false }
       : job;
-    const visibleJob = mergeStatusItemWindow(stateRef.current.job, authoritativeJob);
+    const visibleJob = resetItems ? authoritativeJob : mergeStatusItemWindow(stateRef.current.job, authoritativeJob);
     const previous = previousJobRef.current;
     const announcement = announcementFor(visibleJob, previous, now(), announcementsRef.current);
     if (announcement) recordAnnouncement(announcementsRef.current, announcement);
@@ -490,10 +450,17 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
     operation = operationRef.current,
     force = false,
     preserveVisibleState = false,
+    resetItems = false,
   ): Promise<void> => {
     if (routeJobIdRef.current !== undefined && routeJobIdRef.current !== jobId) return;
     const pendingCreate = createOperationRef.current;
-    if (pendingCreate !== null && !canceledCreateOperationsRef.current.has(pendingCreate)) {
+    if (pendingCreate !== null && replacementSourceRef.current === jobId) return;
+    if (pendingCreate !== null) {
+      if (replacementSourceRef.current !== null) {
+        selectionContextRef.current = null;
+        replacementSourceRef.current = null;
+        updateState((current) => ({ ...current, selection: [] }));
+      }
       cancelPendingCreate();
       operation = operationRef.current;
     }
@@ -533,7 +500,7 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
         return;
       }
       retryRef.current = 0;
-      applyJob(job, operation);
+      applyJob(job, operation, resetItems);
       schedulePoll(job, operation, () => { void loadStatus(jobId, operation); });
     } catch (error) {
       if (!isCurrentStatusRequest(controller, jobId, operation, request)) return;
@@ -561,38 +528,63 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
       operationRef.current += 1;
     }
     previousJobRef.current = null;
+    replacementSourceRef.current = null;
     announcementsRef.current.clear();
     pendingResumeRef.current = false;
     const selection = cloneRefs(refs);
+    const { receipts, receiptKey } = options;
+    const selectionKey = selection.map((ref) => `${ref.recoveryPointId}:${ref.entryId}`).sort().join(",");
+    const selectionEstimate = {
+      count: selection.length,
+      logicalBytes: Number.isSafeInteger(estimate.logicalBytes) && estimate.logicalBytes >= 0 ? estimate.logicalBytes : 0,
+    };
+    selectionContextRef.current = receiptKey && receipts
+      ? { key: receiptKey, receipts, generation: backupAuthGeneration(), token: options.token, selectionKey, estimate: selectionEstimate }
+      : null;
+    const storedReceipt = receiptKey && receipts?.get(receiptKey);
+    const receiptSession = storedReceipt && receiptSessions.get(storedReceipt);
+    const receipt = storedReceipt && receiptSession && receiptSession.generation === backupAuthGeneration() &&
+      receiptSession.token === options.token && receiptSession.selectionKey === selectionKey && options.role === "admin" ? storedReceipt : undefined;
+    if (storedReceipt && !receipt && receiptKey && receipts &&
+        (!receiptSession || receiptSession.generation !== backupAuthGeneration() || receiptSession.token !== options.token)) {
+      receipts.delete(receiptKey);
+    }
+    if (receipt) {
+      const operation = operationRef.current;
+      const generation = backupAuthGeneration();
+      void receipt.then((id) => {
+        if (operation !== operationRef.current || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+        if (id) {
+          options.onRouteChange(id, { replace: false });
+          void loadStatus(id, operation, true);
+        } else {
+          updateState((value) => receiptKey && receipts?.get(receiptKey) === receipt
+            ? { ...value, phase: "error", error: "outcome_unknown", unresolvedCreate: true }
+            : { ...value, phase: "review", error: "unavailable" });
+        }
+      });
+    }
     updateState({
-      phase: "review",
+      phase: receipt ? "creating" : "review",
       selection,
-      estimate: {
-        count: selection.length,
-        logicalBytes: Number.isSafeInteger(estimate.logicalBytes) && estimate.logicalBytes >= 0 ? estimate.logicalBytes : 0,
-      },
+      estimate: selectionEstimate,
       job: null,
       ticket: null,
       error: null,
+      unresolvedCreate: false,
       announcement: null,
     });
-  }, [abortCurrent, cancelPendingCreate, updateState]);
+  }, [abortCurrent, cancelPendingCreate, loadStatus, options, updateState]);
 
   const create = useCallback(async (createOptions: BackupAssetExportCreateOptions) => {
     const current = stateRef.current;
-    if (createInFlightRef.current || current.phase === "creating") return;
+    if (createInFlightRef.current || current.phase === "creating" || current.unresolvedCreate) return;
     const token = options.token;
-    const pendingCreate = pendingCreateRef.current;
     if (!token || options.role !== "admin") {
       updateState((value) => ({ ...value, phase: "error", error: "forbidden" }));
       return;
     }
-    if (
-      (!pendingCreate && (current.phase !== "review" || current.selection.length === 0)) ||
-      (pendingCreate && current.phase !== "review" && current.phase !== "error") ||
-      !options.ensureStepUpProof ||
-      !validCreateOptions(createOptions)
-    ) {
+    if (current.phase !== "review" || current.selection.length === 0 || !options.ensureStepUpProof || !validCreateOptions(createOptions)) {
       updateState((value) => ({ ...value, phase: "error", error: "invalid" }));
       return;
     }
@@ -602,9 +594,9 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
       updateState((value) => ({ ...value, error: denial }));
       return;
     }
-    let createGeneration: number;
+    let generation: number;
     try {
-      createGeneration = beginBackupSensitiveAction(sensitive);
+      generation = beginBackupSensitiveAction(sensitive);
     } catch (error) {
       updateState((value) => ({ ...value, error: classifyError(error) }));
       return;
@@ -613,215 +605,69 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
     abortCurrent();
     createInFlightRef.current = true;
     createOperationRef.current = operation;
-    createRetryRef.current = null;
     const controller = new AbortController();
     controllerRef.current = controller;
-    retryRef.current = 0;
-    updateState((value) => ({ ...value, phase: "creating", error: null, ticket: null }));
-    const input: BackupExportCreateInput = pendingCreate?.input ?? {
+    const input: BackupExportCreateInput = {
       selection: { schemaVersion: 1, kind: "explicit", refs: current.selection.map((ref) => ({ ...ref })) },
       archiveFormat: createOptions.archiveFormat,
       archiveProfile: createOptions.archiveProfile,
       idempotencyKey: randomIdempotencyKey(),
     };
-    const clearPendingCreate = () => {
-      if (pendingCreateRef.current?.input === input) pendingCreateRef.current = null;
-      if (pendingCreateTeardownRef.current?.input === input) pendingCreateTeardownRef.current = null;
-    };
-    const finishCreate = () => {
-      if (operation === operationRef.current) createInFlightRef.current = false;
-      if (createOperationRef.current === operation) createOperationRef.current = null;
-      if (createRetryRef.current?.operation === operation) createRetryRef.current = null;
-    };
+    updateState((value) => ({ ...value, phase: "creating", error: null, ticket: null }));
+    let requested = false;
     try {
       const api = await getApi();
-      if (canceledCreateOperationsRef.current.delete(operation)) {
-        finishCreate();
+      if (operation !== operationRef.current || controller.signal.aborted) return;
+      if (!backupSensitiveCurrent(generation) || authTransitioningRef.current) throw new StepUpPausedError();
+      const proof = await options.ensureStepUpProof(STEP_UP_ACTIONS.assetExportCreate, { persist: false, reuseCached: false });
+      if (operation !== operationRef.current || controller.signal.aborted) return;
+      if (!backupSensitiveCurrent(generation) || authTransitioningRef.current) throw new StepUpPausedError();
+      requested = true;
+      const context = selectionContextRef.current;
+      const receiptContext = context && context.generation === generation && context.token === token ? context : null;
+      // A dispatched create can outlive the dialog. Retain only its opaque handle, never the proof or response.
+      const submission = api.create(token, input, proof, receiptContext ? undefined : controller.signal);
+      if (receiptContext) {
+        const { key, receipts } = receiptContext;
+        const previousReceipt = receipts.get(key);
+        const receipt = submission.then(({ job }) => job.id, (error: unknown) => {
+          if (error instanceof ApiError && error.status < 500 && error.status !== 408 && receipts.get(key) === receipt) {
+            if (previousReceipt) receipts.set(key, previousReceipt);
+            else receipts.delete(key);
+          }
+          return null;
+        });
+        receiptSessions.set(receipt, { generation, token, selectionKey: receiptContext.selectionKey });
+        receipts.set(key, receipt);
+      }
+      const result = await submission;
+      if (operation !== operationRef.current || controller.signal.aborted) return;
+      if (!backupSensitiveCurrent(generation) || authTransitioningRef.current) {
+        updateState((value) => ({ ...value, phase: "error", error: "outcome_unknown", unresolvedCreate: true }));
         return;
       }
-      if (operation !== operationRef.current || controller.signal.aborted) {
-        finishCreate();
-        return;
-      }
-      const takeFreshProof = async () => {
-        if (!backupSensitiveCurrent(createGeneration) || authTransitioningRef.current) {
-          throw new StepUpPausedError();
-        }
-        const proof = await options.ensureStepUpProof!(
-          STEP_UP_ACTIONS.assetExportCreate,
-          { persist: false, reuseCached: false },
-        );
-        if (!backupSensitiveCurrent(createGeneration) || authTransitioningRef.current) {
-          throw new StepUpPausedError();
-        }
-        return proof;
-      };
-      const reconcileAmbiguousCreate = async () => {
-        if (!backupSensitiveCurrent(createGeneration) || authTransitioningRef.current) return;
-        let replayRequested = false;
-        try {
-          const proof = await takeFreshProof();
-          if (!backupSensitiveCurrent(createGeneration) || authTransitioningRef.current) return;
-          replayRequested = true;
-          const replay = await api.create(token, input, proof, new AbortController().signal);
-          clearPendingCreate();
-          if (canceledCreateOperationsRef.current.delete(operation)) {
-            await reconcileCanceledCreate(api, token, replay.job.id);
-          }
-        } catch (error) {
-          if (replayRequested && !isAmbiguousCreateFailure(error)) clearPendingCreate();
-          canceledCreateOperationsRef.current.delete(operation);
-        } finally {
-          finishCreate();
-        }
-      };
-      const attempt = async (retryCount: number, provenance: CreateAttemptProvenance): Promise<void> => {
-        let proof: string;
-        try {
-          proof = await takeFreshProof();
-        } catch (error) {
-          const denial = backupSensitiveDenialFromError(error);
-          if (denial) {
-            finishCreate();
-            updateState((value) => ({ ...value, phase: "error", error: denial }));
-            return;
-          }
-          if (canceledCreateOperationsRef.current.has(operation)) {
-            if (provenance === "ambiguous_retry") await reconcileAmbiguousCreate();
-            else {
-              canceledCreateOperationsRef.current.delete(operation);
-              finishCreate();
-            }
-            return;
-          }
-          if (controller.signal.aborted || operation !== operationRef.current) {
-            finishCreate();
-            return;
-          }
-          finishCreate();
-          updateState((value) => ({ ...value, phase: "error", error: classifyError(error) }));
-          return;
-        }
-        if (canceledCreateOperationsRef.current.has(operation)) {
-          if (provenance === "ambiguous_retry") await reconcileAmbiguousCreate();
-          else {
-            canceledCreateOperationsRef.current.delete(operation);
-            finishCreate();
-          }
-          return;
-        }
-        if (controller.signal.aborted || operation !== operationRef.current) {
-          finishCreate();
-          return;
-        }
-        try {
-          if (pendingCreateRef.current?.input !== input) pendingCreateRef.current = { input };
-          pendingCreateTeardownRef.current = {
-            input,
-            operation,
-            reconcile: () => { void reconcileAmbiguousCreate(); },
-          };
-          if (!backupSensitiveCurrent(createGeneration) || authTransitioningRef.current) {
-            finishCreate();
-            updateState((value) => ({ ...value, phase: "error", error: "auth_transitioning" }));
-            return;
-          }
-          const result = await api.create(token, input, proof, controller.signal);
-          clearPendingCreate();
-          if (!backupSensitiveCurrent(createGeneration) || authTransitioningRef.current) {
-            finishCreate();
-            return;
-          }
-          if (canceledCreateOperationsRef.current.delete(operation)) {
-            finishCreate();
-            await reconcileCanceledCreate(api, token, result.job.id);
-            return;
-          }
-          if (operation !== operationRef.current || controller.signal.aborted) {
-            finishCreate();
-            return;
-          }
-          finishCreate();
-          retryRef.current = 0;
-          applyJob(result.job, operation);
-          if (options.exportJobId !== result.job.id) options.onRouteChange(result.job.id, { replace: false });
-          schedulePoll(result.job, operation, () => { void loadStatus(result.job.id, operation); });
-        } catch (error) {
-          const ambiguous = provenance === "ambiguous_retry" || isAmbiguousCreateFailure(error);
-          if (canceledCreateOperationsRef.current.has(operation)) {
-            if (ambiguous) await reconcileAmbiguousCreate();
-            else {
-              canceledCreateOperationsRef.current.delete(operation);
-              clearPendingCreate();
-              finishCreate();
-            }
-            return;
-          }
-          if (controller.signal.aborted || operation !== operationRef.current) {
-            finishCreate();
-            return;
-          }
-          const delay = retryDelay(error, retryCount);
-          if (delay !== null) {
-            if (!ambiguous) clearPendingCreate();
-            retryRef.current = retryCount + 1;
-            const retry: CreateRetryBackoff = ambiguous
-              ? { operation, ambiguity: "ambiguous", reconcile: () => { void reconcileAmbiguousCreate(); } }
-              : { operation, ambiguity: "definitive" };
-            createRetryRef.current = retry;
-            timerRef.current = setTimeout(() => {
-              if (createRetryRef.current?.operation === operation) createRetryRef.current = null;
-              if (canceledCreateOperationsRef.current.has(operation)) {
-                if (retry.ambiguity === "ambiguous") {
-                  retry.reconcile();
-                } else {
-                  canceledCreateOperationsRef.current.delete(operation);
-                  retryRef.current = 0;
-                  finishCreate();
-                }
-                return;
-              }
-              void attempt(
-                retryCount + 1,
-                retry.ambiguity === "ambiguous" ? "ambiguous_retry" : "definitive_retry",
-              );
-            }, delay);
-            return;
-          }
-          if (isAmbiguousCreateFailure(error) && retryCount < 3) {
-            await attempt(retryCount + 1, "ambiguous_retry");
-            return;
-          }
-          if (!ambiguous) clearPendingCreate();
-          finishCreate();
-          updateState((value) => ({ ...value, phase: ambiguous ? "review" : "error", error: classifyError(error) }));
-        }
-      };
-      await attempt(0, "initial");
+      retryRef.current = 0;
+      applyJob(result.job, operation);
+      if (options.exportJobId !== result.job.id) options.onRouteChange(result.job.id, { replace: false });
+      schedulePoll(result.job, operation, () => { void loadStatus(result.job.id, operation); });
     } catch (error) {
-      if (canceledCreateOperationsRef.current.delete(operation)) {
-        finishCreate();
-        return;
-      }
-      if (controller.signal.aborted || operation !== operationRef.current) {
-        finishCreate();
-        return;
-      }
-      const denial = backupSensitiveDenialFromError(error);
-      if (!denial) clearPendingCreate();
-      finishCreate();
-      updateState((value) => ({ ...value, phase: "error", error: classifyError(error) }));
+      if (controller.signal.aborted || operation !== operationRef.current) return;
+      const unknown = requested && (!(error instanceof ApiError) || error.status === 408 || error.status >= 500);
+      updateState((value) => ({
+        ...value,
+        phase: "error",
+        error: unknown ? "outcome_unknown" : classifyError(error),
+        unresolvedCreate: unknown,
+      }));
+    } finally {
+      if (operation === operationRef.current) createInFlightRef.current = false;
+      if (createOperationRef.current === operation) createOperationRef.current = null;
     }
   }, [abortCurrent, applyJob, getApi, loadStatus, options, schedulePoll, updateState]);
 
   const cancel = useCallback(async () => {
     const job = stateRef.current.job;
-    if (!job) {
-      if (cancelPendingCreate()) {
-        updateState((value) => ({ ...value, phase: "review", error: null, ticket: null }));
-      }
-      return;
-    }
+    if (!job) return;
     if (!options.token || !job.canCancel) return;
     const operation = ++operationRef.current;
     abortCurrent();
@@ -839,7 +685,7 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
       if (clearInaccessibleJob(error)) return;
       updateState((value) => ({ ...value, phase: "error", error: classifyError(error) }));
     }
-  }, [abortCurrent, applyJob, cancelPendingCreate, clearInaccessibleJob, getApi, loadStatus, options.token, schedulePoll, updateState]);
+  }, [abortCurrent, applyJob, clearInaccessibleJob, getApi, loadStatus, options.token, schedulePoll, updateState]);
 
   const download = useCallback(async () => {
     const job = stateRef.current.job;
@@ -864,6 +710,7 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
     const controller = new AbortController();
     controllerRef.current?.abort();
     controllerRef.current = controller;
+    updateState((value) => ({ ...value, error: null, announcement: null }));
     try {
       const proof = await options.ensureStepUpProof(STEP_UP_ACTIONS.assetExportDownload, { persist: false, reuseCached: false });
       if (!backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
@@ -881,6 +728,7 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
         anchor.download = downloadFilename(job);
         anchor.rel = "noreferrer";
         anchor.click();
+        updateState((value) => ({ ...value, error: null, announcement: "download_handoff" }));
       }
     } catch (error) {
       if (!controller.signal.aborted && operation === operationRef.current) {
@@ -894,14 +742,15 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
 
   const reload = useCallback(async () => {
     const id = stateRef.current.job?.id ?? options.exportJobId;
-    if (id) await loadStatus(id, operationRef.current, true);
+    if (id) await loadStatus(id, operationRef.current, true, false, true);
   }, [loadStatus, options.exportJobId]);
 
   const loadMoreItems = useCallback(async () => {
     const current = stateRef.current.job;
-    if (!current || !current.nextCursor || !options.token) {
+    if (!current || !current.nextCursor || !options.token || authTransitioningRef.current) {
       return;
     }
+    const generation = backupAuthGeneration();
     const operation = operationRef.current;
     const request = itemRequestRef.current + 1;
     itemRequestRef.current = request;
@@ -910,14 +759,22 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
     itemControllerRef.current = controller;
     try {
       const api = await getApi();
+      if (!isCurrentItemRequest(controller, operation, request) || authTransitioningRef.current || !backupSensitiveCurrent(generation)) return;
       const page = await api.status(options.token, current.id, {
         cursor: current.nextCursor,
         limit: ITEM_PAGE_SIZE,
         signal: controller.signal,
       });
-      if (!isCurrentItemRequest(controller, operation, request)) return;
+      if (!isCurrentItemRequest(controller, operation, request) || authTransitioningRef.current || !backupSensitiveCurrent(generation)) return;
       const latest = stateRef.current.job;
-      const merged = latest ? mergeItemPage(latest, page) : null;
+      if (latest?.nextCursor !== current.nextCursor || latest.executionState !== current.executionState ||
+          latest.attempt?.attemptNumber !== current.attempt?.attemptNumber ||
+          latest.packedCount !== current.packedCount || latest.skippedCount !== current.skippedCount || latest.failedCount !== current.failedCount) return;
+      if (page.executionState !== current.executionState) {
+        void loadStatus(current.id, operation, true);
+        return;
+      }
+      const merged = mergeItemPage(latest, page);
       if (!merged) {
         updateState((value) => ({ ...value, phase: "error", error: "invalid" }));
         return;
@@ -925,11 +782,11 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
       previousJobRef.current = merged;
       updateState((value) => ({ ...value, job: merged, error: null }));
     } catch (error) {
-      if (!isCurrentItemRequest(controller, operation, request)) return;
+      if (!isCurrentItemRequest(controller, operation, request) || authTransitioningRef.current || !backupSensitiveCurrent(generation)) return;
       if (clearInaccessibleJob(error)) return;
       updateState((value) => ({ ...value, phase: "error", error: classifyError(error) }));
     }
-  }, [clearInaccessibleJob, getApi, isCurrentItemRequest, options.token, updateState]);
+  }, [clearInaccessibleJob, getApi, isCurrentItemRequest, loadStatus, options.token, updateState]);
 
   const hydrate = useCallback((job: BackupExportJob) => {
     if (!cancelPendingCreate()) {
@@ -941,6 +798,27 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
     applyJob(job, operationRef.current);
     schedulePoll(job, operationRef.current, () => { void loadStatus(job.id, operationRef.current); });
   }, [abortCurrent, applyJob, cancelPendingCreate, loadStatus, schedulePoll]);
+
+  const canStartNew = Boolean(
+    state.job && !state.unresolvedCreate && state.selection.length > 0 && selectionContextRef.current &&
+    selectionContextRef.current.generation === backupAuthGeneration() &&
+    selectionContextRef.current.token === options.token && options.token &&
+    options.role === "admin" && !options.authTransitioning,
+  );
+  const startNew = useCallback(() => {
+    const context = selectionContextRef.current;
+    const current = stateRef.current;
+    if (!context || !current.job || current.unresolvedCreate || current.selection.length === 0 ||
+        context.generation !== backupAuthGeneration() || context.token !== options.token ||
+        !options.token || options.role !== "admin" || options.authTransitioning) return;
+    abortCurrent();
+    operationRef.current += 1;
+    replacementSourceRef.current = current.job.id;
+    previousJobRef.current = null;
+    announcementsRef.current.clear();
+    pendingResumeRef.current = false;
+    updateState({ ...initialState(), phase: "review", selection: current.selection, estimate: context.estimate });
+  }, [abortCurrent, options.authTransitioning, options.role, options.token, updateState]);
 
   const dismiss = useCallback(() => {
     if (!cancelPendingCreate()) {
@@ -1031,9 +909,13 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
   }, [loadStatus, now, state.announcement, state.job, updateState]);
 
   useEffect(() => () => {
-    if (!cancelPendingCreate() && !reconcilePendingCreateOnUnmount()) abortCurrent();
-    if (ttlTimerRef.current !== null) clearTimeout(ttlTimerRef.current);
-  }, [abortCurrent, cancelPendingCreate, reconcilePendingCreateOnUnmount]);
+    loadedRouteRef.current = null;
+    if (!cancelPendingCreate()) {
+      abortCurrent();
+      operationRef.current += 1;
+    }
+    clearTimeout(ttlTimerRef.current ?? undefined);
+  }, [abortCurrent, cancelPendingCreate]);
 
-  return { state, open, create, cancel, download, reload, loadMoreItems, hydrate, dismiss };
+  return { state, open, create, cancel, download, reload, loadMoreItems, hydrate, dismiss, canStartNew, startNew };
 }

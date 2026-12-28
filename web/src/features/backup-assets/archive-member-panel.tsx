@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from "react";
-import { Archive, CircleAlert, Download, Loader2, RefreshCw, Square } from "lucide-react";
+import { Archive, CircleAlert, Download, RefreshCw, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
@@ -14,7 +14,7 @@ import { useClientPagination } from "@/hooks/use-client-pagination";
 import { formatBytes } from "@/lib/utils";
 import type { AssetRef, BackupArchiveIndexEntry, BackupExportDownloadTicket } from "@/types/domain";
 
-import { useBackupArchive, type BackupArchiveApi } from "./use-backup-archive";
+import { useBackupArchive, type BackupArchiveApi, type BackupArchiveReceipt } from "./use-backup-archive";
 import { ContentTransportGuidance } from "./content-transport-guidance";
 
 const ARCHIVE_MEMBER_PAGE_SIZE = 100;
@@ -35,6 +35,7 @@ export interface ArchiveMemberPanelProps {
   onPrepareDownload: (ref: AssetRef) => void | Promise<void>;
   onDownloadTicket?: (ticket: BackupExportDownloadTicket) => void;
   onDismissHandlerRegister?: (handler: () => void) => () => void;
+  receiptRef?: { current: BackupArchiveReceipt | null };
   api?: BackupArchiveApi;
 }
 
@@ -47,6 +48,7 @@ export function ArchiveMemberPanel({
   onPrepareDownload,
   onDownloadTicket,
   onDismissHandlerRegister,
+  receiptRef,
   api,
 }: ArchiveMemberPanelProps) {
   const { t } = useTranslation();
@@ -58,6 +60,7 @@ export function ArchiveMemberPanel({
     totpEnabled: runtime.totpEnabled,
     authTransitioning: runtime.authTransitioning,
     api,
+    receiptRef,
     contentAvailable,
     downloadAllowed,
     online,
@@ -96,17 +99,24 @@ export function ArchiveMemberPanel({
             : `backupAssets.archive.error.${controller.state.error ?? "unavailable"}`))}
           {secureTransport ? <ContentTransportGuidance authRole={runtime.role} /> : null}
         </InlineAlert>
+        {controller.state.selectedMemberId ? (
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t("backupAssets.archive.requestedMember", { name: selected?.displayName ?? controller.state.selectedMemberId })}
+          </p>
+        ) : null}
         <div className="mt-3 flex flex-wrap justify-end gap-2">
-          {controller.state.requestId ? (
+          {controller.state.requestId && controller.state.error !== "cancel_unknown" ? (
             <Button type="button" variant="outline" size="sm" onClick={() => void controller.cancel()}>
               <Square className="size-3.5" aria-hidden />
               {t("backupAssets.archive.cancel")}
             </Button>
           ) : null}
-          <Button type="button" variant="outline" size="sm" onClick={() => void controller.reload()}>
-            <RefreshCw className="size-4" aria-hidden />
-            {t("backupAssets.archive.reload")}
-          </Button>
+          {controller.state.error !== "create_unknown" ? (
+            <Button type="button" variant="outline" size="sm" onClick={() => void controller.reload()}>
+              <RefreshCw className="size-4" aria-hidden />
+              {t(controller.state.requestId ? "backupAssets.archive.checkStatus" : "backupAssets.archive.reload")}
+            </Button>
+          ) : null}
         </div>
       </div>
     );
@@ -188,11 +198,17 @@ export function ArchiveMemberPanel({
       </div>
 
       <footer className="flex min-h-12 flex-wrap items-center justify-end gap-2 border-t border-border px-4 py-2">
-        {controller.state.phase === "creating" || controller.state.phase === "active" ? (
+        {controller.state.phase === "creating" ? (
+          <p role="status" className="basis-full text-xs text-muted-foreground">{t("backupAssets.archive.creating")}</p>
+        ) : null}
+        {controller.state.phase === "active" && controller.state.requestId ? (
           <Button type="button" variant="outline" size="sm" onClick={() => void controller.cancel()}>
-            {controller.state.phase === "creating" ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <Square className="size-3.5" aria-hidden />}
+            <Square className="size-3.5" aria-hidden />
             {t("backupAssets.archive.cancel")}
           </Button>
+        ) : null}
+        {controller.state.status?.state === "ready" && downloadAllowed && !onDownloadTicket ? (
+          <p className="basis-full text-xs text-muted-foreground">{t("backupAssets.preview.downloadCheck")}</p>
         ) : null}
         {controller.state.status?.state === "ready" && downloadAllowed ? (
           <Button type="button" size="sm" onClick={() => void controller.download()}>

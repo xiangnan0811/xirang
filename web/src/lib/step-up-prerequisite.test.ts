@@ -23,6 +23,13 @@ describe("step-up prerequisite", () => {
 });
 
 describe("security return navigation", () => {
+  it("retains only an exact safe task link for explicit continuation", () => {
+    expect(securityReturnPath("/app/tasks?taskIds=42")).toBe("/app/tasks?taskIds=42");
+    for (const query of ["42&run=1", "42#secret", "0", "1,2", "9007199254740992"]) {
+      expect(securityReturnPath(`/app/tasks?taskIds=${query}`)).toBe("/app/tasks");
+    }
+  });
+
   it.each([
     "/app/nodes", "/app/tasks", "/app/ssh-keys", "/app/notifications",
     "/app/backups/recovery", "/app/backups/data", "/app/settings",

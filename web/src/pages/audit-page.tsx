@@ -1,22 +1,24 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
+import { useAuditResults } from "./hooks/use-audit-results";
+import { useReadScope } from "@/hooks/use-read-scope";
 import { useTranslation } from "react-i18next";
 import { Download, RefreshCw, Search } from "lucide-react";
 import { Navigate } from "react-router-dom";
 import { AccessDeniedRedirect } from "@/components/access-denied-navigation";
 import { useAuth } from "@/context/auth-context.hooks";
-import { ApiError, apiClient } from "@/lib/api/client";
-import { resolveTimeRange, type TimeRange } from "@/lib/time-range";
-import { getErrorMessage } from "@/lib/utils";
+import { apiClient } from "@/lib/api/client";
+import { type TimeRange } from "@/lib/time-range";
 import type { AuditLogRecord } from "@/types/domain";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
+import { LoadingState } from "@/components/ui/loading-state";
 import { Select } from "@/components/ui/select";
 import { PageHero } from "@/components/ui/page-hero";
 import { Pagination } from "@/components/ui/pagination";
-import { toast } from "@/components/ui/toast-sonner";
+
 
 const pageSize = 30;
 
@@ -67,35 +69,36 @@ function methodBadge(method: string) {
 
 export function AuditPage() {
   const { token, role, authTransitioning } = useAuth();
-  if (authTransitioning) return null;
+  const scope = useReadScope(token);
+  if (authTransitioning || scope.transitioning) return null;
   if (role !== "admin") {
     if (token && (role === "operator" || role === "viewer")) return <AccessDeniedRedirect sourcePath="/app/audit" />;
     return <Navigate to="/app/overview" replace />;
   }
-  return <AuditPageContent key={token ?? ""} />;
+  return <AuditPageContent key={scope.key} />;
 }
 
 function AuditPageContent() {
   const { t } = useTranslation();
   const { token } = useAuth();
-  const [rows, setRows] = useState<AuditLogRecord[]>([]);
-  const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(false);
-  const [exporting, setExporting] = useState(false);
+
   const [keyword, setKeyword] = useState("");
   const [method, setMethod] = useState("all");
   const [timeRange, setTimeRange] = useState<TimeRange>("24h");
 
-  const autoLoadKeyRef = useRef("");
-  const requestLifetimeRef = useRef({ mounted: true, loadId: 0, exportId: 0 });
-  useEffect(() => {
-    const lifetime = requestLifetimeRef.current;
-    lifetime.mounted = true;
-    return () => {
-      lifetime.mounted = false;
-    };
-  }, []);
+  const filterKey = JSON.stringify([timeRange, keyword, method]);
+  const buildFilters = (page?: number) => ({
+    path: keyword.trim() || undefined,
+    method: method === "all" ? undefined : method,
+
+    pageSize: page ? pageSize : 5000,
+    ...(page ? { page } : {}),
+  });
+  const { rows, total, page, loading, ready, load, loadError, exportError, exporting, exportCSV } = useAuditResults<AuditLogRecord>({
+    domain: "audit", token, filterKey, timeRange,
+    read: (session, next, bounds) => apiClient.getAuditLogs(session, { ...buildFilters(next), ...bounds }),
+    download: (session, bounds) => apiClient.exportAuditLogsCSV(session, { ...buildFilters(), ...bounds }),
+  });
 
   const auditStats = useMemo(() => {
     let writeOps = 0;
@@ -120,99 +123,7 @@ function AuditPageContent() {
     return { writeOps, readOps, errorStatus };
   }, [rows]);
 
-  const load = async (nextPage: number) => {
-    if (!token) {
-      toast.error(t("audit.errorNotLoggedIn"));
-      return;
-    }
 
-    const lifetime = requestLifetimeRef.current;
-    const requestId = ++lifetime.loadId;
-    const stillCurrent = () => lifetime.mounted && lifetime.loadId === requestId;
-    const { from, to } = resolveTimeRange(timeRange);
-
-    setLoading(true);
-    try {
-      const result = await apiClient.getAuditLogs(token, {
-        path: keyword.trim() || undefined,
-        method: method === "all" ? undefined : method,
-        from,
-        to,
-        pageSize,
-        page: nextPage,
-      });
-      if (!stillCurrent()) return;
-      setRows(result.items);
-      setTotal(result.total);
-      setPage(result.page);
-    } catch (error) {
-      if (!stillCurrent()) return;
-      if (error instanceof ApiError && error.status === 403) {
-        toast.error(t("audit.errorForbidden"));
-      } else {
-        toast.error(getErrorMessage(error));
-      }
-    } finally {
-      if (stillCurrent()) setLoading(false);
-    }
-  };
-
-  const exportCSV = async () => {
-    if (!token) {
-      toast.error(t("audit.errorExportNotLoggedIn"));
-      return;
-    }
-
-    const lifetime = requestLifetimeRef.current;
-    const requestId = ++lifetime.exportId;
-    const stillCurrent = () => lifetime.mounted && lifetime.exportId === requestId;
-    const { from, to } = resolveTimeRange(timeRange);
-
-    setExporting(true);
-    try {
-      const blob = await apiClient.exportAuditLogsCSV(token, {
-        path: keyword.trim() || undefined,
-        method: method === "all" ? undefined : method,
-        from,
-        to,
-        pageSize: 5000,
-      });
-      if (!stillCurrent()) return;
-
-      const link = document.createElement("a");
-      const url = URL.createObjectURL(blob);
-      link.href = url;
-      link.download = `audit-logs-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.csv`;
-      link.click();
-      URL.revokeObjectURL(url);
-
-      toast.success(t("audit.exportSuccess"));
-    } catch (error) {
-      if (!stillCurrent()) return;
-      if (error instanceof ApiError && error.status === 403) {
-        toast.error(t("audit.errorExportForbidden"));
-      } else {
-        toast.error(getErrorMessage(error));
-      }
-    } finally {
-      if (stillCurrent()) setExporting(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!token) {
-      autoLoadKeyRef.current = "";
-      return;
-    }
-
-    const loadKey = `${token}:${timeRange}:${keyword.trim()}:${method}`;
-    if (autoLoadKeyRef.current === loadKey) {
-      return;
-    }
-    autoLoadKeyRef.current = loadKey;
-    void load(1);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- load is intentionally excluded to prevent loop
-  }, [keyword, method, timeRange, token]);
 
   return (
     <div className="animate-fade-in space-y-5">
@@ -224,7 +135,7 @@ function AuditPageContent() {
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => void load(page)}
+                onClick={() => void load(page, true)}
                 disabled={loading}
               >
                 <RefreshCw className="mr-1 size-3.5" />
@@ -234,13 +145,13 @@ function AuditPageContent() {
                 size="sm"
                 variant="outline"
                 onClick={() => void exportCSV()}
-                disabled={exporting || loading}
+                disabled={exporting || !ready}
               >
                 <Download className="mr-1 size-3.5" />
                 {exporting ? t("audit.exporting") : t("audit.exportCSV")}
               </Button>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            {ready ? <div className="flex flex-wrap items-center gap-2">
               <Badge tone="neutral">
                 {t("audit.readOps", { count: auditStats.readOps })}
               </Badge>
@@ -253,8 +164,20 @@ function AuditPageContent() {
               <Badge tone="neutral">
                 {t("audit.total", { count: total })}
               </Badge>
-            </div>
+            </div> : null}
           </div>
+          {exportError ? (
+            <div role="alert" className="space-y-2 text-sm text-destructive">
+              <p>{exportError}</p>
+              {ready ? <Button size="sm" variant="outline" onClick={() => void exportCSV()}>{t("common.retry")}</Button> : null}
+            </div>
+          ) : null}
+          {loadError ? (
+            <div role="alert" className="space-y-2 text-sm text-destructive">
+              <p>{loadError}</p>
+              <Button size="sm" variant="outline" onClick={() => void load(page)}>{t("common.retry")}</Button>
+            </div>
+          ) : null}
           <div className="filter-panel sticky-filter grid gap-2 md:grid-cols-[1fr_auto] lg:grid-cols-[1fr_auto_auto]">
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -280,7 +203,7 @@ function AuditPageContent() {
             </Select>
             <Button
               className="md:col-span-2 lg:col-span-1"
-              onClick={() => void load(1)}
+              onClick={() => void load(1, true)}
               disabled={loading}
             >
               {t("audit.query")}
@@ -328,6 +251,9 @@ function AuditPageContent() {
             ))}
           </div>
 
+
+          {loading ? <LoadingState title={t("common.loading")} rows={3} /> : null}
+          {ready ? <>
           {/* 小屏卡片，大屏表格 */}
           <div className="grid gap-3 sm:grid-cols-2 md:hidden lg:grid-cols-3">
             {rows.map((row) => (
@@ -423,6 +349,7 @@ function AuditPageContent() {
             loading={loading}
             onPageChange={(p) => void load(p)}
           />
+          </> : null}
         </CardContent>
       </Card>
     </div>

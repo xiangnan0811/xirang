@@ -1,5 +1,11 @@
 import { request } from "./core";
 
+export type BatchTriggerRevision = {
+  taskId: number;
+  expectedRevision: string;
+  expectedPolicyRevision?: string;
+};
+
 export type BatchTriggerTaskResult = {
   taskId: number;
   runId?: number;
@@ -22,7 +28,7 @@ function positiveSafeInteger(value: unknown): number | undefined {
 
 export function createTaskBatchTriggerApi() {
   return {
-    async batchTriggerTasks(token: string, taskIds: number[], stepUpProof?: string): Promise<BatchTriggerResult> {
+    async batchTriggerTasks(token: string, taskIds: number[], stepUpProof?: string, revisions?: BatchTriggerRevision[]): Promise<BatchTriggerResult> {
       const payload = await request<{
         total?: unknown;
         success_count?: unknown;
@@ -31,7 +37,14 @@ export function createTaskBatchTriggerApi() {
         method: "POST",
         token,
         stepUpProof,
-        body: { task_ids: taskIds }
+        body: {
+          task_ids: taskIds,
+          ...(revisions !== undefined ? { revisions: revisions.map((revision) => ({
+            task_id: revision.taskId,
+            expected_revision: revision.expectedRevision,
+            ...(revision.expectedPolicyRevision !== undefined ? { expected_policy_revision: revision.expectedPolicyRevision } : {}),
+          })) } : {}),
+        }
       });
       const submittedIds = [...new Set(taskIds)];
       const submittedIdSet = new Set(submittedIds);

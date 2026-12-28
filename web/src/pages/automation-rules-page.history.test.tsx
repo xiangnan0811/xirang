@@ -230,16 +230,29 @@ describe("automation execution history", () => {
     const user = userEvent.setup();
     const old = deferred();
     mocks.listLogs.mockResolvedValueOnce(page([row(10)])).mockImplementationOnce(() => old.promise).mockResolvedValueOnce(page([row(20)]));
+    rememberAuthIdentity("old", "admin");
     const view = render(historySurface("old"));
     await screen.findAllByText("Log #10");
     await user.click(screen.getByRole("button", { name: i18n.t("common.refresh") }));
     expect(screen.queryByText("Log #10")).not.toBeInTheDocument();
+    rememberAuthIdentity("new", "admin");
+    bumpAuthSessionGeneration();
     view.rerender(historySurface("new"));
     await screen.findAllByText("Log #20");
     expect(mocks.listLogs.mock.calls[1][2]?.signal?.aborted).toBe(true);
     await act(async () => { old.reject(new Error("late old identity failure")); });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(within(screen.getByRole("table")).getByText("Log #20")).toBeInTheDocument();
+  });
+
+  it("ignores history returned after the session generation changes", async () => {
+    const pending = deferred();
+    mocks.listLogs.mockReturnValueOnce(pending.promise);
+    render(historySurface(mocks.auth.token));
+    bumpAuthSessionGeneration();
+    await act(async () => { pending.resolve(page([row(99)])); });
+    expect(screen.queryByText("Log #99")).not.toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("automation.history.empty"))).not.toBeInTheDocument();
   });
 
   it("shows only recorded/dispatch semantics and retains missing-rule historical IDs", async () => {

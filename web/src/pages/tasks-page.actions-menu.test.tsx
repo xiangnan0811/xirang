@@ -131,12 +131,12 @@ describe("TaskActionsMenu database repair", () => {
     expect(screen.queryByRole("button", { name: actionName("reason") })).not.toBeInTheDocument();
   });
 
-  it("shows the reason before a retry that protected backups would block again", async () => {
+  it("never routes a past protection refusal to an inapplicable database repair", async () => {
     const handlers = renderMenu(preview({ state: "not_applicable", reason: "", canRepair: false }), {
       task: { ...failedTask, lastError: "backup asset operation forbidden: legacy_fallback_blocked" },
     });
-    expect(screen.getByRole("button", { name: actionName("reason") })).toBeEnabled();
-    expect(retryButton()).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: actionName("reason") })).not.toBeInTheDocument();
+    expect(retryButton()).toBeEnabled();
     await runFromMenu();
     expect(handlers.onTrigger).toHaveBeenCalledWith(2);
   });
@@ -205,7 +205,7 @@ describe("TaskActionsMenu next step", () => {
   it("links to a disabled policy instead of enabling a task that still could not run", () => {
     renderMenu(undefined, { task: { ...failedTask, enabled: false, policyEnabled: false }, role: "viewer" });
     expect(screen.getByRole("link", { name: i18n.t("tasks.viewPolicyAriaLabel", { name: "pgdb" }) }))
-      .toHaveAttribute("href", "/app/policies?policyId=5");
+      .toHaveAttribute("href", "/app/policies?policyId=5&returnTask=2");
     expect(resumeButton()).not.toBeInTheDocument();
   });
 });

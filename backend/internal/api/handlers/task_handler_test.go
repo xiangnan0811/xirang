@@ -376,12 +376,18 @@ func TestTaskGetResponseUsesSafePolicyProjectionWithoutMutatingRows(t *testing.T
 	})
 
 	var payload struct {
-		Data model.Task `json:"data"`
+		Data struct {
+			model.Task
+			PolicyRevision string `json:"policy_revision"`
+		} `json:"data"`
 	}
 	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("解析响应失败: %v", err)
 	}
 	got := payload.Data
+	if got.PolicyRevision != taskPkg.PolicyRevision(policy) {
+		t.Fatalf("policy_revision=%q want=%q", got.PolicyRevision, taskPkg.PolicyRevision(policy))
+	}
 	if got.ID != taskEntity.ID || got.Policy == nil || got.Policy.ID != policy.ID || got.Policy.Name != policy.Name || got.Progress == nil || *got.Progress != runningRun.Progress {
 		t.Fatalf("任务详情响应应保留任务结构、策略关联和进度: %+v", got)
 	}
@@ -620,6 +626,30 @@ func TestTaskListDefaultsToLatestCreatedTasksFirst(t *testing.T) {
 	for i := range wantNames {
 		if gotNames[i] != wantNames[i] {
 			t.Fatalf("默认排序不符合预期，实际顺序: %v", gotNames)
+		}
+	}
+}
+
+func TestBatchTriggerRejectsIncompleteRevisionSets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := NewTaskHandler(openTaskHandlerTestDB(t), &mockTaskRunner{})
+	r := gin.New()
+	r.POST("/tasks/batch-trigger", handler.BatchTrigger)
+	for _, body := range []string{
+		`{"task_ids":[1],"revisions":null}`,
+		`{"task_ids":[1],"revisions":[]}`,
+		`{"task_ids":[1],"revisions":[{"task_id":1}]}`,
+		`{"task_ids":[1],"revisions":[{"task_id":1,"expected_revision":"0"}]}`,
+		`{"task_ids":[1],"revisions":[{"task_id":1,"expected_revision":"1","expected_policy_revision":"invalid"}]}`,
+		`{"task_ids":[1],"revisions":[{"task_id":2,"expected_revision":"1"}]}`,
+		`{"task_ids":[1,1],"revisions":[{"task_id":1,"expected_revision":"1"},{"task_id":1,"expected_revision":"1"}]}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/tasks/batch-trigger", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		r.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("body=%s status=%d response=%s", body, resp.Code, resp.Body.String())
 		}
 	}
 }

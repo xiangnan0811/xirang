@@ -19,6 +19,14 @@ describe("ssh keys api mapper", () => {
     requestMock.mockReset();
   });
 
+  it("rejects unusable batch test results instead of inventing node outcomes", async () => {
+    for (const response of [null, [{ node_id: 1, success: "false" }], [{ node_id: 2, success: true }],
+      [{ node_id: 1, success: true }, { node_id: 1, success: false }]]) {
+      requestMock.mockResolvedValueOnce(response);
+      await expect(createSSHKeysApi().testConnection("token", "key-1", ["node-1"])).rejects.toBeInstanceOf(ApiError);
+    }
+  });
+
   it("maps scope metadata from snake_case without exposing secret fields", async () => {
     requestMock.mockResolvedValueOnce([
       {
@@ -332,6 +340,7 @@ describe("ssh keys api mapper", () => {
 
     const fresh = await api.getSSHKey("FAKE_TOKEN_FOR_TEST_ONLY", "key-21");
     const displayed = fresh.expiresAt ?? "";
+    expect(fresh.expiresAtMs).toBe(Date.parse(sourceExpiry));
     expect(displayed).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
     expect(displayed).not.toMatch(/(?:Z|[+-]\d{2}:\d{2})$/);
 

@@ -86,6 +86,17 @@ func TestBackupAssetExportHandlerCreateStatusAndCancel(t *testing.T) {
 		t.Fatalf("status=%d requests=%+v body=%s", status.Code, service.statusRequests, status.Body.String())
 	}
 
+	withRefs := httptest.NewRecorder()
+	router.ServeHTTP(withRefs, httptest.NewRequest(http.MethodGet, "/api/v1/asset-exports/"+jobID+"?include_refs=true", nil))
+	if withRefs.Code != http.StatusOK || len(service.statusRequests) != 2 || service.statusRequests[0].IncludeRefs || !service.statusRequests[1].IncludeRefs {
+		t.Fatalf("unexpected ref projection: %+v", service.statusRequests)
+	}
+	duplicate := httptest.NewRecorder()
+	router.ServeHTTP(duplicate, httptest.NewRequest(http.MethodGet, "/api/v1/asset-exports/"+jobID+"?include_refs=true&include_refs=false", nil))
+	if duplicate.Code != http.StatusBadRequest || len(service.statusRequests) != 2 {
+		t.Fatal("ambiguous projection accepted")
+	}
+
 	cancel := httptest.NewRecorder()
 	router.ServeHTTP(cancel, httptest.NewRequest(http.MethodPost, "/api/v1/asset-exports/"+jobID+"/cancel", strings.NewReader(`{"schema_version":1}`)))
 	if cancel.Code != http.StatusAccepted || len(service.cancelJobIDs) != 1 || service.cancelJobIDs[0] != jobID {

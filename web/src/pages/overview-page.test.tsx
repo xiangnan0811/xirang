@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { default as userEvent } from "@testing-library/user-event";
 import { OverviewPage } from "./overview-page";
+import { backupGaReadiness } from "@/test/backup-ga-fixtures";
+import type * as BackupGaApi from "@/lib/api/backup-ga-api";
 import i18n, { setLanguage } from "@/i18n";
 import {
   buildTrafficChartMetrics,
@@ -29,18 +31,30 @@ vi.mock("react-router-dom", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
   return {
     ...actual,
+    useSearchParams: () => [new URLSearchParams(overviewQuery)],
     Link: ({ to, children, ...props }: Record<string, unknown>) => (
       <a href={to as string} {...props}>{children as React.ReactNode}</a>
     ),
   };
 });
 
+let overviewQuery = "";
 const sharedRef: { current: Record<string, unknown> } = { current: {} };
 const nodesRef: { current: Record<string, unknown> } = { current: {} };
 const tasksRef: { current: Record<string, unknown> } = { current: {} };
 const authRef: { current: { token: string | null; username?: string | null; role?: string | null } } = {
   current: { token: "test-token", username: "admin", role: "admin" },
 };
+
+const getReadiness = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/api/backup-ga-api", async (importOriginal) => ({
+  ...await importOriginal<typeof BackupGaApi>(),
+  createBackupGaApi: () => ({ getReadiness }),
+}));
+beforeEach(() => {
+  overviewQuery = "";
+  getReadiness.mockReset().mockResolvedValue(backupGaReadiness({ issues: [] }));
+});
 
 const getBackupConfidenceMock = vi.fn();
 const getBackupHealthMock = vi.fn();
@@ -680,7 +694,80 @@ describe("OverviewPage", () => {
     expect(screen.queryByText("raw label")).not.toBeInTheDocument();
   });
 
-  it("renders compact Health Events panel at bottom capped at 3 items with top-right All alerts link matching Recent Tasks", async () => {
+  it("links exact resources and separates mixed delivery outcomes even when the primary signal is an alert", async () => {
+    setContext(0);
+    fetchHealthIncidentTimelineMock.mockResolvedValue({
+      impacts: [{ code: "key_expired", keyId: 9, keyName: "team-key", nodes: [
+        { id: 2, name: "east", taskIds: [12] }, { id: 3, name: "west", taskIds: [14] },
+      ] }],
+      groups: [incident({ resource: { type: "task", id: 1, name: "nightly" }, retryingDeliveries: 2, failedDeliveries: 1,
+        nextActions: [
+          { code: "view_alert", label: "", href: "/app/notifications?alert=alert-6" },
+          { code: "view_alert", label: "", href: "/app/notifications?alert=alert-7" },
+          { code: "view_tasks", label: "", href: "/app/tasks" },
+        ] })],
+    });
+    const { rerender } = render(<OverviewPage />);
+    const key = await screen.findByRole("link", { name: /team-key/ });
+    expect(key).toHaveAttribute("href", "/app/overview?sshKeyId=9");
+    overviewQuery = "sshKeyId=9";
+    rerender(<OverviewPage />);
+    expect(screen.getByRole("link", { name: "查看这把密钥" })).toHaveAttribute("href", "/app/ssh-keys?keyId=9&returnImpact=9");
+    expect(screen.getByRole("link", { name: "east" })).toHaveAttribute("href", "/app/nodes/2");
+    expect(screen.getByRole("link", { name: "查看关联任务（2）" })).toHaveAttribute("href", "/app/tasks?taskIds=12,14");
+    expect(screen.getByRole("link", { name: "任务 #1" })).toHaveAttribute("href", "/app/tasks?taskIds=1");
+    expect(screen.getByRole("link", { name: "告警 #7" })).toHaveAttribute("href", "/app/notifications?alert=alert-7");
+    await waitFor(() => expect(screen.getByText(/自动重试 2 条/)).toBeVisible());
+    expect(screen.getByText(/1 条投递失败/)).toBeVisible();
+  });
+
+  it("keeps history accessible without pointing at an absent task or flooding the preview", async () => {
+    setContext(0);
+    fetchHealthIncidentTimelineMock.mockResolvedValue({
+      impactsTruncated: true,
+      groups: [incident({ resource: { type: "task", id: 99, name: "archived" }, nextActions: [
+        ...Array.from({ length: 40 }, (_, i) => ({ code: "view_alert", label: "", href: `/app/notifications?alert=alert-${i + 1}` })),
+        { code: "view_tasks", label: "", href: "/app/tasks" },
+      ] })],
+    });
+    render(<OverviewPage />);
+    expect(await screen.findByText(/已达扫描上限/)).toBeInTheDocument();
+    expect(screen.queryByText("健康事件结果不完整")).toBeNull();
+    expect(screen.queryByText("任务 #99")).toBeNull();
+    const summary = screen.getByText("其他告警（39）");
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+    await userEvent.setup().click(summary);
+    expect(screen.getByRole("link", { name: "告警 #40" })).toHaveAttribute("href", "/app/notifications?alert=alert-40");
+  });
+
+  it("keeps admin scopes disjoint, waits for checks, and removes stale risks on failure and role change", async () => {
+    setContext(0);
+    const issues = [{ code: "unlinked", task_ids: [4, 5, 6] }, { code: "backup_blocked", task_ids: [4, 5] }];
+    getReadiness.mockResolvedValueOnce(backupGaReadiness({ issues, state: "partial" }))
+      .mockResolvedValueOnce(backupGaReadiness({ issues: [{ code: "legacy_backup_at_risk", task_ids: [8] }], state: "blocked", retrying: true }))
+      .mockResolvedValueOnce(backupGaReadiness({ issues: [], state: "checking" }))
+      .mockRejectedValueOnce(new Error("unavailable"));
+    const { rerender } = render(<OverviewPage />);
+    expect(await screen.findByText(/仅凭未关联/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "查看关联任务（2）" })).toHaveAttribute("href", "/app/tasks?taskIds=4,5");
+    expect(screen.getByRole("link", { name: "查看关联任务（1）" })).toHaveAttribute("href", "/app/tasks?taskIds=6");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "复查状态" }));
+    expect(await screen.findByText(/自动重试启动服务/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "查看关联任务（1）" })).toHaveAttribute("href", "/app/tasks?taskIds=8");
+    await user.click(screen.getByRole("button", { name: "复查状态" }));
+    expect(await screen.findByText(/系统正在自动检查/)).toBeVisible();
+    expect(screen.queryByText(/仅凭未关联/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "复查状态" }));
+    expect(await screen.findByText(/无法读取备份文件服务状态/)).toBeVisible();
+    expect(screen.queryByText(/自动检查/)).toBeNull();
+    authRef.current = { token: "operator", role: "operator" };
+    rerender(<OverviewPage />);
+    expect(screen.queryByText(/无法读取备份文件服务状态/)).toBeNull();
+    expect(getReadiness).toHaveBeenCalledTimes(4);
+  });
+
+  it("previews three event groups and expands all without leaving the page", async () => {
     const groups = Array.from({ length: 6 }, (_, index) =>
       incident({
         id: `group-${index + 1}`,
@@ -707,7 +794,8 @@ describe("OverviewPage", () => {
 
     expect(within(timelineSection).getAllByRole("listitem")).toHaveLength(3);
     expect(within(timelineSection).getByRole("link", { name: /全部告警/ })).toHaveAttribute("href", "/app/notifications");
-    expect(within(timelineSection).queryByRole("button", { name: /展开全部/ })).not.toBeInTheDocument();
+    await userEvent.setup().click(within(timelineSection).getByRole("button", { name: "查看全部 6 组" }));
+    expect(within(timelineSection).getAllByRole("listitem")).toHaveLength(6);
 
     // The browser replay verifies the breakpoint-specific column visibility.
     const tasksSection = screen.getByRole("heading", { level: 2, name: /最近同步任务/ }).closest("section")!;
@@ -1689,6 +1777,14 @@ describe("health incident actions and cause consumer boundaries", () => {
     expect(within(card).getByRole("link", { name: "查看节点告警" })).toHaveAttribute("href", "/app/nodes/7?tab=alerts");
   });
 
+  it("keeps the incident's exact policy reachable alongside backup confidence", async () => {
+    const { card } = await renderIncident(incident({ resource: { type: "policy", id: 9, name: "daily" }, nextActions: [
+      { code: "view_backup_confidence", href: "/app/backups/overview", label: "" },
+      { code: "view_policies", href: "/app/policies", label: "" },
+    ] }));
+    expect(within(card).getByRole("link", { name: /#9/ })).toHaveAttribute("href", "/app/policies?policyId=9");
+  });
+
   it("chooses the first valid mixed action in original order", async () => {
     const { card } = await renderIncident(incident({ nextActions: [
       { code: "view_node_metrics", href: "/app/tasks", label: "" },
@@ -1700,7 +1796,7 @@ describe("health incident actions and cause consumer boundaries", () => {
   });
 
   it.each(["node", "task", "policy"] as const)("uses only the %s resource's valid ID for fallbacks", async (type) => {
-    const href = type === "node" ? "/app/nodes/8?tab=alerts" : type === "task" ? "/app/logs?task=8" : "/app/policies";
+    const href = type === "node" ? "/app/nodes/8?tab=alerts" : type === "task" ? "/app/logs?task=8" : "/app/policies?policyId=8";
     const valid = await renderIncident(incident({ resource: { type, id: 8, name: "x", nodeId: 99, policyId: 99 } }));
     expect(within(valid.card).getByRole("link")).toHaveAttribute("href", href);
     valid.unmount();

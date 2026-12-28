@@ -1059,6 +1059,14 @@ export function createBackupRecoveryApi(requester: RecoveryRequester = coreRecov
       assertRecoveryCall(validCallId(planId));
       return mapRecoveryPlanProduct(await requester(`/recovery-plans/${planId}`, { token, signal }));
     },
+    async getControlledJob(token: string, planId: string, signal?: AbortSignal): Promise<RecoveryProduct<{ planId: string; jobId: string | null }>> {
+      assertRecoveryCall(validCallId(planId));
+      const raw = await requester(`/recovery-plans/${planId}/controlled-job`, { token, signal });
+      if (!isRawObject(raw) || !hasOnlyKeys(raw, new Set(["schema_version", "plan_id", "job_id"])) ||
+        raw.schema_version !== 1 || raw.plan_id !== planId || !Object.hasOwn(raw, "job_id") ||
+        (raw.job_id !== null && opaqueId(raw.job_id) === null)) return unavailable();
+      return { status: "available", value: { planId, jobId: raw.job_id as string | null } };
+    },
     async preflight(token: string, input: RecoveryPlanRevisionInput) {
       assertRecoveryCall(validCallId(input.planId) && decimalRevision(input.expectedRevision) !== null);
       return mapRecoveryPreflightProduct(await requester(

@@ -65,7 +65,8 @@ describe("AssetEvidence", () => {
     expect(screen.getByText(/Lineage|谱系/)).toBeInTheDocument();
     expect(screen.getByText(/Manifest|清单/)).toBeInTheDocument();
     expect(screen.getByText(/Provider verification|Provider 校验/)).toBeInTheDocument();
-    expect(screen.getByText(/Restore drills|恢复演练/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /Restore drills|恢复演练/ })).toBeVisible();
+    expect(screen.getByText(/currently unavailable|当前无法执行演练/)).toBeVisible();
     expect(screen.queryByText(/Trusted|可信$/)).not.toBeInTheDocument();
   });
 

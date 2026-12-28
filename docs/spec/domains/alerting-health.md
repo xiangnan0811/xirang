@@ -8,6 +8,8 @@
 
 ## 告警身份与持久投递
 
+任务告警保留触发时证据，按任务编号定位当前状态。已读或手动解决只改变告警记录。发起新执行前须核对当前任务和影响，保留原有二次验证、授权和身份围栏。受保护触发 `POST /tasks/:id/trigger?expected_revision=<revision>` 在预约事务核对已确认修订，不与普通备份模式混用。绑定策略时同时传任务详情中 `policy_revision` 对应的 `expected_policy_revision`，按策略更新时间的规范十进制纳秒核对。修订不匹配、策略丢失或停用时返回 409。执行受理时以服务端运行编号定位日志，回执未知先回查，不自动重发。
+
 停机取消后台扫描后停止领取新任务。已领取的投递按原租约和尝试身份记录结果，避免渠道已接收却因循环退出丢失回执。Core 在共享关闭预算内等待已交给后台的投递收尾。超时或进程被强制终止仍按原租约恢复，不能保证外部渠道恰好接收一次。
 
 启用内置处理时，ClamAV 日库构建满五天触发平台预警 `XR-CLAMAV-DEFINITIONS-EXPIRING`，满七天或无法证明当前库有效时改为 `XR-CLAMAV-DEFINITIONS-STALE`。同一状态保持一条未解决记录，恢复有效且不再接近过期、或关闭内置处理时自动解决。单次网络失败且当前库仍然新鲜，不创建病毒库故障告警。告警只描述服务状态，禁止附带下载地址、进程信息或工具原始输出。
@@ -32,7 +34,7 @@
 - 飞书/钉钉/企业微信要求有界、可解析的业务成功确认，HTTP 200 不足；空、畸形、缺确认、超限响应均不 sent。generic webhook 维持 HTTP 2xx 语义。明确永久配置拒绝终止自动重试，暂时错误按退避；日志/错误不保留响应原文或 webhook token。
 - 远端收到消息但 receipt commit 前进程退出仍可能重发；不得承诺无条件 exactly-once。已 resolved 的 Alert 可以完成既有 pending intent 而不 reopen；已确认 sent 不重复发送。已提交 intent 找不到 integration 为失败，resolver/DB 异常不能伪装终态 suppression。
 
-API/前端区分 pending、sending、retrying、sent、failed 和兼容 unknown；等待或未知不等于成功。私有 DeliveryKey、AttemptID、SentAt 不直接公开。silence API 的 `match_node_id/match_tags/starts_at` 等在 wrapper 映射，组件不回退读 wire 字段；非法数组/数值/枚举采取安全非成功默认，不合成秘密配置。
+API/前端区分 pending、sending、retrying、sent、failed 和兼容 unknown；等待或未知不等于成功。自动重试中或已安排下次重试的投递不能在界面手动重发；批量仅针对当前可手动重发的原投递逐条操作。手动重发接口的成功响应只表示请求已提交，具体投递结果以记录为准；通用 400 可能包括发送后的回执持久化错误，不能当作确定失败。单条或批量请求的回执不明单独报告未知，不计作确定失败，重新读取原告警的投递记录且不自动重放；读取失败或结果不确定时允许原位再次只读复查。同一原投递变为 sent，或尝试次数超过提交前且状态为 failed 时，清除未知提示；缺失、进行中或尝试证据不足时保留。再次重发必须由用户在记录符合条件后显式发起。身份或权限变化使旧请求和提示失效。私有 DeliveryKey、AttemptID、SentAt 不直接公开。silence API 的 `match_node_id/match_tags/starts_at` 等在 wrapper 映射，组件不回退读 wire 字段；非法数组/数值/枚举采取安全非成功默认，不合成秘密配置。
 
 回归覆盖 intent 先于网络、commit/receipt 失败重放、restart、historical NULL、全部终态 decision、resolved pending、sent 不重发、自动/手动并发 claim、stale/expired result、legacy blank key 与 escalation ambiguity、channel business ack、success-time cooldown、未知页不阻塞后续 retry，以及 SQLite/真实 PostgreSQL 竞争。`durable_delivery_test.go`、`dispatcher_test.go` 是当前关键证据入口。
 
@@ -306,6 +308,16 @@ SLO 仅接受任务 `success_rate`，不接受 `availability`。异常仅保留 
 及其 Sigma、事件保留和通知链；不接受 EWMA/disk_forecast 查询筛选。报表保留任务结果、
 RPO/RTO，移除 DiskTrend。到期提醒和维护窗口保持原有边界。
 
+`/slos` 的管理员创建和更新请求可用 `escalation_policy_id` 绑定已有升级策略。
+PATCH 省略此字段保留原绑定，显式 `null` 清除绑定。删除升级策略时在同一事务中清除
+引用它的 SLO 绑定。无效编号或策略不存在返回 400，
+查询故障返回安全的 500。合规汇总中 `total` 只计已评估的目标，样本不足单列为
+`insufficient`；任一启用目标计算失败时汇总返回 500，单项目标仍可分别查询。
+
+operator 读取报告配置、历史或单份报告时，节点归属查询失败返回安全的 500，不返回报告内容。
+确认没有所属节点时列表为空，访问无权读取的单项返回 403。手动生成可能发送通知，
+需确认配置后执行；回执未知时，重读历史仅提供核对依据，不能据此认定生成成功或自动补发。
+
 节点创建及更新的 `status` 只接受 `online`、`warning`、`offline` 三个非空字符串，区分大小写。省略、传入 `null` 或空字符串时，新节点使用 `offline`，更新保留原状态，包括历史数据中的其他值。明确提交其他字符串时返回 400，节点配置不写入。
 
 连接测试结果与节点配置分别维护。节点清单和属性页标明上次手动测试的结果和适用配置，
@@ -342,7 +354,7 @@ operator 的降级策略必须仍关联其当前拥有的节点，评估连续�
 
 前端 `overview-api.ts` 映射 `/overview/backup-health` 时，将 7 天总运行数为 0 的 `summary.successRate7d` 保留为 `null`（`BackupHealthPanel` 渲染为中性 `—`，不伪造绿色 `100%`），并透传 `latestVerifiedBackupAt` 与 `staleThresholdHours`。`/app/overview` 路由页作为唯一认证与数据编排入口，通过 `useOverviewPosture` 并行读取 `/overview/backup-confidence` 与 `/overview/backup-health`（带 `AbortController`、请求序号守卫与 token 切换重置），同时响应手动刷新 `refreshVersion` 与概览专属定时轮询信号 `overviewPollVersion`（后台定时刷新不推进全局 `refreshVersion`，避免重置通知中心勾选状态或备份文件分页）；以 `StatCardsSection` 扁平 4 卡片展示保护态势（无外层套壳卡片，静态卡片不带悬停抬升误导；“最近已验证备份”仅以 `/overview/backup-health` 为唯一可见范围权威，不混入策略级可信度时间戳，健康接口失败时显示 `—`/暂不可用，显式返回 `null` 时显示暂无；“已启用策略”在未知状态 `null` 时显示 `—`/暂不可用而不伪造为 `0`；滞后阈值按服务端 `staleThresholdHours` 动态呈现，不将完整 `BackupHealthPanel`/`BackupConfidencePanel`/`StorageUsagePanel` 复制到概览页）；流量趋势图默认展示 `24h` 窗口，切窗加载期间保留上一响应对应的窗口标题与读屏名称并单独提示目标窗口加载中，纵轴事件计数使用整数刻度，无真实吞吐采样但存在开始/失败事件时仍保留活动与失败图层并标注进行中末尾桶，仅在采样、开始与失败均为 0 时渲染 `EmptyState`。
 
-页面底部展示最近同步任务（最多 8 条，按最近完成/运行时间排序，展示真实耗时、完成时间及全部 8 种 `TaskStatus`，不展示伪造的 `speedMbps` 或以 `updated_at` 冒充完成时间）。存在健康事件、来源截断或加载错误时显示健康事件面板（最多展示 3 组，顶部右上角统一提供前往 `/app/notifications` 的“全部告警”入口）。`xl` 及以上两面板等高并排，任务表切换为紧凑五列。低于 `xl` 时事件面板位于任务表下方，任务表始终显示六列（含下次运行），超宽时在表格区域内横向滚动。成功返回空结果且未报告截断时隐藏健康事件面板，最近同步任务占满全宽并显示下次运行时间。
+页面底部展示最近同步任务（最多 8 条，按最近完成/运行时间排序，展示真实耗时、完成时间及全部 8 种 `TaskStatus`，不展示伪造的 `speedMbps` 或以 `updated_at` 冒充完成时间）。存在健康事件、来源截断或加载错误时显示健康事件面板（默认预览 3 组，可在原处展开全部已返回分组，顶部右上角统一提供前往 `/app/notifications` 的“全部告警”入口）。`xl` 及以上两面板等高并排，任务表切换为紧凑五列。低于 `xl` 时事件面板位于任务表下方，任务表始终显示六列（含下次运行），超宽时在表格区域内横向滚动。成功返回空结果且未报告截断时隐藏健康事件面板，最近同步任务占满全宽并显示下次运行时间。
 
 定时轮询跳过同范围内尚未完成的请求，手动刷新、切换范围和卸载仍可取消请求。备份可信度与健康各自准备就绪后即可显示。两项同时失败时，仍展示已知的启用策略数和策略入口。
 
@@ -367,6 +379,12 @@ freshness 使用 verified completion，不把 command success、可变 Node 时�
 前端保留状态字符串 `at_risk`，只把 summary key 映射 `atRisk`；`nextSteps/observedAt/taskRunId/lastBackupAt` 等全部映射，items/reasons/evidence/targets 缺失为 []，ID/score/count 有限回退。原样呈现后端已脱敏理由，不解析补充主机/秘密。Backups 页面提供可见入口，回归覆盖健康/失败/RPO/缺 drill/无资格 drill/告警影响、下一步、权限及敏感字段排除。
 
 ## 健康事件时间线
+
+概览在备份保护态势下方集中展示需核查的影响。时间线顶层 `impacts` 为当前可见资源的只读快照，独立于事件窗口、`summary` 和 `groups`。旧响应可省略。每项含 `code` 和 `nodes[]`，节点项含 `id/name/task_ids` 及可选 `tested_at`。按 ID 取前 300 个可见未归档节点，再按节点 ID、任务 ID 取受影响节点的前 300 个未归档关联任务。关联资源超限单独标记 `impacts_truncated`，事件来源仍用 `truncated`。归属、节点、密钥元数据、连接测试和关联任务在同一只读快照内读取。只表示关联，不能据此认定任务已失败。
+
+- 仅按使用密钥认证的节点实际绑定的 `key_id` 合并，附 `key_name`。`key_disabled` 优先于 `key_expired`。合法共享本身不报错。`connection_failed` 仅取与当前配置一致的最近一次离线测试，不能读取旧 status 推断。已有密钥问题时在该节点上附测试时间，不归因为该密钥。独立连接失败按节点分列。不得按诊断文本合并。
+- 仅已确认的管理员会话调用现有备份服务 readiness 读取。按每项任务的 `backup_blocked/legacy_backup_at_risk/repository_mismatch/unlinked` 组合给出互不重叠的任务范围，单独未关联不推断写入受阻。自动检查或重试中等待更新，同时保留服务端明确报告的受影响任务和服务问题。刷新标明上次结果，读取失败时停用该来源的旧结果。身份切换不展示旧影响。
+- 仅生成只读入口。任务按正安全整数拼接现有 `/app/tasks?taskIds=…`，节点按 ID 打开详情，`/app/overview?sshKeyId=<id>` 仅按可见影响中的密钥 ID 定位，按编号打开密钥并可返回该影响复查。事件组保留首个安全动作，另可展示白名单内的具体告警（超过两条额外告警时折叠）及明确含任务列表动作、当前任务列表已成功加载且可见的任务资源。`retrying_deliveries` 和 `failed_deliveries` 分别统计组内已读取投递，零可省略，不受主原因及五条信号预览影响。复查仅读取，不重新投递、不触发测试或任务。
 
 `GET /api/v1/overview/health-incident-timeline` 要求 `tasks:read`；`window_hours` 默认 72，缺失/非数/非正用默认，超过 168 截为 168。仅聚合安全 DTO，不创建 Incident、不改告警/任务/节点、不重试或补救，不返回原始日志或 integration config。
 

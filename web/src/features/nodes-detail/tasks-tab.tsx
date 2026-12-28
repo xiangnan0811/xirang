@@ -108,7 +108,7 @@ export default function TasksTab({ nodeId, token }: NodeDetailTabProps) {
               {filtered.map((row) => (
                 <tr key={row.id} className="border-t border-border hover:bg-muted/40">
                   <td className="px-3 py-2">
-                    <Link to="/app/tasks" className="hover:underline">
+                    <Link to={`/app/tasks?taskIds=${row.id}`} className="hover:underline">
                       {row.name}
                     </Link>
                   </td>

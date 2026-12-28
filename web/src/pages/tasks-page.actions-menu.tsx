@@ -47,6 +47,7 @@ import type { TaskRecord } from "@/types/domain";
 export type TaskActionsMenuProps = {
   task: TaskRecord;
   pendingAction?: TaskPendingAction;
+  reviewStorage?: boolean;
   canWriteTasks: boolean;
   canTriggerTasks: boolean;
   canConnectTaskPreview: boolean;
@@ -76,6 +77,7 @@ export type TaskActionsMenuProps = {
 export function TaskActionsMenu({
   task,
   pendingAction,
+  reviewStorage = false,
   canWriteTasks,
   canTriggerTasks,
   canConnectTaskPreview,
@@ -107,8 +109,9 @@ export function TaskActionsMenu({
   const iconButtonClass = "size-8 text-muted-foreground hover:bg-accent hover:text-foreground";
 
   const repair = onOpenDatabaseRepair ? databaseRepair : undefined;
-  const primaryAction = resolveTaskPrimaryAction(task, repair);
-  const showSecondaryRun = canTriggerTasks && offersSecondaryRun(task, repair);
+  const action = resolveTaskPrimaryAction(task, repair);
+  const primaryAction = reviewStorage && (action === "retry" || action === "trigger") ? null : action;
+  const showSecondaryRun = canTriggerTasks && !reviewStorage && offersSecondaryRun(task, repair);
   const showPrimaryAction = canWriteTasks || canTriggerTasks;
   const files = taskFilesEntry(task, { canConnectTaskPreview, canBrowseBackupData });
   const showRsyncVersioning = canManageTaskRsyncVersioning(task, canManageRsyncVersioning);
@@ -157,7 +160,7 @@ export function TaskActionsMenu({
     if (primaryAction === "view_policy") {
       return task.policyId ? (
         <Button size="sm" variant="outline" asChild>
-          <Link to={`/app/policies?policyId=${task.policyId}`} aria-label={t("tasks.viewPolicyAriaLabel", { name: taskName })}>
+          <Link to={`/app/policies?policyId=${task.policyId}&returnTask=${task.id}`} aria-label={t("tasks.viewPolicyAriaLabel", { name: taskName })}>
             <ScrollText className="mr-1 size-3.5" aria-hidden />
             {t("tasks.viewPolicy")}
           </Link>

@@ -654,10 +654,10 @@ export function useBackupAssetsState({
   }, []);
 
   const executeSearch = useCallback(
-    (query?: string, scope?: BackupAssetsScope) => {
+    (query?: string, scope?: BackupAssetsScope, preserveDraft = false) => {
       const currentRoute = routeRef.current.value;
       const normalized = (query ?? submittedQueryRef.current ?? searchDraftRef.current).trim();
-      if (query !== undefined) {
+      if (query !== undefined && !preserveDraft) {
         dispatch({ type: "search_draft_changed", text: normalized.slice(0, 512) });
       }
       dispatch({ type: "search_submitted", query: normalized });
@@ -793,7 +793,7 @@ export function useBackupAssetsState({
       const snapshot = submittedQueryRef.current;
       const text = snapshot !== null ? snapshot : currentRoute.types.length > 0 ? "" : null;
       if (text === null) return;
-      executeSearch(text);
+      executeSearch(text, undefined, true);
     }
   }, [abort, authTransitioning, clearStepUpProof, derivedRecoveryPointStatus, executeSearch, handleGenerationDrift, leaveComposedScope, refreshGeneration, resultRouteKey, runLatest, selectedRecoveryPoint, sourceScopeKey, token, visibleSemanticIssue]);
 
@@ -818,7 +818,7 @@ export function useBackupAssetsState({
     if (route.view !== "search" || route.savedSearchId) return;
     const snapshot = submittedQueryRef.current;
     if (snapshot === null) return;
-    executeSearch(snapshot);
+    executeSearch();
   }, [executeSearch, refreshGeneration, route.savedSearchId, route.view]);
 
   const clearSearch = useCallback(() => {

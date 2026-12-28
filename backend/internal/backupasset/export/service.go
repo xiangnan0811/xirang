@@ -115,15 +115,17 @@ type StatusRequest struct {
 	JobID       string
 	ItemsCursor string
 	ItemsLimit  int
+	IncludeRefs bool
 }
 
 type JobItemStatus struct {
-	ID            string    `json:"id"`
-	Ordinal       int       `json:"ordinal"`
-	State         ItemState `json:"state"`
-	LogicalBytes  int64     `json:"logical_bytes"`
-	ProviderBytes int64     `json:"provider_bytes"`
-	ErrorCategory string    `json:"error_category,omitempty"`
+	ID            string               `json:"id"`
+	Ref           backupasset.AssetRef `json:"ref,omitzero"`
+	Ordinal       int                  `json:"ordinal"`
+	State         ItemState            `json:"state"`
+	LogicalBytes  int64                `json:"logical_bytes"`
+	ProviderBytes int64                `json:"provider_bytes"`
+	ErrorCategory string               `json:"error_category,omitempty"`
 }
 
 type AttemptProgress struct {
@@ -265,12 +267,19 @@ func (service *Service) Status(ctx context.Context, request StatusRequest) (JobS
 	items := make([]JobItemStatus, 0, len(rows))
 	for _, row := range rows {
 		state := ItemState(row.State)
+		var ref backupasset.AssetRef
+		if request.IncludeRefs {
+			ref = backupasset.AssetRef{RecoveryPointID: row.RecoveryPointID, EntryID: row.EntryID}
+			if backupasset.ValidateAssetRef(ref) != nil {
+				return JobStatus{}, ErrUnavailable
+			}
+		}
 		if !validItemStates[state] || row.Ordinal < nextOrdinal || row.LogicalBytes < 0 || row.ProviderBytes < 0 ||
 			!validPersistedStatusCategory(row.ErrorCategory) {
 			return JobStatus{}, ErrUnavailable
 		}
 		items = append(items, JobItemStatus{
-			ID: row.ID, Ordinal: row.Ordinal, State: state, LogicalBytes: row.LogicalBytes,
+			ID: row.ID, Ref: ref, Ordinal: row.Ordinal, State: state, LogicalBytes: row.LogicalBytes,
 			ProviderBytes: row.ProviderBytes, ErrorCategory: publicStatusCategory(row.ErrorCategory),
 		})
 	}

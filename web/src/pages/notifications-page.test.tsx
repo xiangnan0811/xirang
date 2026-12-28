@@ -8,6 +8,7 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { server } from "@/test/mocks/server";
 import {
+  ApiError,
   beginAuthTransitionBarrier,
   bumpAuthSessionGeneration,
   clearAuthTransitionBarrier,
@@ -16,7 +17,7 @@ import {
   rememberAuthIdentity,
 } from "@/lib/api/core";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
-import type { AlertDeliveryStats, NodeRecord, Silence } from "@/types/domain";
+import type { AlertDeliveryStats, NodeRecord, Silence, TaskRecord } from "@/types/domain";
 import type { TaskFailureSummary } from "@/lib/api/tasks-api";
 import { NotificationsPage } from "./notifications-page";
 import { AlertCenter } from "./notifications/alert-center";
@@ -39,6 +40,7 @@ const {
   mockRetryDelivery,
   mockGetAlertUnreadCount,
   mockTriggerTask,
+  mockGetTask,
   mockRequestTaskManualTriggerCredentialGrant,
   mockGetAlerts,
   mockGetTaskFailureSummary,
@@ -65,6 +67,7 @@ const {
     mockRetryDelivery: vi.fn(),
     mockGetAlertUnreadCount: vi.fn(),
     mockTriggerTask: vi.fn(),
+    mockGetTask: vi.fn(),
     mockRequestTaskManualTriggerCredentialGrant: vi.fn(),
     mockGetAlerts: vi.fn(),
     mockGetTaskFailureSummary: vi.fn(),
@@ -149,6 +152,7 @@ vi.mock("@/lib/api/client", () => ({
     getAlertDeliveries: mockGetAlertDeliveries,
     getAlertUnreadCount: mockGetAlertUnreadCount,
     triggerTask: mockTriggerTask,
+    getTask: mockGetTask,
     requestTaskManualTriggerCredentialGrant: mockRequestTaskManualTriggerCredentialGrant,
     getAlerts: mockGetAlerts,
     getTaskFailureSummary: mockGetTaskFailureSummary,
@@ -216,6 +220,20 @@ const defaultAlerts = [
   },
 ];
 
+const readStorage = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/api/backup-ga-api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/api/backup-ga-api")>(),
+  createBackupGaApi: () => ({ getReadiness: readStorage }),
+}));
+
+function retryTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
+  return {
+    id: 101, name: "task-101", nodeId: 1, nodeName: "node-1", revision: "100", policyId: 1,
+    policyName: "policy", policyEnabled: true, policyRevision: "200", enabled: true, status: "failed", hasActiveRun: false,
+    progress: 0, startedAt: "", speedMbps: 0, ...overrides,
+  };
+}
+
 function setupDefaultMocks() {
   mockGetAlertsPaginated.mockResolvedValue({
     items: defaultAlerts,
@@ -252,6 +270,7 @@ function setupDefaultMocks() {
     warning: 0,
   });
   mockTriggerTask.mockResolvedValue({ runId: 1 });
+  mockGetTask.mockImplementation(async (_token: string, id: number) => retryTask({ id, nodeId: id === 101 ? 1 : 2 }));
   mockRequestTaskManualTriggerCredentialGrant.mockResolvedValue({ id: 1, status: "active" });
   mockGetAlerts.mockResolvedValue([]);
   mockGetTaskFailureSummary.mockResolvedValue({ failedTasks: 0, windowHours: 24 });
@@ -612,6 +631,7 @@ describe("NotificationsPage", () => {
     mockRetryDelivery.mockReset();
     mockGetAlertUnreadCount.mockReset();
     mockTriggerTask.mockReset();
+    mockGetTask.mockReset();
     mockRequestTaskManualTriggerCredentialGrant.mockReset();
     useStepUpActionMock.mockClear();
     useStepUpActionMock.lastAction = undefined;
@@ -707,7 +727,7 @@ describe("NotificationsPage", () => {
     expect(await screen.findByText("\u5171 2 \u6761")).toBeInTheDocument();
   });
 
-  it("\u652F\u6301\u591A\u9009\u6279\u91CF\u6062\u590D\u672A\u6062\u590D\u544A\u8B66", async () => {
+  it("支持多选批量恢复未解决告警", async () => {
     const user = userEvent.setup();
     createContext();
 
@@ -717,13 +737,13 @@ describe("NotificationsPage", () => {
     await user.click(screen.getAllByRole("checkbox", { name: "\u9009\u62E9\u8282\u70B9 node-1 \u7684\u544A\u8B66 E_CONN" })[0]);
     await user.click(screen.getAllByRole("checkbox", { name: "\u9009\u62E9\u8282\u70B9 node-2 \u7684\u544A\u8B66 E_WARN" })[0]);
 
-    expect(screen.getByText("\u5DF2\u9009\u62E9 2 \u6761\u672A\u6062\u590D\u544A\u8B66")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "\u6279\u91CF\u6062\u590D\u6240\u9009\u544A\u8B66" }));
+    expect(screen.getByText("已选择 2 条未解决告警")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "标记所选告警为已解决" }));
 
     await waitFor(() => {
       expect(mockResolveAlertsBulk).toHaveBeenCalledWith("test-token", { alertIds: ["alert-open", "alert-acked"] });
     });
-    expect(toastSuccessMock).toHaveBeenCalledWith("\u5DF2\u6062\u590D 2 \u6761\u544A\u8B66");
+    expect(toastSuccessMock).toHaveBeenCalledWith("已将 2 条告警标记为解决");
     expect(mockGetAlertUnreadCount).toHaveBeenCalledTimes(2);
   });
 
@@ -739,13 +759,13 @@ describe("NotificationsPage", () => {
     await user.click(await screen.findByRole("menuitem", { name: "\u89E3\u51B3\u6B64\u8282\u70B9\u672A\u5904\u7406\u544A\u8B66" }));
 
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
-    expect(screen.getByText("\u786E\u8BA4\u5C06\u8282\u70B9\u300Cnode-1\u300D\u7684\u6240\u6709\u672A\u5904\u7406\u544A\u8B66\u6807\u8BB0\u4E3A\u5DF2\u6062\u590D\uFF1F")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "\u6062\u590D\u8282\u70B9\u544A\u8B66" }));
+    expect(screen.getByText(/确认将节点「node-1」的所有未处理告警标记为已解决/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "标记节点告警为已解决" }));
 
     await waitFor(() => {
       expect(mockResolveAlertsBulk).toHaveBeenCalledWith("test-token", { nodeId: 1 });
     });
-    expect(toastSuccessMock).toHaveBeenCalledWith("\u8282\u70B9\u300Cnode-1\u300D\u5DF2\u6062\u590D 2 \u6761\u544A\u8B66");
+    expect(toastSuccessMock).toHaveBeenCalledWith("节点「node-1」已将 2 条告警标记为解决");
     expect(mockGetAlertUnreadCount).toHaveBeenCalledTimes(2);
   });
 
@@ -756,7 +776,11 @@ describe("NotificationsPage", () => {
     render(<NotificationsPage />);
     expect(await screen.findByText("\u5171 2 \u6761")).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("button", { name: "\u4E00\u952E\u91CD\u8BD5" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    const confirmation = await screen.findByRole("alertdialog");
+    expect(confirmation).toHaveTextContent("task-101");
+    expect(confirmation).toHaveTextContent("node-1");
+    await user.click(within(confirmation).getByRole("button", { name: "发起执行" }));
 
     await waitFor(() => {
       expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledWith("test-token", {
@@ -767,9 +791,176 @@ describe("NotificationsPage", () => {
     });
     expect(useStepUpActionMock.lastAction).toBe(STEP_UP_ACTIONS.taskManualTrigger);
     expect(useStepUpActionMock.lastOptions).toEqual(oneShotStepUpOptions);
-    expect(mockTriggerTask).toHaveBeenCalledWith("test-token", 101, "step-up-marker");
-    expect(mockRequestTaskManualTriggerCredentialGrant.mock.invocationCallOrder[0]).toBeLessThan(mockTriggerTask.mock.invocationCallOrder[0]);
-    expect(toastSuccessMock).toHaveBeenCalledWith("\u4EFB\u52A1 #101 \u5DF2\u89E6\u53D1\u91CD\u8BD5");
+    expect(mockTriggerTask).toHaveBeenCalledWith("test-token", 101, "step-up-marker", "100", "200");
+    expect(mockGetTask).toHaveBeenCalledTimes(2);
+    expect(mockGetTask.mock.invocationCallOrder[0]).toBeLessThan(mockRequestTaskManualTriggerCredentialGrant.mock.invocationCallOrder[0]);
+    expect(mockRequestTaskManualTriggerCredentialGrant.mock.invocationCallOrder[0]).toBeLessThan(mockGetTask.mock.invocationCallOrder[1]);
+    expect(mockGetTask.mock.invocationCallOrder[1]).toBeLessThan(mockTriggerTask.mock.invocationCallOrder[0]);
+    expect(await screen.findByRole("link", { name: "查看本次执行日志" })).toHaveAttribute("href", "/app/logs?task=101&run=1");
+  });
+
+  it("does not request a grant when the operator cancels the reviewed task", async () => {
+    const user = userEvent.setup();
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "取消" }));
+    expect(mockRequestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["revision", { revision: "101" }],
+    ["node", { nodeId: 2 }],
+    ["identity", { id: 202 }],
+    ["active run", { hasActiveRun: true }],
+    ["paused", { enabled: false }],
+    ["policy", { policyEnabled: false }],
+    ["policy hook edit", { policyRevision: "201" }],
+    ["dependency", { dependsOnTaskId: 5 }],
+    ["executor", { executorType: "command" }],
+  ] as Array<[string, Partial<TaskRecord>]>) ("does not submit when %s changes after the grant", async (_label, change) => {
+      mockGetTask.mockResolvedValueOnce(retryTask()).mockResolvedValueOnce(retryTask(change));
+      const user = userEvent.setup();
+      render(<NotificationsPage />);
+      await screen.findByText("共 2 条");
+      await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+      await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
+      expect(await screen.findByText(/当前任务状态无法安全确认或已改变/)).toBeInTheDocument();
+      expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1);
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(screen.getAllByRole("link", { name: "查看任务当前状态" })[0]).toHaveAttribute("href", "/app/tasks?taskIds=101");
+    });
+
+  it("keeps the reviewed revision across a late storage check and reports a reservation conflict", async () => {
+    const task = retryTask({ executorType: "rsync", lastError: "legacy_fallback_blocked" });
+    mockGetTask.mockResolvedValue(task);
+    const pending = createDeferred<{ issues: [] }>();
+    readStorage.mockResolvedValueOnce({ issues: [] }).mockReturnValueOnce(pending.promise);
+    mockTriggerTask.mockRejectedValueOnce(Object.assign(new ApiError(409, "changed"), { httpStatus: 409 }));
+    const user = userEvent.setup();
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
+    await waitFor(() => expect(readStorage).toHaveBeenCalledTimes(2));
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+    await act(async () => pending.resolve({ issues: [] }));
+    expect(mockTriggerTask).toHaveBeenCalledWith("test-token", 101, "step-up-marker", "100", "200");
+    expect(await screen.findByText(/当前任务状态无法安全确认或已改变/)).toBeVisible();
+  });
+
+  it("routes current write-protection evidence to the task without requesting a grant", async () => {
+    mockGetTask.mockResolvedValueOnce(retryTask({ executorType: "rsync", status: "success" }));
+    readStorage.mockResolvedValueOnce({ issues: [{ code: "backup_blocked", taskIds: [101] }] });
+    const user = userEvent.setup();
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    expect(await screen.findByText(/当前任务状态无法安全确认或已改变/)).toBeInTheDocument();
+    expect(mockRequestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+  });
+
+  it.each(["transport failure", "missing receipt"]) ("reads back but never replays an unconfirmed write: %s", async (failure) => {
+    if (failure === "transport failure") mockTriggerTask.mockRejectedValueOnce(new Error("connection lost"));
+    else mockTriggerTask.mockResolvedValueOnce({});
+    const user = userEvent.setup();
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
+    expect(await screen.findByText(/执行请求结果未确认/)).toBeInTheDocument();
+    await waitFor(() => expect(mockGetTask).toHaveBeenCalledTimes(3));
+    expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("link", { name: "查看本次执行日志" })).not.toBeInTheDocument();
+    const buttons = screen.getAllByRole("button", { name: "发起新的任务执行" });
+    expect(buttons[0]).toBeDisabled();
+    expect(screen.getAllByRole("link", { name: "查看任务当前状态" })[0]).toHaveAttribute("href", "/app/tasks?taskIds=101");
+  });
+
+  it("can complete a step-up challenge before the grant and still submits once", async () => {
+    const original = useStepUpActionMock.getMockImplementation();
+    useStepUpActionMock.mockImplementation(() => async (action: (proof?: string) => Promise<void>) => {
+      try { await action(); } catch { await action("step-up-marker"); }
+    });
+    try {
+      mockRequestTaskManualTriggerCredentialGrant.mockRejectedValueOnce(new Error("step-up required"));
+      const user = userEvent.setup();
+      render(<NotificationsPage />);
+      await screen.findByText("共 2 条");
+      await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+      await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
+      expect(await screen.findByRole("link", { name: "查看本次执行日志" })).toHaveAttribute("href", "/app/logs?task=101&run=1");
+      expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(2);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+    } finally {
+      if (original) useStepUpActionMock.mockImplementation(original);
+    }
+  });
+
+  it("does not replay a submitted write if the step-up wrapper invokes its callback again", async () => {
+    const original = useStepUpActionMock.getMockImplementation();
+    useStepUpActionMock.mockImplementation(() => async (action: (proof?: string) => Promise<void>) => {
+      await action("step-up-marker");
+      await action("second-proof");
+    });
+    try {
+      mockTriggerTask.mockRejectedValueOnce(new Error("connection lost"));
+      const user = userEvent.setup();
+      render(<NotificationsPage />);
+      await screen.findByText("共 2 条");
+      await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+      await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
+      await screen.findByText(/执行请求结果未确认/);
+      await waitFor(() => expect(mockGetTask).toHaveBeenCalledTimes(3));
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+      expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1);
+    } finally {
+      if (original) useStepUpActionMock.mockImplementation(original);
+    }
+  });
+
+  it.each([
+    ["no revision", { revision: "" }],
+    ["already active", { hasActiveRun: true }],
+    ["wrong task", { id: 202 }],
+  ] as Array<[string, Partial<TaskRecord>]>) ("does not request authorization for %s", async (_label, change) => {
+    mockGetTask.mockResolvedValueOnce(retryTask(change));
+    const user = userEvent.setup();
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await screen.findByText(/当前任务状态无法安全确认或已改变/);
+    expect(mockRequestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+  });
+
+  it("does not submit if the task cannot be reread after authorization", async () => {
+    mockGetTask.mockResolvedValueOnce(retryTask()).mockRejectedValueOnce(new Error("unavailable"));
+    const user = userEvent.setup();
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
+    await screen.findByText(/当前任务状态无法安全确认或已改变/);
+    expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1);
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+  });
+
+  it("discards an initial task read after the identity changes", async () => {
+    const pending = createDeferred<TaskRecord>();
+    mockGetTask.mockReturnValueOnce(pending.promise);
+    const user = userEvent.setup();
+    const view = render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    syncAuth({ token: "test-token", role: "viewer" });
+    view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
+    await act(async () => pending.resolve(retryTask()));
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(mockRequestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
   });
 
   it("\u6295\u9012\u8BB0\u5F55\u901A\u8FC7\u66F4\u591A\u83DC\u5355\u5C55\u5F00\u4E14\u6309\u9700\u52A0\u8F7D", async () => {
@@ -854,7 +1045,7 @@ describe("NotificationsPage", () => {
     await waitFor(() => {
       expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-1");
     });
-    expect(toastSuccessMock).toHaveBeenCalledWith("\u91CD\u53D1\u6210\u529F");
+    expect(toastSuccessMock).toHaveBeenCalledWith("通知重发已提交");
     // 重发后会刷新投递记录列表
     await waitFor(() => {
       expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2);
@@ -882,11 +1073,149 @@ describe("NotificationsPage", () => {
       expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-1");
     });
     expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
-    expect(toastSuccessMock).toHaveBeenCalledWith("\u6279\u91CF\u91CD\u53D1\u6210\u529F");
+    expect(toastSuccessMock).toHaveBeenCalledWith("批量重发已提交");
     // 批量重发后会刷新投递记录列表
     await waitFor(() => {
       expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2);
     });
+  });
+
+  it("keeps scheduled automatic retries out of manual resend, including a batch", async () => {
+    const user = userEvent.setup();
+    mockGetAlertDeliveries.mockResolvedValue([
+      { id: "delivery-auto", alertId: "alert-open", integrationId: "int-1", status: "retrying", nextRetryAt: "2030-01-01T00:00:00Z", createdAt: "2026-02-24 10:01:00" },
+      { id: "delivery-scheduled", alertId: "alert-open", integrationId: "int-1", status: "failed", nextRetryAt: "2030-01-01T00:00:00Z", createdAt: "2026-02-24 10:01:00" },
+      { id: "delivery-failed", alertId: "alert-open", integrationId: "int-1", status: "failed", createdAt: "2026-02-24 10:01:00" },
+    ]);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    const panel = (await screen.findAllByRole("region", { name: "告警 E_CONN 的投递记录" }))[0];
+    const buttons = within(panel).getAllByRole("button", { name: "重发通知" });
+    expect(buttons[0]).toBeDisabled();
+    expect(buttons[1]).toBeDisabled();
+    expect(buttons[2]).toBeEnabled();
+    await user.click(within(panel).getByRole("button", { name: "重发全部失败投递" }));
+    await waitFor(() => expect(mockRetryDelivery).toHaveBeenCalledTimes(1));
+    expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-failed");
+  });
+
+  it("rereads an unknown single resend without replaying or offering another resend", async () => {
+    const user = userEvent.setup();
+    mockRetryDelivery.mockRejectedValueOnce(new Error("connection lost"));
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+    expect(mockGetAlertDeliveries).toHaveBeenLastCalledWith("test-token", "alert-open");
+    expect(toastErrorMock).toHaveBeenCalledWith(expect.stringContaining("重发结果未确认"));
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    const buttons = await screen.findAllByRole("button", { name: "重发通知" });
+    expect(buttons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
+    expect(screen.queryByRole("button", { name: "重发全部失败投递" })).not.toBeInTheDocument();
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears an unknown resend when the original delivery is confirmed sent", async () => {
+    const user = userEvent.setup();
+    const original = { id: "delivery-1", alertId: "alert-open", integrationId: "int-1", status: "failed", attemptCount: 2, createdAt: "2026-02-24 10:01:00" };
+    mockGetAlertDeliveries.mockResolvedValueOnce([original]).mockResolvedValueOnce([{ ...original, status: "sent", attemptCount: 3 }]);
+    mockRetryDelivery.mockRejectedValueOnce(new Error("connection lost"));
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    await screen.findAllByText("发送成功");
+    expect(screen.queryByText(/重发结果未确认/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "复查投递记录" })).not.toBeInTheDocument();
+    expect(mockGetAlertDeliveries).toHaveBeenLastCalledWith("test-token", "alert-open");
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks the original delivery after read failure and permits only an explicit resend after a new failed attempt", async () => {
+    const user = userEvent.setup();
+    const original = { id: "delivery-1", alertId: "alert-open", integrationId: "int-1", status: "failed", attemptCount: 2, createdAt: "2026-02-24 10:01:00" };
+    mockGetAlertDeliveries.mockResolvedValueOnce([original]).mockRejectedValueOnce(new Error("read failed"))
+      .mockResolvedValueOnce([original]).mockResolvedValueOnce([{ ...original, attemptCount: 3 }]);
+    mockRetryDelivery.mockRejectedValueOnce(new Error("connection lost"));
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+    const recheck = (await screen.findAllByRole("button", { name: "复查投递记录" }))[0];
+    await waitFor(() => expect(recheck).toBeEnabled());
+    await user.click(recheck);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(3));
+    expect(await screen.findAllByText(/重发结果未确认/)).not.toHaveLength(0);
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "复查投递记录" })[0]).toBeEnabled());
+    await user.click(screen.getAllByRole("button", { name: "复查投递记录" })[0]);
+    await waitFor(() => expect(screen.queryByText(/重发结果未确认/)).not.toBeInTheDocument());
+    expect(mockGetAlertDeliveries).toHaveBeenLastCalledWith("test-token", "alert-open");
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+    const resend = (await screen.findAllByRole("button", { name: "重发通知" }))[0];
+    expect(resend).toBeEnabled();
+    await user.click(resend);
+    await waitFor(() => expect(mockRetryDelivery).toHaveBeenCalledTimes(2));
+    expect(mockRetryDelivery).toHaveBeenLastCalledWith("test-token", "delivery-1");
+  });
+
+  it("treats a generic 400 receipt error as unknown and rereads the original delivery", async () => {
+    const user = userEvent.setup();
+    const error = new ApiError(400, "receipt commit failed");
+    error.httpStatus = 400;
+    mockRetryDelivery.mockRejectedValueOnce(error);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+    expect(toastErrorMock).toHaveBeenCalledWith(expect.stringContaining("重发结果未确认"));
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a late unknown resend after identity changes without rereading or replaying", async () => {
+    const user = userEvent.setup();
+    const pending = createDeferred<void>();
+    mockRetryDelivery.mockReturnValueOnce(pending.promise);
+    const view = render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    syncAuth({ token: "other-token", role: "admin" });
+    view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
+    await act(async () => pending.reject(new Error("connection lost")));
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+    expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(1);
+    expect(toastErrorMock).not.toHaveBeenCalled();
+    expect(screen.queryByText(/重发结果未确认/)).not.toBeInTheDocument();
+  });
+
+  it("separates unknown and rejected batch outcomes and preserves the original targets", async () => {
+    const user = userEvent.setup();
+    mockGetAlertDeliveries.mockResolvedValue(["a", "b", "c"].map((id) => ({
+      id: `delivery-${id}`, alertId: "alert-open", integrationId: "int-1", status: "failed", createdAt: "2026-02-24 10:01:00",
+    })));
+    const rejection = new ApiError(403, "rejected");
+    rejection.httpStatus = 403;
+    mockRetryDelivery.mockRejectedValueOnce(new Error("connection lost")).mockRejectedValueOnce(rejection).mockResolvedValueOnce(undefined);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发全部失败投递" }))[0]);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+    expect(mockRetryDelivery.mock.calls.map((call) => call[1])).toEqual(["delivery-a", "delivery-b", "delivery-c"]);
+    expect(toastErrorMock).toHaveBeenCalledWith("批量重发：1 已提交，1 已拒绝，1 结果未确认。请核实原投递记录。");
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    expect((await screen.findAllByText(/重发结果未确认/)).length).toBeGreaterThan(0);
   });
 
   it("bulk retry fans out across all failed deliveries", async () => {
@@ -930,7 +1259,7 @@ describe("NotificationsPage", () => {
     });
     expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-a");
     expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-b");
-    expect(toastSuccessMock).toHaveBeenCalledWith("\u6279\u91CF\u91CD\u53D1\u6210\u529F");
+    expect(toastSuccessMock).toHaveBeenCalledWith("批量重发已提交");
   });
 
   it("投递失败统计卡片显示 24h 失败数", async () => {
@@ -1723,12 +2052,12 @@ describe("NotificationsPage", () => {
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
 
     await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
-    await user.click(await screen.findByRole("menuitem", { name: "恢复" }));
+    await user.click(await screen.findByRole("menuitem", { name: "标记解决" }));
 
     await waitFor(() => {
       expect(mockResolveAlert).toHaveBeenCalledWith("test-token", "alert-open");
     });
-    expect(toastSuccessMock).toHaveBeenCalledWith("告警 E_CONN 已恢复");
+    expect(toastSuccessMock).toHaveBeenCalledWith("告警 E_CONN 已标记解决");
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
@@ -1752,13 +2081,13 @@ describe("NotificationsPage", () => {
 
     await user.click(screen.getAllByRole("checkbox", { name: "选择节点 node-1 的告警 E_CONN" })[0]);
     await user.click(screen.getAllByRole("checkbox", { name: "选择节点 node-2 的告警 E_WARN" })[0]);
-    expect(screen.getByText("已选择 2 条未恢复告警")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "批量恢复所选告警" }));
+    expect(screen.getByText("已选择 2 条未解决告警")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "标记所选告警为已解决" }));
 
     await waitFor(() => {
       expect(mockResolveAlertsBulk).toHaveBeenCalledWith("test-token", { alertIds: ["alert-open", "alert-acked"] });
     });
-    expect(toastSuccessMock).toHaveBeenCalledWith("已恢复 2 条告警");
+    expect(toastSuccessMock).toHaveBeenCalledWith("已将 2 条告警标记为解决");
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
@@ -1895,16 +2224,16 @@ describe("NotificationsPage", () => {
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
     const { mobile, desktop } = alertSurfaces();
 
-    expect(within(mobile).getAllByRole("button", { name: "一键重试" })).toHaveLength(2);
+    expect(within(mobile).getAllByRole("button", { name: "发起新的任务执行" })).toHaveLength(2);
     expect(within(mobile).getByRole("checkbox", { name: "选择节点 node-1 的告警 E_CONN" })).toBeInTheDocument();
-    expect(within(mobile).queryByRole("checkbox", { name: "选择当前页所有未恢复告警" })).not.toBeInTheDocument();
-    expect(within(desktop).getAllByRole("button", { name: "一键重试" })).toHaveLength(2);
-    expect(within(desktop).getByRole("checkbox", { name: "选择当前页所有未恢复告警" })).toBeInTheDocument();
+    expect(within(mobile).queryByRole("checkbox", { name: "选择当前页所有未解决告警" })).not.toBeInTheDocument();
+    expect(within(desktop).getAllByRole("button", { name: "发起新的任务执行" })).toHaveLength(2);
+    expect(within(desktop).getByRole("checkbox", { name: "选择当前页所有未解决告警" })).toBeInTheDocument();
     expect(within(desktop).getByRole("checkbox", { name: "选择节点 node-1 的告警 E_CONN" })).toBeInTheDocument();
 
     await user.click(within(mobile).getAllByRole("button", { name: "更多操作" })[0]);
     expect(screen.getByRole("menuitem", { name: "确认" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "恢复" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "标记解决" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "解决此节点未处理告警" })).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: "确认" }));
     await waitFor(() => {
@@ -1919,11 +2248,12 @@ describe("NotificationsPage", () => {
     const { desktop: liveDesktop } = alertSurfaces();
 
     await user.click(within(liveDesktop).getAllByRole("button", { name: "更多操作" })[0]);
-    expect(screen.getByRole("menuitem", { name: "恢复" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "标记解决" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "解决此节点未处理告警" })).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: "投递记录" }));
 
-    await user.click(within(liveDesktop).getAllByRole("button", { name: "一键重试" })[0]);
+    await user.click(within(liveDesktop).getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
     await waitFor(() => {
       expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledWith("test-token", {
         taskId: 101,
@@ -1931,11 +2261,11 @@ describe("NotificationsPage", () => {
         requestedTtlSeconds: 600,
       }, "step-up-marker");
     });
-    expect(mockTriggerTask).toHaveBeenCalledWith("test-token", 101, "step-up-marker");
+    expect(mockTriggerTask).toHaveBeenCalledWith("test-token", 101, "step-up-marker", "100", "200");
     expect(mockRequestTaskManualTriggerCredentialGrant.mock.invocationCallOrder[0]).toBeLessThan(
       mockTriggerTask.mock.invocationCallOrder[0],
     );
-    expect(toastSuccessMock).toHaveBeenCalledWith("任务 #101 已触发重试");
+    expect(await screen.findByRole("link", { name: "查看本次执行日志" })).toHaveAttribute("href", "/app/logs?task=101&run=1");
     expect(mockRetryDelivery).not.toHaveBeenCalled();
   });
 
@@ -1967,13 +2297,13 @@ describe("NotificationsPage", () => {
 
     expect(within(mobile).queryByRole("checkbox")).not.toBeInTheDocument();
     expect(within(desktop).queryByRole("checkbox")).not.toBeInTheDocument();
-    expect(within(mobile).queryByRole("button", { name: "一键重试" })).not.toBeInTheDocument();
-    expect(within(desktop).queryByRole("button", { name: "一键重试" })).not.toBeInTheDocument();
+    expect(within(mobile).queryByRole("button", { name: "发起新的任务执行" })).not.toBeInTheDocument();
+    expect(within(desktop).queryByRole("button", { name: "发起新的任务执行" })).not.toBeInTheDocument();
 
     await user.click(within(mobile).getAllByRole("button", { name: "更多操作" })[0]);
     expect(screen.getByRole("menuitem", { name: "投递记录" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "确认" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "标记解决" })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "解决此节点未处理告警" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: "投递记录" }));
     expect((await screen.findAllByRole("region", { name: "告警 E_CONN 的投递记录" })).length).toBeGreaterThan(0);
@@ -1985,11 +2315,11 @@ describe("NotificationsPage", () => {
 
     await user.click(within(desktop).getAllByRole("button", { name: "更多操作" })[0]);
     expect(screen.queryByRole("menuitem", { name: "确认" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "标记解决" })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "解决此节点未处理告警" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "重发通知" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "重发全部失败投递" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "批量恢复所选告警" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "标记所选告警为已解决" })).not.toBeInTheDocument();
 
     expect(mockAckAlert).not.toHaveBeenCalled();
     expect(mockResolveAlert).not.toHaveBeenCalled();
@@ -2008,8 +2338,8 @@ describe("NotificationsPage", () => {
     const { mobile, desktop } = alertSurfaces();
     expect(within(mobile).queryByRole("checkbox")).not.toBeInTheDocument();
     expect(within(desktop).queryByRole("checkbox")).not.toBeInTheDocument();
-    expect(within(mobile).queryByRole("button", { name: "一键重试" })).not.toBeInTheDocument();
-    expect(within(desktop).queryByRole("button", { name: "一键重试" })).not.toBeInTheDocument();
+    expect(within(mobile).queryByRole("button", { name: "发起新的任务执行" })).not.toBeInTheDocument();
+    expect(within(desktop).queryByRole("button", { name: "发起新的任务执行" })).not.toBeInTheDocument();
     expect(mockAckAlert).not.toHaveBeenCalled();
     expect(mockResolveAlert).not.toHaveBeenCalled();
     expect(mockResolveAlertsBulk).not.toHaveBeenCalled();
@@ -2023,21 +2353,21 @@ describe("NotificationsPage", () => {
     const view = render(<NotificationsPage />);
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
     await user.click(screen.getAllByRole("checkbox", { name: "选择节点 node-1 的告警 E_CONN" })[0]);
-    expect(screen.getByText("已选择 1 条未恢复告警")).toBeInTheDocument();
+    expect(screen.getByText("已选择 1 条未解决告警")).toBeInTheDocument();
 
     syncAuth({ token: "test-token", role: "viewer" });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
-    expect(screen.queryByText("已选择 1 条未恢复告警")).not.toBeInTheDocument();
+    expect(screen.queryByText("已选择 1 条未解决告警")).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
 
     syncAuth({ token: "test-token", role: "admin" });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
-    expect(screen.queryByText("已选择 1 条未恢复告警")).not.toBeInTheDocument();
+    expect(screen.queryByText("已选择 1 条未解决告警")).not.toBeInTheDocument();
     // A role change remounts the alert session, so wait for its fresh list.
     for (const box of await screen.findAllByRole("checkbox", { name: "选择节点 node-1 的告警 E_CONN" })) {
       expect(box).not.toBeChecked();
     }
-    expect(screen.queryByText("已选择 1 条未恢复告警")).not.toBeInTheDocument();
+    expect(screen.queryByText("已选择 1 条未解决告警")).not.toBeInTheDocument();
   });
 
   it("drops a pending ack when the role leaves admin and returns", async () => {
@@ -2106,7 +2436,8 @@ describe("NotificationsPage", () => {
     mockRequestTaskManualTriggerCredentialGrant.mockReturnValueOnce(grant.promise);
     const view = render(<NotificationsPage />);
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
-    await user.click(screen.getAllByRole("button", { name: "一键重试" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
     await waitFor(() => {
       expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1);
     });
@@ -2209,7 +2540,7 @@ describe("NotificationsPage", () => {
     render(<NotificationsPage />);
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("button", { name: "一键重试" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
 
     expect(mockRequestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
     expect(mockTriggerTask).not.toHaveBeenCalled();

@@ -3,7 +3,7 @@ import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { SSHKeysPage } from "./ssh-keys-page";
 
 const confirmMock = vi.fn().mockResolvedValue(true);
@@ -13,9 +13,11 @@ const toastErrorMock = vi.fn();
 const toastWarningMock = vi.fn();
 
 const deleteSSHKeysApiMock = vi.fn().mockResolvedValue({ deleted: 2, skippedInUse: [] });
+const getSSHKeyApiMock = vi.fn();
 vi.mock("@/lib/api/ssh-keys-api", () => ({
   createSSHKeysApi: () => ({
     deleteSSHKeys: deleteSSHKeysApiMock,
+    getSSHKey: getSSHKeyApiMock,
   }),
 }));
 
@@ -218,10 +220,63 @@ describe("SSHKeysPage", () => {
     refreshSSHKeysMock.mockClear();
     refreshNodesMock.mockClear();
     deleteSSHKeysApiMock.mockClear();
+    getSSHKeyApiMock.mockReset();
     toastSuccessMock.mockClear();
     toastErrorMock.mockClear();
     toastWarningMock.mockClear();
     createContext();
+  });
+
+  it("locates the exact key independently of saved filters and requires confirmation before editing", async () => {
+    const user = userEvent.setup();
+    const target = (sshKeysRef.current.sshKeys as Record<string, unknown>[])[1];
+    getSSHKeyApiMock.mockResolvedValue(target);
+    window.localStorage.setItem("xirang.sshkeys.keyword", JSON.stringify("other"));
+    render(<MemoryRouter initialEntries={["/app/ssh-keys?keyId=2&returnTask=9&returnImpact=2"]}><SSHKeysPage /></MemoryRouter>);
+    expect(screen.getByRole("link", { name: /返回概览复查 SSH 密钥 #2/ })).toHaveAttribute("href", "/app/overview?sshKeyId=2");
+    expect(await screen.findByText("SSH 密钥：测试密钥")).toBeInTheDocument();
+    expect(getSSHKeyApiMock).toHaveBeenCalledWith("test-token", "key-2", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    await user.click(screen.getByRole("button", { name: "检查并编辑密钥" }));
+    expect(editorPropsRef.current.editingKey).toEqual(target);
+    confirmMock.mockResolvedValueOnce(false);
+    await act(async () => editorPropsRef.current.onSave!({ ...target, privateKey: "" }, {
+      isCurrent: () => true, signal: new AbortController().signal, requestProof: vi.fn(),
+    }));
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({ title: "确认修改共享密钥" }));
+    expect(sshKeysRef.current.updateSSHKey).not.toHaveBeenCalled();
+  });
+
+  it.each(["0", "01", "-1", "9007199254740992", "1&keyId=2"])("rejects invalid key target %s while preserving return parameters", async (id) => {
+    const user = userEvent.setup();
+    function Location() { const location = useLocation(); return <span data-testid="location">{location.search}</span>; }
+    render(<MemoryRouter initialEntries={[`/app/ssh-keys?keyId=${id}&returnTask=9&other=keep`]}><SSHKeysPage /><Location /></MemoryRouter>);
+    expect(screen.getByText(/指定的密钥 ID 无效/)).toBeInTheDocument();
+    expect(getSSHKeyApiMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "清除密钥定位" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("?returnTask=9&other=keep");
+  });
+
+  it("retires an old target snapshot when the refreshed inventory reports a rotated key", async () => {
+    const user = userEvent.setup();
+    const old = (sshKeysRef.current.sshKeys as Record<string, unknown>[])[1];
+    const rotated = { ...old, name: "renamed after rotation" };
+    getSSHKeyApiMock.mockResolvedValueOnce(old).mockResolvedValueOnce(rotated);
+    const page = () => <MemoryRouter initialEntries={["/app/ssh-keys?keyId=2"]}><SSHKeysPage /></MemoryRouter>;
+    const view = render(page());
+    await screen.findByText("SSH 密钥：测试密钥");
+    createContext({ sshKeys: [rotated] });
+    view.rerender(page());
+    await screen.findByText("SSH 密钥：renamed after rotation");
+    await user.click(screen.getByRole("button", { name: "检查并编辑密钥" }));
+    expect(editorPropsRef.current.editingKey).toEqual(rotated);
+  });
+
+  it("offers read-only guidance for a target when the user is not an administrator", async () => {
+    authRef.current = { token: "test-token", role: "viewer" };
+    getSSHKeyApiMock.mockResolvedValue((sshKeysRef.current.sshKeys as Record<string, unknown>[])[0]);
+    render(<MemoryRouter initialEntries={["/app/ssh-keys?keyId=1"]}><SSHKeysPage /></MemoryRouter>);
+    expect(await screen.findByText(/仅管理员可以编辑此密钥/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "检查并编辑密钥" })).not.toBeInTheDocument();
   });
 
   it("mount 时同时刷新 SSH Keys 和 Nodes 数据", () => {
@@ -659,12 +714,20 @@ describe("SSHKeysPage", () => {
     },
     {
       fixture: "uppercase RSA with every scope flag",
-      overrides: { keyType: "RSA", disabled: true, expiresAt: "2026-12-31 00:00:00", broadScope: true },
+      overrides: { keyType: "RSA", disabled: true, expiresAt: "2099-12-31 00:00:00", broadScope: true },
       badges: [
         { label: "RSA", tone: "warning" },
         { label: "已停用", tone: "destructive" },
         { label: "有过期时间", tone: "warning" },
         { label: "范围过宽", tone: "warning" },
+      ],
+    },
+    {
+      fixture: "expired key",
+      overrides: { keyType: "ed25519", disabled: false, expiresAt: "2000-01-01T00:00:00", broadScope: false },
+      badges: [
+        { label: "ED25519", tone: "neutral" },
+        { label: "已过期", tone: "destructive" },
       ],
     },
   ])("renders the same type and scope badges in every layout for $fixture", async ({ overrides, badges }) => {
@@ -679,7 +742,7 @@ describe("SSHKeysPage", () => {
 
     // Every type badge plus every possible scope label (including the restricted fallback) is tracked per renderer,
     // so a dropped, extra, reordered or fallback badge fails while the unrelated usage badge stays out of scope.
-    const trackedLabels = new Set([badges[0].label, "已停用", "有过期时间", "范围过宽", "已限制"]);
+    const trackedLabels = new Set([badges[0].label, "已停用", "有过期时间", "已过期", "范围过宽", "已限制"]);
     const expectBadgesPerRendering = (kinds: Array<"card" | "table">) => {
       // Scope each renderer from its accessible per-key checkbox; cards have no semantic container, so use their bg-card surface.
       const renderings = screen.getAllByRole("checkbox", { name: "选择密钥 生产密钥" }).map((checkbox) => {

@@ -1,6 +1,9 @@
 import { lazy, Suspense, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
+export const AppShell = lazy(() =>
+  import("@/components/layout/app-shell").then((m) => ({ default: m.AppShell }))
+);
 export const LoginPage = lazy(() =>
   import("@/pages/login-page").then((m) => ({ default: m.LoginPage }))
 );

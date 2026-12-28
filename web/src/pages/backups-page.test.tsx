@@ -212,6 +212,7 @@ vi.mock("@/lib/api/backup-recovery-api", async (importOriginal) => {
     createBackupRecoveryApi: () => ({
       ...recoveryWriteMocks,
       getPlan: getRecoveryPlanMock,
+      getControlledJob: async (_token: string, planId: string) => ({ status: "available", value: { planId, jobId: null } }),
       getJob: getRecoveryJobMock,
     }),
   };
@@ -697,7 +698,13 @@ describe("BackupsPage", () => {
     await waitFor(() => expect(entry).toBeEnabled());
     await waitFor(() => expect(screen.getByLabelText(/^(Version|版本)$/)).toHaveValue(older.recoveryPointId));
     expect(screen.queryByRole("region", { name: /File results|文件结果/ })).not.toBeInTheDocument();
-    await user.click(entry);
+    expect(screen.getByText(/Check the backup storage connection|检查备份存储连接/)).toBeInTheDocument();
+    const nodeReads = listBackupFileSourceNodesMock.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: /^(Check again|重新检查)$/ }));
+    await waitFor(() => expect(listBackupFileSourceNodesMock.mock.calls.length).toBeGreaterThan(nodeReads));
+    await waitFor(() => expect(screen.getByLabelText(/^(Version|版本)$/)).toHaveValue(older.recoveryPointId));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Compare recovery points|比较恢复点/ })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: /Compare recovery points|比较恢复点/ }));
     const dialog = await screen.findByRole("dialog", { name: /Compare recovery points|比较恢复点/ });
     expect(within(dialog).getByLabelText(/Base recovery point|基准恢复点/)).toHaveValue(older.recoveryPointId);
     await user.selectOptions(within(dialog).getByLabelText(/Comparison recovery point|对照恢复点/), newer.recoveryPointId);

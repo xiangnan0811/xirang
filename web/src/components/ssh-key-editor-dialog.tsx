@@ -60,6 +60,7 @@ type SSHKeyEditorDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editingKey?: SSHKeyRecord | null;
+  confirming?: boolean;
   onSave: (draft: SSHKeyDraft, options: SSHKeyReplacementOptions) => Promise<void>;
   onCloseAutoFocus?: DialogCloseAutoFocus;
 };
@@ -82,6 +83,7 @@ function SSHKeyEditorDialogSession({
   open,
   onOpenChange,
   editingKey,
+  confirming,
   onSave,
   onCloseAutoFocus,
 }: SSHKeyEditorDialogProps) {
@@ -226,7 +228,8 @@ function SSHKeyEditorDialogSession({
       await onSave(
         {
           ...draft,
-          expiresAt: draft.expiresAt ?? "",
+          // Omit an unchanged field. A repeated local hour cannot identify the original instant.
+          expiresAt: editingKey && draft.expiresAt === (editingKey.expiresAt ?? "") ? undefined : draft.expiresAt ?? "",
           allowedPurposes: preserveSSHPurposeScope(draft.allowedPurposes),
         },
         options,
@@ -320,6 +323,7 @@ function SSHKeyEditorDialogSession({
         isEditing ? t("sshKeys.editKeyDesc") : t("sshKeys.addKeyDesc")
       }
       saving={fieldsDisabled}
+      lockWhileSaving={confirming}
       savingLabel={editorSaveDisabled ? (isEditing ? t("sshKeys.updateKey") : t("sshKeys.saveKey")) : undefined}
       onSubmit={handleSave}
       submitLabel={isEditing ? t("sshKeys.updateKey") : t("sshKeys.saveKey")}

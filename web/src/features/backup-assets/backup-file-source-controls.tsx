@@ -43,6 +43,7 @@ export interface BackupFileSourceControlsProps {
   paginationPermissionDenied?: boolean;
   canRetry?: boolean;
   onRetry?: () => void;
+  onRecheck?: () => void;
   /** Rendered at the end of the source row, e.g. the recovery point comparison entry. */
   versionAction?: React.ReactNode;
 }
@@ -53,7 +54,7 @@ export function BackupFileSourceControls({
   onSelectNode, onSelectSet, onSelectVersion,
   hasMoreNodes, hasMoreSets, hasMoreVersions, loadingMoreNodes, loadingMoreSets, loadingMoreVersions,
   onLoadMoreNodes, onLoadMoreSets, onLoadMoreVersions,
-  paginationError = false, paginationPermissionDenied = false, canRetry = false, onRetry, versionAction,
+  paginationError = false, paginationPermissionDenied = false, canRetry = false, onRetry, onRecheck, versionAction,
 }: BackupFileSourceControlsProps) {
   const { t, i18n } = useTranslation();
   const selectedSet = selectedBackupSetId === undefined && !hasMoreSets && sets.length === 1
@@ -86,6 +87,12 @@ export function BackupFileSourceControls({
       ?? (unbrowsableVersions.some((item) => item.browseState === "unavailable") ? t("backupAssets.sources.unavailableSeeVersions") : null)
     : null;
   const selectedVersion = versions.find((item) => item.recoveryPointId === selectedRecoveryPointId);
+  const selectedNode = nodes.find((item) => item.nodeId === selectedNodeId);
+  const needsRecheck = status !== "loading" && status !== "blocked" && status !== "permission_denied" &&
+    (status === "partial" || (selectedNode !== undefined && selectedNode.browseState !== "browsable") ||
+      (selectedSet !== null && selectedSet.browseState !== "browsable") || unbrowsableVersions.length > 0);
+  const storageOffline = [selectedNode, selectedSet, selectedVersion].some((item) =>
+    item?.unavailableReason?.code === "repository_offline" || item?.unavailableReason?.code === "repository_disconnected");
   // The set notice already covers a version that shares its state.
   const selectedVersionNotice = selectedVersion && selectedVersion.browseState !== "browsable" &&
     selectedVersion.browseState !== selectedSet?.browseState
@@ -268,6 +275,12 @@ export function BackupFileSourceControls({
         </InlineAlert>
       ) : null}
       {status === "partial" ? <p role="status" className="mt-1.5 text-xs text-warning">{t("backupAssets.sources.partial")}</p> : null}
+      {needsRecheck && onRecheck ? (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          {storageOffline ? <p className="text-xs text-muted-foreground">{t("backupAssets.sources.offlineGuidance")}</p> : null}
+          <Button type="button" variant="outline" size="sm" onClick={onRecheck}>{t("backupAssets.sources.recheck")}</Button>
+        </div>
+      ) : null}
       {status === "permission_denied" ? <InlineAlert tone="warning" className="mt-2">{t("backupAssets.sources.permissionDenied")}</InlineAlert> : null}
       {status === "blocked" ? (
         <InlineAlert tone="warning" className="mt-2">

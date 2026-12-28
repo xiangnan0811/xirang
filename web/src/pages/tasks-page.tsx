@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { nodeAccessLink } from "@/lib/access-links";
 import { useSharedContext } from "@/context/shared-context.hooks";
 import { useNodesContext } from "@/context/nodes-context.hooks";
-import { useTasksContext } from "@/context/tasks-context.hooks";
+import { useTaskReceipts, useTasksContext } from "@/context/tasks-context.hooks";
 import { usePoliciesContext } from "@/context/policies-context.hooks";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,7 +24,7 @@ import {
   restoreDialogOpenerOrFallback,
 } from "@/components/ui/dialog-opener";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
-import { indexBackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
+import { BACKUP_ASSETS_STATUS_HREF, indexBackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
 import { useBackupAssetsStatus } from "@/features/backup-assets/use-backup-assets-status";
 import { useClientPagination } from "@/hooks/use-client-pagination";
 import { useConfirm } from "@/hooks/use-confirm";
@@ -45,6 +46,7 @@ import { getErrorMessage } from "@/lib/utils";
 import { ApiError, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import type { NewTaskInput, TaskRecord, TaskRunRecord, UpdateTaskInput } from "@/types/domain";
 import { TasksGrid } from "@/pages/tasks-page.grid";
+import { TaskReceipts } from "@/pages/tasks-page.receipts";
 import { TasksTable } from "@/pages/tasks-page.table";
 import {
   canManageTaskRcloneVersioning,
@@ -53,6 +55,8 @@ import {
   taskRunBlock,
 } from "@/pages/tasks-page.actions-menu.utils";
 import {
+  backupRisk,
+  needsDatabasePreview,
   computeTaskStats,
   getVisibleChainTasks,
   isSavedScheduleSyncUnavailableError,
@@ -60,10 +64,12 @@ import {
   matchesTaskStatusFilter,
   normalizeSortBy,
   normalizeStatusFilter,
+  hasCurrentTaskError,
   orderTasksWithDependencyChains,
   sortTasks,
   taskBackupLinkState,
   taskPreviewConnectEligibility,
+  type BackupRisk,
   type PendingByTaskId,
   type TaskFilesOpenMode,
   type TaskPendingAction,
@@ -82,6 +88,12 @@ const sortStorageKey = "xirang.tasks.sort";
 const taskBatchTriggerApi = createTaskBatchTriggerApi();
 
 type TasksViewMode = "cards" | "list";
+
+function definiteRefusal(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  const status = error.httpStatus ?? error.status;
+  return status >= 400 && status < 500 && status !== 408;
+}
 
 function isTaskWriteRole(role: AuthRole | null): boolean {
   return role === "admin" || role === "operator";
@@ -114,7 +126,7 @@ export function TasksPage() {
     refreshVersion = 0,
     overviewPollVersion = 0,
   } = useSharedContext();
-  const { nodes, refreshNodes } = useNodesContext();
+  const { nodes, refreshNodes, nodesError, nodesLoading } = useNodesContext();
   const {
     tasks,
     tasksLoading,
@@ -133,7 +145,7 @@ export function TasksPage() {
     refreshTasks,
     reloadTaskById,
   } = useTasksContext();
-  const { policies, refreshPolicies } = usePoliciesContext();
+  const { policies, refreshPolicies, policiesError, policiesLoading } = usePoliciesContext();
   const loading = (tasksLoading || !tasksLoaded) && tasks.length === 0 && !tasksError;
   const requestFailed = Boolean(tasksError) && tasks.length === 0;
   const statsUnavailable = loading || requestFailed;
@@ -164,11 +176,11 @@ export function TasksPage() {
   const { confirm, dialog, cancelPending } = useConfirm();
 
   const {
-    keyword,
+    keyword: savedKeyword,
     setKeyword: setKeywordRaw,
     status: statusFilterRaw,
     setStatus: setStatusFilterRaw,
-    node: nodeFilter,
+    node: savedNode,
     setNode: setNodeFilterRaw,
     deferredKeyword,
     reset: resetPageFilters,
@@ -182,7 +194,10 @@ export function TasksPage() {
   const [sortByRaw, setSortByRaw] =
     usePersistentState<string>(sortStorageKey, "attention_recent");
 
-  const statusFilter = normalizeStatusFilter(statusFilterRaw);
+  const linked = policyScope !== null || taskScope !== null;
+  const keyword = linked ? "" : savedKeyword;
+  const nodeFilter = linked ? "all" : savedNode;
+  const statusFilter = linked ? "all" : normalizeStatusFilter(statusFilterRaw);
   const sortBy = normalizeSortBy(sortByRaw);
   const viewMode: TasksViewMode = viewModeRaw === "list" ? "list" : "cards";
 
@@ -264,7 +279,20 @@ export function TasksPage() {
   const { token: authToken, role, totpEnabled, authTransitioning } = useAuth();
   // One request for the whole page. The list never waits for it, and other roles cannot read it.
   const assetsStatus = useBackupAssetsStatus(role === "admin" && !authTransitioning ? authToken : null);
-  const assetIssues = useMemo(() => indexBackupAssetsTaskIssues(assetsStatus.value), [assetsStatus.value]);
+  const currentAssets = assetsStatus.failed ? null : assetsStatus.value;
+  const assetIssues = useMemo(() => indexBackupAssetsTaskIssues(currentAssets), [currentAssets]);
+  const [selectedRisk, setRiskFilter] = useState<BackupRisk>(null);
+  const riskFilter = linked ? null : selectedRisk;
+  const [receipts, setReceipts] = useTaskReceipts();
+  if (assetsStatus.failed && riskFilter) setRiskFilter(null);
+  const riskCounts = useMemo(() => {
+    const counts = { mismatch: 0, possible: 0 };
+    for (const task of tasks) {
+      const risk = backupRisk(assetIssues.get(task.id));
+      if (risk) counts[risk]++;
+    }
+    return counts;
+  }, [tasks, assetIssues]);
   const canWriteTasks = isTaskWriteRole(role);
   const canTriggerTasks = isTaskTriggerRole(role);
   const canManageRsyncVersioning = role === "admin";
@@ -325,6 +353,9 @@ export function TasksPage() {
   if (trackedIdentity.token !== authToken || trackedIdentity.role !== role) {
     const tokenChanged = trackedIdentity.token !== authToken;
     setTrackedIdentity({ token: authToken, role });
+    setRiskFilter(null);
+    setHistoryTask(null);
+    setSelectedRun(null);
     if (!canWriteTasks || tokenChanged) {
       if (createDialogOpen) setCreateDialogOpen(false);
       if (editDialogOpen) setEditDialogOpen(false);
@@ -380,6 +411,7 @@ export function TasksPage() {
       // A policy link must reach every task of that policy, so saved filters cannot hide one.
       if (policyScope !== null) return task.policyId === policyScope;
       if (taskScope !== null) return taskScope.has(task.id);
+      if (riskFilter && currentAssets && backupRisk(assetIssues.get(task.id)) !== riskFilter) return false;
       if (!matchesTaskStatusFilter(task, statusFilter)) {
         return false;
       }
@@ -399,7 +431,7 @@ export function TasksPage() {
 
     const sorted = sortTasks(filtered, sortBy);
     return orderTasksWithDependencyChains(sorted);
-  }, [deferredKeyword, nodeFilter, policyScope, sortBy, statusFilter, taskScope, tasks]);
+  }, [deferredKeyword, nodeFilter, policyScope, sortBy, statusFilter, taskScope, tasks, riskFilter, assetIssues, currentAssets]);
 
   const visibleTasksBeforePagination = useMemo(
     () => getVisibleChainTasks(filteredTasks, collapsedChains),
@@ -419,7 +451,7 @@ export function TasksPage() {
 
   const visiblePagedTasks = pagedTasks;
 
-  // Ask before the first failure only for policies that export a database; a failure is always worth asking about.
+  // A past write refusal says nothing about database export.
   const databasePolicyIds = new Set(policies.filter((policy) => policy.appProfile).map((policy) => policy.id));
   const selectedTaskSet = useMemo(() => new Set(selectedTaskIds), [selectedTaskIds]);
   const visiblePagedIdSet = useMemo(
@@ -431,7 +463,7 @@ export function TasksPage() {
     authToken,
     databaseRepairTargets(tasks.filter((task) =>
       (visiblePagedIdSet.has(task.id) || selectedTaskSet.has(task.id))
-      && (task.status === "failed" || (typeof task.policyId === "number" && databasePolicyIds.has(task.policyId))))),
+      && needsDatabasePreview(task, databasePolicyIds))),
   );
   const allVisibleSelected = visiblePagedTasks.length > 0
     && visiblePagedTasks.every((t) => selectedTaskSet.has(t.id));
@@ -494,7 +526,9 @@ export function TasksPage() {
 
   // Choosing any filter leaves the scope of a policy or task link, so the visible controls always describe the list.
   const clearLinkScope = () => {
+    setRiskFilter(null);
     if (!searchParams.has("policyId") && !searchParams.has("taskIds")) return;
+    if (linked) resetPageFilters();
     const next = new URLSearchParams(searchParams);
     next.delete("policyId");
     next.delete("taskIds");
@@ -521,7 +555,7 @@ export function TasksPage() {
   };
   const resetFilters = () => {
     clearLinkScope();
-    resetPageFilters();
+    if (!linked) resetPageFilters();
     setSortByRaw("attention_recent");
     setPage(1);
   };
@@ -531,7 +565,7 @@ export function TasksPage() {
     || nodeFilter !== "all"
     || sortBy !== "attention_recent"
     || policyScope !== null
-    || taskScope !== null;
+    || taskScope !== null || riskFilter !== null;
 
   const toggleStatFilter = (target: TaskStatusFilter) => {
     setStatusFilter(statusFilter === target ? "all" : target);
@@ -547,6 +581,7 @@ export function TasksPage() {
     try {
       const taskId = await createTask(input);
       if (!writeStillCurrent(generation, sessionGeneration)) return;
+      if (!Number.isSafeInteger(taskId) || taskId <= 0) throw new Error(t("tasks.storageReview.createUnknown"));
       setCreateDialogOpen(false);
       toast.success(t("tasks.createSuccess", { id: taskId }));
       // Composed tasks are saved paused; continue straight into source setup.
@@ -557,6 +592,7 @@ export function TasksPage() {
     } catch (error) {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.error(getErrorMessage(error));
+      throw error;
     }
   };
 
@@ -687,6 +723,7 @@ export function TasksPage() {
   };
 
   const showSubmission = (id: number, runId: number | void, retry = false) => {
+    if (authToken) setReceipts((previous) => [...previous, { taskId: id, runId: runId || undefined }]);
     if (!authToken) toast.success(t(retry ? "tasks.retrySuccess" : "tasks.triggerSuccess", { id }));
     else if (typeof runId === "number") toast.success(t("tasks.admittedRun", { id, runId }), {
       action: { label: t("tasks.viewAdmittedRun"), onClick: () => navigate(`/app/logs?task=${id}&run=${runId}`) },
@@ -694,10 +731,55 @@ export function TasksPage() {
     else toast.warning(t("tasks.unconfirmedRun"));
   };
 
+  const backupLinkedTask = async (task: TaskRecord) => {
+    const generation = identityGenerationRef.current;
+    const session = getAuthSessionGeneration();
+    const current = () => triggerStillCurrent(generation, session) && roleRef.current === "admin";
+    const { id, revision } = task;
+    if (!current() || !authToken || !revision || task.policyId != null || !task.enabled || taskRunBlock(task)
+      || !taskPreviewConnectEligibility(task, true).visible || !task.rsyncPublication?.previewRecoveryPointId
+      || inFlightTaskIdsRef.current.has(id)) throw new Error(t("tasks.actionChanged"));
+    inFlightTaskIdsRef.current.add(id);
+    setTaskPending(id, "trigger");
+    try {
+      // The server checks this exact revision and link under the admission lock. Never escalate or replay.
+      const { runId } = await apiClient.triggerLinkedBackup(authToken, id, revision);
+      if (current()) showSubmission(id, runId);
+      return runId;
+    } catch (error) {
+      if (current() && !definiteRefusal(error)) {
+        showSubmission(id, undefined);
+        return undefined;
+      }
+      throw error;
+    } finally {
+      if (identityGenerationRef.current === generation) inFlightTaskIdsRef.current.delete(id);
+      if (current()) {
+        clearTaskPending(id);
+        void refreshTasks({ force: true });
+        assetsStatus.refresh();
+      }
+    }
+  };
+
+  const confirmRisk = async (id: number) => {
+    const task = tasks.find((item) => item.id === id);
+    if (!task || !await confirm({
+      title: t("tasks.storageReview.title"),
+      description: t("tasks.storageReview.batchRisk", { names: `${task.name || task.policyName} (#${id})` }),
+      confirmText: t("tasks.triggerBackup"),
+    })) return false;
+    const current = batchScope.current.tasks.find((item) => item.id === id);
+    return current && current.nodeId === task.nodeId && current.revision === task.revision
+      && current.policyId === task.policyId && !taskRunBlock(current, batchScope.current.databaseRepairs.get(id))
+      && backupRisk(batchScope.current.assetIssues.get(id)) === "possible";
+  };
+
   const handleTrigger = async (taskId: number) => {
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
     const isCurrent = () => triggerStillCurrent(generation, sessionGeneration);
+    if (backupRisk(assetIssues.get(taskId)) === "possible" && !await confirmRisk(taskId)) return;
     if (!isCurrent() || inFlightTaskIdsRef.current.has(taskId)) return;
     inFlightTaskIdsRef.current.add(taskId);
     setTaskPending(taskId, "trigger");
@@ -711,7 +793,7 @@ export function TasksPage() {
         toast.error(t("tasks.triggerProtectedTotpRequired", { id: taskId }), {
           action: {
             label: t("settings.tabs.account"),
-            onClick: () => navigate("/app/settings?tab=account", { state: { securityReturnTo: "/app/tasks" } }),
+            onClick: () => navigate("/app/settings?tab=account", { state: { securityReturnTo: `/app/tasks?taskIds=${taskId}` } }),
           },
         });
         return;
@@ -755,6 +837,7 @@ export function TasksPage() {
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
     const isCurrent = () => triggerStillCurrent(generation, sessionGeneration);
+    if (backupRisk(assetIssues.get(taskId)) === "possible" && !await confirmRisk(taskId)) return;
     if (!isCurrent() || protectedTaskBlocked() || inFlightTaskIdsRef.current.has(taskId)) return;
     inFlightTaskIdsRef.current.add(taskId);
     setTaskPending(taskId, "retry");
@@ -904,9 +987,9 @@ export function TasksPage() {
 
 
   // The confirmation and step-up dialogs outlive the render that opened them.
-  const batchScope = useRef({ tasks, selectedTaskSet, databaseRepairs, policies, currentNodeIds });
+  const batchScope = useRef({ tasks, selectedTaskSet, databaseRepairs, policies, currentNodeIds, assetIssues });
   useLayoutEffect(() => {
-    batchScope.current = { tasks, selectedTaskSet, databaseRepairs, policies, currentNodeIds };
+    batchScope.current = { tasks, selectedTaskSet, databaseRepairs, policies, currentNodeIds, assetIssues };
   });
 
   function batchExclusion(id: number) {
@@ -915,6 +998,7 @@ export function TasksPage() {
     if (!scope.selectedTaskSet.has(id) || !task || task.archived || !scope.currentNodeIds.has(task.nodeId)) return "unavailable";
     const block = taskRunBlock(task, scope.databaseRepairs.get(id));
     if (block === "paused" || block === "repair") return block;
+    if (backupRisk(scope.assetIssues.get(id)) === "mismatch") return "mismatch";
     if (block === "policy_disabled" || (task.source === "policy" && scope.policies.some((policy) => policy.id === task.policyId && policy.enabled === false))) return "disabledPolicy";
     return block ? "unavailable" : undefined;
   }
@@ -935,7 +1019,12 @@ export function TasksPage() {
       if (reason) exclusions.set(id, reason);
     }
     const candidateIds = selectedTaskIds.filter((id) => !exclusions.has(id));
+    const skipped = [...exclusions].map(([taskId, reason]) => ({
+      taskId,
+      skipped: t(reason === "repair" ? "databaseRepair.batchSkipped" : `tasks.batchSkip.${reason}`, { names: `#${taskId}` }),
+    }));
     if (candidateIds.length === 0) {
+      setReceipts((previous) => [...previous, ...skipped]);
       const reasons = new Set(exclusions.values());
       toast.error(t(reasons.size === 1 && reasons.has("repair") ? "databaseRepair.batchAllBlocked"
         : reasons.size === 1 && reasons.has("busy") ? "tasks.batchTriggerAllInFlight" : "tasks.noEligibleTasks"));
@@ -946,21 +1035,32 @@ export function TasksPage() {
     if (!capturedToken) return;
 
     const taskById = new Map(tasks.map((task) => [task.id, task]));
+    const confirmedById = new Map(candidateIds.map((id) => {
+      const task = taskById.get(id);
+      return [id, task && {
+        nodeId: task.nodeId, policyId: task.policyId, revision: task.revision,
+        policyRevision: task.policyRevision, databaseRepairState: task.databaseRepair?.state,
+      }] as const;
+    }));
     const summarizeNames = (ids: readonly number[]) => ids.slice(0, 5).map((id) => {
       const task = taskById.get(id);
       return task ? `${task.name || task.policyName} (#${id})` : `#${id}`;
     }).join("、") + (ids.length > 5 ? t("tasks.batchTriggerMoreNames", { count: ids.length - 5 }) : "");
     const namesSummary = summarizeNames(candidateIds);
+    const atRisk = candidateIds.filter((id) => backupRisk(assetIssues.get(id)) === "possible");
+    const riskNote = atRisk.length ? t("tasks.storageReview.batchRisk", { names: summarizeNames(atRisk) }) : "";
     const blockedNote = [...new Set(exclusions.values())].map((reason) => {
       const ids = selectedTaskIds.filter((id) => exclusions.get(id) === reason);
       const names = summarizeNames(ids);
       return reason === "repair" ? t("databaseRepair.batchSkipped", { names }) : t(`tasks.batchSkip.${reason}`, { names });
     }).join("\n");
     const unchanged = () => candidateIds.every((id) => {
-      const previous = taskById.get(id);
+      const previous = confirmedById.get(id);
       const current = batchScope.current.tasks.find((task) => task.id === id);
-      return current && previous && previous.nodeId === current.nodeId && previous.revision === current.revision
-        && previous.policyId === current.policyId && !batchExclusion(id);
+      return current && previous && previous.revision && (!previous.policyId || previous.policyRevision)
+        && previous.nodeId === current.nodeId && previous.revision === current.revision
+        && previous.policyId === current.policyId && previous.policyRevision === current.policyRevision && !batchExclusion(id)
+        && backupRisk(assetIssues.get(id)) === backupRisk(batchScope.current.assetIssues.get(id));
     });
     // A grant can take long enough for a different operator to edit the tasks.
     // Do not silently shrink or expand a selection after confirmation.
@@ -970,10 +1070,11 @@ export function TasksPage() {
       if (!batchStillCurrent()) return false;
       const byId = new Map(inventory.map((task) => [task.id, task]));
       if (!unchanged() || candidateIds.some((id) => {
-        const previous = taskById.get(id);
+        const previous = confirmedById.get(id);
         const current = byId.get(id);
         return !previous || !current || previous.revision !== current.revision || previous.nodeId !== current.nodeId
-          || previous.policyId !== current.policyId || previous.databaseRepair?.state !== current.databaseRepair?.state
+          || previous.policyId !== current.policyId || previous.policyRevision !== current.policyRevision
+          || previous.databaseRepairState !== current.databaseRepair?.state
           || taskRunBlock(current) !== null;
       })) {
         void refreshTasks();
@@ -987,7 +1088,7 @@ export function TasksPage() {
 
     const ok = await confirm({
       title: t("tasks.batchTriggerTitle"),
-      description: `${t("tasks.batchTriggerConfirmWithNames", { names: namesSummary })}${blockedNote}${hiddenNote}`,
+      description: `${t("tasks.batchTriggerConfirmWithNames", { names: namesSummary })}${blockedNote}${riskNote}${hiddenNote}`,
       confirmText: t("tasks.triggerCount", { count: candidateIds.length }),
     });
     if (!ok || !batchStillCurrent()) return;
@@ -1021,7 +1122,21 @@ export function TasksPage() {
           }, proof);
           if (!batchStillCurrent()) return null;
           if (!await validateConfirmedTasks()) return null;
-          return await taskBatchTriggerApi.batchTriggerTasks(capturedToken, taskIds, proof);
+          try {
+            return await taskBatchTriggerApi.batchTriggerTasks(capturedToken, taskIds, proof, taskIds.map((taskId) => {
+              const confirmed = confirmedById.get(taskId)!;
+              return { taskId, expectedRevision: confirmed.revision!, ...(confirmed.policyRevision ? { expectedPolicyRevision: confirmed.policyRevision } : {}) };
+            }));
+          } catch (error) {
+            // Keep ambiguous envelopes out of the step-up retry path, even if they name STEP_UP_REQUIRED.
+            if (definiteRefusal(error)) throw error;
+            if (batchStillCurrent()) {
+              setReceipts((previous) => [...previous, ...taskIds.map((taskId) => ({ taskId })), ...skipped]);
+              void refreshTasks({ force: true });
+              toast.warning(t("tasks.storageReview.batchUnknown"));
+            }
+            return null;
+          }
         } catch (error) {
           if (!batchStillCurrent()) return null;
           throw error;
@@ -1029,6 +1144,8 @@ export function TasksPage() {
       });
       if (!batchStillCurrent() || result == null) return;
 
+      const byId = new Map(result.results.map((row) => [row.taskId, row]));
+      setReceipts((previous) => [...previous, ...taskIds.map((taskId) => byId.get(taskId) ?? { taskId }), ...skipped]);
       const succeededTaskIds = Array.isArray(result.succeededTaskIds)
         ? result.succeededTaskIds
         : [];
@@ -1036,18 +1153,13 @@ export function TasksPage() {
       const total = Math.max(taskIds.length, result.total ?? taskIds.length);
       const triggeredCount = succeededIds.size;
       const failedCount = result.failed ?? 0;
-      const failureDetails = (result.results ?? [])
-        .filter((entry) => Boolean(entry.error))
-        .slice(0, 3)
-        .map((entry) => `#${entry.taskId}: ${entry.error}`)
-        .join("; ");
       const unconfirmedCount = result.unconfirmed ?? Math.max(0, taskIds.length - triggeredCount - failedCount);
       setSelectedTaskIds((prev) => prev.filter((id) => !succeededIds.has(id)));
       if (failedCount === 0 && unconfirmedCount === 0 && triggeredCount === taskIds.length) {
         toast.success(t("tasks.batchTriggerSuccess", { success: triggeredCount, total }));
       } else {
         const notify = triggeredCount === 0 && unconfirmedCount === 0 ? toast.error : (toast.warning ?? toast.error);
-        notify(`${t("tasks.batchTriggerReceipt", { success: triggeredCount, total, failed: failedCount, unconfirmed: unconfirmedCount })}${failureDetails ? ` ${failureDetails}` : ""}`);
+        notify(t("tasks.batchTriggerReceipt", { success: triggeredCount, total, failed: failedCount, unconfirmed: unconfirmedCount }));
       }
       void refreshTasks();
     } catch (err) {
@@ -1077,10 +1189,34 @@ export function TasksPage() {
 
   const deletingTaskId = Object.entries(pendingByTaskId).find(([, action]) => action === "delete")?.[0];
 
+  function accessLinks(task: TaskRecord) {
+    if (!authToken || authTransitioning || tasksError || !hasCurrentTaskError(task) || task.archived) return null;
+    const nodeVisible = !nodesError && currentNodeIds.has(task.nodeId);
+    const policy = !policiesError && task.policyId ? policies.find((item) => item.id === task.policyId) : undefined;
+    const credentials = new Set<number>();
+    if (role === "admin") {
+      if (policy?.appCredentialId) credentials.add(policy.appCredentialId);
+      for (const source of task.backupSources?.sources ?? []) {
+        if (source.kind === "postgres") credentials.add(source.credentialId);
+      }
+    }
+    if (!nodeVisible && !policy && !credentials.size) return null;
+    return (
+      <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-primary">
+        {nodeVisible && <Link className="underline" to={nodeAccessLink(task.nodeId, task.id)}>{t("accessRecovery.troubleshoot")}</Link>}
+        {policy && task.policyEnabled !== false && <Link className="underline" to={`/app/policies?policyId=${policy.id}&returnTask=${task.id}`}>{t("tasks.viewPolicy")}</Link>}
+        {Array.from(credentials, (id) => (
+          <Link key={id} className="underline" to={`/app/credentials?credentialId=${id}&returnTask=${task.id}`}>{t("accessRecovery.credential", { id })}</Link>
+        ))}
+      </div>
+    );
+  }
+
   const viewProps = {
     loading,
     requestFailed,
     tasks: pagedTasks,
+    accessLinks,
     visibleTasks: visiblePagedTasks,
     chainTasks: filteredTasks,
     pendingByTaskId,
@@ -1135,6 +1271,17 @@ export function TasksPage() {
 
       {canTriggerTasks && totpEnabled === false ? (
         <StepUpPrerequisiteNotice message={t("tasks.triggerPrerequisiteNotice")} />
+      ) : null}
+
+      {authToken && !authTransitioning && receipts.length > 0 ? (
+        <TaskReceipts token={authToken} rows={receipts} tasks={tasks} onDismiss={() => {
+          setReceipts([]);
+          inventoryRef.current?.focus();
+        }}
+          onHistory={(task, run, opener) => {
+            handleViewHistory(task, opener);
+            if (run) setSelectedRun(run);
+          }} onRefresh={() => { void refreshTasks({ force: true }); assetsStatus.refresh(); }} />
       ) : null}
 
       <StatCardsSection
@@ -1227,6 +1374,27 @@ export function TasksPage() {
       >
         <DataSurface>
           <DataSurfaceToolbar className="space-y-3">
+            {authToken && role === "admin" && !authTransitioning && (assetsStatus.failed || riskFilter || riskCounts.possible + riskCounts.mismatch > 0) ? (
+              <div className="flex flex-wrap items-center gap-2 text-sm" role="group" aria-label={t("tasks.storageReview.title")}>
+                {assetsStatus.failed ? <span role="status">{t("tasks.storageReview.unavailable")}</span> :
+                  (["possible", "mismatch"] as const).map((risk) => (
+                    <Button type="button" key={risk} size="sm" variant={riskFilter === risk ? "default" : "outline"}
+                      aria-pressed={riskFilter === risk} onClick={() => {
+                        clearLinkScope();
+                        setRiskFilter(riskFilter === risk ? null : risk);
+                        setPage(1);
+                      }}>{t(`tasks.storageReview.${risk}`, { count: riskCounts[risk] })}</Button>
+                  ))}
+                <Button type="button" size="sm" variant="outline" disabled={assetsStatus.loading} onClick={() => {
+                  assetsStatus.refresh();
+                  void refreshTasks({ force: true });
+                  refreshPreviews(tasks.map((task) => task.id));
+                }}>{t("tasks.storageReview.recheck")}</Button>
+                {currentAssets?.actions.includes("retry") && (
+                  <Link className="text-primary underline" to={BACKUP_ASSETS_STATUS_HREF}>{t("backupAssets.service.open")}</Link>
+                )}
+              </div>
+            ) : null}
             <TasksFilters
               viewMode={viewMode}
               onViewModeChange={(mode) => setViewModeRaw(mode)}
@@ -1340,7 +1508,10 @@ export function TasksPage() {
         onOpenHistoryTaskFiles={(task, mode) => handleConnectTaskPreview(task, historyTaskOpenerRef.current, mode)}
         canBrowseBackupData={canBrowseBackupData}
         assetIssues={assetIssues}
-        assetsStatus={assetsStatus.value}
+        assetsStatus={currentAssets}
+        onBackupLinkedTask={role === "admin" && !authTransitioning ? backupLinkedTask : undefined}
+        optionsUnavailable={Boolean(nodesLoading || policiesLoading || nodesError || policiesError)}
+        onRefreshOptions={async () => { await Promise.all([refreshNodes(), refreshPolicies(), refreshTasks({ force: true })]); }}
         previewConnectOnCloseAutoFocus={restoreVersioningPreviewOpener}
         onPreviewConnected={() => {
           assetsStatus.refresh();

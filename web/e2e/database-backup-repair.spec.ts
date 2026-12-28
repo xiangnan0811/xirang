@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import zh from "../src/i18n/locales/zh";
 import { installWalkthroughEnvironment } from "./walkthrough/helpers";
 import { installWalkthroughMocks } from "./walkthrough/mock-handlers";
-import { standardTasks } from "./walkthrough/mock-fixtures";
+import { standardPolicies, standardTasks } from "./walkthrough/mock-fixtures";
 import { SCENARIOS } from "./walkthrough/scenarios.mjs";
 
 // Avoid running both screenshot-heavy viewports in parallel in the same
@@ -17,6 +17,9 @@ for (const width of [390, 1440]) {
     if (!scenario) throw new Error("Missing task scenario");
     await installWalkthroughEnvironment(page, scenario);
     await installWalkthroughMocks(page, scenario);
+    await page.route(/\/api\/v1\/policies(?:\?.*)?$/, (route) => route.fulfill({ json: {
+      code: 200, data: [{ ...standardPolicies[0], app_profile: "docker-postgres" }],
+    } }));
     const task = { ...standardTasks[0], name: "PostgreSQL", status: "failed", rsync_source: "/tmp/xirang-docker-pg-backup.sql", last_error: "legacy_fallback_blocked" };
     const writes: string[] = [];
     let ready = false;

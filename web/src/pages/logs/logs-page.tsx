@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/context/auth-context.hooks";
 import { useNodesContext } from "@/context/nodes-context.hooks";
 import { useTasksContext } from "@/context/tasks-context.hooks";
@@ -898,6 +898,15 @@ function LogsPageSession({
           }
         />
       )}
+
+      {isRunMode ? (
+        <div className="space-y-1 text-sm text-muted-foreground">
+          <p>{t("tasks.executionGuidance.logs")}</p>
+          <Link className="text-primary underline" to={`/app/tasks?taskIds=${runTaskId}`}>{t("tasks.executionGuidance.currentTask")}</Link>
+        </div>
+      ) : focusedTaskNumber && Number.isSafeInteger(focusedTaskNumber) ? (
+        <Link className="text-sm text-primary underline" to={`/app/tasks?taskIds=${focusedTaskNumber}`}>{t("tasks.executionGuidance.currentTask")}</Link>
+      ) : null}
 
       <DataSurface>
         <DataSurfaceHeader

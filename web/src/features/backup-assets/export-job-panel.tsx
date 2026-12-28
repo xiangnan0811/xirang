@@ -16,16 +16,21 @@ import {
   type BackupAssetExportCreateOptions,
 } from "./use-backup-asset-export";
 import { backupStepUpErrorKey } from "./backup-sensitive-runtime";
+import { assetRefKey } from "./backup-assets-state";
 import { ContentTransportGuidance } from "./content-transport-guidance";
 
 export interface ExportJobPanelSelection {
   ref: AssetRef;
   logicalBytes: number;
+  name?: string;
 }
 
 export interface ExportJobPanelProps {
   open: boolean;
   selection: readonly ExportJobPanelSelection[];
+  currentSelection?: readonly ExportJobPanelSelection[];
+  receiptKey?: string;
+  receipts?: Map<string, Promise<string | null>>;
   exportJobId?: string;
   runtime: Pick<AuthContextValue, "token" | "role" | "ensureStepUpProof"> & Partial<Pick<AuthContextValue, "totpEnabled" | "authTransitioning">>;
   onRouteChange: (exportJobId: string | null, options: { replace: boolean }) => void;
@@ -38,6 +43,9 @@ const PAGE_SIZE = 200;
 export function ExportJobPanel({
   open,
   selection,
+  currentSelection,
+  receiptKey,
+  receipts,
   exportJobId,
   runtime,
   onRouteChange,
@@ -52,6 +60,8 @@ export function ExportJobPanel({
     logicalBytes: selection.reduce((total, item) => total + Math.max(0, item.logicalBytes), 0),
   }), [selection]);
   const refs = useMemo(() => selection.map((item) => item.ref), [selection]);
+  const names = currentSelection ?? selection;
+  const namesByRef = useMemo(() => new Map(names.map((item) => [assetRefKey(item.ref), item.name])), [names]);
   const controller = useBackupAssetExport({
     token: runtime.token,
     role: runtime.role,
@@ -60,6 +70,8 @@ export function ExportJobPanel({
     authTransitioning: runtime.authTransitioning,
     exportJobId,
     onRouteChange,
+    receiptKey,
+    receipts,
     api,
   });
   const job = controller.state.job;
@@ -79,7 +91,7 @@ export function ExportJobPanel({
   const createOptions: BackupAssetExportCreateOptions = { archiveFormat, archiveProfile };
   const authoritative = job !== null;
   const items = job?.items.slice(0, PAGE_SIZE) ?? [];
-  const canCreate = runtime.role === "admin" && controller.state.phase === "review" && controller.state.selection.length > 0;
+  const canCreate = runtime.role === "admin" && !controller.state.unresolvedCreate && controller.state.phase === "review" && controller.state.selection.length > 0;
 
   const changeFormat = (format: BackupExportArchiveFormat) => {
     setArchiveFormat(format);
@@ -94,7 +106,6 @@ export function ExportJobPanel({
           <p className="mt-1 text-xs text-muted-foreground">{t("backupAssets.export.description")}</p>
         </div>
         <Button type="button" variant="ghost" size="icon" aria-label={t("backupAssets.export.close")} onClick={() => {
-          controller.dismiss();
           onDismiss();
         }}>
           <X className="size-4" aria-hidden />
@@ -103,7 +114,9 @@ export function ExportJobPanel({
 
       <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4">
         {runtime.role === "admin" ? <StepUpPrerequisiteNotice /> : null}
-        {!authoritative ? (
+        {!authoritative && exportJobId && controller.state.phase !== "review" ? (
+          controller.state.error ? null : <p role="status" className="text-sm">{t("backupAssets.export.loadingJob")}</p>
+        ) : !authoritative ? (
           <section className="grid gap-3 rounded-md border border-border bg-muted/50 p-3" aria-label={t("backupAssets.export.estimate")}>
             <div className="flex items-center justify-between gap-3">
               <span className="text-xs font-medium text-muted-foreground">{t("backupAssets.export.estimate")}</span>
@@ -197,6 +210,9 @@ export function ExportJobPanel({
                 }}
               />
             </div>
+            {items.length > 0 && items[0].ordinal > 0 ? (
+              <p className="text-xs text-muted-foreground">{t("backupAssets.export.itemWindow", { first: items[0].ordinal + 1, last: items[items.length - 1].ordinal + 1 })}</p>
+            ) : null}
             {items.length > 0 ? (
               <ul
                 aria-labelledby="backup-export-items-title"
@@ -206,10 +222,22 @@ export function ExportJobPanel({
                   <li key={item.id} className="flex items-center gap-2 px-3 py-2 text-xs">
                     <span className="font-mono text-muted-foreground">{item.ordinal + 1}</span>
                     <span className="min-w-0 flex-1">
+                      {item.ref && runtime.token && runtime.role === "admin" && !runtime.authTransitioning ? (
+                        <span className="block break-all">{namesByRef.get(assetRefKey(item.ref))}</span>
+                      ) : null}
                       <span className="block">{t(`backupAssets.export.itemState.${item.state}`)}</span>
+                      {item.ref ? (
+                        <span className="block break-all font-mono text-[11px] text-muted-foreground">
+                          {t("backupAssets.export.itemRef", { point: item.ref.recoveryPointId, entry: item.ref.entryId })}
+                        </span>
+                      ) : (
+                        <span className="block break-all font-mono text-[11px] text-muted-foreground">
+                          {t("backupAssets.export.itemId", { id: item.id })}
+                        </span>
+                      )}
                       {item.errorCategory ? (
-                        <span className="block truncate text-[11px] text-muted-foreground">
-                          {t(`backupAssets.export.errorCategory.${item.errorCategory}`)}
+                        <span className="block text-[11px] text-muted-foreground">
+                          {t(`backupAssets.export.errorCategory.${item.errorCategory}`)}. {t(`backupAssets.export.nextAction.${item.errorCategory}`)}
                         </span>
                       ) : null}
                     </span>
@@ -228,7 +256,20 @@ export function ExportJobPanel({
           </section>
         ) : null}
 
-        {controller.state.error === "secure_transport_required" ? (
+        {controller.state.unresolvedCreate ? (
+          <div role="alert" className="space-y-2 text-xs text-destructive">
+            <p>{t("backupAssets.export.outcomeUnknown")}</p>
+            <p>{t("backupAssets.export.originalSelection")}</p>
+            <ul className="space-y-1">
+              {controller.state.selection.map((ref) => (
+                <li key={assetRefKey(ref)} className="break-all">
+                  {runtime.token && runtime.role === "admin" && !runtime.authTransitioning ? namesByRef.get(assetRefKey(ref)) : null}{" "}
+                  {t("backupAssets.export.itemRef", { point: ref.recoveryPointId, entry: ref.entryId })}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : controller.state.error === "secure_transport_required" ? (
           <InlineAlert tone="critical">
             <span>{t("backupAssets.errors.secureTransportRequired")}</span>
             <ContentTransportGuidance authRole={runtime.role} />
@@ -238,17 +279,27 @@ export function ExportJobPanel({
             {t(backupStepUpErrorKey(controller.state.error) ?? "backupAssets.export.error")}
           </p>
         ) : null}
+        {controller.state.announcement === "download_handoff" ? (
+          <p className="text-xs text-muted-foreground">{t("backupAssets.export.announcement.download_handoff")}</p>
+        ) : null}
         <p className="sr-only" aria-live="polite">{announcementText(controller.state.announcement, t)}</p>
       </div>
 
       <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-border bg-secondary px-5 py-3">
-        {!authoritative ? (
+        {!authoritative && exportJobId && controller.state.phase !== "review" ? (
+          controller.state.error ? <Button type="button" variant="outline" size="sm" onClick={() => void controller.reload()}>{t("backupAssets.export.reload")}</Button> : null
+        ) : !authoritative ? (
           <Button type="button" size="sm" loading={controller.state.phase === "creating"} disabled={!canCreate} onClick={() => void controller.create(createOptions)}>
             <Archive className="size-4" aria-hidden />
             {t("backupAssets.export.create")}
           </Button>
         ) : (
           <>
+            {controller.canStartNew ? (
+              <Button type="button" variant="outline" size="sm" onClick={controller.startNew}>
+                {t("backupAssets.export.newExport")}
+              </Button>
+            ) : null}
             <Button type="button" variant="ghost" size="sm" onClick={() => void controller.reload()}>
               <RefreshCw className="size-4" aria-hidden />
               {t("backupAssets.export.reload")}

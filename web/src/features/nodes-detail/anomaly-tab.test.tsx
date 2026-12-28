@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import AnomalyTab from "./anomaly-tab";
 import type { AnomalyEvent } from "@/types/domain";
@@ -86,7 +86,31 @@ describe("AnomalyTab", () => {
       expect(screen.getByTestId("anomaly-tab-empty")).toBeInTheDocument();
     });
     expect(screen.getByText("该节点尚无异常记录")).toBeInTheDocument();
-    expect(mockListNodeAnomalyEvents).toHaveBeenCalledWith("test-token", 10, { limit: 50 });
+    expect(mockListNodeAnomalyEvents).toHaveBeenCalledWith("test-token", 10, { limit: 50 }, { signal: expect.any(AbortSignal) });
+  });
+
+  it("retries failed reads in place without claiming the node has no events", async () => {
+    mockListNodeAnomalyEvents.mockRejectedValueOnce(new Error("private detail")).mockResolvedValueOnce([makeEvent()]);
+    renderTab();
+    expect(await screen.findByRole("alert")).toHaveTextContent("加载异常事件失败");
+    expect(screen.queryByTestId("anomaly-tab-empty")).toBeNull();
+    fireEvent.click(screen.getByRole("button"));
+    expect(await screen.findByText("snapshot_churn")).toBeVisible();
+  });
+
+  it("drops old events and late reads on token and node changes", async () => {
+    let finish!: (rows: AnomalyEvent[]) => void;
+    mockListNodeAnomalyEvents.mockResolvedValueOnce([makeEvent()])
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce([]);
+    const view = renderTab();
+    await screen.findByText("snapshot_churn");
+    view.rerender(<MemoryRouter><AnomalyTab nodeId={10} token="new" /></MemoryRouter>);
+    expect(screen.queryByText("snapshot_churn")).toBeNull();
+    view.rerender(<MemoryRouter><AnomalyTab nodeId={11} token="new" /></MemoryRouter>);
+    await screen.findByTestId("anomaly-tab-empty");
+    await act(async () => finish([makeEvent()]));
+    expect(screen.getByTestId("anomaly-tab-empty")).toBeVisible();
   });
 
   it("renders 2 event rows when API returns 2 events", async () => {
