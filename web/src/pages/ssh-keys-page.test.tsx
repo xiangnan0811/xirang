@@ -232,7 +232,8 @@ describe("SSHKeysPage", () => {
     const target = (sshKeysRef.current.sshKeys as Record<string, unknown>[])[1];
     getSSHKeyApiMock.mockResolvedValue(target);
     window.localStorage.setItem("xirang.sshkeys.keyword", JSON.stringify("other"));
-    render(<MemoryRouter initialEntries={["/app/ssh-keys?keyId=2&returnTask=9"]}><SSHKeysPage /></MemoryRouter>);
+    render(<MemoryRouter initialEntries={["/app/ssh-keys?keyId=2&returnTask=9&returnImpact=2"]}><SSHKeysPage /></MemoryRouter>);
+    expect(screen.getByRole("link", { name: /返回概览复查 SSH 密钥 #2/ })).toHaveAttribute("href", "/app/overview?sshKeyId=2");
     expect(await screen.findByText("SSH 密钥：测试密钥")).toBeInTheDocument();
     expect(getSSHKeyApiMock).toHaveBeenCalledWith("test-token", "key-2", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     await user.click(screen.getByRole("button", { name: "检查并编辑密钥" }));

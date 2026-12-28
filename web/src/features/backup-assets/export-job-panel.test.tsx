@@ -206,14 +206,99 @@ describe("ExportJobPanel", () => {
     });
     expect(onRouteChange).not.toHaveBeenCalled();
     expect(exportApi.cancel).not.toHaveBeenCalled();
-    render(<ExportJobPanel open {...props} />);
+    const reopened = render(<ExportJobPanel open {...props} />);
     if (outcome === "receipt") {
       expect(await screen.findByTestId("export-authoritative")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /下载归档|Download archive/ })).toBeEnabled();
+      reopened.unmount();
+      render(<ExportJobPanel open {...props} />);
+      expect(await screen.findByTestId("export-authoritative")).toBeInTheDocument();
+      expect(exportApi.status).toHaveBeenCalledTimes(2);
     } else {
       expect(await screen.findByRole("alert")).toHaveTextContent(ref.entryId);
       expect(screen.getByRole("button", { name: /创建导出|Create export/ })).toBeDisabled();
     }
+    expect(exportApi.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("reopens an accepted packing job and offers an explicit new export for its frozen selection", async () => {
+    const user = userEvent.setup();
+    const exportApi = api();
+    const packing = { ...readyJob(), executionState: "running" as const, resultKind: null, canDownload: false, pollAfterSeconds: 300 };
+    vi.mocked(exportApi.create).mockResolvedValue({ job: packing, replay: false });
+    vi.mocked(exportApi.status).mockResolvedValue(packing);
+    const receipts = new Map<string, Promise<string | null>>();
+    const onRouteChange = vi.fn();
+    const props = { selection: [{ ref, logicalBytes: 77 }], runtime, onRouteChange, onDismiss: vi.fn(), api: exportApi };
+    const first = render(<ExportJobPanel open {...props} receiptKey="selection" receipts={receipts} />);
+    await user.click(screen.getByRole("button", { name: /创建导出|Create export/ }));
+    expect(await screen.findByTestId("export-authoritative")).toBeInTheDocument();
+    first.unmount();
+
+    const second = render(<ExportJobPanel open {...props} receiptKey="selection" receipts={receipts} />);
+    expect(await screen.findByTestId("export-authoritative")).toBeInTheDocument();
+    expect(exportApi.status).toHaveBeenCalledWith("token", jobId, expect.objectContaining({ limit: 100 }));
+    expect(exportApi.create).toHaveBeenCalledTimes(1);
+    // The workspace clears the review key after routing to the accepted job.
+    second.rerender(<ExportJobPanel open {...props} exportJobId={jobId} receipts={receipts} />);
+    await user.click(screen.getByRole("button", { name: /新建导出|New export/ }));
+    expect(screen.getByTestId("export-estimate")).toHaveTextContent("77");
+    expect(exportApi.create).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: /创建导出|Create export/ }));
+    await waitFor(() => expect(exportApi.create).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(exportApi.create).mock.calls[1]?.[1].selection).toEqual({ schemaVersion: 1, kind: "explicit", refs: [ref] });
+  });
+
+  it("keeps a lost replacement uncertain when the prior routed job is reloaded and reopened", async () => {
+    const user = userEvent.setup();
+    let rejectReplacement!: (error: Error) => void;
+    const pending = new Promise<Awaited<ReturnType<BackupAssetExportApi["create"]>>>((_, reject) => {
+      rejectReplacement = reject;
+    });
+    const exportApi = api();
+    vi.mocked(exportApi.create).mockResolvedValueOnce({ job: readyJob(), replay: false }).mockReturnValueOnce(pending);
+    vi.mocked(exportApi.status).mockResolvedValue(readyJob());
+    const receipts = new Map<string, Promise<string | null>>();
+    const props = { selection: [{ ref, logicalBytes: 77 }], runtime, onRouteChange: vi.fn(), onDismiss: vi.fn(), api: exportApi, receipts };
+    const panel = render(<ExportJobPanel open {...props} receiptKey="selection" />);
+    await user.click(screen.getByRole("button", { name: /创建导出|Create export/ }));
+    await screen.findByTestId("export-authoritative");
+    panel.rerender(<ExportJobPanel open {...props} exportJobId={jobId} />);
+    await waitFor(() => expect(exportApi.status).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: /新建导出|New export/ }));
+    await user.click(screen.getByRole("button", { name: /创建导出|Create export/ }));
+    await waitFor(() => expect(exportApi.create).toHaveBeenCalledTimes(2));
+    const readsBeforeRoute = vi.mocked(exportApi.status).mock.calls.length;
+    panel.rerender(<ExportJobPanel open {...props} />);
+    panel.rerender(<ExportJobPanel open {...props} exportJobId={jobId} />);
+    expect(exportApi.status).toHaveBeenCalledTimes(readsBeforeRoute);
+    await act(async () => { rejectReplacement(new TypeError("response lost")); await pending.catch(() => undefined); });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/状态未知|status is unknown/);
+    await user.click(screen.getByRole("button", { name: /重新加载|Reload/ }));
+    expect(await screen.findByTestId("export-authoritative")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/状态未知|status is unknown/);
+    expect(screen.queryByRole("button", { name: /新建导出|New export/ })).not.toBeInTheDocument();
+    expect(exportApi.create).toHaveBeenCalledTimes(2);
+    panel.unmount();
+    render(<ExportJobPanel open {...props} receiptKey="selection" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/状态未知|status is unknown/);
+    expect(screen.getByRole("button", { name: /创建导出|Create export/ })).toBeDisabled();
+    expect(exportApi.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the accepted receipt if a new export is opened but not submitted", async () => {
+    const user = userEvent.setup();
+    const exportApi = api();
+    vi.mocked(exportApi.status).mockResolvedValue(readyJob());
+    const receipts = new Map<string, Promise<string | null>>();
+    const props = { selection: [{ ref, logicalBytes: 77 }], runtime, onRouteChange: vi.fn(), onDismiss: vi.fn(), api: exportApi, receiptKey: "selection", receipts };
+    const first = render(<ExportJobPanel open {...props} />);
+    await user.click(screen.getByRole("button", { name: /创建导出|Create export/ }));
+    await screen.findByTestId("export-authoritative");
+    await user.click(screen.getByRole("button", { name: /新建导出|New export/ }));
+    first.unmount();
+    render(<ExportJobPanel open {...props} />);
+    expect(await screen.findByTestId("export-authoritative")).toBeInTheDocument();
     expect(exportApi.create).toHaveBeenCalledTimes(1);
   });
 

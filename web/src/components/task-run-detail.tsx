@@ -248,9 +248,9 @@ function TaskRunDetailContent({ run, token, onBack, onOpenCurrentTask }: Props) 
       {failed ? <p className="text-sm text-muted-foreground">{t('tasks.executionGuidance.nextSteps')}</p> : null}
       {Number.isSafeInteger(run.taskId) && run.taskId > 0 ? (
         inRouter ? (
-          <Link className="text-sm text-primary underline" to={`/app/tasks?task=${run.taskId}`} onClick={onOpenCurrentTask}>{t('tasks.executionGuidance.currentTask')}</Link>
+          <Link className="text-sm text-primary underline" to={`/app/tasks?taskIds=${run.taskId}`} onClick={onOpenCurrentTask}>{t('tasks.executionGuidance.currentTask')}</Link>
         ) : (
-          <a className="text-sm text-primary underline" href={`/app/tasks?task=${run.taskId}`}>{t('tasks.executionGuidance.currentTask')}</a>
+          <a className="text-sm text-primary underline" href={`/app/tasks?taskIds=${run.taskId}`}>{t('tasks.executionGuidance.currentTask')}</a>
         )
       ) : null}
 

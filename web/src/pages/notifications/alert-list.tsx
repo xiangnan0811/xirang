@@ -33,6 +33,8 @@ export type AlertListProps = {
   groupInfoMap?: Record<string, { count: number }>;
   retryingDeliveryKey: string | null;
   retryingAllAlertId: string | null;
+  unknownDeliveryIds?: ReadonlySet<string>;
+  hasUnknownDeliveries?: boolean;
   integrationNameMap: Map<string, string>;
   selectedAlertIds: string[];
   bulkResolving: boolean;
@@ -49,6 +51,7 @@ export type AlertListProps = {
   onResolve: (alert: AlertRecord) => void;
   onResolveNodeAlerts: (alert: AlertRecord) => void;
   onToggleDeliveries: (alertId: string) => void;
+  onRecheckDeliveries: (alertId: string) => void;
   onRetryDelivery: (alertId: string, deliveryId: string) => void;
   onRetryAllFailed: (alertId: string) => void;
   onSilence: (alert: AlertRecord) => void;
@@ -71,6 +74,8 @@ export function AlertList({
   groupInfoMap,
   retryingDeliveryKey,
   retryingAllAlertId,
+  unknownDeliveryIds,
+  hasUnknownDeliveries,
   integrationNameMap,
   selectedAlertIds,
   bulkResolving,
@@ -87,6 +92,7 @@ export function AlertList({
   onResolve,
   onResolveNodeAlerts,
   onToggleDeliveries,
+  onRecheckDeliveries,
   onRetryDelivery,
   onRetryAllFailed,
   onSilence,
@@ -126,7 +132,7 @@ export function AlertList({
     return (
       <div className="mt-1 space-y-1 text-xs text-muted-foreground">
         <p>{t("tasks.executionGuidance.alertHistory")}</p>
-        <Link className="text-primary underline" to={`/app/tasks?task=${taskId}`}>
+        <Link className="text-primary underline" to={`/app/tasks?taskIds=${taskId}`}>
           {t("tasks.executionGuidance.alertTask")}
         </Link>
       </div>
@@ -166,15 +172,23 @@ export function AlertList({
         aria-busy={deliveryLoadingAlertId === alert.id}
         className="mt-3 rounded-md border border-border bg-muted/25 p-2"
       >
+        {hasUnknownDeliveries ? (
+          <div className="mb-2 space-y-1">
+            <p role="status" className="text-xs text-warning">{t("notifications.resendOutcomeUnknown")}</p>
+            <Button size="sm" variant="outline" disabled={deliveryLoadingAlertId === alert.id || retryingAllAlertId !== null || retryingDeliveryKey !== null} onClick={() => onRecheckDeliveries(alert.id)}>
+              {t("notifications.recheckDeliveries")}
+            </Button>
+          </div>
+        ) : null}
         {deliveryLoadingAlertId === alert.id ? (
           <p className="text-xs text-muted-foreground">{t("notifications.deliveryLoading")}</p>
         ) : (deliveryMap[alert.id] ?? []).length ? (
           <div className="space-y-2">
-            {canRetryDelivery && (deliveryMap[alert.id] ?? []).some((d) => d.status === "failed" || d.status === "retrying") ? (
+            {canRetryDelivery && (deliveryMap[alert.id] ?? []).some((d) => d.status === "failed" && !d.nextRetryAt && !unknownDeliveryIds?.has(d.id)) ? (
               <Button
                 size="sm"
                 variant="outline"
-                disabled={retryingAllAlertId === alert.id}
+                disabled={retryingAllAlertId !== null || retryingDeliveryKey !== null}
                 onClick={() => onRetryAllFailed(alert.id)}
               >
                 {retryingAllAlertId === alert.id && <Loader2 className="mr-1 size-4 animate-spin" aria-hidden="true" />}
@@ -183,7 +197,7 @@ export function AlertList({
             ) : null}
             {(deliveryMap[alert.id] ?? []).map((delivery) => {
               const statusMeta = getDeliveryStatusMeta(delivery.status);
-              const isRetryable = delivery.status === "failed" || delivery.status === "retrying";
+              const isRetryable = delivery.status === "failed" && !delivery.nextRetryAt && !unknownDeliveryIds?.has(delivery.id);
               return (
                 <div key={delivery.id} className="rounded border border-border bg-card px-2 py-1.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -196,16 +210,11 @@ export function AlertList({
                   </div>
                   <p className="mt-1 text-muted-foreground">{t("notifications.deliveryTime", { time: delivery.createdAt })}</p>
                   {delivery.attemptCount != null && (
-                    <p className="mt-0.5 text-muted-foreground">尝试 {delivery.attemptCount}/4</p>
+                    <p className="mt-0.5 text-muted-foreground">{t("notifications.deliveryAttempts", { count: delivery.attemptCount })}</p>
                   )}
                   {delivery.nextRetryAt && (
                     <p className="mt-0.5 text-muted-foreground">
-                      下次重试 {(() => {
-                        const diff = new Date(delivery.nextRetryAt).getTime() - Date.now();
-                        if (diff <= 0) return "即将开始";
-                        const mins = Math.round(diff / 60_000);
-                        return mins < 1 ? "< 1 分钟后" : `${mins} 分钟后`;
-                      })()}
+                      {t("notifications.deliveryNextRetry", { time: new Date(delivery.nextRetryAt).toLocaleString() })}
                     </p>
                   )}
                   {delivery.lastError ? (
@@ -213,12 +222,12 @@ export function AlertList({
                       {delivery.lastError.length > 120 ? delivery.lastError.slice(0, 120) + "…" : delivery.lastError}
                     </p>
                   ) : null}
-                  {canRetryDelivery && isRetryable ? (
+                  {canRetryDelivery && (isRetryable || delivery.status === "retrying" || (delivery.status === "failed" && !!delivery.nextRetryAt) || unknownDeliveryIds?.has(delivery.id)) ? (
                     <Button
                       className="mt-2"
                       size="sm"
                       variant="outline"
-                      disabled={retryingDeliveryKey === delivery.id}
+                      disabled={!isRetryable || retryingDeliveryKey !== null || retryingAllAlertId !== null}
                       onClick={() => onRetryDelivery(alert.id, delivery.id)}
                     >
                       {retryingDeliveryKey === delivery.id && <Loader2 className="mr-1 size-4 animate-spin" aria-hidden="true" />}

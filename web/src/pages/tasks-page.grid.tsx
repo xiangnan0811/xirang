@@ -43,6 +43,7 @@ type TaskCardProps = {
   canManageComposedSetup?: boolean;
   databaseRepair?: DatabaseRepairLookup;
   assetIssues?: readonly BackupGaIssueCode[];
+  accessLinks?: TasksViewProps["accessLinks"];
   canManageDatabaseRepair?: boolean;
   onOpenDatabaseRepair?: TasksViewProps["onOpenDatabaseRepair"];
   toggleTaskSelection: (id: number, checked: boolean) => void;
@@ -77,6 +78,7 @@ const TaskCard = React.memo(function TaskCard({
   canManageComposedSetup,
   databaseRepair,
   assetIssues,
+  accessLinks,
   canManageDatabaseRepair,
   onOpenDatabaseRepair,
   toggleTaskSelection,
@@ -155,6 +157,7 @@ const TaskCard = React.memo(function TaskCard({
       </div>
 
       <TaskStatusNote task={task} />
+      {accessLinks?.(task)}
       <TaskBackupFilesImpact codes={assetIssues} />
       <TaskLinkBackupAction
         className="-mt-1"
@@ -230,6 +233,7 @@ export const TasksGrid = React.memo(function TasksGrid({
   onSetupComposedSources,
   databaseRepairs,
   assetIssues,
+  accessLinks,
   canManageDatabaseRepair,
   onOpenDatabaseRepair,
   canWriteTasks,
@@ -285,6 +289,7 @@ export const TasksGrid = React.memo(function TasksGrid({
             canManageComposedSetup={canManageComposedSetup}
             databaseRepair={databaseRepairs?.get(task.id)}
             assetIssues={assetIssues?.get(task.id)}
+            accessLinks={accessLinks}
             canManageDatabaseRepair={canManageDatabaseRepair}
             onOpenDatabaseRepair={onOpenDatabaseRepair}
             toggleTaskSelection={toggleTaskSelection}

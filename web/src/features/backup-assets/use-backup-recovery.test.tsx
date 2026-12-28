@@ -964,6 +964,82 @@ describe("useBackupRecovery", () => {
     expect(api.execute).not.toHaveBeenCalled();
   });
 
+  it("hydrates a retired plan for reselection instead of running its preflight", async () => {
+    const api = mockApi({ getPlan: vi.fn().mockResolvedValue(available(plan({ state: "canceled" }))) });
+    const hookOptions = options(api);
+    const { result } = renderHook(() => useBackupRecovery({ ...hookOptions, planId }));
+    await waitFor(() => expect(result.current.state.phase).toBe("replan_ready"));
+    expect(api.preflight).not.toHaveBeenCalled();
+    expect(api.createPlan).not.toHaveBeenCalled();
+  });
+
+  it("retires a hydrated authorized plan only after checking its original job", async () => {
+    const authorized = plan({ state: "authorized", revision: "9" });
+    const api = mockApi({ getPlan: vi.fn().mockResolvedValue(available(authorized)),
+      cancelPlan: vi.fn().mockResolvedValue(available(plan({ state: "canceled", revision: "10" }))) });
+    const hookOptions = options(api);
+    const { result } = renderHook(() => useBackupRecovery({ ...hookOptions, planId }));
+    await waitFor(() => expect(result.current.state.phase).toBe("submission_unknown"));
+    await act(async () => result.current.retirePlanForRecheck());
+    expect(api.cancelPlan).toHaveBeenCalledWith("token", expect.objectContaining({ planId, expectedRevision: "9" }));
+    expect(result.current.state).toMatchObject({ phase: "replan_ready", plan: { state: "canceled" } });
+    expect(api.execute).not.toHaveBeenCalled();
+    expect(api.createPlan).not.toHaveBeenCalled();
+  });
+
+  it("recovers the original job when execution wins the cancellation race", async () => {
+    const authorized = plan({ state: "authorized", revision: "9" });
+    const api = mockApi({
+      getPlan: vi.fn().mockResolvedValueOnce(available(authorized)).mockResolvedValueOnce(available(authorized))
+        .mockResolvedValue(available(plan({ state: "executed", revision: "10" }))),
+      getControlledJob: vi.fn().mockResolvedValueOnce(available({ planId, jobId: null }))
+        .mockResolvedValueOnce(available({ planId, jobId: null })).mockResolvedValue(available({ planId, jobId })),
+      cancelPlan: vi.fn().mockRejectedValue(new ApiError(409, "execution won")),
+    });
+    const hookOptions = options(api);
+    const { result } = renderHook(() => useBackupRecovery({ ...hookOptions, planId }));
+    await waitFor(() => expect(result.current.state.phase).toBe("submission_unknown"));
+    await act(async () => result.current.retirePlanForRecheck());
+    expect(hookOptions.onRouteChange).toHaveBeenCalledWith({ planId, jobId }, { replace: true });
+    expect(api.cancelPlan).toHaveBeenCalledTimes(1);
+    expect(api.createPlan).not.toHaveBeenCalled();
+    expect(api.execute).not.toHaveBeenCalled();
+  });
+
+  it("accepts a lost cancellation response only after confirming the same plan was canceled", async () => {
+    const authorized = plan({ state: "authorized", revision: "9" });
+    const api = mockApi({
+      getPlan: vi.fn().mockResolvedValueOnce(available(authorized)).mockResolvedValueOnce(available(authorized))
+        .mockResolvedValue(available(plan({ state: "canceled", revision: "10" }))),
+      cancelPlan: vi.fn().mockRejectedValue(new ApiError(503, "lost")),
+    });
+    const hookOptions = options(api);
+    const { result } = renderHook(() => useBackupRecovery({ ...hookOptions, planId }));
+    await waitFor(() => expect(result.current.state.phase).toBe("submission_unknown"));
+    await act(async () => result.current.retirePlanForRecheck());
+    expect(result.current.state).toMatchObject({ phase: "replan_ready", plan: { state: "canceled" } });
+    expect(api.cancelPlan).toHaveBeenCalledTimes(1);
+    expect(api.createPlan).not.toHaveBeenCalled();
+  });
+
+  it("does not replace an authorized plan when cancellation and reconciliation are unconfirmed", async () => {
+    const authorized = plan({ state: "authorized", revision: "9" });
+    const api = mockApi({
+      getPlan: vi.fn().mockResolvedValue(available(authorized)),
+      getControlledJob: vi.fn().mockResolvedValueOnce(available({ planId, jobId: null }))
+        .mockResolvedValueOnce(available({ planId, jobId: null })).mockRejectedValue(new ApiError(503, "lost")),
+      cancelPlan: vi.fn().mockRejectedValue(new ApiError(503, "lost")),
+    });
+    const hookOptions = options(api);
+    const { result } = renderHook(() => useBackupRecovery({ ...hookOptions, planId }));
+    await waitFor(() => expect(result.current.state.phase).toBe("submission_unknown"));
+    await act(async () => result.current.retirePlanForRecheck());
+    expect(result.current.state).toMatchObject({ phase: "submission_unknown", error: "unavailable" });
+    expect(api.cancelPlan).toHaveBeenCalledTimes(1);
+    expect(api.execute).not.toHaveBeenCalled();
+    expect(api.createPlan).not.toHaveBeenCalled();
+  });
+
   it("retires a stale plan only after checking the original job and preserves the target for a fresh plan", async () => {
     const draft = plan({ state: "draft", revision: "1" });
     const canceled = plan({ state: "canceled", revision: "2" });

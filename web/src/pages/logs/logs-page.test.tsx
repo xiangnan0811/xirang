@@ -1394,7 +1394,7 @@ describe("LogsPage exact run", () => {
     renderRunLogs();
     expect(screen.getByText(i18n.t("tasks.executionGuidance.logs"))).toBeInTheDocument();
     expect(screen.getByRole("link", { name: i18n.t("tasks.executionGuidance.currentTask") }))
-      .toHaveAttribute("href", `/app/tasks?task=${TASK_ID}`);
+      .toHaveAttribute("href", `/app/tasks?taskIds=${TASK_ID}`);
     await waitFor(() => expect(getTaskRunMock).toHaveBeenCalled());
   });
 

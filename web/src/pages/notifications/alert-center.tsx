@@ -243,6 +243,9 @@ function AlertCenterSession({
   const [deliveryMap, setDeliveryMap] = useState<Record<string, AlertDeliveryRecord[]>>({});
   const [retryingDeliveryKey, setRetryingDeliveryKey] = useState<string | null>(null);
   const [retryingAllAlertId, setRetryingAllAlertId] = useState<string | null>(null);
+  const [unknownDeliveries, setUnknownDeliveries] = useState<ReadonlyMap<string, { alertId: string; attemptCount?: number }>>(new Map());
+  const unknownDeliveryIds = useMemo(() => new Set(unknownDeliveries.keys()), [unknownDeliveries]);
+  const deliveryFlightRef = useRef(false);
   const [appliedAccess, setAppliedAccess] = useState({
     token,
     role: authRole,
@@ -455,6 +458,24 @@ function AlertCenterSession({
     setPage(1);
   };
 
+  const applyDeliveryRead = useCallback((alertId: string, rows: AlertDeliveryRecord[]) => {
+    setDeliveryMap((previous) => ({ ...previous, [alertId]: rows }));
+    setUnknownDeliveries((current) => {
+      let next: Map<string, { alertId: string; attemptCount?: number }> | undefined;
+      for (const row of rows) {
+        const original = current.get(row.id);
+        if (!original || original.alertId !== alertId || row.alertId !== alertId) continue;
+        const terminalAttempt = row.status === "failed" && original.attemptCount != null
+          && row.attemptCount != null && row.attemptCount > original.attemptCount;
+        if (row.status === "sent" || terminalAttempt) {
+          next ??= new Map(current);
+          next.delete(row.id);
+        }
+      }
+      return next ?? current;
+    });
+  }, []);
+
   useEffect(() => {
     if (!alertTarget || alertTarget === "invalid") return;
     const controller = new AbortController();
@@ -474,7 +495,7 @@ function AlertCenterSession({
       }
       setDeliveryLoadingAlertId(target.id);
       void apiClient.getAlertDeliveries(token, target.id).then((rows) => {
-        if (current()) setDeliveryMap((previous) => ({ ...previous, [target.id]: rows }));
+        if (current()) applyDeliveryRead(target.id, rows);
       }).catch((error) => {
         if (current()) toast.error(getErrorMessage(error));
       }).finally(() => {
@@ -489,7 +510,7 @@ function AlertCenterSession({
       setTargetResult({ key: targetKey, state: { status: status === 404 ? "missing" : status === 403 ? "forbidden" : "error" } });
     });
     return () => { controller.abort(); };
-  }, [alertTarget, token, capture, targetKey]);
+  }, [alertTarget, token, capture, targetKey, applyDeliveryRead]);
 
   useLayoutEffect(() => {
     if (targetFocusedRef.current || targetState.status === "idle" || targetState.status === "loading") return;
@@ -505,7 +526,7 @@ function AlertCenterSession({
     void apiClient.getAlertDeliveries(token, alertId)
       .then((rows) => {
         if (deliveryLoadAttemptRef.current !== attempt || !mountedRef.current || !owns()) return;
-        setDeliveryMap((prev) => ({ ...prev, [alertId]: rows }));
+        applyDeliveryRead(alertId, rows);
       })
       .catch((error) => {
         if (deliveryLoadAttemptRef.current !== attempt || !mountedRef.current || !owns()) return;
@@ -743,60 +764,75 @@ function AlertCenterSession({
   };
 
   const handleRetryDelivery = async (alertId: string, deliveryId: string) => {
-    if (!capsRef.current.canRetryDelivery) return;
+    const original = (deliveryMap[alertId] ?? []).find((delivery) => delivery.id === deliveryId);
+    if (!capsRef.current.canRetryDelivery || deliveryFlightRef.current || !original || original.status !== "failed"
+      || original.nextRetryAt || unknownDeliveryIds.has(original.id)) return;
     const generation = sessionGenerationRef.current;
-    if (!isCurrentSession(generation)) return;
+    const owns = capture();
+    const current = () => deliveryAttemptRef.current === attempt && isCurrentSession(generation) && owns() && capsRef.current.canRetryDelivery;
+    if (!isCurrentSession(generation) || !owns()) return;
     const attempt = ++deliveryAttemptRef.current;
-    const deliveryKey = String(deliveryId);
-    setRetryingDeliveryKey(deliveryKey);
+    deliveryFlightRef.current = true;
+    setRetryingDeliveryKey(deliveryId);
     try {
       await apiClient.retryDelivery(token, deliveryId);
-      if (deliveryAttemptRef.current !== attempt || !isCurrentSession(generation) || !capsRef.current.canRetryDelivery) return;
-      toast.success(t("notifications.resendSuccess", { defaultValue: "重发成功" }));
-      refreshDeliveries(alertId);
-    } catch (err) {
-      if (deliveryAttemptRef.current !== attempt || !isCurrentSession(generation) || !capsRef.current.canRetryDelivery) return;
-      toast.error(getErrorMessage(err));
+      if (!current()) return;
+      toast.success(t("notifications.resendSubmitted"));
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof ApiError && (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404)) toast.error(getErrorMessage(error));
+      else {
+        setUnknownDeliveries((current) => new Map(current).set(deliveryId, { alertId, attemptCount: original.attemptCount }));
+        toast.error(t("notifications.resendOutcomeUnknown"));
+      }
     } finally {
-      if (deliveryAttemptRef.current === attempt && isCurrentSession(generation)) {
-        setRetryingDeliveryKey((current) => (current === deliveryKey ? null : current));
+      deliveryFlightRef.current = false;
+      if (current()) {
+        setRetryingDeliveryKey(null);
+        refreshDeliveries(alertId);
       }
     }
   };
 
   const handleRetryAllFailed = async (alertId: string) => {
-    if (!capsRef.current.canRetryDelivery) return;
+    if (!capsRef.current.canRetryDelivery || deliveryFlightRef.current) return;
     const generation = sessionGenerationRef.current;
-    if (!isCurrentSession(generation)) return;
-    const failedDeliveries = (deliveryMap[alertId] ?? []).filter((d) => d.status === "failed" || d.status === "retrying");
+    const owns = capture();
+    if (!isCurrentSession(generation) || !owns()) return;
+    const failedDeliveries = (deliveryMap[alertId] ?? []).filter((delivery) =>
+      delivery.status === "failed" && !delivery.nextRetryAt && !unknownDeliveryIds.has(delivery.id));
     if (!failedDeliveries.length) return;
     const attempt = ++retryAllAttemptRef.current;
+    const current = () => retryAllAttemptRef.current === attempt && isCurrentSession(generation) && owns() && capsRef.current.canRetryDelivery;
+    deliveryFlightRef.current = true;
     setRetryingAllAlertId(alertId);
     let failed = 0;
-    let succeeded = 0;
+    let submitted = 0;
+    let unknown = 0;
     try {
       for (const delivery of failedDeliveries) {
-        if (retryAllAttemptRef.current !== attempt || !isCurrentSession(generation) || !capsRef.current.canRetryDelivery) return;
+        if (!current()) return;
         try {
           await apiClient.retryDelivery(token, delivery.id);
-        } catch {
-          if (retryAllAttemptRef.current !== attempt || !isCurrentSession(generation) || !capsRef.current.canRetryDelivery) return;
-          failed += 1;
-          continue;
+          if (!current()) return;
+          submitted += 1;
+        } catch (error) {
+          if (!current()) return;
+          if (error instanceof ApiError && (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404)) failed += 1;
+          else {
+            unknown += 1;
+            setUnknownDeliveries((current) => new Map(current).set(delivery.id, { alertId, attemptCount: delivery.attemptCount }));
+          }
         }
-        if (retryAllAttemptRef.current !== attempt || !isCurrentSession(generation) || !capsRef.current.canRetryDelivery) return;
-        succeeded += 1;
       }
-      if (retryAllAttemptRef.current !== attempt || !isCurrentSession(generation) || !capsRef.current.canRetryDelivery) return;
-      if (failed === 0) {
-        toast.success("批量重发成功");
-      } else {
-        toast.error(`批量重发：${succeeded} 成功，${failed} 失败`);
-      }
-      refreshDeliveries(alertId);
+      if (!current()) return;
+      if (failed === 0 && unknown === 0) toast.success(t("notifications.batchResendSubmitted"));
+      else toast.error(t("notifications.batchResendOutcome", { submitted, failed, unknown }));
     } finally {
-      if (retryAllAttemptRef.current === attempt && isCurrentSession(generation)) {
-        setRetryingAllAlertId((current) => (current === alertId ? null : current));
+      deliveryFlightRef.current = false;
+      if (current()) {
+        setRetryingAllAlertId(null);
+        refreshDeliveries(alertId);
       }
     }
   };
@@ -875,7 +911,7 @@ function AlertCenterSession({
             ? t("tasks.executionGuidance.retrySubmitted", { id: entry.taskId, runId: entry.runId })
             : t(entry.kind === "unknown" ? "tasks.executionGuidance.retryUnknown" : "tasks.executionGuidance.retryCheckTask", { id: entry.taskId })}</p>
           <div className="flex flex-wrap gap-2">
-            <Link className="text-primary underline" to={`/app/tasks?task=${entry.taskId}`}>{t("tasks.executionGuidance.currentTask")}</Link>
+            <Link className="text-primary underline" to={`/app/tasks?taskIds=${entry.taskId}`}>{t("tasks.executionGuidance.currentTask")}</Link>
             {entry.kind === "submitted" && entry.runId ? (
               <Link className="text-primary underline" to={`/app/logs?task=${entry.taskId}&run=${entry.runId}`}>{t("tasks.executionGuidance.retryViewLogs")}</Link>
             ) : null}
@@ -968,6 +1004,8 @@ function AlertCenterSession({
             groupInfoMap={groupInfoMap}
             retryingDeliveryKey={retryingDeliveryKey}
             retryingAllAlertId={retryingAllAlertId}
+            unknownDeliveryIds={unknownDeliveryIds}
+            hasUnknownDeliveries={Array.from(unknownDeliveries.values()).some((delivery) => delivery.alertId === deliveryOpenAlertId)}
             integrationNameMap={integrationNameMap}
             selectedAlertIds={selectedAlertIds}
             bulkResolving={bulkResolving}
@@ -984,6 +1022,7 @@ function AlertCenterSession({
             onResolve={(alert) => void handleResolve(alert)}
             onResolveNodeAlerts={(alert) => void handleResolveNodeAlerts(alert)}
             onToggleDeliveries={toggleDeliveries}
+            onRecheckDeliveries={refreshDeliveries}
             onRetryDelivery={(alertId, deliveryId) => void handleRetryDelivery(alertId, deliveryId)}
             onRetryAllFailed={(alertId) => void handleRetryAllFailed(alertId)}
             onSilence={handleSilence}

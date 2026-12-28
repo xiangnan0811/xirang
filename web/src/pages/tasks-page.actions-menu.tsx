@@ -160,7 +160,7 @@ export function TaskActionsMenu({
     if (primaryAction === "view_policy") {
       return task.policyId ? (
         <Button size="sm" variant="outline" asChild>
-          <Link to={`/app/policies?policyId=${task.policyId}`} aria-label={t("tasks.viewPolicyAriaLabel", { name: taskName })}>
+          <Link to={`/app/policies?policyId=${task.policyId}&returnTask=${task.id}`} aria-label={t("tasks.viewPolicyAriaLabel", { name: taskName })}>
             <ScrollText className="mr-1 size-3.5" aria-hidden />
             {t("tasks.viewPolicy")}
           </Link>

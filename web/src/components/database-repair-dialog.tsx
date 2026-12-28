@@ -340,7 +340,7 @@ function DatabaseRepairDialogContent({
                     </Link>
                   ) : null}
                   {step && !(step === "enable" ? onEnableTask : onBackupNow) ? (
-                    <Link to="/app/tasks" onClick={() => onOpenChange(false)} className={LINK}>
+                    <Link to={`/app/tasks?taskIds=${taskId}`} onClick={() => onOpenChange(false)} className={LINK}>
                       {t("databaseRepair.openTasks")}
                     </Link>
                   ) : null}
@@ -587,7 +587,12 @@ function TaskStateText({ task }: { task: TaskRecord | null | undefined }) {
   if (!task) return <p>{t("databaseRepair.taskState.unread")}</p>;
   if (task.archived) return <p>{t("databaseRepair.taskState.archived")}</p>;
   if (isActive(task)) return <p>{t("databaseRepair.taskState.active")}</p>;
-  if (task.policyEnabled === false) return <p>{t("databaseRepair.taskState.policyDisabled")}</p>;
+  if (task.policyEnabled === false) return (
+    <div>
+      <p>{t("databaseRepair.taskState.policyDisabled")}</p>
+      {task.policyId ? <Link to={`/app/policies?policyId=${task.policyId}&returnTask=${task.id}`} className={LINK}>{t("tasks.viewPolicy")}</Link> : null}
+    </div>
+  );
   if (!task.enabled) return <p>{t(task.cronSpec ? "databaseRepair.taskState.pausedSchedule" : "databaseRepair.taskState.paused")}</p>;
   return (
     <p>

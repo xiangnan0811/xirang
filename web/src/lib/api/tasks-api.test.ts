@@ -1440,6 +1440,20 @@ describe("task mapping and batch trigger contract", () => {
     });
   });
 
+  it("sends the exact confirmed revisions with a conditional batch", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({ code: 200, message: "ok", data: { results: [] } })));
+    await createTaskBatchTriggerApi().batchTriggerTasks("token", [10, 11], "proof", [
+      { taskId: 10, expectedRevision: "9007199254740993", expectedPolicyRevision: "9007199254740995" },
+      { taskId: 11, expectedRevision: "17" },
+    ]);
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/tasks/batch-trigger", expect.objectContaining({
+      body: JSON.stringify({ task_ids: [10, 11], revisions: [
+        { task_id: 10, expected_revision: "9007199254740993", expected_policy_revision: "9007199254740995" },
+        { task_id: 11, expected_revision: "17" },
+      ] }),
+    }));
+  });
+
   it("classifies 503 saved-but-schedule-sync-unavailable errors and rejects negative saved phrasing", () => {
     expect(
       isSavedScheduleSyncUnavailableError(new ApiError(503, "任务配置已保存，但定时调度暂不可用")),

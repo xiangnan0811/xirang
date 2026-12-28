@@ -533,6 +533,7 @@ export function TasksPageDialogs({
             <DialogCloseButton />
           </DialogHeader>
           <DialogBody>
+            {historyTask && !authToken && <p role="status">{t("tasks.executionGuidance.historyUnavailable")}</p>}
             {historyTask && authToken && (
               selectedRun ? (
                 <ErrorBoundary>

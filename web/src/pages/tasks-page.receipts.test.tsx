@@ -69,11 +69,31 @@ describe("TaskReceipts", () => {
     api.getTaskRuns.mockRejectedValueOnce(new Error("offline"));
     renderReceipts([{ taskId: 1, runId: 10 }]);
     expect(await screen.findByText("tasks.runReceipts.historyUnavailable")).toBeInTheDocument();
-    expect(screen.getByText("tasks.runReceipts.status.unknown")).toBeInTheDocument();
+    expect(screen.getByText("tasks.runReceipts.status.submitted")).toBeInTheDocument();
+    expect(screen.getByText("tasks.runReceipts.readUnavailable")).toBeInTheDocument();
+    expect(screen.queryByText("tasks.runReceipts.unknownGuidance")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "tasks.runReceipts.recheck" }));
     expect(await screen.findByText("tasks.runReceipts.status.success")).toBeInTheDocument();
+    expect(screen.queryByText("tasks.runReceipts.readUnavailable")).not.toBeInTheDocument();
     expect(api.getTaskRun).toHaveBeenCalledTimes(2);
     expect(api.getTaskRun.mock.calls[1][1]).toBe(10);
+  });
+
+  it("keeps a known admission visible when a poll fails before history finishes", async () => {
+    vi.useFakeTimers();
+    api.getTaskRun.mockResolvedValueOnce(run(10, 1, "running")).mockRejectedValueOnce(new Error("offline"));
+    let resolveHistory!: (value: { items: TaskRunRecord[] }) => void;
+    const history = new Promise<{ items: TaskRunRecord[] }>((resolve) => { resolveHistory = resolve; });
+    api.getTaskRuns.mockReturnValueOnce(history);
+    renderReceipts([{ taskId: 1, runId: 10 }]);
+    await act(async () => {});
+    expect(screen.getByText("tasks.runReceipts.status.waiting")).toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(screen.getByText("tasks.runReceipts.status.submitted")).toBeInTheDocument();
+    expect(screen.getByText("tasks.runReceipts.readUnavailable")).toBeInTheDocument();
+    await act(async () => { resolveHistory({ items: [run(99, 1, "success")] }); });
+    expect(screen.getByText(/tasks.runReceipts.latestContext/)).toHaveTextContent('"id":99');
+    expect(screen.queryByText("tasks.runReceipts.status.success")).not.toBeInTheDocument();
   });
 
   it("shows separate failed, skipped, and missing results without replaying writes", async () => {
@@ -107,7 +127,8 @@ describe("TaskReceipts", () => {
     api.getTaskRuns.mockResolvedValue({ items: [run(11, 1, "failed")] });
     renderReceipts([{ taskId: 1, runId: 10 }]);
     expect(await screen.findByText(/tasks.runReceipts.latestContext/)).toHaveTextContent('"id":11');
-    expect(screen.getByText("tasks.runReceipts.status.unknown")).toBeInTheDocument();
+    expect(screen.getByText("tasks.runReceipts.status.submitted")).toBeInTheDocument();
+    expect(screen.getByText("tasks.runReceipts.readUnavailable")).toBeInTheDocument();
     expect(screen.queryByText("tasks.runReceipts.status.success")).not.toBeInTheDocument();
   });
 

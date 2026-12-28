@@ -34,7 +34,7 @@
 - 飞书/钉钉/企业微信要求有界、可解析的业务成功确认，HTTP 200 不足；空、畸形、缺确认、超限响应均不 sent。generic webhook 维持 HTTP 2xx 语义。明确永久配置拒绝终止自动重试，暂时错误按退避；日志/错误不保留响应原文或 webhook token。
 - 远端收到消息但 receipt commit 前进程退出仍可能重发；不得承诺无条件 exactly-once。已 resolved 的 Alert 可以完成既有 pending intent 而不 reopen；已确认 sent 不重复发送。已提交 intent 找不到 integration 为失败，resolver/DB 异常不能伪装终态 suppression。
 
-API/前端区分 pending、sending、retrying、sent、failed 和兼容 unknown；等待或未知不等于成功。私有 DeliveryKey、AttemptID、SentAt 不直接公开。silence API 的 `match_node_id/match_tags/starts_at` 等在 wrapper 映射，组件不回退读 wire 字段；非法数组/数值/枚举采取安全非成功默认，不合成秘密配置。
+API/前端区分 pending、sending、retrying、sent、failed 和兼容 unknown；等待或未知不等于成功。自动重试中或已安排下次重试的投递不能在界面手动重发；批量仅针对当前可手动重发的原投递逐条操作。手动重发接口的成功响应只表示请求已提交，具体投递结果以记录为准；通用 400 可能包括发送后的回执持久化错误，不能当作确定失败。单条或批量请求的回执不明单独报告未知，不计作确定失败，重新读取原告警的投递记录且不自动重放；读取失败或结果不确定时允许原位再次只读复查。同一原投递变为 sent，或尝试次数超过提交前且状态为 failed 时，清除未知提示；缺失、进行中或尝试证据不足时保留。再次重发必须由用户在记录符合条件后显式发起。身份或权限变化使旧请求和提示失效。私有 DeliveryKey、AttemptID、SentAt 不直接公开。silence API 的 `match_node_id/match_tags/starts_at` 等在 wrapper 映射，组件不回退读 wire 字段；非法数组/数值/枚举采取安全非成功默认，不合成秘密配置。
 
 回归覆盖 intent 先于网络、commit/receipt 失败重放、restart、historical NULL、全部终态 decision、resolved pending、sent 不重发、自动/手动并发 claim、stale/expired result、legacy blank key 与 escalation ambiguity、channel business ack、success-time cooldown、未知页不阻塞后续 retry，以及 SQLite/真实 PostgreSQL 竞争。`durable_delivery_test.go`、`dispatcher_test.go` 是当前关键证据入口。
 
@@ -384,7 +384,7 @@ freshness 使用 verified completion，不把 command success、可变 Node 时�
 
 - 仅按使用密钥认证的节点实际绑定的 `key_id` 合并，附 `key_name`。`key_disabled` 优先于 `key_expired`。合法共享本身不报错。`connection_failed` 仅取与当前配置一致的最近一次离线测试，不能读取旧 status 推断。已有密钥问题时在该节点上附测试时间，不归因为该密钥。独立连接失败按节点分列。不得按诊断文本合并。
 - 仅已确认的管理员会话调用现有备份服务 readiness 读取。按每项任务的 `backup_blocked/legacy_backup_at_risk/repository_mismatch/unlinked` 组合给出互不重叠的任务范围，单独未关联不推断写入受阻。自动检查或重试中等待更新，同时保留服务端明确报告的受影响任务和服务问题。刷新标明上次结果，读取失败时停用该来源的旧结果。身份切换不展示旧影响。
-- 仅生成只读入口。任务按正安全整数拼接现有 `/app/tasks?taskIds=…`，节点按 ID 打开详情，`/app/overview?sshKeyId=<id>` 仅按可见影响中的密钥 ID 定位，另提供密钥页名称搜索。事件组保留首个安全动作，另可展示白名单内的具体告警（超过两条额外告警时折叠）及明确含任务列表动作、当前任务列表已成功加载且可见的任务资源。`retrying_deliveries` 和 `failed_deliveries` 分别统计组内已读取投递，零可省略，不受主原因及五条信号预览影响。复查仅读取，不重新投递、不触发测试或任务。
+- 仅生成只读入口。任务按正安全整数拼接现有 `/app/tasks?taskIds=…`，节点按 ID 打开详情，`/app/overview?sshKeyId=<id>` 仅按可见影响中的密钥 ID 定位，按编号打开密钥并可返回该影响复查。事件组保留首个安全动作，另可展示白名单内的具体告警（超过两条额外告警时折叠）及明确含任务列表动作、当前任务列表已成功加载且可见的任务资源。`retrying_deliveries` 和 `failed_deliveries` 分别统计组内已读取投递，零可省略，不受主原因及五条信号预览影响。复查仅读取，不重新投递、不触发测试或任务。
 
 `GET /api/v1/overview/health-incident-timeline` 要求 `tasks:read`；`window_hours` 默认 72，缺失/非数/非正用默认，超过 168 截为 168。仅聚合安全 DTO，不创建 Incident、不改告警/任务/节点、不重试或补救，不返回原始日志或 integration config。
 

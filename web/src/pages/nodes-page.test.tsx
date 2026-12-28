@@ -523,6 +523,13 @@ describe("NodesPage", () => {
     expect(testNodeConnection).toHaveBeenCalledExactlyOnceWith(1);
   });
 
+  it("clears only the invalid node target and preserves the task return", async () => {
+    searchParamsRef.current = new URLSearchParams("nodeId=abc&returnTask=42");
+    renderNodesPage();
+    await userEvent.setup().click(screen.getByRole("button", { name: "清除节点定位" }));
+    expect(setSearchParamsMock).toHaveBeenCalledWith(new URLSearchParams("returnTask=42"), { replace: true });
+  });
+
   it.each(["viewer", "operator"] as const)("limits targeted recovery to the %s role", (role) => {
     authRef.current = { role, token: "test-token" };
     searchParamsRef.current = new URLSearchParams("nodeId=1&returnTask=1&returnTask=2");

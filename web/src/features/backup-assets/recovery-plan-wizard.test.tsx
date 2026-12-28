@@ -517,6 +517,26 @@ describe("RecoveryPlanWizard", () => {
     expect(recovery.checkSubmission).toHaveBeenCalledTimes(1);
   });
 
+  it("requires confirmation before retiring an authorized plan with an unknown submission", async () => {
+    const user = userEvent.setup();
+    const recovery = controller(recoveryState({ phase: "submission_unknown", plan: { ...plan, state: "authorized" } }));
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: /Check and retire the original plan|检查并停用原计划/ }));
+    expect(recovery.retirePlanForRecheck).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Check and cancel the plan|检查并取消计划/ }));
+    expect(recovery.retirePlanForRecheck).toHaveBeenCalledTimes(1);
+    expect(recovery.execute).not.toHaveBeenCalled();
+  });
+
+  it("keeps an executing plan available when the wizard closes", () => {
+    const recovery = controller(recoveryState({ phase: "executing", plan }));
+    const onOpenChange = vi.fn();
+    render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={onOpenChange} />);
+    fireEvent.click(screen.getAllByRole("button", { name: /Close recovery|关闭恢复/ })[0]!);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(recovery.dismiss).not.toHaveBeenCalled();
+  });
+
   it("uses a second independent confirmation at the exact-mirror delete checkpoint and transfers focus", async () => {
     const recovery = controller(recoveryState({ phase: "delete_authorization", plan, preflight, job: pausedJob() }));
     render(<RecoveryPlanWizard open recovery={recovery} onOpenChange={vi.fn()} />);

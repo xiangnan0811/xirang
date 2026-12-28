@@ -52,6 +52,7 @@ export interface BackupAssetExportState {
   job: BackupExportJob | null;
   ticket: BackupExportDownloadTicket | null;
   error: BackupAssetExportError | null;
+  unresolvedCreate: boolean;
   announcement: string | null;
 }
 
@@ -83,6 +84,7 @@ const TTL_THRESHOLDS = [
 ] as const;
 const ITEM_PAGE_SIZE = 100;
 const MAX_RETAINED_ITEMS = 200;
+const receiptSessions = new WeakMap<Promise<string | null>, { generation: number; token: string; selectionKey: string }>();
 
 type BackupExportItem = BackupExportJob["items"][number];
 
@@ -94,6 +96,7 @@ function initialState(): BackupAssetExportState {
     job: null,
     ticket: null,
     error: null,
+    unresolvedCreate: false,
     announcement: null,
   };
 }
@@ -306,11 +309,20 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
   const retryRef = useRef(0);
   const createInFlightRef = useRef(false);
   const createOperationRef = useRef<number | null>(null);
+  const replacementSourceRef = useRef<string | null>(null);
   const itemRequestRef = useRef(0);
   const loadedRouteRef = useRef<string | null>(null);
   const previousJobRef = useRef<BackupExportJob | null>(null);
   const announcementsRef = useRef(new Set<string>());
   const pendingResumeRef = useRef(false);
+  const selectionContextRef = useRef<{
+    key: string;
+    receipts: Map<string, Promise<string | null>>;
+    generation: number;
+    token: string | null;
+    selectionKey: string;
+    estimate: BackupAssetExportEstimate;
+  } | null>(null);
   const authTransitioningRef = useRef(options.authTransitioning === true);
   authTransitioningRef.current = options.authTransitioning === true;
   const now = options.now ?? Date.now;
@@ -442,7 +454,13 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
   ): Promise<void> => {
     if (routeJobIdRef.current !== undefined && routeJobIdRef.current !== jobId) return;
     const pendingCreate = createOperationRef.current;
+    if (pendingCreate !== null && replacementSourceRef.current === jobId) return;
     if (pendingCreate !== null) {
+      if (replacementSourceRef.current !== null) {
+        selectionContextRef.current = null;
+        replacementSourceRef.current = null;
+        updateState((current) => ({ ...current, selection: [] }));
+      }
       cancelPendingCreate();
       operation = operationRef.current;
     }
@@ -510,23 +528,38 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
       operationRef.current += 1;
     }
     previousJobRef.current = null;
+    replacementSourceRef.current = null;
     announcementsRef.current.clear();
     pendingResumeRef.current = false;
     const selection = cloneRefs(refs);
     const { receipts, receiptKey } = options;
-    const receipt = receiptKey && receipts?.get(receiptKey);
+    const selectionKey = selection.map((ref) => `${ref.recoveryPointId}:${ref.entryId}`).sort().join(",");
+    const selectionEstimate = {
+      count: selection.length,
+      logicalBytes: Number.isSafeInteger(estimate.logicalBytes) && estimate.logicalBytes >= 0 ? estimate.logicalBytes : 0,
+    };
+    selectionContextRef.current = receiptKey && receipts
+      ? { key: receiptKey, receipts, generation: backupAuthGeneration(), token: options.token, selectionKey, estimate: selectionEstimate }
+      : null;
+    const storedReceipt = receiptKey && receipts?.get(receiptKey);
+    const receiptSession = storedReceipt && receiptSessions.get(storedReceipt);
+    const receipt = storedReceipt && receiptSession && receiptSession.generation === backupAuthGeneration() &&
+      receiptSession.token === options.token && receiptSession.selectionKey === selectionKey && options.role === "admin" ? storedReceipt : undefined;
+    if (storedReceipt && !receipt && receiptKey && receipts &&
+        (!receiptSession || receiptSession.generation !== backupAuthGeneration() || receiptSession.token !== options.token)) {
+      receipts.delete(receiptKey);
+    }
     if (receipt) {
       const operation = operationRef.current;
       const generation = backupAuthGeneration();
       void receipt.then((id) => {
         if (operation !== operationRef.current || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
         if (id) {
-          receipts?.delete(receiptKey);
           options.onRouteChange(id, { replace: false });
           void loadStatus(id, operation, true);
         } else {
-          updateState((value) => receipts?.has(receiptKey)
-            ? { ...value, phase: "error", error: "outcome_unknown" }
+          updateState((value) => receiptKey && receipts?.get(receiptKey) === receipt
+            ? { ...value, phase: "error", error: "outcome_unknown", unresolvedCreate: true }
             : { ...value, phase: "review", error: "unavailable" });
         }
       });
@@ -534,20 +567,18 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
     updateState({
       phase: receipt ? "creating" : "review",
       selection,
-      estimate: {
-        count: selection.length,
-        logicalBytes: Number.isSafeInteger(estimate.logicalBytes) && estimate.logicalBytes >= 0 ? estimate.logicalBytes : 0,
-      },
+      estimate: selectionEstimate,
       job: null,
       ticket: null,
       error: null,
+      unresolvedCreate: false,
       announcement: null,
     });
   }, [abortCurrent, cancelPendingCreate, loadStatus, options, updateState]);
 
   const create = useCallback(async (createOptions: BackupAssetExportCreateOptions) => {
     const current = stateRef.current;
-    if (createInFlightRef.current || current.phase === "creating") return;
+    if (createInFlightRef.current || current.phase === "creating" || current.unresolvedCreate) return;
     const token = options.token;
     if (!token || options.role !== "admin") {
       updateState((value) => ({ ...value, phase: "error", error: "forbidden" }));
@@ -592,32 +623,41 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
       if (operation !== operationRef.current || controller.signal.aborted) return;
       if (!backupSensitiveCurrent(generation) || authTransitioningRef.current) throw new StepUpPausedError();
       requested = true;
-      const { receiptKey, receipts } = options;
+      const context = selectionContextRef.current;
+      const receiptContext = context && context.generation === generation && context.token === token ? context : null;
       // A dispatched create can outlive the dialog. Retain only its opaque handle, never the proof or response.
-      const submission = api.create(token, input, proof, receiptKey && receipts ? undefined : controller.signal);
-      if (receiptKey && receipts) {
-        receipts.set(receiptKey, submission.then(({ job }) => job.id, (error: unknown) => {
-          if (error instanceof ApiError && error.status < 500 && error.status !== 408) receipts.delete(receiptKey);
+      const submission = api.create(token, input, proof, receiptContext ? undefined : controller.signal);
+      if (receiptContext) {
+        const { key, receipts } = receiptContext;
+        const previousReceipt = receipts.get(key);
+        const receipt = submission.then(({ job }) => job.id, (error: unknown) => {
+          if (error instanceof ApiError && error.status < 500 && error.status !== 408 && receipts.get(key) === receipt) {
+            if (previousReceipt) receipts.set(key, previousReceipt);
+            else receipts.delete(key);
+          }
           return null;
-        }));
+        });
+        receiptSessions.set(receipt, { generation, token, selectionKey: receiptContext.selectionKey });
+        receipts.set(key, receipt);
       }
       const result = await submission;
       if (operation !== operationRef.current || controller.signal.aborted) return;
       if (!backupSensitiveCurrent(generation) || authTransitioningRef.current) {
-        updateState((value) => ({ ...value, phase: "error", error: "outcome_unknown" }));
+        updateState((value) => ({ ...value, phase: "error", error: "outcome_unknown", unresolvedCreate: true }));
         return;
       }
-      if (receiptKey) receipts?.delete(receiptKey);
       retryRef.current = 0;
       applyJob(result.job, operation);
       if (options.exportJobId !== result.job.id) options.onRouteChange(result.job.id, { replace: false });
       schedulePoll(result.job, operation, () => { void loadStatus(result.job.id, operation); });
     } catch (error) {
       if (controller.signal.aborted || operation !== operationRef.current) return;
+      const unknown = requested && (!(error instanceof ApiError) || error.status === 408 || error.status >= 500);
       updateState((value) => ({
         ...value,
         phase: "error",
-        error: requested && (!(error instanceof ApiError) || error.status === 408 || error.status >= 500) ? "outcome_unknown" : classifyError(error),
+        error: unknown ? "outcome_unknown" : classifyError(error),
+        unresolvedCreate: unknown,
       }));
     } finally {
       if (operation === operationRef.current) createInFlightRef.current = false;
@@ -759,6 +799,27 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
     schedulePoll(job, operationRef.current, () => { void loadStatus(job.id, operationRef.current); });
   }, [abortCurrent, applyJob, cancelPendingCreate, loadStatus, schedulePoll]);
 
+  const canStartNew = Boolean(
+    state.job && !state.unresolvedCreate && state.selection.length > 0 && selectionContextRef.current &&
+    selectionContextRef.current.generation === backupAuthGeneration() &&
+    selectionContextRef.current.token === options.token && options.token &&
+    options.role === "admin" && !options.authTransitioning,
+  );
+  const startNew = useCallback(() => {
+    const context = selectionContextRef.current;
+    const current = stateRef.current;
+    if (!context || !current.job || current.unresolvedCreate || current.selection.length === 0 ||
+        context.generation !== backupAuthGeneration() || context.token !== options.token ||
+        !options.token || options.role !== "admin" || options.authTransitioning) return;
+    abortCurrent();
+    operationRef.current += 1;
+    replacementSourceRef.current = current.job.id;
+    previousJobRef.current = null;
+    announcementsRef.current.clear();
+    pendingResumeRef.current = false;
+    updateState({ ...initialState(), phase: "review", selection: current.selection, estimate: context.estimate });
+  }, [abortCurrent, options.authTransitioning, options.role, options.token, updateState]);
+
   const dismiss = useCallback(() => {
     if (!cancelPendingCreate()) {
       abortCurrent();
@@ -856,5 +917,5 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
     clearTimeout(ttlTimerRef.current ?? undefined);
   }, [abortCurrent, cancelPendingCreate]);
 
-  return { state, open, create, cancel, download, reload, loadMoreItems, hydrate, dismiss };
+  return { state, open, create, cancel, download, reload, loadMoreItems, hydrate, dismiss, canStartNew, startNew };
 }

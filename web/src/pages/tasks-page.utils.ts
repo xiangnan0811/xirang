@@ -454,6 +454,7 @@ export type TasksViewProps = {
   onConnectTaskPreview: (task: TaskRecord, opener: EventTarget | null, mode: TaskFilesOpenMode) => void;
   /** Backup file problems by task, from the page's single status read; empty for other roles. */
   assetIssues?: BackupAssetsTaskIssues;
+  accessLinks?: (task: TaskRecord) => React.ReactNode;
   canBrowseBackupData: boolean;
   canManageRsyncVersioning: boolean;
   onManageRsyncVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;

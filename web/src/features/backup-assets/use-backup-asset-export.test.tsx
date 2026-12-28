@@ -588,6 +588,96 @@ describe("useBackupAssetExport", () => {
     expect(api.cancel).not.toHaveBeenCalled();
   });
 
+  it("does not reuse a retained receipt across authentication generations or selections", async () => {
+    const api: BackupAssetExportApi = {
+      create: vi.fn().mockResolvedValue({ job: job(), replay: false }),
+      status: vi.fn().mockResolvedValue(job()), cancel: vi.fn(), issueDownloadTicket: vi.fn(),
+    };
+    const receipts = new Map<string, Promise<string | null>>();
+    const options = { ...baseOptions(api), receiptKey: "first-selection", receipts };
+    const first = renderHook(() => useBackupAssetExport(options));
+    act(() => first.result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await act(async () => first.result.current.create(zipCreateOptions));
+    first.unmount();
+
+    const other = renderHook(() => useBackupAssetExport({ ...options, receiptKey: "other-selection" }));
+    const otherRef = { ...ref, entryId: "7".repeat(64) };
+    act(() => other.result.current.open([otherRef], { count: 1, logicalBytes: 1 }));
+    expect(other.result.current.state.phase).toBe("review");
+    expect(api.status).not.toHaveBeenCalled();
+    other.unmount();
+    const mismatched = renderHook(() => useBackupAssetExport(options));
+    act(() => mismatched.result.current.open([otherRef], { count: 1, logicalBytes: 1 }));
+    expect(mismatched.result.current.state.phase).toBe("review");
+    expect(api.status).not.toHaveBeenCalled();
+    mismatched.unmount();
+    const viewer = renderHook(() => useBackupAssetExport({ ...options, role: "viewer" }));
+    act(() => viewer.result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    expect(viewer.result.current.state.phase).toBe("review");
+    expect(api.status).not.toHaveBeenCalled();
+    viewer.unmount();
+
+    bumpAuthSessionGeneration();
+    const nextSession = renderHook(() => useBackupAssetExport(options));
+    act(() => nextSession.result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await act(async () => { await Promise.resolve(); });
+    expect(nextSession.result.current.state.phase).toBe("review");
+    expect(api.status).not.toHaveBeenCalled();
+    expect(options.onRouteChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not arm a different history job with a pending replacement selection", async () => {
+    const pending = deferred<Awaited<ReturnType<BackupAssetExportApi["create"]>>>();
+    const otherJobId = "6".repeat(32);
+    const api: BackupAssetExportApi = {
+      create: vi.fn().mockResolvedValueOnce({ job: readyJob(), replay: false }).mockReturnValueOnce(pending.promise),
+      status: vi.fn().mockImplementation(async (_token, id) => readyJob({ id })),
+      cancel: vi.fn(), issueDownloadTicket: vi.fn(),
+    };
+    const receipts = new Map<string, Promise<string | null>>();
+    const options = { ...baseOptions(api), receiptKey: "selection", receipts };
+    const first = renderHook(({ route }) => useBackupAssetExport({ ...options, exportJobId: route }), {
+      initialProps: { route: undefined as string | undefined },
+    });
+    act(() => first.result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await act(async () => first.result.current.create(zipCreateOptions));
+    first.rerender({ route: jobId });
+    await waitFor(() => expect(api.status).toHaveBeenCalledTimes(1));
+    act(() => first.result.current.startNew());
+    let creating: Promise<void> | undefined;
+    act(() => { creating = first.result.current.create(zipCreateOptions); });
+    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(2));
+    first.rerender({ route: otherJobId });
+    await waitFor(() => expect(first.result.current.state.job?.id).toBe(otherJobId));
+    expect(first.result.current.canStartNew).toBe(false);
+    await act(async () => { pending.reject(new TypeError("response lost")); await creating; });
+    first.unmount();
+    const reopened = renderHook(() => useBackupAssetExport(options));
+    act(() => reopened.result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await waitFor(() => expect(reopened.result.current.state.unresolvedCreate).toBe(true));
+    expect(api.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("restores the last accepted receipt when a new submission is definitively rejected", async () => {
+    const api: BackupAssetExportApi = {
+      create: vi.fn().mockResolvedValueOnce({ job: job(), replay: false }).mockRejectedValueOnce(new ApiError(400, "invalid")),
+      status: vi.fn().mockResolvedValue(job()), cancel: vi.fn(), issueDownloadTicket: vi.fn(),
+    };
+    const receipts = new Map<string, Promise<string | null>>();
+    const options = { ...baseOptions(api), receiptKey: "selection", receipts };
+    const first = renderHook(() => useBackupAssetExport(options));
+    act(() => first.result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await act(async () => first.result.current.create(zipCreateOptions));
+    act(() => first.result.current.startNew());
+    await act(async () => first.result.current.create(zipCreateOptions));
+    first.unmount();
+    const reopened = renderHook(() => useBackupAssetExport(options));
+    act(() => reopened.result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await waitFor(() => expect(reopened.result.current.state.job?.id).toBe(jobId));
+    expect(api.create).toHaveBeenCalledTimes(2);
+    expect(api.status).toHaveBeenCalledTimes(1);
+  });
+
   it("does not repeat a rejected create on a timer", async () => {
     vi.useFakeTimers();
     const api: BackupAssetExportApi = {

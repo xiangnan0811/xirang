@@ -119,7 +119,7 @@ describe("TaskRunDetail", () => {
     render(<MemoryRouter><TaskRunDetail run={baseRun} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
     expect(screen.getByText(/这是本次执行的记录/)).toBeInTheDocument();
     expect(screen.getByText(/联系相应服务负责人处理/)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "查看任务当前状态" })).toHaveAttribute("href", "/app/tasks?task=7");
+    expect(screen.getByRole("link", { name: "查看任务当前状态" })).toHaveAttribute("href", "/app/tasks?taskIds=7");
     expect(screen.getByText(/这些日志记录的是该次执行/)).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /数据库修复/ })).not.toBeInTheDocument();
   });

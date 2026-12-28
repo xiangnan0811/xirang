@@ -48,6 +48,7 @@ export interface RecoveryPlanWizardProps {
   open: boolean;
   recovery: BackupRecoveryController;
   authRole?: AuthRole | null;
+  preserveOnClose?: boolean;
   onOpenChange: (open: boolean) => void;
 }
 
@@ -388,12 +389,13 @@ function RecoveryTargetFields({
   );
 }
 
-export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChange }: RecoveryPlanWizardProps) {
+export function RecoveryPlanWizard({ open, recovery, authRole = null, preserveOnClose = false, onOpenChange }: RecoveryPlanWizardProps) {
   const { t } = useTranslation();
   const { state } = recovery;
   const phaseHeadingRef = useRef<HTMLHeadingElement>(null);
   const errorFocusRef = useRef<HTMLDivElement>(null);
   const [pendingInPlaceTarget, setPendingInPlaceTarget] = useState<RecoveryTargetDraft | null>(null);
+  const [confirmRetirement, setConfirmRetirement] = useState(false);
 
   const showError = state.phase === "unavailable" || state.error !== null;
 
@@ -428,7 +430,7 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChan
       : t("backupAssets.recovery.descriptionSavedPending");
 
   const close = () => {
-    if (state.phase !== "creating" && state.phase !== "planning_unknown") recovery.dismiss();
+    if (!preserveOnClose && state.plan === null && state.job === null && state.phase !== "creating" && state.phase !== "planning_unknown") recovery.dismiss();
     onOpenChange(false);
   };
 
@@ -576,6 +578,9 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChan
               </h2>
               <InlineAlert tone="warning">{t("backupAssets.recovery.submissionUnknown.body")}</InlineAlert>
               <Button type="button" onClick={recovery.checkSubmission}>{t("backupAssets.guided.unknown.check")}</Button>
+              {state.plan?.state === "authorized" && state.job === null ? (
+                <Button type="button" variant="outline" onClick={() => setConfirmRetirement(true)}>{t("backupAssets.recovery.replan.retire")}</Button>
+              ) : null}
             </section>
           ) : null}
 
@@ -690,6 +695,18 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, onOpenChan
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    <AlertDialog open={confirmRetirement} onOpenChange={setConfirmRetirement}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("backupAssets.recovery.replan.confirmTitle")}</AlertDialogTitle>
+          <AlertDialogDescription>{t("backupAssets.recovery.replan.confirmBody")}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+          <AlertDialogAction onClick={() => void recovery.retirePlanForRecheck()}>{t("backupAssets.recovery.replan.confirmRetire")}</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
     <AlertDialog open={pendingInPlaceTarget !== null} onOpenChange={(next) => { if (!next) setPendingInPlaceTarget(null); }}>
       <AlertDialogContent>
         <AlertDialogHeader>

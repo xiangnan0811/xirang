@@ -700,9 +700,15 @@ func (s *TaskApiService) TriggerLinkedManualBackup(ctx context.Context, taskID, 
 // BulkTrigger
 // ---------------------------------------------------------------------------
 
+// BatchTriggerRevision holds the revisions confirmed for one batch item.
+type BatchTriggerRevision struct {
+	ExpectedRevision       string
+	ExpectedPolicyRevision string
+}
+
 // BulkTriggerTasks triggers multiple tasks by their IDs. It looks up tasks
 // from the DB, reports not-found errors, and triggers each one sequentially.
-func (s *TaskApiService) BulkTriggerTasks(ctx context.Context, taskIDs []uint) []BulkTriggerResult {
+func (s *TaskApiService) BulkTriggerTasks(ctx context.Context, taskIDs []uint, revisions map[uint]BatchTriggerRevision) []BulkTriggerResult {
 	results := make([]BulkTriggerResult, 0, len(taskIDs))
 
 	// Batch query to avoid N+1.
@@ -724,7 +730,18 @@ func (s *TaskApiService) BulkTriggerTasks(ctx context.Context, taskIDs []uint) [
 			results = append(results, BulkTriggerResult{TaskID: tid, Error: "任务不存在"})
 			continue
 		}
-		runID, err := s.runner.TriggerManual(tid)
+		var runID uint
+		var err error
+		if revisions != nil {
+			revision, ok := revisions[tid]
+			if !ok || revision.ExpectedRevision == "" {
+				results = append(results, BulkTriggerResult{TaskID: tid, Error: "任务版本缺失"})
+				continue
+			}
+			runID, err = s.TriggerTaskAtRevision(ctx, tid, revision.ExpectedRevision, revision.ExpectedPolicyRevision)
+		} else {
+			runID, err = s.runner.TriggerManual(tid)
+		}
 		if err != nil {
 			results = append(results, BulkTriggerResult{TaskID: tid, Error: err.Error()})
 			continue

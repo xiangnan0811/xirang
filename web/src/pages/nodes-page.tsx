@@ -250,6 +250,7 @@ export function NodesPage() {
 
   return (
     <div className="animate-fade-in space-y-5">
+      <AccessReturn />
       <PageHero
         title={t("nav.nodes")}
         subtitle={t("nodes.totalNodesDesc")}
@@ -270,7 +271,6 @@ export function NodesPage() {
         }
       />
 
-      <AccessReturn />
       <NodeRecovery state={state} />
       {canOperateNodes && totpEnabled === false ? <StepUpPrerequisiteNotice /> : null}
 

@@ -255,6 +255,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
   const pendingCreateRef = useRef<PendingCreatePlan | null>(null);
   const pendingExecuteRef = useRef<PendingExecute | null>(null);
   const pendingOverrideRef = useRef<PendingSecurityOverride | null>(null);
+  const retiringRef = useRef(false);
   const unknownAuthorityRef = useRef<{ kind: "write" | "override"; revision: string } | null>(null);
   const authorityProofRef = useRef(0);
   const mountedRef = useRef(true);
@@ -455,7 +456,8 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
           return;
         }
         update((value) => ({ ...value, phase: ["authorized", "executed"].includes(product.value.state)
-          ? "submission_unknown" : "target", plan: product.value, error: null }));
+          ? "submission_unknown" : ["canceled", "expired", "superseded"].includes(product.value.state)
+            ? "replan_ready" : "target", plan: product.value, error: null }));
       } catch {
         if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
         update((value) => ({ ...value, phase: "submission_unknown", plan: product.value, error: null }));
@@ -647,10 +649,13 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
 
   const retirePlanForRecheck = useCallback(async () => {
     const before = stateRef.current;
-    if (authToken === null || authRole !== "admin" || authTransitioningRef.current || before.plan === null ||
-      !["plan_stale", "authority_unknown"].includes(before.phase) || before.job !== null) return;
+    if (authToken === null || authRole !== "admin" || authTransitioningRef.current || before.plan === null || retiringRef.current ||
+      !["plan_stale", "authority_unknown", "submission_unknown"].includes(before.phase) || before.job !== null ||
+      (before.phase === "submission_unknown" && before.plan.state !== "authorized")) return;
+    retiringRef.current = true;
     const generation = backupAuthGeneration();
     const { controller, operation } = begin();
+    let cancellationAttempted = false;
     try {
       const product = await getApi().getPlan(authToken, before.plan.id, controller.signal);
       if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
@@ -670,6 +675,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
       }
       let retired = original;
       if (["draft", "preflight_ready", "authorized"].includes(original.state)) {
+        cancellationAttempted = true;
         const canceled = await getApi().cancelPlan(authToken, {
           planId: original.id, expectedRevision: original.revision, signal: controller.signal,
         });
@@ -686,7 +692,33 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         announcement: null, error: null }));
     } catch {
       if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
-      update((value) => ({ ...value, error: "unavailable" }));
+      if (!cancellationAttempted) {
+        update((value) => ({ ...value, error: "unavailable" }));
+        return;
+      }
+      // Cancellation can race execution or its response can be lost. Only a durable canceled
+      // plan permits replacement; an existing job always keeps its original handle.
+      try {
+        const product = await getApi().getPlan(authToken, before.plan.id, controller.signal);
+        const lookup = await getApi().getControlledJob(authToken, before.plan.id, controller.signal);
+        if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+        if (product.status !== "available" || !samePlanIntent(before.plan, product.value) || lookup.status !== "available") throw new Error("unavailable");
+        if (lookup.value.jobId !== null) {
+          routeChanged({ planId: before.plan.id, jobId: lookup.value.jobId }, { replace: true });
+          update((value) => ({ ...value, phase: "submission_unknown", plan: product.value, error: null }));
+        } else if (product.value.state === "canceled") {
+          clearSensitive();
+          update((value) => ({ ...value, phase: "replan_ready", plan: product.value, preflight: null, writeGrant: null,
+            announcement: null, error: null }));
+        } else {
+          update((value) => ({ ...value, phase: "submission_unknown", plan: product.value, error: "unavailable" }));
+        }
+      } catch {
+        if (!current(operation) || !backupSensitiveCurrent(generation) || authTransitioningRef.current) return;
+        update((value) => ({ ...value, error: "unavailable" }));
+      }
+    } finally {
+      retiringRef.current = false;
     }
   }, [authRole, authToken, begin, clearSensitive, current, getApi, routeChanged, update]);
 

@@ -54,6 +54,24 @@ describe("policies api mapping", () => {
     ]);
   });
 
+  it("treats unusable policy write acknowledgements as unknown", async () => {
+    const input = { name: "db", sourcePath: "", cron: "@daily", criticalThreshold: 1, enabled: true, nodeIds: [], verifyEnabled: false, verifySampleRate: 0 };
+    fetchMock.mockResolvedValueOnce(createMockResponse(null)).mockResolvedValueOnce(createMockResponse({ ...row, id: 8 }));
+    await expect(api.createPolicy("token", input)).rejects.toThrow("Invalid policy save response");
+    await expect(api.updatePolicy("token", 7, input)).rejects.toThrow("Invalid policy save response");
+  });
+
+  it("requires a complete inventory for save recovery while preserving normal reads", async () => {
+    for (const payload of [null, {}, [null], [{ ...row, id: 0 }], [{ ...row, name: null }]]) {
+      fetchMock.mockResolvedValueOnce(createMockResponse(payload));
+      await expect(api.getPolicies("token", { strict: true })).rejects.toThrow("Invalid policy inventory");
+    }
+    fetchMock.mockResolvedValueOnce(createMockResponse([]));
+    await expect(api.getPolicies("token", { strict: true })).resolves.toEqual([]);
+    fetchMock.mockResolvedValueOnce(createMockResponse(null));
+    await expect(api.getPolicies("token")).resolves.toEqual([]);
+  });
+
   it("sends an explicit or cleared scope and omits an unspecified one", async () => {
     fetchMock.mockImplementation(async () => createMockResponse(row));
     const input = {

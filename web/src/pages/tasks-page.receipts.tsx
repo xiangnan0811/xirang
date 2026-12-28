@@ -18,7 +18,7 @@ type Props = {
 };
 
 type ReadState =
-  | { kind: "submitted" }
+  | { kind: "submitted"; readUnavailable?: boolean; latest?: TaskRunRecord; historyFailed?: boolean }
   | { kind: "run"; run: TaskRunRecord }
   | { kind: "missing" }
   | { kind: "unknown"; latest?: TaskRunRecord; historyFailed?: boolean };
@@ -56,13 +56,19 @@ function ReceiptRow({ token, row, task, refresh, onHistory }: {
     let current = true;
     let timer: number | undefined;
     const readHistory = async () => {
+      if (runId !== undefined) setState({ kind: "submitted", readUnavailable: true });
       try {
         const history = await apiClient.getTaskRuns(token, taskId, { page: 1, pageSize: 1, signal: controller.signal });
         if (!current) return;
         const latest = history.items[0];
-        setState({ kind: "unknown", latest: latest?.taskId === taskId ? latest : undefined });
+        const matchedLatest = latest?.taskId === taskId ? latest : undefined;
+        setState(runId !== undefined
+          ? { kind: "submitted", readUnavailable: true, latest: matchedLatest }
+          : { kind: "unknown", latest: matchedLatest });
       } catch {
-        if (current) setState({ kind: "unknown", historyFailed: true });
+        if (current) setState(runId !== undefined
+          ? { kind: "submitted", readUnavailable: true, historyFailed: true }
+          : { kind: "unknown", historyFailed: true });
       }
     };
     const read = async () => {
@@ -119,9 +125,9 @@ function ReceiptRow({ token, row, task, refresh, onHistory }: {
       ) : null}
       {skipped && <p>{skipped}</p>}
       {problem && <p className="break-words">{problem}</p>}
-      {!error && !skipped && state.kind === "unknown" && (
+      {!error && !skipped && (state.kind === "unknown" || (state.kind === "submitted" && state.readUnavailable)) && (
         <>
-          <p>{t("tasks.runReceipts.unknownGuidance")}</p>
+          <p>{t(state.kind === "unknown" ? "tasks.runReceipts.unknownGuidance" : "tasks.runReceipts.readUnavailable")}</p>
           {state.latest && (
             <p>{t("tasks.runReceipts.latestContext", { id: state.latest.id, status: t(`tasks.runReceipts.status.${runStatus(state.latest)}`) })}</p>
           )}

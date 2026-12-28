@@ -233,7 +233,7 @@ describe("DatabaseRepairDialog", () => {
 
     expect(repairApi.repairDatabaseBackup).toHaveBeenCalledWith("token", 2, { revision: "rev-1", resumeSchedule: true });
     expect(await screen.findByText(i18n.t("databaseRepair.taskState.paused"))).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: i18n.t("databaseRepair.openTasks") })).toHaveAttribute("href", "/app/tasks");
+    expect(screen.getByRole("link", { name: i18n.t("databaseRepair.openTasks") })).toHaveAttribute("href", "/app/tasks?taskIds=2");
   });
 
   describe("after the directory is ready", () => {
@@ -357,12 +357,13 @@ describe("DatabaseRepairDialog", () => {
     });
 
     it.each<[string, Partial<TaskRecord>]>([
-      ["policyDisabled", { policyEnabled: false }],
+      ["policyDisabled", { policyEnabled: false, policyId: 9 }],
       ["archived", { archived: true }],
     ])("explains %s and offers neither action", async (key, overrides) => {
       getTaskMock.mockResolvedValue(repairedTask(overrides));
       renderDialog({ onEnableTask: vi.fn(), onBackupNow: vi.fn() });
       expect(await screen.findByText(i18n.t(`databaseRepair.taskState.${key}`))).toBeInTheDocument();
+      if (key === "policyDisabled") expect(screen.getByRole("link", { name: i18n.t("tasks.viewPolicy") })).toHaveAttribute("href", "/app/policies?policyId=9&returnTask=2");
       noButton("enableTask");
       noButton("backupNow");
     });

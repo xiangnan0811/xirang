@@ -99,6 +99,26 @@ describe("credentials mappers", () => {
   });
 });
 
+it("treats unusable credential write acknowledgements as unknown", async () => {
+  const api = createCredentialsApi();
+  const input = { type: "mysql", name: "db" };
+  requestMock.mockReset().mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 2 });
+  await expect(api.create("token", input)).rejects.toThrow("Invalid credential save response");
+  await expect(api.update("token", 1, input)).rejects.toThrow("Invalid credential save response");
+});
+
+it("requires a valid inventory for save recovery without changing ordinary list handling", async () => {
+  const api = createCredentialsApi();
+  for (const payload of [null, {}, [null], [{ id: 0, name: "db", type: "mysql" }], [{ id: 1, type: "mysql" }]]) {
+    requestMock.mockResolvedValueOnce(payload);
+    await expect(api.list("token", undefined, { strict: true })).rejects.toThrow("Invalid credential inventory");
+  }
+  requestMock.mockResolvedValueOnce([]);
+  await expect(api.list("token", undefined, { strict: true })).resolves.toEqual([]);
+  requestMock.mockResolvedValueOnce(null);
+  await expect(api.list("token")).resolves.toEqual([]);
+});
+
 describe("credential references API", () => {
   beforeEach(() => {
     requestMock.mockReset();

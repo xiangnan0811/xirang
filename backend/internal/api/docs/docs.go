@@ -16577,7 +16577,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "批量手动触发多个任务执行",
+                "description": "批量手动触发多个任务执行。可选 revisions 为每个 task_id 提供 expected_revision 和关联策略的 expected_policy_revision；每项在运行预留时检查版本。省略 revisions 保留旧行为。",
                 "consumes": [
                     "application/json"
                 ],
@@ -16590,12 +16590,12 @@ const docTemplate = `{
                 "summary": "批量触发任务",
                 "parameters": [
                     {
-                        "description": "task_ids 数组",
+                        "description": "任务 ID 与可选版本数组",
                         "name": "body",
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "type": "object"
+                            "$ref": "#/definitions/internal_api_handlers.BatchTriggerRequest"
                         }
                     }
                 ],
@@ -19581,6 +19581,45 @@ const docTemplate = `{
                 },
                 "plan_id": {
                     "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.BatchTriggerRequest": {
+            "type": "object",
+            "required": [
+                "task_ids"
+            ],
+            "properties": {
+                "revisions": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_api_handlers.BatchTriggerRevision"
+                    }
+                },
+                "task_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "integer"
+                    }
+                }
+            }
+        },
+        "internal_api_handlers.BatchTriggerRevision": {
+            "type": "object",
+            "required": [
+                "expected_revision",
+                "task_id"
+            ],
+            "properties": {
+                "expected_policy_revision": {
+                    "type": "string"
+                },
+                "expected_revision": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "integer"
                 }
             }
         },

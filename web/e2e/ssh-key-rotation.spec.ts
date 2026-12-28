@@ -694,6 +694,8 @@ async function submitEdit(page: Page, dialog: Locator, keyId: number, challenge:
     : null;
   proofed?.catch(() => undefined);
   await dialog.getByRole("button", { name: COPY.updateKey, exact: true }).click();
+  const impact = page.getByRole("alertdialog", { name: "确认修改共享密钥" });
+  await impact.getByRole("button", { name: "确认", exact: true }).click();
   const first = await initial;
   if (challenge === null || proofed === null) return first;
   expect(first.status()).toBe(403);

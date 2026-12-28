@@ -121,6 +121,8 @@ function createContext(overrides?: Record<string, unknown>) {
         id: 101,
         name: "每日备份任务",
         policyId: 1,
+        revision: "1010",
+        policyRevision: "11",
         policyName: "每日备份",
         nodeId: 1,
         nodeName: "node-prod-1",
@@ -135,6 +137,8 @@ function createContext(overrides?: Record<string, unknown>) {
         id: 102,
         name: "手动同步",
         policyId: 2,
+        revision: "1020",
+        policyRevision: "22",
         policyName: "每小时备份",
         nodeId: 2,
         nodeName: "node-dr-2",
@@ -293,6 +297,10 @@ describe("TasksPage confirm and batch lifetime", () => {
       "test-token",
       [102, 101],
       "proof-1",
+      [
+        { taskId: 102, expectedRevision: "1020", expectedPolicyRevision: "22" },
+        { taskId: 101, expectedRevision: "1010", expectedPolicyRevision: "11" },
+      ],
     ));
     expect(authRef.current.ensureStepUpProof).toHaveBeenCalledTimes(1);
     expect(toastMock.success).toHaveBeenCalled();

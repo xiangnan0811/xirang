@@ -41,12 +41,14 @@ function BackupAssetsStatusActions({ status }: { status: BackupAssetsStatus }) {
         </Button>
       ) : null}
       {canRecheck ? (
+        <div className="flex max-w-sm flex-wrap items-center gap-2">
+        <span className="text-xs text-muted-foreground">{t("backupAssets.service.recheckEffects")}</span>
         <Button
           type="button"
           size="sm"
           variant={value.state === "running" ? "ghost" : "outline"}
           className={ACTION_CLASS}
-          disabled={pending !== null}
+          disabled={pending !== null || status.failed}
           onClick={() => run("recheck")}
         >
           {pending === "recheck"
@@ -54,6 +56,7 @@ function BackupAssetsStatusActions({ status }: { status: BackupAssetsStatus }) {
             : <RefreshCw className="size-3.5" aria-hidden />}
           {t(pending === "recheck" ? "backupAssets.service.rechecking" : "backupAssets.service.recheck")}
         </Button>
+        </div>
       ) : null}
     </>
   );

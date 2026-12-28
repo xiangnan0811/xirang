@@ -829,7 +829,7 @@ describe("NotificationsPage", () => {
       expect(await screen.findByText(/当前任务状态无法安全确认或已改变/)).toBeInTheDocument();
       expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1);
       expect(mockTriggerTask).not.toHaveBeenCalled();
-      expect(screen.getAllByRole("link", { name: "查看任务当前状态" })[0]).toHaveAttribute("href", "/app/tasks?task=101");
+      expect(screen.getAllByRole("link", { name: "查看任务当前状态" })[0]).toHaveAttribute("href", "/app/tasks?taskIds=101");
     });
 
   it("keeps the reviewed revision across a late storage check and reports a reservation conflict", async () => {
@@ -876,7 +876,7 @@ describe("NotificationsPage", () => {
     expect(screen.queryByRole("link", { name: "查看本次执行日志" })).not.toBeInTheDocument();
     const buttons = screen.getAllByRole("button", { name: "发起新的任务执行" });
     expect(buttons[0]).toBeDisabled();
-    expect(screen.getAllByRole("link", { name: "查看任务当前状态" })[0]).toHaveAttribute("href", "/app/tasks?task=101");
+    expect(screen.getAllByRole("link", { name: "查看任务当前状态" })[0]).toHaveAttribute("href", "/app/tasks?taskIds=101");
   });
 
   it("can complete a step-up challenge before the grant and still submits once", async () => {
@@ -1045,7 +1045,7 @@ describe("NotificationsPage", () => {
     await waitFor(() => {
       expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-1");
     });
-    expect(toastSuccessMock).toHaveBeenCalledWith("\u91CD\u53D1\u6210\u529F");
+    expect(toastSuccessMock).toHaveBeenCalledWith("通知重发已提交");
     // 重发后会刷新投递记录列表
     await waitFor(() => {
       expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2);
@@ -1073,11 +1073,149 @@ describe("NotificationsPage", () => {
       expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-1");
     });
     expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
-    expect(toastSuccessMock).toHaveBeenCalledWith("\u6279\u91CF\u91CD\u53D1\u6210\u529F");
+    expect(toastSuccessMock).toHaveBeenCalledWith("批量重发已提交");
     // 批量重发后会刷新投递记录列表
     await waitFor(() => {
       expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2);
     });
+  });
+
+  it("keeps scheduled automatic retries out of manual resend, including a batch", async () => {
+    const user = userEvent.setup();
+    mockGetAlertDeliveries.mockResolvedValue([
+      { id: "delivery-auto", alertId: "alert-open", integrationId: "int-1", status: "retrying", nextRetryAt: "2030-01-01T00:00:00Z", createdAt: "2026-02-24 10:01:00" },
+      { id: "delivery-scheduled", alertId: "alert-open", integrationId: "int-1", status: "failed", nextRetryAt: "2030-01-01T00:00:00Z", createdAt: "2026-02-24 10:01:00" },
+      { id: "delivery-failed", alertId: "alert-open", integrationId: "int-1", status: "failed", createdAt: "2026-02-24 10:01:00" },
+    ]);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    const panel = (await screen.findAllByRole("region", { name: "告警 E_CONN 的投递记录" }))[0];
+    const buttons = within(panel).getAllByRole("button", { name: "重发通知" });
+    expect(buttons[0]).toBeDisabled();
+    expect(buttons[1]).toBeDisabled();
+    expect(buttons[2]).toBeEnabled();
+    await user.click(within(panel).getByRole("button", { name: "重发全部失败投递" }));
+    await waitFor(() => expect(mockRetryDelivery).toHaveBeenCalledTimes(1));
+    expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-failed");
+  });
+
+  it("rereads an unknown single resend without replaying or offering another resend", async () => {
+    const user = userEvent.setup();
+    mockRetryDelivery.mockRejectedValueOnce(new Error("connection lost"));
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+    expect(mockGetAlertDeliveries).toHaveBeenLastCalledWith("test-token", "alert-open");
+    expect(toastErrorMock).toHaveBeenCalledWith(expect.stringContaining("重发结果未确认"));
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    const buttons = await screen.findAllByRole("button", { name: "重发通知" });
+    expect(buttons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
+    expect(screen.queryByRole("button", { name: "重发全部失败投递" })).not.toBeInTheDocument();
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears an unknown resend when the original delivery is confirmed sent", async () => {
+    const user = userEvent.setup();
+    const original = { id: "delivery-1", alertId: "alert-open", integrationId: "int-1", status: "failed", attemptCount: 2, createdAt: "2026-02-24 10:01:00" };
+    mockGetAlertDeliveries.mockResolvedValueOnce([original]).mockResolvedValueOnce([{ ...original, status: "sent", attemptCount: 3 }]);
+    mockRetryDelivery.mockRejectedValueOnce(new Error("connection lost"));
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    await screen.findAllByText("发送成功");
+    expect(screen.queryByText(/重发结果未确认/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "复查投递记录" })).not.toBeInTheDocument();
+    expect(mockGetAlertDeliveries).toHaveBeenLastCalledWith("test-token", "alert-open");
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks the original delivery after read failure and permits only an explicit resend after a new failed attempt", async () => {
+    const user = userEvent.setup();
+    const original = { id: "delivery-1", alertId: "alert-open", integrationId: "int-1", status: "failed", attemptCount: 2, createdAt: "2026-02-24 10:01:00" };
+    mockGetAlertDeliveries.mockResolvedValueOnce([original]).mockRejectedValueOnce(new Error("read failed"))
+      .mockResolvedValueOnce([original]).mockResolvedValueOnce([{ ...original, attemptCount: 3 }]);
+    mockRetryDelivery.mockRejectedValueOnce(new Error("connection lost"));
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+    const recheck = (await screen.findAllByRole("button", { name: "复查投递记录" }))[0];
+    await waitFor(() => expect(recheck).toBeEnabled());
+    await user.click(recheck);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(3));
+    expect(await screen.findAllByText(/重发结果未确认/)).not.toHaveLength(0);
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "复查投递记录" })[0]).toBeEnabled());
+    await user.click(screen.getAllByRole("button", { name: "复查投递记录" })[0]);
+    await waitFor(() => expect(screen.queryByText(/重发结果未确认/)).not.toBeInTheDocument());
+    expect(mockGetAlertDeliveries).toHaveBeenLastCalledWith("test-token", "alert-open");
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+    const resend = (await screen.findAllByRole("button", { name: "重发通知" }))[0];
+    expect(resend).toBeEnabled();
+    await user.click(resend);
+    await waitFor(() => expect(mockRetryDelivery).toHaveBeenCalledTimes(2));
+    expect(mockRetryDelivery).toHaveBeenLastCalledWith("test-token", "delivery-1");
+  });
+
+  it("treats a generic 400 receipt error as unknown and rereads the original delivery", async () => {
+    const user = userEvent.setup();
+    const error = new ApiError(400, "receipt commit failed");
+    error.httpStatus = 400;
+    mockRetryDelivery.mockRejectedValueOnce(error);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+    expect(toastErrorMock).toHaveBeenCalledWith(expect.stringContaining("重发结果未确认"));
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a late unknown resend after identity changes without rereading or replaying", async () => {
+    const user = userEvent.setup();
+    const pending = createDeferred<void>();
+    mockRetryDelivery.mockReturnValueOnce(pending.promise);
+    const view = render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发通知" }))[0]);
+    syncAuth({ token: "other-token", role: "admin" });
+    view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
+    await act(async () => pending.reject(new Error("connection lost")));
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+    expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(1);
+    expect(toastErrorMock).not.toHaveBeenCalled();
+    expect(screen.queryByText(/重发结果未确认/)).not.toBeInTheDocument();
+  });
+
+  it("separates unknown and rejected batch outcomes and preserves the original targets", async () => {
+    const user = userEvent.setup();
+    mockGetAlertDeliveries.mockResolvedValue(["a", "b", "c"].map((id) => ({
+      id: `delivery-${id}`, alertId: "alert-open", integrationId: "int-1", status: "failed", createdAt: "2026-02-24 10:01:00",
+    })));
+    const rejection = new ApiError(403, "rejected");
+    rejection.httpStatus = 403;
+    mockRetryDelivery.mockRejectedValueOnce(new Error("connection lost")).mockRejectedValueOnce(rejection).mockResolvedValueOnce(undefined);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    await user.click((await screen.findAllByRole("button", { name: "重发全部失败投递" }))[0]);
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+    expect(mockRetryDelivery.mock.calls.map((call) => call[1])).toEqual(["delivery-a", "delivery-b", "delivery-c"]);
+    expect(toastErrorMock).toHaveBeenCalledWith("批量重发：1 已提交，1 已拒绝，1 结果未确认。请核实原投递记录。");
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    expect((await screen.findAllByText(/重发结果未确认/)).length).toBeGreaterThan(0);
   });
 
   it("bulk retry fans out across all failed deliveries", async () => {
@@ -1121,7 +1259,7 @@ describe("NotificationsPage", () => {
     });
     expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-a");
     expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-b");
-    expect(toastSuccessMock).toHaveBeenCalledWith("\u6279\u91CF\u91CD\u53D1\u6210\u529F");
+    expect(toastSuccessMock).toHaveBeenCalledWith("批量重发已提交");
   });
 
   it("投递失败统计卡片显示 24h 失败数", async () => {

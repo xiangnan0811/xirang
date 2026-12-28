@@ -91,7 +91,7 @@ export function ExportJobPanel({
   const createOptions: BackupAssetExportCreateOptions = { archiveFormat, archiveProfile };
   const authoritative = job !== null;
   const items = job?.items.slice(0, PAGE_SIZE) ?? [];
-  const canCreate = runtime.role === "admin" && controller.state.phase === "review" && controller.state.selection.length > 0;
+  const canCreate = runtime.role === "admin" && !controller.state.unresolvedCreate && controller.state.phase === "review" && controller.state.selection.length > 0;
 
   const changeFormat = (format: BackupExportArchiveFormat) => {
     setArchiveFormat(format);
@@ -114,7 +114,7 @@ export function ExportJobPanel({
 
       <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4">
         {runtime.role === "admin" ? <StepUpPrerequisiteNotice /> : null}
-        {!authoritative && exportJobId ? (
+        {!authoritative && exportJobId && controller.state.phase !== "review" ? (
           controller.state.error ? null : <p role="status" className="text-sm">{t("backupAssets.export.loadingJob")}</p>
         ) : !authoritative ? (
           <section className="grid gap-3 rounded-md border border-border bg-muted/50 p-3" aria-label={t("backupAssets.export.estimate")}>
@@ -256,7 +256,7 @@ export function ExportJobPanel({
           </section>
         ) : null}
 
-        {controller.state.error === "outcome_unknown" ? (
+        {controller.state.unresolvedCreate ? (
           <div role="alert" className="space-y-2 text-xs text-destructive">
             <p>{t("backupAssets.export.outcomeUnknown")}</p>
             <p>{t("backupAssets.export.originalSelection")}</p>
@@ -286,7 +286,7 @@ export function ExportJobPanel({
       </div>
 
       <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-border bg-secondary px-5 py-3">
-        {!authoritative && exportJobId ? (
+        {!authoritative && exportJobId && controller.state.phase !== "review" ? (
           controller.state.error ? <Button type="button" variant="outline" size="sm" onClick={() => void controller.reload()}>{t("backupAssets.export.reload")}</Button> : null
         ) : !authoritative ? (
           <Button type="button" size="sm" loading={controller.state.phase === "creating"} disabled={!canCreate} onClick={() => void controller.create(createOptions)}>
@@ -295,6 +295,11 @@ export function ExportJobPanel({
           </Button>
         ) : (
           <>
+            {controller.canStartNew ? (
+              <Button type="button" variant="outline" size="sm" onClick={controller.startNew}>
+                {t("backupAssets.export.newExport")}
+              </Button>
+            ) : null}
             <Button type="button" variant="ghost" size="sm" onClick={() => void controller.reload()}>
               <RefreshCw className="size-4" aria-hidden />
               {t("backupAssets.export.reload")}

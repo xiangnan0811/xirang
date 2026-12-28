@@ -205,7 +205,7 @@ describe("TaskActionsMenu next step", () => {
   it("links to a disabled policy instead of enabling a task that still could not run", () => {
     renderMenu(undefined, { task: { ...failedTask, enabled: false, policyEnabled: false }, role: "viewer" });
     expect(screen.getByRole("link", { name: i18n.t("tasks.viewPolicyAriaLabel", { name: "pgdb" }) }))
-      .toHaveAttribute("href", "/app/policies?policyId=5");
+      .toHaveAttribute("href", "/app/policies?policyId=5&returnTask=2");
     expect(resumeButton()).not.toBeInTheDocument();
   });
 });

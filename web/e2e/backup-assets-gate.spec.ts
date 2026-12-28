@@ -679,7 +679,7 @@ for (const language of ["zh", "en"] as const) {
       return route.fulfill(envelope({ run_id: 77 }, 202));
     });
     await page.route("**/task-runs/77", (route) => route.fulfill(envelope({ id: 77, task_id: 905, status: "success", trigger_type: "manual" })));
-    await page.goto("/app/tasks?task=905");
+    await page.goto("/app/tasks?taskIds=905");
     const opener = page.getByRole("button", { name: new RegExp(copy.tasks.linkBackup) });
     await opener.press("Enter");
     const dialog = page.getByRole("dialog");
@@ -1109,6 +1109,50 @@ test("controlled recovery rechecks the original plan after an uncertain submissi
   await expect(page.getByRole("button", { name: en.backupAssets.recovery.cancel })).toHaveCount(0);
   await expect(page).toHaveURL(new RegExp(`planId=${planId}&jobId=${jobId}`));
   expect(writes).toEqual([]);
+});
+
+test("closing an unconfirmed controlled recovery keeps its exact handle and allows confirmed retirement", async ({ page }) => {
+  await seedSession(page, "en");
+  await mockLiveFeature(page);
+  const planId = "a".repeat(32);
+  const now = new Date().toISOString();
+  const plan = {
+    schema_version: 1, id: planId, revision: "9", state: "authorized", repository_id: fixture.ids.onlineRepository,
+    recovery_point_id: fixture.ids.onlineRecoveryPoint, target_mode: "in_place", target_node_id: 9, target_root_id: "test-root",
+    conflict_policy: "exact_mirror", security_decision: "allow_clean", selection_digest: "3".repeat(64),
+    operation_set_digest: "1".repeat(64), delete_set_digest: "2".repeat(64), estimated_items: 1, estimated_bytes: 1280,
+    created_at: now, updated_at: now,
+  };
+  const writes: string[] = [];
+  await page.route("**/api/v1/recovery-*/**", (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() !== "GET") writes.push(path);
+    if (path.endsWith(`/recovery-plans/${planId}`)) return route.fulfill(envelope(plan));
+    if (path.endsWith(`/${planId}/controlled-job`)) return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: null }));
+    if (path.endsWith(`/${planId}/cancel`)) {
+      expect(req.postDataJSON()).toMatchObject({ expected_revision: "9" });
+      plan.state = "canceled";
+      plan.revision = "10";
+      return route.fulfill(envelope(plan));
+    }
+    return route.fallback();
+  });
+  const copy = en.backupAssets.recovery;
+  await page.goto(`/app/backups/recovery?planId=${planId}`);
+  await expect(page.getByRole("heading", { name: copy.submissionUnknown.title })).toBeVisible();
+  await page.getByRole("button", { name: copy.close }).first().click();
+  await expect(page).toHaveURL(new RegExp(`planId=${planId}`));
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: copy.replan.viewRequest }).click();
+  await expect(page.getByRole("heading", { name: copy.submissionUnknown.title })).toBeVisible();
+  await page.getByRole("button", { name: copy.replan.retire }).click();
+  await expect(page.getByRole("alertdialog")).toBeVisible();
+  expect(writes).toEqual([]);
+  await page.getByRole("button", { name: copy.replan.confirmRetire }).click();
+  await expect(page.getByRole("heading", { name: copy.replan.readyTitle })).toBeVisible();
+  await expect(page.getByRole("link", { name: copy.replan.reselect })).toHaveAttribute("href", new RegExp(fixture.ids.onlineRecoveryPoint));
+  expect(writes).toEqual([`/api/v1/recovery-plans/${planId}/cancel`]);
 });
 
 for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controlled recovery preserves exact mirror through reselection and confirmation (${outcome})`, async ({ page }) => {

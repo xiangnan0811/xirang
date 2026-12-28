@@ -45,6 +45,7 @@ export const TasksTable = React.memo(function TasksTable({
   canManageComposedSetup,
   onSetupComposedSources,
   databaseRepairs,
+  accessLinks,
   assetIssues,
   canManageDatabaseRepair,
   onOpenDatabaseRepair,
@@ -160,6 +161,7 @@ export const TasksTable = React.memo(function TasksTable({
                   <td className="min-w-[165px] max-w-[240px] space-y-1 px-3 py-2.5 align-top">
                     <TaskStatusSummary task={task} databaseRepair={databaseRepair} />
                     <TaskStatusNote task={task} />
+                    {accessLinks?.(task)}
                     <TaskBackupFilesImpact codes={assetIssues?.get(task.id)} />
                     <TaskLinkBackupAction
                       className="pt-1"

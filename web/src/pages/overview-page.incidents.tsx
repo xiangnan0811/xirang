@@ -127,6 +127,12 @@ export function OverviewHealthIncidents({
               const taskId = group.resource.type === "task" && tasksLoaded && !tasksLoading && !tasksError &&
                 group.nextActions.some((action) => action.code === "view_tasks" && action.href === "/app/tasks") &&
                 tasks.some((task) => task.id === group.resource.id) ? group.resource.id : undefined;
+              const policyId = group.resource.type === "policy" && positiveIncidentID(group.resource.id)
+                && (primaryAction.href === "/app/policies" || group.nextActions.some((action) => action.code === "view_policies" && action.href === "/app/policies"))
+                ? group.resource.id : undefined;
+              const target = primaryAction.href === "/app/policies" && policyId ? `/app/policies?policyId=${policyId}`
+                : primaryAction.href === "/app/tasks" && positiveIncidentID(taskId) ? backupAssetsTasksHref([taskId])
+                : primaryAction.href;
               const alerts = new Set(group.nextActions.flatMap(({ code, href }) => {
                 const match = code === "view_alert" && href !== primaryAction.href && /^\/app\/notifications\?alert=alert-(\d+)$/.exec(href);
                 return match && positiveIncidentID(Number(match[1])) ? [Number(match[1])] : [];
@@ -150,7 +156,7 @@ export function OverviewHealthIncidents({
                       </time>
                     </div>
                     <Link
-                      to={primaryAction.href}
+                      to={target}
                       className="inline-flex shrink-0 items-center gap-1 rounded-sm text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                     >
                       <span>{healthIncidentActionLabel(primaryAction, t)}</span>
@@ -165,9 +171,10 @@ export function OverviewHealthIncidents({
                   </p>
                   {group.retryingDeliveries && <p className="text-xs">{t("overview.impact.retrying", { count: group.retryingDeliveries })}</p>}
                   {group.failedDeliveries && <p className="text-xs">{t("overview.impact.failed", { count: group.failedDeliveries })}</p>}
-                  {(positiveIncidentID(taskId) || alerts.size > 0) && (
+                  {((positiveIncidentID(taskId) && primaryAction.href !== "/app/tasks") || (policyId && primaryAction.href !== "/app/policies") || alerts.size > 0) && (
                     <div className="flex flex-wrap gap-2 text-xs text-primary">
-                      {positiveIncidentID(taskId) && <Link className="hover:underline" to={backupAssetsTasksHref([taskId])}>{t("overview.impact.task", { id: taskId })}</Link>}
+                      {positiveIncidentID(taskId) && primaryAction.href !== "/app/tasks" && <Link className="hover:underline" to={backupAssetsTasksHref([taskId])}>{t("overview.impact.task", { id: taskId })}</Link>}
+                      {policyId && primaryAction.href !== "/app/policies" && <Link className="hover:underline" to={`/app/policies?policyId=${policyId}`}>{t("tasks.viewPolicy")} #{policyId}</Link>}
                       {alerts.size > 0 && (
                         <details open={alerts.size <= 2}>
                           <summary className="cursor-pointer">{t("overview.impact.otherAlerts", { count: alerts.size })}</summary>

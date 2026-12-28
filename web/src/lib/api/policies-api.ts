@@ -188,8 +188,15 @@ export function policySaveConflict(error: unknown): PolicySaveConflict | null {
 
 export function createPoliciesApi() {
   return {
-    async getPolicies(token: string, options?: { signal?: AbortSignal }): Promise<PolicyRecord[]> {
-      const rows = (await request<PolicyResponse[]>("/policies", { token, signal: options?.signal })) ?? [];
+    async getPolicies(token: string, options?: { signal?: AbortSignal; strict?: boolean }): Promise<PolicyRecord[]> {
+      const payload = await request<unknown>("/policies", { token, signal: options?.signal });
+      if (options?.strict && (!Array.isArray(payload) || payload.some((row: unknown) => {
+        if (!row || typeof row !== "object") return true;
+        const item = row as Record<string, unknown>;
+        return !Number.isSafeInteger(item.id) || (item.id as number) <= 0 || typeof item.name !== "string" ||
+          typeof item.cron_spec !== "string" || typeof item.source_path !== "string" || typeof item.target_path !== "string";
+      }))) throw new Error("Invalid policy inventory");
+      const rows = (payload ?? []) as PolicyResponse[];
       return rows.map((row) => mapPolicy(row));
     },
 
@@ -199,6 +206,7 @@ export function createPoliciesApi() {
         token,
         body: toPolicyRequestBody(input),
       });
+      if (!row || !Number.isSafeInteger(row.id) || row.id <= 0) throw new Error("Invalid policy save response");
       return mapPolicy(row);
     },
 
@@ -208,6 +216,7 @@ export function createPoliciesApi() {
         token,
         body: toPolicyRequestBody(input),
       });
+      if (!row || row.id !== policyId) throw new Error("Invalid policy save response");
       return mapPolicy(row);
     },
 

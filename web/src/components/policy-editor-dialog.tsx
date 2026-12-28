@@ -123,6 +123,7 @@ type PolicyEditorDialogProps = {
   onCloseAutoFocus?: DialogCloseAutoFocus;
   returnTask?: number | null;
   verification?: ReactNode;
+  writeBlocked?: boolean;
 };
 
 type InventoryState = "loading" | "ready" | "error" | "forbidden" | "unavailable";
@@ -136,6 +137,7 @@ export function PolicyEditorDialog({
   onCloseAutoFocus,
   returnTask,
   verification,
+  writeBlocked = false,
 }: PolicyEditorDialogProps) {
   const { t } = useTranslation();
   const { token } = useAuth();
@@ -273,7 +275,7 @@ export function PolicyEditorDialog({
   };
 
   const handleSave = async () => {
-    if (!cronBuilderValid || savingRef.current) return;
+    if (!cronBuilderValid || savingRef.current || writeBlocked) return;
     if (credentialMissing || preHookConflict || sourceMissing) {
       setShowErrors(true);
       if (credentialMissing) credentialRef.current?.focus();
@@ -319,6 +321,7 @@ export function PolicyEditorDialog({
       saving={saving}
       lockWhileSaving
       extraFooter={verification}
+      submitDisabled={writeBlocked}
       onSubmit={handleSave}
       submitLabel={isEditing ? t('policyEditor.submitEdit') : t('policyEditor.submitCreate')}
     >

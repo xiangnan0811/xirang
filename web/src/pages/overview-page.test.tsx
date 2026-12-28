@@ -712,11 +712,7 @@ describe("OverviewPage", () => {
     expect(key).toHaveAttribute("href", "/app/overview?sshKeyId=9");
     overviewQuery = "sshKeyId=9";
     rerender(<OverviewPage />);
-    const search = screen.getByRole("link", { name: "去密钥页搜索" });
-    expect(search).toHaveAttribute("href", "/app/ssh-keys");
-    search.addEventListener("click", (event) => event.preventDefault());
-    await userEvent.setup().click(search);
-    expect(sharedRef.current.setGlobalSearch).toHaveBeenCalledWith("team-key");
+    expect(screen.getByRole("link", { name: "查看这把密钥" })).toHaveAttribute("href", "/app/ssh-keys?keyId=9&returnImpact=9");
     expect(screen.getByRole("link", { name: "east" })).toHaveAttribute("href", "/app/nodes/2");
     expect(screen.getByRole("link", { name: "查看关联任务（2）" })).toHaveAttribute("href", "/app/tasks?taskIds=12,14");
     expect(screen.getByRole("link", { name: "任务 #1" })).toHaveAttribute("href", "/app/tasks?taskIds=1");
@@ -1781,6 +1777,14 @@ describe("health incident actions and cause consumer boundaries", () => {
     expect(within(card).getByRole("link", { name: "查看节点告警" })).toHaveAttribute("href", "/app/nodes/7?tab=alerts");
   });
 
+  it("keeps the incident's exact policy reachable alongside backup confidence", async () => {
+    const { card } = await renderIncident(incident({ resource: { type: "policy", id: 9, name: "daily" }, nextActions: [
+      { code: "view_backup_confidence", href: "/app/backups/overview", label: "" },
+      { code: "view_policies", href: "/app/policies", label: "" },
+    ] }));
+    expect(within(card).getByRole("link", { name: /#9/ })).toHaveAttribute("href", "/app/policies?policyId=9");
+  });
+
   it("chooses the first valid mixed action in original order", async () => {
     const { card } = await renderIncident(incident({ nextActions: [
       { code: "view_node_metrics", href: "/app/tasks", label: "" },
@@ -1792,7 +1796,7 @@ describe("health incident actions and cause consumer boundaries", () => {
   });
 
   it.each(["node", "task", "policy"] as const)("uses only the %s resource's valid ID for fallbacks", async (type) => {
-    const href = type === "node" ? "/app/nodes/8?tab=alerts" : type === "task" ? "/app/logs?task=8" : "/app/policies";
+    const href = type === "node" ? "/app/nodes/8?tab=alerts" : type === "task" ? "/app/logs?task=8" : "/app/policies?policyId=8";
     const valid = await renderIncident(incident({ resource: { type, id: 8, name: "x", nodeId: 99, policyId: 99 } }));
     expect(within(valid.card).getByRole("link")).toHaveAttribute("href", href);
     valid.unmount();

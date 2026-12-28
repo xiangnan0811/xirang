@@ -1654,25 +1654,80 @@ func (h *TaskHandler) Restore(c *gin.Context) {
 	})
 }
 
+// BatchTriggerRevision specifies the confirmed task and optional policy revision.
+type BatchTriggerRevision struct {
+	TaskID                 uint   `json:"task_id" binding:"required"`
+	ExpectedRevision       string `json:"expected_revision" binding:"required"`
+	ExpectedPolicyRevision string `json:"expected_policy_revision,omitempty"`
+}
+
+// BatchTriggerRequest preserves the legacy ID-only request; revisions, when supplied,
+// must describe exactly the same IDs and fence each reservation.
+type BatchTriggerRequest struct {
+	TaskIDs   []uint                 `json:"task_ids" binding:"required,min=1"`
+	Revisions []BatchTriggerRevision `json:"revisions,omitempty"`
+}
+
 // BatchTrigger 批量触发任务执行。
 // @Summary      批量触发任务
-// @Description  批量手动触发多个任务执行
+// @Description  批量手动触发多个任务执行。可选 revisions 为每个 task_id 提供 expected_revision 和关联策略的 expected_policy_revision；每项在运行预留时检查版本。省略 revisions 保留旧行为。
 // @Tags         tasks
 // @Security     Bearer
 // @Accept       json
 // @Produce      json
-// @Param        body  body      object  true  "task_ids 数组"
+// @Param        body  body      BatchTriggerRequest  true  "任务 ID 与可选版本数组"
 // @Success      200   {object}  handlers.Response
 // @Failure      400   {object}  handlers.Response
 // @Failure      401   {object}  handlers.Response
 // @Router       /tasks/batch-trigger [post]
 func (h *TaskHandler) BatchTrigger(c *gin.Context) {
 	var req struct {
-		TaskIDs []uint `json:"task_ids" binding:"required,min=1"`
+		TaskIDs   []uint          `json:"task_ids" binding:"required,min=1"`
+		Revisions json.RawMessage `json:"revisions"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		respondBadRequest(c, "请求参数不合法")
 		return
+	}
+	var revisions map[uint]task.BatchTriggerRevision
+	if len(req.Revisions) != 0 {
+		var items []BatchTriggerRevision
+		if json.Unmarshal(req.Revisions, &items) != nil || len(items) != len(req.TaskIDs) {
+			respondBadRequest(c, "请求参数不合法")
+			return
+		}
+		revisions = make(map[uint]task.BatchTriggerRevision, len(items))
+		for _, item := range items {
+			revision, err := task.ParseTaskRevision(item.ExpectedRevision)
+			if item.TaskID == 0 || err != nil || revision.UnixNano() <= 0 {
+				respondBadRequest(c, "请求参数不合法")
+				return
+			}
+			if item.ExpectedPolicyRevision != "" {
+				policyRevision, err := task.ParseTaskRevision(item.ExpectedPolicyRevision)
+				if err != nil || policyRevision.UnixNano() <= 0 {
+					respondBadRequest(c, "请求参数不合法")
+					return
+				}
+			}
+			if _, exists := revisions[item.TaskID]; exists {
+				respondBadRequest(c, "请求参数不合法")
+				return
+			}
+			revisions[item.TaskID] = task.BatchTriggerRevision{ExpectedRevision: item.ExpectedRevision, ExpectedPolicyRevision: item.ExpectedPolicyRevision}
+		}
+		seen := make(map[uint]struct{}, len(req.TaskIDs))
+		for _, id := range req.TaskIDs {
+			if _, exists := revisions[id]; !exists {
+				respondBadRequest(c, "请求参数不合法")
+				return
+			}
+			if _, exists := seen[id]; exists {
+				respondBadRequest(c, "请求参数不合法")
+				return
+			}
+			seen[id] = struct{}{}
+		}
 	}
 
 	// ownership 校验：operator 仅允许触发自己拥有的节点上的任务
@@ -1730,7 +1785,7 @@ func (h *TaskHandler) BatchTrigger(c *gin.Context) {
 	}
 
 	if len(tasksToTrigger) > 0 {
-		svcResults := h.service().BulkTriggerTasks(c.Request.Context(), tasksToTrigger)
+		svcResults := h.service().BulkTriggerTasks(c.Request.Context(), tasksToTrigger, revisions)
 		for _, r := range svcResults {
 			if r.Error != "" {
 				failureCount++

@@ -431,6 +431,8 @@ function createContext(overrides?: Record<string, unknown>) {
       {
         id: 101,
         name: "每日备份任务",
+        revision: "101",
+        policyRevision: "201",
         policyId: 1,
         policyName: "每日备份",
         nodeId: 1,
@@ -447,6 +449,8 @@ function createContext(overrides?: Record<string, unknown>) {
       {
         id: 102,
         name: "手动同步",
+        revision: "102",
+        policyRevision: "202",
         policyId: 2,
         policyName: "每小时备份",
         nodeId: 2,
@@ -873,7 +877,7 @@ describe("TasksPage", () => {
         { ...tasks[2], name: "Asspp" },
       ] });
       const user = userEvent.setup();
-      render(<MemoryRouter initialEntries={["/app/tasks?task=751"]}><TasksPage /></MemoryRouter>);
+      render(<MemoryRouter initialEntries={["/app/tasks?taskIds=751"]}><TasksPage /></MemoryRouter>);
       expect(await within(card("RSSHub")).findByRole("button", { name: /^关联现有备份目录/ })).toBeEnabled();
       expect(screen.getAllByRole("article")).toHaveLength(1);
       expect(getDatabaseRepairMock).not.toHaveBeenCalled();
@@ -885,19 +889,22 @@ describe("TasksPage", () => {
       expect(card("RSSHub")).toBeVisible();
     });
 
-    it("reruns the administrator inventory before clearing a corrected repository mismatch", async () => {
-      let checked = false;
-      const report = () => HttpResponse.json({ code: 200, message: "ok", data: rawBackupGaReadiness({ issues: checked ? [] : issues }) });
+    it("reads updated storage evidence without starting reconciliation", async () => {
+      let corrected = false;
+      const reconcile = vi.fn();
+      const report = () => HttpResponse.json({ code: 200, message: "ok", data: rawBackupGaReadiness({ issues: corrected ? [] : issues }) });
       server.use(
         http.get("/api/v1/settings/backup-assets/ga/readiness", report),
-        http.post("/api/v1/settings/backup-assets/ga/inventory", () => { checked = true; return report(); }),
+        http.post("/api/v1/settings/backup-assets/ga/inventory", () => { reconcile(); return report(); }),
       );
       createContext({ tasks: issueTasks() });
       const user = userEvent.setup();
       render(<MemoryRouter><TasksPage /></MemoryRouter>);
-      await user.click(await screen.findByRole("button", { name: i18n.t("tasks.storageReview.recheck") }));
-      expect(await screen.findByText(i18n.t("backupAssets.service.outcome.recheck.done"))).toBeVisible();
-      expect(within(card("仓库不符任务")).queryByTestId("task-backup-files-impact")).not.toBeInTheDocument();
+      await within(card("仓库不符任务")).findByTestId("task-backup-files-impact");
+      corrected = true;
+      await user.click(screen.getByRole("button", { name: i18n.t("tasks.storageReview.recheck") }));
+      await waitFor(() => expect(within(card("仓库不符任务")).queryByTestId("task-backup-files-impact")).not.toBeInTheDocument());
+      expect(reconcile).not.toHaveBeenCalled();
     });
 
     it("limits the list to the tasks a problem names until the user leaves that scope", async () => {
@@ -1309,6 +1316,17 @@ describe("TasksPage", () => {
     expect(retryTaskMock).not.toHaveBeenCalled();
   });
 
+  it.each(["admin", "operator", "viewer"] as const)("keeps remediation scoped to the failed task for %s", (role) => {
+    createContext({ policies: [{ id: 1, appCredentialId: 5 }] });
+    authRef.current = { ...authRef.current, role };
+    render(<MemoryRouter initialEntries={["/app/tasks?taskIds=101"]}><TasksPage /></MemoryRouter>);
+    const task = within(screen.getByRole("article", { name: "每日备份任务" }));
+    expect(task.getByRole("link", { name: "排查此节点的连接" })).toHaveAttribute("href", "/app/nodes?nodeId=1&returnTask=101");
+    expect(task.getByRole("link", { name: i18n.t("tasks.viewPolicy") })).toHaveAttribute("href", "/app/policies?policyId=1&returnTask=101");
+    const credential = task.queryByRole("link", { name: "应用凭据 #5" });
+    if (role === "admin") expect(credential).toHaveAttribute("href", "/app/credentials?credentialId=5&returnTask=101");
+    else expect(credential).toBeNull();
+  });
   it("offers account security when a protected trigger needs two-factor enrollment", async () => {
     authRef.current.totpEnabled = false;
     const triggerTaskMock = vi.fn().mockRejectedValue(new StepUpPrerequisiteError());
@@ -1330,7 +1348,7 @@ describe("TasksPage", () => {
     expect(message).toBe(i18n.t("tasks.triggerProtectedTotpRequired", { id: 102 }));
     expect(options.action.label).toBe(i18n.t("settings.tabs.account"));
     options.action.onClick();
-    expect(navigateMock).toHaveBeenCalledWith("/app/settings?tab=account", { state: { securityReturnTo: "/app/tasks?task=102" } });
+    expect(navigateMock).toHaveBeenCalledWith("/app/settings?tab=account", { state: { securityReturnTo: "/app/tasks?taskIds=102" } });
     expect(toast.success).not.toHaveBeenCalled();
   });
 
@@ -1385,16 +1403,19 @@ describe("TasksPage", () => {
       reason: "批量触发 2 个任务",
       requestedTtlSeconds: 600,
     }, "step-up-marker");
-    expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [102, 101], "step-up-marker");
+    expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [102, 101], "step-up-marker", [
+      { taskId: 102, expectedRevision: "102", expectedPolicyRevision: "202" },
+      { taskId: 101, expectedRevision: "101", expectedPolicyRevision: "201" },
+    ]);
     expect(apiClientMock.requestTaskBatchTriggerCredentialGrant.mock.invocationCallOrder[0]).toBeLessThan(batchTriggerMock.mock.invocationCallOrder[0]);
   });
 
-  it.each(["paused", "edited"])("rejects the entire batch if a task was %s remotely during the grant", async (change) => {
+  it.each(["paused", "edited", "policy edited"])("rejects the entire batch if a task was %s remotely during the grant", async (change) => {
     const user = userEvent.setup();
     const tasks = [taskFixture({ id: 301, name: "甲", revision: "101" }), taskFixture({ id: 302, name: "乙", revision: "102" })];
     createContext({ tasks });
     apiClientMock.getTasks.mockResolvedValueOnce(tasks).mockResolvedValueOnce([
-      tasks[0], { ...tasks[1], ...(change === "edited" ? { revision: "103" } : { enabled: false }) },
+      tasks[0], { ...tasks[1], ...(change === "edited" ? { revision: "103" } : change === "policy edited" ? { policyRevision: "201" } : { enabled: false }) },
     ]);
     render(<MemoryRouter><TasksPage /></MemoryRouter>);
     for (const name of ["甲", "乙"]) await user.click(screen.getByRole("checkbox", { name: `选择任务 ${name}` }));
@@ -1406,9 +1427,35 @@ describe("TasksPage", () => {
     expect(toast.error).toHaveBeenCalledWith(expect.stringContaining(i18n.t("tasks.actionChanged")));
   });
 
+  it("rejects a policy edit found before requesting the batch grant", async () => {
+    const user = userEvent.setup();
+    const tasks = [taskFixture({ id: 301, name: "甲", revision: "101", policyRevision: "200" })];
+    createContext({ tasks });
+    apiClientMock.getTasks.mockResolvedValueOnce([{ ...tasks[0], policyRevision: "201" }]);
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await user.click(screen.getByRole("checkbox", { name: "选择任务 甲" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (1)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 1 个任务" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining(i18n.t("tasks.actionChanged"))));
+    expect(apiClientMock.requestTaskBatchTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(batchTriggerMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["revision", "policyRevision"])("does not grant a batch without the confirmed %s", async (missing) => {
+    const user = userEvent.setup();
+    createContext({ tasks: [taskFixture({ id: 301, name: "甲", [missing]: undefined })] });
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await user.click(screen.getByRole("checkbox", { name: "选择任务 甲" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (1)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 1 个任务" }));
+    expect(apiClientMock.requestTaskBatchTriggerCredentialGrant).not.toHaveBeenCalled();
+    expect(batchTriggerMock).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(i18n.t("tasks.actionChanged"));
+  });
+
   it("freezes batch membership through step-up and refuses a task paused before admission", async () => {
     const user = userEvent.setup();
-    const tasks = [{ id: 102, name: "手动同步", policyName: "手动同步", nodeId: 2, nodeName: "node-dr-2", status: "success", enabled: true, progress: 100, speedMbps: 0, startedAt: "—" }];
+    const tasks = [{ id: 102, name: "手动同步", revision: "102", policyName: "手动同步", nodeId: 2, nodeName: "node-dr-2", status: "success", enabled: true, progress: 100, speedMbps: 0, startedAt: "—" }];
     createContext({ tasks });
     const proof = createDeferred<void>();
     withStepUpMock.mockImplementationOnce(async (fn: (proof: string) => Promise<unknown>) => {
@@ -1865,23 +1912,28 @@ describe("TasksPage", () => {
     expect(screen.queryByRole("button", { name: "选择恢复点" })).not.toBeInTheDocument();
   });
 
-  it("策略链接不受已保存筛选影响，并可返回全部任务", async () => {
+  it.each(["policyId=1", "taskIds=101"])("%s 不显示已忽略的筛选，显示全部时清除旧条件", async (query) => {
     window.localStorage.setItem("xirang.tasks.status", "success");
+    window.localStorage.setItem("xirang.tasks.node", "2");
+    window.localStorage.setItem("xirang.tasks.keyword", "手动同步");
     createContext();
     const user = userEvent.setup();
     render(
-      <MemoryRouter initialEntries={["/app/tasks?policyId=1"]}>
+      <MemoryRouter initialEntries={["/app/tasks?" + query]}>
         <TasksPage />
       </MemoryRouter>
     );
 
     // 任务 101 属于策略 1 且已失败，保存的“成功”筛选原本会把它隐藏。
+    expect(screen.getByLabelText(i18n.t("tasks.statusFilterAriaLabel"))).toHaveValue("all");
+    expect(screen.getByLabelText(i18n.t("tasks.nodeFilterAriaLabel"))).toHaveValue("all");
+    expect(screen.getByLabelText(i18n.t("tasks.searchAriaLabel"))).toHaveValue("");
     expect(screen.getByRole("article", { name: "每日备份任务" })).toBeInTheDocument();
     expect(screen.queryByRole("article", { name: "手动同步" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "显示全部任务" }));
     expect(await screen.findByRole("article", { name: "手动同步" })).toBeInTheDocument();
-    expect(screen.queryByRole("article", { name: "每日备份任务" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("article", { name: "每日备份任务" })).toBeInTheDocument();
   });
 
   it("忽略无效的策略链接参数", () => {
@@ -1925,6 +1977,8 @@ describe("TasksPage", () => {
     return {
       id: 1,
       name: "任务",
+      revision: "100",
+      policyRevision: "200",
       policyId: 1,
       policyName: "策略",
       nodeId: 1,
@@ -2008,12 +2062,15 @@ describe("TasksPage", () => {
     await user.click(screen.getByRole("button", { name: "批量操作 (2)" }));
     await user.click(await screen.findByRole("menuitem", { name: "触发 2 个任务" }));
     expect(withStepUpMock).toHaveBeenCalledTimes(1);
-    expect(apiClientMock.requestTaskBatchTriggerCredentialGrant).toHaveBeenCalledWith("test-token", {
+    await waitFor(() => expect(apiClientMock.requestTaskBatchTriggerCredentialGrant).toHaveBeenCalledWith("test-token", {
       taskIds: [102, 101],
       reason: "批量触发 2 个任务",
       requestedTtlSeconds: 600,
-    }, "step-up-marker");
-    expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [102, 101], "step-up-marker");
+    }, "step-up-marker"));
+    await waitFor(() => expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [102, 101], "step-up-marker", [
+      { taskId: 102, expectedRevision: "102", expectedPolicyRevision: "202" },
+      { taskId: 101, expectedRevision: "101", expectedPolicyRevision: "201" },
+    ]));
   });
 
   it("keeps selection after an unconfirmed delete and permits a successful retry", async () => {
@@ -2711,7 +2768,10 @@ describe("TasksPage", () => {
     await user.click(await screen.findByRole("menuitem", { name: "触发 2 个任务" }));
 
     await waitFor(() => expect(batchTriggerMock).toHaveBeenCalledTimes(1));
-    expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [302, 303], "step-up-marker");
+    expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [302, 303], "step-up-marker", [
+      { taskId: 302, expectedRevision: "100", expectedPolicyRevision: "200" },
+      { taskId: 303, expectedRevision: "100", expectedPolicyRevision: "200" },
+    ]);
 
     // Check 301 while [302, 303] batch is in flight
     await user.click(screen.getByRole("checkbox", { name: "选择任务 任务甲" }));
@@ -2770,7 +2830,9 @@ describe("TasksPage", () => {
       description: expect.stringContaining(i18n.t("databaseRepair.batchSkipped", { names: "旧数据库 (#402)" })),
       confirmText: "触发 1 个任务",
     }));
-    await waitFor(() => expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [401], "step-up-marker"));
+    await waitFor(() => expect(batchTriggerMock).toHaveBeenCalledWith("test-token", [401], "step-up-marker", [
+      { taskId: 401, expectedRevision: "100", expectedPolicyRevision: "200" },
+    ]));
     expect(screen.getByRole("checkbox", { name: "选择任务 旧数据库" })).toBeChecked();
   });
 
@@ -3006,6 +3068,40 @@ describe("TasksPage", () => {
     expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "等待前置" })).toBeDisabled();
     expect(retryTask).not.toHaveBeenCalled();
+  });
+
+  it("retains single and batch receipts across later submissions until dismissed", async () => {
+    const triggerTask = vi.fn().mockResolvedValueOnce(41).mockResolvedValueOnce(43);
+    createContext({ triggerTask, tasks: [
+      taskFixture({ id: 301, name: "单次任务", status: "success" }),
+      taskFixture({ id: 302, name: "批量任务", status: "success" }),
+    ] });
+    batchTriggerMock.mockResolvedValueOnce({
+      total: 1, failed: 0, unconfirmed: 0, succeededTaskIds: [302], results: [{ taskId: 302, runId: 42 }],
+    }).mockRejectedValueOnce(new TypeError("offline"));
+    const user = userEvent.setup();
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    const runSingle = async () => {
+      await user.click(within(screen.getByRole("article", { name: "单次任务" })).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
+    };
+    await runSingle();
+    expect(await screen.findByText(i18n.t("tasks.runReceipts.runNumber", { id: 41 }))).toBeVisible();
+    await user.click(screen.getByRole("checkbox", { name: "选择任务 批量任务" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (1)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 1 个任务" }));
+    expect(await screen.findByText(i18n.t("tasks.runReceipts.runNumber", { id: 42 }))).toBeVisible();
+    await user.click(screen.getByRole("checkbox", { name: "选择任务 批量任务" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (1)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 1 个任务" }));
+    expect(await screen.findByText(i18n.t("tasks.runReceipts.unknownGuidance"))).toBeVisible();
+    await runSingle();
+    expect(await screen.findByText(i18n.t("tasks.runReceipts.runNumber", { id: 43 }))).toBeVisible();
+    expect(screen.getByText(i18n.t("tasks.runReceipts.runNumber", { id: 41 }))).toBeVisible();
+    expect(screen.getByText(i18n.t("tasks.runReceipts.runNumber", { id: 42 }))).toBeVisible();
+    await user.click(screen.getByRole("button", { name: i18n.t("tasks.runReceipts.dismiss") }));
+    expect(screen.queryByRole("region", { name: i18n.t("tasks.runReceipts.title") })).not.toBeInTheDocument();
+    expect(triggerTask).toHaveBeenCalledTimes(2);
+    expect(batchTriggerMock).toHaveBeenCalledTimes(2);
   });
 
   it("reads history and retains selection after a disconnected batch without replay", async () => {

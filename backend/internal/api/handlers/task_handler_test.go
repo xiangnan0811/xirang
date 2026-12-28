@@ -630,6 +630,30 @@ func TestTaskListDefaultsToLatestCreatedTasksFirst(t *testing.T) {
 	}
 }
 
+func TestBatchTriggerRejectsIncompleteRevisionSets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := NewTaskHandler(openTaskHandlerTestDB(t), &mockTaskRunner{})
+	r := gin.New()
+	r.POST("/tasks/batch-trigger", handler.BatchTrigger)
+	for _, body := range []string{
+		`{"task_ids":[1],"revisions":null}`,
+		`{"task_ids":[1],"revisions":[]}`,
+		`{"task_ids":[1],"revisions":[{"task_id":1}]}`,
+		`{"task_ids":[1],"revisions":[{"task_id":1,"expected_revision":"0"}]}`,
+		`{"task_ids":[1],"revisions":[{"task_id":1,"expected_revision":"1","expected_policy_revision":"invalid"}]}`,
+		`{"task_ids":[1],"revisions":[{"task_id":2,"expected_revision":"1"}]}`,
+		`{"task_ids":[1,1],"revisions":[{"task_id":1,"expected_revision":"1"},{"task_id":1,"expected_revision":"1"}]}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/tasks/batch-trigger", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		r.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("body=%s status=%d response=%s", body, resp.Code, resp.Body.String())
+		}
+	}
+}
+
 func TestBatchTriggerNoOpWritesCredentialAuditTelemetry(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := openTaskHandlerTestDB(t)

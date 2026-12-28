@@ -3,7 +3,6 @@ import { Link, useSearchParams } from "react-router-dom";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DataSurface, DataSurfaceHeader } from "@/components/ui/data-surface";
-import { useSharedContext } from "@/context/shared-context.hooks";
 import { BACKUP_ASSETS_STATUS_HREF, backupAssetsTasksHref, indexBackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
 import { useBackupAssetsStatus } from "@/features/backup-assets/use-backup-assets-status";
 import type { BackupGaReadiness } from "@/lib/api/backup-ga-api";
@@ -20,21 +19,15 @@ function TaskScope({ ids }: { ids: number[] }) {
 
 function ResourceImpact({ impact, focused }: { impact: HealthImpact; focused: boolean }) {
   const { t } = useTranslation();
-  const { setGlobalSearch } = useSharedContext();
   const ids = impact.nodes.flatMap((node) => node.taskIds);
   return (
     <article className="space-y-2 px-4 py-3 text-xs">
       <div className="flex flex-wrap items-center gap-2">
-        <Badge tone="warning">{t(`overview.impact.${impact.code}`)}</Badge>
+        <Badge dot={false} tone="warning">{t(`overview.impact.${impact.code}`)}</Badge>
         {impact.code !== "connection_failed" && (
           !focused ? <Link className={`${linkStyle} break-all`} to={`/app/overview?sshKeyId=${impact.keyId}`}>SSH #{impact.keyId} · {impact.keyName}</Link> : <>
           <strong className="break-all">SSH #{impact.keyId} · {impact.keyName}</strong>
-          <Link to="/app/ssh-keys" className={linkStyle} onClick={(event) => {
-            if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-              setGlobalSearch(impact.keyName);
-            }
-          }}>{t("overview.impact.searchKey")}</Link>
-          <span className="text-muted-foreground">{t("overview.impact.savedFilters")}</span>
+          <Link to={`/app/ssh-keys?keyId=${impact.keyId}&returnImpact=${impact.keyId}`} className={linkStyle}>{t("overview.impact.searchKey")}</Link>
           </>
         )}
         <span>{t("overview.impact.nodes", { count: impact.nodes.length })}</span>
@@ -116,7 +109,7 @@ export function OverviewImpacts({ adminToken, timeline, loading, onRefresh }: Ov
             {Array.from(scopes, ([key, { ids, codes }]) => (
               <div key={key} className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  {codes.map((code) => <Badge key={code} tone={code === "unlinked" ? "neutral" : "warning"}>{t(`backupAssets.service.issue.${code}.title`)}</Badge>)}
+                  {codes.map((code) => <Badge key={code} dot={false} tone={code === "unlinked" ? "neutral" : "warning"}>{t(`backupAssets.service.issue.${code}.title`)}</Badge>)}
                   <TaskScope ids={ids} />
                 </div>
                 <p className="leading-relaxed text-muted-foreground">{t(codes.includes("repository_mismatch") ? "overview.impact.mismatch" : codes.length === 1 && codes[0] === "unlinked" ? "overview.impact.browse" : "overview.impact.risk")}</p>
