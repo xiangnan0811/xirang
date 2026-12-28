@@ -12,6 +12,8 @@ const mockConsoleData = {
   globalSearch: "",
   setGlobalSearch: vi.fn(),
   refresh: vi.fn(),
+  retryReads: vi.fn(),
+  readErrors: {} as { failedAlerts?: string },
   loading: false,
   nodes: [],
   overview: {
@@ -87,6 +89,17 @@ function renderShell() {
 }
 
 describe("AppShell", () => {
+  it("offers a scoped read retry alongside usable page content", async () => {
+    mockConsoleData.readErrors = { failedAlerts: "readDenied" };
+    renderShell();
+    expect(screen.getByRole("status")).toHaveTextContent("无权读取告警数据");
+    expect(screen.getByText("概览内容")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "重试失败的读取" }));
+    expect(mockConsoleData.retryReads).toHaveBeenCalledOnce();
+    expect(mockConsoleData.refresh).not.toHaveBeenCalled();
+    mockConsoleData.readErrors = {};
+  });
+
   it("存在 warning 时保持头部和侧边栏高度稳定", () => {
     mockConsoleData.warning = "节点同步接口超时";
 

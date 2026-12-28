@@ -150,7 +150,7 @@ describe("AuditPage", () => {
       expect(getAuditLogsMock).toHaveBeenCalledTimes(1);
     });
 
-    const region = screen.getByRole("region", { name: i18n.t("audit.title") });
+    const region = await screen.findByRole("region", { name: i18n.t("audit.title") });
     region.focus();
     expect(region).toHaveFocus();
   });
@@ -266,6 +266,33 @@ describe("AuditPage", () => {
     ));
     expect(screen.getByRole("combobox", { name: "按请求方法过滤" })).toHaveValue("POST");
     expect(screen.getByRole("textbox", { name: "按路径关键字过滤" })).toHaveValue(path);
+  });
+
+  it("freezes the time window for paging, retry and export until explicit refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const user = userEvent.setup();
+      const first = "2026-12-01T10:00:00.000Z";
+      const later = "2026-12-01T10:05:00.000Z";
+      vi.setSystemTime(new Date(first));
+      getAuditLogsMock.mockResolvedValueOnce({ items: [createAuditLogRecord(1, "GET")], total: 60, page: 1, pageSize: 30 })
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValue({ items: [createAuditLogRecord(31, "GET")], total: 60, page: 2, pageSize: 30 });
+      exportAuditLogsCSVMock.mockRejectedValueOnce(new Error("offline"));
+      render(<AuditPage />);
+      await screen.findByText("第 1 页 · 共 60 条");
+      vi.setSystemTime(new Date(later));
+      await user.click(screen.getByRole("button", { name: "下一页" }));
+      await user.click(await screen.findByRole("button", { name: "重试" }));
+      await screen.findByText("第 2 页 · 共 60 条");
+      expect(getAuditLogsMock.mock.calls.map(([, filters]) => filters.to)).toEqual([first, first, first]);
+      await user.click(screen.getByRole("button", { name: "导出 CSV" }));
+      expect(exportAuditLogsCSVMock).toHaveBeenCalledWith("test-token", expect.objectContaining({ to: first }));
+      await user.click(screen.getByRole("button", { name: "刷新" }));
+      expect(getAuditLogsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ to: later }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("支持分页操作", async () => {
@@ -384,7 +411,7 @@ describe("AuditPage", () => {
     });
   });
 
-  it("导出 CSV 遇到通用异常时透出错误信息", async () => {
+  it("导出 CSV 遇到通用异常时显示安全错误", async () => {
     const user = userEvent.setup();
     exportAuditLogsCSVMock.mockRejectedValue(new Error("导出失败：网络异常"));
 
@@ -396,7 +423,7 @@ describe("AuditPage", () => {
     await user.click(screen.getByRole("button", { name: "导出 CSV" }));
 
     await waitFor(() => {
-      expect(toastErrorMock).toHaveBeenCalledWith("导出失败：网络异常");
+      expect(toastErrorMock).toHaveBeenCalledWith("无法导出审计日志，请重试。");
     });
   });
 
@@ -432,7 +459,7 @@ describe("AuditPage", () => {
     await act(async () => {
       resolveOld(auditResult(1));
     });
-    expect(within(screen.getByRole("table")).queryByText("user-1")).not.toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "刷新" })).toBeDisabled();
 
     await act(async () => {
@@ -555,6 +582,40 @@ describe("AuditPage", () => {
     expect(toastSuccessMock).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "导出 CSV" })).toBeEnabled();
     expect(screen.getAllByText("user-8").length).toBeGreaterThan(0);
+  });
+
+  it("keeps filters and the failed page for retry without showing stale or empty results", async () => {
+    const user = userEvent.setup();
+    getAuditLogsMock.mockResolvedValueOnce({ ...auditResult(1), total: 60 });
+    getAuditLogsMock.mockRejectedValueOnce(new Error("private server detail"));
+    getAuditLogsMock.mockResolvedValueOnce({ ...auditResult(31), total: 60, page: 2 });
+    render(<AuditPage />);
+    await screen.findByText("第 1 页 · 共 60 条");
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法加载审计日志，请重试。");
+    expect(screen.queryByText(/private server detail/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByText("当前筛选条件下没有审计记录。")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("第 2 页 · 共 60 条")).toBeInTheDocument();
+    expect(getAuditLogsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ page: 2 }));
+  });
+
+  it("does not download an export after filters change", async () => {
+    let resolveExport!: (value: Blob) => void;
+    exportAuditLogsCSVMock.mockImplementationOnce(() => new Promise((resolve) => { resolveExport = resolve; }));
+    const originalCreate = URL.createObjectURL;
+    const createObjectURL = vi.fn(() => "blob:stale");
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: createObjectURL });
+    const user = userEvent.setup();
+    render(<AuditPage />);
+    await screen.findByRole("table");
+    await user.click(screen.getByRole("button", { name: "导出 CSV" }));
+    await user.selectOptions(screen.getByRole("combobox"), "POST");
+    await act(async () => { resolveExport(new Blob(["old"])); });
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: originalCreate });
   });
 
   it("blocks another export while one is still running", async () => {

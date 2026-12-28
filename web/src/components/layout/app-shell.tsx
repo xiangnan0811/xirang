@@ -309,6 +309,17 @@ function AppShellInner() {
                 <span className="ml-2">{t("appShell.demoBannerDesc")}</span>
               </div>
             ) : null}
+            {consoleData.readErrors?.failedAlerts || consoleData.readErrors?.failedOverview ? (
+              <div role="status" className="mb-4 space-y-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-foreground">
+                {(["failedAlerts", "failedOverview"] as const).map(key => {
+                  const reason = consoleData.readErrors[key];
+                  return reason && <p key={key}>{t(`console.${reason}`, { source: t(`console.${key}`) })}</p>;
+                })}
+                <Button size="sm" variant="outline" disabled={consoleData.retryingReads} onClick={consoleData.retryReads}>
+                  {consoleData.retryingReads ? t("common.loading") : t("console.retryReads")}
+                </Button>
+              </div>
+            ) : null}
             {consoleData.warning ? (
               <div
                 role="status"

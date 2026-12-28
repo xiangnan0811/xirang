@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
+import { useAuditResults } from "./hooks/use-audit-results";
+import { useReadScope } from "@/hooks/use-read-scope";
 import { useTranslation } from "react-i18next";
 import { Navigate } from "react-router-dom";
 import { Download, Eye, RefreshCw, Search } from "lucide-react";
 import { AccessDeniedRedirect } from "@/components/access-denied-navigation";
 import { useAuth } from "@/context/auth-context.hooks";
-import { ApiError, apiClient } from "@/lib/api/client";
-import { resolveTimeRange, type TimeRange } from "@/lib/time-range";
-import { getErrorMessage } from "@/lib/utils";
+import { apiClient } from "@/lib/api/client";
+import { type TimeRange } from "@/lib/time-range";
 import type { CredentialAuditEventRecord, CredentialAuditMetadataValue, CredentialAuditOutcome } from "@/types/domain";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,9 +24,10 @@ import {
 } from "@/components/ui/dialog";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
+import { LoadingState } from "@/components/ui/loading-state";
 import { Pagination } from "@/components/ui/pagination";
 import { Select } from "@/components/ui/select";
-import { toast } from "@/components/ui/toast-sonner";
+
 
 const pageSize = 30;
 
@@ -91,24 +93,20 @@ function positiveFilter(value: string): number | undefined {
 
 export function CredentialAuditPage() {
   const { token, role, authTransitioning } = useAuth();
-  if (authTransitioning) return null;
+  const scope = useReadScope(token);
+  if (authTransitioning || scope.transitioning) return null;
   if (role !== "admin") {
     if (token && (role === "operator" || role === "viewer")) return <AccessDeniedRedirect sourcePath="/app/credential-audit" />;
     return <Navigate to="/app/overview" replace />;
   }
   // Restricted requests start only after the guard admits an admin identity.
-  return <CredentialAuditPageContent key={token ?? ""} />;
+  return <CredentialAuditPageContent key={scope.key} />;
 }
 
 function CredentialAuditPageContent() {
   const { t } = useTranslation();
-  const { token, role: authRole } = useAuth();
-  const [rows, setRows] = useState<CredentialAuditEventRecord[]>([]);
-  const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(false);
-  const [exporting, setExporting] = useState(false);
-  const [selected, setSelected] = useState<CredentialAuditEventRecord | null>(null);
+  const { token } = useAuth();
+
   const [username, setUsername] = useState("");
   const [role, setRole] = useState("all");
   const [userId, setUserId] = useState("");
@@ -123,7 +121,35 @@ function CredentialAuditPageContent() {
   const [taskRunId, setTaskRunId] = useState("");
   const [policyId, setPolicyId] = useState("");
   const [timeRange, setTimeRange] = useState<TimeRange>("24h");
-  const autoLoadKeyRef = useRef("");
+  const filterKey = JSON.stringify([timeRange, username, role, userId, action, purpose, credentialKind, credentialSource, outcome, nodeId, sshKeyId, taskId, taskRunId, policyId]);
+  const buildFilters = (nextPage: number, exportMode = false) => {
+
+    return {
+      username: username.trim() || undefined,
+      role: role === "all" ? undefined : role,
+      userId: positiveFilter(userId),
+      action: action === "all" ? undefined : action,
+      purpose: purpose.trim() || undefined,
+      credentialKind: credentialKind === "all" ? undefined : credentialKind,
+      credentialSource: credentialSource.trim() || undefined,
+      outcome: outcome === "all" ? undefined : outcome,
+      nodeId: positiveFilter(nodeId),
+      sshKeyId: positiveFilter(sshKeyId),
+      taskId: positiveFilter(taskId),
+      taskRunId: positiveFilter(taskRunId),
+      policyId: positiveFilter(policyId),
+
+      page: exportMode ? undefined : nextPage,
+      pageSize: exportMode ? 5000 : pageSize,
+      sortBy: "created_at" as const,
+      sortOrder: "desc" as const,
+    };
+  };
+  const { rows, total, page, loading, ready, load, loadError, exportError, exporting, exportCSV, selected, setSelected } = useAuditResults<CredentialAuditEventRecord>({
+    domain: "credentialAudit", token, filterKey, timeRange,
+    read: (session, next, bounds) => apiClient.getCredentialAuditEvents(session, { ...buildFilters(next), ...bounds }),
+    download: (session, bounds) => apiClient.exportCredentialAuditEventsCSV(session, { ...buildFilters(1, true), ...bounds }),
+  });
 
   const stats = useMemo(() => {
     let success = 0;
@@ -141,112 +167,7 @@ function CredentialAuditPageContent() {
     return { success, blocked, failure };
   }, [rows]);
 
-  const buildFilters = (nextPage: number, exportMode = false) => {
-    const { from, to } = resolveTimeRange(timeRange);
-    return {
-      username: username.trim() || undefined,
-      role: role === "all" ? undefined : role,
-      userId: positiveFilter(userId),
-      action: action === "all" ? undefined : action,
-      purpose: purpose.trim() || undefined,
-      credentialKind: credentialKind === "all" ? undefined : credentialKind,
-      credentialSource: credentialSource.trim() || undefined,
-      outcome: outcome === "all" ? undefined : outcome,
-      nodeId: positiveFilter(nodeId),
-      sshKeyId: positiveFilter(sshKeyId),
-      taskId: positiveFilter(taskId),
-      taskRunId: positiveFilter(taskRunId),
-      policyId: positiveFilter(policyId),
-      from,
-      to,
-      page: exportMode ? undefined : nextPage,
-      pageSize: exportMode ? 5000 : pageSize,
-      sortBy: "created_at" as const,
-      sortOrder: "desc" as const,
-    };
-  };
 
-  const load = async (nextPage: number) => {
-    if (!token) {
-      toast.error(t("credentialAudit.errorNotLoggedIn"));
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const result = await apiClient.getCredentialAuditEvents(token, buildFilters(nextPage));
-      setRows(result.items);
-      setTotal(result.total);
-      setPage(result.page);
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 403) {
-        toast.error(t("credentialAudit.errorForbidden"));
-      } else {
-        toast.error(getErrorMessage(error));
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const exportCSV = async () => {
-    if (!token) {
-      toast.error(t("credentialAudit.errorExportNotLoggedIn"));
-      return;
-    }
-
-    setExporting(true);
-    try {
-      const blob = await apiClient.exportCredentialAuditEventsCSV(token, buildFilters(page, true));
-      const link = document.createElement("a");
-      const url = URL.createObjectURL(blob);
-      link.href = url;
-      link.download = `credential-audit-events-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.csv`;
-      link.click();
-      URL.revokeObjectURL(url);
-      toast.success(t("credentialAudit.exportSuccess"));
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 403) {
-        toast.error(t("credentialAudit.errorExportForbidden"));
-      } else {
-        toast.error(getErrorMessage(error));
-      }
-    } finally {
-      setExporting(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!token || authRole !== "admin") {
-      autoLoadKeyRef.current = "";
-      return;
-    }
-
-    const loadKey = [
-      token,
-      authRole,
-      timeRange,
-      username.trim(),
-      role,
-      userId.trim(),
-      action,
-      purpose.trim(),
-      credentialKind,
-      credentialSource.trim(),
-      outcome,
-      nodeId.trim(),
-      sshKeyId.trim(),
-      taskId.trim(),
-      taskRunId.trim(),
-      policyId.trim(),
-    ].join(":");
-    if (autoLoadKeyRef.current === loadKey) {
-      return;
-    }
-    autoLoadKeyRef.current = loadKey;
-    void load(1);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- load is intentionally excluded to prevent loop
-  }, [action, authRole, credentialKind, credentialSource, nodeId, outcome, policyId, purpose, role, sshKeyId, taskId, taskRunId, timeRange, token, userId, username]);
 
   return (
     <div className="animate-fade-in space-y-5">
@@ -258,24 +179,36 @@ function CredentialAuditPageContent() {
               <p className="mt-1 text-sm text-muted-foreground">{t("credentialAudit.pageDescription")}</p>
             </div>
             <div className="flex items-center gap-2">
-              <Button size="sm" variant="outline" onClick={() => void load(page)} disabled={loading}>
+              <Button size="sm" variant="outline" onClick={() => void load(page, true)} disabled={loading}>
                 <RefreshCw className="mr-1 size-3.5" aria-hidden />
                 {t("common.refresh")}
               </Button>
-              <Button size="sm" variant="outline" onClick={() => void exportCSV()} disabled={exporting || loading}>
+              <Button size="sm" variant="outline" onClick={() => void exportCSV()} disabled={exporting || !ready}>
                 <Download className="mr-1 size-3.5" aria-hidden />
                 {exporting ? t("credentialAudit.exporting") : t("credentialAudit.exportCSV")}
               </Button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          {ready ? <div className="flex flex-wrap items-center gap-2">
             <Badge tone="success">{t("credentialAudit.statsSuccess", { count: stats.success })}</Badge>
             <Badge tone="warning">{t("credentialAudit.statsBlocked", { count: stats.blocked })}</Badge>
             <Badge tone="destructive">{t("credentialAudit.statsFailure", { count: stats.failure })}</Badge>
             <Badge tone="neutral">{t("credentialAudit.total", { count: total })}</Badge>
-          </div>
+          </div> : null}
 
+          {exportError ? (
+            <div role="alert" className="space-y-2 text-sm text-destructive">
+              <p>{exportError}</p>
+              {ready ? <Button size="sm" variant="outline" onClick={() => void exportCSV()}>{t("common.retry")}</Button> : null}
+            </div>
+          ) : null}
+          {loadError ? (
+            <div role="alert" className="space-y-2 text-sm text-destructive">
+              <p>{loadError}</p>
+              <Button size="sm" variant="outline" onClick={() => void load(page)}>{t("common.retry")}</Button>
+            </div>
+          ) : null}
           <div className="filter-panel sticky-filter grid gap-2 md:grid-cols-2 xl:grid-cols-4">
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
@@ -371,7 +304,7 @@ function CredentialAuditPageContent() {
               value={policyId}
               onChange={(event) => setPolicyId(event.target.value)}
             />
-            <Button onClick={() => void load(1)} disabled={loading}>{t("credentialAudit.query")}</Button>
+            <Button onClick={() => void load(1, true)} disabled={loading}>{t("credentialAudit.query")}</Button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -395,6 +328,9 @@ function CredentialAuditPageContent() {
             ))}
           </div>
 
+
+          {loading ? <LoadingState title={t("common.loading")} rows={3} /> : null}
+          {ready ? <>
           <div className="grid gap-3 sm:grid-cols-2 md:hidden lg:grid-cols-3">
             {rows.map((row) => (
               <div key={row.id} className="rounded-lg border border-border p-3 transition-colors hover:bg-accent">
@@ -466,10 +402,11 @@ function CredentialAuditPageContent() {
           </div>
 
           <Pagination page={page} pageSize={pageSize} total={total} loading={loading} onPageChange={(p) => void load(p)} />
+          </> : null}
         </CardContent>
       </Card>
 
-      <Dialog open={Boolean(selected)} onOpenChange={(open) => !open && setSelected(null)}>
+      <Dialog open={ready && Boolean(selected)} onOpenChange={(open) => !open && setSelected(null)}>
         <DialogContent size="lg">
           <DialogHeader>
             <DialogTitle>{t("credentialAudit.detailTitle")}</DialogTitle>

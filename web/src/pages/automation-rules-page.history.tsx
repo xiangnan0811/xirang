@@ -5,6 +5,7 @@ import { Copy } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { LoadingState } from "@/components/ui/loading-state";
 import { Pagination } from "@/components/ui/pagination";
 import { Select } from "@/components/ui/select";
 import { toast } from "@/components/ui/toast-sonner";
@@ -309,9 +310,15 @@ function HistoryResults({ token, rules, query, onPageChange, onRetry }: Props & 
 
   useEffect(() => {
     const controller = new AbortController();
+    const generation = getAuthSessionGeneration();
+    const valid = () => {
+      const identity = getAuthIdentitySnapshot();
+      return !controller.signal.aborted && identity.token === token && identity.role === "admin"
+        && getAuthSessionGeneration() === generation && !isAuthTransitionActive();
+    };
     void createAutomationRulesApi().listLogs(token, { ruleId, result, page, pageSize }, { signal: controller.signal })
-      .then((data) => { if (!controller.signal.aborted) setState({ status: "ready", data }); })
-      .catch(() => { if (!controller.signal.aborted) setState({ status: "error" }); });
+      .then((data) => { if (valid()) setState({ status: "ready", data }); })
+      .catch(() => { if (valid()) setState({ status: "error" }); });
     return () => controller.abort();
   }, [token, ruleId, result, page]);
 
@@ -347,7 +354,7 @@ function HistoryResults({ token, rules, query, onPageChange, onRetry }: Props & 
     }
   }
 
-  if (state.status === "loading") return <p role="status" className="py-6 text-sm text-muted-foreground">{t("common.loading")}</p>;
+  if (state.status === "loading") return <LoadingState title={t("common.loading")} />;
   if (state.status === "error") return (
     <div className="space-y-3 rounded-lg border border-border p-4">
       <p role="alert">{t("automation.history.loadFailed")}</p>

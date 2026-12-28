@@ -274,7 +274,8 @@ function toRuleWire(input: AutomationRuleInput) {
 export function createAutomationRulesApi() {
   return {
     async list(token: string, options?: { signal?: AbortSignal }): Promise<AutomationRule[]> {
-      const rows = (await request<RawAutomationRule[]>("/automation-rules", { token, signal: options?.signal })) ?? [];
+      const rows = await request<RawAutomationRule[]>("/automation-rules", { token, signal: options?.signal });
+      if (!Array.isArray(rows)) throw new Error("Invalid automation rules response");
       return rows.map(mapRule);
     },
 

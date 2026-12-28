@@ -36,6 +36,15 @@ describe("automation rules api mapping", () => {
     vi.unstubAllGlobals();
   });
 
+  it("accepts an empty array and rejects missing or malformed rule lists", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse([]));
+    await expect(api.list("token")).resolves.toEqual([]);
+    for (const invalid of [null, undefined, {}, "bad"]) {
+      fetchMock.mockResolvedValueOnce(createMockResponse(invalid));
+      await expect(api.list("token")).rejects.toThrow();
+    }
+  });
+
   it("parses JSON-string event_filter and action_config into camelCase records", async () => {
     fetchMock.mockResolvedValueOnce(createMockResponse([
       {

@@ -1,50 +1,42 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { apiClient } from "@/lib/api/client";
-import { toast } from "@/components/ui/toast-sonner";
-import { getErrorMessage } from "@/lib/utils";
+import { ApiError } from "@/lib/api/core";
+import { useReadScope } from "@/hooks/use-read-scope";
+import { InventoryRetryAlert } from "@/components/ui/inventory-retry-alert";
+import { LoadingState } from "@/components/ui/loading-state";
 import AnomalyEventRow from "@/components/anomaly-event-row";
 import type { AnomalyEvent } from "@/types/domain";
 import type { NodeDetailTabProps } from "./types";
 
 export default function AnomalyTab({ nodeId, token }: NodeDetailTabProps) {
   const { t } = useTranslation();
-  const [events, setEvents] = useState<AnomalyEvent[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { key, transitioning } = useReadScope(token);
+  const [attempt, setAttempt] = useState(0);
+  if (transitioning) return <LoadingState />;
+  if (!token || nodeId <= 0) return <p role="status">{t("anomaly.errors.unavailable")}</p>;
+  return <NodeEvents key={`${key}:${nodeId}:${attempt}`} token={token} nodeId={nodeId} retry={() => setAttempt(n => n + 1)} />;
+}
+
+function NodeEvents({ nodeId, token, retry }: { nodeId: number; token: string; retry: () => void }) {
+  const { t } = useTranslation();
+  const [result, setResult] = useState<AnomalyEvent[] | "forbidden" | "loadFailed" | null>(null);
 
   useEffect(() => {
-    if (!token || nodeId <= 0) return;
-    let cancelled = false;
-    apiClient.listNodeAnomalyEvents(token, nodeId, { limit: 50 }).then(
-      (data) => {
-        if (!cancelled) {
-          setEvents(data ?? []);
-          setLoading(false);
-        }
-      },
+    const controller = new AbortController();
+    const { signal } = controller;
+    void apiClient.listNodeAnomalyEvents(token, nodeId, { limit: 50 }, { signal }).then(
+      events => { if (!signal.aborted) setResult(events); },
       (err: unknown) => {
-        if (!cancelled) {
-          toast.error(getErrorMessage(err) || t("anomaly.errors.loadFailed"));
-          setLoading(false);
-        }
+        if (!signal.aborted) setResult(err instanceof ApiError && err.status === 403 ? "forbidden" : "loadFailed");
       },
     );
-    return () => { cancelled = true; };
-  }, [token, nodeId, t]);
+    return () => controller.abort();
+  }, [token, nodeId]);
 
-  if (loading) {
-    return (
-      <div data-testid="anomaly-tab-loading" className="space-y-2 py-4">
-        {[1, 2, 3].map((i) => (
-          <div
-            key={i}
-            className="h-8 rounded bg-muted animate-pulse"
-          />
-        ))}
-      </div>
-    );
-  }
-
+  if (!result) return <div data-testid="anomaly-tab-loading"><LoadingState /></div>;
+  if (typeof result === "string") return <InventoryRetryAlert error={t(`anomaly.errors.${result}`)} onRetry={retry} />;
+  const events = result;
   if (events.length === 0) {
     return (
       <p

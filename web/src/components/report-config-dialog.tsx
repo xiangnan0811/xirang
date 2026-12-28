@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { FileText, Loader2, Pencil } from "lucide-react";
+import { FileText, Pencil } from "lucide-react";
 import {
   createReportsApi,
   type NewReportConfigInput,
@@ -8,12 +8,16 @@ import {
 } from "@/lib/api/reports-api";
 import { createIntegrationsApi } from "@/lib/api/integrations-api";
 import { integrationIcon } from "@/pages/notifications-page.utils";
-import { getErrorMessage } from "@/lib/utils";
 import type { IntegrationChannel } from "@/types/domain";
 import { useDialogDraft } from "@/hooks/use-dialog-draft";
+import { useReadScope } from "@/hooks/use-read-scope";
 import { Select } from "@/components/ui/select";
 import { FormDialog, type DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { LoadingState } from "@/components/ui/loading-state";
+import { ReportSaveReview } from "@/components/report-save-review";
+import { ApiError } from "@/lib/api/core";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast-sonner";
 import { CronGenerator } from "@/components/cron-generator";
@@ -26,6 +30,7 @@ type Props = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved: (cfg: ReportConfig) => void;
+  onUncertainClose?: () => void;
   token: string;
   editingConfig?: ReportConfig | null;
   onCloseAutoFocus?: DialogCloseAutoFocus;
@@ -95,13 +100,16 @@ function numericId(ch: IntegrationChannel): number {
 }
 
 export function ReportConfigDialog(props: Props) {
-  return <ReportConfigSession key={`${props.open}:${props.editingConfig?.id}`} {...props} />;
+  const scope = useReadScope(props.token);
+  if (scope.transitioning || !props.open) return null;
+  return <ReportConfigSession key={`${scope.key}:${props.editingConfig?.id}`} {...props} />;
 }
 
 function ReportConfigSession({
   open,
   onOpenChange,
   onSaved,
+  onUncertainClose,
   token,
   editingConfig,
   onCloseAutoFocus,
@@ -109,6 +117,12 @@ function ReportConfigSession({
   const { t } = useTranslation();
   const [draft, setDraft] = useDialogDraft(open, DEFAULT_DRAFT, editingConfig, toDraft);
   const [saving, setSaving] = useState(false);
+  const [uncertain, setUncertain] = useState<{ id?: number; name: string } | null>(null);
+  const [rejected, setRejected] = useState(false);
+  const needsRefresh = useRef(false);
+  const writeUnknown = uncertain !== null;
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const [nameError, setNameError] = useState<string | null>(null);
   const [cronError, setCronError] = useState<string | null>(null);
   const [cronBuilderValid, setCronBuilderValid] = useState(true);
@@ -118,22 +132,17 @@ function ReportConfigSession({
   const [channels, setChannels] = useState<IntegrationChannel[]>([]);
   const [channelsLoading, setChannelsLoading] = useState(open);
   const [channelsError, setChannelsError] = useState(false);
+  const [channelsReload, setChannelsReload] = useState(0);
 
   useEffect(() => {
-    if (open) {
-      integrationsApi
-        .getIntegrations(token)
-        .then((all) => {
-          setChannels(all.filter((ch) => ch.enabled));
-          setChannelsError(false);
-        })
-        .catch((err) => {
-          setChannelsError(true);
-          toast.error(t("reportConfig.channelsLoadError") + ": " + getErrorMessage(err));
-        })
-        .finally(() => setChannelsLoading(false));
-    }
-  }, [open, token, t]);
+    if (!open || !token) return;
+    const controller = new AbortController();
+    integrationsApi.getIntegrations(token, { signal: controller.signal })
+      .then((all) => { if (!controller.signal.aborted) setChannels(all.filter((ch) => ch.enabled || editingConfig?.integrationIds.includes(numericId(ch)))); })
+      .catch(() => { if (!controller.signal.aborted) { setChannels([]); setChannelsError(true); } })
+      .finally(() => { if (!controller.signal.aborted) setChannelsLoading(false); });
+    return () => controller.abort();
+  }, [open, token, channelsReload, editingConfig]);
 
   const set = (patch: Partial<Draft>) =>
     setDraft((prev) => ({ ...prev, ...patch }));
@@ -148,6 +157,7 @@ function ReportConfigSession({
   };
 
   const handleSubmit = async () => {
+    if (saving || writeUnknown || channelsLoading || channelsError || !token) return;
     setNameError(null);
     setCronError(null);
     if (!draft.name.trim()) {
@@ -170,39 +180,50 @@ function ReportConfigSession({
       enabled: draft.enabled,
     };
 
+    setRejected(false);
     setSaving(true);
     try {
       const cfg = isEditing
         ? await reportsApi.updateConfig(token, editingConfig!.id, input)
         : await reportsApi.createConfig(token, input);
+      if (!mountedRef.current) return;
       toast.success(t(isEditing ? "reportConfig.updateSuccess" : "reportConfig.createSuccess"));
       onSaved(cfg);
       onOpenChange(false);
-    } catch (err) {
-      toast.error(
-        t(isEditing ? "reportConfig.updateFailed" : "reportConfig.createFailed") +
-          ": " +
-          getErrorMessage(err),
-      );
+    } catch (error) {
+      if (!mountedRef.current) return;
+      if (error instanceof ApiError && [400, 422].includes(error.httpStatus ?? 0)) {
+        setRejected(true);
+      } else {
+        needsRefresh.current = true;
+        setUncertain({ id: editingConfig?.id, name: input.name.trim() });
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
   return (
     <FormDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={next => {
+        if (!next && needsRefresh.current) onUncertainClose?.();
+        onOpenChange(next);
+      }}
       onCloseAutoFocus={onCloseAutoFocus}
       title={t(isEditing ? "reportConfig.titleEdit" : "reportConfig.title")}
       description={t(isEditing ? "reportConfig.descriptionEdit" : "reportConfig.description")}
       icon={isEditing ? <Pencil className="size-5" /> : <FileText className="size-5" />}
       size="lg"
       saving={saving}
+      lockWhileSaving
+      submitDisabled={writeUnknown || channelsLoading || channelsError || !token}
       onSubmit={() => void handleSubmit()}
       submitLabel={t(isEditing ? "reportConfig.submitEdit" : "reportConfig.submitLabel")}
     >
       <div className="space-y-4">
+      {rejected && <p role="alert">{t("reports.saveRejected")}</p>}
+      {uncertain && token && <ReportSaveReview target={uncertain} read={() => reportsApi.listConfigs(token)} onContinue={() => setUncertain(null)} />}
         <LabelRow label={t("reportConfig.configName")} error={nameError} htmlFor="report-config-name">
           <Input
             id="report-config-name"
@@ -288,15 +309,13 @@ function ReportConfigSession({
         <LabelRow label={t("reportConfig.channelIds")}>
           <div className="rounded-md border bg-muted/30 p-3 max-h-[200px] overflow-y-auto thin-scrollbar">
             {channelsLoading && (
-              <div className="flex items-center gap-2 text-sm text-muted-foreground py-1">
-                <Loader2 className="size-4 animate-spin" />
-                {t("reportConfig.channelsLoading")}
-              </div>
+              <LoadingState title={t("reportConfig.channelsLoading")} rows={1} />
             )}
             {channelsError && !channelsLoading && (
-              <p className="text-sm text-destructive py-1">
-                {t("reportConfig.channelsLoadError")}
-              </p>
+              <div role="alert" className="text-sm text-destructive py-1">
+                {t("reportConfig.channelsLoadError")}{" "}
+                <Button type="button" variant="outline" size="sm" onClick={() => { setChannelsLoading(true); setChannelsError(false); setChannelsReload((value) => value + 1); }}>{t("common.retry")}</Button>
+              </div>
             )}
             {!channelsLoading && !channelsError && channels.length === 0 && (
               <p className="text-sm text-muted-foreground py-1">

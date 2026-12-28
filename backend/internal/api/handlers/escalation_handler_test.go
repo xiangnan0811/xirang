@@ -22,7 +22,7 @@ func openEscalationDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if err := db.AutoMigrate(&model.EscalationPolicy{}); err != nil {
+	if err := db.AutoMigrate(&model.EscalationPolicy{}, &model.SLODefinition{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db

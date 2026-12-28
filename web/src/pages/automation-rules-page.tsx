@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Pencil, Trash2, Zap } from "lucide-react";
 import { Navigate } from "react-router-dom";
@@ -12,14 +12,16 @@ import {
 } from "@/components/ui/dialog-opener";
 import { FormDialog, type DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { PageHero } from "@/components/ui/page-hero";
+import { LoadingState } from "@/components/ui/loading-state";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { toast } from "@/components/ui/toast-sonner";
 import { AccessDeniedRedirect } from "@/components/access-denied-navigation";
 import { useAuth } from "@/context/auth-context.hooks";
+import { useReadScope } from "@/hooks/use-read-scope";
 import { useConfirm } from "@/hooks/use-confirm";
 import { createAutomationRulesApi } from "@/lib/api/automation-rules";
-import { getErrorMessage } from "@/lib/utils";
+import { ApiError, getAuthIdentitySnapshot, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import type { AutomationRule, AutomationRuleInput } from "@/types/domain";
 import { AutomationRuleHistory } from "./automation-rules-page.history";
 
@@ -73,12 +75,13 @@ function recordToKV(rec: Record<string, string> | undefined): KV[] {
 
 export function AutomationRulesPage() {
   const { token, role, authTransitioning } = useAuth();
-  if (authTransitioning) return null;
-  if (role !== "admin") {
+  const scope = useReadScope(token);
+  if (authTransitioning || scope.transitioning) return null;
+  if (role !== "admin" || !token) {
     if (token && (role === "operator" || role === "viewer")) return <AccessDeniedRedirect sourcePath="/app/automation-rules" />;
     return <Navigate to="/app/overview" replace />;
   }
-  return <AutomationRulesPageContent key={token ?? ""} />;
+  return <AutomationRulesPageContent key={scope.key} />;
 }
 
 function AutomationRulesPageContent() {
@@ -86,8 +89,24 @@ function AutomationRulesPageContent() {
   const { token } = useAuth();
   const { confirm, dialog } = useConfirm();
 
-  const [rules, setRules] = useState<AutomationRule[]>([]);
-  const [loading, setLoading] = useState(Boolean(token));
+  const [ruleState, setRuleState] = useState<
+    { status: "loading" } | { status: "error"; cause: "load" | "write" } | { status: "ready"; rules: AutomationRule[] }
+  >({ status: "loading" });
+  const rules = ruleState.status === "ready" ? ruleState.rules : [];
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(false);
+  const sessionRef = useRef(0);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    sessionRef.current = getAuthSessionGeneration();
+    return () => { mountedRef.current = false; };
+  }, []);
+  const isCurrent = useCallback(() => {
+    const identity = getAuthIdentitySnapshot();
+    return mountedRef.current && identity.token === token && identity.role === "admin"
+      && sessionRef.current === getAuthSessionGeneration() && !isAuthTransitionActive();
+  }, [token]);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<AutomationRule | null>(null);
@@ -96,6 +115,11 @@ function AutomationRulesPageContent() {
     restoreConnectedDialogOpener(event, editorOpenerRef.current);
   };
   const [saving, setSaving] = useState(false);
+  const [retainedDraft, setRetainedDraft] = useState(false);
+  const [draftUnconfirmed, setDraftUnconfirmed] = useState(false);
+  const [submitError, setSubmitError] = useState<"validation" | "duplicate" | null>(null);
+  const [switchingDraft, setSwitchingDraft] = useState(false);
+  const switchingDraftRef = useRef(false);
 
   // Form state
   const [name, setName] = useState("");
@@ -107,11 +131,13 @@ function AutomationRulesPageContent() {
   const [enabled, setEnabled] = useState(true);
 
   const isEditing = Boolean(editingRule);
+  const editingTargetMissing = ruleState.status === "ready" && editingRule !== null
+    && !ruleState.rules.some((rule) => rule.id === editingRule.id);
 
   const [requestVersion, setRequestVersion] = useState(0);
   const fetchRules = useCallback(() => {
     if (!token) return;
-    setLoading(true);
+    setRuleState({ status: "loading" });
     setRequestVersion((version) => version + 1);
   }, [token]);
 
@@ -120,16 +146,13 @@ function AutomationRulesPageContent() {
     const controller = new AbortController();
     createAutomationRulesApi().list(token, { signal: controller.signal })
       .then((data) => {
-        if (!controller.signal.aborted) setRules(data);
+        if (!controller.signal.aborted && isCurrent()) setRuleState({ status: "ready", rules: data });
       })
-      .catch((error: unknown) => {
-        if (!controller.signal.aborted) toast.error(getErrorMessage(error));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+      .catch(() => {
+        if (!controller.signal.aborted && isCurrent()) setRuleState({ status: "error", cause: "load" });
       });
     return () => controller.abort();
-  }, [token, requestVersion]);
+  }, [token, requestVersion, isCurrent]);
 
   const resetForm = (editingRule: AutomationRule | null) => {
     if (editingRule) {
@@ -161,50 +184,99 @@ function AutomationRulesPageContent() {
     [actionType],
   );
 
-  const openCreateDialog = (event?: { currentTarget: EventTarget | null }) => {
-    editorOpenerRef.current = dialogOpenerFromTarget(event?.currentTarget);
-    resetForm(null);
-    setEditingRule(null);
+  const openEditor = async (rule: AutomationRule | null, opener: EventTarget | null | undefined) => {
+    if (switchingDraftRef.current || !isCurrent()) return;
+    const sameDraft = retainedDraft && (rule === null ? editingRule === null : editingRule?.id === rule.id);
+    if (retainedDraft && !sameDraft) {
+      switchingDraftRef.current = true;
+      setSwitchingDraft(true);
+      try {
+        const ok = await confirm({
+          title: t("automation.confirmDiscardDraftTitle"),
+          description: t("automation.confirmDiscardDraftDesc"),
+        });
+        if (!ok || !isCurrent()) return;
+      } finally {
+        switchingDraftRef.current = false;
+        if (isCurrent()) setSwitchingDraft(false);
+      }
+    }
+    if (!sameDraft) {
+      resetForm(rule);
+      setEditingRule(rule);
+      setRetainedDraft(false);
+      setDraftUnconfirmed(false);
+      setSubmitError(null);
+    }
+    editorOpenerRef.current = dialogOpenerFromTarget(opener);
     setEditorOpen(true);
   };
 
-  const openEditDialog = (rule: AutomationRule, opener?: EventTarget | null) => {
-    editorOpenerRef.current = dialogOpenerFromTarget(opener);
-    resetForm(rule);
-    setEditingRule(rule);
-    setEditorOpen(true);
+  const openCreateDialog = (event: { currentTarget: EventTarget | null }) => {
+    void openEditor(null, event.currentTarget);
+  };
+
+  const openEditDialog = (rule: AutomationRule, opener: EventTarget | null) => {
+    void openEditor(rule, opener);
+  };
+
+  const beginWrite = () => {
+    if (busyRef.current || ruleState.status !== "ready" || !isCurrent()) return false;
+    busyRef.current = true;
+    setBusy(true);
+    return true;
+  };
+  const endWrite = () => {
+    busyRef.current = false;
+    if (isCurrent()) setBusy(false);
+  };
+  const writeFailed = () => {
+    if (!isCurrent()) return;
+    setRuleState({ status: "error", cause: "write" });
+    toast.error(t("automation.writeUnconfirmed"));
   };
 
   const handleDelete = async (rule: AutomationRule) => {
-    if (!token) return;
-    const ok = await confirm({
-      title: t("automation.confirmDeleteTitle"),
-      description: t("automation.confirmDeleteDesc", { name: rule.name }),
-    });
-    if (!ok) return;
+    if (!token || !beginWrite()) return;
     try {
+      const ok = await confirm({
+        title: t("automation.confirmDeleteTitle"),
+        description: t("automation.confirmDeleteDesc", { name: rule.name }),
+      });
+      if (!ok || !isCurrent()) return;
       await createAutomationRulesApi().delete(token, rule.id);
+      if (!isCurrent()) return;
       toast.success(t("automation.deleted", { name: rule.name }));
       fetchRules();
-    } catch (error) {
-      toast.error(getErrorMessage(error));
+    } catch {
+      writeFailed();
+    } finally {
+      endWrite();
     }
   };
 
   const handleToggleEnabled = async (rule: AutomationRule) => {
-    if (!token) return;
+    if (!token || !beginWrite()) return;
     try {
+      const ok = await confirm({
+        title: t(rule.enabled ? "automation.confirmDisableTitle" : "automation.confirmEnableTitle"),
+        description: t(rule.enabled ? "automation.confirmDisableDesc" : "automation.confirmEnableDesc", { name: rule.name }),
+      });
+      if (!ok || !isCurrent()) return;
       await createAutomationRulesApi().update(token, rule.id, {
         name: rule.name,
+        description: rule.description,
         eventType: rule.eventType,
         actionType: rule.actionType,
         eventFilter: rule.eventFilter,
         actionConfig: rule.actionConfig,
         enabled: !rule.enabled,
       });
-      fetchRules();
-    } catch (error) {
-      toast.error(getErrorMessage(error));
+      if (isCurrent()) fetchRules();
+    } catch {
+      writeFailed();
+    } finally {
+      endWrite();
     }
   };
 
@@ -223,7 +295,9 @@ function AutomationRulesPageContent() {
       return;
     }
 
+    if (!beginWrite()) return;
     setSaving(true);
+    setSubmitError(null);
     const input: AutomationRuleInput = {
       name: name.trim(),
       description: description.trim() || undefined,
@@ -235,20 +309,36 @@ function AutomationRulesPageContent() {
     };
 
     try {
+      const ok = await confirm({
+        title: t("automation.confirmSaveTitle"),
+        description: t(enabled ? "automation.confirmSaveEnabledDesc" : "automation.confirmSaveDisabledDesc", { name: input.name }),
+      });
+      if (!ok || !isCurrent()) return;
       const api = createAutomationRulesApi();
       if (isEditing && editingRule) {
         await api.update(token, editingRule.id, input);
-        toast.success(t("automation.updated"));
       } else {
         await api.create(token, input);
-        toast.success(t("automation.created"));
       }
+      if (!isCurrent()) return;
+      toast.success(t(isEditing ? "automation.updated" : "automation.created"));
       fetchRules();
+      setRetainedDraft(false);
+      setDraftUnconfirmed(false);
       setEditorOpen(false);
     } catch (error) {
-      toast.error(getErrorMessage(error));
+      if (!isCurrent()) return;
+      setRetainedDraft(true);
+      if (error instanceof ApiError && (error.httpStatus === 400 || error.httpStatus === 409)) {
+        setDraftUnconfirmed(false);
+        setSubmitError(error.httpStatus === 409 ? "duplicate" : "validation");
+      } else {
+        setDraftUnconfirmed(true);
+        writeFailed();
+      }
     } finally {
-      setSaving(false);
+      if (isCurrent()) setSaving(false);
+      endWrite();
     }
   };
 
@@ -313,19 +403,30 @@ function AutomationRulesPageContent() {
         title={t("automation.pageTitle")}
         subtitle={t("automation.pageDesc")}
         actions={
-          <Button onClick={openCreateDialog}>
-            <Zap className="mr-1.5 size-4" />
-            {t("automation.createBtn")}
-          </Button>
+          <div className="flex gap-2">
+            {retainedDraft && !editorOpen && (
+              <Button variant="outline" disabled={switchingDraft} onClick={(event) => {
+                editorOpenerRef.current = dialogOpenerFromTarget(event.currentTarget);
+                setEditorOpen(true);
+              }}>{t("automation.resumeDraft")}</Button>
+            )}
+            <Button onClick={openCreateDialog} disabled={ruleState.status !== "ready" || busy || switchingDraft}>
+              <Zap className="mr-1.5 size-4" />
+              {t("automation.createBtn")}
+            </Button>
+          </div>
         }
       />
 
       {/* ── Table ── */}
       <Card className="overflow-hidden rounded-lg border border-border bg-card">
         <CardContent className="p-0">
-          {loading ? (
-            <div className="flex items-center justify-center py-16">
-              <div className="size-6 animate-spin rounded-full border-2 border-muted-foreground border-t-transparent" />
+          {ruleState.status === "loading" ? (
+            <LoadingState title={t("common.loading")} />
+          ) : ruleState.status === "error" ? (
+            <div className="space-y-3 p-4">
+              <p role="alert" className="text-sm text-destructive">{t(ruleState.cause === "write" ? "automation.writeUnconfirmed" : "automation.loadFailed")}</p>
+              <Button variant="outline" size="sm" onClick={fetchRules}>{t("common.retry")}</Button>
             </div>
           ) : rules.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16 text-muted-foreground">
@@ -336,6 +437,7 @@ function AutomationRulesPageContent() {
                 size="sm"
                 className="mt-3"
                 onClick={openCreateDialog}
+                disabled={busy || switchingDraft}
               >
                 {t("automation.createBtn")}
               </Button>
@@ -397,6 +499,7 @@ function AutomationRulesPageContent() {
                       <td className="px-4 py-3 text-center">
                         <Switch
                           checked={rule.enabled}
+                          disabled={busy}
                           onCheckedChange={() => handleToggleEnabled(rule)}
                           aria-label={
                             rule.enabled ? t("common.disable") : t("common.enable")
@@ -409,6 +512,7 @@ function AutomationRulesPageContent() {
                             variant="ghost"
                             size="icon"
                             aria-label={t("common.edit")}
+                            disabled={busy || switchingDraft}
                             onClick={(event) => openEditDialog(rule, event.currentTarget)}
                           >
                             <Pencil className="size-3.5" />
@@ -417,6 +521,7 @@ function AutomationRulesPageContent() {
                             variant="ghost"
                             size="icon"
                             aria-label={t("common.delete")}
+                            disabled={busy}
                             onClick={() => handleDelete(rule)}
                           >
                             <Trash2 className="size-3.5 text-destructive" />
@@ -446,9 +551,25 @@ function AutomationRulesPageContent() {
           isEditing ? t("automation.editDesc") : t("automation.createDesc")
         }
         saving={saving}
+        lockWhileSaving
+        submitDisabled={ruleState.status !== "ready" || busy || editingTargetMissing}
         onSubmit={handleSubmit}
         submitLabel={isEditing ? t("common.save") : t("common.create")}
       >
+        {ruleState.status === "error" && (
+          <div className="space-y-2">
+            <p role="alert">{t(ruleState.cause === "write" ? "automation.writeUnconfirmed" : "automation.loadFailed")}</p>
+            <Button type="button" variant="outline" onClick={fetchRules}>{t("common.retry")}</Button>
+          </div>
+        )}
+        {retainedDraft && ruleState.status === "ready" && (editingTargetMissing || draftUnconfirmed) && (
+          <p role="alert">{t(editingTargetMissing ? "automation.draftTargetMissing" : "automation.writeUnconfirmed")}</p>
+        )}
+        {submitError && (
+          <p id="automation-rule-submit-error" role="alert">
+            {t(submitError === "duplicate" ? "automation.validation.duplicateName" : "automation.validation.serverRejected")}
+          </p>
+        )}
         {/* Name */}
         <div>
           <label
@@ -462,6 +583,8 @@ function AutomationRulesPageContent() {
           </label>
           <Input
             id="automation-rule-name"
+            aria-invalid={submitError === "duplicate" || undefined}
+            aria-describedby={submitError === "duplicate" ? "automation-rule-submit-error" : undefined}
             value={name}
             onChange={(event) => setName(event.target.value)}
           />

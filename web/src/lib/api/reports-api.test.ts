@@ -21,6 +21,14 @@ describe("reports-api mapping", () => {
     vi.unstubAllGlobals();
   });
 
+  it("distinguishes malformed report lists from empty results", async () => {
+    const api = createReportsApi();
+    fetchMock.mockResolvedValueOnce(createMockResponse(null)).mockResolvedValueOnce(createMockResponse({})).mockResolvedValueOnce(createMockResponse([]));
+    await expect(api.listConfigs("test")).rejects.toThrow();
+    await expect(api.listReports("test", 1)).rejects.toThrow();
+    await expect(api.listReports("test", 1)).resolves.toEqual([]);
+  });
+
   it("maps report config wire fields to camelCase", () => {
     expect(mapReportConfig({
       id: 3,

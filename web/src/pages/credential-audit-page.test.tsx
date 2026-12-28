@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { CredentialAuditPage } from "./credential-audit-page";
@@ -124,7 +124,7 @@ describe("CredentialAuditPage", () => {
       expect(getCredentialAuditEventsMock).toHaveBeenCalledTimes(1);
     });
 
-    const region = screen.getByRole("region", { name: i18n.t("credentialAudit.pageTitle") });
+    const region = await screen.findByRole("region", { name: i18n.t("credentialAudit.pageTitle") });
     region.focus();
     expect(region).toHaveFocus();
   });
@@ -175,6 +175,33 @@ describe("CredentialAuditPage", () => {
         pageSize: 30,
       }),
     );
+  });
+
+  it("freezes the time window for paging, retry and export until explicit refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const user = userEvent.setup();
+      const first = "2026-12-01T10:00:00.000Z";
+      const later = "2026-12-01T10:05:00.000Z";
+      vi.setSystemTime(new Date(first));
+      getCredentialAuditEventsMock.mockResolvedValueOnce({ items: [createCredentialAuditEvent(1)], total: 60, page: 1, pageSize: 30 })
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValue({ items: [createCredentialAuditEvent(31)], total: 60, page: 2, pageSize: 30 });
+      exportCredentialAuditEventsCSVMock.mockRejectedValueOnce(new Error("offline"));
+      render(<CredentialAuditPage />);
+      await screen.findByText("第 1 页 · 共 60 条");
+      vi.setSystemTime(new Date(later));
+      await user.click(screen.getByRole("button", { name: "下一页" }));
+      await user.click(await screen.findByRole("button", { name: "重试" }));
+      await screen.findByText("第 2 页 · 共 60 条");
+      expect(getCredentialAuditEventsMock.mock.calls.map(([, filters]) => filters.to)).toEqual([first, first, first]);
+      await user.click(screen.getByRole("button", { name: "导出 CSV" }));
+      expect(exportCredentialAuditEventsCSVMock).toHaveBeenCalledWith("test-token", expect.objectContaining({ to: first }));
+      await user.click(screen.getByRole("button", { name: "刷新" }));
+      expect(getCredentialAuditEventsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ to: later }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("支持分页操作", async () => {
@@ -305,6 +332,95 @@ describe("CredentialAuditPage", () => {
     expect(getCredentialAuditEventsMock).not.toHaveBeenCalled();
     expect(exportCredentialAuditEventsCSVMock).not.toHaveBeenCalled();
     expect(screen.queryByText("凭据使用审计")).not.toBeInTheDocument();
+  });
+
+  it("hides stale details on a failed filtered read and retries with the same filters", async () => {
+    const user = userEvent.setup();
+    getCredentialAuditEventsMock.mockRejectedValueOnce(new Error("sensitive server error"));
+    getCredentialAuditEventsMock.mockResolvedValueOnce({ items: [createCredentialAuditEvent(1)], total: 1, page: 1, pageSize: 30 });
+    render(<CredentialAuditPage />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法加载凭据审计事件，请重试。");
+    expect(screen.queryByText(/sensitive server error/)).not.toBeInTheDocument();
+    expect(screen.queryByText("当前筛选条件下没有凭据审计事件。")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    await screen.findByRole("table");
+    await user.click(screen.getAllByRole("button", { name: "查看详情" })[0]);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    getCredentialAuditEventsMock.mockRejectedValueOnce(new ApiErrorMock(403, "sensitive"));
+    fireEvent.change(screen.getByLabelText("按用户名过滤凭据审计事件"), { target: { value: "alice" } });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("当前账号无权访问凭据审计（仅管理员可读）。");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    getCredentialAuditEventsMock.mockResolvedValueOnce({ items: [], total: 0, page: 1, pageSize: 30 });
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect((await screen.findAllByText("当前筛选条件下没有凭据审计事件。")).length).toBeGreaterThan(0);
+    expect(getCredentialAuditEventsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ username: "alice", page: 1 }));
+  });
+
+  it("ignores superseded credential reads and exports", async () => {
+    const user = userEvent.setup();
+    let resolveOld!: (value: { items: CredentialAuditEventRecord[]; total: number; page: number; pageSize: number }) => void;
+    let resolveExport!: (value: Blob) => void;
+    getCredentialAuditEventsMock.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+    getCredentialAuditEventsMock.mockResolvedValue({ items: [createCredentialAuditEvent(2, { username: "new-user" })], total: 1, page: 1, pageSize: 30 });
+    exportCredentialAuditEventsCSVMock.mockImplementationOnce(() => new Promise((resolve) => { resolveExport = resolve; }));
+    const originalCreate = URL.createObjectURL;
+    const createObjectURL = vi.fn(() => "blob:stale");
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: createObjectURL });
+    render(<CredentialAuditPage />);
+    fireEvent.change(screen.getByLabelText("按用户名过滤凭据审计事件"), { target: { value: "new" } });
+    const table = await screen.findByRole("table");
+    expect(within(table).getByText("new-user")).toBeInTheDocument();
+    await act(async () => { resolveOld({ items: [createCredentialAuditEvent(1, { username: "old-user" })], total: 1, page: 1, pageSize: 30 }); });
+    expect(screen.queryByText("old-user")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "导出 CSV" }));
+    fireEvent.change(screen.getByLabelText("按用户名过滤凭据审计事件"), { target: { value: "newer" } });
+    await act(async () => { resolveExport(new Blob(["old"])); });
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: originalCreate });
+  });
+
+  it("keeps a safe export error visible and retries only when requested", async () => {
+    const user = userEvent.setup();
+    exportCredentialAuditEventsCSVMock.mockRejectedValueOnce(new Error("sensitive export detail"));
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: vi.fn(() => "blob:retry") });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    try {
+      render(<CredentialAuditPage />);
+      await screen.findByRole("table");
+      await user.click(screen.getByRole("button", { name: "导出 CSV" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("无法导出凭据审计事件，请重试。");
+      expect(screen.queryByText(/sensitive export detail/)).not.toBeInTheDocument();
+      expect(exportCredentialAuditEventsCSVMock).toHaveBeenCalledTimes(1);
+      await user.click(screen.getByRole("button", { name: "重试" }));
+      await waitFor(() => expect(toastSuccessMock).toHaveBeenCalledWith("凭据审计 CSV 导出成功。"));
+      expect(exportCredentialAuditEventsCSVMock).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    } finally {
+      click.mockRestore();
+      Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: originalCreate });
+      Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: originalRevoke });
+    }
+  });
+
+  it("does not publish an export after the admin identity changes", async () => {
+    const user = userEvent.setup();
+    let rejectExport!: (error: Error) => void;
+    exportCredentialAuditEventsCSVMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectExport = reject; }));
+    const view = render(<CredentialAuditPage />);
+    await screen.findByRole("table");
+    await user.click(screen.getByRole("button", { name: "导出 CSV" }));
+    authState.token = "new-token";
+    view.rerender(<CredentialAuditPage />);
+    await screen.findByRole("table");
+    await act(async () => { rejectExport(new ApiErrorMock(403, "private")); });
+    expect(toastErrorMock).not.toHaveBeenCalled();
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("批量命令重试是独立筛选，未知动作不能当成创建或重试", async () => {
