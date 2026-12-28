@@ -1,8 +1,10 @@
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import type { BackupGaIssueCode } from "@/lib/api/backup-ga-api";
 import { cn } from "@/lib/utils";
-import { taskBackupLinkState } from "@/pages/tasks-page.utils";
+import { backupRisk, taskBackupLinkState } from "@/pages/tasks-page.utils";
+import { BACKUP_ASSETS_STATUS_HREF } from "@/features/backup-assets/backup-assets-status-model";
 import type { TaskRecord } from "@/types/domain";
 
 /** The way out of a blocked, unlinked Rsync task, shown under the problem it resolves. Nothing for any other task. */
@@ -16,7 +18,16 @@ export function TaskLinkBackupAction({ task, codes, canConnectTaskPreview, disab
 }) {
   const { t } = useTranslation();
   const state = taskBackupLinkState(task, codes, canConnectTaskPreview);
-  if (state === null) return null;
+  if (state === null) {
+    const risk = backupRisk(codes);
+    if (!risk) return null;
+    return (
+      <p className={cn("break-words text-xs text-muted-foreground", className)}>
+        {t(`tasks.storageReview.${risk}Help`)}{" "}
+        <Link className="text-primary underline" to={BACKUP_ASSETS_STATUS_HREF}>{t("tasks.storageReview.check")}</Link>
+      </p>
+    );
+  }
   if (state === "settling") {
     return <p className={cn("break-words text-xs text-muted-foreground", className)}>{t("tasks.linkBackupSettling")}</p>;
   }

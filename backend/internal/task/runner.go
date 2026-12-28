@@ -141,6 +141,7 @@ func (m *Manager) triggerCoreWithExpectedCronSpec(
 }
 
 func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID uint, reason, chainRunID string, upstreamRunID *uint, scheduledAt *time.Time, expectedCronSpec string, admission *manualBackupAdmission) (uint, error) {
+	linked := admission != nil && admission.expectedLinkedRevision != ""
 	var cronScheduledAt *time.Time
 	var cronOccurrenceID uint
 	cronOccurrenceClaimed := false
@@ -192,6 +193,9 @@ func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID ui
 
 	launchCtx, ownership, claimed := m.claimPendingRunOwnership(taskID)
 	if !claimed {
+		if linked {
+			return 0, ErrManualBackupLinkedConflict
+		}
 		if reason == "cron" {
 			// Another local runner owns the pending slot. It did not claim the
 			// durable occurrence, so never clear that runner's lease.
@@ -262,6 +266,12 @@ func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID ui
 	// explicitly auditable instead of being silently discarded.
 	if taskEntity.ArchivedAt != nil || !taskEntity.Enabled ||
 		(taskEntity.Policy != nil && !taskEntity.Policy.Enabled) {
+		if admission != nil && admission.expectedRevision != "" && taskEntity.Policy != nil && !taskEntity.Policy.Enabled {
+			return 0, ErrTaskRevisionConflict
+		}
+		if linked {
+			return 0, ErrManualBackupLinkedConflict
+		}
 		if reason == "cron" {
 			reasonText := "任务已暂停，定时执行已取消"
 			if taskEntity.ArchivedAt != nil {
@@ -290,6 +300,9 @@ func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID ui
 	}
 
 	if ParseStatus(taskEntity.Status) == StatusRunning {
+		if linked {
+			return 0, ErrManualBackupLinkedConflict
+		}
 		if reason == "cron" {
 			return 0, nil
 		}
@@ -305,6 +318,9 @@ func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID ui
 	}
 	// 手动触发时，阻止有前置依赖的任务被直接执行，需从头节点触发
 	if reason == "manual" && taskEntity.DependsOnTaskID != nil && *taskEntity.DependsOnTaskID > 0 {
+		if linked {
+			return 0, ErrManualBackupLinkedConflict
+		}
 		return 0, fmt.Errorf("该任务有前置依赖（任务 ID: %d），请从链头节点触发", *taskEntity.DependsOnTaskID)
 	}
 	if m.beforeTaskRunReservation != nil {
@@ -336,6 +352,9 @@ func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID ui
 	}
 	if conflicted {
 		nLock.Unlock()
+		if linked {
+			return 0, ErrManualBackupLinkedConflict
+		}
 		if reason == "cron" {
 			return 0, nil
 		}
@@ -344,6 +363,9 @@ func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID ui
 	// 检查同节点是否有恢复任务正在运行（恢复是破坏性操作，需要节点级互斥）
 	if m.isNodeRestoring(taskEntity.NodeID) {
 		nLock.Unlock()
+		if linked {
+			return 0, ErrManualBackupLinkedConflict
+		}
 		if reason == "cron" {
 			return 0, nil
 		}
@@ -386,6 +408,9 @@ func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID ui
 			return 0, nil
 		}
 		if errors.Is(err, ErrNodeWriteConflict) {
+			if linked {
+				return 0, ErrManualBackupLinkedConflict
+			}
 			return 0, fmt.Errorf("同节点有恢复任务正在运行，请稍候再试: %w", err)
 		}
 		if errors.Is(err, ErrNodeWriteUnavailable) {

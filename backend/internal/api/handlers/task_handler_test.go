@@ -376,12 +376,18 @@ func TestTaskGetResponseUsesSafePolicyProjectionWithoutMutatingRows(t *testing.T
 	})
 
 	var payload struct {
-		Data model.Task `json:"data"`
+		Data struct {
+			model.Task
+			PolicyRevision string `json:"policy_revision"`
+		} `json:"data"`
 	}
 	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("解析响应失败: %v", err)
 	}
 	got := payload.Data
+	if got.PolicyRevision != taskPkg.PolicyRevision(policy) {
+		t.Fatalf("policy_revision=%q want=%q", got.PolicyRevision, taskPkg.PolicyRevision(policy))
+	}
 	if got.ID != taskEntity.ID || got.Policy == nil || got.Policy.ID != policy.ID || got.Policy.Name != policy.Name || got.Progress == nil || *got.Progress != runningRun.Progress {
 		t.Fatalf("任务详情响应应保留任务结构、策略关联和进度: %+v", got)
 	}

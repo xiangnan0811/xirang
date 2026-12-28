@@ -1514,11 +1514,26 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 			if lock.RowsAffected == 0 {
 				return fmt.Errorf("任务不存在")
 			}
+			if len(admissions) != 0 && admissions[0].expectedRevision != "" {
+				admission := admissions[0]
+				if TaskRevision(locked) != admission.expectedRevision ||
+					(locked.PolicyID == nil && admission.expectedPolicyRevision != "") ||
+					(locked.PolicyID != nil && (policySnapshot == nil || policySnapshot.ID != *locked.PolicyID ||
+						!policySnapshot.Enabled || admission.expectedPolicyRevision == "" || PolicyRevision(*policySnapshot) != admission.expectedPolicyRevision)) {
+					return ErrTaskRevisionConflict
+				}
+			}
 			if !taskPolicySnapshotMatches(locked, policySnapshot) {
+				if len(admissions) != 0 && admissions[0].expectedLinkedRevision != "" {
+					return ErrManualBackupLinkedConflict
+				}
 				return errTaskPolicyChanged
 			}
 			locked.Policy = policySnapshot
 			if locked.ArchivedAt != nil {
+				if len(admissions) != 0 && admissions[0].expectedLinkedRevision != "" {
+					return ErrManualBackupLinkedConflict
+				}
 				return ErrTaskArchived
 			}
 			if strings.EqualFold(strings.TrimSpace(requested.TriggerType), "restore") && locked.ExecutorType == backupsource.ExecutorType {
@@ -1529,9 +1544,12 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 				return fmt.Errorf("策略已禁用，请先启用后再触发")
 			}
 			if locked.NodeID != nodeID {
+				if len(admissions) != 0 && admissions[0].expectedLinkedRevision != "" {
+					return ErrManualBackupLinkedConflict
+				}
 				return ErrNodeWriteStartLost
 			}
-			if len(admissions) != 0 {
+			if len(admissions) != 0 && admissions[0].expectedRevision == "" {
 				if err := authorizeManualBackupTx(tx, locked, admissions[0]); err != nil {
 					return err
 				}
@@ -1566,6 +1584,9 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 				}
 			}
 			if isBackupTaskRunTrigger(requested.TriggerType) && !locked.Enabled {
+				if len(admissions) != 0 && admissions[0].expectedLinkedRevision != "" {
+					return ErrManualBackupLinkedConflict
+				}
 				return fmt.Errorf("任务已暂停，请先恢复后再触发")
 			}
 			var activeCount int64
@@ -1575,6 +1596,9 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 				return err
 			}
 			if activeCount > 0 || ParseStatus(locked.Status) == StatusRunning {
+				if len(admissions) != 0 && admissions[0].expectedLinkedRevision != "" {
+					return ErrManualBackupLinkedConflict
+				}
 				if isChain {
 					return errTaskChainBusy
 				}
@@ -2807,6 +2831,24 @@ func (m *Manager) TriggerManual(taskID uint) (uint, error) {
 	return m.triggerCore(taskID, "manual", generateChainRunID(), nil, nil)
 }
 
+// TriggerManualAtRevision retains protected trigger semantics while fencing task edits.
+func (m *Manager) TriggerManualAtRevision(ctx context.Context, taskID uint, revision, policyRevision string) (uint, error) {
+	parsed, err := ParseTaskRevision(revision)
+	if err != nil || parsed.UnixNano() <= 0 {
+		return 0, ErrTaskRevisionConflict
+	}
+	if policyRevision != "" {
+		parsed, err = ParseTaskRevision(policyRevision)
+		if err != nil || parsed.UnixNano() <= 0 {
+			return 0, ErrTaskRevisionConflict
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return m.triggerCoreWithAdmission(ctx, taskID, "manual", generateChainRunID(), nil, nil, "", &manualBackupAdmission{expectedRevision: revision, expectedPolicyRevision: policyRevision})
+}
+
 // TriggerManualBackup admits a session-authorized ordinary backup only.
 func (m *Manager) TriggerManualBackup(ctx context.Context, taskID, userID uint, role string) (uint, error) {
 	if userID == 0 || (role != "admin" && role != "operator") {
@@ -2816,6 +2858,21 @@ func (m *Manager) TriggerManualBackup(ctx context.Context, taskID, userID uint, 
 		ctx = context.Background()
 	}
 	return m.triggerCoreWithAdmission(ctx, taskID, "manual", generateChainRunID(), nil, nil, "", &manualBackupAdmission{userID: userID, role: role})
+}
+
+// TriggerLinkedManualBackup binds an explicit continuation to the reviewed task revision.
+func (m *Manager) TriggerLinkedManualBackup(ctx context.Context, taskID, userID uint, role, revision string) (uint, error) {
+	if userID == 0 || role != "admin" {
+		return 0, ErrManualBackupForbidden
+	}
+	parsed, err := ParseTaskRevision(revision)
+	if err != nil || parsed.UnixNano() <= 0 {
+		return 0, ErrManualBackupLinkedConflict
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return m.triggerCoreWithAdmission(ctx, taskID, "manual", generateChainRunID(), nil, nil, "", &manualBackupAdmission{userID: userID, role: role, expectedLinkedRevision: revision})
 }
 
 func (m *Manager) TriggerAutomation(taskID uint) (uint, error) {

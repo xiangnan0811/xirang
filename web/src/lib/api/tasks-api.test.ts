@@ -1153,6 +1153,16 @@ describe("task mapping and batch trigger contract", () => {
     vi.unstubAllGlobals();
   });
 
+  it("binds protected and linked admissions to the confirmed revision on their respective routes", async () => {
+    fetchMock.mockImplementation(async () => createMockResponse(202, JSON.stringify({ code: 202, data: { run_id: 42 } })));
+    await expect(api.triggerTask("token", 9, "proof", "123", "456")).resolves.toEqual({ runId: 42 });
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/tasks/9/trigger?expected_revision=123&expected_policy_revision=456", expect.objectContaining({
+      method: "POST", headers: expect.objectContaining({ "X-Xirang-Step-Up": "proof" }),
+    }));
+    await expect(api.triggerLinkedBackup("token", 9, "123")).resolves.toEqual({ runId: 42 });
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/tasks/9/trigger?mode=backup&expected_linked_revision=123", expect.objectContaining({ method: "POST" }));
+  });
+
   it("maps optional Rsync publication preview fields and degrades unknown browse_state", async () => {
     fetchMock
       .mockResolvedValueOnce(createMockResponse(200, JSON.stringify({

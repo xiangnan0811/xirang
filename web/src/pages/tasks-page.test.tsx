@@ -141,6 +141,7 @@ vi.mock("@/context/nodes-context.hooks", () => ({
 }));
 vi.mock("@/context/tasks-context.hooks", () => ({
   useTasksContext: () => tasksRef.current,
+  useTaskReceipts: () => useState([]),
 }));
 vi.mock("@/context/policies-context.hooks", () => ({
   usePoliciesContext: () => policiesRef.current,
@@ -863,6 +864,42 @@ describe("TasksPage", () => {
       expect(screen.getByTestId("preview-mode")).toHaveTextContent("link");
     });
 
+    it("keeps the exact protected task out of database checks and filters current risks independently of success", async () => {
+      serveStatus();
+      const tasks = issueTasks();
+      createContext({ tasks: [
+        { ...tasks[0], name: "RSSHub", status: "failed", lastError: "backup asset operation forbidden: legacy_fallback_blocked" },
+        { ...tasks[1], name: "TTRSS" },
+        { ...tasks[2], name: "Asspp" },
+      ] });
+      const user = userEvent.setup();
+      render(<MemoryRouter initialEntries={["/app/tasks?task=751"]}><TasksPage /></MemoryRouter>);
+      expect(await within(card("RSSHub")).findByRole("button", { name: /^关联现有备份目录/ })).toBeEnabled();
+      expect(screen.getAllByRole("article")).toHaveLength(1);
+      expect(getDatabaseRepairMock).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: /已确认仓库不符/ }));
+      expect(screen.getAllByRole("article")).toHaveLength(1);
+      expect(within(card("TTRSS")).getByText("成功")).toBeInTheDocument();
+      expect(within(card("TTRSS")).queryByRole("button", { name: "立即备份" })).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /备份可能受阻/ }));
+      expect(card("RSSHub")).toBeVisible();
+    });
+
+    it("reruns the administrator inventory before clearing a corrected repository mismatch", async () => {
+      let checked = false;
+      const report = () => HttpResponse.json({ code: 200, message: "ok", data: rawBackupGaReadiness({ issues: checked ? [] : issues }) });
+      server.use(
+        http.get("/api/v1/settings/backup-assets/ga/readiness", report),
+        http.post("/api/v1/settings/backup-assets/ga/inventory", () => { checked = true; return report(); }),
+      );
+      createContext({ tasks: issueTasks() });
+      const user = userEvent.setup();
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      await user.click(await screen.findByRole("button", { name: i18n.t("tasks.storageReview.recheck") }));
+      expect(await screen.findByText(i18n.t("backupAssets.service.outcome.recheck.done"))).toBeVisible();
+      expect(within(card("仓库不符任务")).queryByTestId("task-backup-files-impact")).not.toBeInTheDocument();
+    });
+
     it("limits the list to the tasks a problem names until the user leaves that scope", async () => {
       createContext({ tasks: issueTasks() });
       const user = userEvent.setup();
@@ -1293,7 +1330,7 @@ describe("TasksPage", () => {
     expect(message).toBe(i18n.t("tasks.triggerProtectedTotpRequired", { id: 102 }));
     expect(options.action.label).toBe(i18n.t("settings.tabs.account"));
     options.action.onClick();
-    expect(navigateMock).toHaveBeenCalledWith("/app/settings?tab=account", { state: { securityReturnTo: "/app/tasks" } });
+    expect(navigateMock).toHaveBeenCalledWith("/app/settings?tab=account", { state: { securityReturnTo: "/app/tasks?task=102" } });
     expect(toast.success).not.toHaveBeenCalled();
   });
 
@@ -2713,6 +2750,7 @@ describe("TasksPage", () => {
         taskFixture({ id: 401, name: "普通任务" }),
         taskFixture({ id: 402, name: "旧数据库", status: "failed", executorType: "rsync" }),
       ],
+      policies: [{ id: 1, appProfile: "postgres" }],
     });
     render(<MemoryRouter><TasksPage /></MemoryRouter>);
     expect(await screen.findByRole("button", {
@@ -2968,6 +3006,22 @@ describe("TasksPage", () => {
     expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "等待前置" })).toBeDisabled();
     expect(retryTask).not.toHaveBeenCalled();
+  });
+
+  it("reads history and retains selection after a disconnected batch without replay", async () => {
+    const refreshTasks = vi.fn().mockResolvedValue(undefined);
+    createContext({ refreshTasks, tasks: [taskFixture({ id: 301, name: "断网任务" })] });
+    batchTriggerMock.mockRejectedValueOnce(new TypeError("offline"));
+    const user = userEvent.setup();
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await user.click(screen.getByRole("checkbox", { name: "选择任务 断网任务" }));
+    await user.click(screen.getByRole("button", { name: "批量操作 (1)" }));
+    await user.click(await screen.findByRole("menuitem", { name: "触发 1 个任务" }));
+    expect(await screen.findByText(i18n.t("tasks.runReceipts.unknownGuidance"))).toBeVisible();
+    expect(refreshTasks).toHaveBeenCalledWith({ force: true });
+    await user.click(screen.getByRole("button", { name: i18n.t("tasks.runReceipts.recheck") }));
+    expect(batchTriggerMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("checkbox", { name: "选择任务 断网任务" })).toBeChecked();
   });
 
   it("keeps every task selected and refreshes when no batch receipt is confirmed", async () => {

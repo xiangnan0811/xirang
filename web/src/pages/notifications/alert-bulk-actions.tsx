@@ -18,6 +18,8 @@ export type AlertBulkActionsProps = {
   deliveryOpen: boolean;
   canWriteAlerts: boolean;
   canTriggerTasks: boolean;
+  retryBusy?: boolean;
+  retryDisabled?: boolean;
   canManageSilences: boolean;
   onRetry: (alert: AlertRecord) => void;
   onAck: (alert: AlertRecord) => void;
@@ -33,6 +35,8 @@ export function AlertBulkActions({
   deliveryOpen,
   canWriteAlerts,
   canTriggerTasks,
+  retryBusy = false,
+  retryDisabled = false,
   canManageSilences,
   onRetry,
   onAck,
@@ -55,10 +59,11 @@ export function AlertBulkActions({
       {canTriggerTasks ? (
         <Button
           size="sm"
-          onClick={() => onRetry(alert)}
-          disabled={!alert.retryable || !alert.taskId || alert.status === "resolved"}
+          aria-disabled={retryBusy || undefined}
+          onClick={() => { if (!retryBusy) onRetry(alert); }}
+          disabled={retryDisabled || !alert.retryable || !alert.taskId || alert.status === "resolved"}
         >
-          {t("notifications.oneClickRetry")}
+          {t("tasks.executionGuidance.retryAction")}
         </Button>
       ) : null}
       <DropdownMenu>

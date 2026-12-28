@@ -43,6 +43,7 @@ export type TaskResponse = {
   executor_secrets_configured?: unknown;
   backup_sources?: unknown;
   cron_spec?: string;
+  policy_revision?: string;
   policy_id?: number | null;
   depends_on_task_id?: number | null;
   retry_count?: number;
@@ -714,6 +715,7 @@ function mapTask(row: TaskResponse, index: number, readProjection = false): Task
     policyName: row.policy?.name ?? row.name,
     policyEnabled: typeof row.policy?.enabled === "boolean" ? row.policy.enabled : undefined,
     policyId: row.policy?.id ?? row.policy_id ?? null,
+    policyRevision: safeTaskRevision(row.policy_revision) || undefined,
     nodeName: node.nodeName,
     nodeId: node.nodeId,
     dependsOnTaskId: row.depends_on_task_id ?? null,
@@ -989,14 +991,22 @@ export function createTasksApi() {
       return rows.map((await loadTaskResponseMappers()).mapTaskLog);
     },
 
-    triggerTask(token: string, taskId: number, stepUpProof?: string): Promise<{ runId?: number }> {
-      return requestTaskRun(`/tasks/${taskId}/trigger`, token, stepUpProof);
+    triggerTask(token: string, taskId: number, stepUpProof?: string, expectedRevision?: string, policyRevision?: string): Promise<{ runId?: number }> {
+      const query = new URLSearchParams();
+      if (expectedRevision !== undefined) query.set("expected_revision", expectedRevision);
+      if (policyRevision !== undefined) query.set("expected_policy_revision", policyRevision);
+      const condition = query.size ? `?${query}` : "";
+      return requestTaskRun(`/tasks/${taskId}/trigger${condition}`, token, stepUpProof);
     },
 
     // Ordinary backup admission with the session alone. A saved task that needs protected
     // triggering answers HTTP 403 STEP_UP_REQUIRED; resume through triggerTask with a proof.
     triggerTaskBackup(token: string, taskId: number): Promise<{ runId?: number }> {
       return requestTaskRun(`/tasks/${taskId}/trigger?mode=backup`, token);
+    },
+
+    triggerLinkedBackup(token: string, taskId: number, revision: string): Promise<{ runId?: number }> {
+      return requestTaskRun(`/tasks/${taskId}/trigger?mode=backup&expected_linked_revision=${encodeURIComponent(revision)}`, token);
     },
 
     async cancelTask(token: string, taskId: number): Promise<void> {

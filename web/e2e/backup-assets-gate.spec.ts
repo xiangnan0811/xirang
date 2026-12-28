@@ -565,6 +565,139 @@ for (const scenario of [
   });
 }
 
+test("full logs return to both batch receipts in the same session", async ({ page }) => {
+  await seedSession(page);
+  // Full run logs use a snapshot. Keep any live task stream during the route transition on the fixture origin.
+  await page.routeWebSocket(/\/api\/v1\/ws\/logs(?:\?.*)?$/, (socket) => {
+    socket.onMessage((message) => {
+      if (typeof message === "string" && JSON.parse(message).type === "ping") socket.send("pong");
+    });
+  });
+  const tasks = [905, 906].map((id) => ({ ...tooltipTask(id, "backup-" + id), status: "success", revision: "1" }));
+  await mockEmptyFileSources(page, "admin", { tasks });
+  await page.route(/\/api\/v1\/nodes(?:\?.*)?$/, (route) => route.fulfill(envelope([{ id: 17, name: "test-node", status: "online" }])));
+  await page.route("**/credential-access-grants/task-batch-trigger", (route) => route.fulfill(envelope([])));
+  await page.route("**/tasks/batch-trigger", (route) => route.fulfill(envelope({ total: 2, results: [
+    { task_id: 905, run_id: 77 }, { task_id: 906, error: "该任务正在执行中，请勿重复触发" },
+  ] })));
+  await page.route("**/task-runs/77", (route) => route.fulfill(envelope({ id: 77, task_id: 905, status: "success", trigger_type: "manual" })));
+  await page.route("**/task-runs/77/logs?*", (route) => route.fulfill(envelope([])));
+  await page.goto("/app/tasks");
+  for (const task of tasks) await page.getByRole("checkbox", { name: "选择任务 " + task.name }).check();
+  await page.getByRole("button", { name: /批量操作/ }).click();
+  await page.getByRole("menuitem", { name: "触发 2 个任务" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "触发 2 个任务" }).click();
+  const receipts = page.getByRole("region", { name: zh.tasks.runReceipts.title });
+  await receipts.getByRole("button", { name: zh.tasks.storageReview.logs }).click();
+  await page.getByRole("dialog").getByRole("link", { name: zh.taskRunDetail.viewFullRunLogs }).click();
+  await expect(page).toHaveURL(/logs\?task=905&run=77$/);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByText(zh.tasks.executionGuidance.logs)).toBeVisible();
+  await page.getByRole("link", { name: zh.tasks.executionGuidance.currentTask }).click();
+  await expect(receipts.getByText("运行 #77")).toBeVisible();
+  await expect(receipts.getByText(zh.taskErrors.alreadyRunning)).toBeVisible();
+});
+
+test("task creation and batch outages keep the goal and read back without replay", async ({ page }) => {
+  await seedSession(page);
+  const task = { ...tooltipTask(905, "RSSHub"), status: "success", revision: "1" };
+  await mockEmptyFileSources(page, "admin", { tasks: [task] });
+  const writes: string[] = [];
+  await page.route(/\/api\/v1\/nodes(?:\?.*)?$/, (route) => route.fulfill(envelope([{ id: 17, name: "test-node", status: "online" }])));
+  await page.route(/\/api\/v1\/tasks(?:\?.*)?$/, (route) => {
+    if (route.request().method() !== "POST") return route.fulfill(paginatedEnvelope([task]));
+    writes.push("create");
+    return route.abort("connectionreset");
+  });
+  await page.route("**/credential-access-grants/task-batch-trigger", (route) => route.fulfill(envelope([])));
+  await page.route("**/tasks/batch-trigger", (route) => {
+    writes.push("batch");
+    return route.abort("connectionreset");
+  });
+  await page.route("**/tasks/905/runs?*", (route) => route.fulfill(paginatedEnvelope([{ id: 99, task_id: 905, status: "success", trigger_type: "cron" }])));
+  await page.goto("/app/tasks");
+  await page.getByRole("button", { name: "新建任务" }).first().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("任务名称").fill("RSSHub");
+  await dialog.getByLabel("目标节点").selectOption("17");
+  await dialog.getByLabel("Rsync 源路径").fill("/data");
+  await dialog.getByRole("button", { name: "创建任务" }).click();
+  await expect(dialog.getByText(zh.tasks.createRecovery.matches)).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "创建任务" })).toBeDisabled();
+  await dialog.getByRole("button", { name: zh.tasks.createRecovery.continue }).click();
+  await expect(dialog.getByLabel("任务名称")).toHaveValue("RSSHub");
+  await page.keyboard.press("Escape");
+  await page.getByRole("checkbox", { name: "选择任务 RSSHub" }).check();
+  await page.getByRole("button", { name: /批量操作/ }).click();
+  await page.getByRole("menuitem", { name: "触发 1 个任务" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "触发 1 个任务" }).click();
+  const receipts = page.getByRole("region", { name: zh.tasks.runReceipts.title });
+  await expect(receipts.getByText(/最近的历史记录.*#99/)).toBeVisible();
+  await expect(receipts.getByText(zh.tasks.runReceipts.status.unknown, { exact: true })).toBeVisible();
+  expect(writes).toEqual(["create", "batch"]);
+});
+
+for (const language of ["zh", "en"] as const) {
+  test(`protected task continues only by explicit choice in ${language}`, async ({ page }) => {
+    const copy = language === "zh" ? zh : en;
+    const continueNow = language === "zh";
+    await page.setViewportSize({ width: continueNow ? 1280 : 390, height: 844 });
+    await seedSession(page, language);
+    const task = { ...tooltipTask(905, "RSSHub"), revision: "1", rsync_source: "/source", rsync_target: "/backup/rsshub",
+      status: "failed", last_error: "backup asset operation forbidden: legacy_fallback_blocked" };
+    const tasks = [task];
+    await mockEmptyFileSources(page, "admin", { tasks });
+    let linked = false;
+    const triggers: string[] = [];
+    const capabilities = { ...fixture.repositories[0].capabilities, diff: false, native_history: false };
+    const point = { ...fixture.recoveryPoints.online[0], lineage: { producing_task_id: 905 }, semantics: "mutable_head",
+      state: "observed", immutability_level: "mutable", manifest_digest: "", entry_count: 0, logical_bytes: 0,
+      captured_at: null, committed_at: null, capabilities, producing_task_name: "RSSHub" };
+    await page.route("**/settings/backup-assets/ga/readiness", (route) => route.fulfill(envelope(serviceStatus({
+      issues: linked ? [] : ["unlinked", "backup_blocked"].map((code) => ({ code, task_ids: [905], action: "tasks" })),
+    }))));
+    await page.route("**/tasks/905", (route) => route.fulfill(envelope(tasks[0])));
+    await page.route("**/backup-repositories/connect", async (route) => {
+      expect(route.request().postDataJSON()).toEqual({ task_id: 905, expected_revision: "1" });
+      linked = true;
+      const publication = { ...task.rsync_publication, preview_recovery_point_id: point.id, preview_browse_state: "indexing" };
+      tasks[0] = { ...task, rsync_publication: { ...task.rsync_publication!, ...publication } };
+      await route.fulfill(envelope({ repository: { ...fixture.repositories[0], provider_kind: "rsync", version_mode: "mutable_head",
+        immutability_level: "mutable", capabilities, lineages: [{ ...fixture.repositories[0].lineages[0], task_id: 905,
+          task_name: "RSSHub", publication_mode: "legacy_mutable" }] }, mutable_point: point }));
+    });
+    await page.route("**/recovery-points/*/catalog-status", (route) => route.fulfill(envelope(point.catalog)));
+    await page.route("**/tasks/905/trigger**", (route) => {
+      triggers.push(new URL(route.request().url()).search);
+      return route.fulfill(envelope({ run_id: 77 }, 202));
+    });
+    await page.route("**/task-runs/77", (route) => route.fulfill(envelope({ id: 77, task_id: 905, status: "success", trigger_type: "manual" })));
+    await page.goto("/app/tasks?task=905");
+    const opener = page.getByRole("button", { name: new RegExp(copy.tasks.linkBackup) });
+    await opener.press("Enter");
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("radio", { name: copy.tasks.linkContinue.linkOnly })).toBeChecked();
+    const choice = dialog.getByRole("radio", { name: copy.tasks.linkContinue.linkAndBackup });
+    await expect(choice).toBeEnabled();
+    if (continueNow) await choice.check();
+    expect(triggers).toHaveLength(0);
+    await dialog.getByRole("button", { name: continueNow ? copy.tasks.linkContinue.confirm : copy.taskPreviewConnect.link.confirm, exact: true }).press("Enter");
+    await expect(dialog.getByText(copy.taskPreviewConnect.link.files.ready)).toBeVisible();
+    expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    expect(triggers).toEqual(continueNow ? ["?mode=backup&expected_linked_revision=1"] : []);
+    await dialog.getByRole("button", { name: copy.common.close, exact: true }).last().click();
+    if (continueNow) {
+      const receipts = page.getByRole("region", { name: copy.tasks.runReceipts.title });
+      await expect(receipts.getByText(copy.tasks.runReceipts.status.success)).toBeVisible();
+      await receipts.getByRole("button", { name: copy.tasks.storageReview.logs }).click();
+      await expect(page.getByRole("dialog").getByRole("link", { name: copy.taskRunDetail.viewFullRunLogs })).toHaveAttribute("href", "/app/logs?task=905&run=77");
+      await page.keyboard.press("Escape");
+      await expect(receipts.getByRole("button", { name: copy.tasks.storageReview.logs })).toBeFocused();
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  });
+}
+
 test("empty admin Files entry leads to viewing a task's files in one action", async ({ page }) => {
   await seedSession(page);
   await page.addInitScript(() => {

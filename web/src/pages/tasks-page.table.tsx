@@ -5,6 +5,7 @@ import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
 import { TaskBackupFilesImpact } from "@/features/backup-assets/task-backup-files-impact";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
+import { backupRisk } from "@/pages/tasks-page.utils";
 import { TaskLinkBackupAction } from "@/pages/tasks-page.link-backup";
 import {
   TaskActiveProgress,
@@ -181,6 +182,7 @@ export const TasksTable = React.memo(function TasksTable({
 
                   <td className="w-[1%] whitespace-nowrap px-3 py-2.5 text-right align-top">
                     <TaskActionsMenu
+                      reviewStorage={backupRisk(assetIssues?.get(task.id)) === "mismatch"}
                       layout="row"
                       task={task}
                       pendingAction={pendingByTaskId[task.id]}

@@ -666,6 +666,7 @@ export interface TaskRecord {
   policyName: string;
   policyEnabled?: boolean;
   policyId?: number | null;
+  policyRevision?: string;
   nodeName: string;
   nodeId: number;
   dependsOnTaskId?: number | null;

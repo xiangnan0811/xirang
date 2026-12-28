@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { Pencil, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FormDialog, type DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { useDialogDraft } from "@/hooks/use-dialog-draft";
-import { ApiError, getAuthSessionGeneration } from "@/lib/api/core";
+import { ApiError, getAuthSessionGeneration, subscribeAuthSessionGeneration } from "@/lib/api/core";
 import { apiClient } from "@/lib/api/client";
 import { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 import type {
@@ -364,6 +364,9 @@ type TaskEditorDialogProps = {
   onCreate?: (input: NewTaskInput) => Promise<void>;
   onUpdate?: (input: UpdateTaskInput) => Promise<void>;
   onReloadTask?: (taskId: number) => Promise<TaskRecord | null>;
+  /** Refresh the visible node, policy and task collections. */
+  onRefreshOptions?: () => Promise<void>;
+  optionsUnavailable?: boolean;
   editingTask?: TaskRecord | null;
   onCloseAutoFocus?: DialogCloseAutoFocus;
   /** Session token for composed preflight and credential options. */
@@ -381,13 +384,35 @@ export function TaskEditorDialog({
   onCreate,
   onUpdate,
   onReloadTask,
+  onRefreshOptions,
+  optionsUnavailable = false,
   editingTask,
   onCloseAutoFocus,
   authToken = null,
   canEditComposedSources = false,
 }: TaskEditorDialogProps) {
   const { t } = useTranslation();
+  const authGeneration = useSyncExternalStore(subscribeAuthSessionGeneration, getAuthSessionGeneration);
   const [reloadedTask, setReloadedTask] = useState<TaskRecord | null>(null);
+  const [previousIdentity, setPreviousIdentity] = useState({ authToken, authGeneration });
+  const [createRecovery, setCreateRecovery] = useState<{
+    name: string;
+    nodeId: number;
+    phase: "checking" | "ready" | "failed";
+    matches: Array<Pick<TaskRecord, "id" | "name" | "nodeId" | "nodeName">>;
+  } | null>(null);
+  const [refreshingOptions, setRefreshingOptions] = useState(false);
+  const [optionsRefreshFailed, setOptionsRefreshFailed] = useState(false);
+  const [refreshedOptions, setRefreshedOptions] = useState(false);
+  const returnToDraft = useRef(false);
+  useLayoutEffect(() => {
+    if (!createRecovery && returnToDraft.current) {
+      returnToDraft.current = false;
+      document.getElementById("task-editor-name")?.focus();
+    }
+  }, [createRecovery]);
+  const refreshInFlightRef = useRef<symbol | null>(null);
+  const inventoryAbortRef = useRef<AbortController | null>(null);
   const [previousOpen, setPreviousOpen] = useState(open);
   const [previousEditingTask, setPreviousEditingTask] = useState(editingTask);
   const [saving, setSaving] = useState(false);
@@ -396,7 +421,7 @@ export function TaskEditorDialog({
   const [needsReload, setNeedsReload] = useState(false);
   const [archived, setArchived] = useState(false);
   const savedBaselineRef = useRef<TaskDraft | null>(null);
-  const saveInFlightRef = useRef(false);
+  const saveInFlightRef = useRef<symbol | null>(null);
   const [cronBuilderValid, setCronBuilderValid] = useState(true);
   const [errors, setErrors] = useState<{
     name?: string | null;
@@ -423,9 +448,21 @@ export function TaskEditorDialog({
       seq: dialogSessionRef.current.seq + 1,
     };
     savedBaselineRef.current = null;
-  }, [open, editingTask]);
+    saveInFlightRef.current = null;
+    refreshInFlightRef.current = null;
+    return () => {
+      dialogSessionRef.current.seq += 1;
+      inventoryAbortRef.current?.abort();
+      inventoryAbortRef.current = null;
+    };
+  }, [open, editingTask, authToken, authGeneration]);
 
-  if (previousOpen !== open || previousEditingTask !== editingTask) {
+  if (previousOpen !== open || previousEditingTask !== editingTask || previousIdentity.authToken !== authToken || previousIdentity.authGeneration !== authGeneration) {
+    setPreviousIdentity({ authToken, authGeneration });
+    setCreateRecovery(null);
+    setRefreshingOptions(false);
+    setOptionsRefreshFailed(false);
+    setRefreshedOptions(false);
     setPreviousOpen(open);
     setPreviousEditingTask(editingTask);
     setReloadedTask(null);
@@ -456,9 +493,17 @@ export function TaskEditorDialog({
     taskRecordToDraft,
   );
   const draftRef = useRef(draft);
+  const draftIdentityRef = useRef({ authToken, authGeneration });
   useLayoutEffect(() => {
-    draftRef.current = draft;
-  }, [draft]);
+    if (draftIdentityRef.current.authToken !== authToken || draftIdentityRef.current.authGeneration !== authGeneration) {
+      draftIdentityRef.current = { authToken, authGeneration };
+      const fresh = editingTask ? taskRecordToDraft(editingTask) : defaultDraft;
+      draftRef.current = fresh;
+      setDraft(fresh);
+    } else {
+      draftRef.current = draft;
+    }
+  }, [draft, editingTask, authToken, authGeneration, setDraft]);
 
   const updateDraft = useCallback<Dispatch<SetStateAction<TaskDraft>>>((action) => {
     setDraft((prev) => {
@@ -568,8 +613,53 @@ export function TaskEditorDialog({
     }
   };
 
+  const refreshOptions = async (forRecovery: boolean, capturedSeq = dialogSessionRef.current.seq) => {
+    if (refreshInFlightRef.current) return;
+    if (!forRecovery && !onRefreshOptions) return;
+    const generation = getAuthSessionGeneration();
+    const isCurrent = () => dialogSessionRef.current.seq === capturedSeq
+      && dialogSessionRef.current.open && generation === getAuthSessionGeneration();
+    const request = Symbol();
+    refreshInFlightRef.current = request;
+    setRefreshingOptions(true);
+    setOptionsRefreshFailed(false);
+    if (forRecovery) setCreateRecovery((current) => current && { ...current, phase: "checking" });
+    try {
+      if (forRecovery) {
+        if (!authToken) throw new Error("Missing authentication");
+        const controller = new AbortController();
+        inventoryAbortRef.current = controller;
+        // Collection refresh is useful to the page, but only this direct read proves the inventory was retrieved.
+        void onRefreshOptions?.().catch(() => {});
+        const inventory = await apiClient.getTasks(authToken, { signal: controller.signal });
+        if (isCurrent()) {
+          setCreateRecovery((current) => current && {
+            ...current,
+            phase: "ready",
+            matches: inventory.filter((task) => task.nodeId === current.nodeId && task.name?.trim() === current.name)
+              .map(({ id, name, nodeId, nodeName }) => ({ id, name, nodeId, nodeName })),
+          });
+        }
+      } else {
+        await onRefreshOptions?.();
+        if (isCurrent()) setRefreshedOptions(true);
+      }
+    } catch {
+      if (isCurrent()) {
+        if (forRecovery) setCreateRecovery((current) => current && { ...current, phase: "failed" });
+        else setOptionsRefreshFailed(true);
+      }
+    } finally {
+      if (refreshInFlightRef.current === request) {
+        refreshInFlightRef.current = null;
+        inventoryAbortRef.current = null;
+      }
+      if (isCurrent()) setRefreshingOptions(false);
+    }
+  };
+
   const handleSave = async () => {
-    if (saveInFlightRef.current || saving || reloading || needsReload || conflict || archived || effectiveEditingTask?.archived) return;
+    if (saveInFlightRef.current || saving || reloading || refreshingOptions || createRecovery || (!isEditing && optionsUnavailable) || needsReload || conflict || archived || effectiveEditingTask?.archived) return;
     const sourceManaged = policyManagedSource(effectiveEditingTask, draftRef.current, policies) !== null;
     // A source typed while another executor was selected must not override the policy's.
     const currentDraft = sourceManaged
@@ -617,7 +707,9 @@ export function TaskEditorDialog({
     const targetTaskId = effectiveEditingTask?.id ?? null;
     const submittedDraft = { ...currentDraft };
     const capturedSeq = dialogSessionRef.current.seq;
-    saveInFlightRef.current = true;
+    const capturedGeneration = getAuthSessionGeneration();
+    const request = Symbol();
+    saveInFlightRef.current = request;
     setSaving(true);
     setScheduleSyncNotice(false);
     setReloadFailed(false);
@@ -637,7 +729,15 @@ export function TaskEditorDialog({
         setScheduleConflictNotice(false);
       }
     } catch (error) {
-      if (dialogSessionRef.current.seq !== capturedSeq) {
+      if (dialogSessionRef.current.seq !== capturedSeq || capturedGeneration !== getAuthSessionGeneration()) {
+        return;
+      }
+      if (!effectiveEditingTask) {
+        const status = error instanceof ApiError ? (error.httpStatus ?? error.status) : 0;
+        if (status < 400 || status === 408 || status >= 500) {
+          setCreateRecovery({ name: currentDraft.name.trim(), nodeId, phase: "checking", matches: [] });
+          await refreshOptions(true, capturedSeq);
+        }
         return;
       }
       if (error instanceof ApiError && error.status === 409) {
@@ -685,16 +785,17 @@ export function TaskEditorDialog({
       }
       throw error;
     } finally {
-      saveInFlightRef.current = false;
+      if (saveInFlightRef.current === request) saveInFlightRef.current = null;
       if (dialogSessionRef.current.seq === capturedSeq) {
         setSaving(false);
       }
     }
   };
 
-  const formBusy = saving || reloading;
+  const formBusy = saving || reloading || refreshingOptions;
   const taskArchived = archived || Boolean(effectiveEditingTask?.archived);
-  const fieldsDisabled = formBusy || taskArchived;
+  const fieldsDisabled = formBusy || taskArchived || Boolean(createRecovery);
+  const possibleMatches = createRecovery?.matches ?? [];
 
   return (
     <FormDialog
@@ -722,11 +823,60 @@ export function TaskEditorDialog({
       description={isEditing ? t("taskCreate.descEdit") : t("taskCreate.descCreate")}
       saving={formBusy}
       lockWhileSaving
-      submitDisabled={needsReload || conflict || taskArchived}
+      submitDisabled={needsReload || conflict || taskArchived || Boolean(createRecovery) || (!isEditing && optionsUnavailable)}
       onSubmit={handleSave}
       submitLabel={isEditing ? t("taskCreate.submitEdit") : t("taskCreate.submitCreate")}
       savingLabel={isEditing ? t("taskCreate.savingEdit") : t("taskCreate.savingCreate")}
     >
+      {createRecovery ? (
+        <InlineAlert tone="warning" title={t("tasks.createRecovery.title")}>
+          <p>{t("tasks.createRecovery.unknown")}</p>
+          {createRecovery.phase === "checking" ? <p>{t("tasks.createRecovery.checking")}</p> : null}
+          {createRecovery.phase === "failed" ? <p>{t("tasks.createRecovery.refreshFailed")}</p> : null}
+          {createRecovery.phase === "ready" ? (
+            <>
+              <p>{possibleMatches.length ? t("tasks.createRecovery.matches") : t("tasks.createRecovery.noMatches")}</p>
+              {possibleMatches.length ? (
+                <ul className="list-disc pl-5">
+                  {possibleMatches.map((task) => <li key={task.id}>{task.name} (#{task.id}, {task.nodeName || task.nodeId})</li>)}
+                </ul>
+              ) : null}
+            </>
+          ) : null}
+          {createRecovery.phase !== "checking" ? (
+            <div className="mt-2 flex flex-wrap gap-2">
+              {createRecovery.phase === "ready" ? (
+                <Button type="button" size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal" disabled={formBusy}
+                  onClick={() => { returnToDraft.current = true; setCreateRecovery(null); }}>
+                  {t("tasks.createRecovery.continue")}
+                </Button>
+              ) : null}
+              <Button type="button" size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal" disabled={formBusy} onClick={() => void refreshOptions(true)}>
+                {t("tasks.createRecovery.refresh")}
+              </Button>
+            </div>
+          ) : null}
+        </InlineAlert>
+      ) : null}
+      {!isEditing && !createRecovery && (optionsUnavailable || nodes.length === 0 || policies.length === 0) ? (
+        <InlineAlert tone={optionsUnavailable ? "warning" : "info"} title={t("tasks.createRecovery.prerequisiteTitle")}>
+          {optionsUnavailable ? <p>{t("tasks.createRecovery.optionsUnavailable")}</p> : null}
+          {!optionsUnavailable && nodes.length === 0 ? (
+            <p>{t("tasks.createRecovery.prerequisite")} <a className="underline" href="/app/nodes" target="_blank" rel="noreferrer">{t("tasks.createRecovery.openNodes")}</a></p>
+          ) : null}
+          {!optionsUnavailable && policies.length === 0 ? (
+            <p>{t("tasks.createRecovery.policyPrerequisite")} <a className="underline" href="/app/policies" target="_blank" rel="noreferrer">{t("tasks.createRecovery.openPolicies")}</a></p>
+          ) : null}
+          {onRefreshOptions ? (
+            <div className="mt-2">
+              <Button type="button" size="sm" variant="outline" disabled={formBusy} onClick={() => void refreshOptions(false)}>
+                {refreshingOptions ? t("tasks.createRecovery.checking") : t("tasks.createRecovery.refresh")}
+              </Button>
+              {!refreshingOptions && (optionsRefreshFailed || (refreshedOptions && optionsUnavailable)) ? <p role="alert">{t("tasks.createRecovery.refreshFailed")}</p> : null}
+            </div>
+          ) : null}
+        </InlineAlert>
+      ) : null}
       {conflict || needsReload ? (
         <InlineAlert tone="warning" title={t(needsReload ? "taskCreate.scheduleSyncUnavailableTitle" : "taskCreate.conflictStaleRevisionTitle")}>
           <p>{needsReload ? t("taskCreate.scheduleSyncUnavailable") : onReloadTask ? t("taskCreate.conflictStaleRevisionReloadHint") : t("taskCreate.conflictStaleRevision")}</p>

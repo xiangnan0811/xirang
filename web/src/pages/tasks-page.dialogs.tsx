@@ -21,6 +21,7 @@ import {
   isTaskActivelyRunning,
   taskBackupLinkState,
   taskPreviewConnectEligibility,
+  needsDatabasePreview,
   type TaskFilesOpenMode,
 } from "@/pages/tasks-page.utils";
 
@@ -97,6 +98,9 @@ export interface TasksPageDialogsProps {
   /** Restores focus to the preview opener, or to the versioning opener after a handoff. */
   previewConnectOnCloseAutoFocus?: DialogCloseAutoFocus;
   onPreviewConnected?: () => void | Promise<void>;
+  onBackupLinkedTask?: (task: TaskRecord) => Promise<number | undefined>;
+  onRefreshOptions?: () => Promise<void>;
+  optionsUnavailable?: boolean;
   canConnectTaskPreview: boolean;
   databaseRepairTask?: TaskRecord | null;
   /** Called with a task only when the history dialog hands off to the repair. */
@@ -166,6 +170,9 @@ export function TasksPageDialogs({
   assetsStatus = null,
   previewConnectOnCloseAutoFocus,
   onPreviewConnected,
+  onBackupLinkedTask,
+  onRefreshOptions,
+  optionsUnavailable,
   canConnectTaskPreview,
   databaseRepairTask = null,
   setDatabaseRepairTask,
@@ -218,9 +225,11 @@ export function TasksPageDialogs({
     }
   }
 
+  const liveHistoryTask = historyTask ? tasks.find((candidate) => candidate.id === historyTask.id) ?? null : null;
   const { previews: historyRepairs } = useDatabaseRepairPreviews(
     authToken,
-    databaseRepairTargets(historyTask ? [historyTask] : []),
+    databaseRepairTargets(liveHistoryTask && needsDatabasePreview(liveHistoryTask,
+      new Set(policies.filter((policy) => policy.appProfile).map((policy) => policy.id))) ? [liveHistoryTask] : []),
   );
   const historyRepair = historyTask ? historyRepairs.get(historyTask.id) : undefined;
   const historyRepairKnown = typeof historyRepair === "object" && historyRepair.state !== "not_applicable";
@@ -261,7 +270,6 @@ export function TasksPageDialogs({
     ? tasks.find((candidate) => candidate.id === databaseRepairTask.id) ?? databaseRepairTask
     : null;
 
-  const liveHistoryTask = historyTask ? tasks.find((candidate) => candidate.id === historyTask.id) ?? historyTask : null;
   // Composed tasks already have their own entry below.
   const historyFiles = liveHistoryTask && liveHistoryTask.executorType === "rsync"
     ? taskFilesEntry(liveHistoryTask, { canConnectTaskPreview, canBrowseBackupData })
@@ -289,6 +297,8 @@ export function TasksPageDialogs({
             policies={policies}
             tasks={tasks}
             onCreate={handleCreateTask}
+            onRefreshOptions={onRefreshOptions}
+            optionsUnavailable={optionsUnavailable}
             authToken={authToken}
             canEditComposedSources={canManageComposedSetup}
           />
@@ -326,6 +336,8 @@ export function TasksPageDialogs({
           token={authToken}
           onCloseAutoFocus={previewConnectOnCloseAutoFocus}
           onConnected={onPreviewConnected}
+          canBackupLinkedTask={canConnectTaskPreview && Boolean(onBackupLinkedTask)}
+          onBackupLinkedTask={onBackupLinkedTask}
         />
       ) : null}
 
@@ -528,6 +540,10 @@ export function TasksPageDialogs({
                     run={selectedRun}
                     token={authToken}
                     onBack={() => setSelectedRun(null)}
+                    onOpenCurrentTask={() => {
+                      setSelectedRun(null);
+                      setHistoryTask(null);
+                    }}
                   />
                 </ErrorBoundary>
               ) : (

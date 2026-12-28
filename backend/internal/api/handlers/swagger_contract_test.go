@@ -89,6 +89,36 @@ func TestGeneratedSwaggerPublishesNodeUpdateEnvelopeAndDrillUnavailable(t *testi
 	})
 }
 
+func TestGeneratedSwaggerPublishesLinkedManualBackupRevision(t *testing.T) {
+	var document generatedSwaggerContractDocument
+	if err := json.Unmarshal([]byte(docs.SwaggerInfo.ReadDoc()), &document); err != nil {
+		t.Fatalf("decode generated Swagger: %v", err)
+	}
+	trigger, ok := document.Paths["/tasks/{id}/trigger"]["post"]
+	if !ok {
+		t.Fatal("generated Swagger missing task trigger")
+	}
+	missing := map[string]bool{"expected_linked_revision": true, "expected_revision": true, "expected_policy_revision": true}
+	for _, parameter := range trigger.Parameters {
+		if missing[parameter.Name] {
+			if parameter.In != "query" || parameter.Type != "string" || parameter.Required {
+				t.Fatalf("invalid revision parameter: %+v", parameter)
+			}
+			delete(missing, parameter.Name)
+		}
+	}
+	if len(missing) != 0 {
+		t.Fatalf("generated Swagger missing revision parameters: %v", missing)
+	}
+	if _, ok := trigger.Responses["409"]; !ok {
+		t.Fatal("generated Swagger missing revision conflict response")
+	}
+	policyRevision := document.Definitions["internal_api_handlers.taskResponse"].Properties["policy_revision"]
+	if policyRevision.Type != "string" {
+		t.Fatalf("generated Swagger policy_revision type=%q", policyRevision.Type)
+	}
+}
+
 func TestGeneratedSwaggerPublishesNodeTimestampWrites(t *testing.T) {
 	var document generatedSwaggerContractDocument
 	if err := json.Unmarshal([]byte(docs.SwaggerInfo.ReadDoc()), &document); err != nil {

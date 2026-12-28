@@ -10,6 +10,10 @@ const EXACT_ERRORS: Record<string, string> = {
   "rsync export requires a directory source": "directoryRequired",
   "Rsync 捕获证据生成失败: rsync export requires a directory source": "directoryRequired",
   "数据库导出物未能纳入备份，已停止传输。Rsync 捕获证据生成失败: rsync export requires a directory source": "directoryRequired",
+  "该任务正在执行中，请勿重复触发": "alreadyRunning",
+  "任务已暂停，请先恢复后再触发": "paused",
+  "任务不存在": "missingTask",
+  "无权操作该任务": "noAccess",
   "关联节点不存在": "nodeMissing",
   "节点已归档": "nodeArchived",
   "节点处于维护窗口": "maintenance",
@@ -48,6 +52,10 @@ function knownErrorKey(error: string): string | undefined {
   return ERROR_PREFIXES.find(([prefix]) => error.startsWith(prefix))?.[1];
 }
 
+export function wasWriteProtected(error?: string): boolean {
+  return Boolean(error && knownErrorKey(error) === "writeProtected");
+}
+
 function knownErrorSummary(error: string | undefined): string | undefined {
   if (!error) return undefined;
   const redis = redisBackupError(error, i18n.t);
@@ -56,10 +64,11 @@ function knownErrorSummary(error: string | undefined): string | undefined {
   return key && i18n.t(`taskErrors.${key}`);
 }
 
-/**
- * One readable sentence for a stored task error. Unrecognised text is never shown; it is replaced by a
- * pointer to the run log. Callers decide whether a problem should be shown at all.
- */
+/** A refusal has no run log, so it needs a separate fallback. */
+export function taskRefusalSummary(error: string): string {
+  return knownErrorSummary(error) ?? i18n.t("taskErrors.refused");
+}
+
 export function taskErrorSummary(error: string | undefined): string {
   return knownErrorSummary(error) ?? i18n.t("taskErrors.unknown");
 }

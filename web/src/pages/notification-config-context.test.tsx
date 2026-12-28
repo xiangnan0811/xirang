@@ -334,7 +334,7 @@ describe("notification config context routing", () => {
       expect((await screen.findAllByRole("region", { name: "告警 E_TARGET 的投递记录" })).length).toBeGreaterThan(0);
       await waitFor(() => expect(api.getAlertDeliveries).toHaveBeenCalledWith("token-a", "alert-42"));
       await user.click(screen.getAllByRole("checkbox", { name: "选择节点 node-9 的告警 E_TARGET" })[0]);
-      expect(screen.getByText("已选择 1 条未恢复告警")).toBeInTheDocument();
+      expect(screen.getByText("已选择 1 条未解决告警")).toBeInTheDocument();
       const deliveryReads = api.getAlertDeliveries.mock.calls.length;
       const groupReads = api.getAlertGroupInfo.mock.calls.length;
 
@@ -355,7 +355,7 @@ describe("notification config context routing", () => {
       expect(screen.queryByText("目标告警正文")).not.toBeInTheDocument();
       expect(screen.queryByText("列表旧副本")).not.toBeInTheDocument();
       expect(screen.queryAllByRole("checkbox", { name: "选择节点 node-9 的告警 E_TARGET" })).toHaveLength(0);
-      expect(screen.queryByText(/已选择 \d+ 条未恢复告警/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/已选择 \d+ 条未解决告警/)).not.toBeInTheDocument();
       expect(screen.queryAllByRole("region", { name: "告警 E_TARGET 的投递记录" })).toHaveLength(0);
       expect(api.getAlertDeliveries).toHaveBeenCalledTimes(deliveryReads);
       expect(api.getAlertGroupInfo).toHaveBeenCalledTimes(groupReads);
@@ -397,7 +397,7 @@ describe("notification config context routing", () => {
       await expectCollapsedAfterRead(3);
 
       await user.click(within(targetRow()).getByRole("button", { name: "更多操作" }));
-      await user.click(await screen.findByRole("menuitem", { name: "恢复" }));
+      await user.click(await screen.findByRole("menuitem", { name: "标记解决" }));
       expect(api.resolveAlert).toHaveBeenCalledWith("token-a", "alert-42");
       await expectCollapsedAfterRead(4);
     });

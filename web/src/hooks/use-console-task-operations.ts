@@ -496,7 +496,8 @@ export function useTaskOperations({
           const receipt = protectedRoute ? await apiClient.triggerTask(t, taskID, proof) : await apiClient.triggerTaskBackup(t, taskID);
           admittedRunId = receipt?.runId;
         } catch (error) {
-          if (isStepUpRequiredError(error) || (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408)) throw error;
+          const status = error instanceof ApiError ? error.httpStatus ?? error.status : 0;
+          if (status >= 400 && status < 500 && status !== 408) throw error;
           await reconcileWrite(t, taskID, producerCurrent);
           throw new Error(i18n.t("tasks.unconfirmedRun"), { cause: error });
         }

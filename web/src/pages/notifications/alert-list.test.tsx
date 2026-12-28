@@ -322,6 +322,45 @@ describe("AlertList delivery panel config links and timeline", () => {
   });
 });
 
+describe("AlertList task guidance", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", fetchMock);
+    calls = [];
+    authState.token = "tok-admin";
+    authState.role = "admin";
+    rememberAuthIdentity("tok-admin", "admin");
+    clearAuthTransitionBarrier();
+    bumpAuthSessionGeneration();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it("links each task alert to its own task and explains that marking does not repair it", async () => {
+    const alert = await loadMappedAlert();
+    render(listUi([{ ...alert, taskId: 7 }, { ...alert, id: "alert-124", taskId: 9 }], { deliveryOpenAlertId: null }));
+    expect(screen.getByText(/告警状态只记录是否已读/)).toBeInTheDocument();
+    const links = screen.getAllByRole("link", { name: "查看任务当前状态并处理", hidden: true });
+    expect(links.map((link) => link.getAttribute("href"))).toEqual(["/app/tasks?task=7", "/app/tasks?task=9", "/app/tasks?task=7", "/app/tasks?task=9"]);
+  });
+
+  it("shows external recovery steps in the task alert details", async () => {
+    const alert = await loadMappedAlert();
+    render(listUi([{ ...alert, taskId: 7 }], { viewMode: "list" }));
+    expect(screen.getAllByText(/联系相应服务负责人处理/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/等待服务恢复后重新检查/).length).toBeGreaterThan(0);
+  });
+
+  it("does not invent a task link for a missing or invalid identity", async () => {
+    const alert = await loadMappedAlert();
+    render(listUi([{ ...alert, taskId: undefined }, { ...alert, id: "alert-124", taskId: -1 }], { deliveryOpenAlertId: null }));
+    expect(screen.queryAllByRole("link", { name: "查看任务当前状态并处理", hidden: true })).toHaveLength(0);
+  });
+});
+
 describe("AlertList grouped alert badge", () => {
   beforeEach(() => {
     vi.stubGlobal("fetch", fetchMock);

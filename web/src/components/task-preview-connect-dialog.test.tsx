@@ -5,10 +5,13 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { setLanguage } from "@/i18n";
-import { ApiError } from "@/lib/api/core";
+import { ApiError, bumpAuthSessionGeneration } from "@/lib/api/core";
+import zh from "@/i18n/locales/zh";
 import { runAxe } from "@/test/a11y-helpers";
 import type { CatalogStatus, TaskRecord } from "@/types/domain";
 import { TaskPreviewConnectDialog } from "./task-preview-connect-dialog";
+
+const connectText = zh.tasks.linkContinue;
 
 function LocationDisplay() {
   const location = useLocation();
@@ -720,6 +723,123 @@ describe("TaskPreviewConnectDialog", () => {
       await userEvent.keyboard("{Escape}");
       expect(onOpenChange).toHaveBeenCalledWith(false);
       expect(onConnected).toHaveBeenCalledTimes(1);
+    });
+
+    describe("link and back up", () => {
+      const linkedTask: TaskRecord = {
+        ...blocked,
+        rsyncPublication: { ...blocked.rsyncPublication!, previewRecoveryPointId: pointId, previewBrowseState: "indexing" },
+      };
+      const chooseAndConfirm = async () => {
+        const choice = await screen.findByRole("radio", { name: new RegExp(connectText.linkAndBackup) });
+        await waitFor(() => expect(choice).toBeEnabled());
+        await userEvent.click(choice);
+        await userEvent.click(screen.getByRole("button", { name: connectText.confirm }));
+      };
+      beforeEach(async () => {
+        await setLanguage("zh");
+        apiClientMock.connectBackupRepository.mockResolvedValue(mutationResult());
+        apiClientMock.getRecoveryPointCatalogStatus.mockResolvedValue(catalogStatus());
+      });
+
+      it("withdraws a continuation when an updated task is paused", async () => {
+        const props = { canBackupLinkedTask: true, onBackupLinkedTask: vi.fn() };
+        const view = render(linkDialog(props));
+        const choice = screen.getByRole("radio", { name: new RegExp(connectText.linkAndBackup) });
+        await waitFor(() => expect(choice).toBeEnabled());
+        await userEvent.click(choice);
+        view.rerender(linkDialog({ ...props, task: { ...blocked, enabled: false } }));
+        expect(choice).toBeDisabled();
+        expect(screen.getByRole("radio", { name: connectText.linkOnly })).toBeChecked();
+        expect(screen.getByText(connectText.unavailable)).toBeInTheDocument();
+        expect(props.onBackupLinkedTask).not.toHaveBeenCalled();
+      });
+
+      it("defaults to link only and does not request a backup", async () => {
+        const onBackupLinkedTask = vi.fn();
+        render(linkDialog({ canBackupLinkedTask: true, onBackupLinkedTask }));
+        await waitFor(() => expect(confirmButton()).toBeEnabled());
+        expect(screen.getByRole("radio", { name: connectText.linkOnly })).toBeChecked();
+        await userEvent.click(confirmButton());
+        await screen.findByText(/关联已保存/);
+        expect(onBackupLinkedTask).not.toHaveBeenCalled();
+      });
+
+      it("passes the verified fresh task to the backup callback without waiting for indexing", async () => {
+        const onBackupLinkedTask = vi.fn().mockResolvedValue(48);
+        const onReloadTask = vi.fn().mockResolvedValueOnce(blocked).mockResolvedValueOnce(linkedTask);
+        // The configured ES2022 library does not include Promise.withResolvers.
+        apiClientMock.getRecoveryPointCatalogStatus.mockImplementation(() => new Promise(() => undefined));
+        render(linkDialog({ canBackupLinkedTask: true, onBackupLinkedTask, onReloadTask }));
+        await chooseAndConfirm();
+        await waitFor(() => expect(onBackupLinkedTask).toHaveBeenCalledExactlyOnceWith(linkedTask));
+        expect(await screen.findByText(connectText.started)).toBeInTheDocument();
+      });
+
+      it.each([
+        ["different task", { id: 8 }],
+        ["different revision", { revision: "102" }],
+        ["different node", { nodeId: 9 }],
+        ["different target", { rsyncTarget: "/other" }],
+        ["different policy", { policyId: 3 }],
+        ["disabled task", { enabled: false }],
+        ["disabled policy", { policyEnabled: false }],
+        ["active run", { hasActiveRun: true }],
+        ["dependency", { dependsOnTaskId: 3 }],
+        ["missing link evidence", { rsyncPublication: blocked.rsyncPublication }],
+        ["different link evidence", { rsyncPublication: { ...linkedTask.rsyncPublication!, previewRecoveryPointId: "3".repeat(32) } }],
+      ])("does not start when the fresh task has %s", async (_label, change) => {
+        const onBackupLinkedTask = vi.fn();
+        const onReloadTask = vi.fn().mockResolvedValueOnce(blocked).mockResolvedValueOnce({ ...linkedTask, ...change });
+        render(linkDialog({ canBackupLinkedTask: true, onBackupLinkedTask, onReloadTask }));
+        await chooseAndConfirm();
+        expect(await screen.findByText(connectText.notStarted)).toBeInTheDocument();
+        expect(onBackupLinkedTask).not.toHaveBeenCalled();
+      });
+
+      it.each(["permission", "task", "unmount", "close", "session"])("does not continue when %s changes while reloading", async (change) => {
+        // The configured ES2022 library does not include Promise.withResolvers.
+        let resolveFresh!: (value: TaskRecord) => void;
+        const onReloadTask = vi.fn().mockResolvedValueOnce(blocked).mockImplementationOnce(() => new Promise((resolve) => { resolveFresh = resolve; }));
+        const onBackupLinkedTask = vi.fn();
+        const props = { canBackupLinkedTask: true, onBackupLinkedTask, onReloadTask };
+        const view = render(linkDialog(props));
+        await chooseAndConfirm();
+        await screen.findByText(connectText.checking);
+        if (change === "permission") view.rerender(linkDialog({ ...props, canBackupLinkedTask: false }));
+        if (change === "task") view.rerender(linkDialog({ ...props, task: { ...blocked, hasActiveRun: true } }));
+        if (change === "unmount") view.unmount();
+        if (change === "close") await userEvent.keyboard("{Escape}");
+        if (change === "session") act(() => { bumpAuthSessionGeneration(); });
+        await act(async () => resolveFresh(linkedTask));
+        expect(onBackupLinkedTask).not.toHaveBeenCalled();
+      });
+
+      it("does not continue or automatically relink after an unknown link outcome", async () => {
+        apiClientMock.connectBackupRepository.mockRejectedValueOnce(new ApiError(502, "PRIVATE", null));
+        const onBackupLinkedTask = vi.fn();
+        render(linkDialog({ canBackupLinkedTask: true, onBackupLinkedTask }));
+        await chooseAndConfirm();
+        expect(await screen.findByRole("button", { name: "重新核对" })).toBeEnabled();
+        expect(apiClientMock.connectBackupRepository).toHaveBeenCalledTimes(1);
+        expect(onBackupLinkedTask).not.toHaveBeenCalled();
+      });
+
+      it("does not offer a continuation without administrator permission", async () => {
+        render(linkDialog({ canBackupLinkedTask: false, onBackupLinkedTask: vi.fn() }));
+        const choice = await screen.findByRole("radio", { name: new RegExp(connectText.linkAndBackup) });
+        expect(choice).toBeDisabled();
+      });
+
+      it.each([undefined, new Error("network")])("does not replay an unconfirmed backup outcome", async (result) => {
+        const onBackupLinkedTask = result instanceof Error ? vi.fn().mockRejectedValue(result) : vi.fn().mockResolvedValue(result);
+        const onReloadTask = vi.fn().mockResolvedValueOnce(blocked).mockResolvedValueOnce(linkedTask);
+        render(linkDialog({ canBackupLinkedTask: true, onBackupLinkedTask, onReloadTask }));
+        await chooseAndConfirm();
+        expect(await screen.findByText(connectText.unknown)).toBeInTheDocument();
+        expect(onBackupLinkedTask).toHaveBeenCalledTimes(1);
+        expect(apiClientMock.connectBackupRepository).toHaveBeenCalledTimes(1);
+      });
     });
   });
 });

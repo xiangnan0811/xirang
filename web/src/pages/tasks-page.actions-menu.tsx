@@ -47,6 +47,7 @@ import type { TaskRecord } from "@/types/domain";
 export type TaskActionsMenuProps = {
   task: TaskRecord;
   pendingAction?: TaskPendingAction;
+  reviewStorage?: boolean;
   canWriteTasks: boolean;
   canTriggerTasks: boolean;
   canConnectTaskPreview: boolean;
@@ -76,6 +77,7 @@ export type TaskActionsMenuProps = {
 export function TaskActionsMenu({
   task,
   pendingAction,
+  reviewStorage = false,
   canWriteTasks,
   canTriggerTasks,
   canConnectTaskPreview,
@@ -107,8 +109,9 @@ export function TaskActionsMenu({
   const iconButtonClass = "size-8 text-muted-foreground hover:bg-accent hover:text-foreground";
 
   const repair = onOpenDatabaseRepair ? databaseRepair : undefined;
-  const primaryAction = resolveTaskPrimaryAction(task, repair);
-  const showSecondaryRun = canTriggerTasks && offersSecondaryRun(task, repair);
+  const action = resolveTaskPrimaryAction(task, repair);
+  const primaryAction = reviewStorage && (action === "retry" || action === "trigger") ? null : action;
+  const showSecondaryRun = canTriggerTasks && !reviewStorage && offersSecondaryRun(task, repair);
   const showPrimaryAction = canWriteTasks || canTriggerTasks;
   const files = taskFilesEntry(task, { canConnectTaskPreview, canBrowseBackupData });
   const showRsyncVersioning = canManageTaskRsyncVersioning(task, canManageRsyncVersioning);

@@ -6,6 +6,7 @@ import { TaskBackupFilesImpact } from "@/features/backup-assets/task-backup-file
 import type { BackupGaIssueCode } from "@/lib/api/backup-ga-api";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
+import { backupRisk } from "@/pages/tasks-page.utils";
 import { TaskLinkBackupAction } from "@/pages/tasks-page.link-backup";
 import {
   TaskActiveProgress,
@@ -170,6 +171,7 @@ const TaskCard = React.memo(function TaskCard({
       <div className="mt-auto border-t border-border/50 pt-3">
         <TaskActionsMenu
           layout="card"
+          reviewStorage={backupRisk(assetIssues) === "mismatch"}
           task={task}
           pendingAction={pendingAction}
           canWriteTasks={canWriteTasks}

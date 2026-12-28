@@ -18812,7 +18812,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "立即手动触发任务执行，返回新创建的 run_id。mode=backup 尝试普通备份；需要保护的任务返回 STEP_UP_REQUIRED，客户端应通过默认模式完成二次验证和授权后重试。",
+                "description": "立即手动触发任务执行，返回新创建的 run_id。mode=backup 尝试普通备份；需要保护的任务返回 STEP_UP_REQUIRED，客户端应通过默认模式完成二次验证和授权后重试。\n管理员可在 mode=backup 时传入关联后的任务版本，要求任务仍为已启用、空闲、无策略的普通旧版 Rsync 且存在活动仓库关联；版本或关联不再符合要求时返回 409。\n受保护流程可传 expected_revision；任务关联策略时必须同时传 expected_policy_revision，任务及策略版本未改变且策略启用时才触发。保留二次验证和凭据授权，不可与 mode 或 expected_linked_revision 同时使用。",
                 "produces": [
                     "application/json"
                 ],
@@ -18832,6 +18832,24 @@ const docTemplate = `{
                         "type": "string",
                         "description": "使用 backup 尝试普通备份；省略或其他值使用受保护的触发流程",
                         "name": "mode",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "仅 mode=backup：关联后任务的规范十进制 revision，仅管理员可用",
+                        "name": "expected_linked_revision",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "仅受保护触发流程：任务的规范十进制 revision",
+                        "name": "expected_revision",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "仅与 expected_revision 同时使用：关联策略的规范十进制 policy_revision",
+                        "name": "expected_policy_revision",
                         "in": "query"
                     }
                 ],
@@ -18856,6 +18874,12 @@ const docTemplate = `{
                     },
                     "403": {
                         "description": "权限拒绝，或 data.error_code=STEP_UP_REQUIRED 的条件验证挑战",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "任务版本、关联或状态已变化",
                         "schema": {
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
@@ -23855,6 +23879,9 @@ const docTemplate = `{
                 },
                 "policy_id": {
                     "type": "integer"
+                },
+                "policy_revision": {
+                    "type": "string"
                 },
                 "progress": {
                     "type": "integer"

@@ -19,11 +19,15 @@ var (
 	ErrManualBackupStepUpRequired       = errors.New("manual backup requires step-up")
 	ErrManualBackupForbidden            = errors.New("manual backup forbidden")
 	ErrManualBackupAdmissionUnavailable = errors.New("manual backup admission unavailable")
+	ErrManualBackupLinkedConflict       = errors.New("linked task changed or is no longer eligible")
 )
 
 type manualBackupAdmission struct {
-	userID uint
-	role   string
+	userID                 uint
+	role                   string
+	expectedLinkedRevision string
+	expectedRevision       string
+	expectedPolicyRevision string
 }
 
 // authorizeManualBackupTx classifies only the locked persisted task and policy.
@@ -31,6 +35,26 @@ type manualBackupAdmission struct {
 func authorizeManualBackupTx(tx *gorm.DB, task model.Task, admission manualBackupAdmission) error {
 	if admission.userID == 0 || (admission.role != "admin" && admission.role != "operator") {
 		return ErrManualBackupForbidden
+	}
+	if admission.expectedLinkedRevision != "" {
+		if admission.role != "admin" {
+			return ErrManualBackupForbidden
+		}
+		if TaskRevision(task) != admission.expectedLinkedRevision || !task.Enabled ||
+			ParseStatus(task.Status) == StatusRunning || ParseStatus(task.Status) == StatusRetrying ||
+			task.PolicyID != nil || task.Policy != nil || !isLegacyMutableRsyncTask(task) {
+			return ErrManualBackupLinkedConflict
+		}
+		var link model.TaskRepositoryLink
+		result := tx.Select("id", "repository_id").Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where("task_id = ? AND unlinked_at IS NULL AND publication_mode = ?", task.ID, backupasset.PublicationLegacyMutable).
+			Limit(1).Find(&link)
+		if result.Error != nil {
+			return fmt.Errorf("%w: query linked repository: %w", ErrManualBackupAdmissionUnavailable, result.Error)
+		}
+		if result.RowsAffected != 1 {
+			return ErrManualBackupLinkedConflict
+		}
 	}
 	if admission.role == "operator" {
 		var owner struct {

@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { useState } from "react";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
@@ -49,6 +50,7 @@ vi.mock("@/context/nodes-context.hooks", () => ({
 }));
 vi.mock("@/context/tasks-context.hooks", () => ({
   useTasksContext: () => tasksRef.current,
+  useTaskReceipts: () => useState([]),
 }));
 vi.mock("@/context/policies-context.hooks", () => ({
   usePoliciesContext: () => policiesRef.current,

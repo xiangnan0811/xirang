@@ -4,7 +4,7 @@ import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews"
 import { cronTimezoneNoteKey, describeCron } from "@/lib/cron-utils";
 import { formatTaskDuration, formatUtcOffset } from "@/lib/date-utils";
 import { getTaskStatusMeta } from "@/lib/status";
-import { taskErrorSummary } from "@/lib/task-error-summary";
+import { taskErrorSummary, wasWriteProtected } from "@/lib/task-error-summary";
 import { cn } from "@/lib/utils";
 import { resolveTaskDisplayState, type TaskDisplayState } from "@/pages/tasks-page.actions-menu.utils";
 import {
@@ -136,6 +136,9 @@ export function TaskStatusNote({ task }: { task: TaskRecord }) {
         >
           {error}
         </p>
+      ) : null}
+      {error && wasWriteProtected(task.lastError) && !task.rsyncPublication?.previewRecoveryPointId ? (
+        <p className="break-words text-muted-foreground">{t("tasks.storageReview.protectedHistory")}</p>
       ) : null}
       {repairNote ? <p className="break-words text-muted-foreground">{repairNote}</p> : null}
     </div>

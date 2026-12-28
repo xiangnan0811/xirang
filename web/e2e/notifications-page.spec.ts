@@ -235,6 +235,32 @@ async function expectNoHorizontalOverflow(page: Page, card: Locator, width: numb
   expect(box!.x + box!.width).toBeLessThanOrEqual(width + 1);
 }
 
+test("an alert routes to the current task without retrying it on a phone", async ({ page }) => {
+  const unread = createSharedUnread();
+  unread.setMode("success");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedAdminSession(page, "zh");
+  await installNotificationsRoutes(page, unread);
+  await page.route(/\/api\/v1\/alerts(?:\?.*)?$/, (route) => route.fulfill(paginated([{
+    id: 9, task_id: 905, task_run_id: 22, node_id: 17, node_name: "test", policy_name: "RSSHub",
+    error_code: "E_BACKUP", severity: "critical", status: "open", message: "Backup failed",
+    triggered_at: new Date().toISOString(), retryable: true,
+  }])));
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().includes("/trigger")) writes.push(request.url());
+  });
+  await page.goto("/app/notifications");
+  const link = page.getByRole("link", { name: "查看任务当前状态并处理" });
+  await expect(link).toBeVisible();
+  await expect(page.getByText(/告警状态只记录/).first()).toBeVisible();
+  expect(await link.evaluate((element) => element.parentElement!.clientWidth)).toBeGreaterThan(180);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await link.press("Enter");
+  await expect(page).toHaveURL(/\/app\/tasks\?task=905$/);
+  expect(writes).toEqual([]);
+});
+
 for (const scenario of scenarios) {
   test(`unread counts show an error, then pending zero, without overflow in ${scenario.language} at ${scenario.width}x${scenario.height}`, async ({ page }) => {
     const unread = createSharedUnread();

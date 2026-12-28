@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import { NotificationConfigLink } from "@/components/notification-config-links";
 import { BellRing, Loader2 } from "lucide-react";
 import { CreateSilenceDialog } from "@/components/create-silence-dialog";
@@ -49,6 +50,11 @@ import type { ViewMode } from "@/components/ui/view-mode-toggle";
 import { AlertFilters } from "./alert-filters";
 import { SILENCE_ALERT_TRIGGER_ATTRIBUTE } from "./alert-bulk-actions";
 import { AlertList } from "./alert-list";
+import { taskRunBlock } from "@/pages/tasks-page.actions-menu.utils";
+import { backupRisk } from "@/pages/tasks-page.utils";
+import { createBackupGaApi } from "@/lib/api/backup-ga-api";
+import { indexBackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
+import type { TaskRecord } from "@/types/domain";
 
 type SortField = "triggered_at" | "severity" | "status" | "node_name";
 type UnsupportedSilenceReason = Extract<QuickSilenceSelection, { kind: "unsupported" }>["reason"];
@@ -154,6 +160,17 @@ type AlertCenterProps = {
 
 type AlertConfirm = ReturnType<typeof useConfirm>["confirm"];
 
+type RetryNotice = { taskId: number; kind: "check" | "unknown" | "submitted"; runId?: number };
+
+function retryTaskEligible(task: TaskRecord, taskId: number, nodeId: number): boolean {
+  if (task.id !== taskId || !Number.isSafeInteger(task.nodeId) || task.nodeId <= 0
+    || (nodeId > 0 && task.nodeId !== nodeId)
+    || typeof task.revision !== "string" || !/^[1-9]\d*$/.test(task.revision)
+    || (task.policyId != null && !task.policyRevision)
+    || taskRunBlock(task) !== null) return false;
+  return true;
+}
+
 function AlertWriteConfirm({ confirmRef }: { confirmRef: { current: AlertConfirm | null } }) {
   const { confirm, dialog } = useConfirm();
   useEffect(() => {
@@ -234,6 +251,14 @@ function AlertCenterSession({
     canRetryDelivery,
   });
   const confirmRef = useRef<AlertConfirm | null>(null);
+  const retryFlightRef = useRef(false);
+  const [retryBusy, setRetryBusy] = useState(false);
+  const [retryNotices, setRetryNotices] = useState<RetryNotice[]>([]);
+  const retryOutcome = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (retryNotices.length) retryOutcome.current?.focus();
+  }, [retryNotices]);
+  const unknownRetryTaskIds = new Set(retryNotices.filter((notice) => notice.kind === "unknown").map((notice) => notice.taskId));
   const mountedRef = useRef(true);
   const capsRef = useRef({ canWriteAlerts, canTriggerTasks, canRetryDelivery });
   const authIdentityRef = useRef({ role: authRole, token });
@@ -599,7 +624,7 @@ function AlertCenterSession({
     if (!requestConfirm) return;
     const ok = await requestConfirm({
       title: t("notifications.resolveNodeConfirmTitle"),
-      description: t("notifications.resolveNodeConfirmDesc", { node: alert.nodeName }),
+      description: `${t("notifications.resolveNodeConfirmDesc", { node: alert.nodeName })} ${t("tasks.executionGuidance.alertMeaning")}`,
       confirmText: t("notifications.resolveNodeConfirmAction"),
     });
     if (!ok || !isCurrentSession(generation) || !capsRef.current.canWriteAlerts) return;
@@ -621,11 +646,9 @@ function AlertCenterSession({
   };
 
   const handleRetry = async (alert: AlertRecord) => {
-    if (!capsRef.current.canTriggerTasks) return;
-    if (!alert.taskId) {
-      toast.error(t("notifications.noAlertTask"));
-      return;
-    }
+    const taskId = alert.taskId;
+    if (!capsRef.current.canTriggerTasks || retryFlightRef.current || !alert.retryable || alert.status === "resolved"
+      || !taskId || !Number.isSafeInteger(taskId) || taskId <= 0 || unknownRetryTaskIds.has(taskId)) return;
     if (sensitiveStepUpBlock({ token, totpEnabled }) !== "ready") return;
     const generation = sessionGenerationRef.current;
     const authGeneration = getAuthSessionGeneration();
@@ -634,33 +657,88 @@ function AlertCenterSession({
       && getAuthSessionGeneration() === authGeneration
       && capsRef.current.canTriggerTasks;
     if (!retryStillCurrent()) return;
-    const taskId = alert.taskId;
-    let triggered = false;
+    const notice = (kind: RetryNotice["kind"], runId?: number) => {
+      if (retryStillCurrent()) setRetryNotices((current) => [...current.filter((entry) => entry.taskId !== taskId), { taskId, kind, runId }]);
+    };
+    retryFlightRef.current = true;
+    setRetryBusy(true);
+    let writeAttempted = false;
+    const reviewTask = async () => {
+      const task = await apiClient.getTask(token, taskId);
+      if (!retryStillCurrent() || !retryTaskEligible(task, taskId, alert.nodeId)) return null;
+      if (authRole === "admin" && (task.executorType === "rsync" || task.executorType === "restic" || task.executorType === "rclone")) {
+        const status = await createBackupGaApi().getReadiness(token);
+        if (backupRisk(indexBackupAssetsTaskIssues(status).get(taskId))) return null;
+      }
+      return task;
+    };
     try {
+      const reviewed = await reviewTask();
+      if (!retryStillCurrent()) return;
+      if (!reviewed) { notice("check"); return; }
+      const confirm = confirmRef.current;
+      if (!confirm) return;
+      const confirmed = await confirm({
+        title: t("tasks.executionGuidance.retryConfirmTitle"),
+        description: [
+          t("tasks.executionGuidance.retryConfirmDescription", {
+            id: taskId, name: reviewed.name || reviewed.policyName || `#${taskId}`,
+            node: reviewed.nodeName || `#${reviewed.nodeId}`,
+          }),
+          t("tasks.executionGuidance.retryScope", {
+            policy: reviewed.policyName || t("tasks.executionGuidance.retryUnspecified"),
+            executor: reviewed.executorType || t("tasks.executionGuidance.retryUnspecified"),
+          }),
+        ].join(" "),
+        confirmText: t("tasks.executionGuidance.retryConfirmAction"),
+      });
+      if (!confirmed || !retryStillCurrent()) return;
       await withStepUp(async (proof) => {
+        if (!retryStillCurrent() || writeAttempted) return;
+        await apiClient.requestTaskManualTriggerCredentialGrant(token, {
+          taskId, reason: t("tasks.manualTriggerGrantReason", { id: taskId }), requestedTtlSeconds: 600,
+        }, proof);
         if (!retryStillCurrent()) return;
+        const latest = await reviewTask();
+        if (!retryStillCurrent()) return;
+        if (!latest
+          || reviewed.revision !== latest.revision || reviewed.nodeId !== latest.nodeId
+          || reviewed.policyId !== latest.policyId || reviewed.policyRevision !== latest.policyRevision || reviewed.policyEnabled !== latest.policyEnabled
+          || reviewed.dependsOnTaskId !== latest.dependsOnTaskId || reviewed.enabled !== latest.enabled
+          || reviewed.archived !== latest.archived || reviewed.executorType !== latest.executorType) { notice("check"); return; }
+        writeAttempted = true;
         try {
-          await apiClient.requestTaskManualTriggerCredentialGrant(token, {
-            taskId,
-            reason: t("tasks.manualTriggerGrantReason", { id: taskId }),
-            requestedTtlSeconds: 600,
-          }, proof);
+          const receipt = await apiClient.triggerTask(token, taskId, proof, reviewed.revision, reviewed.policyRevision);
           if (!retryStillCurrent()) return;
-          await apiClient.triggerTask(token, taskId, proof);
-          if (!retryStillCurrent()) return;
-          triggered = true;
+          if (typeof receipt?.runId === "number" && Number.isSafeInteger(receipt.runId) && receipt.runId > 0) {
+            notice("submitted", receipt.runId);
+            return;
+          }
         } catch (error) {
           if (!retryStillCurrent()) return;
-          throw error;
+          // Never let a response from a submitted write reach the step-up hook's replay path.
+          if (error instanceof ApiError && error.httpStatus !== undefined && error.httpStatus >= 400
+            && error.httpStatus < 500 && error.httpStatus !== 408) {
+            notice("check");
+            return;
+          }
         }
+        if (!retryStillCurrent()) return;
+        notice("unknown");
+        // Read back the task only; it cannot identify this particular attempted run.
+        await apiClient.getTask(token, taskId).catch(() => null);
       });
-      if (!triggered || !retryStillCurrent()) return;
-      toast.success(t("notifications.retryTriggered", { id: taskId }));
-      setReload((value) => value + 1);
-      onAlertMutated?.();
-    } catch (err) {
+    } catch {
       if (!retryStillCurrent()) return;
-      toast.error(getErrorMessage(err));
+      if (writeAttempted) {
+        notice("unknown");
+        await apiClient.getTask(token, taskId).catch(() => null);
+      } else {
+        notice("check");
+      }
+    } finally {
+      retryFlightRef.current = false;
+      if (retryStillCurrent()) setRetryBusy(false);
     }
   };
 
@@ -790,6 +868,20 @@ function AlertCenterSession({
           </NotificationConfigLink>
         </div>
       ) : null}
+      {retryNotices.map((entry) => (
+        <div key={entry.taskId} role="status" tabIndex={-1} ref={entry === retryNotices.at(-1) ? retryOutcome : undefined}
+          className="mb-3 space-y-1 rounded-md border border-border bg-card px-3 py-2 text-sm">
+          <p>{entry.kind === "submitted"
+            ? t("tasks.executionGuidance.retrySubmitted", { id: entry.taskId, runId: entry.runId })
+            : t(entry.kind === "unknown" ? "tasks.executionGuidance.retryUnknown" : "tasks.executionGuidance.retryCheckTask", { id: entry.taskId })}</p>
+          <div className="flex flex-wrap gap-2">
+            <Link className="text-primary underline" to={`/app/tasks?task=${entry.taskId}`}>{t("tasks.executionGuidance.currentTask")}</Link>
+            {entry.kind === "submitted" && entry.runId ? (
+              <Link className="text-primary underline" to={`/app/logs?task=${entry.taskId}&run=${entry.runId}`}>{t("tasks.executionGuidance.retryViewLogs")}</Link>
+            ) : null}
+          </div>
+        </div>
+      ))}
       <DataSurfaceHeader
         title={t("notifications.alertCenterTitle")}
         description={t("notifications.alertCenterDesc", { total })}
@@ -828,7 +920,7 @@ function AlertCenterSession({
         {canWriteAlerts && selectedAlertIds.length > 0 ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2">
             <span className="text-sm text-muted-foreground">
-              {t("notifications.selectedAlerts", { count: selectedAlertIds.length })}
+              <span>{t("notifications.selectedAlerts", { count: selectedAlertIds.length })}</span> {t("tasks.executionGuidance.alertMeaning")}
             </span>
             <div className="flex items-center gap-2">
               <Button
@@ -881,6 +973,8 @@ function AlertCenterSession({
             bulkResolving={bulkResolving}
             canWriteAlerts={canWriteAlerts}
             canTriggerTasks={canTriggerTasks}
+            retryBusy={retryBusy}
+            unknownRetryTaskIds={unknownRetryTaskIds}
             canRetryDelivery={canRetryDelivery}
             canManageSilences={canManageSilences}
             onSelectionChange={handleSelectionChange}
@@ -907,7 +1001,7 @@ function AlertCenterSession({
       </DataSurfaceContent>
 
       <DataSurfaceFooter>
-        {canWriteAlerts ? <AlertWriteConfirm key={`${authRole}:${canTriggerTasks}:${canRetryDelivery}`} confirmRef={confirmRef} /> : null}
+        {canWriteAlerts || canTriggerTasks ? <AlertWriteConfirm key={`${authRole}:${canTriggerTasks}:${canRetryDelivery}`} confirmRef={confirmRef} /> : null}
         <Pagination
           page={page}
           pageSize={pageSize}

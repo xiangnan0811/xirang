@@ -1,4 +1,4 @@
-import { createContext } from "react";
+import { createContext, type Dispatch, type SetStateAction } from "react";
 import type { LogEvent, NewTaskInput, TaskRecord, UpdateTaskInput } from "@/types/domain";
 
 export interface TasksContextValue {
@@ -26,3 +26,6 @@ export interface TasksContextValue {
 };
 
 export const TasksContext = createContext<TasksContextValue | null>(null);
+
+export type TaskReceipt = { taskId: number; runId?: number; error?: string; skipped?: string };
+export const TaskReceiptContext = createContext<[TaskReceipt[], Dispatch<SetStateAction<TaskReceipt[]>>] | null>(null);

@@ -1,5 +1,6 @@
 import type { MutableRefObject, Ref } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import { ChevronDown, ChevronUp, Loader2 } from "lucide-react";
 import { alertStatusMeta } from "@/pages/notifications-page.utils";
 import { Badge } from "@/components/ui/badge";
@@ -37,6 +38,8 @@ export type AlertListProps = {
   bulkResolving: boolean;
   canWriteAlerts: boolean;
   canTriggerTasks: boolean;
+  retryBusy?: boolean;
+  unknownRetryTaskIds?: ReadonlySet<number>;
   canRetryDelivery: boolean;
   canManageSilences: boolean;
   onSelectionChange: (alertId: string, selected: boolean) => void;
@@ -73,6 +76,8 @@ export function AlertList({
   bulkResolving,
   canWriteAlerts,
   canTriggerTasks,
+  retryBusy = false,
+  unknownRetryTaskIds,
   canRetryDelivery,
   canManageSilences,
   onSelectionChange,
@@ -114,6 +119,19 @@ export function AlertList({
       }
     },
   });
+
+  const taskGuidance = (alert: AlertRecord) => {
+    const taskId = alert.taskId;
+    if (!Number.isSafeInteger(taskId) || !taskId || taskId <= 0) return null;
+    return (
+      <div className="mt-1 space-y-1 text-xs text-muted-foreground">
+        <p>{t("tasks.executionGuidance.alertHistory")}</p>
+        <Link className="text-primary underline" to={`/app/tasks?task=${taskId}`}>
+          {t("tasks.executionGuidance.alertTask")}
+        </Link>
+      </div>
+    );
+  };
 
   // --- 投递记录面板 ---
   const getDeliveryStatusMeta = (status: AlertDeliveryRecord["status"]) => {
@@ -215,6 +233,11 @@ export function AlertList({
           <p className="text-xs text-muted-foreground">{t("notifications.noDeliveryRecords")}</p>
         )}
         {numericId !== null ? <AlertEscalationTimeline token={token} alertId={numericId} /> : null}
+        <p className="mt-2 text-xs text-muted-foreground">{t("tasks.executionGuidance.alertMeaning")}</p>
+        {taskGuidance(alert)}
+        {Number.isSafeInteger(alert.taskId) && alert.taskId && alert.taskId > 0 ? (
+          <p className="mt-2 text-xs text-muted-foreground">{t("tasks.executionGuidance.nextSteps")}</p>
+        ) : null}
         <NotificationConfigLinks alertId={alert.id} />
         <AlertEscalationPreview
           token={token}
@@ -242,7 +265,7 @@ export function AlertList({
             className="rounded-lg border border-border bg-card shadow-sm overflow-hidden relative group p-4 transition-colors hover:bg-muted/10"
           >
             <div className={`absolute top-0 left-0 w-1.5 h-full ${toneClass} opacity-60 group-hover:opacity-100 transition-opacity`} />
-            <div className="flex flex-wrap items-start justify-between gap-2 pl-2">
+            <div className="flex flex-col flex-wrap items-start justify-between gap-2 pl-2 sm:flex-row">
               <div className="flex-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   {canWriteAlerts ? (
@@ -272,6 +295,7 @@ export function AlertList({
                   ) : null}
                 </div>
                 <p className="mt-1.5 text-sm">{alert.message}</p>
+                {taskGuidance(alert)}
                 <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                   {alert.taskId ? (
                     <span>{t("notifications.taskLabel", { id: alert.taskId })}{alert.taskRunId ? ` ${t("notifications.taskRunLabel", { id: alert.taskRunId })}` : ""}</span>
@@ -288,6 +312,8 @@ export function AlertList({
                   deliveryOpen={deliveryOpenAlertId === alert.id}
                   canWriteAlerts={canWriteAlerts}
                   canTriggerTasks={canTriggerTasks}
+                  retryBusy={retryBusy}
+                  retryDisabled={Boolean(alert.taskId && unknownRetryTaskIds?.has(alert.taskId))}
                   canManageSilences={canManageSilences}
                   onRetry={onRetry}
                   onAck={onAck}
@@ -382,6 +408,7 @@ export function AlertList({
                       </Badge>
                     ) : null}
                   </div>
+                  {taskGuidance(alert)}
                 </td>
                 <td className="px-3 py-2.5 text-muted-foreground text-xs">{alert.policyName}</td>
                 <td className="px-3 py-2.5 text-muted-foreground text-xs">{alert.triggeredAt}</td>
@@ -394,6 +421,8 @@ export function AlertList({
                     deliveryOpen={deliveryOpenAlertId === alert.id}
                     canWriteAlerts={canWriteAlerts}
                     canTriggerTasks={canTriggerTasks}
+                    retryBusy={retryBusy}
+                  retryDisabled={Boolean(alert.taskId && unknownRetryTaskIds?.has(alert.taskId))}
                     canManageSilences={canManageSilences}
                     onRetry={onRetry}
                     onAck={onAck}
@@ -419,6 +448,7 @@ export function AlertList({
 
   return (
     <div ref={silenceFocusScopeRef} data-silence-focus-scope="">
+      <p className="mb-2 text-xs text-muted-foreground">{t("tasks.executionGuidance.alertMeaning")}</p>
       {/* 移动端始终卡片，桌面端按 viewMode 切换 */}
       <div className="md:hidden">
         {renderCardView(alerts)}
