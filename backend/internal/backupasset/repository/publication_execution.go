@@ -168,8 +168,10 @@ func (service *PublicationService) prepareDisabled(ctx context.Context, run publ
 		_ = token.Close()
 		return nil, err
 	}
+	var bootstrapErr error
 	if token.Mode() != publication.AdmissionManaged && protectionReason == "installation_managed_history" && bindingProviderForTask(run.Task) == backupasset.ProviderRsync && service.bootstrapRepository != nil {
-		if err := service.authorizeIsolatedRsyncBackup(ctx, run); err == nil {
+		bootstrapErr = service.authorizeIsolatedRsyncBackup(ctx, run)
+		if bootstrapErr == nil {
 			return newPublicationExecution(service, publication.ModeCompatibility, token, nil, nil, ctx), nil
 		}
 	}
@@ -177,7 +179,7 @@ func (service *PublicationService) prepareDisabled(ctx context.Context, run publ
 		service.metrics.ObserveLegacyBlocked(publication.OperationLegacyBackup)
 		_ = token.Close()
 		if protectionReason != "" {
-			return nil, newLegacyFallbackBlocked(protectionReason)
+			return nil, legacyFallbackAfterIsolatedRsync(protectionReason, bootstrapErr)
 		}
 		return nil, fmt.Errorf("%w: %s", backupasset.ErrForbidden, backupasset.FailureLegacyFallbackBlocked)
 	}

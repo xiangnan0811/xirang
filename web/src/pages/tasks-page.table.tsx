@@ -5,6 +5,7 @@ import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
 import { TaskBackupFilesImpact } from "@/features/backup-assets/task-backup-files-impact";
 import { cn } from "@/lib/utils";
 import { TaskActionsMenu } from "@/pages/tasks-page.actions-menu";
+import { TaskLinkBackupAction } from "@/pages/tasks-page.link-backup";
 import {
   TaskActiveProgress,
   TaskIdentity,
@@ -159,6 +160,14 @@ export const TasksTable = React.memo(function TasksTable({
                     <TaskStatusSummary task={task} databaseRepair={databaseRepair} />
                     <TaskStatusNote task={task} />
                     <TaskBackupFilesImpact codes={assetIssues?.get(task.id)} />
+                    <TaskLinkBackupAction
+                      className="pt-1"
+                      task={task}
+                      codes={assetIssues?.get(task.id)}
+                      canConnectTaskPreview={canConnectTaskPreview}
+                      disabled={Boolean(pendingByTaskId[task.id])}
+                      onLink={(target, opener) => onConnectTaskPreview(target, opener, "link")}
+                    />
                   </td>
 
                   <td className="min-w-[195px] px-3 py-2.5 align-top">

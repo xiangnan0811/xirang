@@ -64,6 +64,9 @@ func (service *PublicationService) authorizeIsolatedRsyncBackup(ctx context.Cont
 		}
 		var grant autoLinkGrant
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&grant, "task_id = ?", task.ID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return backupasset.ErrIsolatedRsyncGrantMissing
+			}
 			return err
 		}
 		var actor struct{ Role string }
@@ -131,6 +134,26 @@ func (service *PublicationService) authorizeIsolatedRsyncBackup(ctx context.Cont
 		return err
 	}
 	return service.db.WithContext(ctx).Transaction(validate)
+}
+
+// isolatedRsyncGrantBlocked preserves the public legacy-block error while
+// allowing the task runner to recognize the proven absence of a grant.
+type isolatedRsyncGrantBlocked struct {
+	blocked error
+}
+
+func (err *isolatedRsyncGrantBlocked) Error() string { return err.blocked.Error() }
+func (err *isolatedRsyncGrantBlocked) Unwrap() error { return err.blocked }
+func (err *isolatedRsyncGrantBlocked) Is(target error) bool {
+	return target == backupasset.ErrIsolatedRsyncGrantMissing
+}
+
+func legacyFallbackAfterIsolatedRsync(reason string, bootstrapErr error) error {
+	blocked := newLegacyFallbackBlocked(reason)
+	if errors.Is(bootstrapErr, backupasset.ErrIsolatedRsyncGrantMissing) {
+		return &isolatedRsyncGrantBlocked{blocked: blocked}
+	}
+	return blocked
 }
 
 // Inspection is read-only. Reporting never creates a directory, probes a

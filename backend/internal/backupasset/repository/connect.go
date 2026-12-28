@@ -30,6 +30,7 @@ var errConnectRepositoryPrelockRetry = errors.New("repository prelock retry")
 
 type ConnectRequest struct {
 	TaskID                 uint
+	ExpectedRevision       uint64
 	RepositoryID           string
 	DisplayName            string
 	Description            string
@@ -91,6 +92,15 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 	linkSnapshot, err := service.connectTaskLinkSnapshot(ctx, taskEntity.ID)
 	if err != nil {
 		return ConnectResult{}, err
+	}
+	// Bind an explicit directory review to the task before probing. The commit
+	// transaction rechecks both the task and the link snapshot after the probe.
+	if request.ExpectedRevision != 0 {
+		revision, err := managedRsyncTaskRevision(taskEntity)
+		if err != nil || revision != request.ExpectedRevision || linkSnapshot.active != nil ||
+			bindingProviderForTask(taskEntity) != backupasset.ProviderRsync || isComposedTask(taskEntity) {
+			return ConnectResult{}, fmt.Errorf("%w: reviewed Rsync task changed", backupasset.ErrConflict)
+		}
 	}
 	if _, preparingBatch := ctx.Value(connectPreparationKey{}).(**connectPrepared); !preparingBatch && linkSnapshot.active == nil && bindingProviderForTask(taskEntity) == backupasset.ProviderRestic {
 		if err := guardAutomationRisk(ctx, service.db, taskEntity.ID); err != nil {
@@ -173,6 +183,15 @@ func (service *Service) Connect(ctx context.Context, request ConnectRequest, req
 		}
 		if err := lockAndRevalidateConnectTaskLink(tx, currentTask.ID, linkSnapshot); err != nil {
 			return err
+		}
+		if request.autoLinkFingerprint == "" && linkSnapshot.active == nil && access.Provider == backupasset.ProviderRsync {
+			var activeRuns int64
+			if err := tx.Model(&model.TaskRun{}).Where("task_id = ? AND status IN ?", currentTask.ID, model.TaskRunActiveStatuses()).Count(&activeRuns).Error; err != nil {
+				return fmt.Errorf("check active Task runs for repository connect: %w", err)
+			}
+			if activeRuns != 0 {
+				return fmt.Errorf("%w: Task has an active run", backupasset.ErrConflict)
+			}
 		}
 		probeTask := currentTask
 		if probeLineage.task.ID != currentTask.ID {

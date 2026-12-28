@@ -36,7 +36,7 @@ Task executor 到 Provider 的映射只能在 `backupasset/repository/binding.go
 - `provider_operation_timeout`、`provider_max_concurrency`、`provider_metadata_limit_bytes` 从 `backup_assets` 动态配置读取；`RESTIC_BINARY`、`RCLONE_BINARY` 是重启生效的可执行文件选择。SSH purpose 为 `repository_probe|repository_list|repository_read`。
 - 注册读适配器不赋予写权限。发布与 `PointDeleter` 必须单独注册并经过各自准入；远端 Rsync 目标没有独立目标凭据合同时保持 unsupported，不能假设可复用源 Node 凭据。
 - 读适配器不能触达 Restic mutation 命令或 Rclone/Rsync copy、sync、delete、restore、publication 路径。关闭功能的仓库数据面在 Task/DB/keyring/audit/dial/command 副作用前拒绝；始终在线的归档与明确维护例外由各自合同授权。
-- 可变 Rsync Repository 维护一个稳定的 observed head 并原位更新；disconnect 保留 observed/offline 事实，reconnect 推进 capability revision，不能把重连误作新的历史快照。
+- 可变 Rsync Repository 维护一个稳定的 observed head 并原位更新；disconnect 保留 observed/offline 事实，reconnect 推进 capability revision，不能把重连误作新的历史快照。管理员首次手动关联未关联的普通本地 Rsync 目录时，在探测后持任务锁重新检查；任务有 pending、running 或 retrying 的运行则拒绝关联，包括探测期间开始的运行。已有活动关联的重试和自动关联沿用各自的准入合同。关联不启动备份，也不证明已有文件完整或可恢复。
 
 ## API 能力错误
 

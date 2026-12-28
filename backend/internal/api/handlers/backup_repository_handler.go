@@ -45,11 +45,12 @@ func NewBackupRepositoryHandler(service BackupRepositoryService) *BackupReposito
 }
 
 type backupRepositoryConnectRequest struct {
-	TaskID        uint   `json:"task_id"`
-	RepositoryID  string `json:"repository_id,omitempty"`
-	DisplayName   string `json:"display_name,omitempty"`
-	Description   string `json:"description,omitempty"`
-	ReplaceAccess bool   `json:"replace_access,omitempty"`
+	TaskID           uint            `json:"task_id"`
+	ExpectedRevision json.RawMessage `json:"expected_revision,omitempty" swaggertype:"string" minLength:"1" maxLength:"20"`
+	RepositoryID     string          `json:"repository_id,omitempty"`
+	DisplayName      string          `json:"display_name,omitempty"`
+	Description      string          `json:"description,omitempty"`
+	ReplaceAccess    bool            `json:"replace_access,omitempty"`
 }
 
 type backupRepositoryUnavailableCode string
@@ -72,6 +73,7 @@ type backupRepositoryConnectResponse struct {
 // Connect godoc
 // @Summary      接入现有备份仓库
 // @Description  从现有 Task 派生只读访问并先探测后接入；不接受任意 Provider 路径或凭据
+// @Description  首次关联 Rsync 目录时可同时传 task_id 和已核对的 expected_revision。任务已变更或已有活动关联时返回 409。
 // @Description  单文件 Rsync 本地目标的仅 Task 请求返回 data={"unavailable_reason":{"code":"rsync_single_file_target_unsupported","params":{}}}；成功接入时仅返回 Repository 和 MutablePoint，后者可为 null。两种结果互斥。
 // @Tags         backup-repositories
 // @Security     Bearer
@@ -98,9 +100,23 @@ func (handler *BackupRepositoryHandler) Connect(c *gin.Context) {
 		respondBadRequest(c, "请求参数不合法")
 		return
 	}
+	var expectedRevision uint64
+	if len(request.ExpectedRevision) != 0 {
+		var revision string
+		if json.Unmarshal(request.ExpectedRevision, &revision) != nil || request.RepositoryID != "" || request.ReplaceAccess || request.DisplayName != "" || request.Description != "" {
+			respondBadRequest(c, "请求参数不合法")
+			return
+		}
+		value, err := strconv.ParseUint(revision, 10, 63)
+		if err != nil || value == 0 || strconv.FormatUint(value, 10) != revision {
+			respondBadRequest(c, "任务版本不合法")
+			return
+		}
+		expectedRevision = value
+	}
 	requestContext := backupRepositoryRequestContext(c)
 	result, err := handler.service.Connect(c.Request.Context(), backuprepository.ConnectRequest{
-		TaskID: request.TaskID, RepositoryID: request.RepositoryID, DisplayName: strings.TrimSpace(request.DisplayName),
+		TaskID: request.TaskID, ExpectedRevision: expectedRevision, RepositoryID: request.RepositoryID, DisplayName: strings.TrimSpace(request.DisplayName),
 		Description: strings.TrimSpace(request.Description), ReplaceAccess: request.ReplaceAccess,
 	}, requestContext)
 	if err != nil {

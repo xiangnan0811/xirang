@@ -422,6 +422,19 @@ describe("backup repositories API boundary", () => {
     });
   });
 
+  it("binds a reviewed connect to the task revision", async () => {
+    requestMock.mockResolvedValueOnce({ repository: rawRepository(), mutable_point: rawMutablePoint() });
+
+    await createBackupRepositoriesApi().connectBackupRepository("token", { taskId: 42, expectedRevision: "1766900000000000001" });
+
+    expect(requestMock).toHaveBeenCalledWith("/backup-repositories/connect", {
+      method: "POST",
+      token: "token",
+      signal: undefined,
+      body: { task_id: 42, expected_revision: "1766900000000000001" },
+    });
+  });
+
   it("maps import candidate quarantined fail-closed", () => {
     const base = {
       id: "2".repeat(32),

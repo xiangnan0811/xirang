@@ -57,7 +57,7 @@ func TestRuntimeRsyncCompletionRefreshesCatalogBeforeFirstColdPreview(t *testing
 	if err := db.AutoMigrate(
 		&model.SystemSetting{}, &model.BackupAssetDeliveryGrant{}, &model.BackupAssetDeliveryRequest{},
 		&model.BackupAssetDeliveryUsage{}, &model.RecoveryPointLease{},
-		&model.User{}, &model.Node{}, &model.Task{},
+		&model.User{}, &model.Node{}, &model.Task{}, &model.TaskRun{},
 		&model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{},
 		&model.DatabaseBackupArtifact{},
 		&model.RecoveryPoint{}, &model.RecoveryPointLifecycleAttempt{}, &model.RecoveryPointManifest{},

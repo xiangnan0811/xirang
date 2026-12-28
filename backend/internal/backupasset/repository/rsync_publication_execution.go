@@ -313,14 +313,16 @@ func (service *PublicationService) prepareRsyncCompatibility(ctx context.Context
 		return nil, err
 	}
 	if protectionReason != "" {
+		var bootstrapErr error
 		if protectionReason == "installation_managed_history" && service.bootstrapRepository != nil {
-			if err := service.authorizeIsolatedRsyncBackup(ctx, run); err == nil {
+			bootstrapErr = service.authorizeIsolatedRsyncBackup(ctx, run)
+			if bootstrapErr == nil {
 				return newPublicationExecution(service, publication.ModeCompatibility, token, nil, nil, ctx), nil
 			}
 		}
 		service.metrics.ObserveLegacyBlocked(publication.OperationLegacyBackup)
 		_ = token.Close()
-		return nil, newLegacyFallbackBlocked(protectionReason)
+		return nil, legacyFallbackAfterIsolatedRsync(protectionReason, bootstrapErr)
 	}
 	return newPublicationExecution(service, publication.ModeCompatibility, token, nil, nil, ctx), nil
 }

@@ -268,7 +268,7 @@ func openPhase8BackupContentIntegrationDB(t *testing.T) *gorm.DB {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(
-		&model.SystemSetting{}, &model.Node{}, &model.Task{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{},
+		&model.SystemSetting{}, &model.Node{}, &model.Task{}, &model.TaskRun{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{},
 		&model.DatabaseBackupArtifact{},
 		&model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.RecoveryPointLifecycleAttempt{},
 		&model.CatalogGeneration{}, &model.CatalogEntry{},

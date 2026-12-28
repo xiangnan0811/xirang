@@ -62,6 +62,7 @@ import {
   normalizeStatusFilter,
   orderTasksWithDependencyChains,
   sortTasks,
+  taskBackupLinkState,
   taskPreviewConnectEligibility,
   type PendingByTaskId,
   type TaskFilesOpenMode,
@@ -285,7 +286,7 @@ export function TasksPage() {
   const [rcloneVersioningTask, setRcloneVersioningTask] = useState<TaskRecord | null>(null);
   const [composedSetup, setComposedSetup] = useState<{ taskId: number; justCreated: boolean } | null>(null);
   const [previewConnectTask, setPreviewConnectTask] = useState<TaskRecord | null>(null);
-  const [previewAutoStart, setPreviewAutoStart] = useState(false);
+  const [previewConnectMode, setPreviewConnectMode] = useState<TaskFilesOpenMode>("reconnect");
   const [databaseRepairTask, setDatabaseRepairTask] = useState<TaskRecord | null>(null);
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchDefaultNodeIds, setBatchDefaultNodeIds] = useState<number[] | undefined>();
@@ -576,9 +577,11 @@ export function TasksPage() {
     if (roleRef.current !== "admin") return;
     const eligibility = taskPreviewConnectEligibility(task, canConnectTaskPreview);
     if (!eligibility.visible || eligibility.disabled) return;
+    const issues = assetIssues.get(task.id);
+    if (mode === "link" && taskBackupLinkState(task, issues, canConnectTaskPreview) !== "available") return;
     versioningPreviewOpenerRef.current = resolveMenuOpener(opener);
     // A target that no longer matches its repository is looked at before anything is linked.
-    setPreviewAutoStart(mode === "view" && !assetIssues.get(task.id)?.includes("repository_mismatch"));
+    setPreviewConnectMode(mode === "view" && issues?.includes("repository_mismatch") ? "reconnect" : mode);
     setPreviewConnectTask(task);
   };
 
@@ -1330,18 +1333,19 @@ export function TasksPage() {
         onRsyncVersioningUpdated={refreshTasks}
         previewConnectTask={previewConnectTask}
         setPreviewConnectTask={(task) => {
-          setPreviewAutoStart(false);
+          setPreviewConnectMode("reconnect");
           setPreviewConnectTask(task);
         }}
-        previewConnectAutoStart={previewAutoStart}
-        onViewHistoryTaskFiles={(task) => handleConnectTaskPreview(task, historyTaskOpenerRef.current, "view")}
+        previewConnectMode={previewConnectMode}
+        onOpenHistoryTaskFiles={(task, mode) => handleConnectTaskPreview(task, historyTaskOpenerRef.current, mode)}
         canBrowseBackupData={canBrowseBackupData}
         assetIssues={assetIssues}
         assetsStatus={assetsStatus.value}
         previewConnectOnCloseAutoFocus={restoreVersioningPreviewOpener}
         onPreviewConnected={() => {
           assetsStatus.refresh();
-          return refreshTasks();
+          // A list read that began before the link would still describe the task as unlinked.
+          return refreshTasks({ force: true });
         }}
         databaseRepairTask={databaseRepairTask}
         setDatabaseRepairTask={(task) => {

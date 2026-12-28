@@ -12,7 +12,7 @@ import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import { ApiError } from "@/lib/api/core";
 import { toast } from "@/components/ui/toast-sonner";
 import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
-import { isSavedScheduleSyncUnavailableError, taskPreviewConnectEligibility } from "./tasks-page.utils";
+import { isSavedScheduleSyncUnavailableError, taskBackupLinkState, taskPreviewConnectEligibility } from "./tasks-page.utils";
 import { TasksPage } from "./tasks-page";
 
 const confirmMock = vi.fn().mockResolvedValue(true);
@@ -274,7 +274,9 @@ vi.mock("@/components/task-create-dialog", () => ({
 
 type MockDialogProps = {
   open: boolean;
-  autoStart?: boolean;
+  mode?: string;
+  canLink?: boolean;
+  onConnected?: () => void | Promise<void>;
   task: { id: number; enabled?: boolean; hasActiveRun?: boolean } | null;
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus?: (event: Event) => void;
@@ -321,7 +323,9 @@ vi.mock("@/components/task-preview-connect-dialog", () => ({
     props.open ? (
       <div data-testid="task-preview-connect-dialog">
         {props.task?.id}
-        <span data-testid="preview-auto-start">{String(Boolean(props.autoStart))}</span>
+        <span data-testid="preview-mode">{props.mode}</span>
+        <span data-testid="preview-can-link">{String(props.canLink)}</span>
+        <button type="button" onClick={() => void props.onConnected?.()}>mock linked</button>
         <span data-testid="preview-live-enabled">{String(props.task?.enabled)}</span>
         <button type="button" onClick={() => closeMockDialog(props)}>mock close preview</button>
       </div>
@@ -717,7 +721,7 @@ describe("TasksPage", () => {
       return read;
     };
     const issueTasks = () => [
-      legacyRsyncTask(751, "未接入任务"),
+      legacyRsyncTask(751, "未接入任务", { rsyncTarget: "/backup/manual/751" }),
       legacyRsyncTask(752, "仓库不符任务"),
       legacyRsyncTask(753, "清理暂停任务", {
         rsyncPublication: {
@@ -752,13 +756,13 @@ describe("TasksPage", () => {
       render(<MemoryRouter><TasksPage /></MemoryRouter>);
       await within(card("仓库不符任务")).findByText("备份目标与已关联的仓库不一致");
       for (const [name, item, starts] of [
-        ["未接入任务", "查看备份文件", "true"],
-        ["仓库不符任务", "查看备份文件", "false"],
-        ["清理暂停任务", "刷新备份存储关联…", "false"],
+        ["未接入任务", "查看备份文件", "view"],
+        ["仓库不符任务", "查看备份文件", "reconnect"],
+        ["清理暂停任务", "刷新备份存储关联…", "reconnect"],
       ]) {
         await openTaskMoreMenu(user, name);
         await user.click(await screen.findByRole("menuitem", { name: item }));
-        expect(screen.getByTestId("preview-auto-start")).toHaveTextContent(starts);
+        expect(screen.getByTestId("preview-mode")).toHaveTextContent(starts);
         await user.click(screen.getByRole("button", { name: "mock close preview" }));
       }
     });
@@ -781,7 +785,82 @@ describe("TasksPage", () => {
       await user.click(screen.getByRole("button", { name: "查看此任务的备份" }));
       expect(screen.queryByTestId("task-run-history")).not.toBeInTheDocument();
       expect(screen.getByTestId("task-preview-connect-dialog")).toHaveTextContent("751");
-      expect(screen.getByTestId("preview-auto-start")).toHaveTextContent("true");
+      expect(screen.getByTestId("preview-mode")).toHaveTextContent("view");
+    });
+
+    it("offers linking only for an idle, blocked and unlinked legacy Rsync task without a policy", () => {
+      const blocked = ["backup_blocked", "unlinked"] as const;
+      const task = legacyRsyncTask(756, "旧任务", { rsyncTarget: "/backup/manual/756" });
+      expect(taskBackupLinkState(task, blocked, true)).toBe("available");
+      expect(taskBackupLinkState({ ...task, enabled: false }, blocked, true)).toBe("available");
+      expect(taskBackupLinkState(task, blocked, false)).toBeNull();
+      expect(taskBackupLinkState(task, ["backup_blocked"], true)).toBeNull();
+      expect(taskBackupLinkState(task, ["unlinked"], true)).toBeNull();
+      expect(taskBackupLinkState(task, [...blocked, "repository_mismatch"], true)).toBeNull();
+      expect(taskBackupLinkState({ ...task, hasActiveRun: true }, blocked, true)).toBeNull();
+      expect(taskBackupLinkState({ ...task, policyId: 3 }, blocked, true)).toBeNull();
+      expect(taskBackupLinkState({ ...task, archived: true }, blocked, true)).toBeNull();
+      // The source may be remote; the target must be a directory the service itself can open.
+      expect(taskBackupLinkState({ ...task, isRemoteNode: true, rsyncSource: "root@web:/srv" }, blocked, true)).toBe("available");
+      for (const rsyncTarget of ["backup@nas:/backup", "nas:backup", "nas::module/backup", "rsync://nas/backup", "backup/relative", "", undefined]) {
+        expect(taskBackupLinkState({ ...task, rsyncTarget }, blocked, true)).toBeNull();
+      }
+      const linked = { ...task, rsyncPublication: { ...task.rsyncPublication, previewRecoveryPointId: pointId } };
+      expect(taskBackupLinkState(linked, blocked, true)).toBe("settling");
+      expect(taskBackupLinkState(linked, ["unlinked"], true)).toBe("settling");
+    });
+
+    it.each(["cards", "list"])("links a blocked task from the %s view and waits for the service to catch up", async (view) => {
+      window.localStorage.setItem("xirang.tasks.view", JSON.stringify(view));
+      const read = serveStatus();
+      const refreshTasks = vi.fn().mockResolvedValue(undefined);
+      createContext({ tasks: issueTasks(), refreshTasks });
+      const user = userEvent.setup();
+      const page = <MemoryRouter><TasksPage /></MemoryRouter>;
+      const { rerender } = render(page);
+      const scope = () => view === "list" ? within(screen.getByRole("table")) : within(card("未接入任务"));
+
+      const action = await scope().findByRole("button", { name: /^关联现有备份目录…/ });
+      expect(action).toHaveAccessibleName(/未接入任务 \(#751\)/);
+      await user.click(action);
+      expect(screen.getByTestId("task-preview-connect-dialog")).toHaveTextContent("751");
+      expect(screen.getByTestId("preview-mode")).toHaveTextContent("link");
+      expect(screen.getByTestId("preview-can-link")).toHaveTextContent("true");
+      await user.click(screen.getByRole("button", { name: "mock close preview" }));
+      expect(action).toHaveFocus();
+
+      await user.click(action);
+      await user.click(screen.getByRole("button", { name: "mock linked" }));
+      expect(refreshTasks).toHaveBeenCalledWith({ force: true });
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+
+      createContext({
+        refreshTasks,
+        tasks: issueTasks().map((task) => task.id === 751
+          ? { ...task, rsyncPublication: { ...task.rsyncPublication, previewRecoveryPointId: pointId, previewBrowseState: "indexing" } }
+          : task),
+      });
+      rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+      expect(scope().getByText("已关联备份目录，等待状态更新")).toBeInTheDocument();
+      // The page does not clear a problem the service still reports.
+      expect(scope().getByText("下一次备份可能被阻止，请核对备份存储")).toBeInTheDocument();
+      expect(scope().queryByRole("button", { name: /^关联现有备份目录…/ })).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "mock close preview" }));
+      // jsdom applies no breakpoints, so either layout's menu button of this task may take the focus.
+      expect(document.activeElement).toHaveAttribute("data-task-actions-trigger", "751");
+      expect(document.activeElement).toHaveAccessibleName("任务 未接入任务 更多操作");
+    });
+
+    it("links a blocked task from its execution history", async () => {
+      serveStatus();
+      createContext({ tasks: issueTasks() });
+      const user = userEvent.setup();
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      await within(card("未接入任务")).findByText("尚未接入文件浏览");
+      await user.click(screen.getByRole("button", { name: "查看 未接入任务 (#751) 执行历史" }));
+      await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: /^关联现有备份目录…/ }));
+      expect(screen.queryByTestId("task-run-history")).not.toBeInTheDocument();
+      expect(screen.getByTestId("preview-mode")).toHaveTextContent("link");
     });
 
     it("limits the list to the tasks a problem names until the user leaves that scope", async () => {
@@ -803,6 +882,7 @@ describe("TasksPage", () => {
       await user.click(screen.getByRole("button", { name: "查看 未接入任务 (#751) 执行历史" }));
       expect(screen.queryByRole("button", { name: "查看此任务的备份" })).not.toBeInTheDocument();
       expect(screen.queryByTestId("task-backup-files-impact")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /关联现有备份目录/ })).not.toBeInTheDocument();
       expect(read).not.toHaveBeenCalled();
     });
   });
