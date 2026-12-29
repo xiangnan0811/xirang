@@ -11,6 +11,11 @@ import AnomalyTab from "@/features/nodes-detail/anomaly-tab";
 import { useNodeRecord } from "@/features/nodes-detail/use-node-record";
 import { useNodeSummary } from "@/features/nodes-detail/use-node-summary";
 import { useAuth } from "@/context/auth-context.hooks";
+import { useNodesContext } from "@/context/nodes-context.hooks";
+import { useTasksContext } from "@/context/tasks-context.hooks";
+import { useAlertsContext } from "@/context/alerts-context.hooks";
+import { useSharedContext } from "@/context/shared-context.hooks";
+import type { AlertRecord, NodeRecord, TaskRecord } from "@/types/domain";
 import { ApiError } from "@/lib/api/core";
 import { PageHero } from "@/components/ui/page-hero";
 
@@ -23,11 +28,39 @@ function isTabId(v: string | null): v is TabId {
 
 export function NodesDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const [params, setParams] = useSearchParams();
-  const { t } = useTranslation();
   const { token } = useAuth();
   const parsedNodeId = Number(id);
   const nodeId = Number.isFinite(parsedNodeId) && parsedNodeId > 0 ? parsedNodeId : 0;
+  return !token && import.meta.env.VITE_ENABLE_DEMO_MODE === "true"
+    ? <DemoNodeDetail nodeId={nodeId} />
+    : <NodeDetail nodeId={nodeId} token={token} />;
+}
+
+type DemoNode = { node: NodeRecord; tasks: TaskRecord[]; alerts: AlertRecord[] };
+
+function DemoNodeDetail({ nodeId }: { nodeId: number }) {
+  const { t } = useTranslation();
+  const { loading, lastSyncedAt } = useSharedContext();
+  const { nodes } = useNodesContext();
+  const { tasks } = useTasksContext();
+  const { alerts } = useAlertsContext();
+  const node = nodes.find(row => row.id === nodeId);
+  if (!lastSyncedAt || !node) {
+    const message = !lastSyncedAt
+      ? t(loading ? "nodes.nodeDetail.loading" : "nodes.nodeDetail.loadFailed")
+      : t("nodes.nodeDetail.profileNotFound");
+    return <PageHero title={t("nodes.nodeDetail.title")} subtitle={<span role="status">{message}</span>} />;
+  }
+  return <NodeDetail nodeId={nodeId} token={null} demo={{
+    node,
+    tasks: tasks.filter(row => row.nodeId === nodeId),
+    alerts: alerts.filter(row => row.nodeId === nodeId),
+  }} />;
+}
+
+function NodeDetail({ nodeId, token, demo }: { nodeId: number; token: string | null; demo?: DemoNode }) {
+  const [params, setParams] = useSearchParams();
+  const { t } = useTranslation();
   const tabRefs = useRef<Record<TabId, HTMLButtonElement | null>>({
     overview: null,
     tasks: null,
@@ -38,8 +71,13 @@ export function NodesDetailPage() {
 
   const tabParam = params.get("tab");
   const activeTab: TabId = isTabId(tabParam) ? tabParam : "overview";
-  const { data: node, isLoading: nodeLoading, error: nodeError } = useNodeRecord(nodeId, token);
-  const { data: summary, isLoading: summaryLoading, error: summaryError } = useNodeSummary(nodeId, token);
+  const { data: record, isLoading: nodeLoading, error: nodeError } = useNodeRecord(nodeId, token);
+  const { data: liveSummary, isLoading: summaryLoading, error: summaryError } = useNodeSummary(nodeId, token);
+  const node = demo?.node ?? record;
+  const summary = demo ? {
+    openAlerts: demo.alerts.filter(row => row.status === "open").length,
+    runningTasks: demo.tasks.filter(row => row.status === "running").length,
+  } : liveSummary;
   const nodeNotFound = nodeError instanceof ApiError && (nodeError.status === 404 || nodeError.httpStatus === 404);
   const nodeLoadFailed = nodeError != null && !nodeNotFound;
 
@@ -58,7 +96,7 @@ export function NodesDetailPage() {
   ];
 
   const focusTab = (tab: TabId) => {
-    window.requestAnimationFrame(() => tabRefs.current[tab]?.focus());
+    tabRefs.current[tab]?.focus();
   };
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -105,7 +143,7 @@ export function NodesDetailPage() {
       />
 
       <AccessReturn />
-      {node && node.id === nodeId && activeTab === "overview" && (
+      {!demo && node && node.id === nodeId && activeTab === "overview" && (
         <Link className="self-start text-sm text-primary underline underline-offset-4" to={nodeAccessLink(node.id, accessId(params, "returnTask"))}>
           {t("accessRecovery.troubleshoot")}
         </Link>
@@ -165,10 +203,10 @@ export function NodesDetailPage() {
             />
           ) : null}
           {activeTab === "tasks" && tab.id === "tasks" ? (
-            <TasksTab key={`tasks-${nodeId}`} nodeId={nodeId} token={token} />
+            <TasksTab key={`tasks-${nodeId}`} nodeId={nodeId} token={token} demoTasks={demo?.tasks} />
           ) : null}
           {activeTab === "alerts" && tab.id === "alerts" ? (
-            <AlertsTab key={`alerts-${nodeId}`} nodeId={nodeId} token={token} />
+            <AlertsTab key={`alerts-${nodeId}`} nodeId={nodeId} token={token} demoAlerts={demo?.alerts} />
           ) : null}
           {activeTab === "profile" && tab.id === "profile" ? (
             <ProfileTab

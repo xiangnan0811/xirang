@@ -392,9 +392,10 @@ describe("ExportJobPanel", () => {
     expect(items).toHaveClass("max-h-64", "overflow-y-auto");
     expect(screen.queryByRole("button", { name: /^逐项结果$|^Per-item results$/ })).not.toBeInTheDocument();
     expect(screen.getAllByRole("listitem")).toHaveLength(100);
-    expect(await runAxe(screen.getByTestId("export-job-panel"))).toHaveNoViolations();
+    await act(async () => {
+      expect(await runAxe(screen.getByTestId("export-job-panel"))).toHaveNoViolations();
+    });
   });
-
   it("reports authoritative partial counts and each closed item failure", async () => {
     const partialJob: BackupExportJob = {
       ...readyJob(),

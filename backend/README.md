@@ -33,15 +33,16 @@ Worker 工具链 v3 的输入身份、保留镜像引用及 v1 签名闭包的�
 
 ## 数据库迁移版本
 
-当前迁移版本：`000108_backup_asset_automation`。
+当前迁移版本：`000109_recovery_workspace_retry`。
 
 该迁移的 SQLite/PostgreSQL 配对文件为：
 
-- `internal/database/migrations/sqlite/000108_backup_asset_automation.up.sql`
-- `internal/database/migrations/sqlite/000108_backup_asset_automation.down.sql`
-- `internal/database/migrations/postgres/000108_backup_asset_automation.up.sql`
-- `internal/database/migrations/postgres/000108_backup_asset_automation.down.sql`
+- `internal/database/migrations/sqlite/000109_recovery_workspace_retry.up.sql`
+- `internal/database/migrations/sqlite/000109_recovery_workspace_retry.down.sql`
+- `internal/database/migrations/postgres/000109_recovery_workspace_retry.up.sql`
+- `internal/database/migrations/postgres/000109_recovery_workspace_retry.down.sql`
 
+工作区清理重试迁移仅保存最近一次失败分类和最早重试时间。降级会丢弃这两项提示，待清理作业可再次被领取，原有清理阶段、归属证明和交付记录保持不变。
 升级前必须停止并排空旧版写入者；降级前必须停止并排空新版写入者。会话授权的手动备份及其重试尚可执行时拒绝降级，完成后的历史记录允许降级，但会丢弃该授权来源标记。
 
 创建过多来源任务后，`000103` 会阻止降级移除来源和恢复点身份，即使后来归档或删除该任务。回退旧版前须保全新版数据库、匹配密钥和备份仓库，再使用对应的升级前备份恢复旧环境。

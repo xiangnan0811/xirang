@@ -17,6 +17,33 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
+func TestLookupPlanReceiptTracksOnlyCommittedOriginalRequest(t *testing.T) {
+	fixture := newPlanServiceTestFixture(t, false)
+	ctx := context.Background()
+	request := fixture.request
+	point := request.Selection.RecoveryPointID
+	for _, endpoint := range []string{"/api/v1/recovery-plans", GuidedPlanEndpoint} {
+		request.Endpoint = endpoint
+		if _, err := LookupPlanReceipt(ctx, fixture.db, request.RequesterID, endpoint, request.IdempotencyKey, point); !errors.Is(err, ErrRecoveryAPIObjectNotFound) {
+			t.Fatalf("before commit: %v", err)
+		}
+		created, err := fixture.service.CreatePlan(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			id, err := LookupPlanReceipt(ctx, fixture.db, request.RequesterID, endpoint, request.IdempotencyKey, point)
+			if err != nil || id != created.PlanID {
+				t.Fatalf("lookup %s got %q, %v", endpoint, id, err)
+			}
+		}
+	}
+	var count int64
+	if err := fixture.db.Model(&model.BackupAssetRecoveryPlan{}).Count(&count).Error; err != nil || count != 2 {
+		t.Fatalf("plans after repeated lookups = %d, %v", count, err)
+	}
+}
+
 func TestRecoveryAPIServiceHidesObjectsAndReturnsOnlySafePlanJobViews(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open("file:"+strings.ReplaceAll(t.Name(), "/", "_")+"?mode=memory&cache=shared"),
 		&gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})

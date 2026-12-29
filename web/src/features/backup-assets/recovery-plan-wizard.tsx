@@ -33,7 +33,10 @@ import type {
   RecoveryTargetMode,
 } from "@/lib/api/backup-recovery-api";
 import type { AuthRole } from "@/context/auth-context.shared";
+import { useAuth } from "@/context/auth-context.hooks";
+import { usePendingPlan } from "./recovery-plan-requests";
 
+import { PlanReceipt } from "./plan-receipt";
 import { RecoveryImpactPanel } from "./recovery-impact-panel";
 import { RecoveryJobPanel } from "./recovery-job-panel";
 import type { RecoveryTargetDraft, useBackupRecovery } from "./use-backup-recovery";
@@ -392,6 +395,8 @@ function RecoveryTargetFields({
 export function RecoveryPlanWizard({ open, recovery, authRole = null, preserveOnClose = false, onOpenChange }: RecoveryPlanWizardProps) {
   const { t } = useTranslation();
   const { state } = recovery;
+  const { userId } = useAuth();
+  const replacement = usePendingPlan(Number(userId), "controlled", state.plan?.recoveryPointId ?? "");
   const phaseHeadingRef = useRef<HTMLHeadingElement>(null);
   const errorFocusRef = useRef<HTMLDivElement>(null);
   const [pendingInPlaceTarget, setPendingInPlaceTarget] = useState<RecoveryTargetDraft | null>(null);
@@ -430,7 +435,7 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, preserveOn
       : t("backupAssets.recovery.descriptionSavedPending");
 
   const close = () => {
-    if (!preserveOnClose && state.plan === null && state.job === null && state.phase !== "creating" && state.phase !== "planning_unknown") recovery.dismiss();
+    if (state.phase === "creating" || (!preserveOnClose && state.plan === null && state.job === null && state.phase !== "planning_unknown")) recovery.dismiss();
     onOpenChange(false);
   };
 
@@ -500,7 +505,9 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, preserveOn
               <h2 ref={phaseHeadingRef} tabIndex={-1} id="recovery-planning-unknown-title" className="text-sm font-semibold outline-none">
                 {t("backupAssets.recovery.planningUnknown.title")}
               </h2>
-              <InlineAlert tone="warning">{t("backupAssets.recovery.planningUnknown.body")}</InlineAlert>
+              {state.creation && open ? <PlanReceipt item={state.creation} /> : (
+                <InlineAlert tone="warning">{t("backupAssets.recovery.planningUnknown.body")}</InlineAlert>
+              )}
             </section>
           ) : null}
 
@@ -542,7 +549,7 @@ export function RecoveryPlanWizard({ open, recovery, authRole = null, preserveOn
           {state.phase === "replan_ready" && state.plan !== null ? (
             <section aria-labelledby="recovery-replan-title" className="space-y-3">
               <h2 ref={phaseHeadingRef} tabIndex={-1} id="recovery-replan-title" className="text-sm font-semibold outline-none">{t("backupAssets.recovery.replan.readyTitle")}</h2>
-              {state.selection.length > 0 && state.source !== null && state.target !== null ? (
+              {replacement && open ? <PlanReceipt item={replacement} /> : state.selection.length > 0 && state.source !== null && state.target !== null ? (
                 <><p className="text-sm">{t("backupAssets.recovery.replan.readyBody")}</p>
                 <Button type="button" onClick={recovery.beginReplacement}>{t("backupAssets.recovery.replan.continue")}</Button></>
               ) : (

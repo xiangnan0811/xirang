@@ -22,6 +22,7 @@ import (
 	processingupdater "xirang/backend/internal/backupasset/processing/updater"
 	"xirang/backend/internal/backupasset/recovery"
 	"xirang/backend/internal/backupasset/search"
+	"xirang/backend/internal/logger"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/settings"
 
@@ -368,6 +369,7 @@ func (runtime *managedProcessingRuntime) prepareBundled(ctx context.Context, con
 	if runtime.bundledStart == nil {
 		return nil
 	}
+	started := time.Now()
 	runtime.bundledStartOnce.Do(func() { runtime.bundledStart(config, runtime.WorkerProtocol()) })
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
@@ -377,6 +379,8 @@ func (runtime *managedProcessingRuntime) prepareBundled(ctx context.Context, con
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	logger.Module("backup_asset_processing").Info().Str("stage", "worker_registration_wait").
+		Int64("elapsed_ms", time.Since(started).Milliseconds()).Msg("内置 Worker 初始等待结束")
 	return nil
 }
 
@@ -405,9 +409,9 @@ func (runtime *managedProcessingRuntime) bundledRegistered(request processing.Ha
 func (runtime *managedProcessingRuntime) bundledClosed() {
 	runtime.bundledStateMu.Lock()
 	runtime.bundledEpoch++
-	runtime.bundledDisabled = true
+	// Keep the feature decision independent from connection liveness. A
+	// replacement must commit a fresh snapshot before it can pull or scan.
 	runtime.bundledScanner.Store(false)
-	runtime.bundledPull.Store(false)
 	runtime.bundledDefinition.Store(nil)
 	runtime.bundledStateMu.Unlock()
 	runtime.notifyBundledChange()
@@ -521,7 +525,7 @@ func (runtime *managedProcessingRuntime) buildControlPlane(
 			if err != nil {
 				return processing.BackfillPolicy{}, err
 			}
-			if runtime.bundledProcessingFingerprint != "" && !runtime.bundledPull.Load() {
+			if runtime.bundledProcessingFingerprint != "" && (!runtime.bundledPull.Load() || runtime.bundledDefinition.Load() == nil) {
 				backfill.Paused = true
 			}
 			return processingBackfillPolicy(backfill), nil
@@ -2215,7 +2219,7 @@ func (runtime *managedProcessingRuntime) AdminSummary(ctx context.Context) (Proc
 	if !summary.Configured || !config.Enabled {
 		return summary, nil
 	}
-	if err := runtime.loadWorkerSummary(ctx, &summary); err != nil {
+	if err := runtime.loadWorkerSummary(ctx, &summary, config.PullLease); err != nil {
 		return ProcessingAdminSummary{}, err
 	}
 	if err := runtime.loadJobSummary(ctx, &summary); err != nil {
@@ -2227,14 +2231,25 @@ func (runtime *managedProcessingRuntime) AdminSummary(ctx context.Context) (Proc
 	return summary, nil
 }
 
-func (runtime *managedProcessingRuntime) loadWorkerSummary(ctx context.Context, summary *ProcessingAdminSummary) error {
+func (runtime *managedProcessingRuntime) loadWorkerSummary(ctx context.Context, summary *ProcessingAdminSummary, pullLease time.Duration) error {
 	var rows []struct {
 		TrustState  string
 		HealthState string
 		Count       int64
+		Fresh       bool
 	}
-	if err := runtime.db.WithContext(ctx).Model(&model.BackupAssetWorkerIdentity{}).
-		Select("trust_state, health_state, count(*) AS count").Group("trust_state, health_state").Scan(&rows).Error; err != nil {
+	query := runtime.db.WithContext(ctx).Model(&model.BackupAssetWorkerIdentity{})
+	if runtime.bundledProcessingFingerprint != "" {
+		snapshot := runtime.bundledDefinition.Load()
+		if snapshot == nil || !runtime.bundledPull.Load() {
+			query = query.Where("1 = 0")
+		} else {
+			query = query.Where("id = ? AND instance_id = ?", snapshot.workerID, snapshot.instanceID)
+		}
+	}
+	cutoff := runtime.now().UTC().Add(-processing.WorkerActivityGrace(pullLease))
+	if err := query.Select("trust_state, health_state, last_seen_at >= ? AS fresh, count(*) AS count", cutoff).
+		Group("trust_state, health_state, fresh").Scan(&rows).Error; err != nil {
 		return fmt.Errorf("load Processing Worker aggregates: %w", err)
 	}
 	for _, row := range rows {
@@ -2243,7 +2258,7 @@ func (runtime *managedProcessingRuntime) loadWorkerSummary(ctx context.Context, 
 			summary.Workers.Quarantined += row.Count
 		case row.HealthState == "draining":
 			summary.Workers.Draining += row.Count
-		case row.HealthState == "ready":
+		case row.TrustState == "active" && row.HealthState == "ready" && row.Fresh:
 			summary.Workers.Active += row.Count
 		default:
 			summary.Workers.Degraded += row.Count
@@ -2388,7 +2403,7 @@ func (runtime *managedProcessingRuntime) reconcileTick(ctx context.Context) erro
 	if err := runtime.reconcileExpiredAttempts(ctx); err != nil {
 		return err
 	}
-	if !runtime.ready.Load() || (runtime.bundledProcessingFingerprint != "" && !runtime.bundledPull.Load()) {
+	if !runtime.ready.Load() || (runtime.bundledProcessingFingerprint != "" && (!runtime.bundledPull.Load() || runtime.bundledDefinition.Load() == nil)) {
 		return nil
 	}
 	return runtime.reconcile(ctx)

@@ -976,6 +976,14 @@ func validateMinimumRecoverySchema(db *sql.DB, dbType string, version int64) err
 			return migrationSchemaDriftError(version, err.Error())
 		}
 	}
+	if version >= 109 {
+		for _, column := range []string{"workspace_cleanup_reason", "workspace_cleanup_retry_at"} {
+			ok, err := migrationColumnExists(db, dbType, "backup_asset_recovery_jobs", column)
+			if err != nil || !ok {
+				return migrationSchemaDriftError(version, "missing_"+column)
+			}
+		}
+	}
 
 	return nil
 }

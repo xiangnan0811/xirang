@@ -142,6 +142,7 @@ describe("useBackupAssetsStatus", () => {
     expect(result.current.pending).toBeNull();
     act(() => result.current.run("disable"));
     expect(api.setEnabled).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(result.current.value).toEqual(running));
   });
 
   it("polls often only while the server is still working, without overlapping reads", async () => {

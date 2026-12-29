@@ -112,7 +112,8 @@ async function mockLiveFeature(page: Page, mode: "default" | "guided" | "compose
   await page.route("**/api/v1/**", async (route) => {
     const url = route.request().url();
     const method = route.request().method();
-    const own = ownGuidedRecoveriesReply(new URL(url), method);
+    const parsed = new URL(url);
+    const own = ownGuidedRecoveriesReply(parsed, method);
     if (own) {
       await route.fulfill(own);
       return;
@@ -124,6 +125,9 @@ async function mockLiveFeature(page: Page, mode: "default" | "guided" | "compose
     if (url.includes("/auth/me") || url.includes("/auth/captcha")) {
       await route.fulfill(envelope({ id: 1, username: "admin", role: "admin", totp_enabled: true, onboarded: true }));
       return;
+    }
+    if (/\/recovery-plans\/[^/]+\/guided-(job|preflight)$/.test(new URL(url).pathname)) {
+      throw new Error(`Unexpected guided lookup: ${method} ${new URL(url).pathname}`);
     }
     if (composed && method === "POST" && url.endsWith(`/recovery-points/${fixture.ids.onlineRecoveryPoint}/composed-sources`)) {
       const point = onlinePoints[0];
@@ -271,7 +275,11 @@ async function mockLiveFeature(page: Page, mode: "default" | "guided" | "compose
       await route.fulfill(envelope({ items: onlinePoints, next_cursor: null }));
       return;
     }
-    if (url.includes("/backup-repositories")) {
+    if (method === "GET" && /^\/api\/v1\/backup-repositories\/[0-9a-f]{32}\/import-candidates$/.test(parsed.pathname)) {
+      await route.fulfill(envelope({ items: [], next_cursor: null }));
+      return;
+    }
+    if (method === "GET" && parsed.pathname === "/api/v1/backup-repositories") {
       await route.fulfill(envelope({ items: guided ? [guidedRepo] : fixture.repositories, next_cursor: null }));
       return;
     }
@@ -647,60 +655,109 @@ test("task creation and batch outages keep the goal and read back without replay
 for (const language of ["zh", "en"] as const) {
   test(`protected task continues only by explicit choice in ${language}`, async ({ page }) => {
     const copy = language === "zh" ? zh : en;
+    await page.setViewportSize({ width: language === "zh" ? 390 : 320, height: 844 });
+    await seedSession(page, language);
+    const tasks = ["Asspp", "TTRSS", "RSSHub"].map((name, index) => ({
+      ...tooltipTask(index + 5, name), revision: "1", rsync_source: `/source/${name}`, rsync_target: `/backup/${name}`,
+      status: index === 2 ? "failed" : "success",
+      last_error: index === 2 ? "backup asset operation forbidden: legacy_fallback_blocked" : "",
+    }));
+    await mockEmptyFileSources(page, "admin", { tasks });
+    await page.route(/\/api\/v1\/alerts(?:\?.*)?$/, (route) => route.fulfill(paginatedEnvelope(tasks.map(({ id }) => ({
+      id, task_id: id, node_id: 0, node_name: "localhost", policy_name: "", severity: "warning", status: "open",
+      error_code: `XR-ASSET-AUTO-TASK-${id}`, message: `任务 #${id} 的备份可能被阻止，请核对仓库关联。`,
+      retryable: false, triggered_at: "2026-12-26T08:00:00Z",
+    })))));
+    let linked = false;
+    await page.route("**/settings/backup-assets/ga/readiness", (route) => route.fulfill(envelope(serviceStatus({
+      issues: ["unlinked", "backup_blocked"].map((code) => ({ code, action: "tasks", task_ids: linked ? [5, 6] : [5, 6, 7] })),
+    }))));
+    const writes: string[] = [];
+    const repairs: string[] = [];
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (/^\/api\/v1\/tasks\/\d+\/database-repair$/.test(path)) repairs.push(path);
+      if (request.method() !== "GET" && /^\/api\/v1\/(tasks|alerts|backup-repositories)\b/.test(path)) writes.push(path);
+    });
+    for (const [index, task] of tasks.entries()) {
+      await page.route(`**/tasks/${task.id}`, (route) => route.fulfill(envelope(tasks[index])));
+    }
+    await page.goto("/app/notifications");
+    for (const task of tasks) {
+      const link = page.locator(`a[href="/app/tasks?taskIds=${task.id}"]:visible`);
+      await expect(link).toHaveAccessibleName(copy.tasks.executionGuidance.alertTask);
+      await link.focus();
+      await page.keyboard.press("Enter");
+      await expect(page).toHaveURL(new RegExp(`/app/tasks\\?taskIds=${task.id}$`));
+      const opener = page.getByRole("button", { name: new RegExp(copy.tasks.linkBackup) });
+      await expect(opener).toHaveAccessibleName(new RegExp(task.name));
+      await opener.press("Enter");
+      const dialog = page.getByRole("dialog");
+      await expect(dialog.getByText(task.rsync_target, { exact: true })).toBeVisible();
+      await expect(dialog.getByRole("radio", { name: copy.tasks.linkContinue.linkOnly })).toBeChecked();
+      await page.keyboard.press("Tab");
+      await expect(dialog.locator(":focus")).toHaveCount(1);
+      await page.keyboard.press("Escape");
+      await expect(opener).toBeFocused();
+      await page.goBack();
+      await expect(link).toBeVisible();
+    }
+    expect(writes).toEqual([]);
+    expect(repairs).toEqual([]);
     const continueNow = language === "zh";
     await page.setViewportSize({ width: continueNow ? 1280 : 390, height: 844 });
-    await seedSession(page, language);
-    const task = { ...tooltipTask(905, "RSSHub"), revision: "1", rsync_source: "/source", rsync_target: "/backup/rsshub",
-      status: "failed", last_error: "backup asset operation forbidden: legacy_fallback_blocked" };
-    const tasks = [task];
-    await mockEmptyFileSources(page, "admin", { tasks });
-    let linked = false;
+    const task = tasks[2];
     const triggers: string[] = [];
     const capabilities = { ...fixture.repositories[0].capabilities, diff: false, native_history: false };
-    const point = { ...fixture.recoveryPoints.online[0], lineage: { producing_task_id: 905 }, semantics: "mutable_head",
+    const point = { ...fixture.recoveryPoints.online[0], lineage: { producing_task_id: task.id }, semantics: "mutable_head",
       state: "observed", immutability_level: "mutable", manifest_digest: "", entry_count: 0, logical_bytes: 0,
       captured_at: null, committed_at: null, capabilities, producing_task_name: "RSSHub" };
-    await page.route("**/settings/backup-assets/ga/readiness", (route) => route.fulfill(envelope(serviceStatus({
-      issues: linked ? [] : ["unlinked", "backup_blocked"].map((code) => ({ code, task_ids: [905], action: "tasks" })),
-    }))));
-    await page.route("**/tasks/905", (route) => route.fulfill(envelope(tasks[0])));
     await page.route("**/backup-repositories/connect", async (route) => {
-      expect(route.request().postDataJSON()).toEqual({ task_id: 905, expected_revision: "1" });
+      expect(route.request().postDataJSON()).toEqual({ task_id: task.id, expected_revision: "1" });
       linked = true;
       const publication = { ...task.rsync_publication, preview_recovery_point_id: point.id, preview_browse_state: "indexing" };
-      tasks[0] = { ...task, rsync_publication: { ...task.rsync_publication!, ...publication } };
+      tasks[2] = { ...task, rsync_publication: { ...task.rsync_publication!, ...publication } };
       await route.fulfill(envelope({ repository: { ...fixture.repositories[0], provider_kind: "rsync", version_mode: "mutable_head",
-        immutability_level: "mutable", capabilities, lineages: [{ ...fixture.repositories[0].lineages[0], task_id: 905,
+        immutability_level: "mutable", capabilities, lineages: [{ ...fixture.repositories[0].lineages[0], task_id: task.id,
           task_name: "RSSHub", publication_mode: "legacy_mutable" }] }, mutable_point: point }));
     });
     await page.route("**/recovery-points/*/catalog-status", (route) => route.fulfill(envelope(point.catalog)));
-    await page.route("**/tasks/905/trigger**", (route) => {
+    await page.route(`**/tasks/${task.id}/trigger**`, (route) => {
       triggers.push(new URL(route.request().url()).search);
       return route.fulfill(envelope({ run_id: 77 }, 202));
     });
-    await page.route("**/task-runs/77", (route) => route.fulfill(envelope({ id: 77, task_id: 905, status: "success", trigger_type: "manual" })));
-    await page.goto("/app/tasks?taskIds=905");
+    await page.route("**/task-runs/77", (route) => route.fulfill(envelope({ id: 77, task_id: task.id, status: "success", trigger_type: "manual" })));
+    await page.goto(`/app/tasks?taskIds=${task.id}`);
     const opener = page.getByRole("button", { name: new RegExp(copy.tasks.linkBackup) });
     await opener.press("Enter");
     const dialog = page.getByRole("dialog");
     await expect(dialog.getByRole("radio", { name: copy.tasks.linkContinue.linkOnly })).toBeChecked();
     const choice = dialog.getByRole("radio", { name: copy.tasks.linkContinue.linkAndBackup });
     await expect(choice).toBeEnabled();
-    if (continueNow) await choice.check();
+    if (continueNow) await choice.press("Space");
     expect(triggers).toHaveLength(0);
     await dialog.getByRole("button", { name: continueNow ? copy.tasks.linkContinue.confirm : copy.taskPreviewConnect.link.confirm, exact: true }).press("Enter");
     await expect(dialog.getByText(copy.taskPreviewConnect.link.files.ready)).toBeVisible();
     expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     expect(triggers).toEqual(continueNow ? ["?mode=backup&expected_linked_revision=1"] : []);
-    await dialog.getByRole("button", { name: copy.common.close, exact: true }).last().click();
+    await dialog.getByRole("button", { name: copy.common.close, exact: true }).last().press("Enter");
+    if (!continueNow) {
+      await expect(page.getByText(copy.tasks.storageReview.linkedHistory)).toBeVisible();
+      await expect(page.getByText(copy.taskErrors.writeProtected, { exact: true })).toHaveCount(0);
+      await expect(page.locator(`[data-task-actions-trigger="${task.id}"]:visible`)).toBeFocused();
+      expect(triggers).toEqual([]);
+    }
     if (continueNow) {
       const receipts = page.getByRole("region", { name: copy.tasks.runReceipts.title });
       await expect(receipts.getByText(copy.tasks.runReceipts.status.success)).toBeVisible();
       await receipts.getByRole("button", { name: copy.tasks.storageReview.logs }).click();
-      await expect(page.getByRole("dialog").getByRole("link", { name: copy.taskRunDetail.viewFullRunLogs })).toHaveAttribute("href", "/app/logs?task=905&run=77");
+      await expect(page.getByRole("dialog").getByRole("link", { name: copy.taskRunDetail.viewFullRunLogs })).toHaveAttribute("href", `/app/logs?task=${task.id}&run=77`);
       await page.keyboard.press("Escape");
       await expect(receipts.getByRole("button", { name: copy.tasks.storageReview.logs })).toBeFocused();
+      expect(triggers).toEqual(["?mode=backup&expected_linked_revision=1"]);
     }
+    expect(repairs).toEqual([]);
+    expect(writes).toEqual(["/api/v1/backup-repositories/connect", ...(continueNow ? [`/api/v1/tasks/${task.id}/trigger`] : [])]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   });
 }
@@ -975,12 +1032,18 @@ test("offline storage refresh reads the recorded status without reconnecting", a
   page.on("request", (request) => {
     if (request.url().includes("/backup-repositories") && request.method() !== "GET") writes.push(request.method());
   });
-  await page.goto("/app/backups/data?view=repositories");
   const refresh = page.getByRole("button", { name: /刷新状态.*Synthetic Offline Object Archive/ });
+  const repositories = "/api/v1/backup-repositories";
+  const reads = [repositories, ...fixture.repositories.map(({ id }) => `${repositories}/${id}/import-candidates`)];
+  // Each mount loads the candidate queues after the repository list, even for offline storage.
+  const waitForRepositoryReads = () => Promise.all(reads.map(async (path) => {
+    const request = await page.waitForEvent("requestfinished", (req) =>
+      req.method() === "GET" && new URL(req.url()).pathname === path);
+    expect((await request.response())?.status()).toBe(200);
+  }));
+  await Promise.all([waitForRepositoryReads(), page.goto("/app/backups/data?view=repositories")]);
   await expect(page.getByText(zh.backupAssets.repositories.offlineHelp)).toBeVisible();
-  const read = page.waitForRequest((req) => new URL(req.url()).pathname === "/api/v1/backup-repositories" && req.method() === "GET");
-  await refresh.click();
-  await read;
+  await Promise.all([waitForRepositoryReads(), refresh.click()]);
   await expect(refresh).toBeVisible();
   expect(writes).toEqual([]);
 });
@@ -1161,6 +1224,7 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
   const previous = "a".repeat(32);
   const next = "b".repeat(32);
   const point = fixture.ids.onlineRecoveryPoint;
+  let originalKey = "";
   const now = new Date().toISOString();
   const plan = {
     schema_version: 1, id: previous, revision: "1", state: "draft", repository_id: fixture.ids.onlineRepository,
@@ -1174,6 +1238,11 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
     const req = route.request();
     const path = new URL(req.url()).pathname.slice("/api/v1".length);
     if (req.method() === "POST" && path.startsWith("/recovery-")) writes.push(path);
+    if (path === `/recovery-plan-receipts/controlled/${point}`) {
+      expect(req.method()).toBe("GET");
+      expect(req.headers()["idempotency-key"]).toBe(originalKey);
+      return route.fulfill(envelope({ schema_version: 1, plan_id: next, recovery_point_id: point, kind: "controlled" }));
+    }
     if (path === `/recovery-plans/${previous}`) return route.fulfill(envelope(plan));
     if (path === `/recovery-plans/${next}`) return route.fulfill(envelope({ ...plan, id: next, revision: "1", state: "draft" }));
     if (path.endsWith("/controlled-job")) return route.fulfill(envelope({ schema_version: 1, plan_id: path.split("/")[2], job_id: null }));
@@ -1195,18 +1264,26 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
     if (path === "/recovery-plans") {
       expect(req.postDataJSON()).toMatchObject({ target_node_id: 9, target_root_id: "test-root", target_mode: "in_place",
         recovery_point_id: point, conflict_policy: "exact_mirror", entry_ids: [fixture.entries[0].entry_id] });
+      originalKey = req.headers()["idempotency-key"];
       if (outcome === "unconfirmed") return route.fulfill(envelope(null, 503));
       return route.fulfill(envelope({ schema_version: 1, plan_id: next, state: "draft", replay: false }));
     }
     return route.fallback();
   });
   const copy = en.backupAssets.recovery;
+  test.info().annotations.push({ type: "evidence-stage", description: "recovery-retire" });
   await page.goto(`/app/backups/recovery?planId=${previous}`);
   await page.getByRole("button", { name: copy.preflight.run }).click();
   await page.getByRole("button", { name: copy.replan.retire }).click();
+  test.info().annotations.push({ type: "evidence-stage", description: "recovery-reselect" });
   await page.getByRole("link", { name: copy.replan.reselect }).click();
-  await page.getByRole("checkbox", { name: `Select file or directory ${fixture.entries[0].name}` }).click();
-  await page.getByRole("button", { name: copy.replan.review }).click();
+  const selected = page.getByRole("checkbox", { name: `Select file or directory ${fixture.entries[0].name}` });
+  await selected.click();
+  await expect(selected).toBeChecked();
+  const review = page.getByRole("button", { name: copy.replan.review });
+  await expect(review).toBeEnabled();
+  await review.click();
+  test.info().annotations.push({ type: "evidence-stage", description: "recovery-confirm" });
   await expect(page.getByLabel(copy.target.mode)).toHaveValue("in_place");
   await expect(page.getByLabel(copy.target.conflict)).toHaveValue("exact_mirror");
   await expect(page.getByLabel(copy.target.root)).toHaveValue("test-root");
@@ -1216,11 +1293,20 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
   await page.getByRole("button", { name: copy.target.inPlaceConfirm }).click();
   if (outcome === "unconfirmed") {
     const heading = page.getByRole("heading", { name: copy.planningUnknown.title });
+    await expect(page.getByRole("alertdialog")).toHaveCount(0);
     await expect(heading).toBeVisible();
+    test.info().annotations.push({ type: "evidence-stage", description: "recovery-reopen" });
     await page.keyboard.press("Escape");
+    await expect(heading).toBeHidden();
     await page.getByRole("button", { name: copy.replan.viewRequest }).click();
     await expect(heading).toBeVisible();
     await expect(page.getByRole("button", { name: copy.target.create })).toHaveCount(0);
+    const resume = page.getByRole("button", { name: copy.receipt.continue });
+    await expect(resume).toBeVisible();
+    await page.reload();
+    await resume.click();
+    await expect(page).toHaveURL(new RegExp(`planId=${next}`));
+    await expect(page.getByRole("button", { name: copy.preflight.run })).toBeVisible();
   } else {
     await expect(page).toHaveURL(new RegExp(`planId=${next}`));
     await expect(page.getByRole("button", { name: copy.preflight.run })).toBeVisible();
@@ -1313,13 +1399,15 @@ test("restore opens from a labeled action and uses registered destination names"
   expect(planRequests).toEqual([]);
 });
 
-for (const scenario of ["refresh after acceptance", "refresh during submission", "canceling verification", "session expiry", "a recovery point without source proof"] as const) test(`guided restores handle ${scenario}`, async ({ page }) => {
+for (const scenario of ["lost creation receipt", "refresh after acceptance", "refresh during submission", "canceling verification", "session expiry", "a recovery point without source proof"] as const) test(`guided restores handle ${scenario}`, async ({ page }) => {
+  let originalKey = "";
   const reloadDuringStart = scenario === "refresh during submission";
   await page.setViewportSize({ width: 390, height: 844 });
   await seedSession(page, "en");
   await mockLiveFeature(page, scenario === "a recovery point without source proof" ? "unknown-proof" : "composed");
   const repo = guidedRepo;
-  const planId = "a".repeat(32);
+  // Only the interrupted Start has a server-side unload fixture in database-repair.vite.ts.
+  const planId = reloadDuringStart ? "ab".repeat(16) : "a".repeat(32);
   const preflightId = "b".repeat(32);
   const jobId = "c".repeat(32);
   const digest = "8".repeat(64);
@@ -1351,8 +1439,22 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
       case "/recovery-plans/guided/launch-options":
         expect(route.request().postDataJSON()).not.toHaveProperty("entry_ids");
         return route.fulfill(envelope({ schema_version: 1, status: "supported", method: "docker_compose" }));
+      case `/recovery-plan-receipts/guided/${fixture.ids.onlineRecoveryPoint}`:
+        expect(route.request().method()).toBe("GET");
+        expect(route.request().headers()["idempotency-key"]).toBe(originalKey);
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, recovery_point_id: plan.recovery_point_id, kind: "guided" }));
+      case `/recovery-plans/${planId}`:
+        return route.fulfill(envelope(plan));
+      case `/recovery-plans/${planId}/guided-preflight`:
+        expect(route.request().method()).toBe("GET");
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, plan_revision: plan.revision, remaining_ms: 120_000,
+          ...(plan.state === "draft" ? { status: "draft" } : { status: "ready", preflight_id: preflightId }) }));
       case "/recovery-plans/guided":
         calls.push("plan");
+        originalKey = route.request().headers()["idempotency-key"];
+        if (scenario === "lost creation receipt") {
+          return route.abort("connectionreset");
+        }
         if (scenario === "a recovery point without source proof") {
           return route.fulfill({
             status: 409,
@@ -1366,6 +1468,11 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
         return route.fulfill(envelope(plan));
       case `/recovery-plans/${planId}/preflights`:
         calls.push("preflight");
+        plan.state = "preflight_ready";
+        plan.revision = "2";
+        if (scenario === "lost creation receipt") {
+          return route.abort("connectionreset");
+        }
         return route.fulfill(envelope({
           schema_version: 1, plan_id: planId, plan_revision: "2", persisted: true, eligible: true, preferred: true,
           reasons: [], preflight_id: preflightId, preflight_revision: "p1", target_mode: "isolated", conflict_policy: "fail_on_conflict",
@@ -1399,6 +1506,10 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
         if (scenario === "session expiry") return route.fulfill(envelope(null, 401));
         return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }));
       case `/recovery-plans/${planId}/guided-job`:
+        expect(route.request().method()).toBe("GET");
+        expect(route.request().headers().authorization).toBe("Bearer e2e-admin-token");
+        expect(new URL(route.request().url()).search).toBe("");
+        if (reloadDuringStart) expect(calls.at(-1)).toBe("start");
         return route.fulfill(envelope({ schema_version: 1, plan_id: planId, job_id: calls.includes("start") ? jobId : null }));
       case `/recovery-jobs/${jobId}`:
         return route.fulfill(envelope({
@@ -1425,6 +1536,26 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
   await expect(dialog.getByRole("checkbox", { name: copy.launch.start })).toHaveCount(0);
   expect(calls).toEqual([]);
   await dialog.getByRole("button", { name: en.guidedPreflight.form.submitCheck }).click();
+  if (scenario === "lost creation receipt") {
+    const resume = page.getByRole("button", { name: en.backupAssets.recovery.receipt.continue });
+    await expect(resume).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("button", { name: en.backupAssets.recovery.replan.viewRequest })).toBeFocused();
+    await page.reload();
+    await resume.click();
+    await expect(dialog.getByLabel(en.backupAssets.recovery.target.node)).toBeDisabled();
+    await expect(dialog.getByLabel(en.backupAssets.recovery.target.root)).toHaveValue("test-root");
+    expect(calls).toEqual(["plan"]);
+    await dialog.getByLabel(copy.form.directory).fill("kuma-restore");
+    await dialog.getByRole("button", { name: en.guidedPreflight.form.submitCheck }).click();
+    await expect(dialog.getByText(en.backupAssets.recovery.preflight.unavailable)).toBeVisible();
+    await page.reload();
+    await resume.click();
+    await expect(dialog.getByLabel(en.backupAssets.recovery.target.root)).toBeDisabled();
+    await dialog.getByLabel(copy.form.directory).fill("kuma-restore");
+    await dialog.getByRole("button", { name: en.guidedPreflight.form.submitCheck }).click();
+  }
   if (scenario === "a recovery point without source proof") {
     // The refusal is named with its remedy, in place of the server's text, and nothing proceeds to verification.
     const alert = dialog.getByRole("alert").filter({ hasText: copy.sourceProofMissing.title });
@@ -1460,7 +1591,8 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
     // A second, deliberate Escape dismisses the restore form and returns focus to its trigger.
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
-    await expect(page.getByRole("button", { name: copy.restorePoint })).toBeFocused();
+    await expect(page.getByRole("button", { name: en.backupAssets.recovery.replan.viewRequest })).toBeFocused();
+    await expect(page.getByRole("button", { name: en.backupAssets.recovery.receipt.continue })).toBeVisible();
     expect(calls).toEqual(["plan", "preflight", "preview", "intent"]);
     return;
   }
@@ -1479,16 +1611,19 @@ for (const scenario of ["refresh after acceptance", "refresh during submission",
   if (reloadDuringStart) {
     await expect.poll(() => calls.at(-1)).toBe("start");
     await expect(page).toHaveURL(/guided=1/);
+    expect(new URL(page.url()).searchParams.has("jobId")).toBe(false);
+    const lookup = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === `/api/v1/recovery-plans/${planId}/guided-job` && response.ok());
     await page.reload();
+    await lookup;
+    await expect(page).toHaveURL((url) => url.searchParams.get("planId") === planId && url.searchParams.get("jobId") === jobId);
   }
 
   await expect(page).toHaveURL(/guided=1/);
-  const published = progressBadge(
-    page.getByRole("region", { name: copy.progress.title, exact: true }), copy.progress.badge.published, "success",
-  );
-  await expect(published).toBeVisible();
+  const progress = page.getByRole("region", { name: copy.progress.title, exact: true });
+  await expectProgressBadge(progress, copy.progress.badge.published, "success");
   await page.reload();
-  await expect(published).toBeVisible();
+  await expectProgressBadge(progress, copy.progress.badge.published, "success");
   expect(calls).toEqual(["plan", "preflight", "preview", "intent", "proof", "start"]);
 });
 
@@ -1531,6 +1666,15 @@ async function mockGuidedReview(page: Page, previews: Array<Record<string, unkno
           security_decision: "allow_clean", selection_digest: "3".repeat(64),
           operation_set_digest: operation, delete_set_digest: emptyDelete,
         }));
+      case `/recovery-plans/${planId}`:
+        return route.fulfill(envelope({
+          schema_version: 1, id: planId, revision: "2", state: "preflight_ready", ...target, ...metrics, created_at: time, updated_at: time,
+          repository_id: repo.id, recovery_point_id: fixture.ids.onlineRecoveryPoint, conflict_policy: "fail_on_conflict",
+          security_decision: "allow_clean", selection_digest: "3".repeat(64), operation_set_digest: operation, delete_set_digest: emptyDelete,
+        }));
+      case `/recovery-plans/${planId}/guided-preflight`:
+        return route.fulfill(envelope({ schema_version: 1, plan_id: planId, plan_revision: "2", status: "ready",
+          remaining_ms: 120_000, preflight_id: "8".repeat(32) }));
       case `/recovery-plans/${planId}/preflights`:
         calls.push("preflight");
         return route.fulfill(envelope({
@@ -1611,12 +1755,12 @@ test("guided review with a taken port offers files only until a recheck finds th
   const again = dialog.getByRole("button", { name: review.review.recheck });
   await again.focus();
   await page.keyboard.press("Enter");
-  // The recheck repeats the check and the start conditions for the same plan; it never writes.
+  // The recheck reads the existing check and refreshes only the launch preview.
   await expect(finish.getByRole("radio", { name: review.finish.compose })).toBeChecked();
   await expect(finish.getByRole("radio", { name: review.finish.engine })).toBeVisible();
   await expect(dialog.getByText(review.finish.portsConflict)).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: copy.form.submitStart })).toBeVisible();
-  expect(calls).toEqual(["plan", "preflight", "preview", "preflight", "preview"]);
+  expect(calls).toEqual(["plan", "preflight", "preview", "preview"]);
   expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
 });
 
@@ -1810,9 +1954,9 @@ test("guided restore on a node without registered destinations restores to a ful
   await page.keyboard.press("Enter");
 
   const folder = page.getByRole("definition").filter({ hasText: "racknerd-bf-2025-dc3 · /opt/kuma-restored" });
-  await expect(progressBadge(
+  await expectProgressBadge(
     page.getByRole("region", { name: copy.progress.title, exact: true }), copy.progress.badge.published, "success",
-  )).toBeVisible();
+  );
   await expect(folder).toBeVisible();
   await page.reload();
   await expect(folder).toBeVisible();
@@ -1882,15 +2026,15 @@ const noHorizontalOverflow = (page: Page) => page.evaluate(() => document.docume
 
 type BadgeTone = "success" | "warning" | "destructive" | "info" | "neutral";
 
-/**
- * The restore progress status badge by its whole accessible text: the badge's screen-reader tone, then its label.
- * Without a tone, any tone matches; the label must still match exactly.
- */
-function progressBadge(progress: Locator, label: string, tone?: BadgeTone) {
+function progressBadge(progress: Locator, label: string) {
   const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return progress.getByRole("status").filter({
-    hasText: new RegExp(`^${tone ?? "(?:success|warning|destructive|info|neutral)"}\\s*${escaped}$`),
-  });
+  return progress.getByRole("status").filter({ hasText: new RegExp(`^${escaped}$`) });
+}
+
+async function expectProgressBadge(progress: Locator, label: string, tone: BadgeTone) {
+  const badge = progressBadge(progress, label).getByText(label, { exact: true });
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveAttribute("data-tone", tone);
 }
 
 /** Standing explanations the restore page no longer shows; a fragment of each former sentence. */
@@ -2009,7 +2153,7 @@ test("guided progress flags a quiet period and cancels by keyboard on a narrow s
   await page.keyboard.press("Tab");
   await expect(dialog.getByRole("button", { name: copy.cancel.confirm })).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(progressBadge(page.getByRole("region", { name: copy.title, exact: true }), copy.badge.canceled)).toBeVisible();
+  await expectProgressBadge(page.getByRole("region", { name: copy.title, exact: true }), copy.badge.canceled, "warning");
   expect(reads.cancelBodies).toEqual([{ schema_version: 1, expected_revision: "4" }]);
   await expect(page.getByRole("button", { name: copy.cancel.action })).toHaveCount(0);
 });
@@ -2240,8 +2384,7 @@ test.describe("a guided restore that timed out while checking and was found read
       // The main bar counts the fully uploaded sixth item on top of the 197 confirmed bytes; the cumulative
       // read-back total and the stale preparation step are never shown.
       const progress = page.getByRole("region", { name: P.title, exact: true });
-      const badge = (key: keyof typeof P.badge, tone?: BadgeTone) => progressBadge(progress, P.badge[key], tone);
-      await expect(badge("verifying", "info")).toBeVisible();
+      await expectProgressBadge(progress, P.badge.verifying, "info");
       const step = (label: string, status: string) =>
         progress.getByRole("listitem").filter({ hasText: label }).filter({ hasText: `— ${status}` });
       // Only the current verification is active. Receiving the whole batch is not yet complete.
@@ -2265,7 +2408,7 @@ test.describe("a guided restore that timed out while checking and was found read
       await page.clock.setFixedTime(new Date("2026-12-14T01:50:40Z"));
       const timedOut = visible(progress, P.failure.readiness_timeout);
       await expect(timedOut).toHaveCount(1, { timeout: 20_000 });
-      await expect(badge("startedUnconfirmed", "warning")).toBeVisible();
+      await expectProgressBadge(progress, P.badge.startedUnconfirmed, "warning");
       await expect(step(P.step.publish, P.stepStatus.done)).toHaveCount(1);
       await expect(step(P.step.start, P.stepStatus.done)).toHaveCount(1);
       await expect(step(P.step.check, P.stepStatus.failed)).toHaveCount(1);
@@ -2281,11 +2424,11 @@ test.describe("a guided restore that timed out while checking and was found read
       // One recheck at 09:50:50 finds the app ready: the restore reads as succeeded with no leftover warning.
       await page.clock.setFixedTime(new Date("2026-12-14T01:50:50Z"));
       await progress.getByRole("button", { name: P.recheck.action }).click();
-      await expect(badge("running", "success")).toBeVisible();
+      await expectProgressBadge(progress, P.badge.running, "success");
       expect(reads.recheckBodies).toEqual([{}]);
       const expectReady = async () => {
-        await expect(badge("running", "success")).toBeVisible();
-        await expect(badge("startedUnconfirmed")).toHaveCount(0);
+        await expectProgressBadge(progress, P.badge.running, "success");
+        await expect(progressBadge(progress, P.badge.startedUnconfirmed)).toHaveCount(0);
         await expect(timedOut).toHaveCount(0);
         await expect(progress.getByRole("alert")).toHaveCount(0);
         await expect(step(P.step.check, P.stepStatus.done)).toHaveCount(1);

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
@@ -143,6 +143,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
   clearAuthTransitionBarrier();
   rememberAuthIdentity(null, null);
 });
@@ -172,7 +173,7 @@ it("does not toast or retry a backup after the auth generation changes", async (
   render(<SelfBackupPanel />);
   fireEvent.click(screen.getByRole("button", { name: "立即备份" }));
   await waitFor(() => expect(backupDB).toHaveBeenCalledTimes(1));
-  bumpAuthSessionGeneration();
+  act(() => { bumpAuthSessionGeneration(); });
   await act(async () => {
     pending.resolve({ filename: "late.db", path: "/late.db", size: 8, sha256: "abc" });
   });
@@ -191,12 +192,12 @@ it("aborts an in-flight backup when admin identity leaves and returns", async ()
   const signal: AbortSignal = backupDB.mock.calls[0][1].signal;
   auth.role = "operator";
   rememberAuthIdentity(auth.token, "operator");
-  bumpAuthSessionGeneration();
+  act(() => { bumpAuthSessionGeneration(); });
   rerender(<SelfBackupPanel />);
   expect(signal.aborted).toBe(true);
   auth.role = "admin";
   rememberAuthIdentity(auth.token, "admin");
-  bumpAuthSessionGeneration();
+  act(() => { bumpAuthSessionGeneration(); });
   rerender(<SelfBackupPanel />);
   await act(async () => {
     pending.resolve({ filename: "stale.db", path: "/stale.db", size: 8, sha256: "abc" });
@@ -319,7 +320,8 @@ it("clears backup busy when an auth transition ends without replaying create", a
   await waitFor(() => expect(backupDB).toHaveBeenCalledTimes(1));
   expect(screen.getByRole("button", { name: "立即备份" })).toBeDisabled();
   const signal: AbortSignal = backupDB.mock.calls[0][1].signal;
-  const transitionId = beginAuthTransitionBarrier();
+  let transitionId!: ReturnType<typeof beginAuthTransitionBarrier>;
+  act(() => { transitionId = beginAuthTransitionBarrier(); });
   expect(signal.aborted).toBe(true);
   await act(async () => {
     releaseAuthTransitionBarrier(transitionId);
@@ -923,7 +925,7 @@ it("drops a download whose session generation changed before headers arrived", a
   enterReason("copy");
   fireEvent.click(confirmButton());
   await waitFor(() => expect(downloadBackup).toHaveBeenCalledTimes(1));
-  bumpAuthSessionGeneration();
+  act(() => { bumpAuthSessionGeneration(); });
   const { response, reader } = tarResponse([bytes(1, 2)], 2);
   await act(async () => {
     pending.resolve(response);

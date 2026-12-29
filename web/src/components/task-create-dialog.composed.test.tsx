@@ -284,7 +284,7 @@ describe("composed task editor", () => {
     expect(input.backupSources.sources).toHaveLength(3);
   });
 
-  it("leaves the node editable before activation and hides the legacy default summary", () => {
+  it("leaves the node editable before activation and hides the legacy default summary", async () => {
     render(
       <TaskEditorDialog
         open
@@ -306,6 +306,7 @@ describe("composed task editor", () => {
         canEditComposedSources
       />,
     );
+    await screen.findByRole("option", { name: /app-db/ });
     expect(screen.getByLabelText("目标节点")).toBeEnabled();
     expect(screen.queryByText(/来源激活后不能更改节点/)).toBeNull();
     expect(screen.queryByText("当前保存方式")).toBeNull();

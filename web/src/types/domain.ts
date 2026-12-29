@@ -2552,6 +2552,7 @@ export interface BackupProcessingAdminControl {
   configured: boolean;
   localEnabled: boolean;
   remoteEnabled: boolean;
+  activeWorkers: number;
   backfillPolicy: BackupProcessingBackfillPolicy;
 }
 

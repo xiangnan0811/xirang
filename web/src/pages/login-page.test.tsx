@@ -1026,6 +1026,7 @@ describe("LoginPage offline-recovery enrollment", () => {
     expect(screen.queryByTestId("recovery-enrollment-panel")).not.toBeInTheDocument();
     expect(notice()).toHaveTextContent("绑定二维码已清除");
     expect(document.body.textContent).not.toContain(RECOVERY_SECRET);
+    await waitFor(() => expect(getCaptchaMock).toHaveBeenCalledTimes(2));
   });
 
   it("drops a verification result that arrives after an identity change and reports it as unknown", async () => {
@@ -1065,6 +1066,7 @@ describe("LoginPage offline-recovery enrollment", () => {
     expect(screen.queryByTestId("recovery-codes-panel")).not.toBeInTheDocument();
     expect(notice()).toHaveTextContent("恢复码已从屏幕清除");
     expect(document.body.textContent).not.toContain(NEW_RECOVERY_CODES[0]);
+    await waitFor(() => expect(getCaptchaMock).toHaveBeenCalledTimes(2));
   });
 
   it("password submit is single-flight and ignores a response that lands after an identity change", async () => {

@@ -25,6 +25,17 @@ import (
 // requests over SSH, including the observation's stdin barrier.
 func guidedPreflightSSHFixture(t *testing.T) (*ssh.Client, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
+	addr, hostKey, sessions, subsystems := guidedObservationSSHServer(t, &ssh.ServerConfig{NoClientAuth: true})
+	client, err := ssh.Dial("tcp", addr.String(), &ssh.ClientConfig{User: "test", HostKeyCallback: ssh.FixedHostKey(hostKey)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client, sessions, subsystems
+}
+
+func guidedObservationSSHServer(t *testing.T, config *ssh.ServerConfig) (*net.TCPAddr, ssh.PublicKey, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +56,6 @@ func guidedPreflightSSHFixture(t *testing.T) (*ssh.Client, *atomic.Int32, *atomi
 		if err != nil {
 			return
 		}
-		config := &ssh.ServerConfig{NoClientAuth: true}
 		config.AddHostKey(signer)
 		server, channels, requests, err := ssh.NewServerConn(conn, config)
 		if err != nil {
@@ -110,13 +120,8 @@ func guidedPreflightSSHFixture(t *testing.T) (*ssh.Client, *atomic.Int32, *atomi
 			}()
 		}
 	}()
-	client, err := ssh.Dial("tcp", listener.Addr().String(), &ssh.ClientConfig{User: "test", HostKeyCallback: ssh.FixedHostKey(signer.PublicKey())})
-	if err != nil {
-		_ = listener.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close(); _ = listener.Close(); <-done })
-	return client, &sessions, &subsystems
+	t.Cleanup(func() { _ = listener.Close(); <-done })
+	return listener.Addr().(*net.TCPAddr), signer.PublicKey(), &sessions, &subsystems
 }
 
 func TestGuidedPreflightPhysicalObservationBoundaries(t *testing.T) {

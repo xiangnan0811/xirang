@@ -129,6 +129,7 @@ type RecoveryJobView struct {
 	Progress          RecoveryJobProgressView       `json:"progress"`
 	FailureCategory   RecoveryPublicFailureCategory `json:"failure_category,omitempty"`
 	GuidedReadiness   *GuidedLastCheck              `json:"guided_readiness,omitempty"`
+	WorkspaceCleanup  *workspaceCleanupView         `json:"workspace_cleanup,omitempty"`
 	DeleteCheckpoint  *RecoveryDeleteCheckpointView `json:"delete_checkpoint,omitempty"`
 	ResultSet         *RecoveryResultSetView        `json:"result_set,omitempty"`
 	PlaintextDeadline *time.Time                    `json:"plaintext_deadline,omitempty"`
@@ -366,6 +367,27 @@ func (service *APIService) GetPlan(
 		})
 	}
 	return view, err
+}
+
+// LookupPlanReceipt reads only committed identifiers. A miss may race a commit and
+// never authorizes creating another plan. No target, source or worker is contacted.
+func LookupPlanReceipt(ctx context.Context, db *gorm.DB, requesterID uint, endpoint, key, pointID string) (string, error) {
+	if db == nil || requesterID == 0 || !validOpaqueID(pointID) || !validPlanIdempotencyKey(key) ||
+		(endpoint != "/api/v1/recovery-plans" && endpoint != GuidedPlanEndpoint) {
+		return "", ErrRecoveryAPIObjectNotFound
+	}
+	var ids []string
+	result := db.WithContext(ctx).Model(&model.BackupAssetRecoveryPlan{}).
+		Where("requester_id = ? AND endpoint = ? AND idempotency_key_digest = ? AND recovery_point_id = ?",
+			requesterID, endpoint, planIdempotencyKeyDigest(requesterID, endpoint, key), pointID).
+		Limit(2).Pluck("id", &ids)
+	if result.Error != nil {
+		return "", recoveryAPIError(ctx)
+	}
+	if len(ids) != 1 || !validOpaqueID(ids[0]) {
+		return "", ErrRecoveryAPIObjectNotFound
+	}
+	return ids[0], nil
 }
 
 func (service *APIService) getPlan(
@@ -836,23 +858,26 @@ func (row recoveryAPIPlanRow) view() RecoveryPlanView {
 }
 
 type recoveryAPIJobRow struct {
-	ID                     string
-	PlanID                 string
-	PlanTransitionRevision uint64
-	PlanConflictPolicy     string
-	PlanEndpoint           string
-	PlanRequesterID        uint
-	State                  string
-	FailureCategory        string
-	TransitionRevision     uint64
-	TargetMode             string
-	TargetNodeID           uint
-	TargetRootID           string
-	EstimatedItems         int64
-	EstimatedBytes         int64
-	PlaintextDeadline      *time.Time
-	CreatedAt              time.Time
-	UpdatedAt              time.Time
+	ID                      string
+	PlanID                  string
+	PlanTransitionRevision  uint64
+	PlanConflictPolicy      string
+	PlanEndpoint            string
+	PlanRequesterID         uint
+	State                   string
+	FailureCategory         string
+	WorkspacePhase          string
+	WorkspaceCleanupReason  string
+	WorkspaceCleanupRetryAt *time.Time
+	TransitionRevision      uint64
+	TargetMode              string
+	TargetNodeID            uint
+	TargetRootID            string
+	EstimatedItems          int64
+	EstimatedBytes          int64
+	PlaintextDeadline       *time.Time
+	CreatedAt               time.Time
+	UpdatedAt               time.Time
 }
 
 func (row recoveryAPIJobRow) valid() bool {
@@ -891,6 +916,7 @@ func loadOwnedRecoveryAPIJob(tx *gorm.DB, requesterID uint, jobID string) (recov
 			plans.conflict_policy AS plan_conflict_policy, plans.endpoint AS plan_endpoint, plans.requester_id AS plan_requester_id, jobs.state, jobs.failure_category,
 			jobs.transition_revision, jobs.target_mode, jobs.target_node_id, jobs.target_root_id,
 			jobs.estimated_items, jobs.estimated_bytes, jobs.plaintext_deadline,
+			jobs.workspace_phase, jobs.workspace_cleanup_reason, jobs.workspace_cleanup_retry_at,
 			jobs.created_at, jobs.updated_at`).
 		Joins("JOIN "+(model.BackupAssetRecoveryPlan{}).TableName()+" AS plans ON plans.id = jobs.plan_id").
 		Where("jobs.id = ? AND plans.requester_id = ?", jobID, requesterID).Limit(1).Find(&row)
@@ -949,6 +975,8 @@ func (service *APIService) projectRecoveryAPIJobTx(
 		}
 		value := set.view()
 		view.ResultSet = &value
+	} else if view.TargetMode == TargetModeIsolated && terminalRecoveryWorkspaceCleanupJobState(view.State) {
+		view.WorkspaceCleanup = row.workspaceCleanupView()
 	}
 	return view, nil
 }

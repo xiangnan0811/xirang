@@ -1,6 +1,7 @@
 import type { BackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import type { BackupGaIssueCode } from "@/lib/api/backup-ga-api";
+import { wasWriteProtected } from "@/lib/task-error-summary";
 import { awaitingBackupAfterRepair } from "@/lib/task-repair-state";
 import type { RclonePublicationState, TaskExecutorType, TaskRecord, TaskStatus } from "@/types/domain";
 export { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
@@ -72,6 +73,12 @@ export function currentTaskStatus(task: TaskRecord): TaskStatus {
   const activity = taskActivity(task);
   if (activity) return activity === "queued" ? "pending" : activity;
   return awaitingBackupAfterRepair(task) ? "pending" : task.status;
+}
+
+export function linkedWriteRefusal(task: TaskRecord): boolean {
+  return task.executorType === "rsync" && task.rsyncPublication?.mode === "legacy_mutable"
+    && Boolean(task.rsyncPublication.previewRecoveryPointId) && currentTaskStatus(task) === "failed"
+    && wasWriteProtected(task.lastError);
 }
 
 export function isTaskPendingStat(task: TaskRecord): boolean {

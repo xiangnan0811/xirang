@@ -44,7 +44,7 @@ export default function ProfileTab({ node, isLoading, loadFailed }: ProfileTabPr
 
   return (
     <div className="grid grid-cols-1 gap-6 md:grid-cols-2" data-testid="profile-tab">
-      <section className="rounded-md border border-border bg-card p-4">
+      <section className="min-w-0 rounded-md border border-border bg-card p-4 [overflow-wrap:anywhere]">
         <h3 className="text-base font-medium">{t("nodes.nodeDetail.profileBasic")}</h3>
         <dl className="mt-3 grid grid-cols-[120px_1fr] gap-x-3 gap-y-2 text-sm">
           <dt className="text-muted-foreground">{t("nodes.nodeDetail.profileName")}</dt>
@@ -62,7 +62,7 @@ export default function ProfileTab({ node, isLoading, loadFailed }: ProfileTabPr
         </dl>
       </section>
 
-      <section className="rounded-md border border-border bg-card p-4">
+      <section className="min-w-0 rounded-md border border-border bg-card p-4 [overflow-wrap:anywhere]">
         <h3 className="text-base font-medium">{t("nodes.nodeDetail.profileTimeMaint")}</h3>
         <dl className="mt-3 grid grid-cols-[140px_1fr] gap-x-3 gap-y-2 text-sm">
           <dt className="text-muted-foreground">{t("nodes.nodeDetail.profileLastTestResult")}</dt>

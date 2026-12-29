@@ -56,11 +56,14 @@ func TestSupervisorStopsDuringCandidateScan(t *testing.T) {
 			scanner.Stdin = scanInput
 			scanner.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			scanDone := make(chan error, 1)
-			go func() { scanDone <- runDefinitionScanner(scanner) }()
+			go func() {
+				err := runDefinitionScanner(scanner)
+				_ = scanWriter.Close()
+				scanDone <- err
+			}()
 			if _, err := io.ReadFull(scanReady, make([]byte, 1)); err != nil {
 				t.Fatal(err)
 			}
-			_ = scanWriter.Close()
 
 			coreReady, coreWriter, err := os.Pipe()
 			if err != nil {

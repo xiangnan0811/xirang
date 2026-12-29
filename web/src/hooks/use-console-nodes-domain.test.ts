@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { waitFor, act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeConnectionProbeOutcome, NodeRecord } from "@/types/domain";
 import { bumpAuthSessionGeneration } from "@/lib/api/core";
@@ -179,7 +179,7 @@ describe("useNodesDomain inventory publication", () => {
     act(() => {
       probe = result.current.testNodeConnection(1);
     });
-    await vi.waitFor(() => expect(apiClientMock.getNodes).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(apiClientMock.getNodes).toHaveBeenCalledTimes(1));
     await act(async () => {
       await Promise.resolve();
     });
@@ -212,7 +212,7 @@ describe("useNodesDomain inventory publication", () => {
     act(() => {
       probe = result.current.testNodeConnection(1);
     });
-    await vi.waitFor(() => expect(apiClientMock.getNodes).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(apiClientMock.getNodes).toHaveBeenCalledTimes(1));
     await act(async () => {
       await result.current.updateNode(1, {
         name: node.name,
@@ -293,7 +293,7 @@ describe("useNodesDomain inventory publication", () => {
     act(() => {
       probe = result.current.testNodeConnection(1);
     });
-    await vi.waitFor(() => expect(apiClientMock.getNodes).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(apiClientMock.getNodes).toHaveBeenCalledTimes(1));
 
     // A second refresh aborts the probe's refresh; the probe must wait for it, not read the token now.
     let pageRefresh!: Promise<void>;
@@ -308,7 +308,7 @@ describe("useNodesDomain inventory publication", () => {
       pageList.resolve(pageListed);
       await pageRefresh;
     });
-    await vi.waitFor(() => expect(apiClientMock.getNode).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(apiClientMock.getNode).toHaveBeenCalledTimes(1));
 
     // The token read is in flight when another admin's edit is published by a newer list.
     const remotelyEdited = [{ ...node, host: "10.0.0.9" }];

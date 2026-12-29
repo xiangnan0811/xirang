@@ -28,7 +28,7 @@ All-in-One 镜像在 `/usr/local/libexec/xirang/recovery-target/` 同时打包�
 
 `/healthz` 只表示进程路由存活。`/readyz` 在 2 秒请求期限内检查数据库连接/Ping，数据库缺失、取连接失败或 Ping 失败返回 503，成功返回 200。它不证明所有外部节点、Provider、备份资产能力或可选 Worker 已可用。
 
-Compose 与 Dockerfile 的健康检查均访问 `http://127.0.0.1:10761/readyz`，间隔 30 秒、timeout 5 秒、start period 15 秒、3 次重试。入口脚本先启动后端和 supercronic，最多尝试约 30 次、每次间隔 1 秒等待内部 `:3000/readyz`，成功后启动 Nginx。curl 自身耗时可使总等待超过 30 秒，不把提示文字当严格总 deadline。
+Compose 与 Dockerfile 的健康检查均访问 `http://127.0.0.1:10761/readyz`，间隔 30 秒、timeout 5 秒、start period 15 秒、3 次重试。入口脚本启动 supercronic 后，从启动后端起按 Linux uptime 给内部 `:3000/readyz` 75 秒预算。单次 curl 上限为 3 秒与剩余预算的较小值，失败后间隔 1 秒。成功才启动 Nginx，关键进程提前退出或预算耗尽立即进入清理。挂载准备和退出清理不计入探测预算。分段日志只记录固定阶段、耗时、次数与结果。
 
 Core 的 curl/libcurl `8.23.0-r0` 替换已不可安装的旧锁定，并显式更新
 `brotli-libs=1.2.1-r0` 后，仍须验证上述内部启动等待、公开 readiness 路径及可选
@@ -48,7 +48,7 @@ root；采用同一次原生采集的完整八事务，其他包版本、固定�
 
 后端、supercronic、Nginx 任一关键子进程退出，容器退出并向其他子进程发 TERM 后等待，避免只剩 Nginx 对外提供 502。默认入口以 root 启动 supervisor，Core 及定时器使用 UID/GID `10000:10000`；内置 Worker 使用 `10003:10003`。入口仍可先修复 bind mount 权限，挂载权限应在部署验证中实际检查。内置 Worker 无法安全启动时 Core 继续运行，健康探针不证明处理可用。
 
-回归入口为 `scripts/test-core-compose.sh` 及其自测、入口脚本相关测试、`internal/api/router_test.go` 中 readyz 的健康/数据库关闭/nil DB 案例。Compose 渲染在临时环境使用示例 env，不能覆盖操作者现有 `.env`。
+本地推送前门禁及 CI 的 Core、Worker 镜像自测均运行 `sh scripts/test-core-readiness.sh`，覆盖慢启动、探测超时及关键进程提前退出。另有 `scripts/test-core-compose.sh` 及其自测、`internal/api/router_test.go` 中 readyz 的健康/数据库关闭/nil DB 案例。Compose 渲染在临时环境使用示例 env，不能覆盖操作者现有 `.env`。
 
 数据库迁移和恢复不是普通 Core 重启：先停止并排空旧版 Core、scheduler、executor、collector、notification worker 及独立 writer，确认没有旧连接后再由新版本迁移、最后启动新 worker；旧/新二进制不得混写同一数据库或投递状态。SQLite 数据库恢复必须离线，PostgreSQL 恢复必须由 DBA/运维手动 stop/drain 应用连接。不可逆退役迁移失败时按[部署指南](../../deployment.md#回滚与灾难恢复)恢复升级前数据库、匹配旧版二进制和原密钥，不执行 down 或手改迁移元数据。
 

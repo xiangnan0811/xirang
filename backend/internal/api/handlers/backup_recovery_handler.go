@@ -736,6 +736,87 @@ func (handler *BackupRecoveryHandler) GetPlan(c *gin.Context) {
 	respondOK(c, result)
 }
 
+type recoveryPlanLookupResponse struct {
+	SchemaVersion   int    `json:"schema_version"`
+	PlanID          string `json:"plan_id"`
+	RecoveryPointID string `json:"recovery_point_id"`
+	Kind            string `json:"kind"`
+}
+
+// LookupPlanReceipt returns only the owner's committed plan handle.
+// @Summary      按原创建请求查询恢复计划标识
+// @Tags         backup-assets-recovery
+// @Security     Bearer
+// @Produce      json
+// @Param        kind path string true "创建入口" Enums(controlled,guided)
+// @Param        id path string true "恢复点 opaque ID"
+// @Param        Idempotency-Key header string true "原创建请求的幂等键"
+// @Success      200 {object} handlers.Response{data=recoveryPlanLookupResponse}
+// @Failure      400,401,403,404,429,500,503 {object} handlers.Response
+// @Router       /recovery-plan-receipts/{kind}/{id} [get]
+func (handler *BackupRecoveryHandler) LookupPlanReceipt(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	if handler == nil || handler.db == nil || handler.lifecycle == nil {
+		respondServiceUnavailable(c, "恢复服务暂不可用")
+		return
+	}
+	pointID, ok := handler.prepareRecoveryRead(c, "/api/v1/recovery-plan-receipts/:kind/:id")
+	if !ok {
+		return
+	}
+	authority, ok := guidedRecoveryCurrentAuthority(c)
+	if !ok {
+		return
+	}
+	kind := c.Param("kind")
+	key, ok := backupRecoveryAuthorizationIdempotencyKey(c.Request)
+	if !ok || (kind != "controlled" && kind != "guided") || c.Request.ContentLength != 0 || len(c.Request.TransferEncoding) != 0 {
+		respondBadRequest(c, "请求参数不合法")
+		return
+	}
+	endpoint := "/api/v1/recovery-plans"
+	if kind == "guided" {
+		endpoint = recovery.GuidedPlanEndpoint
+	}
+	planID, err := recovery.LookupPlanReceipt(c.Request.Context(), handler.db, authority.actor.UserID, endpoint, key, pointID)
+	if err != nil {
+		respondBackupRecoveryLifecycleError(c, err)
+		return
+	}
+	respondOK(c, recoveryPlanLookupResponse{SchemaVersion: 1, PlanID: planID, RecoveryPointID: pointID, Kind: kind})
+}
+
+// GuidedPreflight reads an existing check without running another preflight.
+// @Summary      查询本人快捷恢复计划的预检状态
+// @Tags         backup-assets-recovery
+// @Security     Bearer
+// @Produce      json
+// @Param        id path string true "恢复计划 opaque ID"
+// @Success      200 {object} handlers.Response{data=recovery.GuidedPreflightStatus}
+// @Failure      400,401,403,404,409,429,500,503 {object} handlers.Response
+// @Router       /recovery-plans/{id}/guided-preflight [get]
+func (handler *BackupRecoveryHandler) GuidedPreflight(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	if handler == nil || handler.db == nil || handler.lifecycle == nil {
+		respondServiceUnavailable(c, "恢复服务暂不可用")
+		return
+	}
+	id, ok := handler.prepareRecoveryRead(c, "/api/v1/recovery-plans/:id/guided-preflight")
+	if !ok {
+		return
+	}
+	authority, ok := guidedRecoveryCurrentAuthority(c)
+	if !ok {
+		return
+	}
+	view, err := recovery.ReadGuidedPreflight(c.Request.Context(), handler.db, authority.actor.UserID, id, time.Now().UTC())
+	if err != nil {
+		respondBackupRecoveryLifecycleError(c, err)
+		return
+	}
+	respondOK(c, view)
+}
+
 // CancelPlan applies owner-scoped opaque revision CAS inside Recovery.
 // @Summary      取消恢复计划
 // @Tags         backup-assets-recovery

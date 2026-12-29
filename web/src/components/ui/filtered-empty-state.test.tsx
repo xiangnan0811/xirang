@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Plus } from "lucide-react";
 import i18n, { setLanguage } from "@/i18n";
@@ -8,6 +8,7 @@ import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
 
 describe("FilteredEmptyState", () => {
   afterEach(async () => {
+    cleanup();
     await setLanguage("zh");
   });
 

@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { useLayoutEffect } from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -37,6 +37,7 @@ function control(): BackupProcessingAdminControl {
     configured: true,
     localEnabled: true,
     remoteEnabled: false,
+    activeWorkers: 1,
     backfillPolicy: {
       schemaVersion: 1,
       revision,
@@ -137,6 +138,83 @@ describe("ProcessingCoveragePanel", () => {
     expect(document.querySelector('input[type="file"]')).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/URL|Path|路径|地址/)).not.toBeInTheDocument();
     expect(await runAxe(container)).toHaveNoViolations();
+  });
+
+  it("tracks bundled worker loss, uncertainty and recovery without resetting drafts", async () => {
+    const online = { ...control(), localEnabled: false };
+    vi.mocked(api.getAdminControl).mockResolvedValueOnce(online)
+      .mockResolvedValueOnce({ ...online, activeWorkers: 0 })
+      .mockRejectedValueOnce(new Error("offline")).mockResolvedValue(online);
+    vi.useFakeTimers();
+    const { unmount } = renderPanel(api);
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByRole("status")).toHaveTextContent(/online|在线/);
+      const input = screen.getAllByRole("spinbutton")[0];
+      fireEvent.change(input, { target: { value: "22" } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(screen.getByRole("status")).toHaveTextContent(/limited|受限/);
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(screen.getByRole("status")).toHaveTextContent(/unavailable|暂时无法确认/);
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(screen.getByRole("status")).toHaveTextContent(/online|在线/);
+      expect(input).toHaveValue(22);
+      unmount();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(api.getAdminControl).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["save", "scan", "activate"] as const)("keeps newer worker and definition health when %s finishes late", async (action) => {
+    const online = { ...control(), localEnabled: false };
+    vi.mocked(api.getAdminControl).mockResolvedValueOnce(online).mockResolvedValue({ ...online, activeWorkers: 0 });
+    const delayed = deferred<void>();
+    const updatedRevision = "8".repeat(64);
+    vi.mocked(api.updateBackfillPolicy).mockImplementationOnce(async (_token, policy) => {
+      await delayed.promise;
+      return { ...policy, revision: updatedRevision };
+    });
+    vi.mocked(api.listOfflineCandidates).mockResolvedValueOnce([candidate()]).mockImplementationOnce(async () => {
+      await delayed.promise;
+      return [];
+    });
+    const statuses = vi.mocked(api.getUpdaterStatus).mockResolvedValueOnce(updater());
+    if (action === "activate") statuses.mockResolvedValueOnce(updater());
+    statuses.mockResolvedValue({
+      ...updater(),
+      bundledDefinitions: {
+        state: "current", dailyVersion: 27_481, builtAt: "2026-12-13T08:12:00Z",
+        checkedAt: "2026-12-14T02:00:00Z", nextCheck: null, lastUpdateFailed: false,
+      },
+    });
+    const names = { save: /Save limits|保存限额/, scan: /Scan inbox|扫描收件箱/, activate: /Activate 1.2.3|激活 1.2.3/ };
+    vi.useFakeTimers();
+    const { unmount } = renderPanel(api);
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const batch = screen.getAllByRole("spinbutton")[0];
+      fireEvent.change(batch, { target: { value: "22" } });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: names[action] })); });
+      expect(screen.getByRole("switch")).toBeDisabled();
+      fireEvent.change(batch, { target: { value: "37" } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(screen.getByText("27481")).toBeVisible();
+      await act(async () => { delayed.resolve(); });
+      expect(screen.getByRole("switch")).toBeEnabled();
+      expect(screen.getByRole("status")).toHaveTextContent(/limited|受限/);
+      expect(screen.getByText("27481")).toBeVisible();
+      expect(batch).toHaveValue(37);
+      if (action === "save") {
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: names.save })); });
+        expect(api.updateBackfillPolicy).toHaveBeenLastCalledWith("token",
+          expect.objectContaining({ batchSize: 37, revision: updatedRevision }), expect.any(AbortSignal));
+      }
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
   });
 
   it("omits definition health when the updater does not report it", async () => {

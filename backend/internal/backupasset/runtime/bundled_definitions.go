@@ -152,13 +152,13 @@ func (runtime *managedProcessingRuntime) bundledHandshake(ctx context.Context, i
 			current.ActiveInvalid != status.ActiveInvalid {
 			runtime.bundledScanner.Store(false)
 			runtime.notifyBundledChange()
-			return processing.HandshakeResult{}, processing.ErrProtocolUnavailable
+			return result, processing.ErrProtocolUnavailable
 		}
 	}
 	runtime.bundledStateMu.Lock()
 	if runtime.bundledDisabled || runtime.bundledEpoch != epoch {
 		runtime.bundledStateMu.Unlock()
-		return processing.HandshakeResult{}, processing.ErrProtocolUnavailable
+		return result, processing.ErrProtocolUnavailable
 	}
 	runtime.bundledScanner.Store(false)
 	runtime.bundledDefinition.Store(&bundledDefinitionSnapshot{set: set, registry: registry, workerID: result.WorkerID, instanceID: request.InstanceID, malwareAdvertised: malwareAdvertised, verified: verified,

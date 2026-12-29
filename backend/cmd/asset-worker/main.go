@@ -37,6 +37,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := runAssetWorker(ctx, os.Args[1:]); err != nil {
+		if len(os.Args) == 2 && os.Args[1] == "--bundled-worker" {
+			if errors.Is(err, errBundledChannel) {
+				os.Exit(22)
+			}
+			os.Exit(23)
+		}
 		_, _ = fmt.Fprintln(os.Stderr, "asset-worker stopped with a safe protocol error")
 		os.Exit(1)
 	}

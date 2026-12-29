@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"time"
 
@@ -9,6 +10,8 @@ import (
 	"xirang/backend/internal/backupasset/processing/capabilities"
 	"xirang/backend/internal/backupasset/processing/capabilityspec"
 )
+
+var errBundledChannel = errors.New("bundled worker channel unavailable")
 
 // This mode is entered only through the single-threaded, confined launcher.
 // Its sole protocol authority is the root-created socket inherited as fd 3.
@@ -24,14 +27,14 @@ func runBundledWorker(ctx context.Context) error {
 	}
 	client, err := processing.NewBundledWorkerClient(options.client, os.NewFile(3, "bundled-worker"))
 	if err != nil {
-		return err
+		return errors.Join(errBundledChannel, err)
 	}
 	defer client.CloseIdleConnections()
 	if err := client.WaitForBundledWorker(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
-		return err
+		return errors.Join(errBundledChannel, err)
 	}
 
 	toolRunner, toolErr := capabilities.NewBundledRunner(options.tools)

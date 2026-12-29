@@ -406,6 +406,18 @@ describe("request envelope handling", () => {
     });
   });
 
+  it.each([
+    [429, "12", 12, true], [429, "13", 12, false], [429, "", 12, false],
+    [429, "12", "12", false], [429, "1.5", 1.5, false], [429, "0", 0, false],
+    [429, "1e1", 10, false], [503, "12", 12, false], [200, "12", 12, false],
+  ] as const)("checks middleware refusal independently of retry hints (%s, %s, %s)", async (status, header, seconds, matches) => {
+    const headers = header ? { "Retry-After": header } : undefined;
+    fetchMock.mockResolvedValueOnce(Response.json({ code: 429, message: "Please wait", data: { retry_after: seconds } }, { status, headers }));
+    const error = await request("/limited").catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error instanceof ApiError && error.middlewareRateLimit === true).toBe(matches);
+  });
+
   it("preserves the middleware 429 message and prefers the Retry-After header", async () => {
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
       code: 429, message: "请求过于频繁", data: { retry_after: 12 },

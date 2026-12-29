@@ -906,7 +906,7 @@ describe("BatchResultDialog", () => {
     expect(getTaskLogsMock).toHaveBeenCalledTimes(4);
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(ZH_COPIED));
 
-    await setLanguage("en");
+    await act(async () => { await setLanguage("en"); });
     await enabledCopyButton(COPY_EN);
     const english = await readCopy(user, writeText, COPY_EN);
     expect(english).toBe(buildCopyText("en", "batch-1", 5, 5, sections.map((section, index) => ({
@@ -1397,7 +1397,7 @@ describe("BatchResultDialog", () => {
     expect(chinese).not.toContain("全部");
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(ZH_COPIED));
 
-    await setLanguage("en");
+    await act(async () => { await setLanguage("en"); });
     await enabledCopyButton(COPY_EN);
     expect(screen.getByRole("button", { name: COPY_EN })).toHaveAccessibleDescription(EN_HINT);
     const english = await readCopy(user, writeText, COPY_EN);
@@ -1437,7 +1437,7 @@ describe("BatchResultDialog", () => {
     expect(chinese).not.toMatch(/batch\.[A-Za-z]/);
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(ZH_COPIED));
 
-    await setLanguage("en");
+    await act(async () => { await setLanguage("en"); });
     await enabledCopyButton(COPY_EN);
     const english = await readCopy(user, writeText, COPY_EN);
     expect(english).toBe(buildCopyText("en", "batch-1", 1, 1, [{ ...task, statusLabel: "Success" }]));
@@ -2019,6 +2019,7 @@ describe("BatchResultDialog", () => {
     ));
     retryBatchCommandMock.mockImplementation((...args: Parameters<typeof retry>) => retry(...args));
     renderSource();
+    await screen.findByRole("button", { name: /node-a/ });
     return fetchMock;
   }
 

@@ -318,6 +318,40 @@ func TestBundledHandshakeRetriesDefinitionChangesAndExpiry(t *testing.T) {
 	if err != nil || result.WorkerID != old.workerID || result.CapabilityCount == 0 {
 		t.Fatalf("expired definitions blocked other capabilities: %+v, %v", result, err)
 	}
+
+	managed.setBundledPull(true)
+	owner := &Runtime{processingManager: managed}
+	check := func(active int64) {
+		t.Helper()
+		summary, err := managed.AdminSummary(context.Background())
+		if err != nil || summary.Workers.Active != active {
+			t.Fatalf("worker counts=%+v want active=%d err=%v", summary.Workers, active, err)
+		}
+	}
+	check(1)
+	managed.bundledClosed()
+	check(0) // Even a still-ready database row cannot stand in for this connection.
+	if owner.BundledWorkerCanPull() {
+		t.Fatal("lost session retained pull authority")
+	}
+	if err := managed.WorkerProtocol().RetireBundledWorker(context.Background(), identity, processing.WorkerDrainRequest{
+		SchemaVersion: 1, WorkerID: result.WorkerID, InstanceID: request.InstanceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request.InstanceID = strings.Repeat("d", 32)
+	replacement, err := managed.bundledHandshake(context.Background(), identity, request)
+	if err != nil || replacement.WorkerID == old.workerID || !owner.BundledWorkerCanPull() || managed.bundledScannerAvailable() {
+		t.Fatalf("replacement reused stale identity or scan authority: %v", err)
+	}
+	check(1)
+	now = now.Add(24 * time.Hour)
+	check(0)
+	managed.setBundledPull(false)
+	managed.bundledClosed()
+	if _, err := managed.bundledHandshake(context.Background(), identity, request); !errors.Is(err, processing.ErrProtocolUnavailable) {
+		t.Fatalf("disabled runtime rearmed after disconnect: %v", err)
+	}
 }
 
 func TestBundledSameFingerprintRepairRequiresNewVerifiedHandshake(t *testing.T) {
@@ -428,6 +462,7 @@ func TestBundledDisconnectExpiresAttemptsWithoutBackfill(t *testing.T) {
 			runtime.bundledProcessingFingerprint = strings.Repeat("a", 64)
 			runtime.bundledResult = make(chan struct{})
 			runtime.bundledPull.Store(true)
+			runtime.bundledDefinition.Store(&bundledDefinitionSnapshot{workerID: fixture.worker})
 			runtime.ready.Store(true)
 			var err error
 			runtime.reconciler, err = processing.NewReconciler(runtime.coordinator, fixture.grants[0], runtime.now, processing.ReconcilerConfig{BatchSize: 100, RetryBase: time.Second})

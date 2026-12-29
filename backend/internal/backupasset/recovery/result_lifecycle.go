@@ -1107,6 +1107,7 @@ func (service *ResultLifecycleService) ListScheduledCleanupCandidates(
 				WHERE length(job.id) = 32 AND lower(job.id) = job.id
 					AND job.target_node_id > 0 AND job.target_mode = ?
 					AND job.state IN ? AND job.workspace_phase = ?
+					AND (job.workspace_cleanup_owner <> '' OR job.workspace_cleanup_retry_at IS NULL OR job.workspace_cleanup_retry_at <= ?)
 					AND job.encrypted_workspace_relative_locator <> ''
 					AND length(job.workspace_binding_digest) = 64
 					AND length(job.workspace_marker_binding_digest) = 64
@@ -1169,7 +1170,7 @@ func (service *ResultLifecycleService) ListScheduledCleanupCandidates(
 		[]string{
 			string(JobStateSucceeded), string(JobStateDegraded), string(JobStateNeedsAttention),
 			string(JobStateFailed), string(JobStateCanceled),
-		}, string(WorkspacePhaseCleanupDue), string(CleanupPhaseClaimed),
+		}, string(WorkspacePhaseCleanupDue), now, string(CleanupPhaseClaimed),
 		nonterminalCleanupPhases, nonterminalCleanupPhases, now,
 		now, limit,
 	).Scan(&rows).Error; err != nil {
@@ -1446,7 +1447,8 @@ func (service *ResultLifecycleService) ClaimWorkspaceCleanup(
 			"workspace_cleanup_node_lease_id":    nodeLease.ID,
 			"workspace_cleanup_node_fence":       nodeLease.Fence,
 			"workspace_cleanup_attempt":          nextCleanupAttempt,
-			"updated_at":                         now,
+			"workspace_cleanup_reason":           "", "workspace_cleanup_retry_at": nil,
+			"updated_at": now,
 		})
 		if updated.Error != nil {
 			return updated.Error
@@ -1691,7 +1693,7 @@ func (service *ResultLifecycleService) ValidateRecoveryWorkspaceCleanup(
 	})
 	if err != nil {
 		if errors.Is(err, ErrRecoveryResultCleanupValidationFailed) {
-			return service.failRecoveryWorkspaceCleanupValidation(ctx, claim)
+			return service.failRecoveryWorkspaceCleanupValidation(ctx, claim, err)
 		}
 		return claim, err
 	}
@@ -1712,13 +1714,13 @@ func (service *ResultLifecycleService) ValidateRecoveryWorkspaceCleanup(
 		Object: binding.Object, MarkerBindingDigest: binding.MarkerBindingDigest,
 		MarkerCreatorID: binding.MarkerCreatorID, MarkerCreatorFence: binding.MarkerCreatorFence,
 	}
-	if permit.ValidateOwnedJobDirRequestAt(now, request) != nil {
-		return service.failRecoveryWorkspaceCleanupValidation(ctx, renewed)
+	if err := permit.ValidateOwnedJobDirRequestAt(now, request); err != nil {
+		return service.failRecoveryWorkspaceCleanupValidation(ctx, renewed, err)
 	}
 
 	observation, observeErr := service.observeRecoveryCleanupTarget(ctx, permit, request)
 	if observeErr != nil || !validOwnedJobDirValidation(observation, request, binding.RootRevision) {
-		return service.failRecoveryWorkspaceCleanupValidation(ctx, renewed)
+		return service.failRecoveryWorkspaceCleanupValidation(ctx, renewed, observeErr)
 	}
 
 	now = service.now().UTC()
@@ -1745,7 +1747,7 @@ func (service *ResultLifecycleService) ValidateRecoveryWorkspaceCleanup(
 	})
 	if err != nil {
 		if errors.Is(err, ErrRecoveryResultCleanupValidationFailed) {
-			return service.failRecoveryWorkspaceCleanupValidation(ctx, renewed)
+			return service.failRecoveryWorkspaceCleanupValidation(ctx, renewed, err)
 		}
 		return renewed, err
 	}
@@ -1902,6 +1904,9 @@ func (service *ResultLifecycleService) AdvanceRecoveryWorkspaceCleanup(
 		}
 		validation, err := service.validateRecoveryRemovedCleanupTarget(ctx, permit, request)
 		if err != nil {
+			if releaseErr := service.releaseRecoveryWorkspaceCleanupFailure(ctx, renewed, CleanupPhaseDeleted, err); releaseErr != nil {
+				return RecoveryCleanupProgress{}, normalizeRecoveryCleanupAdvanceError(releaseErr)
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return RecoveryCleanupProgress{}, ctxErr
 			}
@@ -1929,7 +1934,7 @@ func (service *ResultLifecycleService) AdvanceRecoveryWorkspaceCleanup(
 	}
 	removal, err := service.target.RemoveOwnedJobDir(ctx, permit, request)
 	if err != nil {
-		closingErr := service.releaseRecoveryWorkspaceCleanupFailure(ctx, renewed, CleanupPhaseDeleteStarted)
+		closingErr := service.releaseRecoveryWorkspaceCleanupFailure(ctx, renewed, CleanupPhaseDeleteStarted, err)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return RecoveryCleanupProgress{}, ctxErr
 		}
@@ -2609,12 +2614,13 @@ func (service *ResultLifecycleService) failRecoveryResultCleanupValidation(
 func (service *ResultLifecycleService) failRecoveryWorkspaceCleanupValidation(
 	ctx context.Context,
 	claim RecoveryWorkspaceCleanupClaim,
+	cause error,
 ) (RecoveryWorkspaceCleanupClaim, error) {
 	if service == nil || service.db == nil || service.now == nil ||
 		!validRecoveryWorkspaceCleanupClaim(claim) || claim.Phase != CleanupPhaseDrained {
 		return RecoveryWorkspaceCleanupClaim{}, ErrInvalidResultLifecycle
 	}
-	if err := service.releaseRecoveryWorkspaceCleanupFailure(ctx, claim, CleanupPhaseDrained); err != nil {
+	if err := service.releaseRecoveryWorkspaceCleanupFailure(ctx, claim, CleanupPhaseDrained, cause); err != nil {
 		return claim, err
 	}
 	return claim, ErrRecoveryResultCleanupValidationFailed
@@ -2699,10 +2705,11 @@ func (service *ResultLifecycleService) releaseRecoveryWorkspaceCleanupFailure(
 	ctx context.Context,
 	claim RecoveryWorkspaceCleanupClaim,
 	expectedPhase CleanupPhase,
+	cause error,
 ) error {
 	if service == nil || service.db == nil || service.now == nil ||
 		!validRecoveryWorkspaceCleanupClaim(claim) || claim.Phase != expectedPhase ||
-		(expectedPhase != CleanupPhaseDrained && expectedPhase != CleanupPhaseDeleteStarted) {
+		(expectedPhase != CleanupPhaseDrained && expectedPhase != CleanupPhaseDeleteStarted && expectedPhase != CleanupPhaseDeleted) {
 		return ErrInvalidResultLifecycle
 	}
 	failureCtx, cancel := context.WithTimeout(
@@ -2738,6 +2745,7 @@ func (service *ResultLifecycleService) releaseRecoveryWorkspaceCleanupFailure(
 			return err
 		}
 
+		reason := workspaceCleanupReason(cause)
 		updated := tx.WithContext(failureCtx).Model(&model.BackupAssetRecoveryJob{}).
 			Where(`id = ? AND state = ? AND target_mode = ? AND target_node_id = ?
 				AND workspace_phase = ? AND workspace_cleanup_phase = ?
@@ -2750,9 +2758,11 @@ func (service *ResultLifecycleService) releaseRecoveryWorkspaceCleanupFailure(
 				claim.WorkerID, claim.LeaseExpiresAt, claim.CleanupFence, claim.NodeLeaseID,
 				claim.NodeFence, claim.CleanupAttempt, job.UpdatedAt).
 			Updates(map[string]any{
-				"workspace_phase":         string(WorkspacePhaseCleanupDue),
-				"workspace_cleanup_phase": string(expectedPhase),
-				"workspace_cleanup_owner": "", "workspace_cleanup_lease_expires_at": nil,
+				"workspace_phase":            string(WorkspacePhaseCleanupDue),
+				"workspace_cleanup_phase":    string(expectedPhase),
+				"workspace_cleanup_reason":   reason,
+				"workspace_cleanup_retry_at": now.Add(workspaceRetryDelay(reason, claim.CleanupAttempt)),
+				"workspace_cleanup_owner":    "", "workspace_cleanup_lease_expires_at": nil,
 				"workspace_cleanup_node_lease_id": nil, "workspace_cleanup_node_fence": uint64(0),
 				"updated_at": now,
 			})
@@ -3433,6 +3443,9 @@ func validRecoveryResultCleanupCandidate(resultSet model.BackupAssetRecoveryResu
 }
 
 func validRecoveryWorkspaceCleanupCandidate(job model.BackupAssetRecoveryJob, now time.Time) bool {
+	if job.WorkspaceCleanupOwner == "" && job.WorkspaceCleanupRetryAt != nil && job.WorkspaceCleanupRetryAt.After(now) {
+		return false
+	}
 	if !validOpaqueID(job.ID) || now.IsZero() || job.TargetNodeID == 0 ||
 		TargetMode(job.TargetMode) != TargetModeIsolated ||
 		WorkspacePhase(job.WorkspacePhase) != WorkspacePhaseCleanupDue ||

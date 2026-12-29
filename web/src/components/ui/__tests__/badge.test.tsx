@@ -3,6 +3,11 @@ import { render, screen } from "@testing-library/react";
 import { Badge } from "../badge";
 
 describe("Badge", () => {
+  it.each(["neutral", "warning", "success", "destructive", "info"] as const)("keeps %s styling out of a control's accessible name", tone => {
+    render(<button><Badge tone={tone}>同步任务</Badge></button>);
+    expect(screen.getByRole("button")).toHaveAccessibleName("同步任务");
+  });
+
   it("renders label text", () => {
     render(<Badge tone="success">Online</Badge>);
     expect(screen.getByText("Online")).toBeDefined();

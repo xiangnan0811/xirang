@@ -63,6 +63,9 @@ func TestLinkedManualBackupRouter(t *testing.T) {
 				assertNoEmergencyBackupExecution(t, fixture, taskEntity.ID)
 				return
 			}
+			if count := countTaskRuns(t, fixture.db, taskEntity.ID); count != 1 {
+				t.Fatalf("one confirmed backup created %d runs", count)
+			}
 			var run model.TaskRun
 			if err := fixture.db.Where("task_id = ?", taskEntity.ID).First(&run).Error; err != nil || !run.ManualBackupOnly || run.TriggerType != "manual" {
 				t.Fatalf("expected restricted run: %+v err=%v", run, err)

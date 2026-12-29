@@ -59,6 +59,8 @@ func TestRecoverySwaggerDocumentsFullSecuredRouteAndPublicIntentMatrix(t *testin
 		success string
 	}{
 		{"post", "/recovery-plans", "201"},
+		{"get", "/recovery-plan-receipts/{kind}/{id}", "200"},
+		{"get", "/recovery-plans/{id}/guided-preflight", "200"},
 		{"get", "/recovery-plans/{id}", "200"},
 		{"post", "/recovery-plans/{id}/preflights", "200"},
 		{"post", "/recovery-plans/{id}/security-overrides", "200"},
@@ -679,6 +681,96 @@ func TestRecoveryJobCollectionHandlersParseCanonicalServerPage(t *testing.T) {
 		"/api/v1/recovery-jobs/"+jobID+"/items?page=01", nil))
 	if invalid.Code != http.StatusBadRequest || len(service.itemPageReads) != 1 {
 		t.Fatalf("noncanonical page status=%d calls=%+v body=%s", invalid.Code, service.itemPageReads, invalid.Body.String())
+	}
+}
+
+func TestGuidedPreflightStatusHandlerScopesDraftAndExpiry(t *testing.T) {
+	db, manager, user, _ := newBackupRecoveryAuthorizationHandlerProofFixture(t)
+	if err := db.AutoMigrate(&model.BackupAssetRecoveryPlan{}); err != nil {
+		t.Fatal(err)
+	}
+	plan := model.BackupAssetRecoveryPlan{ID: strings.Repeat("b", 32), RequesterID: user.ID,
+		Endpoint: recovery.GuidedPlanEndpoint, State: "draft", TargetMode: "isolated", ConflictPolicy: "fail_on_conflict",
+		PreflightExpiresAt: time.Now().Add(-time.Minute), TransitionRevision: 3}
+	if err := db.Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	handler := NewBackupRecoveryHandler(nil, db, manager).WithRecoveryLifecycle(&backupRecoveryLifecycleServiceFake{})
+	router := gin.New()
+	router.GET("/api/v1/recovery-plans/:id/guided-preflight", func(c *gin.Context) {
+		c.Set(middleware.CtxUserID, user.ID)
+		c.Set(middleware.CtxRole, user.Role)
+		c.Set(middleware.CtxSessionBinding, middleware.SessionBinding{JTI: strings.Repeat("9", 32), UserID: user.ID,
+			Role: user.Role, TokenVersion: user.TokenVersion, ExpiresAt: time.Now().UTC().Add(time.Hour)})
+		handler.GuidedPreflight(c)
+	})
+	out := httptest.NewRecorder()
+	router.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/api/v1/recovery-plans/"+plan.ID+"/guided-preflight", nil))
+	var body struct {
+		Data map[string]any `json:"data"`
+	}
+	if out.Code != 200 || !strings.Contains(out.Header().Get("Cache-Control"), "no-store") ||
+		json.Unmarshal(out.Body.Bytes(), &body) != nil || len(body.Data) != 5 || body.Data["status"] != "expired" ||
+		body.Data["plan_revision"] != "3" || body.Data["plan_id"] != plan.ID || body.Data["remaining_ms"] != float64(0) {
+		t.Fatalf("unexpected guided check: %s", out.Body.String())
+	}
+}
+
+func TestLookupRecoveryPlanReceiptIsPrivateAndReadOnly(t *testing.T) {
+	db, manager, user, _ := newBackupRecoveryAuthorizationHandlerProofFixture(t)
+	if err := db.AutoMigrate(&model.BackupAssetRecoveryPlan{}); err != nil {
+		t.Fatal(err)
+	}
+	point := strings.Repeat("e", 32)
+	const key = "receipt-handler-original-key"
+	// Fixed v1 vectors for owner 1 and the same original key in both namespaces.
+	rows := []model.BackupAssetRecoveryPlan{
+		{ID: strings.Repeat("a", 32), RequesterID: user.ID, Endpoint: "/api/v1/recovery-plans", RecoveryPointID: point,
+			IdempotencyKeyDigest: "42b330a8de928e28b1cb625639e22fec6d61d631d289719adc18c2c094564662"},
+		{ID: strings.Repeat("b", 32), RequesterID: user.ID, Endpoint: recovery.GuidedPlanEndpoint, RecoveryPointID: point,
+			IdempotencyKeyDigest: "9e7fdfbb7eb21191f81c9870941010f72964bd6c6d29d53960f25f57d8d32904"},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	handler := NewBackupRecoveryHandler(nil, db, manager).WithRecoveryLifecycle(&backupRecoveryLifecycleServiceFake{})
+	for _, tc := range []struct {
+		kind, point, key, wantID string
+		owner                    uint
+		status                   int
+	}{
+		{"controlled", point, key, rows[0].ID, user.ID, 200},
+		{"guided", point, key, rows[1].ID, user.ID, 200},
+		{"guided", point, key, "", user.ID + 1, 404},
+		{"guided", point, key + "-other", "", user.ID, 404},
+		{"guided", strings.Repeat("f", 32), key, "", user.ID, 404},
+		{"guided", point + "?extra=1", key, "", user.ID, 400},
+		{"unknown", point, key, "", user.ID, 400},
+		{"controlled", point, "", "", user.ID, 400},
+	} {
+		router := gin.New()
+		router.GET("/api/v1/recovery-plan-receipts/:kind/:id", func(c *gin.Context) {
+			c.Set(middleware.CtxUserID, tc.owner)
+			c.Set(middleware.CtxRole, user.Role)
+			c.Set(middleware.CtxSessionBinding, middleware.SessionBinding{JTI: strings.Repeat("9", 32), UserID: tc.owner,
+				Role: user.Role, TokenVersion: user.TokenVersion, ExpiresAt: time.Now().UTC().Add(time.Hour)})
+			handler.LookupPlanReceipt(c)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/recovery-plan-receipts/"+tc.kind+"/"+tc.point, nil)
+		req.Header.Set("Idempotency-Key", tc.key)
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		var body struct {
+			Data map[string]any `json:"data"`
+		}
+		if out.Code != tc.status || !strings.Contains(out.Header().Get("Cache-Control"), "no-store") ||
+			strings.Contains(out.Body.String(), key) || json.Unmarshal(out.Body.Bytes(), &body) != nil {
+			t.Fatalf("lookup %s status %d, expected %d", tc.kind, out.Code, tc.status)
+		}
+		if tc.wantID == "" && len(body.Data) != 0 || tc.wantID != "" && (len(body.Data) != 4 || body.Data["plan_id"] != tc.wantID ||
+			body.Data["kind"] != tc.kind || body.Data["recovery_point_id"] != point || body.Data["schema_version"] != float64(1)) {
+			t.Fatalf("unexpected receipt for %s", tc.kind)
+		}
 	}
 }
 

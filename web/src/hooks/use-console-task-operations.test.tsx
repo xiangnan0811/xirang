@@ -1293,7 +1293,8 @@ describe("useTasksDomain causal start-order monotonicity", () => {
     apiClientMock.getTasks.mockReturnValueOnce(pending.promise).mockResolvedValueOnce([createTask(7)]);
     const { result, rerender, markTasksMutated } = renderDomain([]);
     expect(result.current.tasksInventoryComplete).toBe(false);
-    const stale = result.current.refreshTasks();
+    let stale!: ReturnType<typeof result.current.refreshTasks>;
+    act(() => { stale = result.current.refreshTasks(); });
     act(() => markTasksMutated());
     await act(async () => { pending.resolve([]); await stale; });
     expect(result.current.tasksInventoryComplete).toBe(false);

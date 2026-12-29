@@ -55,10 +55,14 @@ func (session *bundledWorkerSession) Handshake(ctx context.Context, identity pro
 		handshake = session.hooks.Handshake
 	}
 	result, err := handshake(ctx, identity, request)
-	if err != nil {
-		return result, err
+	// A committed registration can still fail confirmation. Keep its identity
+	// for retirement without exposing a successful response or enabling pulls.
+	if result.WorkerID != "" {
+		session.identity, session.request, session.result = identity, request, result
 	}
-	session.identity, session.request, session.result = identity, request, result
+	if err != nil {
+		return processing.HandshakeResult{}, err
+	}
 	if session.hooks.Registered != nil {
 		session.hooks.Registered(request, result)
 	}
@@ -142,9 +146,23 @@ func serveBundledWorkerConn(ctx context.Context, conn net.Conn, router http.Hand
 	}()
 	//nolint:staticcheck // The inherited, authenticated connection cannot use http.Server.Serve without a listener.
 	server := &http2.Server{}
+	// ServeConn may return before the last handler. Block new calls and drain
+	// admitted requests before retiring the identity or handing off a slot.
+	var gate sync.RWMutex
+	closed := false
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gate.RLock()
+		defer gate.RUnlock()
+		if !closed {
+			router.ServeHTTP(w, r)
+		}
+	})
 	//nolint:staticcheck // ServeConn preserves the pre-accepted connection and its identity context.
 	server.ServeConn(conn, &http2.ServeConnOpts{
-		Context: WorkerConnContext(ctx, conn), Handler: router,
+		Context: WorkerConnContext(ctx, conn), Handler: handler,
 	})
+	gate.Lock()
+	closed = true
+	gate.Unlock()
 	return ctx.Err()
 }

@@ -502,8 +502,10 @@ func TestRecoveryRBACRouterRegistersTaskNineRouteMatrix(t *testing.T) {
 		{http.MethodPost, "/api/v1/recovery-plans/:id/guided-intent"},
 		{http.MethodPost, "/api/v1/recovery-plans/:id/guided-start"},
 		{http.MethodPost, "/api/v1/recovery-plans/:id/launch-preview"},
+		{http.MethodGet, "/api/v1/recovery-plans/:id/guided-preflight"},
 		{http.MethodGet, "/api/v1/recovery-plans/:id/guided-job"},
 		{http.MethodGet, "/api/v1/recovery-plans/:id/controlled-job"},
+		{http.MethodGet, "/api/v1/recovery-plan-receipts/:kind/:id"},
 		{http.MethodGet, "/api/v1/recovery-plans/:id"},
 		{http.MethodPost, "/api/v1/recovery-plans/:id/preflights"},
 		{http.MethodPost, "/api/v1/recovery-plans/:id/security-overrides"},
@@ -582,8 +584,11 @@ func TestRecoveryRouteMatrixEnforcesAuthenticatedAdminRecoverRBACWithClosedEnvel
 		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/guided-intent"},
 		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/guided-start"},
 		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/launch-preview"},
+		{http.MethodGet, "/api/v1/recovery-plans/" + id + "/guided-preflight"},
 		{http.MethodGet, "/api/v1/recovery-plans/" + id + "/guided-job"},
 		{http.MethodGet, "/api/v1/recovery-plans/" + id + "/controlled-job"},
+		{http.MethodGet, "/api/v1/recovery-plan-receipts/controlled/" + id},
+		{http.MethodGet, "/api/v1/recovery-plan-receipts/guided/" + id},
 		{http.MethodGet, "/api/v1/recovery-plans/" + id},
 		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/preflights"},
 		{http.MethodPost, "/api/v1/recovery-plans/" + id + "/security-overrides"},
@@ -681,10 +686,13 @@ func TestRecoveryRouteRateLimitReturnsClosed429WithoutAuthorityEvidence(t *testi
 		t.Fatal(err)
 	}
 	router := NewRouter(Dependencies{DB: db, JWTManager: jwtManager})
+	const origin = "http://192.168.1.20:5173"
+	const recoveryClient, globalClient = "192.0.2.1:1234", "192.0.2.2:1234"
 	path := "/api/v1/recovery-plans/" + strings.Repeat("a", 32)
 	var response *httptest.ResponseRecorder
-	for index := 0; index < 31; index++ {
+	for range 31 {
 		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.RemoteAddr = recoveryClient
 		request.Header.Set("Authorization", "Bearer "+token)
 		response = httptest.NewRecorder()
 		router.ServeHTTP(response, request)
@@ -702,6 +710,51 @@ func TestRecoveryRouteRateLimitReturnsClosed429WithoutAuthorityEvidence(t *testi
 			t.Fatalf("rate-limit response leaked authority %q: %s", forbidden, response.Body.String())
 		}
 	}
+	// The recovery limiter is shared across routes. A valid cancellation is
+	// refused before reaching the unavailable lifecycle handler.
+	cancel := func(client string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path+"/cancel", strings.NewReader(`{"schema_version":1,"expected_revision":"2"}`))
+		req.RemoteAddr = client
+		req.Host = "192.168.1.20:8080"
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		var body struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Data    struct {
+				Seconds int `json:"retry_after"`
+			} `json:"data"`
+		}
+		decoder := json.NewDecoder(out.Body)
+		decoder.DisallowUnknownFields()
+		if out.Code != http.StatusTooManyRequests || !strings.HasPrefix(out.Header().Get("Content-Type"), "application/json") ||
+			decoder.Decode(&body) != nil || body.Code != out.Code || body.Message == "" || body.Data.Seconds <= 0 ||
+			out.Header().Get("Retry-After") != fmt.Sprint(body.Data.Seconds) {
+			t.Fatalf("missing pre-handler rate limit evidence on cancellation: status=%d", out.Code)
+		}
+		if out.Header().Get("Access-Control-Allow-Origin") != origin ||
+			out.Header().Get("Access-Control-Expose-Headers") != "Content-Disposition, ETag, Retry-After" {
+			t.Fatalf("cross-origin cancellation cannot read Retry-After for %s", client)
+		}
+	}
+	cancel(recoveryClient)
+	// Exhaust only the global limit for a fresh client. Its first recovery
+	// request cannot be rejected by the recovery-specific limiter.
+	for range 200 {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+		req.RemoteAddr = globalClient
+		req.Header.Set("Authorization", "Bearer "+token)
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		if out.Code != http.StatusOK {
+			t.Fatalf("global limit setup: /me returned %d", out.Code)
+		}
+	}
+	cancel(globalClient)
 }
 
 func TestBackupContentRoutesSplitAuthorizationFromCookieGateway(t *testing.T) {
@@ -1815,6 +1868,9 @@ func TestNewRouterCORSHeaders(t *testing.T) {
 	g.ServeHTTP(resp, req)
 	if resp.Code != http.StatusForbidden {
 		t.Fatalf("非法 origin 应返回 403，实际: %d", resp.Code)
+	}
+	if resp.Header().Get("Access-Control-Allow-Origin") != "" || resp.Header().Get("Access-Control-Expose-Headers") != "" {
+		t.Fatal("非法 origin 不应获得跨源读取权限")
 	}
 }
 

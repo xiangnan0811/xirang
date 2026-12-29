@@ -119,6 +119,7 @@ test.describe("system database backup download (compatibility save branch)", () 
   });
 
   test("cancelling before or during verification sends nothing and a retry needs a fresh proof", async ({ page }, testInfo) => {
+    testInfo.annotations.push({ type: "evidence-stage", description: "download-prepare" });
     test.setTimeout(300_000);
     const runtime = runtimePaths();
     seedMarker(runtime.sqlitePath);
@@ -134,12 +135,14 @@ test.describe("system database backup download (compatibility save branch)", () 
     const stepUp = page.getByRole("dialog", { name: "Additional verification required" });
     const confirm = dialog.getByRole("button", { name: "Verify and download", exact: true });
 
+    testInfo.annotations.push({ type: "evidence-stage", description: "download-dismiss" });
     await button.click();
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(dialog).toBeHidden();
     await expect(button).toBeFocused();
 
+    testInfo.annotations.push({ type: "evidence-stage", description: "download-cancel-proof" });
     await button.click();
     await expect(dialog).toBeVisible();
     await confirm.click();
@@ -152,14 +155,18 @@ test.describe("system database backup download (compatibility save branch)", () 
     await expect(stepUp).toBeVisible({ timeout: 15_000 });
     await stepUp.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(stepUp).toBeHidden();
-    await expect(dialog.getByRole("alert")).toBeVisible();
+    await expect(dialog.getByRole("alert")).toContainText("Two-factor verification was cancelled.");
+    const retry = dialog.getByRole("button", { name: "Try again", exact: true });
+    await expect(retry).toBeEnabled();
     // No automatic re-prompt or replay after the cancellation.
     await expect(stepUp).toHaveCount(0);
     expect(traffic.stepUps).toHaveLength(0);
     expect(traffic.grants).toHaveLength(0);
     expect(traffic.downloads).toHaveLength(0);
 
-    await dialog.getByRole("button", { name: "Try again", exact: true }).click();
+    testInfo.annotations.push({ type: "evidence-stage", description: "download-retry" });
+    await retry.click();
+    await expect(confirm).toBeEnabled();
     await expect(reason).toHaveValue(DOWNLOAD_REASON);
     await expect(stepUp).toHaveCount(0);
     const archive = await confirmAndSave(page, session, traffic, dialog, "web", entry, testInfo);
@@ -172,6 +179,7 @@ test.describe("system database backup download (compatibility save branch)", () 
     verifyArchive(archive, entry, "web", testInfo);
 
     // The same row again is a new attempt: a fresh proof and a new grant, never a cached one.
+    testInfo.annotations.push({ type: "evidence-stage", description: "download-repeat" });
     await downloadThroughDialog(page, session, traffic, web, "web", entry, testInfo);
     expect(session.stepUps.count).toBe(2);
     expect(traffic.grants).toHaveLength(2);

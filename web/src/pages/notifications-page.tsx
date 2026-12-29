@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useSharedContext } from "@/context/shared-context.hooks";
 import { useAlertsContext } from "@/context/alerts-context.hooks";
 import { useIntegrationsContext } from "@/context/integrations-context.hooks";
@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { StatCardsSection } from "@/components/ui/stat-cards-section";
 import { useAuth } from "@/context/auth-context.hooks";
 import { apiClient } from "@/lib/api/client";
+import { getSeverityMeta } from "@/lib/status";
 import type { TaskFailureSummary } from "@/lib/api/tasks-api";
 import { getTaskFailureSummary } from "@/lib/api/task-failure-summary-api";
 import { useNotificationContextOwner } from "@/hooks/use-notification-context-owner";
@@ -23,6 +24,52 @@ import { useGuidedRecoveryNotifications } from "@/hooks/use-guided-recovery-noti
 type AlertUnreadStats = { total: number; critical: number; warning: number };
 
 export function NotificationsPage() {
+  const { token } = useAuth();
+  return !token && import.meta.env.VITE_ENABLE_DEMO_MODE === "true"
+    ? <DemoNotifications />
+    : <NotificationsContent />;
+}
+
+function DemoNotifications() {
+  const { t } = useTranslation();
+  const { alerts } = useAlertsContext();
+  const { loading, lastSyncedAt } = useSharedContext();
+  const status = {
+    open: t("notifications.statusOpen"),
+    acked: t("notifications.statusAcked"),
+    resolved: t("notifications.statusResolved"),
+  };
+  return (
+    <div className="space-y-5">
+      <PageHero title={t("notifications.pageTitle")} subtitle={t("notifications.demoReadOnly")} />
+      {!lastSyncedAt ? (
+        <p role="status">{t(loading ? "common.loading" : "notifications.alertStatsUnavailable")}</p>
+      ) : alerts.length === 0 ? (
+        <p role="status">{t("common.noData")}</p>
+      ) : (
+        <ul className="divide-y divide-border">
+          {alerts.map(alert => {
+            const severity = getSeverityMeta(alert.severity);
+            return (
+              <li key={alert.id} className="space-y-2 py-3 text-sm [overflow-wrap:anywhere]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={severity.variant}>{severity.label}</Badge>
+                  <span>{status[alert.status]}</span>
+                  <Link className="text-primary underline" to={`/app/nodes/${alert.nodeId}?tab=profile`}>
+                    {alert.nodeName}
+                  </Link>
+                </div>
+                <p>{alert.message || alert.errorCode}</p>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function NotificationsContent() {
   const { t } = useTranslation();
   const { token, role } = useAuth();
   const owner = useNotificationContextOwner();
@@ -292,6 +339,8 @@ export function NotificationsPage() {
         );
 
   const activeIntegrations = integrations.filter((item) => item.enabled).length;
+  const deliveryUnavailable = !token ? t("notifications.deliveryStatsUnavailable")
+    : t(deliveryStatsError ? "notifications.deliveryStatsLoadFailed" : "common.loading");
 
   return (
     <div ref={pageRef} className="space-y-5 animate-fade-in">
@@ -331,7 +380,7 @@ export function NotificationsPage() {
               }
             >
               {deliveryFailedCount === null
-                ? t(deliveryStatsError ? "notifications.deliveryStatsLoadFailed" : "common.loading")
+                ? deliveryUnavailable
                 : t("notifications.deliveryFailedMeta", {
                     count: deliveryFailedCount,
                   })}
@@ -381,7 +430,7 @@ export function NotificationsPage() {
             value: deliveryFailedCount === null ? "—" : deliveryFailedCount,
             description:
               deliveryFailedCount === null
-                ? t(deliveryStatsError ? "notifications.deliveryStatsLoadFailed" : "common.loading")
+                ? deliveryUnavailable
                 : t("notifications.statDeliveryFailed24hDesc"),
             tone:
               deliveryFailedCount === null
@@ -399,7 +448,7 @@ export function NotificationsPage() {
         <GuidedRecoveryNotificationsCard state={recoveryNotifications} />
       ) : null}
 
-      <DeliveryStatsCard fetchAlertDeliveryStats={fetchAlertDeliveryStats} />
+      {token && <DeliveryStatsCard fetchAlertDeliveryStats={fetchAlertDeliveryStats} />}
 
       {token && owner.active ? (
         <AlertCenter

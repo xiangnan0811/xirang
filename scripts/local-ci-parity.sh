@@ -9,6 +9,11 @@ BACKEND_DIR="${ROOT_DIR}/backend"
 WEB_DIR="${ROOT_DIR}/web"
 LOCAL_TMP_DIR="/tmp"
 
+# Resolve repository-local Git state from each command's cwd, including when
+# called by a linked worktree hook. Keep the caller's shell untouched.
+local_git_vars="$(git rev-parse --local-env-vars)"
+while IFS= read -r key; do unset "$key"; done <<< "$local_git_vars"
+
 section() {
   echo ""
   echo "==> $1"
@@ -47,6 +52,7 @@ python3 "$ROOT_DIR/scripts/classify-ci-event.test.py"
 python3 -B "$ROOT_DIR/scripts/ci-complete.test.py"
 
 section "Image merge and release policy"
+sh "$ROOT_DIR/scripts/test-core-readiness.sh"
 python3 -B "$ROOT_DIR/scripts/test-build-inputs.py"
 python3 -B "$ROOT_DIR/scripts/test-build-input-consumers.py"
 python3 -B "$ROOT_DIR/scripts/test-image-delta.py"
@@ -70,7 +76,9 @@ section "Backend: go mod download"
 run_in_dir "$BACKEND_DIR" go mod download
 
 section "Backend: go test ./..."
-run_in_dir "$BACKEND_DIR" go test ./...
+# Tests create mode-sensitive fixtures. Never change the mask of the calling
+# shell or of the private evidence collector that runs next.
+(umask 022 && run_in_dir "$BACKEND_DIR" go test ./...)
 
 section "Backend: recoverable CI evidence regression"
 test ! -L "$ROOT_DIR/.tmp"

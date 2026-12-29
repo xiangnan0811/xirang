@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { StrictMode, useState } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { http, HttpResponse } from "msw";
@@ -511,6 +511,13 @@ function createContext(overrides?: Record<string, unknown>) {
 }
 
 describe("TasksPage", () => {
+  afterEach(() => {
+    if (vi.isFakeTimers()) {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   beforeEach(() => {
     Object.defineProperty(window, "localStorage", {
       configurable: true,
@@ -1498,7 +1505,7 @@ describe("TasksPage", () => {
       tasksLoaded: true,
     });
 
-    render(
+    const view = render(
       <MemoryRouter>
         <TasksPage />
       </MemoryRouter>
@@ -1508,10 +1515,13 @@ describe("TasksPage", () => {
     refreshTasksMock.mockClear();
 
     // 推进 5 秒，应触发轮询
-    await vi.advanceTimersByTimeAsync(5_100);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
     expect(refreshTasksMock).toHaveBeenCalled();
 
-    vi.useRealTimers();
+    view.unmount();
+    refreshTasksMock.mockClear();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+    expect(refreshTasksMock).not.toHaveBeenCalled();
   });
 
   it("所有任务完成且无活跃 run 时不启动 5 秒轮询", async () => {
@@ -1547,10 +1557,8 @@ describe("TasksPage", () => {
     refreshTasksMock.mockClear();
 
     // 推进 10 秒，不应触发轮询
-    await vi.advanceTimersByTimeAsync(10_100);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_100); });
     expect(refreshTasksMock).not.toHaveBeenCalled();
-
-    vi.useRealTimers();
   });
 
   it("Restic 执行历史用资产工作区深链替代快照浏览/搜索弹层", async () => {
@@ -2646,7 +2654,7 @@ describe("TasksPage", () => {
 
     const view = render(<MemoryRouter><TasksPage /></MemoryRouter>);
     refreshTasksMock.mockClear();
-    await vi.advanceTimersByTimeAsync(10_100);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_100); });
     expect(refreshTasksMock).not.toHaveBeenCalled();
 
     // Switch to active task while tab is hidden
@@ -2659,7 +2667,7 @@ describe("TasksPage", () => {
     });
     view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
     refreshTasksMock.mockClear();
-    await vi.advanceTimersByTimeAsync(5_100);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
     expect(refreshTasksMock).not.toHaveBeenCalled();
 
     // Restore tab visibility -> immediate refresh + interval resumes
@@ -2668,7 +2676,8 @@ describe("TasksPage", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     expect(refreshTasksMock).toHaveBeenCalledTimes(1);
-    vi.useRealTimers();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(refreshTasksMock).toHaveBeenCalledTimes(2);
   });
 
   it("rethrows 409 and saved-503 update errors without duplicate error toasts and wires reloadTaskById", async () => {

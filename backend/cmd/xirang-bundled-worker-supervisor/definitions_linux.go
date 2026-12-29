@@ -56,7 +56,9 @@ func (output *boundedScanOutput) Write(data []byte) (int, error) {
 func runDefinitions(ctx context.Context, control *os.File, seed string, verified chan<- bool) {
 	defer func() { _ = control.Close() }()
 	scan := func(set capabilities.DefinitionSet) error { return scanDefinitions(ctx, set) }
+	started := time.Now()
 	status, err := capabilities.InitializeDefinitions(seed, scan)
+	logStage("definitions", started)
 	verified <- err == nil
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "bundled supervisor: definition state unavailable")

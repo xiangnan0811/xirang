@@ -18,7 +18,7 @@ backend-run: backend-recovery-targets
 	cd backend && go run -ldflags "$(RECOVERY_HELPER_LDFLAGS)" ./cmd/server
 
 backend-test:
-	cd backend && go test ./...
+	cd backend && umask 022 && go test ./...
 
 backend-build: backend-recovery-targets
 	cd backend && go build -ldflags "$(LDFLAGS) $(RECOVERY_HELPER_LDFLAGS)" -o xirang-server ./cmd/server

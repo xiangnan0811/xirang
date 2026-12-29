@@ -510,11 +510,7 @@ function heroCountBadge(label: string) {
   if (!(badge instanceof HTMLElement)) {
     throw new Error(`missing hero badge ${label}`);
   }
-  const tone = badge.querySelector(".sr-only");
-  if (!(tone instanceof HTMLElement)) {
-    throw new Error(`missing hero badge tone ${label}`);
-  }
-  return { badge, tone };
+  return badge;
 }
 
 /* ---------- tests ---------- */
@@ -609,7 +605,7 @@ function syncAuth(next: typeof authRef.current) {
 // A real login also advances the session generation.
 function setAuth(next: { token: string | null; role: "admin" | "operator" | "viewer" | null }) {
   syncAuth({ ...authRef.current, token: next.token, role: next.role });
-  bumpAuthSessionGeneration();
+  act(() => { bumpAuthSessionGeneration(); });
 }
 
 describe("NotificationsPage", () => {
@@ -1422,7 +1418,9 @@ describe("NotificationsPage", () => {
     expect(deliveryStatParts().value.textContent).toBe("—");
     expect(deliveryStatParts().card).not.toHaveAttribute("data-tone", "success");
     expect(deliveryHero()).not.toHaveTextContent("4 条投递失败");
-    expect(deliveryHero()).toHaveTextContent("加载中...");
+    expect(deliveryHero()).toHaveTextContent("暂无可用的投递统计");
+    expect(deliveryHero()).not.toHaveTextContent("加载中...");
+    expect(fetchAlertDeliveryStats).toHaveBeenCalledTimes(beforeLogout);
   });
 
   it("失败任务摘要与当前任务状态不一致时以摘要为准", async () => {
@@ -1621,10 +1619,10 @@ describe("NotificationsPage", () => {
     expect(mockGetTaskFailureSummary).toHaveBeenCalledTimes(2);
   });
 
-  it("无 token 时不请求失败任务摘要并显示不可用", () => {
+  it("无 token 时不请求失败任务摘要并显示不可用", async () => {
     syncAuth({ token: null, role: null });
     createContext();
-    render(<NotificationsPage />);
+    await act(async () => { render(<NotificationsPage />); });
 
     expect(mockGetTaskFailureSummary).not.toHaveBeenCalled();
     expect(failureStatParts().value.textContent).toBe("—");
@@ -1657,6 +1655,7 @@ describe("NotificationsPage", () => {
     });
 
     render(<NotificationsPage />);
+    expect(await screen.findByText("共 2 条")).toBeInTheDocument();
     expect(failureStatParts().value.textContent).toBe("—");
     expect(failureStatParts().card).toHaveTextContent("加载中...");
     expect(failureStatParts().card).not.toHaveTextContent("失败任务统计加载失败");
@@ -1945,10 +1944,10 @@ describe("NotificationsPage", () => {
     expect(mockGetAlertUnreadCount).toHaveBeenCalledTimes(2);
   });
 
-  it("无 token 时不请求未读统计并显示不可用", () => {
+  it("无 token 时不请求未读统计并显示不可用", async () => {
     syncAuth({ token: null, role: null });
     createContext();
-    render(<NotificationsPage />);
+    await act(async () => { render(<NotificationsPage />); });
 
     expect(mockGetAlertUnreadCount).not.toHaveBeenCalled();
     expect(alertStatCard("待处理告警").value).toHaveTextContent("—");
@@ -1983,6 +1982,7 @@ describe("NotificationsPage", () => {
     });
 
     render(<NotificationsPage />);
+    expect(await screen.findByText("共 2 条")).toBeInTheDocument();
     expect(alertStatCard("待处理告警").value).toHaveTextContent("—");
     expect(alertStatCard("待处理告警").card).toHaveTextContent("加载中...");
     expect(alertStatCard("待处理告警").card).not.toHaveTextContent("告警统计加载失败");
@@ -2102,9 +2102,7 @@ describe("NotificationsPage", () => {
     });
     expect(alertStatCard("严重告警").value).toHaveTextContent("0");
     expect(deliveryHero()).toHaveTextContent("0 条待处理");
-    expect(heroCountBadge("0 条待处理").tone).toHaveTextContent("success");
-    expect(heroCountBadge("0 条待处理").tone).not.toHaveTextContent("destructive");
-    expect(heroCountBadge("0 条待处理").tone).not.toHaveTextContent("warning");
+    expect(heroCountBadge("0 条待处理")).toHaveAttribute("data-tone", "success");
     expect(alertStatCard("待处理告警").card).not.toHaveTextContent("告警统计加载失败");
   });
 
@@ -2412,6 +2410,7 @@ describe("NotificationsPage", () => {
 
     syncAuth({ token: "test-token", role: "admin" });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
+    expect(await screen.findByText("共 2 条")).toBeInTheDocument();
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     expect(mockResolveAlertsBulk).not.toHaveBeenCalled();
   });
@@ -2550,8 +2549,9 @@ describe("NotificationsPage", () => {
     );
   });
 
-  it("links admins to channel, silence, and escalation settings", () => {
+  it("links admins to channel, silence, and escalation settings", async () => {
     render(<NotificationsPage />);
+    expect(await screen.findByText("共 2 条")).toBeInTheDocument();
     const hero = screen.getByRole("heading", { name: "通知与告警" });
     const nav = screen.getByRole("navigation", { name: "告警配置" });
     expect(hero.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
@@ -2689,10 +2689,10 @@ describe("NotificationsPage", () => {
     const { mobile, desktop } = alertSurfaces();
 
     const platformMore = rowMore(desktop, "平台定时");
-    platformMore.focus();
+    act(() => { platformMore.focus(); });
     await user.keyboard("{Enter}");
     const platformItem = await screen.findByRole("menuitem", { name: "静音此类告警" });
-    platformItem.focus();
+    act(() => { platformItem.focus(); });
     await user.keyboard("{Enter}");
     const platform = await screen.findByRole("dialog");
     expect(platform).toHaveAccessibleName("无法快捷静音");

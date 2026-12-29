@@ -212,6 +212,8 @@ type BackupAssetRecoveryJob struct {
 	WorkspaceCleanupNodeLeaseID           *string    `gorm:"size:32" json:"-"`
 	WorkspaceCleanupNodeFence             uint64     `gorm:"not null;default:0" json:"-"`
 	WorkspaceCleanupAttempt               uint64     `gorm:"not null;default:0" json:"-"`
+	WorkspaceCleanupReason                string     `gorm:"not null;default:''" json:"-"`
+	WorkspaceCleanupRetryAt               *time.Time `json:"-"`
 	PlaintextDeadline                     *time.Time `json:"plaintext_deadline,omitempty"`
 	TargetMode                            string     `gorm:"size:16;not null" json:"-"`
 	TargetNodeID                          uint       `gorm:"not null" json:"target_node_id"`

@@ -45,6 +45,27 @@ describe("task summary", () => {
     await setLanguage(previousLanguage);
   });
 
+  const linked: TaskRecord["rsyncPublication"] = {
+    mode: "legacy_mutable", state: "legacy", reasonCode: "legacy", capabilityRevision: 1,
+    taskRevision: "1", seedFullCopyRequired: false, previewRecoveryPointId: "a".repeat(32), previewBrowseState: "indexing",
+  };
+
+  it("separates the last refusal from the current link without claiming a new run", () => {
+    renderTask({ policyId: undefined, rsyncPublication: linked });
+    expect(screen.getByText(i18n.t("tasks.storageReview.previousFailure"))).toBeVisible();
+    expect(screen.getByText(i18n.t("tasks.storageReview.linkedHistory"))).toBeVisible();
+    expect(screen.getByText("#24")).toBeVisible();
+    expect(screen.queryByText(i18n.t("taskErrors.writeProtected"))).not.toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("status.task.success"))).not.toBeInTheDocument();
+  });
+
+  it("keeps a different failure actionable even with a linked directory", () => {
+    renderTask({ rsyncPublication: linked, lastError: "SSH 连接失败" });
+    expect(screen.getByText(failedLabel())).toBeVisible();
+    expect(screen.getByText(i18n.t("taskErrors.connection"))).toBeVisible();
+    expect(screen.queryByText(i18n.t("tasks.storageReview.linkedHistory"))).not.toBeInTheDocument();
+  });
+
   it("shows a pre-repair failure as history, not as the task's problem", () => {
     renderTask({ enabled: false, databaseRepair: { state: "ready", lastFinishedRelation: "before_repair" } });
     expect(screen.getByText(i18n.t("tasks.paused"))).toBeInTheDocument();

@@ -282,7 +282,12 @@ func (coordinator *Coordinator) onceJobState(job model.BackupAssetProcessingJob)
 // workerActivityGrace allows two pull leases plus a 30-second request timeout,
 // including the normal idle poll/backoff and the throttled activity update.
 func (coordinator *Coordinator) workerActivityGrace() time.Duration {
-	return 2*coordinator.config.PullLease + 30*time.Second
+	return WorkerActivityGrace(coordinator.config.PullLease)
+}
+
+// WorkerActivityGrace keeps the admin view and admission on the same clock.
+func WorkerActivityGrace(pullLease time.Duration) time.Duration {
+	return 2*pullLease + 30*time.Second
 }
 
 func (coordinator *Coordinator) requireCompatibleWorkerTx(ctx context.Context, tx *gorm.DB, descriptor WorkDescriptorV1, priority PriorityClass) error {

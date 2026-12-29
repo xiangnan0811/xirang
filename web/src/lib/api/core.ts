@@ -11,6 +11,10 @@ export const AUTH_USER_ID_KEY = "xirang-user-id";
 export const AUTH_TOTP_ENABLED_KEY = "xirang-totp-enabled";
 export const AUTH_SESSION_KEYS = [AUTH_TOKEN_KEY, AUTH_USERNAME_KEY, AUTH_ROLE_KEY, AUTH_USER_ID_KEY, AUTH_TOTP_ENABLED_KEY];
 
+// A reload keeps this tab's receipt handles. Every auth replacement invalidates them,
+// even when the lazy backup workspace has not mounted in the new document.
+export const RECOVERY_PLAN_REQUESTS_KEY = "xirang-recovery-requests-v1";
+
 let authSessionGeneration = 0;
 const authSessionGenerationListeners = new Set<() => void>();
 
@@ -20,6 +24,11 @@ export function getAuthSessionGeneration(): number {
 
 export function bumpAuthSessionGeneration(): number {
   authSessionGeneration += 1;
+  try {
+    sessionStorage.removeItem(RECOVERY_PLAN_REQUESTS_KEY);
+  } catch {
+    // Storage may be disabled. In-memory subscribers still invalidate their handles.
+  }
   for (const listener of authSessionGenerationListeners) {
     listener();
   }
@@ -176,6 +185,8 @@ export class ApiError extends Error {
   status: number;
   detail?: unknown;
   retryAfter?: number;
+  // Only the complete middleware contract, not a generic proxy status or a fallback delay.
+  middlewareRateLimit?: true;
   // Real HTTP status recorded by core.request. `status` remains the envelope or HTTP code step-up already checks.
   httpStatus?: number;
 
@@ -405,6 +416,17 @@ function parseRetryAfter(response: Response, payload: unknown): number | undefin
   return undefined;
 }
 
+function matchesRateLimitResponse(response: Response, body: unknown, seconds?: number): boolean {
+  if (response.status !== 429 || response.redirected || !seconds || !Number.isSafeInteger(seconds) ||
+    response.headers.get("Retry-After") !== String(seconds) ||
+    response.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json" ||
+    !isEnvelopePayload(body) || body.code !== 429 || Object.keys(body).length !== 3 ||
+    typeof body.message !== "string" || !body.message.trim()) return false;
+  const data = body.data;
+  return !!data && typeof data === "object" && Object.keys(data).length === 1 &&
+    "retry_after" in data && data.retry_after === seconds;
+}
+
 function isSuccessEnvelopeCode(code: number, responseStatus: number): boolean {
   return code === 0 || code === responseStatus;
 }
@@ -478,7 +500,9 @@ function assertResponseStatus(path: string, response: Response, payload: unknown
         message = String(envelopeMessage) || fallback;
       }
     }
-    throw requestError(response.status, message, payload, response.status, retryAfter);
+    const error = requestError(response.status, message, payload, response.status, retryAfter);
+    if (matchesRateLimitResponse(response, payload, retryAfter)) error.middlewareRateLimit = true;
+    throw error;
   }
 }
 

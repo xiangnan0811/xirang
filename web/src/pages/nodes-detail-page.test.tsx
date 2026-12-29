@@ -350,6 +350,7 @@ describe("NodesDetailPage", () => {
     const overviewTab = screen.getByRole("tab", { name: /概览/ });
 
     fireEvent.keyDown(overviewTab, { key: "ArrowRight" });
+    expect(screen.getByRole("tab", { name: /任务/ })).toHaveFocus();
     expect(screen.getByRole("tab", { name: /任务/ })).toHaveAttribute("aria-selected", "true");
 
     fireEvent.keyDown(screen.getByRole("tab", { name: /任务/ }), { key: "End" });

@@ -7,8 +7,10 @@ import { Button } from "@/components/ui/button";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/context/auth-context.hooks";
-import type { SessionExpiryReturn } from "@/lib/api/core";
-import { guidedAbsoluteDestinationProblem } from "@/lib/api/guided-recovery-api";
+import { getAuthSessionGeneration, type SessionExpiryReturn } from "@/lib/api/core";
+import { PlanReceipt, type GuidedResume } from "./plan-receipt";
+import { pendingPlan, useCancellationRefusal, usePendingPlan } from "./recovery-plan-requests";
+import { guidedAbsoluteDestinationProblem, guidedAbsoluteLeaf } from "@/lib/api/guided-recovery-api";
 import { formatTimeOnly } from "@/lib/date-utils";
 import { formatBytes } from "@/lib/utils";
 
@@ -35,6 +37,7 @@ import { useRecoveryTargetOptions } from "./use-recovery-target-options";
 export type { GuidedRecoveryRoute } from "./guided-recovery-model";
 
 export interface GuidedRecoveryFormProps {
+  resume?: GuidedResume;
   sourceOnlyNodeId?: number;
   repositoryId: string;
   recoveryPointId: string;
@@ -97,7 +100,30 @@ function OptionsNotice({ message, onRetry, focusTarget }: {
  * reads target choices and source launch options. Check plans, preflights and reads the target's launch preview,
  * then shows a review; only its explicit confirmation asks for one authenticator code and starts.
  */
-export function GuidedRecoveryForm({
+export function GuidedRecoveryForm(props: GuidedRecoveryFormProps) {
+  const { token, role, userId, authTransitioning } = useAuth();
+  return <GuidedSession key={JSON.stringify([userId, role, token, authTransitioning, getAuthSessionGeneration(),
+    props.repositoryId, props.recoveryPointId, props.generationId, props.entryIds])} {...props} />;
+}
+
+function GuidedSession(props: GuidedRecoveryFormProps) {
+  const { userId, role, authTransitioning } = useAuth();
+  const pending = usePendingPlan(Number(userId), "guided", props.recoveryPointId);
+  const [initial] = useState(pending);
+  const [resume, setResume] = useState(() => pending && pending === props.resume?.request ? props.resume : undefined);
+  const [leaf, setLeaf] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
+  if (initial && pending === initial && !resume && role === "admin" && !authTransitioning) {
+    return <div className="p-4"><PlanReceipt item={initial} onResume={setResume} onRetired={props.onCancel} /></div>;
+  }
+  return <GuidedFields {...props} key={attempt} resume={resume}
+    entryIds={resume ? resume.request.entryIds : props.entryIds}
+    generationId={resume?.request.catalogGenerationId ?? props.generationId}
+    originalLeaf={leaf} onResume={(next, name) => { setLeaf(name); setResume(next); setAttempt((value) => value + 1); }} />;
+}
+
+function GuidedFields({
+  resume: originalResume, originalLeaf, onResume,
   sourceOnlyNodeId,
   repositoryId,
   recoveryPointId,
@@ -108,19 +134,21 @@ export function GuidedRecoveryForm({
   onBeforeDispatch,
   onDispatchRejected,
   onCancel,
-}: GuidedRecoveryFormProps) {
+}: GuidedRecoveryFormProps & { originalLeaf?: string; onResume: (next: GuidedResume, leaf: string) => void }) {
   const { t } = useTranslation();
   const fieldId = useId();
-  const { token, role, totpEnabled, authTransitioning } = useAuth();
+  const { token, role, userId, totpEnabled, authTransitioning } = useAuth();
+  const [resume, setResume] = useState(originalResume);
+  const direct = resume?.request.direct === true;
   const source = useMemo<GuidedRecoverySource>(() => ({
     repositoryId, recoveryPointId, catalogGenerationId: generationId, entryIds,
   }), [entryIds, generationId, recoveryPointId, repositoryId]);
   const isAdmin = role === "admin";
   const sourceValid = validGuidedSource(source);
 
-  const [nodeId, setNodeId] = useState<number | null>(null);
-  const [rootId, setRootId] = useState("");
-  const [destination, setDestination] = useState(() => defaultGuidedDestination(new Date()));
+  const [nodeId, setNodeId] = useState<number | null>(resume?.plan.targetNodeId ?? null);
+  const [rootId, setRootId] = useState(resume?.plan.targetRootId ?? "");
+  const [destination, setDestination] = useState(() => originalLeaf ?? (resume ? "" : defaultGuidedDestination(new Date())));
   // Kept in memory only: never written to the route or browser storage.
   const [absoluteDestination, setAbsoluteDestination] = useState("");
   const [finishChoice, setFinishChoice] = useState<{ planId: string; finish: GuidedFinish } | null>(null);
@@ -129,7 +157,7 @@ export function GuidedRecoveryForm({
     ? { ...targets, items: targets.items.filter((node) => node.id === sourceOnlyNodeId) }
     : targets;
   const launch = useGuidedLaunchOptions(source, isAdmin && sourceValid);
-  const { state, check, confirm, retryPreview, edit, checkOutcome, dismiss } = useGuidedRecoveryStart(source, {
+  const { state, check, confirm, retryPreview, edit, retireForEdit, checkOutcome, dismiss } = useGuidedRecoveryStart(source, {
     onRouteChange, onBeforeDispatch, onDispatchRejected,
   });
 
@@ -151,15 +179,20 @@ export function GuidedRecoveryForm({
   const launchOptions = launch.load.status === "ready" ? launch.load.options : null;
   const destinationIssue = guidedDestinationIssue(destination);
   // A node whose registered destinations loaded and are empty is restored to by full path instead.
-  const byPath = selectedNode !== null && roots.status === "ready" && roots.items.length === 0;
+  const byPath = !resume && selectedNode !== null && roots.status === "ready" && roots.items.length === 0;
   const absoluteIssue = guidedAbsoluteDestinationProblem(absoluteDestination);
   const stepUpBlock = backupSensitiveBlock(backupSensitiveRuntime(token, totpEnabled, authTransitioning));
 
-  const running = state.status === "running" || (state.status === "unknown" && state.checking);
+  const retirement = state.status === "idle" ? state.retirement : undefined;
+  const running = retirement === "checking" || state.status === "running" || (state.status === "unknown" && state.checking);
   // Leaving while the scan is awaited only stops this dialog's waiting; nothing has been planned or verified.
   const scanning = state.status === "running" && state.step === "scanning";
   const reviewing = state.status === "review";
-  const locked = running || reviewing || state.status === "accepted" || state.status === "unknown" || state.status === "planning_unknown";
+  const currentRequest = pendingPlan(Number(userId), "guided", recoveryPointId);
+  const refusal = useCancellationRefusal(currentRequest);
+  const missingRequest = retirement !== undefined && retirement !== "retired" && !currentRequest;
+  const locked = running || reviewing || missingRequest || retirement === "not_sent" || retirement === "unknown" || state.status === "accepted" ||
+    state.status === "unknown" || state.status === "planning_unknown";
   const coolingDown = state.status === "error" && state.retryInSeconds !== undefined;
   // The reviewed summary stays visible, read-only, while its confirmation is verified and sent.
   const review = state.status === "review" ? state.review : state.status === "running" ? state.review ?? null : null;
@@ -180,7 +213,20 @@ export function GuidedRecoveryForm({
   const targetRef = useRef<HTMLFieldSetElement>(null);
   const launchRef = useRef<HTMLFieldSetElement>(null);
   const reviewRef = useRef<HTMLElement>(null);
-  const targetReady = byPath ? absoluteIssue === null : selectedRoot !== null && destinationIssue === null;
+  const retireRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (retirement === "offered" || retirement === "not_sent" || retirement === "unknown") {
+      retireRef.current?.focus({ preventScroll: true });
+      retireRef.current?.parentElement?.scrollIntoView?.({ block: "nearest" });
+    }
+    if (retirement === "retired") targetRef.current?.querySelector("select")?.focus();
+  }, [retirement, refusal]);
+  const releaseTarget = () => {
+    setResume(undefined);
+    setFinishChoice(null);
+    if (direct) setRootId("");
+  };
+  const targetReady = byPath ? absoluteIssue === null : (direct || selectedRoot !== null) && destinationIssue === null;
   const canCheck = isAdmin && sourceValid && stepUpBlock === null && !locked && !coolingDown &&
     selectedNode !== null && targetReady && launch.load.status !== "loading";
   const canConfirm = reviewing && !expired && finish !== null && stepUpBlock === null &&
@@ -196,14 +242,14 @@ export function GuidedRecoveryForm({
     if (selectedNode === null) return;
     const target = byPath
       ? { kind: "path" as const, absoluteDestination }
-      : selectedRoot !== null ? { kind: "root" as const, rootId: selectedRoot.rootId, destination } : null;
+      : direct || selectedRoot !== null ? { kind: "root" as const, rootId, destination } : null;
     if (target === null) return;
     void check({
       source,
       targetNodeId: selectedNode.id,
       target,
       launch: launchOptions === null ? "unknown" : launchOptions.status === "supported" ? "supported" : "unsupported",
-    });
+    }, resume);
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -229,6 +275,7 @@ export function GuidedRecoveryForm({
   const pathHintId = `${fieldId}-path-hint`;
   const pathErrorId = `${fieldId}-path-error`;
   const pathIssueShown = absoluteIssue !== null && absoluteIssue !== "empty";
+  const pending = state.status === "planning_unknown" ? currentRequest : undefined;
 
   return (
     <form className="flex min-h-0 min-w-0 flex-col" onSubmit={submit} noValidate aria-busy={running}>
@@ -241,8 +288,25 @@ export function GuidedRecoveryForm({
         </div>
         {!sourceValid ? <InlineAlert tone="critical">{t("backupAssets.guided.form.invalidSource")}</InlineAlert> : null}
         <StepUpPrerequisiteNotice />
+        {resume ? <InlineAlert tone="info">{t(direct ? "backupAssets.recovery.receipt.direct" : "backupAssets.recovery.receipt.target")}</InlineAlert> : null}
         {sourceOnlyNodeId !== undefined ? <p className="text-sm text-warning">{t("backupAssets.pointFacts.sameNode")}</p> : null}
 
+        {missingRequest ? <InlineAlert tone="warning">{t("backupAssets.recovery.receipt.gone")}</InlineAlert>
+          : retirement && retirement !== "retired" ? (
+            <div className="grid gap-2">
+              {refusal ? <InlineAlert tone="warning">{refusal.seconds
+                ? t("backupAssets.recovery.receipt.retireLimited", { seconds: refusal.seconds })
+                : t("backupAssets.recovery.receipt.retireRetry")}</InlineAlert>
+                : retirement === "unknown" || retirement === "not_sent"
+                ? <InlineAlert tone="warning">{t(retirement === "unknown"
+                  ? "backupAssets.recovery.receipt.retireUnknown" : "backupAssets.recovery.receipt.retireNotSent")}</InlineAlert>
+                : <p className="text-sm text-muted-foreground">{t("backupAssets.recovery.receipt.retireHint")}</p>}
+              <Button ref={retireRef} type="button" variant="outline" disabled={running || Boolean(refusal?.seconds)} onClick={() => void retireForEdit(releaseTarget)}>
+                {t(retirement === "unknown" ? "backupAssets.recovery.receipt.check" : retirement === "checking"
+                  ? "backupAssets.recovery.receipt.checking" : "backupAssets.recovery.replan.retire")}
+              </Button>
+            </div>
+          ) : null}
         <fieldset ref={targetRef} tabIndex={-1} className="grid min-w-0 scroll-mt-16 gap-3 outline-none" disabled={locked}>
           <legend className="mb-1 text-sm font-semibold">{t("backupAssets.guided.form.targetLegend")}</legend>
           <div className="grid min-w-0 gap-1">
@@ -255,7 +319,7 @@ export function GuidedRecoveryForm({
                   setRootId("");
                   dismiss();
                 }}
-                disabled={nodes.status !== "ready" || nodes.items.length === 0}
+                disabled={Boolean(resume || currentRequest) || nodes.status !== "ready" || nodes.items.length === 0}
                 aria-busy={nodes.status === "loading"}
                 aria-describedby={nodes.status === "ready" && nodes.items.length > 0 ? undefined : nodeStatusId}
                 className={FIELD_CLASS}
@@ -283,7 +347,7 @@ export function GuidedRecoveryForm({
             </div>
           </div>
 
-          {!byPath ? (
+          {!byPath && !direct ? (
             <div className="grid min-w-0 gap-1">
               <label className="grid gap-1 text-xs font-medium">
                 {t("backupAssets.recovery.target.root")}
@@ -293,7 +357,7 @@ export function GuidedRecoveryForm({
                     setRootId(event.target.value);
                     dismiss();
                   }}
-                  disabled={roots.status !== "ready" || roots.items.length === 0}
+                  disabled={Boolean(resume || currentRequest) || roots.status !== "ready" || roots.items.length === 0}
                   aria-busy={roots.status === "loading"}
                   aria-describedby={rootStatusId}
                   className={FIELD_CLASS}
@@ -336,6 +400,7 @@ export function GuidedRecoveryForm({
               <Input
                 id={`${fieldId}-path`}
                 value={absoluteDestination}
+                readOnly={Boolean(currentRequest)}
                 onChange={(event) => {
                   setAbsoluteDestination(event.target.value);
                   dismiss();
@@ -364,7 +429,7 @@ export function GuidedRecoveryForm({
                 <p>{t("backupAssets.guided.form.pathRules")}</p>
               </div>
             </div>
-          ) : roots.status === "ready" && roots.items.length > 0 ? (
+          ) : direct || (roots.status === "ready" && roots.items.length > 0) ? (
             <div className="grid min-w-0 gap-1">
               <label htmlFor={`${fieldId}-directory`} className="text-xs font-medium">
                 {t("backupAssets.guided.form.directory")}
@@ -484,7 +549,8 @@ export function GuidedRecoveryForm({
           tabIndex={-1}
           className="min-w-0 rounded-lg outline-none empty:hidden focus-visible:ring-[3px] focus-visible:ring-ring/35"
         >
-          <GuidedStartStatus state={state} onCheck={checkOutcome} />
+          {pending ? <PlanReceipt item={pending} onRetired={onCancel} onResume={(next) => onResume(next,
+            byPath ? guidedAbsoluteLeaf(absoluteDestination) : destination)} /> : <GuidedStartStatus state={state} onCheck={checkOutcome} />}
         </div>
       </div>
 
@@ -499,10 +565,7 @@ export function GuidedRecoveryForm({
             <Button
               type="button"
               variant="outline"
-              onClick={() => {
-                edit();
-                targetRef.current?.focus();
-              }}
+              onClick={edit}
             >
               {t("guidedPreflight.review.edit")}
             </Button>

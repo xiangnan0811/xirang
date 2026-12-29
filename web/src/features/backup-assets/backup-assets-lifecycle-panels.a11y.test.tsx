@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { runAxe } from "@/test/a11y-helpers";
+import i18n from "@/i18n";
 
 import { recoveryPoint, renderBackupSurface as render, repository } from "./__tests__/test-utils";
 import { RepositoryManagementPanel } from "./repository-management-panel";
@@ -28,6 +29,7 @@ describe("backup assets lifecycle panels a11y", () => {
         />
       </div>,
     );
+    await screen.findByText(i18n.t("backupAssets.lifecycle.policiesEmpty"));
     expect(await runAxe(container)).toHaveNoViolations();
   });
 

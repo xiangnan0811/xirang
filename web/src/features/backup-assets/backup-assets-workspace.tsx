@@ -46,6 +46,8 @@ import type { BackupAssetsOverlaySection } from "./use-backup-assets-state";
 import { AssetPreview } from "./asset-preview";
 import { BackupFileSplitPane } from "./backup-file-split-pane";
 import { ComposedSourcePicker } from "./composed-source-picker";
+import { usePendingPlan } from "./recovery-plan-requests";
+import type { GuidedResume } from "./plan-receipt";
 import { ProcessingCoverageDialog } from "./processing-coverage-dialog";
 import {
   assetRefKey,
@@ -56,6 +58,7 @@ import {
 } from "./backup-assets-state";
 
 const LazyControlledReplacement = lazy(() => import("./controlled-replacement"));
+const LazyPlanReceipt = lazy(() => import("./plan-receipt").then(({ PlanReceipt }) => ({ default: PlanReceipt })));
 
 const LazyExportJobPanel = lazy(() =>
   import("./export-job-panel").then((module) => ({
@@ -128,10 +131,11 @@ export function BackupAssetsWorkspace({
   const [overlaySection, setOverlaySection] = useState<BackupAssetsOverlaySection | null>(null);
   const [exportReviewSnapshot, setExportReviewSnapshot] = useState<ExportReviewSnapshot | null>(null);
   const [exportReceipts] = useState(() => new Map<string, Promise<string | null>>());
-  const [guidedSelection, setGuidedSelection] = useState<{ entryIds?: readonly string[] } | null>(null);
+  const [guidedSelection, setGuidedSelection] = useState<{ entryIds?: readonly string[]; resume?: GuidedResume } | null>(null);
   const [sequentialLayout, setSequentialLayout] = useState(false);
   const overlayTriggerRef = useRef<HTMLButtonElement | null>(null);
   const guidedTriggerRef = useRef<HTMLElement | null>(null);
+  const guidedPointTriggerRef = useRef<HTMLButtonElement | null>(null);
   const guidedDispatchRef = useRef<GuidedDispatch | null>(null);
   const mountedRef = useRef(false);
   useEffect(() => {
@@ -149,9 +153,11 @@ export function BackupAssetsWorkspace({
   const browseSearchAnchorRef = useRef<Partial<BackupAssetsRouteState> | null>(null);
   const [restorationAnchor, setRestorationAnchor] = useState<BackupAssetsRestorationAnchor | null>(null);
   const composedSources = controller.composedSources;
-  const [reviewScope, setReviewScope] = useState(composedSources.scopeKey);
-  if (reviewScope !== composedSources.scopeKey) {
-    setReviewScope(composedSources.scopeKey);
+  const currentScope = JSON.stringify([composedSources.scopeKey, processingRuntime?.userId, processingRuntime?.role,
+    processingRuntime?.authTransitioning, getAuthSessionGeneration()]);
+  const [reviewScope, setReviewScope] = useState(currentScope);
+  if (reviewScope !== currentScope) {
+    setReviewScope(currentScope);
     setExportReviewSnapshot(null);
 
     setGuidedSelection(null);
@@ -218,6 +224,9 @@ export function BackupAssetsWorkspace({
     ? selectedCatalog.generation.id
     : null;
   const point = controller.selectedRecoveryPoint;
+  const owner = processingRuntime?.role === "admin" && !processingRuntime.authTransitioning ? Number(processingRuntime.userId) : 0;
+  const controlledRequest = usePendingPlan(owner, "controlled", point?.id ?? "");
+  const guidedRequest = usePendingPlan(owner, "guided", point?.id ?? "");
   const rsync = selectedRepository?.providerKind === "rsync";
   const limited = point?.semantics === "xirang_manifest" && point.sourceProofStored === false;
   const sourceOnly = rsync && point && !point.composedSource && (point.semantics !== "xirang_manifest" || limited);
@@ -255,7 +264,7 @@ export function BackupAssetsWorkspace({
     : historyTaskId === undefined
       ? serializeBackupAssetsRoute({ ...defaultBackupAssetsRouteState("recovery"), recoveryPointId: historyPoint.id })
       : backupAssetsRestoreHref(historyTaskId, historyPoint.id);
-  const openGuided = (selection: { entryIds?: readonly string[] }, trigger: HTMLElement | null) => {
+  const openGuided = (selection: { entryIds?: readonly string[]; resume?: GuidedResume }, trigger: HTMLElement | null) => {
     guidedTriggerRef.current = trigger;
     guidedDispatchRef.current = null;
     setGuidedDispatching(false);
@@ -738,6 +747,15 @@ export function BackupAssetsWorkspace({
             </details>
           </div>
           <div className="flex flex-wrap items-center gap-1">
+            {controlledRequest && !retiredPlanId ? (
+              <Suspense fallback={null}><LazyPlanReceipt item={controlledRequest} /></Suspense>
+            ) : null}
+            {guidedRequest && !guidedSelection && canRecoverPoint ? (
+              <Suspense fallback={null}>
+                <LazyPlanReceipt item={guidedRequest} onResume={(resume) => openGuided({ resume, entryIds: resume.request.entryIds },
+                  document.activeElement instanceof HTMLElement ? document.activeElement : null)} />
+              </Suspense>
+            ) : null}
             {retiredPlanId && canRecoverPoint && recoveryGenerationId ? (
               <Suspense fallback={<LoadingState title={t("backupAssets.recovery.replan.review")} rows={1} />}>
                 <LazyControlledReplacement key={`${retiredPlanId}:${point.id}:${recoveryGenerationId}`}
@@ -745,12 +763,13 @@ export function BackupAssetsWorkspace({
                   generationId={recoveryGenerationId} selection={controller.state.selection} />
               </Suspense>
             ) : canRecoverPoint ? <Button
+              ref={guidedPointTriggerRef}
               type="button"
               className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left sm:min-h-9"
               onClick={(event) => openGuided({}, event.currentTarget)}
             >
               <ArchiveRestore className="size-4 shrink-0" aria-hidden />
-              {t("backupAssets.guided.restorePoint")}
+              {t(guidedRequest ? "backupAssets.recovery.replan.viewRequest" : "backupAssets.guided.restorePoint")}
             </Button> : null}
           {pointHistoryHref !== null ? (
             <Button variant="ghost" size="sm" className="touch-target min-h-11 shrink-0 lg:min-h-8" asChild>
@@ -926,6 +945,7 @@ export function BackupAssetsWorkspace({
               event.preventDefault();
               const trigger = guidedTriggerRef.current;
               if (trigger?.isConnected) trigger.focus();
+              else (guidedPointTriggerRef.current ?? resultsRegionRef.current)?.focus();
             }}
           >
             <DialogHeader className="pr-12">
@@ -944,7 +964,8 @@ export function BackupAssetsWorkspace({
                     date: new Date(controller.selectedRecoveryPoint.capturedAt ?? controller.selectedRecoveryPoint.createdAt).toLocaleString(),
                   })}
                   sourceOnlyNodeId={sourceOnly ? point.producingNodeId : undefined}
-                entryIds={guidedSelection.entryIds}
+                  entryIds={guidedSelection.entryIds}
+                  resume={guidedSelection.resume}
                   onCancel={closeGuided}
                   onBeforeDispatch={recordGuidedDispatch}
                   onDispatchRejected={releaseGuidedDispatch}

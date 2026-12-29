@@ -251,14 +251,14 @@ describe("SSHKeyBatchImportDialog", () => {
     ]);
     const freshUploadInput = document.querySelector('input[type="file"]') as HTMLInputElement;
     fireEvent.change(freshUploadInput, { target: { files: [freshFile] } });
-    pendingReaders[1].complete(JSON.stringify([
+    act(() => pendingReaders[1].complete(JSON.stringify([
       {
         name: "fresh-key",
         username: "deploy",
         keyType: "auto",
         privateKey: "FAKE_PRIVATE_KEY_FOR_TEST_ONLY_FRESH",
       },
-    ]));
+    ])));
 
     expect(await screen.findByText("fresh-key")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "导入 1 个有效密钥" }));

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"sync"
 	"syscall"
@@ -54,6 +56,8 @@ type bundledWorkerStartup struct {
 	enabled         bool
 	fingerprint     string
 	file            *os.File
+	lifecycle       net.Conn
+	spares          []*os.File
 	control         *os.File
 	active          bool
 	connected       bool
@@ -70,7 +74,8 @@ type bundledWorkerStartup struct {
 // The launcher is the only source of this descriptor. Its root-created socket
 // is checked before the supplied image fingerprint is used by the runtime.
 func newBundledWorkerStartup(args []string) *bundledWorkerStartup {
-	startup := &bundledWorkerStartup{enabled: len(args) == 1 && args[0] == "--bundled-worker"}
+	slots := len(args) == 2 && args[1] == processing.BundledSlotsArgument
+	startup := &bundledWorkerStartup{enabled: (len(args) == 1 || slots) && args[0] == "--bundled-worker"}
 	fingerprint := os.Getenv(bundledWorkerFingerprintEnv)
 	_ = os.Unsetenv(bundledWorkerFingerprintEnv)
 	if !startup.enabled {
@@ -96,6 +101,18 @@ func newBundledWorkerStartup(args []string) *bundledWorkerStartup {
 	startup.file, startup.fingerprint = file, fingerprint
 	// The supervisor supplies this pipe only alongside a verified channel.
 	startup.control = bundledDefinitionsControl()
+	if slots {
+		for i := 1; i < processing.BundledWorkerSlots; i++ {
+			fd := 5 + i
+			syscall.CloseOnExec(fd)
+			startup.spares = append(startup.spares, os.NewFile(uintptr(fd), "bundled-worker-spare"))
+		}
+		startup.lifecycle, err = processing.AcceptBundledWorkerConn(os.NewFile(5, "bundled-lifecycle"))
+		if err != nil {
+			startup.close()
+			startup.fingerprint = ""
+		}
+	}
 	return startup
 }
 
@@ -119,33 +136,95 @@ func (startup *bundledWorkerStartup) start(parent context.Context, runtime *back
 	}
 	ctx, cancel := context.WithCancel(parent)
 	startup.cancel = cancel
-	startup.connected = true
-	if startup.active && startup.control != nil {
-		_, _ = startup.control.WriteString("enable\n")
-	}
-	file := startup.file
-	startup.file = nil
+	files := append([]*os.File{startup.file}, startup.spares...)
+	startup.file, startup.spares = nil, nil
 	startup.done = make(chan struct{})
 	go func() {
 		defer close(startup.done)
-		if err := api.ServeBundledWorker(ctx, protocol, api.WorkerRouterConfig{
-			JSONMaxBytes: config.ProtocolJSONMaxBytes, ArtifactMaxBytes: config.Sink.ArtifactMaxBytes,
-		}, file, api.BundledWorkerSessionHooks{
-			Handshake: runtime.BundledWorkerHandshake,
-			Confirmed: runtime.BundledWorkerConfirmed,
-			CanPull:   runtime.BundledWorkerCanPull,
-			Registered: func(request processing.HandshakeRequest, result processing.HandshakeResult) {
-				runtime.BundledWorkerRegistered(request, result)
-				startup.ack(runtime.BundledDefinitionFingerprint())
-			},
-			Closed: func() {
-				runtime.BundledWorkerClosed()
-				startup.connectionClosed()
-			},
-		}); err != nil && ctx.Err() == nil {
-			logger.Module("backup_asset_processing").Warn().Str("stage", "bundled_worker_serve").Msg("备份资产 Worker 连接已停止")
+		startup.serveSlots(ctx, files, func(file *os.File, index int) error {
+			registered := false
+			return api.ServeBundledWorker(ctx, protocol, api.WorkerRouterConfig{
+				JSONMaxBytes: config.ProtocolJSONMaxBytes, ArtifactMaxBytes: config.Sink.ArtifactMaxBytes,
+			}, file, api.BundledWorkerSessionHooks{
+				Handshake: runtime.BundledWorkerHandshake,
+				Confirmed: func() error {
+					if err := runtime.BundledWorkerConfirmed(); err != nil {
+						return err
+					}
+					if !registered {
+						registered = true
+						logger.Module("backup_asset_processing").Info().Int("slot", index).Msg("内置 Worker 注册已确认")
+					}
+					return nil
+				},
+				CanPull: runtime.BundledWorkerCanPull,
+				Registered: func(request processing.HandshakeRequest, result processing.HandshakeResult) {
+					runtime.BundledWorkerRegistered(request, result)
+					startup.ack(runtime.BundledDefinitionFingerprint())
+				},
+				Closed: func() {
+					runtime.BundledWorkerClosed()
+					startup.connectionClosed()
+				},
+			})
+		})
+	}()
+}
+
+// An index is never reused. Asking for the next one acknowledges successful
+// retirement, including when the previous process died before registering.
+func (startup *bundledWorkerStartup) serveSlots(ctx context.Context, files []*os.File, serve func(*os.File, int) error) {
+	defer func() {
+		for _, file := range files {
+			if file != nil {
+				_ = file.Close()
+			}
+		}
+		if startup.lifecycle != nil {
+			_ = startup.lifecycle.Close()
 		}
 	}()
+	log := logger.Module("backup_asset_processing")
+	for index, file := range files {
+		if ctx.Err() != nil {
+			return
+		}
+		if startup.lifecycle != nil {
+			var reply [1]byte
+			_, err := startup.lifecycle.Write([]byte{byte(index)})
+			if err == nil {
+				_, err = io.ReadFull(startup.lifecycle, reply[:])
+			}
+			if err != nil || int(reply[0]) != index {
+				if ctx.Err() == nil {
+					log.Warn().Int("slot", index).Str("stage", "worker_launch").Msg("内置 Worker 启动通道不可用")
+				}
+				return
+			}
+		}
+		startup.mu.Lock()
+		if startup.stopped {
+			startup.mu.Unlock()
+			return
+		}
+		startup.connected = true
+		if startup.active && startup.control != nil {
+			_, _ = startup.control.WriteString("enable\n")
+		}
+		startup.mu.Unlock()
+		files[index] = nil // ServeBundledWorker takes ownership even on failure.
+		err := serve(file, index)
+		if ctx.Err() != nil {
+			return
+		}
+		log.Warn().Int("slot", index).Bool("retired", err == nil).Str("stage", "bundled_worker_serve").Msg("备份资产 Worker 连接已停止")
+		if err != nil {
+			return
+		}
+	}
+	if startup.lifecycle != nil {
+		_, _ = startup.lifecycle.Write([]byte{byte(len(files))})
+	}
 }
 
 func (startup *bundledWorkerStartup) stop() {
@@ -161,6 +240,9 @@ func (startup *bundledWorkerStartup) stop() {
 	startup.active = false
 	if startup.cancel != nil {
 		startup.cancel()
+	}
+	if startup.lifecycle != nil {
+		_ = startup.lifecycle.Close()
 	}
 }
 
@@ -189,6 +271,10 @@ func (startup *bundledWorkerStartup) close() {
 		_ = startup.file.Close()
 		startup.file = nil
 	}
+	for _, file := range startup.spares {
+		_ = file.Close()
+	}
+	startup.spares = nil
 	if startup.control != nil {
 		_ = startup.control.Close()
 		startup.control = nil

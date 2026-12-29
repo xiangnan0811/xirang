@@ -19,7 +19,7 @@ import {
   type RecoverySecurityFindingCategory,
   type RecoveryTargetMode,
 } from "@/lib/api/backup-recovery-api";
-import { ApiError } from "@/lib/api/core";
+import { ApiError, subscribeAuthSessionGeneration } from "@/lib/api/core";
 import { mapBackupAssetsError } from "@/lib/api/backup-assets-error";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import {
@@ -32,6 +32,7 @@ import {
   type BackupSensitiveDenial,
 } from "@/features/backup-assets/backup-sensitive-runtime";
 import type { AssetRef } from "@/types/domain";
+import { forgetPlan, pendingPlan, planCreationUncertain, rememberPlan, type PlanRequest } from "./recovery-plan-requests";
 
 export type BackupRecoveryPhase =
   | "closed"
@@ -78,6 +79,7 @@ export interface RecoveryPublicGrant {
 
 export interface BackupRecoveryState {
   phase: BackupRecoveryPhase;
+  creation?: PlanRequest;
   selection: AssetRef[];
   source: RecoverySourceContext | null;
   target: RecoveryTargetDraft | null;
@@ -124,11 +126,6 @@ interface PendingWriteAuthority {
   idempotencyKey: string;
   grantSecret: string;
   grant: RecoveryPublicGrant | null;
-}
-
-interface PendingCreatePlan {
-  binding: string;
-  idempotencyKey: string;
 }
 
 interface PendingDeleteAuthority {
@@ -235,6 +232,77 @@ function pageVisible(): boolean {
   return typeof document === "undefined" || document.visibilityState !== "hidden";
 }
 
+const CLEANUP_INTERVAL_MS = 60_000;
+
+/** Independent of active-job polling: never cancel a page read or refresh delivery/readiness here. */
+export function observeWorkspaceCleanup(
+  job: RecoveryJob,
+  token: string,
+  api: BackupRecoveryApi,
+  publish: (cleanup: NonNullable<RecoveryJob["workspaceCleanup"]>) => void,
+) {
+  const initial = job.workspaceCleanup;
+  if (!initial || initial.status === "cleaned") return;
+  const generation = backupAuthGeneration();
+  let timer: number | undefined;
+  let request: AbortController | undefined;
+  let nextAt = nextCheck(initial);
+  let stopped = false;
+  const unsubscribe = subscribeAuthSessionGeneration(stop);
+
+  function stop() {
+    stopped = true;
+    clearTimeout(timer);
+    request?.abort();
+    document.removeEventListener("visibilitychange", schedule);
+    unsubscribe();
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    if (stopped || !backupSensitiveCurrent(generation)) return stop();
+    if (!pageVisible()) {
+      request?.abort();
+      return;
+    }
+    if (request) return;
+    const delay = nextAt - Date.now();
+    if (delay <= 0) void refresh();
+    else timer = window.setTimeout(schedule, Math.min(delay, 2_147_483_647));
+  }
+
+  function nextCheck(cleanup: NonNullable<RecoveryJob["workspaceCleanup"]>) {
+    const now = Date.now();
+    const retryAt = cleanup.status === "retry" ? Date.parse(cleanup.retryAt) : 0;
+    return retryAt > now ? retryAt : now + CLEANUP_INTERVAL_MS;
+  }
+
+  async function refresh() {
+    const controller = new AbortController();
+    request = controller;
+    nextAt = Date.now() + CLEANUP_INTERVAL_MS;
+    try {
+      const product = await api.getJob(token, job.id, controller.signal);
+      if (controller.signal.aborted || !pageVisible() || !backupSensitiveCurrent(generation)) return;
+      if (product.status !== "available" || product.value.id !== job.id || product.value.planId !== job.planId ||
+        product.value.outcome !== job.outcome || !product.value.workspaceCleanup) return stop();
+      const cleanup = product.value.workspaceCleanup;
+      publish(cleanup);
+      if (cleanup.status === "cleaned") return stop();
+      nextAt = Math.max(nextAt, nextCheck(cleanup));
+    } catch (error) {
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) stop();
+    } finally {
+      request = undefined;
+      if (!stopped) schedule();
+    }
+  }
+
+  document.addEventListener("visibilitychange", schedule);
+  schedule();
+  return stop;
+}
+
 function samePlanIntent(left: RecoveryPlan, right: RecoveryPlan): boolean {
   return left.id === right.id && left.repositoryId === right.repositoryId &&
     left.recoveryPointId === right.recoveryPointId && left.targetMode === right.targetMode &&
@@ -252,7 +320,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingWriteRef = useRef<PendingWriteAuthority | null>(null);
   const pendingDeleteRef = useRef<PendingDeleteAuthority | null>(null);
-  const pendingCreateRef = useRef<PendingCreatePlan | null>(null);
+  const creatingRef = useRef(false);
   const pendingExecuteRef = useRef<PendingExecute | null>(null);
   const pendingOverrideRef = useRef<PendingSecurityOverride | null>(null);
   const retiringRef = useRef(false);
@@ -280,7 +348,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
 
   const clearSensitive = useCallback(() => {
     authorityProofRef.current += 1;
-    pendingCreateRef.current = null;
+    creatingRef.current = false;
     pendingWriteRef.current = null;
     pendingDeleteRef.current = null;
     pendingExecuteRef.current = null;
@@ -433,7 +501,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
   const reconcilePlan = useCallback(async (planId: string) => {
     if (authToken === null || authRole !== "admin" || !/^[0-9a-f]{32}$/.test(planId) || !pageVisible() || authTransitioningRef.current ||
       (["authority_unknown", "plan_stale", "replan_ready"].includes(stateRef.current.phase) && stateRef.current.plan?.id === planId) ||
-      (stateRef.current.phase === "target" && stateRef.current.plan === null && stateRef.current.selection.length > 0)) return;
+      (["creating", "planning_unknown", "target"].includes(stateRef.current.phase) && stateRef.current.plan === null && stateRef.current.selection.length > 0)) return;
     const generation = backupAuthGeneration();
     const { controller, operation } = begin();
     try {
@@ -542,20 +610,22 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
 
   const createPlan = useCallback(async () => {
     const before = stateRef.current;
+    if (creatingRef.current || authTransitioningRef.current) return;
     if (options.token === null || options.role !== "admin" || before.phase !== "target" || before.plan !== null ||
       before.source === null || before.target === null || before.selection.length === 0) throw new Error("recovery unavailable");
-    const { controller, operation } = begin();
-    update((value) => ({ ...value, phase: "creating", error: null }));
-    const binding = JSON.stringify({
-      source: before.source,
-      target: before.target,
-      selection: before.selection,
-    });
-    let pending = pendingCreateRef.current;
-    if (pending === null || pending.binding !== binding) {
-      pending = { binding, idempotencyKey: newKey("create") };
-      pendingCreateRef.current = pending;
+    const owner = Number(options.sessionKey);
+    const recoveryPointId = before.selection[0]!.recoveryPointId;
+    const previous = pendingPlan(owner, "controlled", recoveryPointId);
+    if (previous) {
+      update((value) => ({ ...value, phase: "planning_unknown", creation: previous, error: null }));
+      return;
     }
+    const generation = backupAuthGeneration();
+    const creation = rememberPlan(owner, "controlled", newKey("create"), { ...before.source, recoveryPointId });
+    creatingRef.current = true;
+    const { controller, operation } = begin();
+    const live = () => current(operation) && backupSensitiveCurrent(generation) && !authTransitioningRef.current;
+    update((value) => ({ ...value, phase: "creating", creation, error: null }));
     let durablePlanId: string | null = null;
     try {
       const receipt = await getApi().createPlan(options.token, {
@@ -564,30 +634,32 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         catalogGenerationId: before.source.catalogGenerationId,
         entryIds: before.selection.map((ref) => ref.entryId),
         ...before.target,
-        idempotencyKey: pending.idempotencyKey,
+        idempotencyKey: creation.key,
         signal: controller.signal,
       });
-      if (!current(operation)) return;
+      if (!live()) return;
       if (receipt.status !== "available") {
         update((value) => ({ ...value, phase: "planning_unknown", error: null }));
         return;
       }
       durablePlanId = receipt.value.planId;
       options.onRouteChange({ planId: durablePlanId, jobId: null }, { replace: false });
-      pendingCreateRef.current = null;
+      forgetPlan(creation);
       const product = await getApi().getPlan(options.token, durablePlanId, controller.signal);
-      if (!current(operation)) return;
-      if (product.status !== "available") {
+      if (!live()) return;
+      if (product.status !== "available" || product.value.id !== durablePlanId || product.value.recoveryPointId !== recoveryPointId) {
         update((value) => ({ ...value, phase: "unavailable", error: "unavailable" }));
         return;
       }
       update((value) => ({ ...value, phase: "target", plan: product.value, announcement: "plan_created" }));
     } catch (error) {
-      if (!current(operation)) return;
-      const ambiguous = isAmbiguous(error);
-      if (!ambiguous) pendingCreateRef.current = null;
-      update((value) => ({ ...value, phase: ambiguous && durablePlanId === null ? "planning_unknown" : "error",
-        error: ambiguous && durablePlanId === null ? null : classifyError(error) }));
+      if (!live()) return;
+      const unknown = durablePlanId === null && planCreationUncertain(error);
+      if (!unknown) forgetPlan(creation);
+      update((value) => ({ ...value, phase: unknown ? "planning_unknown" : "error",
+        error: unknown ? null : classifyError(error) }));
+    } finally {
+      if (current(operation)) creatingRef.current = false;
     }
   }, [begin, current, getApi, newKey, options, update]);
 
@@ -1325,6 +1397,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
   }, [begin, clearSensitive, current, getApi, options.token, update]);
 
   const routeContextBinding = JSON.stringify([
+    options.token, backupAuthGeneration(),
     options.sessionKey ?? "",
     options.contextKey ?? "",
     options.role ?? "",
@@ -1347,6 +1420,7 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     if (planId === undefined || options.jobId !== undefined) return;
     if (pageVisible()) void reconcilePlan(planId);
     const visibilityChanged = () => {
+      if (stateRef.current.phase === "creating" || stateRef.current.phase === "planning_unknown") return;
       if (!pageVisible() || authTransitioningRef.current) {
         clearWork();
         operationRef.current += 1;
@@ -1372,11 +1446,25 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
         operationRef.current += 1;
         return;
       }
+      const job = stateRef.current.job;
+      if (job?.id === jobId && job.workspaceCleanup) return;
       void reconcileJob(jobId);
     };
     document.addEventListener("visibilitychange", visibilityChanged);
     return () => document.removeEventListener("visibilitychange", visibilityChanged);
   }, [clearWork, options.authTransitioning, options.jobId, reconcileJob, routeContextBinding]);
+
+  const cleanupJobId = state.job?.workspaceCleanup && state.job.workspaceCleanup.status !== "cleaned"
+    ? state.job.id : null;
+  useEffect(() => {
+    const job = stateRef.current.job;
+    if (!job || job.id !== cleanupJobId || job.id !== options.jobId || authRole !== "admin" ||
+      authToken === null || options.authTransitioning) return;
+    return observeWorkspaceCleanup(job, authToken, getApi(), (workspaceCleanup) => {
+      update((value) => value.job?.id === job.id && value.job.planId === job.planId
+        ? { ...value, job: { ...value.job, workspaceCleanup } } : value);
+    });
+  }, [authRole, authToken, cleanupJobId, getApi, options.authTransitioning, options.jobId, routeContextBinding, update]);
 
   useEffect(() => {
     // StrictMode runs cleanup then setup again on the same instance; setup must restore the flag
@@ -1417,6 +1505,12 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     downloadResult,
     cleanupResults,
     cancelRecovery,
-    dismiss: reset,
+    dismiss: () => {
+      if (stateRef.current.phase !== "creating") return reset();
+      operationRef.current += 1;
+      clearWork();
+      creatingRef.current = false;
+      update((value) => ({ ...value, phase: "planning_unknown" }));
+    },
   };
 }

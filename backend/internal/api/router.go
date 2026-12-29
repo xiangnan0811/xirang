@@ -260,7 +260,7 @@ func NewRouter(dep Dependencies) *gin.Engine {
 			c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
 		}
 		c.Writer.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-Xirang-Step-Up, If-Match")
-		c.Writer.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag")
+		c.Writer.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag, Retry-After")
 		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		if c.Request.Method == "OPTIONS" {
 			c.AbortWithStatus(204)
@@ -572,11 +572,13 @@ func NewRouter(dep Dependencies) *gin.Engine {
 		middleware.APIRateLimit(30, time.Minute),
 	}
 	secured.POST("/recovery-plans", append(recoveryRouteHandlers, backupRecoveryHandler.CreatePlan)...)
+	secured.GET("/recovery-plan-receipts/:kind/:id", append(recoveryRouteHandlers, backupRecoveryHandler.LookupPlanReceipt)...)
 	secured.POST("/recovery-plans/guided/launch-options", append(recoveryRouteHandlers, guidedRecoveryHandler.LaunchOptions)...)
 	secured.POST("/recovery-plans/guided", append(recoveryRouteHandlers, guidedRecoveryHandler.CreatePlan)...)
 	secured.POST("/recovery-plans/:id/guided-intent", append(recoveryRouteHandlers, guidedRecoveryHandler.GuidedIntent)...)
 	secured.POST("/recovery-plans/:id/guided-start", append(recoveryRouteHandlers, guidedRecoveryHandler.GuidedStart)...)
 	secured.POST("/recovery-plans/:id/launch-preview", append(recoveryRouteHandlers, guidedRecoveryHandler.LaunchPreview)...)
+	secured.GET("/recovery-plans/:id/guided-preflight", append(recoveryRouteHandlers, backupRecoveryHandler.GuidedPreflight)...)
 	secured.GET("/recovery-plans/:id/guided-job", append(recoveryRouteHandlers, guidedRecoveryHandler.GuidedJob)...)
 	secured.GET("/recovery-plans/:id/controlled-job", append(recoveryRouteHandlers, guidedRecoveryHandler.ControlledJob)...)
 	secured.GET("/recovery-plans/:id", append(recoveryRouteHandlers, backupRecoveryHandler.GetPlan)...)

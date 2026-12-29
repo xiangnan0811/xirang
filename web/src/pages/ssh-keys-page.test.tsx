@@ -692,14 +692,14 @@ describe("SSHKeysPage", () => {
     updateSSHKeyMock.mockResolvedValueOnce(undefined);
     isCurrentFlag = false;
 
-    await editorPropsRef.current.onSave!(mockDraft, options);
+    await act(async () => { await editorPropsRef.current.onSave!(mockDraft, options); });
     expect(toastSuccessMock).not.toHaveBeenCalled();
 
     // 3. updateSSHKey 成功且 isCurrent=true 时，弹成功提示并关闭弹窗
     isCurrentFlag = true;
     updateSSHKeyMock.mockResolvedValueOnce(undefined);
 
-    await editorPropsRef.current.onSave!(mockDraft, options);
+    await act(async () => { await editorPropsRef.current.onSave!(mockDraft, options); });
     expect(toastSuccessMock).toHaveBeenCalledWith("SSH Key 已更新。");
   });
 
@@ -754,10 +754,9 @@ describe("SSHKeysPage", () => {
       });
       expect(renderings.map((rendering) => (rendering instanceof HTMLTableRowElement ? "table" : "card"))).toEqual(kinds);
       for (const rendering of renderings) {
-        // Badge renders its sr-only tone label before its own label text; matches return in document order.
         const rendered = within(rendering)
           .queryAllByText((content) => trackedLabels.has(content), { selector: "span" })
-          .map((badge) => ({ label: badge.lastChild?.textContent, tone: badge.querySelector(".sr-only")?.textContent }));
+          .map((badge) => ({ label: badge.textContent, tone: badge.dataset.tone }));
         expect(rendered).toEqual(badges);
       }
     };

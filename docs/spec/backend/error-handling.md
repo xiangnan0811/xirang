@@ -51,6 +51,8 @@ Handler 使用 `respondOK`、`respondCreated`、`respondAccepted`、`respondMess
 
 有重置时间时，`Retry-After` 响应头与 `data.retry_after` 必须表示相同的正整数秒；零或负计算值钳制为 1 秒。允许的请求不设置重试头并继续执行。消息可以本地化，但不能包含 IP、用户名、token、敏感路径或限流器内部状态。
 
+全局 API 和恢复路由限流返回 429 时，CORS 通过 `Access-Control-Expose-Headers` 向已允许的来源暴露 `Retry-After`。前端通过 `VITE_API_BASE_URL` 跨端口访问时也能核对响应头与 `data.retry_after`。未获准的来源在进入限流器前即被拒绝。
+
 前端只经中央 `request()` / `ApiError.retryAfter` 读取 wire 字段。测试覆盖 HTTP 状态、完整封装、响应头、正值边界、metrics 一致性，以及前端头优先和 body 回退解析。
 
 ## 领域错误

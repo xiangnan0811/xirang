@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import * as React from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, act, render, screen, waitFor } from "@testing-library/react";
 import {
   MemoryRouter,
   Route,
@@ -206,6 +206,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
   clearAuthTransitionBarrier();
   fetchSpy.mockRestore();
 });

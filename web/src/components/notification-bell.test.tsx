@@ -141,7 +141,7 @@ describe("NotificationBell", () => {
         })).toBeInTheDocument();
       });
     } finally {
-      await setLanguage("zh");
+      await act(async () => { await setLanguage("zh"); });
     }
   });
 

@@ -12,6 +12,7 @@ import { ApiError, getAuthSessionGeneration, type SessionExpiryReturn } from "@/
 import {
   createGuidedRecoveryApi,
   guidedAbsoluteLeaf,
+  readGuidedPreflight,
   type GuidedIntentInput,
   type GuidedLaunchOptions,
   type GuidedPlanTarget,
@@ -19,6 +20,9 @@ import {
 } from "@/lib/api/guided-recovery-api";
 import { createGuidedLaunchPreviewApi, type GuidedLaunchPreview } from "@/lib/api/guided-launch-preview-api";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
+import { canCheckCancellation, forgetPlan, pendingPlan, planCreationUncertain, rememberPlan, type PlanRequest } from "./recovery-plan-requests";
+import type { GuidedResume } from "./plan-receipt";
+import { reconcilePlanReceipt } from "./plan-receipt-read";
 
 import {
   backupSensitiveBlock,
@@ -165,7 +169,7 @@ export type GuidedStartError =
   | BackupSensitiveDenial;
 
 export type GuidedStartState =
-  | { status: "idle" }
+  | { status: "idle"; retirement?: "offered" | "checking" | "not_sent" | "unknown" | "retired" }
   /** `review`/`finish`: the confirmed summary while that confirmation is being verified and sent. */
   | { status: "running"; step: GuidedStartStep; review?: GuidedReview; finish?: GuidedFinish }
   | { status: "blocked"; reasons: GuidedBlockReason[] }
@@ -227,6 +231,7 @@ interface PendingConfirmation {
 
 interface PlanCache {
   binding: string;
+  receipt?: PlanRequest;
   idempotencyKey: string;
   plan: RecoveryPlan | null;
 }
@@ -355,7 +360,7 @@ function reviewValidUntil(preflight: RecoveryPreflight, receivedAt: number): num
  * by reading the plan's guided job.
  */
 export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: GuidedStartRouting) {
-  const { token, role, totpEnabled, authTransitioning, ensureStepUpProof } = useAuth();
+  const { token, role, userId, totpEnabled, authTransitioning, ensureStepUpProof } = useAuth();
   const [state, setState] = useState<GuidedStartState>({ status: "idle" });
   const runRef = useRef<{ id: number; controller: AbortController } | null>(null);
   const runIdRef = useRef(0);
@@ -367,7 +372,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
   });
 
   // A different source or session never inherits a run, a cached plan, a review or an outcome.
-  const identity = JSON.stringify([guidedSourceKey(source), token, getAuthSessionGeneration()]);
+  const identity = JSON.stringify([guidedSourceKey(source), userId, role, authTransitioning, token, getAuthSessionGeneration()]);
   const [seenIdentity, setSeenIdentity] = useState(identity);
   if (seenIdentity !== identity) {
     setSeenIdentity(identity);
@@ -403,6 +408,8 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
   }, [reviewPlanId, reviewValidUntilMs]);
 
   const accept = useCallback((route: { planId: string; jobId: string }) => {
+    const cache = planCacheRef.current;
+    if (cache?.plan?.id === route.planId && cache.receipt) forgetPlan(cache.receipt);
     planCacheRef.current = null;
     setState({ status: "accepted", ...route });
     routingRef.current.onRouteChange(route);
@@ -469,8 +476,9 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
   }, [authTransitioning, role, token, totpEnabled]);
 
   /** Read-only up to the review: plans, preflights and previews; never authorizes or starts anything. */
-  const check = useCallback(async (request: GuidedStartRequest) => {
+  const check = useCallback(async (request: GuidedStartRequest, resume?: GuidedResume) => {
     if (runRef.current !== null || state.status === "planning_unknown" || state.status === "unknown" || state.status === "accepted") return;
+    if (state.status === "idle" && (state.retirement === "checking" || state.retirement === "not_sent" || state.retirement === "unknown")) return;
     pendingRef.current = null;
     const run = openRun();
     if (run === null) return;
@@ -489,96 +497,128 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         guidedSourceKey(request.source), request.targetNodeId,
         target.kind, target.kind === "root" ? target.rootId : target.absoluteDestination,
       ]);
+      const previous = pendingPlan(Number(userId), "guided", request.source.recoveryPointId);
+      if (previous && (previous.cancelPlanId || (previous !== resume?.request && previous !== planCacheRef.current?.receipt))) {
+        setState({ status: "planning_unknown" });
+        return;
+      }
       let cache = planCacheRef.current;
+      if (resume) {
+        const { plan, request: original } = resume;
+        if (previous !== original || original.owner !== userId || guidedSourceKey(original) !== guidedSourceKey(request.source) ||
+          plan.repositoryId !== original.repositoryId || plan.recoveryPointId !== original.recoveryPointId ||
+          plan.targetMode !== "isolated" || plan.conflictPolicy !== "fail_on_conflict" ||
+          plan.targetNodeId !== request.targetNodeId || target.kind !== "root" || target.rootId !== plan.targetRootId) {
+          setState({ status: "planning_unknown" });
+          return;
+        }
+        if (cache?.plan?.id !== plan.id) cache = { binding, idempotencyKey: original.key, plan, receipt: original };
+      }
       if (cache === null || cache.binding !== binding) {
+        if (previous || resume || cache?.plan) {
+          setState({ status: "planning_unknown" });
+          return;
+        }
         cache = { binding, idempotencyKey: newKey("guided-plan"), plan: null };
         planCacheRef.current = cache;
       }
 
-      let plan: RecoveryPlan | null = null;
-      let preflight: RecoveryPreflight | null = null;
-      // A reused plan may have expired or moved on; replace it once with a fresh one.
-      for (let attempt = 0; attempt < 2 && preflight === null; attempt += 1) {
-        const reused = cache.plan !== null;
-        let current: RecoveryPlan | null = cache.plan;
-        if (current === null) {
-          setState({ status: "running", step: "planning" });
-          // The identical request and key on every poll: the server coalesces it onto the same scan work.
-          const planInput = {
-            ...request.source,
-            ...planTarget,
-            targetNodeId: request.targetNodeId,
-            idempotencyKey: cache.idempotencyKey,
-            signal,
-          };
-          let delaySeconds = 0;
+      let plan = cache.plan;
+      let ready: { preflightId: string; validUntil: number | null } | undefined;
+      if (plan !== null) {
+        // A lost response can leave a committed preflight. The old draft and the
+        // browser clock cannot establish that a second POST is safe or useful.
+        const fresh = await recovery.getPlan(runToken, plan.id, signal);
+        if (!live()) return;
+        if (fresh.status !== "available" || fresh.value.id !== plan.id || fresh.value.repositoryId !== plan.repositoryId ||
+          fresh.value.recoveryPointId !== plan.recoveryPointId || fresh.value.targetNodeId !== plan.targetNodeId ||
+          fresh.value.targetRootId !== plan.targetRootId || !["draft", "preflight_ready"].includes(fresh.value.state)) {
+          setState({ status: "planning_unknown" });
+          return;
+        }
+        plan = fresh.value;
+        const status = await readGuidedPreflight(runToken, plan, signal);
+        if (!live()) return;
+        if (!status || status.status === "expired" || status.status === "blocked" ||
+          (status.status === "draft" && plan.revision !== cache.plan?.revision)) {
+          setState({ status: "planning_unknown" });
+          return;
+        }
+        if (status.status === "ready") ready = status;
+      } else {
+        const planInput = { ...request.source, ...planTarget, targetNodeId: request.targetNodeId,
+          idempotencyKey: cache.idempotencyKey, signal };
+        let delaySeconds = 0;
+        while (true) {
+          const creation = rememberPlan(Number(userId), "guided", planInput.idempotencyKey, request.source, target.kind === "path");
           let created;
           try {
             created = await guided.createPlan(runToken, planInput);
           } catch (error) {
-            if (!isAmbiguous(error)) throw error;
-            if (live()) setState({ status: "planning_unknown" });
-            return;
-          }
-          while (created.status === "scan_pending") {
             if (!live()) return;
-            delaySeconds = Math.min(SCAN_POLL_MAX_SECONDS,
-              Math.max(SCAN_POLL_MIN_SECONDS, created.pollAfterSeconds, delaySeconds * 2));
-            setState({ status: "running", step: "scanning" });
-            await pause(delaySeconds * 1000, signal);
-            if (!live()) return;
-            try {
-              created = await guided.createPlan(runToken, planInput);
-            } catch (error) {
-              if (!isAmbiguous(error)) throw error;
-              if (live()) setState({ status: "planning_unknown" });
-              return;
+            if (!planCreationUncertain(error)) {
+              forgetPlan(creation);
+              throw error;
             }
-          }
-          if (!live()) return;
-          if (created.status !== "available") {
             setState({ status: "planning_unknown" });
             return;
           }
-          current = created.value;
-          cache = { ...cache, plan: current };
-          planCacheRef.current = cache;
+          if (!live()) return;
+          if (created.status === "unavailable") {
+            setState({ status: "planning_unknown" });
+            return;
+          }
+          if (created.status === "available") {
+            plan = created.value;
+            cache = { ...cache, plan, receipt: creation };
+            planCacheRef.current = cache;
+            if (plan.state !== "draft") {
+              setState({ status: "planning_unknown" });
+              return;
+            }
+            break;
+          }
+          // Only an explicit scan_pending response permits another same-key poll.
+          forgetPlan(creation);
+          delaySeconds = Math.min(SCAN_POLL_MAX_SECONDS,
+            Math.max(SCAN_POLL_MIN_SECONDS, created.pollAfterSeconds, delaySeconds * 2));
+          setState({ status: "running", step: "scanning" });
+          await pause(delaySeconds * 1000, signal);
+          if (!live()) return;
         }
-        const checked: RecoveryPlan = current;
-        plan = checked;
+      }
+      planCacheRef.current = { ...cache, plan };
+      if (!ready) {
         setState({ status: "running", step: "checking" });
         try {
-          const product = await recovery.preflight(runToken, { planId: checked.id, expectedRevision: checked.revision, signal });
+          const product = await recovery.preflight(runToken, { planId: plan.id, expectedRevision: plan.revision, signal });
           if (!live()) return;
-          if (product.status !== "available" || product.value.planId !== checked.id) {
-            planCacheRef.current = null;
+          if (product.status !== "available" || product.value.planId !== plan.id) {
             setState({ status: "error", error: "invalid_response" });
             return;
           }
-          preflight = product.value;
-        } catch (error) {
-          if (isAmbiguous(error)) {
-            if (live()) setState({ status: "error", error: "preflight_unavailable" });
+          const preflight = product.value;
+          const block = guidedPreflightBlock(preflight);
+          if (block !== null) {
+            setState({ status: "blocked", reasons: block });
             return;
           }
-          // A missing source proof is a property of the recovery point: a fresh plan would only fail again.
-          if (!reused || !(error instanceof ApiError) || (error.status !== 404 && error.status !== 409) ||
-            (error.status === 409 && classifyConflict(error) === "source_proof_missing")) throw error;
+          plan = { ...plan, state: "preflight_ready", revision: preflight.planRevision!,
+            estimatedItems: preflight.impact.estimatedItems, estimatedBytes: preflight.impact.estimatedBytes };
+          planCacheRef.current = { ...cache, plan };
+          ready = { preflightId: preflight.preflightId!, validUntil: reviewValidUntil(preflight, Date.now()) };
+        } catch (error) {
           if (!live()) return;
-          cache = { binding, idempotencyKey: newKey("guided-plan"), plan: null };
-          planCacheRef.current = cache;
+          if (isAmbiguous(error)) {
+            setState({ status: "error", error: "preflight_unavailable" });
+            return;
+          }
+          if (error instanceof ApiError && error.status === 409 && classifyConflict(error) === "conflict") {
+            setState({ status: "planning_unknown" });
+            return;
+          }
+          throw error;
         }
-      }
-      if (plan === null || preflight === null) throw new ApiError(409, "guided plan changed");
-      const receivedAt = Date.now();
-
-      if (preflight.persisted && preflight.planRevision !== null) {
-        planCacheRef.current = { ...cache, plan: { ...plan, revision: preflight.planRevision } };
-      }
-      const block = guidedPreflightBlock(preflight);
-      if (block !== null) {
-        setState({ status: "blocked", reasons: block });
-        return;
       }
 
       let preview: GuidedPreviewLoad = { status: request.launch === "unknown" ? "not_checked" : "skipped" };
@@ -589,18 +629,18 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       }
       pendingRef.current = {
         planId: plan.id,
-        planRevision: preflight.planRevision!,
-        preflightId: preflight.preflightId!,
+        planRevision: plan.revision,
+        preflightId: ready.preflightId,
         destination,
       };
       setState({
         status: "review",
-        expired: false,
+        expired: ready.validUntil !== null && Date.now() >= ready.validUntil,
         review: {
           planId: plan.id,
-          estimatedItems: preflight.impact.estimatedItems,
-          estimatedBytes: preflight.impact.estimatedBytes,
-          validUntil: reviewValidUntil(preflight, receivedAt),
+          estimatedItems: plan.estimatedItems,
+          estimatedBytes: plan.estimatedBytes,
+          validUntil: ready.validUntil,
           preview,
         },
       });
@@ -609,12 +649,12 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       // A 429 comes from the shared router limiter before any handler runs: keep the plan key so a retry
       // resumes the same pending scan.
       const rateLimited = error instanceof ApiError && error.status === 429;
-      if (!rateLimited && !isAmbiguous(error)) planCacheRef.current = null;
+      if (!planCacheRef.current?.plan && !rateLimited && !isAmbiguous(error)) planCacheRef.current = null;
       setState(errorState(error));
     } finally {
       run.close();
     }
-  }, [openRun, state.status]);
+  }, [openRun, state, userId]);
 
   /** Re-reads an unknown launch preview for the current review. Read-only. */
   const retryPreview = useCallback(async () => {
@@ -659,7 +699,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     pendingRef.current = null;
     const { token: runToken, generation, signal, live } = run;
     const guided = createGuidedRecoveryApi();
-    let startSent = false;
+    const creation = planCacheRef.current?.receipt;
 
     try {
       setState({ status: "running", step: "verifying", review, finish });
@@ -693,10 +733,13 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       }
       if (!live()) return;
 
+      if (review.validUntil !== null && Date.now() >= review.validUntil) {
+        setState({ ...state, expired: true });
+        return;
+      }
       // The owner persists the opaque plan handle first; if it cannot, nothing is sent.
       const sessionExpiryReturn = routingRef.current.onBeforeDispatch?.(pending.planId);
       setState({ status: "running", step: "starting", review, finish });
-      startSent = true;
       // Unsignalled on purpose: once sent, letting the request finish keeps its outcome knowable, even when
       // the owner unmounts meanwhile.
       let receipt: RecoveryProduct<GuidedStartReceipt> | null = null;
@@ -715,6 +758,9 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       }
       // A sent Start belongs to this session, not to the mounted form: report it while the session lasts.
       if (!backupSensitiveCurrent(generation)) return;
+      // The previous route is restored on definite rejection, so retain the
+      // creation handle through that branch, including a rejected step-up.
+      if (creation && (sessionExpiryReturn || receipt?.status === "available")) forgetPlan(creation);
       if (receipt?.status === "available") {
         accept({ planId: receipt.value.planId, jobId: receipt.value.jobId });
         return;
@@ -723,8 +769,6 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       else routingRef.current.onRouteChange({ planId: pending.planId, jobId: null });
     } catch (error) {
       if (!live()) return;
-      const rateLimited = error instanceof ApiError && error.status === 429;
-      if (!startSent && !rateLimited && !isAmbiguous(error)) planCacheRef.current = null;
       setState(errorState(error));
     } finally {
       run.close();
@@ -755,8 +799,42 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       runRef.current = null;
     }
     pendingRef.current = null;
-    setState({ status: "idle" });
+    setState({ status: "idle", retirement: "offered" });
   }, [state.status]);
+
+  const retireForEdit = useCallback(async (onRetired: () => void) => {
+    if (runRef.current || state.status !== "idle" ||
+      (state.retirement !== "offered" && state.retirement !== "not_sent" && state.retirement !== "unknown")) return;
+    const cache = planCacheRef.current;
+    if (!cache?.plan || !cache.receipt || cache.receipt.owner !== userId ||
+      pendingPlan(userId, "guided", source.recoveryPointId) !== cache.receipt) return;
+    const { plan, receipt } = cache;
+    if (!canCheckCancellation(receipt, plan)) return;
+    const run = openRun();
+    if (!run) return;
+    const live = () => run.live() && pendingPlan(userId, "guided", source.recoveryPointId) === receipt;
+    setState({ status: "idle", retirement: "checking" });
+    try {
+      const result = await reconcilePlanReceipt(run.token, receipt, plan.id, run.signal, live, plan);
+      if (!live()) return;
+      if (result?.status === "job") {
+        accept({ planId: plan.id, jobId: result.jobId });
+        return;
+      }
+      if (result?.status === "retired") {
+        planCacheRef.current = null;
+        forgetPlan(receipt);
+        onRetired();
+        setState({ status: "idle", retirement: "retired" });
+        return;
+      }
+    } catch {
+      // A failed read cannot release the old plan or permit another cancellation.
+    } finally {
+      run.close();
+    }
+    if (live()) setState({ status: "idle", retirement: receipt.cancelPlanId ? "unknown" : "not_sent" });
+  }, [accept, openRun, source.recoveryPointId, state, userId]);
 
   /** Clears a settled message after the user edits the request; never interrupts a run or a rate-limit wait. */
   const dismiss = useCallback(() => {
@@ -769,5 +847,5 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     ));
   }, []);
 
-  return { state, check, confirm, retryPreview, edit, checkOutcome, dismiss };
+  return { state, check, confirm, retryPreview, edit, retireForEdit, checkOutcome, dismiss };
 }

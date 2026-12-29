@@ -10,6 +10,8 @@ import type { AssetRef } from "@/types/domain";
 
 import { defaultBackupAssetsRouteState, serializeBackupAssetsRoute } from "./backup-assets-route-state";
 import { RecoveryPlanWizard } from "./recovery-plan-wizard";
+import { PlanReceipt } from "./plan-receipt";
+import { usePendingPlan } from "./recovery-plan-requests";
 import { useBackupRecovery, type RecoveryTargetDraft } from "./use-backup-recovery";
 
 interface Props {
@@ -29,6 +31,7 @@ export default function ControlledReplacement({ planId, pointId, repositoryId, g
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [open, setOpen] = useState(false);
+  const pending = usePendingPlan(Number(userId), "controlled", pointId);
   const recovery = useBackupRecovery({
     token, role, sessionKey: String(userId), authTransitioning, totpEnabled, ensureStepUpProof,
     onRouteChange: ({ planId: next, jobId }, options) => navigate(serializeBackupAssetsRoute({
@@ -61,6 +64,7 @@ export default function ControlledReplacement({ planId, pointId, repositoryId, g
     return () => controller.abort();
   }, [attempt, authTransitioning, planId, pointId, repositoryId, role, token]);
 
+  if (pending && recovery.state.phase === "closed") return <PlanReceipt item={pending} />;
   const eligible = selection.size > 0 && selection.size <= 10_000 &&
     [...selection.values()].every((ref) => ref.recoveryPointId === pointId);
   return (

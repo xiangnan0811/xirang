@@ -199,7 +199,7 @@ describe("AlertList delivery panel escalation diagnosis", () => {
       expect(screen.getAllByText(/^Next retry /)).toHaveLength(2);
       expect(screen.getAllByRole("button", { name: "Resend notification" }).every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
     } finally {
-      await setLanguage("zh");
+      await act(async () => { await setLanguage("zh"); });
     }
   });
 

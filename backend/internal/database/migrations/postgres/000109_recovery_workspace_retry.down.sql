@@ -1,0 +1,2 @@
+ALTER TABLE backup_asset_recovery_jobs DROP COLUMN workspace_cleanup_retry_at;
+ALTER TABLE backup_asset_recovery_jobs DROP COLUMN workspace_cleanup_reason;

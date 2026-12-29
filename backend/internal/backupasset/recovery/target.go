@@ -3641,20 +3641,6 @@ func (codec *recoveryWorkspaceMarkerCodec) validateEncoded(
 	if !validRecoveryWorkspaceMarkerKey(material, document.KeyVersion) {
 		return ErrRecoveryWorkspaceMarkerUnavailable
 	}
-	expectedBinding := recoveryWorkspaceMarkerBindingDigest(
-		material, jobID, rootID, rootRevision, privateRelativeLocator,
-		RecoveryWorkerClaim{WorkerID: markerCreatorID, AttemptFence: markerCreatorFence},
-	)
-	if !recoveryWorkspaceMarkerDigestEqual(expectedBinding, markerBindingDigest) {
-		return ErrInvalidRecoveryWorkspaceMarker
-	}
-	if document.SchemaVersion != recoveryWorkspaceMarkerSchemaVersion || document.KeyVersion != material.Version ||
-		document.JobID != jobID || document.RootID != rootID ||
-		document.RootRevision != rootRevision ||
-		!recoveryWorkspaceMarkerDigestEqual(document.InstallationID, recoveryWorkspaceMarkerInstallationID(material.Key)) ||
-		!recoveryWorkspaceMarkerDigestEqual(document.MarkerBindingDigest, markerBindingDigest) {
-		return ErrInvalidRecoveryWorkspaceMarker
-	}
 	bodyBytes, err := json.Marshal(document.body())
 	if err != nil {
 		return ErrInvalidRecoveryWorkspaceMarker
@@ -3663,6 +3649,19 @@ func (codec *recoveryWorkspaceMarkerCodec) validateEncoded(
 	providedTag, err := hex.DecodeString(document.AuthenticationTag)
 	if err != nil || !hmac.Equal(providedTag, expectedTag) {
 		return ErrInvalidRecoveryWorkspaceMarker
+	}
+	// Only authenticated fields can establish a conflicting owner. A damaged
+	// or forged document must never be reported as another job's evidence.
+	expectedBinding := recoveryWorkspaceMarkerBindingDigest(
+		material, jobID, rootID, rootRevision, privateRelativeLocator,
+		RecoveryWorkerClaim{WorkerID: markerCreatorID, AttemptFence: markerCreatorFence},
+	)
+	if !recoveryWorkspaceMarkerDigestEqual(expectedBinding, markerBindingDigest) ||
+		document.SchemaVersion != recoveryWorkspaceMarkerSchemaVersion || document.KeyVersion != material.Version ||
+		document.JobID != jobID || document.RootID != rootID || document.RootRevision != rootRevision ||
+		!recoveryWorkspaceMarkerDigestEqual(document.InstallationID, recoveryWorkspaceMarkerInstallationID(material.Key)) ||
+		!recoveryWorkspaceMarkerDigestEqual(document.MarkerBindingDigest, markerBindingDigest) {
+		return errWorkspaceOwnerMismatch
 	}
 	return nil
 }
@@ -7459,15 +7458,18 @@ func (target *recoverySFTPTarget) removeOwnedJobDir(
 		capturedMarkerPath := path.Join(capturedPath, recoveryWorkspaceMarkerFileName)
 		capturedMarker, _, err := readRecoveryMarkerFile(client, capturedMarkerPath)
 		if err != nil {
-			return OwnedJobDirRemoval{}, err
+			return OwnedJobDirRemoval{}, workspaceMarkerFailure(client, binding, jobsPath, capturedPath, capturedMarkerPath, err)
 		}
 		if err := target.marker.validateEncoded(
 			ctx, capturedMarker, permit.JobID, request.Object.RootID, permit.RootRevision,
 			request.Object.PrivateRelativeLocator, permit.MarkerBindingDigest,
 			permit.MarkerCreatorID, permit.MarkerCreatorFence,
 		); err != nil {
-			if errors.Is(err, ErrInvalidRecoveryWorkspaceMarker) {
+			if errors.Is(err, errWorkspaceOwnerMismatch) {
 				return OwnedJobDirRemoval{}, ErrRecoveryTargetChanged
+			}
+			if errors.Is(err, ErrInvalidRecoveryWorkspaceMarker) {
+				return OwnedJobDirRemoval{}, errWorkspaceMarkerInvalid
 			}
 			return OwnedJobDirRemoval{}, err
 		}
@@ -7502,15 +7504,18 @@ func (target *recoverySFTPTarget) removeOwnedJobDir(
 	markerPath := path.Join(jobPath, recoveryWorkspaceMarkerFileName)
 	markerBytes, _, err := readRecoveryMarkerFile(client, markerPath)
 	if err != nil {
-		return OwnedJobDirRemoval{}, err
+		return OwnedJobDirRemoval{}, workspaceMarkerFailure(client, binding, jobsPath, jobPath, markerPath, err)
 	}
 	if err := target.marker.validateEncoded(
 		ctx, markerBytes, permit.JobID, request.Object.RootID, permit.RootRevision,
 		request.Object.PrivateRelativeLocator, permit.MarkerBindingDigest,
 		permit.MarkerCreatorID, permit.MarkerCreatorFence,
 	); err != nil {
-		if errors.Is(err, ErrInvalidRecoveryWorkspaceMarker) {
+		if errors.Is(err, errWorkspaceOwnerMismatch) {
 			return OwnedJobDirRemoval{}, ErrRecoveryTargetChanged
+		}
+		if errors.Is(err, ErrInvalidRecoveryWorkspaceMarker) {
+			return OwnedJobDirRemoval{}, errWorkspaceMarkerInvalid
 		}
 		return OwnedJobDirRemoval{}, err
 	}
@@ -7588,8 +7593,11 @@ func (target *recoverySFTPTarget) authenticateCapturedOwnedJobDir(
 		request.Object.PrivateRelativeLocator, permit.MarkerBindingDigest,
 		permit.MarkerCreatorID, permit.MarkerCreatorFence,
 	); err != nil {
-		if errors.Is(err, ErrInvalidRecoveryWorkspaceMarker) {
+		if errors.Is(err, errWorkspaceOwnerMismatch) {
 			return OwnedJobDirRemoval{}, ErrRecoveryTargetChanged
+		}
+		if errors.Is(err, ErrInvalidRecoveryWorkspaceMarker) {
+			return OwnedJobDirRemoval{}, errWorkspaceMarkerInvalid
 		}
 		return OwnedJobDirRemoval{}, err
 	}
@@ -8321,14 +8329,14 @@ func (target *recoverySFTPTarget) validateOwnedJobDir(
 	jobPath := path.Join(binding.RootLocator, request.Object.PrivateRelativeLocator)
 	markerPath := path.Join(jobPath, recoveryWorkspaceMarkerFileName)
 	if err := validateRecoveryWorkspaceDirectories(client, binding, jobsPath, jobPath); err != nil {
-		return OwnedJobDirValidation{}, err
+		return OwnedJobDirValidation{}, workspaceDirectoryFailure(client, binding, jobsPath, jobPath, err)
 	}
 	markerBytes, _, err := readRecoveryMarkerFile(client, markerPath)
 	if err != nil {
-		return OwnedJobDirValidation{}, err
+		return OwnedJobDirValidation{}, workspaceMarkerFailure(client, binding, jobsPath, jobPath, markerPath, err)
 	}
 	if err := validateRecoveryWorkspaceDirectories(client, binding, jobsPath, jobPath); err != nil {
-		return OwnedJobDirValidation{}, err
+		return OwnedJobDirValidation{}, workspaceDirectoryFailure(client, binding, jobsPath, jobPath, err)
 	}
 	if err := target.marker.ValidateForCleanup(ctx, permit, request, markerBytes, now); err != nil {
 		return OwnedJobDirValidation{}, err
@@ -10642,6 +10650,7 @@ func recoveryTargetOperationError(ctx context.Context, err error) error {
 		return context.DeadlineExceeded
 	}
 	for _, sentinel := range []error{
+		errWorkspaceMissing, errWorkspaceMarkerMissing, errWorkspaceMarkerInvalid, errWorkspaceOwnerMismatch,
 		ErrInvalidTargetPermit, ErrRecoveryTargetChanged,
 		ErrInvalidRecoveryWorkspaceMarker, ErrRecoveryWorkspaceMarkerUnavailable,
 		ErrRecoveryTargetUnavailable,
