@@ -317,49 +317,6 @@
     animation: popover-out var(--duration-fast) var(--ease-exit) both;
   }
 
-  /* --- Terminal classes (preserved — terminal keeps its own aesthetic) --- */
-  .terminal-surface {
-    background:
-      linear-gradient(180deg,
-        hsl(var(--terminal-bg-start) / 0.96),
-        hsl(var(--terminal-bg-end) / 0.98)),
-      radial-gradient(circle at 10% 10%,
-        hsl(var(--terminal-glow) / 0.22),
-        transparent 42%);
-    color: hsl(var(--terminal-foreground));
-    box-shadow:
-      inset 0 0 0 1px hsl(var(--terminal-border) / 0.24),
-      0 0 22px hsl(var(--terminal-glow) / 0.14);
-  }
-
-  .terminal-group {
-    border-color: hsl(var(--terminal-panel-border) / 0.72);
-    background-color: hsl(var(--terminal-panel-bg) / 0.42);
-  }
-
-  .terminal-group-header {
-    border-color: hsl(var(--terminal-panel-border) / 0.72);
-    color: hsl(var(--terminal-muted));
-  }
-
-  .terminal-group-row {
-    border-color: hsl(var(--terminal-panel-border) / 0.45);
-  }
-
-  .terminal-time {
-    color: hsl(var(--terminal-muted));
-  }
-
-  .terminal-node-chip {
-    background-color: hsl(var(--terminal-chip-bg) / 0.72);
-    color: hsl(var(--terminal-chip-foreground));
-  }
-
-  .terminal-empty {
-    border-color: hsl(var(--terminal-panel-border) / 0.72);
-    background-color: hsl(var(--terminal-panel-bg) / 0.55);
-  }
-
   /* --- Status pulse (breathing opacity, warm-safe) --- */
   .pulse-online,
   .pulse-warning,

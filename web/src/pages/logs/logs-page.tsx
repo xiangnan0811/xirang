@@ -55,6 +55,8 @@ import { LogsDiagnosticDialog } from "./logs-diagnostic-dialog";
 import { captureLogsDiagnostic } from "./logs-diagnostic.utils";
 import { useLogsDiagnostic } from "./use-logs-diagnostic";
 
+import "./logs-page.css";
+
 const RSYNC_PROGRESS_RE = /^\s*[\d,]+\s+(\d+)%\s+[\d.]+[KMGT]?i?B\/s/i;
 const RUN_INITIAL_LIMIT = 200;
 const OLDER_PAGE_LIMIT = 120;

@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readEvidence, summarizeEvidence } from "./e2e-execution-evidence.mjs";
-import RunEvidenceReporter, { evidenceFileVariable } from "../e2e/run-evidence-reporter.ts";
+import RunEvidenceReporter, { evidenceFileVariable, markEvidenceStage } from "../e2e/run-evidence-reporter.ts";
 import RecoveryReporter from "../e2e/account-recovery-reporter.ts";
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -211,6 +211,50 @@ describe("evidence reporters", () => {
       expect(run.ends[1]).not.toHaveProperty("detail");
     },
   );
+
+  it.each([
+    ["recovery-reopen", "recovery-reload"],
+    ["recovery-reload", "recovery-resume"],
+    ["repair-open", "repair-old-copy"],
+    ["repair-resume", "repair-report"],
+    ["download-retry", "download-retry-proof"],
+    ["download-repeat-response", "download-repeat-save"],
+    ["download-repeat-save", "download-repeat-archive"],
+    ["download-retry", "download-archive"],
+  ])("keeps the latest stage from %s to %s on a timeout without a safe line", (previous, current) => {
+    const { test, config, suite, failure } = fakeRun("browser case");
+    const reporter = new RunEvidenceReporter();
+    reporter.onBegin(config, suite);
+    const result = { ...failure(), status: "timedOut", annotations: [], duration: 1200,
+      steps: [{ category: "pw:api", duration: -1, location: { file: SECRET, line: 99 }, steps: [] }] };
+    reporter.onTestBegin(test, result);
+    markEvidenceStage(result, previous);
+    markEvidenceStage(result, current);
+    reporter.onTestEnd(test, result);
+    reporter.onEnd({ status: "failed" });
+    expect(readEvidence(file).ends[0].detail).toEqual({ stage: current, durationMs: 1200, category: "pw:api" });
+    expect(fs.readFileSync(file, "utf8")).not.toContain(SECRET);
+  });
+
+  it("keeps the spec call site when a nested proof assertion fails in a shared helper", () => {
+    const { test, config, suite, failure } = fakeRun("browser case");
+    const reporter = new RunEvidenceReporter();
+    reporter.onBegin(config, suite);
+    const error = { message: SECRET, stack: `proof ${SECRET}`, location: { file: SECRET, line: 99 } };
+    const result = { ...failure(), error, annotations: [], steps: [
+      { category: "pw:api", error: { stack: `closed ${SECRET}` }, location: { ...test.location, line: 38 }, steps: [] },
+      { category: "pw:api", duration: -1, location: { ...test.location, line: 39 }, steps: [] },
+      { category: "test.step", error: { ...error }, location: { ...test.location, line: 42 }, steps: [
+        { category: "expect", error, location: error.location, steps: [] },
+      ] },
+    ] };
+    markEvidenceStage(result, "download-repeat-proof");
+    reporter.onTestBegin(test, result);
+    reporter.onTestEnd(test, result);
+    reporter.onEnd({ status: "failed" });
+    expect(readEvidence(file).ends[0].detail).toEqual({ stage: "download-repeat-proof", category: "expect", line: 42 });
+    expect(fs.readFileSync(file, "utf8")).not.toContain(SECRET);
+  });
 
   it("never copies unknown phase names, step titles, foreign paths or raw categories", () => {
     const { test, config, suite, failure } = fakeRun("browser case");
