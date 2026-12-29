@@ -105,6 +105,8 @@ git push origin <branch>
 
 独立审查、暂存与未暂存内容的证据绑定及原生加载验收见
 [代理协作与验证](docs/spec/guides/agent-collaboration.md)。
+每个 checkout 的 `.tmp/ci-evidence/` 保存 CI 写锁和当前证据指针。常规清理须保留该目录和
+指针引用的 `.tmp/agent/` 证据。历史归档可存放在 `~/.local/share/xirang/archives/`。
 已授权交付的 CI 原件保全与 worktree 清理前重放要求见
 [可恢复 CI 取证](docs/maintainers/automation.md#可恢复-ci-取证)。
 

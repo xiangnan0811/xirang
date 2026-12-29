@@ -408,7 +408,7 @@ CI 将 push 与 PR 的并发组分开：同一 PR 的 opened／synchronize／reo
 
 ### 本地归档保留与淘汰
 
-在获准清理项目私有归档时，按下表处理 `/.agent-state/` 中的材料。移除本次交付的证据工作区前，仍须按下节保全原件、读回并复验。独立整理历史归档时，按已有证据判断，保留已知缺口记录，不要求补齐当时缺失的原件。此规则不涉及生产数据、备份仓库、远端制品、发行标签、构建输入保留库或其他工具的缓存。
+在获准清理项目私有归档时，按下表处理历史材料，包括 `~/.local/share/xirang/archives/` 和旧 checkout 的 `.agent-state/` 中的归档。移除本次交付的证据工作区前，仍须按下节保全原件、读回并复验。独立整理历史归档时，按已有证据判断，保留已知缺口记录，不要求补齐当时缺失的原件。此规则不涉及生产数据、备份仓库、远端制品、发行标签、构建输入保留库或其他工具的缓存。
 
 | 材料 | 保留规则 |
 | --- | --- |
@@ -517,8 +517,16 @@ case 或换到另一个 checkout 不保证可重放；若无法保留或恢复�
 `source` 只完成完整成功源码 CI 的证明；`snapshot` 完成 request 声明的单次
 pending、success 或 failure 观察。新 case 必须不存在；`--resume` 必须指定
 已有且 request、仓库与工作区身份完全一致的 case，不自动跟随新 attempt。
-只有 source／snapshot 的 `--make-current` 才切换 `/.agent-state/` 中唯一指针；
-未指定 case 的 status 读取该指针，不扫描目录或按时间选择结果。
+每个 checkout 在 `.tmp/ci-evidence/` 下保存写锁 `evidence.lock` 和唯一指针
+`current-evidence.json`。只有 source／snapshot 的 `--make-current` 才切换当前 case。
+未指定 case 的 status 只读查询指针，不扫描目录或按时间选择结果。常规临时清理须保留
+该目录和仍在使用的 `.tmp/agent/` 证据，不能整体删除 `.tmp/`。
+
+升级后，status 也能只读识别旧 `.agent-state/` 中的指针。下一次采集在新锁和已有旧锁下
+将旧指针原样发布到新目录后移除旧指针。中断留下的相同副本会自动合并。两份指针不同
+时返回 `E_INTEGRITY` 并保留双方。旧锁和归档保持原位。读取指针时仍核对工作区和 case
+身份。若原 case 已归档移除，默认 status 会报错，仍可采集新 case 并用 `--make-current` 切换。
+工具身份变化仍可能使旧 case 显示 `stale`，迁移不更新原始记录或采用资格。
 
 发现运行时，可按 workflow、事件和完整 head SHA 使用 `gh run list`；刚推送后若尚未登记
 运行，继续等待登记并确认准确 run 和 attempt。`gh run watch "$RUN"` 只用于观察进度。

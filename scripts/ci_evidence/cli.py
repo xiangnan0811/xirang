@@ -134,38 +134,11 @@ def result(kind=None, case_id=None, state='none', verification='not_run', live='
 
 
 def read_case(path):
-    case = context.agent_path(ROOT, path, leaf='directory')
-    store.validate_layout(case)
-    raw = (case / 'context.json').read_bytes()
-    obj = context.strict_json(raw)
-    if not isinstance(obj, dict) or context.canonical(obj) != raw:
-        raise store.IntegrityError('invalid case context')
-    repository_key, workspace_key = context.workspace_identity(ROOT)
-    if obj.get('repository_key') != repository_key or obj.get('workspace_key') != workspace_key:
-        raise store.IntegrityError('case workspace mismatch')
-    summary = context.strict_json((case / 'summary.json').read_bytes())
-    case_id = context.digest(raw)
-    if not isinstance(summary, dict) or summary.get('context_sha256') != case_id:
-        raise store.IntegrityError('invalid case summary')
-    return case, obj, summary, case_id
+    return store.read_case(ROOT, path)
 
 
 def current_case():
-    state = ROOT / '.agent-state'
-    if not state.exists() and not state.is_symlink():
-        return None
-    if state.is_symlink() or not state.is_dir():
-        raise store.IntegrityError('invalid state directory')
-    pointer = state / 'current-evidence.json'
-    if not pointer.exists() or pointer.is_symlink() or not pointer.is_file():
-        raise store.IntegrityError('missing or invalid current pointer')
-    data = context.strict_json(pointer.read_bytes())
-    if not isinstance(data, dict) or set(data) != {'schema_version', 'repository_key', 'workspace_key', 'task_id', 'case', 'context_sha256'} or data['schema_version'] != 1:
-        raise store.IntegrityError('invalid current pointer')
-    case, obj, summary, case_id = read_case(data['case'])
-    if (data['repository_key'], data['workspace_key'], data['task_id'], data['context_sha256']) != (obj['repository_key'], obj['workspace_key'], obj['task_id'], case_id):
-        raise store.IntegrityError('current pointer mismatch')
-    return case, obj, summary, case_id
+    return store.current_case(ROOT)
 
 def imported_logs_origin(case, obj, summary, case_id, inputs):
     """Bind the active observation, including optional import provenance, to capture."""
