@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [0.85.0](https://github.com/xiangnan0811/xirang/compare/v0.84.0...v0.85.0) (2026-12-29)
+
+
+### ✨ Features
+
+* **backup:** 恢复内置处理能力并支持备份恢复安全续办 ([#861](https://github.com/xiangnan0811/xirang/issues/861)) ([e4816ee](https://github.com/xiangnan0811/xirang/commit/e4816ee816910e46241f998c1d03364ff25bbc88))
+
 ## [0.84.0](https://github.com/xiangnan0811/xirang/compare/v0.83.2...v0.84.0) (2026-12-28)
 
 ### 从概览排查到任务复查
