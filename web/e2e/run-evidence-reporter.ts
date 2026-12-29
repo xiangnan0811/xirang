@@ -77,10 +77,19 @@ export class RunEvidence {
   }
 }
 
-const stages: Record<string, true> = {
-  "recovery-retire": true, "recovery-reselect": true, "recovery-confirm": true, "recovery-reopen": true,
-  "download-prepare": true, "download-dismiss": true, "download-cancel-proof": true, "download-retry": true, "download-repeat": true,
+const stages = {
+  "recovery-prepare": true, "recovery-retire": true, "recovery-reselect": true, "recovery-confirm": true,
+  "recovery-reopen": true, "recovery-reload": true, "recovery-resume": true,
+  "repair-open": true, "repair-old-copy": true, "repair-submit": true, "repair-resume": true, "repair-report": true,
+  "download-prepare": true, "download-dismiss": true, "download-cancel-proof": true, "download-archive": true,
+  "download-retry": true, "download-retry-proof": true, "download-retry-response": true, "download-retry-save": true,
+  "download-repeat": true, "download-repeat-proof": true, "download-repeat-response": true, "download-repeat-save": true,
+  "download-repeat-archive": true,
 };
+
+export function markEvidenceStage(info: { annotations: { type: string; description?: string }[] }, description: keyof typeof stages): void {
+  info.annotations.push({ type: "evidence-stage", description });
+}
 
 // Only emit a line in the already identified test file. Playwright step titles,
 // error stacks and arbitrary paths may contain credentials or response data.
@@ -91,9 +100,13 @@ function firstFailure(test: TestCase, result: TestResult): EvidenceDetail | unde
   if (stage && Object.hasOwn(stages, stage)) detail.stage = stage;
   if (Number.isSafeInteger(result.duration) && result.duration >= 0) detail.durationMs = result.duration;
   let location = result.error?.location;
+  // Parallel waits registered earlier can fail during teardown. Compare the
+  // primary error in memory only, never copying stack content into evidence.
+  const primaryStack = result.error?.stack;
   let steps = result.steps;
   while (steps?.length) {
-    const failed = steps.find(step => step.error || step.duration < 0);
+    const failed = steps.find(step => primaryStack && step.error?.stack === primaryStack)
+      ?? steps.find(step => step.error || step.duration < 0);
     if (!failed) break;
     detail.category = ["expect", "pw:api", "hook", "test.step", "fixture"].includes(failed.category) ? failed.category : "other";
     if (location?.file !== test.location.file && failed.location?.file === test.location.file) location = failed.location;

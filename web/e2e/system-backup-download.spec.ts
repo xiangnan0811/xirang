@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, test, type Locator, type Page, type Request, type TestInfo } from "@playwright/test";
 import { e2eAdminPassword, freshAuthenticatorCode, loginAs, submitFreshProof } from "./real-backend-session";
+import { markEvidenceStage } from "./run-evidence-reporter";
 
 // Real-backend acceptance for R-14 system database backup download. Every test
 // uses its own admin with its own TOTP enrollment against the shared disposable
@@ -119,7 +120,7 @@ test.describe("system database backup download (compatibility save branch)", () 
   });
 
   test("cancelling before or during verification sends nothing and a retry needs a fresh proof", async ({ page }, testInfo) => {
-    testInfo.annotations.push({ type: "evidence-stage", description: "download-prepare" });
+    markEvidenceStage(testInfo, "download-prepare");
     test.setTimeout(300_000);
     const runtime = runtimePaths();
     seedMarker(runtime.sqlitePath);
@@ -135,14 +136,14 @@ test.describe("system database backup download (compatibility save branch)", () 
     const stepUp = page.getByRole("dialog", { name: "Additional verification required" });
     const confirm = dialog.getByRole("button", { name: "Verify and download", exact: true });
 
-    testInfo.annotations.push({ type: "evidence-stage", description: "download-dismiss" });
+    markEvidenceStage(testInfo, "download-dismiss");
     await button.click();
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(dialog).toBeHidden();
     await expect(button).toBeFocused();
 
-    testInfo.annotations.push({ type: "evidence-stage", description: "download-cancel-proof" });
+    markEvidenceStage(testInfo, "download-cancel-proof");
     await button.click();
     await expect(dialog).toBeVisible();
     await confirm.click();
@@ -164,23 +165,24 @@ test.describe("system database backup download (compatibility save branch)", () 
     expect(traffic.grants).toHaveLength(0);
     expect(traffic.downloads).toHaveLength(0);
 
-    testInfo.annotations.push({ type: "evidence-stage", description: "download-retry" });
+    markEvidenceStage(testInfo, "download-retry");
     await retry.click();
     await expect(confirm).toBeEnabled();
     await expect(reason).toHaveValue(DOWNLOAD_REASON);
     await expect(stepUp).toHaveCount(0);
-    const archive = await confirmAndSave(page, session, traffic, dialog, "web", entry, testInfo);
+    const archive = await confirmAndSave(page, session, traffic, dialog, "web", entry, testInfo, "download-retry");
     expect(session.stepUps.count).toBe(1);
     expect(traffic.grants).toHaveLength(1);
     expect(traffic.downloads).toHaveLength(1);
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await expect(dialog).toBeHidden();
     await expect(button).toBeFocused();
+    markEvidenceStage(testInfo, "download-archive");
     verifyArchive(archive, entry, "web", testInfo);
 
     // The same row again is a new attempt: a fresh proof and a new grant, never a cached one.
-    testInfo.annotations.push({ type: "evidence-stage", description: "download-repeat" });
-    await downloadThroughDialog(page, session, traffic, web, "web", entry, testInfo);
+    markEvidenceStage(testInfo, "download-repeat");
+    await downloadThroughDialog(page, session, traffic, web, "web", entry, testInfo, "download-repeat");
     expect(session.stepUps.count).toBe(2);
     expect(traffic.grants).toHaveLength(2);
     expect(traffic.downloads).toHaveLength(2);
@@ -309,6 +311,7 @@ async function downloadThroughDialog(
   source: Source,
   entry: ListedEntry,
   testInfo: TestInfo,
+  stage?: "download-repeat",
 ): Promise<Buffer> {
   const button = region.getByRole("button", { name: `Download ${entry.filename}`, exact: true });
   await expect(button).toBeEnabled();
@@ -317,7 +320,7 @@ async function downloadThroughDialog(
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText(entry.filename);
   await dialog.getByLabel("Download reason").fill(DOWNLOAD_REASON);
-  const archive = await confirmAndSave(page, session, traffic, dialog, source, entry, testInfo);
+  const archive = await confirmAndSave(page, session, traffic, dialog, source, entry, testInfo, stage);
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(dialog).toBeHidden();
   await expect(button).toBeFocused();
@@ -332,13 +335,16 @@ async function confirmAndSave(
   source: Source,
   entry: ListedEntry,
   testInfo: TestInfo,
+  stage?: "download-retry" | "download-repeat",
 ): Promise<Buffer> {
   const grantsBefore = traffic.grants.length;
   const downloadsBefore = traffic.downloads.length;
   const saved = page.waitForEvent("download", { timeout: 120_000 });
   const served = page.waitForResponse((response) => DOWNLOAD_PATH.test(new URL(response.url()).pathname), { timeout: 120_000 });
   await dialog.getByRole("button", { name: "Verify and download", exact: true }).click();
-  await submitFreshProof(page, session.secret, session.stepUps);
+  if (stage) markEvidenceStage(testInfo, `${stage}-proof`);
+  await test.step("Submit fresh download proof", () => submitFreshProof(page, session.secret, session.stepUps));
+  if (stage) markEvidenceStage(testInfo, `${stage}-response`);
   const response = await served;
   expect(response.status()).toBe(200);
   const headers = response.headers();
@@ -363,6 +369,7 @@ async function confirmAndSave(
   expect(sent["authorization"]).toMatch(/^Bearer .+/);
   expect(sent["x-xirang-step-up"] ?? "").not.toBe("");
 
+  if (stage) markEvidenceStage(testInfo, `${stage}-save`);
   const download = await saved;
   expect(download.suggestedFilename()).toBe(`${source}-${entry.filename}.tar`);
   const target = testInfo.outputPath(`${source}-${entry.filename}-${downloadsBefore}.tar`);
@@ -371,7 +378,10 @@ async function confirmAndSave(
   await expect(dialog.getByText("Handed to the browser download. Check the browser's downloads to confirm it finished.", { exact: true }))
     .toBeVisible();
   await testInfo.attach(`${source}-archive-path`, { body: target, contentType: "text/plain" });
-  return readFileSync(target);
+  if (stage) markEvidenceStage(testInfo, stage === "download-repeat" ? "download-repeat-archive" : "download-archive");
+  const archive = readFileSync(target);
+  if (stage) markEvidenceStage(testInfo, stage);
+  return archive;
 }
 
 function verifyArchive(archive: Buffer, entry: ListedEntry, source: Source, testInfo: TestInfo): void {

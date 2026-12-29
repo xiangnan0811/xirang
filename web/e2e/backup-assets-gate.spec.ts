@@ -3,6 +3,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import fixture from "../src/lib/api/__fixtures__/backup-assets.fixture.json" with { type: "json" };
 import en from "../src/i18n/locales/en";
 import zh from "../src/i18n/locales/zh";
+import { markEvidenceStage } from "./run-evidence-reporter";
 
 const fileSourceNodeId = 17;
 const fileSourceSetId = "12121212121212121212121212121212";
@@ -1218,7 +1219,8 @@ test("closing an unconfirmed controlled recovery keeps its exact handle and allo
   expect(writes).toEqual([`/api/v1/recovery-plans/${planId}/cancel`]);
 });
 
-for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controlled recovery preserves exact mirror through reselection and confirmation (${outcome})`, async ({ page }) => {
+for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controlled recovery preserves exact mirror through reselection and confirmation (${outcome})`, async ({ page }, info) => {
+  markEvidenceStage(info, "recovery-prepare");
   await seedSession(page, "en");
   await mockLiveFeature(page, "guided");
   const previous = "a".repeat(32);
@@ -1271,11 +1273,11 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
     return route.fallback();
   });
   const copy = en.backupAssets.recovery;
-  test.info().annotations.push({ type: "evidence-stage", description: "recovery-retire" });
+  markEvidenceStage(info, "recovery-retire");
   await page.goto(`/app/backups/recovery?planId=${previous}`);
   await page.getByRole("button", { name: copy.preflight.run }).click();
   await page.getByRole("button", { name: copy.replan.retire }).click();
-  test.info().annotations.push({ type: "evidence-stage", description: "recovery-reselect" });
+  markEvidenceStage(info, "recovery-reselect");
   await page.getByRole("link", { name: copy.replan.reselect }).click();
   const selected = page.getByRole("checkbox", { name: `Select file or directory ${fixture.entries[0].name}` });
   await selected.click();
@@ -1283,7 +1285,7 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
   const review = page.getByRole("button", { name: copy.replan.review });
   await expect(review).toBeEnabled();
   await review.click();
-  test.info().annotations.push({ type: "evidence-stage", description: "recovery-confirm" });
+  markEvidenceStage(info, "recovery-confirm");
   await expect(page.getByLabel(copy.target.mode)).toHaveValue("in_place");
   await expect(page.getByLabel(copy.target.conflict)).toHaveValue("exact_mirror");
   await expect(page.getByLabel(copy.target.root)).toHaveValue("test-root");
@@ -1295,7 +1297,7 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
     const heading = page.getByRole("heading", { name: copy.planningUnknown.title });
     await expect(page.getByRole("alertdialog")).toHaveCount(0);
     await expect(heading).toBeVisible();
-    test.info().annotations.push({ type: "evidence-stage", description: "recovery-reopen" });
+    markEvidenceStage(info, "recovery-reopen");
     await page.keyboard.press("Escape");
     await expect(heading).toBeHidden();
     await page.getByRole("button", { name: copy.replan.viewRequest }).click();
@@ -1303,7 +1305,10 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
     await expect(page.getByRole("button", { name: copy.target.create })).toHaveCount(0);
     const resume = page.getByRole("button", { name: copy.receipt.continue });
     await expect(resume).toBeVisible();
+    markEvidenceStage(info, "recovery-reload");
     await page.reload();
+    await resume.waitFor({ state: "visible" });
+    markEvidenceStage(info, "recovery-resume");
     await resume.click();
     await expect(page).toHaveURL(new RegExp(`planId=${next}`));
     await expect(page.getByRole("button", { name: copy.preflight.run })).toBeVisible();

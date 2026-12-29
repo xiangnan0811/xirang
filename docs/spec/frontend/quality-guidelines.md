@@ -105,6 +105,10 @@ SSH 密钥轮换的请求、响应解码与错误类型位于 `lib/api/ssh-key-r
 自动化规则页直接使用 `createAutomationRulesApi()`，不并入 `apiClient`。启动可达代码需要的 API（节点、任务、策略、
 告警、集成、SSH 密钥、认证/TOTP、凭据授权等）保持静态组合；新增页面专用 API 不得静态并入启动 bundle。
 
+生产入口和登录页的静态依赖及预加载资源不得包含 Recharts。概览和备份概览按需加载图表，与入口共用 React 和 React DOM。调整分块时检查生产构建的静态导入图、循环依赖、体积警告和冷缓存网络请求，验证两个概览的图表和提示框。
+
+日志终端专用样式随日志路由加载，保留 `utilities` 层和全局主题变量。直接打开日志页与站内导航进入时，均须检查内嵌和全屏视图的明暗主题、空状态和日志行。
+
 Tailwind 扫描源只由 `index.css` 声明：`@source "."`、`@source "../index.html"` 与 `@source not "./**/*.test.{ts,tsx}"`。
 `tailwind.config.ts` 不设 `content`（旧版 glob 会重新加入测试文件）；只在测试中出现的类名不会生成样式，生产用到的类必须出现在非测试源码中。
 

@@ -43,7 +43,9 @@ export default defineConfig(({ mode }) => ({
     rollupOptions: {
       output: {
         manualChunks: {
-          recharts: ["recharts"],
+          // Share the renderer at startup. Let Rollup share chart code only
+          // between the lazy overview routes that actually use it.
+          "react-runtime": ["react", "react-dom", "react-dom/client", "react/jsx-runtime"],
           "framer-motion": ["framer-motion"],
           xterm: ["@xterm/xterm", "@xterm/addon-fit"],
         },

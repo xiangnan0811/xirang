@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import zh from "../src/i18n/locales/zh";
+import { markEvidenceStage } from "./run-evidence-reporter";
 import { installWalkthroughEnvironment } from "./walkthrough/helpers";
 import { installWalkthroughMocks } from "./walkthrough/mock-handlers";
 import { standardPolicies, standardTasks } from "./walkthrough/mock-fixtures";
@@ -13,6 +14,7 @@ test.describe.configure({ mode: "default" });
 
 for (const width of [390, 1440]) {
   test(`historical database backup after a node address change, explicit confirmation and diagnostic report at ${width}`, async ({ page }, info) => {
+    markEvidenceStage(info, "repair-open");
     const scenario = SCENARIOS.find((s) => s.path === "/app/tasks" && s.role === "admin" && s.language === "zh" && s.viewport.width === width && s.theme === (width === 390 ? "dark" : "light"));
     if (!scenario) throw new Error("Missing task scenario");
     await installWalkthroughEnvironment(page, scenario);
@@ -86,6 +88,7 @@ for (const width of [390, 1440]) {
     await page.screenshot({ path: info.outputPath("repair.png") });
     expect(writes).toEqual([]);
     if (width === 1440) {
+      markEvidenceStage(info, "repair-old-copy");
       // Match the incident's size and the default gateway byte budget. The
       // browser must save exactly two parts as a single original attachment.
       const size = 90_674_951;
@@ -125,6 +128,7 @@ for (const width of [390, 1440]) {
       expect(createHash("sha256").update(await readFile(await file.path())).digest("hex"))
         .toBe("579b42eb8c128aa0f36f019cdebc8a17936081eddc1c92001e6003fa98ce2470");
     }
+    markEvidenceStage(info, "repair-submit");
     const confirm = dialog.getByRole("button", { name: zh.databaseRepair.confirm, exact: true });
     await expect(dialog).toContainText("192.0.2.20");
     await confirm.scrollIntoViewIfNeeded();
@@ -134,6 +138,7 @@ for (const width of [390, 1440]) {
     await expect(dialog.getByRole("button", { name: zh.databaseRepair.enableTask })).toBeVisible();
     expect(writes).toEqual(["/api/v1/tasks/1/database-repair"]);
     await page.screenshot({ path: info.outputPath("paused.png") });
+    markEvidenceStage(info, "repair-resume");
     await dialog.getByRole("button", { name: zh.databaseRepair.enableTask }).click();
     await expect(dialog.getByRole("button", { name: zh.databaseRepair.backupNow })).toBeVisible();
     expect(writes).toEqual(["/api/v1/tasks/1/database-repair", "/api/v1/tasks/1/resume"]);
@@ -144,6 +149,7 @@ for (const width of [390, 1440]) {
     await page.keyboard.press("Escape");
     await page.reload();
     await expect(repair).toHaveCount(0);
+    markEvidenceStage(info, "repair-report");
     await page.goto("/app/logs?task=1");
     await page.getByRole("button", { name: "诊断报告" }).click();
     const report = page.getByRole("textbox", { name: "诊断报告预览" });
