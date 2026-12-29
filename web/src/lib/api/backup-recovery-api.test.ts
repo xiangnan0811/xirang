@@ -136,6 +136,20 @@ function rawJob(overrides: Record<string, unknown> = {}) {
 }
 
 describe("backup recovery API boundary", () => {
+  it("keeps cleanup separate from delivery and rejects private or contradictory diagnostics", () => {
+    const retry = { status: "retry", reason: "access", retry_at: "2026-08-16T02:00:00Z" };
+    const job = rawJob({ state: "needs_attention", failure_category: "guided_delivery_failed",
+      target_mode: "isolated", delete_checkpoint: undefined, workspace_cleanup: retry });
+    expect(mapRecoveryJobProduct(job)).toMatchObject({ status: "available", value: {
+      outcome: "needs_attention", workspaceCleanup: { status: "retry", reason: "access", retryAt: "2026-08-16T02:00:00.000Z" },
+    } });
+    for (const cleanup of [{ ...retry, reason: "/private" }, { ...retry, retry_at: "yesterday" },
+      { ...retry, path: "/private" }, { ...retry, status: "cleaned" }, { status: "retry" }]) {
+      expect(mapRecoveryJobProduct({ ...job, workspace_cleanup: cleanup }).status).toBe("unavailable");
+    }
+    expect(mapRecoveryJobProduct({ ...job, target_mode: "in_place" }).status).toBe("unavailable");
+    expect(mapRecoveryJobProduct(rawJob({ workspace_cleanup: retry })).status).toBe("unavailable");
+  });
   beforeEach(() => {
     requestMock.mockReset();
   });

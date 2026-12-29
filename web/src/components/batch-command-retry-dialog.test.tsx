@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setLanguage } from "@/i18n";
@@ -52,7 +52,7 @@ describe("BatchCommandRetryDialog", () => {
     expect(screen.getByText(/node-a（节点 ID：3），任务 7，运行 9，执行失败/)).toBeInTheDocument();
     expect(screen.getByText(/node-b（节点 ID：5），任务 8，运行 0，未派发失败/)).toBeInTheDocument();
 
-    await setLanguage("en");
+    await act(async () => { await setLanguage("en"); });
     expect(screen.getByText("The command may already have taken partial effect. Running it again creates a new operation.")).toBeInTheDocument();
     expect(screen.getByText("Enabled")).toBeInTheDocument();
   });

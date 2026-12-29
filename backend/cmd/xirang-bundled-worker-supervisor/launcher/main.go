@@ -28,10 +28,10 @@ func main() {
 	if len(os.Args) != 1 || !unprivileged() || !secureWorkspace() ||
 		unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != nil ||
 		!confineFilesystem() || !confineNetwork() {
-		os.Exit(1)
+		os.Exit(20)
 	}
 	_ = unix.Exec(worker, []string{worker, "--bundled-worker"}, []string{})
-	os.Exit(1)
+	os.Exit(21)
 }
 
 func unprivileged() bool {

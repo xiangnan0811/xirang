@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 
@@ -202,8 +202,10 @@ describe("TasksPage a11y smoke", () => {
       </MemoryRouter>
     );
 
+    // Admin dialogs mount lazily even when closed. Let Suspense settle before axe scans the page.
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(screen.getByRole("heading", { name: "任务", level: 1 })).toBeInTheDocument();
-    expect(screen.getByText("每日备份任务")).toBeInTheDocument();
+    expect(await screen.findByText("每日备份任务")).toBeInTheDocument();
 
     const results = await runAxe(document.body);
     expect(results).toHaveNoViolations();

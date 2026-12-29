@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// AssetAutomationPrefix identifies platform inventory incidents and their recovery notices.
+const AssetAutomationPrefix = "XR-ASSET-AUTO-"
+
 const (
 	// Alert delivery decisions are persisted separately from the alert status.
 	// They describe why an alert has (or has not) acquired channel intents and

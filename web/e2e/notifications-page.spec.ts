@@ -347,11 +347,9 @@ for (const scenario of scenarios) {
     await expect(critical.locator(".tabular-nums")).toHaveText("2");
     await expect(open).not.toContainText(scenario.failed);
     await expect(retry).toHaveCount(0);
-    const destructiveHero = hero
-      .locator("span", { hasText: scenario.successPending })
-      .filter({ hasText: "destructive" });
+    const destructiveHero = hero.getByText(scenario.successPending, { exact: true });
     await expect(destructiveHero).toBeVisible();
-    await expect(destructiveHero).toContainText(scenario.successPending);
+    await expect(destructiveHero).toHaveAttribute("data-tone", "destructive");
     await expect(hero).not.toContainText(scenario.failed);
     await expect(hero).not.toContainText(scenario.pendingZero);
     await expectNoHorizontalOverflow(page, open, scenario.width);

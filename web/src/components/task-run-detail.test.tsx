@@ -117,7 +117,7 @@ describe("TaskRunDetail", () => {
   it("distinguishes run evidence from current status and links to its task", async () => {
     getTaskRunMock.mockResolvedValue(baseRun);
     render(<MemoryRouter><TaskRunDetail run={baseRun} token="token-task" onBack={vi.fn()} /></MemoryRouter>);
-    expect(screen.getByText(/这是本次执行的记录/)).toBeInTheDocument();
+    expect(await screen.findByText(/这是本次执行的记录/)).toBeInTheDocument();
     expect(screen.getByText(/联系相应服务负责人处理/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "查看任务当前状态" })).toHaveAttribute("href", "/app/tasks?taskIds=7");
     expect(screen.getByText(/这些日志记录的是该次执行/)).toBeInTheDocument();

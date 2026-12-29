@@ -762,7 +762,7 @@ describe("OverviewPage", () => {
     expect(await screen.findByText(/无法读取备份文件服务状态/)).toBeVisible();
     expect(screen.queryByText(/自动检查/)).toBeNull();
     authRef.current = { token: "operator", role: "operator" };
-    rerender(<OverviewPage />);
+    await act(async () => { rerender(<OverviewPage />); });
     expect(screen.queryByText(/无法读取备份文件服务状态/)).toBeNull();
     expect(getReadiness).toHaveBeenCalledTimes(4);
   });
@@ -1424,6 +1424,10 @@ describe("OverviewPage", () => {
     expect(within(tasksSection).queryByText(/MB\/s/)).not.toBeInTheDocument();
 
     expect(within(tasksSection).getByRole("link", { name: "task-success" })).toHaveAttribute("href", "/app/logs?task=1");
+    const recent = within(tasksSection).getByRole("region", { name: "最近同步任务" });
+    expect(recent).toHaveAttribute("tabindex", "0");
+    expect(within(recent).getAllByRole("columnheader")[0]).toHaveTextContent("状态");
+    expect(within(recent).getAllByRole("cell")[0]).toHaveTextContent("成功");
     expect(within(tasksSection).getByText("2m 5s")).toBeInTheDocument();
     expect(within(tasksSection).getByText("2026-03-01 10:08:00")).toBeInTheDocument();
     expect(within(tasksSection).getByText("2026-03-02 10:00:00")).toBeInTheDocument();

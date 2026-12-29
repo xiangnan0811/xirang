@@ -11,6 +11,11 @@ import (
 	"golang.org/x/net/http2"
 )
 
+// Core receives the first worker socket at 3, definition control at 4, the
+// supervisor lifecycle channel at 5 and the unused worker sockets from 6.
+const BundledSlotsArgument = "--bundled-worker-slots"
+const BundledWorkerSlots = 4
+
 // NewBundledWorkerClient consumes the fixed inherited FD and owns the resulting
 // connection until CloseIdleConnections ends the Worker session. It never dials
 // or replaces that connection.

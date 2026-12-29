@@ -804,6 +804,7 @@ it("drops deferred clipboard success and failure after an identity change", asyn
   expect(failure.writeText).toHaveBeenCalledWith("swap-fail\nswap-fail-two");
 
   fireEvent.click(restoreIdentityFailure);
+  await screen.findByText("剩余 8 个恢复码");
   expect(screen.queryByText("swap-fail")).not.toBeInTheDocument();
   expect(screen.queryByText("swap-fail-next")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "复制恢复码" })).not.toBeInTheDocument();
@@ -876,6 +877,7 @@ it("drops deferred clipboard success and failure after a role or generation chan
   expect(failure.writeText).toHaveBeenCalledWith("role-one\nrole-two");
 
   fireEvent.click(restoreRole);
+  await screen.findByText("剩余 8 个恢复码");
   expect(screen.queryByText("role-one")).not.toBeInTheDocument();
   expect(screen.queryByText("role-next")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "复制恢复码" })).not.toBeInTheDocument();

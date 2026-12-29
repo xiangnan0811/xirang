@@ -48,6 +48,7 @@ import {
   type GuidedStepStatus,
 } from "./guided-recovery-model";
 import { guidedBytesFloorKey, useGuidedRecoveryProgress } from "./use-guided-recovery-progress";
+import { WorkspaceCleanupNotice } from "./workspace-cleanup-notice";
 import { useRecoveryTargetOptions } from "./use-recovery-target-options";
 
 export interface GuidedRecoveryProgressProps {
@@ -306,6 +307,8 @@ export function GuidedRecoveryProgress({
           {t(`${P}.copyLink`)}
         </Button>
       </div>
+
+      <WorkspaceCleanupNotice cleanup={job.workspaceCleanup} />
 
       {/* Beside the status so a phone reaches it without scrolling. */}
       {showRecheck ? (

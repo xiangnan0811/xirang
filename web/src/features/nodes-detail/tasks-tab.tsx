@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { apiClient } from "@/lib/api/client";
+import { getTaskStatusMeta } from "@/lib/status";
 import type { TaskRecord, TaskStatus } from "@/types/domain";
 import type { NodeDetailTabProps } from "./types";
 
@@ -13,7 +14,7 @@ const FILTER_STATUSES: Record<Filter, TaskStatus[]> = {
   failed: ["failed"],
 };
 
-export default function TasksTab({ nodeId, token }: NodeDetailTabProps) {
+export default function TasksTab({ nodeId, token, demoTasks }: NodeDetailTabProps & { demoTasks?: TaskRecord[] }) {
   const { t } = useTranslation();
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   // First paint must show loading (not empty) when a fetch is expected.
@@ -56,7 +57,7 @@ export default function TasksTab({ nodeId, token }: NodeDetailTabProps) {
     return () => controller.abort();
   }, [fetchTasks, token, nodeId]);
 
-  const filtered = tasks.filter((row) => {
+  const filtered = (demoTasks ?? tasks).filter((row) => {
     const statuses = FILTER_STATUSES[filter];
     if (statuses.length === 0) return true;
     return statuses.includes(row.status);
@@ -94,7 +95,14 @@ export default function TasksTab({ nodeId, token }: NodeDetailTabProps) {
         <p className="text-sm text-muted-foreground">{t("nodes.nodeDetail.tasksEmpty")}</p>
       )}
       {filtered.length > 0 && (
-        <div className="overflow-x-auto rounded-md border border-border">
+        <div
+          role="region"
+          aria-label={t("nodes.nodeDetail.tabTasks")}
+          // Keyboard focus enables native horizontal scrolling.
+          // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+          tabIndex={0}
+          className="overflow-x-auto rounded-md border border-border focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
           <table className="min-w-full text-sm">
             <thead className="bg-muted">
               <tr>
@@ -113,7 +121,7 @@ export default function TasksTab({ nodeId, token }: NodeDetailTabProps) {
                     </Link>
                   </td>
                   <td className="px-3 py-2">
-                    <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{row.status}</span>
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{getTaskStatusMeta(row.status).label}</span>
                   </td>
                   <td className="px-3 py-2 text-muted-foreground">
                     {row.startedAt ? new Date(row.startedAt).toLocaleString() : "-"}

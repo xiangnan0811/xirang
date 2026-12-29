@@ -3213,7 +3213,7 @@ describe("useBackupAssetsState", () => {
     await waitFor(() => expect(result.current.content.status).toBe("ready"));
     observeLayout.mockClear();
 
-    rerender({ route: { ...initialRoute, parentEntryId: "9".repeat(64), entryId: undefined } });
+    await act(async () => { rerender({ route: { ...initialRoute, parentEntryId: "9".repeat(64), entryId: undefined } }); });
 
     expect(observeLayout).toHaveBeenCalled();
     expect(observeLayout.mock.calls[0]?.[0]).toEqual({ status: "idle", value: null });

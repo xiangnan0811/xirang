@@ -14,6 +14,7 @@ import {
   isLatestRunBeforeRepair,
   isTaskActivelyRunning,
   isTaskPausedStat,
+  linkedWriteRefusal,
   rclonePublicationStateTone,
   taskActivity,
 } from "@/pages/tasks-page.utils";
@@ -73,9 +74,11 @@ export function TaskStatusSummary({ task, databaseRepair }: TaskSummaryProps) {
   const statusLabel = useStatusLabel();
   const state = resolveTaskDisplayState(task, databaseRepair);
   const status = currentTaskStatus(task);
-  const lead = state === "result"
-    ? { label: statusLabel(status), tone: getTaskStatusMeta(status).variant }
-    : { label: t(STATE_BADGES[state].labelKey), tone: STATE_BADGES[state].tone };
+  const lead: { label: string; tone: BadgeProps["tone"] } = state !== "result"
+    ? { label: t(STATE_BADGES[state].labelKey), tone: STATE_BADGES[state].tone }
+    : linkedWriteRefusal(task)
+      ? { label: t("tasks.storageReview.previousFailure"), tone: "neutral" }
+      : { label: statusLabel(status), tone: getTaskStatusMeta(status).variant };
   // A verification result describes the previous run, not the one now queued or running.
   const verifyStatus = state === "queued" || state === "running" ? null : distinctVerifyStatus(task);
   const publication = task.executorType === "rclone" ? task.rclonePublication : undefined;
@@ -122,8 +125,9 @@ export function TaskStatusNote({ task }: { task: TaskRecord }) {
     : unproven
       ? t("tasks.repairReadyUnknownOrder")
       : null;
-  const error = hasCurrentTaskError(task) ? taskErrorSummary(task.lastError) : null;
-  if (!error && !repairNote) return null;
+  const linkedRefusal = linkedWriteRefusal(task);
+  const error = !linkedRefusal && hasCurrentTaskError(task) ? taskErrorSummary(task.lastError) : null;
+  if (!error && !repairNote && !linkedRefusal) return null;
 
   return (
     <div className="space-y-0.5 text-xs">
@@ -136,6 +140,9 @@ export function TaskStatusNote({ task }: { task: TaskRecord }) {
         >
           {error}
         </p>
+      ) : null}
+      {linkedRefusal ? (
+        <p className="break-words text-muted-foreground">{t("tasks.storageReview.linkedHistory")}</p>
       ) : null}
       {error && wasWriteProtected(task.lastError) && !task.rsyncPublication?.previewRecoveryPointId ? (
         <p className="break-words text-muted-foreground">{t("tasks.storageReview.protectedHistory")}</p>
@@ -184,7 +191,7 @@ export function TaskLatestRun({ task, databaseRepair }: TaskSummaryProps) {
           </span>
           {runId ? <span>#{runId}</span> : null}
           {showOutcome ? (
-            <span className={cn("font-medium", !beforeRepair && !active && OUTCOME_TEXT[outcome])}>
+            <span className={cn("font-medium", !beforeRepair && !active && !linkedWriteRefusal(task) && OUTCOME_TEXT[outcome])}>
               {statusLabel(outcome)}
             </span>
           ) : null}

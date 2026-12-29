@@ -8075,6 +8075,14 @@ func TestRecoverySFTPTargetValidateOwnedJobDirRejectsObservationDrift(t *testing
 				t.Fatal(err)
 			}
 		}},
+		{name: "missing workspace", want: errWorkspaceMissing, mutate: func(t *testing.T, _, job, marker string, _ []byte) {
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(job); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{name: "missing jobs", want: ErrRecoveryTargetChanged, mutate: func(t *testing.T, jobs, job, marker string, _ []byte) {
 			if err := os.Remove(marker); err != nil {
 				t.Fatal(err)
@@ -8195,6 +8203,14 @@ func TestRecoverySFTPTargetValidateOwnedJobDirRejectsObservationDrift(t *testing
 			_, err = fixture.target.ValidateOwnedJobDir(
 				context.Background(), fixture.cleanupPermit, fixture.cleanupRequest,
 			)
+			want := map[string]string{
+				"missing jobs": "workspace_missing", "missing workspace": "workspace_missing",
+				"missing marker": "marker_missing", "marker symlink": "marker_invalid",
+				"unauthenticated marker": "marker_invalid", "job symlink": "identity_changed",
+			}
+			if reason := want[test.name]; reason != "" && workspaceCleanupReason(err) != reason {
+				t.Fatalf("cleanup reason=%q want %q", workspaceCleanupReason(err), reason)
+			}
 			if !errors.Is(err, test.want) {
 				t.Fatalf("validation error=%v, want %v", err, test.want)
 			}
@@ -9080,8 +9096,8 @@ func TestRecoveryWorkspaceMarkerCodecRejectsTamperAndAmbiguity(t *testing.T) {
 	otherPermit.TargetPathDigest = otherObject.TargetPathDigest
 	otherPermit.MarkerBindingDigest = otherBinding
 	otherPermit = issueTargetCleanupPermit(otherPermit)
-	if err := codec.ValidateForCleanup(context.Background(), otherPermit, otherRequest, marker, now); err != ErrInvalidRecoveryWorkspaceMarker {
-		t.Fatalf("cross-object marker error=%v, want exact invalid marker", err)
+	if err := codec.ValidateForCleanup(context.Background(), otherPermit, otherRequest, marker, now); !errors.Is(err, ErrInvalidRecoveryWorkspaceMarker) || workspaceCleanupReason(err) != "identity_changed" {
+		t.Fatalf("cross-object marker error=%v, want authenticated ownership mismatch", err)
 	}
 
 	otherCreatorRequest := cleanupRequest
@@ -9101,8 +9117,8 @@ func TestRecoveryWorkspaceMarkerCodecRejectsTamperAndAmbiguity(t *testing.T) {
 	otherCreatorPermit = issueTargetCleanupPermit(otherCreatorPermit)
 	if err := codec.ValidateForCleanup(
 		context.Background(), otherCreatorPermit, otherCreatorRequest, marker, now,
-	); err != ErrInvalidRecoveryWorkspaceMarker {
-		t.Fatalf("cross-creator marker error=%v, want exact invalid marker", err)
+	); !errors.Is(err, ErrInvalidRecoveryWorkspaceMarker) || workspaceCleanupReason(err) != "identity_changed" {
+		t.Fatalf("cross-creator marker error=%v, want authenticated ownership mismatch", err)
 	}
 
 	mismatchedRequest := cleanupRequest

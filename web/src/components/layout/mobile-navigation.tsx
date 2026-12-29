@@ -22,7 +22,6 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
   const [drawerOpen, setDrawerOpen] = useState(false);
   const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
-  const focusableNodesRef = useRef<HTMLElement[]>([]);
   const navItems = useMemo(() => getVisibleNavItems(role), [role]);
   const drawerId = "mobile-quick-menu";
   const drawerTitleId = "mobile-quick-menu-title";
@@ -44,17 +43,12 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
   };
 
   useEffect(() => {
-    if (!drawerOpen) {
-      focusableNodesRef.current = [];
-      return;
-    }
+    if (!drawerOpen) return;
 
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
-    // Cache focusable nodes when drawer opens
-    focusableNodesRef.current = collectFocusableNodes();
-    focusableNodesRef.current[0]?.focus();
+    collectFocusableNodes()[0]?.focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -67,7 +61,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
         return;
       }
 
-      const focusableNodes = focusableNodesRef.current;
+      const focusableNodes = collectFocusableNodes();
       if (focusableNodes.length === 0) {
         return;
       }
@@ -84,7 +78,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
         return;
       }
 
-      if (activeElement === lastNode) {
+      if (activeElement === lastNode || !drawerRef.current?.contains(activeElement)) {
         event.preventDefault();
         firstNode.focus();
       }
@@ -96,8 +90,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
     return () => {
       document.body.style.overflow = previousOverflow;
       document.removeEventListener("keydown", handleKeyDown);
-      focusableNodesRef.current = [];
-      if (buttonElement?.isConnected) buttonElement.focus();
+      if (buttonElement?.isConnected) buttonElement.focus({ preventScroll: true });
     };
   }, [drawerOpen]);
 
@@ -105,7 +98,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
     <>
       {/* 5-tab bottom bar */}
       <nav
-        className="fixed inset-x-0 bottom-0 z-40 grid h-[60px] grid-cols-5 border-t border-border/75 bg-background md:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid min-h-[60px] grid-cols-5 border-t border-border/75 bg-background md:hidden"
         style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
         aria-label={t("appShell.mobileNav")}
       >
@@ -120,7 +113,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
               aria-label={t("appShell.switchTo", { name: t(item.titleKey) })}
               aria-current={active ? "page" : undefined}
               className={cn(
-                "flex flex-col items-center justify-center gap-1 px-1 text-micro transition-colors",
+                "flex min-w-0 flex-col items-center justify-center gap-1 text-[10.5px] transition-colors",
                 active
                   ? "text-[hsl(var(--nav-active-foreground))] font-semibold"
                   : "text-muted-foreground"
@@ -134,7 +127,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
               >
                 <Icon className="size-[18px]" aria-hidden />
               </span>
-              <span className="max-w-full truncate whitespace-nowrap leading-none">{t(item.titleKey)}</span>
+              <span className="max-w-full text-center leading-tight [overflow-wrap:anywhere]">{t(item.titleKey)}</span>
             </NavLink>
           );
         })}
@@ -149,7 +142,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
           aria-controls={drawerId}
           aria-expanded={drawerOpen}
           className={cn(
-            "flex flex-col items-center justify-center gap-1 px-1 text-micro transition-colors",
+            "flex min-w-0 flex-col items-center justify-center gap-1 text-[10.5px] transition-colors",
             drawerOpen
               ? "text-[hsl(var(--nav-active-foreground))] font-semibold"
               : "text-muted-foreground"
@@ -163,7 +156,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
           >
             <MoreHorizontal className="size-[18px]" aria-hidden />
           </span>
-          <span className="max-w-full truncate whitespace-nowrap leading-none">{t("nav.more")}</span>
+          <span className="max-w-full text-center leading-tight [overflow-wrap:anywhere]">{t("nav.more")}</span>
         </button>
       </nav>
 
@@ -173,6 +166,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
           <button
             className="absolute inset-0 bg-black/50"
             aria-label={t("appShell.closeDrawer")}
+            tabIndex={-1}
             onClick={() => setDrawerOpen(false)}
             type="button"
           />
@@ -232,9 +226,9 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
               </Button>
             </div>
 
-            <div className="mt-auto flex items-center justify-between border-t border-border/80 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+            <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
               <div className="flex items-center gap-2">
-                <p className="text-xs text-muted-foreground">{t("appShell.currentUser", { name: username ?? t("common.unknown") })}</p>
+                <p className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">{t("appShell.currentUser", { name: username ?? t("common.unknown") })}</p>
                 <Button
                   variant="ghost"
                   size="sm"

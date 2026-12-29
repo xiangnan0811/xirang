@@ -1,15 +1,17 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, screen, waitFor } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import i18n from "@/i18n";
 import type * as CoreModule from "@/lib/api/core";
-import type { RequestOptions } from "@/lib/api/core";
+import { bumpAuthSessionGeneration, RECOVERY_PLAN_REQUESTS_KEY, type RequestOptions } from "@/lib/api/core";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import { server } from "@/test/mocks/server";
 
 import { renderBackupSurface as render } from "./__tests__/test-utils";
+import { PlanReceipt } from "./plan-receipt";
+import { beginPlanCancellation, forgetPlan, pendingPlan, rememberPlan } from "./recovery-plan-requests";
 import { GuidedRecoveryForm, type GuidedRecoveryFormProps } from "./guided-recovery-form";
 import type { GuidedFinish } from "./use-guided-recovery-start";
 
@@ -95,7 +97,16 @@ function serveWire(log: string[], options: WireOptions = {}) {
     });
   };
   const lookups = [...(options.guidedJob ?? [])];
+  let checked = false;
   server.use(
+    http.get(`${API}/recovery-plans/${planId}`, () => ok({
+      ...rawPlan(checked ? "2" : "1", options.planRootId), state: checked ? "preflight_ready" : "draft",
+    })),
+    http.get(`${API}/recovery-plans/${planId}/guided-preflight`, () => ok({
+      schema_version: 1, plan_id: planId, plan_revision: checked ? "2" : "1", remaining_ms: 60_000,
+      ...(checked ? { status: "ready", preflight_id: preflightId } : { status: "draft" }),
+    })),
+    http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, () => failure(404)),
     http.get(`${API}/nodes`, () => ok((options.nodes ?? [{ id: 9, name: "nas-east" }])
       .map((node) => ({ ...node, host: `10.0.0.${node.id}` })))),
     http.get(`${API}/settings/backup-assets/recovery/target-roots`, ({ request }) => {
@@ -115,7 +126,9 @@ function serveWire(log: string[], options: WireOptions = {}) {
     }),
     http.post(`${API}/recovery-plans/:id/preflights`, async ({ request }) => {
       await record("preflight", request);
-      return options.preflight?.() ?? ok(rawPreflight());
+      const response = options.preflight?.() ?? ok(rawPreflight());
+      checked = response.ok && (await response.clone().json()).data?.persisted === true;
+      return response;
     }),
     http.post(`${API}/recovery-plans/:id/launch-preview`, async ({ request }) => {
       await record("launch-preview", request);
@@ -187,6 +200,203 @@ async function checkAndConfirm(user: UserEvent, finish?: GuidedFinish) {
 }
 
 describe("GuidedRecoveryForm", () => {
+  afterEach(() => {
+    // Unsubscribe the form and receipt before invalidating pending plans.
+    cleanup();
+    bumpAuthSessionGeneration();
+  });
+
+  it("does not fetch a plan or publish its handle when auth changes A-B-A during lookup", async () => {
+    const item = rememberPlan(1, "guided", "original-key-for-guided-plan", {
+      repositoryId, recoveryPointId, catalogGenerationId: generationId,
+    });
+    let release!: () => void;
+    let received!: () => void;
+    const response = new Promise<void>((resolve) => { release = resolve; });
+    const request = new Promise<void>((resolve) => { received = resolve; });
+    const requests: string[] = [];
+    server.use(
+      http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, async () => {
+        received();
+        await response;
+        return ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId });
+      }),
+      http.get(`${API}/recovery-plans/${planId}`, () => { requests.push(planId); return ok(rawPlan()); }),
+    );
+    render(<PlanReceipt item={item} onResume={vi.fn()} />);
+    await request;
+    await act(async () => { bumpAuthSessionGeneration(); bumpAuthSessionGeneration(); release(); });
+    expect(await screen.findByText(i18n.t("backupAssets.recovery.receipt.gone"))).toBeVisible();
+    expect(requests).toEqual([]);
+    expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+  });
+
+  it("requires both a retired guided plan and a confirmed empty job read before releasing it", async () => {
+    const item = rememberPlan(1, "guided", "original-key-for-guided-plan", {
+      repositoryId, recoveryPointId, catalogGenerationId: generationId,
+    });
+    let confirmed = false;
+    server.use(
+      http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, () =>
+        ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId })),
+      http.get(`${API}/recovery-plans/${planId}`, () => ok({ ...rawPlan(), state: "expired" })),
+      http.get(`${API}/recovery-plans/${planId}/guided-job`, () =>
+        confirmed ? ok({ schema_version: 1, plan_id: planId, job_id: null }) : failure(503)),
+    );
+    const user = userEvent.setup();
+    render(<PlanReceipt item={item} onResume={vi.fn()} />);
+    await screen.findByText(i18n.t("backupAssets.recovery.planningUnknown.body"));
+    expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toContain(item.key);
+    confirmed = true;
+    await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.recovery.receipt.check") }));
+    await user.click(await screen.findByRole("button", { name: i18n.t("common.close") }));
+    expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+  });
+
+  it.each(["canceled", "execution wins", "unknown", "revision changes"])("retires only the expired draft after exact reconciliation (%s)", async (outcome) => {
+    const item = rememberPlan(1, "guided", "original-key-for-guided-plan", {
+      repositoryId, recoveryPointId, catalogGenerationId: generationId,
+    });
+    const log: string[] = [];
+    let state = "draft";
+    let revision = "1";
+    let found = false;
+    const cancellations: unknown[] = [];
+    serveWire(log);
+    server.use(
+      http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, () =>
+        ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId })),
+      http.get(`${API}/recovery-plans/${planId}`, () => ok({ ...rawPlan(revision), state })),
+      http.get(`${API}/recovery-plans/${planId}/guided-preflight`, () =>
+        ok({ schema_version: 1, plan_id: planId, plan_revision: revision, status: "expired", remaining_ms: 0 })),
+      http.get(`${API}/recovery-plans/${planId}/guided-job`, () =>
+        ok({ schema_version: 1, plan_id: planId, job_id: found ? jobId : null })),
+      http.post(`${API}/recovery-plans/${planId}/cancel`, async ({ request }) => {
+        cancellations.push(await request.json());
+        if (outcome === "canceled") state = "canceled";
+        if (outcome === "execution wins") { state = "executed"; found = true; }
+        return outcome === "execution wins" ? failure(409) : HttpResponse.error();
+      }),
+    );
+    const user = userEvent.setup();
+    renderForm(log);
+    await screen.findByText(i18n.t("backupAssets.recovery.receipt.expired"));
+    if (outcome === "revision changes") revision = "2";
+    await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.recovery.replan.retire") }));
+    if (outcome === "canceled") {
+      await screen.findByText(i18n.t("backupAssets.recovery.receipt.retired"));
+      await user.click(screen.getByRole("button", { name: i18n.t("common.close") }));
+    } else if (outcome === "execution wins") {
+      await user.click(await screen.findByRole("button", { name: i18n.t("backupAssets.recovery.receipt.continue") }));
+    } else {
+      await screen.findByText(i18n.t(outcome === "revision changes"
+        ? "backupAssets.recovery.receipt.retireNotSent" : "backupAssets.recovery.receipt.retireUnknown"));
+    }
+    expect(cancellations).toEqual(outcome === "revision changes" ? [] : [{ schema_version: 1, expected_revision: "1" }]);
+    expect(log).not.toContain("preflight");
+    expect(log).not.toContain("create");
+    expect(log).not.toContain("start");
+    if (outcome === "unknown" || outcome === "revision changes") {
+      expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toContain(item.key);
+    } else expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+  });
+
+  it.each(["target", "revision", "security"])("does not resume a ready check with an inconsistent %s", async (change) => {
+    const log: string[] = [];
+    serveWire(log);
+    const user = userEvent.setup();
+    const view = renderForm(log);
+    await user.click(await readyToCheck());
+    await reviewRegion();
+    await user.click(screen.getByRole("button", { name: i18n.t("guidedPreflight.review.edit") }));
+    server.use(
+      http.get(`${API}/recovery-plans/${planId}`, () => ok({ ...rawPlan("2"), state: "preflight_ready",
+        target_node_id: change === "target" ? 12 : 9, security_decision: change === "security" ? "block" : "allow_clean" })),
+      http.get(`${API}/recovery-plans/${planId}/guided-preflight`, () => ok({ schema_version: 1,
+        plan_id: planId, plan_revision: change === "revision" ? "3" : "2", remaining_ms: 50_000,
+        status: "ready", preflight_id: preflightId })),
+    );
+    await user.click(await readyToCheck());
+    await screen.findByText(i18n.t("backupAssets.recovery.planningUnknown.body"));
+    expect(view.ensureStepUpProof).not.toHaveBeenCalled();
+    expect(log).toEqual(["launch-options", "create", "preflight", "launch-preview"]);
+    expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toContain(recoveryPointId);
+  });
+
+  it("retains a blocked draft through reopening and a successful review until the job is confirmed", async () => {
+    const log: string[] = [];
+    const user = userEvent.setup();
+    let blocked = true;
+    const calls = serveWire(log, { preflight: () => blocked ? ok({
+      schema_version: 1, plan_id: planId, persisted: false, eligible: false, preferred: false,
+      reasons: ["mount_invalid"], impact: rawPreflight().impact, security: rawPreflight().security,
+    }) : ok(rawPreflight()) });
+    server.use(http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, () =>
+      ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId })));
+    const first = renderForm(log);
+    await user.click(await readyToCheck());
+    await screen.findByText(i18n.t("backupAssets.recovery.preflight.reasons.mount_invalid"));
+    const key = calls.find((call) => call.name === "create")!.idempotencyKey!;
+    expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toContain(key);
+    first.unmount();
+    blocked = false;
+    for (const confirm of [false, true]) {
+      const next = renderForm(log);
+      await user.click(await screen.findByRole("button", { name: i18n.t("backupAssets.recovery.receipt.continue") }));
+      await user.type(await screen.findByLabelText(i18n.t("backupAssets.guided.form.directory")), "original");
+      expect(screen.getByLabelText(i18n.t("backupAssets.recovery.target.node"))).toBeDisabled();
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toContain(key);
+      expect(next.ensureStepUpProof).not.toHaveBeenCalled();
+      if (confirm) {
+        await confirmReview(user);
+        await waitFor(() => expect(next.onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+        expect(next.ensureStepUpProof).toHaveBeenCalledTimes(1);
+      }
+      next.unmount();
+    }
+    expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+    expect(log.filter((name) => name === "create")).toHaveLength(1);
+    expect(log.filter((name) => name === "preflight")).toHaveLength(2);
+    expect(log.filter((name) => name === "start")).toHaveLength(1);
+    expect(calls.find((call) => call.name === "start")?.body).toMatchObject({ expected_plan_revision: "2", preflight_id: preflightId });
+  });
+
+  it("keeps a lost direct-path request scoped to its original selected entries after reopening", async () => {
+    const user = userEvent.setup();
+    const log: string[] = [];
+    const calls = serveWire(log, { roots: () => ok({ schema_version: 1, items: [] }), create: () => failure(408) });
+    const entry = "8".repeat(64);
+    const view = renderForm(log, [entry]);
+    await user.type(await screen.findByLabelText(i18n.t("backupAssets.guided.form.path")), "/private/sample-name");
+    await user.click(await readyToCheck());
+    await screen.findByText(i18n.t("backupAssets.recovery.planningUnknown.body"));
+    const stored = sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)!;
+    expect(stored).not.toMatch(/private|sample-name|token|proof|rootId/);
+    view.unmount();
+    const key = calls.find((call) => call.name === "create")!.idempotencyKey;
+    const keys: Array<string | null> = [];
+    server.use(
+      http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, ({ request }) => {
+        keys.push(request.headers.get("Idempotency-Key"));
+        return ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId });
+      }),
+      http.get(`${API}/recovery-plans/${planId}`, () => ok(rawPlan("1", "guided-" + "a".repeat(25)))),
+    );
+    renderForm(log);
+    await user.click(await screen.findByRole("button", { name: i18n.t("backupAssets.recovery.receipt.continue") }));
+    expect(keys).toEqual([key]);
+    const leaf = await screen.findByLabelText(i18n.t("backupAssets.guided.form.directory"));
+    expect(leaf).toHaveValue("");
+    await user.type(leaf, "sample-name");
+    await user.click(await readyToCheck());
+    await reviewRegion();
+    expect(calls.filter((call) => call.name === "launch-options").at(-1)?.body).toMatchObject({ entry_ids: [entry] });
+    expect(log.filter((name) => name === "create")).toHaveLength(1);
+    expect(log).not.toContain("start");
+  });
+
   it("checks and reviews before anything is authorized, then sends a files-only choice with one bound proof", async () => {
     const user = userEvent.setup();
     const log: string[] = [];
@@ -376,22 +586,19 @@ describe("GuidedRecoveryForm", () => {
       expect(onRouteChange).not.toHaveBeenCalled();
     });
 
-    it("replans once when a reused plan's preflight meets an ordinary conflict", async () => {
+    it("retains the original request when a rechecked draft conflicts", async () => {
       const user = userEvent.setup();
       const log: string[] = [];
       const preflights = [() => failure(503), () => failure(409)];
       serveWire(log, { preflight: () => preflights.shift()?.() ?? ok(rawPreflight()) });
       const { onRouteChange } = renderForm(log);
-
       await user.click(await readyToCheck());
-      expect(await screen.findByText(i18n.t("backupAssets.recovery.preflight.unavailable"))).toBeInTheDocument();
-      await checkAndConfirm(user);
-
-      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
-      expect(log).toEqual([
-        "launch-options", "create", "preflight", "preflight", "create", "preflight", "launch-preview",
-        "intent", "proof", "start",
-      ]);
+      await screen.findByText(i18n.t("backupAssets.recovery.preflight.unavailable"));
+      await user.click(await readyToCheck());
+      expect(await screen.findByText(i18n.t("backupAssets.recovery.planningUnknown.body"))).toBeVisible();
+      expect(log).toEqual(["launch-options", "create", "preflight", "preflight"]);
+      expect(onRouteChange).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toContain(recoveryPointId);
     });
   });
 
@@ -970,7 +1177,7 @@ describe("GuidedRecoveryForm", () => {
 
       expect(await screen.findByRole("radio", { name: finishLabel("engine") })).toBeChecked();
       expect(screen.queryByText(i18n.t("guidedPreflight.finish.portsConflict"))).not.toBeInTheDocument();
-      expect(log).toEqual(["launch-options", "create", "preflight", "launch-preview", "preflight", "launch-preview"]);
+      expect(log).toEqual(["launch-options", "create", "preflight", "launch-preview", "launch-preview"]);
       expect(ensureStepUpProof).not.toHaveBeenCalled();
     });
 
@@ -1021,6 +1228,405 @@ describe("GuidedRecoveryForm", () => {
       });
     });
 
+    it.each(["registered", "direct"])("retires in place, preserves the selection, and authorizes only the replacement %s target", async (mode) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const entry = "7".repeat(64);
+      const direct = mode === "direct";
+      const nextPlan = "b".repeat(32);
+      const nextPreflight = "c".repeat(32);
+      const calls = serveWire(log, {
+        nodes: [{ id: 9, name: "nas-east" }, { id: 12, name: "new-node" }],
+        roots: (nodeId) => ok({ schema_version: 1, items: direct ? [] : [
+          { node_id: nodeId, root_id: "safe-root", safe_label: "Original" },
+          { node_id: nodeId, root_id: "other-root", safe_label: "Replacement" },
+        ] }),
+      });
+      const { ensureStepUpProof, onRouteChange, ...view } = renderForm(log, [entry]);
+      const node = await screen.findByLabelText(i18n.t("backupAssets.recovery.target.node"));
+      await user.selectOptions(node, "nas-east");
+      const rootLabel = i18n.t("backupAssets.recovery.target.root");
+      if (!direct) {
+        await screen.findByRole("option", { name: "Original" });
+        await user.selectOptions(screen.getByLabelText(rootLabel), "safe-root");
+      }
+      const input = await screen.findByLabelText(i18n.t(direct ? "backupAssets.guided.form.path" : "backupAssets.guided.form.directory"));
+      const old = direct ? "/srv/old-location" : "old-location";
+      await user.clear(input);
+      await user.type(input, old);
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      let canceled = false;
+      const revisions: unknown[] = [];
+      server.use(
+        http.get(`${API}/recovery-plans/${planId}`, () => ok({ ...rawPlan(canceled ? "3" : "2"), state: canceled ? "canceled" : "preflight_ready" })),
+        http.post(`${API}/recovery-plans/${planId}/cancel`, async ({ request }) => {
+          revisions.push(await request.json());
+          canceled = true;
+          return HttpResponse.error();
+        }),
+      );
+      await user.click(screen.getByRole("button", { name: i18n.t("guidedPreflight.review.edit") }));
+      const retire = screen.getByRole("button", { name: i18n.t("backupAssets.recovery.replan.retire") });
+      expect(retire).toHaveFocus();
+      expect(node).toBeDisabled();
+      expect(revisions).toEqual([]);
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(node).toHaveFocus());
+      expect(node).toBeEnabled();
+      expect(node).toHaveValue("9");
+      expect(input).toHaveValue(old);
+      expect(input).not.toHaveAttribute("readonly");
+      if (!direct) {
+        expect(screen.getByLabelText(rootLabel)).toBeEnabled();
+        expect(screen.getByLabelText(rootLabel)).toHaveValue("safe-root");
+      }
+      expect(revisions).toEqual([{ schema_version: 1, expected_revision: "2" }]);
+      expect(log.filter((name) => name === "guided-job")).toHaveLength(2);
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+      await user.selectOptions(node, "new-node");
+      if (!direct) {
+        await screen.findByRole("option", { name: "Replacement" });
+        await user.selectOptions(screen.getByLabelText(rootLabel), "other-root");
+      }
+      const updated = await screen.findByLabelText(i18n.t(direct ? "backupAssets.guided.form.path" : "backupAssets.guided.form.directory"));
+      await user.clear(updated);
+      await user.type(updated, direct ? "/new/new-location" : "new-location");
+      const writes: Array<{ path: string; body: unknown; key: string | null }> = [];
+      server.use(http.post(`${API}/recovery-plans/*`, async ({ request }) => {
+        const path = new URL(request.url).pathname.slice(`${API}/recovery-plans/`.length);
+        writes.push({ path, body: await request.json(), key: request.headers.get("idempotency-key") });
+        if (path === "guided") return ok({ ...rawPlan("1", "other-root"), id: nextPlan, target_node_id: 12 }, 201);
+        if (path.endsWith("/preflights")) return ok({ ...rawPreflight(), plan_id: nextPlan, preflight_id: nextPreflight });
+        if (path.endsWith("/launch-preview")) return ok({ schema_version: 1, compose_available: false });
+        if (path.endsWith("/guided-intent")) return ok({ schema_version: 1, intent_digest: intentDigest });
+        if (path.endsWith("/guided-start")) return ok({ schema_version: 1, plan_id: nextPlan, job_id: jobId, replay: false }, 202);
+        return failure(409);
+      }));
+      await checkAndConfirm(user);
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId: nextPlan, jobId }));
+      expect(writes.map((write) => write.path)).toEqual(["guided", ...["preflights", "launch-preview", "guided-intent", "guided-start"]
+        .map((step) => `${nextPlan}/${step}`)]);
+      expect(writes[0]?.key).not.toEqual(calls.find((call) => call.name === "create")?.idempotencyKey);
+      expect(writes[0]?.body).toEqual({ schema_version: 1, repository_id: repositoryId, recovery_point_id: recoveryPointId,
+        catalog_generation_id: generationId, entry_ids: [entry], target_node_id: 12,
+        ...(direct ? { absolute_destination: "/new/new-location" } : { target_root_id: "other-root" }) });
+      expect(writes.at(-1)?.body).toMatchObject({ preflight_id: nextPreflight, destination: "new-location" });
+      expect(writes.at(-1)?.body).toEqual(writes.at(-2)?.body);
+      expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
+      view.unmount();
+    });
+
+    describe.each(["edit", "receipt"])("%s retirement dispatch boundary", (entry) => {
+      const retire = () => screen.getByRole("button", { name: i18n.t("backupAssets.recovery.replan.retire") });
+      const recheck = () => screen.getByRole("button", { name: i18n.t("backupAssets.recovery.receipt.check") });
+      const notSent = () => screen.findByText(i18n.t("backupAssets.recovery.receipt.retireNotSent"));
+      const unknown = () => screen.findByText(i18n.t("backupAssets.recovery.receipt.retireUnknown"));
+      async function prepare() {
+        const user = userEvent.setup();
+        const log: string[] = [];
+        serveWire(log);
+        const first = renderForm(log);
+        await user.click(await readyToCheck());
+        await reviewRegion();
+        const reads: string[] = [];
+        const writes: unknown[] = [];
+        const wire = { revision: "2", root: "safe-root", retired: false,
+          before: null as "plan" | "job" | null, after: null as "plan" | "job" | null };
+        server.use(
+          http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, () =>
+            ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId })),
+          http.get(`${API}/recovery-plans/${planId}`, () => {
+            reads.push("plan");
+            if ((writes.length ? wire.after : wire.before) === "plan") return HttpResponse.error();
+            return ok({ ...rawPlan(wire.revision, wire.root), state: wire.retired ? "canceled" : "preflight_ready" });
+          }),
+          http.get(`${API}/recovery-plans/${planId}/guided-job`, () => {
+            reads.push("job");
+            if ((writes.length ? wire.after : wire.before) === "job") return ok({ schema_version: 1, plan_id: planId });
+            return ok({ schema_version: 1, plan_id: planId, job_id: null });
+          }),
+          http.post(`${API}/recovery-plans/${planId}/cancel`, async ({ request }) => {
+            writes.push(await request.json());
+            wire.retired = true;
+            return HttpResponse.error();
+          }),
+        );
+        let view = first;
+        if (entry === "edit") {
+          await user.click(screen.getByRole("button", { name: i18n.t("guidedPreflight.review.edit") }));
+        } else {
+          first.unmount();
+          view = renderForm(log);
+          await screen.findByRole("button", { name: i18n.t("backupAssets.recovery.replan.retire") });
+        }
+        reads.length = 0;
+        return { user, log, view, wire, reads, writes };
+      }
+
+      async function expectReleased() {
+        if (entry === "receipt") {
+          await screen.findByText(i18n.t("backupAssets.recovery.receipt.retired"));
+          await userEvent.setup().click(screen.getByRole("button", { name: i18n.t("common.close") }));
+        } else {
+          await waitFor(() => expect(screen.getByLabelText(i18n.t("backupAssets.recovery.target.node"))).toHaveFocus());
+        }
+        expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+      }
+
+      const limited = (seconds = 1) => HttpResponse.json({ code: 429, message: "稍后重试", data: { retry_after: seconds } },
+        { status: 429, headers: { "Retry-After": String(seconds) } });
+
+      it("releases only a refused cancellation, waits, and repeats both reads on a new click", async () => {
+        const { user, reads, writes, wire } = await prepare();
+        const before = sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY);
+        server.use(http.post(`${API}/recovery-plans/${planId}/cancel`, async ({ request }) => {
+          writes.push(await request.json());
+          return limited(2);
+        }, { once: true }));
+        await user.click(retire());
+        await screen.findByText(i18n.t("backupAssets.recovery.receipt.retireLimited", { seconds: 2 }));
+        expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toEqual(before);
+        expect(retire()).toBeDisabled();
+        await user.click(retire());
+        expect(reads).toEqual(["plan", "job"]);
+        await screen.findByText(i18n.t("backupAssets.recovery.receipt.retireRetry"), {}, { timeout: 3500 });
+        expect(retire()).toBeEnabled();
+        expect(writes).toHaveLength(1);
+        expect(reads).toEqual(["plan", "job"]);
+        wire.root = "other-root";
+        await user.click(retire());
+        await notSent();
+        expect(writes).toHaveLength(1);
+        wire.root = "safe-root";
+        await user.click(retire());
+        await expectReleased();
+        expect(writes).toEqual(Array(2).fill({ schema_version: 1, expected_revision: "2" }));
+        expect(reads.slice(-4)).toEqual(["plan", "job", "plan", "job"]);
+      });
+
+      it.each(["proxy", "mismatch", "body only", "5xx", "post-commit 404", "read refused", "bad payload"])(
+        "keeps the attempt read-only after %s", async (outcome) => {
+          const { user, writes, view } = await prepare();
+          const headers = { "Retry-After": "1" };
+          const body = { code: 429, message: "Please wait", data: { retry_after: 1 } };
+          server.use(http.post(`${API}/recovery-plans/${planId}/cancel`, async ({ request }) => {
+            writes.push(await request.json());
+            if (outcome === "read refused") {
+              server.use(http.get(`${API}/recovery-plans/${planId}`, () => limited()));
+              return ok({ ...rawPlan("3"), state: "canceled" });
+            }
+            if (outcome === "proxy") return HttpResponse.html("<p>Busy</p>", { status: 429, headers });
+            if (outcome === "mismatch") return HttpResponse.json(body, { status: 429, headers: { "Retry-After": "3" } });
+            if (outcome === "body only") return HttpResponse.json(body, { status: 429 });
+            if (outcome === "bad payload") return HttpResponse.json({ ...body, data: { retry_after: 1, proxy: true } }, { status: 429, headers });
+            return HttpResponse.json(body, { status: outcome === "5xx" ? 503 : 404, headers });
+          }));
+          await user.click(retire());
+          await unknown();
+          await user.click(recheck());
+          await unknown();
+          view.unmount();
+          renderForm([]);
+          await unknown();
+          expect(JSON.parse(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)!)[0].cancelPlanId).toBe(planId);
+          expect(writes).toHaveLength(1);
+        },
+      );
+
+      it.each(["same", "replacement", "A-B-A"])("reconciles a late refusal only for the original handle (%s)", async (owner) => {
+        const { user, view, writes } = await prepare();
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        server.use(http.post(`${API}/recovery-plans/${planId}/cancel`, async ({ request }) => {
+          writes.push(await request.json());
+          await held;
+          return limited();
+        }, { once: true }));
+        await user.click(retire());
+        await waitFor(() => expect(writes).toHaveLength(1));
+        view.unmount();
+        const original = pendingPlan(1, "guided", recoveryPointId)!;
+        if (owner !== "same") {
+          if (owner === "A-B-A") { bumpAuthSessionGeneration(); bumpAuthSessionGeneration(); }
+          else forgetPlan(original);
+          const next = rememberPlan(1, "guided", original.key, original);
+          expect(beginPlanCancellation(next, planId)).toBe(true);
+        }
+        const sameId = sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY);
+        renderForm([]);
+        await unknown();
+        await act(async () => { release(); });
+        if (owner === "same") {
+          await screen.findByText(i18n.t("backupAssets.recovery.receipt.retireLimited", { seconds: 1 }));
+          expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).not.toContain("cancelPlanId");
+          await waitFor(() => expect(retire()).toBeEnabled(), { timeout: 2500 });
+          await user.click(retire());
+          await screen.findByText(i18n.t("backupAssets.recovery.receipt.retired"));
+          expect(writes).toHaveLength(2);
+        } else {
+          await user.click(recheck());
+          await unknown();
+          expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toEqual(sameId);
+          expect(writes).toHaveLength(1);
+        }
+      });
+
+      it.each(["plan", "job"] as const)("rechecks both bindings on explicit retry after an incomplete %s read", async (failed) => {
+        const { user, log, wire, reads, writes } = await prepare();
+        wire.before = failed;
+        await user.click(retire());
+        await notSent();
+        expect(writes).toEqual([]);
+        expect(reads).toEqual(failed === "plan" ? ["plan"] : ["plan", "job"]);
+        expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).not.toContain("cancelPlanId");
+        wire.before = null;
+        reads.length = 0;
+        await user.click(retire());
+        await expectReleased();
+        expect(reads).toEqual(["plan", "job", "plan", "job"]);
+        expect(writes).toEqual([{ schema_version: 1, expected_revision: "2" }]);
+        expect(log.filter((name) => name === "create")).toHaveLength(1);
+        expect(log).not.toContain("start");
+      });
+
+      it.each(["plan", "job"] as const)("never resends after a lost cancellation and failed %s read, even on reopen", async (failed) => {
+        const { user, view, wire, writes } = await prepare();
+        wire.after = failed;
+        await user.click(retire());
+        await unknown();
+        expect(JSON.parse(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)!)[0].cancelPlanId).toBe(planId);
+        wire.after = null;
+        wire.retired = false;
+        await user.click(recheck());
+        await unknown();
+        view.unmount();
+        renderForm([]);
+        await unknown();
+        expect(screen.queryByRole("button", { name: i18n.t("backupAssets.recovery.replan.retire") })).toBeNull();
+        expect(screen.queryByRole("button", { name: i18n.t("backupAssets.recovery.receipt.continue") })).toBeNull();
+        wire.retired = true;
+        await user.click(recheck());
+        await screen.findByText(i18n.t("backupAssets.recovery.receipt.retired"));
+        expect(writes).toHaveLength(1);
+      });
+
+      it.each(["revision", "root"] as const)("never adopts another %s after a failed read", async (changed) => {
+        const { user, wire, writes } = await prepare();
+        wire.before = "plan";
+        await user.click(retire());
+        await notSent();
+        wire.before = null;
+        wire[changed] = changed === "revision" ? "3" : "another-root";
+        for (let click = 0; click < 2; click++) {
+          await user.click(retire());
+          await notSent();
+        }
+        expect(writes).toEqual([]);
+        expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toContain(recoveryPointId);
+      });
+
+      it("does not cancel without permission or without a durable dispatch marker", async () => {
+        const { user, writes } = await prepare();
+        let denied = true;
+        server.use(http.get(`${API}/recovery-plans/${planId}/guided-job`, () =>
+          denied ? failure(403) : ok({ schema_version: 1, plan_id: planId, job_id: null })));
+        await user.click(retire());
+        await notSent();
+        expect(writes).toEqual([]);
+        denied = false;
+        const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+          throw new DOMException("full", "QuotaExceededError");
+        });
+        try {
+          await user.click(retire());
+          await notSent();
+          expect(writes).toEqual([]);
+        } finally {
+          storage.mockRestore();
+        }
+        await user.click(retire());
+        await expectReleased();
+        expect(writes).toHaveLength(1);
+      });
+
+      it("invalidates a retry during an auth change before cancellation", async () => {
+        const { user, wire, writes, view } = await prepare();
+        wire.before = "job";
+        await user.click(retire());
+        await notSent();
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        let reading = false;
+        server.use(http.get(`${API}/recovery-plans/${planId}/guided-job`, async () => {
+          reading = true;
+          await held;
+          return ok({ schema_version: 1, plan_id: planId, job_id: null });
+        }));
+        await user.click(retire());
+        await waitFor(() => expect(reading).toBe(true));
+        await act(async () => { bumpAuthSessionGeneration(); bumpAuthSessionGeneration(); release(); });
+        expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+        expect(writes).toEqual([]);
+        expect(view.onRouteChange).not.toHaveBeenCalled();
+      });
+    });
+
+    it.each(["unknown", "execution", "identity"])("holds the original target when retirement races %s", async (outcome) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      let cancels = 0;
+      let jobs = 0;
+      let released = false;
+      let finish!: () => void;
+      const delay = new Promise<void>((resolve) => { finish = resolve; });
+      serveWire(log);
+      const { ensureStepUpProof, onRouteChange } = renderForm(log);
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      server.use(
+        http.get(`${API}/recovery-plans/${planId}`, () => ok({ ...rawPlan("2"), state: released ? "canceled" : "preflight_ready" })),
+        http.get(`${API}/recovery-plans/${planId}/guided-job`, () => {
+          jobs++;
+          return ok({ schema_version: 1, plan_id: planId, job_id: outcome === "execution" && cancels ? jobId : null });
+        }),
+        http.post(`${API}/recovery-plans/${planId}/cancel`, async () => {
+          cancels++;
+          await delay;
+          return failure(409);
+        }),
+      );
+      await user.click(screen.getByRole("button", { name: i18n.t("guidedPreflight.review.edit") }));
+      await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.recovery.replan.retire") }));
+      await waitFor(() => expect(cancels).toBe(1));
+      expect(screen.getByRole("button", { name: checkLabel() })).toBeDisabled();
+      if (outcome === "identity") {
+        await act(async () => { bumpAuthSessionGeneration(); bumpAuthSessionGeneration(); finish(); });
+        expect(jobs).toBe(1);
+        expect(onRouteChange).not.toHaveBeenCalled();
+      } else {
+        finish();
+        if (outcome === "execution") {
+          await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+          expect(jobs).toBe(2);
+        } else {
+          const retry = await screen.findByRole("button", { name: i18n.t("backupAssets.recovery.receipt.check") });
+          expect(retry).toHaveFocus();
+          expect(screen.getByRole("button", { name: checkLabel() })).toBeDisabled();
+          expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toContain(recoveryPointId);
+          released = true;
+          await user.click(retry);
+          await waitFor(() => expect(screen.getByLabelText(i18n.t("backupAssets.recovery.target.node"))).toBeEnabled());
+          expect(jobs).toBe(3);
+          expect(cancels).toBe(1);
+        }
+      }
+      expect(log.filter((name) => name === "create")).toHaveLength(1);
+      expect(log).not.toContain("start");
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+    });
+
     it("returns to the editable form from the review without authorizing anything", async () => {
       const user = userEvent.setup();
       const log: string[] = [];
@@ -1044,7 +1650,7 @@ describe("GuidedRecoveryForm", () => {
         vi.useRealTimers();
       });
 
-      it("refuses the stale review and checks again on request", async () => {
+      it("offers retirement after expiry without submitting another preflight", async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
         const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
         const log: string[] = [];
@@ -1060,11 +1666,16 @@ describe("GuidedRecoveryForm", () => {
 
         expect(await screen.findByText(i18n.t("guidedPreflight.review.expired"))).toBeInTheDocument();
         expect(screen.getByRole("button", { name: confirmLabel(true) })).toBeDisabled();
+        server.use(
+          http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, () =>
+            ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId })),
+          http.get(`${API}/recovery-plans/${planId}/guided-preflight`, () =>
+            ok({ schema_version: 1, plan_id: planId, plan_revision: "2", status: "expired", remaining_ms: 0 })),
+        );
         await user.click(screen.getByRole("button", { name: i18n.t("guidedPreflight.review.recheck") }));
-
-        await waitFor(() => expect(log.filter((name) => name === "preflight")).toHaveLength(2));
-        await waitFor(() => expect(screen.getByRole("button", { name: confirmLabel(true) })).toBeEnabled());
-        expect(screen.queryByText(i18n.t("guidedPreflight.review.expired"))).not.toBeInTheDocument();
+        expect(await screen.findByText(i18n.t("backupAssets.recovery.receipt.expired"))).toBeVisible();
+        expect(log.filter((name) => name === "preflight")).toHaveLength(1);
+        expect(log.filter((name) => name === "create")).toHaveLength(1);
         expect(log).not.toContain("intent");
         expect(ensureStepUpProof).not.toHaveBeenCalled();
       });

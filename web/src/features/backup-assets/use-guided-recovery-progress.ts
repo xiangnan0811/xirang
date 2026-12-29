@@ -12,6 +12,7 @@ import {
   isGuidedOpaqueId,
   type GuidedRecoveryRoute,
 } from "./guided-recovery-model";
+import { observeWorkspaceCleanup } from "./use-backup-recovery";
 
 export type GuidedProgressError = "forbidden" | "not_found" | "invalid_response" | "unavailable";
 
@@ -141,12 +142,12 @@ export function useGuidedRecoveryProgress(
   onRouteChange: ((route: GuidedRecoveryRoute) => void) | undefined,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
 ) {
-  const { token, role, authTransitioning } = useAuth();
+  const { token, role, userId, authTransitioning } = useAuth();
   const [attempt, setAttempt] = useState(0);
   const generation = getAuthSessionGeneration();
   const enabled = token !== null && role === "admin" && !authTransitioning && isGuidedOpaqueId(planId) &&
     (jobId === null || isGuidedOpaqueId(jobId));
-  const scope = JSON.stringify([planId, enabled ? token : null, generation]);
+  const scope = JSON.stringify([planId, enabled ? token : null, userId, generation]);
   const key = JSON.stringify([scope, jobId, attempt]);
   const [state, setState] = useState<GuidedProgressState>(() => initial(scope, jobId));
   const [seenKey, setSeenKey] = useState(key);
@@ -182,6 +183,7 @@ export function useGuidedRecoveryProgress(
     const live = () => !signal.aborted && generation === getAuthSessionGeneration();
     const guided = createGuidedRecoveryApi();
     const recovery = createBackupRecoveryApi();
+    let stopCleanup: (() => void) | undefined;
 
     const fail = (error: GuidedProgressError) => {
       setState((current) => ({ ...current, error, stopped: error !== "unavailable" }));
@@ -253,14 +255,23 @@ export function useGuidedRecoveryProgress(
             announceRef.current = false;
             announceGuidedRecoveryChange();
           }
-          if (terminal) return;
+          if (terminal) {
+            stopCleanup = observeWorkspaceCleanup(job.value, token, recovery, (workspaceCleanup) => {
+              setState((current) => current.scope === scope && current.job?.id === followedJobId
+                ? { ...current, job: { ...current.job, workspaceCleanup } } : current);
+            });
+            return;
+          }
           delay = pollIntervalMs;
         }
         await waitVisible(delay, signal);
         if (!live()) return;
       }
     })();
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      stopCleanup?.();
+    };
     // `token`, `generation` and `attempt` are part of `key`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, enabled, pollIntervalMs]);

@@ -6,6 +6,8 @@ import type {
   BackupRecoveryApi,
   RecoveryAuthorization,
   RecoveryJob,
+  RecoveryJobItem,
+  RecoveryPage,
   RecoveryPlan,
   RecoveryPreflight,
   RecoveryPlanReceipt,
@@ -16,6 +18,7 @@ import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import type { AssetRef } from "@/types/domain";
 
 import { useBackupRecovery } from "./use-backup-recovery";
+import { pendingPlan } from "./recovery-plan-requests";
 
 const planId = "1".repeat(32);
 const jobId = "2".repeat(32);
@@ -476,6 +479,95 @@ describe("useBackupRecovery", () => {
     expect(getJob).toHaveBeenCalledTimes(1);
   });
 
+  it("observes only cleanup at retry time without canceling terminal pagination or polling cleaned jobs", async () => {
+    vi.useFakeTimers();
+    const retryAt = new Date(Date.now() + 8 * 3_600_000).toISOString();
+    const terminal = job({ outcome: "needs_attention", targetMode: "isolated", deleteCheckpoint: null,
+      failureCategory: "guided_delivery_failed", workspaceCleanup: { status: "retry", reason: "workspace_missing", retryAt } });
+    const getJob = vi.fn().mockResolvedValueOnce(available(terminal))
+      .mockResolvedValueOnce(available({ ...terminal, workspaceCleanup: { status: "pending" } }))
+      .mockResolvedValue(available({ ...terminal, workspaceCleanup: { status: "cleaned" } }));
+    const page = deferred<RecoveryProduct<RecoveryPage<RecoveryJobItem>>>();
+    const getJobItems = vi.fn().mockReturnValue(page.promise);
+    const api = mockApi({ getJob, getJobItems });
+    const settings = { ...options(api), planId, jobId, pollIntervalMs: 5 };
+    const { result } = renderHook(() => useBackupRecovery(settings));
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await advance(0);
+    await advance(8 * 3_600_000 - 1);
+    expect(getJob).toHaveBeenCalledTimes(1);
+    act(() => { void result.current.loadJobItems(2); });
+    await advance(1);
+    expect(getJob).toHaveBeenCalledTimes(2);
+    expect(getJobItems.mock.calls[0][1].signal.aborted).toBe(false);
+    expect(result.current.state.job?.workspaceCleanup?.status).toBe("pending");
+    await act(async () => page.resolve(available({ jobId, page: 2, pageSize: 25, total: 0, items: [] })));
+    await advance(59_999);
+    expect(getJob).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(result.current.state.job?.workspaceCleanup?.status).toBe("cleaned");
+    expect(result.current.state.job?.outcome).toBe("needs_attention");
+    expect(result.current.state.itemPage?.page).toBe(2);
+    await advance(600_000);
+    expect(getJob).toHaveBeenCalledTimes(3);
+    expect(api.getPlan).toHaveBeenCalledTimes(1);
+    expect(api.cleanupResults).not.toHaveBeenCalled();
+    expect(api.execute).not.toHaveBeenCalled();
+  });
+
+  it("defers overdue cleanup while hidden and aborts a late read when auth changes", async () => {
+    vi.useFakeTimers();
+    const terminal = job({ outcome: "canceled", targetMode: "isolated", deleteCheckpoint: null,
+      workspaceCleanup: { status: "retry", reason: "timeout", retryAt: new Date(Date.now() - 1).toISOString() } });
+    const pending = deferred<RecoveryProduct<RecoveryJob>>();
+    const getJob = vi.fn().mockResolvedValueOnce(available(terminal)).mockReturnValue(pending.promise);
+    const settings = { ...options(mockApi({ getJob })), planId, jobId };
+    const { result } = renderHook(() => useBackupRecovery(settings));
+    const visible = (value: boolean) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: value ? "visible" : "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      visible(false);
+      visible(true);
+      visible(false);
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(getJob).toHaveBeenCalledTimes(1);
+    act(() => visible(true));
+    expect(getJob).toHaveBeenCalledTimes(2);
+    const signal = getJob.mock.calls[1][2] as AbortSignal;
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(getJob).toHaveBeenCalledTimes(2);
+    act(() => { bumpAuthSessionGeneration(); });
+    expect(signal.aborted).toBe(true);
+    await act(async () => {
+      pending.resolve(available({ ...terminal, workspaceCleanup: { status: "cleaned" } }));
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(getJob).toHaveBeenCalledTimes(2);
+    expect(result.current.state.job?.workspaceCleanup?.status).toBe("retry");
+  });
+
+  it("keeps terminal operations usable through temporary cleanup read errors and stops on a foreign job", async () => {
+    vi.useFakeTimers();
+    const terminal = job({ outcome: "failed", targetMode: "isolated", deleteCheckpoint: null,
+      failureCategory: "partial_write", workspaceCleanup: { status: "pending" } });
+    const getJob = vi.fn().mockResolvedValueOnce(available(terminal))
+      .mockRejectedValueOnce(new ApiError(503, "temporary"))
+      .mockResolvedValue(available({ ...terminal, planId: "a".repeat(32), workspaceCleanup: { status: "cleaned" } }));
+    const settings = { ...options(mockApi({ getJob })), jobId, planId };
+    const { result } = renderHook(() => useBackupRecovery(settings));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
+    expect(getJob).toHaveBeenCalledTimes(3);
+    expect(result.current.state.phase).toBe("verification");
+    expect(result.current.state.job).toEqual(terminal);
+    expect(settings.onRouteChange).not.toHaveBeenCalled();
+  });
+
   it("keeps live job reconciliation scheduled while loading a bounded item page", async () => {
     vi.useFakeTimers();
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
@@ -637,6 +729,31 @@ describe("useBackupRecovery", () => {
       resultSet: { lifecycle: "revoking" },
     });
     expect(result.current.state.ticket).toBeNull();
+  });
+
+  it.each(["close", "A-B-A", "downgrade", "unmount"])("fences a late create receipt after %s", async (action) => {
+    const receipt = deferred<RecoveryProduct<RecoveryPlanReceipt>>();
+    const api = mockApi({ createPlan: vi.fn().mockReturnValue(receipt.promise) });
+    const settings = { ...options(api), sessionKey: "17" };
+    const { result, unmount, rerender } = renderHook(({ role }: { role: "admin" | "viewer" }) =>
+      useBackupRecovery({ ...settings, role }), { initialProps: { role: "admin" as "admin" | "viewer" } });
+    act(() => result.current.open([ref], { repositoryId: plan().repositoryId, catalogGenerationId: "b".repeat(32) }, {
+      targetMode: "in_place", targetNodeId: 4, targetRootId: "root-1", conflictPolicy: "exact_mirror",
+    }));
+    let sending!: Promise<void>;
+    act(() => { sending = result.current.createPlan(); void result.current.createPlan(); });
+    expect(api.createPlan).toHaveBeenCalledTimes(1);
+    expect(pendingPlan(17, "controlled", ref.recoveryPointId)).toBeDefined();
+    if (action === "close") act(() => result.current.dismiss());
+    if (action === "unmount") unmount();
+    if (action === "downgrade") rerender({ role: "viewer" });
+    if (action === "A-B-A") { bumpAuthSessionGeneration(); bumpAuthSessionGeneration(); }
+    await act(async () => { receipt.resolve(available({ planId, state: "draft", replay: false })); await sending; });
+    expect(settings.onRouteChange).not.toHaveBeenCalled();
+    expect(api.getPlan).not.toHaveBeenCalled();
+    if (action === "close") expect(result.current.state.phase).toBe("planning_unknown");
+    if (action === "A-B-A") expect(pendingPlan(17, "controlled", ref.recoveryPointId)).toBeUndefined();
+    bumpAuthSessionGeneration();
   });
 
   it("does not resend an ambiguous plan creation", async () => {
@@ -861,6 +978,7 @@ describe("useBackupRecovery", () => {
     expect(result.current.state).toMatchObject({
       phase: "closed", selection: [], plan: null, job: null, itemPage: null, resultPage: null, ticket: null,
     });
+    await waitFor(() => expect(result.current.state.plan?.id).toBe(planId));
   });
 
   it("reconciles an ambiguous cancel by reading the exact handle without duplicating the mutation", async () => {

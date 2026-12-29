@@ -56,7 +56,7 @@ const (
 	backupAssetPlainTextContentVersion          = 73
 	drillDurableRecoveryVersion                 = 74
 	rcloneNativeVersionEvidenceMigrationVersion = 75
-	latestMigrationVersion                      = 108
+	latestMigrationVersion                      = 109
 	recoveryEmptyDeleteSetDigest                = "3f5a5d5213612b170da6ce2f2f90775a31d4e40269bb785042589af64011b7cf"
 	recoveryClaimSchedulerRowID                 = "0000000000000000000000000000006a"
 	recoveryTakeoverSchedulerRowID              = "0000000000000000000000000000006b"
@@ -6755,7 +6755,7 @@ func (fixture migrationFixture) test069TargetBindingCopies(t *testing.T) {
 			}
 		}
 	}
-	assertBackupAssetRecoveryModelParity(t, fixture, db)
+	assertBackupAssetRecoveryModelParity(t, fixture, db, backupAssetRecoveryVersion)
 
 	now := time.Now().UTC().Truncate(time.Second)
 	aggregate := fixture.seedRecoveryMigrationAggregate(t, db, "t", 69, now)
@@ -11391,7 +11391,7 @@ func assertBackupAssetRecoverySchema069(t *testing.T, fixture migrationFixture, 
 	if fixture.engine == "sqlite" {
 		assertSQLiteForeignKeyCheck(t, db)
 	}
-	assertBackupAssetRecoveryModelParity(t, fixture, db)
+	assertBackupAssetRecoveryModelParity(t, fixture, db, backupAssetRecoveryVersion)
 	assertBackupAssetRecoveryIndexesForeignKeysAndUTCTypes(t, fixture, db)
 }
 
@@ -11519,10 +11519,13 @@ func backupAssetRecoveryModels() map[string]any {
 	}
 }
 
-func assertBackupAssetRecoveryModelParity(t *testing.T, fixture migrationFixture, db *sql.DB) {
+func assertBackupAssetRecoveryModelParity(t *testing.T, fixture migrationFixture, db *sql.DB, version uint) {
 	t.Helper()
 	for table, persistentModel := range backupAssetRecoveryModels() {
 		want := gormColumnNames(t, persistentModel)
+		if table == "backup_asset_recovery_jobs" && version < 109 {
+			want = filterStrings(want, "workspace_cleanup_reason", "workspace_cleanup_retry_at")
+		}
 		var got []string
 		if fixture.engine == "sqlite" {
 			got = sqliteColumnNames(t, db, table)

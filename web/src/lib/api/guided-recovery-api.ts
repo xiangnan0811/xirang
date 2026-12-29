@@ -632,6 +632,29 @@ export function mapGuidedStartReceipt(value: unknown, planId: string): RecoveryP
   return available({ planId, jobId: value.job_id, replay: value.replay });
 }
 
+const preflightStatusKeys = new Set(["schema_version", "plan_id", "plan_revision", "status", "remaining_ms"]);
+const readyKeys = new Set([...preflightStatusKeys, "preflight_id"]);
+
+/** Charge transit time against the remaining window. Never give a recovered snapshot a new TTL. */
+export async function readGuidedPreflight(token: string, plan: RecoveryPlan, signal: AbortSignal) {
+  assertGuidedCall(isOpaqueId(plan.id) && isPlanRevision(plan.revision));
+  const started = Date.now();
+  const data = await request<unknown>(`/recovery-plans/${plan.id}/guided-preflight`, { method: "GET", token, signal });
+  if (!isRawObject(data) || !isV1(data, data.status === "ready" ? readyKeys : preflightStatusKeys) ||
+      data.plan_id !== plan.id || data.plan_revision !== plan.revision ||
+      plan.targetMode !== "isolated" || plan.conflictPolicy !== "fail_on_conflict" ||
+      (plan.state !== "draft" && plan.state !== "preflight_ready") ||
+      typeof data.remaining_ms !== "number" || !Number.isSafeInteger(data.remaining_ms) || data.remaining_ms < 0) return null;
+  if (data.status === "expired") return data.remaining_ms === 0 ? { status: "expired" as const } : null;
+  if (data.remaining_ms === 0) return null;
+  const validUntil = started + data.remaining_ms;
+  if (validUntil <= Date.now()) return { status: "expired" as const };
+  if (plan.state === "draft") return data.status === "draft" ? { status: "draft" as const, validUntil } : null;
+  if (data.status === "blocked") return { status: "blocked" as const };
+  if (data.status !== "ready" || plan.securityDecision === "block" || !isOpaqueId(data.preflight_id)) return null;
+  return { status: "ready" as const, validUntil, preflightId: data.preflight_id };
+}
+
 export function mapGuidedJobLookup(value: unknown, planId: string): RecoveryProduct<GuidedJobLookup> {
   if (!isV1(value, jobLookupKeys) || value.plan_id !== planId ||
     (value.job_id !== null && !isOpaqueId(value.job_id))) {

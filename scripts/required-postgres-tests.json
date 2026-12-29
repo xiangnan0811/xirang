@@ -324,6 +324,8 @@
         {
           "name": "TestBackupHealth_TrendLocalCalendarBoundaries",
           "required_paths": [
+            "TestBackupHealth_TrendLocalCalendarBoundaries/postgres/utc",
+            "TestBackupHealth_TrendLocalCalendarBoundaries/postgres/utc-plus-eight",
             "TestBackupHealth_TrendLocalCalendarBoundaries/postgres/spring-forward",
             "TestBackupHealth_TrendLocalCalendarBoundaries/postgres/fall-back"
           ]
@@ -2493,6 +2495,12 @@
           ]
         },
         {
+          "name": "TestRecoveryWorkspaceRetryPostgres",
+          "required_paths": [
+            "TestRecoveryWorkspaceRetryPostgres"
+          ]
+        },
+        {
           "name": "TestResultLifecycleAdvanceCleanupPostgres",
           "required_paths": [
             "TestResultLifecycleAdvanceCleanupPostgres"
@@ -3877,6 +3885,12 @@
           "name": "TestRecoveryReviewF6UseLatchPostgres",
           "required_paths": [
             "TestRecoveryReviewF6UseLatchPostgres"
+          ]
+        },
+        {
+          "name": "TestRecoveryWorkspaceRetryMigrationPostgres",
+          "required_paths": [
+            "TestRecoveryWorkspaceRetryMigrationPostgres"
           ]
         },
         {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { Tree, type TreeItemData } from "../tree";
 
 vi.mock("react-i18next", () => ({
@@ -58,7 +58,7 @@ describe("Tree", () => {
     const childB = screen.getByRole("button", { name: "选中 child-b" });
     const lazy = screen.getByRole("button", { name: "展开 lazy" });
 
-    root.focus();
+    act(() => { root.focus(); });
     fireEvent.keyDown(root, { key: "ArrowDown" });
     expect(childA).toHaveFocus();
     fireEvent.keyDown(childA, { key: "ArrowDown" });
@@ -74,7 +74,7 @@ describe("Tree", () => {
   it("uses ArrowRight for expand/first child and ArrowLeft for collapse/parent", async () => {
     render(<Tree items={makeItems()} />);
     const root = screen.getByRole("button", { name: "展开 root" });
-    root.focus();
+    act(() => { root.focus(); });
 
     fireEvent.keyDown(root, { key: "ArrowRight" });
     const expandedRoot = await screen.findByRole("button", { name: "折叠 root" });
@@ -101,7 +101,7 @@ describe("Tree", () => {
     );
     render(<Tree items={[{ id: "lazy", label: "lazy", isDir: true }]} onLoadChildren={onLoadChildren} />);
     const lazy = screen.getByRole("button", { name: "展开 lazy" });
-    lazy.focus();
+    act(() => { lazy.focus(); });
 
     fireEvent.keyDown(lazy, { key: "ArrowRight" });
     expect(lazy).toHaveFocus();
@@ -114,7 +114,7 @@ describe("Tree", () => {
     const expanded = new Set(["root"]);
     const { rerender } = render(<Tree items={makeItems()} expanded={expanded} />);
     const childB = screen.getByRole("button", { name: "选中 child-b" });
-    childB.focus();
+    act(() => { childB.focus(); });
     fireEvent.focus(childB);
 
     const nextItems = makeItems();
@@ -141,7 +141,7 @@ describe("Tree", () => {
     );
     const childA = screen.getByRole("button", { name: "选中 child-a" });
     expect(childA).toHaveAttribute("tabindex", "0");
-    childA.focus();
+    act(() => { childA.focus(); });
     fireEvent.keyDown(childA, { key: "ArrowLeft" });
     const root = screen.getByRole("button", { name: "折叠 root" });
     expect(root).toHaveFocus();

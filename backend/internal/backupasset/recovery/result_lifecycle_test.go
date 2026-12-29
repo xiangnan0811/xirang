@@ -934,6 +934,16 @@ func TestRecoveryListScheduledCleanupCandidatesGloballyOrdersLifecycleKinds(t *t
 	}) {
 		t.Fatalf("oldest global cleanup candidate=%+v, want workspace %s", candidates, workspace.ID)
 	}
+	if err := db.Model(&workspace).UpdateColumn("workspace_cleanup_retry_at", now.Add(time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	candidates, err = service.ListScheduledCleanupCandidates(context.Background(), 1)
+	if err != nil || len(candidates) != 1 || candidates[0].ID != resultSet.ID {
+		t.Fatalf("cooldown must not consume the only scheduled slot: %v, %v", candidates, err)
+	}
+	if err := db.Model(&workspace).UpdateColumn("workspace_cleanup_retry_at", nil).Error; err != nil {
+		t.Fatal(err)
+	}
 
 	activeLease := model.BackupAssetRecoveryNodeLease{
 		ID: strings.Repeat("6", 32), NodeID: workspace.TargetNodeID, HolderKind: "recovery_job",
@@ -2843,6 +2853,7 @@ func TestResultLifecycleAdvanceCleanupFailureReleasesCurrentOwner(t *testing.T) 
 		if WorkspacePhase(job.WorkspacePhase) != WorkspacePhaseCleanupDue ||
 			CleanupPhase(job.WorkspaceCleanupPhase) != CleanupPhaseDeleteStarted ||
 			job.WorkspaceCleanupOwner != successor.WorkerID || job.WorkspaceCleanupNodeLeaseID == nil ||
+			job.WorkspaceCleanupReason != "" || job.WorkspaceCleanupRetryAt != nil ||
 			*job.WorkspaceCleanupNodeLeaseID != successor.NodeLeaseID {
 			t.Fatalf("workspace successor cleanup state=%+v successor=%+v", job, successor)
 		}
@@ -3746,6 +3757,7 @@ func TestRecoveryCleanupTargetValidationFailureReleasesLeaseAndResumesDrained(t 
 		_, err := fixture.service.ValidateRecoveryWorkspaceCleanup(context.Background(), drained)
 		assertSanitizedCleanupValidationFailure(t, err)
 		priorNodeFence := fixture.maxNodeFence(t)
+		fixture.now = fixture.now.Add(10 * time.Minute)
 		fresh, err := fixture.service.ClaimWorkspaceCleanup(context.Background(), ClaimRecoveryWorkspaceCleanupRequest{
 			JobID: drained.JobID, WorkerID: "workspace-validation-retry-owner",
 		})

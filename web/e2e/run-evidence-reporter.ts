@@ -6,8 +6,8 @@ import type { FullConfig, FullResult, Reporter, Suite, TestCase, TestResult } fr
 // Safe run evidence for scripts/run-e2e-evidence.mjs. The runner binds one
 // native --list inventory and one execution of the same candidate, config and
 // selection; this reporter records only what both need: stable test identity,
-// project, retry index, status, expected status and run completion. It never
-// records error text, annotations, stdout/stderr, attachments, DOM, requests
+// project, retry index, status, expected status, safe first-failure diagnostics
+// and run completion. It never records error text, raw annotations, stdout/stderr, attachments, DOM, requests
 // or traces. Writes nothing unless the runner names a fresh evidence file.
 export const evidenceFileVariable = "XIRANG_E2E_EVIDENCE_FILE";
 
@@ -77,6 +77,32 @@ export class RunEvidence {
   }
 }
 
+const stages: Record<string, true> = {
+  "recovery-retire": true, "recovery-reselect": true, "recovery-confirm": true, "recovery-reopen": true,
+  "download-prepare": true, "download-dismiss": true, "download-cancel-proof": true, "download-retry": true, "download-repeat": true,
+};
+
+// Only emit a line in the already identified test file. Playwright step titles,
+// error stacks and arbitrary paths may contain credentials or response data.
+function firstFailure(test: TestCase, result: TestResult): EvidenceDetail | undefined {
+  if (result.retry !== 0 || (result.status !== "failed" && result.status !== "timedOut")) return;
+  const detail: Record<string, string | number> = {};
+  const stage = result.annotations?.findLast(annotation => annotation.type === "evidence-stage")?.description;
+  if (stage && Object.hasOwn(stages, stage)) detail.stage = stage;
+  if (Number.isSafeInteger(result.duration) && result.duration >= 0) detail.durationMs = result.duration;
+  let location = result.error?.location;
+  let steps = result.steps;
+  while (steps?.length) {
+    const failed = steps.find(step => step.error || step.duration < 0);
+    if (!failed) break;
+    detail.category = ["expect", "pw:api", "hook", "test.step", "fixture"].includes(failed.category) ? failed.category : "other";
+    if (location?.file !== test.location.file && failed.location?.file === test.location.file) location = failed.location;
+    steps = failed.steps;
+  }
+  if (location?.file === test.location.file && Number.isSafeInteger(location.line) && location.line > 0) detail.line = location.line;
+  return Object.keys(detail).length ? detail : undefined;
+}
+
 // Evidence-mode configs use this as their only reporter. It claims stdout so
 // Playwright adds no default line/dot reporter (those print raw errors), and
 // prints only the same safe identity, retry, status and completion facts.
@@ -87,7 +113,7 @@ export default class RunEvidenceReporter implements Reporter {
   onTestBegin(test: TestCase, result: TestResult): void { this.evidence.onTestBegin(test, result); }
   onTestEnd(test: TestCase, result: TestResult): void {
     console.log(`${result.status} (expected ${test.expectedStatus}, retry ${result.retry}): ${test.titlePath().slice(1).join(" › ")}`);
-    this.evidence.onTestEnd(test, result);
+    this.evidence.onTestEnd(test, result, firstFailure(test, result));
   }
   onError(): void {
     console.error("Playwright runner error; details omitted by the evidence reporter");

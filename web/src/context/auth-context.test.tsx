@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, beforeEach, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { useEffect, useRef, useState } from "react";
 import i18n from "@/i18n";
@@ -1227,6 +1227,7 @@ describe("TOTP activation session", () => {
   });
 
   afterEach(() => {
+    cleanup();
     dismissTOTPActivationFailure();
     clearAuthTransitionBarrier();
     vi.restoreAllMocks();

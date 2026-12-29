@@ -22,6 +22,7 @@ import {
   currentTaskStatus,
   isTaskActivelyRunning,
   isTaskPausedStat,
+  linkedWriteRefusal,
   taskExecutorLabelKey,
 } from "@/pages/tasks-page.utils";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
@@ -107,7 +108,7 @@ const TaskCard = React.memo(function TaskCard({
       aria-labelledby={headingId}
       className={cn(
         "flex h-full flex-col gap-3 rounded-lg border border-border bg-card p-4 shadow-sm transition-colors hover:bg-accent/40",
-        status === "failed" && "border-destructive/35 bg-destructive/5",
+        status === "failed" && !linkedWriteRefusal(task) && "border-destructive/35 bg-destructive/5",
         status === "warning" && "border-warning/35 bg-warning/5",
         activelyRunning && "border-info/35 bg-info/5",
         checked && "border-primary/45 ring-1 ring-primary/40",

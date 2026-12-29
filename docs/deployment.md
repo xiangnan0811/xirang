@@ -554,7 +554,7 @@ XIRANG_RESTORE_OFFLINE=1 DB_TYPE=sqlite SQLITE_PATH=./data/xirang.db \
   bash scripts/restore-db.sh "${backup_file}" || fail '恢复失败，保持服务停止并检查脚本输出'
 docker compose start || fail '启动失败，请检查 Compose 服务状态和日志'
 ready=0
-for attempt in {1..60}; do
+for attempt in {1..120}; do
   if curl -fsS --max-time 2 http://127.0.0.1:10761/readyz >/dev/null; then
     ready=1
     break
@@ -583,7 +583,11 @@ DB_TYPE=postgres DB_DSN='postgresql://user:pass@host:5432/xirang' \
 
 ## 健康检查与日志
 
-`/healthz` 仅表示后端能处理请求；`/readyz` 用 2 秒超时 Ping 数据库，不验证每个业务表、备份仓库、Worker 或第三方通道。入口脚本最多等待后端就绪约 30 秒再启动 Nginx，后端、定时任务进程或 Nginx 任一退出都会终止容器。容器显示 healthy 不能代替一次真实登录和所需业务路径验证。
+`/healthz` 仅表示后端能处理请求。`/readyz` 用 2 秒超时 Ping 数据库，不验证每个业务表、备份仓库、Worker 或第三方通道。入口脚本从启动后端起给内部就绪探测 75 秒，成功后启动 Nginx。后端、定时任务进程或 Nginx 任一退出都会终止容器。容器显示 healthy 不能代替一次真实登录和所需业务路径验证。
+
+启动慢时查看容器日志中的 `stage` 和耗时。`mounts_and_cron` 在探测前完成，`bundle_ownership`、`bundle_content` 和 `runtime_closure` 属于 `core_spawn` 的累计时间。Core 单独记录配置与数据库连接、迁移、服务构建、备份资产初始化及 HTTP 准备时间。`core_ready` 给出探测结果和次数。`worker_registration_wait` 是备份资产初始化中的初始等待，最多 5 秒，等待结束不表示注册成功。`definitions` 可与 Core 初始化并行，不能直接累加。
+
+在“处理覆盖”查看内置 Worker 是否在线，页面打开时约每 10 秒复查。Worker 退出时 Core 继续提供服务，依赖处理的操作可能受限。确认旧进程退出和会话退役后，当前 Core 最多按 2、5、15 秒退避替换三次。注册成功后自动恢复符合条件的能力。在线状态不代表病毒库有效或已有作业完成。持续受限时查看 `worker stopped` 的退出分类、信号或退出码、退役结果及定义库状态，先核对原作业结果，避免重复发起操作。
 
 Compose 的 Docker `json-file` 按每文件 `10m`、最多 3 个文件轮转容器 stdout/stderr，可用 `docker compose logs` 查看。
 宿主机 `./logs` 挂载到容器 `/logs`。默认 Core 日志 `xirang.log` 由 Core 轮转。`nginx-access.log`、`nginx-error.log`、`nginx-asset-content.log` 需要在宿主机安排轮转和保留期限。监控宿主机磁盘空间时，把这些文件和外部归档都计算在内。

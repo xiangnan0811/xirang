@@ -180,6 +180,15 @@ func TestResolve_TaskDirectLink(t *testing.T) {
 	if err != nil || got == nil || got.ID != p.ID {
 		t.Fatalf("expected p.ID=%d, got err=%v p=%+v", p.ID, err, got)
 	}
+	for _, code := range []string{"XR-ASSET-AUTO-TASK-1", "XR-ASSET-AUTO-TASK-1-END"} {
+		inventory := model.Alert{TaskID: &tid, ErrorCode: code}
+		if got, err := s.ResolvePolicyForAlert(context.Background(), inventory); err != nil || got != nil {
+			t.Fatalf("platform alert unexpectedly routed to task policy: %v %v", got, err)
+		}
+		if got, ref, err := s.ResolvePolicyForPreview(context.Background(), inventory); err != nil || got != nil || ref.Source != "none" {
+			t.Fatalf("platform alert preview: %v %v %v", got, ref, err)
+		}
+	}
 }
 
 func TestResolve_TaskFallsBackToPolicy(t *testing.T) {

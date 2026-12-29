@@ -1,6 +1,13 @@
 #!/bin/sh
 set -eu
 
+# Linux uptime includes suspend time and cannot jump with wall-clock corrections.
+uptime_seconds() {
+  read -r uptime _ < /proc/uptime
+  echo "${uptime%%.*}"
+}
+entry_started=$(uptime_seconds)
+
 NGINX_PID=""
 XIRANG_PID=""
 CRON_PID=""
@@ -108,30 +115,42 @@ init_cron_backup
 start_supercronic
 
 # 以 xirang 用户启动后端
+backend_started=$(uptime_seconds)
+echo "==> stage=mounts_and_cron elapsed_s=$((backend_started - entry_started))"
 start_backend
 
 trap cleanup EXIT
 trap 'exit 143' TERM INT
 
 # 等待后端就绪（后端监听在容器内部端口 3000）；/healthz 仅表示进程存活
-attempts=0
-max_attempts=30
-until curl -fsS http://127.0.0.1:3000/readyz >/dev/null 2>&1; do
-  attempts=$((attempts + 1))
-  if ! is_running "${XIRANG_PID}"; then
-    echo "==> 后端在就绪前提前退出，中止启动" >&2
-    exit 1
-  fi
-  if ! is_running "${CRON_PID}"; then
-    echo "==> supercronic 在就绪前提前退出，中止启动" >&2
-    exit 1
-  fi
-  if [ "$attempts" -ge "$max_attempts" ]; then
-    echo "==> 后端未在 ${max_attempts}s 内就绪，中止启动" >&2
-    exit 1
-  fi
-  sleep 1
-done
+wait_for_core() {
+  attempts=0
+  deadline=$((backend_started + 75))
+  while :; do
+    if ! is_running "${XIRANG_PID}"; then
+      echo "==> 后端在就绪前提前退出，中止启动" >&2
+      return 1
+    fi
+    if ! is_running "${CRON_PID}"; then
+      echo "==> supercronic 在就绪前提前退出，中止启动" >&2
+      return 1
+    fi
+    remaining=$((deadline - $(uptime_seconds)))
+    if [ "$remaining" -le 0 ]; then
+      echo "==> stage=core_ready result=timeout attempts=$attempts budget_s=75" >&2
+      return 1
+    fi
+    probe_timeout=3
+    if [ "$remaining" -lt 3 ]; then probe_timeout=$remaining; fi
+    attempts=$((attempts + 1))
+    if curl -fsS --max-time "$probe_timeout" http://127.0.0.1:3000/readyz >/dev/null 2>&1; then
+      echo "==> stage=core_ready result=ready attempts=$attempts elapsed_s=$(($(uptime_seconds) - backend_started))"
+      return 0
+    fi
+    if [ "$(uptime_seconds)" -lt "$deadline" ]; then sleep 1; fi
+  done
+}
+wait_for_core
 
 echo "==> 后端已就绪，启动 nginx"
 

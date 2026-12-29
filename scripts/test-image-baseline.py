@@ -2,9 +2,11 @@
 """Exercise Git event binding and authenticated image package inheritance."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -15,8 +17,18 @@ baseline = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(baseline)
 
 
+def fixture_environment():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return env
+
+
 class BaselineTests(unittest.TestCase):
     def setUp(self):
+        # Cover both fixture writes and the Git reads made by image_baseline.
+        environment = mock.patch.dict(os.environ, fixture_environment(), clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -392,6 +404,37 @@ class BaselineTests(unittest.TestCase):
         self.change_manifest("worker-runtime", "amd64", mutate)
         head = self.commit()
         self.assertNotIn(name, baseline.baseline_context("push", self.push(head), head, "amd64", "worker")["inherited"])
+
+
+class HookIsolationTests(unittest.TestCase):
+    def test_parent_and_linked_checkout_are_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main, linked = root / "main", root / "linked"
+            env = fixture_environment()
+
+            def git(cwd, *args):
+                return subprocess.check_output(["git", *args], cwd=cwd, env=env).strip()
+
+            git(root, "init", "-q", "-b", "main", str(main))
+            git(main, "config", "user.name", "Parent")
+            git(main, "config", "user.email", "parent@example.invalid")
+            git(main, "commit", "-qm", "initial", "--allow-empty")
+            git(main, "worktree", "add", "-q", "--detach", str(linked))
+            for checkout in (main, linked):
+                with self.subTest(checkout=checkout.name):
+                    gitdir = Path(os.fsdecode(git(checkout, "rev-parse", "--absolute-git-dir")))
+                    (checkout / "pending").write_text("staged")
+                    git(checkout, "add", "pending")
+                    index = gitdir / "index"
+                    config = main / ".git/config"
+                    before = config.read_bytes(), index.read_bytes(), git(checkout, "rev-parse", "HEAD")
+                    hook = dict(env, GIT_DIR=str(gitdir), GIT_COMMON_DIR=str(main / ".git"),
+                                GIT_INDEX_FILE=str(index), GIT_WORK_TREE=str(checkout))
+                    subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()),
+                                    "BaselineTests.test_push_inherits_both_native_platforms_and_images"],
+                                   cwd=checkout, env=hook, check=True, stdout=subprocess.DEVNULL)
+                    self.assertEqual(before, (config.read_bytes(), index.read_bytes(), git(checkout, "rev-parse", "HEAD")))
 
 
 if __name__ == "__main__":

@@ -198,6 +198,7 @@ export function mapProcessingAdminControl(value: unknown): BackupProcessingAdmin
     configured: booleanValue(raw.configured),
     localEnabled: booleanValue(raw.local_enabled),
     remoteEnabled: booleanValue(raw.remote_enabled),
+    activeWorkers: boundedInteger(workers.active),
     backfillPolicy: mapProcessingBackfillPolicy(raw.backfill_policy),
   };
 }

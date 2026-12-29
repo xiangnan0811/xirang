@@ -497,6 +497,10 @@ All-in-One 的 Nginx 固定监听 `10761`，后端默认监听 `:3000`，生产 
 
 该 profile 的 socket、身份、卷挂载和网络隔离不能通过环境变量合并或放宽；部署要求统一见[部署指南](deployment.md)及[处理与导出合同](spec/domains/backup-processing-export.md)。
 
+All-in-One 的启动等待和内置 Worker 替换策略固定，无需新增环境变量。[入口脚本](../deploy/allinone/entrypoint.sh)从启动后端起最多等待 75 秒，每次探测 `/readyz` 最多用 3 秒且不超过剩余时间。探测成功后才启动 Nginx。后端或定时任务进程提前退出、等待超时都会中止启动。详见[部署运行合同](spec/backend/deployment-runtime.md)。
+
+内置 Worker 退出后，只有确认旧会话已退役或从未注册、旧进程已回收且进程组和专属身份下的工具均无残留，当前 Core 才会依次等待 2、5、15 秒，最多替换三次。新实例须重新握手并验证能力。无法确认安全替换时，Core 继续服务，依赖处理的操作可能受限。详见[处理与导出合同](spec/domains/backup-processing-export.md)。
+
 ---
 
 ## 版本检查与系统备份

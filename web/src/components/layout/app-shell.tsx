@@ -224,7 +224,7 @@ function AppShellInner() {
             ) : null}
           </div>
 
-          <div className="flex min-w-0 flex-1 items-center justify-between px-4 lg:px-6">
+          <div className="flex min-w-0 flex-1 items-center justify-end pr-2 md:justify-between md:px-4 lg:px-6">
             {/* 搜索按钮（md+ 可见），点击打开命令面板；名称取可见占位与快捷键提示 */}
             <div className="hidden min-w-0 md:flex items-center gap-3">
               <button

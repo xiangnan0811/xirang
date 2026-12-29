@@ -505,8 +505,9 @@ describe("PolicyEditorDialog database scope", () => {
     expect(onSave.mock.calls[0][0].sourcePath).toBe("/data/app");
   });
 
-  it("does not let a database-only policy in use add files or drop its database", () => {
+  it("does not let a database-only policy in use add files or drop its database", async () => {
     renderEditor({ ...databasePolicy, backupScope: "database_only", sourcePath: "" });
+    await screen.findByRole("option", { name: "MySQL" });
 
     expect(screen.getByRole("radio", { name: databaseOnly })).toBeChecked();
     expect(screen.getByRole("radio", { name: databaseAndFiles })).toBeDisabled();

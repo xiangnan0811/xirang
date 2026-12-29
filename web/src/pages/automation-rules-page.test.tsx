@@ -74,7 +74,7 @@ describe("automation rule states", () => {
     mocks.list.mockReturnValueOnce(pending.promise);
     render(surface());
     rememberAuthIdentity("different-token", "admin");
-    bumpAuthSessionGeneration();
+    act(() => { bumpAuthSessionGeneration(); });
     await act(async () => { pending.resolve([rule]); });
     expect(screen.queryByText("Policy guard")).not.toBeInTheDocument();
     expect(screen.queryByText("No automation rules")).not.toBeInTheDocument();
@@ -239,7 +239,7 @@ describe("automation rule states", () => {
     await screen.findByText("Policy guard");
     await user.click(screen.getByRole("button", { name: "Delete" }));
     rememberAuthIdentity("different-token", "admin");
-    bumpAuthSessionGeneration();
+    act(() => { bumpAuthSessionGeneration(); });
     await act(async () => { pending.resolve(true); });
     expect(mocks.delete).not.toHaveBeenCalled();
     expect(mocks.success).not.toHaveBeenCalled();

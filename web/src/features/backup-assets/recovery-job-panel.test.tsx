@@ -177,7 +177,13 @@ describe("RecoveryJobPanel", () => {
       outcome: "needs_attention", failureCategory: "guided_delivery_failed",
       guidedReadiness: { status: "ready", checkedAt: Date.parse("2026-08-16T12:50:50Z") },
     } as const;
-    const { rerender } = render(panel(timedOut));
+    const { rerender } = render(panel({ ...timedOut, workspaceCleanup: {
+      status: "retry", reason: "identity_changed", retryAt: "2026-08-16T16:00:00Z",
+    } }));
+    expect(screen.getByText(i18n.t("backupAssets.recovery.job.workspace.identity_changed"))).toBeInTheDocument();
+    rerender(panel({ ...timedOut, workspaceCleanup: { status: "cleaned" } }));
+    expect(screen.getByText(i18n.t("backupAssets.recovery.job.workspace.cleaned"))).toBeInTheDocument();
+    expect(screen.queryByText(/Automatic recheck|自动复查/)).not.toBeInTheDocument();
     expect(screen.getByTestId("recovery-job-outcome")).toHaveTextContent(i18n.t("backupAssets.recovery.job.outcome.succeeded"));
     expect(screen.queryByText(/Restore delivery needs attention|恢复交付需要处理/)).not.toBeInTheDocument();
 

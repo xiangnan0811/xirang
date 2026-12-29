@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { apiClient } from "@/lib/api/client";
+import { getSeverityMeta } from "@/lib/status";
 import type { AlertRecord, AlertStatus } from "@/types/domain";
 import type { NodeDetailTabProps } from "./types";
 
 type Filter = AlertStatus; // "open" | "acked" | "resolved"
 
-export default function AlertsTab({ nodeId, token }: NodeDetailTabProps) {
+export default function AlertsTab({ nodeId, token, demoAlerts }: NodeDetailTabProps & { demoAlerts?: AlertRecord[] }) {
   const { t } = useTranslation();
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
   // First paint must show loading (not empty) when a fetch is expected.
@@ -49,7 +50,7 @@ export default function AlertsTab({ nodeId, token }: NodeDetailTabProps) {
     return () => controller.abort();
   }, [fetchAlerts, token, nodeId]);
 
-  const filtered = alerts.filter((a) => a.nodeId === nodeId && a.status === filter);
+  const filtered = (demoAlerts ?? alerts).filter((a) => a.nodeId === nodeId && a.status === filter);
 
   return (
     <div className="flex flex-col gap-4" data-testid="alerts-tab">
@@ -93,12 +94,12 @@ export default function AlertsTab({ nodeId, token }: NodeDetailTabProps) {
             >
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{a.severity}</span>
+                  <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{getSeverityMeta(a.severity).label}</span>
                   <span className="text-xs text-muted-foreground">
                     {a.triggeredAt ? new Date(a.triggeredAt).toLocaleString() : "-"}
                   </span>
                 </div>
-                <p className="mt-1 text-sm truncate">
+                <p className="mt-1 text-sm [overflow-wrap:anywhere]">
                   {a.message || a.errorCode || t("nodes.nodeDetail.alertsUnnamed")}
                 </p>
               </div>

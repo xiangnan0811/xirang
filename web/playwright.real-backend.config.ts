@@ -108,7 +108,7 @@ export default defineConfig({
   reporter: process.env[evidenceFileVariable] ? "./e2e/run-evidence-reporter.ts" : process.env.CI ? "github" : "list",
   use: {
     baseURL: frontendURL,
-    trace: "on-first-retry",
+    trace: process.env[evidenceFileVariable] ? "off" : "on-first-retry",
   },
   webServer: [
     {

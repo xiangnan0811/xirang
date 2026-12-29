@@ -67,11 +67,20 @@ func configureGinMode() {
 // @name Authorization
 // @description JWT Bearer token (格式: Bearer <token>)
 func main() {
+	started := time.Now()
 	configureGinMode()
 	bundled := newBundledWorkerStartup(os.Args[1:])
 	defer bundled.close()
 	logger.Init(os.Getenv("LOG_LEVEL"))
 	log := logger.Module("main")
+	last := started
+	stage := func(name string) {
+		now := time.Now()
+		log.Info().Str("stage", name).Int64("elapsed_ms", now.Sub(last).Milliseconds()).
+			Int64("total_ms", now.Sub(started).Milliseconds()).Msg("Core 启动阶段完成")
+		last = now
+	}
+	stage("channel_and_logger")
 	log.Info().
 		Str("version", version.Version).
 		Str("commit", version.GitCommit).
@@ -94,9 +103,11 @@ func main() {
 		log.Fatal().Err(err).Msg("连接数据库失败")
 	}
 
+	stage("config_and_database")
 	if err := bootstrap.AutoMigrate(db, cfg.DBType); err != nil {
 		log.Fatal().Err(err).Msg("执行数据库迁移失败")
 	}
+	stage("migrations")
 	if err := backuphealth.RegisterBackupCompletionCollector(db); err != nil {
 		log.Fatal().Err(err).Msg("注册备份完成指标失败")
 	}
@@ -261,9 +272,11 @@ func main() {
 	if err := assetRuntime.SetInterruptedRunReadiness(taskManager); err != nil {
 		log.Fatal().Err(err).Msg("配置备份资产中断就绪检查失败")
 	}
+	stage("services")
 	if err := assetRuntime.StartupPass(context.Background()); err != nil {
 		log.Fatal().Err(err).Msg("备份资产启动对账失败")
 	}
+	stage("asset_runtime")
 	var workerServers *workerHTTPServerSet
 	var updaterServer *updaterHTTPServer
 	if !bundled.enabled {
@@ -372,6 +385,7 @@ func main() {
 	}
 
 	go func() {
+		stage("http_setup")
 		log.Info().Str("addr", cfg.ListenAddr).Msg("后端服务启动")
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal().Err(err).Msg("服务异常退出")

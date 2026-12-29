@@ -54,7 +54,7 @@ npm run dev
 | 后端测试 | `make backend-test` |
 | 更新 OpenAPI/Swagger 生成物 | `make swag-init` |
 | 前端完整检查 | `(cd web && npm run check)` |
-| 前端逐项检查 | 在 `web/` 执行 `npm run check:dependency-patches`、`npm run check:i18n`、`npm run typecheck`、`npm run lint`、`npm run test`、`npm run build` |
+| 前端逐项检查 | 在 `web/` 执行 `npm run check:dependency-patches`、`npm run check:i18n`、`npm run typecheck`、`npm run lint`、`npm run test`、`npm run check:timezones`、`npm run build` |
 | 项目 lint、测试和构建 | `make check` |
 | 仅 lint、覆盖率 | `make lint`、`make coverage` |
 | 本地单架构构建 | `make docker-build` |
@@ -69,10 +69,13 @@ npm run dev
 相关测试检查可并行运行，正常 pre-push 门禁仍然适用。
 
 前端 `npm run check` 依次执行本地依赖补丁完整性校验、中英文语言资源 key 对齐检查、
-typecheck、lint、测试与构建。正常 pre-push 通过 `scripts/local-ci-parity.sh` 调用该入口，
+typecheck、lint、测试、三时区回归与构建。正常 pre-push 通过 `scripts/local-ci-parity.sh` 调用该入口，
 前端 CI 也调用同一入口；pre-push 还执行后端 lint、测试、构建、漏洞检查、前端完整
 moderate 依赖审计、bundle budget 和文档/迁移检查。CI 另有 PostgreSQL parity、选定 race、
 浏览器验收、覆盖率和 Docker 运行时检查。
+推送门禁从各自的工作目录解析 Git 仓库。临时仓库自测须隔离父仓库的 Git 环境和身份，
+包括 linked worktree 的共享配置与索引。`make backend-test` 和推送门禁只在 Go 测试子进程
+使用 `022` 权限掩码，调用者和私有取证目录保留原有权限保护。
 本地通过不能替代 CI 或真实环境验收。测试证据的选择见
 [测试约定](docs/spec/guides/testing.md)。
 

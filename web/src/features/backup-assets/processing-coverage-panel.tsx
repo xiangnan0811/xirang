@@ -88,6 +88,7 @@ function ProcessingCoverageSession({
   const [draft, setDraft] = useState<BackupProcessingBackfillPolicy | null>(null);
   const [pending, setPending] = useState<"policy" | "scan" | "activation" | null>(null);
   const [mutationError, setMutationError] = useState(false);
+  const [workerUnknown, setWorkerUnknown] = useState(false);
   const generationRef = useRef(0);
   const scopeRef = useRef<PanelScope | null>(null);
   const loadApiRef = useRef(loadApi);
@@ -108,6 +109,29 @@ function ProcessingCoverageSession({
     const controller = new AbortController();
     const scope: PanelScope = { generation, token, controller, client: null };
     scopeRef.current = scope;
+    let timer: number | undefined;
+    const refreshWorker = async () => {
+      if (!scope.client || !isCurrentScope(scope)) return;
+      try {
+        const [next, status] = await Promise.all([
+          scope.client.getAdminControl(token, controller.signal),
+          scope.client.getUpdaterStatus(token, controller.signal),
+        ]);
+        if (!isCurrentScope(scope)) return;
+        setWorkerUnknown(false);
+        setResource((current) => current.status !== "ready" ? current : {
+          status: "ready",
+          data: {
+            ...current.data,
+            control: { ...current.data.control, activeWorkers: next.activeWorkers },
+            updater: { ...current.data.updater, bundledDefinitions: status.bundledDefinitions },
+          },
+        });
+      } catch {
+        if (isCurrentScope(scope)) setWorkerUnknown(true);
+      }
+      if (isCurrentScope(scope)) timer = window.setTimeout(refreshWorker, 10_000);
+    };
     void (async () => {
       try {
         const client = await loadApiRef.current();
@@ -122,11 +146,15 @@ function ProcessingCoverageSession({
         if (!isCurrentScope(scope)) return;
         setDraft(control.backfillPolicy);
         setResource({ status: "ready", data: { control, coverage, updater, candidates } });
+        if (control.configured && !control.localEnabled && !control.remoteEnabled) {
+          timer = window.setTimeout(refreshWorker, 10_000);
+        }
       } catch {
         if (isCurrentScope(scope)) setResource({ status: "error", data: null });
       }
     })();
     return () => {
+      clearTimeout(timer);
       controller.abort();
       if (scopeRef.current === scope) scopeRef.current = null;
     };
@@ -141,6 +169,9 @@ function ProcessingCoverageSession({
   }
 
   const { control, coverage, updater, candidates } = resource.data;
+  const bundled = control.configured && !control.localEnabled && !control.remoteEnabled;
+  const workerLabel = !control.configured ? "coreOnly" : !bundled ? "configured"
+    : workerUnknown ? "workerUnknown" : control.activeWorkers > 0 ? "workerReady" : "workerUnavailable";
 
   const runMutation = async (
     kind: NonNullable<typeof pending>,
@@ -164,11 +195,17 @@ function ProcessingCoverageSession({
     }
   };
 
+  const updateReady = (merge: (current: PanelData) => PanelData) => {
+    setResource((current) => current.status === "ready"
+      ? { status: "ready", data: merge(current.data) }
+      : current);
+  };
+
   const scan = () => runMutation("scan", async (client, activeSignal, activeScope) => {
     await client.scanOfflineCandidates(token, activeSignal);
     const next = await client.listOfflineCandidates(token, activeSignal);
     if (!isCurrentScope(activeScope)) return;
-    setResource({ status: "ready", data: { ...resource.data, candidates: next } });
+    updateReady((current) => ({ ...current, candidates: next }));
   });
 
   const activate = (candidate: BackupProcessingUpdaterCandidate) => runMutation(
@@ -185,10 +222,13 @@ function ProcessingCoverageSession({
         client.listOfflineCandidates(token, activeSignal),
       ]);
       if (!isCurrentScope(activeScope)) return;
-      setResource({
-        status: "ready",
-        data: { ...resource.data, updater: nextUpdater, candidates: nextCandidates },
-      });
+      updateReady((current) => ({
+        ...current,
+        updater: bundled
+          ? { ...nextUpdater, bundledDefinitions: current.updater.bundledDefinitions }
+          : nextUpdater,
+        candidates: nextCandidates,
+      }));
     }
   );
 
@@ -197,14 +237,12 @@ function ProcessingCoverageSession({
     void runMutation("policy", async (client, activeSignal, activeScope) => {
       const next = await client.updateBackfillPolicy(token, draft, activeSignal);
       if (!isCurrentScope(activeScope)) return;
-      setDraft(next);
-      setResource({
-        status: "ready",
-        data: {
-          ...resource.data,
-          control: { ...control, backfillPolicy: next },
-        },
-      });
+      // Numeric fields remain editable while the submitted revision is in flight.
+      setDraft((current) => current && current !== draft ? { ...current, revision: next.revision } : next);
+      updateReady((current) => ({
+        ...current,
+        control: { ...current.control, backfillPolicy: next },
+      }));
     });
   };
 
@@ -222,11 +260,11 @@ function ProcessingCoverageSession({
             })}
           </p>
         </div>
-        <Badge tone={control.configured ? "success" : "warning"}>
-          {t(control.configured
-            ? "backupAssets.adminProcessing.configured"
-            : "backupAssets.adminProcessing.coreOnly")}
-        </Badge>
+        <div role="status">
+          <Badge tone={control.configured && (!bundled || (!workerUnknown && control.activeWorkers > 0)) ? "success" : "warning"}>
+            {t(`backupAssets.adminProcessing.${workerLabel}`)}
+          </Badge>
+        </div>
       </header>
 
       <div className="grid grid-cols-2 gap-px bg-border sm:grid-cols-4">

@@ -195,6 +195,10 @@ func (s *Service) ResolvePolicyForPreview(ctx context.Context, alert model.Alert
 
 func (s *Service) resolvePolicyReference(ctx context.Context, alert model.Alert, strict bool) (policyReference, error) {
 	none := policyReference{Source: "none"}
+	// The task link on a platform inventory alert is for navigation only.
+	if alert.NodeID == 0 && strings.HasPrefix(alert.ErrorCode, model.AssetAutomationPrefix) {
+		return none, nil
+	}
 	if alert.TaskID != nil && *alert.TaskID > 0 {
 		var task model.Task
 		err := s.db.WithContext(ctx).Select("id, escalation_policy_id, policy_id").First(&task, *alert.TaskID).Error

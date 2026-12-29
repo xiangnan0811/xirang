@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # 真实 Git fixture 对比 CI 提醒与 hook 阻断，确保二者调用同一规则。
 set -euo pipefail
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GITHUB_BASE_REF \
+# The fixture owns its Git repository, object store, index and identity.
+for key in "${!GIT_@}"; do unset "$key"; done
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+unset GITHUB_BASE_REF \
   MIGRATION_FRESHNESS_ROOT MIGRATION_FRESHNESS_README MIGRATION_LINT_ROOT
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 WORK="$(mktemp -d)"

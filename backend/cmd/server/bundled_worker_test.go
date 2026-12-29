@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,54 @@ import (
 	"xirang/backend/internal/backupasset/processing/capabilities"
 	"xirang/backend/internal/model"
 )
+
+func TestBundledSlotRetirementBarrier(t *testing.T) {
+	for _, failed := range []bool{true, false} {
+		core, supervisor := net.Pipe()
+		startup := &bundledWorkerStartup{lifecycle: core}
+		files := make([]*os.File, 2)
+		for i := range files {
+			file, err := os.Open(os.DevNull)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files[i] = file
+		}
+		done := make(chan int, 1)
+		go func() {
+			calls := 0
+			startup.serveSlots(context.Background(), files, func(file *os.File, index int) error {
+				_ = file.Close()
+				calls++
+				startup.connectionClosed()
+				if failed {
+					return errors.New("retirement not confirmed")
+				}
+				return nil
+			})
+			done <- calls
+		}()
+		_ = supervisor.SetDeadline(time.Now().Add(time.Second))
+		want := 2
+		if failed {
+			want = 1
+		}
+		for i := range want {
+			var index [1]byte
+			if _, err := io.ReadFull(supervisor, index[:]); err != nil || int(index[0]) != i {
+				t.Fatalf("bad slot %v: %v", index, err)
+			}
+			if _, err := supervisor.Write(index[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rest, err := io.ReadAll(supervisor)
+		_ = supervisor.Close()
+		if err != nil || (failed && len(rest) != 0) || (!failed && string(rest) != "\x02") || <-done != want {
+			t.Fatalf("unexpected retirement acknowledgement %v: %v", rest, err)
+		}
+	}
+}
 
 // With no inherited socket, Core can already have an unrelated file at fd 3
 // (for example its log). A failed Worker startup must not close that file.

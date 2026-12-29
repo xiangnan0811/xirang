@@ -1133,6 +1133,11 @@ func (service *ProtocolService) handshake(ctx context.Context, identity WorkerTr
 		return nil
 	})
 	if err != nil {
+		// A commit error may hide a registered identity. Retain its fence for
+		// bundled retirement only, never authorize work from this result.
+		if requireIdle {
+			return response, err
+		}
 		return HandshakeResult{}, err
 	}
 	return response, nil

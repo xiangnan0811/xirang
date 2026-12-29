@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { CredentialAccessGrantsPage } from "./credential-access-grants-page";
@@ -243,6 +243,7 @@ describe("CredentialAccessGrantsPage", () => {
   });
 
   afterEach(async () => {
+    cleanup();
     vi.useRealTimers();
     setHidden(false);
     if (isAuthTransitionActive()) clearAuthTransitionBarrier();
@@ -436,9 +437,9 @@ describe("CredentialAccessGrantsPage", () => {
         expect(within(mobileCard(username)).queryByText("已过期")).not.toBeInTheDocument();
       }
       expect(screen.queryAllByText("future_state")).toHaveLength(0);
-      expect(screen.queryAllByText("success")).toHaveLength(0);
-      expect(within(desktopRow("user-4")).getByText("destructive")).toBeInTheDocument();
-      expect(within(desktopRow("user-6")).getByText("destructive")).toBeInTheDocument();
+      expect(document.querySelector('[data-tone="success"]')).toBeNull();
+      expect(within(desktopRow("user-4")).getByText("已拒绝")).toHaveAttribute("data-tone", "destructive");
+      expect(within(desktopRow("user-6")).getByText("已撤销")).toHaveAttribute("data-tone", "destructive");
     });
 
     it("到期提示来自严格解析的原始时间：小数秒、等价时区、等于现在、过去与非法时间", async () => {
@@ -505,7 +506,7 @@ describe("CredentialAccessGrantsPage", () => {
       for (const username of ["user-32", "user-33"]) {
         expect(within(desktopRow(username)).queryByText("已激活（记录）")).not.toBeInTheDocument();
       }
-      expect(screen.queryAllByText("success")).toHaveLength(0);
+      expect(document.querySelector('[data-tone="success"]')).toBeNull();
 
       const cases: Array<[string, string, string, string]> = [
         ["user-31", "已激活（记录）", "记录状态为已激活。到期时间及实际操作的服务器校验共同决定是否可用。", "已到期"],

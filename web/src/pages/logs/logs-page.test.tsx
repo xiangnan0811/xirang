@@ -645,6 +645,7 @@ describe("LogsPage", () => {
     tasksRef.current.tasksLoading = false;
     tasksRef.current.tasksLoaded = true;
     view.rerenderLogs();
+    await waitFor(() => expect(fetchTaskLogs).toHaveBeenCalledWith(1001, { limit: 200 }));
 
     expect(within(screen.getByRole("combobox", { name: "日志任务筛选" })).getByRole("option", {
       name: i18n.t("logs.unavailableTask", { id: "1001" }),
@@ -676,7 +677,7 @@ describe("LogsPage", () => {
     expect(fetchTaskLogs.mock.calls.every(([taskId]) => taskId === 1001)).toBe(true);
   });
 
-  it("显式 node 和 q 继续过滤，旧存储不能把它放宽", () => {
+  it("显式 node 和 q 继续过滤，旧存储不能把它放宽", async () => {
     seedStaleLogFilters();
     liveLogsRef.current.logs = [
       makeLog({ logId: 1, message: "shown-by-url", nodeName: "node-1" }),
@@ -685,7 +686,7 @@ describe("LogsPage", () => {
 
     renderLogs("/app/logs?task=1001&node=node-1&q=shown-by-url");
 
-    expect(screen.getByText("shown-by-url")).toBeInTheDocument();
+    expect(await screen.findByText("shown-by-url")).toBeInTheDocument();
     expect(screen.queryByText("hidden-by-query")).not.toBeInTheDocument();
     expect(currentSearch().get("node")).toBe("node-1");
     expect(currentSearch().get("q")).toBe("shown-by-url");
@@ -1091,7 +1092,7 @@ describe("LogsPage", () => {
       authRef.current = change === "role"
         ? { token: "test-token", role: "viewer" }
         : { token: "new-token", role: "admin" };
-      bumpAuthSessionGeneration();
+      act(() => { bumpAuthSessionGeneration(); });
       view.rerenderLogs();
     }
     await screen.findByText("current-scope-row");
@@ -1134,7 +1135,7 @@ describe("LogsPage", () => {
     });
 
     authRef.current = { token: "test-token", role: "viewer" };
-    bumpAuthSessionGeneration();
+    act(() => { bumpAuthSessionGeneration(); });
     view.rerenderLogs();
     await waitFor(() => {
       expect(calls).toBe(2);
@@ -1160,7 +1161,7 @@ describe("LogsPage", () => {
       expect(fetchTaskLogs).toHaveBeenCalledTimes(1);
     });
 
-    bumpAuthSessionGeneration();
+    act(() => { bumpAuthSessionGeneration(); });
     await act(async () => {
       pending.resolve([makeLog({ logId: 3, message: "stale-generation-log" })]);
     });

@@ -314,10 +314,19 @@ func TestBackupHealth_ClassifiedSuccessWithoutFactDoesNotCountAsBackup(t *testin
 }
 
 func TestBackupHealth_TrendSeparatesFactAndUnprovenSameDayRuns(t *testing.T) {
-	db := openBackupHealthTestDB(t)
+	checkSameDayRuns(t, openBackupHealthTestDB(t))
+}
+
+func TestBackupHealth_TrendSeparatesFactAndUnprovenSameDayRunsPostgres(t *testing.T) {
+	checkSameDayRuns(t, openBackupHealthPostgresTestDB(t))
+}
+
+func checkSameDayRuns(t *testing.T, db *gorm.DB) {
+	t.Helper()
 	migrateBackupHealthTables(t, db)
 
-	now := time.Now().UTC().Truncate(time.Second)
+	// The same stored instant belongs to different calendar days in UTC and UTC+8.
+	now := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
 	node := model.Node{
 		Name: "mixed-trend-node", Host: "10.0.0.11", Port: 22, Username: "root",
 		AuthType: "password", Status: "online", BackupDir: "mixed-trend-node",
@@ -348,74 +357,21 @@ func TestBackupHealth_TrendSeparatesFactAndUnprovenSameDayRuns(t *testing.T) {
 		t.Fatalf("create unproven run: %v", err)
 	}
 
-	resp, result := callBackupHealth(t, db)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d body=%s", resp.Code, resp.Body.String())
-	}
-	var todayTotal, todaySuccess int
-	today := now.Format("2006-01-02")
-	for _, point := range result.Data.Trend {
-		if point.Date == today {
-			todayTotal = point.Total
-			todaySuccess = point.Success
-			break
+	for _, tc := range []struct {
+		location *time.Location
+		date     string
+	}{
+		{time.UTC, "2026-12-31"},
+		{time.FixedZone("UTC+8", 8*60*60), "2027-01-01"},
+	} {
+		resp, result := callBackupHealthAt(t, db, "admin", 1, func() time.Time { return now.In(tc.location) })
+		if resp.Code != http.StatusOK || len(result.Data.Trend) != 7 {
+			t.Fatalf("%s: status=%d trend=%+v", tc.location, resp.Code, result.Data.Trend)
 		}
-	}
-	if todayTotal != 2 || todaySuccess != 1 {
-		t.Fatalf("same-day fact and unproven attempts must remain separate: total=%d success=%d trend=%+v", todayTotal, todaySuccess, result.Data.Trend)
-	}
-}
-
-func TestBackupHealth_TrendSeparatesFactAndUnprovenSameDayRunsPostgres(t *testing.T) {
-	db := openBackupHealthPostgresTestDB(t)
-	migrateBackupHealthTables(t, db)
-
-	now := time.Now().UTC().Truncate(time.Second)
-	node := model.Node{
-		Name: "mixed-trend-postgres-node", Host: "10.0.0.12", Port: 22, Username: "root",
-		AuthType: "password", Status: "online", BackupDir: "mixed-trend-postgres-node",
-	}
-	if err := db.Create(&node).Error; err != nil {
-		t.Fatalf("create PostgreSQL node: %v", err)
-	}
-	task := model.Task{Name: "mixed-trend-postgres-task", NodeID: node.ID, ExecutorType: "rsync", Status: "success"}
-	if err := db.Create(&task).Error; err != nil {
-		t.Fatalf("create PostgreSQL task: %v", err)
-	}
-	finished := now
-	factRun := model.TaskRun{
-		TaskID: task.ID, NodeIDSnapshot: node.ID, ExecutorTypeSnapshot: "rsync",
-		TriggerType: "manual", Status: "success", StartedAt: &now, FinishedAt: &finished,
-		CreatedAt: now, UpdatedAt: now,
-	}
-	if err := db.Create(&factRun).Error; err != nil {
-		t.Fatalf("create PostgreSQL fact-backed run: %v", err)
-	}
-	addBackupHealthRunFact(t, db, factRun)
-	unprovenRun := model.TaskRun{
-		TaskID: task.ID, NodeIDSnapshot: node.ID, ExecutorTypeSnapshot: "rsync",
-		TriggerType: "manual", Status: "success", StartedAt: &now, FinishedAt: &finished,
-		CreatedAt: now, UpdatedAt: now,
-	}
-	if err := db.Create(&unprovenRun).Error; err != nil {
-		t.Fatalf("create PostgreSQL unproven run: %v", err)
-	}
-
-	resp, result := callBackupHealth(t, db)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("expected PostgreSQL 200, got %d body=%s", resp.Code, resp.Body.String())
-	}
-	var todayTotal, todaySuccess int
-	today := now.In(time.Local).Format("2006-01-02")
-	for _, point := range result.Data.Trend {
-		if point.Date == today {
-			todayTotal = point.Total
-			todaySuccess = point.Success
-			break
+		today := result.Data.Trend[6]
+		if today.Date != tc.date || today.Total != 2 || today.Success != 1 {
+			t.Fatalf("%s: expected separate fact and unproven attempts on %s, got %+v", tc.location, tc.date, today)
 		}
-	}
-	if todayTotal != 2 || todaySuccess != 1 {
-		t.Fatalf("PostgreSQL same-day fact and unproven attempts must remain separate: total=%d success=%d trend=%+v", todayTotal, todaySuccess, result.Data.Trend)
 	}
 }
 
@@ -1311,6 +1267,8 @@ func TestBackupHealth_TrendLocalCalendarBoundaries(t *testing.T) {
 			name string
 			day  time.Time
 		}{
+			{"utc", time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)},
+			{"utc-plus-eight", time.Date(2026, 12, 31, 0, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))},
 			{"spring-forward", time.Date(2025, 3, 9, 0, 0, 0, 0, loc)},
 			{"fall-back", time.Date(2025, 11, 2, 0, 0, 0, 0, loc)},
 		} {

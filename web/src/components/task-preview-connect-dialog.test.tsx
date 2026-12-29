@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { setLanguage } from "@/i18n";
@@ -96,6 +96,7 @@ describe("TaskPreviewConnectDialog", () => {
   });
 
   afterEach(() => {
+    cleanup();
     vi.useRealTimers();
   });
 
@@ -166,7 +167,7 @@ describe("TaskPreviewConnectDialog", () => {
     );
 
     expect(screen.getAllByRole("button", { name: accessibleName })).toHaveLength(2);
-    await setLanguage("zh");
+    await act(async () => { await setLanguage("zh"); });
   });
 
   it("fails closed for a blocked Connect result or a missing mutable point", async () => {
@@ -259,9 +260,9 @@ describe("TaskPreviewConnectDialog", () => {
       </MemoryRouter>,
     );
     fireEvent.click(screen.getByRole("button", { name: "开始扫描" }));
-    await vi.advanceTimersByTimeAsync(0);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(118_000);
+    await act(async () => { await vi.advanceTimersByTimeAsync(118_000); });
 
     expect(screen.getByText("扫描可能需要一些时间，可关闭并在稍后从任务重新打开。")).toBeInTheDocument();
     expect(screen.queryByText("扫描文件目录失败，请稍后重试。")).not.toBeInTheDocument();
@@ -284,13 +285,13 @@ describe("TaskPreviewConnectDialog", () => {
       </MemoryRouter>,
     );
     fireEvent.click(screen.getByRole("button", { name: "开始扫描" }));
-    await vi.advanceTimersByTimeAsync(0);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(apiClientMock.getRecoveryPointCatalogStatus).toHaveBeenCalledTimes(1);
     expect(screen.getByText("已连接存储，目录扫描正在排队或进行中，可能需要一些时间。可关闭并稍后从任务重新打开。")).toBeInTheDocument();
 
-    await vi.advanceTimersByTimeAsync(119_999);
+    await act(async () => { await vi.advanceTimersByTimeAsync(119_999); });
     expect(screen.getByText("已连接存储，目录扫描正在排队或进行中，可能需要一些时间。可关闭并稍后从任务重新打开。")).toBeInTheDocument();
-    await vi.advanceTimersByTimeAsync(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
 
     expect(catalogSignal?.aborted).toBe(true);
     expect(screen.getByText("扫描可能需要一些时间，可关闭并在稍后从任务重新打开。")).toBeInTheDocument();
@@ -316,7 +317,7 @@ describe("TaskPreviewConnectDialog", () => {
         </MemoryRouter>,
       );
       fireEvent.click(screen.getByRole("button", { name: "开始扫描" }));
-      await vi.advanceTimersByTimeAsync(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       expect(catalogSignal?.aborted).toBe(false);
       expect(vi.getTimerCount()).toBe(1);
 
@@ -329,12 +330,12 @@ describe("TaskPreviewConnectDialog", () => {
           <TaskPreviewConnectDialog open onOpenChange={vi.fn()} task={nextTask} token={nextToken} />
         </MemoryRouter>,
       );
-      await vi.advanceTimersByTimeAsync(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       expect(catalogSignal?.aborted).toBe(true);
       expect(vi.getTimerCount()).toBe(0);
 
       resolveCatalog(catalogStatus());
-      await vi.advanceTimersByTimeAsync(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       expect(screen.queryByText("文件列表已准备就绪")).not.toBeInTheDocument();
       expect(screen.getByText("点击「开始扫描」后将生成可浏览的文件列表。")).toBeInTheDocument();
     },

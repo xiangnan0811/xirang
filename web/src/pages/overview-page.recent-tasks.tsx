@@ -170,13 +170,13 @@ export function OverviewRecentTasks({
               <thead className="border-b border-border bg-secondary/40 text-mini uppercase tracking-wide text-muted-foreground">
                 <tr>
                   <th scope="col" className={`${firstPad} py-2 font-medium whitespace-nowrap`}>
-                    {t("overview.tableNodeName")}
+                    {t("overview.tableSyncStatus")}
                   </th>
                   <th scope="col" className={`${middlePad} py-2 font-medium whitespace-nowrap`}>
                     {t("overview.tableTaskName")}
                   </th>
                   <th scope="col" className={`${middlePad} py-2 font-medium whitespace-nowrap`}>
-                    {t("overview.tableSyncStatus")}
+                    {t("overview.tableNodeName")}
                   </th>
                   <th scope="col" className={`${middlePad} py-2 font-medium whitespace-nowrap`}>
                     {t("overview.tableDuration")}
@@ -210,11 +210,11 @@ export function OverviewRecentTasks({
 
                   return (
                     <tr key={task.id} className="hover:bg-muted/30 transition-colors">
-                      <td
-                        className={`${firstPad} ${compact ? "xl:max-w-[116px]" : ""} py-2.5 font-medium text-foreground whitespace-nowrap`}
-                        title={task.nodeName}
-                      >
-                        <span className={compact ? "xl:block xl:truncate" : undefined}>{task.nodeName}</span>
+                      <td className={`${firstPad} py-2.5 whitespace-nowrap`}>
+                        <span className={`inline-flex items-center gap-1.5 whitespace-nowrap ${visual.iconClass}`}>
+                          <StatusIcon className="size-3.5 shrink-0" aria-hidden />
+                          <span className={visual.textClass}>{statusLabel}</span>
+                        </span>
                       </td>
                       <td className={`${middlePad} py-2.5 max-w-[240px] ${compact ? "xl:max-w-[164px]" : ""}`}>
                         <Link
@@ -225,11 +225,11 @@ export function OverviewRecentTasks({
                           <span className="truncate">{taskTitle}</span>
                         </Link>
                       </td>
-                      <td className={`${middlePad} py-2.5 whitespace-nowrap`}>
-                        <span className={`inline-flex items-center gap-1.5 whitespace-nowrap ${visual.iconClass}`}>
-                          <StatusIcon className="size-3.5 shrink-0" aria-hidden />
-                          <span className={visual.textClass}>{statusLabel}</span>
-                        </span>
+                      <td
+                        className={`${middlePad} ${compact ? "xl:max-w-[116px]" : ""} py-2.5 font-medium text-foreground whitespace-nowrap`}
+                        title={task.nodeName}
+                      >
+                        <span className={compact ? "xl:block xl:truncate" : undefined}>{task.nodeName}</span>
                       </td>
                       <td className={`${middlePad} py-2.5 font-mono text-xs tabular-nums text-muted-foreground whitespace-nowrap`}>
                         {durationDisplay}

@@ -15,6 +15,8 @@ import {
 } from "@/lib/api/backup-recovery-api";
 import { cn, formatBytes } from "@/lib/utils";
 
+import { WorkspaceCleanupNotice } from "./workspace-cleanup-notice";
+
 export interface RecoveryJobPanelProps {
   job: RecoveryJob;
   itemPage: RecoveryPage<RecoveryJobItem> | null;
@@ -178,6 +180,8 @@ export function RecoveryJobPanel({
           {t(`backupAssets.recovery.job.failure.${job.failureCategory}`)}
         </InlineAlert>
       ) : null}
+
+      <WorkspaceCleanupNotice cleanup={job.workspaceCleanup} />
 
       <section aria-labelledby="recovery-job-items-title" className="space-y-2">
         <div className="flex items-center justify-between gap-2">

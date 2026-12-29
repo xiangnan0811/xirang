@@ -41,6 +41,7 @@ describe("backup asset processing boundary", () => {
       configured: true,
       localEnabled: true,
       remoteEnabled: false,
+      activeWorkers: 1,
       backfillPolicy: {
         schemaVersion: 1,
         revision: "9".repeat(64),

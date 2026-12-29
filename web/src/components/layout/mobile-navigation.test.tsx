@@ -73,6 +73,27 @@ describe("MobileNavigation", () => {
     expect(menuButton).toHaveFocus();
   });
 
+  it.each(["zh", "en"] as const)("cycles %s drawer focus and restores More after keyboard navigation", async lng => {
+    await setLanguage(lng);
+    const user = userEvent.setup();
+    renderWithProviders();
+    const more = within(screen.getByRole("navigation")).getByRole("button");
+    more.focus();
+    await user.keyboard("{Enter}");
+    const drawer = within(screen.getByRole("dialog"));
+    const buttons = drawer.getAllByRole("button");
+    expect(buttons[0]).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(buttons.at(-1)).toHaveFocus();
+    await user.tab();
+    expect(buttons[0]).toHaveFocus();
+    await user.tab();
+    expect(drawer.getAllByRole("link")[0]).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(more).toHaveFocus();
+  });
+
   it("marks Backups current for nested and trailing backup paths", async () => {
     await setLanguage("zh");
     const user = userEvent.setup();

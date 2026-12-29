@@ -186,6 +186,45 @@ describe("evidence reporters", () => {
     expect(console.log).toHaveBeenCalledWith("Playwright run: failed");
   });
 
+  it.each([["timedOut", "recovery-reopen"], ["failed", "download-cancel-proof"]])(
+    "keeps safe %s diagnostics through a passing retry", (status, stage) => {
+      const { test, config, suite, failure } = fakeRun("browser case");
+      const reporter = new RunEvidenceReporter();
+      reporter.onBegin(config, suite);
+      const failed = {
+        ...failure(), status, duration: 1200,
+        annotations: [{ type: "evidence-stage", description: SECRET }, { type: "evidence-stage", description: stage }],
+        error: { location: { file: `/private/${SECRET}`, line: 8 }, message: SECRET },
+        steps: [{ category: "expect", title: SECRET, error: { message: SECRET }, location: { ...test.location, line: 42 }, steps: [] }],
+      };
+      for (const result of [failed, { ...failed, retry: 1, status: "passed" }]) {
+        reporter.onTestBegin(test, result);
+        reporter.onTestEnd(test, result);
+      }
+      reporter.onEnd({ status: "passed" });
+      expect(fs.readFileSync(file, "utf8")).not.toContain(SECRET);
+      const run = readEvidence(file);
+      const inventory = list(run.begin.tests);
+      const summary = summarizeEvidence({ collected: inventory, selected: inventory, run });
+      expect(summary.firstFailures[0].detail).toEqual({ stage, category: "expect", line: 42, durationMs: 1200 });
+      expect(summary.issues).toContain("1 test(s) failed their first attempt");
+      expect(run.ends[1]).not.toHaveProperty("detail");
+    },
+  );
+
+  it("never copies unknown phase names, step titles, foreign paths or raw categories", () => {
+    const { test, config, suite, failure } = fakeRun("browser case");
+    const reporter = new RunEvidenceReporter();
+    reporter.onBegin(config, suite);
+    reporter.onTestBegin(test, failure());
+    reporter.onTestEnd(test, {
+      ...failure(), annotations: [{ type: "evidence-stage", description: SECRET }],
+      steps: [{ title: SECRET, category: SECRET, duration: -1, location: { file: SECRET, line: 99 }, steps: [] }],
+    });
+    reporter.onEnd({ status: "failed" });
+    expect(readEvidence(file).ends[0].detail).toEqual({ category: "other" });
+    expect(fs.readFileSync(file, "utf8")).not.toContain(SECRET);
+  });
   it("adds only allowlisted recovery stage, HTTP status and redacted source", () => {
     const { test, config, suite, failure } = fakeRun("factor-only admin en");
     const reporter = new RecoveryReporter();

@@ -220,6 +220,7 @@ describe("EscalationPolicyEditor", () => {
 
   it("renders draft preview trigger section", async () => {
     renderEditor();
+    await screen.findByText("Email通道");
     expect(screen.getByText("预演（不保存）")).toBeInTheDocument();
   });
 
@@ -274,7 +275,7 @@ describe("EscalationPolicyEditor", () => {
     const onOpenChange = vi.fn();
     renderEditor({ onOpenChange });
 
-    bumpAuthSessionGeneration();
+    act(() => { bumpAuthSessionGeneration(); });
 
     await waitFor(() => {
       expect(onOpenChange).toHaveBeenCalledWith(false);

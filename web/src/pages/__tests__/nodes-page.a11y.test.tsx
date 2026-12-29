@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 import { runAxe } from "@/test/a11y-helpers";
@@ -148,6 +148,7 @@ describe("NodesPage a11y smoke", () => {
       </MemoryRouter>
     );
 
+    await act(async () => { await import("@/components/node-editor-dialog"); });
     const results = await runAxe(container);
     expect(results).toHaveNoViolations();
   });

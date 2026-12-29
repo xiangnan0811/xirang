@@ -162,6 +162,25 @@ export interface GuidedReadiness {
   checkedAt: number;
 }
 
+const workspaceReasons = [
+  "workspace_missing", "identity_changed", "marker_missing", "marker_invalid", "access", "timeout", "unconfirmed",
+] as const;
+
+type WorkspaceCleanup =
+  | { status: "pending" | "cleaned" }
+  | { status: "retry"; reason: typeof workspaceReasons[number]; retryAt: string };
+
+function mapWorkspaceCleanup(raw: unknown): WorkspaceCleanup | null {
+  if (!isRawObject(raw)) return null;
+  if (raw.status === "pending" || raw.status === "cleaned") {
+    return hasOnlyKeys(raw, new Set(["status"])) ? { status: raw.status } : null;
+  }
+  if (raw.status !== "retry" || !hasOnlyKeys(raw, new Set(["status", "reason", "retry_at"]))) return null;
+  const reason = oneOf(raw.reason, workspaceReasons);
+  const retryAt = utcInstant(raw.retry_at);
+  return reason !== null && retryAt !== null ? { status: "retry", reason, retryAt } : null;
+}
+
 export interface RecoveryJob {
   id: string;
   planId: string;
@@ -183,6 +202,7 @@ export interface RecoveryJob {
   failureCategory: RecoveryFailureCategory | null;
   deleteCheckpoint: RecoveryDeleteCheckpoint | null;
   resultSet: RecoveryResultSet | null;
+  workspaceCleanup?: WorkspaceCleanup;
   plaintextDeadline: string | null;
   /** Current app state after a later readiness check; the original outcome above stays the execution record. */
   guidedReadiness: GuidedReadiness | null;
@@ -582,7 +602,7 @@ const checkpointKeys = new Set(["id", "attempt_id", "expected_plan_revision", "s
 const jobKeys = new Set([
   "schema_version", "id", "plan_id", "state", "revision", "target_mode", "target_node_id", "target_root_id",
   "estimated_items", "estimated_bytes", "progress", "failure_category", "delete_checkpoint", "result_set",
-  "plaintext_deadline", "guided_readiness", "created_at", "updated_at",
+  "plaintext_deadline", "guided_readiness", "workspace_cleanup", "created_at", "updated_at",
 ]);
 const jobRequiredKeys = [
   "schema_version", "id", "plan_id", "state", "revision", "target_mode", "target_node_id", "target_root_id",
@@ -673,6 +693,9 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
   }
 
   const resultSet = value.result_set === undefined ? null : mapResultSet(value.result_set);
+  const workspaceCleanup = value.workspace_cleanup === undefined ? null : mapWorkspaceCleanup(value.workspace_cleanup);
+  if (value.workspace_cleanup !== undefined && (workspaceCleanup === null || targetMode !== "isolated" ||
+    resultSet !== null || (!FINISHED_OUTCOMES[outcome] && outcome !== "canceled"))) return unavailable();
   if ((value.result_set !== undefined && resultSet === null) || (deleteCheckpoint !== null && resultSet !== null) ||
     (resultSet !== null && (targetMode !== "isolated" || (outcome !== "succeeded" && outcome !== "degraded"))) ||
     (targetMode === "in_place" && plaintextDeadline !== null)) return unavailable();
@@ -683,6 +706,7 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
       estimatedItems, estimatedBytes,
       progress: { totalItems, completedItems, succeededItems, skippedItems, failedItems, bytesWritten },
       failureCategory, deleteCheckpoint, resultSet, plaintextDeadline, guidedReadiness, createdAt, updatedAt,
+      ...(workspaceCleanup && { workspaceCleanup }),
     },
   };
 }
@@ -835,6 +859,19 @@ export interface RecoveryDownloadTicket {
   classification: "non_secret" | "secret" | "unknown";
   expiresAt: string;
   idleExpiresAt: string;
+}
+
+const lookupKeys = new Set(["schema_version", "plan_id", "recovery_point_id", "kind"]);
+
+/** A miss is inconclusive. In particular this must never fall back to the create endpoint. */
+export async function lookupRecoveryPlan(token: string, kind: "controlled" | "guided", pointId: string,
+  idempotencyKey: string, signal: AbortSignal): Promise<string | null> {
+  assertRecoveryCall(validCallId(pointId) && /^[A-Za-z0-9_.~-]{16,256}$/.test(idempotencyKey));
+  const value = await request<unknown>(`/recovery-plan-receipts/${kind}/${pointId}`, {
+    method: "GET", token, idempotencyKey, signal,
+  });
+  return isRawObject(value) && hasOnlyKeys(value, lookupKeys) && value.schema_version === 1 &&
+    value.recovery_point_id === pointId && value.kind === kind ? opaqueId(value.plan_id) : null;
 }
 
 const planReceiptKeys = new Set(["schema_version", "plan_id", "state", "replay"]);

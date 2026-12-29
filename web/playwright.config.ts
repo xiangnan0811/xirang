@@ -14,7 +14,7 @@ export default defineConfig({
   reporter: process.env[evidenceFileVariable] ? "./e2e/run-evidence-reporter.ts" : process.env.CI ? "github" : "list",
   use: {
     baseURL: "http://127.0.0.1:4177",
-    trace: "on-first-retry",
+    trace: process.env[evidenceFileVariable] ? "off" : "on-first-retry",
   },
   webServer: {
     command: "npx vite --config e2e/database-repair.vite.ts --host 127.0.0.1 --port 4177 --strictPort",

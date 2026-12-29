@@ -534,7 +534,7 @@ jobs:
       - name: Run backup-asset Playwright matrix
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.mode != 'metadata' }}
         env:
-          XIRANG_DEFAULT_BROWSER_CASES: '150'
+          XIRANG_DEFAULT_BROWSER_CASES: '153'
         run: |
           env -u NODE_ENV npm run e2e:evidence -- --config=playwright.config.ts --output=.tmp/agent/e2e-default
           node --input-type=module <<'NODE'
@@ -891,7 +891,9 @@ jobs:
         run: echo '::warning::Inherited Alpine HIGH awaiting upstream package. Development only. Release blocked.'
 
       - name: Self-test core-only Compose smoke
-        run: bash scripts/test-core-compose.test.sh
+        run: |
+          sh scripts/test-core-readiness.sh
+          bash scripts/test-core-compose.test.sh
 
       - name: Run core-only Compose smoke
         env:
@@ -1006,6 +1008,7 @@ jobs:
 
       - name: Self-test core and Worker smoke scripts
         run: |
+          sh scripts/test-core-readiness.sh
           bash scripts/test-core-compose.test.sh
           bash scripts/test-asset-worker.test.sh
 

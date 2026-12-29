@@ -969,11 +969,11 @@ raise SystemExit(cli.main(sys.argv[2:]))
             # The run's authenticated workflow, not its uploaded summary, sets the count.
             workflow = (ROOT / '.github/workflows/ci.yml').read_bytes()
             bad_workflows = (
-                workflow.replace(b"'150'", b'150'),
-                workflow.replace(b"          XIRANG_DEFAULT_BROWSER_CASES: '150'\n",
-                                 b"          XIRANG_DEFAULT_BROWSER_CASES: '150'\n" * 2),
-                workflow.replace(b"        env:\n          XIRANG_DEFAULT_BROWSER_CASES: '150'\n",
-                                 b"        run: echo misplaced\n          XIRANG_DEFAULT_BROWSER_CASES: '150'\n"),
+                workflow.replace(b"'153'", b'153'),
+                workflow.replace(b"          XIRANG_DEFAULT_BROWSER_CASES: '153'\n",
+                                 b"          XIRANG_DEFAULT_BROWSER_CASES: '153'\n" * 2),
+                workflow.replace(b"        env:\n          XIRANG_DEFAULT_BROWSER_CASES: '153'\n",
+                                 b"        run: echo misplaced\n          XIRANG_DEFAULT_BROWSER_CASES: '153'\n"),
                 workflow.replace(b'  frontend:\n', b'  backend:\n'),
                 workflow.replace(b"'32'", b'32'),
                 workflow.replace(b"          XIRANG_REAL_BROWSER_CASES: '32'\n",
@@ -983,7 +983,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
                 workflow.replace(b"          XIRANG_REAL_BROWSER_CASES: '32'\n",
                                  b"          XIRANG_REAL_BROWSER_CASES: '0'\n"),
             )
-            old_workflow = workflow.replace(b"XIRANG_DEFAULT_BROWSER_CASES: '150'", b"XIRANG_DEFAULT_BROWSER_CASES: '105'")
+            old_workflow = workflow.replace(b"XIRANG_DEFAULT_BROWSER_CASES: '153'", b"XIRANG_DEFAULT_BROWSER_CASES: '105'")
             old_workflow = old_workflow.replace(
                 b"        env:\n          XIRANG_REAL_BROWSER_CASES: '32'\n        run: |\n"
                 b"          env -u NODE_ENV npm run e2e:evidence -- --config=playwright.real-backend.config.ts --output=.tmp/agent/e2e-real-backend\n"
@@ -1000,23 +1000,23 @@ raise SystemExit(cli.main(sys.argv[2:]))
             original_routes, original_request, original_counts = dict(routes), request_path.read_bytes(), counts.copy()
             try:
                 for label, browser_count, real_count, candidate_workflow, accepted in (
-                    ('new-150', 150, 32, workflow, True),
-                    ('new-150-pending', 150, 32, workflow, True),
+                    ('new-153', 153, 32, workflow, True),
+                    ('new-153-pending', 153, 32, workflow, True),
                     ('new-105', 105, 32, workflow, False),
-                    ('new-real-31', 150, 31, workflow, False),
-                    ('new-real-33', 150, 33, workflow, False),
+                    ('new-real-31', 153, 31, workflow, False),
+                    ('new-real-33', 153, 33, workflow, False),
                     ('old-105', 105, 31, old_workflow, True),
                     ('old-105-real-32', 105, 32, old_workflow, False),
                     ('old-88', 88, 31, b'fixture workflow\n', False),
-                    *((f'invalid-{index}', 150, 32, invalid, False)
+                    *((f'invalid-{index}', 153, 32, invalid, False)
                       for index, invalid in enumerate(bad_workflows)),
                 ):
                     with self.subTest(browser_inventory=label):
                         candidate_routes, candidate_request, _ = source_fixture(
                             profile, browser_count=browser_count, real_browser_count=real_count, workflow=candidate_workflow,
                             fixture_workflow=workflow if label == 'invalid-3' else None,
-                            security_pending=label == 'new-150-pending')
-                        if label == 'new-150':
+                            security_pending=label == 'new-153-pending')
+                        if label == 'new-153':
                             modern_routes, modern_request = dict(candidate_routes), candidate_request
                         routes.clear()
                         routes.update(candidate_routes)
@@ -1050,10 +1050,10 @@ raise SystemExit(cli.main(sys.argv[2:]))
                                 if source.workflow_has_image_security(workflow):
                                     worker = next(item for item in verification['architecture']
                                                   if item['job'] == f'Asset Worker Build & Scan ({arch})')
-                                    expected_security = 'development_pending' if label == 'new-150-pending' else 'strict'
+                                    expected_security = 'development_pending' if label == 'new-153-pending' else 'strict'
                                     self.assertEqual(docker['image_security'], expected_security)
                                     self.assertEqual(worker['image_security'], expected_security)
-                            if label in ('new-150-pending', 'old-105'):
+                            if label in ('new-153-pending', 'old-105'):
                                 self.assertTrue(source.workflow_has_image_security(workflow))
                                 self.assertTrue(source.ci_attempt.has_gate(workflow))
                                 self.assertIn(source.ci_attempt.GATE,
@@ -1341,7 +1341,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
             routes.clear()
             routes.update(modern_routes)
             request_path.write_bytes(context.canonical(modern_request))
-            case = agent / 'cases/new-150'
+            case = agent / 'cases/new-153'
             command = ['source', '--context', str(request_path), '--case', str(case),
                        '--profile-verifier', str(verifier)]
             completed = subprocess.run(common + command + ['--resume'], cwd=root, env=env,

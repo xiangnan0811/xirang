@@ -13,6 +13,15 @@ export default defineConfig((env) => mergeConfig(appConfig(env), defineConfig({
     name: "database-repair-range-fixture",
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
+        // Chromium can send the interrupted Start's read from the unloading document
+        // after page interception has detached. Only this plan belongs to that scenario.
+        const planId = "ab".repeat(16);
+        if (req.method === "GET" && req.url === `/api/v1/recovery-plans/${planId}/guided-job` &&
+          req.headers.authorization === "Bearer e2e-admin-token") {
+          res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+          res.end(JSON.stringify({ code: 0, message: "ok", data: { schema_version: 1, plan_id: planId, job_id: "c".repeat(32) } }));
+          return;
+        }
         // Browser-managed attachment downloads can bypass page request interception.
         if (req.method === "GET" && req.url === `/api/v1/asset-content/${"6".repeat(32)}`) {
           res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Disposition": "attachment", "Cache-Control": "no-store" });

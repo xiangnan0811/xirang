@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
@@ -143,15 +143,33 @@ describe("GuidedRecoveryProgress", () => {
     expect(reads.some((read) => read.startsWith("unexpected"))).toBe(false);
   });
 
+  it("distinguishes a missing workspace from a failed guided delivery without claiming cleanup", async () => {
+    serveProgress(
+      [rawJob("needs_attention", {}, {
+        failure_category: "guided_delivery_failed",
+        workspace_cleanup: { status: "retry", reason: "workspace_missing", retry_at: "2026-12-07T09:00:00Z" },
+      })],
+      [rawDelivery("failed", { failure_code: "unavailable", files_published: false })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+    expect(await screen.findByText(i18n.t("backupAssets.recovery.job.workspace.workspace_missing"))).toBeInTheDocument();
+    expect(screen.getByText(/Automatic recheck|自动复查/)).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("backupAssets.recovery.job.workspace.cleaned"))).not.toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("backupAssets.recovery.job.workspace.identity_changed"))).not.toBeInTheDocument();
+  });
   it("keeps a failed delivery's real cause and published files visible", async () => {
     serveProgress(
-      [rawJob("succeeded", done)],
+      [rawJob("succeeded", done, {
+        workspace_cleanup: { status: "retry", reason: "marker_missing", retry_at: "2026-12-07T02:00:00Z" },
+      })],
       [rawDelivery("failed", { failure_code: "launch_failed" })],
     );
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
     expect(await screen.findByText(i18n.t(`${P}.failure.launch_failed`))).toBeInTheDocument();
     expect(screen.getByText(i18n.t(`${P}.filesKept`))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("backupAssets.recovery.job.workspace.marker_missing"))).toBeInTheDocument();
+    expect(screen.getByText(/Automatic recheck|自动复查/)).toBeInTheDocument();
     // An older server sends no progress: nothing observational is invented.
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     expect(screen.queryByText(copy("current.uploading", { position: "ANY" }))).not.toBeInTheDocument();
@@ -191,7 +209,7 @@ describe("GuidedRecoveryProgress", () => {
 
     await showsStatus("published");
     const folder = screen.getByText(i18n.t(`${P}.folder`)).nextElementSibling!;
-    await vi.waitFor(() => expect(folder).toHaveTextContent(/^nas-east · \/opt\/kuma-restored$/));
+    await waitFor(() => expect(folder).toHaveTextContent(/^nas-east · \/opt\/kuma-restored$/));
   });
 
   it("marks only the unconfirmed start as unknown and keeps the delivered steps done", async () => {
@@ -327,11 +345,11 @@ describe("GuidedRecoveryProgress", () => {
     );
     render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-    await vi.waitFor(() => expect(filesBar()).toHaveAttribute("aria-valuenow", "3000000"));
+    await waitFor(() => expect(filesBar()).toHaveAttribute("aria-valuenow", "3000000"));
     step();
-    await vi.waitFor(() => expect(filesBar()).toHaveAttribute("aria-valuenow", "5000000"));
+    await waitFor(() => expect(filesBar()).toHaveAttribute("aria-valuenow", "5000000"));
     step();
-    await vi.waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(3));
+    await waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(3));
     // The lagging read is not consistent with the next item, so no current item is named from it.
     expect(screen.queryByText(copy("current.preparing", { position: "ANY" }))).not.toBeInTheDocument();
     expect(filesBar()).toHaveAttribute("aria-valuenow", "5000000");
@@ -544,8 +562,11 @@ describe("GuidedRecoveryProgress", () => {
     // The settled read already ended the request's pending state.
     expect(screen.queryByText(i18n.t(`${P}.cancel.sending`))).not.toBeInTheDocument();
 
-    release();
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await act(async () => {
+      release();
+      // Observe late replies across the following poll and its backoff.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
     expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.${summary}`));
     for (const answer of ["conflict", "forbidden", "not_found", "unconfirmed"]) {
       expect(screen.queryByText(i18n.t(`${P}.cancel.${answer}`))).not.toBeInTheDocument();
@@ -599,7 +620,7 @@ describe("GuidedRecoveryProgress", () => {
     expect(bodies).toEqual([{ schema_version: 1, expected_revision: "3" }]);
     expect(cancelButton()).not.toBeInTheDocument();
     // The confirmed state is read again right away instead of trusting the cancel response alone.
-    await vi.waitFor(() => expect(rereads).toBeGreaterThan(0));
+    await waitFor(() => expect(rereads).toBeGreaterThan(0));
     expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.canceled`));
     // A canceled job's bar shows only what was confirmed, never the interrupted item.
     expect(screen.getByText(transferText(1024, 8_000_000, 2, 4))).toBeInTheDocument();
@@ -772,6 +793,39 @@ describe("GuidedRecoveryProgress", () => {
       expect(stepStatuses()).toEqual(["done", "done", "done", "done", "done", "failed"]);
     });
 
+    it("refreshes only the terminal job at cleanup retry time while preserving the readiness action", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const retry = { status: "retry", reason: "workspace_missing", retry_at: iso(90_000) };
+      const reads = serveProgress([
+        timedOutJob({ workspace_cleanup: retry }),
+        timedOutJob({ workspace_cleanup: { status: "cleaned" } }),
+      ], [timedOut()]);
+      const recheck = vi.fn();
+      server.use(http.post(`${API}/recovery-jobs/:id/recheck`, () => {
+        recheck();
+        return ok({ schema_version: 1, checked_at: readyAt, status: "ready" });
+      }));
+      const view = render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+      try {
+        expect(await screen.findByText(i18n.t("backupAssets.recovery.job.workspace.workspace_missing"))).toBeInTheDocument();
+        await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+        expect(reads.filter((read) => read === "job")).toHaveLength(1);
+        await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+        expect(await screen.findByText(i18n.t("backupAssets.recovery.job.workspace.cleaned"))).toBeInTheDocument();
+        await act(async () => { await vi.advanceTimersByTimeAsync(600_000); });
+        expect(reads.filter((read) => read === "job")).toHaveLength(2);
+        expect(reads.filter((read) => read === "delivery")).toHaveLength(1);
+        expect(recheck).not.toHaveBeenCalled();
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        await user.click(screen.getByRole("button", { name: i18n.t(`${P}.recheck.action`) }));
+        await showsStatus("running");
+        expect(recheck).toHaveBeenCalledTimes(1);
+      } finally {
+        view.unmount();
+        vi.useRealTimers();
+      }
+    });
+
     it("offers a recheck only when the server says it accepts one", async () => {
       serveProgress([timedOutJob()], [timedOut({ recheck_available: false })]);
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
@@ -826,7 +880,7 @@ describe("GuidedRecoveryProgress", () => {
 
       await showsStatus("notReady");
       expect(stepStatuses()).toEqual(["done", "done", "done", "done", "done", "failed"]);
-      await vi.waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
+      await waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
       expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
     });
 
@@ -849,7 +903,7 @@ describe("GuidedRecoveryProgress", () => {
       expect(screen.getByText(copy("recheck.last", { status: i18n.t(`${P}.recheck.status.ready`), time: "ANY" })))
         .toBeInTheDocument();
       expect(posts).toEqual([{}]);
-      await vi.waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(1));
+      await waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(1));
       // An older server's reread without the projection does not take the confirmed answer back.
       expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.running`));
       await new Promise((resolve) => setTimeout(resolve, 40));
@@ -873,7 +927,7 @@ describe("GuidedRecoveryProgress", () => {
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
       await user.click(await screen.findByRole("button", { name: i18n.t(`${P}.recheck.action`) }));
-      await vi.waitFor(() => expect(screen.getByText(copy("recheck.last", {
+      await waitFor(() => expect(screen.getByText(copy("recheck.last", {
         status: i18n.t(`${P}.recheck.status.${persisted.checked_at > readyAt ? "not_ready" : "ready"}`), time: "ANY",
       }))).toBeInTheDocument());
       await showsStatus(badge);
@@ -901,7 +955,7 @@ describe("GuidedRecoveryProgress", () => {
       serveProgress([timedOutJob()], [timedOut({ failure_code: "launch_failed", stopped_stage: "starting", last_check: readiness("ready") })]);
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-      await vi.waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
+      await waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
       expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
       expect(statusBadge()).toHaveTextContent(i18n.t(`${P}.badge.startedUnconfirmed`));
     });
@@ -923,7 +977,7 @@ describe("GuidedRecoveryProgress", () => {
       await user.click(screen.getByRole("button", { name: i18n.t(`${P}.recheck.action`) }));
 
       expect(await screen.findByText(i18n.t(`${P}.recheck.conflict`))).toBeInTheDocument();
-      await vi.waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(before));
+      await waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(before));
       await new Promise((resolve) => setTimeout(resolve, 40));
       expect(posts).toBe(1);
     });
@@ -979,7 +1033,7 @@ describe("GuidedRecoveryProgress", () => {
       })));
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-      await vi.waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
+      await waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.pending`, { port: 3001 })));
       expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: i18n.t(`${P}.recheck.action`) }));
@@ -1001,7 +1055,7 @@ describe("GuidedRecoveryProgress", () => {
       server.use(http.get(`${API}/nodes`, () => ok([{ id: 9, name: "nas-east", host: nodeHost }])));
       render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
 
-      await vi.waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.${kind}`, { port: 3001 })));
+      await waitFor(() => expect(openRow()).toHaveTextContent(i18n.t(`${P}.manage.access.${kind}`, { port: 3001 })));
       expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
     });
 

@@ -52,29 +52,23 @@ func run() error {
 	if os.Geteuid() != 0 {
 		return errors.New("bundled supervisor requires root")
 	}
-	var coreFD, workerFD *os.File
+	started := time.Now()
 	fingerprint, bundleErr := verifiedBundleFingerprint()
+	var slots *workerSlots
 	if bundleErr == nil && trustedLauncher() == nil && prepareWorkspace() == nil {
-		coreFD, workerFD, _ = processing.NewBundledWorkerSocketpair()
+		slots = newWorkerSlots()
 	}
-	if coreFD == nil {
+	if slots == nil {
 		_, _ = fmt.Fprintln(os.Stderr, "bundled supervisor: processing unavailable")
-	}
-	var controlRead, controlWrite *os.File
-	if coreFD != nil {
-		var err error
-		controlRead, controlWrite, err = os.Pipe()
-		if err != nil {
-			_ = coreFD.Close()
-			_ = workerFD.Close()
-			return err
-		}
+	} else {
+		defer slots.close()
 	}
 	command := exec.Command(coreBinary, "--bundled-worker")
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
 	command.Env = withoutFingerprint(os.Environ())
-	if coreFD != nil {
-		command.ExtraFiles = []*os.File{coreFD, controlWrite}
+	if slots != nil {
+		command.Args = append(command.Args, processing.BundledSlotsArgument)
+		command.ExtraFiles = slots.coreFiles
 		command.Env = append(command.Env, fingerprintEnv+"="+fingerprint)
 	}
 	command.SysProcAttr = &syscall.SysProcAttr{
@@ -84,65 +78,40 @@ func run() error {
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	if err := command.Start(); err != nil {
-		if coreFD != nil {
-			_ = coreFD.Close()
-			_ = workerFD.Close()
-			_ = controlRead.Close()
-			_ = controlWrite.Close()
-		}
 		return err
 	}
+	logStage("core_spawn", started)
 	definitionCtx, cancelDefinitions := context.WithCancel(context.Background())
 	defer cancelDefinitions()
 	var definitionsDone chan struct{}
 	var verified <-chan bool
-	if controlRead != nil {
-		_ = controlWrite.Close()
+	if slots != nil {
+		slots.closeCoreFiles()
 		definitionsDone = make(chan struct{})
 		ready := make(chan bool, 1)
 		verified = ready
 		go func() {
 			defer close(definitionsDone)
-			runDefinitions(definitionCtx, controlRead, fingerprint, ready)
+			runDefinitions(definitionCtx, slots.definitions, fingerprint, ready)
+			_ = slots.lifecycle.Close()
 		}()
 	}
-	var worker *exec.Cmd
-	var workerDone chan error
-	if coreFD != nil {
-		_ = coreFD.Close()
-	}
+	var workerDone chan struct{}
 	startWorker := func() {
-		worker = exec.Command(workerLauncher)
-		worker.Env = []string{}
-		worker.ExtraFiles = []*os.File{workerFD}
-		worker.SysProcAttr = &syscall.SysProcAttr{
-			Credential: &syscall.Credential{Uid: 10003, Gid: 10003}, Pdeathsig: syscall.SIGTERM,
-		}
-		if err := worker.Start(); err == nil {
-			workerDone = make(chan error, 1)
-			go func() {
-				err := worker.Wait()
-				if err != nil {
-					_, _ = fmt.Fprintln(os.Stderr, "bundled supervisor: worker stopped")
-				}
-				workerDone <- err
-			}()
-		} else {
-			_, _ = fmt.Fprintln(os.Stderr, "bundled supervisor: worker unavailable")
-		}
-		_ = workerFD.Close()
-		workerFD = nil
+		workerDone = make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			slots.run(definitionCtx, workerLauncher, workerDelays)
+		}()
 	}
 	shutdown := func() {
 		cancelDefinitions()
-		if controlRead != nil {
-			_ = controlRead.Close()
+		if slots != nil {
+			_ = slots.definitions.Close()
+			_ = slots.lifecycle.Close()
 		}
 	}
 	result := superviseCore(command, signals, verified, startWorker, shutdown)
-	if workerFD != nil {
-		_ = workerFD.Close()
-	}
 	if definitionsDone != nil {
 		select {
 		case <-definitionsDone:
@@ -151,13 +120,7 @@ func run() error {
 		}
 	}
 	if workerDone != nil {
-		_ = worker.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-workerDone:
-		case <-time.After(35 * time.Second):
-			_ = worker.Process.Kill()
-			<-workerDone
-		}
+		<-workerDone
 	}
 	return result
 }
@@ -197,6 +160,7 @@ func withoutFingerprint(env []string) []string {
 // verifiedBundleFingerprint checks both the image-owned activation and the
 // runtime closure. Every path component and bundle member must be root controlled.
 func verifiedBundleFingerprint() (string, error) {
+	started := time.Now()
 	for _, path := range []string{"/", "/var", "/var/lib", "/var/lib/xirang", bundleRoot, filepath.Join(bundleRoot, "bundles")} {
 		if err := rootOwnedNonwritable(path, true); err != nil {
 			return "", err
@@ -229,14 +193,19 @@ func verifiedBundleFingerprint() (string, error) {
 	}); err != nil {
 		return "", err
 	}
+	logStage("bundle_ownership", started)
+	started = time.Now()
 	evidence, err := capabilities.InspectStoredBundleTree(root, fingerprint)
 	if err != nil {
 		return "", err
 	}
+	logStage("bundle_content", started)
+	started = time.Now()
 	if err := capabilities.VerifyBundledRuntimeClosure(capabilities.ProductionRuntimeClosureManifestPath, root,
 		runtime.GOOS, runtime.GOARCH, evidence.ToolchainAttestationSHA256); err != nil {
 		return "", errors.New("invalid packaged tool closure")
 	}
+	logStage("runtime_closure", started)
 	return fingerprint, nil
 }
 

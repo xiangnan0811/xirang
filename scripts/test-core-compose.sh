@@ -74,7 +74,8 @@ if [[ -z "$container_id" ]]; then
 fi
 
 healthy=0
-for _ in $(seq 1 60); do
+# Allow the entrypoint budget plus the next Docker health interval.
+for _ in $(seq 1 120); do
   status=$("$DOCKER" inspect --format '{{.State.Health.Status}}' "$container_id" 2>/dev/null || true)
   if [[ "$status" == "healthy" ]]; then
     healthy=1
