@@ -330,6 +330,186 @@ class EvidenceTests(unittest.TestCase):
     def directory(self):
         return Path(tempfile.mkdtemp(prefix='case-', dir=self.root))
 
+    def evidence_state_fixture(self):
+        root = self.directory()
+        prepare_checkout(root)
+        case = root / '.tmp/agent/cases/current'
+        case.parent.mkdir(parents=True)
+        repository_key, workspace_key = context.workspace_identity(root)
+        request = {'kind': 'source', 'task_id': 'fixture', 'repository_key': repository_key,
+                   'workspace_key': workspace_key}
+        with store.open_case(root, case, request, resume=False, make_current=True):
+            pass
+        return root, case, request
+
+    def legacy_state_fixture(self):
+        root, case, request = self.evidence_state_fixture()
+        state = root / '.tmp/ci-evidence'
+        legacy = root / '.agent-state'
+        legacy.mkdir(mode=0o700)
+        pointer = (state / 'current-evidence.json').read_bytes()
+        (state / 'current-evidence.json').replace(legacy / 'current-evidence.json')
+        (state / 'evidence.lock').unlink()
+        state.rmdir()
+        return root, case, request, legacy, pointer
+
+    def test_legacy_current_status_is_read_only(self):
+        root, case, request, legacy, pointer = self.legacy_state_fixture()
+        case_files = {path.relative_to(case): path.read_bytes() for path in case.rglob('*') if path.is_file()}
+        with mock.patch.object(cli, 'ROOT', root):
+            found = cli.current_case()
+            status = cli.command_status(argparse.Namespace(case=None, refresh=False, observation=None))
+        self.assertEqual(found[0], case)
+        self.assertEqual(found[1], request)
+        self.assertEqual(status['state'], 'incomplete')
+        self.assertEqual({path.relative_to(case): path.read_bytes() for path in case.rglob('*') if path.is_file()},
+                         case_files)
+        self.assertEqual((legacy / 'current-evidence.json').read_bytes(), pointer)
+        self.assertEqual({path.name for path in legacy.iterdir()}, {'current-evidence.json'})
+        self.assertFalse((root / '.tmp/ci-evidence').exists())
+
+    def test_status_during_legacy_pointer_retirement(self):
+        for before_open in (True, False):
+            with self.subTest(before_open=before_open):
+                root, case, request, legacy, pointer = self.legacy_state_fixture()
+                old = legacy / 'current-evidence.json'
+                other = case.parent / 'other'
+                read = Path.read_bytes
+
+                def concurrent_read(path):
+                    if path != old:
+                        return read(path)
+                    with mock.patch.object(Path, 'read_bytes', read):
+                        with store.open_case(root, other, request, resume=False, make_current=True):
+                            pass
+                    return read(path) if before_open else pointer
+
+                with mock.patch.object(Path, 'read_bytes', concurrent_read), mock.patch.object(cli, 'ROOT', root):
+                    self.assertEqual(cli.current_case()[0], other)
+
+    def test_archived_legacy_case_does_not_block_collection(self):
+        root, case, request, legacy, pointer = self.legacy_state_fixture()
+        case.rename(root / 'archived')
+        other = case.parent / 'other'
+        with store.open_case(root, other, request, resume=False, make_current=False):
+            pass
+        self.assertEqual((root / '.tmp/ci-evidence/current-evidence.json').read_bytes(), pointer)
+        with mock.patch.object(cli, 'ROOT', root):
+            with self.assertRaises(context.InputError):
+                cli.current_case()
+            with store.open_case(root, other, request, resume=True, make_current=True):
+                pass
+            self.assertEqual(cli.current_case()[0], other)
+
+    def test_checkout_migrates_legacy_pointer_without_make_current(self):
+        root, case, request, legacy, pointer = self.legacy_state_fixture()
+        unrelated = legacy / 'unrelated.txt'
+        unrelated.write_bytes(b'keep this file\n')
+        with store.open_case(root, case, request, resume=True, make_current=False):
+            pass
+        self.assertEqual((root / '.tmp/ci-evidence/current-evidence.json').read_bytes(), pointer)
+        self.assertFalse((legacy / 'current-evidence.json').exists())
+        self.assertEqual(unrelated.read_bytes(), b'keep this file\n')
+        with mock.patch.object(cli, 'ROOT', root):
+            self.assertEqual(cli.current_case()[0], case)
+
+    def test_checkout_reconciles_identical_and_refuses_conflicting_pointers(self):
+        for identical in (True, False):
+            with self.subTest(identical=identical):
+                root, case, request, legacy, pointer = self.legacy_state_fixture()
+                state = root / '.tmp/ci-evidence'
+                state.mkdir(mode=0o700)
+                new_pointer = state / 'current-evidence.json'
+                if identical:
+                    new_bytes = pointer
+                else:
+                    (legacy / 'current-evidence.json').unlink()
+                    other = case.parent / 'other'
+                    with store.open_case(root, other, request, resume=False, make_current=True):
+                        pass
+                    new_bytes = new_pointer.read_bytes()
+                    (legacy / 'current-evidence.json').write_bytes(pointer)
+                new_pointer.write_bytes(new_bytes)
+                if identical:
+                    with store.open_case(root, case, request, resume=True, make_current=False):
+                        pass
+                    self.assertFalse((legacy / 'current-evidence.json').exists())
+                else:
+                    with self.assertRaises(store.IntegrityError):
+                        with store.open_case(root, case, request, resume=True, make_current=False):
+                            self.fail('conflicting pointers accepted')
+                    self.assertEqual((legacy / 'current-evidence.json').read_bytes(), pointer)
+                self.assertEqual(new_pointer.read_bytes(), new_bytes)
+
+    def test_checkout_respects_legacy_lock_during_migration(self):
+        root, case, request, legacy, pointer = self.legacy_state_fixture()
+        with (legacy / 'evidence.lock').open('w+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with self.assertRaises(store.BusyError):
+                    with store.open_case(root, case, request, resume=True, make_current=False):
+                        self.fail('legacy lock ignored')
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        self.assertEqual((legacy / 'current-evidence.json').read_bytes(), pointer)
+        self.assertFalse((root / '.tmp/ci-evidence/current-evidence.json').exists())
+
+    def test_new_checkout_does_not_create_legacy_state(self):
+        root, _, _ = self.evidence_state_fixture()
+        self.assertFalse((root / '.agent-state').exists())
+        self.assertTrue((root / '.tmp/ci-evidence/current-evidence.json').is_file())
+
+    def test_checkout_rejects_invalid_state_directories(self):
+        for target, invalid in (('tmp', 'symlink'), ('state', 'symlink'),
+                                ('state', 'file'), ('state', 'mode'),
+                                ('legacy', 'symlink'), ('legacy', 'file'), ('legacy', 'mode')):
+            with self.subTest(target=target, invalid=invalid):
+                root = self.directory()
+                prepare_checkout(root)
+                repository_key, workspace_key = context.workspace_identity(root)
+                request = {'kind': 'source', 'task_id': 'fixture', 'repository_key': repository_key,
+                           'workspace_key': workspace_key}
+                tmp = root / '.tmp'
+                if target == 'tmp':
+                    outside = root / 'outside'
+                    outside.mkdir()
+                    tmp.symlink_to(outside, target_is_directory=True)
+                case = tmp / 'agent/cases/current'
+                case.parent.mkdir(parents=True)
+                path = root / ('.agent-state' if target == 'legacy' else '.tmp/ci-evidence')
+                if target != 'tmp':
+                    if invalid == 'symlink':
+                        outside = root / 'outside'
+                        outside.mkdir()
+                        path.symlink_to(outside, target_is_directory=True)
+                    elif invalid == 'file':
+                        path.write_text('not a directory')
+                    else:
+                        path.mkdir(mode=0o700)
+                        path.chmod(0o755)
+                with self.assertRaises(context.InputError):
+                    with store.open_case(root, case, request, resume=False, make_current=False):
+                        self.fail('invalid state directory accepted')
+
+    def test_checkout_rejects_tracked_new_state(self):
+        root = self.directory()
+        prepare_checkout(root)
+        case = root / '.tmp/agent/cases/current'
+        case.parent.mkdir(parents=True)
+        tracked = root / '.tmp/ci-evidence/tracked'
+        tracked.parent.mkdir(mode=0o700)
+        tracked.write_bytes(b'tracked state\n')
+        subprocess.run(['git', 'add', '-f', '--', '.tmp/ci-evidence/tracked'], cwd=root,
+                       env=context.git_env(), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       close_fds=True)
+        repository_key, workspace_key = context.workspace_identity(root)
+        request = {'kind': 'source', 'task_id': 'fixture', 'repository_key': repository_key,
+                   'workspace_key': workspace_key}
+        with self.assertRaises(context.InputError):
+            with store.open_case(root, case, request, resume=False, make_current=False):
+                self.fail('tracked state accepted')
+        self.assertEqual(tracked.read_bytes(), b'tracked state\n')
+
     def ignored_nested_checkout(self, root):
         env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
@@ -1375,17 +1555,17 @@ raise SystemExit(cli.main(sys.argv[2:]))
                 if not helper_ready.wait(30):
                     out, err = held.communicate(timeout=10)
                     self.fail('helper boundary not reached: ' + out.decode() + err.decode())
-                current_before = (root / '.agent-state/current-evidence.json').read_bytes()
+                current_before = (root / '.tmp/ci-evidence/current-evidence.json').read_bytes()
                 blocked_case = '.tmp/agent/cases/blocked-writer'
                 blocked = subprocess.run(common + ['source', '--context', str(request_path), '--case', blocked_case,
                                                    '--profile-verifier', str(verifier)], cwd=root, env=env,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, close_fds=True)
                 self.assertEqual(blocked.returncode, 7)
                 self.assertFalse((root / blocked_case).exists())
-                self.assertEqual((root / '.agent-state/current-evidence.json').read_bytes(), current_before)
+                self.assertEqual((root / '.tmp/ci-evidence/current-evidence.json').read_bytes(), current_before)
                 held.kill()
                 held.communicate(timeout=10)
-                with (root / '.agent-state/evidence.lock').open('rb') as lock:
+                with (root / '.tmp/ci-evidence/evidence.lock').open('rb') as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     fcntl.flock(lock, fcntl.LOCK_UN)
             finally:
@@ -1398,7 +1578,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
                     target = agent / 'cases' / mode
                     cmd = ['source', '--context', str(request_path), '--case', str(target),
                            '--profile-verifier', str(verifier)]
-                    pointer = root / '.agent-state/current-evidence.json'
+                    pointer = root / '.tmp/ci-evidence/current-evidence.json'
                     old_pointer = pointer.read_bytes()
                     pointer_mode = mode.startswith('current-')
                     fault_env = dict(env, EVIDENCE_TEST_KILL=mode)
@@ -2271,7 +2451,7 @@ raise SystemExit(main(sys.argv[2:]))
                                    stderr=subprocess.PIPE, timeout=30, close_fds=True)
             self.assertEqual(empty.returncode, 0)
             self.assertEqual(json.loads(empty.stdout)['state'], 'none')
-            self.assertFalse((root / '.agent-state').exists())
+            self.assertFalse((root / '.tmp/ci-evidence').exists())
             pending_case = agent / 'cases/pending'
             pending_request = agent / 'pending.json'
             pending_request.write_bytes(context.canonical(fixtures['pending'][0]))
@@ -2284,7 +2464,7 @@ raise SystemExit(main(sys.argv[2:]))
                                                        str(pending_case), '--make-current'], cwd=root, env=env,
                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, close_fds=True)
                     self.assertEqual(rejected.returncode, 6)
-                    self.assertFalse((root / '.agent-state').exists())
+                    self.assertFalse((root / '.tmp/ci-evidence').exists())
                 finally:
                     path.write_bytes(original)
             for filename, data in (('scripts/ci_evidence/untracked.py', '# fixture\n'),
@@ -2296,7 +2476,7 @@ raise SystemExit(main(sys.argv[2:]))
                                                        str(pending_case), '--make-current'], cwd=root, env=env,
                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, close_fds=True)
                     self.assertEqual(rejected.returncode, 6)
-                    self.assertFalse((root / '.agent-state').exists())
+                    self.assertFalse((root / '.tmp/ci-evidence').exists())
                 finally:
                     path.unlink()
             unrelated = root / 'unrelated-user-file'
@@ -2307,7 +2487,7 @@ raise SystemExit(main(sys.argv[2:]))
             self.assertEqual(json.loads(collected.stdout)['live_eligibility'], 'blocked')
             self.assertEqual(unrelated.read_text(), 'preserve me\n')
             pending_summary = (pending_case / 'summary.json').read_bytes()
-            pointer = (root / '.agent-state/current-evidence.json').read_bytes()
+            pointer = (root / '.tmp/ci-evidence/current-evidence.json').read_bytes()
             phase['name'] = 'terminal'
             terminal_request = dict(fixtures['terminal'][0])
             terminal_request['predecessor'] = {'case': pending_case.relative_to(root).as_posix(),
@@ -2355,7 +2535,7 @@ raise SystemExit(main(sys.argv[2:]))
             self.assertEqual(refreshed.returncode, 0, refreshed.stderr.decode(errors='replace'))
             self.assertEqual(json.loads(refreshed.stdout)['state'], 'stale')
             self.assertEqual((pending_case / 'summary.json').read_bytes(), pending_summary)
-            self.assertEqual((root / '.agent-state/current-evidence.json').read_bytes(), pointer)
+            self.assertEqual((root / '.tmp/ci-evidence/current-evidence.json').read_bytes(), pointer)
             terminal_summary = (terminal_case / 'summary.json').read_bytes()
             live = subprocess.run(common + ['status', '--case', str(terminal_case), '--refresh'], cwd=root, env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, close_fds=True)
@@ -2540,7 +2720,7 @@ print(json.dumps(refresh(json.loads(sys.argv[2]), Path(sys.argv[3]), {"observati
                                      env=foreign_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      timeout=30, close_fds=True)
             self.assertEqual(foreign.returncode, 4)
-            self.assertFalse((foreign_root / '.agent-state').exists())
+            self.assertFalse((foreign_root / '.tmp/ci-evidence').exists())
             gh.write_text('#!/bin/sh\nexit 1\n')
             before = dict(counts)
             unknown = subprocess.run(common + ['status', '--case', str(terminal_case), '--refresh'], cwd=root, env=env,
@@ -2558,7 +2738,7 @@ print(json.dumps(refresh(json.loads(sys.argv[2]), Path(sys.argv[3]), {"observati
                 self.assertEqual(json.loads(dirty.stdout)['state'], 'stale')
             finally:
                 module.write_bytes(original_module)
-            pointer_path = root / '.agent-state/current-evidence.json'
+            pointer_path = root / '.tmp/ci-evidence/current-evidence.json'
             pointer_path.write_bytes(b'{bad')
             try:
                 broken = subprocess.run(common + ['status'], cwd=root, env=env, stdout=subprocess.PIPE,
@@ -2832,7 +3012,7 @@ with store.open_case(root, case, request, resume=False, make_current=False):
         with self.assertRaises(context.StaleError):
             with store.open_case(root, case, request, resume=False, make_current=True):
                 self.fail('dirty adoption accepted')
-        self.assertFalse((root / '.agent-state/current-evidence.json').exists())
+        self.assertFalse((root / '.tmp/ci-evidence/current-evidence.json').exists())
         record = json.loads(next((case / 'invocations').glob('*/command.json')).read_bytes())
         self.assertEqual((record['exit'], record['stderr']), (6, 'E_STALE'))
 
@@ -3612,7 +3792,7 @@ raise SystemExit(cli.main(["status", "--case", str(dst_case), "--refresh", "--ob
                                   timeout=30, close_fds=True)
             self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors='replace'))
             self.assertEqual(json.loads(proc.stdout)['live_eligibility'], 'eligible_at_observation')
-            self.assertFalse((sub_root / '.agent-state').exists())
+            self.assertFalse((sub_root / '.tmp/ci-evidence').exists())
         finally:
             server.shutdown()
             server.server_close()

@@ -84,28 +84,105 @@ def publish_bytes(path, data, *, replace=False):
             pass
 
 
-def _state(root):
-    path = root / ".agent-state"
+STATE = Path('.tmp/ci-evidence')
+LEGACY = Path('.agent-state')
+POINTER = 'current-evidence.json'
+LOCK = 'evidence.lock'
+
+
+def _state_paths(root, *, create):
+    state, legacy = root / STATE, root / LEGACY
+    for path in (state.parent, state, legacy):
+        if create and path != legacy:
+            try:
+                path.mkdir(mode=0o700)
+                _fsync_dir(path.parent)
+            except FileExistsError:
+                pass
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(mode) or (path != state.parent and stat.S_IMODE(mode) != 0o700):
+            error = InputError if create else IntegrityError
+            raise error('invalid evidence state directory')
+    return state, legacy
+
+
+def read_case(root, path):
+    case = agent_path(root, path, leaf='directory')
+    validate_layout(case)
+    raw = (case / 'context.json').read_bytes()
+    obj = strict_json(raw)
+    if not isinstance(obj, dict) or canonical(obj) != raw:
+        raise IntegrityError('invalid case context')
+    if (obj.get('repository_key'), obj.get('workspace_key')) != workspace_identity(root):
+        raise IntegrityError('case workspace mismatch')
+    summary = strict_json((case / 'summary.json').read_bytes())
+    case_id = digest(raw)
+    if not isinstance(summary, dict) or summary.get('context_sha256') != case_id:
+        raise IntegrityError('invalid case summary')
+    return case, obj, summary, case_id
+
+
+def _pointer_bytes(path):
     try:
-        path.mkdir(mode=0o700)
-        _fsync_dir(root)
-    except FileExistsError:
-        pass
-    mode = path.lstat().st_mode
-    if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o700:
-        raise InputError("invalid evidence state directory")
-    return path
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise IntegrityError('invalid current pointer')
+        return path.read_bytes()
+    except FileNotFoundError:
+        # A concurrent migration can retire the old name before open.
+        return None
+
+
+def _resolve_pointer(root, raw):
+    data = strict_json(raw)
+    fields = {'schema_version', 'repository_key', 'workspace_key', 'task_id', 'case', 'context_sha256'}
+    if not isinstance(data, dict) or set(data) != fields or data['schema_version'] != 1:
+        raise IntegrityError('invalid current pointer')
+    case, obj, summary, case_id = read_case(root, data['case'])
+    if (data['repository_key'], data['workspace_key'], data['task_id'], data['context_sha256']) != (obj['repository_key'], obj['workspace_key'], obj['task_id'], case_id):
+        raise IntegrityError('current pointer mismatch')
+    return case, obj, summary, case_id
+
+
+def current_case(root):
+    state, legacy = _state_paths(root, create=False)
+    old = _pointer_bytes(legacy / POINTER)
+    current = _pointer_bytes(state / POINTER)
+    if current is not None:
+        # A writer may have migrated and then switched cases between the two reads.
+        if old is not None and old != current and os.path.lexists(legacy / POINTER):
+            raise IntegrityError('conflicting current pointers')
+        return _resolve_pointer(root, current)
+    if old is not None:
+        return _resolve_pointer(root, old)
+    if state.exists():
+        raise IntegrityError('missing current pointer')
+    return None
+
+
+def _migrate_pointer(root, state):
+    legacy = root / LEGACY / POINTER
+    old = _pointer_bytes(legacy)
+    if old is None:
+        return
+    current = _pointer_bytes(state / POINTER)
+    if current is not None and current != old:
+        raise IntegrityError('conflicting current pointers')
+    # Preserve the bytes even when the case was archived. Only readers adopt the target.
+    publish_bytes(state / POINTER, old)
+    legacy.unlink()
+    _fsync_dir(legacy.parent)
 
 
 @contextlib.contextmanager
-def checkout_lock(root):
-    if fcntl is None:
-        raise InputError("POSIX file locking unavailable")
-    root = Path(root).resolve(strict=True)
-    state = _state(root)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+def _writer_lock(path, *, create):
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    if create:
+        flags |= os.O_CREAT
     try:
-        fd = os.open(str(state / "evidence.lock"), flags, 0o600)
+        fd = os.open(str(path), flags, 0o600)
     except OSError as exc:
         raise InputError("invalid evidence lock") from exc
     try:
@@ -117,9 +194,21 @@ def checkout_lock(root):
             if exc.errno in (errno.EACCES, errno.EAGAIN):
                 raise BusyError("evidence writer busy") from exc
             raise
-        yield state
+        yield
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def checkout_lock(root):
+    if fcntl is None:
+        raise InputError('POSIX file locking unavailable')
+    root = Path(root).resolve(strict=True)
+    state, legacy = _state_paths(root, create=True)
+    with _writer_lock(state / LOCK, create=True), contextlib.ExitStack() as locks:
+        if os.path.lexists(legacy / LOCK):
+            locks.enter_context(_writer_lock(legacy / LOCK, create=False))
+        yield state
 
 
 def _initial_summary(context_sha):
@@ -206,7 +295,7 @@ def open_case(project_root, case_dir, context, *, resume, make_current):
     if context.get("repository_key") != repository_key or context.get("workspace_key") != workspace_key:
         raise InputError("workspace identity mismatch")
     try:
-        tracked = subprocess.run(['git', 'ls-files', '--', '.agent-state'], cwd=root, stdout=subprocess.PIPE,
+        tracked = subprocess.run(['git', 'ls-files', '--', STATE, LEGACY / POINTER, LEGACY / LOCK], cwd=root, stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL, check=True, close_fds=True, env=git_env()).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
         raise InputError('cannot inspect evidence state') from exc
@@ -214,6 +303,7 @@ def open_case(project_root, case_dir, context, *, resume, make_current):
         raise InputError('evidence state contains tracked files')
     with checkout_lock(root) as state:
         case = agent_path(root, case_dir, leaf="directory" if resume else "new")
+        _migrate_pointer(root, state)
         if resume:
             validate_layout(case)
             try:
@@ -247,7 +337,7 @@ def open_case(project_root, case_dir, context, *, resume, make_current):
                 pointer = {"schema_version": 1, "repository_key": repository_key,
                            "workspace_key": workspace_key, "task_id": context["task_id"],
                            "case": case.relative_to(root).as_posix(), "context_sha256": context_sha}
-                publish_bytes(state / "current-evidence.json", canonical(pointer), replace=True)
+                publish_bytes(state / POINTER, canonical(pointer), replace=True)
         except Exception as exc:
             exit_code = 2 if isinstance(exc, InputError) else 4 if isinstance(exc, IntegrityError) else 6 if isinstance(exc, StaleError) else 5
             initial.update(ended_at=now(), exit=exit_code,
