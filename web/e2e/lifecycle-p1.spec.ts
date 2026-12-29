@@ -4,7 +4,7 @@ import { authenticatorCode, login, submitFreshProof } from "./real-backend-sessi
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { expect, test, type Locator, type Page, type Response, type Route, type WebSocket } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Request, type Route, type WebSocket } from "@playwright/test";
 
 test.beforeEach(async ({ page }, testInfo) => {
   // The loopback Vite proxy is trusted by the isolated backend. Give each
@@ -239,15 +239,16 @@ function shiftedWholeSecond(deltaSeconds: number): Date {
   return new Date((Math.floor(Date.now() / 1000) + deltaSeconds) * 1000);
 }
 
-function isApi(response: Response, method: string, pathname: string): boolean {
-  return response.request().method() === method && new URL(response.url()).pathname === pathname;
+function isSnapshotPost(request: Request): boolean {
+  return request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/system/backup-db";
 }
 
-async function readEnvelope(response: Response, label: string): Promise<unknown> {
-  const body = await response.text();
-  expect(response.status(), body).toBe(200);
-  const parsed = JSON.parse(body) as { code?: unknown; data?: unknown };
-  expect(parsed.code, body).toBe(200);
+async function readEnvelope(request: Request, label: string): Promise<unknown> {
+  const response = await request.response();
+  if (!response) throw new Error(`${label} response is missing`);
+  expect(response.status(), label).toBe(200);
+  const parsed = await response.json() as { code?: unknown; data?: unknown };
+  expect(parsed.code, label).toBe(200);
   if (parsed.data === undefined) throw new Error(`${label} response is missing data`);
   return parsed.data;
 }
@@ -354,16 +355,26 @@ function expectCronEvidence(cron: CronStatus, status: CronStatusName, maxAgeSeco
   expect(Math.abs(Date.parse(cron.job.checked_at) - Date.now())).toBeLessThan(5 * 60_000);
 }
 
-function waitForMaintenanceReads(page: Page): Promise<{ backups: ListedBackup[]; cron: CronStatus }> {
-  // The panel also reads `?source=cron` from this pathname; only the query-free request is the Web list.
-  const backups = page.waitForResponse((response) =>
-    isApi(response, "GET", "/api/v1/system/backups") && new URL(response.url()).search === "")
-    .then((response) => readEnvelope(response, "backup list").then(parseBackupList));
-  const cron = page.waitForResponse((response) => isApi(response, "GET", "/api/v1/system/cron-backup-status"))
-    .then((response) => readEnvelope(response, "cron backup status").then(parseCronStatus));
-  return Promise.all([backups, cron]).then(([backupList, cronStatus]) => ({ backups: backupList, cron: cronStatus }));
+// StrictMode can abort a superseded GET after headers. Only consume completed
+// requests, excluding the separate ?source=cron list on the same pathname.
+async function maintenanceGet(page: Page, pathname: string): Promise<unknown> {
+  const url = new URL(pathname, page.url()).href;
+  const request = await page.waitForEvent("requestfinished", (req) => req.method() === "GET" && req.url() === url);
+  return readEnvelope(request, pathname);
 }
 
+function waitForWebList(page: Page) {
+  return maintenanceGet(page, "/api/v1/system/backups").then(parseBackupList);
+}
+
+async function readMaintenance(page: Page, navigate: () => Promise<unknown>) {
+  const [backups, cron] = await Promise.all([
+    waitForWebList(page),
+    maintenanceGet(page, "/api/v1/system/cron-backup-status").then(parseCronStatus),
+    navigate(),
+  ]);
+  return { backups, cron };
+}
 
 async function expectSeparateClock(observer: Locator, iso: string) {
   const found = await observer.evaluate((root, instant) => {
@@ -450,18 +461,26 @@ test("creates a Web SQLite snapshot and observes cron artifacts without content 
     type: "cron-observation",
     description: explicit ? "fresh-stale-future" : "default-empty",
   });
+  let posts = 0;
+  const countPost = (request: Request) => {
+    if (isSnapshotPost(request)) posts++;
+  };
+  page.on("request", countPost);
   try {
     await login(page);
-    const opening = waitForMaintenanceReads(page);
-    await page.goto("/app/settings?tab=maintenance");
-    const initial = await opening;
-    expect(initial.backups).toEqual([]);
+    const initial = await test.step("Read initial Web list and cron status", () =>
+      readMaintenance(page, () => page.goto("/app/settings?tab=maintenance")));
     expectCronEvidence(initial.cron, "no_complete_backup", maxAgeSeconds);
     expect(path.isAbsolute(initial.cron.directory)).toBe(true);
     expect(initial.cron.artifact_name).toBe("");
     expect(initial.cron.latest_complete_at).toBe("");
     const panels = await maintenancePanels(page);
-    await expect(panels.web).toContainText("No backup records");
+    if (initial.backups.length === 0) {
+      await expect(panels.web).toContainText("No backup records");
+    } else {
+      for (const backup of initial.backups) await expect(panels.web).toContainText(backup.filename);
+      await expect(panels.web).not.toContainText("No backup records");
+    }
     await expect(panels.web.getByRole("button", { name: "Backup Now", exact: true })).toBeEnabled();
     await expectObserverEvidence(panels.observer, initial.cron);
     await expect(page.getByRole("dialog", { name: "Additional verification required" })).toHaveCount(0);
@@ -469,40 +488,34 @@ test("creates a Web SQLite snapshot and observes cron artifacts without content 
     if ((process.env.DB_BACKUP_DIR ?? "").trim() !== "") {
       throw new Error("refusing to create a Web snapshot while DB_BACKUP_DIR is set");
     }
-    const posted = page.waitForResponse((response) => isApi(response, "POST", "/api/v1/system/backup-db"))
-      .then((response) => readEnvelope(response, "backup create").then(parseCreatedBackup));
-    const readRefreshedList = async (response: Response): Promise<ListedBackup[]> => {
-      const body = await response.text();
-      expect(response.status(), body).toBe(200);
-      const parsed = JSON.parse(body) as { code?: unknown; data?: unknown };
-      expect(parsed.code, body).toBe(200);
-      return parseBackupList(parsed.data);
-    };
-    // The first non-empty plain list after create is the refreshed result; the
-    // await chain returns it instead of leaking it through a captured variable.
-    const listed = page.waitForResponse(async (response) => (
-      isApi(response, "GET", "/api/v1/system/backups")
-      && new URL(response.url()).search === ""
-      && (await readRefreshedList(response)).length > 0
-    )).then(readRefreshedList);
-    await panels.web.getByRole("button", { name: "Backup Now", exact: true }).click();
-    const created = await posted;
-    const refreshed = await listed;
+    expect(posts).toBe(0);
+    const [created, refreshed] = await test.step("Create one Web snapshot and read the refreshed list", () =>
+      Promise.all([
+        page.waitForEvent("requestfinished", isSnapshotPost)
+          .then((request) => readEnvelope(request, "backup create")).then(parseCreatedBackup),
+        waitForWebList(page),
+        panels.web.getByRole("button", { name: "Backup Now", exact: true }).click(),
+      ]));
     expect(created.filename).toMatch(/^xirang-\d{8}-\d{6}-[A-Za-z0-9_-]+\.db$/);
     expect(created.filename).not.toBe(OWN_CRON_ARTIFACT);
     expect(path.isAbsolute(created.path)).toBe(true);
     expect(created.size).toBeGreaterThan(0);
     expect(created.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(refreshed).toEqual([listedFields(created)]);
+    expect(initial.backups.some((backup) => backup.filename === created.filename)).toBe(false);
+    const expected = [...initial.backups, listedFields(created)];
+    const expectWebList = (backups: ListedBackup[]) => {
+      expect(backups).toHaveLength(expected.length);
+      expect(backups).toEqual(expect.arrayContaining(expected));
+    };
+    expectWebList(refreshed);
     await expect(panels.web).toContainText(created.filename);
     await expect(panels.web).not.toContainText("No backup records");
     await expect(panels.observer).not.toContainText(created.filename);
     await expect(page.getByRole("dialog", { name: "Additional verification required" })).toHaveCount(0);
 
-    const reloadedReads = waitForMaintenanceReads(page);
-    await page.reload();
-    const reloaded = await reloadedReads;
-    expect(reloaded.backups).toEqual([listedFields(created)]);
+    const reload = () => readMaintenance(page, () => page.reload());
+    const reloaded = await test.step("Reload Web snapshot and empty cron observer", reload);
+    expectWebList(reloaded.backups);
     expectCronEvidence(reloaded.cron, "no_complete_backup", maxAgeSeconds);
     expect(reloaded.cron.artifact_name).toBe("");
     const afterCreate = await maintenancePanels(page);
@@ -510,16 +523,15 @@ test("creates a Web SQLite snapshot and observes cron artifacts without content 
     await expect(afterCreate.observer).not.toContainText(created.filename);
     await expectObserverEvidence(afterCreate.observer, reloaded.cron);
 
+    expect(posts).toBe(1);
     if (!explicit) return;
     assertAgentCronFixture(reloaded.cron.directory);
     expect(realpathSync(reloaded.cron.directory)).toBe(realpathSync(explicit));
     const remember = async (status: CronStatusName, mtime: Date, digest: string) => {
       const before = pairIdentity(published);
-      const reads = waitForMaintenanceReads(page);
-      await page.reload();
-      const next = await reads;
+      const next = await test.step(`Reload isolated cron observer (${status})`, reload);
       expect(pairIdentity(published)).toEqual(before);
-      expect(next.backups).toEqual([listedFields(created)]);
+      expectWebList(next.backups);
       expectCronEvidence(next.cron, status, maxAgeSeconds);
       expect(next.cron.artifact_name).toBe(OWN_CRON_ARTIFACT);
       expect(next.cron.directory).toBe(reloaded.cron.directory);
@@ -548,7 +560,9 @@ test("creates a Web SQLite snapshot and observes cron artifacts without content 
     const futureAt = shiftedWholeSecond(2 * 60 * 60);
     restamp(futureAt);
     await remember("clock_anomaly", futureAt, pair.digest);
+    expect(posts).toBe(1);
   } finally {
+    page.off("request", countPost);
     for (const file of new Set([...owned, ...published])) removeOwnedCronFile(file);
   }
 });
