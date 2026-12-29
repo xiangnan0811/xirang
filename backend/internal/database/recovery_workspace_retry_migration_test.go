@@ -19,6 +19,7 @@ func testWorkspaceRetryMigration(t *testing.T, f migrationFixture) {
 			t.Fatal(err)
 		}
 		assertMigrationVersion(t, m, 109)
+		assertBackupAssetRecoveryModelParity(t, f, db, 109)
 		if err := validateMinimumRecoverySchema(db, f.engine, 109); err != nil {
 			t.Fatal(err)
 		}
@@ -32,5 +33,6 @@ func testWorkspaceRetryMigration(t *testing.T, f migrationFixture) {
 			t.Fatal(err)
 		}
 		assertMigrationVersion(t, m, 108)
+		assertBackupAssetRecoveryModelParity(t, f, db, 108)
 	}
 }

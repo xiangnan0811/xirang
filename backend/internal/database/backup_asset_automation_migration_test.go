@@ -137,10 +137,18 @@ func testBackupAssetAutomationMigration(t *testing.T, f migrationFixture) {
 		})
 	}
 	t.Run("NewerVersionBeforeFixup", func(t *testing.T) {
-		m, db := f.openAt(t, 108)
+		m, db := f.open(t)
+		if err := m.Up(); err != nil {
+			t.Fatal(err)
+		}
+		head, dirty, err := m.Version()
+		if err != nil || dirty {
+			t.Fatalf("migration head: version=%d dirty=%v err=%v", head, dirty, err)
+		}
+		future := head + 1
 		f.mustExec(t, db, `ALTER TABLE policies RENAME COLUMN bwlimit TO bw_limit`)
-		f.mustExec(t, db, `UPDATE schema_migrations SET version = 109`)
-		err := RunMigrations(f.recoveryWorkerGorm(t, db), f.engine)
+		f.mustExec(t, db, `UPDATE schema_migrations SET version = ?`, future)
+		err = RunMigrations(f.recoveryWorkerGorm(t, db), f.engine)
 		if !errors.Is(err, ErrMigrationSchemaDrift) || !strings.Contains(err.Error(), "newer_than_compiled_version") {
 			t.Fatalf("newer version accepted: %v", err)
 		}
@@ -148,6 +156,6 @@ func testBackupAssetAutomationMigration(t *testing.T, f migrationFixture) {
 		if err != nil || !exists {
 			t.Fatalf("legacy column changed before rejection: exists=%v err=%v", exists, err)
 		}
-		assertMigrationVersion(t, m, 109)
+		assertMigrationVersion(t, m, future)
 	})
 }
