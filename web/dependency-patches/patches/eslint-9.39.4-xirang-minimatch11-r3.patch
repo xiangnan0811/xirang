@@ -1,9 +1,9 @@
 --- package/XIRANG-MODIFICATIONS.txt
 +++ package/XIRANG-MODIFICATIONS.txt
 @@ -0,0 +1,16 @@
-+Xirang local dependency modification, revision 2
++Xirang local dependency modification, revision 3
 +Migration advisory: GHSA-g3hv-75wg-m249
-+Matcher update advisories: GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4
++Matcher update advisories: GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4, GHSA-p9q2-3w37-w9wr
 +Upstream package: eslint@9.39.4
 +Upstream URL: https://registry.npmjs.org/eslint/-/eslint-9.39.4.tgz
 +Upstream integrity: sha512-XoMjdBOwe/esVgEvLmNsD3IRHkm7fbKIUGvrleloJXUZgDHig2IPWNniv+GwjyJXzuNqVjlr5+4yVUZjycJwfQ==
@@ -13,8 +13,8 @@
 +  XIRANG-MODIFICATIONS.txt
 +  package.json
 +
-+The declared minimatch dependency is 11.0.10. Changed imports and types use
-+its public API and types; matching follows minimatch 11.0.10 semantics.
++The declared minimatch dependency is 11.0.31. Changed imports and types use
++its public API and types; matching follows minimatch 11.0.31 semantics.
 +Older minimatch APIs and matching behavior are not emulated. Compatibility
 +is assessed against this repository's actual consumers and configurations.
 --- package/package.json
@@ -24,7 +24,7 @@
      "json-stable-stringify-without-jsonify": "^1.0.1",
      "lodash.merge": "^4.6.2",
 -    "minimatch": "^3.1.5",
-+    "minimatch": "11.0.10",
++    "minimatch": "11.0.31",
      "natural-compare": "^1.4.0",
      "optionator": "^0.9.3"
    },
@@ -34,7 +34,7 @@
      "node": "^18.18.0 || ^20.9.0 || >=21.1.0"
 +  },
 +  "x-xirang-patch": {
-+    "revision": 2,
++    "revision": 3,
 +    "advisory": "GHSA-g3hv-75wg-m249",
 +    "upstreamVersion": "9.39.4"
    }

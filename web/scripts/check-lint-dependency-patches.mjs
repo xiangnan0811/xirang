@@ -6,19 +6,19 @@ import { fileURLToPath } from "node:url";
 
 const PREFIX = "lint-dependency-patches: ";
 const ADVISORY = "GHSA-g3hv-75wg-m249";
-const REVISION = 2;
+const REVISION = 3;
 const MATCHER = {
   name: "minimatch",
-  version: "11.0.10",
-  url: "https://registry.npmjs.org/minimatch/-/minimatch-11.0.10.tgz",
-  integrity: "sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==",
+  version: "11.0.31",
+  url: "https://registry.npmjs.org/minimatch/-/minimatch-11.0.31.tgz",
+  integrity: "sha512-0VVQGntbs5RFfnaw6ANgBB/l2Vxwxah4TK+yhXnTkpSpnQiBksd+msHqiZj3qhn3iTwZpFWTXZPfnOQCMTtcfA==",
 };
 const PACKAGES = {
   eslint: {
     version: "9.39.4",
     url: "https://registry.npmjs.org/eslint/-/eslint-9.39.4.tgz",
     integrity: "sha512-XoMjdBOwe/esVgEvLmNsD3IRHkm7fbKIUGvrleloJXUZgDHig2IPWNniv+GwjyJXzuNqVjlr5+4yVUZjycJwfQ==",
-    artifact: "eslint-9.39.4-xirang-minimatch11-r2.tgz",
+    artifact: "eslint-9.39.4-xirang-minimatch11-r3.tgz",
     license: "MIT",
     recipe: {},
   },
@@ -26,7 +26,7 @@ const PACKAGES = {
     version: "0.21.2",
     url: "https://registry.npmjs.org/@eslint/config-array/-/config-array-0.21.2.tgz",
     integrity: "sha512-nJl2KGTlrf9GjLimgIru+V/mzgSK0ABCDQRvxw5BjURL7WfH5uoWmizbH7QB6MmnMBd8cIC9uceWnezL1VZWWw==",
-    artifact: "eslint-config-array-0.21.2-xirang-minimatch11-r2.tgz",
+    artifact: "eslint-config-array-0.21.2-xirang-minimatch11-r3.tgz",
     license: "Apache-2.0",
     recipe: {
       "dist/esm/index.js": 3,
@@ -39,7 +39,7 @@ const PACKAGES = {
     version: "3.3.7",
     url: "https://registry.npmjs.org/@eslint/eslintrc/-/eslintrc-3.3.7.tgz",
     integrity: "sha512-F42g89Qd5oAWtp0k0nnSrjziAKza7w8SVT4mStc18LZMaRb4J1HQAHLCalEtDCxrTuksx7NU9qsmeLwpOfPqWw==",
-    artifact: "eslint-eslintrc-3.3.7-xirang-minimatch11-r2.tgz",
+    artifact: "eslint-eslintrc-3.3.7-xirang-minimatch11-r3.tgz",
     license: "MIT",
     recipe: { "lib/config-array/override-tester.js": 1 },
   },
@@ -47,7 +47,7 @@ const PACKAGES = {
     version: "6.10.2",
     url: "https://registry.npmjs.org/eslint-plugin-jsx-a11y/-/eslint-plugin-jsx-a11y-6.10.2.tgz",
     integrity: "sha512-scB3nz4WmG75pV8+3eRUQOHZlNSUhFNq37xnpgRkCCELU3XMvXAxLk1eqWWyE22Ki4Q01Fnsw9BA3cJHDPgn2Q==",
-    artifact: "eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r2.tgz",
+    artifact: "eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r3.tgz",
     license: "MIT",
     recipe: {
       "lib/util/mayContainChildComponent.js": 3,
@@ -58,7 +58,7 @@ const PACKAGES = {
     version: "8.74.0",
     url: "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.74.0.tgz",
     integrity: "sha512-wL348k6l92DNG+kPP5rVpKwNBoz7a3xRZy3TPKc1uymQttd7u7gcMv3eENmcuh4CjC4mO3FTM0DYstFXMyDLuw==",
-    artifact: "typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r2.tgz",
+    artifact: "typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r3.tgz",
     license: "MIT",
     recipe: {},
   },
