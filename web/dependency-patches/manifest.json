@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "revision": 2,
+  "revision": 3,
   "advisory": "GHSA-g3hv-75wg-m249",
-  "sourcesSha256": "af531a68814ba6f10ffcdf7ae9d05a185e80393fdb3d8b5ce82ce167caedc2b2",
+  "sourcesSha256": "0f732d4b7fb10f0db3861ef6a220af9c5fa1d120d07e4923802df627c5c7a804",
   "recipesSha256": "595b4b70e125d00fcac9740d9f251557dbafd4887687861cfe63669315e109fe",
   "buildToolchain": {
     "python": "CPython 3.14.10",
@@ -11,9 +11,9 @@
   "matcher": {
     "source": {
       "name": "minimatch",
-      "version": "11.0.10",
-      "url": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.10.tgz",
-      "integrity": "sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw=="
+      "version": "11.0.31",
+      "url": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.31.tgz",
+      "integrity": "sha512-0VVQGntbs5RFfnaw6ANgBB/l2Vxwxah4TK+yhXnTkpSpnQiBksd+msHqiZj3qhn3iTwZpFWTXZPfnOQCMTtcfA=="
     },
     "files": [
       {
@@ -23,67 +23,77 @@
       },
       {
         "path": "README.md",
-        "sha256": "c608e03faa9adfc6de5e9f48ee799b2d8a96595952b2e16982d953af35f8d848",
+        "sha256": "e8eea3d06d660514860e84f63f89e044065fe23ad27fabba8804d80acfb5f543",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/assert-valid-pattern.d.ts",
-        "sha256": "ff8872a24ed233ed9b80a521c1c5214ee996f4d649f537a1e8d12196d9f83d77",
+        "sha256": "69301d557a9e652e14baa3d90353ff5ad0eb0a0a96fb734a1543eef73d1377c5",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/assert-valid-pattern.d.ts.map",
-        "sha256": "6bda19e78c29faff99d261fb630e1b28ae01f61dd429861535834ae4fdbb9d59",
+        "sha256": "5b040fe338d22074eb30267a2f70a5640dece43763d488e69b75e40801ed161a",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/assert-valid-pattern.js",
-        "sha256": "fcd3b0e6efee67b11249804cc64bf4d22c883395491f79bfb484869d61823600",
+        "sha256": "f448d3e9db5dc574350bd2516e7bff9f607f6b9889a192115edf4b91226c5afe",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/assert-valid-pattern.js.map",
-        "sha256": "93d366c74b6028b0b32b257a681cb52d6b1243113916fdd6c2a67daf597d69e3",
+        "sha256": "9a24afe5a5a163bdb519e23f2fa340535b16c76a63e9f15d21dbd4046073e16c",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/escape.d.ts",
-        "sha256": "64ca9306dbbeec3bda22d8bb01e139662f20c999ca0a0d2f103606f0a421021d",
+        "sha256": "1e40db3a637df5bbc991a9af4231a8a025dafc10798d9fd542ae663e85f3435a",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/escape.d.ts.map",
-        "sha256": "0043971cf1a598f23e931c98f8dc02fead0d2b74a57246163b3afcd23bde7725",
+        "sha256": "7f1b13bfc9faa9ac52d7abbbd32fdc6f765b0d424bf89e337c18eb83da7ba2d9",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/escape.js",
-        "sha256": "951ec60f05bb2ce5b802a81a25608b08b8fc6e972351152477aff6af8425c6dd",
+        "sha256": "4bc31aa5c1cd101f6355d41c8280868d1dbe7c8630bfee1f7c52d9f777bf6bc3",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/escape.js.map",
-        "sha256": "fa7cb18cad3b78f1e7c02de3a8f5ca84de3a5ecafafd9b85941ce4aaf45b8f20",
+        "sha256": "972750eb51ac21f0a82362b8bac15929c321a20deb1c1fc61c603cb7cabc1831",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/index.d.ts",
-        "sha256": "60d6bfd4f12c853ca58e0d1c7ff586a1e98cf999923c6bab006a4a376585fea1",
+        "sha256": "3c868f1cc56e99caa964a11f02233b12c3799daa8845abb2badc280f00d0c24e",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/index.d.ts.map",
-        "sha256": "392a382ab604b8da4e14656acf1e1f0e20feb97219471dccc6eff43043bdf5f6",
+        "sha256": "a555c44b11f56ff37e98dd165cff6128698a464157098abbad919c5c43a6ffa6",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/index.js",
-        "sha256": "3a1b002635ceba395e129af8cb390d6d85da6ff3009fdec6d6eddc33faa6257d",
+        "sha256": "995f9a5b340e1f039aed9e77df7b13a43fd9419547bd5f6e720b4da51d3a1a99",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/index.js.map",
-        "sha256": "cb3922ca48e9c5a20ed723f5a34c543c5ba0b07b000f9fd17f35da886d04b1f7",
+        "sha256": "c44b7396d852eac2b7d7c230634b37bdf44f19a3753f0b6a3238d18e76613200",
+        "mode": "0644"
+      },
+      {
+        "path": "dist/commonjs/index.min.js",
+        "sha256": "a7e56790882a6aec7f3dd4e30b44dce1b0fe513931bedb507e96f9fd4a1d7eef",
+        "mode": "0644"
+      },
+      {
+        "path": "dist/commonjs/index.min.js.map",
+        "sha256": "36eea9253966bfa56772a305a8bfaa76e8c0562445dbdc76e1437613591b7040",
         "mode": "0644"
       },
       {
@@ -93,82 +103,92 @@
       },
       {
         "path": "dist/commonjs/unescape.d.ts",
-        "sha256": "7d3795e78cdc9079f6b03c6f85145f469582795af61134bbcf0568ae2e1476fe",
+        "sha256": "182957a6e345c4f3812dedd10285aef0796e4bf51902f9ae4efd692cbbd0c8ae",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/unescape.d.ts.map",
-        "sha256": "abfe2f1734fed209151ad26c9c53d956b74aa5ae8ad72c17128e382a2ea75e18",
+        "sha256": "22203d8846bf02cdaf650fcab6ac74f09fea84e5b470d824dce7fbbaec597868",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/unescape.js",
-        "sha256": "62202d293ceb3484667a75ad0d0a72f4d418288809bed1abf8ecf226ab8146b4",
+        "sha256": "1fb19f9e439c62f0e6dee70b6c9f24e0a2fd629c3616f8fc237be0d791c549de",
         "mode": "0644"
       },
       {
         "path": "dist/commonjs/unescape.js.map",
-        "sha256": "694a1c73834c58803cc7a490d2293b4a93e25b545a7b7528a0c69446b24dc97c",
+        "sha256": "2f52b1ab1470f660676bf65cf49c62dee829dea4bd1a7d6aa0bdca4716449d6a",
         "mode": "0644"
       },
       {
         "path": "dist/esm/assert-valid-pattern.d.ts",
-        "sha256": "ff8872a24ed233ed9b80a521c1c5214ee996f4d649f537a1e8d12196d9f83d77",
+        "sha256": "69301d557a9e652e14baa3d90353ff5ad0eb0a0a96fb734a1543eef73d1377c5",
         "mode": "0644"
       },
       {
         "path": "dist/esm/assert-valid-pattern.d.ts.map",
-        "sha256": "6bda19e78c29faff99d261fb630e1b28ae01f61dd429861535834ae4fdbb9d59",
+        "sha256": "5b040fe338d22074eb30267a2f70a5640dece43763d488e69b75e40801ed161a",
         "mode": "0644"
       },
       {
         "path": "dist/esm/assert-valid-pattern.js",
-        "sha256": "90e8d3327d573b9d2391edf03dc7d50c1c0b468d720a4c0fb4a08a36ee5c50dc",
+        "sha256": "ea875c9dae10f57f1c88686f8ff4a297eaa254eb64f3be68cb607810c32ab4e9",
         "mode": "0644"
       },
       {
         "path": "dist/esm/assert-valid-pattern.js.map",
-        "sha256": "83dd43a7bb36f95e216c8473f43f731d9ce2d1a27cfc5246226efb8a1d5232d9",
+        "sha256": "d5499399014b80affbc7d33fa7ef1fc3c0d30d6dc6fa91c8cceffbcda3b7ce88",
         "mode": "0644"
       },
       {
         "path": "dist/esm/escape.d.ts",
-        "sha256": "64ca9306dbbeec3bda22d8bb01e139662f20c999ca0a0d2f103606f0a421021d",
+        "sha256": "1e40db3a637df5bbc991a9af4231a8a025dafc10798d9fd542ae663e85f3435a",
         "mode": "0644"
       },
       {
         "path": "dist/esm/escape.d.ts.map",
-        "sha256": "0043971cf1a598f23e931c98f8dc02fead0d2b74a57246163b3afcd23bde7725",
+        "sha256": "7f1b13bfc9faa9ac52d7abbbd32fdc6f765b0d424bf89e337c18eb83da7ba2d9",
         "mode": "0644"
       },
       {
         "path": "dist/esm/escape.js",
-        "sha256": "866b7036b62593530a94d0ba5e491ba35b9f41adbccf5cde6174638ad5377592",
+        "sha256": "a2dcc4392a45f80c36192c3c42fb165159227e63b7de8edcf45eec09aba8cc9d",
         "mode": "0644"
       },
       {
         "path": "dist/esm/escape.js.map",
-        "sha256": "7ec140e93af28e51adb5cc898661059e95d30369ab48258af0ade040871850ce",
+        "sha256": "d808d0f8813ba5c89673510346dada0b525d869739d258bc0c81782bc9de6150",
         "mode": "0644"
       },
       {
         "path": "dist/esm/index.d.ts",
-        "sha256": "60d6bfd4f12c853ca58e0d1c7ff586a1e98cf999923c6bab006a4a376585fea1",
+        "sha256": "3c868f1cc56e99caa964a11f02233b12c3799daa8845abb2badc280f00d0c24e",
         "mode": "0644"
       },
       {
         "path": "dist/esm/index.d.ts.map",
-        "sha256": "392a382ab604b8da4e14656acf1e1f0e20feb97219471dccc6eff43043bdf5f6",
+        "sha256": "a555c44b11f56ff37e98dd165cff6128698a464157098abbad919c5c43a6ffa6",
         "mode": "0644"
       },
       {
         "path": "dist/esm/index.js",
-        "sha256": "10de32724dc2c9971a1d6a4c3f78a992b8f5c8c1d140d7be092e9ca3eb0928d9",
+        "sha256": "89a8392d4e6e5edcb2ccf5db85ee469d5eb9eccc11ba92b42b86437f283b1858",
         "mode": "0644"
       },
       {
         "path": "dist/esm/index.js.map",
-        "sha256": "08cbc76bcb4a4fc203c2fc9d4d8a13342e7e3e2cbf14cab501a23041d08e7ddf",
+        "sha256": "57c30227fbb02ac490cf736d093eaa73978b21d85ee6312fcb55f130c120e6f7",
+        "mode": "0644"
+      },
+      {
+        "path": "dist/esm/index.min.js",
+        "sha256": "dec4003cf98acfd945ffb54724c4ba328e49df1935350f15426cb1e4015ff442",
+        "mode": "0644"
+      },
+      {
+        "path": "dist/esm/index.min.js.map",
+        "sha256": "8c253239538f604066bac49ea90b80b86c01bfcbea68f3eaa24711d77fe78c20",
         "mode": "0644"
       },
       {
@@ -178,27 +198,47 @@
       },
       {
         "path": "dist/esm/unescape.d.ts",
-        "sha256": "7d3795e78cdc9079f6b03c6f85145f469582795af61134bbcf0568ae2e1476fe",
+        "sha256": "182957a6e345c4f3812dedd10285aef0796e4bf51902f9ae4efd692cbbd0c8ae",
         "mode": "0644"
       },
       {
         "path": "dist/esm/unescape.d.ts.map",
-        "sha256": "abfe2f1734fed209151ad26c9c53d956b74aa5ae8ad72c17128e382a2ea75e18",
+        "sha256": "22203d8846bf02cdaf650fcab6ac74f09fea84e5b470d824dce7fbbaec597868",
         "mode": "0644"
       },
       {
         "path": "dist/esm/unescape.js",
-        "sha256": "be743543d520b616a924c9f58c1ff34413cc3bbb39d1ea4f234ce53b16a5554b",
+        "sha256": "6b524b58078c7d99c928e8654e04900c687ccb9216613d85798c9fe6a742b7bf",
         "mode": "0644"
       },
       {
         "path": "dist/esm/unescape.js.map",
-        "sha256": "b10d1a2b47b774062b670d303e63014f12dcab3b5a5d99713b32ea6f022cedfe",
+        "sha256": "89b66aa5ff60874fe7351d963963e0c1ca3f37f3efe025c17ad8cb6f8415f33c",
         "mode": "0644"
       },
       {
         "path": "package.json",
-        "sha256": "61fb2aeeb35887e9235d34ac6826005ee347406b93cc859e16d223bfdd2c8cca",
+        "sha256": "53befd64314191dca0cefa251dbd021ffea3be8cee438d16a1310438f79389a3",
+        "mode": "0644"
+      },
+      {
+        "path": "src/assert-valid-pattern.ts",
+        "sha256": "0962b23ac592c079b60567dea007e9b3172c527b6f2f28558813df959c7b2f6b",
+        "mode": "0644"
+      },
+      {
+        "path": "src/escape.ts",
+        "sha256": "f1ac73fc182a369344b4be596fdb8afe9b2b634d3c8edbcf977f59b568b30c97",
+        "mode": "0644"
+      },
+      {
+        "path": "src/index.ts",
+        "sha256": "609dc702d543b15fd7a1fbd966d34f5f37a40207e02a8dde8a99c185cd44ca65",
+        "mode": "0644"
+      },
+      {
+        "path": "src/unescape.ts",
+        "sha256": "06bb52a5747c269b64376a4035a4517bee38cde253d6d71362655d19cf802809",
         "mode": "0644"
       }
     ]
@@ -207,15 +247,15 @@
     {
       "name": "@eslint/config-array",
       "version": "0.21.2",
-      "artifact": "eslint-config-array-0.21.2-xirang-minimatch11-r2.tgz",
+      "artifact": "eslint-config-array-0.21.2-xirang-minimatch11-r3.tgz",
       "upstream": {
         "url": "https://registry.npmjs.org/@eslint/config-array/-/config-array-0.21.2.tgz",
         "integrity": "sha512-nJl2KGTlrf9GjLimgIru+V/mzgSK0ABCDQRvxw5BjURL7WfH5uoWmizbH7QB6MmnMBd8cIC9uceWnezL1VZWWw=="
       },
-      "integrity": "sha512-OgLMluK49qR89bXuBRYGUYSG8WPUH7vxbsHqsCPAxXQq7EjV30zsKOTJx6xL8SafX4qncdtrG/Rysogplf/t/w==",
+      "integrity": "sha512-dVWzNMfriATMd9cCMNCxCXxjgbAZd4r/DyHCgGG57Mnw0O7ZFAPcrmNv1XJVbIII/akciUi8EnYD1wxYP1EU0A==",
       "patch": {
-        "path": "patches/eslint-config-array-0.21.2-xirang-minimatch11-r2.patch",
-        "sha256": "758e25a260e1e93c2fa5b334c81018afdf011d6ec2364bb2724f94fc2574370c"
+        "path": "patches/eslint-config-array-0.21.2-xirang-minimatch11-r3.patch",
+        "sha256": "84f2917a0a1e9149014aca4fc065d9fe5bad4c01dd12fc552ef2e5f727d0899d"
       },
       "files": [
         {
@@ -230,17 +270,17 @@
         },
         {
           "path": "XIRANG-MODIFICATIONS.txt",
-          "sha256": "d4e6c0126ff84ee88244a738a3fece1519e27b649849559354bc0e71ff671886",
+          "sha256": "6c2b4f64a7a9ceabfa5433e0ce53f8a489cda4087d808a54803c23ddfb169641",
           "mode": "0644"
         },
         {
           "path": "dist/cjs/index.cjs",
-          "sha256": "36d765531ad9e4d697b0bef8ee6ea34332e4a228943e30a1aef02bb69abbed08",
+          "sha256": "0e4f7b2461abb88533ecf5aa6c533c61722143f3631f1f6fd34e12249a31e71f",
           "mode": "0644"
         },
         {
           "path": "dist/cjs/index.d.cts",
-          "sha256": "0d053762c68f66df738f56a6f9bb564d2cd876fcd0539bf8a8d9197fcc856eb7",
+          "sha256": "f5fd0cd2bfc6d22135651341ccac4ac6fb63d08a43ab66c4bb7afb1a8e6b82a2",
           "mode": "0644"
         },
         {
@@ -260,12 +300,12 @@
         },
         {
           "path": "dist/esm/index.d.ts",
-          "sha256": "e0e3901690dafccb36895f3f22fb4a001b9ece9a4769421c8db099474694d4a6",
+          "sha256": "4b4fcec7fd97a1ff2dedeed4c6ec09236025c17fa4dd10596cb9c2062dadc1bb",
           "mode": "0644"
         },
         {
           "path": "dist/esm/index.js",
-          "sha256": "0b706ff405ce8a295bdbb4669ef44fc214dab62c46955ed9aad72e92fc01bd29",
+          "sha256": "2560f6beaac671454625482075b5403bcd60e847d12e9dbc6726442f927a338c",
           "mode": "0644"
         },
         {
@@ -290,7 +330,7 @@
         },
         {
           "path": "package.json",
-          "sha256": "e86a0e7b4673192ee13b4502b84e6d53779ed74982e960853e6e0765b8ea90bf",
+          "sha256": "d44c262887ba8ab2258d76cbe631a6459c9e2a3b8d0edad3f1406321309e77e2",
           "mode": "0644"
         }
       ],
@@ -298,47 +338,47 @@
         {
           "path": "XIRANG-MODIFICATIONS.txt",
           "beforeSha256": null,
-          "afterSha256": "d4e6c0126ff84ee88244a738a3fece1519e27b649849559354bc0e71ff671886"
+          "afterSha256": "6c2b4f64a7a9ceabfa5433e0ce53f8a489cda4087d808a54803c23ddfb169641"
         },
         {
           "path": "dist/cjs/index.cjs",
           "beforeSha256": "08dd66541357c22c47f2cd1d526abc836b21e4ad18835e2792c65f9b4cbad593",
-          "afterSha256": "36d765531ad9e4d697b0bef8ee6ea34332e4a228943e30a1aef02bb69abbed08"
+          "afterSha256": "0e4f7b2461abb88533ecf5aa6c533c61722143f3631f1f6fd34e12249a31e71f"
         },
         {
           "path": "dist/cjs/index.d.cts",
           "beforeSha256": "86a097b5c2a86e311ff8d5060c962ac2bdbc11c7f72c044336310ae9b3b079a5",
-          "afterSha256": "0d053762c68f66df738f56a6f9bb564d2cd876fcd0539bf8a8d9197fcc856eb7"
+          "afterSha256": "f5fd0cd2bfc6d22135651341ccac4ac6fb63d08a43ab66c4bb7afb1a8e6b82a2"
         },
         {
           "path": "dist/esm/index.d.ts",
           "beforeSha256": "46c552c77cd53b1bc15262cf61b875120174d6798b8d6b441bd4c80186b3a54b",
-          "afterSha256": "e0e3901690dafccb36895f3f22fb4a001b9ece9a4769421c8db099474694d4a6"
+          "afterSha256": "4b4fcec7fd97a1ff2dedeed4c6ec09236025c17fa4dd10596cb9c2062dadc1bb"
         },
         {
           "path": "dist/esm/index.js",
           "beforeSha256": "0e9b40905950dc84f4e69d53833a354787a4558e06aaf5446ac0dd5cf0788c24",
-          "afterSha256": "0b706ff405ce8a295bdbb4669ef44fc214dab62c46955ed9aad72e92fc01bd29"
+          "afterSha256": "2560f6beaac671454625482075b5403bcd60e847d12e9dbc6726442f927a338c"
         },
         {
           "path": "package.json",
           "beforeSha256": "b42773cfa9a04f5cd7b0825ba8fe29a95aea7b1a1e31017b3628077f6ec1e020",
-          "afterSha256": "e86a0e7b4673192ee13b4502b84e6d53779ed74982e960853e6e0765b8ea90bf"
+          "afterSha256": "d44c262887ba8ab2258d76cbe631a6459c9e2a3b8d0edad3f1406321309e77e2"
         }
       ]
     },
     {
       "name": "@eslint/eslintrc",
       "version": "3.3.7",
-      "artifact": "eslint-eslintrc-3.3.7-xirang-minimatch11-r2.tgz",
+      "artifact": "eslint-eslintrc-3.3.7-xirang-minimatch11-r3.tgz",
       "upstream": {
         "url": "https://registry.npmjs.org/@eslint/eslintrc/-/eslintrc-3.3.7.tgz",
         "integrity": "sha512-F42g89Qd5oAWtp0k0nnSrjziAKza7w8SVT4mStc18LZMaRb4J1HQAHLCalEtDCxrTuksx7NU9qsmeLwpOfPqWw=="
       },
-      "integrity": "sha512-dONwCDhjR7t/qXbvoB0jJXUnwQ1TINgsJO7bEP2+vG9eGj1hVetzg20p5wnJHLpNIPU45UAhgID23s3n84gkaQ==",
+      "integrity": "sha512-XX5zDveuyZIqcGEdto1vsiPdiyDAy6cwBJz+vpg68pz972JHqYr4E0nm1xiNVKEAn2tZq8jZhiWYH0Kxymnlpg==",
       "patch": {
-        "path": "patches/eslint-eslintrc-3.3.7-xirang-minimatch11-r2.patch",
-        "sha256": "73f053b887bf4784ea4d2d0373777c969a67c0a1c48d2c05e2e55efe26bfcc02"
+        "path": "patches/eslint-eslintrc-3.3.7-xirang-minimatch11-r3.patch",
+        "sha256": "c9b4f36833e3a313c5e4eb307ac148f0ce3952c9228cb1c316334cbd469469a6"
       },
       "files": [
         {
@@ -353,7 +393,7 @@
         },
         {
           "path": "XIRANG-MODIFICATIONS.txt",
-          "sha256": "cf74b2e0fbefb73a132b792256cdce4e7456bbaaad1ff779825330fe4d4972ab",
+          "sha256": "b801c4a491a2517a791c62c1244f47935e6806bd66da0c58f26eced1500469be",
           "mode": "0644"
         },
         {
@@ -428,7 +468,7 @@
         },
         {
           "path": "lib/config-array/override-tester.js",
-          "sha256": "ae7c9f1aacfb928c3be3f37e719f55cca4375e90c858728d8b61e3afdb8df54d",
+          "sha256": "3892fdb78362fd13508ec3276ed18b703180f4a772732d869f79d1ac2ecdf77f",
           "mode": "0644"
         },
         {
@@ -493,7 +533,7 @@
         },
         {
           "path": "package.json",
-          "sha256": "0148ac1c138f72748cec80f424aff99ecd9b1086c868ae68926a04ea9a164d8f",
+          "sha256": "284e4ce23cb0dacd434f8c00d30bd7942689fd6af3b56e8eea0253917a5e1ae0",
           "mode": "0644"
         },
         {
@@ -506,32 +546,32 @@
         {
           "path": "XIRANG-MODIFICATIONS.txt",
           "beforeSha256": null,
-          "afterSha256": "cf74b2e0fbefb73a132b792256cdce4e7456bbaaad1ff779825330fe4d4972ab"
+          "afterSha256": "b801c4a491a2517a791c62c1244f47935e6806bd66da0c58f26eced1500469be"
         },
         {
           "path": "lib/config-array/override-tester.js",
           "beforeSha256": "2aef71cc401e776a9a9f531619ff6a7dbd90cfbbf46afad1c9bdeb566879e69c",
-          "afterSha256": "ae7c9f1aacfb928c3be3f37e719f55cca4375e90c858728d8b61e3afdb8df54d"
+          "afterSha256": "3892fdb78362fd13508ec3276ed18b703180f4a772732d869f79d1ac2ecdf77f"
         },
         {
           "path": "package.json",
           "beforeSha256": "764fdc3e4eb545eb1f75d21ddfd8cad02c2c8a8e8ced548302d48dbb359c97aa",
-          "afterSha256": "0148ac1c138f72748cec80f424aff99ecd9b1086c868ae68926a04ea9a164d8f"
+          "afterSha256": "284e4ce23cb0dacd434f8c00d30bd7942689fd6af3b56e8eea0253917a5e1ae0"
         }
       ]
     },
     {
       "name": "@typescript-eslint/typescript-estree",
       "version": "8.74.0",
-      "artifact": "typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r2.tgz",
+      "artifact": "typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r3.tgz",
       "upstream": {
         "url": "https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.74.0.tgz",
         "integrity": "sha512-wL348k6l92DNG+kPP5rVpKwNBoz7a3xRZy3TPKc1uymQttd7u7gcMv3eENmcuh4CjC4mO3FTM0DYstFXMyDLuw=="
       },
-      "integrity": "sha512-8JSxoKCtPy9xg+ilGEChCbAZF3dKHvuoWrg+V3341EAwfmfAoiG5UQSjmtBteOE7xYeMrEbST/T9aySJSHWLkQ==",
+      "integrity": "sha512-3QqyW12v8JRBvE7l2v69iiwsnbqMTsoX9/wzG0+N08qIClE7UTkkVyWKJYFzid74Dnx8kLqYLXt/WrrRIuXpDA==",
       "patch": {
-        "path": "patches/typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r2.patch",
-        "sha256": "bcfbef83a44aca66adaf9a6be03452e4be6f37b8bba736645640c9629f93a2fe"
+        "path": "patches/typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r3.patch",
+        "sha256": "b09a23e645c72fb2133ad545c5ad658416cb5cba11c55eedcaa38bc098b62c9b"
       },
       "files": [
         {
@@ -546,7 +586,7 @@
         },
         {
           "path": "XIRANG-MODIFICATIONS.txt",
-          "sha256": "b7d77d333f51ba91e46b2214befaa3bea86ed3ef30c15e9b03eb7953a3f3833a",
+          "sha256": "ccda1b45e5af666620b33cde624708465d01fef6867341d97e0528da38a48978",
           "mode": "0644"
         },
         {
@@ -1111,7 +1151,7 @@
         },
         {
           "path": "package.json",
-          "sha256": "3e49bcd11a23ddce2234ede43798a99abde0be2b7e2d29a5e9e0a53b4706e89d",
+          "sha256": "581b0a2d666e09cda283959550b11ef12e2b2567899fb102731ded84b43bf85f",
           "mode": "0644"
         }
       ],
@@ -1119,27 +1159,27 @@
         {
           "path": "XIRANG-MODIFICATIONS.txt",
           "beforeSha256": null,
-          "afterSha256": "b7d77d333f51ba91e46b2214befaa3bea86ed3ef30c15e9b03eb7953a3f3833a"
+          "afterSha256": "ccda1b45e5af666620b33cde624708465d01fef6867341d97e0528da38a48978"
         },
         {
           "path": "package.json",
           "beforeSha256": "1414e9cdb9d59e97523d03a06e644a3b369f8ce371fcc50be381e195b1ecb785",
-          "afterSha256": "3e49bcd11a23ddce2234ede43798a99abde0be2b7e2d29a5e9e0a53b4706e89d"
+          "afterSha256": "581b0a2d666e09cda283959550b11ef12e2b2567899fb102731ded84b43bf85f"
         }
       ]
     },
     {
       "name": "eslint",
       "version": "9.39.4",
-      "artifact": "eslint-9.39.4-xirang-minimatch11-r2.tgz",
+      "artifact": "eslint-9.39.4-xirang-minimatch11-r3.tgz",
       "upstream": {
         "url": "https://registry.npmjs.org/eslint/-/eslint-9.39.4.tgz",
         "integrity": "sha512-XoMjdBOwe/esVgEvLmNsD3IRHkm7fbKIUGvrleloJXUZgDHig2IPWNniv+GwjyJXzuNqVjlr5+4yVUZjycJwfQ=="
       },
-      "integrity": "sha512-xr1gCKZnKLoaA4Vgz241KSAiYqvOTEJHAUipobWXwpWkzjWYTjBqI/qEM2r+rDnxrfXmu+ayWG9SFMq3V6r/Mw==",
+      "integrity": "sha512-evJYsNZ/vZSogoXX9ITWtUjYoA+oJYtIKvJzXSAnHCam0BHC19InblIlO7N+CAa9myL4z5Fcj7rvWqAWzxciqw==",
       "patch": {
-        "path": "patches/eslint-9.39.4-xirang-minimatch11-r2.patch",
-        "sha256": "2114a243d2637b684d1c0dfad4322ac06c6e29a4faa739a8113df38302fdeeb4"
+        "path": "patches/eslint-9.39.4-xirang-minimatch11-r3.patch",
+        "sha256": "49d30a1e766b2e8b78c5d1d1b377525a680abf61efdcd292a0e5c00189fd4ae0"
       },
       "files": [
         {
@@ -1154,7 +1194,7 @@
         },
         {
           "path": "XIRANG-MODIFICATIONS.txt",
-          "sha256": "eaa71168581669a033033da81e074da1028494ebd7d8b8c0c4a06a981369a313",
+          "sha256": "952982b8eacf886b054bd901c70411ab53c443b03ae858e38a3b828c279e84c1",
           "mode": "0644"
         },
         {
@@ -3274,7 +3314,7 @@
         },
         {
           "path": "package.json",
-          "sha256": "de1d1711b9707f8d6c3ba27ace01b4209491a849a381bc321a460ce7c2f9313f",
+          "sha256": "c0e04d6b711721906adb48a1e2489957cad70aea88e1b20b51d5692fb525bb00",
           "mode": "0644"
         }
       ],
@@ -3282,27 +3322,27 @@
         {
           "path": "XIRANG-MODIFICATIONS.txt",
           "beforeSha256": null,
-          "afterSha256": "eaa71168581669a033033da81e074da1028494ebd7d8b8c0c4a06a981369a313"
+          "afterSha256": "952982b8eacf886b054bd901c70411ab53c443b03ae858e38a3b828c279e84c1"
         },
         {
           "path": "package.json",
           "beforeSha256": "80a7caf2adf34963e47b32a1e75157de6d6814c3ae5a9d90358ddd9364833fe7",
-          "afterSha256": "de1d1711b9707f8d6c3ba27ace01b4209491a849a381bc321a460ce7c2f9313f"
+          "afterSha256": "c0e04d6b711721906adb48a1e2489957cad70aea88e1b20b51d5692fb525bb00"
         }
       ]
     },
     {
       "name": "eslint-plugin-jsx-a11y",
       "version": "6.10.2",
-      "artifact": "eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r2.tgz",
+      "artifact": "eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r3.tgz",
       "upstream": {
         "url": "https://registry.npmjs.org/eslint-plugin-jsx-a11y/-/eslint-plugin-jsx-a11y-6.10.2.tgz",
         "integrity": "sha512-scB3nz4WmG75pV8+3eRUQOHZlNSUhFNq37xnpgRkCCELU3XMvXAxLk1eqWWyE22Ki4Q01Fnsw9BA3cJHDPgn2Q=="
       },
-      "integrity": "sha512-0bAGXU0tG/hRmcC8is2sb4tajxrUpJo92gS1ioII8i7Wb0AuvGhv3Wg1YV9izVJO0bLXJSe7K75SA/AiX5vZzw==",
+      "integrity": "sha512-MZSLxL8jQnRRpYXUTTkiPiTrH/Z4EkvekV+Jj/aHFLw4suZ0guC3DUkvZKGcPfGY13RGQYDs7HloeGDTFF42lQ==",
       "patch": {
-        "path": "patches/eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r2.patch",
-        "sha256": "39e98c0627e4e68c4411afd932781d4fdf598ce73e4f5b16330a31368fed5606"
+        "path": "patches/eslint-plugin-jsx-a11y-6.10.2-xirang-minimatch11-r3.patch",
+        "sha256": "7a0b2b6501d0aedbebae743b0dd1f59190d7ce6e20a6c192905f4d668944993b"
       },
       "files": [
         {
@@ -3332,7 +3372,7 @@
         },
         {
           "path": "XIRANG-MODIFICATIONS.txt",
-          "sha256": "6466e00b97e07a57e0ab88c794f529b647880222a5873b48e6c3b2e354ca286e",
+          "sha256": "16122871c91d1ce41691718a9e8e6eb62b667bec7689ab09ed624808da952bd0",
           "mode": "0644"
         },
         {
@@ -4437,12 +4477,12 @@
         },
         {
           "path": "lib/util/mayContainChildComponent.js",
-          "sha256": "17cea1b02ffceab9e7f295d20925b8cefd7845305ff81b580d28832ae6adf5c3",
+          "sha256": "70c0b048d8cfbc3926e090f84f19d24f4e2ccfdb90c6f9887a1a9c0a48b653d4",
           "mode": "0644"
         },
         {
           "path": "lib/util/mayHaveAccessibleLabel.js",
-          "sha256": "0e5efd9dfe2b2104b4b7aaf6c8d1eb9c8fcaaef6e3dc669b8e27a49a4218d24d",
+          "sha256": "97a1abb96f7153f73420db88d2620ab09b7d8d3cb5a4b332c6980a2f08598398",
           "mode": "0644"
         },
         {
@@ -4452,7 +4492,7 @@
         },
         {
           "path": "package.json",
-          "sha256": "9cf645fe5a3a8b7ace3f2f8cbcbcbb32881e1b6c636b543d04586fd27f02b55f",
+          "sha256": "96d0d2d636f1f361ae9b69a3fca7c807c66bec67dfdc937291ed77a0a4fa1c16",
           "mode": "0644"
         }
       ],
@@ -4460,22 +4500,22 @@
         {
           "path": "XIRANG-MODIFICATIONS.txt",
           "beforeSha256": null,
-          "afterSha256": "6466e00b97e07a57e0ab88c794f529b647880222a5873b48e6c3b2e354ca286e"
+          "afterSha256": "16122871c91d1ce41691718a9e8e6eb62b667bec7689ab09ed624808da952bd0"
         },
         {
           "path": "lib/util/mayContainChildComponent.js",
           "beforeSha256": "d2a7fd3e513a42ab781543d6529776950f240249f9367f94899dbc9258e198d0",
-          "afterSha256": "17cea1b02ffceab9e7f295d20925b8cefd7845305ff81b580d28832ae6adf5c3"
+          "afterSha256": "70c0b048d8cfbc3926e090f84f19d24f4e2ccfdb90c6f9887a1a9c0a48b653d4"
         },
         {
           "path": "lib/util/mayHaveAccessibleLabel.js",
           "beforeSha256": "e765378d87cca48ac64e76967edfb33c52a9423c6822fd048024c88296ba9a2b",
-          "afterSha256": "0e5efd9dfe2b2104b4b7aaf6c8d1eb9c8fcaaef6e3dc669b8e27a49a4218d24d"
+          "afterSha256": "97a1abb96f7153f73420db88d2620ab09b7d8d3cb5a4b332c6980a2f08598398"
         },
         {
           "path": "package.json",
           "beforeSha256": "952fc60d13cacdc35cef8234832187672822a10b6767da4f8596b97eb3f2cecc",
-          "afterSha256": "9cf645fe5a3a8b7ace3f2f8cbcbcbb32881e1b6c636b543d04586fd27f02b55f"
+          "afterSha256": "96d0d2d636f1f361ae9b69a3fca7c807c66bec67dfdc937291ed77a0a4fa1c16"
         }
       ]
     }

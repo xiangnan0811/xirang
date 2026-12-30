@@ -187,10 +187,12 @@ PostCSS 8.5.32 起声明 `nanoid` `^3.3.20`，根 override 仍锁定已核的 3.
 
 ### lint 依赖的本地可重复修补
 
-五个固定父包通过根 `devDependencies` 的本地 tarball 声明使用官方 minimatch 11.0.10。
-本地归档修订 `r2` 延续 [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249)
-的兼容修补，并修复 [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)
-与 [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)。受影响的父包如下。
+五个固定父包通过根 `devDependencies` 的本地 tarball 声明使用官方 minimatch 11.0.31。
+归档修订 `r3` 修复 [GHSA-p9q2-3w37-w9wr](https://github.com/advisories/GHSA-p9q2-3w37-w9wr)，
+按上游声明将 `@isaacs/nonrecursive-glob-match` 和 `brace-expansion` 分别锁定为 1.1.14 和 5.1.6。
+原有 [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) 的兼容修补、
+[GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw) 与
+[GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4) 的修复均保留。
 ESLint 9.39.4、config-array 0.21.2、eslintrc 3.3.7、jsx-a11y 6.10.2 和
 typescript-estree 8.74.0。三个 scoped 父包的 override 引用同名根声明；保留真实
 上游 name/version、许可证和其他包语义，不依赖安装后修改器或 matcher 兼容层。
@@ -216,7 +218,7 @@ python3 scripts/build-lint-dependency-patches.py --work-dir "$PATCH_WORK/build" 
 typescript-estree 8.74.0 迁移时重新核对了其官方归档身份及 TypeScript ESLint 8.74.0
 的五条 ESLint peer requester 和四条 estree dependency requester，以及 react-refresh 0.5.8
 的 ESLint peer；空文件配方仍只改包清单与附加说明。上游 8.74.0 已将声明改为 minimatch `^11.0.1`，
-该范围仍允许受上述公告影响的 11.0.1–11.0.7，也不受本校验约束，因此继续以本地归档精确声明 11.0.10。
+该范围仍允许受上述公告影响的旧版本，因此继续以本地归档精确声明 11.0.31。
 8.74.0 新增的 `@typescript/native` 是可选 peer，本项目未安装也未启用该后端。
 迁移时同时更新生成器与安装校验器的官方输入固定值，并让 `package.json` 和锁文件指向同一新归档。
 config-array 的 matcher 类型采用 v11 公开接口；匹配语义也按 v11，不模拟完整 v3 行为。

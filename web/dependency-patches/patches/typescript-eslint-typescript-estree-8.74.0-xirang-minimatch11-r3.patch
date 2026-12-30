@@ -1,9 +1,9 @@
 --- package/XIRANG-MODIFICATIONS.txt
 +++ package/XIRANG-MODIFICATIONS.txt
 @@ -0,0 +1,16 @@
-+Xirang local dependency modification, revision 2
++Xirang local dependency modification, revision 3
 +Migration advisory: GHSA-g3hv-75wg-m249
-+Matcher update advisories: GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4
++Matcher update advisories: GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4, GHSA-p9q2-3w37-w9wr
 +Upstream package: @typescript-eslint/typescript-estree@8.74.0
 +Upstream URL: https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.74.0.tgz
 +Upstream integrity: sha512-wL348k6l92DNG+kPP5rVpKwNBoz7a3xRZy3TPKc1uymQttd7u7gcMv3eENmcuh4CjC4mO3FTM0DYstFXMyDLuw==
@@ -13,8 +13,8 @@
 +  XIRANG-MODIFICATIONS.txt
 +  package.json
 +
-+The declared minimatch dependency is 11.0.10. Changed imports and types use
-+its public API and types; matching follows minimatch 11.0.10 semantics.
++The declared minimatch dependency is 11.0.31. Changed imports and types use
++its public API and types; matching follows minimatch 11.0.31 semantics.
 +Older minimatch APIs and matching behavior are not emulated. Compatibility
 +is assessed against this repository's actual consumers and configurations.
 --- package/package.json
@@ -24,7 +24,7 @@
      "@typescript-eslint/visitor-keys": "8.74.0",
      "debug": "^4.4.3",
 -    "minimatch": "^11.0.1",
-+    "minimatch": "11.0.10",
++    "minimatch": "11.0.31",
      "semver": "^7.7.3",
      "tinyglobby": "^0.2.15",
      "ts-api-utils": "^2.5.0"
@@ -34,7 +34,7 @@
      "attw-check": "pnpm -w exec nx attw-check"
 +  },
 +  "x-xirang-patch": {
-+    "revision": 2,
++    "revision": 3,
 +    "advisory": "GHSA-g3hv-75wg-m249",
 +    "upstreamVersion": "8.74.0"
    }
