@@ -161,6 +161,109 @@ func TestCronTriggerReleasesLocalOwnershipWhenDurableClaimErrors(t *testing.T) {
 	}
 }
 
+func TestCancelQueuedCronRespectsActiveOwner(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		db := openManagerTestDB(t)
+		manager := NewManager(db, stubExecutorFactory{executor: &successExecutor{}}, nil, nil, nil, nil, 8, 90)
+		shutdownManagerOnCleanup(t, manager)
+		entity := seedTaskForManagerTest(t, db)
+		now := time.Now().UTC()
+		queued, err := manager.ensureCronOccurrence(t.Context(), entity.ID, now.Add(-time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease := now.Add(time.Hour)
+		run := model.TaskRun{TaskID: entity.ID, TriggerType: "manual", Status: model.TaskRunStatusPending, ExecutionOwnerID: "foreign", ExecutionLeaseUntil: &lease}
+		if err := db.Create(&run).Error; err != nil {
+			t.Fatal(err)
+		}
+		if local {
+			// The local cron callback takes its slot before claiming dispatch.
+			_, ownership, claimed := manager.claimPendingRunOwnership(entity.ID)
+			if !claimed {
+				t.Fatal("local admission failed")
+			}
+			defer manager.releasePendingRunAdmission(ownership)
+			defer manager.pendingRuns.CompareAndDelete(entity.ID, ownership)
+		}
+		if err := manager.Cancel(entity.ID); !errors.Is(err, errTaskCancelConflict) {
+			t.Fatalf("local=%t: expected ownership conflict, got %v", local, err)
+		}
+		if err := db.First(&queued, queued.ID).Error; err != nil || queued.State != model.TaskCronOccurrenceStateQueued {
+			t.Fatalf("local=%t: queue changed on conflict: %+v err=%v", local, queued, err)
+		}
+		if err := db.First(&run, run.ID).Error; err != nil || run.Status != model.TaskRunStatusPending || run.ExecutionOwnerID != "foreign" {
+			t.Fatalf("local=%t: foreign reservation changed: status=%s err=%v", local, run.Status, err)
+		}
+	}
+}
+
+func TestCancelQueuedCronPreservesNextSchedule(t *testing.T) {
+	for _, status := range []TaskStatus{StatusPending, StatusSuccess, StatusFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			db := openManagerTestDB(t)
+			exec := &successExecutor{}
+			manager := NewManager(db, stubExecutorFactory{executor: exec}, nil, taskscheduler.NewCronScheduler(), nil, nil, 8, 90)
+			shutdownManagerOnCleanup(t, manager)
+			entity := seedTaskForManagerTest(t, db)
+			due := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+			skip := status == StatusFailed
+			if err := db.Model(&entity).Updates(map[string]any{
+				"status": string(status), "enabled": true, "cron_spec": "@every 1h", "next_run_at": due,
+				"skip_next": skip, "last_error": "previous outcome",
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.SyncSchedule(entity); err != nil {
+				t.Fatal(err)
+			}
+			other := seedUniqueCancellationTask(t, db, StatusPending)
+			unrelated, err := manager.ensureCronOccurrence(t.Context(), other.ID, due)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.ensureCronOccurrence(t.Context(), entity.ID, due.Add(-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.Cancel(entity.ID); err != nil {
+				t.Fatal(err)
+			}
+			var after model.Task
+			if err := db.First(&after, entity.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			next := cronutil.NextAfter("@every 1h", due)
+			if after.Status != string(status) || after.LastError != "previous outcome" || !after.Enabled || after.SkipNext != skip || after.NextRunAt == nil || !after.NextRunAt.Equal(*next) {
+				t.Fatalf("queue cancellation changed prior outcome or schedule: status=%s next=%v skip=%v", after.Status, after.NextRunAt, after.SkipNext)
+			}
+			var canceled int64
+			if err := db.Model(&model.TaskCronOccurrence{}).Where("task_id = ? AND state = ? AND task_run_id IS NULL", entity.ID, model.TaskCronOccurrenceStateCanceled).Count(&canceled).Error; err != nil || canceled != 2 {
+				t.Fatalf("canceled=%d err=%v", canceled, err)
+			}
+			if err := db.First(&unrelated, unrelated.ID).Error; err != nil || unrelated.State != model.TaskCronOccurrenceStateQueued {
+				t.Fatalf("unrelated occurrence changed: %+v err=%v", unrelated, err)
+			}
+			if err := manager.Cancel(entity.ID); err == nil {
+				t.Fatal("empty queue reported a second cancellation")
+			}
+			if err := manager.TriggerFromScheduler(entity.ID, due); err != nil {
+				t.Fatal(err)
+			}
+			var runs int64
+			if err := db.Model(&model.TaskRun{}).Where("task_id = ?", entity.ID).Count(&runs).Error; err != nil || runs != 0 {
+				t.Fatalf("late callback resurrected canceled intent: runs=%d err=%v", runs, err)
+			}
+			if err := manager.TriggerFromScheduler(entity.ID, *next); err != nil {
+				t.Fatal(err)
+			}
+			manager.taskWG.Wait()
+			if (!skip && exec.Calls() != 1) || (skip && exec.Calls() != 0) {
+				t.Fatalf("next schedule executed %d times with skip=%v", exec.Calls(), skip)
+			}
+		})
+	}
+}
+
 func TestSyncScheduleQueuesOverdueIntentWithoutDowntimeSkip(t *testing.T) {
 	db := openManagerTestDB(t)
 	exec := &successExecutor{}
@@ -671,6 +774,31 @@ func runCronClaimCompetition(t *testing.T, db *gorm.DB) {
 	}
 	if got := exec.Calls(); got != 1 {
 		t.Fatalf("PostgreSQL competition executor calls=%d, want one", got)
+	}
+
+	// A dispatch lease alone is not an execution. Interleave cancellation
+	// between a second Core's claim and reservation, then try the stale claim.
+	due := scheduledAt.Add(time.Hour)
+	queued, err := second.ensureCronOccurrence(t.Context(), taskEntity.ID, due)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := second.claimCronOccurrence(t.Context(), queued.ID); err != nil || !claimed {
+		t.Fatalf("claim=%v err=%v", claimed, err)
+	}
+	if err := first.Cancel(taskEntity.ID); err != nil {
+		t.Fatal(err)
+	}
+	requested := model.TaskRun{TaskID: taskEntity.ID, TriggerType: "cron", Status: model.TaskRunStatusPending, CronScheduledAt: &due, CronOccurrenceID: queued.ID}
+	if _, err := second.reserveTaskRun(t.Context(), taskEntity.NodeID, requested); !errors.Is(err, errCronOccurrenceClaimed) {
+		t.Fatalf("stale dispatch claim should lose reservation: %v", err)
+	}
+	var settled model.TaskCronOccurrence
+	if err := db.First(&settled, queued.ID).Error; err != nil || settled.State != model.TaskCronOccurrenceStateCanceled || settled.TaskRunID != nil || settled.DispatchOwnerID != "" || settled.DispatchLeaseUntil != nil {
+		t.Fatalf("canceled claim: %+v err=%v", settled, err)
+	}
+	if err := db.Model(&model.TaskRun{}).Where("task_id = ?", taskEntity.ID).Count(&runCount).Error; err != nil || runCount != 1 {
+		t.Fatalf("reservation leaked a second run: count=%d err=%v", runCount, err)
 	}
 	for name, manager := range map[string]*Manager{"first": first, "second": second} {
 		if _, loaded := manager.pendingRuns.Load(taskEntity.ID); loaded {

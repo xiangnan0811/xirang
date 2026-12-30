@@ -14,6 +14,8 @@
 - Cron 在写入前验证；历史坏 Cron 只隔离该任务并留诊断，不阻断全部启动。配置已保存而即时同步调度失败时返回明确“已保存”的 503，不用旧全行回滚；周期调和恢复调度。
 - `GET /api/v1/tasks` 与 `GET /api/v1/tasks/:id` 在同一只读快照事务（`runTaskReadTx` -> `withReadonlySnapshot` / `database.WithReadonlySnapshot`：SQLite 使用延迟读 `BEGIN` 绕过 `_txlock=immediate` 写锁竞争，PostgreSQL 使用 `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`）内统一执行归属过滤、任务查询、运行中进度查询以及版本化/预览摘要读取：`List` 仅返回 `tasks.archived_at IS NULL` 的未归档任务（即排除已归档任务），`Get` 在快照内执行 operator `ownershipNodeFilter(c, tx)`；同时 `GET /api/v1/tasks/:id`、`GET /api/v1/tasks/:id/logs` 与 `GET /api/v1/tasks/:id/runs` 仍保留对有权限查看的已归档任务及其运行和日志历史的只读访问。
 - 列表和详情的 `has_active_run` 明确给出布尔值，包括无活动运行时的 `false`；只统计当前任务的正数当前节点快照且状态属于活动集合的运行。进度是独立的可选字段，`0` 是有效进度，不能用是否有进度推断活动状态。部分写入响应在无法确定时省略活动标记；客户端仅在旧服务端未提供标记时兼容以进度推断。详情可返回已归档任务，其 `archived_at` 映射为归档状态，不能将其当作活动列表中的任务。
+- 列表和详情在同一授权快照中返回布尔值 `has_queued_execution`，表示该任务有已排队、尚未关联运行的定时执行。它可与 `has_active_run` 同时为真。仅排队时不虚构运行状态、开始时间或进度。写响应可省略，旧响应缺失时不推断排队。
+- `POST /api/v1/tasks/:id/cancel` 按任务 ID 取消当前活动执行和已排队的定时执行，保留未来计划。只有排队项时，初始待执行或已结束的任务可取消，清除对应调度租约，保留原任务结果、跳过下次标记和调度游标。迟到的同一时刻回调不能重新投递。没有可取消的执行时不报告成功，不能绕过其他执行所有者的有效租约。确认时说明任务范围与计划保留，提交后重新读取状态。
 - `POST /api/v1/tasks/:id/pause` 在 `cancel_running=true` 时覆盖所有可取消的活动执行（包括 retrying、待执行/链式执行及任务状态已成功但恢复运行仍活动的情况）。暂停配置先持久化；若取消遇到并发冲突或执行服务不可用，分别返回安全的 409 或 503，并明确说明任务已暂停但取消未完成。调用者应检查运行状态，不得把失败响应当作暂停已回滚或取消已完成；原始错误仍可供内部识别。`POST /api/v1/tasks/:id/restore` 仅在请求体为空或仅含 ASCII JSON 空白字符（`" \t\r\n"`）时默认使用空 `target_path`；对非空请求体严格校验 JSON 对象，拒绝格式错误、`null`、非对象负载、重复键、未知键或大小写变体键、非字符串 `target_path`、尾随 token 及超限 body，均返回 `400 Bad Request`。
 - API 只公开白名单 `executor_settings`、`executor_secrets_configured`，不输出原始 `executor_config`。Restic 排除规则 `[]` 显式清空；密码空值保留，非空替换保留原始字节（包括空白）。仅重命名等更新保留 Rclone 带宽/并发配置。
 - 任务创建和更新均加密写入非空白 `executor_config`。Core 完成 Restic 兼容转换后、启动服务和调度前，将残留明文原样加密，包括已归档任务。存储加密只更新该列，保留 `updated_at`、任务修订和关联；已有密文沿用原格式。需要改写旧配置时必须显式配置持久 `DATA_ENCRYPTION_KEY`，开发模式的进程临时密钥也不用于改写。读写或加密失败时拒绝启动，重启会继续处理残留记录。升级操作和历史副本边界见[敏感字段保护](../../admin/security.md#敏感字段保护)。
@@ -52,28 +54,39 @@
 
 ### Cron 展示与时间基准
 
-任务表格和卡片对定时任务展示一次原表达式和时间基准。仅在语义确定时补充自然语言说明，不用重复原表达式的句子占位，手动任务不添加。
-未带时区前缀的任务调度使用 UTC；`TZ=`/`CRON_TZ=` 表达式使用其指定时区。
-服务端 `nextRunAt` 是下次运行依据，不用浏览器时区或前端估算覆盖。
+任务表格和卡片对定时任务展示原表达式和时间基准，手动任务不添加调度说明。服务端
+`nextRunAt` 是下次运行依据。任务和策略的表达式没有时区前缀时按 UTC 执行，带
+`TZ=` 或 `CRON_TZ=` 时按指定时区执行。报告计划使用服务端本地时间，不接受时区前缀。
 
-自然语言只解释恰好五段且日/月均为 `*` 的确定模式：每分钟、1–59 分钟步长、
-每小时指定 0–59 分钟、1–23 小时步长、每日固定 0–23 时/0–59 分，以及固定时间
-或分钟步长配合 0–6 的纯数字 weekday 列表。其余日/月限制、范围、名称、分钟/小时
-列表、越界、descriptor、时区前缀、六段均原样回退表达式；空白/null/undefined 显示
-未配置。不把后端支持解析等同于前端支持解释，切换语言即时更新相同表达式。
-策略沿用原说明位置，不添加重复信息。
+新任务首次选择定时时，默认在浏览器当地每天 02:00 执行。例如上海浏览器生成
+`CRON_TZ=Asia/Shanghai 0 2 * * *`。浏览器时区为 UTC 或无法取得可用时区时，生成
+`0 2 * * *`。任务和策略从空计划或未指定时区的间隔计划切换到日、周、月计划时，
+默认选择可用的浏览器时区。切回间隔计划时撤销自动选择，用户明确选择的时区保留。
+打开已有计划不会转换时区。编辑已有无前缀的日历计划仍沿用 UTC，带前缀的计划保留
+原时区，直至用户主动更改。任务切回手动时显式提交空字符串。
 
-任务/策略 CronGenerator 的编辑预估只使用浏览器时钟和 UTC，不覆盖服务端 `nextRunAt`，
-也不保证实际执行。有限语法为恰好五段：分钟/小时支持 `*`、范围内整数及从字段 0
-开始对齐的 `*/N`（分钟步长 1–59、小时步长 1–23）；日为 `*` 或 1–31，月为 `*`
-或 1–12，周为 `*` 或 0–6 的整数逗号列表。日/周均受限时取 OR，否则只约束非 `*`
-的一项；跳过不存在的日期，返回严格晚于浏览器当前时间的最早 UTC 整分钟。
-仅搜索到当前 UTC 日历时间加五年（不含上界）；没有结果不表示永久不运行。
-名称、范围、descriptor、显式时区、六段及其他不支持语法明确显示无法预估，
-不因此拒绝服务端可接受的配置。预估按 UTC 标注，中英切换即时更新；可见页面每秒
-采样分钟变化，恢复可见或聚焦时即使仍处于同一分钟也刷新，支持浏览器时钟前后跳；
-隐藏期间的父级重渲染不得导致返回后预估持续空白；不逐分钟自动播报。
-当 `CronGenerator` 处于非 `custom` 可视化构建模式且当前参数组合无效时，通过 `hasUnresolvedInvalidBuilder` 在面板折叠/重开间保持无效态（仅在有效编辑、切至 `custom`、点击预设、手动输入、外部非自身 `value` 变化或 `disabled` 转为 `true` 时清除，且在依赖 `disabled` 转为 `true` 或外部非自身 `value` 重置时通过 `syncBuilderFromCron` 将 `builderState` 复位为 `{ ...DEFAULT_BUILDER_STATE, ...parseCronBuilderState(value) }`，避免清空计划重新启用后残留旧无效构建器字段），`CronGenerator` 将表单重载/保存冻结属性 `busy`（`controlsDisabled = Boolean(disabled || busy)`）与依赖禁用 `disabled`（`Boolean(draft.dependsOnTaskId)`）分离，在 `busy` 冻结期间保留无效构建器状态与预估抑制，并作为 `cron.builderInvalidHint` 的唯一 `role="alert"` 宿主（即使构建器已折叠也仅展示一条可见告警，`TaskSchedule` 不再重复渲染同文案告警）；同时在无效期间抑制表达式解析与下次运行预估（`!builderInvalid && value.trim()`），并通过 `TaskSchedule` 的 `onBuilderValidityChange` 通知 `TaskEditorDialog`，在未选择上游依赖任务时阻断保存，直至修正参数、切回自定义/预设或清空。
+自然语言说明先识别可用的时区前缀，再解释恰好五段且日、月均为 `*` 的确定模式。
+支持每分钟、1–59 分钟步长、每小时指定分钟、1–23 小时步长、每日固定时分，
+以及固定时分或分钟步长配合 0–6 的纯数字星期列表。钟点按计划时区解释。
+日期或月份限制、范围、名称、分钟或小时列表、越界值、描述符、未知时区及六段表达式
+保留原表达式，不猜测含义。空白、`null` 或 `undefined` 显示未配置。切换语言即时更新说明。
+
+任务和策略的编辑预估以浏览器当前时刻为起点，按计划时区匹配日历日期、星期和时分。
+分钟、小时支持 `*`、范围内整数及从 0 对齐的 `*/N`（分钟 1–59、小时 1–23）。
+日为 `*` 或 1–31，月为 `*` 或 1–12，星期为 `*` 或 0–6 的整数逗号列表。
+日和星期均受限时取并集，否则只约束非 `*` 项。跳过不存在的日期和夏令时跳过的钟点。
+回拨时同一钟点可能对应两个时刻，例如纽约秋季回拨日的 01:30。预估选取严格晚于
+当前时刻的最早匹配项，按该时刻的实际 UTC 偏移显示。若浏览器当地偏移不同，另列当地时间。
+
+搜索上界为浏览器当前时刻按 UTC 日历加五年，不含上界。范围内无匹配不表示永久不运行。
+未知时区、名称、范围、描述符、六段等不支持的语法显示无法预估，不能仅凭此拒绝
+服务端可接受的配置。预估不保证实际执行。可见页面每秒采样分钟变化，支持时钟前后跳，
+恢复可见或聚焦时即使仍在同一分钟也刷新，不逐分钟自动播报。
+
+任务和策略编辑器的可视化参数无效或自定义表达式只有时区前缀时，显示一条可见的
+`role="alert"` 提示，隐藏预估并通知表单阻断保存。忙碌期间冻结控件并保留无效状态。
+切换上游依赖禁用计划或外部替换计划时，按传入值重置编辑状态。报告编辑器折叠再打开
+仍保留无效参数，直到修正、切换自定义、使用预设、手动输入或重置。
 
 ## 历史任务统计
 
@@ -447,11 +460,15 @@ operator 触发和读证据须同时拥有 source task node 与 sandbox，共享
 
 ## 完成事实、RPO 与回归
 
+多来源任务的运行快照保留 `composed`，已提交的受管完整副本按仓库提供方 `rsync` 记录完成事实。SLA 报告在节点与开始时间窗口内按[备份健康](alerting-health.md)相同的执行类型和触发来源统计尝试，包含多来源失败和每次重试。成功数依据已验证完成事实，失败数与失败排行依据运行状态 `failed`。
+
 freshness 只来自可证 legacy transfer completion 或已提交、严格 Task/TaskRun/node lineage 和 Provider evidence 的 managed RecoveryPoint。普通 command/维护成功、pending/warning/失败、restore/drill、imported baseline 及不可证明历史不建立 verified backup completion。`000087` 清旧 `Node.last_backup_at` 投影后只从可证 committed point 重建，未知历史保留 unverified 引用，不猜测/丢弃；node health 按 `(completed_at,id)` 在 DB 选择每授权节点最新 verified completion，不删 immutable history。
 
 SLA 报告的 RPO：每个设置正数目标的策略，合并其关联任务最近 20 条 verified completion，按 `completed_at` 排序，取相邻最大间隔的整数分钟；不足两条为未知，不可当零且该目标不达标。RTO：该策略最新成功 `trigger_type=restore` 的 `duration_ms/60000` 整数分钟。报告 actual 取有关策略最差值，全部有目标策略都 `actual<=target` 才达标，无任何目标返回 null。当前实现先用报告节点作用域选策略，再读该策略所有任务；这两项不按报告 period 起止时间筛选，也不是距现在的 freshness。这些事实来自 `reporting/generator.go`，不能再描述为 TaskRun started_at 的间隔。
 
 SLA 历史报告展开后在失败排行之前显示实际 RPO/RTO（分钟）与达标状态，并说明上述统计口径。实际值为零时显示 `0`，缺失时显示“未知”；有实际值且 compliance 为 true 才显示“达标”，false 显示“未达标”，缺失 compliance 显示“未评估”。实际值缺失且 compliance 为 false 时附“缺少足够证据，未判定达标”；实际值缺失但 compliance 为 true 的不完整响应只能显示“未知／未评估”，不得显示通过状态。历史 null 不等同于“未配置目标”，页面不补零、不额外计算或请求另一套指标。
+
+仅在读取成功后判断是否缺少证据。读取策略关联、策略、相关任务、已验证完成事实或成功恢复记录出错，整份报告生成失败，不新增报告、不发通知、不改写历史。成功查询但没有成功恢复记录时，已配置的 RTO 仍为未知且未达标。期间没有纳入统计的运行时，外发摘要说明无运行样本，不将成功率和平均耗时写成零。有运行时保留真实的 0% 和 0 毫秒。
 
 升级前备份数据库、密钥和独立备份树，停止并排空旧 Core/executor/publication/reconciliation worker；同 migration version 也不能证明旧 writer 可理解新证据。used schema 禁止以删除事实、强制版本或旧 binary 降级绕过 hold。后端 focused 回归覆盖 CAS/override/显式零值/导入补偿、cron 去重/跳过/重启/配额/链式 effect、immutable snapshot、旧版 capture/byte path/staging、Rclone no-start/未知/跨任务 hold/原子 reconcile、cleanup 来源引用、完成事实与 RPO；涉及持久化竞争须双引擎与 race，前端覆盖配置冲突、安全 DTO 和证据 detail。实现验收、CI 与真实部署恢复各自举证。
 

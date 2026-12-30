@@ -37,6 +37,15 @@ export type ComposedSourceDraft = {
 
 export type ComposedSourceField = "path" | "output" | "excludes" | "credentialId" | "database";
 
+/** DOM ID of a row's field, shared with the editor that moves focus there. */
+export function composedFieldId(sourceId: string, field: ComposedSourceField): string {
+  return `task-composed-${sourceId}-${field}`;
+}
+
+export function composedCreateCredentialId(sourceId: string): string {
+  return `task-composed-${sourceId}-create-credential`;
+}
+
 /** i18n keys under `composedSources.errors`, keyed by row ID and field. */
 export type ComposedSourceErrors = Record<string, Partial<Record<ComposedSourceField, string>>>;
 

@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 
+export type DialogOpenAutoFocus = NonNullable<ComponentProps<typeof DialogContent>["onOpenAutoFocus"]>;
 export type DialogCloseAutoFocus = NonNullable<ComponentProps<typeof DialogContent>["onCloseAutoFocus"]>;
 
 type FormDialogProps = {
@@ -29,6 +30,7 @@ type FormDialogProps = {
   submitLabel: ReactNode;
   savingLabel?: ReactNode;
   extraFooter?: ReactNode;
+  onOpenAutoFocus?: DialogOpenAutoFocus;
   onCloseAutoFocus?: DialogCloseAutoFocus;
   children: ReactNode;
 };
@@ -51,6 +53,7 @@ export function FormDialog({
   submitLabel,
   savingLabel,
   extraFooter,
+  onOpenAutoFocus,
   onCloseAutoFocus,
   children,
 }: FormDialogProps) {
@@ -102,6 +105,7 @@ export function FormDialog({
         ref={contentRef}
         size={size}
         className="flex flex-col"
+        onOpenAutoFocus={onOpenAutoFocus}
         onCloseAutoFocus={onCloseAutoFocus}
       >
         <DialogHeader className="max-h-[30dvh] shrink-0 overflow-y-auto thin-scrollbar pr-10">

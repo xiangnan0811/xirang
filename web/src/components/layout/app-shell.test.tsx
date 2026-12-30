@@ -4,6 +4,9 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Outlet, Route, Routes, Link } from "react-router-dom";
 import * as React from "react";
+import i18n from "@/i18n";
+import { useNodesContextOptional } from "@/context/nodes-context.hooks";
+import { useTasksContextOptional } from "@/context/tasks-context.hooks";
 import { apiClient } from "@/lib/api/client";
 import { AppShell } from "./app-shell";
 import { appLayoutKey } from "./app-layout-key";
@@ -15,24 +18,27 @@ const mockConsoleData = {
   retryReads: vi.fn(),
   readErrors: {} as { failedAlerts?: string },
   loading: false,
-  nodes: [],
+  nodes: [] as Array<{ name: string }>,
   overview: {
     activePolicies: 0,
   },
   warning: null as string | null,
 };
 
-const { logoutMock } = vi.hoisted(() => ({
+const { logoutMock, authState } = vi.hoisted(() => ({
   logoutMock: vi.fn(),
+  authState: {
+    username: "alice" as string | null,
+    role: "admin" as "admin" | "operator" | "viewer" | null,
+    token: "token-1" as string | null,
+    totpEnabled: false,
+    authTransitioning: false,
+  },
 }));
 
 vi.mock("@/context/auth-context.hooks", () => ({
   useAuth: () => ({
-    username: "alice",
-    role: "admin",
-    token: "token-1",
-    totpEnabled: false,
-    authTransitioning: false,
+    ...authState,
     logout: logoutMock,
     setTotpEnabled: vi.fn(),
   }),
@@ -69,7 +75,11 @@ vi.mock("@/components/layout/mobile-navigation", () => ({
 }));
 
 vi.mock("@/components/ui/command-palette", () => ({
-  CommandPalette: () => null,
+  CommandPalette: function PaletteProbe() {
+    const nodes = useNodesContextOptional()?.nodes.map((node) => node.name) ?? ["no node data"];
+    const tasks = useTasksContextOptional() ? "task data" : "no task data";
+    return <output aria-label="palette data">{[...nodes, tasks].join(", ")}</output>;
+  },
 }));
 
 function renderShell() {
@@ -89,6 +99,18 @@ function renderShell() {
 }
 
 describe("AppShell", () => {
+  it("gives search the node and task data that pages use", async () => {
+    mockConsoleData.nodes = [{ name: "广州备份机" }];
+    try {
+      renderShell();
+      expect(screen.queryByLabelText("palette data")).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "打开搜索" }));
+      expect(await screen.findByLabelText("palette data")).toHaveTextContent("广州备份机, task data");
+    } finally {
+      mockConsoleData.nodes = [];
+    }
+  });
+
   it("offers a scoped read retry alongside usable page content", async () => {
     mockConsoleData.readErrors = { failedAlerts: "readDenied" };
     renderShell();
@@ -124,7 +146,10 @@ describe("AppShell", () => {
     const user = userEvent.setup();
     renderShell();
 
-    const search = screen.getByRole("button", { name: /^搜索节点、任务、日志…\s*⌘K$/ });
+    const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const search = screen.getByRole("button", {
+      name: new RegExp(`^${escapeRegExp(i18n.t("search.placeholder"))}\\s*Ctrl K$`),
+    });
     expect(search).not.toHaveAttribute("aria-label");
     expect(search).toHaveAttribute("aria-keyshortcuts", "Meta+K Control+K");
 
@@ -202,6 +227,27 @@ describe("AppShell", () => {
       expect(await screen.findByText("登录页")).toBeInTheDocument();
     } finally {
       logoutSpy.mockRestore();
+    }
+  });
+
+  it("shows concise sample-data demo banner without real backend connections", () => {
+    vi.stubEnv("VITE_ENABLE_DEMO_MODE", "true");
+    mockConsoleData.warning = null;
+    mockConsoleData.readErrors = {};
+    authState.token = null;
+    authState.username = null;
+    authState.role = null;
+    try {
+      renderShell();
+      const status = screen.getByRole("status");
+      expect(status).toHaveTextContent("演示模式");
+      expect(status).toHaveTextContent("仅使用模拟数据，不会连接真实服务器、SSH 密钥或备份存储。");
+      expect(status).not.toHaveTextContent(/mock/i);
+    } finally {
+      vi.unstubAllEnvs();
+      authState.token = "token-1";
+      authState.username = "alice";
+      authState.role = "admin";
     }
   });
 });

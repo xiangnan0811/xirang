@@ -7,7 +7,8 @@ import i18n from "@/i18n";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import type { DatabaseRepairPreview, TaskRecord } from "@/types/domain";
 import { TaskActionsMenu } from "./tasks-page.actions-menu";
-import { taskRunBlock, type TaskRunBlock } from "./tasks-page.actions-menu.utils";
+import { describeRunScope, followersByTask } from "./tasks-page.run-scope";
+import { resolveTaskPrimaryAction, taskRunBlock, type TaskRunBlock } from "./tasks-page.actions-menu.utils";
 
 const failedTask: TaskRecord = {
   id: 2, name: "pgdb", policyName: "pgdb", policyId: 5, nodeId: 2, nodeName: "node", status: "failed",
@@ -21,7 +22,10 @@ function preview(overrides: Partial<DatabaseRepairPreview>): DatabaseRepairPrevi
   };
 }
 
-function renderMenu(databaseRepair: DatabaseRepairLookup | undefined, options: { task?: TaskRecord; role?: "admin" | "operator" | "viewer" } = {}) {
+function renderMenu(
+  databaseRepair: DatabaseRepairLookup | undefined,
+  options: { task?: TaskRecord; role?: "admin" | "operator" | "viewer"; layout?: "card" | "row" } = {},
+) {
   const role = options.role ?? "admin";
   const canAct = role !== "viewer";
   const handlers = { onRetry: vi.fn(), onTrigger: vi.fn(), onResume: vi.fn(), onOpenDatabaseRepair: vi.fn() };
@@ -29,7 +33,7 @@ function renderMenu(databaseRepair: DatabaseRepairLookup | undefined, options: {
   render(
     <MemoryRouter>
       <TaskActionsMenu
-        layout="card"
+        layout={options.layout ?? "card"}
         task={options.task ?? failedTask}
         canWriteTasks={canAct}
         canTriggerTasks={canAct}
@@ -208,11 +212,189 @@ describe("TaskActionsMenu next step", () => {
       .toHaveAttribute("href", "/app/policies?policyId=5&returnTask=2");
     expect(resumeButton()).not.toBeInTheDocument();
   });
+
+  it("promotes View logs and demotes Retry on ordinary failed tasks across card and row layouts", () => {
+    const { unmount } = render(
+      <MemoryRouter>
+        <TaskActionsMenu
+          layout="card"
+          task={failedTask}
+          canWriteTasks
+          canTriggerTasks
+          canConnectTaskPreview={false}
+          canBrowseBackupData
+          canManageRsyncVersioning={false}
+          canManageRcloneVersioning={false}
+          databaseRepair={undefined}
+          canManageDatabaseRepair
+          onOpenDatabaseRepair={vi.fn()}
+          onOpenHistory={vi.fn()}
+          onTrigger={vi.fn()}
+          onCancel={vi.fn()}
+          onRetry={vi.fn()}
+          onResume={vi.fn()}
+          onEdit={vi.fn()}
+          onPause={vi.fn()}
+          onConnectTaskPreview={vi.fn()}
+          onManageRsyncVersioning={vi.fn()}
+          onManageRcloneVersioning={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    const logsLink = screen.getByRole("link", { name: "查看日志：pgdb (#2)" });
+    expect(logsLink).toHaveAttribute("href", "/app/logs?task=2");
+    expect(logsLink.className).toContain("bg-primary");
+    expect(logsLink.className).toContain("px-2.5");
+    expect(logsLink.className).toContain("gap-1.5");
+    const retry = retryButton()!;
+    expect(retry).toBeEnabled();
+    expect(retry.className).toContain("border");
+    expect(retry.className).not.toContain("bg-primary");
+    expect(retry.className).toContain("px-2.5");
+    expect(retry.className).toContain("gap-1.5");
+    // Card groups primary actions separately from icon utilities so 320px English wraps at most into 2 balanced rows.
+    const primaryGroup = logsLink.parentElement!;
+    expect(primaryGroup).toContainElement(retry);
+    const utilityGroup = screen.getByRole("button", { name: "查看 pgdb (#2) 执行历史" }).parentElement!;
+    expect(utilityGroup).not.toBe(primaryGroup);
+    expect(utilityGroup).toContainElement(screen.getByRole("button", { name: "任务 pgdb 更多操作" }));
+    expect(utilityGroup.className).toContain("ml-auto");
+    unmount();
+
+    renderMenu(undefined, { layout: "row" });
+    const rowLogsLink = screen.getByRole("link", { name: "查看日志：pgdb (#2)" });
+    expect(rowLogsLink).toHaveAttribute("href", "/app/logs?task=2");
+    expect(rowLogsLink.className).toContain("bg-primary");
+    expect(retryButton()!.className).toContain("border");
+  });
+
+  it("keeps View logs prominent and readable for viewer on ordinary failed tasks without Retry", () => {
+    renderMenu(undefined, { role: "viewer", layout: "row" });
+    const logsLink = screen.getByRole("link", { name: "查看日志：pgdb (#2)" });
+    expect(logsLink).toHaveAttribute("href", "/app/logs?task=2");
+    expect(logsLink.className).toContain("bg-primary");
+    expect(retryButton()).not.toBeInTheDocument();
+  });
+
+  it("does not demote repair or linked write-refusal priority to emphasize logs", () => {
+    const { rerender } = render(
+      <MemoryRouter>
+        <TaskActionsMenu
+          layout="card"
+          task={{
+            ...failedTask,
+            lastError: "legacy_fallback_blocked",
+            rsyncPublication: {
+              mode: "legacy_mutable",
+              state: "legacy",
+              reasonCode: "legacy",
+              capabilityRevision: 1,
+              taskRevision: "1",
+              seedFullCopyRequired: false,
+              previewRecoveryPointId: "rp-1",
+            },
+          }}
+          canWriteTasks
+          canTriggerTasks
+          canConnectTaskPreview={false}
+          canBrowseBackupData
+          canManageRsyncVersioning={false}
+          canManageRcloneVersioning={false}
+          databaseRepair={undefined}
+          canManageDatabaseRepair
+          onOpenDatabaseRepair={vi.fn()}
+          onOpenHistory={vi.fn()}
+          onTrigger={vi.fn()}
+          onCancel={vi.fn()}
+          onRetry={vi.fn()}
+          onResume={vi.fn()}
+          onEdit={vi.fn()}
+          onPause={vi.fn()}
+          onConnectTaskPreview={vi.fn()}
+          onManageRsyncVersioning={vi.fn()}
+          onManageRcloneVersioning={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("link", { name: "查看 pgdb (#2) 日志" })).toBeInTheDocument();
+    expect(retryButton()!.className).toContain("bg-primary");
+
+    rerender(
+      <MemoryRouter>
+        <TaskActionsMenu
+          layout="card"
+          task={failedTask}
+          canWriteTasks
+          canTriggerTasks
+          canConnectTaskPreview={false}
+          canBrowseBackupData
+          canManageRsyncVersioning={false}
+          canManageRcloneVersioning={false}
+          databaseRepair={preview({})}
+          canManageDatabaseRepair
+          onOpenDatabaseRepair={vi.fn()}
+          onOpenHistory={vi.fn()}
+          onTrigger={vi.fn()}
+          onCancel={vi.fn()}
+          onRetry={vi.fn()}
+          onResume={vi.fn()}
+          onEdit={vi.fn()}
+          onPause={vi.fn()}
+          onConnectTaskPreview={vi.fn()}
+          onManageRsyncVersioning={vi.fn()}
+          onManageRcloneVersioning={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("link", { name: "查看 pgdb (#2) 日志" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: actionName("repair") }).className).toContain("bg-primary");
+  });
+});
+
+describe("followersByTask", () => {
+  it("lists enabled transitive A→B→C chains, excludes paused/archived links, and guards cycles", () => {
+    const followers = followersByTask([
+      { ...failedTask, id: 1, name: "A", enabled: true, dependsOnTaskId: null },
+      { ...failedTask, id: 2, name: "B", enabled: true, dependsOnTaskId: 1 },
+      { ...failedTask, id: 3, name: "C", enabled: true, dependsOnTaskId: 2 },
+      { ...failedTask, id: 4, name: "Paused", enabled: false, dependsOnTaskId: 1 },
+      { ...failedTask, id: 5, name: "BehindPaused", enabled: true, dependsOnTaskId: 4 },
+      { ...failedTask, id: 6, name: "Archived", archived: true, dependsOnTaskId: 1 },
+      { ...failedTask, id: 10, name: "LoopA", enabled: true, dependsOnTaskId: 11 },
+      { ...failedTask, id: 11, name: "LoopB", enabled: true, dependsOnTaskId: 10 },
+    ]);
+    expect(followers.get(1)).toEqual(["B (#2)", "C (#3)"]);
+    expect(followers.get(2)).toEqual(["C (#3)"]);
+    expect(followers.get(4)).toEqual(["BehindPaused (#5)"]);
+    expect(followers.get(10)).toEqual(["LoopB (#11)"]);
+    expect(followers.get(11)).toEqual(["LoopA (#10)"]);
+  });
+});
+
+describe("describeRunScope", () => {
+  const source = { kind: "files" as const, path: "/srv", excludes: [] };
+  it.each<[string, Partial<TaskRecord>, string]>([
+    ["composed sources", {
+      executorType: "composed",
+      backupSources: { version: 1, sources: [{ ...source, id: "a", output: "a" }, { ...source, id: "b", output: "b" }] },
+    }, i18n.t("tasks.runScope.composed", { total: 2 })],
+    ["a command", { executorType: "command" }, i18n.t("tasks.runScope.command")],
+    ["nothing it cannot tell", { executorType: "composed", backupSources: null }, ""],
+  ])("adds %s", (_name, overrides, detail) => {
+    expect(describeRunScope(i18n.t, { ...failedTask, ...overrides }))
+      .toBe([i18n.t("tasks.runScope.whole", { node: "node" }), detail].filter(Boolean).join(" "));
+  });
 });
 
 describe("taskRunBlock", () => {
   it.each<[string, Partial<TaskRecord>, DatabaseRepairLookup | undefined, TaskRunBlock | null]>([
     ["an active run on a paused task", { enabled: false, hasActiveRun: true }, undefined, "active"],
+    ["a queued-only occurrence on a paused task", { enabled: false, hasActiveRun: false, hasQueuedExecution: true }, undefined, "active"],
+    ["a queued-only occurrence on a failed task", { status: "failed", hasActiveRun: false, hasQueuedExecution: true }, undefined, "active"],
+    ["an idle pending task without queued execution", { status: "pending", hasActiveRun: false, hasQueuedExecution: false }, undefined, null],
     ["a paused task", { enabled: false }, undefined, "paused"],
     ["a disabled policy on a paused task", { enabled: false, policyEnabled: false }, undefined, "policy_disabled"],
     ["an unknown policy state", { policyEnabled: undefined }, undefined, null],
@@ -223,5 +405,12 @@ describe("taskRunBlock", () => {
     ["a failed check", {}, "error", null],
   ])("decides whether %s can run", (_name, overrides, repair, expected) => {
     expect(taskRunBlock({ ...failedTask, ...overrides }, repair)).toBe(expected);
+  });
+
+  it("offers stop rather than retry or trigger only when queued or active", () => {
+    expect(resolveTaskPrimaryAction({ ...failedTask, hasActiveRun: false, hasQueuedExecution: true })).toBe("stop");
+    expect(resolveTaskPrimaryAction({ ...failedTask, enabled: false, policyEnabled: false, hasActiveRun: false, hasQueuedExecution: true })).toBe("stop");
+    expect(resolveTaskPrimaryAction({ ...failedTask, status: "pending", hasActiveRun: false, hasQueuedExecution: false })).toBe("trigger");
+    expect(resolveTaskPrimaryAction({ ...failedTask, status: "pending", hasActiveRun: false })).toBe("trigger");
   });
 });

@@ -231,7 +231,8 @@ export function createEscalationApi() {
         token,
         signal: options?.signal,
       });
-      return (rows ?? []).map(mapEvent);
+      if (!Array.isArray(rows)) throw new Error("Invalid escalation history");
+      return rows.map(mapEvent);
     },
   };
 }

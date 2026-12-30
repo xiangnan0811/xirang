@@ -137,7 +137,7 @@ function PrivateNetworkContentTransportSession({
             </InlineAlert>
           ) : null}
           {saved ? (
-            <p role="status" aria-live="polite" className="text-sm text-success">
+            <p role="status" aria-live="polite" className="text-sm text-[hsl(var(--success-text))]">
               {t("backupAssets.transport.saved")}
             </p>
           ) : null}

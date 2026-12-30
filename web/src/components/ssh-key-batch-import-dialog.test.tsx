@@ -445,4 +445,75 @@ describe("SSHKeyBatchImportDialog", () => {
     expect(screen.queryByRole("button", { name: "导入 1 个有效密钥" })).not.toBeInTheDocument();
     expect(batchCreateMock).not.toHaveBeenCalled();
   });
+
+  it.each(["escape", "cancel"] as const)("通过键盘 Enter 打开后 %s 关闭会将焦点归还触发按钮", async (dismiss) => {
+    const user = userEvent.setup();
+
+    function OpenerHarness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <section>
+          <button type="button" onClick={() => setOpen(true)}>批量导入</button>
+          <SSHKeyBatchImportDialog
+            open={open}
+            onOpenChange={setOpen}
+            existingKeyNames={[]}
+            token="FAKE_TOKEN_FOR_TEST_ONLY"
+            onImportComplete={vi.fn()}
+          />
+        </section>
+      );
+    }
+
+    render(<OpenerHarness />);
+    const trigger = screen.getByRole("button", { name: "批量导入" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+
+    if (dismiss === "escape") {
+      await user.keyboard("{Escape}");
+    } else {
+      await user.click(screen.getByRole("button", { name: "取消" }));
+    }
+
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("关闭时触发按钮已移除会回焦同区块可用控件", async () => {
+    const user = userEvent.setup();
+
+    function RemovedOpenerHarness() {
+      const [open, setOpen] = useState(false);
+      const [showTrigger, setShowTrigger] = useState(true);
+      return (
+        <section>
+          <button type="button">新建密钥</button>
+          {showTrigger ? (
+            <button type="button" onClick={() => setOpen(true)}>批量导入</button>
+          ) : null}
+          <SSHKeyBatchImportDialog
+            open={open}
+            onOpenChange={(next) => {
+              if (!next) setShowTrigger(false);
+              setOpen(next);
+            }}
+            existingKeyNames={[]}
+            token="FAKE_TOKEN_FOR_TEST_ONLY"
+            onImportComplete={vi.fn()}
+          />
+        </section>
+      );
+    }
+
+    render(<RemovedOpenerHarness />);
+    const trigger = screen.getByRole("button", { name: "批量导入" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("button", { name: "批量导入" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "新建密钥" })).toHaveFocus());
+  });
 });

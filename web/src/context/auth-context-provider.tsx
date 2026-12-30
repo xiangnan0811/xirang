@@ -44,6 +44,8 @@ import {
   subscribeTOTPActivationFailure,
 } from "@/lib/api/core";
 import type { StepUpAction } from "@/lib/api/totp-api";
+import { carrySecurityReturn, clearSecurityReturn } from "@/lib/security-return";
+import { StepUpCancelledError } from "@/lib/sensitive-step-up";
 import { assertStepUpPrerequisite } from "@/lib/step-up-prerequisite";
 import { getSessionStorage, safeGetItem, safeRemoveItem, safeSetItem } from "@/lib/safe-storage";
 import {
@@ -239,6 +241,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
     nextTotpEnabled?: boolean
   ) => {
     activationOwnerRef.current = null;
+    clearSecurityReturn();
     clearAuthTransitionBarrier();
     const sessionStorageRef = getSessionStorage();
     const localStorageRef = getLocalStorage();
@@ -280,6 +283,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
     const sessionStorageRef = getSessionStorage();
     const localStorageRef = getLocalStorage();
     activationOwnerRef.current = null;
+    clearSecurityReturn();
     clearAuthTransitionBarrier();
 
     bumpAuthSessionGeneration();
@@ -298,7 +302,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
     }
     const id = beginAuthTransitionBarrier();
     activationOwnerRef.current = id;
-    bumpAuthSessionGeneration();
+    carrySecurityReturn(bumpAuthSessionGeneration);
     dropPendingStepUp(new Error(i18n.t("stepUp.loginRequired")));
     clearStoredStepUpProof();
     return id;
@@ -324,7 +328,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       return false;
     }
     activationOwnerRef.current = null;
-    login(nextToken, user.username, user.role, user.id, true);
+    carrySecurityReturn(() => login(nextToken, user.username, user.role, user.id, true), user);
     return true;
   }, [login, logout]);
 
@@ -333,6 +337,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
     safeSetItem(sessionStorageRef, AUTH_TOTP_ENABLED_KEY, String(enabled));
     if (!enabled) {
       activationOwnerRef.current = null;
+      clearSecurityReturn();
       clearAuthTransitionBarrier();
       bumpAuthSessionGeneration();
       dropPendingStepUp(new Error(i18n.t("stepUp.totpRequired")));
@@ -425,7 +430,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
     if (stepUpSubmitting && !pendingStepUpRef.current?.ownerSignal) {
       return;
     }
-    dropPendingStepUp(new Error(i18n.t("stepUp.cancelled")));
+    dropPendingStepUp(new StepUpCancelledError());
   }, [dropPendingStepUp, stepUpSubmitting]);
 
   const handleStepUpSubmit = useCallback(async (event: FormEvent<HTMLFormElement>) => {

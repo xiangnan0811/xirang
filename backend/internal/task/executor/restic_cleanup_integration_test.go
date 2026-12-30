@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -176,6 +178,40 @@ func testResticLegacyCancellationCleansPassword(t *testing.T, restore bool) {
 
 func writeNonCooperativeRestic(t *testing.T, binary, markerDir string) {
 	t.Helper()
+	// SSH cancellation can leave the remote shell running. Retire this fixture
+	// only after the independent password cleanup assertions have completed.
+	live := filepath.Join(markerDir, "live")
+	if err := os.Mkdir(live, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		retired := filepath.Join(markerDir, "retired")
+		if err := os.Rename(live, retired); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(retired)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for _, entry := range entries {
+			pid, err := strconv.Atoi(entry.Name())
+			if err != nil || pid <= 0 {
+				t.Fatalf("invalid Restic fixture PID %q", entry.Name())
+			}
+			for {
+				err := syscall.Kill(pid, 0)
+				if errors.Is(err, syscall.ESRCH) {
+					break
+				}
+				if err != nil || time.Now().After(deadline) {
+					t.Errorf("Restic fixture PID %d did not exit: %v", pid, err)
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	})
 	markerDirArg := ShellEscape(markerDir)
 	script := fmt.Sprintf(`#!/bin/sh
 marker_dir=%s
@@ -194,6 +230,12 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+case "$operation" in
+  backup|restore|ls)
+    trap '' TERM INT HUP
+    : > "$marker_dir/live/$$" || exit 1
+    ;;
+esac
 if [ -n "$operation" ] && [ -n "$password_file" ] && [ -f "$password_file" ]; then
   printf '%%s\n' "$password_file" > "$marker_dir/$operation"
 fi
@@ -203,8 +245,12 @@ case "$operation" in
     ;;
   backup|restore|ls)
     printf '{"message_type":"status","total_bytes":1,"bytes_done":0}\n'
-    trap '' TERM INT HUP
-    while :; do sleep 1; done
+    # Bound the lifetime even if the test process dies without running cleanup.
+    remaining=60
+    while [ -d "$marker_dir/live" ] && [ "$remaining" -gt 0 ]; do
+      sleep 1 || exit 1
+      remaining=$((remaining - 1))
+    done
     ;;
 esac
 `, markerDirArg)

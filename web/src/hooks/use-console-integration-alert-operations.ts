@@ -4,7 +4,6 @@ import i18n from "@/i18n";
 import { assertSensitiveStepUpReady } from "@/lib/sensitive-step-up";
 import { apiClient } from "@/lib/api/client";
 import { formatTime } from "@/lib/api/core";
-import { getErrorMessage } from "@/lib/utils";
 import { useApiAction } from "@/hooks/use-api-action";
 import type {
   AlertBulkRetryResult,
@@ -210,16 +209,9 @@ export function useIntegrationAlertOperations({
   }, [exec, setAlerts]);
 
   const fetchAlertDeliveries = useCallback(async (alertID: string): Promise<AlertDeliveryRecord[]> => {
-    if (token) {
-      try {
-        return await apiClient.getAlertDeliveries(token, alertID);
-      } catch (error) {
-        setWarning(getErrorMessage(error, i18n.t("notifications.deliveryLoadFailed")));
-        return [];
-      }
-    }
-    return [];
-  }, [setWarning, token]);
+    if (!token) return [];
+    return apiClient.getAlertDeliveries(token, alertID);
+  }, [token]);
 
   const fetchAlertDeliveryStats = useCallback(async (hours = 24): Promise<AlertDeliveryStats> => {
     const normalizedHours = Number.isFinite(hours) && hours > 0 ? Math.floor(hours) : 24;

@@ -25,6 +25,7 @@ import {
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Input } from "@/components/ui/input";
 import { LoadingState } from "@/components/ui/loading-state";
+import { formatTime } from "@/lib/date-utils";
 import type {
   AssetRef,
   BackupAssetFavorite,
@@ -122,7 +123,7 @@ function SavedSearchesPanel(props: AssetOverlaysProps) {
               </Badge>
               <span>{t(`backupAssets.overlays.scope.${savedSearch.query.scope.mode}`)}</span>
               <time dateTime={savedSearch.updatedAt} className="tabular-nums">
-                {formatOverlayTimestamp(savedSearch.updatedAt)}
+                {formatTime(savedSearch.updatedAt)}
               </time>
               {savedSearch.stateReason ? (
                 <span>{t(`backupAssets.overlays.savedReason.${savedSearch.stateReason}`)}</span>
@@ -294,7 +295,9 @@ function RecentPanel(props: AssetOverlaysProps) {
         <div key={recent.id} className="flex min-h-12 items-center gap-3 border-b border-border/70 px-4 py-2">
           <Clock3 className="size-4 shrink-0 text-muted-foreground" aria-hidden />
           <span className="min-w-0 flex-1 truncate text-xs tabular-nums">{shortRef(recent.ref)}</span>
-          <span className="text-[11px] tabular-nums text-muted-foreground">{recent.lastAccessedAt.slice(0, 16).replace("T", " ")}</span>
+          <time dateTime={recent.lastAccessedAt} className="text-[11px] tabular-nums text-muted-foreground">
+            {formatTime(recent.lastAccessedAt)}
+          </time>
           <IconButton label={t("backupAssets.actions.openAsset")} onClick={() => props.onOpenRef(recent.ref)}>
             <Eye className="size-4" aria-hidden />
           </IconButton>
@@ -332,8 +335,4 @@ function sectionTitleKey(section: BackupAssetsOverlaySection): "savedSearches" |
 
 function shortRef(ref: AssetRef): string {
   return `${ref.recoveryPointId.slice(0, 8)} · ${ref.entryId.slice(0, 12)}`;
-}
-
-function formatOverlayTimestamp(value: string): string {
-  return value.slice(0, 16).replace("T", " ");
 }

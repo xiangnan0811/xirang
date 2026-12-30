@@ -3,10 +3,14 @@ import { File, FileQuestion, Folder, Link as LinkIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
-import { formatBytes } from "@/lib/utils";
+import { formatTime } from "@/lib/date-utils";
+import { cn, formatBytes } from "@/lib/utils";
 
+import { AssetName } from "./asset-name";
+import { formatBackupTime } from "./backup-time";
 import {
   assetRefKey,
+  hasSeveralVersions,
   type BackupAssetResultRow,
   type BackupAssetsRestorationAnchor,
 } from "./backup-assets-state";
@@ -19,6 +23,8 @@ export interface AssetResultsViewProps {
   onActiveChange: (row: BackupAssetResultRow) => void;
   onSelectionToggle: (ref: BackupAssetResultRow["ref"]) => void;
   onOpen: (row: BackupAssetResultRow, position: Pick<BackupAssetsRestorationAnchor, "index" | "offset">) => void;
+  /** Opens the exact matched entry on its versions, for a hit that stands for several retained versions. */
+  onOpenVersions?: AssetResultsViewProps["onOpen"];
   restorationAnchor?: BackupAssetsRestorationAnchor | null;
   onRestorationComplete?: () => void;
 }
@@ -33,6 +39,7 @@ export function AssetList({
   onActiveChange,
   onSelectionToggle,
   onOpen,
+  onOpenVersions,
   restorationAnchor = null,
   onRestorationComplete,
 }: AssetResultsViewProps) {
@@ -117,15 +124,15 @@ export function AssetList({
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-[14rem] flex-1 flex-col overflow-hidden">
       <div
         aria-hidden="true"
-        className="grid h-8 shrink-0 grid-cols-[44px_minmax(0,1fr)_72px_96px] items-center border-b border-border text-[11px] font-medium text-muted-foreground"
+        className="grid h-8 shrink-0 grid-cols-[44px_minmax(0,1fr)] items-center max-sm:hidden border-b border-border text-[11px] font-medium text-muted-foreground sm:grid-cols-[44px_minmax(0,1fr)_72px_124px] sm:pr-4"
       >
         <span />
         <span>{t("backupAssets.browser.name")}</span>
-        <span className="text-right">{t("backupAssets.browser.size")}</span>
-        <span className="text-right">{t("backupAssets.browser.modified")}</span>
+        <span className="hidden text-right sm:block">{t("backupAssets.browser.size")}</span>
+        <span className="hidden text-right sm:block">{t("backupAssets.browser.modified")}</span>
       </div>
       <div
         ref={scrollRef}
@@ -139,13 +146,14 @@ export function AssetList({
             const row = rows[virtualRow.index];
             const key = assetRefKey(row.ref);
             const selected = selectedKeys.has(key);
+            const versions = onOpenVersions !== undefined && hasSeveralVersions(row);
             return (
               <div
                 key={key}
                 role="listitem"
                 data-selected={selected}
                 data-index={virtualRow.index}
-                className="backup-asset-row absolute left-0 top-0 grid h-11 w-full grid-cols-[44px_minmax(0,1fr)_72px_96px] items-center border-b text-xs transition-colors"
+                className="backup-asset-row absolute left-0 top-0 grid h-11 w-full grid-cols-[44px_minmax(0,1fr)] items-center border-b text-xs transition-colors sm:grid-cols-[44px_minmax(0,1fr)_72px_124px]"
                 style={{ transform: `translateY(${virtualRow.start}px)` }}
               >
                 <AssetSelectionCheckbox
@@ -162,26 +170,39 @@ export function AssetList({
                   aria-current={key === currentKey ? "true" : undefined}
                   aria-label={`${t("backupAssets.actions.openAsset")} ${row.asset.name}`}
                   tabIndex={virtualRow.index === focusIndex ? 0 : -1}
-                  className="backup-asset-row-action col-span-3 grid h-11 min-w-0 grid-cols-[minmax(0,1fr)_72px_96px] items-center px-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  className={cn(
+                    "backup-asset-row-action flex h-11 min-w-0 flex-col justify-center px-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:col-span-3 sm:grid sm:grid-cols-[minmax(0,1fr)_72px_124px] sm:items-center sm:pr-4",
+                    versions && "max-sm:pr-28",
+                  )}
                   onClick={() => activate(virtualRow.index)}
                   onKeyDown={(event) => handleKeyDown(event, virtualRow.index)}
                 >
-                  <span className="flex min-w-0 items-center gap-2">
+                  <span className={cn("flex min-w-0 items-center gap-2 leading-tight", versions && "sm:pr-28")}>
                     <AssetTypeIcon type={row.asset.entryType} />
-                    <span className="min-w-0 truncate font-medium" title={row.asset.name}>
-                      {row.asset.name}
-                    </span>
-                    <RetainedVersionCount row={row} />
+                    <AssetName name={row.asset.name} columns={versions ? 18 : undefined} className="font-medium" />
                   </span>
-                  <span className="text-right tabular-nums text-muted-foreground">{formatBytes(row.asset.size)}</span>
-                  <time
-                    dateTime={row.asset.modifiedAt ?? undefined}
-                    title={row.asset.modifiedAt ? formatAssetTime(row.asset.modifiedAt) : undefined}
-                    className="truncate text-right tabular-nums text-muted-foreground"
-                  >
-                    {formatAssetTimeCompact(row.asset.modifiedAt)}
-                  </time>
+                  <span className="flex items-center gap-2 pl-6 text-[11px] leading-tight text-muted-foreground sm:contents sm:pl-0 sm:text-xs">
+                    <span className="shrink-0 tabular-nums text-muted-foreground sm:text-right">{formatBytes(row.asset.size)}</span>
+                    <time
+                      dateTime={row.asset.modifiedAt ?? undefined}
+                      title={row.asset.modifiedAt ? formatBackupTime(row.asset.modifiedAt) : undefined}
+                      className="truncate tabular-nums text-muted-foreground sm:text-right"
+                    >
+                      {row.asset.modifiedAt ? formatTime(row.asset.modifiedAt).slice(0, 16) : "-"}
+                    </time>
+                  </span>
                 </button>
+                {versions && onOpenVersions ? (
+                  <MatchedVersionsButton
+                    row={row}
+                    className="right-0 top-0 sm:right-[212px]"
+                    onClick={() => {
+                      setFocusIndex(virtualRow.index);
+                      onActiveChange(row);
+                      onOpenVersions(row, { index: virtualRow.index, offset: scrollRef.current?.scrollTop ?? 0 });
+                    }}
+                  />
+                ) : null}
               </div>
             );
           })}
@@ -191,15 +212,25 @@ export function AssetList({
   );
 }
 
-export function RetainedVersionCount({ row }: { row: BackupAssetResultRow }) {
+/** Sits beside the row's own button, never inside it, over space that button leaves free. */
+export function MatchedVersionsButton({ row, className, onClick }: {
+  row: BackupAssetResultRow;
+  className: string;
+  onClick: () => void;
+}) {
   const { t } = useTranslation();
-  if (row.source !== "search" || row.retainedVersionCount === undefined || row.retainedVersionCount <= 1) {
-    return null;
-  }
   return (
-    <span className="shrink-0 text-muted-foreground">
-      {t("backupAssets.browser.retainedVersionCount", { count: row.retainedVersionCount })}
-    </span>
+    <button
+      type="button"
+      className={cn(
+        "touch-target absolute z-10 flex h-11 w-28 items-center justify-end px-2 text-xs font-medium text-primary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        className,
+      )}
+      onClick={onClick}
+    >
+      <span className="truncate">{t("backupAssets.browser.matchedVersions", { count: row.retainedVersionCount })}</span>
+      <span className="sr-only">{` · ${row.asset.name}`}</span>
+    </button>
   );
 }
 
@@ -239,12 +270,4 @@ export function AssetTypeIcon({ type }: { type: BackupAssetResultRow["asset"]["e
 function indexForKey(rows: BackupAssetResultRow[], activeKey: string | null): number {
   const index = activeKey === null ? -1 : rows.findIndex((row) => assetRefKey(row.ref) === activeKey);
   return index < 0 ? 0 : index;
-}
-
-function formatAssetTime(value: string | null): string {
-  return value ? value.slice(0, 16).replace("T", " ") : "-";
-}
-
-function formatAssetTimeCompact(value: string | null): string {
-  return value ? `${value.slice(5, 10)} ${value.slice(11, 16)}` : "-";
 }

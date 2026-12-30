@@ -12,8 +12,7 @@ import {
   ComposedChart,
 } from "recharts";
 import { Button } from "@/components/ui/button";
-import { DataSurface, DataSurfaceContent, DataSurfaceHeader } from "@/components/ui/data-surface";
-import { EmptyState } from "@/components/ui/empty-state";
+import { DataSurface, DataSurfaceContent } from "@/components/ui/data-surface";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import { cn } from "@/lib/utils";
@@ -119,45 +118,84 @@ export function OverviewTrafficChart({
     : visibleLayers.throughput && chartMetrics.hasPlottableBuckets
       ? t(chartMetrics.hasSampleCoverage ? "overview.trafficNoThroughputSamples" : "overview.trafficThroughputUnavailable")
       : "";
+  const isCollapsedEmpty = !isInitialLoading && !trafficError && !hasData && !chartMetrics.truncated;
+
+  const headingContent = (
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <span className="inline-flex size-4 shrink-0 items-center justify-center text-primary" aria-hidden>
+        {isRefreshing ? <Loader2 className="size-4 motion-safe:animate-spin" /> : <Activity className="size-4" />}
+      </span>
+      <span>{t("overview.trafficTitle", { window: windowLabel })}</span>
+      {isSwitchingWindow ? (
+        <span className="text-xs font-normal text-muted-foreground" aria-hidden>
+          {switchingWindowText}
+        </span>
+      ) : null}
+    </span>
+  );
+
+  const windowActions = (
+    <div
+      className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-background p-0.5"
+      role="group"
+      aria-label={t("overview.trafficWindowGroupAriaLabel")}
+    >
+      {TRAFFIC_WINDOWS.map((window) => (
+        <Button
+          key={window}
+          type="button"
+          size="sm"
+          variant="ghost"
+          aria-pressed={trafficWindow === window}
+          className={cn(
+            "h-7 px-2.5 text-xs",
+            trafficWindow === window
+              ? "bg-accent font-medium text-foreground"
+              : "text-muted-foreground hover:text-foreground",
+          )}
+          onClick={() => setTrafficWindow(window)}
+        >
+          {window}
+        </Button>
+      ))}
+    </div>
+  );
 
   return (
-    <DataSurface className="flex flex-col w-full min-w-0">
-      <DataSurfaceHeader
-        title={
-          <span className="inline-flex flex-wrap items-center gap-2">
-            <span className="inline-flex size-4 shrink-0 items-center justify-center text-primary" aria-hidden>
-              {isRefreshing ? <Loader2 className="size-4 motion-safe:animate-spin" /> : <Activity className="size-4" />}
-            </span>
-            <span>{t("overview.trafficTitle", { window: windowLabel })}</span>
-            {isSwitchingWindow ? (
-              <span className="text-xs font-normal text-muted-foreground" aria-hidden>
-                {switchingWindowText}
-              </span>
-            ) : null}
-          </span>
-        }
-        actions={
-          <div className="flex items-center gap-1" role="group" aria-label={t("overview.trafficWindowGroupAriaLabel")}>
-            {TRAFFIC_WINDOWS.map((window) => (
-              <Button
-                key={window}
-                type="button"
-                size="sm"
-                variant={trafficWindow === window ? "default" : "outline"}
-                aria-pressed={trafficWindow === window}
-                onClick={() => setTrafficWindow(window)}
-              >
-                {window}
-              </Button>
-            ))}
-          </div>
-        }
-      />
+    <DataSurface className="flex w-full min-w-0 flex-col">
+      <div
+        className={cn(
+          "flex gap-3 bg-secondary/30 px-4 py-3",
+          isCollapsedEmpty
+            ? "flex-wrap items-center justify-between"
+            : "flex-col border-b border-border md:flex-row md:items-center md:justify-between",
+        )}
+      >
+        <div className={cn("min-w-0", isCollapsedEmpty && "flex flex-wrap items-center gap-x-2.5 gap-y-1")}>
+          <h2 className="text-sm font-semibold leading-tight text-foreground">
+            {headingContent}
+          </h2>
+          {isCollapsedEmpty ? (
+            <p className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+              <span
+                role="img"
+                aria-label={chartAriaLabel}
+                className="size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
+              />
+              <span>{t("overview.trafficEmptyTitle", { window: windowLabel })}</span>
+            </p>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {windowActions}
+        </div>
+      </div>
       <span role="status" className="sr-only">
         {refreshStatusText}
       </span>
 
-      <DataSurfaceContent className="flex-1 flex flex-col min-h-0">
+      {!isCollapsedEmpty ? (
+        <DataSurfaceContent className="flex-1 flex flex-col min-h-0">
         {isInitialLoading ? (
           <LoadingState className="py-6" rows={3} title={t("overview.trafficLoading")} />
         ) : trafficError ? (
@@ -171,17 +209,6 @@ export function OverviewTrafficChart({
               ) : null}
             </div>
           </InlineAlert>
-        ) : !hasData && !chartMetrics.truncated ? (
-          <EmptyState
-            as="h3"
-            icon={
-              <span role="img" aria-label={chartAriaLabel} className="inline-flex">
-                <Activity className="size-5" aria-hidden />
-              </span>
-            }
-            title={t("overview.trafficEmptyTitle", { window: windowLabel })}
-            className="min-h-[168px] border border-dashed border-border bg-background/40 py-6 shadow-none"
-          />
         ) : (
           <>
             {chartMetrics.truncated ? (
@@ -396,7 +423,8 @@ export function OverviewTrafficChart({
             </div>
           </>
         )}
-      </DataSurfaceContent>
+        </DataSurfaceContent>
+      ) : null}
     </DataSurface>
   );
 }

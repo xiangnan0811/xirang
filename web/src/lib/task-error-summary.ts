@@ -1,4 +1,5 @@
 import i18n from "@/i18n";
+import { composedSourceCleanupUnconfirmed, composedSourceErrorSummary } from "@/lib/composed-source-error";
 import { redisBackupError } from "@/lib/redis-backup-error";
 import type { TaskRunRecord } from "@/types/domain";
 
@@ -49,6 +50,9 @@ const ERROR_PREFIXES: ReadonlyArray<readonly [prefix: string, key: string]> = [
 function knownErrorKey(error: string): string | undefined {
   // Stored errors are arbitrary text, so only the table's own keys may match.
   if (Object.prototype.hasOwnProperty.call(EXACT_ERRORS, error)) return EXACT_ERRORS[error];
+  if (error.startsWith("任务执行超时（") && error.endsWith("），远端数据库进程及暂存清理未确认")) {
+    return "timeoutUnconfirmed";
+  }
   return ERROR_PREFIXES.find(([prefix]) => error.startsWith(prefix))?.[1];
 }
 
@@ -60,6 +64,7 @@ function knownErrorSummary(error: string | undefined): string | undefined {
   if (!error) return undefined;
   const redis = redisBackupError(error, i18n.t);
   if (redis !== error) return redis;
+  if (composedSourceCleanupUnconfirmed(error)) return composedSourceErrorSummary(error);
   const key = knownErrorKey(error);
   return key && i18n.t(`taskErrors.${key}`);
 }
@@ -71,6 +76,16 @@ export function taskRefusalSummary(error: string): string {
 
 export function taskErrorSummary(error: string | undefined): string {
   return knownErrorSummary(error) ?? i18n.t("taskErrors.unknown");
+}
+
+/** Follow-up link suited to a classified failure: node check, run history for unknown text, or none. */
+export function taskErrorAction(error: string | undefined): "node" | "history" | null {
+  if (!error) return "history";
+  if (redisBackupError(error, i18n.t) !== error) return null;
+  if (composedSourceCleanupUnconfirmed(error)) return null;
+  const key = knownErrorKey(error);
+  if (key === "connection" || key === "authentication") return "node";
+  return key ? null : "history";
 }
 
 /** Why this run did not complete normally, from its own record only. Undefined when its status says it all. */

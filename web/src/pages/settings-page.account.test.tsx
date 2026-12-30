@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -57,6 +57,7 @@ function PathProbe() {
 }
 
 beforeEach(() => {
+  vi.unstubAllEnvs();
   authHarness.token = "token-1";
   authHarness.username = "ada";
   authHarness.role = "admin";
@@ -66,6 +67,10 @@ beforeEach(() => {
   recoveryApi.recoveryCodesRemaining.mockReset();
   recoveryApi.regenerateRecoveryCodes.mockReset();
   recoveryApi.recoveryCodesRemaining.mockResolvedValue({ remaining: 8 });
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 function renderAccount(securityReturnTo?: unknown, includeState = true, totpEnabled = false) {
@@ -195,5 +200,84 @@ describe("AccountTab recovery codes", () => {
     expect(screen.queryByText("acct-two")).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.getByText("剩余 2 个恢复码")).toBeInTheDocument();
+  });
+});
+
+describe("AccountTab identity, password labels, and no-token states", () => {
+  it("shows demo identity without inert write actions in no-token demo mode", () => {
+    vi.stubEnv("VITE_ENABLE_DEMO_MODE", "true");
+    authHarness.token = null;
+    authHarness.username = null;
+    authHarness.role = null;
+    renderAccount(undefined, false, false);
+
+    expect(screen.getByText("演示用户")).toBeVisible();
+    expect(screen.getByText("查看者")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("演示模式仅使用模拟数据");
+    expect(screen.getByRole("status")).not.toHaveTextContent(/mock/i);
+    expect(screen.getByRole("status")).toHaveTextContent("请先登录。");
+    expect(screen.queryByRole("button", { name: "启用两步验证" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "禁用两步验证" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "修改密码" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("当前密码")).not.toBeInTheDocument();
+    expect(dialogProps.setup).toBeNull();
+    expect(dialogProps.disable).toBeNull();
+    expect(recoveryApi.recoveryCodesRemaining).not.toHaveBeenCalled();
+  });
+
+  it("shows neutral fallbacks without inert write actions when no token is present outside demo mode", () => {
+    authHarness.token = null;
+    authHarness.username = null;
+    authHarness.role = null;
+    renderAccount(undefined, false, false);
+
+    expect(screen.getAllByText("未知")).toHaveLength(2);
+    expect(screen.queryByText("演示用户")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("请先登录。");
+    expect(screen.getByRole("status")).not.toHaveTextContent("演示模式仅使用模拟数据");
+    expect(screen.queryByRole("button", { name: "启用两步验证" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "修改密码" })).not.toBeInTheDocument();
+    expect(dialogProps.setup).toBeNull();
+    expect(dialogProps.disable).toBeNull();
+  });
+
+  it("renders visible associated labels for password fields and retains authenticated account actions", async () => {
+    const user = userEvent.setup();
+    recoveryApi.changePassword.mockResolvedValueOnce(undefined);
+    renderAccount(undefined, false, false);
+
+    expect(screen.getByText("ada")).toBeVisible();
+    expect(screen.getByText("管理员")).toBeVisible();
+
+    for (const [label, id] of [
+      ["当前密码", "current-password"],
+      ["新密码", "new-password"],
+      ["确认新密码", "confirm-password"],
+    ] as const) {
+      const input = screen.getByLabelText(label);
+      expect(input).toHaveAttribute("id", id);
+      expect(input).not.toHaveAttribute("aria-label");
+      const labelEl = document.querySelector(`label[for="${id}"]`);
+      expect(labelEl).toBeVisible();
+      expect(labelEl).toHaveTextContent(label);
+    }
+
+    await user.type(screen.getByLabelText("当前密码"), "old-pass-1");
+    await user.type(screen.getByLabelText("新密码"), "new-pass-123");
+    await user.type(screen.getByLabelText("确认新密码"), "different-123");
+    await user.click(screen.getByRole("button", { name: "修改密码" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("两次输入的密码不一致");
+    expect(recoveryApi.changePassword).not.toHaveBeenCalled();
+
+    await user.clear(screen.getByLabelText("确认新密码"));
+    await user.type(screen.getByLabelText("确认新密码"), "new-pass-123");
+    await user.click(screen.getByRole("button", { name: "修改密码" }));
+
+    expect(recoveryApi.changePassword).toHaveBeenCalledWith("token-1", "old-pass-1", "new-pass-123");
+    expect(await screen.findByRole("status")).toHaveTextContent("密码修改成功");
+    expect(screen.getByLabelText("当前密码")).toHaveValue("");
+
+    await user.click(screen.getByRole("button", { name: "启用两步验证" }));
+    expect(dialogProps.setup?.open).toBe(true);
   });
 });

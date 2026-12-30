@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { Download, FileText, Maximize2 } from "lucide-react";
 import type { NodeRecord, TaskRecord } from "@/types/domain";
@@ -25,12 +26,15 @@ export interface LogsFilterBarProps {
   progressValue: number;
   normalizedProgress: number;
   showProgress: boolean;
+  /** The task list cannot confirm any progress right now. */
+  progressUnknown?: boolean;
   filteredCount: number;
   totalCount: number;
   errorCode: string | undefined;
   taskListReady: boolean;
   logActionsDisabled: boolean;
   diagnosticDisabled: boolean;
+  diagnosticDisabledReason?: string;
   onNodeChange: (value: string) => void;
   onTaskChange: (value: string) => void;
   onKeywordChange: (value: string) => void;
@@ -52,12 +56,14 @@ export function LogsFilterBar({
   progressValue,
   normalizedProgress,
   showProgress,
+  progressUnknown = false,
   filteredCount,
   totalCount,
   errorCode,
   taskListReady,
   logActionsDisabled,
   diagnosticDisabled,
+  diagnosticDisabledReason,
   onNodeChange,
   onTaskChange,
   onKeywordChange,
@@ -67,18 +73,21 @@ export function LogsFilterBar({
   onFullscreen,
 }: LogsFilterBarProps) {
   const { t } = useTranslation();
+  const diagnosticHintId = useId();
   const isTaskMode = mode === "task";
+  const showDiagnosticHint = Boolean(diagnosticDisabled && diagnosticDisabledReason);
 
   return (
     <>
       <FilterPanel
         sticky={false}
-        className="flex flex-wrap items-center gap-3"
+        className="flex min-w-0 flex-wrap items-center gap-2.5 sm:gap-3"
       >
         {isTaskMode ? (
           <>
             <Select
-              containerClassName="w-[140px]"
+              containerClassName="w-full min-w-0 sm:w-[140px]"
+              className="truncate"
               aria-label={t("logs.nodeFilter")}
               value={selectedNode}
               onChange={(event) => onNodeChange(event.target.value)}
@@ -92,7 +101,8 @@ export function LogsFilterBar({
             </Select>
 
             <Select
-              containerClassName="w-[160px]"
+              containerClassName="w-full min-w-0 sm:w-[220px]"
+              className="truncate"
               aria-label={t("logs.taskFilter")}
               value={selectedTask}
               onChange={(event) => onTaskChange(event.target.value)}
@@ -103,11 +113,14 @@ export function LogsFilterBar({
                   {t(taskListReady ? "logs.unavailableTask" : "logs.taskIdLabel", { id: selectedTask })}
                 </option>
               )}
-              {tasks.map((task) => (
-                <option key={task.id} value={String(task.id)}>
-                  #{task.id} {task.policyName}
-                </option>
-              ))}
+              {tasks.map((task) => {
+                const displayName = task.name?.trim() || task.policyName?.trim();
+                return (
+                  <option key={task.id} value={String(task.id)}>
+                    {displayName ? `#${task.id} ${displayName}` : t("logs.taskIdLabel", { id: task.id })}
+                  </option>
+                );
+              })}
             </Select>
 
             <div className="hidden items-center gap-3 border-r border-border/50 pr-2 sm:flex">
@@ -150,14 +163,17 @@ export function LogsFilterBar({
                     />
                   </div>
                 </div>
+              ) : progressUnknown ? (
+                <span className="text-mini font-medium text-muted-foreground">{t("logs.progressUnknown")}</span>
               ) : null}
             </div>
           </>
         ) : null}
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
           <SearchInput
-            className="w-[120px] sm:w-[140px]"
+            containerClassName="min-w-[120px] flex-1 sm:w-[160px] sm:flex-none"
+            className="w-full"
             aria-label={t("logs.keywordFilter")}
             value={keyword}
             placeholder={t("logs.searchPlaceholder")}
@@ -167,7 +183,7 @@ export function LogsFilterBar({
           <Button
             size="sm"
             variant="outline"
-            className="w-[80px]"
+            className="whitespace-nowrap"
             onClick={onReset}
           >
             {t("logs.resetFilter")}
@@ -176,7 +192,7 @@ export function LogsFilterBar({
           <Button
             variant="outline"
             size="sm"
-            className="w-[80px]"
+            className="whitespace-nowrap"
             disabled={logActionsDisabled}
             onClick={onExport}
           >
@@ -187,7 +203,9 @@ export function LogsFilterBar({
           <Button
             variant="outline"
             size="sm"
+            className="whitespace-nowrap"
             disabled={diagnosticDisabled}
+            aria-describedby={showDiagnosticHint ? diagnosticHintId : undefined}
             onClick={onDiagnostic}
           >
             <FileText className="mr-1 size-3.5" aria-hidden="true" />
@@ -208,11 +226,18 @@ export function LogsFilterBar({
         </div>
       </FilterPanel>
 
-      <FilterSummary
-        filtered={filteredCount}
-        total={totalCount}
-        unit={t("logs.logUnit")}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        <FilterSummary
+          filtered={filteredCount}
+          total={totalCount}
+          unit={t("logs.logUnit")}
+        />
+        {showDiagnosticHint ? (
+          <p id={diagnosticHintId} className="text-xs text-muted-foreground">
+            {diagnosticDisabledReason}
+          </p>
+        ) : null}
+      </div>
 
       {isTaskMode ? (
         <div

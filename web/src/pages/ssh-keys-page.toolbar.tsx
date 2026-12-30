@@ -93,12 +93,12 @@ export function SSHKeysToolbar({
             <div className="hidden h-6 w-px bg-border md:block" aria-hidden="true" />
             {canManageSSHKeys ? (
               <Button
-                variant="destructive"
+                variant="outline"
                 size="sm"
-                className="shrink-0"
+                className="shrink-0 border-destructive/40 text-[hsl(var(--destructive-text))] hover:bg-destructive/10"
                 onClick={onBulkDelete}
               >
-                <Trash2 className="mr-1 size-3.5" />
+                <Trash2 className="mr-1 size-3.5" aria-hidden />
                 {t("sshKeys.batchDelete")}
               </Button>
             ) : null}
@@ -118,25 +118,27 @@ export function SSHKeysToolbar({
         <Button
           type="button"
           size="sm"
-          variant={viewMode === "table" ? "default" : "ghost"}
+          variant="ghost"
           role="radio"
           aria-checked={viewMode === "table"}
           aria-label={t("sshKeys.viewTable")}
+          className={cn(viewMode === "table" && "bg-accent font-medium text-foreground")}
           onClick={() => setViewMode("table" as ViewMode)}
         >
-          <List className={cn("size-4", viewMode === "table" ? "" : "mr-1")} />
+          <List className={cn("size-4", viewMode === "table" ? "" : "mr-1")} aria-hidden />
           {viewMode !== "table" && t("sshKeys.viewTable")}
         </Button>
         <Button
           type="button"
           size="sm"
-          variant={viewMode === "cards" ? "default" : "ghost"}
+          variant="ghost"
           role="radio"
           aria-checked={viewMode === "cards"}
           aria-label={t("sshKeys.viewCards")}
+          className={cn(viewMode === "cards" && "bg-accent font-medium text-foreground")}
           onClick={() => setViewMode("cards" as ViewMode)}
         >
-          <LayoutGrid className={cn("size-4", viewMode === "cards" ? "" : "mr-1")} />
+          <LayoutGrid className={cn("size-4", viewMode === "cards" ? "" : "mr-1")} aria-hidden />
           {viewMode !== "cards" && t("sshKeys.viewCards")}
         </Button>
       </div>

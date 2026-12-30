@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
+	"xirang/backend/internal/backuphealth"
 	"xirang/backend/internal/model"
 )
 
@@ -78,6 +80,70 @@ func TestBackupHealthTrendAndRecentExecutions(t *testing.T) {
 	}
 	if len(result.Data.StaleNodes) != 1 || result.Data.StaleNodes[0].LastBackupAt == nil || !result.Data.StaleNodes[0].LastBackupAt.Equal(oldSuccess) {
 		t.Fatalf("fixed threshold must report verified backup age independently of monthly schedule: %+v", result.Data.StaleNodes)
+	}
+}
+
+func TestBackupHealthComposedRetry(t *testing.T) {
+	db := openBackupHealthTestDB(t)
+	migrateBackupHealthTables(t, db)
+	now := time.Date(2026, 5, 17, 12, 0, 0, 0, time.UTC)
+	node := model.Node{Name: "multi", Host: "multi", Port: 22, Username: "root", AuthType: "password", BackupDir: "multi"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	task := model.Task{Name: "multi", NodeID: node.ID, ExecutorType: "composed"}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	var ids []uint
+	for i, trigger := range []string{"manual", "cron", "retry", "restore", "drill"} {
+		started := now.Add(time.Duration(i-5) * time.Hour)
+		finished := started.Add(time.Minute)
+		run := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: node.ID, ExecutorTypeSnapshot: task.ExecutorType, TriggerType: trigger, Status: "failed", StartedAt: &started, FinishedAt: &finished, CreatedAt: started}
+		if trigger == "manual" || trigger == "retry" {
+			run.Status = "success"
+		}
+		if err := db.Create(&run).Error; err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, run.ID)
+		if run.Status == "success" {
+			if err := backuphealth.RecordManagedCommitted(t.Context(), db, backuphealth.ManagedCommittedInput{
+				TaskID: task.ID, TaskRunID: run.ID, NodeID: node.ID, ExecutorType: "rsync",
+				RecoveryPointID: fmt.Sprintf("%032x", run.ID), CommittedAt: finished,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	resp, result := callBackupHealthAt(t, db, "admin", 1, func() time.Time { return now })
+	if resp.Code != http.StatusOK || len(result.Data.Trend) != 7 {
+		t.Fatalf("status %d: %s", resp.Code, resp.Body.String())
+	}
+	day := result.Data.Trend[6]
+	if day.Total != 3 || day.Success != 2 || day.Failed != 1 || day.SuccessRate == nil || *day.SuccessRate != 200.0/3 {
+		t.Fatalf("wrong composed trend: %+v", day)
+	}
+	runs := result.Data.RecentRuns
+	if len(runs) != 3 || runs[0].ID != ids[2] || runs[1].ID != ids[1] || runs[2].ID != ids[0] || runs[1].Status != "failed" {
+		t.Fatalf("wrong composed history: %+v", runs)
+	}
+}
+
+func TestBackupConfidenceComposedFailureIsOnlyABackupAttempt(t *testing.T) {
+	db := openBackupConfidenceTestDB(t)
+	_, _, task := seedConfidencePolicy(t, db, "composed-failure")
+	if err := db.Model(&task).Update("executor_type", "composed").Error; err != nil {
+		t.Fatal(err)
+	}
+	addRun(t, db, task.ID, "failed", "manual", time.Now().UTC().Add(-time.Hour), "none")
+	resp, result := callBackupConfidence(t, db)
+	if resp.Code != http.StatusOK || len(result.Data.Items) != 1 {
+		t.Fatalf("status %d: %s", resp.Code, resp.Body.String())
+	}
+	codes := reasonCodes(result.Data.Items[0])
+	if !codes["recent_backup_failed"] || codes["recent_run_failed"] {
+		t.Fatalf("composed failure must only count as a backup attempt: %v", codes)
 	}
 }
 

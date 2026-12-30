@@ -16,6 +16,7 @@ import (
 	"xirang/backend/internal/sshutil"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestNodeDoctorRejectsCustomInput(t *testing.T) {
@@ -114,6 +115,9 @@ func TestNodeDoctorAuthFailureSkipsSSHDependentChecks(t *testing.T) {
 	statuses := make(map[string]doctorCheckStatus)
 	for _, check := range envelope.Data.Checks {
 		statuses[check.Check] = check.Status
+		if check.Check == "backup_dir" && !strings.Contains(check.Suggestion, "息壤服务端") {
+			t.Fatalf("目标目录提示应区分息壤服务端与 SSH 节点: %+v", check)
+		}
 	}
 	if statuses["auth"] != doctorStatusFail || statuses["ssh"] != doctorStatusFail {
 		t.Fatalf("认证失败时 auth/ssh 应失败，实际: %+v", statuses)
@@ -192,6 +196,51 @@ func TestNodeDoctorAuditOutcomeClassifiesAuthFailureAsBlocked(t *testing.T) {
 	}
 }
 
+func TestNodeDoctorSkipsServiceTargetOnConnectedSource(t *testing.T) {
+	db := openNodeHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.Node{}, &model.Task{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BACKUP_STORAGE_MIN_FREE_GB", "10")
+	server := startDockerSSHTestServer(t, func(command string, channel ssh.Channel, _ <-chan struct{}) {
+		if strings.HasPrefix(command, "df -BG / ") {
+			writeDockerSSHResult(channel, []byte("100G 25G\n"), 0)
+			return
+		}
+		writeDockerSSHResult(channel, nil, 0)
+	})
+	node := seedDockerSSHHandlerNode(t, db, server)
+	task := model.Task{NodeID: node.ID, Name: "nightly", ExecutorType: "rsync", Enabled: true,
+		RsyncSource: "/docs", RsyncTarget: "/backup/service-only"}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	runner := nodeDoctorRunner{db: db, node: node}
+	result, _ := runner.run(t.Context())
+	checks := make(map[string]doctorCheckResult)
+	for _, check := range result.Checks {
+		if _, exists := checks[check.Check]; exists {
+			t.Fatalf("重复诊断项: %s", check.Check)
+		}
+		checks[check.Check] = check
+	}
+	if checks["ssh"].Status != doctorStatusPass || !strings.Contains(checks["tools"].Evidence, "rsync") {
+		t.Fatalf("未完成 SSH 节点和任务工具检查: %+v", result.Checks)
+	}
+	if target := checks["backup_dir"]; target.Status != doctorStatusSkip || !strings.Contains(target.Suggestion, "息壤服务端") {
+		t.Fatalf("不应在源节点检查服务端备份目录: %+v", target)
+	}
+	if disk := checks["disk"]; disk.Status != doctorStatusPass || !strings.Contains(disk.Evidence, "节点根分区剩余 75GB") {
+		t.Fatalf("应明确区分节点根分区和备份空间: %+v", disk)
+	}
+	for len(server.commands) > 0 {
+		command := <-server.commands
+		if strings.Contains(command, task.RsyncTarget) || strings.HasPrefix(command, "test -d ") {
+			t.Fatalf("节点诊断意外发送目标目录探测: %q", command)
+		}
+	}
+}
+
 func TestNodeDoctorUsesStorageSettingForDiskThreshold(t *testing.T) {
 	db := openNodeHandlerTestDB(t)
 	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
@@ -236,7 +285,6 @@ func TestNodeDoctorAllowlistRejectsArbitraryCommands(t *testing.T) {
 		"sudo -n true 2>&1",
 		"df -BG / | awk 'NR==2 {print $2\" \"$3}'",
 		"command -v 'rsync' >/dev/null 2>&1",
-		"test -d '/backup/node-a' && test -w '/backup/node-a'",
 	}
 	for _, command := range allowed {
 		if !doctorCommandAllowed(command) {
@@ -247,6 +295,8 @@ func TestNodeDoctorAllowlistRejectsArbitraryCommands(t *testing.T) {
 	rejected := []string{
 		"whoami",
 		"command -v 'bash; whoami' >/dev/null 2>&1",
+		"test -d '/backup/node-a'",
+		"test -d '/backup/node-a' && test -w '/backup/node-a'",
 		"test -d /backup/node-a; rm -rf /",
 		"test -d '/' && test -w '/'",
 		"test -d 'relative/path'",

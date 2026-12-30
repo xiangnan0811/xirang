@@ -9,6 +9,7 @@ import {
 } from "@/lib/api/core";
 import { createAlertsApi } from "@/lib/api/alerts-api";
 import { AlertList, type AlertListProps } from "./alert-list";
+import { formatTime } from "@/lib/date-utils";
 import type { AlertRecord } from "@/types/domain";
 
 const { authState } = vi.hoisted(() => ({
@@ -118,12 +119,12 @@ async function flush() {
   }
 }
 
-/** Produces the AlertRecord through the production mapper, which yields the "alert-123" ID form. */
-async function loadMappedAlert(): Promise<AlertRecord> {
-  const pending = createAlertsApi().getAlert("tok-admin", "alert-123");
+/** Produces the AlertRecord through the production mapper, which yields the "alert-<id>" ID form. */
+async function loadMappedAlert(id = 123, errorCode = alertRow.error_code): Promise<AlertRecord> {
+  const pending = createAlertsApi().getAlert("tok-admin", `alert-${id}`);
   await flush();
-  const call = calls.find((entry) => entry.url.endsWith("/api/v1/alerts/123"));
-  call!.resolve(envelope(alertRow));
+  const call = calls.find((entry) => entry.url.endsWith(`/api/v1/alerts/${id}`));
+  call!.resolve(envelope({ ...alertRow, id, error_code: errorCode }));
   const alert = await pending;
   calls = [];
   return alert;
@@ -196,7 +197,7 @@ describe("AlertList delivery panel escalation diagnosis", () => {
         createdAt: "2026-10-18", attemptCount: 2, nextRetryAt: "2030-01-01T00:00:00Z",
       }] } }));
       expect(screen.getAllByText("Attempts 2/4")).toHaveLength(2);
-      expect(screen.getAllByText(/^Next retry /)).toHaveLength(2);
+      expect(screen.getAllByText(`Next retry ${formatTime("2030-01-01T00:00:00Z")}`)).toHaveLength(2);
       expect(screen.getAllByRole("button", { name: "Resend notification" }).every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
     } finally {
       await act(async () => { await setLanguage("zh"); });
@@ -418,4 +419,42 @@ describe("AlertList grouped alert badge", () => {
       for (const badge of badges) expect(badge).toHaveTextContent(badgeText);
     },
   );
+});
+
+describe("AlertList pinned target alert selection scope", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", fetchMock);
+    calls = [];
+    authState.token = "tok-admin";
+    authState.role = "admin";
+    rememberAuthIdentity("tok-admin", "admin");
+    clearAuthTransitionBarrier();
+    bumpAuthSessionGeneration();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it("excludes an extra pinned target alert from batch checkboxes and select-all state", async () => {
+    const pinned = await loadMappedAlert(901, "PINNED_ERR");
+    const listRow = await loadMappedAlert(123, "LIST_ERR");
+    render(listUi([pinned, listRow], {
+      deliveryOpenAlertId: null,
+      pinnedTargetAlertId: pinned.id,
+      selectedAlertIds: [listRow.id],
+    }));
+
+    const checkboxes = screen.getAllByRole("checkbox");
+    const pinnedCheckboxes = checkboxes.filter((el) => el.getAttribute("aria-label")?.includes("PINNED_ERR"));
+    expect(pinnedCheckboxes.length).toBeGreaterThan(0);
+    for (const cb of pinnedCheckboxes) {
+      expect(cb).toBeDisabled();
+      expect(cb).toHaveAttribute("aria-checked", "false");
+    }
+    const selectAll = screen.getByRole("checkbox", { name: i18n.t("notifications.selectAllVisibleAlerts") });
+    expect(selectAll).toHaveAttribute("aria-checked", "true");
+  });
 });

@@ -64,7 +64,7 @@ describe("automation rules api mapping", () => {
     await expect(api.list("token")).resolves.toEqual([mappedRule]);
   });
 
-  it("coerces numeric JSON values and drops malformed JSON without unsafe casts", async () => {
+  it("coerces numeric JSON values and reports malformed JSON as raw text", async () => {
     fetchMock.mockResolvedValueOnce(createMockResponse({
       id: 4,
       name: "pause-on-failure",
@@ -88,6 +88,8 @@ describe("automation rules api mapping", () => {
 
     expect(rule.eventFilter).toEqual({ node_id: "1" });
     expect(rule.actionConfig).toEqual({});
+    expect(rule.eventFilterRaw).toBeUndefined();
+    expect(rule.actionConfigRaw).toBe("{not-json");
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       name: "pause-on-failure",
       event_type: "backup_failed",
@@ -96,6 +98,39 @@ describe("automation rules api mapping", () => {
       action_config: "{\"policy_id\":\"1\"}",
       enabled: false,
     });
+  });
+
+  it.each([
+    ["broken text", "{not-json"],
+    ["an array", "[1]"],
+    ["a nested value", "{\"node_id\":{\"in\":[1]}}"],
+    ["a null value", "{\"node_id\":null}"],
+    ["an unsafe integer", "{\"node_id\":9007199254740993}"],
+    ["a repeated field", "{\"node_id\":1,\"node_id\":2}"],
+  ])("returns a filter with %s unchanged on the next write", async (_label, stored) => {
+    const row = { id: 4, name: "n", event_type: "backup_failed", event_filter: stored, action_type: "pause_policy", action_config: "{}", enabled: true };
+    fetchMock.mockResolvedValueOnce(createMockResponse([row])).mockResolvedValueOnce(createMockResponse(row));
+    const [rule] = await api.list("token");
+    expect(rule.eventFilter).toEqual({});
+    expect(rule.eventFilterRaw).toBe(stored);
+    await api.update("token", 4, { ...rule, enabled: false });
+    expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)).event_filter).toBe(stored);
+  });
+
+  it.each(["", "  ", "{}", "null", null])("reads %j as no conditions, like the server", async (stored) => {
+    fetchMock.mockResolvedValueOnce(createMockResponse([
+      { id: 4, name: "n", event_type: "backup_failed", event_filter: stored, action_type: "pause_policy", action_config: "{}", enabled: true },
+    ]));
+    const [rule] = await api.list("token");
+    expect(rule.eventFilter).toEqual({});
+    expect(rule.eventFilterRaw).toBeUndefined();
+  });
+
+  it("rejects rules without an enabled state and history without a total", async () => {
+    fetchMock.mockResolvedValueOnce(createMockResponse([{ id: 4, name: "n" }]));
+    await expect(api.list("token")).rejects.toThrow();
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ code: 200, message: "ok", data: null, total: 0 })));
+    await expect(api.listLogs("token")).rejects.toThrow();
   });
 
   it("JSON-stringifies records on update", async () => {

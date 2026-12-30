@@ -131,6 +131,22 @@ describe("Toaster", () => {
     expect(announcement).toBeEmptyDOMElement();
   });
 
+  it("reserves mobile bottom navigation and safe-area clearance while keeping desktop offset", async () => {
+    installSystemTheme(false);
+    renderToaster();
+    const toaster = await showToast();
+    const region = screen.getByRole("region", { name: "通知（Alt+T）" });
+
+    expect(toaster).toHaveStyle({
+      "--offset-bottom": "16px",
+      "--mobile-offset-bottom": "calc(72px + env(safe-area-inset-bottom, 0px))",
+      "--mobile-offset-left": "12px",
+      "--mobile-offset-right": "12px",
+    });
+    expect(region).toHaveAttribute("aria-live", "off");
+    expect(screen.getByRole("button", { name: "关闭通知" })).toBeEnabled();
+  });
+
   it.each([toast, directToast])("announces complete rendered content through either producer entry", async (producer) => {
     installSystemTheme(false);
     renderToaster();

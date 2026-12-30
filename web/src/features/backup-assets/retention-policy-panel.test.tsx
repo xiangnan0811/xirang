@@ -2,7 +2,9 @@ import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import i18n from "@/i18n";
 import { STEP_UP_ACTIONS } from "@/lib/step-up-storage";
+import type { BackupRetentionPolicy } from "@/types/domain";
 
 import { recoveryPoint, renderBackupSurface, repository } from "./__tests__/test-utils";
 import { RetentionPolicyPanel } from "./retention-policy-panel";
@@ -122,7 +124,7 @@ describe("RetentionPolicyPanel", () => {
       />,
     );
 
-    expect(await screen.findByText(/keep 30 days|保留 30 天/)).toBeInTheDocument();
+    expect(await screen.findByText(/all within the last 30 days|近 30 天全部/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Preview purge|预览清理/ }));
     expect(await screen.findByText(/Selected 1|选中 1/)).toBeInTheDocument();
     expect(screen.getAllByText(recoveryPoint.id).length).toBeGreaterThan(0);
@@ -883,7 +885,8 @@ describe("RetentionPolicyPanel", () => {
       />,
     );
     expect(await screen.findByRole("button", { name: new RegExp(`Update policy.*${policyId}|更新策略.*${policyId}`) })).toBeInTheDocument();
-    expect(screen.getByText(/Repository|仓库/)).toBeInTheDocument();
+    expect(screen.getByText(`${i18n.t("backupAssets.lifecycle.policyScope")}: ${i18n.t("backupAssets.lifecycle.repositoryScope")} ${repository.id.slice(0, 8)}`)).toBeInTheDocument();
+    expect(screen.queryByText(`${i18n.t("backupAssets.lifecycle.policyScope")}: ${i18n.t("backupAssets.lifecycle.repositoryScope")} ${otherRepository.id.slice(0, 8)}`)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: new RegExp(`Update policy.*${otherPolicy.id}|更新策略.*${otherPolicy.id}`) })).not.toBeInTheDocument();
     expect(api.updateRetentionPolicy).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: new RegExp(`Update policy.*${policyId}|更新策略.*${policyId}`) }));
@@ -1349,5 +1352,263 @@ describe("RetentionPolicyPanel", () => {
       },
       expect.any(AbortSignal),
     );
+  });
+
+  it("requires explicit target repository selection in multi-repo mode, disambiguates duplicate names, and submits selected scopeId with 14/8 rules", async () => {
+    const user = userEvent.setup();
+    const repoB = {
+      ...repository,
+      id: "e".repeat(32),
+      displayName: repository.displayName,
+      providerKind: "restic" as const,
+      status: "online" as const,
+    };
+    const pointOther = {
+      ...recoveryPoint,
+      id: "9".repeat(32),
+      repositoryId: repository.id,
+      semantics: "native_snapshot" as const,
+      state: "committed" as const,
+    };
+    const onSelectRepository = vi.fn();
+    const createRetentionPolicy = vi.fn().mockResolvedValue({
+      status: "available" as const,
+      value: { ...policy(), id: "7".repeat(32), scopeId: repoB.id },
+    });
+    const { rerender } = render(
+      <RetentionPolicyPanel
+        repositories={[
+          { status: "available", value: repository },
+          { status: "available", value: repoB },
+          { status: "blocked", reason: { code: "repository_disconnected", params: {} } },
+        ]}
+        recoveryPoints={[{ status: "available", value: pointOther }]}
+        onSelectRepository={onSelectRepository}
+        runtime={{ token: "admin-token", role: "admin", totpEnabled: true, authTransitioning: false, ensureStepUpProof: vi.fn() }}
+        api={{
+          listRetentionPolicies: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+          createRetentionPolicy,
+        }}
+      />,
+    );
+
+    const select = await screen.findByLabelText(i18n.t("backupAssets.lifecycle.targetRepository"));
+    expect(select).toHaveValue("");
+    const optionTexts = Array.from(select.querySelectorAll("option")).map((el) => el.textContent ?? "");
+    expect(optionTexts).toHaveLength(3); // empty placeholder + 2 available repos (blocked omitted)
+    expect(optionTexts[1]).toContain(repository.id.slice(0, 8));
+    expect(optionTexts[2]).toContain(repoB.id.slice(0, 8));
+
+    // Unselected: create disabled, no other repository's purge/hold point exposed
+    expect(screen.getByRole("button", { name: i18n.t("backupAssets.lifecycle.createPolicy") })).toBeDisabled();
+    expect(screen.queryByText(pointOther.id)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(i18n.t("backupAssets.lifecycle.holdPoint"))).not.toBeInTheDocument();
+
+    await user.selectOptions(select, repoB.id);
+    expect(onSelectRepository).toHaveBeenCalledWith(repoB.id);
+
+    rerender(
+      <RetentionPolicyPanel
+        repositories={[
+          { status: "available", value: repository },
+          { status: "available", value: repoB },
+        ]}
+        recoveryPoints={[{ status: "available", value: pointOther }]}
+        selectedRepositoryId={repoB.id}
+        onSelectRepository={onSelectRepository}
+        runtime={{ token: "admin-token", role: "admin", totpEnabled: true, authTransitioning: false, ensureStepUpProof: vi.fn() }}
+        api={{
+          listRetentionPolicies: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+          createRetentionPolicy,
+        }}
+      />,
+    );
+
+    const keepDays = screen.getByLabelText(i18n.t("backupAssets.lifecycle.keepDaysInput"));
+    await user.clear(keepDays);
+    await user.type(keepDays, "14");
+    await user.type(screen.getByLabelText(i18n.t("backupAssets.lifecycle.keepLatestInput")), "8");
+    const createBtn = screen.getByRole("button", { name: i18n.t("backupAssets.lifecycle.createPolicy") });
+    expect(createBtn).toBeEnabled();
+    await user.click(createBtn);
+
+    expect(createRetentionPolicy).toHaveBeenCalledWith(
+      "admin-token",
+      {
+        scopeKind: "repository",
+        scopeId: repoB.id,
+        rules: { version: 1, age: { keepDays: 14 }, count: { keepLatest: 8 } },
+      },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("resets drafts, task_link scope, and ignores late responses when switching repositories, and never falls back on invalid deep links", async () => {
+    const user = userEvent.setup();
+    const repoA = {
+      ...repository,
+      id: "a".repeat(32),
+      displayName: "Repo A",
+      lineages: [{
+        source: "task_link" as const,
+        active: true,
+        taskRepositoryLinkId: "1".repeat(32),
+        taskName: "task-a",
+        nodeId: 1,
+        nodeName: "node-a",
+      }],
+    };
+    const repoB = {
+      ...repository,
+      id: "b".repeat(32),
+      displayName: "Repo B",
+      lineages: [],
+    };
+    let resolveLate!: (value: { status: "available"; value: BackupRetentionPolicy }) => void;
+    const createRetentionPolicy = vi.fn().mockImplementationOnce(
+      () => new Promise((resolve) => { resolveLate = resolve; }),
+    );
+    const { rerender } = render(
+      <RetentionPolicyPanel
+        repositories={[
+          { status: "available", value: repoA },
+          { status: "available", value: repoB },
+        ]}
+        recoveryPoints={[]}
+        selectedRepositoryId={repoA.id}
+        onSelectRepository={vi.fn()}
+        runtime={{ token: "admin-token", role: "admin", totpEnabled: true, authTransitioning: false, ensureStepUpProof: vi.fn() }}
+        api={{
+          listRetentionPolicies: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+          createRetentionPolicy,
+        }}
+      />,
+    );
+
+    const keepDays = await screen.findByLabelText(i18n.t("backupAssets.lifecycle.keepDaysInput"));
+    await user.clear(keepDays);
+    await user.type(keepDays, "14");
+    await user.type(screen.getByLabelText(i18n.t("backupAssets.lifecycle.keepLatestInput")), "8");
+    await user.selectOptions(screen.getByLabelText(i18n.t("backupAssets.lifecycle.policyScope")), "task_link");
+    await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.lifecycle.createPolicy") }));
+
+    // Switch to Repo B before Repo A's request settles
+    rerender(
+      <RetentionPolicyPanel
+        repositories={[
+          { status: "available", value: repoA },
+          { status: "available", value: repoB },
+        ]}
+        recoveryPoints={[]}
+        selectedRepositoryId={repoB.id}
+        onSelectRepository={vi.fn()}
+        runtime={{ token: "admin-token", role: "admin", totpEnabled: true, authTransitioning: false, ensureStepUpProof: vi.fn() }}
+        api={{
+          listRetentionPolicies: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+          createRetentionPolicy,
+        }}
+      />,
+    );
+
+    expect(screen.getByLabelText(i18n.t("backupAssets.lifecycle.keepDaysInput"))).toHaveValue("30");
+    expect(screen.getByLabelText(i18n.t("backupAssets.lifecycle.keepLatestInput"))).toHaveValue("");
+    expect(screen.queryByLabelText(i18n.t("backupAssets.lifecycle.policyScope"))).not.toBeInTheDocument();
+
+    resolveLate({ status: "available", value: { ...policy(), id: "8".repeat(32), scopeId: repoA.id } });
+    await Promise.resolve();
+    expect(screen.queryByText(i18n.t("backupAssets.lifecycle.success"))).not.toBeInTheDocument();
+
+    // Invalid deep link must not auto-fallback to Repo A or Repo B
+    rerender(
+      <RetentionPolicyPanel
+        repositories={[
+          { status: "available", value: repoA },
+          { status: "available", value: repoB },
+        ]}
+        recoveryPoints={[]}
+        selectedRepositoryId={"f".repeat(32)}
+        onSelectRepository={vi.fn()}
+        runtime={{ token: "admin-token", role: "admin", totpEnabled: true, authTransitioning: false, ensureStepUpProof: vi.fn() }}
+        api={{
+          listRetentionPolicies: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+          createRetentionPolicy,
+        }}
+      />,
+    );
+    expect(screen.getByLabelText(i18n.t("backupAssets.lifecycle.targetRepository"))).toHaveValue("");
+    expect(screen.getByRole("button", { name: i18n.t("backupAssets.lifecycle.createPolicy") })).toBeDisabled();
+  });
+
+  it("summarizes saved age, count, and all UTC calendar rules separately from input drafts and reuses them in delete confirmation", async () => {
+    const user = userEvent.setup();
+    const mixed = {
+      ...policy(),
+      id: "1".repeat(32),
+      rules: {
+        version: 1 as const,
+        age: { keepDays: 14 },
+        count: { keepLatest: 8 },
+        calendar: [
+          { unit: "week" as const, keep: 4 },
+          { unit: "month" as const, keep: 12 },
+        ],
+      },
+    };
+    const countOnly = {
+      ...policy(),
+      id: "2".repeat(32),
+      rules: { version: 1 as const, count: { keepLatest: 5 } },
+    };
+    const calendarOnly = {
+      ...policy(),
+      id: "3".repeat(32),
+      rules: { version: 1 as const, calendar: [{ unit: "day" as const, keep: 7 }] },
+    };
+    render(
+      <RetentionPolicyPanel
+        repositories={[{ status: "available", value: repository }]}
+        recoveryPoints={[]}
+        selectedRepositoryId={repository.id}
+        runtime={{ token: "admin-token", role: "admin", totpEnabled: true, authTransitioning: false, ensureStepUpProof: vi.fn() }}
+        api={{
+          listRetentionPolicies: vi.fn().mockResolvedValue({
+            items: [
+              { status: "available", value: mixed },
+              { status: "available", value: countOnly },
+              { status: "available", value: calendarOnly },
+            ],
+            nextCursor: null,
+          }),
+        }}
+      />,
+    );
+
+    const expectedMixed = [
+      i18n.t("retentionRules.savedPrefix"),
+      i18n.t("retentionRules.age", { days: 14 }),
+      i18n.t("retentionRules.count", { count: 8 }),
+      i18n.t("retentionRules.calendar.week", { count: 4 }),
+      i18n.t("retentionRules.calendar.month", { count: 12 }),
+    ].join(i18n.t("retentionRules.separator"));
+    expect(await screen.findByText(expectedMixed)).toBeInTheDocument();
+    expect(screen.getByText([
+      i18n.t("retentionRules.savedPrefix"),
+      i18n.t("retentionRules.count", { count: 5 }),
+    ].join(i18n.t("retentionRules.separator")))).toBeInTheDocument();
+    expect(screen.getByText([
+      i18n.t("retentionRules.savedPrefix"),
+      i18n.t("retentionRules.calendar.day", { count: 7 }),
+    ].join(i18n.t("retentionRules.separator")))).toBeInTheDocument();
+
+    // Editing input drafts must never mutate the displayed saved-rule summary.
+    const daysInput = screen.getByLabelText(`${i18n.t("backupAssets.lifecycle.keepDaysInput")} ${mixed.id}`);
+    await user.clear(daysInput);
+    await user.type(daysInput, "99");
+    expect(screen.getByText(expectedMixed)).toBeInTheDocument();
+    expect(screen.queryByText(/99 天/)).not.toBeInTheDocument();
+
+    // Delete confirmation dialog reuses the exact same saved-rule summary from pendingDelete.rules.
+    await user.click(screen.getByRole("button", { name: `${i18n.t("backupAssets.lifecycle.deletePolicy")} ${mixed.id}` }));
+    expect(screen.getAllByText(expectedMixed)).toHaveLength(2);
   });
 });

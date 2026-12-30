@@ -27,7 +27,7 @@ export function NotificationBell({ token }: NotificationBellProps) {
   const { t, i18n } = useTranslation();
   const locale = (i18n.language.startsWith("zh") ? "zh" : "en") as "zh" | "en";
   const navigate = useNavigate();
-  const { unreadCount, recentAlerts, loading, fetchRecent } = useAlertBell(token);
+  const { unreadCount, countLoading, countError, recentAlerts, recentError, loading, fetchRecent, refresh } = useAlertBell(token);
   const { role } = useAuth();
   const recovery = useGuidedRecoveryNotifications(token, role);
   const reloadRecovery = recovery.reload;
@@ -36,29 +36,41 @@ export function NotificationBell({ token }: NotificationBellProps) {
   const handleOpenChange = useCallback(
     (open: boolean) => {
       if (open) {
+        void refresh();
         void fetchRecent();
         reloadRecovery();
       }
     },
-    [fetchRecent, reloadRecovery]
+    [fetchRecent, refresh, reloadRecovery]
   );
+  // A retry row disappears once its read starts. Hand focus to the menu itself
+  // so arrow keys keep working instead of dropping to the page body.
+  const retryInMenu = (read: () => Promise<void>) => (event: Event) => {
+    event.preventDefault();
+    if (event.currentTarget instanceof HTMLElement) {
+      event.currentTarget.closest<HTMLElement>('[role="menu"]')?.focus({ preventScroll: true });
+    }
+    void read();
+  };
 
   const handleViewAll = useCallback(() => {
     navigate("/app/notifications");
   }, [navigate]);
 
   // 名称把徽章上可见的数字放在括号外，便于按可见标签定位；括号内补充真实总数与严重度。
-  const badgeCapped = unreadCount.total > 99;
-  const countLabel = badgeCapped ? "99+" : String(unreadCount.total);
+  const badgeCapped = unreadCount !== null && unreadCount.total > 99;
+  const countLabel = badgeCapped ? "99+" : String(unreadCount?.total);
 
-  const alertLabel = unreadCount.total > 0
+  const alertLabel = unreadCount !== null && unreadCount.total > 0
     ? t(badgeCapped ? 'notificationBell.labelWithCappedCountSeverity' : 'notificationBell.labelWithCountSeverity', {
         badge: countLabel,
         count: unreadCount.total,
         critical: unreadCount.critical,
         warning: unreadCount.warning,
       })
-    : t('notificationBell.label');
+    : t(countError
+        ? 'notificationBell.labelCountFailed'
+        : countLoading ? 'notificationBell.labelCountLoading' : 'notificationBell.label');
   // Restore results are counted apart from alerts so the alert badge and severity totals keep their meaning.
   const ariaLabel = recovery.unreadCount > 0
     ? alertLabel + t('guidedNotifications.bellSuffix', { count: recovery.unreadCount })
@@ -70,19 +82,35 @@ export function NotificationBell({ token }: NotificationBellProps) {
         <Button
           variant="ghost"
           size="icon"
-          className="relative size-8 text-muted-foreground hover:text-foreground !transition-none"
+          className="relative size-11 md:size-8 text-muted-foreground hover:text-foreground !transition-none"
           aria-label={ariaLabel}
         >
           <Bell className="size-4" />
-          {unreadCount.total > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-micro font-semibold leading-none text-destructive-foreground">
+          {unreadCount !== null && unreadCount.total > 0 ? (
+            <span className="absolute right-1 top-1 md:-right-0.5 md:-top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-micro font-semibold leading-none text-destructive-foreground">
               {countLabel}
+            </span>
+          ) : countError ? (
+            <span
+              aria-hidden="true"
+              data-testid="alert-count-unknown"
+              className="absolute right-1 top-1 md:-right-0.5 md:-top-0.5 flex size-4 items-center justify-center rounded-full border border-warning bg-background text-micro font-semibold leading-none text-[hsl(var(--warning-text))]"
+            >
+              ?
+            </span>
+          ) : countLoading ? (
+            <span
+              aria-hidden="true"
+              data-testid="alert-count-loading"
+              className="absolute right-1 top-1 md:-right-0.5 md:-top-0.5 flex size-4 items-center justify-center rounded-full border border-border bg-background text-micro font-semibold leading-none text-muted-foreground"
+            >
+              …
             </span>
           ) : null}
           {recovery.unreadCount > 0 ? (
             <span
               data-testid="guided-recovery-unread-dot"
-              className="absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full border-2 border-background bg-primary"
+              className="absolute bottom-1.5 right-1.5 md:-bottom-0.5 md:-right-0.5 size-2.5 rounded-full border-2 border-background bg-primary"
             />
           ) : null}
         </Button>
@@ -91,12 +119,15 @@ export function NotificationBell({ token }: NotificationBellProps) {
         <div className="flex items-center justify-between px-2 py-1.5">
           <DropdownMenuLabel className="p-0 text-sm font-semibold">{t('notificationBell.label')}</DropdownMenuLabel>
           <div className="flex items-center gap-1.5">
-            {unreadCount.critical > 0 ? (
+            {countLoading ? (
+              <span className="text-micro text-muted-foreground">{t('notificationBell.countLoading')}</span>
+            ) : null}
+            {unreadCount !== null && unreadCount.critical > 0 ? (
               <Badge tone="destructive" className="h-5 px-1.5 text-micro">
                 {t('notificationBell.critical')} {unreadCount.critical}
               </Badge>
             ) : null}
-            {unreadCount.warning > 0 ? (
+            {unreadCount !== null && unreadCount.warning > 0 ? (
               <Badge tone="warning" className="h-5 px-1.5 text-micro">
                 {t('notificationBell.warning')} {unreadCount.warning}
               </Badge>
@@ -104,6 +135,20 @@ export function NotificationBell({ token }: NotificationBellProps) {
           </div>
         </div>
         <DropdownMenuSeparator />
+
+        {countError ? (
+          <>
+            <DropdownMenuItem
+              className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs"
+              aria-label={t('notificationBell.retryCount')}
+              onSelect={retryInMenu(refresh)}
+            >
+              <span className="min-w-0 text-[hsl(var(--warning-text))]">{t('notificationBell.countFailed')}</span>
+              <span className="shrink-0 text-primary">{t('common.retry')}</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
 
         {recovery.status === "error" || recovery.items.length > 0 ? (
           <>
@@ -154,6 +199,15 @@ export function NotificationBell({ token }: NotificationBellProps) {
           <div className="px-3 py-6 text-center text-xs text-muted-foreground">
             {t('common.loading')}
           </div>
+        ) : recentError ? (
+          <DropdownMenuItem
+            className="flex cursor-pointer items-center justify-between gap-2 px-3 py-3 text-xs"
+            aria-label={t('notificationBell.retryRecent')}
+            onSelect={retryInMenu(fetchRecent)}
+          >
+            <span className="min-w-0 text-[hsl(var(--warning-text))]">{t('notificationBell.recentFailed')}</span>
+            <span className="shrink-0 text-primary">{t('common.retry')}</span>
+          </DropdownMenuItem>
         ) : recentAlerts.length === 0 ? (
           <div className="px-3 py-6 text-center text-xs text-muted-foreground">
             {t('notificationBell.noUnread')}

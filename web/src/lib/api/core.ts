@@ -29,6 +29,7 @@ export function bumpAuthSessionGeneration(): number {
   } catch {
     // Storage may be disabled. In-memory subscribers still invalidate their handles.
   }
+  clearSessionExpiredNotice();
   for (const listener of authSessionGenerationListeners) {
     listener();
   }
@@ -137,6 +138,40 @@ export function subscribeTOTPActivationFailure(listener: () => void): () => void
 }
 
 const ACTIVATION_FAILURE_NOTICE_KEY = "xirang-totp-activation-notice";
+const SESSION_EXPIRED_NOTICE_KEY = "xirang-session-expired-notice";
+const SESSION_EXPIRED_NOTICE_VALUE = "1";
+
+function getSafeSessionStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" ? window.sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function publishSessionExpiredNotice(): void {
+  try {
+    getSafeSessionStorage()?.setItem(SESSION_EXPIRED_NOTICE_KEY, SESSION_EXPIRED_NOTICE_VALUE);
+  } catch {
+    // Ignore unavailable/full storage; the redirect itself still completes.
+  }
+}
+
+export function readSessionExpiredNotice(): boolean {
+  try {
+    return getSafeSessionStorage()?.getItem(SESSION_EXPIRED_NOTICE_KEY) === SESSION_EXPIRED_NOTICE_VALUE;
+  } catch {
+    return false;
+  }
+}
+
+export function clearSessionExpiredNotice(): void {
+  try {
+    getSafeSessionStorage()?.removeItem(SESSION_EXPIRED_NOTICE_KEY);
+  } catch {
+    // Ignore unavailable storage.
+  }
+}
 
 function readStoredActivationFailure(): TOTPActivationFailureNotice | null {
   try {
@@ -153,6 +188,7 @@ export function readTOTPActivationFailure(): TOTPActivationFailureNotice | null 
 
 export function publishTOTPActivationFailure(notice: TOTPActivationFailureNotice): void {
   activationFailureNotice = notice;
+  clearSessionExpiredNotice();
   try {
     sessionStorage.setItem(ACTIVATION_FAILURE_NOTICE_KEY, notice);
   } catch {
@@ -298,6 +334,9 @@ function invalidateCurrentAuthSession(expiryReturn: SessionExpiryReturn | undefi
     clearStepUpProof();
   } catch { /* ignore */ }
   if (typeof window !== "undefined") {
+    if (readTOTPActivationFailure() === null) {
+      publishSessionExpiredNotice();
+    }
     window.location.href = buildLoginRedirectPath(sessionExpiryLocation(window.location, expiryReturn));
   }
 }
@@ -482,7 +521,8 @@ function parseResponsePayload(text: string): unknown {
 /** Throws for 401 (invalidating only the still-current originating session) and any non-2xx status. */
 function assertResponseStatus(path: string, response: Response, payload: unknown, session: RequestSession): void {
   if (response.status === 401 && !AUTH_PUBLIC_PATHS.includes(path)) {
-    if (isCurrentAuthSession(session.token, session.generation)) {
+    // Logout clears local state before calling the server; a 401 there is not a session expiry.
+    if (path !== "/auth/logout" && isCurrentAuthSession(session.token, session.generation)) {
       invalidateCurrentAuthSession(session.expiryReturn);
     }
     throw requestError(401, "session expired", payload, response.status);

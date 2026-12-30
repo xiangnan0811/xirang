@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { nodeAccessLink } from "@/lib/access-links";
 import { useSharedContext } from "@/context/shared-context.hooks";
 import { useNodesContext } from "@/context/nodes-context.hooks";
@@ -43,7 +43,9 @@ import { apiClient } from "@/lib/api/client";
 import { createTaskBatchTriggerApi } from "@/lib/api/task-batch-trigger-api";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import { getErrorMessage } from "@/lib/utils";
-import { ApiError, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
+import { taskErrorAction } from "@/lib/task-error-summary";
+import { ApiError, getAuthSessionGeneration, isAuthTransitionActive, subscribeAuthSessionGeneration } from "@/lib/api/core";
+import { consumeNodeBackupIntent, type NodeBackupIntent } from "@/lib/node-backup-intent";
 import type { NewTaskInput, TaskRecord, TaskRunRecord, UpdateTaskInput } from "@/types/domain";
 import { TasksGrid } from "@/pages/tasks-page.grid";
 import { TaskReceipts } from "@/pages/tasks-page.receipts";
@@ -66,7 +68,10 @@ import {
   normalizeStatusFilter,
   hasCurrentTaskError,
   orderTasksWithDependencyChains,
+  NODE_BACKUP_INTENT_STATE_KEY,
+  OPEN_CREATE_TASK_STATE_KEY,
   sortTasks,
+  taskActivity,
   taskBackupLinkState,
   taskPreviewConnectEligibility,
   type BackupRisk,
@@ -77,8 +82,10 @@ import {
   type TaskStatusFilter,
 } from "@/pages/tasks-page.utils";
 import { TasksPageDialogs } from "@/pages/tasks-page.dialogs";
+import { describeRunScope, followersByTask } from "@/pages/tasks-page.run-scope";
 import { TasksFilters } from "@/pages/tasks-page.filters";
 import { TasksHero } from "@/pages/tasks-page.hero";
+import "./tasks-page.css";
 
 const keywordStorageKey = "xirang.tasks.keyword";
 const statusStorageKey = "xirang.tasks.status";
@@ -103,6 +110,47 @@ function isTaskTriggerRole(role: AuthRole | null): boolean {
   return role === "admin" || role === "operator";
 }
 
+function readOpenCreateTaskIntent(state: unknown): boolean {
+  return (
+    typeof state === "object"
+    && state !== null
+    && Object.hasOwn(state, OPEN_CREATE_TASK_STATE_KEY)
+    && (state as Record<string, unknown>)[OPEN_CREATE_TASK_STATE_KEY] === true
+  );
+}
+
+/** The one-time id of a node's prefill, or undefined for a plain "new task" link. */
+function readNodeBackupTicket(state: unknown): unknown {
+  return typeof state === "object" && state !== null && Object.hasOwn(state, NODE_BACKUP_INTENT_STATE_KEY)
+    ? (state as Record<string, unknown>)[NODE_BACKUP_INTENT_STATE_KEY]
+    : undefined;
+}
+
+function withoutOpenCreateTaskIntent(state: unknown): Record<string, unknown> | null {
+  if (typeof state !== "object" || state === null) return null;
+  const rest = Object.fromEntries(
+    Object.entries(state).filter(([key]) => key !== OPEN_CREATE_TASK_STATE_KEY && key !== NODE_BACKUP_INTENT_STATE_KEY),
+  );
+  return Object.keys(rest).length > 0 ? rest : null;
+}
+
+function createReceiptKey(input: NewTaskInput, policyDisabled: boolean) {
+  if (input.executorType === "composed") return "tasks.createSuccessComposedPaused" as const;
+  if (input.dependsOnTaskId != null) {
+    return policyDisabled
+      ? ("tasks.createSuccessDependencyPolicyDisabled" as const)
+      : ("tasks.createSuccessDependency" as const);
+  }
+  if (input.cronSpec?.trim()) {
+    return policyDisabled
+      ? ("tasks.createSuccessScheduledPolicyDisabled" as const)
+      : ("tasks.createSuccessScheduled" as const);
+  }
+  return policyDisabled
+    ? ("tasks.createSuccessManualPolicyDisabled" as const)
+    : ("tasks.createSuccessManual" as const);
+}
+
 /** Null when the parameter is absent or names no task, so a damaged link shows the ordinary list. */
 function parseTaskScope(value: string): ReadonlySet<number> | null {
   const ids = value.split(",").filter((part) => /^[1-9]\d*$/.test(part)).map(Number).filter(Number.isSafeInteger);
@@ -111,6 +159,7 @@ function parseTaskScope(value: string): ReadonlySet<number> | null {
 
 export function TasksPage() {
   const { t } = useTranslation();
+  const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const policyParam = searchParams.get("policyId") ?? "";
@@ -149,6 +198,7 @@ export function TasksPage() {
   const loading = (tasksLoading || !tasksLoaded) && tasks.length === 0 && !tasksError;
   const requestFailed = Boolean(tasksError) && tasks.length === 0;
   const statsUnavailable = loading || requestFailed;
+  const inventoryEmpty = tasksLoaded && !tasksLoading && !tasksError && tasks.length === 0;
 
   useEffect(() => {
     void refreshTasks();
@@ -202,10 +252,23 @@ export function TasksPage() {
   const viewMode: TasksViewMode = viewModeRaw === "list" ? "list" : "cards";
 
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [intentOpenedCreate, setIntentOpenedCreate] = useState(false);
+  const [consumedIntentKey, setConsumedIntentKey] = useState<string | null>(null);
+  const [pendingCreateIntent, setPendingCreateIntent] = useState<{
+    token: string;
+    role: "admin" | "operator";
+    authGeneration: number;
+    /** `redeeming` until the effect below has exchanged the ticket; the dialog reads its prefill only on opening. */
+    backup: NodeBackupIntent | "redeeming" | null;
+  } | null>(null);
+  const [createPrefill, setCreatePrefill] = useState<{ backup: NodeBackupIntent; authGeneration: number } | null>(null);
+  const redeemedIntentKeyRef = useRef<string | null>(null);
   const inventoryRef = useRef<HTMLDivElement | null>(null);
+  const heroCreateButtonRef = useRef<HTMLButtonElement | null>(null);
   const taskActionsOpenerRef = useRef<HTMLElement | null>(null);
   const createTaskOpenerRef = useRef<HTMLElement | null>(null);
   const editTaskOpenerRef = useRef<HTMLElement | null>(null);
+  const editorHandoffRef = useRef(false);
   const historyTaskOpenerRef = useRef<HTMLElement | null>(null);
   const pauseOpenerRef = useRef<HTMLElement | null>(null);
   const deleteOpenerRef = useRef<HTMLElement | null>(null);
@@ -216,6 +279,7 @@ export function TasksPage() {
   const composedSetupOpenerRef = useRef<HTMLElement | null>(null);
   const databaseRepairOpenerRef = useRef<HTMLElement | null>(null);
   const inFlightTaskIdsRef = useRef<Set<number>>(new Set());
+  const cancelConfirmingTaskIdsRef = useRef<Set<number>>(new Set());
   const tokenRef = useRef<string | null>(null);
   const roleRef = useRef<AuthRole | null>(null);
   const mountedRef = useRef(false);
@@ -246,6 +310,12 @@ export function TasksPage() {
     restoreConnectedDialogOpener(event, createTaskOpenerRef.current);
   };
   const restoreEditTaskOpener: DialogCloseAutoFocus = (event) => {
+    // The version setup opened from the editor owns the focus now and returns it to the same control.
+    if (editorHandoffRef.current) {
+      editorHandoffRef.current = false;
+      event.preventDefault();
+      return;
+    }
     restoreTaskDialogFocus(event, editTaskOpenerRef.current ?? taskActionsOpenerRef.current);
   };
   const restoreHistoryTaskOpener: DialogCloseAutoFocus = (event) => {
@@ -273,10 +343,13 @@ export function TasksPage() {
   const openTaskCreateFromInventory = (open: boolean, opener?: EventTarget | null) => {
     if (open && !isTaskWriteRole(roleRef.current)) return;
     if (open) createTaskOpenerRef.current = dialogOpenerFromTarget(opener);
+    setIntentOpenedCreate(false);
+    setCreatePrefill(null);
     setCreateDialogOpen(open);
   };
 
   const { token: authToken, role, totpEnabled, authTransitioning } = useAuth();
+  const authGeneration = useSyncExternalStore(subscribeAuthSessionGeneration, getAuthSessionGeneration);
   // One request for the whole page. The list never waits for it, and other roles cannot read it.
   const assetsStatus = useBackupAssetsStatus(role === "admin" && !authTransitioning ? authToken : null);
   const currentAssets = assetsStatus.failed ? null : assetsStatus.value;
@@ -293,8 +366,70 @@ export function TasksPage() {
     }
     return counts;
   }, [tasks, assetIssues]);
-  const canWriteTasks = isTaskWriteRole(role);
+  const canWriteTasks = Boolean(authToken) && !authTransitioning && isTaskWriteRole(role);
   const canTriggerTasks = isTaskTriggerRole(role);
+  const hasCreateIntent = readOpenCreateTaskIntent(location.state);
+  const nodeBackupTicket = hasCreateIntent ? readNodeBackupTicket(location.state) : undefined;
+  const createDataReady = !tasksLoading
+    && (tasksLoaded || Boolean(tasksError))
+    && !nodesLoading
+    && !policiesLoading;
+
+  if (hasCreateIntent && consumedIntentKey !== location.key) {
+    setConsumedIntentKey(location.key);
+    const canAcceptIntent = Boolean(authToken)
+      && !authTransitioning
+      && !isAuthTransitionActive()
+      && (role === "admin" || role === "operator");
+    if (canAcceptIntent && authToken && (role === "admin" || role === "operator")) {
+      setPendingCreateIntent({
+        token: authToken, role, authGeneration,
+        backup: nodeBackupTicket === undefined ? null : "redeeming",
+      });
+    } else {
+      setPendingCreateIntent(null);
+    }
+  }
+
+  if (pendingCreateIntent) {
+    const stillValid = Boolean(authToken)
+      && !authTransitioning
+      && !isAuthTransitionActive()
+      && pendingCreateIntent.token === authToken
+      && pendingCreateIntent.role === role
+      && pendingCreateIntent.authGeneration === authGeneration;
+    if (!stillValid) {
+      setPendingCreateIntent(null);
+    } else if (createDataReady && pendingCreateIntent.backup !== "redeeming") {
+      setPendingCreateIntent(null);
+      setCreatePrefill(pendingCreateIntent.backup && { backup: pendingCreateIntent.backup, authGeneration });
+      setIntentOpenedCreate(true);
+      setCreateDialogOpen(true);
+    }
+  }
+
+  // Redeeming works once, so the ref marks the navigation before StrictMode can replay this effect. It must run
+  // before the effect below drops the ticket from the router state.
+  useEffect(() => {
+    if (nodeBackupTicket === undefined || redeemedIntentKeyRef.current === location.key) return;
+    redeemedIntentKeyRef.current = location.key;
+    const backup = consumeNodeBackupIntent(nodeBackupTicket);
+    setPendingCreateIntent((pending) => (pending?.backup === "redeeming" ? { ...pending, backup } : pending));
+    if (!backup && canWriteTasks && !isAuthTransitionActive()) toast.warning(t("tasks.backupIntentExpired"));
+  }, [canWriteTasks, location.key, nodeBackupTicket, t]);
+
+  useEffect(() => {
+    if (!hasCreateIntent) return;
+    navigate(
+      { pathname: location.pathname, search: location.search, hash: location.hash },
+      { replace: true, state: withoutOpenCreateTaskIntent(location.state) },
+    );
+  }, [hasCreateIntent, location.hash, location.pathname, location.search, location.state, navigate]);
+
+  useLayoutEffect(() => {
+    if (!intentOpenedCreate || !createDialogOpen) return;
+    createTaskOpenerRef.current = heroCreateButtonRef.current;
+  }, [createDialogOpen, intentOpenedCreate]);
   const canManageRsyncVersioning = role === "admin";
   const canManageRcloneVersioning = role === "admin";
   const canManageComposedSetup = role === "admin";
@@ -339,6 +474,7 @@ export function TasksPage() {
     roleRef.current = role;
     mountedRef.current = true;
     const inFlightTaskIds = inFlightTaskIdsRef.current;
+    const cancelConfirmingTaskIds = cancelConfirmingTaskIdsRef.current;
     return () => {
       identityGenerationRef.current = generation + 1;
       mountedRef.current = false;
@@ -346,6 +482,7 @@ export function TasksPage() {
       rcloneVersioningOpenerRef.current = null;
       composedSetupOpenerRef.current = null;
       inFlightTaskIds.clear();
+      cancelConfirmingTaskIds.clear();
       cancelPending();
     };
   }, [authToken, role, cancelPending]);
@@ -357,6 +494,9 @@ export function TasksPage() {
     setHistoryTask(null);
     setSelectedRun(null);
     if (!canWriteTasks || tokenChanged) {
+      if (pendingCreateIntent) setPendingCreateIntent(null);
+      if (createPrefill) setCreatePrefill(null);
+      if (intentOpenedCreate) setIntentOpenedCreate(false);
       if (createDialogOpen) setCreateDialogOpen(false);
       if (editDialogOpen) setEditDialogOpen(false);
       if (editingTask) setEditingTask(null);
@@ -523,6 +663,7 @@ export function TasksPage() {
   }, []);
 
   const taskStats = useMemo(() => computeTaskStats(tasks), [tasks]);
+  const followers = useMemo(() => followersByTask(tasks), [tasks]);
 
   // Choosing any filter leaves the scope of a policy or task link, so the visible controls always describe the list.
   const clearLinkScope = () => {
@@ -582,8 +723,23 @@ export function TasksPage() {
       const taskId = await createTask(input);
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       if (!Number.isSafeInteger(taskId) || taskId <= 0) throw new Error(t("tasks.storageReview.createUnknown"));
+      setIntentOpenedCreate(false);
+      setCreatePrefill(null);
       setCreateDialogOpen(false);
-      toast.success(t("tasks.createSuccess", { id: taskId }));
+      // Locate the newly created task by exact ID so saved filters or pages cannot hide it.
+      setRiskFilter(null);
+      const nextSearch = new URLSearchParams(searchParams);
+      nextSearch.delete("policyId");
+      nextSearch.set("taskIds", String(taskId));
+      setSearchParams(nextSearch, { replace: true, state: withoutOpenCreateTaskIntent(location.state) });
+      setPage(1);
+      const policyDisabled = !policiesError
+        && input.policyId != null
+        && policies.some((policy) => policy.id === input.policyId && policy.enabled === false);
+      toast.success(
+        t(createReceiptKey(input, policyDisabled), { id: taskId, upstreamId: input.dependsOnTaskId }),
+        { id: `task-lifecycle:${taskId}` },
+      );
       // Composed tasks are saved paused; continue straight into source setup.
       if (input.executorType === "composed" && taskId > 0 && roleRef.current === "admin") {
         composedSetupOpenerRef.current = createTaskOpenerRef.current;
@@ -599,6 +755,7 @@ export function TasksPage() {
   const handleEdit = (task: TaskRecord, opener?: EventTarget | null) => {
     if (!isTaskWriteRole(roleRef.current)) return;
     editTaskOpenerRef.current = resolveMenuOpener(opener);
+    editorHandoffRef.current = false;
     setEditingTask(task);
     setEditDialogOpen(true);
   };
@@ -635,6 +792,26 @@ export function TasksPage() {
     }
     rcloneVersioningOpenerRef.current = resolveMenuOpener(opener);
     setRcloneVersioningTask(task);
+  };
+
+  const handleManageVersionsFromEditor = (task: TaskRecord) => {
+    const isAdmin = roleRef.current === "admin";
+    const manage = canManageTaskRsyncVersioning(task, isAdmin)
+      ? handleManageRsyncVersioning
+      : canManageTaskRcloneVersioning(task, isAdmin) ? handleManageRcloneVersioning : null;
+    if (!manage) return;
+    editorHandoffRef.current = true;
+    setEditDialogOpen(false);
+    setEditingTask(null);
+    manage(task, editTaskOpenerRef.current);
+  };
+
+  const handleCreatePolicy = () => {
+    if (roleRef.current !== "admin") return;
+    setIntentOpenedCreate(false);
+    setCreatePrefill(null);
+    setCreateDialogOpen(false);
+    navigate("/app/policies", { state: { openCreatePolicy: true, createPolicyScope: "database_only" } });
   };
 
   const handleSetupComposedSources = (task: TaskRecord, opener?: EventTarget | null) => {
@@ -766,25 +943,34 @@ export function TasksPage() {
     const task = tasks.find((item) => item.id === id);
     if (!task || !await confirm({
       title: t("tasks.storageReview.title"),
-      description: t("tasks.storageReview.batchRisk", { names: `${task.name || task.policyName} (#${id})` }),
+      description: describeRunScope(t, task, followers.get(id))
+        + t("tasks.storageReview.batchRisk", { names: `${task.name || task.policyName} (#${id})` }),
       confirmText: t("tasks.triggerBackup"),
     })) return false;
     const current = batchScope.current.tasks.find((item) => item.id === id);
     return current && current.nodeId === task.nodeId && current.revision === task.revision
-      && current.policyId === task.policyId && !taskRunBlock(current, batchScope.current.databaseRepairs.get(id))
+      && current.policyId === task.policyId && current.policyRevision === task.policyRevision
+      && !taskRunBlock(current, batchScope.current.databaseRepairs.get(id))
       && backupRisk(batchScope.current.assetIssues.get(id)) === "possible";
+  };
+
+  const expectedTaskRevisions = (taskId: number) => {
+    const task = tasks.find((item) => item.id === taskId);
+    if (!task || (task.revision === undefined && task.policyRevision === undefined)) return undefined;
+    return { revision: task.revision, policyRevision: task.policyRevision };
   };
 
   const handleTrigger = async (taskId: number) => {
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
     const isCurrent = () => triggerStillCurrent(generation, sessionGeneration);
+    const expected = expectedTaskRevisions(taskId);
     if (backupRisk(assetIssues.get(taskId)) === "possible" && !await confirmRisk(taskId)) return;
     if (!isCurrent() || inFlightTaskIdsRef.current.has(taskId)) return;
     inFlightTaskIdsRef.current.add(taskId);
     setTaskPending(taskId, "trigger");
     try {
-      const runId = await triggerTask(taskId, isCurrent);
+      const runId = await triggerTask(taskId, isCurrent, expected);
       if (!isCurrent()) return;
       showSubmission(taskId, runId);
     } catch (error) {
@@ -812,7 +998,62 @@ export function TasksPage() {
   const handleCancel = async (taskId: number) => {
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
-    if (!writeStillCurrent(generation, sessionGeneration) || inFlightTaskIdsRef.current.has(taskId)) return;
+    if (
+      !writeStillCurrent(generation, sessionGeneration)
+      || inFlightTaskIdsRef.current.has(taskId)
+      || cancelConfirmingTaskIdsRef.current.has(taskId)
+    ) return;
+    const task = batchScope.current.tasks.find((item) => item.id === taskId);
+    if (!task || !isTaskActivelyRunning(task)) {
+      toast.error(t("tasks.actionChanged"));
+      return;
+    }
+    const taskName = task.name || task.policyName || t("tasks.taskFallbackName", { id: taskId });
+    const initialQueued = taskActivity(task) === "queued";
+    const initialHasActiveRun = task.hasActiveRun === true;
+    const initialHasQueuedExecution = task.hasQueuedExecution === true;
+    const initialStartedAtIso = task.activeStartedAtIso;
+    const baseDescription = initialQueued
+      ? t("tasks.cancelQueuedConfirm.description", { name: taskName, id: taskId })
+      : t("tasks.stopConfirm.description", { name: taskName, id: taskId });
+    const description = task.cronSpec
+      ? `${baseDescription}${t("tasks.stopConfirm.scheduleUnchanged")}`
+      : baseDescription;
+    cancelConfirmingTaskIdsRef.current.add(taskId);
+    let ok = false;
+    try {
+      ok = await confirm({
+        title: initialQueued ? t("tasks.cancelQueuedConfirm.title") : t("tasks.stopConfirm.title"),
+        description,
+        cancelText: initialQueued ? t("tasks.cancelQueuedConfirm.keepQueued") : t("tasks.stopConfirm.keepRunning"),
+        confirmText: initialQueued ? t("tasks.cancelQueuedConfirm.confirm") : t("tasks.stopConfirm.confirm"),
+        tone: "destructive",
+      });
+    } finally {
+      if (identityGenerationRef.current === generation) {
+        cancelConfirmingTaskIdsRef.current.delete(taskId);
+      }
+    }
+    if (!ok || !writeStillCurrent(generation, sessionGeneration)) return;
+    const latestTask = batchScope.current.tasks.find((item) => item.id === taskId);
+    const sameExecution = initialQueued
+      ? latestTask !== undefined
+        && taskActivity(latestTask) === "queued"
+        && (latestTask.hasActiveRun === true) === initialHasActiveRun
+        && (latestTask.hasQueuedExecution === true) === initialHasQueuedExecution
+        && latestTask.activeStartedAtIso === initialStartedAtIso
+      : !initialStartedAtIso
+        || !latestTask?.activeStartedAtIso
+        || latestTask.activeStartedAtIso === initialStartedAtIso;
+    if (
+      inFlightTaskIdsRef.current.has(taskId)
+      || !latestTask
+      || !isTaskActivelyRunning(latestTask)
+      || !sameExecution
+    ) {
+      toast.error(t("tasks.actionChanged"));
+      return;
+    }
     inFlightTaskIdsRef.current.add(taskId);
     setTaskPending(taskId, "cancel");
     try {
@@ -837,12 +1078,13 @@ export function TasksPage() {
     const generation = identityGenerationRef.current;
     const sessionGeneration = getAuthSessionGeneration();
     const isCurrent = () => triggerStillCurrent(generation, sessionGeneration);
+    const expected = expectedTaskRevisions(taskId);
     if (backupRisk(assetIssues.get(taskId)) === "possible" && !await confirmRisk(taskId)) return;
     if (!isCurrent() || protectedTaskBlocked() || inFlightTaskIdsRef.current.has(taskId)) return;
     inFlightTaskIdsRef.current.add(taskId);
     setTaskPending(taskId, "retry");
     try {
-      const runId = await retryTask(taskId, isCurrent);
+      const runId = await retryTask(taskId, isCurrent, expected);
       if (!isCurrent()) return;
       showSubmission(taskId, runId, true);
     } catch (error) {
@@ -867,7 +1109,7 @@ export function TasksPage() {
     try {
       await pauseTask(taskId, cancelRunning);
       if (!writeStillCurrent(generation, sessionGeneration)) return;
-      toast.success(t("tasks.pauseSuccess", { id: taskId }));
+      toast.success(t("tasks.pauseSuccess", { id: taskId }), { id: `task-lifecycle:${taskId}` });
     } catch (error) {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.error(getErrorMessage(error));
@@ -890,7 +1132,7 @@ export function TasksPage() {
     try {
       await resumeTask(taskId);
       if (!writeStillCurrent(generation, sessionGeneration)) return;
-      toast.success(t("tasks.resumeSuccess", { id: taskId }));
+      toast.success(t("tasks.resumeSuccess", { id: taskId }), { id: `task-lifecycle:${taskId}` });
     } catch (error) {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
       toast.error(getErrorMessage(error));
@@ -956,6 +1198,7 @@ export function TasksPage() {
       const deleted = await deleteTask(taskId);
       if (deleted !== true || !writeStillCurrent(generation, sessionGeneration)) return;
       setSelectedTaskIds((prev) => prev.filter((id) => id !== taskId));
+      toast.dismiss(`task-lifecycle:${taskId}`);
       toast.success(t("tasks.deleteSuccess", { id: taskId }));
     } catch (error) {
       if (!writeStillCurrent(generation, sessionGeneration)) return;
@@ -1045,8 +1288,12 @@ export function TasksPage() {
     const summarizeNames = (ids: readonly number[]) => ids.slice(0, 5).map((id) => {
       const task = taskById.get(id);
       return task ? `${task.name || task.policyName} (#${id})` : `#${id}`;
-    }).join("、") + (ids.length > 5 ? t("tasks.batchTriggerMoreNames", { count: ids.length - 5 }) : "");
+    }).join(t("tasks.nameSeparator")) + (ids.length > 5 ? t("tasks.batchTriggerMoreNames", { count: ids.length - 5 }) : "");
     const namesSummary = summarizeNames(candidateIds);
+    const scopeNote = t("tasks.batchTriggerScope", {
+      total: candidateIds.length,
+      nodes: new Set(candidateIds.map((id) => taskById.get(id)?.nodeId)).size,
+    });
     const atRisk = candidateIds.filter((id) => backupRisk(assetIssues.get(id)) === "possible");
     const riskNote = atRisk.length ? t("tasks.storageReview.batchRisk", { names: summarizeNames(atRisk) }) : "";
     const blockedNote = [...new Set(exclusions.values())].map((reason) => {
@@ -1088,7 +1335,7 @@ export function TasksPage() {
 
     const ok = await confirm({
       title: t("tasks.batchTriggerTitle"),
-      description: `${t("tasks.batchTriggerConfirmWithNames", { names: namesSummary })}${blockedNote}${riskNote}${hiddenNote}`,
+      description: `${t("tasks.batchTriggerConfirmWithNames", { names: namesSummary })}${scopeNote}${blockedNote}${riskNote}${hiddenNote}`,
       confirmText: t("tasks.triggerCount", { count: candidateIds.length }),
     });
     if (!ok || !batchStillCurrent()) return;
@@ -1191,7 +1438,9 @@ export function TasksPage() {
 
   function accessLinks(task: TaskRecord) {
     if (!authToken || authTransitioning || tasksError || !hasCurrentTaskError(task) || task.archived) return null;
-    const nodeVisible = !nodesError && currentNodeIds.has(task.nodeId);
+    const errorAction = taskErrorAction(task.lastError);
+    const showHistory = errorAction === "history";
+    const nodeVisible = errorAction === "node" && !nodesError && currentNodeIds.has(task.nodeId);
     const policy = !policiesError && task.policyId ? policies.find((item) => item.id === task.policyId) : undefined;
     const credentials = new Set<number>();
     if (role === "admin") {
@@ -1200,9 +1449,18 @@ export function TasksPage() {
         if (source.kind === "postgres") credentials.add(source.credentialId);
       }
     }
-    if (!nodeVisible && !policy && !credentials.size) return null;
+    if (!showHistory && !nodeVisible && !policy && !credentials.size) return null;
     return (
       <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-primary">
+        {showHistory && (
+          <button
+            type="button"
+            className="underline rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={(event) => handleViewHistory(task, event.currentTarget)}
+          >
+            {t("tasks.viewFailureHistory")}
+          </button>
+        )}
         {nodeVisible && <Link className="underline" to={nodeAccessLink(task.nodeId, task.id)}>{t("accessRecovery.troubleshoot")}</Link>}
         {policy && task.policyEnabled !== false && <Link className="underline" to={`/app/policies?policyId=${policy.id}&returnTask=${task.id}`}>{t("tasks.viewPolicy")}</Link>}
         {Array.from(credentials, (id) => (
@@ -1215,11 +1473,13 @@ export function TasksPage() {
   const viewProps = {
     loading,
     requestFailed,
+    inventoryEmpty,
     tasks: pagedTasks,
     accessLinks,
     visibleTasks: visiblePagedTasks,
     chainTasks: filteredTasks,
     pendingByTaskId,
+    followers,
     resetFilters,
     setCreateDialogOpen: openTaskCreateFromInventory,
     handleRetry,
@@ -1254,19 +1514,12 @@ export function TasksPage() {
   };
 
   return (
-    <div className="animate-fade-in space-y-5">
+    <div className="tasks-page animate-fade-in space-y-5">
       <TasksHero
-        totalCount={tasks.length}
-        runningCount={taskStats.running}
-        pausedCount={taskStats.paused}
         selectedCount={selectedTaskIds.length}
-        statsUnavailable={statsUnavailable}
         canWriteTasks={canWriteTasks}
-        onCreate={(event) => {
-          if (!isTaskWriteRole(roleRef.current)) return;
-          createTaskOpenerRef.current = dialogOpenerFromTarget(event.currentTarget);
-          setCreateDialogOpen(true);
-        }}
+        createButtonRef={heroCreateButtonRef}
+        onCreate={(event) => openTaskCreateFromInventory(true, event.currentTarget)}
       />
 
       {canTriggerTasks && totpEnabled === false ? (
@@ -1286,18 +1539,17 @@ export function TasksPage() {
 
       <StatCardsSection
         compact
-        className="animate-slide-up [animation-delay:150ms] xl:grid-cols-5"
+        className="tasks-stat-grid animate-slide-up [animation-delay:150ms] xl:grid-cols-5"
+        cardClassName="tasks-stat-card min-w-0 border-border p-2.5 sm:p-3"
         items={[
           {
             id: "pending",
             title: t("tasks.statPending"),
             value: statsUnavailable ? "—" : taskStats.pending,
-            description: t("tasks.statPendingDesc"),
             tone: "info",
             pressed: statusFilter === "pending",
-            valueClassName: statusFilter === "pending" ? "text-primary" : undefined,
             icon: statusFilter === "pending" ? (
-              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 bg-accent px-1.5 py-0 text-foreground">
                 {t("tasks.statFilterActive")}
               </Badge>
             ) : undefined,
@@ -1307,12 +1559,10 @@ export function TasksPage() {
             id: "running",
             title: t("tasks.statRunning"),
             value: statsUnavailable ? "—" : taskStats.running,
-            description: t("tasks.statRunningDesc"),
             tone: "primary",
             pressed: statusFilter === "active",
-            valueClassName: statusFilter === "active" ? "text-primary" : undefined,
             icon: statusFilter === "active" ? (
-              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 bg-accent px-1.5 py-0 text-foreground">
                 {t("tasks.statFilterActive")}
               </Badge>
             ) : undefined,
@@ -1322,12 +1572,10 @@ export function TasksPage() {
             id: "success",
             title: t("tasks.statSuccess"),
             value: statsUnavailable ? "—" : taskStats.success,
-            description: t("tasks.statSuccessDesc"),
             tone: "success",
             pressed: statusFilter === "success",
-            valueClassName: statusFilter === "success" ? "text-primary" : undefined,
             icon: statusFilter === "success" ? (
-              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 bg-accent px-1.5 py-0 text-foreground">
                 {t("tasks.statFilterActive")}
               </Badge>
             ) : undefined,
@@ -1337,12 +1585,10 @@ export function TasksPage() {
             id: "attention",
             title: t("tasks.statAttention"),
             value: statsUnavailable ? "—" : taskStats.attention,
-            description: t("tasks.statAttentionDesc"),
             tone: "destructive",
             pressed: statusFilter === "attention",
-            valueClassName: statusFilter === "attention" ? "text-primary" : undefined,
             icon: statusFilter === "attention" ? (
-              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 bg-accent px-1.5 py-0 text-foreground">
                 {t("tasks.statFilterActive")}
               </Badge>
             ) : undefined,
@@ -1352,12 +1598,10 @@ export function TasksPage() {
             id: "paused",
             title: t("tasks.statPaused"),
             value: statsUnavailable ? "—" : taskStats.paused,
-            description: t("tasks.statPausedDesc"),
             tone: "warning",
             pressed: statusFilter === "paused",
-            valueClassName: statusFilter === "paused" ? "text-primary" : undefined,
             icon: statusFilter === "paused" ? (
-              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0 ring-1 ring-primary/50">
+              <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 bg-accent px-1.5 py-0 text-foreground">
                 {t("tasks.statFilterActive")}
               </Badge>
             ) : undefined,
@@ -1378,12 +1622,21 @@ export function TasksPage() {
               <div className="flex flex-wrap items-center gap-2 text-sm" role="group" aria-label={t("tasks.storageReview.title")}>
                 {assetsStatus.failed ? <span role="status">{t("tasks.storageReview.unavailable")}</span> :
                   (["possible", "mismatch"] as const).map((risk) => (
-                    <Button type="button" key={risk} size="sm" variant={riskFilter === risk ? "default" : "outline"}
-                      aria-pressed={riskFilter === risk} onClick={() => {
+                    <Button
+                      type="button"
+                      key={risk}
+                      size="sm"
+                      variant="outline"
+                      className={riskFilter === risk ? "bg-accent text-foreground" : undefined}
+                      aria-pressed={riskFilter === risk}
+                      onClick={() => {
                         clearLinkScope();
                         setRiskFilter(riskFilter === risk ? null : risk);
                         setPage(1);
-                      }}>{t(`tasks.storageReview.${risk}`, { count: riskCounts[risk] })}</Button>
+                      }}
+                    >
+                      {t(`tasks.storageReview.${risk}`, { count: riskCounts[risk] })}
+                    </Button>
                   ))}
                 <Button type="button" size="sm" variant="outline" disabled={assetsStatus.loading} onClick={() => {
                   assetsStatus.refresh();
@@ -1396,6 +1649,7 @@ export function TasksPage() {
               </div>
             ) : null}
             <TasksFilters
+              statsUnavailable={statsUnavailable}
               viewMode={viewMode}
               onViewModeChange={(mode) => setViewModeRaw(mode)}
               keyword={keyword}
@@ -1481,8 +1735,17 @@ export function TasksPage() {
 
       <TasksPageDialogs
         createDialogOpen={createDialogOpen}
-        setCreateDialogOpen={setCreateDialogOpen}
+        setCreateDialogOpen={(nextOpen) => {
+          if (!nextOpen) {
+            setIntentOpenedCreate(false);
+            setCreatePrefill(null);
+          }
+          setCreateDialogOpen(nextOpen);
+        }}
         createOnCloseAutoFocus={restoreCreateTaskOpener}
+        initialBackup={createPrefill?.authGeneration === authGeneration ? createPrefill.backup : undefined}
+        onCreatePolicy={role === "admin" ? handleCreatePolicy : undefined}
+        onManageVersionsFromEditor={handleManageVersionsFromEditor}
         editDialogOpen={editDialogOpen}
         editOnCloseAutoFocus={restoreEditTaskOpener}
         setEditDialogOpen={setEditDialogOpen}

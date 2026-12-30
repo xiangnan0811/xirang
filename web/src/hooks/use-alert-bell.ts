@@ -1,79 +1,64 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiClient } from "@/lib/api/client";
-import { getAuthSessionGeneration, isAuthTransitionActive, subscribeAuthTransition } from "@/lib/api/core";
+import { getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
+import { useReadScope } from "@/hooks/use-read-scope";
 import { useVisibilityPolling } from "@/hooks/use-visibility-polling";
-import type { AlertRecord } from "@/types/domain";
 
-interface AlertBellState {
-  unreadCount: { total: number; critical: number; warning: number };
-  recentAlerts: AlertRecord[];
-  loading: boolean;
-  fetchRecent: () => Promise<void>;
-  refresh: () => void;
+function readCount(token: string, signal: AbortSignal) {
+  return apiClient.getAlertUnreadCount(token, { signal });
 }
 
-export function useAlertBell(token: string | null): AlertBellState {
-  const [unreadCount, setUnreadCount] = useState({ total: 0, critical: 0, warning: 0 });
-  const [recentAlerts, setRecentAlerts] = useState<AlertRecord[]>([]);
-  const [loading, setLoading] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
-  const pollAbortRef = useRef<AbortController | null>(null);
-  const authTransitioning = useSyncExternalStore(subscribeAuthTransition, isAuthTransitionActive, () => false);
+function readRecent(token: string, signal: AbortSignal) {
+  return apiClient.getRecentAlerts(token, { limit: 10, signal });
+}
 
-  const poll = useCallback(async () => {
+type Result<T> = { key: string; status: "success"; data: T } | { key: string; status: "error" };
+
+// Counts and rows can fail independently. A response belongs to one read and
+// one login, even when two logins have the same token or a client ignores abort.
+function useBellRead<T>(
+  token: string | null,
+  key: string,
+  read: (token: string, signal: AbortSignal) => Promise<T>,
+) {
+  const [result, setResult] = useState<Result<T> | null>(null);
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), [key]);
+  const reload = useCallback(async () => {
     if (!token || isAuthTransitionActive()) return;
-    const controller = new AbortController();
-    const requestGeneration = getAuthSessionGeneration();
-    pollAbortRef.current = controller;
+    controller.current?.abort();
+    const next = new AbortController();
+    controller.current = next;
+    const generation = getAuthSessionGeneration();
+    const current = () => !next.signal.aborted && !isAuthTransitionActive() && generation === getAuthSessionGeneration();
+    // A slow read must not leave the previous answer looking current.
+    setResult(null);
     try {
-      const data = await apiClient.getAlertUnreadCount(token);
-      if (!controller.signal.aborted && !isAuthTransitionActive() && getAuthSessionGeneration() === requestGeneration) {
-        setUnreadCount(data);
-      }
+      const data = await read(token, next.signal);
+      if (current()) setResult({ key, status: "success", data });
     } catch {
-      // 轮询异常时静默忽略，避免干扰用户体验
+      if (current()) setResult({ key, status: "error" });
     }
-  }, [token]);
+  }, [key, token, read]);
+  return { result: result?.key === key && token ? result : null, reload };
+}
 
-  useEffect(() => {
-    if (!authTransitioning) return;
-    pollAbortRef.current?.abort();
-    abortRef.current?.abort();
-  }, [authTransitioning]);
-
-  // 每 30s 轮询未读告警；后台标签页不轮询，切回前台立即补拉一次。启用会话换发期间暂停。
-  useVisibilityPolling(() => { void poll(); }, 30_000, { enabled: Boolean(token) && !authTransitioning });
-
-  const fetchRecent = useCallback(async () => {
-    if (!token || isAuthTransitionActive()) return;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    const requestGeneration = getAuthSessionGeneration();
-    abortRef.current = controller;
-    setLoading(true);
-    try {
-      const alerts = await apiClient.getRecentAlerts(token, { limit: 10 });
-      if (!controller.signal.aborted && !isAuthTransitionActive() && getAuthSessionGeneration() === requestGeneration) {
-        setRecentAlerts(alerts);
-      }
-    } catch {
-      // 静默忽略
-    } finally {
-      if (!controller.signal.aborted && !isAuthTransitionActive()) {
-        setLoading(false);
-      }
-    }
-  }, [token]);
-
-  const refresh = useCallback(() => {
-    void poll();
-  }, [poll]);
-
+export function useAlertBell(token: string | null) {
+  const scope = useReadScope(token);
+  const activeToken = scope.transitioning ? null : token;
+  const count = useBellRead(activeToken, scope.key, readCount);
+  const recent = useBellRead(activeToken, scope.key, readRecent);
+  const refresh = count.reload;
+  useEffect(() => { void refresh(); }, [refresh]);
+  useVisibilityPolling(() => { void refresh(); }, 30_000, { enabled: !!activeToken, immediate: false });
   return {
-    unreadCount,
-    recentAlerts,
-    loading,
-    fetchRecent,
+    unreadCount: count.result?.status === "success" ? count.result.data : null,
+    countLoading: !!activeToken && !count.result,
+    countError: count.result?.status === "error",
+    recentAlerts: recent.result?.status === "success" ? recent.result.data : [],
+    recentError: recent.result?.status === "error",
+    loading: !recent.result,
+    fetchRecent: recent.reload,
     refresh,
   };
 }

@@ -1592,6 +1592,41 @@ func TestBackupConfidenceOtherTaskDrillCannotMaskFailure(t *testing.T) {
 	}
 }
 
+func TestBackupConfidenceIncompleteCoverageDoesNotEraseNodeEvidence(t *testing.T) {
+	db := openBackupConfidenceTestDB(t)
+	policy, _, task := seedConfidencePolicy(t, db, "partial-coverage")
+	if err := db.Model(&task).Update("executor_type", "restic").Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	completed := addRun(t, db, task.ID, "success", "manual", now.Add(-time.Hour), "passed")
+	failed := addRun(t, db, task.ID, "failed", "manual", now.Add(-time.Minute), "failed")
+	other := model.Node{Name: "uncovered", Host: "uncovered", Username: "root", AuthType: "key", BackupDir: "uncovered"}
+	if err := db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.PolicyNode{PolicyID: policy.ID, NodeID: other.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Task{Name: "new-task", NodeID: other.ID, PolicyID: &policy.ID, ExecutorType: "rsync", Enabled: true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	resp, result := callBackupConfidence(t, db)
+	if resp.Code != http.StatusOK || len(result.Data.Items) != 1 {
+		t.Fatalf("unexpected response %d: %s", resp.Code, resp.Body.String())
+	}
+	item := result.Data.Items[0]
+	if !reasonCodes(item)["no_successful_backup"] || !reasonCodes(item)["recent_backup_failed"] || len(item.Evidence) < 2 || item.Evidence[0].TaskRunID != failed.ID || item.Evidence[1].Type != "backup" || item.Evidence[1].Status != "missing" {
+		t.Fatalf("expected a task failure and incomplete policy coverage: %+v", item)
+	}
+	for _, target := range item.Targets {
+		if target.NodeID == task.NodeID && target.LastBackupAt != nil && target.LastBackupAt.Equal(*completed.FinishedAt) {
+			return
+		}
+	}
+	t.Fatalf("missing prior verified backup on covered node: %+v", item.Targets)
+}
+
 func TestBackupConfidenceOtherTaskSuccessCannotMaskFailure(t *testing.T) {
 	db := openBackupConfidenceTestDB(t)
 	policy, node, task := seedConfidencePolicy(t, db, "failure-isolation")
@@ -1600,11 +1635,15 @@ func TestBackupConfidenceOtherTaskSuccessCannotMaskFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	addRun(t, db, task.ID, "failed", "manual", now.Add(-time.Minute), "failed")
-	addRun(t, db, other.ID, "success", "manual", now, "passed")
+	failed := addRun(t, db, task.ID, "failed", "manual", now.Add(-time.Minute), "failed")
+	latest := addRun(t, db, other.ID, "success", "manual", now, "passed")
 	resp, result := callBackupConfidence(t, db)
-	if resp.Code != http.StatusOK || !reasonCodes(result.Data.Items[0])["recent_backup_failed"] || !reasonCodes(result.Data.Items[0])["verify_failed"] {
+	if resp.Code != http.StatusOK || len(result.Data.Items) != 1 || !reasonCodes(result.Data.Items[0])["recent_backup_failed"] || !reasonCodes(result.Data.Items[0])["verify_failed"] {
 		t.Fatalf("another task masked current failure: %s", resp.Body.String())
+	}
+	evidence := result.Data.Items[0].Evidence
+	if len(evidence) < 2 || evidence[0].Type != "backup_attempt" || evidence[0].TaskRunID != latest.ID || evidence[1].Type != "backup_attempt" || evidence[1].TaskRunID != failed.ID {
+		t.Fatalf("expected latest policy attempt before other task failure: %+v", evidence)
 	}
 }
 

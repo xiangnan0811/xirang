@@ -8,7 +8,7 @@ export interface AssetBulkBarProps {
   canExport?: boolean;
   canRecover?: boolean;
   onClear: () => void;
-  onInspect: () => void;
+  onInspect?: () => void;
   onExport?: () => void;
   onRecover?: () => void;
 }
@@ -29,24 +29,28 @@ export function AssetBulkBar({
   const inspectLabel = t("backupAssets.actions.inspectSelected");
   const clearLabel = t("backupAssets.actions.clearSelection");
   return (
-    <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-t border-border bg-secondary/35 px-3 py-1">
+    <div
+      data-testid="asset-bulk-bar"
+      className="backup-bulk-bar flex min-h-11 w-full min-w-0 basis-full scroll-mt-16 flex-wrap items-center gap-x-2 gap-y-1.5 rounded-md border border-border bg-secondary/45 px-2.5 py-1.5 sm:w-auto sm:flex-1 sm:basis-64 lg:min-h-9"
+    >
       <span role="status" aria-live="polite" className="mr-auto min-w-0 truncate text-xs font-medium tabular-nums">
         {t("backupAssets.selection.count", { count })}
       </span>
       <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className={ACTION_CLASS}
-          disabled={count !== 1}
-          aria-label={inspectLabel}
-          title={inspectLabel}
-          onClick={onInspect}
-        >
-          <Eye className="size-4" aria-hidden />
-          <span className="hidden sm:inline">{inspectLabel}</span>
-        </Button>
+        {count === 1 && onInspect ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className={ACTION_CLASS}
+            aria-label={inspectLabel}
+            title={inspectLabel}
+            onClick={onInspect}
+          >
+            <Eye className="size-4" aria-hidden />
+            <span className="hidden sm:inline">{inspectLabel}</span>
+          </Button>
+        ) : null}
         {canExport && onExport ? (
           <Button type="button" variant="secondary" size="sm" className={ACTION_CLASS} onClick={onExport}>
             <Download className="size-4" aria-hidden />

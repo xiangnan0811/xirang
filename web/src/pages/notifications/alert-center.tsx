@@ -29,6 +29,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { InlineAlert } from "@/components/ui/inline-alert";
 import { Pagination } from "@/components/ui/pagination";
 import { toast } from "@/components/ui/toast-sonner";
 import { usePageFilters } from "@/hooks/use-page-filters";
@@ -44,11 +45,13 @@ import {
   subscribeAuthTransition,
 } from "@/lib/api/core";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
+import { formatTime } from "@/lib/date-utils";
 import { getErrorMessage } from "@/lib/utils";
 import type { AlertDeliveryRecord, AlertRecord } from "@/types/domain";
 import type { ViewMode } from "@/components/ui/view-mode-toggle";
 import { AlertFilters } from "./alert-filters";
 import { SILENCE_ALERT_TRIGGER_ATTRIBUTE } from "./alert-bulk-actions";
+import { canResendDelivery } from "./alert-delivery.utils";
 import { AlertList } from "./alert-list";
 import { taskRunBlock } from "@/pages/tasks-page.actions-menu.utils";
 import { backupRisk } from "@/pages/tasks-page.utils";
@@ -153,9 +156,42 @@ type AlertCenterProps = {
   globalSearch: string;
   setGlobalSearch: (value: string) => void;
   alertTarget?: AlertNavigationTarget;
+  sessionKey?: string | null;
   onClearAlertTarget?: () => void;
   onAlertMutated?: () => void;
   refreshVersion?: number;
+};
+
+type UnknownDeliveryRecord = {
+  token: number;
+  alertId: string;
+  deliveryId: string;
+  attemptCount?: number;
+};
+
+type FrozenDeliveryTarget = {
+  alertId: string;
+  deliveryId: string;
+  attemptCount?: number;
+};
+
+type ActiveDeliveryFlight = {
+  id: number;
+  kind: "single" | "batch";
+  alertId: string;
+  deliveryId: string | null;
+};
+
+type DeliveryOwnerHandle = {
+  retryingDeliveryKey: string | null;
+  retryingAllAlertId: string | null;
+  unknownDeliveries: ReadonlyMap<string, UnknownDeliveryRecord>;
+  unknownDeliveryIds: ReadonlySet<string>;
+  registerDeliveryReader: (visitToken: object, reader: (alertId: string) => void) => () => void;
+  snapshotUnknown: (alertId: string) => ReadonlyMap<string, number>;
+  resolveUnknown: (alertId: string, rows: AlertDeliveryRecord[], snapshot: ReadonlyMap<string, number>) => void;
+  retryDelivery: (originVisitToken: object, alertId: string, original: AlertDeliveryRecord) => Promise<void>;
+  retryAllFailed: (originVisitToken: object, alertId: string, deliveries: readonly AlertDeliveryRecord[]) => Promise<void>;
 };
 
 type AlertConfirm = ReturnType<typeof useConfirm>["confirm"];
@@ -184,10 +220,245 @@ function AlertWriteConfirm({ confirmRef }: { confirmRef: { current: AlertConfirm
 
 export function AlertCenter(props: AlertCenterProps) {
   const { epoch, token, role, active } = useNotificationContextOwner();
-  return active && props.token === token ? <AlertCenterSession key={JSON.stringify([props.token, role, epoch])} {...props} /> : null;
+  return active && props.token === token
+    ? (
+      <AlertCenterDeliveryOwner
+        key={JSON.stringify([epoch, props.token, role, props.canRetryDelivery])}
+        {...props}
+      />
+    )
+    : null;
+}
+
+function AlertCenterDeliveryOwner(props: AlertCenterProps) {
+  const { token, canRetryDelivery, alertTarget = null, sessionKey = null } = props;
+  const { t } = useTranslation();
+  const { capture } = useNotificationContextOwner();
+
+  const ownerMountedRef = useRef(true);
+  const canRetryRef = useRef(canRetryDelivery);
+  const activeVisitRef = useRef<object | null>(null);
+  const deliveryReaderRef = useRef<((alertId: string) => void) | null>(null);
+  const flightSeqRef = useRef(0);
+  const flightRef = useRef<ActiveDeliveryFlight | null>(null);
+  const unknownSeqRef = useRef(0);
+  const unknownDeliveriesRef = useRef<ReadonlyMap<string, UnknownDeliveryRecord>>(new Map());
+
+  const [retryingDeliveryKey, setRetryingDeliveryKey] = useState<string | null>(null);
+  const [retryingAllAlertId, setRetryingAllAlertId] = useState<string | null>(null);
+  const [unknownDeliveries, setUnknownDeliveries] = useState<ReadonlyMap<string, UnknownDeliveryRecord>>(new Map());
+  const unknownDeliveryIds = useMemo(() => new Set(unknownDeliveries.keys()), [unknownDeliveries]);
+
+  useLayoutEffect(() => {
+    ownerMountedRef.current = true;
+    canRetryRef.current = canRetryDelivery;
+    return () => {
+      ownerMountedRef.current = false;
+      canRetryRef.current = false;
+      activeVisitRef.current = null;
+      deliveryReaderRef.current = null;
+    };
+  }, [canRetryDelivery]);
+
+  const registerDeliveryReader = useCallback((visitToken: object, reader: (alertId: string) => void) => {
+    activeVisitRef.current = visitToken;
+    deliveryReaderRef.current = reader;
+    return () => {
+      if (activeVisitRef.current === visitToken) {
+        activeVisitRef.current = null;
+        deliveryReaderRef.current = null;
+      }
+    };
+  }, []);
+
+  const recordUnknown = useCallback((target: FrozenDeliveryTarget) => {
+    const next = new Map(unknownDeliveriesRef.current);
+    unknownSeqRef.current += 1;
+    next.set(target.deliveryId, {
+      token: unknownSeqRef.current,
+      alertId: target.alertId,
+      deliveryId: target.deliveryId,
+      attemptCount: target.attemptCount,
+    });
+    unknownDeliveriesRef.current = next;
+    setUnknownDeliveries(next);
+  }, []);
+
+  const snapshotUnknown = useCallback((alertId: string): ReadonlyMap<string, number> => {
+    const snapshot = new Map<string, number>();
+    for (const [deliveryId, record] of unknownDeliveriesRef.current) {
+      if (record.alertId === alertId) snapshot.set(deliveryId, record.token);
+    }
+    return snapshot;
+  }, []);
+
+  const resolveUnknown = useCallback((
+    alertId: string,
+    rows: AlertDeliveryRecord[],
+    snapshot: ReadonlyMap<string, number>,
+  ) => {
+    if (!ownerMountedRef.current || snapshot.size === 0) return;
+    const owns = capture();
+    if (!owns()) return;
+    const currentMap = unknownDeliveriesRef.current;
+    let next: Map<string, UnknownDeliveryRecord> | undefined;
+    for (const row of rows) {
+      const expectedToken = snapshot.get(row.id);
+      if (expectedToken === undefined) continue;
+      const original = (next ?? currentMap).get(row.id);
+      if (!original || original.token !== expectedToken || original.alertId !== alertId || row.alertId !== alertId) continue;
+      const terminalAttempt = row.status === "failed"
+        && original.attemptCount != null
+        && row.attemptCount != null
+        && row.attemptCount > original.attemptCount;
+      if (row.status === "sent" || terminalAttempt) {
+        next ??= new Map(currentMap);
+        next.delete(row.id);
+      }
+    }
+    if (next) {
+      unknownDeliveriesRef.current = next;
+      setUnknownDeliveries(next);
+    }
+  }, [capture]);
+
+  const retryDelivery = useCallback(async (
+    originVisitToken: object,
+    alertId: string,
+    original: AlertDeliveryRecord,
+  ) => {
+    if (!canRetryRef.current || !ownerMountedRef.current || flightRef.current !== null) return;
+    if (activeVisitRef.current !== originVisitToken) return;
+    if (original.alertId !== alertId) return;
+    if (unknownDeliveriesRef.current.has(original.id) || !canResendDelivery(original)) return;
+    const owns = capture();
+    const ownerActive = () => ownerMountedRef.current && owns() && canRetryRef.current;
+    if (!ownerActive()) return;
+    const isOriginVisit = () => activeVisitRef.current === originVisitToken;
+    const target: FrozenDeliveryTarget = {
+      alertId,
+      deliveryId: original.id,
+      attemptCount: original.attemptCount,
+    };
+    const flight: ActiveDeliveryFlight = {
+      id: ++flightSeqRef.current,
+      kind: "single",
+      alertId,
+      deliveryId: target.deliveryId,
+    };
+    flightRef.current = flight;
+    setRetryingDeliveryKey(target.deliveryId);
+    try {
+      await apiClient.retryDelivery(token, target.deliveryId);
+      if (!ownerActive()) return;
+      if (isOriginVisit()) toast.success(t("notifications.resendSubmitted"));
+    } catch (error) {
+      if (!ownerActive()) return;
+      if (error instanceof ApiError && (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404)) {
+        if (isOriginVisit()) toast.error(getErrorMessage(error));
+      } else {
+        recordUnknown(target);
+        if (isOriginVisit()) toast.error(t("notifications.resendOutcomeUnknown"));
+      }
+    } finally {
+      if (flightRef.current?.id === flight.id && ownerActive()) {
+        flightRef.current = null;
+        setRetryingDeliveryKey(null);
+        deliveryReaderRef.current?.(alertId);
+      }
+    }
+  }, [token, capture, recordUnknown, t]);
+
+  const retryAllFailed = useCallback(async (
+    originVisitToken: object,
+    alertId: string,
+    deliveries: readonly AlertDeliveryRecord[],
+  ) => {
+    if (!canRetryRef.current || !ownerMountedRef.current || flightRef.current !== null) return;
+    if (activeVisitRef.current !== originVisitToken) return;
+    const owns = capture();
+    const ownerActive = () => ownerMountedRef.current && owns() && canRetryRef.current;
+    if (!ownerActive()) return;
+    const isOriginVisit = () => activeVisitRef.current === originVisitToken;
+    const seen = new Set<string>();
+    const targets: FrozenDeliveryTarget[] = [];
+    for (const delivery of deliveries) {
+      if (delivery.alertId !== alertId || seen.has(delivery.id)) continue;
+      if (unknownDeliveriesRef.current.has(delivery.id) || !canResendDelivery(delivery)) continue;
+      seen.add(delivery.id);
+      targets.push({ alertId, deliveryId: delivery.id, attemptCount: delivery.attemptCount });
+    }
+    if (!targets.length) return;
+    const flight: ActiveDeliveryFlight = {
+      id: ++flightSeqRef.current,
+      kind: "batch",
+      alertId,
+      deliveryId: null,
+    };
+    flightRef.current = flight;
+    setRetryingAllAlertId(alertId);
+    let failed = 0;
+    let submitted = 0;
+    let unknown = 0;
+    try {
+      for (const target of targets) {
+        if (flightRef.current?.id !== flight.id || !ownerActive() || !isOriginVisit()) return;
+        if (unknownDeliveriesRef.current.has(target.deliveryId)) continue;
+        try {
+          await apiClient.retryDelivery(token, target.deliveryId);
+          if (!ownerActive()) return;
+          submitted += 1;
+        } catch (error) {
+          if (!ownerActive()) return;
+          if (error instanceof ApiError && (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404)) {
+            failed += 1;
+          } else {
+            unknown += 1;
+            recordUnknown(target);
+          }
+        }
+      }
+      if (!ownerActive() || !isOriginVisit()) return;
+      if (failed === 0 && unknown === 0) toast.success(t("notifications.batchResendSubmitted"));
+      else toast.error(t("notifications.batchResendOutcome", { submitted, failed, unknown }));
+    } finally {
+      if (flightRef.current?.id === flight.id && ownerActive()) {
+        flightRef.current = null;
+        setRetryingAllAlertId(null);
+        deliveryReaderRef.current?.(alertId);
+      }
+    }
+  }, [token, capture, recordUnknown, t]);
+
+  const deliveryOwner: DeliveryOwnerHandle = useMemo(() => ({
+    retryingDeliveryKey,
+    retryingAllAlertId,
+    unknownDeliveries,
+    unknownDeliveryIds,
+    registerDeliveryReader,
+    snapshotUnknown,
+    resolveUnknown,
+    retryDelivery,
+    retryAllFailed,
+  }), [
+    retryingDeliveryKey,
+    retryingAllAlertId,
+    unknownDeliveries,
+    unknownDeliveryIds,
+    registerDeliveryReader,
+    snapshotUnknown,
+    resolveUnknown,
+    retryDelivery,
+    retryAllFailed,
+  ]);
+
+  // Each visit to a target is its own session; opening the failed list must not reset ordinary paging.
+  const visitKey = JSON.stringify([alertTarget === null ? null : sessionKey, alertTarget]);
+  return <AlertCenterSession key={visitKey} deliveryOwner={deliveryOwner} {...props} />;
 }
 
 function AlertCenterSession({
+  deliveryOwner,
   token,
   canWriteAlerts,
   canTriggerTasks,
@@ -199,7 +470,7 @@ function AlertCenterSession({
   onClearAlertTarget,
   onAlertMutated,
   refreshVersion,
-}: AlertCenterProps) {
+}: AlertCenterProps & { deliveryOwner: DeliveryOwnerHandle }) {
   const { t } = useTranslation();
   const { role, totpEnabled } = useAuth();
   const { capture } = useNotificationContextOwner();
@@ -232,20 +503,33 @@ function AlertCenterSession({
 
   // --- 数据状态 ---
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
-  const [total, setTotal] = useState(0);
+  // Null while the size of the current filter scope is not known.
+  const [total, setTotal] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
+  const [listFailedAt, setListFailedAt] = useState<string | null>(null);
+  const [listRetry, setListRetry] = useState(0);
+  const listRetryRef = useRef<HTMLButtonElement>(null);
+  const listRegionRef = useRef<HTMLDivElement>(null);
   const [selectedAlertIds, setSelectedAlertIds] = useState<string[]>([]);
   const [bulkResolving, setBulkResolving] = useState(false);
 
   // --- 投递记录状态 ---
   const [deliveryOpenAlertId, setDeliveryOpenAlertId] = useState<string | null>(null);
-  const [deliveryLoadingAlertId, setDeliveryLoadingAlertId] = useState<string | null>(null);
+  const [loadingDeliveryIds, setLoadingDeliveryIds] = useState<ReadonlySet<string>>(new Set());
   const [deliveryMap, setDeliveryMap] = useState<Record<string, AlertDeliveryRecord[]>>({});
-  const [retryingDeliveryKey, setRetryingDeliveryKey] = useState<string | null>(null);
-  const [retryingAllAlertId, setRetryingAllAlertId] = useState<string | null>(null);
-  const [unknownDeliveries, setUnknownDeliveries] = useState<ReadonlyMap<string, { alertId: string; attemptCount?: number }>>(new Map());
-  const unknownDeliveryIds = useMemo(() => new Set(unknownDeliveries.keys()), [unknownDeliveries]);
-  const deliveryFlightRef = useRef(false);
+  const [deliveryFailedAt, setDeliveryFailedAt] = useState<Record<string, string>>({});
+  const {
+    retryingDeliveryKey,
+    retryingAllAlertId,
+    unknownDeliveries,
+    unknownDeliveryIds,
+    registerDeliveryReader,
+    snapshotUnknown,
+    resolveUnknown,
+    retryDelivery,
+    retryAllFailed,
+  } = deliveryOwner;
+  const [visitToken] = useState(() => ({}));
   const [appliedAccess, setAppliedAccess] = useState({
     token,
     role: authRole,
@@ -267,9 +551,7 @@ function AlertCenterSession({
   const authIdentityRef = useRef({ role: authRole, token });
   const sessionGenerationRef = useRef(0);
   const bulkAttemptRef = useRef(0);
-  const deliveryAttemptRef = useRef(0);
-  const retryAllAttemptRef = useRef(0);
-  const deliveryLoadAttemptRef = useRef(0);
+  const deliveryLoadAttemptRef = useRef<Map<string, number>>(new Map());
   const silenceReturnRef = useRef<HTMLButtonElement | null>(null);
   const silenceListRef = useRef<HTMLDivElement>(null);
   const silenceToolbarRef = useRef<HTMLDivElement>(null);
@@ -322,12 +604,20 @@ function AlertCenterSession({
     [integrations],
   );
 
-  const filterScope = JSON.stringify([token, pageSize, sortBy, sortOrder, statusFilter, severityFilter, deferredKeyword]);
-  const [requestScope, setRequestScope] = useState({ filters: filterScope, page, refreshVersion, reload });
-  if (requestScope.filters !== filterScope || requestScope.page !== page || requestScope.refreshVersion !== refreshVersion || requestScope.reload !== reload) {
-    if (requestScope.filters !== filterScope) setPage(1);
-    setRequestScope({ filters: filterScope, page: requestScope.filters !== filterScope ? 1 : page, refreshVersion, reload });
-    if (requestScope.filters !== filterScope || requestScope.page !== page) setSelectedAlertIds([]);
+  // Page size and order rearrange the same matches; only these filters change how many there are.
+  const matchScope = JSON.stringify([token, statusFilter, severityFilter, deferredKeyword]);
+  const filterScope = JSON.stringify([matchScope, pageSize, sortBy, sortOrder]);
+  const [requestScope, setRequestScope] = useState({ matches: matchScope, filters: filterScope, page, refreshVersion, reload, listRetry });
+  if (requestScope.filters !== filterScope || requestScope.page !== page || requestScope.refreshVersion !== refreshVersion
+    || requestScope.reload !== reload || requestScope.listRetry !== listRetry) {
+    const filtersChanged = requestScope.filters !== filterScope;
+    if (filtersChanged) setPage(1);
+    setRequestScope({ matches: matchScope, filters: filterScope, page: filtersChanged ? 1 : page, refreshVersion, reload, listRetry });
+    if (filtersChanged || requestScope.page !== page) {
+      setSelectedAlertIds([]);
+      setListFailedAt(null);
+    }
+    if (requestScope.matches !== matchScope) setTotal(null);
     setAlerts([]);
     setLoading(true);
   }
@@ -340,8 +630,6 @@ function AlertCenterSession({
   ) {
     setAppliedAccess({ token, role: authRole, canWriteAlerts, canTriggerTasks, canRetryDelivery });
     if (bulkResolving) setBulkResolving(false);
-    if (retryingDeliveryKey !== null) setRetryingDeliveryKey(null);
-    if (retryingAllAlertId !== null) setRetryingAllAlertId(null);
   }
   if (
     (!canManageSilences || appliedAccess.token !== token || appliedAccess.role !== authRole)
@@ -353,8 +641,6 @@ function AlertCenterSession({
   }
   if (!canWriteAlerts && selectedAlertIds.length > 0) setSelectedAlertIds([]);
   if (!canWriteAlerts && bulkResolving) setBulkResolving(false);
-  if (!canRetryDelivery && retryingDeliveryKey !== null) setRetryingDeliveryKey(null);
-  if (!canRetryDelivery && retryingAllAlertId !== null) setRetryingAllAlertId(null);
   useEffect(() => {
     const controller = new AbortController();
     void apiClient.getAlertsPaginated(token, {
@@ -365,21 +651,35 @@ function AlertCenterSession({
       signal: controller.signal,
     }).then((result) => {
       if (controller.signal.aborted || !mountedRef.current) return;
+      const lastPage = Math.max(1, Math.ceil(result.total / pageSize));
+      if (result.items.length === 0 && page > lastPage) {
+        // Matches were resolved or removed since this page was opened.
+        setTotal(result.total);
+        setPage(lastPage);
+        return;
+      }
+      // The retry button is about to go; keep focus in the list it reloaded.
+      if (listRetryRef.current !== null && document.activeElement === listRetryRef.current) {
+        listRegionRef.current?.focus({ preventScroll: true });
+      }
       setAlerts(result.items);
       setTotal(result.total);
+      setListFailedAt(null);
+      setLoading(false);
       setSelectedAlertIds((current) => {
         const unresolvedIds = new Set(result.items.filter((alert) => alert.status !== "resolved").map((alert) => alert.id));
         return current.filter((alertId) => unresolvedIds.has(alertId));
       });
-    }).catch((err) => {
-      if (controller.signal.aborted || !mountedRef.current || (err instanceof DOMException && err.name === "AbortError")) return;
-      toast.error(getErrorMessage(err));
-    }).finally(() => { if (!controller.signal.aborted && mountedRef.current) setLoading(false); });
+    }).catch(() => {
+      if (controller.signal.aborted || !mountedRef.current) return;
+      setTotal(null);
+      setListFailedAt(formatTime(new Date().toISOString()));
+      setLoading(false);
+    });
     return () => { controller.abort(); };
-  }, [token, page, pageSize, sortBy, sortOrder, statusFilter, severityFilter, deferredKeyword, refreshVersion, reload]);
+  }, [token, page, pageSize, sortBy, sortOrder, statusFilter, severityFilter, deferredKeyword, refreshVersion, reload, listRetry]);
 
   useLayoutEffect(() => () => {
-    deliveryLoadAttemptRef.current += 1;
     silenceAttemptRef.current += 1;
   }, []);
 
@@ -434,8 +734,6 @@ function AlertCenterSession({
       sessionGenerationRef.current += 1;
       silenceAttemptRef.current += 1;
       bulkAttemptRef.current += 1;
-      deliveryAttemptRef.current += 1;
-      retryAllAttemptRef.current += 1;
     };
   }, [token, authRole, canWriteAlerts, canTriggerTasks, canRetryDelivery]);
 
@@ -458,23 +756,37 @@ function AlertCenterSession({
     setPage(1);
   };
 
-  const applyDeliveryRead = useCallback((alertId: string, rows: AlertDeliveryRecord[]) => {
-    setDeliveryMap((previous) => ({ ...previous, [alertId]: rows }));
-    setUnknownDeliveries((current) => {
-      let next: Map<string, { alertId: string; attemptCount?: number }> | undefined;
-      for (const row of rows) {
-        const original = current.get(row.id);
-        if (!original || original.alertId !== alertId || row.alertId !== alertId) continue;
-        const terminalAttempt = row.status === "failed" && original.attemptCount != null
-          && row.attemptCount != null && row.attemptCount > original.attemptCount;
-        if (row.status === "sent" || terminalAttempt) {
-          next ??= new Map(current);
-          next.delete(row.id);
-        }
-      }
-      return next ?? current;
+  // --- 投递记录读取 ---
+  // Reads are ordered per alert: a slower earlier response, or one that belongs
+  // to a previous session, can neither replace nor clear a later result.
+  const loadDeliveries = useCallback((alertId: string) => {
+    const attempts = deliveryLoadAttemptRef.current;
+    const attempt = (attempts.get(alertId) ?? 0) + 1;
+    attempts.set(alertId, attempt);
+    const owns = capture();
+    const unknownSnapshot = snapshotUnknown(alertId);
+    const current = () => attempts.get(alertId) === attempt && mountedRef.current && owns();
+    const finish = () => setLoadingDeliveryIds((ids) => new Set([...ids].filter((id) => id !== alertId)));
+    setLoadingDeliveryIds((ids) => new Set(ids).add(alertId));
+    void apiClient.getAlertDeliveries(token, alertId).then((rows) => {
+      if (!current()) return;
+      setDeliveryMap((previous) => ({ ...previous, [alertId]: rows }));
+      resolveUnknown(alertId, rows, unknownSnapshot);
+      setDeliveryFailedAt((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => id !== alertId)));
+      finish();
+    }, () => {
+      if (!current()) return;
+      setDeliveryMap((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => id !== alertId)));
+      setDeliveryFailedAt((previous) => ({ ...previous, [alertId]: formatTime(new Date().toISOString()) }));
+      finish();
     });
-  }, []);
+    // The group badge is optional and is not proof that the alert exists.
+    void apiClient.getAlertGroupInfo(token, alertId).then((group) => {
+      if (current()) setGroupInfoMap((previous) => ({ ...previous, [alertId]: { count: group.count } }));
+    }).catch(() => undefined);
+  }, [token, capture, snapshotUnknown, resolveUnknown]);
+
+  useLayoutEffect(() => registerDeliveryReader(visitToken, loadDeliveries), [registerDeliveryReader, visitToken, loadDeliveries]);
 
   useEffect(() => {
     if (!alertTarget || alertTarget === "invalid") return;
@@ -493,24 +805,14 @@ function AlertCenterSession({
         targetExpandedRef.current = true;
         setDeliveryOpenAlertId(target.id);
       }
-      setDeliveryLoadingAlertId(target.id);
-      void apiClient.getAlertDeliveries(token, target.id).then((rows) => {
-        if (current()) applyDeliveryRead(target.id, rows);
-      }).catch((error) => {
-        if (current()) toast.error(getErrorMessage(error));
-      }).finally(() => {
-        if (current()) setDeliveryLoadingAlertId(null);
-      });
-      void apiClient.getAlertGroupInfo(token, target.id).then((group) => {
-        if (current()) setGroupInfoMap((previous) => ({ ...previous, [target.id]: { count: group.count } }));
-      }).catch(() => { /* Group count is optional, not proof of target existence. */ });
+      loadDeliveries(target.id);
     }).catch((error: unknown) => {
       if (!current()) return;
       const status = error instanceof ApiError ? error.httpStatus ?? error.status : null;
       setTargetResult({ key: targetKey, state: { status: status === 404 ? "missing" : status === 403 ? "forbidden" : "error" } });
     });
     return () => { controller.abort(); };
-  }, [alertTarget, token, capture, targetKey, applyDeliveryRead]);
+  }, [alertTarget, token, capture, targetKey, loadDeliveries]);
 
   useLayoutEffect(() => {
     if (targetFocusedRef.current || targetState.status === "idle" || targetState.status === "loading") return;
@@ -519,33 +821,6 @@ function AlertCenterSession({
   }, [targetState.status]);
 
   // --- 投递记录操作 ---
-  const refreshDeliveries = (alertId: string) => {
-    const attempt = ++deliveryLoadAttemptRef.current;
-    const owns = capture();
-    setDeliveryLoadingAlertId(alertId);
-    void apiClient.getAlertDeliveries(token, alertId)
-      .then((rows) => {
-        if (deliveryLoadAttemptRef.current !== attempt || !mountedRef.current || !owns()) return;
-        applyDeliveryRead(alertId, rows);
-      })
-      .catch((error) => {
-        if (deliveryLoadAttemptRef.current !== attempt || !mountedRef.current || !owns()) return;
-        toast.error(getErrorMessage(error));
-      })
-      .finally(() => {
-        if (deliveryLoadAttemptRef.current !== attempt || !mountedRef.current || !owns()) return;
-        setDeliveryLoadingAlertId(null);
-      });
-    // Fetch group count in parallel. Best-effort: a failure here must not
-    // block delivery rendering, so the error is logged at debug only.
-    void apiClient.getAlertGroupInfo(token, alertId)
-      .then((gi) => {
-        if (deliveryLoadAttemptRef.current !== attempt || !mountedRef.current || !owns()) return;
-        setGroupInfoMap((prev) => ({ ...prev, [alertId]: { count: gi.count } }));
-      })
-      .catch(() => { /* non-critical; badge simply doesn't render */ });
-  };
-
   const toggleDeliveries = (alertId: string) => {
     if (deliveryOpenAlertId === alertId) {
       setDeliveryOpenAlertId(null);
@@ -553,7 +828,7 @@ function AlertCenterSession({
     }
     setDeliveryOpenAlertId(alertId);
     if (!deliveryMap[alertId]) {
-      refreshDeliveries(alertId);
+      loadDeliveries(alertId);
     }
   };
 
@@ -593,6 +868,7 @@ function AlertCenterSession({
 
   const handleSelectionChange = (alertId: string, selected: boolean) => {
     if (!capsRef.current.canWriteAlerts) return;
+    if (selected && !listAlertIds.has(alertId)) return;
     setSelectedAlertIds((current) => {
       if (selected) {
         return current.includes(alertId) ? current : [...current, alertId];
@@ -603,7 +879,7 @@ function AlertCenterSession({
 
   const handleSelectAllVisible = (selected: boolean) => {
     if (!capsRef.current.canWriteAlerts) return;
-    const visibleUnresolvedIds = displayAlerts.filter((alert) => alert.status !== "resolved").map((alert) => alert.id);
+    const visibleUnresolvedIds = alerts.filter((alert) => alert.status !== "resolved").map((alert) => alert.id);
     setSelectedAlertIds((current) => {
       if (!selected) {
         const visibleSet = new Set(visibleUnresolvedIds);
@@ -616,10 +892,10 @@ function AlertCenterSession({
 
   const handleBulkResolveSelected = async () => {
     if (!capsRef.current.canWriteAlerts) return;
-    if (!selectedAlertIds.length || bulkResolving) return;
+    if (!visibleSelectedIds.length || bulkResolving) return;
     const generation = sessionGenerationRef.current;
     if (!isCurrentSession(generation)) return;
-    const alertIds = selectedAlertIds;
+    const alertIds = visibleSelectedIds;
     const attempt = ++bulkAttemptRef.current;
     setBulkResolving(true);
     try {
@@ -710,6 +986,7 @@ function AlertCenterSession({
             policy: reviewed.policyName || t("tasks.executionGuidance.retryUnspecified"),
             executor: reviewed.executorType || t("tasks.executionGuidance.retryUnspecified"),
           }),
+          t("notifications.alertListRetryConfirmHint"),
         ].join(" "),
         confirmText: t("tasks.executionGuidance.retryConfirmAction"),
       });
@@ -763,78 +1040,16 @@ function AlertCenterSession({
     }
   };
 
-  const handleRetryDelivery = async (alertId: string, deliveryId: string) => {
+  const handleRetryDelivery = (alertId: string, deliveryId: string) => {
+    if (!capsRef.current.canRetryDelivery) return;
     const original = (deliveryMap[alertId] ?? []).find((delivery) => delivery.id === deliveryId);
-    if (!capsRef.current.canRetryDelivery || deliveryFlightRef.current || !original || original.status !== "failed"
-      || original.nextRetryAt || unknownDeliveryIds.has(original.id)) return;
-    const generation = sessionGenerationRef.current;
-    const owns = capture();
-    const current = () => deliveryAttemptRef.current === attempt && isCurrentSession(generation) && owns() && capsRef.current.canRetryDelivery;
-    if (!isCurrentSession(generation) || !owns()) return;
-    const attempt = ++deliveryAttemptRef.current;
-    deliveryFlightRef.current = true;
-    setRetryingDeliveryKey(deliveryId);
-    try {
-      await apiClient.retryDelivery(token, deliveryId);
-      if (!current()) return;
-      toast.success(t("notifications.resendSubmitted"));
-    } catch (error) {
-      if (!current()) return;
-      if (error instanceof ApiError && (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404)) toast.error(getErrorMessage(error));
-      else {
-        setUnknownDeliveries((current) => new Map(current).set(deliveryId, { alertId, attemptCount: original.attemptCount }));
-        toast.error(t("notifications.resendOutcomeUnknown"));
-      }
-    } finally {
-      deliveryFlightRef.current = false;
-      if (current()) {
-        setRetryingDeliveryKey(null);
-        refreshDeliveries(alertId);
-      }
-    }
+    if (!original) return;
+    void retryDelivery(visitToken, alertId, original);
   };
 
-  const handleRetryAllFailed = async (alertId: string) => {
-    if (!capsRef.current.canRetryDelivery || deliveryFlightRef.current) return;
-    const generation = sessionGenerationRef.current;
-    const owns = capture();
-    if (!isCurrentSession(generation) || !owns()) return;
-    const failedDeliveries = (deliveryMap[alertId] ?? []).filter((delivery) =>
-      delivery.status === "failed" && !delivery.nextRetryAt && !unknownDeliveryIds.has(delivery.id));
-    if (!failedDeliveries.length) return;
-    const attempt = ++retryAllAttemptRef.current;
-    const current = () => retryAllAttemptRef.current === attempt && isCurrentSession(generation) && owns() && capsRef.current.canRetryDelivery;
-    deliveryFlightRef.current = true;
-    setRetryingAllAlertId(alertId);
-    let failed = 0;
-    let submitted = 0;
-    let unknown = 0;
-    try {
-      for (const delivery of failedDeliveries) {
-        if (!current()) return;
-        try {
-          await apiClient.retryDelivery(token, delivery.id);
-          if (!current()) return;
-          submitted += 1;
-        } catch (error) {
-          if (!current()) return;
-          if (error instanceof ApiError && (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404)) failed += 1;
-          else {
-            unknown += 1;
-            setUnknownDeliveries((current) => new Map(current).set(delivery.id, { alertId, attemptCount: delivery.attemptCount }));
-          }
-        }
-      }
-      if (!current()) return;
-      if (failed === 0 && unknown === 0) toast.success(t("notifications.batchResendSubmitted"));
-      else toast.error(t("notifications.batchResendOutcome", { submitted, failed, unknown }));
-    } finally {
-      deliveryFlightRef.current = false;
-      if (current()) {
-        setRetryingAllAlertId(null);
-        refreshDeliveries(alertId);
-      }
-    }
+  const handleRetryAllFailed = (alertId: string) => {
+    if (!capsRef.current.canRetryDelivery) return;
+    void retryAllFailed(visitToken, alertId, deliveryMap[alertId] ?? []);
   };
 
   // 快捷静音只属于当前 admin 代次。身份、过渡和卸载都会作废尚未落地的成功提示。
@@ -887,10 +1102,16 @@ function AlertCenterSession({
     return t("notifications.silenceUnsupportedSource");
   };
 
+  const listAlertIds = new Set(alerts.map((alert) => alert.id));
   const ordinaryAlerts = alertTarget && alertTarget !== "invalid"
     ? alerts.filter((alert) => parseNotificationAlertId(alert.id) !== alertTarget)
     : alerts;
   const displayAlerts = targetState.status === "ready" ? [targetState.alert, ...ordinaryAlerts] : ordinaryAlerts;
+  const pinnedTargetAlertId = targetState.status === "ready" && !listAlertIds.has(targetState.alert.id)
+    ? targetState.alert.id
+    : null;
+  // Batch selection is restricted to rows returned by the list query; an extra targeted alert stays single-item only.
+  const visibleSelectedIds = selectedAlertIds.filter((id) => listAlertIds.has(id));
   const silenceDialogMounted = canManageSilences && token.length > 0;
 
   return (
@@ -920,7 +1141,9 @@ function AlertCenterSession({
       ))}
       <DataSurfaceHeader
         title={t("notifications.alertCenterTitle")}
-        description={t("notifications.alertCenterDesc", { total })}
+        description={total === null
+          ? t(loading && listFailedAt === null ? "common.loading" : "notifications.alertListTotalUnknown")
+          : t("notifications.alertCenterDesc", { total })}
       />
       {alertTarget !== null ? (
         <section className="min-w-0 space-y-2 border-b border-border px-4 py-3" aria-live="polite">
@@ -951,12 +1174,14 @@ function AlertCenterSession({
           viewMode={viewMode}
           onViewModeChange={setViewMode}
           total={total}
+          totalLoading={loading && listFailedAt === null}
+          keywordPending={keyword !== deferredKeyword}
           onReset={() => { resetFilters(); setPage(1); setSelectedAlertIds([]); }}
         />
-        {canWriteAlerts && selectedAlertIds.length > 0 ? (
+        {canWriteAlerts && visibleSelectedIds.length > 0 ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2">
             <span className="text-sm text-muted-foreground">
-              <span>{t("notifications.selectedAlerts", { count: selectedAlertIds.length })}</span> {t("tasks.executionGuidance.alertMeaning")}
+              <span>{t("notifications.selectedAlerts", { count: visibleSelectedIds.length })}</span> {t("tasks.executionGuidance.alertMeaning")}
             </span>
             <div className="flex items-center gap-2">
               <Button
@@ -982,8 +1207,28 @@ function AlertCenterSession({
         </div>
       </DataSurfaceToolbar>
 
-      <DataSurfaceContent className="space-y-4">
-        {loading && !displayAlerts.length ? (
+      <DataSurfaceContent className="p-0">
+        <div ref={listRegionRef} role="group" tabIndex={-1} aria-label={t("notifications.alertCenterTitle")} aria-busy={loading}
+          className="space-y-4 p-4 focus-visible:outline-none">
+        {listFailedAt !== null ? (
+          <InlineAlert tone="warning" title={t("notifications.alertListLoadFailed")}>
+            <p>{t("notifications.alertListLoadFailedDesc")}</p>
+            <p className="tabular-nums">{t("notifications.alertListFailedAt", { time: listFailedAt })}</p>
+            {/* Stays focusable while the retry runs so the outcome can be heard in place. */}
+            <Button
+              ref={listRetryRef}
+              size="sm"
+              variant="outline"
+              className="mt-2 aria-disabled:opacity-50"
+              aria-disabled={loading || undefined}
+              onClick={() => { if (!loading) setListRetry((value) => value + 1); }}
+            >
+              {loading ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
+              {t(loading ? "notifications.alertListRetrying" : "common.retry")}
+            </Button>
+          </InlineAlert>
+        ) : null}
+        {loading && listFailedAt === null && !displayAlerts.length ? (
           <div className="flex items-center justify-center py-12 text-muted-foreground">
             <Loader2 className="mr-2 size-5 animate-spin" aria-hidden="true" />
             {t("common.loading")}
@@ -992,6 +1237,7 @@ function AlertCenterSession({
           <AlertList
             token={token}
             alerts={displayAlerts}
+            pinnedTargetAlertId={pinnedTargetAlertId}
             highlightedAlertId={targetState.status === "ready" ? targetState.alert.id : null}
             highlightRef={highlightRef}
             viewMode={viewMode}
@@ -999,15 +1245,16 @@ function AlertCenterSession({
             sortOrder={sortOrder}
             onToggleSort={toggleSort}
             deliveryOpenAlertId={deliveryOpenAlertId}
-            deliveryLoadingAlertId={deliveryLoadingAlertId}
+            deliveryLoadingAlertId={deliveryOpenAlertId !== null && loadingDeliveryIds.has(deliveryOpenAlertId) ? deliveryOpenAlertId : null}
             deliveryMap={deliveryMap}
+            deliveryFailedAt={deliveryFailedAt}
             groupInfoMap={groupInfoMap}
             retryingDeliveryKey={retryingDeliveryKey}
             retryingAllAlertId={retryingAllAlertId}
             unknownDeliveryIds={unknownDeliveryIds}
-            hasUnknownDeliveries={Array.from(unknownDeliveries.values()).some((delivery) => delivery.alertId === deliveryOpenAlertId)}
+            hasUnknownDeliveries={deliveryOpenAlertId !== null && Array.from(unknownDeliveries.values()).some((delivery) => delivery.alertId === deliveryOpenAlertId)}
             integrationNameMap={integrationNameMap}
-            selectedAlertIds={selectedAlertIds}
+            selectedAlertIds={visibleSelectedIds}
             bulkResolving={bulkResolving}
             canWriteAlerts={canWriteAlerts}
             canTriggerTasks={canTriggerTasks}
@@ -1022,14 +1269,14 @@ function AlertCenterSession({
             onResolve={(alert) => void handleResolve(alert)}
             onResolveNodeAlerts={(alert) => void handleResolveNodeAlerts(alert)}
             onToggleDeliveries={toggleDeliveries}
-            onRecheckDeliveries={refreshDeliveries}
-            onRetryDelivery={(alertId, deliveryId) => void handleRetryDelivery(alertId, deliveryId)}
-            onRetryAllFailed={(alertId) => void handleRetryAllFailed(alertId)}
+            onRecheckDeliveries={loadDeliveries}
+            onRetryDelivery={handleRetryDelivery}
+            onRetryAllFailed={handleRetryAllFailed}
             onSilence={handleSilence}
             silenceReturnRef={silenceReturnRef}
             silenceFocusScopeRef={silenceListRef}
           />
-        ) : (
+        ) : listFailedAt !== null ? null : (
           <FilteredEmptyState
             icon={BellRing}
             title={t("notifications.emptyTitle")}
@@ -1037,18 +1284,19 @@ function AlertCenterSession({
             onReset={() => { resetFilters(); setPage(1); }}
           />
         )}
+        </div>
       </DataSurfaceContent>
 
       <DataSurfaceFooter>
         {canWriteAlerts || canTriggerTasks ? <AlertWriteConfirm key={`${authRole}:${canTriggerTasks}:${canRetryDelivery}`} confirmRef={confirmRef} /> : null}
-        <Pagination
+        {total !== null && listFailedAt === null ? <Pagination
           page={page}
           pageSize={pageSize}
           total={total}
           loading={loading}
           onPageChange={handlePageChange}
           onPageSizeChange={handlePageSizeChange}
-        />
+        /> : null}
       </DataSurfaceFooter>
       {silenceDialogMounted && supportedSilence ? (
         <CreateSilenceDialog

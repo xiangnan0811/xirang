@@ -3,23 +3,20 @@ import { useTranslation } from "react-i18next";
 import { KeyRound } from "lucide-react";
 import { SSHKeyActionsMenu } from "@/components/ssh-key-actions-menu";
 import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
-import { EmptyState } from "@/components/ui/empty-state";
 import { Badge } from "@/components/ui/badge";
 import { formatTime } from "@/lib/api/core";
 import type { NodeRecord, SSHKeyRecord } from "@/types/domain";
-import { keyTypeBadgeVariant, scopeBadges } from "@/pages/ssh-keys-page.utils";
+import { keyTypeBadgeVariant, purposeSummary, scopeBadges } from "@/pages/ssh-keys-page.utils";
 
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
 
 export interface SSHKeysTableProps {
-  loading: boolean;
   pagedItems: SSHKeyRecord[];
   keyUsageMap: Map<string, NodeRecord[]>;
   selectedIds: Set<string>;
   allVisibleSelected: boolean;
-  isFiltered: boolean;
   canManageSSHKeys: boolean;
   toggleSelection: (keyId: string, checked: boolean) => void;
   toggleSelectAllVisible: (checked: boolean) => void;
@@ -37,12 +34,10 @@ export interface SSHKeysTableProps {
 // ---------------------------------------------------------------------------
 
 export const SSHKeysTable = React.memo(function SSHKeysTable({
-  loading,
   pagedItems,
   keyUsageMap,
   selectedIds,
   allVisibleSelected,
-  isFiltered,
   canManageSSHKeys,
   toggleSelection,
   toggleSelectAllVisible,
@@ -83,31 +78,18 @@ export const SSHKeysTable = React.memo(function SSHKeysTable({
           </tr>
         </thead>
         <tbody>
-          {loading ? (
-            <tr>
-              <td colSpan={9} className="px-3 py-4 text-muted-foreground">
-                {t("common.loading")}
-              </td>
-            </tr>
-          ) : !pagedItems.length ? (
+          {!pagedItems.length ? (
             <tr>
               <td colSpan={9} className="px-3 py-6">
-                {isFiltered ? (
-                  <FilteredEmptyState
-                    className="py-8"
-                    title={t("sshKeys.emptyFilteredTitle")}
-                    description={t("sshKeys.emptyFilteredDesc")}
-                    onReset={resetFilters}
-                    onCreate={canManageSSHKeys ? openCreateDialog : undefined}
-                    createLabel={canManageSSHKeys ? t("sshKeys.addKey") : undefined}
-                    createIcon={canManageSSHKeys ? KeyRound : undefined}
-                  />
-                ) : (
-                  <EmptyState
-                    title={t("sshKeys.emptyTitle")}
-                    description={t("sshKeys.emptyDesc")}
-                  />
-                )}
+                <FilteredEmptyState
+                  className="py-8"
+                  title={t("sshKeys.emptyFilteredTitle")}
+                  description={t("sshKeys.emptyFilteredDesc")}
+                  onReset={resetFilters}
+                  onCreate={canManageSSHKeys ? openCreateDialog : undefined}
+                  createLabel={canManageSSHKeys ? t("sshKeys.addKey") : undefined}
+                  createIcon={canManageSSHKeys ? KeyRound : undefined}
+                />
               </td>
             </tr>
           ) : (
@@ -169,8 +151,8 @@ export const SSHKeysTable = React.memo(function SSHKeysTable({
                       ))}
                     </div>
                     {key.allowedPurposes ? (
-                      <p className="mt-1 max-w-56 truncate text-xs text-muted-foreground" title={key.allowedPurposes}>
-                        {key.allowedPurposes}
+                      <p className="mt-1 max-w-56 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                        {purposeSummary(key.allowedPurposes, t)}
                       </p>
                     ) : null}
                   </td>

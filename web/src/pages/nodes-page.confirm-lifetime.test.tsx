@@ -126,7 +126,6 @@ describe("NodesPage confirm lifetime", () => {
       deleteNode: vi.fn().mockResolvedValue(undefined),
       deleteNodes: vi.fn(),
       testNodeConnection: vi.fn(),
-      triggerNodeBackup: vi.fn(),
       refreshNodes: vi.fn().mockResolvedValue(undefined),
     };
     sshKeysRef.current = {

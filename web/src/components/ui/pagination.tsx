@@ -28,13 +28,15 @@ export function Pagination({
 
   if (total <= 0) return null;
 
-  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePageSize = pageSize > 0 ? pageSize : 1;
+  const totalPages = Math.max(1, Math.ceil(total / safePageSize));
+  const showPageControls = totalPages > 1 || page > 1;
   const hasPrev = page > 1;
   const hasNext = page < totalPages;
 
   return (
     <nav
-      aria-label="Pagination"
+      aria-label={t("common.pagination")}
       className={cn(
         "flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground",
         className,
@@ -58,24 +60,39 @@ export function Pagination({
           </Select>
         ) : null}
       </div>
-      <div className="flex gap-2">
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => onPageChange(Math.max(1, page - 1))}
-          disabled={loading || !hasPrev}
-        >
-          {t("common.prevPage")}
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => onPageChange(page + 1)}
-          disabled={loading || !hasNext}
-        >
-          {t("common.nextPage")}
-        </Button>
-      </div>
+      {showPageControls ? (
+        <div className="flex flex-wrap gap-2">
+          {hasPrev ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => onPageChange(1)}
+              disabled={loading}
+            >
+              {t("common.firstPage")}
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => onPageChange(Math.max(1, page - 1))}
+            disabled={loading || !hasPrev}
+          >
+            {t("common.prevPage")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => onPageChange(page + 1)}
+            disabled={loading || !hasNext}
+          >
+            {t("common.nextPage")}
+          </Button>
+        </div>
+      ) : null}
     </nav>
   );
 }

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { ShieldCheck } from "lucide-react";
 import { RecoveryCodesPanel, RecoveryEnrollmentPanel, type RecoveryCodesCopyState } from "@/components/recovery-enrollment-panel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -11,7 +10,14 @@ import { useAuth } from "@/context/auth-context.hooks";
 import { useDocumentTitle } from "@/hooks/use-document-title";
 import { classifyRecoveryEnrollmentFailure } from "@/lib/api/auth-api";
 import { ApiError, apiClient } from "@/lib/api/client";
-import { getAuthSessionGeneration, normalizeRedirectTarget, subscribeAuthSessionGeneration } from "@/lib/api/core";
+import {
+  clearSessionExpiredNotice,
+  getAuthSessionGeneration,
+  normalizeRedirectTarget,
+  readSessionExpiredNotice,
+  readTOTPActivationFailure,
+  subscribeAuthSessionGeneration,
+} from "@/lib/api/core";
 import type { RecoveryEnrollmentChallenge } from "@/types/domain";
 
 type LocationState = {
@@ -21,6 +27,26 @@ type LocationState = {
 type VerificationMode = "totp" | "recovery";
 
 type LoginMode = "password" | "two-factor" | "recovery-enrollment" | "recovery-codes";
+
+type LoginField = "username" | "password" | "captcha" | "secondCaptcha" | "code";
+
+const FIELD_INPUT_IDS: Record<LoginField, string> = {
+  username: "username",
+  password: "password",
+  captcha: "captcha-answer",
+  secondCaptcha: "second-captcha-answer",
+  code: "totp-code",
+};
+
+const fieldErrorId = (field: LoginField) => `${FIELD_INPUT_IDS[field]}-error`;
+
+function FieldError({ field, message }: { field: LoginField; message: string }) {
+  return (
+    <p id={fieldErrorId(field)} role="alert" className="text-xs text-[hsl(var(--destructive-text))]">
+      {message}
+    </p>
+  );
+}
 
 type RecoveryEnrollmentSession = {
   challenge: RecoveryEnrollmentChallenge;
@@ -50,6 +76,8 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Required fields left blank by the last submit, in visual order.
+  const [missingFields, setMissingFields] = useState<readonly LoginField[]>([]);
   const [retryAfter, setRetryAfter] = useState(0);
 
   // 验证码状态
@@ -79,6 +107,9 @@ export function LoginPage() {
   const [recoveryCodesSaved, setRecoveryCodesSaved] = useState(false);
   const [copyState, setCopyState] = useState<RecoveryCodesCopyState>("idle");
   const [recoveryNotice, setRecoveryNotice] = useState<RecoveryNotice | null>(null);
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState<boolean>(
+    () => readSessionExpiredNotice() && readTOTPActivationFailure() === null,
+  );
   const recoveryCodeInputRef = useRef<HTMLInputElement | null>(null);
   const codesHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const recoveryCodesRef = useRef<string[]>([]);
@@ -165,6 +196,11 @@ export function LoginPage() {
     };
   }, []);
 
+  // Consume the one-shot expiry marker in an effect so StrictMode's extra render still shows it once.
+  useEffect(() => {
+    clearSessionExpiredNotice();
+  }, []);
+
   // Every identity generation bump (including A→B→A) drops in-flight ownership and clears any
   // pending login token or recovery secret immediately.
   useEffect(() => subscribeAuthSessionGeneration(() => identityChangedRef.current()), []);
@@ -194,6 +230,21 @@ export function LoginPage() {
   const setMode = (next: LoginMode) => {
     modeRef.current = next;
     setModeState(next);
+    setMissingFields([]);
+  };
+
+  /** Marks blank required fields and focuses the first one. Returns whether the form may be sent. */
+  const acceptRequired = (blank: readonly LoginField[]) => {
+    setMissingFields(blank);
+    const [first] = blank;
+    if (!first) return true;
+    setError(null);
+    document.getElementById(FIELD_INPUT_IDS[first])?.focus();
+    return false;
+  };
+
+  const clearMissing = (field: LoginField) => {
+    setMissingFields((current) => (current.includes(field) ? current.filter((item) => item !== field) : current));
   };
 
   /** Releases the single-flight lock and orphans any in-flight request's result. */
@@ -215,6 +266,7 @@ export function LoginPage() {
     setCopyState("idle");
     setPassword("");
     setError(null);
+    setSessionExpiredNotice(false);
     setRecoveryNotice(notice);
     setMode("password");
     void fetchCaptcha();
@@ -273,6 +325,7 @@ export function LoginPage() {
     setPassword("");
     setCaptchaAnswer("");
     setSecondCaptchaAnswer("");
+    setSessionExpiredNotice(false);
     if (remaining <= 0) {
       setRecoveryNotice({ tone: "warning", message: t("login.recoveryEnrollmentExpired") });
       void fetchCaptcha();
@@ -291,6 +344,14 @@ export function LoginPage() {
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (submittingRef.current) return;
+    setSessionExpiredNotice(false);
+    const blank: LoginField[] = [];
+    if (!username.trim()) blank.push("username");
+    // Spaces are legitimate password characters: only a truly empty password is missing.
+    if (!password) blank.push("password");
+    if (captchaQuestion && !captchaAnswer.trim()) blank.push("captcha");
+    if (secondCaptchaQuestion && !secondCaptchaAnswer.trim()) blank.push("secondCaptcha");
+    if (!acceptRequired(blank)) return;
     submittingRef.current = true;
     const seq = ++requestSeqRef.current;
     const generation = getAuthSessionGeneration();
@@ -376,6 +437,7 @@ export function LoginPage() {
   const handle2FASubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (submittingRef.current) return;
+    if (!acceptRequired(totpCode.trim() ? [] : ["code"])) return;
     submittingRef.current = true;
     const seq = ++requestSeqRef.current;
     const generation = getAuthSessionGeneration();
@@ -420,6 +482,7 @@ export function LoginPage() {
     setVerificationMode((current) => (current === "totp" ? "recovery" : "totp"));
     setTotpCode("");
     setError(null);
+    setMissingFields([]);
   };
 
   const handleBackToLogin = () => {
@@ -529,55 +592,31 @@ export function LoginPage() {
     leaveRecovery({ tone: "info", message: t("login.recoveryEnrollmentCompleted") });
   };
 
+  const usernameMissing = missingFields.includes("username");
+  const passwordMissing = missingFields.includes("password");
+  const captchaMissing = missingFields.includes("captcha");
+  const secondCaptchaMissing = missingFields.includes("secondCaptcha");
+  const codeMissing = missingFields.includes("code");
+
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-8 animate-fade-in">
+    <main className="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-8 animate-fade-in">
       <div aria-hidden className="bg-login-ambient" />
-      <h1 className="sr-only">{t("login.platformName")}</h1>
 
-      <div className="relative z-10 grid w-full max-w-5xl gap-4 md:max-w-3xl lg:max-w-5xl lg:grid-cols-[1.1fr_0.9fr]">
-        <section className="hidden rounded-lg border border-border bg-card shadow-md p-8 md:flex md:flex-col md:justify-center lg:p-12">
-          <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-border bg-background px-4 py-1.5 text-xs font-medium text-muted-foreground shadow-sm animate-slide-up [animation-delay:100ms]">
-            <img src="/xirang-mark.svg" alt="XiRang" className="size-4.5 rounded-xs border border-border bg-background" />
-            <span>XiRang / X-Soil</span>
-          </div>
-          <p className="text-4xl font-extrabold tracking-tight lg:text-5xl animate-slide-up [animation-delay:150ms]">
-            <span className="bg-gradient-to-br from-primary to-info bg-clip-text text-transparent">{t("login.platformName")}</span>
-          </p>
-          <p className="mt-4 max-w-lg text-base leading-relaxed text-muted-foreground animate-slide-up [animation-delay:200ms]">
-            {t("login.platformSlogan")}
-          </p>
+      <div className="relative z-10 w-full max-w-md space-y-5">
+        <div className="flex items-center justify-center gap-2.5">
+          <img
+            src="/xirang-mark.svg"
+            alt=""
+            aria-hidden="true"
+            className="size-7 rounded-md border border-border bg-background p-0.5 shadow-sm"
+          />
+          <h1 className="text-lg font-semibold tracking-tight text-foreground">
+            {t("login.platformName")}
+          </h1>
+        </div>
 
-          <div className="mt-8 grid gap-4 sm:grid-cols-2 animate-slide-up [animation-delay:250ms]">
-            <div className="rounded-lg border border-border bg-card shadow-sm hover:bg-accent transition-colors p-4">
-              <div className="mb-2 inline-flex h-8 w-8 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                <ShieldCheck className="size-4" aria-hidden />
-              </div>
-              <p className="text-sm font-semibold">{t("login.featureMonitor")}</p>
-              <p className="mt-1 text-xs text-muted-foreground">{t("login.featureMonitorDesc")}</p>
-            </div>
-            <div className="rounded-lg border border-border bg-card shadow-sm hover:bg-accent transition-colors p-4">
-              <div className="mb-2 inline-flex h-8 w-8 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                <ShieldCheck className="size-4" aria-hidden />
-              </div>
-              <p className="text-sm font-semibold">{t("login.featureOrchestrate")}</p>
-              <p className="mt-1 text-xs text-muted-foreground">{t("login.featureOrchestrateDesc")}</p>
-            </div>
-            <div className="rounded-lg border border-border bg-card shadow-sm hover:bg-accent transition-colors p-4 sm:col-span-2">
-              <div className="mb-2 inline-flex h-8 w-8 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                <ShieldCheck className="size-4" aria-hidden />
-              </div>
-              <p className="text-sm font-semibold">{t("login.featureCompliance")}</p>
-              <p className="mt-1 text-xs text-muted-foreground">{t("login.featureComplianceDesc")}</p>
-            </div>
-          </div>
-        </section>
-
-        <Card className="flex flex-col justify-center rounded-lg border border-border bg-card shadow-md animate-slide-up [animation-delay:200ms]">
-          <CardHeader className="space-y-3 pb-6 animate-slide-up [animation-delay:250ms]">
-            <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-full bg-primary/10 text-primary md:hidden">
-              <ShieldCheck className="size-6" aria-hidden />
-            </div>
-            <p className="text-center text-3xl font-bold tracking-tight md:hidden">{t("login.consoleName")}</p>
+        <Card className="flex flex-col justify-center rounded-lg border border-border bg-card shadow-md animate-slide-up [animation-delay:150ms]">
+          <CardHeader className="space-y-1.5 pb-4">
             {mode === "two-factor" ? (
               <>
                 <CardTitle as="h2" className="text-2xl font-bold">{t("login.twoFactorTitle")}</CardTitle>
@@ -606,7 +645,7 @@ export function LoginPage() {
           </CardHeader>
           <CardContent className="animate-slide-up [animation-delay:300ms]">
             {mode === "two-factor" ? (
-              <form className="space-y-4" onSubmit={handle2FASubmit}>
+              <form className="space-y-4" onSubmit={handle2FASubmit} noValidate>
                 <div className="space-y-2">
                   <label className="text-sm font-medium" htmlFor="totp-code">
                     {verificationMode === "recovery" ? t("login.recoveryCodeLabel") : t("login.totpLabel")}
@@ -616,18 +655,27 @@ export function LoginPage() {
                     id="totp-code"
                     type="text"
                     value={totpCode}
-                    onChange={(event) => setTotpCode(event.target.value)}
+                    onChange={(event) => {
+                      setTotpCode(event.target.value);
+                      clearMissing("code");
+                    }}
                     inputMode={verificationMode === "recovery" ? "text" : "numeric"}
                     autoComplete={verificationMode === "recovery" ? "off" : "one-time-code"}
                     autoCapitalize={verificationMode === "recovery" ? "none" : undefined}
                     spellCheck={verificationMode === "recovery" ? false : undefined}
                     placeholder={verificationMode === "recovery" ? t("login.recoveryCodePlaceholder") : t("login.totpPlaceholder")}
-                    aria-invalid={Boolean(error)}
+                    aria-invalid={Boolean(error) || codeMissing}
                     aria-errormessage={error ? errorId : undefined}
-                    aria-describedby="login-verification-help"
+                    aria-describedby={codeMissing ? `${fieldErrorId("code")} login-verification-help` : "login-verification-help"}
                     disabled={submitting}
                     required
                   />
+                  {codeMissing ? (
+                    <FieldError
+                      field="code"
+                      message={verificationMode === "recovery" ? t("login.recoveryCodeRequired") : t("login.totpRequired")}
+                    />
+                  ) : null}
                 </div>
 
                 <Button
@@ -644,13 +692,13 @@ export function LoginPage() {
                   <p
                     id={errorId}
                     role="alert"
-                    className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+                    className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-[hsl(var(--destructive-text))]"
                   >
                     {error}
                   </p>
                 ) : null}
 
-                <Button className="w-full" type="submit" loading={submitting}>
+                <Button className="min-h-11 w-full md:min-h-9" type="submit" loading={submitting}>
                   {t("login.verifyButton")}
                 </Button>
                 <Button
@@ -688,7 +736,7 @@ export function LoginPage() {
             ) : (
               <div className="space-y-4">
                 {demoModeEnabled ? (
-                  <div className="rounded-xl border border-warning/30 bg-warning/10 p-3 text-sm text-warning" role="status">
+                  <div className="rounded-xl border border-warning/30 bg-warning/10 p-3 text-sm text-[hsl(var(--warning-text))]" role="status">
                     <p className="font-medium">{t("login.demoTitle")}</p>
                     <p className="mt-1 text-xs leading-relaxed">{t("login.demoDesc")}</p>
                     <Button className="mt-3 w-full" type="button" variant="secondary" onClick={() => navigate("/app/overview", { replace: true })}>
@@ -696,12 +744,17 @@ export function LoginPage() {
                     </Button>
                   </div>
                 ) : null}
+                {sessionExpiredNotice && !recoveryNotice ? (
+                  <div data-testid="session-expired-notice">
+                    <InlineAlert tone="warning">{t("login.sessionExpired")}</InlineAlert>
+                  </div>
+                ) : null}
                 {recoveryNotice ? (
                   <div data-testid="recovery-enrollment-notice">
                     <InlineAlert tone={recoveryNotice.tone}>{recoveryNotice.message}</InlineAlert>
                   </div>
                 ) : null}
-                <form className="space-y-4" onSubmit={handleSubmit}>
+                <form className="space-y-4" onSubmit={handleSubmit} noValidate>
                 <div className="space-y-2">
                   <label className="text-sm font-medium" htmlFor="username">
                     {t("login.username")}
@@ -709,13 +762,18 @@ export function LoginPage() {
                   <Input
                     id="username"
                     value={username}
-                    onChange={(event) => setUsername(event.target.value)}
+                    onChange={(event) => {
+                      setUsername(event.target.value);
+                      clearMissing("username");
+                    }}
                     autoComplete="username"
                     placeholder={t("login.usernamePlaceholder")}
-                    aria-invalid={Boolean(error)}
+                    aria-invalid={Boolean(error) || usernameMissing}
                     aria-errormessage={error ? errorId : undefined}
+                    aria-describedby={usernameMissing ? fieldErrorId("username") : undefined}
                     required
                   />
+                  {usernameMissing ? <FieldError field="username" message={t("login.usernameRequired")} /> : null}
                 </div>
 
                 <div className="space-y-2">
@@ -726,13 +784,18 @@ export function LoginPage() {
                     id="password"
                     type="password"
                     value={password}
-                    onChange={(event) => setPassword(event.target.value)}
+                    onChange={(event) => {
+                      setPassword(event.target.value);
+                      clearMissing("password");
+                    }}
                     autoComplete="current-password"
                     placeholder={t("login.passwordPlaceholder")}
-                    aria-invalid={Boolean(error)}
+                    aria-invalid={Boolean(error) || passwordMissing}
                     aria-errormessage={error ? errorId : undefined}
+                    aria-describedby={passwordMissing ? fieldErrorId("password") : undefined}
                     required
                   />
+                  {passwordMissing ? <FieldError field="password" message={t("login.passwordRequired")} /> : null}
                 </div>
 
                 {captchaQuestion ? (
@@ -740,17 +803,23 @@ export function LoginPage() {
                     <label className="text-sm font-medium" htmlFor="captcha-answer">
                       {t("login.captcha")}
                     </label>
-                    <p className="text-sm text-muted-foreground">{captchaQuestion}</p>
+                    <p id="captcha-question" className="text-sm text-muted-foreground">{captchaQuestion}</p>
                     <Input
                       id="captcha-answer"
                       type="text"
                       inputMode="numeric"
                       value={captchaAnswer}
-                      onChange={(event) => setCaptchaAnswer(event.target.value)}
+                      onChange={(event) => {
+                        setCaptchaAnswer(event.target.value);
+                        clearMissing("captcha");
+                      }}
                       placeholder={t("login.captchaPlaceholder")}
                       autoComplete="off"
+                      aria-invalid={captchaMissing}
+                      aria-describedby={captchaMissing ? `${fieldErrorId("captcha")} captcha-question` : "captcha-question"}
                       required
                     />
+                    {captchaMissing ? <FieldError field="captcha" message={t("login.captchaRequired")} /> : null}
                   </div>
                 ) : null}
 
@@ -759,17 +828,29 @@ export function LoginPage() {
                     <label className="text-sm font-medium" htmlFor="second-captcha-answer">
                       {t("login.secondCaptcha")}
                     </label>
-                    <p className="text-sm text-muted-foreground">{secondCaptchaQuestion}</p>
+                    <p id="second-captcha-question" className="text-sm text-muted-foreground">{secondCaptchaQuestion}</p>
                     <Input
                       id="second-captcha-answer"
                       type="text"
                       inputMode="numeric"
                       value={secondCaptchaAnswer}
-                      onChange={(event) => setSecondCaptchaAnswer(event.target.value)}
+                      onChange={(event) => {
+                        setSecondCaptchaAnswer(event.target.value);
+                        clearMissing("secondCaptcha");
+                      }}
                       placeholder={t("login.captchaPlaceholder")}
                       autoComplete="off"
+                      aria-invalid={secondCaptchaMissing}
+                      aria-describedby={
+                        secondCaptchaMissing
+                          ? `${fieldErrorId("secondCaptcha")} second-captcha-question`
+                          : "second-captcha-question"
+                      }
                       required
                     />
+                    {secondCaptchaMissing ? (
+                      <FieldError field="secondCaptcha" message={t("login.secondCaptchaRequired")} />
+                    ) : null}
                   </div>
                 ) : null}
 
@@ -777,13 +858,13 @@ export function LoginPage() {
                   <p
                     id={errorId}
                     role="alert"
-                    className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+                    className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-[hsl(var(--destructive-text))]"
                   >
                     {error}
                   </p>
                 ) : null}
 
-                <Button className="w-full" type="submit" loading={submitting}>
+                <Button className="min-h-11 w-full md:min-h-9" type="submit" loading={submitting}>
                   {t("login.loginButton")}
                 </Button>
                 </form>
@@ -792,6 +873,6 @@ export function LoginPage() {
           </CardContent>
         </Card>
       </div>
-    </div>
+    </main>
   );
 }

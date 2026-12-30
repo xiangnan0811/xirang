@@ -410,7 +410,7 @@ export function IntegrationEditorDialog({
       <div className="grid gap-3 md:grid-cols-2">
         <div>
           <label htmlFor="int-edit-threshold" className="mb-1 block text-sm font-medium">{t('integration.alertThreshold')}</label>
-          <Input id="int-edit-threshold" type="number"
+          <Input id="int-edit-threshold" aria-describedby="int-edit-threshold-dynamic int-edit-threshold-hint" type="number"
             min={1}
             max={10}
             value={draft.failThreshold}
@@ -421,6 +421,14 @@ export function IntegrationEditorDialog({
               }))
             }
           />
+          <p id="int-edit-threshold-dynamic" className="mt-1 text-xs font-medium text-foreground">
+            {draft.failThreshold <= 1
+              ? t("integration.alertThresholdDynamicSingle")
+              : t("integration.alertThresholdDynamicMultiple", { count: draft.failThreshold })}
+          </p>
+          <p id="int-edit-threshold-hint" className="mt-1 text-xs text-muted-foreground">
+            {t("integration.alertThresholdHint")}
+          </p>
         </div>
         <div>
           <label htmlFor="int-edit-cooldown" className="mb-1 block text-sm font-medium">{t('integration.cooldownTime')}</label>

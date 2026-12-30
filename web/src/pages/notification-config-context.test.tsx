@@ -15,7 +15,7 @@ import {
   rememberAuthIdentity,
 } from "@/lib/api/core";
 import { createNotificationConfigReturn } from "@/lib/notification-config-context";
-import type { AlertRecord } from "@/types/domain";
+import type { AlertDeliveryRecord, AlertRecord } from "@/types/domain";
 import { NotificationsPage } from "./notifications-page";
 import { SettingsPage } from "./settings-page";
 
@@ -653,14 +653,14 @@ describe("notification config context routing", () => {
       act(() => {
         barrier = beginAuthTransitionBarrier();
       });
-      expect(screen.queryByRole("heading", { name: "告警中心" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "告警列表" })).not.toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: TARGET_HEADING })).not.toBeInTheDocument();
       await act(async () => pending.resolve(targetAlert));
 
       act(() => {
         releaseAuthTransitionBarrier(barrier);
       });
-      expect(await screen.findByRole("heading", { name: "告警中心" })).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { name: "告警列表" })).toBeInTheDocument();
       await waitFor(() => expect(location(router).search).toBe(""));
       expect((await screen.findAllByText("普通列表告警")).length).toBeGreaterThan(0);
       expect(screen.queryByText("目标告警正文")).not.toBeInTheDocument();
@@ -671,9 +671,9 @@ describe("notification config context routing", () => {
     it("does not mount the alert center while Context and the core identity disagree", async () => {
       rememberAuthIdentity("token-b", "admin");
       renderRoutes(["/app/notifications?alert=42"]);
-      expect(await screen.findByRole("heading", { name: "通知与告警" })).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { name: "告警中心" })).toBeInTheDocument();
       await wait(20);
-      expect(screen.queryByRole("heading", { name: "告警中心" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "告警列表" })).not.toBeInTheDocument();
       expect(api.getAlert).not.toHaveBeenCalled();
       expect(api.getAlertsPaginated).not.toHaveBeenCalled();
     });
@@ -682,7 +682,7 @@ describe("notification config context routing", () => {
   describe("config links and manual return", () => {
     const tabs = [
       ["channels", "通知渠道"],
-      ["silences", "静音规则"],
+      ["silences", "静默规则"],
       ["escalation", "升级策略"],
     ] as const;
 
@@ -774,9 +774,9 @@ describe("notification config context routing", () => {
       const row = text.closest("tr") ?? text.closest("div.rounded-lg");
       if (!(row instanceof HTMLElement)) throw new Error("missing platform row");
       await user.click(within(row).getByRole("button", { name: "更多操作" }));
-      await user.click(await screen.findByRole("menuitem", { name: "静音此类告警" }));
+      await user.click(await screen.findByRole("menuitem", { name: "静默此类告警" }));
       const dialog = await screen.findByRole("dialog");
-      const link = within(dialog).getByRole("link", { name: "查看静音规则" });
+      const link = within(dialog).getByRole("link", { name: "查看静默规则" });
       expect(link).toHaveAttribute("href", "/app/settings?tab=silences");
 
       await user.click(link);
@@ -788,7 +788,7 @@ describe("notification config context routing", () => {
       expect(api.createSilence).not.toHaveBeenCalled();
     });
 
-    it("switches settings tabs by replacement while keeping query, hash, unrelated state and the same payload", async () => {
+    it("switches settings tabs by replacement, keeping history state and the same payload but only the tab in the address", async () => {
       const user = userEvent.setup();
       const payload = createNotificationConfigReturn("42");
       const state = { notificationConfigReturn: payload, securityReturnTo: "/app/settings?tab=account", keep: "yes" };
@@ -799,8 +799,8 @@ describe("notification config context routing", () => {
       expect(screen.getByRole("region", { name: "来自告警 #42" })).toBeInTheDocument();
 
       await user.click(settingsTab("silences"));
-      expect(location(router).search).toBe("?tab=silences&x=1");
-      expect(location(router).hash).toBe("#panel");
+      expect(location(router).search).toBe("?tab=silences");
+      expect(location(router).hash).toBe("");
       expect(location(router).state).toEqual(state);
       expect(returnPayload(router)).toEqual(payload);
       expect(router.state.historyAction).toBe("REPLACE");
@@ -808,7 +808,7 @@ describe("notification config context routing", () => {
 
       settingsTab("silences").focus();
       await user.keyboard("{ArrowRight}");
-      expect(location(router).search).toBe("?tab=escalation&x=1");
+      expect(location(router).search).toBe("?tab=escalation");
       expect(settingsTab("escalation")).toHaveFocus();
       expect(location(router).state).toEqual(state);
 
@@ -981,7 +981,7 @@ describe("notification config context routing", () => {
         const { router, seen } = renderShell(["/app/notifications"]);
         expect((await screen.findAllByText("普通列表告警")).length).toBeGreaterThan(0);
 
-        await user.click(within(screen.getByRole("navigation", { name: "告警配置" })).getByRole("link", { name: "静音规则" }));
+        await user.click(within(screen.getByRole("navigation", { name: "告警配置" })).getByRole("link", { name: "静默规则" }));
         const source = await screen.findByRole("region", { name: "来自通知列表" }, { timeout: 2000 });
         await wait(400);
         expect(seen.notifications).toContain("/app/settings");
@@ -1060,6 +1060,258 @@ describe("notification config context routing", () => {
         expect(api.getAlert.mock.calls.length).toBeGreaterThan(initialReads);
         for (const call of api.getAlert.mock.calls) expect(call.slice(0, 2)).toEqual(["token-a", "42"]);
       });
+    });
+  });
+
+  describe("delivery resend ownership across navigation", () => {
+    const targetDelivery = (id: string, attemptCount?: number) => ({
+      id,
+      alertId: "alert-42",
+      integrationId: "int-1",
+      status: "failed" as const,
+      attemptCount,
+      createdAt: "2026-10-10 01:05:00",
+    });
+
+    async function deliveryRegion(errorCode = "E_TARGET") {
+      return (await screen.findAllByRole("region", { name: `告警 ${errorCode} 的投递记录` }))[0];
+    }
+
+    function receipt400() {
+      const error = new ApiError(400, "receipt commit failed");
+      error.httpStatus = 400;
+      return error;
+    }
+
+    it.each([
+      ["generic 400 receipt error", receipt400],
+      ["connection disconnect", () => new Error("connection lost")],
+    ])("preserves an uncertain single resend (%s) across target → list → back and rereads the original alert without switching panels", async (_label, makeError) => {
+      const user = userEvent.setup();
+      const original = targetDelivery("delivery-1", 2);
+      const pending = createDeferred<void>();
+      api.getAlertDeliveries.mockResolvedValue([original]);
+      api.retryDelivery.mockReturnValueOnce(pending.promise);
+
+      const { router } = renderRoutes(["/app/notifications?alert=42"]);
+      const region1 = await deliveryRegion();
+      await user.click(await within(region1).findByRole("button", { name: "重发通知" }));
+      await waitFor(() => expect(api.retryDelivery).toHaveBeenCalledWith("token-a", "delivery-1"));
+      expect(api.getAlertDeliveries).toHaveBeenCalledTimes(1);
+
+      await user.click(within(targetSection()).getByRole("button", { name: "返回通知列表" }));
+      await waitFor(() => expect(location(router).search).toBe(""));
+      expect((await screen.findAllByText("普通列表告警")).length).toBeGreaterThan(0);
+
+      await act(async () => pending.reject(makeError()));
+      await waitFor(() => expect(api.getAlertDeliveries).toHaveBeenCalledTimes(2));
+      expect(api.getAlertDeliveries).toHaveBeenLastCalledWith("token-a", "alert-42");
+      expect(toastMock.error).not.toHaveBeenCalled();
+      expect(toastMock.success).not.toHaveBeenCalled();
+      expect(screen.queryByRole("heading", { name: TARGET_HEADING })).not.toBeInTheDocument();
+      expect(screen.queryAllByRole("region", { name: "告警 E_TARGET 的投递记录" })).toHaveLength(0);
+
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      const region3 = await deliveryRegion();
+      expect(within(region3).getByText(/重发结果未确认/)).toBeInTheDocument();
+      expect(within(region3).getByRole("button", { name: "重发通知" })).toBeDisabled();
+      expect(within(region3).queryByRole("button", { name: "重发全部失败投递" })).not.toBeInTheDocument();
+      const recheck = within(region3).getByRole("button", { name: "复查投递记录" });
+      await waitFor(() => expect(recheck).toBeEnabled());
+      expect(api.retryDelivery).toHaveBeenCalledTimes(1);
+
+      api.getAlertDeliveries.mockResolvedValueOnce([{ ...original, status: "failed", attemptCount: 3 }]);
+      await user.click(recheck);
+      await waitFor(() => expect(within(region3).queryByText(/重发结果未确认/)).not.toBeInTheDocument());
+      expect(within(region3).getByRole("button", { name: "重发通知" })).toBeEnabled();
+      expect(api.retryDelivery).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the shared in-flight lock across target → list → back and blocks another alert until settlement", async () => {
+      const user = userEvent.setup();
+      const pending = createDeferred<void>();
+      api.getAlertDeliveries.mockImplementation(async (_token: string, alertId: string) => {
+        if (alertId === "alert-42") return [targetDelivery("delivery-42", 1)];
+        return [{
+          id: "delivery-7",
+          alertId: "alert-7",
+          integrationId: "int-1",
+          status: "failed",
+          attemptCount: 1,
+          createdAt: "2026-10-10 01:05:00",
+        }];
+      });
+      api.retryDelivery.mockReturnValueOnce(pending.promise);
+
+      const { router } = renderRoutes(["/app/notifications?alert=42"]);
+      const region1 = await deliveryRegion();
+      await user.click(await within(region1).findByRole("button", { name: "重发通知" }));
+      await waitFor(() => expect(api.retryDelivery).toHaveBeenCalledWith("token-a", "delivery-42"));
+
+      await user.click(within(targetSection()).getByRole("button", { name: "返回通知列表" }));
+      await waitFor(() => expect(location(router).search).toBe(""));
+      const listRow = targetRow("普通列表告警");
+      await user.click(within(listRow).getByRole("button", { name: "更多操作" }));
+      await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+      const listRegion = await deliveryRegion("E_LIST");
+      expect(await within(listRegion).findByRole("button", { name: "重发通知" })).toBeDisabled();
+      expect(within(listRegion).getByRole("button", { name: "重发全部失败投递" })).toBeDisabled();
+      expect(api.retryDelivery).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      const region3 = await deliveryRegion();
+      expect(await within(region3).findByRole("button", { name: "重发通知" })).toBeDisabled();
+
+      await act(async () => pending.reject(receipt400()));
+      await waitFor(() => expect(within(region3).getByText(/重发结果未确认/)).toBeInTheDocument());
+      await waitFor(() => expect(within(region3).getByRole("button", { name: "复查投递记录" })).toBeEnabled());
+      expect(within(region3).getByRole("button", { name: "重发通知" })).toBeDisabled();
+      expect(toastMock.error).not.toHaveBeenCalled();
+      expect(api.retryDelivery).toHaveBeenCalledTimes(1);
+    });
+
+    it("stops unsent batch items on navigation without marking them unknown and keeps the in-flight item unknown", async () => {
+      const user = userEvent.setup();
+      const deliveryA = targetDelivery("delivery-a", 2);
+      const deliveryB = targetDelivery("delivery-b", 1);
+      const first = createDeferred<void>();
+      api.getAlertDeliveries.mockResolvedValue([deliveryA, deliveryB]);
+      api.retryDelivery.mockImplementation((_token: string, id: string) => {
+        if (id === "delivery-a") return first.promise;
+        return Promise.resolve(undefined);
+      });
+
+      const { router } = renderRoutes(["/app/notifications?alert=42"]);
+      const region1 = await deliveryRegion();
+      await user.click(await within(region1).findByRole("button", { name: "重发全部失败投递" }));
+      await waitFor(() => expect(api.retryDelivery).toHaveBeenCalledWith("token-a", "delivery-a"));
+
+      await user.click(within(targetSection()).getByRole("button", { name: "返回通知列表" }));
+      await waitFor(() => expect(location(router).search).toBe(""));
+      await act(async () => first.reject(receipt400()));
+      await waitFor(() => expect(api.getAlertDeliveries).toHaveBeenCalledTimes(2));
+      expect(api.getAlertDeliveries).toHaveBeenLastCalledWith("token-a", "alert-42");
+      expect(api.retryDelivery).toHaveBeenCalledTimes(1);
+      expect(api.retryDelivery).not.toHaveBeenCalledWith("token-a", "delivery-b");
+      expect(toastMock.error).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      const region3 = await deliveryRegion();
+      expect(within(region3).getByText(/重发结果未确认/)).toBeInTheDocument();
+      const buttons = await within(region3).findAllByRole("button", { name: "重发通知" });
+      expect(buttons).toHaveLength(2);
+      expect(buttons[0]).toBeDisabled();
+      expect(buttons[1]).toBeEnabled();
+
+      await user.click(within(region3).getByRole("button", { name: "重发全部失败投递" }));
+      await waitFor(() => expect(api.retryDelivery).toHaveBeenCalledTimes(2));
+      expect(api.retryDelivery).toHaveBeenLastCalledWith("token-a", "delivery-b");
+      await waitFor(() => expect(api.getAlertDeliveries).toHaveBeenCalledTimes(4));
+    });
+
+    it("ignores a stale delivery read from an earlier target visit after returning", async () => {
+      const user = userEvent.setup();
+      const original = targetDelivery("delivery-1", 2);
+      const staleRead = createDeferred<AlertDeliveryRecord[]>();
+      api.getAlertDeliveries
+        .mockResolvedValueOnce([original])
+        .mockReturnValueOnce(staleRead.promise)
+        .mockResolvedValueOnce([original]);
+      api.retryDelivery.mockRejectedValueOnce(receipt400());
+
+      const { router } = renderRoutes(["/app/notifications?alert=42"]);
+      const region1 = await deliveryRegion();
+      await user.click(await within(region1).findByRole("button", { name: "重发通知" }));
+      await waitFor(() => expect(api.getAlertDeliveries).toHaveBeenCalledTimes(2));
+
+      await user.click(within(targetSection()).getByRole("button", { name: "返回通知列表" }));
+      await waitFor(() => expect(location(router).search).toBe(""));
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      const region3 = await deliveryRegion();
+      await waitFor(() => expect(api.getAlertDeliveries).toHaveBeenCalledTimes(3));
+      expect(within(region3).getByText(/重发结果未确认/)).toBeInTheDocument();
+
+      await act(async () => {
+        staleRead.resolve([{ ...original, status: "sent", attemptCount: 3 }]);
+      });
+      await wait(20);
+      expect(within(region3).getByText(/重发结果未确认/)).toBeInTheDocument();
+      expect(within(region3).getByRole("button", { name: "重发通知" })).toBeDisabled();
+    });
+
+    const abaCases: Array<[string, () => void, () => void]> = [
+      ["role admin → operator → admin", () => {
+        act(() => {
+          rememberAuthIdentity("token-a", "operator");
+          authStore.set({ role: "operator" });
+        });
+      }, () => {
+        act(() => {
+          rememberAuthIdentity("token-a", "admin");
+          authStore.set({ role: "admin" });
+        });
+      }],
+      ["identity token-a → token-b → token-a", () => signIn("token-b", "admin"), () => signIn("token-a", "admin")],
+    ];
+
+    it.each(abaCases)("discards a late unknown outcome after %s without unlocking or contaminating the restored session", async (_label, leave, restore) => {
+      const user = userEvent.setup();
+      const pending = createDeferred<void>();
+      api.getAlertDeliveries.mockResolvedValue([targetDelivery("delivery-1", 2)]);
+      api.retryDelivery.mockReturnValueOnce(pending.promise);
+
+      renderRoutes(["/app/notifications?alert=42"]);
+      const region1 = await deliveryRegion();
+      await user.click(await within(region1).findByRole("button", { name: "重发通知" }));
+      await waitFor(() => expect(api.retryDelivery).toHaveBeenCalledTimes(1));
+
+      leave();
+      await wait(20);
+      restore();
+      const restoredReads = api.getAlertDeliveries.mock.calls.length;
+      expect((await screen.findAllByText("普通列表告警")).length).toBeGreaterThan(0);
+
+      await act(async () => pending.reject(receipt400()));
+      await wait(20);
+      expect(toastMock.error).not.toHaveBeenCalled();
+      expect(toastMock.success).not.toHaveBeenCalled();
+      expect(api.getAlertDeliveries).toHaveBeenCalledTimes(restoredReads);
+      expect(api.retryDelivery).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/重发结果未确认/)).not.toBeInTheDocument();
+    });
+
+    it("keeps viewer read-only across target → list → back with no resend actions", async () => {
+      const user = userEvent.setup();
+      act(() => {
+        rememberAuthIdentity("token-a", "viewer");
+        authStore.set({ role: "viewer" });
+      });
+      api.getAlertDeliveries.mockResolvedValue([targetDelivery("delivery-1", 1)]);
+
+      const { router } = renderRoutes(["/app/notifications?alert=42"]);
+      const region1 = await deliveryRegion();
+      expect(await within(region1).findByText("当前为只读权限，可在此查看投递失败原因。")).toBeInTheDocument();
+      expect(within(region1).queryByRole("button", { name: "重发通知" })).not.toBeInTheDocument();
+      expect(within(region1).queryByRole("button", { name: "重发全部失败投递" })).not.toBeInTheDocument();
+
+      await user.click(within(targetSection()).getByRole("button", { name: "返回通知列表" }));
+      await waitFor(() => expect(location(router).search).toBe(""));
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      const region3 = await deliveryRegion();
+      expect(await within(region3).findByText("当前为只读权限，可在此查看投递失败原因。")).toBeInTheDocument();
+      expect(within(region3).queryByRole("button", { name: "重发通知" })).not.toBeInTheDocument();
+      expect(within(region3).queryByRole("button", { name: "重发全部失败投递" })).not.toBeInTheDocument();
+      expect(api.retryDelivery).not.toHaveBeenCalled();
     });
   });
 });

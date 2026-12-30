@@ -1,0 +1,71 @@
+/*
+ * Route-local styles for the lazy /app/tasks page, kept out of the startup
+ * stylesheet in the utilities layer to match Tailwind cascade order.
+ */
+@layer utilities {
+  .dark .tasks-page input[type="checkbox"] {
+    color-scheme: dark;
+  }
+
+  .tasks-stat-card[aria-pressed="true"] {
+    border-color: hsl(var(--primary) / 0.6);
+    background-color: hsl(var(--accent) / 0.35);
+  }
+
+  .tasks-table-region {
+    scroll-padding-right: 17rem;
+  }
+
+  /* Keep every cell and the sticky right actions cell opaque by layering translucent tints over --card. */
+  .tasks-table-row {
+    --row-tint: transparent;
+  }
+
+  .tasks-table-row[data-muted="true"] {
+    --row-tint: hsl(var(--muted) / 0.2);
+  }
+
+  .tasks-table-row:hover {
+    --row-tint: hsl(var(--muted) / 0.4);
+  }
+
+  .tasks-table-row[data-selected="true"] {
+    --row-tint: hsl(var(--primary) / 0.05);
+  }
+
+  .tasks-table-row[data-failed="true"] {
+    --row-tint: hsl(var(--destructive) / 0.05);
+  }
+
+  .tasks-table-row[data-failed="true"]:hover {
+    --row-tint: hsl(var(--destructive) / 0.1);
+  }
+
+  .tasks-table-row > td,
+  .tasks-table-row > .tasks-table-sticky-cell {
+    background-color: hsl(var(--card));
+    background-image: linear-gradient(var(--row-tint), var(--row-tint));
+  }
+
+  @media (max-width: 639px) {
+    .tasks-stat-grid {
+      gap: 0.5rem;
+    }
+
+    .tasks-stat-grid > :last-child {
+      grid-column: span 2 / span 2;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .tasks-stat-grid > :last-child > span:first-child {
+      gap: 0.5rem;
+    }
+
+    .tasks-stat-grid > :last-child > span:nth-child(2) {
+      margin-top: 0;
+    }
+  }
+}

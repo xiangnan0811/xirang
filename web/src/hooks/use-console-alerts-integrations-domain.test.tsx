@@ -386,4 +386,30 @@ describe("useAlertsIntegrationsDomain ownership", () => {
     expect(view.names()).toEqual(["A hook"]);
     expect(view.result.current.warning).toContain("delete failed");
   });
+
+  it("does not report a channel read as successful when a write interrupted it", async () => {
+    const view = renderDomain();
+    await view.load([channel("int-1", "A hook")]);
+    const slow = deferred<IntegrationChannel[]>();
+    mocks.api.getIntegrations.mockReturnValueOnce(slow.promise);
+    let outcome = "pending";
+    let read!: Promise<void>;
+    act(() => {
+      read = view.result.current.refreshIntegrations().then(() => { outcome = "success"; }, () => { outcome = "failed"; });
+    });
+    mocks.api.patchIntegration.mockResolvedValueOnce(channel("int-1", "A renamed"));
+    await act(async () => { await view.result.current.patchIntegration("int-1", { name: "A renamed" }); });
+    await act(async () => { slow.resolve([channel("int-1", "A hook")]); await read; });
+    expect(outcome).toBe("failed");
+    // The saved name survives; the older snapshot never replaces it.
+    expect(view.names()).toEqual(["A renamed"]);
+  });
+
+  it("clears channels and rejects when the current read fails", async () => {
+    const view = renderDomain();
+    await view.load([channel("int-1", "A hook")]);
+    mocks.api.getIntegrations.mockRejectedValueOnce(new Error("503"));
+    await act(async () => { await expect(view.result.current.refreshIntegrations()).rejects.toThrow("503"); });
+    expect(view.names()).toEqual([]);
+  });
 });

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Copy, Plus, ShieldCheck, Trash2, Wrench } from "lucide-react";
 import { useSharedContext } from "@/context/shared-context.hooks";
 import { useNodesContext } from "@/context/nodes-context.hooks";
@@ -19,7 +19,6 @@ import { Button } from "@/components/ui/button";
 import {
   DataSurface,
   DataSurfaceContent,
-  DataSurfaceHeader,
   DataSurfaceToolbar,
 } from "@/components/ui/data-surface";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -35,6 +34,7 @@ import { useClientPagination } from "@/hooks/use-client-pagination";
 import { usePageFilters } from "@/hooks/use-page-filters";
 import { apiClient } from "@/lib/api/client";
 import { policySaveConflict } from "@/lib/api/policies-api";
+import { cronToNatural, describeCron } from "@/lib/cron-utils";
 import { policyRelatedTasksHref } from "@/lib/policy-related-tasks";
 import { getErrorMessage } from "@/lib/utils";
 import type { NewPolicyInput, PolicyRecord } from "@/types/domain";
@@ -58,12 +58,45 @@ function parseUniquePolicyId(values: string[]): number | null | "invalid" {
   return id;
 }
 
+/** One-time request from another page to open the create dialog. */
+const OPEN_CREATE_POLICY_STATE_KEY = "openCreatePolicy";
+const CREATE_POLICY_SCOPE_STATE_KEY = "createPolicyScope";
+
+function hasOpenCreatePolicyIntent(state: unknown): boolean {
+  return typeof state === "object" && state !== null
+    && Object.hasOwn(state, OPEN_CREATE_POLICY_STATE_KEY)
+    && (state as Record<string, unknown>)[OPEN_CREATE_POLICY_STATE_KEY] === true;
+}
+
+function requestedCreatePolicyScope(state: unknown): "database_only" | undefined {
+  if (!hasOpenCreatePolicyIntent(state)) return undefined;
+  return (state as Record<string, unknown>)[CREATE_POLICY_SCOPE_STATE_KEY] === "database_only"
+    ? "database_only"
+    : undefined;
+}
+
+function withoutOpenCreatePolicyIntent(state: unknown): Record<string, unknown> | null {
+  if (typeof state !== "object" || state === null) return null;
+  const rest = Object.fromEntries(
+    Object.entries(state).filter(([key]) => key !== OPEN_CREATE_POLICY_STATE_KEY && key !== CREATE_POLICY_SCOPE_STATE_KEY),
+  );
+  return Object.keys(rest).length > 0 ? rest : null;
+}
+
 type PolicyConfirm = (options: {
   title: string;
   description: string;
   confirmText?: string;
   cancelText?: string;
+  tone?: "destructive";
 }) => Promise<boolean>;
+
+function policyCronDescription(policy: Pick<PolicyRecord, "cron" | "naturalLanguage">): string | null {
+  const cron = policy.cron.trim();
+  const raw = policy.naturalLanguage?.trim() ?? "";
+  if (raw && (!cron || !raw.includes(cron))) return raw;
+  return cron && describeCron(cron) !== null ? cronToNatural(cron) : null;
+}
 
 function PolicyConfirmHost({
   confirmRef,
@@ -154,6 +187,9 @@ export function PoliciesPage() {
   }, globalSearch, setGlobalSearch);
 
   const [editorOpen, setEditorOpen] = useState(false);
+  const [initialBackupScope, setInitialBackupScope] = useState<"database_only" | undefined>(undefined);
+  // A saved database-only policy cannot back up until its tasks' directories are prepared.
+  const [needsPreparation, setNeedsPreparation] = useState<{ id: number; name: string } | null>(null);
   const [unconfirmed, setUnconfirmed] = useState<{ id?: number; name: string; status: "idle" | "loading" | "error" | "ready"; matches: PolicyRecord[] } | null>(null);
   const unconfirmedRef = useRef(false);
   const recoveryReadRef = useRef<AbortController | null>(null);
@@ -175,8 +211,10 @@ export function PoliciesPage() {
     mountedRef.current = true;
     if (identityChanged || authTransitioning) {
       setEditorOpen(false);
+      setInitialBackupScope(undefined);
       setEditingPolicy(null);
       setUnconfirmed(null);
+      setNeedsPreparation(null);
       unconfirmedRef.current = false;
       setSelectedPolicyIds((current) => (current.length === 0 ? current : []));
     }
@@ -292,14 +330,36 @@ export function PoliciesPage() {
   const openCreateDialog = (event?: { currentTarget: EventTarget | null }) => {
     if (authIdentityRef.current.role !== "admin") return;
     editorOpenerRef.current = dialogOpenerFromTarget(event?.currentTarget);
+    setInitialBackupScope(undefined);
     setEditingPolicy(null);
     setUnconfirmed(null);
     setEditorOpen(true);
   };
 
+  const openCreateIntent = hasOpenCreatePolicyIntent(location.state);
+  const intentHandledRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!openCreateIntent || authTransitioning || intentHandledRef.current === location.key) return;
+    intentHandledRef.current = location.key;
+    const requestedScope = requestedCreatePolicyScope(location.state);
+    navigate(`${location.pathname}${location.search}${location.hash}`, {
+      replace: true,
+      state: withoutOpenCreatePolicyIntent(location.state),
+    });
+    // The request opens an empty form and never carries a draft; other roles only have it cleared.
+    if (role !== "admin") return;
+    editorOpenerRef.current = null;
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setInitialBackupScope(requestedScope);
+    setEditingPolicy(null);
+    setUnconfirmed(null);
+    setEditorOpen(true);
+  }, [authTransitioning, location, navigate, openCreateIntent, role]);
+
   const openEditDialog = (policy: PolicyRecord, opener?: EventTarget | null) => {
     if (authIdentityRef.current.role !== "admin") return;
     editorOpenerRef.current = dialogOpenerFromTarget(opener);
+    setInitialBackupScope(undefined);
     setEditingPolicy(policy);
     setUnconfirmed(null);
     setEditorOpen(true);
@@ -356,15 +416,19 @@ export function PoliciesPage() {
     };
 
     try {
-      if (draft.id) {
-        await updatePolicy(draft.id, input);
+      let policyId = draft.id;
+      if (policyId) {
+        await updatePolicy(policyId, input);
       } else {
-        await createPolicy(input);
+        policyId = await createPolicy(input);
       }
       if (controller.signal.aborted || !isCurrentSession(generation) || authGeneration !== getAuthSessionGeneration() || isAuthTransitionActive()) return;
       toast.success(draft.id
         ? t('policies.updateSuccess', { name: draft.name })
         : t('policies.createSuccess', { name: draft.name }));
+      const newNode = input.nodeIds.some((id) => !editingPolicy?.nodeIds?.includes(id));
+      setNeedsPreparation(input.backupScope === "database_only" && newNode && !editingPolicy?.isTemplate
+        ? { id: policyId, name: input.name } : null);
       setEditorOpen(false);
       setEditingPolicy(null);
     } catch (error) {
@@ -452,6 +516,8 @@ export function PoliciesPage() {
       const ok = await confirmRef.current({
         title: t('policies.confirmDelete'),
         description: t('policies.confirmDeleteDesc', { name: policy.name }),
+        confirmText: t('common.delete'),
+        tone: "destructive",
       });
       if (!ok || controller.signal.aborted || !isCurrentSession(generation)) {
         return;
@@ -509,23 +575,26 @@ export function PoliciesPage() {
   };
 
   const tableColumnCount = canManagePolicies ? 9 : 7;
+  const inventoryEmpty = inventoryTrustworthy && !policiesLoading && policies.length === 0;
+  const activeDisplay = inventoryTrustworthy ? activeCount : "—";
+  const disabledDisplay = inventoryTrustworthy ? disabledCount : "—";
+  const filteredDisplay = inventoryTrustworthy ? filteredPolicies.length : "—";
 
   return (
     <div className="animate-fade-in space-y-5">
       <AccessReturn />
       <PageHero
         title={t("policies.pageTitle")}
-        subtitle={t("policies.pageDesc")}
         meta={
           <>
-            <Badge tone={activeCount > 0 ? "success" : "neutral"}>
-              {t("policies.enabledCount", { count: activeCount })}
+            <Badge tone={inventoryTrustworthy && activeCount > 0 ? "success" : "neutral"}>
+              {t("policies.enabledCount", { count: activeDisplay })}
             </Badge>
-            <Badge tone={disabledCount > 0 ? "warning" : "neutral"}>
-              {t("policies.disabledCount", { count: disabledCount })}
+            <Badge tone={inventoryTrustworthy && disabledCount > 0 ? "warning" : "neutral"}>
+              {t("policies.disabledCount", { count: disabledDisplay })}
             </Badge>
             <Badge tone="neutral">
-              {t("policies.filteredCount", { count: filteredPolicies.length })}
+              {t("policies.filteredCount", { count: filteredDisplay })}
             </Badge>
           </>
         }
@@ -537,28 +606,34 @@ export function PoliciesPage() {
         ) : null}
       />
 
+      {needsPreparation ? (
+        <InlineAlert tone="warning" title={t("policies.prepare.title", { name: needsPreparation.name })}>
+          <p>{t("policies.prepare.description")}</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button size="sm" asChild>
+              <Link to={policyRelatedTasksHref(needsPreparation.id)}>{t("policies.prepare.action")}</Link>
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => setNeedsPreparation(null)}>
+              {t("policies.prepare.later")}
+            </Button>
+          </div>
+        </InlineAlert>
+      ) : null}
+
       <DataSurface>
-        <DataSurfaceHeader
-          title={t("policies.surfaceTitle")}
-          description={t("policies.surfaceDesc", { total: policies.length })}
-        />
         <DataSurfaceToolbar className="space-y-4">
-          {canManagePolicies ? (
+          {canManagePolicies && selectedIds.length > 0 ? (
             <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-2">
-                {selectedIds.length > 0 && (
-                  <>
-                    <Button size="sm" variant="outline" onClick={() => void handleBatchToggle(true)}>
-                      {t('policies.batchEnableCount', { count: selectedIds.length })}
-                    </Button>
-                    <Button size="sm" variant="outline" onClick={() => void handleBatchToggle(false)}>
-                      {t('policies.batchDisableCount', { count: selectedIds.length })}
-                    </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setSelectedPolicyIds([])}>
-                      {t('policies.clearSelection')}
-                    </Button>
-                  </>
-                )}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="outline" onClick={() => void handleBatchToggle(true)}>
+                  {t('policies.batchEnableCount', { count: selectedIds.length })}
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => void handleBatchToggle(false)}>
+                  {t('policies.batchDisableCount', { count: selectedIds.length })}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setSelectedPolicyIds([])}>
+                  {t('policies.clearSelection')}
+                </Button>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Badge tone="neutral">{t('policies.selectedCount', { count: selectedIds.length })}</Badge>
@@ -586,8 +661,6 @@ export function PoliciesPage() {
             <PoliciesFilters
               keyword={keyword}
               setKeyword={setKeyword}
-              activeCount={activeCount}
-              totalCount={policies.length}
               resetFilters={resetFilters}
             />
           )}
@@ -630,6 +703,7 @@ export function PoliciesPage() {
                 nodes={nodes}
                 canManagePolicies={canManagePolicies}
                 selected={selectedIds.includes(policy.id)}
+                headingLevel={showTargetHeading ? "h3" : "h2"}
                 onToggleSelect={togglePolicySelection}
                 onEdit={openEditDialog}
                 onDelete={onDelete}
@@ -640,21 +714,26 @@ export function PoliciesPage() {
 
             {!loading && !requestFailed && policyIdTarget === null && !filteredPolicies.length ? (
               <EmptyState
+                as="h2"
                 className="md:col-span-2 lg:col-span-3"
-                title={t('policies.noMatchTitle')}
-                description={t('policies.noMatchDesc')}
+                title={t(inventoryEmpty ? 'policies.inventoryEmptyTitle' : 'policies.noMatches')}
+                description={t(inventoryEmpty ? 'policies.inventoryEmptyDesc' : 'policies.noMatchDescAlt')}
                 action={(
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button size="sm" variant="outline" onClick={resetFilters}>
-                      {t('policies.clearFilter')}
-                    </Button>
-                    {canManagePolicies ? (
-                      <Button size="sm" onClick={openCreateDialog}>
-                        <Plus className="mr-1 size-4" aria-hidden="true" />
-                        {t('policies.addPolicy')}
-                      </Button>
-                    ) : null}
-                  </div>
+                  !inventoryEmpty || canManagePolicies ? (
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {!inventoryEmpty ? (
+                        <Button size="sm" variant="outline" onClick={resetFilters}>
+                          {t('policies.clearFilter')}
+                        </Button>
+                      ) : null}
+                      {canManagePolicies ? (
+                        <Button size="sm" onClick={openCreateDialog}>
+                          <Plus className="mr-1 size-4" aria-hidden="true" />
+                          {t('policies.addPolicy')}
+                        </Button>
+                      ) : null}
+                    </div>
+                  ) : undefined
                 )}
               />
             ) : null}
@@ -668,8 +747,15 @@ export function PoliciesPage() {
             />
           </div>
 
-          <div className="hidden overflow-x-auto rounded-md border border-border md:block">
-            <table className="min-w-[980px] text-left text-sm">
+          <div
+            role="region"
+            // Keyboard focus enables native horizontal scrolling.
+            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+            tabIndex={0}
+            aria-label={t("policies.tableRegionAriaLabel")}
+            className="hidden overflow-x-auto rounded-md border border-border md:block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <table className="w-full min-w-[980px] text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-secondary text-mini uppercase tracking-wide text-muted-foreground">
                   {canManagePolicies ? (
@@ -735,7 +821,10 @@ export function PoliciesPage() {
                       </td>
                       <td className="px-3 py-2.5">
                         <p className="font-mono text-xs">{policy.cron}</p>
-                        <p className="text-xs text-muted-foreground">{policy.naturalLanguage}</p>
+                        {(() => {
+                          const cronDesc = policyCronDescription(policy);
+                          return cronDesc ? <p className="text-xs text-muted-foreground">{cronDesc}</p> : null;
+                        })()}
                       </td>
                       <td className="px-3 py-2.5 text-muted-foreground">
                         <PolicySource policy={policy} pathText={policy.sourcePath} />
@@ -821,21 +910,26 @@ export function PoliciesPage() {
                   <tr>
                     <td colSpan={tableColumnCount} className="px-3 py-5">
                       <EmptyState
+                        as="h2"
                         className="py-8"
-                        title={t('policies.noMatchTitle')}
-                        description={t('policies.noMatchDescAlt')}
+                        title={t(inventoryEmpty ? 'policies.inventoryEmptyTitle' : 'policies.noMatches')}
+                        description={t(inventoryEmpty ? 'policies.inventoryEmptyDesc' : 'policies.noMatchDescAlt')}
                         action={(
-                          <div className="flex flex-wrap items-center justify-center gap-2">
-                            <Button size="sm" variant="outline" onClick={resetFilters}>
-                              {t('policies.clearFilter')}
-                            </Button>
-                            {canManagePolicies ? (
-                              <Button size="sm" onClick={openCreateDialog}>
-                                <Plus className="mr-1 size-4" aria-hidden="true" />
-                                {t('policies.addPolicy')}
-                              </Button>
-                            ) : null}
-                          </div>
+                          !inventoryEmpty || canManagePolicies ? (
+                            <div className="flex flex-wrap items-center justify-center gap-2">
+                              {!inventoryEmpty ? (
+                                <Button size="sm" variant="outline" onClick={resetFilters}>
+                                  {t('policies.clearFilter')}
+                                </Button>
+                              ) : null}
+                              {canManagePolicies ? (
+                                <Button size="sm" onClick={openCreateDialog}>
+                                  <Plus className="mr-1 size-4" aria-hidden="true" />
+                                  {t('policies.addPolicy')}
+                                </Button>
+                              ) : null}
+                            </div>
+                          ) : undefined
                         )}
                       />
                     </td>
@@ -865,12 +959,14 @@ export function PoliciesPage() {
               recoveryReadRef.current = null;
               unconfirmedRef.current = false;
               setUnconfirmed(null);
+              setInitialBackupScope(undefined);
               setEditingPolicy(null);
             }
             setEditorOpen(open);
           }}
           onCloseAutoFocus={editorOnCloseAutoFocus}
           editingPolicy={editingPolicy}
+          initialBackupScope={initialBackupScope}
           returnTask={typeof returnTaskTarget === "number" ? returnTaskTarget : null}
           verification={verification}
           writeBlocked={Boolean(unconfirmed)}

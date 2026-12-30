@@ -7,6 +7,8 @@ interface UseNodeRecordResult {
   data: NodeRecord | null;
   isLoading: boolean;
   error: unknown;
+  /** Reads the record again as a new scope, so a late earlier response cannot settle it. */
+  refetch: () => void;
 }
 
 /** Identity of one navigation; recreated on every input change, so A→B→A yields a fresh scope. */
@@ -15,7 +17,7 @@ interface NodeRecordScope {
   token: NodeDetailAuthToken;
 }
 
-interface NodeRecordState extends UseNodeRecordResult {
+interface NodeRecordState extends Omit<UseNodeRecordResult, "refetch"> {
   scope: NodeRecordScope;
 }
 
@@ -49,5 +51,10 @@ export function useNodeRecord(nodeId: number, token: NodeDetailAuthToken): UseNo
     };
   }, [scope]);
 
-  return { data: state.data, isLoading: state.isLoading, error: state.error };
+  return {
+    data: state.data,
+    isLoading: state.isLoading,
+    error: state.error,
+    refetch: () => setState(initialState(nodeId, token)),
+  };
 }

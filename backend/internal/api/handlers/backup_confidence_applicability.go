@@ -54,7 +54,7 @@ func confidenceFallbackRuns(ctx context.Context, db *gorm.DB, taskIDs []uint, fi
 	}
 	base := db.WithContext(ctx).Table("task_runs AS r").
 		Joins("JOIN tasks AS current_task ON current_task.id = r.task_id AND current_task.node_id = r.node_id_snapshot").
-		Where("r.task_id IN ? AND LOWER(TRIM(COALESCE(r.trigger_type, ''))) NOT IN ('drill', 'migration') AND (LOWER(TRIM(COALESCE(r.trigger_type, ''))) = 'restore' OR LOWER(TRIM(COALESCE(r.executor_type_snapshot, ''))) NOT IN ('rsync', 'restic', 'rclone'))", taskIDs).
+		Where("r.task_id IN ? AND LOWER(TRIM(COALESCE(r.trigger_type, ''))) NOT IN ('drill', 'migration') AND (LOWER(TRIM(COALESCE(r.trigger_type, ''))) = 'restore' OR LOWER(TRIM(COALESCE(r.executor_type_snapshot, ''))) NOT IN ?)", taskIDs, backuphealth.AttemptExecutors()).
 		Where("(TRIM(COALESCE(r.backup_config_fingerprint, '')) = '' OR r.backup_config_fingerprint = "+runIdentity+")", args...).
 		Where(`NOT EXISTS (SELECT 1 FROM task_runs AS source_run
 			WHERE source_run.id = r.backup_source_run_id AND source_run.task_id = r.task_id

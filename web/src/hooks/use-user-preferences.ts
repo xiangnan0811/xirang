@@ -1,8 +1,6 @@
 import { useSyncExternalStore } from "react";
 
 const REFRESH_INTERVAL_KEY = "xirang.settings.refresh-interval";
-const DEFAULT_PAGE_SIZE_KEY = "xirang.settings.default-page-size";
-const DATETIME_FORMAT_KEY = "xirang.settings.datetime-format";
 
 function getStorageValue(key: string, defaultValue: string): string {
   try {
@@ -37,8 +35,6 @@ function createStorageHook(key: string, defaultValue: string) {
 }
 
 const refreshIntervalStore = createStorageHook(REFRESH_INTERVAL_KEY, "60");
-const defaultPageSizeStore = createStorageHook(DEFAULT_PAGE_SIZE_KEY, "50");
-const datetimeFormatStore = createStorageHook(DATETIME_FORMAT_KEY, "locale");
 
 const DEFAULT_REFRESH_INTERVAL_SECONDS = 60;
 // setInterval clamps delays above 2^31-1 ms to 1 ms, so longer intervals are invalid.
@@ -54,14 +50,4 @@ function parseRefreshInterval(raw: string): number {
 export function useRefreshInterval(): [number, (v: string) => void] {
   const raw = useSyncExternalStore(refreshIntervalStore.subscribe, refreshIntervalStore.getSnapshot);
   return [parseRefreshInterval(raw), refreshIntervalStore.setValue];
-}
-
-export function useDefaultPageSize(): [number, (v: string) => void] {
-  const raw = useSyncExternalStore(defaultPageSizeStore.subscribe, defaultPageSizeStore.getSnapshot);
-  return [parseInt(raw, 10) || 50, defaultPageSizeStore.setValue];
-}
-
-export function useDatetimeFormat(): [string, (v: string) => void] {
-  const raw = useSyncExternalStore(datetimeFormatStore.subscribe, datetimeFormatStore.getSnapshot);
-  return [raw, datetimeFormatStore.setValue];
 }

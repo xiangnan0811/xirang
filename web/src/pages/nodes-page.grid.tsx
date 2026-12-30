@@ -8,6 +8,7 @@ import { LoadingState } from "@/components/ui/loading-state";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { NodeConnectionEvidenceNote } from "@/components/node-connection-evidence";
+import { NodeEndpoint } from "@/components/node-endpoint";
 import {
   describeNodeConnectionEvidence,
   formatNodeConnectionLatency,
@@ -46,14 +47,13 @@ const NodeCard = React.memo(function NodeCard({
   sshKeys,
   pendingTests,
   doctorNodeId,
-  triggeringNodeId,
   emergencyNodeId,
   toggleNodeSelection,
   openEditDialog,
   onTestNode,
   onOpenDoctor,
   onDeleteNode,
-  handleTriggerBackup,
+  onCreateBackup,
   onOpenTerminal,
   onOpenFileBrowser,
   onEmergencyBackup,
@@ -75,21 +75,23 @@ const NodeCard = React.memo(function NodeCard({
       aria-label={labelledByName ? undefined : t("nodes.nodeCardAriaLabel", { name: node.name })}
       aria-labelledby={labelledByName ? nameId : undefined}
       className={cn(
-        "rounded-lg border border-border bg-card p-3 shadow-sm transition-shadow",
+        "rounded-lg border border-border bg-card p-3 shadow-sm transition-shadow max-md:p-2.5",
         checked && "border-primary/45 ring-1 ring-primary/40",
       )}
     >
-      <div className="flex items-start justify-between gap-2">
-        <label className="inline-flex items-center gap-2 text-xs text-muted-foreground">
-          <input
-            type="checkbox"
-            aria-label={t("nodes.selectNodeAriaLabel", { name: node.name })}
-            className="size-4 accent-primary rounded-sm"
-            checked={checked}
-            onChange={(event) => toggleNodeSelection(node.id, event.target.checked)}
-          />
-          {t("nodes.selectLabel")}
-        </label>
+      <div className={cn("flex items-start gap-2", canOperateNodes ? "justify-between" : "justify-end")}>
+        {canOperateNodes ? (
+          <label className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+            <input
+              type="checkbox"
+              aria-label={t("nodes.selectNodeAriaLabel", { name: node.name })}
+              className="size-4 accent-primary rounded-sm"
+              checked={checked}
+              onChange={(event) => toggleNodeSelection(node.id, event.target.checked)}
+            />
+            {t("nodes.selectLabel")}
+          </label>
+        ) : null}
         <div className="flex min-w-0 flex-col items-end gap-1">
           <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
             <Badge tone={status.variant}>{status.label}</Badge>
@@ -109,7 +111,7 @@ const NodeCard = React.memo(function NodeCard({
           {node.name}
         </Link>
         <p className="text-xs text-muted-foreground">
-          <span className="break-all">{node.host}:{node.port} · {node.username}</span>
+          <NodeEndpoint host={node.host} port={node.port} /> · <span className="[overflow-wrap:anywhere]">{node.username}</span>
         </p>
       </div>
 
@@ -132,20 +134,19 @@ const NodeCard = React.memo(function NodeCard({
         </p>
       </div>
 
-      <div className="mt-4 border-t border-border pt-3">
+      <div className="mt-3 border-t border-border pt-2.5 max-md:mt-2.5 max-md:pt-2">
         <NodeActionsMenu
           layout="card"
           node={node}
           testing={pendingTests.has(node.id)}
           doctorRunning={doctorNodeId === node.id}
-          triggering={triggeringNodeId === node.id}
           emergencyRunning={emergencyNodeId === node.id}
           isAdmin={isAdmin}
           canOperateNodes={canOperateNodes}
           canBrowseNodeFiles={canBrowseNodeFiles}
           onTestNode={onTestNode}
           onOpenDoctor={onOpenDoctor}
-          handleTriggerBackup={handleTriggerBackup}
+          onCreateBackup={onCreateBackup}
           onEmergencyBackup={onEmergencyBackup}
           onOpenTerminal={onOpenTerminal}
           onOpenFileBrowser={onOpenFileBrowser}
@@ -173,7 +174,7 @@ export const NodesGrid = React.memo(function NodesGrid({
   ...cardProps
 }: NodesViewProps) {
   const { t } = useTranslation();
-  const { isAdmin } = cardProps;
+  const { isAdmin, canOperateNodes } = cardProps;
 
   const renderEmpty = (className?: string) => {
     if (loading || requestFailed || sortedNodes.length) {
@@ -203,30 +204,32 @@ export const NodesGrid = React.memo(function NodesGrid({
 
   return (
     <>
-      <div className="space-y-3 p-2 md:hidden">
-        <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-secondary px-3 py-2 text-xs text-muted-foreground">
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              aria-label={t("nodes.selectAllVisible")}
-              className="size-4 accent-primary rounded-sm"
-              checked={allVisibleSelected}
-              disabled={!sortedNodes.length}
-              onChange={(event) => toggleSelectAllVisible(event.target.checked)}
-            />
-            <span>{t("common.selectAll")}</span>
-          </label>
-          {isAdmin ? (
-            <Button
-              size="sm"
-              variant="destructive"
-              disabled={!selectedNodeIds.length}
-              onClick={() => void handleBulkDelete()}
-            >
-              {t("nodes.deleteCount", { count: selectedNodeIds.length })}
-            </Button>
-          ) : null}
-        </div>
+      <div data-mobile-nodes-grid="" className="space-y-2.5 md:hidden">
+        {canOperateNodes ? (
+          <div className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-secondary/60 px-2.5 py-1.5 text-xs text-muted-foreground">
+            <label className="inline-flex items-center gap-2">
+              <input
+                type="checkbox"
+                aria-label={t("nodes.selectAllVisible")}
+                className="size-4 accent-primary rounded-sm"
+                checked={allVisibleSelected}
+                disabled={!sortedNodes.length}
+                onChange={(event) => toggleSelectAllVisible(event.target.checked)}
+              />
+              <span>{t("common.selectAll")}</span>
+            </label>
+            {isAdmin && selectedNodeIds.length > 0 ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="border-destructive/40 text-xs text-[hsl(var(--destructive-text))] hover:bg-destructive/10"
+                onClick={() => void handleBulkDelete()}
+              >
+                {t("nodes.deleteCount", { count: selectedNodeIds.length })}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
 
         {loading ? (
           <LoadingState
@@ -248,16 +251,16 @@ export const NodesGrid = React.memo(function NodesGrid({
         ))}
       </div>
 
-      <div className="hidden gap-3 md:grid md:grid-cols-2 lg:grid-cols-3">
+      <div className="hidden gap-3 md:grid md:grid-cols-2 xl:grid-cols-3">
         {loading ? (
           <LoadingState
-            className="md:col-span-2 lg:col-span-3"
+            className="md:col-span-2 xl:col-span-3"
             title={t("nodes.loadingTitle")}
             description={t("nodes.loadingDesc")}
             rows={4}
           />
         ) : null}
-        {renderEmpty("md:col-span-2 lg:col-span-3")}
+        {renderEmpty("md:col-span-2 xl:col-span-3")}
 
         {sortedNodes.map((node) => (
           <NodeCard

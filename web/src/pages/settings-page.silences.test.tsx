@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest"
-import { act, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render as rtlRender, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { StrictMode, useState, type ReactElement } from "react"
 import { MemoryRouter } from "react-router-dom"
@@ -48,8 +48,9 @@ const createdSilence: Silence = {
   updatedAt: "",
 }
 
-const { toastErrorMock, toastSuccessMock, authRef } = vi.hoisted(() => ({
+const { toastErrorMock, toastInfoMock, toastSuccessMock, authRef } = vi.hoisted(() => ({
   toastErrorMock: vi.fn(),
+  toastInfoMock: vi.fn(),
   toastSuccessMock: vi.fn(),
   authRef: {
     current: {
@@ -62,6 +63,7 @@ const { toastErrorMock, toastSuccessMock, authRef } = vi.hoisted(() => ({
 vi.mock("@/components/ui/toast-sonner", () => ({
   toast: {
     error: toastErrorMock,
+    info: toastInfoMock,
     success: toastSuccessMock,
   },
 }))
@@ -99,7 +101,7 @@ vi.mock("@/lib/api/client", () => ({
         matchCategory: "XR-NODE",
         matchTags: ["prod"],
         startsAt: "2026-04-19T00:00:00Z",
-        endsAt: "2026-04-19T02:00:00Z",
+        endsAt: new Date(Date.now() + 3_600_000).toISOString(),
         createdBy: 1,
         note: "",
         createdAt: "",
@@ -147,6 +149,7 @@ beforeEach(() => {
   if (isAuthTransitionActive()) clearAuthTransitionBarrier()
   setAuth({ token: "test-token", role: "admin" })
   toastErrorMock.mockReset()
+  toastInfoMock.mockReset()
   toastSuccessMock.mockReset()
   vi.mocked(apiClient.createSilence).mockReset()
   vi.mocked(apiClient.createSilence).mockResolvedValue(createdSilence)
@@ -167,7 +170,7 @@ beforeEach(() => {
       matchCategory: "XR-NODE",
       matchTags: ["prod"],
       startsAt: "2026-04-19T00:00:00Z",
-      endsAt: "2026-04-19T02:00:00Z",
+      endsAt: new Date(Date.now() + 3_600_000).toISOString(),
       createdBy: 1,
       note: "",
       createdAt: "",
@@ -1263,7 +1266,7 @@ describe("silence panel ownership", () => {
       matchCategory: "XR-NODE",
       matchTags: ["prod"],
       startsAt: "2026-04-19T00:00:00Z",
-      endsAt: "2026-04-19T02:00:00Z",
+      endsAt: new Date(Date.now() + 3_600_000).toISOString(),
       createdBy: 1,
       note: "",
       createdAt: "",
@@ -1304,9 +1307,18 @@ describe("silence panel ownership", () => {
     const target = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
     const button = screen.getByRole("button", {
       name: new RegExp(`^(silences\\.revoke|common\\.loading)silences\\.revokeTarget\\|${target}$`),
+      // Still found while the confirmation hides the page behind it.
+      hidden: true,
     })
     expect(button.textContent).toMatch(new RegExp(`^(silences\\.revoke|common\\.loading) silences\\.revokeTarget\\|${target}$`))
     return button
+  }
+
+  async function endRule(name: string) {
+    await userEvent.click(revokeButton(name))
+    const dialog = await screen.findByRole("alertdialog", { name: "silences.endConfirmTitle" })
+    expect(dialog).toHaveAccessibleDescription(`silences.endConfirmDesc|${name}`)
+    await userEvent.click(within(dialog).getByRole("button", { name: "silences.revoke" }))
   }
 
   it("shows no rules only after the same admin read succeeds", async () => {
@@ -1338,9 +1350,9 @@ describe("silence panel ownership", () => {
     render(<SilencesPanel />)
     expect(await screen.findByText("maint-A")).toBeInTheDocument()
     listMock().mockRejectedValueOnce(new Error("list failed"))
-    await userEvent.click(revokeButton("maint-A"))
+    await endRule("maint-A")
     await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith("list failed"))
-    expect(toastSuccessMock).toHaveBeenCalledWith("silences.revoke")
+    expect(toastSuccessMock).toHaveBeenCalledWith("silences.ended|maint-A")
     expect(screen.getByText("maint-A")).toBeInTheDocument()
     expect(screen.getByRole("alert")).toHaveTextContent("silences.loadFailed")
     expect(screen.queryByText("silences.empty")).not.toBeInTheDocument()
@@ -1557,7 +1569,7 @@ describe("silence panel ownership", () => {
     expect(await screen.findByText("maint-A")).toBeInTheDocument()
     const lists = listMock().mock.calls.length
     deleteMock().mockRejectedValueOnce(new Error("revoke failed"))
-    await userEvent.click(revokeButton("maint-A"))
+    await endRule("maint-A")
     await waitFor(() => expect(toastErrorMock).toHaveBeenCalledWith("revoke failed"))
     expect(toastSuccessMock).not.toHaveBeenCalled()
     expect(deleteMock()).toHaveBeenCalledWith("test-token", 1)
@@ -1585,7 +1597,7 @@ describe("silence panel ownership", () => {
     expect(await screen.findByText("one")).toBeInTheDocument()
     expect(screen.getByText("two")).toBeInTheDocument()
 
-    await userEvent.click(revokeButton("one"))
+    await endRule("one")
     expect(deleteMock()).toHaveBeenCalledTimes(1)
     expect(deleteMock()).toHaveBeenCalledWith("test-token", 1)
     expect(revokeButton("one")).toBeDisabled()
@@ -1606,7 +1618,7 @@ describe("silence panel ownership", () => {
     })
     if (outcome === "success") {
       await waitFor(() => expect(toastSuccessMock).toHaveBeenCalledTimes(1))
-      expect(toastSuccessMock).toHaveBeenCalledWith("silences.revoke")
+      expect(toastSuccessMock).toHaveBeenCalledWith("silences.ended|one")
       expect(toastErrorMock).not.toHaveBeenCalled()
       expect(listMock().mock.calls.length).toBeGreaterThan(listsWhilePending)
     } else {
@@ -1633,7 +1645,7 @@ describe("silence panel ownership", () => {
       return next.promise
     })
     const listsBeforeNext = listMock().mock.calls.length
-    await userEvent.click(revokeButton("two"))
+    await endRule("two")
     expect(deleteMock()).toHaveBeenCalledTimes(2)
     expect(deleteMock()).toHaveBeenLastCalledWith("test-token", 2)
     expect(revokeButton("two")).toHaveTextContent("common.loading")
@@ -1653,7 +1665,7 @@ describe("silence panel ownership", () => {
       expect(listMock().mock.calls.length).toBe(listsBeforeNext)
     } else {
       await waitFor(() => expect(toastSuccessMock).toHaveBeenCalledTimes(1))
-      expect(toastSuccessMock).toHaveBeenCalledWith("silences.revoke")
+      expect(toastSuccessMock).toHaveBeenCalledWith("silences.ended|two")
       expect(toastErrorMock).toHaveBeenCalledTimes(1)
       expect(toastErrorMock).toHaveBeenCalledWith("revoke one failed")
       expect(listMock().mock.calls.length).toBeGreaterThan(listsBeforeNext)
@@ -1672,7 +1684,7 @@ describe("silence panel ownership", () => {
     deleteMock().mockReturnValue(pending.promise)
     const view = render(<SilencesPanel />)
     expect(await screen.findByText("maint-A")).toBeInTheDocument()
-    await userEvent.click(revokeButton("maint-A"))
+    await endRule("maint-A")
     const deletes = deleteMock().mock.calls.length
     switchAuth(view, { token: "admin-b", role: "admin" })
     switchAuth(view, { token: "test-token", role: "admin" })
@@ -1688,7 +1700,7 @@ describe("silence panel ownership", () => {
 
     const late = deferred<void>()
     deleteMock().mockReturnValue(late.promise)
-    await userEvent.click(revokeButton("maint-A"))
+    await endRule("maint-A")
     switchAuth(view, { token: "test-token", role: "operator" })
     const listsAfterDowngrade = listMock().mock.calls.length
     await act(async () => {
@@ -1708,7 +1720,7 @@ describe("silence panel ownership", () => {
       .mockReturnValueOnce(second.promise)
     render(<SilencesPanel />)
     expect(await screen.findByText("maint-A")).toBeInTheDocument()
-    await userEvent.click(revokeButton("maint-A"))
+    await endRule("maint-A")
     let barrier = 0
     await act(async () => {
       barrier = beginAuthTransitionBarrier()
@@ -1718,7 +1730,7 @@ describe("silence panel ownership", () => {
       releaseAuthTransitionBarrier(barrier)
     })
     expect(await screen.findByText("maint-A")).toBeInTheDocument()
-    await userEvent.click(revokeButton("maint-A"))
+    await endRule("maint-A")
     expect(revokeButton("maint-A")).toHaveTextContent("common.loading")
     await act(async () => {
       first.reject(new Error("late revoke"))
@@ -1740,7 +1752,7 @@ describe("silence panel ownership", () => {
     deleteMock().mockReturnValue(pending.promise)
     const view = render(<SilencesPanel />)
     expect(await screen.findByText("maint-A")).toBeInTheDocument()
-    await userEvent.click(revokeButton("maint-A"))
+    await endRule("maint-A")
     const lists = listMock().mock.calls.length
     view.unmount()
     await act(async () => {
@@ -1762,5 +1774,206 @@ describe("silence panel ownership", () => {
     expect(toastSuccessMock).toHaveBeenCalled()
     expect(vi.mocked(apiClient.createSilence)).toHaveBeenCalledTimes(1)
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  })
+})
+
+describe("silence lifecycle", () => {
+  const HOUR = 3_600_000
+
+  function rule(id: number, name: string, startsIn: number, endsIn: number): Silence {
+    return {
+      ...createdSilence,
+      id,
+      name,
+      startsAt: new Date(Date.now() + startsIn).toISOString(),
+      endsAt: new Date(Date.now() + endsIn).toISOString(),
+    }
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it("separates active, scheduled and expired rules, and offers nothing to do to an expired one", async () => {
+    vi.mocked(apiClient.listSilences).mockResolvedValue([
+      rule(1, "past", -2 * HOUR, -HOUR), rule(2, "current", -HOUR, HOUR), rule(3, "future", HOUR, 2 * HOUR),
+    ])
+    render(<SilencesPanel />)
+
+    const active = await screen.findByRole("region", { name: "silences.sections.active" })
+    expect(within(active).getByText("current")).toBeInTheDocument()
+    expect(within(active).getByRole("button", { name: /^silences\.revoke/ })).toBeInTheDocument()
+    const scheduled = screen.getByRole("region", { name: "silences.sections.scheduled" })
+    expect(within(scheduled).getByText("silences.startsAtTime")).toBeInTheDocument()
+    expect(within(scheduled).queryByText(/silences\.remaining/)).not.toBeInTheDocument()
+    expect(within(scheduled).getByRole("button", { name: /^silences\.cancelScheduled/ })).toBeInTheDocument()
+
+    const expired = screen.getByText("silences.sections.expired").closest("details")!
+    expect(expired).not.toHaveAttribute("open")
+    expect(within(expired).getByText("past")).toBeInTheDocument()
+    expect(within(expired).queryByRole("button", { hidden: true })).not.toBeInTheDocument()
+  })
+
+  it("cancels a scheduled rule only after confirmation and names it in the result", async () => {
+    vi.mocked(apiClient.listSilences).mockResolvedValue([rule(3, "future", HOUR, 2 * HOUR)])
+    render(<SilencesPanel />)
+    const cancel = await screen.findByRole("button", { name: /^silences\.cancelScheduled/ })
+    await userEvent.click(cancel)
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "silences.keep" }))
+    expect(apiClient.deleteSilence).not.toHaveBeenCalled()
+
+    await userEvent.click(cancel)
+    const dialog = await screen.findByRole("alertdialog", { name: "silences.cancelConfirmTitle" })
+    await userEvent.click(within(dialog).getByRole("button", { name: "silences.cancelScheduled" }))
+    await waitFor(() => expect(toastSuccessMock).toHaveBeenCalledWith("silences.cancelled|future"))
+    expect(apiClient.deleteSilence).toHaveBeenCalledTimes(1)
+    expect(apiClient.deleteSilence).toHaveBeenCalledWith("test-token", 3)
+  })
+
+  it.each([
+    ["expires", rule(1, "timed", -HOUR, HOUR), 2 * HOUR, "silences.alreadyExpired|timed"],
+    ["starts", rule(1, "timed", HOUR, 4 * HOUR), 2 * HOUR, "silences.stateChanged|timed"],
+  ])("sends no request when the rule %s while the confirmation is open", async (_label, timed, elapsed, notice) => {
+    const realNow = Date.now.bind(Date)
+    let offset = 0
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset)
+    vi.mocked(apiClient.listSilences).mockResolvedValue([timed])
+    render(<SilencesPanel />)
+    await userEvent.click(await screen.findByRole("button", { name: /timed$/ }))
+    const dialog = await screen.findByRole("alertdialog")
+    offset = elapsed
+    await userEvent.click(within(dialog).getByRole("button", { name: /^silences\.(revoke|cancelScheduled)$/ }))
+    await waitFor(() => expect(toastInfoMock).toHaveBeenCalledWith(notice))
+    expect(apiClient.deleteSilence).not.toHaveBeenCalled()
+    expect(toastSuccessMock).not.toHaveBeenCalled()
+  })
+
+  it("moves a rule to the expired group when its time runs out on screen", async () => {
+    vi.mocked(apiClient.listSilences).mockImplementation(async () => [rule(1, "ending", -HOUR, 300)])
+    render(<SilencesPanel />)
+    expect(await screen.findByRole("button", { name: /^silences\.revoke/ })).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^silences\.revoke/ })).not.toBeInTheDocument(), { timeout: 2000 })
+    expect(screen.getByText("silences.noCurrentRules")).toBeInTheDocument()
+    expect(screen.getByText("ending").closest("details")).not.toBeNull()
+    expect(apiClient.deleteSilence).not.toHaveBeenCalled()
+  })
+})
+
+describe("silence panel responsive layout", () => {
+  function installViewport(initialDesktop: boolean) {
+    const changes = new EventTarget()
+    let desktop = initialDesktop
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      media: query,
+      get matches() {
+        return query === "(max-width: 767px)" && !desktop
+      },
+      addEventListener: changes.addEventListener.bind(changes),
+      removeEventListener: changes.removeEventListener.bind(changes),
+      addListener: (listener: EventListener) => changes.addEventListener("change", listener),
+      removeListener: (listener: EventListener) => changes.removeEventListener("change", listener),
+    }))
+    return (nextDesktop: boolean) => {
+      desktop = nextDesktop
+      const event = new Event("change")
+      Object.defineProperty(event, "matches", { value: desktop })
+      changes.dispatchEvent(event)
+    }
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it("renders a named keyboard-focusable desktop table region with column scopes", async () => {
+    installViewport(true)
+    vi.mocked(apiClient.listSilences).mockResolvedValue([
+      {
+        id: 7,
+        name: "very-long-silence-rule-name-without-spaces-for-layout-check",
+        matchNodeId: 1,
+        matchCategory: "XR-NODE",
+        matchTags: ["prod"],
+        startsAt: "2026-04-19T00:00:00Z",
+        endsAt: new Date(Date.now() + 3_600_000).toISOString(),
+        createdBy: 1,
+        note: "",
+        createdAt: "",
+        updatedAt: "",
+      },
+    ])
+    vi.mocked(apiClient.deleteSilence).mockResolvedValue(undefined)
+
+    render(<SilencesPanel />)
+    const region = await screen.findByRole("region", { name: "silences.sections.active" })
+    expect(region).toHaveAttribute("tabindex", "0")
+    region.focus()
+    expect(region).toHaveFocus()
+    expect(screen.queryByRole("list", { name: "silences.sections.active" })).not.toBeInTheDocument()
+
+    const headers = within(region).getAllByRole("columnheader")
+    expect(headers).toHaveLength(5)
+    for (const header of headers) {
+      expect(header).toHaveAttribute("scope", "col")
+    }
+
+    const revoke = within(region).getByRole("button", {
+      name: /very-long-silence-rule-name-without-spaces-for-layout-check/,
+    })
+    await userEvent.click(revoke)
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "silences.revoke" }))
+    await waitFor(() => expect(vi.mocked(apiClient.deleteSilence)).toHaveBeenCalledWith("test-token", 7))
+  })
+
+  it("renders single-DOM mobile cards and switches cleanly across the md breakpoint", async () => {
+    const setDesktop = installViewport(false)
+    vi.mocked(apiClient.listSilences).mockResolvedValue([
+      {
+        id: 9,
+        name: "mobile-long-rule-name-without-breaks-0123456789abcdef",
+        matchNodeId: 1,
+        matchCategory: "XR-NODE",
+        matchTags: ["prod"],
+        startsAt: "2026-04-19T00:00:00Z",
+        endsAt: new Date(Date.now() + 3_600_000).toISOString(),
+        createdBy: 1,
+        note: "",
+        createdAt: "",
+        updatedAt: "",
+      },
+    ])
+    vi.mocked(apiClient.deleteSilence).mockResolvedValue(undefined)
+
+    render(<SilencesPanel />)
+    const list = await screen.findByRole("list", { name: "silences.sections.active" })
+    expect(screen.queryByRole("region", { name: "silences.sections.active" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("table")).not.toBeInTheDocument()
+
+    const card = within(list).getByRole("listitem")
+    expect(within(card).getByText("silences.columns.match")).toBeInTheDocument()
+    expect(within(card).getByText("silences.columns.window")).toBeInTheDocument()
+    expect(within(card).getByText("silences.columns.remaining")).toBeInTheDocument()
+    expect(within(card).getByText("mobile-long-rule-name-without-breaks-0123456789abcdef")).toBeInTheDocument()
+
+    await userEvent.click(
+      within(card).getByRole("button", { name: /mobile-long-rule-name-without-breaks-0123456789abcdef/ }),
+    )
+    // Turning the device keeps the open question.
+    await act(async () => {
+      setDesktop(true)
+    })
+    await act(async () => {
+      setDesktop(false)
+    })
+    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "silences.revoke" }))
+    await waitFor(() => expect(vi.mocked(apiClient.deleteSilence)).toHaveBeenCalledWith("test-token", 9))
+
+    await act(async () => {
+      setDesktop(true)
+    })
+    const region = await screen.findByRole("region", { name: "silences.sections.active" })
+    expect(within(region).getByRole("table")).toBeInTheDocument()
+    expect(screen.queryByRole("list", { name: "silences.sections.active" })).not.toBeInTheDocument()
+    expect(screen.getAllByText("mobile-long-rule-name-without-breaks-0123456789abcdef")).toHaveLength(1)
   })
 })

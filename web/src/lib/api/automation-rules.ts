@@ -214,45 +214,45 @@ function mapLog(row: RawAutomationRuleLog): AutomationRuleLog {
   };
 }
 
-function asStringRecord(value: unknown): Record<string, string> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return {};
+/** Reads a stored JSON object of simple values. Anything that would be lost by editing it as
+ * key/value rows is reported as raw text, never as an empty record: an empty filter means "all events". */
+function parseStoredRecord(stored: unknown): { record: Record<string, string>; raw?: string } {
+  if (stored === null || stored === undefined) return { record: {} };
+  const raw = typeof stored === "string" ? stored : JSON.stringify(stored);
+  if (!raw.trim()) return { record: {} };
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { record: {}, raw };
   }
-  const out: Record<string, string> = {};
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof entry === "string") {
-      out[key] = entry;
-    } else if (typeof entry === "number" || typeof entry === "boolean") {
-      out[key] = String(entry);
-    }
+  if (value === null) return { record: {} };
+  if (typeof value !== "object" || Array.isArray(value)) return { record: {}, raw };
+  const record: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    const exact = typeof entry === "string" || typeof entry === "boolean"
+      || (typeof entry === "number" && (!Number.isInteger(entry) || Number.isSafeInteger(entry)));
+    if (!exact) return { record: {}, raw };
+    record[key] = String(entry);
   }
-  return out;
-}
-
-function parseJsonRecord(raw: unknown): Record<string, string> {
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      return {};
-    }
-    try {
-      return asStringRecord(JSON.parse(trimmed) as unknown);
-    } catch {
-      return {};
-    }
-  }
-  return asStringRecord(raw);
+  // JSON.parse keeps only the last of repeated keys, so count them in the text itself.
+  const keys = Array.from(raw.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/g)).filter(match => match[1] !== undefined);
+  return keys.length === Object.keys(record).length ? { record } : { record: {}, raw };
 }
 
 function mapRule(row: RawAutomationRule): AutomationRule {
+  const filter = parseStoredRecord(row.event_filter);
+  const config = parseStoredRecord(row.action_config);
   return {
     id: row.id,
     name: String(row.name ?? ""),
     description: String(row.description ?? ""),
     eventType: String(row.event_type ?? ""),
-    eventFilter: parseJsonRecord(row.event_filter),
+    eventFilter: filter.record,
+    eventFilterRaw: filter.raw,
     actionType: String(row.action_type ?? ""),
-    actionConfig: parseJsonRecord(row.action_config),
+    actionConfig: config.record,
+    actionConfigRaw: config.raw,
     enabled: Boolean(row.enabled),
     createdAt: String(row.created_at ?? ""),
     updatedAt: String(row.updated_at ?? ""),
@@ -264,9 +264,9 @@ function toRuleWire(input: AutomationRuleInput) {
     name: input.name,
     description: input.description,
     event_type: input.eventType,
-    event_filter: JSON.stringify(input.eventFilter ?? {}),
+    event_filter: input.eventFilterRaw ?? JSON.stringify(input.eventFilter ?? {}),
     action_type: input.actionType,
-    action_config: JSON.stringify(input.actionConfig ?? {}),
+    action_config: input.actionConfigRaw ?? JSON.stringify(input.actionConfig ?? {}),
     enabled: input.enabled,
   };
 }
@@ -275,7 +275,9 @@ export function createAutomationRulesApi() {
   return {
     async list(token: string, options?: { signal?: AbortSignal }): Promise<AutomationRule[]> {
       const rows = await request<RawAutomationRule[]>("/automation-rules", { token, signal: options?.signal });
-      if (!Array.isArray(rows)) throw new Error("Invalid automation rules response");
+      if (!Array.isArray(rows) || rows.some(row => !Number.isSafeInteger(row?.id) || row.id <= 0 || typeof row.enabled !== "boolean")) {
+        throw new Error("Invalid automation rules response");
+      }
       return rows.map(mapRule);
     },
 
@@ -292,6 +294,9 @@ export function createAutomationRulesApi() {
       const response = await request<PaginatedEnvelope<RawAutomationRuleLog[]>>(
         `/automation-rule-logs?${params.toString()}`, { token, signal: options?.signal },
       );
+      if (!Array.isArray(response?.data) || !Number.isSafeInteger(response.total) || response.total < response.data.length) {
+        throw new Error("Invalid automation history response");
+      }
       const page = unwrapPaginated(response);
       return { ...page, items: page.items.map(mapLog) };
     },

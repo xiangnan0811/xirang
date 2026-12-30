@@ -1,4 +1,13 @@
+import type { TFunction } from "i18next";
+import { splitSSHPurposes } from "@/lib/ssh-purpose-scope";
 import type { SSHKeyRecord } from "@/types/domain";
+
+/** Allowed purposes in words; a purpose this console does not know keeps its stored name. */
+export function purposeSummary(purposes: string | undefined, t: TFunction): string {
+  return splitSSHPurposes(purposes)
+    .map((purpose) => t(`sshKeys.purposes.${purpose}`, { defaultValue: purpose }))
+    .join(" · ");
+}
 
 export function keyTypeBadgeVariant(keyType: string): "neutral" | "warning" {
   switch (keyType.toLowerCase()) {

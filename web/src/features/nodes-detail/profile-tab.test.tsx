@@ -1,5 +1,6 @@
 import { describe, test, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
+import { formatTime } from "@/lib/date-utils";
 import type { NodeRecord } from "@/types/domain";
 import ProfileTab from "./profile-tab";
 
@@ -78,7 +79,7 @@ describe("ProfileTab", () => {
       />
     );
     expect(valueOf("最近连接测试结果")).toBe("未通过使用此前的连接设置测试");
-    expect(valueOf("最近手动连接测试")).toBe(new Date(BASE_NODE.lastSeenAt).toLocaleString());
+    expect(valueOf("最近手动连接测试")).toBe(formatTime(BASE_NODE.lastSeenAt));
     expect(valueOf("测试延迟")).toBe("-");
   });
 
@@ -96,7 +97,7 @@ describe("ProfileTab", () => {
       />
     );
     expect(valueOf("最近连接测试结果")).toBe("测试通过");
-    expect(valueOf("最近手动连接测试")).toBe(new Date(BASE_NODE.lastSeenAt).toLocaleString());
+    expect(valueOf("最近手动连接测试")).toBe(formatTime(BASE_NODE.lastSeenAt));
     expect(valueOf("测试延迟")).toBe("12 ms");
     expect(screen.queryByText("使用此前的连接设置测试")).not.toBeInTheDocument();
   });
@@ -110,7 +111,7 @@ describe("ProfileTab", () => {
       />
     );
     expect(valueOf("最近连接测试结果")).toBe("未通过无法确认是否已用当前连接设置验证");
-    expect(valueOf("最近手动连接测试")).toBe(new Date(BASE_NODE.lastSeenAt).toLocaleString());
+    expect(valueOf("最近手动连接测试")).toBe(formatTime(BASE_NODE.lastSeenAt));
     // A legacy update may have overwritten the raw status after a passed test; a positive latency stays.
     expect(valueOf("测试延迟")).toBe("12 ms");
   });
@@ -161,7 +162,7 @@ describe("ProfileTab", () => {
 
   test("keeps the raw status of a legacy record without a revision, tested or not", () => {
     const { unmount } = render(<ProfileTab node={BASE_NODE} isLoading={false} loadFailed={false} />);
-    expect(valueOf("最近手动连接测试")).toBe(new Date(BASE_NODE.lastSeenAt).toLocaleString());
+    expect(valueOf("最近手动连接测试")).toBe(formatTime(BASE_NODE.lastSeenAt));
     expect(screen.queryByText("无法确认是否已用当前连接设置验证")).not.toBeInTheDocument();
     unmount();
 

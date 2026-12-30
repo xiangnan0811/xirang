@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -8,36 +9,36 @@ import { InlineAlert } from "@/components/ui/inline-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import { usePersistentState } from "@/hooks/use-persistent-state";
 import i18n from "@/i18n";
+import { channelNumber, failedDeliveriesHref, type FailedDeliveryHours } from "@/lib/failed-deliveries";
 import { cn, getErrorMessage } from "@/lib/utils";
 import type { AlertDeliveryStats } from "@/types/domain";
 
 type DeliveryStatsProps = {
   fetchAlertDeliveryStats: (hours: number) => Promise<AlertDeliveryStats>;
+  refreshVersion?: number;
 };
 
-type StatsWindow = 24 | 72 | 168;
-
 type DeliveryStatsState =
-  | { hours: StatsWindow; status: "loading" }
-  | { hours: StatsWindow; status: "error"; error: string }
-  | { hours: StatsWindow; status: "success"; data: AlertDeliveryStats };
+  | { hours: FailedDeliveryHours; status: "loading" }
+  | { hours: FailedDeliveryHours; status: "error"; error: string }
+  | { hours: FailedDeliveryHours; status: "success"; data: AlertDeliveryStats };
 
 const collapsedStorageKey = "xirang.notifications.stats-collapsed";
 
-const statsWindows: Array<{ label: string; value: StatsWindow }> = [
+const statsWindows: Array<{ label: string; value: FailedDeliveryHours }> = [
   { label: "24h", value: 24 },
   { label: "72h", value: 72 },
   { label: "7d", value: 168 },
 ];
 
-export function DeliveryStatsCard({ fetchAlertDeliveryStats }: DeliveryStatsProps) {
+export function DeliveryStatsCard({ fetchAlertDeliveryStats, refreshVersion }: DeliveryStatsProps) {
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = usePersistentState(collapsedStorageKey, true);
-  const [statsWindow, setStatsWindow] = useState<StatsWindow>(24);
+  const [statsWindow, setStatsWindow] = useState<FailedDeliveryHours>(24);
   const [statsState, setStatsState] = useState<DeliveryStatsState>({ hours: 24, status: "loading" });
   const statsRequestRef = useRef(0);
 
-  const loadDeliveryStats = useCallback((hours: StatsWindow) => {
+  const loadDeliveryStats = useCallback((hours: FailedDeliveryHours) => {
     const currentRequestID = ++statsRequestRef.current;
     setStatsState({ hours, status: "loading" });
     void fetchAlertDeliveryStats(hours)
@@ -73,9 +74,9 @@ export function DeliveryStatsCard({ fetchAlertDeliveryStats }: DeliveryStatsProp
     return () => {
       statsRequestRef.current += 1;
     };
-  }, [loadDeliveryStats, statsWindow]);
+  }, [loadDeliveryStats, statsWindow, refreshVersion]);
 
-  const selectStatsWindow = (hours: StatsWindow) => {
+  const selectStatsWindow = (hours: FailedDeliveryHours) => {
     if (hours === statsWindow) {
       return;
     }
@@ -108,7 +109,7 @@ export function DeliveryStatsCard({ fetchAlertDeliveryStats }: DeliveryStatsProp
             onClick={() => setCollapsed((prev) => !prev)}
             aria-expanded={!collapsed}
           >
-            {collapsed ? <ChevronRight className="size-4" /> : <ChevronDown className="size-4" />}
+            {collapsed ? <ChevronRight className="size-4" aria-hidden="true" /> : <ChevronDown className="size-4" aria-hidden="true" />}
             <CardTitle className="text-base">{t("notifications.deliveryStatsTitle")}</CardTitle>
             {collapsed && (
               <span className="text-xs text-muted-foreground">{summaryText}</span>
@@ -120,14 +121,16 @@ export function DeliveryStatsCard({ fetchAlertDeliveryStats }: DeliveryStatsProp
                 <Button
                   key={`stats-window-${item.value}`}
                   size="sm"
-                  variant={statsWindow === item.value ? "default" : "outline"}
+                  variant="outline"
+                  aria-pressed={statsWindow === item.value}
+                  className={cn(statsWindow === item.value && "bg-accent text-foreground")}
                   onClick={() => selectStatsWindow(item.value)}
                 >
                   {item.label}
                 </Button>
               ))}
               <Button size="sm" variant="outline" onClick={() => loadDeliveryStats(statsWindow)} disabled={isLoading}>
-                <RefreshCw className="mr-1 size-4" />
+                <RefreshCw className="mr-1 size-4" aria-hidden="true" />
                 {isLoading ? t("notifications.statsLoading") : t("common.refresh")}
               </Button>
             </div>
@@ -158,6 +161,14 @@ export function DeliveryStatsCard({ fetchAlertDeliveryStats }: DeliveryStatsProp
                 <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-3 shadow-sm">
                   <p className="text-xs text-muted-foreground">{t("notifications.deliveryFailed")}</p>
                   <p className="mt-1 text-2xl font-semibold text-destructive">{visibleState.data.totalFailed}</p>
+                  {visibleState.data.totalFailed > 0 ? (
+                    <Link
+                      className="mt-1 inline-block rounded-sm text-xs font-medium text-[hsl(var(--destructive-text))] underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      to={failedDeliveriesHref(statsWindow)}
+                    >
+                      {t("notifications.failedView.openWindow", { hours: statsWindow })}
+                    </Link>
+                  ) : null}
                 </div>
                 <div className="rounded-xl border border-info/30 bg-info/10 p-3 shadow-sm">
                   <p className="text-xs text-muted-foreground">{t("notifications.successRate")}</p>
@@ -167,10 +178,12 @@ export function DeliveryStatsCard({ fetchAlertDeliveryStats }: DeliveryStatsProp
 
               {visibleState.data.byIntegration.length ? (
                 <div className="grid gap-2 md:grid-cols-2">
-                  {visibleState.data.byIntegration.map((item) => (
+                  {visibleState.data.byIntegration.map((item) => {
+                    const channel = channelNumber(item.integrationId);
+                    return (
                     <div key={item.integrationId} className="rounded-xl border border-border bg-muted/20 p-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-sm font-medium">{item.name}</p>
+                        <p className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{item.name}</p>
                         <Badge tone={item.failed > 0 ? "warning" : "success"}>{item.type}</Badge>
                       </div>
                       <div className="mt-2 grid grid-cols-3 gap-2 text-xs text-muted-foreground">
@@ -180,8 +193,18 @@ export function DeliveryStatsCard({ fetchAlertDeliveryStats }: DeliveryStatsProp
                           {t("notifications.statsSuccessRate", { rate: item.successRate })}
                         </p>
                       </div>
+                      {item.failed > 0 && channel !== undefined ? (
+                        <Link
+                          className="mt-2 inline-block rounded-sm text-xs font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          to={failedDeliveriesHref(statsWindow, channel)}
+                          aria-label={t("notifications.failedView.openChannelFailedAria", { count: item.failed, name: item.name, hours: statsWindow })}
+                        >
+                          {t("notifications.failedView.openChannelFailed", { count: item.failed })}
+                        </Link>
+                      ) : null}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <p className="text-sm text-muted-foreground">{t("notifications.noDeliveryInWindow")}</p>

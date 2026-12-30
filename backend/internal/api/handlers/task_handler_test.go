@@ -2159,6 +2159,55 @@ func TestTaskListSortByRecentActivityLastFinishedAtAndLastRunAt(t *testing.T) {
 	assertOrder(fetchNames(adminRouter, "/tasks?sort=-recent_activity&sort_order=asc"), wantRecent, "explicit sort overrides sort_order")
 }
 
+func TestTaskQueuedExecutionListGetCancel(t *testing.T) {
+	db := openTaskHandlerTestDB(t)
+	if err := db.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}, &model.TaskCronOccurrence{}, &model.TaskLog{}, &model.TaskTrafficSample{}); err != nil {
+		t.Fatal(err)
+	}
+	node := model.Node{Name: "queued", Host: "queued", Username: "root", AuthType: "key", BackupDir: "queued"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	next := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	entity := model.Task{Name: "queued", NodeID: node.ID, ExecutorType: "rsync", Status: "success", Enabled: true, CronSpec: "@every 1h", NextRunAt: &next}
+	if err := db.Create(&entity).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.TaskCronOccurrence{TaskID: entity.ID, ScheduledAt: next.Add(-2 * time.Hour), State: model.TaskCronOccurrenceStateQueued}).Error; err != nil {
+		t.Fatal(err)
+	}
+	manager := taskPkg.NewManager(db, nil, nil, nil, nil, nil, 8, 90)
+	t.Cleanup(func() { _ = manager.Shutdown(context.Background()) })
+	handler := NewTaskHandler(db, manager)
+	router := withAdminRole(gin.New())
+	router.GET("/tasks", handler.List)
+	router.GET("/tasks/:id", handler.Get)
+	router.POST("/tasks/:id/cancel", handler.Cancel)
+	path := fmt.Sprintf("/tasks/%d", entity.ID)
+	check := func(want bool) {
+		t.Helper()
+		for _, url := range []string{"/tasks", path} {
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, url, nil))
+			body := response.Body.String()
+			if response.Code != http.StatusOK || !strings.Contains(body, fmt.Sprintf(`"has_queued_execution":%t`, want)) || !strings.Contains(body, `"has_active_run":false`) || strings.Contains(body, `"active_run_status"`) {
+				t.Fatalf("%s queue=%v: %d %s", url, want, response.Code, body)
+			}
+		}
+	}
+	check(true)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, path+"/cancel", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("cancel: %d %s", response.Code, response.Body.String())
+	}
+	check(false)
+	var after model.Task
+	if err := db.First(&after, entity.ID).Error; err != nil || !after.Enabled || after.Status != "success" || after.NextRunAt == nil || !after.NextRunAt.Equal(next) {
+		t.Fatalf("queue-only cancel changed task: status=%s next=%v err=%v", after.Status, after.NextRunAt, err)
+	}
+}
+
 func TestTaskListAndGetPropagateDBErrorInsteadOfSwallowingTableProbe(t *testing.T) {
 	db := openTaskHandlerTestDB(t)
 	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}, &model.NodeOwner{}); err != nil {

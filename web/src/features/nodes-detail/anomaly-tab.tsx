@@ -49,33 +49,10 @@ function NodeEvents({ nodeId, token, retry }: { nodeId: number; token: string; r
   }
 
   return (
-    <div
-      role="region"
-      // Keyboard focus enables native horizontal scrolling.
-      // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
-      tabIndex={0}
-      aria-label={t("anomaly.tab.title")}
-      data-testid="anomaly-tab"
-      className="overflow-x-auto rounded-md border border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-    >
-      <table className="min-w-full text-sm">
-        <thead className="bg-muted">
-          <tr>
-            <th className="px-3 py-2 text-left font-medium">{t("anomaly.table.firedAt")}</th>
-            <th className="px-3 py-2 text-left font-medium">{t("anomaly.table.detector")}</th>
-            <th className="px-3 py-2 text-left font-medium">{t("anomaly.table.metric")}</th>
-            <th className="px-3 py-2 text-left font-medium">{t("anomaly.table.severity")}</th>
-            <th className="px-3 py-2 text-left font-medium">{t("anomaly.table.baselineObserved")}</th>
-            <th className="px-3 py-2 text-left font-medium">{t("anomaly.table.extra")}</th>
-            <th className="px-3 py-2 text-left font-medium">{t("anomaly.table.alert")}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {events.map((event) => (
-            <AnomalyEventRow key={event.id} event={event} />
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <ul aria-label={t("anomaly.tab.title")} data-testid="anomaly-tab" className="space-y-2">
+      {events.map((event) => (
+        <AnomalyEventRow key={event.id} event={event} />
+      ))}
+    </ul>
   );
 }

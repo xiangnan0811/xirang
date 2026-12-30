@@ -1,5 +1,5 @@
-import { useRef, type KeyboardEvent } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { AccessReturn } from "@/components/access-return";
 import { accessId, nodeAccessLink } from "@/lib/access-links";
 import { useTranslation } from "react-i18next";
@@ -15,9 +15,15 @@ import { useNodesContext } from "@/context/nodes-context.hooks";
 import { useTasksContext } from "@/context/tasks-context.hooks";
 import { useAlertsContext } from "@/context/alerts-context.hooks";
 import { useSharedContext } from "@/context/shared-context.hooks";
-import type { AlertRecord, NodeRecord, TaskRecord } from "@/types/domain";
+import type { TasksFilter } from "@/features/nodes-detail/types";
+import type { AlertRecord, AlertStatus, NodeRecord, TaskRecord } from "@/types/domain";
 import { ApiError } from "@/lib/api/core";
+import { createNodeBackupIntent } from "@/lib/node-backup-intent";
+import { formatNodeEndpoint } from "@/lib/node-form";
+import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/ui/empty-state";
 import { PageHero } from "@/components/ui/page-hero";
+import { pageTabClass } from "@/components/ui/page-tab";
 
 const TAB_IDS = ["overview", "tasks", "alerts", "profile", "anomaly"] as const;
 type TabId = typeof TAB_IDS[number];
@@ -60,7 +66,14 @@ function DemoNodeDetail({ nodeId }: { nodeId: number }) {
 
 function NodeDetail({ nodeId, token, demo }: { nodeId: number; token: string | null; demo?: DemoNode }) {
   const [params, setParams] = useSearchParams();
-  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const { role } = useAuth();
+  const isAdmin = role === "admin";
+  const canOperate = isAdmin || role === "operator";
+  // Filters the overview cards open their tab with; the tab bar itself starts each tab at its default.
+  const [entryFilter, setEntryFilter] = useState<{ tasks: TasksFilter; alerts: AlertStatus }>({ tasks: "all", alerts: "open" });
+  const { t, i18n } = useTranslation();
+  const tablistRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<Record<TabId, HTMLButtonElement | null>>({
     overview: null,
     tasks: null,
@@ -71,14 +84,56 @@ function NodeDetail({ nodeId, token, demo }: { nodeId: number; token: string | n
 
   const tabParam = params.get("tab");
   const activeTab: TabId = isTabId(tabParam) ? tabParam : "overview";
-  const { data: record, isLoading: nodeLoading, error: nodeError } = useNodeRecord(nodeId, token);
-  const { data: liveSummary, isLoading: summaryLoading, error: summaryError } = useNodeSummary(nodeId, token);
+
+  // Keep the active tab fully visible inside narrow horizontal tablists without vertical page jump.
+  useLayoutEffect(() => {
+    const revealActiveTab = () => {
+      const list = tablistRef.current;
+      const activeNode = tabRefs.current[activeTab];
+      if (!list || !activeNode) return;
+
+      const listRect = list.getBoundingClientRect();
+      const tabRect = activeNode.getBoundingClientRect();
+      if (listRect.width <= 0 || tabRect.width <= 0) return;
+
+      const style = window.getComputedStyle(list);
+      const padLeft = Number.parseFloat(style.paddingLeft) || 0;
+      const padRight = Number.parseFloat(style.paddingRight) || 0;
+      const visibleLeft = listRect.left + padLeft;
+      const visibleRight = listRect.right - padRight;
+      if (visibleRight <= visibleLeft) return;
+
+      if (tabRect.left < visibleLeft) {
+        list.scrollLeft = Math.max(0, list.scrollLeft - (visibleLeft - tabRect.left));
+      } else if (tabRect.right > visibleRight) {
+        const delta = Math.min(tabRect.right - visibleRight, tabRect.left - visibleLeft);
+        if (delta > 0) {
+          list.scrollLeft += delta;
+        }
+      }
+    };
+
+    revealActiveTab();
+
+    let cancelled = false;
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    if (fonts && fonts.status !== "loaded" && fonts.ready) {
+      void fonts.ready.then(() => {
+        if (!cancelled) revealActiveTab();
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, i18n.language]);
+  const { data: record, isLoading: nodeLoading, error: nodeError, refetch: refetchNode } = useNodeRecord(nodeId, token);
+  const { data: liveSummary, isLoading: summaryLoading, error: summaryError, refetch: refetchSummary } = useNodeSummary(nodeId, token);
   const node = demo?.node ?? record;
   const summary = demo ? {
     openAlerts: demo.alerts.filter(row => row.status === "open").length,
     runningTasks: demo.tasks.filter(row => row.status === "running").length,
   } : liveSummary;
-  const nodeNotFound = nodeError instanceof ApiError && (nodeError.status === 404 || nodeError.httpStatus === 404);
+  const nodeNotFound = nodeId <= 0 || nodeError instanceof ApiError && (nodeError.status === 404 || nodeError.httpStatus === 404);
   const nodeLoadFailed = nodeError != null && !nodeNotFound;
 
   const setTab = (tab: TabId) => {
@@ -122,33 +177,73 @@ function NodeDetail({ nodeId, token, demo }: { nodeId: number; token: string | n
 
   const title = node?.name || (nodeLoading ? t("nodes.nodeDetail.loading") : t("nodes.nodeDetail.title"));
   const subtitle = node
-    ? `${node.host}:${node.port}`
+    ? formatNodeEndpoint(node)
     : t("nodes.nodeDetail.subtitle", { id: nodeId });
 
+  const openTasks = (tasks: TasksFilter) => {
+    setEntryFilter((prev) => ({ ...prev, tasks }));
+    setTab("tasks");
+  };
+  const openAlerts = (alerts: AlertStatus) => {
+    setEntryFilter((prev) => ({ ...prev, alerts }));
+    setTab("alerts");
+  };
+  const createBackup = canOperate && node
+    ? () => navigate("/app/tasks", { state: createNodeBackupIntent(node.id) })
+    : undefined;
+
+  if (nodeNotFound) {
+    return (
+      <div className="flex flex-col gap-4 md:gap-6">
+        <PageHero title={title} />
+        <AccessReturn />
+        <EmptyState
+          as="h2"
+          title={t("nodes.nodeDetail.profileNotFound")}
+          description={t("nodes.nodeDetail.notFoundHint")}
+          action={<Button asChild size="sm" variant="outline"><Link to="/app/nodes">{t("nodes.nodeDetail.backToNodes")}</Link></Button>}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-4 md:gap-6 max-md:pb-[calc(1rem+env(safe-area-inset-bottom,0px))]">
       <PageHero
         title={title}
         subtitle={subtitle}
+        className="max-md:gap-2 max-md:pb-2.5"
         meta={
           // The profile panel renders this same record state; avoid a second copy in the hero.
           activeTab === "profile" ? null : nodeLoadFailed ? (
-            <span className="text-destructive" role="alert">
-              {t("nodes.nodeDetail.profileError")}
-            </span>
-          ) : nodeNotFound ? (
-            <span className="text-muted-foreground">{t("nodes.nodeDetail.profileNotFound")}</span>
+            <>
+              <span className="text-destructive" role="alert">
+                {t("nodes.nodeDetail.profileError")}
+              </span>
+              <Button size="sm" variant="outline" onClick={refetchNode}>{t("common.retry")}</Button>
+            </>
           ) : null
+        }
+        actions={
+          !demo && node && node.id === nodeId ? (
+            <>
+              {createBackup ? <Button size="sm" onClick={createBackup}>{t("nodes.createBackup")}</Button> : null}
+              <Button asChild variant="outline" size="sm">
+                <Link to={nodeAccessLink(node.id, accessId(params, "returnTask"))}>
+                  {t("accessRecovery.troubleshoot")}
+                </Link>
+              </Button>
+              <Button asChild variant="ghost" size="sm">
+                <Link to={`/app/logs?node=${encodeURIComponent(node.name)}`}>{t("nodes.viewLogs")}</Link>
+              </Button>
+            </>
+          ) : undefined
         }
       />
 
       <AccessReturn />
-      {!demo && node && node.id === nodeId && activeTab === "overview" && (
-        <Link className="self-start text-sm text-primary underline underline-offset-4" to={nodeAccessLink(node.id, accessId(params, "returnTask"))}>
-          {t("accessRecovery.troubleshoot")}
-        </Link>
-      )}
       <div
+        ref={tablistRef}
         role="tablist"
         aria-label={t("nodes.nodeDetail.tabsAriaLabel")}
         className="-mx-4 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-border px-4 thin-scrollbar sm:mx-0 sm:px-0"
@@ -170,12 +265,11 @@ function NodeDetail({ nodeId, token, demo }: { nodeId: number; token: string | n
               aria-controls={panelId}
               tabIndex={isActive ? 0 : -1}
               data-state={isActive ? "active" : "inactive"}
-              className={`shrink-0 whitespace-nowrap px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
-                isActive
-                  ? "border-primary text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
-              }`}
-              onClick={() => setTab(tab.id)}
+              className={pageTabClass(isActive)}
+              onClick={() => {
+                setEntryFilter({ tasks: "all", alerts: "open" });
+                setTab(tab.id);
+              }}
               onKeyDown={(event) => handleTabKeyDown(event, index)}
             >
               {tab.label}
@@ -197,16 +291,33 @@ function NodeDetail({ nodeId, token, demo }: { nodeId: number; token: string | n
               key={`overview-${nodeId}`}
               nodeId={nodeId}
               token={token}
+              node={node}
               summary={summary}
               summaryError={summaryError}
               summaryLoading={summaryLoading}
+              onRetrySummary={refetchSummary}
+              onOpenTasks={openTasks}
+              onOpenAlerts={openAlerts}
             />
           ) : null}
           {activeTab === "tasks" && tab.id === "tasks" ? (
-            <TasksTab key={`tasks-${nodeId}`} nodeId={nodeId} token={token} demoTasks={demo?.tasks} />
+            <TasksTab
+              key={`tasks-${nodeId}`}
+              nodeId={nodeId}
+              token={token}
+              demoTasks={demo?.tasks}
+              initialFilter={entryFilter.tasks}
+              onCreateBackup={createBackup}
+            />
           ) : null}
           {activeTab === "alerts" && tab.id === "alerts" ? (
-            <AlertsTab key={`alerts-${nodeId}`} nodeId={nodeId} token={token} demoAlerts={demo?.alerts} />
+            <AlertsTab
+              key={`alerts-${nodeId}`}
+              nodeId={nodeId}
+              token={token}
+              demoAlerts={demo?.alerts}
+              initialFilter={entryFilter.alerts}
+            />
           ) : null}
           {activeTab === "profile" && tab.id === "profile" ? (
             <ProfileTab
@@ -214,6 +325,10 @@ function NodeDetail({ nodeId, token, demo }: { nodeId: number; token: string | n
               node={node}
               isLoading={nodeLoading}
               loadFailed={nodeLoadFailed}
+              onRetry={refetchNode}
+              manage={!demo && canOperate && node
+                ? { href: nodeAccessLink(node.id, accessId(params, "returnTask")), canEdit: isAdmin }
+                : undefined}
             />
           ) : null}
           {activeTab === "anomaly" && tab.id === "anomaly" ? (

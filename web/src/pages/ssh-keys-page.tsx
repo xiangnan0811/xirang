@@ -23,6 +23,9 @@ const SSHKeyRotationWizard = React.lazy(() =>
 );
 import { Button } from "@/components/ui/button";
 import { DataSurface, DataSurfaceContent, DataSurfaceToolbar } from "@/components/ui/data-surface";
+import { EmptyState } from "@/components/ui/empty-state";
+import { InventoryRetryAlert } from "@/components/ui/inventory-retry-alert";
+import { LoadingState } from "@/components/ui/loading-state";
 import { Select } from "@/components/ui/select";
 import { FilterPanel, FilterSummary } from "@/components/ui/filter-panel";
 import { PageHero } from "@/components/ui/page-hero";
@@ -96,6 +99,8 @@ export function SSHKeysPage() {
     nodes,
     nodesInventoryReliable,
     loading,
+    sshKeysLoaded,
+    sshKeysError,
     canManageSSHKeys,
     captureSessionGeneration,
     isCurrentSession,
@@ -109,7 +114,6 @@ export function SSHKeysPage() {
     sortBy,
     setSortBy,
     resetFilters,
-    isFiltered,
     // 视图
     viewMode,
     // 选中
@@ -183,6 +187,7 @@ export function SSHKeysPage() {
     const ok = await state.confirm({
       title: t("sshKeys.confirmDeleteTitle"),
       description: t("sshKeys.batchDeleteConfirm", { count: ids.length }),
+      tone: "destructive",
     });
     if (!ok || !isCurrentSession(generation)) return;
     try {
@@ -210,12 +215,10 @@ export function SSHKeysPage() {
 
   // 共享的视图 props
   const viewProps = {
-    loading,
     pagedItems,
     keyUsageMap,
     selectedIds,
     allVisibleSelected: pagedAllVisibleSelected,
-    isFiltered,
     toggleSelection,
     toggleSelectAllVisible: pagedToggleSelectAllVisible,
     resetFilters,
@@ -236,6 +239,10 @@ export function SSHKeysPage() {
     ? keyUsageMap.get(testConnectionKey.id) ?? []
     : [];
 
+  // Zero is a fact only after a successful read; usage also needs the server list.
+  const keysKnown = sshKeysLoaded || sshKeys.length > 0;
+  const usageKnown = keysKnown && nodesInventoryReliable;
+
   return (
     <div className="animate-fade-in space-y-5">
       <AccessReturn />
@@ -248,14 +255,6 @@ export function SSHKeysPage() {
         <SSHKeyTarget key={`${targetKeyId}:${token ?? ""}:${targetRevision}`} id={targetKeyId} token={token ?? ""} canManage={canManageSSHKeys} onEdit={openEditDialog} onNodes={setAssociatedNodesKey} onTest={setTestConnectionKey} listed={sshKeys.find((key) => key.id === `key-${targetKeyId}`)} />)}
       <PageHero
         title={t("nav.sshKeys")}
-        subtitle={t("sshKeys.statsTotalDesc")}
-        meta={
-          <>
-            <span>{t("sshKeys.statsInUse")}: {stats.inUse}</span>
-            <span>{t("sshKeys.statsUnused")}: {stats.unused}</span>
-            <span>{t("sshKeys.selectedCount", { count: selectedIds.size })}</span>
-          </>
-        }
         actions={
           canManageSSHKeys ? (
             <Button size="sm" onClick={openCreateDialog}>
@@ -273,30 +272,27 @@ export function SSHKeysPage() {
         items={[
           {
             title: t("sshKeys.statsTotal"),
-            value: stats.total,
-            description: t("sshKeys.statsTotalDesc"),
+            value: keysKnown ? stats.total : "—",
             tone: "info",
           },
           {
             title: t("sshKeys.statsInUse"),
-            value: stats.inUse,
-            description: t("sshKeys.statsInUseDesc", {
-              rate: stats.total
-                ? Math.round((stats.inUse / stats.total) * 100)
-                : 0,
-            }),
+            value: usageKnown ? stats.inUse : "—",
+            description: usageKnown && stats.total > 0
+              ? t("sshKeys.statsInUseDesc", {
+                rate: Math.round((stats.inUse / stats.total) * 100),
+              })
+              : undefined,
             tone: "success",
           },
           {
             title: t("sshKeys.statsUnused"),
-            value: stats.unused,
-            description: t("sshKeys.statsUnusedDesc"),
-            tone: "warning",
+            value: usageKnown ? stats.unused : "—",
+            tone: usageKnown && stats.unused > 0 ? "warning" : undefined,
           },
           {
             title: t("sshKeys.statsNodes"),
-            value: stats.totalNodes,
-            description: t("sshKeys.statsNodesDesc"),
+            value: usageKnown ? stats.totalNodes : "—",
             tone: "primary",
           },
         ]}
@@ -366,30 +362,52 @@ export function SSHKeysPage() {
             </Select>
           </FilterPanel>
 
-          <FilterSummary
-            filtered={filteredKeys.length}
-            total={sshKeys.length}
-            unit={t("sshKeys.keyUnit")}
-          />
+          {keysKnown ? (
+            <FilterSummary
+              filtered={filteredKeys.length}
+              total={sshKeys.length}
+              unit={t("sshKeys.keyUnit")}
+            />
+          ) : null}
         </DataSurfaceToolbar>
 
         <DataSurfaceContent className="space-y-4">
-          {/* 卡片视图：移动端始终显示，桌面端按 viewMode 切换 */}
-          <div className={viewMode === "table" ? "md:hidden" : undefined}>
-            <SSHKeysGrid {...viewProps} />
-          </div>
+          {sshKeysError ? (
+            <InventoryRetryAlert error={sshKeysError} onRetry={() => void refreshSSHKeys()} />
+          ) : null}
+          {loading ? (
+            <LoadingState title={t("sshKeys.loadingTitle")} description={t("sshKeys.loadingDesc")} rows={3} />
+          ) : sshKeys.length === 0 ? (
+            sshKeysError ? null : (
+              <EmptyState
+                icon={KeyRound}
+                title={t("sshKeys.emptyTitle")}
+                description={t("sshKeys.emptyDesc")}
+                action={canManageSSHKeys ? (
+                  <Button size="sm" onClick={openCreateDialog}>{t("sshKeys.addKey")}</Button>
+                ) : undefined}
+              />
+            )
+          ) : (
+            <>
+              {/* 卡片视图：移动端始终显示，桌面端按 viewMode 切换 */}
+              <div className={viewMode === "table" ? "md:hidden" : undefined}>
+                <SSHKeysGrid {...viewProps} />
+              </div>
 
-          {/* 表格视图：仅桌面端 viewMode=table 时显示 */}
-          {viewMode === "table" && <SSHKeysTable {...viewProps} />}
+              {/* 表格视图：仅桌面端 viewMode=table 时显示 */}
+              {viewMode === "table" && <SSHKeysTable {...viewProps} />}
 
-          {/* 分页 */}
-          <Pagination
-            page={page}
-            pageSize={pageSize}
-            total={total}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-          />
+              {/* 分页 */}
+              <Pagination
+                page={page}
+                pageSize={pageSize}
+                total={total}
+                onPageChange={setPage}
+                onPageSizeChange={setPageSize}
+              />
+            </>
+          )}
         </DataSurfaceContent>
       </DataSurface>
 

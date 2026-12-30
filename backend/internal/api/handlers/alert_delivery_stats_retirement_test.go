@@ -53,12 +53,19 @@ func TestAlertDeliveryStatsPostgres(t *testing.T) {
 	db := openR306DB(t, "postgres", &model.User{}, &model.Alert{}, &model.AlertDelivery{}, &model.Integration{}, &model.NodeOwner{})
 	seedAlertDeliveryStatsFixture(t, db)
 	exerciseAlertDeliveryStatsFixture(t, db)
+	exerciseFailedDeliveries(t, openR306DB(t, "postgres", &model.Alert{}))
+	exerciseFailedDeliveryCursorZone(t)
 }
 
 func seedAlertDeliveryStatsFixture(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.AutoMigrate(&model.User{}, &model.Alert{}, &model.AlertDelivery{}, &model.Integration{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}, &model.RestoreDrillEvidence{}); err != nil {
 		t.Fatalf("migrate alert delivery stats fixture: %v", err)
+	}
+	empty := requestAlertDeliveryStats(t, db, "admin", 0, 24)
+	assertAlertDeliveryStatsTotals(t, empty, 0, 0, 0)
+	if empty.ByIntegration == nil || len(empty.ByIntegration) != 0 {
+		t.Fatalf("empty delivery window must return an empty array, got %#v", empty.ByIntegration)
 	}
 	users := []model.User{
 		{ID: alertStatsOperatorID, Username: "stats-operator", PasswordHash: "fixture-password-hash", Role: "operator"},
@@ -226,8 +233,8 @@ func exerciseAlertDeliveryStatsFixture(t *testing.T, db *gorm.DB) {
 
 	noOwnedNodes := requestAlertDeliveryStats(t, db, "operator", alertStatsNoOwnerUserID, 24)
 	assertAlertDeliveryStatsTotals(t, noOwnedNodes, 0, 0, 0)
-	if len(noOwnedNodes.ByIntegration) != 0 {
-		t.Fatalf("operator without owned nodes returned %d integration rows", len(noOwnedNodes.ByIntegration))
+	if noOwnedNodes.ByIntegration == nil || len(noOwnedNodes.ByIntegration) != 0 {
+		t.Fatalf("operator without owned nodes must receive an empty array, got %#v", noOwnedNodes.ByIntegration)
 	}
 
 	window := requestAlertDeliveryStats(t, db, "admin", 0, 72)

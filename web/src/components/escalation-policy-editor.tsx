@@ -9,6 +9,7 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogBody,
@@ -70,7 +71,7 @@ function validateForm(
     if (i === 0 && lv.delaySeconds !== 0) {
       le.delay = t("escalation.validation.firstDelayMustBeZero");
     }
-    if (i > 0 && lv.delaySeconds <= levels[i - 1].delaySeconds) {
+    if (i > 0 && (!Number.isFinite(lv.delaySeconds) || lv.delaySeconds <= levels[i - 1].delaySeconds)) {
       le.delay = t("escalation.validation.delayMustIncrease");
     }
     if (lv.integrationIds.length === 0) {
@@ -160,6 +161,9 @@ function EscalationPolicySession({
   const [saving, setSaving] = useState(false);
   const [saveStarted, setSaveStarted] = useState(false);
   const [nameConflict, setNameConflict] = useState(false);
+  const [nameTouched, setNameTouched] = useState(false);
+  const [touchedLevels, setTouchedLevels] = useState<number[]>([]);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
 
   const mountedRef = useRef(true);
   const intAttemptRef = useRef(0);
@@ -169,9 +173,10 @@ function EscalationPolicySession({
   const saveAttemptRef = useRef(0);
   const savePendingRef = useRef(false);
 
-  // Compute errors on every render (controlled validation)
+  // Compute errors on every render for button availability; show field errors after interaction.
   const errors = validateForm(name, levels, t);
   const isValid = !hasErrors(errors) && !nameConflict;
+  const showNameError = (nameTouched || submitAttempted) && Boolean(errors.name);
 
   const allowed = useCallback(() => {
     if (!mountedRef.current || !open || !token || role !== "admin") return false;
@@ -266,6 +271,7 @@ function EscalationPolicySession({
   }, [open, loadIntegrations]);
 
   const updateLevel = (index: number, next: EscalationLevel) => {
+    setTouchedLevels((prev) => (prev.includes(index) ? prev : [...prev, index]));
     setLevels((prev) => prev.map((lv, i) => (i === index ? next : lv)));
   };
 
@@ -280,9 +286,13 @@ function EscalationPolicySession({
 
   const removeLevel = (index: number) => {
     setLevels((prev) => prev.filter((_, i) => i !== index));
+    setTouchedLevels((prev) =>
+      prev.filter((i) => i !== index).map((i) => (i > index ? i - 1 : i))
+    );
   };
 
   const handleSave = async () => {
+    setSubmitAttempted(true);
     if (!token || !isValid || saving || saveStarted || savePendingRef.current || !allowed()) return;
 
     savePendingRef.current = true;
@@ -350,15 +360,22 @@ function EscalationPolicySession({
       if (!next && savePendingRef.current) return;
       onOpenChange(next);
     }}>
-      <DialogContent size="lg" className="max-h-[90vh] overflow-y-auto" onCloseAutoFocus={onCloseAutoFocus}>
-        <DialogHeader>
+      <DialogContent
+        size="lg"
+        className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden overflow-y-hidden sm:max-h-[90vh]"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
+        <DialogHeader className="shrink-0">
           <DialogTitle>
             {isEdit ? t("escalation.editTitle", { name: policy?.name ?? "" }) : t("escalation.newButton")}
           </DialogTitle>
+          <DialogDescription>
+            {t("escalation.empty.hint")}
+          </DialogDescription>
           <DialogCloseButton disabled={saving || saveStarted} />
         </DialogHeader>
 
-        <DialogBody className="space-y-4">
+        <DialogBody className="min-h-0 flex-1 overflow-y-auto space-y-4">
           <fieldset className="min-w-0 space-y-4" disabled={saving || saveStarted}>
           {/* Name */}
           <div className="space-y-1">
@@ -369,16 +386,19 @@ function EscalationPolicySession({
               id="ep-name"
               value={name}
               onChange={(e) => {
+                setNameTouched(true);
                 setName(e.target.value);
                 setNameConflict(false);
               }}
+              onBlur={() => setNameTouched(true)}
+              aria-invalid={showNameError || nameConflict || undefined}
               placeholder={t("escalation.placeholders.name")}
             />
-            {errors.name && (
-              <p className="text-xs text-destructive">{errors.name}</p>
+            {showNameError && (
+              <p className="text-xs text-[hsl(var(--destructive-text))]">{errors.name}</p>
             )}
             {nameConflict && (
-              <p className="text-xs text-destructive">{t("escalation.errors.conflict")}</p>
+              <p className="text-xs text-[hsl(var(--destructive-text))]">{t("escalation.errors.conflict")}</p>
             )}
           </div>
 
@@ -434,7 +454,7 @@ function EscalationPolicySession({
             </div>
           )}
           {integrationsError && (
-            <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">
+            <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-[hsl(var(--destructive-text))]">
               <span>{t(integrationsError === "forbidden" ? "policyRecovery.integrationsForbidden" : "escalation.preview.integrationsFailed")}</span>
               <Button
                 type="button"
@@ -452,19 +472,28 @@ function EscalationPolicySession({
           {/* Levels */}
           <div className="space-y-3">
             <p className="text-sm font-medium">{t("escalation.fields.levels")}</p>
-            {levels.map((lv, i) => (
-              <EscalationLevelRow
-                key={i}
-                level={lv}
-                index={i}
-                isFirst={i === 0}
-                integrations={integrations}
-                integrationsReady={integrationsReady}
-                onChange={(next) => updateLevel(i, next)}
-                onRemove={i > 0 ? () => removeLevel(i) : undefined}
-                errors={errors.levels?.[i]}
-              />
-            ))}
+            {levels.map((lv, i) => {
+              const levelError = errors.levels?.[i];
+              const visibleLevelErrors =
+                submitAttempted || touchedLevels.includes(i)
+                  ? levelError
+                  : levelError?.delay
+                    ? { delay: levelError.delay }
+                    : undefined;
+              return (
+                <EscalationLevelRow
+                  key={i}
+                  level={lv}
+                  index={i}
+                  isFirst={i === 0}
+                  integrations={integrations}
+                  integrationsReady={integrationsReady}
+                  onChange={(next) => updateLevel(i, next)}
+                  onRemove={i > 0 ? () => removeLevel(i) : undefined}
+                  errors={visibleLevelErrors}
+                />
+              );
+            })}
             <Button
               type="button"
               variant="outline"
@@ -472,7 +501,7 @@ function EscalationPolicySession({
               onClick={addLevel}
               disabled={levels.length >= MAX_LEVELS}
             >
-              <Plus className="size-4 mr-1" />
+              <Plus className="size-4 mr-1" aria-hidden="true" />
               {t("escalation.levels.addLevel")}
             </Button>
           </div>
@@ -488,7 +517,7 @@ function EscalationPolicySession({
           />
         </DialogBody>
 
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           <Button variant="outline" disabled={saving || saveStarted} onClick={() => onOpenChange(false)}>
             {t("escalation.actions.cancel")}
           </Button>

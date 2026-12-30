@@ -1,6 +1,6 @@
 import { waitFor, act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { NodeConnectionProbeOutcome, NodeRecord } from "@/types/domain";
+import type { NodeConnectionProbeOutcome, NodeRecord, SSHKeyRecord } from "@/types/domain";
 import { bumpAuthSessionGeneration } from "@/lib/api/core";
 import { useNodesDomain } from "./use-console-nodes-domain";
 
@@ -75,6 +75,7 @@ const node: NodeRecord = {
 
 function renderDomain() {
   const setNodes = vi.fn();
+  const setSSHKeys = vi.fn();
   const inventoryVersionRef = { current: 0 };
   const markInventoryMutated = vi.fn(() => {
     inventoryVersionRef.current += 1;
@@ -84,11 +85,9 @@ function renderDomain() {
     demoModeEnabled: false,
     nodes: [node],
     setNodes,
-    policies: [],
-    tasks: [],
     setTasks: vi.fn(),
     setAlerts: vi.fn(),
-    setSSHKeys: vi.fn(),
+    setSSHKeys,
     setWarning: vi.fn(),
     inventoryVersionRef,
     markInventoryMutated,
@@ -98,8 +97,56 @@ function renderDomain() {
       throw error;
     }),
   }));
-  return { ...hook, setNodes, inventoryVersionRef };
+  return { ...hook, setNodes, setSSHKeys, inventoryVersionRef };
 }
+
+describe("useNodesDomain SSH key reads", () => {
+  const sshKey = { id: "key-1", name: "prod" } as SSHKeyRecord;
+
+  beforeEach(() => {
+    for (const mock of Object.values(apiClientMock)) mock.mockReset();
+  });
+
+  it("reports loading, a failed read and the retry separately from an empty list", async () => {
+    apiClientMock.getSSHKeys.mockRejectedValueOnce(new Error("network down")).mockResolvedValueOnce([]);
+    const { result } = renderDomain();
+    expect(result.current.sshKeysLoaded).toBe(false);
+    let read!: Promise<void>;
+    act(() => { read = result.current.refreshSSHKeys(); });
+    expect(result.current.sshKeysLoading).toBe(true);
+    await act(async () => { await read; });
+    expect(result.current).toMatchObject({ sshKeysLoading: false, sshKeysLoaded: false, sshKeysError: "network down" });
+    await act(async () => { await result.current.refreshSSHKeys(); });
+    expect(result.current).toMatchObject({ sshKeysLoading: false, sshKeysLoaded: true, sshKeysError: null });
+  });
+
+  it("neither publishes nor settles a read that returns under another sign-in", async () => {
+    const late = createDeferred<SSHKeyRecord[]>();
+    apiClientMock.getSSHKeys.mockReturnValueOnce(late.promise);
+    const { result, setSSHKeys } = renderDomain();
+    let read!: Promise<void>;
+    act(() => { read = result.current.refreshSSHKeys(); });
+    act(() => { bumpAuthSessionGeneration(); });
+    // The previous identity's keys leave with it.
+    expect(setSSHKeys).toHaveBeenLastCalledWith([]);
+    setSSHKeys.mockClear();
+    await act(async () => { late.resolve([sshKey]); await read; });
+    expect(setSSHKeys).not.toHaveBeenCalled();
+    expect(result.current).toMatchObject({ sshKeysLoaded: false, sshKeysError: null });
+  });
+
+  it("reads again when a local write landed during the read", async () => {
+    const stale = createDeferred<SSHKeyRecord[]>();
+    apiClientMock.getSSHKeys.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([sshKey]);
+    const { result, setSSHKeys, inventoryVersionRef } = renderDomain();
+    let read!: Promise<void>;
+    act(() => { read = result.current.refreshSSHKeys(); });
+    inventoryVersionRef.current += 1;
+    await act(async () => { stale.resolve([]); await read; });
+    expect(apiClientMock.getSSHKeys).toHaveBeenCalledTimes(2);
+    expect(setSSHKeys).toHaveBeenCalledExactlyOnceWith([sshKey]);
+  });
+});
 
 describe("useNodesDomain inventory publication", () => {
   beforeEach(() => {

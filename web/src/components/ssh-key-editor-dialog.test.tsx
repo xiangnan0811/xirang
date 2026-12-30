@@ -702,6 +702,79 @@ describe("SSHKeyEditorDialog behavior", () => {
     expect(privateKeyField()).toHaveValue("CANDIDATE_A");
   });
 
+  it("新增时逐项指出缺少的必填项并聚焦第一项，公钥和 PuTTY 格式不会提交", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(editor({ onSave, editingKey: null }));
+    await user.click(submitButton());
+    expect(screen.getByLabelText("密钥名称")).toHaveFocus();
+    expect(screen.getByLabelText("默认用户名")).toHaveAccessibleDescription("请输入默认用户名。");
+    expect(privateKeyField()).toHaveAccessibleDescription("请粘贴私钥内容或上传私钥文件。");
+
+    await user.type(screen.getByLabelText("密钥名称"), "deploy");
+    await user.type(screen.getByLabelText("默认用户名"), "backup");
+    for (const [value, error] of [
+      ["ssh-ed25519 AAAAC3Nza user@host", /这是公钥/],
+      ["PuTTY-User-Key-File-3: ssh-ed25519", /PuTTY 格式/],
+    ] as const) {
+      fireEvent.change(privateKeyField(), { target: { value } });
+      await user.click(submitButton());
+      expect(privateKeyField()).toHaveFocus();
+      expect(privateKeyField()).toHaveAccessibleDescription(error);
+    }
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("接受没有扩展名的私钥文件，超过 128 KB 的文件不读取", async () => {
+    render(editor({ onSave: vi.fn(), editingKey: null }));
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(input).not.toHaveAttribute("accept");
+    fireEvent.change(input, { target: { files: [new File(["x".repeat(128 * 1024 + 1)], "id_big")] } });
+    expect(toastError).toHaveBeenCalledWith("文件过大（超过 128 KB）");
+    fireEvent.change(input, { target: { files: [new File(["PRIVATE KEY BODY"], "id_ed25519")] } });
+    await waitFor(() => expect(privateKeyField()).toHaveValue("PRIVATE KEY BODY"));
+  });
+
+  it("清空勾选不会变成不限制用途，已保存的未知和历史用途原样保留", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const view = render(editor({ onSave, editingKey: { ...existingKey, allowedPurposes: "terminal,probe,future_scope" } }));
+    await user.click(screen.getByRole("checkbox", { name: "执行备份任务" }));
+    await user.click(submitButton());
+    expect(onSave.mock.calls[0][0].allowedPurposes).toBe("terminal,probe,future_scope,task_backup");
+    view.unmount();
+
+    render(editor({ onSave, editingKey: { ...existingKey, allowedPurposes: "terminal" } }));
+    expect(screen.queryByRole("checkbox", { name: "probe" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("checkbox", { name: "Web 终端" }));
+    await user.click(submitButton());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("radio", { name: "仅允许勾选的用途" })).toHaveFocus();
+    await user.click(screen.getByRole("radio", { name: "不限制用途" }));
+    await user.click(submitButton());
+    expect(onSave.mock.calls[1][0].allowedPurposes).toBe("");
+  });
+
+  it("有未保存内容时离开需确认，未改动时直接关闭", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    const view = render(editor({ onSave: vi.fn(), onOpenChange }));
+    await user.keyboard("{Escape}");
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+    view.unmount();
+    onOpenChange.mockClear();
+
+    render(editor({ onSave: vi.fn(), onOpenChange }));
+    await user.type(privateKeyField(), "SECRET");
+    await user.keyboard("{Escape}");
+    await user.click(await screen.findByRole("button", { name: "继续编辑" }));
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(privateKeyField()).toHaveValue("SECRET");
+    await user.keyboard("{Escape}");
+    await user.click(await screen.findByRole("button", { name: "放弃修改" }));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false));
+  });
+
   it("结果未知清空私钥后，迟到完成的文件读取不能重新填入秘密", async () => {
     const user = userEvent.setup();
     const pending = installDelayedFileReader();

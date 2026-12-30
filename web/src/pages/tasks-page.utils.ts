@@ -6,6 +6,14 @@ import { awaitingBackupAfterRepair } from "@/lib/task-repair-state";
 import type { RclonePublicationState, TaskExecutorType, TaskRecord, TaskStatus } from "@/types/domain";
 export { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
 
+export const OPEN_CREATE_TASK_STATE_KEY = "openCreateTask" as const;
+/** Opaque one-time id of a node's prefill; it only means something together with the key above. */
+export const NODE_BACKUP_INTENT_STATE_KEY = "nodeBackupIntent" as const;
+
+export const CREATE_BACKUP_TASK_NAV_STATE = {
+  [OPEN_CREATE_TASK_STATE_KEY]: true,
+} as const;
+
 export type TaskStatusFilter = "all" | "attention" | "active" | "paused" | TaskStatus;
 export type TaskSortBy = "attention_recent" | "id_desc" | "next_run_asc" | "name_asc";
 
@@ -36,24 +44,34 @@ export type TaskStatsSummary = {
   paused: number;
 };
 
-export function isTaskActivelyRunning(task: Pick<TaskRecord, "hasActiveRun" | "status">): boolean {
-  return task.hasActiveRun === true || task.status === "running" || task.status === "retrying";
+export function isTaskActivelyRunning(
+  task: Pick<TaskRecord, "hasActiveRun" | "hasQueuedExecution" | "status">,
+): boolean {
+  return task.hasActiveRun === true
+    || task.hasQueuedExecution === true
+    || task.status === "running"
+    || task.status === "retrying";
 }
 
 export type TaskActivity = "queued" | "running" | "retrying";
 
 /**
- * What an active task is doing, or null when idle. The active run answers first: the task's own status
- * keeps the previous result until a queued run starts, and throughout a restore. Servers that omit the
- * run's status leave only the task's own.
+ * What an active task is doing, or null when idle. An active run answers first: the task's own status
+ * keeps the previous result until a queued run starts, and throughout a restore. A queued scheduled
+ * occurrence without an active run reports queued only when the server explicitly sets it.
  */
 export function taskActivity(
-  task: Pick<TaskRecord, "activeProgress" | "activeRunStatus" | "hasActiveRun" | "status">,
+  task: Pick<TaskRecord, "activeProgress" | "activeRunStatus" | "hasActiveRun" | "hasQueuedExecution" | "status">,
 ): TaskActivity | null {
   if (!isTaskActivelyRunning(task)) return null;
-  if (task.activeRunStatus) return task.activeRunStatus === "pending" ? "queued" : task.activeRunStatus;
+  if (task.hasActiveRun === true) {
+    if (task.activeRunStatus) return task.activeRunStatus === "pending" ? "queued" : task.activeRunStatus;
+    if (task.status === "retrying") return "retrying";
+    return task.status === "pending" && task.activeProgress === undefined ? "queued" : "running";
+  }
   if (task.status === "retrying") return "retrying";
-  return task.status === "pending" && task.activeProgress === undefined ? "queued" : "running";
+  if (task.status === "running") return "running";
+  return task.hasQueuedExecution === true ? "queued" : "running";
 }
 
 /** The latest finished run wrote to the target a completed repair replaced. Unproven order is never historical. */
@@ -443,10 +461,13 @@ export function taskExecutorLabelKey(executorType?: TaskExecutorType): string {
 export type TasksViewProps = {
   loading: boolean;
   requestFailed?: boolean;
+  inventoryEmpty?: boolean;
   tasks: TaskRecord[];
   visibleTasks: TaskRecord[];
   chainTasks?: TaskRecord[];
   pendingByTaskId: PendingByTaskId;
+  /** Names of the tasks each task's run also starts. */
+  followers?: ReadonlyMap<number, readonly string[]>;
   resetFilters: () => void;
   setCreateDialogOpen: (open: boolean, opener?: EventTarget | null) => void;
   handleRetry: (taskId: number) => Promise<void>;

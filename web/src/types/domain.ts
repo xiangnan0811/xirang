@@ -676,6 +676,7 @@ export interface TaskRecord {
   progress: number;
   activeProgress?: number;
   hasActiveRun?: boolean;
+  hasQueuedExecution?: boolean;
   activeRunStatus?: "pending" | "running" | "retrying";
   activeStartedAt?: string;
   activeStartedAtIso?: string;
@@ -943,6 +944,7 @@ export type AlertDeliveryStatus =
   | "unknown";
 
 export interface AlertDeliveryRecord {
+  decision?: string;
   id: string;
   alertId: string;
   integrationId: string;
@@ -1440,7 +1442,8 @@ export type SLOComplianceResult = {
   observed: number;
   sampleCount: number;
   errorBudgetRemainingPct: number;
-  burnRate1h: number;
+  /** Null when the past hour is not known to have had runs; 0 means it had runs and none failed. */
+  burnRate1h: number | null;
   status: SLOStatus;
 };
 
@@ -1537,8 +1540,12 @@ export interface AutomationRule {
   description: string;
   eventType: string;
   eventFilter: Record<string, string>;
+  /** Stored text that eventFilter cannot represent. Send it back unchanged unless the user replaces it. */
+  eventFilterRaw?: string;
   actionType: string;
   actionConfig: Record<string, string>;
+  /** Stored text that actionConfig cannot represent. Send it back unchanged unless the user replaces it. */
+  actionConfigRaw?: string;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -1549,8 +1556,10 @@ export interface AutomationRuleInput {
   description?: string;
   eventType: string;
   eventFilter?: Record<string, string>;
+  eventFilterRaw?: string;
   actionType: string;
   actionConfig?: Record<string, string>;
+  actionConfigRaw?: string;
   enabled?: boolean;
 }
 

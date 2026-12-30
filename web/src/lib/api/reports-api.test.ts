@@ -315,3 +315,15 @@ describe("reports-api schedule preview", () => {
     ).rejects.toHaveProperty("name", "AbortError");
   });
 });
+
+describe("reports-api missing figures", () => {
+  const row = { id: 1, config_id: 1, total_runs: 2, success_runs: 2, failed_runs: 0, success_rate: 100, avg_duration_ms: 0, top_failures: "[]" };
+
+  it("keeps real zeroes and turns missing or invalid figures into null", () => {
+    expect(mapReport({ ...row, actual_rpo_minutes: 0 })).toMatchObject({ failedRuns: 0, avgDurationMs: 0, topFailures: [], actualRpoMinutes: 0, actualRtoMinutes: null });
+    expect(mapReport({ id: 1, total_runs: "2", success_runs: -1, success_rate: 101, avg_duration_ms: "fast", top_failures: "{" })).toMatchObject({
+      totalRuns: null, successRuns: null, failedRuns: null, successRate: null, avgDurationMs: null, topFailures: null,
+    });
+    expect(mapReport({ ...row, top_failures: '[{"node_name":"n"}]' }).topFailures).toEqual([{ nodeName: "n", taskName: "", count: null, lastErr: "" }]);
+  });
+});

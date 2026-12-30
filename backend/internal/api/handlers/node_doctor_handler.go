@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,7 +15,6 @@ import (
 	"xirang/backend/internal/apperr"
 	"xirang/backend/internal/credentialaudit"
 	"xirang/backend/internal/model"
-	"xirang/backend/internal/policy"
 	"xirang/backend/internal/settings"
 	"xirang/backend/internal/sshutil"
 	"xirang/backend/internal/task/executor"
@@ -53,7 +51,7 @@ type doctorResponse struct {
 
 // RunDoctor godoc
 // @Summary      运行节点 SSH Fleet Doctor
-// @Description  执行服务端 allowlist 只读诊断，覆盖 SSH、known_hosts、sudo、工具、备份目录和磁盘空间；不接受请求体或自定义命令。
+// @Description  执行只读诊断，覆盖 SSH、known_hosts、sudo、工具和节点根分区空间，跳过备份目标目录；不接受请求体或自定义命令。
 // @Tags         nodes
 // @Security     Bearer
 // @Produce      json
@@ -163,7 +161,7 @@ func (r *nodeDoctorRunner) run(ctx context.Context) (doctorResponse, sshutil.Res
 
 	r.checkSudo(ctx, client)
 	r.checkTools(ctx, client)
-	r.checkBackupDirectories(ctx, client)
+	r.skipBackupTarget()
 	r.checkDisk(ctx, client)
 
 	return r.response(), credential
@@ -346,7 +344,7 @@ func classifyDoctorSSHSuggestion(err error) string {
 func (r *nodeDoctorRunner) addSSHDependentSkips() {
 	r.add("sudo", doctorStatusSkip, "未建立 SSH 连接，跳过 sudo 检查", "先修复 SSH 连接。")
 	r.add("tools", doctorStatusSkip, "未建立 SSH 连接，跳过工具检查", "先修复 SSH 连接。")
-	r.add("backup_dir", doctorStatusSkip, "未建立 SSH 连接，跳过备份目录检查", "先修复 SSH 连接。")
+	r.skipBackupTarget()
 	r.add("disk", doctorStatusSkip, "未建立 SSH 连接，跳过磁盘空间检查", "先修复 SSH 连接。")
 }
 
@@ -441,88 +439,10 @@ func sortedDoctorKeys(values map[string]struct{}) []string {
 	return out
 }
 
-func (r *nodeDoctorRunner) checkBackupDirectories(ctx context.Context, client *ssh.Client) {
-	paths, err := r.backupPaths()
-	if err != nil {
-		r.add("backup_dir", doctorStatusWarn, "备份目录查询失败", "检查策略配置后重新运行 Doctor。")
-		return
-	}
-	if len(paths) == 0 {
-		r.add("backup_dir", doctorStatusSkip, "该节点暂无本地备份目录配置", "为节点配置本地 rsync 策略后可检查目录。")
-		return
-	}
-
-	missing := make([]string, 0)
-	unwritable := make([]string, 0)
-	okCount := 0
-	for _, path := range paths {
-		cmd := fmt.Sprintf("test -d %s && test -w %s", executor.ShellEscape(path), executor.ShellEscape(path))
-		if _, err := runDoctorCommand(ctx, client, cmd); err == nil {
-			okCount++
-			continue
-		}
-		if _, statErr := runDoctorCommand(ctx, client, fmt.Sprintf("test -d %s", executor.ShellEscape(path))); statErr != nil {
-			missing = append(missing, path)
-			continue
-		}
-		unwritable = append(unwritable, path)
-	}
-
-	if len(missing) > 0 || len(unwritable) > 0 {
-		parts := []string{fmt.Sprintf("通过 %d 个目录", okCount)}
-		if len(missing) > 0 {
-			parts = append(parts, fmt.Sprintf("不存在：%d 个目录", len(missing)))
-		}
-		if len(unwritable) > 0 {
-			parts = append(parts, fmt.Sprintf("不可写：%d 个目录", len(unwritable)))
-		}
-		r.add("backup_dir", doctorStatusFail, strings.Join(parts, "；"), "预先创建备份目录并授予备份用户写权限；Doctor 不会自动创建目录。")
-		return
-	}
-	r.add("backup_dir", doctorStatusPass, fmt.Sprintf("%d 个备份目录存在且当前用户可写", okCount), "目录检查通过。")
-}
-
-func (r *nodeDoctorRunner) backupPaths() ([]string, error) {
-	var tasks []model.Task
-	if err := r.db.Select("rsync_target, executor_type").Where("node_id = ? AND enabled = ?", r.node.ID, true).Find(&tasks).Error; err != nil {
-		return nil, err
-	}
-	seen := make(map[string]bool)
-	paths := make([]string, 0)
-	for _, task := range tasks {
-		if task.ExecutorType != "rsync" {
-			continue
-		}
-		path := strings.TrimSpace(task.RsyncTarget)
-		if path == "" || strings.Contains(path, ":") || seen[path] {
-			continue
-		}
-		seen[path] = true
-		paths = append(paths, path)
-	}
-	if len(paths) > 0 {
-		return paths, nil
-	}
-
-	var policies []model.Policy
-	if err := r.db.Joins("JOIN policy_nodes ON policy_nodes.policy_id = policies.id").
-		Where("policy_nodes.node_id = ? AND policies.enabled = ? AND policies.is_template = ?", r.node.ID, true, false).
-		Find(&policies).Error; err != nil {
-		return nil, err
-	}
-	for _, p := range policies {
-		basePath := strings.TrimSpace(p.TargetPath)
-		if basePath == "" || strings.Contains(basePath, ":") {
-			continue
-		}
-		path := policy.PolicyNodeTargetPath(basePath, p.ID, r.node.ID)
-		if path == "" || seen[path] {
-			continue
-		}
-		seen[path] = true
-		paths = append(paths, path)
-	}
-	return paths, nil
+// Local Rsync targets belong to the service host. A node diagnostic must not
+// inspect the same path over SSH or use task paths to probe the service host.
+func (r *nodeDoctorRunner) skipBackupTarget() {
+	r.add("backup_dir", doctorStatusSkip, "节点诊断不检查备份目标目录", "Rsync 本地目标位于息壤服务端。请在对应任务的执行记录中核对目标写入结果。")
 }
 
 func (r *nodeDoctorRunner) checkDisk(ctx context.Context, client *ssh.Client) {
@@ -540,14 +460,14 @@ func (r *nodeDoctorRunner) checkDisk(ctx context.Context, client *ssh.Client) {
 	usagePct := float64(used) / float64(total) * 100
 	minFreeGB := r.doctorMinFreeGB()
 	if free < minFreeGB || usagePct >= 90 {
-		r.add("disk", doctorStatusFail, fmt.Sprintf("根文件系统剩余 %dGB / 总计 %dGB，使用率 %.0f%%", free, total, usagePct), "清理空间或扩容后再运行备份。")
+		r.add("disk", doctorStatusFail, fmt.Sprintf("节点根分区剩余 %dGB / 总计 %dGB，使用率 %.0f%%", free, total, usagePct), "请核对节点根分区的空间占用。")
 		return
 	}
 	if free < minFreeGB*2 || usagePct >= 80 {
-		r.add("disk", doctorStatusWarn, fmt.Sprintf("根文件系统剩余 %dGB / 总计 %dGB，使用率 %.0f%%", free, total, usagePct), "磁盘空间接近阈值，建议规划扩容或清理。")
+		r.add("disk", doctorStatusWarn, fmt.Sprintf("节点根分区剩余 %dGB / 总计 %dGB，使用率 %.0f%%", free, total, usagePct), "节点根分区空间接近阈值，建议规划扩容或清理。")
 		return
 	}
-	r.add("disk", doctorStatusPass, fmt.Sprintf("根文件系统剩余 %dGB / 总计 %dGB，使用率 %.0f%%", free, total, usagePct), "磁盘空间充足。")
+	r.add("disk", doctorStatusPass, fmt.Sprintf("节点根分区剩余 %dGB / 总计 %dGB，使用率 %.0f%%", free, total, usagePct), "节点根分区空间充足。")
 }
 
 func (r *nodeDoctorRunner) doctorMinFreeGB() int {
@@ -606,18 +526,6 @@ func doctorCommandAllowed(command string) bool {
 		tool := strings.TrimSuffix(strings.TrimPrefix(trimmed, "command -v "), " >/dev/null 2>&1")
 		return isShellEscapedSingleArg(tool) && isDoctorAllowedTool(unquoteDoctorShellArg(tool))
 	}
-	if strings.HasPrefix(trimmed, "test -d ") {
-		payload := strings.TrimPrefix(trimmed, "test -d ")
-		parts := strings.Split(payload, " && test -w ")
-		if len(parts) == 1 {
-			path := unquoteDoctorShellArg(parts[0])
-			return path != "" && isDoctorSafePath(path)
-		}
-		if len(parts) == 2 {
-			path := unquoteDoctorShellArg(parts[0])
-			return path != "" && path == unquoteDoctorShellArg(parts[1]) && isDoctorSafePath(path)
-		}
-	}
 	return false
 }
 
@@ -667,19 +575,6 @@ func isDoctorAllowedTool(tool string) bool {
 	default:
 		return false
 	}
-}
-
-func isDoctorSafePath(rawPath string) bool {
-	if !strings.HasPrefix(rawPath, "/") || strings.Contains(rawPath, "\x00") || strings.Contains(rawPath, "\n") || strings.Contains(rawPath, "\r") {
-		return false
-	}
-	for _, segment := range strings.Split(rawPath, "/") {
-		if segment == ".." {
-			return false
-		}
-	}
-	cleaned := path.Clean(rawPath)
-	return cleaned != "/" && cleaned != "."
 }
 
 func sanitizeDoctorEvidence(input string) string {

@@ -1,23 +1,9 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
+import { formatTime } from "@/lib/date-utils";
 import AnomalyEventRow from "./anomaly-event-row";
 import type { AnomalyEvent } from "@/types/domain";
-
-vi.mock("react-i18next", () => ({
-  initReactI18next: { type: "3rdParty", init: vi.fn() },
-  useTranslation: () => ({
-    t: (key: string) => {
-      const map: Record<string, string> = {
-        "anomaly.detector.snapshot_diff": "快照差异",
-        "anomaly.severity.warning": "告警",
-        "anomaly.severity.critical": "严重",
-        "anomaly.extra.sigmaSuffix": "σ",
-      };
-      return map[key] ?? key;
-    },
-  }),
-}));
 
 const baseEvent: AnomalyEvent = {
   id: 1,
@@ -36,23 +22,21 @@ const baseEvent: AnomalyEvent = {
 function renderRow(event: AnomalyEvent) {
   return render(
     <MemoryRouter>
-      <table>
-        <tbody>
-          <AnomalyEventRow event={event} />
-        </tbody>
-      </table>
+      <ul><AnomalyEventRow event={event} /></ul>
     </MemoryRouter>,
   );
 }
 
 describe("AnomalyEventRow", () => {
-  it("renders snapshot diff with sigma, baseline and observed values", () => {
+  it("states the observed and baseline values and calls sigma the historical standard deviation", () => {
     renderRow(baseEvent);
 
-    expect(screen.getByText("快照差异")).toBeInTheDocument();
+    const row = screen.getByTestId("anomaly-event-row-1");
+    expect(screen.getByText(formatTime(baseEvent.firedAt))).toBeInTheDocument();
     expect(screen.getByText("snapshot_churn")).toBeInTheDocument();
-    expect(screen.getByText("8.00 → 40.00")).toBeInTheDocument();
-    expect(screen.getByText("3.14σ")).toBeInTheDocument();
+    expect(row).toHaveTextContent("40");
+    expect(row).toHaveTextContent("8");
+    expect(row).toHaveTextContent(/标准差.*3\.14/);
   });
 
   it("omits sigma when the snapshot event has no deviation", () => {
@@ -64,9 +48,9 @@ describe("AnomalyEventRow", () => {
       sigma: null,
     });
 
-    expect(screen.getByText("快照差异")).toBeInTheDocument();
+    expect(screen.getByRole("heading")).toHaveTextContent(/疑似/);
     expect(screen.getByText("ransomware_pattern")).toBeInTheDocument();
-    expect(screen.queryByText(/σ$/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/标准差/)).not.toBeInTheDocument();
   });
 
   it("renders alert link when alertId is set", () => {
@@ -82,5 +66,6 @@ describe("AnomalyEventRow", () => {
     renderRow({ ...baseEvent, id: 4, alertId: null });
 
     expect(screen.queryByTestId("anomaly-alert-link-4")).not.toBeInTheDocument();
+    expect(screen.getByTestId("anomaly-event-row-4")).not.toHaveTextContent(/已发送|已通知|未发送/);
   });
 });

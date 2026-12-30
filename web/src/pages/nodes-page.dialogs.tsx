@@ -25,7 +25,9 @@ import { DockerVolumesPanel } from "@/components/docker-volumes-panel";
 import { FileBrowser } from "@/components/file-browser";
 import { NodeDoctorDialog } from "@/components/node-doctor-dialog";
 import { NodeHostKeyDialog } from "@/components/node-host-key-dialog";
+import { apiClient } from "@/lib/api/client";
 import { createFilesApi } from "@/lib/api/files-api";
+import { cn } from "@/lib/utils";
 import type { NodesPageState } from "@/pages/nodes-page.state";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 
@@ -38,6 +40,12 @@ export type NodesPageDialogsProps = Pick<
   | "token"
   | "nodes"
   | "sshKeys"
+  | "sshKeysLoaded"
+  | "sshKeysLoading"
+  | "sshKeysError"
+  | "refreshSSHKeys"
+  | "adoptCreatedNode"
+  | "openBackupTask"
   | "editorOpen"
   | "handleEditorOpenChange"
   | "editingNode"
@@ -90,6 +98,12 @@ export function NodesPageDialogs({
   token,
   nodes,
   sshKeys,
+  sshKeysLoaded,
+  sshKeysLoading,
+  sshKeysError,
+  refreshSSHKeys,
+  adoptCreatedNode,
+  openBackupTask,
   editorOpen,
   handleEditorOpenChange,
   nodeEditorOnCloseAutoFocus,
@@ -150,6 +164,12 @@ export function NodesPageDialogs({
             editingNode={editingNode}
             returnTask={accessId(params, "returnTask")}
             sshKeys={sshKeys}
+            sshKeysLoaded={sshKeysLoaded}
+            sshKeysLoading={sshKeysLoading}
+            sshKeysError={sshKeysError}
+            onReloadKeys={() => { void refreshSSHKeys(); }}
+            onListNodes={token ? () => apiClient.getNodes(token) : undefined}
+            onAdoptNode={adoptCreatedNode}
             onSave={handleSaveNode}
             onReloadNode={reloadEditingNode}
             onTestConnection={handleTestConnection}
@@ -236,16 +256,18 @@ export function NodesPageDialogs({
             </DialogHeader>
             <div className="flex gap-2 px-6">
               <Button
-                variant={fileBrowserTab === "files" ? "default" : "outline"}
+                variant="outline"
                 size="sm"
+                className={cn(fileBrowserTab === "files" && "bg-accent font-medium text-foreground")}
                 aria-pressed={fileBrowserTab === "files"}
                 onClick={() => setFileBrowserTab("files")}
               >
                 {t("nodes.tabFiles")}
               </Button>
               <Button
-                variant={fileBrowserTab === "docker" ? "default" : "outline"}
+                variant="outline"
                 size="sm"
+                className={cn(fileBrowserTab === "docker" && "bg-accent font-medium text-foreground")}
                 aria-pressed={fileBrowserTab === "docker"}
                 onClick={() => setFileBrowserTab("docker")}
               >
@@ -270,8 +292,10 @@ export function NodesPageDialogs({
                   />
                 ) : (
                   <DockerVolumesPanel
+                    key={fileBrowserNode.id}
                     nodeId={fileBrowserNode.id}
                     token={token}
+                    onSelectPath={canOperateNodes ? (path) => openBackupTask(fileBrowserNode.id, path, "files", "docker") : undefined}
                   />
                 )}
               </ErrorBoundary>

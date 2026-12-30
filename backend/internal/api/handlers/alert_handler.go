@@ -163,7 +163,7 @@ func (h *AlertHandler) List(c *gin.Context) {
 	}
 
 	var alerts []model.Alert
-	if err := applyPagination(query, pg).Find(&alerts).Error; err != nil {
+	if err := applyPagination(query, pg).Order("id desc").Find(&alerts).Error; err != nil {
 		respondInternalError(c, err)
 		return
 	}
@@ -736,45 +736,27 @@ func (h *AlertHandler) RetryFailedDeliveries(c *gin.Context) {
 // @Router       /alerts/delivery-stats [get]
 func (h *AlertHandler) DeliveryStats(c *gin.Context) {
 	hours := parseDeliveryStatsHours(c.Query("hours"))
-	from := time.Now().Add(-time.Duration(hours) * time.Hour)
-
-	nodeIDs, needFilter, err := ownershipNodeFilter(c, h.db)
+	visible, err := h.visibleDeliveries(c, time.Now().UTC().Add(-time.Duration(hours)*time.Hour))
 	if err != nil {
 		respondInternalError(c, err)
 		return
 	}
-
-	newStatsQuery := func() *gorm.DB {
-		query := h.db.WithContext(c.Request.Context()).
-			Table("alert_deliveries AS ad").
-			Where("ad.created_at >= ?", from).
-			Where("NOT EXISTS (SELECT 1 FROM alerts AS private_alert WHERE private_alert.id = ad.alert_id AND private_alert.error_code LIKE ?)", alerting.GuidedRecoveryNotificationPrefix+"%").
-			Where("(ad.status = 'sent' OR NOT EXISTS (SELECT 1 FROM alerts AS retired_alert WHERE retired_alert.id = ad.alert_id AND retired_alert.delivery_reason = ?))", "feature_retired")
-		if needFilter {
-			visibleAlerts := h.db.Model(&model.Alert{}).Select("id").Where("node_id IN ?", nodeIDs)
-			visibleAlerts = middleware.DrillAlertVisibility(visibleAlerts, "alerts", middleware.CurrentUserID(c))
-			query = query.Where("ad.alert_id IN (?)", visibleAlerts)
-		}
-		return query
-	}
-
-	totalQuery := newStatsQuery()
 	var totals struct {
 		Sent   int64 `gorm:"column:sent"`
 		Failed int64 `gorm:"column:failed"`
 	}
-	if err := totalQuery.
+	if err := visible.
 		Select("COALESCE(SUM(CASE WHEN ad.status = 'sent' THEN 1 ELSE 0 END), 0) AS sent, COALESCE(SUM(CASE WHEN ad.status = 'failed' THEN 1 ELSE 0 END), 0) AS failed").
 		Scan(&totals).Error; err != nil {
 		respondInternalError(c, err)
 		return
 	}
 
-	byIntQuery := newStatsQuery().
+	byIntQuery := visible.
 		Select("ad.integration_id AS integration_id, COALESCE(i.name, '') AS name, COALESCE(i.type, '') AS type, COALESCE(SUM(CASE WHEN ad.status = 'sent' THEN 1 ELSE 0 END), 0) AS sent, COALESCE(SUM(CASE WHEN ad.status = 'failed' THEN 1 ELSE 0 END), 0) AS failed").
 		Joins("LEFT JOIN integrations AS i ON i.id = ad.integration_id")
 
-	var byIntegration []deliveryStatsByIntegration
+	byIntegration := []deliveryStatsByIntegration{}
 	if err := byIntQuery.
 		Group("ad.integration_id, i.name, i.type").
 		Order("failed DESC, sent DESC, ad.integration_id ASC").

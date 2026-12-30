@@ -46,6 +46,9 @@ export function NodeRecovery({ state }: { state: NodesPageState }) {
         {canOperateNodes && <Button type="button" size="sm" disabled={pendingTests.has(node.id)} onClick={() => void state.onTestNode(node)}>
           {t("accessRecovery.test")}
         </Button>}
+        {canOperateNodes && <Button type="button" variant="outline" size="sm" disabled={state.doctorNodeId === node.id} onClick={() => state.openDoctor(node)}>
+          {t("nodes.doctor")}
+        </Button>}
         {isAdmin && <Button type="button" variant="outline" size="sm" onClick={(event) => state.openEditDialog(node, event.currentTarget)}>
           {t("accessRecovery.edit")}
         </Button>}

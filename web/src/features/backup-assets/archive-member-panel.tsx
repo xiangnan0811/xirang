@@ -135,7 +135,7 @@ export function ArchiveMemberPanel({
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        {runtime.role === "admin" || runtime.role === "operator" ? <StepUpPrerequisiteNotice className="mb-3" /> : null}
+        {runtime.role === "admin" ? <StepUpPrerequisiteNotice className="mb-3" /> : null}
         {entries.length ? (
           <>
             <ul className="divide-y divide-border" aria-label={t("backupAssets.archive.members")}>
@@ -185,9 +185,9 @@ export function ArchiveMemberPanel({
             ) : null}
             {controller.state.error ? (
               <InlineAlert tone="warning" className="mt-3">
-                {t(controller.state.error === "secure_transport_required"
+                {t(backupStepUpErrorKey(controller.state.error) ?? (controller.state.error === "secure_transport_required"
                   ? "backupAssets.errors.secureTransportRequired"
-                  : `backupAssets.archive.error.${controller.state.error}`)}
+                  : `backupAssets.archive.error.${controller.state.error}`))}
                 {controller.state.error === "secure_transport_required" ? (
                   <ContentTransportGuidance authRole={runtime.role} />
                 ) : null}
@@ -261,7 +261,7 @@ function ArchiveMemberRow({
       >
         <Archive className="size-4 shrink-0 text-muted-foreground" aria-hidden />
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium">{entry.displayName}</span>
+          <span className="block text-sm font-medium [overflow-wrap:anywhere]">{entry.displayName}</span>
           <span className="block truncate text-xs text-muted-foreground">
             {entry.mediaType} · {formatBytes(entry.size)}
           </span>

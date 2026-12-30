@@ -66,7 +66,7 @@ const DIALOG_COPY: Record<string, { zh: { button: string; dialog: string }; en: 
     en: { button: "Configure External Storage", dialog: "External Storage Mount Wizard" },
   },
   IntegrationCreateDialog: {
-    zh: { button: "新增通知方式", dialog: "新增通知方式" },
+    zh: { button: "新增通知渠道", dialog: "新增通知渠道" },
     en: { button: "Add Channel", dialog: "Add Notification Channel" },
   },
   EscalationPolicyEditor: {
@@ -114,9 +114,6 @@ function tabLocator(page: Page, path: string): Locator | null {
   if (path.startsWith("/app/reports") && tab) {
     return page.locator(`#reports-tab-${tab}`);
   }
-  if (path.startsWith("/app/settings") && tab) {
-    return page.locator(`#settings-tab-${tab}`);
-  }
   if (path.startsWith("/app/backups/")) {
     const section = path.split("/")[3];
     return page.locator(`#backups-${section}-tab`);
@@ -128,6 +125,15 @@ async function waitForShell(page: Page, scenario: WalkthroughScenario): Promise<
   const heading = page.locator("h1").first();
   await expect(heading).toBeAttached();
   await expect(heading).not.toHaveText(/^\s*$/);
+  const settingsTab = scenario.path.startsWith("/app/settings")
+    ? new URL(scenario.path, "http://127.0.0.1").searchParams.get("tab")
+    : null;
+  if (settingsTab) {
+    // Tabs from the md breakpoint up, one grouped select below it.
+    const phone = (page.viewportSize()?.width ?? 0) < 768;
+    if (phone) await expect(page.locator("#settings-view-select")).toHaveValue(settingsTab);
+    else await expect(page.locator(`#settings-tab-${settingsTab}`)).toHaveAttribute("aria-selected", "true");
+  }
   const tab = tabLocator(page, scenario.path);
   if (tab) {
     await expect(tab).toHaveAttribute("aria-selected", "true");
@@ -181,8 +187,8 @@ async function waitForStandardData(page: Page, scenario: WalkthroughScenario): P
     return;
   }
   if (path === "/app/backups/overview") {
-    await expect(page.getByRole("heading", { name: copy(language, "当前可以做什么", "What you can do now") })).toBeVisible();
-    await expect(page.getByRole("link", { name: copy(language, "浏览备份文件", "Browse backup files") })).toBeVisible();
+    await expect(page.getByRole("heading", { name: copy(language, "查找与恢复", "Find & Restore") })).toBeVisible();
+    await expect(page.getByRole("link", { name: copy(language, "查找备份文件", "Find backup files") })).toBeVisible();
     return;
   }
   if (path === "/app/backups/data") {
@@ -190,7 +196,7 @@ async function waitForStandardData(page: Page, scenario: WalkthroughScenario): P
     return;
   }
   if (path === "/app/backups/recovery") {
-    await expect(page.getByRole("link", { name: copy(language, "浏览恢复点", "Browse recovery points") })).toBeVisible();
+    await expect(page.getByRole("link", { name: copy(language, "查找备份文件", "Find backup files") })).toBeVisible();
     return;
   }
   if (path === "/app/tasks") {
@@ -209,7 +215,7 @@ async function waitForStandardData(page: Page, scenario: WalkthroughScenario): P
     return;
   }
   if (path === "/app/automation-rules") {
-    await expect(page.getByText("自动暂停故障策略", { exact: true })).toBeVisible();
+    await expect(visibleText(page, "自动暂停故障策略")).toBeVisible();
     return;
   }
   if (path === "/app/audit") {
@@ -237,7 +243,7 @@ async function waitForStandardData(page: Page, scenario: WalkthroughScenario): P
     return;
   }
   if (path === "/app/reports?tab=slo") {
-    await expect(page.getByText("生产核心数据库备份成功率", { exact: true })).toBeVisible();
+    await expect(visibleText(page, "生产核心数据库备份成功率")).toBeVisible();
     return;
   }
   if (path === "/app/settings?tab=personal") {
@@ -259,11 +265,16 @@ async function waitForStandardData(page: Page, scenario: WalkthroughScenario): P
     return;
   }
   if (path === "/app/settings?tab=silences") {
-    await expect(page.getByText(SILENCE_NAME, { exact: true })).toBeVisible();
+    // The fixture's window has passed, so the rule sits in the collapsed expired group with nothing to act on.
+    const expired = page.locator("details").filter({ hasText: SILENCE_NAME });
+    await expect(expired).not.toHaveAttribute("open", "");
+    await expired.locator("summary").click();
+    await expect(expired.getByText(SILENCE_NAME, { exact: true })).toBeVisible();
+    await expect(expired.getByRole("button")).toHaveCount(0);
     return;
   }
   if (path === "/app/settings?tab=escalation") {
-    await expect(page.getByText("生产 P0 故障升级流", { exact: true })).toBeVisible();
+    await expect(visibleText(page, "生产 P0 故障升级流")).toBeVisible();
     return;
   }
   if (path === "/app/settings?tab=system") {
@@ -271,7 +282,9 @@ async function waitForStandardData(page: Page, scenario: WalkthroughScenario): P
     return;
   }
   if (path === "/app/settings?tab=maintenance") {
-    await expect(page.getByText(SELF_BACKUP_FILENAME, { exact: true })).toBeVisible();
+    // The checksum summary repeats the filename for screen readers, so look only at the row's own filename.
+    const row = `[data-backup-row="${SELF_BACKUP_FILENAME}"]`;
+    await expect(page.locator(`${row} > p, ${row} > td`).filter({ hasText: SELF_BACKUP_FILENAME })).toBeVisible();
     return;
   }
   if (path === "/app/more") {
@@ -283,11 +296,11 @@ async function waitForStandardData(page: Page, scenario: WalkthroughScenario): P
 
 async function waitForEmptyState(page: Page, path: string): Promise<void> {
   const emptyText: Record<string, string> = {
-    // 空态夹具返回空库存，节点页显示“还没有节点”；“当前筛选条件下暂无节点”只用于有节点但都被筛掉的情况。
+    // 空态夹具返回空库存，节点/策略/任务页显示“还没有…”；“没有符合条件…”只用于有数据但都被筛掉的情况。
     "/app/nodes": "还没有节点",
     "/app/ssh-keys": "当前还没有 SSH Key",
-    "/app/policies": "暂无匹配策略",
-    "/app/tasks": "当前筛选条件下没有任务",
+    "/app/policies": "还没有策略",
+    "/app/tasks": "还没有任务",
     "/app/notifications": "当前筛选条件下没有待处理通知",
     "/app/automation-rules": "暂无自动化规则",
     "/app/credentials": "暂无凭据",
@@ -301,8 +314,11 @@ async function waitForEmptyState(page: Page, path: string): Promise<void> {
 }
 
 async function waitForLongString(page: Page, path: string): Promise<void> {
-  const marker = path === "/app/nodes" ? LONG_NODE : LONG_TASK;
-  await expect(visibleText(page, marker, false)).toBeVisible();
+  if (path === "/app/nodes") {
+    await expect(visibleText(page, LONG_NODE, false)).toBeVisible();
+    return;
+  }
+  await expect(page.getByRole("heading", { level: 2, name: LONG_TASK }).filter({ visible: true })).toBeVisible();
 }
 
 async function waitForErrorChrome(page: Page, path: string): Promise<void> {

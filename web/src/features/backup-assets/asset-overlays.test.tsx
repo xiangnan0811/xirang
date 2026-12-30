@@ -3,6 +3,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import { formatTime } from "@/lib/date-utils";
 import type {
   BackupAssetFavorite,
   BackupAssetRecentAccess,
@@ -61,7 +62,7 @@ describe("AssetOverlays", () => {
     const executeButtons = screen.getAllByRole("button", { name: /Run saved search|执行保存搜索/ });
     expect(executeButtons[0]).toBeEnabled();
     expect(executeButtons[1]).toBeDisabled();
-    expect(screen.getAllByText("2026-07-19 00:00")).toHaveLength(2);
+    expect(screen.getAllByText(formatTime("2026-07-19T00:00:00Z"))).toHaveLength(2);
     expect(screen.getByText(/Recovery point expired|恢复点已过期/)).toBeInTheDocument();
     await user.click(
       screen.getByRole("button", { name: /^(Save current search|保存当前搜索)$/ })

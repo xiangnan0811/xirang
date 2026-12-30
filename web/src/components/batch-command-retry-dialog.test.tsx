@@ -81,7 +81,7 @@ describe("BatchCommandRetryDialog", () => {
     cleanup();
 
     const saving = renderRetryDialog({ rows: [singleRow], saving: true });
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     await user.click(screen.getByRole("button", { name: "取消" }));
     expect(saving.onOpenChange).not.toHaveBeenCalled();
     expect(screen.getByText("正在提交重试，请保持窗口打开。关闭不会取消已经发出的请求。")).toBeInTheDocument();

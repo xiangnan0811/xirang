@@ -23,6 +23,7 @@ import type { AuthRole } from "@/context/auth-context.shared";
 import { AppShell } from "@/components/layout/app-shell";
 import { AuditPage } from "@/pages/audit-page";
 import { AutomationRulesPage } from "@/pages/automation-rules-page";
+import { BackupsDataPage } from "@/pages/backups-page.data";
 import { CredentialsPage } from "@/pages/credentials-page";
 import { CredentialAuditPage } from "@/pages/credential-audit-page";
 import { CredentialAccessGrantsPage } from "@/pages/credential-access-grants-page";
@@ -50,9 +51,16 @@ const mocks = vi.hoisted(() => {
   };
   const listeners = new Set<() => void>();
   return {
-    toastInfo: vi.fn<(message: string, options: { id: string }) => void>(),
+    toastInfo: vi.fn<(message: string, options: { id: string; duration: number }) => void>(),
     toastDismiss: vi.fn<(id?: string) => void>(),
     toastError: vi.fn<(message: string) => void>(),
+    emptyNodes: [] as never[],
+    emptyPolicies: [] as never[],
+    emptyTasks: [] as never[],
+    refresh: vi.fn(),
+    refreshPolicies: vi.fn(),
+    refreshTasks: vi.fn(),
+    setGlobalSearch: vi.fn(),
     auth: {
       get: () => state,
       set(next: Partial<AuthState>) {
@@ -77,7 +85,19 @@ vi.mock("@/components/ui/toast-sonner", () => ({
 }));
 
 vi.mock("@/hooks/use-console-data", () => ({
-  useConsoleData: () => ({ globalSearch: "", setGlobalSearch: vi.fn(), refresh: vi.fn(), loading: false, nodes: [], overview: { activePolicies: 0 }, warning: null }),
+  useConsoleData: () => ({
+    globalSearch: "",
+    setGlobalSearch: mocks.setGlobalSearch,
+    refresh: mocks.refresh,
+    refreshPolicies: mocks.refreshPolicies,
+    refreshTasks: mocks.refreshTasks,
+    loading: false,
+    nodes: mocks.emptyNodes,
+    policies: mocks.emptyPolicies,
+    tasks: mocks.emptyTasks,
+    overview: { activePolicies: 0 },
+    warning: null,
+  }),
 }));
 vi.mock("@/hooks/use-persistent-state", () => ({
   usePersistentState: <T,>(_: string, initialValue: T) => React.useState(initialValue),
@@ -134,6 +154,8 @@ function shellTree(initialEntries: InitialEntry[]) {
             <Route path="credentials" element={<CredentialsPage />} />
             <Route path="credential-audit" element={<CredentialAuditPage />} />
             <Route path="credential-access-grants" element={<CredentialAccessGrantsPage />} />
+            <Route path="backups/data" element={<BackupsDataPage />} />
+            <Route path="backups/overview" element={<p>Backup overview destination</p>} />
           </Route>
         </Routes>
       </MemoryRouter>
@@ -163,7 +185,15 @@ function noticeIds(): string[] {
   return mocks.toastInfo.mock.calls.map(([, options]) => options.id);
 }
 
-const deniedText = () => i18n.t("navigation.accessDenied");
+const DENIED_TEXT: Record<(typeof DENIED_PATHS)[number], string> = {
+  "/app/audit": "操作审计仅管理员可查看，已返回概览。",
+  "/app/automation-rules": "自动化规则仅管理员可查看，已返回概览。",
+  "/app/credentials": "应用凭据仅管理员可查看，已返回概览。",
+  "/app/credential-audit": "凭据审计仅管理员可查看，已返回概览。",
+  "/app/credential-access-grants": "临时授权仅管理员可查看，已返回概览。",
+};
+/** Stays on screen until it is closed. */
+const lasting = { id: expect.stringMatching(/^access-denied:.+/), duration: Infinity, className: "access-denied-toast" };
 
 function respondWithEmptyRestrictedLists() {
   fetchSpy.mockImplementation(async (input) => {
@@ -219,7 +249,7 @@ describe("access-denied navigation", () => {
       const view = render(shellTree([path]));
 
       await waitFor(() => expect(mocks.toastInfo).toHaveBeenCalledTimes(1));
-      expect(mocks.toastInfo).toHaveBeenCalledWith(deniedText(), { id: expect.stringMatching(/^access-denied:.+/) });
+      expect(mocks.toastInfo).toHaveBeenCalledWith(DENIED_TEXT[path], lasting);
       expect(probe.location.pathname).toBe("/app/overview");
       await waitFor(() => expect(probe.location.state).toBeNull());
       expect(await screen.findByText("Overview destination")).toBeInTheDocument();
@@ -286,7 +316,36 @@ describe("access-denied navigation", () => {
     });
     await waitFor(() => expect(mocks.toastInfo).toHaveBeenCalledTimes(2));
     expect(new Set(noticeIds()).size).toBe(2);
-    expect(mocks.toastInfo).toHaveBeenLastCalledWith(deniedText(), { id: expect.stringMatching(/^access-denied:/) });
+    expect(mocks.toastInfo).toHaveBeenLastCalledWith(DENIED_TEXT["/app/credentials"], lasting);
+  });
+
+  it("tells a viewer why the backup files page opened the backup overview, once per visit", async () => {
+    signIn("token-a", "viewer");
+    render(shellTree(["/app/backups/data?view=search"]));
+    expect(await screen.findByText("Backup overview destination")).toBeInTheDocument();
+    await waitFor(() => expect(mocks.toastInfo).toHaveBeenCalledTimes(1));
+    expect(mocks.toastInfo).toHaveBeenCalledWith("当前账号不能浏览备份文件，已打开备份概览。", lasting);
+
+    act(() => mocks.auth.set({}));
+    act(() => {
+      void probe.navigate("/app/settings");
+    });
+    act(() => {
+      void probe.navigate("/app/backups/overview", { replace: true });
+    });
+    await settle(50);
+    expect(mocks.toastInfo).toHaveBeenCalledTimes(1);
+
+    signIn("token-b", "viewer");
+    expect(mocks.toastDismiss).toHaveBeenCalledWith(noticeIds()[0]);
+  });
+
+  it("opens the backup overview silently while the role is unconfirmed", async () => {
+    signIn("token-a", null);
+    render(shellTree(["/app/backups/data"]));
+    expect(await screen.findByText("Backup overview destination")).toBeInTheDocument();
+    await settle(50);
+    expect(mocks.toastInfo).not.toHaveBeenCalled();
   });
 
   it("strips a refreshed or forged notice without toasting and keeps the rest of the location", async () => {

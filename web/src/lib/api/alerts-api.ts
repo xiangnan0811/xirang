@@ -8,6 +8,7 @@ import type {
   AlertRecord
 } from "@/types/domain";
 import i18n from "@/i18n";
+import { composedSourceErrorSummary } from "@/lib/composed-source-error";
 import { formatTime, parseNumericId, request, type PaginatedEnvelope, unwrapPaginated } from "./core";
 
 type AlertResponse = {
@@ -27,6 +28,7 @@ type AlertResponse = {
 };
 
 type AlertDeliveryResponse = {
+  decision?: string;
   id: number;
   alert_id: number;
   integration_id: number;
@@ -70,7 +72,7 @@ type DeliveryStatsResponse = {
   total_sent: number;
   total_failed: number;
   success_rate: number;
-  by_integration: DeliveryStatsIntegrationResponse[];
+  by_integration: DeliveryStatsIntegrationResponse[] | null;
 };
 
 function mapAlert(row: AlertResponse): AlertRecord {
@@ -85,7 +87,7 @@ function mapAlert(row: AlertResponse): AlertRecord {
     severity: row.severity,
     status: row.status,
     errorCode: row.error_code,
-    message: row.message,
+    message: composedSourceErrorSummary(row.message) ?? row.message,
     triggeredAt: formatTime(row.triggered_at),
     retryable: row.retryable
   };
@@ -114,6 +116,7 @@ export function mapAlertDelivery(row: AlertDeliveryResponse): AlertDeliveryRecor
     alertId: `alert-${row.alert_id}`,
     integrationId: `int-${row.integration_id}`,
     status: mapAlertDeliveryStatus(row.status),
+    decision: row.decision,
     createdAt: formatTime(row.created_at),
     attemptCount: row.attempt_count,
     nextRetryAt: row.next_retry_at ?? null,
@@ -121,38 +124,58 @@ export function mapAlertDelivery(row: AlertDeliveryResponse): AlertDeliveryRecor
   };
 }
 
-function mapDeliveryStats(payload?: DeliveryStatsResponse | null): AlertDeliveryStats {
-  if (!payload) {
-    return {
-      windowHours: 24,
-      totalSent: 0,
-      totalFailed: 0,
-      successRate: 0,
-      byIntegration: []
-    };
-  }
+function isCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
 
+function readAlertPage(payload: PaginatedEnvelope<AlertResponse[]>) {
+  if (!Array.isArray(payload?.data) || !isCount(payload.total) || payload.total < payload.data.length) {
+    throw new Error(i18n.t("notifications.alertStatsLoadFailed"));
+  }
+  return unwrapPaginated(payload);
+}
+
+function mapDeliveryStats(payload: DeliveryStatsResponse, hours: number): AlertDeliveryStats {
+  const hasValidTotals = payload?.window_hours === hours
+    && isCount(payload.total_sent)
+    && isCount(payload.total_failed)
+    && Number.isFinite(payload.success_rate)
+    && payload.success_rate >= 0
+    && payload.success_rate <= 100;
+  const isEmptyNullBreakdown = hasValidTotals
+    && Object.hasOwn(payload, "by_integration")
+    && payload.by_integration === null
+    && payload.total_sent === 0
+    && payload.total_failed === 0
+    && payload.success_rate === 0;
+  if (!hasValidTotals || (!Array.isArray(payload.by_integration) && !isEmptyNullBreakdown)) {
+    throw new Error(i18n.t("notifications.deliveryStatsLoadFailed"));
+  }
   return {
-    windowHours: Number(payload.window_hours || 24),
-    totalSent: Number(payload.total_sent || 0),
-    totalFailed: Number(payload.total_failed || 0),
-    successRate: Number(payload.success_rate || 0),
-    byIntegration: Array.isArray(payload.by_integration)
-      ? payload.by_integration.map((item) => {
-          const sent = Number(item.sent || 0);
-          const failed = Number(item.failed || 0);
-          const total = sent + failed;
-          const successRate = total > 0 ? Number(((sent / total) * 100).toFixed(1)) : 0;
-          return {
-            integrationId: `int-${item.integration_id}`,
-            name: item.name || `integration-${item.integration_id}`,
-            type: item.type || "webhook",
-            sent,
-            failed,
-            successRate
-          };
-        })
-      : []
+    windowHours: payload.window_hours,
+    totalSent: payload.total_sent,
+    totalFailed: payload.total_failed,
+    successRate: payload.success_rate,
+    byIntegration: payload.by_integration === null
+      ? []
+      : payload.by_integration.map((item) => {
+        if (item === null || typeof item !== "object") {
+          throw new Error(i18n.t("notifications.deliveryStatsLoadFailed"));
+        }
+        const { sent, failed } = item;
+        if (!isCount(sent) || !isCount(failed) || !isCount(item.integration_id)) {
+          throw new Error(i18n.t("notifications.deliveryStatsLoadFailed"));
+        }
+        const total = sent + failed;
+        return {
+          integrationId: `int-${item.integration_id}`,
+          name: item.name || `integration-${item.integration_id}`,
+          type: item.type,
+          sent,
+          failed,
+          successRate: total > 0 ? Number(((sent / total) * 100).toFixed(1)) : 0,
+        };
+      }),
   };
 }
 
@@ -162,7 +185,7 @@ export function createAlertsApi() {
       // 后端 /alerts 返回 paginated envelope（含 total/page/page_size），
       // core.ts 的 request() 会把带 total 字段的响应整体透传，所以这里需要 unwrapPaginated 拆出 items。
       const payload = await request<PaginatedEnvelope<AlertResponse[]>>("/alerts", { token, signal: options?.signal });
-      const { items } = unwrapPaginated(payload);
+      const { items } = readAlertPage(payload);
       return items.map((row) => mapAlert(row));
     },
 
@@ -171,6 +194,7 @@ export function createAlertsApi() {
       options?: {
         page?: number;
         pageSize?: number;
+        nodeId?: number;
         sortBy?: "triggered_at" | "severity" | "status" | "node_name";
         sortOrder?: "asc" | "desc";
         status?: string;
@@ -182,6 +206,7 @@ export function createAlertsApi() {
       const query = new URLSearchParams();
       if (options?.page) query.set("page", String(options.page));
       if (options?.pageSize) query.set("page_size", String(options.pageSize));
+      if (options?.nodeId) query.set("node_id", String(options.nodeId));
       if (options?.sortBy) query.set("sort_by", options.sortBy);
       if (options?.sortOrder) query.set("sort_order", options.sortOrder);
       if (options?.status) query.set("status", options.status);
@@ -192,7 +217,7 @@ export function createAlertsApi() {
         token,
         signal: options?.signal,
       });
-      const result = unwrapPaginated(payload);
+      const result = readAlertPage(payload);
       return { items: result.items.map(mapAlert), total: result.total, page: result.page, pageSize: result.pageSize };
     },
 
@@ -223,9 +248,12 @@ export function createAlertsApi() {
       return { count: gi.count ?? 1, siblingNodeIds: gi.sibling_node_ids ?? [] };
     },
 
-    async getAlertDeliveries(token: string, alertId: string): Promise<AlertDeliveryRecord[]> {
+    async getAlertDeliveries(token: string, alertId: string, options?: { signal?: AbortSignal }): Promise<AlertDeliveryRecord[]> {
       const numericId = parseNumericId(alertId, "alert");
-      const rows = (await request<AlertDeliveryResponse[]>(`/alerts/${numericId}/deliveries`, { token })) ?? [];
+      const rows = await request<AlertDeliveryResponse[]>(`/alerts/${numericId}/deliveries`, { token, signal: options?.signal });
+      if (!Array.isArray(rows) || rows.some(row => row.alert_id !== numericId || !Number.isSafeInteger(row.id) || row.id <= 0)) {
+        throw new Error(i18n.t("notifications.deliveryLoadFailed"));
+      }
       return rows.map((row) => mapAlertDelivery(row));
     },
 
@@ -236,7 +264,8 @@ export function createAlertsApi() {
       }
       const suffix = query.toString() ? `?${query.toString()}` : "";
       const data = await request<DeliveryStatsResponse>(`/alerts/delivery-stats${suffix}`, { token });
-      return mapDeliveryStats(data);
+      const hours = Number(query.get("hours"));
+      return mapDeliveryStats(data, hours > 0 ? Math.min(hours, 720) : 24);
     },
 
     async ackAlert(token: string, alertId: string): Promise<AlertRecord> {
@@ -297,22 +326,21 @@ export function createAlertsApi() {
         token,
         signal: options?.signal,
       });
-      return {
-        total: Number(data?.total ?? 0),
-        critical: Number(data?.critical ?? 0),
-        warning: Number(data?.warning ?? 0),
-      };
+      if (!isCount(data?.total) || !isCount(data.critical) || !isCount(data.warning) || data.critical + data.warning > data.total) {
+        throw new Error(i18n.t("notifications.alertStatsLoadFailed"));
+      }
+      return data;
     },
 
     async getRecentAlerts(token: string, options?: { limit?: number; signal?: AbortSignal }): Promise<AlertRecord[]> {
       const query = new URLSearchParams();
       query.set("status", "open");
       if (options?.limit) {
-        query.set("limit", String(options.limit));
+        query.set("page_size", String(options.limit));
       }
       // 同 getAlerts：后端返回 paginated envelope。
       const payload = await request<PaginatedEnvelope<AlertResponse[]>>(`/alerts?${query.toString()}`, { token, signal: options?.signal });
-      const { items } = unwrapPaginated(payload);
+      const { items } = readAlertPage(payload);
       return items.map((row) => mapAlert(row));
     },
 

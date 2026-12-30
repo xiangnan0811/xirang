@@ -32,28 +32,27 @@ type RawSLODefinition = {
 }
 
 type RawSLOComplianceResult = {
-  slo_id?: number
+  slo_id?: unknown
   name?: string
   metric_type?: string
   window_start?: string
   window_end?: string
-  threshold?: number
-  observed?: number
-  sample_count?: number
-  error_budget_remaining_pct?: number
-  burn_rate_1h?: number
-  status?: string
+  threshold?: unknown
+  observed?: unknown
+  sample_count?: unknown
+  error_budget_remaining_pct?: unknown
+  burn_rate_1h?: unknown
+  status?: unknown
 }
 
 function mapMetricType(raw?: string): SLOMetricType | null {
   return raw === "success_rate" ? "success_rate" : null
 }
 
-function mapSLOStatus(raw?: string): SLOStatus {
-  if (raw === "healthy" || raw === "warning" || raw === "breached" || raw === "insufficient_data") {
-    return raw
-  }
-  return "insufficient_data"
+const SLO_STATUSES: readonly SLOStatus[] = ["healthy", "warning", "breached", "insufficient_data"]
+
+function isWithin(value: unknown, max: number): value is number {
+  return typeof value === "number" && value >= 0 && value <= max
 }
 
 function mapSLO(row: RawSLODefinition): SLODefinition | null {
@@ -74,21 +73,28 @@ function mapSLO(row: RawSLODefinition): SLODefinition | null {
   }
 }
 
-function mapCompliance(row: RawSLOComplianceResult): SLOComplianceResult | null {
-  const metricType = mapMetricType(row.metric_type)
-  if (!metricType) return null
+/** A required figure that is missing or out of range fails the read; as 0 or "insufficient" it would pass for a result. */
+function mapCompliance(row: RawSLOComplianceResult | null, id: number): SLOComplianceResult {
+  const metricType = mapMetricType(row?.metric_type)
+  const status = SLO_STATUSES.find((value) => value === row?.status)
+  if (!row || !metricType || !status || row.slo_id !== id
+    || !isWithin(row.threshold, 1) || !isWithin(row.observed, 1) || !isWithin(row.error_budget_remaining_pct, 100)
+    || !isWithin(row.sample_count, Number.MAX_SAFE_INTEGER) || !Number.isInteger(row.sample_count)) {
+    throw new Error("Invalid SLO compliance response")
+  }
   return {
-    sloId: Number(row.slo_id) || 0,
+    sloId: id,
     name: String(row.name ?? ""),
     metricType,
     windowStart: String(row.window_start ?? ""),
     windowEnd: String(row.window_end ?? ""),
-    threshold: Number(row.threshold) || 0,
-    observed: Number(row.observed) || 0,
-    sampleCount: Number(row.sample_count) || 0,
-    errorBudgetRemainingPct: Number(row.error_budget_remaining_pct) || 0,
-    burnRate1h: Number(row.burn_rate_1h) || 0,
-    status: mapSLOStatus(row.status),
+    threshold: row.threshold,
+    observed: row.observed,
+    sampleCount: row.sample_count,
+    errorBudgetRemainingPct: row.error_budget_remaining_pct,
+    // The hourly rate is supplementary: when it is unknown, the long-window result still stands.
+    burnRate1h: isWithin(row.burn_rate_1h, Number.MAX_VALUE) ? row.burn_rate_1h : null,
+    status,
   }
 }
 
@@ -142,9 +148,7 @@ export function createSLOApi() {
 
     async getSLOCompliance(token: string, id: number, options?: { signal?: AbortSignal }): Promise<SLOComplianceResult> {
       const row = await request<RawSLOComplianceResult>(`/slos/${id}/compliance`, { token, signal: options?.signal })
-      const mapped = mapCompliance(row)
-      if (!mapped) throw new Error("")
-      return mapped
+      return mapCompliance(row, id)
     },
 
     async getSLOSummary(token: string, options?: { signal?: AbortSignal }): Promise<SLOSummary> {

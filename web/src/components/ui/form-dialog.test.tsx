@@ -1,10 +1,12 @@
 import "@testing-library/jest-dom/vitest";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nextProvider } from "react-i18next";
 import i18n from "@/i18n";
 import { runAxe } from "@/test/a11y-helpers";
+import { useDialogOpenerReturn } from "./dialog-opener";
 import { FormDialog } from "./form-dialog";
 import { Input } from "./input";
 
@@ -74,7 +76,7 @@ describe("FormDialog", () => {
     renderDialog(vi.fn(), { saving: true, lockWhileSaving: true, onOpenChange });
 
     expect(screen.getByRole("button", { name: /Cancel|取消/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Close|关闭/ })).toBeDisabled();
     await user.keyboard("{Escape}");
     expect(onOpenChange).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog")).toContainElement(document.activeElement as HTMLElement);
@@ -118,6 +120,45 @@ describe("FormDialog", () => {
 
     await user.type(screen.getByLabelText("Name"), "maintenance{Enter}");
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("forwards onOpenAutoFocus and onCloseAutoFocus so callers can capture and restore the opener", async () => {
+    const user = userEvent.setup();
+
+    function ControlledHarness() {
+      const [open, setOpen] = useState(false);
+      const opener = useDialogOpenerReturn(open);
+      return (
+        <I18nextProvider i18n={i18n}>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open form
+          </button>
+          <FormDialog
+            open={open}
+            onOpenChange={setOpen}
+            title="Create silence"
+            description="Create a silence window so matching alerts stay quiet."
+            saving={false}
+            onSubmit={vi.fn()}
+            submitLabel="Create"
+            onOpenAutoFocus={opener.onOpenAutoFocus}
+            onCloseAutoFocus={opener.onCloseAutoFocus}
+          >
+            <label htmlFor="controlled-dialog-name">Name</label>
+            <Input id="controlled-dialog-name" name="name" />
+          </FormDialog>
+        </I18nextProvider>
+      );
+    }
+
+    render(<ControlledHarness />);
+    const trigger = screen.getByRole("button", { name: "Open form" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 
   it("has no axe violations", async () => {

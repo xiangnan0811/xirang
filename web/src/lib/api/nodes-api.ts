@@ -314,6 +314,9 @@ export function createNodesApi() {
           expiry_date: input.expiryDate ?? undefined,
         }
       });
+      if (!row || typeof row !== "object" || !Number.isSafeInteger(row.id) || row.id <= 0) {
+        throw new Error("invalid node create response");
+      }
       return mapNode(row);
     },
 

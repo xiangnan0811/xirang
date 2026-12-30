@@ -1,5 +1,6 @@
 import * as React from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -105,6 +106,7 @@ const DialogDescription = React.forwardRef<
 DialogDescription.displayName = DialogPrimitive.Description.displayName;
 
 function DialogCloseButton({ className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  const { t } = useTranslation();
   return (
     <DialogPrimitive.Close
       className={cn(
@@ -116,7 +118,7 @@ function DialogCloseButton({ className, ...props }: React.ButtonHTMLAttributes<H
       {...props}
     >
       <X className="size-4" aria-hidden />
-      <span className="sr-only">Close</span>
+      <span className="sr-only">{t("common.close")}</span>
     </DialogPrimitive.Close>
   );
 }

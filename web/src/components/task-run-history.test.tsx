@@ -37,7 +37,7 @@ describe("task run history", () => {
     expect(await row(2)).toHaveTextContent("耗时：0ms");
     expect(await row(2)).toHaveTextContent("执行前已取消");
     expect(await row(1)).toHaveTextContent("耗时：0ms");
-    expect(await row(1)).toHaveTextContent("具体原因见执行日志");
+    expect(await row(1)).toHaveTextContent("未能自动识别失败原因");
     expect(await row(1)).not.toHaveTextContent("/private/path");
   });
 

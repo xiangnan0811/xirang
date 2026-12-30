@@ -4,6 +4,11 @@ import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Button } from "@/components/ui/button";
+import {
+  useDialogOpenerReturn,
+  type DialogCloseAutoFocus,
+  type DialogOpenAutoFocus,
+} from "@/components/ui/dialog-opener";
 import { FormDialog } from "@/components/ui/form-dialog";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -59,6 +64,8 @@ export type CreateSilenceDialogProps = {
   onCreated: () => void;
   token: string;
   initialMatch?: QuickSilenceMatch;
+  onOpenAutoFocus?: DialogOpenAutoFocus;
+  onCloseAutoFocus?: DialogCloseAutoFocus;
 };
 
 function pad2(value: number): string {
@@ -251,9 +258,12 @@ export function CreateSilenceDialog({
   onCreated,
   token,
   initialMatch,
+  onOpenAutoFocus,
+  onCloseAutoFocus,
 }: CreateSilenceDialogProps): ReactElement | null {
   const { t } = useTranslation();
   const { token: authToken, role } = useAuth();
+  const opener = useDialogOpenerReturn(open);
   const quick = initialMatch !== undefined;
   const quickNodeId = initialMatch?.nodeId;
   const quickCategory = initialMatch?.category;
@@ -545,6 +555,8 @@ export function CreateSilenceDialog({
     ? formatWindowSummary(startInstant, endInstant, t)
     : null;
 
+  const authInvalidated = sealed || role !== "admin" || !authToken || authToken !== token || isAuthTransitionActive();
+
   return (
     <FormDialog
       open={open}
@@ -556,6 +568,18 @@ export function CreateSilenceDialog({
       onSubmit={handleSubmit}
       submitLabel={t("silences.create")}
       savingLabel={submitting ? t("silences.creating") : t("silences.quick.submitLocked")}
+      onOpenAutoFocus={(event) => {
+        opener.onOpenAutoFocus(event);
+        onOpenAutoFocus?.(event);
+      }}
+      onCloseAutoFocus={(event) => {
+        if (onCloseAutoFocus) {
+          opener.discard();
+          onCloseAutoFocus(event);
+          return;
+        }
+        opener.restore(event, { skip: authInvalidated });
+      }}
     >
       {initialMatch ? (
         <div className="min-w-0 space-y-2">

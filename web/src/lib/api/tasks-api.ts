@@ -75,6 +75,7 @@ export type TaskResponse = {
   enabled?: boolean;
   skip_next?: boolean;
   has_active_run?: boolean;
+  has_queued_execution?: boolean;
   archived_at?: string | null;
   progress?: number;
   rsync_publication?: RawRsyncPublicationSummary;
@@ -730,6 +731,7 @@ function mapTask(row: TaskResponse, index: number, readProjection = false): Task
     hasActiveRun: typeof row.has_active_run === "boolean"
       ? row.has_active_run
       : readProjection && activeProgress !== undefined ? true : undefined,
+    hasQueuedExecution: typeof row.has_queued_execution === "boolean" ? row.has_queued_execution : undefined,
     archived: row.archived_at === null ? false : typeof row.archived_at === "string" ? row.archived_at.trim() !== "" : undefined,
     isRemoteNode: node.isRemoteNode,
     startedAt: optionalFormattedTime(row.last_run_at) ?? "—",

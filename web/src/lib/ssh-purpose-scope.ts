@@ -2,22 +2,37 @@
 export const RETIRED_SSH_PURPOSES = ["probe", "node_logs"] as const;
 
 /**
- * Purposes a new restriction may suggest.
- * Retired tokens are absent on purpose: suggesting them would create a new execution scope.
+ * Every current purpose the service knows, grouped by what an administrator decides about.
+ * Retired tokens are absent on purpose: offering them would create a new execution scope.
  */
-export const SSH_PURPOSE_SUGGESTIONS = [
-  "terminal",
-  "task_command",
-  "task_backup",
-  "task_restore",
-  "node_test",
-  "batch_command",
-  "file_browser",
-  "snapshot",
-  "node_migration",
+export const SSH_PURPOSE_GROUPS = [
+  {
+    id: "operate",
+    purposes: ["node_test", "ssh_key_test", "terminal", "file_browser", "docker_volumes", "task_command", "batch_command"],
+  },
+  {
+    id: "backup",
+    purposes: ["task_backup", "task_hook", "snapshot", "snapshot_diff", "integrity_check", "retention"],
+  },
+  { id: "restore", purposes: ["task_restore", "drill", "node_migration"] },
+  { id: "repository", purposes: ["repository_probe", "repository_list", "repository_read"] },
+  {
+    id: "recovery",
+    purposes: [
+      "recovery_preflight",
+      "recovery_write",
+      "recovery_verify",
+      "recovery_result_read",
+      "recovery_cleanup",
+      "recovery_reconcile",
+      "recovery_target_root_registration",
+    ],
+  },
+  { id: "manage", purposes: ["ssh_key_export"] },
 ] as const;
 
 const retiredPurposes = new Set<string>(RETIRED_SSH_PURPOSES);
+const offeredPurposes = new Set<string>(SSH_PURPOSE_GROUPS.flatMap((group) => group.purposes));
 
 export function splitSSHPurposes(raw: string | null | undefined): string[] {
   const trimmed = String(raw ?? "").trim();
@@ -60,6 +75,11 @@ export function preserveSSHPurposeScope(raw: string | null | undefined): string 
 
 export function retiredSSHPurposesIn(raw: string | null | undefined): string[] {
   return splitSSHPurposes(raw).filter((purpose) => retiredPurposes.has(purpose));
+}
+
+/** Stored purposes outside the offered groups, retired or unknown to this console; they are shown and kept. */
+export function unofferedSSHPurposesIn(raw: string | null | undefined): string[] {
+  return splitSSHPurposes(raw).filter((purpose) => !offeredPurposes.has(purpose));
 }
 
 /**

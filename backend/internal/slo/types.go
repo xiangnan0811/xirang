@@ -23,7 +23,7 @@ type Compliance struct {
 	Observed                float64   `json:"observed"`
 	SampleCount             int       `json:"sample_count"`
 	ErrorBudgetRemainingPct float64   `json:"error_budget_remaining_pct"`
-	BurnRate1h              float64   `json:"burn_rate_1h"`
+	BurnRate1h              *float64  `json:"burn_rate_1h"` // nil when the past hour has no runs
 	Status                  Status    `json:"status"`
 }
 

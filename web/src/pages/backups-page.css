@@ -4,6 +4,11 @@
  * utilities layer so the cascade matches the Tailwind classes they replace.
  */
 @layer utilities {
+  .dark .backup-asset-select input[type="checkbox"],
+  .dark [id^="backups-"][id$="-panel"] input[type="checkbox"] {
+    color-scheme: dark;
+  }
+
   .backup-split-handle {
     cursor: col-resize;
   }
@@ -51,5 +56,30 @@
 
   .backup-asset-row[data-selected="true"] {
     background-color: hsl(var(--primary) / 0.08);
+  }
+
+  /* Keep mobile selection actions docked above bottom navigation so checking a row never shifts the list. */
+  @media (max-width: 639px) {
+    .backup-bulk-bar-slot,
+    .backup-bulk-bar-controls {
+      display: contents;
+    }
+
+    .backup-bulk-bar {
+      position: fixed;
+      inset-inline: 0;
+      bottom: calc(60px + env(safe-area-inset-bottom, 0px));
+      z-index: 30;
+      border-radius: 0;
+      border-inline: 0;
+      border-bottom: 0;
+      background-color: hsl(var(--card));
+      box-shadow: 0 -4px 16px -4px hsl(var(--foreground) / 0.08);
+      padding: 0.5rem 0.75rem;
+    }
+
+    .backup-browser-has-selection {
+      padding-bottom: 6rem;
+    }
   }
 }

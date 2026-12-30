@@ -87,6 +87,8 @@ export function PlanReceipt({ item, onResume, onRetired }: {
     forgetPlan(item);
   };
   const stopped = receipt?.status === "expired" || receipt?.status === "blocked";
+  // A draft plan can only go on where its restore form can open; elsewhere it can still be looked up or dropped.
+  const continuable = receipt?.status !== "resume" || onResume !== undefined;
   return (
     <div className="grid min-w-0 gap-2">
       <InlineAlert className="[overflow-wrap:anywhere]" tone={receipt && !stopped ? "info" : "warning"}>
@@ -96,7 +98,7 @@ export function PlanReceipt({ item, onResume, onRetired }: {
             ? t(receipt.status === "blocked" ? "backupAssets.recovery.receipt.blocked" : "backupAssets.recovery.receipt.expired")
             : t("backupAssets.recovery.receipt.found", { id: receipt.plan.id })}
       </InlineAlert>
-      {!stopped && !retry ? <Button type="button" variant="outline" disabled={receipt === undefined}
+      {!stopped && !retry && continuable ? <Button type="button" variant="outline" disabled={receipt === undefined}
         onClick={receipt ? resume : () => run.current?.()}>
         {receipt ? t("backupAssets.recovery.receipt.continue") : t("backupAssets.recovery.receipt.check")}
       </Button> : null}

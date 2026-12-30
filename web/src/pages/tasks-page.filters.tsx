@@ -16,6 +16,7 @@ import type { TaskSortBy, TaskStatusFilter } from "@/pages/tasks-page.utils";
 import type { NodeRecord } from "@/types/domain";
 
 export type TasksFiltersProps = {
+  statsUnavailable?: boolean;
   viewMode: "cards" | "list";
   onViewModeChange: (mode: "cards" | "list") => void;
   keyword: string;
@@ -47,6 +48,7 @@ export type TasksFiltersProps = {
 };
 
 export function TasksFilters({
+  statsUnavailable = false,
   viewMode,
   onViewModeChange,
   keyword,
@@ -80,7 +82,7 @@ export function TasksFilters({
 
   return (
     <>
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5 md:gap-2">
         <ViewModeToggle
           className="hidden md:inline-flex"
           value={viewMode}
@@ -148,10 +150,10 @@ export function TasksFilters({
 
       <FilterPanel
         sticky={false}
-        className="grid grid-cols-2 items-center gap-3 border-0 bg-transparent p-0 md:grid-cols-3 xl:grid-cols-[2fr_1fr_1fr_1fr]"
+        className="grid grid-cols-1 items-center gap-2 border-0 bg-transparent p-0 min-[360px]:grid-cols-2 md:grid-cols-3 md:gap-3 xl:grid-cols-[2fr_1fr_1fr_1fr]"
       >
         <SearchInput
-          containerClassName="w-full col-span-2 md:col-span-3 xl:col-span-1"
+          containerClassName="w-full min-[360px]:col-span-2 md:col-span-3 xl:col-span-1"
           placeholder={t("tasks.searchPlaceholder")}
           value={keyword}
           onChange={(event) => setKeyword(event.target.value)}
@@ -193,7 +195,7 @@ export function TasksFilters({
         </Select>
 
         <Select
-          containerClassName="w-full col-span-2 md:col-span-1"
+          containerClassName="w-full min-[360px]:col-span-2 md:col-span-1"
           aria-label={t("tasks.sortAriaLabel")}
           value={sortBy}
           onChange={(event) => setSortBy(event.target.value as TaskSortBy)}
@@ -205,32 +207,36 @@ export function TasksFilters({
         </Select>
       </FilterPanel>
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <FilterSummary filtered={filteredCount} total={totalCount} unit={t("tasks.taskUnit")} />
-        {canWriteTasks && hiddenSelectedCount > 0 ? (
-          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" role="status">
-            <span>{t("tasks.hiddenSelectedHint", { count: hiddenSelectedCount })}</span>
-            <Button
-              type="button"
-              variant="link"
-              size="sm"
-              className="h-auto p-0 text-xs"
-              onClick={onKeepVisibleSelection}
-            >
-              {t("tasks.keepVisibleSelection")}
-            </Button>
-            <Button
-              type="button"
-              variant="link"
-              size="sm"
-              className="h-auto p-0 text-xs text-muted-foreground"
-              onClick={onClearSelection}
-            >
-              {t("tasks.clearSelection")}
-            </Button>
-          </div>
-        ) : null}
-      </div>
+      {!statsUnavailable || (canWriteTasks && hiddenSelectedCount > 0) ? (
+        <div className="flex flex-wrap items-center justify-between gap-1.5 md:gap-2">
+          {!statsUnavailable ? (
+            <FilterSummary filtered={filteredCount} total={totalCount} unit={t("tasks.taskUnit")} />
+          ) : null}
+          {canWriteTasks && hiddenSelectedCount > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" role="status">
+              <span>{t("tasks.hiddenSelectedHint", { count: hiddenSelectedCount })}</span>
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="h-auto p-0 text-xs"
+                onClick={onKeepVisibleSelection}
+              >
+                {t("tasks.keepVisibleSelection")}
+              </Button>
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="h-auto p-0 text-xs text-muted-foreground"
+                onClick={onClearSelection}
+              >
+                {t("tasks.clearSelection")}
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </>
   );
 }

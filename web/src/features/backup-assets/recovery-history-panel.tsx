@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -53,6 +53,10 @@ export interface RecoveryHistoryPanelProps {
   recoveryPointId?: string;
   /** Test seam for the polling interval; 0 disables polling. */
   refreshMs?: number;
+  /** Heading level for the surface header (h2 when top-level, h3 under route evidence). */
+  headingLevel?: "h2" | "h3";
+  /** Primary action placed in the history header, such as browsing recovery points. */
+  headerAction?: ReactNode;
 }
 
 function shortId(value: string): string {
@@ -89,7 +93,14 @@ function failureMessage(t: TFunction, failure: RecoveryHistoryFailure): string {
  * The signed-in admin's own guided restores, across devices: in-progress and finished, filterable and paged.
  * Read-only; every row links to the guided job detail, which stays the authority for the outcome.
  */
-export function RecoveryHistoryPanel({ token, taskId, recoveryPointId, refreshMs }: RecoveryHistoryPanelProps) {
+export function RecoveryHistoryPanel({
+  token,
+  taskId,
+  recoveryPointId,
+  refreshMs,
+  headingLevel = "h3",
+  headerAction,
+}: RecoveryHistoryPanelProps) {
   const { t } = useTranslation();
   const ids = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -111,6 +122,7 @@ export function RecoveryHistoryPanel({ token, taskId, recoveryPointId, refreshMs
   const [q, setQ] = useState("");
   const [pointFilter, setPointFilter] = useState(recoveryPointId);
   const [taskFilter, setTaskFilter] = useState(taskId);
+  const [extraFiltersOpen, setExtraFiltersOpen] = useState(false);
 
   useEffect(() => {
     const trimmed = searchInput.trim();
@@ -168,18 +180,21 @@ export function RecoveryHistoryPanel({ token, taskId, recoveryPointId, refreshMs
 
   const searchId = `${ids}-search`;
   const searchHintId = `${ids}-search-hint`;
+  const extraFiltersId = `${ids}-extra-filters`;
   const nodeSelectId = `${ids}-node`;
   const fromId = `${ids}-from`;
   const toId = `${ids}-to`;
   const rangeHintId = `${ids}-range-hint`;
   const panelId = `${ids}-panel`;
+  const extraFilterCount = (nodeId !== "" ? 1 : 0) + (fromDay !== "" ? 1 : 0) + (toDay !== "" ? 1 : 0);
+  const showExtraFilters = extraFiltersOpen || rangeInvalid;
 
   return (
     <DataSurface aria-labelledby={RECOVERY_HISTORY_HEADING_ID}>
       <DataSurfaceHeader
-        headingLevel="h3"
+        headingLevel={headingLevel}
         title={(
-          <span id={RECOVERY_HISTORY_HEADING_ID} tabIndex={-1} className="inline-flex items-center gap-2 outline-none">
+          <span id={RECOVERY_HISTORY_HEADING_ID} tabIndex={-1} className="inline-flex flex-wrap items-center gap-2 outline-none">
             {t(`${H}.title`)}
             {view !== null && view.activeCount > 0 ? (
               <Badge tone="info">{t(`${H}.activeSummary`, { count: view.activeCount })}</Badge>
@@ -209,6 +224,7 @@ export function RecoveryHistoryPanel({ token, taskId, recoveryPointId, refreshMs
               )}
               {history.loading && view !== null ? t(`${H}.refreshing`) : t(`${H}.refresh`)}
             </Button>
+            {headerAction}
           </div>
         )}
       />
@@ -217,7 +233,7 @@ export function RecoveryHistoryPanel({ token, taskId, recoveryPointId, refreshMs
           <div
             role="tablist"
             aria-label={t(`${H}.tabs.label`)}
-            className="inline-flex w-full max-w-md rounded-lg border border-border bg-muted/40 p-1 sm:w-auto"
+            className="inline-flex w-full min-w-0 max-w-md overflow-x-auto rounded-lg border border-border bg-muted/40 p-1 sm:w-auto"
           >
             {STATUS_TABS.map((tab, index) => (
               <button
@@ -255,82 +271,98 @@ export function RecoveryHistoryPanel({ token, taskId, recoveryPointId, refreshMs
               <label htmlFor={searchId} className="text-xs font-medium text-muted-foreground">
                 {t(`${H}.filters.search`)}
               </label>
-              <SearchInput
-                id={searchId}
-                type="search"
-                value={searchInput}
-                placeholder={t(`${H}.filters.searchPlaceholder`)}
-                onChange={(event) => setSearchInput(event.target.value)}
-                aria-invalid={searchTooLong}
-                aria-describedby={searchTooLong ? searchHintId : undefined}
-                className="min-h-11 lg:min-h-9"
-              />
+              <div className="flex min-w-0 gap-2">
+                <SearchInput
+                  id={searchId}
+                  type="search"
+                  value={searchInput}
+                  placeholder={t(`${H}.filters.searchPlaceholder`)}
+                  onChange={(event) => setSearchInput(event.target.value)}
+                  aria-invalid={searchTooLong}
+                  aria-describedby={searchTooLong ? searchHintId : undefined}
+                  className="min-h-11 min-w-0 flex-1 lg:min-h-9"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="touch-target min-h-11 shrink-0 sm:hidden"
+                  aria-expanded={showExtraFilters}
+                  aria-controls={extraFiltersId}
+                  onClick={() => setExtraFiltersOpen((value) => !value)}
+                >
+                  {showExtraFilters ? t(`${H}.filters.hideFilters`) : t("common.moreFilters")}
+                  {extraFilterCount > 0 ? <span className="ml-1 tabular-nums">({extraFilterCount})</span> : null}
+                </Button>
+              </div>
               {searchTooLong ? (
                 <p id={searchHintId} className="text-xs text-[hsl(var(--destructive-text))]">
                   {t(`${H}.filters.searchTooLong`)}
                 </p>
               ) : null}
             </div>
-            <div className="grid min-w-0 gap-1">
-              <label htmlFor={nodeSelectId} className="text-xs font-medium text-muted-foreground">
-                {t(`${H}.filters.node`)}
-              </label>
-              <Select
-                id={nodeSelectId}
-                value={nodeId}
-                onChange={(event) => setNodeId(event.target.value)}
-                disabled={nodes.status !== "ready"}
-                aria-describedby={nodes.status === "error" ? `${nodeSelectId}-hint` : undefined}
-                className="min-h-11 lg:min-h-9"
-              >
-                <option value="">{t(`${H}.filters.allNodes`)}</option>
-                {nodes.status === "ready"
-                  ? nodes.items.map((node) => (
-                    <option key={node.id} value={String(node.id)}>{node.name}</option>
-                  ))
-                  : null}
-              </Select>
-              {nodes.status === "error" ? (
-                <p id={`${nodeSelectId}-hint`} className="text-xs text-muted-foreground">
-                  {t(`${H}.filters.nodesUnavailable`)}
+            <div id={extraFiltersId} className={cn(showExtraFilters ? "contents" : "hidden sm:contents")}>
+              <div className="grid min-w-0 gap-1">
+                <label htmlFor={nodeSelectId} className="text-xs font-medium text-muted-foreground">
+                  {t(`${H}.filters.node`)}
+                </label>
+                <Select
+                  id={nodeSelectId}
+                  value={nodeId}
+                  onChange={(event) => setNodeId(event.target.value)}
+                  disabled={nodes.status !== "ready"}
+                  aria-describedby={nodes.status === "error" ? `${nodeSelectId}-hint` : undefined}
+                  className="min-h-11 lg:min-h-9"
+                >
+                  <option value="">{t(`${H}.filters.allNodes`)}</option>
+                  {nodes.status === "ready"
+                    ? nodes.items.map((node) => (
+                      <option key={node.id} value={String(node.id)}>{node.name}</option>
+                    ))
+                    : null}
+                </Select>
+                {nodes.status === "error" ? (
+                  <p id={`${nodeSelectId}-hint`} className="text-xs text-muted-foreground">
+                    {t(`${H}.filters.nodesUnavailable`)}
+                  </p>
+                ) : null}
+              </div>
+              <div className="grid min-w-0 gap-1">
+                <label htmlFor={fromId} className="text-xs font-medium text-muted-foreground">
+                  {t(`${H}.filters.from`)}
+                </label>
+                <Input
+                  id={fromId}
+                  type="date"
+                  value={fromDay}
+                  max={toDay || undefined}
+                  onChange={(event) => setFromDay(event.target.value)}
+                  aria-invalid={rangeInvalid}
+                  aria-describedby={rangeInvalid ? rangeHintId : undefined}
+                  className="min-h-11 lg:min-h-9"
+                />
+              </div>
+              <div className="grid min-w-0 gap-1">
+                <label htmlFor={toId} className="text-xs font-medium text-muted-foreground">
+                  {t(`${H}.filters.to`)}
+                </label>
+                <Input
+                  id={toId}
+                  type="date"
+                  value={toDay}
+                  min={fromDay || undefined}
+                  onChange={(event) => setToDay(event.target.value)}
+                  aria-invalid={rangeInvalid}
+                  aria-describedby={rangeInvalid ? rangeHintId : undefined}
+                  className="min-h-11 lg:min-h-9"
+                />
+              </div>
+              {rangeInvalid ? (
+                <p id={rangeHintId} className="text-xs text-[hsl(var(--destructive-text))] sm:col-span-2 xl:col-span-4">
+                  {t(`${H}.filters.rangeInvalid`)}
                 </p>
               ) : null}
             </div>
-            <div className="grid min-w-0 gap-1">
-              <label htmlFor={fromId} className="text-xs font-medium text-muted-foreground">
-                {t(`${H}.filters.from`)}
-              </label>
-              <Input
-                id={fromId}
-                type="date"
-                value={fromDay}
-                max={toDay || undefined}
-                onChange={(event) => setFromDay(event.target.value)}
-                aria-invalid={rangeInvalid}
-                aria-describedby={rangeInvalid ? rangeHintId : undefined}
-                className="min-h-11 lg:min-h-9"
-              />
-            </div>
-            <div className="grid min-w-0 gap-1">
-              <label htmlFor={toId} className="text-xs font-medium text-muted-foreground">
-                {t(`${H}.filters.to`)}
-              </label>
-              <Input
-                id={toId}
-                type="date"
-                value={toDay}
-                min={fromDay || undefined}
-                onChange={(event) => setToDay(event.target.value)}
-                aria-invalid={rangeInvalid}
-                aria-describedby={rangeInvalid ? rangeHintId : undefined}
-                className="min-h-11 lg:min-h-9"
-              />
-            </div>
-            {rangeInvalid ? (
-              <p id={rangeHintId} className="text-xs text-[hsl(var(--destructive-text))] sm:col-span-2 xl:col-span-4">
-                {t(`${H}.filters.rangeInvalid`)}
-              </p>
-            ) : null}
           </fieldset>
 
           {pointFilter !== undefined || taskFilter !== undefined || filtered ? (
@@ -550,16 +582,18 @@ function RecoveryHistoryRow({
     <li className="relative grid gap-3 bg-card p-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
       <span aria-hidden className={cn("absolute inset-y-0 left-0 w-1", STATUS_ICON_TONE[status.tone])} />
       <div className="min-w-0 space-y-2">
-        <Badge tone={status.tone}>{t(`${H}.status.${status.key}`)}</Badge>
-        <p className="break-words text-sm font-semibold text-foreground">{name}</p>
-        <dl className="grid gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_minmax(0,1fr)]">
+        <Badge tone={status.tone} className="max-w-full whitespace-normal text-left leading-snug">
+          {t(`${H}.status.${status.key}`)}
+        </Badge>
+        <p className="min-w-0 break-words text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{name}</p>
+        <dl className="grid min-w-0 gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_minmax(0,1fr)]">
           <dt className="text-muted-foreground">{t(`${H}.row.target`)}</dt>
-          <dd className="min-w-0 break-words text-foreground">
+          <dd className="min-w-0 break-words text-foreground [overflow-wrap:anywhere]">
             {nodeName ?? t(`${H}.row.nodeFallback`, { id: item.targetNodeId })}
           </dd>
           <dt className="text-muted-foreground">{t(`${H}.row.destination`)}</dt>
           <dd className="min-w-0">
-            <code className="break-all font-mono text-foreground">{destination}</code>
+            <code className="break-all font-mono text-foreground [overflow-wrap:anywhere]">{destination}</code>
           </dd>
           <dt className="text-muted-foreground">{t(`${H}.row.started`)}</dt>
           <dd className="min-w-0 tabular-nums text-foreground">

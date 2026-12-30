@@ -25,6 +25,9 @@ web/src/
 
 - 路由页面放在 `pages/`。`router.tsx` 只构造路由对象；组件导出、懒加载声明与共用回退界面放在 `router-pages.tsx`，遵守[组件导出边界](component-guidelines.md#组件与导出边界)。
 - `AppShell` 在 `ProtectedRoute` 允许进入后通过 `LazyPage` 按需加载。登录页不预加载控制台的数据域和导航组件。
+- `/app` 内外的 404 路由共用 `NotFoundPage`。控制台内由 `AppShell` 提供 `<main>`，
+  控制台外由顶层通配路由提供 `<main>`、内容宽度上限和页边距。`NotFoundPage` 本身不嵌套 `<main>`，
+  保留访问地址，显示一个一级标题和返回 `/app/overview` 的链接。
 - 登录页同样使用 `LazyPage` 的本地化加载回退，避免受限恢复界面进入首屏主包；
   enrollment 二维码另按需加载本地编码器，验证码输入不放入二维码的 Suspense 边界，
   保持输入焦点与秘密清理独立于二维码加载。

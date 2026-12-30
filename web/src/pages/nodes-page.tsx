@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Layers, ServerCog } from "lucide-react";
 import { NodesGrid } from "@/pages/nodes-page.grid";
@@ -23,6 +23,7 @@ import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { focusablePeerOf, restoreDialogOpenerOrFallback } from "@/components/ui/dialog-opener";
 import { getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import type { NodeRecord } from "@/types/domain";
+import "./nodes-page.css";
 
 type ConnectionFocusIntent = {
   nodeId: number;
@@ -61,10 +62,9 @@ export function NodesPage() {
     selectedNodeIds,
     pendingTests,
     doctorNodeId,
-    triggeringNodeId,
     emergencyNodeId,
+    stepUpRefusal,
     isAdmin,
-    totpEnabled,
     canOperateNodes,
     canBrowseNodeFiles,
     openCreateDialog,
@@ -74,7 +74,6 @@ export function NodesPage() {
     toggleNodeSelection,
     toggleSelectAllVisible,
     handleBulkDelete,
-    handleTriggerBackup,
     handleEmergencyBackup,
   } = state;
 
@@ -112,7 +111,6 @@ export function NodesPage() {
     allVisibleSelected: allSelectedIn(pagedNodes),
     pendingTests,
     doctorNodeId,
-    triggeringNodeId,
     toggleNodeSelection,
     toggleSelectAllVisible: toggleSelectionIn(pagedNodes),
     handleBulkDelete,
@@ -122,7 +120,7 @@ export function NodesPage() {
     onTestNode,
     onOpenDoctor: state.openDoctor,
     onDeleteNode,
-    handleTriggerBackup,
+    onCreateBackup: (nodeId: number) => state.openBackupTask(nodeId),
     onEmergencyBackup: handleEmergencyBackup,
     emergencyNodeId,
     onOpenTerminal: state.openTerminal,
@@ -212,7 +210,12 @@ export function NodesPage() {
     restoreNodeDialogFocus(event, nodeActionsOpenerRef.current);
   };
   const nodeEditorOnCloseAutoFocus: DialogCloseAutoFocus = (event) => {
-    restoreNodeDialogFocus(event, state.nodeEditorOpenerRef.current);
+    restoreDialogOpenerOrFallback(event, state.nodeEditorOpenerRef.current, (staleOpener) => {
+      const inventory = inventoryRef.current;
+      return focusablePeerOf(staleOpener, "data-node-edit-trigger", inventory)
+        ?? focusablePeerOf(staleOpener, "data-node-actions-trigger", inventory)
+        ?? inventory;
+    });
   };
   const fileBrowserOnCloseAutoFocus: DialogCloseAutoFocus = (event) => {
     restoreNodeDialogFocus(event, state.fileBrowserOpenerRef.current);
@@ -248,19 +251,22 @@ export function NodesPage() {
     }
   };
 
+  // The refused action may be far down the list; bring its explanation into view.
+  const stepUpRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (stepUpRefusal) stepUpRef.current?.focus();
+  }, [stepUpRefusal]);
+  const stepUpNode = stepUpRefusal && nodes.find((node) => node.id === stepUpRefusal.nodeId);
+
+  const statsUnavailable = loading || requestFailed;
+  const warningOfflineCount = nodeStats.warning + nodeStats.offline;
+
   return (
-    <div className="animate-fade-in space-y-5">
+    <div className="nodes-page animate-fade-in space-y-3 md:space-y-5">
       <AccessReturn />
       <PageHero
         title={t("nav.nodes")}
-        subtitle={t("nodes.totalNodesDesc")}
-        meta={
-          <>
-            <span>{t("nodes.onlineNodes")}: {nodeStats.online}</span>
-            <span>{t("nodes.warningOffline")}: {nodeStats.warning + nodeStats.offline}</span>
-            <span>{t("nodes.selectedCount", { count: selectedNodeIds.length })}</span>
-          </>
-        }
+        className="nodes-page-hero"
         actions={
           isAdmin ? (
             <Button size="sm" onClick={openCreateDialog}>
@@ -272,43 +278,47 @@ export function NodesPage() {
       />
 
       <NodeRecovery state={state} />
-      {canOperateNodes && totpEnabled === false ? <StepUpPrerequisiteNotice /> : null}
+      {stepUpNode && canOperateNodes ? (
+        <div ref={stepUpRef} tabIndex={-1} className="scroll-mt-20 outline-none">
+          <StepUpPrerequisiteNotice
+            message={t("nodes.emergencyBackupStepUp", { name: stepUpNode.name })}
+            returnTarget={{ kind: "node", id: stepUpNode.id }}
+          />
+        </div>
+      ) : null}
 
       <StatCardsSection
         compact
-        className="animate-slide-up [animation-delay:150ms]"
+        className="nodes-page-stats animate-slide-up [animation-delay:150ms] grid-cols-3 sm:grid-cols-3 xl:grid-cols-3"
+        cardClassName="nodes-page-stat-card p-2.5 sm:p-3"
         items={[
           {
             title: t("nodes.totalNodes"),
-            value: nodes.length,
-            description: nodeStats.untested > 0
+            value: statsUnavailable ? "—" : nodes.length,
+            description: !statsUnavailable && nodeStats.untested > 0
               ? t("nodes.totalNodesUntestedDesc", { count: nodeStats.untested })
-              : t("nodes.totalNodesDesc"),
-            tone: "info",
+              : undefined,
+            tone: statsUnavailable ? undefined : "info",
           },
           {
             title: t("nodes.onlineNodes"),
-            value: nodeStats.online,
+            value: statsUnavailable ? "—" : nodeStats.online,
             // The rate describes latest tests, so untested nodes are not in its denominator. Servers without
             // revisions never report untested nodes, so this stays the share of all nodes there.
-            description: t("nodes.onlineNodesDesc", {
-              rate: nodes.length > nodeStats.untested
-                ? Math.round((nodeStats.online / (nodes.length - nodeStats.untested)) * 100)
-                : 0,
-            }),
-            tone: "success",
+            description: !statsUnavailable && nodes.length > nodeStats.untested
+              ? t("nodes.onlineNodesDesc", {
+                rate: Math.round((nodeStats.online / (nodes.length - nodeStats.untested)) * 100),
+              })
+              : undefined,
+            tone: statsUnavailable ? undefined : "success",
           },
           {
             title: t("nodes.warningOffline"),
-            value: nodeStats.warning + nodeStats.offline,
-            description: t("nodes.warningOfflineDesc", { warning: nodeStats.warning, offline: nodeStats.offline }),
-            tone: "warning",
-          },
-          {
-            title: t("nodes.filterSelection"),
-            value: sortedNodes.length,
-            description: t("nodes.selectedCount", { count: selectedNodeIds.length }),
-            tone: "primary",
+            value: statsUnavailable ? "—" : warningOfflineCount,
+            description: !statsUnavailable && warningOfflineCount > 0
+              ? t("nodes.warningOfflineDesc", { warning: nodeStats.warning, offline: nodeStats.offline })
+              : undefined,
+            tone: !statsUnavailable && warningOfflineCount > 0 ? "warning" : undefined,
           },
         ]}
       />
@@ -319,8 +329,8 @@ export function NodesPage() {
         onPointerDownCapture={rememberNodeActionsOpener}
         onKeyDownCapture={rememberNodeActionsOpener}
       >
-      <DataSurface>
-        <DataSurfaceToolbar className="space-y-3">
+      <DataSurface className="nodes-page-surface">
+        <DataSurfaceToolbar className="nodes-page-toolbar space-y-2 md:space-y-3">
           {/* 工具栏：左侧操作按钮 + 右侧视图/批量/重置 */}
           <NodesPageToolbar
             viewMode={state.viewMode}
@@ -343,7 +353,7 @@ export function NodesPage() {
             canOperateNodes={state.canOperateNodes}
           />
 
-          <FilterPanel sticky={false} className="grid grid-cols-2 items-center gap-3 border-0 bg-transparent p-0 md:grid-cols-3 xl:grid-cols-[2fr_1fr_1fr_1fr]">
+          <FilterPanel sticky={false} className="grid grid-cols-2 items-center gap-2 border-0 bg-transparent p-0 md:grid-cols-3 md:gap-3 xl:grid-cols-[2fr_1fr_1fr_1fr]">
             <SearchInput
               containerClassName="w-full col-span-2 md:col-span-3 xl:col-span-1"
               value={keyword}
@@ -392,10 +402,20 @@ export function NodesPage() {
             </Select>
           </FilterPanel>
 
-          <FilterSummary filtered={sortedNodes.length} total={nodes.length} unit={t("nodes.nodeUnit")} />
+          {state.locatorNodeId !== null ? (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
+              <span>{t("nodes.locatorActive", { id: state.locatorNodeId })}</span>
+              <Button type="button" size="sm" variant="outline" onClick={state.clearNodeLocator}>
+                {t("nodes.locatorClear")}
+              </Button>
+            </div>
+          ) : null}
+          {statsUnavailable ? null : (
+            <FilterSummary filtered={sortedNodes.length} total={nodes.length} unit={t("nodes.nodeUnit")} />
+          )}
         </DataSurfaceToolbar>
 
-        <DataSurfaceContent className="space-y-4">
+        <DataSurfaceContent className="nodes-page-content space-y-2.5 md:space-y-4">
           {nodesError ? (
             <InventoryRetryAlert error={nodesError} onRetry={() => { void state.refreshNodes(); }} />
           ) : null}
@@ -448,6 +468,12 @@ export function NodesPage() {
         token={state.token}
         nodes={state.nodes}
         sshKeys={state.sshKeys}
+        sshKeysLoaded={state.sshKeysLoaded}
+        sshKeysLoading={state.sshKeysLoading}
+        sshKeysError={state.sshKeysError}
+        refreshSSHKeys={state.refreshSSHKeys}
+        adoptCreatedNode={state.adoptCreatedNode}
+        openBackupTask={state.openBackupTask}
         editorOpen={state.editorOpen}
         handleEditorOpenChange={state.handleEditorOpenChange}
         nodeEditorOnCloseAutoFocus={nodeEditorOnCloseAutoFocus}

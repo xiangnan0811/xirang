@@ -211,7 +211,7 @@ function seedStaleLogFilters() {
 
 function createContext(
   tasks: Array<{ id: number; progress: number; status: string }>,
-  options?: { tasksLoading?: boolean; tasksError?: string | null; tasksLoaded?: boolean },
+  options?: { tasksLoading?: boolean; tasksError?: string | null; tasksLoaded?: boolean; tasksInventoryComplete?: boolean },
 ) {
   nodesRef.current = {
     nodes: [
@@ -271,6 +271,7 @@ function createContext(
     tasksLoading: options?.tasksLoading ?? false,
     tasksError: options?.tasksError ?? null,
     tasksLoaded: options?.tasksLoaded ?? true,
+    tasksInventoryComplete: options?.tasksInventoryComplete ?? true,
     createTask: vi.fn(),
     updateTask: vi.fn(),
     deleteTask: vi.fn(),
@@ -321,13 +322,79 @@ describe("LogsPage", () => {
     expect(screen.getByRole("progressbar", { name: "日志任务进度" })).toHaveAttribute("aria-valuenow", "10");
   });
 
+  it.each([
+    ["失败", { tasksError: "503", tasksLoaded: true }, "任务列表加载失败，运行数、失败数和进度未知"],
+    ["不完整", { tasksInventoryComplete: false }, "未能确认任务列表完整"],
+  ] as const)("任务列表%s时，全部与指定任务的数量和进度均未知，并可原位重试且保留日志与筛选", async (_label, options, notice) => {
+    const user = userEvent.setup();
+    createContext([{ id: 1001, progress: 40, status: "running" }, { id: 1002, progress: 0, status: "failed" }], options);
+    liveLogsRef.current.logs = [makeLog({ logId: 5, message: "live-kept" })];
+    renderLogs("/app/logs?q=live");
+    expect(screen.getByText("运行中任务数未知")).toBeInTheDocument();
+    expect(screen.getByText("失败任务数未知")).toBeInTheDocument();
+    expect(screen.getByText("进度未知")).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(screen.getByText(new RegExp(notice))).toBeInTheDocument();
+    expect(screen.getByText("live-kept")).toBeInTheDocument();
+    const refreshTasks = tasksRef.current.refreshTasks as ReturnType<typeof vi.fn>;
+    const reads = refreshTasks.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "重试任务列表" }));
+    expect(refreshTasks).toHaveBeenCalledTimes(reads + 1);
+    expect(currentSearch().get("q")).toBe("live");
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "日志任务筛选" }), "1001");
+    expect(await screen.findByText("进度未知")).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  });
+
+  it.each(["/app/logs", "/app/logs?task=1001"])("已加载的任务列表慢刷新时不沿用旧数量和进度，完成后恢复：%s", (entry) => {
+    const rows = [{ id: 1001, progress: 40, status: "running" }, { id: 1002, progress: 0, status: "failed" }];
+    createContext(rows, { tasksLoading: true });
+    const view = renderLogs(entry);
+    expect(screen.getByText("运行中任务数未知")).toBeInTheDocument();
+    expect(screen.getByText("失败任务数未知")).toBeInTheDocument();
+    expect(screen.getByText("进度未知")).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    createContext(rows);
+    view.rerenderLogs();
+    expect(screen.getByText("1 个任务运行中")).toBeInTheDocument();
+    expect(screen.getByText("1 个任务失败")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "40");
+  });
+
+  it("任务列表不完整时不把缺失的指定任务说成历史任务，仍保留其 ID", () => {
+    createContext([{ id: 1002, progress: 0, status: "success" }], { tasksInventoryComplete: false });
+    renderLogs("/app/logs?task=1601");
+    expect(screen.queryByText(i18n.t("logs.historicalTaskHint"))).not.toBeInTheDocument();
+    const select = screen.getByRole("combobox", { name: "日志任务筛选" });
+    expect(select).toHaveValue("1601");
+    expect(within(select).getByRole("option", { name: "任务#1601" })).toBeInTheDocument();
+    expect(taskLogsMock()).toHaveBeenCalledWith(1601, { limit: 200 });
+  });
+
+  it("节点未知的任务日志不冒充系统日志，节点筛选说明未计入的行数", async () => {
+    const user = userEvent.setup();
+    liveLogsRef.current.logs = [
+      makeLog({ logId: 7, message: "known-row" }),
+      makeLog({ logId: 8, message: "orphan-row", nodeName: undefined, taskId: 9999 }),
+      makeLog({ logId: 9, message: "system-row", nodeName: undefined, taskId: undefined }),
+    ];
+    renderLogs();
+    expect(screen.getByText("orphan-row").closest(".terminal-group-row")).toHaveTextContent("未知节点");
+    expect(screen.getByText("system-row").closest(".terminal-group-row")).toHaveTextContent("系统");
+    await user.selectOptions(screen.getByRole("combobox", { name: "日志节点筛选" }), "node-1");
+    expect(await screen.findByText("另有 1 条日志的节点未知，未计入当前节点筛选。")).toBeInTheDocument();
+    expect(screen.getByText("known-row")).toBeInTheDocument();
+    expect(screen.queryByText("orphan-row")).not.toBeInTheDocument();
+  });
+
   it("renders the task log workbench", () => {
     renderLogs();
 
     expect(
-      screen.getByRole("heading", { name: "日志工作台" })
+      screen.getByRole("heading", { name: "实时日志" })
     ).toBeInTheDocument();
-    expect(screen.getByText("任务日志流")).toBeInTheDocument();
+    expect(screen.queryByText("任务日志流")).not.toBeInTheDocument();
   });
 
   it("显示筛选摘要，并在关键词不匹配时显示空态", async () => {
@@ -691,6 +758,21 @@ describe("LogsPage", () => {
     expect(currentSearch().get("node")).toBe("node-1");
     expect(currentSearch().get("q")).toBe("shown-by-url");
     expect(currentSearch().get("task")).toBe("1001");
+  });
+
+  it("仅带 node 参数定位时覆盖旧任务和关键词筛选", async () => {
+    seedStaleLogFilters();
+    liveLogsRef.current.logs = [
+      makeLog({ logId: 1, message: "node-1-line", nodeName: "node-1" }),
+      makeLog({ logId: 2, message: "other-node-line", nodeName: "other" }),
+    ];
+
+    renderLogs("/app/logs?node=node-1");
+
+    expect(await screen.findByText("node-1-line")).toBeInTheDocument();
+    expect(screen.queryByText("other-node-line")).not.toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "日志任务筛选" })).toHaveValue("all");
+    expect(screen.getByRole("textbox", { name: "日志关键词筛选" })).toHaveValue("");
   });
 
   it("连续输入双词关键字保留中间空格和焦点，重置与筛选保留无关参数", async () => {
@@ -2313,7 +2395,10 @@ describe("LogsPage diagnostic report", () => {
   it("未选择单个任务时不能生成报告，并说明原因", () => {
     renderRunLogs("/app/logs");
     expect(diagnosticButton()).toBeDisabled();
-    expect(screen.getByText(i18n.t("logs.diagnostic.selectTask"))).toBeInTheDocument();
+    const hint = screen.getByText(i18n.t("logs.diagnostic.selectTask"));
+    expect(hint).toBeVisible();
+    expect(hint).not.toHaveClass("sr-only");
+    expect(diagnosticButton()).toHaveAccessibleDescription(i18n.t("logs.diagnostic.selectTask"));
   });
 
   it("返回其他任务的运行时拒绝生成报告", async () => {

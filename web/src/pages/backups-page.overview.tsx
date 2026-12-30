@@ -97,13 +97,13 @@ function OverviewNextSteps({ token, role, recovery }: {
       <DataSurfaceHeader
         className="border-b-0 md:flex-col md:items-start xl:flex-row xl:items-center xl:[&>div:last-child]:shrink"
         title={<span id="backups-overview-next-title">{t("backups.overview.nextTitle")}</span>}
-        description={<span className="block max-w-3xl text-sm leading-6">{t(description)}</span>}
+        description={<span className="block max-w-2xl text-sm leading-6">{t(description)}</span>}
         actions={canBrowse ? (
           <>
             <Button className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9" asChild>
               <Link to={filesHref}>
                 <FolderSearch className="size-4 shrink-0" aria-hidden />
-                {t("backups.overview.browseFiles")}
+                <span className="min-w-0 [overflow-wrap:anywhere]">{t("backups.overview.browseFiles")}</span>
               </Link>
             </Button>
             {canRecover ? (
@@ -114,6 +114,7 @@ function OverviewNextSteps({ token, role, recovery }: {
                 </Link>
               </Button>
             ) : null}
+            {/* activeRestores is null while unknown or unreadable; never coalesce unknown to zero. */}
             {canRecover && activeRestores !== null && activeRestores.count > 0 ? (
               <Button variant="ghost" className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9" asChild>
                 <Link

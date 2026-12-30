@@ -730,7 +730,7 @@ func TestHealthIncidentTimelineDegradedPolicyRanksLatestThreePerPolicy(t *testin
 					t.Fatalf("fixture requires increasing policy IDs: low=%d high=%d", lowPolicy.ID, highPolicy.ID)
 				}
 				lowTask := model.Task{Name: "incident-low-task", NodeID: ownedNode.ID, PolicyID: &lowPolicy.ID, ExecutorType: "rsync", Status: "success"}
-				highTask := model.Task{Name: "incident-high-task", NodeID: ownedNode.ID, PolicyID: &highPolicy.ID, ExecutorType: "rsync", Status: "failed"}
+				highTask := model.Task{Name: "incident-high-task", NodeID: ownedNode.ID, PolicyID: &highPolicy.ID, ExecutorType: "composed", Status: "failed"}
 				otherTask := model.Task{Name: "incident-other-task", NodeID: otherNode.ID, PolicyID: &highPolicy.ID, ExecutorType: "rsync", Status: "success"}
 				for _, task := range []*model.Task{&lowTask, &highTask, &otherTask} {
 					if err := db.Create(task).Error; err != nil {
@@ -756,11 +756,11 @@ func TestHealthIncidentTimelineDegradedPolicyRanksLatestThreePerPolicy(t *testin
 				for i, one := range tc.runs {
 					at := now.Add(-one.ago)
 					run := model.TaskRun{
-						TaskID: highTask.ID, NodeIDSnapshot: ownedNode.ID, ExecutorTypeSnapshot: "rsync",
+						TaskID: highTask.ID, NodeIDSnapshot: ownedNode.ID, ExecutorTypeSnapshot: highTask.ExecutorType,
 						TriggerType: "cron", Status: "success", CreatedAt: at, UpdatedAt: at, FinishedAt: &at,
 					}
 					if one.unowned {
-						run.TaskID, run.NodeIDSnapshot = otherTask.ID, otherNode.ID
+						run.TaskID, run.NodeIDSnapshot, run.ExecutorTypeSnapshot = otherTask.ID, otherNode.ID, otherTask.ExecutorType
 					}
 					if one.failed {
 						run.Status = "failed"

@@ -25,6 +25,7 @@ import type {
   CatalogContentAvailability,
 } from "@/types/domain";
 
+import { formatBackupTime } from "./backup-time";
 import {
   backupFileSourceComparisonItemKey,
   useBackupFileSourceComparison,
@@ -142,7 +143,7 @@ function CompareBody({
   hasMoreVersions, loadingMoreVersions, versionsLoading, onLoadMoreVersions, onRefreshVersions,
   versionsFailure, onRetryVersions,
 }: CompareBodyProps) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const comparison = useBackupFileSourceComparison({ token, backupSetId });
   const { cancel } = comparison;
   const [baseId, setBaseId] = useState(() => (
@@ -168,19 +169,10 @@ function CompareBody({
     if (!active) cancel();
   }, [active, cancel]);
 
-  const formatter = useMemo(
-    () => new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeStyle: "medium" }),
-    [i18n.language],
-  );
-  // Closed native selects clip long options; keep seconds so nearby points stay distinct.
-  const optionFormatter = useMemo(
-    () => new Intl.DateTimeFormat(i18n.language, { dateStyle: "short", timeStyle: "medium" }),
-    [i18n.language],
-  );
   const offlineHintId = useId();
   const versionById = useMemo(() => new Map(versions.map((item) => [item.recoveryPointId, item])), [versions]);
   const pointLabel = (version: BackupFileSourceVersion | undefined) => (
-    version ? formatter.format(new Date(version.capturedAt ?? version.committedAt ?? version.createdAt)) : ""
+    version ? formatBackupTime(version.capturedAt ?? version.committedAt ?? version.createdAt) : ""
   );
   const baseVersion = versionById.get(baseId);
   const compareVersion = versionById.get(compareId);
@@ -293,7 +285,7 @@ function CompareBody({
                     disabled={version.comparisonState !== "eligible"}
                   >
                     {[
-                      optionFormatter.format(new Date(version.capturedAt ?? version.committedAt ?? version.createdAt)),
+                      pointLabel(version),
                       ...(version.comparisonState === "eligible" ? [] : [t(`backupAssets.sources.compare.states.${version.comparisonState}`)]),
                       ...(version.contentAvailability.available ? [] : [t("backupAssets.sources.compare.contentOffline")]),
                     ].join(" · ")}

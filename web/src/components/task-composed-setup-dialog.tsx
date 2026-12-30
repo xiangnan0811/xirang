@@ -112,6 +112,11 @@ export function TaskComposedSetupDialog({
   const revision = task.revision ?? "";
   const canActivate = !busy && !activatedTask && Boolean(sources) && Boolean(revision) && checkResult?.ready === true;
   const stillPaused = displayTask.enabled === false;
+  const pausedNoticeKey = displayTask.cronSpec?.trim()
+    ? "composedSources.setup.activatedPausedScheduled"
+    : displayTask.cronSpec === "" && displayTask.dependsOnTaskId == null
+      ? "composedSources.setup.activatedPausedManual"
+      : "composedSources.setup.activatedPaused";
 
   const isCurrent = (session: number, generation: number) =>
     sessionRef.current === session && generation === getAuthSessionGeneration();
@@ -253,7 +258,7 @@ export function TaskComposedSetupDialog({
               className="space-y-3 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <InlineAlert tone="success" title={t("composedSources.setup.activatedTitle")}>
-                {stillPaused ? t("composedSources.setup.activatedPaused") : t("composedSources.setup.activated")}
+                {stillPaused ? t(pausedNoticeKey) : t("composedSources.setup.activated")}
               </InlineAlert>
               <div className="space-y-2 rounded-md border border-dashed border-border/70 px-3 py-2.5">
                 <p className="text-xs leading-relaxed text-muted-foreground">

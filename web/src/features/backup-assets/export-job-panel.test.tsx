@@ -1,9 +1,22 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AuthProvider } from "@/context/auth-context-provider";
+import { useAuth } from "@/context/auth-context.hooks";
 import type { AuthContextValue } from "@/context/auth-context.shared";
-import { ApiError } from "@/lib/api/core";
+import i18n from "@/i18n";
+import { apiClient } from "@/lib/api/client";
+import {
+  ApiError,
+  AUTH_ROLE_KEY,
+  AUTH_TOKEN_KEY,
+  AUTH_TOTP_ENABLED_KEY,
+  AUTH_USER_ID_KEY,
+  AUTH_USERNAME_KEY,
+} from "@/lib/api/core";
+import { StepUpPausedError } from "@/lib/sensitive-step-up";
 import { runAxe } from "@/test/a11y-helpers";
 import type { BackupExportJob } from "@/types/domain";
 import type { BackupAssetExportApi } from "./use-backup-asset-export";
@@ -61,7 +74,11 @@ const runtime: Pick<AuthContextValue, "token" | "role" | "ensureStepUpProof" | "
 };
 
 describe("ExportJobPanel", () => {
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    sessionStorage.clear();
+  });
 
   it("renders the Admin transport action only for the exact export ticket denial", async () => {
     const user = userEvent.setup();
@@ -86,6 +103,43 @@ describe("ExportJobPanel", () => {
       "href", "/app/backups/overview#backup-assets-content-transport",
     );
     expect(rendered.container.textContent).not.toContain("private/export/path");
+  });
+
+  it("warns about an incomplete archive and counts what its download really contains", async () => {
+    const user = userEvent.setup();
+    const exportApi = api();
+    const partial = { ...readyJob(), resultKind: "partial" as const, itemCount: 3, packedCount: 1, skippedCount: 1, failedCount: 1 };
+    vi.mocked(exportApi.create).mockResolvedValue({ job: partial, replay: false });
+    render(
+      <ExportJobPanel
+        open
+        selection={[{ ref, logicalBytes: 77 }]}
+        runtime={runtime}
+        onRouteChange={vi.fn()}
+        onDismiss={vi.fn()}
+        api={exportApi}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /创建导出|Create export/ }));
+
+    expect(await screen.findByRole("button", { name: /下载不完整归档（1\/3）|Download incomplete archive \(1\/3\)/ })).toBeEnabled();
+    expect(screen.getByText(/^(归档不完整|Incomplete archive)$/)).toBeVisible();
+    expect(screen.getByText(/归档仅含 1\/3 项|contains 1 of 3 items/)).toBeVisible();
+  });
+
+  it("keeps the two-factor prerequisite inside the export dialog", () => {
+    render(
+      <ExportJobPanel
+        open
+        selection={[{ ref, logicalBytes: 77 }]}
+        runtime={{ ...runtime, totpEnabled: false }}
+        onRouteChange={vi.fn()}
+        onDismiss={vi.fn()}
+        api={api()}
+      />,
+      { totpEnabled: false },
+    );
+    expect(screen.getAllByRole("link", { name: /启用两步验证|two-factor/i })).toHaveLength(1);
   });
 
   it("replaces a local estimate with authoritative totals after create", async () => {
@@ -525,6 +579,117 @@ describe("ExportJobPanel", () => {
 
     expect(await screen.findAllByText(/将自动重试|Retrying automatically/)).not.toHaveLength(0);
     expect(screen.queryByRole("button", { name: /手动重试|Retry manually/ })).not.toBeInTheDocument();
+  });
+
+  it("returns to review with selection, format and profile intact when the step-up prompt is canceled, then retries", async () => {
+    sessionStorage.setItem(AUTH_TOKEN_KEY, "token");
+    sessionStorage.setItem(AUTH_USERNAME_KEY, "admin");
+    sessionStorage.setItem(AUTH_ROLE_KEY, "admin");
+    sessionStorage.setItem(AUTH_USER_ID_KEY, "1");
+    sessionStorage.setItem(AUTH_TOTP_ENABLED_KEY, "true");
+    vi.spyOn(apiClient, "requestStepUpProof").mockResolvedValueOnce({
+      proof: "verified-proof",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      proofTtlSeconds: 60,
+    });
+    const exportApi = api();
+    vi.mocked(exportApi.create).mockResolvedValue({
+      job: { ...readyJob(), archiveFormat: "tar", archiveProfile: "tar_none_v1" },
+      replay: false,
+    });
+    const user = userEvent.setup();
+    function Harness({ selection }: { selection: [{ ref: typeof ref; logicalBytes: number }] | [] }) {
+      const auth = useAuth();
+      return (
+        <ExportJobPanel
+          open
+          selection={selection}
+          runtime={auth}
+          onRouteChange={vi.fn()}
+          onDismiss={vi.fn()}
+          api={exportApi}
+        />
+      );
+    }
+    const rendered = rtlRender(
+      <MemoryRouter initialEntries={["/app/backups/data"]}>
+        <AuthProvider>
+          <Harness selection={[{ ref, logicalBytes: 77 }]} />
+        </AuthProvider>
+      </MemoryRouter>,
+    );
+
+    const formatSelect = screen.getByLabelText(/归档格式|Archive format/);
+    const profileSelect = screen.getByLabelText(/压缩配置|Compression profile/);
+    await user.selectOptions(formatSelect, "tar");
+    await user.selectOptions(profileSelect, "tar_none_v1");
+
+    await user.click(screen.getByRole("button", { name: /创建导出|Create export/ }));
+    expect(await screen.findByRole("dialog", { name: i18n.t("stepUp.title") })).toBeInTheDocument();
+
+    rendered.rerender(
+      <MemoryRouter initialEntries={["/app/backups/data"]}>
+        <AuthProvider>
+          <Harness selection={[]} />
+        </AuthProvider>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole("button", { name: i18n.t("common.cancel") }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: i18n.t("stepUp.title") })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(formatSelect).toHaveValue("tar");
+    expect(formatSelect).toBeEnabled();
+    expect(profileSelect).toHaveValue("tar_none_v1");
+    expect(profileSelect).toBeEnabled();
+    expect(screen.getByTestId("export-estimate")).toHaveTextContent("77");
+    expect(exportApi.create).not.toHaveBeenCalled();
+
+    const createButton = screen.getByRole("button", { name: /创建导出|Create export/ });
+    expect(createButton).toBeEnabled();
+    await user.click(createButton);
+    expect(await screen.findByRole("dialog", { name: i18n.t("stepUp.title") })).toBeInTheDocument();
+    await user.type(screen.getByLabelText(i18n.t("stepUp.codeLabel")), "123456");
+    await user.click(screen.getByRole("button", { name: i18n.t("stepUp.verify") }));
+
+    expect(await screen.findByTestId("export-authoritative")).toBeInTheDocument();
+    expect(exportApi.create).toHaveBeenCalledTimes(1);
+    expect(exportApi.create).toHaveBeenCalledWith(
+      "token",
+      expect.objectContaining({
+        selection: { schemaVersion: 1, kind: "explicit", refs: [ref] },
+        archiveFormat: "tar",
+        archiveProfile: "tar_none_v1",
+      }),
+      "verified-proof",
+      expect.any(AbortSignal),
+    );
+  });
+
+  it.each([
+    ["untyped cancelled message", new Error(i18n.t("stepUp.cancelled"))],
+    ["auth transition", new StepUpPausedError()],
+    ["real error", new TypeError("proof dialog failed")],
+  ] as const)("shows an alert and disables create on %s before create dispatch", async (_label, error) => {
+    const exportApi = api();
+    const user = userEvent.setup();
+    render(
+      <ExportJobPanel
+        open
+        selection={[{ ref, logicalBytes: 77 }]}
+        runtime={{ ...runtime, ensureStepUpProof: vi.fn().mockRejectedValue(error) }}
+        onRouteChange={vi.fn()}
+        onDismiss={vi.fn()}
+        api={exportApi}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /创建导出|Create export/ }));
+
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /创建导出|Create export/ })).toBeDisabled();
+    expect(exportApi.create).not.toHaveBeenCalled();
   });
 });
 

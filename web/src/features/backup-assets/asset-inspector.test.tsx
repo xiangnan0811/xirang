@@ -200,12 +200,15 @@ describe("AssetInspector", () => {
     expect(screen.queryByRole("button", { name: /Remove favorite|移除收藏/ })).not.toBeInTheDocument();
   });
 
-  it("reuses the workspace-owned recovery handoff for one inspected item", async () => {
+  it.each([
+    ["file", /^(Recover this file|恢复此文件)$/],
+    ["directory", /^(Recover this item|恢复此项)$/],
+  ] as const)("reuses the workspace-owned recovery handoff and names one inspected %s", async (entryType, label) => {
     const user = userEvent.setup();
     const onRecover = vi.fn();
     render(
       <AssetInspector
-        asset={buildAssetRows(1)[0].asset}
+        asset={{ ...buildAssetRows(1)[0].asset, entryType }}
         recoveryPoint={recoveryPoint}
         activeTab="preview"
         preview={null}
@@ -222,7 +225,7 @@ describe("AssetInspector", () => {
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: /Recover this item|恢复此项/ }));
+    await user.click(screen.getByRole("button", { name: label }));
     expect(onRecover).toHaveBeenCalledOnce();
   });
 });

@@ -539,16 +539,21 @@ func TestDispatch_SecondAlertInGroupWindowIsSuppressed(t *testing.T) {
 func TestDispatch_SLOBreachUsesXRSLOPrefix(t *testing.T) {
 	t.Setenv("ALERT_DEDUP_WINDOW", "0")
 	db := setupTestDB(t)
-	// Seed an integration so delivery would otherwise happen
-	db.Create(&model.Integration{Name: "wh", Type: "webhook", Enabled: true, Endpoint: "http://127.0.0.1:1"})
-	sloDef := &model.SLODefinition{ID: 1, Name: "test slo", MetricType: "availability", Threshold: 0.99, WindowDays: 28, Enabled: true, CreatedBy: 1}
-	c := &slo.Compliance{SLOID: 1, Observed: 0.97, Threshold: 0.99, BurnRate1h: 3.0, ErrorBudgetRemainingPct: 25}
+	sloDef := &model.SLODefinition{ID: 1, Name: "test slo", MetricType: "success_rate", Threshold: 0.973, WindowDays: 28, Enabled: true, CreatedBy: 1}
+	// Two failures in 37 recent runs, with 98 successes across the full 100.
+	// Two decimal places alone would claim that 2.00 exceeds 2.00.
+	rate := (2.0 / 37) / (1 - sloDef.Threshold)
+	c := &slo.Compliance{SLOID: 1, Observed: 0.98, Threshold: sloDef.Threshold, BurnRate1h: &rate, ErrorBudgetRemainingPct: 26}
 	if err := RaiseSLOBreach(db, sloDef, c); err != nil {
 		t.Fatal(err)
 	}
 	var a model.Alert
 	if err := db.Order("id DESC").First(&a).Error; err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(a.Message, "1h burn rate ~2.002 (alert threshold 2.00)") ||
+		!strings.Contains(a.Message, "28d observed 98.00%, target 97.30%") || strings.Contains(a.Message, "<") {
+		t.Fatalf("unexpected burn alert for a healthy long window: %q", a.Message)
 	}
 	if a.ErrorCode != "XR-SLO-1" {
 		t.Fatalf("expected ErrorCode=XR-SLO-1, got %q", a.ErrorCode)

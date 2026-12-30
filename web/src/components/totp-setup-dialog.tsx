@@ -480,7 +480,7 @@ function TOTPSetupSession({ open, onOpenChange, token, onSuccess }: TOTPSetupDia
               {busy ? (
                 <p className="text-center text-sm text-muted-foreground">{t("totp.generatingKey")}</p>
               ) : uiError ? (
-                <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-[hsl(var(--destructive-text))]">
                   {uiError}
                 </p>
               ) : (
@@ -526,7 +526,7 @@ function TOTPSetupSession({ open, onOpenChange, token, onSuccess }: TOTPSetupDia
                 <p role="status" className="text-sm text-muted-foreground">{t("totp.verifyInProgress")}</p>
               ) : null}
               {uiError ? (
-                <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-[hsl(var(--destructive-text))]">
                   {uiError}
                 </p>
               ) : null}
@@ -550,11 +550,11 @@ function TOTPSetupSession({ open, onOpenChange, token, onSuccess }: TOTPSetupDia
                 className="w-full gap-2"
                 onClick={() => { void handleCopyCodes(); }}
               >
-                {uiCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                {uiCopied ? <Check className="size-4" aria-hidden="true" /> : <Copy className="size-4" aria-hidden="true" />}
                 {uiCopied ? t("totp.copiedRecovery") : t("totp.copyRecovery")}
               </Button>
               {uiCopyError ? (
-                <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-[hsl(var(--destructive-text))]">
                   {uiCopyError}
                 </p>
               ) : null}

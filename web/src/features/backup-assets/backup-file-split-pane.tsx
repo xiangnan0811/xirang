@@ -5,6 +5,7 @@ import { ArrowLeft, Maximize2, Minimize2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
 const INITIAL_BROWSER_RATIO = 42;
 const BROWSER_MIN_REM = 20;
@@ -113,7 +114,7 @@ export function BackupFileSplitPane({ browser, preview, previewActive, onBack, o
 
   return (
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col overflow-hidden" data-layout={!measured ? "pending" : sequential ? "sequential" : "split"}>
-      {!measured ? <div className="min-h-0 flex-1 overflow-hidden">{browser}</div> : sequential ? (
+      {!measured ? <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{browser}</div> : sequential ? (
         previewActive ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <div className="shrink-0 border-b border-border p-2">
@@ -124,7 +125,7 @@ export function BackupFileSplitPane({ browser, preview, previewActive, onBack, o
             </div>
             <div className="min-h-0 flex-1 overflow-hidden">{preview}</div>
           </div>
-        ) : <div className="min-h-0 flex-1 overflow-hidden">{browser}</div>
+        ) : <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{browser}</div>
       ) : (
         // The browser keeps its grid slot so opening or closing the preview never remounts it.
         <div
@@ -135,7 +136,7 @@ export function BackupFileSplitPane({ browser, preview, previewActive, onBack, o
               : `minmax(20rem, ${browserRatio}fr) ${SEPARATOR_PX}px minmax(30rem, ${100 - browserRatio}fr)`,
           }}
         >
-          <div hidden={focused} className="min-h-0 min-w-0 overflow-hidden">{browser}</div>
+          <div hidden={focused} className={cn("min-h-0 min-w-0 flex-col overflow-hidden", focused ? "hidden" : "flex")}>{browser}</div>
           {previewActive ? (
             <>
               <div

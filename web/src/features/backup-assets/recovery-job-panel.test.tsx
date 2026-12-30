@@ -186,6 +186,12 @@ describe("RecoveryJobPanel", () => {
     expect(screen.queryByText(/Automatic recheck|自动复查/)).not.toBeInTheDocument();
     expect(screen.getByTestId("recovery-job-outcome")).toHaveTextContent(i18n.t("backupAssets.recovery.job.outcome.succeeded"));
     expect(screen.queryByText(/Restore delivery needs attention|恢复交付需要处理/)).not.toBeInTheDocument();
+    // The earlier time-out stays on record beside the newer check, and neither vouches for the data.
+    const readiness = within(screen.getByTestId("recovery-job-readiness"));
+    expect(readiness.getByText(i18n.t("backupAssets.recovery.job.historicalOutcome", {
+      outcome: i18n.t("backupAssets.recovery.job.outcome.needs_attention"),
+    }))).toBeVisible();
+    expect(readiness.getByText(i18n.t("backupAssets.recovery.job.businessUnverified"))).toBeVisible();
 
     rerender(panel({
       outcome: "succeeded", failureCategory: null,

@@ -136,21 +136,30 @@ describe("CredentialAuditPage", () => {
     await waitFor(() => {
       expect(getCredentialAuditEventsMock).toHaveBeenCalledTimes(1);
     });
+    expect(screen.queryByRole("button", { name: "查询" })).not.toBeInTheDocument();
 
     getCredentialAuditEventsMock.mockClear();
     fireEvent.change(screen.getByPlaceholderText("按用户名过滤"), { target: { value: "  admin  " } });
+    await user.selectOptions(screen.getByLabelText("按凭据审计动作过滤"), "ssh_key.export");
+    await user.selectOptions(screen.getByLabelText("按凭据审计结果过滤"), "success");
+
+    const moreButton = screen.getByRole("button", { name: new RegExp(i18n.t("common.moreFilters")) });
+    expect(moreButton).toHaveAttribute("aria-expanded", "false");
+    await user.click(moreButton);
+    expect(moreButton).toHaveAttribute("aria-expanded", "true");
+
     await user.selectOptions(screen.getByLabelText("按角色过滤凭据审计事件"), "admin");
     fireEvent.change(screen.getByPlaceholderText("用户 ID"), { target: { value: "1" } });
-    await user.selectOptions(screen.getByLabelText("按凭据审计动作过滤"), "ssh_key.export");
     fireEvent.change(screen.getByPlaceholderText("按用途过滤"), { target: { value: "ssh_key_export" } });
     await user.selectOptions(screen.getByLabelText("按凭据类型过滤凭据审计事件"), "ssh_key");
     fireEvent.change(screen.getByPlaceholderText("按凭据来源过滤"), { target: { value: "ssh_key_id=9" } });
-    await user.selectOptions(screen.getByLabelText("按凭据审计结果过滤"), "success");
     fireEvent.change(screen.getByPlaceholderText("节点 ID"), { target: { value: "10" } });
     fireEvent.change(screen.getByPlaceholderText("SSH Key ID"), { target: { value: "9" } });
     fireEvent.change(screen.getByPlaceholderText("任务 ID"), { target: { value: "30" } });
     fireEvent.change(screen.getByPlaceholderText("任务运行 ID"), { target: { value: "40" } });
     fireEvent.change(screen.getByPlaceholderText("策略 ID"), { target: { value: "50" } });
+
+    expect(moreButton).toHaveTextContent("10");
 
     await waitFor(() => {
       expect(getCredentialAuditEventsMock).toHaveBeenCalled();
@@ -175,6 +184,63 @@ describe("CredentialAuditPage", () => {
         pageSize: 30,
       }),
     );
+  });
+
+  it("omits query action, keeps refresh on current page, and resets to page 1 when filters change", async () => {
+    const user = userEvent.setup();
+    getCredentialAuditEventsMock.mockImplementation(async (_token: string, options?: { page?: number }) => ({
+      items: [createCredentialAuditEvent(options?.page === 2 ? 31 : 1)],
+      total: 60,
+      page: options?.page ?? 1,
+      pageSize: 30,
+    }));
+
+    render(<CredentialAuditPage />);
+    expect(await screen.findByText("第 1 页 · 共 60 条")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "查询" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("第 2 页 · 共 60 条")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(getCredentialAuditEventsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ page: 2 })));
+
+    await user.selectOptions(screen.getByLabelText("按凭据审计结果过滤"), "blocked");
+    await waitFor(() => expect(getCredentialAuditEventsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ outcome: "blocked", page: 1 })));
+  });
+
+  it("offers a first-page action from page 2 onward while keeping active filters and refresh semantics", async () => {
+    const user = userEvent.setup();
+    getCredentialAuditEventsMock.mockImplementation(async (_token: string, options?: { page?: number; outcome?: "success" | "blocked" | "failure" }) => ({
+      items: [createCredentialAuditEvent((options?.page ?? 1) * 10, { outcome: options?.outcome ?? "success" })],
+      total: 90,
+      page: options?.page ?? 1,
+      pageSize: 30,
+    }));
+
+    render(<CredentialAuditPage />);
+    expect(await screen.findByText("第 1 页 · 共 90 条")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "首页" })).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("按凭据审计结果过滤"), "blocked");
+    await waitFor(() => expect(getCredentialAuditEventsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ outcome: "blocked", page: 1 })));
+    expect(await screen.findByText("第 1 页 · 共 90 条")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "首页" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("第 2 页 · 共 90 条")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "首页" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("第 3 页 · 共 90 条")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(getCredentialAuditEventsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ outcome: "blocked", page: 3 })));
+
+    await user.click(await screen.findByRole("button", { name: "首页" }));
+    expect(await screen.findByText("第 1 页 · 共 90 条")).toBeInTheDocument();
+    expect(getCredentialAuditEventsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ outcome: "blocked", page: 1 }));
+    expect(screen.queryByRole("button", { name: "首页" })).not.toBeInTheDocument();
   });
 
   it("freezes the time window for paging, retry and export until explicit refresh", async () => {
@@ -251,7 +317,7 @@ describe("CredentialAuditPage", () => {
     });
 
     render(<CredentialAuditPage />);
-    await screen.findByText("ssh_key.export");
+    await screen.findAllByText("ssh_key.export");
     await user.click(screen.getAllByRole("button", { name: "查看详情" })[0]);
 
     expect(await screen.findByText("凭据审计详情")).toBeInTheDocument();
@@ -440,12 +506,11 @@ describe("CredentialAuditPage", () => {
     expect(retry).toBeDefined();
     expect(create).toBeDefined();
     expect(batchTrigger).toBeDefined();
-    expect(retry?.label).toBe("批量命令重试");
-    expect(retry?.label).toBe(zh.credentialAudit.actions.batchCommandRetry);
+    expect(retry?.label).toBe("批量命令重试 · batch_command.retry");
     expect(en.credentialAudit.actions.batchCommandRetry).toBe("Batch command retry");
     expect(retry?.label).not.toBe(create?.label);
     expect(retry?.value).not.toBe(create?.value);
-    expect(batchTrigger?.label).toBe("task.batch_trigger");
+    expect(batchTrigger?.label).toBe("批量触发任务 · task.batch_trigger");
     expect(batchTrigger?.label).not.toBe(retry?.label);
     expect(options.some((option) => option.value === "batch_command")).toBe(false);
     expect(options.some((option) => option.value === "batch_command.retry.extra")).toBe(false);
@@ -464,6 +529,27 @@ describe("CredentialAuditPage", () => {
     expect(queried.action).not.toBe("batch_command.create");
   });
 
+  it("names every known action in the filter and records, and shows an unknown one as recorded", async () => {
+    getCredentialAuditEventsMock.mockResolvedValue({
+      items: [
+        createCredentialAuditEvent(1, { action: "terminal.open", rawAction: "terminal.open" }),
+        createCredentialAuditEvent(2, { action: "other", rawAction: "constructor" }),
+      ],
+      total: 2, page: 1, pageSize: 30,
+    });
+    render(<CredentialAuditPage />);
+
+    const table = await screen.findByRole("table");
+    expect(within(table).getByText("打开终端").closest("td")).toHaveTextContent("打开终端terminal.open");
+    expect(within(table).getByText("constructor").closest("td")).toHaveTextContent(/^constructor$/);
+
+    const labels = Object.values(zh.credentialAudit.actions);
+    const options = Array.from((screen.getByLabelText("按凭据审计动作过滤") as HTMLSelectElement).options).slice(1);
+    expect(options).toHaveLength(27);
+    expect(new Set(options.map((option) => option.label.split(" · ")[0]))).toEqual(new Set(labels));
+    for (const option of options) expect(option.label.endsWith(` · ${option.value}`)).toBe(true);
+  });
+
   it("系统数据库备份下载动作以精确值筛选并显示本地化名称", async () => {
     const user = userEvent.setup();
     render(<CredentialAuditPage />);
@@ -474,8 +560,7 @@ describe("CredentialAuditPage", () => {
 
     const filter = screen.getByLabelText("按凭据审计动作过滤") as HTMLSelectElement;
     const download = Array.from(filter.options).find((option) => option.value === "system.backup_download");
-    expect(download?.label).toBe(zh.credentialAudit.actions.systemBackupDownload);
-    expect(download?.label).toBe("系统数据库备份下载");
+    expect(download?.label).toBe("系统数据库备份下载 · system.backup_download");
     expect(en.credentialAudit.actions.systemBackupDownload).toBe("System database backup download");
 
     getCredentialAuditEventsMock.mockClear();
@@ -488,5 +573,43 @@ describe("CredentialAuditPage", () => {
       "test-token",
       expect.objectContaining({ action: "system.backup_download" }),
     );
+  });
+
+  it.each(["escape", "close"] as const)("详情弹窗在 %s 关闭后将焦点归还给查看详情按钮", async (dismiss) => {
+    const user = userEvent.setup();
+    render(<CredentialAuditPage />);
+
+    const [viewButton] = await screen.findAllByRole("button", { name: "查看详情" });
+    viewButton.focus();
+    await user.keyboard("{Enter}");
+    const dialog = await screen.findByRole("dialog");
+
+    if (dismiss === "escape") {
+      await user.keyboard("{Escape}");
+    } else {
+      await user.click(within(dialog).getByText("关闭", { selector: "button" }));
+    }
+
+    await waitFor(() => expect(viewButton).toHaveFocus());
+  });
+
+  it("详情弹窗打开期间行按钮被移除时回焦到同区块可用控件", async () => {
+    const user = userEvent.setup();
+    getCredentialAuditEventsMock
+      .mockResolvedValueOnce({ items: [createCredentialAuditEvent(1)], total: 1, page: 1, pageSize: 30 })
+      .mockRejectedValueOnce(new ApiErrorMock(403, "forbidden"));
+
+    render(<CredentialAuditPage />);
+    const [viewButton] = await screen.findAllByRole("button", { name: "查看详情" });
+    viewButton.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("按用户名过滤凭据审计事件"), { target: { value: "alice" } });
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(viewButton).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "查看详情" })).not.toBeInTheDocument();
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "重试" })).toHaveFocus());
   });
 });

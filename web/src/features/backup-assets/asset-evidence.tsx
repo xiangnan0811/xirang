@@ -16,6 +16,7 @@ import type {
 
 import type { BackupAssetsValueResource } from "./use-backup-assets-state";
 import { presentBackupAssetsCode } from "./backup-assets-presenters";
+import { formatBackupTime } from "./backup-time";
 
 export interface AssetEvidenceProps {
   mode: "evidence" | "diff";
@@ -142,7 +143,7 @@ function RecoveryPointComparison({
             <option value="">{t("backupAssets.diff.selectPoint")}</option>
             {candidates.map((point) => (
               <option key={point.id} value={point.id}>
-                {point.producingTaskName} · {formatTimestamp(point.capturedAt)}
+                {point.producingTaskName} · {formatBackupTime(point.capturedAt)}
               </option>
             ))}
           </Select>
@@ -255,8 +256,4 @@ function EvidenceEmpty({ text }: { text: string }) {
       {text}
     </div>
   );
-}
-
-function formatTimestamp(value: string | null): string {
-  return value ? value.slice(0, 16).replace("T", " ") : "-";
 }

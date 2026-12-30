@@ -62,6 +62,9 @@ export interface ConsoleDataState {
   alerts: AlertRecord[];
   integrations: IntegrationChannel[];
   sshKeys: SSHKeyRecord[];
+  sshKeysLoaded: boolean;
+  sshKeysLoading: boolean;
+  sshKeysError: string | null;
   loading: boolean;
   warning: string | null;
   readErrors: ReadErrors;
@@ -86,17 +89,24 @@ export interface ConsoleDataState {
   deleteNode: (nodeId: number, isCurrent?: () => boolean) => Promise<void>;
   deleteNodes: (nodeIds: number[], isCurrent?: () => boolean) => Promise<{ deleted: number; notFoundIds: number[] }>;
   testNodeConnection: NodesContextValue["testNodeConnection"];
-  triggerNodeBackup: (nodeId: number) => Promise<void>;
 
-  createPolicy: (input: NewPolicyInput) => Promise<void>;
+  createPolicy: (input: NewPolicyInput) => Promise<number>;
   updatePolicy: (policyId: number, input: NewPolicyInput) => Promise<void>;
   deletePolicy: (policyId: number) => Promise<void>;
   createTask: (input: NewTaskInput) => Promise<number>;
   updateTask: (taskId: number, input: UpdateTaskInput) => Promise<void>;
   deleteTask: (taskId: number) => Promise<boolean>;
-  triggerTask: (taskId: number, isCurrent?: () => boolean) => Promise<number | void>;
+  triggerTask: (
+    taskId: number,
+    isCurrent?: () => boolean,
+    expected?: { revision?: string; policyRevision?: string },
+  ) => Promise<number | void>;
   cancelTask: (taskId: number) => Promise<void>;
-  retryTask: (taskId: number, isCurrent?: () => boolean) => Promise<number | void>;
+  retryTask: (
+    taskId: number,
+    isCurrent?: () => boolean,
+    expected?: { revision?: string; policyRevision?: string },
+  ) => Promise<number | void>;
   pauseTask: (taskId: number, cancelRunning?: boolean) => Promise<void>;
   resumeTask: (taskId: number) => Promise<void>;
   skipNextTask: (taskId: number) => Promise<void>;
@@ -218,8 +228,6 @@ export function useConsoleData(token: string | null): ConsoleDataState {
     demoModeEnabled,
     nodes,
     setNodes,
-    policies,
-    tasks,
     setTasks: tasksDomain.setTasksFromSibling,
     setAlerts,
     setSSHKeys,
@@ -412,6 +420,9 @@ export function useConsoleData(token: string | null): ConsoleDataState {
     alerts: alertsIntegrationsDomain.alerts,
     integrations: alertsIntegrationsDomain.integrations,
     sshKeys,
+    sshKeysLoaded: nodesDomain.sshKeysLoaded,
+    sshKeysLoading: nodesDomain.sshKeysLoading,
+    sshKeysError: nodesDomain.sshKeysError,
     loading,
     warning,
     readErrors,
@@ -441,7 +452,6 @@ export function useConsoleData(token: string | null): ConsoleDataState {
     deleteNode: nodesDomain.deleteNode,
     deleteNodes: nodesDomain.deleteNodes,
     testNodeConnection: nodesDomain.testNodeConnection,
-    triggerNodeBackup: nodesDomain.triggerNodeBackup,
 
     createPolicy: policiesDomain.createPolicy,
     updatePolicy: policiesDomain.updatePolicy,

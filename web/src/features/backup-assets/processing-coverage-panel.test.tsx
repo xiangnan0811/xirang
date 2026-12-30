@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import i18n from "@/i18n";
 import { runAxe } from "@/test/a11y-helpers";
 import type {
   BackupProcessingAdminControl,
@@ -133,6 +134,10 @@ describe("ProcessingCoveragePanel", () => {
     const { container } = renderPanel(api);
 
     expect(await screen.findByText(/8 of 12|12 项中已完成 8 项/)).toBeInTheDocument();
+    const coverageRegion = screen.getByRole("region", {
+      name: i18n.t("backupAssets.adminProcessing.coverageTitle"),
+    });
+    expect(coverageRegion).toHaveAttribute("tabindex", "0");
     expect(screen.getByText("1.2.3")).toBeInTheDocument();
     expect(screen.getAllByText("image.thumbnail")).toHaveLength(2);
     expect(document.querySelector('input[type="file"]')).not.toBeInTheDocument();

@@ -2,7 +2,13 @@ import { toast } from "@/components/ui/toast-sonner";
 import type { AuthRole } from "@/context/auth-context.shared";
 import { getAuthIdentitySnapshot, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 
-export type PendingTicket = { id: string; sourceLocationKey: string; authGeneration: number };
+export type PendingTicket = {
+  id: string;
+  sourceLocationKey: string;
+  authGeneration: number;
+  /** Route constant of the denied page. Kept here, never in history state, so a link cannot choose the wording. */
+  sourcePath: string;
+};
 export type VisibleNotice = { toastId: string; authGeneration: number; token: string; role: AuthRole };
 
 // Only one denied navigation can be in flight; nothing here is persisted or listed.

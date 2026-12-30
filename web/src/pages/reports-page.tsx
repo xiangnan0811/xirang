@@ -38,9 +38,12 @@ import {
 import { EmptyState } from "@/components/ui/empty-state";
 import { LoadingState } from "@/components/ui/loading-state";
 import { PageHero } from "@/components/ui/page-hero";
+import { pageTabClass } from "@/components/ui/page-tab";
 import { toast } from "@/components/ui/toast-sonner";
 import {
+  canRestoreFocusTo,
   dialogOpenerFromTarget,
+  isFocusLostToBody,
   restoreDialogOpenerOrFallback,
 } from "@/components/ui/dialog-opener";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
@@ -58,9 +61,13 @@ function formatDate(iso: string) {
   return formatDateOnly(iso);
 }
 
-function SuccessRateBadge({ rate }: { rate: number }) {
+function SuccessRateBadge({ rate, total }: { rate: number | null; total: number | null }) {
+  const { t } = useTranslation();
+  if (total === 0) return <Badge tone="neutral" dot={false}>{t("reports.rateNoSample")}</Badge>;
+  // Without a run count a rate cannot be told apart from an empty sample.
+  if (total === null || rate === null) return <Badge tone="neutral" dot={false}>{t("reports.rateUnknown")}</Badge>;
   const tone = rate >= 95 ? "success" : rate >= 80 ? "warning" : "destructive";
-  return <Badge tone={tone}>{rate.toFixed(1)}%</Badge>;
+  return <Badge tone={tone}>{t("reports.rateValue", { rate: rate.toFixed(1) })}</Badge>;
 }
 
 function RecoveryObjectiveCard({
@@ -138,41 +145,48 @@ function ReportRow({ report }: { report: Report }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
 
-  const topFailures = report.topFailures;
+  const { topFailures, totalRuns, successRuns, failedRuns, avgDurationMs } = report;
+  const unknown = t("reports.unknown");
+  // A success count above the total contradicts itself, so neither number is usable.
+  const contradictory = totalRuns !== null && successRuns !== null && successRuns > totalRuns;
+  const total = contradictory ? null : totalRuns;
+  const success = contradictory ? null : successRuns;
+  const averageDuration = total === 0
+    ? t("reports.avgDurationNoSample")
+    : total === null || avgDurationMs === null
+      ? t("reports.avgDurationUnknown")
+      : t("reports.avgDuration", { ms: avgDurationMs });
 
   return (
     <div className="border-b border-border/40 last:border-0">
       <button
         type="button"
-        className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/20"
+        className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
       >
         {open ? (
-          <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <ChevronDown className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         ) : (
-          <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <ChevronRight className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         )}
-        <span className="flex-1 text-sm">
-          {formatDate(report.periodStart)} — {formatDate(report.periodEnd)}
-        </span>
-        <span className="text-xs tabular-nums text-muted-foreground">
-          {t("reports.generatedAt", { date: formatTime(report.generatedAt) })}
-        </span>
-        <SuccessRateBadge rate={report.successRate} />
-        <span className="ml-3 text-xs tabular-nums text-muted-foreground">
-          {t("reports.successRuns", {
-            success: report.successRuns,
-            total: report.totalRuns,
-          })}
-        </span>
-        <span className="ml-3 text-xs tabular-nums text-muted-foreground">
-          {t("reports.avgDuration", { ms: report.avgDurationMs })}
+        <span className="flex min-w-0 flex-1 flex-col gap-1.5">
+          <span className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <span className="text-sm tabular-nums">
+              {formatDate(report.periodStart)} — {formatDate(report.periodEnd)}
+            </span>
+            <SuccessRateBadge rate={report.successRate} total={total} />
+          </span>
+          <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
+            <span>{t("reports.successRuns", { success: success ?? unknown, total: total ?? unknown })}</span>
+            <span>{averageDuration}</span>
+            <span>{t("reports.generatedAt", { date: formatTime(report.generatedAt) })}</span>
+          </span>
         </span>
       </button>
 
       {open && (
-        <div className="overflow-x-auto px-6 pb-4 pt-2 text-sm text-muted-foreground">
+        <div className="overflow-x-auto px-4 pb-4 pt-2 text-sm text-muted-foreground">
           <div className="mb-4 grid gap-3">
             <RecoveryObjectiveCard
               title={t("reports.recoveryObjectives.actualRpo")}
@@ -188,7 +202,9 @@ function ReportRow({ report }: { report: Report }) {
             />
           </div>
 
-          {topFailures.length > 0 ? (
+          {topFailures === null ? (
+            <p>{t("reports.failuresUnknown")}</p>
+          ) : topFailures.length > 0 ? (
             <div>
               <p className="mb-2 font-medium text-foreground">
                 {t("reports.topFailures", { count: topFailures.length })}
@@ -210,10 +226,10 @@ function ReportRow({ report }: { report: Report }) {
                       key={i}
                       className="border-b border-border/20 last:border-0"
                     >
-                      <td className="max-w-[120px] truncate py-1 pr-4" title={f.nodeName}>{f.nodeName}</td>
-                      <td className="max-w-[120px] truncate py-1 pr-4" title={f.taskName}>{f.taskName}</td>
-                      <td className="py-1 pr-4 tabular-nums">{f.count}</td>
-                      <td className="max-w-xs truncate py-1">
+                      <td className="max-w-[120px] truncate py-1 pr-4" title={f.nodeName}>{f.nodeName || unknown}</td>
+                      <td className="max-w-[120px] truncate py-1 pr-4" title={f.taskName}>{f.taskName || unknown}</td>
+                      <td className="py-1 pr-4 tabular-nums">{f.count ?? unknown}</td>
+                      <td className="min-w-[12rem] py-1 [overflow-wrap:anywhere]">
                         {f.lastErr || "—"}
                       </td>
                     </tr>
@@ -221,8 +237,10 @@ function ReportRow({ report }: { report: Report }) {
                 </tbody>
               </table>
             </div>
-          ) : (
+          ) : failedRuns === 0 ? (
             <p>{t("reports.noFailures")}</p>
+          ) : (
+            <p>{failedRuns === null ? t("reports.failuresUnknown") : t("reports.failuresNotListed", { count: failedRuns })}</p>
           )}
         </div>
       )}
@@ -245,7 +263,7 @@ function ConfigCard({
   isAdmin: boolean;
   token: string;
   onEdit: (cfg: ReportConfig, opener?: EventTarget | null) => void;
-  onDelete: (id: number) => void;
+  onDelete: (id: number, opener?: EventTarget | null) => void;
   onGenerate: (cfg: ReportConfig) => void;
   generationState?: GenerationState;
   generationVersion: number;
@@ -263,12 +281,12 @@ function ConfigCard({
   };
   useEffect(() => {
     if (!expanded) return;
-    let active = true;
-    void reportsApi.listReports(token, cfg.id).then(
-      data => { if (active) setReports(data); },
-      () => { if (active) setReportsError(true); },
+    const controller = new AbortController();
+    void reportsApi.listReports(token, cfg.id, { signal: controller.signal }).then(
+      data => { if (!controller.signal.aborted) setReports(data); },
+      () => { if (!controller.signal.aborted) setReportsError(true); },
     );
-    return () => { active = false; };
+    return () => controller.abort();
   }, [token, cfg.id, expanded, revision]);
   const handleExpand = () => {
     if (expanded) {
@@ -287,8 +305,8 @@ function ConfigCard({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-start justify-between gap-2 pb-2">
-        <div>
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2 pb-2">
+        <div className="min-w-0 flex-1 basis-40 [overflow-wrap:anywhere]">
           <p className="font-semibold">{cfg.name}</p>
           <p className="mt-0.5 text-xs text-muted-foreground">
             {cfg.period === "weekly"
@@ -297,7 +315,7 @@ function ConfigCard({
             · {scopeLabel} · {cfg.cron}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex max-w-full flex-wrap items-center gap-1">
           <Badge tone={cfg.enabled ? "success" : "neutral"}>
             {cfg.enabled ? t("common.enabled") : t("common.disabled")}
           </Badge>
@@ -334,7 +352,7 @@ function ConfigCard({
                 className="size-8 text-destructive/80 hover:text-destructive"
                 title={t("reports.deleteConfig")}
                 aria-label={t("reports.deleteConfig")}
-                onClick={() => onDelete(cfg.id)}
+                onClick={(event) => onDelete(cfg.id, event.currentTarget)}
               >
                 <Trash2 className="size-4" aria-hidden="true" />
               </Button>
@@ -410,6 +428,7 @@ function SLAContentSession() {
   const [editingConfig, setEditingConfig] = useState<ReportConfig | null>(null);
   const configOpenerRef = useRef<HTMLElement | null>(null);
   const configFallbackRef = useRef<HTMLButtonElement | null>(null);
+  const pendingDeleteFallbackRef = useRef<{ opener: HTMLElement | null; href: string } | null>(null);
   const generationRef = useRef<Record<number, GenerationState>>({});
   const [generations, setGenerations] = useState<Record<number, GenerationState>>({});
   const [generationVersions, setGenerationVersions] = useState<Record<number, number>>({});
@@ -435,25 +454,50 @@ function SLAContentSession() {
   }, [token]);
   useEffect(() => {
     if (!token) return;
-    let active = true;
-    void reportsApi.listConfigs(token)
-      .then((data) => { if (active) { setConfigs(data); setDeleteUnknown([]); } })
-      .catch(() => { if (active) { setConfigs([]); setLoadError(true); } })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
+    const controller = new AbortController();
+    void reportsApi.listConfigs(token, { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) { setConfigs(data); setDeleteUnknown([]); } })
+      .catch(() => { if (!controller.signal.aborted) { setConfigs([]); setLoadError(true); } })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, [token, reload]);
 
-  const handleDelete = async (id: number) => {
+  useEffect(() => {
+    const pending = pendingDeleteFallbackRef.current;
+    if (!pending) return;
+    pendingDeleteFallbackRef.current = null;
+    if (!mountedRef.current) return;
+    if (pending.href && typeof window !== "undefined" && window.location.href !== pending.href) return;
+    const active = document.activeElement;
+    const shouldFallback =
+      isFocusLostToBody(document)
+      || (active === pending.opener && !canRestoreFocusTo(pending.opener));
+    if (!shouldFallback) return;
+    if (canRestoreFocusTo(configFallbackRef.current)) {
+      configFallbackRef.current.focus({ preventScroll: true });
+    }
+  }, [configs, deleteUnknown]);
+
+  const handleDelete = async (id: number, opener?: EventTarget | null) => {
     if (!token || deleteUnknown.includes(id)) return;
-    const ok = await confirm({ title: t("reports.deleteConfirm"), description: t("reports.deleteConfirmDesc") });
+    const deleteOpener = dialogOpenerFromTarget(opener)
+      ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const openerHref = typeof window === "undefined" ? "" : window.location.href;
+    const ok = await confirm({
+      title: t("reports.deleteConfirm"),
+      description: t("reports.deleteConfirmDesc"),
+      tone: "destructive",
+    });
     if (!ok || !mountedRef.current) return;
     try {
       await reportsApi.deleteConfig(token, id);
       if (!mountedRef.current) return;
+      pendingDeleteFallbackRef.current = { opener: deleteOpener, href: openerHref };
       toast.success(t("reports.deletedSuccess"));
       setConfigs((prev) => prev.filter((c) => c.id !== id));
     } catch {
       if (!mountedRef.current) return;
+      pendingDeleteFallbackRef.current = { opener: deleteOpener, href: openerHref };
       setDeleteUnknown((prev) => [...prev, id]);
       toast.error(t("reports.writeUnknown"));
     }
@@ -552,7 +596,7 @@ function SLAContentSession() {
                     setEditingConfig(config);
                     setDialogOpen(true);
                   }}
-                  onDelete={(id) => void handleDelete(id)}
+                  onDelete={(id, opener) => void handleDelete(id, opener)}
                   onGenerate={(config) => void handleGenerate(config)}
                   generationState={generations[cfg.id]}
                   generationVersion={generationVersions[cfg.id] ?? 0}
@@ -626,62 +670,46 @@ export function ReportsPage() {
 
   return (
     <div className="space-y-5 animate-fade-in">
-      <PageHero
-        title={t("reports.workbenchTitle")}
-        subtitle={t("reports.workbenchDesc")}
-        meta={
-          <>
-            <Badge tone={tab === "sla" ? "info" : "neutral"}>
-              {t("slo.tabSLA")}
-            </Badge>
-            <Badge tone={tab === "slo" ? "info" : "neutral"}>
-              {t("slo.tabSLO")}
-            </Badge>
-          </>
-        }
-        actions={
-          <div
-            className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background/70 p-1"
-            role="tablist"
-            aria-label={t("reports.tabListLabel")}
-            tabIndex={-1}
-            onKeyDown={handleTabKeyDown}
-          >
-            <Button
-              ref={(node) => {
-                tabRefs.current.sla = node;
-              }}
-              type="button"
-              id="reports-tab-sla"
-              role="tab"
-              aria-controls="reports-panel-sla"
-              aria-selected={tab === "sla"}
-              tabIndex={tab === "sla" ? 0 : -1}
-              variant={tab === "sla" ? "default" : "ghost"}
-              size="sm"
-              onClick={() => setTab("sla")}
-            >
-              {t("slo.tabSLA")}
-            </Button>
-            <Button
-              ref={(node) => {
-                tabRefs.current.slo = node;
-              }}
-              type="button"
-              id="reports-tab-slo"
-              role="tab"
-              aria-controls="reports-panel-slo"
-              aria-selected={tab === "slo"}
-              tabIndex={tab === "slo" ? 0 : -1}
-              variant={tab === "slo" ? "default" : "ghost"}
-              size="sm"
-              onClick={() => setTab("slo")}
-            >
-              {t("slo.tabSLO")}
-            </Button>
-          </div>
-        }
-      />
+      <PageHero title={t("reports.workbenchTitle")} />
+
+      <div
+        className="flex items-center gap-1 overflow-x-auto border-b border-border"
+        role="tablist"
+        aria-label={t("reports.tabListLabel")}
+        tabIndex={-1}
+        onKeyDown={handleTabKeyDown}
+      >
+        <button
+          ref={(node) => {
+            tabRefs.current.sla = node;
+          }}
+          type="button"
+          id="reports-tab-sla"
+          role="tab"
+          aria-controls="reports-panel-sla"
+          aria-selected={tab === "sla"}
+          tabIndex={tab === "sla" ? 0 : -1}
+          className={pageTabClass(tab === "sla")}
+          onClick={() => setTab("sla")}
+        >
+          {t("slo.tabSLA")}
+        </button>
+        <button
+          ref={(node) => {
+            tabRefs.current.slo = node;
+          }}
+          type="button"
+          id="reports-tab-slo"
+          role="tab"
+          aria-controls="reports-panel-slo"
+          aria-selected={tab === "slo"}
+          tabIndex={tab === "slo" ? 0 : -1}
+          className={pageTabClass(tab === "slo")}
+          onClick={() => setTab("slo")}
+        >
+          {t("slo.tabSLO")}
+        </button>
+      </div>
 
       <section
         id="reports-panel-sla"

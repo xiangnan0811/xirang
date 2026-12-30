@@ -4,6 +4,13 @@ import { Toaster as SonnerToaster } from "sonner";
 import { useTheme } from "@/context/theme-context.hooks";
 import { observeToastAnnouncements } from "./toast-announcements";
 
+const DESKTOP_TOAST_OFFSET = 16;
+const MOBILE_TOAST_OFFSET = {
+  bottom: "calc(72px + env(safe-area-inset-bottom, 0px))",
+  left: 12,
+  right: 12,
+};
+
 export function Toaster() {
   const { theme } = useTheme();
   const { t } = useTranslation();
@@ -25,7 +32,8 @@ export function Toaster() {
     <SonnerToaster
       ref={setVisualRegion}
       position="bottom-right"
-      offset={16}
+      offset={DESKTOP_TOAST_OFFSET}
+      mobileOffset={MOBILE_TOAST_OFFSET}
       expand
       richColors
       closeButton

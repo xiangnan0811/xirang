@@ -249,6 +249,13 @@ func (t *Task) AfterFind(_ *gorm.DB) error {
 	return nil
 }
 
+// SQLiteTaskTimeOrder normalizes legacy bare UTC and GORM UTC timestamps
+// without discarding fractional precision. Only pass trusted column names.
+func SQLiteTaskTimeOrder(column string) string {
+	fraction := fmt.Sprintf("REPLACE(REPLACE(REPLACE(SUBSTR(%s, 21), '+', '.'), '-', '.'), 'Z', '.')", column)
+	return fmt.Sprintf("(REPLACE(SUBSTR(%[1]s, 1, 19), 'T', ' ') || CASE WHEN SUBSTR(%[1]s, 20, 1) = '.' THEN SUBSTR(SUBSTR(%[2]s || '.', 1, INSTR(%[2]s || '.', '.') - 1) || '000000000', 1, 9) ELSE '000000000' END)", column, fraction)
+}
+
 type TaskRun struct {
 	ExecutionOwnerID    string     `gorm:"size:64;not null;default:''" json:"-"`
 	ExecutionLeaseUntil *time.Time `gorm:"index" json:"-"`

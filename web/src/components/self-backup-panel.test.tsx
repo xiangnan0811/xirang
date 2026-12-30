@@ -210,11 +210,15 @@ it("aborts an in-flight backup when admin identity leaves and returns", async ()
 it("describes the sqlite snapshot limits and shows observed cron evidence without inventing a run", async () => {
   render(<SelfBackupPanel />);
   expect(await screen.findByText(i18n.t("selfBackup.noRecords"))).toBeInTheDocument();
-  expect(screen.getByText(i18n.t("selfBackup.desc"))).toBeInTheDocument();
-  expect(screen.getByText(i18n.t("selfBackup.snapshotCaveat"))).toBeInTheDocument();
-  expect(screen.getByText(i18n.t("selfBackup.retentionNote"))).toBeInTheDocument();
-  expect(screen.getByText(i18n.t("selfBackup.cronDisclaimer"))).toBeInTheDocument();
-  expect(screen.getByText(i18n.t("selfBackup.cronNotEvidence"))).toBeInTheDocument();
+  const desc = screen.getByText(i18n.t("selfBackup.desc"));
+  const caveat = screen.getByText(i18n.t("selfBackup.snapshotCaveat"));
+  expect(desc.closest("details")).toBeNull();
+  expect(caveat.closest("details")).toBeNull();
+  const retentionDetails = screen.getByText(i18n.t("selfBackup.retentionNote")).closest("details");
+  expect(retentionDetails).not.toBeNull();
+  expect(retentionDetails).not.toHaveAttribute("open");
+  expect(screen.getByText(i18n.t("selfBackup.cronDisclaimer")).closest("details")).not.toBeNull();
+  expect(screen.getByText(i18n.t("selfBackup.cronNotEvidence")).closest("details")).toBeNull();
   expect(within(artifactRegion()).getByRole("status")).toHaveTextContent(i18n.t("selfBackup.status.not_configured"));
   expect(within(jobRegion()).getByRole("status")).toHaveTextContent(i18n.t("selfBackup.jobStatus.not_configured"));
   expect(within(jobRegion()).queryByText(i18n.t("selfBackup.jobAttempt"))).not.toBeInTheDocument();
@@ -229,10 +233,24 @@ it("describes the sqlite snapshot limits and shows observed cron evidence withou
   expect(observer?.querySelector("button")).toBeNull();
   expect(screen.queryByText(i18n.t("selfBackup.cronDirectory"))).not.toBeInTheDocument();
   expect(screen.queryByText(i18n.t("selfBackup.cronLatestComplete"))).not.toBeInTheDocument();
+  const summary = retentionDetails?.querySelector("summary");
+  expect(summary).not.toBeNull();
+  fireEvent.click(summary as HTMLElement);
   expect(screen.getByRole("link", { name: i18n.t("selfBackup.offlineRecovery") })).toHaveAttribute(
     "href",
     "https://github.com/xiangnan0811/xirang/blob/main/docs/deployment.md#手动备份与恢复",
   );
+});
+
+it("renders backup tables inside keyboard-scrollable containers with a minimum filename column width", async () => {
+  webList.mockResolvedValue([entry("xirang-sqlite-20261007-000000.db")]);
+  render(<SelfBackupPanel />);
+  const webRegion = screen.getByRole("region", { name: i18n.t("selfBackup.webListTitle") });
+  const rowCell = await within(webRegion).findByText("xirang-sqlite-20261007-000000.db");
+  const scroller = within(webRegion).getByRole("group", { name: i18n.t("selfBackup.webListTitle") });
+  expect(scroller).toHaveAttribute("tabindex", "0");
+  expect(rowCell.className).toContain("min-w-[14rem]");
+  expect(rowCell.closest("table")?.className).toContain("min-w-[640px]");
 });
 
 it("retries a failed web list without creating a backup", async () => {
@@ -1046,6 +1064,47 @@ it("returns focus to the source heading when the originating row is gone", async
   expect(await within(cronRegion).findByText(i18n.t("selfBackup.cronFilesEmpty"))).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: i18n.t("selfBackup.download.cancel") }));
   await waitFor(() => expect(document.getElementById("self-backup-cron-heading")).toHaveFocus());
+});
+
+it("shows phone cards with one download each, and keeps an open download when the device is turned", async () => {
+  installPicker();
+  let phone = true;
+  const listeners = new Set<() => void>();
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    get matches() { return phone && query === "(max-width: 767px)"; },
+    media: query,
+    addEventListener: (_type: string, listener: () => void) => { listeners.add(listener); },
+    removeEventListener: (_type: string, listener: () => void) => { listeners.delete(listener); },
+  }));
+  try {
+    webList.mockResolvedValue([
+      entry(WEB_FILE),
+      entry("manual-copy.db", { sha256: "", downloadable: false, unavailableReason: "unmanaged", packagedSize: 0 }),
+    ]);
+    renderPanel();
+    const cards = await screen.findByRole("list", { name: i18n.t("selfBackup.webListTitle") });
+    const [managed, copied] = within(cards).getAllByRole("listitem");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(within(managed).getByText("a".repeat(64)).closest("details")).not.toHaveAttribute("open");
+    expect(within(managed).getByText("SHA256 校验值")).toBeInTheDocument();
+    expect(within(copied).getByText(i18n.t("selfBackup.download.unavailable.unmanaged"))).toBeVisible();
+    expect(within(copied).queryByRole("button")).not.toBeInTheDocument();
+
+    await openDownloadFor(WEB_FILE);
+    act(() => {
+      phone = false;
+      listeners.forEach((listener) => listener());
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("table", { hidden: true })).toBeInTheDocument();
+    expect(document.querySelectorAll("[data-backup-download-key]")).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("selfBackup.download.cancel") }));
+    await waitFor(() => expect(document.querySelector("[data-backup-download-key]")).toHaveFocus());
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+  }
 });
 
 it("lists unavailable rows with their reason and explains an unconfigured cron source", async () => {

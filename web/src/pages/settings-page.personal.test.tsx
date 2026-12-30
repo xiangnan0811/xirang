@@ -64,4 +64,28 @@ describe("PersonalTab auto refresh interval", () => {
   it.each([null, "", "abc", "-30", "0abc", "0.5", "-0.5", "-0", " 0", "30s", "1e3", "2147484"])("shows the 60s default for missing or invalid stored value %j", async (stored) => {
     expect(await renderPersonalTabAfterReload(stored)).toHaveValue("60");
   });
+
+  it("omits ineffective page-size and datetime-format controls without clearing stored values, and keeps only non-redundant descriptions", async () => {
+    const pageSizeKey = "xirang.settings.default-page-size";
+    const datetimeKey = "xirang.settings.datetime-format";
+    localStorage.setItem(pageSizeKey, "100");
+    localStorage.setItem(datetimeKey, "iso");
+    try {
+      await renderPersonalTabAfterReload("60");
+
+      expect(screen.queryByRole("combobox", { name: i18nModule.default.t("settings.personal.defaultPageSize") })).not.toBeInTheDocument();
+      expect(screen.queryByRole("combobox", { name: i18nModule.default.t("settings.personal.datetimeFormat") })).not.toBeInTheDocument();
+      expect(localStorage.getItem(pageSizeKey)).toBe("100");
+      expect(localStorage.getItem(datetimeKey)).toBe("iso");
+
+      expect(screen.getByText(i18nModule.default.t("settings.personal.powerModeDesc"))).toBeInTheDocument();
+      expect(screen.getByText(i18nModule.default.t("settings.personal.refreshIntervalDesc"))).toBeInTheDocument();
+      expect(screen.queryByText(i18nModule.default.t("settings.personal.themeDesc"))).not.toBeInTheDocument();
+      expect(screen.queryByText(i18nModule.default.t("settings.personal.densityDesc"))).not.toBeInTheDocument();
+      expect(screen.queryByText(i18nModule.default.t("settings.personal.languageDesc"))).not.toBeInTheDocument();
+    } finally {
+      localStorage.removeItem(pageSizeKey);
+      localStorage.removeItem(datetimeKey);
+    }
+  });
 });

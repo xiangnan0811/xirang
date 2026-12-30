@@ -855,6 +855,87 @@ const docTemplate = `{
                 }
             }
         },
+        "/alerts/failed-deliveries": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "按投递创建时间和编号倒序，与投递统计使用相同可见范围。每页最多 20 条。下一页沿用首次读取的时间窗，游标一小时内有效。原告警缺失时 alert_id 为空。仅返回定位字段，不返回渠道端点和原始错误。",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "alerts"
+                ],
+                "summary": "分页查看当前投递失败的记录",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "统计窗口小时数，默认 24，最大 720",
+                        "name": "hours",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "仅查看指定渠道",
+                        "name": "integration_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "上一页返回的 next_cursor，须使用相同窗口和渠道",
+                        "name": "cursor",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/internal_api_handlers.failedDeliveryPage"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/alerts/unread-count": {
             "get": {
                 "security": [
@@ -7456,7 +7537,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "执行服务端 allowlist 只读诊断，覆盖 SSH、known_hosts、sudo、工具、备份目录和磁盘空间；不接受请求体或自定义命令。",
+                "description": "执行只读诊断，覆盖 SSH、known_hosts、sudo、工具和节点根分区空间，跳过备份目标目录；不接受请求体或自定义命令。",
                 "produces": [
                     "application/json"
                 ],
@@ -16606,7 +16687,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "返回任务列表（分页），has_active_run 包含当前节点的 pending、running 和 retrying 执行；progress 仅在 running 时提供（包括 0）。",
+                "description": "返回任务列表（分页）。has_queued_execution 表示尚未生成运行的排队定时执行。has_active_run 包含当前节点的 pending、running 和 retrying 执行，progress 仅在 running 时提供（包括 0）。",
                 "produces": [
                     "application/json"
                 ],
@@ -16999,7 +17080,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "返回单个任务的详细信息；has_active_run 包含当前节点的 pending、running 和 retrying 执行，progress 仅在 running 时提供（包括 0）。",
+                "description": "返回单个任务的详细信息。has_queued_execution 表示尚未生成运行的排队定时执行。has_active_run 包含当前节点的 pending、running 和 retrying 执行，progress 仅在 running 时提供（包括 0）。",
                 "produces": [
                     "application/json"
                 ],
@@ -17269,7 +17350,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "取消正在运行的任务",
+                "description": "按任务 ID 取消当前活动执行和已排队的定时执行，保留后续定时计划。",
                 "produces": [
                     "application/json"
                 ],
@@ -22349,6 +22430,49 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_api_handlers.failedDelivery": {
+            "type": "object",
+            "properties": {
+                "alert_id": {
+                    "type": "integer"
+                },
+                "attempt_count": {
+                    "type": "integer"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "integration_id": {
+                    "type": "integer"
+                },
+                "integration_name": {
+                    "type": "string"
+                },
+                "next_retry_at": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_api_handlers.failedDeliveryPage": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_api_handlers.failedDelivery"
+                    }
+                },
+                "next_cursor": {
+                    "type": "string"
+                },
+                "window_hours": {
+                    "type": "integer"
+                }
+            }
+        },
         "internal_api_handlers.guidedEmptyActionPayload": {
             "type": "object"
         },
@@ -24195,6 +24319,9 @@ const docTemplate = `{
                 },
                 "has_active_run": {
                     "description": "Authoritative on list and detail reads; omitted from partial write responses.",
+                    "type": "boolean"
+                },
+                "has_queued_execution": {
                     "type": "boolean"
                 },
                 "id": {

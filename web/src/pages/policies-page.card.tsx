@@ -3,8 +3,16 @@ import { Copy, ShieldCheck, Trash2, Wrench } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { cronToNatural, describeCron } from "@/lib/cron-utils";
 import { PolicySource } from "@/pages/policies-page.source";
 import type { NodeRecord, PolicyRecord } from "@/types/domain";
+
+function policyCronDescription(policy: Pick<PolicyRecord, "cron" | "naturalLanguage">): string | null {
+  const cron = policy.cron.trim();
+  const raw = policy.naturalLanguage?.trim() ?? "";
+  if (raw && (!cron || !raw.includes(cron))) return raw;
+  return cron && describeCron(cron) !== null ? cronToNatural(cron) : null;
+}
 
 function formatDuration(ms: number): string {
   if (ms <= 0) return "-";
@@ -31,6 +39,7 @@ export type PolicyCardProps = {
   nodes: NodeRecord[];
   canManagePolicies: boolean;
   selected: boolean;
+  headingLevel?: "h2" | "h3";
   onToggleSelect: (id: number, checked: boolean) => void;
   onEdit: (policy: PolicyRecord, opener?: EventTarget | null) => void;
   onDelete: (policy: PolicyRecord) => void;
@@ -43,6 +52,7 @@ export function PolicyCard({
   nodes,
   canManagePolicies,
   selected,
+  headingLevel = "h2",
   onToggleSelect,
   onEdit,
   onDelete,
@@ -50,6 +60,8 @@ export function PolicyCard({
   onCloneFromTemplate,
 }: PolicyCardProps) {
   const { t } = useTranslation();
+  const cronDescription = policyCronDescription(policy);
+  const Heading = headingLevel;
 
   return (
     <div className="rounded-lg border border-border bg-card shadow-sm hover:shadow-md transition-shadow p-4 flex flex-col">
@@ -65,8 +77,10 @@ export function PolicyCard({
             />
           ) : null}
           <div>
-            <h3 className="font-medium">{policy.name}</h3>
-            <p className="text-xs text-muted-foreground">{policy.naturalLanguage}</p>
+            <Heading className="font-medium">{policy.name}</Heading>
+            {cronDescription ? (
+              <p className="text-xs text-muted-foreground">{cronDescription}</p>
+            ) : null}
           </div>
         </div>
         <div className="flex items-center gap-1.5">

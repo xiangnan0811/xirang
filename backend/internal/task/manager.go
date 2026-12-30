@@ -1375,15 +1375,20 @@ func (m *Manager) settleCronOccurrence(ctx context.Context, occurrenceID uint, s
 }
 
 func cancelQueuedCronOccurrencesTx(tx *gorm.DB, taskID uint, reason string) error {
+	_, err := cancelQueuedCronRowsTx(tx, taskID, reason)
+	return err
+}
+
+func cancelQueuedCronRowsTx(tx *gorm.DB, taskID uint, reason string) (int64, error) {
 	if tx == nil || taskID == 0 {
-		return nil
+		return 0, nil
 	}
 	if strings.TrimSpace(reason) == "" {
 		reason = "任务已暂停，定时执行已取消"
 	}
 	now := time.Now().UTC()
 	result := tx.Model(&model.TaskCronOccurrence{}).
-		Where("task_id = ? AND state = ?", taskID, model.TaskCronOccurrenceStateQueued).
+		Where("task_id = ? AND state = ? AND task_run_id IS NULL", taskID, model.TaskCronOccurrenceStateQueued).
 		Updates(map[string]interface{}{
 			"state":                model.TaskCronOccurrenceStateCanceled,
 			"dispatch_owner_id":    "",
@@ -1391,7 +1396,7 @@ func cancelQueuedCronOccurrencesTx(tx *gorm.DB, taskID uint, reason string) erro
 			"reason":               sanitizeTaskLastError(reason),
 			"updated_at":           now,
 		})
-	return result.Error
+	return result.RowsAffected, result.Error
 }
 
 func (m *Manager) cancelQueuedCronOccurrences(ctx context.Context, taskID uint, reason string) error {
@@ -3334,11 +3339,10 @@ func (m *Manager) Cancel(taskID uint) error {
 			// between LoadOrStore and the signal. Reconcile the durable row
 			// instead of reporting a spurious in-progress result to the
 			// explicit caller; an active foreign owner still fences here.
-			if _, reconcileErr := m.reconcileOrphanTaskRuns(taskID); reconcileErr != nil {
+			if _, reconcileErr := m.reconcileOrphanTaskRuns(taskID, true); reconcileErr != nil {
 				return reconcileErr
 			}
-		}
-		if err := m.cancelQueuedCronOccurrences(context.Background(), taskID, "任务已取消，定时执行已取消"); err != nil {
+		} else if err := m.cancelQueuedCronOccurrences(context.Background(), taskID, "任务已取消，定时执行已取消"); err != nil {
 			return err
 		}
 		if drillRunID, handedOff := ownership.handedOffDrillRunID(); handedOff {
@@ -3369,14 +3373,11 @@ func (m *Manager) Cancel(taskID uint) error {
 		return m.cancelQueuedCronOccurrences(context.Background(), taskID, "任务已取消，定时执行已取消")
 	}
 	defer m.pendingRuns.CompareAndDelete(taskID, barrier)
-	status, err := m.reconcileOrphanTaskRuns(taskID)
+	status, err := m.reconcileOrphanTaskRuns(taskID, true)
 	if err != nil {
 		return err
 	}
-	if err := m.cancelQueuedCronOccurrences(context.Background(), taskID, "任务已取消，定时执行已取消"); err != nil {
-		return err
-	}
-	m.logDispatcher.Dispatch(taskID, nil, "warn", "任务已取消", status)
+	m.logDispatcher.Dispatch(taskID, nil, "warn", "已取消任务的待执行或活动请求", status)
 	return nil
 }
 
@@ -3421,10 +3422,9 @@ func (m *Manager) cancelLiveOwnedTask(taskID uint, signalBeforeRead bool) error 
 	// Pending/retrying rows are handled by the same locked orphan transaction
 	// before the compatibility fallback below. This closes a second entry race
 	// without restoring any stale whole Task row.
-	if _, err := m.reconcileOrphanTaskRuns(taskID); err == nil {
+	if _, err := m.reconcileOrphanTaskRuns(taskID, false); err == nil {
 		return nil
-	} else if !errors.Is(err, errTaskCancelConflict) &&
-		!errors.Is(err, errTaskCancelUnsupported) {
+	} else if !errors.Is(err, errTaskCancelUnsupported) {
 		return err
 	}
 	retryCursorMode := model.TaskRunCronCursorModeLegacy
@@ -3493,7 +3493,9 @@ func (m *Manager) cancelLiveOwnedTask(taskID uint, signalBeforeRead bool) error 
 	}
 }
 
-func (m *Manager) reconcileOrphanTaskRuns(taskID uint) (string, error) {
+// Without a local owner, settle the queue under the same Task lock used by
+// reservation. Live owners already signal their runner and clear the queue once.
+func (m *Manager) reconcileOrphanTaskRuns(taskID uint, cancelQueue bool) (string, error) {
 	finishedAt := time.Now().UTC()
 	activeStatuses := model.TaskRunActiveStatuses()
 	observedTaskStatus := ""
@@ -3541,6 +3543,25 @@ func (m *Manager) reconcileOrphanTaskRuns(taskID uint) (string, error) {
 		}
 		taskIsTerminal := taskStatus == StatusSuccess || taskStatus == StatusFailed || taskStatus == StatusCanceled ||
 			taskStatus == StatusWarning || taskStatus == StatusSkipped
+		if cancelQueue {
+			count, err := cancelQueuedCronRowsTx(tx, taskID, "已取消排队的定时执行")
+			if err != nil {
+				return err
+			}
+			if count > 0 && len(runs) == 0 && (taskStatus == StatusPending || taskIsTerminal) {
+				// A queued intent does not prove ownership of an active run on
+				// another or unknown node. Roll back if any such run exists.
+				var active model.TaskRun
+				check := tx.Select("id").Where("task_id = ? AND status IN ?", taskID, activeStatuses).Limit(1).Find(&active)
+				if check.Error != nil {
+					return check.Error
+				}
+				if check.RowsAffected != 0 {
+					return errTaskCancelConflict
+				}
+				return nil
+			}
+		}
 		if taskIsActive && len(runs) == 0 {
 			if taskStatus == StatusRetrying {
 				var retryEffects int64
@@ -3575,6 +3596,11 @@ func (m *Manager) reconcileOrphanTaskRuns(taskID uint) (string, error) {
 					observedTaskStatus = string(StatusCanceled)
 					return nil
 				}
+			}
+			if !cancelQueue {
+				// Only a signaled local owner without a durable run may use
+				// the compatibility fallback. Never bypass a lease or CAS conflict.
+				return errTaskCancelUnsupported
 			}
 			return errTaskCancelConflict
 		}

@@ -5,9 +5,9 @@ import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Select } from "@/components/ui/select";
-import { formatTime } from "@/lib/date-utils";
 import type { ComposedRecoveryPointSource } from "@/types/domain";
 
+import { formatBackupTime } from "./backup-time";
 import type { ComposedSourceFilter } from "./use-composed-source-filter";
 
 export interface ComposedSourcePickerProps {
@@ -73,7 +73,7 @@ export function ComposedSourcePicker({ filter, canRecover }: ComposedSourcePicke
               <dd className="min-w-0 break-all font-mono">{selectedSource.output}</dd>
               <dt className="text-muted-foreground">{t("backupAssets.composedSources.fields.capturedAt")}</dt>
               <dd className="min-w-0">
-                <time dateTime={selectedSource.capturedAt}>{formatTime(selectedSource.capturedAt)}</time>
+                <time dateTime={selectedSource.capturedAt}>{formatBackupTime(selectedSource.capturedAt)}</time>
               </dd>
               <dt className="text-muted-foreground">{t("backupAssets.composedSources.fields.verification")}</dt>
               <dd className="min-w-0">

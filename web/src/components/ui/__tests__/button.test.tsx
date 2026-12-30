@@ -32,4 +32,12 @@ describe("Button", () => {
 
     expect(screen.getByRole("link", { name: "Configure backup task" })).toHaveAttribute("href", "/tasks");
   });
+
+  it("uses solid primary background with neutral shadow instead of gradient or colored glow", () => {
+    render(<Button>Confirm</Button>);
+    const button = screen.getByRole("button", { name: "Confirm" });
+    expect(button.className).toContain("bg-primary");
+    expect(button.className).not.toContain("bg-gradient-to-b");
+    expect(button.className).not.toContain("hover:shadow-[0_6px_20px");
+  });
 });

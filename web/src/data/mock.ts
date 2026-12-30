@@ -673,10 +673,10 @@ export function buildMockBackupConfidence(): BackupConfidenceData {
         evidence: [
           { type: "backup", status: "failed", message: "演示数据：任务 3014 因 XR-AUTH-011 失败，未产生可用快照。", observedAt: nowMinus(9), taskId: 3014, taskRunId: 9014, alertId: 1 },
           { type: "drill", status: "failed", message: "演示数据：恢复演练 9114 停在 sandbox_precheck。", observedAt: nowMinus(45), taskId: 3014, taskRunId: 9114 },
-          { type: "alert", status: "open", message: "演示数据：告警 alert-001 仍未解决，建议先运行 Fleet Doctor。", observedAt: nowMinus(2), taskId: 3014, alertId: 1 }
+          { type: "alert", status: "open", message: "演示数据：告警 alert-001 仍未解决，建议先诊断服务器。", observedAt: nowMinus(2), taskId: 3014, alertId: 1 }
         ],
         nextSteps: [
-          { code: "run_node_doctor", label: "打开节点页运行 Fleet Doctor，确认 SSH Key 与 known_hosts。" },
+          { code: "run_node_doctor", label: "打开节点页诊断服务器，确认 SSH Key 与 known_hosts。" },
           { code: "rotate_ssh_key", label: "轮换演示节点的 SSH Key 后重试备份与恢复演练。" }
         ],
         targets: [{ nodeId: 24, nodeName: "天津网关-2", lastBackupAt: formatDate(60 * 54) }]
@@ -758,10 +758,10 @@ export function buildMockNodeDoctorResult(node: NodeRecord): NodeDoctorResult {
             suggestion: "核对主机指纹来源，确认后更新 known_hosts。"
           },
           {
-            check: "backup_path",
+            check: "backup_dir",
             status: "skip",
-            evidence: "演示数据：认证失败，未执行远端路径探测。",
-            suggestion: "先修复 SSH 认证，再检查 /demo/kafka 与 /demo-backup/mq/snapshot。"
+            evidence: "演示数据：节点诊断不检查备份目标目录。",
+            suggestion: "请在对应任务的执行记录中核对目标写入结果。"
           }
         ]
       : [
@@ -772,10 +772,16 @@ export function buildMockNodeDoctorResult(node: NodeRecord): NodeDoctorResult {
             suggestion: "保持密钥轮换策略并继续记录审计日志。"
           },
           {
-            check: "backup_path",
+            check: "disk",
             status: "pass",
-            evidence: "演示数据：/demo-backup/core/mysql 可写，剩余空间充足。",
-            suggestion: "可继续保留当前恢复演练配置。"
+            evidence: "演示数据：节点根分区剩余空间充足。",
+            suggestion: ""
+          },
+          {
+            check: "backup_dir",
+            status: "skip",
+            evidence: "演示数据：节点诊断不检查备份目标目录。",
+            suggestion: "请在对应任务的执行记录中核对目标写入结果。"
           },
           {
             check: "restore_drill",

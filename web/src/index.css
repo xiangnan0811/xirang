@@ -70,7 +70,7 @@
     /* Navigation & panel-shadow tokens (alias --accent / --foreground; consumed by mobile-navigation, ssh-key sheet) */
     --nav-active: 213 32% 91%;
     --nav-active-foreground: 222 34% 13%;
-    --shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.08), 0 8px 18px -16px rgba(15, 23, 42, 0.28);
+    --shadow-panel: var(--shadow-md);
     --shadow-panel-hover: 0 8px 24px -18px rgba(15, 23, 42, 0.32);
     --shadow-mobile-sheet: 0 -8px 24px rgba(15, 23, 42, 0.18);
 
@@ -193,8 +193,7 @@
 
   html[data-density="compact"] table th,
   html[data-density="compact"] table td {
-    padding-top: 0.5rem;
-    padding-bottom: 0.5rem;
+    padding-block: 0.5rem;
   }
 
   @media (prefers-reduced-motion: no-preference) {
@@ -301,37 +300,6 @@
     animation: fade-in var(--duration-normal) var(--ease-enter) both;
   }
 
-  .animate-slide-up {
-    animation: slide-up var(--duration-normal) var(--ease-enter) both;
-  }
-
-  .animate-slide-down {
-    animation: slide-down var(--duration-normal) var(--ease-enter) both;
-  }
-
-  .animate-popover-in {
-    animation: popover-in var(--duration-fast) var(--ease-enter) both;
-  }
-
-  .animate-popover-out {
-    animation: popover-out var(--duration-fast) var(--ease-exit) both;
-  }
-
-  /* --- Status pulse (breathing opacity, warm-safe) --- */
-  .pulse-online,
-  .pulse-warning,
-  .pulse-offline {
-    animation: pulse-breathe 2.4s ease-in-out infinite;
-    will-change: opacity;
-  }
-  .pulse-online  { background-color: hsl(var(--success)); }
-  .pulse-warning { background-color: hsl(var(--warning)); }
-  .pulse-offline { background-color: hsl(var(--destructive)); }
-
-  .mobile-sheet {
-    box-shadow: var(--shadow-mobile-sheet);
-  }
-
   .touch-target {
     min-width: var(--touch-target-size);
     min-height: var(--touch-target-size);
@@ -355,8 +323,7 @@
   }
 
   .thin-scrollbar::-webkit-scrollbar-thumb:hover {
-    background: hsl(var(--primary) / 0.55);
-    background-clip: padding-box;
+    background-color: hsl(var(--primary) / 0.55);
   }
 
   .thin-scrollbar::-webkit-scrollbar-track {
@@ -371,99 +338,155 @@
   }
 }
 
-/* --- Pulse keyframe (breathing opacity) --- */
-@keyframes pulse-breathe {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50%      { opacity: 0.55; transform: scale(0.92); }
+/* Demand-driven keyframes (emitted only when referenced by a generated animation utility).
+ * fade-in and animate-in remain in tailwind.config.ts because variant usages depend on them. */
+@theme {
+  @keyframes pulse-breathe {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50%      { opacity: 0.55; transform: scale(0.92); }
+  }
+
+  @keyframes slide-up {
+    from {
+      opacity: 0;
+      translate: 0 8px;
+    }
+
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  @keyframes slide-down {
+    from {
+      opacity: 0;
+      translate: 0 -8px;
+    }
+
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  @keyframes popover-in {
+    from {
+      opacity: 0;
+      scale: 0.94;
+    }
+
+    to {
+      opacity: 1;
+      scale: 1;
+    }
+  }
+
+  @keyframes popover-out {
+    from {
+      opacity: 1;
+      scale: 1;
+    }
+
+    to {
+      opacity: 0;
+      scale: 0.94;
+    }
+  }
+
+  @keyframes float {
+    0% {
+      transform: translateY(0);
+    }
+
+    50% {
+      transform: translateY(-6px);
+    }
+
+    100% {
+      transform: translateY(0);
+    }
+  }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .pulse-online, .pulse-warning, .pulse-offline {
+@utility animate-slide-up {
+  animation: slide-up var(--duration-normal) var(--ease-enter) both;
+}
+
+@utility animate-slide-down {
+  animation: slide-down var(--duration-normal) var(--ease-enter) both;
+}
+
+@utility animate-popover-in {
+  animation: popover-in var(--duration-fast) var(--ease-enter) both;
+}
+
+@utility animate-popover-out {
+  animation: popover-out var(--duration-fast) var(--ease-exit) both;
+}
+
+@utility animate-float {
+  animation: float 4s ease-in-out infinite;
+}
+
+/* --- Status pulse (breathing opacity, warm-safe; demand-driven) --- */
+@utility pulse-online {
+  animation: pulse-breathe 2.4s ease-in-out infinite;
+  will-change: opacity;
+  background-color: hsl(var(--success));
+
+  @media (prefers-reduced-motion: reduce) {
     animation: none !important;
     opacity: 1 !important;
     transform: none !important;
   }
-}
 
-html[data-power="save"] .pulse-online,
-html[data-power="save"] .pulse-warning,
-html[data-power="save"] .pulse-offline {
-  animation: none !important;
-  opacity: 1 !important;
-  box-shadow: none !important;
-}
-
-/* --- Motion keyframes (kept for new design) --- */
-@keyframes fade-in {
-  from {
-    opacity: 0;
-  }
-
-  to {
-    opacity: 1;
+  html[data-power="save"] & {
+    animation: none !important;
+    opacity: 1 !important;
+    box-shadow: none !important;
   }
 }
 
-@keyframes slide-up {
-  from {
-    opacity: 0;
-    translate: 0 8px;
+@utility pulse-warning {
+  animation: pulse-breathe 2.4s ease-in-out infinite;
+  will-change: opacity;
+  background-color: hsl(var(--warning));
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
   }
 
-  to {
-    opacity: 1;
-    translate: 0 0;
-  }
-}
-
-@keyframes slide-down {
-  from {
-    opacity: 0;
-    translate: 0 -8px;
-  }
-
-  to {
-    opacity: 1;
-    translate: 0 0;
+  html[data-power="save"] & {
+    animation: none !important;
+    opacity: 1 !important;
+    box-shadow: none !important;
   }
 }
 
-@keyframes animate-in {
-  from {
-    opacity: 0;
-    scale: 0.96;
+@utility pulse-offline {
+  animation: pulse-breathe 2.4s ease-in-out infinite;
+  will-change: opacity;
+  background-color: hsl(var(--destructive));
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
   }
 
-  to {
-    opacity: 1;
-    scale: 1;
-  }
-}
-
-@keyframes popover-in {
-  from {
-    opacity: 0;
-    scale: 0.94;
-  }
-
-  to {
-    opacity: 1;
-    scale: 1;
+  html[data-power="save"] & {
+    animation: none !important;
+    opacity: 1 !important;
+    box-shadow: none !important;
   }
 }
 
-@keyframes popover-out {
-  from {
-    opacity: 1;
-    scale: 1;
-  }
-
-  to {
-    opacity: 0;
-    scale: 0.94;
-  }
+@utility mobile-sheet {
+  box-shadow: var(--shadow-mobile-sheet);
 }
-
 
 @layer utilities {
   .bg-login-ambient {
@@ -482,24 +505,6 @@ html[data-power="save"] .pulse-offline {
       radial-gradient(circle at 88% 6%, hsl(var(--success) / 0.2), transparent 38%),
       linear-gradient(180deg, hsl(var(--background) / 0.68), hsl(var(--background) / 0.9));
   }
-
-  .animate-float {
-    animation: float 4s ease-in-out infinite;
-  }
-}
-
-@keyframes float {
-  0% {
-    transform: translateY(0);
-  }
-
-  50% {
-    transform: translateY(-6px);
-  }
-
-  100% {
-    transform: translateY(0);
-  }
 }
 
 @keyframes shimmer {
@@ -513,4 +518,43 @@ html[data-power="save"] .pulse-offline {
   height: 24px !important;
   min-width: 24px !important;
   min-height: 24px !important;
+}
+
+/* Keep bottom-anchored toasts clear of the fixed mobile bottom nav (min-h: 60px + safe area) below md (768px). */
+@media (max-width: 767px) {
+  [data-sonner-toaster][data-y-position="bottom"] {
+    bottom: calc(72px + env(safe-area-inset-bottom, 0px)) !important;
+    left: 12px !important;
+    right: 12px !important;
+    width: auto !important;
+  }
+
+  [data-sonner-toaster][data-y-position="bottom"] [data-sonner-toast] {
+    left: 0 !important;
+    right: 0 !important;
+    width: 100% !important;
+  }
+
+  /* The access notice stays until closed: a 44px target inside its right edge, with the text kept clear of it. */
+  [data-sonner-toast].access-denied-toast {
+    padding-right: 56px !important;
+  }
+
+  [data-sonner-toast].access-denied-toast [data-close-button] {
+    top: 50% !important;
+    right: 6px !important;
+    left: auto !important;
+    width: 44px !important;
+    height: 44px !important;
+    border-color: transparent !important;
+    background: transparent !important;
+    color: hsl(var(--foreground)) !important;
+    transform: translateY(-50%) !important;
+  }
+
+  [data-sonner-toast].access-denied-toast [data-close-button] svg {
+    width: 16px;
+    height: 16px;
+    stroke-width: 2;
+  }
 }

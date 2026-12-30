@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Plus, Pencil, Target, Trash2 } from "lucide-react";
 import { useAuth } from "@/context/auth-context.hooks";
@@ -16,6 +16,7 @@ import { Badge } from "@/components/ui/badge";
 import { TagChips } from "@/components/ui/tag-chips";
 import {
   dialogOpenerFromTarget,
+  focusablePeerOf,
   restoreDialogOpenerOrFallback,
 } from "@/components/ui/dialog-opener";
 import { FormDialog, type DialogCloseAutoFocus } from "@/components/ui/form-dialog";
@@ -57,6 +58,7 @@ function SLOPanelSession() {
   const [editing, setEditing] = useState<SLODefinition | null>(null);
   const createOpenerRef = useRef<HTMLElement | null>(null);
   const createFallbackRef = useRef<HTMLButtonElement | null>(null);
+  const listRootRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const editOpenerRef = useRef<HTMLElement | null>(null);
@@ -64,13 +66,20 @@ function SLOPanelSession() {
     restoreDialogOpenerOrFallback(event, createOpenerRef.current, () => createFallbackRef.current);
   };
   const editOnCloseAutoFocus: DialogCloseAutoFocus = (event) => {
-    restoreDialogOpenerOrFallback(event, editOpenerRef.current, () => createFallbackRef.current);
+    restoreDialogOpenerOrFallback(
+      event,
+      editOpenerRef.current,
+      (opener) =>
+        focusablePeerOf(opener, "data-slo-edit-id", listRootRef.current)
+        ?? createFallbackRef.current,
+    );
   };
   // First paint must show loading (not empty) when a fetch is expected.
   const [loading, setLoading] = useState(() => Boolean(token));
   const [error, setError] = useState(false);
 
   const [reload, setReload] = useState(0);
+  const { getCompliance, retryRow } = useSLOComplianceMap(token, rows, reload);
   const refreshList = () => { setLoading(Boolean(token)); setError(false); setRows([]); setReload((value) => value + 1); };
   const refreshSummary = () => { setSummaryLoading(Boolean(token)); setSummaryError(false); setSummary(null); setSummaryReload((value) => value + 1); };
   const refresh = () => { refreshList(); refreshSummary(); };
@@ -100,6 +109,7 @@ function SLOPanelSession() {
     const ok = await confirm({
       title: t("slo.deleteConfirm", { name: row.name }),
       description: t("common.irreversible"),
+      tone: "destructive",
     });
     if (!ok || !mountedRef.current) return;
     try {
@@ -157,37 +167,153 @@ function SLOPanelSession() {
           title={t("slo.panelEmpty")}
         />
       ) : token && !loading && !error && rows.length > 0 ? (
-        <Card>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
+        <Card ref={listRootRef} className="overflow-hidden">
+          <ul aria-label={t("slo.tabSLO")} className="space-y-3 p-3 md:hidden">
+            {rows.map((row) => {
+              const compliance = getCompliance(row);
+              const measured = compliance.result?.status === "insufficient_data" ? null : compliance.result;
+              return (
+                <li
+                  key={row.id}
+                  className="space-y-3 rounded-lg border border-border bg-card p-3.5 text-sm"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="break-words font-medium text-foreground">{row.name}</p>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        {t(METRIC_TYPES.find((m) => m.value === row.metricType)?.i18nKey ?? "")}
+                      </p>
+                    </div>
+                    {!compliance.error ? (
+                      <div className="shrink-0">
+                        {compliance.loading ? (
+                          <span className="text-xs text-muted-foreground">{t("common.loading")}</span>
+                        ) : compliance.result ? (
+                          <StatusBadge status={compliance.result.status} />
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <dl className="grid grid-cols-3 gap-2 text-xs">
+                    <div className="min-w-0">
+                      <dt className="break-words text-muted-foreground">{t("slo.columns.threshold")}</dt>
+                      <dd className="mt-0.5 font-medium tabular-nums text-foreground">
+                        {(row.threshold * 100).toFixed(2)}%
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="break-words text-muted-foreground">{t("slo.columns.observed")}</dt>
+                      <dd className="mt-0.5 font-medium tabular-nums text-foreground">
+                        {measured ? `${(measured.observed * 100).toFixed(2)}%` : "—"}
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="break-words text-muted-foreground">{t("slo.columns.budget")}</dt>
+                      <dd className="mt-0.5 font-medium tabular-nums text-foreground">
+                        {measured ? `${measured.errorBudgetRemainingPct.toFixed(0)}%` : "—"}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  {compliance.error ? (
+                    <div
+                      role="alert"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-[hsl(var(--destructive-text))]"
+                    >
+                      <span>{t("slo.complianceLoadFailed")}</span>
+                      <Button variant="outline" size="sm" onClick={() => retryRow(row)}>
+                        {t("common.retry")}
+                      </Button>
+                    </div>
+                  ) : null}
+
+                  {isAdmin ? (
+                    <div className="flex items-center justify-end gap-1 border-t border-border/70 pt-2">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 text-muted-foreground hover:text-foreground"
+                        data-slo-edit-id={row.id}
+                        title={t("common.edit")}
+                        aria-label={t("common.edit")}
+                        onClick={(event) => {
+                          editOpenerRef.current = dialogOpenerFromTarget(event.currentTarget);
+                          setEditing(row);
+                        }}
+                      >
+                        <Pencil className="size-4" aria-hidden="true" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-8 text-destructive/80 hover:text-destructive"
+                        title={t("slo.delete")}
+                        aria-label={t("slo.delete")}
+                        disabled={deleteUnknown.includes(row.id)}
+                        onClick={() => void handleDelete(row)}
+                      >
+                        <Trash2 className="size-4" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+
+          <div
+            role="region"
+            aria-label={t("slo.tabSLO")}
+            // Keyboard focus enables native horizontal scrolling, as on the audit tables.
+            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+            tabIndex={0}
+            className="hidden overflow-x-auto rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:block"
+          >
+            <table className="w-full min-w-[720px] text-sm">
               <thead>
-                <tr className="border-b border-border/40 text-left text-xs uppercase text-muted-foreground">
-                  <th className="px-4 py-2 font-medium">{t("slo.columns.name")}</th>
-                  <th className="px-4 py-2 font-medium">{t("slo.columns.type")}</th>
-                  <th className="px-4 py-2 font-medium">{t("slo.columns.threshold")}</th>
-                  <th className="px-4 py-2 font-medium">{t("slo.columns.observed")}</th>
-                  <th className="px-4 py-2 font-medium">{t("slo.columns.budget")}</th>
-                  <th className="px-4 py-2 font-medium">{t("slo.columns.status")}</th>
-                  {isAdmin && <th className="px-4 py-2 font-medium">{t("slo.columns.actions")}</th>}
+                <tr className="border-b border-border bg-muted/35 text-mini uppercase tracking-wide text-muted-foreground">
+                  <th scope="col" className="min-w-[12rem] px-4 py-2.5 text-left font-medium">{t("slo.columns.name")}</th>
+                  <th scope="col" className="whitespace-nowrap px-4 py-2.5 text-left font-medium">{t("slo.columns.type")}</th>
+                  <th scope="col" className="whitespace-nowrap px-4 py-2.5 text-right font-medium">{t("slo.columns.threshold")}</th>
+                  <th scope="col" className="whitespace-nowrap px-4 py-2.5 text-right font-medium">{t("slo.columns.observed")}</th>
+                  <th scope="col" className="whitespace-nowrap px-4 py-2.5 text-right font-medium">{t("slo.columns.budget")}</th>
+                  <th scope="col" className="whitespace-nowrap px-4 py-2.5 text-left font-medium">{t("slo.columns.status")}</th>
+                  {isAdmin && (
+                    <th scope="col" className="whitespace-nowrap px-4 py-2.5 text-right font-medium">{t("slo.columns.actions")}</th>
+                  )}
                 </tr>
               </thead>
               <tbody>
                 {rows.map((row) => {
+                  const compliance = getCompliance(row);
+                  const measured = compliance.result?.status === "insufficient_data" ? null : compliance.result;
                   return (
-                    <tr key={row.id} className="border-b border-border/20 last:border-0">
-                      <td className="px-4 py-2">{row.name}</td>
-                      <td className="px-4 py-2 text-muted-foreground">
+                    <tr key={row.id} className="border-b border-border transition-colors hover:bg-muted/30 last:border-0">
+                      <td className="min-w-[12rem] px-4 py-2.5 text-left font-medium text-foreground">{row.name}</td>
+                      <td className="whitespace-nowrap px-4 py-2.5 text-left text-muted-foreground">
                         {t(METRIC_TYPES.find((m) => m.value === row.metricType)?.i18nKey ?? "")}
                       </td>
-                      <td className="px-4 py-2 tabular-nums">{(row.threshold * 100).toFixed(2)}%</td>
-                      <ComplianceCells key={`${row.id}:${reload}`} token={token} row={row} />
+                      <td className="whitespace-nowrap px-4 py-2.5 text-right tabular-nums">{(row.threshold * 100).toFixed(2)}%</td>
+                      <td className="whitespace-nowrap px-4 py-2.5 text-right tabular-nums">
+                        {measured ? `${(measured.observed * 100).toFixed(2)}%` : "—"}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 text-right tabular-nums">
+                        {measured ? `${measured.errorBudgetRemainingPct.toFixed(0)}%` : "—"}
+                      </td>
+                      <td className="px-4 py-2.5 text-left">
+                        <ComplianceStatusCell compliance={compliance} onRetry={() => retryRow(row)} />
+                      </td>
                       {isAdmin && (
-                        <td className="px-4 py-2">
-                          <div className="flex items-center gap-1">
+                        <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                          <div className="inline-flex items-center justify-end gap-1">
                             <Button
                               variant="ghost"
                               size="icon"
                               className="size-8 text-muted-foreground hover:text-foreground"
+                              data-slo-edit-id={row.id}
                               title={t("common.edit")}
                               aria-label={t("common.edit")}
                               onClick={(event) => {
@@ -248,29 +374,129 @@ function SLOPanelSession() {
   );
 }
 
-function ComplianceCells({ token, row }: { token: string | null; row: SLODefinition }) {
-  const { t } = useTranslation();
-  const [result, setResult] = useState<SLOComplianceResult | null>(null);
-  const [loading, setLoading] = useState(Boolean(token && row.enabled));
-  const [error, setError] = useState(false);
-  const [reload, setReload] = useState(0);
+type ComplianceEntry = {
+  result: SLOComplianceResult | null;
+  loading: boolean;
+  error: boolean;
+};
+
+function useSLOComplianceMap(
+  token: string | null,
+  rows: SLODefinition[],
+  listReload: number,
+) {
+  const [state, setState] = useState<{
+    epoch: number;
+    byId: Record<number, ComplianceEntry>;
+  }>({ epoch: listReload, byId: {} });
+  const controllersRef = useRef<Map<number, AbortController>>(new Map());
+  const epochRef = useRef(listReload);
+
+  const fetchOne = useCallback(
+    (row: SLODefinition, currentToken: string, expectedEpoch: number) => {
+      controllersRef.current.get(row.id)?.abort();
+      const controller = new AbortController();
+      controllersRef.current.set(row.id, controller);
+      void apiClient
+        .getSLOCompliance(currentToken, row.id, { signal: controller.signal })
+        .then((value) => {
+          if (controller.signal.aborted || epochRef.current !== expectedEpoch) return;
+          setState((prev) =>
+            prev.epoch > expectedEpoch
+              ? prev
+              : {
+                  epoch: expectedEpoch,
+                  byId: {
+                    ...(prev.epoch === expectedEpoch ? prev.byId : {}),
+                    [row.id]: { result: value, loading: false, error: false },
+                  },
+                },
+          );
+        })
+        .catch(() => {
+          if (controller.signal.aborted || epochRef.current !== expectedEpoch) return;
+          setState((prev) =>
+            prev.epoch > expectedEpoch
+              ? prev
+              : {
+                  epoch: expectedEpoch,
+                  byId: {
+                    ...(prev.epoch === expectedEpoch ? prev.byId : {}),
+                    [row.id]: { result: null, loading: false, error: true },
+                  },
+                },
+          );
+        });
+    },
+    [],
+  );
+
   useEffect(() => {
-    if (!token || !row.enabled) return;
-    const controller = new AbortController();
-    void apiClient.getSLOCompliance(token, row.id, { signal: controller.signal })
-      .then((value) => { if (!controller.signal.aborted) setResult(value); })
-      .catch(() => { if (!controller.signal.aborted) { setResult(null); setError(true); } })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => controller.abort();
-  }, [token, row.id, row.enabled, reload]);
-  const retry = () => { setLoading(true); setError(false); setResult(null); setReload((value) => value + 1); };
-  return <>
-    <td className="px-4 py-2 tabular-nums">{result ? `${(result.observed * 100).toFixed(2)}%` : "—"}</td>
-    <td className="px-4 py-2 tabular-nums">{result ? `${result.errorBudgetRemainingPct.toFixed(0)}%` : "—"}</td>
-    <td className="px-4 py-2">
-      {loading ? <span>{t("common.loading")}</span> : error ? <span role="alert" className="text-destructive">{t("slo.complianceLoadFailed")} <Button variant="outline" size="sm" onClick={retry}>{t("common.retry")}</Button></span> : result ? <StatusBadge status={result.status} /> : "—"}
-    </td>
-  </>;
+    epochRef.current = listReload;
+    const controllers = controllersRef.current;
+    for (const controller of controllers.values()) controller.abort();
+    controllers.clear();
+
+    if (!token || rows.length === 0) return;
+    for (const row of rows) {
+      if (row.enabled) fetchOne(row, token, listReload);
+    }
+    return () => {
+      for (const controller of controllers.values()) controller.abort();
+      controllers.clear();
+    };
+  }, [token, rows, listReload, fetchOne]);
+
+  const retryRow = useCallback(
+    (row: SLODefinition) => {
+      if (!token || !row.enabled) return;
+      setState((prev) => ({
+        epoch: listReload,
+        byId: {
+          ...(prev.epoch === listReload ? prev.byId : {}),
+          [row.id]: { result: null, loading: true, error: false },
+        },
+      }));
+      fetchOne(row, token, listReload);
+    },
+    [token, listReload, fetchOne],
+  );
+
+  const getCompliance = (row: SLODefinition): ComplianceEntry => {
+    if (state.epoch === listReload && state.byId[row.id]) {
+      return state.byId[row.id];
+    }
+    return { result: null, loading: Boolean(token && row.enabled), error: false };
+  };
+
+  return { getCompliance, retryRow };
+}
+
+function ComplianceStatusCell({
+  compliance,
+  onRetry,
+}: {
+  compliance: ComplianceEntry;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  if (compliance.loading) {
+    return <span className="text-muted-foreground">{t("common.loading")}</span>;
+  }
+  if (compliance.error) {
+    return (
+      <span role="alert" className="inline-flex flex-wrap items-center gap-2 text-[hsl(var(--destructive-text))]">
+        {t("slo.complianceLoadFailed")}
+        <Button variant="outline" size="sm" onClick={onRetry}>
+          {t("common.retry")}
+        </Button>
+      </span>
+    );
+  }
+  if (compliance.result) {
+    return <StatusBadge status={compliance.result.status} />;
+  }
+  return <>—</>;
 }
 
 function StatusBadge({ status }: { status: string }) {

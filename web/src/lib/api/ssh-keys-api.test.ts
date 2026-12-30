@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NewSSHKeyInput } from "@/types/domain";
 import { decodeSSHKeyRotationResult, rotateSSHKey, SSHKeyRotationDecodeError } from "./ssh-key-rotation-api";
-import { createSSHKeysApi } from "./ssh-keys-api";
+import { createSSHKeysApi, SSHKeyCreateDecodeError } from "./ssh-keys-api";
 import { ApiError, request } from "./core";
 
 vi.mock("./core", async () => {
@@ -188,6 +188,14 @@ describe("ssh keys api mapper", () => {
         private_key: "FAKE_PRIVATE_KEY_FOR_TEST_ONLY",
       }),
     });
+  });
+
+  it.each([null, {}, { id: 0 }, { id: "8x" }, { id: 1.5 }])("refuses the unusable creation receipt %j", async (receipt) => {
+    requestMock.mockResolvedValueOnce(receipt);
+    await expect(createSSHKeysApi().createSSHKey("FAKE_TOKEN_FOR_TEST_ONLY", {
+      name: "ops-key", username: "deploy", keyType: "auto", privateKey: "FAKE", disabled: false,
+      expiresAt: "", allowedPurposes: "", allowedNodeIds: "", allowedNodeTags: "",
+    })).rejects.toBeInstanceOf(SSHKeyCreateDecodeError);
   });
 
   it("maps a real public fingerprint without replacing the private digest", async () => {

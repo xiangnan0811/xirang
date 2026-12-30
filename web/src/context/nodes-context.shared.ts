@@ -15,7 +15,6 @@ export interface NodesContextValue {
   deleteNodes: (nodeIds: number[], isCurrent?: () => boolean) => Promise<{ deleted: number; notFoundIds: number[] }>;
   /** `expectedRevision` is for the automatic post-save test only: it tests the committed revision or reports stale. */
   testNodeConnection: (nodeId: number, options?: { expectedRevision?: string }) => Promise<NodeConnectionProbeOutcome>;
-  triggerNodeBackup: (nodeId: number) => Promise<void>;
 };
 
 export const NodesContext = createContext<NodesContextValue | null>(null);

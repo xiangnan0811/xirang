@@ -32,8 +32,8 @@ describe("task creation recovery", () => {
     render(<TaskEditorDialog open onOpenChange={vi.fn()} nodes={[node]} policies={[]} tasks={[]} authToken="token" onCreate={onCreate} onRefreshOptions={onRefreshOptions} />);
 
     await user.type(screen.getByLabelText("任务名称"), "draft task");
-    await user.selectOptions(screen.getByLabelText("目标节点"), "1");
-    await user.type(screen.getByLabelText("Rsync 源路径"), "/data");
+    await user.selectOptions(screen.getByLabelText("数据在哪台节点上"), "1");
+    await user.type(screen.getByLabelText("要备份的目录"), "/data");
     await user.click(screen.getByRole("button", { name: "创建任务" }));
 
     expect(await screen.findByText(text.refreshFailed)).toBeInTheDocument();
@@ -60,8 +60,8 @@ describe("task creation recovery", () => {
     vi.spyOn(apiClient, "getTasks").mockResolvedValue([]);
     render(<TaskEditorDialog open onOpenChange={vi.fn()} nodes={[node]} policies={[]} authToken="token" onCreate={onCreate} />);
     await user.type(screen.getByLabelText("任务名称"), "draft task");
-    await user.selectOptions(screen.getByLabelText("目标节点"), "1");
-    await user.type(screen.getByLabelText("Rsync 源路径"), "/data");
+    await user.selectOptions(screen.getByLabelText("数据在哪台节点上"), "1");
+    await user.type(screen.getByLabelText("要备份的目录"), "/data");
     await user.click(screen.getByRole("button", { name: "创建任务" }));
     expect(await screen.findByText(text.noMatches)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "创建任务" })).toBeDisabled();
@@ -74,8 +74,8 @@ describe("task creation recovery", () => {
     const inventory = vi.spyOn(apiClient, "getTasks");
     render(<TaskEditorDialog open onOpenChange={vi.fn()} nodes={[node]} policies={[]} authToken="token" onCreate={onCreate} />);
     await user.type(screen.getByLabelText("任务名称"), "draft task");
-    await user.selectOptions(screen.getByLabelText("目标节点"), "1");
-    await user.type(screen.getByLabelText("Rsync 源路径"), "/data");
+    await user.selectOptions(screen.getByLabelText("数据在哪台节点上"), "1");
+    await user.type(screen.getByLabelText("要备份的目录"), "/data");
     await user.click(screen.getByRole("button", { name: "创建任务" }));
     expect(screen.getByLabelText("任务名称")).toBeEnabled();
     expect(screen.getByLabelText("任务名称")).toHaveValue("draft task");
@@ -88,20 +88,19 @@ describe("task creation recovery", () => {
     const props = { open: true, onOpenChange: vi.fn(), policies: [], onCreate: vi.fn(), onRefreshOptions: refresh };
     const { rerender } = render(<TaskEditorDialog {...props} nodes={[]} />);
     await user.type(screen.getByLabelText("任务名称"), "preserved");
-    expect(screen.getByRole("link", { name: text.openNodes })).toHaveAttribute("target", "_blank");
-    expect(screen.getByRole("link", { name: text.openPolicies })).toHaveAttribute("target", "_blank");
+    expect(screen.getByText(text.prerequisiteAdmin)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: text.refresh }));
     expect(refresh).toHaveBeenCalledTimes(1);
     rerender(<TaskEditorDialog {...props} nodes={[node]} />);
     expect(screen.getByLabelText("任务名称")).toHaveValue("preserved");
-    await user.selectOptions(screen.getByLabelText("目标节点"), "1");
-    expect(screen.getByLabelText("目标节点")).toHaveValue("1");
+    await user.selectOptions(screen.getByLabelText("数据在哪台节点上"), "1");
+    expect(screen.getByLabelText("数据在哪台节点上")).toHaveValue("1");
   });
 
   it("does not mistake unavailable options for missing configuration", () => {
     render(<TaskEditorDialog open onOpenChange={vi.fn()} nodes={[]} policies={[]} optionsUnavailable onRefreshOptions={vi.fn().mockResolvedValue(undefined)} />);
     expect(screen.getByText(text.optionsUnavailable)).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: text.openNodes })).not.toBeInTheDocument();
+    expect(screen.queryByText(text.prerequisiteAdmin)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "创建任务" })).toBeDisabled();
   });
 
@@ -113,8 +112,8 @@ describe("task creation recovery", () => {
     const inventory = vi.spyOn(apiClient, "getTasks").mockReturnValue(pending);
     render(<TaskEditorDialog open onOpenChange={vi.fn()} nodes={[node]} policies={[]} authToken="token" onCreate={vi.fn().mockRejectedValue(new TypeError("offline"))} />);
     await user.type(screen.getByLabelText("任务名称"), "draft task");
-    await user.selectOptions(screen.getByLabelText("目标节点"), "1");
-    await user.type(screen.getByLabelText("Rsync 源路径"), "/data");
+    await user.selectOptions(screen.getByLabelText("数据在哪台节点上"), "1");
+    await user.type(screen.getByLabelText("要备份的目录"), "/data");
     await user.click(screen.getByRole("button", { name: "创建任务" }));
     await waitFor(() => expect(inventory).toHaveBeenCalledTimes(1));
     const signal = inventory.mock.calls[0][1]?.signal;
@@ -133,8 +132,8 @@ describe("task creation recovery", () => {
     const inventory = vi.spyOn(apiClient, "getTasks");
     render(<TaskEditorDialog open onOpenChange={vi.fn()} nodes={[node]} policies={[]} authToken="token" onCreate={onCreate} />);
     await user.type(screen.getByLabelText("任务名称"), "private draft");
-    await user.selectOptions(screen.getByLabelText("目标节点"), "1");
-    await user.type(screen.getByLabelText("Rsync 源路径"), "/data");
+    await user.selectOptions(screen.getByLabelText("数据在哪台节点上"), "1");
+    await user.type(screen.getByLabelText("要备份的目录"), "/data");
     await user.click(screen.getByRole("button", { name: "创建任务" }));
     act(() => { bumpAuthSessionGeneration(); });
     act(() => { rejectCreate(new TypeError("network failure")); });

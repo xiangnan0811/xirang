@@ -1,12 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2, HardDrive, FolderInput } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
+import { InlineAlert } from "@/components/ui/inline-alert";
 import { apiClient } from "@/lib/api/client";
 import type { DockerVolume } from "@/lib/api/docker-api";
 
 type Props = {
   nodeId: number;
   token: string;
+  /** Receives a mount point only after the user confirmed what backing it up covers. */
   onSelectPath?: (path: string) => void;
 };
 
@@ -17,6 +20,10 @@ export function DockerVolumesPanel({ nodeId, token, onSelectPath }: Props) {
   const [partial, setPartial] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
+  const [selected, setSelected] = useState<DockerVolume | null>(null);
+  const confirmRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (selected) confirmRef.current?.focus(); }, [selected]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -46,7 +53,7 @@ export function DockerVolumesPanel({ nodeId, token, onSelectPath }: Props) {
     return () => {
       controller.abort();
     };
-  }, [nodeId, token, t]);
+  }, [nodeId, token, t, attempt]);
 
   if (loading) {
     return (
@@ -61,7 +68,11 @@ export function DockerVolumesPanel({ nodeId, token, onSelectPath }: Props) {
 
   if (error) {
     return (
-      <p className="py-4 text-center text-sm text-destructive">{error}</p>
+      <InlineAlert tone="warning" title={error}>
+        <Button type="button" size="sm" variant="outline" onClick={() => setAttempt((value) => value + 1)}>
+          {t("common.retry")}
+        </Button>
+      </InlineAlert>
     );
   }
 
@@ -79,59 +90,49 @@ export function DockerVolumesPanel({ nodeId, token, onSelectPath }: Props) {
 
   return (
     <div className="space-y-2">
+      {onSelectPath && <p className="text-xs text-muted-foreground">{t("dockerVolumes.scope")}</p>}
+      {selected && onSelectPath ? (
+        <div ref={confirmRef} tabIndex={-1} className="outline-none">
+          <InlineAlert tone="info" title={t("dockerVolumes.confirmTitle", { name: selected.name })}>
+            <code className="block font-mono text-xs [overflow-wrap:anywhere]">{selected.mountpoint}</code>
+            <p className="mt-1">{t("dockerVolumes.confirmHint")}</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button type="button" size="sm" onClick={() => onSelectPath(selected.mountpoint)}>{t("dockerVolumes.confirm")}</Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => setSelected(null)}>{t("common.cancel")}</Button>
+            </div>
+          </InlineAlert>
+        </div>
+      ) : null}
       {warning && (
         <p className="text-xs text-[hsl(var(--warning-text))]">{warning}</p>
       )}
-      <div
-        role="region"
-        aria-label={t("nodes.tabDockerVolumes")}
-        // Keyboard focus enables native horizontal scrolling.
-        // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
-        tabIndex={0}
-        className="overflow-x-auto rounded-md border border-border/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-      >
-        <table className="w-full min-w-[480px] text-sm">
-          <thead>
-            <tr className="border-b border-border/40 text-left text-xs text-muted-foreground">
-              <th scope="col" className="px-3 py-2 font-medium">{t('dockerVolumes.colName')}</th>
-              <th scope="col" className="px-3 py-2 font-medium">{t('dockerVolumes.colDriver')}</th>
-              <th scope="col" className="px-3 py-2 font-medium">{t('dockerVolumes.colMountpoint')}</th>
-              {onSelectPath && (
-                <th scope="col" className="px-3 py-2 font-medium text-right">{t('common.actions')}</th>
-              )}
-            </tr>
-          </thead>
-          <tbody>
-            {volumes.map((vol) => (
-              <tr
-                key={vol.name}
-                className="border-b border-border/20 last:border-b-0 hover:bg-muted/40 transition-colors"
+      {/* A list rather than a table: long paths wrap, so the action never leaves a narrow screen. */}
+      <ul aria-label={t("nodes.tabDockerVolumes")} className="divide-y divide-border/60 rounded-md border border-border/60">
+        {volumes.map((vol) => (
+          <li key={vol.name} className="flex items-center gap-3 px-3 py-2">
+            <div className="min-w-0 flex-1 space-y-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+              <p className="font-mono text-foreground">{vol.name}</p>
+              <p>{t("dockerVolumes.colDriver")} <span>{vol.driver}</span></p>
+              <p>{t("dockerVolumes.colMountpoint")} <code className="font-mono">{vol.mountpoint || "-"}</code></p>
+            </div>
+            {onSelectPath ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-11 shrink-0 sm:h-8"
+                onClick={() => setSelected(vol)}
+                disabled={!vol.mountpoint.startsWith("/")}
+                aria-label={t('dockerVolumes.usePathAriaLabel', { name: vol.name })}
+                title={t('dockerVolumes.useAsSource')}
               >
-                <td className="px-3 py-2 font-mono text-xs [overflow-wrap:anywhere]">{vol.name}</td>
-                <td className="px-3 py-2 text-muted-foreground">{vol.driver}</td>
-                <td className="px-3 py-2 font-mono text-xs [overflow-wrap:anywhere]">
-                  {vol.mountpoint || "-"}
-                </td>
-                {onSelectPath && (
-                  <td className="px-3 py-2 text-right">
-                    <button
-                      type="button"
-                      className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-primary hover:bg-primary/10 transition-colors"
-                      onClick={() => onSelectPath(vol.mountpoint)}
-                      disabled={!vol.mountpoint}
-                      aria-label={t('dockerVolumes.usePathAriaLabel', { name: vol.name })}
-                      title={t('dockerVolumes.useAsSource')}
-                    >
-                      <FolderInput className="size-3.5" aria-hidden="true" />
-                      {t('dockerVolumes.usePath')}
-                    </button>
-                  </td>
-                )}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+                <FolderInput className="size-3.5" aria-hidden="true" />
+                {t('dockerVolumes.usePath')}
+              </Button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

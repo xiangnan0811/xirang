@@ -79,10 +79,11 @@ func (e *Evaluator) evaluateAll(now time.Time) {
 			continue
 		}
 		if c.Status == StatusInsufficient {
+			ClearPromMetricsForSLO(defs[i].ID)
 			continue
 		}
 		recordPromMetrics(&defs[i], c)
-		if c.BurnRate1h > BreachAlertTriggerThreshold {
+		if c.BurnRate1h != nil && *c.BurnRate1h > BreachAlertTriggerThreshold {
 			if err := e.sink.RaiseSLOBreach(&defs[i], c); err != nil {
 				logger.Module("slo").Warn().Uint("slo_id", defs[i].ID).Err(err).Msg("RaiseSLOBreach 失败")
 			}

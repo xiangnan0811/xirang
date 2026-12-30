@@ -11,9 +11,17 @@ export interface TasksContextValue {
   createTask: (input: NewTaskInput) => Promise<number>;
   updateTask: (taskId: number, input: UpdateTaskInput) => Promise<void>;
   deleteTask: (taskId: number) => Promise<boolean>;
-  triggerTask: (taskId: number, isCurrent?: () => boolean) => Promise<number | void>;
+  triggerTask: (
+    taskId: number,
+    isCurrent?: () => boolean,
+    expected?: { revision?: string; policyRevision?: string },
+  ) => Promise<number | void>;
   cancelTask: (taskId: number) => Promise<void>;
-  retryTask: (taskId: number, isCurrent?: () => boolean) => Promise<number | void>;
+  retryTask: (
+    taskId: number,
+    isCurrent?: () => boolean,
+    expected?: { revision?: string; policyRevision?: string },
+  ) => Promise<number | void>;
   pauseTask: (taskId: number, cancelRunning?: boolean) => Promise<void>;
   resumeTask: (taskId: number) => Promise<void>;
   skipNextTask: (taskId: number) => Promise<void>;

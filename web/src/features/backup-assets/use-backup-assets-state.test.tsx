@@ -4178,6 +4178,50 @@ describe("useBackupAssetsState", () => {
     );
   });
 
+  it("leaves the open preview untouched when download verification is cancelled", async () => {
+    const ensureStepUpProof = vi.fn().mockRejectedValue(new Error("cancelled"));
+    const previewTicket = buildContentTicket("escaped_text");
+    listBackupRepositoriesMock.mockResolvedValue({ items: [], nextCursor: null });
+    issueTicketMock.mockResolvedValue({ status: "available", value: previewTicket });
+    const { result } = renderHook(() => useBackupAssetsState({
+      token: "test-token",
+      role: "admin",
+      totpEnabled: true,
+      authTransitioning: false,
+      route: defaultBackupAssetsRouteState("data"),
+      ensureStepUpProof,
+    }));
+    act(() => result.current.actions.loadExactPreview(asset));
+    await waitFor(() => expect(result.current.content.status).toBe("ready"));
+
+    await act(async () => result.current.actions.prepareDownload(asset));
+    expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
+    expect(result.current.content).toEqual({ status: "ready", value: previewTicket });
+    expect(issueTicketMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the failure of the exact selected file visible without provider details", async () => {
+    listBackupRepositoriesMock.mockResolvedValue({ items: [{ status: "available", value: repository }], nextCursor: null });
+    listRecoveryPointsMock.mockResolvedValue({ items: [{ status: "available", value: recoveryPoint }], nextCursor: null });
+    listBackupAssetsMock.mockResolvedValue({
+      items: [{ status: "available", value: asset }], nextCursor: null, directory: rootDirectoryContext(),
+    });
+    getBackupAssetMock.mockRejectedValue(new ApiError(503, "raw provider /secret/path"));
+    const { result } = renderHook(() => useBackupAssetsState({
+      token: "test-token",
+      route: {
+        ...defaultBackupAssetsRouteState("data"),
+        repositoryId: repository.id,
+        recoveryPointId: recoveryPoint.id,
+        entryId: asset.ref.entryId,
+      },
+    }));
+
+    await waitFor(() => expect(result.current.selectedEntry.status).toBe("error"));
+    expect(result.current.selectedEntry.error?.translationKey).toMatch(/^backupAssets\.errors\./);
+    expect(JSON.stringify(result.current.selectedEntry)).not.toContain("secret/path");
+  });
+
   it("does not attach cached secret proof or request secret step-up when step-up is disabled", async () => {
     saveStepUpProof(STEP_UP_ACTIONS.assetSecretReveal, "cached-secret", Date.now() + 45 * 60_000);
     const ensureStepUpProof = vi.fn();

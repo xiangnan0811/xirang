@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { Pencil, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FormDialog, type DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { useDialogDraft } from "@/hooks/use-dialog-draft";
+import { useDiscardGuard } from "@/hooks/use-discard-guard";
 import { ApiError, getAuthSessionGeneration, subscribeAuthSessionGeneration } from "@/lib/api/core";
 import { apiClient } from "@/lib/api/client";
 import { isSavedScheduleSyncUnavailableError } from "@/lib/api/tasks-api";
@@ -14,346 +15,49 @@ import type {
   NewTaskInput,
   NodeRecord,
   PolicyRecord,
-  ResticRepositoryVersion,
-  TaskExecutorType,
   TaskRecord,
   UpdateTaskInput,
 } from "@/types/domain";
-import { TaskBasics } from "@/components/task-create-dialog.basics";
-import { TaskSchedule } from "@/components/task-create-dialog.schedule";
+import { CredentialEditorDialog } from "@/components/credential-editor-dialog";
+import { NodeConnectDialog } from "@/components/node-connect-dialog";
+import { RouteLeaveBlocker } from "@/components/route-leave-blocker";
 import { TaskAdvanced } from "@/components/task-create-dialog.advanced";
+import { TaskNameField, TaskNodeField } from "@/components/task-create-dialog.basics";
 import { TaskComposedSources, type ComposedCredentialsState } from "@/components/task-create-dialog.composed";
 import {
+  composedCreateCredentialId,
+  composedFieldId,
+  composedSetupPhase,
   draftsToConfig,
   hasComposedErrors,
+  POSTGRES_CREDENTIAL_TYPES,
   sameComposedDrafts,
-  sourcesToDrafts,
   validateComposedSources,
   type ComposedSourceDraft,
   type ComposedValidation,
 } from "@/components/task-create-dialog.composed.utils";
-
-export type TaskDraft = {
-  name: string;
-  nodeId: string;
-  policyId: string;
-  dependsOnTaskId: string;
-  executorType: TaskExecutorType;
-  rsyncSource: string;
-  rsyncTarget: string;
-  cronSpec: string;
-  command: string;
-  resticPassword: string;
-  resticPasswordConfigured: boolean;
-  resticExcludePatterns: string;
-  resticRepositoryVersion: "" | "1" | "2";
-  rcloneBandwidthLimit: string;
-  rcloneTransfers: string;
-  composedSources: ComposedSourceDraft[];
-};
-
-const defaultDraft: TaskDraft = {
-  name: "",
-  nodeId: "",
-  policyId: "",
-  dependsOnTaskId: "",
-  executorType: "rsync",
-  rsyncSource: "",
-  rsyncTarget: "",
-  cronSpec: "",
-  command: "",
-  resticPassword: "",
-  resticPasswordConfigured: false,
-  resticExcludePatterns: "",
-  resticRepositoryVersion: "",
-  rcloneBandwidthLimit: "",
-  rcloneTransfers: "",
-  composedSources: [],
-};
-
-function parseExcludePatterns(raw: string): string[] {
-  return raw.split("\n").map((pattern) => pattern.trim()).filter(Boolean);
-}
-
-function sameStringList(left: string[], right: string[]): boolean {
-  return left.length === right.length && left.every((item, index) => item === right[index]);
-}
-
-function mergeTaskDraftThreeWay(
-  currentDraft: TaskDraft,
-  previousBaseline: TaskDraft,
-  latestDraft: TaskDraft,
-): { mergedDraft: TaskDraft; scheduleConflict: boolean } {
-  const merged: TaskDraft = { ...latestDraft };
-  const copyIfEdited = <K extends keyof TaskDraft>(key: K) => {
-    if (key === "dependsOnTaskId" || key === "cronSpec") {
-      return;
-    }
-    if (key === "composedSources") {
-      if (!sameComposedDrafts(currentDraft.composedSources, previousBaseline.composedSources)) {
-        merged.composedSources = currentDraft.composedSources;
-      }
-      return;
-    }
-    if (currentDraft[key] !== previousBaseline[key]) {
-      merged[key] = currentDraft[key];
-    }
-  };
-  (Object.keys(latestDraft) as Array<keyof TaskDraft>).forEach(copyIfEdited);
-
-  const localEditedSchedule =
-    currentDraft.dependsOnTaskId !== previousBaseline.dependsOnTaskId
-    || currentDraft.cronSpec !== previousBaseline.cronSpec;
-  const remoteEditedSchedule =
-    latestDraft.dependsOnTaskId !== previousBaseline.dependsOnTaskId
-    || latestDraft.cronSpec !== previousBaseline.cronSpec;
-
-  if (localEditedSchedule) {
-    merged.dependsOnTaskId = currentDraft.dependsOnTaskId;
-    merged.cronSpec = currentDraft.dependsOnTaskId ? "" : currentDraft.cronSpec;
-  } else {
-    merged.dependsOnTaskId = latestDraft.dependsOnTaskId;
-    merged.cronSpec = latestDraft.dependsOnTaskId ? "" : latestDraft.cronSpec;
-  }
-
-  const scheduleConflict =
-    localEditedSchedule
-    && remoteEditedSchedule
-    && (merged.dependsOnTaskId !== latestDraft.dependsOnTaskId || merged.cronSpec !== latestDraft.cronSpec);
-
-  return { mergedDraft: merged, scheduleConflict };
-}
-
-function resticSettingsFromTask(task: TaskRecord): { excludePatterns: string; repositoryVersion: TaskDraft["resticRepositoryVersion"] } {
-  const settings = task.executorType === "restic" ? task.executorSettings : undefined;
-  if (!settings || !("excludePatterns" in settings)) {
-    return { excludePatterns: "", repositoryVersion: "" };
-  }
-  const version = settings.repositoryVersion;
-  return {
-    excludePatterns: settings.excludePatterns.join("\n"),
-    repositoryVersion: version === 1 ? "1" : version === 2 ? "2" : "",
-  };
-}
-
-function rcloneSettingsFromTask(task: TaskRecord): { bandwidthLimit: string; transfers: string } {
-  const settings = task.executorType === "rclone" ? task.executorSettings : undefined;
-  if (!settings || !("bandwidthLimit" in settings)) {
-    return { bandwidthLimit: "", transfers: "" };
-  }
-  return {
-    bandwidthLimit: settings.bandwidthLimit,
-    transfers: settings.transfers > 0 ? String(settings.transfers) : "",
-  };
-}
-
-function taskRecordToDraft(task: TaskRecord): TaskDraft {
-  const restic = resticSettingsFromTask(task);
-  const rclone = rcloneSettingsFromTask(task);
-  return {
-    name: task.name ?? task.policyName ?? "",
-    nodeId: task.nodeId ? String(task.nodeId) : "",
-    policyId: task.policyId ? String(task.policyId) : "",
-    dependsOnTaskId: task.dependsOnTaskId ? String(task.dependsOnTaskId) : "",
-    executorType: task.executorType ?? "rsync",
-    rsyncSource: task.rsyncSource ?? "",
-    rsyncTarget: task.rsyncTarget ?? "",
-    cronSpec: task.cronSpec ?? "",
-    command: task.command ?? "",
-    resticPassword: "",
-    resticPasswordConfigured: task.executorSecretsConfigured?.repositoryPassword === true,
-    resticExcludePatterns: restic.excludePatterns,
-    resticRepositoryVersion: restic.repositoryVersion,
-    rcloneBandwidthLimit: rclone.bandwidthLimit,
-    rcloneTransfers: rclone.transfers,
-    composedSources: task.executorType === "composed" ? sourcesToDrafts(task.backupSources) : [],
-  };
-}
-
-function toNumberOrNull(value: string): number | null {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    return null;
-  }
-  return parsed;
-}
-
-export type PolicyManagedSource = "database_only" | "directory";
-
-/** The bound policy owns the source of a task it generated; a manual or relinked task owns its own. */
-function policyManagedSource(
-  task: TaskRecord | null,
-  draft: TaskDraft,
-  policies: PolicyRecord[],
-): PolicyManagedSource | null {
-  if (
-    task?.source !== "policy"
-    || !task.policyId
-    || draft.policyId !== String(task.policyId)
-    || draft.executorType !== "rsync"
-  ) {
-    return null;
-  }
-  const policy = policies.find((item) => item.id === task.policyId);
-  // Only a database-only policy generates an Rsync task without a source, even while policies are unavailable.
-  if (policy ? policy.backupScope === "database_only" : !task.rsyncSource?.trim()) return "database_only";
-  return policy?.backupScope === "database_and_files" || policy?.legacyExportSource ? "directory" : null;
-}
-
-function parseTransfersField(value: string): number {
-  const trimmed = value.trim();
-  if (trimmed === "") {
-    return 0;
-  }
-  const parsed = Number(trimmed);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
-}
-
-function parseRepositoryVersion(value: TaskDraft["resticRepositoryVersion"]): ResticRepositoryVersion | null {
-  if (value === "1") return 1;
-  if (value === "2") return 2;
-  return null;
-}
-function isManagedRclone(task: TaskRecord | null | undefined): boolean {
-  return task?.executorType === "rclone"
-    && task.rclonePublication?.mode !== undefined
-    && task.rclonePublication.mode !== "legacy_mutable";
-}
-
-function buildCreateInput(draft: TaskDraft, nodeId: number, dependsOnTaskId: number | null, managedRclone: boolean): NewTaskInput {
-  let executorConfig: string | undefined;
-  if (draft.executorType === "restic") {
-    const config: Record<string, unknown> = {
-      repository_password: draft.resticPassword,
-      exclude_patterns: parseExcludePatterns(draft.resticExcludePatterns),
-    };
-    const version = parseRepositoryVersion(draft.resticRepositoryVersion);
-    if (version !== null) {
-      config.repository_version = version;
-    }
-    executorConfig = JSON.stringify(config);
-  } else if (draft.executorType === "rclone" && !managedRclone) {
-    const transfers = toNumberOrNull(draft.rcloneTransfers);
-    const config: Record<string, unknown> = {};
-    const bandwidth = draft.rcloneBandwidthLimit.trim();
-    if (bandwidth) {
-      config.bandwidth_limit = bandwidth;
-    }
-    if (transfers !== null) {
-      config.transfers = transfers;
-    }
-    executorConfig = JSON.stringify(config);
-  }
-
-  return {
-    name: draft.name.trim(),
-    nodeId,
-    policyId: toNumberOrNull(draft.policyId),
-    dependsOnTaskId,
-    executorType: draft.executorType,
-    command: draft.executorType === "command" ? draft.command.trim() || undefined : undefined,
-    rsyncSource: draft.executorType !== "command" && draft.executorType !== "composed" ? draft.rsyncSource.trim() || undefined : undefined,
-    rsyncTarget: draft.executorType === "rclone" && !managedRclone ? draft.rsyncTarget.trim() || undefined : undefined,
-    executorConfig,
-    backupSources: draft.executorType === "composed" ? draftsToConfig(draft.composedSources) : undefined,
-    cronSpec: dependsOnTaskId ? "" : draft.cronSpec.trim(),
-  };
-}
-
-function buildUpdateInput(
-  task: TaskRecord,
-  draft: TaskDraft,
-  nodeId: number,
-  dependsOnTaskId: number | null,
-  managedRclone: boolean,
-  composedSourcesEditable: boolean,
-): UpdateTaskInput {
-  const baseline = taskRecordToDraft(task);
-  const input: UpdateTaskInput = {
-    expectedRevision: task.revision ?? "",
-  };
-
-  const name = draft.name.trim();
-  if (name !== baseline.name.trim()) {
-    input.name = name;
-  }
-  const baselineNodeId = toNumberOrNull(baseline.nodeId);
-  if (nodeId !== baselineNodeId) {
-    input.nodeId = nodeId;
-  }
-  const policyId = toNumberOrNull(draft.policyId);
-  const baselinePolicyId = toNumberOrNull(baseline.policyId);
-  if (policyId !== baselinePolicyId) {
-    input.policyId = policyId;
-  }
-  const baselineDependsOn = toNumberOrNull(baseline.dependsOnTaskId);
-  if (dependsOnTaskId !== baselineDependsOn) {
-    input.dependsOnTaskId = dependsOnTaskId;
-  }
-  if (draft.executorType !== baseline.executorType) {
-    input.executorType = draft.executorType;
-  }
-  if (draft.executorType === "command" && draft.command.trim() !== baseline.command.trim()) {
-    input.command = draft.command.trim();
-  }
-  if (draft.executorType !== "command" && draft.executorType !== "composed" && draft.rsyncSource.trim() !== baseline.rsyncSource.trim()) {
-    input.rsyncSource = draft.rsyncSource.trim();
-  }
-  if (draft.executorType === "rclone" && !managedRclone && draft.rsyncTarget.trim() !== baseline.rsyncTarget.trim()) {
-    input.rsyncTarget = draft.rsyncTarget.trim();
-  }
-
-  const effectiveCronSpec = dependsOnTaskId !== null ? "" : draft.cronSpec.trim();
-  if (effectiveCronSpec !== baseline.cronSpec.trim() || (dependsOnTaskId !== null && dependsOnTaskId !== baselineDependsOn)) {
-    input.cronSpec = effectiveCronSpec;
-  }
-
-  if (draft.executorType === "restic") {
-    const excludePatterns = parseExcludePatterns(draft.resticExcludePatterns);
-    const baselineExcludes = parseExcludePatterns(baseline.resticExcludePatterns);
-    const repositoryVersion = parseRepositoryVersion(draft.resticRepositoryVersion);
-    const baselineVersion = parseRepositoryVersion(baseline.resticRepositoryVersion);
-    const settings: NonNullable<UpdateTaskInput["executorSettings"]> = {};
-    if (!sameStringList(excludePatterns, baselineExcludes)) {
-      settings.excludePatterns = excludePatterns;
-    }
-    if (repositoryVersion !== baselineVersion) {
-      settings.repositoryVersion = repositoryVersion;
-    }
-    if (Object.keys(settings).length > 0) {
-      input.executorSettings = settings;
-    }
-    const password = draft.resticPassword;
-    if (password.trim() !== "") {
-      input.executorSecrets = { repositoryPassword: password };
-    }
-  } else if (draft.executorType === "rclone" && !managedRclone) {
-    const bandwidth = draft.rcloneBandwidthLimit.trim();
-    const baselineBandwidth = baseline.rcloneBandwidthLimit.trim();
-    const transfers = parseTransfersField(draft.rcloneTransfers);
-    const baselineTransfers = parseTransfersField(baseline.rcloneTransfers);
-    const settings: NonNullable<UpdateTaskInput["executorSettings"]> = {};
-    if (bandwidth !== baselineBandwidth) {
-      settings.bandwidthLimit = bandwidth;
-    }
-    if (transfers !== baselineTransfers) {
-      settings.transfers = transfers;
-    }
-    if (Object.keys(settings).length > 0) {
-      input.executorSettings = settings;
-    }
-  }
-
-  if (
-    draft.executorType === "composed"
-    && composedSourcesEditable
-    && (baseline.executorType !== "composed" || !sameComposedDrafts(draft.composedSources, baseline.composedSources))
-  ) {
-    input.backupSources = draftsToConfig(draft.composedSources);
-  }
-
-  return input;
-}
+import { TaskContent } from "@/components/task-create-dialog.content";
+import {
+  buildCreateInput,
+  buildUpdateInput,
+  defaultTaskDraft,
+  draftExecutor,
+  draftFromInitialBackup,
+  draftSchedule,
+  draftScheduleMode,
+  draftSources,
+  isManagedRclone,
+  mergeTaskDraftThreeWay,
+  policyManagedSource,
+  taskRecordToDraft,
+  toNumberOrNull,
+  type InitialBackup,
+  type TaskDraft,
+  type TaskDraftErrors,
+} from "@/components/task-create-dialog.draft";
+import { TaskObject } from "@/components/task-create-dialog.object";
+import { TaskSchedule } from "@/components/task-create-dialog.schedule";
+import { TaskVersions } from "@/components/task-create-dialog.versions";
 
 type TaskEditorDialogProps = {
   open: boolean;
@@ -373,6 +77,14 @@ type TaskEditorDialogProps = {
   authToken?: string | null;
   /** Composed sources are admin-written; other roles cannot create or change them. */
   canEditComposedSources?: boolean;
+  /** Admins can enable versioning after creation; operators see contact-admin guidance. */
+  canManageVersioning?: boolean;
+  /** Prefill for a new task. An unseen node stays pending instead of being replaced by another one. */
+  initialBackup?: InitialBackup;
+  /** Opens version setup for the saved task; the host closes this editor. Runs only once the draft may be left. */
+  onManageVersions?: () => void;
+  /** Opens a new policy, which backs up a whole database service. Runs only once the draft may be left. */
+  onCreatePolicy?: () => void;
 };
 
 export function TaskEditorDialog({
@@ -390,6 +102,10 @@ export function TaskEditorDialog({
   onCloseAutoFocus,
   authToken = null,
   canEditComposedSources = false,
+  canManageVersioning = canEditComposedSources,
+  initialBackup,
+  onManageVersions,
+  onCreatePolicy,
 }: TaskEditorDialogProps) {
   const { t } = useTranslation();
   const authGeneration = useSyncExternalStore(subscribeAuthSessionGeneration, getAuthSessionGeneration);
@@ -405,12 +121,19 @@ export function TaskEditorDialog({
   const [optionsRefreshFailed, setOptionsRefreshFailed] = useState(false);
   const [refreshedOptions, setRefreshedOptions] = useState(false);
   const returnToDraft = useRef(false);
+  const createRecoveryRef = useRef<HTMLDivElement>(null);
+  const hasCreateRecovery = Boolean(createRecovery);
   useLayoutEffect(() => {
-    if (!createRecovery && returnToDraft.current) {
+    if (hasCreateRecovery) {
+      createRecoveryRef.current?.focus({ preventScroll: true });
+      createRecoveryRef.current?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    if (returnToDraft.current) {
       returnToDraft.current = false;
       document.getElementById("task-editor-name")?.focus();
     }
-  }, [createRecovery]);
+  }, [hasCreateRecovery]);
   const refreshInFlightRef = useRef<symbol | null>(null);
   const inventoryAbortRef = useRef<AbortController | null>(null);
   const [previousOpen, setPreviousOpen] = useState(open);
@@ -423,12 +146,30 @@ export function TaskEditorDialog({
   const savedBaselineRef = useRef<TaskDraft | null>(null);
   const saveInFlightRef = useRef<symbol | null>(null);
   const [cronBuilderValid, setCronBuilderValid] = useState(true);
-  const [errors, setErrors] = useState<{
-    name?: string | null;
-    nodeId?: string | null;
-    rsyncSource?: string | null;
-    cronSpec?: string | null;
-  }>({});
+  const [errors, setErrors] = useState<TaskDraftErrors>({});
+  // Bumped by a refused save; the effect below then focuses the first invalid field.
+  const [invalidAttempt, setInvalidAttempt] = useState(0);
+  const formRef = useRef<HTMLDivElement>(null);
+  const initialNodeId = editingTask ? null : initialBackup?.nodeId ?? null;
+  const makeInitialDockerPrefill = (isOpen: boolean) => (
+    isOpen && !editingTask && initialBackup?.origin === "docker" && initialBackup.sourcePath?.trim()
+      ? { nodeId: initialBackup.nodeId, path: initialBackup.sourcePath, switched: false, active: true }
+      : null
+  );
+  const [dockerPrefill, setDockerPrefill] = useState<{
+    nodeId: number;
+    path: string;
+    switched: boolean;
+    active: boolean;
+  } | null>(() => makeInitialDockerPrefill(open));
+  const [pendingNodeId, setPendingNodeId] = useState<number | null>(open ? initialNodeId : null);
+  const [connectingNode, setConnectingNode] = useState(false);
+  const [readingNode, setReadingNode] = useState(false);
+  const [credentialSourceId, setCredentialSourceId] = useState<string | null>(null);
+  // Created from this form and confirmed by the server, whether or not the list was read again.
+  const [createdCredentials, setCreatedCredentials] = useState<AppCredential[]>([]);
+  const credentialCreatedRef = useRef(false);
+  const leavingRef = useRef(false);
   const [conflict, setConflict] = useState(false);
   const [scheduleConflictNotice, setScheduleConflictNotice] = useState(false);
   const [scheduleSyncNotice, setScheduleSyncNotice] = useState(false);
@@ -477,6 +218,13 @@ export function TaskEditorDialog({
     setCronBuilderValid(true);
     setErrors({});
     setComposedValidation(null);
+    // A prefill belongs to the identity it was issued to; only a fresh opening may use it.
+    setPendingNodeId(previousOpen !== open && open ? initialNodeId : null);
+    setDockerPrefill(previousOpen !== open && open ? makeInitialDockerPrefill(open) : null);
+    setConnectingNode(false);
+    setReadingNode(false);
+    setCredentialSourceId(null);
+    setCreatedCredentials([]);
   }
 
   const effectiveEditingTask = reloadedTask ?? editingTask ?? null;
@@ -486,9 +234,12 @@ export function TaskEditorDialog({
   // An unreadable saved config is never rebuilt from partial rows; sources stay as saved.
   const composedUnreadable = editingComposed && !effectiveEditingTask?.backupSources;
   const composedSourcesEditable = canEditComposedSources && !composedUnreadable;
+  const initialSource = initialBackup?.source;
+  const initialPath = initialBackup?.sourcePath;
+  const emptyDraft = useMemo(() => draftFromInitialBackup(initialSource, initialPath), [initialSource, initialPath]);
   const [draft, setDraft] = useDialogDraft<TaskDraft, TaskRecord>(
     open,
-    defaultDraft,
+    emptyDraft,
     editingTask ?? null,
     taskRecordToDraft,
   );
@@ -497,7 +248,7 @@ export function TaskEditorDialog({
   useLayoutEffect(() => {
     if (draftIdentityRef.current.authToken !== authToken || draftIdentityRef.current.authGeneration !== authGeneration) {
       draftIdentityRef.current = { authToken, authGeneration };
-      const fresh = editingTask ? taskRecordToDraft(editingTask) : defaultDraft;
+      const fresh = editingTask ? taskRecordToDraft(editingTask) : defaultTaskDraft;
       draftRef.current = fresh;
       setDraft(fresh);
     } else {
@@ -513,8 +264,10 @@ export function TaskEditorDialog({
     });
   }, [setDraft]);
 
+  const executor = draftExecutor(draft);
+  const wholeService = draft.backupObject === "database" && draft.databaseKind === "service";
   const selectedPolicy = policies.find((policy) => String(policy.id) === draft.policyId);
-  const rsyncSourceOptional = !isEditing && Boolean(selectedPolicy?.sourcePath?.trim());
+  const sourceOptional = !isEditing && Boolean(selectedPolicy?.sourcePath?.trim());
   const managedSource = policyManagedSource(effectiveEditingTask, draft, policies);
   const boundPolicyId = effectiveEditingTask?.policyId ? String(effectiveEditingTask.policyId) : "";
   // Relinking turns a generated task into a manual one, which never exports the database.
@@ -522,9 +275,60 @@ export function TaskEditorDialog({
     && draft.policyId !== boundPolicyId
     && Boolean(policies.find((policy) => String(policy.id) === boundPolicyId)?.appProfile);
 
+  const savedDraft = useMemo(
+    () => (effectiveEditingTask ? taskRecordToDraft(effectiveEditingTask) : null),
+    [effectiveEditingTask],
+  );
+  const dirty = useMemo(() => {
+    if (!open) return false;
+    const unchanged = savedDraft ?? emptyDraft;
+    const current = JSON.stringify(draft);
+    const same = (nodeId: string) => JSON.stringify({ ...unchanged, nodeId }) === current;
+    // The prefilled node is not something the user typed.
+    return !same(unchanged.nodeId) && !(initialNodeId !== null && same(String(initialNodeId)));
+  }, [draft, emptyDraft, initialNodeId, open, savedDraft]);
+  const { requestLeave, dialog: discardDialog, cancelPending: cancelDiscard } = useDiscardGuard(dirty);
+  useEffect(() => {
+    leavingRef.current = false;
+    if (!open) cancelDiscard();
+  }, [open, cancelDiscard]);
+
+  const applyNodeChange = useCallback((nextNodeId: string) => {
+    if (
+      dockerPrefill?.active
+      && nextNodeId !== ""
+      && nextNodeId !== String(dockerPrefill.nodeId)
+    ) {
+      if (draftRef.current.rsyncSource === dockerPrefill.path) {
+        updateDraft((prev) => ({ ...prev, nodeId: nextNodeId, rsyncSource: "" }));
+        setDockerPrefill((current) => (current ? { ...current, switched: true, active: false } : null));
+        return;
+      }
+      setDockerPrefill((current) => (current ? { ...current, active: false } : null));
+    }
+    updateDraft((prev) => ({ ...prev, nodeId: nextNodeId }));
+  }, [dockerPrefill, updateDraft]);
+
+  // Select exactly the requested node, and only when the list really contains it.
+  const pendingNodeVisible = pendingNodeId !== null && nodes.some((node) => node.id === pendingNodeId);
+  useEffect(() => {
+    if (!open || !pendingNodeVisible) return;
+    applyNodeChange(String(pendingNodeId));
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setPendingNodeId(null);
+    setErrors((prev) => ({ ...prev, nodeId: null }));
+  }, [applyNodeChange, open, pendingNodeId, pendingNodeVisible]);
+
+  useEffect(() => {
+    if (invalidAttempt === 0) return;
+    const target = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]:not(:disabled)')
+      ?? document.getElementById("task-editor-cron");
+    target?.focus();
+  }, [invalidAttempt]);
+
   // Load app credentials only while editable composed sources are shown (reading them needs
   // app_credentials:read, which read-only roles lack); the request key also tracks retries.
-  const credentialKey = open && draft.executorType === "composed" && composedSourcesEditable && authToken
+  const credentialKey = open && executor === "composed" && !wholeService && composedSourcesEditable && authToken
     ? `${authToken}:${credentialReload}`
     : null;
   useEffect(() => {
@@ -546,16 +350,27 @@ export function TaskEditorDialog({
     : credentialLoad?.key !== credentialKey
       ? "loading"
       : credentialLoad.list ? "ready" : "error";
-  const credentials = credentialsState === "ready" ? credentialLoad?.list ?? null : null;
+  const loadedCredentials = credentialsState === "ready" ? credentialLoad?.list ?? null : null;
+  const selectableCredentials = useMemo(() => {
+    const loaded = loadedCredentials ?? [];
+    return [...loaded, ...createdCredentials.filter((item) => !loaded.some((other) => other.id === item.id))];
+  }, [createdCredentials, loadedCredentials]);
 
   const setComposedSources = useCallback((update: (prev: ComposedSourceDraft[]) => ComposedSourceDraft[]) => {
-    updateDraft((prev) => ({ ...prev, composedSources: update(prev.composedSources) }));
+    updateDraft((prev) => {
+      if (prev.backupObject !== "database") return { ...prev, composedSources: update(prev.composedSources) };
+      const [source] = update(draftSources(prev));
+      if (!source) return prev;
+      return prev.databaseKind === "sqlite" ? { ...prev, sqliteSource: source } : { ...prev, postgresSource: source };
+    });
   }, [updateDraft]);
 
   const validateComposedDraft = (): BackupSourcesConfig | null => {
-    const validation = validateComposedSources(draftRef.current.composedSources, credentials);
+    const sources = draftSources(draftRef.current);
+    // Without the full list, a saved credential cannot be called unsupported.
+    const validation = validateComposedSources(sources, loadedCredentials && selectableCredentials);
     setComposedValidation(validation);
-    return hasComposedErrors(validation) ? null : draftsToConfig(draftRef.current.composedSources);
+    return hasComposedErrors(validation) ? null : draftsToConfig(sources);
   };
 
   const handleBuilderValidityChange = useCallback((isValid: boolean) => {
@@ -659,37 +474,43 @@ export function TaskEditorDialog({
   };
 
   const handleSave = async () => {
-    if (saveInFlightRef.current || saving || reloading || refreshingOptions || createRecovery || (!isEditing && optionsUnavailable) || needsReload || conflict || archived || effectiveEditingTask?.archived) return;
+    if (saveInFlightRef.current || saving || reloading || refreshingOptions || createRecovery || wholeService || (!isEditing && optionsUnavailable) || needsReload || conflict || archived || effectiveEditingTask?.archived) return;
     const sourceManaged = policyManagedSource(effectiveEditingTask, draftRef.current, policies) !== null;
-    // A source typed while another executor was selected must not override the policy's.
+    // A source typed while another method was selected must not override the policy's.
     const currentDraft = sourceManaged
       ? { ...draftRef.current, rsyncSource: effectiveEditingTask?.rsyncSource ?? "" }
       : draftRef.current;
-    const dependsOnTaskId = toNumberOrNull(currentDraft.dependsOnTaskId);
-    const nextErrors: {
-      name?: string | null;
-      nodeId?: string | null;
-      rsyncSource?: string | null;
-      cronSpec?: string | null;
-    } = {};
+    const saved = effectiveEditingTask ? taskRecordToDraft(effectiveEditingTask) : null;
+    const method = draftExecutor(currentDraft);
+    // Older tasks may lack a value the server now requires; that must not block an unrelated edit.
+    const required = (value: string, savedValue: string | undefined) =>
+      !value.trim() && (saved === null || method !== draftExecutor(saved) || Boolean(savedValue?.trim()));
+    const nextErrors: TaskDraftErrors = {};
     const nodeId = toNumberOrNull(currentDraft.nodeId);
-    if (!nodeId) {
-      nextErrors.nodeId = t("taskCreate.errorNodeRequired");
+    if (!nodeId) nextErrors.nodeId = t("taskCreate.errorNodeRequired");
+    if (!currentDraft.name.trim()) nextErrors.name = t("taskCreate.errorNameRequired");
+    if (currentDraft.backupObject === "files" && !sourceOptional && !sourceManaged
+      && (method === "rsync" ? !currentDraft.rsyncSource.trim() : required(currentDraft.rsyncSource, saved?.rsyncSource))) {
+      nextErrors.source = t("taskCreate.errorSourceRequired");
     }
-    if (!currentDraft.name.trim()) {
-      nextErrors.name = t("taskCreate.errorNameRequired");
+    if (method === "rclone" && !managedRclone && required(currentDraft.rcloneTarget, saved?.rcloneTarget)) {
+      nextErrors.target = t("taskCreate.errorTargetRequired");
     }
-    if (currentDraft.executorType === "rsync" && !rsyncSourceOptional && !sourceManaged && !currentDraft.rsyncSource.trim()) {
-      nextErrors.rsyncSource = t("taskCreate.errorRsyncSourceRequired");
+    if (method === "command" && required(currentDraft.command, saved?.command)) {
+      nextErrors.command = t("taskCreate.errorCommandRequired");
     }
-    if (!dependsOnTaskId && !cronBuilderValid) {
-      nextErrors.cronSpec = t("cron.builderInvalidHint");
+    if (method === "restic" && !currentDraft.resticPassword.trim() && (saved === null || draftExecutor(saved) !== "restic")) {
+      nextErrors.password = t("taskCreate.errorPasswordRequired");
     }
+    const mode = draftScheduleMode(currentDraft);
+    const schedule = draftSchedule(currentDraft);
+    if (mode === "after" && schedule.dependsOnTaskId === null) nextErrors.dependsOn = t("taskCreate.errorDependencyRequired");
+    if (mode === "scheduled" && cronBuilderValid && !schedule.cronSpec) nextErrors.cronSpec = t("taskCreate.errorScheduleRequired");
+    // The schedule control already explains its own incomplete fields.
+    const scheduleInvalid = mode === "scheduled" && !cronBuilderValid;
     let composedInvalid = false;
-    if (currentDraft.executorType === "composed") {
-      const sourcesChanged = !effectiveEditingTask
-        || effectiveEditingTask.executorType !== "composed"
-        || !sameComposedDrafts(currentDraft.composedSources, taskRecordToDraft(effectiveEditingTask).composedSources);
+    if (method === "composed") {
+      const sourcesChanged = saved === null || !sameComposedDrafts(currentDraft.composedSources, saved.composedSources);
       if (!sourcesChanged) {
         setComposedValidation(null);
       } else if (!composedSourcesEditable) {
@@ -700,7 +521,8 @@ export function TaskEditorDialog({
       }
     }
     setErrors(nextErrors);
-    if (!nodeId || Object.keys(nextErrors).length > 0 || composedInvalid) {
+    if (!nodeId || Object.keys(nextErrors).length > 0 || composedInvalid || scheduleInvalid) {
+      setInvalidAttempt((attempt) => attempt + 1);
       return;
     }
 
@@ -715,14 +537,14 @@ export function TaskEditorDialog({
     setReloadFailed(false);
     try {
       if (effectiveEditingTask) {
-        const input = buildUpdateInput(effectiveEditingTask, currentDraft, nodeId, dependsOnTaskId, managedRclone, composedSourcesEditable);
+        const input = buildUpdateInput(effectiveEditingTask, currentDraft, nodeId, composedSourcesEditable);
         if (!input.expectedRevision) {
           setConflict(true);
           return;
         }
         await onUpdate?.(input);
       } else {
-        await onCreate?.(buildCreateInput(currentDraft, nodeId, dependsOnTaskId, managedRclone));
+        await onCreate?.(buildCreateInput(currentDraft, nodeId));
       }
       if (dialogSessionRef.current.seq === capturedSeq) {
         setConflict(false);
@@ -796,176 +618,326 @@ export function TaskEditorDialog({
   const taskArchived = archived || Boolean(effectiveEditingTask?.archived);
   const fieldsDisabled = formBusy || taskArchived || Boolean(createRecovery);
   const possibleMatches = createRecovery?.matches ?? [];
+  const isAdmin = canEditComposedSources;
+  // An activated composed task's recovery points are bound to its node; the backend rejects a node change.
+  const nodeLockedReason = effectiveEditingTask && composedSetupPhase(effectiveEditingTask) === "activated"
+    ? t("composedSources.nodeLocked")
+    : managedSource === "database_only" ? t("taskCreate.policyLocked") : null;
+
+  const close = () => {
+    setConflict(false);
+    setScheduleConflictNotice(false);
+    setReloadFailed(false);
+    setScheduleSyncNotice(false);
+    setCronBuilderValid(true);
+    setReloadedTask(null);
+    onOpenChange(false);
+  };
+  const leaveFor = (go: () => void) => {
+    void requestLeave(() => {
+      leavingRef.current = true;
+      go();
+    });
+  };
+  const onlyWholeServiceSelected = !isEditing && wholeService && (() => {
+    const unchanged = emptyDraft;
+    const normalized = JSON.stringify({
+      ...draft,
+      backupObject: unchanged.backupObject,
+      databaseKind: unchanged.databaseKind,
+    });
+    const same = (nodeId: string) => JSON.stringify({ ...unchanged, nodeId }) === normalized;
+    return same(unchanged.nodeId) || (initialNodeId !== null && same(String(initialNodeId)));
+  })();
+
+  const focusAfterDialog = (id: string) => {
+    // The closing dialog returns focus on its own timer first.
+    setTimeout(() => document.getElementById(id)?.focus(), 0);
+  };
+  const handleNodeConnected = async (nodeId: number) => {
+    const capturedSeq = dialogSessionRef.current.seq;
+    setConnectingNode(false);
+    setPendingNodeId(nodeId);
+    focusAfterDialog("task-editor-node");
+    if (!onRefreshOptions) return;
+    // The form stays usable meanwhile; choosing another node by hand drops the pending one.
+    setReadingNode(true);
+    await onRefreshOptions().catch(() => undefined);
+    if (dialogSessionRef.current.seq === capturedSeq) setReadingNode(false);
+  };
+  const handleCredentialCreated = (credential: AppCredential) => {
+    setCreatedCredentials((prev) => [...prev, credential]);
+    const target = draftSources(draftRef.current).find((source) => source.id === credentialSourceId);
+    if (target?.kind !== "postgres" || !POSTGRES_CREDENTIAL_TYPES.includes(credential.type)) return;
+    credentialCreatedRef.current = true;
+    setComposedSources((prev) => prev.map((source) => (
+      source.id === target.id ? { ...source, credentialId: String(credential.id) } : source
+    )));
+  };
 
   return (
-    <FormDialog
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) {
-          setConflict(false);
-          setScheduleConflictNotice(false);
-          setReloadFailed(false);
-          setScheduleSyncNotice(false);
-          setCronBuilderValid(true);
-          setReloadedTask(null);
+    <>
+      <FormDialog
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (nextOpen) onOpenChange(true);
+          else void requestLeave(close);
+        }}
+        onCloseAutoFocus={onCloseAutoFocus}
+        icon={
+          isEditing ? (
+            <Pencil className="size-5 text-primary" />
+          ) : (
+            <Plus className="size-5 text-primary" />
+          )
         }
-        onOpenChange(nextOpen);
-      }}
-      onCloseAutoFocus={onCloseAutoFocus}
-      icon={
-        isEditing ? (
-          <Pencil className="size-5 text-primary" />
-        ) : (
-          <Plus className="size-5 text-primary" />
-        )
-      }
-      title={isEditing ? t("taskCreate.titleEdit") : t("taskCreate.titleCreate")}
-      description={isEditing ? t("taskCreate.descEdit") : t("taskCreate.descCreate")}
-      saving={formBusy}
-      lockWhileSaving
-      submitDisabled={needsReload || conflict || taskArchived || Boolean(createRecovery) || (!isEditing && optionsUnavailable)}
-      onSubmit={handleSave}
-      submitLabel={isEditing ? t("taskCreate.submitEdit") : t("taskCreate.submitCreate")}
-      savingLabel={isEditing ? t("taskCreate.savingEdit") : t("taskCreate.savingCreate")}
-    >
-      {createRecovery ? (
-        <InlineAlert tone="warning" title={t("tasks.createRecovery.title")}>
-          <p>{t("tasks.createRecovery.unknown")}</p>
-          {createRecovery.phase === "checking" ? <p>{t("tasks.createRecovery.checking")}</p> : null}
-          {createRecovery.phase === "failed" ? <p>{t("tasks.createRecovery.refreshFailed")}</p> : null}
-          {createRecovery.phase === "ready" ? (
-            <>
-              <p>{possibleMatches.length ? t("tasks.createRecovery.matches") : t("tasks.createRecovery.noMatches")}</p>
-              {possibleMatches.length ? (
-                <ul className="list-disc pl-5">
-                  {possibleMatches.map((task) => <li key={task.id}>{task.name} (#{task.id}, {task.nodeName || task.nodeId})</li>)}
-                </ul>
+        title={isEditing ? t("taskCreate.titleEdit") : t("taskCreate.titleCreate")}
+        description={isEditing ? t("taskCreate.descEdit") : t("taskCreate.descCreate")}
+        saving={formBusy}
+        lockWhileSaving
+        submitDisabled={wholeService || needsReload || conflict || taskArchived || Boolean(createRecovery) || (!isEditing && optionsUnavailable)}
+        onSubmit={handleSave}
+        submitLabel={isEditing ? t("taskCreate.submitEdit") : t("taskCreate.submitCreate")}
+        savingLabel={isEditing ? t("taskCreate.savingEdit") : t("taskCreate.savingCreate")}
+      >
+        <div ref={formRef} className="space-y-5">
+          {createRecovery ? (
+            <div
+              ref={createRecoveryRef}
+              tabIndex={-1}
+              className="rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <InlineAlert tone="warning" title={t("tasks.createRecovery.title")}>
+                <p>{t("tasks.createRecovery.unknown")}</p>
+                {createRecovery.phase === "checking" ? <p>{t("tasks.createRecovery.checking")}</p> : null}
+                {createRecovery.phase === "failed" ? <p>{t("tasks.createRecovery.refreshFailed")}</p> : null}
+                {createRecovery.phase === "ready" ? (
+                  <>
+                    <p>{possibleMatches.length ? t("tasks.createRecovery.matches") : t("tasks.createRecovery.noMatches")}</p>
+                    {possibleMatches.length ? (
+                      <ul className="list-disc pl-5">
+                        {possibleMatches.map((task) => <li key={task.id}>{task.name} (#{task.id}, {task.nodeName || task.nodeId})</li>)}
+                      </ul>
+                    ) : null}
+                  </>
+                ) : null}
+                {createRecovery.phase !== "checking" ? (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {createRecovery.phase === "ready" ? (
+                      <Button type="button" size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal" disabled={formBusy}
+                        onClick={() => { returnToDraft.current = true; setCreateRecovery(null); }}>
+                        {t("tasks.createRecovery.continue")}
+                      </Button>
+                    ) : null}
+                    <Button type="button" size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal" disabled={formBusy} onClick={() => void refreshOptions(true)}>
+                      {t("tasks.createRecovery.refresh")}
+                    </Button>
+                  </div>
+                ) : null}
+              </InlineAlert>
+            </div>
+          ) : null}
+          {!isEditing && !createRecovery && (optionsUnavailable || nodes.length === 0) ? (
+            <InlineAlert tone={optionsUnavailable ? "warning" : "info"} title={t("tasks.createRecovery.prerequisiteTitle")}>
+              <p>{t(optionsUnavailable
+                ? "tasks.createRecovery.optionsUnavailable"
+                : isAdmin ? "tasks.createRecovery.prerequisite" : "tasks.createRecovery.prerequisiteAdmin")}</p>
+              {onRefreshOptions ? (
+                <div className="mt-2">
+                  <Button type="button" size="sm" variant="outline" disabled={formBusy} onClick={() => void refreshOptions(false)}>
+                    {refreshingOptions ? t("tasks.createRecovery.checking") : t("tasks.createRecovery.refresh")}
+                  </Button>
+                  {!refreshingOptions && (optionsRefreshFailed || (refreshedOptions && optionsUnavailable)) ? <p role="alert">{t("tasks.createRecovery.refreshFailed")}</p> : null}
+                </div>
               ) : null}
+            </InlineAlert>
+          ) : null}
+          {conflict || needsReload ? (
+            <InlineAlert tone="warning" title={t(needsReload ? "taskCreate.scheduleSyncUnavailableTitle" : "taskCreate.conflictStaleRevisionTitle")}>
+              <p>{needsReload ? t("taskCreate.scheduleSyncUnavailable") : onReloadTask ? t("taskCreate.conflictStaleRevisionReloadHint") : t("taskCreate.conflictStaleRevision")}</p>
+              {onReloadTask && effectiveEditingTask ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={formBusy}
+                    onClick={() => void handleReloadLatest()}
+                  >
+                    {reloading ? t("taskCreate.reloadingLatest") : t("taskCreate.reloadLatest")}
+                  </Button>
+                  {reloadFailed ? (
+                    <span className="text-xs text-destructive">{t("taskCreate.reloadLatestFailed")}</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </InlineAlert>
+          ) : null}
+
+          {scheduleSyncNotice && !needsReload ? (
+            <InlineAlert tone="info" title={t("taskCreate.scheduleSyncUnavailableTitle")}>
+              {t("taskCreate.scheduleSyncUnavailable")}
+            </InlineAlert>
+          ) : null}
+
+          {scheduleConflictNotice ? (
+            <InlineAlert tone="warning" title={t("taskCreate.scheduleConflictNoticeTitle")}>
+              {t("taskCreate.scheduleConflictNotice")}
+            </InlineAlert>
+          ) : null}
+
+          <TaskObject
+            draft={draft}
+            setDraft={updateDraft}
+            editingTask={effectiveEditingTask}
+            isAdmin={isAdmin}
+            saving={fieldsDisabled}
+            onCreatePolicy={onCreatePolicy && isAdmin
+              ? () => {
+                if (onlyWholeServiceSelected) {
+                  leavingRef.current = true;
+                  onCreatePolicy();
+                } else {
+                  leaveFor(onCreatePolicy);
+                }
+              }
+              : undefined}
+          />
+
+          {!wholeService ? (
+            <>
+              <TaskNodeField
+                draft={draft}
+                setDraft={updateDraft}
+                nodes={nodes}
+                lockedReason={nodeLockedReason}
+                pendingNodeId={pendingNodeId}
+                onSelect={() => setPendingNodeId(null)}
+                onNodeChange={applyNodeChange}
+                onRefresh={onRefreshOptions ? () => void refreshOptions(false) : undefined}
+                refreshing={readingNode || refreshingOptions || optionsUnavailable}
+                onConnectNode={isAdmin ? () => setConnectingNode(true) : undefined}
+                saving={fieldsDisabled}
+                error={errors.nodeId}
+              />
+
+              {executor === "composed" ? (
+                <TaskComposedSources
+                  key={draft.backupObject === "database" ? draft.databaseKind : draft.backupObject}
+                  single={draft.backupObject === "database"}
+                  sources={draftSources(draft)}
+                  setSources={setComposedSources}
+                  disabled={fieldsDisabled}
+                  readOnly={!canEditComposedSources}
+                  unreadable={composedUnreadable}
+                  validation={composedValidation}
+                  onValidate={validateComposedDraft}
+                  nodeId={toNumberOrNull(draft.nodeId)}
+                  token={authToken}
+                  credentials={selectableCredentials}
+                  credentialsState={credentialsState}
+                  onRetryCredentials={() => setCredentialReload((value) => value + 1)}
+                  onCreateCredential={isAdmin ? (sourceId) => {
+                    credentialCreatedRef.current = false;
+                    setCredentialSourceId(sourceId);
+                  } : undefined}
+                />
+              ) : (
+                <TaskContent
+                  draft={draft}
+                  setDraft={updateDraft}
+                  isEditing={isEditing}
+                  saving={fieldsDisabled}
+                  managedRclone={managedRclone}
+                  sourceOptional={sourceOptional}
+                  managedSource={managedSource}
+                  savedSource={effectiveEditingTask?.rsyncSource}
+                  savedTarget={effectiveEditingTask?.rsyncTarget}
+                  clearedDockerPath={dockerPrefill?.switched ? dockerPrefill.path : null}
+                  onReuseDockerPath={dockerPrefill?.switched ? () => {
+                    const reusedPath = dockerPrefill.path;
+                    setDockerPrefill(null);
+                    setErrors((prev) => ({ ...prev, source: null }));
+                    updateDraft((prev) => ({ ...prev, rsyncSource: reusedPath }));
+                  } : undefined}
+                  onManualSourceEdit={dockerPrefill ? () => setDockerPrefill(null) : undefined}
+                  errors={errors}
+                />
+              )}
+
+              <TaskSchedule
+                draft={draft}
+                setDraft={updateDraft}
+                tasks={tasks ?? []}
+                editingTask={effectiveEditingTask}
+                savedDraft={savedDraft}
+                selectedPolicy={selectedPolicy}
+                awaitingSetup={executor === "composed"
+                  && (!effectiveEditingTask || composedSetupPhase(effectiveEditingTask) === "pending")}
+                saving={fieldsDisabled}
+                errors={errors}
+                onBuilderValidityChange={handleBuilderValidityChange}
+              />
+
+              <TaskVersions
+                draft={draft}
+                editingTask={effectiveEditingTask}
+                databaseOnly={managedSource === "database_only"}
+                isAdmin={canManageVersioning}
+                authToken={authToken}
+                open={open}
+                onManageVersions={onManageVersions ? () => leaveFor(onManageVersions) : undefined}
+                saving={fieldsDisabled}
+              />
+
+              <TaskNameField draft={draft} setDraft={updateDraft} saving={fieldsDisabled} error={errors.name} />
+
+              <TaskAdvanced
+                draft={draft}
+                setDraft={updateDraft}
+                policies={policies}
+                editingTask={effectiveEditingTask}
+                managedRclone={managedRclone}
+                lockedByPolicy={managedSource === "database_only"}
+                losesDatabaseExport={losesDatabaseExport}
+                saving={fieldsDisabled}
+              />
             </>
           ) : null}
-          {createRecovery.phase !== "checking" ? (
-            <div className="mt-2 flex flex-wrap gap-2">
-              {createRecovery.phase === "ready" ? (
-                <Button type="button" size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal" disabled={formBusy}
-                  onClick={() => { returnToDraft.current = true; setCreateRecovery(null); }}>
-                  {t("tasks.createRecovery.continue")}
-                </Button>
-              ) : null}
-              <Button type="button" size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal" disabled={formBusy} onClick={() => void refreshOptions(true)}>
-                {t("tasks.createRecovery.refresh")}
-              </Button>
-            </div>
-          ) : null}
-        </InlineAlert>
-      ) : null}
-      {!isEditing && !createRecovery && (optionsUnavailable || nodes.length === 0 || policies.length === 0) ? (
-        <InlineAlert tone={optionsUnavailable ? "warning" : "info"} title={t("tasks.createRecovery.prerequisiteTitle")}>
-          {optionsUnavailable ? <p>{t("tasks.createRecovery.optionsUnavailable")}</p> : null}
-          {!optionsUnavailable && nodes.length === 0 ? (
-            <p>{t("tasks.createRecovery.prerequisite")} <a className="underline" href="/app/nodes" target="_blank" rel="noreferrer">{t("tasks.createRecovery.openNodes")}</a></p>
-          ) : null}
-          {!optionsUnavailable && policies.length === 0 ? (
-            <p>{t("tasks.createRecovery.policyPrerequisite")} <a className="underline" href="/app/policies" target="_blank" rel="noreferrer">{t("tasks.createRecovery.openPolicies")}</a></p>
-          ) : null}
-          {onRefreshOptions ? (
-            <div className="mt-2">
-              <Button type="button" size="sm" variant="outline" disabled={formBusy} onClick={() => void refreshOptions(false)}>
-                {refreshingOptions ? t("tasks.createRecovery.checking") : t("tasks.createRecovery.refresh")}
-              </Button>
-              {!refreshingOptions && (optionsRefreshFailed || (refreshedOptions && optionsUnavailable)) ? <p role="alert">{t("tasks.createRecovery.refreshFailed")}</p> : null}
-            </div>
-          ) : null}
-        </InlineAlert>
-      ) : null}
-      {conflict || needsReload ? (
-        <InlineAlert tone="warning" title={t(needsReload ? "taskCreate.scheduleSyncUnavailableTitle" : "taskCreate.conflictStaleRevisionTitle")}>
-          <p>{needsReload ? t("taskCreate.scheduleSyncUnavailable") : onReloadTask ? t("taskCreate.conflictStaleRevisionReloadHint") : t("taskCreate.conflictStaleRevision")}</p>
-          {onReloadTask && effectiveEditingTask ? (
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={formBusy}
-                onClick={() => void handleReloadLatest()}
-              >
-                {reloading ? t("taskCreate.reloadingLatest") : t("taskCreate.reloadLatest")}
-              </Button>
-              {reloadFailed ? (
-                <span className="text-xs text-destructive">{t("taskCreate.reloadLatestFailed")}</span>
-              ) : null}
-            </div>
-          ) : null}
-        </InlineAlert>
-      ) : null}
+        </div>
+      </FormDialog>
 
-      {scheduleSyncNotice && !needsReload ? (
-        <InlineAlert tone="info" title={t("taskCreate.scheduleSyncUnavailableTitle")}>
-          {t("taskCreate.scheduleSyncUnavailable")}
-        </InlineAlert>
-      ) : null}
-
-      {scheduleConflictNotice ? (
-        <InlineAlert tone="warning" title={t("taskCreate.scheduleConflictNoticeTitle")}>
-          {t("taskCreate.scheduleConflictNotice")}
-        </InlineAlert>
-      ) : null}
-
-      <TaskBasics
-        draft={draft}
-        setDraft={updateDraft}
-        nodes={nodes}
-        policies={policies}
-        tasks={tasks}
-        editingTask={effectiveEditingTask}
-        allowComposedExecutor={isEditing ? editingComposed : canEditComposedSources}
-        lockedByPolicy={managedSource === "database_only"}
-        saving={fieldsDisabled}
-        errors={errors}
-      />
-
-      {losesDatabaseExport ? (
-        <InlineAlert tone="warning">{t("taskCreate.policyDetachWarning")}</InlineAlert>
-      ) : null}
-
-      <TaskSchedule
-        draft={draft}
-        setDraft={updateDraft}
-        saving={fieldsDisabled}
-        error={errors.cronSpec}
-        onBuilderValidityChange={handleBuilderValidityChange}
-      />
-
-      <TaskAdvanced
-        draft={draft}
-        setDraft={updateDraft}
-        isEditing={isEditing}
-        saving={fieldsDisabled}
-        savedTarget={effectiveEditingTask?.rsyncTarget}
-        managedRclone={managedRclone}
-        rsyncSourceOptional={rsyncSourceOptional}
-        managedSource={managedSource}
-        savedSource={effectiveEditingTask?.rsyncSource}
-        errors={errors}
-      />
-
-      {draft.executorType === "composed" ? (
-        <TaskComposedSources
-          sources={draft.composedSources}
-          setSources={setComposedSources}
-          disabled={fieldsDisabled}
-          readOnly={!canEditComposedSources}
-          unreadable={composedUnreadable}
-          validation={composedValidation}
-          onValidate={validateComposedDraft}
-          nodeId={toNumberOrNull(draft.nodeId)}
-          token={authToken}
-          credentials={credentials}
-          credentialsState={credentialsState}
-          onRetryCredentials={() => setCredentialReload((value) => value + 1)}
+      {/* Siblings of the task form: a nested form would bubble its submit event through the portal. */}
+      {open && connectingNode ? (
+        <NodeConnectDialog
+          open
+          onCancel={() => {
+            setConnectingNode(false);
+            focusAfterDialog("task-editor-connect-node");
+          }}
+          onConnected={(nodeId) => void handleNodeConnected(nodeId)}
         />
       ) : null}
-    </FormDialog>
+      {open && credentialSourceId !== null ? (
+        <CredentialEditorDialog
+          open
+          onOpenChange={(next) => {
+            if (next) return;
+            setCredentialSourceId(null);
+            focusAfterDialog(credentialCreatedRef.current
+              ? composedFieldId(credentialSourceId, "credentialId")
+              : composedCreateCredentialId(credentialSourceId));
+          }}
+          initialType="postgres"
+          allowedTypes={POSTGRES_CREDENTIAL_TYPES}
+          requirePostgresUser
+          onCreated={handleCredentialCreated}
+          onSaved={() => undefined}
+        />
+      ) : null}
+      {discardDialog}
+      {dirty ? <RouteLeaveBlocker leavingRef={leavingRef} /> : null}
+    </>
   );
 }
 

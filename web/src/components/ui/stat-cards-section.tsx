@@ -52,6 +52,14 @@ function isInternalHref(href: string): boolean {
   return href.startsWith("/") && !href.startsWith("//");
 }
 
+function resolveEffectiveTone(item: StatCardItem): StatCardTone | undefined {
+  const isAlert = item.tone === "warning" || item.tone === "destructive";
+  if (isAlert && !item.unit && (item.value === 0 || item.value === "0")) {
+    return undefined;
+  }
+  return item.tone;
+}
+
 function toneTextClass(tone: StatCardTone | undefined): string {
   switch (tone) {
     case "success":
@@ -96,11 +104,16 @@ export function StatCardsSection({
         const isLink = Boolean(href);
         const isButton = !isLink && Boolean(item.onClick);
         const isInteractive = isLink || isButton;
+        const effectiveTone = resolveEffectiveTone(item);
+        const valueToneClass =
+          (effectiveTone === "warning" || effectiveTone === "destructive") && item.value !== "—"
+            ? toneTextClass(effectiveTone)
+            : undefined;
 
         const sharedMotionProps = {
           variants: staggerItem,
           ...(isInteractive ? { whileHover: { y: -4 } } : {}),
-          "data-tone": item.tone ?? "info",
+          "data-tone": effectiveTone ?? "info",
           className: cn(
             "rounded-lg border border-border bg-card shadow-sm",
             compact ? "p-3" : "p-4",
@@ -127,6 +140,7 @@ export function StatCardsSection({
                 compact
                   ? "mt-2 block text-xl font-semibold tabular-nums leading-none text-foreground"
                   : "mt-3 block text-2xl font-semibold tabular-nums leading-none text-foreground",
+                valueToneClass,
                 item.valueClassName
               )}
             >
@@ -138,7 +152,7 @@ export function StatCardsSection({
               ) : null}
             </span>
             {item.description ? (
-              <span className={cn("mt-2 block text-xs font-medium", toneTextClass(item.tone))}>
+              <span className={cn("mt-2 block text-xs font-medium", toneTextClass(effectiveTone))}>
                 {item.description}
               </span>
             ) : null}

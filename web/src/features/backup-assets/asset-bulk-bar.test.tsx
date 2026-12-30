@@ -15,7 +15,7 @@ describe("AssetBulkBar", () => {
     );
 
     expect(screen.getByRole("status")).toHaveTextContent(/2.*selected|已选择.*2/);
-    expect(screen.getByRole("button", { name: /Inspect selected|检查所选/ })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Inspect selected|检查所选/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Export|导出|Recover|恢复/ })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Clear selection|清除选择/ }));
     expect(onClear).toHaveBeenCalledTimes(1);
@@ -41,6 +41,7 @@ describe("AssetBulkBar", () => {
     const exportButton = screen.getByRole("button", { name: /导出所选|Export selected/ });
     expect(exportButton).toHaveTextContent(/导出所选|Export selected/);
     expect(exportButton).toHaveClass("min-h-11", "min-w-11", "touch-target");
+    expect(screen.getByTestId("asset-bulk-bar")).toHaveClass("flex-wrap", "min-w-0");
     await user.click(exportButton);
     expect(onExport).toHaveBeenCalledOnce();
   });

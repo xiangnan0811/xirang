@@ -25,6 +25,8 @@ const mocks = vi.hoisted(() => ({
   toastError: vi.fn(),
 }));
 vi.mock("@/context/auth-context.hooks", () => ({ useAuth: () => mocks.auth }));
+vi.mock("@/context/policies-context.hooks", () => ({ usePoliciesContext: () => ({ policies: [], refreshPolicies: vi.fn() }) }));
+vi.mock("@/context/tasks-context.hooks", () => ({ useTasksContext: () => ({ tasks: [], refreshTasks: vi.fn() }) }));
 vi.mock("@/hooks/use-confirm", () => ({ useConfirm: () => ({ confirm: vi.fn(), dialog: null }) }));
 vi.mock("@/lib/api/automation-rules", () => ({ createAutomationRulesApi: () => ({ list: mocks.list, listLogs: mocks.listLogs }) }));
 vi.mock("@/components/ui/toast-sonner", () => ({
@@ -390,7 +392,7 @@ describe("automation execution history", () => {
     expect(within(screen.getByRole("table")).queryByRole("link")).not.toBeInTheDocument();
   });
 
-  it("warns on an unpaired trigger_task and does not copy or link those targets", async () => {
+  it("warns on an unpaired trigger_task, keeps dispatch semantics, and does not copy or link invalid targets", async () => {
     const user = userEvent.setup();
     const writeText = installResolvedClipboard();
     const unsafe = Number.MAX_SAFE_INTEGER + 1;
@@ -404,6 +406,7 @@ describe("automation execution history", () => {
     for (const id of [9, 10, 13]) {
       const { tr, li } = historyRow(logText(id));
       for (const region of [tr, li]) {
+        expect(region).toHaveTextContent(String(i18n.t("automation.history.dispatched")));
         expect(region).toHaveTextContent(String(i18n.t("automation.history.missingTargets")));
         expect(within(region).queryByRole("link")).not.toBeInTheDocument();
       }
@@ -850,6 +853,9 @@ describe("automation execution history", () => {
 
       const r94 = historyRow(logText(94)).tr;
       expect(r94).toHaveTextContent(i18n.t("automation.history.stageUnknown"));
+      expect(r94).toHaveTextContent(i18n.t("automation.history.actionTargets"));
+      expect(r94).toHaveTextContent(i18n.t("automation.history.missingAssociations"));
+      expect(within(r94).queryByRole("link")).not.toBeInTheDocument();
     });
 
     it("renders Source event resources group and missing associations correctly", async () => {

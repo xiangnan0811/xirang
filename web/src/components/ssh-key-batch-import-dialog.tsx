@@ -14,6 +14,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useDialogOpenerReturn } from "@/components/ui/dialog-opener";
 import { createSSHKeysApi } from "@/lib/api/ssh-keys-api";
 import { preserveSSHPurposeScope } from "@/lib/ssh-purpose-scope";
 import { parseSSHKeyType, type NewSSHKeyInput } from "@/types/domain";
@@ -155,6 +156,7 @@ function SSHKeyBatchImportSession({
 }: SSHKeyBatchImportDialogProps) {
   const { t } = useTranslation();
   const { role } = useAuth();
+  const opener = useDialogOpenerReturn(open);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [phase, setPhase] = useState<ImportPhase>("idle");
@@ -234,7 +236,7 @@ function SSHKeyBatchImportSession({
       }
 
       if (file.size > 1024 * 1024) {
-        setParseError(t("sshKeys.fileTooLarge"));
+        setParseError(t("sshKeys.fileTooLarge", { limit: "1 MB" }));
         return;
       }
 
@@ -368,7 +370,11 @@ function SSHKeyBatchImportSession({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent size="md">
+      <DialogContent
+        size="md"
+        onOpenAutoFocus={opener.onOpenAutoFocus}
+        onCloseAutoFocus={opener.onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle>{t("sshKeys.batchImportTitle")}</DialogTitle>
           <DialogDescription>{t("sshKeys.batchImportDesc")}</DialogDescription>

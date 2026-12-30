@@ -183,7 +183,7 @@ export function RotationUpload({
     const file = event.target.files?.[0];
     if (!file) return;
     if (file.size > 128 * 1024) {
-      toast.error(t("sshKeys.fileTooLarge"));
+      toast.error(t("sshKeys.fileTooLarge", { limit: "128 KB" }));
       event.target.value = "";
       return;
     }
@@ -281,7 +281,6 @@ export function RotationUpload({
             ref={fileInputRef}
             type="file"
             className="hidden"
-            accept=".pem,.key,.pub,.ppk,.openssh"
             onChange={handleFileUpload}
           />
         </div>

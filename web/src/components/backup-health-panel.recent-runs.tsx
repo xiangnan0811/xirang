@@ -4,6 +4,7 @@ import { ListChecks } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { DataSurface, DataSurfaceContent, DataSurfaceHeader } from "@/components/ui/data-surface";
 import { EmptyState } from "@/components/ui/empty-state";
+import { HorizontalScrollRegion } from "@/components/ui/horizontal-scroll-region";
 import { formatTaskDuration, formatTime } from "@/lib/date-utils";
 import { getTaskStatusMeta } from "@/lib/status";
 import type { BackupHealthRecentRun } from "@/types/domain";
@@ -35,13 +36,9 @@ export function BackupHealthRecentRuns({ runs }: { runs: BackupHealthRecentRun[]
             className="rounded-none bg-transparent py-8 shadow-none dark:border-0"
           />
         ) : (
-          <div
-            role="region"
-            // Keyboard focus enables native horizontal scrolling.
-            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
-            tabIndex={0}
+          <HorizontalScrollRegion
             aria-label={t("backupHealth.recentRunsTitle")}
-            className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            hintClassName="mb-0 border-b border-border/50 px-4 py-1.5"
           >
             <table className="w-full text-left text-sm">
               <thead className="border-b border-border bg-secondary/40 text-mini uppercase tracking-wide text-muted-foreground">
@@ -93,7 +90,7 @@ export function BackupHealthRecentRuns({ runs }: { runs: BackupHealthRecentRun[]
                 })}
               </tbody>
             </table>
-          </div>
+          </HorizontalScrollRegion>
         )}
       </DataSurfaceContent>
     </DataSurface>

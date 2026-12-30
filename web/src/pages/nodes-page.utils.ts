@@ -35,7 +35,6 @@ export type NodesViewProps = {
   allVisibleSelected: boolean;
   pendingTests: ReadonlyMap<number, symbol>;
   doctorNodeId?: number | null;
-  triggeringNodeId: number | null;
   toggleNodeSelection: (id: number, checked: boolean) => void;
   toggleSelectAllVisible: (checked: boolean) => void;
   handleBulkDelete: () => void;
@@ -45,9 +44,9 @@ export type NodesViewProps = {
   onTestNode: (node: NodeRecord) => void;
   onOpenDoctor?: (node: NodeRecord) => void;
   onDeleteNode: (node: NodeRecord) => void;
-  handleTriggerBackup: (id: number, name: string) => void;
+  onCreateBackup: (nodeId: number) => void;
   onOpenTerminal?: (node: NodeRecord) => void;
-  onOpenFileBrowser?: (node: NodeRecord, opener?: EventTarget | null) => void;
+  onOpenFileBrowser?: (node: NodeRecord, opener?: EventTarget | null, tab?: "files" | "docker") => void;
   onEmergencyBackup?: (nodeId: number, nodeName: string) => void;
   onMigrate?: (node: NodeRecord) => void;
   emergencyNodeId?: number | null;

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   beginAuthTransitionBarrier,
   bumpAuthSessionGeneration,
@@ -8,6 +8,7 @@ import {
   releaseAuthTransitionBarrier,
   rememberAuthIdentity,
 } from "@/lib/api/core";
+import { formatDateOnly } from "@/lib/date-utils";
 import { SettingsPageEscalation } from "./settings-page.escalation";
 import type { EscalationPolicy } from "@/types/domain";
 
@@ -16,11 +17,12 @@ type Identity = { token: string | null; role: Role | null };
 type EditorProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: (event: { preventDefault(): void }) => void;
   policy?: EscalationPolicy;
   onSaved: (policy: EscalationPolicy) => void;
 };
 
-const { authStore, editor, toastMock, api } = vi.hoisted(() => {
+const { authStore, editor, toastMock, api, translationOverrides } = vi.hoisted(() => {
   let snapshot: Identity = { token: "token-a", role: "admin" };
   const listeners = new Set<() => void>();
   return {
@@ -41,6 +43,7 @@ const { authStore, editor, toastMock, api } = vi.hoisted(() => {
     editor: { current: null as EditorProps | null },
     toastMock: { error: vi.fn(), success: vi.fn() },
     api: { list: vi.fn(), update: vi.fn(), remove: vi.fn() },
+    translationOverrides: {} as Record<string, string>,
   };
 });
 
@@ -48,6 +51,7 @@ vi.mock("react-i18next", () => ({
   initReactI18next: { type: "3rdParty", init: vi.fn() },
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
+      if (key in translationOverrides) return translationOverrides[key];
       const map: Record<string, string> = {
         "escalation.tabTitle": "升级策略",
         "escalation.newButton": "新建策略",
@@ -58,6 +62,12 @@ vi.mock("react-i18next", () => ({
         "escalation.fields.levels": "升级级别",
         "escalation.fields.enabled": "启用",
         "escalation.deleteConfirm": `确定要删除策略「${String(opts?.name ?? "")}」吗？`,
+        "common.loading": "加载中...",
+        "common.updatedAt": "更新时间",
+        "common.actions": "操作",
+        "common.enable": "启用",
+        "common.edit": "编辑",
+        "common.delete": "删除",
       };
       return map[key] ?? key;
     },
@@ -155,9 +165,13 @@ const identityChanges: Array<[string, () => void]> = [
   ["same-token re-login", () => signIn("token-a", "admin")],
 ];
 
+const escalationTable = () => within(screen.getByRole("table"));
+const escalationCards = () => within(screen.getByRole("list", { name: "升级策略" }));
+
 beforeEach(() => {
   if (isAuthTransitionActive()) clearAuthTransitionBarrier();
   vi.clearAllMocks();
+  for (const key of Object.keys(translationOverrides)) delete translationOverrides[key];
   editor.current = null;
   rememberAuthIdentity("token-a", "admin");
   authStore.set({ token: "token-a", role: "admin" });
@@ -179,11 +193,40 @@ describe("SettingsPageEscalation", () => {
 
     render(<SettingsPageEscalation />);
 
-    expect(await screen.findByText("策略A")).toBeInTheDocument();
-    expect(screen.getByText("策略B")).toBeInTheDocument();
-    expect(screen.getAllByText("warning").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("critical")).toBeInTheDocument();
+    expect(await screen.findAllByText("策略A")).toHaveLength(2);
+    expect(escalationTable().getByText("策略A")).toBeInTheDocument();
+    expect(escalationTable().getByText("策略B")).toBeInTheDocument();
+    expect(escalationCards().getByText("策略A")).toBeInTheDocument();
+    expect(escalationCards().getByText("策略B")).toBeInTheDocument();
+    const expectedDate = formatDateOnly(policyA.updatedAt);
+    expect(expectedDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(escalationTable().getAllByText(expectedDate)).toHaveLength(2);
+    expect(escalationCards().getAllByText(expectedDate)).toHaveLength(2);
+    expect(escalationTable().getByText("警告")).toBeInTheDocument();
+    expect(escalationTable().getByText("严重")).toBeInTheDocument();
+    expect(escalationCards().getByText("警告")).toBeInTheDocument();
+    expect(escalationCards().getByText("严重")).toBeInTheDocument();
+    expect(escalationTable().queryByText("warning")).not.toBeInTheDocument();
+    expect(escalationCards().queryByText("critical")).not.toBeInTheDocument();
     expect(api.list).toHaveBeenCalledWith("token-a", { signal: expect.any(AbortSignal) });
+  });
+
+  it("localizes info severity and preserves unknown severity verbatim in table and mobile cards", async () => {
+    const infoPolicy = makePolicy({ id: 20, name: "策略信息", minSeverity: "info" });
+    const unknownPolicy = makePolicy({
+      id: 21,
+      name: "策略未知",
+      minSeverity: "custom_sev" as EscalationPolicy["minSeverity"],
+    });
+    api.list.mockResolvedValue([infoPolicy, unknownPolicy]);
+
+    render(<SettingsPageEscalation />);
+
+    expect(await screen.findAllByText("策略信息")).toHaveLength(2);
+    expect(escalationTable().getByText("信息")).toBeInTheDocument();
+    expect(escalationCards().getByText("信息")).toBeInTheDocument();
+    expect(escalationTable().getByText("custom_sev")).toBeInTheDocument();
+    expect(escalationCards().getByText("custom_sev")).toBeInTheDocument();
   });
 
   it("empty state shown when list empty", async () => {
@@ -201,11 +244,13 @@ describe("SettingsPageEscalation", () => {
     api.update.mockResolvedValue({ ...policy, enabled: false, name: "策略C已更新" });
 
     render(<SettingsPageEscalation />);
-    fireEvent.click(await screen.findByLabelText("启用 策略C"));
+    await screen.findAllByLabelText("启用 策略C");
+    fireEvent.click(escalationTable().getByLabelText("启用 策略C"));
 
     await waitFor(() => expect(api.update).toHaveBeenCalledOnce());
     expect(api.update).toHaveBeenCalledWith("token-a", 3, expect.objectContaining({ enabled: false }));
-    expect(await screen.findByText("策略C已更新")).toBeInTheDocument();
+    expect(await escalationTable().findByText("策略C已更新")).toBeInTheDocument();
+    expect(escalationCards().getByText("策略C已更新")).toBeInTheDocument();
     expect(toastMock.error).not.toHaveBeenCalled();
   });
 
@@ -215,25 +260,29 @@ describe("SettingsPageEscalation", () => {
     api.remove.mockResolvedValue({ deleted: true });
 
     render(<SettingsPageEscalation />);
-    fireEvent.click(await screen.findByLabelText("删除 策略D"));
+    await screen.findAllByLabelText("删除 策略D");
+    fireEvent.click(escalationTable().getByLabelText("删除 策略D"));
 
+    await waitFor(() => expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({ tone: "destructive" })));
     await waitFor(() => expect(api.remove).toHaveBeenCalledWith("token-a", 4));
     await waitFor(() => expect(screen.queryByText("策略D")).toBeNull());
   });
 
   it("applies a save from the current editor", async () => {
     render(<SettingsPageEscalation />);
-    expect(await screen.findByText("策略A")).toBeInTheDocument();
-    fireEvent.click(screen.getByLabelText("编辑 策略A"));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(await screen.findAllByText("策略A")).toHaveLength(2);
+    fireEvent.click(escalationTable().getByLabelText("编辑 策略A"));
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
 
     act(() => editor.current?.onSaved({ ...policyA, name: "策略A已保存" }));
-    expect(screen.getByText("策略A已保存")).toBeInTheDocument();
+    expect(escalationTable().getByText("策略A已保存")).toBeInTheDocument();
+    expect(escalationCards().getByText("策略A已保存")).toBeInTheDocument();
     expect(screen.queryByText("策略A")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getAllByRole("button", { name: /新建策略/ })[0]);
     act(() => editor.current?.onSaved(makePolicy({ id: 9, name: "新策略" })));
-    expect(screen.getByText("新策略")).toBeInTheDocument();
+    expect(escalationTable().getByText("新策略")).toBeInTheDocument();
+    expect(escalationCards().getByText("新策略")).toBeInTheDocument();
   });
 
   it.each(["operator", "viewer"] as const)("does not mount or read policies for %s", async (role) => {
@@ -277,18 +326,19 @@ describe("SettingsPageEscalation", () => {
       await waitFor(() => expect(api.list).toHaveBeenCalledTimes(1));
 
       signIn("token-b", "admin");
-      expect(await screen.findByText("身份B策略")).toBeInTheDocument();
+      expect(await screen.findAllByText("身份B策略")).toHaveLength(2);
       await act(async () => pending.reject(new Error("old list failed")));
       await settle();
       expect(toastMock.error).not.toHaveBeenCalled();
-      expect(screen.getByText("身份B策略")).toBeInTheDocument();
+      expect(escalationTable().getByText("身份B策略")).toBeInTheDocument();
     });
 
     it.each(identityChanges)("drops a pending toggle success and failure after %s", async (_label, change) => {
       const success = createDeferred<EscalationPolicy>();
       api.update.mockReturnValueOnce(success.promise);
       render(<SettingsPageEscalation />);
-      fireEvent.click(await screen.findByLabelText("启用 策略A"));
+      await screen.findAllByLabelText("启用 策略A");
+      fireEvent.click(escalationTable().getByLabelText("启用 策略A"));
       await waitFor(() => expect(api.update).toHaveBeenCalledTimes(1));
 
       change();
@@ -306,24 +356,29 @@ describe("SettingsPageEscalation", () => {
       const failure = createDeferred<EscalationPolicy>();
       api.update.mockReturnValueOnce(failure.promise);
       render(<SettingsPageEscalation />);
-      fireEvent.click(await screen.findByLabelText("启用 策略A"));
+      await screen.findAllByLabelText("启用 策略A");
+      fireEvent.click(escalationTable().getByLabelText("启用 策略A"));
       await waitFor(() => expect(api.update).toHaveBeenCalledTimes(1));
 
       signIn("token-b", "admin");
-      const switchB = await screen.findByLabelText("启用 身份B策略");
-      expect(switchB).toHaveAttribute("aria-checked", "true");
+      await screen.findAllByLabelText("启用 身份B策略");
+      expect(escalationTable().getByLabelText("启用 身份B策略")).toHaveAttribute("aria-checked", "true");
+      expect(escalationCards().getByLabelText("启用 身份B策略")).toHaveAttribute("aria-checked", "true");
       await act(async () => failure.reject(new Error("old toggle failed")));
       await settle();
       expect(toastMock.error).not.toHaveBeenCalled();
-      expect(screen.getByLabelText("启用 身份B策略")).toHaveAttribute("aria-checked", "true");
-      expect(screen.getByLabelText("启用 身份B策略")).not.toBeDisabled();
+      expect(escalationTable().getByLabelText("启用 身份B策略")).toHaveAttribute("aria-checked", "true");
+      expect(escalationTable().getByLabelText("启用 身份B策略")).not.toBeDisabled();
+      expect(escalationCards().getByLabelText("启用 身份B策略")).toHaveAttribute("aria-checked", "true");
+      expect(escalationCards().getByLabelText("启用 身份B策略")).not.toBeDisabled();
     });
 
     it.each(identityChanges)("does not delete when the confirm resolves after %s", async (_label, change) => {
       const confirmed = createDeferred<boolean>();
       confirmMock.mockReturnValueOnce(confirmed.promise);
       render(<SettingsPageEscalation />);
-      fireEvent.click(await screen.findByLabelText("删除 策略A"));
+      await screen.findAllByLabelText("删除 策略A");
+      fireEvent.click(escalationTable().getByLabelText("删除 策略A"));
       await waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
 
       change();
@@ -339,15 +394,17 @@ describe("SettingsPageEscalation", () => {
       const pending = createDeferred<{ deleted: boolean }>();
       api.remove.mockReturnValueOnce(pending.promise);
       render(<SettingsPageEscalation />);
-      fireEvent.click(await screen.findByLabelText("删除 策略A"));
+      await screen.findAllByLabelText("删除 策略A");
+      fireEvent.click(escalationTable().getByLabelText("删除 策略A"));
       await waitFor(() => expect(api.remove).toHaveBeenCalledWith("token-a", 1));
 
       signIn("token-b", "admin");
-      expect(await screen.findByText("身份B策略")).toBeInTheDocument();
+      expect(await screen.findAllByText("身份B策略")).toHaveLength(2);
       await act(async () => pending.resolve({ deleted: true }));
       await settle();
-      expect(screen.getByText("身份B策略")).toBeInTheDocument();
-      expect(screen.getByLabelText("删除 身份B策略")).not.toBeDisabled();
+      expect(escalationTable().getByText("身份B策略")).toBeInTheDocument();
+      expect(escalationTable().getByLabelText("删除 身份B策略")).not.toBeDisabled();
+      expect(escalationCards().getByLabelText("删除 身份B策略")).not.toBeDisabled();
       expect(toastMock.error).not.toHaveBeenCalled();
     });
 
@@ -355,21 +412,24 @@ describe("SettingsPageEscalation", () => {
       const pending = createDeferred<{ deleted: boolean }>();
       api.remove.mockReturnValueOnce(pending.promise);
       render(<SettingsPageEscalation />);
-      fireEvent.click(await screen.findByLabelText("删除 策略A"));
+      await screen.findAllByLabelText("删除 策略A");
+      fireEvent.click(escalationTable().getByLabelText("删除 策略A"));
       await waitFor(() => expect(api.remove).toHaveBeenCalledTimes(1));
 
       signIn("token-a", "admin");
-      expect(await screen.findByText("策略A")).toBeInTheDocument();
+      expect(await screen.findAllByText("策略A")).toHaveLength(2);
       await act(async () => pending.reject(new Error("old delete failed")));
       await settle();
       expect(toastMock.error).not.toHaveBeenCalled();
-      expect(screen.getByText("策略A")).toBeInTheDocument();
-      expect(screen.getByLabelText("删除 策略A")).not.toBeDisabled();
+      expect(escalationTable().getByText("策略A")).toBeInTheDocument();
+      expect(escalationTable().getByLabelText("删除 策略A")).not.toBeDisabled();
+      expect(escalationCards().getByLabelText("删除 策略A")).not.toBeDisabled();
     });
 
     it.each(identityChanges)("ignores an old editor save after %s", async (_label, change) => {
       render(<SettingsPageEscalation />);
-      fireEvent.click(await screen.findByLabelText("编辑 策略A"));
+      await screen.findAllByLabelText("编辑 策略A");
+      fireEvent.click(escalationTable().getByLabelText("编辑 策略A"));
       const staleSaved = editor.current?.onSaved;
       expect(staleSaved).toBeTypeOf("function");
 
@@ -386,25 +446,28 @@ describe("SettingsPageEscalation", () => {
       const second = makePolicy({ id: 2, name: "策略二" });
       api.list.mockResolvedValue([policyA, second]);
       render(<SettingsPageEscalation />);
-      fireEvent.click(await screen.findByLabelText("编辑 策略A"));
+      await screen.findAllByLabelText("编辑 策略A");
+      fireEvent.click(escalationTable().getByLabelText("编辑 策略A"));
       const staleSaved = editor.current?.onSaved;
 
       act(() => editor.current?.onOpenChange(false));
-      fireEvent.click(screen.getByLabelText("编辑 策略二"));
+      fireEvent.click(escalationTable().getByLabelText("编辑 策略二"));
       act(() => staleSaved?.({ ...policyA, name: "关闭后旧结果" }));
       expect(screen.queryByText("关闭后旧结果")).not.toBeInTheDocument();
 
       act(() => editor.current?.onSaved({ ...second, name: "策略二已保存" }));
-      expect(screen.getByText("策略二已保存")).toBeInTheDocument();
+      expect(escalationTable().getByText("策略二已保存")).toBeInTheDocument();
+      expect(escalationCards().getByText("策略二已保存")).toBeInTheDocument();
     });
 
     it("unmounts during an auth transition and remounts with a fresh read after release", async () => {
       const pending = createDeferred<EscalationPolicy>();
       api.update.mockReturnValueOnce(pending.promise);
       render(<SettingsPageEscalation />);
-      fireEvent.click(await screen.findByLabelText("编辑 策略A"));
+      await screen.findAllByLabelText("编辑 策略A");
+      fireEvent.click(escalationTable().getByLabelText("编辑 策略A"));
       const staleSaved = editor.current?.onSaved;
-      fireEvent.click(screen.getByLabelText("启用 策略A"));
+      fireEvent.click(escalationTable().getByLabelText("启用 策略A"));
       await waitFor(() => expect(api.update).toHaveBeenCalledTimes(1));
 
       let barrier = 0;
@@ -418,7 +481,7 @@ describe("SettingsPageEscalation", () => {
       act(() => {
         releaseAuthTransitionBarrier(barrier);
       });
-      expect(await screen.findByText("策略A")).toBeInTheDocument();
+      expect(await screen.findAllByText("策略A")).toHaveLength(2);
       expect(api.list).toHaveBeenCalledTimes(2);
       act(() => staleSaved?.({ ...policyA, name: "屏障前编辑器" }));
       await settle();
@@ -434,8 +497,9 @@ describe("SettingsPageEscalation", () => {
       api.update.mockReturnValueOnce(toggle.promise);
       api.remove.mockReturnValueOnce(remove.promise);
       const view = render(<SettingsPageEscalation />);
-      fireEvent.click(await screen.findByLabelText("启用 策略A"));
-      fireEvent.click(screen.getByLabelText("删除 策略A"));
+      await screen.findAllByLabelText("启用 策略A");
+      fireEvent.click(escalationTable().getByLabelText("启用 策略A"));
+      fireEvent.click(escalationTable().getByLabelText("删除 策略A"));
       await waitFor(() => expect(api.remove).toHaveBeenCalledTimes(1));
 
       view.unmount();
@@ -446,6 +510,103 @@ describe("SettingsPageEscalation", () => {
       await settle();
       expect(toastMock.error).not.toHaveBeenCalled();
       expect(toastMock.success).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("responsive mobile cards, localized headers, and keyboard-scrollable desktop table", () => {
+    const atMobileBreakpoint = (element: Element) => element.closest(".hidden") === null;
+    const atDesktopBreakpoint = (element: Element) => element.closest(".md\\:hidden") === null;
+    let isVisible: (element: Element) => boolean = atDesktopBreakpoint;
+
+    beforeEach(() => {
+      isVisible = atDesktopBreakpoint;
+      Object.defineProperty(HTMLElement.prototype, "checkVisibility", {
+        configurable: true,
+        value(this: HTMLElement) {
+          return isVisible(this);
+        },
+      });
+    });
+
+    afterEach(() => {
+      delete (HTMLElement.prototype as Partial<HTMLElement>).checkVisibility;
+    });
+
+    it("uses i18n for updatedAt/actions headers, aligns desktop columns, exposes keyboard scroll, and avoids duplicate IDs or dialogs", async () => {
+      Object.assign(translationOverrides, {
+        "escalation.tabTitle": "Escalation",
+        "escalation.fields.name": "Name",
+        "escalation.fields.minSeverity": "Min severity",
+        "escalation.fields.levels": "Levels",
+        "escalation.fields.enabled": "Enabled",
+        "common.updatedAt": "Updated",
+        "common.actions": "Actions",
+        "common.enable": "Enable",
+        "common.edit": "Edit",
+        "common.delete": "Delete",
+      });
+
+      const { container } = render(<SettingsPageEscalation />);
+      expect(await screen.findAllByText("策略A")).toHaveLength(2);
+
+      // Localized headers and labels must not retain hardcoded Chinese strings.
+      expect(screen.queryByText("更新时间")).not.toBeInTheDocument();
+      expect(screen.queryByText("操作")).not.toBeInTheDocument();
+
+      const list = screen.getByRole("list", { name: "Escalation" });
+      const region = screen.getByRole("region", { name: "Escalation" });
+      expect(list).toHaveClass("md:hidden");
+      expect(region).toHaveClass("hidden", "md:block", "overflow-x-auto");
+      expect(region).toHaveAttribute("tabindex", "0");
+      region.focus();
+      expect(region).toHaveFocus();
+
+      // Visible DOM variants switch cleanly across the md breakpoint.
+      expect(region.checkVisibility()).toBe(true);
+      expect(list.checkVisibility()).toBe(false);
+      isVisible = atMobileBreakpoint;
+      expect(list.checkVisibility()).toBe(true);
+      expect(region.checkVisibility()).toBe(false);
+      isVisible = atDesktopBreakpoint;
+
+      // Desktop column headers use i18n and align with body cells.
+      const table = within(region).getByRole("table");
+      const headers = Array.from(table.querySelectorAll<HTMLTableCellElement>("thead th"));
+      const cells = Array.from(table.querySelectorAll<HTMLTableCellElement>("tbody tr:first-child td"));
+      expect(headers.map((th) => th.textContent)).toEqual([
+        "Name",
+        "Min severity",
+        "Levels",
+        "Enabled",
+        "Updated",
+        "Actions",
+      ]);
+      const expectedAlign = ["text-left", "text-left", "text-right", "text-center", "text-left", "text-right"];
+      headers.forEach((th, index) => {
+        expect(th).toHaveAttribute("scope", "col");
+        expect(th).toHaveClass(expectedAlign[index]);
+        expect(cells[index]).toHaveClass(expectedAlign[index]);
+      });
+      expect(cells[2]).toHaveClass("tabular-nums");
+      expect(cells[4]).toHaveClass("tabular-nums");
+
+      // Zero duplicate IDs across both mounted variants.
+      const ids = Array.from(container.querySelectorAll("[id]")).map((el) => el.id);
+      expect(new Set(ids).size).toBe(ids.length);
+
+      // Mobile card actions operate with localized labels and a single editor dialog.
+      const cards = within(list);
+      expect(cards.getByText("Updated")).toBeInTheDocument();
+      fireEvent.click(cards.getByLabelText("Edit 策略A"));
+      expect(screen.getAllByRole("dialog")).toHaveLength(1);
+
+      // Closing after switching breakpoint restores focus to the visible desktop peer edit button.
+      isVisible = atDesktopBreakpoint;
+      const desktopEdit = within(table).getByLabelText("Edit 策略A");
+      const preventDefault = vi.fn();
+      act(() => editor.current?.onCloseAutoFocus?.({ preventDefault }));
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(desktopEdit).toHaveFocus();
     });
   });
 });

@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import { InlineAlert } from "@/components/ui/inline-alert";
 import type { RecoveryJob } from "@/lib/api/backup-recovery-api";
-import { getLocale } from "@/lib/utils";
+import { formatTime } from "@/lib/date-utils";
 
 const prefix = "backupAssets.recovery.job.workspace";
 
@@ -15,7 +15,7 @@ export function WorkspaceCleanupNotice({ cleanup }: { cleanup: RecoveryJob["work
   return (
     <InlineAlert tone="warning" title={t(`${prefix}.title`)} live={false}>
       <p>{t(`${prefix}.${cleanup.reason}`)}</p>
-      <p>{t(`${prefix}.retry`, { time: new Date(cleanup.retryAt).toLocaleString(getLocale()) })}</p>
+      <p>{t(`${prefix}.retry`, { time: formatTime(cleanup.retryAt) })}</p>
     </InlineAlert>
   );
 }

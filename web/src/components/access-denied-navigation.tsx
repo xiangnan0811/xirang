@@ -1,6 +1,7 @@
 import { useEffect, useRef, type JSX } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import { useTranslation } from "react-i18next";
+import { BACKUP_FILES_PATH, navItems, normalizeAppPathname } from "@/components/layout/navigation";
 import { toast } from "@/components/ui/toast-sonner";
 import { useAuth } from "@/context/auth-context.hooks";
 import type { AuthRole } from "@/context/auth-context.shared";
@@ -18,8 +19,11 @@ import {
 } from "@/components/access-denied-navigation.state";
 
 const OVERVIEW_PATH = "/app/overview";
+const BACKUP_OVERVIEW_PATH = "/app/backups/overview";
 const ACCESS_DENIED_CODE = "access_denied";
 const MAX_NOTICE_ID_LENGTH = 64;
+/** Stays until closed, so index.css gives its close button a full touch target on phones. */
+const NOTICE_OPTIONS = { duration: Infinity, className: "access-denied-toast" };
 
 function isDeniedRole(role: AuthRole | null | undefined): role is "operator" | "viewer" {
   return role === "operator" || role === "viewer";
@@ -46,7 +50,7 @@ function AccessDeniedRedirectNavigation({ sourcePath, locationKey }: { sourcePat
       return;
     }
     const id = crypto.randomUUID();
-    issueTicket({ id, sourceLocationKey: locationKey, authGeneration: generation });
+    issueTicket({ id, sourceLocationKey: locationKey, authGeneration: generation, sourcePath });
     navigate(OVERVIEW_PATH, { replace: true, state: { navigationNotice: { code: ACCESS_DENIED_CODE, id } } });
   }, [authTransitioning, location.key, location.pathname, locationKey, navigate, role, sourcePath, token]);
 
@@ -64,13 +68,39 @@ export function AccessDeniedRedirect({ sourcePath }: { sourcePath: string }): JS
   return <AccessDeniedRedirectNavigation key={location.key} sourcePath={sourcePath} locationKey={location.key} />;
 }
 
-/** Shows the access-denied notice once for the Overview entry that carries a live ticket. */
+/**
+ * Shows one notice after a role is sent away from a page it cannot open: for the Overview entry that carries a
+ * live ticket, and for the backup files page, which replaces itself with the backup overview. Notices stay until
+ * they are closed or the session changes.
+ */
 export function AccessDeniedNavigationNotice(): JSX.Element | null {
   const { t } = useTranslation();
   const location = useLocation();
+  const navigationType = useNavigationType();
   const navigate = useNavigate();
   const { token, role, authTransitioning } = useAuth();
   const handledKeyRef = useRef<string | null>(null);
+  // Session that opened the backup files page as a viewer, until the next page is known.
+  const filesVisitRef = useRef<{ authGeneration: number; token: string } | null>(null);
+
+  useEffect(() => {
+    const pathname = normalizeAppPathname(location.pathname);
+    const identity = getAuthIdentitySnapshot();
+    const authGeneration = getAuthSessionGeneration();
+    const confirmedViewer = token && role === "viewer" && !authTransitioning && !isAuthTransitionActive()
+      && identity.token === token && identity.role === role;
+    if (pathname === BACKUP_FILES_PATH) {
+      filesVisitRef.current = confirmedViewer ? { authGeneration, token } : null;
+      return;
+    }
+    const visit = filesVisitRef.current;
+    filesVisitRef.current = null;
+    if (!visit || !confirmedViewer || pathname !== BACKUP_OVERVIEW_PATH || navigationType !== "REPLACE") return;
+    if (visit.token !== token || visit.authGeneration !== authGeneration) return;
+    const toastId = `access-denied:${crypto.randomUUID()}`;
+    replaceVisibleNotice({ toastId, authGeneration, token, role });
+    toast.info(t("navigation.backupFilesDenied"), { ...NOTICE_OPTIONS, id: toastId });
+  }, [authTransitioning, location, navigationType, role, t, token]);
 
   useEffect(() => {
     revokeStaleNotices();
@@ -113,7 +143,11 @@ export function AccessDeniedNavigationNotice(): JSX.Element | null {
     ) {
       const toastId = `access-denied:${ticket.id}`;
       replaceVisibleNotice({ toastId, authGeneration: ticket.authGeneration, token, role });
-      toast.info(t("navigation.accessDenied"), { id: toastId });
+      const titleKey = navItems.find((item) => item.path === ticket.sourcePath)?.titleKey;
+      toast.info(
+        titleKey ? t("navigation.accessDeniedPage", { page: t(titleKey) }) : t("navigation.accessDenied"),
+        { ...NOTICE_OPTIONS, id: toastId },
+      );
     }
 
     // Keep every other history-state field (for example securityReturnTo); only the notice is consumed.
