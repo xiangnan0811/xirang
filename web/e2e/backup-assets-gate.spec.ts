@@ -1612,6 +1612,9 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
     await expect(page.getByRole("alertdialog")).toHaveCount(0);
     await expect(heading).toBeVisible();
     markEvidenceStage(info, "recovery-reopen");
+    // Wait for the nested alertdialog keyboard handoff to focus the phase heading
+    // and re-attach the outer dialog Escape handler.
+    await expect(heading).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(heading).toBeHidden();
     await page.getByRole("button", { name: copy.replan.viewRequest }).click();

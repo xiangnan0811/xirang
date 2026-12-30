@@ -247,7 +247,12 @@ test("an alert routes to the current task without retrying it on a phone", async
     triggered_at: new Date().toISOString(), retryable: true,
   }])));
   await page.route(/\/api\/v1\/tasks(?:\?.*)?$/, (route) => route.fulfill(paginated([{
-    id: 905, name: "RSSHub", node_id: 17, status: "failed", enabled: true, last_error: "connection failed",
+    id: 905,
+    name: "RSSHub",
+    node_id: 17,
+    status: "failed",
+    enabled: true,
+    last_error: "SSH 连接失败: dial tcp node.test:22: i/o timeout",
   }])));
   await page.route(/\/api\/v1\/nodes(?:\?.*)?$/, (route) => route.fulfill(envelope([{
     id: 17, name: "test", auth_type: "key", ssh_key_id: 3, host: "node.test", port: 22,
@@ -265,7 +270,9 @@ test("an alert routes to the current task without retrying it on a phone", async
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await link.press("Enter");
   await expect(page).toHaveURL(/\/app\/tasks\?taskIds=905$/);
+  await expect(page.getByText("无法通过 SSH 连接节点，请检查节点状态和连接设置")).toBeVisible();
   const diagnose = page.getByRole("link", { name: "排查此节点的连接" });
+  await expect(diagnose).toBeVisible();
   await diagnose.press("Enter");
   await expect(page).toHaveURL(/\/app\/nodes\?nodeId=17&returnTask=905$/);
   await page.getByRole("link", { name: "查看绑定密钥及范围" }).press("Enter");
@@ -279,6 +286,34 @@ test("an alert routes to the current task without retrying it on a phone", async
   expect(writes).toEqual([]);
 });
 
+async function expectInitialUnreadError(
+  page: Page,
+  scenario: (typeof scenarios)[number],
+  unexpectedHeroText: string,
+) {
+  const open = statCard(page, scenario.open);
+  const critical = statCard(page, scenario.critical);
+  const hero = pageHero(page, scenario.heading);
+  const retry = page.getByRole("button", { name: scenario.retry });
+
+  await expect(page.getByRole("heading", { level: 1, name: scenario.heading })).toBeVisible();
+  await expect(open).toContainText(scenario.failed);
+  await expect(critical).toContainText(scenario.failed);
+  await expect(open.locator(".tabular-nums")).toHaveText("—");
+  await expect(critical.locator(".tabular-nums")).toHaveText("—");
+  await expect(open).toHaveAttribute("data-tone", "warning");
+  await expect(critical).toHaveAttribute("data-tone", "warning");
+  await expect(hero).not.toContainText(scenario.failed);
+  await expect(hero).not.toContainText(unexpectedHeroText);
+  await expect(retry).toHaveCount(1);
+  await expect(open.getByRole("button", { name: scenario.retry })).toBeVisible();
+  await expectNoHorizontalOverflow(page, open, scenario.width);
+  await expectNoHorizontalOverflow(page, critical, scenario.width);
+  await expectNoHorizontalOverflow(page, retry, scenario.width);
+
+  return { open, critical, hero, retry };
+}
+
 for (const scenario of scenarios) {
   test(`unread counts show an error, then pending zero, without overflow in ${scenario.language} at ${scenario.width}x${scenario.height}`, async ({ page }) => {
     const unread = createSharedUnread();
@@ -287,36 +322,37 @@ for (const scenario of scenarios) {
     await installNotificationsRoutes(page, unread);
 
     await page.goto("/app/notifications");
-    const open = statCard(page, scenario.open);
-    const critical = statCard(page, scenario.critical);
-    const hero = pageHero(page, scenario.heading);
-    const retry = page.getByRole("button", { name: scenario.retry });
-
-    await expect(open).toContainText(scenario.failed);
-    await expect(open.locator(".tabular-nums")).toHaveText("—");
-    await expect(critical.locator(".tabular-nums")).toHaveText("—");
-    await expect(hero).toContainText(scenario.failed);
-    await expect(hero).not.toContainText(scenario.pendingZero);
-    await expect(retry).toBeVisible();
-    await expectNoHorizontalOverflow(page, open, scenario.width);
-    await expectNoHorizontalOverflow(page, retry, scenario.width);
+    const { open, critical, hero, retry } = await expectInitialUnreadError(page, scenario, scenario.pendingZero);
 
     unread.setMode("pending");
     await retry.click();
     await expect(open).toContainText(scenario.loading);
+    await expect(critical).toContainText(scenario.loading);
     await expect(open.locator(".tabular-nums")).toHaveText("—");
     await expect(critical.locator(".tabular-nums")).toHaveText("—");
+    await expect(open).toHaveAttribute("data-tone", "info");
+    await expect(critical).toHaveAttribute("data-tone", "info");
     await expect(open).not.toContainText(scenario.failed);
-    await expect(hero).not.toContainText(scenario.pendingZero);
+    await expect(critical).not.toContainText(scenario.failed);
+    await expect(hero).not.toContainText(scenario.loading);
+    await expect(retry).toHaveCount(0);
     await expectNoHorizontalOverflow(page, open, scenario.width);
+    await expectNoHorizontalOverflow(page, critical, scenario.width);
 
     unread.setMode("zero");
     unread.release();
     await expect(open.locator(".tabular-nums")).toHaveText("0");
     await expect(critical.locator(".tabular-nums")).toHaveText("0");
-    await expect(hero).toContainText(scenario.pendingZero);
+    await expect(open).toHaveAttribute("data-tone", "info");
+    await expect(critical).toHaveAttribute("data-tone", "info");
+    await expect(open).not.toContainText(scenario.failed);
+    await expect(critical).not.toContainText(scenario.failed);
+    await expect(open).not.toContainText(scenario.loading);
+    await expect(critical).not.toContainText(scenario.loading);
+    await expect(hero).not.toContainText(scenario.pendingZero);
     await expect(retry).toHaveCount(0);
     await expectNoHorizontalOverflow(page, open, scenario.width);
+    await expectNoHorizontalOverflow(page, critical, scenario.width);
   });
 }
 
@@ -328,32 +364,22 @@ for (const scenario of scenarios) {
     await installNotificationsRoutes(page, unread);
 
     await page.goto("/app/notifications");
-    const open = statCard(page, scenario.open);
-    const critical = statCard(page, scenario.critical);
-    const hero = pageHero(page, scenario.heading);
-    const retry = page.getByRole("button", { name: scenario.retry });
-
-    await expect(open).toContainText(scenario.failed);
-    await expect(open.locator(".tabular-nums")).toHaveText("—");
-    await expect(critical.locator(".tabular-nums")).toHaveText("—");
-    await expect(hero).toContainText(scenario.failed);
-    await expect(hero).not.toContainText(scenario.successPending);
-    await expect(retry).toBeVisible();
+    const { open, critical, hero, retry } = await expectInitialUnreadError(page, scenario, scenario.successPending);
 
     unread.setMode("success");
     await retry.click();
 
     await expect(open.locator(".tabular-nums")).toHaveText("7");
     await expect(critical.locator(".tabular-nums")).toHaveText("2");
+    await expect(open).toHaveAttribute("data-tone", "destructive");
+    await expect(critical).toHaveAttribute("data-tone", "warning");
     await expect(open).not.toContainText(scenario.failed);
+    await expect(critical).not.toContainText(scenario.failed);
+    await expect(open).not.toContainText(scenario.loading);
+    await expect(critical).not.toContainText(scenario.loading);
     await expect(retry).toHaveCount(0);
-    const destructiveHero = hero.getByText(scenario.successPending, { exact: true });
-    await expect(destructiveHero).toBeVisible();
-    await expect(destructiveHero).toHaveAttribute("data-tone", "destructive");
-    await expect(hero).not.toContainText(scenario.failed);
-    await expect(hero).not.toContainText(scenario.pendingZero);
+    await expect(hero).not.toContainText(scenario.successPending);
     await expectNoHorizontalOverflow(page, open, scenario.width);
     await expectNoHorizontalOverflow(page, critical, scenario.width);
-    await expectNoHorizontalOverflow(page, destructiveHero, scenario.width);
   });
 }
