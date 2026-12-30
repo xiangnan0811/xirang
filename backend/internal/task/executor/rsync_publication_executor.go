@@ -50,46 +50,46 @@ func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context
 	if executor == nil || executor.strategy == nil || executor.strategy.Kind() != backupasset.ProviderRsync || executor.legacy == nil || err != nil ||
 		request.TaskRunID == 0 || request.Task.ID == 0 || request.RsyncTreeInput == nil ||
 		request.Task.ID != attempt.TaskID || request.TaskRunID != attempt.TaskRunID {
-		return PublicationExecutionResult{}, fmt.Errorf("%w: managed Rsync publication executor unavailable", backupasset.ErrInvalidState)
+		return preparationFailure(ctx, "Rsync 执行请求无效", backupasset.ErrInvalidState)
 	}
 	input := cloneRsyncTreePublicationInput(*request.RsyncTreeInput)
 	if input.NamespaceProof != nil || input.BeforeTransfer != nil || input.BeforeCommit != nil {
-		return PublicationExecutionResult{}, fmt.Errorf("%w: managed Rsync proof must be executor-derived", backupasset.ErrInvalidState)
+		return preparationFailure(ctx, "Rsync 来源证明无效", backupasset.ErrInvalidState)
 	}
 	if input.Source.LocalPath != "" || input.Source.Remote != nil {
-		return PublicationExecutionResult{}, fmt.Errorf("%w: managed Rsync source must be executor-derived", backupasset.ErrInvalidState)
+		return preparationFailure(ctx, "Rsync 来源无效", backupasset.ErrInvalidState)
 	}
 	var source provider.RsyncTreeCommandSource
 	switch strings.ToLower(strings.TrimSpace(request.Task.ExecutorType)) {
 	case "rsync":
 		if request.ComposedCapture != nil {
-			return PublicationExecutionResult{}, fmt.Errorf("%w: unexpected composed capture", backupasset.ErrInvalidState)
+			return preparationFailure(ctx, "来源采集方式不匹配", backupasset.ErrInvalidState)
 		}
 		if strings.TrimSpace(request.Task.Node.Host) != "" {
 			pinned := prepareComposedPinnedHosts()
 			if pinned == nil {
-				return PublicationExecutionResult{}, fmt.Errorf("managed remote sender requires strictly pinned hosts without auto-accept")
+				return preparationFailure(ctx, "远端主机密钥未固定", backupasset.ErrInvalidState)
 			}
 			defer pinned.cleanup()
 			identity, fsid, probeErr := probeManagedRsyncSender(ctx, request.Task, input.ManagedRoot, pinned, input.ManifestLimits.MaxEntries)
 			if probeErr != nil {
-				return PublicationExecutionResult{}, probeErr
+				return preparationFailure(ctx, "远端来源验证失败", probeErr)
 			}
 			resolved, cleanup, resolveErr := managedRsyncSourceForTask(ctx, request.Task)
 			if resolveErr != nil {
-				return PublicationExecutionResult{}, resolveErr
+				return preparationFailure(ctx, "解析 Rsync 来源失败", resolveErr)
 			}
 			defer cleanup()
 			resolved.Remote.Transport.KnownHostsFile = pinned.file
 			resolved.Remote.Transport.Pinned = true
 			source = resolved
 			if err := configureManagedRemoteCapture(&input, request, identity, fsid); err != nil {
-				return PublicationExecutionResult{}, err
+				return preparationFailure(ctx, "远端来源证明准备失败", err)
 			}
 		} else {
 			resolved, cleanup, resolveErr := managedRsyncSourceForTask(ctx, request.Task)
 			if resolveErr != nil {
-				return PublicationExecutionResult{}, resolveErr
+				return preparationFailure(ctx, "解析 Rsync 来源失败", resolveErr)
 			}
 			defer cleanup()
 			source = resolved
@@ -97,19 +97,19 @@ func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context
 		}
 	case "composed":
 		if request.ComposedCapture == nil || attempt.PublicationMode != backupasset.PublicationVersionedFullCopy {
-			return PublicationExecutionResult{}, fmt.Errorf("%w: composed backup requires its prepared full-copy source", backupasset.ErrInvalidState)
+			return preparationFailure(ctx, "缺少多来源完整副本", backupasset.ErrInvalidState)
 		}
 		source, err = provider.NewRsyncPreparedLocalSource(request.ComposedCapture.Path())
 		if err != nil {
-			return PublicationExecutionResult{}, err
+			return preparationFailure(ctx, "多来源工作区验证失败", err)
 		}
 	default:
-		return PublicationExecutionResult{}, fmt.Errorf("%w: unsupported managed Rsync task", backupasset.ErrInvalidState)
+		return preparationFailure(ctx, "Rsync 任务类型不匹配", backupasset.ErrInvalidState)
 	}
 	input.Source = source
 	prepared, err := executor.strategy.Prepare(ctx, provider.PublicationPrepareRequest{Attempt: request.Attempt, RsyncTreeInput: &input})
 	if err != nil {
-		return PublicationExecutionResult{}, err
+		return preparationFailure(ctx, "Rsync 发布条件检查失败", err)
 	}
 	if logf != nil {
 		logf("info", "开始受管 rsync 恢复点发布")
@@ -126,7 +126,7 @@ func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context
 		},
 	})
 	if logf != nil {
-		if runErr == nil && result.Completion == backupasset.CompletionKnownExitZero {
+		if result.Completion == backupasset.CompletionKnownExitZero && result.ExitCode == 0 {
 			logf("info", "受管 rsync 传输已结束")
 		} else {
 			logf("warn", "受管 rsync 传输未确认")
@@ -137,6 +137,7 @@ func (executor *RsyncPublicationExecutor) RunWithPublication(ctx context.Context
 		runErr = fmt.Errorf("managed Rsync transfer exited nonzero")
 	}
 	if runErr != nil || result.Completion != backupasset.CompletionKnownExitZero || result.ExitCode != 0 || result.EvidenceCode != "" || result.ProviderCommit == nil {
+		output.ProviderCommit = result.ProviderCommit // Preserve contradictory evidence for the finalizer.
 		return output, runErr
 	}
 	commit, err := executor.strategy.RecordCommit(ctx, prepared, result)

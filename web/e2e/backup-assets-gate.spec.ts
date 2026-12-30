@@ -1026,6 +1026,317 @@ test("live FeatureLive can browse, search, and preview fixtures at a usable heig
   await expectPreviewFrameToFillViewport(viewport, "focused");
 });
 
+// Solid images of different sizes tell the original and its thumbnail apart by their decoded width.
+const originalPng = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwUtiRDMZ1RC+hIFJsLCpHuCpSAAGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGAysAhgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYMDAYGDAwYGAwMGBgwMCAgcHAgIEBAwMGBgMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDBgYDAwYGDAwYGAwMGBgwMBhYBTAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwYGAwMGBgwMBgYMDAgIEBA4OBAQMDBgYMDAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMXCxO/gksqr6msAAAAABJRU5ErkJggg==",
+  "base64",
+);
+const thumbnailPng = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAIAAADBrGu+AAAAPUlEQVR42u3PQQkAAAgEsEtiRDMZ1Qw+hcEKLNXzWgQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQELhbE4bimqWon1wAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+/**
+ * One PNG in a mutable Rsync directory whose recorded type is empty. The server recognizes it only after it
+ * has settled the delivery of the original, which the browser can finish showing first.
+ */
+async function mockTypelessPng(
+  page: Page,
+  scanResult: "no_finding" | "finding" | "pending",
+  { settleDelivery = Promise.resolve(), continuation = Promise.resolve() }: {
+    settleDelivery?: Promise<void>;
+    continuation?: Promise<void>;
+  } = {},
+) {
+  const entryId = "9".repeat(64);
+  const scanId = "8".repeat(32);
+  const thumbnailId = "7".repeat(32);
+  const entry = { ...fixture.entries[0], entry_id: entryId, name: "typeless-photo", mime_type: "", fingerprint_strength: "none" };
+  const entryPath = `/api/v1/recovery-points/${fixture.ids.onlineRecoveryPoint}/entries/${entryId}`;
+  const capabilities = { ...fixture.repositories[0].capabilities, diff: false, native_history: false };
+  const repository = {
+    ...fixture.repositories[0], provider_kind: "rsync", version_mode: "mutable_head", immutability_level: "mutable", capabilities,
+    lineages: [{ ...fixture.repositories[0].lineages[0], publication_mode: "legacy_mutable" }],
+  };
+  const point = {
+    ...fixture.recoveryPoints.online[0], lineage: { producing_task_id: 71 }, semantics: "mutable_head", state: "observed",
+    immutability_level: "mutable", manifest_digest: "", entry_count: 0, logical_bytes: 0, captured_at: null,
+    committed_at: null, capabilities,
+  };
+  const seen = { tickets: [] as unknown[], jobs: [] as unknown[], cancels: [] as string[], stateReads: 0 };
+  let delivered = false;
+  let clean = false;
+  let ready = false;
+  let derivedTickets = 0;
+  const result = (overrides: Record<string, unknown>) => ({
+    schema_version: 1, state: "native", representation: "thumbnail", capability: "image.thumbnail",
+    profile: "raster_thumbnail_v1", retryable: false, fallback_actions: ["native_preview", "download"], terminal: true,
+    ...overrides,
+  });
+  const scan = (overrides: Record<string, unknown> = {}) => result({
+    job_id: scanId, capability: "malware.scan", profile: "signature_scan_v1", state: "queued",
+    scan_status: "not_scanned", poll_after_seconds: 1, terminal: false, ...overrides,
+  });
+
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    const method = request.method();
+    if (method === "GET" && pathname === "/api/v1/backup-repositories") {
+      return route.fulfill(envelope({ items: [repository], next_cursor: null }));
+    }
+    if (pathname === `/api/v1/backup-repositories/${repository.id}/recovery-points`) {
+      return route.fulfill(envelope({ items: [point], next_cursor: null }));
+    }
+    if (pathname === `/api/v1/recovery-points/${point.id}`) return route.fulfill(envelope(point));
+    if (pathname === `/api/v1/backup-file-sources/sets/${fileSourceSetId}/versions`) {
+      return route.fulfill(envelope({
+        items: [{
+          recovery_point_id: point.id, repository_id: repository.id, producing_task_id: 71, captured_at: null,
+          committed_at: null, created_at: point.created_at, lifecycle_state: "observed", catalog_coverage: "complete",
+          browse_state: "browsable", content_availability: { available: true, reason: null }, entry_count: 0,
+          logical_bytes: 0, permissions: { list: true, preview: false, download: false },
+        }],
+        next_cursor: null,
+      }));
+    }
+    if (pathname === `/api/v1/recovery-points/${fixture.ids.onlineRecoveryPoint}/entries`) {
+      return route.fulfill(envelope({
+        items: [entry], next_cursor: null, directory: { current: null, parent: null, breadcrumb: [] },
+      }));
+    }
+    if (pathname === entryPath) return route.fulfill(envelope(entry));
+    if (pathname === `${entryPath}/delivery-tickets`) {
+      const body = request.postDataJSON();
+      seen.tickets.push(body);
+      // The first thumbnail ticket is short so the page has to renew it.
+      if (body.require_derived) derivedTickets += 1;
+      const lifetime = body.require_derived && derivedTickets === 1 ? 31_000 : 600_000;
+      const expiresAt = new Date(Date.now() + lifetime).toISOString();
+      return route.fulfill(envelope({
+        schema_version: 1,
+        content_url: `/api/v1/asset-content/${(body.require_derived ? "b" : "a").repeat(31)}${seen.tickets.length % 10}`,
+        action: "preview", renderer: "safe_raster", profile: "raster_v1", content_type: "image/png",
+        content_length: (body.require_derived ? thumbnailPng : originalPng).length, truncated: false,
+        etag: '"typeless-png"', last_modified: null, range: "single", classification: "non_secret",
+        expires_at: expiresAt,
+        idle_expires_at: expiresAt,
+        capability_reason: null, fallback_actions: [],
+      }));
+    }
+    if (/\/asset-content\/[ab]{31}\d$/.test(pathname)) {
+      const original = pathname.includes("/asset-content/a");
+      await route.fulfill({ status: 200, contentType: "image/png", body: original ? originalPng : thumbnailPng });
+      if (original) void settleDelivery.then(() => { delivered = true; });
+      return;
+    }
+    if (pathname === `${entryPath}/processing`) {
+      seen.stateReads += 1;
+      const thumbnail = !delivered
+        ? result({ state: "unsupported", capability: undefined, profile: undefined, reason: "unsupported_format" })
+        : result(ready ? { state: "derived", coverage: "complete", scan_status: "no_finding" } : { scan_status: "not_scanned" });
+      return route.fulfill(envelope({
+        schema_version: 1,
+        representations: [thumbnail, ...["text", "document_pages", "media_preview", "archive_index"].map((representation) =>
+          result({ representation, state: "unsupported", capability: undefined, profile: undefined, reason: "unsupported_format" }))],
+      }));
+    }
+    if (pathname === `${entryPath}/preview-jobs` && method === "POST") {
+      seen.jobs.push(request.postDataJSON());
+      if (clean) await continuation;
+      return route.fulfill(envelope(clean
+        ? result({ job_id: thumbnailId, state: "queued", poll_after_seconds: 1, terminal: false })
+        : scan()));
+    }
+    if (pathname === `${entryPath}/preview-jobs/${scanId}`) {
+      if (scanResult === "pending") return route.fulfill(envelope(scan()));
+      clean = scanResult === "no_finding";
+      return route.fulfill(envelope(scan({
+        state: clean ? "native" : "unsupported", scan_status: scanResult, poll_after_seconds: undefined, terminal: true,
+      })));
+    }
+    if (pathname === `${entryPath}/preview-jobs/${thumbnailId}`) {
+      ready = true;
+      return route.fulfill(envelope(result({
+        job_id: thumbnailId, state: "derived", coverage: "complete", scan_status: "no_finding",
+      })));
+    }
+    const canceled = pathname.match(/\/preview-jobs\/([0-9a-f]{32})\/cancel$/);
+    if (canceled) {
+      seen.cancels.push(canceled[1]);
+      return route.fulfill(envelope({ schema_version: 1, canceled: true }));
+    }
+    return route.fallback();
+  });
+  return { seen, scanId, thumbnailId };
+}
+
+function gate() {
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => { open = resolve; });
+  return { open, opened };
+}
+
+async function openTypelessPng(page: Page) {
+  await page.goto(liveRoute);
+  await page.getByRole("button", { name: /打开文件或目录.*typeless-photo/ }).click();
+  const image = page.getByTestId("asset-preview-viewport").getByRole("img", { name: "typeless-photo" });
+  await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.naturalWidth)).toBe(320);
+  const toggle = page.getByRole("button", { name: zh.backupAssets.preview.processingStatus });
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("region", { name: zh.backupAssets.processing.title })).toBeInViewport();
+  return image;
+}
+
+test("a PNG with no recorded type is scanned, thumbnailed and opened only on request", async ({ page }) => {
+  await seedSession(page);
+  await mockLiveFeature(page);
+  const { seen, scanId } = await mockTypelessPng(page, "no_finding");
+  const image = await openTypelessPng(page);
+  const width = () => image.evaluate((node: HTMLImageElement) => node.naturalWidth);
+  const { actions, progress } = zh.backupAssets.processing;
+  await expect(page.getByText(`Rsync · ${zh.backupAssets.pointFacts.current}`)).toBeVisible();
+  const start = page.getByRole("button", { name: actions.scanAndGenerate });
+  await expect(start).toBeVisible();
+  expect(seen.jobs).toEqual([]);
+
+  await start.click();
+  await expect(page.getByText(progress.scanning)).toBeVisible();
+  await expect(page.getByText(progress.generating)).toBeVisible();
+  const open = page.getByRole("button", { name: actions.open });
+  await expect(open).toBeVisible();
+  expect(seen.jobs).toEqual([
+    { schema_version: 1, representation: "thumbnail" },
+    { schema_version: 1, representation: "thumbnail", scan_interest_id: scanId },
+  ]);
+  expect(await width()).toBe(320);
+
+  const safe = { schema_version: 1, action: "preview", preview_intent: "safe_preview_v1" };
+  const derived = { schema_version: 1, action: "preview", renderer: "safe_raster", profile: "raster_v1", require_derived: true };
+  await open.click();
+  await expect.poll(() => seen.tickets).toEqual([safe, derived, derived]);
+  await expect.poll(width).toBe(64);
+  await page.getByRole("button", { name: actions.native }).click();
+  await expect.poll(width).toBe(320);
+  expect(seen.tickets).toEqual([safe, derived, derived, safe]);
+});
+
+test("a status panel opened early recognizes the original once its late delivery is settled", async ({ page }) => {
+  await seedSession(page);
+  await mockLiveFeature(page);
+  const settlement = gate();
+  const { seen } = await mockTypelessPng(page, "pending", { settleDelivery: settlement.opened });
+  const arrival = gate();
+  await page.route(/\/asset-content\/a/, async (route) => {
+    await arrival.opened;
+    await route.fallback();
+  });
+  await page.goto(liveRoute);
+  await page.getByRole("button", { name: /打开文件或目录.*typeless-photo/ }).click();
+  await expect(page.getByTestId("asset-preview-viewport").getByRole("img", { name: "typeless-photo" })).toBeAttached();
+  await page.getByRole("button", { name: zh.backupAssets.preview.processingStatus }).click();
+  const { actions, progress, representation } = zh.backupAssets.processing;
+  const panel = page.getByRole("region", { name: zh.backupAssets.processing.title });
+  await expect.poll(() => seen.stateReads).toBe(1);
+
+  arrival.open();
+  await expect(panel.getByText(progress.confirming)).toBeVisible();
+  await expect.poll(() => seen.stateReads).toBeGreaterThanOrEqual(3);
+  await expect(panel.getByText(representation.unconfirmed, { exact: true })).toBeVisible();
+  await expect(panel.getByText(representation.text, { exact: true })).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: actions.scanAndGenerate })).toHaveCount(0);
+
+  settlement.open();
+  await expect(panel.getByRole("button", { name: actions.scanAndGenerate })).toBeEnabled();
+  expect(seen.stateReads).toBeLessThanOrEqual(6);
+  expect(seen.jobs).toEqual([]);
+  expect(seen.tickets).toHaveLength(1);
+});
+
+test("a delivery that never settles stops being re-read and is not called unsupported", async ({ page }) => {
+  await seedSession(page);
+  await mockLiveFeature(page);
+  const { seen } = await mockTypelessPng(page, "pending", { settleDelivery: gate().opened });
+  await openTypelessPng(page);
+  const { actions, progress, state } = zh.backupAssets.processing;
+  const panel = page.getByRole("region", { name: zh.backupAssets.processing.title });
+  const recheck = panel.getByRole("button", { name: actions.recheck });
+  await expect(recheck).toBeVisible({ timeout: 20_000 });
+  await expect(panel.getByText(progress.unconfirmed)).toBeVisible();
+  await expect(panel.getByText(state.unsupported, { exact: true })).toHaveCount(0);
+  const reads = seen.stateReads;
+  expect(reads).toBeLessThanOrEqual(6);
+  await recheck.click();
+  await expect.poll(() => seen.stateReads).toBe(reads + 1);
+  await expect(recheck).toBeVisible();
+  expect(seen.jobs).toEqual([]);
+});
+
+test("a scan finding keeps the original and never requests a thumbnail", async ({ page }) => {
+  await seedSession(page);
+  await mockLiveFeature(page);
+  const { seen } = await mockTypelessPng(page, "finding");
+  const image = await openTypelessPng(page);
+  const { actions, progress, scan } = zh.backupAssets.processing;
+  await page.getByRole("button", { name: actions.scanAndGenerate }).click();
+
+  await expect(page.getByText(scan.finding, { exact: true })).toBeVisible();
+  await expect(page.getByText(progress.blocked)).toBeVisible();
+  await expect(page.getByRole("button", { name: actions.open })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: actions.scanAndGenerate })).toHaveCount(0);
+  await expect(image).toBeVisible();
+  expect(seen.jobs).toHaveLength(1);
+  expect(seen.tickets).toHaveLength(1);
+});
+
+test("canceling a scan stops the thumbnail and leaves it available to start again on a phone", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedSession(page);
+  await mockLiveFeature(page);
+  const { seen, scanId } = await mockTypelessPng(page, "pending");
+  const image = await openTypelessPng(page);
+  const { actions } = zh.backupAssets.processing;
+  const start = page.getByRole("button", { name: actions.scanAndGenerate });
+  await expect(start).toBeInViewport({ ratio: 1 });
+  await expect(image).toBeInViewport({ ratio: 1 });
+  for (const button of await page.getByRole("region", { name: zh.backupAssets.processing.title }).getByRole("button").all()) {
+    expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  }
+  await start.click();
+  await page.getByRole("button", { name: actions.cancel }).click();
+
+  await expect(start).toBeEnabled();
+  expect(seen.cancels).toEqual([scanId]);
+  expect(seen.jobs).toHaveLength(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("canceling an unanswered thumbnail request cancels the work it turns out to have started", async ({ page }) => {
+  await seedSession(page);
+  await mockLiveFeature(page);
+  const reply = gate();
+  const { seen, thumbnailId } = await mockTypelessPng(page, "no_finding", { continuation: reply.opened });
+  await openTypelessPng(page);
+  const { actions, progress, state } = zh.backupAssets.processing;
+  const panel = page.getByRole("region", { name: zh.backupAssets.processing.title });
+  await panel.getByRole("button", { name: actions.scanAndGenerate }).click();
+  await expect(panel.getByText(progress.continuing)).toBeVisible();
+  await expect(panel.getByText(state.native, { exact: true })).toHaveCount(0);
+  const cancel = panel.getByRole("button", { name: actions.cancel });
+  await cancel.click();
+  await expect(cancel).toBeDisabled();
+  await expect(panel.getByText(progress.canceling)).toBeVisible();
+  expect(seen.cancels).toEqual([]);
+
+  reply.open();
+  await expect(panel.getByRole("button", { name: actions.scanAndGenerate })).toBeEnabled();
+  expect(seen.cancels).toEqual([thumbnailId]);
+  expect(seen.jobs).toHaveLength(2);
+  await expect(panel.getByRole("button", { name: actions.open })).toHaveCount(0);
+});
+
 test("offline storage refresh reads the recorded status without reconnecting", async ({ page }) => {
   await seedSession(page, "zh");
   await mockLiveFeature(page);

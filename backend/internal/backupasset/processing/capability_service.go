@@ -50,20 +50,24 @@ const (
 
 type PreviewJobRequest struct {
 	Actor          content.DeliveryActor
+	Session        content.DeliverySession
 	Ref            backupasset.AssetRef
 	Representation PreviewRepresentation
 	Profile        string
+	ScanInterestID string
 }
 
 type PreviewJobLookup struct {
-	Actor content.DeliveryActor
-	Ref   backupasset.AssetRef
-	JobID string
+	Actor   content.DeliveryActor
+	Session content.DeliverySession
+	Ref     backupasset.AssetRef
+	JobID   string
 }
 
 type PreviewStateRequest struct {
-	Actor content.DeliveryActor
-	Ref   backupasset.AssetRef
+	Actor   content.DeliveryActor
+	Session content.DeliverySession
+	Ref     backupasset.AssetRef
 }
 
 type AssetProcessingState struct {
@@ -128,6 +132,7 @@ type CapabilityServiceDependencies struct {
 	ActivePipeline         func(context.Context, string, string) (string, error)
 	PublicationIdentityTx  PublicationIdentityTxSource
 	MalwareSafety          MalwareSafetySource
+	PNGPreviewGate         PNGPreviewGate
 	PollAfterSeconds       int
 }
 
@@ -141,6 +146,7 @@ type CapabilityService struct {
 	activePipeline         func(context.Context, string, string) (string, error)
 	publicationIdentityTx  PublicationIdentityTxSource
 	malwareSafety          MalwareSafetySource
+	pngPreviewGate         PNGPreviewGate
 	pollAfterSeconds       int
 }
 
@@ -159,7 +165,7 @@ func NewCapabilityService(dependencies CapabilityServiceDependencies) (*Capabili
 		now: dependencies.Now, enabled: dependencies.Enabled,
 		securityPolicyRevision: dependencies.SecurityPolicyRevision, activePipeline: dependencies.ActivePipeline,
 		publicationIdentityTx: dependencies.PublicationIdentityTx, malwareSafety: dependencies.MalwareSafety,
-		pollAfterSeconds: dependencies.PollAfterSeconds,
+		pngPreviewGate: dependencies.PNGPreviewGate, pollAfterSeconds: dependencies.PollAfterSeconds,
 	}, nil
 }
 
@@ -167,6 +173,12 @@ func (service *CapabilityService) RequestPreview(ctx context.Context, request Pr
 	asset, profile, err := service.authorizeRequest(ctx, request.Actor, request.Ref, request.Representation, request.Profile)
 	if err != nil {
 		return PreviewJobResult{}, err
+	}
+	if isMutableEmptyMIME(asset) {
+		return service.requestPNGPreview(ctx, request, asset)
+	}
+	if request.ScanInterestID != "" {
+		return PreviewJobResult{}, ErrProcessingHandleNotFound
 	}
 	if asset.Provider == backupasset.ProviderCommand {
 		return unsupportedPreviewResult(request.Representation, profile, ProcessingErrorUnsupportedFormat), nil
@@ -238,6 +250,9 @@ func (service *CapabilityService) PollPreview(ctx context.Context, lookup Previe
 	if err != nil {
 		return PreviewJobResult{}, err
 	}
+	if isMutableEmptyMIME(asset) {
+		return service.pollPNGPreview(ctx, lookup, asset)
+	}
 	return service.pollAuthorized(ctx, lookup.Actor, asset, lookup, true)
 }
 
@@ -245,6 +260,9 @@ func (service *CapabilityService) CancelPreview(ctx context.Context, lookup Prev
 	asset, _, err := service.authorizeRequest(ctx, lookup.Actor, lookup.Ref, "", "")
 	if err != nil {
 		return err
+	}
+	if isMutableEmptyMIME(asset) {
+		return service.cancelPNGPreview(ctx, lookup, asset)
 	}
 	interest, job, err := service.loadInterest(ctx, lookup, processingOwnerKey(lookup.Actor.UserID))
 	if err != nil || job.RecoveryPointID != asset.Ref.RecoveryPointID || job.EntryID != asset.Ref.EntryID {
@@ -257,6 +275,9 @@ func (service *CapabilityService) State(ctx context.Context, request PreviewStat
 	asset, _, err := service.authorizeRequest(ctx, request.Actor, request.Ref, "", "")
 	if err != nil {
 		return AssetProcessingState{}, err
+	}
+	if isMutableEmptyMIME(asset) {
+		return service.pngPreviewState(ctx, request, asset)
 	}
 	malware, err := service.currentMalwareSafety(ctx, asset)
 	if err != nil {

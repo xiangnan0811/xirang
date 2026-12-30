@@ -50,16 +50,16 @@ func (e *ResticExecutor) RunWithPublication(ctx context.Context, request Publica
 	if e == nil || e.strategy == nil || e.strategy.Kind() != backupasset.ProviderRestic || err != nil || request.TaskRunID == 0 || request.Task.ID == 0 ||
 		request.Task.ID != attempt.TaskID || request.TaskRunID != attempt.TaskRunID ||
 		strings.ToLower(strings.TrimSpace(request.Task.ExecutorType)) != "restic" {
-		return PublicationExecutionResult{}, fmt.Errorf("%w: Restic publication executor unavailable", backupasset.ErrInvalidState)
+		return preparationFailure(ctx, "Restic 执行请求无效", backupasset.ErrInvalidState)
 	}
 	config, err := parseResticEvidenceConfig(request.Task.ExecutorConfig)
 	if err != nil {
-		return PublicationExecutionResult{}, fmt.Errorf("parse Restic publication config: %w", err)
+		return preparationFailure(ctx, "Restic 配置无效", err)
 	}
 	input := provider.ResticBackupInput{Source: strings.TrimSpace(request.Task.RsyncSource), Excludes: append([]string(nil), config.ExcludePatterns...)}
 	prepared, err := e.strategy.Prepare(ctx, provider.PublicationPrepareRequest{Attempt: request.Attempt, ResticInput: &input})
 	if err != nil {
-		return PublicationExecutionResult{}, err
+		return preparationFailure(ctx, "Restic 发布条件检查失败", err)
 	}
 	if logf != nil {
 		logf("info", "开始受管 restic 证据备份")
@@ -78,6 +78,7 @@ func (e *ResticExecutor) RunWithPublication(ctx context.Context, request Publica
 	}
 	output := PublicationExecutionResult{ExitCode: result.ExitCode, Completion: result.Completion, EvidenceCode: result.EvidenceCode}
 	if runErr != nil || result.Completion != backupasset.CompletionKnownExitZero || result.ExitCode != 0 || result.EvidenceCode != "" || result.ProviderCommit == nil {
+		output.ProviderCommit = result.ProviderCommit // Preserve contradictory evidence for the finalizer.
 		return output, runErr
 	}
 	commit, err := e.strategy.RecordCommit(ctx, prepared, result)

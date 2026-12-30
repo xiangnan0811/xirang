@@ -247,9 +247,12 @@ type backupContentTicketPayload struct {
 	PreviewIntent *content.PreviewIntent   `json:"preview_intent,omitempty" enums:"safe_preview_v1"`
 	Renderer      *content.Renderer        `json:"renderer,omitempty" enums:"escaped_text,plain_text,safe_raster,same_origin_pdf,native_audio,native_video,metadata_hex,attachment"`
 	Profile       *content.RendererProfile `json:"profile,omitempty" enums:"text_v1,text_v2,raster_v1,pdf_v1,audio_v1,video_v1,hex_v1,original_v1"`
-	hasIntent     bool
-	hasRenderer   bool
-	hasProfile    bool
+	// When true, action must be preview with renderer safe_raster and profile raster_v1, without preview_intent. False is accepted for other valid requests; null is not accepted.
+	RequireDerived    *bool `json:"require_derived,omitempty"`
+	hasIntent         bool
+	hasRenderer       bool
+	hasProfile        bool
+	hasRequireDerived bool
 }
 
 func (payload *backupContentTicketPayload) UnmarshalJSON(value []byte) error {
@@ -274,6 +277,7 @@ func (payload *backupContentTicketPayload) UnmarshalJSON(value []byte) error {
 	_, payload.hasIntent = members["preview_intent"]
 	_, payload.hasRenderer = members["renderer"]
 	_, payload.hasProfile = members["profile"]
+	_, payload.hasRequireDerived = members["require_derived"]
 	return nil
 }
 
@@ -573,7 +577,8 @@ func (handler *BackupContentHandler) Issue(c *gin.Context) {
 			TokenVersion: binding.TokenVersion, ExpiresAt: binding.ExpiresAt.UTC(),
 		},
 		Ref: ref, Action: payload.Action, PreviewIntent: previewIntent, Renderer: renderer, Profile: profile,
-		Proof: proof, SecureCookie: secureCookie,
+		RequireDerived: payload.RequireDerived != nil && *payload.RequireDerived,
+		Proof:          proof, SecureCookie: secureCookie,
 	})
 	if err != nil {
 		respondBackupContentIssueError(c, err)
@@ -936,7 +941,11 @@ func walkBackupContentJSON(decoder *json.Decoder, token json.Token, depth int) e
 }
 
 func validBackupContentTicketPayload(payload backupContentTicketPayload) bool {
-	if payload.SchemaVersion != 1 {
+	if payload.SchemaVersion != 1 || payload.hasRequireDerived && payload.RequireDerived == nil {
+		return false
+	}
+	if payload.RequireDerived != nil && *payload.RequireDerived && (payload.Action != content.DeliveryPreview || payload.hasIntent ||
+		payload.Renderer == nil || *payload.Renderer != content.RendererSafeRaster || payload.Profile == nil || *payload.Profile != content.ProfileRasterV1) {
 		return false
 	}
 	switch payload.Action {

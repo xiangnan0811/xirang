@@ -1,5 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Download, RefreshCw, Sparkles } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { ChevronDown, Download, RefreshCw, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,7 @@ import { InlineAlert } from "@/components/ui/inline-alert";
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 import { LoadingState } from "@/components/ui/loading-state";
 import type { AuthContextValue } from "@/context/auth-context.shared";
+import { cn } from "@/lib/utils";
 import type { AssetRef, BackupAsset, BackupContentTicket } from "@/types/domain";
 
 import { presentBackupAssetsCode } from "./backup-assets-presenters";
@@ -77,7 +78,7 @@ export interface AssetPreviewProps {
   archiveContentAvailable?: boolean;
   archiveDownloadAllowed?: boolean;
   online?: boolean;
-  onLoadExactPreview: (asset: BackupAsset) => void;
+  onLoadExactPreview: (asset: BackupAsset, confirmedRaster?: ProcessingPreviewSource) => void;
   onRetry: () => void;
   onRenew: () => void;
   onPrepareDownload: (asset: BackupAsset) => void;
@@ -107,6 +108,17 @@ export function AssetPreview({
   const mediaRetryRef = useRef({ binding: "", count: 0 });
   const [processingOpen, setProcessingOpen] = useState(false);
   const archiveAssetKey = `${asset.ref.recoveryPointId}:${asset.ref.entryId}`;
+  const [deliveredPng, setDeliveredPng] = useState<{ assetKey: string; contentUrl: string } | null>(null);
+  const thumbnailOpenedRef = useRef(false);
+  const processingRegionId = useId();
+  const processingRegionRef = useRef<HTMLDivElement | null>(null);
+  const revealProcessingRef = useRef(false);
+  // Closing the panel of an image with no recorded type only hides it, so work it started stays under its control.
+  const [hiddenProcessingKey, setHiddenProcessingKey] = useState<string | null>(null);
+  const [typelessPngKey, setTypelessPngKey] = useState<string | null>(null);
+  useEffect(() => {
+    thumbnailOpenedRef.current = false;
+  }, [archiveAssetKey]);
   const canBrowseArchive = Boolean(
     processingRuntime?.token &&
       (processingRuntime.role === "admin" || processingRuntime.role === "operator")
@@ -131,6 +143,26 @@ export function AssetPreview({
 
   const ticket = resource.status === "ready" ? resource.value : null;
   const contentUrl = ticket?.contentUrl ?? "";
+  const showsTypelessPng = asset.mimeType === "" && ticket?.action === "preview" && ticket.contentType === "image/png";
+  // Remembered per file, because the ticket is briefly absent while another image or a renewal loads.
+  if (showsTypelessPng && typelessPngKey !== archiveAssetKey) setTypelessPngKey(archiveAssetKey);
+  const typelessPng = showsTypelessPng || typelessPngKey === archiveAssetKey;
+
+  const revealProcessing = useCallback(() => {
+    if (!revealProcessingRef.current) return;
+    revealProcessingRef.current = false;
+    processingRegionRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, []);
+
+  const toggleProcessing = () => {
+    if (typelessPng && processingOpen) {
+      setProcessingOpen(false);
+      setHiddenProcessingKey(archiveAssetKey);
+      return;
+    }
+    revealProcessingRef.current = typelessPng;
+    setProcessingOpen(true);
+  };
 
   useEffect(() => {
     const node = contentNodeRef.current;
@@ -160,6 +192,11 @@ export function AssetPreview({
     return () => window.clearTimeout(timer);
   }, [onRenew, ticket]);
 
+  const handleImageLoad = () => {
+    if (!showsTypelessPng || thumbnailOpenedRef.current) return;
+    setDeliveredPng({ assetKey: archiveAssetKey, contentUrl: ticket.contentUrl });
+  };
+
   const handleMediaError = () => {
     if (!ticket) return;
     const binding = `${asset.ref.recoveryPointId}:${asset.ref.entryId}`;
@@ -178,9 +215,23 @@ export function AssetPreview({
       ) : null}
       <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-end gap-2 border-b border-border px-2 py-1.5">
         {processingRuntime?.token ? (
-          <Button type="button" variant="ghost" size="sm" className="touch-target min-h-11 lg:min-h-8" onClick={() => setProcessingOpen(true)}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="touch-target min-h-11 aria-expanded:bg-accent aria-expanded:text-accent-foreground lg:min-h-8"
+            aria-expanded={typelessPng ? processingOpen : undefined}
+            aria-controls={typelessPng && processingOpen ? processingRegionId : undefined}
+            onClick={toggleProcessing}
+          >
             <Sparkles className="size-4" aria-hidden />
             {t("backupAssets.preview.processingStatus")}
+            {typelessPng ? (
+              <ChevronDown
+                className={cn("size-4 transition-transform motion-reduce:transition-none", processingOpen && "rotate-180")}
+                aria-hidden
+              />
+            ) : null}
           </Button>
         ) : null}
         {canRetryPreview &&
@@ -202,7 +253,13 @@ export function AssetPreview({
 
       <div
         data-testid="asset-preview-viewport"
-        className="flex min-h-[24rem] min-w-0 flex-1 items-center justify-center overflow-auto bg-muted/20 p-3"
+        className={cn(
+          "flex min-w-0 items-center justify-center overflow-auto bg-muted/20 p-3",
+          // Leaves room to see the whole image and the open panel together.
+          typelessPng && processingOpen
+            ? "h-[clamp(9rem,21dvh,20rem)] flex-none lg:h-[clamp(9rem,30dvh,20rem)]"
+            : "min-h-[24rem] flex-1"
+        )}
       >
         <PreviewBody
           asset={asset}
@@ -212,6 +269,7 @@ export function AssetPreview({
           canDownload={canDownload}
           role={processingRuntime?.role ?? null}
           rememberContentNode={rememberContentNode}
+          onImageLoad={handleImageLoad}
           onMediaError={handleMediaError}
           onPrepareDownload={onPrepareDownload}
         />
@@ -221,35 +279,49 @@ export function AssetPreview({
           {t("backupAssets.preview.truncated")}
         </p>
       ) : null}
-      {processingOpen && processingRuntime?.token ? (
-        <Suspense
-          fallback={(
-            <p className="border-t border-border px-3 py-2 text-xs text-muted-foreground" role="status">
-              {t("backupAssets.preview.processingLoading")}
-            </p>
-          )}
-        >
-          <ArchiveProcessingSession
-            key={archiveContextKey}
-            asset={asset}
-            canNativePreview={canPreview}
-            canDownload={canDownload}
-            runtime={processingRuntime}
-            canBrowseArchive={canBrowseArchive}
-            contentAvailable={archiveContentAvailable}
-            downloadAllowed={archiveDownloadAllowed}
-            online={online}
-            onOpenPreview={(source) => onLoadExactPreview(assetForProcessingPreview(asset, source))}
-            onPrepareDownload={(ref) => {
-              if (
-                ref.recoveryPointId === asset.ref.recoveryPointId &&
-                ref.entryId === asset.ref.entryId
-              ) {
-                return onPrepareDownload(asset);
+      {(processingOpen || hiddenProcessingKey === archiveAssetKey) && processingRuntime?.token ? (
+        <div id={processingRegionId} ref={processingRegionRef} hidden={!processingOpen} className="shrink-0">
+          <Suspense
+            fallback={(
+              <p className="border-t border-border px-3 py-2 text-xs text-muted-foreground" role="status">
+                {t("backupAssets.preview.processingLoading")}
+              </p>
+            )}
+          >
+            <ArchiveProcessingSession
+              key={archiveContextKey}
+              asset={asset}
+              canNativePreview={canPreview}
+              canDownload={canDownload}
+              runtime={processingRuntime}
+              canBrowseArchive={canBrowseArchive}
+              contentAvailable={archiveContentAvailable}
+              downloadAllowed={archiveDownloadAllowed}
+              online={online}
+              deliveredPngKey={
+                deliveredPng?.assetKey === archiveAssetKey && deliveredPng.contentUrl === contentUrl ? contentUrl : null
               }
-            }}
-          />
-        </Suspense>
+              open={processingOpen}
+              onShown={revealProcessing}
+              onOpenPreview={(source, confirmedRaster) => {
+                if (confirmedRaster) {
+                  thumbnailOpenedRef.current = source === "derived";
+                  onLoadExactPreview(asset, source);
+                  return;
+                }
+                onLoadExactPreview(assetForProcessingPreview(asset, source));
+              }}
+              onPrepareDownload={(ref) => {
+                if (
+                  ref.recoveryPointId === asset.ref.recoveryPointId &&
+                  ref.entryId === asset.ref.entryId
+                ) {
+                  return onPrepareDownload(asset);
+                }
+              }}
+            />
+          </Suspense>
+        </div>
       ) : null}
     </div>
   );
@@ -264,7 +336,10 @@ interface ArchiveProcessingSessionProps {
   contentAvailable: boolean;
   downloadAllowed: boolean;
   online?: boolean;
-  onOpenPreview: (source: ProcessingPreviewSource) => void;
+  deliveredPngKey: string | null;
+  open: boolean;
+  onShown: () => void;
+  onOpenPreview: (source: ProcessingPreviewSource, confirmedRaster?: true) => void;
   onPrepareDownload: (ref: AssetRef) => void | Promise<void>;
 }
 
@@ -277,6 +352,9 @@ function ArchiveProcessingSession({
   contentAvailable,
   downloadAllowed,
   online,
+  deliveredPngKey,
+  open,
+  onShown,
   onOpenPreview,
   onPrepareDownload,
 }: ArchiveProcessingSessionProps) {
@@ -288,6 +366,11 @@ function ArchiveProcessingSession({
   const archiveReceiptRef = useRef<BackupArchiveReceipt | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const archiveOpenRef = useRef(false);
+
+  // Runs only once the lazy panel is laid out, so the reveal sees its real height.
+  useEffect(() => {
+    if (open) onShown();
+  }, [onShown, open]);
 
   useLayoutEffect(() => {
     archiveOpenRef.current = archiveOpen;
@@ -317,6 +400,7 @@ function ArchiveProcessingSession({
         asset={asset}
         canNativePreview={canNativePreview}
         canDownload={canDownload}
+        deliveredPngKey={deliveredPngKey}
         onOpenPreview={onOpenPreview}
         onPrepareDownload={() => onPrepareDownload(asset.ref)}
         onBrowseArchive={canBrowseArchive ? () => {
@@ -435,6 +519,7 @@ function PreviewBody({
   canDownload,
   role,
   rememberContentNode,
+  onImageLoad,
   onMediaError,
   onPrepareDownload,
 }: {
@@ -446,6 +531,7 @@ function PreviewBody({
   canDownload: boolean;
   role: AuthContextValue["role"];
   rememberContentNode: (node: HTMLIFrameElement | HTMLImageElement | HTMLMediaElement | null) => void;
+  onImageLoad: () => void;
   onMediaError: () => void;
 }) {
   const { t } = useTranslation();
@@ -497,6 +583,7 @@ function PreviewBody({
         src={ticket.contentUrl}
         alt={asset.name}
         className="max-h-full max-w-full object-contain"
+        onLoad={onImageLoad}
         onError={onMediaError}
       />
     );

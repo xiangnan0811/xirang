@@ -2228,6 +2228,7 @@ const zh = {
         capture_failed: "采集失败",
         admission_failed: "写入前检查未通过",
         transfer_failed: "传输失败",
+        publication_unconfirmed: "恢复点发布未确认",
         verification_failed: "核验失败",
         canceled: "已取消",
         timeout: "超时",
@@ -2321,6 +2322,10 @@ const zh = {
         transfer_failed: {
           explanation: "向备份目标传输时失败。",
           next: "核对目标空间、权限和网络连接后重试。",
+        },
+        publication_unconfirmed: {
+          explanation: "备份可能已写入，系统已停止自动重试。",
+          next: "请先核对本次运行的恢复点状态，再决定是否重新备份。",
         },
         verification_failed: {
           explanation: "备份内容未通过核验，不应视为可用备份。",
@@ -4609,9 +4614,11 @@ const zh = {
     processing: {
       title: "增强处理",
       error: "处理状态不可用",
+      cancelUnknown: "无法确认取消结果，缩略图可能仍会生成。请重新查看状态。",
       representation: {
         thumbnail: "图片缩略图",
         text: "受限文本",
+        unconfirmed: "类型未确认",
         document_pages: "文档页面",
         media_preview: "媒体预览",
         archive_index: "归档索引",
@@ -4626,6 +4633,9 @@ const zh = {
         failed: "失败",
         loading: "加载中",
         unavailable: "不可用",
+        confirming: "确认中",
+        unconfirmed: "未确认",
+        blocked: "已拦截",
       },
       coverage: {
         complete: "完整",
@@ -4647,7 +4657,19 @@ const zh = {
         unknown: "敏感度未知",
         stale: "敏感度已过期",
       },
+      progress: {
+        scanning: "正在扫描文件。未发现风险时会自动生成缩略图。",
+        continuing: "扫描未发现风险，正在请求生成缩略图。",
+        generating: "正在生成缩略图。",
+        canceling: "正在取消。",
+        cancelFailed: "取消失败，处理可能仍在进行。请重试取消。",
+        confirming: "原图已显示，正在确认图片类型。",
+        unconfirmed: "暂时无法确认图片类型，请重新查看状态。",
+        blocked: "扫描发现风险，不会生成缩略图。",
+      },
       actions: {
+        scanAndGenerate: "扫描并生成缩略图",
+        recheck: "重新查看状态",
         generate: "生成增强预览",
         open: "打开增强预览",
         cancel: "取消处理",
@@ -6942,6 +6964,7 @@ const zh = {
         capture_failed: "采集数据失败",
         admission_failed: "写入前检查未通过",
         transfer_failed: "传输失败",
+        publication_unconfirmed: "恢复点发布未确认",
         verification_failed: "校验失败",
         canceled: "已取消",
         timeout: "超时",

@@ -230,6 +230,97 @@ func TestProviderRunnerDefersMissingEvidenceWithoutClaimingCommit(t *testing.T) 
 	}
 }
 
+func TestProviderRunnerUncertainWritesNeverRejectOrReplay(t *testing.T) {
+	writeErr := errors.New("FAKE_PRIVATE_WRITE_ERROR")
+	deferErr := errors.New("FAKE_PRIVATE_DEFERRAL_ERROR")
+	for _, tc := range []struct {
+		name     string
+		result   executor.PublicationExecutionResult
+		runErr   error
+		deferErr error
+	}{
+		{"empty", executor.PublicationExecutionResult{}, nil, nil},
+		{"lost outcome", executor.PublicationExecutionResult{}, writeErr, nil},
+		{"malformed", executor.PublicationExecutionResult{Completion: "invalid"}, writeErr, nil},
+		{"conflicting commit", executor.PublicationExecutionResult{ExitCode: 23, Completion: backupasset.CompletionKnownNonzero, ProviderCommit: &provider.ProviderCommit{}}, writeErr, nil},
+		{"failed deferral", executor.PublicationExecutionResult{ExitCode: -1, Completion: backupasset.CompletionOutcomeUnknown}, writeErr, deferErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := &publicationExecutionFake{mode: publication.ModeEvidence, attempt: publicationRsyncAttempt(7, 9), rsyncInput: &provider.RsyncTreePublicationInput{ManagedRoot: t.TempDir()}, deferErr: tc.deferErr}
+			manager := &Manager{executorFactory: executorFactoryFake{executor: &evidenceExecutorFake{result: tc.result, err: tc.runErr}}, publicationCoordinator: &publicationCoordinatorFake{execution: session}}
+			result := manager.executeProvider(context.Background(), model.Task{ID: 7, ExecutorType: "rsync", RsyncSource: "/source"}, 9, "manual", "", nil, nil, nil)
+			if result.Err == nil || !result.SuppressRetry || result.ExecutorNotInvoked || result.PreparationFailed || strings.Contains(result.Err.Error(), "FAKE_PRIVATE") {
+				t.Fatalf("unsafe outcome: %+v", result)
+			}
+			if session.deferCall == nil || session.deferCall.Completion != backupasset.CompletionOutcomeUnknown || session.rejectCode != "" || session.failCode != "" || session.commit != nil {
+				t.Fatal("uncertain write was terminalized")
+			}
+			if tc.runErr != nil && !errors.Is(result.Err, tc.runErr) || tc.deferErr != nil && (!errors.Is(result.Err, tc.deferErr) || session.abandonCalls != 1) {
+				t.Fatal("lost original error or failed to abandon")
+			}
+		})
+	}
+}
+
+func TestProviderRunnerSuppressedWritePreservesNextCronRetry(t *testing.T) {
+	db := openManagerTestDB(t)
+	entity := configureLegacyRclonePolicy(t, db, seedTaskForManagerTest(t, db), 1)
+	if err := db.Model(&entity).Updates(map[string]any{
+		"executor_config": `{"version":1,"publication_mode":"versioned_hardlink"}`,
+		"enabled":         true,
+		"cron_spec":       "0 3 * * *",
+		"next_run_at":     time.Now().UTC().Add(time.Hour),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	worker := &evidenceExecutorFake{err: errors.New("unconfirmed write")}
+	manager := NewManager(db, executorFactoryFake{executor: worker}, nil, nil, nil, nil, 8, 90)
+	shutdownManagerOnCleanup(t, manager)
+	for i, trigger := range []string{"manual", "cron"} {
+		runID := createTestTaskRun(t, db, entity.ID, trigger)
+		session := &publicationExecutionFake{mode: publication.ModeEvidence, attempt: publicationRsyncAttempt(entity.ID, runID), rsyncInput: &provider.RsyncTreePublicationInput{ManagedRoot: t.TempDir()}}
+		manager.publicationCoordinator = &publicationCoordinatorFake{execution: session}
+		if trigger == "cron" {
+			worker.result = executor.PublicationExecutionResult{Completion: backupasset.CompletionKnownNonzero, ExitCode: 23}
+			worker.err = errors.New("copy failed")
+		}
+		manager.runTask(entity.ID, runID, trigger, generateChainRunID())
+		stored, run := loadSourceCompletionState(t, db, entity.ID, runID)
+		var retries int64
+		if err := db.Model(&model.TaskRunEffect{}).Where("task_run_id = ? AND effect_type = ?", runID, model.TaskRunEffectTypeRetry).Count(&retries).Error; err != nil {
+			t.Fatal(err)
+		}
+		if run.Status != "failed" || stored.RetryCount != i || retries != int64(i) {
+			t.Fatalf("%s: status=%s retries=%d dispatched=%d reason=%s", trigger, run.Status, stored.RetryCount, retries, run.LastError)
+		}
+		if trigger == "manual" {
+			diagnostic := model.DecodeTaskRunDiagnostic(run.DiagnosticJSON)
+			if session.deferCall == nil || diagnostic == nil || diagnostic.Reason != "publication_unconfirmed" {
+				t.Fatalf("missing unknown outcome: %+v", diagnostic)
+			}
+		} else if session.failCode != backupasset.FailureProviderNonzeroExit {
+			t.Fatal("next cron run did not reach the provider")
+		}
+	}
+}
+
+func TestProviderRunnerRejectedPreparationRetainsFailure(t *testing.T) {
+	strategy, err := provider.NewLocalRsyncTreePublicationStrategy(time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejectErr := errors.New("FAKE_PRIVATE_REJECTION")
+	session := &publicationExecutionFake{mode: publication.ModeEvidence, attempt: publicationRsyncAttempt(7, 9), rsyncInput: &provider.RsyncTreePublicationInput{ManagedRoot: t.TempDir()}, rejectErr: rejectErr}
+	manager := &Manager{executorFactory: executor.NewFactoryWithPublicationStrategies("rsync", nil, strategy), publicationCoordinator: &publicationCoordinatorFake{execution: session}}
+	result := manager.executeProvider(context.Background(), model.Task{ID: 7, ExecutorType: "rsync", RsyncSource: "/source"}, 9, "manual", "", nil, nil, nil)
+	if !result.PreparationFailed || !result.SuppressRetry || result.ExecutorNotInvoked || !errors.Is(result.Err, backupasset.ErrInvalidState) || !errors.Is(result.Err, rejectErr) || strings.Contains(result.Err.Error(), "FAKE_PRIVATE") {
+		t.Fatalf("lost preparation or rejection evidence: %+v", result)
+	}
+	if session.rejectCode != backupasset.FailurePublicationPreconditionMissing || session.abandonCalls != 1 || session.deferCall != nil || session.commit != nil {
+		t.Fatal("unexpected preparation cleanup")
+	}
+}
+
 func TestProviderRunnerUnknownCancellationDefersWithoutRetry(t *testing.T) {
 	attempt := publicationResticAttempt(7, 9)
 	session := &publicationExecutionFake{mode: publication.ModeEvidence, attempt: attempt}

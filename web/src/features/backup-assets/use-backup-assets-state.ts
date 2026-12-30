@@ -260,7 +260,8 @@ export interface BackupAssetsController {
     assignTag(tagId: string, ref: AssetRef): void;
     clearRecent(): void;
     compareRecoveryPoints(baseRecoveryPointId: string, compareRecoveryPointId: string): void;
-    loadExactPreview(asset: BackupAsset): void;
+    /** confirmedRaster names which image to open for a file whose type only the server has recognized. */
+    loadExactPreview(asset: BackupAsset, confirmedRaster?: "derived" | "native"): void;
     retryPreview(): void;
     renewPreview(): void;
     prepareDownload(asset: BackupAsset): void;
@@ -1620,8 +1621,21 @@ export function useBackupAssetsState({
   }, []);
 
   const loadExactPreview = useCallback(
-    (selectedAsset: BackupAsset) => {
-      const input = exactPreviewTicketInput(selectedAsset);
+    (selectedAsset: BackupAsset, confirmedRaster?: "derived" | "native") => {
+      let input: BackupContentSafePreviewTicketInput | BackupContentExactPreviewTicketInput;
+      if (confirmedRaster === "derived") {
+        input = {
+          schemaVersion: 1,
+          action: "preview",
+          renderer: "safe_raster",
+          profile: "raster_v1",
+          requireDerived: true,
+        };
+      } else if (confirmedRaster === "native") {
+        input = { schemaVersion: 1, action: "preview", previewIntent: "safePreviewV1" };
+      } else {
+        input = exactPreviewTicketInput(selectedAsset);
+      }
       const attempt = ++previewAttemptRef.current;
       activePreviewRef.current = { asset: selectedAsset, input, attempt };
       issueContentTicket(selectedAsset, input, { revealOnce: true, attempt });
@@ -1649,6 +1663,7 @@ export function useBackupAssetsState({
       schemaVersion: 1,
       action: "preview",
       ...resolvedProduct,
+      ...(active.input.previewIntent === undefined && active.input.requireDerived ? { requireDerived: true } : {}),
     };
     const secretRenewal = currentTicket.classification !== "non_secret";
     if (secretRenewal && backupSensitiveBlock(securityRef.current) !== null) return;

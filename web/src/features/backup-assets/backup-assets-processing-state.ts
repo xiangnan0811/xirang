@@ -5,22 +5,35 @@ import type {
   BackupProcessingRepresentation,
 } from "@/types/domain";
 
+/** "failed" keeps the accepted work cancelable; "unknown" means the server never said whether it accepted it. */
+export type ProcessingCancelStatus = "idle" | "pending" | "failed" | "unknown";
+
 export type BackupAssetsProcessingState = {
   revision: number;
   status: "idle" | "loading" | "ready" | "error";
   products: BackupProcessingProduct[];
   active: BackupProcessingProduct | null;
   error: Error | null;
+  cancel: ProcessingCancelStatus;
+  /** A clean scan has sent its one thumbnail request and has no reply yet. */
+  continuing: boolean;
 };
 
 export type BackupAssetsProcessingAction =
   | { type: "reset"; revision: number }
-  | { type: "loading"; revision: number }
-  | { type: "resolved"; revision: number; products: BackupProcessingProduct[]; active?: BackupProcessingProduct | null }
-  | { type: "failed"; revision: number; error: Error };
+  | { type: "loading"; revision: number; continuing?: true }
+  | { type: "canceling"; revision: number }
+  | {
+      type: "resolved";
+      revision: number;
+      products: BackupProcessingProduct[];
+      active?: BackupProcessingProduct | null;
+      cancel?: "failed";
+    }
+  | { type: "failed"; revision: number; error: Error; cancel?: "unknown" };
 
 export function createBackupAssetsProcessingState(revision = 0): BackupAssetsProcessingState {
-  return { revision, status: "idle", products: [], active: null, error: null };
+  return { revision, status: "idle", products: [], active: null, error: null, cancel: "idle", continuing: false };
 }
 
 export function processingStateReducer(
@@ -32,7 +45,9 @@ export function processingStateReducer(
     case "reset":
       return createBackupAssetsProcessingState(action.revision);
     case "loading":
-      return { ...state, status: "loading", error: null };
+      return { ...state, status: "loading", error: null, cancel: "idle", continuing: action.continuing === true };
+    case "canceling":
+      return { ...state, cancel: "pending" };
     case "resolved":
       return {
         ...state,
@@ -40,10 +55,36 @@ export function processingStateReducer(
         products: [...action.products],
         active: action.active === undefined ? state.active : action.active,
         error: null,
+        cancel: action.cancel ?? "idle",
+        continuing: false,
       };
     case "failed":
-      return { ...state, status: "error", error: action.error };
+      return {
+        ...state,
+        status: "error",
+        error: action.error,
+        cancel: action.cancel ?? "idle",
+        continuing: false,
+      };
   }
+}
+
+/** The security scan the server runs before it can produce a thumbnail. */
+export function isThumbnailScan(product: BackupProcessingProduct): boolean {
+  return product.representation === "thumbnail" &&
+    product.capability === "malware.scan" &&
+    product.profile === "signature_scan_v1";
+}
+
+/** True once the server itself has recognized a file with no recorded type as a thumbnail source. */
+export function isServerConfirmedRaster(asset: BackupAsset, products: readonly BackupProcessingProduct[]): boolean {
+  return asset.mimeType === "" && products.some((product) =>
+    isThumbnailScan(product) || (
+      product.representation === "thumbnail" &&
+      product.capability === "image.thumbnail" &&
+      product.profile === "raster_thumbnail_v1"
+    )
+  );
 }
 
 export function selectProcessingRepresentation(asset: BackupAsset): BackupProcessingRepresentation {

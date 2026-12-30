@@ -23,7 +23,8 @@ const {
 }));
 
 type SyntheticProcessingPanelProps = {
-  onOpenPreview: (source: "derived" | "native") => void;
+  deliveredPngKey?: string | null;
+  onOpenPreview: (source: "derived" | "native", confirmedRaster?: true) => void;
   onBrowseArchive?: () => void;
 };
 
@@ -1253,5 +1254,95 @@ describe("AssetPreview", () => {
     rendered.unmount();
     expect(image).not.toHaveAttribute("src");
     await waitFor(() => expect(onDetach).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("AssetPreview for an image with no recorded type", () => {
+  const typeless = asset({ name: "photo", mimeType: "" });
+
+  function view(value: BackupContentTicket, onLoadExactPreview = vi.fn(), selected = typeless) {
+    return (
+      <AssetPreview
+        asset={selected}
+        resource={{ status: "ready", value }}
+        canPreview
+        canDownload={false}
+        processingRuntime={processingRuntime}
+        onLoadExactPreview={onLoadExactPreview}
+        onRetry={vi.fn()}
+        onRenew={vi.fn()}
+        onPrepareDownload={vi.fn()}
+        onDetach={vi.fn()}
+      />
+    );
+  }
+
+  const panelProps = () => processingPanelRenderMock.mock.lastCall?.[0] as SyntheticProcessingPanelProps;
+
+  beforeEach(() => {
+    processingPanelRenderMock.mockReset();
+  });
+
+  it("reports a delivered original PNG but not the thumbnail opened after it", async () => {
+    const user = userEvent.setup();
+    const onLoadExactPreview = vi.fn();
+    const rendered = render(view(ticket("safe_raster"), onLoadExactPreview));
+    await user.click(screen.getByRole("button", { name: /Processing status|增强处理状态/ }));
+    await screen.findByTestId("synthetic-processing-panel");
+    expect(panelProps().deliveredPngKey).toBeNull();
+    fireEvent.load(screen.getByRole("img", { name: "photo" }));
+    expect(panelProps().deliveredPngKey).toBe(contentUrl);
+
+    act(() => panelProps().onOpenPreview("derived", true));
+    expect(onLoadExactPreview).toHaveBeenCalledExactlyOnceWith(typeless, "derived");
+    rendered.rerender(view(
+      ticket("safe_raster", { contentUrl: `/api/v1/asset-content/${"e".repeat(32)}` }), onLoadExactPreview,
+    ));
+    fireEvent.load(screen.getByRole("img", { name: "photo" }));
+    expect(panelProps().deliveredPngKey).toBeNull();
+
+    act(() => panelProps().onOpenPreview("native", true));
+    expect(onLoadExactPreview).toHaveBeenLastCalledWith(typeless, "native");
+  });
+
+  it("shows whether the panel is open, reveals it, and keeps its work when hidden", async () => {
+    const user = userEvent.setup();
+    const reveal = vi.fn();
+    const original = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+    Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: reveal });
+    try {
+      render(view(ticket("safe_raster")));
+      const toggle = screen.getByRole("button", { name: /Processing status|增强处理状态/ });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await user.click(toggle);
+      const panel = await screen.findByTestId("synthetic-processing-panel");
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(document.getElementById(toggle.getAttribute("aria-controls") ?? "")).toContainElement(panel);
+      expect(reveal).toHaveBeenCalledTimes(1);
+
+      await user.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getByTestId("synthetic-processing-panel")).toBe(panel);
+      expect(panel).not.toBeVisible();
+      await user.click(toggle);
+      expect(panel).toBeVisible();
+      expect(reveal).toHaveBeenCalledTimes(2);
+    } finally {
+      if (original) Object.defineProperty(Element.prototype, "scrollIntoView", original);
+      else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    }
+  });
+
+  it.each([
+    ["another image format", typeless, { contentType: "image/jpeg" }],
+    ["a file with a recorded type", asset({ name: "photo", mimeType: "image/png" }), {}],
+  ] as const)("does not report %s", async (_label, selected, override) => {
+    const user = userEvent.setup();
+    render(view(ticket("safe_raster", override), vi.fn(), selected));
+    await user.click(screen.getByRole("button", { name: /Processing status|增强处理状态/ }));
+    await screen.findByTestId("synthetic-processing-panel");
+    fireEvent.load(screen.getByRole("img", { name: "photo" }));
+
+    expect(panelProps().deliveredPngKey).toBeNull();
   });
 });

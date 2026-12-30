@@ -736,6 +736,58 @@ func (*rsyncTreePublicationStrategy) Kind() backupasset.ProviderKind {
 	return backupasset.ProviderRsync
 }
 
+// RsyncPreparationError exposes only the failed operation. Keep the underlying
+// filesystem error available to errors.Is without copying its operands to logs.
+type RsyncPreparationError struct {
+	stage string
+	cause error
+}
+
+func (e *RsyncPreparationError) Error() string { return e.stage }
+func (e *RsyncPreparationError) Unwrap() error { return e.cause }
+
+// CheckComposedPublicationRoot never bootstraps a root or probes writes. The
+// bound marker and identity must still be checked again after source capture.
+func CheckComposedPublicationRoot(ctx context.Context, root string, attempt RsyncTreeAttemptV1) error {
+	if attempt.PublicationMode != backupasset.PublicationVersionedFullCopy || attempt.Validate() != nil {
+		return &RsyncPreparationError{"无法验证仓库根身份", backupasset.ErrInvalidState}
+	}
+	tree, err := openPublicationRoot(ctx, root, attempt, true)
+	if err != nil {
+		return err
+	}
+	if err := tree.Close(); err != nil {
+		return &RsyncPreparationError{"无法验证仓库根身份", err}
+	}
+	return nil
+}
+
+func openPublicationRoot(ctx context.Context, root string, attempt RsyncTreeAttemptV1, preparedLocal bool) (*rsyncManagedTree, error) {
+	var tree *rsyncManagedTree
+	var err error
+	if preparedLocal {
+		tree, err = openRsyncManagedTreeReadOnly(root)
+	} else {
+		tree, err = openRsyncManagedTreeForAttempt(root, attempt)
+	}
+	if err != nil {
+		stage := "无法验证仓库根身份"
+		if errors.Is(err, os.ErrNotExist) {
+			stage = "无法验证仓库根身份（仓库目录不存在）"
+		}
+		return nil, &RsyncPreparationError{stage, err}
+	}
+	if err := validateRsyncTreeManagedRootContext(ctx, tree, attempt); err != nil {
+		_ = tree.Close()
+		stage := "无法验证仓库根身份"
+		if errors.Is(err, backupasset.ErrConflict) {
+			stage = "仓库根身份不匹配"
+		}
+		return nil, &RsyncPreparationError{stage, err}
+	}
+	return tree, nil
+}
+
 func (strategy *rsyncTreePublicationStrategy) Prepare(ctx context.Context, request PublicationPrepareRequest) (PreparedPublication, error) {
 	if ctx == nil || strategy == nil || interfaceNil(strategy.runner) || request.ResticInput != nil || request.RsyncTreeInput == nil {
 		return PreparedPublication{}, fmt.Errorf("%w: managed Rsync prepare request unavailable", backupasset.ErrInvalidState)
@@ -751,17 +803,14 @@ func (strategy *rsyncTreePublicationStrategy) Prepare(ctx context.Context, reque
 	if err != nil {
 		return PreparedPublication{}, err
 	}
-	tree, err := openRsyncManagedTreeForAttempt(input.ManagedRoot, attempt)
+	tree, err := openPublicationRoot(ctx, input.ManagedRoot, attempt, input.Source.preparedLocal)
 	if err != nil {
 		return PreparedPublication{}, err
 	}
 	defer func() { _ = tree.Close() }()
-	if err := validateRsyncTreeManagedRoot(tree, attempt); err != nil {
-		return PreparedPublication{}, err
-	}
 	if input.Source.Remote == nil {
 		if _, err := tree.validateLocalSourceRoot(input.Source.LocalPath); err != nil {
-			return PreparedPublication{}, err
+			return PreparedPublication{}, &RsyncPreparationError{"来源与仓库隔离检查失败", err}
 		}
 	}
 	var parentBefore *rsyncTreeManifest
@@ -797,14 +846,14 @@ func (strategy *rsyncTreePublicationStrategy) Prepare(ctx context.Context, reque
 		parentBefore = &manifest
 	}
 	if err := tree.CreateFreshStagingTree(attempt.StagingComponent); err != nil {
-		return PreparedPublication{}, err
+		return PreparedPublication{}, &RsyncPreparationError{"创建仓库暂存目录失败", err}
 	}
 	attemptMarker, err := encodeRsyncTreeAttemptMarkerV1(attempt, input.MarkerKey)
 	if err != nil {
 		return PreparedPublication{}, err
 	}
 	if err := tree.WriteStagingMetadata(attempt.StagingComponent, "attempt.json", attemptMarker); err != nil {
-		return PreparedPublication{}, err
+		return PreparedPublication{}, &RsyncPreparationError{"写入发布尝试标记失败", err}
 	}
 	stagingTree, err := tree.stagingTreePath(attempt.StagingComponent)
 	if err != nil {
@@ -823,7 +872,7 @@ func (strategy *rsyncTreePublicationStrategy) Prepare(ctx context.Context, reque
 	}
 	command, err := BuildRsyncTreeCommand(commandInput)
 	if err != nil {
-		return PreparedPublication{}, err
+		return PreparedPublication{}, &RsyncPreparationError{"构造传输命令失败", err}
 	}
 	if input.NamespaceProof != nil {
 		if err := configureRsyncTreeProof(&command, input.Source, *input.NamespaceProof); err != nil {

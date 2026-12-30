@@ -2228,6 +2228,7 @@ const en = {
         capture_failed: "Capture failed",
         admission_failed: "Pre-write check failed",
         transfer_failed: "Transfer failed",
+        publication_unconfirmed: "Recovery point publication unconfirmed",
         verification_failed: "Verification failed",
         canceled: "Canceled",
         timeout: "Timed out",
@@ -2321,6 +2322,10 @@ const en = {
         transfer_failed: {
           explanation: "The transfer to the backup target failed.",
           next: "Check the target's free space, permissions, and network connection, then retry.",
+        },
+        publication_unconfirmed: {
+          explanation: "The backup may already have been written. Automatic retries have stopped.",
+          next: "Check this run’s recovery point before starting another backup.",
         },
         verification_failed: {
           explanation: "The backup content failed verification. Do not treat it as a usable backup.",
@@ -4612,9 +4617,11 @@ const en = {
     processing: {
       title: "Enhanced processing",
       error: "Processing status is unavailable",
+      cancelUnknown: "The cancellation could not be confirmed, so a thumbnail may still be generated. Check the status again.",
       representation: {
         thumbnail: "Image thumbnail",
         text: "Bounded text",
+        unconfirmed: "Type not confirmed",
         document_pages: "Document pages",
         media_preview: "Media preview",
         archive_index: "Archive index",
@@ -4629,6 +4636,9 @@ const en = {
         failed: "Failed",
         loading: "Loading",
         unavailable: "Unavailable",
+        confirming: "Confirming",
+        unconfirmed: "Not confirmed",
+        blocked: "Blocked",
       },
       coverage: {
         complete: "Complete",
@@ -4650,7 +4660,19 @@ const en = {
         unknown: "Sensitivity unknown",
         stale: "Sensitivity stale",
       },
+      progress: {
+        scanning: "Scanning the file. A thumbnail follows automatically if nothing is found.",
+        continuing: "Nothing found. Requesting the thumbnail.",
+        generating: "Generating the thumbnail.",
+        canceling: "Canceling.",
+        cancelFailed: "Canceling failed, so processing may still be running. Try canceling again.",
+        confirming: "The original is shown. Confirming the image type.",
+        unconfirmed: "The image type could not be confirmed yet. Check the status again.",
+        blocked: "The scan reported a finding, so no thumbnail will be generated.",
+      },
       actions: {
+        scanAndGenerate: "Scan and generate thumbnail",
+        recheck: "Check status again",
         generate: "Generate enhanced preview",
         open: "Open enhanced preview",
         cancel: "Cancel processing",
@@ -6945,6 +6967,7 @@ const en = {
         capture_failed: "Data capture failed",
         admission_failed: "The pre-write check did not pass",
         transfer_failed: "Transfer failed",
+        publication_unconfirmed: "Recovery point publication unconfirmed",
         verification_failed: "Verification failed",
         canceled: "Canceled",
         timeout: "Timed out",

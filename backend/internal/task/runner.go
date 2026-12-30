@@ -1181,8 +1181,15 @@ func (m *Manager) runTaskWithContext(
 		persistDiagnostic("admission", "legacy_fallback_blocked")
 	} else if err != nil || exitCode != 0 {
 		stage, why := "transfer", "transfer_failed"
-		if providerResult.ExecutorNotInvoked {
+		if providerResult.PreparationFailed {
+			stage, why = "preparation", "preparation_failed"
+		} else if providerResult.ExecutorNotInvoked {
 			stage, why = "admission", "admission_failed"
+		} else if providerResult.Managed && providerResult.SuppressRetry && providerResult.WarningCode != "" {
+			why = "publication_unconfirmed"
+			if exitCode == 0 {
+				stage = "verification"
+			}
 		}
 		persistDiagnostic(stage, why)
 	} else {
@@ -1194,7 +1201,7 @@ func (m *Manager) runTaskWithContext(
 		if providerResult.WarningCode != "" || providerResult.Managed == captureAttempted {
 			err = errors.New("未能确认数据库导出物已发布")
 			suppressRetry = true
-			persistDiagnostic("verification", "verification_failed")
+			persistDiagnostic("verification", "publication_unconfirmed")
 		} else if captureAttempted {
 			if verifyErr := executor.VerifyRsyncCaptureManifestTarget(execCtx, taskEntity, captureManifest); verifyErr != nil {
 				err = fmt.Errorf("数据库备份目标校验失败: %w", verifyErr)
@@ -1231,7 +1238,9 @@ func (m *Manager) runTaskWithContext(
 		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || context.Cause(execCtx) != nil))
 	wasTimeout := interruptionAllowed && (errors.Is(err, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded))
 	if wasTimeout {
-		persistDiagnostic(diagnostic.Stage, "timeout")
+		if diagnostic.Reason != "publication_unconfirmed" {
+			persistDiagnostic(diagnostic.Stage, "timeout")
+		}
 		errorMsg := fmt.Sprintf("任务执行超时（>%s），已强制中止", execTimeout)
 		if taskEntity.ExecutorType == "composed" && remoteExecutionUnknown {
 			errorMsg = fmt.Sprintf("任务执行超时（>%s），远端数据库进程及暂存清理未确认", execTimeout)
@@ -1253,7 +1262,9 @@ func (m *Manager) runTaskWithContext(
 
 	wasCanceled := interruptionAllowed && (errors.Is(err, context.Canceled) || errors.Is(execCtx.Err(), context.Canceled) || m.isCanceled(taskID))
 	if wasCanceled {
-		persistDiagnostic(diagnostic.Stage, "canceled")
+		if diagnostic.Reason != "publication_unconfirmed" {
+			persistDiagnostic(diagnostic.Stage, "canceled")
+		}
 		message := "任务已取消"
 		logMessage := "任务执行已取消，进程已中断"
 		if taskEntity.ExecutorType == "composed" && remoteExecutionUnknown {
@@ -1529,19 +1540,17 @@ func (m *Manager) runTaskWithContext(
 	var nextRun time.Time
 	var shouldRetry bool
 
-	if taskEntity.Policy != nil && taskEntity.Policy.MaxRetries >= 0 {
+	if suppressRetry {
+		// No retry will be dispatched for this failure. Preserve the budget
+		// for the next eligible run instead of consuming a phantom attempt.
+		retryCount = taskEntity.RetryCount
+	} else if taskEntity.Policy != nil && taskEntity.Policy.MaxRetries >= 0 {
 		nextStatus, retryCount, nextRun, shouldRetry = m.stateMachine.NextAfterFailureConfigurable(
 			StatusRunning, taskEntity.RetryCount, time.Now(),
 			taskEntity.Policy.MaxRetries, taskEntity.Policy.RetryBaseSeconds,
 		)
 	} else {
 		nextStatus, retryCount, nextRun, shouldRetry = m.stateMachine.NextAfterFailure(StatusRunning, taskEntity.RetryCount, time.Now())
-	}
-	if suppressRetry {
-		shouldRetry = false
-		if composedUnknown || missingIsolatedGrant {
-			retryCount = taskEntity.RetryCount
-		}
 	}
 
 	// 当前 TaskRun 始终标记为 failed（即使 Task 进入 retrying）。 The

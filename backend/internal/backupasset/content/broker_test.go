@@ -3514,7 +3514,8 @@ func (fake *brokerDerivedResolverFake) Resolve(
 		request.ProviderCapabilityRevision != fake.binding.providerCapabilityRevision ||
 		request.SourceSize != fake.binding.sourceSize || request.SourceMediaType != fake.binding.sourceMediaType ||
 		request.SecurityPolicyRevision != fake.binding.SecurityPolicyRevision || request.Provider != fake.binding.Provider ||
-		request.Renderer != fake.binding.Renderer || request.Profile != fake.binding.Profile || request.intent != fake.binding.intent {
+		request.Renderer != fake.binding.Renderer || request.Profile != fake.binding.Profile || request.intent != fake.binding.intent ||
+		request.mutablePNG != fake.binding.mutablePNG || request.mutablePNG && request.expectedArtifactID != fake.binding.artifactID {
 		return DerivedRepresentation{}, ErrDerivedRepresentationUnavailable
 	}
 	return fake.binding, nil

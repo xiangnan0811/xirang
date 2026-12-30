@@ -68,11 +68,13 @@ type AuthorizedAsset struct {
 	Size                         int64
 	ModifiedAt                   *time.Time
 	MediaType                    string
+	MutableRsync                 bool
 	Path                         string
 	Name                         string
 	RangeProven                  bool
 	SearchClassification         Classification
 	SearchClassificationRevision int64
+	PNGArtifactID                string `json:"-"` // internal resolver revalidation only
 }
 
 type AssetAuthorizer interface {
@@ -187,16 +189,17 @@ type BrokerDependencies struct {
 }
 
 type IssueRequest struct {
-	Actor         DeliveryActor
-	Session       DeliverySession
-	Ref           backupasset.AssetRef
-	Resource      DeliveryResource
-	Action        DeliveryAction
-	PreviewIntent PreviewIntent
-	Renderer      Renderer
-	Profile       RendererProfile
-	Proof         *StepUpProof
-	SecureCookie  bool
+	Actor          DeliveryActor
+	Session        DeliverySession
+	Ref            backupasset.AssetRef
+	Resource       DeliveryResource
+	Action         DeliveryAction
+	PreviewIntent  PreviewIntent
+	Renderer       Renderer
+	Profile        RendererProfile
+	RequireDerived bool
+	Proof          *StepUpProof
+	SecureCookie   bool
 }
 
 type TicketDescriptor struct {
@@ -264,19 +267,21 @@ type Broker struct {
 	requestID              func() (string, error)
 	config                 func(context.Context) (BrokerConfig, error)
 
-	mu              sync.Mutex
-	closed          bool
-	accepting       bool
-	issues          sync.WaitGroup
-	assetIssues     map[string]*recoveryPointIssueState
-	leases          map[string]*ContentLeaseSession
-	assets          map[string]AuthorizedAsset
-	recoveryResults map[string]AuthorizedRecoveryResult
-	derivedBindings map[string]DerivedRepresentation
-	reads           map[string]map[string]activeContentRead
-	revokedGrants   map[string]struct{}
-	inFlight        map[backupasset.ProviderKind]int
-	cache           *AuthenticatedCache
+	mu               sync.Mutex
+	closed           bool
+	accepting        bool
+	issues           sync.WaitGroup
+	assetIssues      map[string]*recoveryPointIssueState
+	leases           map[string]*ContentLeaseSession
+	assets           map[string]AuthorizedAsset
+	recoveryResults  map[string]AuthorizedRecoveryResult
+	derivedBindings  map[string]DerivedRepresentation
+	pngDigests       map[string][32]byte
+	reads            map[string]map[string]activeContentRead
+	revokedGrants    map[string]struct{}
+	inFlight         map[backupasset.ProviderKind]int
+	cache            *AuthenticatedCache
+	pngDeliveryCheck func(context.Context, AuthorizedAsset, [32]byte) (string, error)
 }
 
 func NewBroker(dependencies BrokerDependencies) (*Broker, error) {
@@ -319,8 +324,8 @@ func NewBroker(dependencies BrokerDependencies) (*Broker, error) {
 		assetIssues: make(map[string]*recoveryPointIssueState),
 		leases:      make(map[string]*ContentLeaseSession), assets: make(map[string]AuthorizedAsset),
 		recoveryResults: make(map[string]AuthorizedRecoveryResult),
-		derivedBindings: make(map[string]DerivedRepresentation),
-		reads:           make(map[string]map[string]activeContentRead), revokedGrants: make(map[string]struct{}),
+		derivedBindings: make(map[string]DerivedRepresentation), pngDigests: make(map[string][32]byte),
+		reads: make(map[string]map[string]activeContentRead), revokedGrants: make(map[string]struct{}),
 		inFlight: make(map[backupasset.ProviderKind]int), accepting: true,
 	}, nil
 }
@@ -452,7 +457,16 @@ func (broker *Broker) Issue(ctx context.Context, request IssueRequest) (ticket I
 	probeCtx, cancelProbe := context.WithDeadline(ctx, probeDeadline)
 	defer cancelProbe()
 	representationAsset := asset
-	derivedBinding, err := broker.resolveDerivedRepresentation(probeCtx, request, asset)
+	var sourceDigest [32]byte
+	var sourcePrefix []byte
+	if request.RequireDerived && asset.MutableRsync && asset.Provider == backupasset.ProviderRsync && asset.MediaType == "" && broker.derived != nil {
+		sourceDigest, sourcePrefix, _, err = broker.readPNGSource(probeCtx, asset)
+		defer zeroBytes(sourcePrefix)
+		if err != nil {
+			return IssuedTicket{}, err
+		}
+	}
+	derivedBinding, err := broker.resolveDerivedRepresentation(probeCtx, request, asset, sourceDigest)
 	if err != nil {
 		return IssuedTicket{}, err
 	}
@@ -464,12 +478,17 @@ func (broker *Broker) Issue(ctx context.Context, request IssueRequest) (ticket I
 		return IssuedTicket{}, err
 	}
 	defer zeroBytes(prefix)
+	classificationPrefix, classificationSize, classificationMedia := prefix, stat.Size, classificationMediaTypeForRepresentation(representationAsset, derivedBinding)
+	if derivedBinding != nil && derivedBinding.mutablePNG {
+		classificationPrefix = sourcePrefix
+		classificationSize, classificationMedia = asset.Size, asset.MediaType
+	}
 	classification, err := classifier.Classify(probeCtx, ClassificationRequest{
-		Path: asset.Path, Name: asset.Name, SourceSize: stat.Size,
-		ProviderMediaType:   classificationMediaTypeForRepresentation(representationAsset, derivedBinding),
+		Path: asset.Path, Name: asset.Name, SourceSize: classificationSize,
+		ProviderMediaType:   classificationMedia,
 		CatalogGenerationID: asset.CatalogGenerationID, SourceFingerprint: asset.SourceFingerprint,
 		Search: searchClassificationEvidence(asset),
-	}, bytes.NewReader(prefix))
+	}, bytes.NewReader(classificationPrefix))
 	if err != nil {
 		return IssuedTicket{}, err
 	}
@@ -815,6 +834,15 @@ func (broker *Broker) Serve(ctx context.Context, request GatewayRequest, writer 
 	if err != nil {
 		return ErrContentUnavailable
 	}
+	broker.mu.Lock()
+	binding, isDerived := broker.derivedBindings[grant.ID]
+	broker.mu.Unlock()
+	if isDerived && binding.mutablePNG && request.Method == http.MethodGet && plan.ContentLength > 0 {
+		if asset.Size == math.MaxInt64 {
+			return ErrContentUnavailable
+		}
+		reservedBytes = max(reservedBytes, asset.Size+1)
+	}
 	reservation, err := broker.budget.Reserve(ctx, ReservationIntent{
 		RequestID: requestID, GrantID: grant.ID, Method: request.Method,
 		Range: plan.Range, ReservedBytes: reservedBytes,
@@ -841,6 +869,13 @@ func (broker *Broker) Serve(ctx context.Context, request GatewayRequest, writer 
 		broker.unregisterRead(grant.ID, requestID, done)
 	}()
 
+	var pngWriter *pngDigestWriter
+	if !isDerived && asset.MutableRsync && asset.Provider == backupasset.ProviderRsync && asset.MediaType == "" &&
+		grant.Renderer == string(RendererSafeRaster) && grant.Profile == string(ProfileRasterV1) && grant.DetectedMediaType == "image/png" &&
+		request.Method == http.MethodGet && plan.Status == http.StatusOK && plan.Range.Kind == HTTPRangeFull {
+		pngWriter = newPNGDigestWriter(writer)
+		writer = pngWriter
+	}
 	responseBytes, providerBytes, status, failure, evidenceKnown, serveErr := broker.streamGatewayResponse(
 		readCtx, writer, request, grant, actor, session, asset, lease, plan, config,
 	)
@@ -853,6 +888,9 @@ func (broker *Broker) Serve(ctx context.Context, request GatewayRequest, writer 
 		broker.metrics.ObserveReason(MetricReasonSourceChanged)
 	} else if errors.Is(serveErr, ErrContentCacheUnavailable) {
 		revokeReason = "cache_invalid"
+		broker.metrics.ObserveReason(MetricReasonSourceChanged)
+	} else if errors.Is(serveErr, errPNGSourceChanged) {
+		revokeReason = "source_changed"
 		broker.metrics.ObserveReason(MetricReasonSourceChanged)
 	}
 	if revokeReason != "" {
@@ -880,6 +918,13 @@ func (broker *Broker) Serve(ctx context.Context, request GatewayRequest, writer 
 	broker.metrics.ObserveRead(DeliveryAction(grant.Action), metricOutcome)
 	if finalizationErr != nil {
 		return ErrContentUnavailable
+	}
+	if pngWriter != nil && serveErr == nil && failure == "" && status == http.StatusOK && responseBytes == grant.SourceSize {
+		broker.mu.Lock()
+		if _, found := broker.assets[grant.ID]; found {
+			broker.pngDigests[grant.ID] = pngWriter.digest()
+		}
+		broker.mu.Unlock()
 	}
 	if serveErr == nil && finalization.FirstSuccessfulGET && !finalization.AlreadyFinalized &&
 		request.Method == http.MethodGet && (status == http.StatusOK || status == http.StatusPartialContent) &&
@@ -1025,11 +1070,16 @@ func (broker *Broker) streamGatewayResponse(
 	if err := broker.gatewayHeartbeat(ctx, grant, actor, session, asset, lease, config.LeaseHeartbeat); err != nil {
 		return 0, -1, http.StatusNotFound, RequestFailureCode("session_revoked"), false, err
 	}
+	parentCtx := ctx
 	streamCtx, stopHeartbeat := broker.monitorGatewayHeartbeat(
 		ctx, grant, actor, session, asset, lease, config.LeaseHeartbeat,
 	)
 	ctx = streamCtx
+	heartbeatStopped := false
 	defer func() {
+		if heartbeatStopped {
+			return
+		}
 		if heartbeatErr := stopHeartbeat(); heartbeatErr != nil &&
 			(resultErr == nil || errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded)) {
 			status = http.StatusNotFound
@@ -1042,12 +1092,43 @@ func (broker *Broker) streamGatewayResponse(
 	if policyErr != nil {
 		return 0, -1, http.StatusServiceUnavailable, RequestFailureInternal, false, ErrContentUnavailable
 	}
+	broker.mu.Lock()
+	binding, derived := broker.derivedBindings[grant.ID]
+	broker.mu.Unlock()
+	var originalBytes int64
+	if derived && binding.mutablePNG && request.Method == http.MethodGet && plan.ContentLength > 0 {
+		digest, prefix, observed, readErr := broker.readPNGSource(ctx, asset)
+		originalBytes = observed
+		if readErr != nil {
+			zeroBytes(prefix)
+			return 0, observed, http.StatusBadGateway, RequestFailureSourceFailed, observed >= 0, readErr
+		}
+		artifactID, checkErr := broker.checkPNGDelivery(ctx, asset, digest)
+		matches := broker.pngClassificationMatches(ctx, asset, grant, prefix)
+		zeroBytes(prefix)
+		if checkErr != nil || artifactID != binding.artifactID || !matches {
+			return 0, observed, http.StatusNotFound, RequestFailureSourceFailed, observed >= 0, errPNGSourceChanged
+		}
+	}
 	read, err := broker.prepareGatewayRead(ctx, request, grant, asset, plan, renderer)
 	if err != nil {
 		providerBytes, closeErr := read.close()
+		if providerBytes >= 0 && originalBytes >= 0 && providerBytes <= math.MaxInt64-originalBytes {
+			providerBytes += originalBytes
+		} else {
+			providerBytes = -1
+		}
 		return 0, providerBytes, http.StatusBadGateway, RequestFailureSourceFailed, closeErr == nil && providerBytes >= 0, err
 	}
 	defer func() { _, _ = read.close() }()
+	defer func() {
+		if providerBytes >= 0 && originalBytes >= 0 && providerBytes <= math.MaxInt64-originalBytes {
+			providerBytes += originalBytes
+		} else {
+			providerBytes = -1
+			evidenceKnown = false
+		}
+	}()
 
 	writeGatewayHeaders(writer.Header(), grant, plan)
 	if request.Method == http.MethodGet && plan.ContentLength > 0 {
@@ -1062,11 +1143,50 @@ func (broker *Broker) streamGatewayResponse(
 			writer: writer, broker: broker, grant: grant, actor: actor, session: session, asset: asset, lease: lease,
 			idleTimeout: config.WriteIdleTimeout, heartbeatInterval: config.LeaseHeartbeat, ctx: ctx,
 		}
-		responseBytes, err = io.CopyN(deadlineWriter, read.body, plan.ContentLength)
+		holdLast := !derived && asset.MutableRsync && asset.Provider == backupasset.ProviderRsync && asset.MediaType == "" &&
+			grant.Renderer == string(RendererSafeRaster) && grant.Profile == string(ProfileRasterV1) && grant.DetectedMediaType == "image/png" &&
+			plan.Status == http.StatusOK && plan.Range.Kind == HTTPRangeFull
+		copyBytes := plan.ContentLength
+		if holdLast {
+			copyBytes--
+		}
+		responseBytes, err = io.CopyN(deadlineWriter, read.body, copyBytes)
 		if err != nil {
 			providerBytes, closeErr := read.close()
 			return responseBytes, providerBytes, http.StatusInternalServerError, RequestFailureWriteFailed,
 				closeErr == nil && providerBytes >= 0, err
+		}
+		if holdLast {
+			var last [1]byte
+			if _, err := io.ReadFull(read.body, last[:]); err != nil {
+				providerBytes, closeErr := read.close()
+				return responseBytes, providerBytes, http.StatusBadGateway, RequestFailureSourceFailed, closeErr == nil && providerBytes >= 0, err
+			}
+			providerBytes, closeErr := read.close()
+			if closeErr != nil || providerBytes < 0 {
+				if err := parentCtx.Err(); err != nil {
+					return responseBytes, providerBytes, http.StatusInternalServerError, RequestFailureClientCanceled, false, err
+				}
+				return responseBytes, providerBytes, http.StatusBadGateway, RequestFailureSourceFailed, false, ErrContentUnavailable
+			}
+			heartbeatErr := stopHeartbeat()
+			heartbeatStopped = true
+			if heartbeatErr != nil {
+				return responseBytes, providerBytes, http.StatusNotFound, RequestFailureCode("session_revoked"), false, heartbeatErr
+			}
+			if err := parentCtx.Err(); err != nil {
+				return responseBytes, providerBytes, http.StatusInternalServerError, RequestFailureClientCanceled, true, err
+			}
+			deadlineWriter.ctx = parentCtx
+			n, writeErr := deadlineWriter.Write(last[:])
+			responseBytes += int64(n)
+			if writeErr != nil || n != len(last) {
+				if writeErr == nil {
+					writeErr = io.ErrShortWrite
+				}
+				return responseBytes, providerBytes, http.StatusInternalServerError, RequestFailureWriteFailed, true, writeErr
+			}
+			return responseBytes, providerBytes, plan.Status, "", true, nil
 		}
 	}
 	providerBytes, closeErr := read.close()
@@ -1504,6 +1624,7 @@ func (broker *Broker) drain(ctx context.Context, reason string, permanent bool) 
 			delete(broker.assets, grantID)
 			delete(broker.recoveryResults, grantID)
 			delete(broker.derivedBindings, grantID)
+			delete(broker.pngDigests, grantID)
 		}
 	}
 	broker.mu.Unlock()
@@ -1575,6 +1696,7 @@ func (broker *Broker) RevokeSession(ctx context.Context, sessionJTI, reason stri
 			delete(broker.assets, grantID)
 			delete(broker.recoveryResults, grantID)
 			delete(broker.derivedBindings, grantID)
+			delete(broker.pngDigests, grantID)
 		} else {
 			lease = nil
 		}
@@ -1672,6 +1794,7 @@ func (broker *Broker) DrainRecoveryResult(ctx context.Context, recoveryJobID str
 			delete(broker.leases, binding.grantID)
 			delete(broker.recoveryResults, binding.grantID)
 			delete(broker.derivedBindings, binding.grantID)
+			delete(broker.pngDigests, binding.grantID)
 			delete(broker.revokedGrants, binding.grantID)
 		}
 		broker.mu.Unlock()
@@ -1745,12 +1868,29 @@ func (broker *Broker) resolveDerivedRepresentation(
 	ctx context.Context,
 	request IssueRequest,
 	asset AuthorizedAsset,
+	sourceDigest [32]byte,
 ) (*DerivedRepresentation, error) {
 	if broker.derived == nil || request.Action != DeliveryPreview || request.PreviewIntent != "" {
+		if request.RequireDerived {
+			return nil, ErrContentSourceUnavailable
+		}
 		return nil, nil
 	}
+	mutablePNG := request.RequireDerived && asset.MutableRsync && asset.Provider == backupasset.ProviderRsync && asset.MediaType == ""
+	artifactID := ""
 	intent, ok := inferDerivedDeliveryIntent(asset.MediaType, request.Renderer, request.Profile)
+	if mutablePNG {
+		var err error
+		artifactID, err = broker.checkPNGDelivery(ctx, asset, sourceDigest)
+		if err != nil {
+			return nil, ErrContentSourceUnavailable
+		}
+		intent, ok = derivedIntentImageThumbnail, true
+	}
 	if !ok {
+		if request.RequireDerived {
+			return nil, ErrContentSourceUnavailable
+		}
 		return nil, nil
 	}
 	policyRevision, err := broker.securityPolicyRevision(ctx)
@@ -1765,11 +1905,13 @@ func (broker *Broker) resolveDerivedRepresentation(
 		SourceSize:                 asset.Size, SourceMediaType: asset.MediaType,
 		SecurityPolicyRevision: policyRevision,
 		Provider:               asset.Provider, Renderer: request.Renderer, Profile: request.Profile, intent: intent,
+		mutablePNG: mutablePNG, expectedArtifactID: artifactID,
 	})
-	if errors.Is(err, ErrDerivedRepresentationUnavailable) {
+	if errors.Is(err, ErrDerivedRepresentationUnavailable) && !request.RequireDerived {
 		return nil, nil
 	}
-	if err != nil || !derivedRepresentationMatchesAsset(binding, asset, request) {
+	if err != nil || !derivedRepresentationMatchesAsset(binding, asset, request) ||
+		mutablePNG && (!binding.mutablePNG || binding.artifactID != artifactID) {
 		return nil, ErrContentSourceUnavailable
 	}
 	return &binding, nil
@@ -1911,6 +2053,10 @@ func validIssueRequest(request IssueRequest, now time.Time) bool {
 	}
 	resource, valid := issueDeliveryResource(request)
 	if !valid {
+		return false
+	}
+	if request.RequireDerived && (resource.Kind != DeliveryResourceBackupAsset || request.Action != DeliveryPreview ||
+		request.PreviewIntent != "" || request.Renderer != RendererSafeRaster || request.Profile != ProfileRasterV1) {
 		return false
 	}
 	if resource.Kind == DeliveryResourceRecoveryResult {
@@ -2303,6 +2449,7 @@ func (broker *Broker) revokeGrantAfterRead(ctx context.Context, grantID, current
 		delete(broker.assets, grantID)
 		delete(broker.recoveryResults, grantID)
 		delete(broker.derivedBindings, grantID)
+		delete(broker.pngDigests, grantID)
 	} else {
 		lease = nil
 	}

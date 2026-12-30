@@ -83,6 +83,8 @@ export interface BackupContentExactPreviewTicketInput extends BackupContentTicke
   previewIntent?: never;
   renderer: Exclude<BackupContentRenderer, "attachment">;
   profile: Exclude<BackupContentProfile, "original_v1">;
+  /** safe_raster/raster_v1 only: refuse instead of delivering the original. */
+  requireDerived?: true;
 }
 
 export interface BackupContentDownloadTicketInput extends BackupContentTicketInputBase {
@@ -116,7 +118,13 @@ function validRequestedProduct(input: BackupContentTicketInput): boolean {
   }
   if (!("renderer" in input) || !("profile" in input) || !renderers.has(input.renderer) ||
       !profiles.has(input.profile) || rendererProfiles[input.renderer] !== input.profile ||
-      !hasOnlyInputKeys(input, ["schemaVersion", "action", "renderer", "profile", "stepUpProof", "signal"])) {
+      !hasOnlyInputKeys(input, [
+        "schemaVersion", "action", "renderer", "profile", "requireDerived", "stepUpProof", "signal",
+      ])) {
+    return false;
+  }
+  if ("requireDerived" in input &&
+      (input.requireDerived !== true || input.action !== "preview" || input.renderer !== "safe_raster")) {
     return false;
   }
   if (input.action === "download") {
@@ -268,6 +276,7 @@ function encodeTicketInput(input: BackupContentTicketInput): RawBackupAssetObjec
     action: input.action,
     renderer: input.renderer,
     profile: input.profile,
+    ...(input.action === "preview" && input.requireDerived ? { require_derived: true } : {}),
   };
 }
 

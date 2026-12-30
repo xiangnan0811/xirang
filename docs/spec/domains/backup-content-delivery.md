@@ -18,6 +18,8 @@
 - ticket mapper 原子验证 schema/opaque AssetRef/URL/action/renderer/profile/MIME/Range/classification/proof/ETag/非负 safe integer length/truncation/UTC absolute+idle expiry/capability reason/fallback。exact request 必须 exact match，safe intent 允许一个服务端解析 product；任一 contradiction/未来 enum/坏时间均 blocked。available 不带 reason/fallback。proof 仅通过 central request header，API mapper 不解释/存储 proof、不 fetch bytes/建 Blob/media。
 - Issue typed 503 仅 feature/offline/disconnected/unavailable/timeout/resource-limit；501 仅 artifact/identity/protocol/committed-point/mutable-source/Catalog/sequential/Range/download capability。`params` 必须精确 `{}`，合法但越界 code/参数化 reason 都变通用无细节 503。source-stage error 仅 closed open/read/changed/timeout/capability + empty params/correlation；禁止 Provider detail。
 
+传统可变 Rsync 的空 MIME PNG 沿用 `safe_preview_v1` 的服务端识别及原件授权。仅完整原生 GET 成功并结算后保留会话内字节证明。精确 `preview` 的 `safe_raster/raster_v1` 可显式请求 `require_derived=true`，此时只能交付匹配的有效派生图，缺失时拒绝回落原件。签发及实际交付重验当前来源、扫描和精确产物，原件的敏感等级和二次验证约束不因缩略图较小而降低。其他产品不能要求此选项。省略时保留原有预览语义。
+
 ## 有界 prefix 与关闭
 
 Issue 分类阶段恰一次源 open/read，Serve 自己恰一次授权 bounded/exact read；分类、选择、grant prepare、audit 不得重开。Restic/Rclone 各 wrapper 将可选 `ClosePrefix()` 传到底层 command stream，Rsync 无此能力用严格普通 close。

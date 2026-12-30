@@ -69,6 +69,39 @@ func TestPrepareManagedRsyncCreatesVersionedAttemptAndChildLease(t *testing.T) {
 	}
 }
 
+func TestManagedRsyncSlowCaptureKeepsPublicationFence(t *testing.T) {
+	fixture := newRsyncPublicationFixture(t)
+	now := fixture.now
+	lease, err := backupasset.NewLeaseService(fixture.db, func() time.Time { return now }, backupasset.LeaseConfig{Duration: 5 * time.Minute, Heartbeat: time.Minute, AbsoluteDeadline: 168 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.service.lease = lease
+	ctx := context.Background()
+	session, err := fixture.service.Prepare(ctx, fixture.run())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = session.Abandon(backupasset.ErrPublicationSessionAbandoned) }()
+	execution := session.(*rsyncPublicationExecution)
+	input, err := execution.RsyncTreePublicationInput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 17 {
+		now = now.Add(time.Minute)
+		renewed, err := lease.Renew(ctx, execution.childFence)
+		if err != nil || !renewed.AbsoluteDeadline.Equal(execution.attempt.PointDeadlineAt) || rsyncChildFenceDigest(input.MarkerKey, renewed.Fence) != input.ChildFenceDigest {
+			t.Fatalf("renewal changed the original publication authority: %v", err)
+		}
+	}
+	now = now.Add(27 * time.Second)
+	evidence := backupsource.NamespaceEvidence{Operands: []backupsource.NamespaceOperand{{Kind: backupsource.KindFiles, Path: "/source", FilesystemIDs: []uint64{11}}}}
+	if err := execution.RecordRsyncNamespace(ctx, evidence); err != nil {
+		t.Fatalf("valid renewed capture was rejected: %v", err)
+	}
+}
+
 func TestManagedRsyncNamespaceSealedOnceAgainstChildFence(t *testing.T) {
 	fixture := newRsyncPublicationFixture(t)
 	ctx := context.Background()
@@ -673,6 +706,39 @@ func TestPublishImportedRsyncBaselineMarksMigrationRunFailedForNonzeroCopy(t *te
 	}
 }
 
+func TestPublishImportedRsyncBaselineKeepsUncertainWriteForReconciliation(t *testing.T) {
+	for _, copied := range []bool{false, true} {
+		fixture := newRsyncPublicationFixture(t)
+		fixture.strategy.execute = func(context.Context, provider.PreparedPublication, provider.PublicationProgress) (provider.ProviderExecutionResult, error) {
+			if copied {
+				return provider.ProviderExecutionResult{Completion: backupasset.CompletionKnownExitZero, EvidenceCode: backupasset.FailureManifestUnavailable}, errors.New("directory sync after rename")
+			}
+			return provider.ProviderExecutionResult{}, errors.New("unconfirmed execution")
+		}
+		_, err := fixture.service.PublishImportedRsyncBaseline(context.Background(), fixture.run(), provider.RsyncTreeCommandSource{LocalPath: t.TempDir()})
+		if !errors.Is(err, backupasset.ErrConflict) {
+			t.Fatalf("unconfirmed baseline: %v", err)
+		}
+		var run model.TaskRun
+		if err := fixture.db.First(&run, fixture.taskRun.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if copied && run.Status != "success" || !copied && (run.Status != "failed" || run.LastError != string(backupasset.FailureProviderOutcomeUnknown)) {
+			t.Fatalf("unexpected copy outcome: copied=%t status=%s error=%s", copied, run.Status, run.LastError)
+		}
+		var point model.RecoveryPoint
+		if err := fixture.db.Where("producing_task_run_id = ?", run.ID).First(&point).Error; err != nil {
+			t.Fatal(err)
+		}
+		if point.State != string(backupasset.RecoveryPointPreparing) || point.CommittedAt != nil {
+			t.Fatalf("unconfirmed point terminalized: %s", point.State)
+		}
+		if _, err := fixture.service.ProcessPoint(context.Background(), point.ID); !errors.Is(err, backupasset.ErrPublicationInProgress) {
+			t.Fatalf("original lease was not retained: %v", err)
+		}
+	}
+}
+
 func TestPublishImportedRsyncBaselineKeepsExitZeroTaskRunWhenPublicationCannotCommit(t *testing.T) {
 	fixture := newRsyncPublicationFixture(t)
 	legacySource := t.TempDir()
@@ -697,7 +763,7 @@ func TestPublishImportedRsyncBaselineKeepsExitZeroTaskRunWhenPublicationCannotCo
 	if err := fixture.db.Where("producing_task_run_id = ?", fixture.taskRun.ID).First(&point).Error; err != nil {
 		t.Fatal(err)
 	}
-	if point.Semantics != string(backupasset.PointImportedBaseline) || point.State != string(backupasset.RecoveryPointFailed) {
+	if point.Semantics != string(backupasset.PointImportedBaseline) || point.State != string(backupasset.RecoveryPointPreparing) {
 		t.Fatalf("missing-commit imported-baseline point=%+v", point)
 	}
 }

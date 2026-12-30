@@ -328,6 +328,39 @@ describe("backup content API boundary", () => {
   });
 });
 
+describe("required derived image", () => {
+  beforeEach(() => {
+    requestMock.mockReset();
+  });
+
+  it("asks the server to refuse the original for an exact raster only", async () => {
+    requestMock.mockRejectedValue(new Error("stop"));
+    const api = createBackupContentApi();
+    await expect(api.issueTicket("token", ref, {
+      schemaVersion: 1, action: "preview", renderer: "safe_raster", profile: "raster_v1", requireDerived: true,
+    })).rejects.toThrow("stop");
+    expect(requestMock.mock.calls[0]?.[1]?.body).toEqual({
+      schema_version: 1, action: "preview", renderer: "safe_raster", profile: "raster_v1", require_derived: true,
+    });
+    await expect(api.issueTicket("token", ref, previewInput)).rejects.toThrow("stop");
+    expect(requestMock.mock.calls[1]?.[1]?.body).not.toHaveProperty("require_derived");
+  });
+
+  it.each([
+    { schemaVersion: 1, action: "preview", previewIntent: "safePreviewV1", requireDerived: true },
+    { schemaVersion: 1, action: "preview", renderer: "plain_text", profile: "text_v2", requireDerived: true },
+    { schemaVersion: 1, action: "preview", renderer: "safe_raster", profile: "raster_v1", requireDerived: false },
+    {
+      schemaVersion: 1, action: "download", renderer: "attachment", profile: "original_v1", stepUpProof: "proof",
+      requireDerived: true,
+    },
+  ])("rejects the flag outside that request before sending: %o", async (input) => {
+    await expect(createBackupContentApi().issueTicket("token", ref, input as BackupContentTicketInput))
+      .rejects.toThrow("invalid backup content ticket request");
+    expect(requestMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("backup content browser-state boundary", () => {
   it("keeps the content URL opaque and out of browser persistence primitives", async () => {
     const source = await import("./backup-content-api?raw");

@@ -35,6 +35,54 @@ func TestRsyncRootIdentitySchemeSurvivesMountIDChange(t *testing.T) {
 	}
 }
 
+func TestComposedRootCheckUsesBoundIdentityWithoutRepair(t *testing.T) {
+	for _, scheme := range []RsyncRootIdentityScheme{"", RsyncRootIdentityDurableV1} {
+		fixture := newPublishedRsyncTreeFixtureWithScheme(t, scheme)
+		ctx := context.Background()
+		check := func(attempt RsyncTreeAttemptV1) error {
+			return CheckComposedPublicationRoot(ctx, fixture.root, attempt)
+		}
+		if err := check(fixture.attempt); err != nil {
+			t.Fatalf("original root rejected: %v", err)
+		}
+		tree, err := openRsyncManagedTreeReadOnly(fixture.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tree.Close(); err != nil {
+			t.Fatal(err)
+		}
+		attempt := fixture.attempt
+		tree.rootMountID++
+		if scheme == "" {
+			attempt.ManagedRootIdentityDigest = tree.identityDigest(attempt.RepositoryMarkerDigest)
+			if err := check(attempt); !errors.Is(err, backupasset.ErrConflict) {
+				t.Fatalf("legacy mount drift accepted: %v", err)
+			}
+		} else {
+			attempt.ManagedRootIdentityDigest = tree.durableIdentityDigest(attempt.RepositoryMarkerDigest)
+			if err := check(attempt); err != nil {
+				t.Fatalf("durable root rejected mount-only change: %v", err)
+			}
+			tree.rootDevice++
+			attempt.ManagedRootIdentityDigest = tree.durableIdentityDigest(attempt.RepositoryMarkerDigest)
+			if err := check(attempt); !errors.Is(err, backupasset.ErrConflict) {
+				t.Fatalf("durable root accepted device drift: %v", err)
+			}
+		}
+		staging := filepath.Join(fixture.root, "staging")
+		if err := os.Remove(staging); err != nil {
+			t.Fatal(err)
+		}
+		if err := check(fixture.attempt); !errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), fixture.root) {
+			t.Fatalf("missing control directory was not safely rejected: %v", err)
+		}
+		if _, err := os.Stat(staging); !os.IsNotExist(err) {
+			t.Fatalf("read-only check recreated staging: %v", err)
+		}
+	}
+}
+
 func TestRsyncDurableRootProtectsReadReconcilePrepareAndDeletion(t *testing.T) {
 	fixture := newPublishedRsyncTreeFixtureWithScheme(t, RsyncRootIdentityDurableV1)
 	ctx := context.Background()

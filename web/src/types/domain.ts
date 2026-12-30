@@ -800,6 +800,7 @@ export interface TaskRunDiagnostic {
     | "capture_failed"
     | "admission_failed"
     | "transfer_failed"
+    | "publication_unconfirmed"
     | "verification_failed"
     | "canceled"
     | "timeout"

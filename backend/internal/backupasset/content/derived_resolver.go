@@ -80,6 +80,8 @@ type DerivedRepresentationRequest struct {
 	Renderer                   Renderer
 	Profile                    RendererProfile
 	intent                     derivedDeliveryIntent
+	mutablePNG                 bool
+	expectedArtifactID         string
 }
 
 type DerivedRepresentation struct {
@@ -109,6 +111,7 @@ type DerivedRepresentation struct {
 	providerCapabilityRevision int64                    `json:"-"`
 	sourceSize                 int64                    `json:"-"`
 	sourceMediaType            string                   `json:"-"`
+	mutablePNG                 bool                     `json:"-"`
 	intent                     derivedDeliveryIntent    `json:"-"`
 	ordinal                    int                      `json:"-"`
 }
@@ -531,6 +534,9 @@ func (resolver *DerivedRepresentationResolver) Resolve(
 	if request.ExpectedEntryFingerprint != "" {
 		query = query.Where("artifacts.plaintext_digest = ?", request.ExpectedEntryFingerprint)
 	}
+	if request.mutablePNG {
+		query = query.Where("artifacts.id = ?", request.expectedArtifactID)
+	}
 	query = queryForDerivedIntent(query, intent)
 	if err := query.Order("sets.updated_at DESC, sets.id ASC, artifacts.ordinal ASC").Limit(257).Scan(&rows).Error; err != nil {
 		return DerivedRepresentation{}, fmt.Errorf("load Derived representation: %w", err)
@@ -568,7 +574,7 @@ func (resolver *DerivedRepresentationResolver) Resolve(
 			fingerprintStrength:        request.FingerprintStrength,
 			providerCapabilityRevision: request.ProviderCapabilityRevision,
 			sourceSize:                 request.SourceSize, sourceMediaType: request.SourceMediaType,
-			intent: intent, ordinal: row.Ordinal,
+			mutablePNG: request.mutablePNG, intent: intent, ordinal: row.Ordinal,
 		}
 		resolved = &candidate
 	}
@@ -600,6 +606,7 @@ func (resolver *DerivedRepresentationResolver) Revalidate(ctx context.Context, b
 		SourceSize:                 binding.sourceSize, SourceMediaType: binding.sourceMediaType,
 		SecurityPolicyRevision: binding.SecurityPolicyRevision,
 		Provider:               binding.Provider, Renderer: binding.Renderer, Profile: binding.Profile, intent: binding.intent,
+		mutablePNG: binding.mutablePNG, expectedArtifactID: binding.artifactID,
 	}
 	if err := resolver.requireMalwareSafety(nonNilContext(ctx), derivedSafetyAsset(request)); err != nil {
 		return err
@@ -768,7 +775,7 @@ func derivedSafetyAsset(request DerivedRepresentationRequest) AuthorizedAsset {
 		Provider: request.Provider, ProviderCapabilityRevision: request.ProviderCapabilityRevision,
 		SourceFingerprint: request.SourceFingerprint, EntryFingerprint: request.SourceEntryFingerprint,
 		FingerprintStrength: request.FingerprintStrength, Size: request.SourceSize,
-		MediaType: request.SourceMediaType,
+		MediaType: request.SourceMediaType, MutableRsync: request.mutablePNG, PNGArtifactID: request.expectedArtifactID,
 	}
 }
 
@@ -777,12 +784,17 @@ func validDerivedRepresentationRequest(request DerivedRepresentationRequest) boo
 		request.SourceFingerprint == "" || len(request.SourceFingerprint) > 128 ||
 		len(request.SourceEntryFingerprint) > 128 || request.ProviderCapabilityRevision <= 0 || request.SourceSize < 0 ||
 		!oneOfContent(request.FingerprintStrength, "strong", "weak", "none") ||
-		strings.TrimSpace(request.SourceMediaType) == "" || len(request.SourceMediaType) > 255 ||
+		(!request.mutablePNG && strings.TrimSpace(request.SourceMediaType) == "") || len(request.SourceMediaType) > 255 ||
 		request.SecurityPolicyRevision == "" || len(request.SecurityPolicyRevision) > 128 ||
 		request.ExpectedEntryFingerprint != "" && !lowerHexContent(request.ExpectedEntryFingerprint, 64) {
 		return false
 	}
 	if request.Provider != backupasset.ProviderRestic && request.Provider != backupasset.ProviderRsync && request.Provider != backupasset.ProviderRclone {
+		return false
+	}
+	if request.mutablePNG && (request.Provider != backupasset.ProviderRsync || request.SourceMediaType != "" ||
+		request.Renderer != RendererSafeRaster || request.Profile != ProfileRasterV1 ||
+		request.intent != derivedIntentImageThumbnail || backupasset.ValidateOpaqueID(request.expectedArtifactID) != nil) {
 		return false
 	}
 	_, ok := resolveDerivedDeliveryIntent(request)
@@ -941,6 +953,7 @@ func validDerivedBinding(binding DerivedRepresentation) bool {
 		SourceSize:                 binding.sourceSize, SourceMediaType: binding.sourceMediaType,
 		SecurityPolicyRevision: binding.SecurityPolicyRevision,
 		Provider:               binding.Provider, Renderer: binding.Renderer, Profile: binding.Profile, intent: binding.intent,
+		mutablePNG: binding.mutablePNG, expectedArtifactID: binding.artifactID,
 	}) && backupasset.ValidateOpaqueID(binding.artifactID) == nil && backupasset.ValidateOpaqueID(binding.artifactSetID) == nil &&
 		backupasset.ValidateOpaqueID(binding.blobID) == nil &&
 		(binding.setCompleteness == "complete" || binding.setCompleteness == "partial") &&
@@ -948,7 +961,7 @@ func validDerivedBinding(binding DerivedRepresentation) bool {
 		binding.capability != "" && binding.capabilitySchema != "" && binding.pipelineFingerprint != "" && binding.outputProfile != "" &&
 		binding.intent != derivedIntentNone && binding.ordinal >= 0 &&
 		len(binding.sourceEntryFingerprint) <= 128 && binding.providerCapabilityRevision > 0 && binding.sourceSize >= 0 &&
-		oneOfContent(binding.fingerprintStrength, "strong", "weak", "none") && binding.sourceMediaType != ""
+		oneOfContent(binding.fingerprintStrength, "strong", "weak", "none") && (binding.sourceMediaType != "" || binding.mutablePNG)
 }
 
 func oneOfContent(value string, allowed ...string) bool {
@@ -961,6 +974,9 @@ func oneOfContent(value string, allowed ...string) bool {
 }
 
 func resolveDerivedDeliveryIntent(request DerivedRepresentationRequest) (derivedDeliveryIntent, bool) {
+	if request.mutablePNG {
+		return derivedIntentImageThumbnail, true
+	}
 	inferred, ok := inferDerivedDeliveryIntent(request.SourceMediaType, request.Renderer, request.Profile)
 	if !ok || request.intent != derivedIntentNone && request.intent != inferred {
 		return derivedIntentNone, false

@@ -27,7 +27,7 @@ func diagnosticValue(value string, allowed ...string) string {
 
 func cleanTaskRunDiagnostic(d TaskRunDiagnostic) TaskRunDiagnostic {
 	d.Stage = diagnosticValue(d.Stage, "preparation", "capture", "admission", "transfer", "verification", "completed")
-	d.Reason = diagnosticValue(d.Reason, "legacy_fallback_blocked", "preparation_failed", "capture_failed", "admission_failed", "transfer_failed", "verification_failed", "canceled", "timeout", "success", "warning")
+	d.Reason = diagnosticValue(d.Reason, "legacy_fallback_blocked", "preparation_failed", "capture_failed", "admission_failed", "transfer_failed", "publication_unconfirmed", "verification_failed", "canceled", "timeout", "success", "warning")
 	d.ProtectionReason = diagnosticValue(d.ProtectionReason, "active_publication_lease", "installation_managed_history", "repository_managed_history", "ambiguous_binding", "binding_mismatch", "managed_link")
 	d.BackupScope = diagnosticValue(d.BackupScope, "database_only", "database_and_files")
 	d.SourceType = diagnosticValue(d.SourceType, "local", "ssh")

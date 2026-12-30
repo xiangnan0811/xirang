@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -33,6 +34,19 @@ type backupProcessingCreatePayload struct {
 	SchemaVersion  int                              `json:"schema_version" minimum:"1" maximum:"1" example:"1"`
 	Representation processing.PreviewRepresentation `json:"representation" enums:"thumbnail,text,document_pages,media_preview,archive_index"`
 	Profile        string                           `json:"profile,omitempty"`
+	// Optional completed PNG scan interest for thumbnail continuation; only valid with representation thumbnail. Must be a 32-character lowercase hexadecimal opaque ID; null is not accepted.
+	ScanInterestID optionalScanInterestID `json:"scan_interest_id,omitempty" swaggertype:"string" pattern:"^[0-9a-f]{32}$"`
+}
+
+type optionalScanInterestID string
+
+func (id *optionalScanInterestID) UnmarshalJSON(data []byte) error {
+	var value string
+	if string(data) == "null" || json.Unmarshal(data, &value) != nil || backupasset.ValidateOpaqueID(value) != nil {
+		return errors.New("invalid scan interest")
+	}
+	*id = optionalScanInterestID(value)
+	return nil
 }
 
 type backupProcessingCancelPayload struct {
@@ -78,7 +92,8 @@ func (handler *BackupProcessingHandler) CreatePreview(c *gin.Context) {
 		return
 	}
 	result, err := handler.service.RequestProcessingPreview(c.Request.Context(), processing.PreviewJobRequest{
-		Actor: actor, Ref: ref, Representation: payload.Representation, Profile: payload.Profile,
+		Actor: actor, Session: backupProcessingSession(c), Ref: ref, Representation: payload.Representation,
+		Profile: payload.Profile, ScanInterestID: string(payload.ScanInterestID),
 	})
 	if err != nil {
 		handler.finishErrorWithCorrelation(c, ref, err, "create", "")
@@ -129,7 +144,7 @@ func (handler *BackupProcessingHandler) PollPreview(c *gin.Context) {
 		return
 	}
 	result, err := handler.service.PollProcessingPreview(c.Request.Context(), processing.PreviewJobLookup{
-		Actor: actor, Ref: ref, JobID: jobID,
+		Actor: actor, Session: backupProcessingSession(c), Ref: ref, JobID: jobID,
 	})
 	if err != nil {
 		handler.finishErrorWithCorrelation(c, ref, err, "get_state", jobID)
@@ -176,7 +191,7 @@ func (handler *BackupProcessingHandler) CancelPreview(c *gin.Context) {
 		return
 	}
 	if err := handler.service.CancelProcessingPreview(c.Request.Context(), processing.PreviewJobLookup{
-		Actor: actor, Ref: ref, JobID: jobID,
+		Actor: actor, Session: backupProcessingSession(c), Ref: ref, JobID: jobID,
 	}); err != nil {
 		handler.finishErrorWithCorrelation(c, ref, err, "cancel", jobID)
 		return
@@ -205,7 +220,7 @@ func (handler *BackupProcessingHandler) GetState(c *gin.Context) {
 	if !ok {
 		return
 	}
-	result, err := handler.service.GetProcessingState(c.Request.Context(), processing.PreviewStateRequest{Actor: actor, Ref: ref})
+	result, err := handler.service.GetProcessingState(c.Request.Context(), processing.PreviewStateRequest{Actor: actor, Session: backupProcessingSession(c), Ref: ref})
 	if err != nil {
 		handler.finishErrorWithMode(c, ref, err, "get_state")
 		return
@@ -251,7 +266,19 @@ func (handler *BackupProcessingHandler) requestIdentityWithMode(
 	return ref, actor, true
 }
 
+func backupProcessingSession(c *gin.Context) content.DeliverySession {
+	binding, ok := middleware.CurrentSessionBinding(c)
+	if !ok {
+		return content.DeliverySession{}
+	}
+	return content.DeliverySession{JTI: binding.JTI, UserID: binding.UserID, Role: binding.Role,
+		TokenVersion: binding.TokenVersion, ExpiresAt: binding.ExpiresAt.UTC()}
+}
+
 func validBackupProcessingCreate(payload backupProcessingCreatePayload) bool {
+	if payload.ScanInterestID != "" && (payload.Representation != processing.PreviewThumbnail || backupasset.ValidateOpaqueID(string(payload.ScanInterestID)) != nil) {
+		return false
+	}
 	if payload.SchemaVersion != 1 {
 		return false
 	}

@@ -46,6 +46,29 @@ func TestBackupContentSwaggerRequiresTruncationFact(t *testing.T) {
 	t.Fatalf("ticket descriptor Swagger required fields=%v; truncated is missing", schema.Required)
 }
 
+func TestBackupPreviewSwaggerDocumentsOptionalRequestFields(t *testing.T) {
+	var document struct {
+		Definitions map[string]struct {
+			Properties map[string]struct {
+				Type        string `json:"type"`
+				Description string `json:"description"`
+				Pattern     string `json:"pattern"`
+			} `json:"properties"`
+		} `json:"definitions"`
+	}
+	if err := json.Unmarshal([]byte(docs.SwaggerInfo.ReadDoc()), &document); err != nil {
+		t.Fatal(err)
+	}
+	derived := document.Definitions["internal_api_handlers.backupContentTicketPayload"].Properties["require_derived"]
+	if derived.Type != "boolean" || !strings.Contains(derived.Description, "safe_raster") || !strings.Contains(derived.Description, "raster_v1") {
+		t.Fatalf("require_derived schema = %+v", derived)
+	}
+	scan := document.Definitions["internal_api_handlers.backupProcessingCreatePayload"].Properties["scan_interest_id"]
+	if scan.Type != "string" || scan.Pattern != "^[0-9a-f]{32}$" || !strings.Contains(scan.Description, "thumbnail") {
+		t.Fatalf("scan_interest_id schema = %+v", scan)
+	}
+}
+
 func TestBackupContentIssueStrictJSONUsesSafeSessionAndSetsOneCookie(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	fake := &backupContentServiceFake{}
@@ -114,6 +137,31 @@ func TestBackupContentIssueStrictJSONUsesSafeSessionAndSetsOneCookie(t *testing.
 	}
 }
 
+func TestBackupContentIssuePassesRequireDerived(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fake := &backupContentServiceFake{ticket: backupContentHandlerTestTicket(t, content.DeliveryPreview, content.RendererSafeRaster, content.ProfileRasterV1)}
+	handler := NewBackupContentHandler(fake, nil, nil, func(context.Context) (BackupContentHandlerConfig, error) {
+		return BackupContentHandlerConfig{TicketTimeout: 5 * time.Second}, nil
+	})
+	router := gin.New()
+	router.POST("/recovery-points/:id/entries/:entryId/delivery-tickets", func(c *gin.Context) {
+		c.Set(middleware.CtxUserID, uint(42))
+		c.Set(middleware.CtxRole, "operator")
+		c.Set(middleware.CtxSessionBinding, middleware.SessionBinding{
+			JTI: strings.Repeat("f", 32), UserID: 42, Role: "operator", TokenVersion: 3, ExpiresAt: time.Now().Add(time.Hour),
+		})
+		c.Next()
+	}, handler.Issue)
+	request := httptest.NewRequest(http.MethodPost, "https://xirang.example/recovery-points/"+strings.Repeat("a", 32)+"/entries/"+strings.Repeat("b", 64)+"/delivery-tickets",
+		strings.NewReader(`{"schema_version":1,"action":"preview","renderer":"safe_raster","profile":"raster_v1","require_derived":true}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || len(fake.issueRequests) != 1 || !fake.issueRequests[0].RequireDerived {
+		t.Fatalf("status=%d requests=%+v body=%s", response.Code, fake.issueRequests, response.Body.String())
+	}
+}
+
 func TestBackupContentIssueAcceptsSafePreviewIntentAndReturnsResolvedProduct(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	now := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
@@ -172,6 +220,11 @@ func TestBackupContentIssueRejectsInvalidPreviewIntentUnionBeforeService(t *test
 		{name: "intent with null renderer field", body: `{"schema_version":1,"action":"preview","preview_intent":"safe_preview_v1","renderer":null}`},
 		{name: "null intent with exact product", body: `{"schema_version":1,"action":"preview","preview_intent":null,"renderer":"safe_raster","profile":"raster_v1"}`},
 		{name: "extra field", body: `{"schema_version":1,"action":"preview","preview_intent":"safe_preview_v1","selection":"auto"}`},
+		{name: "derived intent", body: `{"schema_version":1,"action":"preview","preview_intent":"safe_preview_v1","require_derived":true}`},
+		{name: "derived download", body: `{"schema_version":1,"action":"download","renderer":"attachment","profile":"original_v1","require_derived":true}`},
+		{name: "derived wrong renderer", body: `{"schema_version":1,"action":"preview","renderer":"plain_text","profile":"text_v2","require_derived":true}`},
+		{name: "derived null", body: `{"schema_version":1,"action":"preview","renderer":"safe_raster","profile":"raster_v1","require_derived":null}`},
+		{name: "derived string", body: `{"schema_version":1,"action":"preview","renderer":"safe_raster","profile":"raster_v1","require_derived":"true"}`},
 	}
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
