@@ -82,6 +82,13 @@ SSH 主机证书，使用实际连接的主机名或 IP。旧 DSA 记录继续�
 
 ## 前端依赖审计
 
+`@eslint/eslintrc` 使用的 `js-yaml` 从 4.3.2 更新至 4.3.3，修复
+[GHSA-2xrw-5p2q-h55j](https://github.com/advisories/GHSA-2xrw-5p2q-h55j)。
+`jsdom` 使用的 `ws` 从 8.23.1 更新至 8.23.2，修复
+[GHSA-rx28-c24h-x234](https://github.com/advisories/GHSA-rx28-c24h-x234)。
+两项均为现有范围内的开发依赖补丁，按锁文件重新安装后用于 lint 和测试。
+保留本地 ESLint 补丁、`argparse` 依赖和 `ws` 可选 peer，回退旧锁会恢复上述风险。
+
 更改锁文件、升级依赖或排查本地与 CI/Docker 差异时，使用与 [CI](../../.github/workflows/ci.yml)及 [Docker web-builder](../../deploy/allinone/Dockerfile)一致的 Node 主版本，当前两者均为 Node 20。不要把 Actions 自身的 JavaScript runtime 与项目 Node 版本混为一谈。
 
 审计必须包括 `devDependencies`：Vite、Vitest、ESLint 和构建工具也是攻击面。开发 shell 的 `NODE_ENV=production` 会让 npm 隐藏开发依赖，不能采用该结果作为通过证据。专项复现从干净安装开始：
